@@ -627,7 +627,9 @@ collapsed into one body.
 
 The internal DRAM-scheduling state is wrapped in `Reg<T>` and enrolled
 in the class's `RegisteredStage` so `commit_all()` flips every
-sub-state in lockstep at the cycle boundary:
+sub-state in lockstep at the cycle boundary (six `Reg<T>` plus the two
+`PulseReg<PendingMemoryRequest>` request slots, eight enrollments
+total):
 
 - `write_chunks_in_fifo_` — `Reg<uint32_t>`. Fabric half increments by
   `chunks_per_line` on each `submit_write`; DRAM half decrements by 1
@@ -648,6 +650,21 @@ sub-state in lockstep at the cycle boundary:
 - `read_chunk_to_mshr_` — `Reg<std::unordered_map<uint64_t, uint32_t>>`.
   DRAM half populates an entry per chunk admitted into DRAMSim3 and
   erases it on the matching `on_read_complete`.
+- `phase_` — `Reg<double>`. CDC fractional fabric→DRAM clock
+  accumulator: `evaluate_dram` adds `ticks_per_fabric_` and the
+  `while (phase_.next() >= 1.0)` loop subtracts 1.0 per DRAM tick
+  issued. The residual is staged across the fabric-cycle boundary,
+  gating how many DRAM ticks the next fabric cycle will perform.
+  Wrapped per `valiant-munching-pinwheel.md` Phase 2 (was annotated
+  `// sim-instrumentation` but is architectural scheduling state).
+- `dram_ticks_` — `Reg<size_t>`. DRAM cycle counter that gates
+  write-ack release timing. `submit_write` reads start-of-tick
+  `dram_ticks_.current()` to schedule a synthetic ack at
+  `+ write_commit_latency_tck_` (it runs in `evaluate_fabric`, strictly
+  before `evaluate_dram`'s increment); the release-tick gate
+  (`release_dram_tick <= dram_ticks_.next()`) inside `evaluate_dram`
+  reads the just-incremented staged value. Wrapped per
+  `valiant-munching-pinwheel.md` Phase 2.
 
 The shared PulseReg request slots (`read_request_`, `write_request_`)
 live conceptually on the fabric half; they enroll in the same

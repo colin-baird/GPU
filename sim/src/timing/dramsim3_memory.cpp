@@ -42,7 +42,8 @@ DRAMSim3Memory::DRAMSim3Memory(const SimConfig& cfg, Stats& stats)
     read_assembly_.initialize(std::vector<ReadAssembly>(cfg.num_mshrs));
     register_state(&read_request_, &write_request_,
                    &write_chunks_in_fifo_, &pending_write_acks_,
-                   &read_assembly_, &read_chunk_to_mshr_);
+                   &read_assembly_, &read_chunk_to_mshr_,
+                   &phase_, &dram_ticks_);
     rebuild_memory_system();
 }
 
@@ -145,8 +146,13 @@ bool DRAMSim3Memory::submit_write(uint32_t line_addr) {
     // write_commit_latency_tck_ DRAM cycles from now (the write being issued
     // to DRAM). Exactly one ack per submit_write — 1:1 with the cache's
     // outstanding-write counter, with no same-line folding.
+    // submit_write is invoked only from evaluate_fabric (drain of the
+    // committed write-request PulseReg), which is sequenced strictly before
+    // evaluate_dram's ++dram_ticks_. So this read is start-of-tick committed
+    // state — the previous tick's final dram_ticks_ — exactly what the
+    // pre-wrap plain-field read returned. Use .current() to encode that.
     pending_write_acks_.next_mut().push_back(
-        {line_addr, dram_ticks_ + write_commit_latency_tck_});
+        {line_addr, dram_ticks_.current() + write_commit_latency_tck_});
     return true;
 }
 
@@ -197,8 +203,13 @@ void DRAMSim3Memory::evaluate_dram() {
     // request_fifo_, multi-pushes on mem_responses_ / mem_write_acks_.
     // on_read_complete (invoked by mem_->ClockTick) writes into
     // read_assembly_.next_mut() and stages a push on mem_responses_.
-    phase_ += ticks_per_fabric_;
-    while (phase_ >= 1.0) {
+    // phase_ and dram_ticks_ are Reg<T> intra-stage staged self-reads in this
+    // loop: this evaluate is the sole producer of both, so reading .next()
+    // after the in-place mutation of next_mut() is the legal staged self-read
+    // that mirrors the prior plain-field semantics. Wrapped per
+    // valiant-munching-pinwheel.md Phase 2.
+    phase_.next_mut() += ticks_per_fabric_;
+    while (phase_.next() >= 1.0) {
         // Peek at the next chunk to issue: committed FIFO head minus the
         // pops staged so far this fabric cycle. The multi-pop counter on
         // RegFifo (Phase 5a) is what makes this composable across N DRAM
@@ -224,8 +235,8 @@ void DRAMSim3Memory::evaluate_dram() {
             }
         }
         mem_->ClockTick();
-        ++dram_ticks_;
-        phase_ -= 1.0;
+        dram_ticks_.next_mut() += 1;
+        phase_.next_mut() -= 1.0;
     }
 
     // Release synthetic write acks whose commit latency has elapsed.
@@ -234,7 +245,9 @@ void DRAMSim3Memory::evaluate_dram() {
     // safe). pending_write_acks_ mutated through next_mut.
     auto& pending = pending_write_acks_.next_mut();
     std::size_t acks_pushed_this_cycle = 0;
-    while (!pending.empty() && pending.front().release_dram_tick <= dram_ticks_) {
+    // dram_ticks_.next() is the just-incremented staged value (intra-stage
+    // staged self-read — this evaluate is the sole producer).
+    while (!pending.empty() && pending.front().release_dram_tick <= dram_ticks_.next()) {
         assert(mem_write_acks_ &&
                "DRAMSim3Memory: mem_write_acks_ back-pointer required for ack release");
         MemoryResponse ack{pending.front().line_addr, 0, true};
@@ -294,9 +307,9 @@ void DRAMSim3Memory::reset() {
     reset_all();
     // read_assembly_ defaults to an empty vector after reset_all(); re-size it.
     read_assembly_.initialize(std::vector<ReadAssembly>(cfg_.num_mshrs));
-    phase_ = 0.0;
+    // phase_ and dram_ticks_ are enrolled in register_state and cleared by
+    // reset_all() above (valiant-munching-pinwheel.md Phase 2).
     fabric_cycle_ = 0;
-    dram_ticks_ = 0;
     max_response_queue_ = 0;
     max_write_ack_queue_ = 0;
     rebuild_memory_system();

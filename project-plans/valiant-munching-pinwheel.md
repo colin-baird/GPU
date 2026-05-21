@@ -175,3 +175,35 @@ ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapsho
 **Latitude policy invocations**: none — the byte-identical wrap fit cleanly and the cycle counts matched on the first build. The Option B `reset()` behavior change is a deliberate accepted-deviation already approved in the plan ("the asymmetry is a latent quirk, not a load-bearing contract"); it would only have been flagged as a policy-driven deviation if a test had broken on the cleared `panic_warp_` / `panic_pc_`, and none did.
 
 **Scope deviations / out-of-scope notes**: none. The TimingModel header (`timing_model.h`) listed in the plan's file-list was not modified — only the `.cpp` needed seed/commit-wiring changes; the PanicController forward declaration / `unique_ptr<PanicController>` member is unchanged.
+
+### Phase 2 — DRAMSim3 CDC counter honesty (2026-05-20)
+
+**Delta**: byte-identical to baseline.
+
+```
+matmul:                  103157   (Δ 0)
+gemv:                      6771   (Δ 0)
+fused_linear_activation:   2634   (Δ 0)
+softmax_row:               2475   (Δ 0)
+embedding_gather:         49369   (Δ 0)
+layernorm_lite:            9732   (Δ 0)
+```
+
+ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapshot`).
+
+**Design decisions**:
+- **`phase_` reads use `.next()` inside `evaluate_dram`'s drain loop**: the producer mutates via `next_mut()` (`+= ticks_per_fabric_`, `-= 1.0` per DRAM tick), and the `while (phase_.next() >= 1.0)` condition checks the same-evaluate-staged value. This is the legal intra-stage staged self-read — `evaluate_dram` is the sole producer of `phase_`, so there is no cross-module hazard. The pre-wrap plain field had identical semantics (read and write the same scalar within one function).
+- **`dram_ticks_` mixes `.next()` and `.current()` reads, by sweep position**: the increment site (`dram_ticks_.next_mut() += 1`) and the release-tick gate (`pending.front().release_dram_tick <= dram_ticks_.next()`) both live inside `evaluate_dram`, so the gate reads the just-incremented staged value — an intra-stage staged self-read. By contrast, `submit_write` reads `dram_ticks_.current()`: it is only invoked from `evaluate_fabric` (drain of the committed `write_request_` PulseReg), which the sweep sequences strictly before `evaluate_dram`. At that point in the tick, `dram_ticks_.next() == dram_ticks_.current()` (the prior commit's value), and reading `.current()` makes the cross-sub-stage semantics explicit. This matches the pre-wrap plain-field behavior byte-identically.
+- **`dram_ticks()` accessor returns `.current()`**: tests observe it across `f.tick()` boundaries (which always commit), so the committed slot is the right snapshot. The test at `test_dramsim3_memory.cpp:153` (`CHECK(mem.dram_ticks() >= 16u)`) and the phase-accumulator test at line 255 both run after pumping, and the reset test at line 323 reads it after `reset_all()` clears both halves of the Reg — all see the expected values.
+- **Manual `phase_ = 0.0;` / `dram_ticks_ = 0;` removed from `reset()`**: both Regs are enrolled in `register_state(...)` so `reset_all()` (already called by `reset()`) clears `current_` and `next_` to `T{}`. The hand-rolled resets are redundant.
+- **`register_state(...)` enrollment order**: appended `&phase_` and `&dram_ticks_` at the end of the existing list — registration order does not affect correctness (seed/commit/reset are independent per-Reg), but appending preserves the readable grouping of the prior six enrollments.
+- **No test fixture changes required**: every test that observes `dram_ticks_` does so through the public accessor after `f.tick()` (which calls `mem.commit()`), and no test reads `phase_` directly. The audit's concern about tests calling `evaluate_dram` without commit is moot for Phase 2 because no such test observes either field directly.
+
+**Files modified**:
+- `sim/include/gpu_sim/timing/dramsim3_memory.h` — wrap `phase_` as `Reg<double>` and `dram_ticks_` as `Reg<size_t>`, remove `// sim-instrumentation` annotations, add explanatory comments, update `dram_ticks()` accessor to return `.current()`.
+- `sim/src/timing/dramsim3_memory.cpp` — append `&phase_, &dram_ticks_` to `register_state(...)`; rewrite `submit_write`'s ack scheduling to read `dram_ticks_.current()`; rewrite `evaluate_dram`'s mutation/read sites for both Regs (`phase_.next_mut() +=`, `phase_.next() >= 1.0`, `phase_.next_mut() -= 1.0`, `dram_ticks_.next_mut() += 1`, `dram_ticks_.next()` in the release-tick gate); remove the redundant manual zero-assignments from `reset()`.
+- `resources/perf_sim_arch.md` — extend the DRAMSim3Memory "internal DRAM-scheduling state" enumeration with `phase_` and `dram_ticks_` entries, updating the enrollment count from four `Reg<T>` to six (plus two `PulseReg<T>` request slots = eight registrations total).
+
+**Latitude policy invocations**: none. The wrap was predicted byte-identical and landed byte-identical on the first build — no fidelity deltas to triage.
+
+**Scope deviations / out-of-scope notes**: none. `fabric_cycle_` remains `// sim-instrumentation` (audit-confirmed as genuinely observational); `max_response_queue_` and `max_write_ack_queue_` remain `// sim-instrumentation` (peak observers). The other DRAMSim3 fields were not touched.

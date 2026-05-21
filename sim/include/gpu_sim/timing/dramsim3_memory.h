@@ -141,7 +141,7 @@ public:
         return request_fifo_ ? request_fifo_->current_size() : 0u;
     }
     uint32_t chunks_per_line() const { return chunks_per_line_; }
-    size_t dram_ticks() const { return dram_ticks_; }
+    size_t dram_ticks() const { return dram_ticks_.current(); }
     size_t max_observed_response_queue() const { return max_response_queue_; }
     uint32_t read_response_queue_capacity() const { return read_response_queue_capacity_; }
     size_t max_observed_write_ack_queue() const { return max_write_ack_queue_; }
@@ -212,7 +212,13 @@ private:
 
     // DRAM ticks per fabric tick. Fractional ratios accumulate in `phase_`.
     double ticks_per_fabric_;          // config
-    double phase_ = 0.0;               // sim-instrumentation (fractional cross-clock accumulator)
+    // CDC fractional fabric→DRAM clock accumulator. Each DRAM-half evaluate
+    // adds `ticks_per_fabric_` and the `while (phase_ >= 1.0)` loop subtracts
+    // 1.0 per DRAM tick issued — the residual is staged across the fabric
+    // cycle boundary, gating how many DRAM ticks the next fabric cycle will
+    // perform. This is architectural scheduling state, not observational:
+    // wrapped per valiant-munching-pinwheel.md Phase 2.
+    Reg<double> phase_;
 
     // ── Internal scheduling state ──────────────────────────────────────────
     //
@@ -267,7 +273,13 @@ private:
     uint64_t fabric_cycle_ = 0;     // sim-instrumentation
 
     // Total DRAMSim3 ClockTicks issued since construction or last reset.
-    size_t dram_ticks_ = 0;         // sim-instrumentation
+    // This is the DRAM cycle counter that gates write-ack release timing:
+    // `submit_write` reads start-of-tick `dram_ticks_.current()` to schedule
+    // a synthetic ack at `+ write_commit_latency_tck_`, and the DRAM-half
+    // release-tick gate (`release_dram_tick <= dram_ticks_`) reads the
+    // just-incremented staged value via `.next()`. Wrapped per
+    // valiant-munching-pinwheel.md Phase 2.
+    Reg<size_t> dram_ticks_;
     // Peak queue depths observed; used by tests to assert the architectural
     // bounds are respected under stress.
     size_t max_response_queue_ = 0; // sim-instrumentation
