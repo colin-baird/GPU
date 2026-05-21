@@ -494,3 +494,31 @@ ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapsho
 - **API sprawl:** none.
 
 **Result.** The valiant-munching-pinwheel post-audit cleanup is ship-ready. All eight audit findings are closed: PanicController wrapped; DRAMSim3 CDC counters honest; LDST issue-gate counters honest; WritebackArbiter accessor honest; cache write-region stall through `Wire<bool>`; `pending_write_acks_` through `RegFifo<T>`; FetchStage flush-Wire convention uniform; lint scope-gate bootstrap paradox closed. The strict-compliance taxonomy now mechanically catches the shape of gap that originally let PanicController slip past.
+
+### Phase 10 — `WritebackArbiter::next_busy()` Wire promotion (2026-05-21)
+
+Post-ship follow-up surfaced by a fresh "find any remaining backward-combinational `Reg::next()` cross-module reads" sweep: Phase 4's rename left `next_busy()`'s body reading `entry_.next()` cross-module — the same shape Phase 5 promoted to `Wire<bool>` for `next_request_stall`. Closes the last instance.
+
+**Delta:** byte-identical to baseline (matmul 103157, gemv 6771, fla 2634, softmax 2475, embedding 49369, layernorm 9732). ctest 31/31 pass.
+
+**Change.** Added `Wire<bool> busy_` to `WritebackArbiter`. `evaluate()` resets it at the top (same convention as `writeback_stall_`) and drives `busy_.drive(true)` at the end when a winner was picked. `reset()` also resets the wire.
+
+**Implementation nuance — the OR is not redundant.** The original predicate was `entry_.next().has_value() || any source has_result`. The two terms LOOK equivalent at the arbiter's evaluate-time (a winner is picked iff some source had a result then), but post-commit they diverge:
+- The arbiter runs at sweep-position #1. `current_has_result()` reads at that point are start-of-tick state.
+- Sources' own evaluates run later, and their `commit()` may flip a fresh result into `current_result_buffer_`.
+- Post-commit, `current_has_result()` can be true for a result the arbiter could not consume this cycle (it'll be consumed next tick).
+- `pipeline_drained()` (called post-commit from `tick()`) needs to see that pending work, otherwise `tick()` terminates prematurely.
+
+I caught this on the first build: `test_instruction_latency.cpp:279` failed (`load.seen == false`) because the load's result-buffer flip happened on a tick where the arbiter ran first, and the consequent overly-eager `pipeline_drained() == true` made `tick()` return false before the load could write back.
+
+The fix preserves the OR composition: `busy_.value()` is the Wire-backed term (the arbiter's own this-cycle work), and the `current_has_result()` loop catches the just-committed pending work. The cross-module `Reg::next()` read is gone — that was the Phase-5-style violation — but the predicate composition stays. This is structurally cleaner than Phase 5's single-term replacement: the Wire captures exactly the term that was the violation, leaving the committed-state reads (which were always legitimate) untouched.
+
+**Files modified:**
+- `sim/include/gpu_sim/timing/writeback_arbiter.h` — new `Wire<bool> busy_`; updated `next_busy()` declaration comment to spell out the Wire + committed-state composition.
+- `sim/src/timing/writeback_arbiter.cpp` — `evaluate()` resets `busy_` at top and `drive(true)` at end when a winner is picked; `reset()` also resets it. `next_busy()` body now reads `busy_.value()` first, then falls through to the source check loop.
+- `resources/timing_discipline.md` row 14 — re-classified `next_busy()` as Wire-backed COMBINATIONAL backward (Phase 10 supersedes the Phase-4 rename description). Wire-reset convention table's Top-of-evaluate row gains `WritebackArbiter::busy_` as a fourth listed wire.
+- `project-plans/valiant-munching-pinwheel.md` — this entry.
+
+**Latitude policy invocation: implementation iteration.** First-pass attempt drove the Wire AND removed the `current_has_result()` loop, on the (incorrect) assumption that the two predicate terms were redundant. The build was clean; ctest surfaced the regression at `test_instruction_latency`. Triaged in two minutes (the post-commit / sweep-position-#1 asymmetry above); fix preserves the OR composition. Per the latitude policy, this is exactly the "regression breaks → fix or revert" mode, not test-author around it.
+
+**Audit closure.** With Phase 10 done, the sweep-confirmed list of backward-combinational cross-module `Reg::next()` reads is empty. Every such edge in the timing model now goes through a `Wire<T>`.

@@ -32,19 +32,22 @@ public:
     const std::optional<WritebackEntry>& current_committed_entry() const {
         return entry_.current();
     }
-    // COMBINATIONAL backward — asserted whenever evaluate() picked a winner
-    // this cycle (read from entry_.next()) OR any source has a committed
-    // result waiting (the source-side reads are .current() — committed-state
-    // checks composed combinationally into this same-cycle predicate).
-    // wb_arbiter is sweep-position #1, so every consumer is downstream and
-    // reads this backward. Used by:
-    //   - TimingModel::is_idle() (post-commit observation; .next() == .current()
-    //     after commit so the value is stable).
+    // COMBINATIONAL backward — asserted whenever the arbiter is doing work
+    // this cycle (either picked a winner during evaluate, OR a source has a
+    // committed result waiting). wb_arbiter is sweep-position #1, so every
+    // consumer is downstream and reads this backward. Used by:
+    //   - TimingModel::is_idle() / pipeline_drained() (post-commit).
     //   - TimingModel::execution_units_drained() (mid-tick — invoked by
     //     PanicController::evaluate() via the wired drained query).
-    // Renamed from current_busy() in valiant-munching-pinwheel.md Phase 4:
-    // the body genuinely reads .next() (a same-cycle staged value), so the
-    // prefix-on-the-name now matches the cycle semantics honestly.
+    //
+    // Phase 10 (valiant-munching-pinwheel.md): the load-bearing cross-module
+    // `entry_.next().has_value()` read of the original `next_busy()` body
+    // (the audit's Gap-#5 instance) is replaced by the Wire `busy_`. The
+    // `current_has_result()` source-side reads — committed state — stay in
+    // the body because they catch a source's just-committed result that a
+    // sweep-position-#1 arbiter could not have consumed this cycle. So the
+    // body composes a Wire-backed term with committed-state terms; no
+    // cross-module `Reg::next()` read remains.
     bool next_busy() const;
     uint32_t ready_source_count() const;
 
@@ -81,15 +84,20 @@ private:
     //   - evaluate() sets entry_.next_ (the staged "about-to-commit" slot).
     //   - commit() flips current_ = next_ (via commit_all()).
     //   - current_committed_entry() reads entry_.current().
-    //   - next_busy() reads entry_.next() (the "winner picked this cycle"
-    //     signal — COMBINATIONAL backward, since wb_arbiter is sweep-
-    //     position #1 and every consumer is downstream).
     Reg<std::optional<WritebackEntry>> entry_;
     // Phase 7: COMBINATIONAL-backward writeback stall, wrapped as Wire<bool>.
     // drive(true) on a load-vs-fixed preempt; reset() at the top of every
     // evaluate() and from reset(). Not enrolled via register_state (Wire is
     // not a RegBase). Consumers read via next_writeback_stall().
     Wire<bool> writeback_stall_;
+    // Phase 10 (valiant-munching-pinwheel.md): COMBINATIONAL-backward
+    // arbiter-busy signal, wrapped as Wire<bool>. Drive(true) at the end
+    // of evaluate() when a winner was picked (i.e. some source had a
+    // committed result). reset() at top of evaluate (top-of-evaluate
+    // convention, like writeback_stall_). Consumers read via next_busy().
+    // Same shape as writeback_stall_; closes the last backward-combinational
+    // cross-module Reg::next() read in the timing model.
+    Wire<bool> busy_;
 };
 
 } // namespace gpu_sim

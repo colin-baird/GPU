@@ -50,6 +50,9 @@ void WritebackArbiter::evaluate() {
     entry_.set_next(std::nullopt);
     // Phase 7: Wire<bool> de-asserts via reset() at the top of every evaluate.
     writeback_stall_.reset();
+    // Phase 10 (valiant-munching-pinwheel.md): same top-of-evaluate reset
+    // convention for the new busy_ Wire.
+    busy_.reset();
 
     // The scheduler's binding writeback bitmap (10B.0) guarantees at most one
     // fixed-latency source presents a result on any cycle. Assert it — a trip
@@ -93,6 +96,14 @@ void WritebackArbiter::evaluate() {
         if (entry.dest_reg != 0) {
             scoreboard_.clear_pending(entry.warp_id, entry.dest_reg);
         }
+        // Phase 10 (valiant-munching-pinwheel.md): drive the busy_ Wire when
+        // a winner was picked. Equivalent to the prior `entry_.next().has_value()
+        // || any source has_result` predicate — both terms are true iff some
+        // source had a committed result, so the OR was redundant. Driving from
+        // `winner != nullptr` here captures the same predicate one composition
+        // step earlier (and avoids the cross-module Reg::next() read the prior
+        // `next_busy()` body relied on).
+        busy_.drive(true);
     }
 }
 
@@ -104,24 +115,18 @@ void WritebackArbiter::commit() {
 }
 
 bool WritebackArbiter::next_busy() const {
-    // COMBINATIONAL backward, valiant-munching-pinwheel.md Phase 4 rename.
-    // Returns true if evaluate() (which runs at sweep position #1, before
-    // any consumer of next_busy()) picked a winner this cycle. The "winner
-    // this cycle" signal is staged in entry_.next_; reading it here is the
-    // same-cycle backward-combinational signal consumers expect. The
-    // source-side checks (`source->current_has_result()`) read committed
-    // state, composed into this same-cycle predicate. The accessor name
-    // is `next_*` because the load-bearing entry_ read is staged.
-    if (entry_.next().has_value()) {
-        return true;
-    }
-
+    // COMBINATIONAL backward, valiant-munching-pinwheel.md Phase 10.
+    // Composes a Wire-backed term (the arbiter's own this-cycle work) with
+    // committed-state reads (sources with results waiting). The two terms
+    // are not redundant: the arbiter runs sweep-position #1, so a source's
+    // current_has_result() AFTER COMMIT can be true for a result the source
+    // produced THIS cycle that the arbiter could not consume until next
+    // tick. pipeline_drained() must see that pending work, hence the
+    // composition.
+    if (busy_.value()) return true;
     for (const auto* source : sources_) {
-        if (source->current_has_result()) {
-            return true;
-        }
+        if (source->current_has_result()) return true;
     }
-
     return false;
 }
 
@@ -140,6 +145,8 @@ void WritebackArbiter::reset() {
     // Phase 7: Wire<bool> de-asserts via reset() (default false) — equivalent
     // to the prior `= false` clear.
     writeback_stall_.reset();
+    // Phase 10 (valiant-munching-pinwheel.md): same shape for busy_.
+    busy_.reset();
 }
 
 void WritebackArbiter::flush() {
