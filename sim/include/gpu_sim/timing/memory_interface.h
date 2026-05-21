@@ -178,7 +178,13 @@ public:
     // Phase M5: REGISTERED forward request path.
     void set_next_read_request(uint32_t line_addr, uint32_t mshr_id) override;
     void set_next_write_request(uint32_t line_addr) override;
-    bool next_request_stall() const override { return false; } // unbounded queue
+    // Phase 5 (valiant-munching-pinwheel.md): wraps the always-false stall
+    // in a Wire<bool> for consistency with the DRAMSim3 backend and every
+    // other COMBINATIONAL-backward stall in the timing model. The wire is
+    // default-constructed (value() == false) and never driven — the
+    // FixedLatencyMemory in_flight_ deque is unbounded, so the producer
+    // half has no condition under which it would assert.
+    bool next_request_stall() const override { return request_stall_.value(); }
 
     bool submit_read(uint32_t line_addr, uint32_t mshr_id) override;
     bool submit_write(uint32_t line_addr) override;
@@ -243,6 +249,13 @@ private:
     // evaluate.
     PulseReg<PendingMemoryRequest> read_request_;
     PulseReg<PendingMemoryRequest> write_request_;
+    // Phase 5 (valiant-munching-pinwheel.md): COMBINATIONAL backward stall.
+    // FixedLatencyMemory has an unbounded in_flight_ deque, so this wire is
+    // never driven — its default value() == false matches the pre-wrap
+    // unconditional `return false`. Kept on this backend (rather than on
+    // the abstract base) so the abstract surface stays primitive-free and
+    // every backend owns its own stall producer-side wire.
+    Wire<bool> request_stall_;
 };
 
 } // namespace gpu_sim

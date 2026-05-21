@@ -97,7 +97,9 @@ public:
     // COMBINATIONAL backward stall — true when the write region of the
     // request FIFO can't accept another write's worth of chunks. Reads
     // are never stalled (the read region is sized to num_mshrs * chunks_per_line).
-    bool next_request_stall() const override;
+    // Phase 5 (valiant-munching-pinwheel.md): backed by request_stall_
+    // Wire<bool>; one-line forwarder to .value().
+    bool next_request_stall() const override { return request_stall_.value(); }
 
     bool submit_read(uint32_t line_addr, uint32_t mshr_id) override;
     bool submit_write(uint32_t line_addr) override;
@@ -246,6 +248,23 @@ private:
     // assertion in submit_write that reads current() reflects last-tick's
     // committed value — the natural one-fabric-cycle freshness).
     Reg<uint32_t> write_chunks_in_fifo_;  // fabric half: incremented on submit_write; DRAM half: decremented on chunk issue
+
+    // Phase 5 (valiant-munching-pinwheel.md): COMBINATIONAL backward stall
+    // exposed by next_request_stall() to the cache's drain_write_buffer.
+    // Top-of-evaluate convention (the fabric half is the producer): reset
+    // at the top of evaluate_fabric(); drive(true) at the END of
+    // evaluate_fabric() (after submit_write may have appended write chunks)
+    // when the write-region FIFO can no longer accept another line's worth
+    // of chunks. Cache's drain_write_buffer runs LATER in the same memory-
+    // ordering carve-out unit (cache.evaluate → mem_if.evaluate_fabric →
+    // mem_if.evaluate_dram → cache.drain_write_buffer), so it reads the
+    // fresh fabric-half value the same tick — the literal RTL wr_en
+    // && !stall AND-gate translation. The wire encodes the same
+    // signal the prior `write_chunks_in_fifo_.next() + chunks_per_line_
+    // > write_region_capacity_` comparison produced; the difference is
+    // discipline (canonical Wire<T> primitive instead of a cross-module
+    // `Reg::next()` read).
+    Wire<bool> request_stall_;
 
     // Synthetic write acks awaiting their commit latency. One per
     // submit_write, sorted by release tick (submit order, constant

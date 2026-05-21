@@ -571,8 +571,13 @@ Two concrete backends derive from this interface: `FixedLatencyMemory`
     `set_next_write_request(line_addr)`: REGISTERED forward; stage by
     writing `read_request_.next_mut()` / `write_request_.next_mut()`,
     increment stats. `commit_all()` flips next → current.
-  - `next_request_stall()`: COMBINATIONAL backward; always `false`
-    (the in_flight_ deque is unbounded for FixedLatencyMemory).
+  - `next_request_stall()`: COMBINATIONAL backward; one-line forwarder
+    to `request_stall_.value()`. Phase 5 (valiant-munching-pinwheel.md)
+    wraps the always-false stall in a `Wire<bool> request_stall_` for
+    consistency with the DRAMSim3 backend and every other backward-
+    combinational stall in the timing model. The wire is default-
+    constructed (`false`) and never driven — the `in_flight_` deque is
+    unbounded for FixedLatencyMemory.
   - `submit_read(line_addr, mshr_id)`, `submit_write(line_addr)`:
     Test-direct path; pushes onto `in_flight_.next_mut()`. Tests that
     immediately observe `is_idle()` / `in_flight_count()` interpose a
@@ -635,10 +640,21 @@ total):
 
 - `write_chunks_in_fifo_` — `Reg<uint32_t>`. Fabric half increments by
   `chunks_per_line` on each `submit_write`; DRAM half decrements by 1
-  per chunk issued. `next_request_stall()` reads `.next()` so the cache,
-  which calls it backward in the same cycle from `drain_write_buffer`
-  (after `evaluate_fabric` has run), sees the post-submit value — the
-  literal RTL `wr_en && !stall` AND-gate translation.
+  per chunk issued. The COMBINATIONAL backward stall this state feeds
+  (`next_request_stall()`) is now produced through a dedicated
+  `Wire<bool> request_stall_` (see below) rather than read cross-module
+  via `Reg::next()`.
+- `request_stall_` — `Wire<bool>`. Phase 5 (valiant-munching-pinwheel.md):
+  the canonical COMBINATIONAL-backward stall surface every other backward
+  signal in the timing model uses. Follows the top-of-evaluate Wire-reset
+  convention — `evaluate_fabric()` calls `request_stall_.reset()` at its
+  top, then at its END (after any same-cycle `submit_write` has staged
+  its chunks) drives `true` when `write_chunks_in_fifo_.next() +
+  chunks_per_line_ > write_region_capacity_`. The cache's
+  `drain_write_buffer` runs later in the memory-ordering carve-out and
+  reads via the one-line `next_request_stall()` forwarder — the same
+  predicate the prior cross-module `Reg::next()` read computed, now
+  expressed through the canonical primitive.
 - `pending_write_acks_` — `Reg<std::deque<PendingWriteAck>>`. Fabric half
   appends one entry per `submit_write` (sorted by `release_dram_tick`,
   submit order, constant latency); DRAM half front-drains released

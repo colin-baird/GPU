@@ -169,23 +169,18 @@ void DRAMSim3Memory::set_next_write_request(uint32_t line_addr) {
     wr.line_addr = line_addr;
 }
 
-bool DRAMSim3Memory::next_request_stall() const {
-    // Stall when the staged write-chunk count of the request FIFO can't
-    // accept another line's worth of chunks. The cache reads this signal
-    // backward in the same cycle from drain_write_buffer (which runs
-    // AFTER mem.evaluate_fabric in the sweep), so the staged value
-    // already reflects any chunks added by the fabric half this cycle —
-    // RTL-faithful (this is a combinational backward signal, asserted
-    // after the producer's evaluate). Reads have their own reserved
-    // region and are never stalled.
-    return write_chunks_in_fifo_.next() + chunks_per_line_ > write_region_capacity_;
-}
-
 void DRAMSim3Memory::evaluate_fabric() {
     // Phase 5 (sparkling-dazzling-starfish.md): fabric-clock half. Drain
     // current_*_request_ into staged request_fifo_ pushes. No mid-cycle Q
     // write — PulseReg<PendingMemoryRequest> defaults to T{} at the next
     // commit via its post-flip reset (see reg.h).
+    //
+    // Phase 5 (valiant-munching-pinwheel.md): request_stall_ Wire follows
+    // the top-of-evaluate convention — reset() here so a prior tick's
+    // drive(true) cannot leak into this tick if the post-submit write-chunk
+    // count is now under the bound.
+    request_stall_.reset();
+
     if (read_request_.current().valid) {
         submit_read(read_request_.current().line_addr,
                     read_request_.current().mshr_id);
@@ -194,6 +189,16 @@ void DRAMSim3Memory::evaluate_fabric() {
         submit_write(write_request_.current().line_addr);
     }
     ++fabric_cycle_;
+
+    // Phase 5 (valiant-munching-pinwheel.md): drive the stall AFTER any
+    // same-cycle submit_write has staged its chunks, so the cache's
+    // drain_write_buffer (which runs later in the sweep, before
+    // mem_if.evaluate_dram) reads the post-fabric-half write-region
+    // occupancy. Same predicate the prior cross-module Reg::next() read
+    // computed; the difference is discipline.
+    if (write_chunks_in_fifo_.next() + chunks_per_line_ > write_region_capacity_) {
+        request_stall_.drive(true);
+    }
 }
 
 void DRAMSim3Memory::evaluate_dram() {
@@ -312,6 +317,11 @@ void DRAMSim3Memory::reset() {
     fabric_cycle_ = 0;
     max_response_queue_ = 0;
     max_write_ack_queue_ = 0;
+    // Phase 5 (valiant-munching-pinwheel.md): de-assert the stall wire. The
+    // fabric-half producer will re-establish it on the next evaluate; this
+    // resets the post-evaluate residual so a reset()-then-read sequence
+    // (before the next evaluate) observes the de-asserted default.
+    request_stall_.reset();
     rebuild_memory_system();
 }
 

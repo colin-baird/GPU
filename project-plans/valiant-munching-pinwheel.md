@@ -260,3 +260,39 @@ ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapsho
 - **Per-boundary inventory row 14 updated.** The pre-Phase-4 row claimed the drained-query callable "reads only committed-state accessors" — that's now factually wrong (it reads one backward-combinational `next_busy()`). Row updated to spell out the mixed REGISTERED + COMBINATIONAL-backward classification.
 - **Files modified:** `sim/include/gpu_sim/timing/writeback_arbiter.h`, `sim/src/timing/writeback_arbiter.cpp`, `sim/src/timing/timing_model.cpp`, `resources/timing_discipline.md`.
 - **Latitude policy invocations:** none. Pure rename + comment update; predicted and landed byte-identical.
+
+### Phase 5 — `next_request_stall` Wire promotion (2026-05-20)
+
+**Delta**: byte-identical to baseline.
+
+```
+matmul:                  103157   (Δ 0)
+gemv:                      6771   (Δ 0)
+fused_linear_activation:   2634   (Δ 0)
+softmax_row:               2475   (Δ 0)
+embedding_gather:         49369   (Δ 0)
+layernorm_lite:            9732   (Δ 0)
+```
+
+ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapshot`).
+
+**Design decisions**:
+- **Wire-reset placement: top-of-evaluate convention** (per the discipline's three-option table in `timing_discipline.md` § Wire-reset convention). The producer is `DRAMSim3Memory::evaluate_fabric()`; the consumer is `L1Cache::drain_write_buffer()` which runs LATER in the same memory-ordering carve-out unit (sweep order: `cache.evaluate → mem_if.evaluate_fabric → mem_if.evaluate_dram → cache.drain_write_buffer`, verified in `timing_model.cpp:694-697`). The wire's role is one full tick — producer drives mid-tick, consumer reads later same-tick. This matches `WritebackArbiter::writeback_stall_` and the cache stall wires, not the end-of-commit intra-class slots. Added `request_stall_` to the example list in the convention table.
+- **Drive timing: END of `evaluate_fabric`, after any same-cycle `submit_write`.** `submit_write` is invoked from inside `evaluate_fabric` (drain of the committed write-request PulseReg), which appends `chunks_per_line` to `write_chunks_in_fifo_.next_mut()`. Driving the wire at the END of `evaluate_fabric` (rather than the top) means the cache's `drain_write_buffer` reads the post-fabric-half write-region occupancy — exactly what the prior `write_chunks_in_fifo_.next() + chunks_per_line_ > write_region_capacity_` cross-module `Reg::next()` read returned. Driving at the top would lose the same-tick `submit_write` chunk-count update and could leak a stale "stall not asserted" decision to the cache. Verified by inspection of `dramsim3_memory.cpp:122-156` (`submit_write`) and the cache's caller at `cache.cpp:569`.
+- **Wire ownership on each backend, not on the abstract base.** `ExternalMemoryInterface` continues to declare `next_request_stall()` as a pure virtual; each concrete backend owns its own `Wire<bool> request_stall_` and implements the virtual as a one-line forwarder to `request_stall_.value()`. This keeps the abstract surface primitive-free (matches the existing pattern where `ExternalMemoryInterface` has no `RegBase` or `Wire` members — the registration / commit / reset all live on the concrete backends via their `RegisteredStage` derivation) and lets each backend follow its own drive convention.
+- **`FixedLatencyMemory`: wire declared, never driven.** Default-constructed (`value() == false`); the `in_flight_` deque is unbounded, so there is no condition under which the backend would assert. The wire's default reset state is the always-false return the prior implementation hardcoded — same observable behavior, now expressed through the canonical primitive. No top-of-evaluate reset call is needed since nothing ever drives it; the default is correct out of the box.
+- **No abstract base wire needed.** The `next_request_stall()` virtual stays pure on `ExternalMemoryInterface`. Adding a base-class wire would force a base-class `evaluate()` reset hook and a base-class reset() chain — neither needed when the two concrete backends each manage their own wire trivially.
+- **Reset() on `DRAMSim3Memory`** explicitly calls `request_stall_.reset()` so a post-reset / pre-next-evaluate read observes the de-asserted default (covers the test-fixture path that exercises `reset()` directly without running through a tick). Symmetric to other `Wire<T>` members in the codebase (`writeback_stall_`, cache stall wires) which are reset in their owner's `reset()`.
+- **No cache change.** `mem_if_.next_request_stall()` at `cache.cpp:569` keeps working unchanged — same virtual, same return type. The polarity (asserted = blocking) is correct; no rename needed.
+- **Removed the out-of-line `DRAMSim3Memory::next_request_stall()` definition** from `dramsim3_memory.cpp` — the body is now a one-line forwarder declared inline in the header, mirroring `FixedLatencyMemory::next_request_stall()`'s shape.
+
+**Files modified**:
+- `sim/include/gpu_sim/timing/memory_interface.h` — add `Wire<bool> request_stall_` member to `FixedLatencyMemory`; change `next_request_stall()` override body from `return false;` to `return request_stall_.value();`; add explanatory comment.
+- `sim/include/gpu_sim/timing/dramsim3_memory.h` — add `Wire<bool> request_stall_` member to `DRAMSim3Memory` (alongside `write_chunks_in_fifo_` since they share the stall-production responsibility); inline the `next_request_stall()` override as a one-line forwarder.
+- `sim/src/timing/dramsim3_memory.cpp` — remove the out-of-line `next_request_stall()` definition; in `evaluate_fabric()`, call `request_stall_.reset()` at top and conditionally `request_stall_.drive(true)` at the end (after `submit_write` has staged its chunks); in `reset()`, add `request_stall_.reset()` for symmetry with other Wire-owning stages.
+- `resources/timing_discipline.md` — per-boundary inventory row 15 spells out the new `Wire<bool>` shape and the top-of-evaluate convention with end-of-evaluate drive timing; row's "Phase that landed it" column gains `vmp.5`. Wire-reset convention table's "Top-of-evaluate" row gains `request_stall_` as a third example after the writeback-stall and cache stall wires.
+- `resources/perf_sim_arch.md` — `FixedLatencyMemory` accessor list: `next_request_stall()` now described as a one-line forwarder to `request_stall_.value()` with the rationale for the always-false default. `DRAMSim3Memory` "internal scheduling state" enumeration: `write_chunks_in_fifo_` description updated to point to the new wire surface; new `request_stall_` entry documents the top-of-evaluate / end-of-evaluate-drive convention.
+
+**Latitude policy invocations**: none. Predicted byte-identical and landed byte-identical on the first build — the wire encodes exactly the same predicate the prior cross-module `Reg::next()` read computed, with the same sweep-ordering properties (producer runs before consumer same-tick). No fidelity deltas to triage.
+
+**Scope deviations / out-of-scope notes**: none. Only the `next_request_stall` mechanism was touched. The audit's findings #6 (this phase), #1 (PanicController, Phase 1), #2/#3 (DRAMSim3 CDC counters, Phase 2), #4 (LDST counters, Phase 3), and #5 (writeback arbiter, Phase 4) are now all addressed; #7 (pending_write_acks → RegFifo) is the next phase, and #8 (FetchStage flush-Wire) follows. Other memory_interface concerns (the `submit_read` / `submit_write` test-direct path, the response-queue cross-stage RegFifo wiring, etc.) untouched.
