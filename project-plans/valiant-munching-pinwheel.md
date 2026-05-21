@@ -522,3 +522,34 @@ The fix preserves the OR composition: `busy_.value()` is the Wire-backed term (t
 **Latitude policy invocation: implementation iteration.** First-pass attempt drove the Wire AND removed the `current_has_result()` loop, on the (incorrect) assumption that the two predicate terms were redundant. The build was clean; ctest surfaced the regression at `test_instruction_latency`. Triaged in two minutes (the post-commit / sweep-position-#1 asymmetry above); fix preserves the OR composition. Per the latitude policy, this is exactly the "regression breaks → fix or revert" mode, not test-author around it.
 
 **Audit closure.** With Phase 10 done, the sweep-confirmed list of backward-combinational cross-module `Reg::next()` reads is empty. Every such edge in the timing model now goes through a `Wire<T>`.
+
+### Phase 11 — eliminate `branch_resolved_` via REGISTERED stall-history (2026-05-21)
+
+Follow-up from a codex bug report (and the user's instinct that the dedup signal belongs at the consumer, not as a category-4 producer-side ungated bit): replace `ALUUnit::branch_resolved_` with a REGISTERED edge from the writeback arbiter that captures the previous cycle's stall state.
+
+**Delta:** byte-identical to baseline across all six workload benchmarks. ctest 31/31 pass.
+
+**Design.** The arbiter (sweep-position #1, ungated commit) gains a `Reg<bool> was_stalled_last_cycle_`, enrolled in `register_state(...)`. At the end of `evaluate()`, it stages `was_stalled_last_cycle_.set_next(writeback_stall_.value())`; the arbiter's ungated commit flips it. On the next cycle, `was_stalled_last_cycle_.current()` reflects the previous cycle's stall.
+
+The ALU reads it via `wb_arbiter_->current_was_stalled_last_cycle()` as the dedup guard for once-per-branch side-effects (predictor update, tracker note, redirect drive, stats). The signal exactly tracks "this evaluate is a repeat" because stalls gate BOTH the scheduler's commit AND opcoll's commit — so a stalled previous cycle implies opcoll's `current_output_` is unchanged, and the ALU is by construction processing the same op. A new op cannot reach the resolve stage until at least one non-stalled cycle has fired, releasing opcoll's hand-off.
+
+**What's removed.** `ALUUnit::branch_resolved_` (the `Reg<bool>` field, the constructor enrollment, the `evaluate()` write of `set_next(true)`, the `commit()` write of `set_next(false)`, the comment block). The category-4 classification in `timing_discipline.md` § Four-category signal taxonomy becomes empty — documented as such with a pointer back to this phase.
+
+**Why the codex report was right.** The pre-Phase-11 encoding used `branch_resolved_.next()` as cross-cycle storage, with `ALUUnit::seed_next()` being empty (no `next_ = current_` reseed) so the staged-`true` value persisted across stalled commits into the next evaluate. That worked behaviorally but inverted `Reg<T>`'s contract (next_ is supposed to be the staging slot, not the cross-cycle store). The user's proposal — give the dedup logic visibility into the ALU's stalled state — moved the dedup signal to a clean REGISTERED edge with no contract inversion.
+
+**Files modified:**
+- `sim/include/gpu_sim/timing/writeback_arbiter.h` — added `Reg<bool> was_stalled_last_cycle_`, `current_was_stalled_last_cycle()` accessor with explanatory comment block.
+- `sim/src/timing/writeback_arbiter.cpp` — enrolled the new Reg; capture stall at end of `evaluate()`.
+- `sim/include/gpu_sim/timing/alu_unit.h` — removed `branch_resolved_` field, its comment block, the constructor enrollment entry. Updated the `next_redirect()` comment to point at the new dedup signal.
+- `sim/src/timing/alu_unit.cpp` — replaced `!branch_resolved_.next()` guard with `!(wb_arbiter_ && wb_arbiter_->current_was_stalled_last_cycle())`. Removed `branch_resolved_.set_next(true)` in `evaluate()` and `branch_resolved_.set_next(false)` in `commit()`. Updated three comment blocks (evaluate's branch-resolution prelude, commit's stall-gate, reset).
+- `resources/timing_discipline.md` — category-4 description rewritten ("this category is now empty"); per-boundary inventory row 12 updated to reference the new dedup signal; **new row 17** added documenting the REGISTERED stall-history edge. Phase-10E reference at line ~1196 updated (`!branch_resolved_` → `!repeat_evaluation`).
+- `resources/perf_sim_arch.md` — ALUUnit section rewritten: removed the Phase-1 prose about `branch_resolved_`'s empty-seed exploit; added Phase-11 prose about the REGISTERED dedup signal. Constructor `register_state(...)` arg list updated.
+- `resources/gpu_architectural_spec.md` — `branch_resolved_` reference in § Branch / mispredict timing replaced with a description of the consumer-side dedup via the arbiter's stall-history signal.
+- `tools/diagram_extract_md.py` — added row-17 override for the new `WritebackArbiter → ALUUnit REGISTERED` edge so the markdown-extracted diagram matches the AST extractor.
+- `project-plans/valiant-munching-pinwheel.md` — this entry.
+
+**Test exposure.** No new tests authored (regression-as-contract). The writeback-contention case at `test_instruction_latency.cpp:286` exercises the exact stall-resolve-side-effect path; it passes byte-identically. Branch tests in `test_branch.cpp` and `test_panic.cpp` exercise the redirect-flush path; all pass. Signal-diagram snapshot test caught the new edge as expected (AST extractor surfaces it automatically); markdown extractor updated to match.
+
+**Latitude policy invocations.** This is the "redesign" path the Phase-1 brief authorized: "redesign the side-effect-firing logic with a Wire/Reg pair so the encoding is hardware-faithful rather than annotating as a deliberate exception." Phase 1 picked the lighter `Reg<bool>` + empty-seed trick; the codex audit showed that trick inverts `Reg<T>`'s contract. Phase 11 escalates to the redesign and eliminates the category-4 classification entirely.
+
+**Audit closure (final).** Combined with Phase 10, the timing model now has zero backward-combinational cross-module `Reg::next()` reads AND zero category-4 ungated state. The discipline's four-category taxonomy collapses to three categories in practice (boundary I/O, multi-cycle carry-forward, sim artifacts) with category 4 retained as a documented "use a REGISTERED stall-history edge instead" pointer.

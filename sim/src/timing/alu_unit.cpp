@@ -86,28 +86,27 @@ void ALUUnit::evaluate() {
 
         // Phase 10A: branch resolution. Phase 10B.3 / 10E: branch resolution
         // is combinational — it re-runs each stalled cycle — but every
-        // observable effect must fire EXACTLY ONCE. The branch_resolved_
-        // control bit (category-4: not gated, not seeded) guards them: fire
-        // only when clear, then set it. commit() clears it whenever the
-        // resolve-stage register advances (a non-stalled cycle).
+        // observable effect must fire EXACTLY ONCE. The dedup guard
+        // identifies "this evaluate is a repeat of last cycle's evaluate
+        // because the stall held opcoll's hand-off."
         //
-        // Phase 10E: the redirect itself is now a COMBINATIONAL-backward
-        // transient (no gated commit() to dedup it), so its assertion is
-        // gated by branch_resolved_ alongside the predictor/tracker/Stats
-        // side-effects. A branch held at the resolve stage by a multi-cycle
-        // writeback stall therefore asserts next_redirect() exactly once —
-        // on the first (non-resolved) evaluate of that branch — and the
-        // frontend, which is not gated by the stall, applies the flush that
-        // same cycle (see fetch_stage.cpp / decode_stage.cpp).
-        // Phase 1 (reg-family closeout): branch_resolved_ is now Reg<bool>.
-        // Read .next() (intra-stage self-read of the staged slot) so a
-        // stalled commit() that left next_=true blocks the next evaluate
-        // from re-firing — Reg::current() would still be false in that
-        // case because commit_all() did not flip. set_next(true) below
-        // arms the same persistence for any future stalled re-evaluations
-        // of THIS branch; a non-stalled commit() will set_next(false) and
-        // flip both slots, resetting for the next branch.
-        if (in.trace.is_branch && !branch_resolved_.next()) {
+        // Phase 11 (valiant-munching-pinwheel.md): guard via the arbiter's
+        // REGISTERED `current_was_stalled_last_cycle()` instead of an
+        // ungated producer-side bit. A stalled cycle gates BOTH the
+        // scheduler's commit AND opcoll's commit — so if last cycle was
+        // stalled, opcoll's current_output_ is unchanged and the ALU is
+        // re-evaluating the same op. The signal exactly tracks "repeat
+        // evaluation" with no false positives: a new op cannot reach the
+        // resolve stage until at least one non-stalled cycle has fired.
+        // Eliminates the prior `branch_resolved_` category-4 bit and the
+        // next()-as-cross-cycle-storage encoding. In unit-test fixtures
+        // that elide the arbiter back-pointer, the guard degrades to
+        // "fire always" — matching the legacy behavior when those tests
+        // were authored against the pre-Phase-11 ALU.
+        const bool repeat_evaluation =
+            (wb_arbiter_ != nullptr) &&
+            wb_arbiter_->current_was_stalled_last_cycle();
+        if (in.trace.is_branch && !repeat_evaluation) {
             const bool mispredicted = branch_mispredicted(in);
             const uint32_t actual_target = in.trace.branch_taken
                 ? in.trace.branch_target
@@ -135,7 +134,10 @@ void ALUUnit::evaluate() {
                 // tracker's next_ slot).
                 branch_tracker_->note_resolved_correctly(in.warp_id);
             }
-            branch_resolved_.set_next(true);
+            // Phase 11 (valiant-munching-pinwheel.md): no producer-side
+            // `branch_resolved_.set_next(true)` needed — the arbiter's
+            // was_stalled_last_cycle Reg is the dedup signal source, and
+            // it captures stall history regardless of what the ALU does.
         }
 
         has_pending_.set_next(false);
@@ -146,10 +148,13 @@ void ALUUnit::commit() {
     // Phase 10B.3: writeback-stall self-gate. The arbiter (sequenced first in
     // the evaluate sweep) asserts next_writeback_stall() when a load preempted
     // a fixed-latency writeback. On a stalled cycle this stage holds: no
-    // commit_all() flip, no Stats increment, branch_resolved_ untouched —
-    // so the cycle re-evaluates identically next tick. evaluate() ran
-    // unconditionally and is re-runnable (10B.0.5). flush() (panic) is NOT
-    // gated by the stall and is handled separately by the panic cascade.
+    // commit_all() flip, no Stats increment — so the cycle re-evaluates
+    // identically next tick. evaluate() ran unconditionally and is
+    // re-runnable (10B.0.5). The once-per-branch dedup of side-effects in
+    // evaluate() reads the arbiter's REGISTERED was_stalled_last_cycle
+    // (Phase 11), so a stalled cycle correctly identifies the next cycle's
+    // evaluate as a repeat. flush() (panic) is NOT gated by the stall and
+    // is handled separately by the panic cascade.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
@@ -166,19 +171,16 @@ void ALUUnit::commit() {
     // Phase 10E: the redirect is a COMBINATIONAL-backward transient — no
     // committed slot, no flip. evaluate() resets and re-asserts it each
     // cycle; the frontend reads it the same cycle (back-to-front sweep).
-    // Phase 10B.3: a non-stalled commit() advances the resolve-stage register,
-    // so the branch (if any) leaves the ALU — stage false into
-    // branch_resolved_ before commit_all() so the next branch to occupy the
-    // stage resolves its side-effects afresh (both current_ and next_ end up
-    // false after the flip). Phase 1: Reg<bool> set_next(false) replaces the
-    // prior plain-field write.
-    branch_resolved_.set_next(false);
+    // Phase 11 (valiant-munching-pinwheel.md): no `branch_resolved_.set_next(false)`
+    // needed — the bit is gone, replaced by the arbiter's
+    // current_was_stalled_last_cycle() REGISTERED edge.
     commit_all();
 }
 
 void ALUUnit::reset() {
-    // Phase 1 (reg-family closeout): branch_resolved_ is now Reg<bool>;
-    // reset_all() clears both current_ and next_ to false.
+    // Phase 11 (valiant-munching-pinwheel.md): branch_resolved_ is gone;
+    // reset_all() clears the remaining enrolled Regs (result_buffer_,
+    // has_pending_, pending_input_).
     reset_all();
     // Phase 7: Wire<RedirectRequest> de-asserts via reset() (default empty
     // RedirectRequest) — equivalent to the prior `= RedirectRequest{}` clear.

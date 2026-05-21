@@ -15,8 +15,7 @@ class WritebackArbiter;
 class ALUUnit : public ExecutionUnit, public RegisteredStage {
 public:
     explicit ALUUnit(Stats& stats) : stats_(stats) {
-        register_state(&result_buffer_, &has_pending_, &pending_input_,
-                       &branch_resolved_);
+        register_state(&result_buffer_, &has_pending_, &pending_input_);
     }
 
     bool current_busy() const override {
@@ -75,14 +74,15 @@ public:
 
     // Phase 10E COMBINATIONAL-backward redirect signal. evaluate() resets
     // next_redirect_ at its top, then asserts it on a mispredicted branch
-    // (gated by branch_resolved_ so it fires exactly once across a
-    // multi-cycle writeback stall). FetchStage and DecodeStage read
-    // next_redirect() at the top of their own evaluate() — the back-to-front
-    // sweep (Phase 10D) runs the ALU before the frontend, so the read sees
-    // this tick's fresh transient. The redirect is a backward control signal
-    // (Principle 6): there is no current_* slot and no commit() flip. Phase 7
-    // (reg.h migration): the underlying storage is a Wire<RedirectRequest>;
-    // this accessor is a one-line forwarder to wire_.value().
+    // (gated by the arbiter's `current_was_stalled_last_cycle()` so it
+    // fires exactly once across a multi-cycle writeback stall — Phase 11).
+    // FetchStage and DecodeStage read next_redirect() at the top of their
+    // own evaluate() — the back-to-front sweep (Phase 10D) runs the ALU
+    // before the frontend, so the read sees this tick's fresh transient.
+    // The redirect is a backward control signal (Principle 6): there is no
+    // current_* slot and no commit() flip. Phase 7 (reg.h migration): the
+    // underlying storage is a Wire<RedirectRequest>; this accessor is a
+    // one-line forwarder to wire_.value().
     const RedirectRequest& next_redirect() const {
         return next_redirect_.value();
     }
@@ -158,36 +158,15 @@ private:
     // Test-only override; when set, evaluate() reads it into next_redirect_.
     std::optional<RedirectRequest> redirect_override_;  // test-only-override
 
-    // Phase 10B.3: control state guarding branch-resolution side-effects.
-    // Branch resolution is combinational (the clock-enable gates state
-    // latches, not the resolution datapath), so a stalled ALU re-runs
-    // evaluate() on the SAME branch each frozen cycle. The branch-predictor
-    // update and the branch-tracker write are writes to shared structures,
-    // not pipeline registers, so the gated commit() does not protect them.
-    // branch_resolved_ records that resolution side-effects have already
-    // fired for the branch currently in the resolve-stage register:
-    // side-effects fire only when it is clear, firing them sets it (via
-    // set_next(true)), and commit() clears it (set_next(false)) whenever the
-    // resolve-stage register advances (a non-stalled commit()). "Branch
-    // still at the resolve stage" iff "ALU was stalled" — the ALU is fully
-    // pipelined and the writeback stall is the only thing that holds it —
-    // so no instruction tag is needed.
-    //
-    // Phase 1 (reg-family closeout): wrapped as Reg<bool>. The encoding
-    // reads branch_resolved_.next() inside evaluate() (intra-stage self-
-    // read of the staged slot, allowed per reg.h discipline) so that on a
-    // stalled cycle the persisted next_=true blocks re-firing even though
-    // the auto-seed semantics would otherwise overwrite it. ALUUnit's
-    // seed_next() is empty (Phase 3 of the original migration — no
-    // automatic next_=current_ copy at top of tick), which is what makes
-    // the "next_ holds true across a stalled commit() into the next
-    // evaluate" pattern faithful: a stalled commit() returns early without
-    // flipping, the next tick does not reseed, so the next evaluate reads
-    // the same next_=true the prior fire-cycle staged. A non-stalled
-    // commit() explicitly stages set_next(false) before commit_all(), so
-    // the next branch lands on a fresh resolve-stage register with both
-    // slots cleared.
-    Reg<bool> branch_resolved_;
+    // Phase 11 (valiant-munching-pinwheel.md): the prior `branch_resolved_`
+    // ungated category-4 control bit is REMOVED. Once-per-branch dedup
+    // for the side-effects below now reads
+    // `wb_arbiter_->current_was_stalled_last_cycle()` — a REGISTERED
+    // backward edge from the arbiter that captures "the previous cycle's
+    // writeback was stalled," which (by the stall-gates-opcoll-and-
+    // scheduler-commit construction) exactly identifies a repeat-
+    // evaluation of an opcoll-held op. Eliminates the next()-as-cross-
+    // cycle-storage encoding and the category-4 classification.
 
     // Wired post-construction; nullptr-tolerant for unit tests in isolation.
     BranchShadowTracker* branch_tracker_ = nullptr;  // back-pointer

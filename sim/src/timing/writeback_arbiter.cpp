@@ -6,7 +6,11 @@ namespace gpu_sim {
 
 WritebackArbiter::WritebackArbiter(Scoreboard& scoreboard, Stats& stats)
     : scoreboard_(scoreboard), stats_(stats) {
-    register_state(&entry_);
+    // Phase 11 (valiant-munching-pinwheel.md): enroll was_stalled_last_cycle_
+    // alongside the entry_ Reg. The arbiter's commit is ungated, so this
+    // Reg captures the stall history regardless of whether downstream
+    // stages froze this cycle.
+    register_state(&entry_, &was_stalled_last_cycle_);
 }
 
 void WritebackArbiter::add_source(ExecutionUnit* unit) {
@@ -105,6 +109,11 @@ void WritebackArbiter::evaluate() {
         // `next_busy()` body relied on).
         busy_.drive(true);
     }
+
+    // Phase 11 (valiant-munching-pinwheel.md): capture this cycle's stall
+    // state for next cycle's was_stalled_last_cycle() read. The arbiter's
+    // commit is ungated, so this flip happens unconditionally.
+    was_stalled_last_cycle_.set_next(writeback_stall_.value());
 }
 
 void WritebackArbiter::commit() {

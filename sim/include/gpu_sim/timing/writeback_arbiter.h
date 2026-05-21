@@ -65,6 +65,31 @@ public:
     // Wire<bool>; this accessor is a one-line forwarder to wire_.value().
     bool next_writeback_stall() const { return writeback_stall_.value(); }
 
+    // Phase 11 (valiant-munching-pinwheel.md): REGISTERED backward accessor
+    // exposing whether the PREVIOUS cycle's writeback was stalled. Consumed
+    // by execution units (today: ALUUnit) to dedup once-per-instruction
+    // side-effects that would otherwise multi-fire on stall-induced
+    // re-evaluations:
+    //
+    //     if (!wb_arbiter_->current_was_stalled_last_cycle()) {
+    //         // fire once-per-branch side-effects
+    //     }
+    //
+    // Why this works: stalls gate both the scheduler's commit AND opcoll's
+    // commit, so a stalled cycle holds opcoll's current_output_ unchanged.
+    // If was_stalled_last_cycle is true, opcoll is publishing the SAME op
+    // the unit processed last cycle — by construction. A new op cannot
+    // reach the unit's resolve stage until at least one non-stalled cycle
+    // has fired, releasing opcoll's hand-off. So the signal exactly tracks
+    // "this cycle is a repeat-evaluation" with no false positives.
+    //
+    // Replaces the ALU's prior `branch_resolved_` category-4 ungated bit
+    // (the codex audit's `next()`-as-cross-cycle-storage complaint),
+    // folding its semantics into a clean REGISTERED backward edge.
+    bool current_was_stalled_last_cycle() const {
+        return was_stalled_last_cycle_.current();
+    }
+
 private:
     // Counts fixed-latency sources presenting a result this cycle. The
     // scheduler's binding writeback bitmap (10B.0) guarantees this is <= 1;
@@ -98,6 +123,15 @@ private:
     // Same shape as writeback_stall_; closes the last backward-combinational
     // cross-module Reg::next() read in the timing model.
     Wire<bool> busy_;
+    // Phase 11 (valiant-munching-pinwheel.md): REGISTERED stall history.
+    // At end of every evaluate, set_next(writeback_stall_.value()). Commit
+    // flips. On the NEXT cycle, current() reflects this cycle's stall —
+    // i.e., "was the previous cycle stalled?" Consumed by execution units
+    // via current_was_stalled_last_cycle() to dedup repeat-evaluations
+    // of stall-held ops without an ungated category-4 producer-side bit.
+    // Enrolled via register_state(...). The arbiter's commit is itself
+    // ungated, so this Reg flips every cycle regardless of stall.
+    Reg<bool> was_stalled_last_cycle_;
 };
 
 } // namespace gpu_sim

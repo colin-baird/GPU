@@ -283,6 +283,15 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("WritebackArbiter", "OperandCollector", "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "WarpScheduler",    "COMBINATIONAL", "writeback stall"),
     ],
+    # Row 17 (Phase 11 of valiant-munching-pinwheel.md): REGISTERED backward
+    # edge exposing the previous cycle's writeback-stall state. The arbiter
+    # captures writeback_stall_.value() into a Reg<bool> at end-of-evaluate;
+    # ALUUnit reads .current() the next tick to dedup repeat-evaluations of
+    # opcoll-held branches. Replaces the ALU's prior `branch_resolved_`
+    # category-4 ungated bit with a clean REGISTERED edge.
+    17: [
+        ("WritebackArbiter", "ALUUnit",          "REGISTERED",    "was_stalled_last_cycle"),
+    ],
 }
 
 
