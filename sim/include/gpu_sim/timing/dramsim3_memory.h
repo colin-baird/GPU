@@ -270,10 +270,21 @@ private:
     // submit_write, sorted by release tick (submit order, constant
     // latency); the front-most ready entry is promoted into the write-ack
     // RegFifo each DRAM-clock evaluate.
-    // Phase 5: Reg<std::deque<PendingWriteAck>>, owned by the DRAM-clock
-    // half (with the per-submit push staged from the fabric half — same
-    // intra-tick next_mut() shape as write_chunks_in_fifo_).
-    Reg<std::deque<PendingWriteAck>> pending_write_acks_;
+    //
+    // Phase 6 (valiant-munching-pinwheel.md): wrapped as
+    // RegFifo<PendingWriteAck>. The class internally splits into a
+    // fabric-clock half (submit_write, called from evaluate_fabric) and a
+    // DRAM-clock half (the release-tick drain inside evaluate_dram); the
+    // fabric half is the sole producer (stage_push per submit), the DRAM
+    // half is the sole consumer (stage_pop per released ack). The FIFO is
+    // an intra-class member but its commit boundary models the same
+    // fabric/DRAM sub-stage discipline that dramsim3_request_fifo_ models
+    // cross-class — pushes stage from the fabric half, become visible to
+    // the next tick's DRAM-half consumer after commit. The result is one
+    // fabric cycle of CDC latency on the submit→release path, consistent
+    // with the rest of the fabric/DRAM boundary. Enrolled in the existing
+    // register_state(...) call (RegFifo<T> derives RegBase like Reg<T>).
+    RegFifo<PendingWriteAck> pending_write_acks_;
 
     // Per-MSHR read reassembly. Indexed by mshr_id; sized to cfg.num_mshrs.
     // Phase 5: Reg<std::vector<ReadAssembly>>, owned by the DRAM-clock

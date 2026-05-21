@@ -151,7 +151,15 @@ bool DRAMSim3Memory::submit_write(uint32_t line_addr) {
     // evaluate_dram's ++dram_ticks_. So this read is start-of-tick committed
     // state — the previous tick's final dram_ticks_ — exactly what the
     // pre-wrap plain-field read returned. Use .current() to encode that.
-    pending_write_acks_.next_mut().push_back(
+    //
+    // Phase 6 (valiant-munching-pinwheel.md): stage_push onto the
+    // RegFifo<PendingWriteAck>; commit lands the entry into current_, so
+    // the next tick's evaluate_dram release-tick drain observes it. The
+    // one-fabric-cycle staging latency this introduces is the literal
+    // CDC traversal latency that the prior Reg<deque> same-tick
+    // next_mut().push_back hid; documented as a revealed-fidelity-win
+    // per the plan's regression contract.
+    pending_write_acks_.stage_push(
         {line_addr, dram_ticks_.current() + write_commit_latency_tck_});
     return true;
 }
@@ -247,18 +255,28 @@ void DRAMSim3Memory::evaluate_dram() {
     // Release synthetic write acks whose commit latency has elapsed.
     // pending_write_acks_ is sorted by release tick; a front-drain is correct.
     // Phase 5: writes to mem_write_acks_ go through stage_push (multi-push
-    // safe). pending_write_acks_ mutated through next_mut.
-    auto& pending = pending_write_acks_.next_mut();
+    // safe).
+    // Phase 6 (valiant-munching-pinwheel.md): pending_write_acks_ is now a
+    // RegFifo<PendingWriteAck>. We peek the next-to-pop entry via
+    // current()[pops_staged()] (same multi-pop pattern as the DRAMSim3
+    // request_fifo_ consumer above) and stage_pop() each iteration. The
+    // committed deque holds only entries pushed by previous ticks; pushes
+    // staged this tick by submit_write are not yet visible — that is the
+    // intended one-fabric-cycle CDC latency.
     std::size_t acks_pushed_this_cycle = 0;
     // dram_ticks_.next() is the just-incremented staged value (intra-stage
     // staged self-read — this evaluate is the sole producer).
-    while (!pending.empty() && pending.front().release_dram_tick <= dram_ticks_.next()) {
+    while (pending_write_acks_.current_size() > pending_write_acks_.pops_staged() &&
+           pending_write_acks_.current()[pending_write_acks_.pops_staged()]
+                   .release_dram_tick <= dram_ticks_.next()) {
         assert(mem_write_acks_ &&
                "DRAMSim3Memory: mem_write_acks_ back-pointer required for ack release");
-        MemoryResponse ack{pending.front().line_addr, 0, true};
+        const auto& entry =
+            pending_write_acks_.current()[pending_write_acks_.pops_staged()];
+        MemoryResponse ack{entry.line_addr, 0, true};
         mem_write_acks_->stage_push(ack);
         ++acks_pushed_this_cycle;
-        pending.pop_front();
+        pending_write_acks_.stage_pop();
     }
     // Track the queue-depth peak observed (committed size + staged
     // pushes, since the staged pushes are what would land at commit).
@@ -285,7 +303,11 @@ bool DRAMSim3Memory::is_idle() const {
     if (request_fifo_ && !request_fifo_->current_empty()) return false;
     if (mem_responses_ && !mem_responses_->current_empty()) return false;
     if (mem_write_acks_ && !mem_write_acks_->current_empty()) return false;
-    if (!pending_write_acks_.current().empty()) return false;
+    // Phase 6 (valiant-munching-pinwheel.md): pending_write_acks_ is a
+    // RegFifo; the committed slot is the live state, matching the rest
+    // of the FIFO discipline (staged pushes from this tick don't count
+    // until commit).
+    if (!pending_write_acks_.current_empty()) return false;
     if (read_request_.current().valid || read_request_.next().valid) return false;
     if (write_request_.current().valid || write_request_.next().valid) return false;
     for (const auto& a : read_assembly_.current()) {
@@ -296,7 +318,9 @@ bool DRAMSim3Memory::is_idle() const {
 
 size_t DRAMSim3Memory::in_flight_count() const {
     // A write is in flight from submit_write until its synthetic ack releases.
-    size_t n = pending_write_acks_.current().size();
+    // Phase 6: pending_write_acks_ is a RegFifo; current_size() is the
+    // committed count.
+    size_t n = pending_write_acks_.current_size();
     for (const auto& a : read_assembly_.current()) {
         if (a.active) ++n;
     }

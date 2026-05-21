@@ -632,9 +632,10 @@ unit), so the request FIFO presents the natural one-fabric-cycle CDC
 traversal latency that the prior single-`evaluate()` implementation
 collapsed into one body.
 
-The internal DRAM-scheduling state is wrapped in `Reg<T>` and enrolled
-in the class's `RegisteredStage` so `commit_all()` flips every
-sub-state in lockstep at the cycle boundary (six `Reg<T>` plus the two
+The internal DRAM-scheduling state is wrapped in `Reg<T>` /
+`RegFifo<T>` and enrolled in the class's `RegisteredStage` so
+`commit_all()` flips every sub-state in lockstep at the cycle boundary
+(five `Reg<T>`, one `RegFifo<T>`, plus the two
 `PulseReg<PendingMemoryRequest>` request slots, eight enrollments
 total):
 
@@ -655,10 +656,25 @@ total):
   reads via the one-line `next_request_stall()` forwarder — the same
   predicate the prior cross-module `Reg::next()` read computed, now
   expressed through the canonical primitive.
-- `pending_write_acks_` — `Reg<std::deque<PendingWriteAck>>`. Fabric half
-  appends one entry per `submit_write` (sorted by `release_dram_tick`,
-  submit order, constant latency); DRAM half front-drains released
-  entries into `mem_write_acks_`.
+- `pending_write_acks_` — `RegFifo<PendingWriteAck>`. Phase 6
+  (valiant-munching-pinwheel.md): converted from
+  `Reg<std::deque<PendingWriteAck>>`. The fabric half (`submit_write`,
+  called from `evaluate_fabric`) is the sole producer (`stage_push`
+  per submit, sorted by `release_dram_tick` — submit order, constant
+  latency); the DRAM half (`evaluate_dram` release-tick drain loop)
+  is the sole consumer (multi-`stage_pop` via the Phase-5a `pops_`
+  counter, peeking at `current()[pops_staged()]`). Ownership stays on
+  `DRAMSim3Memory` because the producer and consumer are sub-stages of
+  one class — the FIFO is not crossing a class boundary, only the
+  fabric/DRAM sub-stage boundary. Commit happens in the class's
+  ungated `commit_all()` so committed-state reads see start-of-tick
+  state, matching the rest of the FIFO discipline. The
+  commit-boundary staging introduces one fabric cycle of latency on
+  the submit→release-eligible path; in practice this is masked by the
+  much larger `write_commit_latency_tck_` DRAM-tick release latency
+  (default 30 DRAM ticks ≈ 11 fabric cycles at the 400/150 MHz ratio),
+  so all six workload benchmarks land byte-identical to the Phase-5
+  baseline.
 - `read_assembly_` — `Reg<std::vector<ReadAssembly>>`, sized to
   `num_mshrs` at construction / reset. Fabric half activates a slot on
   `submit_read`; DRAM half decrements `chunks_remaining` on each
@@ -728,7 +744,7 @@ FixedLatencyMemory's evaluate-time drain) are byte-identical: one
   handling non-integer clock ratios without long-run drift.
 - **Bounded request FIFO with reserved regions** (`dramsim3_request_fifo_depth`): logically split into a `num_mshrs * chunks_per_line` read region and a `write_buffer_depth * chunks_per_line` write region. `submit_read` only fails if the entire FIFO is full (architecturally impossible — at most `num_mshrs` reads can be in flight, and the read region holds exactly that many). `submit_write` returns `false` once the write region is full; `next_request_stall()` exposes the same condition as a COMBINATIONAL backward stall, and `L1Cache::drain_write_buffer` reads it before staging a write via `set_next_write_request`. `assert`s at both push sites convert any violation into an immediate failure.
 - **Two bounded completion queues**: read fills land on `responses_` (capacity `read_response_queue_capacity_ = num_mshrs`), populated by `on_read_complete`; write acks land on the separate `write_acks_` deque (capacity `write_ack_queue_capacity_ = max_outstanding_writes + chunks_per_line`), populated by the synthetic write-ack release in `evaluate()`. Each push site asserts against its bound. The `worst-case cache traffic` Catch2 case in `test_dramsim3_memory.cpp` drives peak production and verifies both bounds hold (snapshots via `max_observed_response_queue()` / `max_observed_write_ack_queue()`).
-- **Synthetic write acks**: write chunks are still issued to DRAMSim3 (bank/bus contention), but DRAMSim3's write callback is a no-op — it fires at submit+1 (a posted write, not durability), is address-only, and folds same-line writes. `submit_write` instead enqueues one `PendingWriteAck{line_addr, release_dram_tick}` per call; `evaluate()` promotes entries whose `release_dram_tick` has elapsed into `write_acks_`. Exactly one ack per `submit_write` — 1:1 with the cache's outstanding-write counter, no same-line folding. The release latency is `SimConfig::dramsim3_write_commit_latency_tck` DRAM cycles (default 30). `pending_write_acks_` is sorted by release tick, so `evaluate()` front-drains it.
+- **Synthetic write acks**: write chunks are still issued to DRAMSim3 (bank/bus contention), but DRAMSim3's write callback is a no-op — it fires at submit+1 (a posted write, not durability), is address-only, and folds same-line writes. `submit_write` instead stages one `PendingWriteAck{line_addr, release_dram_tick}` per call onto the `RegFifo<PendingWriteAck> pending_write_acks_`; `evaluate_dram` promotes entries whose `release_dram_tick` has elapsed into `mem_write_acks_`. Exactly one ack per `submit_write` — 1:1 with the cache's outstanding-write counter, no same-line folding. The release latency is `SimConfig::dramsim3_write_commit_latency_tck` DRAM cycles (default 30). `pending_write_acks_` is sorted by release tick, so `evaluate_dram` front-drains it (peek `current()[pops_staged()]`, `stage_pop` per release).
 - **Per-request latency tracking**: each `ReadAssembly` records its `submit_cycle` (sampled from a fabric-clock counter incremented in `evaluate()`); on the final chunk callback, the (`fabric_cycle_ - submit_cycle`) delta is accumulated into `Stats::external_read_latency_total` / `external_read_latency_count`. The averaged value is used to calibrate the `FixedLatencyMemory` default against representative DDR3 behavior.
 - **Chunked transfers**: `submit_read(line_addr, mshr_id)` allocates the
   per-MSHR `ReadAssembly` slot and pushes one chunk per
@@ -751,7 +767,8 @@ FixedLatencyMemory's evaluate-time drain) are byte-identical: one
   attempts `mem_->WillAcceptTransaction`, stages a `request_fifo_->stage_pop()`
   on success, and runs `mem_->ClockTick()` (which may invoke
   `on_read_complete` to stage `mem_responses_` pushes). After the loop,
-  front-drains `pending_write_acks_.next_mut()` for entries whose
+  front-drains `pending_write_acks_` (Phase 6: `RegFifo<PendingWriteAck>`,
+  peek `current()[pops_staged()]` / `stage_pop`) for entries whose
   `release_dram_tick` has elapsed and stages each onto `mem_write_acks_`.
 - **`reset()`**: `reset_all()` clears every enrolled Reg's `current_`
   AND `next_`, re-sizes `read_assembly_` to `cfg.num_mshrs`, clears the
