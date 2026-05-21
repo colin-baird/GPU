@@ -473,3 +473,24 @@ ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapsho
 **Latitude policy invocations**: none. Phase 9 is pure doc-sync; the file moves and comment rewrites change no observable behavior. ctest / benchmarks confirmed byte-identical.
 
 **Scope deviations / out-of-scope notes**: none. The CR #1/#2 deferred items were the entirety of Phase 9's scope; all three are resolved or closed by observation.
+
+### Final consolidation review (opus, pre-ship, Phases 1-9)
+
+- **Range:** `251a16a..08232a0` (11 commits including the two consolidation cleanups).
+- **Sign-off:** SHIP-READY-WITH-FOLLOWUPS. Every hard requirement passes; one minor doc-drift item flagged and resolved in this review's cleanup.
+- **Hard requirements all pass:**
+  - `current_mut(` absent from `sim/src/` and `sim/include/` live code.
+  - `WritebackArbiter::current_busy()` absent — renamed.
+  - lint clean under both `--skip-cross-module` and full modes.
+  - Path-based admission injection-test: scratch `bool test_injected_field_;` in `panic_controller.h` correctly flagged; reverted; lint clean.
+  - Remaining `// sim-instrumentation` annotations re-audited; all honest.
+  - Phase 5's `request_stall_` Wire listed in `timing_discipline.md` § Wire-reset convention (Top-of-evaluate row).
+  - ctest 31/31 pass.
+  - Six workload benchmarks byte-identical to the Phase-0 baseline (matmul 103157, gemv 6771, fla 2634, softmax 2475, embedding 49369, layernorm 9732).
+  - Per-phase findings entries verified against actual diffs (Phases 1/2/4/6/7 spot-checked).
+  - `UNTESTED.md` unchanged — regression-as-contract refactor with no new behavior to test-author against.
+- **Acted-on at final review (single one-line fix):** `timing_discipline.md:296-299` listed `dram_ticks_` and `fifo_total_pushes_` as live `// sim-instrumentation` examples — both now `Reg<T>` since Phases 2/3. Replaced with currently-valid examples (`fabric_cycle_`, peak counters, `TimingModel::cycle_`, `ChromeTraceWriter` bookkeeping) plus a "formerly cited" note explaining the migration. Bundled into the final-review commit.
+- **Dead code:** none. Historical-context comments (e.g. "renamed from current_busy()" in `writeback_arbiter.h:45`, Phase-2 prose in `dramsim3_memory.h:25-37`) are deliberate provenance and remain.
+- **API sprawl:** none.
+
+**Result.** The valiant-munching-pinwheel post-audit cleanup is ship-ready. All eight audit findings are closed: PanicController wrapped; DRAMSim3 CDC counters honest; LDST issue-gate counters honest; WritebackArbiter accessor honest; cache write-region stall through `Wire<bool>`; `pending_write_acks_` through `RegFifo<T>`; FetchStage flush-Wire convention uniform; lint scope-gate bootstrap paradox closed. The strict-compliance taxonomy now mechanically catches the shape of gap that originally let PanicController slip past.

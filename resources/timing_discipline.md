@@ -294,9 +294,14 @@ The strict-compliance lint (Phase 7 of
 annotation forms that exempt a plain field from primitive-wrapping:
 
 - `// sim-instrumentation` — observational counter with no
-  clocked-hardware analog (e.g. `dramsim3_memory.cpp`'s `fabric_cycle_`
-  / `dram_ticks_` / peak-queue counters; the LdStUnit
-  `fifo_total_pushes_` monotonic accumulator).
+  clocked-hardware analog (e.g. `DRAMSim3Memory`'s `fabric_cycle_` and
+  `max_response_queue_` / `max_write_ack_queue_` peak counters;
+  `TimingModel::cycle_` and `trace_metadata_written_`;
+  `ChromeTraceWriter`'s file-handle bookkeeping fields). Note:
+  `dram_ticks_` and `fifo_total_pushes_` / `ldst_issued_total_` were
+  formerly cited here but were promoted to `Reg<T>` in
+  `valiant-munching-pinwheel.md` Phases 2-3 once the audit showed they
+  drive cycle-level scheduling, not observability.
 - `// test-only-override` — test-fixture hook (e.g.
   `FetchStage::redirect_override_`, the various `*_override_` flags).
 - `// back-pointer` — wiring to another component, nullptr-tolerant
