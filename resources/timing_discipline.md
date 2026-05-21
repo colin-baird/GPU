@@ -312,6 +312,24 @@ of these annotations OR be a primitive, reference, or const-qualified.
 Legacy annotation forms (`// staging`, `// scratch`, `// internal
 scheduling`) are explicitly rejected.
 
+**Scope-gate admission** (Phase 8 of
+`project-plans/valiant-munching-pinwheel.md`). The lint's
+`_class_holds_timing_state()` admits a class to the strict-taxonomy
+rule by any of three clauses: (1) it derives `RegisteredStage`,
+(2) it holds at least one primitive (`Reg<T>` / `RegFifo<T>` /
+`PulseReg<T>` / `Wire<T>`) member, OR (3) it is declared with the
+`class` keyword AND its header lives under
+`sim/include/gpu_sim/timing/`. Clause (3) closes a bootstrap paradox:
+a fully-unmigrated class with no primitives AND no `RegisteredStage`
+derivation (the pre-Phase-1 `PanicController` shape) was previously
+invisible to the rule designed to force its migration. `struct`-
+declared types in the timing dir (`MemoryRequest`, `BufferEntry`,
+`MSHREntry`, `GatherClaimRequest`, the various trace snapshots, etc.)
+are POD value containers by project convention and are skipped by
+clause (3); a `struct` that grows clocked-hardware state should be
+promoted to a `class` (and ideally derive `RegisteredStage`) before
+falling under the rule.
+
 **`InstructionBuffer::commit(bool flush_request)`** is the only
 parameter-taking `commit()` in the timing model — a deliberate
 ergonomic exception because `InstructionBuffer` is not a

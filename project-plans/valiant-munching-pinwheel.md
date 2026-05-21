@@ -403,3 +403,49 @@ This mirrors `TimingModel::tick()`'s pattern at `timing_model.cpp:405` (top-of-t
   - `perf_sim_arch.md:424` snapshot-helpers list referenced `current_busy()` — updated to `next_busy()` with the rename rationale inline.
 - **Deferred (Phase 9 doc-sync):**
   - `dramsim3_memory.h:35-39` class-doc summary lists `pending_write_acks_` among `Reg<T>`-wrapped members; it's `RegFifo<PendingWriteAck>` since Phase 6. Per-member comment is correct; the class-level summary overgeneralizes. Phase 9 doc-sync will tighten.
+
+### Phase 8 — Lint hardening (Gap #1 scope-gate fix) (2026-05-20)
+
+**Delta**: byte-identical to baseline across all six workload benchmarks.
+
+```
+matmul:                  103157   (Δ 0)
+gemv:                      6771   (Δ 0)
+fused_linear_activation:   2634   (Δ 0)
+softmax_row:               2475   (Δ 0)
+embedding_gather:         49369   (Δ 0)
+layernorm_lite:            9732   (Δ 0)
+```
+
+ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapshot`).
+
+**Change**: extended `tools/lint_timing_naming.py` `_class_holds_timing_state()` with a third admission clause: a class declared with the `class` keyword (not `struct`) whose source path is under `DEFAULT_HEADER_DIR` (`sim/include/gpu_sim/timing/`) is now admitted to the strict-taxonomy check even when it derives nothing from `RegisteredStage` AND holds no primitive (`Reg<T>` / `RegFifo<T>` / `PulseReg<T>` / `Wire<T>`) member. The pre-existing two admission clauses (derives `RegisteredStage`, or holds a primitive) remain unchanged. The function's signature gained an optional `path: Path | None = None` parameter; the single call site in `_check_strict_taxonomy` now passes `path` through. The lint's module docstring and `resources/timing_discipline.md` § Sim-instrumentation gained paragraphs describing the path-based admission.
+
+**Design decisions**:
+- **Limited to `class` declarations, not `struct`s**. A naive "any class/struct declared in the timing dir" admission surfaced 157 findings — almost all on POD value `struct`s (`MemoryRequest`, `BufferEntry`, `MSHREntry`, `GatherClaimRequest`, `WarpTraceSnapshot`, `DispatchInput`, `IssueOutput`, `CycleTraceSnapshot`, ~30 distinct types). These are by-convention POD containers: their plain fields are payload data, not state-machine state, and demanding a primitive-wrap or per-field annotation across that surface would be punitive without revealing any real discipline gap. The plan's intent ("a future fully-unmigrated class on day one") is satisfied by limiting clause (3) to `class` declarations — the pre-Phase-1 `PanicController` was a `class`, and any future state-machine-shaped subject of the same audit will be a `class` too. POD structs that grow clocked-hardware state should be promoted to a `class` (and ideally derive `RegisteredStage`) before falling under the rule. `ClassInfo` gained an `is_struct: bool` field tracked during parsing.
+- **`Path.is_relative_to` chosen over manual prefix-matching**. Python 3.9+ provides `Path.is_relative_to`; the repo's Python is 3.11+, so the cleaner API is available. The try/except around the call defends against `AttributeError` (older Python) and `ValueError` (the documented exception in older 3.9 implementations); on either failure the clause is silently skipped, which is the right fallback (the prior two clauses still drive the admission).
+- **Per-field annotations on the four genuine internals**. The lint hardening surfaced seven legitimate findings that needed disposition:
+  - `RegFifo<T>::queue_` / `staged_pushes_` / `pops_` / `port_claimed_` in `reg.h:249-252`: these are the internals of the `RegFifo<T>` primitive **itself**, not state to be wrapped in another primitive. Annotated each with `// timing-naming-allow: RegFifo internal — <role>` so the rule honestly records why the wrap requirement does not recurse.
+  - `RegisteredStage::regs_` in `reg.h:314`: the enrollment registry of the mixin that implements the rule's enforcement mechanism. Same disposition — `// timing-naming-allow: RegisteredStage internal — enrollment registry`.
+  - `ChromeTraceWriter::path_` / `first_event_` / `finalized_` in `timing_trace.h:126-128`: I/O sink bookkeeping for the Chrome / Perfetto trace exporter. Not clocked-hardware state; the writer evolves as `write_*` methods are called, not as cycles tick. Annotated `// sim-instrumentation` (consistent with the existing `fabric_cycle_` / `dram_ticks_` peak-counter pattern in `dramsim3_memory.h`), since the trace writer is genuinely observational tooling. `ChromeTraceWriter::out_` is an `std::ofstream` and falls under the existing "sub-object owns its own state" carve-out — no annotation needed.
+
+**Injection-and-revert verification** (load-bearing test that the lint fix works):
+1. Created a scratch header `/workspace/sim/include/gpu_sim/timing/dummy_lint_test.h` containing `class DummyLintTest { ... bool state_ = false; };` — a `class` (not `struct`) with no primitives and no `RegisteredStage` derivation. Ran `python3 tools/lint_timing_naming.py --skip-cross-module --report-only`; the lint flagged `DummyLintTest::state_` with the strict-compliance error ("plain field of a timing-model state-holding class must be wrapped in a primitive ... or annotated with one of: ..."). **Confirms clause (3) catches the pre-Phase-1 `PanicController` shape.**
+2. Edited the same scratch header to declare the type as `struct DummyLintTestStruct { bool state = false; };` instead. Re-ran the lint; clean. **Confirms the `class`-only restriction prevents the POD-struct false-positive surface.**
+3. Deleted the scratch header. Re-ran the lint; clean.
+4. Injected `bool test_injected_field_ = false;` into the real `PanicController` between `Reg<uint32_t> panic_cause_{0};` and `// Phase 6 wiring-based drained query.`. Ran the lint; flagged `PanicController::test_injected_field_:71` with the same strict-compliance error. (`PanicController` is already admitted by clauses (1) and (2) post-Phase-1, so this test exercises the same code path the pre-Phase-1 shape would have hit via clause (3) — confirms the per-field rule fires for the real class on a real plain-field violation.)
+5. Reverted the injection. Re-ran the lint; clean.
+
+**False positives surfaced** (handled during this phase, not deferred): seven, all in two files (`reg.h` and `timing_trace.h`), all classified as genuine internals of either (a) the primitive implementations themselves or (b) trace-export I/O bookkeeping. Annotated per the strict-compliance taxonomy as documented in the design-decisions section above. No `// timing-naming-allow:` was used as an escape hatch for a real state-bearing field; every annotation is honest.
+
+**Files modified**:
+- `tools/lint_timing_naming.py` — `_class_holds_timing_state` gains optional `path` parameter and the path-based admission clause (limited to `class`-keyword declarations); `ClassInfo` gains `is_struct` field; parser captures the keyword used to declare each type; `_check_strict_taxonomy` passes `path` through; module docstring's "two state-shape rules" preamble gains a new paragraph on the strict-compliance taxonomy and path-based admission.
+- `sim/include/gpu_sim/timing/reg.h` — four `// timing-naming-allow: <reason>` annotations on `RegFifo<T>` internals (`queue_`, `staged_pushes_`, `pops_`, `port_claimed_`) and one on `RegisteredStage::regs_`. Block comments above each region explain the rationale (the primitives implement the rule's enforcement mechanism; the wrap requirement cannot recurse onto them).
+- `sim/include/gpu_sim/timing/timing_trace.h` — `// sim-instrumentation` annotations on `ChromeTraceWriter::path_` / `first_event_` / `finalized_`, with a leading comment block clarifying that the trace writer is an I/O sink, not a clocked-hardware stage.
+- `resources/timing_discipline.md` — § Sim-instrumentation and other deliberate non-state members gains a "Scope-gate admission" paragraph documenting the three admission clauses (RegisteredStage / primitive / path + class-keyword) and the `struct`-vs-`class` distinction.
+
+**Latitude policy invocations**: none. The lint extension was predicted byte-identical (it touches only the linter and per-field annotations; no C++ code semantics changed). The build/test/benchmark sweep landed byte-identical on the first run.
+
+**Scope deviations / out-of-scope notes**: none. The path-based admission was implemented exactly as planned. The plan's note about other classes (`PipelineStage`, `ExternalMemoryInterface`, `ExecutionUnit`, `BranchPredictor`) passing cleanly was verified empirically — they have no fields under the per-field check (`PipelineStage` is an abstract base; `BranchPredictor` declares only a pure-virtual interface; etc.) and the lint emits no findings on them. The plan's "Naturally skippable classes ... continue to pass" prediction held. The audit's lint-gap findings #2-#8 (annotation-honesty, accessor-body inspection, "backward stalls must use `Wire<T>`" rule, FIFO-shape ambiguity, etc.) remain out of scope for Phase 8 as planned — they would require structural lint extensions beyond the scope-gate fix and are tracked in the audit's "Why the lint missed it" column rather than this plan's phasing.
+
+**Related lint gap noted (not fixed)**: the `is_relative_to` path-based admission relies on `path.resolve()` returning the lint-tree path. On a hypothetical symlink configuration where a header in the timing dir is symlinked from elsewhere, `.resolve()` would follow the symlink and the admission could miss. The repo does not currently use such a layout; if it ever does, the admission logic should be revisited. Trivial to mention but not blocking.

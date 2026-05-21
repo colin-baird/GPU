@@ -246,10 +246,14 @@ public:
     }
 
 private:
-    std::deque<T> queue_;
-    std::deque<T> staged_pushes_;
-    std::uint32_t pops_ = 0;
-    bool port_claimed_ = false;
+    // RegFifo<T> implements the commit-disciplined FIFO primitive itself; these
+    // fields ARE its register-shaped state, not state to be wrapped in another
+    // register. Exempting them keeps the strict-compliance rule honest (the
+    // primitive's implementation cannot recursively wrap itself).
+    std::deque<T> queue_;          // timing-naming-allow: RegFifo internal — committed state
+    std::deque<T> staged_pushes_;  // timing-naming-allow: RegFifo internal — staged push buffer
+    std::uint32_t pops_ = 0;       // timing-naming-allow: RegFifo internal — staged pop counter
+    bool port_claimed_ = false;    // timing-naming-allow: RegFifo internal — single-pusher port latch
 };
 
 // A combinational backward signal: asserted by a downstream stage during its
@@ -311,7 +315,10 @@ protected:
     }
 
 private:
-    std::vector<RegBase*> regs_;
+    // The RegisteredStage mixin owns the enrolled-register list. It is itself
+    // a primitive's implementation detail (the discipline rule's enforcement
+    // mechanism), not state to be wrapped in another register.
+    std::vector<RegBase*> regs_;   // timing-naming-allow: RegisteredStage internal — enrollment registry
 };
 
 } // namespace gpu_sim

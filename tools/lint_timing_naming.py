@@ -54,6 +54,24 @@ phase of `project-plans/shiny-meandering-pine.md`):
   module classes held as members are flagged as candidates for the
   post-wired-pointer rule (human decides).
 
+  *Strict-compliance taxonomy* (Phase 7 of
+  `sparkling-dazzling-starfish.md`; scope-gate extended in Phase 8 of
+  `valiant-munching-pinwheel.md`) — every plain field of a timing-model
+  state-holding class must either be a primitive (`Reg<T>` /
+  `RegFifo<T>` / `PulseReg<T>` / `Wire<T>`), be a reference, be const-
+  qualified, OR carry one of the recognized annotations
+  (`// sim-instrumentation`, `// test-only-override`, `// back-pointer`,
+  `// config`, `// timing-naming-allow: <reason>`). A class is admitted
+  to the rule by any of three clauses: (1) it derives `RegisteredStage`,
+  (2) it holds at least one primitive member, OR (3) it is declared with
+  the `class` keyword AND lives under `sim/include/gpu_sim/timing/`.
+  Clause (3) closes a bootstrap paradox where a fully-unmigrated class
+  (no primitives, no `RegisteredStage` derivation) was previously
+  invisible to the rule designed to force its migration; the audit-
+  surfaced pre-Phase-1 `PanicController` was the canonical instance.
+  `struct`-declared types are skipped because they are POD value
+  containers by project convention (MemoryRequest, BufferEntry, etc.).
+
   *Cross-module-read layer* (Phase 10F) — a libclang pass over the
   timing `.cpp` translation units. It finds every cross-module
   `other->next_*()` member-call read and classifies it by dataflow
@@ -348,6 +366,13 @@ class ClassInfo:
     # (name, line, type, access)
     bases: list[str] = field(default_factory=list)
     # base class names captured from the class header line
+    is_struct: bool = False
+    # True if declared with `struct`, False for `class`. The strict-
+    # taxonomy path-based admission clause (Phase 8 of
+    # `valiant-munching-pinwheel.md`) is limited to `class` declarations
+    # — `struct`s in the timing dir are POD value types (MemoryRequest,
+    # BufferEntry, MSHREntry, etc.) and would otherwise drown the lint
+    # in noise about expected POD fields.
 
 
 # Regex to capture a public const accessor's signature. Captures:
@@ -485,10 +510,13 @@ def _parse_header(path: Path) -> list[ClassInfo]:
                                    and ":" not in compact
                                    and compact.rstrip().endswith(";"))
                 if not is_forward_decl:
-                    cls = ClassInfo(name=m.group(1), start_line=i + 1)
+                    kw = compact.split()[0]
+                    cls = ClassInfo(
+                        name=m.group(1), start_line=i + 1,
+                        is_struct=(kw == "struct"),
+                    )
                     cls_brace_open = None
                     # Default access depends on keyword.
-                    kw = compact.split()[0]
                     access = "public" if kw == "struct" else "private"
                     # Capture base classes — header line may continue
                     # onto subsequent lines until the opening brace, so
@@ -956,13 +984,35 @@ def _is_plain_data_type(type_: str) -> bool:
     return bool(_PLAIN_DATA_TYPE_RE.match(type_))
 
 
-def _class_holds_timing_state(cls: ClassInfo) -> bool:
+def _class_holds_timing_state(cls: ClassInfo, path: Path | None = None) -> bool:
     """True iff this class is a timing-model state holder.
 
-    A class is in scope for the strict-compliance taxonomy if it derives
-    `RegisteredStage` OR holds at least one primitive (Reg/RegFifo/
-    PulseReg/Wire) member. Pure POD value structs (MemoryRequest,
-    BufferEntry, etc.) hold no primitives and are out of scope.
+    A class is in scope for the strict-compliance taxonomy if any of:
+      (1) it derives `RegisteredStage`;
+      (2) it holds at least one primitive (Reg/RegFifo/PulseReg/Wire)
+          member;
+      (3) it is declared with the `class` keyword (not `struct`) AND
+          its declaration lives under `DEFAULT_HEADER_DIR`
+          (`sim/include/gpu_sim/timing/`).
+
+    Clause (3) closes a bootstrap paradox surfaced by the
+    `valiant-munching-pinwheel.md` audit: a fully-unmigrated class with
+    no primitives AND no `RegisteredStage` derivation (the pre-Phase-1
+    `PanicController` shape) was previously invisible to the strict-
+    taxonomy check designed to force its migration. Path-based admission
+    guarantees that any `class` declared in a timing-model header is
+    evaluated by the rule on day one, even if it currently holds no
+    primitives.
+
+    `struct`-declared types in the timing dir (MemoryRequest, BufferEntry,
+    MSHREntry, GatherClaimRequest, WarpTraceSnapshot, etc.) are POD value
+    containers by convention; they are admitted only via clauses (1) and
+    (2). A `struct` that grows clocked-hardware state should be promoted
+    to a `class` (and ideally derive `RegisteredStage`) before falling
+    under the strict-compliance rule.
+
+    `path` may be `None` for callers that don't track the source file;
+    those callers skip the path-based admission clause.
     """
     if "RegisteredStage" in cls.bases:
         return True
@@ -971,6 +1021,15 @@ def _class_holds_timing_state(cls: ClassInfo) -> bool:
             return True
         if re.search(r"\bWire\s*<", type_):
             return True
+    if path is not None and not cls.is_struct:
+        try:
+            if path.resolve().is_relative_to(DEFAULT_HEADER_DIR.resolve()):
+                return True
+        except (AttributeError, ValueError):
+            # is_relative_to raises ValueError on older Python or
+            # AttributeError on missing methods; in either case the
+            # path-based admission is unavailable.
+            pass
     return False
 
 
@@ -996,7 +1055,7 @@ def _check_strict_taxonomy(
     `// internal scheduling counter`) is flagged separately so it can be
     migrated to one of the recognized forms.
     """
-    if not _class_holds_timing_state(cls):
+    if not _class_holds_timing_state(cls, path):
         return
     for (name, line, type_, _access) in cls.fields:
         line_text = header[line - 1]

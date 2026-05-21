@@ -122,10 +122,14 @@ public:
     void finalize();
 
 private:
+    // ChromeTraceWriter is an I/O sink for the Chrome / Perfetto trace
+    // exporter — not a clocked-hardware stage. Its fields are file-handle
+    // bookkeeping, not pipeline state; the strict-compliance taxonomy's
+    // primitive-wrap requirement does not apply.
     std::ofstream out_;
-    std::string path_;
-    bool first_event_ = true;
-    bool finalized_ = false;
+    std::string path_;              // sim-instrumentation
+    bool first_event_ = true;       // sim-instrumentation
+    bool finalized_ = false;        // sim-instrumentation
 
     void begin_event();
     static void write_escaped(std::ostream& out, const std::string& value);
