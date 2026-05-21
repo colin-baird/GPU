@@ -421,7 +421,7 @@ Fixed-priority writeback arbitration among execution units and the load gather b
 - **`next_writeback_stall()`**: the COMBINATIONAL-backward writeback stall. Phase 7: backed by `Wire<bool> writeback_stall_`; the public accessor is a one-line forwarder to `writeback_stall_.value()`. Reset at the top of every `evaluate()` via `writeback_stall_.reset()`; `drive(true)` when a load preempts a fixed-latency unit. Read same-cycle by the five execution units and `OperandCollector` (in their `commit()`) and by `WarpScheduler` (in `evaluate()`) — they self-gate.
 - **`commit()`**: flips the committed-entry slot (`committed_ = pending_commit_`).
 - **`current_committed_entry()`**: the writeback that happened this cycle (for trace/stats).
-- **Snapshot helpers**: `current_busy()`, `ready_source_count()`.
+- **Snapshot helpers**: `next_busy()` (renamed from `current_busy()` in valiant-munching-pinwheel.md Phase 4 — the body reads `entry_.next()`, so the cycle prefix now matches; legal because wb_arbiter is sweep-position #1 and every consumer is downstream), `ready_source_count()`.
 
 `include/gpu_sim/timing/execution_unit.h` also defines **`QueuedWritebackSource`**, a tiny FIFO-backed `ExecutionUnit` implementation retained for tests and generic writeback-source scenarios. The LD/ST writeback source in production wiring is the `LoadGatherBufferFile` (see below).
 

@@ -81,8 +81,9 @@ private:
     //   - evaluate() sets entry_.next_ (the staged "about-to-commit" slot).
     //   - commit() flips current_ = next_ (via commit_all()).
     //   - current_committed_entry() reads entry_.current().
-    //   - current_busy() reads entry_.next() intra-class (the "winner picked
-    //     this cycle" signal).
+    //   - next_busy() reads entry_.next() (the "winner picked this cycle"
+    //     signal — COMBINATIONAL backward, since wb_arbiter is sweep-
+    //     position #1 and every consumer is downstream).
     Reg<std::optional<WritebackEntry>> entry_;
     // Phase 7: COMBINATIONAL-backward writeback stall, wrapped as Wire<bool>.
     // drive(true) on a load-vs-fixed preempt; reset() at the top of every

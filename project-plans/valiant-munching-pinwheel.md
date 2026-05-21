@@ -392,3 +392,14 @@ This mirrors `TimingModel::tick()`'s pattern at `timing_model.cpp:405` (top-of-t
 **Latitude policy invocations**: none. The cutover was predicted byte-identical (production unaffected; only one test fixture exercised the removed branch and was migrated to the wire-the-Wire pattern) and landed byte-identical on the first build. No fidelity deltas to triage. The Type-A vs Type-B fixture audit was structural (does the test call any redirect-triggering API on the FetchStage, and does it assert about the buffer state after?) — eleven of twelve answered "no" to either question, leaving exactly one to migrate. No judgment-call ambiguity surfaced.
 
 **Scope deviations / out-of-scope notes**: none. Only `apply_redirect()`'s nullptr fallback and the one Type-B test fixture were touched. The audit's findings #1–#7 were addressed in Phases 1–6; #8 (this phase) closes the borderline-item list. The lint-hardening Phase 8 and doc-sync Phase 9 remain.
+
+### Consolidation review #2 (opus, Phases 4-7)
+
+- **Range:** `09181a3..22511cd`.
+- **Sign-off:** clean. Two act-on-now items (small comment / doc-string drift from the Phase 4 rename), one defer-to-Phase-9 doc-sync item.
+- **Verification spot-checks (no findings):** Wire-reset placements consistent with the convention table; the old `next_request_stall()` body predicate is now only inside `evaluate_fabric`'s `drive(true)` conditional (no out-of-line method-body duplication); `pending_write_acks_` multi-pop loop structurally identical to the `dramsim3_request_fifo_` consumer; `WritebackArbiter::next_busy()` rename touched all call sites; no `current_busy` body-vs-name mismatches elsewhere in the codebase (every other `current_busy()` reads `.current()` honestly); benchmarks byte-identical to baseline at HEAD `22511cd`.
+- **Acted-on (bundled into one cleanup commit before Phase 8):**
+  - Comment inside `writeback_arbiter.h` referenced `current_busy()` — updated to `next_busy()` and re-classified the read as COMBINATIONAL backward.
+  - `perf_sim_arch.md:424` snapshot-helpers list referenced `current_busy()` — updated to `next_busy()` with the rename rationale inline.
+- **Deferred (Phase 9 doc-sync):**
+  - `dramsim3_memory.h:35-39` class-doc summary lists `pending_write_acks_` among `Reg<T>`-wrapped members; it's `RegFifo<PendingWriteAck>` since Phase 6. Per-member comment is correct; the class-level summary overgeneralizes. Phase 9 doc-sync will tighten.
