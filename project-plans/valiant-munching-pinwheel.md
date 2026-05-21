@@ -449,3 +449,27 @@ ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapsho
 **Scope deviations / out-of-scope notes**: none. The path-based admission was implemented exactly as planned. The plan's note about other classes (`PipelineStage`, `ExternalMemoryInterface`, `ExecutionUnit`, `BranchPredictor`) passing cleanly was verified empirically — they have no fields under the per-field check (`PipelineStage` is an abstract base; `BranchPredictor` declares only a pure-virtual interface; etc.) and the lint emits no findings on them. The plan's "Naturally skippable classes ... continue to pass" prediction held. The audit's lint-gap findings #2-#8 (annotation-honesty, accessor-body inspection, "backward stalls must use `Wire<T>`" rule, FIFO-shape ambiguity, etc.) remain out of scope for Phase 8 as planned — they would require structural lint extensions beyond the scope-gate fix and are tracked in the audit's "Why the lint missed it" column rather than this plan's phasing.
 
 **Related lint gap noted (not fixed)**: the `is_relative_to` path-based admission relies on `path.resolve()` returning the lint-tree path. On a hypothetical symlink configuration where a header in the timing dir is symlinked from elsewhere, `.resolve()` would follow the symlink and the admission could miss. The repo does not currently use such a layout; if it ever does, the admission logic should be revisited. Trivial to mention but not blocking.
+
+### Phase 9 — Doc-sync (2026-05-20)
+
+**Delta**: byte-identical to baseline. ctest 31/31 pass. lint clean.
+
+**Three drift items from the consolidation reviews resolved:**
+
+1. **`dramsim3_memory.h` class-doc summary (CR #2 deferred item).** Pre-Phase-9, the class-level docstring at lines 35-39 still described the internal scheduling state as "wrapped in `Reg<T>`" — but Phase 6 promoted `pending_write_acks_` to `RegFifo<PendingWriteAck>`. The summary now enumerates the per-member types honestly (Reg<T> for read_assembly_/read_chunk_to_mshr_/write_chunks_in_fifo_/phase_/dram_ticks_; RegFifo<T> for pending_write_acks_) with a pointer to valiant-munching-pinwheel.md Phase 2 (phase_/dram_ticks_) and Phase 6 (pending_write_acks_).
+
+2. **`dramsim3_memory.h` "Simulator instrumentation" block-heading drift (CR #1 deferred item).** Pre-Phase-9, `dram_ticks_` (now a `Reg<size_t>`) sat under the "Simulator instrumentation (not modeled clocked hardware)" block heading — structurally false since Phase 2. Moved `dram_ticks_` to sit immediately under `phase_` in the "Internal scheduling state" region (the architectural CDC-state region), with a comment noting the deliberate placement. The instrumentation block heading is now structurally honest again (`fabric_cycle_`, `max_response_queue_`, `max_write_ack_queue_` remain genuine sim-instrumentation).
+
+3. **`panic_controller.h` vs `warp_scheduler.h` back-pointer annotation style.** Inspected — both styles (`// back-pointer` and `// config (back-pointer)`) exist in `warp_scheduler.h` itself, so the codebase is already mixed and the lint accepts both. No normalization needed; the CR #1 deferred item is closed by observation.
+
+**Key References entry added** to `.claude/CLAUDE.md` (== `AGENTS.md` via symlink), summarizing what each phase closed in this plan. Mirrors the entry format used by `sparkling-dazzling-starfish.md`.
+
+**Other doc artifacts already current**: `resources/timing_discipline.md` had per-boundary inventory rows 14 (Phase 4), 15 (Phase 5), § Setter nullptr-tolerance (Phase 7) and the strict-taxonomy scope-gate paragraph (Phase 8) updated by the relevant phases. `resources/perf_sim_arch.md` had per-stage "key types" subsections updated incrementally as each Reg/RegFifo/Wire landed. `resources/cpp_coding_standard.md` and `README.md` describe primitives and discipline at the abstraction level Phases 1-8 didn't disturb — no edits needed.
+
+**Files modified**:
+- `sim/include/gpu_sim/timing/dramsim3_memory.h` — class-doc summary updated for the RegFifo type; `dram_ticks_` moved under `phase_` (architectural CDC region); "Simulator instrumentation" block heading now structurally accurate again.
+- `.claude/CLAUDE.md` — Key References entry pointing at this plan, summarizing each phase's closure.
+
+**Latitude policy invocations**: none. Phase 9 is pure doc-sync; the file moves and comment rewrites change no observable behavior. ctest / benchmarks confirmed byte-identical.
+
+**Scope deviations / out-of-scope notes**: none. The CR #1/#2 deferred items were the entirety of Phase 9's scope; all three are resolved or closed by observation.

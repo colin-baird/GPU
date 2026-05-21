@@ -31,12 +31,16 @@ namespace gpu_sim {
 // TimingModel::tick()'s sweep. request_fifo_ moved to TimingModel as a
 // RegFifo<DRAMSim3PendingChunk> committed in the dedicated ungated
 // cross-stage pass; the fabric-clock half stages chunk pushes, the
-// DRAM-clock half stages chunk pops. The internal scheduling state
-// (read_assembly_, read_chunk_to_mshr_, pending_write_acks_,
-// write_chunks_in_fifo_) is now wrapped in Reg<T> and enrolled in the
-// class's RegisteredStage so commit_all() flips each at the cycle
-// boundary; fabric/DRAM partitioning is enforced by call discipline (each
-// member is mutated only by the half that owns it). The shared
+// DRAM-clock half stages chunk pops. The internal scheduling state is
+// enrolled in the class's RegisteredStage so commit_all() flips each at
+// the cycle boundary: read_assembly_, read_chunk_to_mshr_,
+// write_chunks_in_fifo_, phase_, and dram_ticks_ are Reg<T> (the last
+// two wrapped in valiant-munching-pinwheel.md Phase 2);
+// pending_write_acks_ is a RegFifo since valiant-munching-pinwheel.md
+// Phase 6 (fabric stage_push, DRAM stage_pop, one-fabric-cycle CDC
+// latency consistent with the rest of the fabric/DRAM boundary).
+// Fabric/DRAM partitioning is enforced by call discipline (each member
+// is mutated only by the half that owns it). The shared
 // PulseReg<PendingMemoryRequest> request slots (read_request_,
 // write_request_) live on the fabric half. Completion responses /
 // write-acks stage onto the TimingModel-owned cross-stage RegFifos
@@ -222,6 +226,17 @@ private:
     // wrapped per valiant-munching-pinwheel.md Phase 2.
     Reg<double> phase_;
 
+    // Total DRAMSim3 ClockTicks issued since construction or last reset.
+    // The DRAM cycle counter that gates write-ack release timing:
+    // `submit_write` reads start-of-tick `dram_ticks_.current()` to schedule
+    // a synthetic ack at `+ write_commit_latency_tck_`, and the DRAM-half
+    // release-tick gate (`release_dram_tick <= dram_ticks_`) reads the
+    // just-incremented staged value via `.next()`. Wrapped per
+    // valiant-munching-pinwheel.md Phase 2. Lives here (with phase_, not
+    // under the "Simulator instrumentation" heading) because both are
+    // architectural CDC scheduling state.
+    Reg<size_t> dram_ticks_;
+
     // ── Internal scheduling state ──────────────────────────────────────────
     //
     // Phase 5 (sparkling-dazzling-starfish.md): the cross-stage request
@@ -302,14 +317,6 @@ private:
     // (submit→response) can be accumulated into Stats on completion.
     uint64_t fabric_cycle_ = 0;     // sim-instrumentation
 
-    // Total DRAMSim3 ClockTicks issued since construction or last reset.
-    // This is the DRAM cycle counter that gates write-ack release timing:
-    // `submit_write` reads start-of-tick `dram_ticks_.current()` to schedule
-    // a synthetic ack at `+ write_commit_latency_tck_`, and the DRAM-half
-    // release-tick gate (`release_dram_tick <= dram_ticks_`) reads the
-    // just-incremented staged value via `.next()`. Wrapped per
-    // valiant-munching-pinwheel.md Phase 2.
-    Reg<size_t> dram_ticks_;
     // Peak queue depths observed; used by tests to assert the architectural
     // bounds are respected under stress.
     size_t max_response_queue_ = 0; // sim-instrumentation
