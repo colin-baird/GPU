@@ -108,12 +108,22 @@ TEST_CASE("FetchStage: redirect flushes buffered state for a warp", "[timing]") 
     warps[0].instr_buffer.push(BufferEntry{});
 
     FetchStage fetch(1, warps.data(), imem, predictor, stats);
+    // Phase 7 (valiant-munching-pinwheel.md): the apply_redirect() nullptr
+    // fallback is gone — production routes the flush through this Wire and
+    // the per-warp instr_buffer.commit(flush_bit) at end-of-tick. This
+    // fixture asserts the buffer is cleared after a redirect, so it wires
+    // the Wire and drives the per-warp commit, mirroring TimingModel::tick().
+    Wire<std::array<bool, MAX_WARPS>> flush_wire;
+    fetch.set_instr_buffer_flush_request(&flush_wire);
+
     // Phase 2 (close-the-Reg-family-migration): pc_ / active_ are Reg<T>;
     // drive seed_next/commit on the warp alongside fetch.evaluate/commit
     // (the existing pattern used for Scoreboard / BranchShadowTracker).
+    flush_wire.reset();
     warps[0].seed_next();
     fetch.evaluate();
     fetch.commit();
+    warps[0].instr_buffer.commit(flush_wire.value()[0]);
     warps[0].commit();
 
     REQUIRE(fetch.current_output().has_value());
@@ -124,9 +134,11 @@ TEST_CASE("FetchStage: redirect flushes buffered state for a warp", "[timing]") 
     // at the top of its evaluate()). evaluate() applies the flush; commit()
     // flips the (now-empty) output register.
     fetch.set_redirect_request_override(true, 0, 16);
+    flush_wire.reset();
     warps[0].seed_next();
     fetch.evaluate();
     fetch.commit();
+    warps[0].instr_buffer.commit(flush_wire.value()[0]);
     warps[0].commit();
     fetch.clear_redirect_request_override();
 

@@ -280,10 +280,12 @@ Every back-pointer setter on a stage class (`set_addr_gen_fifo`,
 legacy non-faithful path.** A test fixture that omits the setter sees
 the consume call become a no-op (e.g. `current_has_response()`
 returns false; the eligibility mask becomes zero; the flush wire
-becomes inert). The single exception today is
-`FetchStage::set_instr_buffer_flush_request` whose nullptr branch
-falls back to an immediate `instr_buffer.flush()` — a known fidelity-
-risk pattern documented for migration to the strict no-op convention.
+becomes inert). The convention is now uniformly enforced across every
+setter: the prior `FetchStage::set_instr_buffer_flush_request` carve-
+out (an immediate `instr_buffer.flush()` fallback) was hard-cut over
+to a no-op in Phase 7 of `valiant-munching-pinwheel.md`. Fixtures
+that exercise redirect-flush behavior wire the Wire explicitly and
+drive the per-warp `instr_buffer.commit(flush_bit)` themselves.
 
 ### Sim-instrumentation and other deliberate non-state members
 

@@ -332,3 +332,63 @@ This is a correctness-equivalence result, not a fidelity rollback: the new shape
 **Latitude policy invocations**: none. The plan's regression contract explicitly authorized cycle deltas on memory-bound workloads ("**small cycle deltas accepted on memory-bound workloads** ... new numbers become the baseline for Phases 7-9"). The observed zero-delta outcome is a stronger result than that contract required — it falls inside the regression bound trivially. Per the plan's "Do NOT attempt to reconstruct the pre-Phase-6 numbers by inserting a same-tick visibility shortcut" rule, the byte-identity is also confirmed not to be the product of any shortcut: the shape is purely the canonical `stage_push` / `current()[pops_staged()]` / `stage_pop` pattern with no escape hatches. The new numbers nominally become the Phase-6+ baseline for Phases 7-9, but in this case they happen to equal the pre-Phase-6 baseline.
 
 **Scope deviations / out-of-scope notes**: none. Only `pending_write_acks_` was touched. `mem_responses_`, `mem_write_acks_`, `request_fifo_`, `write_chunks_in_fifo_`, `read_assembly_`, `read_chunk_to_mshr_`, `phase_`, `dram_ticks_`, the request slots, and the stall wire were not modified. The audit's findings #1–#7 are now addressed; #8 (FetchStage flush-Wire hard cutover) is the next phase.
+
+### Phase 7 — FetchStage flush-Wire hard cutover (2026-05-20)
+
+**Delta**: byte-identical to baseline across all six workload benchmarks.
+
+```
+matmul:                  103157   (Δ 0)
+gemv:                      6771   (Δ 0)
+fused_linear_activation:   2634   (Δ 0)
+softmax_row:               2475   (Δ 0)
+embedding_gather:         49369   (Δ 0)
+layernorm_lite:            9732   (Δ 0)
+```
+
+ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapshot`).
+
+**Cutover**: `FetchStage::apply_redirect()` at `fetch_stage.cpp:184-190` previously had a nullptr fallback (`else { warps_[warp_id].instr_buffer.flush(); }`) — the single live exception to the uniform setter nullptr-tolerance convention documented in `timing_discipline.md`. The fallback is gone; the nullptr branch is now an explicit no-op, matching `set_addr_gen_fifo` / `set_response_queues` / `set_deactivation_request` / `set_request_fifo`. Production code (TimingModel) always wires the wire so production paths are unaffected.
+
+**Fixture audit — all 12 FetchStage-constructing sites**:
+
+| # | Site | Triggers redirect? | Asserts post-flush buffer? | Classification | Action |
+|---|------|-------------------|---------------------------|----------------|--------|
+| 1 | `test_branch.cpp:496` (will_be_full gate decode-pending) | no | no | Type A | none |
+| 2 | `test_branch.cpp:558` (will_be_full counts fetch→decode register) | no | no | Type A | none |
+| 3 | `test_timing_components.cpp:110` (FetchStage: redirect flushes buffered state for a warp) | **yes** (`set_redirect_request_override`) | **yes** (`REQUIRE(warps[0].instr_buffer.is_empty())` at line 135) | **Type B** | **wired Wire + per-warp `instr_buffer.commit(flush_bit)`** |
+| 4 | `test_timing_components.cpp:148` (backward branch prediction steers warp PC) | no | no | Type A | none |
+| 5 | `test_timing_components.cpp:170` (DecodeStage: EBREAK detected) | no | no | Type A | none |
+| 6 | `test_timing_components.cpp:204` (DecodeStage: redirect drops carried-forward pending decode) | no (the redirect override is on `decode`, not `fetch`; fetch never calls `apply_redirect`) | no | Type A | none |
+| 7 | `test_timing_components.cpp:266` (Fetch skips warp with full buffer) | no | no | Type A | none |
+| 8 | `test_timing_components.cpp:305` (Fetch stalls when decode has unconsumed output) | no | no | Type A | none |
+| 9 | `test_timing_components.cpp:1245` (Fetch: 2-of-3 buffer slots still eligible) | no | no | Type A | none |
+| 10 | `test_timing_components.cpp:1267` (Fetch: 3-of-3 buffer slots skipped) | no | no | Type A | none |
+| 11 | `test_timing_components.cpp:1290` (Fetch: decode-pending 2-of-3 treated as full) | no | no | Type A | none |
+| 12 | `test_timing_components.cpp:1312` (Fetch: decode-pending 1-of-3 still eligible) | no | no | Type A | none |
+
+**One Type-B fixture**: only `test_timing_components.cpp:110` exercises the redirect-flush path and asserts a buffer-empty post-condition. The other eleven sites never invoke a redirect on the FetchStage under test, so the removed nullptr fallback is dead code in those tests — no fixture change needed (any change would be dead motion).
+
+**Type B wiring pattern** (applied to the one site):
+1. Declared a local `Wire<std::array<bool, MAX_WARPS>> flush_wire;` after constructing `FetchStage`.
+2. Called `fetch.set_instr_buffer_flush_request(&flush_wire);` to wire it.
+3. At the top of each evaluate/commit loop, called `flush_wire.reset();` (mirrors `TimingModel::tick()`'s top-of-tick de-assert).
+4. After `fetch.commit()`, drove `warps[0].instr_buffer.commit(flush_wire.value()[0])` BEFORE `warps[0].commit()` — same sequencing TimingModel uses (per-warp `instr_buffer.commit()` runs in the per-warp commit loop alongside `WarpState::commit()`).
+
+This mirrors `TimingModel::tick()`'s pattern at `timing_model.cpp:405` (top-of-tick reset) and `:806-810` (per-warp commit loop reading `flush_bits[w]`).
+
+**Why Type A fixtures need no edit**: each of the eleven Type-A fixtures either (a) never constructs a redirect (no `set_redirect_request_override`, no `set_alu` with a redirecting ALU, no `apply_redirect` reachable), or (b) the fixture at `test_timing_components.cpp:204` invokes `set_redirect_request_override` on the DecodeStage but never on the FetchStage — its assertions are about decode's pending-clear, not the fetch buffer. None of these eleven exercises the nullptr branch that was removed, so production code is byte-identical and tests are byte-identical with zero edits.
+
+**Why the strict no-op is safe even for hypothetical future Type-A fixtures**: a fixture that wires no flush wire and triggers a redirect now sees the buffer NOT cleared this cycle — but production cannot reach that state (TimingModel always wires the wire). The only way to hit the no-op branch is from a unit-test fixture that explicitly elides the wire — and any such fixture that didn't already assert the prior `flush()` effect was relying on an unstated side-effect, which is exactly the fidelity-risk the audit flagged. The change converts that latent risk into an observable absence-of-flush at the test level.
+
+**Discipline alignment**: with this cutover the FetchStage setter convention is now uniform with the rest of the timing model — every `set_*` back-pointer is nullptr-tolerant as a no-op, with zero legacy non-faithful fallbacks. The `timing_discipline.md` § Setter nullptr-tolerance carve-out (formerly "single live exception today") is gone, replaced by a positive statement of uniform enforcement.
+
+**Files modified**:
+- `sim/src/timing/fetch_stage.cpp` — `apply_redirect()`: the `else { warps_[warp_id].instr_buffer.flush(); }` fallback became an explicit no-op comment (`// else: no-op — nullptr-tolerant per the uniform setter convention.`). The Phase-6 comment block above the wire-driven branch was tightened to add a Phase-7 paragraph spelling out the cutover and pointing test fixtures at the wire-the-Wire pattern.
+- `sim/tests/test_timing_components.cpp` — the one Type-B fixture at line 110 (FetchStage redirect-flushes-buffer test): declared a local `Wire<std::array<bool, MAX_WARPS>> flush_wire`, called `set_instr_buffer_flush_request(&flush_wire)`, drove `flush_wire.reset()` at top of each tick and `warps[0].instr_buffer.commit(flush_wire.value()[0])` between `fetch.commit()` and `warps[0].commit()`. Added a Phase-7 explanatory comment block above the wire declaration. The other eleven FetchStage-constructing fixtures were not touched (Type A — no redirect-flush behavior exercised).
+- `resources/timing_discipline.md` — § Setter nullptr-tolerance: removed the "single exception today is `FetchStage::set_instr_buffer_flush_request`" carve-out paragraph; replaced with a positive statement of uniform enforcement and a pointer to Phase 7's cutover.
+- `resources/perf_sim_arch.md` — FetchStage `set_instr_buffer_flush_request(req_ptr)` description: removed the "falls back to the buffer's immediate `flush()` test helper" clause; replaced with "the flush becomes a no-op" and a note that redirect-flush fixtures wire the Wire explicitly and drive the per-warp `instr_buffer.commit(flush_bit)` themselves. The InstructionBuffer paragraph at line 265 (which describes test-only convenience helpers `push()` / `pop()` / `flush()` as still present) was not touched — the helpers still exist and are still used for fixture pre-arming; only the production nullptr-fallback caller was removed.
+
+**Latitude policy invocations**: none. The cutover was predicted byte-identical (production unaffected; only one test fixture exercised the removed branch and was migrated to the wire-the-Wire pattern) and landed byte-identical on the first build. No fidelity deltas to triage. The Type-A vs Type-B fixture audit was structural (does the test call any redirect-triggering API on the FetchStage, and does it assert about the buffer state after?) — eleven of twelve answered "no" to either question, leaving exactly one to migrate. No judgment-call ambiguity surfaced.
+
+**Scope deviations / out-of-scope notes**: none. Only `apply_redirect()`'s nullptr fallback and the one Type-B test fixture were touched. The audit's findings #1–#7 were addressed in Phases 1–6; #8 (this phase) closes the borderline-item list. The lint-hardening Phase 8 and doc-sync Phase 9 remain.
