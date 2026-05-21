@@ -240,3 +240,23 @@ ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapsho
 **Latitude policy invocations**: none. The wrap was predicted byte-identical and landed byte-identical on the first build — no fidelity deltas to triage. The same-evaluate read-then-write ordering on the scheduler side is the load-bearing detail that preserves byte-identity (had the order been write-then-read, the gate would see the post-increment value and would block at a different boundary); this is verified by both the workload benchmarks and the targeted scheduler tests passing unchanged.
 
 **Scope deviations / out-of-scope notes**: none. The two `// sim-instrumentation` counters Phase 3 targeted were the only ones in `LdStUnit` and `WarpScheduler`. Both have been removed; no other `// sim-instrumentation` field in either header was touched (none qualifies — `WarpScheduler` has no remaining sim-instrumentation field; `LdStUnit` has none either). The audit's findings #5–#8 remain out of scope for Phase 3 as planned.
+
+### Consolidation review #1 (opus, Phases 1-3)
+
+- **Range:** `251a16a..09181a3`.
+- **Sign-off:** clean. No act-on-now items. ctest 31/31 green; lint clean; six benchmarks byte-identical to baseline across all three phases.
+- **Verification spot-checks (no findings):** every removed manual zero-assignment is gone; `register_state(...)` style consistent (appended at the end of each tuple); no new public accessors; `PanicController` `seed_next()` / `commit()` mirror the existing `Scoreboard`/`BranchShadowTracker` pattern exactly; remaining `// sim-instrumentation` annotations in `dramsim3_memory.h` / `timing_model.h` re-audited and all honest.
+- **Drift risk (deferred to Phase 9 doc-sync):**
+  - `dramsim3_memory.h` line 269 block heading `// ── Simulator instrumentation (not modeled clocked hardware) ───` now sits above a region that contains a `Reg<size_t> dram_ticks_` sandwiched between two true `// sim-instrumentation` peaks. Heading is structurally false post-Phase-2. Either move `dram_ticks_` into the "Internal scheduling state" region with `phase_`, or split the heading. Cosmetic; defer to doc-sync.
+  - `panic_controller.h` annotation grammar for back-pointer wiring (`// back-pointer`) diverges slightly from `warp_scheduler.h`'s `// config (back-pointer)` style. Two valid spellings of the same shape. Normalize in Phase 9 if convenient.
+- **Dead code:** none.
+- **API sprawl:** none.
+
+### Phase 4
+
+- **Delta:** zero across all six benchmarks; ctest 31/31 pass.
+- **Change.** Renamed `WritebackArbiter::current_busy()` → `next_busy()` to honestly reflect that the body reads `entry_.next()` (a same-cycle staged winner, not a committed state read). The body is unchanged; only the accessor name and call-site identifier change. Two call sites in `timing_model.cpp` (`is_idle()` post-commit, `execution_units_drained()` mid-tick from `PanicController::evaluate()`) updated in lockstep.
+- **Design — sweep order legality.** `wb_arbiter` is sweep-position #1, so every consumer (the five execution units, OperandCollector, scheduler, TimingModel observers, PanicController via the wired drained query) runs strictly after wb_arbiter's evaluate. The backward `next_busy()` read is the discipline-standard COMBINATIONAL-backward classification, identical in shape to `next_writeback_stall()` already exposed on the same class.
+- **Per-boundary inventory row 14 updated.** The pre-Phase-4 row claimed the drained-query callable "reads only committed-state accessors" — that's now factually wrong (it reads one backward-combinational `next_busy()`). Row updated to spell out the mixed REGISTERED + COMBINATIONAL-backward classification.
+- **Files modified:** `sim/include/gpu_sim/timing/writeback_arbiter.h`, `sim/src/timing/writeback_arbiter.cpp`, `sim/src/timing/timing_model.cpp`, `resources/timing_discipline.md`.
+- **Latitude policy invocations:** none. Pure rename + comment update; predicted and landed byte-identical.

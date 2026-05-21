@@ -103,12 +103,15 @@ void WritebackArbiter::commit() {
     commit_all();
 }
 
-bool WritebackArbiter::current_busy() const {
-    // Intra-class staged read: returns true if evaluate() (which runs at
-    // sweep position #1, before any consumer of current_busy()) picked a
-    // winner this cycle. The "winner this cycle" signal is staged in
-    // entry_.next_; reading it here is the same-cycle combinational signal
-    // consumers expect.
+bool WritebackArbiter::next_busy() const {
+    // COMBINATIONAL backward, valiant-munching-pinwheel.md Phase 4 rename.
+    // Returns true if evaluate() (which runs at sweep position #1, before
+    // any consumer of next_busy()) picked a winner this cycle. The "winner
+    // this cycle" signal is staged in entry_.next_; reading it here is the
+    // same-cycle backward-combinational signal consumers expect. The
+    // source-side checks (`source->current_has_result()`) read committed
+    // state, composed into this same-cycle predicate. The accessor name
+    // is `next_*` because the load-bearing entry_ read is staged.
     if (entry_.next().has_value()) {
         return true;
     }

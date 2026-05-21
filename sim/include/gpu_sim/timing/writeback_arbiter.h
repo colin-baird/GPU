@@ -32,7 +32,20 @@ public:
     const std::optional<WritebackEntry>& current_committed_entry() const {
         return entry_.current();
     }
-    bool current_busy() const;
+    // COMBINATIONAL backward — asserted whenever evaluate() picked a winner
+    // this cycle (read from entry_.next()) OR any source has a committed
+    // result waiting (the source-side reads are .current() — committed-state
+    // checks composed combinationally into this same-cycle predicate).
+    // wb_arbiter is sweep-position #1, so every consumer is downstream and
+    // reads this backward. Used by:
+    //   - TimingModel::is_idle() (post-commit observation; .next() == .current()
+    //     after commit so the value is stable).
+    //   - TimingModel::execution_units_drained() (mid-tick — invoked by
+    //     PanicController::evaluate() via the wired drained query).
+    // Renamed from current_busy() in valiant-munching-pinwheel.md Phase 4:
+    // the body genuinely reads .next() (a same-cycle staged value), so the
+    // prefix-on-the-name now matches the cycle semantics honestly.
+    bool next_busy() const;
     uint32_t ready_source_count() const;
 
     // Phase 10B.3: combinational-backward writeback stall. A single-slot

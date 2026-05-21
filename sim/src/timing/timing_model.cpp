@@ -318,7 +318,7 @@ bool TimingModel::pipeline_drained() const {
            coalescing_->is_idle() &&
            cache_->is_idle() &&
            mem_if_->is_idle() &&
-           !wb_arbiter_->current_busy();
+           !wb_arbiter_->next_busy();
 }
 
 bool TimingModel::execution_units_drained() const {
@@ -328,7 +328,7 @@ bool TimingModel::execution_units_drained() const {
            !div_->current_busy() && !div_->current_has_result() &&
            !tlookup_->current_busy() && !tlookup_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
-           !wb_arbiter_->current_busy();
+           !wb_arbiter_->next_busy();
 }
 
 void TimingModel::commit_cross_stage_fifos() {
