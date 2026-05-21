@@ -102,13 +102,25 @@ TEST_CASE("PanicController: state machine progression", "[panic]") {
     REQUIRE_FALSE(panic.is_active());
     REQUIRE_FALSE(panic.is_done());
 
+    // Phase 1 (valiant-munching-pinwheel.md): PanicController is now a
+    // RegisteredStage with seven Reg<T> FSM fields. Tests must drive
+    // seed_next()/commit() around trigger()/evaluate() to mirror the
+    // TimingModel::tick() discipline — set_next() in trigger / evaluate
+    // stages the new state; commit() latches it into current_ so the
+    // public accessors (is_active(), is_done(), step()) reflect it on the
+    // subsequent call. Without commit() the staged value never becomes
+    // visible to the readers.
+
     // Trigger panic
     panic.trigger(0, 0x04);
+    panic.commit();  // latch trigger's staged writes
     REQUIRE(panic.is_active());
     REQUIRE_FALSE(panic.is_done());
 
     // Decode already consumed cycle 1; the first panic-controller tick latches diagnostics.
+    panic.seed_next();
     panic.evaluate(); // step 1 -> 2
+    panic.commit();
     REQUIRE_FALSE(panic.is_done());
     REQUIRE(model.is_panicked());
     REQUIRE(model.panic_warp() == 0);
@@ -116,14 +128,22 @@ TEST_CASE("PanicController: state machine progression", "[panic]") {
 
     // Drain step -- report units not drained
     drained = false;
+    panic.seed_next();
     panic.evaluate(); // still draining
+    panic.commit();
     REQUIRE_FALSE(panic.is_done());
 
-    // Now report units drained
+    // Now report units drained: this evaluate runs case 2 (drained -> stages
+    // step_=3). After commit, current step is 3; the next evaluate runs case
+    // 3 (stages active_.set_next(false) for every warp and done_=true).
     drained = true;
-    panic.evaluate(); // drain -> halt
+    panic.seed_next();
+    panic.evaluate(); // case 2 -> stage step=3
+    panic.commit();
     REQUIRE_FALSE(panic.is_done());
-    panic.evaluate();
+    panic.seed_next();
+    panic.evaluate(); // case 3 -> stage done=true and warps inactive
+    panic.commit();
     REQUIRE(panic.is_done());
     // Phase 2 (close-the-Reg-family-migration): active_ is Reg<bool>;
     // panic_->evaluate() step 3 stages set_next(false), so a commit is
@@ -178,6 +198,7 @@ TEST_CASE("PanicController: reset clears state", "[panic]") {
 
     PanicController panic(1, warps.data(), model);
     panic.trigger(0, 0);
+    panic.commit();  // Phase 1: latch trigger's staged writes
     REQUIRE(panic.is_active());
 
     panic.reset();

@@ -430,6 +430,12 @@ bool TimingModel::tick() {
         for (auto& warp : warps_) {
             warp.seed_next();
         }
+        // Phase 1 (valiant-munching-pinwheel.md): seed the panic FSM's
+        // seven Regs (active_, done_, step_, drain_cycles_, panic_warp_,
+        // panic_pc_, panic_cause_) so evaluate() reads start-of-cycle
+        // committed state and stages transitions via set_next() /
+        // next_mut() onto seeded next_ slots.
+        panic_->seed_next();
         // Phase M2: apply any deferred claim before cache evaluates so that
         // FILL/secondary writes deposited this cycle observe the freshly-
         // applied claim metadata. In the panic path this is a no-op when
@@ -470,6 +476,13 @@ bool TimingModel::tick() {
         cache_->commit();
         mem_if_->commit();
         gather_file_->commit();
+        // Phase 1 (valiant-munching-pinwheel.md): latch the panic FSM's
+        // seven Regs. Ungated by design — the panic flow runs independently
+        // of the writeback-stall gate. Sequenced before
+        // record_cycle_trace(false) below so the post-commit snapshot
+        // reads the freshly-latched is_active() / step() / panic_warp() /
+        // panic_pc() values.
+        panic_->commit();
         // Phase 5 of current_mut() elimination: apply per-warp instr_buffer
         // staged ops (rare in panic path — decode/scheduler typically idle
         // — but kept for consistency with the non-panic commit phase).
@@ -573,6 +586,15 @@ bool TimingModel::tick() {
     // at the top), so the post-commit equality suffices and it has no
     // explicit seed_next in this phase.
     coalescing_->seed_next();
+
+    // Phase 1 (valiant-munching-pinwheel.md): seed the panic FSM's seven
+    // Regs even on the non-panic branch, so the subsequent trigger() call
+    // (below) stages onto a freshly-seeded next_ slot. Without the seed,
+    // set_next() still works (trigger writes all seven explicitly), but
+    // a same-tick commit_all() pairing would drift next_ from current_
+    // across cycles in which panic stays inactive. seed_all() is
+    // idempotent.
+    panic_->seed_next();
 
     // Phase 6 REGISTERED ebreak observation. decode.commit() at end of the
     // previous cycle latched current_ebreak_request_. Trigger the panic
@@ -756,6 +778,14 @@ bool TimingModel::tick() {
     // The gather buffer's write-port scratch must be cleared after the
     // arbiter observes current_has_result() for this cycle.
     gather_file_->commit();
+    // Phase 1 (valiant-munching-pinwheel.md): latch the panic FSM's seven
+    // Regs. Ungated by design — the panic flow runs independently of the
+    // writeback-stall gate. On a non-panic tick that did not trigger,
+    // commit_all() is an identity flip (set_next was untouched after seed
+    // copied current_ into next_); on a tick that called panic_->trigger,
+    // commit latches active_=true and the diagnostic fields so the next
+    // tick observes panic active and enters the panic branch.
+    panic_->commit();
     // Phase 5 of current_mut() elimination (Pattern 2): apply each warp's
     // staged instr_buffer push (from decode.evaluate) and pop (from
     // scheduler.evaluate). The buffer commit is pop-then-push, capacity-

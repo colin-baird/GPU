@@ -1,0 +1,177 @@
+# Close the Reg-family Gaps — Post-Audit Cleanup
+
+## Context
+
+A 2026-05-20 audit of the close-the-Reg-family migration
+([`project-plans/sparkling-dazzling-starfish.md`](sparkling-dazzling-starfish.md))
+surfaced eight residual issues — four clear violations of the discipline
+documented in `resources/timing_discipline.md`, and four borderline /
+judgment-call items. Each one slipped past the Phase 7 strict-compliance
+lint because the lint is structural-only: it cannot see annotation
+honesty against `.cpp` usage, cannot inspect accessor bodies, has no
+"backward stalls must use `Wire<T>`" rule, and (most importantly)
+contains a scope-gate bootstrap paradox where a class with **zero**
+primitives evades the rule designed to force its migration.
+
+This plan closes those eight items and tightens the lint so the same
+shape of gap cannot recur.
+
+### Findings inventory (from the audit)
+
+| # | Site | Severity | Why the lint missed it |
+|---|------|----------|------------------------|
+| 1 | `PanicController` FSM — 7 plain fields (`active_`, `done_`, `step_`, `drain_cycles_`, `panic_warp_`, `panic_pc_`, `panic_cause_`) at `panic_controller.h:44-50` | clear | Class holds no primitive AND does not derive `RegisteredStage`, so `_class_holds_timing_state()` returns false — entire class skipped |
+| 2 | `DRAMSim3Memory::phase_` (`dramsim3_memory.h:215`) — the CDC fractional fabric→DRAM clock accumulator | clear | Annotated `// sim-instrumentation`; lint trusts the label without inspecting usage |
+| 3 | `DRAMSim3Memory::dram_ticks_` (`dramsim3_memory.h:270`) — the DRAM cycle counter gating write-ack release timing | clear | Same as #2 |
+| 4 | `LdStUnit::fifo_total_pushes_` (`ldst_unit.h:169`) + `WarpScheduler::ldst_issued_total_` (`warp_scheduler.h:211`) — drive the LDST issue-occupancy gate | clear | Both `// sim-instrumentation`; together gate `evaluate()` issue decisions, not observability |
+| 5 | `WritebackArbiter::current_busy()` body reads `entry_.next()` (`writeback_arbiter.cpp:106-123`) and is called cross-module from `PanicController::execution_units_drained` | borderline | Lint matches accessor *names* (`current_*` looks fine); cannot inspect body |
+| 6 | `DRAMSim3Memory::next_request_stall()` reads `write_chunks_in_fifo_.next()` cross-module (`dramsim3_memory.cpp:166-176`, consumer at `cache.cpp:569`) | borderline | No "backward combinational signals must use `Wire<T>`" rule; the `Reg::next()` cross-module read is technically backward-legal |
+| 7 | `DRAMSim3Memory::pending_write_acks_` (`dramsim3_memory.h:251`) — `Reg<std::deque<PendingWriteAck>>` where fabric half pushes and DRAM half pops | borderline | Shape ambiguity not lint-checkable (intra-stage container vs cross-stage FIFO) |
+| 8 | `FetchStage::apply_redirect()` nullptr fallback (`fetch_stage.cpp:188-190`) — immediate `instr_buffer.flush()` when the flush Wire is unwired | borderline | Already documented as the single live exception in `timing_discipline.md` § Setter nullptr-tolerance; lint accepts `// back-pointer` annotation |
+
+### Decisions baked into this plan
+
+Three design choices were captured via direct user confirmation
+(2026-05-20):
+
+1. **`pending_write_acks_` (#7) is converted to `RegFifo<T>`.** Cycle
+   deltas on memory-bound workloads are expected and accepted as a
+   revealed fidelity-consistency win — same triage policy as
+   `sparkling-dazzling-starfish.md` Phase 5.
+2. **`apply_redirect` nullptr fallback (#8) is hard-cutover to no-op.**
+   All twelve FetchStage-constructing test fixtures get the flush wire
+   wired explicitly. Aligns with the existing nullptr-tolerance
+   convention documented in `timing_discipline.md`.
+3. **Lint hardening is included as a final phase.** Extends
+   `_class_holds_timing_state` with a path-based admission clause so
+   fully-unmigrated classes in `sim/include/gpu_sim/timing/*.h` are no
+   longer invisible to the strict-taxonomy check.
+
+### Regression contract
+
+Per [`/resources/refactor_workflow.md`](/resources/refactor_workflow.md):
+behavior-preserving phased refactor, regression-as-contract, one
+phase = one commit, consolidation reviews every ~3 phases.
+
+- Phases 1–5, 7, 8, 9: **byte-identical** cycle counts expected vs the
+  Phase-0 baseline (matmul 103157, gemv 6771, fla 2634, softmax 2475,
+  embedding 49369, layernorm 9732 at HEAD `251a16a`). Deltas resolved
+  per the latitude policy.
+- Phase 6: **small cycle deltas accepted on memory-bound workloads**
+  (matmul, gemv, embedding_gather most likely; others possible). The
+  deltas are the literal one-cycle FIFO staging latency that
+  `RegFifo<T>` introduces vs same-tick `next_mut()` mutation. Document
+  per-benchmark deltas in *Per-phase findings*; the new numbers become
+  the baseline for Phases 7-9.
+
+## Phasing
+
+Each phase = one commit (implementation + doc updates bundled per
+CLAUDE.md). Phases 1–7 are mechanically separable; Phase 8 depends on
+Phase 1 (lint extension would otherwise fail PanicController); Phase 9
+is doc-sync.
+
+| Phase | Subagent task | Files | Expected delta |
+|-------|---------------|-------|----------------|
+| **0** | Baseline capture: `bash ./tests/run_workload_benchmarks.sh --build-dir build`; record SHA and per-benchmark cycle counts. (Direct, no subagent.) | — | none — read-only |
+| **1 — PanicController FSM** | One subagent (opus): wrap the seven plain fields as `Reg<T>` (`Reg<bool> active_/done_`, `Reg<uint32_t> step_/drain_cycles_/panic_warp_/panic_pc_/panic_cause_`). Derive `PanicController` from `RegisteredStage`. Add a `seed_next()` helper. Enroll all seven via `register_state(...)` in the constructor. Wire seed/commit into `TimingModel::tick()`'s seed and commit phases. Update `trigger()` to write `set_next()` / `next_mut()`; `evaluate()` to read `next()` for intra-stage staged self-reads (e.g. case 1 → case 2 → case 3 transitions within the same evaluate) and `current()` for committed-state reads. Preserve the existing `reset()` asymmetry (`panic_warp_`/`panic_pc_` not cleared) by hand-rolling `reset()` instead of delegating to `reset_all()` — OR align with the discipline and document a small accepted behavior change. Update `test_panic.cpp` (two fixtures at lines 94/179) to drive `panic.seed_next()` / `panic.commit()` around the existing `trigger()` / `evaluate()` calls. | `sim/include/gpu_sim/timing/panic_controller.h`, `sim/src/timing/panic_controller.cpp`, `sim/include/gpu_sim/timing/timing_model.h`, `sim/src/timing/timing_model.cpp`, `sim/tests/test_panic.cpp`, `resources/perf_sim_arch.md` | byte-identical predicted |
+| **2 — DRAMSim3 CDC counter honesty** | One subagent (opus): wrap `phase_` as `Reg<double>` and `dram_ticks_` as `Reg<size_t>`. Add both to the existing `register_state(...)` enrollment at `dramsim3_memory.cpp:43-45`. Update `evaluate_dram()`'s `phase_ += ...` / `phase_ -= 1.0` / `++dram_ticks_` to write via `next_mut()`; in-loop reads (`while (phase_ >= 1.0)`, the release-tick gate) use `.next()` (intra-stage self-reads). `submit_write` reads `dram_ticks_.current()` because it runs from cache's evaluate one sweep step before mem_if's. Remove the `// sim-instrumentation` annotations. Update `test_dramsim3_memory.cpp` paths that call `evaluate_fabric` / `evaluate_dram` without `commit()` (lines ~555/631/700) to interpose a commit step if they observe `phase_` or `dram_ticks_`. | `sim/include/gpu_sim/timing/dramsim3_memory.h`, `sim/src/timing/dramsim3_memory.cpp`, `sim/tests/test_dramsim3_memory.cpp`, `resources/perf_sim_arch.md` | byte-identical predicted |
+| **3 — LDST issue-gate counter honesty** | One subagent (opus): wrap `LdStUnit::fifo_total_pushes_` as `Reg<uint32_t>` and `WarpScheduler::ldst_issued_total_` as `Reg<uint32_t>`. Enroll each in its owning class's `register_state(...)`. For `fifo_total_pushes_`: `LdStUnit::commit()` increments via `set_next(next() + 1)` when `push_staged_this_cycle_.value()` is asserted (still writeback-stall-gated as today). For `ldst_issued_total_`: the scheduler's in-flight gate read at `warp_scheduler.cpp:205` reads `next()` (intra-stage self-read of the same-tick staged value, after a same-tick issue); the increment at line 299 uses `set_next(next() + 1)`. Remove the two `// sim-instrumentation` annotations. Add `current_*()` accessor on `LdStUnit` for the scheduler's cross-stage REGISTERED read. | `sim/include/gpu_sim/timing/ldst_unit.h`, `sim/src/timing/ldst_unit.cpp`, `sim/include/gpu_sim/timing/warp_scheduler.h`, `sim/src/timing/warp_scheduler.cpp`, `resources/perf_sim_arch.md` | byte-identical predicted |
+| **→** | **Consolidation review #1 (opus)**: Phases 1–3. Verify the seed/commit wiring for PanicController, annotation removals for the four counters, and that no `// sim-instrumentation` annotation now sits on an architecturally-loaded field. Look for drift in the per-stage `register_state(...)` lists. | — | — |
+| **4 — `current_busy()` → `next_busy()`** | One subagent (opus): rename `WritebackArbiter::current_busy()` to `next_busy()` since the body reads `entry_.next()` (a same-tick staged self-read) and is called cross-module by `TimingModel::execution_units_drained` and `TimingModel::is_idle`, reaching `PanicController::evaluate()` via the wired drained query. Update the body comment to spell out that this is a backward-combinational read (wb_arbiter is sweep-position #1, so backward is legal). Update the two call sites in `timing_model.cpp:321,331`. Add a postfix-design-language note: the new name is `next_busy()` (state predicate, asserted=blocking polarity, COMBINATIONAL backward). | `sim/include/gpu_sim/timing/writeback_arbiter.h`, `sim/src/timing/writeback_arbiter.cpp`, `sim/src/timing/timing_model.cpp`, `resources/timing_discipline.md` (per-boundary inventory rows) | byte-identical predicted |
+| **5 — `next_request_stall` Wire promotion** | One subagent (opus): replace `ExternalMemoryInterface::next_request_stall()` (pure virtual reading `Reg::next()` in DRAMSim3, returning `false` in FixedLatencyMemory) with a `Wire<bool> request_stall_` member on each backend implementation, driven at the end of `evaluate_fabric()` (DRAMSim3) or unconditionally `drive(false)` once at construction (FixedLatencyMemory). Cache's `drain_write_buffer` reads `mem_if_.request_stall_.value()`. Wire reset placement: top-of-evaluate convention (the DRAMSim3 fabric half is the producer; cache's read is later in the sweep within the same cache/mem_if memory-ordering carve-out unit). Update the per-boundary inventory row 15 accordingly. | `sim/include/gpu_sim/timing/memory_interface.h`, `sim/include/gpu_sim/timing/dramsim3_memory.h`, `sim/src/timing/dramsim3_memory.cpp`, `sim/src/timing/cache.cpp`, `resources/timing_discipline.md` | byte-identical predicted |
+| **6 — `pending_write_acks_` → `RegFifo`** | One subagent (opus): convert `DRAMSim3Memory::pending_write_acks_` from `Reg<std::deque<PendingWriteAck>>` to a `RegFifo<PendingWriteAck>`. Owner location: keep on `DRAMSim3Memory` (it's not crossing class boundaries, just the fabric/DRAM sub-stage boundary within one class — the `dramsim3_request_fifo_` cross-stage pattern is only for cross-class FIFOs). Producer (`submit_write` in fabric half) calls `stage_push()`; consumer (the `while (!pending.empty() && pending.front().release_dram_tick <= dram_ticks_)` drain in `evaluate_dram`) calls `stage_pop()` per drained entry using the Phase 5a `pops_` counter, with `current_front()` peeks via `current()[pops_staged()]`. `RegFifo<T>` commit is enrolled in the existing `register_state(...)` list — the DRAMSim3 ungated `commit_all()` flips it. **Expected cycle delta** on memory-bound workloads (matmul, gemv, embedding_gather most likely): the new commit-boundary staging adds one fabric cycle of write-ack latency. Per the latitude policy this is a revealed fidelity-style consistency win; document per-benchmark deltas in *Per-phase findings*. The new numbers become the Phase-6+ baseline. | `sim/include/gpu_sim/timing/dramsim3_memory.h`, `sim/src/timing/dramsim3_memory.cpp`, `sim/tests/test_dramsim3_memory.cpp`, `resources/perf_sim_arch.md` | **cycle deltas expected** on memory-bound workloads — accepted as revealed consistency wins. New numbers become baseline for Phases 7–9. |
+| **7 — FetchStage flush-Wire hard cutover** | One subagent (opus): remove the nullptr fallback in `FetchStage::apply_redirect()` at `fetch_stage.cpp:188-190`. The nullptr branch becomes a no-op (matches the `set_addr_gen_fifo` / `set_response_queues` / `set_deactivation_request` nullptr-tolerance convention). Update all twelve test fixtures (`test_branch.cpp:496,558`; `test_timing_components.cpp:110,148,170,204,266,305,1245,1267,1290,1312`) to either (a) wire a local `Wire<std::array<bool, MAX_WARPS>>` and call `fetch.set_instr_buffer_flush_request(&local_wire)` plus drive the wire's `reset()` at top-of-tick and `instr_buffer.commit(wire.value()[w])` at end-of-tick, OR (b) accept that without the wire, redirect-flushes are no-ops in that test (only valid if the test doesn't assert a flush-cleared state). Each fixture updated case-by-case based on what it asserts. Update `resources/timing_discipline.md` § Setter nullptr-tolerance to remove the "single live exception" carve-out. | `sim/src/timing/fetch_stage.cpp`, `sim/tests/test_branch.cpp`, `sim/tests/test_timing_components.cpp`, `resources/timing_discipline.md` | byte-identical predicted (production is unaffected; tests get updated fixtures) |
+| **→** | **Consolidation review #2 (opus)**: Phases 4–7. Cross-cutting check on Wire-reset placements (the new `request_stall_` Wire vs the existing stall Wires), naming consistency, per-boundary inventory row updates, test fixture symmetry across the 12 FetchStage call sites. | — | — |
+| **8 — Lint hardening (Gap #1 fix)** | One subagent (or direct, orchestrator's call): extend `tools/lint_timing_naming.py` `_class_holds_timing_state()` with a third admission clause: classes whose source path is under `sim/include/gpu_sim/timing/*.h` (use `path.is_relative_to(DEFAULT_HEADER_DIR)` or equivalent). This catches a future fully-unmigrated class on day one. Verify by reverting the Phase 1 PanicController wrap in a scratch branch — confirm the lint now flags every plain field — then re-apply. Naturally skippable classes (abstract bases like `ExternalMemoryInterface`/`PipelineStage`/`BranchPredictor`, plus all POD value `struct`s) continue to pass because their field lists are empty under the existing per-field rules; if any new false-positives surface, classify them via `// timing-naming-allow:` with a real rationale. Update the lint's docstring. | `tools/lint_timing_naming.py` | none |
+| **9 — Doc-sync** | Direct: update `resources/timing_discipline.md` (per-boundary inventory rows for rows 12/13/15/16 reflecting `next_busy()` rename, the new `request_stall_` Wire, `pending_write_acks_` shape change; remove the FetchStage nullptr-fallback carve-out from § Setter nullptr-tolerance; document the PanicController FSM as a new `RegisteredStage` entry; mention the Phase 8 path-based lint scope-gate extension). Update `resources/cpp_coding_standard.md` § Cross-stage accessor naming if the postfix language gains examples. Update `resources/perf_sim_arch.md` per-stage key types sections where Phases 1, 2, 3, 5, 6 reshaped them. Add a pointer to this plan in `AGENTS.md` Key References. | docs | none |
+| **→** | **Final consolidation review (opus, pre-ship)**: Phases 1–9 + sanity sweep. Verify lint catches a freshly-injected plain field in PanicController (or any other timing header); verify docs match code; verify the `// sim-instrumentation` removals didn't leak any back; verify the `pending_write_acks_` cycle deltas are documented and baselined; verify all 12 FetchStage tests pass with the new flush-wire wiring. | — | — |
+
+## Critical files
+
+**Modify:**
+- `sim/include/gpu_sim/timing/panic_controller.h` / `.cpp` — Phase 1.
+- `sim/include/gpu_sim/timing/timing_model.h` / `.cpp` — Phases 1, 4 (call-site updates only).
+- `sim/tests/test_panic.cpp` — Phase 1.
+- `sim/include/gpu_sim/timing/dramsim3_memory.h` / `.cpp` — Phases 2, 5, 6.
+- `sim/tests/test_dramsim3_memory.cpp` — Phases 2, 6.
+- `sim/include/gpu_sim/timing/ldst_unit.h` / `.cpp`, `warp_scheduler.h` / `.cpp` — Phase 3.
+- `sim/include/gpu_sim/timing/writeback_arbiter.h`, `sim/src/timing/writeback_arbiter.cpp` — Phase 4.
+- `sim/include/gpu_sim/timing/memory_interface.h`, `sim/src/timing/cache.cpp` — Phase 5.
+- `sim/src/timing/fetch_stage.cpp`, `sim/tests/test_branch.cpp`, `sim/tests/test_timing_components.cpp` — Phase 7.
+- `tools/lint_timing_naming.py` — Phase 8.
+- `resources/timing_discipline.md`, `resources/cpp_coding_standard.md`, `resources/perf_sim_arch.md`, `.claude/CLAUDE.md` — Phase 9 (and incremental doc updates per phase).
+
+**Reuse (do NOT reinvent):**
+- `Reg<T>`, `RegFifo<T>`, `Wire<T>` primitives in `sim/include/gpu_sim/timing/reg.h` — sufficient for every phase. No new primitives.
+- `RegisteredStage` mixin pattern — `Scoreboard` (`sim/include/gpu_sim/timing/scoreboard.h:7-46`) is the canonical small example to mirror for Phase 1.
+- The cross-stage `RegFifo` ownership pattern documented in `resources/timing_discipline.md` § "Cross-stage RegFifo ownership pattern" — applies to Phase 6 even though `pending_write_acks_` stays inside `DRAMSim3Memory` (the same fabric/DRAM split established in `sparkling-dazzling-starfish.md` Phase 5 already routes through a `RegFifo`).
+- Phase 5a's `pops_` counter and Phase 5's multi-push extension on `RegFifo<T>` — required by Phase 6's multi-pop drain.
+- The nullptr-tolerance setter convention documented in `timing_discipline.md` — Phase 7's hard cutover aligns FetchStage with this existing pattern.
+
+## Verification
+
+Per phase:
+1. `cmake -B build && cmake --build build -j8` — succeeds in both `-DGPU_SIM_USE_DRAMSIM3=ON` (default) and `OFF` configurations.
+2. `ctest -j8` from `build/` — all targets pass (16 Catch2 binaries + `timing_naming_lint` + `signal_diagram_ast_snapshot`).
+3. `bash ./tests/run_workload_benchmarks.sh --build-dir build` — six workload benchmarks complete.
+4. `python3 tools/bench_compare.py --baseline 17dac91` (or post-Phase-6 baseline thereafter) — deltas zero except where Phase 6 documents accepted ones.
+
+End-to-end (after Phase 9):
+- `python3 tools/lint_timing_naming.py --skip-cross-module --report-only` — ends in `lint_timing_naming: clean`.
+- Inject a plain `bool test_injected_field_ = false;` into `panic_controller.h` — lint must flag it (confirms Phase 8 path-based admission works). Revert.
+- Grep `// sim-instrumentation` across `sim/include/gpu_sim/timing/*.h` — every remaining hit must be a genuine free-running counter (`fabric_cycle_`, peak observers, `TimingModel::cycle_`, trace-metadata latch). The four removed in Phases 2–3 must be gone.
+- `python3 tests/test_signal_diagram.py` — refresh the snapshot if Phase 4/5 changed the edge classifications.
+
+## Per-phase findings
+
+(Populated as phases land. Each entry: cycle deltas vs baseline,
+accepted/fixed, decisions taken, scope deviations.)
+
+### Baseline
+
+```
+SHA: 251a16a (HEAD at Phase 0 capture, 2026-05-20)
+matmul:                  103157
+gemv:                      6771
+fused_linear_activation:   2634
+softmax_row:               2475
+embedding_gather:         49369
+layernorm_lite:            9732
+```
+
+Captured via `bash ./tests/run_workload_benchmarks.sh --build-dir build` on a Release build (DRAMSim3 backend default-ON). ctest 31/31 pass. Numbers identical to `sparkling-dazzling-starfish.md` Phase 5/8 baseline — confirms the intervening tool-timing-observability merge was behavior-neutral.
+
+### Phase 1 — PanicController FSM (2026-05-20)
+
+**Delta**: byte-identical to baseline.
+
+```
+matmul:                  103157   (Δ 0)
+gemv:                      6771   (Δ 0)
+fused_linear_activation:   2634   (Δ 0)
+softmax_row:               2475   (Δ 0)
+embedding_gather:         49369   (Δ 0)
+layernorm_lite:            9732   (Δ 0)
+```
+
+ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapshot`).
+
+**Design decisions**:
+- **`reset()` semantics — Option B**: delegated to `reset_all()` so all seven Regs clear both halves uniformly. The previous hand-rolled `reset()` left `panic_warp_` / `panic_pc_` untouched (a subtle asymmetry vs the other five fields). No test asserts the old asymmetry; a post-reset snapshot of "last panic info" now reads zero rather than the prior values. `drained_query_` is still preserved (wiring, not transient state).
+- **Case discriminator reads `step_.current()`**: after `seed_all()` at top-of-tick, `next_ == current_` on entry to `evaluate()`, so the discriminator is equivalent either way; `current()` is used to make the cross-cycle semantics explicit. The switch transitions never re-read `step_` within the same `evaluate()` (each case has a `break`), so no intra-stage `step_.next()` reads are needed.
+- **`drain_cycles_++`** rewritten as `set_next(next() + 1)`: a same-evaluate self-update reads the seeded `next_` (== `current_` after seed) and stages the increment. Same observable effect as the prior `drain_cycles_++` on the plain field.
+- **`panic_cause_` (case 1)**: staged via `set_next(...)`; the same value is also passed to `func_model_.latch_panic(...)` via `panic_cause_.next()` (an intra-stage self-read of the value just staged) so the host-visible diagnostic and the controller's own `current()` agree once `commit()` flips it. `panic_warp_` / `panic_pc_` are read via `current()` (committed during the trigger cycle's commit).
+- **Seed/commit wiring**: `panic_->seed_next()` added in both branches' seed pass; `panic_->commit()` added in both branches' commit pass (sequenced before `record_cycle_trace` so the post-commit snapshot observes the freshly-latched values). Ungated by design — the panic flow runs independently of the writeback-stall gate, as documented in the audit. The non-panic-branch `seed_next()` is sequenced before `trigger()` so the trigger's `set_next(...)` writes land on freshly-seeded `next_` slots; `trigger()` writes all seven explicitly, so technically the seed is idempotent here, but the same-tick `seed_next` → `set_next` → `commit` shape matches the discipline of every other RegisteredStage.
+- **Lint annotations on remaining plain fields**: now that `PanicController` is a state-holding class (it owns `Reg<T>` primitives), the structural lint requires every other plain field to be annotated. Added `// config` to `num_warps_` and `// back-pointer` to `warps_`. `func_model_` is a reference and is not flagged. `drained_query_` is a `std::function` (configuration/wiring) and is not flagged by the lint's plain-field rule.
+
+**Files modified**:
+- `sim/include/gpu_sim/timing/panic_controller.h` — derive `RegisteredStage`, wrap seven fields as `Reg<T>`, add `seed_next()` / `commit()` helpers, accessors read `current()`, annotate `num_warps_` / `warps_`.
+- `sim/src/timing/panic_controller.cpp` — `register_state(...)` in constructor body, `trigger()` writes via `set_next()`, `evaluate()` uses `current()` for the case discriminator and `set_next()` / `next()` for staged writes/intra-stage reads, `reset()` delegates to `reset_all()`.
+- `sim/src/timing/timing_model.cpp` — `panic_->seed_next()` added in both panic and non-panic seed paths; `panic_->commit()` added in both commit paths.
+- `sim/tests/test_panic.cpp` — Test 3 (state-machine progression) and Test 5 (reset) updated to drive `seed_next()` / `commit()` around `trigger()` / `evaluate()`. The full-pipeline tests (Tests 1, 2, 4) drive `TimingModel` and were not touched.
+- `resources/perf_sim_arch.md` — PanicController subsection updated to document the new `RegisteredStage` derivation, the seven `Reg<>` fields, the seed/commit lifecycle, the Option B `reset()` behavior change, and the test-fixture discipline requirement.
+
+**Latitude policy invocations**: none — the byte-identical wrap fit cleanly and the cycle counts matched on the first build. The Option B `reset()` behavior change is a deliberate accepted-deviation already approved in the plan ("the asymmetry is a latent quirk, not a load-bearing contract"); it would only have been flagged as a policy-driven deviation if a test had broken on the cleared `panic_warp_` / `panic_pc_`, and none did.
+
+**Scope deviations / out-of-scope notes**: none. The TimingModel header (`timing_model.h`) listed in the plan's file-list was not modified — only the `.cpp` needed seed/commit-wiring changes; the PanicController forward declaration / `unique_ptr<PanicController>` member is unchanged.
