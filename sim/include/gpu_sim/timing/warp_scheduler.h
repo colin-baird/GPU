@@ -206,9 +206,20 @@ private:
 
     // LDST FIFO-occupancy accounting: a scheduler-side monotonic count of ops
     // ever issued to LDST. The in-transit population is the difference
-    // (ldst_issued_total_ - ldst_->current_fifo_total_pushes()). Plain
-    // uint32_t: monotonic accumulator, not a clocked hardware register.
-    uint32_t ldst_issued_total_ = 0;  // sim-instrumentation
+    // (ldst_issued_total_ - ldst_->current_fifo_total_pushes()).
+    //
+    // Phase 3 (valiant-munching-pinwheel): wrapped as Reg<uint32_t>. Both
+    // the in-flight-gate read at evaluate() and the issue-time increment
+    // live inside the same evaluate() — the read uses .next() (intra-stage
+    // staged self-read; the scheduler is the sole producer), and the
+    // increment uses set_next(next() + 1). On a same-evaluate sequence
+    // "read → issue → write", .next() naturally returns the staged value
+    // (post any earlier same-tick increment), so an issue this cycle counts
+    // against the cap — exactly the pre-wrap semantics. commit_all() latches
+    // it at end of tick along with the other registered fields; reset_all()
+    // clears both halves at panic-flush, lockstep with LdStUnit::reset()'s
+    // fifo_total_pushes_ clear, so (issued - pushed) restarts at zero.
+    Reg<uint32_t> ldst_issued_total_;
 
     // Interim operand-collector cooldown. The opcoll takes 2 cycles for VDOT8
     // and 1 cycle for everything else; set on issue and decremented at the top

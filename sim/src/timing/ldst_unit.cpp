@@ -5,7 +5,8 @@ namespace gpu_sim {
 
 LdStUnit::LdStUnit(uint32_t num_ldst_units, uint32_t fifo_depth, Stats& stats)
     : num_ldst_units_(num_ldst_units), fifo_depth_(fifo_depth), stats_(stats) {
-    register_state(&busy_, &cycles_remaining_, &pending_entry_);
+    register_state(&busy_, &cycles_remaining_, &pending_entry_,
+                   &fifo_total_pushes_);
 }
 
 void LdStUnit::accept(const DispatchInput& input, uint64_t cycle) {
@@ -81,8 +82,8 @@ void LdStUnit::evaluate() {
 void LdStUnit::commit() {
     // Phase 10B.3: writeback-stall self-gate. LdStUnit is one of the five
     // issue/execute units that freeze on a writeback-stall cycle: no
-    // commit_all() flip, no fifo_total_pushes_ increment, so the next tick's
-    // seed_next()+evaluate() re-stages the push identically. Coalescing
+    // commit_all() flip, no fifo_total_pushes_ staged-increment, so the next
+    // tick's seed_next()+evaluate() re-stages the push identically. Coalescing
     // (ungated) may still pop from the cross-stage FIFO this cycle via the
     // TimingModel-owned commit pass, which simply shrinks it; the held push
     // lands on the resumed cycle. Note that push_staged_this_cycle_ is also
@@ -113,8 +114,16 @@ void LdStUnit::commit() {
     // on the next tick (back-to-front sweep: scheduler.evaluate is sequenced
     // after this commit), so the visibility timing matches the pre-migration
     // commit-time-increment semantics byte-identically.
+    //
+    // Phase 3 (valiant-munching-pinwheel): fifo_total_pushes_ is now
+    // Reg<uint32_t>. Stage the increment via set_next() / next() (intra-
+    // stage staged self-read — commit() is the sole producer). The staged
+    // value is latched by commit_all() below, atomically with this stage's
+    // other Regs. The Wire-gated conditional and the writeback-stall early-
+    // return above together preserve the pre-wrap commit-time-increment
+    // gating exactly.
     if (push_staged_this_cycle_.value()) {
-        ++fifo_total_pushes_;
+        fifo_total_pushes_.set_next(fifo_total_pushes_.next() + 1);
     }
     push_staged_this_cycle_.reset();
 
@@ -122,13 +131,16 @@ void LdStUnit::commit() {
 }
 
 void LdStUnit::reset() {
+    // Phase 3 (valiant-munching-pinwheel): reset_all() now clears
+    // fifo_total_pushes_ in lockstep with the other enrolled Regs (it is
+    // registered above). The manual `fifo_total_pushes_ = 0` is therefore
+    // redundant. The panic-flush-cascade contract still holds — both halves
+    // (current_ and next_) clear to 0, matching WarpScheduler::reset()'s
+    // ldst_issued_total_ clear, so the (issued - pushed) difference restarts
+    // at zero.
     reset_all();
     // The cross-stage addr-gen FIFO is owned by TimingModel and reset by
     // TimingModel; do not clear it here.
-    // Phase 10B.0: cleared in lockstep with WarpScheduler::reset()'s
-    // ldst_issued_total_ (both run in the panic-flush cascade) so the
-    // (issued - pushed) difference restarts at zero.
-    fifo_total_pushes_ = 0;
     busy_this_cycle_.reset();
     accepted_this_cycle_.reset();
     push_staged_this_cycle_.reset();

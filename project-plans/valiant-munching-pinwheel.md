@@ -207,3 +207,36 @@ ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapsho
 **Latitude policy invocations**: none. The wrap was predicted byte-identical and landed byte-identical on the first build — no fidelity deltas to triage.
 
 **Scope deviations / out-of-scope notes**: none. `fabric_cycle_` remains `// sim-instrumentation` (audit-confirmed as genuinely observational); `max_response_queue_` and `max_write_ack_queue_` remain `// sim-instrumentation` (peak observers). The other DRAMSim3 fields were not touched.
+
+### Phase 3 — LDST issue-gate counter honesty (2026-05-20)
+
+**Delta**: byte-identical to baseline.
+
+```
+matmul:                  103157   (Δ 0)
+gemv:                      6771   (Δ 0)
+fused_linear_activation:   2634   (Δ 0)
+softmax_row:               2475   (Δ 0)
+embedding_gather:         49369   (Δ 0)
+layernorm_lite:            9732   (Δ 0)
+```
+
+ctest 31/31 pass (including `timing_naming_lint` and `signal_diagram_ast_snapshot`).
+
+**Design decisions**:
+- **`LdStUnit::fifo_total_pushes_` — Reg<uint32_t>, cross-stage REGISTERED**. The scheduler reads it via `current_fifo_total_pushes()` (now `fifo_total_pushes_.current()`), which is the natural cross-stage REGISTERED read pattern (scheduler upstream of LDST). The producer (`LdStUnit::commit()`) is the sole writer, so the increment uses `set_next(next() + 1)` — an intra-stage staged self-read. The increment is sequenced **before** `commit_all()` inside the writeback-stall-gated commit body, so the staged increment is latched atomically with the other enrolled Regs (`busy_`, `cycles_remaining_`, `pending_entry_`). The gating ordering is unchanged: the writeback-stall early-return at the top of `commit()` skips both the `set_next` call (Wire-conditioned) and the `commit_all()` flip together, so on a stalled cycle the staged value never lands and the prior committed value persists — byte-identical to the pre-wrap "skip the `++` and the flip together" gating.
+- **`WarpScheduler::ldst_issued_total_` — Reg<uint32_t>, intra-stage staged self-read**. The in-flight gate read (`ldst_issued_total_.next() - fifo_pushes`) and the issue-time increment (`set_next(next() + 1)`) both live inside `evaluate()`, so the scheduler is the sole producer and `.next()` is the right read. After `seed_all()` at top-of-tick, `.next() == .current()`; if a prior loop iteration in this same `evaluate()` already issued an LDST op, `.next()` returns the staged post-increment value, so a same-tick second LDST candidate sees an in-flight count that already includes the prior issue — exactly the right semantics (one cycle's issue counts against that cycle's cap on the next gate check). This matches the pre-wrap `ldst_issued_total_++` followed by `ldst_issued_total_ - fifo_pushes` byte-identically because the simulator only ever issues at most one instruction per `evaluate()`, so the intra-evaluate read order (`read → issue → write`) places the staged-read before the staged-write for the only issue this tick.
+- **Why `.next()` on the scheduler side, `.current()` on the LdSt side** — different shapes. The scheduler's read is intra-stage (producer = scheduler, reader = scheduler), so `.next()` picks up same-tick staged increments. The LdSt-pushes counter is cross-stage (producer = LdSt, reader = scheduler one sweep step later / next tick); the scheduler accessor returns `.current()` because the scheduler runs after LdSt's commit in the previous tick (back-to-front sweep with the scheduler being last) and reads the just-committed value on the next tick. This is the canonical Reg discipline: intra-stage reads `.next()`, cross-stage reads `.current()`.
+- **Both manual resets removed**. With both counters now enrolled via `register_state(...)`, `reset_all()` (called by each class's `reset()`) clears both halves to zero. The manual `fifo_total_pushes_ = 0` in `LdStUnit::reset()` and `ldst_issued_total_ = 0` in `WarpScheduler::reset()` were redundant and removed. The panic-flush cascade still clears both counters in lockstep, so the `(issued - pushed)` difference restarts at zero exactly as before.
+- **No new accessors needed on `WarpScheduler`**. Grepping for `ldst_issued_total_` confirms it is read only within `WarpScheduler::evaluate()` and `::reset()`; no external code consults it. The cross-stage accessor pattern is one-way (scheduler reads LdSt's `current_fifo_total_pushes()`; LdSt does not read the scheduler's counter).
+
+**Files modified**:
+- `sim/include/gpu_sim/timing/ldst_unit.h` — wrap `fifo_total_pushes_` as `Reg<uint32_t>`, replace the `// sim-instrumentation` annotation with a registered-cross-stage explanatory comment, update `current_fifo_total_pushes()` to return `.current()`.
+- `sim/src/timing/ldst_unit.cpp` — append `&fifo_total_pushes_` to `register_state(...)`; rewrite the increment in `commit()` as `set_next(next() + 1)` (still Wire-gated and sequenced before `commit_all()`); remove the manual zero-assignment from `reset()` (now covered by `reset_all()`).
+- `sim/include/gpu_sim/timing/warp_scheduler.h` — wrap `ldst_issued_total_` as `Reg<uint32_t>`, replace the `// sim-instrumentation` annotation with the registered intra-stage-staged-self-read explanatory comment.
+- `sim/src/timing/warp_scheduler.cpp` — append `&ldst_issued_total_` to `register_state(...)`; rewrite the in-flight gate read in `evaluate()` to read `.next()`; rewrite the issue-time increment as `set_next(next() + 1)`; remove the manual `ldst_issued_total_ = 0` from `reset()` (now covered by `reset_all()`).
+- `resources/perf_sim_arch.md` — `WarpScheduler` description: bump the `register_state(...)` enrollment to eight, document `ldst_issued_total_` as a `Reg<uint32_t>` (no longer plain `// sim-instrumentation`), update the issue-gate description to spell out the `.next()` reads. `LdStUnit` description: add a Phase-3-of-valiant-munching-pinwheel paragraph documenting the `fifo_total_pushes_` wrap and the staged-increment-before-`commit_all()` ordering, bump the `register_state(...)` enrollment count to four, and update the `commit()` description to spell out the staged-increment.
+
+**Latitude policy invocations**: none. The wrap was predicted byte-identical and landed byte-identical on the first build — no fidelity deltas to triage. The same-evaluate read-then-write ordering on the scheduler side is the load-bearing detail that preserves byte-identity (had the order been write-then-read, the gate would see the post-increment value and would block at a different boundary); this is verified by both the workload benchmarks and the targeted scheduler tests passing unchanged.
+
+**Scope deviations / out-of-scope notes**: none. The two `// sim-instrumentation` counters Phase 3 targeted were the only ones in `LdStUnit` and `WarpScheduler`. Both have been removed; no other `// sim-instrumentation` field in either header was touched (none qualifies — `WarpScheduler` has no remaining sim-instrumentation field; `LdStUnit` has none either). The audit's findings #5–#8 remain out of scope for Phase 3 as planned.

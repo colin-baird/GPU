@@ -132,7 +132,10 @@ public:
     // (ldst_issued_total_ - current_fifo_total_pushes()); see warp_scheduler.
     // This is a REGISTERED, committed-state back-pressure read by the
     // scheduler (upstream of LDST) — discipline-compliant.
-    uint32_t current_fifo_total_pushes() const { return fifo_total_pushes_; }
+    // Phase 3 (valiant-munching-pinwheel): the underlying field is now
+    // Reg<uint32_t>; this accessor returns the committed slot for the
+    // scheduler's cross-stage REGISTERED read.
+    uint32_t current_fifo_total_pushes() const { return fifo_total_pushes_.current(); }
 
 private:
     uint32_t num_ldst_units_;  // config
@@ -164,9 +167,18 @@ private:
     // !writeback_stall (the RTL wr_en mask), and LdStUnit::commit() is itself
     // gated on the same signal, so push_staged_this_cycle_ is driven iff the
     // FIFO will receive the push at the cross-stage commit pass that runs
-    // after this stage's commit. Plain uint32_t: monotonic sim-instrumentation
-    // accumulator, not a clocked-hardware register.
-    uint32_t fifo_total_pushes_ = 0;     // sim-instrumentation
+    // after this stage's commit.
+    //
+    // Phase 3 (valiant-munching-pinwheel): wrapped as Reg<uint32_t>. The
+    // increment runs inside this stage's writeback-stall-gated commit body
+    // (before commit_all() flips the other Regs), so the staged increment
+    // lands atomically with the rest of this stage's commit. It is then read
+    // cross-stage by WarpScheduler::evaluate() on the NEXT tick via
+    // current_fifo_total_pushes() — a REGISTERED cross-stage read (scheduler
+    // upstream of LDST, see warp_scheduler.h). The sole same-evaluate self-
+    // read in commit() reads .next() (intra-stage staged self-read; commit()
+    // is the sole producer).
+    Reg<uint32_t> fifo_total_pushes_;
 
     // Phase 10B.0.5: per-cycle scratch flags for Stats relocation. evaluate()
     // assigns busy_this_cycle_ fresh; accept() sets accepted_this_cycle_. Both

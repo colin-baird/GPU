@@ -37,7 +37,7 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
         bitmap_len, std::nullopt));
     register_state(&rr_pointer_, &unit_busy_, &writeback_bitmap_,
                    &bitmap_head_, &opcoll_cooldown_cycles_, &output_,
-                   &diagnostics_);
+                   &diagnostics_, &ldst_issued_total_);
 }
 
 void WarpScheduler::set_dependencies(Scoreboard* scoreboard,
@@ -202,7 +202,16 @@ void WarpScheduler::evaluate() {
                 ldst_ ? ldst_->current_fifo_total_pushes() : 0;
             const uint32_t fifo_depth =
                 ldst_ ? ldst_->current_fifo_capacity() : 0;
-            const uint32_t in_flight = ldst_issued_total_ - fifo_pushes;
+            // Phase 3 (valiant-munching-pinwheel): read .next() — an intra-
+            // stage staged self-read of the same-tick value. After seed_all()
+            // at top-of-tick .next() equals .current() (committed). If an
+            // earlier iteration of this same evaluate() already issued an
+            // LDST op, .next() returns the staged post-increment value,
+            // which is exactly the right semantics: an issue this cycle
+            // counts against the FIFO-occupancy cap on the very next
+            // candidate's gate check.
+            const uint32_t in_flight =
+                ldst_issued_total_.next() - fifo_pushes;
             if (fifo_depth != 0 && fifo_size + in_flight + 1 > fifo_depth) {
                 stats_.warp_stall_unit_busy[w]++;
                 stats_.scheduler_ldst_fifo_full_stall_cycles++;
@@ -296,7 +305,10 @@ void WarpScheduler::evaluate() {
             // retire via the gather buffer). Advance the issued-total for the
             // FIFO-occupancy gate, and arm the addr-gen structural countdown
             // so the next LDST issue cannot clobber this op mid-addr-gen.
-            ldst_issued_total_++;
+            // Phase 3 (valiant-munching-pinwheel): staged self-write —
+            // intra-stage producer pattern matching the .next() read at the
+            // gate above.
+            ldst_issued_total_.set_next(ldst_issued_total_.next() + 1);
             if (ldst_iteration_latency_ > 0) {
                 unit_busy_.next_mut()[exec_unit_index(ExecUnit::LDST)] =
                     ldst_iteration_latency_;
@@ -355,15 +367,17 @@ void WarpScheduler::reset() {
     // which goes empty. Re-size and re-fill it with the configured length so
     // the in-place mutation in evaluate() addresses a sized buffer (matching
     // the pre-Phase-4 reset that left the vector at construction length).
+    //
+    // Phase 3 (valiant-munching-pinwheel): ldst_issued_total_ is now
+    // enrolled in register_state(...), so reset_all() clears both halves to
+    // zero in lockstep with LdStUnit::reset()'s fifo_total_pushes_ — the
+    // panic-flush cascade restarts (issued - pushed) at zero exactly as
+    // before. The manual `ldst_issued_total_ = 0` is therefore redundant.
     reset_all();
     const size_t bitmap_len =
         compute_writeback_bitmap_len(multiply_pipeline_stages_);
     writeback_bitmap_.initialize(std::vector<std::optional<ExecUnit>>(
         bitmap_len, std::nullopt));
-    // Phase 10B.0 issue scoreboard. ldst_issued_total_ is cleared in lockstep
-    // with LdStUnit::reset()'s fifo_total_pushes_ (both run in the panic-flush
-    // cascade) so the (issued - pushed) difference restarts at zero.
-    ldst_issued_total_ = 0;
 }
 
 void WarpScheduler::flush() {
