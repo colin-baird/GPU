@@ -4,8 +4,8 @@
 namespace gpu_sim {
 
 void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
-    // Phase 1 discipline: writes only into the staged slot. The newly-pushed
-    // entry is visible to this same tick's evaluate() through pipeline_.next().
+    // Writes only into the staged slot. The newly-pushed entry is visible
+    // to this same tick's evaluate() through pipeline_.next().
     PipelineEntry entry;
     entry.wb.valid = true;
     entry.wb.warp_id = input.warp_id;
@@ -17,14 +17,14 @@ void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
     entry.wb.issue_cycle = cycle;
     entry.cycles_remaining = pipeline_stages_;
     pipeline_.next_mut().push_back(entry);
-    // Phase 10B.0.5: mul_stats.instructions is incremented in commit()
-    // (gated on accepted_this_cycle_), not here.
+    // mul_stats.instructions is incremented in commit() (gated on
+    // accepted_this_cycle_), not here.
     accepted_this_cycle_.drive(true);
 }
 
 void MultiplyUnit::evaluate() {
-    // Phase 10B.1: REGISTERED opcoll->unit edge via the pull model. Read
-    // opcoll's committed output and self-select by target_unit.
+    // REGISTERED opcoll->unit edge via the pull model. Read opcoll's
+    // committed output and self-select by target_unit.
     if (opcoll_ != nullptr) {
         const auto& dispatched = opcoll_->current_output();
         if (dispatched && dispatched->decoded.target_unit == ExecUnit::MULTIPLY) {
@@ -37,15 +37,15 @@ void MultiplyUnit::evaluate() {
     // accept() this tick. We mutate the staged deque in place: decrement
     // cycles_remaining, and pop the head into the staged result buffer when
     // ready.
-    // Phase 10B.0.5: assign the per-cycle busy flag fresh; mul_stats.busy_cycles
-    // is incremented at commit() gated on it.
+    // Assign the per-cycle busy flag fresh; mul_stats.busy_cycles is
+    // incremented at commit() gated on it.
     auto& staged_pipeline = pipeline_.next_mut();
     busy_this_cycle_.drive(!staged_pipeline.empty());
 
-    // Phase 10B.3: the result buffer is a plain double-buffered pipeline
-    // register — assign it fresh every cycle. There is no head-blocked hold:
-    // the writeback bitmap (10B.0) guarantees the prior fixed-latency result
-    // was consumed before a fresh one is produced, and a load-preempted result
+    // The result buffer is a plain double-buffered pipeline register —
+    // assign it fresh every cycle. There is no head-blocked hold: the
+    // writeback bitmap guarantees the prior fixed-latency result was
+    // consumed before a fresh one is produced, and a load-preempted result
     // is held by the stalled (gated) commit() — so a non-stalled evaluate()
     // can always pop a ready head unconditionally.
     result_buffer_.set_next(WritebackEntry{});
@@ -64,30 +64,28 @@ void MultiplyUnit::evaluate() {
 }
 
 void MultiplyUnit::commit() {
-    // Phase 10B.3: writeback-stall self-gate. On a stalled cycle this stage
-    // holds — no commit_all() flip, no Stats increment — so the pipeline
-    // and result buffer re-evaluate identically next tick.
+    // Writeback-stall self-gate. On a stalled cycle this stage holds — no
+    // commit_all() flip, no Stats increment — so the pipeline and result
+    // buffer re-evaluate identically next tick.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
 
-    // Phase 10B.0.5: Stats increments relocated here from evaluate()/accept().
-    // Counting at commit() (skipped on a stalled cycle) means a re-evaluated
-    // cycle is not double-counted. Byte-identical while no stall exists.
-    // Both per-cycle flags are consumed and cleared at commit() (matching
-    // the accepted_this_cycle_ pattern), so a commit() not preceded by an
-    // evaluate() in the same cycle — which the canonical lifecycle never
-    // does, but isolated unit tests can — never re-counts a stale flag.
+    // Counting Stats at commit() (skipped on a stalled cycle) means a
+    // re-evaluated cycle is not double-counted. Both per-cycle flags are
+    // consumed and cleared at commit() so a commit() not preceded by an
+    // evaluate() — which the canonical lifecycle never does, but isolated
+    // unit tests can — never re-counts a stale flag.
     if (busy_this_cycle_.value()) {
         stats_.mul_stats.busy_cycles++;
     }
     if (accepted_this_cycle_.value()) {
         stats_.mul_stats.instructions++;
     }
-    // Phase 7: de-assert the wires after consuming. Reset at end-of-commit
-    // (matching the prior `= false` location) rather than at top-of-evaluate
-    // — accept() may be called by tests BEFORE evaluate(), so an evaluate-
-    // top reset would wipe the just-armed value before commit() reads it.
+    // De-assert the wires after consuming. Reset at end-of-commit rather
+    // than at top-of-evaluate — accept() may be called by tests BEFORE
+    // evaluate(), so an evaluate-top reset would wipe the just-armed value
+    // before commit() reads it.
     busy_this_cycle_.reset();
     accepted_this_cycle_.reset();
 
@@ -95,14 +93,14 @@ void MultiplyUnit::commit() {
 }
 
 bool MultiplyUnit::current_has_result() const {
-    // Phase 10B.3: REGISTERED unit->arbiter edge — committed state.
+    // REGISTERED unit->arbiter edge — committed state.
     return result_buffer_.current().valid;
 }
 
 WritebackEntry MultiplyUnit::consume_result() {
-    // Phase 10B.3: pure read. A consumed result clears naturally next cycle
-    // (the non-stalled commit() lets evaluate() overwrite the staged slot);
-    // a preempted result is held by the stalled (gated) commit().
+    // Pure read. A consumed result clears naturally next cycle (the
+    // non-stalled commit() lets evaluate() overwrite the staged slot); a
+    // preempted result is held by the stalled (gated) commit().
     return result_buffer_.current();
 }
 

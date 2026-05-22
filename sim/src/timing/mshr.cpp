@@ -4,7 +4,7 @@ namespace gpu_sim {
 
 MSHRFile::MSHRFile(uint32_t num_entries)
     : num_entries_(num_entries) {
-    // Phase 5b: enroll the entries_ register so reset_all() / commit_all() /
+    // Enroll the entries_ register so reset_all() / commit_all() /
     // seed_all() drive it via the RegisteredStage mixin. Then size the
     // entries vector to num_entries_ — Reg's default value-initialization
     // leaves the inner vector empty, so the constructor must explicitly
@@ -73,20 +73,15 @@ int MSHRFile::find_chain_tail(uint32_t line_addr) const {
 }
 
 void MSHRFile::seed_next() {
-    // Phase 5b: delegate to seed_all() — entries_.seed() does next_ = current_,
-    // identical to the pre-Phase-5b `next_entries_ = current_entries_`.
     seed_all();
 }
 
 void MSHRFile::commit() {
-    // Phase 5b: delegate to commit_all() — entries_.commit() does
-    // current_ = next_, identical to the pre-Phase-5b
-    // `current_entries_ = next_entries_`.
     commit_all();
 }
 
 void MSHRFile::reset() {
-    // Phase 5b: reset_all() value-initializes the Reg's inner vector to empty.
+    // reset_all() value-initializes the Reg's inner vector to empty.
     // Re-establish the num_entries_ sizing via Reg::initialize.
     reset_all();
     entries_.initialize(std::vector<MSHREntry>(num_entries_));

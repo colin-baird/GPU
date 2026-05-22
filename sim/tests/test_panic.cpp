@@ -93,23 +93,21 @@ TEST_CASE("PanicController: state machine progression", "[panic]") {
 
     PanicController panic(2, warps.data(), model);
 
-    // Phase 6: replace the prior set_units_drained() pre-evaluate setter
-    // with a wired callable that the controller queries inside
-    // evaluate(). The test drives the bool through a captured local.
+    // The controller queries a wired callable inside evaluate() for the
+    // units-drained signal. The test drives the bool through a captured local.
     bool drained = false;
     panic.set_drained_query([&drained]() { return drained; });
 
     REQUIRE_FALSE(panic.is_active());
     REQUIRE_FALSE(panic.is_done());
 
-    // Phase 1 (valiant-munching-pinwheel.md): PanicController is now a
-    // RegisteredStage with seven Reg<T> FSM fields. Tests must drive
-    // seed_next()/commit() around trigger()/evaluate() to mirror the
-    // TimingModel::tick() discipline — set_next() in trigger / evaluate
-    // stages the new state; commit() latches it into current_ so the
-    // public accessors (is_active(), is_done(), step()) reflect it on the
-    // subsequent call. Without commit() the staged value never becomes
-    // visible to the readers.
+    // PanicController is a RegisteredStage with seven Reg<T> FSM fields. Tests
+    // must drive seed_next()/commit() around trigger()/evaluate() to mirror
+    // the TimingModel::tick() discipline — set_next() in trigger / evaluate
+    // stages the new state; commit() latches it into current_ so the public
+    // accessors (is_active(), is_done(), step()) reflect it on the subsequent
+    // call. Without commit() the staged value never becomes visible to the
+    // readers.
 
     // Trigger panic
     panic.trigger(0, 0x04);
@@ -145,11 +143,10 @@ TEST_CASE("PanicController: state machine progression", "[panic]") {
     panic.evaluate(); // case 3 -> stage done=true and warps inactive
     panic.commit();
     REQUIRE(panic.is_done());
-    // Phase 2 (close-the-Reg-family-migration): active_ is Reg<bool>;
-    // panic_->evaluate() step 3 stages set_next(false), so a commit is
-    // required before the committed accessor reads false. (In production,
-    // TimingModel::tick()'s panic-branch commit phase calls warp.commit()
-    // for every warp.)
+    // active_ is Reg<bool>; panic_->evaluate() step 3 stages set_next(false),
+    // so a commit is required before the committed accessor reads false. (In
+    // production, TimingModel::tick()'s panic-branch commit phase calls
+    // warp.commit() for every warp.)
     for (auto& w : warps) w.commit();
 
     // Both warps should be inactive
@@ -198,7 +195,7 @@ TEST_CASE("PanicController: reset clears state", "[panic]") {
 
     PanicController panic(1, warps.data(), model);
     panic.trigger(0, 0);
-    panic.commit();  // Phase 1: latch trigger's staged writes
+    panic.commit();  // latch trigger's staged writes
     REQUIRE(panic.is_active());
 
     panic.reset();

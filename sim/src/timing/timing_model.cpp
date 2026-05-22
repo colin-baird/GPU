@@ -127,10 +127,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
       trace_options_(std::move(trace_options)),
       trace_enabled_(config.trace_enabled) {
 
-    // Reserve before emplace so per-warp Reg<T> members (added in Phase 2)
-    // are constructed in their final storage location — defensive even though
-    // Reg<T> is movable, to keep the warps_[].pc_/active_ addresses stable
-    // for any future migration that makes WarpState non-movable.
+    // Reserve before emplace so per-warp Reg<T> members are constructed in
+    // their final storage location — defensive even though Reg<T> is
+    // movable, to keep the warps_[].pc_/active_ addresses stable for any
+    // future migration that makes WarpState non-movable.
     warps_.reserve(config.num_warps);
     for (uint32_t w = 0; w < config.num_warps; ++w) {
         warps_.emplace_back(config.instruction_buffer_depth);
@@ -141,20 +141,17 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     fetch_ = std::make_unique<FetchStage>(config.num_warps, warps_.data(),
                                           func_model.instruction_memory(),
                                           *branch_predictor_, stats);
-    // Phase 2: wire the per-warp ECALL deactivation request so fetch's
-    // eligibility check observes the in-tick deactivation combinationally.
+    // Wire the per-warp ECALL deactivation request so fetch's eligibility
+    // check observes the in-tick deactivation combinationally.
     fetch_->set_deactivation_request(&deactivation_request_);
-    // Phase 6 (sparkling-dazzling-starfish.md): wire the per-warp
-    // instruction-buffer flush-request Wire so fetch.apply_redirect() defers
-    // the flush to the per-warp instr_buffer.commit() at the end of this
-    // tick (a hardware-faithful staged write, not a same-cycle committed-
-    // state mutation).
+    // Wire the per-warp instruction-buffer flush-request Wire so
+    // fetch.apply_redirect() defers the flush to the per-warp
+    // instr_buffer.commit() at the end of this tick (a hardware-faithful
+    // staged write, not a same-cycle committed-state mutation).
     fetch_->set_instr_buffer_flush_request(&instr_buffer_flush_request_);
     decode_ = std::make_unique<DecodeStage>(warps_.data(), *fetch_);
-    // Phase 3: wire decode into fetch so fetch.evaluate() can query
-    // decode->current_busy() and decode->current_pending_warp() directly,
-    // replacing the pre-evaluate set_decode_pending_warp setter and the
-    // output_consumed_ round-trip.
+    // Wire decode into fetch so fetch.evaluate() can query
+    // decode->current_busy() and decode->current_pending_warp() directly.
     fetch_->set_decode(decode_.get());
     scheduler_ = std::make_unique<WarpScheduler>(
         config.num_warps, warps_.data(), func_model, stats,
@@ -163,14 +160,15 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     fetch_->set_branch_tracker(&branch_tracker_);
 
     alu_ = std::make_unique<ALUUnit>(stats);
-    // Phase 10A/10E: branch resolution moved from OperandCollector to ALUUnit.
-    // The ALU asserts a COMBINATIONAL-backward redirect (next_redirect()) and
-    // clears branch_in_flight directly into the tracker's next_ for correctly-
-    // predicted branches; for mispredicts the ALU defers the clear and
-    // fetch.evaluate() does it (note_redirect_applied) when applying the
-    // redirect. fetch and decode read the ALU's next_redirect() at the top of
-    // their own evaluate() — the back-to-front sweep runs the ALU first — and
-    // apply the flush the same cycle the branch resolves.
+    // Branch resolution lives in ALUUnit. The ALU asserts a
+    // COMBINATIONAL-backward redirect (next_redirect()) and clears
+    // branch_in_flight directly into the tracker's next_ for
+    // correctly-predicted branches; for mispredicts the ALU defers the
+    // clear and fetch.evaluate() does it (note_redirect_applied) when
+    // applying the redirect. fetch and decode read the ALU's
+    // next_redirect() at the top of their own evaluate() — the
+    // back-to-front sweep runs the ALU first — and apply the flush the same
+    // cycle the branch resolves.
     alu_->set_branch_tracker(&branch_tracker_);
     alu_->set_branch_predictor(branch_predictor_.get());
     fetch_->set_alu(alu_.get());
@@ -183,10 +181,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     if (config.memory_backend == "dramsim3") {
 #ifdef GPU_SIM_USE_DRAMSIM3
         auto ds3 = std::make_unique<DRAMSim3Memory>(config, stats);
-        // Phase 5 (sparkling-dazzling-starfish.md): wire the cross-stage
-        // request FIFO into the DRAMSim3 backend so the fabric stage
-        // stages chunk pushes and the DRAM stage stages per-tick pops on
-        // the TimingModel-owned slot.
+        // Wire the cross-stage request FIFO into the DRAMSim3 backend so the
+        // fabric stage stages chunk pushes and the DRAM stage stages
+        // per-tick pops on the TimingModel-owned slot.
         ds3->set_request_fifo(&dramsim3_request_fifo_);
         mem_if_ = std::move(ds3);
 #else
@@ -198,11 +195,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         mem_if_ = std::make_unique<FixedLatencyMemory>(
             config.external_memory_latency_cycles, stats);
     }
-    // Phase 4 / Phase 5 (close-the-Reg-family-migration): wire the
-    // TimingModel-owned cross-stage response / write-ack FIFOs into the
-    // backend. Both backends route their completion path through these
-    // RegFifos (Phase 5 brings DRAMSim3 onto the same slots — surfaces
-    // the CDC traversal latency).
+    // Wire the TimingModel-owned cross-stage response / write-ack FIFOs into
+    // the backend. Both backends route their completion path through these
+    // RegFifos (DRAMSim3 uses the same slots, surfacing CDC traversal
+    // latency).
     mem_if_->set_response_queues(&mem_responses_, &mem_write_acks_);
     gather_file_ = std::make_unique<LoadGatherBufferFile>(config.num_warps, stats);
     cache_ = std::make_unique<L1Cache>(config.l1_cache_size_bytes, config.cache_line_size_bytes,
@@ -219,13 +215,13 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     wb_arbiter_->add_source(tlookup_.get());
     wb_arbiter_->add_source(gather_file_.get());
 
-    // Phase 10B.1/10B.2/10B.3 pull-model + writeback-stall wiring. The
-    // opcoll->unit and scheduler->opcoll forward edges are REGISTERED: each
-    // consumer pulls the producer's committed current_output() inside its own
-    // evaluate(), so the tick-level dispatch/accept glue is gone. Every
-    // issue/execute stage also reads the WritebackArbiter's combinational-
-    // backward writeback stall. All back-pointers are nullptr-tolerant for
-    // unit tests that exercise a stage in isolation.
+    // Pull-model + writeback-stall wiring. The opcoll->unit and
+    // scheduler->opcoll forward edges are REGISTERED: each consumer pulls
+    // the producer's committed current_output() inside its own evaluate(),
+    // so the tick-level dispatch/accept glue is gone. Every issue/execute
+    // stage also reads the WritebackArbiter's combinational-backward
+    // writeback stall. All back-pointers are nullptr-tolerant for unit
+    // tests that exercise a stage in isolation.
     alu_->set_operand_collector(opcoll_.get());
     alu_->set_writeback_arbiter(wb_arbiter_.get());
     alu_->set_sim_cycle(&cycle_);
@@ -241,10 +237,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     ldst_->set_operand_collector(opcoll_.get());
     ldst_->set_writeback_arbiter(wb_arbiter_.get());
     ldst_->set_sim_cycle(&cycle_);
-    // Phase 3 (close-the-Reg-family-migration): wire the cross-stage addr-gen
-    // FIFO to both producer (LdStUnit) and consumer (CoalescingUnit). The
-    // FIFO is committed in commit_cross_stage_fifos() at the bottom of
-    // tick(), distinct from per-stage commit_all() calls.
+    // Wire the cross-stage addr-gen FIFO to both producer (LdStUnit) and
+    // consumer (CoalescingUnit). The FIFO is committed in
+    // commit_cross_stage_fifos() at the bottom of tick(), distinct from
+    // per-stage commit_all() calls.
     ldst_->set_addr_gen_fifo(&addr_gen_fifo_);
     coalescing_->set_addr_gen_fifo(&addr_gen_fifo_);
     opcoll_->set_scheduler(scheduler_.get());
@@ -252,21 +248,18 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     scheduler_->set_writeback_arbiter(wb_arbiter_.get());
 
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(), func_model);
-    // Phase 6: wire the drained-query callable into the panic controller.
-    // Replaces the prior pre-evaluate set_units_drained() setter that
-    // latched live state from another stage in violation of the
-    // discipline. The callable reads only committed (current_*) accessors
-    // on each unit / opcoll / ldst / wb_arbiter.
+    // Wire the drained-query callable into the panic controller. The
+    // callable reads only committed (current_*) accessors on each unit /
+    // opcoll / ldst / wb_arbiter.
     panic_->set_drained_query([this]() { return execution_units_drained(); });
 
-    // Phase 10B.0/10B.3 wiring: the scheduler holds raw pointers to the
-    // scoreboard, the branch tracker, and the LdSt unit. evaluate() reads
-    // current_pending() / current_in_flight() for issue hazards and the LdSt
-    // unit's REGISTERED FIFO-occupancy accessors for the LDST issue gate. Unit
-    // availability is scheduler-side bookkeeping (unit_busy_ countdowns + the
-    // writeback bitmap). Phase 10B.3 removed the interim writeback-result-
-    // buffer gate — the writeback stall now holds a load-preempted result — so
-    // no execution-unit pointers are wired here any more.
+    // The scheduler holds raw pointers to the scoreboard, the branch
+    // tracker, and the LdSt unit. evaluate() reads current_pending() /
+    // current_in_flight() for issue hazards and the LdSt unit's REGISTERED
+    // FIFO-occupancy accessors for the LDST issue gate. Unit availability
+    // is scheduler-side bookkeeping (unit_busy_ countdowns + the writeback
+    // bitmap); the writeback stall holds a load-preempted result, so no
+    // execution-unit pointers are wired here.
     scheduler_->set_dependencies(&scoreboard_, &branch_tracker_, ldst_.get());
 
     warp_trace_slices_.resize(config.num_warps);
@@ -332,47 +325,43 @@ bool TimingModel::execution_units_drained() const {
 }
 
 void TimingModel::commit_cross_stage_fifos() {
-    // Phase 3 (close-the-Reg-family-migration): apply pop-then-push atomically
-    // on cross-stage FIFOs (peers of the producer/consumer stages, not
-    // members of either). Ungated by design — the FIFO's clock-enable
-    // semantics live at the producer's evaluate-time stage_push gating (the
-    // RTL wr_en && !stall AND-gate), not at the FIFO commit.
+    // Apply pop-then-push atomically on cross-stage FIFOs (peers of the
+    // producer/consumer stages, not members of either). Ungated by design —
+    // the FIFO's clock-enable semantics live at the producer's evaluate-time
+    // stage_push gating (the RTL wr_en && !stall AND-gate), not at the FIFO
+    // commit.
     addr_gen_fifo_.commit();
-    // Phase 4 (close-the-Reg-family-migration): cross-stage memory completion
-    // FIFOs. FixedLatencyMemory stages pushes from its evaluate-time response
-    // drain; cache.handle_responses stages pops earlier in the same tick.
-    // The pop-then-push atomicity here lets a same-tick produce-and-consume
-    // resolve cleanly (the cache reads start-of-cycle current_, so it never
-    // observes the same-tick push as available — the FIFO presents the
-    // natural one-cycle latency). DRAMSim3Memory routes its completion path
-    // through internal deques in Phase 4 (byte-identical); Phase 5 will lift
-    // it onto these same slots.
+    // Cross-stage memory completion FIFOs. FixedLatencyMemory stages pushes
+    // from its evaluate-time response drain; cache.handle_responses stages
+    // pops earlier in the same tick. The pop-then-push atomicity here lets
+    // a same-tick produce-and-consume resolve cleanly (the cache reads
+    // start-of-cycle current_, so it never observes the same-tick push as
+    // available — the FIFO presents the natural one-cycle latency).
     mem_responses_.commit();
     mem_write_acks_.commit();
-    // Phase 5 (sparkling-dazzling-starfish.md): cross-stage / CDC request
-    // FIFO between the DRAMSim3 fabric-clock and DRAM-clock halves. The
-    // fabric half staged chunk pushes (up to chunks_per_line per submit;
-    // multi-push via Phase-5 stage_push extension); the DRAM half staged
-    // per-tick pops (up to ticks_per_fabric_ pops via the Phase-5a pops_
-    // counter). Both apply atomically here at the fabric-cycle boundary,
-    // presenting the documented one-fabric-cycle traversal latency. A
-    // no-op when the fixed-latency backend is active (no producer / no
-    // consumer touches the slot).
+    // Cross-stage / CDC request FIFO between the DRAMSim3 fabric-clock and
+    // DRAM-clock halves. The fabric half staged chunk pushes (up to
+    // chunks_per_line per submit); the DRAM half staged per-tick pops (up
+    // to ticks_per_fabric_ pops via the pops_ counter). Both apply
+    // atomically here at the fabric-cycle boundary, presenting the
+    // documented one-fabric-cycle traversal latency. A no-op when the
+    // fixed-latency backend is active (no producer / no consumer touches
+    // the slot).
     dramsim3_request_fifo_.commit();
 }
 
 void TimingModel::discard_writeback_results() {
-    // Phase 10B.3: consume_result() on the fixed-latency units (ALU/MUL/DIV/
-    // TLOOKUP) is a pure read — the result buffer is a plain double-buffered
-    // pipeline register that self-clears: the panic-path evaluate() assigns
+    // consume_result() on the fixed-latency units (ALU/MUL/DIV/TLOOKUP) is a
+    // pure read — the result buffer is a plain double-buffered pipeline
+    // register that self-clears: the panic-path evaluate() assigns
     // next_result_buffer_ fresh ({valid:false} when idle) and commit() flips
     // it, so a stale result drains in at most two panic cycles with no
-    // explicit discard. The gather buffer's consume_result() DOES release its
-    // buffer directly, so it still must be drained here. Calling consume on
-    // the fixed units is harmless (pure read) but pointless, so only the
-    // gather source is drained. current_has_result() is committed state
-    // (updated at gather.commit()), so one buffer drains per panic cycle —
-    // identical to the pre-10B.3 single-consume discard.
+    // explicit discard. The gather buffer's consume_result() DOES release
+    // its buffer directly, so it still must be drained here. Calling
+    // consume on the fixed units is harmless (pure read) but pointless, so
+    // only the gather source is drained. current_has_result() is committed
+    // state (updated at gather.commit()), so one buffer drains per panic
+    // cycle.
     if (gather_file_->current_has_result()) {
         gather_file_->consume_result();
     }
@@ -391,17 +380,17 @@ bool TimingModel::tick() {
     cycle_++;
     stats_.total_cycles = cycle_;
 
-    // Phase 2: per-warp ECALL deactivation Wire — top-of-tick de-assert
+    // Per-warp ECALL deactivation Wire — top-of-tick de-assert
     // (next_redirect_ convention). On a stalled re-evaluation the wire
     // re-asserts when the ECALL path re-fires below; on cycles with no
     // ECALL retirement it stays de-asserted and fetch's mask is a no-op.
     deactivation_request_.reset();
-    // Phase 6 (sparkling-dazzling-starfish.md): per-warp instruction-buffer
-    // flush-request Wire — top-of-tick de-assert (same convention).
-    // FetchStage::apply_redirect() drives bits during its evaluate(); the
-    // per-warp instr_buffer.commit() at the end of this tick reads the
-    // value. On a tick with no redirect the wire stays de-asserted and
-    // every per-warp commit is a normal apply-staged-ops path.
+    // Per-warp instruction-buffer flush-request Wire — top-of-tick
+    // de-assert. FetchStage::apply_redirect() drives bits during its
+    // evaluate(); the per-warp instr_buffer.commit() at the end of this
+    // tick reads the value. On a tick with no redirect the wire stays
+    // de-asserted and every per-warp commit is a normal
+    // apply-staged-ops path.
     instr_buffer_flush_request_.reset();
 
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
@@ -411,40 +400,34 @@ bool TimingModel::tick() {
     }
 
     if (panic_->is_active()) {
-        // Phase 10D: seed the gather buffer's double-buffered fill
-        // presentation (next_buffers_ = current_buffers_) before evaluate()
-        // applies a claim or cache.evaluate() deposits a FILL. The cache and
-        // memory backends do not need a seed phase here: their PulseReg<T>
-        // cmd / request slots reset to T{} as part of PulseReg::commit() at
-        // the end of each tick (Phase 4 of current_mut() elimination), so a
-        // cycle on which the producer is silent latches T{} into current_
-        // automatically.
+        // Seed the gather buffer's double-buffered fill presentation
+        // (next_buffers_ = current_buffers_) before evaluate() applies a
+        // claim or cache.evaluate() deposits a FILL. The cache and memory
+        // backends do not need a seed phase here: their PulseReg<T> cmd /
+        // request slots reset to T{} as part of PulseReg::commit() at the
+        // end of each tick, so a cycle on which the producer is silent
+        // latches T{} into current_ automatically.
         gather_file_->seed_next();
-        // Phase 6 of current_mut() elimination: seed coalescing's durable
-        // Reg state.
+        // Seed coalescing's durable Reg state.
         coalescing_->seed_next();
-        // Phase 2 (close-the-Reg-family-migration): seed per-warp pc_ /
-        // active_ Regs. panic_->evaluate()'s step 3 will set_next(false)
-        // for every warp; absent that write, seed copies current_ forward
-        // unchanged.
+        // Seed per-warp pc_ / active_ Regs. panic_->evaluate()'s step 3
+        // will set_next(false) for every warp; absent that write, seed
+        // copies current_ forward unchanged.
         for (auto& warp : warps_) {
             warp.seed_next();
         }
-        // Phase 1 (valiant-munching-pinwheel.md): seed the panic FSM's
-        // seven Regs (active_, done_, step_, drain_cycles_, panic_warp_,
-        // panic_pc_, panic_cause_) so evaluate() reads start-of-cycle
+        // Seed the panic FSM's Regs so evaluate() reads start-of-cycle
         // committed state and stages transitions via set_next() /
         // next_mut() onto seeded next_ slots.
         panic_->seed_next();
-        // Phase M2: apply any deferred claim before cache evaluates so that
-        // FILL/secondary writes deposited this cycle observe the freshly-
-        // applied claim metadata. In the panic path this is a no-op when
-        // the prior cycle's coalescing flushed.
+        // Apply any deferred claim before cache evaluates so that
+        // FILL/secondary writes deposited this cycle observe the
+        // freshly-applied claim metadata. In the panic path this is a no-op
+        // when the prior cycle's coalescing flushed.
         gather_file_->evaluate();
         cache_->evaluate();
-        // Phase 6: PanicController queries the wired drained_query_
-        // callable inside evaluate() rather than via a pre-evaluate
-        // setter. The callable composes execution_units_drained() from
+        // PanicController queries the wired drained_query_ callable inside
+        // evaluate(). The callable composes execution_units_drained() from
         // committed-state accessors.
         panic_->evaluate();
 
@@ -454,13 +437,13 @@ bool TimingModel::tick() {
         tlookup_->evaluate();
         ldst_->evaluate();
         coalescing_->evaluate();
-        // Phase 5 (sparkling-dazzling-starfish.md): stage split for the
-        // DRAMSim3 backend — fabric-clock half first (drains the request
-        // PulseRegs, stages chunk pushes on the cross-stage request_fifo_),
-        // then DRAM-clock half (ClockTick loop; stages per-tick pops and
-        // completion pushes). FixedLatencyMemory does all work in the
-        // fabric half; evaluate_dram is a no-op. Sequenced before
-        // drain_write_buffer to preserve the prior memory-ordering carve-out.
+        // Stage split for the DRAMSim3 backend — fabric-clock half first
+        // (drains the request PulseRegs, stages chunk pushes on the
+        // cross-stage request_fifo_), then DRAM-clock half (ClockTick loop;
+        // stages per-tick pops and completion pushes). FixedLatencyMemory
+        // does all work in the fabric half; evaluate_dram is a no-op.
+        // Sequenced before drain_write_buffer to preserve the memory-ordering
+        // carve-out.
         mem_if_->evaluate_fabric();
         mem_if_->evaluate_dram();
         cache_->drain_write_buffer();
@@ -476,22 +459,19 @@ bool TimingModel::tick() {
         cache_->commit();
         mem_if_->commit();
         gather_file_->commit();
-        // Phase 1 (valiant-munching-pinwheel.md): latch the panic FSM's
-        // seven Regs. Ungated by design — the panic flow runs independently
-        // of the writeback-stall gate. Sequenced before
-        // record_cycle_trace(false) below so the post-commit snapshot
-        // reads the freshly-latched is_active() / step() / panic_warp() /
+        // Latch the panic FSM's Regs. Ungated by design — the panic flow
+        // runs independently of the writeback-stall gate. Sequenced before
+        // record_cycle_trace(false) below so the post-commit snapshot reads
+        // the freshly-latched is_active() / step() / panic_warp() /
         // panic_pc() values.
         panic_->commit();
-        // Phase 5 of current_mut() elimination: apply per-warp instr_buffer
-        // staged ops (rare in panic path — decode/scheduler typically idle
-        // — but kept for consistency with the non-panic commit phase).
-        // Phase 6 (sparkling-dazzling-starfish.md): honor a same-tick flush
-        // request from fetch.apply_redirect(). fetch.evaluate() does not run
-        // in the panic branch, so the wire is always de-asserted here — but
-        // the parameterized call shape matches the non-panic branch for
-        // discipline.
-        // Phase 2: also commit per-warp pc_ / active_. In the panic flow
+        // Apply per-warp instr_buffer staged ops (rare in panic path —
+        // decode/scheduler typically idle — but kept for consistency with
+        // the non-panic commit phase). Honor a same-tick flush request from
+        // fetch.apply_redirect(). fetch.evaluate() does not run in the
+        // panic branch, so the wire is always de-asserted here — but the
+        // parameterized call shape matches the non-panic branch for
+        // discipline. Also commit per-warp pc_ / active_. In the panic flow
         // pc_ never changes (fetch does not run), so its commit is
         // idempotent; active_ flips false at step 3 and that flip is
         // visible to the post-commit snapshot below.
@@ -500,11 +480,11 @@ bool TimingModel::tick() {
             warps_[w].instr_buffer.commit(flush_bits_panic[w]);
             warps_[w].commit();
         }
-        // Phase 3 (close-the-Reg-family-migration): ungated cross-stage FIFO
-        // commit pass. In the panic branch ldst_->evaluate / coalescing_->
-        // evaluate still run and may stage push/pop intents (the drain
-        // semantics rely on this — execution_units_drained() polls FIFO
-        // empty), so this pass applies them every panic-branch tick.
+        // Ungated cross-stage FIFO commit pass. In the panic branch
+        // ldst_->evaluate / coalescing_->evaluate still run and may stage
+        // push/pop intents (the drain semantics rely on this —
+        // execution_units_drained() polls FIFO empty), so this pass applies
+        // them every panic-branch tick.
         commit_cross_stage_fifos();
 
         record_cycle_trace(false);
@@ -516,32 +496,27 @@ bool TimingModel::tick() {
     }
 
     scoreboard_.seed_next();
-    // Phase 5 REGISTERED branch-shadow tracker: seed next_ from current_ so
+    // REGISTERED branch-shadow tracker: seed next_ from current_ so
     // unmodified slots carry forward; scheduler.evaluate() reads current_
-    // (via tracker.current_in_flight) and may write next_ (note_branch_issued on
-    // issue), alu.evaluate() may write next_ (note_resolved_correctly on
-    // correct-prediction resolve, since Phase 10A), fetch.evaluate() may write
-    // next_ (note_redirect_applied on mispredict-redirect apply, since Phase
-    // 10E), and tracker.commit() flips at end-of-cycle alongside scoreboard_.commit().
+    // (via tracker.current_in_flight) and may write next_
+    // (note_branch_issued on issue), alu.evaluate() may write next_
+    // (note_resolved_correctly on correct-prediction resolve),
+    // fetch.evaluate() may write next_ (note_redirect_applied on
+    // mispredict-redirect apply), and tracker.commit() flips at end-of-cycle
+    // alongside scoreboard_.commit().
     branch_tracker_.seed_next();
 
-    // Phase 10B.0.5: explicit double-buffering for the issue/execute stages.
-    // seed_next() copies each stage's internal carry-forward fields
-    // current_* -> next_* before any evaluate() runs, making the "next_* ==
-    // current_* on entry to evaluate()" precondition explicit and
-    // unconditional. While no stall exists this is a redundant copy (the prior
-    // commit() already left next_* == current_*), so it is byte-identical; the
-    // writeback stall (10B.3) relies on it to genuinely freeze a stalled
-    // stage. Units with no carry-forward state (ALUUnit) have an empty body.
-    // Phase 4 (reg.h migration): WarpScheduler joins the seed_next() set —
-    // every in-place-mutated scheduler register (rr_pointer_, unit_busy_,
-    // bitmap_head_, writeback_bitmap_, opcoll_cooldown_cycles_) is now a
-    // Reg<T> whose mutation in evaluate() applies to next_; seed_all() at the
-    // top of the tick re-establishes next_ = current_ so the mutation
-    // observes the prior-cycle committed value, byte-identical to the
-    // pre-Phase-4 single-buffered semantics. On a writeback-stall cycle
-    // evaluate() early-returns and commit_all() is gated, so seed_next()
-    // simply re-runs idempotently next tick.
+    // Explicit double-buffering for the issue/execute stages. seed_next()
+    // copies each stage's internal carry-forward fields current_* -> next_*
+    // before any evaluate() runs, making the "next_* == current_* on entry
+    // to evaluate()" precondition explicit and unconditional. The writeback
+    // stall relies on it to genuinely freeze a stalled stage. Units with no
+    // carry-forward state (ALUUnit) have an empty body. WarpScheduler is in
+    // the set — every in-place-mutated scheduler register (rr_pointer_,
+    // unit_busy_, bitmap_head_, writeback_bitmap_, opcoll_cooldown_cycles_)
+    // is a Reg<T> whose mutation in evaluate() applies to next_. On a
+    // writeback-stall cycle evaluate() early-returns and commit_all() is
+    // gated, so seed_next() re-runs idempotently next tick.
     scheduler_->seed_next();
     opcoll_->seed_next();
     alu_->seed_next();
@@ -550,59 +525,55 @@ bool TimingModel::tick() {
     tlookup_->seed_next();
     ldst_->seed_next();
 
-    // Phase 10D.0: explicit double-buffering for the DecodeStage pending slot.
-    // seed_next() copies current_pending_ -> next_pending_ so the cross-stage
-    // accessors (current_busy / current_pending_warp / pending_entry) return
-    // genuinely committed state, making the fetch->decode READY/STALL edge
-    // sweep-order-independent. Byte-identical under the current (unchanged)
-    // evaluate sweep order; the prerequisite for Phase 10D's reversal.
-    // FetchStage already exposes only committed state via its current_output_
+    // Explicit double-buffering for the DecodeStage pending slot.
+    // seed_next() copies current_pending_ -> next_pending_ so the
+    // cross-stage accessors (current_busy / current_pending_warp /
+    // pending_entry) return genuinely committed state, making the
+    // fetch->decode READY/STALL edge sweep-order-independent. FetchStage
+    // already exposes only committed state via its current_output_
     // double-buffered register, so it needs no seed_next() of its own.
     decode_->seed_next();
 
-    // Phase 10D: seed the gather buffer's double-buffered fill presentation.
+    // Seed the gather buffer's double-buffered fill presentation.
     // seed_next() copies current_buffers_ -> next_buffers_ so the cache's
-    // per-cycle FILL/secondary/HIT try_write() calls accumulate onto committed
-    // state and consume_result() is a pure read of current_buffers_. This
-    // makes the cache -> gather -> wb_arbiter forward edge a REGISTERED edge
-    // whose result is independent of wb_arbiter's sweep position. Unlike the
-    // issue/execute stages above, the gather buffer is NOT frozen by the
-    // writeback stall — it seed_next()s and commit()s every cycle.
+    // per-cycle FILL/secondary/HIT try_write() calls accumulate onto
+    // committed state and consume_result() is a pure read of
+    // current_buffers_. This makes the cache -> gather -> wb_arbiter
+    // forward edge a REGISTERED edge whose result is independent of
+    // wb_arbiter's sweep position. Unlike the issue/execute stages above,
+    // the gather buffer is NOT frozen by the writeback stall — it
+    // seed_next()s and commit()s every cycle.
     gather_file_->seed_next();
-    // Phase 2 (close-the-Reg-family-migration): seed per-warp pc_ / active_
-    // so unmodified warps carry their committed value forward. Fetch is the
-    // sole writer of pc_ (and writes only for the one warp it picks);
-    // active_ is written by the ECALL-retirement block below for the one
-    // retiring warp.  Warps not touched this cycle latch current_ -> next_
-    // via seed, so their commit() at end-of-tick is a no-op identity flip.
+    // Seed per-warp pc_ / active_ so unmodified warps carry their committed
+    // value forward. Fetch is the sole writer of pc_ (and writes only for
+    // the one warp it picks); active_ is written by the ECALL-retirement
+    // block below for the one retiring warp. Warps not touched this cycle
+    // latch current_ -> next_ via seed, so their commit() at end-of-tick is
+    // a no-op identity flip.
     for (auto& warp : warps_) {
         warp.seed_next();
     }
-    // Phase 6 of current_mut() elimination: CoalescingUnit's durable fields
-    // (processing_, current_entry_, is_coalesced_, serial_index_,
-    // cmd_in_flight_) are now Reg<T>; seed_next() copies current_ -> next_
-    // for evaluate()'s in-place mutation. WritebackArbiter::entry_ is also
-    // Reg<T> but evaluate() unconditionally writes next_ (set_next(nullopt)
-    // at the top), so the post-commit equality suffices and it has no
-    // explicit seed_next in this phase.
+    // CoalescingUnit's durable fields (processing_, current_entry_,
+    // is_coalesced_, serial_index_, cmd_in_flight_) are Reg<T>;
+    // seed_next() copies current_ -> next_ for evaluate()'s in-place
+    // mutation. WritebackArbiter::entry_ is also Reg<T> but evaluate()
+    // unconditionally writes next_ (set_next(nullopt) at the top), so the
+    // post-commit equality suffices and it needs no explicit seed_next.
     coalescing_->seed_next();
 
-    // Phase 1 (valiant-munching-pinwheel.md): seed the panic FSM's seven
-    // Regs even on the non-panic branch, so the subsequent trigger() call
-    // (below) stages onto a freshly-seeded next_ slot. Without the seed,
-    // set_next() still works (trigger writes all seven explicitly), but
-    // a same-tick commit_all() pairing would drift next_ from current_
-    // across cycles in which panic stays inactive. seed_all() is
-    // idempotent.
+    // Seed the panic FSM's Regs even on the non-panic branch, so the
+    // subsequent trigger() call (below) stages onto a freshly-seeded next_
+    // slot. Without the seed, set_next() still works (trigger writes all
+    // explicitly), but a same-tick commit_all() pairing would drift next_
+    // from current_ across cycles in which panic stays inactive. seed_all()
+    // is idempotent.
     panic_->seed_next();
 
-    // Phase 6 REGISTERED ebreak observation. decode.commit() at end of the
-    // previous cycle latched current_ebreak_request_. Trigger the panic
-    // controller at the *top* of this tick (one cycle later than the
-    // pre-Phase-6 same-cycle trigger; Option A). Set
-    // pending_panic_flush_ so the commit-phase cascade at end of tick
-    // calls flush() on scheduler / opcoll / gather_file / wb_arbiter
-    // instead of the prior mid-evaluate reset() cascade.
+    // REGISTERED ebreak observation. decode.commit() at end of the previous
+    // cycle latched current_ebreak_request_. Trigger the panic controller
+    // at the *top* of this tick. Set pending_panic_flush_ so the
+    // commit-phase cascade at end of tick calls flush() on scheduler /
+    // opcoll / gather_file / wb_arbiter.
     const auto& ebreak_req = decode_->current_ebreak_request();
     bool panic_triggered_this_tick = false;
     if (ebreak_req.valid && !panic_->is_active()) {
@@ -617,12 +588,10 @@ bool TimingModel::tick() {
     //
     // Each non-panic tick has two phases:
     //
-    // 1. evaluate phase. Phase 10D reverses the sweep to BACK-TO-FRONT
-    //    pipeline order: every combinational-backward producer is placed
-    //    ahead of its consumer, and every REGISTERED forward edge reads
-    //    committed (current_*) state, so the sweep is byte-identical to the
-    //    pre-10D forward sweep (the sole 10D cycle delta is Part 1's
-    //    gather-fill registration). Order:
+    // 1. evaluate phase. BACK-TO-FRONT pipeline order: every
+    //    combinational-backward producer is placed ahead of its consumer,
+    //    and every REGISTERED forward edge reads committed (current_*)
+    //    state. Order:
     //      wb_arbiter
     //      gather_file
     //      {cache.evaluate -> mem_if.evaluate -> cache.drain_write_buffer}
@@ -632,25 +601,19 @@ bool TimingModel::tick() {
     //      fetch
     //      decode
     //      scheduler
-    //    Two amendments to the plan's literal back-to-front tail:
-    //      * fetch.evaluate() runs BEFORE scheduler.evaluate() (a documented
-    //        ordering carve-out). The scheduler's evaluate() now stages an
-    //        instr_buffer.stage_pop() (Phase 6 of sparkling-dazzling-
-    //        starfish.md); the pop applies at the per-warp instr_buffer.commit()
-    //        at the end of this tick. fetch's will_be_full check reads
-    //        COMMITTED occupancy (start-of-cycle) and so naturally does NOT
-    //        credit a same-cycle pop. The ordering carve-out is now mostly
-    //        historical — even running scheduler first would not create a
-    //        same-cycle visibility edge into fetch, since pops are deferred —
-    //        but fetch-before-scheduler is preserved for sweep-order stability.
-    //        Analogous to the cache/mem_if/drain triple carve-out.
+    //    Two amendments to the literal back-to-front tail:
+    //      * fetch.evaluate() runs BEFORE scheduler.evaluate() (a
+    //        documented ordering carve-out). The scheduler's evaluate()
+    //        stages an instr_buffer.stage_pop(); the pop applies at the
+    //        per-warp instr_buffer.commit() at the end of this tick.
+    //        fetch's will_be_full check reads COMMITTED occupancy
+    //        (start-of-cycle) and so does NOT credit a same-cycle pop.
+    //        fetch-before-scheduler is preserved for sweep-order stability.
     //      * the execution units evaluate BEFORE fetch/decode/scheduler.
-    //        Required so Phase 10E's combinational ALU->fetch/decode redirect
-    //        works (ALU resolves before the frontend reads the redirect). At
-    //        10D the redirect is still REGISTERED, so units write only
-    //        next_*; fetch/decode read committed ALU state — byte-identical.
+    //        Required so the combinational ALU->fetch/decode redirect works
+    //        (ALU resolves before the frontend reads the redirect).
     //    The cache/mem_if/drain_write_buffer triple stays one ordering unit
-    //    (memory plan M5 carve-out): its internal order is preserved.
+    //    — its internal order is preserved.
     //
     // 2. commit phase. Every stage flips its next_* into current_*, except
     //    the issue/execute stages (the five units, opcoll, scheduler) which
@@ -659,37 +622,35 @@ bool TimingModel::tick() {
     //    commit time, so order is for traceability only.
     // -------------------------------------------------------------------
 
-    // Phase 10B.3 / 10D: wb_arbiter first — it asserts the
-    // combinational-backward writeback stall that every downstream
-    // issue/execute consumer reads this same cycle. It reads each source's
-    // committed current_has_result() and (Phase 10D) consume_result() is now
-    // a genuine pure read of committed state — the gather buffer's release is
-    // staged into next_release_ and applied at gather_file.commit() — so the
-    // arbiter's position relative to cache/gather_file is byte-identical-
-    // irrelevant.
+    // wb_arbiter first — it asserts the combinational-backward writeback
+    // stall that every downstream issue/execute consumer reads this same
+    // cycle. It reads each source's committed current_has_result() and
+    // consume_result() is a pure read of committed state — the gather
+    // buffer's release is staged into next_release_ and applied at
+    // gather_file.commit() — so the arbiter's position relative to
+    // cache/gather_file is irrelevant.
     wb_arbiter_->evaluate();
 
-    // Phase M2: apply deferred claim from prior cycle before cache evaluates.
+    // Apply deferred claim from prior cycle before cache evaluates.
     // gather_file.evaluate() consumes current_claim_request_ (latched at
     // last cycle's commit), setting buf.busy and metadata so that any
     // same-cycle FILL/secondary write into this buffer sees correct state.
     gather_file_->evaluate();
 
-    // Memory ordering unit (memory plan M5 carve-out): cache.evaluate ->
-    // mem_if.evaluate_fabric -> mem_if.evaluate_dram -> cache.drain_write_buffer
-    // kept contiguous in their pre-10D relative order. cache.evaluate asserts
-    // the combinational-backward next_cmd_ready / next_stalled signals that
+    // Memory ordering unit: cache.evaluate -> mem_if.evaluate_fabric ->
+    // mem_if.evaluate_dram -> cache.drain_write_buffer kept contiguous in
+    // their relative order. cache.evaluate asserts the
+    // combinational-backward next_cmd_ready / next_stalled signals that
     // coalescing reads below, so the triple runs ahead of coalescing.
     //
-    // Phase 5 (sparkling-dazzling-starfish.md): mem_if.evaluate splits
-    // into a fabric-clock half and a DRAM-clock half. Fabric half drains
-    // the PulseReg<PendingMemoryRequest> request slots and stages chunk
-    // pushes onto the TimingModel-owned dramsim3_request_fifo_; DRAM half
-    // walks the phase_/ClockTick loop, stages per-tick pops on the FIFO,
-    // and stages completion pushes onto mem_responses_ / mem_write_acks_.
-    // The fabric→DRAM sweep ordering, combined with the cross-stage RegFifo
-    // committed at end-of-tick, gives the natural one-fabric-cycle CDC
-    // traversal latency that the prior single-evaluate body collapsed.
+    // mem_if.evaluate splits into a fabric-clock half and a DRAM-clock
+    // half. Fabric half drains the PulseReg<PendingMemoryRequest> request
+    // slots and stages chunk pushes onto the TimingModel-owned
+    // dramsim3_request_fifo_; DRAM half walks the phase_/ClockTick loop,
+    // stages per-tick pops on the FIFO, and stages completion pushes onto
+    // mem_responses_ / mem_write_acks_. The fabric->DRAM sweep ordering,
+    // combined with the cross-stage RegFifo committed at end-of-tick, gives
+    // the natural one-fabric-cycle CDC traversal latency.
     // FixedLatencyMemory leaves evaluate_dram a no-op (single-clock backend).
     cache_->evaluate();
     mem_if_->evaluate_fabric();
@@ -703,37 +664,36 @@ bool TimingModel::tick() {
     // FILL won the port this cycle.
     coalescing_->evaluate();
 
-    // Phase 10B.1: REGISTERED opcoll->unit edge — each unit's evaluate()
-    // pulls opcoll_->current_output() and self-selects by target_unit; no
-    // tick-level dispatch glue. Branch resolution stays inside ALUUnit::
-    // evaluate() (Phase 10A). Phase 10D: units evaluate before the frontend
-    // (groundwork for 10E's combinational ALU->frontend redirect).
+    // REGISTERED opcoll->unit edge — each unit's evaluate() pulls
+    // opcoll_->current_output() and self-selects by target_unit; no
+    // tick-level dispatch glue. Branch resolution stays inside
+    // ALUUnit::evaluate(). Units evaluate before the frontend so the
+    // combinational ALU->frontend redirect works.
     alu_->evaluate();
     mul_->evaluate();
     div_->evaluate();
     tlookup_->evaluate();
     ldst_->evaluate();
 
-    // Phase 10B.2: REGISTERED scheduler->opcoll edge — opcoll's evaluate()
-    // pulls scheduler_->current_output() itself; no tick-level accept glue.
+    // REGISTERED scheduler->opcoll edge — opcoll's evaluate() pulls
+    // scheduler_->current_output() itself; no tick-level accept glue.
     opcoll_->evaluate();
 
-    // Phase 10B.1: SYSTEM (ECALL) retirement. SYSTEM has no execution unit,
-    // so the warp-deactivation that dispatch_to_unit's SYSTEM case used to
-    // perform is done here off opcoll's committed output. The opcoll is
-    // frozen during a writeback stall, so re-running this on a stalled cycle
-    // is idempotent (deactivating an already-inactive warp is a no-op).
+    // SYSTEM (ECALL) retirement. SYSTEM has no execution unit, so the
+    // warp-deactivation is done here off opcoll's committed output. The
+    // opcoll is frozen during a writeback stall, so re-running this on a
+    // stalled cycle is idempotent (deactivating an already-inactive warp is
+    // a no-op).
     //
-    // Phase 2 (close-the-Reg-family-migration): active_ is Reg<bool>. Stage
-    // the deactivation via set_next(false) so commit() flips it at the
-    // cycle boundary. The same-cycle fetch.evaluate() that runs at line
-    // ~600 below reads current_ (still true on this cycle), so an
-    // additional combinational signal is required to mask the retiring warp
-    // from the fetch eligibility scan within this same tick. That is the
-    // deactivation_request_ Wire (reset at top-of-tick, driven here on the
-    // retiring warp's bit). On a writeback-stalled cycle the wire is reset
-    // at the next tick's top and re-driven from the still-pending opcoll
-    // output — idempotent.
+    // active_ is Reg<bool>. Stage the deactivation via set_next(false) so
+    // commit() flips it at the cycle boundary. The same-cycle
+    // fetch.evaluate() reads current_ (still true on this cycle), so an
+    // additional combinational signal is required to mask the retiring
+    // warp from the fetch eligibility scan within this same tick. That is
+    // the deactivation_request_ Wire (reset at top-of-tick, driven here on
+    // the retiring warp's bit). On a writeback-stalled cycle the wire is
+    // reset at the next tick's top and re-driven from the still-pending
+    // opcoll output — idempotent.
     if (const auto& dispatched = opcoll_->current_output()) {
         if (dispatched->decoded.target_unit == ExecUnit::SYSTEM &&
             dispatched->trace.is_ecall) {
@@ -744,22 +704,21 @@ bool TimingModel::tick() {
         }
     }
 
-    // Phase 10D: frontend last, in fetch -> decode -> scheduler order.
-    // fetch precedes scheduler (the ordering carve-out above): fetch reads
-    // committed instr_buffer occupancy and must not see scheduler's
-    // same-cycle pop.
+    // Frontend last, in fetch -> decode -> scheduler order. fetch precedes
+    // scheduler (the ordering carve-out above): fetch reads committed
+    // instr_buffer occupancy and must not see scheduler's same-cycle pop.
     fetch_->evaluate();
     decode_->evaluate();
 
-    // Phase 6: EBREAK detection no longer short-circuits the tick. Decode
-    // writes next_ebreak_request_ in its own evaluate(); commit() flips
-    // it; the *next* tick's top-of-tick observation (above) calls
-    // panic_->trigger() and arms pending_panic_flush_, which the
-    // commit-phase block at the end of this tick honors via
+    // EBREAK detection does not short-circuit the tick. Decode writes
+    // next_ebreak_request_ in its own evaluate(); commit() flips it; the
+    // *next* tick's top-of-tick observation (above) calls panic_->trigger()
+    // and arms pending_panic_flush_, which the commit-phase block at the
+    // end of this tick honors via
     // scheduler/opcoll/gather_file/wb_arbiter -> flush().
 
-    // Phase 10B.2/10B.3: scheduler reads next_writeback_stall() at the top of
-    // evaluate() (early-return on a stalled cycle) and produces next_output_.
+    // Scheduler reads next_writeback_stall() at the top of evaluate()
+    // (early-return on a stalled cycle) and produces next_output_.
     scheduler_->evaluate();
 
     fetch_->commit();
@@ -778,76 +737,65 @@ bool TimingModel::tick() {
     // The gather buffer's write-port scratch must be cleared after the
     // arbiter observes current_has_result() for this cycle.
     gather_file_->commit();
-    // Phase 1 (valiant-munching-pinwheel.md): latch the panic FSM's seven
-    // Regs. Ungated by design — the panic flow runs independently of the
-    // writeback-stall gate. On a non-panic tick that did not trigger,
-    // commit_all() is an identity flip (set_next was untouched after seed
-    // copied current_ into next_); on a tick that called panic_->trigger,
-    // commit latches active_=true and the diagnostic fields so the next
-    // tick observes panic active and enters the panic branch.
+    // Latch the panic FSM's Regs. Ungated by design — the panic flow runs
+    // independently of the writeback-stall gate. On a non-panic tick that
+    // did not trigger, commit_all() is an identity flip; on a tick that
+    // called panic_->trigger, commit latches active_=true and the
+    // diagnostic fields so the next tick observes panic active and enters
+    // the panic branch.
     panic_->commit();
-    // Phase 5 of current_mut() elimination (Pattern 2): apply each warp's
-    // staged instr_buffer push (from decode.evaluate) and pop (from
-    // scheduler.evaluate). The buffer commit is pop-then-push, capacity-
-    // checked. This replaces decode.commit()'s post-flip direct buffer push
-    // + pending_.current_mut().valid=false clear.
+    // Apply each warp's staged instr_buffer push (from decode.evaluate) and
+    // pop (from scheduler.evaluate). The buffer commit is pop-then-push,
+    // capacity-checked.
     //
-    // Phase 6 (sparkling-dazzling-starfish.md): honor a same-tick flush
-    // request from fetch.apply_redirect(). If the warp's bit is asserted,
-    // the commit clears the buffer and discards any same-cycle staged
-    // push/pop — the wrong-path state vanishes at this tick's cycle boundary
-    // (one cycle later than the prior immediate-flush behavior — see Phase 6
-    // findings for the cycle-delta analysis).
+    // Honor a same-tick flush request from fetch.apply_redirect(). If the
+    // warp's bit is asserted, the commit clears the buffer and discards any
+    // same-cycle staged push/pop — the wrong-path state vanishes at this
+    // tick's cycle boundary.
     //
-    // Phase 2 (close-the-Reg-family-migration): commit each warp's pc_ /
-    // active_. pc_ flipped only for the one warp fetch picked this cycle
-    // (others' next_ == current_ via seed); active_ flipped only for the
-    // one warp that retired an ECALL this cycle (others held identity).
+    // Commit each warp's pc_ / active_. pc_ flipped only for the one warp
+    // fetch picked this cycle (others' next_ == current_ via seed); active_
+    // flipped only for the one warp that retired an ECALL this cycle.
     const auto& flush_bits = instr_buffer_flush_request_.value();
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         warps_[w].instr_buffer.commit(flush_bits[w]);
         warps_[w].commit();
     }
     scoreboard_.commit();
-    // Phase 5: flip branch-shadow tracker. Sequenced after every stage
-    // that may have written into next_ (scheduler note_branch_issued on
-    // issue; alu note_resolved_correctly on correct-prediction resolve, since
-    // Phase 10A; fetch note_redirect_applied on mispredict-redirect apply), and
-    // after every reader's evaluate() has already observed current_ from this
-    // same cycle.
+    // Flip branch-shadow tracker. Sequenced after every stage that may have
+    // written into next_ (scheduler note_branch_issued on issue; alu
+    // note_resolved_correctly on correct-prediction resolve; fetch
+    // note_redirect_applied on mispredict-redirect apply), and after every
+    // reader's evaluate() has already observed current_ from this same
+    // cycle.
     branch_tracker_.commit();
-    // Phase 3 (close-the-Reg-family-migration): ungated cross-stage FIFO
-    // commit pass. Applies the addr-gen FIFO's pop-then-push atomically; the
-    // producer's writeback-stall gating happens at LdStUnit::evaluate-time
-    // (stage_push gated on !writeback_stall) and at LdStUnit::commit-time
-    // (gated commit_all() freezes the producer's pipeline registers on a
-    // stall), so on a stall the held push naturally re-stages next cycle.
-    // The FIFO itself is never frozen — its clock-enable lives at the
-    // evaluate-side stage_push AND-gate, not at this commit.
+    // Ungated cross-stage FIFO commit pass. Applies the addr-gen FIFO's
+    // pop-then-push atomically; the producer's writeback-stall gating
+    // happens at LdStUnit::evaluate-time (stage_push gated on
+    // !writeback_stall) and at LdStUnit::commit-time (gated commit_all()
+    // freezes the producer's pipeline registers on a stall), so on a stall
+    // the held push naturally re-stages next cycle. The FIFO itself is
+    // never frozen — its clock-enable lives at the evaluate-side
+    // stage_push AND-gate, not at this commit.
     commit_cross_stage_fifos();
 
-    // Phase 6: panic-flush cascade at the commit-phase boundary. Replaces
-    // the prior mid-evaluate reset() cascade. pending_panic_flush_ was
-    // armed at the top of this tick when current_ebreak_request_ was
-    // observed valid. Each stage's flush() body matches its reset() body
-    // for the panic case; the call site moves from mid-evaluate to
-    // commit-phase, fixing the discipline violation. The branch_tracker
-    // is also reset to its pre-panic clean state, mirroring the prior
-    // arm's behavior.
+    // Panic-flush cascade at the commit-phase boundary.
+    // pending_panic_flush_ was armed at the top of this tick when
+    // current_ebreak_request_ was observed valid. Each stage's flush() body
+    // matches its reset() body for the panic case. The branch_tracker is
+    // also reset to its pre-panic clean state.
     if (pending_panic_flush_.value()) {
         scheduler_->flush();
         opcoll_->flush();
         gather_file_->flush();
         wb_arbiter_->flush();
         branch_tracker_.reset();
-        // Phase 3 (close-the-Reg-family-migration): the cross-stage addr-gen
-        // FIFO is intentionally NOT cleared here — pre-migration semantics
-        // also left it untouched in the panic-flush cascade (LdStUnit::reset
-        // is not called from this block; scheduler/opcoll/gather_file/
-        // wb_arbiter are the only stages flushed). The panic controller's
-        // step-2 drain polls execution_units_drained() — which checks
+        // The cross-stage addr-gen FIFO is intentionally NOT cleared here.
+        // The panic controller's step-2 drain polls
+        // execution_units_drained() — which checks
         // ldst_->current_fifo_empty() — until quiescent, so any in-flight
-        // entries naturally drain during the panic-branch ticks that follow.
+        // entries naturally drain during the panic-branch ticks that
+        // follow.
         pending_panic_flush_.reset();
     }
 
@@ -900,10 +848,9 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         auto& warp = snapshot.warps[w];
         warp.warp_id = w;
-        // Phase 2 (close-the-Reg-family-migration): pc_ / active_ are
-        // Reg<T>. Snapshots are built post-commit (record_cycle_trace runs
-        // after every commit_all / per-warp warp.commit()), so .current()
-        // is the freshly-latched value.
+        // pc_ / active_ are Reg<T>. Snapshots are built post-commit
+        // (record_cycle_trace runs after every commit_all / per-warp
+        // warp.commit()), so .current() is the freshly-latched value.
         warp.active = warps_[w].active_.current();
         warp.pc = warps_[w].pc_.current();
 
@@ -933,7 +880,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
             return;
         }
         auto& warp = snapshot.warps[warp_id];
-        // Phase 2: post-commit committed read.
+        // Post-commit committed read.
         warp.active = warps_[warp_id].active_.current();
         warp.state = state;
         warp.rest_reason = reason;
@@ -999,19 +946,19 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  pending->is_load || pending->is_store ? pending->trace.mem_addresses[0] : 0);
     }
 
-    // Phase M3: classify the FIFO head warp as AT_REST with the cmd-stall
-    // reason when cmd_stall fires. With M3, coalescing bails early on
-    // cmd_stall and never sets processing_=true, so WAIT_L1_MSHR /
-    // WAIT_L1_WRITE_BUFFER must be surfaced from the FIFO front instead
-    // of from coalescing's current_entry.
+    // Classify the FIFO head warp as AT_REST with the cmd-stall reason when
+    // cmd_stall fires. Coalescing bails early on cmd_stall and never sets
+    // processing_=true, so WAIT_L1_MSHR / WAIT_L1_WRITE_BUFFER must be
+    // surfaced from the FIFO front instead of from coalescing's
+    // current_entry.
     bool first_fifo_entry = true;
     for (const auto& entry : ldst_->current_fifo_entries()) {
         WarpTraceState state = WarpTraceState::LDST_FIFO;
         WarpRestReason reason = WarpRestReason::NONE;
-        // Phase M3 (valid/ready): classify the FIFO head warp by the
-        // generic resource-exhaustion accessor. Independent of any specific
-        // in-flight cmd; reflects whether MSHR/WB/pin is currently
-        // exhausted such that a head-of-FIFO load/store would stall.
+        // Classify the FIFO head warp by the generic resource-exhaustion
+        // accessor. Independent of any specific in-flight cmd; reflects
+        // whether MSHR/WB/pin is currently exhausted such that a
+        // head-of-FIFO load/store would stall.
         if (first_fifo_entry) {
             CacheStallReason r = cache_->next_cmd_stall_reason();
             if (r == CacheStallReason::MSHR_FULL) {
@@ -1032,12 +979,12 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     if (const auto* entry = coalescing_->current_entry()) {
         WarpTraceState state = WarpTraceState::COALESCING;
         WarpRestReason reason = WarpRestReason::NONE;
-        // Phase M3: combine the in-evaluate stall_reason_ (set by
-        // process_load/store at cmd-processing time) with the cmd-stall
-        // reason (cmd_stall preempts the cmd before processing). The
-        // cmd-stall path now subsumes the prior stall surface for
-        // structural backpressure (MSHR/WB/pin); the in-evaluate path
-        // still fires for in-cycle pin-stall events.
+        // Combine the in-evaluate stall_reason_ (set by process_load/store
+        // at cmd-processing time) with the cmd-stall reason (cmd_stall
+        // preempts the cmd before processing). The cmd-stall path subsumes
+        // the prior stall surface for structural backpressure
+        // (MSHR/WB/pin); the in-evaluate path still fires for in-cycle
+        // pin-stall events.
         CacheStallReason r = cache_->next_stall_reason();
         if (r == CacheStallReason::NONE) {
             r = cache_->next_cmd_stall_reason();
@@ -1198,8 +1145,8 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                        {"mode", std::string(coalescing_->is_coalesced()
                                                 ? "coalesced" : "serialized")},
                        {"serial_index", static_cast<uint64_t>(coalescing_->serial_index())}};
-        // Phase M3: combine in-evaluate and cmd-stall reasons (see comment
-        // in build_cycle_snapshot).
+        // Combine in-evaluate and cmd-stall reasons (see comment in
+        // build_cycle_snapshot).
         CacheStallReason stall_r = cache_->next_stall_reason();
         if (stall_r == CacheStallReason::NONE) {
             stall_r = cache_->next_cmd_stall_reason();

@@ -29,9 +29,9 @@ struct Stats {
     uint64_t scheduler_frontend_stall_cycles = 0;  // idle: ≥1 active warp has empty buffer
     uint64_t scheduler_stall_backend_cycles = 0;   // idle: all active warps have instructions but can't issue
 
-    // Phase 10B.0 issue-scoreboard stall reasons. These give finer-grained
-    // breakdowns of the warp_stall_unit_busy[] family above. Indexed by the
-    // six real ExecUnit values (ALU..SYSTEM); the SYSTEM slot stays zero.
+    // Issue-scoreboard stall reasons. These give finer-grained breakdowns of
+    // the warp_stall_unit_busy[] family above. Indexed by the six real
+    // ExecUnit values (ALU..SYSTEM); the SYSTEM slot stays zero.
     //   - unit_busy: issue blocked because a non-pipelined unit (DIVIDE /
     //     TLOOKUP) is still occupied by an iterative op (unit_busy_[u] > 0).
     //   - writeback_contention: issue blocked because the predicted writeback
@@ -93,11 +93,10 @@ struct Stats {
     // write-buffer enqueue port was already claimed this cycle.
     uint64_t write_buffer_port_conflict_cycles = 0;
 
-    // Writeback. Phase 10B.3: fixed_writeback_preempted_cycles counts cycles a
+    // Writeback. fixed_writeback_preempted_cycles counts cycles a
     // fixed-latency writeback was held off because a variable-latency load
-    // took the port (equivalently, writeback-stall cycles). It is the semantic
-    // successor of the removed writeback_conflicts counter — under fixed-
-    // priority arbitration there is no round-robin conflict to count.
+    // took the port (equivalently, writeback-stall cycles). Under
+    // fixed-priority arbitration there is no round-robin conflict to count.
     uint64_t fixed_writeback_preempted_cycles = 0;
 
     void report(std::ostream& out, uint32_t num_warps) const;

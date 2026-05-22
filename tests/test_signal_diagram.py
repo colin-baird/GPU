@@ -79,8 +79,7 @@ class SignalDiagramTests(unittest.TestCase):
         """A floor of 15 high-signal edges that pin the diagram's spine.
 
         Each entry is (src, dst, classification). Under the two-axis
-        model (Phase 0 of the naming-and-access-discipline refactor),
-        the classification axis carries only REGISTERED or
+        model the classification axis carries only REGISTERED or
         COMBINATIONAL; back-pressure direction is an architectural
         overlay derived by the renderer rather than a third
         classification. A failing assert here means either the
@@ -88,18 +87,14 @@ class SignalDiagramTests(unittest.TestCase):
         regressed (fix the extractor). Labels are intentionally not
         asserted — they're cosmetic.
 
-        Phase 10 reshaped the issue/execute path: 10A moved branch
-        resolution into the ALU, 10B.1/10B.2 registered the
-        scheduler→opcoll→unit pull path, and 10B.3 added the
-        combinational-backward writeback stall. The floor below pins the
-        post-Phase-10 classifications: the issue/execute path is
-        REGISTERED end to end and the writeback stall is COMBINATIONAL.
+        The floor pins the issue/execute path as REGISTERED end to end
+        and the writeback stall as COMBINATIONAL backward.
         """
         ast_triples = {(e.src, e.dst, e.classification)
                        for e in self.ast_result.edges}
         expected = {
-            # Branch-shadow tracker fan-in/out. Branch resolution moved
-            # into ALUUnit::evaluate() in Phase 10A.
+            # Branch-shadow tracker fan-in/out. Branch resolution lives
+            # in ALUUnit::evaluate().
             ("FetchStage",         "BranchShadowTracker", "REGISTERED"),
             ("WarpScheduler",      "BranchShadowTracker", "REGISTERED"),
             ("ALUUnit",            "BranchShadowTracker", "REGISTERED"),
@@ -110,13 +105,13 @@ class SignalDiagramTests(unittest.TestCase):
             # Scoreboard.
             ("WarpScheduler",      "Scoreboard",          "REGISTERED"),
             ("WritebackArbiter",   "Scoreboard",          "REGISTERED"),
-            # Issue/execute pull path — REGISTERED end to end (Phase
-            # 10B.1/10B.2): scheduler→opcoll→unit.
+            # Issue/execute pull path — REGISTERED end to end:
+            # scheduler→opcoll→unit.
             ("WarpScheduler",      "OperandCollector",    "REGISTERED"),
             ("OperandCollector",   "ALUUnit",             "REGISTERED"),
             # Result path to the writeback arbiter.
             ("ALUUnit",            "WritebackArbiter",    "REGISTERED"),
-            # Writeback stall — COMBINATIONAL backward (Phase 10B.3).
+            # Writeback stall — COMBINATIONAL backward.
             ("WritebackArbiter",   "ALUUnit",             "COMBINATIONAL"),
             ("WritebackArbiter",   "WarpScheduler",       "COMBINATIONAL"),
             # Panic-controller side channel.

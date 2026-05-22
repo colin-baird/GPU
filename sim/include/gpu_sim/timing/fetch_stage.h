@@ -35,18 +35,16 @@ public:
 
     // Wire decode after both stages are constructed. Fetch reads
     // decode->current_busy() and decode->current_pending_warp() during
-    // evaluate() as READY/STALL signals (Phase 3 discipline).
+    // evaluate() as READY/STALL signals.
     void set_decode(const DecodeStage* decode) { decode_ = decode; }
 
-    // Phase 10A/10E: wire the ALU so fetch.evaluate() can read its
-    // COMBINATIONAL-backward next_redirect() and apply the flush the same
-    // cycle the branch resolves. Branch resolution moved from OperandCollector
-    // to ALUUnit in Phase 10A; this setter replaced the former set_opcoll(...).
+    // Wire the ALU so fetch.evaluate() can read its COMBINATIONAL-backward
+    // next_redirect() and apply the flush the same cycle the branch resolves.
     void set_alu(const ALUUnit* alu) { alu_ = alu; }
 
-    // Phase 5: wire branch-shadow tracker so fetch.commit() can clear the
-    // in-flight bit (write into tracker.next_) at the same moment it
-    // applies a mispredict-redirect. The clear is deferred relative to
+    // Wire branch-shadow tracker so fetch.commit() can clear the in-flight
+    // bit (write into tracker.next_) at the same moment it applies a
+    // mispredict-redirect. The clear is deferred relative to
     // opcoll.resolve_branch() exactly because the scheduler must keep
     // seeing branch_in_flight==true through the cycle where the redirect
     // is applied — otherwise it could issue a shadow instruction from a
@@ -84,27 +82,27 @@ public:
         has_ready_override_ = true;
     }
 
-    // Phase 2 (close-the-Reg-family-migration): wire the per-warp
-    // deactivation-request Wire owned by `TimingModel`. The ECALL-retirement
-    // path drives a per-warp bit during the execute phase of the same tick
-    // in which fetch.evaluate() reads warp eligibility; fetch combinationally
-    // masks `warps_[w].active_.current()` against `!deactivation_request_[w]`
-    // so the deactivated warp is treated as inactive the same cycle the
-    // request is asserted. Nullptr-tolerant: tests that exercise FetchStage
-    // in isolation see no deactivation request asserted.
+    // Wire the per-warp deactivation-request Wire owned by `TimingModel`. The
+    // ECALL-retirement path drives a per-warp bit during the execute phase of
+    // the same tick in which fetch.evaluate() reads warp eligibility; fetch
+    // combinationally masks `warps_[w].active_.current()` against
+    // `!deactivation_request_[w]` so the deactivated warp is treated as
+    // inactive the same cycle the request is asserted. Nullptr-tolerant:
+    // tests that exercise FetchStage in isolation see no deactivation request
+    // asserted.
     void set_deactivation_request(
         const Wire<std::array<bool, MAX_WARPS>>* req) {
         deactivation_request_ = req;
     }
 
-    // Phase 6 (sparkling-dazzling-starfish.md): wire the per-warp instruction-
-    // buffer flush-request Wire owned by `TimingModel`. apply_redirect() drives
-    // a per-warp bit during this tick; the per-warp `instr_buffer.commit()`
-    // (called from `TimingModel::tick()` at the end of the commit phase) reads
-    // the wire and clears the buffer if asserted, discarding any same-cycle
-    // staged push/pop. Reset at top-of-tick (next_redirect_ convention).
-    // Nullptr-tolerant: tests that exercise FetchStage in isolation perform
-    // the flush via the buffer's immediate `flush()` test helper.
+    // Wire the per-warp instruction-buffer flush-request Wire owned by
+    // `TimingModel`. apply_redirect() drives a per-warp bit during this tick;
+    // the per-warp `instr_buffer.commit()` (called from `TimingModel::tick()`
+    // at the end of the commit phase) reads the wire and clears the buffer
+    // if asserted, discarding any same-cycle staged push/pop. Reset at
+    // top-of-tick (next_redirect_ convention). Nullptr-tolerant: tests that
+    // exercise FetchStage in isolation perform the flush via the buffer's
+    // immediate `flush()` test helper.
     void set_instr_buffer_flush_request(
         Wire<std::array<bool, MAX_WARPS>>* req) {
         instr_buffer_flush_request_ = req;
@@ -113,11 +111,11 @@ public:
 private:
     bool query_decode_ready() const;
     std::optional<uint32_t> query_decode_pending_warp() const;
-    // Phase 10E: applied from evaluate() when the ALU's COMBINATIONAL-backward
-    // redirect (or the test override) is asserted. Mutates committed state
-    // (warp PC, instr_buffer, the output register's committed and staged
-    // slots) — the redirect is a backward control signal and the flush is its
-    // same-cycle effect.
+    // Applied from evaluate() when the ALU's COMBINATIONAL-backward redirect
+    // (or the test override) is asserted. Mutates committed state (warp PC,
+    // instr_buffer, the output register's committed and staged slots) — the
+    // redirect is a backward control signal and the flush is its same-cycle
+    // effect.
     void apply_redirect(uint32_t warp_id, uint32_t target_pc);
 
     uint32_t num_warps_;                                // config
@@ -148,19 +146,19 @@ private:
     bool has_ready_override_ = false;                         // test-only-override
     bool decode_ready_override_ = true;                       // test-only-override
 
-    // Phase 5 test hook: redirect-request override for unit tests.
+    // Test hook: redirect-request override for unit tests.
     std::optional<RedirectRequest> redirect_override_;        // test-only-override
 
-    // Phase 2: per-warp deactivation-request Wire (owned by TimingModel; see
+    // Per-warp deactivation-request Wire (owned by TimingModel; see
     // set_deactivation_request above). Read combinationally during the
     // eligibility scan so an ECALL-retirement deactivation asserted earlier
     // in this same tick masks the warp out of the fetch pick.  // back-pointer
     const Wire<std::array<bool, MAX_WARPS>>* deactivation_request_ = nullptr;
 
-    // Phase 6 (sparkling-dazzling-starfish.md): per-warp instruction-buffer
-    // flush-request Wire (owned by TimingModel; see set_instr_buffer_flush_
-    // request above). Driven by apply_redirect(); consumed at the per-warp
-    // instr_buffer.commit() in TimingModel::tick()'s commit phase.
+    // Per-warp instruction-buffer flush-request Wire (owned by TimingModel;
+    // see set_instr_buffer_flush_request above). Driven by apply_redirect();
+    // consumed at the per-warp instr_buffer.commit() in TimingModel::tick()'s
+    // commit phase.
     // back-pointer
     Wire<std::array<bool, MAX_WARPS>>* instr_buffer_flush_request_ = nullptr;
 };

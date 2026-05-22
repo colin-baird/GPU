@@ -24,8 +24,8 @@ std::optional<uint32_t> FetchStage::query_decode_pending_warp() const {
 }
 
 void FetchStage::evaluate() {
-    // Phase 10E: apply the COMBINATIONAL-backward redirect at the top of
-    // evaluate(). The ALU resolved the branch earlier in this same tick (the
+    // Apply the COMBINATIONAL-backward redirect at the top of evaluate().
+    // The ALU resolved the branch earlier in this same tick (the
     // back-to-front sweep runs execution units before the frontend), so
     // alu_->next_redirect() carries this cycle's fresh transient. The
     // test-only override takes precedence for isolated FetchStage tests.
@@ -97,10 +97,10 @@ void FetchStage::evaluate() {
     bool fetched = false;
     for (uint32_t i = 0; i < num_warps_; ++i) {
         uint32_t w = (rr_pointer_.current() + i) % num_warps_;
-        // Phase 10E: skip the warp that was redirected this cycle. Its buffer
-        // was just flushed and its PC reset to the resolved target; the
-        // earliest a correct-path fetch may issue for it is the NEXT cycle
-        // (the mispredict shadow: resolve+flush N -> fetch N+1).
+        // Skip the warp that was redirected this cycle. Its buffer was just
+        // flushed and its PC reset to the resolved target; the earliest a
+        // correct-path fetch may issue for it is the NEXT cycle (the
+        // mispredict shadow: resolve+flush N -> fetch N+1).
         if (req.targets(w)) continue;
         auto& buf = warps_[w].instr_buffer;
         uint32_t inflight_to_w = 0;
@@ -108,13 +108,12 @@ void FetchStage::evaluate() {
         if (current_output_warp.has_value() && *current_output_warp == w) inflight_to_w++;
         const bool will_be_full = buf.is_full() ||
             (buf.size() + inflight_to_w + 1 > buf.capacity());
-        // Phase 2 (close-the-Reg-family-migration): active_ is Reg<bool>;
-        // committed read via .current(). The ECALL-retirement path runs
-        // earlier in this same tick and drives next_=false; the
-        // deactivation_request_ Wire combinationally forwards that intent so
-        // the deactivated warp is masked out the same cycle (the staged-false
-        // will become visible via .current() at the next cycle's commit
-        // boundary).
+        // active_ is Reg<bool>; committed read via .current(). The
+        // ECALL-retirement path runs earlier in this same tick and drives
+        // next_=false; the deactivation_request_ Wire combinationally
+        // forwards that intent so the deactivated warp is masked out the
+        // same cycle (the staged-false becomes visible via .current() at the
+        // next cycle's commit boundary).
         const bool deactivating =
             deactivation_request_ && (*deactivation_request_).value()[w];
         if (warps_[w].active_.current() && !deactivating && !will_be_full) {
@@ -148,10 +147,9 @@ void FetchStage::commit() {
     // The output slot is REGISTERED: evaluate() has already encoded the
     // hold-vs-advance decision into the staged slot (carrying current forward
     // when backpressured, producing nullopt or a fresh fetch otherwise) and
-    // staged the advanced rr_pointer_. Phase 10E: the redirect-apply moved
-    // into evaluate() — it reads the ALU's COMBINATIONAL-backward
-    // next_redirect() the same cycle the branch resolves. commit() now only
-    // latches the REGISTERED state.
+    // staged the advanced rr_pointer_. The redirect-apply runs in evaluate()
+    // — it reads the ALU's COMBINATIONAL-backward next_redirect() the same
+    // cycle the branch resolves. commit() only latches the REGISTERED state.
     commit_all();
 }
 
@@ -167,25 +165,24 @@ void FetchStage::reset() {
 }
 
 void FetchStage::apply_redirect(uint32_t warp_id, uint32_t target_pc) {
-    // Phase 2 (close-the-Reg-family-migration): pc_ is Reg<uint32_t>; stage
-    // next-cycle's PC. The redirected warp is also skipped by the eligibility
-    // scan above (via req.targets(w)), so no fetch this cycle reads the
-    // staged value before commit() flips it.
+    // pc_ is Reg<uint32_t>; stage next-cycle's PC. The redirected warp is
+    // also skipped by the eligibility scan above (via req.targets(w)), so no
+    // fetch this cycle reads the staged value before commit() flips it.
     warps_[warp_id].pc_.set_next(target_pc);
-    // Phase 6 (sparkling-dazzling-starfish.md): drive the per-warp
-    // instruction-buffer flush-request Wire; the per-warp instr_buffer.commit()
-    // at the end of this tick's commit phase reads the wire and clears the
-    // buffer (discarding any same-cycle staged push/pop). Production code
-    // routes through the wire so the flush is hardware-faithful (staged at
-    // evaluate-time, applied at the cycle boundary).
+    // Drive the per-warp instruction-buffer flush-request Wire; the
+    // per-warp instr_buffer.commit() at the end of this tick's commit phase
+    // reads the wire and clears the buffer (discarding any same-cycle
+    // staged push/pop). Production code routes through the wire so the
+    // flush is hardware-faithful (staged at evaluate-time, applied at the
+    // cycle boundary).
     //
-    // Phase 7 (valiant-munching-pinwheel.md): the nullptr fallback is removed.
     // A test fixture that omits the setter sees the flush become a no-op —
     // matching the uniform nullptr-tolerance setter convention documented in
     // `timing_discipline.md` § Setter nullptr-tolerance (the same shape as
-    // `set_addr_gen_fifo`, `set_response_queues`, `set_deactivation_request`).
-    // Fixtures that exercise redirect-flush behavior must wire the Wire and
-    // drive the per-warp instr_buffer.commit(flush_bit) themselves.
+    // `set_addr_gen_fifo`, `set_response_queues`,
+    // `set_deactivation_request`). Fixtures that exercise redirect-flush
+    // behavior must wire the Wire and drive the per-warp
+    // instr_buffer.commit(flush_bit) themselves.
     if (instr_buffer_flush_request_ != nullptr) {
         auto bits = instr_buffer_flush_request_->value();
         bits[warp_id] = true;
@@ -205,14 +202,12 @@ void FetchStage::apply_redirect(uint32_t warp_id, uint32_t target_pc) {
     if (output_.next() && output_.next()->warp_id == warp_id) {
         output_.next_mut() = std::nullopt;
     }
-    // Phase 5: clear branch_in_flight in the tracker's next_ slot at the
-    // same moment we apply the redirect-flush. This is the deferred half
-    // of the mispredict-resolve described at OperandCollector::resolve_branch:
-    // through the cycle where the redirect is applied, the scheduler must
-    // still see current_branch_in_flight==true so it does not issue a
-    // shadow instruction from the soon-to-be-flushed buffer. branch_tracker
-    // .commit() at end-of-cycle then makes current_=false visible to next
-    // cycle's scheduler.
+    // Clear branch_in_flight in the tracker's next_ slot at the same moment
+    // we apply the redirect-flush. Through the cycle where the redirect is
+    // applied, the scheduler must still see current_branch_in_flight==true
+    // so it does not issue a shadow instruction from the soon-to-be-flushed
+    // buffer. branch_tracker.commit() at end-of-cycle then makes
+    // current_=false visible to next cycle's scheduler.
     if (branch_tracker_) {
         branch_tracker_->note_redirect_applied(warp_id);
     }

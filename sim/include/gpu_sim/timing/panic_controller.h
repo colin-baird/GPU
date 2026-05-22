@@ -32,16 +32,13 @@ public:
     uint32_t panic_pc() const { return panic_pc_.current(); }
     uint32_t panic_cause() const { return panic_cause_.current(); }
 
-    // Phase 6: replace the prior pre-evaluate set_units_drained() setter
-    // (which latched live state from another stage in violation of the
-    // discipline) with a wired callable. evaluate() invokes the callable
-    // when it needs to query whether all execution units / opcoll / ldst
-    // FIFO / writeback arbiter are drained. The callable is expected to
-    // read only committed (current_*) state — the caller (TimingModel)
-    // composes it from each unit's is_ready()/next_has_result() etc., which
-    // are already REGISTERED accessors. Wired once at construction by
-    // TimingModel; tests may also drive it directly to override the
-    // drained query.
+    // Wired callable used by evaluate() to query whether all execution units
+    // / opcoll / ldst FIFO / writeback arbiter are drained. The callable is
+    // expected to read only committed (current_*) state — the caller
+    // (TimingModel) composes it from each unit's is_ready() /
+    // next_has_result() etc., which are already REGISTERED accessors. Wired
+    // once at construction by TimingModel; tests may also drive it directly
+    // to override the drained query.
     void set_drained_query(std::function<bool()> drained_fn) {
         drained_query_ = std::move(drained_fn);
     }
@@ -51,15 +48,14 @@ private:
     WarpState* warps_;    // back-pointer
     FunctionalModel& func_model_;
 
-    // Phase 1 (valiant-munching-pinwheel.md / Gap #1 from the
-    // sparkling-dazzling-starfish.md audit): the FSM's seven previously-plain
-    // fields are now `Reg<T>`s, enrolled via `register_state(...)` in the
-    // constructor body. evaluate() reads current_ for the case discriminator
-    // (which equals next_ at start-of-evaluate after seed_all()) and writes
-    // staged transitions via set_next() / next_mut(). trigger() likewise
-    // stages all seven via set_next(); the TimingModel::tick() commit phase
-    // calls commit_all() (in both panic and non-panic branches) to latch the
-    // staged values at the cycle boundary.
+    // The FSM's seven fields are `Reg<T>`s, enrolled via
+    // `register_state(...)` in the constructor body. evaluate() reads
+    // current_ for the case discriminator (which equals next_ at
+    // start-of-evaluate after seed_all()) and writes staged transitions via
+    // set_next() / next_mut(). trigger() likewise stages all seven via
+    // set_next(); the TimingModel::tick() commit phase calls commit_all()
+    // (in both panic and non-panic branches) to latch the staged values at
+    // the cycle boundary.
     Reg<bool> active_{false};
     Reg<bool> done_{false};
     Reg<uint32_t> step_{0};
@@ -68,8 +64,8 @@ private:
     Reg<uint32_t> panic_pc_{0};
     Reg<uint32_t> panic_cause_{0};
 
-    // Phase 6 wiring-based drained query. nullptr-tolerant: when unset (e.g.
-    // tests that never wire it), the controller treats units as drained
+    // Wiring-based drained query. nullptr-tolerant: when unset (e.g. tests
+    // that never wire it), the controller treats units as drained
     // immediately so the state machine progresses without external help.
     std::function<bool()> drained_query_;
 

@@ -759,8 +759,8 @@ TEST_CASE("Integration: max cycles limit terminates simulation", "[integration]"
     REQUIRE(timing.cycle_count() >= 100);
 }
 
-// Phase 10B.3 offset-table regression. Interleaves fixed-latency ops across all
-// four fixed-latency units (ALU / MULTIPLY / DIVIDE / TLOOKUP) at the maximum
+// Offset-table regression. Interleaves fixed-latency ops across all four
+// fixed-latency units (ALU / MULTIPLY / DIVIDE / TLOOKUP) at the maximum
 // issue rate the scheduler permits, with several warps so issue is sustained.
 // The writeback arbiter asserts count_fixed_with_result() <= 1 on every cycle —
 // in a Debug build that assert is the live check that the scheduler's runtime

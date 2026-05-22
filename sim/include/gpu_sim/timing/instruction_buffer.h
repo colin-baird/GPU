@@ -15,14 +15,11 @@ struct BufferEntry {
 
 // Per-warp instruction buffer between decode and the scheduler.
 //
-// Phase 6 (sparkling-dazzling-starfish.md) — strict-compliance discipline:
-// the internal storage is a `RegFifo<BufferEntry>`. Push, pop, and flush are
+// The internal storage is a `RegFifo<BufferEntry>`. Push, pop, and flush are
 // all staged in evaluate() and applied at the per-warp `commit()` driven from
-// `TimingModel::tick()`'s commit phase. This replaces the prior asymmetric
-// shape (staged push + immediate pop + immediate flush() from
-// FetchStage::apply_redirect()) — both pop and flush are now staged, the
-// flush via a `Wire<std::array<bool, MAX_WARPS>> instr_buffer_flush_request_`
-// owned by `TimingModel` and driven by `FetchStage::apply_redirect()`.
+// `TimingModel::tick()`'s commit phase. The flush is driven via a
+// `Wire<std::array<bool, MAX_WARPS>> instr_buffer_flush_request_` owned by
+// `TimingModel` and driven by `FetchStage::apply_redirect()`.
 //
 // On a cycle where decode stages a push, scheduler stages a pop, and fetch
 // drives the flush wire for this warp: the flush wins (the redirected warp's

@@ -16,15 +16,11 @@ namespace gpu_sim {
 
 // Forward decls. The scheduler retains a non-owning pointer to LdStUnit so it
 // can read the REGISTERED FIFO-occupancy accessors (current_fifo_size /
-// current_fifo_total_pushes) for the LDST issue gate. Phase 10B.0 removed the
-// opcoll busy-poll pointer: unit availability is now predicted scheduler-side
-// from issue history (unit_busy_ countdowns + the writeback bitmap).
-//
-// Phase 10B.3 removed the interim writeback-result-buffer issue gate (and the
-// ALU/MUL/DIV/TLOOKUP pointers it needed) — the combinational-backward
-// writeback stall now holds a load-preempted fixed-latency result, so the
-// scheduler no longer reads any execution unit. It retains a WritebackArbiter
-// pointer to read next_writeback_stall() (the stall freeze guard).
+// current_fifo_total_pushes) for the LDST issue gate. Unit availability for
+// fixed-latency units is predicted scheduler-side from issue history
+// (unit_busy_ countdowns + the writeback bitmap), so no execution-unit
+// pointers are held. It retains a WritebackArbiter pointer to read
+// next_writeback_stall() (the stall freeze guard).
 class LdStUnit;
 class WritebackArbiter;
 
@@ -57,14 +53,12 @@ public:
                   FunctionalModel& func_model, Stats& stats,
                   uint32_t multiply_pipeline_stages = kMulPipelineStages);
 
-    // Phase 4 (reg.h migration): seed all registered state at the top of the
-    // tick. TimingModel::tick() now calls scheduler_->seed_next() alongside the
-    // other stages. Pre-Phase-4 the scheduler had no seed_next() and relied on
-    // the post-commit equality (next == current) carrying its in-place-mutated
-    // registers forward; seed_all() re-establishes that equality explicitly and
-    // is therefore byte-identical for every register on a non-stalled cycle.
-    // On a writeback-stall cycle evaluate() early-returns (no decrements) and
-    // commit() is gated (no flip), so seed_all() simply re-runs idempotently.
+    // Seed all registered state at the top of the tick.
+    // TimingModel::tick() calls scheduler_->seed_next() alongside the other
+    // stages. seed_all() re-establishes the staged == committed equality
+    // explicitly. On a writeback-stall cycle evaluate() early-returns (no
+    // decrements) and commit() is gated (no flip), so seed_all() simply
+    // re-runs idempotently.
     void seed_next() { seed_all(); }
     void evaluate() override;
     void commit() override;
@@ -76,30 +70,28 @@ public:
     // panic-cascade event rather than a state reset.
     void flush();
 
-    // Phase 10B.0/10B.3 wiring: TimingModel calls this once at construction
-    // with the scoreboard, branch tracker, and the LdSt unit. The scoreboard
-    // and branch tracker drive issue hazards; the LdSt unit is read only
-    // through its REGISTERED FIFO-occupancy accessors for the LDST issue gate.
-    // All other unit-availability information is scheduler-side bookkeeping
-    // (unit_busy_ / writeback_bitmap_). Phase 10B.3 removed the interim
-    // writeback-result-buffer gate, so no execution-unit pointers are wired
-    // here any more. Pointers may be null in unit tests; null
-    // scoreboard/tracker => no hazard, null ldst => the LDST FIFO gate treats
-    // the FIFO as empty.
+    // TimingModel calls this once at construction with the scoreboard,
+    // branch tracker, and the LdSt unit. The scoreboard and branch tracker
+    // drive issue hazards; the LdSt unit is read only through its
+    // REGISTERED FIFO-occupancy accessors for the LDST issue gate. All
+    // other unit-availability information is scheduler-side bookkeeping
+    // (unit_busy_ / writeback_bitmap_), so no execution-unit pointers are
+    // wired here. Pointers may be null in unit tests; null
+    // scoreboard/tracker => no hazard, null ldst => the LDST FIFO gate
+    // treats the FIFO as empty.
     void set_dependencies(Scoreboard* scoreboard,
                           BranchShadowTracker* branch_tracker,
                           LdStUnit* ldst);
 
-    // Phase 10B.3: wire the WritebackArbiter so evaluate() can read
-    // next_writeback_stall() (the early-return freeze guard) and commit() can
-    // gate the next_->current_ flip. Null in unit tests => no stall ever.
+    // Wire the WritebackArbiter so evaluate() can read
+    // next_writeback_stall() (the early-return freeze guard) and commit()
+    // can gate the next_->current_ flip. Null in unit tests => no stall ever.
     void set_writeback_arbiter(WritebackArbiter* arbiter) {
         wb_arbiter_ = arbiter;
     }
 
-    // Test hooks (Phase 10B.0). Unit tests exercise WarpScheduler without a
-    // real opcoll / execution-unit set, so they drive the issue scoreboard
-    // directly:
+    // Test hooks. Unit tests exercise WarpScheduler without a real opcoll /
+    // execution-unit set, so they drive the issue scoreboard directly:
     //  - test_set_unit_busy arms a unit's structural-hazard countdown; the
     //    issue gate then blocks issue to that unit until it drains.
     //  - test_reserve_writeback_slot claims a writeback-bitmap entry at
@@ -110,10 +102,7 @@ public:
     //   2) f.scheduler->test_set_unit_busy(...);   // overwrites staged
     //   3) f.scheduler->evaluate();        // mutates staged in place
     // Calling seed_next() AFTER a hook would clobber the armed value (seed
-    // copies committed -> staged). Pre-Phase-1-of-current_mut()-removal the
-    // hooks dual-wrote committed AND staged to be order-insensitive; the
-    // committed-side write was a Q-mutation that the current_mut() anti-pattern
-    // refactor eliminates.
+    // copies committed -> staged).
     void test_set_unit_busy(ExecUnit unit, uint32_t cycles) {
         unit_busy_.next_mut()[exec_unit_index(unit)] = cycles;
     }
@@ -121,9 +110,9 @@ public:
         writeback_bitmap_.next_mut()[bitmap_slot(offset)] = unit;
     }
 
-    // Phase 10B.2: REGISTERED scheduler->opcoll output. current_output()
-    // returns the committed slot; the OperandCollector pulls it at the top of
-    // its evaluate(). evaluate() continues to write next_output_.
+    // REGISTERED scheduler->opcoll output. current_output() returns the
+    // committed slot; the OperandCollector pulls it at the top of its
+    // evaluate(). evaluate() continues to write next_output_.
     const std::optional<IssueOutput>& current_output() const { return output_.current(); }
     const std::array<SchedulerIssueOutcome, MAX_WARPS>& current_diagnostics() const {
         return diagnostics_.current();
@@ -141,26 +130,24 @@ private:
     Stats& stats_;                       // config (back-pointer)
     uint32_t multiply_pipeline_stages_;  // config
 
-    // Wired by TimingModel via set_dependencies(). Tests that only construct a
-    // WarpScheduler may leave these null (no scoreboard/branch hazard; the
-    // LDST FIFO gate treats an absent ldst_ as an empty FIFO).
+    // Wired by TimingModel via set_dependencies(). Tests that only construct
+    // a WarpScheduler may leave these null (no scoreboard/branch hazard;
+    // the LDST FIFO gate treats an absent ldst_ as an empty FIFO).
     Scoreboard* scoreboard_ = nullptr;              // back-pointer
     BranchShadowTracker* branch_tracker_ = nullptr; // back-pointer
     LdStUnit* ldst_ = nullptr;                      // back-pointer
-    // Phase 10B.3: wired via set_writeback_arbiter(). Null in unit tests => no
-    // writeback stall ever (evaluate() never early-returns, commit() never
-    // gates).
+    // Wired via set_writeback_arbiter(). Null in unit tests => no writeback
+    // stall ever (evaluate() never early-returns, commit() never gates).
     WritebackArbiter* wb_arbiter_ = nullptr;        // back-pointer
 
-    // ---- Phase 10B.0 issue scoreboard --------------------------------------
-    // Phase 4 (reg.h migration): every cross-cycle register is a Reg<T>. The
-    // in-place-mutated countdowns and bookkeeping below were single-buffered
-    // pre-Phase-4; their faithful Reg translation is `next_mut()` to apply the
+    // ---- Issue scoreboard --------------------------------------------------
+    // Every cross-cycle register is a Reg<T>. The in-place-mutated
+    // countdowns and bookkeeping below use `next_mut()` to apply the
     // top-of-evaluate mutation (decrement, advance, reserve) and `next()` to
-    // read back the post-mutation value during the same evaluate() — which is
-    // what every issue gate already does (e.g. `if (unit_busy_[i] > 0)` is
-    // read AFTER the top-of-evaluate `unit_busy_[i]--`). seed_all() at the
-    // top of the tick copies current -> next so the in-place mutation is
+    // read back the post-mutation value during the same evaluate() — which
+    // is what every issue gate does (e.g. `if (unit_busy_[i] > 0)` is read
+    // AFTER the top-of-evaluate `unit_busy_[i]--`). seed_all() at the top
+    // of the tick copies current -> next so the in-place mutation is
     // applied to a freshly-seeded value, then commit_all() at end-of-cycle
     // latches the result; on a writeback-stall cycle the early-returned
     // evaluate() does not mutate next and the gated commit_all() does not
@@ -181,9 +168,8 @@ private:
     // LdStUnit::accept() unconditionally overwrites next_pending_entry_, so
     // issuing a second LDST op before the first leaves addr-gen would clobber
     // an in-flight op. The countdown spaces consecutive LDST issues by the
-    // addr-gen latency to prevent that. (Pre-10B.0 this was enforced by the
-    // now-removed ldst->current_busy() poll; the FIFO-occupancy gate alone
-    // models FIFO capacity, not the single addr-gen slot.)
+    // addr-gen latency to prevent that — the FIFO-occupancy gate alone
+    // models FIFO capacity, not the single addr-gen slot.
     Reg<std::array<uint32_t, kExecUnitCount>> unit_busy_;
 
     // LDST address-generation iteration latency, ceil(WARP_SIZE /
@@ -208,13 +194,13 @@ private:
     // ever issued to LDST. The in-transit population is the difference
     // (ldst_issued_total_ - ldst_->current_fifo_total_pushes()).
     //
-    // Phase 3 (valiant-munching-pinwheel): wrapped as Reg<uint32_t>. Both
-    // the in-flight-gate read at evaluate() and the issue-time increment
-    // live inside the same evaluate() — the read uses .next() (intra-stage
-    // staged self-read; the scheduler is the sole producer), and the
-    // increment uses set_next(next() + 1). On a same-evaluate sequence
-    // "read → issue → write", .next() naturally returns the staged value
-    // (post any earlier same-tick increment), so an issue this cycle counts
+    // Wrapped as Reg<uint32_t>. Both the in-flight-gate read at evaluate()
+    // and the issue-time increment live inside the same evaluate() — the
+    // read uses .next() (intra-stage staged self-read; the scheduler is the
+    // sole producer), and the increment uses set_next(next() + 1). On a
+    // same-evaluate sequence "read → issue → write", .next() naturally
+    // returns the staged value (post any earlier same-tick increment), so
+    // an issue this cycle counts
     // against the cap — exactly the pre-wrap semantics. commit_all() latches
     // it at end of tick along with the other registered fields; reset_all()
     // clears both halves at panic-flush, lockstep with LdStUnit::reset()'s

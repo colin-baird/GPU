@@ -21,9 +21,9 @@ L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
     // drive them uniformly. The cache has no seed_next() — it self-seeds
     // the carry-forward Regs in-place at the top of evaluate() (see the
     // seed block). The load_cmd_ / store_cmd_ slots are PulseReg<T>, which
-    // is self-clearing at commit (Phase 4 of current_mut() elimination), so
-    // they need no entry in the in-place seed block. See cache.h above
-    // register declarations and resources/timing_discipline.md.
+    // is self-clearing at commit, so they need no entry in the in-place
+    // seed block. See cache.h above register declarations and
+    // resources/timing_discipline.md.
     register_state(&tags_, &write_buffer_, &pending_fill_,
                    &outstanding_writes_, &outstanding_writes_total_,
                    &last_miss_event_, &last_fill_event_,
@@ -91,7 +91,7 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
     // trace event so a retried command leaves no partial state. Retrying
     // loads (not just stores) closes the orphaned-secondary hang — a load
     // miss in the fill cycle would chain onto the line's just-freed lone
-    // primary. See registered-tag-array.md Step 4.
+    // primary.
     if (fill_installed_set_.value() == static_cast<int32_t>(set)) {
         stats_.fill_conflict_retry_cycles++;
         return false;
@@ -99,8 +99,8 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
 
     const auto& tags = tags_.current();
     if (tags[set].valid && tags[set].tag == tag) {
-        // Cache hit: deposit lane values into the gather buffer. Phase 7:
-        // arbitration is owned by LoadGatherBufferFile via a single shared
+        // Cache hit: deposit lane values into the gather buffer.
+        // Arbitration is owned by LoadGatherBufferFile via a single shared
         // REGISTERED next_port_claimed flag (models spec §5.3 — one
         // line-to-gather-buffer extraction per cycle). A same-tick FILL or
         // secondary drain (which ran earlier from cache.handle_responses /
@@ -195,8 +195,7 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
 
     // Fill-conflict retry: a store racing a fill that installs into this set
     // this cycle is rejected and re-staged. Precedes every tag read, MSHR
-    // access, side effect, and trace event. See registered-tag-array.md
-    // Step 4.
+    // access, side effect, and trace event.
     if (fill_installed_set_.value() == static_cast<int32_t>(set)) {
         stats_.fill_conflict_retry_cycles++;
         return false;
@@ -430,11 +429,11 @@ void L1Cache::handle_responses() {
     // Read fills only — write completions now arrive on the separate
     // write-ack channel drained above, never on responses_.
     //
-    // Phase 4 (close-the-Reg-family-migration): at most one response is
-    // consumed per cycle (the while-then-return is a hardware single-read-
-    // port pattern). The peek reads the cross-stage RegFifo's current_front
-    // — last cycle's committed completion; the stage_pop applies at the
-    // cross-stage commit pass, atomic with mem_if's same-cycle stage_push.
+    // At most one response is consumed per cycle (the while-then-return is a
+    // hardware single-read-port pattern). The peek reads the cross-stage
+    // RegFifo's current_front — last cycle's committed completion; the
+    // stage_pop applies at the cross-stage commit pass, atomic with mem_if's
+    // same-cycle stage_push.
     if (mem_if_.current_has_response()) {
         auto resp = mem_if_.current_response_front();
         mem_if_.stage_response_pop();
@@ -464,8 +463,8 @@ void L1Cache::drain_secondary_chain_head() {
         uint32_t set = get_set(addr);
         uint32_t tag = get_tag(addr);
         // Registered tag array: read tags_.current(), like every other tag
-        // reader (registered-tag-array.md Step 2). The pin-clear further
-        // down is the write side and targets tags_.next_mut() (Step 3).
+        // reader. The pin-clear further down is the write side and targets
+        // tags_.next_mut().
         //
         // A secondary of the line whose primary fills THIS cycle cannot
         // drain in the fill cycle regardless of which slot is read: the
@@ -530,8 +529,8 @@ void L1Cache::drain_secondary_chain_head() {
             // buffer already ran (handle_responses ran earlier in
             // cache.evaluate), try_write() returns false and we defer.
             // Secondary drains tagged as FILL-source so a HIT-vs-secondary
-            // collision counts as a HIT loss in stats — consistent with the
-            // pre-Phase-7 priority order (HIT loses to FILL and secondary).
+            // collision counts as a HIT loss in stats (HIT loses to FILL
+            // and secondary).
             bool ok = gather_file_.try_write(cand.warp_id, cand.lane_mask, cand.results,
                                              LoadGatherBufferFile::GatherWriteSource::FILL);
             if (!ok) {
@@ -583,13 +582,11 @@ void L1Cache::evaluate() {
     // trace-event Regs need both a seed AND an immediate clear of .valid
     // (an un-driven cycle commits valid=false) — a behavior the generic
     // seed_all() cannot express in one call. load_cmd_ / store_cmd_ are
-    // PulseReg<T>, which is self-clearing at commit (Phase 4 of
-    // current_mut() elimination), so they need no entry below.
+    // PulseReg<T>, which is self-clearing at commit, so they need no entry
+    // below.
     //
-    // Phase 7: stalled_ / stall_reason_ / fill_installed_set_ are Wire<T>;
-    // reset() at the top of evaluate de-asserts them (default false /
-    // CacheStallReason::NONE / -1) — equivalent to today's `= false` /
-    // `= NONE` / `= -1` clear.
+    // stalled_ / stall_reason_ / fill_installed_set_ are Wire<T>; reset() at
+    // the top of evaluate de-asserts them.
     stalled_.reset();
     stall_reason_.reset();
     fill_installed_set_.reset();
@@ -618,7 +615,7 @@ void L1Cache::evaluate() {
     // REGISTERED MSHR file: seed its next-state from committed state.
     mshrs_.seed_next();
 
-    // Phase 7 + M3: FILL > secondary > HIT priority encoded by tick order.
+    // FILL > secondary > HIT priority encoded by tick order.
     // handle_responses() (FILL) runs first; drain_secondary_chain_head()
     // (secondary) runs second; the HIT slot processes the REGISTERED
     // committed load/store cmd that coalescing submitted at the prior cycle.
@@ -627,16 +624,13 @@ void L1Cache::evaluate() {
     handle_responses();
     drain_secondary_chain_head();
 
-    // Phase M3 (valid/ready): process the cmd staged by coalescing at the
-    // previous cycle. Cache is memoryless — the slot is unconditionally
-    // cleared after the attempt. Whether the attempt succeeded is exposed
-    // to coalescing combinationally via next_cmd_ready_ (which coalescing
-    // reads later in the same tick to decide advance vs re-stage). On
-    // failure, the cmd is dropped; coalescing's processing_/current_entry_
-    // state holds the source data and re-stages next cycle.
-    // Phase 7: next_cmd_ready_ is Wire<bool> — reset to default false; later
-    // drive(true) on an accepted cmd. Coalescing reads via next_cmd_ready()
-    // later in the same tick.
+    // Process the cmd staged by coalescing at the previous cycle. Cache is
+    // memoryless — the slot is unconditionally cleared after the attempt.
+    // Whether the attempt succeeded is exposed to coalescing combinationally
+    // via next_cmd_ready_ (which coalescing reads later in the same tick to
+    // decide advance vs re-stage). On failure, the cmd is dropped;
+    // coalescing's processing_/current_entry_ state holds the source data
+    // and re-stages next cycle.
     next_cmd_ready_.reset();
     int processed_count = 0;
     if (load_cmd_.current().valid) {
@@ -671,10 +665,9 @@ void L1Cache::set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_m
                                 const std::array<uint32_t, WARP_SIZE>& results,
                                 uint64_t issue_cycle, uint32_t pc,
                                 uint32_t raw_instruction) {
-    // Phase M3 (valid/ready): the slot is memoryless — cleared every
-    // evaluate. Coalescing may stage every cycle (re-stage on hold) and
-    // overwriting an empty slot is harmless. Asserting that the prior
-    // value was empty is unnecessary now.
+    // The slot is memoryless — cleared every evaluate. Coalescing may stage
+    // every cycle (re-stage on hold) and overwriting an empty slot is
+    // harmless. Asserting that the prior value was empty is unnecessary now.
     auto& lc = load_cmd_.next_mut();
     lc.valid = true;
     lc.addr = addr;
@@ -717,20 +710,19 @@ CacheStallReason L1Cache::next_cmd_stall_reason() const {
 }
 
 void L1Cache::commit() {
-    // Phase 9: flip the REGISTERED observable state. stalled_ /
-    // stall_reason_ / next_cmd_ready_ / fill_installed_set_ are Wire<T>
-    // (Phase 7) — all COMBINATIONAL same-tick (no current/next pair, no
-    // commit() flip; reset at top of evaluate(), observed mid-tick). The tag
-    // array, the MSHR file, and the write-buffer FIFO are all REGISTERED —
-    // see resources/timing_discipline.md row 10. The gather-extract
-    // port-claim flag is owned by LoadGatherBufferFile (now a Wire<bool>).
+    // Flip the REGISTERED observable state. stalled_ / stall_reason_ /
+    // next_cmd_ready_ / fill_installed_set_ are Wire<T> — all COMBINATIONAL
+    // same-tick (no current/next pair, no commit() flip; reset at top of
+    // evaluate(), observed mid-tick). The tag array, the MSHR file, and the
+    // write-buffer FIFO are all REGISTERED — see
+    // resources/timing_discipline.md row 10. The gather-extract port-claim
+    // flag is owned by LoadGatherBufferFile (Wire<bool>).
     //
-    // Phase 5a: commit_all() drives every enrolled Reg (tags_, pending_fill_,
-    // outstanding_writes_, outstanding_writes_total_, the four last_*_event_,
-    // load_cmd_, store_cmd_) and the write_buffer_ RegFifo (pop-then-push
-    // applied, staging slots and port-claim flag cleared) in one sweep. The
-    // MSHR file is committed separately (Phase 5b will fold it into the
-    // RegisteredStage list).
+    // commit_all() drives every enrolled Reg (tags_, pending_fill_,
+    // outstanding_writes_, outstanding_writes_total_, the four
+    // last_*_event_, load_cmd_, store_cmd_) and the write_buffer_ RegFifo
+    // (pop-then-push applied, staging slots and port-claim flag cleared) in
+    // one sweep. The MSHR file is committed separately.
     commit_all();
     mshrs_.commit();
     // fill_installed_set_ is COMBINATIONAL same-tick scratch (Wire<int32_t>,
@@ -742,10 +734,10 @@ void L1Cache::commit() {
 
 bool L1Cache::is_idle() const {
     // Idle reflects committed observable state. pending_fill_.current() is
-    // set when a deferred fill is carrying across cycles. Phase M3:
-    // current/next cmd slots also count — an in-flight cmd is not idle.
-    // A write that left write_buffer_ but is not yet acked keeps the cache
-    // non-idle (O(1) via the total scalar — no per-set scan).
+    // set when a deferred fill is carrying across cycles. Current/next cmd
+    // slots also count — an in-flight cmd is not idle. A write that left
+    // write_buffer_ but is not yet acked keeps the cache non-idle (O(1) via
+    // the total scalar — no per-set scan).
     //
     // load_cmd_.next() / store_cmd_.next() are intra-class staged reads of
     // the same Reg; they observe a cmd that has been set_next'd by
@@ -777,18 +769,15 @@ std::vector<uint32_t> L1Cache::active_mshr_warps() const {
 }
 
 void L1Cache::reset() {
-    // Phase 5a: reset_all() clears every enrolled Reg's current_ AND next_
-    // to T{} and clears the RegFifo's deque + staging. Then re-size the
-    // tag and outstanding-writes vectors back to num_sets_ (Reg::reset()
+    // reset_all() clears every enrolled Reg's current_ AND next_ to T{} and
+    // clears the RegFifo's deque + staging. Then re-size the tag and
+    // outstanding-writes vectors back to num_sets_ (Reg::reset()
     // value-initializes the inner vector to empty), and clear the
     // combinational scratch + the MSHR file by hand.
     reset_all();
     tags_.initialize(std::vector<CacheTag>(num_sets_));
     outstanding_writes_.initialize(std::vector<uint32_t>(num_sets_));
     mshrs_.reset();
-    // Phase 7: Wire<T>::reset() de-asserts each combinational-backward signal
-    // (default false / CacheStallReason::NONE / false / -1) — equivalent to
-    // the prior `= false` / `= NONE` / `= -1` clears.
     stalled_.reset();
     stall_reason_.reset();
     next_cmd_ready_.reset();

@@ -30,9 +30,9 @@ struct MergeFixture {
     Stats stats;
     FixedLatencyMemory mem_if{MEM_LATENCY, stats};
     LoadGatherBufferFile gather_file{NUM_WARPS, stats};
-    // Phase 4 (close-the-Reg-family-migration): cross-stage memory response /
-    // write-ack RegFifos (production owner is TimingModel). The fixture
-    // owns local ones and commits them in lockstep with mem_if's commit.
+    // The cross-stage memory response / write-ack RegFifos are TimingModel-
+    // owned in production. The fixture owns local ones and commits them in
+    // lockstep with mem_if's commit.
     RegFifo<MemoryResponse> mem_responses;
     RegFifo<MemoryResponse> mem_write_acks;
     L1Cache cache{CACHE_SIZE, LINE_SIZE, NUM_MSHRS, WB_DEPTH, MAX_OUTSTANDING_WRITES,
@@ -53,25 +53,25 @@ struct MergeFixture {
         mem_write_acks.reset();
     }
 
-    // Phase M5: commit() flips next_*_request_ → current_*_request_; the
-    // first evaluate() drains current_ into in_flight_. Without this, a
-    // request staged by process_load/process_store stays in next_ and
-    // never reaches in_flight_, so no fill ever returns.
+    // commit() flips next_*_request_ → current_*_request_; the first
+    // evaluate() drains current_ into in_flight_. Without this, a request
+    // staged by process_load/process_store stays in next_ and never reaches
+    // in_flight_, so no fill ever returns.
     //
-    // registered-mshr-write-buffer: an MSHR allocated by a preceding
-    // process_load/process_store lives in next_entries_ until cache.commit().
-    // tick_mem is the cycle boundary after the issuing access, so commit the
-    // cache here too — this latches the MSHR/write-buffer staging into the
-    // committed state that complete_fill reads. Idempotent after an explicit
-    // cache.commit() at the same boundary.
+    // An MSHR allocated by a preceding process_load/process_store lives in
+    // next_entries_ until cache.commit(). tick_mem is the cycle boundary
+    // after the issuing access, so commit the cache here too — this latches
+    // the MSHR/write-buffer staging into the committed state that
+    // complete_fill reads. Idempotent after an explicit cache.commit() at
+    // the same boundary.
     void tick_mem(uint32_t cycles) {
         cache.commit();
         mem_if.commit();
         commit_mem_fifos();
         for (uint32_t i = 0; i < cycles; ++i) {
             mem_if.evaluate();
-            // Phase 4 of current_mut() elimination: each iteration is one
-            // tick — commit() advances PulseReg<PendingMemoryRequest> slots.
+            // Each iteration is one tick — commit() advances
+            // PulseReg<PendingMemoryRequest> slots.
             mem_if.commit();
             commit_mem_fifos();
         }
@@ -83,8 +83,8 @@ struct MergeFixture {
         commit_mem_fifos();
     }
 
-    // Phase M2: claim is REGISTERED. Drive commit + evaluate so the
-    // claim is visible to subsequent operations in the same test step.
+    // claim is REGISTERED. Drive commit + evaluate so the claim is visible
+    // to subsequent operations in the same test step.
     void claim(uint32_t warp_id, uint8_t dest_reg = 1) {
         gather_file.claim(warp_id, dest_reg, /*pc=*/0, /*issue_cycle=*/0,
                           /*raw_instruction=*/0);
@@ -370,12 +370,13 @@ TEST_CASE("MSHR merging: store-fill defers when target set pinned by other line"
     // P1: load miss on line L=0 (set 0).
     f.claim(0, 1);
     REQUIRE(f.cache.process_load(0, 0, FULL_MASK, r, 1, 0, 0));
-    // Phase M5: drain P1's staged read into in_flight_ before issuing
-    // a second primary on a different line. Without this commit +
-    // evaluate, P2's set_next_read_request would overwrite P1's
-    // staging slot and only P2 would reach memory.
-    // registered-mshr-write-buffer: also commit the cache so P1's MSHR is in
-    // current_entries_ — S1's find_chain_tail and P2's allocate both scan it.
+    // Drain P1's staged read into in_flight_ before issuing a second primary
+    // on a different line. Without this commit + evaluate, P2's
+    // set_next_read_request would overwrite P1's staging slot and only P2
+    // would reach memory.
+    //
+    // Also commit the cache so P1's MSHR is in current_entries_ — S1's
+    // find_chain_tail and P2's allocate both scan it.
     f.cache.commit();
     f.mem_if.commit();
     f.commit_mem_fifos();
@@ -539,11 +540,12 @@ TEST_CASE("MSHR merging: FILL wins gather-extract port over secondary drain",
     // Chain for line 0: primary load (warp 0) + secondary load (warp 1).
     f.claim(0, 1);
     REQUIRE(f.cache.process_load(0, 0, FULL_MASK, rA, 1, 0, 0));
-    // Phase M5: drain P1 (line 0) into in_flight_ before issuing P3 on
-    // a different line below; otherwise P3's set_next_read_request would
-    // overwrite P1's staging slot.
-    // registered-mshr-write-buffer: also commit the cache so P1's MSHR is in
-    // current_entries_ for the secondary's find_chain_tail / P3's allocate.
+    // Drain P1 (line 0) into in_flight_ before issuing P3 on a different
+    // line below; otherwise P3's set_next_read_request would overwrite P1's
+    // staging slot.
+    //
+    // Also commit the cache so P1's MSHR is in current_entries_ for the
+    // secondary's find_chain_tail / P3's allocate.
     f.cache.commit();
     f.mem_if.commit();
     f.commit_mem_fifos();
@@ -645,7 +647,7 @@ TEST_CASE("MSHR merging: exhaustion via 4 same-line misses stalls a new line",
     f.gather_file.commit();
     while (f.gather_file.current_has_result()) {
         (void)f.gather_file.consume_result();
-        f.gather_file.commit();  // Phase M4: re-latch after consume
+        f.gather_file.commit();  // re-latch after consume
     }
     f.end_cycle();
 
@@ -785,9 +787,9 @@ TEST_CASE("MSHR merging: same-warp RAW load timing respects primary fill latency
     REQUIRE(f.cache.active_mshr_count() == 2);
     f.gather_file.commit();
     REQUIRE_FALSE(f.gather_file.current_has_result());
-    // Phase M5: flip the staged store-miss read into mem_if's
-    // current_read_request_ so the per-cycle evaluate loop below
-    // drains it into in_flight_ on the first iteration.
+    // Flip the staged store-miss read into mem_if's current_read_request_
+    // so the per-cycle evaluate loop below drains it into in_flight_ on the
+    // first iteration.
     f.mem_if.commit();
     f.commit_mem_fifos();
 
@@ -797,12 +799,11 @@ TEST_CASE("MSHR merging: same-warp RAW load timing respects primary fill latency
     // the gather buffer early, one of these would fail.
     for (uint32_t k = 1; k < MEM_LATENCY; ++k) {
         f.mem_if.evaluate();
-        // Phase 4 (close-the-Reg-family-migration): commit the cross-stage
-        // response FIFO between mem_if.evaluate's stage_push and the
-        // following cache.evaluate's read. In production this is the
-        // commit_cross_stage_fifos pass at end of tick; the test uses the
-        // production "mem.eval -> cache.eval" sequence but compresses two
-        // ticks into one helper-call pair, so the commit interposes here.
+        // Commit the cross-stage response FIFO between mem_if.evaluate's
+        // stage_push and the following cache.evaluate's read. In production
+        // this is the commit_cross_stage_fifos pass at end of tick; the test
+        // uses the "mem.eval -> cache.eval" sequence but compresses two ticks
+        // into one helper-call pair, so the commit interposes here.
         f.commit_mem_fifos();
         f.cache.evaluate();
         REQUIRE_FALSE(f.cache.current_last_fill_event().valid);
@@ -916,11 +917,11 @@ TEST_CASE("MSHR merging: secondary drain wins gather-extract port over HIT",
     // rejected this cycle.
     auto drains_before = f.stats.secondary_drain_cycles;
     auto hits_before = f.stats.load_hits;
-    // Phase M2: pre-claim warp 0's buffer for the upcoming HIT before
-    // cache.evaluate runs. The helper's commit + evaluate would otherwise
-    // clear the cache's port-claim flag mid-cycle, masking the arbitration
-    // we want to observe. Pre-claiming sets buf[0].busy ahead of the
-    // secondary drain so the HIT's process_load is what tests the port.
+    // Pre-claim warp 0's buffer for the upcoming HIT before cache.evaluate
+    // runs. The helper's commit + evaluate would otherwise clear the cache's
+    // port-claim flag mid-cycle, masking the arbitration we want to observe.
+    // Pre-claiming sets buf[0].busy ahead of the secondary drain so the HIT's
+    // process_load is what tests the port.
     f.claim(/*warp=*/0, /*dest_reg=*/7);
     f.cache.evaluate();
     // The drain took the port this cycle.
@@ -930,10 +931,9 @@ TEST_CASE("MSHR merging: secondary drain wins gather-extract port over HIT",
     // The hit targets line L1 which IS resident, so tag matches -> normally
     // a hit. But the cache gather-extract port is already used by the
     // secondary drain, so process_load must return false and NOT bump
-    // load_hits. Phase M4: avoid gather_file.commit() before the HIT —
-    // commit() clears next_port_claimed_ mid-cycle and would mask the
-    // arbitration we want to observe. Defer the has_result check until
-    // after the HIT.
+    // load_hits. Avoid gather_file.commit() before the HIT — commit()
+    // clears next_port_claimed_ mid-cycle and would mask the arbitration we
+    // want to observe. Defer the has_result check until after the HIT.
     auto r_hit2 = make_results(9000);
     bool hit_accepted = f.cache.process_load(LINE_SIZE, /*warp=*/0, FULL_MASK,
                                              r_hit2, /*issue_cycle=*/99, 0, 0);
@@ -1121,9 +1121,9 @@ TEST_CASE("MSHRFile: a chain tail freed this cycle stays visible until commit",
     mshrs.seed_next();
     mshrs.free(0);
     // find_chain_tail scans current_entries_ — the just-freed primary is
-    // still a valid chain tail this cycle. (registered-tag-array.md Step 4's
-    // universal fill-conflict retry is what keeps this from being a hazard:
-    // no command reaches find_chain_tail in a cycle a primary is freed.)
+    // still a valid chain tail this cycle. (The universal fill-conflict retry
+    // is what keeps this from being a hazard: no command reaches
+    // find_chain_tail in a cycle a primary is freed.)
     REQUIRE(mshrs.find_chain_tail(50) == 0);
     mshrs.commit();
 

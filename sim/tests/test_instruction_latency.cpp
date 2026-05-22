@@ -1,4 +1,4 @@
-// Instruction-latency tests for the Phase 10 synchronous-pipeline machine.
+// Instruction-latency tests for the synchronous-pipeline machine.
 //
 // Two concerns:
 //  1. Each execution pipeline (ALU / MULTIPLY / TLOOKUP / DIVIDE) retires its
@@ -124,7 +124,7 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
           "[timing][latency]") {
     // A unit's scheduler-issue -> writeback offset is its measured execute
     // latency plus the fixed scheduler->opcoll->unit front-pipeline transit:
-    // two REGISTERED forward edges (Phase 10B.1 / 10B.2).
+    // two REGISTERED forward edges.
     constexpr uint32_t kFrontPipelineTransit = 2;
 
     const SimConfig defaults;  // multiply_pipeline_stages default (3)

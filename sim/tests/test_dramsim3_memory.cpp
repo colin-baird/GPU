@@ -39,13 +39,12 @@ SimConfig make_dramsim3_config(uint32_t num_mshrs = 4,
     return c;
 }
 
-// Phase 5 (sparkling-dazzling-starfish.md): a small fixture that owns the
-// local cross-stage RegFifos and commits them in lockstep with the
-// backend. Mirrors the Phase-3/4 cross-stage-FIFO fixture pattern (the
-// `commit_mem_fifos()` helper in test_cache.cpp): a test that bypasses
+// A small fixture that owns the local cross-stage RegFifos and commits them
+// in lockstep with the backend. Mirrors the cross-stage-FIFO fixture pattern
+// (the `commit_mem_fifos()` helper in test_cache.cpp): a test that bypasses
 // the TimingModel sweep must drive the dedicated cross-stage commit pass
-// itself, so the fabric→DRAM CDC latency the FIFO presents materializes
-// here too.
+// itself, so the fabric→DRAM CDC latency the FIFO presents materializes here
+// too.
 struct MemFixture {
     RegFifo<MemoryResponse> responses;
     RegFifo<MemoryResponse> write_acks;
@@ -74,9 +73,9 @@ struct MemFixture {
     }
 };
 
-// Phase 5: consume one response / write-ack by reading current_*_front and
-// staging a pop on the TimingModel-owned cross-stage RegFifos. The pop
-// applies at the next commit_cross_stage().
+// Consume one response / write-ack by reading current_*_front and staging a
+// pop on the TimingModel-owned cross-stage RegFifos. The pop applies at the
+// next commit_cross_stage().
 MemoryResponse pop_response(MemFixture& f) {
     MemoryResponse r = f.mem.current_response_front();
     f.mem.stage_response_pop();
@@ -136,9 +135,9 @@ TEST_CASE("DRAMSim3Memory: chunk reassembly emits one response per line",
     constexpr uint32_t LINE_ADDR = 0x10;
     constexpr uint32_t MSHR_ID   = 2;
     REQUIRE(mem.submit_read(LINE_ADDR, MSHR_ID));
-    // Phase 5 (sparkling-dazzling-starfish.md): submit_read stages into
-    // read_assembly_.next_mut(); the in_flight_count() committed read
-    // becomes 1 only after the backend's commit() flips current_ = next_.
+    // submit_read stages into read_assembly_.next_mut(); the
+    // in_flight_count() committed read becomes 1 only after the backend's
+    // commit() flips current_ = next_.
     f.mem.commit();
     f.commit_cross_stage();
     CHECK(mem.in_flight_count() == 1u);
@@ -176,8 +175,8 @@ TEST_CASE("DRAMSim3Memory: 8 reads with distinct mshr_ids each return once",
         const uint32_t line_addr = 0x100 + i * 4;  // disjoint lines
         REQUIRE(mem.submit_read(line_addr, i));
     }
-    // Phase 5: commit so read_assembly_'s next_ pushes flip into current_;
-    // also commit cross-stage to publish the staged chunk pushes onto
+    // Commit so read_assembly_'s next_ pushes flip into current_; also commit
+    // cross-stage to publish the staged chunk pushes onto
     // request_fifo_.current() for the DRAM half's next-tick consumption.
     f.mem.commit();
     f.commit_cross_stage();
@@ -265,7 +264,7 @@ TEST_CASE("DRAMSim3Memory: idle goes true after drain; reset clears state",
 
     REQUIRE(mem.submit_read(0x40, 0));
     REQUIRE(mem.submit_read(0x80, 1));
-    // Phase 5: is_idle() reads committed state; commit before observing.
+    // is_idle() reads committed state; commit before observing.
     f.mem.commit();
     f.commit_cross_stage();
     CHECK_FALSE(mem.is_idle());
@@ -310,9 +309,9 @@ TEST_CASE("DRAMSim3Memory: idle goes true after drain; reset clears state",
     CHECK(mem.in_flight_count() > 0u);
 
     mem.reset();
-    // Phase 5: backend reset clears the backend's enrolled Reg state;
-    // the cross-stage RegFifos are TimingModel-owned (the local ones in
-    // the fixture) and must be reset by the fixture.
+    // The backend reset clears the backend's enrolled Reg state; the
+    // cross-stage RegFifos are TimingModel-owned (the local ones in the
+    // fixture) and must be reset by the fixture.
     f.request_fifo.reset();
     f.responses.reset();
     f.write_acks.reset();
@@ -463,9 +462,9 @@ TEST_CASE("DRAMSim3Memory: worst-case cache traffic never drops requests",
             }
         }
 
-        // Phase 5: drive both halves and the cross-stage commit pass, so
-        // the staged backend Reg mutations land in current_ and the
-        // staged FIFO pushes/pops apply atomically each cycle.
+        // Drive both halves and the cross-stage commit pass, so the staged
+        // backend Reg mutations land in current_ and the staged FIFO
+        // pushes/pops apply atomically each cycle.
         f.tick();
 
         if (reads_completed == kReadsToIssue &&
@@ -546,20 +545,19 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
                   cfg.max_outstanding_writes, mem, gather_file, stats);
 
     auto pump_one_cycle = [&]() {
-        // Phase 5: cache.evaluate() calls handle_responses internally;
-        // do NOT double-call it (would double-stage pops on the
-        // cross-stage RegFifos and double-decrement
-        // outstanding_writes_total_).
+        // cache.evaluate() calls handle_responses internally; do NOT
+        // double-call it (would double-stage pops on the cross-stage RegFifos
+        // and double-decrement outstanding_writes_total_).
         cache.evaluate();              // clears prior-cycle stall flag; drains memory responses
-        // Phase 5: drive both DRAMSim3 halves in sweep order.
+        // Drive both DRAMSim3 halves in sweep order.
         mem.evaluate_fabric();
         mem.evaluate_dram();
         cache.drain_write_buffer();    // submits one entry if mem accepts
         cache.commit();
-        // Phase M5: flip mem_if's REGISTERED next_*_request_ slots into
-        // current_*_ so the next cycle's mem.evaluate() can drain them.
-        // Phase 5: also commits the backend's enrolled Reg state and the
-        // TimingModel-owned cross-stage RegFifos.
+        // Flip mem_if's REGISTERED next_*_request_ slots into current_*_ so
+        // the next cycle's mem.evaluate() can drain them, and commit the
+        // backend's enrolled Reg state and the TimingModel-owned cross-stage
+        // RegFifos.
         mem.commit();
         f.commit_cross_stage();
         gather_file.commit();
@@ -572,7 +570,7 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
     constexpr uint32_t kHitAddr = kHitLine * 128;
     std::array<uint32_t, WARP_SIZE> dummy_results{};
     gather_file.claim(/*warp_id=*/0, /*dest_reg=*/1, 0, 0, 0);
-    // Phase M2: apply REGISTERED claim before cache request.
+    // Apply REGISTERED claim before cache request.
     gather_file.commit();
     gather_file.evaluate();
     REQUIRE(cache.process_load(kHitAddr, 0, 0xFFFFFFFFu, dummy_results,
@@ -602,19 +600,16 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
 
     for (uint32_t cycle = 0; cycle < kCycleCap && stores_accepted < kStoresToIssue; ++cycle) {
         cache.evaluate();
-        // Phase 5 (sparkling-dazzling-starfish.md): cache.evaluate
-        // already calls handle_responses internally. With the cross-stage
-        // RegFifo<MemoryResponse> stage_*_pop semantics, a second
-        // explicit handle_responses() in the same cycle stages a second
-        // pop on the same front entry AND double-decrements
-        // outstanding_writes_total_ — pre-Phase-5 this was masked by
-        // DRAMSim3's internal-deque immediate-pop. Remove the duplicate
-        // call.
+        // cache.evaluate() already calls handle_responses internally. With
+        // the cross-stage RegFifo<MemoryResponse> stage_*_pop semantics, a
+        // second explicit handle_responses() in the same cycle would stage a
+        // second pop on the same front entry AND double-decrement
+        // outstanding_writes_total_. Do not duplicate the call.
 
         // Try one store hit per cycle (cache hits since kHitLine is resident).
-        // Phase 9: cache observable stall state is REGISTERED, so we record
-        // whether the attempt was rejected this cycle and observe is_stalled
-        // / stall_reason after the end-of-cycle commit below.
+        // Cache observable stall state is REGISTERED, so record whether the
+        // attempt was rejected this cycle and observe is_stalled /
+        // stall_reason after the end-of-cycle commit below.
         bool rejected_this_cycle = false;
         if (stores_accepted < kStoresToIssue) {
             const bool ok = cache.process_store(kHitLine, /*warp_id=*/0,
@@ -627,16 +622,16 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
             }
         }
 
-        // Phase 5: stage split.
+        // Stage split.
         mem.evaluate_fabric();
         mem.evaluate_dram();
         cache.drain_write_buffer();
         cache.commit();
-        // Phase M5: flip the staged write request into mem's
-        // current_write_request_ for next cycle's evaluate to drain.
+        // Flip the staged write request into mem's current_write_request_
+        // for next cycle's evaluate to drain.
         mem.commit();
-        // Phase 5: commit cross-stage RegFifos (request_fifo, responses,
-        // write_acks) — the dedicated ungated pass in production.
+        // Commit cross-stage RegFifos (request_fifo, responses, write_acks)
+        // — the dedicated ungated pass in production.
         f.commit_cross_stage();
         gather_file.commit();
 
@@ -675,11 +670,11 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
 
 TEST_CASE("DRAMSim3Memory + L1Cache: write-ack pin survives a store->load "
           "across a conflicting access", "[dramsim3_memory]") {
-    // eager-wobbling-pizza.md integration case under the DDR3 backend: a
-    // store hit pins its set until the external write ack; a conflicting
-    // different-tag access cannot evict the line while the write is in
-    // flight, so a later load to the stored address still hits. The whole
-    // chain terminates (is_idle) and write_ack_pin_stall_cycles is non-zero.
+    // Write-ack line pinning integration case under the DDR3 backend: a store
+    // hit pins its set until the external write ack; a conflicting
+    // different-tag access cannot evict the line while the write is in flight,
+    // so a later load to the stored address still hits. The whole chain
+    // terminates (is_idle) and write_ack_pin_stall_cycles is non-zero.
     Stats stats;
     SimConfig cfg = make_dramsim3_config(4, "writeackpin");
     constexpr uint32_t kNumWarps = 4;
@@ -696,7 +691,7 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-ack pin survives a store->load "
 
     auto pump = [&]() {
         cache.evaluate();
-        // Phase 5: stage split + cross-stage commit.
+        // Stage split + cross-stage commit.
         mem.evaluate_fabric();
         mem.evaluate_dram();
         cache.drain_write_buffer();
@@ -771,8 +766,8 @@ TEST_CASE("DRAMSim3Memory: same-line writes each get their own write ack",
     for (uint32_t i = 0; i < kWrites; ++i) {
         REQUIRE(mem.submit_write(kLine));
     }
-    // Phase 5: commit so the per-submit pending_write_acks_ entries and
-    // the staged request_fifo_ chunk pushes land in current_.
+    // Commit so the per-submit pending_write_acks_ entries and the staged
+    // request_fifo_ chunk pushes land in current_.
     f.mem.commit();
     f.commit_cross_stage();
     CHECK_FALSE(mem.is_idle());

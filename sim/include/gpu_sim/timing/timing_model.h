@@ -64,13 +64,12 @@ private:
     bool execution_units_drained() const;
     void discard_writeback_results();
     bool all_warps_done() const;
-    // Phase 3 (close-the-Reg-family-migration): dedicated ungated commit
-    // pass for cross-stage FIFOs. Sequenced in tick() after the per-stage
-    // gated commit_all() calls. By construction a cross-stage FIFO never
-    // sits inside a stage's gated commit, so the producer's writeback-stall
-    // gating cannot over-freeze the FIFO (which would otherwise block the
-    // consumer's pop). Phases 4-5 add additional cross-stage FIFOs (memory
-    // responses, DRAMSim3 CDC FIFOs) here.
+    // Dedicated ungated commit pass for cross-stage FIFOs. Sequenced in
+    // tick() after the per-stage gated commit_all() calls. By construction a
+    // cross-stage FIFO never sits inside a stage's gated commit, so the
+    // producer's writeback-stall gating cannot over-freeze the FIFO (which
+    // would otherwise block the consumer's pop). Covers the addr-gen FIFO,
+    // memory response FIFOs, and the DRAMSim3 CDC FIFO.
     void commit_cross_stage_fifos();
     void initialize_trace_writer();
     void record_cycle_trace(bool panic_triggered);
@@ -130,82 +129,71 @@ private:
     // simulator's meta-observation of its own progress (the simulated cycle
     // number), incremented at the top of every tick and read by trace
     // timestamps, stats, and snapshot builders. Stays plain per the
-    // sim-instrumentation taxonomy (Phase 6 audit classification corrected
-    // from the initial Reg<uint64_t> suggestion).
+    // sim-instrumentation taxonomy.
     uint64_t cycle_ = 0;  // sim-instrumentation
-    // Phase 7 of current_mut() elimination: evaluate→commit handoff within
-    // a single tick. Driven at top-of-tick when the committed ebreak
-    // request is observed; read at the commit-phase panic-flush cascade.
-    // Wire<bool> encodes the transient semantics — the reset() in the
-    // commit cascade replaces the prior `= false`.
+    // Evaluate→commit handoff within a single tick. Driven at top-of-tick
+    // when the committed ebreak request is observed; read at the
+    // commit-phase panic-flush cascade. Wire<bool> encodes the transient
+    // semantics.
     Wire<bool> pending_panic_flush_;
-    // Phase 2 (close-the-Reg-family-migration): per-warp ECALL deactivation
-    // request. The ECALL-retirement path (off opcoll's committed output)
-    // drives a per-warp bit mid-tick BEFORE fetch.evaluate() reads warp
-    // eligibility; fetch combinationally masks
+    // Per-warp ECALL deactivation request. The ECALL-retirement path (off
+    // opcoll's committed output) drives a per-warp bit mid-tick BEFORE
+    // fetch.evaluate() reads warp eligibility; fetch combinationally masks
     // `warps_[w].active_.current() && !deactivation_request_[w]`. On the
     // next tick the staged `active_.set_next(false)` has committed, so the
     // wire is no longer needed for the same-cycle visibility — reset at the
-    // top of every tick (the `next_redirect_` convention; the wire's role
-    // is one tick: producer is ECALL-retire, consumer is fetch.evaluate,
-    // both within the same tick). The panic path does not drive this wire:
-    // panic_->evaluate() drives `active_.set_next(false)` directly and
-    // fetch.evaluate() does not run in the panic branch, so no same-cycle
-    // mask is required.
+    // top of every tick. The wire's role is one tick: producer is
+    // ECALL-retire, consumer is fetch.evaluate, both within the same tick.
+    // The panic path does not drive this wire: panic_->evaluate() drives
+    // `active_.set_next(false)` directly and fetch.evaluate() does not run
+    // in the panic branch, so no same-cycle mask is required.
     Wire<std::array<bool, MAX_WARPS>> deactivation_request_;
-    // Phase 6 (sparkling-dazzling-starfish.md): per-warp instruction-buffer
-    // flush-request Wire. Driven by `FetchStage::apply_redirect()` when a
-    // mispredict resolves and the warp's wrong-path buffer state must be
-    // discarded; consumed at the per-warp `instr_buffer.commit()` at the
-    // end of this tick's commit phase. Reset at top-of-tick (the
-    // `next_redirect_` / `deactivation_request_` convention) — the wire's
-    // role is one tick: producer is fetch.evaluate(), consumer is the
-    // per-warp instr_buffer.commit() driven from `TimingModel::tick()`
-    // both within the same tick. Both panic and non-panic branches drive
-    // the per-warp commit and so honor any in-tick flush request.
+    // Per-warp instruction-buffer flush-request Wire. Driven by
+    // `FetchStage::apply_redirect()` when a mispredict resolves and the
+    // warp's wrong-path buffer state must be discarded; consumed at the
+    // per-warp `instr_buffer.commit()` at the end of this tick's commit
+    // phase. Reset at top-of-tick — the wire's role is one tick: producer
+    // is fetch.evaluate(), consumer is the per-warp instr_buffer.commit()
+    // driven from `TimingModel::tick()` both within the same tick. Both
+    // panic and non-panic branches drive the per-warp commit and so honor
+    // any in-tick flush request.
     Wire<std::array<bool, MAX_WARPS>> instr_buffer_flush_request_;
-    // Phase 3 (close-the-Reg-family-migration): cross-stage addr-gen FIFO.
-    // The FIFO is a peer of LdStUnit (producer) and CoalescingUnit
-    // (consumer), not a member of either stage. LdStUnit::evaluate() stages
-    // the push gated on !wb_arbiter_->next_writeback_stall() (the literal
-    // simulator translation of the RTL wr_en && !stall AND-gate);
+    // Cross-stage addr-gen FIFO. The FIFO is a peer of LdStUnit (producer)
+    // and CoalescingUnit (consumer), not a member of either stage.
+    // LdStUnit::evaluate() stages the push gated on
+    // !wb_arbiter_->next_writeback_stall() (the literal simulator
+    // translation of the RTL wr_en && !stall AND-gate);
     // CoalescingUnit::evaluate() stages the pop unconditionally on its pop
     // decision. The FIFO is committed in a dedicated ungated cross-stage
     // FIFO commit pass at the bottom of tick() — NEVER enrolled in either
     // stage's gated commit_all(). On a stalled cycle: producer's pipeline
     // registers freeze (LdStUnit's commit_all() is gated), the cross-stage
-    // commit pass still runs and applies any staged pop; the held push lands
-    // on the resumed cycle. Borrowed pattern: WarpState[] is owned by
-    // TimingModel and passed by reference. The cross-stage commit pass is
-    // designed to grow in Phases 4-5 (memory cross-stage FIFOs, DRAMSim3 CDC
-    // FIFOs).
+    // commit pass still runs and applies any staged pop; the held push
+    // lands on the resumed cycle. Borrowed pattern: WarpState[] is owned
+    // by TimingModel and passed by reference.
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo_;  // timing-naming-allow: cross-stage FIFO committed by commit_cross_stage_fifos() (dedicated ungated pass, distinct from any per-stage commit_all). The cross-stage role precludes enrollment in a stage's RegisteredStage; the dedicated pass is the lifecycle owner.
-    // Phase 4 (close-the-Reg-family-migration): cross-stage memory completion
-    // FIFOs. Peers of FixedLatencyMemory (producer; stages pushes on its
-    // evaluate-time response/write-ack drain) and L1Cache (consumer; stages
-    // pops in handle_responses() during cache.evaluate). Wired into the
-    // backend at construction via mem_if_->set_response_queues(); the cache
-    // reaches them through the abstract ExternalMemoryInterface accessors.
-    // Committed in the ungated cross-stage pass alongside addr_gen_fifo_.
-    // DRAMSim3Memory accepts the back-pointers for interface conformance
-    // but routes its completion path through internal deques for Phase-4
-    // byte-identity (Phase 5 takes ownership). The cache observes the FIFOs'
-    // last-cycle committed front via current_response_front() — the natural
-    // one-cycle latency a hardware FIFO presents.
+    // Cross-stage memory completion FIFOs. Peers of the memory backend
+    // (producer; stages pushes on its evaluate-time response/write-ack
+    // drain) and L1Cache (consumer; stages pops in handle_responses()
+    // during cache.evaluate). Wired into the backend at construction via
+    // mem_if_->set_response_queues(); the cache reaches them through the
+    // abstract ExternalMemoryInterface accessors. Committed in the ungated
+    // cross-stage pass alongside addr_gen_fifo_. The cache observes the
+    // FIFOs' last-cycle committed front via current_response_front() —
+    // the natural one-cycle latency a hardware FIFO presents.
     RegFifo<MemoryResponse> mem_responses_;  // timing-naming-allow: cross-stage FIFO; same ownership convention as addr_gen_fifo_.
     RegFifo<MemoryResponse> mem_write_acks_; // timing-naming-allow: cross-stage FIFO; same ownership convention as addr_gen_fifo_.
-    // Phase 5 (sparkling-dazzling-starfish.md): cross-stage / cross-clock-
-    // domain DRAMSim3 request FIFO. Producer is the fabric-clock half of
-    // DRAMSim3Memory (stages chunk pushes from submit_*); consumer is the
-    // DRAM-clock half (stages per-tick pops on the phase_/ClockTick loop).
-    // Committed in the dedicated ungated cross-stage pass alongside
-    // addr_gen_fifo_ and mem_responses_/mem_write_acks_. The two halves
-    // are sequenced as independent steps in TimingModel::tick()'s sweep —
-    // fabric first, then DRAM — so the FIFO presents the natural
-    // one-fabric-cycle CDC traversal latency the prior single-evaluate
-    // implementation collapsed. Always declared (the DRAMSim3PendingChunk
-    // struct lives in dramsim3_memory.h with only a forward declaration
-    // of libdramsim3 — no link-time dependency on it). Unused with the
+    // Cross-stage / cross-clock-domain DRAMSim3 request FIFO. Producer is
+    // the fabric-clock half of DRAMSim3Memory (stages chunk pushes from
+    // submit_*); consumer is the DRAM-clock half (stages per-tick pops on
+    // the phase_/ClockTick loop). Committed in the dedicated ungated
+    // cross-stage pass alongside addr_gen_fifo_ and
+    // mem_responses_/mem_write_acks_. The two halves are sequenced as
+    // independent steps in TimingModel::tick()'s sweep — fabric first,
+    // then DRAM — so the FIFO presents the natural one-fabric-cycle CDC
+    // traversal latency. Always declared (the DRAMSim3PendingChunk struct
+    // lives in dramsim3_memory.h with only a forward declaration of
+    // libdramsim3 — no link-time dependency on it). Unused with the
     // fixed-latency backend and committed every tick to a no-op.
     RegFifo<DRAMSim3PendingChunk> dramsim3_request_fifo_;  // timing-naming-allow: cross-stage CDC FIFO committed by commit_cross_stage_fifos(); dedicated ungated pass.
     // Construction-time flag pair; set by enable_*_trace() helpers called

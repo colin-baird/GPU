@@ -23,11 +23,10 @@ struct CacheFixture {
     Stats stats;
     FixedLatencyMemory mem_if{MEM_LATENCY, stats};
     LoadGatherBufferFile gather_file{NUM_WARPS, stats};
-    // Phase 4 (close-the-Reg-family-migration): the response / write-ack
-    // FIFOs are TimingModel-owned in production; the fixture owns local
-    // ones and wires them via mem_if.set_response_queues(). The fixture's
-    // tick helpers commit them in lockstep with the mem_if commit, mirroring
-    // the Phase-3 addr-gen-fifo unit-test pattern.
+    // The response / write-ack FIFOs are TimingModel-owned in production; the
+    // fixture owns local ones and wires them via mem_if.set_response_queues().
+    // The fixture's tick helpers commit them in lockstep with the mem_if
+    // commit, mirroring the addr-gen-fifo unit-test pattern.
     RegFifo<MemoryResponse> mem_responses;
     RegFifo<MemoryResponse> mem_write_acks;
     L1Cache cache{CACHE_SIZE, LINE_SIZE, NUM_MSHRS, WB_DEPTH, MAX_OUTSTANDING_WRITES,
@@ -37,31 +36,28 @@ struct CacheFixture {
         mem_if.set_response_queues(&mem_responses, &mem_write_acks);
     }
 
-    // Advance the external memory interface by N cycles. Phase M5: the
-    // request staged via set_next_*_request needs commit() to flip
-    // next_ → current_ before the first evaluate() drains it into
-    // in_flight_. Insert that commit at the head so callers can keep
-    // the pre-Phase-M5 process_load/process_store + tick_mem(MEM_LATENCY)
-    // pattern.
+    // Advance the external memory interface by N cycles. The request staged
+    // via set_next_*_request needs commit() to flip next_ → current_ before
+    // the first evaluate() drains it into in_flight_. Insert that commit at
+    // the head so callers can keep a process_load/process_store +
+    // tick_mem(MEM_LATENCY) pattern.
     //
-    // registered-mshr-write-buffer: an MSHR allocated by a preceding
-    // process_load/process_store lives in next_entries_ until cache.commit().
-    // tick_mem is always the cycle boundary after the issuing access, so
-    // commit the cache here too — this latches the MSHR into current_entries_
-    // before the fill's complete_fill reads it via current_at(). The commit
-    // is idempotent after an explicit cache.commit() at the same boundary.
+    // An MSHR allocated by a preceding process_load/process_store lives in
+    // next_entries_ until cache.commit(). tick_mem is always the cycle
+    // boundary after the issuing access, so commit the cache here too — this
+    // latches the MSHR into current_entries_ before the fill's complete_fill
+    // reads it via current_at(). The commit is idempotent after an explicit
+    // cache.commit() at the same boundary.
     void tick_mem(uint32_t cycles) {
         cache.commit();
         mem_if.commit();
         commit_mem_fifos();
         for (uint32_t i = 0; i < cycles; ++i) {
             mem_if.evaluate();
-            // Phase 4 of current_mut() elimination: each loop iteration is
-            // one tick, so commit() must follow evaluate() to advance
-            // PulseReg<PendingMemoryRequest> slots. Otherwise current_.valid
-            // stays true across iterations and evaluate re-submits the same
-            // request every cycle (the old shape relied on a mid-cycle
-            // current_mut() clear).
+            // Each loop iteration is one tick, so commit() must follow
+            // evaluate() to advance PulseReg<PendingMemoryRequest> slots.
+            // Otherwise current_.valid stays true across iterations and
+            // evaluate re-submits the same request every cycle.
             mem_if.commit();
             commit_mem_fifos();
         }
@@ -89,17 +85,17 @@ struct CacheFixture {
         commit_mem_fifos();
     }
 
-    // Phase 4 (close-the-Reg-family-migration): commit the cross-stage
-    // memory FIFOs in lockstep with mem_if's commit. Mirrors the dedicated
-    // ungated cross-stage commit pass in TimingModel::tick().
+    // Commit the cross-stage memory FIFOs in lockstep with mem_if's commit.
+    // Mirrors the dedicated ungated cross-stage commit pass in
+    // TimingModel::tick().
     void commit_mem_fifos() {
         mem_responses.commit();
         mem_write_acks.commit();
     }
 
-    // Phase 4 (close-the-Reg-family-migration): the cross-stage RegFifos
-    // are owned by the fixture, not mem_if. mem_if.reset() clears in_flight_
-    // and the PulseReg slots; the fixture clears the RegFifos.
+    // The cross-stage RegFifos are owned by the fixture, not mem_if.
+    // mem_if.reset() clears in_flight_ and the PulseReg slots; the fixture
+    // clears the RegFifos.
     void reset_mem_if() {
         mem_if.reset();
         mem_responses.reset();
@@ -108,10 +104,10 @@ struct CacheFixture {
 
     // Claim the gather buffer for a load on behalf of `warp_id`. The
     // coalescing unit normally does this before the first cache access.
-    // Phase M2: the claim is REGISTERED. To keep test ergonomics close to
-    // pre-M2 (claim takes effect by the time this helper returns), drive
-    // the commit + evaluate phases that move the staged request from
-    // next_ → current_ and apply the buffer mutation in-place.
+    // The claim is REGISTERED. To keep test ergonomics close to a one-shot
+    // call (claim takes effect by the time this helper returns), drive the
+    // commit + evaluate phases that move the staged request from next_ →
+    // current_ and apply the buffer mutation in-place.
     void claim(uint32_t warp_id, uint8_t dest_reg = 1) {
         gather_file.claim(warp_id, dest_reg, /*pc=*/0, /*issue_cycle=*/0,
                           /*raw_instruction=*/0);
@@ -145,7 +141,7 @@ TEST_CASE("Cache: coalesced load hit populates all 32 gather slots", "[cache]") 
     f.cache.commit();
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    // Phase M4: has_result is REGISTERED; the just-completed FILL staged
+    // has_result is REGISTERED; the just-completed FILL staged
     // next_has_result_, but a commit is required to latch it into
     // current_has_result_ where the arbiter (and tests) observe it.
     f.gather_file.commit();
@@ -164,7 +160,7 @@ TEST_CASE("Cache: coalesced load hit populates all 32 gather slots", "[cache]") 
     auto results2 = make_results(5000);
     REQUIRE(f.cache.process_load(256, 0, FULL_MASK, results2, 2, 0, 0));
     REQUIRE(f.stats.load_hits == 1);
-    // Phase M4: latch the staged has_result via commit before observing.
+    // Latch the staged has_result via commit before observing.
     f.gather_file.commit();
     REQUIRE(f.gather_file.current_has_result()); // all 32 slots filled in one cycle
     REQUIRE(f.gather_file.buffer(0).filled_count == WARP_SIZE);
@@ -192,7 +188,7 @@ TEST_CASE("Cache: load miss allocates single MSHR and fill lands in gather buffe
 
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    // Phase M4: latch staged has_result via commit before observing.
+    // Latch staged has_result via commit before observing.
     f.gather_file.commit();
     // The fill staged the MSHR free into next_entries_; commit applies it
     // before active_mshr_count() reads current_entries_.
@@ -215,7 +211,7 @@ TEST_CASE("Cache: store hit pushes line into write buffer", "[cache]") {
     REQUIRE(f.cache.process_load(0, 0, FULL_MASK, results, 1, 0, 0));
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    // Phase 10D: commit() latches the fill into committed buffer state so
+    // commit() latches the fill into committed buffer state so
     // consume_result() (a pure committed read) sees it and stages the
     // release; end_cycle() then applies the staged release.
     f.gather_file.commit();
@@ -277,7 +273,7 @@ TEST_CASE("Cache: MSHR exhaustion returns false and signals stall", "[cache]") {
     uint32_t addr = NUM_MSHRS * LINE_SIZE * 100;
     REQUIRE_FALSE(f.cache.process_load(addr, 0, FULL_MASK, results, 2, 0, 0));
     REQUIRE(f.stats.mshr_stall_cycles == 1);
-    // Phase 9: cache observable state is REGISTERED — commit to observe.
+    // Cache observable state is REGISTERED — commit to observe.
     f.cache.commit();
     REQUIRE(f.cache.next_stalled());
     REQUIRE(f.cache.next_stall_reason() == CacheStallReason::MSHR_FULL);
@@ -305,7 +301,7 @@ TEST_CASE("Cache: MSHR stall clears once a fill completes", "[cache]") {
 
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    f.gather_file.commit();  // Phase M4: latch staged has_result
+    f.gather_file.commit();  // latch staged has_result
     // Drain the writeback so the buffer is free.
     while (f.gather_file.current_has_result()) {
         (void)f.gather_file.consume_result();
@@ -334,7 +330,7 @@ TEST_CASE("Cache: direct-mapped conflict eviction", "[cache]") {
     REQUIRE(f.cache.process_load(addr_a, 0, FULL_MASK, results, 1, 0, 0));
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    // Phase 10D: commit() latches the fill into committed buffer state so
+    // commit() latches the fill into committed buffer state so
     // consume_result() (a pure committed read) sees it and stages the
     // release; end_cycle() then applies the staged release.
     f.gather_file.commit();
@@ -345,7 +341,7 @@ TEST_CASE("Cache: direct-mapped conflict eviction", "[cache]") {
     f.claim(0);
     REQUIRE(f.cache.process_load(addr_a, 0, FULL_MASK, results, 2, 0, 0));
     REQUIRE(f.stats.load_hits == 1);
-    // Phase 10D: commit() latches the fill into committed buffer state so
+    // commit() latches the fill into committed buffer state so
     // consume_result() (a pure committed read) sees it and stages the
     // release; end_cycle() then applies the staged release.
     f.gather_file.commit();
@@ -357,7 +353,7 @@ TEST_CASE("Cache: direct-mapped conflict eviction", "[cache]") {
     REQUIRE(f.cache.process_load(addr_b, 0, FULL_MASK, results, 3, 0, 0));
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    // Phase 10D: commit() latches the fill into committed buffer state so
+    // commit() latches the fill into committed buffer state so
     // consume_result() (a pure committed read) sees it and stages the
     // release; end_cycle() then applies the staged release.
     f.gather_file.commit();
@@ -380,7 +376,7 @@ TEST_CASE("Cache: write buffer full stalls store hits", "[cache]") {
     REQUIRE(f.cache.process_load(0, 0, FULL_MASK, results, 1, 0, 0));
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    // Phase 10D: commit() latches the fill into committed buffer state so
+    // commit() latches the fill into committed buffer state so
     // consume_result() (a pure committed read) sees it and stages the
     // release; end_cycle() then applies the staged release.
     f.gather_file.commit();
@@ -410,7 +406,7 @@ TEST_CASE("Cache: store-miss fill stalls when write buffer is full", "[cache]") 
     REQUIRE(f.cache.process_load(0, 0, FULL_MASK, results, 1, 0, 0));
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    // Phase 10D: commit() latches the fill into committed buffer state so
+    // commit() latches the fill into committed buffer state so
     // consume_result() (a pure committed read) sees it and stages the
     // release; end_cycle() then applies the staged release.
     f.gather_file.commit();
@@ -434,15 +430,15 @@ TEST_CASE("Cache: store-miss fill stalls when write buffer is full", "[cache]") 
     REQUIRE_FALSE(f.cache.is_idle());
 
     // Drain one write-buffer entry and retry the pending fill. evaluate()
-    // calls handle_responses() internally; the explicit redundant call from
-    // the pre-Phase-9 test is dropped since handle_responses now writes
-    // next_pending_fill_ and a second call in the same cycle would re-run
-    // complete_fill against the not-yet-flipped current_pending_fill_.
+    // calls handle_responses() internally; do not call it again in the same
+    // cycle — handle_responses() writes next_pending_fill_ and a second call
+    // would re-run complete_fill against the not-yet-flipped
+    // current_pending_fill_.
     //
-    // registered-mshr-write-buffer: drain_write_buffer() only STAGES the pop;
-    // commit() applies it. The pop must land before the fill retry runs, else
-    // evaluate() still sees the buffer full. So commit the staged pop first,
-    // then evaluate the fill retry against the now-drained buffer.
+    // drain_write_buffer() only STAGES the pop; commit() applies it. The pop
+    // must land before the fill retry runs, else evaluate() still sees the
+    // buffer full. So commit the staged pop first, then evaluate the fill
+    // retry against the now-drained buffer.
     f.cache.drain_write_buffer();
     f.cache.commit();
     f.cache.evaluate();
@@ -459,7 +455,7 @@ TEST_CASE("Cache: reset clears all state", "[cache]") {
     REQUIRE(f.cache.process_load(0, 0, FULL_MASK, results, 1, 0, 0));
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
-    // Phase 10D: commit() latches the fill into committed buffer state so
+    // commit() latches the fill into committed buffer state so
     // consume_result() (a pure committed read) sees it and stages the
     // release; end_cycle() then applies the staged release.
     f.gather_file.commit();
@@ -471,7 +467,7 @@ TEST_CASE("Cache: reset clears all state", "[cache]") {
     auto before = f.stats.load_hits;
     REQUIRE(f.cache.process_load(0, 0, FULL_MASK, results, 2, 0, 0));
     REQUIRE(f.stats.load_hits == before + 1);
-    // Phase 10D: commit() latches the fill into committed buffer state so
+    // commit() latches the fill into committed buffer state so
     // consume_result() (a pure committed read) sees it and stages the
     // release; end_cycle() then applies the staged release.
     f.gather_file.commit();
@@ -492,7 +488,7 @@ TEST_CASE("Cache: reset clears all state", "[cache]") {
 }
 
 // ----------------------------------------------------------------------------
-// registered-tag-array.md Step 4: fill-conflict command retry.
+// Fill-conflict command retry.
 //
 // The tag array is a REGISTERED current_/next_ pair. A fill writes next_tags_
 // and "wins"; a load or store command racing that fill to the same set is
@@ -756,9 +752,9 @@ TEST_CASE("Cache: command to a set with no fill is not spuriously retried",
 }
 
 // ----------------------------------------------------------------------------
-// eager-wobbling-pizza.md: write-ack line pinning. A cache line is kept pinned
-// (un-evictable) from the moment a write-through is queued for it until the
-// external write ack for that store is received.
+// Write-ack line pinning. A cache line is kept pinned (un-evictable) from the
+// moment a write-through is queued for it until the external write ack for
+// that store is received.
 // ----------------------------------------------------------------------------
 
 TEST_CASE("Cache: a store hit pins its set until the write ack", "[cache]") {
@@ -828,10 +824,9 @@ TEST_CASE("Cache: write-ack pin releases the cycle after the ack is consumed",
     f.commit_mem_fifos();
     for (uint32_t i = 0; i < MEM_LATENCY + 4 && !f.mem_if.current_has_write_ack(); ++i) {
         f.mem_if.evaluate();
-        // Phase 4 (close-the-Reg-family-migration): the cross-stage write-ack
-        // RegFifo is committed in lockstep with mem_if; without this the
-        // stage_push that mem_if.evaluate() issues at latency=0 never
-        // surfaces in current_has_write_ack().
+        // The cross-stage write-ack RegFifo is committed in lockstep with
+        // mem_if; without this the stage_push that mem_if.evaluate() issues
+        // at latency=0 never surfaces in current_has_write_ack().
         f.commit_mem_fifos();
     }
     REQUIRE(f.mem_if.current_has_write_ack());
@@ -1025,9 +1020,9 @@ TEST_CASE("Cache: the outstanding-write cap refuses enqueue and throttles",
     Stats stats;
     FixedLatencyMemory mem_if{MEM_LATENCY, stats};
     LoadGatherBufferFile gather_file{NUM_WARPS, stats};
-    // Phase 4 (close-the-Reg-family-migration): cross-stage memory response /
-    // write-ack RegFifos wired into mem_if (production owner is TimingModel;
-    // unit-test fixtures own and commit them explicitly).
+    // The cross-stage memory response / write-ack RegFifos are wired into
+    // mem_if (production owner is TimingModel; unit-test fixtures own and
+    // commit them explicitly).
     RegFifo<MemoryResponse> mem_responses;
     RegFifo<MemoryResponse> mem_write_acks;
     mem_if.set_response_queues(&mem_responses, &mem_write_acks);

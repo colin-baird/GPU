@@ -5,10 +5,9 @@ namespace gpu_sim {
 PanicController::PanicController(uint32_t num_warps, WarpState* warps,
                                  FunctionalModel& func_model)
     : num_warps_(num_warps), warps_(warps), func_model_(func_model) {
-    // Phase 1 (valiant-munching-pinwheel.md): enroll the seven FSM Regs so
-    // seed_all() / commit_all() / reset_all() drive them uniformly. The
-    // member initializers above seeded both halves of each Reg, so no
-    // explicit reset is required here.
+    // Enroll the FSM Regs so seed_all() / commit_all() / reset_all() drive
+    // them uniformly. The member initializers above seeded both halves of
+    // each Reg, so no explicit reset is required here.
     register_state(&active_, &done_, &step_, &drain_cycles_,
                    &panic_warp_, &panic_pc_, &panic_cause_);
 }
@@ -43,12 +42,10 @@ void PanicController::evaluate() {
         break;
     case 2: {
         // Drain already-dispatched work until the machine is quiescent.
-        // Phase 6: query the wired callable instead of a pre-evaluate setter.
-        // When unwired (test fixtures that don't supply one), treat as
-        // drained so the state machine progresses.
-        // Phase 1 (valiant-munching-pinwheel.md): drain_cycles_ is staged via
-        // next_mut() — read the seeded next_ (== current_ at entry) and
-        // increment in place, equivalent to the prior `drain_cycles_++`.
+        // Query the wired callable; when unwired (test fixtures that don't
+        // supply one), treat as drained so the state machine progresses.
+        // drain_cycles_ is staged via next_mut() — read the seeded next_
+        // (== current_ at entry) and increment in place.
         const uint32_t new_drain = drain_cycles_.next() + 1;
         drain_cycles_.set_next(new_drain);
         const bool drained = drained_query_ ? drained_query_() : true;
@@ -59,15 +56,14 @@ void PanicController::evaluate() {
     }
     case 3:
         // Halt the full SM once the pipeline has drained.
-        // Phase 2 (close-the-Reg-family-migration): active_ is Reg<bool>;
-        // stage next-cycle's deactivation for every warp. In the panic flow
-        // fetch.evaluate() does not run, so the deactivation_request_ Wire is
-        // not needed here — TimingModel::tick()'s panic branch commits
-        // warps_[w].active_ in its commit phase and the staged-false becomes
-        // current_=false in time for the post-commit snapshot to observe an
-        // inactive warp. Subsequent panic ticks (which re-run panic_->
-        // evaluate at step 3 if not yet done) repeat the staged write
-        // idempotently.
+        // active_ is Reg<bool>; stage next-cycle's deactivation for every
+        // warp. In the panic flow fetch.evaluate() does not run, so the
+        // deactivation_request_ Wire is not needed here —
+        // TimingModel::tick()'s panic branch commits warps_[w].active_ in
+        // its commit phase and the staged-false becomes current_=false in
+        // time for the post-commit snapshot to observe an inactive warp.
+        // Subsequent panic ticks (which re-run panic_->evaluate at step 3
+        // if not yet done) repeat the staged write idempotently.
         for (uint32_t w = 0; w < num_warps_; ++w) {
             warps_[w].active_.set_next(false);
         }
@@ -77,14 +73,8 @@ void PanicController::evaluate() {
 }
 
 void PanicController::reset() {
-    // Phase 1 (valiant-munching-pinwheel.md): Option B — delegate to
-    // reset_all(), clearing both halves of all seven Regs uniformly.
-    // The previous hand-rolled reset() left panic_warp_ / panic_pc_
-    // untouched (a subtle asymmetry vs the other five fields); the audit
-    // recommendation is to align with the discipline, accepting the small
-    // behavior change that a post-reset snapshot of "last panic info" now
-    // reads zero rather than the prior values. No test asserts the old
-    // asymmetry.
+    // Delegate to reset_all(), clearing both halves of all enrolled Regs
+    // uniformly. A post-reset snapshot of "last panic info" reads zero.
     reset_all();
     // drained_query_ is not cleared; it represents wiring, not transient
     // state, and is owned by the construction-time setup.

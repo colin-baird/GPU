@@ -22,35 +22,32 @@ public:
         return result_buffer_.current().valid || has_pending_.current();
     }
 
-    // Phase 10B.1: nullptr-tolerant back-pointers. The ALU pulls opcoll's
-    // committed output in evaluate() (REGISTERED opcoll->unit edge) and reads
-    // the arbiter's writeback stall in commit(). Wired by TimingModel; null in
-    // unit tests that exercise the ALU in isolation (then accept() is driven
-    // directly and commit() never stalls).
+    // Nullptr-tolerant back-pointers. The ALU pulls opcoll's committed output
+    // in evaluate() (REGISTERED opcoll->unit edge) and reads the arbiter's
+    // writeback stall in commit(). Wired by TimingModel; null in unit tests
+    // that exercise the ALU in isolation (then accept() is driven directly
+    // and commit() never stalls).
     void set_operand_collector(class OperandCollector* opcoll) {
         opcoll_ = opcoll;
     }
     void set_writeback_arbiter(class WritebackArbiter* arbiter) {
         wb_arbiter_ = arbiter;
     }
-    // Phase 10B.1: the pull model's accept() needs the current simulation
-    // cycle (formerly passed by TimingModel::dispatch_to_unit). The unit reads
-    // it through this pointer into TimingModel::cycle_. Null in unit tests,
-    // which call accept(input, cycle) directly with an explicit cycle.
+    // The pull model's accept() needs the current simulation cycle. The unit
+    // reads it through this pointer into TimingModel::cycle_. Null in unit
+    // tests, which call accept(input, cycle) directly with an explicit cycle.
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
-    // Phase 10B.0.5: the ALU has 1-cycle latency, so its execution slot
-    // (has_pending_ / pending_input_) is a per-cycle latch of opcoll's
-    // output — not multi-cycle carry-forward state. evaluate() consumes the
-    // value written by accept() THIS tick, never a prior committed value, so
-    // there is nothing to re-establish in the staged slot. seed_next() is
-    // therefore empty (the ExecutionUnit interface still carries it for the
-    // iterative units). Phase 3: the Reg<T>s here are committed and reset but
-    // never seeded; this is faithful because evaluate() re-stages every cycle
-    // (result_buffer_ unconditionally at the top; has_pending_/pending_input_
-    // via accept() then cleared by has_pending_.set_next(false) at the bottom
-    // of the dispatch branch).
-    // See the classification criterion in the phase-10 plan.
+    // The ALU has 1-cycle latency, so its execution slot (has_pending_ /
+    // pending_input_) is a per-cycle latch of opcoll's output — not multi-
+    // cycle carry-forward state. evaluate() consumes the value written by
+    // accept() THIS tick, never a prior committed value, so there is nothing
+    // to re-establish in the staged slot. seed_next() is therefore empty (the
+    // ExecutionUnit interface still carries it for the iterative units). The
+    // Reg<T>s here are committed and reset but never seeded; this is faithful
+    // because evaluate() re-stages every cycle (result_buffer_ unconditionally
+    // at the top; has_pending_/pending_input_ via accept() then cleared by
+    // has_pending_.set_next(false) at the bottom of the dispatch branch).
     void seed_next() override {}
     void evaluate() override;
     void commit() override;
@@ -59,11 +56,10 @@ public:
     WritebackEntry consume_result() override;
     ExecUnit get_type() const override { return ExecUnit::ALU; }
 
-    // Phase 10A: branch resolution moved here from TimingModel::tick(). The
-    // ALU resolves a branch in its own evaluate() — it updates the branch
-    // predictor, and on misprediction asserts the combinational-backward
-    // redirect (next_redirect_); on a correct prediction it clears the
-    // branch-shadow tracker's in-flight bit. Wired by TimingModel after
+    // Branch resolution happens in the ALU's own evaluate() — it updates the
+    // branch predictor, and on misprediction asserts the combinational-
+    // backward redirect (next_redirect_); on a correct prediction it clears
+    // the branch-shadow tracker's in-flight bit. Wired by TimingModel after
     // construction (nullptr-tolerant for unit tests in isolation).
     void set_branch_tracker(BranchShadowTracker* tracker) {
         branch_tracker_ = tracker;
@@ -72,17 +68,16 @@ public:
         branch_predictor_ = predictor;
     }
 
-    // Phase 10E COMBINATIONAL-backward redirect signal. evaluate() resets
+    // COMBINATIONAL-backward redirect signal. evaluate() resets
     // next_redirect_ at its top, then asserts it on a mispredicted branch
     // (gated by the arbiter's `current_was_stalled_last_cycle()` so it
-    // fires exactly once across a multi-cycle writeback stall — Phase 11).
+    // fires exactly once across a multi-cycle writeback stall).
     // FetchStage and DecodeStage read next_redirect() at the top of their
-    // own evaluate() — the back-to-front sweep (Phase 10D) runs the ALU
-    // before the frontend, so the read sees this tick's fresh transient.
-    // The redirect is a backward control signal (Principle 6): there is no
-    // current_* slot and no commit() flip. Phase 7 (reg.h migration): the
-    // underlying storage is a Wire<RedirectRequest>; this accessor is a
-    // one-line forwarder to wire_.value().
+    // own evaluate() — the back-to-front sweep runs the ALU before the
+    // frontend, so the read sees this tick's fresh transient. The redirect
+    // is a backward control signal (Principle 6): there is no current_* slot
+    // and no commit() flip. The underlying storage is a Wire<RedirectRequest>;
+    // this accessor is a one-line forwarder to wire_.value().
     const RedirectRequest& next_redirect() const {
         return next_redirect_.value();
     }
@@ -103,10 +98,10 @@ public:
         redirect_override_.reset();
     }
 
-    // Phase 10A: shared misprediction check, moved from TimingModel. A branch
-    // is mispredicted when the predicted next-PC differs from the resolved
-    // actual next-PC. Public + static so the trace path (branch_redirect
-    // event emission) can reuse it without an ALU instance.
+    // Shared misprediction check. A branch is mispredicted when the predicted
+    // next-PC differs from the resolved actual next-PC. Public + static so the
+    // trace path (branch_redirect event emission) can reuse it without an ALU
+    // instance.
     static bool branch_mispredicted(const DispatchInput& input);
 
     void accept(const DispatchInput& input, uint64_t cycle);
@@ -119,59 +114,51 @@ public:
         return has_pending_.current() ? &pending_input_.current() : nullptr;
     }
     const WritebackEntry* result_entry() const {
-        // Phase 10B.3: the result buffer is a plain double-buffered pipeline
-        // register. The trace path runs after commit(), so it reads the
-        // committed slot.
+        // The result buffer is a plain double-buffered pipeline register. The
+        // trace path runs after commit(), so it reads the committed slot.
         return result_buffer_.current().valid ? &result_buffer_.current() : nullptr;
     }
 
 private:
     Stats& stats_;
-    // Phase 3 (reg.h migration): the ALU's per-cycle pipeline registers.
-    // accept() / evaluate() / consume_result() write only the staged slot via
-    // set_next() / next_mut(); commit() latches. External readers (writeback
-    // arbiter, scheduler, panic drain, snapshot) see the committed slot.
+    // The ALU's per-cycle pipeline registers. accept() / evaluate() /
+    // consume_result() write only the staged slot via set_next() /
+    // next_mut(); commit() latches. External readers (writeback arbiter,
+    // scheduler, panic drain, snapshot) see the committed slot.
     Reg<WritebackEntry> result_buffer_;
     Reg<bool> has_pending_;
     Reg<DispatchInput> pending_input_;
-    // Phase 7 of current_mut() elimination: single-tick latches as Wire<T>.
-    // pending_cycle_ is written by accept() and read by evaluate() in the
-    // same tick into result_buffer_.next_mut().issue_cycle. Wire<uint64_t>
-    // encodes the intra-tick semantics.
+    // Single-tick latch. pending_cycle_ is written by accept() and read by
+    // evaluate() in the same tick into result_buffer_.next_mut().issue_cycle.
+    // Wire<uint64_t> encodes the intra-tick semantics.
     Wire<uint64_t> pending_cycle_;
 
-    // Phase 7 of current_mut() elimination: per-cycle scratch flag as
-    // Wire<bool>. evaluate() drives it; commit() reads .value() to relocate
-    // alu_stats increments out of evaluate (so a stalled re-evaluated cycle
-    // does not double-count).
+    // Per-cycle scratch flag. evaluate() drives it; commit() reads .value()
+    // to relocate alu_stats increments out of evaluate (so a stalled
+    // re-evaluated cycle does not double-count).
     Wire<bool> processed_this_cycle_;
 
-    // Phase 10E COMBINATIONAL-backward redirect signal. Single transient
-    // slot, reset at the top of evaluate() and asserted on a mispredicted
-    // branch the same cycle; there is no current_* twin and no commit()
-    // flip. FetchStage / DecodeStage read it via next_redirect() at the top
-    // of their own evaluate() (back-to-front sweep: ALU runs first). Phase 7
-    // (reg.h migration): wrapped as Wire<RedirectRequest> — drive()/reset()
-    // in evaluate(); reset() also fires from reset(). Not enrolled via
-    // register_state (Wire is not a RegBase).
+    // COMBINATIONAL-backward redirect signal. Single transient slot, reset
+    // at the top of evaluate() and asserted on a mispredicted branch the
+    // same cycle; there is no current_* twin and no commit() flip.
+    // FetchStage / DecodeStage read it via next_redirect() at the top of
+    // their own evaluate() (back-to-front sweep: ALU runs first).
+    // drive()/reset() in evaluate(); reset() also fires from reset(). Not
+    // enrolled via register_state (Wire is not a RegBase).
     Wire<RedirectRequest> next_redirect_;
     // Test-only override; when set, evaluate() reads it into next_redirect_.
     std::optional<RedirectRequest> redirect_override_;  // test-only-override
 
-    // Phase 11 (valiant-munching-pinwheel.md): the prior `branch_resolved_`
-    // ungated category-4 control bit is REMOVED. Once-per-branch dedup
-    // for the side-effects below now reads
+    // Once-per-branch dedup for the side-effects above reads
     // `wb_arbiter_->current_was_stalled_last_cycle()` — a REGISTERED
     // backward edge from the arbiter that captures "the previous cycle's
     // writeback was stalled," which (by the stall-gates-opcoll-and-
     // scheduler-commit construction) exactly identifies a repeat-
-    // evaluation of an opcoll-held op. Eliminates the next()-as-cross-
-    // cycle-storage encoding and the category-4 classification.
+    // evaluation of an opcoll-held op.
 
     // Wired post-construction; nullptr-tolerant for unit tests in isolation.
     BranchShadowTracker* branch_tracker_ = nullptr;  // back-pointer
     BranchPredictor* branch_predictor_ = nullptr;    // back-pointer
-    // Phase 10B.1/10B.3 back-pointers. nullptr-tolerant for unit tests.
     OperandCollector* opcoll_ = nullptr;     // back-pointer
     WritebackArbiter* wb_arbiter_ = nullptr; // back-pointer
     const uint64_t* sim_cycle_ = nullptr;    // back-pointer

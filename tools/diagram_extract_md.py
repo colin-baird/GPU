@@ -2,8 +2,8 @@
 
 Parses `resources/timing_discipline.md`'s "Per-boundary inventory" table
 and returns an `ExtractionResult`. The AST extractor under
-`diagram_extract_ast.py` is the primary source post-Phase 4; this module
-is retained for `--source=markdown` and `--validate` cross-checks.
+`diagram_extract_ast.py` is the primary source; this module is retained
+for `--source=markdown` and `--validate` cross-checks.
 """
 
 from __future__ import annotations
@@ -104,11 +104,8 @@ GROUP_PATTERNS.append(
 # cross-stage edge to draw). Listed here so --check stays clean.
 #
 #   - Row 6: OperandCollector's internal next_/current_ double-buffer.
-#   - Row 3: the operand-collector-busy poll the warp scheduler used to
-#     perform was replaced in Phase 10B.0 by an internal issue
-#     scoreboard (`opcoll_cooldown_cycles_`). The scheduler no longer
-#     reads `OperandCollector::current_busy()` cross-stage, so the row
-#     documents scheduler-internal bookkeeping with no edge to draw.
+#   - Row 3: scheduler-internal issue scoreboard
+#     (`opcoll_cooldown_cycles_`); no cross-stage edge.
 INTERNAL_ROWS: set[int] = {3, 6}
 
 # Default short signal name per inventory row, used as the visible edge
@@ -141,16 +138,15 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("DecodeStage", "FetchStage",  "REGISTERED", "busy"),
         ("FetchStage",  "DecodeStage", "REGISTERED", "output"),
     ],
-    # Row 3: no cross-stage edge. Phase 10B.0 replaced the scheduler's
-    # poll of `OperandCollector::current_busy()` with an internal issue
-    # scoreboard (`opcoll_cooldown_cycles_`); the operand-collector-busy
-    # signal is no longer read across the stage boundary. The row stays
-    # in the inventory for the historical record but emits no edge (see
-    # also INTERNAL_ROWS).
+    # Row 3: no cross-stage edge. The scheduler tracks operand-collector
+    # availability via its own internal issue scoreboard
+    # (`opcoll_cooldown_cycles_`); `OperandCollector::current_busy()` is
+    # not read across the stage boundary. The row stays in the inventory
+    # but emits no edge (see also INTERNAL_ROWS).
     3: [],
-    # Row 4: post-Phase-10B.0 the warp scheduler tracks fully-pipelined
-    # and iterative execution-unit availability from its own issue
-    # scoreboard (`unit_busy_` countdown), not by polling each unit's
+    # Row 4: the warp scheduler tracks fully-pipelined and iterative
+    # execution-unit availability from its own issue scoreboard
+    # (`unit_busy_` countdown), not by polling each unit's
     # `current_busy()`. The one surviving unit→scheduler edge is the
     # LdSt address-gen FIFO accounting (`current_fifo_size()` /
     # `current_fifo_total_pushes()` / `current_fifo_capacity()`), which
@@ -160,20 +156,19 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     ],
     # Row 5: per-warp branch-shadow bit. Three writers funnel into
     # BranchShadowTracker; scheduler reads the tracker. Branch
-    # resolution moved into `ALUUnit::evaluate()` in Phase 10A, so the
-    # correct-prediction writer is the ALU (not the operand collector).
+    # resolution lives in `ALUUnit::evaluate()`, so the correct-
+    # prediction writer is the ALU (not the operand collector).
     5: [
         ("WarpScheduler",       "BranchShadowTracker", "REGISTERED", "branch issued"),
         ("ALUUnit",             "BranchShadowTracker", "REGISTERED", "branch resolved"),
         ("FetchStage",          "BranchShadowTracker", "REGISTERED", "redirect applied"),
         ("BranchShadowTracker", "WarpScheduler",       "REGISTERED", "in_flight"),
     ],
-    # Row 7: the REGISTERED issue/execute path. Phase 10B registered
-    # every edge of it: scheduler→opcoll (10B.2), opcoll→unit (10B.1),
-    # unit→wb_arbiter (10B.3). Each execution unit and the gather-buffer
-    # file publish results via REGISTERED result_buffer slots that
-    # WritebackArbiter consumes. The LdSt→Coalescing addr-gen FIFO edge
-    # is REGISTERED as of Phase M1.
+    # Row 7: the REGISTERED issue/execute path. Every edge is registered:
+    # scheduler→opcoll, opcoll→unit, unit→wb_arbiter. Each execution unit
+    # and the gather-buffer file publish results via REGISTERED
+    # result_buffer slots that WritebackArbiter consumes. The
+    # LdSt→Coalescing addr-gen FIFO edge is REGISTERED.
     7: [
         ("WarpScheduler",        "OperandCollector", "REGISTERED", "issue"),
         ("OperandCollector",     "ALUUnit",          "REGISTERED", "operands"),
@@ -201,13 +196,13 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # busyness is a REGISTERED back-pressure accessor read at the top of
     # coalescing's evaluate.
     #
-    # Phase 3 (close-the-Reg-family-migration): the CoalescingUnit → LdStUnit
-    # "FIFO pop" edge is gone. The addr-gen FIFO is now a TimingModel-owned
-    # RegFifo<AddrGenFIFOEntry> (a peer of both stages, not a member of
-    # either). CoalescingUnit::evaluate calls stage_pop() directly on the
-    # FIFO; LdStUnit::evaluate calls stage_push() on the same FIFO; the
-    # cross-stage commit pass on TimingModel applies both atomically. There
-    # is no direct CoalescingUnit → LdStUnit method call at the source level.
+    # The addr-gen FIFO between CoalescingUnit and LdStUnit is a
+    # TimingModel-owned RegFifo<AddrGenFIFOEntry> (a peer of both stages,
+    # not a member of either). CoalescingUnit::evaluate calls stage_pop()
+    # directly on the FIFO; LdStUnit::evaluate calls stage_push() on the
+    # same FIFO; the cross-stage commit pass on TimingModel applies both
+    # atomically. There is no direct CoalescingUnit → LdStUnit method
+    # call at the source level.
     9: [
         ("CoalescingUnit",       "LoadGatherBufferFile", "REGISTERED",    "claim"),
         ("CoalescingUnit",       "L1Cache",              "REGISTERED",    "load/store"),
@@ -222,12 +217,10 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("L1Cache", "CoalescingUnit", "COMBINATIONAL", "stalled"),
     ],
     # Row 12: misprediction redirect. `ALUUnit::evaluate` asserts the
-    # `next_redirect_` transient (branch resolution lives in the ALU
-    # since Phase 10A); `FetchStage::evaluate` and `DecodeStage::evaluate`
-    # read `alu->next_redirect()` the same cycle and apply the flush.
-    # COMBINATIONAL backward (Phase 10E converted the prior REGISTERED
-    # ALU-staged form to the discipline-correct combinational-backward
-    # transient).
+    # `next_redirect_` transient (branch resolution lives in the ALU);
+    # `FetchStage::evaluate` and `DecodeStage::evaluate` read
+    # `alu->next_redirect()` the same cycle and apply the flush.
+    # COMBINATIONAL backward.
     12: [
         ("ALUUnit", "FetchStage",  "COMBINATIONAL", "redirect"),
         ("ALUUnit", "DecodeStage", "COMBINATIONAL", "redirect"),
@@ -260,7 +253,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # Row 15: cache↔mem_if. L1Cache submits requests (REGISTERED writes
     # into mem_if's queue); cache reads current_has_response() /
     # get_response() — a REGISTERED poll over committed end-of-cycle
-    # state (Phase M5 renamed next_has_response → current_has_response).
+    # state.
     15: [
         ("L1Cache",                 "ExternalMemoryInterface", "REGISTERED", "mem request"),
         ("ExternalMemoryInterface", "L1Cache",                 "REGISTERED", "has_response"),
@@ -283,12 +276,10 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("WritebackArbiter", "OperandCollector", "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "WarpScheduler",    "COMBINATIONAL", "writeback stall"),
     ],
-    # Row 17 (Phase 11 of valiant-munching-pinwheel.md): REGISTERED backward
-    # edge exposing the previous cycle's writeback-stall state. The arbiter
-    # captures writeback_stall_.value() into a Reg<bool> at end-of-evaluate;
-    # ALUUnit reads .current() the next tick to dedup repeat-evaluations of
-    # opcoll-held branches. Replaces the ALU's prior `branch_resolved_`
-    # category-4 ungated bit with a clean REGISTERED edge.
+    # Row 17: REGISTERED backward edge exposing the previous cycle's
+    # writeback-stall state. The arbiter captures writeback_stall_.value()
+    # into a Reg<bool> at end-of-evaluate; ALUUnit reads .current() the
+    # next tick to dedup repeat-evaluations of opcoll-held branches.
     17: [
         ("WritebackArbiter", "ALUUnit",          "REGISTERED",    "was_stalled_last_cycle"),
     ],
@@ -375,9 +366,8 @@ def _classify(row: dict) -> list[str]:
     direction overlay derived from cluster topology by
     `tools/render_signal_diagram.py` rather than a signal class.
 
-    Prefers the dedicated `Cycle` column (post Phase 0 rewrite), then
-    falls back to the legacy `Classification` cell, and finally scans
-    the whole row prose.
+    Prefers the dedicated `Cycle` column, then falls back to the legacy
+    `Classification` cell, and finally scans the whole row prose.
     """
     primary = row.get("Cycle", "") or row.get("Classification", "")
     primary = primary.lower()

@@ -28,9 +28,6 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 - **Untested Changes Log:** [/UNTESTED.md](/UNTESTED.md) — tracker for changes that passed regression but lack targeted test coverage
 - **Onboarding Guide:** [/resources/onboarding.md](/resources/onboarding.md) — introduction to the project, codebase map, build/test/run instructions, and workflow overview for new contributors
 - **Refactor Workflow:** [/resources/refactor_workflow.md](/resources/refactor_workflow.md) — phased checklist for behavior-preserving multi-step refactors (regression-as-contract, consolidation review, no test-authoring round). Distinct from `multi-agent-workflow`, which is shaped for feature additions.
-- **Reg Fidelity Audit:** [/project-plans/reg-fidelity-audit.md](/project-plans/reg-fidelity-audit.md) — follow-up checklist enumerating every cross-stage / latch-point `Reg::next()` read in the timing model, each to be classified as a legitimate intra-stage staged read or a genuine same-cycle hazard to convert to `current()`. Produced by the `reg.h` migration's final phase; the audit itself is a separate task.
-- **Reg-family Closeout Plan:** [/project-plans/sparkling-dazzling-starfish.md](/project-plans/sparkling-dazzling-starfish.md) — phased refactor plan closing the deliberate-non-register gaps left by the prior `current_mut()`-elimination migration (`goofy-humming-dream.md`). Establishes the cross-stage `RegFifo` ownership pattern, splits DRAMSim3 into fabric/DRAM-clock CDC stages, and extends the timing-naming lint to a strict-compliance per-member classification taxonomy. Phase-by-phase findings live in the plan file.
-- **Post-Audit Reg-family Cleanup:** [/project-plans/valiant-munching-pinwheel.md](/project-plans/valiant-munching-pinwheel.md) — phased cleanup closing eight residual gaps surfaced by a post-`sparkling-dazzling-starfish` audit: wrapping `PanicController`'s FSM in `Reg<T>` (Phase 1), reclassifying mis-annotated CDC / issue-gate counters (Phases 2–3), renaming `WritebackArbiter::current_busy()` → `next_busy()` to match its body (Phase 4), promoting `next_request_stall` to a `Wire<bool>` (Phase 5), converting `pending_write_acks_` to `RegFifo<T>` (Phase 6), hard-cutting-over the FetchStage flush-Wire nullptr fallback (Phase 7), and closing the lint scope-gate bootstrap paradox so a fully-unmigrated class can no longer slip past the strict-compliance rule (Phase 8). Phase-by-phase findings live in the plan file.
 
 ## Project Structure
 
@@ -45,7 +42,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   include/runner/                # Runner headers
 /tests/                        # Backend-agnostic test suites
   riscv-isa/                     # Official RISC-V ISA compliance tests
-  synthetic/                     # Targeted spec-edge kernels (Phase 6 bug-hunt)
+  synthetic/                     # Targeted spec-edge kernels
   test_signal_diagram.py         # CTest-registered snapshot test for the AST signal-flow extractor
 /tools/                        # Developer tooling
   bench_compare.py               # A/B benchmark comparison and history tracking
@@ -96,7 +93,7 @@ Agent prompts live in `.claude/agents/`. Each agent has a focused responsibility
 
 When the user invokes the multi-agent workflow, follow the `multi-agent-workflow` skill (`.claude/skills/multi-agent-workflow/SKILL.md`). It defines the implementation → validation → test-author sequence, the regression hard gate, the adversarial fix loop, decision criteria, and commit integration rules.
 
-For **behavior-preserving multi-phase refactors** (regression-as-contract, no new behavior to test-author against), follow the lighter checklist in [`/resources/refactor_workflow.md`](/resources/refactor_workflow.md) instead. It skips the test-author / fix-loop machinery and makes consolidation review a first-class phase. Worked example: Phase 1–8 cross-stage signaling refactor + the consolidation pass that landed once Phase 8 shipped.
+For **behavior-preserving multi-phase refactors** (regression-as-contract, no new behavior to test-author against), follow the lighter checklist in [`/resources/refactor_workflow.md`](/resources/refactor_workflow.md) instead. It skips the test-author / fix-loop machinery and makes consolidation review a first-class phase.
 
 The rules below (documentation verification, commit ownership, doc sync) apply in **both** single-agent and multi-agent modes.
 

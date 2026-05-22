@@ -33,11 +33,10 @@ DRAMSim3Memory::DRAMSim3Memory(const SimConfig& cfg, Stats& stats)
         throw std::invalid_argument(
             "DRAMSim3Memory: cache_line_size_bytes < dramsim3_bytes_per_burst");
     }
-    // Phase 5 (sparkling-dazzling-starfish.md): size the per-MSHR
-    // read-assembly vector once, then enroll every Reg in the registered
-    // set so commit_all() / reset_all() drive them uniformly. Both clock
-    // halves (evaluate_fabric / evaluate_dram) share the same registered
-    // set since neither is writeback-stall-gated; the fabric/DRAM
+    // Size the per-MSHR read-assembly vector once, then enroll every Reg in
+    // the registered set so commit_all() / reset_all() drive them uniformly.
+    // Both clock halves (evaluate_fabric / evaluate_dram) share the same
+    // registered set since neither is writeback-stall-gated; the fabric/DRAM
     // partitioning is enforced by call discipline, not by separate commits.
     read_assembly_.initialize(std::vector<ReadAssembly>(cfg.num_mshrs));
     register_state(&read_request_, &write_request_,
@@ -71,12 +70,11 @@ void DRAMSim3Memory::rebuild_memory_system() {
 }
 
 bool DRAMSim3Memory::submit_read(uint32_t line_addr, uint32_t mshr_id) {
-    // Phase 5 (sparkling-dazzling-starfish.md): runs on the fabric clock.
-    // Stages chunk pushes on the TimingModel-owned cross-stage
-    // request_fifo_ (multi-push via the Phase 5 stage_push extension);
-    // the DRAM-clock half sees the new chunks one fabric cycle later via
-    // request_fifo_->current()[pops_staged()], the documented CDC
-    // traversal latency.
+    // Runs on the fabric clock. Stages chunk pushes on the TimingModel-owned
+    // cross-stage request_fifo_ (multi-push via stage_push); the DRAM-clock
+    // half sees the new chunks one fabric cycle later via
+    // request_fifo_->current()[pops_staged()], the documented CDC traversal
+    // latency.
     auto& assembly = read_assembly_.next_mut();
     if (mshr_id >= assembly.size()) {
         throw std::out_of_range("DRAMSim3Memory: mshr_id out of range");
@@ -120,13 +118,13 @@ bool DRAMSim3Memory::submit_read(uint32_t line_addr, uint32_t mshr_id) {
 }
 
 bool DRAMSim3Memory::submit_write(uint32_t line_addr) {
-    // Phase 5 (sparkling-dazzling-starfish.md): fabric-clock half. The
-    // write-region bound is checked against the committed write-chunk
-    // count plus any same-cycle pushes that have not yet committed — those
-    // are tracked through the staged write_chunks_in_fifo_ counter
-    // (next_mut(), still pre-commit). Writes are confined to
-    // write_region_capacity_ * chunks_per_line slots; beyond that, return
-    // false so the cache holds the entry in its write_buffer and retries.
+    // Fabric-clock half. The write-region bound is checked against the
+    // committed write-chunk count plus any same-cycle pushes that have not
+    // yet committed — those are tracked through the staged
+    // write_chunks_in_fifo_ counter (next_mut(), still pre-commit). Writes
+    // are confined to write_region_capacity_ * chunks_per_line slots; beyond
+    // that, return false so the cache holds the entry in its write_buffer
+    // and retries.
     const uint32_t staged_write_chunks = write_chunks_in_fifo_.next();
     if (staged_write_chunks + chunks_per_line_ > write_region_capacity_) {
         return false;
@@ -152,13 +150,10 @@ bool DRAMSim3Memory::submit_write(uint32_t line_addr) {
     // state — the previous tick's final dram_ticks_ — exactly what the
     // pre-wrap plain-field read returned. Use .current() to encode that.
     //
-    // Phase 6 (valiant-munching-pinwheel.md): stage_push onto the
-    // RegFifo<PendingWriteAck>; commit lands the entry into current_, so
-    // the next tick's evaluate_dram release-tick drain observes it. The
-    // one-fabric-cycle staging latency this introduces is the literal
-    // CDC traversal latency that the prior Reg<deque> same-tick
-    // next_mut().push_back hid; documented as a revealed-fidelity-win
-    // per the plan's regression contract.
+    // stage_push onto the RegFifo<PendingWriteAck>; commit lands the entry
+    // into current_, so the next tick's evaluate_dram release-tick drain
+    // observes it. The one-fabric-cycle staging latency this introduces is
+    // the literal CDC traversal latency.
     pending_write_acks_.stage_push(
         {line_addr, dram_ticks_.current() + write_commit_latency_tck_});
     return true;
@@ -178,15 +173,13 @@ void DRAMSim3Memory::set_next_write_request(uint32_t line_addr) {
 }
 
 void DRAMSim3Memory::evaluate_fabric() {
-    // Phase 5 (sparkling-dazzling-starfish.md): fabric-clock half. Drain
-    // current_*_request_ into staged request_fifo_ pushes. No mid-cycle Q
-    // write — PulseReg<PendingMemoryRequest> defaults to T{} at the next
-    // commit via its post-flip reset (see reg.h).
+    // Fabric-clock half. Drain current_*_request_ into staged request_fifo_
+    // pushes. No mid-cycle Q write — PulseReg<PendingMemoryRequest> defaults
+    // to T{} at the next commit via its post-flip reset (see reg.h).
     //
-    // Phase 5 (valiant-munching-pinwheel.md): request_stall_ Wire follows
-    // the top-of-evaluate convention — reset() here so a prior tick's
-    // drive(true) cannot leak into this tick if the post-submit write-chunk
-    // count is now under the bound.
+    // request_stall_ Wire follows the top-of-evaluate convention — reset()
+    // here so a prior tick's drive(true) cannot leak into this tick if the
+    // post-submit write-chunk count is now under the bound.
     request_stall_.reset();
 
     if (read_request_.current().valid) {
@@ -198,35 +191,30 @@ void DRAMSim3Memory::evaluate_fabric() {
     }
     ++fabric_cycle_;
 
-    // Phase 5 (valiant-munching-pinwheel.md): drive the stall AFTER any
-    // same-cycle submit_write has staged its chunks, so the cache's
-    // drain_write_buffer (which runs later in the sweep, before
-    // mem_if.evaluate_dram) reads the post-fabric-half write-region
-    // occupancy. Same predicate the prior cross-module Reg::next() read
-    // computed; the difference is discipline.
+    // Drive the stall AFTER any same-cycle submit_write has staged its
+    // chunks, so the cache's drain_write_buffer (which runs later in the
+    // sweep, before mem_if.evaluate_dram) reads the post-fabric-half
+    // write-region occupancy.
     if (write_chunks_in_fifo_.next() + chunks_per_line_ > write_region_capacity_) {
         request_stall_.drive(true);
     }
 }
 
 void DRAMSim3Memory::evaluate_dram() {
-    // Phase 5 (sparkling-dazzling-starfish.md): DRAM-clock half. Walks
-    // the phase_/ClockTick loop using committed-state reads of
-    // request_fifo_ (last fabric cycle's pushes). Stages multi-pops on
-    // request_fifo_, multi-pushes on mem_responses_ / mem_write_acks_.
+    // DRAM-clock half. Walks the phase_/ClockTick loop using committed-state
+    // reads of request_fifo_ (last fabric cycle's pushes). Stages multi-pops
+    // on request_fifo_, multi-pushes on mem_responses_ / mem_write_acks_.
     // on_read_complete (invoked by mem_->ClockTick) writes into
     // read_assembly_.next_mut() and stages a push on mem_responses_.
     // phase_ and dram_ticks_ are Reg<T> intra-stage staged self-reads in this
     // loop: this evaluate is the sole producer of both, so reading .next()
-    // after the in-place mutation of next_mut() is the legal staged self-read
-    // that mirrors the prior plain-field semantics. Wrapped per
-    // valiant-munching-pinwheel.md Phase 2.
+    // after the in-place mutation of next_mut() is the legal staged self-read.
     phase_.next_mut() += ticks_per_fabric_;
     while (phase_.next() >= 1.0) {
         // Peek at the next chunk to issue: committed FIFO head minus the
         // pops staged so far this fabric cycle. The multi-pop counter on
-        // RegFifo (Phase 5a) is what makes this composable across N DRAM
-        // ticks per fabric cycle.
+        // RegFifo is what makes this composable across N DRAM ticks per
+        // fabric cycle.
         if (request_fifo_) {
             const std::size_t already_staged = request_fifo_->pops_staged();
             const auto& committed = request_fifo_->current();
@@ -254,15 +242,13 @@ void DRAMSim3Memory::evaluate_dram() {
 
     // Release synthetic write acks whose commit latency has elapsed.
     // pending_write_acks_ is sorted by release tick; a front-drain is correct.
-    // Phase 5: writes to mem_write_acks_ go through stage_push (multi-push
-    // safe).
-    // Phase 6 (valiant-munching-pinwheel.md): pending_write_acks_ is now a
-    // RegFifo<PendingWriteAck>. We peek the next-to-pop entry via
-    // current()[pops_staged()] (same multi-pop pattern as the DRAMSim3
-    // request_fifo_ consumer above) and stage_pop() each iteration. The
-    // committed deque holds only entries pushed by previous ticks; pushes
-    // staged this tick by submit_write are not yet visible — that is the
-    // intended one-fabric-cycle CDC latency.
+    // Writes to mem_write_acks_ go through stage_push (multi-push safe).
+    // pending_write_acks_ is a RegFifo<PendingWriteAck>; peek the
+    // next-to-pop entry via current()[pops_staged()] (same multi-pop pattern
+    // as the DRAMSim3 request_fifo_ consumer above) and stage_pop() each
+    // iteration. The committed deque holds only entries pushed by previous
+    // ticks; pushes staged this tick by submit_write are not yet visible —
+    // that is the intended one-fabric-cycle CDC latency.
     std::size_t acks_pushed_this_cycle = 0;
     // dram_ticks_.next() is the just-incremented staged value (intra-stage
     // staged self-read — this evaluate is the sole producer).
@@ -290,12 +276,11 @@ void DRAMSim3Memory::evaluate_dram() {
 }
 
 void DRAMSim3Memory::commit() {
-    // Phase 5 (sparkling-dazzling-starfish.md): commit_all() flips every
-    // enrolled Reg in lockstep — both halves' registered state, the
-    // PulseReg request slots, and the internal scheduling Reg<containers>.
-    // The cross-stage RegFifos (request_fifo_, mem_responses_,
-    // mem_write_acks_) are owned by TimingModel and committed in
-    // TimingModel::commit_cross_stage_fifos(); never here.
+    // commit_all() flips every enrolled Reg in lockstep — both halves'
+    // registered state, the PulseReg request slots, and the internal
+    // scheduling Reg<containers>. The cross-stage RegFifos (request_fifo_,
+    // mem_responses_, mem_write_acks_) are owned by TimingModel and
+    // committed in TimingModel::commit_cross_stage_fifos(); never here.
     commit_all();
 }
 
@@ -303,10 +288,9 @@ bool DRAMSim3Memory::is_idle() const {
     if (request_fifo_ && !request_fifo_->current_empty()) return false;
     if (mem_responses_ && !mem_responses_->current_empty()) return false;
     if (mem_write_acks_ && !mem_write_acks_->current_empty()) return false;
-    // Phase 6 (valiant-munching-pinwheel.md): pending_write_acks_ is a
-    // RegFifo; the committed slot is the live state, matching the rest
-    // of the FIFO discipline (staged pushes from this tick don't count
-    // until commit).
+    // pending_write_acks_ is a RegFifo; the committed slot is the live
+    // state, matching the rest of the FIFO discipline (staged pushes from
+    // this tick don't count until commit).
     if (!pending_write_acks_.current_empty()) return false;
     if (read_request_.current().valid || read_request_.next().valid) return false;
     if (write_request_.current().valid || write_request_.next().valid) return false;
@@ -318,8 +302,7 @@ bool DRAMSim3Memory::is_idle() const {
 
 size_t DRAMSim3Memory::in_flight_count() const {
     // A write is in flight from submit_write until its synthetic ack releases.
-    // Phase 6: pending_write_acks_ is a RegFifo; current_size() is the
-    // committed count.
+    // pending_write_acks_ is a RegFifo; current_size() is the committed count.
     size_t n = pending_write_acks_.current_size();
     for (const auto& a : read_assembly_.current()) {
         if (a.active) ++n;
@@ -328,32 +311,31 @@ size_t DRAMSim3Memory::in_flight_count() const {
 }
 
 void DRAMSim3Memory::reset() {
-    // Phase 5 (sparkling-dazzling-starfish.md): reset_all() clears every
-    // enrolled Reg's current_ AND next_. The cross-stage RegFifos
-    // (request_fifo_, mem_responses_, mem_write_acks_) are owned by
-    // TimingModel; resetting them is TimingModel's responsibility (or the
-    // test fixture's, for fixtures that own local RegFifos).
+    // reset_all() clears every enrolled Reg's current_ AND next_. The
+    // cross-stage RegFifos (request_fifo_, mem_responses_, mem_write_acks_)
+    // are owned by TimingModel; resetting them is TimingModel's
+    // responsibility (or the test fixture's, for fixtures that own local
+    // RegFifos).
     reset_all();
     // read_assembly_ defaults to an empty vector after reset_all(); re-size it.
     read_assembly_.initialize(std::vector<ReadAssembly>(cfg_.num_mshrs));
     // phase_ and dram_ticks_ are enrolled in register_state and cleared by
-    // reset_all() above (valiant-munching-pinwheel.md Phase 2).
+    // reset_all() above.
     fabric_cycle_ = 0;
     max_response_queue_ = 0;
     max_write_ack_queue_ = 0;
-    // Phase 5 (valiant-munching-pinwheel.md): de-assert the stall wire. The
-    // fabric-half producer will re-establish it on the next evaluate; this
-    // resets the post-evaluate residual so a reset()-then-read sequence
-    // (before the next evaluate) observes the de-asserted default.
+    // De-assert the stall wire. The fabric-half producer will re-establish
+    // it on the next evaluate; this resets the post-evaluate residual so a
+    // reset()-then-read sequence (before the next evaluate) observes the
+    // de-asserted default.
     request_stall_.reset();
     rebuild_memory_system();
 }
 
 void DRAMSim3Memory::on_read_complete(uint64_t addr) {
-    // Phase 5 (sparkling-dazzling-starfish.md): invoked from within
-    // mem_->ClockTick() during evaluate_dram(). All state writes target
-    // next_mut() on the DRAM-clock half's Reg containers; the response
-    // push stages onto the TimingModel-owned mem_responses_ RegFifo.
+    // Invoked from within mem_->ClockTick() during evaluate_dram(). All state
+    // writes target next_mut() on the DRAM-clock half's Reg containers; the
+    // response push stages onto the TimingModel-owned mem_responses_ RegFifo.
     auto& chunk_to_mshr = read_chunk_to_mshr_.next_mut();
     auto it = chunk_to_mshr.find(addr);
     if (it == chunk_to_mshr.end()) return;

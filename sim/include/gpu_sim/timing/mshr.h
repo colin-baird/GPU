@@ -46,13 +46,13 @@ struct MSHREntry {
 // `find_chain_tail`. The L1 cache drives `seed_next()` / `commit()` from
 // its own evaluate-top / commit hooks.
 //
-// Phase 5b (reg.h migration): MSHRFile is an internal helper buffer (lint's
-// INTERNAL_HELPER_CLASSES) that derives RegisteredStage for the mixin's
-// seed_all() / commit_all() / reset_all() loops only — it is NOT a pipeline
-// stage and is not enrolled in TimingModel::tick()'s seed phase. The entire
-// `std::vector<MSHREntry>` is wrapped as one Reg (whole-vector wrapping,
-// identical to the cache's Reg<std::vector<CacheTag>>), so seed/commit
-// compile to the same vector assignment the hand-rolled double-buffer did.
+// MSHRFile is an internal helper buffer (lint's INTERNAL_HELPER_CLASSES)
+// that derives RegisteredStage for the mixin's seed_all() / commit_all() /
+// reset_all() loops only — it is NOT a pipeline stage and is not enrolled
+// in TimingModel::tick()'s seed phase. The entire `std::vector<MSHREntry>`
+// is wrapped as one Reg (whole-vector wrapping, identical to the cache's
+// Reg<std::vector<CacheTag>>), so seed/commit compile to the same vector
+// assignment a hand-rolled double-buffer would.
 class MSHRFile : public RegisteredStage {
 public:
     explicit MSHRFile(uint32_t num_entries);
@@ -79,7 +79,7 @@ public:
     int find_chain_tail(uint32_t line_addr) const;
     uint32_t num_entries() const { return num_entries_; }
 
-    // Double-buffer lifecycle, driven by L1Cache. Phase 5b: delegates to
+    // Double-buffer lifecycle, driven by L1Cache. Delegates to
     // RegisteredStage's seed_all() / commit_all() / reset_all().
     void seed_next();   // entries_.next = entries_.current (top of tick)
     void commit();      // entries_.current = entries_.next (cycle boundary)
@@ -87,10 +87,8 @@ public:
 
 private:
     uint32_t num_entries_;  // config
-    // REGISTERED MSHR file. The whole vector is one register: a Reg's seed()
-    // / commit() compile to the same std::vector assignment as the
-    // pre-Phase-5b hand-rolled `next_entries_ = current_entries_` /
-    // `current_entries_ = next_entries_`.
+    // REGISTERED MSHR file. The whole vector is one register: a Reg's
+    // seed() / commit() compile to a std::vector assignment.
     Reg<std::vector<MSHREntry>> entries_;
 };
 

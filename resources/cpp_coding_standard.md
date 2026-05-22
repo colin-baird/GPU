@@ -554,10 +554,9 @@ discipline structural:
   encoding of a REGISTERED field.
 - **`RegFifo<T>`** — a registered FIFO: `stage_push()` / `stage_pop()`
   during evaluate; `commit()` applies pop-then-push; `seed()` is a no-op.
-  Phase 5a / Phase 5 of `project-plans/sparkling-dazzling-starfish.md`
-  added multi-pop (uint32_t `pops_` counter) and multi-push
-  (`staged_pushes_` deque) extensions for cross-clock-domain consumers
-  that need >1 push or >1 pop per cycle.
+  Multi-pop (uint32_t `pops_` counter) and multi-push (`staged_pushes_`
+  deque) extensions cover cross-clock-domain consumers that need >1
+  push or >1 pop per cycle.
 - **`PulseReg<T>`** — a memoryless command slot. Same shape as `Reg<T>`
   except `seed()` and `commit()` reset `next_` to `T{}`: the producer
   must drive every cycle it wants a value to latch; silence latches `T{}`.
@@ -591,13 +590,12 @@ state must be a `Reg<T>`. The accessor naming rules above still apply:
 a stage's public `current_*()` / `next_*()` accessors forward to the
 underlying primitive.
 
-**`Reg::current_mut()` does not exist.** It was deleted in
-`project-plans/goofy-humming-dream.md` Phase 8; the lint rejects any
-attempt to call it. A register's Q does not change between clock
-edges, so a mid-cycle write to the committed slot has no synthesis
-analog. The five patterns that previously needed `current_mut()` are
-encoded by the primitives directly — see
-`resources/timing_discipline.md` § State primitives for the mapping.
+**`Reg::current_mut()` does not exist.** The lint rejects any attempt
+to call it. A register's Q does not change between clock edges, so a
+mid-cycle write to the committed slot has no synthesis analog. The
+five patterns that would need `current_mut()` are encoded by the
+primitives directly — see `resources/timing_discipline.md` § State
+primitives for the mapping.
 
 **Cross-stage RegFifos** (FIFOs touched by more than one stage) are
 declared as direct members of `TimingModel` (not a member of any
@@ -643,12 +641,11 @@ body never runs on a stalled cycle and its increments stay safely in
   flush at its own commit.
 
 `tools/lint_timing_naming.py` enforces the prefix / postfix / polarity
-/ field-shape rules mechanically (report-only initially; CI-enforced
-once Phase 6 of the naming-and-access-discipline plan lands).
+/ field-shape rules mechanically, wired through the `timing_naming_lint`
+CTest target so any finding fails the build.
 
-See [`/resources/timing_discipline.md`](/resources/timing_discipline.md) for
-the full per-boundary inventory, the rationale for each rule, and the
-phasing of the cross-stage signaling refactor.
+See [`/resources/timing_discipline.md`](/resources/timing_discipline.md)
+for the full per-boundary inventory and the rationale for each rule.
 
 ---
 

@@ -43,9 +43,9 @@ DispatchInput make_load_dispatch(uint32_t warp_id, uint8_t dest_reg,
 }
 
 // Bring the ldst unit to the state where its FIFO has a pending entry.
-// Phase 3 (close-the-Reg-family-migration): commit the cross-stage addr-gen
-// FIFO each cycle so the staged push actually lands in the committed deque
-// (LdStUnit::commit no longer mutates the FIFO directly).
+// Commit the cross-stage addr-gen FIFO each cycle so the staged push actually
+// lands in the committed deque (LdStUnit::commit does not mutate the FIFO
+// directly).
 void settle_ldst(LdStUnit& ldst, RegFifo<AddrGenFIFOEntry>& addr_gen_fifo) {
     for (int i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
         ldst.evaluate();
@@ -58,18 +58,17 @@ struct CoalFixture {
     Stats stats;
     FixedLatencyMemory mem_if{MEM_LATENCY, stats};
     LoadGatherBufferFile gather_file{NUM_WARPS, stats};
-    // Phase 4 (close-the-Reg-family-migration): cross-stage memory response /
-    // write-ack RegFifos (TimingModel-owned in production); locally owned and
-    // committed in lockstep with mem_if. Same pattern as addr_gen_fifo.
+    // The cross-stage memory response / write-ack RegFifos are TimingModel-
+    // owned in production; locally owned here and committed in lockstep with
+    // mem_if (same pattern as addr_gen_fifo).
     RegFifo<MemoryResponse> mem_responses{};
     RegFifo<MemoryResponse> mem_write_acks{};
     L1Cache cache{CACHE_SIZE, LINE_SIZE, NUM_MSHRS, WB_DEPTH, MAX_OUTSTANDING_WRITES,
                   mem_if, gather_file, stats};
     LdStUnit ldst{8, 4, stats};
     CoalescingUnit coal{ldst, cache, gather_file, LINE_SIZE, stats};
-    // Phase 3 (close-the-Reg-family-migration): the cross-stage addr-gen
-    // FIFO normally lives on TimingModel; this fixture owns one and wires
-    // it to both stages.
+    // The cross-stage addr-gen FIFO normally lives on TimingModel; this
+    // fixture owns one and wires it to both stages.
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo{};
 
     CoalFixture() {
@@ -78,22 +77,22 @@ struct CoalFixture {
         mem_if.set_response_queues(&mem_responses, &mem_write_acks);
     }
 
-    // Phase M3: drive one cycle of the memory pipeline. Order mirrors
+    // Drive one cycle of the memory pipeline. Order mirrors
     // TimingModel::tick() — gather_file.evaluate (apply REGISTERED claim)
     // → cache.evaluate (FILL + secondary + REGISTERED cmd processing) →
     // coalescing.evaluate (stage cmd) → mem_if.evaluate → drain_write_buffer
     // → commits → cross-stage FIFO commit.
     //
-    // Phase 10B.0.5: this fixture drives only the *downstream* memory
-    // pipeline; settle_ldst() has already pushed the accepted op into ldst's
-    // addr-gen FIFO and tick() never calls ldst.evaluate(). ldst.commit() is
-    // therefore not invoked here.
+    // This fixture drives only the *downstream* memory pipeline; settle_ldst()
+    // has already pushed the accepted op into ldst's addr-gen FIFO and tick()
+    // never calls ldst.evaluate(). ldst.commit() is therefore not invoked
+    // here.
     //
-    // Phase 3 (close-the-Reg-family-migration): the addr-gen FIFO commit
-    // pass runs at the end of each tick, applying the staged pop from
-    // coal.evaluate. Mirrors TimingModel::commit_cross_stage_fifos(). Phase 4
-    // extends that pass with the cross-stage memory response/write-ack
-    // FIFOs; the fixture mirrors the production pass here.
+    // The addr-gen FIFO commit pass runs at the end of each tick, applying
+    // the staged pop from coal.evaluate. Mirrors
+    // TimingModel::commit_cross_stage_fifos(). The cross-stage memory
+    // response/write-ack FIFOs are committed in the same pass; the fixture
+    // mirrors the production pass here.
     void tick() {
         gather_file.evaluate();
         cache.evaluate();
@@ -173,8 +172,8 @@ TEST_CASE("Coalescing: scattered addresses serialize to 32 cache requests",
 
     // Drive ticks until coalescing finishes serializing all 32 lanes and
     // all 32 cache cmds have been processed (load_misses == WARP_SIZE).
-    // Phase M3: each cmd takes one cycle to traverse coalescing → cache
-    // (REGISTERED), so 32 cmds take ~33 ticks plus settling.
+    // Each cmd takes one cycle to traverse coalescing → cache (REGISTERED),
+    // so 32 cmds take ~33 ticks plus settling.
     for (uint32_t step = 0;
          step < 256 && (f.stats.load_misses < WARP_SIZE || !f.coal.is_idle());
          ++step) {

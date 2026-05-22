@@ -1,10 +1,10 @@
 # Refactor Workflow
 
 Workflow for **behavior-preserving multi-phase refactors** — changes that
-restructure code without changing observable behavior. The canonical example is
-the Phase 1–8 cross-stage signaling refactor described in
-[`/resources/timing_discipline.md`](timing_discipline.md), followed by the
-consolidation pass that landed once Phase 8 shipped.
+restructure code without changing observable behavior. The cross-stage
+signaling discipline documented in
+[`/resources/timing_discipline.md`](timing_discipline.md) is the kind of
+state this workflow is shaped to preserve.
 
 This is distinct from the
 [`multi-agent-workflow`](/.claude/skills/multi-agent-workflow/SKILL.md) skill,
@@ -114,12 +114,12 @@ is the most commonly affected. The phasing doc and `timing_discipline.md`
 - **No `UNTESTED.md` entry** for the refactor itself (no new behavior to
   test). The existing tests cover what the refactor preserves.
 
-## Worked example
+## Worked example shape
 
-The Phase 1–8 cross-stage signaling refactor (commits `f4f1cb5..bbb1de3`)
-followed by the Consolidation pass (`54e6542`). The phased work shipped
-phase-by-phase. A single consolidation review at the end surfaced ~20 hygiene
-issues (predicate triplication, dead `current_*` mirrors, `flush()` ↔
-`reset()` drift, override-field sprawl, stale "for tests/tooling" methods)
-that no individual phase would have flagged on its own. Net: 35 files,
-+386 / −571, zero cycle-count change across all six benchmarks.
+A typical run: a multi-phase signaling or interface refactor shipped
+phase-by-phase, with a single consolidation review at the end that surfaces
+~20 hygiene issues (predicate triplication, dead `current_*` mirrors,
+`flush()` ↔ `reset()` drift, override-field sprawl, stale "for tests/tooling"
+methods) that no individual phase would have flagged on its own. The
+end-state diff is typically net-negative lines with zero cycle-count change
+across the workload benchmarks.

@@ -20,7 +20,7 @@ public:
         return busy_.current() || result_buffer_.current().valid;
     }
 
-    // Phase 10B.1/10B.3 back-pointers. nullptr-tolerant for unit tests.
+    // Nullptr-tolerant back-pointers for unit tests.
     void set_operand_collector(class OperandCollector* opcoll) {
         opcoll_ = opcoll;
     }
@@ -29,10 +29,10 @@ public:
     }
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
-    // Phase 10B.0.5: re-establish the carry-forward iterative state at the top
-    // of the tick. busy_, cycles_remaining_, pending_result_ are genuine
-    // multi-cycle carry-forward. seed_all() also seeds result_buffer_; that is
-    // byte-identical because evaluate() unconditionally restages it
+    // Re-establish the carry-forward iterative state at the top of the
+    // tick. busy_, cycles_remaining_, pending_result_ are genuine
+    // multi-cycle carry-forward. seed_all() also seeds result_buffer_; that
+    // is byte-identical because evaluate() unconditionally restages it
     // (WritebackEntry{}) at its top before any conditional write.
     void seed_next() override { seed_all(); }
     void evaluate() override;
@@ -53,33 +53,31 @@ public:
         return busy_.current() ? &pending_result_.current() : nullptr;
     }
     const WritebackEntry* result_entry() const {
-        // Phase 10B.3: the result buffer is a plain double-buffered pipeline
-        // register. The trace path runs after commit(), so it reads the
-        // committed slot.
+        // The result buffer is a plain double-buffered pipeline register.
+        // The trace path runs after commit(), so it reads the committed slot.
         return result_buffer_.current().valid ? &result_buffer_.current() : nullptr;
     }
 
 private:
-    // Phase 10B.0: the latency lives in execution_unit.h as kDivideLatency
-    // (single source of truth, also consumed by the scheduler issue gate).
+    // The latency lives in execution_unit.h as kDivideLatency (single source
+    // of truth, also consumed by the scheduler issue gate).
     static constexpr uint32_t DIVIDE_LATENCY = kDivideLatency;
 
     Stats& stats_;
-    // Phase 3 (reg.h migration): every cross-cycle field is a Reg<T>.
+    // Every cross-cycle field is a Reg<T>.
     Reg<bool> busy_;
     Reg<uint32_t> cycles_remaining_;
     Reg<WritebackEntry> pending_result_;
     Reg<WritebackEntry> result_buffer_;
 
-    // Phase 10B.0.5: per-cycle scratch flags for Stats relocation. evaluate()
-    // assigns busy_this_cycle_ fresh; accept() sets accepted_this_cycle_. Both
+    // Per-cycle scratch flags for Stats relocation. evaluate() assigns
+    // busy_this_cycle_ fresh; accept() sets accepted_this_cycle_. Both
     // consumed at commit() so a re-evaluated stalled cycle does not
     // double-count div_stats.
-    // Phase 7 of current_mut() elimination: per-cycle scratch flags as Wire<bool>.
     Wire<bool> busy_this_cycle_;
     Wire<bool> accepted_this_cycle_;
 
-    // Phase 10B.1/10B.3 back-pointers. nullptr-tolerant for unit tests.
+    // Nullptr-tolerant back-pointers for unit tests.
     OperandCollector* opcoll_ = nullptr;     // back-pointer
     WritebackArbiter* wb_arbiter_ = nullptr; // back-pointer
     const uint64_t* sim_cycle_ = nullptr;    // back-pointer

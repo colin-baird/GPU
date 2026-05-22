@@ -78,7 +78,7 @@ struct CachePinStallTraceEvent {
     bool is_store = false;
 };
 
-// Phase M3: REGISTERED forward command path between coalescing and cache.
+// REGISTERED forward command path between coalescing and cache.
 struct LoadCommand {
     bool valid = false;
     uint32_t addr = 0;
@@ -116,11 +116,11 @@ public:
     bool process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue_cycle,
                        uint32_t pc, uint32_t raw_instruction);
 
-    // Phase M3 (valid/ready): REGISTERED command setters. Coalescing writes
-    // the staged slot; commit() flips it into the committed slot; evaluate()
-    // processes the cmd this cycle and unconditionally clears it (cache is
-    // memoryless — no retry state). Whether processing succeeded is exposed
-    // via next_cmd_ready(); on failure (port lost to FILL/secondary, MSHR
+    // REGISTERED command setters. Coalescing writes the staged slot;
+    // commit() flips it into the committed slot; evaluate() processes the
+    // cmd this cycle and unconditionally clears it (cache is memoryless —
+    // no retry state). Whether processing succeeded is exposed via
+    // next_cmd_ready(); on failure (port lost to FILL/secondary, MSHR
     // full, pin/wb conflict) the cmd is dropped and coalescing must
     // re-stage from its own retry state (current_entry_/serial_index_).
     void set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
@@ -129,12 +129,12 @@ public:
     void set_next_store_cmd(uint32_t line_addr, uint32_t warp_id, uint64_t issue_cycle,
                             uint32_t pc, uint32_t raw_instruction);
 
-    // Phase M3 (valid/ready): the consumer-side ready signal. True iff
-    // this cycle's cache.evaluate processed (and accepted) a cmd from the
-    // committed slot. Tick order has cache.evaluate before coalescing.evaluate
-    // so the producer reads ready combinationally after cache has set it.
-    // The throughput guarantee "1 cmd/cycle when ready" is enforced by an
-    // assert in evaluate. Phase 7: backed by Wire<bool> — one-line forwarder.
+    // Consumer-side ready signal. True iff this cycle's cache.evaluate
+    // processed (and accepted) a cmd from the committed slot. Tick order
+    // has cache.evaluate before coalescing.evaluate so the producer reads
+    // ready combinationally after cache has set it. The throughput
+    // guarantee "1 cmd/cycle when ready" is enforced by an assert in
+    // evaluate. Backed by Wire<bool> — one-line forwarder.
     bool next_cmd_ready() const { return next_cmd_ready_.value(); }
 
     // Generic resource-exhaustion accessor for trace classification only.
@@ -156,17 +156,17 @@ public:
     void commit();
     void reset();
 
-    // Phase 9 cache external boundary: each accessor declares its
-    // discipline class. See resources/timing_discipline.md.
+    // Cache external boundary: each accessor declares its discipline class.
+    // See resources/timing_discipline.md.
     //
     // COMBINATIONAL same-tick (single-slot, direct mutation, reset at top
     // of evaluate). Coalescing reads next_stalled() / next_stall_reason()
     // during its own evaluate, after cache.evaluate has already produced
     // this cycle's stall outcome. Models a same-cycle backpressure handshake
     // where the cache's stall signal is combinationally driven from
-    // registered tag / write-buffer / pending_fill state.
-    // Phase 7: backed by Wire<bool> / Wire<CacheStallReason> — one-line
-    // forwarders to wire_.value().
+    // registered tag / write-buffer / pending_fill state. Backed by
+    // Wire<bool> / Wire<CacheStallReason> — one-line forwarders to
+    // wire_.value().
     bool next_stalled() const { return stalled_.value(); }
     CacheStallReason next_stall_reason() const { return stall_reason_.value(); }
     //
@@ -221,13 +221,13 @@ private:
     // T+1. This retires the implicit write-first tag-array assumption.
     Reg<std::vector<CacheTag>> tags_;
     MSHRFile mshrs_;
-    // REGISTERED, single-enqueue-port write-buffer FIFO (Phase 5a:
-    // RegFifo<uint32_t>). Mutated only by commit(): evaluate-phase reads see
-    // the committed deque. RegFifo's claim_port()/port_claimed() encodes the
-    // per-cycle first-writer-wins enqueue arbitration (modeled on
-    // LoadGatherBufferFile's port-claim flag). stage_push() / stage_pop()
-    // queue the <=1 staged enqueue and the staged drain; commit() applies
-    // pop-then-push and clears the staging slots.
+    // REGISTERED, single-enqueue-port write-buffer FIFO
+    // (RegFifo<uint32_t>). Mutated only by commit(): evaluate-phase reads
+    // see the committed deque. RegFifo's claim_port()/port_claimed()
+    // encodes the per-cycle first-writer-wins enqueue arbitration (modeled
+    // on LoadGatherBufferFile's port-claim flag). stage_push() /
+    // stage_pop() queue the <=1 staged enqueue and the staged drain;
+    // commit() applies pop-then-push and clears the staging slots.
     RegFifo<uint32_t> write_buffer_;
     uint32_t write_buffer_depth_;     // config
     uint32_t max_outstanding_writes_; // config
@@ -239,9 +239,8 @@ private:
     // observed mid-tick by CoalescingUnit::evaluate. No next/current pair —
     // coalescing reads this cycle's value to make a same-cycle bail
     // decision (single-cycle backpressure path; tags_/write_buffer_/
-    // pending_fill_ all source from registered state). Phase 7 (reg.h
-    // migration): wrapped as Wire<bool> / Wire<CacheStallReason>. drive()
-    // asserts; reset() de-asserts (default false / NONE). Not enrolled via
+    // pending_fill_ all source from registered state). drive() asserts;
+    // reset() de-asserts (default false / NONE). Not enrolled via
     // register_state (Wire is not a RegBase).
     Wire<bool> stalled_;
     Wire<CacheStallReason> stall_reason_;
@@ -253,11 +252,10 @@ private:
     // at commit(): its lifetime is exactly one tick, so it must not leak
     // past the tick boundary. The commit() reset is redundant in production
     // (evaluate()'s top-of-tick reset governs) but makes the field's
-    // same-tick lifetime explicit for the direct-API test path. Phase 7
-    // (reg.h migration): wrapped as Wire<int32_t> with a non-default value of
-    // -1 (reset() restores the -1 default). Intra-class signal — no public
-    // accessor; readers (process_load/process_store) read wire_.value()
-    // directly.
+    // same-tick lifetime explicit for the direct-API test path.
+    // Wire<int32_t> with a non-default value of -1 (reset() restores the
+    // -1 default). Intra-class signal — no public accessor; readers
+    // (process_load/process_store) read wire_.value() directly.
     Wire<int32_t> fill_installed_set_{-1};
     // REGISTERED deferred-fill carrier.
     Reg<PendingCacheFill> pending_fill_;
@@ -275,38 +273,33 @@ private:
     Reg<CacheFillTraceEvent> last_fill_event_;
     Reg<CacheSecondaryDrainTraceEvent> last_drain_event_;
     Reg<CachePinStallTraceEvent> last_pin_stall_event_;
-    // Phase 7: the prior `gather_extract_port_used_` scratch flag has been
-    // removed. The shared gather-extract port (spec §5.3 — one line-to-
-    // gather-buffer extraction per cycle) is now arbitrated by
-    // `LoadGatherBufferFile` via a single REGISTERED `next_port_claimed_` /
-    // `current_port_claimed_` pair; the cache observes claim outcomes
-    // through `try_write()`'s bool return. The FILL > secondary > HIT
-    // priority is encoded in tick order: cache_->evaluate() runs at the top
-    // of the non-panic tick (FILL first via handle_responses, secondary
-    // second via drain_secondary_chain_head); coalescing_->evaluate() runs
-    // later in the tick (HIT third).
+    // The shared gather-extract port (spec §5.3 — one line-to-gather-buffer
+    // extraction per cycle) is arbitrated by `LoadGatherBufferFile` via a
+    // single REGISTERED `next_port_claimed_` / `current_port_claimed_`
+    // pair; the cache observes claim outcomes through `try_write()`'s bool
+    // return. The FILL > secondary > HIT priority is encoded in tick order:
+    // cache_->evaluate() runs at the top of the non-panic tick (FILL first
+    // via handle_responses, secondary second via
+    // drain_secondary_chain_head); coalescing_->evaluate() runs later in
+    // the tick (HIT third).
 
-    // Phase M3: REGISTERED forward command slots. Coalescing writes the
-    // staged slot via set_next_load_cmd / set_next_store_cmd; commit() flips
-    // next → current; evaluate() consumes the committed slot after
+    // REGISTERED forward command slots. Coalescing writes the staged slot
+    // via set_next_load_cmd / set_next_store_cmd; commit() flips next →
+    // current; evaluate() consumes the committed slot after
     // handle_responses + drain_secondary_chain_head (HIT slot in the
     // FILL > secondary > HIT priority ladder).
     //
-    // Phase 4 of current_mut() elimination (Pattern 3): wrapped as
-    // PulseReg<T>. PulseReg::commit() resets next_ to T{} after the flip,
-    // so a cycle on which coalescing does not stage a fresh command latches
-    // T{} into current_ at the next commit — the memoryless-consumer
-    // contract encoded in the type. Previous shape was Reg<T> with the
-    // consumer's mid-cycle current_mut().valid=false clear plus a tail-of-
-    // commit set_next(T{}) reset; both are replaced by PulseReg's commit-
-    // time reset.
+    // Wrapped as PulseReg<T>. PulseReg::commit() resets next_ to T{} after
+    // the flip, so a cycle on which coalescing does not stage a fresh
+    // command latches T{} into current_ at the next commit — the
+    // memoryless-consumer contract encoded in the type.
     PulseReg<LoadCommand> load_cmd_;
     PulseReg<StoreCommand> store_cmd_;
-    // Phase M3 (valid/ready): consumer-side ready signal. Reset to false
-    // at top of evaluate; set true by evaluate when a cmd from the committed
-    // slot was processed and accepted. Read combinationally by coalescing
-    // later in the same tick. COMBINATIONAL same-tick scratch. Phase 7:
-    // wrapped as Wire<bool>; default false; drive(true) on accepted cmd.
+    // Consumer-side ready signal. Reset to false at top of evaluate; set
+    // true by evaluate when a cmd from the committed slot was processed
+    // and accepted. Read combinationally by coalescing later in the same
+    // tick. COMBINATIONAL same-tick scratch wrapped as Wire<bool>; default
+    // false; drive(true) on accepted cmd.
     Wire<bool> next_cmd_ready_;
 };
 

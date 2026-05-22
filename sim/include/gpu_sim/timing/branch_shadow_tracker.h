@@ -6,11 +6,11 @@
 
 namespace gpu_sim {
 
-// Phase 5 REGISTERED state for the per-warp branch-shadow ("branch_in_flight")
+// REGISTERED state for the per-warp branch-shadow ("branch_in_flight")
 // bit. Writers go through one of three event-shaped methods; the bit clears
 // on retirement, but the *reason* for retirement (correct prediction vs.
 // applied redirect) determines *where* in the tick the clear happens, and
-// that placement is load-bearing for correctness — see Phase 5 in the
+// that placement is load-bearing for correctness — see the
 // timing-discipline doc.
 //
 // Writers (the only three sites that mutate the staged value):

@@ -68,14 +68,13 @@ class StubExecutionUnit : public ExecutionUnit {
 public:
     explicit StubExecutionUnit(ExecUnit type) : type_(type) {}
 
-    // Phase 10B.0.5: ExecutionUnit gained a pure-virtual seed_next(). The stub
-    // has no carry-forward state, so the override is empty.
+    // ExecutionUnit's pure-virtual seed_next() — the stub has no carry-forward
+    // state, so the override is empty.
     void seed_next() override {}
     void evaluate() override {}
     void commit() override {}
     void reset() override { result_.valid = false; }
     bool current_busy() const override { return false; }
-    // Phase 10B.3: ExecutionUnit's pure-virtual is now current_has_result().
     bool current_has_result() const override { return result_.valid; }
     WritebackEntry consume_result() override {
         WritebackEntry entry = result_;
@@ -108,17 +107,15 @@ TEST_CASE("FetchStage: redirect flushes buffered state for a warp", "[timing]") 
     warps[0].instr_buffer.push(BufferEntry{});
 
     FetchStage fetch(1, warps.data(), imem, predictor, stats);
-    // Phase 7 (valiant-munching-pinwheel.md): the apply_redirect() nullptr
-    // fallback is gone — production routes the flush through this Wire and
-    // the per-warp instr_buffer.commit(flush_bit) at end-of-tick. This
-    // fixture asserts the buffer is cleared after a redirect, so it wires
-    // the Wire and drives the per-warp commit, mirroring TimingModel::tick().
+    // Production routes the flush through this Wire and the per-warp
+    // instr_buffer.commit(flush_bit) at end-of-tick. This fixture asserts the
+    // buffer is cleared after a redirect, so it wires the Wire and drives the
+    // per-warp commit, mirroring TimingModel::tick().
     Wire<std::array<bool, MAX_WARPS>> flush_wire;
     fetch.set_instr_buffer_flush_request(&flush_wire);
 
-    // Phase 2 (close-the-Reg-family-migration): pc_ / active_ are Reg<T>;
-    // drive seed_next/commit on the warp alongside fetch.evaluate/commit
-    // (the existing pattern used for Scoreboard / BranchShadowTracker).
+    // Drive per-warp seed_next/commit on the warp alongside fetch.evaluate/
+    // commit (the existing pattern used for Scoreboard / BranchShadowTracker).
     flush_wire.reset();
     warps[0].seed_next();
     fetch.evaluate();
@@ -127,12 +124,12 @@ TEST_CASE("FetchStage: redirect flushes buffered state for a warp", "[timing]") 
     warps[0].commit();
 
     REQUIRE(fetch.current_output().has_value());
-    // Phase 10E: the redirect is now COMBINATIONAL-backward and applied at the
-    // top of evaluate() (not commit()). Drive the same flush by setting the
-    // redirect override and running an evaluate()/commit() pair — exactly how
-    // production code now applies a redirect (fetch reads alu->next_redirect()
-    // at the top of its evaluate()). evaluate() applies the flush; commit()
-    // flips the (now-empty) output register.
+    // The redirect is COMBINATIONAL-backward and applied at the top of
+    // evaluate() (not commit()). Drive the same flush by setting the redirect
+    // override and running an evaluate()/commit() pair — exactly how production
+    // code applies a redirect (fetch reads alu->next_redirect() at the top of
+    // its evaluate()). evaluate() applies the flush; commit() flips the
+    // (now-empty) output register.
     fetch.set_redirect_request_override(true, 0, 16);
     flush_wire.reset();
     warps[0].seed_next();
@@ -180,10 +177,8 @@ TEST_CASE("DecodeStage: EBREAK is detected and not enqueued", "[timing]") {
     warps[0].reset(0);
 
     FetchStage fetch(1, warps.data(), imem, predictor, stats);
-    // Phase 2 (close-the-Reg-family-migration): drive per-warp seed_next/
-    // commit alongside fetch.evaluate/commit so pc_ / active_ Reg lifecycle
-    // matches every other fixture in this file (consolidation review #1
-    // deferred this to natural touch; review #2 picks it up).
+    // Drive per-warp seed_next/commit alongside fetch.evaluate/commit so the
+    // pc_ / active_ Reg lifecycle matches every other fixture in this file.
     warps[0].seed_next();
     fetch.evaluate();
     fetch.commit();
@@ -193,10 +188,10 @@ TEST_CASE("DecodeStage: EBREAK is detected and not enqueued", "[timing]") {
     decode.evaluate();
     decode.commit();
 
-    // Phase 6: ebreak signal is REGISTERED. evaluate() writes next_;
-    // commit() flips it to current_; the reader (TimingModel) observes
-    // it at the top of the *next* tick. Here we assert against
-    // current_ebreak_request() after the first commit() call.
+    // The ebreak signal is REGISTERED: evaluate() writes next_; commit() flips
+    // it to current_; the reader (TimingModel) observes it at the top of the
+    // *next* tick. Here we assert against current_ebreak_request() after the
+    // first commit() call.
     REQUIRE(decode.current_ebreak_request().valid);
     REQUIRE(decode.current_ebreak_request().warp_id == 0);
     REQUIRE(decode.current_ebreak_request().pc == 0);
@@ -214,8 +209,7 @@ TEST_CASE("DecodeStage: redirect drops carried-forward pending decode", "[timing
     warps[0].reset(0);
 
     FetchStage fetch(1, warps.data(), imem, predictor, stats);
-    // Phase 2 (close-the-Reg-family-migration): drive per-warp seed_next/
-    // commit (review #2 cleanup).
+    // Drive per-warp seed_next/commit.
     warps[0].seed_next();
     fetch.evaluate();
     fetch.commit();
@@ -223,10 +217,9 @@ TEST_CASE("DecodeStage: redirect drops carried-forward pending decode", "[timing
     REQUIRE(fetch.current_output().has_value());
 
     DecodeStage decode(warps.data(), fetch);
-    // Phase 5 of current_mut() elimination (Pattern 2): the buffer-full
-    // check has moved from decode.commit() to decode.evaluate(). Fill the
-    // buffer BEFORE decode.evaluate() so the staged push fails and pending
-    // carries forward in next_pending_ — the exact state a mispredict
+    // The buffer-full check lives in decode.evaluate() (not decode.commit()).
+    // Fill the buffer BEFORE decode.evaluate() so the staged push fails and
+    // pending carries forward in next_pending_ — the exact state a mispredict
     // redirect must invalidate.
     warps[0].instr_buffer.push(BufferEntry{});
     warps[0].instr_buffer.push(BufferEntry{});
@@ -239,9 +232,9 @@ TEST_CASE("DecodeStage: redirect drops carried-forward pending decode", "[timing
     // Clear the fetch output so the invalidating decode.evaluate() does not
     // re-stage a fresh entry — in the real pipeline fetch.evaluate() clears
     // its own output for the redirected warp earlier in the same tick.
-    // Phase 2: active_ is Reg<bool>; initialize sets both committed and
-    // staged slots — the post-fetch eligibility scan must observe the warp
-    // as inactive immediately.
+    // active_ is Reg<bool>; initialize sets both committed and staged slots —
+    // the post-fetch eligibility scan must observe the warp as inactive
+    // immediately.
     warps[0].active_.initialize(false);
     warps[0].seed_next();
     fetch.evaluate();
@@ -249,10 +242,10 @@ TEST_CASE("DecodeStage: redirect drops carried-forward pending decode", "[timing
     warps[0].commit();
     REQUIRE_FALSE(fetch.current_output().has_value());
 
-    // Phase 10E: the redirect-invalidate now runs at the top of evaluate()
-    // (reading the ALU's COMBINATIONAL-backward next_redirect(), here driven
-    // by the test override). It drops the carried-forward next_pending_ entry
-    // for the redirected warp before commit() would push it.
+    // The redirect-invalidate runs at the top of evaluate() (reading the ALU's
+    // COMBINATIONAL-backward next_redirect(), here driven by the test
+    // override). It drops the carried-forward next_pending_ entry for the
+    // redirected warp before commit() would push it.
     decode.set_redirect_request_override(true, 0);
     decode.seed_next();
     decode.evaluate();
@@ -283,8 +276,9 @@ TEST_CASE("Fetch skips warp with full buffer", "[timing]") {
     REQUIRE(fetch.current_output().has_value());
 
     // Simulate decode consuming the output by leaving decode "ready" (the
-    // FetchStage default when no DecodeStage is wired). Phase 3 replaces
-    // the explicit consume_output() handshake with decode.ready_to_consume_fetch().
+    // FetchStage default when no DecodeStage is wired). The
+    // decode.ready_to_consume_fetch() READY/STALL signal replaces an explicit
+    // consume_output() handshake.
     fetch.set_decode_ready_override(true);
 
     // Fill the buffer so the warp becomes ineligible for fetch
@@ -325,8 +319,8 @@ TEST_CASE("Fetch stalls when decode has unconsumed output", "[timing]") {
     uint32_t pc_after_first = warps[0].pc_.current();
     REQUIRE(pc_after_first == 4);
 
-    // Simulate decode being blocked via the Phase 3 READY/STALL signal.
-    // Second fetch should stall (backpressure) — PC must not advance.
+    // Simulate decode being blocked via the READY/STALL signal. Second fetch
+    // should stall (backpressure) — PC must not advance.
     fetch.set_decode_ready_override(false);
     warps[0].seed_next();
     fetch.evaluate();
@@ -378,13 +372,13 @@ TEST_CASE("OperandCollector: standard ops take one cycle and VDOT8 takes two", "
 
     auto addi_issue = make_issue_output(i_type(1, 0, isa::FUNCT3_ADD_SUB, 5, isa::OP_ALU_I));
     opcoll.accept(addi_issue);
-    // Phase 2 discipline: current_busy() reads committed state. Latch via commit()
-    // before observing the post-accept busy bit.
+    // current_busy() reads committed state. Latch via commit() before observing
+    // the post-accept busy bit.
     opcoll.commit();
     REQUIRE(opcoll.current_busy());
     opcoll.evaluate();
-    // Phase 10B.1: the opcoll->unit output is REGISTERED — current_output()
-    // exposes the committed slot, observed after commit().
+    // The opcoll->unit output is REGISTERED — current_output() exposes the
+    // committed slot, observed after commit().
     opcoll.commit();
     REQUIRE(opcoll.current_output().has_value());
     REQUIRE_FALSE(opcoll.current_busy());
@@ -409,11 +403,11 @@ TEST_CASE("ALUUnit: accepted work produces one-cycle writeback", "[timing]") {
     auto issue = make_issue_output(i_type(1, 0, isa::FUNCT3_ADD_SUB, 5, isa::OP_ALU_I));
 
     alu.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 12);
-    // Phase 1 discipline: current_busy() reads committed state, so latch the
-    // post-accept state before observing.
+    // current_busy() reads committed state, so latch the post-accept state
+    // before observing.
     alu.commit();
     REQUIRE(alu.current_busy());
-    // Phase 10B.3: the unit->arbiter edge is REGISTERED. evaluate() writes
+    // The unit->arbiter edge is REGISTERED: evaluate() writes
     // next_result_buffer_; current_has_result()/consume_result() read the
     // committed slot, so commit() latches the result.
     alu.evaluate();
@@ -433,9 +427,9 @@ TEST_CASE("ALUUnit: accepted work produces one-cycle writeback", "[timing]") {
 }
 
 TEST_CASE("MultiplyUnit: consecutive results drain through the pipeline register", "[timing]") {
-    // Phase 10B.3: the result buffer is a plain double-buffered pipeline
-    // register and consume_result() is a pure read — there is no head-blocked
-    // hold. evaluate() pops a ready head unconditionally; a consumed result
+    // The result buffer is a plain double-buffered pipeline register and
+    // consume_result() is a pure read — there is no head-blocked hold.
+    // evaluate() pops a ready head unconditionally; a consumed result
     // self-clears when the next non-stalled commit() flips a fresh
     // next_result_buffer_. (In the full machine the scheduler's writeback
     // bitmap guarantees the prior result was consumed before a fresh one is
@@ -492,10 +486,10 @@ TEST_CASE("MultiplyUnit: 3-stage pipelined throughput (II=1)",
 
     // Accept 3 ops back-to-back — the fully-pipelined MUL accepts one op per
     // cycle by construction (accept() is unconditional; the scheduler's
-    // writeback bitmap is the only throughput limiter). Phase 10B.3:
-    // current_busy() now reports "work in flight" (pipeline non-empty or a
-    // result buffered) — the panic-drain query — so it is true once the
-    // pipeline is occupied; it no longer gates accept().
+    // writeback bitmap is the only throughput limiter). current_busy() reports
+    // "work in flight" (pipeline non-empty or a result buffered) — the
+    // panic-drain query — so it is true once the pipeline is occupied; it
+    // does not gate accept().
     REQUIRE_FALSE(mul.current_busy());
     mul.accept(DispatchInput{op0.decoded, op0.trace, op0.warp_id, op0.pc}, 0);
     mul.evaluate();  // advance cycle 0→1
@@ -541,12 +535,12 @@ TEST_CASE("DivideUnit: result appears after fixed latency", "[timing]") {
     for (int i = 0; i < 31; ++i) {
         REQUIRE_FALSE(div.current_has_result());
         div.evaluate();
-        div.commit();  // Phase 1: latch per-cycle state for next iteration.
+        div.commit();
     }
     REQUIRE_FALSE(div.current_has_result());
-    // Phase 10B.3: the unit->arbiter edge is REGISTERED — the 32nd evaluate
-    // produces the result into next_result_buffer_; commit() latches it into
-    // the committed current_result_buffer_ that current_has_result() reads.
+    // The unit->arbiter edge is REGISTERED — the 32nd evaluate produces the
+    // result into next_result_buffer_; commit() latches it into the committed
+    // current_result_buffer_ that current_has_result() reads.
     div.evaluate();
     div.commit();
     REQUIRE(div.current_has_result());
@@ -565,7 +559,7 @@ TEST_CASE("DivideUnit: iterative unit reports not-ready across entire 32-cycle w
 
     REQUIRE_FALSE(div.current_busy());
     div.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 0);
-    // Phase 1: current_busy() reads committed state; latch the post-accept state.
+    // current_busy() reads committed state; latch the post-accept state.
     div.commit();
 
     for (int i = 0; i < 31; ++i) {
@@ -582,9 +576,9 @@ TEST_CASE("DivideUnit: iterative unit reports not-ready across entire 32-cycle w
     REQUIRE(div.current_has_result());
     REQUIRE(div.current_busy());
 
-    // Phase 10B.3: consume_result() is a pure read. The result clears only
-    // when the next evaluate() assigns next_result_buffer_ fresh and commit()
-    // flips it — so an evaluate()+commit() pair drains the unit.
+    // consume_result() is a pure read. The result clears only when the next
+    // evaluate() assigns next_result_buffer_ fresh and commit() flips it — so
+    // an evaluate()+commit() pair drains the unit.
     div.consume_result();
     div.evaluate();
     div.commit();
@@ -605,7 +599,7 @@ TEST_CASE("TLookupUnit: result latency is exactly 17 cycles", "[timing][tlookup]
     REQUIRE_FALSE(tlookup.current_has_result());
 
     tlookup.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 4);
-    // Phase 1: busy() reads committed state; latch the post-accept state.
+    // busy() reads committed state; latch the post-accept state.
     tlookup.commit();
     REQUIRE(tlookup.busy());
 
@@ -634,7 +628,7 @@ TEST_CASE("TLookupUnit: current_busy blocks while busy and while result unconsum
 
     // Not ready while busy
     tlookup.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 0);
-    // Phase 1: current_busy() reads committed state; latch the post-accept state.
+    // current_busy() reads committed state; latch the post-accept state.
     tlookup.commit();
     REQUIRE(tlookup.current_busy());
 
@@ -648,8 +642,8 @@ TEST_CASE("TLookupUnit: current_busy blocks while busy and while result unconsum
     REQUIRE(tlookup.current_has_result());
     REQUIRE(tlookup.current_busy());
 
-    // Phase 10B.3: consume_result() is a pure read; the result clears when the
-    // next evaluate() assigns next_result_buffer_ fresh and commit() flips it.
+    // consume_result() is a pure read; the result clears when the next
+    // evaluate() assigns next_result_buffer_ fresh and commit() flips it.
     tlookup.consume_result();
     tlookup.evaluate();
     tlookup.commit();
@@ -682,7 +676,7 @@ TEST_CASE("TLookupUnit: per-warp initiation interval blocks second accept",
 
     REQUIRE_FALSE(tlookup.current_busy());
     tlookup.accept(DispatchInput{first.decoded, first.trace, first.warp_id, first.pc}, 0);
-    tlookup.commit();  // Phase 1: latch post-accept state for current_busy() reads.
+    tlookup.commit();  // Latch post-accept state for current_busy() reads.
 
     // In-flight window: current_busy() must be false every cycle of the 17-cycle
     // countdown. This binds the `busy_` arm of the ready gate.
@@ -699,8 +693,8 @@ TEST_CASE("TLookupUnit: per-warp initiation interval blocks second accept",
     REQUIRE(tlookup.current_busy());
 
     // Consume drain cycle unblocks the next accept; this is the "+1 consume
-    // cycle" component of the warp-level II. Phase 10B.3: consume_result() is
-    // a pure read; the result clears via the next evaluate()+commit().
+    // cycle" component of the warp-level II. consume_result() is a pure read;
+    // the result clears via the next evaluate()+commit().
     auto wb1 = tlookup.consume_result();
     REQUIRE(wb1.warp_id == 0);
     REQUIRE(wb1.dest_reg == 5);
@@ -733,11 +727,11 @@ TEST_CASE("TLookupUnit: stats track busy_cycles=17 and instructions=1 per dispat
     REQUIRE(stats.tlookup_stats.busy_cycles == 0);
     REQUIRE(stats.tlookup_stats.instructions == 0);
 
-    // Phase 10B.0.5: tlookup_stats.instructions / .busy_cycles are now
-    // incremented in commit() (relocated out of accept()/evaluate() so a
-    // re-evaluated stalled cycle cannot double-count). The unit's real
-    // lifecycle is evaluate()+commit() every cycle; the assertions below now
-    // observe the stats after commit(), where they land.
+    // tlookup_stats.instructions / .busy_cycles are incremented in commit()
+    // (not in accept()/evaluate(), so a re-evaluated stalled cycle cannot
+    // double-count). The unit's real lifecycle is evaluate()+commit() every
+    // cycle; the assertions below observe the stats after commit(), where
+    // they land.
     tlookup.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 0);
     tlookup.commit();
     REQUIRE(stats.tlookup_stats.instructions == 1);
@@ -792,8 +786,8 @@ TEST_CASE("TLookupUnit: consume_result returns correct writeback metadata", "[ti
 
     tlookup.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 42);
 
-    // Phase 10B.3: the unit->arbiter edge is REGISTERED — each cycle is
-    // evaluate()+commit(), and consume_result() reads the committed result.
+    // The unit->arbiter edge is REGISTERED — each cycle is evaluate()+commit(),
+    // and consume_result() reads the committed result.
     for (uint32_t i = 0; i < 17; ++i) {
         tlookup.evaluate();
         tlookup.commit();
@@ -820,7 +814,7 @@ TEST_CASE("TLookupUnit: active_warp and pending_entry accessors", "[timing][tloo
     REQUIRE(tlookup.result_entry() == nullptr);
 
     tlookup.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 0);
-    // Phase 1: active_warp() / pending_entry() read committed state.
+    // active_warp() / pending_entry() read committed state.
     tlookup.commit();
     REQUIRE(tlookup.active_warp().has_value());
     REQUIRE(tlookup.active_warp().value() == 2);
@@ -840,8 +834,8 @@ TEST_CASE("TLookupUnit: active_warp and pending_entry accessors", "[timing][tloo
     REQUIRE(tlookup.result_entry() != nullptr);
     REQUIRE(tlookup.result_entry()->warp_id == 2);
 
-    // Phase 10B.3: consume_result() is a pure read; result_entry() reads the
-    // committed result buffer, which clears on the next evaluate()+commit().
+    // consume_result() is a pure read; result_entry() reads the committed
+    // result buffer, which clears on the next evaluate()+commit().
     tlookup.consume_result();
     tlookup.evaluate();
     tlookup.commit();
@@ -857,9 +851,9 @@ TEST_CASE("TLookupUnit: get_type returns TLOOKUP", "[timing][tlookup]") {
 TEST_CASE("LdStUnit: full address FIFO backpressures completion until a pop", "[timing]") {
     Stats stats;
     LdStUnit ldst(32, 1, stats);
-    // Phase 3 (close-the-Reg-family-migration): addr-gen FIFO is a cross-
-    // stage RegFifo owned by TimingModel; here we provide a local one and
-    // drive its commit explicitly per fixture-pattern.
+    // The addr-gen FIFO is a cross-stage RegFifo owned by TimingModel in
+    // production; here we provide a local one and drive its commit explicitly
+    // per fixture-pattern.
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
     ldst.set_addr_gen_fifo(&addr_gen_fifo);
     auto first = make_issue_output(i_type(0, 1, isa::FUNCT3_LW, 5, isa::OP_LOAD));
@@ -867,7 +861,7 @@ TEST_CASE("LdStUnit: full address FIFO backpressures completion until a pop", "[
     auto second = make_issue_output(i_type(4, 1, isa::FUNCT3_LW, 6, isa::OP_LOAD));
     second.trace.is_load = true;
 
-    // Phase 1: current_busy() reads committed state, so commit between cycles.
+    // current_busy() reads committed state, so commit between cycles.
     ldst.accept(DispatchInput{first.decoded, first.trace, first.warp_id, first.pc}, 1);
     ldst.evaluate();
     ldst.commit();
@@ -907,9 +901,9 @@ TEST_CASE("LdStUnit: full address FIFO backpressures completion until a pop", "[
 TEST_CASE("MemoryInterface: fixed latency responses preserve submission order", "[timing]") {
     Stats stats;
     FixedLatencyMemory mem_if(2, stats);
-    // Phase 4 (close-the-Reg-family-migration): cross-stage response /
-    // write-ack RegFifos are TimingModel-owned in production; here we own
-    // them locally and drive their commit() in lockstep with mem_if.commit().
+    // The cross-stage response / write-ack RegFifos are TimingModel-owned in
+    // production; here we own them locally and drive their commit() in
+    // lockstep with mem_if.commit().
     RegFifo<MemoryResponse> mem_responses;
     RegFifo<MemoryResponse> mem_write_acks;
     mem_if.set_response_queues(&mem_responses, &mem_write_acks);
@@ -921,9 +915,8 @@ TEST_CASE("MemoryInterface: fixed latency responses preserve submission order", 
 
     mem_if.submit_read(10, 1);
     mem_if.submit_write(20);
-    // Phase 4 (close-the-Reg-family-migration): submit_read/submit_write
-    // stage onto in_flight_.next_mut(); commit flips next_ -> current_
-    // before is_idle reads in_flight_.current().
+    // submit_read/submit_write stage onto in_flight_.next_mut(); commit flips
+    // next_ -> current_ before is_idle reads in_flight_.current().
     commit_all();
     REQUIRE_FALSE(mem_if.is_idle());
 
@@ -957,11 +950,11 @@ TEST_CASE("MemoryInterface: fixed latency responses preserve submission order", 
 }
 
 TEST_CASE("WritebackArbiter: fixed-priority load preempts a fixed-latency unit", "[timing]") {
-    // Phase 10B.3: fixed-priority arbitration. A variable-latency load (the
-    // gather buffer, here a QueuedWritebackSource with get_type()==LDST) wins
-    // the writeback port over a fixed-latency unit. When both present a
-    // result the same cycle, the fixed-latency unit is preempted and the
-    // arbiter asserts next_writeback_stall().
+    // Fixed-priority arbitration. A variable-latency load (the gather buffer,
+    // here a QueuedWritebackSource with get_type()==LDST) wins the writeback
+    // port over a fixed-latency unit. When both present a result the same
+    // cycle, the fixed-latency unit is preempted and the arbiter asserts
+    // next_writeback_stall().
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -1045,8 +1038,8 @@ TEST_CASE("WritebackArbiter: queued memory sources preserve simultaneous hit and
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
     REQUIRE(scoreboard.current_pending(0, 6));
     REQUIRE(fill_source.current_has_result());
-    // Phase 10B.3: both sources are variable-latency (get_type()==LDST), so
-    // neither triggers the fixed-vs-variable preemption stall.
+    // Both sources are variable-latency (get_type()==LDST), so neither
+    // triggers the fixed-vs-variable preemption stall.
     REQUIRE_FALSE(arbiter.next_writeback_stall());
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
 
@@ -1062,11 +1055,11 @@ TEST_CASE("WritebackArbiter: queued memory sources preserve simultaneous hit and
 
 TEST_CASE("WritebackArbiter: fixed-priority drains one fixed-latency source per cycle",
           "[timing]") {
-    // Phase 10B.3: round-robin is gone; arbitration is fixed-priority. The
-    // scheduler's binding writeback bitmap guarantees at most one fixed-latency
-    // source presents a result on any cycle, so the arbiter never sees a
-    // fixed-vs-fixed tie. This test drives a single fixed-latency source per
-    // cycle (the bitmap invariant) and verifies the arbiter retires it.
+    // Arbitration is fixed-priority. The scheduler's binding writeback bitmap
+    // guarantees at most one fixed-latency source presents a result on any
+    // cycle, so the arbiter never sees a fixed-vs-fixed tie. This test drives
+    // a single fixed-latency source per cycle (the bitmap invariant) and
+    // verifies the arbiter retires it.
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -1102,9 +1095,9 @@ TEST_CASE("WritebackArbiter: fixed-priority drains one fixed-latency source per 
 }
 
 TEST_CASE("WritebackArbiter: fixed-priority scan picks the one ready fixed source", "[timing]") {
-    // Phase 10B.3: with only one fixed-latency source ready (the bitmap
-    // invariant), the arbiter scans the source list and retires it regardless
-    // of position — an unready source ahead of it does not idle the arbiter.
+    // With only one fixed-latency source ready (the bitmap invariant), the
+    // arbiter scans the source list and retires it regardless of position —
+    // an unready source ahead of it does not idle the arbiter.
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -1420,10 +1413,9 @@ TEST_CASE("Depth-3 buffer sustains exactly 3 issues across a full fetch stall",
 
     BranchShadowTracker branch_tracker;
     WarpScheduler scheduler(1, warps.data(), func_model, stats);
-    // Phase 10B.0: scoreboard and branch_tracker wired via set_dependencies();
-    // the opcoll/unit busy-poll pointers were removed (the scheduler predicts
-    // unit availability from its own issue scoreboard). ldst null -> the LDST
-    // FIFO gate sees an empty FIFO.
+    // The scoreboard and branch_tracker are wired via set_dependencies(); the
+    // scheduler predicts unit availability from its own issue scoreboard.
+    // ldst null -> the LDST FIFO gate sees an empty FIFO.
     scheduler.set_dependencies(&scoreboard, &branch_tracker, nullptr);
 
     // No fetch is running — buffer will not be refilled. Three evaluate()
@@ -1433,9 +1425,8 @@ TEST_CASE("Depth-3 buffer sustains exactly 3 issues across a full fetch stall",
         scoreboard.seed_next();
         scheduler.evaluate();
         scheduler.commit();
-        // Phase 6 (sparkling-dazzling-starfish.md): scheduler stages the pop;
-        // drive the per-warp instr_buffer.commit() to apply it (Phase 4
-        // PulseReg precedent: bypass-tick() fixtures interpose commit calls).
+        // The scheduler stages the pop; drive the per-warp
+        // instr_buffer.commit() to apply it (bypass-tick() fixture pattern).
         warps[0].instr_buffer.commit();
         REQUIRE(scheduler.current_output().has_value());
         REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
@@ -1475,18 +1466,16 @@ TEST_CASE("Depth-1 buffer starves immediately after one issue under fetch stall"
 
     BranchShadowTracker branch_tracker;
     WarpScheduler scheduler(1, warps.data(), func_model, stats);
-    // Phase 10B.0: scoreboard and branch_tracker wired via
-    // set_dependencies(); the opcoll/unit busy-poll pointers were removed
-    // (the scheduler predicts unit availability from its own issue
-    // scoreboard). ldst null -> the LDST FIFO gate sees an empty FIFO.
+    // The scoreboard and branch_tracker are wired via set_dependencies(); the
+    // scheduler predicts unit availability from its own issue scoreboard.
+    // ldst null -> the LDST FIFO gate sees an empty FIFO.
     scheduler.set_dependencies(&scoreboard, &branch_tracker, nullptr);
 
     scoreboard.seed_next();
     scheduler.evaluate();
     scheduler.commit();
-    // Phase 6 (sparkling-dazzling-starfish.md): apply the scheduler's staged
-    // buffer pop via the per-warp instr_buffer.commit() (bypass-tick() fixture
-    // pattern).
+    // Apply the scheduler's staged buffer pop via the per-warp
+    // instr_buffer.commit() (bypass-tick() fixture pattern).
     warps[0].instr_buffer.commit();
     REQUIRE(scheduler.current_output().has_value());
     REQUIRE(stats.total_instructions_issued == 1);

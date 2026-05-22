@@ -26,7 +26,7 @@ resource headers make `std::unique_ptr<T>` opaque), required
 `TimingModel` fields and core edges disappear and extraction reports a
 hard error instead of emitting a partial diagram.
 
-Pass overview (numbered to match `project-plans/snazzy-sprouting-charm.md`):
+Pass overview:
 
   - **Pass A — Module discovery.** Classifies every indexed
     CXXRecordDecl. A class is a module if it transitively inherits
@@ -678,9 +678,9 @@ def _is_const_method(cursor: cindex.Cursor) -> bool:
 # producer state. Under the two-axis model these all classify as
 # REGISTERED on the cycle axis; the back-pressure direction overlay is
 # derived from cluster topology by the renderer rather than from the
-# accessor's name. Pre-rename names (`ready_out`, `is_*`) coexist with
-# post-rename names (`current_*`, `next_*`) here so the extractor works
-# across the Phase 1 transition.
+# accessor's name. Legacy names (`ready_out`, `is_*`) coexist with
+# discipline-correct names (`current_*`, `next_*`) so the extractor
+# accepts both spellings encountered in the source.
 KNOWN_ACCESSOR_NAMES = (
     "ready_out", "ready_to_consume_fetch", "is_idle", "has_result",
     "fifo_empty", "fifo_front", "is_stalled", "is_in_flight",
@@ -904,22 +904,14 @@ def _walk_pass_c(modules: set[str],
 # model the cycle axis takes only REGISTERED or COMBINATIONAL; the
 # back-pressure direction overlay is a render-time concern.
 #
-# After Phase 10's REGISTERED conversions the only surviving carve-out
-# is the gather-buffer write-port arbitration:
+# The only surviving carve-out is the gather-buffer write-port
+# arbitration:
 #
 #   cache → gather_file `try_write` — COMBINATIONAL same-tick port
 #   arbitration (row 11). `try_write` is a non-const mutating call, so
 #   Pass D's name heuristic would tag it REGISTERED; in fact it mutates
 #   `next_port_claimed_` and observes the live shared flag for
 #   first-writer-wins arbitration within a single tick.
-#
-# The pre-Phase-10 entries are gone because the edges they covered are
-# now genuinely REGISTERED and classify correctly without an override:
-#   - LdSt → coalescing addr-gen FIFO is REGISTERED (Phase M1).
-#   - mem_if → cache response poll reads `current_has_response()`
-#     (Phase M5 rename); a `current_*` accessor classifies REGISTERED.
-#   - cache → coalescing stall is now `next_cmd_ready()` (Phase M3); a
-#     `next_*` callee classifies COMBINATIONAL from the name alone.
 EDGE_CLASSIFICATION_OVERRIDES: dict[tuple[str, str, str], str] = {
     ("L1Cache",   "LoadGatherBufferFile", ""):       "COMBINATIONAL",
 }
@@ -936,8 +928,8 @@ EDGE_LABEL_OVERRIDES: dict[tuple[str, str, str], str] = {
     ("Scoreboard", "WarpScheduler", "current_pending"): "scoreboard",
     ("WritebackArbiter", "Scoreboard", "clear_pending"): "scoreboard",
     ("WarpScheduler", "Scoreboard", "set_pending"): "scoreboard",
-    # The Phase-3 method `current_redirect_request_or_override` produces
-    # a verbose auto-label; trim to the architectural noun.
+    # The method `current_redirect_request_or_override` produces a
+    # verbose auto-label; trim to the architectural noun.
     ("OperandCollector", "FetchStage", "current_redirect_request_or_override"):
         "redirect",
     ("OperandCollector", "DecodeStage", "current_redirect_request_or_override"):
@@ -947,10 +939,10 @@ EDGE_LABEL_OVERRIDES: dict[tuple[str, str, str], str] = {
 # Manual edges that the AST can't infer because the calls live in
 # orchestration methods (`TimingModel::tick`, `record_cycle_trace`,
 # panic-flush cascade) rather than in any module's `evaluate()` /
-# `commit()` body. After Phase 3 of the naming-and-access-discipline
-# refactor inlined the unit-busy lambda and moved `read_redirect_request`
-# onto `OperandCollector`, the only edges that still need manual
-# attribution are these orchestrator-level ones.
+# `commit()` body. The unit-busy lambda is inlined and
+# `read_redirect_request` lives on `OperandCollector`, so the only
+# edges that still need manual attribution are these orchestrator-level
+# ones.
 #
 #   - Panic-flush cascade: TimingModel makes the actual `flush()` calls
 #     gated by `pending_panic_flush_`, but the conceptual source is
@@ -978,11 +970,10 @@ MANUAL_AST_EDGES: list[tuple[str, str, str, str]] = [
 
     ("LdStUnit", "WritebackArbiter", "REGISTERED", "result"),
 ]
-# Note: branch resolution moved into `ALUUnit::evaluate()` in Phase 10A
+# Note: branch resolution lives in `ALUUnit::evaluate()`
 # (`note_resolved_correctly`), so the `ALUUnit → BranchShadowTracker`
-# edge is now discovered by Pass C directly. The pre-10A manual
-# `OperandCollector → BranchShadowTracker` edge has been removed —
-# OperandCollector no longer writes the tracker.
+# edge is discovered by Pass C directly. `OperandCollector` does not
+# write the tracker, so no manual edge for it is needed.
 
 
 def _classify_edge(src: str, dst: str, callee: str, is_const: bool) -> str:

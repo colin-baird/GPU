@@ -6,8 +6,8 @@ Drives the architecture poster from one of two sources:
   - **Markdown extractor** (`--source=markdown`): parses
     `resources/timing_discipline.md`'s per-boundary inventory table.
     Authored by hand; the cross-check view of the same data.
-  - **AST extractor** (`--source=ast`, default in Phase 4): walks the
-    libclang AST of the timing-model C++ sources, listed in
+  - **AST extractor** (`--source=ast`, the default): walks the libclang
+    AST of the timing-model C++ sources, listed in
     `build/compile_commands.json`. The C++ source is the source of truth.
 
 Both extractors produce `Module` and `Edge` records (see

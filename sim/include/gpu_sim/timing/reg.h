@@ -67,8 +67,6 @@ public:
     //       the committed flag with the same-cycle wire.
     //   (5) Test-hook dual-write -> tests call seed_next() before arming
     //       the staged slot.
-    // History: this hatch was removed in the current_mut()-elimination
-    // refactor (project-plans/goofy-humming-dream.md).
 
     // Staged read. INTRA-STAGE self-reads only: a producer reading back a
     // value it staged earlier in this same evaluate(). A cross-module next()
@@ -180,19 +178,17 @@ private:
 // committed deque is the only state, so seed() is a no-op. Reads during
 // evaluate() see start-of-cycle state.
 //
-// Phase 5a (sparkling-dazzling-starfish.md) extended the pop side from a
-// single bool to a uint32_t counter so cross-clock-domain consumers (the
-// Phase 5 DRAM-clock stage that pops one chunk per ClockTick and may run N
-// times per fabric cycle) can stage multiple pops per cycle. Same-clock
-// callers that stage at most one pop per cycle see the same observable
-// behavior — `stage_pop()` increments the counter from 0 → 1, `commit()`
-// applies one head pop, then resets. The `pops_staged()` accessor lets a
-// DRAM-clock-style consumer peek ahead into queue_[pops_staged()] when it
-// has already staged N pops this cycle and needs to inspect the next
-// not-yet-consumed entry before deciding to stage another.
+// The pop side uses a uint32_t counter so cross-clock-domain consumers (the
+// DRAM-clock stage that pops one chunk per ClockTick and may run N times per
+// fabric cycle) can stage multiple pops per cycle. Same-clock callers that
+// stage at most one pop per cycle see ordinary behavior — `stage_pop()`
+// increments the counter from 0 → 1, `commit()` applies one head pop, then
+// resets. The `pops_staged()` accessor lets a DRAM-clock-style consumer
+// peek ahead into queue_[pops_staged()] when it has already staged N pops
+// this cycle and needs to inspect the next not-yet-consumed entry before
+// deciding to stage another.
 //
-// Phase 5 (sparkling-dazzling-starfish.md) extends the push side from a
-// single slot to a staging deque so producers that may push multiple
+// The push side uses a staging deque so producers that may push multiple
 // values per cycle (the DRAMSim3 fabric-clock stage submitting one whole
 // cache-line as chunks_per_line PendingChunks; the DRAM-clock stage's
 // per-tick on_read_complete callbacks; the per-tick synthetic write-ack
@@ -214,8 +210,8 @@ public:
     void stage_push(const T& value) { staged_pushes_.push_back(value); }
     void stage_pop() { ++pops_; }
     // How many pops have been staged this cycle. Used by multi-pop consumers
-    // (e.g. the Phase 5 DRAM-clock stage) to peek at the next-to-pop entry
-    // via queue_[pops_staged()] before deciding to stage another pop.
+    // (e.g. the DRAM-clock stage) to peek at the next-to-pop entry via
+    // queue_[pops_staged()] before deciding to stage another pop.
     std::uint32_t pops_staged() const { return pops_; }
     // How many pushes have been staged this cycle. Symmetric mirror of
     // pops_staged for the multi-push extension.

@@ -76,24 +76,23 @@ uint32_t WarpScheduler::issue_to_writeback_offset(ExecUnit unit, bool is_vdot8) 
 }
 
 size_t WarpScheduler::bitmap_slot(uint32_t offset) const {
-    // Phase 4 (reg.h migration): evaluate() mutates bitmap_head_ in-place at
-    // the top (advance by 1), then calls bitmap_slot() to address the wrap;
-    // the post-advance value is what every in-evaluate caller needs, so read
-    // the staged slot. Cross-stage callers do not exist (this helper is
-    // private). Also called by the test_reserve_writeback_slot hook, where the
-    // pre-evaluate bitmap_head_ is still 0 in both slots — same answer either
-    // way.
+    // evaluate() mutates bitmap_head_ in-place at the top (advance by 1),
+    // then calls bitmap_slot() to address the wrap; the post-advance value
+    // is what every in-evaluate caller needs, so read the staged slot.
+    // Cross-stage callers do not exist (this helper is private). Also
+    // called by the test_reserve_writeback_slot hook, where the pre-evaluate
+    // bitmap_head_ is still 0 in both slots — same answer either way.
     return (bitmap_head_.next() + offset) % writeback_bitmap_.next().size();
 }
 
 void WarpScheduler::evaluate() {
-    // Phase 10B.3: writeback-stall freeze guard. The arbiter (sequenced first
-    // in the evaluate sweep) asserts next_writeback_stall() when a load
-    // preempted a fixed-latency writeback. On a stalled cycle the scheduler
-    // early-returns: it issues nothing, advances no issue bookkeeping
-    // (bitmap_head_, reservations, unit_busy_, opcoll_cooldown_, the LDST
-    // counters), and its commit() is gated — so the writeback schedule freezes
-    // in lockstep with the pipeline it models. No instruction is lost: the
+    // Writeback-stall freeze guard. The arbiter (sequenced first in the
+    // evaluate sweep) asserts next_writeback_stall() when a load preempted a
+    // fixed-latency writeback. On a stalled cycle the scheduler early-returns:
+    // it issues nothing, advances no issue bookkeeping (bitmap_head_,
+    // reservations, unit_busy_, opcoll_cooldown_, the LDST counters), and
+    // its commit() is gated — so the writeback schedule freezes in lockstep
+    // with the pipeline it models. No instruction is lost: the
     // already-issued instruction is held in current_output_ by the gated
     // commit(). The body below never runs on a stalled cycle, so the
     // scheduler's Stats increments stay safely in evaluate().
@@ -105,13 +104,13 @@ void WarpScheduler::evaluate() {
     diagnostics_.next_mut().fill(SchedulerIssueOutcome::INACTIVE);
 
     // ---- Top-of-evaluate issue-scoreboard bookkeeping ----------------------
-    // Phase 10B.0: the scheduler predicts unit availability from issue history
-    // rather than polling its consumers. This bookkeeping runs once per cycle,
-    // before the issue gate reads any of it, so a value set on issue at cycle
-    // N is checked one lower at N+1 (the decrement-then-check ordering that
-    // makes the countdowns exact). Phase 4 (reg.h migration): seed_all() at
-    // the top of the tick has copied current_* -> next_*, so the in-place
-    // mutations below apply to a freshly-seeded staged value.
+    // The scheduler predicts unit availability from issue history rather
+    // than polling its consumers. This bookkeeping runs once per cycle,
+    // before the issue gate reads any of it, so a value set on issue at
+    // cycle N is checked one lower at N+1 (the decrement-then-check ordering
+    // that makes the countdowns exact). seed_all() at the top of the tick
+    // has copied current_* -> next_*, so the in-place mutations below apply
+    // to a freshly-seeded staged value.
     auto& bitmap_next = writeback_bitmap_.next_mut();
     bitmap_next[bitmap_head_.next()] = std::nullopt;  // reserved cycle elapsed
     bitmap_head_.next_mut() = (bitmap_head_.next() + 1) % bitmap_next.size();
@@ -132,11 +131,11 @@ void WarpScheduler::evaluate() {
     for (uint32_t i = 0; i < num_warps_; ++i) {
         uint32_t w = (rr_pointer_.next() + i) % num_warps_;
 
-        // Phase 2 (close-the-Reg-family-migration): active_ is Reg<bool>;
-        // read committed state. The scheduler runs after the ECALL-retirement
-        // path (which uses the deactivation_request_ Wire for fetch's same-
-        // cycle mask) — by the time the next tick's scheduler.evaluate()
-        // runs, active_.current() has already been flipped by commit().
+        // active_ is Reg<bool>; read committed state. The scheduler runs
+        // after the ECALL-retirement path (which uses the
+        // deactivation_request_ Wire for fetch's same-cycle mask) — by the
+        // time the next tick's scheduler.evaluate() runs, active_.current()
+        // has already been flipped by commit().
         if (!warps_[w].active_.current()) {
             diagnostics_.next_mut()[w] = SchedulerIssueOutcome::INACTIVE;
             continue;
@@ -150,10 +149,10 @@ void WarpScheduler::evaluate() {
             continue;
         }
 
-        // Phase 5 REGISTERED: read tracker.current_in_flight(w) which exposes
-        // current_ (committed) state. The note_branch_issued write below
-        // goes into next_; commit() flips at end of cycle. No tracker
-        // wired (unit-test default): no branch shadow ever in flight.
+        // Read tracker.current_in_flight(w) which exposes committed state.
+        // The note_branch_issued write below goes into next_; commit() flips
+        // at end of cycle. No tracker wired (unit-test default): no branch
+        // shadow ever in flight.
         if (branch_tracker_ != nullptr && branch_tracker_->current_in_flight(w)) {
             stats_.warp_stall_branch_shadow[w]++;
             diagnostics_.next_mut()[w] = SchedulerIssueOutcome::BRANCH_SHADOW;
@@ -169,7 +168,7 @@ void WarpScheduler::evaluate() {
             continue;
         }
 
-        // Phase 10B.0 combined issue gate ------------------------------------
+        // Combined issue gate ------------------------------------------------
         const ExecUnit target = decoded.target_unit;
         const bool is_vdot8   = (decoded.num_src_regs == 3);
         const bool writes_back = decoded.has_rd && decoded.rd != 0;
@@ -202,14 +201,13 @@ void WarpScheduler::evaluate() {
                 ldst_ ? ldst_->current_fifo_total_pushes() : 0;
             const uint32_t fifo_depth =
                 ldst_ ? ldst_->current_fifo_capacity() : 0;
-            // Phase 3 (valiant-munching-pinwheel): read .next() — an intra-
-            // stage staged self-read of the same-tick value. After seed_all()
-            // at top-of-tick .next() equals .current() (committed). If an
-            // earlier iteration of this same evaluate() already issued an
-            // LDST op, .next() returns the staged post-increment value,
-            // which is exactly the right semantics: an issue this cycle
-            // counts against the FIFO-occupancy cap on the very next
-            // candidate's gate check.
+            // Read .next() — an intra-stage staged self-read of the
+            // same-tick value. After seed_all() at top-of-tick .next() equals
+            // .current() (committed). If an earlier iteration of this same
+            // evaluate() already issued an LDST op, .next() returns the
+            // staged post-increment value, which is exactly the right
+            // semantics: an issue this cycle counts against the FIFO-occupancy
+            // cap on the very next candidate's gate check.
             const uint32_t in_flight =
                 ldst_issued_total_.next() - fifo_pushes;
             if (fifo_depth != 0 && fifo_size + in_flight + 1 > fifo_depth) {
@@ -228,10 +226,9 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = unit_busy_outcome(target);
                 continue;
             }
-            // Phase 10B.3: the interim writeback-result-buffer gate is gone.
-            // The combinational-backward writeback stall now holds a
+            // The combinational-backward writeback stall holds a
             // load-preempted fixed-latency result (the stalled unit's gated
-            // commit() freezes it), so the scheduler no longer needs to poll
+            // commit() freezes it), so the scheduler does not need to poll
             // each unit's committed result buffer before issuing.
             // Writeback-port hazard: only instructions that write back reserve
             // a slot, so only they can collide.
@@ -279,18 +276,15 @@ void WarpScheduler::evaluate() {
         out.prediction = selected_entry.prediction;
         output_.set_next(out);
 
-        // Phase 6 (sparkling-dazzling-starfish.md): stage the pop. The
-        // scheduler is the last stage in the back-to-front evaluate sweep,
-        // so an immediate pop is observationally equivalent in production;
-        // staging the pop closes the discipline gap and keeps the buffer's
-        // committed state stable across the rest of this cycle's reads. The
-        // per-warp `instr_buffer.commit()` driven from TimingModel::tick()
-        // applies the pop atomically with any decode-side stage_push at the
-        // cycle boundary (pop-then-push, capacity-checked by the underlying
+        // Stage the pop. Staging the pop keeps the buffer's committed state
+        // stable across the rest of this cycle's reads. The per-warp
+        // `instr_buffer.commit()` driven from TimingModel::tick() applies
+        // the pop atomically with any decode-side stage_push at the cycle
+        // boundary (pop-then-push, capacity-checked by the underlying
         // RegFifo). Test fixtures that exercise the scheduler in isolation
         // (bypassing tick() and the per-warp commit) drive the buffer's
         // immediate `pop()` test helper directly when they need to observe
-        // the post-pop state — production no longer does that here.
+        // the post-pop state — production does not.
         warps_[selected_warp].instr_buffer.stage_pop();
 
         // ---- Issue-side bookkeeping for the selected warp ------------------
@@ -305,9 +299,8 @@ void WarpScheduler::evaluate() {
             // retire via the gather buffer). Advance the issued-total for the
             // FIFO-occupancy gate, and arm the addr-gen structural countdown
             // so the next LDST issue cannot clobber this op mid-addr-gen.
-            // Phase 3 (valiant-munching-pinwheel): staged self-write —
-            // intra-stage producer pattern matching the .next() read at the
-            // gate above.
+            // Staged self-write — intra-stage producer pattern matching the
+            // .next() read at the gate above.
             ldst_issued_total_.set_next(ldst_issued_total_.next() + 1);
             if (ldst_iteration_latency_ > 0) {
                 unit_busy_.next_mut()[exec_unit_index(ExecUnit::LDST)] =
@@ -338,8 +331,8 @@ void WarpScheduler::evaluate() {
             (d.type == InstructionType::BRANCH ||
              d.type == InstructionType::JAL ||
              d.type == InstructionType::JALR)) {
-            // Phase 5 REGISTERED: write into next_; visible to scheduler via
-            // current_ after commit() flips at end of cycle.
+            // Write into next_; visible to scheduler via current_ after
+            // commit() flips at end of cycle.
             branch_tracker_->note_branch_issued(selected_warp);
         }
     }
@@ -349,12 +342,12 @@ void WarpScheduler::evaluate() {
 }
 
 void WarpScheduler::commit() {
-    // Phase 10B.3: writeback-stall self-gate. On a stalled cycle the scheduler
-    // holds — current_output_ keeps the already-issued instruction (clearing
-    // it would lose the issue) and current_diagnostics_ holds. The scoreboard
-    // is committed UNCONDITIONALLY by TimingModel (it must carry the arbiter's
-    // clear_pending); the scheduler's set_pending is simply absent because the
-    // early-returned evaluate() issued nothing this cycle.
+    // Writeback-stall self-gate. On a stalled cycle the scheduler holds —
+    // current_output_ keeps the already-issued instruction (clearing it
+    // would lose the issue) and current_diagnostics_ holds. The scoreboard
+    // is committed UNCONDITIONALLY by TimingModel (it must carry the
+    // arbiter's clear_pending); the scheduler's set_pending is simply
+    // absent because the early-returned evaluate() issued nothing this cycle.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
@@ -362,17 +355,15 @@ void WarpScheduler::commit() {
 }
 
 void WarpScheduler::reset() {
-    // Phase 4 (reg.h migration): reset_all() T{}-initializes every Reg's
-    // current_ and next_ slots — including the writeback_bitmap_ vector,
-    // which goes empty. Re-size and re-fill it with the configured length so
-    // the in-place mutation in evaluate() addresses a sized buffer (matching
-    // the pre-Phase-4 reset that left the vector at construction length).
+    // reset_all() T{}-initializes every Reg's current_ and next_ slots —
+    // including the writeback_bitmap_ vector, which goes empty. Re-size and
+    // re-fill it with the configured length so the in-place mutation in
+    // evaluate() addresses a sized buffer.
     //
-    // Phase 3 (valiant-munching-pinwheel): ldst_issued_total_ is now
-    // enrolled in register_state(...), so reset_all() clears both halves to
-    // zero in lockstep with LdStUnit::reset()'s fifo_total_pushes_ — the
-    // panic-flush cascade restarts (issued - pushed) at zero exactly as
-    // before. The manual `ldst_issued_total_ = 0` is therefore redundant.
+    // ldst_issued_total_ is enrolled in register_state(...), so reset_all()
+    // clears both halves to zero in lockstep with LdStUnit::reset()'s
+    // fifo_total_pushes_ — the panic-flush cascade restarts (issued - pushed)
+    // at zero.
     reset_all();
     const size_t bitmap_len =
         compute_writeback_bitmap_len(multiply_pipeline_stages_);

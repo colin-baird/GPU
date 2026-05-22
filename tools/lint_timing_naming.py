@@ -10,8 +10,7 @@ Seven checks run in order. The first six are header-checks; the seventh
 is a libclang-driven static-analysis pass over the `.cpp` translation
 units.
 
-The two state-shape rules introduced with the `reg.h` migration (final
-phase of `project-plans/shiny-meandering-pine.md`):
+State-shape rules:
 
   *No raw current_/next_ field pair* — if a class declares both
   `current_<NAME>_` and `next_<NAME>_` as member fields, the lint
@@ -54,9 +53,7 @@ phase of `project-plans/shiny-meandering-pine.md`):
   module classes held as members are flagged as candidates for the
   post-wired-pointer rule (human decides).
 
-  *Strict-compliance taxonomy* (Phase 7 of
-  `sparkling-dazzling-starfish.md`; scope-gate extended in Phase 8 of
-  `valiant-munching-pinwheel.md`) — every plain field of a timing-model
+  *Strict-compliance taxonomy* — every plain field of a timing-model
   state-holding class must either be a primitive (`Reg<T>` /
   `RegFifo<T>` / `PulseReg<T>` / `Wire<T>`), be a reference, be const-
   qualified, OR carry one of the recognized annotations
@@ -66,23 +63,21 @@ phase of `project-plans/shiny-meandering-pine.md`):
   (2) it holds at least one primitive member, OR (3) it is declared with
   the `class` keyword AND lives under `sim/include/gpu_sim/timing/`.
   Clause (3) closes a bootstrap paradox where a fully-unmigrated class
-  (no primitives, no `RegisteredStage` derivation) was previously
-  invisible to the rule designed to force its migration; the audit-
-  surfaced pre-Phase-1 `PanicController` was the canonical instance.
+  (no primitives, no `RegisteredStage` derivation) would otherwise be
+  invisible to the rule designed to force its migration.
   `struct`-declared types are skipped because they are POD value
   containers by project convention (MemoryRequest, BufferEntry, etc.).
 
-  *Cross-module-read layer* (Phase 10F) — a libclang pass over the
-  timing `.cpp` translation units. It finds every cross-module
-  `other->next_*()` member-call read and classifies it by dataflow
-  direction against the shared `MODULE_ORDER`:
+  *Cross-module-read layer* — a libclang pass over the timing `.cpp`
+  translation units. It finds every cross-module `other->next_*()`
+  member-call read and classifies it by dataflow direction against the
+  shared `MODULE_ORDER`:
 
     - reader upstream of producer  → COMBINATIONAL backward → OK
       (legitimate back-pressure / stall — the expected first-class use
       of a `next_*` cross-module read).
     - reader downstream of producer → COMBINATIONAL forward → VIOLATION
-      (collapses pipeline depth; after Phase 10 no such edge is
-      legitimate).
+      (collapses pipeline depth; no such edge is legitimate).
     - reader == producer → self-read of an own staging field → exempt.
 
   There is no allowlist of legitimate back edges — direction is
@@ -94,8 +89,7 @@ phase of `project-plans/shiny-meandering-pine.md`):
   compatibility alias that actually returns committed state — see
   `NEXT_PREFIX_COMMITTED_ALIASES`.
 
-Initial mode is report-only (Phase 0): the script prints findings to
-stdout but exits 0. Phase 6 flips the default to enforcement; the
+Default mode is enforcement: any finding exits non-zero. The
 `--report-only` flag preserves the legacy behavior for local
 exploration. CI invokes the script without flags.
 
@@ -139,20 +133,19 @@ from pipeline_order import (  # noqa: E402
 # edge regardless of dataflow direction. The cross-module-read layer
 # skips these with an explicit note.
 #
-#   ExternalMemoryInterface::next_has_response() is a Phase-M5
-#   compatibility alias for current_has_response(). The cache reads it
-#   at the top of cache.evaluate(), before mem_if.evaluate() produces
-#   this cycle's responses, so it is already a committed-state read.
-#   The MODULE_ORDER rule would classify the read as "backward / OK"
-#   for the wrong reason (it is not a back-pressure signal at all); the
-#   alias is exempted explicitly instead of being silently accepted.
-#   Documented in resources/timing_discipline.md row 15 and
-#   resources/perf_sim_arch.md.
+#   ExternalMemoryInterface::next_has_response() is a compatibility
+#   alias for current_has_response(). The cache reads it at the top of
+#   cache.evaluate(), before mem_if.evaluate() produces this cycle's
+#   responses, so it is already a committed-state read. The MODULE_ORDER
+#   rule would classify the read as "backward / OK" for the wrong reason
+#   (it is not a back-pressure signal at all); the alias is exempted
+#   explicitly instead of being silently accepted. Documented in
+#   resources/timing_discipline.md row 15 and resources/perf_sim_arch.md.
 NEXT_PREFIX_COMMITTED_ALIASES: dict[str, str] = {
     "next_has_response": (
-        "ExternalMemoryInterface::next_has_response() is a Phase-M5 "
-        "compatibility alias that returns committed state "
-        "(current_has_response()); not a combinational edge"
+        "ExternalMemoryInterface::next_has_response() is a compatibility "
+        "alias that returns committed state (current_has_response()); "
+        "not a combinational edge"
     ),
 }
 
@@ -368,11 +361,10 @@ class ClassInfo:
     # base class names captured from the class header line
     is_struct: bool = False
     # True if declared with `struct`, False for `class`. The strict-
-    # taxonomy path-based admission clause (Phase 8 of
-    # `valiant-munching-pinwheel.md`) is limited to `class` declarations
-    # — `struct`s in the timing dir are POD value types (MemoryRequest,
-    # BufferEntry, MSHREntry, etc.) and would otherwise drown the lint
-    # in noise about expected POD fields.
+    # taxonomy path-based admission clause is limited to `class`
+    # declarations — `struct`s in the timing dir are POD value types
+    # (MemoryRequest, BufferEntry, MSHREntry, etc.) and would otherwise
+    # drown the lint in noise about expected POD fields.
 
 
 # Regex to capture a public const accessor's signature. Captures:
@@ -918,12 +910,12 @@ def _check_reg_members_enrolled(
             ))
 
 
-# Strict-compliance per-member classification (sparkling-dazzling-starfish
-# Phase 7). Recognized annotation forms — every plain field in a
-# timing-model class must either be a primitive (Reg / RegFifo / PulseReg /
-# Wire), a reference (T&), a const-qualified config, derive its kind from
-# a sub-object that holds its own state, OR carry one of these
-# annotations on the declaration line.
+# Strict-compliance per-member classification. Recognized annotation
+# forms — every plain field in a timing-model class must either be a
+# primitive (Reg / RegFifo / PulseReg / Wire), a reference (T&), a
+# const-qualified config, derive its kind from a sub-object that holds
+# its own state, OR carry one of these annotations on the declaration
+# line.
 _RECOGNIZED_ANNOTATION_RE = re.compile(
     r"//\s*(?:"
     r"sim-instrumentation"
@@ -934,10 +926,9 @@ _RECOGNIZED_ANNOTATION_RE = re.compile(
     r")"
 )
 
-# Legacy annotation forms rejected as state-shape labels. These predate
-# the strict-compliance taxonomy and are no longer valid on a field
-# declaration (their use was banned in the close-the-Reg-family migration
-# — sparkling-dazzling-starfish.md Phase 7).
+# Legacy annotation forms rejected as state-shape labels. These are no
+# longer valid on a field declaration under the strict-compliance
+# taxonomy; the recognized forms above replace them.
 _LEGACY_ANNOTATION_RE = re.compile(
     r"//\s*(?:staging|scratch|internal scheduling)\b"
 )
@@ -995,14 +986,12 @@ def _class_holds_timing_state(cls: ClassInfo, path: Path | None = None) -> bool:
           its declaration lives under `DEFAULT_HEADER_DIR`
           (`sim/include/gpu_sim/timing/`).
 
-    Clause (3) closes a bootstrap paradox surfaced by the
-    `valiant-munching-pinwheel.md` audit: a fully-unmigrated class with
-    no primitives AND no `RegisteredStage` derivation (the pre-Phase-1
-    `PanicController` shape) was previously invisible to the strict-
-    taxonomy check designed to force its migration. Path-based admission
-    guarantees that any `class` declared in a timing-model header is
-    evaluated by the rule on day one, even if it currently holds no
-    primitives.
+    Clause (3) closes a bootstrap paradox: a fully-unmigrated class
+    with no primitives AND no `RegisteredStage` derivation would
+    otherwise be invisible to the strict-taxonomy check designed to
+    force its migration. Path-based admission guarantees that any
+    `class` declared in a timing-model header is evaluated by the rule
+    on day one, even if it currently holds no primitives.
 
     `struct`-declared types in the timing dir (MemoryRequest, BufferEntry,
     MSHREntry, GatherClaimRequest, WarpTraceSnapshot, etc.) are POD value
@@ -1037,8 +1026,7 @@ def _check_strict_taxonomy(
     cls: ClassInfo, header: list[str], path: Path,
     findings: list[Finding],
 ) -> None:
-    """Strict-compliance per-member classification (sparkling-dazzling-
-    starfish Phase 7).
+    """Strict-compliance per-member classification.
 
     For every member field of a timing-model state-holding class, the
     field must be exactly one of:
@@ -1065,13 +1053,17 @@ def _check_strict_taxonomy(
             findings.append(Finding(
                 file=path, line=line, rule="state-shape",
                 message=(
-                    f"{cls.name}::{name} — legacy annotation form on a "
-                    f"field declaration is rejected by the strict-"
-                    f"compliance taxonomy. Use one of: "
+                    f"{cls.name}::{name} — legacy annotation form "
+                    f"(`// staging`, `// scratch`, `// internal "
+                    f"scheduling`) on a field declaration is rejected "
+                    f"by the strict-compliance taxonomy. Replace with "
+                    f"one of the recognized annotations: "
                     f"`// sim-instrumentation`, `// test-only-override`, "
                     f"`// back-pointer`, `// config`, or "
-                    f"`// timing-naming-allow: <reason>`. See "
-                    f"sparkling-dazzling-starfish.md Phase 7."
+                    f"`// timing-naming-allow: <reason>`; or wrap the "
+                    f"field in a primitive (`Reg<T>` / `RegFifo<T>` / "
+                    f"`PulseReg<T>` / `Wire<T>`) if it actually holds "
+                    f"clocked state."
                 ),
             ))
             continue
@@ -1094,12 +1086,12 @@ def _check_strict_taxonomy(
             message=(
                 f"{cls.name}::{name} — plain field of a timing-model "
                 f"state-holding class must be wrapped in a primitive "
-                f"(Reg<T> / RegFifo<T> / PulseReg<T> / Wire<T>) or "
-                f"annotated with one of: `// sim-instrumentation`, "
-                f"`// test-only-override`, `// back-pointer`, "
-                f"`// config`, or "
-                f"`// timing-naming-allow: <reason>`. See "
-                f"sparkling-dazzling-starfish.md Phase 7."
+                f"(`Reg<T>` / `RegFifo<T>` / `PulseReg<T>` / `Wire<T>` "
+                f"— see sim/include/gpu_sim/timing/reg.h) if it holds "
+                f"clocked state, or annotated to declare it non-state: "
+                f"`// sim-instrumentation`, `// test-only-override`, "
+                f"`// back-pointer`, `// config`, or "
+                f"`// timing-naming-allow: <reason>`."
             ),
         ))
 
@@ -1124,27 +1116,31 @@ def lint_header(path: Path) -> list[Finding]:
         # helper classes like MSHRFile.
         _check_no_raw_current_next_pair(cls, lines, path, findings)
         _check_reg_members_enrolled(cls, lines, path, findings)
-        # Phase 7 (sparkling-dazzling-starfish): strict-compliance
-        # per-member classification on every timing-model state-holding
-        # class. Pure POD structs (no primitives, no RegisteredStage)
-        # are skipped — they're sub-objects that own their own state.
+        # Strict-compliance per-member classification on every
+        # timing-model state-holding class. Pure POD structs (no
+        # primitives, no RegisteredStage) are skipped — they're
+        # sub-objects that own their own state.
         _check_strict_taxonomy(cls, lines, path, findings)
     return findings
 
 
 def lint_no_current_mut_calls(sim_root: Path) -> list[Finding]:
-    """Phase 8 of current_mut() elimination: `Reg<T>::current_mut()` is
-    deleted from `reg.h`. Any call site re-introducing it is a build
-    error from the compiler too, but the lint provides a clearer message
-    by reporting *where* and pointing to the elimination plan. Scans
-    every .cpp and .h under `sim_root` for `current_mut(` and flags each
-    occurrence outside reg.h's own historical-context comment."""
+    """Forbid any `Reg<T>::current_mut()` call site.
+
+    `current_mut()` does not exist on `Reg<T>` — a register's committed
+    Q does not change between clock edges, so a mid-cycle write to the
+    committed slot has no synthesis analog. The compiler would already
+    error on a re-introduction; this lint provides a clearer per-site
+    message pointing at the hardware-faithful encodings to use instead.
+    Scans every .cpp and .h under `sim_root` for `current_mut(` and
+    flags each occurrence outside reg.h's own documentation comment.
+    """
     findings: list[Finding] = []
     pattern = re.compile(r"\bcurrent_mut\s*\(")
     for path in sorted(sim_root.rglob("*.cpp")):
         text = path.read_text()
         for i, line in enumerate(text.splitlines(), start=1):
-            # Skip comments — historical references in doc comments are fine.
+            # Skip comments — references in doc comments are fine.
             stripped = line.lstrip()
             if stripped.startswith("//") or stripped.startswith("*"):
                 continue
@@ -1152,13 +1148,15 @@ def lint_no_current_mut_calls(sim_root: Path) -> list[Finding]:
                 findings.append(Finding(
                     file=path, line=i, rule="no-current-mut",
                     message=(
-                        f"current_mut() call site — the method was deleted "
-                        f"in Phase 8 of current_mut() elimination "
-                        f"(project-plans/goofy-humming-dream.md). Use the "
-                        f"hardware-faithful encoding documented in reg.h "
-                        f"(combinational Wire gating, PulseReg<T> for "
-                        f"memoryless slots, staged set_next/next_mut for "
-                        f"the rest)."
+                        f"current_mut() call site — `Reg<T>::current_mut()` "
+                        f"does not exist; mid-cycle writes to the committed "
+                        f"slot have no synthesis analog. Use one of the "
+                        f"hardware-faithful encodings in "
+                        f"sim/include/gpu_sim/timing/reg.h: combinational "
+                        f"`Wire<T>` gating for same-cycle signals, "
+                        f"`PulseReg<T>` for memoryless command slots, or "
+                        f"staged `set_next()` / `next_mut()` on a `Reg<T>` "
+                        f"for clock-edge writes."
                     ),
                 ))
     for path in sorted(sim_root.rglob("*.h")):
@@ -1174,8 +1172,11 @@ def lint_no_current_mut_calls(sim_root: Path) -> list[Finding]:
                 findings.append(Finding(
                     file=path, line=i, rule="no-current-mut",
                     message=(
-                        f"current_mut() call site — see Phase 8 of "
-                        f"current_mut() elimination."
+                        f"current_mut() call site — `Reg<T>::current_mut()` "
+                        f"does not exist; use `Wire<T>`, `PulseReg<T>`, or "
+                        f"staged `set_next()` / `next_mut()` per the "
+                        f"encodings documented in "
+                        f"sim/include/gpu_sim/timing/reg.h."
                     ),
                 ))
     return findings
@@ -1192,7 +1193,7 @@ def lint_directory(header_dir: Path) -> list[Finding]:
 
 
 # ───────────────────────────────────────────────────────────────────────
-# Cross-module-read layer (Phase 10F)
+# Cross-module-read layer
 #
 # A libclang pass over the timing `.cpp` translation units. It finds
 # every cross-module `other->next_*()` member-call read and classifies
@@ -1480,7 +1481,7 @@ def main(argv: list[str] | None = None) -> int:
         "--report-only", action="store_true",
         help=("Always exit 0 regardless of findings. Useful for local "
               "exploration; CI invokes the script without this flag and "
-              "treats any finding as a failure (Phase 6 enforcement)."),
+              "treats any finding as a failure."),
     )
     ap.add_argument(
         "--compile-db", type=Path, default=DEFAULT_COMPILE_DB,
@@ -1505,12 +1506,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # Header-naming layers.
     findings = lint_directory(args.header_dir)
-    # Phase 8 of current_mut() elimination: ensure no caller has re-introduced
-    # the deleted method.
+    # Ensure no caller has re-introduced the deleted `current_mut()` method.
     findings.extend(lint_no_current_mut_calls(args.sim_root))
     cross_module_unavailable = False
 
-    # Cross-module-read layer (Phase 10F).
+    # Cross-module-read layer.
     if args.skip_cross_module:
         print("cross-module-read layer: skipped (--skip-cross-module)")
     else:

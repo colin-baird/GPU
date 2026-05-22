@@ -4,7 +4,7 @@
 namespace gpu_sim {
 
 void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
-    // Phase 1 discipline: writes only into the staged slot.
+    // Writes only into the staged slot.
     busy_.set_next(true);
     cycles_remaining_.set_next(DIVIDE_LATENCY);
     WritebackEntry& pr = pending_result_.next_mut();
@@ -16,13 +16,13 @@ void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
     pr.pc = input.pc;
     pr.raw_instruction = input.decoded.raw;
     pr.issue_cycle = cycle;
-    // Phase 10B.0.5: div_stats.instructions is incremented in commit()
-    // (gated on accepted_this_cycle_), not here.
+    // div_stats.instructions is incremented in commit() (gated on
+    // accepted_this_cycle_), not here.
     accepted_this_cycle_.drive(true);
 }
 
 void DivideUnit::evaluate() {
-    // Phase 10B.1: REGISTERED opcoll->unit edge via the pull model.
+    // REGISTERED opcoll->unit edge via the pull model.
     if (opcoll_ != nullptr) {
         const auto& dispatched = opcoll_->current_output();
         if (dispatched && dispatched->decoded.target_unit == ExecUnit::DIVIDE) {
@@ -32,11 +32,11 @@ void DivideUnit::evaluate() {
 
     // Operates on the staged slots (seeded equal to current_* by seed_next()
     // at the top of the tick, possibly updated by accept() earlier this tick).
-    // Phase 10B.3: the result buffer is a plain double-buffered pipeline
-    // register — assign it fresh every cycle.
+    // The result buffer is a plain double-buffered pipeline register —
+    // assign it fresh every cycle.
     result_buffer_.set_next(WritebackEntry{});
-    // Phase 10B.0.5: capture the per-cycle busy flag before the body may
-    // clear next_busy_; div_stats.busy_cycles is incremented at commit().
+    // Capture the per-cycle busy flag before the body may clear next_busy_;
+    // div_stats.busy_cycles is incremented at commit().
     busy_this_cycle_.drive(busy_.next());
     if (busy_.next()) {
         cycles_remaining_.next_mut()--;
@@ -48,18 +48,17 @@ void DivideUnit::evaluate() {
 }
 
 void DivideUnit::commit() {
-    // Phase 10B.3: writeback-stall self-gate. On a stalled cycle this stage
-    // holds — every Reg holds, so the next tick's seed_next()+evaluate()
-    // re-derive the identical countdown step and (if the countdown reached 0)
-    // the identical result. The countdown is decremented at most once per
+    // Writeback-stall self-gate. On a stalled cycle this stage holds —
+    // every Reg holds, so the next tick's seed_next()+evaluate() re-derive
+    // the identical countdown step and (if the countdown reached 0) the
+    // identical result. The countdown is decremented at most once per
     // non-stalled cycle.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
 
-    // Phase 10B.0.5: Stats increments relocated here from evaluate()/accept().
-    // Both per-cycle flags are consumed and cleared at commit() so a commit()
-    // not preceded by an evaluate() never re-counts a stale flag.
+    // Both per-cycle flags are consumed and cleared at commit() so a
+    // commit() not preceded by an evaluate() never re-counts a stale flag.
     if (busy_this_cycle_.value()) {
         stats_.div_stats.busy_cycles++;
     }
@@ -73,12 +72,12 @@ void DivideUnit::commit() {
 }
 
 bool DivideUnit::current_has_result() const {
-    // Phase 10B.3: REGISTERED unit->arbiter edge — committed state.
+    // REGISTERED unit->arbiter edge — committed state.
     return result_buffer_.current().valid;
 }
 
 WritebackEntry DivideUnit::consume_result() {
-    // Phase 10B.3: pure read — mutates nothing.
+    // Pure read — mutates nothing.
     return result_buffer_.current();
 }
 

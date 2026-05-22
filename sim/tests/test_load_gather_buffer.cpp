@@ -57,7 +57,7 @@ TEST_CASE("LoadGatherBuffer: coalesced write fills all 32 slots in one cycle",
     LoadGatherBufferFile file(NUM_WARPS, stats);
 
     file.claim(0, /*dest_reg=*/7, /*pc=*/0, /*issue_cycle=*/0, /*raw=*/0);
-    // Phase M2: claim is REGISTERED. Drive commit + evaluate to apply.
+    // claim is REGISTERED. Drive commit + evaluate to apply.
     file.commit();
     file.evaluate();
     REQUIRE(file.current_busy(0));
@@ -67,8 +67,8 @@ TEST_CASE("LoadGatherBuffer: coalesced write fills all 32 slots in one cycle",
     REQUIRE(file.try_write(0, FULL_MASK, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
 
-    // Phase 10D: the fill lands in next_buffers_; commit() flips it into the
-    // committed buffer state that buffer() and current_has_result() expose.
+    // The fill lands in next_buffers_; commit() flips it into the committed
+    // buffer state that buffer() and current_has_result() expose.
     file.commit();
     REQUIRE(file.buffer(0).filled_count == WARP_SIZE);
     REQUIRE(file.current_has_result());
@@ -86,7 +86,7 @@ TEST_CASE("LoadGatherBuffer: partial write populates only selected slots",
     Stats stats;
     LoadGatherBufferFile file(NUM_WARPS, stats);
     file.claim(0, 1, 0, 0, 0);
-    // Phase M2: apply REGISTERED claim before exercising try_write.
+    // Apply REGISTERED claim before exercising try_write.
     file.commit();
     file.evaluate();
 
@@ -97,7 +97,7 @@ TEST_CASE("LoadGatherBuffer: partial write populates only selected slots",
     REQUIRE(file.try_write(0, mask, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
 
-    // Phase 10D: commit() flips the partial fill into the committed buffer.
+    // commit() flips the partial fill into the committed buffer.
     file.commit();
     const auto& buf = file.buffer(0);
     REQUIRE(buf.filled_count == 8);
@@ -122,9 +122,8 @@ TEST_CASE("LoadGatherBuffer: writeback withheld until all 32 slots valid",
     Stats stats;
     FixedLatencyMemory mem_if(MEM_LATENCY, stats);
     LoadGatherBufferFile gather_file(NUM_WARPS, stats);
-    // Phase 4 (close-the-Reg-family-migration): cross-stage response /
-    // write-ack RegFifos (TimingModel-owned in production); local here and
-    // committed in lockstep with mem_if.
+    // The cross-stage response / write-ack RegFifos are TimingModel-owned in
+    // production; local here and committed in lockstep with mem_if.
     RegFifo<MemoryResponse> mem_responses;
     RegFifo<MemoryResponse> mem_write_acks;
     mem_if.set_response_queues(&mem_responses, &mem_write_acks);
@@ -139,21 +138,20 @@ TEST_CASE("LoadGatherBuffer: writeback withheld until all 32 slots valid",
     // warp so we don't perturb warp 0's gather buffer.
     auto results = make_values(0);
     gather_file.claim(/*warp_id=*/1, 3, 0, 0, 0);
-    // Phase M2: apply REGISTERED claim before driving the cache request.
+    // Apply REGISTERED claim before driving the cache request.
     gather_file.commit();
     gather_file.evaluate();
     REQUIRE(cache.process_load(0, 1, FULL_MASK, results, 1, 0, 0));
-    // Phase M5: drain the staged read request into in_flight_ before ticking.
+    // Drain the staged read request into in_flight_ before ticking.
     mem_if.commit();
     for (uint32_t i = 0; i < MEM_LATENCY; ++i) mem_if.evaluate();
-    // Phase 4 (close-the-Reg-family-migration): commit the cross-stage
-    // response FIFO so mem_if's stage_push lands in current_ and the
-    // cache's handle_responses can read it.
+    // Commit the cross-stage response FIFO so mem_if's stage_push lands in
+    // current_ and the cache's handle_responses can read it.
     commit_mem_fifos();
     cache.handle_responses();
-    // Phase 10D: the FILL landed in next_buffers_; commit() flips it into the
-    // committed buffer so consume_result() (a pure committed read) sees the
-    // full buffer and stages its release.
+    // The FILL landed in next_buffers_; commit() flips it into the committed
+    // buffer so consume_result() (a pure committed read) sees the full buffer
+    // and stages its release.
     gather_file.commit();
     (void)gather_file.consume_result();
     cache.commit();
@@ -165,27 +163,27 @@ TEST_CASE("LoadGatherBuffer: writeback withheld until all 32 slots valid",
     // Now issue a serialized load on warp 0: lane 0 hits line 0, lanes 1..31
     // miss into distinct lines.
     gather_file.claim(/*warp_id=*/0, /*dest_reg=*/9, 0, 0, 0);
-    // Phase M2: apply REGISTERED claim.
+    // Apply REGISTERED claim.
     gather_file.commit();
     gather_file.evaluate();
     auto values = make_values(500);
 
     // Lane 0 — hit.
     REQUIRE(cache.process_load(/*addr=*/0, 0, /*mask=*/1u, values, 1, 0, 0));
-    // Phase 10D: the HIT fill lands in next_buffers_; commit() to observe it.
+    // The HIT fill lands in next_buffers_; commit() to observe it.
     gather_file.commit();
     REQUIRE(gather_file.buffer(0).filled_count == 1);
     REQUIRE_FALSE(gather_file.current_has_result());
 
-    // Lanes 1..31 — each a miss on a distinct line. Phase M5: each
-    // miss stages a request in mem_if's next_read_request_; commit +
-    // evaluate between issues drains the previous request into
-    // in_flight_ before the next set_next_read_request would overwrite
-    // the staging slot.
-    // registered-mshr-write-buffer: each miss allocates an MSHR into
-    // next_entries_; cache.commit() between issues flips it into
-    // current_entries_ so the next allocate() scans a consistent file and
-    // picks a fresh free slot (without it every allocate would reuse slot 0).
+    // Lanes 1..31 — each a miss on a distinct line. Each miss stages a
+    // request in mem_if's next_read_request_; commit + evaluate between
+    // issues drains the previous request into in_flight_ before the next
+    // set_next_read_request would overwrite the staging slot.
+    //
+    // Each miss also allocates an MSHR into next_entries_; cache.commit()
+    // between issues flips it into current_entries_ so the next allocate()
+    // scans a consistent file and picks a fresh free slot (without it every
+    // allocate would reuse slot 0).
     for (uint32_t lane = 1; lane < WARP_SIZE; ++lane) {
         uint32_t addr = static_cast<uint32_t>(lane) * LINE_SIZE * 100;
         uint32_t mask = 1u << lane;
@@ -193,10 +191,10 @@ TEST_CASE("LoadGatherBuffer: writeback withheld until all 32 slots valid",
         cache.commit();
         mem_if.commit();
         mem_if.evaluate();
-        // Phase 4 (close-the-Reg-family-migration): each loop iteration is
-        // one cycle — commit the cross-stage response FIFO so the prior
-        // iteration's stage_push lands before the next iteration's
-        // stage_push (RegFifo holds at most one staged push per cycle).
+        // Each loop iteration is one cycle — commit the cross-stage response
+        // FIFO so the prior iteration's stage_push lands before the next
+        // iteration's stage_push (RegFifo holds at most one staged push per
+        // cycle).
         commit_mem_fifos();
         gather_file.commit();
     }
@@ -215,12 +213,11 @@ TEST_CASE("LoadGatherBuffer: writeback withheld until all 32 slots valid",
     for (uint32_t cycle = 0; cycle < 200 && fills_completed < WARP_SIZE - 1;
          ++cycle) {
         mem_if.evaluate();
-        // Phase 4 (close-the-Reg-family-migration): commit the cross-stage
-        // response FIFO between mem_if.evaluate's stage_push and the
-        // following cache.evaluate's read — production runs this in the
-        // commit_cross_stage_fifos pass at end of tick. Also commit again
-        // after cache.evaluate so the stage_response_pop is applied before
-        // the next iteration's mem_if.evaluate.
+        // Commit the cross-stage response FIFO between mem_if.evaluate's
+        // stage_push and the following cache.evaluate's read — production
+        // runs this in the commit_cross_stage_fifos pass at end of tick. Also
+        // commit again after cache.evaluate so the stage_response_pop is
+        // applied before the next iteration's mem_if.evaluate.
         commit_mem_fifos();
         cache.evaluate();
         commit_mem_fifos();
@@ -248,16 +245,15 @@ TEST_CASE("LoadGatherBuffer: gather_buffer_stall_cycles increments when warp is 
                   mem_if, gather_file, stats);
     LdStUnit ldst(8, 4, stats);
     CoalescingUnit coal(ldst, cache, gather_file, LINE_SIZE, stats);
-    // Phase 3 (close-the-Reg-family-migration): wire the cross-stage addr-
-    // gen FIFO (normally owned by TimingModel) and commit it explicitly in
-    // the fixture's tick sequence.
+    // Wire the cross-stage addr-gen FIFO (normally owned by TimingModel) and
+    // commit it explicitly in the fixture's tick sequence.
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
     ldst.set_addr_gen_fifo(&addr_gen_fifo);
     coal.set_addr_gen_fifo(&addr_gen_fifo);
 
     // Mark warp 0's gather buffer busy without issuing a load.
     gather_file.claim(0, 1, 0, 0, 0);
-    // Phase M2: apply REGISTERED claim.
+    // Apply REGISTERED claim.
     gather_file.commit();
     gather_file.evaluate();
     REQUIRE(gather_file.current_busy(0));
@@ -290,21 +286,21 @@ TEST_CASE("LoadGatherBuffer: consume_result releases buffer and re-claim succeed
     LoadGatherBufferFile file(NUM_WARPS, stats);
 
     file.claim(2, 11, 0, 0, 0);
-    // Phase M2: apply REGISTERED claim.
+    // Apply REGISTERED claim.
     file.commit();
     file.evaluate();
     auto values = make_values(1);
     REQUIRE(file.try_write(2, FULL_MASK, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
-    // Phase M4: latch staged has_result via commit before observing.
+    // Latch staged has_result via commit before observing.
     file.commit();
     REQUIRE(file.current_has_result());
 
     WritebackEntry wb = file.consume_result();
     REQUIRE(wb.valid);
 
-    // Phase 10D: consume_result() is a pure read — it stages the buffer
-    // release into next_release_; commit() applies it.
+    // consume_result() is a pure read — it stages the buffer release into
+    // next_release_; commit() applies it.
     file.commit();
     const auto& buf = file.buffer(2);
     REQUIRE_FALSE(buf.busy);
@@ -316,7 +312,7 @@ TEST_CASE("LoadGatherBuffer: consume_result releases buffer and re-claim succeed
 
     // Re-claim must succeed (no assert, buffer clean).
     file.claim(2, 13, 0, 0, 0);
-    // Phase M2: apply REGISTERED claim.
+    // Apply REGISTERED claim.
     file.commit();
     file.evaluate();
     REQUIRE(file.current_busy(2));
@@ -327,14 +323,14 @@ TEST_CASE("LoadGatherBuffer: round-robin emission across two completed buffers",
     Stats stats;
     LoadGatherBufferFile file(NUM_WARPS, stats);
 
-    // Phase 7: the gather-buffer write port is a single shared resource
-    // (spec §5.3 Port model — one line-to-gather-buffer extraction per
-    // cycle). Two buffers completing therefore requires two cycles of
-    // try_write with a commit between them. rr_pointer_ starts at 0, so
-    // consume_result() should return warp 1 first, then warp 3.
-    // Phase M2: each REGISTERED claim takes a commit + evaluate to apply.
-    // The single-slot claim_request can hold only one pending claim at a
-    // time, so we drive the cycle boundary between consecutive claims.
+    // The gather-buffer write port is a single shared resource (spec §5.3
+    // Port model — one line-to-gather-buffer extraction per cycle). Two
+    // buffers completing therefore requires two cycles of try_write with a
+    // commit between them. rr_pointer_ starts at 0, so consume_result()
+    // should return warp 1 first, then warp 3.
+    // Each REGISTERED claim takes a commit + evaluate to apply. The
+    // single-slot claim_request can hold only one pending claim at a time,
+    // so we drive the cycle boundary between consecutive claims.
     file.claim(1, 5, 0, 0, 0);
     file.commit();
     file.evaluate();
@@ -354,7 +350,7 @@ TEST_CASE("LoadGatherBuffer: round-robin emission across two completed buffers",
     WritebackEntry first = file.consume_result();
     REQUIRE(first.warp_id == 1);
     REQUIRE(first.dest_reg == 5);
-    // Phase M4: recompute REGISTERED has_result via commit between consumes.
+    // Recompute REGISTERED has_result via commit between consumes.
     file.commit();
 
     REQUIRE(file.current_has_result());
@@ -368,7 +364,7 @@ TEST_CASE("LoadGatherBuffer: round-robin emission across two completed buffers",
     // Next completed buffer after warp 3 should wrap back and prefer the
     // lowest index first: complete warp 0 and warp 2 simultaneously. After
     // the previous emission rr_pointer_ is (3 + 1) % 4 = 0, so warp 0 wins.
-    // Phase M2: drive cycle boundary between consecutive claims.
+    // Drive cycle boundary between consecutive claims.
     file.claim(0, 9, 0, 0, 0);
     file.commit();
     file.evaluate();
@@ -386,10 +382,10 @@ TEST_CASE("LoadGatherBuffer: round-robin emission across two completed buffers",
 
     WritebackEntry third = file.consume_result();
     REQUIRE(third.warp_id == 0);
-    // Phase 10D: consume_result() stages the release (and the round-robin
-    // pointer advance) for commit(). commit() between the two consumes
-    // applies warp 0's release and advances rr_pointer_ so the next scan
-    // selects warp 2.
+    // consume_result() stages the release (and the round-robin pointer
+    // advance) for commit(). commit() between the two consumes applies
+    // warp 0's release and advances rr_pointer_ so the next scan selects
+    // warp 2.
     file.commit();
     WritebackEntry fourth = file.consume_result();
     REQUIRE(fourth.warp_id == 2);
@@ -404,7 +400,7 @@ TEST_CASE("LoadGatherBuffer: FILL wins port over same-cycle HIT", "[gather_buffe
     Stats stats;
     LoadGatherBufferFile file(NUM_WARPS, stats);
     file.claim(0, 3, 0, 0, 0);
-    // Phase M2: apply REGISTERED claim.
+    // Apply REGISTERED claim.
     file.commit();
     file.evaluate();
 
@@ -421,8 +417,8 @@ TEST_CASE("LoadGatherBuffer: FILL wins port over same-cycle HIT", "[gather_buffe
     REQUIRE(stats.gather_buffer_port_conflict_cycles == 1);
 
     // FILL's write should be the one that landed; HIT's must not have
-    // overwritten or added to slot 1. Phase 10D: the fill landed in
-    // next_buffers_; commit() flips it into the committed buffer.
+    // overwritten or added to slot 1. The fill landed in next_buffers_;
+    // commit() flips it into the committed buffer.
     file.commit();
     const auto& buf = file.buffer(0);
     REQUIRE(buf.slot_valid[0]);
@@ -433,7 +429,7 @@ TEST_CASE("LoadGatherBuffer: FILL wins port over same-cycle HIT", "[gather_buffe
     // Next cycle the HIT should succeed.
     REQUIRE(file.try_write(0, 0x2u, hit_vals,
                            LoadGatherBufferFile::GatherWriteSource::HIT));
-    // Phase 10D: commit() to observe the HIT fill.
+    // commit() to observe the HIT fill.
     file.commit();
     REQUIRE(buf.slot_valid[1]);
     REQUIRE(buf.values[1] == 1000);

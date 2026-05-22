@@ -241,20 +241,18 @@ TEST_CASE("Branch: scheduler gates re-issue while branch is in flight", "[branch
     REQUIRE_FALSE(warps[0].instr_buffer.is_empty());
 
     // Simulate a branch already in flight — as if the BEQ just issued last
-    // cycle and is now sitting in the operand collector. Phase 5: this is
-    // now expressed via the BranchShadowTracker; we set next_ and commit so
-    // current_ reflects the in-flight bit at the start of the next cycle.
+    // cycle and is now sitting in the operand collector. This is expressed via
+    // the BranchShadowTracker; we set next_ and commit so current_ reflects
+    // the in-flight bit at the start of the next cycle.
     BranchShadowTracker branch_tracker;
     branch_tracker.note_branch_issued(0);
     branch_tracker.commit();
 
     WarpScheduler scheduler(1, warps.data(), func_model, stats);
-    // Phase 2: scoreboard and branch_tracker now arrive via
-    // set_dependencies() (post-construction pointer wiring) instead of
-    // through the constructor. Phase 10B.0: the opcoll / unit busy-poll
-    // pointers were removed; the scheduler now predicts unit availability
-    // from its own issue scoreboard. ldst is left null (the LDST FIFO gate
-    // treats an absent ldst as an empty FIFO).
+    // The scoreboard and branch_tracker arrive via set_dependencies()
+    // (post-construction pointer wiring). The scheduler predicts unit
+    // availability from its own issue scoreboard. ldst is left null (the LDST
+    // FIFO gate treats an absent ldst as an empty FIFO).
     scheduler.set_dependencies(&scoreboard, &branch_tracker, nullptr);
 
     scoreboard.seed_next();
@@ -273,10 +271,10 @@ TEST_CASE("Branch: scheduler gates re-issue while branch is in flight", "[branch
     // Buffer head must still be the follow-up ADDI (not popped by issue).
     REQUIRE(warps[0].instr_buffer.size() == 1);
 
-    // Flip the gate: simulate the branch retiring from the operand
-    // collector. Phase 5: this clears the tracker's next_ slot, and a
-    // commit() flips it into current_ so the scheduler's eligibility check
-    // (which reads current_) sees the warp as no longer in flight.
+    // Flip the gate: simulate the branch retiring from the operand collector.
+    // This clears the tracker's next_ slot, and a commit() flips it into
+    // current_ so the scheduler's eligibility check (which reads current_)
+    // sees the warp as no longer in flight.
     branch_tracker.note_resolved_correctly(0);
     branch_tracker.commit();
 
@@ -286,10 +284,8 @@ TEST_CASE("Branch: scheduler gates re-issue while branch is in flight", "[branch
     scheduler.commit();
     scoreboard.commit();
     branch_tracker.commit();
-    // Phase 6 (sparkling-dazzling-starfish.md): scheduler stages the buffer
-    // pop now; drive the per-warp instr_buffer.commit() to apply it (parallels
-    // the Phase 4 PulseReg precedent of interposing commit calls in
-    // bypass-tick() fixtures).
+    // The scheduler stages the buffer pop; drive the per-warp
+    // instr_buffer.commit() to apply it (bypass-tick() fixture pattern).
     warps[0].instr_buffer.commit();
 
     // Now the follow-up ADDI must issue.
@@ -431,12 +427,10 @@ TEST_CASE("Branch: mispredict flush drains warp buffer and forces refill delay",
         }
         if (mispredict_seen && !refill_rest_observed) {
             const auto& snap = timing.current_cycle_snapshot();
-            // Phase 5 (+1 cycle on mispredict): the redirect is now
-            // REGISTERED through opcoll.commit -> fetch.commit, so the
-            // mispredict-cycle's flush is deferred by one cycle. The warp
-            // shows WAIT_BRANCH_SHADOW for the deferred cycle (the gate
-            // that was previously WAIT_FRONTEND on the mispredict cycle is
-            // now BRANCH_SHADOW because branch_in_flight stays true through
+            // The redirect is REGISTERED through opcoll.commit -> fetch.commit,
+            // so the mispredict-cycle's flush is deferred by one cycle. The
+            // warp shows WAIT_BRANCH_SHADOW for the deferred cycle (the gate
+            // is BRANCH_SHADOW because branch_in_flight stays true through
             // the cycle the redirect applies). Either WAIT_FRONTEND or
             // WAIT_BRANCH_SHADOW post-mispredict proves the scheduler
             // observed a stall window during recovery — accept either.
@@ -497,8 +491,7 @@ TEST_CASE("Fetch: will_be_full gate skips warp when decode-pending + buf near fu
     fetch.set_decode_pending_warp_override(0);  // decode holds a pending entry for warp 0
 
     uint64_t skip_all_full_before = stats.fetch_skip_all_full;
-    // Phase 2 (close-the-Reg-family-migration): pc_ is Reg<uint32_t>;
-    // committed read.
+    // pc_ is Reg<uint32_t>; committed read.
     uint32_t pc_before = warps[0].pc_.current();
     uint32_t buf_size_before = warps[0].instr_buffer.size();
 

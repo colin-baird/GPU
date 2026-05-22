@@ -8,13 +8,12 @@ namespace gpu_sim {
 
 // Per-warp hardware state.
 //
-// Phase 2 (close-the-Reg-family-migration): `pc_` and `active_` are wrapped
-// as `Reg<T>`. Fetch is the sole writer of `pc_` (and always writes
-// next-cycle's PC). `active_` is written by the ECALL-retirement path
-// mid-tick before fetch.evaluate() reads it (handled by the per-warp
-// `deactivation_request_` Wire on `TimingModel`) and by the panic
-// controller in step 3 of the panic drain (fetch does not run in the panic
-// branch, so the staged write is sufficient there).
+// `pc_` and `active_` are wrapped as `Reg<T>`. Fetch is the sole writer of
+// `pc_` (and always writes next-cycle's PC). `active_` is written by the
+// ECALL-retirement path mid-tick before fetch.evaluate() reads it (handled
+// by the per-warp `deactivation_request_` Wire on `TimingModel`) and by the
+// panic controller in step 3 of the panic drain (fetch does not run in the
+// panic branch, so the staged write is sufficient there).
 //
 // Helpers `seed_next()` / `commit()` drive both per-warp Regs together.
 // `TimingModel::tick()` calls these for every warp on every tick;

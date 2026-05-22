@@ -74,13 +74,12 @@ struct SchedulerFixture {
         scheduler = std::make_unique<WarpScheduler>(
             num_warps, warps.data(), func_model, stats,
             config.multiply_pipeline_stages);
-        // Phase 10B.0: scoreboard and branch_tracker wired via
-        // set_dependencies(). The opcoll / unit busy-poll pointers were
-        // removed — the scheduler predicts unit availability from its own
-        // issue scoreboard (unit_busy_ countdowns + the writeback bitmap).
-        // ldst stays null (the LDST FIFO gate sees an empty FIFO). Tests
-        // that need to gate a specific unit busy or a writeback slot drive
-        // the scoreboard directly via test_set_unit_busy() /
+        // The scoreboard and branch_tracker are wired via set_dependencies().
+        // The scheduler predicts unit availability from its own issue
+        // scoreboard (unit_busy_ countdowns + the writeback bitmap). ldst
+        // stays null (the LDST FIFO gate sees an empty FIFO). Tests that need
+        // to gate a specific unit busy or a writeback slot drive the
+        // scoreboard directly via test_set_unit_busy() /
         // test_reserve_writeback_slot().
         scheduler->set_dependencies(&scoreboard, &branch_tracker, nullptr);
     }
@@ -109,8 +108,8 @@ TEST_CASE("WarpScheduler: issues from non-empty buffer", "[scheduler]") {
     f.scheduler->evaluate();
     f.scheduler->commit();
 
-    // Phase 10B.2: scheduler->opcoll output is REGISTERED — current_output()
-    // exposes the committed slot, so the test commits before observing it.
+    // The scheduler->opcoll output is REGISTERED — current_output() exposes
+    // the committed slot, so the test commits before observing it.
     REQUIRE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_output()->warp_id == 0);
     REQUIRE(f.stats.total_instructions_issued == 1);
@@ -238,9 +237,9 @@ TEST_CASE("WarpScheduler: stalls a WAW hazard to keep same-register writeback in
 }
 
 TEST_CASE("WarpScheduler: stalls on writeback-bitmap contention", "[scheduler]") {
-    // Phase 10B.0: the scheduler refuses to issue a fixed-latency op whose
-    // predicted writeback cycle is already claimed in the bitmap. Reserve the
-    // ALU writeback slot for this cycle's issue, then verify a writing ALU op
+    // The scheduler refuses to issue a fixed-latency op whose predicted
+    // writeback cycle is already claimed in the bitmap. Reserve the ALU
+    // writeback slot for this cycle's issue, then verify a writing ALU op
     // cannot issue (its offset-0 reservation collides).
     SchedulerFixture f(1);
     f.load_and_push(0, 0, encode_addi(5, 0, 42)); // ALU op, writes x5
@@ -248,9 +247,9 @@ TEST_CASE("WarpScheduler: stalls on writeback-bitmap contention", "[scheduler]")
     // test_reserve_writeback_slot stamps writeback_bitmap_[head + offset]
     // pre-evaluate. evaluate() first clears the old head and advances
     // bitmap_head_ by 1, then the gate checks writeback_bitmap_[head + 3] for
-    // an ALU op (Phase 10B end-of-phase ALU issue->writeback offset is 3 —
-    // three REGISTERED forward edges). Reserving at offset 4 here lands
-    // exactly on (post-advance head) + 3, so the gate sees the collision.
+    // an ALU op (ALU issue->writeback offset is 3 — three REGISTERED forward
+    // edges). Reserving at offset 4 here lands exactly on (post-advance head)
+    // + 3, so the gate sees the collision.
     f.scheduler->seed_next();
     f.scheduler->test_reserve_writeback_slot(ExecUnit::ALU, 4);
 
@@ -298,9 +297,9 @@ TEST_CASE("WarpScheduler: multiply writeback bitmap uses configured pipeline dep
 }
 
 TEST_CASE("WarpScheduler: stalls when iterative target unit busy", "[scheduler]") {
-    // Phase 10B.0: an iterative unit (DIVIDE) occupied by an in-flight op
-    // cannot accept a new one. The structural-hazard countdown unit_busy_
-    // models this; arm it directly via the test hook.
+    // An iterative unit (DIVIDE) occupied by an in-flight op cannot accept a
+    // new one. The structural-hazard countdown unit_busy_ models this; arm it
+    // directly via the test hook.
     SchedulerFixture f(1);
     f.load_and_push(0, 0, encode_div(5, 1, 2)); // DIV -> DivideUnit
 
@@ -439,14 +438,13 @@ TEST_CASE("WarpScheduler: scoreboard-stalled warp becomes eligible next cycle wh
 
 TEST_CASE("WarpScheduler: fully-pipelined ALU issues one op per cycle",
           "[scheduler][timing]") {
-    // Phase 10B.0 regression: ALU is a fully-pipelined unit
-    // (kUnitIterationLatency[ALU] == 0), so it has no structural input gate —
-    // its only issue limiter is the writeback bitmap, which advances one slot
-    // per cycle and therefore frees a fresh offset-0 entry every cycle. A
-    // bookkeeping bug that armed unit_busy_ for ALU, or that failed to clear
-    // the elapsed bitmap slot, would cap ALU throughput below 1/cycle. This
-    // pins the back-to-back-issue property that the removed busy poll
-    // (which never blocked the fully-pipelined ALU) used to guarantee.
+    // ALU is a fully-pipelined unit (kUnitIterationLatency[ALU] == 0), so it
+    // has no structural input gate — its only issue limiter is the writeback
+    // bitmap, which advances one slot per cycle and therefore frees a fresh
+    // offset-0 entry every cycle. A bookkeeping bug that armed unit_busy_ for
+    // ALU, or that failed to clear the elapsed bitmap slot, would cap ALU
+    // throughput below 1/cycle. This pins the back-to-back-issue property
+    // that fully-pipelined units must guarantee.
     SchedulerFixture f(1);
     constexpr int kCount = 8;
 

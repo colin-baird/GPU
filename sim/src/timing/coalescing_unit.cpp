@@ -12,7 +12,7 @@ CoalescingUnit::CoalescingUnit(LdStUnit& ldst, L1Cache& cache,
 }
 
 void CoalescingUnit::evaluate() {
-    // Phase M3 (valid/ready handshake):
+    // Valid/ready handshake:
     //
     //   producer (this)        consumer (cache)
     //   ─────────────          ────────────────
@@ -30,10 +30,10 @@ void CoalescingUnit::evaluate() {
     // those untouched and re-stage the same cmd at the bottom.
 
     // Step 1: read this cycle's ack from cache. Only meaningful if we
-    // staged a cmd last cycle (cmd_in_flight_); otherwise the ready
-    // signal reflects an unrelated or stale cycle and must not advance us.
-    // Phase 6: all reads .next() (the seeded staged value, equal to
-    // current_ at the top of the tick); mutations via set_next / next_mut.
+    // staged a cmd last cycle (cmd_in_flight_); otherwise the ready signal
+    // reflects an unrelated or stale cycle and must not advance us. All
+    // reads .next() (the seeded staged value, equal to current_ at the top
+    // of the tick); mutations via set_next / next_mut.
     if (cmd_in_flight_.next()) {
         if (cache_.next_cmd_ready()) {
             if (is_coalesced_.next()) {
@@ -61,11 +61,11 @@ void CoalescingUnit::evaluate() {
         }
 
         current_entry_.set_next(fifo_front);
-        // Phase 3 (close-the-Reg-family-migration): stage the pop directly on
-        // the cross-stage addr-gen FIFO. The pop applies at TimingModel's
-        // dedicated ungated cross-stage commit pass (NOT at CoalescingUnit's
-        // own commit), so it drains even on a writeback-stall cycle when
-        // LdStUnit's commit is gated and the producer holds its push.
+        // Stage the pop directly on the cross-stage addr-gen FIFO. The pop
+        // applies at TimingModel's dedicated ungated cross-stage commit pass
+        // (NOT at CoalescingUnit's own commit), so it drains even on a
+        // writeback-stall cycle when LdStUnit's commit is gated and the
+        // producer holds its push.
         if (addr_gen_fifo_ != nullptr) {
             addr_gen_fifo_->stage_pop();
         }
@@ -147,13 +147,11 @@ void CoalescingUnit::evaluate() {
 }
 
 void CoalescingUnit::commit() {
-    // Phase 3 (close-the-Reg-family-migration): the addr-gen FIFO pop is
-    // applied by TimingModel's dedicated ungated cross-stage commit pass,
-    // not here. CoalescingUnit::commit no longer mutates the FIFO directly;
-    // the pop intent was already staged on the RegFifo in evaluate().
-    // Phase 6 of current_mut() elimination: flip the wrapped Regs
-    // (processing_, current_entry_, is_coalesced_, serial_index_,
-    // cmd_in_flight_) in one sweep.
+    // The addr-gen FIFO pop is applied by TimingModel's dedicated ungated
+    // cross-stage commit pass, not here. CoalescingUnit::commit does not
+    // mutate the FIFO directly; the pop intent was already staged on the
+    // RegFifo in evaluate(). commit_all() flips the wrapped Regs in one
+    // sweep.
     commit_all();
 }
 

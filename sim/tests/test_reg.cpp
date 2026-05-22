@@ -260,7 +260,7 @@ TEST_CASE("RegFifo: stage_pop counts and applies multiple pops at commit",
     fifo.commit();
     REQUIRE(fifo.current_size() == 3);
 
-    // Stage three pops in one cycle (Phase 5a — the multi-pop counter).
+    // Stage three pops in one cycle (the multi-pop counter).
     fifo.stage_pop();
     REQUIRE(fifo.pops_staged() == 1);
     fifo.stage_pop();
@@ -334,11 +334,11 @@ TEST_CASE("RegFifo: pops_staged enables peek-ahead during multi-pop staging",
 TEST_CASE("RegFifo: stage_push accumulates and applies multiple pushes at commit",
           "[reg][regfifo]") {
     RegFifo<int> fifo;
-    // Phase 5 (sparkling-dazzling-starfish.md): the multi-push extension
-    // lets a producer that may push more than one value per cycle (the
-    // DRAMSim3 fabric-clock stage emitting chunks_per_line PendingChunks
-    // per submit_*, the DRAM-clock stage emitting one ack per ClockTick)
-    // stage them all in one cycle. pushes_staged() reports the count.
+    // The multi-push extension lets a producer that may push more than one
+    // value per cycle (the DRAMSim3 fabric-clock stage emitting
+    // chunks_per_line PendingChunks per submit_*, the DRAM-clock stage
+    // emitting one ack per ClockTick) stage them all in one cycle.
+    // pushes_staged() reports the count.
     fifo.stage_push(1);
     REQUIRE(fifo.pushes_staged() == 1u);
     fifo.stage_push(2);
