@@ -180,7 +180,9 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("MultiplyUnit",         "WritebackArbiter", "REGISTERED", "result"),
         ("DivideUnit",           "WritebackArbiter", "REGISTERED", "result"),
         ("TLookupUnit",          "WritebackArbiter", "REGISTERED", "result"),
-        ("LdStUnit",             "WritebackArbiter", "REGISTERED", "result"),
+        # LdStUnit is NOT a writeback source: load results flow through
+        # LdStUnit → addr_gen_fifo → CoalescingUnit → L1Cache →
+        # LoadGatherBufferFile → WritebackArbiter.
         ("LoadGatherBufferFile", "WritebackArbiter", "REGISTERED", "result"),
         ("LdStUnit",             "CoalescingUnit",   "REGISTERED", "addr_gen FIFO"),
     ],
@@ -282,6 +284,21 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # next tick to dedup repeat-evaluations of opcoll-held branches.
     17: [
         ("WritebackArbiter", "ALUUnit",          "REGISTERED",    "was_stalled_last_cycle"),
+    ],
+    # Row 18: TimingModel-owned ECALL retirement Wire. TimingModel::tick()
+    # reads opcoll_->current_output() and drives `deactivation_request_`
+    # for the retiring warp; FetchStage::evaluate reads the wire via the
+    # nullptr-tolerant back-pointer to mask warp eligibility same-cycle.
+    18: [
+        ("TimingModel", "FetchStage", "COMBINATIONAL", "deactivation"),
+    ],
+    # Row 19: FetchStage::apply_redirect drives `instr_buffer_flush_request_`;
+    # per-warp InstructionBuffer::commit(flush_bit) invoked from
+    # TimingModel's commit phase reads its bit. Logically FetchStage →
+    # TimingModel (the per-warp instr buffers live under TimingModel's
+    # WarpState list).
+    19: [
+        ("FetchStage", "TimingModel", "COMBINATIONAL", "instr_buffer flush"),
     ],
 }
 

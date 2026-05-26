@@ -44,8 +44,8 @@ public:
 
     // Wire branch-shadow tracker so fetch.commit() can clear the in-flight
     // bit (write into tracker.next_) at the same moment it applies a
-    // mispredict-redirect. The clear is deferred relative to
-    // opcoll.resolve_branch() exactly because the scheduler must keep
+    // mispredict-redirect. The clear is deferred relative to the ALU's
+    // resolve (ALUUnit::evaluate) exactly because the scheduler must keep
     // seeing branch_in_flight==true through the cycle where the redirect
     // is applied — otherwise it could issue a shadow instruction from a
     // not-yet-flushed buffer.

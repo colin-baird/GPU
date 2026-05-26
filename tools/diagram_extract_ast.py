@@ -157,11 +157,13 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
     ("OperandCollector", "LdStUnit",         "REGISTERED"),
 
     # Fixed and variable result sources registered with the writeback arbiter.
+    # LdStUnit is NOT a writeback source: load results traverse
+    # LdStUnit → addr_gen_fifo → CoalescingUnit → L1Cache → LoadGatherBufferFile
+    # → WritebackArbiter, and `LdStUnit::current_has_result()` always returns false.
     ("ALUUnit",              "WritebackArbiter", "REGISTERED"),
     ("MultiplyUnit",         "WritebackArbiter", "REGISTERED"),
     ("DivideUnit",           "WritebackArbiter", "REGISTERED"),
     ("TLookupUnit",          "WritebackArbiter", "REGISTERED"),
-    ("LdStUnit",             "WritebackArbiter", "REGISTERED"),
     ("LoadGatherBufferFile", "WritebackArbiter", "REGISTERED"),
 
     # Panic drained-query side channel.
@@ -953,11 +955,6 @@ EDGE_LABEL_OVERRIDES: dict[tuple[str, str, str], str] = {
 #     TimingModel's orchestration methods because the bulk of their
 #     calls are evaluate()/commit() lifecycle calls that would
 #     over-generate edges.
-#   - LdStUnit -> WritebackArbiter: registered as a writeback source
-#     via `wb_arbiter_->add_source` in TimingModel's constructor; Pass
-#     B picks up alu/mul/div/tlookup/gather_file via that mechanism but
-#     not ldst (whose result also surfaces through addr_gen FIFO into
-#     coalescing, complicating Pass B's heuristic).
 MANUAL_AST_EDGES: list[tuple[str, str, str, str]] = [
     # (src, dst, classification, label)
     ("PanicController", "WarpScheduler",        "REGISTERED", "flush"),
@@ -968,7 +965,18 @@ MANUAL_AST_EDGES: list[tuple[str, str, str, str]] = [
     ("DecodeStage", "TimingModel", "REGISTERED", "ebreak"),
     ("L1Cache",     "TimingModel", "REGISTERED", "trace events"),
 
-    ("LdStUnit", "WritebackArbiter", "REGISTERED", "result"),
+    # Cross-stage Wires owned by TimingModel. Pass B/C does not walk
+    # TimingModel's orchestration methods, so the COMBINATIONAL same-tick
+    # control wires that originate from / terminate at the orchestrator
+    # are added manually here.
+    #   - deactivation_request_: TimingModel::tick()'s ECALL-retirement
+    #     step drives this Wire; FetchStage::evaluate reads it via
+    #     set_deactivation_request back-pointer.
+    #   - instr_buffer_flush_request_: FetchStage::apply_redirect drives
+    #     this Wire; per-warp InstructionBuffer::commit(flush_bit)
+    #     invoked from TimingModel's commit phase reads its bit.
+    ("TimingModel", "FetchStage",  "COMBINATIONAL", "deactivation"),
+    ("FetchStage",  "TimingModel", "COMBINATIONAL", "instr_buffer flush"),
 ]
 # Note: branch resolution lives in `ALUUnit::evaluate()`
 # (`note_resolved_correctly`), so the `ALUUnit → BranchShadowTracker`

@@ -20,31 +20,31 @@ namespace gpu_sim {
 //     evaluate reads current()[w] (set by this cycle's commit) and gates
 //     subsequent issues for the same warp.
 //
-//   - `note_resolved_correctly(w)` — `OperandCollector::resolve_branch` when
-//     the branch resolves with prediction == actual. Clears next[w] = false
-//     immediately because no flush is pending: the scheduler can resume
-//     issuing for warp w on the next cycle.
+//   - `note_resolved_correctly(w)` — `ALUUnit::evaluate` when the branch
+//     resolves with prediction == actual. Clears next[w] = false immediately
+//     because no flush is pending: the scheduler can resume issuing for warp
+//     w on the next cycle.
 //
 //   - `note_redirect_applied(w)` — `FetchStage::apply_redirect` when a
-//     mispredict-redirect actually lands at fetch's commit phase. The
-//     OperandCollector deliberately does NOT clear at resolve time for
-//     mispredicts, because between resolve and apply (one cycle) the
-//     scheduler must still see current()[w] = true so it does not issue a
-//     shadow instruction from the soon-to-be-flushed buffer.
+//     mispredict-redirect actually lands at fetch's commit phase. The ALU
+//     deliberately does NOT clear at resolve time for mispredicts, because
+//     between resolve and apply (one cycle) the scheduler must still see
+//     current()[w] = true so it does not issue a shadow instruction from the
+//     soon-to-be-flushed buffer.
 //
 // All readers (scheduler eligibility check via `current_in_flight`) read
-// current(). The scheduler reads current() before opcoll has had a chance to
+// current(). The scheduler reads current() before the ALU has had a chance to
 // clear, so a branch resolving in cycle N is not visible to the scheduler's
 // evaluate in cycle N — it becomes visible in cycle N+1 after commit(). This
 // is exactly the Scoreboard pattern (sim/include/gpu_sim/timing/scoreboard.h).
 //
 // Same-cycle resolution + new-branch-issue invariant: the scheduler can only
 // issue a branch for warp W when current()[W] is false. If a branch for W is
-// resolving in cycle N (opcoll stages next[W]=false), the scheduler in
+// resolving in cycle N (the ALU stages next[W]=false), the scheduler in
 // cycle N still observes current()[W]=true (set by an earlier cycle's commit)
-// and therefore won't issue. This means the conflicting "scheduler set +
-// opcoll clear" sequence on the same warp slot in the staged value during the
-// same cycle cannot arise.
+// and therefore won't issue. This means the conflicting "scheduler set + ALU
+// clear" sequence on the same warp slot in the staged value during the same
+// cycle cannot arise.
 class BranchShadowTracker : public RegisteredStage {
 public:
     using ShadowBits = std::array<bool, MAX_WARPS>;

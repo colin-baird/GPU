@@ -26,16 +26,19 @@ every new stage must respect.
    runs `seed_next()` — `next_* = current_*` for each double-buffered
    field — so `evaluate()` is a pure function of committed state and a
    stalled cycle (skipped `commit()`) re-runs identically. This covers
-   `scoreboard`, `branch_tracker`, `opcoll`, the five units, `decode`,
-   and `gather_file`.
+   `scoreboard`, `branch_tracker`, `scheduler`, `opcoll`, the five units,
+   `decode`, `gather_file`, `coalescing`, `panic`, and each `WarpState`'s
+   `seed_next()`. Cross-stage `RegFifo` peers do not seed (their `seed()`
+   is a no-op by design).
 
 1. **evaluate phase (back-to-front sweep).** The sweep runs
    in *reverse* dataflow order so every combinational-backward producer
    runs before its consumer, and every REGISTERED forward edge reads
    committed (`current_*`) state. Order:
-   `wb_arbiter -> gather_file -> {cache.evaluate -> mem_if.evaluate ->
-   cache.drain_write_buffer} -> coalescing -> alu/mul/div/tlookup/ldst
-   -> opcoll -> fetch -> decode -> scheduler`.
+   `wb_arbiter -> gather_file -> {cache.evaluate -> mem_if.evaluate_fabric
+   -> mem_if.evaluate_dram -> cache.drain_write_buffer} -> coalescing ->
+   alu/mul/div/tlookup/ldst -> opcoll -> [ECALL retirement off opcoll's
+   committed output] -> fetch -> decode -> scheduler`.
    Two amendments to a literal back-to-front tail:
    - **`fetch.evaluate()` runs before `scheduler.evaluate()`** — a
      documented ordering carve-out. The scheduler's `evaluate()` does an
@@ -48,9 +51,14 @@ every new stage must respect.
    - **the execution units evaluate before `fetch`/`decode`/`scheduler`**
      — required so the ALU's combinational-backward branch redirect is
      asserted before the frontend reads it.
-   The `cache.evaluate -> mem_if.evaluate -> cache.drain_write_buffer`
-   triple is kept contiguous as one ordering unit (the memory-ordering
-   carve-out).
+   The `cache.evaluate -> mem_if.evaluate_fabric -> mem_if.evaluate_dram
+   -> cache.drain_write_buffer` quadruple is kept contiguous as one
+   ordering unit (the memory-ordering carve-out; the fabric/DRAM CDC
+   split is DRAMSim3-specific and a no-op for `FixedLatencyMemory`).
+   The ECALL-retirement step between `opcoll` and `fetch` reads
+   `opcoll_->current_output()` and stages `warps_[w].active_.set_next(false)`
+   plus drives the `deactivation_request_` Wire consumed same-cycle by
+   `fetch.evaluate()`.
 
 2. **commit phase.** Every stage flips `next_* -> current_*`, **except**
    the issue/execute stages (the five units, `opcoll`, `scheduler`)
@@ -58,12 +66,18 @@ every new stage must respect.
    — a stalled stage skips the flip and holds. The stages are independent
    at commit time, so order is for traceability only:
    `fetch, decode, scheduler, opcoll, units, coalescing, cache, mem_if,
-   wb_arbiter, gather_file, scoreboard, branch_tracker`, followed by the
-   optional panic-flush cascade if armed at top-of-tick.
+   wb_arbiter, gather_file, panic, per-warp warp.commit /
+   instr_buffer.commit(flush_bit), scoreboard, branch_tracker`,
+   followed by `commit_cross_stage_fifos()` (a single ungated pass that
+   applies `addr_gen_fifo_`, `mem_responses_`, `mem_write_acks_`, and
+   `dramsim3_request_fifo_` pop-then-push atomically), and the optional
+   panic-flush cascade if armed at top-of-tick.
 
 `PipelineStage` (`sim/include/gpu_sim/timing/pipeline_stage.h`)
 formally exposes `evaluate`, `commit`, `reset` as part of the
-discipline contract; pipelined stages additionally provide `seed_next`.
+discipline contract. Pipelined stages add their own `seed_next()`
+method (not a virtual on `PipelineStage` — `TimingModel::tick()` calls
+each one by name in the seed phase).
 REGISTERED back-pressure signals are `const` accessors that read only
 the producer's own committed (`current_*`) state, stable across the
 evaluate phase. COMBINATIONAL back-pressure signals are transient
@@ -72,6 +86,14 @@ by the upstream one within the cycle (the back-to-front sweep guarantees
 the producer runs first). `ExecutionUnit` is a separate hierarchy (units
 produce results consumed by `WritebackArbiter` rather than participating
 in the unified evaluate/commit fan-in) and shares the same convention.
+
+The **panic-branch tick** in `TimingModel::tick()` follows a parallel
+but reduced sequence: a smaller seed set (`gather_file`, `coalescing`,
+warps, `panic`), the wb_arbiter and cache/mem_if evaluates, but no
+`scheduler`/`opcoll`/`fetch`/`decode` evaluates; cross-stage FIFO commit
+still runs; the controller's `evaluate()` advances the panic FSM and
+returns early when `panic_->is_done()` latches. See
+`sim/src/timing/timing_model.cpp` for the contrast.
 
 ## Signal classifications
 
@@ -121,13 +143,22 @@ cycle N    : downstream.evaluate()  -> asserts downstream.next_X (transient)
 ```
 
 A COMBINATIONAL edge requires a comment at the call site identifying the
-producer, the consumer, and the tick-order dependency. The four
+producer, the consumer, and the tick-order dependency. The
 COMBINATIONAL-backward edges in the model are:
 
 - `WritebackArbiter::next_writeback_stall()` — read by the five units,
   `OperandCollector`, and `WarpScheduler` (row 16).
-- `L1Cache::next_stalled()` / `next_cmd_ready()` — read by
-  `CoalescingUnit` (rows 9, 10).
+- `WritebackArbiter::next_busy()` — read by `PanicController` via the
+  wired drained-query callable, and post-commit by
+  `TimingModel::pipeline_drained()` / `execution_units_drained()` (row 14).
+- `L1Cache::next_stalled()` and `next_stall_reason()` — read by
+  `CoalescingUnit` for the same-cycle back-pressure classification, and
+  by trace-only consumers post-commit (rows 9, 10).
+- `L1Cache::next_cmd_ready()` — the cache's per-cycle command-port
+  admission Wire; read by `CoalescingUnit::evaluate()` as a same-cycle
+  ack. Note that `next_cmd_ready()` uses an asserted=admitted polarity
+  rather than asserted=blocking — see the polarity section below for the
+  exception.
 - `ExternalMemoryInterface::next_request_stall()` — read by `L1Cache`
   (row 15).
 - `ALUUnit::next_redirect()` — read by `FetchStage` and `DecodeStage`
@@ -184,10 +215,10 @@ a same-cycle-visible mutation cannot be written by accident.
 
 | Classification | Primitive | Encoding |
 |----------------|-----------|----------|
-| REGISTERED (`current_*`) | `Reg<T>` | `current()` committed read; `set_next()`/`next_mut()` stage; `commit()` latches; `seed()` re-establishes `next_ = current_` |
-| REGISTERED FIFO | `RegFifo<T>` | `current()` committed deque; `stage_push()` / `stage_pop()` stage intents; `commit()` applies pop-then-push; `seed()` is a no-op. Multi-push via a `staged_pushes_` deque and multi-pop via a `pops_` counter cover cross-clock-domain consumers that need >1 push or >1 pop per cycle |
-| **MEMORYLESS PULSE** | `PulseReg<T>` | `current()` last cycle's latched pulse (T{} when no driver); `set_next()`/`next_mut()` stage; `commit()` latches **and resets `next_` to T{}**; `seed()` defaults `next_` to T{} too. Producer must drive every cycle it wants a value to latch; silence latches T{} |
-| COMBINATIONAL backward (`next_*`) | `Wire<T>` | `drive()` asserts; `value()` reads; `reset()` de-asserts. No committed twin, no `commit()` |
+| REGISTERED (`current_*`) | `Reg<T>` | `current()` committed read; `set_next()`/`next_mut()` stage; `commit()` latches; `seed()` re-establishes `next_ = current_`. `initialize(value)` (used in constructors/reset paths) writes BOTH slots — semantically `set_next(value); commit();` without an evaluate boundary, for sized containers (`Reg<std::vector<...>>`) or non-default seeds |
+| REGISTERED FIFO | `RegFifo<T>` | `current()` committed deque; `stage_push()` / `stage_pop()` stage intents; `commit()` applies pop-then-push; `seed()` is a no-op. Multi-push via a `staged_pushes_` deque and multi-pop via a `pops_` counter cover cross-clock-domain consumers that need >1 push or >1 pop per cycle. `pushes_staged()` / `pops_staged()` peek the staged counts; optional single-enqueue-port arbitration via `port_claimed()` / `claim_port()` — first claimer this cycle wins, the flag clears at `commit()` |
+| **MEMORYLESS PULSE** | `PulseReg<T>` | `current()` last cycle's latched pulse (T{} when no driver); `set_next()`/`next_mut()` stage; `commit()` latches **and resets `next_` to T{}**; `seed()` defaults `next_` to T{} too. `initialize(value)` is also provided for completeness. Producer must drive every cycle it wants a value to latch; silence latches T{} |
+| COMBINATIONAL backward (`next_*`) | `Wire<T>` | `drive()` asserts; `value()` reads; `reset()` restores the constructor-supplied default (or `T{}`). No committed twin, no `commit()`. The parameterized default is used at e.g. `L1Cache::fill_installed_set_{-1}` where `reset()` restores `-1` rather than `0` |
 
 A class owning registers derives `RegisteredStage` and calls
 `register_state(&r1, &r2, ...)` once in its constructor body.
@@ -214,33 +245,48 @@ pending-clear, memoryless-consumer slots via `PulseReg<T>` (whose
 dual-writes via explicit `seed_all()` calls before arming the staged
 slot. The lint enforces that `current_mut(` cannot reappear.
 
-### Cross-stage RegFifo ownership pattern
+The legitimate dual-write is `Reg::initialize(value)` (and
+`PulseReg::initialize(value)`), used in constructor and `reset()` paths
+that need both slots seeded — semantically `set_next(value); commit();`
+without an evaluate boundary. Use it to size a `Reg<std::vector<...>>`
+or seed a non-default value before any evaluate runs; it is *not* a
+backdoor for mid-cycle writes.
 
-FIFOs whose producer and consumer live in different stages follow this
-ownership pattern:
+### Cross-stage state owned by TimingModel
 
-- The FIFO is declared as a direct member of `TimingModel` (a peer of
-  the producer and consumer stages, not a member of either), borrowing
-  the `WarpState[]` ownership precedent.
-- Each touching stage holds a `RegFifo<T>*` back-pointer wired at
-  construction via a `set_<name>_fifo(...)` setter (nullptr-tolerant
-  for unit-test fixtures).
-- `TimingModel::commit_cross_stage_fifos()` runs a single ungated
-  `commit()` pass over every cross-stage FIFO, sequenced after every
-  per-stage `commit_all()`. Sites today: `addr_gen_fifo_` (LdStUnit ⇄
-  CoalescingUnit), `mem_responses_` / `mem_write_acks_` (mem_if ⇄
-  cache), `dramsim3_request_fifo_` (fabric ⇄ DRAM clock stages),
-  `instr_buffer_flush_request_` (per-warp Wire driving each
-  WarpState's instr_buffer commit).
+State whose producer and consumer live in different stages lives on
+`TimingModel` (a peer of both, not a member of either), borrowing the
+`WarpState[]` ownership precedent. Each touching stage holds a typed
+back-pointer wired at construction (nullptr-tolerant for test fixtures).
+Two primitive shapes are in use:
+
+**Cross-stage `RegFifo<T>` (commit-disciplined queues).** Sites:
+`addr_gen_fifo_` (LdStUnit ⇄ CoalescingUnit), `mem_responses_` /
+`mem_write_acks_` (mem_if ⇄ cache), `dramsim3_request_fifo_` (fabric ⇄
+DRAM clock stages).
+
 - The producer conditions `stage_push()` on the appropriate backward
   stall `Wire` in its `evaluate()` — the literal simulator translation
   of the RTL `wr_en && !stall` AND-gate. The consumer calls
   `stage_pop()` unconditionally (modulo its own pop decision).
+- `TimingModel::commit_cross_stage_fifos()` runs a single ungated
+  `commit()` pass after every per-stage `commit_all()` and applies
+  pop-then-push atomically on each FIFO.
 - On a stalled cycle: producer's pipeline registers freeze
   (`commit_all()` early-returns), producer's evaluate skips
   `stage_push`, consumer's `stage_pop` still applies — the FIFO
   shrinks; the held push lands on the resumed cycle. Matches RTL
   exactly.
+
+**Cross-stage `Wire<T>` (mid-tick control signals).** Sites:
+`deactivation_request_` (TimingModel's ECALL retirement step →
+`FetchStage::evaluate()` eligibility mask) and
+`instr_buffer_flush_request_` (FetchStage's `apply_redirect()` →
+per-warp `InstructionBuffer::commit(flush_bit)` invoked from
+`TimingModel::tick()`'s commit phase). Both are reset at top-of-tick,
+driven mid-tick by the producer, consumed later in the same tick.
+Neither participates in `commit_cross_stage_fifos()` — Wires have no
+commit. Per-boundary inventory rows below document each consumer.
 
 ### Wire-reset convention
 
@@ -249,9 +295,9 @@ declaration comment names which convention it follows:
 
 | Convention | When | Sites |
 |------------|------|-------|
-| **Top-of-tick** (in `TimingModel::tick()`'s seed phase) | Cross-stage same-tick signals whose producer drives mid-tick and whose consumer reads later in the same tick. The wire's role is one full tick; the next tick reseeds before any driver runs | `next_redirect_`, `deactivation_request_`, `instr_buffer_flush_request_` |
-| **Top-of-evaluate** (producer's `evaluate()` reset) | Cross-stage same-cycle backward stalls driven by a single producer's evaluate and consumed back-to-front the same cycle | Writeback-stall Wire from `WritebackArbiter`; cache stall Wires; `request_stall_` on each `ExternalMemoryInterface` backend (reset at top of `evaluate_fabric()`, driven at its end); `WritebackArbiter::busy_` (the Wire behind `next_busy()`, reset at top of evaluate, driven when a winner is picked) |
-| **End-of-commit** (owner's `commit()` tail reset) | Intra-class same-tick staging slots driven during the owner's `evaluate()` or arbitration step and consumed at the owner's `commit()` | `just_claimed_`, `next_port_claimed_`, `next_release_` (LoadGatherBufferFile); `push_staged_this_cycle_` (LdStUnit); the execution-units' `busy_this_cycle_` / `accepted_this_cycle_` |
+| **Top-of-tick** (in `TimingModel::tick()`'s seed phase) | Cross-stage same-tick signals whose producer drives mid-tick and whose consumer reads later in the same tick. The wire's role is one full tick; the next tick reseeds before any driver runs | `deactivation_request_`, `instr_buffer_flush_request_` |
+| **Top-of-evaluate** (producer's `evaluate()` reset) | Cross-stage same-cycle backward stalls driven by a single producer's evaluate and consumed back-to-front the same cycle | `next_redirect_` (`ALUUnit::evaluate()` top-reset); writeback-stall Wire from `WritebackArbiter`; cache stall Wires; `request_stall_` on each `ExternalMemoryInterface` backend (reset at top of `evaluate_fabric()`, driven at its end); `WritebackArbiter::busy_` (the Wire behind `next_busy()`, reset at top of evaluate, driven when a winner is picked) |
+| **End-of-commit** (owner's `commit()` tail reset) | Intra-class same-tick staging slots driven during the owner's `evaluate()` or arbitration step and consumed at the owner's `commit()` | `just_claimed_`, `next_port_claimed_`, `next_release_` (LoadGatherBufferFile); `push_staged_this_cycle_` (LdStUnit); the execution-units' `busy_this_cycle_` / `accepted_this_cycle_` (ALUUnit uses a single `processed_this_cycle_` Wire) |
 
 The key distinguishing question is **the wire's role across time**: a
 wire whose producer and consumer are *different stages* within one tick
@@ -268,12 +314,16 @@ must see this cycle's freshly-driven value.
 Every back-pointer setter on a stage class (`set_addr_gen_fifo`,
 `set_response_queues`, `set_request_fifo`, `set_deactivation_request`,
 `set_instr_buffer_flush_request`, …) follows this convention:
-**nullptr → no-op behavior at the consume site; never a fallback to a
-legacy non-faithful path.** A test fixture that omits the setter sees
-the consume call become a no-op (e.g. `current_has_response()`
-returns false; the eligibility mask becomes zero; the flush wire
-becomes inert). Fixtures that exercise redirect-flush behavior wire
-the Wire explicitly and drive the per-warp
+**nullptr → no-op behavior at the primary consume site; never a fallback
+to a legacy non-faithful path.** A test fixture that omits the setter
+sees the primary consume call become a no-op (e.g.
+`current_has_response()` returns false; the eligibility mask becomes
+zero; the flush wire becomes inert). Payload accessors guarded by a
+sibling REGISTERED predicate (e.g. `LdStUnit::current_fifo_front()`
+guarded by `current_fifo_empty()`) require the guard to be honored
+rather than being self-no-op — the guarding accessor handles
+nullptr-tolerance for the pair. Fixtures that exercise redirect-flush
+behavior wire the Wire explicitly and drive the per-warp
 `instr_buffer.commit(flush_bit)` themselves.
 
 ### Sim-instrumentation and other deliberate non-state members
@@ -334,9 +384,9 @@ returns.
 
 | Shape | Returns | Postfix grammar | Examples |
 |-------|---------|-----------------|----------|
-| **State predicate** | `bool` | `<prefix>_<adjective>` | `current_busy()`, `current_idle()`, `next_stalled()`, `current_in_flight(w)`, `current_pending(w, r)`, `next_fifo_empty()` |
+| **State predicate** | `bool` | `<prefix>_<adjective>` | `current_busy()`, `next_stalled()`, `current_in_flight(w)`, `current_pending(w, r)`, `current_fifo_empty()` |
 | **Possession predicate** | `bool` | `<prefix>_has_<noun>` | `current_has_result()`, `current_has_response()` |
-| **Payload accessor** | non-`bool` (`std::optional<T>`, payload struct, scalar id) | `<prefix>_<noun>` | `current_output()`, `current_pending_warp()`, `next_redirect()`, `current_ebreak_request()`, `next_fifo_front()` |
+| **Payload accessor** | non-`bool` (`std::optional<T>`, payload struct, scalar id) | `<prefix>_<noun>` | `current_output()`, `current_pending_warp()`, `next_redirect()`, `current_ebreak_request()`, `current_fifo_front()` |
 
 Rules:
 
@@ -357,11 +407,13 @@ Rules:
    `current_pending_for_warp_register(w, r)`. The parameter list
    already names the scope axes.
 
-## Polarity convention: asserted = blocking
+## Polarity guidance: asserted = blocking is the default
 
-Every state predicate returns `true` when the *condition that prevents
-forward progress* is in effect. The reader writes `if (predicate)
-skip;` to bail out; no negation in the common case.
+Most state predicates are written so that asserted (`true`) means the
+*condition that prevents forward progress* is in effect. The reader
+writes `if (predicate) skip;` to bail out without negation. Pick this
+polarity by default — it composes well with the back-to-front sweep and
+the `commit()`-gated stall, where consumers are skipping on assertion.
 
 | Predicate | True means |
 |-----------|------------|
@@ -369,17 +421,39 @@ skip;` to bail out; no negation in the common case.
 | `current_in_flight(w)` | warp `w`'s branch shadow blocks issue |
 | `current_pending(w, r)` | warp `w`'s register `r` is reserved (scoreboard hit) |
 | `next_stalled()` | producer is stalling its consumer this cycle |
-| `next_fifo_empty()` | producer's FIFO is empty (consumer cannot pop) |
+| `next_busy()` | arbiter or any source has uncommitted work |
+| `current_fifo_empty()` | producer's FIFO is empty (consumer cannot pop) |
 
-Possession predicates have a distinct polarity rule because they
-describe ownership, not blocking: `current_has_result()` returns `true`
-when the result is available. This reads naturally as
-"if-then-consume" rather than "if-blocked-then-skip". The two
-polarities don't conflict because the shapes are different (state
-adjective vs. `has_<noun>`).
+**Mixed polarities are allowed where they read more naturally.** The
+default-blocking polarity is guidance, not a rule that eliminates
+inverse pairs. Two documented carve-outs in code today:
 
-The convention eliminates inverse pairs: only one polarity exists per
-concept (`current_busy` survives; `ready_out` does not).
+- `L1Cache::next_cmd_ready()` — the cache's per-cycle command-port
+  admission signal. Asserted means "the cache accepted this tick's
+  cmd", i.e. *not* blocking. It coexists with `L1Cache::next_stalled()`
+  (asserted = stalling) on the same class because the two predicates
+  describe different conditions: per-cmd admission (a valid/ready
+  handshake on the input boundary) vs. stage-level back-pressure (a
+  classification used for trace and aggregate diagnostics).
+  `CoalescingUnit::evaluate()` reads `next_cmd_ready()` as the ack of a
+  same-cycle command attempt; reading the negation of `next_stalled()`
+  would mix two different conditions.
+- `WritebackArbiter::current_was_stalled_last_cycle()` — a history bit,
+  not a forward-blocking signal. Asserted means "yes, the prior cycle
+  stalled". The consumer reads it as `if (!history) fire_once`, which
+  is the natural inversion for a "fire once per event" gate.
+
+When introducing a new predicate, default to asserted=blocking unless
+the consumer's local reading is clearer with a different polarity. If
+you pick a non-default polarity, name the predicate so that the
+asserted meaning is unambiguous from the call site (e.g. `_ready`,
+`_admitted`, `_drained`).
+
+Possession predicates have their own rule because they describe
+ownership, not blocking: `current_has_result()` returns `true` when
+the result is available. This reads naturally as "if-then-consume"
+rather than "if-blocked-then-skip". The two polarities don't conflict
+because the shapes are different (state adjective vs. `has_<noun>`).
 
 ## Four-category signal taxonomy
 
@@ -397,6 +471,11 @@ handled differently.
    (`accept()` writes them and `evaluate()` consumes them within the
    same tick), so they are boundary I/O recomputed each `evaluate()` and
    are **not** `seed_next()`'d — `ALUUnit::seed_next()` is an empty body.
+   `PulseReg<T>`-backed command slots (cache `load_cmd_` / `store_cmd_`,
+   memory backend `read_request_` / `write_request_`, gather
+   `claim_request_`) are also category 1: they are the consumer's
+   boundary input register, with the silence-defaults-to-T{} variant
+   that lets a non-driving producer leave the slot inert.
 
 2. **Internal multi-cycle carry-forward state.** State that genuinely
    spans cycle boundaries: the iterative units' busy flags and latency
@@ -414,9 +493,24 @@ handled differently.
    scratch flag in `evaluate()`, e.g. `processed_this_cycle_`, and
    increments the counter in `commit()`), so a re-evaluated stalled cycle
    counts exactly once. `Stats` increments must never sit in `evaluate()`
-   or `accept()`. (The warp scheduler is the documented exception: its
-   `evaluate()` early-returns on a stalled cycle, so its body never runs
-   on a stalled cycle and its increments stay in `evaluate()`.)
+   or `accept()` **unless** gated by a dedup mechanism that exactly
+   captures "this evaluate is a re-run of last cycle's evaluate." Two
+   documented exceptions:
+
+   - **`WarpScheduler`.** `evaluate()` early-returns on a stalled cycle
+     (the writeback stall, row 16), so its body never runs on a stalled
+     cycle and its increments stay in `evaluate()`. The early-return is
+     the dedup.
+   - **`ALUUnit` branch-resolution counters** (`branch_predictions`,
+     `branch_mispredictions`, `branch_flushes`). Guarded by the writeback
+     arbiter's REGISTERED `current_was_stalled_last_cycle()` — a
+     `Reg<bool>` flipped ungated by the arbiter's commit (row 17). The
+     stall gates both the scheduler's commit and opcoll's commit, so
+     "previous cycle stalled" exactly identifies "opcoll is publishing
+     the same op as last cycle"; the increments fire on the first
+     evaluate of a resolved branch and skip repeat evaluations. The
+     category-4 dedup mechanism extends into category 3 here without
+     risking double counts.
 
 4. **Deliberately-ungated control state.** *Currently empty.* When a
    dedup of once-per-event side-effects across a multi-cycle stall is
@@ -446,7 +540,7 @@ its own issue history:
 
 - **`unit_busy_[]`** — per-unit structural-hazard countdowns, armed at
   issue, decremented once per non-frozen cycle. Non-zero only for the
-  non-pipelined `DIVIDE`/`TLOOKUP` (compile-time `kUnitIterationLatency`)
+  iterative `DIVIDE`/`TLOOKUP` (compile-time `kUnitIterationLatency`)
   and `LDST` (runtime addr-gen latency). Category-2 carry-forward state.
 - **`writeback_bitmap_` + `bitmap_head_`** — the binding fixed-latency
   writeback schedule. The bitmap is runtime-sized from the configured
@@ -460,12 +554,15 @@ its own issue history:
   against the FIFO's committed push counter.
 - **`opcoll_cooldown_cycles_`** — the interim operand-collector cooldown
   (2 for VDOT8, 1 otherwise).
+- **`rr_pointer_`** — the round-robin warp pointer; advances one slot
+  per non-frozen cycle. Listed here because it is frozen in lockstep
+  with the four bookkeeping items on a stalled cycle.
 
 The writeback stall (row 16) **freezes this bookkeeping**: on a stalled
 cycle the scheduler early-returns from `evaluate()`, so `bitmap_head_`
-does not advance, no countdown decrements, and no reservation is made or
-cleared — the modelled issue stage stays in lockstep with the frozen
-pipeline. The scheduler retains a `LdStUnit*` (to read the REGISTERED
+does not advance, `rr_pointer_` does not advance, no countdown
+decrements, and no reservation is made or cleared — the modelled issue
+stage stays in lockstep with the frozen pipeline. The scheduler retains a `LdStUnit*` (to read the REGISTERED
 FIFO-occupancy accessors) and a `WritebackArbiter*` (to read the stall);
 it reads no other execution unit. The combinational-backward writeback
 stall holds a load-preempted fixed-latency result, so the scheduler
@@ -535,9 +632,14 @@ combinational backward signals use `Wire<T>`. Hand-rolling a raw
 A contributor adding a new timing module must satisfy each of:
 
 1. **Cluster assignment.** Add the new class to `MODULE_CLUSTER` and
-   `MODULE_ORDER` in `tools/diagram_extract_ast.py` (and the parallel
-   list in `tools/diagram_extract_md.py`). Place it in dataflow order
-   within its cluster.
+   `MODULE_ORDER` in `tools/diagram_extract_ast.py` and to the
+   `MODULES` list in `tools/diagram_extract_md.py`. Module render order
+   in the markdown extractor is implicit from list order in `MODULES`.
+   Both extractors and the lint share a single sweep-order source of
+   truth at `tools/pipeline_order.py` — also update that file when a
+   new stage's sweep position needs to be classified by the lint's
+   cross-module-read direction check. Place the new class in dataflow
+   order within its cluster.
 2. **Cycle prefix on every public const accessor.** Each cross-stage
    const accessor returning `bool`, `std::optional<…>`, or a payload
    reference must be named `current_<…>()` (REGISTERED) or
@@ -570,9 +672,9 @@ documented mixed pair for boundaries that span multiple signals). The
 | 4 | `LdStUnit::current_fifo_size()` / `current_fifo_total_pushes()` (REGISTERED committed-state accessors); each other `ExecutionUnit::current_busy()` | `WarpScheduler::evaluate` reads the LdSt FIFO accessors for the event-driven LDST FIFO-occupancy issue gate; the per-unit `current_busy()` poll is **not read by the scheduler** (panic-drain query only, row 14) | LDST FIFO-occupancy counters / per-unit busy bit | **REGISTERED** | back-pressure | The scheduler does not poll `unit->current_busy()` for issue gating; it predicts unit availability internally via the `unit_busy_[]` iteration-latency countdown and the binding writeback bitmap. The only surviving scheduler→unit cross-stage read is the REGISTERED LDST FIFO-occupancy accounting; each unit's `current_busy()` survives only for the panic-drain query (row 14). | — |
 | 5 | `WarpScheduler::evaluate` writes `branch_tracker_.note_branch_issued(w)` (next_); `ALUUnit::evaluate` writes `note_resolved_correctly(w)` (next_) on correct prediction (branch resolution lives in the ALU); `FetchStage::evaluate` writes `note_redirect_applied(w)` (next_) when applying a redirect | `WarpScheduler::evaluate` reads `branch_tracker_.current_in_flight(w)` (current_) | per-warp branch-shadow bit | **REGISTERED** per-warp shadow bit array held in a single `Reg<std::array<bool, MAX_WARPS>>` inside `BranchShadowTracker` | forward-data (writers publish, scheduler reads) | tick-order: `branch_tracker_.seed_next` -> writers in evaluates -> commits -> `branch_tracker_.commit` | — |
 | 6 | `OperandCollector::accept()` writes only `next_busy_`/`next_cycles_remaining_`/`next_instr_` | `OperandCollector::evaluate` (reads `next_*` after the prior commit, so equal to committed values until accept overrides) and `OperandCollector::current_busy()` (reads `current_busy_`) | opcoll busy/cycles/instr | **REGISTERED** next/current | (internal) | `accept()` only mutates `next_*`; `commit()` flips next/current for busy, cycles_remaining, instr, and output | — |
-| 7 | each of `ALUUnit`/`MultiplyUnit`/`DivideUnit`/`TLookupUnit`/`LdStUnit` produces a result into its double-buffered `next_result_buffer_`; `LoadGatherBufferFile` is also registered as a writeback source via `wb_arbiter_->add_source`. The opcoll→unit edge is the pull model: each unit's `evaluate()` reads `opcoll_->current_output()` and self-selects by `target_unit`; the scheduler→opcoll edge is the same pull model | `WritebackArbiter::evaluate` reads each source's `current_has_result()` (committed); `consume_result()` is a **pure read** that mutates nothing | per-unit `pending_input_`, `pipeline_`/iterative counters, `result_buffer_` (all `next_*`/`current_*` double-buffered) | **REGISTERED** on every edge of the issue/execute path: `scheduler→opcoll`, `opcoll→unit`, `unit→wb_arbiter`. Each registered edge adds one cycle of pipeline depth — see `compute_issue_to_writeback_offset()` in `execution_unit.h`; the scheduler passes the configured multiply depth so the bitmap remains exact for non-default `multiply_pipeline_stages` | forward-data | every unit's `commit()` flips `next_*→current_*` for all double-buffered fields (gated by the writeback stall, row 16); `accept()` writes only `next_*`; `consume_result()` mutates nothing | — |
+| 7 | each of `ALUUnit`/`MultiplyUnit`/`DivideUnit`/`TLookupUnit` produces a result into its double-buffered `next_result_buffer_`; `LoadGatherBufferFile` is the fifth writeback source registered via `wb_arbiter_->add_source` and carries load results from the cache fill path. **`LdStUnit` is NOT registered as a writeback source** — load results traverse `LdStUnit → addr_gen_fifo → CoalescingUnit → L1Cache → LoadGatherBufferFile → WritebackArbiter`, not through `LdStUnit::current_has_result()` (which always returns false). The opcoll→unit edge is the pull model: each unit's `evaluate()` reads `opcoll_->current_output()` and self-selects by `target_unit`; the scheduler→opcoll edge is the same pull model | `WritebackArbiter::evaluate` reads each source's `current_has_result()` (committed); `consume_result()` is a **pure read** that mutates nothing | per-unit `pending_input_`, `pipeline_`/iterative counters, `result_buffer_` (all `next_*`/`current_*` double-buffered, four fixed-latency units only) | **REGISTERED** on every edge of the issue/execute path: `scheduler→opcoll`, `opcoll→unit`, `unit→wb_arbiter`. Each registered edge adds one cycle of pipeline depth — see `compute_issue_to_writeback_offset()` in `execution_unit.h`; the scheduler passes the configured multiply depth so the bitmap remains exact for non-default `multiply_pipeline_stages` | forward-data | every unit's `commit()` flips `next_*→current_*` for all double-buffered fields (gated by the writeback stall, row 16); `accept()` writes only `next_*`; `consume_result()` mutates nothing | — |
 | 8 | `WritebackArbiter::evaluate` writes scoreboard via `scoreboard_.clear_pending()` (releases destinations); `WarpScheduler::evaluate` writes via `scoreboard_.set_pending()` (claims destinations on issue) | scheduler's `evaluate()` reads scoreboard via `current_pending()` (current_) for issue gating | scoreboard pending bits | **REGISTERED** | forward-data | `Scoreboard` exposes `next_*`/`current_*`, so `set_pending` / `clear_pending` only write `next_` | — |
-| 9 | `CoalescingUnit::evaluate` reads `ldst_.current_fifo_front()` (REGISTERED), then calls `gather_file_.claim()`, `cache_.process_load()`/`process_store()` mid-evaluate; also reads `cache_.next_stalled()` at top of its evaluate as a same-cycle backpressure signal, and `gather_file_.current_busy(warp)` as a per-warp back-pressure gate before consuming a load from the LdSt FIFO. FIFO pop is staged on the cross-stage `addr_gen_fifo_` `RegFifo` via `stage_pop()` and applied at `TimingModel::commit_cross_stage_fifos()`. | LdStUnit FIFO, gather buffer file, cache | REGISTERED FIFO + command-style mutations + COMBINATIONAL stall read + REGISTERED gather-busy read | mixed (per-edge): see Notes | back-pressure (cache→coalescing stall, gather→coalescing busy) + forward-data (coalescing→ldst/gather/cache commands) | LdSt FIFO producer (`LdStUnit::evaluate`) and consumer (`CoalescingUnit::evaluate`) touch back vs front respectively, so commit order is irrelevant; reads during evaluate see stable cycle-start state. `cache.evaluate()` runs before `coalescing.evaluate()` so the COMBINATIONAL stall read sees this cycle's fresh value. | LdSt FIFO is REGISTERED: producer stages a push gated on `!wb_arbiter_->next_writeback_stall() && fifo_size < fifo_depth_`; consumer stages a pop unconditionally on its own pop decision. command-style mutations into gather/cache remain documented "internal-subsystem-mutating commands"; the gather-buffer write-port boundary arbitrates via REGISTERED state owned by `LoadGatherBufferFile` (row 11). The `cache.next_stalled()` read is a COMBINATIONAL same-tick edge: cache's stall signal is combinationally driven from registered tag/write-buffer/pending_fill state. The `gather_file.current_busy()` read is a REGISTERED back-pressure accessor over the gather buffer's committed `current_*` state. |
+| 9 | `CoalescingUnit::evaluate` reads `ldst_.current_fifo_front()` (REGISTERED), then calls `gather_file_.claim()`, `cache_.process_load()`/`process_store()` mid-evaluate; reads `cache_.next_cmd_ready()` as the same-cycle ack of the cmd attempt (if not ready, `processing_` / `serial_index_` / `current_entry_` are untouched and the cmd is re-staged next cycle); reads `gather_file_.current_busy(warp)` as a per-warp back-pressure gate before consuming a load from the LdSt FIFO. FIFO pop is staged on the cross-stage `addr_gen_fifo_` `RegFifo` via `stage_pop()` and applied at `TimingModel::commit_cross_stage_fifos()`. | LdStUnit FIFO, gather buffer file, cache | REGISTERED FIFO + command-style mutations + COMBINATIONAL cmd-ready ack + REG+Wire gather-busy hybrid read | mixed (per-edge): see Notes | back-pressure (cache→coalescing cmd-ready, gather→coalescing busy) + forward-data (coalescing→ldst/gather/cache commands) | LdSt FIFO producer (`LdStUnit::evaluate`) and consumer (`CoalescingUnit::evaluate`) touch back vs front respectively, so commit order is irrelevant; reads during evaluate see stable cycle-start state. `cache.evaluate()` runs before `coalescing.evaluate()` so the COMBINATIONAL `next_cmd_ready()` read sees this cycle's fresh value. `gather_file.evaluate()` runs at sweep-position #2, before coalescing, so a deferred claim it applies this tick is visible to coalescing through the `just_claimed_` Wire term inside `current_busy()`. | LdSt FIFO is REGISTERED: producer stages a push gated on `!wb_arbiter_->next_writeback_stall() && fifo_size < fifo_depth_`; consumer stages a pop unconditionally on its own pop decision. command-style mutations into gather/cache remain documented "internal-subsystem-mutating commands"; the gather-buffer write-port boundary arbitrates via REGISTERED state owned by `LoadGatherBufferFile` (row 11). The `cache.next_cmd_ready()` read is a COMBINATIONAL same-tick edge driven at the end of `cache.evaluate()` when the cmd was processed (asserted=admitted polarity per the polarity guidance — see signal classifications above). `next_stalled()` / `next_stall_reason()` are sibling COMBINATIONAL Wires on the cache, retained for trace classification and tests but not consulted by coalescing's handshake. The `gather_file.current_busy()` accessor is a **REG+Wire hybrid**: it OR's the committed `buffers_.current()[warp].busy` flag with a `Wire<std::array<bool, MAX_WARPS>> just_claimed_` driven the same tick by `gather_file.evaluate()` when a deferred claim is applied — synthesis-faithful combinational forwarding that lets coalescing observe a same-tick claim. |
 | 10 | `L1Cache` external observable surface: REGISTERED scratch (`pending_fill_`, four `last_*_event_` slots), the REGISTERED tag array (`current_tags_`/`next_tags_`), and the REGISTERED write-ack pin counters (`current_/next_outstanding_writes_` per-set vector + `current_/next_outstanding_writes_total_` scalar), all flipped by `commit()`, accessors return `current_*`. COMBINATIONAL same-tick (`stalled_`, `stall_reason_`, `fill_installed_set_`) — single slot, reset at top of `evaluate` (and `fill_installed_set_` again at `commit()` to bound its lifetime to one tick); `stalled_`/`stall_reason_` observed mid-tick by coalescing (row 9) and post-commit by `record_cycle_trace`; `fill_installed_set_` produced by `complete_fill` and consumed later in the same tick by `process_load`/`process_store`. The MSHR file and the write buffer are REGISTERED structures: the MSHR file is `MSHRFile`'s own `current_entries_`/`next_entries_` double-buffer (flipped by `mshrs_.commit()`, driven from `L1Cache::commit()`); the write buffer is a single-enqueue-port FIFO mutated only by `commit()` via the staging slots `next_write_buffer_push_` / `next_write_buffer_pop_` / `next_write_buffer_port_claimed_`. No L1Cache internal hardware state remains direct-mutated. | `TimingModel::record_cycle_trace` (post-commit, REGISTERED reads); `CoalescingUnit::evaluate` (same-tick, COMBINATIONAL stall read); cache itself; cache test expectations | mixed boundary discipline | mixed: REGISTERED for trace/scratch/tags; COMBINATIONAL for stall + fill-conflict scratch | back-pressure (cache→coalescing stall) + forward-data (cache→trace) | `record_cycle_trace` runs after `cache.commit()` so REGISTERED reads see committed state via `current_*`. `coalescing.evaluate` runs after `cache.evaluate` so its COMBINATIONAL `next_stalled()` read sees this cycle's fresh value. | Scratch trace events and the cross-cycle `pending_fill_` carrier go through `current_/next_` pairs so `record_cycle_trace` sees committed state via the `current_*` slot. The tag array is a REGISTERED forward pair: lookups read `current_tags_`, fills write `next_tags_`, `commit()` flips. This declares the same-cycle fill/lookup arbitration as a contract — **fill priority** (a fill is never blocked by a command; it only writes `next_tags_`) plus an **all-command one-cycle retry** (a load or store to a set receiving a fill this cycle is rejected via `fill_installed_set_` and re-staged by coalescing's valid/ready handshake). `drain_secondary_chain_head` reads `current_tags_` like every other tag reader and pin-clears `next_tags_` (the write side only); a secondary of the line whose primary fills this cycle is gated out of the fill cycle by the head-detection scan over the registered MSHR file regardless, so the `current_tags_` read is observationally exact. The write-ack pin counters (`outstanding_writes_` per-set vector + `outstanding_writes_total_` scalar) are REGISTERED forward state modeled exactly like `pending_fill_` — enqueues (`queue_write_through`) increment `next_`, the write-ack consumer decrements `next_`, `commit()` flips; enforcement (`is_pinned`, `outstanding_writes_at_cap`) reads `current_`. `is_pinned` therefore combines two REGISTERED terms (`current_tags_[set].pinned` and `current_outstanding_writes_[set]`), both visible from the cycle after they are written. Stall flags stay single-slot COMBINATIONAL because pipelining would cost a cycle of backpressure latency every stall transition (~5% on `embedding_gather`) without a hardware payoff at this cache scale. The MSHR file and write buffer are REGISTERED: `allocate`/`free` and the chain-link write target `next_entries_` while readers scan `current_entries_`, so a slot freed this cycle is reusable only next cycle and a just-freed chain tail stays visible to a same-cycle `find_chain_tail`; the write buffer is a single-enqueue-port FIFO whose push/pop are staged and applied at `commit()` (FILL > secondary > HIT arbitration for the one port). `next_write_buffer_port_claimed_` is the per-cycle enqueue-port claim, modeled on `LoadGatherBufferFile`'s gather-port flag (row 11) — a single intra-cycle first-writer-wins claim cleared at `commit()`. |
 | 11 | `LoadGatherBufferFile::try_write` writes only `next_port_claimed_` (single shared flag, not per-buffer; models §5.3 "one line-to-gather-buffer extraction per cycle"). `L1Cache::handle_responses`, `drain_secondary_chain_head`, and `process_load` HIT path all funnel through `try_write`. | `LoadGatherBufferFile::try_write` reads the live `next_port_claimed_` (combinational first-writer-wins) | intra-cycle write-port arbitration | **COMBINATIONAL** | (internal arbitration) | tick order: `gather_file.commit` clears the flag at end-of-cycle; first writer in tick N+1 sees `next_port_claimed_ == false` and wins. FILL > secondary > HIT priority is encoded by tick ordering: `cache_->evaluate()` runs at the top of the non-panic tick (FILL via `handle_responses`, secondary via `drain_secondary_chain_head`); `coalescing_->evaluate()` runs later in the tick (HIT via `process_load`). | — |
 | 12 | `ALUUnit::evaluate` asserts `next_redirect_{valid, warp_id, target_pc}` on a mispredicted branch | `FetchStage::evaluate` and `DecodeStage::evaluate` read `alu->next_redirect()` at the top of their own `evaluate()` and apply the flush the same cycle | flush request and redirect target PC | **COMBINATIONAL backward** transient (`RedirectRequest`). Single slot, reset at the top of `ALUUnit::evaluate()`, no `current_*` twin, no `commit()` flip. Asserted exactly once per branch via the arbiter's REGISTERED `current_was_stalled_last_cycle()` dedup signal (see row 17), even across a multi-cycle writeback stall | back-pressure / control (downstream ALU asserts, upstream frontend reads) | tick-order: the back-to-front sweep runs `ALUUnit::evaluate` before `FetchStage::evaluate`/`DecodeStage::evaluate`, so the frontend reads this cycle's fresh transient. | — |
@@ -582,7 +684,11 @@ documented mixed pair for boundaries that span multiple signals). The
 
 | 16 | `WritebackArbiter::evaluate` resets `writeback_stall_` at its top, then asserts it when a variable-latency load took the writeback port while a fixed-latency unit also had a result (the fixed unit is preempted) | the five execution units and `OperandCollector` read `wb_arbiter_->next_writeback_stall()` at the top of their `commit()` and self-gate (skip the `next_*→current_*` flip); `WarpScheduler` reads it at the top of `evaluate()` (early-return — issues nothing, advances no issue bookkeeping) and also gates `commit()` | writeback-stall freeze | **COMBINATIONAL** (transient single slot, no `current_*` twin) | **back-pressure / control** | tick-order: `wb_arbiter.evaluate` is sequenced FIRST in the evaluate sweep, so the signal is readable same-cycle by every consumer. A stalled cycle re-evaluates identically next tick because every gated stage's `evaluate()` is a pure function of committed state (`seed_next()` re-establishes `next_*==current_*`) | — |
 
-| 17 | `WritebackArbiter::evaluate` captures this cycle's `writeback_stall_.value()` into `was_stalled_last_cycle_.set_next(...)` at end of evaluate; `WritebackArbiter::commit` (ungated) flips. On the next cycle, `was_stalled_last_cycle_.current()` reflects the previous cycle's stall. | `ALUUnit::evaluate` reads `wb_arbiter_->current_was_stalled_last_cycle()` to dedup repeat-evaluations of opcoll-held branches — once-per-branch side-effects (predictor update, tracker note, redirect drive, stats increments) fire iff the prior cycle was not stalled. | stall-history bit | **REGISTERED** on the cycle axis (committed-state read of `was_stalled_last_cycle_.current()`), backward in dataflow direction (arbiter is sweep-position #1; ALU is downstream). | back-pressure / dedup control | tick order: arbiter.evaluate (drives writeback_stall_) → arbiter.commit (flips was_stalled_last_cycle_ ungated) → next tick: ALU.evaluate reads .current(). The signal exactly tracks "this cycle is a repeat-evaluation of last cycle's op" — stalls gate both the scheduler's commit AND opcoll's commit, so a stalled last cycle implies opcoll's current_output_ is unchanged and the ALU is re-processing the same op. | — |
+| 17 | `WritebackArbiter::evaluate` captures this cycle's `writeback_stall_.value()` into `was_stalled_last_cycle_.set_next(...)` at end of evaluate; `WritebackArbiter::commit` (ungated) flips. On the next cycle, `was_stalled_last_cycle_.current()` reflects the previous cycle's stall. | `ALUUnit::evaluate` reads `wb_arbiter_->current_was_stalled_last_cycle()` to dedup repeat-evaluations of opcoll-held branches — once-per-branch side-effects (predictor update, tracker note, redirect drive, stats increments) fire iff the prior cycle was not stalled. | stall-history bit | **REGISTERED** on the cycle axis (committed-state read of `was_stalled_last_cycle_.current()`), backward in dataflow direction (arbiter is sweep-position #1; ALU is downstream). | back-pressure / dedup control | tick order: arbiter.evaluate (drives writeback_stall_) → arbiter.commit (flips was_stalled_last_cycle_ ungated) → next tick: ALU.evaluate reads .current(). The signal exactly tracks "this cycle is a repeat-evaluation of last cycle's op" — stalls gate both the scheduler's commit AND opcoll's commit, so a stalled last cycle implies opcoll's current_output_ is unchanged and the ALU is re-processing the same op. |
+
+| 18 | `TimingModel::tick()` ECALL-retirement step drives `Wire<std::array<bool, MAX_WARPS>> deactivation_request_` after reading `opcoll_->current_output()` between `opcoll.evaluate` and `fetch.evaluate` in the sweep | `FetchStage::evaluate` reads it via the nullptr-tolerant back-pointer to mask warp eligibility this cycle | per-warp deactivation mask | **COMBINATIONAL** (single Wire slot, reset top-of-tick, driven mid-tick) | back-pressure / control | tick order: opcoll.evaluate → ECALL retirement (drives the wire) → fetch.evaluate (reads same-cycle). The wire is owned by `TimingModel`, reset in the seed phase, drive sites only in the ECALL-retirement block. Setter nullptr-tolerance: a fetch fixture without the back-pointer sees an all-false mask. | — |
+
+| 19 | `FetchStage::apply_redirect()` (called from `FetchStage::evaluate`) drives `Wire<std::array<bool, MAX_WARPS>> instr_buffer_flush_request_` for the redirected warp | each per-warp `InstructionBuffer::commit(flush_bit)` invoked from `TimingModel::tick()`'s commit phase reads its bit from the wire and discards staged contents | per-warp instr-buffer flush request | **COMBINATIONAL** same-tick flush bit (single Wire slot, reset top-of-tick, driven mid-tick by fetch, consumed at commit boundary) | back-pressure / control | tick order: fetch.evaluate drives → commit phase: each warp's instr_buffer.commit(flush_bit) reads the bit. The wire is owned by `TimingModel`. Setter nullptr-tolerance: a fixture without the back-pointer sees no flush requests. | — |
 
 If a future change adds a new cross-stage edge, append a row here with
 its classification (cycle axis + direction axis).
@@ -661,14 +767,23 @@ should flag any of them when they appear in the timing model.
 - **REGISTERED accessor not prefixed `current_*`.** A `const` accessor
   returning a committed-state value must use the `current_*()` prefix.
   Names with `is_*` filler (`is_busy`, `is_pending`, `is_in_flight`)
-  are violations — drop the filler and add the cycle prefix.
+  are violations — drop the filler and add the cycle prefix. The lint's
+  `LIFECYCLE_METHODS` allowlist (`tools/lint_timing_naming.py`) carves
+  out a small set of orchestrator/aggregate-status predicates that
+  predate the rule and span genuine REGISTERED state: `is_active` /
+  `is_done` on `PanicController`, and `is_idle` / `is_coalesced` on
+  `CoalescingUnit` / `L1Cache` / `ExternalMemoryInterface`. Treat
+  these as named historical exceptions, not a license for new
+  `is_*`-prefixed accessors.
 - **COMBINATIONAL accessor not prefixed `next_*`.** A `const` accessor
   returning a live mid-tick value must use the `next_*()` prefix.
 - **Predicate that doesn't follow the postfix design language.** No
   `is_*` filler on state predicates; reserve the `has_<noun>` form for
   possession predicates that precede a `consume_*` call. Inverse-polarity
   twins of an existing predicate (e.g. `ready_out` opposite `current_busy`)
-  are forbidden — pick the asserted-blocking polarity and stick with it.
+  are still discouraged — default to asserted=blocking unless the
+  local reading is clearer with a different polarity, and document the
+  exception per the polarity guidance section above.
 - **Cross-stage read inside a lambda body or free-function helper
   where the receiver is a parameter.** Hides the producer endpoint from
   static analysis. Inline the read at the call site or move it to a

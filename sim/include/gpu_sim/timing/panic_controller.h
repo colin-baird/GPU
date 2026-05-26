@@ -33,12 +33,13 @@ public:
     uint32_t panic_cause() const { return panic_cause_.current(); }
 
     // Wired callable used by evaluate() to query whether all execution units
-    // / opcoll / ldst FIFO / writeback arbiter are drained. The callable is
-    // expected to read only committed (current_*) state — the caller
-    // (TimingModel) composes it from each unit's is_ready() /
-    // next_has_result() etc., which are already REGISTERED accessors. Wired
-    // once at construction by TimingModel; tests may also drive it directly
-    // to override the drained query.
+    // / opcoll / ldst FIFO / writeback arbiter are drained. The caller
+    // (TimingModel::execution_units_drained) composes it from each unit's
+    // `current_busy()` / `current_has_result()` / `current_fifo_empty()`
+    // (REGISTERED accessors) and the writeback arbiter's `next_busy()`
+    // (COMBINATIONAL-backward Wire). Wired once at construction by
+    // TimingModel; tests may also drive it directly to override the drained
+    // query.
     void set_drained_query(std::function<bool()> drained_fn) {
         drained_query_ = std::move(drained_fn);
     }

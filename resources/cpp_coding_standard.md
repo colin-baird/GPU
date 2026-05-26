@@ -462,9 +462,9 @@ a transient computed *this cycle* and read backward, e.g.
 
 | Shape | Returns | Postfix grammar | Examples |
 |-------|---------|-----------------|----------|
-| **State predicate** | `bool` | `<prefix>_<adjective>` | `current_busy()`, `current_idle()`, `next_stalled()`, `current_in_flight(w)`, `current_pending(w, r)`, `next_fifo_empty()` |
-| **Possession predicate** | `bool` | `<prefix>_has_<noun>` | `next_has_result()`, `next_has_response()` |
-| **Payload accessor** | non-`bool` | `<prefix>_<noun>` | `current_output()`, `current_pending_warp()`, `current_redirect_request()`, `next_fifo_front()` |
+| **State predicate** | `bool` | `<prefix>_<adjective>` | `current_busy()`, `next_stalled()`, `current_in_flight(w)`, `current_pending(w, r)`, `current_fifo_empty()` |
+| **Possession predicate** | `bool` | `<prefix>_has_<noun>` | `current_has_result()`, `current_has_response()` |
+| **Payload accessor** | non-`bool` | `<prefix>_<noun>` | `current_output()`, `current_pending_warp()`, `next_redirect()`, `current_fifo_front()` |
 
 Rules:
 

@@ -586,9 +586,17 @@ bool TimingModel::tick() {
     // Tick discipline. See resources/timing_discipline.md for the full
     // contract.
     //
-    // Each non-panic tick has two phases:
+    // Each non-panic tick has three phases:
     //
-    // 1. evaluate phase. BACK-TO-FRONT pipeline order: every
+    // 1. seed phase. Every RegisteredStage's `seed_next()` (or
+    //    `seed_all()`) copies committed `current_*` slots into staged
+    //    `next_*` slots so that evaluate() reads a coherent start-of-cycle
+    //    snapshot. Driven near the top of tick() for scoreboard,
+    //    branch_tracker, opcoll, the five units, decode, scheduler,
+    //    coalescing, panic, gather_file, each per-warp WarpState, and the
+    //    cross-stage RegFifo peers.
+    //
+    // 2. evaluate phase. BACK-TO-FRONT pipeline order: every
     //    combinational-backward producer is placed ahead of its consumer,
     //    and every REGISTERED forward edge reads committed (current_*)
     //    state. Order:
@@ -613,13 +621,16 @@ bool TimingModel::tick() {
     //        Required so the combinational ALU->fetch/decode redirect works
     //        (ALU resolves before the frontend reads the redirect).
     //    The cache/mem_if/drain_write_buffer triple stays one ordering unit
-    //    — its internal order is preserved.
+    //    — its internal order is preserved. A SYSTEM/ECALL retirement step
+    //    runs between opcoll.evaluate and fetch.evaluate.
     //
-    // 2. commit phase. Every stage flips its next_* into current_*, except
+    // 3. commit phase. Every stage flips its next_* into current_*, except
     //    the issue/execute stages (the five units, opcoll, scheduler) which
     //    self-gate their commit() on next_writeback_stall() — a stalled
-    //    stage skips the flip and holds. The stages are independent at
-    //    commit time, so order is for traceability only.
+    //    stage skips the flip and holds. Cross-stage RegFifos commit via
+    //    commit_cross_stage_fifos(). PanicController and the per-warp
+    //    WarpStates also commit here. The stages are independent at commit
+    //    time, so order is for traceability only.
     // -------------------------------------------------------------------
 
     // wb_arbiter first — it asserts the combinational-backward writeback
@@ -640,8 +651,11 @@ bool TimingModel::tick() {
     // Memory ordering unit: cache.evaluate -> mem_if.evaluate_fabric ->
     // mem_if.evaluate_dram -> cache.drain_write_buffer kept contiguous in
     // their relative order. cache.evaluate asserts the
-    // combinational-backward next_cmd_ready / next_stalled signals that
-    // coalescing reads below, so the triple runs ahead of coalescing.
+    // combinational-backward next_cmd_ready signal that coalescing reads
+    // below for the valid/ready cmd handshake, so the quadruple runs
+    // ahead of coalescing. (next_stalled / next_stall_reason are cache
+    // sibling Wires retained for trace classification — not consulted by
+    // coalescing's handshake.)
     //
     // mem_if.evaluate splits into a fabric-clock half and a DRAM-clock
     // half. Fabric half drains the PulseReg<PendingMemoryRequest> request
@@ -657,11 +671,14 @@ bool TimingModel::tick() {
     mem_if_->evaluate_dram();
     cache_->drain_write_buffer();
 
-    // Coalescing reads cache's combinational next_cmd_ready / next_stalled
-    // (asserted by cache.evaluate above) and committed LDST FIFO occupancy.
-    // cache.evaluate() already deposited any FILL into the gather buffer
-    // (FILL has port priority); HIT writes staged here stall one cycle if
-    // FILL won the port this cycle.
+    // Coalescing reads cache's combinational next_cmd_ready (the
+    // valid/ready cmd handshake asserted by cache.evaluate above) and
+    // committed LDST FIFO occupancy. cache.evaluate() already deposited
+    // any FILL into the gather buffer (FILL has port priority); HIT
+    // writes staged here stall one cycle if FILL won the port this
+    // cycle. Producer-side retry on !next_cmd_ready lives entirely in
+    // coalescing's own (current_entry_, serial_index_, processing_,
+    // cmd_in_flight_) state.
     coalescing_->evaluate();
 
     // REGISTERED opcoll->unit edge — each unit's evaluate() pulls

@@ -19,7 +19,7 @@ static void print_usage(const char* progname) {
               << "  --trace-file=<path>          Write structured Chrome trace JSON\n"
               << "  --json                       Output stats in JSON format\n"
               << "  --num-warps=<N>              Set number of warps (1-8)\n"
-              << "  --arg0=<N> ... --arg3=<N>    Set kernel arguments\n"
+              << "  --arg0=<N> ... --arg5=<N>    Set kernel arguments\n"
               << "  --start-pc=<N>               Override start PC\n"
               << "  --max-cycles=<N>             Limit simulation cycles (0=unlimited)\n"
               << "  --help                       Show this help\n";

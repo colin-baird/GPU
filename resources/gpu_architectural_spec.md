@@ -19,8 +19,9 @@ A single streaming multiprocessor (SM) executing SIMT warps of 32 threads, using
 
 ### 2.1 Base ISA
 
-- **RISC-V RV32IM** (32-bit integer base + multiply/divide extension)
-- **Divide-by-zero** follows standard RV32M behavior: `DIV` by zero returns `−1`, `REM` by zero returns the dividend. No exception or panic is triggered. Software that needs to trap on zero divisors should check explicitly before dividing.
+- **RISC-V RV32IM** (32-bit integer base + multiply/divide extension), plus a minimal identity-CSR read subset of Zicsr (`CSRRS rd, csr, x0` for `warp_id` / `lane_id` / `num_warps` only — see §6.4).
+- **Divide-by-zero** follows standard RV32M behavior: `DIV` / `DIVU` by zero return all-ones (`−1` signed, `2^32−1` unsigned); `REM` / `REMU` by zero return the dividend. No exception or panic is triggered. Software that needs to trap on zero divisors should check explicitly before dividing.
+- **Signed-overflow corner.** The `INT32_MIN / -1` case follows RV32M: `DIV` returns `INT32_MIN`; `REM` returns 0.
 - **Unsupported instruction note:** `FENCE` is not supported in Phase 1. Software must not rely on it for ordering or synchronization in this machine model.
 
 ### 2.2 Custom Extension: Packed INT8 Dot-Product Accumulate
@@ -59,7 +60,7 @@ rd ← rd + sign_extend(rs1[7:0]   × rs2[7:0])
 - `VDOT8` shares the existing **multiply pipeline** and DSP slices. No dedicated functional unit.
 - The multiply pipeline's local dispatch controller recognizes `VDOT8` (via opcode + funct7 + funct3) and routes operands to packed INT8 multiply logic within the same DSP resources.
 - Pipeline latency for `VDOT8` is the same parameterizable `STAGES` depth as scalar `MUL`.
-- DSP slice packing details (how many INT8 multiplies fit per physical DSP slice) are documented in the FPGA Implementation Notes, as this varies by FPGA family.
+- DSP slice packing details (how many INT8 multiplies fit per physical DSP slice) are left as an FPGA-synthesis implementation detail and vary by FPGA family.
 
 **Operand collection impact:**
 - `VDOT8` requires 3 register reads (rs1, rs2, rd), which takes 2 cycles in the operand collection stage (see §4.4).
@@ -78,7 +79,7 @@ rd ← lookup_table_bram[table_addr]
 
 - `rs1` provides the table index (typically computed from the input value).
 - `imm12` (12-bit signed immediate) provides the **base offset** selecting which function's sub-table to access (e.g., softmax entries start at offset 0, GELU at offset 256, SiLU at offset 512).
-- The sum `rs1 + imm12` forms the BRAM read address. The 12-bit immediate gives a 4096-entry address space (matching a 4 KB default table with 32-bit entries, or larger with parameterization).
+- The sum `rs1 + imm12` forms the BRAM read address. The 12-bit signed immediate spans a 4096-offset range; the actual addressable region is bounded by the lookup-table BRAM size (default 1024 entries; larger with parameterization).
 - `rd` receives the 32-bit table entry.
 - This is a standard **2-operand instruction** (rs1 + immediate → rd). 1 cycle in the operand collector.
 
@@ -206,7 +207,7 @@ Buffer:        W0←   W1←   W2←   W3←   W0←   W1←   W2←   W3←
 
 A pipeline stage between issue and functional unit dispatch. It reads source operands from the register file and assembles a complete operand set before handing off to the target dispatch controller.
 
-- **Single slot:** the operand collector holds one warp's instruction at a time. While occupied, the warp scheduler cannot issue another instruction (the `operand_collector_free` signal in the eligibility check gates this).
+- **Single slot:** the operand collector holds one warp's instruction at a time. While occupied, the warp scheduler cannot issue another instruction. The scheduler models opcoll availability via the `opcoll_cooldown_cycles_` countdown described in §4.3 (set on issue to 2 for `VDOT8` / 3-operand reads and 1 for everything else; decremented once per non-frozen cycle).
 - **Variable latency by operand count:**
   - **2-operand instructions** (ALU, MUL, DIV, loads, stores, branches): reads rs1 and rs2 simultaneously using the register file's two read ports. Completes in **1 cycle**.
   - **3-operand instructions** (currently `VDOT8`): reads rs1 and rs2 in cycle 1, reads rd (accumulator) in cycle 2. Completes in **2 cycles**. The rule is operand-count-driven: any future 3-operand instruction would also take 2 cycles.
@@ -237,11 +238,11 @@ All units use a **valid-in / valid-out interface**. Warp tag and destination reg
 
 **Parallel bank writes:** The register file has 32 independent banks (one per thread lane), each with its own write port. Since all threads in a warp map to distinct banks, an entire warp's results (32 × 32-bit values) can be written to the register file **in a single cycle** — all 32 banks are written simultaneously.
 
-**Per-unit writeback buffer:** Each execution unit (ALU, multiply/VDOT8, divide, TLOOKUP, MSHR fill path) has a **single-entry buffer** that holds one complete warp result (32 values + warp tag + destination register ID). The dispatch controller collects results as threads exit the execution unit; once all 32 threads have completed, the buffer is marked valid.
+**Per-unit writeback buffer:** Each fixed-latency execution unit (ALU, multiply/VDOT8, divide, TLOOKUP) has a **single-entry buffer** that holds one complete warp result (32 values + warp tag + destination register ID). The dispatch controller collects results as threads exit the execution unit; once all 32 threads have completed, the buffer is marked valid. Variable-latency loads retire through a separate **per-warp gather buffer file** (§5.2.1) rather than a single-entry per-unit buffer — the MSHR fill path may have multiple outstanding loads (one per warp) assembling in parallel, so the gather buffer holds `num_warps` buffer slots.
 
 **Writeback arbiter:**
 - **Fixed-priority** arbitration, not round-robin. The writeback sources fall into two classes:
-  - **Variable-latency sources** — the load gather buffers (§5.2.1). A load is on the critical path of every dependent instruction, so it must retire as early as possible.
+  - **Variable-latency source** — the load gather buffer file (§5.2.1; one source registered with the arbiter that internally serves all resident warps). A load is on the critical path of every dependent instruction, so it must retire as early as possible.
   - **Fixed-latency units** — ALU, multiply/VDOT8, divide, TLOOKUP. Their writeback cycle is exactly predictable from issue.
 - Each cycle, **variable-latency sources win the writeback port over fixed-latency units.** If a load and a fixed-latency unit both present a result on the same cycle, the load is written back and the fixed-latency unit is **preempted**.
 - A unit not selected holds its result in its single-entry buffer until the next cycle.
@@ -272,7 +273,7 @@ EBREAK is a **panic instruction** that immediately halts the entire SM and captu
 When the decode stage identifies an EBREAK instruction, the SM performs the following sequence atomically from the perspective of the host:
 
 1. **Assert panic-pending.** The warp scheduler is immediately inhibited — no new instructions are issued to any warp.
-2. **Read cause register.** The operand collector is commandeered for a single-cycle read of `r31` (lane 0) from the panicking warp's register file bank. Register `r31` holds the software-defined cause code (see §4.8.3).
+2. **Read cause register.** The panic controller performs a single-cycle direct read of `r31` (lane 0) from the panicking warp's register file bank — no operand-collector involvement. Register `r31` holds the software-defined cause code (see §4.8.3).
 3. **Latch diagnostics.** The panic diagnostic registers (§6.1) are written:
    - `PANIC_WARP` ← warp ID of the panicking warp
    - `PANIC_LANE` ← 0 (EBREAK is detected at decode, before per-lane execution; since all threads in a SIMT warp execute the same instruction, lane 0 is reported)
@@ -283,7 +284,7 @@ When the decode stage identifies an EBREAK instruction, the SM performs the foll
 6. **Mark all warps inactive.** After drain completes, all warps (not just the panicking warp) are marked inactive.
 7. **Signal host.** `STATUS.PANIC` (bit 2) and `STATUS.DONE` (bit 1) are both set. The SM is now idle.
 
-**Timing:** Steps 1–4 take 3 cycles (1 cycle for decode to detect the EBREAK, 1 cycle for the panic-pending request to register through to the SM controller, 1 cycle for r31 read + latch + panic assertion). The middle cycle reflects the REGISTERED panic-trigger boundary mirroring real EBREAK→panic-controller hardware: decode publishes a `panic_request{warp, pc}` register at end-of-cycle, and the SM controller observes it at the start of the next cycle to call `panic.trigger`. The same boundary cycle also propagates the scheduler/operand-collector/gather-buffer/writeback flush, so the pipeline is quiesced before drain begins. Step 5 takes a variable number of cycles, bounded by `MAX_DRAIN_CYCLES = 32`. The drain covers **execution units and writeback only** — in-flight external memory requests (MSHR fills, write buffer drains) are abandoned for architectural purposes and are not part of the drain-completion criterion. Cache, coalescer, and memory submodels may continue advancing internal timing state for observability, but they must not produce any new architecturally committed effects after panic is active. Steps 6–7 occur once drain completes or the drain timeout is reached. The host sees `STATUS.DONE` and `STATUS.PANIC` set simultaneously.
+**Timing:** Steps 1–4 take 3 cycles (1 cycle for decode to detect the EBREAK, 1 cycle for the panic-pending request to register through to the SM controller, 1 cycle for r31 read + latch + panic assertion). The middle cycle reflects the REGISTERED panic-trigger boundary mirroring real EBREAK→panic-controller hardware: decode publishes a `panic_request{warp, pc}` register at end-of-cycle, and the SM controller observes it at the start of the next cycle to call `panic.trigger`. The same boundary cycle also propagates the scheduler / operand-collector / gather-buffer / writeback-arbiter `flush()` cascade and resets the branch-shadow tracker, so the pipeline is quiesced before drain begins. Step 5 takes a variable number of cycles, bounded by `MAX_DRAIN_CYCLES = 32`. The drain covers **execution units and writeback only** — in-flight external memory requests (MSHR fills, write buffer drains) are abandoned for architectural purposes and are not part of the drain-completion criterion. Cache, coalescer, and memory submodels may continue advancing internal timing state for observability, but they must not produce any new architecturally committed effects after panic is active. Steps 6–7 occur once drain completes or the drain timeout is reached. The host sees `STATUS.DONE` and `STATUS.PANIC` set simultaneously.
 
 **Priority:** EBREAK is detected at the decode stage, which processes one instruction per cycle. With single-issue decode, two warps cannot have EBREAK detected in the same cycle. If future hardware panic sources (§4.8.2) can assert simultaneously from multiple warps, the **lowest-numbered warp** wins the diagnostic latch via a fixed-priority mux.
 
@@ -343,7 +344,7 @@ If software does not write `r31` before EBREAK, `PANIC_CAUSE` will contain whate
 
 Each resident warp owns a dedicated **load gather buffer** that assembles the 32 per-lane values for an in-flight load into a single writeback packet. This is the only mechanism by which load data reaches the register file.
 
-**Structure (one per resident warp, parameterizable — default one per warp slot):**
+**Structure (one per resident warp; not separately parameterized in Phase 1 — `num_warps` is the single knob):**
 
 | Field             | Width                | Description                                                            |
 |-------------------|----------------------|------------------------------------------------------------------------|
@@ -403,12 +404,11 @@ Each MSHR entry tracks one outstanding cache line fetch from external memory (fo
 | `cache_line_addr` | Address bits         | Cache line address of the miss                                          |
 | `is_store`        | 1                    | 0 = load miss, 1 = store miss (write-allocate)                          |
 | `warp_id`         | log2(max warps)      | Requesting warp (also selects the target gather buffer for loads)       |
-| `lane_mask`       | 32                   | Which lanes of the owning warp are waiting on this line (loads: slots to fill; stores: lanes whose data must be merged before write-through) |
-| `byte_offsets`    | 32 × offset bits     | Per-lane byte offset within the cache line (valid where `lane_mask` is set) |
-| `store_data`      | 32 × 32 bits         | Per-lane store data (store misses only)                                 |
-| `store_byte_en`   | 32 × 4 bits          | Per-lane byte enables (store misses only)                               |
+| `lane_mask`       | 32                   | Which lanes of the owning warp are waiting on this line (loads only — the gather buffer owns per-slot destination tracking; stores currently ignore this field) |
 | `next_in_chain`   | log2(num_mshrs)+1    | Index of next dependent MSHR, or INVALID                                |
 | `is_secondary`    | 1                    | 0 = primary (owns external fetch), 1 = secondary (inherits primary's fetch) |
+
+> *Simulator note.* The timing model is **data-free** (see §5.4 — the simulator carries no cache-line payloads). For RTL purposes the MSHR also needs `byte_offsets[32]`, `store_data[32]`, and `store_byte_en[32]` to merge per-lane store data into the installed line before write-through. The performance simulator skips those because functional store data lives in `FlatMemory` and per-lane store reads are replayed from the trace, so the timing model only tracks the line address. The C++ `MSHREntry` instead carries `mem_addresses[32]`, `mem_size[32]`, `store_data[32]`, `results[32]`, `dest_reg`, `pc`, `raw_instruction`, and `issue_cycle` — these are simulator-only bookkeeping for trace/writeback metadata and the timing-model fill path.
 
 For Phase 1 serialized loads, `lane_mask` always has exactly one bit set (the lane that issued this particular request); for coalesced loads, `lane_mask` reflects the lanes actually targeting this line.
 
@@ -509,7 +509,7 @@ See §4.1. Instruction memory is a preloaded BRAM, separate from the data memory
 
 ### 5.6 External Memory Interface
 
-The SM connects to external memory (DDR3/DDR4 on the FPGA board) to serve L1 data cache misses and write-through traffic.
+The SM connects to external memory (DDR3 on the DE-10 Nano FPGA board; DDR4 is a future port) to serve L1 data cache misses and write-through traffic.
 
 **Bus protocol:** Avalon Memory-Mapped for Phase 1, targeting Intel/Altera FPGA memory controller IP. The interface is isolated behind a **bus wrapper module** (`mem_bus_wrapper`) so the protocol can be swapped (e.g., to AXI4 for Xilinx) by replacing only the wrapper, with no changes to SM-internal logic.
 
@@ -573,11 +573,11 @@ The SM is controlled by an external host CPU (soft-core on FPGA or external proc
 | 0x10   | `DMA_SRC_ADDR`    | R/W | External memory source address for DMA transfer.                  |
 | 0x14   | `DMA_LENGTH`      | R/W | Number of bytes to DMA.                                           |
 | 0x18   | `DMA_CTRL`        | R/W | Bit 0: DMA_START. Bit 1: DMA_BUSY (read-only). Bit 2: DMA_DONE (read-only). Bits 4–5: DMA_TARGET (00 = instruction BRAM, 01 = lookup table BRAM). |
-| 0x20–0x2C | `ARG0`–`ARG3` | R/W | Kernel argument values. Preloaded into registers r1–r4 of every warp's every thread before launch. |
-| 0x30   | `PANIC_WARP`      | R   | Warp ID of the panicking warp (0 to NUM_WARPS−1). Undefined when `STATUS.PANIC` is not set. |
-| 0x34   | `PANIC_LANE`      | R   | Lane ID of the panicking thread (0–31). Undefined when `STATUS.PANIC` is not set. |
-| 0x38   | `PANIC_PC`        | R   | Program counter of the instruction that triggered the panic. Undefined when `STATUS.PANIC` is not set. |
-| 0x3C   | `PANIC_CAUSE`     | R   | Cause code: software-defined via r31, or hardware-defined (see §4.8.3). Undefined when `STATUS.PANIC` is not set. |
+| 0x20–0x34 | `ARG0`–`ARG5` | R/W | Kernel argument values. Preloaded into registers x1–x6 of every warp's every thread before launch. |
+| 0x40   | `PANIC_WARP`      | R   | Warp ID of the panicking warp (0 to NUM_WARPS−1). Undefined when `STATUS.PANIC` is not set. |
+| 0x44   | `PANIC_LANE`      | R   | Lane ID of the panicking thread (0–31). Undefined when `STATUS.PANIC` is not set. |
+| 0x48   | `PANIC_PC`        | R   | Program counter of the instruction that triggered the panic. Undefined when `STATUS.PANIC` is not set. |
+| 0x4C   | `PANIC_CAUSE`     | R   | Cause code: software-defined via r31, or hardware-defined (see §4.8.3). Undefined when `STATUS.PANIC` is not set. |
 
 ### 6.2 Kernel Launch Sequence
 
@@ -585,7 +585,7 @@ The host follows this sequence to launch a kernel:
 
 1. **Load program:** Write `DMA_SRC_ADDR`, `DMA_LENGTH`, and set `DMA_TARGET = 00` (instruction BRAM) in `DMA_CTRL`. Set `DMA_START`. Poll `DMA_DONE` until complete.
 2. **Load lookup tables:** Write `DMA_SRC_ADDR`, `DMA_LENGTH`, and set `DMA_TARGET = 01` (lookup table BRAM) in `DMA_CTRL`. Set `DMA_START`. Poll `DMA_DONE` until complete.
-3. **Configure kernel:** Write `NUM_WARPS`, `START_PC`, and `ARG0`–`ARG3`.
+3. **Configure kernel:** Write `NUM_WARPS`, `START_PC`, and `ARG0`–`ARG5`.
 4. **Launch:** Write 1 to `CTRL.START`. The SM initializes all active warps (sets PCs, preloads argument registers, clears scoreboards) and begins fetch/decode/execute.
 5. **Wait for completion:** Poll `STATUS`. When `DONE` is set:
    - If `PANIC` is clear: normal completion. Proceed to step 6.
@@ -594,10 +594,10 @@ The host follows this sequence to launch a kernel:
 
 ### 6.3 Kernel Arguments
 
-- Registers **r1–r4** of every thread in every active warp are preloaded with `ARG0`–`ARG3` before launch.
+- Registers **x1–x6** of every thread in every active warp are preloaded with `ARG0`–`ARG5` before launch.
 - These typically hold base addresses for input/output buffers, matrix dimensions, or other scalar parameters.
-- Register **r0** remains hardwired to 0 per RV32I convention.
-- Registers r5–r31 are initialized to 0.
+- Register **x0** remains hardwired to 0 per RV32I convention.
+- Registers x7–x31 are initialized to 0.
 
 ### 6.4 Thread Identity
 
@@ -611,7 +611,7 @@ Threads discover their position via **read-only CSRs** using the standard RISC-V
 
 A thread computes its global thread ID as: `global_id = warp_id × 32 + lane_id`.
 
-**Supported encoding restriction:** Phase 1 supports only `CSRRS rd, csr, x0` for these identity CSRs. `CSRRW`, `CSRRC`, and any `CSRRS` with nonzero `rs1` are unsupported encodings.
+**Supported encoding restriction:** Phase 1 supports only `CSRRS rd, csr, x0` for these three identity CSRs (`warp_id`, `lane_id`, `num_warps`). `CSRRW`, `CSRRC`, any `CSRRS` with nonzero `rs1`, and `CSRRS` to any CSR address outside the identity set are unsupported encodings.
 
 **Pipeline routing:** CSR read instructions are routed through the **ALU** execution unit with **1-cycle latency**, consistent with their simple register-read semantics. No dedicated CSR unit exists in the pipeline.
 
@@ -662,15 +662,16 @@ A simple DMA engine transfers data from external memory into on-chip BRAMs (inst
 
 ---
 
-## 7. Register File
-
 - **32 banks**, one per thread lane in a warp. Thread lane N in every warp maps to bank N.
-- Each bank provides **2 read ports + 1 write port** (via BRAM replication — see FPGA Implementation Notes).
+- Each bank provides **2 read ports + 1 write port** (via BRAM replication — an FPGA-synthesis implementation detail).
 - Each bank stores all warps' copies of its thread lane's registers. Bank address = {warp_id, register_index}.
 - **Single-cycle operand read:** both source operands A and B for all 32 thread lanes are read simultaneously (one read per bank × 2 read ports × 32 banks) in the operand collection stage.
 - **Single-cycle warp writeback:** all 32 banks are written simultaneously (one write per bank), committing an entire warp's results in 1 cycle. Since threads within a warp map to distinct banks, there are no write port conflicts.
-- The scoreboard tracks pending writes per (warp, register) pair.
+- **Register `x0` is hardwired to zero per RV32I.** Reads return 0; writes are silently discarded. The scoreboard does not track pending bits for `x0`.
+- The scoreboard tracks pending writes per (warp, register) pair (excluding `x0`).
 - **No forwarding/bypass.** Reads always see committed register file state. The scoreboard ensures no read occurs while a write is pending.
+
+> *Simulator note.* The C++ performance simulator models the timing contract (1-cycle 2-operand read, 1-cycle whole-warp writeback, no forwarding) but does not implement the banked port structure as separate addressable banks — its register file is a flat `regs[MAX_WARPS][WARP_SIZE][NUM_REGS]` array. The banked-port description above is a hardware-realization spec consumed by §4.4 and §4.7; bank/port-pressure modeling would be added if synthesis ever exposes contention not implied by the timing contract.
 
 ---
 
