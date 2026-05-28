@@ -27,7 +27,7 @@ public:
 
     // Back-pressure discipline (REGISTERED + back-pressure direction):
     // current_busy() is a const accessor reading only committed
-    // (current_busy_) state.
+    // (busy_.current()) state.
     //
     // The WarpScheduler does not read this for issue gating —
     // operand-collector availability is predicted scheduler-side via the

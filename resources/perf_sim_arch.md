@@ -10,10 +10,10 @@ This document describes every file in the simulator, what it does, and where to 
 |------|---------|
 | `/CMakeLists.txt` | Top-level build. Includes `sim/` and `runner/` as subdirectories. C++17. When tests are enabled, registers Python-based tooling checks: `timing_naming_lint` and `signal_diagram_ast_snapshot` (the latter passes the active build's `compile_commands.json` through `GPU_SIGNAL_COMPILE_DB`). |
 | `.devcontainer/Dockerfile` | Ubuntu 24.04 development image. Installs build tools, the RISC-V cross compiler, Graphviz (`dot` for signal-diagram SVG generation), and a version-matched clang/libclang/Python binding stack for AST extraction. Exports `LIBCLANG_LIBRARY_PATH` and `CLANG_RESOURCE_DIR` so libclang can find its library and builtin compiler headers. |
-| `.devcontainer/devcontainer.json` / `.devcontainer/post-create.sh` | VS Code/Codex container wiring, Claude state mounts, and post-create build bootstrap (`cmake -B build && cmake --build build`). |
+| `.devcontainer/devcontainer.json` / `.devcontainer/post-create.sh` | VS Code/Codex container wiring, Claude state mounts, and post-create build bootstrap (`cmake -B build && cmake --build build -j"$(nproc)"`). |
 | `sim/CMakeLists.txt` | Builds `gpu_sim_lib` (static library) and optionally test targets. Can also be built standalone. Vendors DRAMSim3 via `FetchContent` (option `GPU_SIM_USE_DRAMSIM3`, default ON) and links it `PUBLIC` into `gpu_sim_lib`. |
 | `runner/CMakeLists.txt` | Builds `runner_lib` (backend abstraction) and `gpu_sim` executable. Links against `gpu_sim_lib`. |
-| `sim/tests/CMakeLists.txt` | Registers each `test_*.cpp` as a Catch2 test executable linked against `gpu_sim_lib`. |
+| `sim/tests/CMakeLists.txt` | Defines an `add_gpu_test` helper that registers each listed `test_*.cpp` as a Catch2 test executable linked against `gpu_sim_lib` (explicit per-file registration, not a glob). |
 
 | Runtime config | Purpose |
 |----------------|---------|
@@ -165,7 +165,7 @@ Pure compute functions, no state.
 Top-level functional execution engine.
 
 - **`FunctionalModel(const SimConfig&)`**: Allocates memory regions, calls `init_kernel()`.
-- **`execute(warp_id, pc)`** -> `TraceEvent`: Fetches instruction, decodes, executes across all 32 lanes. Reads source registers, computes results, writes destination registers, performs memory operations. Handles ECALL (marks warp inactive), EBREAK (sets panic state), CSR reads (warp_id, lane_id, num_warps). FENCE is a NOP. INVALID instructions latch a panic with cause `0x2` (illegal instruction). Returns fully populated `TraceEvent`.
+- **`execute(warp_id, pc)`** -> `TraceEvent`: Fetches instruction, decodes, executes across all 32 lanes. Reads source registers, computes results, writes destination registers, performs memory operations. Handles ECALL (marks warp inactive), EBREAK (sets panic state), CSR reads (warp_id, lane_id, num_warps). FENCE is a NOP. INVALID instructions latch a panic with cause `0x2` (illegal instruction) — like EBREAK, the panic latch fires only on lane 0. Returns fully populated `TraceEvent`.
 - **`latch_panic(warp_id, pc, cause)`**: Lets the timing model publish host-visible panic diagnostics when decode intercepts EBREAK before functional execution.
 - **`init_kernel(config)`**: Marks warps active per `num_warps`, calls `register_file().init_warp()` for each.
 - **`reset()`**: Zeroes the register file, clears panic state and `sequence_counter_`, marks every warp inactive.
@@ -469,7 +469,7 @@ This timing model intentionally tracks cache residency, misses, backpressure, an
 - **`commit()`**: `commit_all()` (mixed in from `RegisteredStage`) flips every enrolled register's next → current (`tags_`, `pending_fill_`, `outstanding_writes_`, `outstanding_writes_total_`, the four `last_*_event_` slots, `load_cmd_` / `store_cmd_` as PulseRegs that auto-reset `next_` to `T{}` after the flip) and applies the `write_buffer_` `RegFifo` (pop-then-push plus staging/port-claim clear) in a single sweep — so post-commit observers read consistent committed values via the `current_*` accessors. The MSHR file is committed separately (`mshrs_.commit()`). The PulseReg auto-reset eliminates the need for a manual `set_next(LoadCommand{})` / `set_next(StoreCommand{})` re-clear: a commit cycle with no intervening `set_next_*_cmd` latches `T{}` into `current_` automatically. The COMBINATIONAL same-tick `Wire`s (`stalled_`, `stall_reason_`, `fill_installed_set_`, `next_cmd_ready_`) carry no pipeline state and are not flipped here; `fill_installed_set_.reset()` is additionally called here to bound its lifetime to one tick. See inventory rows 9, 10 in `resources/timing_discipline.md`.
 - **Same-line MSHR merging**: Each `MSHREntry` carries `next_in_chain` and `is_secondary`. On a miss, the cache scans MSHRs for a same-line entry; if found, the new MSHR is linked as a secondary and does not submit an external read. A primary fill installs the line, sets the tag's `pinned` bit when a chain follows, and subsequent cycles drain the chain head one per cycle via `drain_secondary_chain_head()` (loads extract into the owning warp's gather buffer; stores push to the write buffer). The pin clears when the last secondary retires. Pin conflicts (different-tag miss into a pinned set) stall with `LINE_PINNED`.
 - **`is_idle()`**: True only when there are no live MSHRs, no queued write-through entries, no pending fill, no in-flight command (checks `load_cmd_.current().valid` AND `load_cmd_.next().valid` — the staged-slot intra-class self-read catches a cmd submitted by coalescing this cycle but not yet committed), and `outstanding_writes_total_.current() == 0` (a write that left the write buffer but is not yet acked keeps the cache non-idle).
-- **Snapshot helpers**: `next_stalled()` and `next_stall_reason()` are COMBINATIONAL same-tick reads (`Wire<bool>` / `Wire<CacheStallReason>`; accessors are one-line forwarders to `wire_.value()`) — coalescing observes mid-tick after `cache.evaluate()` has run as a same-cycle backpressure handshake. `current_pending_fill()`, `current_last_miss_event()`, `current_last_fill_event()`, `current_last_drain_event()`, `current_last_pin_stall_event()` are REGISTERED reads of each Reg's `current()` slot (post-commit). `active_mshr_count()`, `write_buffer_size()` (delegates to `write_buffer_.current_size()`), `mshrs()` read internal helper state.
+- **Snapshot helpers**: `next_stalled()` and `next_stall_reason()` are COMBINATIONAL same-tick reads (`Wire<bool>` / `Wire<CacheStallReason>`; accessors are one-line forwarders to `wire_.value()`) **retained for trace classification only** — they are *not* the coalescing handshake. Coalescing's same-cycle admission read is `next_cmd_ready()` (see the `evaluate()` entry above and the note in `timing_model.cpp`); `next_cmd_stall_reason()` is the sibling same-tick stall-classification Wire the trace path reads alongside `next_stall_reason()`. `current_pending_fill()`, `current_last_miss_event()`, `current_last_fill_event()`, `current_last_drain_event()`, `current_last_pin_stall_event()` are REGISTERED reads of each Reg's `current()` slot (post-commit). `active_mshr_count()`, `active_mshr_warps()`, `write_buffer_size()` (delegates to `write_buffer_.current_size()`), `mshrs()`, `pinned_line_count()`, `secondary_mshr_count()` read internal helper state.
 - **Indexing**: `set = (addr / line_size) % num_sets`, `tag = addr / line_size / num_sets`.
 
 ### `include/gpu_sim/timing/load_gather_buffer.h` -- `src/timing/load_gather_buffer.cpp`
@@ -748,7 +748,7 @@ FixedLatencyMemory's evaluate-time drain) are byte-identical: one
   by `dram_clock_mhz / fpga_clock_mhz` ticks per fabric `evaluate()`,
   handling non-integer clock ratios without long-run drift.
 - **Bounded request FIFO with reserved regions** (`dramsim3_request_fifo_depth`): logically split into a `num_mshrs * chunks_per_line` read region and a `write_buffer_depth * chunks_per_line` write region. `submit_read` returns false on two failure modes: (a) the entire FIFO is full (architecturally impossible — at most `num_mshrs` reads can be in flight, and the read region holds exactly that many); (b) a per-MSHR slot collision when the cache reuses an MSHR id while one is in flight. It throws `std::out_of_range` if `mshr_id >= num_mshrs`. `submit_write` returns `false` once the write region is full; `next_request_stall()` exposes the same condition as a COMBINATIONAL backward stall, and `L1Cache::drain_write_buffer` reads it before staging a write via `set_next_write_request`. `assert`s at both push sites convert any FIFO-depth violation into an immediate failure.
-- **Two bounded completion queues**: read fills land on `responses_` (capacity `read_response_queue_capacity_ = num_mshrs`), populated by `on_read_complete`; write acks land on the separate `write_acks_` deque (capacity `write_ack_queue_capacity_ = max_outstanding_writes + chunks_per_line`), populated by the synthetic write-ack release in `evaluate()`. Each push site asserts against its bound. The `worst-case cache traffic` Catch2 case in `test_dramsim3_memory.cpp` drives peak production and verifies both bounds hold (snapshots via `max_observed_response_queue()` / `max_observed_write_ack_queue()`).
+- **Two bounded completion queues**: read fills land on the TimingModel-owned `mem_responses_` RegFifo (capacity `read_response_queue_capacity_ = num_mshrs`), populated by `on_read_complete`; write acks land on the separate `mem_write_acks_` RegFifo (capacity `write_ack_queue_capacity_ = max_outstanding_writes + chunks_per_line`), populated by the synthetic write-ack release in `evaluate_dram()`. Each push site asserts against its bound. The `worst-case cache traffic` Catch2 case in `test_dramsim3_memory.cpp` drives peak production and verifies both bounds hold (snapshots via `max_observed_response_queue()` / `max_observed_write_ack_queue()`).
 - **Synthetic write acks**: write chunks are still issued to DRAMSim3 (bank/bus contention), but DRAMSim3's write callback is a no-op — it fires at submit+1 (a posted write, not durability), is address-only, and folds same-line writes. `submit_write` instead stages one `PendingWriteAck{line_addr, release_dram_tick}` per call onto the `RegFifo<PendingWriteAck> pending_write_acks_`; `evaluate_dram` promotes entries whose `release_dram_tick` has elapsed into `mem_write_acks_`. Exactly one ack per `submit_write` — 1:1 with the cache's outstanding-write counter, no same-line folding. The release latency is `SimConfig::dramsim3_write_commit_latency_tck` DRAM cycles (default 30). `pending_write_acks_` is sorted by release tick, so `evaluate_dram` front-drains it (peek `current()[pops_staged()]`, `stage_pop` per release).
 - **Per-request latency tracking**: each `ReadAssembly` records its `submit_cycle` (sampled from a fabric-clock counter incremented in `evaluate()`); on the final chunk callback, the (`fabric_cycle_ - submit_cycle`) delta is accumulated into `Stats::external_read_latency_total` / `external_read_latency_count`. The averaged value is used to calibrate the `FixedLatencyMemory` default against representative DDR3 behavior.
 - **Chunked transfers**: `submit_read(line_addr, mshr_id)` allocates the
@@ -756,10 +756,11 @@ FixedLatencyMemory's evaluate-time drain) are byte-identical: one
   `dramsim3_bytes_per_burst`. The read callback decrements the slot's
   `chunks_remaining`; when it reaches zero, a single `MemoryResponse` for
   the full line is queued.
-- **Write reassembly**: writes are tracked by line address. Multiple
-  in-flight `submit_write` calls to the same line share one slot and emit
-  one combined response, matching the cache's current semantics (write
-  responses are discarded by `L1Cache`).
+- **No write reassembly**: there is no per-line write coalescing. Each
+  `submit_write` produces exactly one synthetic write ack (see *Synthetic
+  write acks* above) — 1:1 with the cache's outstanding-write counter, with
+  no same-line folding. Write acks are address-only; `L1Cache` consumes them
+  to decrement its outstanding-write / line-pin counters, not as data.
 - **`evaluate_fabric()`**: drains `current_*_request_` PulseReg
   slots into `submit_*`. `submit_read` / `submit_write` stage
   `chunks_per_line` chunk pushes onto the TimingModel-owned
@@ -781,8 +782,10 @@ FixedLatencyMemory's evaluate-time drain) are byte-identical: one
   `dramsim3::MemorySystem`. The cross-stage RegFifos are owned by
   `TimingModel` (or by the test fixture for unit tests) and reset
   there.
-- **`is_idle()`**: true only when both FIFOs are empty and no read or
-  write assembly slot is active.
+- **`is_idle()`**: true only when the request/completion FIFOs and
+  `pending_write_acks_` are empty and no read-assembly slot is active. (There
+  is no write-assembly slot — writes are tracked via `pending_write_acks_`,
+  not a `ReadAssembly`-style structure.)
 - Snapshot helpers: `in_flight_count()`, `response_count()`,
   `request_fifo_size()`, `chunks_per_line()`, `dram_ticks()`,
   `max_observed_response_queue()`, `read_response_queue_capacity()`,

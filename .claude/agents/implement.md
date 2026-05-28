@@ -1,4 +1,6 @@
 ---
+name: implement
+description: Implements architectural changes to the GPU simulator — writes C++ code and updates the architectural spec. Does not write tests or run benchmarks.
 model: opus
 ---
 

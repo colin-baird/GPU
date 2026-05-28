@@ -1,4 +1,6 @@
 ---
+name: doc-auditor
+description: Audits one documentation artifact (or one section of one) against the current code and reports severity-tagged misalignments. Read-only — returns findings as its final message and writes nothing. Dispatched by the doc-alignment-audit skill.
 model: opus
 ---
 

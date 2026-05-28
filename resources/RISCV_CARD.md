@@ -111,6 +111,7 @@
 |-------------|--------------------|-----|-----------|--------|-------|--------------------------------|
 | `ecall`     | Environment Call   | I   | 1110011   | 0x0    | 0x0   | Transfer control to OS         |
 | `ebreak`    | Environment Break  | I   | 1110011   | 0x0    | 0x1   | Transfer control to debugger   |
+| `fence`     | Fence (MISC-MEM)   | I   | 0001111   | 0x0    | —     | Memory ordering; decoded and executed as a NOP in this design |
 
 ---
 
@@ -119,9 +120,9 @@
 | Instruction | Name             | Fmt | Opcode    | funct3 | funct7 | Description                   |
 |-------------|------------------|-----|-----------|--------|--------|-------------------------------|
 | `mul`       | MUL              | R   | 0110011   | 0x0    | 0x01   | rd = (rs1 * rs2)[31:0]       |
-| `mulh`      | MUL High         | R   | 0110011   | 0x1    | 0x01   | rd = (rs1 * rs2)[63:32]      |
-| `mulhsu`    | MUL High (S)(U)  | R   | 0110011   | 0x2    | 0x01   | rd = (rs1 * rs2)[63:32]      |
-| `mulhu`     | MUL High (U)     | R   | 0110011   | 0x3    | 0x01   | rd = (rs1 * rs2)[63:32]      |
+| `mulh`      | MUL High         | R   | 0110011   | 0x1    | 0x01   | rd = (signed rs1 × signed rs2)[63:32]   |
+| `mulhsu`    | MUL High (S)(U)  | R   | 0110011   | 0x2    | 0x01   | rd = (signed rs1 × unsigned rs2)[63:32] |
+| `mulhu`     | MUL High (U)     | R   | 0110011   | 0x3    | 0x01   | rd = (unsigned rs1 × unsigned rs2)[63:32] |
 | `div`       | DIV              | R   | 0110011   | 0x4    | 0x01   | rd = rs1 / rs2               |
 | `divu`      | DIV (U)          | R   | 0110011   | 0x5    | 0x01   | rd = rs1 / rs2 (unsigned)    |
 | `rem`       | Remainder        | R   | 0110011   | 0x6    | 0x01   | rd = rs1 % rs2               |

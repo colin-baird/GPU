@@ -1,4 +1,6 @@
 ---
+name: test-author
+description: Writes targeted Catch2 tests adversarially against the spec for new or changed functionality. Does not modify implementation code.
 model: opus
 ---
 

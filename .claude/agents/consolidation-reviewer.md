@@ -1,4 +1,6 @@
 ---
+name: consolidation-reviewer
+description: Reviews recent diffs over a git range and reports code-hygiene findings — duplication, dead code, and accumulated cruft. Read-only — reports findings and modifies nothing. Used before final commits in the multi-agent and refactor workflows.
 model: sonnet
 ---
 

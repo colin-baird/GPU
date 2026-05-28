@@ -1,4 +1,6 @@
 ---
+name: validate
+description: Builds the project, runs the regression suite, and runs benchmarks and A/B comparisons. Reports structured results. Does not modify code.
 model: haiku
 ---
 

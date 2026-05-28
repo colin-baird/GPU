@@ -35,7 +35,7 @@ The trailing underscore on class members distinguishes private state from local 
 class Scoreboard {
 public:
     void reset() {
-        std::memset(current_, 0, sizeof(current_));
+        reset_all();
     }
 };
 
@@ -147,9 +147,16 @@ Closing braces get `// namespace gpu_sim` comments.
 ```cpp
 class WarpScheduler : public PipelineStage, public RegisteredStage {
 public:
-    // Constructor
-    WarpScheduler(uint32_t num_warps, WarpState* warps, Scoreboard& scoreboard,
-                  FunctionalModel& func_model, Stats& stats);
+    // Constructor — mandatory dependencies are passed here (T& / T*).
+    WarpScheduler(uint32_t num_warps, WarpState* warps,
+                  FunctionalModel& func_model, Stats& stats,
+                  uint32_t multiply_pipeline_stages = kMulPipelineStages);
+
+    // Post-construction wiring for dependencies that form a construction
+    // cycle with this stage. These are back-pointers, so they are `T*` with a
+    // `nullptr` default (§ Field-access shape) and may be null in unit tests.
+    void set_dependencies(Scoreboard* scoreboard,
+                          BranchShadowTracker* branch_tracker, LdStUnit* ldst);
 
     // Public interface (grouped by purpose)
     void seed_next() override;
@@ -168,11 +175,15 @@ private:
     bool is_scoreboard_clear(WarpId warp, const DecodedInstruction& d) const;
 
     // Dependencies (config / back-pointers) first
-    uint32_t num_warps_;           // config
-    WarpState* warps_;             // config (back-pointer)
-    Scoreboard& scoreboard_;       // config (back-pointer)
-    FunctionalModel& func_model_;  // config (back-pointer)
-    Stats& stats_;                 // config (back-pointer)
+    uint32_t num_warps_;                 // config
+    WarpState* warps_;                   // config (back-pointer)
+    FunctionalModel& func_model_;        // config (back-pointer)
+    Stats& stats_;                       // config (back-pointer)
+    uint32_t multiply_pipeline_stages_;  // config
+
+    // Wired post-construction by set_dependencies() — `T*` with a nullptr
+    // default, may be null in tests (§ Field-access shape).
+    Scoreboard* scoreboard_ = nullptr;   // back-pointer
 
     // State primitives — every state-holding member is exactly one of
     // Reg<T> (clock-edge register), RegFifo<T> (commit-disciplined FIFO),
@@ -666,7 +677,7 @@ TEST_CASE("Scoreboard: r0 never pending", "[scoreboard]") {
     sb.commit();
 
     // Assert
-    REQUIRE_FALSE(sb.is_pending(0, 0));
+    REQUIRE_FALSE(sb.current_pending(0, 0));
 }
 ```
 

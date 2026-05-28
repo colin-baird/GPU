@@ -5,7 +5,7 @@ namespace gpu_sim {
 
 void OperandCollector::accept(const IssueOutput& issue) {
     // Writes only into next_* slots. The scheduler's pre-evaluate
-    // current_busy() check (which reads current_busy_) gates calling
+    // current_busy() check (which reads the committed busy_ slot) gates calling
     // accept() so we never overwrite an in-flight instruction.
     busy_.set_next(true);
     instr_.set_next(issue);

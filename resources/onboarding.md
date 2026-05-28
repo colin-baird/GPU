@@ -8,7 +8,7 @@ This guide is for a new human contributor to the FPGA GPU Accelerator project. R
 
 A from-scratch GPU simulator and architectural design targeting FPGA synthesis. The goal is a single **streaming multiprocessor (SM)** — similar in concept to an NVIDIA SM — that executes SIMT workloads using the **RISC-V RV32IM ISA** plus two custom instructions, ultimately running quantized LLM inference (INT8 weights × INT8 activations).
 
-There is no RTL (Verilog) yet. The current deliverable is a **cycle-accurate C++ performance simulator** that models the full pipeline: Fetch → Decode → Issue → Operand Collect → Dispatch → Execute → Writeback.
+There is no RTL (Verilog) yet. The current deliverable is a **cycle-accurate C++ performance simulator** that models the full pipeline: Fetch → Decode → Issue → Operand Collect → Execute → Writeback. (Dispatch is a "pull model" with no dedicated stage — see *How the Simulator Is Structured* below.)
 
 ---
 
@@ -21,11 +21,11 @@ Each **warp** is 32 threads that execute the same instruction in lockstep. The S
 The ISA is vanilla **RV32IM** (integer + multiply/divide) plus:
 
 - **`VDOT8 rd, rs1, rs2`** — packed INT8 dot-product accumulate; four signed INT8×INT8 products summed into `rd`. Shares the multiply pipeline.
-- **`TLOOKUP rd, rs1, imm12`** — reads a preloaded lookup table BRAM for fast nonlinear approximation (softmax, GELU, etc.). Has its own execution unit. Warp latency is 64 cycles (2 cycles/lane × 32 lanes, serialized).
+- **`TLOOKUP rd, rs1, imm12`** — reads a preloaded lookup table BRAM for fast nonlinear approximation (softmax, GELU, etc.). Has its own execution unit. Warp latency is 17 cycles (pipelined dual-port BRAM: 2 lanes/cycle, ceil(32/2) + 1 drain).
 
 ### Register File
 
-Each of the 32 threads in a warp has its own copy of the 32 RISC-V registers. Register `r0` is always zero. Kernel arguments arrive in `r1`–`r4` at startup.
+Each of the 32 threads in a warp has its own copy of the 32 RISC-V registers. Register `r0` is always zero. Kernel arguments arrive in `r1`–`r6` at startup.
 
 ---
 
@@ -51,14 +51,23 @@ tests/                     Workload benchmarks and ISA compliance
   riscv-isa/                 Official RISC-V ISA compliance test flow
   matmul/ gemv/ softmax_row/ fused_linear_activation/
   embedding_gather/ layernorm_lite/
+  synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
+
+tools/                     Developer tooling (Python)
+  bench_compare.py           A/B benchmark comparison and history tracking
+  lint_timing_naming.py      Cross-stage accessor-naming lint (CTest: timing_naming_lint)
+  render_signal_diagram.py   Architecture-poster renderer (DOT/Mermaid/draw.io/SVG/PNG)
+  diagram_extract_ast.py     libclang signal-flow extractor (default --source=ast)
 
 resources/                 All design and simulator documentation
   gpu_architectural_spec.md   THE source of truth for all architecture decisions
   perf_sim_arch.md            Every simulator file documented (start here for the codebase map)
+  trace_and_perf_counters.md  Trace generation + Stats performance-counter reference
   cpp_coding_standard.md      Naming, formatting, ownership conventions
   timing_discipline.md        Cross-stage signaling discipline for timing-model stages
-  riscv_card.md               RISC-V ISA reference card
+  refactor_workflow.md        Phased checklist for behavior-preserving refactors
+  RISCV_CARD.md               RISC-V ISA reference card
 ```
 
 ---
@@ -125,7 +134,7 @@ cmake --build build -j8
 
 Outputs:
 - `build/runner/gpu_sim` — the simulator executable
-- `build/sim/test_*` — unit test binaries
+- `build/sim/tests/test_*` — unit test binaries
 
 ---
 
@@ -156,7 +165,7 @@ Outputs:
 
 For the complete reference on trace generation (track layout, event schema, Perfetto workflow) and the full `Stats` performance-counter catalog, see [`/resources/trace_and_perf_counters.md`](trace_and_perf_counters.md).
 
-Kernel arguments are passed as `--arg0=N` through `--arg3=N` and arrive in registers `r1`–`r4`.
+Kernel arguments are passed as `--arg0=N` through `--arg5=N` and arrive in registers `r1`–`r6`.
 
 ---
 
@@ -244,6 +253,6 @@ When you add a new source file to the simulator, also add a description entry to
 | How is the memory system designed? | `resources/gpu_architectural_spec.md` §5 |
 | What are the C++ conventions? | `resources/cpp_coding_standard.md` |
 | How are cross-stage signals classified? | `resources/timing_discipline.md` |
-| What is RISC-V RV32IM? | `resources/riscv_card.md` |
+| What is RISC-V RV32IM? | `resources/RISCV_CARD.md` |
 | What changes lack test coverage? | `UNTESTED.md` |
 | What is the change workflow? | `AGENTS.md` |

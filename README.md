@@ -44,6 +44,7 @@ tests/                      Benchmarks and ISA test flows
   softmax_row/                Softmax-row benchmark
   embedding_gather/           Embedding gather benchmark
   layernorm_lite/             Lightweight layernorm benchmark
+  synthetic/                  Targeted spec-edge kernels
 
 resources/                  Design and simulator documentation
 ```
@@ -78,7 +79,7 @@ cmake --build build -j8
 This produces:
 
 - `build/runner/gpu_sim` for program execution
-- `build/sim/test_*` for simulator unit tests
+- `build/sim/tests/test_*` for simulator unit tests
 - `build/tests/.../*_bench` for workload benchmarks when a RISC-V cross-compiler is available
 
 ## Running Programs
@@ -194,7 +195,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--trace` / `--trace-text`
 - `--trace-file=<path>`
 - `--json`
-- `--arg0=<N>` through `--arg3=<N>`
+- `--arg0=<N>` through `--arg5=<N>`
 - `--start-pc=<N>`
 - `--memory-backend=<fixed|dramsim3>` (default `fixed` for the runner; benchmarks default to `dramsim3`)
 - `--dramsim3-config-path=<file.ini>` (required when `--memory-backend=dramsim3`)
@@ -207,7 +208,7 @@ Structured trace output written via `--trace-file` is suitable for Chrome trace 
 - [Performance simulator file reference](resources/perf_sim_arch.md)
 - [Trace generation and performance counters](resources/trace_and_perf_counters.md)
 - [C++ coding standard](resources/cpp_coding_standard.md)
-- [RISC-V ISA reference card](resources/riscv_card.md)
+- [RISC-V ISA reference card](resources/RISCV_CARD.md)
 - [Untested changes log](UNTESTED.md)
 - [Project workflow instructions](AGENTS.md)
 

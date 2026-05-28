@@ -20,7 +20,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 ## Key References
 
 - **Architectural specification:** [/resources/gpu_architectural_spec.md](/resources/gpu_architectural_spec.md) — the fully specified architectural spec covering ISA, pipeline, memory system, host interface, register file, scoreboard, and all design decisions.
-- **RISC-V ISA reference:** [/resources/riscv_card.md](/resources/riscv_card.md) — reference card for the RISC-V instruction set. The base ISA for this project is RV32IM (integer base + multiply/divide extension).
+- **RISC-V ISA reference:** [/resources/RISCV_CARD.md](/resources/RISCV_CARD.md) — reference card for the RISC-V instruction set. The base ISA for this project is RV32IM (integer base + multiply/divide extension).
 - **Performance Sim Documentation:** [/resources/perf_sim_arch.md](/resources/perf_sim_arch.md) — a single reference sheet covering every file in the simulator
 - **Trace & Performance Counters:** [/resources/trace_and_perf_counters.md](/resources/trace_and_perf_counters.md) — operator-facing reference for `--trace`, `--trace-file`, the Chrome/Perfetto track layout and event schema, and the `Stats` counter catalog
 - **C++ Coding Standard:** [/resources/cpp_coding_standard.md](/resources/cpp_coding_standard.md) — naming, formatting, ownership, error handling, and structural conventions for all C++ code
@@ -33,7 +33,9 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 
 ```
 /sim/                          # Performance simulator library (C++17)
-  src/                           # Functional model, timing model, decoder, etc.
+  src/                           # Decoder, stats, config, ELF loader
+    functional/                  # Functional model (ISA execution, ALU, memory)
+    timing/                      # Timing model (pipeline stages, execution units)
   include/gpu_sim/               # Public headers
   tests/                         # Catch2 unit tests
   configs/dram/                  # External-DRAM .ini files for the DRAMSim3 backend
@@ -46,17 +48,27 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   test_signal_diagram.py         # CTest-registered snapshot test for the AST signal-flow extractor
 /tools/                        # Developer tooling
   bench_compare.py               # A/B benchmark comparison and history tracking
+  lint_timing_naming.py          # Cross-stage accessor-naming lint (CTest: timing_naming_lint)
+  pipeline_order.py              # Canonical module/pipeline ordering shared by lint and renderer
   render_signal_diagram.py       # Architecture poster renderer: emits DOT/Mermaid/draw.io/SVG/PNG
   diagram_types.py               # Module/Edge dataclasses shared by extractors and renderer
   diagram_extract_ast.py         # libclang-driven extractor (the default `--source=ast`)
   diagram_extract_md.py          # Markdown-driven extractor (cross-check via `--source=markdown`)
+  matmul_shape_sweep.py          # Matmul shape-sweep benchmark helper
+  roofline_matmul.py             # Roofline plot generator for the matmul benchmark
   requirements.txt               # Python deps for the AST extractor/lint (libclang>=18)
 /resources/
   gpu_architectural_spec.md      # Full architectural spec (the source of truth)
-  riscv_card.md                  # RISC-V ISA reference card
+  RISCV_CARD.md                  # RISC-V ISA reference card
   perf_sim_arch.md               # Documentation for the simulator and runner
   trace_and_perf_counters.md     # Trace generation and performance-counter reference
   cpp_coding_standard.md         # C++ style and conventions for the simulator
+  timing_discipline.md           # Cross-stage signaling discipline for the timing model
+  onboarding.md                  # New-contributor onboarding guide
+  refactor_workflow.md           # Phased checklist for behavior-preserving refactors
+  perfetto_trace_queries.sql     # Saved Perfetto SQL queries for structured traces
+/project-plans/                # Phase/refactor plan docs (written by the refactor workflow)
+/spreadsheet/                  # GPU.xlsx design spreadsheet
 ```
 
 Build from the project root: `cmake -B build && cmake --build build -j8`
