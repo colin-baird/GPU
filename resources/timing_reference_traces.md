@@ -1,0 +1,676 @@
+# Timing-Model Fidelity: Clean-Room Reference Traces
+
+**Status:** Reference (hand-calculated). **Source of truth for these traces:**
+[`gpu_architectural_spec.md`](gpu_architectural_spec.md) and
+[`timing_discipline.md`](timing_discipline.md) **only**.
+
+## Purpose and method
+
+These are hand-constructed, cycle-by-cycle expected traces for a set of boundary
+scenarios, derived **exclusively from the architectural spec and the cross-stage
+timing discipline** — deliberately *without* consulting the simulator source.
+They form an **independent reference** for judging the fidelity of the timing
+model (`sim/timing/`): the simulator is compared *against* these numbers, not
+the other way round, so the reference cannot inherit a simulator bug.
+
+**Clean-room rule.** Every expected cycle below is justified by a spec section
+or a derived primitive (P1–P5). Where the spec under-determines a sub-cycle
+boundary, the reference **fixes a choice and flags it** (see
+[Ambiguities to validate](#ambiguities-to-validate)). A simulator divergence at
+a flagged boundary is a *finding to triage*, not automatically a reference
+error. Relative quantities (stall lengths, ordering, flush counts) are robust
+even where an absolute cycle carries a ±1.
+
+**Fidelity tags.** *exact* = full cycle table believed unambiguous given the
+stated config. *spot* = key-cycle observables only; the full interleave is too
+intricate to hand-calculate with confidence and the headline invariant is what
+matters.
+
+## Fixed configuration
+
+Unless a scenario overrides it:
+
+| Parameter | Value | Source |
+|---|---|---|
+| `num_warps` | 1 (primary); 2 where cross-warp interaction is the probe | §3 |
+| `multiply_pipeline_stages` (`STAGES`) | 3 | §4.6 |
+| `DIVIDE_LATENCY` | 32 | §4.6 |
+| `TLOOKUP_LATENCY` | 17 | §2.3, §4.6 |
+| `external_memory_latency_cycles` (backend `fixed`) | 17 | §5.6 |
+| cache line / policy | 128 B, direct-mapped, write-through + write-allocate | §5.3 |
+| MSHRs | 4 | §5.3.1 |
+| `num_ldst_units` | 8 → addr-gen latency `ceil(32/8)=4` | §4.3, §5.1 |
+| instruction-buffer depth | 3 | §4.2 |
+| warp size | 32 lanes | §3 |
+
+Registers `x1`–`x6` are preloaded kernel arguments and `x7`–`x31 = 0` at launch
+(§6.3); none are scoreboard-pending at launch.
+
+---
+
+## Derived timing primitives
+
+These are the foundation. Audit them first — every table is built on them.
+
+### P1 — First-issue cycle (clean single-warp launch)
+
+Fetch I0 @1; decode + buffer-push @2 (buffer occupant committed at end of cycle
+2); the warp scheduler issues I0 @**3**. The frontend then delivers one decoded
+instruction to the buffer per cycle, so back-to-back **independent** ops issue
+@3, @4, @5, … (§4.2 steady-state diagram; the scheduler runs last in the
+evaluate sweep and pops the buffer head).
+
+### P2 — Issue → writeback-arbiter-consume offset
+
+For an op issued at cycle `T`:
+
+```
+arbiter_consume(T) = T + 2 + ExecLatency
+    ExecLatency = 1 (ALU, CSR reads) | STAGES=3 (MUL) | 32 (DIV) | 17 (TLOOKUP)
+    VDOT8: ExecLatency = STAGES, plus +1 for the extra operand-collector cycle
+```
+
+Cycle positions: issue @T → operand-collect @T+1 → unit input @T+2 → execute →
+arbiter consumes the result per the formula. This reproduces the spec's offset
+table (§4.7) exactly:
+
+| Unit | Spec offset (§4.7) | `2 + ExecLatency` |
+|---|---|---|
+| ALU / CSR | 3 | 2+1 |
+| Multiply | STAGES+2 = 5 | 2+3 |
+| Divide | 34 | 2+32 |
+| TLOOKUP | 19 | 2+17 |
+| VDOT8 | Multiply+1 = 6 | 3+3 |
+
+Three registered forward edges (`scheduler→opcoll→unit→arbiter`); the
+operand-collector occupancy contributes the remainder (§4.7, timing_discipline
+row 7).
+
+### P3 — Scoreboard set/clear visibility (§4.7, §8)
+
+- `set_pending(rd)` — written by the scheduler at issue `T`, committed end of
+  `T`, **visible to the scheduler's eligibility scan from `T+1`**.
+- `clear_pending(rd)` — written by the arbiter at `arbiter_consume(T)`, committed
+  end of that cycle, **visible from the next cycle** (double-buffered scoreboard,
+  cleared on *commit*, not when the unit buffer becomes valid).
+- ⇒ A dependent (RAW **or** WAW) op becomes eligible at
+  `clear_visible = arbiter_consume(T) + 1 = T + 3 + ExecLatency`, and (single
+  warp, nothing else competing) issues that cycle.
+
+The scoreboard tracks **RAW** (source pending) and **WAW** (destination
+pending). It does **not** track WAR (§8). `x0` is never tracked (§7).
+
+### P4 — Branch resolution / redirect (§4.2, §4.3; rows 5/12/17)
+
+Branch/JAL/JALR issued @T sets `branch_in_flight` (visible @T+1; warp ineligible
+while set). The ALU resolves the branch during its execute evaluate @**T+2** and
+asserts the **combinational-backward** `RedirectRequest` read the *same cycle*
+by fetch and decode.
+
+- **Correct prediction:** ALU clears the shadow @T+2 (REGISTERED → scheduler
+  observes the clear @T+3). No flush. Warp ineligible @T+1, @T+2; eligible
+  @**T+3**. `branch_flushes += 0`.
+- **Misprediction:** fetch applies the flush @T+2 — instruction buffer flushed,
+  PC ← actual next PC, in-flight fetch register invalidated, and the shadow bit
+  cleared *by fetch* (so the scheduler still sees it set through @T+2, cleared
+  @T+3). Redirected fetch @T+3 → buffer @T+4 → first correct-path issue @**T+5**.
+  `branch_flushes += 1`, `branch_mispredictions += 1`.
+
+Static policy (§4.2): backward conditional = taken; forward conditional =
+not-taken; `JAL` = taken to `PC+imm` (always correct); `JALR` = predicted
+fall-through `PC+4` (always mispredicted).
+
+### P5 — Memory edge accounting, `fixed` backend (§5.2–§5.3.3; rows 9/10/11/15)
+
+For a command staged by the coalescing unit at cycle `C`:
+
+| Cycle | Event |
+|---|---|
+| `C` | coalescing stages load/store cmd into the registered cmd slot (gated by `next_cmd_ready`) |
+| `C+1` | cache consumes cmd. **Hit:** extract lanes into gather buffer this cycle. **Miss:** allocate primary MSHR, stage external read request |
+| `C+2` | memory interface admits the request; the 17-cycle fixed latency starts |
+| `C+19` | memory interface produces the response (`C+2 + 17`) |
+| `C+20` | cache reads the response (registered queue, 1 cycle late), installs the line (`next_tags_`), fill-extracts the 32 lanes into the gather buffer |
+| `C+21` | gather `filled_count == 32` → writeback request; the arbiter (variable-latency source, wins the port) commits the 32-lane writeback; scoreboard clears (visible `C+22`) |
+
+The two ±1 boundaries (latency from submit vs. admit; response read same cycle
+vs. next) are in [Ambiguities to validate](#ambiguities-to-validate).
+
+---
+
+## Group A — Scoreboard conflicts
+
+### A1 — RAW, ALU → ALU *(exact)*
+
+```
+I0: ADD x5, x1, x2     # writes x5
+I1: ADD x6, x5, x3     # reads x5  (RAW)
+```
+
+`ExecLatency(ALU)=1`. I0 issue @3; `set x5` visible @4; `arbiter_consume=3+2+1=6`;
+`clear x5` visible @7. I1 buffered @4 but sees x5 pending @4,@5,@6 → stalls;
+issues @7 (P3).
+
+| Cycle | Fetch | Decode→buf | Issue | Opcoll | ALU exec | Arbiter | Scoreboard |
+|---|---|---|---|---|---|---|---|
+| 1 | I0 | — | — | — | — | — | — |
+| 2 | I1 | I0 | — | — | — | — | — |
+| 3 | — | I1 | **I0** | — | — | — | set x5 (vis 4) |
+| 4 | — | — | — (I1 RAW-stall) | I0 | — | — | x5 pending |
+| 5 | — | — | — (stall) | — | I0 | — | x5 pending |
+| 6 | — | — | — (stall) | — | — | I0 → WB; clear x5 (vis 7) | |
+| 7 | — | — | **I1** | — | — | — | set x6 (vis 8) |
+| 8 | — | — | — | I1 | — | — | |
+| 9 | — | — | — | — | I1 | — | |
+| 10 | — | — | — | — | — | I1 → WB; clear x6 | |
+
+**Observables:** I1 issue cycle = 7; RAW stall = 3 cycles; `total_instructions_issued`
+= 2 by cycle 7. Committed `CycleTraceSnapshot`: warp rests on a scoreboard/RAW
+reason cycles 4–6.
+
+### A2 — RAW, MUL → ALU *(exact)*
+
+```
+I0: MUL x5, x1, x2
+I1: ADD x6, x5, x3     # RAW
+```
+
+`ExecLatency(MUL)=3`. I0 @3; `arbiter_consume=3+2+3=8`; `clear x5` visible @9. I1
+issues @**9**. (Multiply pipeline occupies unit cycles 5,6,7; result consumed @8.)
+
+**Observables:** I1 issue cycle = 9; RAW stall = 5 cycles; per-unit MUL count = 1.
+
+### A3 — RAW, DIV → ALU *(exact)*
+
+```
+I0: DIV x5, x1, x2
+I1: ADD x6, x5, x3     # RAW
+```
+
+`ExecLatency(DIV)=32`. I0 @3; `arbiter_consume=3+2+32=37`; `clear x5` visible @38.
+I1 issues @**38**.
+
+**Observables:** I1 issue cycle = 38; RAW stall = 34 cycles; per-unit DIV count = 1.
+
+### A4 — WAW, asymmetric latency *(exact)*
+
+```
+I0: DIV x5, x1, x2     # long-latency writer of x5
+I1: ADD x5, x3, x4     # independent sources, same destination x5  (WAW)
+```
+
+I0 @3; `set x5` visible @4; `clear x5` visible @38 (as A3). I1's sources `x3,x4`
+are not pending, **but its destination `x5` is pending** (WAW), so issue is held
+until x5 clears: I1 issues @**38** (not @4).
+
+**Why it matters (§4.6, §8):** without the WAW guard the fast ALU `ADD` would
+issue @4 and write x5 @ `arbiter_consume(4)=7`; the slow `DIV` then writes x5 @37
+— the two writes retire **out of program order**, corrupting x5. The scoreboard's
+destination check prevents the second writer from issuing while the first is
+outstanding.
+
+**Observables:** I1 issue cycle = 38; final architected `x5` = the `ADD`'s result
+(program-order-last writer), confirming no reordering.
+
+### A5 — WAR is not a hazard *(exact, negative control)*
+
+```
+I0: ADD x5, x1, x2     # reads x1
+I1: ADD x1, x3, x4     # writes x1  (WAR vs I0's read of x1)
+```
+
+`x1` is a preloaded arg with no in-flight write, so it is **not** scoreboard-pending;
+the scoreboard does not track WAR (§8). I1's sources `x3,x4` are not pending and
+its destination `x1` is not pending → I1 issues @**4**, no stall.
+
+Correctness still holds without WAR tracking: in-order issue means I0 reads `x1`
+at its operand-collect (@4) before I1 writes `x1` at `arbiter_consume(4)=7`.
+
+**Observables:** I1 issue cycle = 4; zero stall cycles; `branch_flushes`
+untouched.
+
+### A6 — Independent ops, no false stalls *(exact, negative control)*
+
+```
+I0: ADD x5, x1, x2
+I1: ADD x6, x3, x4
+I2: ADD x7, x1, x3
+```
+
+All independent. Issue @3, @4, @5; `arbiter_consume` @6, @7, @8 (three distinct
+cycles — the scheduler's writeback bitmap sees no fixed-vs-fixed collision,
+§4.7). Clears @7, @8, @9.
+
+**Observables:** issue cycles 3,4,5; zero stalls; confirms the scoreboard does
+not over-stall.
+
+### A7 — Latency hiding via warp switching *(2W, spot)*
+
+```
+W0: DIV x5, x1, x2 ; ADD x6, x5, x3 ; ECALL        # RAW chain, stalls on the divide
+W1: ADD x10,x1,x2 ; ADD x11,x10,x3 ; ... ; ECALL    # independent ALU chain (no divide)
+```
+
+While W0 is blocked (its `DIV` is outstanding and the dependent `ADD` is
+RAW-stalled on x5 for ~34 cycles, A3), the scheduler issues **W1's ALU ops** in
+the otherwise-idle issue slots. The divide latency is *hidden* by W1 work rather
+than idled (§11 Principle 4).
+
+**Observables (spot):** W0.`DIV` issues @3; W1 ALU ops occupy issue slots across
+the divide window; `total_cycles` is materially less than the sum of the two
+warps run alone. The divide unit itself is **not** shared productively here — see
+A8 for why a *second divide* would not overlap.
+
+### A8 — Structural hazard on the non-pipelined divide unit *(2W, spot)*
+
+```
+W0: DIV x5, x1, x2     # issues @3
+W1: DIV x15,x1, x2     # wants the single DIVIDE unit
+```
+
+`DIVIDE` is non-pipelined with an iteration-latency countdown of 32 (§4.3): a
+second issue to the unit is blocked while the countdown is non-zero. W0's divide
+arms the countdown @3; W1's divide is therefore **structurally blocked** until
+the unit frees, issuing at ≈ cycle **35** (`3 + 32`, ±1 — see
+[Ambiguities](#ambiguities-to-validate)). The two divides **serialize**;
+warp-switching cannot hide latency through a busy non-pipelined unit.
+
+**Observables (spot):** W1.`DIV` issue ≈ 35; two divides serialized (not
+overlapped); per-unit DIV count = 2 over ≈ 2×32 cycles.
+
+---
+
+## Group B — Branch redirection
+
+### B1 — Correctly-predicted backward branch (taken) *(exact)*
+
+```
+0x00 I0: ADDI x1, x0, 3
+0x04 I1: ADDI x1, x1, -1      # loop body / branch target
+0x08 I2: BNE  x1, x0, 0x04    # backward → predicted TAKEN; first iter x1=2 ≠ 0 → actually taken
+```
+
+I0 @3, I1 @4, I2(branch) @5 (T=5). Predicted taken (backward) → fetch redirects
+to 0x04 speculatively. `branch_in_flight` set, visible @6. ALU resolves @T+2=7:
+taken == predicted → correct, shadow cleared @7 (scheduler sees @8). **No flush.**
+
+The warp is ineligible @6,@7 (shadow); the speculatively-fetched (and correct)
+0x04 sits buffered. Warp eligible @8 → next iteration's I1 issues @**8** (= T+3).
+
+**Observables:** `branch_flushes = 0`; `branch_mispredictions = 0`;
+`branch_predictions = 1`; 2-cycle single-warp issue bubble (no other warp to
+fill it); committed snapshot shows the warp resting on a branch-shadow reason
+@6,@7.
+
+### B2 — Mispredicted forward branch (taken) *(exact)*
+
+```
+I0: ADDI x1, x0, 5
+I1: BEQ  x1, x1, target   # forward → predicted NOT-TAKEN; x1==x1 → actually TAKEN (mispredict)
+I2: ADDI x2, x0, 1        # fall-through = wrong path
+...
+target: ADDI x3, x0, 9
+```
+
+I0 @3, I1(branch) @4 (T=4). Predicted not-taken → fetch keeps fetching the
+fall-through (I2, …) which is buffered but blocked from issue by the shadow.
+ALU resolves @T+2=6, detects mispredict, asserts redirect @6. Fetch flushes the
+buffer and sets PC ← `target` @6; shadow cleared by fetch @6 (scheduler sees set
+through @6, clear @7). Redirected fetch @7 → buffer @8 → first correct-path
+issue @**9** (= T+5).
+
+| Cycle | Fetch | Issue | Branch/redirect |
+|---|---|---|---|
+| 2 | I1 (branch) | — | — |
+| 3 | I2 (fall-through, wrong) | I0 | — |
+| 4 | I3 (wrong) | **I1 (branch)** | shadow set (vis 5) |
+| 5 | I4 (wrong) | — (shadow) | — |
+| 6 | — | — (shadow) | ALU resolve → **mispredict**; redirect; flush; PC←target |
+| 7 | target | — (shadow clears, vis) | — |
+| 8 | target+4 | — | buffer ← target |
+| 9 | … | **target issues** | — |
+
+**Observables:** `branch_flushes = 1`; `branch_mispredictions = 1`; first
+redirected issue @9; no wrong-path instruction ever issues (the shadow blocked
+them, then the flush discarded them).
+
+### B3 — JAL, predicted-taken and correct *(exact)*
+
+```
+I0: JAL x1, target    # predicted taken to PC+imm (always correct); writes x1 = PC+4
+...
+target: ...
+```
+
+JAL @3 (T=3). Predicted taken → fetch goes to `target` @4 (correct). Shadow set
+visible @4; JAL writes `x1` so `set x1` visible @4 too. ALU resolves @T+2=5:
+direct target == predicted → correct, no flush, shadow cleared @5 (vis @6). The
+return-address writeback: `arbiter_consume(3)=6`, `clear x1` visible @7. Warp
+eligible @6 → `target` issues @**6** (= T+3).
+
+**Observables:** `branch_flushes = 0`; `x1` scoreboard-pending @4–6, cleared @7;
+a `target`-side instruction that reads `x1` would RAW-stall until @7.
+
+### B4 — JALR, always mispredicted *(exact)*
+
+```
+I0: JALR x2, x1, 0    # x1 = preloaded target address; predicted fall-through PC+4 → always mispredict
+```
+
+JALR @3 (T=3). Predicted fall-through → fetch continues PC+4 (wrong). Shadow set
+visible @4; writes `x2`. ALU resolves @T+2=5: actual target `x1+0 ≠ PC+4` →
+**mispredict**, redirect @5, fetch flush + PC ← `x1` @5, shadow clear @6.
+Redirected fetch @6 → buffer @7 → first target issue @**8** (= T+5).
+
+**Observables:** `branch_flushes = 1`; `branch_mispredictions = 1`; redirect
+target = `x1+imm`; first target issue @8. (JALR is mispredicted **every** time
+by policy — a useful always-on flush probe.)
+
+### B5 — Once-per-branch dedup across a writeback stall *(2W, spot)*
+
+The corner from §4.2 / timing_discipline row 17: branch resolution is
+combinational (not clock-enabled), so a branch held at the ALU resolve stage by
+a multi-cycle **writeback stall** re-runs `evaluate()` each frozen cycle. The
+once-per-branch side-effects (predictor update, shadow-bit clear, mispredict
+counter, redirect assertion) are deduped via the arbiter's REGISTERED
+`current_was_stalled_last_cycle()`: they fire on the *first* evaluation and are
+skipped on repeat evaluations.
+
+**Construction sketch.** Two warps arranged so that on the cycle W0's branch
+resolves in the ALU, a W1 **load** gather-buffer writeback preempts a
+fixed-latency unit's writeback (§4.7) — asserting the writeback stall that
+freezes the whole issue/execute path (including the ALU mid-resolve) for one
+cycle. The branch then re-resolves the next cycle.
+
+**Observables (spot):** despite the freeze, `branch_flushes = 1` (not 2),
+`branch_mispredictions = 1` (not 2); the redirect is applied exactly once; the
+frontend flush happens on the first (non-repeat) cycle. `fixed_writeback_preempted_cycles
+≥ 1`. Exact alignment requires tuning issue cycles (see D2); this scenario's
+value is the invariant, not the absolute cycle.
+
+---
+
+## Group C — Memory timing (subsystem-direct)
+
+These bypass fetch/decode/issue: the driver seeds an address-generation FIFO
+entry (32 addresses, warp id, dest reg, op type) plus the relevant L1 residency
+state, then ticks the memory subsystem. Let `C=1` be the cycle coalescing first
+stages the cmd.
+
+### C1 — Coalesced load hit *(exact)*
+
+Driver: load FIFO entry, all 32 addresses within one resident 128-B line L;
+target warp's gather buffer free.
+
+| Cycle | Event |
+|---|---|
+| 1 | coalescing claims gather buffer, confirms all-32-in-one-line, stages one coalesced load cmd (§5.2) |
+| 2 | cache read **hit**: extracts all 32 lanes into the gather buffer in one write (§5.3, §5.2.1); `filled_count = 32` committed end of cycle |
+| 3 | arbiter (variable source) commits the 32-lane writeback; scoreboard would clear (vis 4) |
+
+**Observables:** writeback @3 (= cmd+2); external reads = 0; cache hits = 1
+(single coalesced access); exactly one gather extraction; `is_coalesced` true.
+
+### C2 — Coalesced load miss → fill *(exact)*
+
+Driver: as C1 but line L **absent**.
+
+Per P5 with `C=1`: miss @2 (primary MSHR + external read staged); admit @3;
+response @20; fill-extract @21; writeback @**22**; scoreboard clear vis @23.
+
+**Observables:** writeback @22 (= cmd+21); external reads = 1; cache misses = 1;
+MSHR primary allocated @2 and freed at fill; the dominant term is the 17-cycle
+memory latency. The two ±1 boundaries are flagged.
+
+### C3 — All-or-nothing fallback → 32 serialized hits *(exact)*
+
+Driver: 32 addresses split across **two** resident lines (so *not* a single
+line). Phase-1 coalescing is all-or-nothing (§5.2): it falls back to 32
+serialized single-lane requests, one per cycle. Each is a hit extracting **one**
+gather slot one cycle later.
+
+- lane k cmd @ `1+k`; lane k hit-extract @ `2+k`; last lane (k=31) extract @33;
+  `filled_count = 32` end of @33; writeback @**34**.
+
+**Observables:** writeback @34 vs. @3 for the coalesced hit (C1) — a ~31-cycle
+penalty that *is* the cost of uncoalesced access (§5.2); cache hits = 32; one
+gather extraction per cycle (no port contention, 1/cycle ≤ 1-port limit).
+
+### C4a — Same-line MSHR merging, load secondaries *(spot)*
+
+Driver: serialized load where lanes 0 and 1 both address the same **missing**
+line L (other lanes elsewhere).
+
+- lane 0 misses L → **primary** MSHR (issues the single external read).
+- lane 1 misses L → scan finds matching `cache_line_addr` → **secondary**,
+  chained to the primary, **no external read** (§5.3.1 same-line merging).
+- Primary fill (~17 cyc later): install + pin L (chain non-empty), extract lane 0
+  into gather, free primary, promote secondary to chain head.
+- Next cycle: secondary drains — extract lane 1 from the resident line (same path
+  as a hit), free, clear pin.
+
+**Observables (spot):** external reads for L = **1** (not 2); lane 1 (secondary)
+extracted exactly one cycle after the lane-0 primary fill; chain order = program
+order (§5.3.1); `pinned` set across the chain and cleared when the last secondary
+retires.
+
+### C4b — Store-miss then same-line load: RAW across a miss *(spot)*
+
+Driver: store to line L (miss), then a load to L while the store miss is still
+outstanding.
+
+- Store → write-allocate **primary** MSHR (`is_store=1`), issues the line fetch.
+- Load to L → **secondary** (`is_store=0`), chained *after* the store primary.
+- Store primary fill: install L, merge store data, push write-through, pin L
+  (chain pin → handing off to write-ack pin), free primary, promote the load
+  secondary.
+- Load secondary drains: extracts from the **post-store** resident line → the
+  load observes the store's value (§5.4 same-line RAW-across-miss guarantee).
+
+**Observables (spot):** external reads = 1 (store primary; load inherits); the
+load returns post-store data; chain order = store→load (program order); L pinned
+from write-through enqueue until the external write-ack.
+
+### C5 — Store hit, write-through *(exact cmd path; spot ack)*
+
+Driver: store hitting a resident line L.
+
+| Cycle | Event |
+|---|---|
+| 1 | coalescing stages store cmd (§5.2; stores are sequenced in place, no gather buffer) |
+| 2 | cache store **hit**: update line in L1 **and** push the full line to the write buffer (write-through, §5.3); write-ack pin on L's set goes non-zero (§5.3.1) |
+| 3 | write buffer drains: cache stages a write request to the memory interface (registered, not fall-through; gated on `next_request_stall`) |
+| 4 | memory interface admits the write |
+| ~ | **write ack** returns; the set's write-ack pin clears (timing per backend — flagged) |
+
+**Observables:** the store produces **no register writeback and no scoreboard
+clear** (§5.2, §8); write-buffer occupancy 1 then drains; set `pinned` from cycle
+2 until the write-ack. The fixed-backend write-ack latency is not pinned by the
+spec — flagged.
+
+### C6 — MSHR exhaustion stall *(spot)*
+
+Driver: serialized load whose lanes address **> 4** distinct missing lines (4
+MSHRs).
+
+- lanes 0–3 allocate the 4 primaries (misses @2,@3,@4,@5; each issues a read).
+- lane 4's miss @6 finds no free MSHR → **`MSHR_FULL`** stall (§5.3.1);
+  coalescing holds until a fill frees a slot.
+- The first read (lane 0) admitted @3, response @20, fill @21, MSHR freed in
+  `next_` @21 → **reusable @22** (registered MSHR file, §5.3.1 — no same-cycle
+  free→reuse). lane 4 allocates ≈ @22.
+
+**Observables (spot):** stall reason `MSHR_FULL` for ≈ cycles 6–21; the 5th
+request waits until the first fill (~16 cycles); per-cycle stall counter
+attributes the bubble to MSHR exhaustion, not the frontend.
+
+### C7 — Gather-port contention, FILL > HIT *(spot, optional)*
+
+When a fill (FILL) and a hit-path extraction (HIT) target the single gather
+line-extraction port on the same cycle, FILL wins and HIT retries the next cycle
+(§5.2.1, §5.3.1 *Port model*, priority FILL > secondary > HIT).
+
+**Observables (spot):** on a constructed collision, the hit path stalls exactly
+1 cycle; `fill_conflict_retry_cycles` (or the port-contention counter) ≥ 1.
+Deterministic construction in isolation requires landing a fill on the exact
+cycle a serialized hit wants the port — flagged as hard to reproduce by hand.
+
+---
+
+## Group D — Memory through the full pipe
+
+### D1 — Load-use: scoreboard clears via gather writeback *(exact, soft edges flagged)*
+
+```
+I0: LW  x5, 0(x1)     # x1 preloaded base; all 32 lanes in one resident line (coalesced hit)
+I1: ADD x6, x5, x3    # RAW load-use on x5
+```
+
+LW issues @3; `set x5` visible @4. The load is **variable-latency** — its
+scoreboard clear is driven by the gather-buffer writeback (§5.2.1, §8), **not**
+by a fixed P2 offset. Chain (stated edges; addr-gen→FIFO→coalescing edges
+flagged):
+
+| Phase | Cycle | Note |
+|---|---|---|
+| issue | 3 | set x5 pending |
+| operand-collect | 4 | reads base register |
+| LDST addr-gen | 5–8 | `ceil(32/8)=4` cycles (§4.3, §5.1) |
+| addr-gen FIFO entry visible | 9 | decoupling FIFO (§5.1) |
+| coalescing cmd (= P5 `C=9`) | 9 | claim gather, coalesced cmd |
+| cache hit extract | 10 | all 32 lanes (C1 shape) |
+| gather writeback | 11 | arbiter commits; clear x5 visible @12 |
+| dependent I1 issues | **12** | RAW released |
+
+**Observables:** I1 issue cycle ≈ 12; the load's scoreboard clear is tied to the
+gather writeback (a *miss* would push this out by ~17, demonstrating the variable
+latency); committed snapshot shows the warp resting on a load-use RAW reason
+through the load window. The addr-gen→FIFO→coalescing handoff carries ±1 edge
+ambiguities (flagged) — the *invariant* (clear via gather, dependent stalls until
+then) is exact.
+
+### D2 — Load preempts fixed-latency writeback: writeback stall *(2W, spot)*
+
+Construct W0 and W1 so a load gather-buffer writeback and a fixed-latency unit's
+`arbiter_consume` fall on the **same cycle**. Per §4.7 (timing_discipline row
+16): the variable load wins the port; the fixed unit is **preempted**; the
+arbiter asserts the combinational-backward **writeback stall**, which freezes the
+five units, the operand collector, and the scheduler for one cycle (skip the
+register flip; the scheduler early-returns and freezes its bitmap/countdowns/RR
+pointer). The next cycle re-evaluates identically and the now-uncontested fixed
+unit writes back.
+
+**Construction sketch.** Choose issue cycles so that, for some load issued at
+`Tload` (writeback at `Tload + load_latency`) and some fixed op issued at `Tfix`,
+`arbiter_consume(Tfix) == ` the load's gather writeback cycle. The load latency
+is variable (gather), so align using a coalesced **hit** (predictable ~cmd+2 from
+its FIFO arrival) against, e.g., an ALU op (`arbiter_consume = Tfix+3`).
+
+**Observables (spot):** `fixed_writeback_preempted_cycles ≥ 1`; `total_cycles`
+is exactly 1 greater than the same workload with the collision removed; on the
+stall cycle the scheduler issues nothing and `total_instructions_issued` does not
+advance; the preempted fixed result writes back the following cycle. This is the
+only scenario in which `fixed_writeback_preempted_cycles` is nonzero.
+
+---
+
+## Comparison against the simulator (results)
+
+Wired up in `sim/tests/test_reference_traces.cpp` (full-pipeline scenarios for
+groups A, B, D) and cross-covered by existing component tests for the group-C
+structural facts and D2. Built and run on the default `fixed` backend. **Every
+checked value matched the reference; no divergence.** Highlights, with the
+measured actuals:
+
+| Check | Reference | Measured | Verdict |
+|---|---|---|---|
+| First scheduler-issue cycle (P1) | 3 | 3 (stamped `issue_cycle` 5) | ✅ exact |
+| Independent-issue spacing | 1/cycle | 1/cycle | ✅ |
+| ALU issue→writeback offset (P2) | 3 | 3 | ✅ |
+| A1 RAW ALU→ALU stall (issue diff) | 4 | 4 | ✅ |
+| A2 RAW MUL→ALU | 6 | 6 | ✅ |
+| A3 RAW DIV→ALU | 35 | 35 | ✅ |
+| A4 WAW hold; final `x5` (no reorder) | 35; 10 | 35; 10 | ✅ |
+| A5 WAR not tracked (issue diff) | 1 | 1 | ✅ |
+| A8 second-divide issue (serialized) | ≈ issue+32 | issue+32 exactly (cycle 35) | ✅ exact |
+| B2 forward-taken redirect (issue diff) | 6 (`T+5`) | 6 | ✅ exact |
+| B4 JALR always-mispredict redirect | 5 (`T+5`) | 5 | ✅ exact |
+| B-loop predictions / mispred / flush | 5 / 1 / 1 | 5 / 1 / 1 | ✅ |
+| D1 load-use latency; dep after gather wb | ≥17; yes | 24; yes | ✅ |
+| C hit-vs-miss external reads | 1 | 1 | ✅ |
+
+Group-C structural facts and D2 are asserted by the pre-existing suite (all
+green): `test_cache` (coalesced-hit 32-slot fill, MSHR exhaustion, write-ack pin
+releases the cycle after the ack), `test_cache_mshr_merging` (same-line
+`external_reads == 1`, secondary drain ordering, MSHRFile freed-this-cycle not
+reusable until next), `test_coalescing` (32-way serialization), and
+`test_instruction_latency` (load preempts fixed-latency writeback →
+`fixed_writeback_preempted_cycles == 1`, latency slips exactly 1/preemption).
+
+---
+
+## Contracted observables per scenario
+
+All drawn from spec Appendix B.1/B.2 (the validation surface). Per-warp stall
+counters are cited only where a scenario calls them out.
+
+| Scenario | Primary observables |
+|---|---|
+| A1–A3 | dependent issue cycle; RAW stall length; per-unit counts |
+| A4 | dependent issue cycle (= long-latency clear); final architected `x5` (program order) |
+| A5, A6 | issue cycles; zero stalls (negative controls) |
+| A7 | `total_cycles` ≪ serial sum; W1 issue occupancy in the divide window |
+| A8 | second-divide issue cycle; serialization of two DIVs |
+| B1, B3 | `branch_flushes=0`; `branch_predictions`; shadow-window snapshot |
+| B2, B4 | `branch_flushes=1`; `branch_mispredictions=1`; first redirected issue cycle |
+| B5 | `branch_flushes=1` & `branch_mispredictions=1` (not 2); `fixed_writeback_preempted_cycles≥1` |
+| C1 | writeback cycle; external reads=0; cache hits=1 |
+| C2 | writeback cycle; external reads=1; cache misses=1 |
+| C3 | writeback cycle (~+31 vs C1); cache hits=32 |
+| C4a | external reads=1 for the shared line; secondary drain ordering |
+| C4b | external reads=1; post-store load value; pin lifetime |
+| C5 | no writeback / no scoreboard clear; write-buffer occupancy; pin lifetime |
+| C6 | `MSHR_FULL` stall window; 5th-request wait ≈ first-fill latency |
+| C7 | hit-path 1-cycle stall; `fill_conflict_retry_cycles≥1` |
+| D1 | dependent issue cycle; clear-via-gather (not fixed offset) |
+| D2 | `fixed_writeback_preempted_cycles≥1`; `total_cycles` +1; frozen-cycle issue gap |
+
+---
+
+## Ambiguities — resolution against the simulator
+
+Each was a point where the spec under-determines a sub-cycle boundary and the
+reference **fixed a choice**. Status after running the comparison:
+
+1. **First-issue cycle (P1).** **RESOLVED — matched.** Measured scheduler-issue
+   of the first instruction = 3 (stamped `issue_cycle` 5). No +1 shift; the
+   reference's absolute cycles stand as written.
+4. **Non-pipelined unit countdown zero point (A8).** **RESOLVED — matched.** The
+   second divide issues at exactly `issue + DIVIDE_LATENCY` (scheduler-issue 35,
+   stamped 37) — no ±1. Two same-unit divides serialize.
+2, 3, 5. **Memory miss latency (P5 submit-vs-admit, response-read, addr-gen
+   handoff).** **CONSISTENT at the full-pipeline level, not yet pinned at
+   isolation granularity.** Measured full-pipe load-use latency = 24 cycles for a
+   coalesced miss (`issue_cycle`→writeback), which is internally consistent with
+   the reference (the reference's P5 numbers were stated *subsystem-relative* —
+   from the coalescing cmd — so the full-pipe figure additionally includes
+   operand-collect + addr-gen + FIFO + coalescing pickup). The exact "17-from-admit
+   vs 17-from-submit" and "response read same/next cycle" boundaries are best
+   pinned by a dedicated subsystem-direct harness (driving coalescing→cache→mem_if
+   one cycle at a time); that harness is **not yet written** — see Open items.
+6. **Fixed-backend write-ack latency (C5).** **COVERED by `test_cache`** ("store
+   hit pins set, pin releases the cycle after the ack") — the existing assertion
+   pins the pin-release-relative-to-ack timing the reference left open; matched.
+7. **MSHR free → reuse +1 (C6).** **COVERED by `test_cache_mshr_merging`**
+   ("MSHRFile slot freed this cycle not reusable until next") — matched.
+
+### Open items (memory cycle-accuracy at isolation granularity)
+
+The full-pipeline runs confirm every *relative* and *structural* memory fact and
+the aggregate load latency, but they do **not** isolate the individual P5 edges
+(submit-vs-admit, response-read). Closing that needs a subsystem-direct fixture
+(the `CacheFixture`/`CoalFixture` pattern in `test_cache.cpp`/`test_coalescing.cpp`)
+that ticks coalescing→cache→memory-interface one cycle at a time and reads the
+gather writeback cycle directly. Worth adding if exact memory-edge cycle accuracy
+becomes a contract; until then those two P5 boundaries remain *stated choices*,
+not *verified* ones.

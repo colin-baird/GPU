@@ -24,6 +24,7 @@ add_gpu_test(test_instruction_latency test_instruction_latency.cpp)
 add_gpu_test(test_load_gather_buffer test_load_gather_buffer.cpp)
 add_gpu_test(test_cache_mshr_merging test_cache_mshr_merging.cpp)
 add_gpu_test(test_config test_config.cpp)
+add_gpu_test(test_reference_traces test_reference_traces.cpp)
 
 if(GPU_SIM_USE_DRAMSIM3)
     add_gpu_test(test_dramsim3_memory test_dramsim3_memory.cpp)
