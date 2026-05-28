@@ -91,12 +91,16 @@ RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_CODE_VERSION}
 # that dispatches to a platform-native binary, but the launcher carries a
 # `#!/usr/bin/env node` shebang and this image has no Node runtime. Install bun
 # (a single static binary, matching the curl-install pattern above) as the JS
-# runtime, install ccusage globally with it, then drop a wrapper on PATH that
-# runs the launcher through bun instead of node.
+# runtime and install ccusage globally with it. bun's installer prepends
+# ~/.bun/bin to PATH, so its `ccusage` symlink (-> dist/cli.js, node shebang)
+# would shadow any wrapper placed elsewhere. Replace that symlink in place with
+# a wrapper that runs cli.js through bun instead of node (pointing at cli.js,
+# not the symlink, so it can't recurse into itself).
 ENV BUN_INSTALL=/home/$USERNAME/.bun
 ENV PATH=$PATH:/home/$USERNAME/.bun/bin
 RUN curl -fsSL https://bun.sh/install | bash && \
   bun install -g ccusage && \
-  printf '#!/usr/bin/env bash\nexec bun run "$HOME/.bun/bin/ccusage" "$@"\n' \
-    > /home/$USERNAME/.local/bin/ccusage && \
-  chmod +x /home/$USERNAME/.local/bin/ccusage
+  rm -f /home/$USERNAME/.bun/bin/ccusage && \
+  printf '#!/usr/bin/env bash\nexec bun run "$HOME/.bun/install/global/node_modules/ccusage/dist/cli.js" "$@"\n' \
+    > /home/$USERNAME/.bun/bin/ccusage && \
+  chmod +x /home/$USERNAME/.bun/bin/ccusage
