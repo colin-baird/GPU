@@ -7,8 +7,46 @@ CoalescingUnit::CoalescingUnit(LdStUnit& ldst, L1Cache& cache,
                                uint32_t line_size, Stats& stats)
     : ldst_(ldst), cache_(cache), gather_file_(gather_file),
       line_size_(line_size), stats_(stats) {
-    register_state(&processing_, &current_entry_, &is_coalesced_,
-                   &serial_index_, &cmd_in_flight_);
+    register_state(&processing_, &current_entry_, &residual_mask_,
+                   &cmd_in_flight_);
+}
+
+namespace {
+
+// Match mask for leader-election coalescing: of the lanes still set in
+// `residual`, the subset whose 128-byte line tag equals the leader's. The
+// leader is the lowest set bit in `residual`. This is a 1-to-N broadcast
+// equality compare (the leader's tag against every residual lane's tag),
+// not associative/CAM matching.
+uint32_t leader_match_mask(const std::array<uint32_t, WARP_SIZE>& addresses,
+                           uint32_t residual, uint32_t line_size,
+                           uint32_t& leader_out) {
+    uint32_t leader = static_cast<uint32_t>(__builtin_ctz(residual));
+    leader_out = leader;
+    uint32_t leader_tag = addresses[leader] / line_size;
+    uint32_t match = 0;
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        if (!(residual & (1u << i))) continue;
+        if (addresses[i] / line_size == leader_tag) {
+            match |= (1u << i);
+        }
+    }
+    return match;
+}
+
+} // namespace
+
+uint32_t unique_line_count(const std::array<uint32_t, WARP_SIZE>& addresses,
+                           uint32_t line_size) {
+    uint32_t remaining = 0xFFFFFFFFu;
+    uint32_t lines = 0;
+    while (remaining != 0) {
+        uint32_t leader;
+        uint32_t match = leader_match_mask(addresses, remaining, line_size, leader);
+        remaining &= ~match;
+        ++lines;
+    }
+    return lines;
 }
 
 void CoalescingUnit::evaluate() {
@@ -26,23 +64,25 @@ void CoalescingUnit::evaluate() {
     //
     // Cache is memoryless: it clears current_*_cmd_ every evaluate
     // regardless of success. Producer-side retry lives entirely in
-    // (current_entry_, serial_index_, processing_) — on !ready we leave
+    // (current_entry_, residual_mask_, processing_) — on !ready we leave
     // those untouched and re-stage the same cmd at the bottom.
 
     // Step 1: read this cycle's ack from cache. Only meaningful if we
     // staged a cmd last cycle (cmd_in_flight_); otherwise the ready signal
     // reflects an unrelated or stale cycle and must not advance us. All
     // reads .next() (the seeded staged value, equal to current_ at the top
-    // of the tick); mutations via set_next / next_mut.
+    // of the tick); mutations via set_next / next_mut. On accept we clear
+    // the leader's matched lanes from the residual mask; an empty residual
+    // means the warp is fully serviced.
     if (cmd_in_flight_.next()) {
         if (cache_.next_cmd_ready()) {
-            if (is_coalesced_.next()) {
+            uint32_t leader;
+            uint32_t match = leader_match_mask(
+                current_entry_.next().trace.mem_addresses,
+                residual_mask_.next(), line_size_, leader);
+            residual_mask_.next_mut() &= ~match;
+            if (residual_mask_.next() == 0) {
                 processing_.set_next(false);
-            } else {
-                serial_index_.next_mut()++;
-                if (serial_index_.next() >= WARP_SIZE) {
-                    processing_.set_next(false);
-                }
             }
         }
         cmd_in_flight_.set_next(false);
@@ -71,25 +111,18 @@ void CoalescingUnit::evaluate() {
         }
         processing_.set_next(true);
 
-        // All-or-nothing coalescing check.
+        // Leader-election coalescing: initialize the residual lane mask to
+        // all 32 lanes. The per-cycle drain (Steps 1 and 3) issues one line
+        // request per unique line, clearing matched lanes on cache accept.
         const auto& entry = current_entry_.next();
-        uint32_t first_line = entry.trace.mem_addresses[0] / line_size_;
-        bool coalesced = true;
-        for (uint32_t i = 1; i < WARP_SIZE; ++i) {
-            if (entry.trace.mem_addresses[i] / line_size_ != first_line) {
-                coalesced = false;
-                break;
-            }
-        }
-        is_coalesced_.set_next(coalesced);
+        residual_mask_.set_next(0xFFFFFFFFu);
 
-        if (coalesced) {
-            stats_.coalesced_requests++;
-        } else {
-            stats_.serialized_requests++;
-        }
-
-        serial_index_.set_next(0);
+        // Record the unique-lines-per-access histogram. The number of unique
+        // 128-byte lines determines how many cycles this warp will occupy the
+        // coalescer (1 fully coalesced .. 32 fully scattered).
+        uint32_t unique_lines = unique_line_count(entry.trace.mem_addresses, line_size_);
+        stats_.unique_lines_histogram[unique_lines - 1]++;
+        stats_.total_line_requests += unique_lines;
 
         if (entry.is_load) {
             gather_file_.claim(entry.warp_id, entry.dest_reg,
@@ -105,42 +138,27 @@ void CoalescingUnit::evaluate() {
     // and our prior commit, if any, has already been consumed.
     if (processing_.next()) {
         const auto& entry = current_entry_.next();
-        if (is_coalesced_.next()) {
-            uint32_t line_addr = entry.trace.mem_addresses[0] / line_size_;
-            if (entry.is_load) {
-                cache_.set_next_load_cmd(
-                    entry.trace.mem_addresses[0],
-                    entry.warp_id,
-                    0xFFFFFFFFu,
-                    entry.trace.results,
-                    entry.issue_cycle,
-                    entry.trace.pc,
-                    entry.trace.decoded.raw);
-            } else {
-                cache_.set_next_store_cmd(line_addr, entry.warp_id,
-                                          entry.issue_cycle,
-                                          entry.trace.pc,
-                                          entry.trace.decoded.raw);
-            }
-        } else {
-            // Serialized: one lane per cycle. serial_index_ advances only
-            // when cache asserted ready (Step 1).
-            uint32_t idx = serial_index_.next();
-            uint32_t addr = entry.trace.mem_addresses[idx];
-            uint32_t line_addr = addr / line_size_;
+        // Leader-election: the leader is the lowest residual lane; the match
+        // mask is every residual lane aliasing the leader's line. Issue one
+        // line request for that line. residual_mask_ advances only when the
+        // cache asserted ready (Step 1), so a held cmd re-stages identically.
+        uint32_t leader;
+        uint32_t match = leader_match_mask(entry.trace.mem_addresses,
+                                           residual_mask_.next(),
+                                           line_size_, leader);
+        uint32_t leader_addr = entry.trace.mem_addresses[leader];
 
-            if (entry.is_load) {
-                uint32_t lane_mask = 1u << idx;
-                cache_.set_next_load_cmd(
-                    addr, entry.warp_id, lane_mask,
-                    entry.trace.results, entry.issue_cycle,
-                    entry.trace.pc, entry.trace.decoded.raw);
-            } else {
-                cache_.set_next_store_cmd(line_addr, entry.warp_id,
-                                          entry.issue_cycle,
-                                          entry.trace.pc,
-                                          entry.trace.decoded.raw);
-            }
+        if (entry.is_load) {
+            cache_.set_next_load_cmd(
+                leader_addr, entry.warp_id, match,
+                entry.trace.results, entry.issue_cycle,
+                entry.trace.pc, entry.trace.decoded.raw);
+        } else {
+            uint32_t line_addr = leader_addr / line_size_;
+            cache_.set_next_store_cmd(line_addr, entry.warp_id,
+                                      entry.issue_cycle,
+                                      entry.trace.pc,
+                                      entry.trace.decoded.raw);
         }
         cmd_in_flight_.set_next(true);
     }

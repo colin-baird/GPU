@@ -554,7 +554,7 @@ bool TimingModel::tick() {
         warp.seed_next();
     }
     // CoalescingUnit's durable fields (processing_, current_entry_,
-    // is_coalesced_, serial_index_, cmd_in_flight_) are Reg<T>;
+    // residual_mask_, cmd_in_flight_) are Reg<T>;
     // seed_next() copies current_ -> next_ for evaluate()'s in-place
     // mutation. WritebackArbiter::entry_ is also Reg<T> but evaluate()
     // unconditionally writes next_ (set_next(nullopt) at the top), so the
@@ -677,7 +677,7 @@ bool TimingModel::tick() {
     // any FILL into the gather buffer (FILL has port priority); HIT
     // writes staged here stall one cycle if FILL won the port this
     // cycle. Producer-side retry on !next_cmd_ready lives entirely in
-    // coalescing's own (current_entry_, serial_index_, processing_,
+    // coalescing's own (current_entry_, residual_mask_, processing_,
     // cmd_in_flight_) state.
     coalescing_->evaluate();
 
@@ -1013,10 +1013,18 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
             state = WarpTraceState::AT_REST;
             reason = WarpRestReason::WAIT_L1_WRITE_BUFFER;
         }
+        // coalesced_memory trace arg: true iff all 32 lanes alias the same
+        // 128-byte line (fully coalesced). Under leader-election the warp may
+        // touch several lines; this flag reports the fully-coalesced case for
+        // continuity with the prior schema. Shares unique_line_count() with
+        // the coalescer's histogram accounting so the two cannot drift.
+        bool fully_coalesced =
+            unique_line_count(entry->trace.mem_addresses,
+                              config_.cache_line_size_bytes) == 1;
         set_warp(entry->warp_id, state, reason, entry->trace.pc, entry->trace.decoded.raw,
                  ExecUnit::LDST, entry->dest_reg, entry->is_load || entry->is_store,
                  entry->is_load || entry->is_store ? entry->trace.mem_addresses[0] : 0,
-                 coalescing_->is_coalesced());
+                 fully_coalesced);
     }
 
     for (uint32_t i = 0; i < cache_->mshrs().num_entries(); ++i) {
@@ -1157,11 +1165,13 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                     ldst_->current_cycles_remaining());
 
     if (const auto* entry = coalescing_->current_entry()) {
+        uint32_t residual = coalescing_->residual_mask();
+        uint32_t lanes_remaining =
+            static_cast<uint32_t>(__builtin_popcount(residual));
         TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
                        {"warp", static_cast<uint64_t>(entry->warp_id)},
-                       {"mode", std::string(coalescing_->is_coalesced()
-                                                ? "coalesced" : "serialized")},
-                       {"serial_index", static_cast<uint64_t>(coalescing_->serial_index())}};
+                       {"residual_mask", static_cast<uint64_t>(residual)},
+                       {"lanes_remaining", static_cast<uint64_t>(lanes_remaining)}};
         // Combine in-evaluate and cmd-stall reasons (see comment in
         // build_cycle_snapshot).
         CacheStallReason stall_r = cache_->next_stall_reason();
@@ -1175,9 +1185,9 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
         }
         update_track_slice(hardware_trace_slices_[6], kHardwarePid, kCoalescerTid,
                            "coalescer:" + std::to_string(entry->warp_id) + ":" +
-                               std::to_string(coalescing_->serial_index()) + ":" +
+                               std::to_string(lanes_remaining) + ":" +
                                std::to_string(static_cast<int>(stall_r)),
-                           coalescing_->is_coalesced() ? "coalesced" : "serialized",
+                           "lanes_remaining=" + std::to_string(lanes_remaining),
                            args, snapshot.cycle);
     } else {
         update_track_slice(hardware_trace_slices_[6], kHardwarePid, kCoalescerTid, "", "", {},

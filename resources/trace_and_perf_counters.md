@@ -85,7 +85,7 @@ Field semantics:
 | `wb=Wz:xR` / `wb=--` | If the writeback arbiter committed a result this cycle, the producing warp id and destination register. `--` otherwise. |
 
 The text trace is deliberately minimal. Anything finer-grained (stall reasons,
-individual MSHR activity, coalesced vs. serialized memory, pipeline contents
+individual MSHR activity, leader-election lane drain, pipeline contents
 per stage) belongs in the structured trace.
 
 ---
@@ -141,7 +141,7 @@ internal identifiers; the names are what Perfetto displays.
 | Hardware Blocks (200) | 4 | Divide | Iterative divider activity slices. |
 | Hardware Blocks (200) | 5 | TLookup | TLOOKUP activity slices. |
 | Hardware Blocks (200) | 6 | LD/ST | Address-generation activity slices. |
-| Hardware Blocks (200) | 7 | Coalescer | Coalesced vs. serialized memory work. |
+| Hardware Blocks (200) | 7 | Coalescer | Leader-election lane drain; `lanes_remaining=<n>` slices. |
 | Hardware Blocks (200) | 8 | Cache | MSHR / write-buffer / pending-fill aggregate slice. |
 | Hardware Blocks (200) | 9 | Writeback | Writeback arbiter activity. |
 | Hardware Blocks (200) | 10 | Panic | Panic drain state. |
@@ -223,7 +223,7 @@ Slices on the hardware tracks describe per-block occupancy. Each has a track-spe
 | Divide | `busy` | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` |
 | TLookup | `busy` | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` |
 | LD/ST | `busy` when address-gen has a pending entry | `cycle`, `warp`, `cycles_remaining` |
-| Coalescer | `coalesced` or `serialized` based on mode | `cycle`, `warp`, `mode`, `serial_index`, `stall_reason` (optional: `mshr_full` or `write_buffer_full`) |
+| Coalescer | `lanes_remaining=<n>` — lanes of the active warp not yet serviced | `cycle`, `warp`, `residual_mask` (uint, bitmask of unserviced lanes), `lanes_remaining` (uint, popcount of the mask), `stall_reason` (optional: `mshr_full` or `write_buffer_full`) |
 | Cache | `active` whenever any MSHR or write-buffer entry exists or a fill is pending | `cycle`, `active_mshrs`, `secondary_mshrs`, `pinned_lines`, `write_buffer_depth`, `pending_fill_mshr` (optional) |
 | Writeback | `commit` if arbiter committed, `pending` if ≥1 source ready but not committed, empty otherwise | `cycle`, `warp`, `dest_reg` (on commit) or `cycle`, `ready_sources` (on pending) |
 | Panic | `panic_drain` while active | `cycle`, `panic_warp`, `step` |
@@ -414,8 +414,8 @@ Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`,
 | Hit rate (derived) | `100 × cache_hits / (cache_hits + cache_misses)`, emitted in the text report only. |
 | `mshr_stall_cycles` | Cycles the coalescer was unable to issue into a full MSHR file. |
 | `write_buffer_stall_cycles` | Cycles a store hit or store fill could not proceed because the write buffer was full. |
-| `coalesced_requests` | Memory requests where all 32 lanes fell in one cache line. |
-| `serialized_requests` | Memory requests that serialized into 32 per-lane accesses (totals per lane, not per warp). |
+| `unique_lines_histogram` | Per-access histogram of the number of unique 128-byte lines a memory access touched under leader-election coalescing. A `std::array<uint64_t, 32>` indexed by `unique-line-count - 1`: index 0 counts fully-coalesced accesses (1 line), index 31 counts fully-scattered accesses (32 lines). Incremented once per warp memory access when the coalescer pulls the batch. JSON emits this as a 32-element `unique_lines_histogram` array; the text report prints one line per non-empty bucket plus a total access count. |
+| `total_line_requests` | Sum of unique lines over all memory accesses — the total number of 128-byte cache line requests the coalescer issued. Equals `Σ (index+1) × unique_lines_histogram[index]`. |
 | `external_memory_reads` / `external_memory_writes` | Requests submitted to the external memory interface. |
 | `external_read_latency_total` / `external_read_latency_count` | Sum and count of submit→response cycles for completed external reads. Both backends populate these (FixedLatencyMemory adds `latency_` per completion; DRAMSim3Memory measures actual fabric-clock delta). The text report emits the derived average; used to calibrate the fixed-backend default against the DRAMSim3 backend. |
 | `total_load_latency` / `total_loads_completed` | Used to derive average load latency (`total_load_latency / total_loads_completed`), emitted in the text report. |

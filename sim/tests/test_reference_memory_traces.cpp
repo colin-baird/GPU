@@ -45,7 +45,7 @@
 //
 // J4. MILESTONE DETECTION. Each milestone is the FIRST tick on which the
 //     relevant COMMITTED signal is observed after the cycle's commit:
-//       t_cmd     coalesced_requests|serialized_requests first nonzero
+//       t_cmd     total_line_requests first nonzero (coalescer pulled batch)
 //       t_miss    load_misses|store_misses first nonzero (cache consumed cmd)
 //       t_extread external_memory_reads first nonzero
 //       t_fill    cache.current_last_fill_event().valid first true
@@ -192,7 +192,7 @@ Milestones drive_load(MemFix& f, uint32_t warp, int budget) {
     Milestones m;
     for (int i = 0; i < budget; ++i) {
         f.tick();
-        if (m.t_cmd < 0 && (f.stats.coalesced_requests + f.stats.serialized_requests) > 0)
+        if (m.t_cmd < 0 && f.stats.total_line_requests > 0)
             m.t_cmd = static_cast<int64_t>(f.cycle);
         if (m.t_miss < 0 && f.stats.load_misses > 0)
             m.t_miss = static_cast<int64_t>(f.cycle);
@@ -225,7 +225,8 @@ TEST_CASE("RefMem C2: coalesced miss milestone timing pins the cache<->memory ed
     REQUIRE(m.t_wb > 0);
     CAPTURE(m.t_cmd, m.t_miss, m.t_extread, m.t_fill, m.t_wb, MEM_LATENCY);
 
-    CHECK(f.stats.coalesced_requests == 1);
+    CHECK(f.stats.total_line_requests == 1);    // one unique line
+    CHECK(f.stats.unique_lines_histogram[0] == 1);
     CHECK(f.stats.load_misses == 1);
     CHECK(f.stats.external_memory_reads == 1);
 
@@ -261,14 +262,14 @@ TEST_CASE("RefMem C1: coalesced hit retires without an external read", "[reftrac
     for (int i = 0; i < 4; ++i) f.tick();  // let the gather buffer release
 
     const uint64_t reads_before = f.stats.external_memory_reads;
-    const uint64_t cmd_before = f.stats.coalesced_requests;
+    const uint64_t cmd_before = f.stats.total_line_requests;
 
     // Second load to the same line: HIT.
     f.inject_load(0, 7, one_line(256));
     int64_t t_cmd = -1, t_wb = -1;
     for (int i = 0; i < 60; ++i) {
         f.tick();
-        if (t_cmd < 0 && f.stats.coalesced_requests > cmd_before) t_cmd = static_cast<int64_t>(f.cycle);
+        if (t_cmd < 0 && f.stats.total_line_requests > cmd_before) t_cmd = static_cast<int64_t>(f.cycle);
         if (f.gather_file.current_has_result()) { t_wb = static_cast<int64_t>(f.cycle); break; }
     }
     REQUIRE(t_cmd > 0);
@@ -283,8 +284,9 @@ TEST_CASE("RefMem C1: coalesced hit retires without an external read", "[reftrac
 }
 
 // ============================================================================
-// C3 — uncoalesced load: all-or-nothing fallback to 32 serialized requests.
-// Confirms the one-cmd-per-cycle serialization cadence.
+// C3 — uncoalesced load: 32 distinct lines → 32 single-lane line requests
+// (leader election matches only each lane's own line). Confirms the
+// one-cmd-per-cycle cadence.
 // ============================================================================
 TEST_CASE("RefMem C3: scattered load serializes one cache cmd per cycle", "[reftrace][memory][C3]") {
     MemFix f(/*num_mshrs=*/32);
@@ -301,7 +303,8 @@ TEST_CASE("RefMem C3: scattered load serializes one cache cmd per cycle", "[reft
     REQUIRE(t_first_miss > 0);
     REQUIRE(t_all_miss > 0);
     CAPTURE(t_first_miss, t_all_miss);
-    CHECK(f.stats.serialized_requests == 1);   // one serialized batch
+    CHECK(f.stats.unique_lines_histogram[WARP_SIZE - 1] == 1);  // one 32-line access
+    CHECK(f.stats.total_line_requests == WARP_SIZE);            // 32 line requests
     CHECK(f.stats.load_misses == WARP_SIZE);    // 32 individual misses
     // 32 lanes each take one cycle to traverse coalescing->cache (registered),
     // so the 32 misses span ~31 cycles after the first. Reference: 1 cmd/cycle.
@@ -362,7 +365,9 @@ TEST_CASE("RefMem C6: a 5th distinct miss stalls MSHR_FULL until a fill frees a 
         if (f.gather_file.current_has_result()) break;
     }
     CAPTURE(f.stats.mshr_stall_cycles, f.stats.external_memory_reads);
-    CHECK(f.stats.serialized_requests == 1);
+    // 5 unique lines (multiple lanes alias each) → bucket[4] and 5 line requests.
+    CHECK(f.stats.unique_lines_histogram[4] == 1);
+    CHECK(f.stats.total_line_requests == 5);
     CHECK(saw_mshr_full);                       // the 5th line's miss blocked on MSHR_FULL
     CHECK(f.stats.mshr_stall_cycles > 0);
     CHECK(f.stats.external_memory_reads == 5);  // exactly the 5 unique lines

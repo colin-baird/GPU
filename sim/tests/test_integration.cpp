@@ -480,7 +480,9 @@ TEST_CASE("Integration: memory coalescing vs serialization cycle count", "[integ
         // Verify lane 0 loaded correct value
         REQUIRE(model.register_file().read(0, 0, 5) == 0);
         REQUIRE(model.register_file().read(0, 1, 5) == 100);
-        REQUIRE(stats.coalesced_requests >= 1);
+        // Coalesced load: all 32 lanes alias one 128-byte line → at least one
+        // access in the single-line histogram bucket.
+        REQUIRE(stats.unique_lines_histogram[0] >= 1);
     }
 }
 
@@ -544,8 +546,9 @@ TEST_CASE("Integration: serialized load blocks dependent issue until all lanes c
     REQUIRE(model_scattered.register_file().read(0, 31, 5) == 1031);
     REQUIRE(model_scattered.register_file().read(0, 31, 6) == 1032);
 
-    // Must have been serialized
-    REQUIRE(stats_scattered.serialized_requests >= 1);
+    // Must have been fully scattered: 32 lanes at a 512-byte stride land in 32
+    // distinct 128-byte lines → an access in the 32-line histogram bucket.
+    REQUIRE(stats_scattered.unique_lines_histogram[WARP_SIZE - 1] >= 1);
 
     // --- Run with coalesced addresses for comparison ---
     FunctionalModel model_coalesced(config);
@@ -571,7 +574,8 @@ TEST_CASE("Integration: serialized load blocks dependent issue until all lanes c
     // Verify coalesced correctness
     REQUIRE(model_coalesced.register_file().read(0, 0, 5) == 1000);
     REQUIRE(model_coalesced.register_file().read(0, 0, 6) == 1001);
-    REQUIRE(stats_coalesced.coalesced_requests >= 1);
+    // Coalesced load: stride 4, all 32 lanes in one line → single-line bucket.
+    REQUIRE(stats_coalesced.unique_lines_histogram[0] >= 1);
 
     // The scattered case must take significantly more cycles due to serialization.
     // With 32 lanes serialized at 1 per cycle, plus memory latency, the gap should

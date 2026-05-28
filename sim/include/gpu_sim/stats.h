@@ -66,8 +66,13 @@ struct Stats {
     uint64_t store_misses = 0;
     uint64_t mshr_stall_cycles = 0;
     uint64_t write_buffer_stall_cycles = 0;
-    uint64_t coalesced_requests = 0;
-    uint64_t serialized_requests = 0;
+    // Unique-128-byte-lines-per-memory-access histogram (leader-election
+    // coalescing). Index N-1 counts accesses that touched exactly N unique
+    // lines, for N in 1..32: index 0 = fully coalesced (1 line), index 31 =
+    // fully scattered (32 lines). total_line_requests is the sum of unique
+    // lines over all accesses — the number of cache line requests issued.
+    std::array<uint64_t, WARP_SIZE> unique_lines_histogram{};
+    uint64_t total_line_requests = 0;
     uint64_t external_memory_reads = 0;
     uint64_t external_memory_writes = 0;
     uint64_t external_read_latency_total = 0;   // sum of submit→response cycles for completed external reads

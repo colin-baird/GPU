@@ -783,7 +783,7 @@ should flag any of them when they appear in the timing model.
   `LIFECYCLE_METHODS` allowlist (`tools/lint_timing_naming.py`) carves
   out a small set of orchestrator/aggregate-status predicates that
   predate the rule and span genuine REGISTERED state: `is_active` /
-  `is_done` on `PanicController`, and `is_idle` / `is_coalesced` on
+  `is_done` on `PanicController`, and `is_idle` on
   `CoalescingUnit` / `L1Cache` / `ExternalMemoryInterface`. Treat
   these as named historical exceptions, not a license for new
   `is_*`-prefixed accessors.

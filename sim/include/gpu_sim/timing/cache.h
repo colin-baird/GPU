@@ -122,7 +122,7 @@ public:
     // no retry state). Whether processing succeeded is exposed via
     // next_cmd_ready(); on failure (port lost to FILL/secondary, MSHR
     // full, pin/wb conflict) the cmd is dropped and coalescing must
-    // re-stage from its own retry state (current_entry_/serial_index_).
+    // re-stage from its own retry state (current_entry_/residual_mask_).
     void set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
                            uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction);

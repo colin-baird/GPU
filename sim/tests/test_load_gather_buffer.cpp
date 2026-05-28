@@ -276,8 +276,12 @@ TEST_CASE("LoadGatherBuffer: gather_buffer_stall_cycles increments when warp is 
     REQUIRE(stats.gather_buffer_stall_cycles == 1);
     // FIFO entry must remain (not popped) because the buffer was busy.
     REQUIRE_FALSE(ldst.current_fifo_empty());
-    REQUIRE(stats.coalesced_requests == 0);
-    REQUIRE(stats.serialized_requests == 0);
+    // No line request was issued (the buffer was busy, so the FIFO entry was
+    // never pulled): the unique-lines histogram and total are both untouched.
+    REQUIRE(stats.total_line_requests == 0);
+    for (uint32_t n = 0; n < WARP_SIZE; ++n) {
+        REQUIRE(stats.unique_lines_histogram[n] == 0);
+    }
 }
 
 TEST_CASE("LoadGatherBuffer: consume_result releases buffer and re-claim succeeds",

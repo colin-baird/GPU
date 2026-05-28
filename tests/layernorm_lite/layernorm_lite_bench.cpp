@@ -284,8 +284,7 @@ void print_summary(const Options& options, uint32_t rows, const TimingModel& tim
     std::cout << "  TLOOKUP instructions: " << stats.tlookup_stats.instructions << "\n";
     std::cout << "  cache hits/misses: " << stats.cache_hits
               << "/" << stats.cache_misses << "\n";
-    std::cout << "  coalesced/serialized memory ops: " << stats.coalesced_requests
-              << "/" << stats.serialized_requests << "\n";
+    std::cout << "  total line requests: " << stats.total_line_requests << "\n";
     std::cout << "  external reads/writes: " << stats.external_memory_reads
               << "/" << stats.external_memory_writes << "\n";
 }
@@ -338,9 +337,15 @@ int main(int argc, char* argv[]) {
             return 3;
         }
 
-        if (stats.serialized_requests != 0) {
+        // Fully coalesced traffic: every memory access touches exactly one
+        // 128-byte line (histogram bucket 1), none touch 2+ lines.
+        uint64_t multi_line_accesses = 0;
+        for (uint32_t n = 1; n < WARP_SIZE; ++n) {
+            multi_line_accesses += stats.unique_lines_histogram[n];
+        }
+        if (multi_line_accesses != 0) {
             std::cerr << "Expected fully coalesced memory traffic, observed "
-                      << stats.serialized_requests << " serialized accesses\n";
+                      << multi_line_accesses << " multi-line accesses\n";
             return 4;
         }
 

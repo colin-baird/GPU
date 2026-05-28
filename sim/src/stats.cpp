@@ -78,8 +78,17 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Store hits/misses:         " << store_hits << "/" << store_misses << "\n";
     out << "MSHR stall cycles:         " << mshr_stall_cycles << "\n";
     out << "Write buffer stall cycles: " << write_buffer_stall_cycles << "\n";
-    out << "Coalesced requests:        " << coalesced_requests << "\n";
-    out << "Serialized requests:       " << serialized_requests << "\n";
+    out << "Total line requests:       " << total_line_requests << "\n";
+    {
+        uint64_t total_accesses_hist = 0;
+        for (uint64_t c : unique_lines_histogram) total_accesses_hist += c;
+        out << "Unique lines/access:       " << total_accesses_hist << " accesses\n";
+        for (uint32_t n = 0; n < WARP_SIZE; ++n) {
+            if (unique_lines_histogram[n] == 0) continue;
+            out << "  " << std::setw(2) << (n + 1) << " line(s):              "
+                << unique_lines_histogram[n] << "\n";
+        }
+    }
     out << "External memory reads:     " << external_memory_reads << "\n";
     out << "External memory writes:    " << external_memory_writes << "\n";
     if (external_read_latency_count > 0) {
@@ -169,8 +178,13 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"store_misses\": " << store_misses << ",\n";
     out << "  \"mshr_stall_cycles\": " << mshr_stall_cycles << ",\n";
     out << "  \"write_buffer_stall_cycles\": " << write_buffer_stall_cycles << ",\n";
-    out << "  \"coalesced_requests\": " << coalesced_requests << ",\n";
-    out << "  \"serialized_requests\": " << serialized_requests << ",\n";
+    out << "  \"total_line_requests\": " << total_line_requests << ",\n";
+    out << "  \"unique_lines_histogram\": [";
+    for (uint32_t n = 0; n < WARP_SIZE; ++n) {
+        if (n > 0) out << ", ";
+        out << unique_lines_histogram[n];
+    }
+    out << "],\n";
     out << "  \"external_memory_reads\": " << external_memory_reads << ",\n";
     out << "  \"external_memory_writes\": " << external_memory_writes << ",\n";
     out << "  \"external_read_latency_total\": " << external_read_latency_total << ",\n";

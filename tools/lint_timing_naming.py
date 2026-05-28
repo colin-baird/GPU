@@ -286,7 +286,6 @@ LIFECYCLE_METHODS: set[str] = {
     # are not inverses, so allow-listing the drain check does not
     # collide with the polarity rule.
     "is_idle",
-    "is_coalesced",  # CoalescingUnit per-cycle FSM state, post-commit query
 
     # ───── Per-unit snapshot accessors ──────────────────────────────
     # Each unit exposes `busy()` / `active_warp()` / `pending_input()`
@@ -301,7 +300,7 @@ LIFECYCLE_METHODS: set[str] = {
     "pending_input",
     "pending_entry",
     "result_entry",
-    "serial_index",         # CoalescingUnit per-cycle counter snapshot
+    "residual_mask",        # CoalescingUnit per-cycle leader-election state snapshot
 }
 
 # Words that indicate a state predicate when seen as a standalone or

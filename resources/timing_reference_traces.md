@@ -412,14 +412,14 @@ target warp's gather buffer free.
 
 | Cycle | Event |
 |---|---|
-| 1 | coalescing claims gather buffer, confirms all-32-in-one-line, stages one coalesced load cmd (§5.2) |
+| 1 | coalescing claims gather buffer, elects a leader, finds all 32 lanes alias one line (residual mask fully matched in one request), stages one line load cmd with lane mask `0xFFFFFFFF` (§5.2) |
 | 2 | cache read **hit**: extracts all 32 lanes into the gather buffer in one write (§5.3, §5.2.1) **and** the gather raises `current_has_result` the same cycle |
 | 3 | (full pipeline) arbiter consumes the gather request → 32-lane writeback commits; scoreboard clears (vis 4) |
 
 **Observables (corrected by measurement):** the gather raises its writeback @2
 (`cmd→gather-raises = 1`; the original `cmd+2` was 1 high); the arbiter commit is
 @3 in the full pipeline. External reads = 0; cache hits = 1; exactly one gather
-extraction; `is_coalesced` true.
+extraction; `unique_lines_histogram[0]` += 1 (one unique line).
 
 ### C2 — Coalesced load miss → fill *(exact)*
 
@@ -435,37 +435,51 @@ vis @22.
 allocated @2, freed at fill. The original hand estimate (fill @21, writeback @22)
 was 1 cycle high — see [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
 
-### C3 — All-or-nothing fallback → 32 serialized hits *(exact)*
+### C3 — Fully scattered load → 32 line requests *(exact)*
 
-Driver: 32 addresses split across **two** resident lines (so *not* a single
-line). Phase-1 coalescing is all-or-nothing (§5.2): it falls back to 32
-serialized single-lane requests, one per cycle. Each is a hit extracting **one**
-gather slot one cycle later.
+Driver: 32 addresses spread across **32 distinct** resident lines (one lane per
+line). Leader-election coalescing (§5.2) issues one line request per unique line
+— here every leader election matches only its own lane, so 32 single-lane
+requests drain one per cycle. Each is a hit extracting **one** gather slot one
+cycle later.
 
-- lane k cmd @ `1+k`; lane k hit-extract @ `2+k`; last lane (k=31) extract @33;
-  `filled_count = 32` end of @33; writeback @**34**.
+- request k cmd @ `1+k` (lane k is the sole leader of its line); request k
+  hit-extract @ `2+k`; last request (k=31) extract @33; `filled_count = 32` end
+  of @33; writeback @**34**.
 
-**Observables:** writeback @34 vs. @3 for the coalesced hit (C1) — a ~31-cycle
-penalty that *is* the cost of uncoalesced access (§5.2); cache hits = 32; one
-gather extraction per cycle (no port contention, 1/cycle ≤ 1-port limit).
+**Observables:** writeback @34 vs. @3 for the fully-coalesced hit (C1) — a
+~31-cycle penalty that *is* the cost of fully scattered access (§5.2); cache
+hits = 32; one gather extraction per cycle (no port contention, 1/cycle ≤ 1-port
+limit); `unique_lines_histogram[31]` += 1 (32 unique lines).
+
+A partially-coalesced load — say 32 lanes across **two** lines — drains in
+exactly **2** cycles (one request per line), not 32: leader election groups all
+lanes aliasing each line into a single masked request. Its writeback lands ~2
+cycles after the cmd rather than ~32, and it records `unique_lines_histogram[1]`
++= 1.
 
 ### C4a — Same-line MSHR merging, load secondaries *(spot)*
 
-Driver: serialized load where lanes 0 and 1 both address the same **missing**
-line L (other lanes elsewhere).
+Driver: two **separate** load accesses to the same **missing** line L while the
+first is outstanding — e.g. warp A and warp B each issue a load whose lanes alias
+L. (Note: lanes *within a single access* that alias L are grouped by leader
+election into one request and thus one MSHR — they do **not** produce a secondary.
+The merge path is exercised across distinct accesses, not across lanes of one
+access.)
 
-- lane 0 misses L → **primary** MSHR (issues the single external read).
-- lane 1 misses L → scan finds matching `cache_line_addr` → **secondary**,
-  chained to the primary, **no external read** (§5.3.1 same-line merging).
-- Primary fill (~17 cyc later): install + pin L (chain non-empty), extract lane 0
-  into gather, free primary, promote secondary to chain head.
-- Next cycle: secondary drains — extract lane 1 from the resident line (same path
-  as a hit), free, clear pin.
+- access A's request misses L → **primary** MSHR (issues the single external read).
+- access B's request misses L → scan finds matching `cache_line_addr` →
+  **secondary**, chained to the primary, **no external read** (§5.3.1 same-line
+  merging).
+- Primary fill (~17 cyc later): install + pin L (chain non-empty), extract access
+  A's lanes into its gather buffer, free primary, promote secondary to chain head.
+- Next cycle: secondary drains — extract access B's lanes from the resident line
+  (same path as a hit), free, clear pin.
 
-**Observables (spot):** external reads for L = **1** (not 2); lane 1 (secondary)
-extracted exactly one cycle after the lane-0 primary fill; chain order = program
-order (§5.3.1); `pinned` set across the chain and cleared when the last secondary
-retires.
+**Observables (spot):** external reads for L = **1** (not 2); access B (secondary)
+extracted exactly one cycle after access A's primary fill; chain order = allocation
+= program order (§5.3.1); `pinned` set across the chain and cleared when the last
+secondary retires.
 
 ### C4b — Store-miss then same-line load: RAW across a miss *(spot)*
 
@@ -503,11 +517,11 @@ spec — flagged.
 
 ### C6 — MSHR exhaustion stall *(spot)*
 
-Driver: serialized load whose lanes address **> 4** distinct missing lines (4
-MSHRs).
+Driver: scattered load whose lanes address **> 4** distinct missing lines (4
+MSHRs), one lane per line so each leader election produces a single-lane request.
 
-- lanes 0–3 allocate the 4 primaries (misses @2,@3,@4,@5; each issues a read).
-- lane 4's miss @6 finds no free MSHR → **`MSHR_FULL`** stall (§5.3.1);
+- lines 0–3 allocate the 4 primaries (misses @2,@3,@4,@5; each issues a read).
+- line 4's miss @6 finds no free MSHR → **`MSHR_FULL`** stall (§5.3.1);
   coalescing holds until a fill frees a slot.
 - The first read (lane 0) admitted @3, response @20, fill @21, MSHR freed in
   `next_` @21 → **reusable @22** (registered MSHR file, §5.3.1 — no same-cycle
@@ -618,7 +632,7 @@ Highlights, with measured actuals:
 | C2 coalesced-**miss** cmd→miss (cmd edge) | 1 | 1 | ✅ |
 | C2 miss→fill | `MEM_LATENCY+2` | **`MEM_LATENCY+1`** (18) | ⚠️ ref −1 (corrected) |
 | C2 fill→gather-raises wb | 1 | **0** (same cycle) | ⚠️ ref −1 (corrected) |
-| C3 serialized cadence (first→last miss) | 31 (1 cmd/cyc) | 31 | ✅ |
+| C3 fully-scattered cadence (first→last line) | 31 (1 cmd/cyc) | 31 | ✅ |
 | C5 store hit: write-through, no gather wb | yes | yes | ✅ |
 | C6 5th miss stalls `MSHR_FULL`; reads | yes; 5 | yes; 5 | ✅ |
 

@@ -111,11 +111,13 @@ int main(int argc, char* argv[]) {
         }
 
         // All warps target the same line: 1 primary MSHR + (N-1) secondaries.
-        const uint64_t expected_coalesced  = opts.num_warps;
+        // Each warp's load is fully coalesced (all 32 lanes in one 128-byte
+        // line) → one access in histogram bucket 1 per warp.
+        const uint64_t expected_single_line = opts.num_warps;
         const uint64_t expected_external_reads = 1;
         const uint64_t expected_mshr_merged = (opts.num_warps > 0) ? (opts.num_warps - 1) : 0;
 
-        const bool ok_coalesced  = stats.coalesced_requests == expected_coalesced;
+        const bool ok_single_line  = stats.unique_lines_histogram[0] == expected_single_line;
         const bool ok_external   = stats.external_memory_reads == expected_external_reads;
         const bool ok_merged     = stats.mshr_merged_loads == expected_mshr_merged;
 
@@ -126,10 +128,10 @@ int main(int argc, char* argv[]) {
             const auto pos = json.rfind('}');
             std::ostringstream extra;
             extra << ",\n  \"benchmark\": \"mshr_same_line_race\""
-                  << ",\n  \"expected_coalesced\": " << expected_coalesced
+                  << ",\n  \"expected_single_line\": " << expected_single_line
                   << ",\n  \"expected_external_reads\": " << expected_external_reads
                   << ",\n  \"expected_mshr_merged_loads\": " << expected_mshr_merged
-                  << ",\n  \"match_coalesced\": " << (ok_coalesced ? "true" : "false")
+                  << ",\n  \"match_single_line\": " << (ok_single_line ? "true" : "false")
                   << ",\n  \"match_external_reads\": " << (ok_external ? "true" : "false")
                   << ",\n  \"match_mshr_merged\": " << (ok_merged ? "true" : "false");
             json.insert(pos, extra.str());
@@ -138,10 +140,9 @@ int main(int argc, char* argv[]) {
             std::cout << "mshr_same_line_race completed\n";
             std::cout << "  warps: " << opts.num_warps
                       << "  cycles: " << timing.cycle_count() << "\n";
-            std::cout << "  coalesced/serialized: " << stats.coalesced_requests
-                      << "/" << stats.serialized_requests
-                      << "  (expected coalesced=" << expected_coalesced
-                      << (ok_coalesced ? " OK" : " MISMATCH") << ")\n";
+            std::cout << "  1-line accesses: " << stats.unique_lines_histogram[0]
+                      << "  (expected " << expected_single_line << ")"
+                      << (ok_single_line ? " OK" : " MISMATCH") << "\n";
             std::cout << "  external_reads: " << stats.external_memory_reads
                       << " (expected " << expected_external_reads << ")"
                       << (ok_external ? " OK" : " MISMATCH") << "\n";
@@ -154,7 +155,7 @@ int main(int argc, char* argv[]) {
                       << "  line_pin_stall: " << stats.line_pin_stall_cycles << "\n";
         }
 
-        return (ok_coalesced && ok_external && ok_merged) ? 0 : 4;
+        return (ok_single_line && ok_external && ok_merged) ? 0 : 4;
     } catch (const std::exception& e) {
         std::cerr << "mshr_same_line_race_bench error: " << e.what() << "\n";
         return 1;

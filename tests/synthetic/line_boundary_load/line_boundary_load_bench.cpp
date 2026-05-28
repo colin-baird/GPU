@@ -119,15 +119,18 @@ int main(int argc, char* argv[]) {
             return 3;
         }
 
-        // Per-warp expectation: 1 coalesced (aligned load) + 1 serialized
-        // (straddle load) — counter increments once per warp-level decision,
-        // NOT per individual lane request, despite the doc wording at
-        // resources/trace_and_perf_counters.md:415 claiming "totals per lane,
-        // not per warp". This counter / doc mismatch is a separate finding.
-        const uint64_t expected_coalesced  = static_cast<uint64_t>(opts.num_warps) * 1u;
-        const uint64_t expected_serialized = static_cast<uint64_t>(opts.num_warps) * 1u;
-        const bool match_coalesced = stats.coalesced_requests == expected_coalesced;
-        const bool match_serialized = stats.serialized_requests == expected_serialized;
+        // Per-warp expectation under leader-election coalescing. The aligned
+        // load (kAlignedBase, 128B-aligned, 32 contiguous words) touches a
+        // single 128-byte line → one access in histogram bucket 1. The
+        // straddle load (kStraddleBase = aligned+64) splits the 32 contiguous
+        // words across exactly two adjacent lines → one access in histogram
+        // bucket 2. Total line requests = (1 + 2) per warp.
+        const uint64_t expected_single_line = static_cast<uint64_t>(opts.num_warps) * 1u;  // aligned
+        const uint64_t expected_two_line     = static_cast<uint64_t>(opts.num_warps) * 1u; // straddle
+        const uint64_t expected_total_lines  = static_cast<uint64_t>(opts.num_warps) * 3u;
+        const bool match_single = stats.unique_lines_histogram[0] == expected_single_line;
+        const bool match_two     = stats.unique_lines_histogram[1] == expected_two_line;
+        const bool match_total   = stats.total_line_requests == expected_total_lines;
 
         if (opts.json_output) {
             std::ostringstream ss;
@@ -136,22 +139,27 @@ int main(int argc, char* argv[]) {
             const auto pos = json.rfind('}');
             std::ostringstream extra;
             extra << ",\n  \"benchmark\": \"line_boundary_load\""
-                  << ",\n  \"expected_coalesced\": " << expected_coalesced
-                  << ",\n  \"expected_serialized\": " << expected_serialized
-                  << ",\n  \"match_coalesced\": " << (match_coalesced ? "true" : "false")
-                  << ",\n  \"match_serialized\": " << (match_serialized ? "true" : "false");
+                  << ",\n  \"expected_single_line\": " << expected_single_line
+                  << ",\n  \"expected_two_line\": " << expected_two_line
+                  << ",\n  \"expected_total_lines\": " << expected_total_lines
+                  << ",\n  \"match_single_line\": " << (match_single ? "true" : "false")
+                  << ",\n  \"match_two_line\": " << (match_two ? "true" : "false")
+                  << ",\n  \"match_total_lines\": " << (match_total ? "true" : "false");
             json.insert(pos, extra.str());
             std::cout << json;
         } else {
             std::cout << "line_boundary_load completed\n";
             std::cout << "  warps: " << opts.num_warps
                       << "  cycles: " << timing.cycle_count() << "\n";
-            std::cout << "  coalesced_requests: " << stats.coalesced_requests
-                      << "  (expected " << expected_coalesced << ")"
-                      << (match_coalesced ? " OK" : " MISMATCH") << "\n";
-            std::cout << "  serialized_requests: " << stats.serialized_requests
-                      << "  (expected " << expected_serialized << ")"
-                      << (match_serialized ? " OK" : " MISMATCH") << "\n";
+            std::cout << "  1-line accesses: " << stats.unique_lines_histogram[0]
+                      << "  (expected " << expected_single_line << ")"
+                      << (match_single ? " OK" : " MISMATCH") << "\n";
+            std::cout << "  2-line accesses: " << stats.unique_lines_histogram[1]
+                      << "  (expected " << expected_two_line << ")"
+                      << (match_two ? " OK" : " MISMATCH") << "\n";
+            std::cout << "  total_line_requests: " << stats.total_line_requests
+                      << "  (expected " << expected_total_lines << ")"
+                      << (match_total ? " OK" : " MISMATCH") << "\n";
             std::cout << "  cache_hits/misses: " << stats.cache_hits << "/" << stats.cache_misses
                       << "  load_hits/misses: " << stats.load_hits << "/" << stats.load_misses << "\n";
             std::cout << "  external_reads: " << stats.external_memory_reads
@@ -160,7 +168,7 @@ int main(int argc, char* argv[]) {
                       << "  gather_buffer_stall: " << stats.gather_buffer_stall_cycles << "\n";
         }
 
-        return (match_coalesced && match_serialized) ? 0 : 4;
+        return (match_single && match_two && match_total) ? 0 : 4;
     } catch (const std::exception& e) {
         std::cerr << "line_boundary_load_bench error: " << e.what() << "\n";
         return 1;

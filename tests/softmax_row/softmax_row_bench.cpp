@@ -266,8 +266,7 @@ void print_summary(const Options& options, const FunctionalModel& model,
     std::cout << "  checksum: " << checksum << "\n";
     std::cout << "  cache hits/misses: " << stats.cache_hits
               << "/" << stats.cache_misses << "\n";
-    std::cout << "  coalesced/serialized memory ops: " << stats.coalesced_requests
-              << "/" << stats.serialized_requests << "\n";
+    std::cout << "  total line requests: " << stats.total_line_requests << "\n";
     std::cout << "  external reads/writes: " << stats.external_memory_reads
               << "/" << stats.external_memory_writes << "\n";
 }

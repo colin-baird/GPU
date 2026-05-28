@@ -317,7 +317,7 @@ TEST_CASE("RefTrace D1: load-use; dependent stalls until gather writeback", "[re
     CHECK(d->issue_cycle > l->commit_cycle);      // dependent issues after load commits (clear-via-gather)
     CHECK(r.stats.load_misses >= 1);              // first-touch miss
     CHECK(r.stats.load_hits == 0);
-    CHECK(r.stats.coalesced_requests >= 1);
+    CHECK(r.stats.unique_lines_histogram[0] >= 1);  // fully-coalesced load
     CHECK(r.stats.external_memory_reads >= 1);
 }
 
@@ -331,5 +331,8 @@ TEST_CASE("RefTrace C-hit-vs-miss: 2nd same-line load hits; one external read", 
     CHECK(r.stats.load_misses == 1);
     CHECK(r.stats.load_hits == 1);
     CHECK(r.stats.external_memory_reads == 1);
-    CHECK(r.stats.coalesced_requests == 2);
+    // Two fully-coalesced loads (each one line) → two single-line accesses and
+    // two total line requests.
+    CHECK(r.stats.unique_lines_histogram[0] == 2);
+    CHECK(r.stats.total_line_requests == 2);
 }
