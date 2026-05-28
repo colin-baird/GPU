@@ -122,19 +122,27 @@ fall-through `PC+4` (always mispredicted).
 
 ### P5 — Memory edge accounting, `fixed` backend (§5.2–§5.3.3; rows 9/10/11/15)
 
-For a command staged by the coalescing unit at cycle `C`:
+> **Corrected against the simulator** by the subsystem-direct harness
+> (`sim/tests/test_reference_memory_traces.cpp`). The originally-hand-derived
+> table over-counted the fill region by **one cycle**; the measured table is
+> below, and the correction is explained under
+> [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
 
-| Cycle | Event |
-|---|---|
-| `C` | coalescing stages load/store cmd into the registered cmd slot (gated by `next_cmd_ready`) |
-| `C+1` | cache consumes cmd. **Hit:** extract lanes into gather buffer this cycle. **Miss:** allocate primary MSHR, stage external read request |
-| `C+2` | memory interface admits the request; the 17-cycle fixed latency starts |
-| `C+19` | memory interface produces the response (`C+2 + 17`) |
-| `C+20` | cache reads the response (registered queue, 1 cycle late), installs the line (`next_tags_`), fill-extracts the 32 lanes into the gather buffer |
-| `C+21` | gather `filled_count == 32` → writeback request; the arbiter (variable-latency source, wins the port) commits the 32-lane writeback; scoreboard clears (visible `C+22`) |
+For a command staged by the coalescing unit at cycle `C` (`MEM_LATENCY = 17`):
 
-The two ±1 boundaries (latency from submit vs. admit; response read same cycle
-vs. next) are in [Ambiguities to validate](#ambiguities-to-validate).
+| Cycle | Event | Measured |
+|---|---|---|
+| `C` | coalescing stages load/store cmd into the registered cmd slot (`next_cmd_ready` ack) | `t_cmd` |
+| `C+1` | cache consumes cmd. **Hit:** extract lanes into the gather buffer **and** the gather raises `current_has_result` *this same cycle*. **Miss:** allocate primary MSHR, **submit** external read | `t_miss`/`t_extread` |
+| `C+2` | memory interface admits the request (the single registered submit→admit wrapper) | — |
+| `C+19` | cache consumes the returned line and **fill-extracts** the 32 lanes into the gather buffer; `filled_count → 32` and the gather **raises its writeback request the same cycle** (`miss→fill = MEM_LATENCY + 1`; `fill→raise = 0`) | `t_fill = t_wb` |
+| `C+20` | (full pipeline only) the writeback **arbiter** consumes the gather's request → 32-lane writeback commits; scoreboard clears (visible `C+21`). This `+1` is the gather→arbiter edge, absent from the isolation harness | — |
+
+Net coalesced-**miss** subsystem latency, cmd→gather-raises-writeback =
+**`MEM_LATENCY + 2`** (= 19 at 17); the full-pipeline register writeback is one
+further cycle (arbiter). Coalesced-**hit**: cmd→gather-raises = **1** cycle
+(`C` stage, `C+1` consume+extract+raise — all in one cache cycle). These replace
+the earlier `C+20`/`C+21` hand estimates, which were each 1 cycle high.
 
 ---
 
@@ -405,22 +413,27 @@ target warp's gather buffer free.
 | Cycle | Event |
 |---|---|
 | 1 | coalescing claims gather buffer, confirms all-32-in-one-line, stages one coalesced load cmd (§5.2) |
-| 2 | cache read **hit**: extracts all 32 lanes into the gather buffer in one write (§5.3, §5.2.1); `filled_count = 32` committed end of cycle |
-| 3 | arbiter (variable source) commits the 32-lane writeback; scoreboard would clear (vis 4) |
+| 2 | cache read **hit**: extracts all 32 lanes into the gather buffer in one write (§5.3, §5.2.1) **and** the gather raises `current_has_result` the same cycle |
+| 3 | (full pipeline) arbiter consumes the gather request → 32-lane writeback commits; scoreboard clears (vis 4) |
 
-**Observables:** writeback @3 (= cmd+2); external reads = 0; cache hits = 1
-(single coalesced access); exactly one gather extraction; `is_coalesced` true.
+**Observables (corrected by measurement):** the gather raises its writeback @2
+(`cmd→gather-raises = 1`; the original `cmd+2` was 1 high); the arbiter commit is
+@3 in the full pipeline. External reads = 0; cache hits = 1; exactly one gather
+extraction; `is_coalesced` true.
 
 ### C2 — Coalesced load miss → fill *(exact)*
 
 Driver: as C1 but line L **absent**.
 
-Per P5 with `C=1`: miss @2 (primary MSHR + external read staged); admit @3;
-response @20; fill-extract @21; writeback @**22**; scoreboard clear vis @23.
+Measured (P5, `MEM_LATENCY=17`, `C=1`): miss @2 (primary MSHR + external read
+submitted); admit @3 (internal); fill-extract @20 with the gather **raising its
+writeback the same cycle**; arbiter commit @21 (full pipeline); scoreboard clear
+vis @22.
 
-**Observables:** writeback @22 (= cmd+21); external reads = 1; cache misses = 1;
-MSHR primary allocated @2 and freed at fill; the dominant term is the 17-cycle
-memory latency. The two ±1 boundaries are flagged.
+**Observables:** `cmd→miss = 1`; `miss→fill = MEM_LATENCY+1 = 18`;
+`fill→gather-raises = 0`; external reads = 1; cache misses = 1; MSHR primary
+allocated @2, freed at fill. The original hand estimate (fill @21, writeback @22)
+was 1 cycle high — see [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
 
 ### C3 — All-or-nothing fallback → 32 serialized hits *(exact)*
 
@@ -576,11 +589,15 @@ only scenario in which `fixed_writeback_preempted_cycles` is nonzero.
 
 ## Comparison against the simulator (results)
 
-Wired up in `sim/tests/test_reference_traces.cpp` (full-pipeline scenarios for
-groups A, B, D) and cross-covered by existing component tests for the group-C
-structural facts and D2. Built and run on the default `fixed` backend. **Every
-checked value matched the reference; no divergence.** Highlights, with the
-measured actuals:
+Wired up in two test files on the default `fixed` backend:
+`sim/tests/test_reference_traces.cpp` (full-pipeline groups A, B, D) and
+`sim/tests/test_reference_memory_traces.cpp` (subsystem-direct group C,
+ticking coalescing→cache→memory-interface→gather one cycle at a time in the
+exact `TimingModel::tick()` order). Groups A, B, D matched the reference with
+**no divergence**. The memory harness **corrected the reference's P5 fill-region
+edge accounting by one cycle** (and surfaced one test-only address-aliasing
+artifact) — see [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
+Highlights, with measured actuals:
 
 | Check | Reference | Measured | Verdict |
 |---|---|---|---|
@@ -597,7 +614,13 @@ measured actuals:
 | B4 JALR always-mispredict redirect | 5 (`T+5`) | 5 | ✅ exact |
 | B-loop predictions / mispred / flush | 5 / 1 / 1 | 5 / 1 / 1 | ✅ |
 | D1 load-use latency; dep after gather wb | ≥17; yes | 24; yes | ✅ |
-| C hit-vs-miss external reads | 1 | 1 | ✅ |
+| C1 coalesced-**hit** cmd→gather-raises wb | 2 | **1** | ⚠️ ref −1 (corrected) |
+| C2 coalesced-**miss** cmd→miss (cmd edge) | 1 | 1 | ✅ |
+| C2 miss→fill | `MEM_LATENCY+2` | **`MEM_LATENCY+1`** (18) | ⚠️ ref −1 (corrected) |
+| C2 fill→gather-raises wb | 1 | **0** (same cycle) | ⚠️ ref −1 (corrected) |
+| C3 serialized cadence (first→last miss) | 31 (1 cmd/cyc) | 31 | ✅ |
+| C5 store hit: write-through, no gather wb | yes | yes | ✅ |
+| C6 5th miss stalls `MSHR_FULL`; reads | yes; 5 | yes; 5 | ✅ |
 
 Group-C structural facts and D2 are asserted by the pre-existing suite (all
 green): `test_cache` (coalesced-hit 32-slot fill, MSHR exhaustion, write-ack pin
@@ -648,29 +671,66 @@ reference **fixed a choice**. Status after running the comparison:
 4. **Non-pipelined unit countdown zero point (A8).** **RESOLVED — matched.** The
    second divide issues at exactly `issue + DIVIDE_LATENCY` (scheduler-issue 35,
    stamped 37) — no ±1. Two same-unit divides serialize.
-2, 3, 5. **Memory miss latency (P5 submit-vs-admit, response-read, addr-gen
-   handoff).** **CONSISTENT at the full-pipeline level, not yet pinned at
-   isolation granularity.** Measured full-pipe load-use latency = 24 cycles for a
-   coalesced miss (`issue_cycle`→writeback), which is internally consistent with
-   the reference (the reference's P5 numbers were stated *subsystem-relative* —
-   from the coalescing cmd — so the full-pipe figure additionally includes
-   operand-collect + addr-gen + FIFO + coalescing pickup). The exact "17-from-admit
-   vs 17-from-submit" and "response read same/next cycle" boundaries are best
-   pinned by a dedicated subsystem-direct harness (driving coalescing→cache→mem_if
-   one cycle at a time); that harness is **not yet written** — see Open items.
-6. **Fixed-backend write-ack latency (C5).** **COVERED by `test_cache`** ("store
-   hit pins set, pin releases the cycle after the ack") — the existing assertion
-   pins the pin-release-relative-to-ack timing the reference left open; matched.
-7. **MSHR free → reuse +1 (C6).** **COVERED by `test_cache_mshr_merging`**
-   ("MSHRFile slot freed this cycle not reusable until next") — matched.
+2, 3. **Memory miss latency (P5 submit-vs-admit, response-read).** **RESOLVED —
+   reference was 1 cycle high; corrected.** The subsystem-direct harness
+   (`test_reference_memory_traces.cpp`, C2) measured, for a coalesced miss with
+   `MEM_LATENCY = 17`: `t_cmd = 1`, `t_miss = t_extread = 2`, `t_fill = t_wb = 20`.
+   Decomposed:
+   - **cmd→miss = 1.** The registered coalescing→cache command edge — as the
+     reference assumed. ✅
+   - **miss→fill = 18 = `MEM_LATENCY + 1`, not `+2`.** The reference modelled the
+     cache↔memory boundary as *two* registered wrapper cycles (a submit→admit
+     edge **and** a response-read edge). Only **one** wrapper cycle is actually
+     present. **Judgment call / residual ambiguity:** this harness measures the
+     *net* (one wrapper cycle); it cannot, by itself, attribute that single
+     cycle to the submit→admit edge vs. the response-read edge — both hypotheses
+     ("17 counted from admit, response consumed same cycle" and "17 counted from
+     submit, response read one cycle late") produce the identical net of
+     `MEM_LATENCY + 1`. Distinguishing them would require instrumenting the
+     memory interface's `in_flight_` admission cycle directly. The **net is
+     firm**; the sub-edge attribution is the one memory boundary that remains
+     genuinely unobservable from outside the interface.
+   - **fill→gather-raises-writeback = 0.** The reference inserted a registered
+     edge between "fill fills the 32nd slot" and "gather raises its writeback."
+     There is none: the cache's fill extraction and the gather buffer's
+     `current_has_result` assertion land in the **same cache cycle** (both
+     committed at that cycle's boundary). The `+1` the reference attributed here
+     actually belongs to the **gather→writeback-arbiter** edge, which lives in
+     the full pipeline (and is absent from this arbiter-less harness). C1 shows
+     the same fact from the hit side: cmd→gather-raises = 1, not the
+     hand-estimated 2.
+   Net effect: a coalesced miss's `cmd → gather-raises-writeback` is
+   `MEM_LATENCY + 2` (measured 19), and the reference's original `C+20`/`C+21`
+   fill/writeback rows were each 1 cycle high. P5 is corrected accordingly.
+5. **Addr-gen → FIFO → coalescing handoff (D1).** **NOT separately isolated.**
+   The harness starts its cycle clock at the coalescing command (it injects via
+   the addr-gen FIFO and counts from `t_cmd`), so it does not pin the
+   issue→cmd front transit. The full-pipeline D1 latency (24) is consistent with
+   the corrected subsystem latency; the issue→cmd portion (~5 cycles: opcoll +
+   addr-gen + FIFO + coalescing pickup) is not individually contracted here.
+6. **Fixed-backend write-ack latency (C5).** **COVERED.** The harness confirms
+   the store-hit write-through path (write-buffer entry queued, no gather use,
+   external write drained); the exact pin-release-relative-to-ack cycle is
+   pinned by the pre-existing `test_cache` ("store hit pins set, pin releases the
+   cycle after the ack"). Matched.
+7. **MSHR free → reuse +1 (C6).** **COVERED + a test-only judgment call
+   surfaced.** Exhaustion behavior (5 distinct lines, 4 MSHRs → 5th miss stalls
+   `MSHR_FULL`) matched, with exactly 5 external reads. **Judgment call:** the
+   *address layout* is itself a memory-subsystem variable — a first attempt used
+   a `(i % 5) * LINE_SIZE * 1000` stride, which aliases line 0 (`addr 0`) and
+   line 4 (`addr 512000`) into the **same direct-mapped set** (set =
+   `(addr/128) mod 32`; both land in set 0). Line 4 then conflict-evicts line 0
+   and a later same-line lane re-fetches, yielding **6** external reads — a real
+   cache behavior, but an artifact of the chosen addresses rather than a sim
+   divergence. Using `(i % 5) * LINE_SIZE` (sets 0–4, no aliasing) isolates pure
+   exhaustion and gives the expected 5. The pre-existing
+   `test_cache_mshr_merging` ("MSHRFile slot freed this cycle not reusable until
+   next") pins the registered free→reuse `+1`.
 
-### Open items (memory cycle-accuracy at isolation granularity)
+### Residual open item
 
-The full-pipeline runs confirm every *relative* and *structural* memory fact and
-the aggregate load latency, but they do **not** isolate the individual P5 edges
-(submit-vs-admit, response-read). Closing that needs a subsystem-direct fixture
-(the `CacheFixture`/`CoalFixture` pattern in `test_cache.cpp`/`test_coalescing.cpp`)
-that ticks coalescing→cache→memory-interface one cycle at a time and reads the
-gather writeback cycle directly. Worth adding if exact memory-edge cycle accuracy
-becomes a contract; until then those two P5 boundaries remain *stated choices*,
-not *verified* ones.
+Only one memory boundary remains genuinely unverified at the sub-edge level: the
+**attribution of the single `miss→fill` wrapper cycle** to submit-vs-admit vs.
+response-read (item 2/3 above). The net is pinned; splitting it needs memory-
+interface `in_flight_` instrumentation, which neither the public accessors nor
+the contract currently expose. Everything else in Group C is now measured.
