@@ -949,6 +949,102 @@ TEST_CASE("MemoryInterface: fixed latency responses preserve submission order", 
     REQUIRE(mem_if.is_idle());
 }
 
+TEST_CASE("MemoryInterface: external-read-latency counters accumulate completed reads only",
+          "[timing]") {
+    // Stats::external_read_latency_total / _count back the fixed-backend
+    // calibration to the DRAMSim3 mean (UNTESTED log). The fixed backend adds
+    // exactly `latency_` per completed READ and nothing for writes (writes
+    // retire on the separate write-ack channel, which the accumulation path in
+    // evaluate_fabric() deliberately skips). Pin that arithmetic directly.
+    Stats stats;
+    constexpr uint32_t kLatency = 5;
+    FixedLatencyMemory mem_if(kLatency, stats);
+    RegFifo<MemoryResponse> mem_responses;
+    RegFifo<MemoryResponse> mem_write_acks;
+    mem_if.set_response_queues(&mem_responses, &mem_write_acks);
+    auto commit_all = [&]() {
+        mem_if.commit();
+        mem_responses.commit();
+        mem_write_acks.commit();
+    };
+
+    constexpr uint32_t kReads = 3;
+    constexpr uint32_t kWrites = 2;
+    for (uint32_t i = 0; i < kReads; ++i) mem_if.submit_read(0x100 + i * 4, i);
+    for (uint32_t i = 0; i < kWrites; ++i) mem_if.submit_write(0x200 + i * 4);
+    commit_all();
+
+    // Counters stay clear until a request actually completes.
+    CHECK(stats.external_read_latency_count == 0u);
+    CHECK(stats.external_read_latency_total == 0u);
+
+    // Pump past the fixed latency so every in-flight request retires.
+    for (uint32_t i = 0; i < kLatency + 2; ++i) {
+        mem_if.evaluate();
+        commit_all();
+    }
+
+    // Reads only: count == number of reads; total == reads * fixed latency.
+    CHECK(stats.external_read_latency_count == kReads);
+    CHECK(stats.external_read_latency_total ==
+          static_cast<uint64_t>(kReads) * kLatency);
+    // The submit-time counters corroborate the read/write split.
+    CHECK(stats.external_memory_reads == kReads);
+    CHECK(stats.external_memory_writes == kWrites);
+}
+
+TEST_CASE("TLookupUnit: occupies the unit for exactly kTlookupLatency cycles",
+          "[timing]") {
+    // Spec §2.3/§4.5 model TLOOKUP as a pipelined dual-port BRAM reading 2
+    // lanes/cycle: ceil(32/2) issue + 1 drain = 17 cycles. The timing model
+    // collapses the 32 lanes into a single countdown (kUnitIterationLatency
+    // marks the unit iterative), so the only observable contract at the unit
+    // interface is the 17-cycle aggregate occupancy. Pin it directly: the unit
+    // stays busy and surfaces no result until exactly kTlookupLatency evaluates
+    // after accept, and the collapsed countdown preserves the per-lane payload.
+    Stats stats;
+    TLookupUnit tlu(stats);
+
+    DispatchInput in;
+    in.decoded = Decoder::decode(i_type(0, 1, 0, 5, isa::OP_TLOOKUP));
+    in.warp_id = 0;
+    in.pc = 0;
+    in.trace.results.fill(0xABCD);
+
+    // accept() must run AFTER seed_next(): the iterative unit's seed_all()
+    // copies current_ -> next_, which would otherwise clobber a pre-seed accept.
+    tlu.seed_next();
+    tlu.accept(in, /*cycle=*/0);
+    tlu.evaluate();
+    tlu.commit();
+    REQUIRE(tlu.busy());
+    REQUIRE(tlu.active_warp() == std::optional<uint32_t>(0));
+
+    uint32_t evaluates = 1;  // the cycle-0 evaluate above
+    bool result_ready = tlu.current_has_result();
+    for (uint32_t c = 1; !result_ready && c < kTlookupLatency + 4; ++c) {
+        tlu.seed_next();
+        tlu.evaluate();
+        tlu.commit();
+        ++evaluates;
+        result_ready = tlu.current_has_result();
+        if (!result_ready) {
+            CHECK(tlu.busy());  // iterative: still occupied, cannot take new work
+        }
+    }
+    REQUIRE(result_ready);
+    CHECK(evaluates == kTlookupLatency);          // 17-cycle aggregate latency
+    CHECK(tlu.current_cycles_remaining() == 0u);
+
+    // The collapsed countdown preserves the full 32-lane payload end to end.
+    const WritebackEntry result = tlu.consume_result();
+    CHECK(result.warp_id == 0u);
+    CHECK(result.dest_reg == 5u);
+    CHECK(result.source_unit == ExecUnit::TLOOKUP);
+    CHECK(result.values[0] == 0xABCDu);
+    CHECK(result.values[WARP_SIZE - 1] == 0xABCDu);
+}
+
 TEST_CASE("WritebackArbiter: fixed-priority load preempts a fixed-latency unit", "[timing]") {
     // Fixed-priority arbitration. A variable-latency load (the gather buffer,
     // here a QueuedWritebackSource with get_type()==LDST) wins the writeback

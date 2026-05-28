@@ -198,6 +198,53 @@ TEST_CASE("DRAMSim3Memory: 8 reads with distinct mshr_ids each return once",
     CHECK(mem.is_idle());
 }
 
+TEST_CASE("DRAMSim3Memory: external-read-latency counters track completed reads only",
+          "[dramsim3_memory]") {
+    // The DRAMSim3 backend measures each completed read's fabric-cycle latency
+    // (fabric_cycle_ - submit_cycle) into Stats::external_read_latency_total and
+    // bumps _count once per read (see on_read_complete). Writes retire on the
+    // write-ack channel and must not touch the read-latency counters. This is
+    // the DRAMSim3 half of the counter-arithmetic coverage; the FixedLatency
+    // half lives in test_timing_components.cpp.
+    Stats stats;
+    SimConfig cfg = make_dramsim3_config(8, "readlatency");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+
+    constexpr uint32_t N = 6;
+    for (uint32_t i = 0; i < N; ++i) {
+        REQUIRE(mem.submit_read(0x400 + i * 0x40, i));  // distinct lines
+    }
+    REQUIRE(mem.submit_write(0x800));  // a write must not move the read counters
+    f.mem.commit();
+    f.commit_cross_stage();
+
+    pump_until_drained(f);
+    // Drain both channels so the run is well-formed.
+    while (mem.next_has_response()) {
+        pop_response(f);
+        f.commit_cross_stage();
+    }
+    while (mem.current_has_write_ack()) {
+        pop_write_ack(f);
+        f.commit_cross_stage();
+    }
+
+    // Exactly N reads contributed; the write did not.
+    CHECK(stats.external_read_latency_count == N);
+    CHECK(stats.external_memory_reads == N);
+    CHECK(stats.external_memory_writes == 1u);
+
+    // Every completed read contributes a positive fabric-cycle latency, so the
+    // total is at least the count, and the mean is a believable DDR3 latency
+    // (tens of fabric cycles — far below this sanity ceiling).
+    REQUIRE(stats.external_read_latency_total >= stats.external_read_latency_count);
+    const double mean = static_cast<double>(stats.external_read_latency_total) /
+                        static_cast<double>(stats.external_read_latency_count);
+    CHECK(mean > 0.0);
+    CHECK(mean < 1000.0);
+}
+
 TEST_CASE("DRAMSim3Memory: sequential reads complete faster than thrashing strided reads",
           "[dramsim3_memory]") {
     auto run_pattern = [](const std::vector<uint32_t>& line_addrs,
