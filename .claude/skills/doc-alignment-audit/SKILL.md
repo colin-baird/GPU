@@ -14,10 +14,10 @@ The methodology mirrors a sweep that has been run by hand: partition the docs in
 ### Comprehensive (full sweep)
 Audit every registered doc. Use when the user asks for a full/complete audit, or on a periodic cadence. This is the higher-cost, higher-coverage mode.
 
-Triggered by: no git ref given, or an explicit `--all` / "full" / "everything".
+**This is the default when the skill is invoked with no arguments.** A bare invocation means "audit everything" — run the comprehensive sweep, never a targeted scan. Also triggered by an explicit `--all` / "full" / "everything". When in doubt about scope and no ref was given, this is the intended mode.
 
 ### Targeted (after a code update)
-Audit only the doc sections whose code changed since a git ref. Use after merging/pulling work, before a release, or to keep a feature branch's docs honest. Much cheaper; the default when a ref is supplied.
+Audit only the doc sections whose code changed since a git ref. Use after merging/pulling work, before a release, or to keep a feature branch's docs honest. Much cheaper — but used *only* when an explicit git ref is supplied; it is never the no-argument default.
 
 Triggered by: a git ref argument — e.g. `HEAD~5`, `main`, a tag, `origin/main..`, or "since I started this branch".
 
@@ -94,7 +94,11 @@ Write to `audit_findings/` (create if absent):
 - `audit_findings/README.md` — methodology, the audit units, a consolidated severity-tagged summary table, and a cross-cutting "highest-impact" section.
 - `audit_findings/<unit>.md` — one file per audit unit with that auditor's full findings.
 
-This matches the existing `audit_findings/` layout. If the directory already exists from a prior run, note whether you're overwriting or appending, and confirm with the user if prior findings look unaddressed.
+**Comprehensive mode — wipe first.** A full sweep regenerates the entire findings set, so clear `audit_findings/` before writing the fresh output: delete the directory's contents (or the directory itself) and recreate it, then write. This guarantees a comprehensive run leaves nothing behind from a prior run — no orphaned `<unit>.md` for a doc or section that's no longer audited, no stale README. Do the wipe at the start of this step, after the auditors have returned, so an aborted dispatch doesn't destroy the previous findings before new ones exist.
+
+**Targeted mode — do not wipe.** A targeted scan covers only the 1–5 units whose code changed; wiping would discard findings for every doc it didn't re-audit (including a prior comprehensive sweep). Overwrite just the `<unit>.md` files this run produced, and *update* (not replace) `audit_findings/README.md` so its summary reflects both the refreshed units and the still-valid prior ones. Note in your report which units were refreshed versus carried over. (Prior findings handed to a re-validation run per §3 also live here — another reason targeted runs leave the directory intact.)
+
+This matches the existing `audit_findings/` layout.
 
 ### 6. Report and offer next step
 
