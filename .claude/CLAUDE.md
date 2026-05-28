@@ -86,6 +86,7 @@ Agent prompts live in `.claude/agents/`. Each agent has a focused responsibility
 | **Validation** | [`.claude/agents/validate.md`](.claude/agents/validate.md) | Builds, runs regression suite, runs benchmarks, runs A/B benchmark comparisons. Reports structured results. Does not modify code. |
 | **Test Authoring** | [`.claude/agents/test-author.md`](.claude/agents/test-author.md) | Writes targeted Catch2 tests adversarially against the spec. Does not modify implementation code. |
 | **Consolidation Review** | [`.claude/agents/consolidation-reviewer.md`](.claude/agents/consolidation-reviewer.md) | Reads recent diffs over a git range and reports duplication, dead code, and accumulated cruft. Does not modify code. Used before final commits in both workflows. |
+| **Documentation Auditor** | [`.claude/agents/doc-auditor.md`](.claude/agents/doc-auditor.md) | Audits one doc section against the current code and reports severity-tagged misalignments. Read-only — returns findings, writes nothing. Dispatched by the `doc-alignment-audit` skill. |
 
 ## Orchestration Model
 
@@ -95,35 +96,20 @@ When the user invokes the multi-agent workflow, follow the `multi-agent-workflow
 
 For **behavior-preserving multi-phase refactors** (regression-as-contract, no new behavior to test-author against), follow the lighter checklist in [`/resources/refactor_workflow.md`](/resources/refactor_workflow.md) instead. It skips the test-author / fix-loop machinery and makes consolidation review a first-class phase.
 
+For **auditing documentation alignment** — checking the docs against the current code, either comprehensively or scoped to what changed since a git ref — follow the `doc-alignment-audit` skill (`.claude/skills/doc-alignment-audit/SKILL.md`). Like the multi-agent workflow it dispatches sub-agents (read-only `doc-auditor` instances), so invoke it only when the user asks to audit / validate / check doc alignment or to re-check docs after a code update. It reports findings into `audit_findings/`; it does not edit docs — resolutions are a separate, user-approved pass under the Documentation Sync rules.
+
 The rules below (documentation verification, commit ownership, doc sync) apply in **both** single-agent and multi-agent modes.
-
-### Architectural Change Workflow
-
-See `.claude/skills/multi-agent-workflow/SKILL.md` for the full state machine, adversarial fix loop, decision criteria, and orchestrator dispatch rules. Invoke it only when the user explicitly asks for the multi-agent workflow.
 
 ### Orchestrator Responsibilities (always apply)
 
 **Documentation verification before every commit:**
-Before committing any changeset, the orchestrator must verify that all documentation is consistent with the code. This is a hard requirement — do not skip it. Check each of the following:
+Before committing any changeset, verify every doc the **trigger table** (§ Documentation Sync) requires for the changes in the diff. This is a hard gate.
 
-| Document | Update required when |
-|----------|----------------------|
-| `resources/gpu_architectural_spec.md` | Any architectural change: new behavior, changed semantics, modified interfaces, new instructions |
-| `resources/perf_sim_arch.md` | Any source file added, removed, renamed, or with changed responsibilities |
-| `resources/trace_and_perf_counters.md` | Any change to logging, tracing, or performance counters — new/changed trace events, counter tracks, `WarpTraceState` / `WarpRestReason` values, CLI trace flags, `Stats` fields, report formats, or Perfetto schema |
-| `AGENTS.md` — Key References | A new documentation artifact is created |
-| `AGENTS.md` — Project Structure map | Top-level directories or major layout changes |
-| `AGENTS.md` — Agent Definitions / Workflow | Agent prompts or orchestration rules change |
-| `README.md` | New top-level features, new CLI flags, new build targets, changed repo layout |
-| `resources/onboarding.md` | New concepts, new top-level directories, workflow changes, new tools or entry points |
-| `UNTESTED.md` | A change is kept but targeted tests are deferred; remove the entry when tests are committed or the change reverted |
-
-If a sub-agent's output report indicates that no spec update was needed, verify this is correct before accepting it — the sub-agent may have missed a documentation obligation.
+If a sub-agent reports that no spec update was needed, verify this against the trigger table before accepting it — the sub-agent may have missed a documentation obligation.
 
 **Git commit ownership:**
 - The orchestrator creates all commits. Sub-agents do not commit.
-- Commits must bundle the implementation, spec updates, and tests together in one atomic commit.
-- Do not commit documentation separately from the code change that motivated it.
+- Bundle the implementation, spec updates, and tests together in one atomic commit — docs ship in the same commit as the code that motivated them.
 - After a session with major changes, ensure a commit with a clear message describing the changes exists.
 
 **AGENTS.md ownership:**
@@ -139,7 +125,7 @@ The orchestrator owns `AGENTS.md`. Update it when:
 
 **Documentation must always reflect the current state of the codebase. A stale document is a bug.**
 
-This rule applies in every context — multi-agent workflow, direct implementation, and any ad-hoc change regardless of scope. There are no exceptions for "minor" changes. If code changes, the relevant documents change in the same commit.
+This rule applies in every context — multi-agent workflow, direct implementation, and any ad-hoc change regardless of scope. If code changes, the relevant documents change in the same commit.
 
 ### Document registry
 
@@ -175,14 +161,13 @@ This rule applies in every context — multi-agent workflow, direct implementati
 When making changes directly (outside the multi-agent workflow) — bug fixes, config changes, doc corrections, tooling changes, refactors — the same documentation obligations apply. The orchestrator is solely responsible for all updates since there is no implementation sub-agent.
 
 **Before starting any direct change:**
-- Read the relevant spec sections and source files. Never modify code based on assumptions.
+- Read the relevant spec sections and source files first, and base changes on what they say.
 - Identify which documents will need updating based on the trigger table above.
 
 **Before committing a direct change:**
 - Verify the build: `cmake -B build && cmake --build build -j8`.
 - Walk the trigger table and confirm every applicable document has been updated.
 - For macro structural changes (new directories, new major components, removed subsystems), explicitly check `README.md` and `resources/onboarding.md` — these are the most commonly forgotten.
-- Do not commit with a mental note to update docs later. Docs ship with the code.
 
 ---
 
@@ -191,7 +176,7 @@ When making changes directly (outside the multi-agent workflow) — bug fixes, c
 These apply to all agents and the orchestrator:
 
 - When user instructions are ambiguous, surface the options under consideration and ask for clarification rather than silently picking one.
-- Don't make assumptions about any interfaces — consult the documentation and implementation files.
+- Consult the documentation and implementation files before relying on any interface.
 - When creating a new documentation artifact, use Markdown, place it in `./resources`, and add a pointer to the Key References section of `AGENTS.md`.
 - Strictly adhere to the architectural spec. Ask before making assumptions or deviations.
 - Strictly adhere to the coding standard documentation (`/resources/cpp_coding_standard.md`). Cross-stage accessors in the timing model follow the prefix / postfix / polarity rules documented in `/resources/cpp_coding_standard.md` § Cross-stage accessor naming; the rationale and per-boundary inventory are in `/resources/timing_discipline.md`.

@@ -22,8 +22,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   unzip \
   jq \
   nano \
-  nodejs \
-  npm \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # --- Project-specific packages ---
@@ -83,6 +81,8 @@ RUN sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master
   echo "alias dangerclaude='claude --dangerously-skip-permissions'" >> /home/$USERNAME/.zshrc && \
   echo '{"skipDangerousModePermissionPrompt": true}' > /home/$USERNAME/.claude/settings.local.json
 
-ENV NPM_CONFIG_PREFIX=/home/$USERNAME/.npm-global
-ENV PATH=$PATH:/home/$USERNAME/.npm-global/bin
-RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
+# Claude Code: self-contained native build (no Node.js runtime required).
+# install.sh accepts stable | latest | <version> as its target argument and
+# sets up the launcher under ~/.local/bin via the binary's `install` subcommand.
+ENV PATH=$PATH:/home/$USERNAME/.local/bin
+RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_CODE_VERSION}"

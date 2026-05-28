@@ -22,7 +22,7 @@ A single streaming multiprocessor (SM) executing SIMT warps of 32 threads, using
 - **RISC-V RV32IM** (32-bit integer base + multiply/divide extension), plus a minimal identity-CSR read subset of Zicsr (`CSRRS rd, csr, x0` for `warp_id` / `lane_id` / `num_warps` only — see §6.4).
 - **Divide-by-zero** follows standard RV32M behavior: `DIV` / `DIVU` by zero return all-ones (`−1` signed, `2^32−1` unsigned); `REM` / `REMU` by zero return the dividend. No exception or panic is triggered. Software that needs to trap on zero divisors should check explicitly before dividing.
 - **Signed-overflow corner.** The `INT32_MIN / -1` case follows RV32M: `DIV` returns `INT32_MIN`; `REM` returns 0.
-- **Unsupported instruction note:** `FENCE` is not supported in Phase 1. Software must not rely on it for ordering or synchronization in this machine model.
+- **`FENCE` note:** `FENCE` decodes to a recognized instruction and executes as a **NOP**. On a single-hart, in-order machine with no speculative reordering of memory accesses, there is nothing to fence, so the RV32I-compliant behavior is a no-op. Software may emit `FENCE` (e.g., from a stock compiler/runtime) without it being rejected, but it has no ordering effect in this machine model.
 
 ### 2.2 Custom Extension: Packed INT8 Dot-Product Accumulate
 
@@ -122,9 +122,9 @@ ADD      r3, r3, r5        # r3 = interpolated result
 | Parameter              | Value                  | Notes                                |
 |------------------------|------------------------|--------------------------------------|
 | Warp size              | 32 threads             | Fixed                                |
-| Resident warps per SM  | 4–8                    | Parameterizable; start with 4        |
+| Resident warps per SM  | 4–8 (target)           | Parameterizable; start with 4. The recommended operating range is 4–8, but the simulator's `num_warps` validator accepts the full `[1, MAX_WARPS]` range (`MAX_WARPS = 8`), so a single-warp config is legal for testing |
 | Registers per thread   | 32 × 32-bit            | Matches RV32I register file          |
-| Register file total    | 16–32 KB               | Scales with warp count               |
+| Register file total    | 16–32 KB (logical)     | Scales with active warp count. The simulator always allocates the full `MAX_WARPS × 32 × 32 × 4 = 32 KB` flat array regardless of `num_warps`; only the active warps' banks are used |
 
 ---
 
@@ -300,13 +300,16 @@ A single-bit global `panic` wire connects all potential panic sources to the SM 
 
 #### 4.8.3 Panic Cause Codes
 
-Cause codes occupy the full 32-bit `PANIC_CAUSE` register. Values 0x0000_0000 through 0x0000_00FF are reserved for hardware-defined causes (none in Phase 1; reserved for future use). Values 0x0000_0100 and above are available for software use.
+Cause codes occupy the full 32-bit `PANIC_CAUSE` register. Values 0x0000_0000 through 0x0000_00FF are reserved for hardware-defined causes. Values 0x0000_0100 and above are available for software use.
 
 | Code                       | Source   | Meaning                                               |
 |----------------------------|----------|-------------------------------------------------------|
 | 0x0000_0000                | Software | Generic / unspecified panic (software did not set r31) |
-| 0x0000_0001–0x0000_00FF    | —        | Reserved for future hardware-defined causes            |
+| 0x0000_0002                | Hardware | Illegal / unrecognized instruction (see note below)   |
+| other 0x0000_0001–0x0000_00FF | —     | Reserved for future hardware-defined causes            |
 | ≥ 0x0000_0100              | Software | Application-defined                                   |
+
+> *Illegal-instruction panic (cause `0x2`).* The functional model latches a panic with cause `0x2` when it executes an instruction that decodes to `INVALID` (an unrecognized opcode). This is the one hardware-defined cause implemented in Phase 1. **Model-divergence caveat:** the timing model does not currently raise this panic — `INVALID` is enrolled into the instruction buffer with no execution unit and retired silently, so cycle-accurate runs do not halt on an illegal instruction the way the functional model does. The two paths are reconciled by the functional model being the source of truth for architectural state; the timing-model drop is a known gap, not a contract.
 
 To trigger a panic with a meaningful cause code, software writes the cause value to register `r31` before executing EBREAK:
 
@@ -375,12 +378,12 @@ Each resident warp owns a dedicated **load gather buffer** that assembles the 32
 |-------------------|------------------------------------|
 | Size              | 4 KB (parameterizable)             |
 | Associativity     | Direct-mapped                      |
-| Line size         | 128 bytes                          |
+| Line size         | 128 bytes (fixed — `SimConfig::validate()` rejects any other value in Phase 1) |
 | Write policy      | Write-through + write-allocate     |
 | Allocation policy | Allocate on any miss (read or write) |
 | MSHRs             | Parameterizable (default: 4)       |
 
-**Read hit:** Cache line is present. The cache extracts the bytes for each lane indicated by the incoming request's lane mask (using per-lane byte offsets within the line) and writes the extracted values into the requesting warp's gather buffer (§5.2.1) in a single write. Because all values in a single hit-path write come from the one line being extracted, any number of slots from 1 to 32 can be populated in that one cycle — 32 for a fully-coalesced hit, 1 for a single-lane serialized probe, a subset for a Phase 2 partial-coalesced hit. The hit path contends with the fill path for the gather buffer's single write port; on conflict the hit path stalls one cycle. Hit extraction itself may be pipelined over multiple cycles (parameterizable); all that is required architecturally is that the slots are written atomically when extraction completes.
+**Read hit:** Cache line is present. The cache extracts the bytes for each lane indicated by the incoming request's lane mask (using per-lane byte offsets within the line) and writes the extracted values into the requesting warp's gather buffer (§5.2.1) in a single write. Because all values in a single hit-path write come from the one line being extracted, any number of slots from 1 to 32 can be populated in that one cycle — 32 for a fully-coalesced hit, 1 for a single-lane serialized probe, a subset for a Phase 2 partial-coalesced hit. The hit path contends with the fill path for the gather buffer's single write port; on conflict the hit path stalls one cycle. Hit extraction is single-cycle in the current simulator (the slots are written atomically the cycle the hit resolves); the architectural contract only requires atomic write at extraction completion, so a multi-cycle pipelined extraction would be a conforming Phase 2 change but is not parameterized today.
 
 **Read miss:** A free MSHR is allocated (see §5.3.1). The request is sent to external memory via the memory interface (§5.6). The MSHR records which warp, which gather-buffer slots, and which byte offsets are waiting on the fill, so that the fill path can deposit the extracted values into the correct gather buffer. The requesting warp's destination register was marked pending in the scoreboard at load issue and remains pending until the gather buffer's writeback commits; the warp continues executing non-dependent instructions (stall-on-use).
 
@@ -513,7 +516,9 @@ The SM connects to external memory (DDR3 on the DE-10 Nano FPGA board; DDR4 is a
 
 **Bus protocol:** Avalon Memory-Mapped for Phase 1, targeting Intel/Altera FPGA memory controller IP. The interface is isolated behind a **bus wrapper module** (`mem_bus_wrapper`) so the protocol can be swapped (e.g., to AXI4 for Xilinx) by replacing only the wrapper, with no changes to SM-internal logic.
 
-**Interface signals (SM side of wrapper):**
+> *Not modeled in the C++ simulator.* The `mem_bus_wrapper` module and the Avalon signal table below are the **planned RTL bus surface** and do not exist in the C++ performance simulator. The actual SM-side surface is the C++ abstract class `ExternalMemoryInterface` (`set_next_read_request`, `set_next_write_request`, `next_request_stall`, `evaluate`, `commit`, `is_idle`, `current_has_response` / `current_response_front` / `stage_response_pop`, `current_has_write_ack` / `current_write_ack_front` / `stage_write_ack_pop`, `write_ack_count`), detailed under "Simulator memory backends" below. Note also that the simulator carries **read fills and write acks on two separate channels** — the single `mem_resp_*` read-data port in the table is the planned RTL form; the C++ model adds an explicit write-ack channel (§5.3.3). Burst/chunk conversion is **not** done by a wrapper in the simulator: the `DRAMSim3Memory` backend chunks each 128-byte line into `chunks_per_line` DRAMSim3 transactions itself; the `fixed` backend transfers a whole line in one event.
+
+**Interface signals (SM side of wrapper — planned RTL):**
 
 | Signal              | Direction | Width          | Description                                    |
 |---------------------|-----------|----------------|------------------------------------------------|
@@ -524,14 +529,15 @@ The SM connects to external memory (DDR3 on the DE-10 Nano FPGA board; DDR4 is a
 | `mem_req_wdata`     | Out       | Cache line width | Write data (one cache line)                   |
 | `mem_resp_valid`    | In        | 1              | Read data available                            |
 | `mem_resp_data`     | In        | Cache line width | Read data (one cache line)                    |
+| `mem_writeack_valid`| In        | 1              | Write-through completion ack (modeled as a separate channel in the C++ simulator; see §5.3.3) |
 
-- Transactions are **cache-line granularity** (128 bytes). The wrapper handles burst conversion to match the external memory controller's native burst size.
+- Transactions are **cache-line granularity** (128 bytes). In RTL the wrapper would handle burst conversion to match the external memory controller's native burst size; in the C++ simulator the chunking lives in the DRAMSim3 backend (see note above).
 - Valid/ready handshake: the SM asserts `req_valid` with address and data; it holds until `req_ready` is asserted. Responses return asynchronously via `resp_valid`.
 - The wrapper module translates this simple interface to the target bus protocol (Avalon burst transactions, AXI4 AR/AW/R/W/B channels, etc.).
 
 **Simulation defaults:** External memory latency is parameterizable (default: **17 cycles**). External memory size is parameterizable (default: **64 MB**). The 17-cycle default is calibrated to the weighted-mean DRAMSim3 read latency observed across the workload benchmark suite under the DE-10 Nano DDR3-800 config, so the fixed backend approximates the DDR3 backend's average per-request cost on representative workloads. Re-run the calibration if the suite or the DDR3 config changes materially.
 
-**Simulator memory backends.** The performance simulator selects between two backends behind the same `ExternalMemoryInterface` (`set_next_read_request`, `set_next_write_request`, `next_request_stall`, `evaluate`, `commit`, `is_idle`, `current_has_response`, `get_response`, `current_has_write_ack`, `get_write_ack`, `write_ack_count`, plus the test-direct `submit_read`/`submit_write` for backend-isolation tests) via `SimConfig::memory_backend`. Read fills are delivered on the `current_has_response`/`get_response` channel; write acks are delivered on the **separate** `current_has_write_ack`/`get_write_ack` channel (§5.3.3) — the cache drains it unconditionally, one ack per cycle. The cache stages requests via the REGISTERED `set_next_*_request` setters, gated on the COMBINATIONAL backward `next_request_stall()` (DRAMSim3 raises it when its write-region FIFO is at capacity; FixedLatencyMemory hardwires it false). `commit()` flips next_*_request_ → current_*_request_; the next `evaluate()` admits to `in_flight_`.
+**Simulator memory backends.** The performance simulator selects between two backends behind the same `ExternalMemoryInterface` (`set_next_read_request`, `set_next_write_request`, `next_request_stall`, `evaluate`, `commit`, `is_idle`, `current_has_response`, `current_response_front`, `stage_response_pop`, `current_has_write_ack`, `current_write_ack_front`, `stage_write_ack_pop`, `write_ack_count`, plus the test-direct `submit_read`/`submit_write` for backend-isolation tests) via `SimConfig::memory_backend`. Read fills are delivered on the `current_has_response` / `current_response_front` / `stage_response_pop` channel; write acks are delivered on the **separate** `current_has_write_ack` / `current_write_ack_front` / `stage_write_ack_pop` channel (§5.3.3) — the cache drains it unconditionally, one ack per cycle. The cache stages requests via the REGISTERED `set_next_*_request` setters, gated on the COMBINATIONAL backward `next_request_stall()` (DRAMSim3 raises it when its write-region FIFO is at capacity; FixedLatencyMemory hardwires it false). `commit()` flips next_*_request_ → current_*_request_; the next `evaluate()` admits to `in_flight_`.
 
 - **`fixed`** (default): `FixedLatencyMemory`. Every request completes after exactly `external_memory_latency_cycles`, FIFO-ordered. Used by all unit tests so cycle counts are predictable.
 - **`dramsim3`**: `DRAMSim3Memory`, a thin wrapper around upstream DRAMSim3 (`umd-memsys/DRAMsim3`, vendored via `FetchContent`). Configured by `dramsim3_config_path`; the canonical config for the DE-10 Nano target is `sim/configs/dram/DDR3_4Gb_x16_800.ini` (DDR3-800, 1 GB, x16 device, 32-bit fabric bus, BL8). Used by performance benchmarks once selected (see step 8 of the integration plan).
@@ -561,6 +567,8 @@ The two backends share `MemoryResponse` semantics so the cache code is agnostic 
 ## 6. Host Interface and Kernel Launch
 
 The SM is controlled by an external host CPU (soft-core on FPGA or external processor) via a **memory-mapped control/status register (CSR) block** accessible over a simple bus (Avalon-MM slave or AXI4-Lite slave, matching the platform).
+
+> *Not modeled in the C++ simulator.* This entire section describes the **planned RTL host surface** — the CSR register map (§6.1), the CSR-driven launch handshake (§6.2), the `STATUS` register, `CTRL.RESET` (§6.6), the `PANIC_LANE` register, and the DMA engine (§6.7) **do not exist in the C++ performance simulator**. None of these CSRs, the DMA state machine, or a `TimingModel::reset()` path are implemented. Instead, the runner (`runner/src/backends/perf_sim_backend.cpp`) emulates kernel launch directly: it constructs a `FunctionalModel`, calls `load_image()` / `load_lookup_table()` (a synchronous `memcpy`-style load, not a DMA burst sequence), calls `init_kernel()` to preload arguments and PCs, constructs a `TimingModel`, and runs to completion while polling `FunctionalModel::is_warp_active()` / `is_panicked()` rather than a `STATUS` register. Panic diagnostics surface as `panic_warp` / `panic_pc` / `panic_cause` (no lane — see §4.8.3 and Appendix B.2). Reset is achieved by constructing a fresh model, not by a `CTRL.RESET` write. Treat §6 as the hardware-realization contract for when the host interface is built in RTL; the simulator's direct-call launch path is the current reality.
 
 ### 6.1 Control/Status Register Map
 
@@ -662,6 +670,8 @@ A simple DMA engine transfers data from external memory into on-chip BRAMs (inst
 
 ---
 
+## 7. Register File
+
 - **32 banks**, one per thread lane in a warp. Thread lane N in every warp maps to bank N.
 - Each bank provides **2 read ports + 1 write port** (via BRAM replication — an FPGA-synthesis implementation detail).
 - Each bank stores all warps' copies of its thread lane's registers. Bank address = {warp_id, register_index}.
@@ -721,7 +731,7 @@ The following features are explicitly deferred:
 | Special function units (SFU)     | Replaced by lookup tables                                            |
 | Divergence handling / reconvergence stack | Adds significant control complexity                         |
 | Multiple SMs / inter-SM fabric   | Single SM first; multi-SM is a scaling exercise                       |
-| Hardware-triggered panic sources | Phase 1 panic is software-only (EBREAK); cause codes 0x01–0xFF reserved for future hardware faults (e.g., illegal instruction, watchdog timeout) |
+| Most hardware-triggered panic sources | Phase 1 panic is primarily software-driven (EBREAK). The one exception implemented is the illegal-instruction panic (cause `0x2`) in the functional model, per §4.8.3. Other cause codes 0x01–0xFF (e.g., watchdog timeout) remain reserved for future hardware faults |
 
 ---
 
@@ -756,7 +766,7 @@ All architectural questions have been resolved. This appendix records the resolu
 - ~~Lookup-table instruction~~ → Resolved: TLOOKUP custom instruction in custom-1 opcode space, I-type encoding, dedicated functional unit, pipelined dual-port BRAM with 17-cycle warp latency, host-loaded BRAM (§2.3).
 - ~~VDOT8 overflow behavior~~ → Resolved: wrapping (2's complement), consistent with RV32I convention; software manages range (§2.2).
 - ~~VDOT8 encoding details~~ → Resolved: R-type in custom-0, funct7=0000000, funct3=000 (§2.2).
-- ~~DSP slice packing for VDOT8~~ → Moved to FPGA Implementation Notes (physical mapping detail, not architecture).
+- ~~DSP slice packing for VDOT8~~ → Resolved: left as an FPGA-synthesis implementation detail (physical mapping, not architecture); see the §2.2 note. There is no separate "FPGA Implementation Notes" document.
 - ~~DMA engine details~~ → Resolved: simple state machine, 32-byte fixed bursts, no FIFO, exclusive memory access before kernel launch (§6.7).
 - ~~Read-after-write across cache misses~~ → Resolved: same-line MSHR merging (§5.3.1) serializes loads behind outstanding store misses on the same line. Combined with write-allocate, this eliminates the RAW hazard across cache misses (§5.3, §5.4).
 - ~~EBREAK / panic behavior~~ → Resolved: EBREAK triggers whole-SM panic with diagnostic latch (warp, lane, PC, cause). Software convention: r31 holds cause code. Divide-by-zero follows stock RV32M (no panic). Panic wire extensible for future hardware sources (§4.8).

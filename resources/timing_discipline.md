@@ -151,6 +151,15 @@ COMBINATIONAL-backward edges in the model are:
 - `WritebackArbiter::next_busy()` — read by `PanicController` via the
   wired drained-query callable, and post-commit by
   `TimingModel::pipeline_drained()` / `execution_units_drained()` (row 14).
+  Its body ORs a `Wire<bool> busy_` term (driven at the end of
+  `WritebackArbiter::evaluate()` when a winner is picked) with a post-commit
+  scan of each source's `current_has_result()`. The Wire term is what makes
+  this COMBINATIONAL-backward and is load-bearing: a source's
+  `current_has_result()` read *after commit* can be true for a result the
+  source produced this cycle that the arbiter could not consume until next
+  tick — so a committed-state scan alone would report "drained" one cycle
+  early. The same-cycle `busy_` Wire closes that gap (see
+  `writeback_arbiter.cpp` `next_busy()`).
 - `L1Cache::next_stalled()` and `next_stall_reason()` — read by
   `CoalescingUnit` for the same-cycle back-pressure classification, and
   by trace-only consumers post-commit (rows 9, 10).
