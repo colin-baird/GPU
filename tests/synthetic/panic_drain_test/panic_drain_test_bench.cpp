@@ -20,10 +20,11 @@ namespace {
 // Spec §4.6: DIVIDE is variable-latency. The kernel issues one DIV
 // (x10 = 1000000 / 3, signed) that must still be in the divide unit when
 // EBREAK reaches decode. Its busy duration is the data-dependent radix-2
-// early-out iteration count, NOT a fixed 32 — see divide_iterations.h /
-// DivideUnit::compute_iterations. For 1000000 / 3 this is 19 iterations.
+// leading-zero-skip iteration count msb(|dividend|)+1 (divisor-independent),
+// NOT a fixed 32 — see divide_iterations.h / DivideUnit::compute_iterations.
+// For dividend 1000000 this is msb(1000000)+1 = 20 iterations.
 const uint32_t kDivBusyCycles =
-    gpu_sim_bench::divide_iterations(1000000, 3, /*is_signed=*/true);
+    gpu_sim_bench::divide_iterations(1000000, /*is_signed=*/true);
 // Spec §4.8.1 panic drain bound (PanicController::MAX_DRAIN_CYCLES).
 constexpr uint32_t kMaxDrainCycles = 32;
 // Software panic cause (spec §4.8.3 reserves 0x100+ for software use).
@@ -141,7 +142,7 @@ int main(int argc, char* argv[]) {
         // span includes 1 latch + drain + 1 halt.
         const bool ok_drain_bound  = panic_span <= (kMaxDrainCycles + 2);
         // The DIV's busy_cycles counter must equal its variable-latency
-        // operand iteration count (spec §4.6); 1000000 / 3 -> 19. Drain
+        // operand iteration count (spec §4.6); dividend 1000000 -> 20. Drain
         // neither truncates nor extends it.
         const bool ok_div_busy     = stats.div_stats.busy_cycles == kDivBusyCycles;
 

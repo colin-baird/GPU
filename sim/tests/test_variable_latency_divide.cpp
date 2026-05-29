@@ -35,9 +35,13 @@ namespace {
 
 // Build a DispatchInput for a DIVIDE op directly (no decoder dependency for
 // the operands). `op` selects signed/unsigned via decoded.muldiv_op; the
-// per-lane operands are filled into trace.div_dividend / trace.div_divisor.
-// All 32 lanes get the same operands unless `mixed` overrides specific lanes.
-DispatchInput make_div_input(MulDivOp op, uint32_t dividend, uint32_t divisor,
+// per-lane operand is filled into trace.div_dividend. The divisor argument is
+// retained ONLY for test readability/derivation comments — the new early-out
+// formula is DIVISOR-INDEPENDENT, TraceEvent.div_divisor has been removed, and
+// the timing count never inspects it. All 32 lanes get the same dividend unless
+// a caller overrides specific lanes.
+DispatchInput make_div_input(MulDivOp op, uint32_t dividend,
+                             [[maybe_unused]] uint32_t divisor,
                              uint8_t rd = 5, uint32_t warp_id = 0) {
     DispatchInput in;
     in.decoded.muldiv_op = op;
@@ -51,7 +55,6 @@ DispatchInput make_div_input(MulDivOp op, uint32_t dividend, uint32_t divisor,
     in.trace.pc = 0;
     for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
         in.trace.div_dividend[lane] = dividend;
-        in.trace.div_divisor[lane] = divisor;
         in.trace.results[lane] = 0xDEAD0000u + lane;  // arbitrary; oracle value
     }
     return in;
@@ -99,101 +102,126 @@ uint32_t iters_for(MulDivOp op, uint32_t dividend, uint32_t divisor) {
 
 // ---------------------------------------------------------------------------
 // T1 — variable divide latency = clamp(max over lanes of iters(lane), 1, 32).
-//   iters(lane) = max(1, msb(|dvd|) - msb(|dvr|) + 1).
+//   NEW leading-zero-skip FSM formula (spec §4.6, divisor-INDEPENDENT):
+//     iters(lane) = msb(|dividend|) + 1     (number of significant dividend bits)
+//     dividend == 0 -> 1                     (msb_index(0)==0, so 0+1==1)
+//   Signed DIV/REM use the dividend MAGNITUDE; unsigned DIVU/REMU use the raw
+//   dividend. The divisor is NEVER inspected. Div-by-zero is NOT special-cased.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("DivideUnit: divisor==0 takes the full 32 iterations", "[divide][timing]") {
-    // Spec §4.6: "a zero divisor takes the full 32 iterations (the quotient is
-    // all-ones, so the divider emits all 32 bits)". Independent: special-cased
-    // to kMaxDivideIterations = 32, irrespective of dividend magnitude.
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/123456, /*dvr=*/0) == 32);
+TEST_CASE("DivideUnit: div-by-zero is NOT special-cased, takes dividend-driven count",
+          "[divide][timing]") {
+    // NEW spec §4.6: "Division by zero is not special-cased in the latency
+    // model — the FSM iterates over the dividend regardless." The OLD formula
+    // forced 32 for any div-by-zero; that is GONE.
+    //   5 / 0   : msb(5) = msb(0b101) = 2 -> 2+1 = 3   (NOT 32)
+    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/5, /*dvr=*/0) == 3);
+    //   1000000 / 0 : msb(1000000) = 19 (2^19=524288 <= 1000000 < 2^20) -> 20
+    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/1000000, /*dvr=*/0) == 20);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 123456, 0), 32);
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 5, 0), 3);
 }
 
 TEST_CASE("DivideUnit: dividend==0 takes exactly 1 iteration", "[divide][timing]") {
-    // Spec §4.6: "a zero dividend takes 1". msb path bypassed by the dvd==0
-    // special case -> 1.
+    // Spec §4.6: "a zero dividend takes 1". The dvd==0 special case -> 1
+    // (msb_index(0)==0 path: 0+1 == 1). Divisor is irrelevant.
     REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7) == 1);
     Stats stats;
     DivideUnit div(stats);
     latency_to_result(div, make_div_input(MulDivOp::DIVU, 0, 7), 1);
 }
 
-TEST_CASE("DivideUnit: |dividend| < |divisor| takes exactly 1 iteration", "[divide][timing]") {
-    // Spec §4.6: "|dividend| < |divisor| takes 1 (quotient 0)".
-    // 3/7: msb(3)=1, msb(7)=2 -> 1-2+1 = 0 -> max(1,0) = 1.
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/3, /*dvr=*/7) == 1);
+TEST_CASE("DivideUnit: 3/7 takes 2 iterations (divisor magnitude is ignored)",
+          "[divide][timing]") {
+    // OLD formula returned 1 here ("|dividend| < |divisor|" early-out). NEW
+    // divisor-independent formula: msb(3) = msb(0b11) = 1 -> 1+1 = 2. The fact
+    // that |dividend| < |divisor| no longer matters at all.
+    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/3, /*dvr=*/7) == 2);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 3, 7), 1);
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 3, 7), 2);
 }
 
-TEST_CASE("DivideUnit: wide unsigned ratio forces exactly 32 iterations", "[divide][timing]") {
-    // DIVU 0x80000000 / 1: msb(0x80000000)=31, msb(1)=0 -> 31-0+1 = 32.
-    // Confirms the early-out reaches the clamp ceiling via the formula (NOT via
-    // the div-by-zero special case).
+TEST_CASE("DivideUnit: iteration count is divisor-INDEPENDENT (adversarial)",
+          "[divide][timing]") {
+    // Pins the central NEW behavior: two divides with the SAME dividend but
+    // very different divisors MUST yield the SAME iteration count. A regression
+    // to the OLD formula (which subtracted msb(|divisor|)) would diverge here:
+    //   OLD 1000/2  : msb(1000)=9, msb(2)=1   -> 9-1+1 = 9
+    //   OLD 1000/999: msb(1000)=9, msb(999)=9 -> 9-9+1 = 1
+    // NEW: both depend only on the dividend.
+    //   msb(1000) = 9 (2^9=512 <= 1000 < 2^10=1024) -> 9+1 = 10
+    const uint32_t a = iters_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/2);
+    const uint32_t b = iters_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/999);
+    REQUIRE(a == 10);
+    REQUIRE(b == 10);
+    REQUIRE(a == b);  // explicit divisor-independence
+    // A third divisor at the extreme (0) must STILL match — div-by-zero is no
+    // longer special-cased, so it is also dividend-driven.
+    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/0) == 10);
+}
+
+TEST_CASE("DivideUnit: wide unsigned dividend forces exactly 32 iterations", "[divide][timing]") {
+    // DIVU 0x80000000 / 1: msb(0x80000000)=31 -> 31+1 = 32. Confirms the
+    // early-out reaches the clamp ceiling for a 32-significant-bit dividend.
     REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/0x80000000u, /*dvr=*/1) == 32);
     Stats stats;
     DivideUnit div(stats);
     latency_to_result(div, make_div_input(MulDivOp::DIVU, 0x80000000u, 1), 32);
 }
 
-TEST_CASE("DivideUnit: signed 10/2 takes 3 iterations", "[divide][timing]") {
-    // Spec §4.6: signed DIV uses magnitudes. |10|=0b1010 msb=3, |2| msb=1 ->
-    // 3-1+1 = 3.
-    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/10, /*dvr=*/2) == 3);
+TEST_CASE("DivideUnit: signed 10/2 takes 4 iterations", "[divide][timing]") {
+    // Spec §4.6: signed DIV uses the dividend magnitude. |10| = 0b1010 -> msb=3
+    // -> 3+1 = 4. (OLD divisor-dependent formula gave 3.) Divisor 2 ignored.
+    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/10, /*dvr=*/2) == 4);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIV, 10, 2), 3);
+    latency_to_result(div, make_div_input(MulDivOp::DIV, 10, 2), 4);
 }
 
-TEST_CASE("DivideUnit: signed 100/3 takes 6 iterations", "[divide][timing]") {
-    // |100| = 0b1100100 -> msb=6; |3| = 0b11 -> msb=1; 6-1+1 = 6.
-    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/100, /*dvr=*/3) == 6);
+TEST_CASE("DivideUnit: signed 100/3 takes 7 iterations", "[divide][timing]") {
+    // |100| = 0b1100100 -> msb=6 -> 6+1 = 7. (OLD formula gave 6.) Divisor 3
+    // ignored.
+    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/100, /*dvr=*/3) == 7);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIV, 100, 3), 6);
+    latency_to_result(div, make_div_input(MulDivOp::DIV, 100, 3), 7);
 }
 
 TEST_CASE("DivideUnit: signed INT_MIN magnitude uses msb 31 (32 iterations)", "[divide][timing]") {
-    // Spec §4.6: "signed ops use operand magnitudes ... |INT_MIN| fits in 64
-    // bits with msb = 31". INT_MIN / -1: |INT_MIN|=0x80000000 msb=31, |-1|=1
-    // msb=0 -> 31-0+1 = 32. INT_MIN / 1: same -> 32.
+    // Spec §4.6: "signed ops use the dividend magnitude ... |INT_MIN| fits in 64
+    // bits with msb = 31". |INT_MIN| = 0x80000000 -> msb=31 -> 31+1 = 32.
+    // Divisor-independent, so any divisor gives 32.
     // INT_MIN / -1.
     REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/0x80000000u, /*dvr=*/0xFFFFFFFFu) == 32);
     // INT_MIN / 1.
     REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/0x80000000u, /*dvr=*/1) == 32);
 }
 
-TEST_CASE("DivideUnit: unsigned vs signed interpretation differs on a negative-bit operand",
+TEST_CASE("DivideUnit: unsigned vs signed interpretation differs on a sign-bit dividend",
           "[divide][timing]") {
-    // 0x80000000 / 0x40000000.
-    //   DIVU (raw): msb(0x80000000)=31, msb(0x40000000)=30 -> 31-30+1 = 2.
-    //   DIV (signed magnitudes): |0x80000000|=2^31 msb=31,
-    //       |0x40000000| (positive, =2^30) msb=30 -> 31-30+1 = 2.
-    // Both give 2 here, so to actually distinguish signed vs unsigned, use a
-    // divisor whose sign bit is set: 0xC0000000.
-    //   raw value 0xC0000000 -> msb=31.
-    //   signed magnitude |-(2^30)| = 0x40000000 -> msb=30.
-    // dvd = 0x80000000:
-    //   DIVU: msb(0x80000000)=31, msb(0xC0000000)=31 -> 31-31+1 = 1.
-    //   DIV : |0x80000000|=2^31 msb=31, |0xC0000000|=2^30 msb=30 -> 31-30+1 = 2.
-    REQUIRE(iters_for(MulDivOp::DIVU, 0x80000000u, 0xC0000000u) == 1);
-    REQUIRE(iters_for(MulDivOp::DIV, 0x80000000u, 0xC0000000u) == 2);
+    // The divisor no longer matters; what distinguishes DIV from DIVU is how the
+    // DIVIDEND is interpreted. Use dividend 0xC0000000:
+    //   DIVU (raw): msb(0xC0000000) = 31 -> 31+1 = 32.
+    //   DIV (signed magnitude): 0xC0000000 == -(2^30), |.| = 0x40000000 = 2^30
+    //       -> msb=30 -> 30+1 = 31.
+    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/0xC0000000u, /*dvr=*/123) == 32);
+    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/0xC0000000u, /*dvr=*/123) == 31);
 }
 
 TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divide][timing]") {
     // Spec §4.6: "The per-warp latency is the max iteration count across the 32
-    // lanes." Lane 0 = 100/3 (6 iters), lane 1 = 0x80000000/1 (32 iters, the
-    // max), all other lanes = 10/2 (3 iters). Warp latency = max = 32.
-    // A bug that read only lane 0, or averaged, would give 6 (or some lower
-    // value) and trip the REQUIRE.
+    // lanes." NEW divisor-independent per-lane counts:
+    //   lane 0   = 100        -> msb=6  -> 7
+    //   lane 1   = 0x80000000 -> msb=31 -> 32  (the max)
+    //   lanes 2+ = 10         -> msb=3  -> 4
+    // Warp latency = max = 32. A bug that read only lane 0, or averaged, would
+    // give 7 (or some lower value) and trip the REQUIRE.
     auto mixed = [] {
-        auto in = make_div_input(MulDivOp::DIVU, /*dvd=*/10, /*dvr=*/2);
-        in.trace.div_dividend[0] = 100;          in.trace.div_divisor[0] = 3;    // 6
-        in.trace.div_dividend[1] = 0x80000000u;  in.trace.div_divisor[1] = 1;    // 32
+        auto in = make_div_input(MulDivOp::DIVU, /*dvd=*/10, /*dvr=*/0);
+        in.trace.div_dividend[0] = 100;          // -> 7
+        in.trace.div_dividend[1] = 0x80000000u;  // -> 32
         return in;
     };
 
@@ -212,21 +240,21 @@ TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divid
 
 TEST_CASE("DivideUnit: short divide does NOT report a result before its cycle", "[divide][timing]") {
     // Strong negative-space test that fails if divide were stubbed to 0 cycles.
-    // 100/3 -> 6 iterations. The result must be absent on cycles 1..5 and
-    // present on cycle 6.
+    // 100/3 -> msb(100)+1 = 7 iterations. The result must be absent on cycles
+    // 1..6 and present on cycle 7.
     Stats stats;
     DivideUnit div(stats);
     auto in = make_div_input(MulDivOp::DIV, 100, 3);
     div.accept(in, 0);
-    for (uint32_t i = 0; i < 5; ++i) {
-        REQUIRE_FALSE(div.current_has_result());  // cycles 1..5: not ready
+    for (uint32_t i = 0; i < 6; ++i) {
+        REQUIRE_FALSE(div.current_has_result());  // cycles 1..6: not ready
         div.evaluate();
         div.commit();
     }
-    REQUIRE_FALSE(div.current_has_result());  // still not ready entering cycle 6
+    REQUIRE_FALSE(div.current_has_result());  // still not ready entering cycle 7
     div.evaluate();
     div.commit();
-    REQUIRE(div.current_has_result());  // cycle 6: ready
+    REQUIRE(div.current_has_result());  // cycle 7: ready
 }
 
 // ---------------------------------------------------------------------------

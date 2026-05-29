@@ -41,8 +41,13 @@ uint32_t encode_div(uint32_t rd, uint32_t rs1, uint32_t rs2) {
 }
 
 // Build a DispatchInput-style WarpTrace operand set for a DIV with a known
-// iteration count (used to drive a wired DivideUnit). dvd=0/dvr=7 -> 1 iter.
-DispatchInput make_div_input(uint8_t rd, uint32_t dvd, uint32_t dvr,
+// iteration count (used to drive a wired DivideUnit). The count depends ONLY on
+// the dividend now (NEW divisor-independent formula, spec §4.6): dvd=0 -> msb
+// path bypassed -> 1 iter; dvd=1 -> msb(1)=0 -> 1 iter. The `dvr` argument is
+// retained only for derivation readability — TraceEvent.div_divisor is gone and
+// the timing count never inspects it.
+DispatchInput make_div_input(uint8_t rd, uint32_t dvd,
+                             [[maybe_unused]] uint32_t dvr,
                              uint32_t warp_id = 0) {
     DispatchInput in;
     in.decoded.muldiv_op = MulDivOp::DIVU;
@@ -53,7 +58,6 @@ DispatchInput make_div_input(uint8_t rd, uint32_t dvd, uint32_t dvr,
     in.trace.warp_id = warp_id;
     for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
         in.trace.div_dividend[lane] = dvd;
-        in.trace.div_divisor[lane] = dvr;
     }
     return in;
 }
@@ -166,10 +170,13 @@ TEST_CASE("WarpScheduler: DIV blocked while the wired divide unit is busy",
     DivideUnit div(f.stats);
     f.scheduler->set_divide_unit(&div);
 
-    // Put the divide unit into a long-running busy state: accept a 32-iteration
-    // op (div-by-zero). current_busy() == busy_.current() must read true after
-    // a commit latches the accept.
-    div.accept(make_div_input(/*rd=*/5, /*dvd=*/1, /*dvr=*/0), 0);
+    // Put the divide unit into a busy state. The exact iteration count is
+    // irrelevant to this gate (we only need busy_ asserted); accept() sets
+    // busy_=true unconditionally, and a commit latches it. current_busy() ==
+    // busy_.current() must read true afterward. (Operands chosen for clarity:
+    // dvd=0x80000000 -> msb 31 -> 32 iters under the NEW formula, i.e. a genuine
+    // long-running op; the divisor is ignored.)
+    div.accept(make_div_input(/*rd=*/5, /*dvd=*/0x80000000u, /*dvr=*/0), 0);
     div.commit();
     REQUIRE(div.current_busy());
 

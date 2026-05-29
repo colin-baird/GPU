@@ -32,42 +32,28 @@ uint64_t signed_magnitude(uint32_t raw) {
 }  // namespace
 
 uint32_t DivideUnit::compute_iterations(const DispatchInput& input) {
-    // Radix-2 early-out, computed timing-side. All 32 lanes are active (the
-    // spec has no divergence). For each lane:
-    //   divisor == 0           -> kMaxDivideIterations (quotient all-ones; the
-    //                             divider emits all 32 bits; matches RV32M
-    //                             div-by-zero semantics)
-    //   dividend == 0          -> 1 iteration
-    //   |dividend| < |divisor| -> 1 iteration (the max(1,...) yields this)
-    //   otherwise              -> msb(|dividend|) - msb(|divisor|) + 1
+    // Radix-2 leading-zero-skip early-out, computed timing-side, modeling a
+    // standard sequential (restoring/non-restoring) FSM divider that starts at
+    // the dividend's most-significant set bit and emits one quotient bit per
+    // cycle down to bit 0. The iteration count is therefore the number of
+    // significant dividend bits and is DIVISOR-INDEPENDENT. All 32 lanes are
+    // active (the spec has no divergence). For each lane:
+    //   iters = msb(|dividend|) + 1            (dividend's significant-bit count)
+    //   dividend == 0 -> 1                      (msb_index(0)==0, so 0+1==1)
+    // Div-by-zero is NOT special-cased here: a divisor-independent FSM iterates
+    // over the dividend regardless, and the architectural RV32M result (-1 /
+    // dividend) is produced by the functional model, not by this timing count.
     // The per-warp count is clamp(max over lanes, 1, kMaxDivideIterations).
     const bool is_signed = (input.decoded.muldiv_op == MulDivOp::DIV ||
                             input.decoded.muldiv_op == MulDivOp::REM);
     uint32_t warp_iters = 1;
     for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
         const uint32_t raw_dividend = input.trace.div_dividend[lane];
-        const uint32_t raw_divisor = input.trace.div_divisor[lane];
+        const uint64_t dividend_mag =
+            is_signed ? signed_magnitude(raw_dividend) : raw_dividend;
 
-        uint64_t dividend_mag;
-        uint64_t divisor_mag;
-        if (is_signed) {
-            dividend_mag = signed_magnitude(raw_dividend);
-            divisor_mag = signed_magnitude(raw_divisor);
-        } else {
-            dividend_mag = raw_dividend;
-            divisor_mag = raw_divisor;
-        }
-
-        uint32_t lane_iters;
-        if (divisor_mag == 0) {
-            lane_iters = kMaxDivideIterations;
-        } else if (dividend_mag == 0) {
-            lane_iters = 1;
-        } else {
-            const int32_t diff = static_cast<int32_t>(msb_index(dividend_mag)) -
-                                 static_cast<int32_t>(msb_index(divisor_mag)) + 1;
-            lane_iters = diff < 1 ? 1u : static_cast<uint32_t>(diff);
-        }
+        const uint32_t lane_iters =
+            dividend_mag == 0 ? 1u : msb_index(dividend_mag) + 1u;
         warp_iters = std::max(warp_iters, lane_iters);
     }
     return std::clamp(warp_iters, 1u, kMaxDivideIterations);

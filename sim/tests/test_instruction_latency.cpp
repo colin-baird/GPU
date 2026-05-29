@@ -60,6 +60,13 @@ uint32_t encode_mul(uint32_t rd, uint32_t rs1, uint32_t rs2) {
 uint32_t encode_div(uint32_t rd, uint32_t rs1, uint32_t rs2) {
     return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_DIV, rd, isa::OP_ALU_R);
 }
+// LUI rd, imm20 — loads imm20 into the upper 20 bits (rd = imm20 << 12). Used
+// below to set a divide DIVIDEND register to a precise value with a known
+// most-significant-bit index, since ADDI's 12-bit immediate cannot reach the
+// high bits the NEW divisor-independent divide latency formula keys off.
+uint32_t encode_lui(uint32_t rd, uint32_t imm20) {
+    return (imm20 << 12) | (rd << 7) | isa::OP_LUI;
+}
 uint32_t encode_tlookup(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, 0, rd, isa::OP_TLOOKUP);
 }
@@ -182,20 +189,44 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
 
     // DIVIDE handled as a variable-latency source (mirrors LDST). It reserves
     // NO fixed writeback offset, so compute_issue_to_writeback_offset is 0 and
-    // the latency+transit identity above must NOT be applied to it. With the
-    // default register state (x1=x2=0) the divide is 0/0 -> div-by-zero -> the
-    // full 32 iterations (spec §4.6), so the measured execute latency is 32 —
-    // and crucially 32 != offset(0) + transit, confirming DIVIDE is off the
-    // fixed-offset schedule.
+    // the latency+transit identity above must NOT be applied to it. Under the
+    // NEW divisor-independent formula (spec §4.6) the iteration count is
+    // msb(|dividend|)+1, so the latency depends ONLY on the dividend — the prior
+    // pass's default 0/0 program would now be a 1-iteration divide, not 32.
+    // We therefore set the dividend EXPLICITLY and pin two deterministic points.
     REQUIRE(compute_issue_to_writeback_offset(
                 ExecUnit::DIVIDE, defaults.multiply_pipeline_stages, false) == 0);
-    const WbObservation div_obs =
-        run_and_capture({encode_div(5, 1, 2), encode_ecall()}, /*dest_reg=*/5);
-    REQUIRE(div_obs.seen);
-    REQUIRE(div_obs.entry.source_unit == ExecUnit::DIVIDE);
-    const uint64_t div_latency = div_obs.commit_cycle - div_obs.entry.issue_cycle;
-    REQUIRE(div_latency == kDivideLatency);  // 0/0 div-by-zero -> 32 iterations
-    REQUIRE(div_latency != 0 + kFrontPipelineTransit);  // NOT on the fixed schedule
+
+    // (a) Mid-value dividend pins the actual formula (not just the clamp
+    //     ceiling): ADDI x1, x0, 100 -> dividend 100, msb(100)=6 -> iters = 7.
+    //     The divisor (x2 = 0, default) is irrelevant. This case FAILS under the
+    //     OLD divisor-dependent formula and under a 0-cycle stub.
+    {
+        const WbObservation div_obs = run_and_capture(
+            {encode_addi(1, 0, 100), encode_div(5, 1, 2), encode_ecall()},
+            /*dest_reg=*/5);
+        REQUIRE(div_obs.seen);
+        REQUIRE(div_obs.entry.source_unit == ExecUnit::DIVIDE);
+        const uint64_t div_latency =
+            div_obs.commit_cycle - div_obs.entry.issue_cycle;
+        REQUIRE(div_latency == 7);  // msb(100)=6 -> 6+1 = 7 iterations
+        REQUIRE(div_latency != 0 + kFrontPipelineTransit);  // off the fixed schedule
+    }
+
+    // (b) A 32-significant-bit dividend hits the clamp ceiling: LUI x1, 0x80000
+    //     -> x1 = 0x80000000. Signed DIV uses |dividend|; |0x80000000| msb=31 ->
+    //     iters = 32 = kDivideLatency. Divisor x2 = 0 ignored (no special case).
+    {
+        const WbObservation div_obs = run_and_capture(
+            {encode_lui(1, 0x80000u), encode_div(5, 1, 2), encode_ecall()},
+            /*dest_reg=*/5);
+        REQUIRE(div_obs.seen);
+        REQUIRE(div_obs.entry.source_unit == ExecUnit::DIVIDE);
+        const uint64_t div_latency =
+            div_obs.commit_cycle - div_obs.entry.issue_cycle;
+        REQUIRE(div_latency == kDivideLatency);  // msb(0x80000000)=31 -> 32 iters
+        REQUIRE(div_latency != 0 + kFrontPipelineTransit);  // off the fixed schedule
+    }
 }
 
 TEST_CASE("Instruction latency: configured multiply depth changes writeback offset",
@@ -552,6 +583,12 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
         in.warp_id = 0;
         in.pc = 0;
         in.trace.results.fill(0xD1D1);
+        // NEW divisor-independent formula (spec §4.6): the iteration count is
+        // msb(|dividend|)+1, so it must be driven by div_dividend, NOT left at
+        // the zero default (which is now a 1-iteration op, too short to survive
+        // the freeze at cycles {5,6}). Pin a 32-iteration op so the freeze lands
+        // mid-countdown: signed DIV of dividend 0x80000000 -> |.| msb 31 -> 32.
+        in.trace.div_dividend.fill(0x80000000u);
 
         std::vector<uint32_t> cyc_remaining(8, 0);
         const FreezeOutcome out = run_with_external_freeze(

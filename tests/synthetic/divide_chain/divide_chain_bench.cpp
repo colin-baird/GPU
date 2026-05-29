@@ -18,10 +18,6 @@ using namespace gpu_sim;
 namespace {
 
 constexpr uint32_t kOutputBase = 0x00001000;
-// Div-by-zero / worst-case clamp iteration count (spec §4.6). Used here only
-// as the cost of the final DIV-by-zero in each warp; chain divides cost a
-// data-dependent (variable-latency) count, not this fixed value.
-constexpr uint32_t kDivLatency = gpu_sim_bench::kMaxDivideIterations;
 
 struct Options {
     uint32_t num_warps = 2;
@@ -137,15 +133,19 @@ int main(int argc, char* argv[]) {
         // `iterations` times (signed RV32M DIV, truncation toward zero; all
         // values positive here), then one DIV-by-zero (x15 = x10 / 0). All
         // lanes share these immediate-initialized operands, so the per-warp
-        // busy count equals the scalar iteration sum.
+        // busy count equals the scalar iteration sum. The iteration count is
+        // divisor-independent (leading-zero-skip over the dividend), so the
+        // final DIV-by-zero costs msb(|final x10|)+1 — NOT a fixed 32.
         uint64_t per_warp_busy = 0;
         int64_t dividend = 1000000;  // li x10, 1000000
         const int64_t divisor = 3;   // li x11, 3
         for (uint32_t i = 0; i < opts.iterations; ++i) {
-            per_warp_busy += gpu_sim_bench::divide_iterations(dividend, divisor, /*is_signed=*/true);
+            per_warp_busy += gpu_sim_bench::divide_iterations(dividend, /*is_signed=*/true);
             dividend = dividend / divisor;  // signed truncation toward zero
         }
-        per_warp_busy += kDivLatency;  // final DIV-by-zero costs the full 32
+        // Final DIV-by-zero (x15 = x10 / 0): divisor-independent count over the
+        // post-chain dividend.
+        per_warp_busy += gpu_sim_bench::divide_iterations(dividend, /*is_signed=*/true);
         const uint64_t expected_div_busy = per_warp_busy * static_cast<uint64_t>(opts.num_warps);
 
         const bool ok_div_count = stats.div_stats.instructions == expected_div_instructions;

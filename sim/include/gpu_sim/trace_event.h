@@ -51,12 +51,14 @@ struct TraceEvent {
     bool is_tlookup = false;
     std::array<uint32_t, WARP_SIZE> tlookup_indices{};
 
-    // DIVIDE — raw per-lane operands captured by the functional model on the
-    // DIV path. The timing model (DivideUnit::accept) reads these plus
-    // decoded.muldiv_op to compute the radix-2 early-out iteration count; the
-    // iteration-count POLICY lives entirely in the timing model, not here.
+    // DIVIDE — raw per-lane dividend captured by the functional model on the
+    // DIV path. The timing model (DivideUnit::accept) reads this plus
+    // decoded.muldiv_op to compute the radix-2 leading-zero-skip iteration
+    // count (msb(|dividend|)+1, divisor-independent); the iteration-count
+    // POLICY lives entirely in the timing model, not here. The divisor is not
+    // needed: a standard FSM divider's early-out skips the dividend's leading
+    // zeros and does not depend on the divisor.
     std::array<uint32_t, WARP_SIZE> div_dividend{};
-    std::array<uint32_t, WARP_SIZE> div_divisor{};
 
     // CSR
     bool is_csr = false;

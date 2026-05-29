@@ -10,23 +10,25 @@
 // div_stats.busy_cycles equals the SUM of every issued divide's iteration
 // count — NOT instructions × 32.
 //
+// The early-out models a standard sequential FSM divider that skips the
+// dividend's leading zeros: iters = msb(|dividend|)+1, DIVISOR-INDEPENDENT.
 // Benchmarks whose lanes all share the same immediate-initialized operands
-// (no divergence) can use this scalar helper directly: the per-warp count is
-// just iters(dividend, divisor) for the common operand pair.
+// (no divergence) can use this scalar helper directly with the common dividend.
 
 #include <algorithm>
 #include <cstdint>
 
 namespace gpu_sim_bench {
 
-// Spec §4.6 worst-case clamp / div-by-zero iteration count. Must track
-// kDivideLatency in sim/include/gpu_sim/timing/execution_unit.h (the divide
-// unit's source of truth); kept as a literal here because the benchmark
-// binaries do not link the timing-internals header.
+// Spec §4.6 worst-case clamp (and the maximum significant-bit count of a 32-bit
+// dividend). Must track kDivideLatency in
+// sim/include/gpu_sim/timing/execution_unit.h (the divide unit's source of
+// truth); kept as a literal here because the benchmark binaries do not link the
+// timing-internals header.
 inline constexpr uint32_t kMaxDivideIterations = 32;
 
-// 0-based index of the most-significant set bit. msb(0) is unused by the
-// iteration formula (zero operands are special-cased before this is called).
+// 0-based index of the most-significant set bit. msb(0) returns 0 (a zero
+// dividend is handled as 1 iteration by the caller).
 inline uint32_t divide_msb_index(uint64_t x) {
     if (x == 0) return 0;
     uint32_t idx = 0;
@@ -37,35 +39,23 @@ inline uint32_t divide_msb_index(uint64_t x) {
     return idx;
 }
 
-// Signed-magnitude iteration count for one lane, mirroring compute_iterations:
-//   divisor == 0           -> kMaxDivideIterations (full 32-bit quotient)
-//   dividend == 0          -> 1
-//   |dividend| < |divisor| -> 1 (via the max(1, ...))
-//   otherwise              -> msb(|dividend|) - msb(|divisor|) + 1
-// `is_signed` selects DIV/REM (operand magnitudes) vs DIVU/REMU (raw values).
-inline uint32_t divide_iterations(int64_t dividend, int64_t divisor, bool is_signed) {
+// Leading-zero-skip iteration count for one lane, mirroring compute_iterations:
+//   iters = msb(|dividend|) + 1   (number of significant dividend bits)
+//   dividend == 0 -> 1
+// Divisor-independent (a standard FSM divider's early-out skips the dividend's
+// leading zeros and does not inspect the divisor; div-by-zero is not special-
+// cased here — the architectural result is a functional-model concern).
+// `is_signed` selects DIV/REM (dividend magnitude) vs DIVU/REMU (raw value).
+inline uint32_t divide_iterations(int64_t dividend, bool is_signed) {
     uint64_t dividend_mag;
-    uint64_t divisor_mag;
     if (is_signed) {
         dividend_mag = dividend < 0 ? static_cast<uint64_t>(-dividend)
                                     : static_cast<uint64_t>(dividend);
-        divisor_mag = divisor < 0 ? static_cast<uint64_t>(-divisor)
-                                  : static_cast<uint64_t>(divisor);
     } else {
         dividend_mag = static_cast<uint64_t>(dividend);
-        divisor_mag = static_cast<uint64_t>(divisor);
     }
-
-    uint32_t iters;
-    if (divisor_mag == 0) {
-        iters = kMaxDivideIterations;
-    } else if (dividend_mag == 0) {
-        iters = 1;
-    } else {
-        const int32_t diff = static_cast<int32_t>(divide_msb_index(dividend_mag)) -
-                             static_cast<int32_t>(divide_msb_index(divisor_mag)) + 1;
-        iters = diff < 1 ? 1u : static_cast<uint32_t>(diff);
-    }
+    const uint32_t iters =
+        dividend_mag == 0 ? 1u : divide_msb_index(dividend_mag) + 1u;
     return std::clamp(iters, 1u, kMaxDivideIterations);
 }
 

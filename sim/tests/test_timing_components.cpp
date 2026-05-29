@@ -525,11 +525,16 @@ TEST_CASE("MultiplyUnit: 3-stage pipelined throughput (II=1)",
     REQUIRE(stats.mul_stats.instructions == 3);
 }
 
-TEST_CASE("DivideUnit: result appears after fixed latency", "[timing]") {
+TEST_CASE("DivideUnit: result appears after data-dependent latency", "[timing]") {
     Stats stats;
     DivideUnit div(stats);
     auto issue = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_DIV, 5,
                                           isa::OP_ALU_R));
+    // NEW divisor-independent formula (spec §4.6): iters = msb(|dividend|)+1, so
+    // the latency is set by the dividend. Pin a 32-iteration op (signed DIV of
+    // 0x80000000 -> |.| msb 31 -> 32) so the 32-cycle window below is exercised;
+    // the zero default would now be a 1-iteration op.
+    issue.trace.div_dividend.fill(0x80000000u);
 
     div.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 3);
     for (int i = 0; i < 31; ++i) {
@@ -556,6 +561,11 @@ TEST_CASE("DivideUnit: iterative unit reports not-ready across entire 32-cycle w
     DivideUnit div(stats);
     auto issue = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_DIV, 5,
                                           isa::OP_ALU_R));
+    // NEW divisor-independent formula (spec §4.6): pin a 32-iteration op so the
+    // busy flag is asserted across a full 32-cycle window. Signed DIV of
+    // dividend 0x80000000 -> |.| msb 31 -> 32 iterations. (The zero default is
+    // now a 1-iteration op and would not span 32 cycles.)
+    issue.trace.div_dividend.fill(0x80000000u);
 
     REQUIRE_FALSE(div.current_busy());
     div.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 0);

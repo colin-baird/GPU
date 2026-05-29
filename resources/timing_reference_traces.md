@@ -67,9 +67,10 @@ For an op issued at cycle `T`:
 ```
 arbiter_consume(T) = T + 2 + ExecLatency
     ExecLatency = 1 (ALU, CSR reads) | STAGES=3 (MUL) | 17 (TLOOKUP)
-    DIV is variable (early-out): ExecLatency = clamp(max over lanes of
-        (msb(|dividend|) - msb(|divisor|) + 1), 1, 32); divisor==0 -> 32,
-        dividend==0 -> 1. Worst case (e.g. div-by-zero, INT_MIN/1) = 32.
+    DIV is variable (leading-zero-skip early-out): ExecLatency = clamp(max over
+        lanes of (msb(|dividend|) + 1), 1, 32), divisor-independent;
+        dividend==0 -> 1. Worst case (any 32-significant-bit dividend, e.g.
+        INT_MIN) = 32. Div-by-zero is NOT special-cased (count is dividend-driven).
     VDOT8: ExecLatency = STAGES, plus +1 for the extra operand-collector cycle
 ```
 
@@ -198,36 +199,36 @@ I0: DIV x5, x1, x2     # x1 = INT_MIN (0x80000000), x2 = 1  -> 32 iterations
 I1: ADD x6, x5, x3     # RAW
 ```
 
-Divide is variable-latency (early-out); this trace pins `x1=INT_MIN, x2=1` so the
-divide takes its **worst case** of 32 iterations (`msb(|INT_MIN|)=31`,
-`msb(1)=0` → `31-0+1=32`), making `ExecLatency(DIV)=32`. I0 @3;
-`arbiter_consume=3+2+32=37`; `clear x5` visible @38. I1 issues @**38**. With
-smaller operands the RAW stall shrinks proportionally (see A4, where `10/2` → 3
-iterations).
+Divide is variable-latency (leading-zero-skip early-out); this trace pins
+`x1=INT_MIN, x2=1` so the dividend has 32 significant bits and the divide takes
+its **worst case** of 32 iterations (`msb(|INT_MIN|)=31` → `31+1=32`,
+divisor-independent), making `ExecLatency(DIV)=32`. I0 @3;
+`arbiter_consume=3+2+32=37`; `clear x5` visible @38. I1 issues @**38**. With a
+smaller dividend the RAW stall shrinks proportionally (see A4, where dividend
+`10` → `msb(10)+1 = 4` iterations).
 
 **Observables:** I1 issue cycle = 38; RAW stall = 34 cycles; per-unit DIV count = 1.
 
 ### A4 — WAW, asymmetric latency *(exact)*
 
 ```
-I0: DIV x5, x1, x2     # x1 = 10, x2 = 2  -> 3 iterations (variable early-out)
+I0: DIV x5, x1, x2     # x1 = 10, x2 = 2  -> 4 iterations (variable early-out)
 I1: ADD x5, x3, x4     # independent sources, same destination x5  (WAW)
 ```
 
-`10/2`: `msb(|10|)=3`, `msb(|2|)=1` → `max(1, 3-1+1)=3` iterations, so
-`ExecLatency(DIV)=3`. I0 @3; `set x5` visible @4; `clear x5` visible @9
-(`arbiter_consume=3+2+3=8`, clear visible @9). I1's sources `x3,x4` are not
+`10/2`: `msb(|10|)=3` → `3+1=4` iterations (divisor-independent), so
+`ExecLatency(DIV)=4`. I0 @3; `set x5` visible @4; `clear x5` visible @10
+(`arbiter_consume=3+2+4=9`, clear visible @10). I1's sources `x3,x4` are not
 pending, **but its destination `x5` is pending** (WAW), so issue is held until x5
-clears: I1 issues @**9** (not @4).
+clears: I1 issues @**10** (not @4).
 
 **Why it matters (§4.6, §8):** without the WAW guard the fast ALU `ADD` would
-issue @4 and write x5 @ `arbiter_consume(4)=7`; the `DIV` then writes x5 @8 — the
+issue @4 and write x5 @ `arbiter_consume(4)=7`; the `DIV` then writes x5 @9 — the
 two writes retire **out of program order**, corrupting x5. Even with the divide
-early-out shrinking the gap to a single cycle, the hazard is real; the
-scoreboard's destination check prevents the second writer from issuing while the
-first is outstanding.
+early-out shrinking the gap, the hazard is real; the scoreboard's destination
+check prevents the second writer from issuing while the first is outstanding.
 
-**Observables:** I1 issue cycle = 9; final architected `x5` = the `ADD`'s result
+**Observables:** I1 issue cycle = 10; final architected `x5` = the `ADD`'s result
 (program-order-last writer), confirming no reordering.
 
 ### A5 — WAR is not a hazard *(exact, negative control)*
@@ -638,7 +639,7 @@ Highlights, with measured actuals:
 | A1 RAW ALU→ALU stall (issue diff) | 4 | 4 | ✅ |
 | A2 RAW MUL→ALU | 6 | 6 | ✅ |
 | A3 RAW DIV→ALU (`INT_MIN/1` → 32 iters) | 35 | 35 | ✅ |
-| A4 WAW hold; final `x5` (no reorder) (`10/2` → 3 iters) | 6; 10 | 6; 10 | ✅ |
+| A4 WAW hold; final `x5` (no reorder) (`10/2` → 4 iters) | 7; 10 | 7; 10 | ✅ |
 | A5 WAR not tracked (issue diff) | 1 | 1 | ✅ |
 | A8 second-divide issue (serialized, `INT_MIN/1`) | ≥ 30 (operand-dependent) | issue+32 for 32-iter operands | ✅ |
 | B2 forward-taken redirect (issue diff) | 6 (`T+5`) | 6 | ✅ exact |

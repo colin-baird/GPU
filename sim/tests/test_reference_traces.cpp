@@ -167,12 +167,14 @@ TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 6 issue cycles", "[reft
 
 TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 35 issue cycles", "[reftrace][scoreboard]") {
     PipeRun r(1);
-    // VARIABLE-LATENCY DIVIDE (spec §4.6). Make the 32-iteration case EXPLICIT
-    // and deterministic rather than relying on the default 0/0 div-by-zero. Use
-    // signed DIV of INT_MIN / 1: |INT_MIN| = 0x80000000 fits in 64 bits with
-    // msb 31, |1| has msb 0, so iters = max(1, 31-0+1) = 32 (the clamp ceiling).
-    // Dependent WAW/RAW spacing = 3 + ExecLat = 3 + 32 = 35 (see A4 for the
-    // "3 + ExecLat" decomposition).
+    // VARIABLE-LATENCY DIVIDE (spec §4.6, NEW divisor-independent formula).
+    // Make the 32-iteration case EXPLICIT and deterministic rather than relying
+    // on the default 0/0. Use signed DIV of INT_MIN / 1: signed ops use the
+    // dividend magnitude, |INT_MIN| = 0x80000000 fits in 64 bits with msb 31, so
+    // iters = msb(|dividend|) + 1 = 31 + 1 = 32 (the clamp ceiling). The divisor
+    // is not inspected. Dependent WAW/RAW spacing = 3 + ExecLat = 3 + 32 = 35
+    // (see A4 for the "3 + ExecLat" decomposition). UNCHANGED by the formula
+    // change (a 32-significant-bit dividend hits the ceiling either way).
     r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
     r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ADD(6, 5, 3), ECALL()});
@@ -198,15 +200,16 @@ TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder"
     CHECK(divw->source_unit == ExecUnit::DIVIDE);
     CHECK(addw->source_unit == ExecUnit::ALU);
     CAPTURE(divw->issue_cycle, addw->issue_cycle);
-    // VARIABLE-LATENCY DIVIDE (spec §4.6). DIV x5 = 10/2: signed magnitudes
-    // |10|=0b1010 -> msb 3, |2| -> msb 1; iters = max(1, 3-1+1) = 3, and the
-    // warp clamp leaves 3. The established WAW dependent-issue spacing
-    // (A1/A2/A3) is 3 + ExecLat(unit): the +3 is the 2-cycle front transit plus
-    // the +1 scoreboard-clear-visible-next-cycle term, and ExecLat is the
-    // unit-accept -> arbiter-consume span. For the variable divide ExecLat is
-    // the iteration count = 3, so spacing = 3 + 3 = 6. (Old fixed-32 model gave
-    // 3 + 32 = 35.)
-    CHECK(addw->issue_cycle - divw->issue_cycle == 6);     // WAW held to the clear
+    // VARIABLE-LATENCY DIVIDE (spec §4.6, NEW divisor-independent formula).
+    // DIV x5 = 10/2: signed DIV uses the dividend magnitude. |10| = 0b1010 ->
+    // msb 3; iters = msb(|dividend|) + 1 = 3 + 1 = 4, and the warp clamp leaves
+    // 4. The divisor (2) is NOT inspected. The established WAW dependent-issue
+    // spacing (A1/A2/A3) is 3 + ExecLat(unit): the +3 is the 2-cycle front
+    // transit plus the +1 scoreboard-clear-visible-next-cycle term, and ExecLat
+    // is the unit-accept -> arbiter-consume span. For the variable divide ExecLat
+    // is the iteration count = 4, so spacing = 3 + 4 = 7. (The prior pass under
+    // the OLD divisor-dependent formula computed iters=3 and asserted 6.)
+    CHECK(addw->issue_cycle - divw->issue_cycle == 7);     // WAW held to the clear
     CHECK(divw->commit_cycle < addw->commit_cycle);        // program order preserved
     CHECK(r.reg(0, 0, 5) == 10);                           // final value = ADD (last writer)
 }
@@ -243,11 +246,13 @@ TEST_CASE("RefTrace A6: independent ops issue back-to-back (no false stall)", "[
 
 TEST_CASE("RefTrace A8: two warps' divides serialize on the single DIVIDE unit", "[reftrace][scoreboard]") {
     PipeRun r(2);
-    // VARIABLE-LATENCY DIVIDE (spec §4.6, §4.3). The serialization lower bound
-    // is a function of the FIRST divide's iteration count, so pin it explicitly
-    // to the worst case rather than relying on the default 0/0. INT_MIN / 1 ->
-    // 32 iterations (|INT_MIN| msb 31, |1| msb 0; 31-0+1 = 32). The second
-    // warp's divide is structurally blocked on the single DivideUnit
+    // VARIABLE-LATENCY DIVIDE (spec §4.6, §4.3, NEW divisor-independent formula).
+    // The serialization lower bound is a function of the FIRST divide's iteration
+    // count, so pin it explicitly to the worst case rather than relying on the
+    // default 0/0. INT_MIN / 1 -> 32 iterations (signed DIV uses the dividend
+    // magnitude; |INT_MIN| msb 31 -> 31 + 1 = 32; divisor ignored). UNCHANGED by
+    // the formula change. The second warp's divide is structurally blocked on
+    // the single DivideUnit
     // (current_busy()) until the first frees (~32 iters later), so warp-
     // switching does NOT overlap them.
     r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN

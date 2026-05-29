@@ -172,12 +172,13 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
 
         case InstructionType::DIV:
-            // Capture the raw per-lane operands for the timing model's
-            // radix-2 early-out (mirrors the mem_addresses / tlookup_indices
-            // per-lane capture pattern). The iteration-count policy lives in
-            // DivideUnit::accept(); the functional model only forwards values.
+            // Capture the raw per-lane dividend for the timing model's radix-2
+            // leading-zero-skip early-out (mirrors the mem_addresses /
+            // tlookup_indices per-lane capture pattern). The iteration-count
+            // policy lives in DivideUnit::accept(); the functional model only
+            // forwards the value. The divisor is not captured — a standard FSM
+            // divider's iteration count is divisor-independent.
             evt.div_dividend[lane] = rs1_val;
-            evt.div_divisor[lane] = rs2_val;
             result = execute_div(d.muldiv_op, rs1_val, rs2_val);
             break;
 
