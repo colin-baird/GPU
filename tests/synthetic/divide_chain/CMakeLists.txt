@@ -28,6 +28,7 @@ add_custom_target(divide_chain_kernel DEPENDS ${DIVCHAIN_KERNEL_ELF})
 add_executable(divide_chain_bench divide_chain_bench.cpp)
 add_dependencies(divide_chain_bench divide_chain_kernel)
 target_link_libraries(divide_chain_bench PRIVATE gpu_sim_lib)
+target_include_directories(divide_chain_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_compile_definitions(divide_chain_bench PRIVATE DIVCHAIN_KERNEL_ELF="${DIVCHAIN_KERNEL_ELF}")
 
 add_test(NAME divide_chain_bench COMMAND divide_chain_bench)

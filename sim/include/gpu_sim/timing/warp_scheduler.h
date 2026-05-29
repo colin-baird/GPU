@@ -23,6 +23,7 @@ namespace gpu_sim {
 // next_writeback_stall() (the stall freeze guard).
 class LdStUnit;
 class WritebackArbiter;
+class DivideUnit;
 
 struct IssueOutput {
     DecodedInstruction decoded;
@@ -90,6 +91,18 @@ public:
         wb_arbiter_ = arbiter;
     }
 
+    // Wire the DivideUnit so the DIV issue gate can read its REGISTERED
+    // backward busy signal (current_busy() == busy_.current() ||
+    // result_buffer_.current().valid). DIVIDE is now variable-latency (the
+    // radix-2 early-out resolves data-dependently and can be delayed past the
+    // old fixed countdown by LDST preemption), so the scheduler can no longer
+    // predict its drain with a compile-time countdown. Null in unit tests =>
+    // the busy term is treated as false (the travel-window countdown alone
+    // gates, matching the LDST-FIFO empty-default convention). This is a
+    // backward READY/STALL wire: a const read of the unit's committed state,
+    // stable across the evaluate sweep.
+    void set_divide_unit(DivideUnit* divide) { divide_unit_ = divide; }
+
     // Test hooks. Unit tests exercise WarpScheduler without a real opcoll /
     // execution-unit set, so they drive the issue scoreboard directly:
     //  - test_set_unit_busy arms a unit's structural-hazard countdown; the
@@ -118,6 +131,31 @@ public:
         return diagnostics_.current();
     }
 
+    // DIV issue->accept->busy-observable travel window, in cycles.
+    //
+    // DIVIDE is variable-latency, so the scheduler cannot predict its drain
+    // with a compile-time countdown; instead it polls the divide unit's
+    // backward busy wire (current_busy()). But that wire is not yet observable
+    // for the first few cycles after issue, while the op travels the
+    // REGISTERED forward edges scheduler->opcoll->unit. Derivation (issue at
+    // cycle N):
+    //   N   : scheduler issues; writes next_output_, committed end of N.
+    //   N+1 : opcoll pulls scheduler.current_output(); committed end of N+1.
+    //   N+2 : divide_unit pulls opcoll.current_output(), calls accept(),
+    //         sets busy_.set_next(true); committed end of N+2.
+    //   N+3 : busy_.current() is finally observable true -> the busy gate
+    //         takes over.
+    // So the busy wire is blind during N+1 and N+2 (two cycles). The
+    // unit_busy_[DIVIDE] countdown is decremented at the top of each
+    // evaluate() before the gate check, so arming it to TRAVEL at issue makes
+    // the gate see TRAVEL-1 at N+1, TRAVEL-2 at N+2, TRAVEL-3 at N+3. We need
+    // it >0 at N+1 and N+2 (block) and <=0 at N+3 (hand off to the busy
+    // gate): TRAVEL>=3 and TRAVEL<=3 => TRAVEL == 3. This is the exact value;
+    // it is also the safe value (a smaller window would let a second DIV
+    // reach the single-slot unit before busy is observable, clobbering an
+    // in-flight result).
+    static constexpr uint32_t kDivideTravelWindow = 3;
+
 private:
     bool is_scoreboard_clear(WarpId warp, const DecodedInstruction& d) const;
     static SchedulerIssueOutcome unit_busy_outcome(ExecUnit unit);
@@ -139,6 +177,9 @@ private:
     // Wired via set_writeback_arbiter(). Null in unit tests => no writeback
     // stall ever (evaluate() never early-returns, commit() never gates).
     WritebackArbiter* wb_arbiter_ = nullptr;        // back-pointer
+    // Wired via set_divide_unit(). Null in unit tests => the DIV busy term is
+    // false (the travel-window countdown alone gates DIV issue).
+    DivideUnit* divide_unit_ = nullptr;             // back-pointer
 
     // ---- Issue scoreboard --------------------------------------------------
     // Every cross-cycle register is a Reg<T>. The in-place-mutated
@@ -160,8 +201,13 @@ private:
     // Per-unit structural-hazard countdown. Set to the unit's iteration
     // latency when an op is issued to it; decremented once per non-frozen
     // cycle at the top of evaluate(); issue to that unit is blocked while > 0.
-    // DIVIDE and TLOOKUP use the compile-time kUnitIterationLatency table
+    // TLOOKUP uses the compile-time kUnitIterationLatency table
     // (fully-pipelined ALU / MULTIPLY have latency 0 and are never armed).
+    // DIVIDE is variable-latency and is NOT armed from kUnitIterationLatency
+    // (its slot there is 0); instead this slot models the short
+    // issue->accept->busy-observable TRAVEL window (kDivideTravelWindow),
+    // after which the gate hands off to the divide unit's backward busy
+    // signal (divide_unit_->current_busy()).
     // LDST also uses this countdown: although LDST has no fixed compile-time
     // latency (its addr-gen latency is the runtime ldst_iteration_latency_
     // below), its address-generation stage holds exactly one op at a time —

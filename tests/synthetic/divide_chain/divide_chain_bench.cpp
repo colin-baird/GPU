@@ -3,6 +3,7 @@
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "divide_iterations.h"
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -17,7 +18,10 @@ using namespace gpu_sim;
 namespace {
 
 constexpr uint32_t kOutputBase = 0x00001000;
-constexpr uint32_t kDivLatency = 32;
+// Div-by-zero / worst-case clamp iteration count (spec §4.6). Used here only
+// as the cost of the final DIV-by-zero in each warp; chain divides cost a
+// data-dependent (variable-latency) count, not this fixed value.
+constexpr uint32_t kDivLatency = gpu_sim_bench::kMaxDivideIterations;
 
 struct Options {
     uint32_t num_warps = 2;
@@ -116,15 +120,33 @@ int main(int argc, char* argv[]) {
             if (v != -1) { divzero_ok = false; break; }
         }
 
-        // Per spec §4.6: each DIV occupies the divide unit for exactly
-        // `kDivLatency` cycles, busy-until-complete (no pipelining). With a
-        // dependent chain across iterations + 1 div-by-zero per warp, total
-        // DIV instructions = num_warps × (iterations + 1).
+        // DIV instruction count: a dependent chain across iterations + 1
+        // div-by-zero per warp => num_warps × (iterations + 1).
         const uint64_t expected_div_instructions = static_cast<uint64_t>(opts.num_warps) * (opts.iterations + 1);
-        // div_stats.busy_cycles should equal kDivLatency × instructions
-        // exactly: only one DIV resident at a time (single-slot iterative
-        // unit), so back-to-back issues do not overlap.
-        const uint64_t expected_div_busy = expected_div_instructions * kDivLatency;
+
+        // DIVIDE is variable-latency (spec §4.6): a divide's busy duration is
+        // its data-dependent radix-2 early-out iteration count, NOT a fixed 32.
+        // The divide unit serves one divide at a time, so div_stats.busy_cycles
+        // over the run is the SUM of each issued divide's iteration count.
+        // Source of truth for the per-divide formula: spec §4.6 and
+        // DivideUnit::compute_iterations (sim/src/timing/divide_unit.cpp),
+        // replicated for the scalar case in tests/synthetic/divide_iterations.h.
+        //
+        // We walk the dividend exactly as the kernel does: per warp, a
+        // self-dependent chain x10 = x10 / 3 starting x10 = 1000000, repeated
+        // `iterations` times (signed RV32M DIV, truncation toward zero; all
+        // values positive here), then one DIV-by-zero (x15 = x10 / 0). All
+        // lanes share these immediate-initialized operands, so the per-warp
+        // busy count equals the scalar iteration sum.
+        uint64_t per_warp_busy = 0;
+        int64_t dividend = 1000000;  // li x10, 1000000
+        const int64_t divisor = 3;   // li x11, 3
+        for (uint32_t i = 0; i < opts.iterations; ++i) {
+            per_warp_busy += gpu_sim_bench::divide_iterations(dividend, divisor, /*is_signed=*/true);
+            dividend = dividend / divisor;  // signed truncation toward zero
+        }
+        per_warp_busy += kDivLatency;  // final DIV-by-zero costs the full 32
+        const uint64_t expected_div_busy = per_warp_busy * static_cast<uint64_t>(opts.num_warps);
 
         const bool ok_div_count = stats.div_stats.instructions == expected_div_instructions;
         const bool ok_div_busy  = stats.div_stats.busy_cycles == expected_div_busy;

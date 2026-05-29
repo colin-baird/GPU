@@ -28,6 +28,7 @@ add_custom_target(panic_drain_test_kernel DEPENDS ${PANIC_DRAIN_TEST_KERNEL_ELF}
 add_executable(panic_drain_test_bench panic_drain_test_bench.cpp)
 add_dependencies(panic_drain_test_bench panic_drain_test_kernel)
 target_link_libraries(panic_drain_test_bench PRIVATE gpu_sim_lib)
+target_include_directories(panic_drain_test_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_compile_definitions(panic_drain_test_bench PRIVATE PANIC_DRAIN_TEST_KERNEL_ELF="${PANIC_DRAIN_TEST_KERNEL_ELF}")
 
 add_test(NAME panic_drain_test_bench COMMAND panic_drain_test_bench)

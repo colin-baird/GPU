@@ -37,7 +37,12 @@ public:
     void seed_next() override { seed_all(); }
     void evaluate() override;
     void commit() override;
-    void reset() override { reset_all(); busy_this_cycle_.reset(); accepted_this_cycle_.reset(); }
+    void reset() override {
+        reset_all();
+        busy_this_cycle_.reset();
+        accepted_this_cycle_.reset();
+        consumed_this_cycle_.reset();
+    }
     bool current_has_result() const override;
     WritebackEntry consume_result() override;
     ExecUnit get_type() const override { return ExecUnit::DIVIDE; }
@@ -59,9 +64,16 @@ public:
     }
 
 private:
-    // The latency lives in execution_unit.h as kDivideLatency (single source
-    // of truth, also consumed by the scheduler issue gate).
-    static constexpr uint32_t DIVIDE_LATENCY = kDivideLatency;
+    // kDivideLatency (execution_unit.h) is the MAX divide iteration count —
+    // the clamp upper bound for the radix-2 early-out, NOT a fixed latency.
+    static constexpr uint32_t kMaxDivideIterations = kDivideLatency;
+
+    // Radix-2 early-out iteration count for one warp. Reads the raw per-lane
+    // operands captured by the functional model on the DIV path and selects
+    // signed/unsigned magnitudes via the decoded muldiv_op. The iteration
+    // count is clamp(max over lanes of iters(lane), 1, kMaxDivideIterations).
+    // This iteration-count POLICY lives entirely in the timing model.
+    static uint32_t compute_iterations(const DispatchInput& input);
 
     Stats& stats_;
     // Every cross-cycle field is a Reg<T>.
@@ -76,6 +88,19 @@ private:
     // double-count div_stats.
     Wire<bool> busy_this_cycle_;
     Wire<bool> accepted_this_cycle_;
+
+    // COMBINATIONAL-backward winner-exemption wire. Driven true inside
+    // consume_result() when the arbiter consumes this unit's result this
+    // cycle (DIVIDE won the writeback port). commit() reads it: if set, the
+    // divide unit ADVANCES (flips its registers and clears result_buffer_)
+    // even though next_writeback_stall() is asserted to hold the losing
+    // fixed unit — exactly mirroring the gather buffer's next_release_
+    // winner exemption. Without this the global writeback-stall freeze would
+    // retain the already-consumed result and re-present it next cycle =>
+    // double writeback. End-of-commit reset convention (intra-class signal
+    // driven during the arbiter's consume and consumed at this unit's
+    // commit()), matching busy_this_cycle_ / accepted_this_cycle_.
+    Wire<bool> consumed_this_cycle_;
 
     // Nullptr-tolerant back-pointers for unit tests.
     OperandCollector* opcoll_ = nullptr;     // back-pointer

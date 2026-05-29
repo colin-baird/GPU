@@ -2,6 +2,7 @@
 
 #include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "gpu_sim/timing/divide_unit.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -61,8 +62,8 @@ bool WarpScheduler::is_scoreboard_clear(WarpId warp, const DecodedInstruction& d
     // RAW on the rd operand of 3-operand instructions (VDOT8 accumulator).
     if (d.reads_rd && scoreboard_->current_pending(warp, d.rd)) return false;
     // WAW: a write to rd must not race an earlier in-flight write to the same
-    // register. Execution-unit latencies are asymmetric (ALU 3, MUL 5, DIV 34,
-    // TLOOKUP 19, LDST variable), so a later instruction can reach the
+    // register. Execution-unit latencies are asymmetric (ALU 3, MUL 5,
+    // TLOOKUP 19, DIV and LDST variable), so a later instruction can reach the
     // writeback arbiter before an earlier one — two pending writes to one rd
     // could otherwise retire out of program order. Stalling issue until the
     // prior write commits keeps per-(warp, register) writeback in program
@@ -115,7 +116,7 @@ void WarpScheduler::evaluate() {
     bitmap_next[bitmap_head_.next()] = std::nullopt;  // reserved cycle elapsed
     bitmap_head_.next_mut() = (bitmap_head_.next() + 1) % bitmap_next.size();
     for (auto& b : unit_busy_.next_mut()) {
-        if (b > 0) --b;                                // DIVIDE / TLOOKUP only
+        if (b > 0) --b;  // TLOOKUP latency, LDST addr-gen, DIVIDE travel window
     }
     if (opcoll_cooldown_cycles_.next() > 0) {
         --opcoll_cooldown_cycles_.next_mut();
@@ -216,10 +217,33 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_LDST;
                 continue;
             }
+        } else if (target == ExecUnit::DIVIDE) {
+            // DIVIDE structural hazard. The divide unit holds a single busy
+            // slot a second accept() would clobber, but its latency is
+            // data-dependent (radix-2 early-out) and can be delayed past any
+            // fixed countdown by LDST preemption, so the scheduler cannot
+            // predict the drain. Gate on (a) the backward busy wire
+            // (current_busy() == busy_.current() || result_buffer_ valid),
+            // covering the steady-state, OR (b) the kDivideTravelWindow
+            // countdown in unit_busy_[DIVIDE], which covers the
+            // issue->accept latency during which busy_ is not yet observable.
+            // DIVIDE is variable-latency and reserves NO writeback-bitmap
+            // slot (like LDST).
+            const bool divide_busy =
+                divide_unit_ != nullptr && divide_unit_->current_busy();
+            const bool in_travel_window =
+                unit_busy_.next()[exec_unit_index(ExecUnit::DIVIDE)] > 0;
+            if (divide_busy || in_travel_window) {
+                stats_.warp_stall_unit_busy[w]++;
+                stats_.scheduler_unit_busy_stall_cycles[
+                    exec_unit_index(ExecUnit::DIVIDE)]++;
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
+                continue;
+            }
         } else {
             // Structural hazard: kUnitIterationLatency is 0 for the fully-
             // pipelined ALU / MULTIPLY, so this never blocks them; armed only
-            // for the iterative DIVIDE / TLOOKUP.
+            // for the iterative TLOOKUP.
             if (unit_busy_.next()[exec_unit_index(target)] > 0) {
                 stats_.warp_stall_unit_busy[w]++;
                 stats_.scheduler_unit_busy_stall_cycles[exec_unit_index(target)]++;
@@ -306,6 +330,15 @@ void WarpScheduler::evaluate() {
                 unit_busy_.next_mut()[exec_unit_index(ExecUnit::LDST)] =
                     ldst_iteration_latency_;
             }
+        } else if (target == ExecUnit::DIVIDE) {
+            // DIVIDE is variable-latency: it reserves NO writeback-bitmap slot
+            // (it retires via the arbiter, like LDST). Arm the short
+            // issue->accept->busy-observable travel window in unit_busy_; once
+            // it elapses the gate hands off to the divide unit's backward busy
+            // wire. The compile-time kUnitIterationLatency[DIVIDE] is 0 and is
+            // deliberately NOT used here.
+            unit_busy_.next_mut()[exec_unit_index(ExecUnit::DIVIDE)] =
+                kDivideTravelWindow;
         } else {
             // Arm the structural-hazard countdown for iterative units.
             if (kUnitIterationLatency[exec_unit_index(target)] > 0) {

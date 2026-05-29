@@ -246,6 +246,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     opcoll_->set_scheduler(scheduler_.get());
     opcoll_->set_writeback_arbiter(wb_arbiter_.get());
     scheduler_->set_writeback_arbiter(wb_arbiter_.get());
+    // DIVIDE is variable-latency: the scheduler polls the divide unit's
+    // backward busy wire to gate DIV issue (plus a travel-window countdown).
+    scheduler_->set_divide_unit(div_.get());
 
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(), func_model);
     // Wire the drained-query callable into the panic controller. The

@@ -1,7 +1,8 @@
     .option norvc
 
-    # divide_chain: probes spec §4.6 iterative DIV (32-cycle, busy-until-
-    # complete) + RV32M div-by-zero behavior (DIV/0 → -1).
+    # divide_chain: probes spec §4.6 iterative DIV (radix-2 with variable-
+    # latency early-out; busy for a data-dependent iteration count, not a
+    # fixed 32) + RV32M div-by-zero behavior (DIV/0 → -1).
     #
     # ARG0 (x1) = iteration count (chain depth).
     # ARG1 (x2) = output base address (per-lane sw at base + lane*4).

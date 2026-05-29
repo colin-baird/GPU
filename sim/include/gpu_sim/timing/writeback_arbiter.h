@@ -23,9 +23,10 @@ public:
     void flush();
 
     // Register writeback sources. Sources are classified by the arbiter at
-    // evaluate() time — the LoadGatherBufferFile (get_type()==LDST) is the
-    // variable-latency source and wins the port over the four fixed-latency
-    // units.
+    // evaluate() time into three priority tiers: the LoadGatherBufferFile
+    // (get_type()==LDST) and the DivideUnit (get_type()==DIVIDE) are the
+    // variable-latency sources; ALU/MULTIPLY/TLOOKUP are the fixed-latency
+    // units. Priority is LDST > DIVIDE > {ALU,MUL,TLOOKUP}.
     void add_source(ExecutionUnit* unit);
 
     // The writeback that happened this cycle (for stats/trace).
@@ -49,12 +50,16 @@ public:
 
     // Combinational-backward writeback stall. A single-slot signal, reset
     // at the top of every evaluate(), asserted-blocking polarity. It is
-    // true for the remainder of the cycle when a variable-latency load
-    // took the writeback port while a fixed-latency unit also had a
-    // result — that fixed-latency unit is preempted. Every issue/execute
-    // stage (the five units, OperandCollector) reads this at the top of
-    // commit() and self-gates; the WarpScheduler reads it at the top of
-    // evaluate() (early-return) and also gates commit(). The arbiter is
+    // true for the remainder of the cycle whenever a higher-priority source
+    // (load, or divide over a fixed unit) takes the writeback port while
+    // another ready source must hold — i.e. two or more sources presented a
+    // result and only the winner retired. This covers LDST-over-DIVIDE,
+    // LDST-over-fixed, and DIVIDE-over-fixed. Every issue/execute stage (the
+    // five units, OperandCollector) reads this at the top of commit() and
+    // self-gates; the WarpScheduler reads it at the top of evaluate()
+    // (early-return) and also gates commit(). The DIVIDE winner is exempt
+    // from the freeze in its own commit() (it advances), exactly as the
+    // gather buffer winner is. The arbiter is
     // sequenced FIRST in the evaluate sweep so the signal is readable
     // same-cycle by every consumer. COMBINATIONAL backward, `next_` prefix
     // per the cross-stage accessor naming discipline. Backed by
@@ -82,12 +87,14 @@ public:
     }
 
 private:
-    // Counts fixed-latency sources presenting a result this cycle. The
-    // scheduler's binding writeback bitmap guarantees this is <= 1; an
-    // assert in evaluate() is the live check that the scheduler's runtime
+    // Counts fixed-latency sources (ALU/MULTIPLY/TLOOKUP) presenting a result
+    // this cycle. DIVIDE is treated as variable now, so it is excluded. The
+    // scheduler's binding writeback bitmap guarantees this is <= 1; an assert
+    // in evaluate() is the live check that the scheduler's runtime
     // issue->writeback offsets are exact.
     uint32_t count_fixed_with_result() const;
-    // The single fixed-latency source with a result this cycle, or nullptr.
+    // The single fixed-latency source (ALU/MULTIPLY/TLOOKUP) with a result
+    // this cycle, or nullptr. DIVIDE is excluded (variable-latency).
     ExecutionUnit* first_fixed_with_result() const;
 
     Scoreboard& scoreboard_;                  // back-pointer

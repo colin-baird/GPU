@@ -145,13 +145,16 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         ExecUnit unit;
         uint32_t expected_exec_latency;  // unit-accept -> writeback-commit
     };
+    // DIVIDE is omitted here: spec §4.6/§4.7 make it a VARIABLE-latency source
+    // that retires via the arbiter and reserves no fixed offset/bitmap slot
+    // (compute_issue_to_writeback_offset(DIVIDE)==0, exactly like LDST). Its
+    // measured latency is data-dependent and is exercised separately below.
     const std::vector<Case> cases = {
         {"ALU/ADDI",  encode_addi(5, 0, 7),    ExecUnit::ALU,
          /*1-cycle ALU + the REGISTERED unit->arbiter edge*/ 1},
         {"MULTIPLY",  encode_mul(5, 1, 2),     ExecUnit::MULTIPLY,
          defaults.multiply_pipeline_stages},
         {"TLOOKUP",   encode_tlookup(5, 1, 0), ExecUnit::TLOOKUP, kTlookupLatency},
-        {"DIVIDE",    encode_div(5, 1, 2),     ExecUnit::DIVIDE,  kDivideLatency},
     };
 
     uint64_t prev_latency = 0;
@@ -176,6 +179,23 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         REQUIRE(latency > prev_latency);
         prev_latency = latency;
     }
+
+    // DIVIDE handled as a variable-latency source (mirrors LDST). It reserves
+    // NO fixed writeback offset, so compute_issue_to_writeback_offset is 0 and
+    // the latency+transit identity above must NOT be applied to it. With the
+    // default register state (x1=x2=0) the divide is 0/0 -> div-by-zero -> the
+    // full 32 iterations (spec §4.6), so the measured execute latency is 32 —
+    // and crucially 32 != offset(0) + transit, confirming DIVIDE is off the
+    // fixed-offset schedule.
+    REQUIRE(compute_issue_to_writeback_offset(
+                ExecUnit::DIVIDE, defaults.multiply_pipeline_stages, false) == 0);
+    const WbObservation div_obs =
+        run_and_capture({encode_div(5, 1, 2), encode_ecall()}, /*dest_reg=*/5);
+    REQUIRE(div_obs.seen);
+    REQUIRE(div_obs.entry.source_unit == ExecUnit::DIVIDE);
+    const uint64_t div_latency = div_obs.commit_cycle - div_obs.entry.issue_cycle;
+    REQUIRE(div_latency == kDivideLatency);  // 0/0 div-by-zero -> 32 iterations
+    REQUIRE(div_latency != 0 + kFrontPipelineTransit);  // NOT on the fixed schedule
 }
 
 TEST_CASE("Instruction latency: configured multiply depth changes writeback offset",
@@ -228,10 +248,15 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         bool is_vdot8;
         uint64_t expected_operand_collect_cycles;
     };
+    // DIVIDE is excluded: the front-span decomposition below relies on a fixed
+    // issue->writeback offset (offset - exec_span = 1 + opcoll cycles), but
+    // DIVIDE is variable-latency and reserves no fixed offset
+    // (compute_issue_to_writeback_offset(DIVIDE)==0), so the identity does not
+    // apply to it. Its operand-collection cost is the same 1 cycle as the other
+    // 2-operand ops; the variable execute latency is covered elsewhere.
     const std::vector<Case> cases = {
         {"ALU/ADDI", encode_addi(5, 0, 7),    ExecUnit::ALU,      false, 1},
         {"MULTIPLY", encode_mul(5, 1, 2),     ExecUnit::MULTIPLY, false, 1},
-        {"DIVIDE",   encode_div(5, 1, 2),     ExecUnit::DIVIDE,   false, 1},
         {"TLOOKUP",  encode_tlookup(5, 1, 0), ExecUnit::TLOOKUP,  false, 1},
         // VDOT8 reads three source registers and therefore spends two cycles
         // in operand collection rather than one.

@@ -1,0 +1,234 @@
+// Structural-hazard (issue-gate) and travel-window tests for the
+// variable-latency divide change (T5 in the change description).
+//
+// Spec oracle: gpu_architectural_spec.md §4.3 ("DIVIDE is variable-latency ...
+// the scheduler gates DIV issue on DivideUnit::current_busy() OR the
+// kDivideTravelWindow countdown"). §4.7 establishes that a DIVIDE result
+// delayed in result_buffer_ by LDST preemption must still block a new DIV
+// issue (current_busy() includes result_buffer_.current().valid).
+//
+// These tests bind to the issue gate directly (the scheduler's issue counters /
+// diagnostics), NOT to a downstream register value — so they would still fail
+// if the gate were removed even though the functional oracle pre-populates the
+// register file.
+
+#include "catch.hpp"
+
+#include "gpu_sim/config.h"
+#include "gpu_sim/decoder.h"
+#include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/isa.h"
+#include "gpu_sim/stats.h"
+#include "gpu_sim/timing/branch_shadow_tracker.h"
+#include "gpu_sim/timing/divide_unit.h"
+#include "gpu_sim/timing/scoreboard.h"
+#include "gpu_sim/timing/warp_scheduler.h"
+
+#include <memory>
+#include <vector>
+
+using namespace gpu_sim;
+
+namespace {
+
+uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1, uint32_t funct3,
+                uint32_t rd, uint32_t opcode) {
+    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
+           (rd << 7) | opcode;
+}
+uint32_t encode_div(uint32_t rd, uint32_t rs1, uint32_t rs2) {
+    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_DIV, rd, isa::OP_ALU_R);
+}
+
+// Build a DispatchInput-style WarpTrace operand set for a DIV with a known
+// iteration count (used to drive a wired DivideUnit). dvd=0/dvr=7 -> 1 iter.
+DispatchInput make_div_input(uint8_t rd, uint32_t dvd, uint32_t dvr,
+                             uint32_t warp_id = 0) {
+    DispatchInput in;
+    in.decoded.muldiv_op = MulDivOp::DIVU;
+    in.decoded.target_unit = ExecUnit::DIVIDE;
+    in.decoded.rd = rd;
+    in.decoded.has_rd = true;
+    in.warp_id = warp_id;
+    in.trace.warp_id = warp_id;
+    for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
+        in.trace.div_dividend[lane] = dvd;
+        in.trace.div_divisor[lane] = dvr;
+    }
+    return in;
+}
+
+struct SchedFixture {
+    SimConfig config;
+    FunctionalModel func_model;
+    Stats stats;
+    Scoreboard scoreboard;
+    BranchShadowTracker branch_tracker;
+    std::vector<WarpState> warps;
+    std::unique_ptr<WarpScheduler> scheduler;
+
+    explicit SchedFixture(uint32_t num_warps = 1)
+        : config(), func_model(config) {
+        config.num_warps = num_warps;
+        config.start_pc = 0;
+        func_model = FunctionalModel(config);
+        for (uint32_t w = 0; w < num_warps; ++w) {
+            warps.emplace_back(4);
+            warps.back().reset(0);
+        }
+        scheduler = std::make_unique<WarpScheduler>(
+            num_warps, warps.data(), func_model, stats,
+            config.multiply_pipeline_stages);
+        scheduler->set_dependencies(&scoreboard, &branch_tracker, nullptr);
+    }
+
+    void push_div(uint32_t warp, uint32_t pc, uint8_t rd, uint32_t rs1, uint32_t rs2) {
+        BufferEntry e;
+        e.decoded = Decoder::decode(encode_div(rd, rs1, rs2));
+        e.warp_id = warp;
+        e.pc = pc;
+        warps[warp].instr_buffer.push(e);
+    }
+
+    // One scheduler step. Returns true if an instruction issued this cycle.
+    // Applies the scheduler's staged instr-buffer pop via the per-warp
+    // instr_buffer.commit() (driven from TimingModel::tick() in production) so
+    // an issued instruction is removed and the next one becomes the buffer
+    // front next cycle.
+    bool step() {
+        scoreboard.seed_next();
+        scheduler->seed_next();
+        scheduler->evaluate();
+        scheduler->commit();
+        scoreboard.commit();
+        for (auto& w : warps) w.instr_buffer.commit();
+        return scheduler->current_output().has_value();
+    }
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// T5 — travel window. With divide_unit_ unwired (busy term = false), only the
+// kDivideTravelWindow countdown gates a second DIV. Probe the exact release
+// cycle so an off-by-one constant (2 or 4) would be visible.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("WarpScheduler: second DIV blocked for exactly the travel window",
+          "[divide][scheduler]") {
+    // Issue DIV #1 at cycle N. The scheduler arms unit_busy_[DIVIDE] =
+    // kDivideTravelWindow = 3 at issue (committed end of N). Decrement-then-
+    // check ordering (§4.3): at N+1 the gate sees 3-1=2 (>0, block), at N+2
+    // sees 1 (block), at N+3 sees 0 (release). So DIV #2 must be blocked on
+    // exactly 2 cycles (N+1, N+2) and issue on N+3 = issue cycle + 3.
+    //
+    // If kDivideTravelWindow were 2: release would be at N+2 (one fewer block).
+    // If it were 4: release would be at N+4 (one extra block). Either off-by-
+    // one changes the measured release offset below.
+    SchedFixture f(1);
+    // No DivideUnit wired -> busy term is false; the travel window is the sole
+    // gate, isolating it cleanly.
+
+    // Queue two back-to-back DIVs into the single warp's buffer (different
+    // dest regs so no scoreboard WAW interference; rs1/rs2 = x0 so no RAW).
+    f.push_div(0, 0, /*rd=*/5, /*rs1=*/0, /*rs2=*/0);
+    f.push_div(0, 4, /*rd=*/6, /*rs1=*/0, /*rs2=*/0);
+
+    // Cycle N: DIV #1 issues.
+    REQUIRE(f.step());  // issued
+    REQUIRE(f.scheduler->current_output()->decoded.target_unit == ExecUnit::DIVIDE);
+
+    // Now probe the next cycles for when DIV #2 issues.
+    int first_issue_offset = -1;
+    for (int offset = 1; offset <= 6; ++offset) {
+        const bool issued = f.step();
+        if (issued) {
+            first_issue_offset = offset;
+            break;
+        }
+        // While blocked, the diagnostic must be UNIT_BUSY_DIVIDE.
+        REQUIRE(f.scheduler->current_diagnostics()[0] ==
+                SchedulerIssueOutcome::UNIT_BUSY_DIVIDE);
+    }
+    // Spec-derived expectation: release at N+3.
+    CAPTURE(first_issue_offset);
+    REQUIRE(first_issue_offset == 3);
+}
+
+// ---------------------------------------------------------------------------
+// T5 — steady-state busy gate. A wired DivideUnit reporting current_busy()
+// blocks a new DIV regardless of the (expired) travel window.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("WarpScheduler: DIV blocked while the wired divide unit is busy",
+          "[divide][scheduler]") {
+    SchedFixture f(1);
+    DivideUnit div(f.stats);
+    f.scheduler->set_divide_unit(&div);
+
+    // Put the divide unit into a long-running busy state: accept a 32-iteration
+    // op (div-by-zero). current_busy() == busy_.current() must read true after
+    // a commit latches the accept.
+    div.accept(make_div_input(/*rd=*/5, /*dvd=*/1, /*dvr=*/0), 0);
+    div.commit();
+    REQUIRE(div.current_busy());
+
+    // Manually expire the travel window so the busy wire is the only gate.
+    f.scheduler->seed_next();
+    f.scheduler->test_set_unit_busy(ExecUnit::DIVIDE, 0);
+
+    f.push_div(0, 0, /*rd=*/6, /*rs1=*/0, /*rs2=*/0);
+    f.scoreboard.seed_next();
+    f.scheduler->evaluate();
+    f.scheduler->commit();
+    f.scoreboard.commit();
+
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_diagnostics()[0] ==
+            SchedulerIssueOutcome::UNIT_BUSY_DIVIDE);
+    REQUIRE(f.stats.scheduler_unit_busy_stall_cycles[
+                exec_unit_index(ExecUnit::DIVIDE)] >= 1);
+}
+
+// ---------------------------------------------------------------------------
+// T5 (CRITICAL) — delayed-result clobber guard. A DIV whose result sits
+// unconsumed in result_buffer_ (because LDST keeps preempting it at the
+// arbiter) STILL blocks a new DIV issue, because DivideUnit::current_busy()
+// is `busy_.current() || result_buffer_.current().valid`. Without that the
+// single-slot unit's pending result would be clobbered by a second accept.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("WarpScheduler: DIV with a delayed (unconsumed) result still blocks a new DIV",
+          "[divide][scheduler]") {
+    SchedFixture f(1);
+    DivideUnit div(f.stats);
+    f.scheduler->set_divide_unit(&div);
+
+    // Drive a 1-iteration divide to completion WITHOUT consuming the result, so
+    // it lands in result_buffer_ and stays there (the arbiter is absent here,
+    // modelling indefinite LDST preemption keeping the result un-drained).
+    div.accept(make_div_input(/*rd=*/5, /*dvd=*/0, /*dvr=*/7), 0);
+    // 1 iteration: one evaluate/commit produces the result into result_buffer_.
+    div.evaluate();
+    div.commit();
+    REQUIRE(div.current_has_result());      // result is sitting in the buffer
+    REQUIRE_FALSE(div.busy());              // the iterative state has drained...
+    REQUIRE(div.current_busy());            // ...but current_busy() is still true
+                                            // via result_buffer_.current().valid
+
+    // Expire the travel window so ONLY the busy/result-buffer term can gate.
+    f.scheduler->seed_next();
+    f.scheduler->test_set_unit_busy(ExecUnit::DIVIDE, 0);
+
+    f.push_div(0, 0, /*rd=*/6, /*rs1=*/0, /*rs2=*/0);
+    f.scoreboard.seed_next();
+    f.scheduler->evaluate();
+    f.scheduler->commit();
+    f.scoreboard.commit();
+
+    // The new DIV must be blocked: issuing it would call accept() on the unit
+    // and clobber the unconsumed result in result_buffer_.
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_diagnostics()[0] ==
+            SchedulerIssueOutcome::UNIT_BUSY_DIVIDE);
+}

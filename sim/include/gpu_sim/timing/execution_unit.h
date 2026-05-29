@@ -20,14 +20,21 @@ namespace gpu_sim {
 // must follow that order.
 constexpr uint32_t kExecUnitCount = 6;  // ALU..SYSTEM
 
-// Fixed iteration / pipeline latencies. DIVIDE and TLOOKUP are iterative units
-// (a single busy flag + countdown — see divide_unit.h / tlookup_unit.h); their
-// latencies are the single source of truth here and the units reference these
-// constants. MULTIPLY is a fully-pipelined unit whose depth is the SimConfig
-// field `multiply_pipeline_stages` (default 3). The default constant below is
-// used only for default-table documentation/tests; the live WarpScheduler
-// computes multiply writeback offsets and bitmap length from the configured
-// runtime depth.
+// Fixed iteration / pipeline latencies. TLOOKUP is an iterative fixed-latency
+// unit (a single busy flag + countdown — see tlookup_unit.h); its latency is
+// the single source of truth here and the unit references this constant.
+// MULTIPLY is a fully-pipelined unit whose depth is the SimConfig field
+// `multiply_pipeline_stages` (default 3). The default constant below is used
+// only for default-table documentation/tests; the live WarpScheduler computes
+// multiply writeback offsets and bitmap length from the configured runtime
+// depth.
+//
+// kDivideLatency is the MAX divide iteration count (the radix-2 early-out
+// clamp bound), NOT a fixed structural latency: DIVIDE is now a
+// variable-latency writeback source (see divide_unit.h). DivideUnit::accept()
+// computes a per-warp iteration count and clamps it to [1, kDivideLatency];
+// the scheduler structural hazard is enforced by a backward busy-wire gate
+// plus a small travel-window countdown, not by this constant.
 constexpr uint32_t kDivideLatency = 32;
 constexpr uint32_t kTlookupLatency = 17;
 constexpr uint32_t kMulPipelineStages = 3;
@@ -36,17 +43,28 @@ inline constexpr uint32_t exec_unit_index(ExecUnit u) {
     return static_cast<uint32_t>(u);
 }
 
-// Per-unit structural-hazard iteration latency. 0 => fully pipelined (no
-// structural input gate — issue limited only by the writeback bitmap). >0 =>
-// iterative: the unit cannot accept a new op for this many cycles after an
-// issue to it. ALUUnit and MultiplyUnit accept() unconditionally (one
-// op/cycle, fully pipelined); DivideUnit and TLookupUnit carry a single
-// busy flag the next accept() would clobber, so they are iterative.
+// Per-unit structural-hazard iteration latency. 0 => no compile-time
+// structural input gate. >0 => iterative: the unit cannot accept a new op for
+// this many cycles after an issue to it. ALUUnit and MultiplyUnit accept()
+// unconditionally (one op/cycle, fully pipelined). TLookupUnit carries a
+// single busy flag the next accept() would clobber, so it is iterative with a
+// compile-time latency. DivideUnit also carries a single busy slot, but its
+// latency is data-dependent (radix-2 early-out) and can be delayed by LDST
+// preemption, so it CANNOT use a compile-time countdown: its structural
+// hazard is gated by the scheduler's backward busy-wire read of the divide
+// unit plus a small issue->accept travel window (see warp_scheduler.cpp).
 constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
     std::array<uint32_t, kExecUnitCount> t{};
     t[exec_unit_index(ExecUnit::ALU)]      = 0;                // fully pipelined
     t[exec_unit_index(ExecUnit::MULTIPLY)] = 0;                // fully pipelined
-    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideLatency;   // iterative
+    t[exec_unit_index(ExecUnit::DIVIDE)]   = 0;                // variable latency:
+                                                               // structural hazard
+                                                               // enforced by the
+                                                               // scheduler's backward
+                                                               // busy-wire gate +
+                                                               // travel-window
+                                                               // countdown, not a
+                                                               // compile-time latency
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                // FIFO accounting
     t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency;  // sequential
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                // no fixed unit
@@ -63,7 +81,10 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     std::array<uint32_t, kExecUnitCount> t{};
     t[exec_unit_index(ExecUnit::ALU)]      = 3;                      // 0 + 3 REGISTERED edges
     t[exec_unit_index(ExecUnit::MULTIPLY)] = kMulPipelineStages + 2; // (stages-1) + 3
-    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideLatency + 2;     // (LATENCY-1) + 3
+    t[exec_unit_index(ExecUnit::DIVIDE)]   = 0;                      // variable latency:
+                                                                     // retires via the
+                                                                     // arbiter, reserves
+                                                                     // no slot (like LDST)
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
     t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency + 2;    // (LATENCY-1) + 3
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                      // no writeback
@@ -80,12 +101,11 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
         case ExecUnit::MULTIPLY:
             offset = multiply_pipeline_stages + 2;
             break;
-        case ExecUnit::DIVIDE:
-            offset = kDivideLatency + 2;
-            break;
         case ExecUnit::TLOOKUP:
             offset = kTlookupLatency + 2;
             break;
+        case ExecUnit::DIVIDE:  // variable latency: retires via the arbiter,
+                                // reserves no slot (like LDST).
         case ExecUnit::LDST:
         case ExecUnit::SYSTEM:
         case ExecUnit::NONE:
@@ -108,10 +128,11 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(ExecUnit unit,
 }
 
 inline constexpr uint32_t compute_writeback_bitmap_len(uint32_t multiply_pipeline_stages) {
+    // DIVIDE is omitted: it is a variable-latency source that retires via the
+    // arbiter and reserves no writeback-bitmap slot (like LDST).
     return 1 + std::max({
         compute_issue_to_writeback_offset(ExecUnit::ALU, multiply_pipeline_stages, false),
         compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, multiply_pipeline_stages, true),
-        compute_issue_to_writeback_offset(ExecUnit::DIVIDE, multiply_pipeline_stages, false),
         compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, multiply_pipeline_stages, false),
     });
 }
@@ -188,12 +209,20 @@ public:
     // REGISTERED unit->arbiter edge. current_has_result() reads the unit's
     // committed result-buffer state (current_result_buffer_.valid); the
     // writeback arbiter reads it one cycle after the unit produced the
-    // result. consume_result() is a PURE READ — it returns the committed
-    // WritebackEntry and mutates nothing. A preempted (unconsumed) result
-    // is held across a writeback stall by the stalled unit's gated
-    // commit(); the unit's evaluate() overwrites next_result_buffer_ fresh
-    // each non-stalled cycle, so a consumed result naturally clears with
-    // no invalidation.
+    // result. consume_result() is a PURE READ for the fixed-latency units
+    // (ALU/MUL/TLOOKUP) — it returns the committed WritebackEntry and mutates
+    // nothing. A preempted (unconsumed) fixed-latency result is held across a
+    // writeback stall by the stalled unit's gated commit(); the unit's
+    // evaluate() overwrites next_result_buffer_ fresh each non-stalled cycle,
+    // so a consumed result naturally clears with no invalidation.
+    //
+    // The two VARIABLE-latency sources also drive a same-cycle backward wire
+    // from consume_result() so a won result clears even though the global
+    // writeback stall would otherwise freeze the producer: the
+    // LoadGatherBufferFile drives next_release_, and DivideUnit drives
+    // consumed_this_cycle_ (which exempts the winning divide unit from the
+    // stall freeze in its commit()). These wire drives are the documented
+    // exceptions to "consume_result() mutates nothing."
     virtual bool current_has_result() const = 0;
     virtual WritebackEntry consume_result() = 0;
     virtual ExecUnit get_type() const = 0;

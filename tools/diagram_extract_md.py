@@ -144,15 +144,19 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # not read across the stage boundary. The row stays in the inventory
     # but emits no edge (see also INTERNAL_ROWS).
     3: [],
-    # Row 4: the warp scheduler tracks fully-pipelined and iterative
-    # execution-unit availability from its own issue scoreboard
-    # (`unit_busy_` countdown), not by polling each unit's
-    # `current_busy()`. The one surviving unit→scheduler edge is the
-    # LdSt address-gen FIFO accounting (`current_fifo_size()` /
-    # `current_fifo_total_pushes()` / `current_fifo_capacity()`), which
-    # the scheduler reads to enforce the FIFO-slot bound at issue.
+    # Row 4: the warp scheduler tracks fully-pipelined and fixed-latency
+    # iterative (TLOOKUP) execution-unit availability from its own issue
+    # scoreboard (`unit_busy_` countdown / writeback bitmap), not by
+    # polling those units' `current_busy()`. Two surviving unit→scheduler
+    # edges: (1) the LdSt address-gen FIFO accounting (`current_fifo_size()`
+    # / `current_fifo_total_pushes()` / `current_fifo_capacity()`), and
+    # (2) the variable-latency DivideUnit's backward busy signal
+    # (`current_busy()`), which the scheduler reads to gate DIV issue after
+    # the issue->accept travel window (DIVIDE's latency is data-dependent
+    # and cannot be predicted by a compile-time countdown).
     4: [
-        ("LdStUnit", "WarpScheduler", "REGISTERED", "fifo accounting"),
+        ("LdStUnit",   "WarpScheduler", "REGISTERED", "fifo accounting"),
+        ("DivideUnit", "WarpScheduler", "REGISTERED", "divide busy"),
     ],
     # Row 5: per-warp branch-shadow bit. Three writers funnel into
     # BranchShadowTracker; scheduler reads the tracker. Branch

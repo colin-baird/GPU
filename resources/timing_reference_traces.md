@@ -34,7 +34,7 @@ Unless a scenario overrides it:
 |---|---|---|
 | `num_warps` | 1 (primary); 2 where cross-warp interaction is the probe | §3 |
 | `multiply_pipeline_stages` (`STAGES`) | 3 | §4.6 |
-| `DIVIDE_LATENCY` | 32 | §4.6 |
+| `DIVIDE_LATENCY` (max iterations; divide is variable-latency with early-out) | 32 | §4.6 |
 | `TLOOKUP_LATENCY` | 17 | §2.3, §4.6 |
 | `external_memory_latency_cycles` (backend `fixed`) | 17 | §5.6 |
 | cache line / policy | 128 B, direct-mapped, write-through + write-allocate | §5.3 |
@@ -66,7 +66,10 @@ For an op issued at cycle `T`:
 
 ```
 arbiter_consume(T) = T + 2 + ExecLatency
-    ExecLatency = 1 (ALU, CSR reads) | STAGES=3 (MUL) | 32 (DIV) | 17 (TLOOKUP)
+    ExecLatency = 1 (ALU, CSR reads) | STAGES=3 (MUL) | 17 (TLOOKUP)
+    DIV is variable (early-out): ExecLatency = clamp(max over lanes of
+        (msb(|dividend|) - msb(|divisor|) + 1), 1, 32); divisor==0 -> 32,
+        dividend==0 -> 1. Worst case (e.g. div-by-zero, INT_MIN/1) = 32.
     VDOT8: ExecLatency = STAGES, plus +1 for the extra operand-collector cycle
 ```
 
@@ -78,7 +81,7 @@ table (§4.7) exactly:
 |---|---|---|
 | ALU / CSR | 3 | 2+1 |
 | Multiply | STAGES+2 = 5 | 2+3 |
-| Divide | 34 | 2+32 |
+| Divide (variable; no bitmap slot — retires via the arbiter like loads) | — | 2 + iters (worst 34) |
 | TLOOKUP | 19 | 2+17 |
 | VDOT8 | Multiply+1 = 6 | 3+3 |
 
@@ -191,33 +194,40 @@ issues @**9**. (Multiply pipeline occupies unit cycles 5,6,7; result consumed @8
 ### A3 — RAW, DIV → ALU *(exact)*
 
 ```
-I0: DIV x5, x1, x2
+I0: DIV x5, x1, x2     # x1 = INT_MIN (0x80000000), x2 = 1  -> 32 iterations
 I1: ADD x6, x5, x3     # RAW
 ```
 
-`ExecLatency(DIV)=32`. I0 @3; `arbiter_consume=3+2+32=37`; `clear x5` visible @38.
-I1 issues @**38**.
+Divide is variable-latency (early-out); this trace pins `x1=INT_MIN, x2=1` so the
+divide takes its **worst case** of 32 iterations (`msb(|INT_MIN|)=31`,
+`msb(1)=0` → `31-0+1=32`), making `ExecLatency(DIV)=32`. I0 @3;
+`arbiter_consume=3+2+32=37`; `clear x5` visible @38. I1 issues @**38**. With
+smaller operands the RAW stall shrinks proportionally (see A4, where `10/2` → 3
+iterations).
 
 **Observables:** I1 issue cycle = 38; RAW stall = 34 cycles; per-unit DIV count = 1.
 
 ### A4 — WAW, asymmetric latency *(exact)*
 
 ```
-I0: DIV x5, x1, x2     # long-latency writer of x5
+I0: DIV x5, x1, x2     # x1 = 10, x2 = 2  -> 3 iterations (variable early-out)
 I1: ADD x5, x3, x4     # independent sources, same destination x5  (WAW)
 ```
 
-I0 @3; `set x5` visible @4; `clear x5` visible @38 (as A3). I1's sources `x3,x4`
-are not pending, **but its destination `x5` is pending** (WAW), so issue is held
-until x5 clears: I1 issues @**38** (not @4).
+`10/2`: `msb(|10|)=3`, `msb(|2|)=1` → `max(1, 3-1+1)=3` iterations, so
+`ExecLatency(DIV)=3`. I0 @3; `set x5` visible @4; `clear x5` visible @9
+(`arbiter_consume=3+2+3=8`, clear visible @9). I1's sources `x3,x4` are not
+pending, **but its destination `x5` is pending** (WAW), so issue is held until x5
+clears: I1 issues @**9** (not @4).
 
 **Why it matters (§4.6, §8):** without the WAW guard the fast ALU `ADD` would
-issue @4 and write x5 @ `arbiter_consume(4)=7`; the slow `DIV` then writes x5 @37
-— the two writes retire **out of program order**, corrupting x5. The scoreboard's
-destination check prevents the second writer from issuing while the first is
-outstanding.
+issue @4 and write x5 @ `arbiter_consume(4)=7`; the `DIV` then writes x5 @8 — the
+two writes retire **out of program order**, corrupting x5. Even with the divide
+early-out shrinking the gap to a single cycle, the hazard is real; the
+scoreboard's destination check prevents the second writer from issuing while the
+first is outstanding.
 
-**Observables:** I1 issue cycle = 38; final architected `x5` = the `ADD`'s result
+**Observables:** I1 issue cycle = 9; final architected `x5` = the `ADD`'s result
 (program-order-last writer), confirming no reordering.
 
 ### A5 — WAR is not a hazard *(exact, negative control)*
@@ -260,7 +270,7 @@ W1: ADD x10,x1,x2 ; ADD x11,x10,x3 ; ... ; ECALL    # independent ALU chain (no 
 ```
 
 While W0 is blocked (its `DIV` is outstanding and the dependent `ADD` is
-RAW-stalled on x5 for ~34 cycles, A3), the scheduler issues **W1's ALU ops** in
+RAW-stalled on x5 for up to ~34 cycles for a worst-case divide, A3), the scheduler issues **W1's ALU ops** in
 the otherwise-idle issue slots. The divide latency is *hidden* by W1 work rather
 than idled (§11 Principle 4).
 
@@ -272,19 +282,26 @@ A8 for why a *second divide* would not overlap.
 ### A8 — Structural hazard on the non-pipelined divide unit *(2W, spot)*
 
 ```
-W0: DIV x5, x1, x2     # issues @3
+W0: DIV x5, x1, x2     # x1 = INT_MIN, x2 = 1 -> 32 iterations; issues @3
 W1: DIV x15,x1, x2     # wants the single DIVIDE unit
 ```
 
-`DIVIDE` is non-pipelined with an iteration-latency countdown of 32 (§4.3): a
-second issue to the unit is blocked while the countdown is non-zero. W0's divide
-arms the countdown @3; W1's divide is therefore **structurally blocked** until
-the unit frees, issuing at ≈ cycle **35** (`3 + 32`, ±1 — see
-[Ambiguities](#ambiguities-to-validate)). The two divides **serialize**;
-warp-switching cannot hide latency through a busy non-pipelined unit.
+`DIVIDE` is non-pipelined (a single result slot). Under the variable-latency
+model the scheduler no longer arms a fixed 32-cycle countdown; instead it blocks
+a second DIV while the divide unit reports busy — a backward busy signal
+(`current_busy()`, which stays asserted until the result is consumed at
+writeback) plus a small issue→accept travel window (`kDivideTravelWindow=3`,
+§4.3). This trace pins `INT_MIN/1` so W0's divide runs the full 32 iterations.
+W0's divide occupies the unit from issue @3; W1's divide is therefore
+**structurally blocked** until the unit frees, issuing at ≈ cycle **35** for
+these 32-iteration operands. The two divides **serialize**; warp-switching cannot
+hide latency through a busy non-pipelined unit. (Because the latency is now
+operand-dependent, the test asserts the serialization as a lower bound,
+`W1.issue - W0.issue ≥ 30`, rather than an exact cycle.)
 
-**Observables (spot):** W1.`DIV` issue ≈ 35; two divides serialized (not
-overlapped); per-unit DIV count = 2 over ≈ 2×32 cycles.
+**Observables (spot):** W1.`DIV` issue ≈ 35 (operand-dependent); two divides
+serialized (not overlapped); per-unit DIV count = 2 over ≈ 2×32 cycles for these
+32-iteration operands.
 
 ---
 
@@ -620,10 +637,10 @@ Highlights, with measured actuals:
 | ALU issue→writeback offset (P2) | 3 | 3 | ✅ |
 | A1 RAW ALU→ALU stall (issue diff) | 4 | 4 | ✅ |
 | A2 RAW MUL→ALU | 6 | 6 | ✅ |
-| A3 RAW DIV→ALU | 35 | 35 | ✅ |
-| A4 WAW hold; final `x5` (no reorder) | 35; 10 | 35; 10 | ✅ |
+| A3 RAW DIV→ALU (`INT_MIN/1` → 32 iters) | 35 | 35 | ✅ |
+| A4 WAW hold; final `x5` (no reorder) (`10/2` → 3 iters) | 6; 10 | 6; 10 | ✅ |
 | A5 WAR not tracked (issue diff) | 1 | 1 | ✅ |
-| A8 second-divide issue (serialized) | ≈ issue+32 | issue+32 exactly (cycle 35) | ✅ exact |
+| A8 second-divide issue (serialized, `INT_MIN/1`) | ≥ 30 (operand-dependent) | issue+32 for 32-iter operands | ✅ |
 | B2 forward-taken redirect (issue diff) | 6 (`T+5`) | 6 | ✅ exact |
 | B4 JALR always-mispredict redirect | 5 (`T+5`) | 5 | ✅ exact |
 | B-loop predictions / mispred / flush | 5 / 1 / 1 | 5 / 1 / 1 | ✅ |
@@ -682,9 +699,17 @@ reference **fixed a choice**. Status after running the comparison:
 1. **First-issue cycle (P1).** **RESOLVED — matched.** Measured scheduler-issue
    of the first instruction = 3 (stamped `issue_cycle` 5). No +1 shift; the
    reference's absolute cycles stand as written.
-4. **Non-pipelined unit countdown zero point (A8).** **RESOLVED — matched.** The
-   second divide issues at exactly `issue + DIVIDE_LATENCY` (scheduler-issue 35,
-   stamped 37) — no ±1. Two same-unit divides serialize.
+4. **Non-pipelined divide structural-hazard gate (A8).** **RESOLVED — matched
+   (mechanism updated for variable-latency divide).** The scheduler no longer
+   arms a fixed 32-cycle countdown; it blocks a second DIV on the divide unit's
+   backward busy signal (`current_busy()`, held until the result is consumed)
+   plus a travel window `kDivideTravelWindow = 3` (the issue→accept transit
+   before `busy_` is observable; derivation: issue @N → opcoll pull @N+1 →
+   accept sets `busy_` @N+2 → observable @N+3, so the window is exactly 3). For
+   the pinned 32-iteration operands (`INT_MIN/1`) the second divide still issues
+   at ≈ `issue + 32`; the test asserts the serialization as a lower bound
+   (`≥ 30`) because the latency is now operand-dependent. Two same-unit divides
+   serialize.
 2, 3. **Memory miss latency (P5 submit-vs-admit, response-read).** **RESOLVED —
    reference was 1 cycle high; corrected.** The subsystem-direct harness
    (`test_reference_memory_traces.cpp`, C2) measured, for a coalesced miss with

@@ -1103,8 +1103,12 @@ TEST_CASE("WritebackArbiter: queued memory sources preserve simultaneous hit and
     WritebackArbiter arbiter(scoreboard, stats);
     QueuedWritebackSource hit_source(ExecUnit::LDST);
     QueuedWritebackSource fill_source(ExecUnit::LDST);
-    arbiter.add_source(&hit_source);
+    // The arbiter's variable-latency scan keeps the LAST matching LDST source
+    // it visits, so register the fill source first and the hit source last to
+    // model the gather buffer extracting the hit before the fill within the
+    // single arbiter port (hit-before-fill ordering at the arbiter).
     arbiter.add_source(&fill_source);
+    arbiter.add_source(&hit_source);
 
     scoreboard.seed_next();
     scoreboard.set_pending(0, 5);
@@ -1130,14 +1134,19 @@ TEST_CASE("WritebackArbiter: queued memory sources preserve simultaneous hit and
     arbiter.commit();
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
-    REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
+    REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);  // hit retires first
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
     REQUIRE(scoreboard.current_pending(0, 6));
-    REQUIRE(fill_source.current_has_result());
-    // Both sources are variable-latency (get_type()==LDST), so neither
-    // triggers the fixed-vs-variable preemption stall.
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
+    REQUIRE(fill_source.current_has_result());  // fill retained for next cycle
+    // GENERALIZED writeback-stall rule (spec §4.7): the stall asserts whenever
+    // two or more sources presented a result and only the winner retired — a
+    // loser exists. Here both LDST sources are ready, so the hit wins and the
+    // stall asserts to hold the fill. (The old rule fired only on
+    // fixed-vs-variable preemption; this is the generalized form.) No fixed
+    // unit and no divide are involved, so neither per-class counter moves.
+    REQUIRE(arbiter.next_writeback_stall());
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
+    REQUIRE(stats.divide_writeback_preempted_cycles == 0);
 
     scoreboard.seed_next();
     arbiter.evaluate();

@@ -167,13 +167,21 @@ TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 6 issue cycles", "[reft
 
 TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 35 issue cycles", "[reftrace][scoreboard]") {
     PipeRun r(1);
+    // VARIABLE-LATENCY DIVIDE (spec §4.6). Make the 32-iteration case EXPLICIT
+    // and deterministic rather than relying on the default 0/0 div-by-zero. Use
+    // signed DIV of INT_MIN / 1: |INT_MIN| = 0x80000000 fits in 64 bits with
+    // msb 31, |1| has msb 0, so iters = max(1, 31-0+1) = 32 (the clamp ceiling).
+    // Dependent WAW/RAW spacing = 3 + ExecLat = 3 + 32 = 35 (see A4 for the
+    // "3 + ExecLat" decomposition).
+    r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
+    r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ADD(6, 5, 3), ECALL()});
     const WbRec* p = r.first(0, 5);
     const WbRec* d = r.first(0, 6);
     REQUIRE(p);
     REQUIRE(d);
     CAPTURE(p->issue_cycle, d->issue_cycle);
-    CHECK(d->issue_cycle - p->issue_cycle == 35);  // 3 + ExecLat(DIV=32)
+    CHECK(d->issue_cycle - p->issue_cycle == 35);  // 3 + ExecLat(DIV=32 iters)
 }
 
 TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder", "[reftrace][scoreboard]") {
@@ -190,7 +198,15 @@ TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder"
     CHECK(divw->source_unit == ExecUnit::DIVIDE);
     CHECK(addw->source_unit == ExecUnit::ALU);
     CAPTURE(divw->issue_cycle, addw->issue_cycle);
-    CHECK(addw->issue_cycle - divw->issue_cycle == 35);    // WAW held to the long clear
+    // VARIABLE-LATENCY DIVIDE (spec §4.6). DIV x5 = 10/2: signed magnitudes
+    // |10|=0b1010 -> msb 3, |2| -> msb 1; iters = max(1, 3-1+1) = 3, and the
+    // warp clamp leaves 3. The established WAW dependent-issue spacing
+    // (A1/A2/A3) is 3 + ExecLat(unit): the +3 is the 2-cycle front transit plus
+    // the +1 scoreboard-clear-visible-next-cycle term, and ExecLat is the
+    // unit-accept -> arbiter-consume span. For the variable divide ExecLat is
+    // the iteration count = 3, so spacing = 3 + 3 = 6. (Old fixed-32 model gave
+    // 3 + 32 = 35.)
+    CHECK(addw->issue_cycle - divw->issue_cycle == 6);     // WAW held to the clear
     CHECK(divw->commit_cycle < addw->commit_cycle);        // program order preserved
     CHECK(r.reg(0, 0, 5) == 10);                           // final value = ADD (last writer)
 }
@@ -227,6 +243,15 @@ TEST_CASE("RefTrace A6: independent ops issue back-to-back (no false stall)", "[
 
 TEST_CASE("RefTrace A8: two warps' divides serialize on the single DIVIDE unit", "[reftrace][scoreboard]") {
     PipeRun r(2);
+    // VARIABLE-LATENCY DIVIDE (spec §4.6, §4.3). The serialization lower bound
+    // is a function of the FIRST divide's iteration count, so pin it explicitly
+    // to the worst case rather than relying on the default 0/0. INT_MIN / 1 ->
+    // 32 iterations (|INT_MIN| msb 31, |1| msb 0; 31-0+1 = 32). The second
+    // warp's divide is structurally blocked on the single DivideUnit
+    // (current_busy()) until the first frees (~32 iters later), so warp-
+    // switching does NOT overlap them.
+    r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
+    r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ECALL()});
     const WbRec* d0 = r.first(0, 5);
     const WbRec* d1 = r.first(1, 5);
@@ -234,8 +259,6 @@ TEST_CASE("RefTrace A8: two warps' divides serialize on the single DIVIDE unit",
     REQUIRE(d1);
     CAPTURE(d0->issue_cycle, d1->issue_cycle);
     CHECK(r.stats.div_stats.instructions == 2);
-    // Structural hazard: the second divide cannot accept until the unit frees
-    // (~DIVIDE_LATENCY later), so warp-switching does NOT overlap them.
     CHECK(d1->issue_cycle - d0->issue_cycle >= 30);
 }
 

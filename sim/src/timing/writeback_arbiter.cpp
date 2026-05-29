@@ -17,11 +17,23 @@ void WritebackArbiter::add_source(ExecutionUnit* unit) {
 }
 
 namespace {
-// The variable-latency source — the LoadGatherBufferFile — registers with
-// get_type()==LDST. Every other source (ALU/MULTIPLY/DIVIDE/TLOOKUP) is a
-// fixed-latency unit reserved on the scheduler's writeback bitmap.
+// The two variable-latency sources are the LoadGatherBufferFile
+// (get_type()==LDST) and the DivideUnit (get_type()==DIVIDE). The remaining
+// sources (ALU/MULTIPLY/TLOOKUP) are fixed-latency units reserved on the
+// scheduler's writeback bitmap. count_fixed_with_result() /
+// first_fixed_with_result() scan only the fixed units, so the
+// at-most-one-fixed invariant the bitmap guarantees still holds.
 bool is_variable_latency(const ExecutionUnit* src) {
+    return src->get_type() == ExecUnit::LDST ||
+           src->get_type() == ExecUnit::DIVIDE;
+}
+
+// Among the variable-latency sources, LDST outranks DIVIDE.
+bool is_ldst(const ExecutionUnit* src) {
     return src->get_type() == ExecUnit::LDST;
+}
+bool is_divide(const ExecutionUnit* src) {
+    return src->get_type() == ExecUnit::DIVIDE;
 }
 }  // namespace
 
@@ -63,34 +75,54 @@ void WritebackArbiter::evaluate() {
     assert(count_fixed_with_result() <= 1 &&
            "scheduler bitmap must prevent fixed-vs-fixed writeback contention");
 
-    // Locate the (at most one) ready variable-latency source and the (at most
-    // one, asserted above) ready fixed-latency unit.
-    ExecutionUnit* variable = nullptr;
+    // Locate the (at most one each) ready LDST source, ready DIVIDE source,
+    // and ready fixed-latency unit (the assert above guarantees at most one
+    // fixed unit).
+    ExecutionUnit* ldst = nullptr;
+    ExecutionUnit* divide = nullptr;
     for (auto* source : sources_) {
-        if (is_variable_latency(source) && source->current_has_result()) {
-            variable = source;
-            break;
+        if (!source->current_has_result()) continue;
+        if (is_ldst(source)) {
+            ldst = source;
+        } else if (is_divide(source)) {
+            divide = source;
         }
     }
     ExecutionUnit* fixed = first_fixed_with_result();
 
-    // Fixed-priority arbitration: variable-latency sources (loads) first,
-    // fixed-latency units second. A load on the critical path of every
-    // dependent instruction must retire as early as possible.
+    // Three-tier fixed-priority arbitration: LDST > DIVIDE > {ALU,MUL,TLOOKUP}.
+    // A load is on the critical path of every dependent instruction, so it
+    // retires first; a variable-latency divide retires ahead of the
+    // predictable fixed-latency units.
     ExecutionUnit* winner = nullptr;
-    if (variable != nullptr) {
-        winner = variable;
-        // A fixed-latency unit with a result this cycle lost the port — it is
-        // preempted. Assert the combinational-backward stall so it (and every
-        // other issue/execute stage) freezes for the cycle.
-        if (fixed != nullptr) {
-            writeback_stall_.drive(true);
-            stats_.fixed_writeback_preempted_cycles++;
-        }
+    if (ldst != nullptr) {
+        winner = ldst;
+    } else if (divide != nullptr) {
+        winner = divide;
     } else if (fixed != nullptr) {
         winner = fixed;
     }
     // else: idle writeback cycle.
+
+    // Generalized writeback-stall rule: assert the combinational-backward
+    // stall whenever a LOSER exists this cycle — i.e. two or more sources are
+    // ready, so the winner takes the port and every other ready source must
+    // hold. This uniformly covers LDST-over-DIVIDE, LDST-over-fixed, and
+    // DIVIDE-over-fixed. The DIVIDE winner is exempt from the freeze in its
+    // own commit() (see DivideUnit::commit / consumed_this_cycle_), exactly as
+    // the gather buffer winner is.
+    if (winner != nullptr && ready_source_count() >= 2) {
+        writeback_stall_.drive(true);
+        // Per-loser-class counters. A fixed unit is preempted whenever it has
+        // a result this cycle but did not win (winner is LDST or DIVIDE). A
+        // divide is preempted when LDST wins while DIVIDE also had a result.
+        if (winner != fixed && fixed != nullptr) {
+            stats_.fixed_writeback_preempted_cycles++;
+        }
+        if (winner == ldst && divide != nullptr) {
+            stats_.divide_writeback_preempted_cycles++;
+        }
+    }
 
     if (winner != nullptr) {
         WritebackEntry entry = winner->consume_result();

@@ -433,7 +433,8 @@ Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`,
 
 | Field | Meaning |
 |-------|---------|
-| `fixed_writeback_preempted_cycles` | Cycles a fixed-latency writeback was held off because a variable-latency load won the writeback port — equivalently, the count of combinational-backward writeback-stall cycles. Under fixed-priority arbitration there is no round-robin conflict to count, and the scheduler's binding writeback bitmap makes fixed-vs-fixed contention impossible, so the only contention the arbiter resolves is variable-vs-fixed. |
+| `fixed_writeback_preempted_cycles` | Cycles a ready FIXED-latency unit (ALU, MUL, TLOOKUP) was the preempted loser at the writeback port. The arbiter applies a three-tier fixed priority — LDST > DIVIDE > {ALU, MUL, TLOOKUP} — and asserts a one-cycle writeback stall whenever ≥2 sources are ready in the same cycle (the loser(s) must hold). This counter increments on the cycles a fixed unit lost (to a load or to a divide). The scheduler's binding writeback bitmap makes fixed-vs-fixed contention impossible, so a fixed unit is always preempted by a variable-latency source. |
+| `divide_writeback_preempted_cycles` | Cycles a ready DIVIDE result was preempted at the writeback port by a higher-priority load (LDST-over-DIVIDE). Under the same three-tier rule above, DIVIDE outranks the fixed units but loses to LDST, so this counts only the cycles a ready divide held while a load took the port. |
 
 ### 5.4 Report formats
 

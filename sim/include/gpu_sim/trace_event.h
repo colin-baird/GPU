@@ -51,6 +51,13 @@ struct TraceEvent {
     bool is_tlookup = false;
     std::array<uint32_t, WARP_SIZE> tlookup_indices{};
 
+    // DIVIDE — raw per-lane operands captured by the functional model on the
+    // DIV path. The timing model (DivideUnit::accept) reads these plus
+    // decoded.muldiv_op to compute the radix-2 early-out iteration count; the
+    // iteration-count POLICY lives entirely in the timing model, not here.
+    std::array<uint32_t, WARP_SIZE> div_dividend{};
+    std::array<uint32_t, WARP_SIZE> div_divisor{};
+
     // CSR
     bool is_csr = false;
     uint16_t csr_addr = 0;
