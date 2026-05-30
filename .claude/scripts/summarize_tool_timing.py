@@ -1,317 +1,335 @@
 #!/usr/bin/env python3
-"""Summarize .claude/logs/tool_timing.jsonl.
+"""Summarize .claude/logs/tool_timing.jsonl into a wall-clock breakdown.
 
-Reports per-session agent-active time, broken down by command bucket, with
-correct handling of:
+Companion to log_tool_timing.py. The logger writes one JSONL line per hook
+firing (start/end/stop/submit/subagent_start/subagent_stop); this script
+reconstructs each session's timeline and attributes active wall-clock time to
+disjoint buckets WITHOUT double-counting.
 
-  * User-input wait — gaps between Stop and UserPromptSubmit excluded.
-  * Parallel tool calls — tool wait is the interval *union*, not the sum,
-    so overlapping calls within a turn aren't double-counted.
-  * Subagents — treated as siblings of the parent. Each agent (top-level or
-    subagent) is its own session_id in the log; the analysis rolls a parent
-    and its descendants into a single tree report. The parent's outer
-    Agent-tool wait is excluded because it just wraps the child's work.
+Why the previous (tree/session-rollup) model was wrong for this log
+-------------------------------------------------------------------
+Subagent tool calls fire the PARENT's PreToolUse/PostToolUse hooks, so they are
+logged under the SAME session_id as the parent, with start/end timestamps that
+fall INSIDE the enclosing `Agent` tool interval. Measured on the current log:
+2,459 leaf-tool calls are nested inside a same-session `Agent` interval, while
+only 1 of 30 sessions ever begins inside another session's `Agent` interval.
+Subagents therefore do NOT get their own session_id here; the old assumption
+("each agent is its own session_id, roll descendants into a tree") leaves the
+`Agent` wrapper undropped, which both double-counts nested tool time in the
+per-tool sums AND mislabels subagent model-generation as "tool wait".
 
-Subagent linkage: SubagentStart/SubagentStop events are logged with their
-full payload meta (see logger). If they include an explicit parent
-session_id we use it; otherwise we fall back to temporal containment:
-a session whose first event falls inside another session's Agent tool
-interval is assumed to be that Agent call's subagent.
+The fix: an `Agent` interval is a CONTAINER, not a leaf. Classify every instant
+of wall-clock by its INNERMOST active interval, so each instant lands in exactly
+one bucket:
+
+  tool execution      a leaf tool (Bash/Read/Edit/...) is active
+  human wait          a blocking-on-human tool is active (AskUserQuestion,
+                      ExitPlanMode, EnterPlanMode) and no leaf tool is
+  subagent generation an `Agent` container is active but no leaf tool is
+                      (the subagent is thinking)
+  main generation     inside a turn but none of the above is active
+                      (the main agent is thinking)
+  idle                outside any turn (waiting on the human between prompts)
+
+Tool execution is split into main-agent vs subagent by whether the leaf
+interval is contained in an `Agent` interval. The union math is overlap-safe,
+so concurrent subagents (this log peaks at 11) never inflate a bucket.
+
+Known limitation: the rare genuinely-separate child session (1 here) is counted
+on its own AND as subagent-generation time in the parent's `Agent` interval.
+With agent_transcript_path one could attribute it precisely; the magnitude
+(~21 events) does not justify it.
 
 Usage:
-  python3 .claude/scripts/summarize_tool_timing.py            # all roots
-  python3 .claude/scripts/summarize_tool_timing.py <session>  # one tree
-  python3 .claude/scripts/summarize_tool_timing.py --flat     # no rollup
+  python3 summarize_tool_timing.py [--log PATH] [--by-session] [--by-tool]
 """
+import argparse
+import collections
 import json
 import os
 import re
-import sys
-from collections import defaultdict
 from pathlib import Path
 
-PROJECT_DIR = os.environ.get("CLAUDE_PROJECT_DIR") or str(Path(__file__).resolve().parents[2])
-LOG_FILE = Path(PROJECT_DIR) / ".claude" / "logs" / "tool_timing.jsonl"
+# Leaf tools that block on the human rather than doing machine work.
+HUMAN_WAIT_TOOLS = {"AskUserQuestion", "ExitPlanMode", "EnterPlanMode"}
+# Container tools: wrap a whole subagent run.
+CONTAINER_TOOLS = {"Agent", "Task"}
 
+# Bash command -> coarse bucket, for the --by-tool view.
 BASH_PATTERNS = [
-    (re.compile(r"\brun_workload_benchmarks\.sh\b"), "benchmarks"),
-    (re.compile(r"\bbench_compare\.py\b"),           "benchmarks"),
-    (re.compile(r"\bctest\b"),                       "ctest"),
-    (re.compile(r"\bcmake\s+--build\b"),             "cmake-build"),
-    (re.compile(r"\bcmake\s+-B\b"),                  "cmake-config"),
-    (re.compile(r"\b(rg|grep|find)\b"),              "search"),
-    (re.compile(r"\bgit\b"),                         "git"),
-    (re.compile(r"/sim/tests/test_"),                "sim-tests"),
+    (re.compile(r"\brun_workload_benchmarks\.sh\b"), "bash:benchmarks"),
+    (re.compile(r"\bbench_compare\.py\b"),           "bash:benchmarks"),
+    (re.compile(r"\bctest\b"),                       "bash:ctest"),
+    (re.compile(r"\bcmake\s+--build\b"),             "bash:cmake-build"),
+    (re.compile(r"\bcmake\s+-B\b"),                  "bash:cmake-config"),
+    (re.compile(r"\b(rg|grep|find)\b"),              "bash:search"),
+    (re.compile(r"\bgit\b"),                         "bash:git"),
+    (re.compile(r"/sim/tests/test_"),                "bash:sim-tests"),
 ]
 
 
-def bucket(tool_name: str, tool_input: dict) -> str:
-    if tool_name != "Bash":
-        return tool_name
+def bash_bucket(tool_input):
     cmd = (tool_input or {}).get("command", "").strip()
     if not cmd:
-        return "Bash"
+        return "bash:other"
     for pat, label in BASH_PATTERNS:
         if pat.search(cmd):
             return label
-    return cmd.split()[0]
+    return "bash:" + cmd.split()[0]
 
 
-def interval_union(intervals: list[tuple[float, float]]) -> float:
-    """Total length covered by the union of (start, end) intervals."""
-    if not intervals:
-        return 0.0
-    intervals = sorted(intervals)
-    total = 0.0
-    cur_s, cur_e = intervals[0]
-    for s, e in intervals[1:]:
-        if s <= cur_e:
-            cur_e = max(cur_e, e)
+# ---- interval algebra (lists of (start, end); helpers keep them disjoint) ----
+
+def merge(intervals):
+    ivs = sorted((s, e) for s, e in intervals if e > s)
+    if not ivs:
+        return []
+    out = [list(ivs[0])]
+    for s, e in ivs[1:]:
+        if s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
         else:
-            total += cur_e - cur_s
-            cur_s, cur_e = s, e
-    total += cur_e - cur_s
-    return total
+            out.append([s, e])
+    return [(s, e) for s, e in out]
 
 
-class SessionData:
-    def __init__(self, sid: str):
-        self.sid = sid
-        self.first_ts: float | None = None
-        self.last_ts: float | None = None
-        self.call_intervals: list[tuple[float, float, str, str]] = []
-        self.agent_intervals: list[tuple[float, float]] = []
-        self.user_wait: float = 0.0
-        self.subagent_events: list[dict] = []
-        self.declared_parent: str | None = None
+def length(intervals):
+    return sum(e - s for s, e in merge(intervals))
 
 
-def parse_log() -> dict[str, SessionData]:
-    if not LOG_FILE.exists():
-        return {}
-    raw: dict[str, list[dict]] = defaultdict(list)
-    with LOG_FILE.open() as f:
-        for line in f:
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            raw[ev.get("session", "")].append(ev)
-
-    sessions: dict[str, SessionData] = {}
-    for sid, events in raw.items():
-        sd = SessionData(sid)
-        events.sort(key=lambda e: e["ts"])
-        pending_by_id: dict[str, tuple[float, str, dict]] = {}
-        pending_by_tool: dict[str, list[tuple[float, dict, str | None]]] = defaultdict(list)
-        stop_ts: float | None = None
-        for ev in events:
-            ts = ev["ts"]
-            sd.first_ts = ts if sd.first_ts is None else min(sd.first_ts, ts)
-            sd.last_ts = ts if sd.last_ts is None else max(sd.last_ts, ts)
-            kind = ev.get("kind")
-            tool = ev.get("tool", "")
-            tuid = ev.get("tool_use_id")
-            if kind == "stop":
-                if stop_ts is None:
-                    stop_ts = ts
-                continue
-            if kind == "submit":
-                if stop_ts is not None:
-                    sd.user_wait += ts - stop_ts
-                    stop_ts = None
-                continue
-            if kind in ("subagent_start", "subagent_stop"):
-                sd.subagent_events.append(ev)
-                meta = ev.get("meta") or {}
-                parent = (meta.get("parent_session_id")
-                          or meta.get("parent_session")
-                          or meta.get("parentSessionId"))
-                if parent and not sd.declared_parent:
-                    sd.declared_parent = parent
-                continue
-            stop_ts = None
-            if kind == "start":
-                inp = ev.get("input", {})
-                if tuid:
-                    pending_by_id[tuid] = (ts, tool, inp)
-                else:
-                    pending_by_tool[tool].append((ts, inp, tuid))
-                continue
-            if kind == "end":
-                start_ts: float | None = None
-                start_tool: str | None = None
-                inp: dict = {}
-                if tuid and tuid in pending_by_id:
-                    start_ts, start_tool, inp = pending_by_id.pop(tuid)
-                elif pending_by_tool.get(tool):
-                    start_ts, inp, _ = pending_by_tool[tool].pop(0)
-                    start_tool = tool
-                if start_ts is None:
-                    continue
-                b = bucket(start_tool, inp)
-                sd.call_intervals.append((start_ts, ts, b, start_tool))
-                if start_tool in ("Agent", "Task"):
-                    sd.agent_intervals.append((start_ts, ts))
-        sessions[sid] = sd
-    return sessions
-
-
-def infer_parent(sd: SessionData, all_sessions: dict[str, SessionData]) -> str | None:
-    if sd.declared_parent and sd.declared_parent in all_sessions:
-        return sd.declared_parent
-    if sd.first_ts is None:
-        return None
-    candidates: list[tuple[float, str]] = []
-    for psid, psd in all_sessions.items():
-        if psid == sd.sid:
-            continue
-        for a_s, a_e in psd.agent_intervals:
-            if a_s <= sd.first_ts and (sd.last_ts is None or sd.last_ts <= a_e):
-                candidates.append((a_e - a_s, psid))
-    if not candidates:
-        return None
-    candidates.sort()
-    return candidates[0][1]
-
-
-def build_tree(sessions: dict[str, SessionData]) -> tuple[dict[str, list[str]], list[str]]:
-    parent_of: dict[str, str | None] = {}
-    for sid, sd in sessions.items():
-        parent_of[sid] = infer_parent(sd, sessions)
-    children_of: dict[str, list[str]] = defaultdict(list)
-    roots: list[str] = []
-    for sid, p in parent_of.items():
-        if p is None:
-            roots.append(sid)
+def intersect(a, b):
+    a, b = merge(a), merge(b)
+    out, i, j = [], 0, 0
+    while i < len(a) and j < len(b):
+        s, e = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+        if s < e:
+            out.append((s, e))
+        if a[i][1] < b[j][1]:
+            i += 1
         else:
-            children_of[p].append(sid)
-    return children_of, roots
-
-
-def collect_descendants(root: str, children_of: dict[str, list[str]]) -> list[str]:
-    out = [root]
-    stack = list(children_of.get(root, []))
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        stack.extend(children_of.get(node, []))
+            j += 1
     return out
 
 
-def report_tree(root: str, sessions: dict[str, SessionData],
-                children_of: dict[str, list[str]]) -> None:
-    members = collect_descendants(root, children_of)
-    members = [m for m in members if m in sessions]
-    first = min(sessions[m].first_ts for m in members if sessions[m].first_ts is not None)
-    last  = max(sessions[m].last_ts  for m in members if sessions[m].last_ts  is not None)
-    wall = last - first
-
-    user_wait = sessions[root].user_wait
-    active = max(wall - user_wait, 0.0)
-
-    intervals: list[tuple[float, float]] = []
-    bucket_sum: dict[str, float] = defaultdict(float)
-    bucket_count: dict[str, int] = defaultdict(int)
-    for m in members:
-        sd = sessions[m]
-        has_kids = bool(children_of.get(m))
-        for s, e, b, tool in sd.call_intervals:
-            # Drop Agent/Task wrappers on any node that has children — they
-            # are delegation, not work, and would double-count the child's
-            # actual activity.
-            if tool in ("Agent", "Task") and has_kids:
+def subtract(a, b):
+    a, b = merge(a), merge(b)
+    out = []
+    for s, e in a:
+        cur = s
+        for bs, be in b:
+            if be <= cur:
                 continue
-            intervals.append((s, e))
-            bucket_sum[b] += e - s
-            bucket_count[b] += 1
-    tool_wait = interval_union(intervals)
-
-    head = f"session {root[:8]}"
-    if len(members) > 1:
-        head += f"  (+{len(members)-1} subagent{'s' if len(members)>2 else ''})"
-    print(head)
-    print(f"  wall clock:            {wall:7.1f}s")
-    print(f"  user-input wait:       {user_wait:7.1f}s  (excluded)")
-    print(f"  agent-active time:     {active:7.1f}s")
-    if active > 0:
-        print(f"    tool wait (union):   {tool_wait:7.1f}s  ({100*tool_wait/active:.1f}%)")
-        print(f"    gen + harness:       {active-tool_wait:7.1f}s  ({100*(active-tool_wait)/active:.1f}%)")
-    if bucket_sum:
-        print(f"  {'bucket':<26} {'n':>4} {'sum_s':>9} {'mean_s':>8}")
-        for b, total in sorted(bucket_sum.items(), key=lambda x: -x[1]):
-            n = bucket_count[b]
-            print(f"  {b:<26} {n:>4} {total:>9.2f} {total/n:>8.2f}")
-    print()
-
-
-def report_flat(sd: SessionData) -> None:
-    wall = (sd.last_ts - sd.first_ts) if (sd.first_ts and sd.last_ts) else 0.0
-    active = max(wall - sd.user_wait, 0.0)
-    intervals = [(s, e) for s, e, _, _ in sd.call_intervals]
-    tool_wait = interval_union(intervals)
-    bucket_sum: dict[str, float] = defaultdict(float)
-    bucket_count: dict[str, int] = defaultdict(int)
-    for s, e, b, _ in sd.call_intervals:
-        bucket_sum[b] += e - s
-        bucket_count[b] += 1
-    print(f"session {sd.sid[:8]}")
-    print(f"  wall clock:            {wall:7.1f}s")
-    print(f"  user-input wait:       {sd.user_wait:7.1f}s  (excluded)")
-    print(f"  agent-active time:     {active:7.1f}s")
-    if active > 0:
-        print(f"    tool wait (union):   {tool_wait:7.1f}s  ({100*tool_wait/active:.1f}%)")
-        print(f"    gen + harness:       {active-tool_wait:7.1f}s  ({100*(active-tool_wait)/active:.1f}%)")
-    if bucket_sum:
-        print(f"  {'bucket':<26} {'n':>4} {'sum_s':>9} {'mean_s':>8}")
-        for b, total in sorted(bucket_sum.items(), key=lambda x: -x[1]):
-            n = bucket_count[b]
-            print(f"  {b:<26} {n:>4} {total:>9.2f} {total/n:>8.2f}")
-    print()
-
-
-def main() -> int:
-    args = sys.argv[1:]
-    flat = "--flat" in args
-    args = [a for a in args if a != "--flat"]
-    target = args[0] if args else None
-
-    sessions = parse_log()
-    if not sessions:
-        print(f"no log at {LOG_FILE}", file=sys.stderr)
-        return 1
-
-    if flat:
-        sids = [target] if target else sorted(sessions, key=lambda s: sessions[s].first_ts or 0)
-        for sid in sids:
-            if sid in sessions:
-                report_flat(sessions[sid])
-        return 0
-
-    children_of, roots = build_tree(sessions)
-    if target:
-        node = target
-        seen = set()
-        while node in sessions:
-            if node in seen:
+            if bs >= e:
                 break
-            seen.add(node)
-            parent = None
-            for p, kids in children_of.items():
-                if node in kids:
-                    parent = p
-                    break
-            if parent is None:
+            if bs > cur:
+                out.append((cur, bs))
+            cur = max(cur, be)
+            if cur >= e:
                 break
-            node = parent
-        roots_to_report = [node] if node in sessions else []
-    else:
-        roots_to_report = sorted(roots, key=lambda s: sessions[s].first_ts or 0)
+        if cur < e:
+            out.append((cur, e))
+    return out
 
-    for r in roots_to_report:
-        report_tree(r, sessions, children_of)
-    return 0
+
+# ---------------------------------- core ----------------------------------
+
+def load(log_path):
+    events = []
+    with open(log_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    return events
+
+
+def session_intervals(evs):
+    """Match start/end pairs and derive turns for one session's events."""
+    evs = sorted(evs, key=lambda x: x["ts"])
+    opens = {}
+    container, leaves = [], []  # leaves: (start, end, tool, input)
+    for e in evs:
+        if e["kind"] == "start":
+            opens[e.get("tool_use_id", "")] = e
+        elif e["kind"] == "end":
+            s = opens.pop(e.get("tool_use_id", ""), None)
+            if not s or e["ts"] < s["ts"]:
+                continue
+            tool = s.get("tool", "") or e.get("tool", "") or "?"
+            if tool in CONTAINER_TOOLS:
+                container.append((s["ts"], e["ts"]))
+            else:
+                leaves.append((s["ts"], e["ts"], tool, s.get("input", {})))
+
+    merged_container = merge(container)
+
+    def nested(t):
+        return any(a <= t <= b for a, b in merged_container)
+
+    leaf_tool, leaf_human, per_tool = [], [], []
+    for s, e, tool, inp in leaves:
+        is_nested = nested(s)
+        per_tool.append((tool, s, e, is_nested, inp))
+        (leaf_human if tool in HUMAN_WAIT_TOOLS else leaf_tool).append((s, e))
+
+    # Turns: submit -> stop (tolerate a missing trailing stop and stray stops).
+    turns, turn_start = [], None
+    last_ts = evs[-1]["ts"] if evs else 0
+    for e in evs:
+        if e["kind"] == "submit" and turn_start is None:
+            turn_start = e["ts"]
+        elif e["kind"] == "stop" and turn_start is not None:
+            turns.append((turn_start, e["ts"]))
+            turn_start = None
+    if turn_start is not None:
+        turns.append((turn_start, last_ts))
+
+    return {
+        "leaf_tool": leaf_tool,
+        "leaf_human": leaf_human,
+        "container": container,
+        "turns": turns,
+        "per_tool": per_tool,
+        "span": (evs[0]["ts"], last_ts) if evs else None,
+        "n_turns": len(turns),
+    }
+
+
+def classify(si):
+    """Disjoint bucket lengths (seconds) for one session, innermost wins.
+
+    The five buckets are constructed to partition the in-turn time exactly, so
+    they sum to it with no gaps or overlaps. Tool time is split main vs subagent
+    by container overlap (a leaf tool overlapping an `Agent` interval is the
+    subagent's, since the main agent is blocked while the container runs), not
+    by start-timestamp containment -- that keeps the partition consistent with
+    the timeline carving below.
+    """
+    turns = merge(si["turns"])
+
+    # Clip activity to within-turn so stray events can't inflate buckets.
+    tool = intersect(si["leaf_tool"], turns)
+    human = intersect(si["leaf_human"], turns)
+    container = intersect(si["container"], turns)
+
+    human_only = subtract(human, tool)              # human wait, no tool running
+    sub_tool = intersect(tool, container)           # leaf tool inside a container
+    main_tool = subtract(tool, container)           # leaf tool at top level
+    busy = merge(tool + human_only)
+    subagent_think = subtract(container, busy)       # container time, nothing leaf
+    main_think = subtract(turns, merge(busy + container))
+
+    span = (si["span"][1] - si["span"][0]) if si["span"] else 0
+    return {
+        "tool_main": length(main_tool),
+        "tool_subagent": length(sub_tool),
+        "human_wait": length(human_only),
+        "subagent_think": length(subagent_think),
+        "main_think": length(main_think),
+        "idle": max(0.0, span - length(turns)),
+    }
+
+
+def fmt(s):
+    h, m, sec = int(s // 3600), int((s % 3600) // 60), s % 60
+    if h:
+        return f"{h}h {m}m {sec:.0f}s"
+    if m:
+        return f"{m}m {sec:.0f}s"
+    return f"{sec:.1f}s"
+
+
+def main():
+    default_log = Path(
+        os.environ.get("CLAUDE_PROJECT_DIR", Path(__file__).resolve().parents[2])
+    ) / ".claude" / "logs" / "tool_timing.jsonl"
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--log", default=str(default_log))
+    ap.add_argument("--by-session", action="store_true")
+    ap.add_argument("--by-tool", action="store_true")
+    args = ap.parse_args()
+
+    by_sess = collections.defaultdict(list)
+    for e in load(args.log):
+        by_sess[e["session"]].append(e)
+
+    agg = collections.Counter()
+    per_session, n_turns = {}, 0
+    tool_main = collections.defaultdict(lambda: [0.0, 0])
+    tool_sub = collections.defaultdict(lambda: [0.0, 0])
+    for sess, evs in by_sess.items():
+        si = session_intervals(evs)
+        n_turns += si["n_turns"]
+        c = classify(si)
+        per_session[sess] = c
+        agg.update(c)
+        for tname, s, e, is_nested, inp in si["per_tool"]:
+            key = bash_bucket(inp) if tname == "Bash" else tname
+            tgt = tool_sub if is_nested else tool_main
+            tgt[key][0] += e - s
+            tgt[key][1] += 1
+
+    active = (agg["tool_main"] + agg["tool_subagent"] + agg["human_wait"]
+              + agg["subagent_think"] + agg["main_think"])
+    tool_total = agg["tool_main"] + agg["tool_subagent"]
+    think_total = agg["main_think"] + agg["subagent_think"]
+
+    def pct(v):
+        return 100 * v / active if active else 0.0
+
+    print(f"Sessions: {len(by_sess)}   Turns (prompts): {n_turns}")
+    print()
+    print("=== ACTIVE WALL-CLOCK (innermost-activity, no double counting) ===")
+    for label, v in [
+        ("Model generation - main agent", agg["main_think"]),
+        ("Model generation - subagents", agg["subagent_think"]),
+        ("Tool execution - main agent", agg["tool_main"]),
+        ("Tool execution - subagents", agg["tool_subagent"]),
+        ("Human wait (AskUserQuestion/plan)", agg["human_wait"]),
+    ]:
+        print(f"  {label:36s} {fmt(v):>13}   {pct(v):5.1f}%")
+    print(f"  {'-'*36} {'-'*13}")
+    print(f"  {'TOTAL ACTIVE':36s} {fmt(active):>13}")
+    print()
+    print("=== ROLLED UP ===")
+    print(f"  Model generation (all):  {fmt(think_total):>13}   {pct(think_total):5.1f}%")
+    print(f"  Tool execution (all):    {fmt(tool_total):>13}   {pct(tool_total):5.1f}%")
+    print(f"  Human wait:              {fmt(agg['human_wait']):>13}   {pct(agg['human_wait']):5.1f}%")
+    print()
+    print(f"  Idle between turns (excluded from active): {fmt(agg['idle'])}")
+
+    if args.by_tool:
+        print()
+        print("=== TOOL EXECUTION BY TOOL (leaf tools; Agent/Task are containers) ===")
+        names = set(tool_main) | set(tool_sub)
+        order = sorted(names, key=lambda n: -(tool_main[n][0] + tool_sub[n][0]))
+        print(f"  {'tool/bucket':22s} {'main':>10} {'subagent':>10} {'calls m/s':>12}")
+        for n in order:
+            md, mc = tool_main[n]
+            sd, sc = tool_sub[n]
+            print(f"  {n:22s} {fmt(md):>10} {fmt(sd):>10} {f'{mc}/{sc}':>12}")
+
+    if args.by_session:
+        print()
+        print("=== PER SESSION (active, sorted desc) ===")
+        rows = []
+        for sess, c in per_session.items():
+            a = (c["tool_main"] + c["tool_subagent"] + c["human_wait"]
+                 + c["subagent_think"] + c["main_think"])
+            rows.append((a, sess, c))
+        for a, sess, c in sorted(rows, reverse=True):
+            if a < 1:
+                continue
+            print(f"  {sess[:8]}  active {fmt(a):>11} | "
+                  f"gen {fmt(c['main_think'] + c['subagent_think']):>10} | "
+                  f"tool {fmt(c['tool_main'] + c['tool_subagent']):>9} | "
+                  f"human {fmt(c['human_wait']):>8}")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
