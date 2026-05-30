@@ -152,10 +152,13 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         ExecUnit unit;
         uint32_t expected_exec_latency;  // unit-accept -> writeback-commit
     };
-    // DIVIDE is omitted here: spec §4.6/§4.7 make it a VARIABLE-latency source
-    // that retires via the arbiter and reserves no fixed offset/bitmap slot
-    // (compute_issue_to_writeback_offset(DIVIDE)==0, exactly like LDST). Its
-    // measured latency is data-dependent and is exercised separately below.
+    // DIVIDE is omitted from this fixed-offset table: spec §4.6/§4.7 make its
+    // measured writeback latency data-dependent (the early-out drains its
+    // completion FIFO opportunistically), so the latency+transit identity used
+    // for the fixed units does NOT apply to it. The divide still RESERVES a
+    // worst-case bitmap slot at issue + (kDivideLatency + 2) — exercised in the
+    // divide-specific block below — but a data-dependent op cannot be pinned to
+    // a single fixed offset here. Its latency is exercised separately below.
     const std::vector<Case> cases = {
         {"ALU/ADDI",  encode_addi(5, 0, 7),    ExecUnit::ALU,
          /*1-cycle ALU + the REGISTERED unit->arbiter edge*/ 1},
@@ -187,15 +190,20 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         prev_latency = latency;
     }
 
-    // DIVIDE handled as a variable-latency source (mirrors LDST). It reserves
-    // NO fixed writeback offset, so compute_issue_to_writeback_offset is 0 and
-    // the latency+transit identity above must NOT be applied to it. Under the
-    // NEW divisor-independent formula (spec §4.6) the iteration count is
-    // msb(|dividend|)+1, so the latency depends ONLY on the dividend — the prior
-    // pass's default 0/0 program would now be a 1-iteration divide, not 32.
-    // We therefore set the dividend EXPLICITLY and pin two deterministic points.
+    // DIVIDE reserves a WORST-CASE writeback slot at issue + (kDivideLatency +
+    // 2) so it never preempts a fixed unit; the early-finished result drains
+    // OPPORTUNISTICALLY from the completion FIFO into an idle writeback cycle.
+    // In this single-warp/idle-port probe the opportunistic drain lands at the
+    // earliest cycle the FIFO is non-empty, so the MEASURED latency equals the
+    // iteration count k (the same observable as the earlier variable-latency
+    // drain). Under the divisor-independent formula (spec §4.6) k =
+    // msb(|dividend|)+1, so the latency depends ONLY on the dividend — the
+    // default 0/0 program would be a 1-iteration divide, not 32. We set the
+    // dividend EXPLICITLY and pin two deterministic points. The reserved-slot
+    // offset is now the largest fixed offset (= kDivideLatency + 2):
     REQUIRE(compute_issue_to_writeback_offset(
-                ExecUnit::DIVIDE, defaults.multiply_pipeline_stages, false) == 0);
+                ExecUnit::DIVIDE, defaults.multiply_pipeline_stages, false) ==
+            kDivideLatency + 2);
 
     // (a) Mid-value dividend pins the actual formula (not just the clamp
     //     ceiling): ADDI x1, x0, 100 -> dividend 100, msb(100)=6 -> iters = 7.
@@ -280,11 +288,12 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         uint64_t expected_operand_collect_cycles;
     };
     // DIVIDE is excluded: the front-span decomposition below relies on a fixed
-    // issue->writeback offset (offset - exec_span = 1 + opcoll cycles), but
-    // DIVIDE is variable-latency and reserves no fixed offset
-    // (compute_issue_to_writeback_offset(DIVIDE)==0), so the identity does not
-    // apply to it. Its operand-collection cost is the same 1 cycle as the other
-    // 2-operand ops; the variable execute latency is covered elsewhere.
+    // execute latency (offset - exec_span = 1 + opcoll cycles). DIVIDE does
+    // reserve a worst-case writeback offset of kDivideLatency + 2 (= 34), but
+    // its actual execute latency is data-dependent (the radix-2 early-out), so
+    // the fixed front-span identity does not apply to it. Its operand-collection
+    // cost is the same 1 cycle as the other 2-operand ops; the variable execute
+    // latency and the reserved-slot drain are covered elsewhere.
     const std::vector<Case> cases = {
         {"ALU/ADDI", encode_addi(5, 0, 7),    ExecUnit::ALU,      false, 1},
         {"MULTIPLY", encode_mul(5, 1, 2),     ExecUnit::MULTIPLY, false, 1},

@@ -2,6 +2,7 @@
 #include "gpu_sim/timing/writeback_arbiter.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 
 namespace gpu_sim {
@@ -73,12 +74,25 @@ void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
     pr.pc = input.pc;
     pr.raw_instruction = input.decoded.raw;
     pr.issue_cycle = cycle;
+    // Compute the reserved-slot deadline NOW (at accept), so it is independent
+    // of the compute count k: the reserved writeback slot is fixed by the
+    // issue cycle alone (issue + kDivideLatency + 2). logical_cycle_.next() is
+    // this logical cycle's index (production calls accept() inside evaluate()
+    // after the top-of-evaluate increment; unit tests calling accept()
+    // directly read the seeded value, which is equally consistent). See
+    // kDeadlineOffset for the +31 derivation.
+    pending_deadline_.set_next(logical_cycle_.next() + kDeadlineOffset);
     // div_stats.instructions is incremented in commit() (gated on
     // accepted_this_cycle_), not here.
     accepted_this_cycle_.drive(true);
 }
 
 void DivideUnit::evaluate() {
+    // Logical-clock tick. Staged here at the top; commit() holds on a
+    // writeback stall, so logical_cycle_ advances exactly once per non-frozen
+    // (logical) cycle. accept() reads the just-staged value (.next()) below.
+    logical_cycle_.set_next(logical_cycle_.current() + 1);
+
     // REGISTERED opcoll->unit edge via the pull model.
     if (opcoll_ != nullptr) {
         const auto& dispatched = opcoll_->current_output();
@@ -89,48 +103,51 @@ void DivideUnit::evaluate() {
 
     // Operates on the staged slots (seeded equal to current_* by seed_next()
     // at the top of the tick, possibly updated by accept() earlier this tick).
-    // The result buffer is a plain double-buffered pipeline register —
-    // assign it fresh every cycle.
-    result_buffer_.set_next(WritebackEntry{});
     // Capture the per-cycle busy flag before the body may clear next_busy_;
     // div_stats.busy_cycles is incremented at commit().
     busy_this_cycle_.drive(busy_.next());
     if (busy_.next()) {
         cycles_remaining_.next_mut()--;
         if (cycles_remaining_.next() == 0) {
-            result_buffer_.set_next(pending_result_.next());
+            // Compute finished: free the compute slot and stage a push of the
+            // result into the completion FIFO with its reserved-slot deadline
+            // (absolute logical time). The deadline is k-independent: the
+            // result always finishes at-or-before it (see kDeadlineOffset).
+            assert(completion_fifo_.current_size() + completion_fifo_.pushes_staged()
+                       < kCompletionFifoDepth &&
+                   "divide completion FIFO overflow — bound is load-proof "
+                   "(see plan §3)");
+            CompletedDivide done;
+            done.result = pending_result_.next();
+            done.deadline = pending_deadline_.next();  // fixed at accept (k-independent)
+            completion_fifo_.stage_push(done);
             busy_.set_next(false);
         }
     }
 }
 
 void DivideUnit::commit() {
-    // Winner-vs-loser freeze. DIVIDE is a variable-latency writeback source
-    // that PREEMPTS fixed units (ranking below LDST). The arbiter's
-    // writeback_stall_ is a GLOBAL one-cycle freeze every stage gates on. Two
-    // cases for this unit:
-    //
-    //   (a) DIVIDE WON and was consumed (consumed_this_cycle_ set by
-    //       consume_result()). The global stall is asserted to hold the
-    //       LOSING fixed unit, but freezing the winning divide here would
-    //       retain its already-consumed result in result_buffer_ to be
-    //       re-consumed next cycle => DOUBLE WRITEBACK. So the winner is
-    //       EXEMPT: advance/flip normally, IGNORING the stall. The
-    //       evaluate-staged WritebackEntry{} clears result_buffer_ on the
-    //       flip. This mirrors the gather buffer's next_release_ exemption.
-    //
-    //   (b) DIVIDE LOST / was preempted (stall asserted, not consumed). Hold:
-    //       early-return without flipping, so result_buffer_ + the iterative
-    //       state are retained and re-presented next cycle.
-    //
-    // A fixed unit only wins when no LDST and no DIVIDE has a result, so a
-    // fixed winner never coincides with an asserted stall — hence ALU/MUL/
-    // TLOOKUP need no analogous exemption.
-    const bool won_this_cycle = consumed_this_cycle_.value();
-    if (!won_this_cycle && wb_arbiter_ != nullptr &&
-        wb_arbiter_->next_writeback_stall()) {
+    // Gated-hold on the global writeback stall. DIVIDE is NO LONGER a
+    // preempting source: it only retires as a winner in the arbiter's
+    // due-drain / opportunistic-drain tiers, neither of which asserts a stall
+    // (no loser), and it is the LOSER (holds) when a load preempts a due
+    // divide. So the divide is NEVER consumed while a stall is asserted —
+    // there is no winner-exemption case. On a stalled cycle hold: the
+    // completion FIFO + the staged pop and all iterative state are retained
+    // and re-derived identically next cycle (logical_cycle_ also holds, so
+    // deadlines stay aligned with the frozen bitmap).
+    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
+
+    // Apply the REGISTERED completion-FIFO pop driven by consume_result() this
+    // cycle (gather-buffer-style). The pop is staged on the RegFifo and
+    // commit_all() below applies it (pop-then-push). reset() the wire at the
+    // cycle boundary.
+    if (next_drain_.value().valid) {
+        completion_fifo_.stage_pop();
+    }
+    next_drain_.reset();
 
     // Both per-cycle flags are consumed and cleared at commit() so a
     // commit() not preceded by an evaluate() never re-counts a stale flag.
@@ -142,26 +159,41 @@ void DivideUnit::commit() {
     }
     busy_this_cycle_.reset();
     accepted_this_cycle_.reset();
-    consumed_this_cycle_.reset();
 
     commit_all();
+
+    // High-water mark of the committed completion-FIFO occupancy (validates
+    // the §3 bound at runtime). Read after commit_all() so the just-applied
+    // push/pop are reflected. sim-instrumentation.
+    if (completion_fifo_.current_size() >
+        stats_.divide_completion_fifo_max_occupancy) {
+        stats_.divide_completion_fifo_max_occupancy =
+            completion_fifo_.current_size();
+    }
 }
 
 bool DivideUnit::current_has_result() const {
-    // REGISTERED unit->arbiter edge — committed state.
-    return result_buffer_.current().valid;
+    // REGISTERED unit->arbiter edge — committed state. Non-empty FIFO means a
+    // result is available for an opportunistic (or due) drain.
+    return !completion_fifo_.current_empty();
+}
+
+bool DivideUnit::current_writeback_due() const {
+    // REGISTERED unit->arbiter edge — committed state. The front MUST drain
+    // this cycle iff its reserved-slot deadline has arrived in logical time.
+    return !completion_fifo_.current_empty() &&
+           logical_cycle_.current() >= completion_fifo_.current_front().deadline;
 }
 
 WritebackEntry DivideUnit::consume_result() {
-    // Reads committed result-buffer state. As a variable-latency source that
-    // can win the port while the global writeback stall holds a losing fixed
-    // unit, it drives consumed_this_cycle_ so commit() exempts the winning
-    // unit from the freeze (mirrors LoadGatherBufferFile::consume_result
+    // Pure read of the committed FIFO front; stages the pop via next_drain_,
+    // applied by commit() (mirrors LoadGatherBufferFile::consume_result
     // driving next_release_). The arbiter runs at sweep position #1 and the
-    // units evaluate/commit later in the tick, so the wire is observed by
-    // this unit's commit() the same cycle.
-    consumed_this_cycle_.drive(true);
-    return result_buffer_.current();
+    // divide unit commits later in the tick, so the staged pop lands at
+    // div_->commit(), which runs before wb_arbiter_->commit() in the commit
+    // sweep. Caller must check current_has_result() first.
+    next_drain_.drive(DivideDrainRequest{true});
+    return completion_fifo_.current_front().result;
 }
 
 } // namespace gpu_sim

@@ -258,17 +258,46 @@ TEST_CASE("DivideUnit: short divide does NOT report a result before its cycle", 
 }
 
 // ---------------------------------------------------------------------------
-// T2 / T4 — 3-tier priority (LDST > DIVIDE > fixed) + winner-exemption.
-// These use the real DivideUnit (for its consumed_this_cycle_ exemption) and
-// real fixed unit, against QueuedWritebackSource stand-ins for the gather
+// T2 / T4 — decoupled writeback lattice (plan): Load > {reserved fixed
+// writeback, due divide} > opportunistic divide drain. The divide NO LONGER
+// preempts a fixed unit — it buffers early-finished results in its completion
+// FIFO and drains opportunistically into idle cycles or at its reserved slot.
+// These use the real DivideUnit (for its completion FIFO + logical clock) and
+// a real fixed unit, against QueuedWritebackSource stand-ins for the gather
 // buffer (LDST) where appropriate.
+//
+// Helper: advance a real DivideUnit (with no contending sources) until its
+// completion FIFO front is DUE (its reserved-slot deadline has arrived in
+// logical time). Returns once current_writeback_due() is true. The unit must
+// already be carrying a buffered result; the loop only advances the logical
+// clock (no new accept), so it cannot push a second entry.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("WritebackArbiter: DIVIDE preempts a fixed unit (DIV wins, fixed holds, no double)",
+namespace {
+void advance_until_due(DivideUnit& div) {
+    // Advance ONLY the divide's logical clock — do NOT run the arbiter, which
+    // would opportunistically drain the buffered (not-yet-due) front on the
+    // first idle cycle. With no arbiter.evaluate() the writeback-stall wire
+    // stays de-asserted (its default), so div.commit() proceeds and the
+    // logical clock advances each cycle until the front's reserved-slot
+    // deadline arrives.
+    int guard = 0;
+    while (!div.current_writeback_due() && guard < 64) {
+        div.seed_next();
+        div.evaluate();
+        div.commit();
+        ++guard;
+    }
+    REQUIRE(div.current_writeback_due());
+}
+}  // namespace
+
+TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
           "[divide][timing][arbiter]") {
-    // Spec §4.7: priority DIVIDE > {ALU,MUL,TLOOKUP}. When a DIVIDE and a fixed
-    // unit are both ready, DIVIDE wins; the fixed unit holds and retires next
-    // cycle; each result writes back EXACTLY ONCE.
+    // New lattice (plan §4.3): a divide finishing alongside a fixed retire does
+    // NOT assert the writeback stall — the fixed unit's reserved slot wins and
+    // the divide waits in its completion FIFO. (Contrast the old branch, where
+    // the divide preempted the fixed unit and froze the pipeline.)
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -284,9 +313,11 @@ TEST_CASE("WritebackArbiter: DIVIDE preempts a fixed unit (DIV wins, fixed holds
     scoreboard.set_pending(0, 6);   // ALU dest
     scoreboard.commit();
 
-    // Drive a 1-iteration divide so its result is ready quickly.
+    // Drive a 1-iteration divide so its result buffers quickly, and an ALU
+    // ADDI x6. We DON'T tick them through the arbiter (which would
+    // opportunistically drain the divide); instead we hand-stage the
+    // contended cycle below.
     div.accept(make_div_input(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7, /*rd=*/5), 0);
-    // Drive an ALU ADDI x6.
     DispatchInput alu_in;
     alu_in.decoded = Decoder::decode(
         (static_cast<uint32_t>(1) << 20) | (0u << 15) |
@@ -296,59 +327,34 @@ TEST_CASE("WritebackArbiter: DIVIDE preempts a fixed unit (DIV wins, fixed holds
     alu_in.trace.warp_id = 0;
     alu_in.trace.results.fill(0);
     alu.accept(alu_in, 0);
-    // Latch each unit's accept()-staged state into committed before the loop's
-    // seed_next() (which copies committed -> staged) runs, mirroring how
-    // TimingModel seeds at the top of each tick.
     alu.commit();
     div.commit();
 
-    // Advance both units until BOTH present a committed result the same cycle.
-    // DIV (1 iter) and ALU (1 cycle) both surface quickly; step until both
-    // current_has_result() are true.
-    int guard = 0;
-    while (!(div.current_has_result() && alu.current_has_result()) && guard < 16) {
-        alu.seed_next();
-        div.seed_next();
-        scoreboard.seed_next();
-        arbiter.evaluate();   // arbiter first
-        alu.evaluate();
-        div.evaluate();
-        arbiter.commit();
-        alu.commit();
-        div.commit();
-        scoreboard.commit();
-        ++guard;
-    }
-    REQUIRE(div.current_has_result());
+    // Advance the divide one evaluate/commit so its 1-iteration result lands in
+    // the completion FIFO. (No arbiter commit, so it stays buffered.) The ALU
+    // is a 1-cycle unit; re-accept it on the contended cycle so its result is
+    // freshly present that cycle.
+    div.seed_next();
+    div.evaluate();
+    div.commit();
+    REQUIRE(div.current_has_result());      // buffered in the FIFO
+    REQUIRE_FALSE(div.current_writeback_due());  // not yet at the reserved slot
+
+    // Re-prime the ALU so it presents a committed result on the contended cycle.
+    alu.seed_next();
+    alu.accept(alu_in, 0);
+    alu.evaluate();
+    alu.commit();
     REQUIRE(alu.current_has_result());
 
-    // Contended cycle: both ready -> DIVIDE wins, ALU preempted, stall asserts.
+    // Contended cycle: ALU (a due reserved-slot writeback) and a buffered,
+    // NOT-due divide both have results. The ALU wins; NO stall asserts (the
+    // divide is not a loser — it just stays in the FIFO).
     alu.seed_next();
     div.seed_next();
     scoreboard.seed_next();
     arbiter.evaluate();
-    REQUIRE(arbiter.next_writeback_stall());  // a loser (ALU) exists
-    alu.evaluate();
-    div.evaluate();
-    arbiter.commit();
-    alu.commit();   // gated: ALU holds (loser)
-    div.commit();   // exempt: DIVIDE winner advances, clears its buffer
-    scoreboard.commit();
-    REQUIRE(arbiter.current_committed_entry().has_value());
-    REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::DIVIDE);
-    REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 5));  // DIV cleared
-    REQUIRE(scoreboard.current_pending(0, 6));         // ALU still pending
-    // Winner-exemption: the DIVIDE result buffer is cleared, not re-presented.
-    REQUIRE_FALSE(div.current_has_result());
-    REQUIRE(alu.current_has_result());                 // ALU retained
-
-    // Next cycle: only the ALU is ready -> it retires (exactly once).
-    alu.seed_next();
-    div.seed_next();
-    scoreboard.seed_next();
-    arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());  // single source, no loser
+    REQUIRE_FALSE(arbiter.next_writeback_stall());  // divide does not preempt
     alu.evaluate();
     div.evaluate();
     arbiter.commit();
@@ -358,17 +364,61 @@ TEST_CASE("WritebackArbiter: DIVIDE preempts a fixed unit (DIV wins, fixed holds
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::ALU);
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 6);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 6));
-    // The DIVIDE counter must NOT have moved (no LDST involved).
-    REQUIRE(stats.divide_writeback_preempted_cycles == 0);
+    REQUIRE_FALSE(scoreboard.current_pending(0, 6));  // ALU cleared
+    REQUIRE(scoreboard.current_pending(0, 5));         // DIV still pending (buffered)
+    REQUIRE(div.current_has_result());                 // divide retained in FIFO
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
 }
 
-TEST_CASE("WritebackArbiter: LDST preempts DIVIDE (LDST wins, DIV holds, retires once)",
+TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered divide",
           "[divide][timing][arbiter]") {
-    // Spec §4.7: priority LDST > DIVIDE. When both are ready, LDST wins; the
-    // DIVIDE holds (loser path in DivideUnit::commit) and re-presents next
-    // cycle, retiring exactly once. divide_writeback_preempted_cycles
-    // increments on the LDST-over-DIVIDE cycle (T6).
+    // New lattice tier 4: when no load and no due fixed/divide writeback wants
+    // the port, a buffered (not-yet-due) divide front drains early — the
+    // opportunistic early-drain that preserves the early-exit latency win.
+    Stats stats;
+    Scoreboard scoreboard;
+    WritebackArbiter arbiter(scoreboard, stats);
+    DivideUnit div(stats);
+    arbiter.add_source(&div);
+    div.set_writeback_arbiter(&arbiter);
+
+    scoreboard.seed_next();
+    scoreboard.set_pending(0, 5);   // DIV dest
+    scoreboard.commit();
+
+    div.accept(make_div_input(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7, /*rd=*/5), 0);
+    div.commit();
+    // One evaluate/commit lands the 1-iteration result in the FIFO.
+    div.seed_next();
+    div.evaluate();
+    div.commit();
+    REQUIRE(div.current_has_result());
+    REQUIRE_FALSE(div.current_writeback_due());
+
+    // Idle port, buffered (not-due) divide: it drains opportunistically.
+    div.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    REQUIRE_FALSE(arbiter.next_writeback_stall());
+    div.evaluate();
+    arbiter.commit();
+    div.commit();
+    scoreboard.commit();
+    REQUIRE(arbiter.current_committed_entry().has_value());
+    REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::DIVIDE);
+    REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
+    REQUIRE_FALSE(scoreboard.current_pending(0, 5));  // cleared on the early drain
+    REQUIRE_FALSE(div.current_has_result());           // FIFO drained
+    REQUIRE(stats.divide_opportunistic_drain_count == 1);
+    REQUIRE(stats.divide_reserved_drain_count == 0);
+}
+
+TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stall)",
+          "[divide][timing][arbiter]") {
+    // New lattice tier 1: a load preempting a DUE reserved-slot writeback (a
+    // due divide counts as a reserved fixed writeback now) is the SINGLE
+    // remaining writeback-stall source. The due divide holds and drains the
+    // next cycle, retiring exactly once.
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -383,23 +433,19 @@ TEST_CASE("WritebackArbiter: LDST preempts DIVIDE (LDST wins, DIV holds, retires
     scoreboard.set_pending(0, 7);   // load dest
     scoreboard.commit();
 
-    // 1-iteration divide.
     div.accept(make_div_input(MulDivOp::DIVU, 0, 7, /*rd=*/5), 0);
-    div.commit();  // latch accept()-staged state before the loop's seed_next()
-    int guard = 0;
-    while (!div.current_has_result() && guard < 16) {
-        div.seed_next();
-        scoreboard.seed_next();
-        arbiter.evaluate();
-        div.evaluate();
-        arbiter.commit();
-        div.commit();
-        scoreboard.commit();
-        ++guard;
-    }
+    div.commit();
+    // Land the result in the FIFO.
+    div.seed_next();
+    div.evaluate();
+    div.commit();
     REQUIRE(div.current_has_result());
+    // Advance the logical clock until the divide front is DUE (its reserved
+    // slot has arrived). The helper does not run the arbiter, so it stays
+    // buffered.
+    advance_until_due(div);
 
-    // Present a contending load the same cycle.
+    // Present a contending load on the due cycle.
     WritebackEntry le;
     le.valid = true;
     le.warp_id = 0;
@@ -407,11 +453,11 @@ TEST_CASE("WritebackArbiter: LDST preempts DIVIDE (LDST wins, DIV holds, retires
     le.source_unit = ExecUnit::LDST;
     load.enqueue(le);
 
-    // Contended cycle: LDST wins, DIVIDE preempted.
+    // Contended cycle: LDST wins, the DUE divide is preempted -> stall asserts.
     div.seed_next();
     scoreboard.seed_next();
     arbiter.evaluate();
-    REQUIRE(arbiter.next_writeback_stall());  // DIVIDE loser exists
+    REQUIRE(arbiter.next_writeback_stall());  // load preempts a due writeback
     div.evaluate();
     arbiter.commit();
     div.commit();   // gated: DIVIDE holds (loser, NOT consumed)
@@ -422,9 +468,10 @@ TEST_CASE("WritebackArbiter: LDST preempts DIVIDE (LDST wins, DIV holds, retires
     REQUIRE_FALSE(scoreboard.current_pending(0, 7));    // load cleared
     REQUIRE(scoreboard.current_pending(0, 5));           // DIV still pending
     REQUIRE(div.current_has_result());                   // DIV retained
-    REQUIRE(stats.divide_writeback_preempted_cycles == 1);  // T6: incremented
+    REQUIRE(div.current_writeback_due());                // still due
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);  // the one stall case
 
-    // Next cycle: only DIVIDE ready -> it retires (exactly once).
+    // Next cycle: only DIVIDE ready -> it retires at its reserved slot (once).
     div.seed_next();
     scoreboard.seed_next();
     arbiter.evaluate();
@@ -437,175 +484,32 @@ TEST_CASE("WritebackArbiter: LDST preempts DIVIDE (LDST wins, DIV holds, retires
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::DIVIDE);
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
-    // Counter did not move on the uncontended retirement.
-    REQUIRE(stats.divide_writeback_preempted_cycles == 1);
-}
-
-TEST_CASE("WritebackArbiter: three-way contention resolves LDST > DIVIDE > fixed",
-          "[divide][timing][arbiter]") {
-    // Spec §4.7: with LDST, DIVIDE, and a fixed unit all ready the same cycle,
-    // LDST wins, then DIVIDE, then the fixed unit — and each result retires
-    // exactly once across three cycles, none duplicated, none dropped.
-    Stats stats;
-    Scoreboard scoreboard;
-    WritebackArbiter arbiter(scoreboard, stats);
-    QueuedWritebackSource load(ExecUnit::LDST);
-    DivideUnit div(stats);
-    ALUUnit alu(stats);
-    arbiter.add_source(&load);
-    arbiter.add_source(&div);
-    arbiter.add_source(&alu);
-    div.set_writeback_arbiter(&arbiter);
-    alu.set_writeback_arbiter(&arbiter);
-
-    scoreboard.seed_next();
-    scoreboard.set_pending(0, 5);   // DIV
-    scoreboard.set_pending(0, 6);   // ALU
-    scoreboard.set_pending(0, 7);   // load
-    scoreboard.commit();
-
-    div.accept(make_div_input(MulDivOp::DIVU, 0, 7, /*rd=*/5), 0);
-    DispatchInput alu_in;
-    alu_in.decoded = Decoder::decode(
-        (static_cast<uint32_t>(1) << 20) | (0u << 15) |
-        (isa::FUNCT3_ADD_SUB << 12) | (6u << 7) | isa::OP_ALU_I);
-    alu_in.warp_id = 0;
-    alu_in.trace.warp_id = 0;
-    alu_in.trace.results.fill(0);
-    alu.accept(alu_in, 0);
-    alu.commit();  // latch accept()-staged state before the loop's seed_next()
-    div.commit();
-
-    int guard = 0;
-    while (!(div.current_has_result() && alu.current_has_result()) && guard < 16) {
-        alu.seed_next();
-        div.seed_next();
-        scoreboard.seed_next();
-        arbiter.evaluate();
-        alu.evaluate();
-        div.evaluate();
-        arbiter.commit();
-        alu.commit();
-        div.commit();
-        scoreboard.commit();
-        ++guard;
-    }
-    REQUIRE(div.current_has_result());
-    REQUIRE(alu.current_has_result());
-
-    WritebackEntry le;
-    le.valid = true;
-    le.warp_id = 0;
-    le.dest_reg = 7;
-    le.source_unit = ExecUnit::LDST;
-    load.enqueue(le);
-
-    std::vector<ExecUnit> winners;
-    for (int c = 0; c < 3; ++c) {
-        alu.seed_next();
-        div.seed_next();
-        scoreboard.seed_next();
-        arbiter.evaluate();
-        alu.evaluate();
-        div.evaluate();
-        arbiter.commit();
-        alu.commit();
-        div.commit();
-        scoreboard.commit();
-        REQUIRE(arbiter.current_committed_entry().has_value());
-        winners.push_back(arbiter.current_committed_entry()->source_unit);
-    }
-    // Exactly the priority order, each once.
-    REQUIRE(winners[0] == ExecUnit::LDST);
-    REQUIRE(winners[1] == ExecUnit::DIVIDE);
-    REQUIRE(winners[2] == ExecUnit::ALU);
-    // All destinations cleared exactly once.
-    REQUIRE_FALSE(scoreboard.current_pending(0, 5));
-    REQUIRE_FALSE(scoreboard.current_pending(0, 6));
-    REQUIRE_FALSE(scoreboard.current_pending(0, 7));
-    // LDST-over-DIVIDE happened exactly once (cycle 0).
-    REQUIRE(stats.divide_writeback_preempted_cycles == 1);
-    // ALU was preempted on cycles 0 and 1 (LDST then DIVIDE took the port).
-    REQUIRE(stats.fixed_writeback_preempted_cycles == 2);
+    REQUIRE(stats.divide_reserved_drain_count == 1);     // drained at reserved slot
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
 }
 
 // ---------------------------------------------------------------------------
-// T3 — generalized writeback stall: >=2 ready sources asserts the stall;
-// a single ready source does not.
+// T7 — DIVIDE is back in the fixed-latency writeback-offset/bitmap helpers
+// (it reserves a worst-case slot at issue + kDivideLatency + 2).
 // ---------------------------------------------------------------------------
 
-TEST_CASE("WritebackArbiter: stall asserts only when >=2 sources are ready",
-          "[divide][timing][arbiter]") {
-    // Spec §4.7: "two or more sources presented a result and only the winner
-    // retired" -> writeback_stall asserts. With exactly one ready source there
-    // is no loser, so no stall.
-    Stats stats;
-    Scoreboard scoreboard;
-    WritebackArbiter arbiter(scoreboard, stats);
-    QueuedWritebackSource load(ExecUnit::LDST);
-    QueuedWritebackSource divq(ExecUnit::DIVIDE);
-    arbiter.add_source(&load);
-    arbiter.add_source(&divq);
-
-    scoreboard.seed_next();
-    scoreboard.set_pending(0, 5);
-    scoreboard.set_pending(0, 7);
-    scoreboard.commit();
-
-    SECTION("single ready source: no stall") {
-        WritebackEntry de;
-        de.valid = true; de.warp_id = 0; de.dest_reg = 5;
-        de.source_unit = ExecUnit::DIVIDE;
-        divq.enqueue(de);
-        scoreboard.seed_next();
-        arbiter.evaluate();
-        REQUIRE_FALSE(arbiter.next_writeback_stall());
-        arbiter.commit();
-        scoreboard.commit();
-        REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::DIVIDE);
-    }
-
-    SECTION("two ready sources: stall asserts") {
-        WritebackEntry de;
-        de.valid = true; de.warp_id = 0; de.dest_reg = 5;
-        de.source_unit = ExecUnit::DIVIDE;
-        divq.enqueue(de);
-        WritebackEntry le;
-        le.valid = true; le.warp_id = 0; le.dest_reg = 7;
-        le.source_unit = ExecUnit::LDST;
-        load.enqueue(le);
-        scoreboard.seed_next();
-        arbiter.evaluate();
-        REQUIRE(arbiter.next_writeback_stall());  // LDST wins, DIVIDE holds
-        arbiter.commit();
-        scoreboard.commit();
-        REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::LDST);
-        // The loser (DIVIDE) is retained for next cycle.
-        REQUIRE(divq.current_has_result());
-    }
-}
-
-// ---------------------------------------------------------------------------
-// T7 — DIVIDE removed from the fixed-latency writeback-offset/bitmap helpers.
-// ---------------------------------------------------------------------------
-
-TEST_CASE("Writeback offset: DIVIDE reserves no fixed offset, omitted from bitmap",
+TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitmap",
           "[divide][timing]") {
-    // Spec §4.7 offset table: "Divide — variable — retires via the arbiter
-    // (like loads); reserves no fixed offset/bitmap slot." So
-    // compute_issue_to_writeback_offset(DIVIDE) == 0 (like LDST), and the
-    // bitmap length is the max over ALU/MUL/TLOOKUP only.
-    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::DIVIDE, false) == 0);
+    // New spec §4.7 offset table: "Divide — kDivideLatency + 2 — reserved
+    // worst-case slot." So compute_issue_to_writeback_offset(DIVIDE) ==
+    // kDivideLatency + 2 (= 34), and the bitmap length is the max over
+    // ALU/MUL/TLOOKUP AND DIVIDE — the divide's 34 dominates.
+    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::DIVIDE, false) ==
+            kDivideLatency + 2);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST, false) == 0);
 
-    // ALU=3, MUL(vdot8)=STAGES+2+1, TLOOKUP=kTlookupLatency+2. The bitmap is
-    // 1 + max of those, and is unaffected by DIVIDE (whose old fixed latency 32
-    // would have dominated). With defaults the max is TLOOKUP (17+2=19) and the
-    // bitmap length is 20 -- it must NOT be 1+32=33.
+    // The bitmap is 1 + max over ALU/MUL(vdot8)/DIVIDE/TLOOKUP. DIVIDE's
+    // 34 dominates, so the length is 1 + 34 = 35.
     const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages, false);
     const uint32_t mul_vdot8_off = compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, kMulPipelineStages, true);
+    const uint32_t div_off = compute_issue_to_writeback_offset(ExecUnit::DIVIDE, kMulPipelineStages, false);
     const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, kMulPipelineStages, false);
-    const uint32_t expected_len = 1 + std::max({alu_off, mul_vdot8_off, tlookup_off});
+    const uint32_t expected_len = 1 + std::max({alu_off, mul_vdot8_off, div_off, tlookup_off});
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages) == expected_len);
-    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages) < 1 + kDivideLatency);
+    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages) == 1 + kDivideLatency + 2);
 }

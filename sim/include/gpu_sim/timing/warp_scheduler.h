@@ -91,16 +91,18 @@ public:
         wb_arbiter_ = arbiter;
     }
 
-    // Wire the DivideUnit so the DIV issue gate can read its REGISTERED
-    // backward busy signal (current_busy() == busy_.current() ||
-    // result_buffer_.current().valid). DIVIDE is now variable-latency (the
-    // radix-2 early-out resolves data-dependently and can be delayed past the
-    // old fixed countdown by LDST preemption), so the scheduler can no longer
-    // predict its drain with a compile-time countdown. Null in unit tests =>
-    // the busy term is treated as false (the travel-window countdown alone
-    // gates, matching the LDST-FIFO empty-default convention). This is a
-    // backward READY/STALL wire: a const read of the unit's committed state,
-    // stable across the evaluate sweep.
+    // Wire the DivideUnit so the DIV COMPUTE issue gate can read its
+    // REGISTERED backward busy signal (current_busy() == busy_.current(),
+    // compute-occupancy only — the completion FIFO does NOT make the unit
+    // busy). The divide's compute latency is data-dependent (radix-2
+    // early-out), so the scheduler cannot predict it with a compile-time
+    // countdown; instead it polls this busy wire (after a small travel
+    // window). The divide's WRITEBACK hazard is handled separately by the
+    // re-added bitmap reservation at issue + 34. Null in unit tests => the
+    // busy term is treated as false (the travel-window countdown alone gates,
+    // matching the LDST-FIFO empty-default convention). This is a backward
+    // READY/STALL wire: a const read of the unit's committed state, stable
+    // across the evaluate sweep.
     void set_divide_unit(DivideUnit* divide) { divide_unit_ = divide; }
 
     // Test hooks. Unit tests exercise WarpScheduler without a real opcoll /
@@ -203,11 +205,13 @@ private:
     // cycle at the top of evaluate(); issue to that unit is blocked while > 0.
     // TLOOKUP uses the compile-time kUnitIterationLatency table
     // (fully-pipelined ALU / MULTIPLY have latency 0 and are never armed).
-    // DIVIDE is variable-latency and is NOT armed from kUnitIterationLatency
-    // (its slot there is 0); instead this slot models the short
-    // issue->accept->busy-observable TRAVEL window (kDivideTravelWindow),
-    // after which the gate hands off to the divide unit's backward busy
-    // signal (divide_unit_->current_busy()).
+    // DIVIDE has a data-dependent compute latency and is NOT armed from
+    // kUnitIterationLatency (its slot there is 0); instead this slot models
+    // the short issue->accept->busy-observable TRAVEL window
+    // (kDivideTravelWindow), after which the compute gate hands off to the
+    // divide unit's backward busy signal (divide_unit_->current_busy(),
+    // compute-only). The divide's writeback-port hazard is the re-added
+    // bitmap reservation, not this countdown.
     // LDST also uses this countdown: although LDST has no fixed compile-time
     // latency (its addr-gen latency is the runtime ldst_iteration_latency_
     // below), its address-generation stage holds exactly one op at a time —

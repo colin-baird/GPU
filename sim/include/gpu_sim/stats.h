@@ -98,18 +98,23 @@ struct Stats {
     // write-buffer enqueue port was already claimed this cycle.
     uint64_t write_buffer_port_conflict_cycles = 0;
 
-    // Writeback. fixed_writeback_preempted_cycles counts cycles a
-    // fixed-latency writeback (ALU/MUL/TLOOKUP) was held off because a
-    // higher-priority variable source (a load, or DIVIDE) took the port. This
-    // is NOT the same as the total writeback-stall cycle count: under the
-    // generalized 3-tier rule the stall also asserts on an LDST-over-DIVIDE
-    // cycle that has no fixed loser, where this counter does not increment.
-    // Under fixed-priority arbitration there is no round-robin conflict to count.
+    // Writeback. fixed_writeback_preempted_cycles counts cycles a DUE
+    // reserved-slot writeback was held off because a higher-priority load took
+    // the port. The due writeback is either a fixed-latency unit (ALU/MUL/
+    // TLOOKUP) or a divide whose reserved slot is this cycle (a due divide
+    // counts as a reserved fixed writeback now). This is the ONLY remaining
+    // writeback-stall source — a divide finishing alongside a fixed retire no
+    // longer preempts (it buffers in its completion FIFO instead).
     uint64_t fixed_writeback_preempted_cycles = 0;
-    // Cycles a variable-latency DIVIDE writeback was held off because a load
-    // (the higher-priority variable source) took the port. Parallel to
-    // fixed_writeback_preempted_cycles but for the LDST-over-DIVIDE case.
-    uint64_t divide_writeback_preempted_cycles = 0;
+    // Divides that drained from the completion FIFO into an otherwise-idle
+    // writeback cycle BEFORE their reserved slot (the early-exit latency win).
+    uint64_t divide_opportunistic_drain_count = 0;
+    // Divides that drained at their reserved writeback slot (the fallback when
+    // the port was busy through the whole opportunistic window).
+    uint64_t divide_reserved_drain_count = 0;
+    // High-water mark of the divide completion-FIFO occupancy. Validates the
+    // load-proof depth bound at runtime (expected <= 34, typically << 34).
+    uint64_t divide_completion_fifo_max_occupancy = 0;
 
     void report(std::ostream& out, uint32_t num_warps) const;
     void report_json(std::ostream& out, uint32_t num_warps) const;

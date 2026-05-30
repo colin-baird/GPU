@@ -543,20 +543,22 @@ TEST_CASE("DivideUnit: result appears after data-dependent latency", "[timing]")
         div.commit();
     }
     REQUIRE_FALSE(div.current_has_result());
-    // The unit->arbiter edge is REGISTERED — the 32nd evaluate produces the
-    // result into next_result_buffer_; commit() latches it into the committed
-    // current_result_buffer_ that current_has_result() reads.
+    // The unit->arbiter edge is REGISTERED — the 32nd evaluate pushes the
+    // result into the completion FIFO; commit() latches the push so
+    // current_has_result() (FIFO non-empty) reads it the next cycle.
     div.evaluate();
     div.commit();
     REQUIRE(div.current_has_result());
 }
 
-TEST_CASE("DivideUnit: iterative unit reports not-ready across entire 32-cycle window",
+TEST_CASE("DivideUnit: compute-busy across the iteration window; FIFO holds the result",
           "[timing]") {
-    // Spec §4.5: divide is "iterative (radix-2); busy until complete". A
-    // concurrent accept mid-flight must be impossible — current_busy() must stay
-    // false for every cycle of the 32-cycle latency and remain false afterward
-    // until the result is consumed.
+    // Spec §4.6: divide is "iterative (radix-2) with early-out; busy until
+    // complete". current_busy() is now COMPUTE-OCCUPANCY ONLY — it must stay
+    // true for every cycle of the iteration window, then go FALSE once compute
+    // finishes (the early-finished result lands in the completion FIFO, which
+    // does NOT make the unit busy because it is bounded and never blocks a new
+    // accept). The result waits in the FIFO until its reserved writeback slot.
     Stats stats;
     DivideUnit div(stats);
     auto issue = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_DIV, 5,
@@ -577,18 +579,20 @@ TEST_CASE("DivideUnit: iterative unit reports not-ready across entire 32-cycle w
         div.evaluate();
         div.commit();
     }
-    // 32nd evaluate produces the result; commit() latches it.
+    // 32nd evaluate finishes compute and pushes the result into the FIFO;
+    // commit() latches the push.
     REQUIRE(div.current_busy());
     div.evaluate();
     div.commit();
 
-    // Latency completed but result unconsumed — the result buffer holds it.
+    // Compute completed — the unit is no longer compute-busy (a new divide
+    // could be accepted), but the FIFO holds the result for its reserved slot.
     REQUIRE(div.current_has_result());
-    REQUIRE(div.current_busy());
+    REQUIRE_FALSE(div.current_busy());
 
-    // consume_result() is a pure read. The result clears only when the next
-    // evaluate() assigns next_result_buffer_ fresh and commit() flips it — so
-    // an evaluate()+commit() pair drains the unit.
+    // consume_result() is a pure read that stages a FIFO pop via the backward
+    // drain wire; commit() applies the pop. So an evaluate()+commit() pair
+    // drains the FIFO entry.
     div.consume_result();
     div.evaluate();
     div.commit();
@@ -1148,15 +1152,14 @@ TEST_CASE("WritebackArbiter: queued memory sources preserve simultaneous hit and
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
     REQUIRE(scoreboard.current_pending(0, 6));
     REQUIRE(fill_source.current_has_result());  // fill retained for next cycle
-    // GENERALIZED writeback-stall rule (spec §4.7): the stall asserts whenever
-    // two or more sources presented a result and only the winner retired — a
-    // loser exists. Here both LDST sources are ready, so the hit wins and the
-    // stall asserts to hold the fill. (The old rule fired only on
-    // fixed-vs-variable preemption; this is the generalized form.) No fixed
-    // unit and no divide are involved, so neither per-class counter moves.
-    REQUIRE(arbiter.next_writeback_stall());
+    // Two LDST gather sources presenting the same cycle: the hit wins and the
+    // fill holds. The arbiter's single remaining stall rule (load preempts a
+    // DUE reserved-slot writeback) does not apply here — there is no fixed
+    // unit and no due divide — so the displaced fill is held WITHOUT asserting
+    // the global writeback stall. (Both sources are LDST; the gather buffer's
+    // own port arbitration serializes them, not a pipeline freeze.)
+    REQUIRE_FALSE(arbiter.next_writeback_stall());
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
-    REQUIRE(stats.divide_writeback_preempted_cycles == 0);
 
     scoreboard.seed_next();
     arbiter.evaluate();

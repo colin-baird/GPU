@@ -30,11 +30,16 @@ constexpr uint32_t kExecUnitCount = 6;  // ALU..SYSTEM
 // depth.
 //
 // kDivideLatency is the MAX divide iteration count (the radix-2 early-out
-// clamp bound), NOT a fixed structural latency: DIVIDE is now a
-// variable-latency writeback source (see divide_unit.h). DivideUnit::accept()
-// computes a per-warp iteration count and clamps it to [1, kDivideLatency];
-// the scheduler structural hazard is enforced by a backward busy-wire gate
-// plus a small travel-window countdown, not by this constant.
+// clamp bound). It is NOT a fixed compute latency — DivideUnit::accept()
+// computes a per-warp iteration count and clamps it to [1, kDivideLatency],
+// and the early-finished result is buffered in the divide unit's completion
+// FIFO (see divide_unit.h). But the divide DOES reserve a WORST-CASE
+// writeback slot at issue + kIssueToWritebackOffset[DIVIDE] (= kDivideLatency
+// + 2), exactly as the original fixed-latency design did: the reserved slot
+// guarantees a drain time so the divide never preempts a fixed unit. The
+// compute-side structural hazard is enforced by a backward busy-wire gate
+// (compute-only) plus a small travel-window countdown; the writeback-side
+// hazard is the reserved bitmap slot.
 constexpr uint32_t kDivideLatency = 32;
 constexpr uint32_t kTlookupLatency = 17;
 constexpr uint32_t kMulPipelineStages = 3;
@@ -81,10 +86,9 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     std::array<uint32_t, kExecUnitCount> t{};
     t[exec_unit_index(ExecUnit::ALU)]      = 3;                      // 0 + 3 REGISTERED edges
     t[exec_unit_index(ExecUnit::MULTIPLY)] = kMulPipelineStages + 2; // (stages-1) + 3
-    t[exec_unit_index(ExecUnit::DIVIDE)]   = 0;                      // variable latency:
-                                                                     // retires via the
-                                                                     // arbiter, reserves
-                                                                     // no slot (like LDST)
+    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideLatency + 2;     // worst-case
+                                                                     // reserved slot;
+                                                                     // (LATENCY-1) + 3
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
     t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency + 2;    // (LATENCY-1) + 3
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                      // no writeback
@@ -104,8 +108,13 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
         case ExecUnit::TLOOKUP:
             offset = kTlookupLatency + 2;
             break;
-        case ExecUnit::DIVIDE:  // variable latency: retires via the arbiter,
-                                // reserves no slot (like LDST).
+        case ExecUnit::DIVIDE:
+            // The divide reserves a WORST-CASE writeback slot at issue so it
+            // never preempts a fixed unit; an early-finished result drains
+            // opportunistically (or here at the latest) from the completion
+            // FIFO. See divide_unit.h.
+            offset = kDivideLatency + 2;
+            break;
         case ExecUnit::LDST:
         case ExecUnit::SYSTEM:
         case ExecUnit::NONE:
@@ -128,11 +137,14 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(ExecUnit unit,
 }
 
 inline constexpr uint32_t compute_writeback_bitmap_len(uint32_t multiply_pipeline_stages) {
-    // DIVIDE is omitted: it is a variable-latency source that retires via the
-    // arbiter and reserves no writeback-bitmap slot (like LDST).
+    // DIVIDE is included again: it reserves a worst-case writeback slot at
+    // issue + (kDivideLatency + 2), the largest offset, so the bitmap must be
+    // long enough to hold it (LDST loads retire variably via the gather
+    // buffer and still reserve nothing).
     return 1 + std::max({
         compute_issue_to_writeback_offset(ExecUnit::ALU, multiply_pipeline_stages, false),
         compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, multiply_pipeline_stages, true),
+        compute_issue_to_writeback_offset(ExecUnit::DIVIDE, multiply_pipeline_stages, false),
         compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, multiply_pipeline_stages, false),
     });
 }
@@ -216,16 +228,25 @@ public:
     // evaluate() overwrites next_result_buffer_ fresh each non-stalled cycle,
     // so a consumed result naturally clears with no invalidation.
     //
-    // The two VARIABLE-latency sources also drive a same-cycle backward wire
-    // from consume_result() so a won result clears even though the global
-    // writeback stall would otherwise freeze the producer: the
-    // LoadGatherBufferFile drives next_release_, and DivideUnit drives
-    // consumed_this_cycle_ (which exempts the winning divide unit from the
-    // stall freeze in its commit()). These wire drives are the documented
-    // exceptions to "consume_result() mutates nothing."
+    // The LoadGatherBufferFile (the only remaining variable-latency source)
+    // drives a same-cycle backward wire from consume_result() (next_release_)
+    // so a won load clears even though the global writeback stall would
+    // otherwise freeze it; this wire drive is the documented exception to
+    // "consume_result() mutates nothing." The DivideUnit's consume_result()
+    // likewise stages a FIFO pop via a backward wire applied at its commit()
+    // (gather-buffer style); see divide_unit.h.
     virtual bool current_has_result() const = 0;
     virtual WritebackEntry consume_result() = 0;
     virtual ExecUnit get_type() const = 0;
+
+    // REGISTERED unit->arbiter edge. True when this source has a result whose
+    // RESERVED writeback slot is the current cycle, i.e. it MUST drain now.
+    // Only the DivideUnit overrides this (its completion FIFO front carries a
+    // reserved-slot deadline). Every fixed-latency unit and the gather buffer
+    // leave the default false: a fixed unit's reserved slot coincides with the
+    // cycle its single-entry buffer becomes valid (so current_has_result()
+    // already means "due"), and the gather buffer is a pure variable source.
+    virtual bool current_writeback_due() const { return false; }
 };
 
 // Test-only ExecutionUnit subclass: a queue of pre-built WritebackEntry values

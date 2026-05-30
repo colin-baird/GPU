@@ -354,19 +354,24 @@ void TimingModel::commit_cross_stage_fifos() {
 }
 
 void TimingModel::discard_writeback_results() {
-    // consume_result() on the fixed-latency units (ALU/MUL/DIV/TLOOKUP) is a
-    // pure read — the result buffer is a plain double-buffered pipeline
-    // register that self-clears: the panic-path evaluate() assigns
-    // next_result_buffer_ fresh ({valid:false} when idle) and commit() flips
-    // it, so a stale result drains in at most two panic cycles with no
-    // explicit discard. The gather buffer's consume_result() DOES release
-    // its buffer directly, so it still must be drained here. Calling
-    // consume on the fixed units is harmless (pure read) but pointless, so
-    // only the gather source is drained. current_has_result() is committed
-    // state (updated at gather.commit()), so one buffer drains per panic
-    // cycle.
+    // consume_result() on the fixed-latency units (ALU/MUL/TLOOKUP) is a pure
+    // read — the result buffer is a plain double-buffered pipeline register
+    // that self-clears: the panic-path evaluate() assigns next_result_buffer_
+    // fresh ({valid:false} when idle) and commit() flips it, so a stale result
+    // drains in at most two panic cycles with no explicit discard.
+    //
+    // The gather buffer and the divide unit DO retain state (the gather
+    // buffer's release and the divide's completion FIFO do not self-clear), so
+    // both must be drained here. Each consume_result() stages a release/pop
+    // via a backward wire that the source's commit() (run later this panic
+    // tick) applies, so one entry drains per panic cycle — and the wb_arbiter
+    // does not run in the panic branch, so nothing else consumes them.
+    // current_has_result() is committed state, so the drain converges.
     if (gather_file_->current_has_result()) {
         gather_file_->consume_result();
+    }
+    if (div_->current_has_result()) {
+        div_->consume_result();
     }
 }
 

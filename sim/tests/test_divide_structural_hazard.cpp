@@ -1,11 +1,13 @@
 // Structural-hazard (issue-gate) and travel-window tests for the
-// variable-latency divide change (T5 in the change description).
+// decoupled-writeback divide change (T5 in the change description).
 //
-// Spec oracle: gpu_architectural_spec.md §4.3 ("DIVIDE is variable-latency ...
-// the scheduler gates DIV issue on DivideUnit::current_busy() OR the
-// kDivideTravelWindow countdown"). §4.7 establishes that a DIVIDE result
-// delayed in result_buffer_ by LDST preemption must still block a new DIV
-// issue (current_busy() includes result_buffer_.current().valid).
+// Spec oracle: gpu_architectural_spec.md §4.3 ("DIVIDE has a data-dependent
+// compute latency ... the scheduler gates DIV COMPUTE issue on
+// DivideUnit::current_busy() [compute-only] OR the kDivideTravelWindow
+// countdown"). §4.7 establishes that the divide reserves a worst-case
+// writeback slot at issue + kDivideLatency + 2 (collision prevention), and
+// that an early-finished result buffered in the completion FIFO does NOT make
+// the unit compute-busy — the freed compute slot can take a new divide.
 //
 // These tests bind to the issue gate directly (the scheduler's issue counters /
 // diagnostics), NOT to a downstream register value — so they would still fail
@@ -198,32 +200,37 @@ TEST_CASE("WarpScheduler: DIV blocked while the wired divide unit is busy",
 }
 
 // ---------------------------------------------------------------------------
-// T5 (CRITICAL) — delayed-result clobber guard. A DIV whose result sits
-// unconsumed in result_buffer_ (because LDST keeps preempting it at the
-// arbiter) STILL blocks a new DIV issue, because DivideUnit::current_busy()
-// is `busy_.current() || result_buffer_.current().valid`. Without that the
-// single-slot unit's pending result would be clobbered by a second accept.
+// T5 — compute-only busy. With the decoupled-writeback design a divide whose
+// result sits BUFFERED in the completion FIFO (compute already drained) is NO
+// LONGER current_busy() — the FIFO is bounded and never blocks a new accept,
+// so a second DIV may enter the freed compute slot while the first's result
+// waits for its reserved writeback slot. The compute slot is protected by the
+// compute-busy term ONLY (asserted while iterating); writeback contention is
+// prevented separately by the re-added bitmap reservation, not by this gate.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("WarpScheduler: DIV with a delayed (unconsumed) result still blocks a new DIV",
+TEST_CASE("WarpScheduler: a divide with a BUFFERED result is not compute-busy",
           "[divide][scheduler]") {
     SchedFixture f(1);
     DivideUnit div(f.stats);
     f.scheduler->set_divide_unit(&div);
 
     // Drive a 1-iteration divide to completion WITHOUT consuming the result, so
-    // it lands in result_buffer_ and stays there (the arbiter is absent here,
-    // modelling indefinite LDST preemption keeping the result un-drained).
+    // it lands in the completion FIFO and stays there (no arbiter wired).
     div.accept(make_div_input(/*rd=*/5, /*dvd=*/0, /*dvr=*/7), 0);
-    // 1 iteration: one evaluate/commit produces the result into result_buffer_.
+    div.commit();
+    // 1 iteration: one evaluate/commit pushes the result into the FIFO.
+    div.seed_next();
     div.evaluate();
     div.commit();
-    REQUIRE(div.current_has_result());      // result is sitting in the buffer
+    REQUIRE(div.current_has_result());      // result is buffered in the FIFO
     REQUIRE_FALSE(div.busy());              // the iterative state has drained...
-    REQUIRE(div.current_busy());            // ...but current_busy() is still true
-                                            // via result_buffer_.current().valid
+    REQUIRE_FALSE(div.current_busy());      // ...and current_busy() is COMPUTE-ONLY,
+                                            // so the freed compute slot is available
 
-    // Expire the travel window so ONLY the busy/result-buffer term can gate.
+    // Expire the travel window so ONLY the compute-busy term could gate. With
+    // the compute slot free AND the (test fixture's empty) bitmap slot clear,
+    // a new DIV may issue — the buffered result does NOT block it.
     f.scheduler->seed_next();
     f.scheduler->test_set_unit_busy(ExecUnit::DIVIDE, 0);
 
@@ -233,9 +240,9 @@ TEST_CASE("WarpScheduler: DIV with a delayed (unconsumed) result still blocks a 
     f.scheduler->commit();
     f.scoreboard.commit();
 
-    // The new DIV must be blocked: issuing it would call accept() on the unit
-    // and clobber the unconsumed result in result_buffer_.
-    REQUIRE_FALSE(f.scheduler->current_output().has_value());
+    // The new DIV issues (compute slot free, no busy block, bitmap clear).
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.target_unit == ExecUnit::DIVIDE);
     REQUIRE(f.scheduler->current_diagnostics()[0] ==
-            SchedulerIssueOutcome::UNIT_BUSY_DIVIDE);
+            SchedulerIssueOutcome::ISSUED);
 }

@@ -116,7 +116,10 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
 
     out << "--- Writeback ---\n";
     out << "Fixed WB preempted cycles: " << fixed_writeback_preempted_cycles << "\n";
-    out << "Divide WB preempted cycles: " << divide_writeback_preempted_cycles << "\n";
+    out << "Divide opportunistic drains: " << divide_opportunistic_drain_count << "\n";
+    out << "Divide reserved-slot drains: " << divide_reserved_drain_count << "\n";
+    out << "Divide completion-FIFO max occupancy: "
+        << divide_completion_fifo_max_occupancy << "\n";
 }
 
 void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
@@ -206,8 +209,12 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     // Writeback
     out << "  \"fixed_writeback_preempted_cycles\": "
         << fixed_writeback_preempted_cycles << ",\n";
-    out << "  \"divide_writeback_preempted_cycles\": "
-        << divide_writeback_preempted_cycles << ",\n";
+    out << "  \"divide_opportunistic_drain_count\": "
+        << divide_opportunistic_drain_count << ",\n";
+    out << "  \"divide_reserved_drain_count\": "
+        << divide_reserved_drain_count << ",\n";
+    out << "  \"divide_completion_fifo_max_occupancy\": "
+        << divide_completion_fifo_max_occupancy << ",\n";
 
     // Per-warp arrays
     auto emit_warp_array = [&](const char* name,

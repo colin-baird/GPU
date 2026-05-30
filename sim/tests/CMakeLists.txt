@@ -28,6 +28,7 @@ add_gpu_test(test_reference_traces test_reference_traces.cpp)
 add_gpu_test(test_reference_memory_traces test_reference_memory_traces.cpp)
 add_gpu_test(test_variable_latency_divide test_variable_latency_divide.cpp)
 add_gpu_test(test_divide_structural_hazard test_divide_structural_hazard.cpp)
+add_gpu_test(test_divide_completion_fifo test_divide_completion_fifo.cpp)
 
 if(GPU_SIM_USE_DRAMSIM3)
     add_gpu_test(test_dramsim3_memory test_dramsim3_memory.cpp)
