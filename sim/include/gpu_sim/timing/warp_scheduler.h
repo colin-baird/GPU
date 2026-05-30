@@ -38,7 +38,6 @@ enum class SchedulerIssueOutcome {
     BUFFER_EMPTY,
     BRANCH_SHADOW,
     SCOREBOARD,
-    OPCOLL_BUSY,
     UNIT_BUSY_ALU,
     UNIT_BUSY_MULTIPLY,
     UNIT_BUSY_DIVIDE,

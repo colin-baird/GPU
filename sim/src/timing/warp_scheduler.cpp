@@ -5,6 +5,7 @@
 #include "gpu_sim/timing/divide_unit.h"
 
 #include <algorithm>
+#include <cassert>
 #include <stdexcept>
 
 namespace gpu_sim {
@@ -16,8 +17,15 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
         case ExecUnit::DIVIDE:   return SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
         case ExecUnit::TLOOKUP:  return SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP;
         case ExecUnit::LDST:     return SchedulerIssueOutcome::UNIT_BUSY_LDST;
-        default:                 return SchedulerIssueOutcome::OPCOLL_BUSY;
+        case ExecUnit::SYSTEM:
+        case ExecUnit::NONE:
+            break;
     }
+    // Unreachable: this is called only from the issue gate, which fires for an
+    // op that writes the GPRF or the accumulator file — always one of the
+    // dispatch units above. SYSTEM/NONE never reach here.
+    assert(false && "unit_busy_outcome: non-dispatch unit");
+    return SchedulerIssueOutcome::UNIT_BUSY_ALU;
 }
 
 WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,

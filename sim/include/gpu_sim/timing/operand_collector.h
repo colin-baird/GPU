@@ -73,10 +73,6 @@ public:
     // Read by build_cycle_snapshot() / record_cycle_trace(), which run after
     // every stage's commit(). They observe committed end-of-cycle state.
     bool busy() const { return busy_.current(); }
-    // Retained for the trace snapshot arg. The operand collector is now a
-    // uniform single-cycle gather, so an accepted op never carries across a
-    // tick — at every committed cycle boundary zero gather cycles remain.
-    uint32_t current_cycles_remaining() const { return 0; }
     std::optional<uint32_t> resident_warp() const {
         if (!busy_.current()) return std::nullopt;
         return instr_.current().warp_id;

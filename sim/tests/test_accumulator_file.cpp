@@ -639,7 +639,7 @@ TEST_CASE("Accumulator: a VDOT8 stream accrues no opcoll cooldown stall",
     SchedFixture f(1);
     // Four VDOT8s to four INDEPENDENT accumulator indices — no RAW chain, so
     // each can issue back-to-back. With the OLD 2-cycle SM-wide opcoll cooldown
-    // every other cycle would be an OPCOLL_BUSY stall.
+    // every other cycle would have stalled at the issue gate.
     f.load_and_push(0, 0,  encode_vdot8(0, 1, 2));
     f.load_and_push(0, 4,  encode_vdot8(1, 1, 2));
     f.load_and_push(0, 8,  encode_vdot8(2, 1, 2));

@@ -42,7 +42,6 @@ enum class WarpRestReason {
     WAIT_FRONTEND,
     WAIT_BRANCH_SHADOW,
     WAIT_SCOREBOARD,
-    WAIT_OPCOLL,
     WAIT_UNIT_ALU,
     WAIT_UNIT_MULTIPLY,
     WAIT_UNIT_DIVIDE,
@@ -79,7 +78,6 @@ struct CycleTraceSnapshot {
     uint32_t active_warps = 0;
     bool opcoll_busy = false;
     uint32_t opcoll_warp = 0;
-    uint32_t opcoll_cycles_remaining = 0;
     bool alu_busy = false;
     bool mul_busy = false;
     uint32_t mul_pipeline_occupancy = 0;

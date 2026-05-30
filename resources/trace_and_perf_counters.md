@@ -180,7 +180,6 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_FRONTEND` | Instruction buffer was empty, or the scheduler reported `BUFFER_EMPTY`. |
 | `WAIT_BRANCH_SHADOW` | Scheduler reported `BRANCH_SHADOW` (a branch/JAL/JALR is in flight). |
 | `WAIT_SCOREBOARD` | Scheduler reported `SCOREBOARD` (source register still pending writeback). |
-| `WAIT_OPCOLL` | Scheduler reported `OPCOLL_BUSY`. Vestigial since the operand collector became a uniform single-cycle gather (no per-issue cooldown) — `OPCOLL_BUSY` is now only the default fallback in `unit_busy_outcome()` for `SYSTEM`/`NONE` targets, which the issue gate does not reach in practice, so this reason no longer appears in normal traces. |
 | `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_TLOOKUP` / `WAIT_UNIT_LDST` | Scheduler reported the corresponding `UNIT_BUSY_*`. |
 | `WAIT_ROUND_ROBIN` | Scheduler reported `READY_NOT_SELECTED` — warp was eligible but lost the round-robin arbitration. |
 | `WAIT_L1_MSHR` | The cache reported `CacheStallReason::MSHR_FULL` while this warp was in the coalescer. |
@@ -217,7 +216,7 @@ Slices on the hardware tracks describe per-block occupancy. Each has a track-spe
 
 | Track | Slice name | Args |
 |-------|-----------|------|
-| Operand Collector | `busy` while occupied, empty otherwise | `cycle`, `warp`, `cycles_remaining` |
+| Operand Collector | `busy` while occupied, empty otherwise | `cycle`, `warp` |
 | ALU | `busy` when an entry is pending or a result is parked | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` (if result parked) |
 | Multiply | `busy` when any pipeline slot is occupied | `cycle`, `occupancy`, `writeback_warp` (if result parked) |
 | Divide | `busy` | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` |

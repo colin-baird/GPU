@@ -40,7 +40,6 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
     switch (outcome) {
         case SchedulerIssueOutcome::BUFFER_EMPTY:      return WarpRestReason::WAIT_FRONTEND;
         case SchedulerIssueOutcome::SCOREBOARD:        return WarpRestReason::WAIT_SCOREBOARD;
-        case SchedulerIssueOutcome::OPCOLL_BUSY:       return WarpRestReason::WAIT_OPCOLL;
         case SchedulerIssueOutcome::UNIT_BUSY_ALU:     return WarpRestReason::WAIT_UNIT_ALU;
         case SchedulerIssueOutcome::UNIT_BUSY_MULTIPLY:return WarpRestReason::WAIT_UNIT_MULTIPLY;
         case SchedulerIssueOutcome::UNIT_BUSY_DIVIDE:  return WarpRestReason::WAIT_UNIT_DIVIDE;
@@ -854,7 +853,6 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     if (auto warp = opcoll_->resident_warp()) {
         snapshot.opcoll_warp = *warp;
     }
-    snapshot.opcoll_cycles_remaining = opcoll_->current_cycles_remaining();
     snapshot.alu_busy = alu_->busy();
     snapshot.mul_busy = mul_->busy();
     snapshot.mul_pipeline_occupancy = mul_->pipeline_occupancy();
@@ -1109,8 +1107,7 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
 
     if (snapshot.opcoll_busy) {
         TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)},
-                       {"warp", static_cast<uint64_t>(snapshot.opcoll_warp)},
-                       {"cycles_remaining", static_cast<uint64_t>(snapshot.opcoll_cycles_remaining)}};
+                       {"warp", static_cast<uint64_t>(snapshot.opcoll_warp)}};
         update_track_slice(hardware_trace_slices_[0], kHardwarePid, kOpcollTid,
                            "warp:" + std::to_string(snapshot.opcoll_warp),
                            "busy", args, snapshot.cycle);

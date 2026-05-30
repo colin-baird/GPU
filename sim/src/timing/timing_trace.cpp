@@ -30,7 +30,6 @@ const char* to_string(WarpRestReason reason) {
         case WarpRestReason::WAIT_FRONTEND:        return "wait_frontend";
         case WarpRestReason::WAIT_BRANCH_SHADOW:   return "wait_branch_shadow";
         case WarpRestReason::WAIT_SCOREBOARD:      return "wait_scoreboard";
-        case WarpRestReason::WAIT_OPCOLL:          return "wait_opcoll";
         case WarpRestReason::WAIT_UNIT_ALU:        return "wait_unit_alu";
         case WarpRestReason::WAIT_UNIT_MULTIPLY:   return "wait_unit_multiply";
         case WarpRestReason::WAIT_UNIT_DIVIDE:     return "wait_unit_divide";
