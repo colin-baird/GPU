@@ -18,8 +18,14 @@ struct DecodedInstruction {
     uint8_t rs2 = 0;
     int32_t imm = 0;
     bool has_rd = false;
-    bool reads_rd = false;       // True only for VDOT8
-    uint8_t num_src_regs = 0;   // For scoreboard: how many regs to check
+    uint8_t num_src_regs = 0;   // For scoreboard: how many GPRF regs to check
+    // Accumulator register file access (VDOT8 / MOV_G2A / MOV_A2G). The
+    // accumulator file is separate from the GPRF, has its own hazard tracking
+    // and writeback port, and is indexed by accum_index (the low 4 bits of the
+    // relevant 5-bit register field).
+    bool reads_accum = false;
+    bool writes_accum = false;
+    uint8_t accum_index = 0;
     uint16_t csr_addr = 0;
     uint32_t raw = 0;
 };

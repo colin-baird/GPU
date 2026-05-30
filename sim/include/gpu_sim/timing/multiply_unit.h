@@ -54,6 +54,13 @@ public:
     void commit() override;
     void reset() override { reset_all(); busy_this_cycle_.reset(); accepted_this_cycle_.reset(); }
     bool current_has_result() const override;
+    bool current_result_writes_accum() const override {
+        // REGISTERED unit->arbiter edge — committed result-buffer state. True
+        // for a VDOT8 result (accum-destined), routed to the arbiter's accum
+        // port.
+        return result_buffer_.current().valid &&
+               result_buffer_.current().writes_accum;
+    }
     WritebackEntry consume_result() override;
     ExecUnit get_type() const override { return ExecUnit::MULTIPLY; }
 

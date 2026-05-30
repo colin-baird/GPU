@@ -8,14 +8,14 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 
 - Performance simulator with functional and timing execution modes
 - Backend runner that loads ELF or raw binaries and dispatches them through the simulator
-- RV32IM decode/execute support plus custom `VDOT8` and `TLOOKUP` instructions
+- RV32IM decode/execute support plus custom `VDOT8`, `MOV_G2A`/`MOV_A2G` (accumulator moves), and `TLOOKUP` instructions
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
 - Workload-style benchmarks for `matmul`, `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
 
 ## Architecture At A Glance
 
-- **ISA:** RV32IM + `VDOT8` + `TLOOKUP`
+- **ISA:** RV32IM + `VDOT8` (+ `MOV_G2A`/`MOV_A2G` accumulator moves) + `TLOOKUP`
 - **Pipeline:** Fetch -> Decode -> Issue -> Operand Collect -> Dispatch -> Execute -> Writeback
 - **Warps:** 32 threads per warp, with 4-8 resident warps parameterized in config
 - **Execution units:** ALU, pipelined multiply/`VDOT8`, iterative divide, LD/ST, `TLOOKUP`
@@ -215,3 +215,5 @@ Structured trace output written via `--trace-file` is suitable for Chrome trace 
 ## Target Workload
 
 The design is aimed at quantized LLM inference: `INT8 x INT8 -> INT32` accumulation for matrix-heavy kernels, with lookup-table-assisted nonlinear functions such as softmax, GELU, SiLU, and layer norm. The intended demo range is roughly 100M-300M parameter models.
+
+`VDOT8` accumulates into a dedicated **16-entry per-lane accumulator register file** (separate from the 32-entry GPRF), indexed by the low 4 bits of its `rd` field — so it reads only `rs1`/`rs2` from the GPRF and gathers operands in a single cycle. The programming model for a dot product is: zero-init the accumulator with `MOV_G2A acc, x0`, run the `VDOT8` accumulate loop, then read the result back into a GPR with `MOV_A2G rd, acc`. Tiling across **multiple independent accumulator indices** lets back-to-back `VDOT8`s issue one per cycle (a same-accumulator chain serializes on the accumulator scoreboard bit, as forwarding is not yet implemented).

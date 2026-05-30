@@ -499,17 +499,18 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     // worst-case slot." So compute_issue_to_writeback_offset(DIVIDE) ==
     // kDivideLatency + 2 (= 34), and the bitmap length is the max over
     // ALU/MUL/TLOOKUP AND DIVIDE — the divide's 34 dominates.
-    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::DIVIDE, false) ==
+    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::DIVIDE) ==
             kDivideLatency + 2);
-    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST, false) == 0);
+    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST) == 0);
 
-    // The bitmap is 1 + max over ALU/MUL(vdot8)/DIVIDE/TLOOKUP. DIVIDE's
-    // 34 dominates, so the length is 1 + 34 = 35.
-    const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages, false);
-    const uint32_t mul_vdot8_off = compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, kMulPipelineStages, true);
-    const uint32_t div_off = compute_issue_to_writeback_offset(ExecUnit::DIVIDE, kMulPipelineStages, false);
-    const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, kMulPipelineStages, false);
-    const uint32_t expected_len = 1 + std::max({alu_off, mul_vdot8_off, div_off, tlookup_off});
+    // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 34 dominates,
+    // so the length is 1 + 34 = 35. (VDOT8 shares the MULTIPLY offset exactly —
+    // there is no separate is_vdot8 parameter any more.)
+    const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages);
+    const uint32_t mul_off = compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, kMulPipelineStages);
+    const uint32_t div_off = compute_issue_to_writeback_offset(ExecUnit::DIVIDE, kMulPipelineStages);
+    const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, kMulPipelineStages);
+    const uint32_t expected_len = 1 + std::max({alu_off, mul_off, div_off, tlookup_off});
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages) == expected_len);
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages) == 1 + kDivideLatency + 2);
 }

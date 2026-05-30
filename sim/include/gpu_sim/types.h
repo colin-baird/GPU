@@ -17,6 +17,10 @@ static constexpr uint32_t WARP_SIZE = 32;
 #endif
 static constexpr uint32_t MAX_WARPS = GPU_MAX_WARPS;
 static constexpr uint32_t NUM_REGS = 32;
+// Per-lane special-purpose accumulator register file (separate from the
+// 32-entry GPRF). VDOT8 accumulates into this file; it is indexed by the low 4
+// bits of the 5-bit register field, so 16 entries cover the full index space.
+static constexpr uint32_t NUM_ACCUM_REGS = 16;
 
 using WarpData = std::array<Word, WARP_SIZE>;
 
@@ -43,6 +47,8 @@ enum class InstructionType : uint8_t {
     MUL,
     DIV,
     VDOT8,
+    MOV_G2A,   // GPR -> accumulator move (custom-0 funct7=0x01)
+    MOV_A2G,   // accumulator -> GPR move (custom-0 funct7=0x02)
     TLOOKUP,
     ECALL,
     EBREAK,

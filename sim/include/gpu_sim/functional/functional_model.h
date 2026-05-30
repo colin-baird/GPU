@@ -3,6 +3,7 @@
 #include "gpu_sim/config.h"
 #include "gpu_sim/trace_event.h"
 #include "gpu_sim/functional/register_file.h"
+#include "gpu_sim/functional/accumulator_file.h"
 #include "gpu_sim/functional/memory.h"
 
 namespace gpu_sim {
@@ -18,6 +19,8 @@ public:
     // State accessors
     FunctionalRegisterFile& register_file() { return reg_file_; }
     const FunctionalRegisterFile& register_file() const { return reg_file_; }
+    FunctionalAccumulatorFile& accumulator_file() { return accum_file_; }
+    const FunctionalAccumulatorFile& accumulator_file() const { return accum_file_; }
     FlatMemory& memory() { return memory_; }
     const FlatMemory& memory() const { return memory_; }
     InstructionMemory& instruction_memory() { return instr_mem_; }
@@ -47,6 +50,7 @@ private:
 
     SimConfig config_;
     FunctionalRegisterFile reg_file_;
+    FunctionalAccumulatorFile accum_file_;
     FlatMemory memory_;
     InstructionMemory instr_mem_;
     LookupTable lookup_table_;

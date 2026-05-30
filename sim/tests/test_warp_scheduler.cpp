@@ -25,8 +25,22 @@ static uint32_t encode_ecall() {
     return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
 }
 
+// VDOT8 rd, rs1, rs2 — rd is the accumulator index (rd[3:0]); reads rs1/rs2
+// from the GPRF, reads+writes the accumulator file.
 static uint32_t encode_vdot8(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return (0x00 << 25) | (rs2 << 20) | (rs1 << 15) | (0x0 << 12) |
+    return (isa::FUNCT7_VDOT8 << 25) | (rs2 << 20) | (rs1 << 15) | (0x0 << 12) |
+           (rd << 7) | isa::OP_VDOT8;
+}
+
+// MOV_G2A rd, rs1 — acc[rd[3:0]] <- gpr[rs1]; ALU unit, writes the accumulator.
+static uint32_t encode_mov_g2a(uint32_t rd, uint32_t rs1) {
+    return (isa::FUNCT7_MOV_G2A << 25) | (0 << 20) | (rs1 << 15) | (0x0 << 12) |
+           (rd << 7) | isa::OP_VDOT8;
+}
+
+// MOV_A2G rd, rs1 — gpr[rd] <- acc[rs1[3:0]]; ALU unit, writes the GPRF rd.
+static uint32_t encode_mov_a2g(uint32_t rd, uint32_t rs1) {
+    return (isa::FUNCT7_MOV_A2G << 25) | (0 << 20) | (rs1 << 15) | (0x0 << 12) |
            (rd << 7) | isa::OP_VDOT8;
 }
 
@@ -148,13 +162,19 @@ TEST_CASE("WarpScheduler: stalls on scoreboard hazard", "[scheduler]") {
     REQUIRE(f.stats.warp_stall_scoreboard[0] == 1);
 }
 
-TEST_CASE("WarpScheduler: VDOT8 checks rd as a source hazard", "[scheduler]") {
+TEST_CASE("WarpScheduler: VDOT8 stalls on the accumulator pending bit, not GPR rd",
+          "[scheduler][scoreboard]") {
+    // Spec §2.2/§8: VDOT8's rd is reinterpreted as accumulator index 7, so the
+    // RAW+WAW hazard is on the ACCUMULATOR pending array (acc[7]), NOT the GPRF
+    // pending bit for x7. The two arrays are independent (timing claim T7).
     SchedulerFixture f(1);
 
+    // acc[7] is pending (a prior VDOT8 / MOV_G2A is still in flight).
     f.scoreboard.seed_next();
-    f.scoreboard.set_pending(0, 7);
+    f.scoreboard.set_accum_pending(0, 7);
     f.scoreboard.commit();
 
+    // VDOT8 acc[7], x5, x6: reads+writes acc[7]; reads GPRF x5/x6 (both clear).
     f.load_and_push(0, 0, encode_vdot8(7, 5, 6));
 
     f.scoreboard.seed_next();
@@ -163,6 +183,31 @@ TEST_CASE("WarpScheduler: VDOT8 checks rd as a source hazard", "[scheduler]") {
 
     REQUIRE_FALSE(f.scheduler->current_output().has_value());
     REQUIRE(f.stats.warp_stall_scoreboard[0] == 1);
+}
+
+TEST_CASE("WarpScheduler: a pending GPR sharing the accumulator index does not stall VDOT8",
+          "[scheduler][scoreboard]") {
+    // Timing claim T7 (accum/GPRF independence): GPR x7 pending must NOT block a
+    // VDOT8 into acc[7] — the accumulator file has a parallel, independent
+    // pending array. The VDOT8 reads only x5/x6 from the GPRF (both clear), and
+    // its destination is acc[7], not GPR x7. This test fails if the scheduler
+    // confused the two arrays (e.g. still checked GPR rd).
+    SchedulerFixture f(1);
+
+    f.scoreboard.seed_next();
+    f.scoreboard.set_pending(0, 7);   // GPR x7 pending (NOT acc[7])
+    f.scoreboard.commit();
+
+    f.load_and_push(0, 0, encode_vdot8(7, 5, 6));
+
+    f.scoreboard.seed_next();
+    f.scheduler->evaluate();
+    f.scheduler->commit();
+
+    // VDOT8 issues: the GPRF x7 pending bit is irrelevant to it.
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::VDOT8);
+    REQUIRE(f.stats.total_instructions_issued == 1);
 }
 
 TEST_CASE("WarpScheduler: stalls a WAW hazard to keep same-register writeback in order",
@@ -273,7 +318,7 @@ TEST_CASE("WarpScheduler: multiply writeback bitmap uses configured pipeline dep
     f.load_and_push(0, 0, encode_mul(5, 1, 2));
 
     const uint32_t runtime_offset = compute_issue_to_writeback_offset(
-        ExecUnit::MULTIPLY, kConfiguredMulStages, /*is_vdot8=*/false);
+        ExecUnit::MULTIPLY, kConfiguredMulStages);
     REQUIRE(runtime_offset ==
             kConfiguredMulStages + 2);
     REQUIRE(runtime_offset !=

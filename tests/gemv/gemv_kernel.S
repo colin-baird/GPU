@@ -6,8 +6,23 @@
     .equ TILE_STRIDE, (GEMV_PACKED_COLS * LANES_PER_WARP * 4)
     .equ CHUNK_STRIDE, (LANES_PER_WARP * 4)
 
-    .macro VDOT8 rd, rs1, rs2
-        .insn r 0x0b, 0x0, 0x00, \rd, \rs1, \rs2
+    # custom-0 (opcode 0x0b, funct3 0x0). VDOT8 accumulates a packed INT8
+    # dot-product into a dedicated 16-entry per-lane ACCUMULATOR file, NOT a
+    # GPR. For VDOT8/MOV_G2A the rd-position register token is an ACCUMULATOR
+    # INDEX (only its low 4 bits select acc[0..15]); for MOV_A2G the
+    # rs1-position token is the accumulator index. `.insn r` only accepts
+    # register tokens, so accumulator index N is written as the token `xN`
+    # (e.g. x0 -> acc[0]). `VDOT8 x0, ...` does NOT clobber GPR x0.
+    #
+    # This kernel uses a single accumulator: acc[0]. The readout GPR is x12.
+    .macro VDOT8 acc, rs1, rs2       # acc[acc&0xF] += dot8(gpr[rs1], gpr[rs2])
+        .insn r 0x0b, 0x0, 0x00, \acc, \rs1, \rs2
+    .endm
+    .macro MOV_G2A acc, rs1          # acc[acc&0xF] <- gpr[rs1]  (rs1=x0 zeros it)
+        .insn r 0x0b, 0x0, 0x01, \acc, \rs1, x0
+    .endm
+    .macro MOV_A2G rd, acc           # gpr[rd] <- acc[acc&0xF]
+        .insn r 0x0b, 0x0, 0x02, \rd, \acc, x0
     .endm
 
     .section .text
@@ -47,20 +62,22 @@ _start:
     # Vector pointer
     add x9, x19, x0
 
-    # Accumulator and loop counter
-    addi x12, x0, 0
+    # Accumulator and loop counter. The token after MOV_G2A is an ACCUMULATOR
+    # INDEX (acc[0]); rs1=x0 zeros it. GPR x12 still holds the readout later.
+    MOV_G2A x0, x0          # acc[0] = 0
     addi x13, x0, GEMV_PACKED_COLS
 
 col_loop:
     lw x14, 0(x6)           # Lane-major tile load (coalesced)
     lw x15, 0(x9)           # Broadcast vector load  (coalesced)
-    VDOT8 x12, x14, x15
+    VDOT8 x0, x14, x15      # acc[0] += dot8
 
     addi x6, x6, CHUNK_STRIDE   # Next chunk: +128 bytes
     addi x9, x9, 4              # Next vector word: +4 bytes
     addi x13, x13, -1
     bnez x13, col_loop
 
+    MOV_A2G x12, x0         # x12 <- acc[0]  (rs1-position token is acc index)
     sw x12, 0(x10)
 
 done:

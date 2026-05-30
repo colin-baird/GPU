@@ -22,6 +22,13 @@ static constexpr uint32_t OP_SYSTEM   = 0b1110011;
 static constexpr uint32_t OP_VDOT8    = 0b0001011;  // custom-0
 static constexpr uint32_t OP_TLOOKUP  = 0b0101011;  // custom-1
 
+// custom-0 (OP_VDOT8) funct7 variants. funct3 is 0x00 for all. funct7 values
+// beyond these are reserved for future accumulator operations (e.g. direct
+// accumulator<->memory moves once shared memory lands).
+static constexpr uint32_t FUNCT7_VDOT8   = 0x00;  // acc[rd&0xF] += dot8(rs1,rs2)
+static constexpr uint32_t FUNCT7_MOV_G2A = 0x01;  // acc[rd&0xF] <- gpr[rs1]
+static constexpr uint32_t FUNCT7_MOV_A2G = 0x02;  // gpr[rd] <- acc[rs1&0xF]
+
 // funct7 values
 static constexpr uint32_t FUNCT7_BASE  = 0x00;
 static constexpr uint32_t FUNCT7_ALT   = 0x20;  // SUB, SRA

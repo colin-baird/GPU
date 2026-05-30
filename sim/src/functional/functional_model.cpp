@@ -21,6 +21,11 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     panic_pc_ = 0;
     sequence_counter_ = 0;
 
+    // The accumulator file has no kernel-argument seeding; it starts cleared so
+    // a VDOT8 accumulation chain begins from a known-zero state unless software
+    // first writes it via MOV_G2A.
+    accum_file_.reset();
+
     for (uint32_t w = 0; w < MAX_WARPS; ++w) {
         if (w < config.num_warps) {
             warp_active_[w] = true;
@@ -33,6 +38,7 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
 
 void FunctionalModel::reset() {
     reg_file_.reset();
+    accum_file_.reset();
     panicked_ = false;
     panic_warp_ = 0;
     panic_cause_ = 0;
@@ -102,7 +108,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
         uint32_t rs1_val = reg_file_.read(warp_id, lane, d.rs1);
         uint32_t rs2_val = reg_file_.read(warp_id, lane, d.rs2);
-        uint32_t rd_val  = reg_file_.read(warp_id, lane, d.rd);
+        uint32_t accum_val = d.reads_accum
+            ? accum_file_.read(warp_id, lane, d.accum_index)
+            : 0;
         uint32_t result = 0;
 
         switch (d.type) {
@@ -183,7 +191,19 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
 
         case InstructionType::VDOT8:
-            result = execute_vdot8(rs1_val, rs2_val, rd_val);
+            result = execute_vdot8(rs1_val, rs2_val, accum_val);
+            break;
+
+        case InstructionType::MOV_G2A:
+            // acc[rd&0xF] <- gpr[rs1]. The GPRF read is rs1_val; the write is
+            // routed to the accumulator file below (writes_accum).
+            result = rs1_val;
+            break;
+
+        case InstructionType::MOV_A2G:
+            // gpr[rd] <- acc[rs1&0xF]. accum_val already holds the source
+            // accumulator; the result is written to the GPRF below (has_rd).
+            result = accum_val;
             break;
 
         case InstructionType::TLOOKUP: {
@@ -233,8 +253,13 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
 
         evt.results[lane] = result;
 
-        // Write result to register file
-        if (d.has_rd && d.rd != 0 && d.type != InstructionType::ECALL &&
+        // Route the write. Accumulator-destined ops (VDOT8, MOV_G2A) write the
+        // accumulator file; everything else writes the GPRF under the existing
+        // has_rd guard. The two are mutually exclusive by construction
+        // (writes_accum ops set has_rd=false).
+        if (d.writes_accum) {
+            accum_file_.write(warp_id, lane, d.accum_index, result);
+        } else if (d.has_rd && d.rd != 0 && d.type != InstructionType::ECALL &&
             d.type != InstructionType::EBREAK && d.type != InstructionType::BRANCH &&
             d.type != InstructionType::STORE && d.type != InstructionType::FENCE &&
             d.type != InstructionType::INVALID) {

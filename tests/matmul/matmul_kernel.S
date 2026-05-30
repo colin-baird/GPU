@@ -14,8 +14,26 @@
     .equ B_CHUNK_BYTES, (MATMUL_TILE_COLS * 4)         # 128 bytes per K-chunk per tile
     .equ B_INNER_STRIDE, (B_CHUNK_BYTES * 4)           # 512 bytes per k_loop iter (4 chunks)
 
-    .macro VDOT8 rd, rs1, rs2
-        .insn r 0x0b, 0x0, 0x00, \rd, \rs1, \rs2
+    # custom-0 (opcode 0x0b, funct3 0x0). VDOT8 accumulates a packed INT8
+    # dot-product into a dedicated 16-entry per-lane ACCUMULATOR file, NOT a
+    # GPR. For VDOT8/MOV_G2A the rd-position register token is an ACCUMULATOR
+    # INDEX (only its low 4 bits select acc[0..15]); for MOV_A2G the
+    # rs1-position token is the accumulator index. `.insn r` only accepts
+    # register tokens, so accumulator index N is written as the token `xN`
+    # (e.g. x0 -> acc[0], x3 -> acc[3]). Reading `VDOT8 x0, ...` does NOT
+    # clobber GPR x0 — x0 here names accumulator 0.
+    #
+    # Accumulator-index map for this kernel (one per M-tile row):
+    #   acc[0] = row 0   acc[1] = row 1   acc[2] = row 2   acc[3] = row 3
+    # readout GPRs (via MOV_A2G) are x12, x29, x30, x31 respectively.
+    .macro VDOT8 acc, rs1, rs2       # acc[acc&0xF] += dot8(gpr[rs1], gpr[rs2])
+        .insn r 0x0b, 0x0, 0x00, \acc, \rs1, \rs2
+    .endm
+    .macro MOV_G2A acc, rs1          # acc[acc&0xF] <- gpr[rs1]  (rs1=x0 zeros it)
+        .insn r 0x0b, 0x0, 0x01, \acc, \rs1, x0
+    .endm
+    .macro MOV_A2G rd, acc           # gpr[rd] <- acc[acc&0xF]
+        .insn r 0x0b, 0x0, 0x02, \rd, \acc, x0
     .endm
 
     .section .text
@@ -74,11 +92,12 @@ tile_n_loop:
     add  x9,  x8,  x14
     add  x1,  x15, x27        # x1 = per-lane B chunk pointer (lane*4 inside tile)
 
-    # Zero the four output accumulators.
-    addi x12, x0, 0
-    addi x29, x0, 0
-    addi x30, x0, 0
-    addi x31, x0, 0
+    # Zero the four output accumulators (acc[0..3]). The token after MOV_G2A
+    # is an ACCUMULATOR INDEX, not a GPR; rs1=x0 sources GPR x0 to zero it.
+    MOV_G2A x0, x0            # acc[0] = 0  (row 0)
+    MOV_G2A x1, x0            # acc[1] = 0  (row 1)
+    MOV_G2A x2, x0            # acc[2] = 0  (row 2)
+    MOV_G2A x3, x0            # acc[3] = 0  (row 3)
 
     mv   x16, x2              # K-chunk countdown
 
@@ -86,46 +105,46 @@ k_loop:
     # ---- Chunk 0: B-load once, fold across 4 A-rows ----
     lw   x17, 0(x1)
     lw   x5,  0(x13)
-    VDOT8 x12, x5, x17
+    VDOT8 x0, x5, x17        # acc[0] (row 0) += dot8
     lw   x5,  0(x7)
-    VDOT8 x29, x5, x17
+    VDOT8 x1, x5, x17        # acc[1] (row 1) += dot8
     lw   x5,  0(x8)
-    VDOT8 x30, x5, x17
+    VDOT8 x2, x5, x17        # acc[2] (row 2) += dot8
     lw   x5,  0(x9)
-    VDOT8 x31, x5, x17
+    VDOT8 x3, x5, x17        # acc[3] (row 3) += dot8
 
     # ---- Chunk 1 ----
     lw   x17, 128(x1)
     lw   x5,  4(x13)
-    VDOT8 x12, x5, x17
+    VDOT8 x0, x5, x17        # acc[0] (row 0) += dot8
     lw   x5,  4(x7)
-    VDOT8 x29, x5, x17
+    VDOT8 x1, x5, x17        # acc[1] (row 1) += dot8
     lw   x5,  4(x8)
-    VDOT8 x30, x5, x17
+    VDOT8 x2, x5, x17        # acc[2] (row 2) += dot8
     lw   x5,  4(x9)
-    VDOT8 x31, x5, x17
+    VDOT8 x3, x5, x17        # acc[3] (row 3) += dot8
 
     # ---- Chunk 2 ----
     lw   x17, 256(x1)
     lw   x5,  8(x13)
-    VDOT8 x12, x5, x17
+    VDOT8 x0, x5, x17        # acc[0] (row 0) += dot8
     lw   x5,  8(x7)
-    VDOT8 x29, x5, x17
+    VDOT8 x1, x5, x17        # acc[1] (row 1) += dot8
     lw   x5,  8(x8)
-    VDOT8 x30, x5, x17
+    VDOT8 x2, x5, x17        # acc[2] (row 2) += dot8
     lw   x5,  8(x9)
-    VDOT8 x31, x5, x17
+    VDOT8 x3, x5, x17        # acc[3] (row 3) += dot8
 
     # ---- Chunk 3 ----
     lw   x17, 384(x1)
     lw   x5,  12(x13)
-    VDOT8 x12, x5, x17
+    VDOT8 x0, x5, x17        # acc[0] (row 0) += dot8
     lw   x5,  12(x7)
-    VDOT8 x29, x5, x17
+    VDOT8 x1, x5, x17        # acc[1] (row 1) += dot8
     lw   x5,  12(x8)
-    VDOT8 x30, x5, x17
+    VDOT8 x2, x5, x17        # acc[2] (row 2) += dot8
     lw   x5,  12(x9)
-    VDOT8 x31, x5, x17
+    VDOT8 x3, x5, x17        # acc[3] (row 3) += dot8
 
     # Advance pointers by 16 K-elements (4 chunks).
     addi x13, x13, 16
@@ -136,13 +155,20 @@ k_loop:
     addi x16, x16, -1
     bnez x16, k_loop
 
+    # Read each accumulator out to a GPR (the rs1-position token is the
+    # accumulator INDEX), then store as before:
+    #   acc[0]->x12  acc[1]->x29  acc[2]->x30  acc[3]->x31
     # Store the four accumulators back to C[(m_block + i), (tile_n*32 + lane)].
+    MOV_A2G x12, x0           # x12 <- acc[0]
     sw   x12, 0(x10)
     add  x16, x10, x28
+    MOV_A2G x29, x1           # x29 <- acc[1]
     sw   x29, 0(x16)
     add  x16, x16, x28
+    MOV_A2G x30, x2           # x30 <- acc[2]
     sw   x30, 0(x16)
     add  x16, x16, x28
+    MOV_A2G x31, x3           # x31 <- acc[3]
     sw   x31, 0(x16)
 
     # Advance to next N-tile: B tile base by stride, C output by 32 INT32s.

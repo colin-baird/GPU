@@ -36,8 +36,12 @@ bool is_divide(const ExecutionUnit* src) {
 uint32_t WritebackArbiter::count_fixed_with_result() const {
     uint32_t count = 0;
     for (const auto* source : sources_) {
+        // Accum-destined results retire on the separate accumulator port
+        // (drained below), so they are excluded from the GPRF fixed scan and
+        // the at-most-one-GPRF-fixed invariant.
         if (!is_ldst(source) && !is_divide(source) &&
-            source->current_has_result()) {
+            source->current_has_result() &&
+            !source->current_result_writes_accum()) {
             count++;
         }
     }
@@ -47,7 +51,8 @@ uint32_t WritebackArbiter::count_fixed_with_result() const {
 ExecutionUnit* WritebackArbiter::first_fixed_with_result() const {
     for (auto* source : sources_) {
         if (!is_ldst(source) && !is_divide(source) &&
-            source->current_has_result()) {
+            source->current_has_result() &&
+            !source->current_result_writes_accum()) {
             return source;
         }
     }
@@ -140,6 +145,33 @@ void WritebackArbiter::evaluate() {
             stats_.divide_reserved_drain_count++;
         } else if (opportunistic_divide_drain) {
             stats_.divide_opportunistic_drain_count++;
+        }
+    }
+
+    // ---- Accumulator writeback port (the bypass) -----------------------------
+    // A second, physically independent writeback port that retires accum-
+    // destined results (VDOT8 from MULTIPLY, MOV_G2A from ALU) concurrently
+    // with the GPRF arbitration above. The scheduler's separate accum bitmap
+    // guarantees at most one accum-destined result presents per cycle, so this
+    // port never needs single-winner arbitration. It clears the accumulator
+    // pending bit at accum_index instead of the GPRF pending bit.
+    //
+    // Gated by the writeback stall: when a load preempts a due GPRF writeback,
+    // the entire issue/execute path freezes in lockstep (units skip their
+    // commit flip, holding their result buffers), so the accum port must also
+    // hold this cycle and drain the now-held accum result on the next,
+    // non-stalled cycle — otherwise the frozen-but-still-valid accum result
+    // would be drained twice. consume_result() is a pure read for the fixed
+    // units, so the held result is naturally re-presented next cycle.
+    if (!writeback_stall_.value()) {
+        for (auto* source : sources_) {
+            if (source->current_has_result() &&
+                source->current_result_writes_accum()) {
+                WritebackEntry accum_entry = source->consume_result();
+                scoreboard_.clear_accum_pending(accum_entry.warp_id,
+                                                accum_entry.accum_index);
+                busy_.drive(true);
+            }
         }
     }
 

@@ -124,6 +124,9 @@ public:
     void test_reserve_writeback_slot(ExecUnit unit, uint32_t offset) {
         writeback_bitmap_.next_mut()[bitmap_slot(offset)] = unit;
     }
+    void test_reserve_accum_writeback_slot(ExecUnit unit, uint32_t offset) {
+        accum_writeback_bitmap_.next_mut()[bitmap_slot(offset)] = unit;
+    }
 
     // REGISTERED scheduler->opcoll output. current_output() returns the
     // committed slot; the OperandCollector pulls it at the top of its
@@ -161,7 +164,7 @@ public:
 private:
     bool is_scoreboard_clear(WarpId warp, const DecodedInstruction& d) const;
     static SchedulerIssueOutcome unit_busy_outcome(ExecUnit unit);
-    uint32_t issue_to_writeback_offset(ExecUnit unit, bool is_vdot8) const;
+    uint32_t issue_to_writeback_offset(ExecUnit unit) const;
     size_t bitmap_slot(uint32_t offset) const;
 
     uint32_t num_warps_;                 // config
@@ -240,6 +243,17 @@ private:
     Reg<std::vector<std::optional<ExecUnit>>> writeback_bitmap_;
     Reg<uint32_t> bitmap_head_;
 
+    // Parallel writeback bitmap for the accumulator file's separate writeback
+    // port (the writeback-arbiter bypass). Accumulator-writing ops (VDOT8 from
+    // MULTIPLY, MOV_G2A from ALU) reserve a slot here instead of the GPRF
+    // writeback_bitmap_ above; the gate refuses a second accum-writer whose
+    // accumulator-writeback cycle is already claimed. Because the two ports are
+    // physically distinct, the GPRF and accumulator bitmaps are independent —
+    // a VDOT8 and a GPRF writeback can retire in the same cycle. Shares
+    // bitmap_head_ (the same per-cycle circular advance) and is sized
+    // identically to writeback_bitmap_.
+    Reg<std::vector<std::optional<ExecUnit>>> accum_writeback_bitmap_;
+
     // LDST FIFO-occupancy accounting: a scheduler-side monotonic count of ops
     // ever issued to LDST. The in-transit population is the difference
     // (ldst_issued_total_ - ldst_->current_fifo_total_pushes()).
@@ -256,13 +270,6 @@ private:
     // clears both halves at panic-flush, lockstep with LdStUnit::reset()'s
     // fifo_total_pushes_ clear, so (issued - pushed) restarts at zero.
     Reg<uint32_t> ldst_issued_total_;
-
-    // Interim operand-collector cooldown. The opcoll takes 2 cycles for VDOT8
-    // and 1 cycle for everything else; set on issue and decremented at the top
-    // of evaluate(). A cooldown of 1 (every non-VDOT8 op) clears by the next
-    // cycle and permits a fresh issue every cycle; a cooldown of 2 (VDOT8)
-    // blocks exactly one cycle. Drops out when opcoll becomes always-1-cycle.
-    Reg<uint32_t> opcoll_cooldown_cycles_;
 
     Reg<std::optional<IssueOutput>> output_;
     Reg<std::array<SchedulerIssueOutcome, MAX_WARPS>> diagnostics_;

@@ -366,10 +366,17 @@ TEST_CASE("BranchPredictor: backward branches taken, forward branches not taken"
     REQUIRE_FALSE(jalr_prediction.predicted_taken);
 }
 
-TEST_CASE("OperandCollector: standard ops take one cycle and VDOT8 takes two", "[timing]") {
+TEST_CASE("OperandCollector: VDOT8 gathers in one cycle like a standard op",
+          "[timing][operand_collector]") {
+    // Timing claim T1 (spec §2.2/§4.4): VDOT8's accumulator comes from the
+    // separate accumulator file, so it reads only rs1/rs2 from the GPRF and
+    // completes operand collection in 1 cycle — NOT the old 2-cycle 3-operand
+    // gather. This test fails if the operand collector still serialized VDOT8
+    // into two cycles (output absent after the first evaluate()).
     Stats stats;
     OperandCollector opcoll(stats);
 
+    // Baseline: an ADDI completes its gather in one evaluate().
     auto addi_issue = make_issue_output(i_type(1, 0, isa::FUNCT3_ADD_SUB, 5, isa::OP_ALU_I));
     opcoll.accept(addi_issue);
     // current_busy() reads committed state. Latch via commit() before observing
@@ -385,16 +392,20 @@ TEST_CASE("OperandCollector: standard ops take one cycle and VDOT8 takes two", "
 
     opcoll.reset();
 
-    auto vdot_issue = make_issue_output(r_type(0x00, 2, 1, 0x0, 5, isa::OP_VDOT8));
+    // VDOT8 must behave identically: output present and slot free after the
+    // SINGLE first evaluate()/commit(). If the gather were still 2 cycles, the
+    // output would be absent and current_busy() still asserted here.
+    auto vdot_issue = make_issue_output(r_type(isa::FUNCT7_VDOT8, 2, 1, 0x0, 5, isa::OP_VDOT8));
     opcoll.accept(vdot_issue);
-    opcoll.evaluate();
     opcoll.commit();
-    REQUIRE_FALSE(opcoll.current_output().has_value());
     REQUIRE(opcoll.current_busy());
     opcoll.evaluate();
     opcoll.commit();
-    REQUIRE(opcoll.current_output().has_value());
-    REQUIRE_FALSE(opcoll.current_busy());
+    REQUIRE(opcoll.current_output().has_value());   // produced after ONE cycle
+    REQUIRE_FALSE(opcoll.current_busy());            // slot free after ONE cycle
+    // The handed-off op is still a VDOT8 (accum-destined, target MULTIPLY).
+    REQUIRE(opcoll.current_output()->decoded.type == InstructionType::VDOT8);
+    REQUIRE(opcoll.current_output()->decoded.target_unit == ExecUnit::MULTIPLY);
 }
 
 TEST_CASE("ALUUnit: accepted work produces one-cycle writeback", "[timing]") {

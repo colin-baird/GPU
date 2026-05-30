@@ -89,7 +89,16 @@ static uint32_t EBREAK() {
     return i_type(1, 0, 0, 0, isa::OP_SYSTEM);
 }
 static uint32_t VDOT8(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(0x00, rs2, rs1, 0x0, rd, isa::OP_VDOT8);
+    // rd is the accumulator index (rd[3:0]); acc[rd] += dot8(rs1, rs2).
+    return r_type(isa::FUNCT7_VDOT8, rs2, rs1, 0x0, rd, isa::OP_VDOT8);
+}
+static uint32_t MOV_G2A(uint32_t rd, uint32_t rs1) {
+    // acc[rd[3:0]] <- gpr[rs1]. MOV_G2A acc, x0 is the canonical zero-init.
+    return r_type(isa::FUNCT7_MOV_G2A, 0, rs1, 0x0, rd, isa::OP_VDOT8);
+}
+static uint32_t MOV_A2G(uint32_t rd, uint32_t rs1) {
+    // gpr[rd] <- acc[rs1[3:0]].
+    return r_type(isa::FUNCT7_MOV_A2G, 0, rs1, 0x0, rd, isa::OP_VDOT8);
 }
 static uint32_t TLOOKUP(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, 0, rd, isa::OP_TLOOKUP);
@@ -127,6 +136,10 @@ struct IntegrationFixture {
 
     uint32_t reg(uint32_t warp, uint32_t lane, uint32_t r) const {
         return model.register_file().read(warp, lane, r);
+    }
+
+    uint32_t accum(uint32_t warp, uint32_t lane, uint32_t index) const {
+        return model.accumulator_file().read(warp, lane, index);
     }
 };
 
@@ -654,28 +667,32 @@ TEST_CASE("Integration: multiply pipeline latency > ALU", "[integration]") {
     REQUIRE(timing_mul.cycle_count() > timing_add.cycle_count());
 }
 
-TEST_CASE("Integration: VDOT8 accumulate", "[integration]") {
+TEST_CASE("Integration: VDOT8 accumulate via MOV_G2A/MOV_A2G", "[integration]") {
     IntegrationFixture f;
 
     // Set up: x5 = packed INT8 values [1, 2, 3, 4]
     //         x6 = packed INT8 values [1, 1, 1, 1]
-    //         x7 = 0 (accumulator)
-    // VDOT8 x7, x5, x6 → x7 += 1*1 + 2*1 + 3*1 + 4*1 = 10
-    // Packed bytes: [1,2,3,4] = 0x04030201 (little-endian)
-    // Packed bytes: [1,1,1,1] = 0x01010101
+    // acc[3] is zero-inited via MOV_G2A acc[3] <- x0, accumulated with two
+    // VDOT8s, then read back into x7 with MOV_A2G.
+    //   one VDOT8 = 1*1 + 2*1 + 3*1 + 4*1 = 10; two => 20.
     f.load_program({
         LUI(5, 0x04030000),
         ADDI(5, 5, 0x201),      // x5 = 0x04030201
         LUI(6, 0x01010000),
         ADDI(6, 6, 0x101),      // x6 = 0x01010101
-        ADDI(7, 0, 0),          // x7 = 0 (accumulator)
-        VDOT8(7, 5, 6),         // x7 += dot(x5_bytes, x6_bytes) = 10
+        MOV_G2A(3, 0),          // acc[3] = gpr[x0] = 0  (zero-init)
+        VDOT8(3, 5, 6),         // acc[3] += 10
+        VDOT8(3, 5, 6),         // acc[3] += 10  (same-index RAW chain)
+        MOV_A2G(7, 3),          // x7 = acc[3]
         ECALL()
     });
 
     f.run();
 
-    REQUIRE(f.reg(0, 0, 7) == 10);
+    // The accumulation landed in acc[3], read out into x7. GPR x3 is untouched.
+    REQUIRE(f.accum(0, 0, 3) == 20);
+    REQUIRE(f.reg(0, 0, 7) == 20);
+    REQUIRE(f.reg(0, 0, 3) == 0);
 }
 
 TEST_CASE("Integration: TLOOKUP instruction", "[integration]") {
@@ -788,7 +805,9 @@ TEST_CASE("Integration: interleaved fixed-latency ops never alias a writeback cy
         prog.push_back(DIV(8, 6, 5));           // DIVIDE (iterative, 32)
         prog.push_back(ADDI(9, 8, 1));          // ALU consuming the DIV result
         prog.push_back(MUL(10, 9, 9));          // MULTIPLY
-        prog.push_back(VDOT8(11, 5, 6));        // VDOT8 -> MULTIPLY, 2-cyc opcoll
+        // VDOT8 -> MULTIPLY, now a 1-cycle opcoll gather; writes acc[11] (not
+        // GPR x11) on the SEPARATE accumulator writeback port (the bypass).
+        prog.push_back(VDOT8(11, 5, 6));
     }
     prog.push_back(ECALL());
     f.load_program(prog);

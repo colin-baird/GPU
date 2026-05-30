@@ -9,12 +9,16 @@ void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
     PipelineEntry entry;
     entry.wb.valid = true;
     entry.wb.warp_id = input.warp_id;
-    entry.wb.dest_reg = input.decoded.rd;
     entry.wb.values = input.trace.results;
     entry.wb.source_unit = ExecUnit::MULTIPLY;
     entry.wb.pc = input.pc;
     entry.wb.raw_instruction = input.decoded.raw;
     entry.wb.issue_cycle = cycle;
+    // VDOT8 writes the accumulator file via the arbiter's separate accum port,
+    // not the GPRF. route_dest() forces dest_reg=0 so the GPRF clear path never
+    // fires for it; the arbiter clears the accum pending bit at accum_index.
+    entry.wb.route_dest(input.decoded.writes_accum, input.decoded.rd,
+                        input.decoded.accum_index);
     entry.cycles_remaining = pipeline_stages_;
     pipeline_.next_mut().push_back(entry);
     // mul_stats.instructions is incremented in commit() (gated on

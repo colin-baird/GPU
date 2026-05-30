@@ -181,21 +181,104 @@ TEST_CASE("Functional: CSR reads", "[functional]") {
     REQUIRE(evt3.results[0] == 4);   // num_warps = 4
 }
 
-TEST_CASE("Functional: VDOT8 execution", "[functional]") {
+TEST_CASE("Functional: VDOT8 accumulates into the accumulator file, not the GPRF",
+          "[functional]") {
     auto config = make_config();
     config.kernel_args[0] = 0x04030201;  // r1 = packed [1, 2, 3, 4]
     config.kernel_args[1] = 0x08070605;  // r2 = packed [5, 6, 7, 8]
     FunctionalModel model(config);
 
-    // VDOT8 x5, x1, x2 (x5 starts at 0)
-    model.instruction_memory().write(0, r_type(0x00, 2, 1, 0, 5, isa::OP_VDOT8));
+    // VDOT8 rd=5, x1, x2: spec §2.2 reinterprets rd as accumulator index 5.
+    // The accumulator file is zeroed at construction, so acc[5] starts at 0.
+    model.instruction_memory().write(0, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 5, isa::OP_VDOT8));
     auto evt = model.execute(0, 0);
     REQUIRE(evt.results[0] == 70);  // 1*5 + 2*6 + 3*7 + 4*8 = 70
-    REQUIRE(model.register_file().read(0, 0, 5) == 70);
+    // The result lands in acc[5], NOT GPR x5.
+    REQUIRE(model.accumulator_file().read(0, 0, 5) == 70);
+    // GPR x5 is untouched (accum/GPRF isolation).
+    REQUIRE(model.register_file().read(0, 0, 5) == 0);
 
-    // Execute again: accumulates
+    // Execute again: accumulates in acc[5].
     auto evt2 = model.execute(0, 0);
     REQUIRE(evt2.results[0] == 140);
+    REQUIRE(model.accumulator_file().read(0, 0, 5) == 140);
+    REQUIRE(model.register_file().read(0, 0, 5) == 0);
+}
+
+TEST_CASE("Functional: VDOT8/MOV_G2A/MOV_A2G round trip", "[functional]") {
+    // Spec §2.2/§2.2.1: zero-init the accumulator with MOV_G2A acc, x0, run N
+    // VDOT8s, then read the result back into the GPRF with MOV_A2G. Compare
+    // against an independent reference dot product computed here.
+    auto config = make_config();
+    config.kernel_args[0] = 0x0403FEFF;  // r1 = [-1, -2, 3, 4]
+    config.kernel_args[1] = 0x08070605;  // r2 = [5, 6, 7, 8]
+    FunctionalModel model(config);
+
+    // Pre-load acc[3] with garbage so the zero-init is actually load-bearing.
+    model.accumulator_file().write(0, 0, 3, 0xDEADBEEF);
+
+    // word0: MOV_G2A acc[3] <- x0   (funct7=0x01, rd=3, rs1=0)
+    // word1: VDOT8   acc[3] += dot8(x1, x2)
+    // word2: VDOT8   acc[3] += dot8(x1, x2)
+    // word3: VDOT8   acc[3] += dot8(x1, x2)
+    // word4: MOV_A2G x7 <- acc[3]   (funct7=0x02, rd=7, rs1=3)
+    model.instruction_memory().write(0, r_type(isa::FUNCT7_MOV_G2A, 0, 0, 0, 3, isa::OP_VDOT8));
+    model.instruction_memory().write(1, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 3, isa::OP_VDOT8));
+    model.instruction_memory().write(2, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 3, isa::OP_VDOT8));
+    model.instruction_memory().write(3, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 3, isa::OP_VDOT8));
+    model.instruction_memory().write(4, r_type(isa::FUNCT7_MOV_A2G, 0, 3, 0, 7, isa::OP_VDOT8));
+
+    model.execute(0, 0);   // MOV_G2A: acc[3] = x0 = 0
+    REQUIRE(model.accumulator_file().read(0, 0, 3) == 0);
+
+    model.execute(0, 4);   // VDOT8
+    model.execute(0, 8);   // VDOT8
+    model.execute(0, 12);  // VDOT8
+    auto readout = model.execute(0, 16);  // MOV_A2G x7 <- acc[3]
+
+    // Independent reference: one VDOT8 = (-1*5) + (-2*6) + (3*7) + (4*8) = 36.
+    const int32_t one_dot = (-1 * 5) + (-2 * 6) + (3 * 7) + (4 * 8);
+    REQUIRE(one_dot == 36);
+    const uint32_t expected = static_cast<uint32_t>(3 * one_dot);  // 108
+    REQUIRE(model.accumulator_file().read(0, 0, 3) == expected);
+    REQUIRE(readout.results[0] == expected);
+    REQUIRE(model.register_file().read(0, 0, 7) == expected);
+}
+
+TEST_CASE("Functional: VDOT8 accumulator index masks to low 4 bits", "[functional]") {
+    // Spec §7.1: rd=17 aliases acc[1] (rd[3:0]). The MOV_A2G readout uses the
+    // masked index too, so reading acc[1] must observe the accumulation.
+    auto config = make_config();
+    config.kernel_args[0] = 0x01010101;  // r1 = [1,1,1,1]
+    config.kernel_args[1] = 0x01010101;  // r2 = [1,1,1,1]; dot = 4
+    FunctionalModel model(config);
+
+    // VDOT8 rd=17 -> acc[1] (17 & 0xF == 1).
+    model.instruction_memory().write(0, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 17, isa::OP_VDOT8));
+    model.execute(0, 0);
+    // The accumulation lands in the masked index 1.
+    REQUIRE(model.accumulator_file().read(0, 0, 1) == 4);
+    // The UN-masked index 17 is out of range and never written; index 0 (a
+    // neighbor) stays zero — only acc[1] was touched.
+    REQUIRE(model.accumulator_file().read(0, 0, 0) == 0);
+    REQUIRE(model.accumulator_file().read(0, 0, 2) == 0);
+    // No GPRF write occurs at all (has_rd==false). GPR x17 is untouched.
+    REQUIRE(model.register_file().read(0, 0, 17) == 0);
+}
+
+TEST_CASE("Functional: MOV_G2A leaves the source GPRF register and acc isolation",
+          "[functional]") {
+    // MOV_G2A acc[5] <- x1 copies a GPRF value into the accumulator file; GPR
+    // x5 (which shares the index but a different file) must be untouched.
+    auto config = make_config();
+    config.kernel_args[0] = 0x000000AB;  // x1 = 0xAB
+    FunctionalModel model(config);
+
+    model.instruction_memory().write(0, r_type(isa::FUNCT7_MOV_G2A, 0, 1, 0, 5, isa::OP_VDOT8));
+    model.execute(0, 0);
+    REQUIRE(model.accumulator_file().read(0, 0, 5) == 0xAB);
+    REQUIRE(model.register_file().read(0, 0, 5) == 0);  // GPR x5 untouched
+    REQUIRE(model.register_file().read(0, 0, 1) == 0xAB);  // source preserved
 }
 
 TEST_CASE("Functional: TLOOKUP", "[functional]") {

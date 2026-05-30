@@ -26,7 +26,7 @@ A single streaming multiprocessor (SM) executing SIMT warps of 32 threads, using
 
 ### 2.2 Custom Extension: Packed INT8 Dot-Product Accumulate
 
-A single custom instruction, `VDOT8`, is added using the RISC-V `custom-0` opcode space (opcode `0001011`).
+Three custom instructions occupy the RISC-V `custom-0` opcode space (opcode `0001011`), split by `funct7` (all use `funct3 = 000`): the packed INT8 dot-product-accumulate `VDOT8`, and the two accumulator-move instructions `MOV_G2A` / `MOV_A2G` (§2.2.1). `VDOT8` accumulates into a dedicated **per-lane accumulator register file** (§7.1), *not* the GPRF — so it reads only `rs1`/`rs2` from the GPRF and never consumes a third GPRF read port.
 
 **Encoding:** R-type format — `VDOT8 rd, rs1, rs2`
 
@@ -38,20 +38,21 @@ A single custom instruction, `VDOT8`, is added using the RISC-V `custom-0` opcod
 └───────────┴────────┴────────┴───────┴────────┴──────────┘
 ```
 
-- `funct7 = 0000000`, `funct3 = 000`. All other funct7/funct3 combinations within custom-0 are reserved for future use.
+- `funct7 = 0000000`, `funct3 = 000`.
+- The `rd` field is **reinterpreted** as an accumulator-file index: only its low 4 bits select one of the 16 accumulator registers (`acc_index = rd[3:0]`); bit 4 is reserved/ignored. `rd` does **not** name a GPRF register.
 
 **Semantics:**
 ```
-rd ← rd + sign_extend(rs1[7:0]   × rs2[7:0])
-        + sign_extend(rs1[15:8]  × rs2[15:8])
-        + sign_extend(rs1[23:16] × rs2[23:16])
-        + sign_extend(rs1[31:24] × rs2[31:24])
+acc[rd[3:0]] ← acc[rd[3:0]] + sign_extend(rs1[7:0]   × rs2[7:0])
+                            + sign_extend(rs1[15:8]  × rs2[15:8])
+                            + sign_extend(rs1[23:16] × rs2[23:16])
+                            + sign_extend(rs1[31:24] × rs2[31:24])
 ```
 
-- Four **signed** INT8 × INT8 multiplies producing INT16 intermediates, summed, and accumulated into the 32-bit value in `rd`.
-- `rd` is both a source and destination (3-operand instruction): it is read for the current accumulator value and written with the updated result.
-- **Signed operands only.** Unsigned and mixed-sign variants are not included in Phase 1. Encoding space is available in funct7/funct3 for future variants if needed.
-- **Accumulate-only.** To compute a non-accumulated dot product, software zeros `rd` before issuing `VDOT8`.
+- Four **signed** INT8 × INT8 multiplies producing INT16 intermediates, summed, and accumulated into the 32-bit accumulator register `acc[rd[3:0]]`.
+- `rs1`/`rs2` are read from the GPRF; the accumulator `acc[rd[3:0]]` is both read and written in the accumulator file. `VDOT8` writes **no** GPRF register.
+- **Signed operands only.** Unsigned and mixed-sign variants are not included in Phase 1. Encoding space is available in `funct7`/`funct3` for future variants if needed.
+- **Accumulate-only.** To compute a non-accumulated dot product, software first zeros the target accumulator with `MOV_G2A acc, x0` (§2.2.1) before issuing `VDOT8`; the result is read back into the GPRF with `MOV_A2G` when the dot product completes.
 - **Overflow: wrapping.** The 32-bit accumulation wraps on overflow using standard two's complement arithmetic, consistent with RISC-V `MUL`/`ADD` behavior. No saturation or trapping. Software is responsible for managing accumulator range (e.g., periodically shifting or splitting long dot products).
 
 **Overflow headroom analysis:** Each signed INT8 × INT8 product has magnitude at most 16,384 (−128 × −128). A single VDOT8 adds at most 4 × 16,384 = 65,536 to the accumulator. INT32 can hold ±2,147,483,647, so approximately 32,768 VDOT8 instructions can execute before overflow risk — corresponding to a dot product of length 131,072. Typical inference dot products (hidden dimensions of 256–4096) are well within range.
@@ -59,11 +60,27 @@ rd ← rd + sign_extend(rs1[7:0]   × rs2[7:0])
 **Hardware mapping:**
 - `VDOT8` shares the existing **multiply pipeline** and DSP slices. No dedicated functional unit.
 - The multiply pipeline's local dispatch controller recognizes `VDOT8` (via opcode + funct7 + funct3) and routes operands to packed INT8 multiply logic within the same DSP resources.
+- The accumulator read/write uses the dedicated accumulator file's own ports (§7.1), independent of the GPRF read/write ports.
 - Pipeline latency for `VDOT8` is the same parameterizable `STAGES` depth as scalar `MUL`.
 - DSP slice packing details (how many INT8 multiplies fit per physical DSP slice) are left as an FPGA-synthesis implementation detail and vary by FPGA family.
+- **No accumulator forwarding (Phase 1).** A back-to-back `VDOT8` chain into the *same* accumulator index stalls on the accumulator scoreboard bit (§8) exactly as a dependent `MUL` chain stalls on its `rd` — the in-flight accumulator write must commit before the next read issues. Software hides this latency by interleaving **independent** accumulator indices (register tiling), which issue one per cycle. A future DSP-cascade forwarding path would collapse the same-accumulator chain to one-per-cycle; it is out of scope for Phase 1.
 
 **Operand collection impact:**
-- `VDOT8` requires 3 register reads (rs1, rs2, rd), which takes 2 cycles in the operand collection stage (see §4.4).
+- `VDOT8` reads exactly two GPRF operands (`rs1`, `rs2`); the accumulator comes from the separate accumulator file. It therefore completes operand collection in **1 cycle**, like every other 2-operand instruction (see §4.4).
+
+#### 2.2.1 Accumulator Move Instructions
+
+The accumulator file is bridged to and from the GPRF by two moves, also in `custom-0` (`funct3 = 000`), selected by `funct7`:
+
+| Instr | `funct7` | Assembly | Semantics | GPRF reads | GPRF write | Accumulator |
+|-------|----------|----------|-----------|-----------|-----------|-------------|
+| `VDOT8`   | `0000000` | `VDOT8 rd, rs1, rs2`   | `acc[rd[3:0]] += dot8(rs1, rs2)` | `rs1`, `rs2` | — | reads+writes `acc[rd[3:0]]` |
+| `MOV_G2A` | `0000001` | `MOV_G2A rd, rs1`      | `acc[rd[3:0]] ← gpr[rs1]`        | `rs1`        | — | writes `acc[rd[3:0]]` |
+| `MOV_A2G` | `0000010` | `MOV_A2G rd, rs1`      | `gpr[rd] ← acc[rs1[3:0]]`        | —            | `rd` | reads `acc[rs1[3:0]]` |
+
+- `MOV_G2A` and `MOV_A2G` execute on the **ALU** unit (a per-lane copy). `MOV_G2A` writes the accumulator file via the writeback arbiter's accumulator port (§4.7); `MOV_A2G` writes the GPRF normally.
+- `MOV_G2A acc, x0` is the canonical accumulator zero-init.
+- All other `custom-0` `funct7` values (and any `funct3 ≠ 000`) are **reserved** — earmarked for future accumulator operations such as direct accumulator↔shared-memory moves once shared memory lands. They currently decode as illegal.
 
 ### 2.3 Custom Extension: Table Lookup
 
@@ -124,6 +141,7 @@ ADD      r3, r3, r5        # r3 = interpolated result
 | Warp size              | 32 threads             | Fixed                                |
 | Resident warps per SM  | 4–8 (target)           | Parameterizable; start with 4. The recommended operating range is 4–8, but the simulator's `num_warps` validator accepts the full `[1, MAX_WARPS]` range (`MAX_WARPS = 8`), so a single-warp config is legal for testing |
 | Registers per thread   | 32 × 32-bit            | Matches RV32I register file          |
+| Accumulator regs/thread | 16 × 32-bit           | Dedicated `VDOT8` accumulator file, separate from the GPRF (§7.1)            |
 | Register file total    | 16–32 KB (logical)     | Scales with active warp count. The simulator always allocates the full `MAX_WARPS × 32 × 32 × 4 = 32 KB` flat array regardless of `num_warps`; only the active warps' banks are used |
 
 ---
@@ -195,25 +213,26 @@ Buffer:        W0←   W1←   W2←   W3←   W0←   W1←   W2←   W3←
   - **Per-unit structural-hazard countdown** (`unit_busy_[]`). When an op is issued to a unit, the scheduler arms an iteration-latency countdown for that unit; issue to that unit is blocked while the countdown is non-zero. The countdown decrements once per non-frozen cycle. The fully-pipelined `ALU` and `MULTIPLY` have iteration latency 0 and have **no input-side structural gate** — they are limited only by the writeback bitmap. `TLOOKUP` (17) carries a compile-time latency: its single busy slot a second `accept()` would clobber. `LDST` uses this countdown for the runtime addr-gen latency `ceil(WARP_SIZE / num_ldst_units)`: its address-generation stage holds exactly one op and `LdStUnit::accept()` overwrites it unconditionally, so consecutive LDST issues must be spaced. `DIVIDE` has a **data-dependent compute latency** (its radix-2 early-out resolves on the dividend's leading-zero count), so its **compute** slot is **not** gated by a compile-time 32-cycle countdown. Instead the scheduler gates DIV **compute** issue on the divide unit's backward busy signal (`DivideUnit::current_busy()`, which now reflects **compute occupancy only** — a result buffered in the completion FIFO does not make the unit busy, §4.6), arming the `unit_busy_[DIVIDE]` slot only with a small issue→accept **travel window** (the ~3 registered edges scheduler→opcoll→unit during which the unit's busy bit is not yet observable); once the window elapses the busy signal takes over. The DIVIDE **writeback** hazard is handled separately by the binding writeback bitmap below: a divide reserves its worst-case slot at `issue + 34` exactly like a fixed-latency unit, so it never collides with a fixed writeback.
   - **Binding writeback-slot bitmap** (`writeback_bitmap_`). A circular array modelling the reserved-slot writeback schedule. Each occupied entry marks a near-future cycle on which a writeback is already promised. When an op that writes back via a reserved slot is issued — a fixed-latency unit **or a divide** (which reserves its worst-case slot at `bitmap_head_ + 34`, §4.6) — the scheduler reserves the bitmap entry at `bitmap_head_ + issue_to_writeback_offset`; the issue gate refuses any such op whose predicted writeback cycle is already claimed. This is **binding** — it is enforced at issue and is the reason fixed-vs-fixed (and fixed-vs-due-divide) writeback contention cannot occur (§4.7). `bitmap_head_` advances one slot per non-frozen cycle. The bitmap holds **reserved-slot reservations** (the fixed units and divide); LDST loads retire variably via the gather buffer and reserve nothing. The writeback arbiter does not consult the bitmap directly (it observes each source's `current_has_result()` / `current_writeback_due()`). The bitmap is **frozen** on a writeback-stall cycle (see §4.7) — `bitmap_head_` does not advance. Because the divide's reservation at `34` is the largest offset, it sets the circular bitmap length (1 + 34 = 35).
   - **LDST FIFO-occupancy accounting.** The scheduler tracks a monotonic count of ops ever issued to LDST (`ldst_issued_total_`); the count in transit but not yet in the LdSt addr-gen FIFO is the difference between that and the FIFO's committed push counter. Adding the current FIFO depth gives the exact future FIFO occupancy, and the scheduler blocks an LDST issue that would overflow the FIFO. This is event-driven scheduler-side accounting — it does not poll the FIFO for a "full" signal.
-  - **Interim operand-collector cooldown** (`opcoll_cooldown_cycles_`). A global single-resource gate: set to 2 on issue of a `VDOT8` (the operand collector takes 2 cycles to gather 3 operands) and 1 for every other op; decremented each non-frozen cycle. A cooldown of 1 clears by the next cycle and permits a fresh issue every cycle. This is an interim model that drops out when the operand collector becomes uniformly 1-cycle.
+  - **Accumulator writeback-slot bitmap** (`accum_writeback_bitmap_`). A second circular array, identical in shape to `writeback_bitmap_` and sharing `bitmap_head_`, that reserves the **separate accumulator writeback port** (§4.7) instead of the GPRF port. Accumulator-writing ops — `VDOT8` (from MULTIPLY) and `MOV_G2A` (from ALU) — reserve a slot here at `bitmap_head_ + issue_to_writeback_offset(target_unit)`; the issue gate refuses a second accumulator-writer whose port cycle is already claimed. Because the GPRF and accumulator ports are physically independent, the two bitmaps are independent — a GPRF writeback and an accumulator writeback retire in the same cycle (the **writeback-arbiter bypass**). The accumulator bitmap is frozen on a writeback-stall cycle alongside the GPRF bitmap.
+  - The operand collector is now a uniform single-cycle gather for every instruction (`VDOT8` reads its accumulator from the dedicated accumulator file, not a third GPRF port), so it imposes **no** per-issue cooldown. With a single-slot operand collector and at most one issue per cycle, the slot is always free for the next issue.
 - **Branch shadow stall:** When the scheduler issues a branch, JAL, or JALR instruction, it sets a per-warp `branch_in_flight` bit (maintained as REGISTERED state in `BranchShadowTracker`, written to `next_` at issue and read from `current_` at scheduler eligibility). While set, the warp is ineligible for scheduling — this prevents shadow instructions (fetched speculatively after an unresolved branch) from being issued and executing in the functional model. The bit is cleared when the branch resolves in the ALU (§4.2 Branch handling): immediately on a correctly-predicted branch (no shadow path to flush), or deferred by one cycle on a misprediction (cleared by `FetchStage::evaluate()` when it applies the redirect-flush, so the scheduler keeps observing `branch_in_flight=true` through the cycle the redirect propagates).
-- **Scoreboard check at issue covers source operands (RAW) and the destination register (WAW).** For standard 2-operand instructions, rs1 and rs2 must not be pending. For 3-operand instructions like `VDOT8`, rs1, rs2, and rd must all not be pending. In addition, the destination register `rd` of any writing instruction must not have an in-flight write: because execution-unit latencies are asymmetric (§4.6), issuing a second writer to `rd` while the first is still outstanding could let the two writes retire out of program order. The scheduler holds the warp ineligible until the earlier write to `rd` commits and the scoreboard clears.
+- **Scoreboard check at issue covers source operands (RAW) and the destination register (WAW), for both the GPRF and the accumulator file.** For standard 2-operand instructions, rs1 and rs2 must not be pending. In addition, the destination register `rd` of any GPRF-writing instruction must not have an in-flight write: because execution-unit latencies are asymmetric (§4.6), issuing a second writer to `rd` while the first is still outstanding could let the two writes retire out of program order. The scheduler holds the warp ineligible until the earlier write commits and the scoreboard clears. The accumulator file has a **parallel** pending array (§8): any instruction that reads or writes an accumulator (`VDOT8`, `MOV_G2A`, `MOV_A2G`) is ineligible while that accumulator index is pending — one bit covers `VDOT8` RAW+WAW, `MOV_G2A` WAW, and `MOV_A2G` RAW. The two pending arrays are independent, so an accumulator dependency never stalls an unrelated GPRF reader and vice versa.
 - If no warp is eligible, no instruction issues that cycle.
 - The RR pointer always advances to `(original_position + 1) % num_warps` regardless of which warp (if any) actually issued. This ensures fairness: the scan starting point rotates uniformly. Both fetch and scheduler use the same pointer-advance rule.
-- **Writeback-stall freeze.** When the writeback arbiter asserts a writeback stall (§4.7), the scheduler's `evaluate()` early-returns: it issues nothing this cycle and advances no issue bookkeeping (the bitmap head, the unit countdowns, the cooldown, the LDST counters all hold). The already-issued instruction it holds in its output register is retained. This freezes the modelled issue stage in lockstep with the rest of the pipeline so the cycle re-evaluates identically once the stall clears.
+- **Writeback-stall freeze.** When the writeback arbiter asserts a writeback stall (§4.7), the scheduler's `evaluate()` early-returns: it issues nothing this cycle and advances no issue bookkeeping (the bitmap head, both writeback bitmaps, the unit countdowns, the LDST counters all hold). The already-issued instruction it holds in its output register is retained. This freezes the modelled issue stage in lockstep with the rest of the pipeline so the cycle re-evaluates identically once the stall clears.
 - **Implementation:** Combinational priority scan over 4–8 eligible bits with rotating base, plus the small issue-bookkeeping arrays above. Trivial at this width.
 
 ### 4.4 Operand Collection Stage
 
 A pipeline stage between issue and functional unit dispatch. It reads source operands from the register file and assembles a complete operand set before handing off to the target dispatch controller.
 
-- **Single slot:** the operand collector holds one warp's instruction at a time. While occupied, the warp scheduler cannot issue another instruction. The scheduler models opcoll availability via the `opcoll_cooldown_cycles_` countdown described in §4.3 (set on issue to 2 for `VDOT8` / 3-operand reads and 1 for everything else; decremented once per non-frozen cycle).
-- **Variable latency by operand count:**
-  - **2-operand instructions** (ALU, MUL, DIV, loads, stores, branches): reads rs1 and rs2 simultaneously using the register file's two read ports. Completes in **1 cycle**.
-  - **3-operand instructions** (currently `VDOT8`): reads rs1 and rs2 in cycle 1, reads rd (accumulator) in cycle 2. Completes in **2 cycles**. The rule is operand-count-driven: any future 3-operand instruction would also take 2 cycles.
+- **Single slot:** the operand collector holds one warp's instruction at a time. While occupied, the warp scheduler cannot issue another instruction. Because every gather now completes in a single cycle, the slot is free for the next issue every cycle and the scheduler imposes no operand-collector cooldown (§4.3).
+- **Uniform single-cycle gather.** Every instruction reads at most two GPRF operands and completes operand collection in **1 cycle**:
+  - **2-operand instructions** (ALU, MUL, DIV, loads, stores, branches): read rs1 and rs2 simultaneously using the register file's two read ports.
+  - **`VDOT8`** reads rs1 and rs2 from the GPRF in the same single cycle; its accumulator operand is read from the **separate accumulator register file** (§7.1) on that file's own read port, so it needs no third GPRF read and no second gather cycle. `VDOT8` therefore costs **1 cycle**, identical to a plain `MUL`.
+  - **0- and 1-operand instructions** (ECALL, EBREAK, CSR reads, LUI, AUIPC, `MOV_G2A`, `MOV_A2G`): complete in **1 cycle**.
 - After collection completes, the full operand set (warp tag + decoded instruction + operand values) is handed to the target functional unit's dispatch controller, and the operand collector becomes free.
 - **Stores** read rs1 (base address) and rs2 (store data) — 2 register reads, 1 cycle. The offset is an immediate from the instruction word, not a register read.
-- **0- and 1-operand instructions** (ECALL, EBREAK, CSR reads, LUI, AUIPC): complete operand collection in **1 cycle**. The 2-cycle path applies only to 3-operand instructions; all others use the 1-cycle path regardless of actual operand count.
 
 ### 4.5 Functional Unit Dispatch
 
@@ -245,6 +264,10 @@ All units use a **valid-in / valid-out interface**. Warp tag and destination reg
 
 **Parallel bank writes:** The register file has 32 independent banks (one per thread lane), each with its own write port. Since all threads in a warp map to distinct banks, an entire warp's results (32 × 32-bit values) can be written to the register file **in a single cycle** — all 32 banks are written simultaneously.
 
+**Two independent writeback ports.** The arbiter drives two physically separate writeback ports each cycle, concurrently:
+- The **GPRF port** — the single-winner priority lattice below (load > reserved fixed writeback > opportunistic divide drain). Clears the GPRF scoreboard bit on commit.
+- The **accumulator port** — the writeback-arbiter bypass. Accumulator-destined results (`VDOT8` from MULTIPLY, `MOV_G2A` from ALU) retire here instead of the GPRF port, clearing the **accumulator** scoreboard bit (§8) at the result's accumulator index. The scheduler's separate accumulator writeback bitmap (§4.3) guarantees at most one accumulator-destined result presents per cycle, so this port needs no arbitration. Because the two ports are independent, a GPRF writeback and an accumulator writeback retire in the **same** cycle — this is the bypass that keeps `VDOT8` accumulation off the contended GPRF port. The accumulator port is frozen alongside the rest of the pipeline on a writeback-stall cycle (§4.7 stall), so a stall-held accumulator result drains exactly once on the following non-stalled cycle.
+
 **Per-unit writeback buffer:** Each fixed-latency execution unit (ALU, multiply/VDOT8, TLOOKUP) has a **single-entry buffer** that holds one complete warp result (32 values + warp tag + destination register ID). The dispatch controller collects results as threads exit the execution unit; once all 32 threads have completed, the buffer is marked valid. The divide unit instead uses a small **completion FIFO** (§4.6): its compute frees early, but the result waits for a reserved writeback slot, so several early-finished results may buffer at once (depth-34 bound, §4.6). Variable-latency loads retire through a separate **per-warp gather buffer file** (§5.2.1) rather than a single-entry per-unit buffer — the MSHR fill path may have multiple outstanding loads (one per warp) assembling in parallel, so the gather buffer holds `num_warps` buffer slots.
 
 **Writeback arbiter:** the per-cycle priority lattice is:
@@ -267,7 +290,7 @@ All units use a **valid-in / valid-out interface**. Warp tag and destination reg
 | Divide     | `DIVIDE_MAX_ITERATIONS` + 2 (= 34) — the **reserved** (worst-case) slot; the actual drain may be earlier (opportunistic, §4.6/§4.7) |
 | TLOOKUP    | `TLOOKUP_LATENCY` + 2 (= 19)             |
 
-The constant `+2`/`+3` term is the sum of the three registered forward edges on the issue/execute path (operand-collector latency contributes the rest). A `VDOT8` op spends one extra cycle in the operand collector, so its effective offset is the Multiply value + 1. These offsets are correctness-critical: they are the exact values the scheduler's writeback bitmap reserves against, and the writeback arbiter asserts at runtime that at most one *due* writeback (a fixed unit or a due divide) presents per cycle. The bitmap is sized from the configured offsets — the Divide reservation at `34` is the largest, so it sets the circular bitmap length (1 + 34 = 35) — and changing `multiply_pipeline_stages` changes the Multiply reservation distance. The divide's reserved offset bounds its writeback *no later than* `issue + 34`; the actual drain is decoupled and may be earlier (§4.6). (LDST loads still retire variably through the gather buffer and reserve no bitmap slot.)
+The constant `+2`/`+3` term is the sum of the three registered forward edges on the issue/execute path (operand-collector latency contributes the rest). A `VDOT8` op now gathers in a single operand-collector cycle like every other op (its accumulator comes from the separate accumulator file), so its offset is **exactly** the Multiply value — and it reserves an accumulator-port slot, not a GPRF-port slot. These offsets are correctness-critical: they are the exact values the scheduler's writeback bitmap reserves against, and the writeback arbiter asserts at runtime that at most one *due* writeback (a fixed unit or a due divide) presents per cycle. The bitmap is sized from the configured offsets — the Divide reservation at `34` is the largest, so it sets the circular bitmap length (1 + 34 = 35) — and changing `multiply_pipeline_stages` changes the Multiply reservation distance. The divide's reserved offset bounds its writeback *no later than* `issue + 34`; the actual drain is decoupled and may be earlier (§4.6). (LDST loads still retire variably through the gather buffer and reserve no bitmap slot.)
 
 **Scoreboard interaction:** The scoreboard uses **double-buffered state**. When the writeback arbiter selects a unit, the scoreboard's pending flag for the destination register is cleared in the "next" buffer. At the end of the cycle, the next buffer is committed to the current buffer. This means scoreboard clears are visible to the scheduler at the **next cycle boundary**, not in the same cycle as the writeback. The clear is triggered by the arbiter's selection, not by the unit's buffer becoming valid.
 
@@ -696,14 +719,28 @@ A simple DMA engine transfers data from external memory into on-chip BRAMs (inst
 
 > *Simulator note.* The C++ performance simulator models the timing contract (1-cycle 2-operand read, 1-cycle whole-warp writeback, no forwarding) but does not implement the banked port structure as separate addressable banks — its register file is a flat `regs[MAX_WARPS][WARP_SIZE][NUM_REGS]` array. The banked-port description above is a hardware-realization spec consumed by §4.4 and §4.7; bank/port-pressure modeling would be added if synthesis ever exposes contention not implied by the timing contract.
 
+### 7.1 Accumulator Register File
+
+A small, per-lane **special-purpose accumulator register file**, separate from the 32-entry GPRF, holds the `VDOT8` accumulators (§2.2).
+
+- **16 registers per thread lane** (`NUM_ACCUM_REGS = 16`), indexed by the low 4 bits of the relevant 5-bit register field (`VDOT8`/`MOV_G2A` use `rd[3:0]`; `MOV_A2G` uses `rs1[3:0]`). Bit 4 of the field is reserved/ignored.
+- **Own read and write ports**, independent of the GPRF's two read ports and write port. This is what lets `VDOT8` gather `rs1`/`rs2` from the GPRF (1 cycle) while reading its accumulator from this file simultaneously — no third GPRF read port, no second operand-collection cycle (§4.4). On FPGA this is a shallow distributed-RAM register file, far cheaper than replicating a BRAM for a third GPRF read port.
+- **No hardwired-zero register.** Unlike the GPRF's `x0`, accumulator index 0 is an ordinary read/write register. The accumulator file is zeroed on `CTRL.RESET` / kernel launch; software zero-inits a specific accumulator with `MOV_G2A acc, x0` (§2.2.1).
+- **Written only by** `VDOT8` and `MOV_G2A`, via the writeback arbiter's dedicated accumulator port (§4.7). **Read by** `VDOT8` (accumulate) and `MOV_A2G` (read-out to the GPRF).
+- **Hazards** are tracked by a parallel accumulator pending array in the scoreboard (§8), independent of the GPRF pending bits. With no accumulator forwarding in Phase 1, a same-index `VDOT8` chain stalls on this bit exactly as a `MUL` chain stalls on its `rd` (§2.2).
+- The `custom-0` opcode space reserves `funct7` values beyond the three defined (§2.2.1) for future accumulator operations — e.g. direct accumulator↔shared-memory moves once shared memory lands.
+
+> *Simulator note.* Modeled as a flat `accum[MAX_WARPS][WARP_SIZE][NUM_ACCUM_REGS]` array (`FunctionalAccumulatorFile`), mirroring `FunctionalRegisterFile` but without `x0` pinning.
+
 ---
 
 ## 8. Scoreboard
 
-- Tracks in-flight writes to the register file via a **pending bit** per (warp, register) pair.
-- **Set pending:** on instruction issue, the destination register is marked pending for the issuing warp.
-- **Clear pending:** when the writeback arbiter selects a unit and the write commits to the register file (not when the unit's buffer becomes valid — only on actual commit).
-- **Issue-time check covers source operands (RAW) and the destination register (WAW):** for 2-operand instructions, rs1 and rs2 must not be pending. For 3-operand instructions (`VDOT8`), rs1, rs2, and rd must all not be pending. Additionally, an instruction's destination register `rd` must not already be pending: because execution-unit latencies are asymmetric (§4.6), two outstanding writes to the same `rd` could retire out of program order, so issue stalls until the earlier write commits. A warp is ineligible if any required source register is pending or if `rd` has an in-flight write.
+- Tracks in-flight writes to the register file via a **pending bit** per (warp, register) pair, plus a **parallel accumulator pending array** per (warp, accumulator index) for the accumulator register file (§7.1). Both arrays live in one double-buffered scoreboard state value.
+- **Set pending:** on instruction issue, the destination register is marked pending for the issuing warp. A `VDOT8` / `MOV_G2A` issue marks the destination **accumulator** index pending in the accumulator array instead of the GPRF array.
+- **Clear pending:** when the writeback arbiter selects a unit and the write commits to the register file (not when the unit's buffer becomes valid — only on actual commit). A GPRF writeback clears the GPRF bit via the GPRF port; an accumulator writeback clears the accumulator bit via the **separate accumulator port** (§4.7), in the same cycle.
+- **Issue-time check covers source operands (RAW) and the destination register (WAW), across both arrays:** for 2-operand instructions, rs1 and rs2 must not be pending. Additionally, an instruction's GPRF destination register `rd` must not already be pending: because execution-unit latencies are asymmetric (§4.6), two outstanding writes to the same `rd` could retire out of program order, so issue stalls until the earlier write commits. For accumulator instructions a single accumulator-index pending bit is checked: any op that reads or writes the accumulator (`VDOT8` reads+writes, `MOV_G2A` writes, `MOV_A2G` reads) is ineligible while that index is pending — covering `VDOT8` RAW+WAW, `MOV_G2A` WAW, and `MOV_A2G` RAW. A warp is ineligible if any required GPRF source is pending, if its GPRF `rd` has an in-flight write, or if its accumulator index is pending. The GPRF and accumulator arrays are independent — a GPRF dependency never stalls an accumulator-only op and vice versa.
+- **Accumulator index 0 is tracked** (no `x0`-style exemption); the accumulator file has no hardwired-zero register.
 - **Load destinations:** marked pending on load issue; cleared when the owning warp's load gather buffer (§5.2.1) asserts its writeback to the writeback arbiter and the 32-lane write commits to the register file. A fully-coalesced load resolves its gather buffer in a single extraction (hit) or on the single fill (miss); a multi-line load resolves it incrementally as each unique line's transaction hits and/or its MSHR fill returns, each populating the slots for the lanes grouped onto that line. In either case the scoreboard does not clear until all 32 slots are valid and the arbiter commits the packet.
 - **Minimum read-after-write latency:** 1 cycle after scoreboard clear (write commits → scoreboard clears → next scheduler cycle the warp becomes eligible → operand collect reads committed value). Warp-switching hides this gap.
 - **Panic interaction:** when a panic is triggered, the scoreboard state is abandoned (not explicitly cleared). The `CTRL.RESET` path handles full cleanup before the next kernel launch.
@@ -764,8 +801,8 @@ The following features are explicitly deferred:
 
 All architectural questions have been resolved. This appendix records the resolution of each item for traceability.
 
-- ~~Custom ISA extensions~~ → Resolved: VDOT8 signed INT8×4 dot-product accumulate using custom-0 opcode (§2.2).
-- ~~Operand read for 3-operand instructions~~ → Resolved: operand collection stage with variable latency (§4.4).
+- ~~Custom ISA extensions~~ → Resolved: VDOT8 signed INT8×4 dot-product accumulate using custom-0 opcode, accumulating into a dedicated per-lane accumulator register file (§2.2, §7.1); plus the MOV_G2A/MOV_A2G accumulator moves (§2.2.1).
+- ~~Accumulator storage for VDOT8~~ → Resolved: a dedicated 16-entry per-lane accumulator register file (§7.1) with its own ports, so VDOT8 reads only rs1/rs2 from the GPRF and the operand collector is a uniform single-cycle gather (§4.4).
 - ~~Instruction buffer depth~~ → Resolved: parameterizable, default 3 entries per warp (§4.2).
 - ~~Instruction memory architecture~~ → Resolved: preloaded BRAM, no cache (§4.1).
 - ~~External memory interface~~ → Resolved: Avalon-MM behind modular wrapper (§5.6).

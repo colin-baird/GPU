@@ -248,16 +248,47 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
         }
         break;
 
-    // ---- VDOT8 (custom-0) ----
+    // ---- custom-0 (VDOT8 / accumulator moves) ----
+    // All three variants share opcode OP_VDOT8 and funct3=0x00, split by funct7.
+    // VDOT8 accumulates into the accumulator file (indexed by rd&0xF); rs1/rs2
+    // come from the GPRF. The moves bridge the GPRF and accumulator file.
     case isa::OP_VDOT8:
-        if (f7 == 0x00 && f3 == 0x00) {
+        if (f3 != 0x00) {
+            d.type = InstructionType::INVALID;
+            break;
+        }
+        switch (f7) {
+        case isa::FUNCT7_VDOT8:
+            // acc[rd&0xF] += dot8(rs1, rs2). No GPRF write; reads+writes accum.
             d.type = InstructionType::VDOT8;
             d.target_unit = ExecUnit::MULTIPLY;
-            d.has_rd = true;
-            d.reads_rd = true;   // rd is both source and destination
-            d.num_src_regs = 3;  // rs1, rs2, rd all need scoreboard check
-        } else {
+            d.has_rd = false;            // accumulator-destined, not GPRF
+            d.num_src_regs = 2;          // rs1, rs2 from the GPRF
+            d.reads_accum = true;
+            d.writes_accum = true;
+            d.accum_index = d.rd & 0xF;
+            break;
+        case isa::FUNCT7_MOV_G2A:
+            // acc[rd&0xF] <- gpr[rs1].
+            d.type = InstructionType::MOV_G2A;
+            d.target_unit = ExecUnit::ALU;
+            d.has_rd = false;            // accumulator-destined, not GPRF
+            d.num_src_regs = 1;          // rs1 from the GPRF
+            d.writes_accum = true;
+            d.accum_index = d.rd & 0xF;
+            break;
+        case isa::FUNCT7_MOV_A2G:
+            // gpr[rd] <- acc[rs1&0xF].
+            d.type = InstructionType::MOV_A2G;
+            d.target_unit = ExecUnit::ALU;
+            d.has_rd = true;             // GPRF rd
+            d.num_src_regs = 0;          // source is the accumulator, not GPRF
+            d.reads_accum = true;
+            d.accum_index = d.rs1 & 0xF;
+            break;
+        default:
             d.type = InstructionType::INVALID;
+            break;
         }
         break;
 

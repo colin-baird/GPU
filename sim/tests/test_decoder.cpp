@@ -260,17 +260,79 @@ TEST_CASE("Decode FENCE is NOP", "[decoder]") {
 }
 
 TEST_CASE("Decode VDOT8", "[decoder]") {
-    // VDOT8 x5, x1, x2: R-type, opcode=0001011, funct7=0, funct3=0
-    uint32_t instr = r_type(0x00, 2, 1, 0, 5, isa::OP_VDOT8);
+    // VDOT8 rd, x1, x2: R-type, opcode=0001011, funct7=0x00, funct3=0.
+    // Spec §2.2: rd is REINTERPRETED as the accumulator index (rd[3:0]); VDOT8
+    // reads/writes the accumulator file and NO GPRF rd. It reads exactly two
+    // GPRF operands (rs1, rs2) so it gathers in a single operand-collect cycle.
+    uint32_t instr = r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 5, isa::OP_VDOT8);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::VDOT8);
     REQUIRE(d.target_unit == ExecUnit::MULTIPLY);
-    REQUIRE(d.has_rd == true);
-    REQUIRE(d.reads_rd == true);
-    REQUIRE(d.num_src_regs == 3);
-    REQUIRE(d.rd == 5);
+    REQUIRE(d.has_rd == false);          // accumulator-destined, not a GPRF write
+    REQUIRE(d.num_src_regs == 2);        // rs1, rs2 from the GPRF (2-port gather)
+    REQUIRE(d.reads_accum == true);      // RAW on the accumulator
+    REQUIRE(d.writes_accum == true);     // WAW on the accumulator
+    REQUIRE(d.accum_index == 5);         // rd[3:0]
     REQUIRE(d.rs1 == 1);
     REQUIRE(d.rs2 == 2);
+}
+
+TEST_CASE("Decode VDOT8 accumulator index masks to low 4 bits", "[decoder]") {
+    // Spec §2.2/§7.1: only rd[3:0] selects the accumulator; bit 4 is reserved.
+    // rd=17 (0b10001) must alias accumulator index 1.
+    uint32_t instr = r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 17, isa::OP_VDOT8);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::VDOT8);
+    REQUIRE(d.accum_index == 1);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.writes_accum == true);
+}
+
+TEST_CASE("Decode MOV_G2A", "[decoder]") {
+    // MOV_G2A rd, rs1: funct7=0x01. acc[rd[3:0]] <- gpr[rs1]. Executes on ALU;
+    // writes the accumulator (no GPRF write), reads one GPRF operand.
+    uint32_t instr = r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0, 6, isa::OP_VDOT8);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::MOV_G2A);
+    REQUIRE(d.target_unit == ExecUnit::ALU);
+    REQUIRE(d.has_rd == false);          // accumulator-destined
+    REQUIRE(d.num_src_regs == 1);        // rs1 from the GPRF
+    REQUIRE(d.reads_accum == false);
+    REQUIRE(d.writes_accum == true);
+    REQUIRE(d.accum_index == 6);         // rd[3:0]
+    REQUIRE(d.rs1 == 3);
+}
+
+TEST_CASE("Decode MOV_G2A accumulator index masks to low 4 bits", "[decoder]") {
+    // rd=20 (0b10100) -> acc index 4.
+    uint32_t instr = r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0, 20, isa::OP_VDOT8);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::MOV_G2A);
+    REQUIRE(d.accum_index == 4);
+}
+
+TEST_CASE("Decode MOV_A2G", "[decoder]") {
+    // MOV_A2G rd, rs1: funct7=0x02. gpr[rd] <- acc[rs1[3:0]]. Executes on ALU;
+    // writes the GPRF rd, reads the accumulator (sourced from rs1[3:0]), and
+    // reads NO GPRF source operand.
+    uint32_t instr = r_type(isa::FUNCT7_MOV_A2G, 0, 9, 0, 7, isa::OP_VDOT8);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::MOV_A2G);
+    REQUIRE(d.target_unit == ExecUnit::ALU);
+    REQUIRE(d.has_rd == true);           // GPRF rd
+    REQUIRE(d.rd == 7);
+    REQUIRE(d.num_src_regs == 0);        // source is the accumulator, not the GPRF
+    REQUIRE(d.reads_accum == true);
+    REQUIRE(d.writes_accum == false);
+    REQUIRE(d.accum_index == 9);         // rs1[3:0]
+}
+
+TEST_CASE("Decode MOV_A2G accumulator index masks to low 4 bits", "[decoder]") {
+    // rs1=18 (0b10010) -> acc index 2.
+    uint32_t instr = r_type(isa::FUNCT7_MOV_A2G, 0, 18, 0, 7, isa::OP_VDOT8);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::MOV_A2G);
+    REQUIRE(d.accum_index == 2);
 }
 
 TEST_CASE("Decode TLOOKUP", "[decoder]") {
@@ -280,15 +342,32 @@ TEST_CASE("Decode TLOOKUP", "[decoder]") {
     REQUIRE(d.type == InstructionType::TLOOKUP);
     REQUIRE(d.target_unit == ExecUnit::TLOOKUP);
     REQUIRE(d.has_rd == true);
-    REQUIRE(d.reads_rd == false);
     REQUIRE(d.num_src_regs == 1);
     REQUIRE(d.imm == 256);
     REQUIRE(d.rd == 5);
     REQUIRE(d.rs1 == 1);
 }
 
-TEST_CASE("Decode invalid VDOT8 (wrong funct7)", "[decoder]") {
-    uint32_t instr = r_type(0x01, 2, 1, 0, 5, isa::OP_VDOT8);
-    auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::INVALID);
+TEST_CASE("Decode custom-0 reserved funct7 is invalid", "[decoder]") {
+    // Spec §2.2.1: funct7 0x00/0x01/0x02 are VDOT8/MOV_G2A/MOV_A2G; ALL other
+    // funct7 values under opcode 0x0b are reserved and decode as illegal.
+    // funct7=0x01 is now MOV_G2A (a valid instruction), so the INVALID case
+    // must use funct7 >= 0x03.
+    REQUIRE(Decoder::decode(r_type(0x03, 2, 1, 0, 5, isa::OP_VDOT8)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(r_type(0x20, 2, 1, 0, 5, isa::OP_VDOT8)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(r_type(0x7F, 2, 1, 0, 5, isa::OP_VDOT8)).type
+            == InstructionType::INVALID);
+}
+
+TEST_CASE("Decode custom-0 nonzero funct3 is invalid", "[decoder]") {
+    // Spec §2.2.1: all three custom-0 instructions use funct3=000; any other
+    // funct3 is reserved/illegal even with a defined funct7.
+    REQUIRE(Decoder::decode(r_type(isa::FUNCT7_VDOT8, 2, 1, 0x1, 5, isa::OP_VDOT8)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0x4, 6, isa::OP_VDOT8)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(r_type(isa::FUNCT7_MOV_A2G, 0, 9, 0x7, 7, isa::OP_VDOT8)).type
+            == InstructionType::INVALID);
 }

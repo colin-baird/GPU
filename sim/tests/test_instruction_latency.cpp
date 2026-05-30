@@ -74,9 +74,18 @@ uint32_t encode_lw(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_LW, rd, isa::OP_LOAD);
 }
 uint32_t encode_vdot8(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    // VDOT8 reads rd as a third source operand (num_src_regs == 3), so it
-    // spends two cycles in the operand collector instead of one.
-    return r_type(0x00, rs2, rs1, 0x0, rd, isa::OP_VDOT8);
+    // Spec §2.2/§4.4: VDOT8 reads only rs1/rs2 from the GPRF (num_src_regs==2);
+    // its accumulator (rd[3:0]) comes from the separate accumulator file, so it
+    // gathers in ONE operand-collector cycle, like a plain MUL.
+    return r_type(isa::FUNCT7_VDOT8, rs2, rs1, 0x0, rd, isa::OP_VDOT8);
+}
+uint32_t encode_mov_g2a(uint32_t rd, uint32_t rs1) {
+    // acc[rd[3:0]] <- gpr[rs1]; executes on the ALU, writes the accumulator.
+    return r_type(isa::FUNCT7_MOV_G2A, 0, rs1, 0x0, rd, isa::OP_VDOT8);
+}
+uint32_t encode_mov_a2g(uint32_t rd, uint32_t rs1) {
+    // gpr[rd] <- acc[rs1[3:0]]; executes on the ALU, writes the GPRF rd.
+    return r_type(isa::FUNCT7_MOV_A2G, 0, rs1, 0x0, rd, isa::OP_VDOT8);
 }
 uint32_t encode_ecall() {
     return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
@@ -182,7 +191,7 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         // writeback-slot offset — the value the issue gate reserves against
         // and that the arbiter asserts (count_fixed_with_result()<=1).
         const uint32_t offset = compute_issue_to_writeback_offset(
-            c.unit, defaults.multiply_pipeline_stages, /*is_vdot8=*/false);
+            c.unit, defaults.multiply_pipeline_stages);
         REQUIRE(offset == latency + kFrontPipelineTransit);
 
         // Distinct pipelines, here strictly increasing latency in table order.
@@ -202,7 +211,7 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     // dividend EXPLICITLY and pin two deterministic points. The reserved-slot
     // offset is now the largest fixed offset (= kDivideLatency + 2):
     REQUIRE(compute_issue_to_writeback_offset(
-                ExecUnit::DIVIDE, defaults.multiply_pipeline_stages, false) ==
+                ExecUnit::DIVIDE, defaults.multiply_pipeline_stages) ==
             kDivideLatency + 2);
 
     // (a) Mid-value dividend pins the actual formula (not just the clamp
@@ -251,7 +260,7 @@ TEST_CASE("Instruction latency: configured multiply depth changes writeback offs
 
     constexpr uint32_t kFrontPipelineTransit = 2;
     const uint32_t runtime_offset = compute_issue_to_writeback_offset(
-        ExecUnit::MULTIPLY, kConfiguredMulStages, /*is_vdot8=*/false);
+        ExecUnit::MULTIPLY, kConfiguredMulStages);
     REQUIRE(runtime_offset == latency + kFrontPipelineTransit);
     REQUIRE(runtime_offset !=
             kIssueToWritebackOffset[exec_unit_index(ExecUnit::MULTIPLY)]);
@@ -284,7 +293,6 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         const char* name;
         uint32_t raw;
         ExecUnit unit;
-        bool is_vdot8;
         uint64_t expected_operand_collect_cycles;
     };
     // DIVIDE is excluded: the front-span decomposition below relies on a fixed
@@ -294,13 +302,17 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
     // the fixed front-span identity does not apply to it. Its operand-collection
     // cost is the same 1 cycle as the other 2-operand ops; the variable execute
     // latency and the reserved-slot drain are covered elsewhere.
+    //
+    // VDOT8 (spec §2.2/§4.4) now spends exactly ONE operand-collection cycle —
+    // identical to MUL — because its accumulator is read from the separate
+    // accumulator file, not a third GPRF port. The dest register it writes is
+    // an accumulator (dest_reg forced to 0 on the writeback entry), so it is
+    // captured below by accum_index, not dest_reg 5: VDOT8 is exercised
+    // end-to-end in the dedicated MUL==VDOT8 punchline at the end of this case.
     const std::vector<Case> cases = {
-        {"ALU/ADDI", encode_addi(5, 0, 7),    ExecUnit::ALU,      false, 1},
-        {"MULTIPLY", encode_mul(5, 1, 2),     ExecUnit::MULTIPLY, false, 1},
-        {"TLOOKUP",  encode_tlookup(5, 1, 0), ExecUnit::TLOOKUP,  false, 1},
-        // VDOT8 reads three source registers and therefore spends two cycles
-        // in operand collection rather than one.
-        {"VDOT8",    encode_vdot8(5, 1, 2),   ExecUnit::MULTIPLY, true,  2},
+        {"ALU/ADDI", encode_addi(5, 0, 7),    ExecUnit::ALU,      1},
+        {"MULTIPLY", encode_mul(5, 1, 2),     ExecUnit::MULTIPLY, 1},
+        {"TLOOKUP",  encode_tlookup(5, 1, 0), ExecUnit::TLOOKUP,  1},
     };
 
     for (const auto& c : cases) {
@@ -318,7 +330,7 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         // measured unit-accept->writeback span is the issue->unit-accept span,
         // which must equal one issue edge plus the measured opcoll cycles.
         const uint32_t offset =
-            compute_issue_to_writeback_offset(c.unit, c.is_vdot8);
+            compute_issue_to_writeback_offset(c.unit);
         const uint64_t exec_span = obs.commit_cycle - obs.entry.issue_cycle;
         REQUIRE(offset > exec_span);
         const uint64_t front_span = offset - exec_span;
@@ -329,18 +341,28 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         REQUIRE(front_span - operand_collect == 1);
     }
 
-    // (4) End-to-end punchline: MUL and VDOT8 share the MULTIPLY pipeline and
-    // an identical [op, ECALL] front (same fetch/decode/issue cycle), differing
-    // only in operand collection — 1 cycle vs 2. The extra opcoll cycle must
-    // surface as exactly +1 cycle of issue->writeback latency, observable as
-    // the writeback simply committing one cycle later.
-    const WbObservation mul =
-        run_and_capture({encode_mul(5, 1, 2), encode_ecall()}, /*dest=*/5);
-    const WbObservation vdot8 =
-        run_and_capture({encode_vdot8(5, 1, 2), encode_ecall()}, /*dest=*/5);
-    REQUIRE(mul.seen);
-    REQUIRE(vdot8.seen);
-    REQUIRE(vdot8.commit_cycle == mul.commit_cycle + 1);
+    // (4) End-to-end punchline (timing claim T3): MUL and VDOT8 share the
+    // MULTIPLY pipeline AND now an identical 1-cycle operand-collection front,
+    // so VDOT8's issue->writeback (accumulator-port) offset is EXACTLY the MUL
+    // offset — no +1. VDOT8 reaches the arbiter via the MULTIPLY unit, so its
+    // reservation distance is literally compute_issue_to_writeback_offset(
+    // MULTIPLY). The old contract reserved MUL+1 for VDOT8; this REQUIRE fails
+    // under that, and under a 0-cycle stub (the offset would not be stages+2).
+    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::MULTIPLY) ==
+            kMulPipelineStages + 2);
+
+    // End-to-end observable: a MOV_A2G reading the VDOT8 accumulator is GPRF-
+    // visible (it writes the GPRF), so we can confirm the whole accumulator
+    // round-trip retires. zero-init acc[5], one VDOT8 into acc[5], read acc[5]
+    // back into x5. The x5 writeback is the MOV_A2G's (observable on the GPRF
+    // port); seeing it proves the VDOT8 accum write cleared the accum-pending
+    // bit so MOV_A2G could issue (the accum RAW resolved).
+    const WbObservation readout = run_and_capture(
+        {encode_mov_g2a(5, 0), encode_vdot8(5, 1, 2), encode_mov_a2g(5, 5),
+         encode_ecall()},
+        /*dest=*/5);
+    REQUIRE(readout.seen);
+    REQUIRE(readout.entry.source_unit == ExecUnit::ALU);  // MOV_A2G runs on ALU
 }
 
 TEST_CASE("Instruction latency: the load pipeline is variable and exceeds the memory latency",

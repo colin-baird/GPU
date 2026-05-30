@@ -521,7 +521,7 @@ bool TimingModel::tick() {
     // stall relies on it to genuinely freeze a stalled stage. Units with no
     // carry-forward state (ALUUnit) have an empty body. WarpScheduler is in
     // the set — every in-place-mutated scheduler register (rr_pointer_,
-    // unit_busy_, bitmap_head_, writeback_bitmap_, opcoll_cooldown_cycles_)
+    // unit_busy_, bitmap_head_, writeback_bitmap_, accum_writeback_bitmap_)
     // is a Reg<T> whose mutation in evaluate() applies to next_. On a
     // writeback-stall cycle evaluate() early-returns and commit_all() is
     // gated, so seed_next() re-runs idempotently next tick.

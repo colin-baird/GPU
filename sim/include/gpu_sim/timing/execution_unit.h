@@ -80,8 +80,11 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
 // configuration. Every forward edge on the scheduler->opcoll->unit->arbiter
 // path is REGISTERED, contributing 3 cycles of pipeline depth across the
 // chain. The live scheduler uses compute_issue_to_writeback_offset(unit,
-// configured_mul_depth, is_vdot8); this default table is retained for tests
-// that explicitly bind the default.
+// configured_mul_depth); this default table is retained for tests that
+// explicitly bind the default. VDOT8 shares the MULTIPLY offset exactly — it
+// gathers rs1/rs2 in a single operand-collector cycle like every other
+// 2-operand op (its accumulator is read from the separate accumulator file,
+// not a third GPRF port).
 constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     std::array<uint32_t, kExecUnitCount> t{};
     t[exec_unit_index(ExecUnit::ALU)]      = 3;                      // 0 + 3 REGISTERED edges
@@ -96,7 +99,7 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
 }();
 
 inline constexpr uint32_t compute_issue_to_writeback_offset(
-    ExecUnit unit, uint32_t multiply_pipeline_stages, bool is_vdot8) {
+    ExecUnit unit, uint32_t multiply_pipeline_stages) {
     uint32_t offset = 0;
     switch (unit) {
         case ExecUnit::ALU:
@@ -122,18 +125,12 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
             offset = 0;
             break;
     }
-    if (unit == ExecUnit::MULTIPLY && is_vdot8) {
-        offset += 1;
-    }
     return offset;
 }
 
-// Per-issue issue->writeback offset for the default multiply depth. VDOT8
-// targets MULTIPLY but spends 2 cycles in the operand collector instead of 1,
-// so its writeback lands one cycle later than a plain MUL.
-inline constexpr uint32_t compute_issue_to_writeback_offset(ExecUnit unit,
-                                                            bool is_vdot8) {
-    return compute_issue_to_writeback_offset(unit, kMulPipelineStages, is_vdot8);
+// Per-issue issue->writeback offset for the default multiply depth.
+inline constexpr uint32_t compute_issue_to_writeback_offset(ExecUnit unit) {
+    return compute_issue_to_writeback_offset(unit, kMulPipelineStages);
 }
 
 inline constexpr uint32_t compute_writeback_bitmap_len(uint32_t multiply_pipeline_stages) {
@@ -142,10 +139,10 @@ inline constexpr uint32_t compute_writeback_bitmap_len(uint32_t multiply_pipelin
     // long enough to hold it (LDST loads retire variably via the gather
     // buffer and still reserve nothing).
     return 1 + std::max({
-        compute_issue_to_writeback_offset(ExecUnit::ALU, multiply_pipeline_stages, false),
-        compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, multiply_pipeline_stages, true),
-        compute_issue_to_writeback_offset(ExecUnit::DIVIDE, multiply_pipeline_stages, false),
-        compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, multiply_pipeline_stages, false),
+        compute_issue_to_writeback_offset(ExecUnit::ALU, multiply_pipeline_stages),
+        compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, multiply_pipeline_stages),
+        compute_issue_to_writeback_offset(ExecUnit::DIVIDE, multiply_pipeline_stages),
+        compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, multiply_pipeline_stages),
     });
 }
 
@@ -163,6 +160,26 @@ struct WritebackEntry {
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
     uint64_t issue_cycle = 0;  // For latency tracking
+    // Accumulator-file writeback bypass. When writes_accum is set the result is
+    // destined for the special-purpose accumulator file (VDOT8 / MOV_G2A), not
+    // the GPRF, so the arbiter drains it on the separate accumulator writeback
+    // port and clears the accumulator pending bit at accum_index. dest_reg is
+    // forced to 0 on such entries so the GPRF clear path never fires.
+    bool writes_accum = false;
+    uint8_t accum_index = 0;
+
+    // Route this entry's destination, keeping the accumulator-write invariant
+    // in one place: an accumulator-destined result (VDOT8 / MOV_G2A) sets
+    // writes_accum and forces dest_reg=0 so only the arbiter's separate accum
+    // port retires it; a GPRF result carries the architectural rd. Every
+    // accum-writing unit funnels through here so none can forget the dest_reg=0
+    // zeroing — omitting it would double-retire the entry via the GPRF clear
+    // path on top of the accum-port clear.
+    void route_dest(bool to_accum, uint8_t rd, uint8_t acc_index) {
+        writes_accum = to_accum;
+        accum_index = acc_index;
+        dest_reg = to_accum ? 0 : rd;
+    }
 };
 
 // COMBINATIONAL-backward branch-redirect signal. The producer (ALUUnit)
@@ -247,6 +264,15 @@ public:
     // cycle its single-entry buffer becomes valid (so current_has_result()
     // already means "due"), and the gather buffer is a pure variable source.
     virtual bool current_writeback_due() const { return false; }
+
+    // REGISTERED unit->arbiter edge. True when this source's committed result
+    // is destined for the accumulator file (VDOT8 / MOV_G2A) rather than the
+    // GPRF, so the arbiter drains it on the separate accumulator writeback port
+    // (clear_accum_pending) instead of the single-winner GPRF arbitration. Only
+    // the two accum-capable fixed units (MULTIPLY, ALU) override it by peeking
+    // their committed result buffer; every other source leaves the default
+    // false (a GPRF / load / divide writeback never targets the accum file).
+    virtual bool current_result_writes_accum() const { return false; }
 };
 
 // Test-only ExecutionUnit subclass: a queue of pre-built WritebackEntry values

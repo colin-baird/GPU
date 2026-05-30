@@ -22,18 +22,19 @@ struct DispatchInput {
 class OperandCollector : public PipelineStage, public RegisteredStage {
 public:
     explicit OperandCollector(Stats& stats) : stats_(stats) {
-        register_state(&busy_, &cycles_remaining_, &instr_, &output_);
+        register_state(&busy_, &instr_, &output_);
     }
 
     // Back-pressure discipline (REGISTERED + back-pressure direction):
     // current_busy() is a const accessor reading only committed
     // (busy_.current()) state.
     //
-    // The WarpScheduler does not read this for issue gating —
-    // operand-collector availability is predicted scheduler-side via the
-    // opcoll_cooldown_cycles_ countdown. current_busy() is retained for the
-    // panic-drain query (TimingModel::execution_units_drained) and post-commit
-    // observers (pipeline_drained / trace_cycle / unit tests).
+    // The WarpScheduler does not read this for issue gating — the operand
+    // collector is a uniform single-cycle gather, so an accepted op always
+    // drains the same cycle and the single slot is free for the next issue.
+    // current_busy() is retained for the panic-drain query
+    // (TimingModel::execution_units_drained) and post-commit observers
+    // (pipeline_drained / trace_cycle / unit tests).
     bool current_busy() const { return busy_.current(); }
 
     // Explicit double-buffering via seed_all(). evaluate() unconditionally
@@ -72,7 +73,10 @@ public:
     // Read by build_cycle_snapshot() / record_cycle_trace(), which run after
     // every stage's commit(). They observe committed end-of-cycle state.
     bool busy() const { return busy_.current(); }
-    uint32_t current_cycles_remaining() const { return cycles_remaining_.current(); }
+    // Retained for the trace snapshot arg. The operand collector is now a
+    // uniform single-cycle gather, so an accepted op never carries across a
+    // tick — at every committed cycle boundary zero gather cycles remain.
+    uint32_t current_cycles_remaining() const { return 0; }
     std::optional<uint32_t> resident_warp() const {
         if (!busy_.current()) return std::nullopt;
         return instr_.current().warp_id;
@@ -84,13 +88,13 @@ public:
 private:
     Stats& stats_;                       // config (back-pointer)
 
-    // Every cross-cycle field is a Reg<T>. busy_, cycles_remaining_, and
-    // instr_ are genuine multi-cycle carry-forward (a VDOT8 stays in opcoll
-    // for two cycles). output_ is the REGISTERED opcoll->unit slot:
+    // Every cross-cycle field is a Reg<T>. busy_ and instr_ latch the in-flight
+    // op for the single gather cycle. With a uniform 1-cycle gather an accepted
+    // op produces its output the same evaluate() and busy_ never carries
+    // committed-true across a tick. output_ is the REGISTERED opcoll->unit slot:
     // evaluate() unconditionally re-stages it at the top
     // (`set_next(std::nullopt)`), so seeding it is byte-identical.
     Reg<bool> busy_;
-    Reg<uint32_t> cycles_remaining_;
     Reg<IssueOutput> instr_;
     Reg<std::optional<DispatchInput>> output_;
 

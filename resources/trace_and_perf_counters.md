@@ -80,7 +80,7 @@ Field semantics:
 | `cycle=NNNNNN` | Current cycle counter (6-digit right-aligned). Monotonic from 1. |
 | `fetch=Wx` / `fetch=--` | Warp id currently holding the fetch-stage output, or `--` when fetch is idle (backpressure or all warps ineligible). |
 | `issue=Wy` / `issue=--` | Warp id whose instruction was issued by the scheduler this cycle, or `--` when no warp issued. |
-| `opcoll=free\|busy` | Operand-collector occupancy. |
+| `opcoll=free\|busy` | Operand-collector occupancy (committed slot). With the uniform single-cycle gather this reads `free` at every committed boundary — the busy state is an intra-cycle transient only. |
 | `alu`, `mul`, `div`, `tlk`, `ldst` | Per-unit readiness: `rdy` means the unit can accept a new instruction, `bsy` means it cannot. |
 | `wb=Wz:xR` / `wb=--` | If the writeback arbiter committed a result this cycle, the producing warp id and destination register. `--` otherwise. |
 
@@ -180,7 +180,7 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_FRONTEND` | Instruction buffer was empty, or the scheduler reported `BUFFER_EMPTY`. |
 | `WAIT_BRANCH_SHADOW` | Scheduler reported `BRANCH_SHADOW` (a branch/JAL/JALR is in flight). |
 | `WAIT_SCOREBOARD` | Scheduler reported `SCOREBOARD` (source register still pending writeback). |
-| `WAIT_OPCOLL` | Scheduler reported `OPCOLL_BUSY`. |
+| `WAIT_OPCOLL` | Scheduler reported `OPCOLL_BUSY`. Vestigial since the operand collector became a uniform single-cycle gather (no per-issue cooldown) — `OPCOLL_BUSY` is now only the default fallback in `unit_busy_outcome()` for `SYSTEM`/`NONE` targets, which the issue gate does not reach in practice, so this reason no longer appears in normal traces. |
 | `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_TLOOKUP` / `WAIT_UNIT_LDST` | Scheduler reported the corresponding `UNIT_BUSY_*`. |
 | `WAIT_ROUND_ROBIN` | Scheduler reported `READY_NOT_SELECTED` — warp was eligible but lost the round-robin arbitration. |
 | `WAIT_L1_MSHR` | The cache reported `CacheStallReason::MSHR_FULL` while this warp was in the coalescer. |
@@ -241,7 +241,7 @@ Perfetto counter tracks named after the keys.
 | Counter | Value | Source field |
 |---------|-------|--------------|
 | `active_warps` | count of warps with `active == true` | `CycleTraceSnapshot::active_warps` |
-| `opcoll_busy` | 1 if operand collector busy, else 0 | `opcoll_busy` |
+| `opcoll_busy` | 1 if operand collector busy, else 0. Reads the committed `busy_` slot; with the uniform single-cycle gather an accepted op drains the same cycle, so this is **0 at every committed boundary** (the busy transient is intra-cycle only). | `opcoll_busy` |
 | `alu_busy` | 1/0 | `alu_busy` |
 | `mul_occupancy` | 0..`multiply_pipeline_stages` | `mul_pipeline_occupancy` |
 | `div_busy` | 1/0 | `div_busy` |
@@ -374,7 +374,7 @@ uses the same field names; the text report groups them under labeled headings.
 | `warp_stall_scoreboard[w]` | Scheduler scans in which warp `w` was blocked by a scoreboard hazard — a source operand has an in-flight write (RAW) or the destination register `rd` has an in-flight write (WAW). |
 | `warp_stall_buffer_empty[w]` | (Reserved) warp stalled because its instruction buffer was empty. |
 | `warp_stall_branch_shadow[w]` | Scheduler scans in which warp `w` was blocked by an in-flight branch/JAL/JALR. |
-| `warp_stall_unit_busy[w]` | Scheduler scans in which warp `w` was blocked at the Phase-10B.0 issue gate — a unit-busy structural hazard, a writeback-bitmap conflict, an LDST FIFO-full condition, or the operand-collector cooldown. Kept as a per-warp **roll-up**; the finer per-reason breakdown lives in the `scheduler_*_stall_cycles` counters below. |
+| `warp_stall_unit_busy[w]` | Scheduler scans in which warp `w` was blocked at the Phase-10B.0 issue gate — a unit-busy structural hazard, a writeback-bitmap conflict (GPRF or accumulator port), or an LDST FIFO-full condition. Kept as a per-warp **roll-up**; the finer per-reason breakdown lives in the `scheduler_*_stall_cycles` counters below. (The operand-collector cooldown was removed when the operand collector became a uniform single-cycle gather, so it no longer contributes here.) |
 
 #### Pipeline
 
@@ -387,9 +387,9 @@ uses the same field names; the text report groups them under labeled headings.
 | `scheduler_frontend_stall_cycles` | Subset: at least one active warp had an empty buffer. |
 | `scheduler_stall_backend_cycles` | Subset: all active warps had buffered instructions but none could issue. |
 | `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the six `ExecUnit` values. Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`/`TLOOKUP`) or `LDST` (addr-gen slot) was still occupied. Only the `DIVIDE`, `TLOOKUP`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
-| `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a fixed-vs-fixed writeback collision. A finer breakdown of `warp_stall_unit_busy[]`. |
+| `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers **both** the GPRF port and the separate accumulator port (a `VDOT8` / `MOV_G2A` blocked by an accum-port conflict increments the slot of its target unit, MULTIPLY / ALU). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `scheduler_ldst_fifo_full_stall_cycles` | Scalar. Counts scheduler scans where an LDST issue was blocked by the event-driven LDST FIFO-occupancy gate (issuing would overflow the LdSt addr-gen FIFO). A finer breakdown of `warp_stall_unit_busy[]`. |
-| `operand_collector_busy_cycles` | Cycles during which the operand collector was occupied. |
+| `operand_collector_busy_cycles` | Cycles during which the operand collector was occupied. With the uniform single-cycle gather, every issued instruction (including `VDOT8`) occupies the collector for exactly one cycle. |
 | `branch_predictions` | Predictions scored (equal to branch/JAL/JALR completions). |
 | `branch_mispredictions` | Predictions whose direction/target disagreed with the execution result. |
 | `branch_flushes` | Fetch redirects caused by mispredictions. |

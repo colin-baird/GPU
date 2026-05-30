@@ -20,12 +20,15 @@ Each **warp** is 32 threads that execute the same instruction in lockstep. The S
 
 The ISA is vanilla **RV32IM** (integer + multiply/divide) plus:
 
-- **`VDOT8 rd, rs1, rs2`** — packed INT8 dot-product accumulate; four signed INT8×INT8 products summed into `rd`. Shares the multiply pipeline.
+- **`VDOT8 rd, rs1, rs2`** — packed INT8 dot-product accumulate; four signed INT8×INT8 products summed into the **accumulator file**. `rd[3:0]` selects one of 16 per-lane accumulator registers (a dedicated file, *not* the GPRF — §7.1 of the spec); `rs1`/`rs2` come from the GPRF. Shares the multiply pipeline, gathers operands in 1 cycle.
+- **`MOV_G2A rd, rs1`** / **`MOV_A2G rd, rs1`** — accumulator moves (custom-0 funct7 `0x01`/`0x02`). `MOV_G2A` copies `gpr[rs1] → acc[rd&0xF]` (use `MOV_G2A acc, x0` to zero-init); `MOV_A2G` copies `acc[rs1&0xF] → gpr[rd]` to read a finished accumulator back out. Both run on the ALU. Typical dot product: `MOV_G2A` init → `VDOT8` loop → `MOV_A2G` read-out; tile across independent accumulator indices to issue `VDOT8`s back-to-back.
 - **`TLOOKUP rd, rs1, imm12`** — reads a preloaded lookup table BRAM for fast nonlinear approximation (softmax, GELU, etc.). Has its own execution unit. Warp latency is 17 cycles (pipelined dual-port BRAM: 2 lanes/cycle, ceil(32/2) + 1 drain).
 
 ### Register File
 
 Each of the 32 threads in a warp has its own copy of the 32 RISC-V registers. Register `r0` is always zero. Kernel arguments arrive in `r1`–`r6` at startup.
+
+Separately, each thread has a **16-entry accumulator register file** for `VDOT8`/`MOV_G2A`/`MOV_A2G` (spec §7.1). It has its own read/write ports (so `VDOT8` needs no third GPRF read), its own scoreboard pending array, and a dedicated writeback port. There is no hardwired-zero accumulator — index 0 is a normal register.
 
 ---
 
@@ -96,13 +99,13 @@ The two models communicate through **`TraceEvent`** structs (see `include/gpu_si
 1. **FetchStage** — round-robin across warps, fills each warp's instruction buffer. Uses a static branch predictor (backward branches predicted taken, forward not taken).
 2. **DecodeStage** — decodes raw instruction words into `DecodedInstruction` structs.
 3. **WarpScheduler** — picks an eligible warp each cycle (buffer non-empty, scoreboard clear, no issue hazard). Issue-hazard checks come from the scheduler's own *issue bookkeeping* — per-unit structural-hazard countdowns, a binding writeback-slot bitmap, LDST FIFO-occupancy accounting — not from polling downstream stages. Calls `FunctionalModel::execute()` here.
-4. **OperandCollector** — models the 1–2 cycle operand read delay (2 cycles for `VDOT8` which needs 3 source registers).
-5. **Execution units** — ALU (1 cycle; also the owner of branch resolution), MultiplyUnit (pipelined, configurable depth), DivideUnit (iterative), LdStUnit (cache + MSHR), TLookupUnit. Each unit pulls its input from the operand collector's committed output and self-selects by target unit (the "pull model" — there is no separate dispatch stage).
-6. **WritebackArbiter** — fixed-priority arbitration: a variable-latency load (via its gather buffer) wins the writeback port over a fixed-latency unit; the preempted unit is frozen for the cycle by a combinational-backward writeback stall.
+4. **OperandCollector** — models a uniform **1-cycle** operand read delay for every instruction (`VDOT8` reads its accumulator from the separate accumulator file, so it needs no extra gather cycle).
+5. **Execution units** — ALU (1 cycle; also the owner of branch resolution and the `MOV_G2A`/`MOV_A2G` moves), MultiplyUnit (pipelined, configurable depth; also `VDOT8`), DivideUnit (iterative), LdStUnit (cache + MSHR), TLookupUnit. Each unit pulls its input from the operand collector's committed output and self-selects by target unit (the "pull model" — there is no separate dispatch stage).
+6. **WritebackArbiter** — two concurrent ports. The **GPRF port** is fixed-priority: a variable-latency load (via its gather buffer) wins over a fixed-latency unit; the preempted unit is frozen for the cycle by a combinational-backward writeback stall. The **accumulator port** is a separate, arbitration-free bypass that retires `VDOT8`/`MOV_G2A` accumulator writes concurrently with the GPRF port.
 
 ### Scoreboard
 
-The scoreboard (`include/gpu_sim/timing/scoreboard.h`) tracks in-flight destination registers. An instruction cannot issue if any of its source registers (or `rd` for `VDOT8`) has a pending write. The scoreboard is double-buffered: `set_pending` at issue, `clear_pending` at writeback, with `seed_next`/`commit` called once per cycle.
+The scoreboard (`include/gpu_sim/timing/scoreboard.h`) tracks in-flight destination registers via two parallel pending arrays: one for the GPRF, one for the accumulator file. An instruction cannot issue if any of its GPRF source registers (or its GPRF `rd`) has a pending write, or — for `VDOT8`/`MOV_G2A`/`MOV_A2G` — if its accumulator index is pending. The two arrays are independent. The scoreboard is double-buffered: `set_pending`/`set_accum_pending` at issue, `clear_pending`/`clear_accum_pending` at writeback, with `seed_next`/`commit` called once per cycle.
 
 ### Cross-stage signaling discipline
 
