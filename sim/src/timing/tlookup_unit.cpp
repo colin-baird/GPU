@@ -8,7 +8,11 @@ void TLookupUnit::accept(const DispatchInput& input, uint64_t cycle) {
     busy_.set_next(true);
     cycles_remaining_.set_next(TLOOKUP_LATENCY);
     WritebackEntry& pr = pending_result_.next_mut();
-    pr.valid = true;
+    // A TLOOKUP to x0 (rd==0) reserves no writeback slot at issue, so it must
+    // not present a result to the arbiter (an unscheduled writeback can collide
+    // with a genuine bitmap-scheduled one). TLOOKUP never writes the
+    // accumulator file. Mirrors the ALU/MUL x0 guard.
+    pr.valid = input.decoded.has_rd && input.decoded.rd != 0;
     pr.warp_id = input.warp_id;
     pr.dest_reg = input.decoded.rd;
     pr.values = input.trace.results;

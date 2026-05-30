@@ -81,6 +81,48 @@ TEST_CASE("LoadGatherBuffer: coalesced write fills all 32 slots in one cycle",
     REQUIRE(wb.values[31] == 73);
 }
 
+TEST_CASE("LoadGatherBuffer: a completed load to x0 is dropped without a writeback",
+          "[gather_buffer][x0]") {
+    Stats stats;
+    LoadGatherBufferFile file(NUM_WARPS, stats);
+
+    // Claim a buffer for a load whose architectural destination is x0.
+    file.claim(0, /*dest_reg=*/0, /*pc=*/0, /*issue_cycle=*/0, /*raw=*/0);
+    file.commit();
+    file.evaluate();
+    REQUIRE(file.current_busy(0));  // the load is genuinely in flight
+
+    // The load executes in full — all 32 lanes assemble exactly as for any
+    // other load (the memory access already happened to produce these values).
+    auto values = make_values(42);
+    REQUIRE(file.try_write(0, FULL_MASK, values,
+                           LoadGatherBufferFile::GatherWriteSource::FILL));
+
+    // commit() sees the buffer complete (filled_count == 32) AND dest_reg == 0,
+    // so it drops the buffer in this same commit: the slot frees, nothing is
+    // presented to the writeback arbiter, and the drop is counted. (On the
+    // pre-change code this buffer would raise current_has_result() and occupy a
+    // writeback-port cycle.)
+    file.commit();
+    REQUIRE_FALSE(file.current_has_result());  // arbiter never sees it
+    REQUIRE_FALSE(file.buffer(0).busy);        // slot freed (dropped)
+    REQUIRE(file.buffer(0).filled_count == 0);
+    REQUIRE(stats.loads_dropped_x0 == 1);
+
+    // The freed slot is immediately reclaimable by a subsequent (real) load,
+    // which still retires a writeback normally.
+    file.claim(0, /*dest_reg=*/5, 0, 0, 0);
+    file.commit();
+    file.evaluate();
+    REQUIRE(file.current_busy(0));
+    REQUIRE(file.try_write(0, FULL_MASK, make_values(7),
+                           LoadGatherBufferFile::GatherWriteSource::FILL));
+    file.commit();
+    REQUIRE(file.current_has_result());
+    REQUIRE(file.consume_result().dest_reg == 5);
+    REQUIRE(stats.loads_dropped_x0 == 1);  // unchanged by the real load
+}
+
 TEST_CASE("LoadGatherBuffer: partial write populates only selected slots",
           "[gather_buffer]") {
     Stats stats;

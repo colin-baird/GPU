@@ -7,7 +7,14 @@ void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
     // Writes only into the staged slot. The newly-pushed entry is visible
     // to this same tick's evaluate() through pipeline_.next().
     PipelineEntry entry;
-    entry.wb.valid = true;
+    // A MUL to x0 (rd==0) reserves no writeback slot at issue, so it must not
+    // present a fixed-latency result to the arbiter — an unscheduled writeback
+    // can collide with a genuine bitmap-scheduled one (the arbiter's
+    // count_fixed_with_result() <= 1 invariant). VDOT8 retires on the separate
+    // accumulator port (writes_accum) and is valid even though has_rd is false.
+    // Mirrors the ALU x0 guard in alu_unit.cpp.
+    const bool writes_back = input.decoded.has_rd && input.decoded.rd != 0;
+    entry.wb.valid = writes_back || input.decoded.writes_accum;
     entry.wb.warp_id = input.warp_id;
     entry.wb.values = input.trace.results;
     entry.wb.source_unit = ExecUnit::MULTIPLY;

@@ -81,6 +81,12 @@ struct Stats {
     uint64_t total_loads_completed = 0;
     uint64_t gather_buffer_stall_cycles = 0;
     uint64_t gather_buffer_port_conflict_cycles = 0;
+    // Completed loads whose destination register is x0. The load executed in
+    // full (claimed a gather buffer, accessed the cache/memory, and assembled
+    // all 32 lanes), but writing x0 is a nop, so the completed gather buffer is
+    // dropped without being presented to the writeback arbiter — it occupies no
+    // writeback-port cycle. Counts one per such dropped load.
+    uint64_t loads_dropped_x0 = 0;
     uint64_t mshr_merged_loads = 0;
     uint64_t mshr_merged_stores = 0;
     uint64_t line_pin_stall_cycles = 0;

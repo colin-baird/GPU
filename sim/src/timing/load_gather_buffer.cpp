@@ -169,12 +169,34 @@ void LoadGatherBufferFile::commit() {
     // about to latch into buffers_.current()). Stage it via set_next so
     // commit_all() flips it atomically with buffers_. Scanning is
     // O(num_warps), bounded.
+    //
+    // A completed load whose architectural destination is x0 writes nothing —
+    // the GPRF write is a nop (spec §8). The load still executed in full (it
+    // claimed a buffer, accessed the cache/memory, and assembled all 32 lanes),
+    // but its result must NOT be presented to the writeback arbiter: doing so
+    // would occupy the shared writeback port for a write that does nothing.
+    // So drop the completed x0 buffer right here — free the slot in the
+    // about-to-be-committed copy exactly as a release would, but WITHOUT
+    // advancing the round-robin pointer (x0 loads never compete for the port,
+    // so they must not perturb its fairness) and without raising has_result_.
+    // The drop is atomic with the completion: the buffer transitions
+    // busy -> free within this one commit, so it is never observable as a
+    // complete buffer by the arbiter or the trace path (both read committed
+    // state). LDST reserves no writeback-bitmap slot, so no scheduler-side
+    // reservation has to be reconciled.
     bool any_full = false;
-    for (const auto& buf : buffers_.next()) {
-        if (buf.busy && buf.filled_count == WARP_SIZE) {
-            any_full = true;
-            break;
+    for (auto& buf : buffers_.next_mut()) {
+        if (!(buf.busy && buf.filled_count == WARP_SIZE)) {
+            continue;
         }
+        if (buf.dest_reg == 0) {
+            buf.busy = false;
+            buf.slot_valid.fill(false);
+            buf.filled_count = 0;
+            stats_.loads_dropped_x0++;
+            continue;
+        }
+        any_full = true;
     }
     has_result_.set_next(any_full);
 

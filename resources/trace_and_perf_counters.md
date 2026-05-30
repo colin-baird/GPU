@@ -420,6 +420,7 @@ Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`,
 | `total_load_latency` / `total_loads_completed` | Used to derive average load latency (`total_load_latency / total_loads_completed`), emitted in the text report. |
 | `gather_buffer_stall_cycles` | Cycles the coalescer stalled because the target warp's gather buffer was busy. |
 | `gather_buffer_port_conflict_cycles` | Cycles a HIT lost the gather-buffer write port to a same-cycle FILL. |
+| `loads_dropped_x0` | Completed loads whose destination is `x0`. The load executed in full (claimed a gather buffer, accessed cache/memory, assembled all 32 lanes), but writing `x0` is a nop, so the completed buffer is dropped without occupying a writeback-port cycle (never presented to the writeback arbiter). One per dropped load. |
 | `mshr_merged_loads` / `mshr_merged_stores` | Secondary-MSHR allocations (same-line merges). |
 | `line_pin_stall_cycles` | Cycles a miss stalled because the target set was pinned by a different line. |
 | `secondary_drain_cycles` | Cycles spent draining dependent chains after a primary fill. |

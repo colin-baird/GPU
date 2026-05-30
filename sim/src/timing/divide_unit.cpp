@@ -66,7 +66,12 @@ void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
     // Variable latency: the radix-2 early-out resolves when all lanes finish.
     cycles_remaining_.set_next(compute_iterations(input));
     WritebackEntry& pr = pending_result_.next_mut();
-    pr.valid = true;
+    // A DIV/REM to x0 (rd==0) reserves no writeback slot at issue. Marking the
+    // result invalid here makes evaluate()'s completion path skip the
+    // completion-FIFO push, so no spurious writeback obligation reaches the
+    // arbiter (mirrors the ALU/MUL/TLOOKUP x0 guard). The divider is still
+    // occupied for its full iteration count.
+    pr.valid = input.decoded.has_rd && input.decoded.rd != 0;
     pr.warp_id = input.warp_id;
     pr.dest_reg = input.decoded.rd;
     pr.values = input.trace.results;
@@ -109,18 +114,23 @@ void DivideUnit::evaluate() {
     if (busy_.next()) {
         cycles_remaining_.next_mut()--;
         if (cycles_remaining_.next() == 0) {
-            // Compute finished: free the compute slot and stage a push of the
+            // Compute finished: free the compute slot. Stage a push of the
             // result into the completion FIFO with its reserved-slot deadline
-            // (absolute logical time). The deadline is k-independent: the
-            // result always finishes at-or-before it (see kDeadlineOffset).
-            assert(completion_fifo_.current_size() + completion_fifo_.pushes_staged()
-                       < kCompletionFifoDepth &&
-                   "divide completion FIFO overflow — bound is load-proof "
-                   "(see plan §3)");
-            CompletedDivide done;
-            done.result = pending_result_.next();
-            done.deadline = pending_deadline_.next();  // fixed at accept (k-independent)
-            completion_fifo_.stage_push(done);
+            // (absolute logical time) ONLY if it actually writes back — a
+            // DIV/REM to x0 produces no architectural write and reserved no
+            // bitmap slot, so it must not enqueue a writeback obligation. The
+            // deadline is k-independent: the result always finishes at-or-before
+            // it (see kDeadlineOffset).
+            if (pending_result_.next().valid) {
+                assert(completion_fifo_.current_size() + completion_fifo_.pushes_staged()
+                           < kCompletionFifoDepth &&
+                       "divide completion FIFO overflow — bound is load-proof "
+                       "(see plan §3)");
+                CompletedDivide done;
+                done.result = pending_result_.next();
+                done.deadline = pending_deadline_.next();  // fixed at accept (k-independent)
+                completion_fifo_.stage_push(done);
+            }
             busy_.set_next(false);
         }
     }
