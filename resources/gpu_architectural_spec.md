@@ -366,6 +366,7 @@ If software does not write `r31` before EBREAK, `PANIC_CAUSE` will contain whate
 - 8 LD/ST units (parameterizable) compute effective addresses (base + offset) for a warp's 32 threads over multiple cycles.
 - Results are written into a **decoupling FIFO** (4 entries, parameterizable). Each entry holds: 32 addresses, warp ID, destination register info, operation type (load/store).
 - The address generation side fills an entry and moves on; the cache side consumes entries asynchronously.
+- **Each lane's access must lie within a single 128-byte cache line.** The coalescer groups lanes by line tag (`address / 128`, §5.2) and the gather buffer is populated one line at a time — its write granularity is **bounded by a single cache line** (§5.2.1), so the per-lane byte offsets carried with a line request all index into the *one* line being extracted. An access that straddles two lines (any misaligned `LW`/`LH`/`SW`/`SH` whose bytes span a 128-byte boundary) has no representation in this path: there is no cross-line multiplexer feeding a single gather slot. Such accesses are **not supported** and are required by the ISA to be naturally aligned (§2.1); the intended hardware response is an alignment **fault**, but that fault path is not yet defined, so the behavior of a line-crossing access is currently **undefined**.
 
 ### 5.2 Coalescing Unit
 
