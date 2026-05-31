@@ -1121,57 +1121,74 @@ TEST_CASE("WritebackArbiter: fixed-priority load preempts a fixed-latency unit",
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
 }
 
-TEST_CASE("WritebackArbiter: queued memory sources preserve simultaneous hit and fill",
+TEST_CASE("WritebackArbiter: first-registered LDST source wins; loser holds and "
+          "retires next cycle",
           "[timing]") {
+    // New deterministic single-winner pick across LDST-typed sources (post
+    // shared-memory landing). Two LDST sources both presenting a result the
+    // SAME cycle: exactly one retires, chosen by registration order. The
+    // loser's consume_result() is NOT called — for both LDST sources
+    // consume_result() is a pure read on the next-cycle release wire, so the
+    // result remains valid and re-presents the next cycle. No double-retire;
+    // no global writeback stall (the stall is only triggered by a DUE
+    // fixed/divide writeback being preempted by an LDST, not by a second LDST
+    // contender).
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
-    QueuedWritebackSource hit_source(ExecUnit::LDST);
-    QueuedWritebackSource fill_source(ExecUnit::LDST);
-    // The arbiter's variable-latency scan keeps the LAST matching LDST source
-    // it visits, so register the fill source first and the hit source last to
-    // model the gather buffer extracting the hit before the fill within the
-    // single arbiter port (hit-before-fill ordering at the arbiter).
-    arbiter.add_source(&fill_source);
-    arbiter.add_source(&hit_source);
+    QueuedWritebackSource first_source(ExecUnit::LDST);
+    QueuedWritebackSource second_source(ExecUnit::LDST);
+    // Registration order encodes priority: first_source is added first and
+    // must win the same-cycle contention.
+    arbiter.add_source(&first_source);
+    arbiter.add_source(&second_source);
 
     scoreboard.seed_next();
     scoreboard.set_pending(0, 5);
     scoreboard.set_pending(0, 6);
     scoreboard.commit();
 
-    WritebackEntry hit_entry;
-    hit_entry.valid = true;
-    hit_entry.warp_id = 0;
-    hit_entry.dest_reg = 5;
-    hit_entry.source_unit = ExecUnit::LDST;
-    hit_source.enqueue(hit_entry);
+    WritebackEntry first_entry;
+    first_entry.valid = true;
+    first_entry.warp_id = 0;
+    first_entry.dest_reg = 5;
+    first_entry.source_unit = ExecUnit::LDST;
+    first_source.enqueue(first_entry);
 
-    WritebackEntry fill_entry;
-    fill_entry.valid = true;
-    fill_entry.warp_id = 0;
-    fill_entry.dest_reg = 6;
-    fill_entry.source_unit = ExecUnit::LDST;
-    fill_source.enqueue(fill_entry);
+    WritebackEntry second_entry;
+    second_entry.valid = true;
+    second_entry.warp_id = 0;
+    second_entry.dest_reg = 6;
+    second_entry.source_unit = ExecUnit::LDST;
+    second_source.enqueue(second_entry);
+
+    // Pre-check both have results staged so any wrong-winner result is
+    // unambiguously the arbiter's choice (not a stub-setup ordering effect).
+    REQUIRE(first_source.current_has_result());
+    REQUIRE(second_source.current_has_result());
+    REQUIRE(arbiter.ready_source_count() == 2);
 
     scoreboard.seed_next();
     arbiter.evaluate();
     arbiter.commit();
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
-    REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);  // hit retires first
+    // Deterministic: the FIRST registered source wins.
+    REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
-    REQUIRE(scoreboard.current_pending(0, 6));
-    REQUIRE(fill_source.current_has_result());  // fill retained for next cycle
-    // Two LDST gather sources presenting the same cycle: the hit wins and the
-    // fill holds. The arbiter's single remaining stall rule (load preempts a
-    // DUE reserved-slot writeback) does not apply here — there is no fixed
-    // unit and no due divide — so the displaced fill is held WITHOUT asserting
-    // the global writeback stall. (Both sources are LDST; the gather buffer's
-    // own port arbitration serializes them, not a pipeline freeze.)
+    REQUIRE(scoreboard.current_pending(0, 6));  // second still pending
+    // No global writeback stall: a load contending with another load is not a
+    // DUE fixed-writeback preemption. Only fixed-vs-load preemption triggers
+    // the stall.
     REQUIRE_FALSE(arbiter.next_writeback_stall());
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
+    // Loser's consume_result() was NOT called; it must still have its result
+    // (no double-retire, no silent drop).
+    REQUIRE(second_source.current_has_result());
+    // Exactly one entry retired this cycle.
+    REQUIRE(arbiter.ready_source_count() == 1);
 
+    // Next cycle: the loser is alone; it retires.
     scoreboard.seed_next();
     arbiter.evaluate();
     arbiter.commit();
@@ -1179,7 +1196,8 @@ TEST_CASE("WritebackArbiter: queued memory sources preserve simultaneous hit and
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 6);
     REQUIRE_FALSE(scoreboard.current_pending(0, 6));
-    REQUIRE_FALSE(fill_source.current_has_result());
+    REQUIRE_FALSE(second_source.current_has_result());
+    REQUIRE_FALSE(arbiter.next_writeback_stall());
 }
 
 TEST_CASE("WritebackArbiter: fixed-priority drains one fixed-latency source per cycle",

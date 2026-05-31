@@ -28,6 +28,8 @@ public:
     const InstructionMemory& instruction_memory() const { return instr_mem_; }
     LookupTable& lookup_table() { return lookup_table_; }
     const LookupTable& lookup_table() const { return lookup_table_; }
+    SharedMemory& shared_memory() { return shared_mem_; }
+    const SharedMemory& shared_memory() const { return shared_mem_; }
 
     // Warp state
     bool is_warp_active(WarpId warp) const { return warp_active_[warp]; }
@@ -55,6 +57,7 @@ private:
     FlatMemory memory_;
     InstructionMemory instr_mem_;
     LookupTable lookup_table_;
+    SharedMemory shared_mem_;
 
     std::array<bool, MAX_WARPS> warp_active_{};
     bool panicked_ = false;

@@ -145,6 +145,7 @@ internal identifiers; the names are what Perfetto displays.
 | Hardware Blocks (200) | 8 | Cache | MSHR / write-buffer / pending-fill aggregate slice. |
 | Hardware Blocks (200) | 9 | Writeback | Writeback arbiter activity. |
 | Hardware Blocks (200) | 10 | Panic | Panic drain state. |
+| Hardware Blocks (200) | 11 | Shared Memory | `SharedMemoryUnit` activity slices (per-warp scratchpad access, bank-conflict drain). |
 | Counters (300) | 1 | Timing Counters | Host track for all per-cycle counter samples (§3.6). |
 
 ### 3.4 Warp state track
@@ -226,6 +227,7 @@ Slices on the hardware tracks describe per-block occupancy. Each has a track-spe
 | Cache | `active` whenever any MSHR or write-buffer entry exists or a fill is pending | `cycle`, `active_mshrs`, `secondary_mshrs`, `pinned_lines`, `write_buffer_depth`, `pending_fill_mshr` (optional) |
 | Writeback | `commit` if arbiter committed, `pending` if ≥1 source ready but not committed, empty otherwise | `cycle`, `warp`, `dest_reg` (on commit) or `cycle`, `ready_sources` (on pending) |
 | Panic | `panic_drain` while active | `cycle`, `panic_warp`, `step` |
+| Shared Memory | `busy` while a SHLD/SHST access is in flight in the `SharedMemoryUnit` | `cycle`, `warp` (optional, active warp), `cycles_remaining` (BRAM-latency + bank-conflict drain countdown), `shared_fifo_depth` (current `shared_mem_fifo_` size) |
 
 Empty hardware slices (key = `""`) flush the currently open slice and produce
 no new one — this is how the tracks become dashed/empty in Perfetto.
@@ -428,6 +430,17 @@ Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`,
 | `write_ack_pin_stall_cycles` | Cycles a miss/fill stalled `LINE_PINNED` because the target set held a write-ack pin (an outstanding write-through), as opposed to a chain pin. |
 | `write_throttle_stall_cycles` | Cycles a write-through enqueue was refused because the global outstanding-write cap (`max_outstanding_writes`) was reached. |
 | `write_buffer_port_conflict_cycles` | Cycles a write-through enqueue was refused because the single write-buffer enqueue port was already claimed this cycle (FILL > secondary > HIT arbitration). |
+
+#### Shared memory (scratchpad)
+
+| Field | Meaning |
+|-------|---------|
+| `shared_mem_loads` | `SHLD` instructions consumed by the `SharedMemoryUnit` (one count per warp access on FIFO pop). |
+| `shared_mem_stores` | `SHST` instructions consumed by the `SharedMemoryUnit`. |
+| `shared_mem_bank_conflicts` | Sum over warp accesses of `(bank_conflict_degree - 1)` -- the *extra* cycles spent serializing bank conflicts beyond the 1-cycle conflict-free baseline. A fully conflict-free / fully-broadcast access adds 0; an all-same-bank distinct-words access adds 31. |
+| `shared_mem_conflict_histogram` | `std::array<uint64_t, 32>` indexed by `bank_conflict_degree - 1`: index 0 = conflict-free / fully-broadcast accesses (degree 1), index 31 = worst-case 32-way conflict (degree 32). Mirrors the shape of `unique_lines_histogram`. JSON emits this as a 32-element array; the text report prints one line per non-empty bucket plus a total access count. |
+
+Scheduler `shared_mem_fifo_`-full stalls fold into the existing `scheduler_ldst_fifo_full_stall_cycles` counter (the gate is the same combined LDST FIFO-occupancy accounting; per-FIFO size and capacity are used per-issue but the stall is counted with one scalar today).
 
 #### Writeback
 

@@ -23,7 +23,13 @@ struct AddrGenFIFOEntry {
 
 class LdStUnit : public ExecutionUnit, public RegisteredStage {
 public:
-    LdStUnit(uint32_t num_ldst_units, uint32_t fifo_depth, Stats& stats);
+    // shared_fifo_depth defaults to fifo_depth so existing unit-test
+    // constructions (LdStUnit{units, depth, stats}) keep working without
+    // explicitly passing a shared-FIFO depth they do not exercise.
+    LdStUnit(uint32_t num_ldst_units, uint32_t fifo_depth,
+             uint32_t shared_fifo_depth, Stats& stats);
+    LdStUnit(uint32_t num_ldst_units, uint32_t fifo_depth, Stats& stats)
+        : LdStUnit(num_ldst_units, fifo_depth, fifo_depth, stats) {}
 
     bool current_busy() const override { return busy_.current(); }
     // LdSt is a full seed_next participant. Address generation is multi-cycle
@@ -62,6 +68,16 @@ public:
     // unit-test-only addr_gen_fifo_test_only_ storage path below).
     void set_addr_gen_fifo(RegFifo<AddrGenFIFOEntry>* fifo) {
         addr_gen_fifo_ = fifo;
+    }
+    // Cross-stage shared-memory FIFO back-pointer. The SECOND decoupling FIFO,
+    // peer of LdStUnit (producer) and SharedMemoryUnit (consumer), declared on
+    // TimingModel. Same ownership/commit convention as addr_gen_fifo_:
+    // committed in commit_cross_stage_fifos() (ungated), NEVER in this stage's
+    // gated commit_all(). The AGU selects the push target FIFO by trace flag:
+    // is_shared_load / is_shared_store -> shared_mem_fifo_, otherwise (is_load
+    // / is_store) -> addr_gen_fifo_. nullptr-tolerant for unit tests.
+    void set_shared_mem_fifo(RegFifo<AddrGenFIFOEntry>* fifo) {
+        shared_mem_fifo_ = fifo;
     }
 
     // Cross-stage addr-gen FIFO accessors. The FIFO lives on TimingModel
@@ -112,6 +128,29 @@ public:
     // uses it as the issue ceiling.
     uint32_t current_fifo_capacity() const { return fifo_depth_; }
 
+    // REGISTERED size/capacity accessors for the SECOND (shared-memory) FIFO.
+    // Same shape as current_fifo_size() / current_fifo_capacity() for the
+    // global path. Consumed by WarpScheduler::evaluate()'s LDST-issue gate to
+    // refuse a SHARED-typed issue when the shared FIFO would overflow.
+    uint32_t current_shared_fifo_size() const {
+        return shared_mem_fifo_
+            ? static_cast<uint32_t>(shared_mem_fifo_->current_size())
+            : 0u;
+    }
+    uint32_t current_shared_fifo_capacity() const { return shared_fifo_depth_; }
+
+    // REGISTERED accessors over the SECOND (shared-memory) cross-stage FIFO.
+    // Same shape as current_fifo_empty() / current_fifo_front() for the
+    // global path. Consumed by SharedMemoryUnit::evaluate() as the cross-stage
+    // FIFO read of last cycle's committed front (the producer-consumer
+    // forward REGISTERED edge LdStUnit -> SharedMemoryUnit).
+    bool current_shared_fifo_empty() const {
+        return shared_mem_fifo_ ? shared_mem_fifo_->current_empty() : true;
+    }
+    const AddrGenFIFOEntry& current_shared_fifo_front() const {
+        return shared_mem_fifo_->current_front();
+    }
+
     // Address-generation latency, ceil(WARP_SIZE / num_ldst_units) cycles.
     // The addr-gen stage holds exactly one op at a time (a single busy_ flag
     // — accept() unconditionally overwrites it), so it is an iterative
@@ -133,9 +172,10 @@ public:
     uint32_t current_fifo_total_pushes() const { return fifo_total_pushes_.current(); }
 
 private:
-    uint32_t num_ldst_units_;  // config
-    uint32_t fifo_depth_;      // config
-    Stats& stats_;             // back-pointer
+    uint32_t num_ldst_units_;     // config
+    uint32_t fifo_depth_;         // config (global-memory addr-gen FIFO)
+    uint32_t shared_fifo_depth_;  // config (shared-memory FIFO)
+    Stats& stats_;                // back-pointer
 
     // Per-cycle iterative state. The addr-gen FIFO itself is a RegFifo
     // declared on TimingModel and reached via the addr_gen_fifo_
@@ -150,6 +190,10 @@ private:
     // pass. Wired here via set_addr_gen_fifo() at construction.
     // nullptr-tolerant for unit tests that exercise this stage in isolation.
     RegFifo<AddrGenFIFOEntry>* addr_gen_fifo_ = nullptr;  // back-pointer: the FIFO itself is enrolled and committed at the TimingModel-owned cross-stage commit pass.
+    // Cross-stage shared-memory FIFO back-pointer. Same ownership convention
+    // as addr_gen_fifo_ above. Selected as the push target when
+    // pending_entry_.trace.is_shared_load / is_shared_store is set.
+    RegFifo<AddrGenFIFOEntry>* shared_mem_fifo_ = nullptr;  // back-pointer: cross-stage FIFO peer owned by TimingModel.
     // Empty fallback view returned by current_fifo_entries() when the back-
     // pointer is null (unit-test paths). const-after-construction sentinel —
     // not state, just a return-by-reference target for the nullptr branch.

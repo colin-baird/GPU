@@ -40,6 +40,21 @@ struct SimConfig {
     // Lookup table
     uint32_t lookup_table_entries = 1024;
 
+    // Shared memory (scratchpad)
+    // The per-SM scratchpad backing SHLD/SHST. Word-only, 4-byte aligned;
+    // bank = (byte_addr >> 2) & (banks-1) (so consecutive words fall in
+    // consecutive banks). The default 4096 words = 16 KB.
+    uint32_t shared_mem_size_words = 4096;
+    // Depth of the SECOND cross-stage decoupling FIFO between the AGU and the
+    // SharedMemoryUnit (mirrors addr_gen_fifo_depth for the global path).
+    uint32_t shared_mem_fifo_depth = 4;
+    // Bank count; must be a power of two and <= WARP_SIZE. Bank conflicts
+    // serialize a warp's 32 word accesses to (max distinct words per bank)
+    // cycles (broadcast-aware: same-word lanes merge).
+    uint32_t shared_mem_banks = 32;
+    // Fixed per-warp BRAM latency added on top of the bank-conflict count.
+    uint32_t shared_mem_bram_latency_cycles = 1;
+
     // External memory
     // Default chosen to match the weighted-mean DRAMSim3 read latency across
     // the workload benchmark suite (DDR3-800 DE-10 Nano config), so the fixed

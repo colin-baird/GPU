@@ -37,8 +37,9 @@ every new stage must respect.
    committed (`current_*`) state. Order:
    `wb_arbiter -> gather_file -> {cache.evaluate -> mem_if.evaluate_fabric
    -> mem_if.evaluate_dram -> cache.drain_write_buffer} -> coalescing ->
-   alu/mul/div/tlookup/ldst -> opcoll -> [ECALL retirement off opcoll's
-   committed output] -> fetch -> decode -> scheduler`.
+   shared_mem_unit -> alu/mul/div/tlookup/ldst -> opcoll -> [ECALL
+   retirement off opcoll's committed output] -> fetch -> decode ->
+   scheduler`.
    Two amendments to a literal back-to-front tail:
    - **`fetch.evaluate()` runs before `scheduler.evaluate()`** — a
      documented ordering carve-out. The scheduler's `evaluate()` does an
@@ -69,7 +70,7 @@ every new stage must respect.
    wb_arbiter, gather_file, panic, per-warp warp.commit /
    instr_buffer.commit(flush_bit), scoreboard, branch_tracker`,
    followed by `commit_cross_stage_fifos()` (a single ungated pass that
-   applies `addr_gen_fifo_`, `mem_responses_`, `mem_write_acks_`, and
+   applies `addr_gen_fifo_`, `shared_mem_fifo_`, `mem_responses_`, `mem_write_acks_`, and
    `dramsim3_request_fifo_` pop-then-push atomically), and the optional
    panic-flush cascade if armed at top-of-tick.
 
@@ -273,9 +274,10 @@ back-pointer wired at construction (nullptr-tolerant for test fixtures).
 Two primitive shapes are in use:
 
 **Cross-stage `RegFifo<T>` (commit-disciplined queues).** Sites:
-`addr_gen_fifo_` (LdStUnit ⇄ CoalescingUnit), `mem_responses_` /
-`mem_write_acks_` (mem_if ⇄ cache), `dramsim3_request_fifo_` (fabric ⇄
-DRAM clock stages).
+`addr_gen_fifo_` (LdStUnit ⇄ CoalescingUnit),
+`shared_mem_fifo_` (LdStUnit ⇄ SharedMemoryUnit),
+`mem_responses_` / `mem_write_acks_` (mem_if ⇄ cache),
+`dramsim3_request_fifo_` (fabric ⇄ DRAM clock stages).
 
 - The producer conditions `stage_push()` on the appropriate backward
   stall `Wire` in its `evaluate()` — the literal simulator translation
@@ -704,6 +706,8 @@ documented mixed pair for boundaries that span multiple signals). The
 | 18 | `TimingModel::tick()` ECALL-retirement step drives `Wire<std::array<bool, MAX_WARPS>> deactivation_request_` after reading `opcoll_->current_output()` between `opcoll.evaluate` and `fetch.evaluate` in the sweep | `FetchStage::evaluate` reads it via the nullptr-tolerant back-pointer to mask warp eligibility this cycle | per-warp deactivation mask | **COMBINATIONAL** (single Wire slot, reset top-of-tick, driven mid-tick) | back-pressure / control | tick order: opcoll.evaluate → ECALL retirement (drives the wire) → fetch.evaluate (reads same-cycle). The wire is owned by `TimingModel`, reset in the seed phase, drive sites only in the ECALL-retirement block. Setter nullptr-tolerance: a fetch fixture without the back-pointer sees an all-false mask. | — |
 
 | 19 | `FetchStage::apply_redirect()` (called from `FetchStage::evaluate`) drives `Wire<std::array<bool, MAX_WARPS>> instr_buffer_flush_request_` for the redirected warp | each per-warp `InstructionBuffer::commit(flush_bit)` invoked from `TimingModel::tick()`'s commit phase reads its bit from the wire and discards staged contents | per-warp instr-buffer flush request | **COMBINATIONAL** same-tick flush bit (single Wire slot, reset top-of-tick, driven mid-tick by fetch, consumed at commit boundary) | back-pressure / control | tick order: fetch.evaluate drives → commit phase: each warp's instr_buffer.commit(flush_bit) reads the bit. The wire is owned by `TimingModel`. Setter nullptr-tolerance: a fixture without the back-pointer sees no flush requests. | — |
+
+| 20 | `LdStUnit::evaluate` stages a push on the cross-stage `shared_mem_fifo_` `RegFifo<AddrGenFIFOEntry>` (gated on `!wb_arbiter_->next_writeback_stall() && shared_fifo_size < shared_fifo_depth_`) when address generation completes for a `SHARED_LOAD`/`SHARED_STORE`; `SharedMemoryUnit::evaluate` reads `shared_mem_fifo_.current_front()` (REGISTERED) and stages a `stage_pop()` on its pop decision. The FIFO is committed in `TimingModel::commit_cross_stage_fifos()` (ungated). `SharedMemoryUnit` produces a 32-lane load writeback (`SHLD`) into its `result_buffer_` (`Reg<WritebackEntry>`); `WritebackArbiter::evaluate` reads `current_has_result()` and routes through the deterministic single-winner pick across LDST-typed sources (the global gather-buffer file and this unit). `WritebackArbiter::next_writeback_stall()` is read by `SharedMemoryUnit::commit()` for the standard writeback-stall self-gate (held result re-presents next cycle). `PanicController` reads `SharedMemoryUnit::current_busy()` / `current_has_result()` via the wired drained_query_ callable composing `execution_units_drained()`. | `SharedMemoryUnit::evaluate` (FIFO consumer); `WritebackArbiter::evaluate` (LDST single-winner pick + writeback stall); `PanicController` drained query | second cross-stage AGU FIFO + unit→arbiter result edge + writeback-stall back-edge | REGISTERED FIFO (second `RegFifo<AddrGenFIFOEntry>` peer of `LdStUnit` / `SharedMemoryUnit`) + REGISTERED unit→arbiter `current_has_result` + REGISTERED unit `current_busy` / `current_has_result` to PanicController + COMBINATIONAL backward writeback-stall from `WritebackArbiter` | forward-data on the FIFO and the unit→arbiter result edge; back-pressure / control on the writeback-stall back-edge | tick order: producer `LdStUnit::evaluate()` stages the push -> consumer `SharedMemoryUnit::evaluate()` pops it next cycle. `WritebackArbiter` is sweep-position #1, so its `next_writeback_stall()` is readable same-cycle by `SharedMemoryUnit::commit()`. The shared-memory FIFO mirrors `addr_gen_fifo_`'s ownership and commit discipline -- ungated cross-stage commit pass, not enrolled in either stage's `commit_all()`. | — |
 
 If a future change adds a new cross-stage edge, append a row here with
 its classification (cycle axis + direction axis).

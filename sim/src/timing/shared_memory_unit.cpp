@@ -1,0 +1,245 @@
+#include "gpu_sim/timing/shared_memory_unit.h"
+#include "gpu_sim/timing/writeback_arbiter.h"
+
+#include <cassert>
+
+namespace gpu_sim {
+
+uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
+                              uint32_t num_banks) {
+    // Iterative residual-mask loop, analog of CoalescingUnit's
+    // leader_match_mask / unique_line_count pair but keyed on bank instead of
+    // 128-byte cache line. Each iteration serves at most one DISTINCT word
+    // per bank; lanes reading the same word (broadcast) are merged into one
+    // access regardless of bank; lanes whose bank is claimed but whose word
+    // differs stay residual.
+    //
+    // Returns the number of iterations (== max-distinct-words-per-bank) the
+    // worst-case bank requires. A conflict-free / fully-broadcast access
+    // returns 1; an all-same-bank-distinct-words access returns WARP_SIZE.
+    assert(num_banks > 0 && "bank_conflict_degree: num_banks must be > 0");
+    assert((num_banks & (num_banks - 1)) == 0 &&
+           "bank_conflict_degree: num_banks must be a power of two");
+    const uint32_t bank_mask = num_banks - 1;
+    uint32_t remaining = 0xFFFFFFFFu;
+    uint32_t cycles = 0;
+    while (remaining != 0) {
+        // For each bank: pick the lowest residual lane in that bank (the
+        // bank's "leader"), then sweep the rest of the residual for lanes
+        // that read the SAME word -- those merge (broadcast) and clear too.
+        // Lanes in the same bank with a DIFFERENT word stay residual.
+        //
+        // Track which banks have been served this cycle, and what word each
+        // served. A two-pass sweep over the residual lanes per cycle keeps
+        // the loop trivial.
+        std::array<bool, WARP_SIZE> bank_served{};
+        std::array<uint32_t, WARP_SIZE> bank_word{};
+        uint32_t serviced = 0;
+
+        // First pass: pick a leader per bank.
+        for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+            if (!(remaining & (1u << i))) continue;
+            const uint32_t word = addresses[i] >> 2;
+            const uint32_t bank = word & bank_mask;
+            if (!bank_served[bank]) {
+                bank_served[bank] = true;
+                bank_word[bank] = word;
+                serviced |= (1u << i);
+            }
+        }
+        // Second pass: merge same-word lanes in any served bank (broadcast),
+        // regardless of which bank the lane lives in. Spec wording: "Lanes
+        // reading the same word are merged into one access (broadcast),
+        // regardless of bank." A lane whose word matches ANY served bank's
+        // word this cycle is served.
+        for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+            if (!(remaining & (1u << i))) continue;
+            if (serviced & (1u << i)) continue;
+            const uint32_t word = addresses[i] >> 2;
+            const uint32_t bank = word & bank_mask;
+            // A lane is broadcast-merged iff its bank was served this cycle
+            // by a leader reading the same word; same-bank lanes with a
+            // different word do NOT merge.
+            if (bank_served[bank] && bank_word[bank] == word) {
+                serviced |= (1u << i);
+            }
+        }
+        remaining &= ~serviced;
+        ++cycles;
+    }
+    return cycles;
+}
+
+SharedMemoryUnit::SharedMemoryUnit(uint32_t num_banks,
+                                   uint32_t bram_latency_cycles,
+                                   Stats& stats)
+    : num_banks_(num_banks),
+      bram_latency_cycles_(bram_latency_cycles),
+      stats_(stats) {
+    register_state(&busy_, &cycles_remaining_, &pending_entry_,
+                   &result_buffer_);
+}
+
+void SharedMemoryUnit::evaluate() {
+    // The unit operates on the staged slots (seeded by seed_next() at the top
+    // of the tick). Behavioral contract:
+    //  1. If a held result is being consumed by the arbiter this cycle (the
+    //     next_release_ wire is driven during consume_result()), it is
+    //     applied at commit(): the result_buffer_ is cleared, busy_ is freed.
+    //     consume_result() runs INSIDE wb_arbiter_->evaluate(), which is
+    //     sweep-position #1 -- this unit's evaluate() runs later, so an
+    //     already-consumed result must not be re-presented to the arbiter on
+    //     this same cycle.
+    //  2. Otherwise, if busy_, decrement cycles_remaining_ once per
+    //     non-frozen cycle. When it reaches 0:
+    //       - for a SHLD, populate result_buffer_ with the 32-lane result the
+    //         functional model precomputed; busy_ stays true until the
+    //         arbiter consumes it (visible next cycle via current_has_result).
+    //       - for a SHST, free busy_ immediately.
+    //  3. Otherwise (idle), pop one entry from shared_mem_fifo_ and arm
+    //     cycles_remaining_ = bram_latency + bank_conflict_degree.
+
+    // If a load result is in flight and the arbiter has just consumed it
+    // (next_release_ driven in this same tick), keep busy_ as-is here --
+    // commit() will apply the release. Same hold-on-stall shape as the gather
+    // buffer: consume_result is a pure read; release lands at commit.
+
+    if (busy_.next()) {
+        if (cycles_remaining_.next() > 0) {
+            cycles_remaining_.next_mut()--;
+        }
+        // When cycles_remaining_ first reaches 0 the drain just completed.
+        // Populate result_buffer_ (loads) or release busy_ (stores) ONCE.
+        // On subsequent cycles where the result is held awaiting an arbiter
+        // consumption, result_buffer_.next() is already valid; skip
+        // re-populating it (it is already correct) and just hold.
+        if (cycles_remaining_.next() == 0 && !result_buffer_.next().valid) {
+            const auto& entry = pending_entry_.next();
+            if (entry.trace.is_shared_load) {
+                // Build the load writeback. dest_reg=0 (x0) loads are dropped
+                // without presenting a writeback (mirrors the gather buffer
+                // file's loads_dropped_x0 path -- the access still executed,
+                // we just don't occupy a writeback port). The functional
+                // model has already filled evt.results for all 32 lanes.
+                if (entry.dest_reg != 0) {
+                    WritebackEntry& wb = result_buffer_.next_mut();
+                    wb.valid = true;
+                    wb.warp_id = entry.warp_id;
+                    wb.dest_reg = entry.dest_reg;
+                    wb.values = entry.trace.results;
+                    wb.source_unit = ExecUnit::LDST;
+                    wb.pc = entry.trace.pc;
+                    wb.raw_instruction = entry.trace.decoded.raw;
+                    wb.issue_cycle = entry.issue_cycle;
+                    wb.writes_accum = false;
+                    wb.accum_index = 0;
+                    // busy_ stays true while result is held; commit() applies
+                    // the release when next_release_ is driven by the arbiter.
+                } else {
+                    // x0-destined SHLD: dropped, no writeback. Free busy_
+                    // immediately.
+                    stats_.loads_dropped_x0++;
+                    busy_.set_next(false);
+                    pending_entry_.next_mut().valid = false;
+                }
+            } else {
+                // SHST: no writeback. Free busy_ immediately.
+                busy_.set_next(false);
+                pending_entry_.next_mut().valid = false;
+            }
+        }
+        return;
+    }
+
+    // Idle: try to pop a new entry from the cross-stage shared-memory FIFO.
+    // The committed-state read goes through LdStUnit's REGISTERED accessors
+    // (current_shared_fifo_empty / current_shared_fifo_front) -- the same
+    // shape CoalescingUnit uses against LdStUnit's global FIFO. ldst_ may
+    // be null in unit tests; in that case fall through to direct RegFifo
+    // access (the FIFO is committed by TimingModel either way).
+    const bool fifo_empty =
+        ldst_ != nullptr
+            ? ldst_->current_shared_fifo_empty()
+            : (shared_mem_fifo_ == nullptr || shared_mem_fifo_->current_empty());
+    if (fifo_empty) {
+        return;
+    }
+    const auto& front =
+        ldst_ != nullptr
+            ? ldst_->current_shared_fifo_front()
+            : shared_mem_fifo_->current_front();
+    // Stage the pop on the cross-stage FIFO; the pop applies at
+    // TimingModel::commit_cross_stage_fifos() -- the same ungated pass that
+    // commits the AGU FIFO. (No same-cycle in-place mutation of the FIFO.)
+    if (shared_mem_fifo_ != nullptr) {
+        shared_mem_fifo_->stage_pop();
+    }
+
+    pending_entry_.set_next(front);
+    busy_.set_next(true);
+    const uint32_t degree =
+        bank_conflict_degree(front.trace.mem_addresses, num_banks_);
+    cycles_remaining_.set_next(bram_latency_cycles_ + degree);
+
+    // Per-op stats (recorded once at pop). The histogram index is degree - 1
+    // (index 0 -> degree 1 conflict-free; index 31 -> 32-way conflict),
+    // mirroring unique_lines_histogram. shared_mem_bank_conflicts accumulates
+    // (degree - 1) extra cycles per access, so a conflict-free access adds 0.
+    if (front.trace.is_shared_load) {
+        stats_.shared_mem_loads++;
+    } else {
+        stats_.shared_mem_stores++;
+    }
+    assert(degree >= 1 && degree <= WARP_SIZE &&
+           "bank_conflict_degree must be in [1, WARP_SIZE]");
+    stats_.shared_mem_bank_conflicts += (degree - 1);
+    stats_.shared_mem_conflict_histogram[degree - 1]++;
+}
+
+void SharedMemoryUnit::commit() {
+    // Writeback-stall self-gate. Mirrors the other LDST source (the
+    // LoadGatherBufferFile) -- on a stall, the unit holds its result buffer
+    // unchanged so the next cycle re-presents the same result.
+    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+        // Reset per-cycle wires only.
+        next_release_.reset();
+        return;
+    }
+
+    // Apply a staged release. consume_result() drove next_release_ when the
+    // arbiter took our held load result; here we free the slot so a new FIFO
+    // entry can be popped next cycle. result_buffer_ is reset to an empty
+    // WritebackEntry so current_has_result() returns false next cycle.
+    if (next_release_.value()) {
+        result_buffer_.set_next(WritebackEntry{});
+        busy_.set_next(false);
+        pending_entry_.next_mut().valid = false;
+    }
+    next_release_.reset();
+
+    commit_all();
+}
+
+void SharedMemoryUnit::reset() {
+    reset_all();
+    next_release_.reset();
+    // The cross-stage shared_mem_fifo_ is owned by TimingModel and reset by
+    // TimingModel; do not clear it here.
+}
+
+bool SharedMemoryUnit::current_has_result() const {
+    // REGISTERED unit->arbiter edge: returns true iff the committed result
+    // buffer holds a valid load result awaiting writeback.
+    return result_buffer_.current().valid;
+}
+
+WritebackEntry SharedMemoryUnit::consume_result() {
+    // Pure read of the committed result buffer; stages a release via the
+    // next_release_ wire applied at commit(). Mirrors the gather buffer's
+    // next_release_ and the divide unit's next_drain_: consume_result()
+    // mutates no committed state.
+    next_release_.drive(true);
+    return result_buffer_.current();
+}
+
+} // namespace gpu_sim

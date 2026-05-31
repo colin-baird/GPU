@@ -23,6 +23,7 @@ The ISA is vanilla **RV32IM** (integer + multiply/divide) plus:
 - **`VDOT8 rd, rs1, rs2`** — packed INT8 dot-product accumulate; four signed INT8×INT8 products summed into the **accumulator file**. `rd[3:0]` selects one of 16 per-lane accumulator registers (a dedicated file, *not* the GPRF — §7.1 of the spec); `rs1`/`rs2` come from the GPRF. Shares the multiply pipeline, gathers operands in 1 cycle.
 - **`MOV_G2A rd, rs1`** / **`MOV_A2G rd, rs1`** — accumulator moves (custom-0 funct7 `0x01`/`0x02`). `MOV_G2A` copies `gpr[rs1] → acc[rd&0xF]` (use `MOV_G2A acc, x0` to zero-init); `MOV_A2G` copies `acc[rs1&0xF] → gpr[rd]` to read a finished accumulator back out. Both run on the ALU. Typical dot product: `MOV_G2A` init → `VDOT8` loop → `MOV_A2G` read-out; tile across independent accumulator indices to issue `VDOT8`s back-to-back.
 - **`TLOOKUP rd, rs1, imm12`** — reads a preloaded lookup table BRAM for fast nonlinear approximation (softmax, GELU, etc.). Has its own execution unit. Warp latency is 17 cycles (pipelined dual-port BRAM: 2 lanes/cycle, ceil(32/2) + 1 drain).
+- **`SHLD rd, rs1, imm12`** / **`SHST rs2, imm12(rs1)`** — per-SM shared-memory (scratchpad) load and store. Custom-2 / custom-3 opcodes, encoded as I-type/S-type loads/stores so the AGU's `rs1 + imm` math is reused unchanged. Word-only, 4-byte aligned. Bank conflicts serialize a warp's 32 word accesses to (max distinct words per bank) cycles, broadcast-merged for same-word reads. See `SimConfig::shared_mem_*` for size/banks/latency knobs and §2.4 / §5.7 of the spec.
 
 ### Register File
 

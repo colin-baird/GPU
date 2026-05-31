@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu_sim/types.h"
+#include <algorithm>
 #include <vector>
 #include <cstdint>
 #include <cstring>
@@ -119,6 +120,52 @@ public:
 
 private:
     std::vector<uint32_t> entries_;
+};
+
+// Per-SM shared-memory (scratchpad) backing store for SHLD/SHST. Word-indexed
+// internally but the public API is byte-addressed for parity with FlatMemory
+// (the functional model carries a byte address in evt.mem_addresses for both
+// global and shared paths). Word-only, 4-byte aligned access; out-of-bounds
+// reads return 0 and out-of-bounds writes are silently dropped (clamp-tolerant,
+// mirroring LookupTable -- there is no architectural fault path for the
+// scratchpad in Phase 1). The store has no kernel-arg seed: starts zeroed and
+// is cleared on reset/init.
+class SharedMemory {
+public:
+    explicit SharedMemory(uint32_t num_words)
+        : words_(num_words, 0) {}
+
+    uint32_t num_words() const { return static_cast<uint32_t>(words_.size()); }
+
+    // Byte-addressed 32-bit read. Address must be 4-byte aligned; the low two
+    // bits are masked. Out-of-range word index returns 0.
+    uint32_t read32(uint32_t byte_addr) const {
+        uint32_t word_idx = (byte_addr >> 2);
+        if (word_idx >= words_.size()) {
+            return 0;
+        }
+        return words_[word_idx];
+    }
+
+    // Byte-addressed 32-bit write. Address must be 4-byte aligned; the low two
+    // bits are masked. Out-of-range word index is silently dropped.
+    void write32(uint32_t byte_addr, uint32_t value) {
+        uint32_t word_idx = (byte_addr >> 2);
+        if (word_idx < words_.size()) {
+            words_[word_idx] = value;
+        }
+    }
+
+    void reset() {
+        std::fill(words_.begin(), words_.end(), 0u);
+    }
+
+    // Bulk access for tests / future host-side seeding.
+    uint32_t* data() { return words_.data(); }
+    const uint32_t* data() const { return words_.data(); }
+
+private:
+    std::vector<uint32_t> words_;
 };
 
 } // namespace gpu_sim

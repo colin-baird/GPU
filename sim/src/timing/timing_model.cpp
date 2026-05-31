@@ -22,7 +22,8 @@ constexpr int kCoalescerTid = 7;
 constexpr int kCacheTid = 8;
 constexpr int kWritebackTid = 9;
 constexpr int kPanicTid = 10;
-constexpr size_t kHardwareTrackCount = 10;
+constexpr int kSharedMemTid = 11;
+constexpr size_t kHardwareTrackCount = 11;
 
 const char* exec_unit_name(ExecUnit unit) {
     switch (unit) {
@@ -175,7 +176,11 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     mul_ = std::make_unique<MultiplyUnit>(config.multiply_pipeline_stages, stats);
     div_ = std::make_unique<DivideUnit>(stats);
     tlookup_ = std::make_unique<TLookupUnit>(stats);
-    ldst_ = std::make_unique<LdStUnit>(config.num_ldst_units, config.addr_gen_fifo_depth, stats);
+    ldst_ = std::make_unique<LdStUnit>(config.num_ldst_units,
+                                       config.addr_gen_fifo_depth,
+                                       config.shared_mem_fifo_depth, stats);
+    shared_mem_unit_ = std::make_unique<SharedMemoryUnit>(
+        config.shared_mem_banks, config.shared_mem_bram_latency_cycles, stats);
 
     if (config.memory_backend == "dramsim3") {
 #ifdef GPU_SIM_USE_DRAMSIM3
@@ -212,7 +217,13 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     wb_arbiter_->add_source(mul_.get());
     wb_arbiter_->add_source(div_.get());
     wb_arbiter_->add_source(tlookup_.get());
+    // The two LDST-typed writeback sources. Registration order encodes the
+    // single-winner priority when both present a result on the same cycle:
+    // the gather buffer (global loads) wins; the SharedMemoryUnit (shared
+    // loads) holds for one cycle (its consume_result is a pure read, so
+    // re-presenting next cycle is sound).
     wb_arbiter_->add_source(gather_file_.get());
+    wb_arbiter_->add_source(shared_mem_unit_.get());
 
     // Pull-model + writeback-stall wiring. The opcoll->unit and
     // scheduler->opcoll forward edges are REGISTERED: each consumer pulls
@@ -242,6 +253,14 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // per-stage commit_all() calls.
     ldst_->set_addr_gen_fifo(&addr_gen_fifo_);
     coalescing_->set_addr_gen_fifo(&addr_gen_fifo_);
+    // Wire the shared-memory FIFO into the AGU (producer; selected by trace
+    // flag at the end of address generation) and into SharedMemoryUnit
+    // (consumer). Same ownership/commit convention as addr_gen_fifo_;
+    // committed in commit_cross_stage_fifos() (dedicated ungated pass).
+    ldst_->set_shared_mem_fifo(&shared_mem_fifo_);
+    shared_mem_unit_->set_shared_mem_fifo(&shared_mem_fifo_);
+    shared_mem_unit_->set_ldst_unit(ldst_.get());
+    shared_mem_unit_->set_writeback_arbiter(wb_arbiter_.get());
     opcoll_->set_scheduler(scheduler_.get());
     opcoll_->set_writeback_arbiter(wb_arbiter_.get());
     scheduler_->set_writeback_arbiter(wb_arbiter_.get());
@@ -297,6 +316,7 @@ void TimingModel::initialize_trace_writer() {
     structured_trace_->write_thread_metadata(kHardwarePid, kCacheTid, "Cache", 7);
     structured_trace_->write_thread_metadata(kHardwarePid, kWritebackTid, "Writeback", 8);
     structured_trace_->write_thread_metadata(kHardwarePid, kPanicTid, "Panic", 9);
+    structured_trace_->write_thread_metadata(kHardwarePid, kSharedMemTid, "Shared Memory", 10);
 
     structured_trace_->write_process_metadata(kCounterPid, "Counters");
     structured_trace_->write_thread_metadata(kCounterPid, 1, "Timing Counters", 0);
@@ -310,6 +330,9 @@ bool TimingModel::pipeline_drained() const {
            !div_->current_busy() && !div_->current_has_result() &&
            !tlookup_->current_busy() && !tlookup_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
+           !shared_mem_unit_->current_busy() &&
+           !shared_mem_unit_->current_has_result() &&
+           shared_mem_fifo_.current_empty() &&
            coalescing_->is_idle() &&
            cache_->is_idle() &&
            mem_if_->is_idle() &&
@@ -323,6 +346,9 @@ bool TimingModel::execution_units_drained() const {
            !div_->current_busy() && !div_->current_has_result() &&
            !tlookup_->current_busy() && !tlookup_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
+           !shared_mem_unit_->current_busy() &&
+           !shared_mem_unit_->current_has_result() &&
+           shared_mem_fifo_.current_empty() &&
            !wb_arbiter_->next_busy();
 }
 
@@ -333,6 +359,13 @@ void TimingModel::commit_cross_stage_fifos() {
     // stage_push gating (the RTL wr_en && !stall AND-gate), not at the FIFO
     // commit.
     addr_gen_fifo_.commit();
+    // SECOND cross-stage AGU FIFO -- the shared-memory path. Same commit
+    // discipline as addr_gen_fifo_; producer (LdStUnit) gates its push on
+    // !writeback_stall, consumer (SharedMemoryUnit) stages pops
+    // unconditionally on its pop decision. On a stalled cycle the producer's
+    // commit_all() is gated so it re-stages the push next cycle; this FIFO
+    // commit is ungated and applies any staged pop, draining normally.
+    shared_mem_fifo_.commit();
     // Cross-stage memory completion FIFOs. FixedLatencyMemory stages pushes
     // from its evaluate-time response drain; cache.handle_responses stages
     // pops earlier in the same tick. The pop-then-push atomicity here lets
@@ -359,18 +392,22 @@ void TimingModel::discard_writeback_results() {
     // fresh ({valid:false} when idle) and commit() flips it, so a stale result
     // drains in at most two panic cycles with no explicit discard.
     //
-    // The gather buffer and the divide unit DO retain state (the gather
-    // buffer's release and the divide's completion FIFO do not self-clear), so
-    // both must be drained here. Each consume_result() stages a release/pop
-    // via a backward wire that the source's commit() (run later this panic
-    // tick) applies, so one entry drains per panic cycle — and the wb_arbiter
-    // does not run in the panic branch, so nothing else consumes them.
-    // current_has_result() is committed state, so the drain converges.
+    // The gather buffer, the divide unit, and the SharedMemoryUnit DO retain
+    // state (their result_buffer_ / completion FIFO do not self-clear), so
+    // each must be drained here. Each consume_result() stages a
+    // release/pop/drain via a backward wire that the source's commit() (run
+    // later this panic tick) applies, so one entry drains per panic cycle --
+    // and the wb_arbiter does not run in the panic branch, so nothing else
+    // consumes them. current_has_result() is committed state, so the drain
+    // converges.
     if (gather_file_->current_has_result()) {
         gather_file_->consume_result();
     }
     if (div_->current_has_result()) {
         div_->consume_result();
+    }
+    if (shared_mem_unit_->current_has_result()) {
+        shared_mem_unit_->consume_result();
     }
 }
 
@@ -443,6 +480,7 @@ bool TimingModel::tick() {
         div_->evaluate();
         tlookup_->evaluate();
         ldst_->evaluate();
+        shared_mem_unit_->evaluate();
         coalescing_->evaluate();
         // Stage split for the DRAMSim3 backend — fabric-clock half first
         // (drains the request PulseRegs, stages chunk pushes on the
@@ -462,6 +500,7 @@ bool TimingModel::tick() {
         div_->commit();
         tlookup_->commit();
         ldst_->commit();
+        shared_mem_unit_->commit();
         coalescing_->commit();
         cache_->commit();
         mem_if_->commit();
@@ -531,6 +570,7 @@ bool TimingModel::tick() {
     div_->seed_next();
     tlookup_->seed_next();
     ldst_->seed_next();
+    shared_mem_unit_->seed_next();
 
     // Explicit double-buffering for the DecodeStage pending slot.
     // seed_next() copies current_pending_ -> next_pending_ so the
@@ -688,6 +728,15 @@ bool TimingModel::tick() {
     // cmd_in_flight_) state.
     coalescing_->evaluate();
 
+    // SharedMemoryUnit is the consumer of the SECOND cross-stage AGU FIFO
+    // (the shared-memory path); it sits in dataflow parallel to the
+    // coalescing -> cache -> gather-buffer chain. As a writeback source it
+    // must honor the writeback-stall freeze; its commit (below) is
+    // self-gated identically to the gather buffer's. Placed alongside
+    // coalescing in the sweep so its consume-from-FIFO step runs in the
+    // same back-to-front position as the global-memory consumer.
+    shared_mem_unit_->evaluate();
+
     // REGISTERED opcoll->unit edge — each unit's evaluate() pulls
     // opcoll_->current_output() and self-selects by target_unit; no
     // tick-level dispatch glue. Branch resolution stays inside
@@ -754,6 +803,7 @@ bool TimingModel::tick() {
     div_->commit();
     tlookup_->commit();
     ldst_->commit();
+    shared_mem_unit_->commit();
     coalescing_->commit();
     cache_->commit();
     mem_if_->commit();
@@ -814,12 +864,12 @@ bool TimingModel::tick() {
         gather_file_->flush();
         wb_arbiter_->flush();
         branch_tracker_.reset();
-        // The cross-stage addr-gen FIFO is intentionally NOT cleared here.
-        // The panic controller's step-2 drain polls
-        // execution_units_drained() — which checks
-        // ldst_->current_fifo_empty() — until quiescent, so any in-flight
-        // entries naturally drain during the panic-branch ticks that
-        // follow.
+        // The cross-stage AGU FIFOs (addr_gen_fifo_ and shared_mem_fifo_) are
+        // intentionally NOT cleared here. The panic controller's step-2 drain
+        // polls execution_units_drained() -- which checks
+        // ldst_->current_fifo_empty() AND shared_mem_fifo_.current_empty() --
+        // until quiescent, so any in-flight entries naturally drain during
+        // the panic-branch ticks that follow.
         pending_panic_flush_.reset();
     }
 
@@ -1251,6 +1301,36 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                            snapshot.cycle);
     }
 
+    // Shared Memory hardware track. Emits a busy slice while the
+    // SharedMemoryUnit holds an in-flight access; the slice carries the
+    // active warp, cycles remaining (bram_latency + bank_conflict_degree
+    // countdown), and the shared FIFO depth so the track shows both unit
+    // occupancy and queueing.
+    if (shared_mem_unit_->busy()) {
+        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)}};
+        if (auto w = shared_mem_unit_->active_warp()) {
+            args.emplace_back("warp", static_cast<uint64_t>(*w));
+        }
+        args.emplace_back("cycles_remaining",
+                          static_cast<uint64_t>(
+                              shared_mem_unit_->current_cycles_remaining()));
+        args.emplace_back("shared_fifo_depth",
+                          static_cast<uint64_t>(shared_mem_fifo_.current_size()));
+        update_track_slice(hardware_trace_slices_[10], kHardwarePid,
+                           kSharedMemTid,
+                           "shared_mem:" +
+                               (shared_mem_unit_->active_warp()
+                                    ? std::to_string(*shared_mem_unit_->active_warp())
+                                    : std::string("-")) +
+                               ":" +
+                               std::to_string(
+                                   shared_mem_unit_->current_cycles_remaining()),
+                           "busy", args, snapshot.cycle);
+    } else {
+        update_track_slice(hardware_trace_slices_[10], kHardwarePid,
+                           kSharedMemTid, "", "", {}, snapshot.cycle);
+    }
+
     structured_trace_->write_counter("active_warps", snapshot.cycle, kCounterPid, 1,
                                      {{"value", static_cast<uint64_t>(snapshot.active_warps)}});
     structured_trace_->write_counter("opcoll_busy", snapshot.cycle, kCounterPid, 1,
@@ -1416,7 +1496,8 @@ void TimingModel::finalize_trace() {
     }
     const int tids[kHardwareTrackCount] = {
         kOpcollTid, kAluTid, kMulTid, kDivTid, kTlookupTid,
-        kLdstTid, kCoalescerTid, kCacheTid, kWritebackTid, kPanicTid
+        kLdstTid, kCoalescerTid, kCacheTid, kWritebackTid, kPanicTid,
+        kSharedMemTid
     };
     for (size_t i = 0; i < hardware_trace_slices_.size(); ++i) {
         flush_track_slice(hardware_trace_slices_[i], kHardwarePid, tids[i], end_cycle);

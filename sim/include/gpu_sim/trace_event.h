@@ -42,6 +42,13 @@ struct TraceEvent {
     std::array<uint8_t, WARP_SIZE> mem_size{};
     bool is_load = false;
     bool is_store = false;
+    // Shared-memory (scratchpad) access flags. Set by the functional model on
+    // SHLD/SHST execute. Distinct from is_load/is_store so the global-memory
+    // coalescer/cache are NOT invoked for shared-memory ops; instead the AGU
+    // (LdStUnit) routes the push to the SECOND cross-stage FIFO
+    // (TimingModel::shared_mem_fifo_) consumed by SharedMemoryUnit.
+    bool is_shared_load = false;
+    bool is_shared_store = false;
 
     // Branch info
     bool is_branch = false;

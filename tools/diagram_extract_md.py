@@ -32,6 +32,7 @@ MODULES: list[tuple[str, str]] = [
     # Memory subsystem.
     ("CoalescingUnit",          "Memory"),
     ("LoadGatherBufferFile",    "Memory"),
+    ("SharedMemoryUnit",        "Memory"),
     ("L1Cache",                 "Memory"),
     ("ExternalMemoryInterface", "Memory"),
     # Writeback.
@@ -49,6 +50,7 @@ ALIAS_PATTERNS_RAW: list[tuple[str, str]] = [
     # Canonical PascalCase identifiers.
     (r"\bExternalMemoryInterface\b", "ExternalMemoryInterface"),
     (r"\bLoadGatherBufferFile\b",    "LoadGatherBufferFile"),
+    (r"\bSharedMemoryUnit\b",        "SharedMemoryUnit"),
     (r"\bBranchShadowTracker\b",     "BranchShadowTracker"),
     (r"\bWritebackArbiter\b",        "WritebackArbiter"),
     (r"\bOperandCollector\b",        "OperandCollector"),
@@ -303,6 +305,18 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # WarpState list).
     19: [
         ("FetchStage", "TimingModel", "COMBINATIONAL", "instr_buffer flush"),
+    ],
+    # Row 20: second cross-stage AGU FIFO (LdStUnit ⇄ SharedMemoryUnit) plus
+    # the SharedMemoryUnit result edge to the writeback arbiter and the
+    # writeback-stall back-edge. Same shape as the global LD/ST path: forward
+    # REGISTERED data on the FIFO and the unit→arbiter result, backward
+    # COMBINATIONAL writeback stall from the arbiter, and a panic drained-
+    # query REGISTERED back-channel to PanicController.
+    20: [
+        ("LdStUnit",         "SharedMemoryUnit", "REGISTERED",    "shared_mem FIFO"),
+        ("SharedMemoryUnit", "WritebackArbiter", "REGISTERED",    "result"),
+        ("WritebackArbiter", "SharedMemoryUnit", "COMBINATIONAL", "writeback stall"),
+        ("SharedMemoryUnit", "PanicController",  "REGISTERED",    "drained"),
     ],
 }
 

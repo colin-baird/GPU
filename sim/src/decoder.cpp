@@ -301,6 +301,39 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
         d.imm = isa::imm_i(instruction);
         break;
 
+    // ---- SHLD (custom-2): shared-memory load ----
+    // I-type encoding mirroring OP_LOAD so the AGU's address math (rs1 + imm)
+    // is reused unchanged. Routes to ExecUnit::LDST; the AGU push target FIFO
+    // is selected downstream by the is_shared_load trace flag. Only the 32-bit
+    // word width (funct3 = FUNCT3_SHW = 0x2) is defined; all other funct3
+    // values decode as INVALID and are reserved for future sub-word widths.
+    case isa::OP_SHLD:
+        if (f3 != isa::FUNCT3_SHW) {
+            d.type = InstructionType::INVALID;
+            break;
+        }
+        d.type = InstructionType::SHARED_LOAD;
+        d.target_unit = ExecUnit::LDST;
+        d.has_rd = true;
+        d.num_src_regs = 1;
+        d.imm = isa::imm_i(instruction);
+        break;
+
+    // ---- SHST (custom-3): shared-memory store ----
+    // S-type encoding mirroring OP_STORE so the AGU's address math (rs1 +
+    // imm_s) and rs2 read are reused unchanged.
+    case isa::OP_SHST:
+        if (f3 != isa::FUNCT3_SHW) {
+            d.type = InstructionType::INVALID;
+            break;
+        }
+        d.type = InstructionType::SHARED_STORE;
+        d.target_unit = ExecUnit::LDST;
+        d.has_rd = false;
+        d.num_src_regs = 2;
+        d.imm = isa::imm_s(instruction);
+        break;
+
     default:
         d.type = InstructionType::INVALID;
         break;

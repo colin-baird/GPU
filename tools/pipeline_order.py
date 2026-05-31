@@ -48,6 +48,7 @@ MODULE_ORDER: tuple[str, ...] = (
     "LdStUnit",
     "CoalescingUnit",
     "LoadGatherBufferFile",
+    "SharedMemoryUnit",
     "L1Cache",
     "ExternalMemoryInterface",
     "WritebackArbiter",

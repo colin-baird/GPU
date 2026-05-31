@@ -133,6 +133,22 @@ SRA      r5, r5, FRAC_BITS # fixed-point shift
 ADD      r3, r3, r5        # r3 = interpolated result
 ```
 
+### 2.4 Custom Extension: Shared Memory Access
+
+Two custom instructions provide GPR-to/from-scratchpad word access for the per-SM shared-memory scratchpad (§5.7). They occupy the RISC-V `custom-2` and `custom-3` opcode spaces and reuse the standard load/store encodings so that the existing address-generation datapath (`rs1 + imm`) and immediate decoders carry them with no new field logic.
+
+| Instr  | Opcode (custom)              | Format | `funct3`         | Semantics |
+|--------|------------------------------|--------|------------------|-----------|
+| `SHLD` | `0b1011011` (custom-2, 0x5B) | I-type | `0x2` (`FUNCT3_SHW`) | `rd ← shmem[rs1 + imm_i]` |
+| `SHST` | `0b1111011` (custom-3, 0x7B) | S-type | `0x2` (`FUNCT3_SHW`) | `shmem[rs1 + imm_s] ← rs2` |
+
+- **Word-only, 4-byte aligned.** The effective address `rs1 + imm` is a **byte address** (identical in form to a global `LW`/`SW`); the low two bits are masked at the scratchpad backend. Sub-word widths (`funct3 ≠ 0x2`) are **reserved** and decode as illegal.
+- **GPR-only.** `SHLD` writes `rd` in the GPRF; `SHST` reads `rs2` from the GPRF. The accumulator file is not involved.
+- **Per-SM scope.** A single scratchpad is shared by all resident warps on the SM (see §5.7); cross-warp race conditions are the program's responsibility (the same caveat that already applies to global memory in this single-SM design).
+- **No synchronization primitive in Phase 1.** Barrier hardware remains a Phase-1 exclusion (§10). Cross-warp ordering must be enforced by the program structure (e.g. a kernel-level handoff via ECALL + relaunch).
+- **Pipeline routing.** Both instructions target `ExecUnit::LDST` and share the address-generation stage with global `LW`/`SW`. After address generation the AGU routes the entry by trace flag to a SECOND decoupling FIFO (`shared_mem_fifo_`), distinct from the global `addr_gen_fifo_`. The two LDST FIFOs share the AGU's single in-flight slot (so a global and a shared op are never mid-address-generation simultaneously) and share the scheduler's `unit_busy_[LDST]` addr-gen-spacing countdown; the FIFO-occupancy gate is per-FIFO.
+- **Operand collection.** Standard 2-operand gather: `SHLD` reads `rs1` (1 source); `SHST` reads `rs1` and `rs2` (2 sources). 1 operand-collector cycle, identical to global `LW`/`SW`.
+
 ---
 
 ## 3. Warp and Thread Configuration
@@ -603,6 +619,38 @@ The DRAMSim3 backend models four effects the fixed-latency backend ignores:
 
 The two backends share `MemoryResponse` semantics so the cache code is agnostic to which is selected.
 
+### 5.7 Shared Memory / Scratchpad
+
+A small **per-SM scratchpad** backs the `SHLD` / `SHST` instructions (§2.4). It is on-chip BRAM with no MSHRs, no external-memory path, and no coherence hardware -- a pure low-latency banked SRAM staging area for tiled compute (matmul tiles, softmax staging, etc.).
+
+| Parameter                       | Default | Notes                                                                                       |
+|---------------------------------|---------|---------------------------------------------------------------------------------------------|
+| Size (`shared_mem_size_words`)  | 4096    | 32-bit words. Default = 16 KB.                                                              |
+| Banks (`shared_mem_banks`)      | 32      | Power-of-two, ≤ `WARP_SIZE`. `bank = (byte_addr >> 2) & (banks - 1)`.                       |
+| BRAM latency (`shared_mem_bram_latency_cycles`) | 1 | Fixed per-warp cycles added on top of bank-conflict serialization.            |
+| Decoupling FIFO depth (`shared_mem_fifo_depth`) | 4 | The second AGU FIFO. Mirrors `addr_gen_fifo_depth` for the global path.       |
+
+**Word/bank mapping.** Word index = `byte_addr >> 2`; bank index = `word & (banks - 1)`. With 32 banks consecutive words fall in consecutive banks, so a stride-1 access pattern hits all 32 banks exactly once and serializes in one cycle.
+
+**Per-SM scope.** A single backing store is shared by all resident warps. Stores from one warp become visible to a later load from a different warp through the same scratchpad. Cross-warp race conditions are the program's responsibility -- the same caveat that applies to global memory in this single-SM design.
+
+**Bank-conflict serialization (the dominant timing behavior).** Given the 32 per-lane byte addresses of a warp's access, the unit drains them iteratively under a residual-mask leader-election loop, **broadcast-aware and bank-parallel**:
+
+- Initially every lane is "residual".
+- Each cycle, the unit serves **one distinct word per bank** (up to `banks` words in parallel) plus, for every served bank, every other residual lane that reads the **same word** as that bank's leader (broadcast merge). Lanes whose bank is already claimed this cycle but whose word differs stay residual and are deferred.
+- Total **bank-conflict-degree** of the access = the maximum (over banks) of distinct words mapping to that bank, after broadcast merging. Conflict-free or fully-broadcast = 1; all-lanes-same-bank-distinct-words = 32.
+- Total per-warp unit occupancy = `shared_mem_bram_latency_cycles + bank_conflict_degree`.
+
+A pure helper (`bank_conflict_degree(addresses, banks)`) is the single source of truth shared by the per-cycle drain, the `Stats::shared_mem_conflict_histogram[]`, and any future trace classification -- so the three views cannot drift.
+
+**Second decoupling FIFO.** The AGU (`LdStUnit`) routes each completed address-gen entry to one of two cross-stage FIFOs by trace flag: the existing `addr_gen_fifo_` for global `is_load`/`is_store`, and a SECOND `shared_mem_fifo_` for `is_shared_load`/`is_shared_store`. The `SharedMemoryUnit` consumes `shared_mem_fifo_`, runs the residual-mask drain, and (for `SHLD`) holds a 32-lane writeback packet for the writeback arbiter. The two FIFOs are independent peers of the AGU; the scheduler gates each issue against the matching FIFO's occupancy.
+
+**Writeback path.** The `SharedMemoryUnit` registers as a SECOND `ExecUnit::LDST` source on the writeback arbiter (alongside the global gather-buffer file). When both LDST sources present a result on the same cycle, the arbiter deterministically picks one (the global gather-buffer wins by registration order); the loser holds for one cycle (its `consume_result()` is a pure read, so re-presenting next cycle is sound) and retires the cycle after. The held loser is bounded -- each LDST source is independently rate-limited by its own backend.
+
+**No fault path.** Out-of-range addresses are clamp-tolerant (out-of-range reads return 0; out-of-range writes are silently dropped), mirroring `LookupTable`. Misaligned addresses are required by the ISA to be naturally aligned (§2.1); the simulator masks the low two bits on access.
+
+**No synchronization primitive.** Barrier hardware (`__syncthreads` analog) remains a Phase-1 exclusion (§10). A future Phase-2 addition would naturally pair with the scratchpad; for Phase 1, software must structure work so that cross-warp ordering is not required, or rely on a kernel-level handoff.
+
 ---
 
 ## 6. Host Interface and Kernel Launch
@@ -781,7 +829,7 @@ The following features are explicitly deferred:
 
 | Feature                          | Reason for deferral                                                   |
 |----------------------------------|-----------------------------------------------------------------------|
-| Shared memory / scratchpad       | Requires banked SRAM, bank conflict handling, barrier hardware        |
+| Barriers / cross-warp synchronization | The Phase 1 scratchpad (§5.7) exposes `SHLD`/`SHST` for inter-warp data exchange but no `__syncthreads`-style barrier. Software must structure work so cross-warp ordering is not required, or use a kernel-level handoff |
 | Floating point                   | Integer-only is sufficient for quantized inference                    |
 | Special function units (SFU)     | Replaced by lookup tables                                            |
 | Divergence handling / reconvergence stack | Adds significant control complexity                         |

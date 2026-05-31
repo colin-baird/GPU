@@ -23,14 +23,19 @@ public:
     void flush();
 
     // Register writeback sources. Sources are classified by the arbiter at
-    // evaluate() time. The LoadGatherBufferFile (get_type()==LDST) is the only
-    // variable-latency source. The DivideUnit (get_type()==DIVIDE) is a
+    // evaluate() time. Two sources report get_type()==LDST (variable
+    // latency): the LoadGatherBufferFile (global-memory loads) and the
+    // SharedMemoryUnit (shared-memory loads). When more than one LDST source
+    // presents a result on the same cycle, a deterministic single-winner
+    // pick takes the first by registration order; the loser HOLDS its
+    // result (consume_result() is a pure read on both LDST sources) and
+    // retires next cycle. The DivideUnit (get_type()==DIVIDE) is a
     // RESERVED-slot writeback: it reserves a worst-case bitmap slot at issue
     // exactly like a fixed unit, but buffers early-finished results in a
     // completion FIFO that can drain into an idle port ahead of the reserved
-    // slot. ALU/MULTIPLY/TLOOKUP are the fixed-latency units. Priority lattice:
-    // Load > {reserved fixed writeback, due divide} > opportunistic divide
-    // drain (see evaluate()).
+    // slot. ALU/MULTIPLY/TLOOKUP are the fixed-latency units. Priority
+    // lattice: Load (single winner among LDST sources) > {reserved fixed
+    // writeback, due divide} > opportunistic divide drain (see evaluate()).
     void add_source(ExecutionUnit* unit);
 
     // The writeback that happened this cycle (for stats/trace).
@@ -59,8 +64,8 @@ public:
     // divide whose reserved slot is this cycle) must hold. (A divide no longer
     // preempts a fixed unit — it buffers in its completion FIFO instead — so
     // there is no divide-induced stall; a merely-buffered, not-due divide
-    // front is not a loser.) Every issue/execute stage (the five units,
-    // OperandCollector) reads this at the top of commit() and self-gates; the
+    // front is not a loser.) Every issue/execute stage and OperandCollector
+    // reads this at the top of commit() and self-gates; the
     // WarpScheduler reads it at the top of evaluate() (early-return) and also
     // gates commit(). The displaced due writeback retries the next logical
     // cycle. The arbiter is sequenced FIRST in the evaluate sweep so the

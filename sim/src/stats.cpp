@@ -115,6 +115,22 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     }
     out << "\n";
 
+    out << "--- Shared Memory ---\n";
+    out << "Shared mem loads:          " << shared_mem_loads << "\n";
+    out << "Shared mem stores:         " << shared_mem_stores << "\n";
+    out << "Bank conflict extra cycles:" << shared_mem_bank_conflicts << "\n";
+    {
+        uint64_t total_accesses_hist = 0;
+        for (uint64_t c : shared_mem_conflict_histogram) total_accesses_hist += c;
+        out << "Bank-conflict degree hist: " << total_accesses_hist << " accesses\n";
+        for (uint32_t n = 0; n < WARP_SIZE; ++n) {
+            if (shared_mem_conflict_histogram[n] == 0) continue;
+            out << "  degree " << std::setw(2) << (n + 1) << ":             "
+                << shared_mem_conflict_histogram[n] << "\n";
+        }
+    }
+    out << "\n";
+
     out << "--- Writeback ---\n";
     out << "Fixed WB preempted cycles: " << fixed_writeback_preempted_cycles << "\n";
     out << "Divide opportunistic drains: " << divide_opportunistic_drain_count << "\n";
@@ -207,6 +223,17 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"write_ack_pin_stall_cycles\": " << write_ack_pin_stall_cycles << ",\n";
     out << "  \"write_throttle_stall_cycles\": " << write_throttle_stall_cycles << ",\n";
     out << "  \"write_buffer_port_conflict_cycles\": " << write_buffer_port_conflict_cycles << ",\n";
+
+    // Shared memory
+    out << "  \"shared_mem_loads\": " << shared_mem_loads << ",\n";
+    out << "  \"shared_mem_stores\": " << shared_mem_stores << ",\n";
+    out << "  \"shared_mem_bank_conflicts\": " << shared_mem_bank_conflicts << ",\n";
+    out << "  \"shared_mem_conflict_histogram\": [";
+    for (uint32_t n = 0; n < WARP_SIZE; ++n) {
+        if (n > 0) out << ", ";
+        out << shared_mem_conflict_histogram[n];
+    }
+    out << "],\n";
 
     // Writeback
     out << "  \"fixed_writeback_preempted_cycles\": "

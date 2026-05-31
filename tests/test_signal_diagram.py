@@ -62,13 +62,14 @@ class SignalDiagramTests(unittest.TestCase):
         )
 
     def test_module_count(self) -> None:
-        # 5 PipelineStage subclasses + 6 leaf ExecutionUnit subclasses +
-        # 7 standalone modules = 18.
+        # 5 PipelineStage subclasses + 7 leaf ExecutionUnit subclasses +
+        # 7 standalone modules = 19. The 7 ExecutionUnits include
+        # SharedMemoryUnit (the per-SM scratchpad backend).
         self.assertFalse(
             self.ast_result.errors,
             f"AST extractor reported errors: {self.ast_result.errors}",
         )
-        self.assertEqual(len(self.ast_result.modules), 18)
+        self.assertEqual(len(self.ast_result.modules), 19)
 
     def test_module_set_matches_markdown(self) -> None:
         ast_names = {m.name for m in self.ast_result.modules}

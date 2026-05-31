@@ -51,9 +51,11 @@ enum class InstructionType : uint8_t {
     MUL,
     DIV,
     VDOT8,
-    MOV_G2A,   // GPR -> accumulator move (custom-0 funct7=0x01)
-    MOV_A2G,   // accumulator -> GPR move (custom-0 funct7=0x02)
+    MOV_G2A,        // GPR -> accumulator move (custom-0 funct7=0x01)
+    MOV_A2G,        // accumulator -> GPR move (custom-0 funct7=0x02)
     TLOOKUP,
+    SHARED_LOAD,    // GPR <- shmem[rs1 + imm_i] (custom-2 funct3=0x2)
+    SHARED_STORE,   // shmem[rs1 + imm_s] <- rs2 (custom-3 funct3=0x2)
     ECALL,
     EBREAK,
     CSR,

@@ -9,7 +9,8 @@ FunctionalModel::FunctionalModel(const SimConfig& config)
     : config_(config),
       memory_(config.external_memory_size_bytes),
       instr_mem_(config.instruction_mem_size_bytes),
-      lookup_table_(config.lookup_table_entries) {
+      lookup_table_(config.lookup_table_entries),
+      shared_mem_(config.shared_mem_size_words) {
     init_kernel(config);
 }
 
@@ -25,6 +26,9 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     // a VDOT8 accumulation chain begins from a known-zero state unless software
     // first writes it via MOV_G2A.
     accum_file_.reset();
+    // The per-SM scratchpad has no kernel-argument seeding either; it starts
+    // cleared so a SHLD before any SHST returns 0.
+    shared_mem_.reset();
 
     for (uint32_t w = 0; w < MAX_WARPS; ++w) {
         if (w < config.num_warps) {
@@ -39,6 +43,7 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
 void FunctionalModel::reset() {
     reg_file_.reset();
     accum_file_.reset();
+    shared_mem_.reset();
     panicked_ = false;
     panic_warp_ = 0;
     panic_cause_ = 0;
@@ -211,6 +216,37 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             evt.tlookup_indices[lane] = index;
             evt.is_tlookup = true;
             result = lookup_table_.read(index);
+            break;
+        }
+
+        case InstructionType::SHARED_LOAD: {
+            // SHLD: byte-addressed scratchpad load. Effective address is
+            // rs1 + imm_i; SharedMemory::read32() masks the low two bits, so a
+            // misaligned address silently maps to its containing word — the
+            // ISA requires 4-byte alignment. The byte address is recorded in
+            // mem_addresses[] for the SharedMemoryUnit's bank-conflict
+            // analysis (bank = (addr >> 2) & (banks-1)); mem_size is 4. The
+            // is_shared_load flag (not is_load) is what the AGU routes on, so
+            // the global coalescer never sees this op.
+            uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
+            evt.mem_addresses[lane] = addr;
+            evt.mem_size[lane] = 4;
+            evt.is_shared_load = true;
+            result = shared_mem_.read32(addr);
+            break;
+        }
+
+        case InstructionType::SHARED_STORE: {
+            // SHST: byte-addressed scratchpad store. Effective address is
+            // rs1 + imm_s; SharedMemory::write32() masks the low two bits.
+            // Out-of-bounds writes are silently dropped. The is_shared_store
+            // flag routes the AGU push to the shared-memory FIFO.
+            uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
+            evt.mem_addresses[lane] = addr;
+            evt.store_data[lane] = rs2_val;
+            evt.mem_size[lane] = 4;
+            evt.is_shared_store = true;
+            shared_mem_.write32(addr, rs2_val);
             break;
         }
 

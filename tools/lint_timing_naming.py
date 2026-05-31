@@ -183,6 +183,7 @@ TIMING_MODULES: set[str] = {
     "LdStUnit",
     "CoalescingUnit",
     "LoadGatherBufferFile",
+    "SharedMemoryUnit",
     "L1Cache",
     "ExternalMemoryInterface",
     "FixedLatencyMemory",

@@ -26,6 +26,7 @@ add_library(gpu_sim_lib
     src/timing/divide_unit.cpp
     src/timing/tlookup_unit.cpp
     src/timing/ldst_unit.cpp
+    src/timing/shared_memory_unit.cpp
     src/timing/writeback_arbiter.cpp
     src/timing/mshr.cpp
     src/timing/cache.cpp

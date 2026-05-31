@@ -2,24 +2,24 @@
 
 This repository contains a from-scratch GPU design aimed at FPGA implementation, plus a C++ performance simulator and runner used to execute and benchmark kernels today. The target machine is a single streaming multiprocessor (SM) that executes 32-thread SIMT warps using RV32IM plus custom instructions for quantized LLM inference.
 
-The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA feasibility: integer-only arithmetic, a single SM, no shared memory, and no divergence handling.
+The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA feasibility: integer-only arithmetic, a single SM, a small per-SM shared-memory scratchpad (no barriers yet), and no divergence handling.
 
 ## Current Scope
 
 - Performance simulator with functional and timing execution modes
 - Backend runner that loads ELF or raw binaries and dispatches them through the simulator
-- RV32IM decode/execute support plus custom `VDOT8`, `MOV_G2A`/`MOV_A2G` (accumulator moves), and `TLOOKUP` instructions
+- RV32IM decode/execute support plus custom `VDOT8`, `MOV_G2A`/`MOV_A2G` (accumulator moves), `TLOOKUP`, and `SHLD`/`SHST` (per-SM shared-memory load/store)
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
 - Workload-style benchmarks for `matmul`, `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
 
 ## Architecture At A Glance
 
-- **ISA:** RV32IM + `VDOT8` (+ `MOV_G2A`/`MOV_A2G` accumulator moves) + `TLOOKUP`
+- **ISA:** RV32IM + `VDOT8` (+ `MOV_G2A`/`MOV_A2G` accumulator moves) + `TLOOKUP` + `SHLD`/`SHST` (shared-memory load/store)
 - **Pipeline:** Fetch -> Decode -> Issue -> Operand Collect -> Dispatch -> Execute -> Writeback
 - **Warps:** 32 threads per warp, with 4-8 resident warps parameterized in config
 - **Execution units:** ALU, pipelined multiply/`VDOT8`, iterative divide, LD/ST, `TLOOKUP`
-- **Memory system:** direct-mapped L1 data cache, write-through/write-allocate policy, MSHRs, and address coalescing. External DRAM is modeled by one of two swappable backends — a fixed-latency stub (default for unit tests) and a DRAMSim3 model of the DE-10 Nano DDR3-800 target (default for benchmarks). See `sim/configs/dram/DDR3_4Gb_x16_800.ini` for the canonical config.
+- **Memory system:** direct-mapped L1 data cache, write-through/write-allocate policy, MSHRs, and address coalescing. External DRAM is modeled by one of two swappable backends — a fixed-latency stub (default for unit tests) and a DRAMSim3 model of the DE-10 Nano DDR3-800 target (default for benchmarks). See `sim/configs/dram/DDR3_4Gb_x16_800.ini` for the canonical config. Also a per-SM **shared-memory scratchpad** (32-bank on-chip BRAM) reached via the `SHLD`/`SHST` instructions; warp accesses serialize on bank conflicts and are broadcast-merged for same-word reads.
 - **Host/program model:** runner loads programs and optional data/lookup-table images, then executes via the `perf_sim` backend
 
 The architectural source of truth is [`resources/gpu_architectural_spec.md`](resources/gpu_architectural_spec.md).
@@ -199,6 +199,10 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--start-pc=<N>`
 - `--memory-backend=<fixed|dramsim3>` (default `fixed` for the runner; benchmarks default to `dramsim3`)
 - `--dramsim3-config-path=<file.ini>` (required when `--memory-backend=dramsim3`)
+- `--shared-mem-size-words=<N>` (default 4096; size of the per-SM scratchpad)
+- `--shared-mem-fifo-depth=<N>` (default 4; depth of the second decoupling FIFO between the AGU and `SharedMemoryUnit`)
+- `--shared-mem-banks=<N>` (default 32; must be a power of two and ≤ `WARP_SIZE`)
+- `--shared-mem-bram-latency-cycles=<N>` (default 1; fixed BRAM latency added on top of bank-conflict serialization)
 
 Structured trace output written via `--trace-file` is suitable for Chrome trace viewers and Perfetto. For a complete reference — track layout, slice coalescing, instant-event schema, counter track catalog, and the `Stats` performance-counter fields — see [`resources/trace_and_perf_counters.md`](resources/trace_and_perf_counters.md).
 

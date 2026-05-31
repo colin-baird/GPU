@@ -21,6 +21,8 @@ static constexpr uint32_t OP_SYSTEM   = 0b1110011;
 // Custom opcodes
 static constexpr uint32_t OP_VDOT8    = 0b0001011;  // custom-0
 static constexpr uint32_t OP_TLOOKUP  = 0b0101011;  // custom-1
+static constexpr uint32_t OP_SHLD     = 0b1011011;  // custom-2 (SHLD: shared-memory load)
+static constexpr uint32_t OP_SHST     = 0b1111011;  // custom-3 (SHST: shared-memory store)
 
 // custom-0 (OP_VDOT8) funct7 variants. funct3 is 0x00 for all. funct7 values
 // beyond these are reserved for future accumulator operations (e.g. direct
@@ -28,6 +30,13 @@ static constexpr uint32_t OP_TLOOKUP  = 0b0101011;  // custom-1
 static constexpr uint32_t FUNCT7_VDOT8   = 0x00;  // acc[rd&0xF] += dot8(rs1,rs2)
 static constexpr uint32_t FUNCT7_MOV_G2A = 0x01;  // acc[rd&0xF] <- gpr[rs1]
 static constexpr uint32_t FUNCT7_MOV_A2G = 0x02;  // gpr[rd] <- acc[rs1&0xF]
+
+// custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3. Only the 32-bit word width
+// (FUNCT3_SHW = 0x2) is defined; other funct3 values decode as INVALID and are
+// reserved for future sub-word access widths. SHLD is an I-type encoding (imm_i,
+// rs1 -> rd); SHST is an S-type encoding (imm_s, rs1, rs2). Effective address
+// is a byte address (rs1 + imm), required to be 4-byte aligned.
+static constexpr uint32_t FUNCT3_SHW = 0x2;
 
 // funct7 values
 static constexpr uint32_t FUNCT7_BASE  = 0x00;

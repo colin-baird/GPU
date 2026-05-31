@@ -16,6 +16,7 @@
 #include "gpu_sim/timing/divide_unit.h"
 #include "gpu_sim/timing/tlookup_unit.h"
 #include "gpu_sim/timing/ldst_unit.h"
+#include "gpu_sim/timing/shared_memory_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
 #include "gpu_sim/timing/memory_interface.h"
 #include "gpu_sim/timing/dramsim3_memory.h"
@@ -110,6 +111,11 @@ private:
     std::unique_ptr<DivideUnit> div_;
     std::unique_ptr<TLookupUnit> tlookup_;
     std::unique_ptr<LdStUnit> ldst_;
+    // Shared-memory (scratchpad) backend. Pops the second cross-stage FIFO
+    // (shared_mem_fifo_) and serializes warp accesses by bank conflict; the
+    // load writeback joins the writeback arbiter as a second LDST-typed
+    // source alongside the global gather-buffer file.
+    std::unique_ptr<SharedMemoryUnit> shared_mem_unit_;
 
     // Memory system
     std::unique_ptr<ExternalMemoryInterface> mem_if_;
@@ -172,6 +178,14 @@ private:
     // lands on the resumed cycle. Borrowed pattern: WarpState[] is owned
     // by TimingModel and passed by reference.
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo_;  // timing-naming-allow: cross-stage FIFO committed by commit_cross_stage_fifos() (dedicated ungated pass, distinct from any per-stage commit_all). The cross-stage role precludes enrollment in a stage's RegisteredStage; the dedicated pass is the lifecycle owner.
+    // SECOND cross-stage AGU FIFO: peer of LdStUnit (producer; routed by the
+    // is_shared_* trace flag) and SharedMemoryUnit (consumer). Same ownership
+    // and commit convention as addr_gen_fifo_; committed in
+    // commit_cross_stage_fifos() (dedicated ungated pass). The AGU's single
+    // pending_entry_ guarantees a global and a shared op are never
+    // mid-address-generation simultaneously, so unit_busy_[LDST] spacing
+    // covers both push paths.
+    RegFifo<AddrGenFIFOEntry> shared_mem_fifo_;  // timing-naming-allow: cross-stage FIFO; same ownership convention as addr_gen_fifo_.
     // Cross-stage memory completion FIFOs. Peers of the memory backend
     // (producer; stages pushes on its evaluate-time response/write-ack
     // drain) and L1Cache (consumer; stages pops in handle_responses()

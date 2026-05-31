@@ -1,0 +1,128 @@
+#pragma once
+
+#include "gpu_sim/timing/execution_unit.h"
+#include "gpu_sim/timing/ldst_unit.h"
+#include "gpu_sim/timing/reg.h"
+#include "gpu_sim/functional/memory.h"
+#include "gpu_sim/stats.h"
+
+namespace gpu_sim {
+
+class WritebackArbiter;
+
+// Number of bank-cycles a warp's 32 word accesses require under a 32-bank
+// scratchpad: the maximum (over banks) of the count of distinct word indices
+// that map to that bank. Lanes reading the SAME word are merged into one
+// access (broadcast), regardless of bank; lanes whose bank is already claimed
+// this cycle but whose word differs stay residual into the next cycle. This
+// is the single source of truth for the bank-conflict-driven serialization
+// cost -- shared by the SharedMemoryUnit per-warp drain, the conflict
+// histogram, and any trace-level "conflict-free" flag, so the three cannot
+// drift. Analog of unique_line_count() in coalescing_unit.h.
+//
+// `num_banks` must be a power of two and <= WARP_SIZE; the caller (the
+// SharedMemoryUnit and config validation) enforces both. Word index is
+// (byte_addr >> 2); bank index is word_idx & (num_banks - 1).
+uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
+                              uint32_t num_banks);
+
+// Per-SM scratchpad backend. Pops one AddrGenFIFOEntry from the cross-stage
+// shared_mem_fifo_ at a time, runs the bank-parallel residual-mask drain
+// (cycles = max distinct words per bank, broadcast-aware) plus a fixed BRAM
+// latency, then either presents a 32-lane gather-style load writeback to the
+// WritebackArbiter (SHLD) or simply releases the slot (SHST). Models the
+// CoalescingUnit's residual-mask loop pattern but keyed on bank instead of
+// cache line.
+//
+// Single in-flight by design: the unit does not pop a second entry until the
+// first's result is fully consumed by the arbiter (loads) or its occupancy
+// countdown elapses (stores). This is the same hold-on-stall discipline used
+// by the other execution units; one in-flight result register suffices
+// because the functional model already computed the 32-lane result on
+// SHLD execute, so there is no per-lane gather-buffer file to maintain.
+class SharedMemoryUnit : public ExecutionUnit, public RegisteredStage {
+public:
+    SharedMemoryUnit(uint32_t num_banks, uint32_t bram_latency_cycles,
+                     Stats& stats);
+
+    bool current_busy() const override { return busy_.current(); }
+
+    void seed_next() override { seed_all(); }
+    void evaluate() override;
+    void commit() override;
+    void reset() override;
+
+    // REGISTERED unit->arbiter edge. A completed SHLD result is held in
+    // result_buffer_ until the arbiter consumes it; consume_result() is a
+    // pure read for the held buffer (same shape as the ALU/MUL/TLOOKUP fixed
+    // units). SHST occupies cycles but never produces a writeback.
+    bool current_has_result() const override;
+    WritebackEntry consume_result() override;
+
+    // The unit's writeback source-type. Returns LDST so the arbiter
+    // classifies the SharedMemoryUnit alongside the load gather buffer file
+    // for LDST-typed source arbitration. The arbiter's deterministic
+    // single-winner pick across LDST sources covers the global gather +
+    // shared-memory case.
+    ExecUnit get_type() const override { return ExecUnit::LDST; }
+
+    // Cross-stage shared-memory FIFO back-pointer. TimingModel hands a
+    // pointer to its RegFifo<AddrGenFIFOEntry> shared_mem_fifo_ here at
+    // construction. nullptr-tolerant for unit tests.
+    void set_shared_mem_fifo(RegFifo<AddrGenFIFOEntry>* fifo) {
+        shared_mem_fifo_ = fifo;
+    }
+    // Back-pointer to the producer LdStUnit. evaluate() reads the cross-stage
+    // FIFO front through LdStUnit's REGISTERED accessor (current_shared_fifo_*),
+    // mirroring CoalescingUnit's read of LdStUnit's global addr-gen FIFO
+    // accessors -- so the AST signal-diagram extractor identifies the
+    // LdStUnit -> SharedMemoryUnit cross-stage edge. nullptr-tolerant for
+    // unit tests.
+    void set_ldst_unit(LdStUnit* ldst) { ldst_ = ldst; }
+    void set_writeback_arbiter(WritebackArbiter* arbiter) {
+        wb_arbiter_ = arbiter;
+    }
+
+    // Snapshot/trace accessors. The unit's current pending entry (the warp
+    // being serviced) is exposed for trace classification; nullptr when idle.
+    const AddrGenFIFOEntry* pending_entry() const {
+        return busy_.current() ? &pending_entry_.current() : nullptr;
+    }
+    bool busy() const { return busy_.current(); }
+    uint32_t current_cycles_remaining() const {
+        return cycles_remaining_.current();
+    }
+    std::optional<uint32_t> active_warp() const {
+        if (!busy_.current()) return std::nullopt;
+        return pending_entry_.current().warp_id;
+    }
+
+private:
+    uint32_t num_banks_;            // config
+    uint32_t bram_latency_cycles_;  // config
+    Stats& stats_;                  // back-pointer
+
+    // Iterative carry-forward state. busy_ is true between pop and the cycle
+    // result_buffer_.valid is consumed (loads) or cycles_remaining_ elapses
+    // (stores). cycles_remaining_ holds the remaining drain cycles
+    // (bram_latency + bank_conflict_degree). pending_entry_ records the
+    // warp/decoded/trace metadata; result_buffer_ is populated for loads
+    // when cycles_remaining_ reaches 0.
+    Reg<bool> busy_;
+    Reg<uint32_t> cycles_remaining_;
+    Reg<AddrGenFIFOEntry> pending_entry_;
+    Reg<WritebackEntry> result_buffer_;
+
+    // Per-cycle staged release wire driven by consume_result() when the
+    // arbiter takes the load result; commit() reads .value() and applies the
+    // release (clears result_buffer_, frees busy_). Mirrors the
+    // LoadGatherBufferFile / DivideUnit "release/drain via backward wire"
+    // pattern so consume_result() is a pure read.
+    Wire<bool> next_release_;
+
+    RegFifo<AddrGenFIFOEntry>* shared_mem_fifo_ = nullptr;  // back-pointer
+    LdStUnit* ldst_ = nullptr;                              // back-pointer
+    WritebackArbiter* wb_arbiter_ = nullptr;                // back-pointer
+};
+
+} // namespace gpu_sim

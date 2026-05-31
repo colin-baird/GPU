@@ -54,6 +54,21 @@ void SimConfig::validate() const {
     if (lookup_table_entries < 1) {
         throw std::invalid_argument("lookup_table_entries must be >= 1");
     }
+    if (shared_mem_size_words < 1) {
+        throw std::invalid_argument("shared_mem_size_words must be >= 1");
+    }
+    if (shared_mem_fifo_depth < 1) {
+        // A 0-depth FIFO deadlocks (producer cannot push, consumer cannot pop).
+        throw std::invalid_argument("shared_mem_fifo_depth must be >= 1");
+    }
+    if (shared_mem_banks < 1 || !is_power_of_two(shared_mem_banks) ||
+        shared_mem_banks > WARP_SIZE) {
+        throw std::invalid_argument(
+            "shared_mem_banks must be a power of two in [1, WARP_SIZE]");
+    }
+    if (shared_mem_bram_latency_cycles < 1) {
+        throw std::invalid_argument("shared_mem_bram_latency_cycles must be >= 1");
+    }
     if (external_memory_latency_cycles < 1) {
         throw std::invalid_argument("external_memory_latency_cycles must be >= 1");
     }
@@ -189,6 +204,10 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "write_buffer_depth") config.write_buffer_depth = num;
         else if (key == "max_outstanding_writes") config.max_outstanding_writes = num;
         else if (key == "lookup_table_entries") config.lookup_table_entries = num;
+        else if (key == "shared_mem_size_words") config.shared_mem_size_words = num;
+        else if (key == "shared_mem_fifo_depth") config.shared_mem_fifo_depth = num;
+        else if (key == "shared_mem_banks") config.shared_mem_banks = num;
+        else if (key == "shared_mem_bram_latency_cycles") config.shared_mem_bram_latency_cycles = num;
         else if (key == "external_memory_latency_cycles") config.external_memory_latency_cycles = num;
         else if (key == "external_memory_size_bytes") config.external_memory_size_bytes = num;
         else if (key == "dramsim3_request_fifo_depth") config.dramsim3_request_fifo_depth = num;
@@ -269,6 +288,10 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         else if (key == "write_buffer_depth") write_buffer_depth = num;
         else if (key == "max_outstanding_writes") max_outstanding_writes = num;
         else if (key == "lookup_table_entries") lookup_table_entries = num;
+        else if (key == "shared_mem_size_words") shared_mem_size_words = num;
+        else if (key == "shared_mem_fifo_depth") shared_mem_fifo_depth = num;
+        else if (key == "shared_mem_banks") shared_mem_banks = num;
+        else if (key == "shared_mem_bram_latency_cycles") shared_mem_bram_latency_cycles = num;
         else if (key == "external_memory_latency_cycles") external_memory_latency_cycles = num;
         else if (key == "external_memory_size_bytes") external_memory_size_bytes = num;
         else if (key == "dramsim3_request_fifo_depth") dramsim3_request_fifo_depth = num;

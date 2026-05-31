@@ -17,14 +17,17 @@ void WritebackArbiter::add_source(ExecutionUnit* unit) {
 }
 
 namespace {
-// The only variable-latency source is the LoadGatherBufferFile
-// (get_type()==LDST). Every other source — ALU/MULTIPLY/TLOOKUP AND the
-// DivideUnit — is a reserved-slot writeback on the scheduler's binding
-// bitmap. count_fixed_with_result() / first_fixed_with_result() scan the
-// reserved-slot set EXCLUDING the divide (the divide's "reserved fixed
-// writeback" is detected separately via current_writeback_due()), so the
-// at-most-one-fixed invariant the bitmap guarantees still holds and the
-// divide's bitmap slot is asserted distinct from any fixed unit's.
+// The variable-latency sources (get_type()==LDST) are the
+// LoadGatherBufferFile and the SharedMemoryUnit — both register here as
+// LDST and are picked between by deterministic first-registered-wins;
+// the loser HOLDs and retires the next non-stalled cycle. Every other
+// source — ALU/MULTIPLY/TLOOKUP AND the DivideUnit — is a reserved-slot
+// writeback on the scheduler's binding bitmap. count_fixed_with_result()
+// / first_fixed_with_result() scan the reserved-slot set EXCLUDING the
+// divide (the divide's "reserved fixed writeback" is detected separately
+// via current_writeback_due()), so the at-most-one-fixed invariant the
+// bitmap guarantees still holds and the divide's bitmap slot is asserted
+// distinct from any fixed unit's.
 bool is_ldst(const ExecutionUnit* src) {
     return src->get_type() == ExecUnit::LDST;
 }
@@ -72,12 +75,32 @@ void WritebackArbiter::evaluate() {
     writeback_stall_.reset();
     busy_.reset();
 
-    // Classify sources from committed state.
+    // Classify sources from committed state. There are now TWO LDST-typed
+    // sources: the LoadGatherBufferFile (global-memory loads) and the
+    // SharedMemoryUnit (shared-memory loads). When both present a result on
+    // the same cycle, a deterministic single-winner pick keeps the GPRF port
+    // single-source-per-cycle. Fixed priority: the FIRST registered LDST
+    // source with a result wins this cycle; the loser HOLDS (consume_result()
+    // is a pure read for both sources, so re-presenting next cycle is sound)
+    // and retires the cycle after. This is bounded: each LDST source is
+    // independently rate-limited by its own backend (the gather buffer can
+    // complete at most one writeback per cycle from the cache fill path; the
+    // SharedMemoryUnit holds one result at a time until consumed), so the
+    // backlog cannot grow indefinitely.
+    //
+    // INVARIANT: at most one LDST source retires per cycle; the other defers
+    // by one cycle.
+    //
+    // The priority is encoded by registration order in TimingModel: the
+    // global gather buffer is added BEFORE the SharedMemoryUnit, so the
+    // gather buffer wins when both present.
     ExecutionUnit* ldst = nullptr;
     ExecutionUnit* divide = nullptr;
     for (auto* source : sources_) {
         if (is_ldst(source)) {
-            if (source->current_has_result()) ldst = source;
+            if (source->current_has_result() && ldst == nullptr) {
+                ldst = source;
+            }
         } else if (is_divide(source)) {
             divide = source;  // captured regardless; due-ness checked below
         }

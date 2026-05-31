@@ -104,6 +104,21 @@ struct Stats {
     // write-buffer enqueue port was already claimed this cycle.
     uint64_t write_buffer_port_conflict_cycles = 0;
 
+    // Shared memory (scratchpad).
+    uint64_t shared_mem_loads = 0;
+    uint64_t shared_mem_stores = 0;
+    // Sum over warps of (bank_conflict_degree - 1), i.e. the EXTRA cycles
+    // spent serializing bank conflicts beyond the 1-cycle conflict-free
+    // baseline. A fully conflict-free / fully-broadcast access contributes 0;
+    // an all-same-bank distinct-words access contributes 31.
+    uint64_t shared_mem_bank_conflicts = 0;
+    // Bank-conflict-degree histogram. Index N-1 counts warp accesses whose
+    // degree (= max distinct words per bank, broadcast-aware) was exactly N,
+    // for N in 1..WARP_SIZE. Index 0 = fully coalesced/broadcast (degree 1),
+    // index 31 = worst-case 32-way conflict. Mirrors the shape of
+    // unique_lines_histogram.
+    std::array<uint64_t, WARP_SIZE> shared_mem_conflict_histogram{};
+
     // Writeback. fixed_writeback_preempted_cycles counts cycles a DUE
     // reserved-slot writeback was held off because a higher-priority load took
     // the port. The due writeback is either a fixed-latency unit (ALU/MUL/

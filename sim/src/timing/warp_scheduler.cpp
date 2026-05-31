@@ -211,16 +211,33 @@ void WarpScheduler::evaluate() {
             }
             // (2) FIFO-occupancy accounting: the in-transit population is the
             // difference of two monotonic counters. (issued - pushed) is the
-            // count issued to LDST but not yet in the addr-gen FIFO; adding
-            // the current FIFO depth gives the exact count of ops that will
-            // occupy a FIFO slot. ldst_ may be null in unit tests => treat the
-            // FIFO and the push counter as empty.
+            // count issued to LDST but not yet in either AGU FIFO; adding the
+            // selected FIFO's current depth gives the exact count of ops that
+            // will occupy a slot of THAT FIFO. The push counter is COMBINED
+            // across both LDST FIFOs, so (issued - pushed) is conservative for
+            // both -- it can only OVER-count, never overflow a FIFO. ldst_
+            // may be null in unit tests => treat the FIFO and the push
+            // counter as empty.
+            //
+            // The FIFO target is chosen by decoded.type: SHLD/SHST gate against
+            // the shared-memory FIFO size/capacity, everything else against
+            // the global addr-gen FIFO. The shared and global instructions
+            // both enter this branch via target_unit == LDST, and the
+            // unit_busy_[LDST] addr-gen-spacing countdown (gate 1 above) is
+            // SHARED between them -- the AGU's single pending_entry_ holds
+            // one op of either type, so spacing is correctly enforced.
+            const bool issue_is_shared =
+                decoded.type == InstructionType::SHARED_LOAD ||
+                decoded.type == InstructionType::SHARED_STORE;
             const uint32_t fifo_size =
-                ldst_ ? ldst_->current_fifo_size() : 0;
+                ldst_ ? (issue_is_shared ? ldst_->current_shared_fifo_size()
+                                         : ldst_->current_fifo_size()) : 0;
             const uint32_t fifo_pushes =
                 ldst_ ? ldst_->current_fifo_total_pushes() : 0;
             const uint32_t fifo_depth =
-                ldst_ ? ldst_->current_fifo_capacity() : 0;
+                ldst_ ? (issue_is_shared
+                             ? ldst_->current_shared_fifo_capacity()
+                             : ldst_->current_fifo_capacity()) : 0;
             // Read .next() — an intra-stage staged self-read of the
             // same-tick value. After seed_all() at top-of-tick .next() equals
             // .current() (committed). If an earlier iteration of this same
