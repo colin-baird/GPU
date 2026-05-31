@@ -9,13 +9,13 @@ namespace gpu_sim {
 
 // A loadable segment from an ELF or raw binary.
 struct ProgramSegment {
-    uint32_t vaddr;
+    Address vaddr = 0;
     std::vector<uint8_t> data;
 };
 
 // Model-independent representation of a parsed program binary.
 struct ProgramImage {
-    uint32_t entry_pc = 0;
+    Address entry_pc = 0;
     std::vector<ProgramSegment> segments;
 };
 

@@ -160,8 +160,8 @@ private:
     // DRAM-cycle commit latency after the write is issued to DRAM. This is
     // 1:1 with the cache's outstanding-write counter by construction.
     struct PendingWriteAck {
-        uint32_t line_addr;
-        uint64_t release_dram_tick;
+        uint32_t line_addr = 0;
+        uint64_t release_dram_tick = 0;
     };
 
     void rebuild_memory_system();
@@ -284,7 +284,11 @@ private:
     Reg<std::vector<ReadAssembly>> read_assembly_;
 
     // Reverse map from a read chunk's byte address to its owning MSHR.
-    // DRAM-clock half.
+    // DRAM-clock half. Associative (not direct-indexed) by deliberate
+    // exception to the no-hot-path-map rule: keys are sparse 64-bit DRAM byte
+    // addresses arriving at the third-party DRAMSim3 completion callback, where
+    // no compact direct index exists. This is a model-side bookkeeping map at
+    // the backend boundary, not synthesized hardware.
     Reg<std::unordered_map<uint64_t, uint32_t>> read_chunk_to_mshr_;
 
     // ── Simulator instrumentation (not modeled clocked hardware) ───────────

@@ -67,7 +67,7 @@ DispatchInput make_store_dispatch(uint32_t warp_id,
 // lands in the committed deque (LdStUnit::commit does not mutate the FIFO
 // directly).
 void settle_ldst(LdStUnit& ldst, RegFifo<AddrGenFIFOEntry>& addr_gen_fifo) {
-    for (int i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
+    for (uint32_t i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
         ldst.evaluate();
         ldst.commit();
         addr_gen_fifo.commit();
@@ -589,7 +589,7 @@ TEST_CASE("Coalescing: two distinct same-line load accesses merge into one exter
     settle_ldst(f.ldst, f.addr_gen_fifo);
     auto in1 = make_load_dispatch(1, 6, addrs);
     f.ldst.accept(in1, 2);
-    for (int i = 0; i < 16 && f.addr_gen_fifo.current_size() < 2; ++i) {
+    for (uint32_t i = 0; i < 16 && f.addr_gen_fifo.current_size() < 2; ++i) {
         f.ldst.evaluate();
         f.ldst.commit();
         f.addr_gen_fifo.commit();

@@ -27,7 +27,7 @@ public:
 
     // Initialize kernel arguments for all lanes in a warp.
     // kernel_args[0..5] populate x1..x6 respectively; remaining regs zeroed.
-    void init_warp(WarpId warp, const uint32_t kernel_args[6]) {
+    void init_warp(WarpId warp, const std::array<uint32_t, 6>& kernel_args) {
         for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
             for (RegIndex r = 0; r < NUM_REGS; ++r) {
                 regs_[warp][lane][r] = 0;

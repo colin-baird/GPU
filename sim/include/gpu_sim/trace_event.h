@@ -32,12 +32,12 @@ struct DecodedInstruction {
 
 struct TraceEvent {
     uint32_t warp_id = 0;
-    uint32_t pc = 0;
+    Address pc = 0;
     DecodedInstruction decoded;
 
     // Per-thread results (32 lanes)
     std::array<uint32_t, WARP_SIZE> results{};
-    std::array<uint32_t, WARP_SIZE> mem_addresses{};
+    std::array<Address, WARP_SIZE> mem_addresses{};
     std::array<uint32_t, WARP_SIZE> store_data{};
     std::array<uint8_t, WARP_SIZE> mem_size{};
     bool is_load = false;
@@ -46,7 +46,7 @@ struct TraceEvent {
     // Branch info
     bool is_branch = false;
     bool branch_taken = false;
-    uint32_t branch_target = 0;
+    Address branch_target = 0;
 
     // Control flow
     bool is_ecall = false;

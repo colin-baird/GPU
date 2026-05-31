@@ -60,7 +60,7 @@ public:
     // stall in commit(). Wired by TimingModel; null in isolated unit tests
     // (then accept() is driven directly and commit() never stalls).
     void set_scheduler(WarpScheduler* scheduler) { scheduler_ = scheduler; }
-    void set_writeback_arbiter(class WritebackArbiter* arbiter) {
+    void set_writeback_arbiter(WritebackArbiter* arbiter) {
         wb_arbiter_ = arbiter;
     }
 

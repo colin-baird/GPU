@@ -8,16 +8,16 @@
 namespace gpu_sim {
 
 struct MemoryRequest {
-    uint32_t line_addr;
-    uint32_t mshr_id;
-    bool is_write;
-    uint32_t cycles_remaining;
+    uint32_t line_addr = 0;
+    uint32_t mshr_id = 0;
+    bool is_write = false;
+    uint32_t cycles_remaining = 0;
 };
 
 struct MemoryResponse {
-    uint32_t line_addr;
-    uint32_t mshr_id;
-    bool is_write;
+    uint32_t line_addr = 0;
+    uint32_t mshr_id = 0;
+    bool is_write = false;
 };
 
 // REGISTERED forward request slots.

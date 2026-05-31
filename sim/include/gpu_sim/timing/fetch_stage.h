@@ -30,7 +30,6 @@ public:
     void evaluate() override;
     void commit() override;
     void reset() override;
-    std::optional<FetchOutput>& output() { return output_.next_mut(); }
     const std::optional<FetchOutput>& current_output() const { return output_.current(); }
 
     // Wire decode after both stages are constructed. Fetch reads

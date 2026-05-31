@@ -147,7 +147,7 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"branch_flushes\": " << branch_flushes << ",\n";
     {
         auto emit_unit_array = [&](const char* name,
-                                   const std::array<uint64_t, 6>& arr) {
+                                   const std::array<uint64_t, NUM_REAL_EXEC_UNITS>& arr) {
             out << "  \"" << name << "\": [";
             for (size_t u = 0; u < arr.size(); ++u) {
                 if (u > 0) out << ", ";

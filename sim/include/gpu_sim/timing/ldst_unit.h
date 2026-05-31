@@ -13,12 +13,12 @@ class WritebackArbiter;
 
 struct AddrGenFIFOEntry {
     bool valid = false;
-    uint32_t warp_id;
-    uint8_t dest_reg;
-    bool is_load;
-    bool is_store;
+    uint32_t warp_id = 0;
+    uint8_t dest_reg = 0;
+    bool is_load = false;
+    bool is_store = false;
     TraceEvent trace;  // Contains addresses, store data, etc.
-    uint64_t issue_cycle;
+    uint64_t issue_cycle = 0;
 };
 
 class LdStUnit : public ExecutionUnit, public RegisteredStage {

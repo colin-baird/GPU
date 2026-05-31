@@ -76,7 +76,7 @@ struct SimConfig {
     uint32_t    dramsim3_write_commit_latency_tck = 30;
 
     // Kernel arguments — loaded into x1..x6 of every lane at kernel launch.
-    uint32_t kernel_args[6] = {0, 0, 0, 0, 0, 0};
+    std::array<uint32_t, 6> kernel_args{};
     uint32_t start_pc = 0;
 
     // Simulation options

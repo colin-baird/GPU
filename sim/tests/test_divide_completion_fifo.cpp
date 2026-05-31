@@ -177,7 +177,7 @@ TEST_CASE("DivideUnit: worst-case k=32 has no opportunistic window, drains reser
 
     int drain_cycle = -1;
     bool ever_buffered_not_due = false;
-    for (int c = 1; c <= 50 && drain_cycle < 0; ++c) {
+    for (uint32_t c = 1; c <= 50 && drain_cycle < 0; ++c) {
         // Idle port (no load injected): an opportunistic drain WOULD fire the
         // first non-empty-not-due cycle, if such a cycle existed.
         h.div.seed_next();
@@ -224,7 +224,7 @@ TEST_CASE("DivideUnit: k=1 on a saturated port drains at the reserved slot, cycl
     int first_due = -1;
     int drain_cycle = -1;
     bool buffered_before_due = false;
-    for (int c = 1; c <= 60 && drain_cycle < 0; ++c) {
+    for (uint32_t c = 1; c <= 60 && drain_cycle < 0; ++c) {
         if (c <= kSaturateThrough) h.inject_load();
         h.div.seed_next();
         h.scoreboard.seed_next();
@@ -267,7 +267,7 @@ TEST_CASE("DivideUnit: a divide is never written back before it is due when the 
 
     int divide_drains = 0;
     int stall_cycles = 0;
-    for (int c = 1; c <= 45; ++c) {
+    for (uint32_t c = 1; c <= 45; ++c) {
         h.inject_load();  // saturate forever
         h.div.seed_next();
         h.scoreboard.seed_next();
@@ -315,7 +315,7 @@ TEST_CASE("DivideUnit: completion FIFO depth stays within the load-proof bound",
     int accepted = 0;
     uint8_t rd = 1;
     uint32_t warp = 0;
-    for (int c = 1; c <= 90; ++c) {
+    for (uint32_t c = 1; c <= 90; ++c) {
         h.inject_load();  // saturate the port: nothing ever drains
         h.div.seed_next();
         h.scoreboard.seed_next();
@@ -371,7 +371,7 @@ TEST_CASE("DivideUnit: every buffered divide drains exactly once",
     // Phase 1: feed the 4 divides into the single compute slot, idle port. The
     // unit accepts one when free; each k=1 divide buffers and then drains.
     size_t next = 0;
-    for (int c = 1; c <= 60; ++c) {
+    for (uint32_t c = 1; c <= 60; ++c) {
         h.div.seed_next();
         h.scoreboard.seed_next();
         if (!h.div.current_busy() && next < dests.size()) {
@@ -438,7 +438,7 @@ TEST_CASE("DivideUnit: buffered divides drain in issue order (front first)",
     int a_drain = -1;
     int b_drain = -1;
     bool accepted_b = false;
-    for (int c = 1; c <= 30 && (a_drain < 0 || b_drain < 0); ++c) {
+    for (uint32_t c = 1; c <= 30 && (a_drain < 0 || b_drain < 0); ++c) {
         h.div.seed_next();
         h.scoreboard.seed_next();
         // Accept B as soon as the compute slot frees (A buffered, slot free).
@@ -487,7 +487,7 @@ TEST_CASE("WritebackArbiter: due divide drains when neither load nor fixed conte
     // with a load through the due cycle, then release on the due cycle).
     // Simpler: saturate until the entry is due, then let it drain with no load.
     int drain_cycle = -1;
-    for (int c = 1; c <= 50 && drain_cycle < 0; ++c) {
+    for (uint32_t c = 1; c <= 50 && drain_cycle < 0; ++c) {
         // Saturate up to and including the cycle BEFORE the due cycle so the
         // not-yet-due opportunistic drain cannot fire; release on the due cycle.
         h.div.seed_next();
@@ -530,7 +530,7 @@ TEST_CASE("WritebackArbiter: 3-way load+fixed+due-divide is impossible; load bea
     // Advance (idle, NO load) ... no — that would drain it. Saturate until due.
     bool contended = false;
     int reserved_drain_cycle = -1;
-    for (int c = 1; c <= 50 && reserved_drain_cycle < 0; ++c) {
+    for (uint32_t c = 1; c <= 50 && reserved_drain_cycle < 0; ++c) {
         h.div.seed_next();
         h.scoreboard.seed_next();
         const bool due_now = h.div.current_writeback_due();
@@ -658,7 +658,7 @@ TEST_CASE("DivideUnit: opportunistic-vs-reserved counters fire on exactly their 
         h.div.accept(make_div(10u, /*rd=*/5), 0);
         h.div.commit();
         int drain = -1;
-        for (int c = 1; c <= 40 && drain < 0; ++c) {
+        for (uint32_t c = 1; c <= 40 && drain < 0; ++c) {
             const auto wb = h.step();
             if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain = c;
         }
@@ -673,7 +673,7 @@ TEST_CASE("DivideUnit: opportunistic-vs-reserved counters fire on exactly their 
         h.div.accept(make_div(10u, /*rd=*/5), 0);
         h.div.commit();
         int drain = -1;
-        for (int c = 1; c <= 50 && drain < 0; ++c) {
+        for (uint32_t c = 1; c <= 50 && drain < 0; ++c) {
             if (c <= 33) h.inject_load();  // block until past the due cycle (32)
             const auto wb = h.step();
             if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain = c;

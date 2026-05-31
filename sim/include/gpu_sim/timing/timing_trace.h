@@ -19,7 +19,7 @@ struct TimingTraceOptions {
     bool enabled() const { return !output_path.empty(); }
 };
 
-enum class WarpTraceState {
+enum class WarpTraceState : uint8_t {
     FETCH,
     DECODE_PENDING,
     OPERAND_COLLECT,
@@ -37,7 +37,7 @@ enum class WarpTraceState {
     RETIRED
 };
 
-enum class WarpRestReason {
+enum class WarpRestReason : uint8_t {
     NONE,
     WAIT_FRONTEND,
     WAIT_BRANCH_SHADOW,

@@ -258,37 +258,37 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
             break;
         }
         switch (f7) {
-        case isa::FUNCT7_VDOT8:
-            // acc[rd&0xF] += dot8(rs1, rs2). No GPRF write; reads+writes accum.
-            d.type = InstructionType::VDOT8;
-            d.target_unit = ExecUnit::MULTIPLY;
-            d.has_rd = false;            // accumulator-destined, not GPRF
-            d.num_src_regs = 2;          // rs1, rs2 from the GPRF
-            d.reads_accum = true;
-            d.writes_accum = true;
-            d.accum_index = d.rd & 0xF;
-            break;
-        case isa::FUNCT7_MOV_G2A:
-            // acc[rd&0xF] <- gpr[rs1].
-            d.type = InstructionType::MOV_G2A;
-            d.target_unit = ExecUnit::ALU;
-            d.has_rd = false;            // accumulator-destined, not GPRF
-            d.num_src_regs = 1;          // rs1 from the GPRF
-            d.writes_accum = true;
-            d.accum_index = d.rd & 0xF;
-            break;
-        case isa::FUNCT7_MOV_A2G:
-            // gpr[rd] <- acc[rs1&0xF].
-            d.type = InstructionType::MOV_A2G;
-            d.target_unit = ExecUnit::ALU;
-            d.has_rd = true;             // GPRF rd
-            d.num_src_regs = 0;          // source is the accumulator, not GPRF
-            d.reads_accum = true;
-            d.accum_index = d.rs1 & 0xF;
-            break;
-        default:
-            d.type = InstructionType::INVALID;
-            break;
+            case isa::FUNCT7_VDOT8:
+                // acc[rd&0xF] += dot8(rs1, rs2). No GPRF write; reads+writes accum.
+                d.type = InstructionType::VDOT8;
+                d.target_unit = ExecUnit::MULTIPLY;
+                d.has_rd = false;            // accumulator-destined, not GPRF
+                d.num_src_regs = 2;          // rs1, rs2 from the GPRF
+                d.reads_accum = true;
+                d.writes_accum = true;
+                d.accum_index = d.rd & 0xF;
+                break;
+            case isa::FUNCT7_MOV_G2A:
+                // acc[rd&0xF] <- gpr[rs1].
+                d.type = InstructionType::MOV_G2A;
+                d.target_unit = ExecUnit::ALU;
+                d.has_rd = false;            // accumulator-destined, not GPRF
+                d.num_src_regs = 1;          // rs1 from the GPRF
+                d.writes_accum = true;
+                d.accum_index = d.rd & 0xF;
+                break;
+            case isa::FUNCT7_MOV_A2G:
+                // gpr[rd] <- acc[rs1&0xF].
+                d.type = InstructionType::MOV_A2G;
+                d.target_unit = ExecUnit::ALU;
+                d.has_rd = true;             // GPRF rd
+                d.num_src_regs = 0;          // source is the accumulator, not GPRF
+                d.reads_accum = true;
+                d.accum_index = d.rs1 & 0xF;
+                break;
+            default:
+                d.type = InstructionType::INVALID;
+                break;
         }
         break;
 

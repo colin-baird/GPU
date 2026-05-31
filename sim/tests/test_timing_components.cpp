@@ -548,7 +548,7 @@ TEST_CASE("DivideUnit: result appears after data-dependent latency", "[timing]")
     issue.trace.div_dividend.fill(0x80000000u);
 
     div.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 3);
-    for (int i = 0; i < 31; ++i) {
+    for (uint32_t i = 0; i < 31; ++i) {
         REQUIRE_FALSE(div.current_has_result());
         div.evaluate();
         div.commit();
@@ -585,7 +585,7 @@ TEST_CASE("DivideUnit: compute-busy across the iteration window; FIFO holds the 
     // current_busy() reads committed state; latch the post-accept state.
     div.commit();
 
-    for (int i = 0; i < 31; ++i) {
+    for (uint32_t i = 0; i < 31; ++i) {
         REQUIRE(div.current_busy());
         div.evaluate();
         div.commit();
@@ -1454,7 +1454,7 @@ TEST_CASE("Fetch: decode-pending warp with 1 of 3 slots is still eligible", "[ib
 TEST_CASE("InstructionBuffer: repeated fill-drain cycles at depth 3", "[ibuffer]") {
     InstructionBuffer buf(3);
 
-    for (int cycle = 0; cycle < 5; ++cycle) {
+    for (uint32_t cycle = 0; cycle < 5; ++cycle) {
         // Fill to capacity
         for (uint32_t i = 0; i < 3; ++i) {
             BufferEntry e{};
@@ -1550,7 +1550,7 @@ TEST_CASE("Depth-3 buffer sustains exactly 3 issues across a full fetch stall",
     // No fetch is running — buffer will not be refilled. Three evaluate()
     // cycles must each produce an ISSUED, and the fourth must report
     // BUFFER_EMPTY with no issue.
-    for (int cycle = 0; cycle < 3; ++cycle) {
+    for (uint32_t cycle = 0; cycle < 3; ++cycle) {
         scoreboard.seed_next();
         scheduler.evaluate();
         scheduler.commit();

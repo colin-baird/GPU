@@ -85,7 +85,7 @@ uint32_t execute_vdot8(uint32_t rs1, uint32_t rs2, uint32_t rd_accum) {
     // Two's-complement wraparound is defined for unsigned types.
     uint32_t accum = rd_accum;
 
-    for (int i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < 4; ++i) {
         int8_t a = static_cast<int8_t>((rs1 >> (i * 8)) & 0xFF);
         int8_t b = static_cast<int8_t>((rs2 >> (i * 8)) & 0xFF);
         // Product fits in int32_t (max: 127*127 = 16129), convert to uint32_t for addition

@@ -166,7 +166,7 @@ struct MemFix {
 
     void inject_load(uint32_t warp, uint8_t dest, const std::array<uint32_t, WARP_SIZE>& addrs) {
         ldst.accept(make_load_dispatch(warp, dest, addrs), cycle);
-        for (int i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
+        for (uint32_t i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
             ldst.evaluate();
             ldst.commit();
             addr_gen_fifo.commit();
@@ -174,7 +174,7 @@ struct MemFix {
     }
     void inject_store(uint32_t warp, const std::array<uint32_t, WARP_SIZE>& addrs) {
         ldst.accept(make_store_dispatch(warp, addrs), cycle);
-        for (int i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
+        for (uint32_t i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
             ldst.evaluate();
             ldst.commit();
             addr_gen_fifo.commit();
@@ -188,9 +188,9 @@ struct Milestones {
 
 // Tick until the gather buffer raises a writeback (or budget exhausted),
 // recording the first cycle each milestone becomes visible.
-Milestones drive_load(MemFix& f, uint32_t warp, int budget) {
+Milestones drive_load(MemFix& f, uint32_t warp, uint32_t budget) {
     Milestones m;
-    for (int i = 0; i < budget; ++i) {
+    for (uint32_t i = 0; i < budget; ++i) {
         f.tick();
         if (m.t_cmd < 0 && f.stats.total_line_requests > 0)
             m.t_cmd = static_cast<int64_t>(f.cycle);
@@ -259,7 +259,7 @@ TEST_CASE("RefMem C1: coalesced hit retires without an external read", "[reftrac
     (void)drive_load(f, 0, 200);
     REQUIRE(f.gather_file.current_has_result());
     (void)f.gather_file.consume_result();
-    for (int i = 0; i < 4; ++i) f.tick();  // let the gather buffer release
+    for (uint32_t i = 0; i < 4; ++i) f.tick();  // let the gather buffer release
 
     const uint64_t reads_before = f.stats.external_memory_reads;
     const uint64_t cmd_before = f.stats.total_line_requests;
@@ -267,7 +267,7 @@ TEST_CASE("RefMem C1: coalesced hit retires without an external read", "[reftrac
     // Second load to the same line: HIT.
     f.inject_load(0, 7, one_line(256));
     int64_t t_cmd = -1, t_wb = -1;
-    for (int i = 0; i < 60; ++i) {
+    for (uint32_t i = 0; i < 60; ++i) {
         f.tick();
         if (t_cmd < 0 && f.stats.total_line_requests > cmd_before) t_cmd = static_cast<int64_t>(f.cycle);
         if (f.gather_file.current_has_result()) { t_wb = static_cast<int64_t>(f.cycle); break; }
@@ -295,7 +295,7 @@ TEST_CASE("RefMem C3: scattered load serializes one cache cmd per cycle", "[reft
     f.inject_load(0, 6, addrs);
 
     int64_t t_first_miss = -1, t_all_miss = -1;
-    for (int i = 0; i < 400; ++i) {
+    for (uint32_t i = 0; i < 400; ++i) {
         f.tick();
         if (t_first_miss < 0 && f.stats.load_misses >= 1) t_first_miss = static_cast<int64_t>(f.cycle);
         if (t_all_miss < 0 && f.stats.load_misses >= WARP_SIZE) { t_all_miss = static_cast<int64_t>(f.cycle); break; }
@@ -322,14 +322,14 @@ TEST_CASE("RefMem C5: store hit pushes write-through, no gather/writeback", "[re
     (void)drive_load(f, 0, 200);
     REQUIRE(f.gather_file.current_has_result());
     (void)f.gather_file.consume_result();
-    for (int i = 0; i < 4; ++i) f.tick();
+    for (uint32_t i = 0; i < 4; ++i) f.tick();
 
     const uint64_t writes_before = f.stats.external_memory_writes;
 
     // Store to the same (now-resident) line: hit -> write-through.
     f.inject_store(0, one_line(512));
     bool saw_wb_entry = false;
-    for (int i = 0; i < 80; ++i) {
+    for (uint32_t i = 0; i < 80; ++i) {
         f.tick();
         if (f.cache.write_buffer_size() > 0) saw_wb_entry = true;
         if (f.coal.is_idle() && f.cache.is_idle()) break;
@@ -359,7 +359,7 @@ TEST_CASE("RefMem C6: a 5th distinct miss stalls MSHR_FULL until a fill frees a 
     f.inject_load(0, 6, addrs);
 
     bool saw_mshr_full = false;
-    for (int i = 0; i < 400; ++i) {
+    for (uint32_t i = 0; i < 400; ++i) {
         f.tick();
         if (f.cache.next_stall_reason() == CacheStallReason::MSHR_FULL) saw_mshr_full = true;
         if (f.gather_file.current_has_result()) break;

@@ -5,6 +5,7 @@
 #include "gpu_sim/functional/register_file.h"
 #include "gpu_sim/functional/accumulator_file.h"
 #include "gpu_sim/functional/memory.h"
+#include <array>
 
 namespace gpu_sim {
 
@@ -55,7 +56,7 @@ private:
     InstructionMemory instr_mem_;
     LookupTable lookup_table_;
 
-    bool warp_active_[MAX_WARPS]{};
+    std::array<bool, MAX_WARPS> warp_active_{};
     bool panicked_ = false;
     uint32_t panic_warp_ = 0;
     uint32_t panic_cause_ = 0;

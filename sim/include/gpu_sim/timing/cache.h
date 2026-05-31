@@ -29,7 +29,7 @@ struct PendingCacheFill {
     MemoryResponse response{};
 };
 
-enum class CacheStallReason {
+enum class CacheStallReason : uint8_t {
     NONE,
     MSHR_FULL,
     WRITE_BUFFER_FULL,

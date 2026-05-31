@@ -78,7 +78,7 @@ struct GatherReleaseRequest {
 // the whole tick.
 class LoadGatherBufferFile : public ExecutionUnit, public RegisteredStage {
 public:
-    enum class GatherWriteSource { HIT, FILL };
+    enum class GatherWriteSource : uint8_t { HIT, FILL };
 
     LoadGatherBufferFile(uint32_t num_warps, Stats& stats);
 

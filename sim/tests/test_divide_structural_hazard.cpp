@@ -146,7 +146,7 @@ TEST_CASE("WarpScheduler: second DIV blocked for exactly the travel window",
 
     // Now probe the next cycles for when DIV #2 issues.
     int first_issue_offset = -1;
-    for (int offset = 1; offset <= 6; ++offset) {
+    for (uint32_t offset = 1; offset <= 6; ++offset) {
         const bool issued = f.step();
         if (issued) {
             first_issue_offset = offset;

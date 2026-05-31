@@ -7,14 +7,14 @@
 // Minimal ELF32 definitions (portable, no dependency on system <elf.h>)
 namespace {
 
-static constexpr uint8_t ELFMAG0 = 0x7F;
-static constexpr uint8_t ELFMAG1 = 'E';
-static constexpr uint8_t ELFMAG2 = 'L';
-static constexpr uint8_t ELFMAG3 = 'F';
-static constexpr uint8_t ELFCLASS32 = 1;
-static constexpr uint8_t ELFDATA2LSB = 1;
-static constexpr uint16_t EM_RISCV = 243;
-static constexpr uint32_t PT_LOAD = 1;
+constexpr uint8_t ELFMAG0 = 0x7F;
+constexpr uint8_t ELFMAG1 = 'E';
+constexpr uint8_t ELFMAG2 = 'L';
+constexpr uint8_t ELFMAG3 = 'F';
+constexpr uint8_t ELFCLASS32 = 1;
+constexpr uint8_t ELFDATA2LSB = 1;
+constexpr uint16_t EM_RISCV = 243;
+constexpr uint32_t PT_LOAD = 1;
 
 #pragma pack(push, 1)
 struct Elf32_Ehdr {

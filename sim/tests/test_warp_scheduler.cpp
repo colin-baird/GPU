@@ -20,27 +20,10 @@ static uint32_t encode_addi(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
 }
 
-// ECALL
-static uint32_t encode_ecall() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-
 // VDOT8 rd, rs1, rs2 — rd is the accumulator index (rd[3:0]); reads rs1/rs2
 // from the GPRF, reads+writes the accumulator file.
 static uint32_t encode_vdot8(uint32_t rd, uint32_t rs1, uint32_t rs2) {
     return (isa::FUNCT7_VDOT8 << 25) | (rs2 << 20) | (rs1 << 15) | (0x0 << 12) |
-           (rd << 7) | isa::OP_VDOT8;
-}
-
-// MOV_G2A rd, rs1 — acc[rd[3:0]] <- gpr[rs1]; ALU unit, writes the accumulator.
-static uint32_t encode_mov_g2a(uint32_t rd, uint32_t rs1) {
-    return (isa::FUNCT7_MOV_G2A << 25) | (0 << 20) | (rs1 << 15) | (0x0 << 12) |
-           (rd << 7) | isa::OP_VDOT8;
-}
-
-// MOV_A2G rd, rs1 — gpr[rd] <- acc[rs1[3:0]]; ALU unit, writes the GPRF rd.
-static uint32_t encode_mov_a2g(uint32_t rd, uint32_t rs1) {
-    return (isa::FUNCT7_MOV_A2G << 25) | (0 << 20) | (rs1 << 15) | (0x0 << 12) |
            (rd << 7) | isa::OP_VDOT8;
 }
 
@@ -375,8 +358,8 @@ TEST_CASE("WarpScheduler: round-robin fairness across warps", "[scheduler]") {
     }
 
     // Issue 4 instructions -- should see different warps
-    uint32_t issued_warps[4];
-    for (int i = 0; i < 4; ++i) {
+    std::array<uint32_t, 4> issued_warps{};
+    for (uint32_t i = 0; i < 4; ++i) {
         f.scoreboard.seed_next();
         f.scheduler->evaluate();
         f.scheduler->commit();
@@ -386,11 +369,11 @@ TEST_CASE("WarpScheduler: round-robin fairness across warps", "[scheduler]") {
 
     // All 4 warps should have been issued (RR order starting from 0)
     // The exact order depends on the initial rr_pointer, but all should appear
-    bool seen[4] = {};
-    for (int i = 0; i < 4; ++i) {
+    std::array<bool, 4> seen{};
+    for (uint32_t i = 0; i < 4; ++i) {
         seen[issued_warps[i]] = true;
     }
-    for (int i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < 4; ++i) {
         REQUIRE(seen[i]);
     }
 }
@@ -491,11 +474,11 @@ TEST_CASE("WarpScheduler: fully-pipelined ALU issues one op per cycle",
     // throughput below 1/cycle. This pins the back-to-back-issue property
     // that fully-pipelined units must guarantee.
     SchedulerFixture f(1);
-    constexpr int kCount = 8;
+    constexpr uint32_t kCount = 8;
 
     // The fixture's instruction buffer is depth 2, so refill one entry per
     // cycle (modeling a steady frontend) rather than front-loading all 8.
-    for (int i = 0; i < kCount; ++i) {
+    for (uint32_t i = 0; i < kCount; ++i) {
         f.load_and_push(0, static_cast<uint32_t>(i * 4),
                         encode_addi(static_cast<uint32_t>(5 + i), 0, i + 1));
 

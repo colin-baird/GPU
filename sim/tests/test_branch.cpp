@@ -415,7 +415,7 @@ TEST_CASE("Branch: mispredict flush drains warp buffer and forces refill delay",
     uint64_t mispredict_cycle = 0;
     uint64_t buffer_empty_stall_before = 0;
 
-    for (int i = 0; i < 2000; ++i) {
+    for (uint32_t i = 0; i < 2000; ++i) {
         uint64_t mpred_before = stats.branch_mispredictions;
         bool keep_going = timing.tick();
         uint64_t mpred_after = stats.branch_mispredictions;

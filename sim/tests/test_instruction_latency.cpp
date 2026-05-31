@@ -128,7 +128,7 @@ WbObservation run_and_capture(const std::vector<uint32_t>& program,
     TimingModel timing(config, model, stats);
 
     WbObservation obs;
-    for (int i = 0; i < 500; ++i) {
+    for (uint32_t i = 0; i < 500; ++i) {
         const bool keep_going = timing.tick();
         const auto& wb = timing.current_committed_writeback();
         if (wb.has_value() && wb->dest_reg == dest_reg) {

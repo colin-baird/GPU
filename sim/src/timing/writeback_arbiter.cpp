@@ -31,7 +31,7 @@ bool is_ldst(const ExecutionUnit* src) {
 bool is_divide(const ExecutionUnit* src) {
     return src->get_type() == ExecUnit::DIVIDE;
 }
-}  // namespace
+} // namespace
 
 uint32_t WritebackArbiter::count_fixed_with_result() const {
     uint32_t count = 0;

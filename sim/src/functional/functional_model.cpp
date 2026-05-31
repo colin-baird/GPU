@@ -6,10 +6,10 @@
 namespace gpu_sim {
 
 FunctionalModel::FunctionalModel(const SimConfig& config)
-    : config_(config)
-    , memory_(config.external_memory_size_bytes)
-    , instr_mem_(config.instruction_mem_size_bytes)
-    , lookup_table_(config.lookup_table_entries) {
+    : config_(config),
+      memory_(config.external_memory_size_bytes),
+      instr_mem_(config.instruction_mem_size_bytes),
+      lookup_table_(config.lookup_table_entries) {
     init_kernel(config);
 }
 

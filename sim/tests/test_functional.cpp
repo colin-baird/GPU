@@ -161,11 +161,11 @@ TEST_CASE("Functional: CSR reads", "[functional]") {
     FunctionalModel model(config);
 
     // CSRRS x5, warp_id, x0
-    model.instruction_memory().write(0, i_type(0xC00, 0, 2, 5, isa::OP_SYSTEM));
+    model.instruction_memory().write(0, i_type(isa::CSR_WARP_ID, 0, 2, 5, isa::OP_SYSTEM));
     // CSRRS x6, lane_id, x0
-    model.instruction_memory().write(1, i_type(0xC01, 0, 2, 6, isa::OP_SYSTEM));
+    model.instruction_memory().write(1, i_type(isa::CSR_LANE_ID, 0, 2, 6, isa::OP_SYSTEM));
     // CSRRS x7, num_warps, x0
-    model.instruction_memory().write(2, i_type(0xC02, 0, 2, 7, isa::OP_SYSTEM));
+    model.instruction_memory().write(2, i_type(isa::CSR_NUM_WARPS, 0, 2, 7, isa::OP_SYSTEM));
 
     // Execute for warp 2
     auto evt1 = model.execute(2, 0);

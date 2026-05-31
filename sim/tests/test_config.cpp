@@ -51,7 +51,7 @@ TEST_CASE("SimConfig: default values for memory-backend knobs", "[config]") {
     CHECK(c.dram_clock_mhz == Approx(400.0));
     CHECK(c.dramsim3_request_fifo_depth == 32u);
     CHECK(c.dramsim3_bytes_per_burst == 32u);
-    CHECK_NOTHROW(c.validate());
+    REQUIRE_NOTHROW(c.validate());
 }
 
 TEST_CASE("SimConfig: default DRAMSim3 request FIFO depth equals worst case",
@@ -65,7 +65,7 @@ TEST_CASE("SimConfig: default DRAMSim3 request FIFO depth equals worst case",
         c.cache_line_size_bytes / c.dramsim3_bytes_per_burst;
     const uint32_t worst_case =
         (c.num_mshrs + c.write_buffer_depth) * chunks_per_line;
-    CHECK(c.dramsim3_request_fifo_depth == worst_case);
+    REQUIRE(c.dramsim3_request_fifo_depth == worst_case);
 }
 
 TEST_CASE("SimConfig::from_json parses all DRAMSim3 knobs", "[config]") {
@@ -91,23 +91,23 @@ TEST_CASE("SimConfig::from_json parses all DRAMSim3 knobs", "[config]") {
     CHECK(c.dram_clock_mhz == Approx(533.3));
     CHECK(c.dramsim3_request_fifo_depth == 32u);
     CHECK(c.dramsim3_bytes_per_burst == 32u);
-    CHECK_NOTHROW(c.validate());
+    REQUIRE_NOTHROW(c.validate());
 }
 
 TEST_CASE("SimConfig::validate rejects unknown memory_backend", "[config]") {
     SimConfig c;
     c.memory_backend = "rambus";
-    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+    REQUIRE_THROWS_AS(c.validate(), std::invalid_argument);
 }
 
 TEST_CASE("SimConfig::validate rejects non-positive clocks", "[config]") {
     SimConfig c;
     c.fpga_clock_mhz = 0.0;
-    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+    REQUIRE_THROWS_AS(c.validate(), std::invalid_argument);
 
     SimConfig d;
     d.dram_clock_mhz = -1.0;
-    CHECK_THROWS_AS(d.validate(), std::invalid_argument);
+    REQUIRE_THROWS_AS(d.validate(), std::invalid_argument);
 }
 
 TEST_CASE("SimConfig::validate requires line size to be multiple of burst",
@@ -115,11 +115,11 @@ TEST_CASE("SimConfig::validate requires line size to be multiple of burst",
     SimConfig c;
     // Default line=128 with burst=48 isn't a multiple — invalid.
     c.dramsim3_bytes_per_burst = 48;
-    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+    REQUIRE_THROWS_AS(c.validate(), std::invalid_argument);
 
     // 128 % 32 == 0 is fine.
     c.dramsim3_bytes_per_burst = 32;
-    CHECK_NOTHROW(c.validate());
+    REQUIRE_NOTHROW(c.validate());
 }
 
 TEST_CASE("SimConfig::validate rejects undersized DRAMSim3 request FIFO",
@@ -128,17 +128,17 @@ TEST_CASE("SimConfig::validate rejects undersized DRAMSim3 request FIFO",
     c.memory_backend = "dramsim3";
     // (num_mshrs + write_buffer_depth) * chunks_per_line = (4+4)*4 = 32.
     c.dramsim3_request_fifo_depth = 16;
-    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+    REQUIRE_THROWS_AS(c.validate(), std::invalid_argument);
 
     // Exactly the minimum is acceptable.
     c.dramsim3_request_fifo_depth = 32;
-    CHECK_NOTHROW(c.validate());
+    REQUIRE_NOTHROW(c.validate());
 
     // The check is gated on memory_backend; under "fixed" it doesn't fire.
     SimConfig f;
     f.memory_backend = "fixed";
     f.dramsim3_request_fifo_depth = 1;
-    CHECK_NOTHROW(f.validate());
+    REQUIRE_NOTHROW(f.validate());
 }
 
 TEST_CASE("SimConfig::apply_cli_overrides sets DRAMSim3 knobs", "[config]") {
@@ -163,5 +163,5 @@ TEST_CASE("SimConfig::apply_cli_overrides sets DRAMSim3 knobs", "[config]") {
     CHECK(c.dram_clock_mhz == Approx(800.0));
     CHECK(c.dramsim3_request_fifo_depth == 64u);
     CHECK(c.dramsim3_bytes_per_burst == 32u);
-    CHECK_NOTHROW(c.validate());
+    REQUIRE_NOTHROW(c.validate());
 }

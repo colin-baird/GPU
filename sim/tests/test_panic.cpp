@@ -24,10 +24,6 @@ static uint32_t encode_ebreak() {
     return i_type(1, 0, 0, 0, isa::OP_SYSTEM);
 }
 
-static uint32_t encode_ecall() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-
 TEST_CASE("Panic: EBREAK halts simulation", "[panic]") {
     SimConfig config;
     config.num_warps = 1;
@@ -173,7 +169,7 @@ TEST_CASE("Panic: committed writeback stays frozen once panic is active", "[pani
     TimingModel timing(config, model, stats);
 
     bool saw_panic = false;
-    for (int i = 0; i < 32 && timing.tick(); ++i) {
+    for (uint32_t i = 0; i < 32 && timing.tick(); ++i) {
         const auto& snapshot = timing.current_cycle_snapshot();
         if (snapshot && snapshot->panic_active) {
             saw_panic = true;

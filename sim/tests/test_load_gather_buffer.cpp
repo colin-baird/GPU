@@ -304,7 +304,7 @@ TEST_CASE("LoadGatherBuffer: gather_buffer_stall_cycles increments when warp is 
     for (uint32_t i = 0; i < WARP_SIZE; ++i) addrs[i] = 256 + i * 4;
     auto input = make_load_dispatch(0, 5, addrs);
     ldst.accept(input, 1);
-    for (int i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
+    for (uint32_t i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
         ldst.evaluate();
         ldst.commit();
         addr_gen_fifo.commit();

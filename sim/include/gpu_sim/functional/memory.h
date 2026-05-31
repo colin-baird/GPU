@@ -115,6 +115,7 @@ public:
 
     uint32_t num_entries() const { return static_cast<uint32_t>(entries_.size()); }
     uint32_t* data() { return entries_.data(); }
+    const uint32_t* data() const { return entries_.data(); }
 
 private:
     std::vector<uint32_t> entries_;

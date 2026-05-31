@@ -34,6 +34,10 @@ enum class ExecUnit : uint8_t {
     NONE
 };
 
+// Count of real execution units (every ExecUnit value except the NONE
+// sentinel). Sizes the per-unit stats arrays indexed by ExecUnit.
+static constexpr uint32_t NUM_REAL_EXEC_UNITS = 6;
+
 enum class InstructionType : uint8_t {
     ALU_R,
     ALU_I,

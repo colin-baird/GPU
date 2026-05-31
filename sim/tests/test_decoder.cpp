@@ -37,7 +37,7 @@ static uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
            (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
 }
 
-TEST_CASE("Decode ADD", "[decoder]") {
+TEST_CASE("Decoder: ADD", "[decoder]") {
     // ADD x5, x1, x2: funct7=0x00, rs2=2, rs1=1, funct3=0, rd=5, opcode=0110011
     uint32_t instr = r_type(0x00, 2, 1, 0, 5, isa::OP_ALU_R);
     auto d = Decoder::decode(instr);
@@ -51,7 +51,7 @@ TEST_CASE("Decode ADD", "[decoder]") {
     REQUIRE(d.num_src_regs == 2);
 }
 
-TEST_CASE("Decode SUB", "[decoder]") {
+TEST_CASE("Decoder: SUB", "[decoder]") {
     uint32_t instr = r_type(0x20, 3, 2, 0, 4, isa::OP_ALU_R);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::ALU_R);
@@ -61,31 +61,31 @@ TEST_CASE("Decode SUB", "[decoder]") {
     REQUIRE(d.rs2 == 3);
 }
 
-TEST_CASE("Decode SLT", "[decoder]") {
+TEST_CASE("Decoder: SLT", "[decoder]") {
     uint32_t instr = r_type(0x00, 2, 1, 2, 5, isa::OP_ALU_R);
     auto d = Decoder::decode(instr);
     REQUIRE(d.alu_op == AluOp::SLT);
 }
 
-TEST_CASE("Decode SLTU", "[decoder]") {
+TEST_CASE("Decoder: SLTU", "[decoder]") {
     uint32_t instr = r_type(0x00, 2, 1, 3, 5, isa::OP_ALU_R);
     auto d = Decoder::decode(instr);
     REQUIRE(d.alu_op == AluOp::SLTU);
 }
 
-TEST_CASE("Decode XOR, OR, AND", "[decoder]") {
+TEST_CASE("Decoder: XOR, OR, AND", "[decoder]") {
     REQUIRE(Decoder::decode(r_type(0, 2, 1, 4, 5, isa::OP_ALU_R)).alu_op == AluOp::XOR);
     REQUIRE(Decoder::decode(r_type(0, 2, 1, 6, 5, isa::OP_ALU_R)).alu_op == AluOp::OR);
     REQUIRE(Decoder::decode(r_type(0, 2, 1, 7, 5, isa::OP_ALU_R)).alu_op == AluOp::AND);
 }
 
-TEST_CASE("Decode shifts R-type", "[decoder]") {
+TEST_CASE("Decoder: shifts R-type", "[decoder]") {
     REQUIRE(Decoder::decode(r_type(0x00, 2, 1, 1, 5, isa::OP_ALU_R)).alu_op == AluOp::SLL);
     REQUIRE(Decoder::decode(r_type(0x00, 2, 1, 5, 5, isa::OP_ALU_R)).alu_op == AluOp::SRL);
     REQUIRE(Decoder::decode(r_type(0x20, 2, 1, 5, 5, isa::OP_ALU_R)).alu_op == AluOp::SRA);
 }
 
-TEST_CASE("Decode ADDI", "[decoder]") {
+TEST_CASE("Decoder: ADDI", "[decoder]") {
     uint32_t instr = i_type(42, 1, 0, 5, isa::OP_ALU_I);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::ALU_I);
@@ -96,13 +96,13 @@ TEST_CASE("Decode ADDI", "[decoder]") {
     REQUIRE(d.num_src_regs == 1);
 }
 
-TEST_CASE("Decode ADDI negative immediate", "[decoder]") {
+TEST_CASE("Decoder: ADDI negative immediate", "[decoder]") {
     uint32_t instr = i_type(-10, 1, 0, 5, isa::OP_ALU_I);
     auto d = Decoder::decode(instr);
     REQUIRE(d.imm == -10);
 }
 
-TEST_CASE("Decode LUI", "[decoder]") {
+TEST_CASE("Decoder: LUI", "[decoder]") {
     // LUI x5, 0x12345: upper 20 bits = 0x12345
     uint32_t instr = (0x12345 << 12) | (5 << 7) | isa::OP_LUI;
     auto d = Decoder::decode(instr);
@@ -112,14 +112,14 @@ TEST_CASE("Decode LUI", "[decoder]") {
     REQUIRE(d.num_src_regs == 0);
 }
 
-TEST_CASE("Decode AUIPC", "[decoder]") {
+TEST_CASE("Decoder: AUIPC", "[decoder]") {
     uint32_t instr = (0x12345 << 12) | (5 << 7) | isa::OP_AUIPC;
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::AUIPC);
     REQUIRE(d.imm == static_cast<int32_t>(0x12345000));
 }
 
-TEST_CASE("Decode JAL", "[decoder]") {
+TEST_CASE("Decoder: JAL", "[decoder]") {
     // JAL x1, +8: imm[20|10:1|11|19:12]
     // +8 = 0b1000, bits: imm[20]=0, imm[10:1]=0000000100, imm[11]=0, imm[19:12]=00000000
     uint32_t imm20 = 0;
@@ -135,7 +135,7 @@ TEST_CASE("Decode JAL", "[decoder]") {
     REQUIRE(d.target_unit == ExecUnit::ALU);
 }
 
-TEST_CASE("Decode JALR", "[decoder]") {
+TEST_CASE("Decoder: JALR", "[decoder]") {
     uint32_t instr = i_type(100, 3, 0, 1, isa::OP_JALR);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::JALR);
@@ -145,7 +145,7 @@ TEST_CASE("Decode JALR", "[decoder]") {
     REQUIRE(d.num_src_regs == 1);
 }
 
-TEST_CASE("Decode BEQ", "[decoder]") {
+TEST_CASE("Decoder: BEQ", "[decoder]") {
     uint32_t instr = b_type(8, 2, 1, 0, isa::OP_BRANCH);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::BRANCH);
@@ -156,7 +156,7 @@ TEST_CASE("Decode BEQ", "[decoder]") {
     REQUIRE(d.num_src_regs == 2);
 }
 
-TEST_CASE("Decode all branch types", "[decoder]") {
+TEST_CASE("Decoder: all branch types", "[decoder]") {
     REQUIRE(Decoder::decode(b_type(8, 2, 1, 0, isa::OP_BRANCH)).branch_op == BranchOp::BEQ);
     REQUIRE(Decoder::decode(b_type(8, 2, 1, 1, isa::OP_BRANCH)).branch_op == BranchOp::BNE);
     REQUIRE(Decoder::decode(b_type(8, 2, 1, 4, isa::OP_BRANCH)).branch_op == BranchOp::BLT);
@@ -165,7 +165,7 @@ TEST_CASE("Decode all branch types", "[decoder]") {
     REQUIRE(Decoder::decode(b_type(8, 2, 1, 7, isa::OP_BRANCH)).branch_op == BranchOp::BGEU);
 }
 
-TEST_CASE("Decode loads", "[decoder]") {
+TEST_CASE("Decoder: loads", "[decoder]") {
     REQUIRE(Decoder::decode(i_type(0, 1, 0, 5, isa::OP_LOAD)).mem_op == MemOp::LB);
     REQUIRE(Decoder::decode(i_type(0, 1, 1, 5, isa::OP_LOAD)).mem_op == MemOp::LH);
     REQUIRE(Decoder::decode(i_type(0, 1, 2, 5, isa::OP_LOAD)).mem_op == MemOp::LW);
@@ -180,7 +180,7 @@ TEST_CASE("Decode loads", "[decoder]") {
     REQUIRE(d.imm == 16);
 }
 
-TEST_CASE("Decode stores", "[decoder]") {
+TEST_CASE("Decoder: stores", "[decoder]") {
     REQUIRE(Decoder::decode(s_type(0, 2, 1, 0, isa::OP_STORE)).mem_op == MemOp::SB);
     REQUIRE(Decoder::decode(s_type(0, 2, 1, 1, isa::OP_STORE)).mem_op == MemOp::SH);
     REQUIRE(Decoder::decode(s_type(0, 2, 1, 2, isa::OP_STORE)).mem_op == MemOp::SW);
@@ -191,7 +191,7 @@ TEST_CASE("Decode stores", "[decoder]") {
     REQUIRE(d.num_src_regs == 2);
 }
 
-TEST_CASE("Decode M-extension multiply", "[decoder]") {
+TEST_CASE("Decoder: M-extension multiply", "[decoder]") {
     auto d = Decoder::decode(r_type(0x01, 2, 1, 0, 5, isa::OP_ALU_R));
     REQUIRE(d.type == InstructionType::MUL);
     REQUIRE(d.muldiv_op == MulDivOp::MUL);
@@ -202,7 +202,7 @@ TEST_CASE("Decode M-extension multiply", "[decoder]") {
     REQUIRE(Decoder::decode(r_type(0x01, 2, 1, 3, 5, isa::OP_ALU_R)).muldiv_op == MulDivOp::MULHU);
 }
 
-TEST_CASE("Decode M-extension divide", "[decoder]") {
+TEST_CASE("Decoder: M-extension divide", "[decoder]") {
     auto d = Decoder::decode(r_type(0x01, 2, 1, 4, 5, isa::OP_ALU_R));
     REQUIRE(d.type == InstructionType::DIV);
     REQUIRE(d.muldiv_op == MulDivOp::DIV);
@@ -213,7 +213,7 @@ TEST_CASE("Decode M-extension divide", "[decoder]") {
     REQUIRE(Decoder::decode(r_type(0x01, 2, 1, 7, 5, isa::OP_ALU_R)).muldiv_op == MulDivOp::REMU);
 }
 
-TEST_CASE("Decode ECALL", "[decoder]") {
+TEST_CASE("Decoder: ECALL", "[decoder]") {
     uint32_t instr = i_type(0, 0, 0, 0, isa::OP_SYSTEM);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::ECALL);
@@ -221,14 +221,14 @@ TEST_CASE("Decode ECALL", "[decoder]") {
     REQUIRE(d.has_rd == false);
 }
 
-TEST_CASE("Decode EBREAK", "[decoder]") {
+TEST_CASE("Decoder: EBREAK", "[decoder]") {
     uint32_t instr = i_type(1, 0, 0, 0, isa::OP_SYSTEM);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::EBREAK);
     REQUIRE(d.target_unit == ExecUnit::SYSTEM);
 }
 
-TEST_CASE("Decode CSRRS (warp_id)", "[decoder]") {
+TEST_CASE("Decoder: CSRRS (warp_id)", "[decoder]") {
     // CSRRS x5, 0xC00, x0: funct3=2, imm=0xC00, rs1=0, rd=5
     uint32_t instr = i_type(0xC00, 0, 2, 5, isa::OP_SYSTEM);
     auto d = Decoder::decode(instr);
@@ -238,19 +238,19 @@ TEST_CASE("Decode CSRRS (warp_id)", "[decoder]") {
     REQUIRE(d.has_rd == true);
 }
 
-TEST_CASE("Decode CSRRS with nonzero rs1 is invalid", "[decoder]") {
+TEST_CASE("Decoder: CSRRS with nonzero rs1 is invalid", "[decoder]") {
     uint32_t instr = i_type(0xC00, 1, isa::FUNCT3_CSRRS, 5, isa::OP_SYSTEM);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::INVALID);
 }
 
-TEST_CASE("Decode CSRRW is invalid for identity CSRs", "[decoder]") {
+TEST_CASE("Decoder: CSRRW is invalid for identity CSRs", "[decoder]") {
     uint32_t instr = i_type(0xC00, 0, isa::FUNCT3_CSRRW, 5, isa::OP_SYSTEM);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::INVALID);
 }
 
-TEST_CASE("Decode FENCE is NOP", "[decoder]") {
+TEST_CASE("Decoder: FENCE is NOP", "[decoder]") {
     uint32_t instr = i_type(0, 0, 0, 0, isa::OP_FENCE);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::FENCE);
@@ -259,7 +259,7 @@ TEST_CASE("Decode FENCE is NOP", "[decoder]") {
     REQUIRE(d.num_src_regs == 0);
 }
 
-TEST_CASE("Decode VDOT8", "[decoder]") {
+TEST_CASE("Decoder: VDOT8", "[decoder]") {
     // VDOT8 rd, x1, x2: R-type, opcode=0001011, funct7=0x00, funct3=0.
     // Spec §2.2: rd is REINTERPRETED as the accumulator index (rd[3:0]); VDOT8
     // reads/writes the accumulator file and NO GPRF rd. It reads exactly two
@@ -277,7 +277,7 @@ TEST_CASE("Decode VDOT8", "[decoder]") {
     REQUIRE(d.rs2 == 2);
 }
 
-TEST_CASE("Decode VDOT8 accumulator index masks to low 4 bits", "[decoder]") {
+TEST_CASE("Decoder: VDOT8 accumulator index masks to low 4 bits", "[decoder]") {
     // Spec §2.2/§7.1: only rd[3:0] selects the accumulator; bit 4 is reserved.
     // rd=17 (0b10001) must alias accumulator index 1.
     uint32_t instr = r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 17, isa::OP_VDOT8);
@@ -288,7 +288,7 @@ TEST_CASE("Decode VDOT8 accumulator index masks to low 4 bits", "[decoder]") {
     REQUIRE(d.writes_accum == true);
 }
 
-TEST_CASE("Decode MOV_G2A", "[decoder]") {
+TEST_CASE("Decoder: MOV_G2A", "[decoder]") {
     // MOV_G2A rd, rs1: funct7=0x01. acc[rd[3:0]] <- gpr[rs1]. Executes on ALU;
     // writes the accumulator (no GPRF write), reads one GPRF operand.
     uint32_t instr = r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0, 6, isa::OP_VDOT8);
@@ -303,7 +303,7 @@ TEST_CASE("Decode MOV_G2A", "[decoder]") {
     REQUIRE(d.rs1 == 3);
 }
 
-TEST_CASE("Decode MOV_G2A accumulator index masks to low 4 bits", "[decoder]") {
+TEST_CASE("Decoder: MOV_G2A accumulator index masks to low 4 bits", "[decoder]") {
     // rd=20 (0b10100) -> acc index 4.
     uint32_t instr = r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0, 20, isa::OP_VDOT8);
     auto d = Decoder::decode(instr);
@@ -311,7 +311,7 @@ TEST_CASE("Decode MOV_G2A accumulator index masks to low 4 bits", "[decoder]") {
     REQUIRE(d.accum_index == 4);
 }
 
-TEST_CASE("Decode MOV_A2G", "[decoder]") {
+TEST_CASE("Decoder: MOV_A2G", "[decoder]") {
     // MOV_A2G rd, rs1: funct7=0x02. gpr[rd] <- acc[rs1[3:0]]. Executes on ALU;
     // writes the GPRF rd, reads the accumulator (sourced from rs1[3:0]), and
     // reads NO GPRF source operand.
@@ -327,7 +327,7 @@ TEST_CASE("Decode MOV_A2G", "[decoder]") {
     REQUIRE(d.accum_index == 9);         // rs1[3:0]
 }
 
-TEST_CASE("Decode MOV_A2G accumulator index masks to low 4 bits", "[decoder]") {
+TEST_CASE("Decoder: MOV_A2G accumulator index masks to low 4 bits", "[decoder]") {
     // rs1=18 (0b10010) -> acc index 2.
     uint32_t instr = r_type(isa::FUNCT7_MOV_A2G, 0, 18, 0, 7, isa::OP_VDOT8);
     auto d = Decoder::decode(instr);
@@ -335,7 +335,7 @@ TEST_CASE("Decode MOV_A2G accumulator index masks to low 4 bits", "[decoder]") {
     REQUIRE(d.accum_index == 2);
 }
 
-TEST_CASE("Decode TLOOKUP", "[decoder]") {
+TEST_CASE("Decoder: TLOOKUP", "[decoder]") {
     // TLOOKUP x5, x1, 256: I-type, opcode=0101011
     uint32_t instr = i_type(256, 1, 0, 5, isa::OP_TLOOKUP);
     auto d = Decoder::decode(instr);
@@ -348,7 +348,7 @@ TEST_CASE("Decode TLOOKUP", "[decoder]") {
     REQUIRE(d.rs1 == 1);
 }
 
-TEST_CASE("Decode custom-0 reserved funct7 is invalid", "[decoder]") {
+TEST_CASE("Decoder: custom-0 reserved funct7 is invalid", "[decoder]") {
     // Spec §2.2.1: funct7 0x00/0x01/0x02 are VDOT8/MOV_G2A/MOV_A2G; ALL other
     // funct7 values under opcode 0x0b are reserved and decode as illegal.
     // funct7=0x01 is now MOV_G2A (a valid instruction), so the INVALID case
@@ -361,7 +361,7 @@ TEST_CASE("Decode custom-0 reserved funct7 is invalid", "[decoder]") {
             == InstructionType::INVALID);
 }
 
-TEST_CASE("Decode custom-0 nonzero funct3 is invalid", "[decoder]") {
+TEST_CASE("Decoder: custom-0 nonzero funct3 is invalid", "[decoder]") {
     // Spec §2.2.1: all three custom-0 instructions use funct3=000; any other
     // funct3 is reserved/illegal even with a defined funct7.
     REQUIRE(Decoder::decode(r_type(isa::FUNCT7_VDOT8, 2, 1, 0x1, 5, isa::OP_VDOT8)).type

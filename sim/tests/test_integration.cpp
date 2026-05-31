@@ -156,7 +156,7 @@ TEST_CASE("Integration: ADD chain correctness and completion", "[integration]") 
     IntegrationFixture f;
     // 10 sequential ADDIs: x5 = 1+2+3+...+10 = 55
     std::vector<uint32_t> prog;
-    for (int i = 1; i <= 10; ++i) {
+    for (uint32_t i = 1; i <= 10; ++i) {
         prog.push_back(ADDI(5, 5, i));
     }
     prog.push_back(ECALL());
@@ -798,7 +798,7 @@ TEST_CASE("Integration: interleaved fixed-latency ops never alias a writeback cy
     // so the in-warp scoreboard does not serialize the stream — the scheduler
     // issues as fast as the writeback bitmap and unit_busy_ countdowns allow.
     std::vector<uint32_t> prog;
-    for (int rep = 0; rep < 4; ++rep) {
+    for (uint32_t rep = 0; rep < 4; ++rep) {
         prog.push_back(ADDI(5, 0, rep + 1));    // ALU
         prog.push_back(MUL(6, 5, 5));           // MULTIPLY (pipelined)
         prog.push_back(TLOOKUP(7, 5, 0));       // TLOOKUP (iterative, 17)

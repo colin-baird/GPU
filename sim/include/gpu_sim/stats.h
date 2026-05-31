@@ -38,8 +38,8 @@ struct Stats {
     //     cycle is already claimed in the writeback bitmap (the scheduler
     //     proactively avoided a fixed-vs-fixed writeback collision).
     //   - ldst_fifo_full: an LDST issue blocked by FIFO-occupancy accounting.
-    std::array<uint64_t, 6> scheduler_unit_busy_stall_cycles{};
-    std::array<uint64_t, 6> scheduler_writeback_contention_stall_cycles{};
+    std::array<uint64_t, NUM_REAL_EXEC_UNITS> scheduler_unit_busy_stall_cycles{};
+    std::array<uint64_t, NUM_REAL_EXEC_UNITS> scheduler_writeback_contention_stall_cycles{};
     uint64_t scheduler_ldst_fifo_full_stall_cycles = 0;
     uint64_t operand_collector_busy_cycles = 0;
     uint64_t branch_predictions = 0;

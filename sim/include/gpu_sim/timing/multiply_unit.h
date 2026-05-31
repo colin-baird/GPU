@@ -78,7 +78,7 @@ public:
 private:
     struct PipelineEntry {
         WritebackEntry wb;
-        uint32_t cycles_remaining;
+        uint32_t cycles_remaining = 0;
     };
 
     uint32_t pipeline_stages_;  // config
