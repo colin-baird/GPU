@@ -32,6 +32,7 @@ add_gpu_test(test_divide_structural_hazard test_divide_structural_hazard.cpp)
 add_gpu_test(test_divide_completion_fifo test_divide_completion_fifo.cpp)
 add_gpu_test(test_x0_no_writeback test_x0_no_writeback.cpp)
 add_gpu_test(test_shared_memory_unit test_shared_memory_unit.cpp)
+add_gpu_test(test_shared_memory_integration test_shared_memory_integration.cpp)
 add_gpu_test(test_writeback_arbiter_dual_ldst test_writeback_arbiter_dual_ldst.cpp)
 
 if(GPU_SIM_USE_DRAMSIM3)
