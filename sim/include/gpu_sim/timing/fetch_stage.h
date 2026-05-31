@@ -151,15 +151,14 @@ private:
     // Per-warp deactivation-request Wire (owned by TimingModel; see
     // set_deactivation_request above). Read combinationally during the
     // eligibility scan so an ECALL-retirement deactivation asserted earlier
-    // in this same tick masks the warp out of the fetch pick.  // back-pointer
-    const Wire<std::array<bool, MAX_WARPS>>* deactivation_request_ = nullptr;
+    // in this same tick masks the warp out of the fetch pick.
+    const Wire<std::array<bool, MAX_WARPS>>* deactivation_request_ = nullptr;  // back-pointer
 
     // Per-warp instruction-buffer flush-request Wire (owned by TimingModel;
     // see set_instr_buffer_flush_request above). Driven by apply_redirect();
     // consumed at the per-warp instr_buffer.commit() in TimingModel::tick()'s
     // commit phase.
-    // back-pointer
-    Wire<std::array<bool, MAX_WARPS>>* instr_buffer_flush_request_ = nullptr;
+    Wire<std::array<bool, MAX_WARPS>>* instr_buffer_flush_request_ = nullptr;  // back-pointer
 };
 
 } // namespace gpu_sim

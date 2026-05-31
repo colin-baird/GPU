@@ -85,8 +85,7 @@ private:
     // Back-pointer to the cross-stage addr-gen FIFO owned by TimingModel.
     // evaluate() calls stage_pop() directly; the pop applies at the ungated
     // cross-stage commit pass. nullptr-tolerant for unit tests.
-    // back-pointer
-    RegFifo<AddrGenFIFOEntry>* addr_gen_fifo_ = nullptr;  // timing-naming-allow: back-pointer to TimingModel-owned cross-stage RegFifo; the FIFO itself is enrolled and committed at the TimingModel-owned cross-stage commit pass.
+    RegFifo<AddrGenFIFOEntry>* addr_gen_fifo_ = nullptr;  // back-pointer: the FIFO itself is enrolled and committed at the TimingModel-owned cross-stage commit pass.
 };
 
 } // namespace gpu_sim

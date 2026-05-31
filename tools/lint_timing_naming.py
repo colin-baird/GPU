@@ -25,8 +25,12 @@ State-shape rules:
   inline constructor body OR the corresponding `.cpp` constructor). A
   Reg/RegFifo member whose owning class does NOT derive
   `RegisteredStage` is also flagged (the mixin is mandatory for
-  registers). `Wire<>` is exempt: a `Wire` is not a `RegBase`, has no
-  committed twin, and is reset/driven inline by its producer.
+  registers). A *pointer* to a primitive (`RegFifo<T>* foo_`) is not an
+  owned member — it is a back-pointer to state owned and committed
+  elsewhere (the TimingModel-owned cross-stage FIFOs); it is classified
+  as a pointer (requiring `// back-pointer`), never enrolled. `Wire<>`
+  is exempt: a `Wire` is not a `RegBase`, has no committed twin, and is
+  reset/driven inline by its producer.
 
   *Prefix layer* — every public const member function returning `bool`,
   `std::optional<…>`, a payload struct, or a payload reference must
@@ -741,8 +745,18 @@ _REGFIFO_TYPE_RE = re.compile(r"\bRegFifo\s*<")
 
 
 def _is_reg_field(type_: str) -> bool:
-    """Return True iff the field's type is a Reg<T>, PulseReg<T>, or
-    RegFifo<T>."""
+    """Return True iff the field's type is an *owned* Reg<T>, PulseReg<T>,
+    or RegFifo<T> primitive.
+
+    A pointer to a primitive (`RegFifo<T>* foo_`) is excluded: it is a
+    back-pointer to a register owned and committed elsewhere (the
+    TimingModel-owned cross-stage FIFOs), not an owned register that the
+    enrollment rule applies to. Enrollment drives owned members; a
+    pointer is never enrolled, so matching it here would be a category
+    error. Such fields are classified as pointers by the strict-taxonomy
+    layer instead (requiring `// back-pointer`)."""
+    if _is_pointer_type(type_):
+        return False
     return bool(
         _REG_TYPE_RE.search(type_)
         or _PULSEREG_TYPE_RE.search(type_)
@@ -949,6 +963,13 @@ _PLAIN_DATA_TYPE_RE = re.compile(
 
 
 def _is_primitive_state_type(type_: str) -> bool:
+    # A pointer to a primitive (`RegFifo<T>* foo_`) is NOT an owned
+    # primitive — it is a back-pointer to state owned elsewhere. Treat it
+    # as a pointer so the strict-taxonomy layer requires the `// back-
+    # pointer` classification rather than silently accepting it as an
+    # owned register.
+    if _is_pointer_type(type_):
+        return False
     return bool(
         _REG_TYPE_RE.search(type_)
         or _PULSEREG_TYPE_RE.search(type_)

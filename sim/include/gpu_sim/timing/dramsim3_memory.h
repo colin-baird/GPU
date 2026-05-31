@@ -231,9 +231,9 @@ private:
     // fabric half stages up to chunks_per_line pushes per submit; the DRAM
     // half may stage multiple pops per fabric cycle when
     // ticks_per_fabric_ > 1).
-    RegFifo<DRAMSim3PendingChunk>* request_fifo_ = nullptr;  // timing-naming-allow: back-pointer to TimingModel-owned cross-stage RegFifo; the FIFO itself is committed at TimingModel::commit_cross_stage_fifos().
-    RegFifo<MemoryResponse>* mem_responses_ = nullptr;       // timing-naming-allow: back-pointer to TimingModel-owned cross-stage RegFifo.
-    RegFifo<MemoryResponse>* mem_write_acks_ = nullptr;      // timing-naming-allow: back-pointer to TimingModel-owned cross-stage RegFifo.
+    RegFifo<DRAMSim3PendingChunk>* request_fifo_ = nullptr;  // back-pointer: committed at TimingModel::commit_cross_stage_fifos().
+    RegFifo<MemoryResponse>* mem_responses_ = nullptr;       // back-pointer: TimingModel-owned cross-stage RegFifo.
+    RegFifo<MemoryResponse>* mem_write_acks_ = nullptr;      // back-pointer: TimingModel-owned cross-stage RegFifo.
 
     // Number of write chunks currently in request_fifo_. Tracked explicitly
     // so submit_write can enforce the write-region bound in O(1). Mutated in

@@ -223,8 +223,8 @@ private:
     // members of either, borrowing the WarpState[] ownership pattern.
     // nullptr-tolerant for unit-test fixtures that own a local RegFifo and
     // commit it directly.
-    RegFifo<MemoryResponse>* mem_responses_ = nullptr;  // timing-naming-allow: back-pointer to TimingModel-owned cross-stage RegFifo; the FIFO itself is committed at TimingModel::commit_cross_stage_fifos().
-    RegFifo<MemoryResponse>* mem_write_acks_ = nullptr; // timing-naming-allow: back-pointer to TimingModel-owned cross-stage RegFifo; the FIFO itself is committed at TimingModel::commit_cross_stage_fifos().
+    RegFifo<MemoryResponse>* mem_responses_ = nullptr;  // back-pointer: committed at TimingModel::commit_cross_stage_fifos().
+    RegFifo<MemoryResponse>* mem_write_acks_ = nullptr; // back-pointer: committed at TimingModel::commit_cross_stage_fifos().
     // PulseReg<T> request slots. Default to T{} each cycle via
     // PulseReg::commit()'s post-flip reset; cache overrides by calling
     // set_next_*_request during its evaluate.

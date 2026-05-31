@@ -149,8 +149,7 @@ private:
     // committed in TimingModel's dedicated ungated cross-stage FIFO commit
     // pass. Wired here via set_addr_gen_fifo() at construction.
     // nullptr-tolerant for unit tests that exercise this stage in isolation.
-    // back-pointer
-    RegFifo<AddrGenFIFOEntry>* addr_gen_fifo_ = nullptr;  // timing-naming-allow: back-pointer to TimingModel-owned cross-stage RegFifo; the FIFO itself is enrolled and committed at the TimingModel-owned cross-stage commit pass.
+    RegFifo<AddrGenFIFOEntry>* addr_gen_fifo_ = nullptr;  // back-pointer: the FIFO itself is enrolled and committed at the TimingModel-owned cross-stage commit pass.
     // Empty fallback view returned by current_fifo_entries() when the back-
     // pointer is null (unit-test paths). const-after-construction sentinel —
     // not state, just a return-by-reference target for the nullptr branch.
