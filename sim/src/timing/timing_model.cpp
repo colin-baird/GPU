@@ -48,7 +48,6 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP: return WarpRestReason::WAIT_UNIT_TLOOKUP;
         case SchedulerIssueOutcome::UNIT_BUSY_LDST:    return WarpRestReason::WAIT_UNIT_LDST;
         case SchedulerIssueOutcome::UNIT_BUSY_ACCUM:   return WarpRestReason::WAIT_UNIT_ACCUM;
-        case SchedulerIssueOutcome::COLLECTOR_STALL:   return WarpRestReason::WAIT_COLLECTOR;
         case SchedulerIssueOutcome::BRANCH_SHADOW:     return WarpRestReason::WAIT_BRANCH_SHADOW;
         case SchedulerIssueOutcome::AT_BARRIER:        return WarpRestReason::WAIT_BARRIER;
         case SchedulerIssueOutcome::READY_NOT_SELECTED:return WarpRestReason::WAIT_ROUND_ROBIN;
@@ -286,12 +285,6 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // DIVIDE is variable-latency: the scheduler polls the divide unit's
     // backward busy wire to gate DIV issue (plus a travel-window countdown).
     scheduler_->set_divide_unit(div_.get());
-    // Wire the operand collector so the scheduler's issue path can read the
-    // collector's combinational-backward next_collector_stalled() — the LOCAL
-    // accumulator-port stall surfaced through the collector. When set, the
-    // scheduler issues nothing this cycle (the single opcoll slot is frozen)
-    // while bitmap_head_ and the GPRF-side units keep advancing.
-    scheduler_->set_operand_collector(opcoll_.get());
 
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(), func_model);
     // Wire the drained-query callable into the panic controller. The

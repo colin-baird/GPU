@@ -69,18 +69,20 @@ void AccumUnit::evaluate() {
 void AccumUnit::commit() {
     // Writeback-stall self-gate. On a stalled cycle this stage holds — no
     // commit_all() flip, no Stats increment — so the pipeline and result
-    // buffer re-evaluate identically next tick. The AccumUnit freezes on
-    // EITHER the global writeback stall OR the LOCAL accumulator-port stall:
-    //   * The global stall is honored so the unit does not double-accept while
-    //     the operand collector is globally frozen and re-presenting a held op.
-    //   * The local accum stall (asserted when a SHLDA accum result preempts
-    //     this unit's result at the accumulator port) holds the result buffer
-    //     so the preempted result is re-presented and drained next cycle.
+    // buffer re-evaluate identically next tick. The AccumUnit honors the
+    // GLOBAL writeback stall exactly like every other fixed-latency unit. That
+    // single stall now covers BOTH cases that affect this unit:
+    //   * The arbiter preempted the GPRF port (a load over a due writeback),
+    //     freezing the whole front-end so this unit does not double-accept
+    //     while the operand collector is frozen and re-presenting a held op.
+    //   * A SHLDA accumulator result preempted THIS unit at the accumulator
+    //     port — the arbiter asserts the same global stall (§4.7), so the
+    //     preempted result is held and re-presented next cycle.
     // consume_result() is a pure read, so the held result needs no release
-    // wire — the gated commit simply does not let evaluate() overwrite it.
-    if (wb_arbiter_ != nullptr &&
-        (wb_arbiter_->next_writeback_stall() ||
-         wb_arbiter_->next_accum_writeback_stall())) {
+    // wire — the gated commit simply does not let evaluate() overwrite it. The
+    // arbiter never drains this unit on a stalled cycle (its accum-port drain
+    // gates on !writeback_stall), so a held result is never drained twice.
+    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
 

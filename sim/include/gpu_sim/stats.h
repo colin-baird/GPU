@@ -145,13 +145,13 @@ struct Stats {
     // writeback-stall source — a divide finishing alongside a fixed retire no
     // longer preempts (it buffers in its completion FIFO instead).
     uint64_t fixed_writeback_preempted_cycles = 0;
-    // Cycles the AccumUnit's due accumulator-port writeback was held off because
-    // a higher-priority SHLDA accumulator result (from the SharedMemoryUnit)
-    // took the accumulator port. This is the LOCAL accumulator-port analog of
-    // fixed_writeback_preempted_cycles; it asserts next_accum_writeback_stall()
-    // (decoupled from the global writeback stall — the GPRF-side units never
-    // observe it). Because the SharedMemoryUnit is single-in-flight, the
-    // AccumUnit is preempted at most one cycle at a time.
+    // Cycles the AccumUnit's accumulator-port writeback was held off because a
+    // higher-priority SHLDA accumulator result (from the SharedMemoryUnit) took
+    // the accumulator port. This is the accumulator-port analog of
+    // fixed_writeback_preempted_cycles; it asserts the GLOBAL writeback stall
+    // (§4.7) so the whole front-end freezes uniformly for that one cycle — there
+    // is NO separate local stall. Because the SharedMemoryUnit is
+    // single-in-flight, the AccumUnit is preempted at most one cycle at a time.
     uint64_t accum_writeback_preempted_cycles = 0;
     // Divides that drained from the completion FIFO into an otherwise-idle
     // writeback cycle BEFORE their reserved slot (the early-exit latency win).

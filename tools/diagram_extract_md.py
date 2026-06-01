@@ -328,22 +328,11 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("SharedMemoryUnit", "WritebackArbiter", "REGISTERED",    "result"),
         ("SharedMemoryUnit", "PanicController",  "REGISTERED",    "drained"),
     ],
-    # Row 21: the decoupled accumulator-port back-pressure chain (Phase 2).
-    # `WritebackArbiter::evaluate` asserts the LOCAL COMBINATIONAL
-    # `next_accum_writeback_stall()` transient when a SHLDA accumulator result
-    # preempts the AccumUnit's result at the accumulator port. The AccumUnit
-    # reads it at the top of `commit()` (ORed with the global stall) and the
-    # OperandCollector reads it in `evaluate()` (folded into collector_stalled
-    # only when its held output targets ACCUM) — BOTH of those edges are
-    # WritebackArbiter→{AccumUnit,OperandCollector} COMBINATIONAL and already
-    # covered by row 16's writeback-stall fan-out (deduped at emit time). The
-    # NEW edge is the OperandCollector publishing `next_collector_stalled()`,
-    # which `WarpScheduler::evaluate` reads to suppress this cycle's issue while
-    # bitmap_head_ keeps advancing. COMBINATIONAL backward (the scheduler is
-    # upstream of the collector).
-    21: [
-        ("OperandCollector", "WarpScheduler", "COMBINATIONAL", "collector stalled"),
-    ],
+    # Note: the accumulator-port preemption (a SHLDA result over the AccumUnit,
+    # §4.7) does NOT add cross-stage edges of its own — it asserts the GLOBAL
+    # `next_writeback_stall()`, whose fan-out to the AccumUnit, OperandCollector,
+    # and WarpScheduler is already covered by row 16. There is no separate
+    # local-stall wire and no OperandCollector→WarpScheduler edge.
 }
 
 

@@ -894,7 +894,7 @@ struct AccumPortHarness {
 
 }  // namespace
 
-TEST_CASE("Phase 2: SHLDA preempts the ACCUM unit; the local stall asserts and "
+TEST_CASE("Phase 2: SHLDA preempts the ACCUM unit; the global stall asserts and "
           "the AccumUnit drains next cycle",
           "[accumulator][shared_accum][writeback][timing]") {
     AccumPortHarness h;
@@ -920,18 +920,18 @@ TEST_CASE("Phase 2: SHLDA preempts the ACCUM unit; the local stall asserts and "
     REQUIRE(h.accum.current_result_writes_accum());
 
     // (3) The contention cycle: BOTH the SHLDA accum result and the AccumUnit
-    // result present at the accumulator port. SHLDA wins; the local stall
-    // asserts; the AccumUnit holds.
+    // result present at the accumulator port. SHLDA wins; the GLOBAL writeback
+    // stall asserts (the whole front-end freezes for one cycle); the AccumUnit
+    // holds.
     h.accum.seed_next();
     h.shmem.seed_next();
     h.scoreboard.seed_next();
     h.arbiter.evaluate();
-    REQUIRE(h.arbiter.next_accum_writeback_stall());     // LOCAL stall asserted
-    REQUIRE_FALSE(h.arbiter.next_writeback_stall());     // GLOBAL stall NOT asserted
+    REQUIRE(h.arbiter.next_writeback_stall());     // GLOBAL stall asserted
     h.accum.evaluate();
     h.shmem.evaluate();
     h.arbiter.commit();
-    h.accum.commit();   // gated by the local accum stall -> holds
+    h.accum.commit();   // gated by the global writeback stall -> holds
     h.shmem.commit();
     h.shared_fifo.commit();
     h.scoreboard.commit();
@@ -949,7 +949,7 @@ TEST_CASE("Phase 2: SHLDA preempts the ACCUM unit; the local stall asserts and "
     h.shmem.seed_next();
     h.scoreboard.seed_next();
     h.arbiter.evaluate();
-    REQUIRE_FALSE(h.arbiter.next_accum_writeback_stall());  // no contender now
+    REQUIRE_FALSE(h.arbiter.next_writeback_stall());  // no contender now
     h.accum.evaluate();
     h.shmem.evaluate();
     h.arbiter.commit();
@@ -964,20 +964,24 @@ TEST_CASE("Phase 2: SHLDA preempts the ACCUM unit; the local stall asserts and "
     REQUIRE(h.stats.accum_writeback_preempted_cycles == 1);  // still 1
 }
 
-TEST_CASE("Phase 2: a GPRF-side MULTIPLY result drains unaffected through an "
-          "accum-port preemption",
+TEST_CASE("Phase 2: a GPRF MULTIPLY result coinciding with an accum-port "
+          "preemption is HELD, not consumed-then-frozen",
           "[accumulator][shared_accum][writeback][timing]") {
-    // P3 (the GPRF-decoupling half): the SHLDA-vs-AccumUnit preemption asserts
-    // ONLY the local accum stall, never the global one, so a GPRF-side MULTIPLY
-    // result presenting the same cycle retires normally.
+    // The SHLDA-vs-AccumUnit accumulator-port preemption asserts the GLOBAL
+    // writeback stall (there is no separate local stall). A GPRF-side MULTIPLY
+    // result presenting the SAME cycle is therefore HELD (its gated commit
+    // re-presents it) rather than consumed-then-frozen — which would
+    // double-drain it. It retires cleanly the NEXT cycle, concurrently with the
+    // now-uncontested AccumUnit on the separate accumulator port.
     AccumPortHarness h;
 
     h.push_shlda(5);
     h.drain_shmem_until_result();
     REQUIRE(h.shmem.current_has_result());
 
-    // AccumUnit result into acc[7]; a MULTIPLY result into GPR x5.
+    // SHLDA dest acc[5]; AccumUnit dest acc[7]; MULTIPLY dest GPR x5.
     h.scoreboard.seed_next();
+    h.scoreboard.set_accum_pending(0, 5);
     h.scoreboard.set_accum_pending(0, 7);
     h.scoreboard.set_pending(0, 5);
     h.scoreboard.commit();
@@ -994,103 +998,58 @@ TEST_CASE("Phase 2: a GPRF-side MULTIPLY result drains unaffected through an "
     REQUIRE(h.mul.current_has_result());
 
     // Contention cycle: SHLDA (accum port) + AccumUnit (accum port) + MULTIPLY
-    // (GPRF port). The SHLDA preempts the AccumUnit on the LOCAL accum stall;
-    // the MULTIPLY drains on the GPRF port unaffected.
+    // (GPRF port). The SHLDA preempts the AccumUnit and asserts the GLOBAL
+    // stall, so the MULTIPLY is held too (its reserved-slot drain gates on
+    // !writeback_stall) — the consume-then-freeze double-drain is prevented.
     h.accum.seed_next();
     h.mul.seed_next();
     h.shmem.seed_next();
     h.scoreboard.seed_next();
     h.arbiter.evaluate();
-    REQUIRE(h.arbiter.next_accum_writeback_stall());
+    REQUIRE(h.arbiter.next_writeback_stall());            // GLOBAL stall asserted
+    h.accum.evaluate();
+    h.mul.evaluate();
+    h.shmem.evaluate();
+    h.arbiter.commit();
+    h.accum.commit();   // held (global stall)
+    h.mul.commit();     // held (global stall) -> NOT consumed this cycle
+    h.shmem.commit();
+    h.shared_fifo.commit();
+    h.scoreboard.commit();
+
+    // SHLDA drained acc[5]; the MULTIPLY (x5) and the AccumUnit (acc[7]) are
+    // BOTH still pending — held, not retired, not doubled.
+    REQUIRE_FALSE(h.scoreboard.current_accum_pending(0, 5));
+    REQUIRE(h.scoreboard.current_pending(0, 5));          // MULTIPLY held
+    REQUIRE(h.scoreboard.current_accum_pending(0, 7));    // AccumUnit held
+    REQUIRE(h.mul.current_has_result());                  // re-presents
+    REQUIRE(h.accum.current_has_result());
+
+    // Next cycle: no SHLDA contender. The MULTIPLY retires on the GPRF port and
+    // the AccumUnit on the (independent) accumulator port — same cycle.
+    h.accum.seed_next();
+    h.mul.seed_next();
+    h.shmem.seed_next();
+    h.scoreboard.seed_next();
+    h.arbiter.evaluate();
     REQUIRE_FALSE(h.arbiter.next_writeback_stall());
     h.accum.evaluate();
     h.mul.evaluate();
     h.shmem.evaluate();
     h.arbiter.commit();
     h.accum.commit();
-    h.mul.commit();   // NOT gated (global stall is clear) -> drains
+    h.mul.commit();
     h.shmem.commit();
     h.shared_fifo.commit();
     h.scoreboard.commit();
 
-    // The MULTIPLY GPRF writeback retired this cycle despite the accum-port
-    // preemption; the AccumUnit's acc[7] is still held.
-    REQUIRE_FALSE(h.scoreboard.current_pending(0, 5));   // GPRF x5 cleared
-    REQUIRE(h.scoreboard.current_accum_pending(0, 7));   // acc[7] held
-    REQUIRE_FALSE(h.mul.current_has_result());           // MULTIPLY consumed
+    // Both retired EXACTLY once — not lost, not doubled.
+    REQUIRE_FALSE(h.scoreboard.current_pending(0, 5));       // x5 cleared
+    REQUIRE_FALSE(h.scoreboard.current_accum_pending(0, 7)); // acc[7] cleared
+    REQUIRE_FALSE(h.mul.current_has_result());
+    REQUIRE_FALSE(h.accum.current_has_result());
     REQUIRE(h.arbiter.current_committed_entry().has_value());
     REQUIRE(h.arbiter.current_committed_entry()->source_unit == ExecUnit::MULTIPLY);
-}
-
-TEST_CASE("Phase 2: the operand collector freezes ONLY when its held op targets "
-          "ACCUM",
-          "[accumulator][shared_accum][operand_collector][timing]") {
-    // P2: drive the OperandCollector with the LOCAL accum stall asserted by a
-    // standalone arbiter, and assert it freezes iff its held output targets
-    // ExecUnit::ACCUM.
-    Stats stats;
-    Scoreboard scoreboard;
-    WritebackArbiter arbiter(scoreboard, stats);
-    AccumUnit accum(1, stats);
-    RegFifo<AddrGenFIFOEntry> shared_fifo;
-    SharedMemoryUnit shmem(32, 1, stats);
-    arbiter.add_source(&accum);
-    arbiter.add_source(&shmem);
-    accum.set_writeback_arbiter(&arbiter);
-    shmem.set_shared_mem_fifo(&shared_fifo);
-
-    // Arm the SHLDA accum result and an AccumUnit result so the arbiter asserts
-    // the local accum stall on the next evaluate.
-    shared_fifo.stage_push(make_shlda_entry(0, 5));
-    shared_fifo.commit();
-    for (uint32_t guard = 0; guard < 16 && !shmem.current_has_result(); ++guard) {
-        shmem.seed_next();
-        shmem.evaluate();
-        shmem.commit();
-        shared_fifo.commit();
-    }
-    REQUIRE(shmem.current_has_result());
-
-    accum.seed_next();
-    accum.accept(make_dispatch(encode_vdot8(7, 1, 2)), 0);
-    accum.evaluate();
-    accum.commit();
-    REQUIRE(accum.current_has_result());
-
-    auto drive_collector = [&](uint32_t held_raw) -> bool {
-        // Build a collector holding `held_raw` as its committed output, then run
-        // one tick with the accum stall asserted and report whether it froze
-        // (output preserved == frozen).
-        OperandCollector opcoll(stats);
-        opcoll.set_writeback_arbiter(&arbiter);
-        // Latch the op as the collector's committed output: accept() into the
-        // staged slot, evaluate() produces the output, commit() latches it.
-        opcoll.seed_next();
-        opcoll.accept(make_issue(held_raw));
-        opcoll.evaluate();
-        opcoll.commit();
-        REQUIRE(opcoll.current_output().has_value());
-
-        // The contention tick: arbiter asserts the local accum stall.
-        accum.seed_next();
-        shmem.seed_next();
-        arbiter.evaluate();
-        REQUIRE(arbiter.next_accum_writeback_stall());
-        opcoll.seed_next();
-        opcoll.evaluate();
-        const bool stalled = opcoll.next_collector_stalled();
-        opcoll.commit();
-        // Roll back the accum/shmem so the next probe re-presents the same
-        // contention (commit nothing on them here; the harness is read-only on
-        // them for this probe).
-        return stalled;
-    };
-
-    // An ACCUM-targeting held op (VDOT8) => the collector freezes.
-    REQUIRE(drive_collector(encode_vdot8(7, 1, 2)) == true);
-    // A non-ACCUM held op (a plain ADDI -> ALU) => the collector does NOT
-    // freeze; it flows to its own unaffected unit.
-    REQUIRE(drive_collector(encode_addi(5, 0, 1)) == false);
 }
 
 TEST_CASE("Phase 2: SHLDA to accumulator index 0 is NOT dropped",
@@ -1124,19 +1083,19 @@ TEST_CASE("Phase 2: SHLDA to accumulator index 0 is NOT dropped",
     REQUIRE(stats.loads_dropped_x0 == 0);
 }
 
-TEST_CASE("Phase 2: a stalled collector makes the scheduler issue nothing but "
-          "keep its bookkeeping advancing",
+TEST_CASE("Phase 2 regression: an accum-port preemption HOLDS the scheduler's "
+          "already-issued op (no dropped issue)",
           "[accumulator][shared_accum][warp_scheduler][timing]") {
-    // P3 (the scheduler half): when the operand collector is frozen by the
-    // LOCAL accum stall (holding an ACCUM op), the scheduler must issue NOTHING
-    // (COLLECTOR_STALL diagnostic) while still running its top-of-evaluate
-    // bookkeeping (round-robin advance, bitmap_head_ advance). It does NOT
-    // early-return like the global stall. The observable consequences:
-    //   * output_ is nullopt this cycle; the diagnostic is COLLECTOR_STALL.
-    //   * the round-robin pointer advanced (the next cycle's scan starts one
-    //     warp over) — proving the bookkeeping ran rather than freezing.
+    // The accumulator-port preemption (a SHLDA result over the AccumUnit)
+    // asserts the GLOBAL writeback stall, so the scheduler early-returns and
+    // HOLDS the op it issued the PREVIOUS cycle in current_output_ (its gated
+    // commit preserves it). This is the regression guard for the dropped-issue
+    // deadlock: a lane-local stall that let the scheduler keep running would
+    // clear output_ to nullopt while the (frozen) operand collector cannot
+    // consume the held op — losing the instruction and wedging its scoreboard
+    // pending bit forever.
     SimConfig config;
-    config.num_warps = 2;
+    config.num_warps = 1;
     config.start_pc = 0;
     FunctionalModel func_model(config);
     Stats stats;
@@ -1146,38 +1105,45 @@ TEST_CASE("Phase 2: a stalled collector makes the scheduler issue nothing but "
     AccumUnit accum(1, stats);
     RegFifo<AddrGenFIFOEntry> shared_fifo;
     SharedMemoryUnit shmem(32, 1, stats);
-    OperandCollector opcoll(stats);
 
     std::vector<WarpState> warps;
-    for (uint32_t w = 0; w < 2; ++w) {
-        warps.emplace_back(4);
-        warps.back().reset(0);
-    }
-    WarpScheduler scheduler(2, warps.data(), func_model, stats);
+    warps.emplace_back(4);
+    warps.back().reset(0);
+    WarpScheduler scheduler(1, warps.data(), func_model, stats);
     scheduler.set_dependencies(&scoreboard, &branch_tracker, nullptr);
     scheduler.set_writeback_arbiter(&arbiter);
-    scheduler.set_operand_collector(&opcoll);
-    opcoll.set_writeback_arbiter(&arbiter);
     arbiter.add_source(&accum);
     arbiter.add_source(&shmem);
     accum.set_writeback_arbiter(&arbiter);
     shmem.set_shared_mem_fifo(&shared_fifo);
 
-    // Give both warps an ADDI ready to issue.
-    auto push = [&](uint32_t warp, uint32_t pc, uint32_t raw) {
-        func_model.instruction_memory().write(pc / 4, raw);
-        BufferEntry e;
-        e.decoded = Decoder::decode(raw);
-        e.warp_id = warp;
-        e.pc = pc;
-        warps[warp].instr_buffer.push(e);
-    };
-    push(0, 0, encode_addi(5, 0, 1));
-    push(1, 0, encode_addi(6, 0, 2));
+    // Give warp 0 an ADDI ready to issue, and commit the buffer so the
+    // scheduler sees it as the committed front.
+    func_model.instruction_memory().write(0, encode_addi(5, 0, 1));
+    BufferEntry e;
+    e.decoded = Decoder::decode(encode_addi(5, 0, 1));
+    e.warp_id = 0;
+    e.pc = 0;
+    warps[0].instr_buffer.push(e);
+    warps[0].instr_buffer.commit();
 
-    // Arm the SHLDA accum result + an AccumUnit result so the arbiter asserts
-    // the local accum stall, and latch an ACCUM op as the opcoll's committed
-    // output so its next_collector_stalled() drives true.
+    // Cycle A — a clean issue (no contention): the scheduler issues the ADDI
+    // into current_output_.
+    scoreboard.seed_next();
+    scheduler.seed_next();
+    arbiter.evaluate();
+    REQUIRE_FALSE(arbiter.next_writeback_stall());
+    scheduler.evaluate();
+    scheduler.commit();
+    arbiter.commit();
+    scoreboard.commit();
+    warps[0].instr_buffer.commit();
+    REQUIRE(scheduler.current_output().has_value());
+    const uint32_t issued_pc = scheduler.current_output()->pc;
+    REQUIRE(stats.total_instructions_issued == 1);
+
+    // Arm the accumulator-port collision: a SHLDA accum result + an AccumUnit
+    // result presenting the same cycle.
     shared_fifo.stage_push(make_shlda_entry(0, 5));
     shared_fifo.commit();
     for (uint32_t g = 0; g < 16 && !shmem.current_has_result(); ++g) {
@@ -1186,51 +1152,34 @@ TEST_CASE("Phase 2: a stalled collector makes the scheduler issue nothing but "
         shmem.commit();
         shared_fifo.commit();
     }
+    REQUIRE(shmem.current_has_result());
     accum.seed_next();
     accum.accept(make_dispatch(encode_vdot8(7, 1, 2)), 0);
     accum.evaluate();
     accum.commit();
-    opcoll.seed_next();
-    opcoll.accept(make_issue(encode_vdot8(7, 1, 2)));
-    opcoll.evaluate();   // produces the ACCUM-targeting output
-    opcoll.commit();     // latch it as committed output
-    REQUIRE(opcoll.current_output().has_value());
+    REQUIRE(accum.current_has_result());
 
-    // The stalled cycle: arbiter asserts the local accum stall; opcoll (holding
-    // an ACCUM op) drives collector_stalled; the scheduler reads it.
+    // Cycle B — contention: the SHLDA preempts the AccumUnit, asserting the
+    // GLOBAL stall. The scheduler early-returns and its gated commit holds
+    // current_output_ (the cycle-A ADDI) rather than clearing it.
     scoreboard.seed_next();
     accum.seed_next();
     shmem.seed_next();
-    opcoll.seed_next();
     scheduler.seed_next();
     arbiter.evaluate();
-    REQUIRE(arbiter.next_accum_writeback_stall());
-    opcoll.evaluate();   // drives collector_stalled (ACCUM output held)
-    REQUIRE(opcoll.next_collector_stalled());
-    scheduler.evaluate();  // reads collector_stalled -> issues nothing
+    REQUIRE(arbiter.next_writeback_stall());   // accum preempt -> GLOBAL stall
+    scheduler.evaluate();
     scheduler.commit();
     arbiter.commit();
-    accum.commit();   // held (local stall)
-    opcoll.commit();  // frozen (holds the ACCUM op)
+    accum.commit();
     shmem.commit();
     shared_fifo.commit();
     scoreboard.commit();
-    for (auto& w : warps) w.instr_buffer.commit();
 
-    // The scheduler issued NOTHING this cycle (committed output is nullopt).
-    REQUIRE_FALSE(scheduler.current_output().has_value());
-    // Both active warps got the COLLECTOR_STALL diagnostic (committed). This is
-    // the proof the scheduler ran its evaluate() body and merely suppressed
-    // issue, rather than early-returning as it does on the GLOBAL writeback
-    // stall: an early-return leaves diagnostics at their seeded INACTIVE value
-    // and never advances bitmap_head_, whereas COLLECTOR_STALL is only written
-    // on the post-bookkeeping issue path.
-    REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::COLLECTOR_STALL);
-    REQUIRE(scheduler.current_diagnostics()[1] == SchedulerIssueOutcome::COLLECTOR_STALL);
-
-    // No instruction was issued during the stall (bookkeeping advanced, issue
-    // suppressed). The buffers still hold their ops.
-    REQUIRE(stats.total_instructions_issued == 0);
-    REQUIRE_FALSE(warps[0].instr_buffer.is_empty());
-    REQUIRE_FALSE(warps[1].instr_buffer.is_empty());
+    // The cycle-A issue is STILL present (held), not dropped. A frozen operand
+    // collector consumes it once the stall clears next cycle.
+    REQUIRE(scheduler.current_output().has_value());
+    REQUIRE(scheduler.current_output()->pc == issued_pc);
+    // No second issue happened during the stall (early-return).
+    REQUIRE(stats.total_instructions_issued == 1);
 }

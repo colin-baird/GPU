@@ -15,29 +15,6 @@ void OperandCollector::accept(const IssueOutput& issue) {
 }
 
 void OperandCollector::evaluate() {
-    // Compute the collector-frozen condition and publish it on the
-    // combinational-backward wire. Reset top-of-evaluate (convention). The
-    // collector freezes on:
-    //   * the global writeback stall (always — same as every issue/execute
-    //     stage), OR
-    //   * the LOCAL accumulator-port stall, but ONLY when the held output
-    //     (output_.current(), the op the units pull THIS cycle) targets
-    //     ExecUnit::ACCUM. A non-ACCUM held op flows to its own unit and must
-    //     NOT freeze. Reading output_.current() (committed) — not output_.next()
-    //     — matches exactly what the AccumUnit re-pulls if the collector holds,
-    //     keeping the AccumUnit's accept idempotent across the frozen cycle.
-    // The WarpScheduler reads this via next_collector_stalled() to skip issue.
-    collector_stalled_.reset();
-    const bool global_stall =
-        wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall();
-    const auto& held_output = output_.current();
-    const bool output_targets_accum =
-        held_output && held_output->decoded.target_unit == ExecUnit::ACCUM;
-    const bool accum_stall =
-        wb_arbiter_ != nullptr && wb_arbiter_->next_accum_writeback_stall();
-    const bool stalled = global_stall || (accum_stall && output_targets_accum);
-    collector_stalled_.drive(stalled);
-
     // output_ is unconditionally re-staged here every cycle, so seeding it
     // via seed_all() is a no-op (the seeded value is immediately overwritten
     // before any conditional read).
@@ -85,11 +62,11 @@ void OperandCollector::commit() {
     // next_->current_ flip — so current_output_, busy_, instr_ are all
     // preserved and the cycle re-evaluates identically next tick. The frozen
     // current_output_ is exactly the frozen input the (re-runnable) downstream
-    // units pull idempotently. The freeze condition (global stall OR
-    // local-accum-stall-with-ACCUM-output) was computed and published on
-    // collector_stalled_ by evaluate() this same tick; read it back here so
-    // the gate and the back-pressure signal can never diverge.
-    if (collector_stalled_.value()) {
+    // units pull idempotently. The opcoll honors the GLOBAL writeback stall
+    // like every other issue/execute stage; that single stall now also covers
+    // an accumulator-port preemption (§4.7), so a held ACCUM-bound op is frozen
+    // along with the rest of the front-end and re-presented next cycle.
+    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
 
@@ -105,7 +82,6 @@ void OperandCollector::commit() {
 void OperandCollector::reset() {
     reset_all();
     busy_this_cycle_.reset();
-    collector_stalled_.reset();
 }
 
 void OperandCollector::flush() {

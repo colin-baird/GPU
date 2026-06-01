@@ -3,7 +3,6 @@
 #include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
 #include "gpu_sim/timing/divide_unit.h"
-#include "gpu_sim/timing/operand_collector.h"
 
 #include <algorithm>
 #include <cassert>
@@ -107,13 +106,17 @@ size_t WarpScheduler::bitmap_slot(uint32_t offset) const {
 void WarpScheduler::evaluate() {
     // Writeback-stall freeze guard. The arbiter (sequenced first in the
     // evaluate sweep) asserts next_writeback_stall() when a load preempted a
-    // fixed-latency writeback. On a stalled cycle the scheduler early-returns:
-    // it issues nothing, advances no issue bookkeeping (bitmap_head_, the GPRF
-    // and accumulator reservations, unit_busy_, the LDST counters), and
-    // its commit() is gated — so the writeback schedule freezes in lockstep
-    // with the pipeline it models. No instruction is lost: the
-    // already-issued instruction is held in current_output_ by the gated
-    // commit(). The body below never runs on a stalled cycle, so the
+    // fixed-latency GPRF writeback OR when a SHLDA accumulator result preempted
+    // the AccumUnit on the accumulator port (§4.7). On a stalled cycle the
+    // scheduler early-returns: it issues nothing, advances no issue bookkeeping
+    // (bitmap_head_, the writeback reservation, unit_busy_, the LDST counters),
+    // and its commit() is gated — so the writeback schedule freezes in lockstep
+    // with the pipeline it models. No instruction is lost: the already-issued
+    // instruction is held in current_output_ by the gated commit() (this is
+    // exactly why the accumulator-port preemption asserts the GLOBAL stall — a
+    // lane-local stall that let the scheduler keep running would drop the op
+    // sitting in current_output_ that the frozen operand collector cannot
+    // consume). The body below never runs on a stalled cycle, so the
     // scheduler's Stats increments stay safely in evaluate().
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
@@ -160,36 +163,6 @@ void WarpScheduler::evaluate() {
     if (active_count > 0 && arrived_count == active_count) {
         barrier_arrived_.next_mut().fill(false);
         stats_.barrier_releases++;
-    }
-
-    // ---- Local operand-collector stall gate --------------------------------
-    // Distinct from the GLOBAL writeback-stall early-return at the top of
-    // evaluate(): that freezes the whole scheduler (bitmap_head_ included). The
-    // operand collector's next_collector_stalled() is the LOCAL accumulator-
-    // port stall surfaced through the collector — it is set only when the
-    // collector is holding an ACCUM-targeting op while a SHLDA accum result
-    // preempts the AccumUnit. The single opcoll slot is occupied this cycle, so
-    // the scheduler must ISSUE NOTHING; but the GPRF-side units and the
-    // writeback bitmap keep running, so bitmap_head_ must keep advancing in
-    // lockstep (the top-of-evaluate bookkeeping above already ran). We do NOT
-    // early-return: instead we record a COLLECTOR_STALL diagnostic for the warps
-    // that would otherwise have been issue candidates, advance the round-robin
-    // pointer, and skip the selection scan. output_ keeps the nullopt set above,
-    // so no op is dispatched. A null opcoll_ (unit-test default) reads as never
-    // stalled.
-    if (opcoll_ != nullptr && opcoll_->next_collector_stalled()) {
-        for (uint32_t i = 0; i < num_warps_; ++i) {
-            uint32_t w = (rr_pointer_.next() + i) % num_warps_;
-            if (!warps_[w].active_.current()) {
-                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::INACTIVE;
-                continue;
-            }
-            diagnostics_.next_mut()[w] = SchedulerIssueOutcome::COLLECTOR_STALL;
-        }
-        stats_.scheduler_idle_cycles++;
-        stats_.scheduler_stall_backend_cycles++;
-        rr_pointer_.next_mut() = (rr_pointer_.next() + 1) % num_warps_;
-        return;
     }
 
     bool issued = false;

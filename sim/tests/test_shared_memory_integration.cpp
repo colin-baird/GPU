@@ -117,6 +117,10 @@ uint32_t MOV_G2A(uint32_t acc_idx, uint32_t rs1) {
 uint32_t MOV_A2G(uint32_t rd, uint32_t acc_idx) {
     return r_type(isa::FUNCT7_MOV_A2G, 0, acc_idx, 0x0, rd, isa::OP_VDOT8);
 }
+// VDOT8: acc[rd&0xF] += dot8(rs1, rs2) — runs on the ACCUM unit.
+uint32_t VDOT8(uint32_t acc_idx, uint32_t rs1, uint32_t rs2) {
+    return r_type(isa::FUNCT7_VDOT8, rs2, rs1, 0x0, acc_idx, isa::OP_VDOT8);
+}
 
 // CSRRS rd, csr, x0 — used to read CSR_WARP_ID / CSR_LANE_ID into a GPR.
 uint32_t CSRRS_FROM_X0(uint32_t rd, uint16_t csr) {
@@ -649,6 +653,63 @@ TEST_CASE("Shared memory integration: SHSTA/SHLDA accumulator round-trip",
 
     REQUIRE(cycles > 4);
     REQUIRE(cycles < 2000);
+}
+
+// ---------------------------------------------------------------------------
+// Accumulator-port contention regression: a SHLDA result and a VDOT8/MOV_G2A
+// result colliding at the accumulator port must NOT drop a mid-stream issue.
+//
+// 8 warps storm VDOT8 (ACCUM unit) interleaved with SHLDA (SharedMemoryUnit),
+// so SHLDA accumulator results collide with VDOT8 results at the accumulator
+// port — the contention that asserts the writeback stall (§4.7). The kernel
+// then reads every accumulator index back via MOV_A2G: if any VDOT8/SHLDA
+// writer were dropped at a contention cycle, its accumulator scoreboard bit
+// would never clear and the read-back would deadlock (the warp never reaches
+// ECALL). A clean completion within the budget proves the issue was held, not
+// lost. (Before the global-stall fix this deadlocked at the cycle budget.)
+// ---------------------------------------------------------------------------
+TEST_CASE("Shared memory integration: VDOT8/SHLDA accum-port contention does not "
+          "drop issues", "[integration][shared_memory][shared_accum]") {
+    ShmemFixture f(8);
+    f.config.num_warps = 8;
+    f.config.kernel_args[0] = 0;  // x1 = scratchpad base = 0
+    f.model = FunctionalModel(f.config);
+
+    // VDOT8 reads rs1/rs2 from the GPRF; x1 (= 0) is stable, so the VDOT8s issue
+    // back-to-back (no GPRF RAW). Distinct accumulator indices avoid accum-WAW
+    // serialization, keeping the ACCUM result stream dense.
+    std::vector<uint32_t> prog;
+    prog.push_back(VDOT8(0, 1, 1));
+    prog.push_back(VDOT8(1, 1, 1));
+    prog.push_back(VDOT8(2, 1, 1));
+    prog.push_back(SHLDA(3, 1, 0));
+    prog.push_back(VDOT8(4, 1, 1));
+    prog.push_back(VDOT8(5, 1, 1));
+    prog.push_back(VDOT8(6, 1, 1));
+    prog.push_back(SHLDA(7, 1, 0));
+    prog.push_back(VDOT8(8, 1, 1));
+    prog.push_back(VDOT8(9, 1, 1));
+    prog.push_back(VDOT8(10, 1, 1));
+    prog.push_back(VDOT8(11, 1, 1));
+    prog.push_back(SHLDA(12, 1, 0));
+    prog.push_back(VDOT8(13, 1, 1));
+    prog.push_back(VDOT8(14, 1, 1));
+    prog.push_back(SHLDA(15, 1, 0));
+    // Read every accumulator index back — a dropped writer to index i would
+    // wedge accum_pending[i] and hang this MOV_A2G.
+    for (uint32_t i = 0; i < 16; ++i) prog.push_back(MOV_A2G(10 + i, i));
+    prog.push_back(ECALL());
+
+    f.load_program(prog);
+    uint64_t cycles = f.run(20000);
+
+    REQUIRE(cycles < 20000);  // no deadlock — the anti-drop assertion
+    for (uint32_t w = 0; w < 8; ++w) {
+        REQUIRE_FALSE(f.model.is_warp_active(w));
+    }
+    // The contention actually occurred (otherwise the test proves nothing):
+    // at least one SHLDA accum result preempted the AccumUnit.
+    REQUIRE(f.stats.accum_writeback_preempted_cycles >= 1);
 }
 
 // ---------------------------------------------------------------------------

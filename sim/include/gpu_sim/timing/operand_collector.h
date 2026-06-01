@@ -70,19 +70,6 @@ public:
     // write next_output_.
     const std::optional<DispatchInput>& current_output() const { return output_.current(); }
 
-    // Combinational-backward collector-frozen signal. Reset at the top of every
-    // evaluate(), asserted-blocking polarity. True iff the operand collector is
-    // frozen this cycle, which is exactly the condition gating its own commit():
-    //   global writeback stall  OR  (local accum stall AND its held output
-    //   targets ExecUnit::ACCUM).
-    // A non-ACCUM held op is NOT frozen by the local accum stall — it flows to
-    // its own, unaffected unit. The WarpScheduler reads this at the top of its
-    // issue path: when set, it runs its normal top-of-evaluate bookkeeping but
-    // issues nothing this cycle (the single opcoll slot is occupied by the
-    // held op). COMBINATIONAL backward, `next_` prefix per the cross-stage
-    // accessor naming discipline; backed by Wire<bool>.
-    bool next_collector_stalled() const { return collector_stalled_.value(); }
-
     // Read by build_cycle_snapshot() / record_cycle_trace(), which run after
     // every stage's commit(). They observe committed end-of-cycle state.
     bool busy() const { return busy_.current(); }
@@ -112,14 +99,6 @@ private:
     // operand_collector_busy_cycles, so a re-evaluated stalled cycle does
     // not double-count.
     Wire<bool> busy_this_cycle_;
-
-    // COMBINATIONAL-backward collector-frozen signal. evaluate() computes the
-    // freeze condition (global stall OR local-accum-stall-and-output-targets-
-    // ACCUM), drives this wire, and uses the SAME condition to gate commit().
-    // reset() at the top of evaluate() (top-of-evaluate convention) and from
-    // reset(). Read cross-stage by the WarpScheduler via
-    // next_collector_stalled(). Not enrolled (Wire is not a RegBase).
-    Wire<bool> collector_stalled_;
 
     // Nullptr-tolerant back-pointers for unit tests.
     WarpScheduler* scheduler_ = nullptr;     // back-pointer

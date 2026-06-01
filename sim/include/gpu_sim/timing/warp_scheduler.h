@@ -24,7 +24,6 @@ namespace gpu_sim {
 class LdStUnit;
 class WritebackArbiter;
 class DivideUnit;
-class OperandCollector;
 
 struct IssueOutput {
     DecodedInstruction decoded;
@@ -45,7 +44,6 @@ enum class SchedulerIssueOutcome {
     UNIT_BUSY_TLOOKUP,
     UNIT_BUSY_LDST,
     UNIT_BUSY_ACCUM,
-    COLLECTOR_STALL,
     AT_BARRIER,
     READY_NOT_SELECTED,
     ISSUED
@@ -107,20 +105,6 @@ public:
     // READY/STALL wire: a const read of the unit's committed state, stable
     // across the evaluate sweep.
     void set_divide_unit(DivideUnit* divide) { divide_unit_ = divide; }
-
-    // Wire the OperandCollector so the issue path can read its
-    // combinational-backward next_collector_stalled() signal. When the
-    // collector is frozen by the LOCAL accumulator-port stall (it is holding an
-    // ACCUM-targeting op while a SHLDA accum result preempts the AccumUnit), the
-    // single opcoll slot is occupied, so the scheduler must issue nothing this
-    // cycle. Unlike the GLOBAL writeback stall (which early-returns, freezing
-    // bitmap_head_), this is a LOCAL stall: bitmap_head_ and the GPRF-side units
-    // keep advancing in lockstep, so the scheduler runs its normal
-    // top-of-evaluate bookkeeping and only suppresses the issue. Null in unit
-    // tests => treated as never stalled. Backward READY/STALL read: the
-    // collector is downstream of the scheduler, so this is a legitimate
-    // combinational-backward edge.
-    void set_operand_collector(OperandCollector* opcoll) { opcoll_ = opcoll; }
 
     // Test hooks. Unit tests exercise WarpScheduler without a real opcoll /
     // execution-unit set, so they drive the issue scoreboard directly:
@@ -205,11 +189,6 @@ private:
     // Wired via set_divide_unit(). Null in unit tests => the DIV busy term is
     // false (the travel-window countdown alone gates DIV issue).
     DivideUnit* divide_unit_ = nullptr;             // back-pointer
-    // Wired via set_operand_collector(). Null in unit tests => the collector is
-    // treated as never stalled. Read in evaluate() via next_collector_stalled()
-    // to suppress this cycle's issue when the operand-collector slot is frozen
-    // by the LOCAL accumulator-port stall.
-    OperandCollector* opcoll_ = nullptr;            // back-pointer
 
     // ---- Issue scoreboard --------------------------------------------------
     // Every cross-cycle register is a Reg<T>. The in-place-mutated

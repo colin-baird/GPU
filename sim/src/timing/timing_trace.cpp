@@ -37,7 +37,6 @@ const char* to_string(WarpRestReason reason) {
         case WarpRestReason::WAIT_UNIT_TLOOKUP:    return "wait_unit_tlookup";
         case WarpRestReason::WAIT_UNIT_LDST:       return "wait_unit_ldst";
         case WarpRestReason::WAIT_UNIT_ACCUM:      return "wait_unit_accum";
-        case WarpRestReason::WAIT_COLLECTOR:       return "wait_collector";
         case WarpRestReason::WAIT_ROUND_ROBIN:     return "wait_round_robin";
         case WarpRestReason::WAIT_L1_MSHR:         return "wait_l1_mshr";
         case WarpRestReason::WAIT_L1_WRITE_BUFFER: return "wait_l1_write_buffer";
