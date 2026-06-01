@@ -22,7 +22,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
             << " stall_scoreboard=" << warp_stall_scoreboard[w]
             << " stall_buffer_empty=" << warp_stall_buffer_empty[w]
             << " stall_branch_shadow=" << warp_stall_branch_shadow[w]
-            << " stall_unit_busy=" << warp_stall_unit_busy[w] << "\n";
+            << " stall_unit_busy=" << warp_stall_unit_busy[w]
+            << " stall_barrier=" << warp_stall_barrier[w] << "\n";
     }
     out << "\n";
 
@@ -44,6 +45,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         out << "  Writeback-contention:    " << wb_contention_total << "\n";
         out << "  LDST FIFO-full stall:    " << scheduler_ldst_fifo_full_stall_cycles << "\n";
     }
+    out << "Barrier arrivals:          " << barrier_arrivals << "\n";
+    out << "Barrier releases:          " << barrier_releases << "\n";
     out << "Operand collector busy:    " << operand_collector_busy_cycles << "\n";
     out << "Branch predictions:        " << branch_predictions << "\n";
     out << "Branch mispredictions:     " << branch_mispredictions << "\n";
@@ -178,6 +181,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         out << "  \"scheduler_ldst_fifo_full_stall_cycles\": "
             << scheduler_ldst_fifo_full_stall_cycles << ",\n";
     }
+    out << "  \"barrier_arrivals\": " << barrier_arrivals << ",\n";
+    out << "  \"barrier_releases\": " << barrier_releases << ",\n";
 
     // Execution units
     auto emit_unit = [&](const char* prefix, const UnitStats& s) {
@@ -260,12 +265,13 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     emit_warp_array("warp_stall_scoreboard", warp_stall_scoreboard);
     emit_warp_array("warp_stall_buffer_empty", warp_stall_buffer_empty);
     emit_warp_array("warp_stall_branch_shadow", warp_stall_branch_shadow);
+    emit_warp_array("warp_stall_unit_busy", warp_stall_unit_busy);
 
     // Last field — no trailing comma
-    out << "  \"warp_stall_unit_busy\": [";
+    out << "  \"warp_stall_barrier\": [";
     for (uint32_t w = 0; w < num_warps; ++w) {
         if (w > 0) out << ", ";
-        out << warp_stall_unit_busy[w];
+        out << warp_stall_barrier[w];
     }
     out << "]\n";
 

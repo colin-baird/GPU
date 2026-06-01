@@ -301,22 +301,36 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
         d.imm = isa::imm_i(instruction);
         break;
 
-    // ---- SHLD (custom-2): shared-memory load ----
-    // I-type encoding mirroring OP_LOAD so the AGU's address math (rs1 + imm)
-    // is reused unchanged. Routes to ExecUnit::LDST; the AGU push target FIFO
-    // is selected downstream by the is_shared_load trace flag. Only the 32-bit
-    // word width (funct3 = FUNCT3_SHW = 0x2) is defined; all other funct3
-    // values decode as INVALID and are reserved for future sub-word widths.
+    // ---- custom-2 (OP_SHLD): shared-memory load + BARRIER ----
+    // funct3 = FUNCT3_SHW (0x2): SHLD, an I-type encoding mirroring OP_LOAD so
+    //   the AGU's address math (rs1 + imm) is reused unchanged. Routes to
+    //   ExecUnit::LDST; the AGU push target FIFO is selected downstream by the
+    //   is_shared_load trace flag.
+    // funct3 = FUNCT3_BARRIER (0x0): BARRIER, the all-warp synchronization
+    //   primitive. No operands and no GPRF/memory effect (functionally a no-op);
+    //   routed to ExecUnit::SYSTEM so it passes the scheduler's structural gates
+    //   harmlessly (it is consumed scheduler-side, never dispatched). Pairs sync
+    //   with the scratchpad opcode space.
+    // All other funct3 values decode as INVALID (reserved for sub-word widths).
     case isa::OP_SHLD:
-        if (f3 != isa::FUNCT3_SHW) {
-            d.type = InstructionType::INVALID;
-            break;
+        switch (f3) {
+            case isa::FUNCT3_SHW:
+                d.type = InstructionType::SHARED_LOAD;
+                d.target_unit = ExecUnit::LDST;
+                d.has_rd = true;
+                d.num_src_regs = 1;
+                d.imm = isa::imm_i(instruction);
+                break;
+            case isa::FUNCT3_BARRIER:
+                d.type = InstructionType::BARRIER;
+                d.target_unit = ExecUnit::SYSTEM;
+                d.has_rd = false;
+                d.num_src_regs = 0;
+                break;
+            default:
+                d.type = InstructionType::INVALID;
+                break;
         }
-        d.type = InstructionType::SHARED_LOAD;
-        d.target_unit = ExecUnit::LDST;
-        d.has_rd = true;
-        d.num_src_regs = 1;
-        d.imm = isa::imm_i(instruction);
         break;
 
     // ---- SHST (custom-3): shared-memory store ----

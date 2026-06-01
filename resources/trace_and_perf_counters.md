@@ -169,6 +169,7 @@ are exhaustively enumerated in
 | `MEMORY_WAIT` | Warp has one or more live MSHR entries waiting on external memory. |
 | `WRITEBACK_WAIT` | Warp has a result parked in an execution unit's result buffer, or a gather buffer is full and waiting on the arbiter. |
 | `AT_REST` | Warp is active but not owning any pipeline resource — see `WarpRestReason`. |
+| `AT_BARRIER` | Warp has issued a `BARRIER` and is parked awaiting release (every resident warp must arrive). Distinct from `AT_REST` so the barrier-wait span — whose width is the arrival skew — is visible directly on the timeline. |
 | `PANIC_DRAIN` | Simulation is draining after an EBREAK. |
 | `RETIRED` | Warp has deactivated (ECALL or explicit termination). |
 
@@ -187,6 +188,7 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_L1_WRITE_BUFFER` | Cache reported `WRITE_BUFFER_FULL`, or a store fill is blocked by the write buffer. |
 | `WAIT_MEMORY_RESPONSE` | Warp is in `MEMORY_WAIT` (see above); set automatically on MSHR-populated slices. |
 | `WAIT_WRITEBACK` | Warp is in `WRITEBACK_WAIT` (result parked, arbiter has not yet consumed). |
+| `WAIT_BARRIER` | Scheduler reported `AT_BARRIER` — warp has arrived at a `BARRIER` and is parked until every resident warp arrives. Rendered as the slice name `wait_barrier`; the warp's timeline state is `AT_BARRIER`. |
 
 #### Slice args (warp tracks)
 
@@ -376,6 +378,7 @@ uses the same field names; the text report groups them under labeled headings.
 | `warp_stall_buffer_empty[w]` | (Reserved) warp stalled because its instruction buffer was empty. |
 | `warp_stall_branch_shadow[w]` | Scheduler scans in which warp `w` was blocked by an in-flight branch/JAL/JALR. |
 | `warp_stall_unit_busy[w]` | Scheduler scans in which warp `w` was blocked at the Phase-10B.0 issue gate — a unit-busy structural hazard, a writeback-bitmap conflict (GPRF or accumulator port), or an LDST FIFO-full condition. Kept as a per-warp **roll-up**; the finer per-reason breakdown lives in the `scheduler_*_stall_cycles` counters below. (The operand-collector cooldown was removed when the operand collector became a uniform single-cycle gather, so it no longer contributes here.) |
+| `warp_stall_barrier[w]` | Scheduler scans in which warp `w` was parked at a `BARRIER` awaiting release (§4.9). The spread across warps is the arrival skew — the first warp to arrive accumulates the most parked cycles while it waits for the last. |
 
 #### Pipeline
 
@@ -390,6 +393,8 @@ uses the same field names; the text report groups them under labeled headings.
 | `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the six `ExecUnit` values. Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`/`TLOOKUP`) or `LDST` (addr-gen slot) was still occupied. Only the `DIVIDE`, `TLOOKUP`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers **both** the GPRF port and the separate accumulator port (a `VDOT8` / `MOV_G2A` blocked by an accum-port conflict increments the slot of its target unit, MULTIPLY / ALU). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `scheduler_ldst_fifo_full_stall_cycles` | Scalar. Counts scheduler scans where an LDST issue was blocked by the event-driven LDST FIFO-occupancy gate (issuing would overflow the LdSt addr-gen FIFO). A finer breakdown of `warp_stall_unit_busy[]`. |
+| `barrier_arrivals` | `BARRIER` instructions issued — one per warp per barrier reached (§4.9). For a single all-warp barrier this equals the resident warp count; in an N-iteration loop it is N × warps. |
+| `barrier_releases` | Barrier release broadcasts — one each time every resident warp has arrived and the parked warps are freed. One per satisfied barrier (N for an N-iteration loop). |
 | `operand_collector_busy_cycles` | Cycles during which the operand collector was occupied. With the uniform single-cycle gather, every issued instruction (including `VDOT8`) occupies the collector for exactly one cycle. |
 | `branch_predictions` | Predictions scored (equal to branch/JAL/JALR completions). |
 | `branch_mispredictions` | Predictions whose direction/target disagreed with the execution result. |

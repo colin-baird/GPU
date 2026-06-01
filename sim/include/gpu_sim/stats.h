@@ -20,6 +20,9 @@ struct Stats {
     std::array<uint64_t, MAX_WARPS> warp_stall_buffer_empty{};
     std::array<uint64_t, MAX_WARPS> warp_stall_branch_shadow{};
     std::array<uint64_t, MAX_WARPS> warp_stall_unit_busy{};
+    // Cycles a warp was parked at a BARRIER awaiting release. The spread across
+    // warps is the arrival skew (early arrivers accumulate more parked cycles).
+    std::array<uint64_t, MAX_WARPS> warp_stall_barrier{};
 
     // Pipeline
     uint64_t fetch_skip_count = 0;
@@ -41,6 +44,16 @@ struct Stats {
     std::array<uint64_t, NUM_REAL_EXEC_UNITS> scheduler_unit_busy_stall_cycles{};
     std::array<uint64_t, NUM_REAL_EXEC_UNITS> scheduler_writeback_contention_stall_cycles{};
     uint64_t scheduler_ldst_fifo_full_stall_cycles = 0;
+
+    // Barrier synchronization (all-warp BARRIER). barrier_arrivals counts
+    // BARRIER instructions issued (one per warp per barrier reached);
+    // barrier_releases counts release broadcasts (one per barrier satisfied,
+    // i.e. once every resident warp has arrived). For a single all-warp barrier,
+    // arrivals == num_warps and releases == 1; a barrier in an N-iteration loop
+    // produces releases == N.
+    uint64_t barrier_arrivals = 0;
+    uint64_t barrier_releases = 0;
+
     uint64_t operand_collector_busy_cycles = 0;
     uint64_t branch_predictions = 0;
     uint64_t branch_mispredictions = 0;

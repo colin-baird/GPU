@@ -46,6 +46,11 @@ static uint32_t encode_mul(uint32_t rd, uint32_t rs1, uint32_t rs2) {
                   isa::OP_ALU_R);
 }
 
+// BARRIER — all-warp synchronization (custom-2 opcode, funct3=0x0). No operands.
+static uint32_t encode_barrier() {
+    return i_type(0, 0, isa::FUNCT3_BARRIER, 0, isa::OP_SHLD);
+}
+
 struct SchedulerFixture {
     SimConfig config;
     FunctionalModel func_model;
@@ -94,6 +99,36 @@ struct SchedulerFixture {
     void load_and_push(uint32_t warp, uint32_t pc, uint32_t raw) {
         func_model.instruction_memory().write(pc / 4, raw);
         push_instr(warp, raw, pc);
+    }
+
+    // Apply the per-warp staged instruction-buffer pops. The scheduler stages a
+    // pop on issue (warp_scheduler.cpp); TimingModel::tick() applies it at the
+    // cycle boundary via the per-warp commit. Fixtures bypass tick(), so call
+    // this each cycle to advance the buffer front past an issued/consumed op.
+    void commit_buffers() {
+        for (auto& w : warps) {
+            w.instr_buffer.commit();
+        }
+    }
+
+    // One scheduler cycle: seed, evaluate, commit, then apply the staged buffer
+    // pops and the scoreboard's issue-side set_pending. Mirrors the per-tick
+    // ordering TimingModel drives.
+    void step() {
+        scoreboard.seed_next();
+        scheduler->evaluate();
+        scheduler->commit();
+        commit_buffers();
+        scoreboard.commit();
+    }
+
+    uint32_t arrived_count() const {
+        const auto& bits = scheduler->current_barrier_arrived();
+        uint32_t n = 0;
+        for (uint32_t w = 0; w < warps.size(); ++w) {
+            if (bits[w]) ++n;
+        }
+        return n;
     }
 };
 
@@ -495,4 +530,107 @@ TEST_CASE("WarpScheduler: fully-pipelined ALU issues one op per cycle",
                 == SchedulerIssueOutcome::ISSUED);
     }
     REQUIRE(f.stats.total_instructions_issued == kCount);
+}
+
+TEST_CASE("WarpScheduler: BARRIER arrival parks the warp without dispatching",
+          "[scheduler][barrier]") {
+    // A BARRIER is consumed entirely scheduler-side: it occupies the issue slot
+    // (counted as an instruction issued) but produces no opcoll output and parks
+    // the warp by setting its arrived bit. A lone resident warp then self-
+    // releases on the next cycle (the release broadcast lands one cycle later).
+    SchedulerFixture f(1);
+    f.load_and_push(0, 0, encode_barrier());
+
+    f.step();
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::AT_BARRIER);
+    REQUIRE(f.scheduler->current_barrier_arrived()[0]);
+    REQUIRE(f.stats.barrier_arrivals == 1);
+    REQUIRE(f.stats.total_instructions_issued == 1);
+    REQUIRE(f.stats.barrier_releases == 0);
+
+    // Next cycle: arrived_count (1) == active_count (1) -> release.
+    f.step();
+    REQUIRE(f.stats.barrier_releases == 1);
+    REQUIRE_FALSE(f.scheduler->current_barrier_arrived()[0]);
+}
+
+TEST_CASE("WarpScheduler: BARRIER blocks all warps until the last arrives, then releases",
+          "[scheduler][barrier]") {
+    // Two warps each run [BARRIER; ADDI]. Issue is single-warp-per-cycle, so the
+    // warps arrive one per cycle; the first arriver must be held (its post-
+    // barrier ADDI must NOT issue) until the second arrives, after which the
+    // release broadcast frees both and a released warp resumes issuing.
+    SchedulerFixture f(2);
+    for (uint32_t w = 0; w < 2; ++w) {
+        f.load_and_push(w, 0, encode_barrier());
+        f.load_and_push(w, 4, encode_addi(5, 0, 7));
+    }
+
+    // Cycle 0: one warp arrives; no release; no dispatch (arrival != dispatch).
+    f.step();
+    REQUIRE(f.stats.barrier_arrivals == 1);
+    REQUIRE(f.stats.barrier_releases == 0);
+    REQUIRE(f.arrived_count() == 1);
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
+
+    // Cycle 1: the second warp arrives; the first stays parked (no post-barrier
+    // ADDI escapes).
+    f.step();
+    REQUIRE(f.stats.barrier_arrivals == 2);
+    REQUIRE(f.stats.barrier_releases == 0);
+    REQUIRE(f.arrived_count() == 2);
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
+
+    // Cycle 2: all arrived -> release clears every arrived bit, and a released
+    // warp immediately resumes issuing its post-barrier ADDI.
+    f.step();
+    REQUIRE(f.stats.barrier_releases == 1);
+    REQUIRE(f.arrived_count() == 0);
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::ALU_I);
+    REQUIRE(f.stats.total_instructions_issued == 3);  // 2 BARRIER + 1 ADDI
+}
+
+TEST_CASE("WarpScheduler: BARRIER re-arms across a loop (consecutive barriers)",
+          "[scheduler][barrier]") {
+    // Two consecutive barriers per warp. The single fill(false) at release lets
+    // a just-released warp re-arm into a FRESH wave without being miscounted
+    // into the wave it left, so the second barrier produces a second release.
+    SchedulerFixture f(2);
+    for (uint32_t w = 0; w < 2; ++w) {
+        f.load_and_push(w, 0, encode_barrier());
+        f.load_and_push(w, 4, encode_barrier());
+    }
+
+    f.step();  // warp A arrives at barrier #1
+    f.step();  // warp B arrives at barrier #1 (both arrived)
+    f.step();  // release #1; a released warp begins re-arriving at barrier #2
+    REQUIRE(f.stats.barrier_releases == 1);
+
+    f.step();  // the remaining warp re-arrives at barrier #2 (both arrived)
+    f.step();  // release #2
+    REQUIRE(f.stats.barrier_releases == 2);
+    REQUIRE(f.stats.barrier_arrivals == 4);
+    REQUIRE(f.arrived_count() == 0);
+}
+
+TEST_CASE("WarpScheduler: a retired warp does not deadlock the barrier",
+          "[scheduler][barrier]") {
+    // The release target is the number of RESIDENT (active_) warps. A warp that
+    // has retired (ECALL -> active_ false) drops out of that count, so a barrier
+    // reached only by the still-resident warps still releases — it does not hang
+    // waiting for the exited warp.
+    SchedulerFixture f(2);
+    f.warps[1].active_.initialize(false);  // warp 1 already retired
+    f.load_and_push(0, 0, encode_barrier());
+
+    f.step();
+    REQUIRE(f.stats.barrier_arrivals == 1);
+    REQUIRE(f.arrived_count() == 1);
+    REQUIRE(f.stats.barrier_releases == 0);
+
+    f.step();  // arrived (1) == active (1) -> release, no deadlock
+    REQUIRE(f.stats.barrier_releases == 1);
+    REQUIRE(f.arrived_count() == 0);
 }

@@ -145,9 +145,24 @@ Two custom instructions provide GPR-to/from-scratchpad word access for the per-S
 - **Word-only, 4-byte aligned.** The effective address `rs1 + imm` is a **byte address** (identical in form to a global `LW`/`SW`); the low two bits are masked at the scratchpad backend. Sub-word widths (`funct3 ≠ 0x2`) are **reserved** and decode as illegal.
 - **GPR-only.** `SHLD` writes `rd` in the GPRF; `SHST` reads `rs2` from the GPRF. The accumulator file is not involved.
 - **Per-SM scope.** A single scratchpad is shared by all resident warps on the SM (see §5.7); cross-warp race conditions are the program's responsibility (the same caveat that already applies to global memory in this single-SM design).
-- **No synchronization primitive in Phase 1.** Barrier hardware remains a Phase-1 exclusion (§10). Cross-warp ordering must be enforced by the program structure (e.g. a kernel-level handoff via ECALL + relaunch).
+- **Synchronization.** The `BARRIER` instruction (§2.5) shares the `custom-2` opcode (`funct3 = 0x0`) and provides all-warp synchronization, so cross-warp producer/consumer patterns through the scratchpad no longer require a spin-poll or a kernel-level handoff. Races between warps that do **not** synchronize through `BARRIER` remain the program's responsibility.
 - **Pipeline routing.** Both instructions target `ExecUnit::LDST` and share the address-generation stage with global `LW`/`SW`. After address generation the AGU routes the entry by trace flag to a SECOND decoupling FIFO (`shared_mem_fifo_`), distinct from the global `addr_gen_fifo_`. The two LDST FIFOs share the AGU's single in-flight slot (so a global and a shared op are never mid-address-generation simultaneously) and share the scheduler's `unit_busy_[LDST]` addr-gen-spacing countdown; the FIFO-occupancy gate is per-FIFO.
 - **Operand collection.** Standard 2-operand gather: `SHLD` reads `rs1` (1 source); `SHST` reads `rs1` and `rs2` (2 sources). 1 operand-collector cycle, identical to global `LW`/`SW`.
+
+---
+
+### 2.5 Custom Extension: Barrier Synchronization
+
+A single custom instruction provides an all-warp barrier — the `__syncthreads()` analog for this design. Because there is no concept of thread blocks (a single SM, no divergence handling), the barrier synchronizes **every resident warp on the SM**.
+
+| Instr     | Opcode (custom)              | Format | `funct3`             | Semantics |
+|-----------|------------------------------|--------|----------------------|-----------|
+| `BARRIER` | `0b1011011` (custom-2, 0x5B) | I-type | `0x0` (`FUNCT3_BARRIER`) | All resident warps synchronize; no architectural effect |
+
+- **Shares the `custom-2` opcode with `SHLD`**, dispatched by `funct3` (`0x2` → `SHLD`, `0x0` → `BARRIER`). This keeps "sync" in the same opcode space as the scratchpad it complements. The remaining `funct3` values stay reserved (illegal).
+- **No operands, no result.** `rd`/`rs1`/`rs2`/`imm` are ignored; the instruction reads and writes no GPRF or accumulator register and touches no memory. It is a **functional no-op** (like `FENCE`) — the cross-warp ordering it provides is enforced entirely by the issue-stage gate (§4.9), not by any state change in the functional model.
+- **Decode routing.** `BARRIER` decodes to `target_unit = SYSTEM`. Unlike `ECALL`/`EBREAK` it is **consumed at the issue stage** (§4.9) rather than flowing to operand collection — it engages no execution unit and reserves no writeback slot.
+- **Memory ordering.** Because the functional model executes in issue order and the barrier gates issue, every pre-barrier `SHST` (across all warps) is executed before any post-barrier `SHLD`. No separate memory-fence drain is modelled: a simple synthesizable barrier blocks issue, and the scratchpad write has committed by the time the release broadcast lands.
 
 ---
 
@@ -375,6 +390,20 @@ EBREAK               # panic — SM halts, PANIC_CAUSE latched from r31
 If software does not write `r31` before EBREAK, `PANIC_CAUSE` will contain whatever value `r31` held at the time (which is 0 if registers were not otherwise modified since launch, per §6.3).
 
 **Register `r31` convention:** `r31` (aliased `t6` in the standard RISC-V ABI) is designated as the panic cause register by software convention only. The hardware reads `r31` of the panicking thread's lane unconditionally on any EBREAK — no ISA encoding change is needed.
+
+---
+
+### 4.9 Barrier Synchronization (Issue-Stage Gate)
+
+`BARRIER` (§2.5) is implemented entirely as a gate in the warp scheduler (§4.3) — there is no barrier "execution unit." The synthesizable form is a per-warp **arrived** register bit plus a comparator beside the issue logic; the barrier never enters operand collection, engages no execution unit, and reserves no writeback slot.
+
+- **Per-warp arrived bitmask** (`barrier_arrived_`). One registered bit per warp. Bit *w* is set when warp *w* issues a `BARRIER` and is parked; it is cleared for all warps atomically on the release broadcast.
+- **Arrival.** When the scheduler selects a warp whose head instruction is `BARRIER`, it consumes the instruction scheduler-side: it advances the architectural PC (a functional no-op), pops the instruction buffer, sets the warp's arrived bit, and counts the cycle's single issue — but produces **no** dispatch output. The arriving warp is now parked.
+- **Park.** A warp with its arrived bit set is skipped in the round-robin scan (issue outcome `AT_BARRIER`); it cannot issue any further instruction — including instructions already in its buffer past the barrier — until released. This is what enforces the cross-warp ordering: no warp executes past the barrier (and the functional model executes in issue order) until every warp has reached it.
+- **Release broadcast.** Evaluated at the top of every (non-frozen) cycle from committed state: let `active_count` be the number of resident warps (`active_ == true`) and `arrived_count` the number with their arrived bit set. When `active_count > 0` and `arrived_count == active_count`, all arrived bits are cleared in one atomic step and the released warps resume issuing the following cycle. The single atomic clear makes the barrier **re-arm** correctly for barriers in a loop: a just-released warp cannot be miscounted into the wave it left. The release has a one-cycle broadcast latency (realistic for a fan-out-to-all-warps signal).
+- **Retired warps drop out.** The release target is the **resident** warp count. A warp that retires (ECALL → `active_ == false`) is excluded, so a barrier reached only by the still-resident warps still releases — it does not wait for an exited warp.
+- **Deadlock is a program contract.** If a resident warp never reaches the barrier (e.g. divergent control flow that skips it), the arrived warps park indefinitely — exactly as a real `__syncthreads()` deadlocks on non-uniform arrival. There is no watchdog; the operator's `--max-cycles` cap is the backstop (a hung run surfaces as "Max cycles reached" rather than an infinite loop).
+- **Writeback-stall freeze.** The arrival, park, and release logic all live after the scheduler's writeback-stall early-return (§4.3, §4.7) and ride the same gated `commit()`, so on a stalled cycle the barrier state neither mutates nor latches — it freezes in lockstep with the rest of the issue stage and re-evaluates identically once the stall clears.
 
 ---
 
@@ -654,7 +683,7 @@ The shared-memory unit is **exempt from the writeback-stall freeze** that the ca
 
 **No fault path.** Out-of-range addresses are clamp-tolerant (out-of-range reads return 0; out-of-range writes are silently dropped), mirroring `LookupTable`. Misaligned addresses are required by the ISA to be naturally aligned (§2.1); the simulator masks the low two bits on access.
 
-**No synchronization primitive.** Barrier hardware (`__syncthreads` analog) remains a Phase-1 exclusion (§10). A future Phase-2 addition would naturally pair with the scratchpad; for Phase 1, software must structure work so that cross-warp ordering is not required, or rely on a kernel-level handoff.
+**Synchronization.** The all-warp `BARRIER` instruction (§2.5, §4.9) pairs with the scratchpad: a producer/consumer pattern can `SHST` its data, `BARRIER`, then `SHLD` a peer's data, with the barrier guaranteeing every pre-barrier store is visible before any post-barrier load. Warps that exchange scratchpad data **without** synchronizing through `BARRIER` still race (the same caveat that applies to global memory in this single-SM design).
 
 ---
 
@@ -834,7 +863,6 @@ The following features are explicitly deferred:
 
 | Feature                          | Reason for deferral                                                   |
 |----------------------------------|-----------------------------------------------------------------------|
-| Barriers / cross-warp synchronization | The Phase 1 scratchpad (§5.7) exposes `SHLD`/`SHST` for inter-warp data exchange but no `__syncthreads`-style barrier. Software must structure work so cross-warp ordering is not required, or use a kernel-level handoff |
 | Floating point                   | Integer-only is sufficient for quantized inference                    |
 | Special function units (SFU)     | Replaced by lookup tables                                            |
 | Divergence handling / reconvergence stack | Adds significant control complexity                         |

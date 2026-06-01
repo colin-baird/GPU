@@ -410,3 +410,30 @@ TEST_CASE("Functional: Store byte/halfword", "[functional]") {
     model.execute(0, 4);
     REQUIRE(model.memory().read16(0x2004) == 0x5678);
 }
+
+TEST_CASE("Functional: BARRIER is a no-op", "[functional][barrier]") {
+    // BARRIER carries no architectural effect in the functional model: the
+    // cross-warp ordering it provides is enforced by the timing model's issue
+    // gate, not here. Executing it must leave the GPRF, memory, and the trace
+    // event untouched (no is_load/is_store/is_ecall/etc.).
+    auto config = make_config();
+    FunctionalModel model(config);
+
+    // ADDI x5, x0, 42 to establish a value, then BARRIER, then read x5 back.
+    model.instruction_memory().write(0, i_type(42, 0, 0, 5, isa::OP_ALU_I));
+    model.instruction_memory().write(1, i_type(0, 0, isa::FUNCT3_BARRIER, 0, isa::OP_SHLD));
+    model.execute(0, 0);
+    REQUIRE(model.register_file().read(0, 0, 5) == 42);
+
+    auto evt = model.execute(0, 4);
+    // x5 unchanged; no memory/control side effects flagged.
+    REQUIRE(model.register_file().read(0, 0, 5) == 42);
+    REQUIRE_FALSE(evt.is_load);
+    REQUIRE_FALSE(evt.is_store);
+    REQUIRE_FALSE(evt.is_shared_load);
+    REQUIRE_FALSE(evt.is_shared_store);
+    REQUIRE_FALSE(evt.is_ecall);
+    REQUIRE_FALSE(evt.is_ebreak);
+    REQUIRE_FALSE(evt.is_branch);
+    REQUIRE_FALSE(evt.is_tlookup);
+}

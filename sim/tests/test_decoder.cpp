@@ -371,3 +371,43 @@ TEST_CASE("Decoder: custom-0 nonzero funct3 is invalid", "[decoder]") {
     REQUIRE(Decoder::decode(r_type(isa::FUNCT7_MOV_A2G, 0, 9, 0x7, 7, isa::OP_VDOT8)).type
             == InstructionType::INVALID);
 }
+
+TEST_CASE("Decoder: BARRIER (custom-2 funct3=0x0)", "[decoder][barrier]") {
+    // BARRIER: all-warp synchronization on the custom-2 opcode (shared with
+    // SHLD), funct3=0x0. No operands and no GPRF/memory effect; routed to
+    // ExecUnit::SYSTEM so the scheduler treats it as a control op consumed at
+    // issue rather than dispatching it to a datapath unit.
+    uint32_t instr = i_type(0, 0, isa::FUNCT3_BARRIER, 0, isa::OP_SHLD);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::BARRIER);
+    REQUIRE(d.target_unit == ExecUnit::SYSTEM);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 0);
+    REQUIRE(d.reads_accum == false);
+    REQUIRE(d.writes_accum == false);
+}
+
+TEST_CASE("Decoder: custom-2 SHLD still decodes after the funct3 split", "[decoder][barrier]") {
+    // Regression for the OP_SHLD funct3 switch: funct3=FUNCT3_SHW (0x2) must
+    // still decode as SHARED_LOAD with its I-type semantics unchanged.
+    uint32_t instr = i_type(64, 3, isa::FUNCT3_SHW, 7, isa::OP_SHLD);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::SHARED_LOAD);
+    REQUIRE(d.target_unit == ExecUnit::LDST);
+    REQUIRE(d.has_rd == true);
+    REQUIRE(d.num_src_regs == 1);
+    REQUIRE(d.imm == 64);
+    REQUIRE(d.rd == 7);
+    REQUIRE(d.rs1 == 3);
+}
+
+TEST_CASE("Decoder: custom-2 undefined funct3 is invalid", "[decoder][barrier]") {
+    // Only funct3 0x0 (BARRIER) and 0x2 (SHLD) are defined on custom-2; the
+    // rest are reserved (future sub-word widths) and decode as INVALID.
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x1, 0, isa::OP_SHLD)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x3, 0, isa::OP_SHLD)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x7, 0, isa::OP_SHLD)).type
+            == InstructionType::INVALID);
+}

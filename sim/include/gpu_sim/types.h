@@ -60,6 +60,7 @@ enum class InstructionType : uint8_t {
     EBREAK,
     CSR,
     FENCE,
+    BARRIER,        // all-warp synchronization (custom-2 funct3=0x0); functional no-op
     INVALID
 };
 

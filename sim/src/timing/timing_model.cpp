@@ -47,6 +47,7 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP: return WarpRestReason::WAIT_UNIT_TLOOKUP;
         case SchedulerIssueOutcome::UNIT_BUSY_LDST:    return WarpRestReason::WAIT_UNIT_LDST;
         case SchedulerIssueOutcome::BRANCH_SHADOW:     return WarpRestReason::WAIT_BRANCH_SHADOW;
+        case SchedulerIssueOutcome::AT_BARRIER:        return WarpRestReason::WAIT_BARRIER;
         case SchedulerIssueOutcome::READY_NOT_SELECTED:return WarpRestReason::WAIT_ROUND_ROBIN;
         default:                                       return WarpRestReason::NONE;
     }
@@ -944,6 +945,12 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         warp.rest_reason = scheduler_rest_reason(scheduler_diag[w]);
         if (warp.rest_reason == WarpRestReason::NONE) {
             warp.rest_reason = WarpRestReason::WAIT_FRONTEND;
+        }
+        // A warp parked at the barrier gets its own timeline state so the
+        // at_barrier span (whose width is the arrival skew) is visible distinctly
+        // from ordinary round-robin / frontend rest.
+        if (warp.rest_reason == WarpRestReason::WAIT_BARRIER) {
+            warp.state = WarpTraceState::AT_BARRIER;
         }
         if (!warps_[w].instr_buffer.is_empty()) {
             fill_from_decoded(warp, warps_[w].instr_buffer.front().pc,

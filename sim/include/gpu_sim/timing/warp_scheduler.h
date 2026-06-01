@@ -43,6 +43,7 @@ enum class SchedulerIssueOutcome {
     UNIT_BUSY_DIVIDE,
     UNIT_BUSY_TLOOKUP,
     UNIT_BUSY_LDST,
+    AT_BARRIER,
     READY_NOT_SELECTED,
     ISSUED
 };
@@ -133,6 +134,12 @@ public:
     const std::optional<IssueOutput>& current_output() const { return output_.current(); }
     const std::array<SchedulerIssueOutcome, MAX_WARPS>& current_diagnostics() const {
         return diagnostics_.current();
+    }
+    // Committed per-warp barrier-arrival bitmask (bit w set => warp w is parked
+    // at the barrier awaiting release). Exposed for the cycle-trace snapshot and
+    // for tests that assert arrival/release behavior.
+    const std::array<bool, MAX_WARPS>& current_barrier_arrived() const {
+        return barrier_arrived_.current();
     }
 
     // DIV issue->accept->busy-observable travel window, in cycles.
@@ -272,6 +279,17 @@ private:
 
     Reg<std::optional<IssueOutput>> output_;
     Reg<std::array<SchedulerIssueOutcome, MAX_WARPS>> diagnostics_;
+
+    // Per-warp barrier-arrival bitmask. Bit w is set when warp w issues a
+    // BARRIER and is parked awaiting release; cleared for all warps atomically
+    // on the release broadcast (when every resident warp has arrived). Read in
+    // the round-robin scan to skip parked warps and at top-of-evaluate to
+    // compute the release. Registered like the issue scoreboard: mutated via
+    // next_mut(), latched by commit_all(); on a writeback-stall cycle evaluate()
+    // early-returns (no mutation) and commit() is gated (no flip), so it freezes
+    // in lockstep. std::array<bool> default-constructs all-false, so reset_all()
+    // re-zeroes both slots without an explicit initialize().
+    Reg<std::array<bool, MAX_WARPS>> barrier_arrived_;
 };
 
 } // namespace gpu_sim

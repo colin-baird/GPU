@@ -2,20 +2,20 @@
 
 This repository contains a from-scratch GPU design aimed at FPGA implementation, plus a C++ performance simulator and runner used to execute and benchmark kernels today. The target machine is a single streaming multiprocessor (SM) that executes 32-thread SIMT warps using RV32IM plus custom instructions for quantized LLM inference.
 
-The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA feasibility: integer-only arithmetic, a single SM, a small per-SM shared-memory scratchpad (no barriers yet), and no divergence handling.
+The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA feasibility: integer-only arithmetic, a single SM, a small per-SM shared-memory scratchpad with an all-warp `BARRIER`, and no divergence handling.
 
 ## Current Scope
 
 - Performance simulator with functional and timing execution modes
 - Backend runner that loads ELF or raw binaries and dispatches them through the simulator
-- RV32IM decode/execute support plus custom `VDOT8`, `MOV_G2A`/`MOV_A2G` (accumulator moves), `TLOOKUP`, and `SHLD`/`SHST` (per-SM shared-memory load/store)
+- RV32IM decode/execute support plus custom `VDOT8`, `MOV_G2A`/`MOV_A2G` (accumulator moves), `TLOOKUP`, `SHLD`/`SHST` (per-SM shared-memory load/store), and `BARRIER` (all-warp synchronization)
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
 - Workload-style benchmarks for `matmul`, `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
 
 ## Architecture At A Glance
 
-- **ISA:** RV32IM + `VDOT8` (+ `MOV_G2A`/`MOV_A2G` accumulator moves) + `TLOOKUP` + `SHLD`/`SHST` (shared-memory load/store)
+- **ISA:** RV32IM + `VDOT8` (+ `MOV_G2A`/`MOV_A2G` accumulator moves) + `TLOOKUP` + `SHLD`/`SHST` (shared-memory load/store) + `BARRIER` (all-warp synchronization)
 - **Pipeline:** Fetch -> Decode -> Issue -> Operand Collect -> Dispatch -> Execute -> Writeback
 - **Warps:** 32 threads per warp, with 4-8 resident warps parameterized in config
 - **Execution units:** ALU, pipelined multiply/`VDOT8`, iterative divide, LD/ST, `TLOOKUP`

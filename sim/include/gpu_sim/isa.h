@@ -31,12 +31,19 @@ static constexpr uint32_t FUNCT7_VDOT8   = 0x00;  // acc[rd&0xF] += dot8(rs1,rs2
 static constexpr uint32_t FUNCT7_MOV_G2A = 0x01;  // acc[rd&0xF] <- gpr[rs1]
 static constexpr uint32_t FUNCT7_MOV_A2G = 0x02;  // gpr[rd] <- acc[rs1&0xF]
 
-// custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3. Only the 32-bit word width
-// (FUNCT3_SHW = 0x2) is defined; other funct3 values decode as INVALID and are
-// reserved for future sub-word access widths. SHLD is an I-type encoding (imm_i,
-// rs1 -> rd); SHST is an S-type encoding (imm_s, rs1, rs2). Effective address
-// is a byte address (rs1 + imm), required to be 4-byte aligned.
+// custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3. The 32-bit word width
+// (FUNCT3_SHW = 0x2) is the shared-memory access; other funct3 values decode as
+// INVALID and are reserved for future sub-word access widths. SHLD is an I-type
+// encoding (imm_i, rs1 -> rd); SHST is an S-type encoding (imm_s, rs1, rs2).
+// Effective address is a byte address (rs1 + imm), required to be 4-byte aligned.
 static constexpr uint32_t FUNCT3_SHW = 0x2;
+
+// custom-2 (OP_SHLD) funct3 = 0x0: BARRIER, the all-warp synchronization
+// primitive that pairs with the shared-memory scratchpad. No operands, no GPRF
+// or memory effect (functionally a no-op like FENCE); it is purely an issue-stage
+// gate in the warp scheduler. Sharing the SHLD opcode keeps "sync" in the
+// scratchpad opcode space.
+static constexpr uint32_t FUNCT3_BARRIER = 0x0;
 
 // funct7 values
 static constexpr uint32_t FUNCT7_BASE  = 0x00;

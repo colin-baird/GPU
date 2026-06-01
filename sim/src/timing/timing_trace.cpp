@@ -18,6 +18,7 @@ const char* to_string(WarpTraceState state) {
         case WarpTraceState::MEMORY_WAIT:      return "memory_wait";
         case WarpTraceState::WRITEBACK_WAIT:   return "writeback_wait";
         case WarpTraceState::AT_REST:          return "at_rest";
+        case WarpTraceState::AT_BARRIER:       return "at_barrier";
         case WarpTraceState::PANIC_DRAIN:      return "panic_drain";
         case WarpTraceState::RETIRED:          return "retired";
         default:                               return "unknown";
@@ -40,6 +41,7 @@ const char* to_string(WarpRestReason reason) {
         case WarpRestReason::WAIT_L1_WRITE_BUFFER: return "wait_l1_write_buffer";
         case WarpRestReason::WAIT_MEMORY_RESPONSE: return "wait_memory_response";
         case WarpRestReason::WAIT_WRITEBACK:       return "wait_writeback";
+        case WarpRestReason::WAIT_BARRIER:         return "wait_barrier";
         default:                                   return "unknown";
     }
 }

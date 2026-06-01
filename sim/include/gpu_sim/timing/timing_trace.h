@@ -33,6 +33,7 @@ enum class WarpTraceState : uint8_t {
     MEMORY_WAIT,
     WRITEBACK_WAIT,
     AT_REST,
+    AT_BARRIER,
     PANIC_DRAIN,
     RETIRED
 };
@@ -51,7 +52,8 @@ enum class WarpRestReason : uint8_t {
     WAIT_L1_MSHR,
     WAIT_L1_WRITE_BUFFER,
     WAIT_MEMORY_RESPONSE,
-    WAIT_WRITEBACK
+    WAIT_WRITEBACK,
+    WAIT_BARRIER
 };
 
 struct WarpTraceSnapshot {

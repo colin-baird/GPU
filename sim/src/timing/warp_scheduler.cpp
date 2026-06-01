@@ -48,7 +48,7 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
         bitmap_len, std::nullopt));
     register_state(&rr_pointer_, &unit_busy_, &writeback_bitmap_,
                    &accum_writeback_bitmap_, &bitmap_head_, &output_,
-                   &diagnostics_, &ldst_issued_total_);
+                   &diagnostics_, &ldst_issued_total_, &barrier_arrived_);
 }
 
 void WarpScheduler::set_dependencies(Scoreboard* scoreboard,
@@ -139,6 +139,31 @@ void WarpScheduler::evaluate() {
         if (b > 0) --b;  // TLOOKUP latency, LDST addr-gen, DIVIDE travel window
     }
 
+    // ---- Barrier release (broadcast) --------------------------------------
+    // Count resident and arrived warps from COMMITTED state: a warp is resident
+    // iff active_.current(), arrived iff barrier_arrived_.current()[w]. When
+    // every resident warp has arrived, clear all arrived bits in next_ so this
+    // cycle's scan re-admits them (the skip gate below reads .next()). seed_all()
+    // already copied current_ -> next_, so the fill(false) lands on the staged
+    // slot and commit_all() latches the release at end of cycle. Reading
+    // current() (not next()) keeps the release a clean registered broadcast and
+    // makes loop re-arming race-free: a just-released warp cannot be miscounted
+    // into the wave it left, because the count that triggers the NEXT release
+    // reads committed state on a later cycle. A warp that retires (ECALL ->
+    // active_ false) drops out of active_count, so a barrier with a since-exited
+    // warp still releases; a resident warp that never arrives parks the others
+    // forever (a program-correctness contract, matching real __syncthreads).
+    uint32_t active_count = 0;
+    uint32_t arrived_count = 0;
+    for (uint32_t w = 0; w < num_warps_; ++w) {
+        if (warps_[w].active_.current()) ++active_count;
+        if (barrier_arrived_.current()[w]) ++arrived_count;
+    }
+    if (active_count > 0 && arrived_count == active_count) {
+        barrier_arrived_.next_mut().fill(false);
+        stats_.barrier_releases++;
+    }
+
     bool issued = false;
     bool any_buffer_empty = false;
     bool any_active = false;
@@ -159,6 +184,18 @@ void WarpScheduler::evaluate() {
             continue;
         }
         any_active = true;
+
+        // Parked-at-barrier gate. A warp that issued its BARRIER is held out of
+        // issue until the release broadcast (computed above) clears its bit.
+        // Read .next() — after seed + the top-of-evaluate release clear, .next()
+        // is the live value. Placed before the buffer / branch-shadow /
+        // scoreboard / unit gates so a parked warp never touches them or their
+        // stall counters.
+        if (barrier_arrived_.next()[w]) {
+            stats_.warp_stall_barrier[w]++;
+            diagnostics_.next_mut()[w] = SchedulerIssueOutcome::AT_BARRIER;
+            continue;
+        }
 
         if (warps_[w].instr_buffer.is_empty()) {
             stats_.warp_stall_buffer_empty[w]++;
@@ -348,6 +385,27 @@ void WarpScheduler::evaluate() {
             stats_.scheduler_frontend_stall_cycles++;
         else if (any_active)
             stats_.scheduler_stall_backend_cycles++;
+    } else if (has_selected_entry &&
+               selected_entry.decoded.type == InstructionType::BARRIER) {
+        // ---- Barrier arrival -----------------------------------------------
+        // The BARRIER is consumed entirely scheduler-side: it occupies the
+        // cycle's single issue slot (so no other warp issues this cycle) but is
+        // never dispatched. Advance the architectural PC (a functional no-op),
+        // pop the buffer, and park the warp by setting its arrived bit; the
+        // release broadcast at the top of a future evaluate() clears it once
+        // every resident warp has arrived. No opcoll output is produced
+        // (output_ keeps the nullopt set at the top of evaluate), no execution
+        // unit is engaged, no writeback slot is reserved, and no scoreboard
+        // pending bit is set (BARRIER has no rd and no operands). The rr_pointer
+        // advance at the bottom of evaluate() runs for this path too, so
+        // round-robin fairness is preserved without an early return.
+        func_model_.execute(selected_warp, selected_entry.pc);
+        warps_[selected_warp].instr_buffer.stage_pop();
+        barrier_arrived_.next_mut()[selected_warp] = true;
+        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::AT_BARRIER;
+        stats_.total_instructions_issued++;
+        stats_.warp_instructions[selected_warp]++;
+        stats_.barrier_arrivals++;
     } else if (has_selected_entry) {
         IssueOutput out;
         out.decoded = selected_entry.decoded;

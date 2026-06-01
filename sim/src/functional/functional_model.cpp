@@ -280,6 +280,14 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         case InstructionType::FENCE:
             break;
 
+        // All-warp synchronization. Functionally a no-op: the cross-warp
+        // ordering it guarantees is enforced entirely by the warp scheduler's
+        // issue gate (issue order == functional execution order), so no
+        // architectural state changes here. PC advance happens via the normal
+        // issue-time execute() return.
+        case InstructionType::BARRIER:
+            break;
+
         case InstructionType::INVALID:
             if (lane == 0) {
                 latch_panic(warp_id, pc, 0x2);  // Cause 2: illegal instruction
