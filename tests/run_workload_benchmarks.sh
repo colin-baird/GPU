@@ -86,6 +86,7 @@ benchmark_args=("${backend_args[@]}" "${benchmark_args[@]}")
 
 benchmark_specs=(
     "matmul:tests/matmul/matmul_bench"
+    "matmul_shared:tests/matmul_shared/matmul_shared_bench"
     "gemv:tests/gemv/gemv_bench"
     "fused_linear_activation:tests/fused_linear_activation/fused_linear_activation_bench"
     "softmax_row:tests/softmax_row/softmax_row_bench"

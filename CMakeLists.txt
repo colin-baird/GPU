@@ -17,6 +17,7 @@ add_subdirectory(runner)
 
 if(BUILD_TESTS)
     add_subdirectory(tests/matmul)
+    add_subdirectory(tests/matmul_shared)
     add_subdirectory(tests/gemv)
     add_subdirectory(tests/fused_linear_activation)
     add_subdirectory(tests/softmax_row)
