@@ -67,6 +67,7 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     print_unit("DIV    ", div_stats);
     print_unit("LD/ST  ", ldst_stats);
     print_unit("TLOOKUP", tlookup_stats);
+    print_unit("ACCUM  ", accum_stats);
     out << "\n";
 
     out << "--- Memory System ---\n";
@@ -136,6 +137,7 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
 
     out << "--- Writeback ---\n";
     out << "Fixed WB preempted cycles: " << fixed_writeback_preempted_cycles << "\n";
+    out << "Accum WB preempted cycles: " << accum_writeback_preempted_cycles << "\n";
     out << "Divide opportunistic drains: " << divide_opportunistic_drain_count << "\n";
     out << "Divide reserved-slot drains: " << divide_reserved_drain_count << "\n";
     out << "Divide completion-FIFO max occupancy: "
@@ -194,6 +196,7 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     emit_unit("div", div_stats);
     emit_unit("ldst", ldst_stats);
     emit_unit("tlookup", tlookup_stats);
+    emit_unit("accum", accum_stats);
 
     // Memory system
     out << "  \"cache_hits\": " << cache_hits << ",\n";
@@ -243,6 +246,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     // Writeback
     out << "  \"fixed_writeback_preempted_cycles\": "
         << fixed_writeback_preempted_cycles << ",\n";
+    out << "  \"accum_writeback_preempted_cycles\": "
+        << accum_writeback_preempted_cycles << ",\n";
     out << "  \"divide_opportunistic_drain_count\": "
         << divide_opportunistic_drain_count << ",\n";
     out << "  \"divide_reserved_drain_count\": "

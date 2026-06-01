@@ -403,9 +403,9 @@ TEST_CASE("OperandCollector: VDOT8 gathers in one cycle like a standard op",
     opcoll.commit();
     REQUIRE(opcoll.current_output().has_value());   // produced after ONE cycle
     REQUIRE_FALSE(opcoll.current_busy());            // slot free after ONE cycle
-    // The handed-off op is still a VDOT8 (accum-destined, target MULTIPLY).
+    // The handed-off op is still a VDOT8 (accum-destined, target ACCUM unit).
     REQUIRE(opcoll.current_output()->decoded.type == InstructionType::VDOT8);
-    REQUIRE(opcoll.current_output()->decoded.target_unit == ExecUnit::MULTIPLY);
+    REQUIRE(opcoll.current_output()->decoded.target_unit == ExecUnit::ACCUM);
 }
 
 TEST_CASE("ALUUnit: accepted work produces one-cycle writeback", "[timing]") {

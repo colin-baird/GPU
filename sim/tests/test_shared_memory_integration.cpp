@@ -99,6 +99,24 @@ uint32_t SHLD(uint32_t rd, uint32_t rs1, int32_t imm) {
 uint32_t SHST(uint32_t rs2, uint32_t rs1, int32_t imm) {
     return s_type(imm, rs2, rs1, isa::FUNCT3_SHW, isa::OP_SHST);
 }
+// SHLDA / SHSTA: the accumulator-file variants (funct3=FUNCT3_SHA). SHLDA
+// reuses the SHLD I-type shape but the rd field selects an accumulator index;
+// SHSTA reuses the SHST S-type shape but the rs2 field selects the accumulator
+// index that supplies the store data. Addressing is always rs1 + imm (GPR).
+uint32_t SHLDA(uint32_t acc_idx, uint32_t rs1, int32_t imm) {
+    return i_type(imm, rs1, isa::FUNCT3_SHA, acc_idx, isa::OP_SHLD);
+}
+uint32_t SHSTA(uint32_t acc_idx, uint32_t rs1, int32_t imm) {
+    return s_type(imm, acc_idx, rs1, isa::FUNCT3_SHA, isa::OP_SHST);
+}
+// Accumulator-file moves (custom-0). MOV_G2A: acc[rd&0xF] <- gpr[rs1].
+// MOV_A2G: gpr[rd] <- acc[rs1&0xF].
+uint32_t MOV_G2A(uint32_t acc_idx, uint32_t rs1) {
+    return r_type(isa::FUNCT7_MOV_G2A, 0, rs1, 0x0, acc_idx, isa::OP_VDOT8);
+}
+uint32_t MOV_A2G(uint32_t rd, uint32_t acc_idx) {
+    return r_type(isa::FUNCT7_MOV_A2G, 0, acc_idx, 0x0, rd, isa::OP_VDOT8);
+}
 
 // CSRRS rd, csr, x0 — used to read CSR_WARP_ID / CSR_LANE_ID into a GPR.
 uint32_t CSRRS_FROM_X0(uint32_t rd, uint16_t csr) {
@@ -571,4 +589,108 @@ TEST_CASE("Shared memory integration: mixed global + shared LD/ST coexist",
     // The global LD is coalesced (stride 4 bytes, all 32 lanes in one
     // 128-byte cache line) — the single-line bucket must register an access.
     REQUIRE(f.stats.unique_lines_histogram[0] >= 1);
+}
+
+// ---------------------------------------------------------------------------
+// SHLDA / SHSTA acc⇄shmem round-trip (Phase 2).
+//
+// Spec §2.4 / §5.7 / §7.1 / §8: SHSTA writes an accumulator out to the
+// scratchpad; SHLDA loads a scratchpad word directly into a (different)
+// accumulator index. Per-lane the value must round-trip exactly. Addressing is
+// always rs1 + imm (GPR-only); the accumulator is never an address operand.
+// ---------------------------------------------------------------------------
+TEST_CASE("Shared memory integration: SHSTA/SHLDA accumulator round-trip",
+          "[integration][shared_memory][shared_accum]") {
+    ShmemFixture f;
+    f.config.kernel_args[0] = 0;  // x1 = scratchpad base = 0
+    f.model = FunctionalModel(f.config);
+
+    // Per-lane: build a distinct accumulator value, SHSTA it to a per-lane
+    // scratchpad word, then SHLDA it back into a DIFFERENT accumulator index
+    // and move that to a GPR for the oracle check.
+    //
+    //   x7  = lane_id
+    //   x5  = lane_id + 200                  (per-lane source value)
+    //   acc[3] <- x5                         (MOV_G2A)
+    //   x1  = base + lane_id*4               (per-lane word address)
+    //   shmem[x1+0] <- acc[3]                (SHSTA)
+    //   acc[9] <- shmem[x1+0]                (SHLDA, DIFFERENT accum index)
+    //   x6  <- acc[9]                        (MOV_A2G)
+    //   ECALL
+    f.load_program({
+        CSRRS_FROM_X0(7, isa::CSR_LANE_ID),   // x7 = lane_id
+        ADDI(5, 7, 200),                       // x5 = lane_id + 200
+        MOV_G2A(3, 5),                         // acc[3] = x5
+        ADDI(9, 0, 4),                         // x9 = 4 (stride bytes)
+        MUL(8, 7, 9),                          // x8 = lane_id * 4
+        ADD(1, 1, 8),                          // x1 = base + lane_id*4
+        SHSTA(3, 1, 0),                        // shmem[x1] = acc[3]
+        SHLDA(9, 1, 0),                        // acc[9] = shmem[x1]
+        MOV_A2G(6, 9),                         // x6 = acc[9]
+        ECALL()
+    });
+
+    uint64_t cycles = f.run();
+
+    // Per-lane equality: x6 == original source value (lane_id + 200), proving
+    // the accumulator value round-tripped through the scratchpad and back into
+    // a different accumulator index.
+    for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
+        REQUIRE(f.reg(0, lane, 6) == lane + 200);
+        // The scratchpad also holds the stored value (lane L -> word L).
+        REQUIRE(f.model.shared_memory().read32(lane * 4) == lane + 200);
+    }
+
+    // One SHSTA warp-store + one SHLDA warp-load. Stride-1-word, conflict-free.
+    REQUIRE(f.stats.shared_mem_loads == 1);
+    REQUIRE(f.stats.shared_mem_stores == 1);
+    REQUIRE(f.stats.shared_mem_conflict_histogram[0] == 2);
+    REQUIRE(f.stats.shared_mem_bank_conflicts == 0);
+
+    REQUIRE(cycles > 4);
+    REQUIRE(cycles < 2000);
+}
+
+// ---------------------------------------------------------------------------
+// SHSTA RAW-stalls on a pending accumulator (Phase 2).
+//
+// A MOV_G2A writes acc[3] (the ACCUM unit's pipeline holds it in flight for
+// several cycles); the immediately-following SHSTA reads acc[3]. The scheduler's
+// accum-pending RAW check must hold the SHSTA at issue until the MOV_G2A's
+// accumulator writeback commits — exactly like an ordinary GPRF RAW hazard.
+// End-to-end the program still completes with the correct round-tripped value;
+// the warp_stall_scoreboard counter witnesses the RAW stall.
+// ---------------------------------------------------------------------------
+TEST_CASE("Shared memory integration: SHSTA RAW-stalls on a pending accumulator",
+          "[integration][shared_memory][shared_accum]") {
+    ShmemFixture f;
+    f.config.kernel_args[0] = 0;
+    f.model = FunctionalModel(f.config);
+
+    // acc[3] <- x5 (long-latency ACCUM write), then SHSTA reads acc[3] back-to-
+    // back. The RAW dependence on acc[3] must stall the SHSTA at issue.
+    // All 32 lanes alias scratchpad word 0 (no per-lane address offset here),
+    // so the round-trip value is last-writer-wins: the functional model resolves
+    // lanes 0..31 in order, so lane 31's value (31 + 50 = 81) lands and every
+    // lane reads it back. The point of this test is the RAW STALL, not aliasing.
+    f.load_program({
+        CSRRS_FROM_X0(7, isa::CSR_LANE_ID),   // x7 = lane_id
+        ADDI(5, 7, 50),                        // x5 = lane_id + 50
+        MOV_G2A(3, 5),                         // acc[3] = x5  (writes acc[3])
+        SHSTA(3, 1, 0),                        // shmem[x1] = acc[3] (reads acc[3])
+        SHLDA(9, 1, 0),                        // acc[9] = shmem[x1]
+        MOV_A2G(6, 9),                         // x6 = acc[9]
+        ECALL()
+    });
+
+    uint64_t cycles = f.run();
+
+    constexpr uint32_t kLastWriterValue = (WARP_SIZE - 1) + 50;  // lane 31 wins
+    for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
+        REQUIRE(f.reg(0, lane, 6) == kLastWriterValue);
+    }
+    // The SHSTA was held at issue by the accum-pending RAW hazard on acc[3]
+    // (single warp, so the scheduler had no other warp to overlap with).
+    REQUIRE(f.stats.warp_stall_scoreboard[0] >= 1);
+    REQUIRE(cycles < 2000);
 }

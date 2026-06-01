@@ -805,7 +805,7 @@ TEST_CASE("Integration: interleaved fixed-latency ops never alias a writeback cy
         prog.push_back(DIV(8, 6, 5));           // DIVIDE (iterative, 32)
         prog.push_back(ADDI(9, 8, 1));          // ALU consuming the DIV result
         prog.push_back(MUL(10, 9, 9));          // MULTIPLY
-        // VDOT8 -> MULTIPLY, now a 1-cycle opcoll gather; writes acc[11] (not
+        // VDOT8 -> ACCUM unit, a 1-cycle opcoll gather; writes acc[11] (not
         // GPR x11) on the SEPARATE accumulator writeback port (the bypass).
         prog.push_back(VDOT8(11, 5, 6));
     }

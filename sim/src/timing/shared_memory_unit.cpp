@@ -115,12 +115,34 @@ void SharedMemoryUnit::evaluate() {
         if (cycles_remaining_.next() == 0 && !result_buffer_.next().valid) {
             const auto& entry = pending_entry_.next();
             if (entry.trace.is_shared_load) {
-                // Build the load writeback. dest_reg=0 (x0) loads are dropped
-                // without presenting a writeback (mirrors the gather buffer
-                // file's loads_dropped_x0 path -- the access still executed,
-                // we just don't occupy a writeback port). The functional
-                // model has already filled evt.results for all 32 lanes.
-                if (entry.dest_reg != 0) {
+                // Build the load writeback. There are two destination families:
+                //   * SHLDA (entry.writes_accum) -> the accumulator file. The
+                //     accumulator file has NO x0 entry, so the x0-drop NEVER
+                //     applies; the result is built unconditionally and routed
+                //     to the arbiter's separate accumulator port via
+                //     route_dest(true, 0, accum_index).
+                //   * SHLD (GPRF) -> dest_reg=0 (x0) loads are dropped without
+                //     presenting a writeback (mirrors the gather buffer file's
+                //     loads_dropped_x0 path -- the access still executed, we
+                //     just don't occupy a writeback port).
+                // The functional model has already filled evt.results for all
+                // 32 lanes in either case.
+                if (entry.writes_accum) {
+                    WritebackEntry& wb = result_buffer_.next_mut();
+                    wb.valid = true;
+                    wb.warp_id = entry.warp_id;
+                    wb.values = entry.trace.results;
+                    wb.source_unit = ExecUnit::LDST;
+                    wb.pc = entry.trace.pc;
+                    wb.raw_instruction = entry.trace.decoded.raw;
+                    wb.issue_cycle = entry.issue_cycle;
+                    // Accumulator-destined: route_dest forces dest_reg=0 so the
+                    // GPRF clear path never fires; the arbiter's accum port
+                    // clears the accum pending bit at accum_index.
+                    wb.route_dest(true, 0, entry.accum_index);
+                    // busy_ stays true while result is held; commit() applies
+                    // the release when next_release_ is driven by the arbiter.
+                } else if (entry.dest_reg != 0) {
                     WritebackEntry& wb = result_buffer_.next_mut();
                     wb.valid = true;
                     wb.warp_id = entry.warp_id;
@@ -203,7 +225,7 @@ void SharedMemoryUnit::evaluate() {
 
 void SharedMemoryUnit::commit() {
     // The SharedMemoryUnit is STRUCTURALLY EXEMPT from the writeback-stall
-    // freeze that the five canonical execution units honor. See
+    // freeze that the six canonical execution units honor. See
     // gpu_architectural_spec.md §4.7 (priority lattice + exemption bullet),
     // §5.7 (writeback path), and timing_discipline.md rows 16 + 20.
     //

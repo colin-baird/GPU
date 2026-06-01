@@ -33,6 +33,7 @@ const char* exec_unit_name(ExecUnit unit) {
         case ExecUnit::TLOOKUP:  return "tlookup";
         case ExecUnit::LDST:     return "ldst";
         case ExecUnit::SYSTEM:   return "system";
+        case ExecUnit::ACCUM:    return "accum";
         default:                 return "none";
     }
 }
@@ -46,6 +47,8 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::UNIT_BUSY_DIVIDE:  return WarpRestReason::WAIT_UNIT_DIVIDE;
         case SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP: return WarpRestReason::WAIT_UNIT_TLOOKUP;
         case SchedulerIssueOutcome::UNIT_BUSY_LDST:    return WarpRestReason::WAIT_UNIT_LDST;
+        case SchedulerIssueOutcome::UNIT_BUSY_ACCUM:   return WarpRestReason::WAIT_UNIT_ACCUM;
+        case SchedulerIssueOutcome::COLLECTOR_STALL:   return WarpRestReason::WAIT_COLLECTOR;
         case SchedulerIssueOutcome::BRANCH_SHADOW:     return WarpRestReason::WAIT_BRANCH_SHADOW;
         case SchedulerIssueOutcome::AT_BARRIER:        return WarpRestReason::WAIT_BARRIER;
         case SchedulerIssueOutcome::READY_NOT_SELECTED:return WarpRestReason::WAIT_ROUND_ROBIN;
@@ -175,6 +178,11 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     fetch_->set_alu(alu_.get());
     decode_->set_alu(alu_.get());
     mul_ = std::make_unique<MultiplyUnit>(config.multiply_pipeline_stages, stats);
+    // The ACCUM unit reuses the multiply pipeline depth so VDOT8 timing is
+    // preserved exactly (MOV_G2A inherits the same depth). A future
+    // accum_pipeline_stages config knob could decouple them since the hardware
+    // uses separate DSPs; reusing the value now keeps the diff focused.
+    accum_ = std::make_unique<AccumUnit>(config.multiply_pipeline_stages, stats);
     div_ = std::make_unique<DivideUnit>(stats);
     tlookup_ = std::make_unique<TLookupUnit>(stats);
     ldst_ = std::make_unique<LdStUnit>(config.num_ldst_units,
@@ -218,6 +226,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     wb_arbiter_->add_source(mul_.get());
     wb_arbiter_->add_source(div_.get());
     wb_arbiter_->add_source(tlookup_.get());
+    // The ACCUM unit (get_type()==ACCUM). The arbiter classifies it distinctly
+    // (it is the only accum-destined fixed source), so registration order vs
+    // the GPRF/LDST sources is immaterial.
+    wb_arbiter_->add_source(accum_.get());
     // The two LDST-typed writeback sources. Registration order encodes the
     // single-winner priority when both present a result on the same cycle:
     // the gather buffer (global loads) wins; the SharedMemoryUnit (shared
@@ -239,6 +251,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     mul_->set_operand_collector(opcoll_.get());
     mul_->set_writeback_arbiter(wb_arbiter_.get());
     mul_->set_sim_cycle(&cycle_);
+    accum_->set_operand_collector(opcoll_.get());
+    accum_->set_writeback_arbiter(wb_arbiter_.get());
+    accum_->set_sim_cycle(&cycle_);
     div_->set_operand_collector(opcoll_.get());
     div_->set_writeback_arbiter(wb_arbiter_.get());
     div_->set_sim_cycle(&cycle_);
@@ -271,6 +286,12 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // DIVIDE is variable-latency: the scheduler polls the divide unit's
     // backward busy wire to gate DIV issue (plus a travel-window countdown).
     scheduler_->set_divide_unit(div_.get());
+    // Wire the operand collector so the scheduler's issue path can read the
+    // collector's combinational-backward next_collector_stalled() — the LOCAL
+    // accumulator-port stall surfaced through the collector. When set, the
+    // scheduler issues nothing this cycle (the single opcoll slot is frozen)
+    // while bitmap_head_ and the GPRF-side units keep advancing.
+    scheduler_->set_operand_collector(opcoll_.get());
 
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(), func_model);
     // Wire the drained-query callable into the panic controller. The
@@ -331,6 +352,7 @@ bool TimingModel::pipeline_drained() const {
     return !opcoll_->current_busy() &&
            !alu_->current_busy() && !alu_->current_has_result() &&
            !mul_->current_busy() && !mul_->current_has_result() &&
+           !accum_->current_busy() && !accum_->current_has_result() &&
            !div_->current_busy() && !div_->current_has_result() &&
            !tlookup_->current_busy() && !tlookup_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
@@ -347,6 +369,7 @@ bool TimingModel::execution_units_drained() const {
     return !opcoll_->current_busy() &&
            !alu_->current_busy() && !alu_->current_has_result() &&
            !mul_->current_busy() && !mul_->current_has_result() &&
+           !accum_->current_busy() && !accum_->current_has_result() &&
            !div_->current_busy() && !div_->current_has_result() &&
            !tlookup_->current_busy() && !tlookup_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
@@ -481,6 +504,7 @@ bool TimingModel::tick() {
 
         alu_->evaluate();
         mul_->evaluate();
+        accum_->evaluate();
         div_->evaluate();
         tlookup_->evaluate();
         ldst_->evaluate();
@@ -501,6 +525,7 @@ bool TimingModel::tick() {
 
         alu_->commit();
         mul_->commit();
+        accum_->commit();
         div_->commit();
         tlookup_->commit();
         ldst_->commit();
@@ -563,7 +588,7 @@ bool TimingModel::tick() {
     // stall relies on it to genuinely freeze a stalled stage. Units with no
     // carry-forward state (ALUUnit) have an empty body. WarpScheduler is in
     // the set — every in-place-mutated scheduler register (rr_pointer_,
-    // unit_busy_, bitmap_head_, writeback_bitmap_, accum_writeback_bitmap_)
+    // unit_busy_, bitmap_head_, writeback_bitmap_)
     // is a Reg<T> whose mutation in evaluate() applies to next_. On a
     // writeback-stall cycle evaluate() early-returns and commit_all() is
     // gated, so seed_next() re-runs idempotently next tick.
@@ -571,6 +596,7 @@ bool TimingModel::tick() {
     opcoll_->seed_next();
     alu_->seed_next();
     mul_->seed_next();
+    accum_->seed_next();
     div_->seed_next();
     tlookup_->seed_next();
     ldst_->seed_next();
@@ -643,7 +669,7 @@ bool TimingModel::tick() {
     //    `seed_all()`) copies committed `current_*` slots into staged
     //    `next_*` slots so that evaluate() reads a coherent start-of-cycle
     //    snapshot. Driven near the top of tick() for scoreboard,
-    //    branch_tracker, opcoll, the five units, decode, scheduler,
+    //    branch_tracker, opcoll, the six units, decode, scheduler,
     //    coalescing, panic, gather_file, each per-warp WarpState, and the
     //    cross-stage RegFifo peers.
     //
@@ -676,7 +702,7 @@ bool TimingModel::tick() {
     //    runs between opcoll.evaluate and fetch.evaluate.
     //
     // 3. commit phase. Every stage flips its next_* into current_*, except
-    //    the issue/execute stages (the five units, opcoll, scheduler) which
+    //    the issue/execute stages (the six units, opcoll, scheduler) which
     //    self-gate their commit() on next_writeback_stall() — a stalled
     //    stage skips the flip and holds. Cross-stage RegFifos commit via
     //    commit_cross_stage_fifos(). PanicController and the per-warp
@@ -752,6 +778,7 @@ bool TimingModel::tick() {
     // combinational ALU->frontend redirect works.
     alu_->evaluate();
     mul_->evaluate();
+    accum_->evaluate();
     div_->evaluate();
     tlookup_->evaluate();
     ldst_->evaluate();
@@ -808,6 +835,7 @@ bool TimingModel::tick() {
     opcoll_->commit();
     alu_->commit();
     mul_->commit();
+    accum_->commit();
     div_->commit();
     tlookup_->commit();
     ldst_->commit();
@@ -1123,6 +1151,10 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
     }
     if (const auto* wb = mul_->result_entry()) {
+        set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
+                 wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
+    }
+    if (const auto* wb = accum_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
     }

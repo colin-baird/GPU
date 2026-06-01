@@ -38,6 +38,17 @@ static constexpr uint32_t FUNCT7_MOV_A2G = 0x02;  // gpr[rd] <- acc[rs1&0xF]
 // Effective address is a byte address (rs1 + imm), required to be 4-byte aligned.
 static constexpr uint32_t FUNCT3_SHW = 0x2;
 
+// custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3 = 0x3: the
+// accumulator-file variants SHLDA / SHSTA. SHLDA loads a scratchpad word
+// directly into the per-lane accumulator file (acc[rd&0xF] <- shmem[rs1+imm]);
+// SHSTA stores an accumulator out to the scratchpad (shmem[rs1+imm] <-
+// acc[rs2&0xF]). Addressing is ALWAYS a GPR (rs1) + immediate — an accumulator
+// is never an address operand. SHLDA reuses the I-type immediate (imm_i); SHSTA
+// reuses the S-type immediate (imm_s). The low 4 bits of the rd (SHLDA) / rs2
+// (SHSTA) field select the accumulator entry; the GPRF rd/rs2 register is not
+// touched (rs2 is the accumulator index, NOT a GPRF source).
+static constexpr uint32_t FUNCT3_SHA = 0x3;
+
 // custom-2 (OP_SHLD) funct3 = 0x0: BARRIER, the all-warp synchronization
 // primitive that pairs with the shared-memory scratchpad. No operands, no GPRF
 // or memory effect (functionally a no-op like FENCE); it is purely an issue-stage

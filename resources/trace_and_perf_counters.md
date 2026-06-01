@@ -182,7 +182,8 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_FRONTEND` | Instruction buffer was empty, or the scheduler reported `BUFFER_EMPTY`. |
 | `WAIT_BRANCH_SHADOW` | Scheduler reported `BRANCH_SHADOW` (a branch/JAL/JALR is in flight). |
 | `WAIT_SCOREBOARD` | Scheduler reported `SCOREBOARD` (source register still pending writeback). |
-| `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_TLOOKUP` / `WAIT_UNIT_LDST` | Scheduler reported the corresponding `UNIT_BUSY_*`. |
+| `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_TLOOKUP` / `WAIT_UNIT_LDST` / `WAIT_UNIT_ACCUM` | Scheduler reported the corresponding `UNIT_BUSY_*`. (`WAIT_UNIT_ACCUM` maps the ACCUM unit, which hosts `VDOT8` / `MOV_G2A`; in practice the ACCUM unit is fully pipelined with no structural busy gate, so this reason is reserved for completeness and is not emitted today.) |
+| `WAIT_COLLECTOR` | Scheduler reported `COLLECTOR_STALL` — the operand collector is frozen by the decoupled local accumulator-port stall (it is holding an `ACCUM`-targeting op while a `SHLDA` accumulator result preempts the `AccumUnit` at the accumulator port), so the scheduler issued nothing this cycle even though `bitmap_head_` and the GPRF-side units kept advancing. Rendered as the slice name `wait_collector`. Bounded to ≤1 cycle at a time by the single-in-flight `SharedMemoryUnit`. |
 | `WAIT_ROUND_ROBIN` | Scheduler reported `READY_NOT_SELECTED` — warp was eligible but lost the round-robin arbitration. |
 | `WAIT_L1_MSHR` | The cache reported `CacheStallReason::MSHR_FULL` while this warp was in the coalescer. |
 | `WAIT_L1_WRITE_BUFFER` | Cache reported `WRITE_BUFFER_FULL`, or a store fill is blocked by the write buffer. |
@@ -402,8 +403,11 @@ uses the same field names; the text report groups them under labeled headings.
 
 #### Per execution unit (`UnitStats { busy_cycles, instructions }`)
 
-Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`,
-`tlookup_stats`.
+Emitted for each of `alu_stats`, `mul_stats`, `accum_stats`, `div_stats`,
+`ldst_stats`, `tlookup_stats`. `accum_stats` covers the dedicated ACCUM unit
+(`VDOT8` / `MOV_G2A`); `mul_stats` is now scalar-`MUL`-only (no longer counts
+`VDOT8`). Text report rows: `ALU`, `MUL`, `DIV`, `LD/ST`, `TLOOKUP`, `ACCUM`;
+JSON keys: `alu`, `mul`, `div`, `ldst`, `tlookup`, `accum`.
 
 | Field | Meaning |
 |-------|---------|
@@ -451,7 +455,8 @@ Scheduler `shared_mem_fifo_`-full stalls fold into the existing `scheduler_ldst_
 
 | Field | Meaning |
 |-------|---------|
-| `fixed_writeback_preempted_cycles` | Cycles a ready DUE reserved-slot writeback was the preempted loser at the writeback port because a higher-priority LOAD took it. The due writeback is either a fixed-latency unit (ALU, MUL, TLOOKUP) **or a divide whose reserved slot is this cycle** (a due divide counts as a reserved fixed writeback). The arbiter asserts a one-cycle writeback stall for that cycle (the loser holds and retires the next logical cycle). This is the ONLY remaining writeback-stall source — the divide no longer preempts a fixed unit (it buffers in its completion FIFO instead), so a divide finishing alongside a fixed retire does not increment this counter. The scheduler's binding writeback bitmap (which DIVIDE now joins) makes fixed-vs-fixed and fixed-vs-due-divide contention impossible. |
+| `fixed_writeback_preempted_cycles` | Cycles a ready DUE reserved-slot writeback was the preempted loser at the writeback port because a higher-priority LOAD took it. The due writeback is either a fixed-latency unit (ALU, MUL, TLOOKUP) **or a divide whose reserved slot is this cycle** (a due divide counts as a reserved fixed writeback). The arbiter asserts a one-cycle writeback stall for that cycle (the loser holds and retires the next logical cycle). This is the ONLY remaining GLOBAL writeback-stall source — the divide no longer preempts a fixed unit (it buffers in its completion FIFO instead), so a divide finishing alongside a fixed retire does not increment this counter. The scheduler's binding writeback bitmap (which DIVIDE now joins) makes fixed-vs-fixed and fixed-vs-due-divide contention impossible. |
+| `accum_writeback_preempted_cycles` | Cycles the `AccumUnit`'s due accumulator-port writeback was the preempted loser because a higher-priority `SHLDA` accumulator result (from the `SharedMemoryUnit`) took the accumulator port. This is the LOCAL accumulator-port analog of `fixed_writeback_preempted_cycles`; the arbiter asserts the decoupled `accum_writeback_stall` (NOT the global writeback stall — the GPRF-side units never observe it), the `AccumUnit` holds, and the operand collector freezes only while holding an `ACCUM` op (surfaced to the scheduler as `WAIT_COLLECTOR`). Bounded to ≤1 cycle at a time by the single-in-flight `SharedMemoryUnit`. |
 | `divide_opportunistic_drain_count` | Number of divides that drained from the completion FIFO into an otherwise-idle writeback cycle BEFORE their reserved slot — the early-exit latency win. High when the writeback port has slack (the common case at IPC < 1). |
 | `divide_reserved_drain_count` | Number of divides that drained at their reserved writeback slot (`issue + 34`), the fallback when the port stayed busy through the whole opportunistic window. For a worst-case 32-iteration divide there is no opportunistic window, so it always drains here. |
 | `divide_completion_fifo_max_occupancy` | High-water mark of the divide completion-FIFO occupancy over the run. Validates the load-proof depth bound at runtime (expected ≤ 34, typically ≪ 34). |

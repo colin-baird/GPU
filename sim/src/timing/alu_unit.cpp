@@ -53,29 +53,27 @@ void ALUUnit::evaluate() {
     // because it always drains its accept in a single cycle.
     if (has_pending_.next()) {
         const DispatchInput& in = pending_input_.next();
-        // Only writeback ops present a result to the writeback arbiter. A
-        // GPRF writeback is (has_rd && rd != 0); an accumulator writeback is
-        // (writes_accum) — MOV_G2A retires on the arbiter's separate accum
-        // port. A non-writeback ALU op — a conditional branch, an ALU op
-        // writing x0 — reserves NO writeback slot at issue, so it must not
-        // occupy any writeback port either. Producing a result buffer entry
-        // for it would make the arbiter see an unscheduled fixed-latency
-        // result that can collide with a genuine bitmap-scheduled writeback
-        // (the count_fixed_with_result() <= 1 invariant). Branch RESOLUTION
-        // still runs below regardless — it is independent of the writeback
-        // datapath. JAL/JALR write the link register and DO reserve a slot.
+        // Only writeback ops present a result to the writeback arbiter. The
+        // ALU is GPRF-only now (MOV_G2A moved to the ACCUM unit); a GPRF
+        // writeback is (has_rd && rd != 0). MOV_A2G (acc -> gpr) is an ordinary
+        // GPRF writeback here (has_rd=true, writes_accum=false). A non-writeback
+        // ALU op — a conditional branch, an ALU op writing x0 — reserves NO
+        // writeback slot at issue, so it must not occupy any writeback port
+        // either. Producing a result buffer entry for it would make the arbiter
+        // see an unscheduled fixed-latency result that can collide with a
+        // genuine bitmap-scheduled writeback (the count_fixed_with_result()
+        // <= 1 invariant). Branch RESOLUTION still runs below regardless — it
+        // is independent of the writeback datapath. JAL/JALR write the link
+        // register and DO reserve a slot.
         const bool writes_back = in.decoded.has_rd && in.decoded.rd != 0;
-        const bool writes_accum = in.decoded.writes_accum;
         // 1-cycle latency: result is available after this evaluate. We write
         // into the staged slot; commit() will publish it as the committed
         // result_buffer_, which is what the writeback arbiter reads (via
         // current_has_result()) on the next cycle.
         WritebackEntry& rb = result_buffer_.next_mut();
-        rb.valid = writes_back || writes_accum;
-        // MOV_G2A writes the accumulator file via the arbiter's separate accum
-        // port; route_dest() forces dest_reg=0 so the GPRF clear path never
-        // fires for it.
-        rb.route_dest(writes_accum, in.decoded.rd, in.decoded.accum_index);
+        rb.valid = writes_back;
+        // GPRF destination: the architectural rd.
+        rb.dest_reg = in.decoded.rd;
         rb.warp_id = in.warp_id;
         rb.values = in.trace.results;
         rb.source_unit = ExecUnit::ALU;

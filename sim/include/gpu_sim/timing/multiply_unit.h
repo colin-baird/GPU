@@ -42,6 +42,7 @@ public:
     }
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
+    // MULTIPLY is GPRF-MUL-only (VDOT8 moved to the ACCUM unit).
     // Re-establish the carry-forward pipeline state at the top of the tick.
     // evaluate() consumes the prior-cycle pipeline state (decrements
     // cycles_remaining, shifts the deque), so the pipeline_ deque is genuine
@@ -54,13 +55,6 @@ public:
     void commit() override;
     void reset() override { reset_all(); busy_this_cycle_.reset(); accepted_this_cycle_.reset(); }
     bool current_has_result() const override;
-    bool current_result_writes_accum() const override {
-        // REGISTERED unit->arbiter edge — committed result-buffer state. True
-        // for a VDOT8 result (accum-destined), routed to the arbiter's accum
-        // port.
-        return result_buffer_.current().valid &&
-               result_buffer_.current().writes_accum;
-    }
     WritebackEntry consume_result() override;
     ExecUnit get_type() const override { return ExecUnit::MULTIPLY; }
 

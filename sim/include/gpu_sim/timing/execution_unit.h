@@ -14,11 +14,11 @@ namespace gpu_sim {
 // Scheduler issue-scoreboard constants.
 //
 // `ExecUnit` (in types.h) has no COUNT sentinel; the tables below are indexed
-// by the enum value of the six real units (ALU..SYSTEM, excluding NONE), so
+// by the enum value of the seven real units (ALU..ACCUM, excluding NONE), so
 // the count is fixed here. Enum order is ALU, MULTIPLY, DIVIDE, LDST, TLOOKUP,
-// SYSTEM, NONE — note LDST precedes TLOOKUP, so the table initializers below
-// must follow that order.
-constexpr uint32_t kExecUnitCount = 6;  // ALU..SYSTEM
+// SYSTEM, ACCUM, NONE — note LDST precedes TLOOKUP and ACCUM is last before
+// NONE, so the table initializers below must follow that order.
+constexpr uint32_t kExecUnitCount = 7;  // ALU..ACCUM
 
 // Fixed iteration / pipeline latencies. TLOOKUP is an iterative fixed-latency
 // unit (a single busy flag + countdown — see tlookup_unit.h); its latency is
@@ -73,6 +73,7 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                // FIFO accounting
     t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency;  // sequential
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                // no fixed unit
+    t[exec_unit_index(ExecUnit::ACCUM)]    = 0;                // fully pipelined
     return t;
 }();
 
@@ -81,10 +82,10 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
 // path is REGISTERED, contributing 3 cycles of pipeline depth across the
 // chain. The live scheduler uses compute_issue_to_writeback_offset(unit,
 // configured_mul_depth); this default table is retained for tests that
-// explicitly bind the default. VDOT8 shares the MULTIPLY offset exactly — it
-// gathers rs1/rs2 in a single operand-collector cycle like every other
-// 2-operand op (its accumulator is read from the separate accumulator file,
-// not a third GPRF port).
+// explicitly bind the default. VDOT8 and MOV_G2A run on the ACCUM unit, which
+// retires on the separate accumulator writeback port and reserves NO bitmap
+// slot (offset 0): its latency is internal to the unit (the multiply pipeline
+// depth, reused by AccumUnit), not a reserved-slot offset.
 constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     std::array<uint32_t, kExecUnitCount> t{};
     t[exec_unit_index(ExecUnit::ALU)]      = 3;                      // 0 + 3 REGISTERED edges
@@ -95,6 +96,9 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
     t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency + 2;    // (LATENCY-1) + 3
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                      // no writeback
+    t[exec_unit_index(ExecUnit::ACCUM)]    = 0;                      // separate accum
+                                                                     // port; reserves
+                                                                     // no GPRF slot
     return t;
 }();
 
@@ -117,6 +121,13 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
             // opportunistically (or here at the latest) from the completion
             // FIFO. See divide_unit.h.
             offset = kDivideLatency + 2;
+            break;
+        case ExecUnit::ACCUM:
+            // The ACCUM unit (VDOT8 / MOV_G2A) retires on the separate
+            // accumulator writeback port; it reserves no GPRF bitmap slot, so
+            // its issue->writeback offset is 0 (its real latency is internal
+            // to the unit, modelled by its own pipeline).
+            offset = 0;
             break;
         case ExecUnit::LDST:
         case ExecUnit::SYSTEM:
@@ -268,17 +279,19 @@ public:
     // REGISTERED unit->arbiter edge. True when this source's committed result
     // is destined for the accumulator file (VDOT8 / MOV_G2A) rather than the
     // GPRF, so the arbiter drains it on the separate accumulator writeback port
-    // (clear_accum_pending) instead of the single-winner GPRF arbitration. Only
-    // the two accum-capable fixed units (MULTIPLY, ALU) override it by peeking
-    // their committed result buffer; every other source leaves the default
-    // false (a GPRF / load / divide writeback never targets the accum file).
+    // (clear_accum_pending) instead of the single-winner GPRF arbitration. The
+    // AccumUnit (the sole fixed-latency accumulator writer) overrides it by
+    // peeking its committed result buffer; every other source leaves the
+    // default false (a GPRF / load / divide writeback never targets the accum
+    // file).
     virtual bool current_result_writes_accum() const { return false; }
 };
 
 // Test-only ExecutionUnit subclass: a queue of pre-built WritebackEntry values
 // that tests inject directly via enqueue() and the WritebackArbiter pops via
 // consume_result(). Not used in production — production wb-arbiter sources
-// are the five execution units and the LoadGatherBufferFile. Even so, the
+// are the fixed-latency units (ALU/MULTIPLY/ACCUM/DIVIDE/TLOOKUP), the
+// LoadGatherBufferFile, and the SharedMemoryUnit. Even so, the
 // class participates in production wiring through the same WritebackArbiter
 // interface as the real units, so discipline-compliance matters even for the
 // test source.

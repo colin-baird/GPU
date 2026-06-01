@@ -264,10 +264,11 @@ TEST_CASE("Decoder: VDOT8", "[decoder]") {
     // Spec §2.2: rd is REINTERPRETED as the accumulator index (rd[3:0]); VDOT8
     // reads/writes the accumulator file and NO GPRF rd. It reads exactly two
     // GPRF operands (rs1, rs2) so it gathers in a single operand-collect cycle.
+    // VDOT8 runs on the dedicated ACCUM execution unit.
     uint32_t instr = r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 5, isa::OP_VDOT8);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::VDOT8);
-    REQUIRE(d.target_unit == ExecUnit::MULTIPLY);
+    REQUIRE(d.target_unit == ExecUnit::ACCUM);
     REQUIRE(d.has_rd == false);          // accumulator-destined, not a GPRF write
     REQUIRE(d.num_src_regs == 2);        // rs1, rs2 from the GPRF (2-port gather)
     REQUIRE(d.reads_accum == true);      // RAW on the accumulator
@@ -289,12 +290,12 @@ TEST_CASE("Decoder: VDOT8 accumulator index masks to low 4 bits", "[decoder]") {
 }
 
 TEST_CASE("Decoder: MOV_G2A", "[decoder]") {
-    // MOV_G2A rd, rs1: funct7=0x01. acc[rd[3:0]] <- gpr[rs1]. Executes on ALU;
-    // writes the accumulator (no GPRF write), reads one GPRF operand.
+    // MOV_G2A rd, rs1: funct7=0x01. acc[rd[3:0]] <- gpr[rs1]. Executes on the
+    // ACCUM unit; writes the accumulator (no GPRF write), reads one GPRF operand.
     uint32_t instr = r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0, 6, isa::OP_VDOT8);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::MOV_G2A);
-    REQUIRE(d.target_unit == ExecUnit::ALU);
+    REQUIRE(d.target_unit == ExecUnit::ACCUM);
     REQUIRE(d.has_rd == false);          // accumulator-destined
     REQUIRE(d.num_src_regs == 1);        // rs1 from the GPRF
     REQUIRE(d.reads_accum == false);
@@ -402,12 +403,61 @@ TEST_CASE("Decoder: custom-2 SHLD still decodes after the funct3 split", "[decod
 }
 
 TEST_CASE("Decoder: custom-2 undefined funct3 is invalid", "[decoder][barrier]") {
-    // Only funct3 0x0 (BARRIER) and 0x2 (SHLD) are defined on custom-2; the
-    // rest are reserved (future sub-word widths) and decode as INVALID.
+    // funct3 0x0 (BARRIER), 0x2 (SHLD), and 0x3 (SHLDA) are defined on
+    // custom-2; the rest are reserved (future sub-word widths) and decode as
+    // INVALID.
     REQUIRE(Decoder::decode(i_type(0, 0, 0x1, 0, isa::OP_SHLD)).type
             == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(i_type(0, 0, 0x3, 0, isa::OP_SHLD)).type
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x4, 0, isa::OP_SHLD)).type
             == InstructionType::INVALID);
     REQUIRE(Decoder::decode(i_type(0, 0, 0x7, 0, isa::OP_SHLD)).type
+            == InstructionType::INVALID);
+}
+
+TEST_CASE("Decoder: SHLDA (custom-2 funct3=0x3)", "[decoder][shared_accum]") {
+    // SHLDA: acc[rd&0xF] <- shmem[rs1 + imm_i]. I-type encoding (rs1 + imm_i),
+    // GPR-only addressing. The destination is the accumulator file (not the
+    // GPRF): has_rd=false, writes_accum=true, accum_index = rd & 0xF. Only rs1
+    // is a GPRF source (num_src_regs=1). rd=0x17 -> accum_index 0x7.
+    uint32_t instr = i_type(64, 3, isa::FUNCT3_SHA, 0x17, isa::OP_SHLD);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::SHARED_LOAD_ACCUM);
+    REQUIRE(d.target_unit == ExecUnit::LDST);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.writes_accum == true);
+    REQUIRE(d.reads_accum == false);
+    REQUIRE(d.accum_index == 0x7);
+    REQUIRE(d.num_src_regs == 1);
+    REQUIRE(d.imm == 64);
+    REQUIRE(d.rs1 == 3);
+}
+
+TEST_CASE("Decoder: SHSTA (custom-3 funct3=0x3)", "[decoder][shared_accum]") {
+    // SHSTA: shmem[rs1 + imm_s] <- acc[rs2&0xF]. S-type encoding (rs1 + imm_s),
+    // GPR-only addressing. The store data comes from the accumulator file: the
+    // rs2 field is reinterpreted as the accumulator index (low 4 bits), NOT a
+    // GPRF source, so reads_accum=true and num_src_regs=1 (rs1 base only).
+    // rs2=0x1A -> accum_index 0xA. has_rd=false (a store produces no writeback).
+    uint32_t instr = s_type(32, 0x1A, 5, isa::FUNCT3_SHA, isa::OP_SHST);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::SHARED_STORE_ACCUM);
+    REQUIRE(d.target_unit == ExecUnit::LDST);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.reads_accum == true);
+    REQUIRE(d.writes_accum == false);
+    REQUIRE(d.accum_index == 0xA);
+    REQUIRE(d.num_src_regs == 1);
+    REQUIRE(d.imm == 32);
+    REQUIRE(d.rs1 == 5);
+}
+
+TEST_CASE("Decoder: custom-3 undefined funct3 is invalid", "[decoder][shared_accum]") {
+    // funct3 0x2 (SHST) and 0x3 (SHSTA) are defined on custom-3; the rest are
+    // reserved (future sub-word widths) and decode as INVALID.
+    REQUIRE(Decoder::decode(s_type(0, 0, 0, 0x0, isa::OP_SHST)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(s_type(0, 0, 0, 0x1, isa::OP_SHST)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(s_type(0, 0, 0, 0x7, isa::OP_SHST)).type
             == InstructionType::INVALID);
 }

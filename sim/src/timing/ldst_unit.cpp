@@ -23,6 +23,11 @@ void LdStUnit::accept(const DispatchInput& input, uint64_t cycle) {
     pe.dest_reg = input.decoded.rd;
     pe.is_load = input.trace.is_load;
     pe.is_store = input.trace.is_store;
+    // SHLDA carries its accumulator destination through the AGU so the
+    // SharedMemoryUnit can build an accum-destined writeback at drain time.
+    // SHSTA / global LD/ST leave writes_accum false (default).
+    pe.writes_accum = input.decoded.writes_accum;
+    pe.accum_index = input.decoded.accum_index;
     pe.trace = input.trace;
     pe.issue_cycle = cycle;
     // ldst_stats.instructions is incremented in commit() (gated on

@@ -74,6 +74,30 @@ public:
     // Wire<bool>; this accessor is a one-line forwarder to wire_.value().
     bool next_writeback_stall() const { return writeback_stall_.value(); }
 
+    // Combinational-backward LOCAL accumulator-port writeback stall. SEPARATE
+    // from the global writeback_stall_ above. Reset at the top of every
+    // evaluate(), asserted-blocking polarity. It is true for the remainder of
+    // the cycle in the SINGLE accumulator-port preempt case: a SHLDA
+    // accumulator result (from the SharedMemoryUnit) takes the accumulator
+    // port while the AccumUnit (the fixed-latency accum writer) also presents a
+    // result — SHLDA wins and the AccumUnit must hold one cycle. Its consumers
+    // are LOCAL to the accumulator lane and never observe the global stall via
+    // this signal:
+    //   - AccumUnit::commit() ORs it with next_writeback_stall() to self-gate
+    //     (freeze the pipeline + result buffer, re-present next cycle).
+    //   - OperandCollector::evaluate() folds it (when its held output targets
+    //     ExecUnit::ACCUM) into next_collector_stalled().
+    // The five GPRF-side units (ALU/MULTIPLY/DIVIDE/TLOOKUP/LDST) never read it.
+    // Because the SharedMemoryUnit is single-in-flight (a SHLDA accum result is
+    // produced at most once per bram_latency + bank_conflict_degree >= 2
+    // cycles), the AccumUnit is preempted at most one cycle at a time and then
+    // gets a free cycle to drain — no completion FIFO or issue throttle is
+    // needed beyond this chain. COMBINATIONAL backward, `next_` prefix per the
+    // cross-stage accessor naming discipline; backed by Wire<bool>.
+    bool next_accum_writeback_stall() const {
+        return accum_writeback_stall_.value();
+    }
+
     // REGISTERED backward accessor exposing whether the PREVIOUS cycle's
     // writeback was stalled. Consumed by execution units (today: ALUUnit)
     // to dedup once-per-instruction side-effects that would otherwise
@@ -121,6 +145,14 @@ private:
     // enrolled via register_state (Wire is not a RegBase). Consumers read
     // via next_writeback_stall().
     Wire<bool> writeback_stall_;
+    // COMBINATIONAL-backward LOCAL accumulator-port writeback stall. drive(true)
+    // when a SHLDA accum result preempts the AccumUnit's result on the same
+    // cycle; reset() at the top of every evaluate() and from reset(). Not
+    // enrolled via register_state (Wire is not a RegBase). Consumers
+    // (AccumUnit::commit, OperandCollector) read it via
+    // next_accum_writeback_stall(). Physically independent from the global
+    // writeback_stall_ — the GPRF-side units never observe it.
+    Wire<bool> accum_writeback_stall_;
     // COMBINATIONAL-backward arbiter-busy signal. Drive(true) at the end of
     // evaluate() when a winner was picked (i.e. some source had a committed
     // result). reset() at top of evaluate (top-of-evaluate convention, like

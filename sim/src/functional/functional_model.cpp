@@ -250,6 +250,36 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
         }
 
+        case InstructionType::SHARED_LOAD_ACCUM: {
+            // SHLDA: acc[rd&0xF] <- shmem[rs1 + imm_i]. Identical scratchpad
+            // read and AGU routing as SHARED_LOAD (is_shared_load drives the
+            // shared-memory FIFO + bank-conflict timing), but the result is
+            // routed to the accumulator file below via writes_accum rather than
+            // the GPRF. The byte address is recorded for the SharedMemoryUnit's
+            // bank-conflict analysis; mem_size is 4.
+            uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
+            evt.mem_addresses[lane] = addr;
+            evt.mem_size[lane] = 4;
+            evt.is_shared_load = true;
+            result = shared_mem_.read32(addr);
+            break;
+        }
+
+        case InstructionType::SHARED_STORE_ACCUM: {
+            // SHSTA: shmem[rs1 + imm_s] <- acc[rs2&0xF]. Same byte-addressed
+            // scratchpad write and AGU routing as SHARED_STORE, but the store
+            // data is the accumulator value (accum_val, already read because
+            // reads_accum is set) instead of a GPRF rs2. The is_shared_store
+            // flag routes the AGU push to the shared-memory FIFO.
+            uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
+            evt.mem_addresses[lane] = addr;
+            evt.store_data[lane] = accum_val;
+            evt.mem_size[lane] = 4;
+            evt.is_shared_store = true;
+            shared_mem_.write32(addr, accum_val);
+            break;
+        }
+
         case InstructionType::CSR: {
             evt.is_csr = true;
             evt.csr_addr = d.csr_addr;

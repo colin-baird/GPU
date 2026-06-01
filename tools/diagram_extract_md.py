@@ -26,6 +26,7 @@ MODULES: list[tuple[str, str]] = [
     # Execute units (siblings).
     ("ALUUnit",                 "Execute"),
     ("MultiplyUnit",            "Execute"),
+    ("AccumUnit",               "Execute"),
     ("DivideUnit",              "Execute"),
     ("TLookupUnit",             "Execute"),
     ("LdStUnit",                "Execute"),
@@ -59,6 +60,7 @@ ALIAS_PATTERNS_RAW: list[tuple[str, str]] = [
     (r"\bPanicController\b",         "PanicController"),
     (r"\bTLookupUnit\b",             "TLookupUnit"),
     (r"\bMultiplyUnit\b",            "MultiplyUnit"),
+    (r"\bAccumUnit\b",               "AccumUnit"),
     (r"\bDivideUnit\b",              "DivideUnit"),
     (r"\bDecodeStage\b",             "DecodeStage"),
     (r"\bFetchStage\b",              "FetchStage"),
@@ -179,11 +181,13 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("WarpScheduler",        "OperandCollector", "REGISTERED", "issue"),
         ("OperandCollector",     "ALUUnit",          "REGISTERED", "operands"),
         ("OperandCollector",     "MultiplyUnit",     "REGISTERED", "operands"),
+        ("OperandCollector",     "AccumUnit",        "REGISTERED", "operands"),
         ("OperandCollector",     "DivideUnit",       "REGISTERED", "operands"),
         ("OperandCollector",     "TLookupUnit",      "REGISTERED", "operands"),
         ("OperandCollector",     "LdStUnit",         "REGISTERED", "operands"),
         ("ALUUnit",              "WritebackArbiter", "REGISTERED", "result"),
         ("MultiplyUnit",         "WritebackArbiter", "REGISTERED", "result"),
+        ("AccumUnit",            "WritebackArbiter", "REGISTERED", "result"),
         ("DivideUnit",           "WritebackArbiter", "REGISTERED", "result"),
         ("TLookupUnit",          "WritebackArbiter", "REGISTERED", "result"),
         # LdStUnit is NOT a writeback source: load results flow through
@@ -252,6 +256,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     14: [
         ("ALUUnit",              "PanicController", "REGISTERED", "drained"),
         ("MultiplyUnit",         "PanicController", "REGISTERED", "drained"),
+        ("AccumUnit",            "PanicController", "REGISTERED", "drained"),
         ("DivideUnit",           "PanicController", "REGISTERED", "drained"),
         ("TLookupUnit",          "PanicController", "REGISTERED", "drained"),
         ("LdStUnit",             "PanicController", "REGISTERED", "drained"),
@@ -278,6 +283,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     16: [
         ("WritebackArbiter", "ALUUnit",          "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "MultiplyUnit",     "COMBINATIONAL", "writeback stall"),
+        ("WritebackArbiter", "AccumUnit",        "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "DivideUnit",       "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "TLookupUnit",      "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "LdStUnit",         "COMBINATIONAL", "writeback stall"),
@@ -321,6 +327,22 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("LdStUnit",         "SharedMemoryUnit", "REGISTERED",    "shared_mem FIFO"),
         ("SharedMemoryUnit", "WritebackArbiter", "REGISTERED",    "result"),
         ("SharedMemoryUnit", "PanicController",  "REGISTERED",    "drained"),
+    ],
+    # Row 21: the decoupled accumulator-port back-pressure chain (Phase 2).
+    # `WritebackArbiter::evaluate` asserts the LOCAL COMBINATIONAL
+    # `next_accum_writeback_stall()` transient when a SHLDA accumulator result
+    # preempts the AccumUnit's result at the accumulator port. The AccumUnit
+    # reads it at the top of `commit()` (ORed with the global stall) and the
+    # OperandCollector reads it in `evaluate()` (folded into collector_stalled
+    # only when its held output targets ACCUM) — BOTH of those edges are
+    # WritebackArbiter→{AccumUnit,OperandCollector} COMBINATIONAL and already
+    # covered by row 16's writeback-stall fan-out (deduped at emit time). The
+    # NEW edge is the OperandCollector publishing `next_collector_stalled()`,
+    # which `WarpScheduler::evaluate` reads to suppress this cycle's issue while
+    # bitmap_head_ keeps advancing. COMBINATIONAL backward (the scheduler is
+    # upstream of the collector).
+    21: [
+        ("OperandCollector", "WarpScheduler", "COMBINATIONAL", "collector stalled"),
     ],
 }
 

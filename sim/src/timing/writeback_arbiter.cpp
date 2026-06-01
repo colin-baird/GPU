@@ -73,6 +73,7 @@ void WritebackArbiter::evaluate() {
     entry_.set_next(std::nullopt);
     // Top-of-evaluate reset convention for the wires.
     writeback_stall_.reset();
+    accum_writeback_stall_.reset();
     busy_.reset();
 
     // Classify sources from committed state. There are now TWO LDST-typed
@@ -98,7 +99,12 @@ void WritebackArbiter::evaluate() {
     ExecutionUnit* divide = nullptr;
     for (auto* source : sources_) {
         if (is_ldst(source)) {
-            if (source->current_has_result() && ldst == nullptr) {
+            // EXCLUDE accum-destined LDST results from the GPRF port: a SHLDA
+            // result (the SharedMemoryUnit presenting current_result_writes_
+            // accum()) retires on the separate accumulator port below, never as
+            // a GPRF load.
+            if (source->current_has_result() &&
+                !source->current_result_writes_accum() && ldst == nullptr) {
                 ldst = source;
             }
         } else if (is_divide(source)) {
@@ -173,29 +179,56 @@ void WritebackArbiter::evaluate() {
 
     // ---- Accumulator writeback port (the bypass) -----------------------------
     // A second, physically independent writeback port that retires accum-
-    // destined results (VDOT8 from MULTIPLY, MOV_G2A from ALU) concurrently
-    // with the GPRF arbitration above. The scheduler's separate accum bitmap
-    // guarantees at most one accum-destined result presents per cycle, so this
-    // port never needs single-winner arbitration. It clears the accumulator
-    // pending bit at accum_index instead of the GPRF pending bit.
-    //
-    // Gated by the writeback stall: when a load preempts a due GPRF writeback,
-    // the entire issue/execute path freezes in lockstep (units skip their
-    // commit flip, holding their result buffers), so the accum port must also
-    // hold this cycle and drain the now-held accum result on the next,
-    // non-stalled cycle — otherwise the frozen-but-still-valid accum result
-    // would be drained twice. consume_result() is a pure read for the fixed
-    // units, so the held result is naturally re-presented next cycle.
-    if (!writeback_stall_.value()) {
-        for (auto* source : sources_) {
+    // destined results concurrently with the GPRF arbitration above. It is a
+    // TWO-SOURCE single-port lattice mirroring the GPRF one, with two contenders:
+    //   * accum_ldst  — the LDST source presenting an accum-destined result
+    //                   (the SharedMemoryUnit's SHLDA load). It is global-stall-
+    //                   EXEMPT and drains via its own release wire (loser-holds),
+    //                   exactly what the accum port needs.
+    //   * accum_fixed — the get_type()==ACCUM source presenting a result (the
+    //                   AccumUnit: VDOT8 / MOV_G2A). It is the fixed-latency
+    //                   accumulator writer and HONORS the global stall.
+    // Priority: SHLDA (accum_ldst) > AccumUnit (accum_fixed). The port clears
+    // the accumulator pending bit at accum_index instead of the GPRF bit.
+    ExecutionUnit* accum_ldst = nullptr;
+    ExecutionUnit* accum_fixed = nullptr;
+    for (auto* source : sources_) {
+        if (is_ldst(source)) {
             if (source->current_has_result() &&
-                source->current_result_writes_accum()) {
-                WritebackEntry accum_entry = source->consume_result();
-                scoreboard_.clear_accum_pending(accum_entry.warp_id,
-                                                accum_entry.accum_index);
-                busy_.drive(true);
+                source->current_result_writes_accum() && accum_ldst == nullptr) {
+                accum_ldst = source;
+            }
+        } else if (source->get_type() == ExecUnit::ACCUM) {
+            if (source->current_has_result() && accum_fixed == nullptr) {
+                accum_fixed = source;
             }
         }
+    }
+
+    if (accum_ldst != nullptr) {
+        // SHLDA wins the accumulator port (exempt; drains via its release wire).
+        WritebackEntry accum_entry = accum_ldst->consume_result();
+        scoreboard_.clear_accum_pending(accum_entry.warp_id,
+                                        accum_entry.accum_index);
+        busy_.drive(true);
+        if (accum_fixed != nullptr) {
+            // The AccumUnit also wanted the port this cycle — assert the LOCAL
+            // accum stall so it freezes (its gated commit() holds the pipeline
+            // + result buffer) and re-presents next cycle. SharedMemoryUnit is
+            // single-in-flight, so the next SHLDA accum result is >= 2 cycles
+            // away and the AccumUnit gets a free cycle to drain.
+            accum_writeback_stall_.drive(true);
+            stats_.accum_writeback_preempted_cycles++;
+        }
+    } else if (accum_fixed != nullptr && !writeback_stall_.value()) {
+        // No SHLDA contender. Drain the AccumUnit — but ONLY when the global
+        // stall is clear: the AccumUnit honors the global writeback stall (its
+        // gated commit() freezes), so a globally-frozen unit will re-present
+        // its still-valid result and must not be drained twice.
+        WritebackEntry accum_entry = accum_fixed->consume_result();
+        scoreboard_.clear_accum_pending(accum_entry.warp_id,
+                                        accum_entry.accum_index);
+        busy_.drive(true);
     }
 
     // Capture this cycle's stall state for next cycle's
@@ -237,6 +270,7 @@ uint32_t WritebackArbiter::ready_source_count() const {
 void WritebackArbiter::reset() {
     reset_all();
     writeback_stall_.reset();
+    accum_writeback_stall_.reset();
     busy_.reset();
 }
 

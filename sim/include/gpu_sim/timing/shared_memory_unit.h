@@ -57,6 +57,19 @@ public:
     bool current_has_result() const override;
     WritebackEntry consume_result() override;
 
+    // REGISTERED unit->arbiter edge. True when the committed result buffer
+    // holds an accumulator-destined SHLDA load (route_dest(true, ...) set
+    // writes_accum). The arbiter uses this to send the result to the separate
+    // accumulator writeback port instead of the GPRF port — and, in the GPRF
+    // fixed/LDST classification, to EXCLUDE this SHLDA result from being taken
+    // as a GPRF load. A plain SHLD load leaves writes_accum false (default
+    // base behavior would also return false, but we override to peek the
+    // committed buffer's flag).
+    bool current_result_writes_accum() const override {
+        return result_buffer_.current().valid &&
+               result_buffer_.current().writes_accum;
+    }
+
     // The unit's writeback source-type. Returns LDST so the arbiter
     // classifies the SharedMemoryUnit alongside the load gather buffer file
     // for LDST-typed source arbitration. The arbiter's deterministic

@@ -24,6 +24,7 @@ namespace gpu_sim {
 class LdStUnit;
 class WritebackArbiter;
 class DivideUnit;
+class OperandCollector;
 
 struct IssueOutput {
     DecodedInstruction decoded;
@@ -43,6 +44,8 @@ enum class SchedulerIssueOutcome {
     UNIT_BUSY_DIVIDE,
     UNIT_BUSY_TLOOKUP,
     UNIT_BUSY_LDST,
+    UNIT_BUSY_ACCUM,
+    COLLECTOR_STALL,
     AT_BARRIER,
     READY_NOT_SELECTED,
     ISSUED
@@ -105,6 +108,20 @@ public:
     // across the evaluate sweep.
     void set_divide_unit(DivideUnit* divide) { divide_unit_ = divide; }
 
+    // Wire the OperandCollector so the issue path can read its
+    // combinational-backward next_collector_stalled() signal. When the
+    // collector is frozen by the LOCAL accumulator-port stall (it is holding an
+    // ACCUM-targeting op while a SHLDA accum result preempts the AccumUnit), the
+    // single opcoll slot is occupied, so the scheduler must issue nothing this
+    // cycle. Unlike the GLOBAL writeback stall (which early-returns, freezing
+    // bitmap_head_), this is a LOCAL stall: bitmap_head_ and the GPRF-side units
+    // keep advancing in lockstep, so the scheduler runs its normal
+    // top-of-evaluate bookkeeping and only suppresses the issue. Null in unit
+    // tests => treated as never stalled. Backward READY/STALL read: the
+    // collector is downstream of the scheduler, so this is a legitimate
+    // combinational-backward edge.
+    void set_operand_collector(OperandCollector* opcoll) { opcoll_ = opcoll; }
+
     // Test hooks. Unit tests exercise WarpScheduler without a real opcoll /
     // execution-unit set, so they drive the issue scoreboard directly:
     //  - test_set_unit_busy arms a unit's structural-hazard countdown; the
@@ -123,9 +140,6 @@ public:
     }
     void test_reserve_writeback_slot(ExecUnit unit, uint32_t offset) {
         writeback_bitmap_.next_mut()[bitmap_slot(offset)] = unit;
-    }
-    void test_reserve_accum_writeback_slot(ExecUnit unit, uint32_t offset) {
-        accum_writeback_bitmap_.next_mut()[bitmap_slot(offset)] = unit;
     }
 
     // REGISTERED scheduler->opcoll output. current_output() returns the
@@ -191,6 +205,11 @@ private:
     // Wired via set_divide_unit(). Null in unit tests => the DIV busy term is
     // false (the travel-window countdown alone gates DIV issue).
     DivideUnit* divide_unit_ = nullptr;             // back-pointer
+    // Wired via set_operand_collector(). Null in unit tests => the collector is
+    // treated as never stalled. Read in evaluate() via next_collector_stalled()
+    // to suppress this cycle's issue when the operand-collector slot is frozen
+    // by the LOCAL accumulator-port stall.
+    OperandCollector* opcoll_ = nullptr;            // back-pointer
 
     // ---- Issue scoreboard --------------------------------------------------
     // Every cross-cycle register is a Reg<T>. The in-place-mutated
@@ -249,16 +268,13 @@ private:
     Reg<std::vector<std::optional<ExecUnit>>> writeback_bitmap_;
     Reg<uint32_t> bitmap_head_;
 
-    // Parallel writeback bitmap for the accumulator file's separate writeback
-    // port (the writeback-arbiter bypass). Accumulator-writing ops (VDOT8 from
-    // MULTIPLY, MOV_G2A from ALU) reserve a slot here instead of the GPRF
-    // writeback_bitmap_ above; the gate refuses a second accum-writer whose
-    // accumulator-writeback cycle is already claimed. Because the two ports are
-    // physically distinct, the GPRF and accumulator bitmaps are independent —
-    // a VDOT8 and a GPRF writeback can retire in the same cycle. Shares
-    // bitmap_head_ (the same per-cycle circular advance) and is sized
-    // identically to writeback_bitmap_.
-    Reg<std::vector<std::optional<ExecUnit>>> accum_writeback_bitmap_;
+    // No parallel accumulator writeback bitmap: the ACCUM unit (the sole
+    // fixed-latency accumulator-file writer) is fully pipelined and the
+    // scheduler issues at most one op/cycle, so two accumulator results can
+    // never collide at the separate accum writeback port. The accumulator
+    // *scoreboard* pending set/clear and the RAW/WAW accum-pending hazard check
+    // are still enforced (see is_scoreboard_clear()); they are independent of
+    // any writeback-slot reservation.
 
     // LDST FIFO-occupancy accounting: a scheduler-side monotonic count of ops
     // ever issued to LDST. The in-transit population is the difference

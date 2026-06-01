@@ -3,6 +3,7 @@
 #include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
 #include "gpu_sim/timing/divide_unit.h"
+#include "gpu_sim/timing/operand_collector.h"
 
 #include <algorithm>
 #include <cassert>
@@ -17,6 +18,7 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
         case ExecUnit::DIVIDE:   return SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
         case ExecUnit::TLOOKUP:  return SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP;
         case ExecUnit::LDST:     return SchedulerIssueOutcome::UNIT_BUSY_LDST;
+        case ExecUnit::ACCUM:    return SchedulerIssueOutcome::UNIT_BUSY_ACCUM;
         case ExecUnit::SYSTEM:
         case ExecUnit::NONE:
             break;
@@ -44,10 +46,8 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
         compute_writeback_bitmap_len(multiply_pipeline_stages_);
     writeback_bitmap_.initialize(std::vector<std::optional<ExecUnit>>(
         bitmap_len, std::nullopt));
-    accum_writeback_bitmap_.initialize(std::vector<std::optional<ExecUnit>>(
-        bitmap_len, std::nullopt));
     register_state(&rr_pointer_, &unit_busy_, &writeback_bitmap_,
-                   &accum_writeback_bitmap_, &bitmap_head_, &output_,
+                   &bitmap_head_, &output_,
                    &diagnostics_, &ldst_issued_total_, &barrier_arrived_);
 }
 
@@ -131,9 +131,7 @@ void WarpScheduler::evaluate() {
     // has copied current_* -> next_*, so the in-place mutations below apply
     // to a freshly-seeded staged value.
     auto& bitmap_next = writeback_bitmap_.next_mut();
-    auto& accum_bitmap_next = accum_writeback_bitmap_.next_mut();
     bitmap_next[bitmap_head_.next()] = std::nullopt;  // reserved cycle elapsed
-    accum_bitmap_next[bitmap_head_.next()] = std::nullopt;  // accum port too
     bitmap_head_.next_mut() = (bitmap_head_.next() + 1) % bitmap_next.size();
     for (auto& b : unit_busy_.next_mut()) {
         if (b > 0) --b;  // TLOOKUP latency, LDST addr-gen, DIVIDE travel window
@@ -162,6 +160,36 @@ void WarpScheduler::evaluate() {
     if (active_count > 0 && arrived_count == active_count) {
         barrier_arrived_.next_mut().fill(false);
         stats_.barrier_releases++;
+    }
+
+    // ---- Local operand-collector stall gate --------------------------------
+    // Distinct from the GLOBAL writeback-stall early-return at the top of
+    // evaluate(): that freezes the whole scheduler (bitmap_head_ included). The
+    // operand collector's next_collector_stalled() is the LOCAL accumulator-
+    // port stall surfaced through the collector — it is set only when the
+    // collector is holding an ACCUM-targeting op while a SHLDA accum result
+    // preempts the AccumUnit. The single opcoll slot is occupied this cycle, so
+    // the scheduler must ISSUE NOTHING; but the GPRF-side units and the
+    // writeback bitmap keep running, so bitmap_head_ must keep advancing in
+    // lockstep (the top-of-evaluate bookkeeping above already ran). We do NOT
+    // early-return: instead we record a COLLECTOR_STALL diagnostic for the warps
+    // that would otherwise have been issue candidates, advance the round-robin
+    // pointer, and skip the selection scan. output_ keeps the nullopt set above,
+    // so no op is dispatched. A null opcoll_ (unit-test default) reads as never
+    // stalled.
+    if (opcoll_ != nullptr && opcoll_->next_collector_stalled()) {
+        for (uint32_t i = 0; i < num_warps_; ++i) {
+            uint32_t w = (rr_pointer_.next() + i) % num_warps_;
+            if (!warps_[w].active_.current()) {
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::INACTIVE;
+                continue;
+            }
+            diagnostics_.next_mut()[w] = SchedulerIssueOutcome::COLLECTOR_STALL;
+        }
+        stats_.scheduler_idle_cycles++;
+        stats_.scheduler_stall_backend_cycles++;
+        rr_pointer_.next_mut() = (rr_pointer_.next() + 1) % num_warps_;
+        return;
     }
 
     bool issued = false;
@@ -227,10 +255,11 @@ void WarpScheduler::evaluate() {
         const ExecUnit target = decoded.target_unit;
         const bool writes_back = decoded.has_rd && decoded.rd != 0;
         // offset is read by both the bitmap conflict check and the reservation
-        // at issue. Harmless for LDST / SYSTEM (offset 0, never reserve). VDOT8
-        // and MOV_G2A use it against the SEPARATE accumulator bitmap below; the
-        // offset value is the same target-unit offset (MULTIPLY for VDOT8, ALU
-        // for MOV_G2A) — only the bitmap differs.
+        // at issue. Harmless for LDST / SYSTEM / ACCUM (offset 0, never
+        // reserve a GPRF slot). VDOT8 and MOV_G2A run on the ACCUM unit, which
+        // retires on the separate accumulator writeback port and reserves no
+        // bitmap slot — the accum scoreboard hazard (checked above in
+        // is_scoreboard_clear) handles their ordering.
         const uint32_t offset = issue_to_writeback_offset(target);
 
         if (target == ExecUnit::LDST) {
@@ -265,7 +294,9 @@ void WarpScheduler::evaluate() {
             // one op of either type, so spacing is correctly enforced.
             const bool issue_is_shared =
                 decoded.type == InstructionType::SHARED_LOAD ||
-                decoded.type == InstructionType::SHARED_STORE;
+                decoded.type == InstructionType::SHARED_STORE ||
+                decoded.type == InstructionType::SHARED_LOAD_ACCUM ||
+                decoded.type == InstructionType::SHARED_STORE_ACCUM;
             const uint32_t fifo_size =
                 ldst_ ? (issue_is_shared ? ldst_->current_shared_fifo_size()
                                          : ldst_->current_fifo_size()) : 0;
@@ -348,20 +379,13 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = unit_busy_outcome(target);
                 continue;
             }
-            // Accumulator writeback-port hazard. VDOT8 (MULTIPLY) and MOV_G2A
-            // (ALU) retire on the separate accumulator writeback port; refuse a
-            // second accum-writer whose accumulator-writeback cycle is already
-            // claimed in the parallel accum bitmap. This prevents an accum-port
-            // collision at the arbiter (VDOT8-from-MULTIPLY vs MOV_G2A-from-ALU)
-            // exactly as the GPRF bitmap prevents fixed-vs-fixed collisions.
-            if (decoded.writes_accum &&
-                accum_writeback_bitmap_.next()[bitmap_slot(offset)]) {
-                stats_.warp_stall_unit_busy[w]++;
-                stats_.scheduler_writeback_contention_stall_cycles[
-                    exec_unit_index(target)]++;
-                diagnostics_.next_mut()[w] = unit_busy_outcome(target);
-                continue;
-            }
+            // No accumulator writeback-port hazard: VDOT8 / MOV_G2A run on the
+            // ACCUM unit (target == ACCUM, kUnitIterationLatency 0, offset 0),
+            // so they fall through this branch with no structural busy gate and
+            // reserve no slot. The single-latency ACCUM unit plus the
+            // one-op-per-cycle scheduler make a two-accumulator-result port
+            // collision impossible, so no bitmap is needed; the accum
+            // scoreboard hazard (above) handles RAW/WAW.
         }
 
         // Every operand gather is now a uniform single operand-collector cycle
@@ -465,16 +489,11 @@ void WarpScheduler::evaluate() {
                     kUnitIterationLatency[exec_unit_index(target)];
             }
             // Reserve the GPRF writeback slot for fixed-latency ops that write
-            // back to the GPRF.
+            // back to the GPRF. The ACCUM unit (VDOT8 / MOV_G2A) reserves no
+            // slot (offset 0, writes_back false) — it retires on the separate
+            // accumulator writeback port, which never needs deconfliction.
             if (writes_back) {
                 writeback_bitmap_.next_mut()[bitmap_slot(offset)] = target;
-            }
-            // Reserve the SEPARATE accumulator writeback slot for accum-writers
-            // (VDOT8 from MULTIPLY, MOV_G2A from ALU). The two ports are
-            // independent, so a writes_back op and a writes_accum op never share
-            // a bitmap entry.
-            if (d.writes_accum) {
-                accum_writeback_bitmap_.next_mut()[bitmap_slot(offset)] = target;
             }
         }
 
@@ -533,8 +552,6 @@ void WarpScheduler::reset() {
     const size_t bitmap_len =
         compute_writeback_bitmap_len(multiply_pipeline_stages_);
     writeback_bitmap_.initialize(std::vector<std::optional<ExecUnit>>(
-        bitmap_len, std::nullopt));
-    accum_writeback_bitmap_.initialize(std::vector<std::optional<ExecUnit>>(
         bitmap_len, std::nullopt));
 }
 

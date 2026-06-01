@@ -43,6 +43,7 @@ MODULE_ORDER: tuple[str, ...] = (
     "OperandCollector",
     "ALUUnit",
     "MultiplyUnit",
+    "AccumUnit",
     "DivideUnit",
     "TLookupUnit",
     "LdStUnit",

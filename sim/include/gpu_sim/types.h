@@ -31,12 +31,13 @@ enum class ExecUnit : uint8_t {
     LDST,
     TLOOKUP,
     SYSTEM,
+    ACCUM,
     NONE
 };
 
 // Count of real execution units (every ExecUnit value except the NONE
 // sentinel). Sizes the per-unit stats arrays indexed by ExecUnit.
-static constexpr uint32_t NUM_REAL_EXEC_UNITS = 6;
+static constexpr uint32_t NUM_REAL_EXEC_UNITS = 7;
 
 enum class InstructionType : uint8_t {
     ALU_R,
@@ -56,6 +57,8 @@ enum class InstructionType : uint8_t {
     TLOOKUP,
     SHARED_LOAD,    // GPR <- shmem[rs1 + imm_i] (custom-2 funct3=0x2)
     SHARED_STORE,   // shmem[rs1 + imm_s] <- rs2 (custom-3 funct3=0x2)
+    SHARED_LOAD_ACCUM,  // acc[rd&0xF] <- shmem[rs1 + imm_i] (custom-2 funct3=0x3)
+    SHARED_STORE_ACCUM, // shmem[rs1 + imm_s] <- acc[rs2&0xF] (custom-3 funct3=0x3)
     ECALL,
     EBREAK,
     CSR,

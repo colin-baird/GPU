@@ -543,8 +543,8 @@ stage that reads a back-pressure signal at the top of `commit()` and
 skips the flip) leaves `next_*` discarded and `current_*` unchanged, so
 `seed_next()` re-establishes `next_* == current_*` next tick and the
 stage's `evaluate()` recomputes the identical result. The writeback
-stall depends on exactly this: the five execution units, the operand
-collector, and the warp scheduler all freeze cleanly because their
+stall depends on exactly this: the six canonical execution units, the
+operand collector, and the warp scheduler all freeze cleanly because their
 `evaluate()` is a pure function of committed state.
 
 A stage with no genuine cross-cycle carry-forward state (e.g. the 1-cycle

@@ -341,13 +341,14 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         REQUIRE(front_span - operand_collect == 1);
     }
 
-    // (4) End-to-end punchline (timing claim T3): MUL and VDOT8 share the
-    // MULTIPLY pipeline AND now an identical 1-cycle operand-collection front,
-    // so VDOT8's issue->writeback (accumulator-port) offset is EXACTLY the MUL
-    // offset — no +1. VDOT8 reaches the arbiter via the MULTIPLY unit, so its
-    // reservation distance is literally compute_issue_to_writeback_offset(
-    // MULTIPLY). The old contract reserved MUL+1 for VDOT8; this REQUIRE fails
-    // under that, and under a 0-cycle stub (the offset would not be stages+2).
+    // (4) End-to-end punchline (timing claim T3): VDOT8 and MOV_G2A now run on
+    // the dedicated ACCUM unit, which retires on the separate accumulator
+    // writeback port and reserves NO GPRF writeback-bitmap slot — its
+    // issue->writeback offset is 0 (its real latency is internal to the unit).
+    // The ACCUM unit reuses the multiply pipeline depth, so VDOT8's execute
+    // latency is still the MUL depth; this is exercised at the component level
+    // in test_accumulator_file.cpp. Here we pin the scheduler-side offsets:
+    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::ACCUM) == 0);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::MULTIPLY) ==
             kMulPipelineStages + 2);
 
@@ -356,7 +357,8 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
     // round-trip retires. zero-init acc[5], one VDOT8 into acc[5], read acc[5]
     // back into x5. The x5 writeback is the MOV_A2G's (observable on the GPRF
     // port); seeing it proves the VDOT8 accum write cleared the accum-pending
-    // bit so MOV_A2G could issue (the accum RAW resolved).
+    // bit so MOV_A2G could issue (the accum RAW resolved). MOV_G2A and VDOT8
+    // both retire on the ACCUM unit; MOV_A2G stays on the ALU.
     const WbObservation readout = run_and_capture(
         {encode_mov_g2a(5, 0), encode_vdot8(5, 1, 2), encode_mov_a2g(5, 5),
          encode_ecall()},

@@ -7,25 +7,22 @@ void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
     // Writes only into the staged slot. The newly-pushed entry is visible
     // to this same tick's evaluate() through pipeline_.next().
     PipelineEntry entry;
-    // A MUL to x0 (rd==0) reserves no writeback slot at issue, so it must not
-    // present a fixed-latency result to the arbiter — an unscheduled writeback
-    // can collide with a genuine bitmap-scheduled one (the arbiter's
-    // count_fixed_with_result() <= 1 invariant). VDOT8 retires on the separate
-    // accumulator port (writes_accum) and is valid even though has_rd is false.
-    // Mirrors the ALU x0 guard in alu_unit.cpp.
+    // MULTIPLY is GPRF-MUL-only (VDOT8 now runs on the ACCUM unit). A MUL to x0
+    // (rd==0) reserves no writeback slot at issue, so it must not present a
+    // fixed-latency result to the arbiter — an unscheduled writeback can
+    // collide with a genuine bitmap-scheduled one (the arbiter's
+    // count_fixed_with_result() <= 1 invariant). Mirrors the ALU x0 guard in
+    // alu_unit.cpp.
     const bool writes_back = input.decoded.has_rd && input.decoded.rd != 0;
-    entry.wb.valid = writes_back || input.decoded.writes_accum;
+    entry.wb.valid = writes_back;
     entry.wb.warp_id = input.warp_id;
     entry.wb.values = input.trace.results;
     entry.wb.source_unit = ExecUnit::MULTIPLY;
     entry.wb.pc = input.pc;
     entry.wb.raw_instruction = input.decoded.raw;
     entry.wb.issue_cycle = cycle;
-    // VDOT8 writes the accumulator file via the arbiter's separate accum port,
-    // not the GPRF. route_dest() forces dest_reg=0 so the GPRF clear path never
-    // fires for it; the arbiter clears the accum pending bit at accum_index.
-    entry.wb.route_dest(input.decoded.writes_accum, input.decoded.rd,
-                        input.decoded.accum_index);
+    // GPRF destination: a plain MUL writes the architectural rd.
+    entry.wb.dest_reg = input.decoded.rd;
     entry.cycles_remaining = pipeline_stages_;
     pipeline_.next_mut().push_back(entry);
     // mul_stats.instructions is incremented in commit() (gated on

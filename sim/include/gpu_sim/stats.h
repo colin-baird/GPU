@@ -33,8 +33,10 @@ struct Stats {
     uint64_t scheduler_stall_backend_cycles = 0;   // idle: all active warps have instructions but can't issue
 
     // Issue-scoreboard stall reasons. These give finer-grained breakdowns of
-    // the warp_stall_unit_busy[] family above. Indexed by the six real
-    // ExecUnit values (ALU..SYSTEM); the SYSTEM slot stays zero.
+    // the warp_stall_unit_busy[] family above. Indexed by the seven real
+    // ExecUnit values (ALU..ACCUM); the SYSTEM and ACCUM slots stay zero
+    // (SYSTEM has no fixed unit; ACCUM is fully pipelined and reserves no
+    // writeback slot).
     //   - unit_busy: issue blocked because a non-pipelined unit (DIVIDE /
     //     TLOOKUP) is still occupied by an iterative op (unit_busy_[u] > 0).
     //   - writeback_contention: issue blocked because the predicted writeback
@@ -69,6 +71,9 @@ struct Stats {
     UnitStats div_stats;
     UnitStats ldst_stats;
     UnitStats tlookup_stats;
+    // The ACCUM execution unit (VDOT8 / MOV_G2A) — the sole fixed-latency
+    // accumulator-file writer.
+    UnitStats accum_stats;
 
     // Memory system
     uint64_t cache_hits = 0;
@@ -140,6 +145,14 @@ struct Stats {
     // writeback-stall source — a divide finishing alongside a fixed retire no
     // longer preempts (it buffers in its completion FIFO instead).
     uint64_t fixed_writeback_preempted_cycles = 0;
+    // Cycles the AccumUnit's due accumulator-port writeback was held off because
+    // a higher-priority SHLDA accumulator result (from the SharedMemoryUnit)
+    // took the accumulator port. This is the LOCAL accumulator-port analog of
+    // fixed_writeback_preempted_cycles; it asserts next_accum_writeback_stall()
+    // (decoupled from the global writeback stall — the GPRF-side units never
+    // observe it). Because the SharedMemoryUnit is single-in-flight, the
+    // AccumUnit is preempted at most one cycle at a time.
+    uint64_t accum_writeback_preempted_cycles = 0;
     // Divides that drained from the completion FIFO into an otherwise-idle
     // writeback cycle BEFORE their reserved slot (the early-exit latency win).
     uint64_t divide_opportunistic_drain_count = 0;

@@ -8,18 +8,18 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 
 - Performance simulator with functional and timing execution modes
 - Backend runner that loads ELF or raw binaries and dispatches them through the simulator
-- RV32IM decode/execute support plus custom `VDOT8`, `MOV_G2A`/`MOV_A2G` (accumulator moves), `TLOOKUP`, `SHLD`/`SHST` (per-SM shared-memory load/store), and `BARRIER` (all-warp synchronization)
+- RV32IM decode/execute support plus custom `VDOT8`, `MOV_G2A`/`MOV_A2G` (accumulator moves), `TLOOKUP`, `SHLD`/`SHST` (per-SM shared-memory load/store), `SHLDA`/`SHSTA` (shared-memory ↔ accumulator load/store), and `BARRIER` (all-warp synchronization)
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
 - Workload-style benchmarks for `matmul`, `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
 
 ## Architecture At A Glance
 
-- **ISA:** RV32IM + `VDOT8` (+ `MOV_G2A`/`MOV_A2G` accumulator moves) + `TLOOKUP` + `SHLD`/`SHST` (shared-memory load/store) + `BARRIER` (all-warp synchronization)
+- **ISA:** RV32IM + `VDOT8` (+ `MOV_G2A`/`MOV_A2G` accumulator moves) + `TLOOKUP` + `SHLD`/`SHST` (shared-memory load/store) + `SHLDA`/`SHSTA` (shared-memory ↔ accumulator load/store) + `BARRIER` (all-warp synchronization)
 - **Pipeline:** Fetch -> Decode -> Issue -> Operand Collect -> Dispatch -> Execute -> Writeback
 - **Warps:** 32 threads per warp, with 4-8 resident warps parameterized in config
-- **Execution units:** ALU, pipelined multiply/`VDOT8`, iterative divide, LD/ST, `TLOOKUP`
-- **Memory system:** direct-mapped L1 data cache, write-through/write-allocate policy, MSHRs, and address coalescing. External DRAM is modeled by one of two swappable backends — a fixed-latency stub (default for unit tests) and a DRAMSim3 model of the DE-10 Nano DDR3-800 target (default for benchmarks). See `sim/configs/dram/DDR3_4Gb_x16_800.ini` for the canonical config. Also a per-SM **shared-memory scratchpad** (32-bank on-chip BRAM) reached via the `SHLD`/`SHST` instructions; warp accesses serialize on bank conflicts and are broadcast-merged for same-word reads.
+- **Execution units:** ALU, pipelined scalar multiply, pipelined `ACCUM` (`VDOT8`/`MOV_G2A`, the dedicated accumulator-file writer), iterative divide, LD/ST, `TLOOKUP`
+- **Memory system:** direct-mapped L1 data cache, write-through/write-allocate policy, MSHRs, and address coalescing. External DRAM is modeled by one of two swappable backends — a fixed-latency stub (default for unit tests) and a DRAMSim3 model of the DE-10 Nano DDR3-800 target (default for benchmarks). See `sim/configs/dram/DDR3_4Gb_x16_800.ini` for the canonical config. Also a per-SM **shared-memory scratchpad** (32-bank on-chip BRAM) reached via the `SHLD`/`SHST` instructions (and the accumulator variants `SHLDA`/`SHSTA`, which move words directly between the scratchpad and the accumulator file); warp accesses serialize on bank conflicts and are broadcast-merged for same-word reads.
 - **Host/program model:** runner loads programs and optional data/lookup-table images, then executes via the `perf_sim` backend
 
 The architectural source of truth is [`resources/gpu_architectural_spec.md`](resources/gpu_architectural_spec.md).
@@ -220,4 +220,4 @@ Structured trace output written via `--trace-file` is suitable for Chrome trace 
 
 The design is aimed at quantized LLM inference: `INT8 x INT8 -> INT32` accumulation for matrix-heavy kernels, with lookup-table-assisted nonlinear functions such as softmax, GELU, SiLU, and layer norm. The intended demo range is roughly 100M-300M parameter models.
 
-`VDOT8` accumulates into a dedicated **16-entry per-lane accumulator register file** (separate from the 32-entry GPRF), indexed by the low 4 bits of its `rd` field — so it reads only `rs1`/`rs2` from the GPRF and gathers operands in a single cycle. The programming model for a dot product is: zero-init the accumulator with `MOV_G2A acc, x0`, run the `VDOT8` accumulate loop, then read the result back into a GPR with `MOV_A2G rd, acc`. Tiling across **multiple independent accumulator indices** lets back-to-back `VDOT8`s issue one per cycle (a same-accumulator chain serializes on the accumulator scoreboard bit, as forwarding is not yet implemented).
+`VDOT8` accumulates into a dedicated **16-entry per-lane accumulator register file** (separate from the 32-entry GPRF), indexed by the low 4 bits of its `rd` field — so it reads only `rs1`/`rs2` from the GPRF and gathers operands in a single cycle. `VDOT8` and `MOV_G2A` execute on a dedicated **`ACCUM` execution unit** (separate DSP slices from the scalar multiplier), the sole fixed-latency writer of the accumulator file; `MOV_A2G` (acc→GPR read-back) stays on the ALU as an ordinary GPRF writeback. The programming model for a dot product is: zero-init the accumulator with `MOV_G2A acc, x0`, run the `VDOT8` accumulate loop, then read the result back into a GPR with `MOV_A2G rd, acc`. Tiling across **multiple independent accumulator indices** lets back-to-back `VDOT8`s issue one per cycle (a same-accumulator chain serializes on the accumulator scoreboard bit, as forwarding is not yet implemented). `SHLDA`/`SHSTA` move words directly between the scratchpad and the accumulator file (`SHLDA` loads `acc[rd&0xF] ← shmem[rs1+imm]`, `SHSTA` stores `shmem[rs1+imm] ← acc[rs2&0xF]`; addressing is always a GPR), letting a tiled matmul stage `VDOT8` partial sums to/from shared memory without a GPRF round-trip — a `SHLDA` accumulator load retires on the accumulator port and takes precedence over the `ACCUM` unit via a decoupled local stall (the GPRF-side units are unaffected).

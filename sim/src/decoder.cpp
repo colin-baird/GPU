@@ -261,7 +261,7 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
             case isa::FUNCT7_VDOT8:
                 // acc[rd&0xF] += dot8(rs1, rs2). No GPRF write; reads+writes accum.
                 d.type = InstructionType::VDOT8;
-                d.target_unit = ExecUnit::MULTIPLY;
+                d.target_unit = ExecUnit::ACCUM;
                 d.has_rd = false;            // accumulator-destined, not GPRF
                 d.num_src_regs = 2;          // rs1, rs2 from the GPRF
                 d.reads_accum = true;
@@ -271,7 +271,7 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
             case isa::FUNCT7_MOV_G2A:
                 // acc[rd&0xF] <- gpr[rs1].
                 d.type = InstructionType::MOV_G2A;
-                d.target_unit = ExecUnit::ALU;
+                d.target_unit = ExecUnit::ACCUM;
                 d.has_rd = false;            // accumulator-destined, not GPRF
                 d.num_src_regs = 1;          // rs1 from the GPRF
                 d.writes_accum = true;
@@ -321,6 +321,22 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.num_src_regs = 1;
                 d.imm = isa::imm_i(instruction);
                 break;
+            case isa::FUNCT3_SHA:
+                // SHLDA: acc[rd&0xF] <- shmem[rs1 + imm_i]. Same I-type
+                // addressing as SHLD (rs1 + imm_i, GPR-only) so the AGU's math
+                // is reused; the destination is the accumulator file, not the
+                // GPRF, so has_rd is false and the result rides the accumulator
+                // writeback port (set via the SharedMemoryUnit's accum-destined
+                // result). num_src_regs=1 (rs1 base only); the rd field selects
+                // the accumulator index, it is not a GPRF write.
+                d.type = InstructionType::SHARED_LOAD_ACCUM;
+                d.target_unit = ExecUnit::LDST;
+                d.has_rd = false;
+                d.writes_accum = true;
+                d.accum_index = d.rd & 0xF;
+                d.num_src_regs = 1;
+                d.imm = isa::imm_i(instruction);
+                break;
             case isa::FUNCT3_BARRIER:
                 d.type = InstructionType::BARRIER;
                 d.target_unit = ExecUnit::SYSTEM;
@@ -337,15 +353,34 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
     // S-type encoding mirroring OP_STORE so the AGU's address math (rs1 +
     // imm_s) and rs2 read are reused unchanged.
     case isa::OP_SHST:
-        if (f3 != isa::FUNCT3_SHW) {
-            d.type = InstructionType::INVALID;
-            break;
+        switch (f3) {
+            case isa::FUNCT3_SHW:
+                d.type = InstructionType::SHARED_STORE;
+                d.target_unit = ExecUnit::LDST;
+                d.has_rd = false;
+                d.num_src_regs = 2;
+                d.imm = isa::imm_s(instruction);
+                break;
+            case isa::FUNCT3_SHA:
+                // SHSTA: shmem[rs1 + imm_s] <- acc[rs2&0xF]. The address is
+                // rs1 + imm_s (GPR-only), exactly like SHST, so only rs1 is a
+                // GPRF source (num_src_regs=1). The store DATA comes from the
+                // accumulator file: the rs2 field is reinterpreted as the
+                // accumulator index (low 4 bits), NOT a GPRF register, so it is
+                // read via reads_accum rather than the scoreboard's rs2 GPRF
+                // check. The op produces no writeback (a store).
+                d.type = InstructionType::SHARED_STORE_ACCUM;
+                d.target_unit = ExecUnit::LDST;
+                d.has_rd = false;
+                d.reads_accum = true;
+                d.accum_index = d.rs2 & 0xF;
+                d.num_src_regs = 1;
+                d.imm = isa::imm_s(instruction);
+                break;
+            default:
+                d.type = InstructionType::INVALID;
+                break;
         }
-        d.type = InstructionType::SHARED_STORE;
-        d.target_unit = ExecUnit::LDST;
-        d.has_rd = false;
-        d.num_src_regs = 2;
-        d.imm = isa::imm_s(instruction);
         break;
 
     default:

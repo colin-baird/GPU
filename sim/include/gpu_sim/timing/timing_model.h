@@ -13,6 +13,7 @@
 #include "gpu_sim/timing/operand_collector.h"
 #include "gpu_sim/timing/alu_unit.h"
 #include "gpu_sim/timing/multiply_unit.h"
+#include "gpu_sim/timing/accum_unit.h"
 #include "gpu_sim/timing/divide_unit.h"
 #include "gpu_sim/timing/tlookup_unit.h"
 #include "gpu_sim/timing/ldst_unit.h"
@@ -108,6 +109,10 @@ private:
     // Execution units
     std::unique_ptr<ALUUnit> alu_;
     std::unique_ptr<MultiplyUnit> mul_;
+    // The ACCUM execution unit (VDOT8 / MOV_G2A): the sole fixed-latency
+    // accumulator-file writer. Retires on the writeback arbiter's separate
+    // accumulator port; reserves no GPRF writeback-bitmap slot.
+    std::unique_ptr<AccumUnit> accum_;
     std::unique_ptr<DivideUnit> div_;
     std::unique_ptr<TLookupUnit> tlookup_;
     std::unique_ptr<LdStUnit> ldst_;

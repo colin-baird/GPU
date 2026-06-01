@@ -48,6 +48,8 @@ enum class WarpRestReason : uint8_t {
     WAIT_UNIT_DIVIDE,
     WAIT_UNIT_TLOOKUP,
     WAIT_UNIT_LDST,
+    WAIT_UNIT_ACCUM,
+    WAIT_COLLECTOR,
     WAIT_ROUND_ROBIN,
     WAIT_L1_MSHR,
     WAIT_L1_WRITE_BUFFER,

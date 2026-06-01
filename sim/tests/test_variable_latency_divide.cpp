@@ -504,8 +504,9 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST) == 0);
 
     // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 34 dominates,
-    // so the length is 1 + 34 = 35. (VDOT8 shares the MULTIPLY offset exactly —
-    // there is no separate is_vdot8 parameter any more.)
+    // so the length is 1 + 34 = 35. (The ACCUM unit — VDOT8 / MOV_G2A — has
+    // offset 0 and is NOT part of the bitmap max(): it retires on the separate
+    // accumulator port and reserves no GPRF slot.)
     const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages);
     const uint32_t mul_off = compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, kMulPipelineStages);
     const uint32_t div_off = compute_issue_to_writeback_offset(ExecUnit::DIVIDE, kMulPipelineStages);
