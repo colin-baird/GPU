@@ -260,7 +260,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     ldst_->set_shared_mem_fifo(&shared_mem_fifo_);
     shared_mem_unit_->set_shared_mem_fifo(&shared_mem_fifo_);
     shared_mem_unit_->set_ldst_unit(ldst_.get());
-    shared_mem_unit_->set_writeback_arbiter(wb_arbiter_.get());
+    // The SharedMemoryUnit needs no writeback-arbiter back-pointer: it is
+    // exempt from the writeback-stall freeze (spec §4.7 / §5.7), so its
+    // commit() never reads next_writeback_stall(). It is still registered as
+    // an arbiter SOURCE below (the arbiter pulls its current_has_result()).
     opcoll_->set_scheduler(scheduler_.get());
     opcoll_->set_writeback_arbiter(wb_arbiter_.get());
     scheduler_->set_writeback_arbiter(wb_arbiter_.get());
@@ -730,11 +733,15 @@ bool TimingModel::tick() {
 
     // SharedMemoryUnit is the consumer of the SECOND cross-stage AGU FIFO
     // (the shared-memory path); it sits in dataflow parallel to the
-    // coalescing -> cache -> gather-buffer chain. As a writeback source it
-    // must honor the writeback-stall freeze; its commit (below) is
-    // self-gated identically to the gather buffer's. Placed alongside
-    // coalescing in the sweep so its consume-from-FIFO step runs in the
-    // same back-to-front position as the global-memory consumer.
+    // coalescing -> cache -> gather-buffer chain. As a writeback source it is
+    // STRUCTURALLY EXEMPT from the writeback-stall freeze (spec §4.7 / §5.7,
+    // timing_discipline.md rows 16+20): its commit (below) does NOT gate on
+    // writeback_stall_ -- the BRAM read pipeline is independent of the GPRF
+    // write port. Its only hold is the loser-holds mechanic against the
+    // gather buffer (it re-presents result_buffer_ on any cycle the arbiter
+    // does not call consume_result()). Placed alongside coalescing in the
+    // sweep so its consume-from-FIFO step runs in the same back-to-front
+    // position as the global-memory consumer.
     shared_mem_unit_->evaluate();
 
     // REGISTERED opcoll->unit edge — each unit's evaluate() pulls

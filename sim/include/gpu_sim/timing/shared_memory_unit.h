@@ -8,8 +8,6 @@
 
 namespace gpu_sim {
 
-class WritebackArbiter;
-
 // Number of bank-cycles a warp's 32 word accesses require under a 32-bank
 // scratchpad: the maximum (over banks) of the count of distinct word indices
 // that map to that bank. Lanes reading the SAME word are merged into one
@@ -79,9 +77,6 @@ public:
     // LdStUnit -> SharedMemoryUnit cross-stage edge. nullptr-tolerant for
     // unit tests.
     void set_ldst_unit(LdStUnit* ldst) { ldst_ = ldst; }
-    void set_writeback_arbiter(WritebackArbiter* arbiter) {
-        wb_arbiter_ = arbiter;
-    }
 
     // Snapshot/trace accessors. The unit's current pending entry (the warp
     // being serviced) is exposed for trace classification; nullptr when idle.
@@ -122,7 +117,6 @@ private:
 
     RegFifo<AddrGenFIFOEntry>* shared_mem_fifo_ = nullptr;  // back-pointer
     LdStUnit* ldst_ = nullptr;                              // back-pointer
-    WritebackArbiter* wb_arbiter_ = nullptr;                // back-pointer
 };
 
 } // namespace gpu_sim

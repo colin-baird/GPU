@@ -307,15 +307,19 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("FetchStage", "TimingModel", "COMBINATIONAL", "instr_buffer flush"),
     ],
     # Row 20: second cross-stage AGU FIFO (LdStUnit ⇄ SharedMemoryUnit) plus
-    # the SharedMemoryUnit result edge to the writeback arbiter and the
-    # writeback-stall back-edge. Same shape as the global LD/ST path: forward
-    # REGISTERED data on the FIFO and the unit→arbiter result, backward
-    # COMBINATIONAL writeback stall from the arbiter, and a panic drained-
-    # query REGISTERED back-channel to PanicController.
+    # the SharedMemoryUnit result edge to the writeback arbiter and a panic
+    # drained-query REGISTERED back-channel to PanicController.
+    #
+    # Note: there is NO writeback-stall back-edge from WritebackArbiter to
+    # SharedMemoryUnit. The unit is structurally exempt from the
+    # writeback-stall freeze (gpu_architectural_spec.md §4.7 / §5.7,
+    # timing_discipline.md row 16). Its only hold mechanism is the
+    # loser-holds mechanic against the gather buffer, expressed as the
+    # arbiter NOT calling consume_result() this cycle -- that is not a
+    # cross-stage edge in the diagram sense.
     20: [
         ("LdStUnit",         "SharedMemoryUnit", "REGISTERED",    "shared_mem FIFO"),
         ("SharedMemoryUnit", "WritebackArbiter", "REGISTERED",    "result"),
-        ("WritebackArbiter", "SharedMemoryUnit", "COMBINATIONAL", "writeback stall"),
         ("SharedMemoryUnit", "PanicController",  "REGISTERED",    "drained"),
     ],
 }

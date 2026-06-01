@@ -1,5 +1,4 @@
 #include "gpu_sim/timing/shared_memory_unit.h"
-#include "gpu_sim/timing/writeback_arbiter.h"
 
 #include <cassert>
 
@@ -86,7 +85,7 @@ void SharedMemoryUnit::evaluate() {
     //  1. If a held result is being consumed by the arbiter this cycle (the
     //     next_release_ wire is driven during consume_result()), it is
     //     applied at commit(): the result_buffer_ is cleared, busy_ is freed.
-    //     consume_result() runs INSIDE wb_arbiter_->evaluate(), which is
+    //     consume_result() runs INSIDE WritebackArbiter::evaluate(), which is
     //     sweep-position #1 -- this unit's evaluate() runs later, so an
     //     already-consumed result must not be re-presented to the arbiter on
     //     this same cycle.
@@ -136,8 +135,14 @@ void SharedMemoryUnit::evaluate() {
                     // busy_ stays true while result is held; commit() applies
                     // the release when next_release_ is driven by the arbiter.
                 } else {
-                    // x0-destined SHLD: dropped, no writeback. Free busy_
-                    // immediately.
+                    // x0-destined SHLD: dropped, no writeback. Free busy_ and
+                    // count the drop immediately. The increment is
+                    // exactly-once because this unit is exempt from the
+                    // writeback-stall freeze (§4.7): commit() always runs
+                    // commit_all(), so busy_=false latches this cycle and the
+                    // next tick takes the idle-pop path rather than re-running
+                    // this branch. Mirrors the gather buffer's
+                    // loads_dropped_x0 accounting.
                     stats_.loads_dropped_x0++;
                     busy_.set_next(false);
                     pending_entry_.next_mut().valid = false;
@@ -197,14 +202,29 @@ void SharedMemoryUnit::evaluate() {
 }
 
 void SharedMemoryUnit::commit() {
-    // Writeback-stall self-gate. Mirrors the other LDST source (the
-    // LoadGatherBufferFile) -- on a stall, the unit holds its result buffer
-    // unchanged so the next cycle re-presents the same result.
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
-        // Reset per-cycle wires only.
-        next_release_.reset();
-        return;
-    }
+    // The SharedMemoryUnit is STRUCTURALLY EXEMPT from the writeback-stall
+    // freeze that the five canonical execution units honor. See
+    // gpu_architectural_spec.md §4.7 (priority lattice + exemption bullet),
+    // §5.7 (writeback path), and timing_discipline.md rows 16 + 20.
+    //
+    // Rationale: the BRAM read pipeline is physically independent of the GPRF
+    // write port, so a stall asserted because the gather buffer preempted a
+    // fixed/divide writeback must not freeze this unit's bank-conflict drain
+    // countdown, idle FIFO pops on shared_mem_fifo_, or x0-drop accounting.
+    // The unit's only hold mechanism is the LOSER-HOLDS mechanic against the
+    // gather buffer: when the arbiter selects the gather buffer as the LDST
+    // winner, it never calls consume_result() on this unit, so next_release_
+    // stays de-asserted and the release block below is skipped -- result_buffer_
+    // persists and re-presents next cycle. The shared-memory completion drains
+    // on the first cycle without gather-buffer contention.
+    //
+    // The previous gate on wb_arbiter_->next_writeback_stall() created a
+    // FIFO-loss bug: evaluate() stages stage_pop() on shared_mem_fifo_
+    // unconditionally on an idle-pop, but the cross-stage FIFO commit pass
+    // (TimingModel::commit_cross_stage_fifos()) is ungated -- so on a stalled
+    // cycle the pop applied to the FIFO while the unit's set_next() updates
+    // were discarded by the gated commit_all(), silently losing the entry.
+    // See test_shared_memory_unit.cpp "Bug 1 regression" case.
 
     // Apply a staged release. consume_result() drove next_release_ when the
     // arbiter took our held load result; here we free the slot so a new FIFO
