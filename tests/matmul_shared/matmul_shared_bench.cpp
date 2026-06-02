@@ -1,16 +1,18 @@
-// Cooperative shared-memory matmul benchmark. Same C = A * B contract, test
-// vectors, packing, tiling, and verification as tests/matmul/matmul_bench.cpp;
-// the only differences are the kernel ELF it drives (matmul_shared_kernel.S),
-// the extra host-side validation the cooperative kernel needs, and the
-// "matmul_shared" JSON label. Sharing the matrix-generation / load / verify
-// path keeps it a clean A/B partner for the baseline matmul under
+// 2D-blocked shared-memory matmul benchmark. Same C = A * B contract, test
+// vectors, INT8 packing, and verification as tests/matmul/matmul_bench.cpp; the
+// differences are the kernel ELF it drives (matmul_shared_kernel.S), the B
+// memory layout (K-chunk-major, see load_b_packed), the host-side tile
+// validation, and the "matmul_shared" JSON label. Sharing the matrix-generation
+// / verify path keeps it a clean A/B partner for the baseline matmul under
 // tools/bench_compare.py.
 //
-// The cooperative kernel stages each n_tile's B-tile into the per-SM shared
-// scratchpad once (all warps cooperate, BARRIER-synchronized) and serves the
-// inner VDOT8 loop from the scratchpad, so B hits DRAM once per n_tile instead
-// of once per (m_block, n_tile). On DRAM-bound shapes this is a large reduction
-// in external reads vs the baseline. See matmul_shared_kernel.S for the layout.
+// The kernel is a textbook 2D-blocked GEMM: the SM computes one BM x BN output
+// block at a time, cooperatively staging an A-block (BM x BK) and a B-block
+// (BK x BN) into the per-SM shared scratchpad for each BK-slice of K (all warps
+// cooperate, BARRIER-synchronized) and accumulating in the per-lane accumulator
+// file across the K loop. Both operands are therefore read from DRAM ~once per
+// block instead of being re-fetched through the 4 KB L1, which is a large
+// external-read reduction on DRAM-bound shapes. See matmul_shared_kernel.S.
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
@@ -30,16 +32,18 @@ using namespace gpu_sim;
 namespace {
 
 constexpr uint32_t kTileCols = 32;
-// Must match MATMUL_M_TILE in matmul_shared_kernel.S. Each warp folds this many
-// rows of A into a row-group; M must be divisible by num_warps * kMTile so the
-// rows divide evenly across the cooperating warps.
-constexpr uint32_t kMTile = 4;
+// Tile parameters; must match the .equ values in matmul_shared_kernel.S. The SM
+// computes a BM x BN output block (BM = num_warps*kTM rows, BN columns) by
+// staging A-blocks (BM x BK) and B-blocks (BK x BN) through the scratchpad and
+// stepping K in BK-chunks. Each lane owns one block column and kTM rows.
+constexpr uint32_t kTM = 8;   // output rows per lane (accumulators per lane)
+constexpr uint32_t kBN = 32;  // output columns per block (= SIMT lane width)
+constexpr uint32_t kBK = 64;  // K-block (reduction tile)
 constexpr uint32_t kABaseDefault = 0x00002000;
-// Shared scratchpad capacity in bytes (config.shared_mem_size_words * 4). The
-// kernel reserves K*32 bytes for the B-tile staging region and num_warps*512
-// bytes for the per-(warp,lane) partial-sum checkpoint slots, so the two must
-// fit: K*32 + num_warps*512 <= kSharedBytes, i.e. K + 16*num_warps <= 512.
-constexpr uint32_t kSharedBytes = 4096u * 4u;
+// Shared scratchpad capacity in words (config.shared_mem_size_words). The two
+// staged tiles must fit: As (BM*(BK/4)) + Bs ((BK/4)*BN) <= kSharedWords, i.e.
+// (BK/4)*(num_warps*kTM + BN) <= kSharedWords.
+constexpr uint32_t kSharedWords = 4096u;
 
 struct Shape {
     uint32_t m = 128;
@@ -51,9 +55,6 @@ struct Shape {
     uint32_t c_base = 0;
 
     uint32_t a_bytes_per_row() const { return k; }
-    uint32_t b_tile_stride_bytes() const {
-        return (k / 4u) * kTileCols * static_cast<uint32_t>(sizeof(uint32_t));
-    }
     uint32_t c_bytes_per_row() const {
         return n * static_cast<uint32_t>(sizeof(int32_t));
     }
@@ -94,8 +95,10 @@ void print_usage(const char* argv0) {
               << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n";
     std::cerr << "Defaults: --num-warps=" << MAX_WARPS
               << " --memory-latency=" << SimConfig{}.external_memory_latency_cycles << " --max-cycles=5000000 --memory-backend=fixed\n";
-    std::cerr << "Constraints: N % 32 == 0, K % 16 == 0, M % (num_warps*" << kMTile
-              << ") == 0, and K + 16*num_warps <= 512 (shared scratchpad capacity).\n";
+    std::cerr << "Constraints: N % " << kBN << " == 0, K % " << kBK
+              << " == 0, M % (num_warps*" << kTM << ") == 0, and "
+              << "(K/4)*(num_warps*" << kTM << " + " << kBN
+              << ") <= " << kSharedWords << " (shared scratchpad capacity).\n";
 }
 
 uint32_t parse_u32(const std::string& value, const std::string& name) {
@@ -174,30 +177,30 @@ Options parse_options(int argc, char* argv[]) {
         throw std::invalid_argument("--num-warps must be in [1, " +
                                     std::to_string(MAX_WARPS) + "]");
     }
-    if (options.shape.n % kTileCols != 0) {
+    if (options.shape.n % kBN != 0) {
         throw std::invalid_argument("--n must be a multiple of " +
-                                    std::to_string(kTileCols));
+                                    std::to_string(kBN));
     }
-    if (options.shape.k % 16u != 0u) {
-        throw std::invalid_argument("--k must be a multiple of 16");
+    if (options.shape.k % kBK != 0u) {
+        throw std::invalid_argument("--k must be a multiple of " +
+                                    std::to_string(kBK));
     }
-    const uint32_t group_rows = options.num_warps * kMTile;
-    if (options.shape.m % group_rows != 0u) {
+    const uint32_t block_rows = options.num_warps * kTM;
+    if (options.shape.m % block_rows != 0u) {
         throw std::invalid_argument(
-            "--m must be a multiple of num_warps*" + std::to_string(kMTile) +
-            " (= " + std::to_string(group_rows) +
-            ") so rows divide evenly across the cooperating warps");
+            "--m must be a multiple of num_warps*" + std::to_string(kTM) +
+            " (= " + std::to_string(block_rows) +
+            ") so block rows divide evenly across the cooperating warps");
     }
-    // Scratchpad capacity: B-region (K*32 bytes) + partial-sum checkpoint slots
-    // (num_warps*512 bytes) must fit the shared scratchpad.
+    // Scratchpad capacity: As (BM*(BK/4)) + Bs ((BK/4)*BN) words must fit.
     const uint64_t shared_needed =
-        static_cast<uint64_t>(options.shape.k) * 32u + static_cast<uint64_t>(options.num_warps) * 512u;
-    if (shared_needed > kSharedBytes) {
+        static_cast<uint64_t>(kBK / 4u) * (block_rows + kBN);
+    if (shared_needed > kSharedWords) {
         throw std::invalid_argument(
-            "shared scratchpad capacity exceeded: K*32 + num_warps*512 = " +
-            std::to_string(shared_needed) + " bytes > " +
-            std::to_string(kSharedBytes) +
-            " (need K + 16*num_warps <= 512; reduce K or num_warps)");
+            "shared scratchpad capacity exceeded: (K/4)*(num_warps*" +
+            std::to_string(kTM) + " + " + std::to_string(kBN) + ") = " +
+            std::to_string(shared_needed) + " words > " +
+            std::to_string(kSharedWords) + " (reduce num_warps)");
     }
     options.shape.recompute_bases();
 
@@ -268,24 +271,23 @@ void load_a_matrix(const std::vector<int8_t>& a, const Shape& shape,
     }
 }
 
-void load_b_tiles(const std::vector<int8_t>& b, const Shape& shape,
-                  FlatMemory& memory) {
-    for (uint32_t tile = 0; tile < shape.n / kTileCols; ++tile) {
-        for (uint32_t chunk = 0; chunk < shape.k / 4; ++chunk) {
-            for (uint32_t lane = 0; lane < kTileCols; ++lane) {
-                const uint32_t col = tile * kTileCols + lane;
-                const uint32_t k = chunk * 4;
-                const uint32_t packed = pack_int8x4(
-                    b[(k + 0) * shape.n + col],
-                    b[(k + 1) * shape.n + col],
-                    b[(k + 2) * shape.n + col],
-                    b[(k + 3) * shape.n + col]);
-                const uint32_t addr = shape.b_base +
-                                      tile * shape.b_tile_stride_bytes() +
-                                      chunk * kTileCols * sizeof(uint32_t) +
-                                      lane * sizeof(uint32_t);
-                memory.write32(addr, packed);
-            }
+// B is stored K-chunk-major: word (chunk, col) packs B[4*chunk .. 4*chunk+3][col]
+// at b_base + (chunk*N + col)*4. Consecutive columns are contiguous, which lets
+// the kernel stage a B-block's K-chunk row as a coalesced run (see the kernel's
+// stageB loop).
+void load_b_packed(const std::vector<int8_t>& b, const Shape& shape,
+                   FlatMemory& memory) {
+    for (uint32_t chunk = 0; chunk < shape.k / 4; ++chunk) {
+        for (uint32_t col = 0; col < shape.n; ++col) {
+            const uint32_t k = chunk * 4;
+            const uint32_t packed = pack_int8x4(
+                b[(k + 0) * shape.n + col],
+                b[(k + 1) * shape.n + col],
+                b[(k + 2) * shape.n + col],
+                b[(k + 3) * shape.n + col]);
+            const uint32_t addr = shape.b_base + (chunk * shape.n + col) *
+                                                     static_cast<uint32_t>(sizeof(uint32_t));
+            memory.write32(addr, packed);
         }
     }
 }
@@ -379,7 +381,7 @@ void print_summary(const Options& options, const TimingModel& timing, const Stat
     const double cycles = static_cast<double>(timing.cycle_count());
     const double macs_per_cycle = macs / cycles;
 
-    std::cout << "Matmul (shared-memory cooperative) kernel verified\n";
+    std::cout << "Matmul (2D-blocked shared-memory) kernel verified\n";
     std::cout << "  dimensions: " << s.m << "x" << s.n << "x" << s.k << "\n";
     std::cout << "  resident warps: " << options.num_warps << "\n";
     std::cout << "  memory backend: " << options.memory_backend << "\n";
@@ -427,7 +429,7 @@ int main(int argc, char* argv[]) {
 
         const MatmulCase test_case = build_case(options.shape);
         load_a_matrix(test_case.a, options.shape, model.memory());
-        load_b_tiles(test_case.b, options.shape, model.memory());
+        load_b_packed(test_case.b, options.shape, model.memory());
         clear_c_matrix(options.shape, model.memory());
         model.init_kernel(config);
 
@@ -449,20 +451,10 @@ int main(int argc, char* argv[]) {
             return 3;
         }
 
-        // Fully coalesced global traffic: every global access (B-tile staging
-        // loads, broadcast A loads, C stores) touches exactly one 128-byte line,
-        // so all accesses land in histogram bucket 1 and none touch 2+ lines.
-        // (Shared-memory SHLD/SHST/SHLDA/SHSTA are tracked separately and do not
-        // appear in this histogram.)
-        uint64_t multi_line_accesses = 0;
-        for (uint32_t n = 1; n < WARP_SIZE; ++n) {
-            multi_line_accesses += stats.unique_lines_histogram[n];
-        }
-        if (multi_line_accesses != 0) {
-            std::cerr << "Expected fully coalesced memory traffic, observed "
-                      << multi_line_accesses << " multi-line accesses\n";
-            return 4;
-        }
+        // Unlike the baseline matmul, the 2D-blocked staging loads legitimately
+        // span multiple cache lines per warp-access (an A-block row pair and a
+        // B-block chunk row are not single-line), so this benchmark does not
+        // assert fully coalesced traffic. Correctness is checked below.
 
         if (!verify_output(model, options.shape, test_case.reference)) {
             return 5;

@@ -55,8 +55,8 @@ runner/                    Entry point and backend abstraction
 
 tests/                     Workload benchmarks and ISA compliance
   riscv-isa/                 Official RISC-V ISA compliance test flow
-  matmul/ gemv/ softmax_row/ fused_linear_activation/
-  embedding_gather/ layernorm_lite/
+  matmul/ matmul_shared/ gemv/ softmax_row/
+  fused_linear_activation/ embedding_gather/ layernorm_lite/
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 

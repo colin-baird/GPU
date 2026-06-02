@@ -11,7 +11,7 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 - RV32IM decode/execute support plus custom `VDOT8`, `MOV_G2A`/`MOV_A2G` (accumulator moves), `TLOOKUP`, `SHLD`/`SHST` (per-SM shared-memory load/store), `SHLDA`/`SHSTA` (shared-memory ↔ accumulator load/store), and `BARRIER` (all-warp synchronization)
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
-- Workload-style benchmarks for `matmul`, `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
+- Workload-style benchmarks for `matmul`, `matmul_shared` (a 2D-blocked shared-memory variant of `matmul`), `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
 
 ## Architecture At A Glance
 
@@ -39,6 +39,7 @@ runner/                     Backend abstraction and gpu_sim executable
 tests/                      Benchmarks and ISA test flows
   riscv-isa/                  RISC-V ISA compliance build/run scripts
   matmul/                     Matmul kernel + benchmark harness
+  matmul_shared/              2D-blocked shared-memory matmul kernel + harness
   gemv/                       GEMV kernel + benchmark harness
   fused_linear_activation/    Fused linear + activation benchmark
   softmax_row/                Softmax-row benchmark
