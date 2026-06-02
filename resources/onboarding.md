@@ -53,10 +53,15 @@ runner/                    Entry point and backend abstraction
   src/main.cpp               CLI entry point
   src/backends/              perf_sim backend (wraps functional + timing models)
 
+kernel_cc/                 CUDA-flavored C/C++ kernel frontend (compiles to RISC-V ELF)
+  include/gpu.h              Intrinsics + CUDA aliases; runtime/ has crt0 + linker template
+  cmake/AddGpuKernel.cmake   add_gpu_kernel() helper; examples/ has worked C ports
+
 tests/                     Workload benchmarks and ISA compliance
   riscv-isa/                 Official RISC-V ISA compliance test flow
   matmul/ matmul_shared/ gemv/ softmax_row/
   fused_linear_activation/ embedding_gather/ layernorm_lite/
+  gemv_cc/ matmul_shared_cc/   C (kernel_cc) kernel ports + A/B parity benches
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 
@@ -258,6 +263,7 @@ When you add a new source file to the simulator, also add a description entry to
 | How do traces and perf counters work? | `resources/trace_and_perf_counters.md` |
 | How is the memory system designed? | `resources/gpu_architectural_spec.md` §5 |
 | What are the C++ conventions? | `resources/cpp_coding_standard.md` |
+| How do I write a kernel in C/C++? | `resources/kernel_cc_programming_model.md` |
 | How are cross-stage signals classified? | `resources/timing_discipline.md` |
 | What is RISC-V RV32IM? | `resources/RISCV_CARD.md` |
 | What changes lack test coverage? | `UNTESTED.md` |

@@ -1,0 +1,60 @@
+    # ============================================================================
+    # crt0.S — startup shim for C/C++ GPU kernels (see resources/kernel_cc_programming_model.md)
+    #
+    # The hardware preloads kernel arguments ARG0..ARG5 into x1..x6 and jumps to
+    # _start with no stack set up. Those registers are exactly the C ABI's ra/sp/
+    # gp/tp/t0/t1, so this shim must capture them BEFORE any C-ABI code runs, then:
+    #   1. establish a PER-LANE stack (global memory is shared across all 32 lanes,
+    #      so a single uniform sp would make every lane clobber the same spill slots),
+    #   2. zero .bss,
+    #   3. marshal the captured args into a0..a5 and call kernel_main,
+    #   4. ecall on return to mark the warp inactive.
+    #
+    # Every branch here is warp-uniform; the only per-lane value is sp, which is
+    # data (an address), not control flow — exactly what the no-divergence SIMT
+    # model permits.
+    # ============================================================================
+    .option norvc
+    .section .text._start, "ax"
+    .globl _start
+_start:
+    # --- 1a. Capture hw-preloaded args x1..x6 into callee-saved regs ----------
+    mv  s2, x1                 # ARG0
+    mv  s3, x2                 # ARG1
+    mv  s4, x3                 # ARG2
+    mv  s5, x4                 # ARG3
+    mv  s6, x5                 # ARG4
+    mv  s7, x6                 # ARG5
+
+    # --- 1b. Per-lane stack: sp = __stack_top - (warp_id*32 + lane_id)*STACK_PER_LANE
+    csrr t0, 0xC00             # warp_id
+    csrr t1, 0xC01             # lane_id
+    slli t0, t0, 5            # warp_id * 32
+    add  t0, t0, t1           # flat_lane = warp_id*32 + lane_id   (0..255)
+    li   t2, 1024             # STACK_PER_LANE (bytes); keep in sync with the .ld
+    mul  t0, t0, t2
+    la   sp, __stack_top
+    sub  sp, sp, t0
+    andi sp, sp, -16         # 16-byte align (RISC-V ABI)
+
+    # --- 2. Zero .bss (warp-uniform addresses; idempotent across lanes) --------
+    la   t0, __bss_start
+    la   t1, __bss_end
+1:  bgeu t0, t1, 2f
+    sw   x0, 0(t0)
+    addi t0, t0, 4
+    j    1b
+2:
+
+    # --- 3. Marshal args into the C ABI and call the kernel --------------------
+    mv   a0, s2
+    mv   a1, s3
+    mv   a2, s4
+    mv   a3, s5
+    mv   a4, s6
+    mv   a5, s7
+    call kernel_main
+
+    # --- 4. Exit: ecall marks this warp inactive -------------------------------
+    ecall
+3:  j    3b                    # unreachable backstop

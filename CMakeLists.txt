@@ -12,6 +12,21 @@ endif()
 
 set(GPU_MAX_WARPS "8" CACHE STRING "Maximum resident warps per SM (compile-time array bound)")
 
+# Instruction-BRAM size. Single source of truth shared by the simulator
+# (SimConfig::instruction_mem_size_bytes, via a compile definition in sim/) and
+# the kernel_cc linker script (configured below). Raising it costs target-FPGA
+# BRAM, so do it deliberately; see resources/kernel_cc_programming_model.md.
+set(GPU_INSTR_MEM_BYTES "8192" CACHE STRING "Instruction memory size in bytes")
+
+# kernel_cc: CUDA-flavored C/C++ kernel authoring frontend (compiles to RISC-V
+# ELF via riscv-gcc; see resources/kernel_cc_programming_model.md). Configure the
+# linker script with the IMEM size, then expose the add_gpu_kernel() helper.
+set(KERNEL_CC_DIR ${CMAKE_SOURCE_DIR}/kernel_cc)
+set(GPU_KERNEL_LD ${CMAKE_BINARY_DIR}/gpu_kernel.ld)
+set(IMEM_BYTES ${GPU_INSTR_MEM_BYTES})
+configure_file(${KERNEL_CC_DIR}/runtime/gpu_kernel.ld.in ${GPU_KERNEL_LD} @ONLY)
+include(${KERNEL_CC_DIR}/cmake/AddGpuKernel.cmake)
+
 add_subdirectory(sim)
 add_subdirectory(runner)
 
@@ -24,6 +39,11 @@ if(BUILD_TESTS)
     add_subdirectory(tests/embedding_gather)
     add_subdirectory(tests/layernorm_lite)
     add_subdirectory(tests/synthetic)
+
+    # C/C++ kernel ports (kernel_cc frontend), each parity-checked against the
+    # hand-written assembly kernel of the same name.
+    add_subdirectory(tests/gemv_cc)
+    add_subdirectory(tests/matmul_shared_cc)
 
     # Cross-stage accessor naming lint. Phase 6 of the
     # naming-and-access-discipline refactor: enforcement mode (any

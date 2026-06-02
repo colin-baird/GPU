@@ -29,6 +29,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 - **Untested Changes Log:** [/UNTESTED.md](/UNTESTED.md) — tracker for changes that passed regression but lack targeted test coverage
 - **Onboarding Guide:** [/resources/onboarding.md](/resources/onboarding.md) — introduction to the project, codebase map, build/test/run instructions, and workflow overview for new contributors
 - **Refactor Workflow:** [/resources/refactor_workflow.md](/resources/refactor_workflow.md) — phased checklist for behavior-preserving multi-step refactors (regression-as-contract, consolidation review, no test-authoring round). Distinct from `multi-agent-workflow`, which is shaped for feature additions.
+- **kernel_cc Programming Model:** [/resources/kernel_cc_programming_model.md](/resources/kernel_cc_programming_model.md) — how to write kernels in CUDA-flavored C/C++ (the `kernel_cc` frontend): the `gpu.h` intrinsics, the no-divergence uniformity contract, the accumulator/shared-memory model, the per-lane-stack ABI, `add_gpu_kernel()`, and the latency-hiding / register-pressure performance levers.
 
 ## Project Structure
 
@@ -43,9 +44,15 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 /runner/                       # Backend router and executable
   src/                           # Entry point, backend abstraction, backends
   include/runner/                # Runner headers
+/kernel_cc/                    # CUDA-flavored C/C++ kernel frontend (compiles to RISC-V ELF via riscv-gcc)
+  include/gpu.h                  # Intrinsics: identity CSRs, CUDA aliases, accumulator/shared-mem/TLOOKUP/barrier
+  runtime/                       # crt0.S (arg capture + per-lane stack) and gpu_kernel.ld.in (linker template)
+  cmake/AddGpuKernel.cmake       # add_gpu_kernel() helper: C/C++ kernel -> ELF
+  examples/                      # Worked C ports (gemv, matmul_shared)
 /tests/                        # Backend-agnostic test suites
   riscv-isa/                     # Official RISC-V ISA compliance tests
   synthetic/                     # Targeted spec-edge kernels
+  gemv_cc/  matmul_shared_cc/    # C (kernel_cc) kernel ports + A/B parity benches
   test_signal_diagram.py         # CTest-registered snapshot test for the AST signal-flow extractor
 /tools/                        # Developer tooling
   bench_compare.py               # A/B benchmark comparison and history tracking
@@ -67,6 +74,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   timing_discipline.md           # Cross-stage signaling discipline for the timing model
   onboarding.md                  # New-contributor onboarding guide
   refactor_workflow.md           # Phased checklist for behavior-preserving refactors
+  kernel_cc_programming_model.md # Writing kernels in CUDA-flavored C/C++ (the kernel_cc frontend)
   perfetto_trace_queries.sql     # Saved Perfetto SQL queries for structured traces
 /project-plans/                # Phase/refactor plan docs (written by the refactor workflow)
 /spreadsheet/                  # GPU.xlsx design spreadsheet
@@ -149,6 +157,7 @@ This rule applies in every context — multi-agent workflow, direct implementati
 | `resources/trace_and_perf_counters.md` | Operator/tooling reference for `--trace`, `--trace-file`, the Chrome/Perfetto schema, and the `Stats` counter catalog | Implementation agent (writes); orchestrator (verifies) |
 | `resources/onboarding.md` | Repository layout, key concepts, build/test/run instructions for new contributors | Orchestrator |
 | `resources/refactor_workflow.md` | Phased checklist for behavior-preserving multi-step refactors | Orchestrator |
+| `resources/kernel_cc_programming_model.md` | Writing kernels in CUDA-flavored C/C++ (the kernel_cc frontend): intrinsics, uniformity contract, ABI, `add_gpu_kernel()`, performance levers | Implementation agent (writes); orchestrator (verifies) |
 | `README.md` | Quick-start reference: features, layout, build, run, test, benchmark instructions | Orchestrator |
 | `AGENTS.md` | Project context, agent definitions, orchestration workflow, documentation rules | Orchestrator |
 | `UNTESTED.md` | Changes that passed regression but lack targeted test coverage | Orchestrator |

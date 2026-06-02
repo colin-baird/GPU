@@ -36,11 +36,19 @@ runner/                     Backend abstraction and gpu_sim executable
   include/runner/             Runner headers
   src/                        Main entry point and backend implementations
 
+kernel_cc/                  CUDA-flavored C/C++ kernel frontend (compiles to RISC-V ELF)
+  include/gpu.h               Intrinsics: identity CSRs, CUDA aliases, accumulator/shared-mem/barrier
+  runtime/                    crt0.S (arg capture + per-lane stack), gpu_kernel.ld.in (linker template)
+  cmake/                      AddGpuKernel.cmake (add_gpu_kernel() helper)
+  examples/                   Worked C ports (gemv, matmul_shared)
+
 tests/                      Benchmarks and ISA test flows
   riscv-isa/                  RISC-V ISA compliance build/run scripts
   matmul/                     Matmul kernel + benchmark harness
   matmul_shared/              2D-blocked shared-memory matmul kernel + harness
   gemv/                       GEMV kernel + benchmark harness
+  gemv_cc/                    C (kernel_cc) port of gemv + A/B parity bench
+  matmul_shared_cc/           C (kernel_cc) port of matmul_shared + A/B parity bench
   fused_linear_activation/    Fused linear + activation benchmark
   softmax_row/                Softmax-row benchmark
   embedding_gather/           Embedding gather benchmark
@@ -112,6 +120,30 @@ The main entry point is `build/runner/gpu_sim`.
 ```
 
 Run `./build/runner/gpu_sim --help` for the full CLI.
+
+## Writing Kernels in C/C++
+
+Kernels can be written in CUDA-flavored **C/C++** (compiled by `riscv-gcc`)
+instead of hand-written assembly, via the `kernel_cc/` frontend. Include
+`gpu.h`, define `kernel_main`, and use intrinsics for the custom instructions:
+
+```c
+#include "gpu.h"
+int kernel_main(uint32_t in, uint32_t out, uint32_t a2,
+                uint32_t a3, uint32_t a4, uint32_t a5) {
+    uint32_t row = blockIdx.x * 32 + threadIdx.x;   // or gpu_warp_id()/gpu_lane_id()
+    gpu_store_u32(out + row * 4, gpu_load_u32(in + row * 4) + a2);
+    return 0;
+}
+```
+
+Build it with the `add_gpu_kernel()` CMake helper (see `tests/gemv_cc/`); the
+resulting ELF runs through the unchanged runner and bench flow. Mind the two
+hardware rules — no intra-warp divergence (control flow must be warp-uniform) and
+the separate accumulator file (`vdot8`/`gpu_a2g`, literal indices). The gemv port
+matches the hand-written assembly. See
+[resources/kernel_cc_programming_model.md](resources/kernel_cc_programming_model.md)
+for the full programming model and performance guidance.
 
 ## Testing
 
@@ -213,6 +245,7 @@ Structured trace output written via `--trace-file` is suitable for Chrome trace 
 - [Performance simulator file reference](resources/perf_sim_arch.md)
 - [Trace generation and performance counters](resources/trace_and_perf_counters.md)
 - [C++ coding standard](resources/cpp_coding_standard.md)
+- [Writing kernels in C/C++ (kernel_cc)](resources/kernel_cc_programming_model.md)
 - [RISC-V ISA reference card](resources/RISCV_CARD.md)
 - [Untested changes log](UNTESTED.md)
 - [Project workflow instructions](AGENTS.md)

@@ -1,0 +1,56 @@
+/* ============================================================================
+ * gpu_kernel.ld.in — linker script template for C/C++ GPU kernels.
+ *
+ * @IMEM_BYTES@ is substituted at CMake configure time from GPU_INSTR_MEM_BYTES,
+ * the SAME value that feeds SimConfig::instruction_mem_size_bytes, so the linker
+ * and the simulator can never disagree about where instruction memory ends.
+ *
+ * Memory map (see resources/kernel_cc_programming_model.md):
+ *   IMEM [0,            @IMEM_BYTES@)   .text ONLY              (instruction BRAM)
+ *   DMEM [0x00002000,   low MBs)        bench data buffers      (written by the bench)
+ *   DMEM [0x03F00000,   0x03FC0000)     .rodata/.data/.bss      (kernel constants+globals)
+ *   DMEM [0x03FC0000,   0x04000000)     per-lane stacks         (8*32*1KB = 256 KB)
+ *
+ * The ELF loader routes a segment to instruction BRAM iff vaddr < instr_mem_end,
+ * else to data memory. A `lw` reads data memory, NOT instruction BRAM, so any
+ * .rodata the compiler emits (read by load instructions) MUST live high in DMEM,
+ * never in the low IMEM window. Only .text belongs in IMEM.
+ * ============================================================================ */
+ENTRY(_start)
+
+MEMORY
+{
+    IMEM (rx) : ORIGIN = 0x00000000, LENGTH = @IMEM_BYTES@      /* == instruction_mem_size_bytes */
+    DMEM (rw) : ORIGIN = 0x03F00000, LENGTH = 0x000C0000        /* 768 KB; per-lane stacks sit above */
+}
+
+SECTIONS
+{
+    /* Code only -> instruction BRAM. Overflow becomes a link error, not a
+       silent overrun into the data window the loader treats as instructions. */
+    .text 0x0 : {
+        KEEP(*(.text._start))
+        *(.text .text.*)
+    } > IMEM
+
+    /* Everything read/written by load/store instructions -> high data memory. */
+    . = 0x03F00000;
+    .rodata : {
+        *(.rodata .rodata.*)
+        *(.srodata .srodata.*)
+    } > DMEM
+    .data : {
+        *(.data .data.*)
+        *(.sdata .sdata.*)
+    } > DMEM
+    .bss : {
+        __bss_start = .;
+        *(.sbss .sbss.*)
+        *(.bss .bss.* COMMON)
+        __bss_end = .;
+    } > DMEM
+
+    __stack_top = 0x04000000;   /* top of 64 MB DMEM; per-lane stacks descend from here */
+
+    /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame) *(.riscv.attributes) }
+}

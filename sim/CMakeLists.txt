@@ -41,6 +41,7 @@ add_library(gpu_sim_lib
 
 target_include_directories(gpu_sim_lib PUBLIC include)
 target_compile_definitions(gpu_sim_lib PUBLIC GPU_MAX_WARPS=${GPU_MAX_WARPS})
+target_compile_definitions(gpu_sim_lib PUBLIC GPU_INSTR_MEM_BYTES=${GPU_INSTR_MEM_BYTES})
 
 # DRAMSim3 (vendored via FetchContent). When the option is OFF the source file
 # that depends on DRAMSim3 is not compiled and the GPU_SIM_USE_DRAMSIM3 macro

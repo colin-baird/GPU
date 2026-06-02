@@ -5,14 +5,22 @@
 #include <string>
 #include <stdexcept>
 
+// Size of the instruction BRAM in bytes. Overridable at build time via
+// -DGPU_INSTR_MEM_BYTES so the simulator and the kernel_cc linker script
+// (kernel_cc/runtime/gpu_kernel.ld.in) stay in lockstep — both are fed from the
+// GPU_INSTR_MEM_BYTES CMake cache variable. See resources/kernel_cc_programming_model.md.
+#ifndef GPU_INSTR_MEM_BYTES
+#define GPU_INSTR_MEM_BYTES 8192
+#endif
+
 namespace gpu_sim {
 
 struct SimConfig {
     // Warp configuration
     uint32_t num_warps = 4;
 
-    // Instruction memory
-    uint32_t instruction_mem_size_bytes = 8192;  // 8 KB = 2048 instructions
+    // Instruction memory (default 8 KB = 2048 instructions; -DGPU_INSTR_MEM_BYTES overrides)
+    uint32_t instruction_mem_size_bytes = GPU_INSTR_MEM_BYTES;
 
     // Pipeline
     uint32_t instruction_buffer_depth = 3;
