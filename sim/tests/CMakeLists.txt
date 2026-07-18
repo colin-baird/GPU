@@ -39,6 +39,8 @@ add_gpu_test(test_tensor_orchestrator test_tensor_orchestrator.cpp)
 add_gpu_test(test_tensor_backpressure test_tensor_backpressure.cpp)
 add_gpu_test(test_twait_interlock test_twait_interlock.cpp)
 add_gpu_test(test_smem_stream_arbitration test_smem_stream_arbitration.cpp)
+add_gpu_test(test_tensor_stall_coincidence test_tensor_stall_coincidence.cpp)
+add_gpu_test(test_tensor_mixed_contention test_tensor_mixed_contention.cpp)
 
 if(GPU_SIM_USE_DRAMSIM3)
     add_gpu_test(test_dramsim3_memory test_dramsim3_memory.cpp)
