@@ -62,54 +62,9 @@
     #   N % 32 == 0,  K % 16 == 0,  M % (num_warps*16) == 0.
     # ============================================================================
 
-    # ---- custom-0 tensor-core ops (spec sec 2.2/2.2.1) ----
-    # TMMA.LO/HI a_smem, b_smem, row: tmem[row+i][half] += A[i][k]*B[k][j].
-    # rs1 = a_base (activation SMEM byte base); the rd FIELD (not a GPRF write)
-    # is read as b_base (weight SMEM byte base) via decode's rd-field-source mux.
-    .macro TMMA_LO a_smem, b_smem, row
-        .insn i 0x0b, 0x0, \b_smem, \a_smem, \row
-    .endm
-    .macro TMMA_HI a_smem, b_smem, row
-        .insn i 0x0b, 0x1, \b_smem, \a_smem, \row
-    .endm
-    .macro TMEMRD rd, row          # gpr_lane_c[rd] <- tmem[row][c], real GPRF write
-        .insn i 0x0b, 0x2, \rd, x0, \row
-    .endm
-    .macro TMEMZ row               # tmem[row][c] <- 0 for all c (full-row overwrite)
-        .insn i 0x0b, 0x3, x0, x0, \row
-    .endm
-    .macro TWAIT                   # stall until this warp's outstanding-tensor counter == 0
-        .insn i 0x0b, 0x4, x0, x0, 0
-    .endm
-
-    # ---- Shared-memory word access (GPRF <-> scratchpad, custom-2/custom-3) ----
-    .macro SHST rs2, rs1, imm       # shmem[rs1+imm] <- gpr[rs2]
-        .insn s 0x7b, 0x2, \rs2, \imm(\rs1)
-    .endm
-
-    # ---- Stage a 16x16 row-major INT8 tile from global (row stride = \stride
-    #      bytes) into a contiguous 256 B SMEM tile at \dst. \row0/\col0 are
-    #      the tile's origin (element indices; 1 byte/element so also byte
-    #      offsets). \lh2 = lane_id>>2 (0..7), \bir = (lane_id&3)*4. Clobbers
-    #      \s0, \s1, \s2. ----
-    .macro STAGE_TILE dst, src, stride, row0, col0, lh2, bir, s0, s1, s2
-        mul  \s0, \row0, \stride       # s0 = row0*stride
-        add  \s0, \s0, \src
-        add  \s0, \s0, \col0           # s0 = tile_origin (byte addr)
-        mul  \s1, \lh2, \stride        # s1 = lane_hi2*stride (per-lane)
-        add  \s1, \s1, \bir
-        add  \s1, \s1, \s0             # s1 = global addr, half 0
-        slli \s2, \lh2, 4              # s2 = lane_hi2*16
-        add  \s2, \s2, \bir
-        add  \s2, \s2, \dst            # s2 = smem addr, half 0
-        lw   \s0, 0(\s1)
-        SHST \s0, \s2, 0
-        slli \s0, \stride, 3           # s0 = 8*stride
-        add  \s1, \s1, \s0             # s1 = global addr, half 1 (rows +8)
-        addi \s2, \s2, 128             # s2 = smem addr, half 1
-        lw   \s0, 0(\s1)
-        SHST \s0, \s2, 0
-    .endm
+    # Tensor-core .insn encodings + SHST + STAGE_TILE live in the
+    # shared file (single source of truth across the four bench kernels).
+#include "tensor_isa_macros.inc"
 
     # ---- Per-warp compute body. \trow = warp*16 (both the TMEM row base and,
     #      not coincidentally, the initial M-row -- both use a 16-row unit). ----

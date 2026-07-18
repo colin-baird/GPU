@@ -43,6 +43,7 @@ kernel_cc/                  CUDA-flavored C/C++ kernel frontend (compiles to RIS
   examples/                   Worked C ports (gemv, matmul_shared)
 
 tests/                      Benchmarks and ISA test flows
+  common/                     Shared kernel .S assets (tensor ISA .insn macros + tile staging)
   riscv-isa/                  RISC-V ISA compliance build/run scripts
   matmul/                     Matmul kernel + benchmark harness
   matmul_shared/              2D-blocked shared-memory matmul kernel + harness

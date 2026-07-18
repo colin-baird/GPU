@@ -26,12 +26,14 @@ add_custom_command(
             -mabi=ilp32
             -nostdlib
             -nostartfiles
+            -I ${CMAKE_SOURCE_DIR}/tests/common
             -T ${CMAKE_CURRENT_SOURCE_DIR}/link.ld
             -o ${GEMV_KERNEL_ELF}
             ${CMAKE_CURRENT_SOURCE_DIR}/gemv_kernel.S
     DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/link.ld
         ${CMAKE_CURRENT_SOURCE_DIR}/gemv_kernel.S
+        ${CMAKE_SOURCE_DIR}/tests/common/tensor_isa_macros.inc
     VERBATIM)
 
 add_custom_target(gemv_kernel DEPENDS ${GEMV_KERNEL_ELF})

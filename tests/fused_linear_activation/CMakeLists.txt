@@ -15,12 +15,14 @@ add_custom_command(
             -mabi=ilp32
             -nostdlib
             -nostartfiles
+            -I ${CMAKE_SOURCE_DIR}/tests/common
             -T ${CMAKE_CURRENT_SOURCE_DIR}/link.ld
             -o ${FUSED_LINEAR_ACTIVATION_KERNEL_ELF}
             ${CMAKE_CURRENT_SOURCE_DIR}/fused_linear_activation_kernel.S
     DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/link.ld
         ${CMAKE_CURRENT_SOURCE_DIR}/fused_linear_activation_kernel.S
+        ${CMAKE_SOURCE_DIR}/tests/common/tensor_isa_macros.inc
     VERBATIM)
 
 add_custom_target(fused_linear_activation_kernel DEPENDS ${FUSED_LINEAR_ACTIVATION_KERNEL_ELF})

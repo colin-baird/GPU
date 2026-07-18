@@ -32,31 +32,13 @@
     .equ K_TILES, 8                  # K=128 / 16 per tile
     .equ ACTIVATION_BASE, 512
 
-    # ---- custom-0 tensor-core ops (spec sec 2.2/2.2.1) ----
-    .macro TMMA_LO a_smem, b_smem, row
-        .insn i 0x0b, 0x0, \b_smem, \a_smem, \row
-    .endm
-    .macro TMMA_HI a_smem, b_smem, row
-        .insn i 0x0b, 0x1, \b_smem, \a_smem, \row
-    .endm
-    .macro TMEMRD rd, row
-        .insn i 0x0b, 0x2, \rd, x0, \row
-    .endm
-    .macro TMEMZ row
-        .insn i 0x0b, 0x3, x0, x0, \row
-    .endm
-    .macro TWAIT
-        .insn i 0x0b, 0x4, x0, x0, 0
-    .endm
+    # Tensor-core .insn encodings + SHST (+ STAGE_TILE, unused here) live in the
+    # shared file (single source of truth across the four bench kernels).
+#include "tensor_isa_macros.inc"
 
-    # ---- custom-1 table lookup ----
+    # ---- custom-1 table lookup (kernel-local: only this bench uses it) ----
     .macro TLOOKUP rd, rs1, imm
         .insn i 0x2b, 0x0, \rd, \rs1, \imm
-    .endm
-
-    # ---- Shared-memory store (custom-3) ----
-    .macro SHST rs2, rs1, imm       # shmem[rs1+imm] <- gpr[rs2]
-        .insn s 0x7b, 0x2, \rs2, \imm(\rs1)
     .endm
 
     # ---- Stage the mostly-zero A (input) tile for k-tile \kt (tile index,

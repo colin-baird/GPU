@@ -51,6 +51,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   cmake/AddGpuKernel.cmake       # add_gpu_kernel() helper: C/C++ kernel -> ELF
   examples/                      # Worked C ports (gemv, matmul_shared)
 /tests/                        # Backend-agnostic test suites
+  common/                        # Shared kernel .S assets (tensor_isa_macros.inc: .insn encodings + STAGE_TILE)
   riscv-isa/                     # Official RISC-V ISA compliance tests
   synthetic/                     # Targeted spec-edge kernels
   gemv_cc/  matmul_shared_cc/    # C (kernel_cc) kernel ports + A/B parity benches

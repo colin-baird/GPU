@@ -15,12 +15,14 @@ add_custom_command(
             -mabi=ilp32
             -nostdlib
             -nostartfiles
+            -I ${CMAKE_SOURCE_DIR}/tests/common
             -T ${CMAKE_CURRENT_SOURCE_DIR}/link.ld
             -o ${MATMUL_KERNEL_ELF}
             ${CMAKE_CURRENT_SOURCE_DIR}/matmul_kernel.S
     DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/link.ld
         ${CMAKE_CURRENT_SOURCE_DIR}/matmul_kernel.S
+        ${CMAKE_SOURCE_DIR}/tests/common/tensor_isa_macros.inc
     VERBATIM)
 
 add_custom_target(matmul_kernel DEPENDS ${MATMUL_KERNEL_ELF})
