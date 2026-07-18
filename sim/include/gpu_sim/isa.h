@@ -19,17 +19,29 @@ static constexpr uint32_t OP_FENCE    = 0b0001111;
 static constexpr uint32_t OP_SYSTEM   = 0b1110011;
 
 // Custom opcodes
-static constexpr uint32_t OP_VDOT8    = 0b0001011;  // custom-0
+static constexpr uint32_t OP_TENSOR   = 0b0001011;  // custom-0 (weight-stationary tensor core)
 static constexpr uint32_t OP_TLOOKUP  = 0b0101011;  // custom-1
 static constexpr uint32_t OP_SHLD     = 0b1011011;  // custom-2 (SHLD: shared-memory load)
 static constexpr uint32_t OP_SHST     = 0b1111011;  // custom-3 (SHST: shared-memory store)
 
-// custom-0 (OP_VDOT8) funct7 variants. funct3 is 0x00 for all. funct7 values
-// beyond these are reserved for future accumulator operations (e.g. direct
-// accumulator<->memory moves once shared memory lands).
-static constexpr uint32_t FUNCT7_VDOT8   = 0x00;  // acc[rd&0xF] += dot8(rs1,rs2)
-static constexpr uint32_t FUNCT7_MOV_G2A = 0x01;  // acc[rd&0xF] <- gpr[rs1]
-static constexpr uint32_t FUNCT7_MOV_A2G = 0x02;  // gpr[rd] <- acc[rs1&0xF]
+// custom-0 (OP_TENSOR) funct3 variants (spec sec 2.2 / 2.2.1). All five are
+// I-type. funct3 values 0x5-0x7 are reserved and decode as INVALID.
+// TMMA.LO/HI: rs1 = activation SMEM byte base (a_base); the rd FIELD (not a
+// GPRF write) is read as the weight SMEM byte base (b_base) via decode's
+// rd-field-source mux (spec sec 4.4); imm12 is the TMEM base row. LO writes
+// output columns 0-15, HI writes columns 16-31.
+static constexpr uint32_t FUNCT3_TMMA_LO = 0x0;
+static constexpr uint32_t FUNCT3_TMMA_HI = 0x1;
+// TMEMRD rd, imm12: gpr_lane_c[rd] <- tmem[imm12][c] for c in 0..31 (real GPRF
+// write, executes on ALU).
+static constexpr uint32_t FUNCT3_TMEMRD  = 0x2;
+// TMEMZ imm12: tmem[imm12][c] <- 0 for c in 0..31 (full-row overwrite, rides
+// the tensor orchestrator FIFO).
+static constexpr uint32_t FUNCT3_TMEMZ   = 0x3;
+// TWAIT imm12: issuing warp stalls until its outstanding-tensor counter <=
+// imm12. v1 requires imm12 == 0 (decodes as INVALID otherwise); consumed at
+// issue like BARRIER, never dispatched.
+static constexpr uint32_t FUNCT3_TWAIT   = 0x4;
 
 // custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3. The 32-bit word width
 // (FUNCT3_SHW = 0x2) is the shared-memory access; other funct3 values decode as
@@ -38,16 +50,16 @@ static constexpr uint32_t FUNCT7_MOV_A2G = 0x02;  // gpr[rd] <- acc[rs1&0xF]
 // Effective address is a byte address (rs1 + imm), required to be 4-byte aligned.
 static constexpr uint32_t FUNCT3_SHW = 0x2;
 
-// custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3 = 0x3: the
-// accumulator-file variants SHLDA / SHSTA. SHLDA loads a scratchpad word
-// directly into the per-lane accumulator file (acc[rd&0xF] <- shmem[rs1+imm]);
-// SHSTA stores an accumulator out to the scratchpad (shmem[rs1+imm] <-
-// acc[rs2&0xF]). Addressing is ALWAYS a GPR (rs1) + immediate — an accumulator
-// is never an address operand. SHLDA reuses the I-type immediate (imm_i); SHSTA
-// reuses the S-type immediate (imm_s). The low 4 bits of the rd (SHLDA) / rs2
-// (SHSTA) field select the accumulator entry; the GPRF rd/rs2 register is not
-// touched (rs2 is the accumulator index, NOT a GPRF source).
-static constexpr uint32_t FUNCT3_SHA = 0x3;
+// custom-2 (OP_SHLD) funct3 = 0x3: TMEMLD rs1, imm12 (freed by deleting
+// SHLDA). tmem[imm12][c] <- smem_word(gpr[rs1] + 4*c) for c in 0..31 — a
+// single full-bandwidth 32-word SMEM burst, overwriting TMEM row imm12.
+// Unlike SHLD, the immediate is NOT added to the address: rs1 alone is the
+// SMEM byte base, and imm12 is entirely consumed by the TMEM row index.
+// Routes to ExecUnit::TENSOR (never touches the AGU/LDST path) and rides the
+// tensor orchestrator FIFO. The corresponding custom-3 funct3 = 0x3 slot
+// (formerly SHSTA) is deleted with no replacement — there is no TMEM->SMEM
+// store path — and decodes as reserved/illegal.
+static constexpr uint32_t FUNCT3_TMEMLD = 0x3;
 
 // custom-2 (OP_SHLD) funct3 = 0x0: BARRIER, the all-warp synchronization
 // primitive that pairs with the shared-memory scratchpad. No operands, no GPRF

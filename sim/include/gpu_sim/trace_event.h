@@ -19,13 +19,13 @@ struct DecodedInstruction {
     int32_t imm = 0;
     bool has_rd = false;
     uint8_t num_src_regs = 0;   // For scoreboard: how many GPRF regs to check
-    // Accumulator register file access (VDOT8 / MOV_G2A / MOV_A2G). The
-    // accumulator file is separate from the GPRF, has its own hazard tracking
-    // and writeback port, and is indexed by accum_index (the low 4 bits of the
-    // relevant 5-bit register field).
-    bool reads_accum = false;
-    bool writes_accum = false;
-    uint8_t accum_index = 0;
+    // Tensor core fields (TMMA/TMEMLD/TMEMRD/TMEMZ, spec sec 2.2/2.2.1). tmem_row
+    // is the imm12 TMEM row index (zero-extended, NOT sign-extended — imm holds
+    // the sign-extended raw immediate for instructions that need it, but TMEM
+    // row addressing always uses the raw 12-bit value). tmma_hi selects the
+    // TMMA.LO (false, columns 0-15) vs TMMA.HI (true, columns 16-31) output half.
+    uint16_t tmem_row = 0;
+    bool tmma_hi = false;
     uint16_t csr_addr = 0;
     uint32_t raw = 0;
 };

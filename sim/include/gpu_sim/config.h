@@ -48,6 +48,17 @@ struct SimConfig {
     // Lookup table
     uint32_t lookup_table_entries = 1024;
 
+    // Tensor core (weight-stationary systolic array, spec sec 2.2/4.6.1/7.1)
+    // K = M = N = tensor_array_dim (fixed 16 in v1: square tiles only).
+    uint32_t tensor_array_dim = 16;
+    // Tensor Memory (TMEM) row count. 32 banks (columns) x 32-bit x
+    // tmem_rows; validate() rejects tmem_rows > 4096, the range spanned by
+    // the 12-bit imm12 TMEM row index.
+    uint32_t tmem_rows = 128;
+    // Depth of the single FIFO holding all in-flight TMMA/TMEMLD/TMEMZ ops
+    // (from every warp) inside the tensor orchestrator. Default 2 x MAX_WARPS.
+    uint32_t tensor_fifo_depth = 16;
+
     // Shared memory (scratchpad)
     // The per-SM scratchpad backing SHLD/SHST. Word-only, 4-byte aligned;
     // bank = (byte_addr >> 2) & (banks-1) (so consecutive words fall in

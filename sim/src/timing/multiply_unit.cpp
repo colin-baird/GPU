@@ -7,7 +7,7 @@ void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
     // Writes only into the staged slot. The newly-pushed entry is visible
     // to this same tick's evaluate() through pipeline_.next().
     PipelineEntry entry;
-    // MULTIPLY is GPRF-MUL-only (VDOT8 now runs on the ACCUM unit). A MUL to x0
+    // MULTIPLY is GPRF-MUL-only (VDOT8 was removed in the tensor-core pivot). A MUL to x0
     // (rd==0) reserves no writeback slot at issue, so it must not present a
     // fixed-latency result to the arbiter — an unscheduled writeback can
     // collide with a genuine bitmap-scheduled one (the arbiter's

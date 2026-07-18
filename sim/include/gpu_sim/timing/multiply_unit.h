@@ -42,7 +42,7 @@ public:
     }
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
-    // MULTIPLY is GPRF-MUL-only (VDOT8 moved to the ACCUM unit).
+    // MULTIPLY is GPRF-MUL-only (VDOT8 was removed in the tensor-core pivot).
     // Re-establish the carry-forward pipeline state at the top of the tick.
     // evaluate() consumes the prior-cycle pipeline state (decrements
     // cycles_remaining, shifts the deque), so the pipeline_ deque is genuine

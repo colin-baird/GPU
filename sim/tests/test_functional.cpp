@@ -181,104 +181,243 @@ TEST_CASE("Functional: CSR reads", "[functional]") {
     REQUIRE(evt3.results[0] == 4);   // num_warps = 4
 }
 
-TEST_CASE("Functional: VDOT8 accumulates into the accumulator file, not the GPRF",
-          "[functional]") {
+namespace {
+
+// Encoders for the custom-0 (OP_TENSOR) instructions and TMEMLD (custom-2,
+// funct3=FUNCT3_TMEMLD). Mirrors the i_type()/s_type() helpers already
+// defined above in this file.
+uint32_t encode_tmma(uint32_t rs1, uint32_t rd_field, int32_t tmem_row, bool hi) {
+    return i_type(tmem_row, rs1, hi ? isa::FUNCT3_TMMA_HI : isa::FUNCT3_TMMA_LO,
+                  rd_field, isa::OP_TENSOR);
+}
+uint32_t encode_tmemrd(uint32_t rd, int32_t tmem_row) {
+    return i_type(tmem_row, 0, isa::FUNCT3_TMEMRD, rd, isa::OP_TENSOR);
+}
+uint32_t encode_tmemz(int32_t tmem_row) {
+    return i_type(tmem_row, 0, isa::FUNCT3_TMEMZ, 0, isa::OP_TENSOR);
+}
+uint32_t encode_tmemld(uint32_t rs1, int32_t tmem_row) {
+    return i_type(tmem_row, rs1, isa::FUNCT3_TMEMLD, 0, isa::OP_SHLD);
+}
+
+// Stage a TENSOR_ARRAY_DIM x TENSOR_ARRAY_DIM row-major INT8 tile into
+// functional shared memory at `base` (spec §2.2: A[i][k] at base + i*16 + k,
+// B[k][j] at base + k*16 + j -- both are the same row-major layout).
+template <typename Fn>
+void stage_tile(SharedMemory& mem, uint32_t base, Fn value_at) {
+    for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        for (uint32_t col = 0; col < TENSOR_ARRAY_DIM; ++col) {
+            mem.write_byte(base + row * TENSOR_ARRAY_DIM + col,
+                            static_cast<uint8_t>(value_at(row, col)));
+        }
+    }
+}
+
+}  // namespace
+
+TEST_CASE("Functional: TMMA.LO computes a 16x16x16 tile matmul into TMEM row 0",
+          "[functional][tensor]") {
+    // Spec §2.2: stage A/B tiles into shared memory, zero the target TMEM
+    // rows, issue TMMA.LO, and read the result back with TMEMRD. The
+    // reference GEMM is computed independently below (NOT via
+    // execute_tmma_tile) so this is a true oracle check.
     auto config = make_config();
-    config.kernel_args[0] = 0x04030201;  // r1 = packed [1, 2, 3, 4]
-    config.kernel_args[1] = 0x08070605;  // r2 = packed [5, 6, 7, 8]
+    const uint32_t a_base = 0;
+    const uint32_t b_base = 1024;
+    config.kernel_args[0] = a_base;  // x1 = a_base
+    config.kernel_args[1] = b_base;  // x2 = b_base
     FunctionalModel model(config);
 
-    // VDOT8 rd=5, x1, x2: spec §2.2 reinterprets rd as accumulator index 5.
-    // The accumulator file is zeroed at construction, so acc[5] starts at 0.
-    model.instruction_memory().write(0, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 5, isa::OP_VDOT8));
+    // Small, deterministic, overflow-safe values.
+    auto a_val = [](uint32_t i, uint32_t k) -> int8_t {
+        return static_cast<int8_t>(static_cast<int32_t>((i * 3 + k) % 7) - 3);  // [-3, 3]
+    };
+    auto b_val = [](uint32_t k, uint32_t j) -> int8_t {
+        return static_cast<int8_t>(static_cast<int32_t>((k + j * 2) % 5) - 2);  // [-2, 2]
+    };
+    stage_tile(model.shared_memory(), a_base, a_val);
+    stage_tile(model.shared_memory(), b_base, b_val);
+
+    // TMEMZ rows 0-15 (the full output block TMMA.LO row 0 can touch).
+    for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        model.instruction_memory().write(row, encode_tmemz(static_cast<int32_t>(row)));
+    }
+    // TMMA.LO x1(a_base), x2(b_base), row 0.
+    model.instruction_memory().write(16, encode_tmma(1, 2, 0, /*hi=*/false));
+    // TMEMRD x5, row 0.
+    model.instruction_memory().write(17, encode_tmemrd(5, 0));
+
+    for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        model.execute(0, row * 4);
+    }
+    model.execute(0, 16 * 4);
+    auto readout = model.execute(0, 17 * 4);
+
+    // Independent reference GEMM for output row i=0: expected[j] = sum_k
+    // A[0][k] * B[k][j].
+    for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+        int32_t expected = 0;
+        for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+            expected += static_cast<int32_t>(a_val(0, k)) * static_cast<int32_t>(b_val(k, j));
+        }
+        REQUIRE(static_cast<int32_t>(readout.results[j]) == expected);
+        REQUIRE(static_cast<int32_t>(model.register_file().read(0, j, 5)) == expected);
+    }
+    // TMMA.LO only writes columns 0-15 (the LO half); columns 16-31 of row 0
+    // are untouched (still zero from TMEMZ).
+    for (uint32_t j = TENSOR_ARRAY_DIM; j < TMEM_BANKS; ++j) {
+        REQUIRE(readout.results[j] == 0);
+    }
+}
+
+TEST_CASE("Functional: TMMA.HI targets columns 16-31, independent of LO",
+          "[functional][tensor]") {
+    auto config = make_config();
+    const uint32_t a_base = 0;
+    const uint32_t b_base = 1024;
+    config.kernel_args[0] = a_base;
+    config.kernel_args[1] = b_base;
+    FunctionalModel model(config);
+
+    auto a_val = [](uint32_t i, uint32_t k) -> int8_t {
+        return static_cast<int8_t>(static_cast<int32_t>((i + k) % 4) - 1);  // [-1, 2]
+    };
+    auto b_val = [](uint32_t k, uint32_t j) -> int8_t {
+        return static_cast<int8_t>(static_cast<int32_t>((k * 2 + j) % 5) - 2);  // [-2, 2]
+    };
+    stage_tile(model.shared_memory(), a_base, a_val);
+    stage_tile(model.shared_memory(), b_base, b_val);
+
+    for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        model.instruction_memory().write(row, encode_tmemz(static_cast<int32_t>(row)));
+    }
+    model.instruction_memory().write(16, encode_tmma(1, 2, 0, /*hi=*/true));
+    model.instruction_memory().write(17, encode_tmemrd(5, 0));
+
+    for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        model.execute(0, row * 4);
+    }
+    model.execute(0, 16 * 4);
+    auto readout = model.execute(0, 17 * 4);
+
+    // LO half (columns 0-15) untouched: still zero.
+    for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+        REQUIRE(readout.results[j] == 0);
+    }
+    // HI half (columns 16-31) holds the reference GEMM for output row i=0.
+    for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+        int32_t expected = 0;
+        for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+            expected += static_cast<int32_t>(a_val(0, k)) * static_cast<int32_t>(b_val(k, j));
+        }
+        REQUIRE(static_cast<int32_t>(readout.results[16 + j]) == expected);
+    }
+}
+
+TEST_CASE("Functional: chained TMMA.LO accumulates (+=), not overwrites",
+          "[functional][tensor]") {
+    auto config = make_config();
+    const uint32_t a_base = 0;
+    const uint32_t b_base = 1024;
+    config.kernel_args[0] = a_base;
+    config.kernel_args[1] = b_base;
+    FunctionalModel model(config);
+
+    auto a_val = [](uint32_t i, uint32_t k) -> int8_t {
+        return static_cast<int8_t>(static_cast<int32_t>((i + 2 * k) % 3) - 1);  // [-1, 1]
+    };
+    auto b_val = [](uint32_t k, uint32_t j) -> int8_t {
+        return static_cast<int8_t>(static_cast<int32_t>((k + j) % 3) - 1);  // [-1, 1]
+    };
+    stage_tile(model.shared_memory(), a_base, a_val);
+    stage_tile(model.shared_memory(), b_base, b_val);
+
+    for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        model.instruction_memory().write(row, encode_tmemz(static_cast<int32_t>(row)));
+    }
+    // Two chained TMMA.LOs into the same row.
+    model.instruction_memory().write(16, encode_tmma(1, 2, 0, /*hi=*/false));
+    model.instruction_memory().write(17, encode_tmma(1, 2, 0, /*hi=*/false));
+    model.instruction_memory().write(18, encode_tmemrd(5, 0));
+
+    for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        model.execute(0, row * 4);
+    }
+    model.execute(0, 16 * 4);
+    model.execute(0, 17 * 4);
+    auto readout = model.execute(0, 18 * 4);
+
+    for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+        int32_t one_pass = 0;
+        for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+            one_pass += static_cast<int32_t>(a_val(0, k)) * static_cast<int32_t>(b_val(k, j));
+        }
+        REQUIRE(static_cast<int32_t>(readout.results[j]) == 2 * one_pass);
+    }
+}
+
+TEST_CASE("Functional: TMEMZ zeros exactly one row, all 32 columns", "[functional][tensor]") {
+    auto config = make_config();
+    FunctionalModel model(config);
+
+    // Pre-seed row 2 via TMEMLD so the zero is load-bearing, and row 3 as a
+    // neighbor that must survive.
+    for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
+        model.shared_memory().write32(c * 4, 0xCAFEBABE);
+    }
+    model.instruction_memory().write(0, encode_tmemld(/*rs1=x1(unused,0)*/ 0, 2));
+    model.instruction_memory().write(1, encode_tmemld(0, 3));
+    model.instruction_memory().write(2, encode_tmemz(2));
+    model.instruction_memory().write(3, encode_tmemrd(5, 2));
+    model.instruction_memory().write(4, encode_tmemrd(6, 3));
+
+    model.execute(0, 0);
+    model.execute(0, 4);
+    model.execute(0, 8);
+    auto row2 = model.execute(0, 12);
+    auto row3 = model.execute(0, 16);
+
+    for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
+        REQUIRE(row2.results[c] == 0);              // zeroed
+        REQUIRE(row3.results[c] == 0xCAFEBABE);      // untouched neighbor
+    }
+}
+
+TEST_CASE("Functional: TMEMLD overwrites a TMEM row from 32 SMEM words", "[functional][tensor]") {
+    auto config = make_config();
+    const uint32_t addr = 256;
+    config.kernel_args[0] = addr;  // x1 = SMEM byte base
+    FunctionalModel model(config);
+
+    for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
+        model.shared_memory().write32(addr + 4 * c, 1000 + c);
+    }
+    model.instruction_memory().write(0, encode_tmemld(1, 9));
+    model.instruction_memory().write(1, encode_tmemrd(5, 9));
+
+    model.execute(0, 0);
+    auto readout = model.execute(0, 4);
+
+    for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
+        REQUIRE(readout.results[c] == 1000 + c);
+    }
+    // TMEMLD's immediate is NOT added to the address -- it is entirely the
+    // TMEM row. Reading a DIFFERENT row must not see the loaded data.
+    model.instruction_memory().write(2, encode_tmemrd(6, 10));
+    auto other_row = model.execute(0, 8);
+    for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
+        REQUIRE(other_row.results[c] == 0);
+    }
+}
+
+TEST_CASE("Functional: TWAIT is a functional no-op", "[functional][tensor]") {
+    auto config = make_config();
+    FunctionalModel model(config);
+    model.instruction_memory().write(0, i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR));
     auto evt = model.execute(0, 0);
-    REQUIRE(evt.results[0] == 70);  // 1*5 + 2*6 + 3*7 + 4*8 = 70
-    // The result lands in acc[5], NOT GPR x5.
-    REQUIRE(model.accumulator_file().read(0, 0, 5) == 70);
-    // GPR x5 is untouched (accum/GPRF isolation).
-    REQUIRE(model.register_file().read(0, 0, 5) == 0);
-
-    // Execute again: accumulates in acc[5].
-    auto evt2 = model.execute(0, 0);
-    REQUIRE(evt2.results[0] == 140);
-    REQUIRE(model.accumulator_file().read(0, 0, 5) == 140);
-    REQUIRE(model.register_file().read(0, 0, 5) == 0);
-}
-
-TEST_CASE("Functional: VDOT8/MOV_G2A/MOV_A2G round trip", "[functional]") {
-    // Spec §2.2/§2.2.1: zero-init the accumulator with MOV_G2A acc, x0, run N
-    // VDOT8s, then read the result back into the GPRF with MOV_A2G. Compare
-    // against an independent reference dot product computed here.
-    auto config = make_config();
-    config.kernel_args[0] = 0x0403FEFF;  // r1 = [-1, -2, 3, 4]
-    config.kernel_args[1] = 0x08070605;  // r2 = [5, 6, 7, 8]
-    FunctionalModel model(config);
-
-    // Pre-load acc[3] with garbage so the zero-init is actually load-bearing.
-    model.accumulator_file().write(0, 0, 3, 0xDEADBEEF);
-
-    // word0: MOV_G2A acc[3] <- x0   (funct7=0x01, rd=3, rs1=0)
-    // word1: VDOT8   acc[3] += dot8(x1, x2)
-    // word2: VDOT8   acc[3] += dot8(x1, x2)
-    // word3: VDOT8   acc[3] += dot8(x1, x2)
-    // word4: MOV_A2G x7 <- acc[3]   (funct7=0x02, rd=7, rs1=3)
-    model.instruction_memory().write(0, r_type(isa::FUNCT7_MOV_G2A, 0, 0, 0, 3, isa::OP_VDOT8));
-    model.instruction_memory().write(1, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 3, isa::OP_VDOT8));
-    model.instruction_memory().write(2, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 3, isa::OP_VDOT8));
-    model.instruction_memory().write(3, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 3, isa::OP_VDOT8));
-    model.instruction_memory().write(4, r_type(isa::FUNCT7_MOV_A2G, 0, 3, 0, 7, isa::OP_VDOT8));
-
-    model.execute(0, 0);   // MOV_G2A: acc[3] = x0 = 0
-    REQUIRE(model.accumulator_file().read(0, 0, 3) == 0);
-
-    model.execute(0, 4);   // VDOT8
-    model.execute(0, 8);   // VDOT8
-    model.execute(0, 12);  // VDOT8
-    auto readout = model.execute(0, 16);  // MOV_A2G x7 <- acc[3]
-
-    // Independent reference: one VDOT8 = (-1*5) + (-2*6) + (3*7) + (4*8) = 36.
-    const int32_t one_dot = (-1 * 5) + (-2 * 6) + (3 * 7) + (4 * 8);
-    REQUIRE(one_dot == 36);
-    const uint32_t expected = static_cast<uint32_t>(3 * one_dot);  // 108
-    REQUIRE(model.accumulator_file().read(0, 0, 3) == expected);
-    REQUIRE(readout.results[0] == expected);
-    REQUIRE(model.register_file().read(0, 0, 7) == expected);
-}
-
-TEST_CASE("Functional: VDOT8 accumulator index masks to low 4 bits", "[functional]") {
-    // Spec §7.1: rd=17 aliases acc[1] (rd[3:0]). The MOV_A2G readout uses the
-    // masked index too, so reading acc[1] must observe the accumulation.
-    auto config = make_config();
-    config.kernel_args[0] = 0x01010101;  // r1 = [1,1,1,1]
-    config.kernel_args[1] = 0x01010101;  // r2 = [1,1,1,1]; dot = 4
-    FunctionalModel model(config);
-
-    // VDOT8 rd=17 -> acc[1] (17 & 0xF == 1).
-    model.instruction_memory().write(0, r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 17, isa::OP_VDOT8));
-    model.execute(0, 0);
-    // The accumulation lands in the masked index 1.
-    REQUIRE(model.accumulator_file().read(0, 0, 1) == 4);
-    // The UN-masked index 17 is out of range and never written; index 0 (a
-    // neighbor) stays zero — only acc[1] was touched.
-    REQUIRE(model.accumulator_file().read(0, 0, 0) == 0);
-    REQUIRE(model.accumulator_file().read(0, 0, 2) == 0);
-    // No GPRF write occurs at all (has_rd==false). GPR x17 is untouched.
-    REQUIRE(model.register_file().read(0, 0, 17) == 0);
-}
-
-TEST_CASE("Functional: MOV_G2A leaves the source GPRF register and acc isolation",
-          "[functional]") {
-    // MOV_G2A acc[5] <- x1 copies a GPRF value into the accumulator file; GPR
-    // x5 (which shares the index but a different file) must be untouched.
-    auto config = make_config();
-    config.kernel_args[0] = 0x000000AB;  // x1 = 0xAB
-    FunctionalModel model(config);
-
-    model.instruction_memory().write(0, r_type(isa::FUNCT7_MOV_G2A, 0, 1, 0, 5, isa::OP_VDOT8));
-    model.execute(0, 0);
-    REQUIRE(model.accumulator_file().read(0, 0, 5) == 0xAB);
-    REQUIRE(model.register_file().read(0, 0, 5) == 0);  // GPR x5 untouched
-    REQUIRE(model.register_file().read(0, 0, 1) == 0xAB);  // source preserved
+    REQUIRE(evt.decoded.type == InstructionType::TWAIT);
+    // No GPRF/TMEM state change; nothing to assert beyond "did not throw or panic".
+    REQUIRE_FALSE(model.is_panicked());
 }
 
 TEST_CASE("Functional: TLOOKUP", "[functional]") {

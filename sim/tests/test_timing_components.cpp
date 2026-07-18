@@ -14,6 +14,7 @@
 #include "gpu_sim/timing/multiply_unit.h"
 #include "gpu_sim/timing/operand_collector.h"
 #include "gpu_sim/timing/scoreboard.h"
+#include "gpu_sim/timing/tensor_unit.h"
 #include "gpu_sim/timing/tlookup_unit.h"
 #include "gpu_sim/timing/warp_scheduler.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
@@ -366,13 +367,13 @@ TEST_CASE("BranchPredictor: backward branches taken, forward branches not taken"
     REQUIRE_FALSE(jalr_prediction.predicted_taken);
 }
 
-TEST_CASE("OperandCollector: VDOT8 gathers in one cycle like a standard op",
+TEST_CASE("OperandCollector: TMMA gathers in one cycle like a standard op",
           "[timing][operand_collector]") {
-    // Timing claim T1 (spec §2.2/§4.4): VDOT8's accumulator comes from the
-    // separate accumulator file, so it reads only rs1/rs2 from the GPRF and
-    // completes operand collection in 1 cycle — NOT the old 2-cycle 3-operand
-    // gather. This test fails if the operand collector still serialized VDOT8
-    // into two cycles (output absent after the first evaluate()).
+    // Timing claim T1 (spec §2.2/§4.4): TMMA reads its weight base through the
+    // rd-field mux on the existing two-source gather path (rs1 + the rd field
+    // reinterpreted as source #2) -- no third GPRF port, no second gather
+    // cycle. This test fails if the operand collector serialized TMMA into
+    // two cycles (output absent after the first evaluate()).
     Stats stats;
     OperandCollector opcoll(stats);
 
@@ -392,20 +393,22 @@ TEST_CASE("OperandCollector: VDOT8 gathers in one cycle like a standard op",
 
     opcoll.reset();
 
-    // VDOT8 must behave identically: output present and slot free after the
-    // SINGLE first evaluate()/commit(). If the gather were still 2 cycles, the
-    // output would be absent and current_busy() still asserted here.
-    auto vdot_issue = make_issue_output(r_type(isa::FUNCT7_VDOT8, 2, 1, 0x0, 5, isa::OP_VDOT8));
-    opcoll.accept(vdot_issue);
+    // TMMA must behave identically: output present and slot free after the
+    // SINGLE first evaluate()/commit(). If the gather needed a second cycle,
+    // the output would be absent and current_busy() still asserted here.
+    auto tmma_issue = make_issue_output(
+        i_type(/*imm=tmem_row*/ 3, /*rs1=a_base*/ 1, isa::FUNCT3_TMMA_LO,
+               /*rd_field=b_base*/ 2, isa::OP_TENSOR));
+    opcoll.accept(tmma_issue);
     opcoll.commit();
     REQUIRE(opcoll.current_busy());
     opcoll.evaluate();
     opcoll.commit();
     REQUIRE(opcoll.current_output().has_value());   // produced after ONE cycle
     REQUIRE_FALSE(opcoll.current_busy());            // slot free after ONE cycle
-    // The handed-off op is still a VDOT8 (accum-destined, target ACCUM unit).
-    REQUIRE(opcoll.current_output()->decoded.type == InstructionType::VDOT8);
-    REQUIRE(opcoll.current_output()->decoded.target_unit == ExecUnit::ACCUM);
+    // The handed-off op is still a TMMA (off-arbiter, target TENSOR unit).
+    REQUIRE(opcoll.current_output()->decoded.type == InstructionType::TMMA);
+    REQUIRE(opcoll.current_output()->decoded.target_unit == ExecUnit::TENSOR);
 }
 
 TEST_CASE("ALUUnit: accepted work produces one-cycle writeback", "[timing]") {
@@ -481,7 +484,7 @@ TEST_CASE("MultiplyUnit: consecutive results drain through the pipeline register
 
 TEST_CASE("MultiplyUnit: 3-stage pipelined throughput (II=1)",
           "[timing]") {
-    // Spec §4.5: multiply/VDOT8 is "pipelined; accepts new op every cycle" with
+    // Spec §4.5: multiply is "pipelined; accepts new op every cycle" with
     // parameterizable STAGES (default 3). A unit that accepted every cycle but
     // was not actually pipelined would serialize — the second op's result would
     // appear at cycle 2*STAGES instead of STAGES+1. This binds both the II=1
@@ -609,6 +612,85 @@ TEST_CASE("DivideUnit: compute-busy across the iteration window; FIFO holds the 
     div.commit();
     REQUIRE_FALSE(div.current_busy());
     REQUIRE_FALSE(div.current_has_result());
+}
+
+TEST_CASE("TensorUnit: accept pushes into the FIFO; current_busy reflects occupancy",
+          "[timing][tensor]") {
+    Stats stats;
+    TensorUnit tensor(/*array_dim=*/16, /*fifo_depth=*/4, stats);
+
+    DispatchInput input;
+    input.decoded.type = InstructionType::TMMA;
+    input.warp_id = 2;
+
+    REQUIRE_FALSE(tensor.current_busy());
+    REQUIRE(tensor.current_fifo_size() == 0);
+
+    tensor.accept(input, 0);
+    // accept() writes only the staged slot; commit() latches it (mirroring
+    // DivideUnit::accept()'s own test pattern above).
+    tensor.commit();
+
+    REQUIRE(tensor.current_busy());
+    REQUIRE(tensor.current_fifo_size() == 1);
+    REQUIRE(tensor.current_fifo_pushes() == 1);
+    // TENSOR never presents at the writeback arbiter (spec §4.6.1, §4.7).
+    REQUIRE_FALSE(tensor.current_has_result());
+}
+
+TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter "
+          "at the pinned cycle",
+          "[timing][tensor]") {
+    // Spec §4.6.1's pinned timing constants (array_dim=16): a TMMA's last
+    // output row commits at weight_start + 2*array_dim + 1 = weight_start +
+    // 33. From a cold start, the streamer must also acquire SMEM ownership
+    // (§5.7) -- a one-cycle REGISTERED handoff (request this cycle, commit
+    // true, stream starts next cycle) -- so the very first TMMA's weight
+    // stream actually begins one logical cycle later than an already-owned
+    // streamer would. With accept() landing before any evaluate() (logical
+    // cycle 0), ownership is requested on logical cycle 1 and granted
+    // (committed) for logical cycle 2, so weight_start = 2 and completion =
+    // 2 + 33 = 35 -- i.e. the 35th evaluate()/commit() pair after accept().
+    Stats stats;
+    Scoreboard scoreboard;
+    TensorUnit tensor(/*array_dim=*/16, /*fifo_depth=*/4, stats);
+    tensor.set_scoreboard(&scoreboard);
+
+    constexpr WarpId kWarp = 2;
+    scoreboard.seed_next();
+    scoreboard.increment_outstanding_tensor(kWarp);
+    scoreboard.commit();
+    REQUIRE(scoreboard.current_outstanding_tensor(kWarp) == 1);
+
+    DispatchInput input;
+    input.decoded.type = InstructionType::TMMA;
+    input.warp_id = kWarp;
+    tensor.accept(input, 0);
+    tensor.commit();
+
+    for (uint32_t cycle = 1; cycle <= 34; ++cycle) {
+        scoreboard.seed_next();
+        tensor.evaluate();
+        tensor.commit();
+        // TensorUnit::commit() stages the decrement into the scoreboard's
+        // next_ slot (a plain Reg -- no committed twin surfaces until this
+        // commit() runs), mirroring TimingModel's own per-tick
+        // scoreboard_.commit() call.
+        scoreboard.commit();
+        REQUIRE(tensor.current_busy());
+        REQUIRE(scoreboard.current_outstanding_tensor(kWarp) == 1);
+    }
+
+    // The 35th evaluate()/commit() observes the completion and stages the
+    // backward counter-decrement wire; commit() applies it.
+    scoreboard.seed_next();
+    tensor.evaluate();
+    tensor.commit();
+    scoreboard.commit();
+
+    REQUIRE_FALSE(tensor.current_busy());
+    REQUIRE(scoreboard.current_outstanding_tensor(kWarp) == 0);
+    REQUIRE(stats.tensor_mma_count == 1);
 }
 
 // Binds claim #1 (TLOOKUP latency = 17 cycles, spec §2.3 / §4.5).

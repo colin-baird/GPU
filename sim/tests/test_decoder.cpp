@@ -259,81 +259,123 @@ TEST_CASE("Decoder: FENCE is NOP", "[decoder]") {
     REQUIRE(d.num_src_regs == 0);
 }
 
-TEST_CASE("Decoder: VDOT8", "[decoder]") {
-    // VDOT8 rd, x1, x2: R-type, opcode=0001011, funct7=0x00, funct3=0.
-    // Spec §2.2: rd is REINTERPRETED as the accumulator index (rd[3:0]); VDOT8
-    // reads/writes the accumulator file and NO GPRF rd. It reads exactly two
-    // GPRF operands (rs1, rs2) so it gathers in a single operand-collect cycle.
-    // VDOT8 runs on the dedicated ACCUM execution unit.
-    uint32_t instr = r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 5, isa::OP_VDOT8);
+TEST_CASE("Decoder: TMMA.LO field mux -- rs2 is the rd field, not a GPRF dest",
+          "[decoder][tensor]") {
+    // TMMA.LO rd, rs1, imm12: I-type, opcode=OP_TENSOR, funct3=FUNCT3_TMMA_LO.
+    // Spec §2.2/§4.4: rs1 names a_base; the rd FIELD is read as a source
+    // (b_base) via decode's field mux, routed onto d.rs2 -- NOT a GPRF
+    // destination. Use distinct rs1/rd field values to catch a decoder that
+    // accidentally aliases them.
+    uint32_t instr = i_type(4, /*rs1=*/9, isa::FUNCT3_TMMA_LO, /*rd field=*/21, isa::OP_TENSOR);
     auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::VDOT8);
-    REQUIRE(d.target_unit == ExecUnit::ACCUM);
-    REQUIRE(d.has_rd == false);          // accumulator-destined, not a GPRF write
-    REQUIRE(d.num_src_regs == 2);        // rs1, rs2 from the GPRF (2-port gather)
-    REQUIRE(d.reads_accum == true);      // RAW on the accumulator
-    REQUIRE(d.writes_accum == true);     // WAW on the accumulator
-    REQUIRE(d.accum_index == 5);         // rd[3:0]
-    REQUIRE(d.rs1 == 1);
-    REQUIRE(d.rs2 == 2);
+    REQUIRE(d.type == InstructionType::TMMA);
+    REQUIRE(d.target_unit == ExecUnit::TENSOR);
+    REQUIRE(d.has_rd == false);      // no GPRF write -- rd field is a source
+    REQUIRE(d.num_src_regs == 2);    // rs1 + the rd-field-as-rs2 mux, 1 cycle
+    REQUIRE(d.rs1 == 9);
+    REQUIRE(d.rs2 == 21);            // the rd field's bits, muxed onto rs2
+    REQUIRE(d.tmem_row == 4);
+    REQUIRE(d.tmma_hi == false);
 }
 
-TEST_CASE("Decoder: VDOT8 accumulator index masks to low 4 bits", "[decoder]") {
-    // Spec §2.2/§7.1: only rd[3:0] selects the accumulator; bit 4 is reserved.
-    // rd=17 (0b10001) must alias accumulator index 1.
-    uint32_t instr = r_type(isa::FUNCT7_VDOT8, 2, 1, 0, 17, isa::OP_VDOT8);
+TEST_CASE("Decoder: TMMA.HI selects the HI half", "[decoder][tensor]") {
+    uint32_t instr = i_type(10, /*rs1=*/2, isa::FUNCT3_TMMA_HI, /*rd field=*/3, isa::OP_TENSOR);
     auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::VDOT8);
-    REQUIRE(d.accum_index == 1);
+    REQUIRE(d.type == InstructionType::TMMA);
+    REQUIRE(d.target_unit == ExecUnit::TENSOR);
     REQUIRE(d.has_rd == false);
-    REQUIRE(d.writes_accum == true);
+    REQUIRE(d.num_src_regs == 2);
+    REQUIRE(d.rs1 == 2);
+    REQUIRE(d.rs2 == 3);
+    REQUIRE(d.tmem_row == 10);
+    REQUIRE(d.tmma_hi == true);
 }
 
-TEST_CASE("Decoder: MOV_G2A", "[decoder]") {
-    // MOV_G2A rd, rs1: funct7=0x01. acc[rd[3:0]] <- gpr[rs1]. Executes on the
-    // ACCUM unit; writes the accumulator (no GPRF write), reads one GPRF operand.
-    uint32_t instr = r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0, 6, isa::OP_VDOT8);
+TEST_CASE("Decoder: TMMA tmem_row with imm bit 11 set is NOT sign-extended",
+          "[decoder][tensor]") {
+    // Row indices are raw (zero-extended) 12-bit values, even though imm_i()
+    // sign-extends internally. imm=2049 (0x801) has bit 11 set, so a decoder
+    // that forgot to re-mask to 0xFFF after imm_i() would produce a huge
+    // negative-looking value instead of row 2049.
+    uint32_t instr = i_type(2049, 1, isa::FUNCT3_TMMA_LO, 2, isa::OP_TENSOR);
     auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::MOV_G2A);
-    REQUIRE(d.target_unit == ExecUnit::ACCUM);
-    REQUIRE(d.has_rd == false);          // accumulator-destined
-    REQUIRE(d.num_src_regs == 1);        // rs1 from the GPRF
-    REQUIRE(d.reads_accum == false);
-    REQUIRE(d.writes_accum == true);
-    REQUIRE(d.accum_index == 6);         // rd[3:0]
-    REQUIRE(d.rs1 == 3);
+    REQUIRE(d.type == InstructionType::TMMA);
+    REQUIRE(d.tmem_row == 2049);
+
+    // The all-ones 12-bit value (row 4095, the top of the imm12 range).
+    uint32_t instr_max = i_type(4095, 1, isa::FUNCT3_TMMA_LO, 2, isa::OP_TENSOR);
+    REQUIRE(Decoder::decode(instr_max).tmem_row == 4095);
 }
 
-TEST_CASE("Decoder: MOV_G2A accumulator index masks to low 4 bits", "[decoder]") {
-    // rd=20 (0b10100) -> acc index 4.
-    uint32_t instr = r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0, 20, isa::OP_VDOT8);
+TEST_CASE("Decoder: TMEMRD is an ordinary ALU GPRF write, no GPRF sources",
+          "[decoder][tensor]") {
+    // TMEMRD rd, imm12: I-type, funct3=FUNCT3_TMEMRD. Real GPRF destination
+    // (rd), no GPRF source operands -- the row is immediate-only.
+    uint32_t instr = i_type(2048, /*rs1=*/0, isa::FUNCT3_TMEMRD, /*rd=*/8, isa::OP_TENSOR);
     auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::MOV_G2A);
-    REQUIRE(d.accum_index == 4);
-}
-
-TEST_CASE("Decoder: MOV_A2G", "[decoder]") {
-    // MOV_A2G rd, rs1: funct7=0x02. gpr[rd] <- acc[rs1[3:0]]. Executes on ALU;
-    // writes the GPRF rd, reads the accumulator (sourced from rs1[3:0]), and
-    // reads NO GPRF source operand.
-    uint32_t instr = r_type(isa::FUNCT7_MOV_A2G, 0, 9, 0, 7, isa::OP_VDOT8);
-    auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::MOV_A2G);
+    REQUIRE(d.type == InstructionType::TMEM_READ);
     REQUIRE(d.target_unit == ExecUnit::ALU);
-    REQUIRE(d.has_rd == true);           // GPRF rd
-    REQUIRE(d.rd == 7);
-    REQUIRE(d.num_src_regs == 0);        // source is the accumulator, not the GPRF
-    REQUIRE(d.reads_accum == true);
-    REQUIRE(d.writes_accum == false);
-    REQUIRE(d.accum_index == 9);         // rs1[3:0]
+    REQUIRE(d.has_rd == true);
+    REQUIRE(d.rd == 8);
+    REQUIRE(d.num_src_regs == 0);
+    REQUIRE(d.tmem_row == 2048);  // bit 11 set: catches sign-extension bugs
 }
 
-TEST_CASE("Decoder: MOV_A2G accumulator index masks to low 4 bits", "[decoder]") {
-    // rs1=18 (0b10010) -> acc index 2.
-    uint32_t instr = r_type(isa::FUNCT7_MOV_A2G, 0, 18, 0, 7, isa::OP_VDOT8);
+TEST_CASE("Decoder: TMEMZ has no operands, targets TENSOR", "[decoder][tensor]") {
+    uint32_t instr = i_type(7, 0, isa::FUNCT3_TMEMZ, 0, isa::OP_TENSOR);
     auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::MOV_A2G);
-    REQUIRE(d.accum_index == 2);
+    REQUIRE(d.type == InstructionType::TMEM_ZERO);
+    REQUIRE(d.target_unit == ExecUnit::TENSOR);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 0);
+    REQUIRE(d.tmem_row == 7);
+}
+
+TEST_CASE("Decoder: TWAIT imm=0 is valid, issue-consumed on SYSTEM", "[decoder][tensor]") {
+    uint32_t instr = i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::TWAIT);
+    REQUIRE(d.target_unit == ExecUnit::SYSTEM);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 0);
+    REQUIRE(d.imm == 0);
+}
+
+TEST_CASE("Decoder: TWAIT with nonzero imm is INVALID (v1 requires imm=0)",
+          "[decoder][tensor]") {
+    // Spec §2.5: v1 requires imm12 == 0; reserved for a future partial
+    // wait_group(N). Any nonzero value must decode as illegal.
+    REQUIRE(Decoder::decode(i_type(1, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(i_type(-1, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(i_type(4095, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR)).type
+            == InstructionType::INVALID);
+}
+
+TEST_CASE("Decoder: custom-0 (OP_TENSOR) reserved funct3 0x5-0x7 is invalid",
+          "[decoder][tensor]") {
+    REQUIRE(Decoder::decode(i_type(0, 1, 0x5, 2, isa::OP_TENSOR)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(i_type(0, 1, 0x6, 2, isa::OP_TENSOR)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(i_type(0, 1, 0x7, 2, isa::OP_TENSOR)).type
+            == InstructionType::INVALID);
+}
+
+TEST_CASE("Decoder: TMEMLD (custom-2 funct3=0x3, the freed SHLDA slot)",
+          "[decoder][tensor]") {
+    // TMEMLD rs1, imm12: I-type on custom-2. Unlike SHLD the immediate is NOT
+    // added to the address -- rs1 alone is the SMEM byte base, imm12 is
+    // entirely the TMEM row. Routes to ExecUnit::TENSOR, not LDST.
+    uint32_t instr = i_type(12, /*rs1=*/4, isa::FUNCT3_TMEMLD, /*rd unused*/0, isa::OP_SHLD);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::TMEM_LOAD);
+    REQUIRE(d.target_unit == ExecUnit::TENSOR);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 1);
+    REQUIRE(d.rs1 == 4);
+    REQUIRE(d.tmem_row == 12);
 }
 
 TEST_CASE("Decoder: TLOOKUP", "[decoder]") {
@@ -349,43 +391,17 @@ TEST_CASE("Decoder: TLOOKUP", "[decoder]") {
     REQUIRE(d.rs1 == 1);
 }
 
-TEST_CASE("Decoder: custom-0 reserved funct7 is invalid", "[decoder]") {
-    // Spec §2.2.1: funct7 0x00/0x01/0x02 are VDOT8/MOV_G2A/MOV_A2G; ALL other
-    // funct7 values under opcode 0x0b are reserved and decode as illegal.
-    // funct7=0x01 is now MOV_G2A (a valid instruction), so the INVALID case
-    // must use funct7 >= 0x03.
-    REQUIRE(Decoder::decode(r_type(0x03, 2, 1, 0, 5, isa::OP_VDOT8)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(r_type(0x20, 2, 1, 0, 5, isa::OP_VDOT8)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(r_type(0x7F, 2, 1, 0, 5, isa::OP_VDOT8)).type
-            == InstructionType::INVALID);
-}
-
-TEST_CASE("Decoder: custom-0 nonzero funct3 is invalid", "[decoder]") {
-    // Spec §2.2.1: all three custom-0 instructions use funct3=000; any other
-    // funct3 is reserved/illegal even with a defined funct7.
-    REQUIRE(Decoder::decode(r_type(isa::FUNCT7_VDOT8, 2, 1, 0x1, 5, isa::OP_VDOT8)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(r_type(isa::FUNCT7_MOV_G2A, 0, 3, 0x4, 6, isa::OP_VDOT8)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(r_type(isa::FUNCT7_MOV_A2G, 0, 9, 0x7, 7, isa::OP_VDOT8)).type
-            == InstructionType::INVALID);
-}
-
 TEST_CASE("Decoder: BARRIER (custom-2 funct3=0x0)", "[decoder][barrier]") {
     // BARRIER: all-warp synchronization on the custom-2 opcode (shared with
-    // SHLD), funct3=0x0. No operands and no GPRF/memory effect; routed to
-    // ExecUnit::SYSTEM so the scheduler treats it as a control op consumed at
-    // issue rather than dispatching it to a datapath unit.
+    // SHLD/TMEMLD), funct3=0x0. No operands and no GPRF/memory effect; routed
+    // to ExecUnit::SYSTEM so the scheduler treats it as a control op consumed
+    // at issue rather than dispatching it to a datapath unit.
     uint32_t instr = i_type(0, 0, isa::FUNCT3_BARRIER, 0, isa::OP_SHLD);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::BARRIER);
     REQUIRE(d.target_unit == ExecUnit::SYSTEM);
     REQUIRE(d.has_rd == false);
     REQUIRE(d.num_src_regs == 0);
-    REQUIRE(d.reads_accum == false);
-    REQUIRE(d.writes_accum == false);
 }
 
 TEST_CASE("Decoder: custom-2 SHLD still decodes after the funct3 split", "[decoder][barrier]") {
@@ -403,7 +419,7 @@ TEST_CASE("Decoder: custom-2 SHLD still decodes after the funct3 split", "[decod
 }
 
 TEST_CASE("Decoder: custom-2 undefined funct3 is invalid", "[decoder][barrier]") {
-    // funct3 0x0 (BARRIER), 0x2 (SHLD), and 0x3 (SHLDA) are defined on
+    // funct3 0x0 (BARRIER), 0x2 (SHLD), and 0x3 (TMEMLD) are defined on
     // custom-2; the rest are reserved (future sub-word widths) and decode as
     // INVALID.
     REQUIRE(Decoder::decode(i_type(0, 0, 0x1, 0, isa::OP_SHLD)).type
@@ -414,46 +430,17 @@ TEST_CASE("Decoder: custom-2 undefined funct3 is invalid", "[decoder][barrier]")
             == InstructionType::INVALID);
 }
 
-TEST_CASE("Decoder: SHLDA (custom-2 funct3=0x3)", "[decoder][shared_accum]") {
-    // SHLDA: acc[rd&0xF] <- shmem[rs1 + imm_i]. I-type encoding (rs1 + imm_i),
-    // GPR-only addressing. The destination is the accumulator file (not the
-    // GPRF): has_rd=false, writes_accum=true, accum_index = rd & 0xF. Only rs1
-    // is a GPRF source (num_src_regs=1). rd=0x17 -> accum_index 0x7.
-    uint32_t instr = i_type(64, 3, isa::FUNCT3_SHA, 0x17, isa::OP_SHLD);
-    auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::SHARED_LOAD_ACCUM);
-    REQUIRE(d.target_unit == ExecUnit::LDST);
-    REQUIRE(d.has_rd == false);
-    REQUIRE(d.writes_accum == true);
-    REQUIRE(d.reads_accum == false);
-    REQUIRE(d.accum_index == 0x7);
-    REQUIRE(d.num_src_regs == 1);
-    REQUIRE(d.imm == 64);
-    REQUIRE(d.rs1 == 3);
+TEST_CASE("Decoder: custom-3 funct3=0x3 (the deleted SHSTA slot) is invalid",
+          "[decoder][shared_reserved]") {
+    // Spec §2.2.1/§2.4: SHSTA is deleted with NO replacement -- there is no
+    // TMEM->SMEM store path. custom-3 funct3=0x3 must decode as reserved.
+    REQUIRE(Decoder::decode(s_type(0, 0, 0, 0x3, isa::OP_SHST)).type
+            == InstructionType::INVALID);
 }
 
-TEST_CASE("Decoder: SHSTA (custom-3 funct3=0x3)", "[decoder][shared_accum]") {
-    // SHSTA: shmem[rs1 + imm_s] <- acc[rs2&0xF]. S-type encoding (rs1 + imm_s),
-    // GPR-only addressing. The store data comes from the accumulator file: the
-    // rs2 field is reinterpreted as the accumulator index (low 4 bits), NOT a
-    // GPRF source, so reads_accum=true and num_src_regs=1 (rs1 base only).
-    // rs2=0x1A -> accum_index 0xA. has_rd=false (a store produces no writeback).
-    uint32_t instr = s_type(32, 0x1A, 5, isa::FUNCT3_SHA, isa::OP_SHST);
-    auto d = Decoder::decode(instr);
-    REQUIRE(d.type == InstructionType::SHARED_STORE_ACCUM);
-    REQUIRE(d.target_unit == ExecUnit::LDST);
-    REQUIRE(d.has_rd == false);
-    REQUIRE(d.reads_accum == true);
-    REQUIRE(d.writes_accum == false);
-    REQUIRE(d.accum_index == 0xA);
-    REQUIRE(d.num_src_regs == 1);
-    REQUIRE(d.imm == 32);
-    REQUIRE(d.rs1 == 5);
-}
-
-TEST_CASE("Decoder: custom-3 undefined funct3 is invalid", "[decoder][shared_accum]") {
-    // funct3 0x2 (SHST) and 0x3 (SHSTA) are defined on custom-3; the rest are
-    // reserved (future sub-word widths) and decode as INVALID.
+TEST_CASE("Decoder: custom-3 undefined funct3 is invalid", "[decoder][shared_reserved]") {
+    // Only funct3 0x2 (SHST) is defined on custom-3; the rest are reserved
+    // (including the former SHSTA slot, 0x3) and decode as INVALID.
     REQUIRE(Decoder::decode(s_type(0, 0, 0, 0x0, isa::OP_SHST)).type
             == InstructionType::INVALID);
     REQUIRE(Decoder::decode(s_type(0, 0, 0, 0x1, isa::OP_SHST)).type

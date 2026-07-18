@@ -44,6 +44,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         out << "  Unit-busy stall:         " << unit_busy_total << "\n";
         out << "  Writeback-contention:    " << wb_contention_total << "\n";
         out << "  LDST FIFO-full stall:    " << scheduler_ldst_fifo_full_stall_cycles << "\n";
+        out << "  Tensor FIFO-full stall:  " << tensor_fifo_full_stall_cycles << "\n";
+        out << "  TWAIT stall:             " << twait_stall_cycles << "\n";
     }
     out << "Barrier arrivals:          " << barrier_arrivals << "\n";
     out << "Barrier releases:          " << barrier_releases << "\n";
@@ -67,7 +69,6 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     print_unit("DIV    ", div_stats);
     print_unit("LD/ST  ", ldst_stats);
     print_unit("TLOOKUP", tlookup_stats);
-    print_unit("ACCUM  ", accum_stats);
     out << "\n";
 
     out << "--- Memory System ---\n";
@@ -135,9 +136,14 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     }
     out << "\n";
 
+    out << "--- Tensor Core ---\n";
+    out << "TMMA completions:          " << tensor_mma_count << "\n";
+    out << "Tile-active cycles:        " << tensor_tile_cycles << "\n";
+    out << "Streamer SMEM-blocked cyc.:" << tensor_stream_smem_blocked_cycles << "\n";
+    out << "\n";
+
     out << "--- Writeback ---\n";
     out << "Fixed WB preempted cycles: " << fixed_writeback_preempted_cycles << "\n";
-    out << "Accum WB preempted cycles: " << accum_writeback_preempted_cycles << "\n";
     out << "Divide opportunistic drains: " << divide_opportunistic_drain_count << "\n";
     out << "Divide reserved-slot drains: " << divide_reserved_drain_count << "\n";
     out << "Divide completion-FIFO max occupancy: "
@@ -182,6 +188,9 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
                         scheduler_writeback_contention_stall_cycles);
         out << "  \"scheduler_ldst_fifo_full_stall_cycles\": "
             << scheduler_ldst_fifo_full_stall_cycles << ",\n";
+        out << "  \"tensor_fifo_full_stall_cycles\": "
+            << tensor_fifo_full_stall_cycles << ",\n";
+        out << "  \"twait_stall_cycles\": " << twait_stall_cycles << ",\n";
     }
     out << "  \"barrier_arrivals\": " << barrier_arrivals << ",\n";
     out << "  \"barrier_releases\": " << barrier_releases << ",\n";
@@ -196,7 +205,6 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     emit_unit("div", div_stats);
     emit_unit("ldst", ldst_stats);
     emit_unit("tlookup", tlookup_stats);
-    emit_unit("accum", accum_stats);
 
     // Memory system
     out << "  \"cache_hits\": " << cache_hits << ",\n";
@@ -243,11 +251,15 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     }
     out << "],\n";
 
+    // Tensor core
+    out << "  \"tensor_mma_count\": " << tensor_mma_count << ",\n";
+    out << "  \"tensor_tile_cycles\": " << tensor_tile_cycles << ",\n";
+    out << "  \"tensor_stream_smem_blocked_cycles\": "
+        << tensor_stream_smem_blocked_cycles << ",\n";
+
     // Writeback
     out << "  \"fixed_writeback_preempted_cycles\": "
         << fixed_writeback_preempted_cycles << ",\n";
-    out << "  \"accum_writeback_preempted_cycles\": "
-        << accum_writeback_preempted_cycles << ",\n";
     out << "  \"divide_opportunistic_drain_count\": "
         << divide_opportunistic_drain_count << ",\n";
     out << "  \"divide_reserved_drain_count\": "

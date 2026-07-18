@@ -13,7 +13,7 @@
 #include "gpu_sim/timing/operand_collector.h"
 #include "gpu_sim/timing/alu_unit.h"
 #include "gpu_sim/timing/multiply_unit.h"
-#include "gpu_sim/timing/accum_unit.h"
+#include "gpu_sim/timing/tensor_unit.h"
 #include "gpu_sim/timing/divide_unit.h"
 #include "gpu_sim/timing/tlookup_unit.h"
 #include "gpu_sim/timing/ldst_unit.h"
@@ -64,6 +64,14 @@ private:
 
     bool pipeline_drained() const;
     bool execution_units_drained() const;
+    // True iff every warp's outstanding-tensor counter (spec sec 4.3, 8) is
+    // zero. Consulted by both drain queries so a program can never finish
+    // with an in-flight TMMA/TMEMLD/TMEMZ whose completion (and backward
+    // counter-decrement) hasn't yet fired, even though the tensor
+    // orchestrator's own FIFO may already report empty (the FIFO pop and
+    // the counter decrement are the SAME event, but the two drain queries
+    // must not race a same-cycle completion).
+    bool tensor_counters_drained() const;
     void discard_writeback_results();
     bool all_warps_done() const;
     // Dedicated ungated commit pass for cross-stage FIFOs. Sequenced in
@@ -109,10 +117,11 @@ private:
     // Execution units
     std::unique_ptr<ALUUnit> alu_;
     std::unique_ptr<MultiplyUnit> mul_;
-    // The ACCUM execution unit (VDOT8 / MOV_G2A): the sole fixed-latency
-    // accumulator-file writer. Retires on the writeback arbiter's separate
-    // accumulator port; reserves no GPRF writeback-bitmap slot.
-    std::unique_ptr<AccumUnit> accum_;
+    // The tensor orchestrator (TMMA / TMEMLD / TMEMZ): a FIFO of queued
+    // TMEM-writing ops driving the 16x16 weight-stationary systolic array
+    // and its SMEM streamer (spec sec 4.6.1). Off-arbiter -- it is the sole
+    // TMEM writer and is NOT registered as a writeback-arbiter source.
+    std::unique_ptr<TensorUnit> tensor_;
     std::unique_ptr<DivideUnit> div_;
     std::unique_ptr<TLookupUnit> tlookup_;
     std::unique_ptr<LdStUnit> ldst_;

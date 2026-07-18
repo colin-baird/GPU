@@ -504,9 +504,9 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST) == 0);
 
     // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 34 dominates,
-    // so the length is 1 + 34 = 35. (The ACCUM unit — VDOT8 / MOV_G2A — has
-    // offset 0 and is NOT part of the bitmap max(): it retires on the separate
-    // accumulator port and reserves no GPRF slot.)
+    // so the length is 1 + 34 = 35. (The TENSOR orchestrator has offset 0 and
+    // is NOT part of the bitmap max(): TMMA/TMEMLD/TMEMZ are entirely
+    // off-arbiter and reserve no GPRF slot at all.)
     const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages);
     const uint32_t mul_off = compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, kMulPipelineStages);
     const uint32_t div_off = compute_issue_to_writeback_offset(ExecUnit::DIVIDE, kMulPipelineStages);

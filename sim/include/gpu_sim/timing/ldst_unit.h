@@ -17,14 +17,6 @@ struct AddrGenFIFOEntry {
     uint8_t dest_reg = 0;
     bool is_load = false;
     bool is_store = false;
-    // Accumulator-file destination carried through the AGU for SHLDA. When
-    // writes_accum is set the SharedMemoryUnit builds an accumulator-destined
-    // writeback (route_dest(true, 0, accum_index)) instead of a GPRF load, and
-    // the arbiter retires it on the separate accumulator port. SHSTA leaves
-    // writes_accum false (a store produces no writeback). Populated from
-    // input.decoded in LdStUnit::accept().
-    bool writes_accum = false;
-    uint8_t accum_index = 0;
     TraceEvent trace;  // Contains addresses, store data, etc.
     uint64_t issue_cycle = 0;
 };

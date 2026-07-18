@@ -73,19 +73,11 @@ uint32_t encode_tlookup(uint32_t rd, uint32_t rs1, int32_t imm) {
 uint32_t encode_lw(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_LW, rd, isa::OP_LOAD);
 }
-uint32_t encode_vdot8(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    // Spec §2.2/§4.4: VDOT8 reads only rs1/rs2 from the GPRF (num_src_regs==2);
-    // its accumulator (rd[3:0]) comes from the separate accumulator file, so it
-    // gathers in ONE operand-collector cycle, like a plain MUL.
-    return r_type(isa::FUNCT7_VDOT8, rs2, rs1, 0x0, rd, isa::OP_VDOT8);
-}
-uint32_t encode_mov_g2a(uint32_t rd, uint32_t rs1) {
-    // acc[rd[3:0]] <- gpr[rs1]; executes on the ALU, writes the accumulator.
-    return r_type(isa::FUNCT7_MOV_G2A, 0, rs1, 0x0, rd, isa::OP_VDOT8);
-}
-uint32_t encode_mov_a2g(uint32_t rd, uint32_t rs1) {
-    // gpr[rd] <- acc[rs1[3:0]]; executes on the ALU, writes the GPRF rd.
-    return r_type(isa::FUNCT7_MOV_A2G, 0, rs1, 0x0, rd, isa::OP_VDOT8);
+uint32_t encode_tmemrd(uint32_t rd, int32_t tmem_row) {
+    // TMEMRD rd, imm12(tmem_row): a real GPRF destination, no GPRF sources
+    // (num_src_regs==0). Runs on the ALU (spec §4.6) like an ordinary fixed-
+    // latency op -- the MOV_A2G-on-ALU precedent.
+    return i_type(tmem_row, 0, isa::FUNCT3_TMEMRD, rd, isa::OP_TENSOR);
 }
 uint32_t encode_ecall() {
     return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
@@ -303,16 +295,15 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
     // cost is the same 1 cycle as the other 2-operand ops; the variable execute
     // latency and the reserved-slot drain are covered elsewhere.
     //
-    // VDOT8 (spec §2.2/§4.4) now spends exactly ONE operand-collection cycle —
-    // identical to MUL — because its accumulator is read from the separate
-    // accumulator file, not a third GPRF port. The dest register it writes is
-    // an accumulator (dest_reg forced to 0 on the writeback entry), so it is
-    // captured below by accum_index, not dest_reg 5: VDOT8 is exercised
-    // end-to-end in the dedicated MUL==VDOT8 punchline at the end of this case.
+    // TMEMRD (spec §2.2.1/§4.6) retires as an ordinary ALU-path source with a
+    // normal writeback-bitmap reservation (offset 3, identical to ADDI) --
+    // spent exactly ONE operand-collection cycle (it has no GPRF sources at
+    // all, num_src_regs==0).
     const std::vector<Case> cases = {
         {"ALU/ADDI", encode_addi(5, 0, 7),    ExecUnit::ALU,      1},
         {"MULTIPLY", encode_mul(5, 1, 2),     ExecUnit::MULTIPLY, 1},
         {"TLOOKUP",  encode_tlookup(5, 1, 0), ExecUnit::TLOOKUP,  1},
+        {"TMEMRD",   encode_tmemrd(5, 0),     ExecUnit::ALU,      1},
     };
 
     for (const auto& c : cases) {
@@ -341,30 +332,14 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         REQUIRE(front_span - operand_collect == 1);
     }
 
-    // (4) End-to-end punchline (timing claim T3): VDOT8 and MOV_G2A now run on
-    // the dedicated ACCUM unit, which retires on the separate accumulator
-    // writeback port and reserves NO GPRF writeback-bitmap slot — its
-    // issue->writeback offset is 0 (its real latency is internal to the unit).
-    // The ACCUM unit reuses the multiply pipeline depth, so VDOT8's execute
-    // latency is still the MUL depth; this is exercised at the component level
-    // in test_accumulator_file.cpp. Here we pin the scheduler-side offsets:
-    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::ACCUM) == 0);
+    // (4) End-to-end punchline (timing claim T3): TENSOR (TMMA/TMEMLD/TMEMZ)
+    // is entirely off-arbiter and reserves NO GPRF writeback-bitmap slot at
+    // all -- its issue->writeback offset is 0 (spec §4.6.1/§4.7; its
+    // completion timing is governed by the tensor orchestrator, not a
+    // reserved-slot offset).
+    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::TENSOR) == 0);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::MULTIPLY) ==
             kMulPipelineStages + 2);
-
-    // End-to-end observable: a MOV_A2G reading the VDOT8 accumulator is GPRF-
-    // visible (it writes the GPRF), so we can confirm the whole accumulator
-    // round-trip retires. zero-init acc[5], one VDOT8 into acc[5], read acc[5]
-    // back into x5. The x5 writeback is the MOV_A2G's (observable on the GPRF
-    // port); seeing it proves the VDOT8 accum write cleared the accum-pending
-    // bit so MOV_A2G could issue (the accum RAW resolved). MOV_G2A and VDOT8
-    // both retire on the ACCUM unit; MOV_A2G stays on the ALU.
-    const WbObservation readout = run_and_capture(
-        {encode_mov_g2a(5, 0), encode_vdot8(5, 1, 2), encode_mov_a2g(5, 5),
-         encode_ecall()},
-        /*dest=*/5);
-    REQUIRE(readout.seen);
-    REQUIRE(readout.entry.source_unit == ExecUnit::ALU);  // MOV_A2G runs on ALU
 }
 
 TEST_CASE("Instruction latency: the load pipeline is variable and exceeds the memory latency",

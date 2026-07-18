@@ -36,13 +36,14 @@ const char* to_string(WarpRestReason reason) {
         case WarpRestReason::WAIT_UNIT_DIVIDE:     return "wait_unit_divide";
         case WarpRestReason::WAIT_UNIT_TLOOKUP:    return "wait_unit_tlookup";
         case WarpRestReason::WAIT_UNIT_LDST:       return "wait_unit_ldst";
-        case WarpRestReason::WAIT_UNIT_ACCUM:      return "wait_unit_accum";
+        case WarpRestReason::WAIT_TENSOR_FIFO_FULL:return "wait_tensor_fifo_full";
         case WarpRestReason::WAIT_ROUND_ROBIN:     return "wait_round_robin";
         case WarpRestReason::WAIT_L1_MSHR:         return "wait_l1_mshr";
         case WarpRestReason::WAIT_L1_WRITE_BUFFER: return "wait_l1_write_buffer";
         case WarpRestReason::WAIT_MEMORY_RESPONSE: return "wait_memory_response";
         case WarpRestReason::WAIT_WRITEBACK:       return "wait_writeback";
         case WarpRestReason::WAIT_BARRIER:         return "wait_barrier";
+        case WarpRestReason::WAIT_TWAIT:           return "wait_twait";
         default:                                   return "unknown";
     }
 }

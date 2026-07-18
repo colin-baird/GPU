@@ -33,9 +33,13 @@ public:
     // RESERVED-slot writeback: it reserves a worst-case bitmap slot at issue
     // exactly like a fixed unit, but buffers early-finished results in a
     // completion FIFO that can drain into an idle port ahead of the reserved
-    // slot. ALU/MULTIPLY/TLOOKUP are the fixed-latency units. Priority
-    // lattice: Load (single winner among LDST sources) > {reserved fixed
-    // writeback, due divide} > opportunistic divide drain (see evaluate()).
+    // slot. ALU/MULTIPLY/TLOOKUP are the fixed-latency units (TMEMRD retires
+    // as an ordinary ALU-path source). There is no separate accumulator
+    // port: TMMA/TMEMLD/TMEMZ run on the TENSOR orchestrator, which never
+    // registers here at all -- it is the sole TMEM writer and writes it
+    // directly (spec sec 4.6.1, 4.7). Priority lattice: Load (single winner
+    // among LDST sources) > {reserved fixed writeback, due divide} >
+    // opportunistic divide drain (see evaluate()).
     void add_source(ExecutionUnit* unit);
 
     // The writeback that happened this cycle (for stats/trace).
@@ -59,27 +63,22 @@ public:
 
     // Combinational-backward writeback stall. A single-slot signal, reset
     // at the top of every evaluate(), asserted-blocking polarity. It is true
-    // for the remainder of the cycle in TWO cases:
-    //   1. A load takes the GPRF port while a DUE writeback (a ready fixed unit
-    //      OR a divide whose reserved slot is this cycle) must hold. (A divide
-    //      no longer preempts a fixed unit — it buffers in its completion FIFO
-    //      instead — so a merely-buffered, not-due divide front is not a loser.)
-    //   2. A SHLDA accumulator result (from the SharedMemoryUnit) takes the
-    //      separate accumulator port while the AccumUnit (the fixed-latency
-    //      accum writer) also presents a result — SHLDA wins and the AccumUnit
-    //      must hold. Asserting the GLOBAL stall freezes the whole front-end
-    //      uniformly for one cycle (no dropped issue, no writeback-bitmap drift,
-    //      since bitmap_head_ freezes in lockstep), and the held AccumUnit
-    //      result re-presents next cycle. The SharedMemoryUnit is
-    //      single-in-flight, so this preempts the AccumUnit at most one cycle.
+    // for the remainder of the cycle when a load takes the GPRF port while a
+    // DUE writeback (a ready fixed unit OR a divide whose reserved slot is
+    // this cycle) must hold. (A divide no longer preempts a fixed unit — it
+    // buffers in its completion FIFO instead — so a merely-buffered, not-due
+    // divide front is not a loser.) This is the ONLY writeback-stall source
+    // now that the accumulator port is gone (TMMA/TMEMLD/TMEMZ never present
+    // at this arbiter at all, spec sec 4.6.1/4.7).
     // Every issue/execute stage and OperandCollector reads this at the top of
     // commit() and self-gates; the WarpScheduler reads it at the top of
     // evaluate() (early-return) and also gates commit(). The displaced due
     // writeback retries the next logical cycle. The arbiter is sequenced FIRST
     // in the evaluate sweep so the signal is readable same-cycle by every
-    // consumer. The GPRF reserved-slot drains gate on this signal so a fixed/
-    // divide writeback coinciding with an accum-induced stall is held, not
-    // consumed-then-frozen. COMBINATIONAL backward, `next_` prefix per the
+    // consumer. The GPRF reserved-slot drains gate on this signal (retained
+    // for shape symmetry, though moot now that a load preempt is the only
+    // stall source and those branches are unreached when a load is present).
+    // COMBINATIONAL backward, `next_` prefix per the
     // cross-stage accessor naming discipline. Backed by Wire<bool>; this
     // accessor is a one-line forwarder to wire_.value().
     bool next_writeback_stall() const { return writeback_stall_.value(); }

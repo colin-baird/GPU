@@ -33,7 +33,7 @@ const char* exec_unit_name(ExecUnit unit) {
         case ExecUnit::TLOOKUP:  return "tlookup";
         case ExecUnit::LDST:     return "ldst";
         case ExecUnit::SYSTEM:   return "system";
-        case ExecUnit::ACCUM:    return "accum";
+        case ExecUnit::TENSOR:   return "tensor";
         default:                 return "none";
     }
 }
@@ -47,9 +47,10 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::UNIT_BUSY_DIVIDE:  return WarpRestReason::WAIT_UNIT_DIVIDE;
         case SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP: return WarpRestReason::WAIT_UNIT_TLOOKUP;
         case SchedulerIssueOutcome::UNIT_BUSY_LDST:    return WarpRestReason::WAIT_UNIT_LDST;
-        case SchedulerIssueOutcome::UNIT_BUSY_ACCUM:   return WarpRestReason::WAIT_UNIT_ACCUM;
+        case SchedulerIssueOutcome::UNIT_BUSY_TENSOR:  return WarpRestReason::WAIT_TENSOR_FIFO_FULL;
         case SchedulerIssueOutcome::BRANCH_SHADOW:     return WarpRestReason::WAIT_BRANCH_SHADOW;
         case SchedulerIssueOutcome::AT_BARRIER:        return WarpRestReason::WAIT_BARRIER;
+        case SchedulerIssueOutcome::AT_TWAIT:          return WarpRestReason::WAIT_TWAIT;
         case SchedulerIssueOutcome::READY_NOT_SELECTED:return WarpRestReason::WAIT_ROUND_ROBIN;
         default:                                       return WarpRestReason::NONE;
     }
@@ -177,11 +178,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     fetch_->set_alu(alu_.get());
     decode_->set_alu(alu_.get());
     mul_ = std::make_unique<MultiplyUnit>(config.multiply_pipeline_stages, stats);
-    // The ACCUM unit reuses the multiply pipeline depth so VDOT8 timing is
-    // preserved exactly (MOV_G2A inherits the same depth). A future
-    // accum_pipeline_stages config knob could decouple them since the hardware
-    // uses separate DSPs; reusing the value now keeps the diff focused.
-    accum_ = std::make_unique<AccumUnit>(config.multiply_pipeline_stages, stats);
+    tensor_ = std::make_unique<TensorUnit>(config.tensor_array_dim,
+                                           config.tensor_fifo_depth, stats);
     div_ = std::make_unique<DivideUnit>(stats);
     tlookup_ = std::make_unique<TLookupUnit>(stats);
     ldst_ = std::make_unique<LdStUnit>(config.num_ldst_units,
@@ -225,10 +223,11 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     wb_arbiter_->add_source(mul_.get());
     wb_arbiter_->add_source(div_.get());
     wb_arbiter_->add_source(tlookup_.get());
-    // The ACCUM unit (get_type()==ACCUM). The arbiter classifies it distinctly
-    // (it is the only accum-destined fixed source), so registration order vs
-    // the GPRF/LDST sources is immaterial.
-    wb_arbiter_->add_source(accum_.get());
+    // TENSOR is NOT registered here -- the orchestrator never presents at the
+    // writeback arbiter at all (spec sec 4.6.1, 4.7); it is the sole TMEM
+    // writer and writes TMEM directly. TMEMRD (the one TMEM-adjacent op that
+    // DOES retire on the GPRF port) runs on the ALU and is already covered by
+    // the alu_ source above.
     // The two LDST-typed writeback sources. Registration order encodes the
     // single-winner priority when both present a result on the same cycle:
     // the gather buffer (global loads) wins; the SharedMemoryUnit (shared
@@ -250,9 +249,12 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     mul_->set_operand_collector(opcoll_.get());
     mul_->set_writeback_arbiter(wb_arbiter_.get());
     mul_->set_sim_cycle(&cycle_);
-    accum_->set_operand_collector(opcoll_.get());
-    accum_->set_writeback_arbiter(wb_arbiter_.get());
-    accum_->set_sim_cycle(&cycle_);
+    tensor_->set_operand_collector(opcoll_.get());
+    tensor_->set_writeback_arbiter(wb_arbiter_.get());
+    tensor_->set_sim_cycle(&cycle_);
+    // Backward completion wire target: TensorUnit::commit() decrements the
+    // issuing warp's outstanding-tensor counter directly (spec sec 4.6.1, 8).
+    tensor_->set_scoreboard(&scoreboard_);
     div_->set_operand_collector(opcoll_.get());
     div_->set_writeback_arbiter(wb_arbiter_.get());
     div_->set_sim_cycle(&cycle_);
@@ -279,12 +281,24 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // exempt from the writeback-stall freeze (spec §4.7 / §5.7), so its
     // commit() never reads next_writeback_stall(). It is still registered as
     // an arbiter SOURCE below (the arbiter pulls its current_has_result()).
+    // SMEM-streamer ownership handshake (spec sec 5.7), both directions
+    // REGISTERED committed-state reads -- evaluate order between the two
+    // units is therefore not constrained; the arbiter stays first in the
+    // sweep as before. TensorUnit reads SharedMemoryUnit's committed busy
+    // state before asserting the grant; SharedMemoryUnit reads TensorUnit's
+    // committed grant before popping a new shared_mem_fifo_ entry.
+    tensor_->set_shared_memory_unit(shared_mem_unit_.get());
+    shared_mem_unit_->set_tensor_unit(tensor_.get());
     opcoll_->set_scheduler(scheduler_.get());
     opcoll_->set_writeback_arbiter(wb_arbiter_.get());
     scheduler_->set_writeback_arbiter(wb_arbiter_.get());
     // DIVIDE is variable-latency: the scheduler polls the divide unit's
     // backward busy wire to gate DIV issue (plus a travel-window countdown).
     scheduler_->set_divide_unit(div_.get());
+    // TENSOR-FIFO occupancy gate: the scheduler reads the tensor
+    // orchestrator's REGISTERED committed FIFO accessors, a direct clone of
+    // the LDST FIFO-occupancy gate (spec sec 4.3).
+    scheduler_->set_tensor_unit(tensor_.get());
 
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(), func_model);
     // Wire the drained-query callable into the panic controller. The
@@ -341,11 +355,23 @@ void TimingModel::initialize_trace_writer() {
     trace_metadata_written_ = true;
 }
 
+bool TimingModel::tensor_counters_drained() const {
+    // A same-cycle race window exists between the scheduler incrementing a
+    // warp's outstanding-tensor counter at issue and the op actually landing
+    // in tensor_'s FIFO (opcoll->unit is a REGISTERED forward edge, so
+    // accept() lags issue by a cycle) -- so tensor_->current_busy() (FIFO
+    // non-empty) alone is NOT a sufficient drain check during that window.
+    for (uint32_t w = 0; w < config_.num_warps; ++w) {
+        if (scoreboard_.current_outstanding_tensor(w) != 0) return false;
+    }
+    return true;
+}
+
 bool TimingModel::pipeline_drained() const {
     return !opcoll_->current_busy() &&
            !alu_->current_busy() && !alu_->current_has_result() &&
            !mul_->current_busy() && !mul_->current_has_result() &&
-           !accum_->current_busy() && !accum_->current_has_result() &&
+           !tensor_->current_busy() && tensor_counters_drained() &&
            !div_->current_busy() && !div_->current_has_result() &&
            !tlookup_->current_busy() && !tlookup_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
@@ -362,7 +388,7 @@ bool TimingModel::execution_units_drained() const {
     return !opcoll_->current_busy() &&
            !alu_->current_busy() && !alu_->current_has_result() &&
            !mul_->current_busy() && !mul_->current_has_result() &&
-           !accum_->current_busy() && !accum_->current_has_result() &&
+           !tensor_->current_busy() && tensor_counters_drained() &&
            !div_->current_busy() && !div_->current_has_result() &&
            !tlookup_->current_busy() && !tlookup_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
@@ -497,7 +523,7 @@ bool TimingModel::tick() {
 
         alu_->evaluate();
         mul_->evaluate();
-        accum_->evaluate();
+        tensor_->evaluate();
         div_->evaluate();
         tlookup_->evaluate();
         ldst_->evaluate();
@@ -518,7 +544,7 @@ bool TimingModel::tick() {
 
         alu_->commit();
         mul_->commit();
-        accum_->commit();
+        tensor_->commit();
         div_->commit();
         tlookup_->commit();
         ldst_->commit();
@@ -589,7 +615,7 @@ bool TimingModel::tick() {
     opcoll_->seed_next();
     alu_->seed_next();
     mul_->seed_next();
-    accum_->seed_next();
+    tensor_->seed_next();
     div_->seed_next();
     tlookup_->seed_next();
     ldst_->seed_next();
@@ -771,7 +797,7 @@ bool TimingModel::tick() {
     // combinational ALU->frontend redirect works.
     alu_->evaluate();
     mul_->evaluate();
-    accum_->evaluate();
+    tensor_->evaluate();
     div_->evaluate();
     tlookup_->evaluate();
     ldst_->evaluate();
@@ -828,7 +854,7 @@ bool TimingModel::tick() {
     opcoll_->commit();
     alu_->commit();
     mul_->commit();
-    accum_->commit();
+    tensor_->commit();
     div_->commit();
     tlookup_->commit();
     ldst_->commit();
@@ -1147,10 +1173,10 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
     }
-    if (const auto* wb = accum_->result_entry()) {
-        set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
-                 wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
-    }
+    // TENSOR has no result_entry()/writeback-buffer analog -- it is
+    // off-arbiter and never presents a WRITEBACK_WAIT snapshot (spec sec
+    // 4.6.1, 4.7). Its own busy/stream state is not yet surfaced on a
+    // dedicated hardware trace track (full trace polish is a later phase).
     if (const auto* wb = div_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);

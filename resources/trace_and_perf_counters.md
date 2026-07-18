@@ -182,7 +182,9 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_FRONTEND` | Instruction buffer was empty, or the scheduler reported `BUFFER_EMPTY`. |
 | `WAIT_BRANCH_SHADOW` | Scheduler reported `BRANCH_SHADOW` (a branch/JAL/JALR is in flight). |
 | `WAIT_SCOREBOARD` | Scheduler reported `SCOREBOARD` (source register still pending writeback). |
-| `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_TLOOKUP` / `WAIT_UNIT_LDST` / `WAIT_UNIT_ACCUM` | Scheduler reported the corresponding `UNIT_BUSY_*`. (`WAIT_UNIT_ACCUM` maps the ACCUM unit, which hosts `VDOT8` / `MOV_G2A`; in practice the ACCUM unit is fully pipelined with no structural busy gate, so this reason is reserved for completeness and is not emitted today.) |
+| `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_TLOOKUP` / `WAIT_UNIT_LDST` | Scheduler reported the corresponding `UNIT_BUSY_*`. |
+| `WAIT_TENSOR_FIFO_FULL` | Scheduler reported `UNIT_BUSY_TENSOR` — a `TMMA`/`TMEMLD`/`TMEMZ` could not issue because the tensor orchestrator's FIFO (default depth `2 × MAX_WARPS`) is full by the scheduler's in-flight occupancy accounting (`tensor_issued_total_` minus committed FIFO pushes; §4.3). Counted in `tensor_fifo_full_stall_cycles`. |
+| `WAIT_TWAIT` | Scheduler reported `AT_TWAIT` — a `TWAIT` warp is held because its own outstanding-tensor counter is still above the wait threshold (v1: > 0). Consumed at issue like `BARRIER` once the counter drains. Counted in `twait_stall_cycles`. |
 | `WAIT_ROUND_ROBIN` | Scheduler reported `READY_NOT_SELECTED` — warp was eligible but lost the round-robin arbitration. |
 | `WAIT_L1_MSHR` | The cache reported `CacheStallReason::MSHR_FULL` while this warp was in the coalescer. |
 | `WAIT_L1_WRITE_BUFFER` | Cache reported `WRITE_BUFFER_FULL`, or a store fill is blocked by the write buffer. |
@@ -377,7 +379,7 @@ uses the same field names; the text report groups them under labeled headings.
 | `warp_stall_scoreboard[w]` | Scheduler scans in which warp `w` was blocked by a scoreboard hazard — a source operand has an in-flight write (RAW) or the destination register `rd` has an in-flight write (WAW). |
 | `warp_stall_buffer_empty[w]` | (Reserved) warp stalled because its instruction buffer was empty. |
 | `warp_stall_branch_shadow[w]` | Scheduler scans in which warp `w` was blocked by an in-flight branch/JAL/JALR. |
-| `warp_stall_unit_busy[w]` | Scheduler scans in which warp `w` was blocked at the Phase-10B.0 issue gate — a unit-busy structural hazard, a writeback-bitmap conflict (GPRF or accumulator port), or an LDST FIFO-full condition. Kept as a per-warp **roll-up**; the finer per-reason breakdown lives in the `scheduler_*_stall_cycles` counters below. (The operand-collector cooldown was removed when the operand collector became a uniform single-cycle gather, so it no longer contributes here.) |
+| `warp_stall_unit_busy[w]` | Scheduler scans in which warp `w` was blocked at the Phase-10B.0 issue gate — a unit-busy structural hazard, a GPRF writeback-bitmap conflict, or an LDST / tensor FIFO-full condition. Kept as a per-warp **roll-up**; the finer per-reason breakdown lives in the `scheduler_*_stall_cycles` counters below. (The operand-collector cooldown was removed when the operand collector became a uniform single-cycle gather, so it no longer contributes here.) |
 | `warp_stall_barrier[w]` | Scheduler scans in which warp `w` was parked at a `BARRIER` awaiting release (§4.9). The spread across warps is the arrival skew — the first warp to arrive accumulates the most parked cycles while it waits for the last. |
 
 #### Pipeline
@@ -391,22 +393,23 @@ uses the same field names; the text report groups them under labeled headings.
 | `scheduler_frontend_stall_cycles` | Subset: at least one active warp had an empty buffer. |
 | `scheduler_stall_backend_cycles` | Subset: all active warps had buffered instructions but none could issue. |
 | `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the six `ExecUnit` values. Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`/`TLOOKUP`) or `LDST` (addr-gen slot) was still occupied. Only the `DIVIDE`, `TLOOKUP`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
-| `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers **both** the GPRF port and the separate accumulator port (a `VDOT8` / `MOV_G2A` blocked by an accum-port conflict increments the slot of its target unit, MULTIPLY / ALU). A finer breakdown of `warp_stall_unit_busy[]`. |
+| `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers the single GPRF port (`TMMA`/`TMEMLD`/`TMEMZ` are off-arbiter and reserve no bitmap slot, so they never contribute; `TMEMRD` retires on the ALU port like any fixed-latency op). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `scheduler_ldst_fifo_full_stall_cycles` | Scalar. Counts scheduler scans where an LDST issue was blocked by the event-driven LDST FIFO-occupancy gate (issuing would overflow the LdSt addr-gen FIFO). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `barrier_arrivals` | `BARRIER` instructions issued — one per warp per barrier reached (§4.9). For a single all-warp barrier this equals the resident warp count; in an N-iteration loop it is N × warps. |
 | `barrier_releases` | Barrier release broadcasts — one each time every resident warp has arrived and the parked warps are freed. One per satisfied barrier (N for an N-iteration loop). |
-| `operand_collector_busy_cycles` | Cycles during which the operand collector was occupied. With the uniform single-cycle gather, every issued instruction (including `VDOT8`) occupies the collector for exactly one cycle. |
+| `operand_collector_busy_cycles` | Cycles during which the operand collector was occupied. With the uniform single-cycle gather, every issued instruction occupies the collector for exactly one cycle (`TMMA` reads its weight base through the rd-field mux on the existing two source ports — no extra opcoll cycle). `BARRIER`, `TWAIT`, and `INVALID` are retired scheduler-side and never enter the collector. |
 | `branch_predictions` | Predictions scored (equal to branch/JAL/JALR completions). |
 | `branch_mispredictions` | Predictions whose direction/target disagreed with the execution result. |
 | `branch_flushes` | Fetch redirects caused by mispredictions. |
 
 #### Per execution unit (`UnitStats { busy_cycles, instructions }`)
 
-Emitted for each of `alu_stats`, `mul_stats`, `accum_stats`, `div_stats`,
-`ldst_stats`, `tlookup_stats`. `accum_stats` covers the dedicated ACCUM unit
-(`VDOT8` / `MOV_G2A`); `mul_stats` is now scalar-`MUL`-only (no longer counts
-`VDOT8`). Text report rows: `ALU`, `MUL`, `DIV`, `LD/ST`, `TLOOKUP`, `ACCUM`;
-JSON keys: `alu`, `mul`, `div`, `ldst`, `tlookup`, `accum`.
+Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`,
+`tlookup_stats`. `mul_stats` is scalar-`MUL`-only. The `TENSOR` orchestrator
+has no `UnitStats` entry — its utilization is surfaced through the dedicated
+tensor counters below (`tensor_mma_count`, `tensor_tile_cycles`, …). Text
+report rows: `ALU`, `MUL`, `DIV`, `LD/ST`, `TLOOKUP`; JSON keys: `alu`, `mul`,
+`div`, `ldst`, `tlookup`.
 
 | Field | Meaning |
 |-------|---------|
@@ -455,10 +458,23 @@ Scheduler `shared_mem_fifo_`-full stalls fold into the existing `scheduler_ldst_
 | Field | Meaning |
 |-------|---------|
 | `fixed_writeback_preempted_cycles` | Cycles a ready DUE reserved-slot writeback was the preempted loser at the writeback port because a higher-priority LOAD took it. The due writeback is either a fixed-latency unit (ALU, MUL, TLOOKUP) **or a divide whose reserved slot is this cycle** (a due divide counts as a reserved fixed writeback). The arbiter asserts a one-cycle writeback stall for that cycle (the loser holds and retires the next logical cycle). This is the ONLY remaining GLOBAL writeback-stall source — the divide no longer preempts a fixed unit (it buffers in its completion FIFO instead), so a divide finishing alongside a fixed retire does not increment this counter. The scheduler's binding writeback bitmap (which DIVIDE now joins) makes fixed-vs-fixed and fixed-vs-due-divide contention impossible. |
-| `accum_writeback_preempted_cycles` | Cycles the `AccumUnit`'s accumulator-port writeback was the preempted loser because a higher-priority `SHLDA` accumulator result (from the `SharedMemoryUnit`) took the accumulator port. This is the accumulator-port analog of `fixed_writeback_preempted_cycles`; the arbiter asserts the GLOBAL writeback stall (§4.7) so the whole front end freezes uniformly for that one cycle (the `AccumUnit` holds and re-presents next cycle). Bounded to ≤1 cycle at a time by the single-in-flight `SharedMemoryUnit`. |
 | `divide_opportunistic_drain_count` | Number of divides that drained from the completion FIFO into an otherwise-idle writeback cycle BEFORE their reserved slot — the early-exit latency win. High when the writeback port has slack (the common case at IPC < 1). |
 | `divide_reserved_drain_count` | Number of divides that drained at their reserved writeback slot (`issue + 34`), the fallback when the port stayed busy through the whole opportunistic window. For a worst-case 32-iteration divide there is no opportunistic window, so it always drains here. |
 | `divide_completion_fifo_max_occupancy` | High-water mark of the divide completion-FIFO occupancy over the run. Validates the load-proof depth bound at runtime (expected ≤ 34, typically ≪ 34). |
+
+#### Tensor core
+
+The `TENSOR` orchestrator is off-arbiter (it presents no writeback and has no
+`UnitStats` entry), so its activity is surfaced through these dedicated scalar
+counters (§4.6.1).
+
+| Field | Meaning |
+|-------|---------|
+| `tensor_mma_count` | Number of `TMMA` ops that completed (each a 16×16×16 tile = 4096 MACs). Incremented in `TensorUnit::commit()` when a `TMMA` completion fires (`TMEMLD`/`TMEMZ` completions are not counted here). |
+| `tensor_tile_cycles` | Cycles in which any tensor work was resident (FIFO non-empty, or an op accepted this cycle) — the orchestrator's occupancy/utilization measure. Gated on the this-cycle scratch flag so a writeback-stall-frozen cycle is not double-counted. |
+| `tensor_stream_smem_blocked_cycles` | Cycles the SMEM streamer held the shared-memory scratchpad (its `smem_owned_` grant was set) — the window during which `SharedMemoryUnit` idle pops are blocked (the documented SHLD/SHST starvation characteristic, §5.7). |
+| `tensor_fifo_full_stall_cycles` | Scheduler scans where a `TMMA`/`TMEMLD`/`TMEMZ` could not issue because the orchestrator FIFO was full by in-flight occupancy accounting (surfaced to warp tracks as `WAIT_TENSOR_FIFO_FULL`). |
+| `twait_stall_cycles` | Scheduler scans where a `TWAIT` warp was held because its own outstanding-tensor counter was still above the wait threshold (surfaced as `WAIT_TWAIT`). |
 
 ### 5.4 Report formats
 

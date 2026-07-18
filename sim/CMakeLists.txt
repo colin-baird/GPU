@@ -23,7 +23,7 @@ add_library(gpu_sim_lib
     src/timing/operand_collector.cpp
     src/timing/alu_unit.cpp
     src/timing/multiply_unit.cpp
-    src/timing/accum_unit.cpp
+    src/timing/tensor_unit.cpp
     src/timing/divide_unit.cpp
     src/timing/tlookup_unit.cpp
     src/timing/ldst_unit.cpp

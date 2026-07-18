@@ -1,4 +1,5 @@
 #include "gpu_sim/functional/alu.h"
+#include <array>
 #include <cstdint>
 
 namespace gpu_sim {
@@ -80,19 +81,26 @@ uint32_t execute_div(MulDivOp op, uint32_t a, uint32_t b) {
     }
 }
 
-uint32_t execute_vdot8(uint32_t rs1, uint32_t rs2, uint32_t rd_accum) {
-    // Accumulate in uint32_t to avoid signed-overflow UB.
-    // Two's-complement wraparound is defined for unsigned types.
-    uint32_t accum = rd_accum;
+std::array<std::array<int32_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> execute_tmma_tile(
+    const std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM>& a,
+    const std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM>& b) {
+    std::array<std::array<int32_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> out{};
 
-    for (uint32_t i = 0; i < 4; ++i) {
-        int8_t a = static_cast<int8_t>((rs1 >> (i * 8)) & 0xFF);
-        int8_t b = static_cast<int8_t>((rs2 >> (i * 8)) & 0xFF);
-        // Product fits in int32_t (max: 127*127 = 16129), convert to uint32_t for addition
-        accum += static_cast<uint32_t>(static_cast<int32_t>(a) * static_cast<int32_t>(b));
+    for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
+        for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+            // Accumulate in uint32_t to avoid signed-overflow UB. Two's-
+            // complement wraparound is defined for unsigned types (mirrors the
+            // old execute_vdot8's wrap style).
+            uint32_t sum = 0;
+            for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+                int32_t product = static_cast<int32_t>(a[i][k]) * static_cast<int32_t>(b[k][j]);
+                sum += static_cast<uint32_t>(product);
+            }
+            out[i][j] = static_cast<int32_t>(sum);
+        }
     }
 
-    return accum;
+    return out;
 }
 
 bool evaluate_branch(BranchOp op, uint32_t a, uint32_t b) {

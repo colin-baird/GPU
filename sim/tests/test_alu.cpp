@@ -1,8 +1,19 @@
 #include "catch.hpp"
 #include "gpu_sim/functional/alu.h"
+#include <array>
 #include <climits>
 
 using namespace gpu_sim;
+
+namespace {
+using Tile = std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM>;
+
+Tile zero_tile() {
+    Tile t{};
+    for (auto& row : t) row.fill(0);
+    return t;
+}
+}  // namespace
 
 TEST_CASE("ALU: ADD", "[alu]") {
     REQUIRE(execute_alu(AluOp::ADD, 5, 3) == 8);
@@ -112,35 +123,61 @@ TEST_CASE("ALU: REMU", "[alu]") {
     REQUIRE(execute_div(MulDivOp::REMU, 20, 6) == 2);
 }
 
-TEST_CASE("ALU: VDOT8 basic", "[alu]") {
-    // rs1 = [1, 2, 3, 4] as packed INT8
-    // rs2 = [5, 6, 7, 8] as packed INT8
-    // result = 0 + 1*5 + 2*6 + 3*7 + 4*8 = 5 + 12 + 21 + 32 = 70
-    uint32_t rs1 = 0x04030201;
-    uint32_t rs2 = 0x08070605;
-    REQUIRE(execute_vdot8(rs1, rs2, 0) == 70);
+TEST_CASE("ALU: TMMA tile identity weight passes activation through", "[alu][tensor]") {
+    // A = identity, B = arbitrary distinct values -> out[i][j] should equal
+    // B[i][j] (sum_k A[i][k]*B[k][j] collapses to the k==i term).
+    Tile a = zero_tile();
+    for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) a[i][i] = 1;
+
+    Tile b = zero_tile();
+    for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+        for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+            b[k][j] = static_cast<int8_t>((k * 3 + j) % 11 - 5);  // [-5, 5]
+        }
+    }
+
+    auto out = execute_tmma_tile(a, b);
+    for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
+        for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+            REQUIRE(out[i][j] == static_cast<int32_t>(b[i][j]));
+        }
+    }
 }
 
-TEST_CASE("ALU: VDOT8 with accumulate", "[alu]") {
-    uint32_t rs1 = 0x04030201;
-    uint32_t rs2 = 0x08070605;
-    REQUIRE(execute_vdot8(rs1, rs2, 100) == 170);
+TEST_CASE("ALU: TMMA tile signed values", "[alu][tensor]") {
+    // Row 0 of A: [-1, -2, 3, 4, 0, 0, ...]; column 0 of B: [5, 6, 7, 8, 0, ...].
+    // out[0][0] = (-1*5) + (-2*6) + (3*7) + (4*8) = -5 - 12 + 21 + 32 = 36.
+    Tile a = zero_tile();
+    a[0][0] = -1; a[0][1] = -2; a[0][2] = 3; a[0][3] = 4;
+
+    Tile b = zero_tile();
+    b[0][0] = 5; b[1][0] = 6; b[2][0] = 7; b[3][0] = 8;
+
+    auto out = execute_tmma_tile(a, b);
+    REQUIRE(out[0][0] == 36);
+    // Every other output element is 0 (A row i!=0 is all-zero; column j!=0 of
+    // B contributes nothing to out[0][0]'s row/column combination either).
+    for (uint32_t i = 1; i < TENSOR_ARRAY_DIM; ++i) {
+        for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+            REQUIRE(out[i][j] == 0);
+        }
+    }
 }
 
-TEST_CASE("ALU: VDOT8 signed values", "[alu]") {
-    // rs1 = [-1, -2, 3, 4] => [0xFF, 0xFE, 0x03, 0x04]
-    // rs2 = [5, 6, 7, 8]   => [0x05, 0x06, 0x07, 0x08]
-    // result = (-1*5) + (-2*6) + (3*7) + (4*8) = -5 + -12 + 21 + 32 = 36
-    uint32_t rs1 = 0x0403FEFF;
-    uint32_t rs2 = 0x08070605;
-    REQUIRE(execute_vdot8(rs1, rs2, 0) == 36);
-}
+TEST_CASE("ALU: TMMA tile max magnitude", "[alu][tensor]") {
+    // Every element -128: each product is (-128)*(-128) = 16384; 16 terms sum
+    // to 16 * 16384 = 262144 per output element.
+    Tile a = zero_tile();
+    Tile b = zero_tile();
+    for (auto& row : a) row.fill(-128);
+    for (auto& row : b) row.fill(-128);
 
-TEST_CASE("ALU: VDOT8 max magnitude", "[alu]") {
-    // -128 * -128 = 16384 per pair, 4 pairs = 65536
-    uint32_t rs1 = 0x80808080;  // All -128
-    uint32_t rs2 = 0x80808080;  // All -128
-    REQUIRE(execute_vdot8(rs1, rs2, 0) == 65536);
+    auto out = execute_tmma_tile(a, b);
+    for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
+        for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+            REQUIRE(out[i][j] == 262144);
+        }
+    }
 }
 
 TEST_CASE("ALU: Branch BEQ", "[alu]") {

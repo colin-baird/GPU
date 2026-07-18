@@ -248,49 +248,76 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
         }
         break;
 
-    // ---- custom-0 (VDOT8 / accumulator moves) ----
-    // All three variants share opcode OP_VDOT8 and funct3=0x00, split by funct7.
-    // VDOT8 accumulates into the accumulator file (indexed by rd&0xF); rs1/rs2
-    // come from the GPRF. The moves bridge the GPRF and accumulator file.
-    case isa::OP_VDOT8:
-        if (f3 != 0x00) {
-            d.type = InstructionType::INVALID;
-            break;
-        }
-        switch (f7) {
-            case isa::FUNCT7_VDOT8:
-                // acc[rd&0xF] += dot8(rs1, rs2). No GPRF write; reads+writes accum.
-                d.type = InstructionType::VDOT8;
-                d.target_unit = ExecUnit::ACCUM;
-                d.has_rd = false;            // accumulator-destined, not GPRF
-                d.num_src_regs = 2;          // rs1, rs2 from the GPRF
-                d.reads_accum = true;
-                d.writes_accum = true;
-                d.accum_index = d.rd & 0xF;
+    // ---- custom-0 (OP_TENSOR): weight-stationary tensor core (spec sec 2.2/2.2.1) ----
+    // All five variants share opcode OP_TENSOR and are I-type, split by funct3.
+    case isa::OP_TENSOR: {
+        // imm12 is always the raw (zero-extended) 12-bit field when it names a
+        // TMEM row: isa::imm_i() sign-extends for ordinary arithmetic immediates,
+        // but a TMEM row index is never subtracted/compared arithmetically, so
+        // take the sign-extended value and mask back to the raw 12 bits (the low
+        // 12 bits of imm_i() are bit-identical to instr[31:20] regardless of
+        // sign extension, since sign extension only fills bits above 11).
+        uint16_t tmem_row12 = static_cast<uint16_t>(
+            static_cast<uint32_t>(isa::imm_i(instruction)) & 0xFFFu);
+        switch (f3) {
+            case isa::FUNCT3_TMMA_LO:
+            case isa::FUNCT3_TMMA_HI:
+                // TMMA.LO/HI rd, rs1, imm12. rs1 = activation SMEM base (a_base).
+                // The rd FIELD is read as the weight SMEM base (b_base) — spec
+                // sec 4.4: "a field mux, not a port". decode routes the rd
+                // field's bits onto the operand collector's standard rs2 gather
+                // path instead of treating it as a GPRF destination, so the
+                // instruction has_rd=false but num_src_regs=2 (rs1 + the
+                // rd-field-as-rs2 mux); no third GPRF read port is needed.
+                d.type = InstructionType::TMMA;
+                d.target_unit = ExecUnit::TENSOR;
+                d.has_rd = false;
+                d.num_src_regs = 2;
+                d.rs2 = d.rd;  // field mux: rd field bits -> source #2, not a GPRF dest
+                d.tmem_row = tmem_row12;
+                d.tmma_hi = (f3 == isa::FUNCT3_TMMA_HI);
                 break;
-            case isa::FUNCT7_MOV_G2A:
-                // acc[rd&0xF] <- gpr[rs1].
-                d.type = InstructionType::MOV_G2A;
-                d.target_unit = ExecUnit::ACCUM;
-                d.has_rd = false;            // accumulator-destined, not GPRF
-                d.num_src_regs = 1;          // rs1 from the GPRF
-                d.writes_accum = true;
-                d.accum_index = d.rd & 0xF;
-                break;
-            case isa::FUNCT7_MOV_A2G:
-                // gpr[rd] <- acc[rs1&0xF].
-                d.type = InstructionType::MOV_A2G;
+            case isa::FUNCT3_TMEMRD:
+                // TMEMRD rd, imm12: gpr_lane_c[rd] <- tmem[imm12][c]. Ordinary
+                // GPRF destination write on the ALU; no GPRF sources.
+                d.type = InstructionType::TMEM_READ;
                 d.target_unit = ExecUnit::ALU;
-                d.has_rd = true;             // GPRF rd
-                d.num_src_regs = 0;          // source is the accumulator, not GPRF
-                d.reads_accum = true;
-                d.accum_index = d.rs1 & 0xF;
+                d.has_rd = true;
+                d.num_src_regs = 0;
+                d.tmem_row = tmem_row12;
+                break;
+            case isa::FUNCT3_TMEMZ:
+                // TMEMZ imm12: tmem[imm12][*] <- 0. No operands, no GPRF write;
+                // rides the tensor orchestrator FIFO.
+                d.type = InstructionType::TMEM_ZERO;
+                d.target_unit = ExecUnit::TENSOR;
+                d.has_rd = false;
+                d.num_src_regs = 0;
+                d.tmem_row = tmem_row12;
+                break;
+            case isa::FUNCT3_TWAIT:
+                // TWAIT imm12: issuing warp stalls until its outstanding-tensor
+                // counter <= imm12. v1 requires imm12 == 0; nonzero is ILLEGAL
+                // (reserved for a future partial wait_group(N)). Consumed at
+                // issue like BARRIER — no operands, no GPRF write, no unit
+                // dispatch.
+                d.imm = isa::imm_i(instruction);
+                if (d.imm != 0) {
+                    d.type = InstructionType::INVALID;
+                    break;
+                }
+                d.type = InstructionType::TWAIT;
+                d.target_unit = ExecUnit::SYSTEM;
+                d.has_rd = false;
+                d.num_src_regs = 0;
                 break;
             default:
+                // funct3 = 0x5-0x7: reserved, illegal.
                 d.type = InstructionType::INVALID;
                 break;
         }
         break;
+    }
 
     // ---- TLOOKUP (custom-1) ----
     case isa::OP_TLOOKUP:
@@ -301,7 +328,7 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
         d.imm = isa::imm_i(instruction);
         break;
 
-    // ---- custom-2 (OP_SHLD): shared-memory load + BARRIER ----
+    // ---- custom-2 (OP_SHLD): shared-memory load + BARRIER + TMEMLD ----
     // funct3 = FUNCT3_SHW (0x2): SHLD, an I-type encoding mirroring OP_LOAD so
     //   the AGU's address math (rs1 + imm) is reused unchanged. Routes to
     //   ExecUnit::LDST; the AGU push target FIFO is selected downstream by the
@@ -311,6 +338,11 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
     //   routed to ExecUnit::SYSTEM so it passes the scheduler's structural gates
     //   harmlessly (it is consumed scheduler-side, never dispatched). Pairs sync
     //   with the scratchpad opcode space.
+    // funct3 = FUNCT3_TMEMLD (0x3, freed by deleting SHLDA): TMEMLD, a 32-word
+    //   SMEM burst read into a TMEM row. Unlike SHLD the immediate is NOT
+    //   added to the address — rs1 alone is the SMEM byte base, and imm12 is
+    //   entirely the TMEM row. Routes to ExecUnit::TENSOR (never touches the
+    //   AGU/LDST path) and rides the tensor orchestrator FIFO.
     // All other funct3 values decode as INVALID (reserved for sub-word widths).
     case isa::OP_SHLD:
         switch (f3) {
@@ -321,21 +353,13 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.num_src_regs = 1;
                 d.imm = isa::imm_i(instruction);
                 break;
-            case isa::FUNCT3_SHA:
-                // SHLDA: acc[rd&0xF] <- shmem[rs1 + imm_i]. Same I-type
-                // addressing as SHLD (rs1 + imm_i, GPR-only) so the AGU's math
-                // is reused; the destination is the accumulator file, not the
-                // GPRF, so has_rd is false and the result rides the accumulator
-                // writeback port (set via the SharedMemoryUnit's accum-destined
-                // result). num_src_regs=1 (rs1 base only); the rd field selects
-                // the accumulator index, it is not a GPRF write.
-                d.type = InstructionType::SHARED_LOAD_ACCUM;
-                d.target_unit = ExecUnit::LDST;
+            case isa::FUNCT3_TMEMLD:
+                d.type = InstructionType::TMEM_LOAD;
+                d.target_unit = ExecUnit::TENSOR;
                 d.has_rd = false;
-                d.writes_accum = true;
-                d.accum_index = d.rd & 0xF;
-                d.num_src_regs = 1;
-                d.imm = isa::imm_i(instruction);
+                d.num_src_regs = 1;  // rs1: SMEM byte address GPR
+                d.tmem_row = static_cast<uint16_t>(
+                    static_cast<uint32_t>(isa::imm_i(instruction)) & 0xFFFu);
                 break;
             case isa::FUNCT3_BARRIER:
                 d.type = InstructionType::BARRIER;
@@ -351,7 +375,9 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
 
     // ---- SHST (custom-3): shared-memory store ----
     // S-type encoding mirroring OP_STORE so the AGU's address math (rs1 +
-    // imm_s) and rs2 read are reused unchanged.
+    // imm_s) and rs2 read are reused unchanged. funct3 = 0x3 (the former
+    // SHSTA slot) is deleted with no replacement — there is no TMEM->SMEM
+    // store path — and decodes as reserved/illegal via the default case.
     case isa::OP_SHST:
         switch (f3) {
             case isa::FUNCT3_SHW:
@@ -359,22 +385,6 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.target_unit = ExecUnit::LDST;
                 d.has_rd = false;
                 d.num_src_regs = 2;
-                d.imm = isa::imm_s(instruction);
-                break;
-            case isa::FUNCT3_SHA:
-                // SHSTA: shmem[rs1 + imm_s] <- acc[rs2&0xF]. The address is
-                // rs1 + imm_s (GPR-only), exactly like SHST, so only rs1 is a
-                // GPRF source (num_src_regs=1). The store DATA comes from the
-                // accumulator file: the rs2 field is reinterpreted as the
-                // accumulator index (low 4 bits), NOT a GPRF register, so it is
-                // read via reads_accum rather than the scoreboard's rs2 GPRF
-                // check. The op produces no writeback (a store).
-                d.type = InstructionType::SHARED_STORE_ACCUM;
-                d.target_unit = ExecUnit::LDST;
-                d.has_rd = false;
-                d.reads_accum = true;
-                d.accum_index = d.rs2 & 0xF;
-                d.num_src_regs = 1;
                 d.imm = isa::imm_s(instruction);
                 break;
             default:

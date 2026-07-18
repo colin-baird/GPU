@@ -91,7 +91,7 @@ MODULE_CLUSTER: dict[str, str] = {
     "OperandCollector":        "Frontend & Issue",
     "ALUUnit":                 "Execute",
     "MultiplyUnit":            "Execute",
-    "AccumUnit":               "Execute",
+    "TensorUnit":              "Execute",
     "DivideUnit":              "Execute",
     "TLookupUnit":             "Execute",
     "LdStUnit":                "Execute",
@@ -133,7 +133,7 @@ REQUIRED_TIMING_MODEL_FIELDS: dict[str, str] = {
     "opcoll_":         "OperandCollector",
     "alu_":            "ALUUnit",
     "mul_":            "MultiplyUnit",
-    "accum_":          "AccumUnit",
+    "tensor_":         "TensorUnit",
     "div_":            "DivideUnit",
     "tlookup_":        "TLookupUnit",
     "ldst_":           "LdStUnit",
@@ -156,7 +156,7 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
     ("WarpScheduler",    "OperandCollector", "REGISTERED"),
     ("OperandCollector", "ALUUnit",          "REGISTERED"),
     ("OperandCollector", "MultiplyUnit",     "REGISTERED"),
-    ("OperandCollector", "AccumUnit",        "REGISTERED"),
+    ("OperandCollector", "TensorUnit",       "REGISTERED"),
     ("OperandCollector", "DivideUnit",       "REGISTERED"),
     ("OperandCollector", "TLookupUnit",      "REGISTERED"),
     ("OperandCollector", "LdStUnit",         "REGISTERED"),
@@ -165,9 +165,11 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
     # LdStUnit is NOT a writeback source: load results traverse
     # LdStUnit → addr_gen_fifo → CoalescingUnit → L1Cache → LoadGatherBufferFile
     # → WritebackArbiter, and `LdStUnit::current_has_result()` always returns false.
+    # TensorUnit is NOT a writeback source: the orchestrator is the sole TMEM
+    # writer and writes TMEM directly (off-arbiter, spec §4.6.1/§4.7), so there
+    # is deliberately no TensorUnit → WritebackArbiter edge.
     ("ALUUnit",              "WritebackArbiter", "REGISTERED"),
     ("MultiplyUnit",         "WritebackArbiter", "REGISTERED"),
-    ("AccumUnit",            "WritebackArbiter", "REGISTERED"),
     ("DivideUnit",           "WritebackArbiter", "REGISTERED"),
     ("TLookupUnit",          "WritebackArbiter", "REGISTERED"),
     ("LoadGatherBufferFile", "WritebackArbiter", "REGISTERED"),
@@ -175,7 +177,7 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
     # Panic drained-query side channel.
     ("ALUUnit",          "PanicController", "REGISTERED"),
     ("MultiplyUnit",     "PanicController", "REGISTERED"),
-    ("AccumUnit",        "PanicController", "REGISTERED"),
+    ("TensorUnit",       "PanicController", "REGISTERED"),
     ("DivideUnit",       "PanicController", "REGISTERED"),
     ("TLookupUnit",      "PanicController", "REGISTERED"),
     ("LdStUnit",         "PanicController", "REGISTERED"),

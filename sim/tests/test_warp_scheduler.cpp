@@ -2,6 +2,7 @@
 #include "gpu_sim/timing/warp_scheduler.h"
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/branch_shadow_tracker.h"
+#include "gpu_sim/timing/tensor_unit.h"
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/isa.h"
@@ -20,11 +21,21 @@ static uint32_t encode_addi(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
 }
 
-// VDOT8 rd, rs1, rs2 — rd is the accumulator index (rd[3:0]); reads rs1/rs2
-// from the GPRF, reads+writes the accumulator file.
-static uint32_t encode_vdot8(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return (isa::FUNCT7_VDOT8 << 25) | (rs2 << 20) | (rs1 << 15) | (0x0 << 12) |
-           (rd << 7) | isa::OP_VDOT8;
+// TMMA.LO rs1, rd_field(b_base), imm12 — I-type, custom-0 funct3=0x0. rs1 is
+// the activation SMEM base; the rd FIELD (not a GPRF write) is the weight
+// SMEM base; imm12 is the TMEM base row.
+static uint32_t encode_tmma_lo(uint32_t rs1, uint32_t b_base_field, int32_t tmem_row) {
+    return i_type(tmem_row, rs1, isa::FUNCT3_TMMA_LO, b_base_field, isa::OP_TENSOR);
+}
+
+// TMEMRD rd, imm12 — real GPRF destination, no GPRF sources.
+static uint32_t encode_tmemrd(uint32_t rd, int32_t tmem_row) {
+    return i_type(tmem_row, 0, isa::FUNCT3_TMEMRD, rd, isa::OP_TENSOR);
+}
+
+// TWAIT imm12 (v1: must be 0) — no operands, issue-consumed like BARRIER.
+static uint32_t encode_twait() {
+    return i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR);
 }
 
 // R-type encoder (used for the M-extension ops below).
@@ -180,52 +191,125 @@ TEST_CASE("WarpScheduler: stalls on scoreboard hazard", "[scheduler]") {
     REQUIRE(f.stats.warp_stall_scoreboard[0] == 1);
 }
 
-TEST_CASE("WarpScheduler: VDOT8 stalls on the accumulator pending bit, not GPR rd",
-          "[scheduler][scoreboard]") {
-    // Spec §2.2/§8: VDOT8's rd is reinterpreted as accumulator index 7, so the
-    // RAW+WAW hazard is on the ACCUMULATOR pending array (acc[7]), NOT the GPRF
-    // pending bit for x7. The two arrays are independent (timing claim T7).
+TEST_CASE("WarpScheduler: TMMA issues and increments the outstanding-tensor counter",
+          "[scheduler][scoreboard][tensor]") {
+    // Spec §4.3/§8: every TMMA/TMEMLD/TMEMZ increments the issuing warp's
+    // outstanding-tensor counter at issue (no bitmap reservation, no
+    // unit-busy poll -- TENSOR is off-arbiter). With no TensorUnit wired the
+    // FIFO gate treats the FIFO as never full, so this warp is free to issue.
     SchedulerFixture f(1);
+    f.load_and_push(0, 0, encode_tmma_lo(5, 6, 3));
 
-    // acc[7] is pending (a prior VDOT8 / MOV_G2A is still in flight).
-    f.scoreboard.seed_next();
-    f.scoreboard.set_accum_pending(0, 7);
-    f.scoreboard.commit();
-
-    // VDOT8 acc[7], x5, x6: reads+writes acc[7]; reads GPRF x5/x6 (both clear).
-    f.load_and_push(0, 0, encode_vdot8(7, 5, 6));
+    REQUIRE(f.scoreboard.current_outstanding_tensor(0) == 0);
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
     f.scheduler->commit();
+    f.scoreboard.commit();
+
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::TMMA);
+    REQUIRE(f.stats.total_instructions_issued == 1);
+    REQUIRE(f.scoreboard.current_outstanding_tensor(0) == 1);
+}
+
+TEST_CASE("WarpScheduler: TMEMRD auto-interlocks on its own warp's outstanding-tensor counter",
+          "[scheduler][scoreboard][tensor]") {
+    // Spec §4.3/§8: TMEMRD is the only TMEM op outside the orchestrator
+    // FIFO's program-order guarantee, so it must stall explicitly while its
+    // own warp's outstanding-tensor counter is nonzero -- the auto-interlock.
+    SchedulerFixture f(1);
+
+    f.scoreboard.seed_next();
+    f.scoreboard.increment_outstanding_tensor(0);
+    f.scoreboard.commit();
+
+    f.load_and_push(0, 0, encode_tmemrd(5, 2));
+
+    f.scoreboard.seed_next();
+    f.scheduler->evaluate();
+    f.scheduler->commit();
+    f.scoreboard.commit();
 
     REQUIRE_FALSE(f.scheduler->current_output().has_value());
     REQUIRE(f.stats.warp_stall_scoreboard[0] == 1);
-}
 
-TEST_CASE("WarpScheduler: a pending GPR sharing the accumulator index does not stall VDOT8",
-          "[scheduler][scoreboard]") {
-    // Timing claim T7 (accum/GPRF independence): GPR x7 pending must NOT block a
-    // VDOT8 into acc[7] — the accumulator file has a parallel, independent
-    // pending array. The VDOT8 reads only x5/x6 from the GPRF (both clear), and
-    // its destination is acc[7], not GPR x7. This test fails if the scheduler
-    // confused the two arrays (e.g. still checked GPR rd).
-    SchedulerFixture f(1);
-
+    // Once the counter clears (the orchestrator's completion decrement), the
+    // same TMEMRD issues normally.
     f.scoreboard.seed_next();
-    f.scoreboard.set_pending(0, 7);   // GPR x7 pending (NOT acc[7])
+    f.scoreboard.decrement_outstanding_tensor(0);
     f.scoreboard.commit();
-
-    f.load_and_push(0, 0, encode_vdot8(7, 5, 6));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
     f.scheduler->commit();
 
-    // VDOT8 issues: the GPRF x7 pending bit is irrelevant to it.
     REQUIRE(f.scheduler->current_output().has_value());
-    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::VDOT8);
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::TMEM_READ);
+}
+
+TEST_CASE("WarpScheduler: TWAIT stalls on a nonzero outstanding-tensor counter and is "
+          "consumed at issue once it clears",
+          "[scheduler][scoreboard][tensor]") {
+    // Spec §2.5/§4.3: TWAIT is a per-warp issue-stage gate on the warp's own
+    // outstanding-tensor counter (v1 threshold always 0), handled exactly
+    // like BARRIER's issue-consumed path -- occupies the issue slot when
+    // eligible but produces no dispatch output.
+    SchedulerFixture f(1);
+
+    f.scoreboard.seed_next();
+    f.scoreboard.increment_outstanding_tensor(0);
+    f.scoreboard.commit();
+
+    f.load_and_push(0, 0, encode_twait());
+
+    f.scoreboard.seed_next();
+    f.scheduler->evaluate();
+    f.scheduler->commit();
+    f.scoreboard.commit();
+
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
+    REQUIRE(f.stats.twait_stall_cycles == 1);
+    REQUIRE(f.stats.total_instructions_issued == 0);
+
+    f.scoreboard.seed_next();
+    f.scoreboard.decrement_outstanding_tensor(0);
+    f.scoreboard.commit();
+
+    f.scoreboard.seed_next();
+    f.scheduler->evaluate();
+    f.scheduler->commit();
+    f.commit_buffers();
+
+    // Consumed scheduler-side: no dispatch output, but the instruction
+    // retired (buffer popped, instruction count advanced).
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
     REQUIRE(f.stats.total_instructions_issued == 1);
+}
+
+TEST_CASE("WarpScheduler: tensor-FIFO occupancy gate refuses TMMA issue when the FIFO is full",
+          "[scheduler][tensor]") {
+    // Spec §4.3: a direct clone of the LDST FIFO-occupancy gate (event-driven
+    // in-flight accounting, no separate travel-window countdown). Wire a real
+    // depth-1 TensorUnit; since this scheduler-only fixture never wires
+    // opcoll (nothing ever actually drains into the TensorUnit's own FIFO —
+    // current_fifo_pushes() stays 0 forever), a single issued TMMA alone
+    // saturates (tensor_issued_total_ - current_fifo_pushes()) == 1, exactly
+    // filling the depth-1 gate and refusing a second issue.
+    SchedulerFixture f(1);
+    TensorUnit tensor_unit(/*array_dim=*/16, /*fifo_depth=*/1, f.stats);
+    f.scheduler->set_tensor_unit(&tensor_unit);
+
+    f.load_and_push(0, 0, encode_tmma_lo(5, 6, 1));
+    f.load_and_push(0, 4, encode_tmma_lo(5, 6, 2));
+
+    f.step();
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::TMMA);
+
+    f.step();
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
+    REQUIRE(f.stats.tensor_fifo_full_stall_cycles == 1);
 }
 
 TEST_CASE("WarpScheduler: stalls a WAW hazard to keep same-register writeback in order",

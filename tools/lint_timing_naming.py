@@ -178,7 +178,7 @@ TIMING_MODULES: set[str] = {
     "OperandCollector",
     "ALUUnit",
     "MultiplyUnit",
-    "AccumUnit",
+    "TensorUnit",
     "DivideUnit",
     "TLookupUnit",
     "LdStUnit",

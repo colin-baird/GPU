@@ -20,10 +20,13 @@ namespace gpu_sim {
 // fixed-latency units is predicted scheduler-side from issue history
 // (unit_busy_ countdowns + the writeback bitmap), so no execution-unit
 // pointers are held. It retains a WritebackArbiter pointer to read
-// next_writeback_stall() (the stall freeze guard).
+// next_writeback_stall() (the stall freeze guard). It also retains a
+// TensorUnit pointer to clone the LDST FIFO-occupancy gate for the tensor
+// orchestrator's FIFO (spec sec 4.3).
 class LdStUnit;
 class WritebackArbiter;
 class DivideUnit;
+class TensorUnit;
 
 struct IssueOutput {
     DecodedInstruction decoded;
@@ -43,8 +46,9 @@ enum class SchedulerIssueOutcome {
     UNIT_BUSY_DIVIDE,
     UNIT_BUSY_TLOOKUP,
     UNIT_BUSY_LDST,
-    UNIT_BUSY_ACCUM,
+    UNIT_BUSY_TENSOR,
     AT_BARRIER,
+    AT_TWAIT,
     READY_NOT_SELECTED,
     ISSUED
 };
@@ -105,6 +109,13 @@ public:
     // READY/STALL wire: a const read of the unit's committed state, stable
     // across the evaluate sweep.
     void set_divide_unit(DivideUnit* divide) { divide_unit_ = divide; }
+
+    // Wire the TensorUnit so the tensor-FIFO occupancy gate can read its
+    // REGISTERED committed FIFO accessors (current_fifo_size /
+    // current_fifo_pushes), a direct clone of the LDST FIFO-occupancy gate.
+    // Null in unit tests => the FIFO is treated as never full (matching the
+    // empty-FIFO default convention used for a null LdStUnit).
+    void set_tensor_unit(TensorUnit* tensor_unit) { tensor_unit_ = tensor_unit; }
 
     // Test hooks. Unit tests exercise WarpScheduler without a real opcoll /
     // execution-unit set, so they drive the issue scoreboard directly:
@@ -189,6 +200,9 @@ private:
     // Wired via set_divide_unit(). Null in unit tests => the DIV busy term is
     // false (the travel-window countdown alone gates DIV issue).
     DivideUnit* divide_unit_ = nullptr;             // back-pointer
+    // Wired via set_tensor_unit(). Null in unit tests => the tensor FIFO gate
+    // treats the FIFO as empty/never-full.
+    TensorUnit* tensor_unit_ = nullptr;              // back-pointer
 
     // ---- Issue scoreboard --------------------------------------------------
     // Every cross-cycle register is a Reg<T>. The in-place-mutated
@@ -247,13 +261,15 @@ private:
     Reg<std::vector<std::optional<ExecUnit>>> writeback_bitmap_;
     Reg<uint32_t> bitmap_head_;
 
-    // No parallel accumulator writeback bitmap: the ACCUM unit (the sole
-    // fixed-latency accumulator-file writer) is fully pipelined and the
-    // scheduler issues at most one op/cycle, so two accumulator results can
-    // never collide at the separate accum writeback port. The accumulator
-    // *scoreboard* pending set/clear and the RAW/WAW accum-pending hazard check
-    // are still enforced (see is_scoreboard_clear()); they are independent of
-    // any writeback-slot reservation.
+    // No writeback-bitmap slot for TENSOR ops at all: TMMA/TMEMLD/TMEMZ are
+    // entirely off-arbiter (spec sec 4.6.1, 4.7) -- the tensor orchestrator is
+    // the sole TMEM writer and writes it directly, so there is nothing to
+    // reserve here. Their only issue-side backpressure is the tensor-FIFO
+    // occupancy gate below (tensor_issued_total_); their completion ordering
+    // is guaranteed by the orchestrator's single FIFO, so no scoreboard
+    // ordering among themselves is needed either (spec sec 8) -- only the
+    // TMEMRD auto-interlock and the TWAIT gate read the outstanding-tensor
+    // counter (see is_scoreboard_clear() and the TWAIT issue-consumed path).
 
     // LDST FIFO-occupancy accounting: a scheduler-side monotonic count of ops
     // ever issued to LDST. The in-transit population is the difference
@@ -271,6 +287,15 @@ private:
     // clears both halves at panic-flush, lockstep with LdStUnit::reset()'s
     // fifo_total_pushes_ clear, so (issued - pushed) restarts at zero.
     Reg<uint32_t> ldst_issued_total_;
+
+    // Tensor-FIFO occupancy accounting: a direct clone of ldst_issued_total_
+    // above, for the tensor orchestrator's single FIFO (spec sec 4.3). The
+    // in-transit population is (tensor_issued_total_ - tensor_unit_->
+    // current_fifo_pushes()); adding the FIFO's current committed depth gives
+    // the exact future occupancy the gate checks against tensor_fifo_depth.
+    // This event-driven accounting subsumes the issue->FIFO travel window --
+    // there is no separate countdown, and no unit_busy_[TENSOR] slot.
+    Reg<uint64_t> tensor_issued_total_;
 
     Reg<std::optional<IssueOutput>> output_;
     Reg<std::array<SchedulerIssueOutcome, MAX_WARPS>> diagnostics_;

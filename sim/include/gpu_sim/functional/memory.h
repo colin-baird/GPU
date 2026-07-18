@@ -156,6 +156,28 @@ public:
         }
     }
 
+    // Byte-level read (sub-word access for TMMA's packed-INT8 tile streams,
+    // spec sec 2.2). Extracts one byte from the containing word; out-of-range
+    // word index returns 0, matching read32's clamp behavior.
+    uint8_t read_byte(uint32_t byte_addr) const {
+        uint32_t word = read32(byte_addr & ~0x3u);
+        uint32_t shift = (byte_addr & 0x3u) * 8;
+        return static_cast<uint8_t>((word >> shift) & 0xFFu);
+    }
+
+    // Byte-level write, symmetric with read_byte (test/staging convenience --
+    // there is no architectural sub-word SHST). Read-modify-write the
+    // containing word; out-of-range word index is silently dropped.
+    void write_byte(uint32_t byte_addr, uint8_t value) {
+        uint32_t word_idx = (byte_addr >> 2);
+        if (word_idx >= words_.size()) {
+            return;
+        }
+        uint32_t shift = (byte_addr & 0x3u) * 8;
+        uint32_t mask = ~(0xFFu << shift);
+        words_[word_idx] = (words_[word_idx] & mask) | (static_cast<uint32_t>(value) << shift);
+    }
+
     void reset() {
         std::fill(words_.begin(), words_.end(), 0u);
     }

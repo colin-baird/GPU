@@ -34,9 +34,10 @@ struct Stats {
 
     // Issue-scoreboard stall reasons. These give finer-grained breakdowns of
     // the warp_stall_unit_busy[] family above. Indexed by the seven real
-    // ExecUnit values (ALU..ACCUM); the SYSTEM and ACCUM slots stay zero
-    // (SYSTEM has no fixed unit; ACCUM is fully pipelined and reserves no
-    // writeback slot).
+    // ExecUnit values (ALU..TENSOR); the SYSTEM and TENSOR slots stay zero
+    // (SYSTEM has no fixed unit; TENSOR reserves no writeback-bitmap slot and
+    // has no unit-busy poll — its own backpressure is tensor_fifo_full_stall_cycles
+    // below).
     //   - unit_busy: issue blocked because a non-pipelined unit (DIVIDE /
     //     TLOOKUP) is still occupied by an iterative op (unit_busy_[u] > 0).
     //   - writeback_contention: issue blocked because the predicted writeback
@@ -46,6 +47,14 @@ struct Stats {
     std::array<uint64_t, NUM_REAL_EXEC_UNITS> scheduler_unit_busy_stall_cycles{};
     std::array<uint64_t, NUM_REAL_EXEC_UNITS> scheduler_writeback_contention_stall_cycles{};
     uint64_t scheduler_ldst_fifo_full_stall_cycles = 0;
+    // Cycles a TMMA/TMEMLD/TMEMZ issue was refused because the tensor
+    // orchestrator's FIFO-occupancy accounting (§4.3, the LDST-gate clone)
+    // predicted an overflow. Distinct from scheduler_unit_busy_stall_cycles
+    // because TENSOR has no compile-time unit-busy poll.
+    uint64_t tensor_fifo_full_stall_cycles = 0;
+    // Cycles a warp was ineligible at TWAIT because its outstanding-tensor
+    // counter was still above the wait threshold (v1: always 0).
+    uint64_t twait_stall_cycles = 0;
 
     // Barrier synchronization (all-warp BARRIER). barrier_arrivals counts
     // BARRIER instructions issued (one per warp per barrier reached);
@@ -71,9 +80,6 @@ struct Stats {
     UnitStats div_stats;
     UnitStats ldst_stats;
     UnitStats tlookup_stats;
-    // The ACCUM execution unit (VDOT8 / MOV_G2A) — the sole fixed-latency
-    // accumulator-file writer.
-    UnitStats accum_stats;
 
     // Memory system
     uint64_t cache_hits = 0;
@@ -137,6 +143,17 @@ struct Stats {
     // unique_lines_histogram.
     std::array<uint64_t, WARP_SIZE> shared_mem_conflict_histogram{};
 
+    // Tensor core (weight-stationary systolic array orchestrator, spec sec
+    // 4.6.1). tensor_mma_count is the number of TMMA ops completed (each one
+    // 16x16x16 = 4096 MACs). tensor_tile_cycles counts cycles in which any
+    // weight/activation stream or TMEMLD/TMEMZ execute cycle is active (array
+    // utilization). tensor_stream_smem_blocked_cycles counts cycles the
+    // streamer holds exclusive SMEM ownership (the SHLD/SHST starvation
+    // window, spec sec 5.7).
+    uint64_t tensor_mma_count = 0;
+    uint64_t tensor_tile_cycles = 0;
+    uint64_t tensor_stream_smem_blocked_cycles = 0;
+
     // Writeback. fixed_writeback_preempted_cycles counts cycles a DUE
     // reserved-slot writeback was held off because a higher-priority load took
     // the port. The due writeback is either a fixed-latency unit (ALU/MUL/
@@ -145,14 +162,6 @@ struct Stats {
     // writeback-stall source — a divide finishing alongside a fixed retire no
     // longer preempts (it buffers in its completion FIFO instead).
     uint64_t fixed_writeback_preempted_cycles = 0;
-    // Cycles the AccumUnit's accumulator-port writeback was held off because a
-    // higher-priority SHLDA accumulator result (from the SharedMemoryUnit) took
-    // the accumulator port. This is the accumulator-port analog of
-    // fixed_writeback_preempted_cycles; it asserts the GLOBAL writeback stall
-    // (§4.7) so the whole front-end freezes uniformly for that one cycle — there
-    // is NO separate local stall. Because the SharedMemoryUnit is
-    // single-in-flight, the AccumUnit is preempted at most one cycle at a time.
-    uint64_t accum_writeback_preempted_cycles = 0;
     // Divides that drained from the completion FIFO into an otherwise-idle
     // writeback cycle BEFORE their reserved slot (the early-exit latency win).
     uint64_t divide_opportunistic_drain_count = 0;

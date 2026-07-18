@@ -57,19 +57,6 @@ public:
     bool current_has_result() const override;
     WritebackEntry consume_result() override;
 
-    // REGISTERED unit->arbiter edge. True when the committed result buffer
-    // holds an accumulator-destined SHLDA load (route_dest(true, ...) set
-    // writes_accum). The arbiter uses this to send the result to the separate
-    // accumulator writeback port instead of the GPRF port — and, in the GPRF
-    // fixed/LDST classification, to EXCLUDE this SHLDA result from being taken
-    // as a GPRF load. A plain SHLD load leaves writes_accum false (default
-    // base behavior would also return false, but we override to peek the
-    // committed buffer's flag).
-    bool current_result_writes_accum() const override {
-        return result_buffer_.current().valid &&
-               result_buffer_.current().writes_accum;
-    }
-
     // The unit's writeback source-type. Returns LDST so the arbiter
     // classifies the SharedMemoryUnit alongside the load gather buffer file
     // for LDST-typed source arbitration. The arbiter's deterministic
@@ -90,6 +77,18 @@ public:
     // LdStUnit -> SharedMemoryUnit cross-stage edge. nullptr-tolerant for
     // unit tests.
     void set_ldst_unit(LdStUnit* ldst) { ldst_ = ldst; }
+    // Back-pointer to the tensor orchestrator's SMEM streamer (spec sec
+    // 5.7). evaluate()'s idle-pop path reads current_smem_owned() (a
+    // REGISTERED committed-state read) before popping a new entry from
+    // shared_mem_fifo_: while the streamer holds exclusive SMEM ownership,
+    // this unit must not start draining a queued SHLD/SHST. An in-flight
+    // access already popped continues draining regardless — the streamer
+    // waits for it via the SharedMemoryUnit's own current_busy() read on its
+    // side of the handshake. nullptr-tolerant for unit tests (no tensor unit
+    // wired => ownership is never held, matching prior behavior exactly).
+    void set_tensor_unit(const class TensorUnit* tensor_unit) {
+        tensor_unit_ = tensor_unit;
+    }
 
     // Snapshot/trace accessors. The unit's current pending entry (the warp
     // being serviced) is exposed for trace classification; nullptr when idle.
@@ -130,6 +129,7 @@ private:
 
     RegFifo<AddrGenFIFOEntry>* shared_mem_fifo_ = nullptr;  // back-pointer
     LdStUnit* ldst_ = nullptr;                              // back-pointer
+    const class TensorUnit* tensor_unit_ = nullptr;         // back-pointer
 };
 
 } // namespace gpu_sim

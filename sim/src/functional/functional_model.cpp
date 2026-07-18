@@ -2,11 +2,13 @@
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/functional/alu.h"
 #include "gpu_sim/isa.h"
+#include <array>
 
 namespace gpu_sim {
 
 FunctionalModel::FunctionalModel(const SimConfig& config)
     : config_(config),
+      tmem_(config.tmem_rows),
       memory_(config.external_memory_size_bytes),
       instr_mem_(config.instruction_mem_size_bytes),
       lookup_table_(config.lookup_table_entries),
@@ -22,10 +24,9 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     panic_pc_ = 0;
     sequence_counter_ = 0;
 
-    // The accumulator file has no kernel-argument seeding; it starts cleared so
-    // a VDOT8 accumulation chain begins from a known-zero state unless software
-    // first writes it via MOV_G2A.
-    accum_file_.reset();
+    // TMEM has no kernel-argument seeding; it starts cleared on every kernel
+    // launch (spec sec 6.6).
+    tmem_.reset();
     // The per-SM scratchpad has no kernel-argument seeding either; it starts
     // cleared so a SHLD before any SHST returns 0.
     shared_mem_.reset();
@@ -42,7 +43,7 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
 
 void FunctionalModel::reset() {
     reg_file_.reset();
-    accum_file_.reset();
+    tmem_.reset();
     shared_mem_.reset();
     panicked_ = false;
     panic_warp_ = 0;
@@ -113,9 +114,6 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
         uint32_t rs1_val = reg_file_.read(warp_id, lane, d.rs1);
         uint32_t rs2_val = reg_file_.read(warp_id, lane, d.rs2);
-        uint32_t accum_val = d.reads_accum
-            ? accum_file_.read(warp_id, lane, d.accum_index)
-            : 0;
         uint32_t result = 0;
 
         switch (d.type) {
@@ -195,20 +193,72 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             result = execute_div(d.muldiv_op, rs1_val, rs2_val);
             break;
 
-        case InstructionType::VDOT8:
-            result = execute_vdot8(rs1_val, rs2_val, accum_val);
+        case InstructionType::TMMA: {
+            // TMMA.LO/HI: 16x16x16 weight-stationary tile matmul (spec sec
+            // 2.2). Every tensor instruction is warp-uniform: a_base/b_base
+            // are read from lane 0 only, so the actual work happens once per
+            // instruction (guarded by lane==0) rather than once per lane.
+            // rs1_val/rs2_val above already carry a_base/b_base AT LANE 0 when
+            // lane==0 (rs2 was set to the rd-field mux value by the decoder,
+            // spec sec 4.4).
+            if (lane == 0) {
+                uint32_t a_base = rs1_val;
+                uint32_t b_base = rs2_val;
+                std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> a_tile{};
+                std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> b_tile{};
+                for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
+                    for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+                        a_tile[i][k] = static_cast<int8_t>(
+                            shared_mem_.read_byte(a_base + i * TENSOR_ARRAY_DIM + k));
+                    }
+                }
+                for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+                    for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+                        b_tile[k][j] = static_cast<int8_t>(
+                            shared_mem_.read_byte(b_base + k * TENSOR_ARRAY_DIM + j));
+                    }
+                }
+                auto tile = execute_tmma_tile(a_tile, b_tile);
+                for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
+                    tmem_.accumulate_half(d.tmem_row + i, d.tmma_hi, tile[i].data());
+                }
+            }
+            break;
+        }
+
+        case InstructionType::TMEM_LOAD: {
+            // TMEMLD: tmem[row] <- 32 consecutive SMEM words at gpr[rs1] (the
+            // immediate is NOT added to the address; imm12 is entirely the
+            // TMEM row, spec sec 2.2.1). Warp-uniform: addr is lane 0's rs1.
+            if (lane == 0) {
+                uint32_t addr = rs1_val;
+                std::array<uint32_t, TMEM_BANKS> words{};
+                for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
+                    words[c] = shared_mem_.read32(addr + 4 * c);
+                }
+                tmem_.load_row(d.tmem_row, words);
+            }
+            break;
+        }
+
+        case InstructionType::TMEM_READ:
+            // TMEMRD: gpr_lane_c[rd] <- tmem[row][c] for every lane. Naturally
+            // per-lane (unlike the other tensor ops): each lane's result is a
+            // different TMEM column, written to the GPRF below via has_rd.
+            result = tmem_.read(d.tmem_row, lane);
             break;
 
-        case InstructionType::MOV_G2A:
-            // acc[rd&0xF] <- gpr[rs1]. The GPRF read is rs1_val; the write is
-            // routed to the accumulator file below (writes_accum).
-            result = rs1_val;
+        case InstructionType::TMEM_ZERO:
+            // TMEMZ: tmem[row][*] <- 0. Warp-uniform, no operands.
+            if (lane == 0) {
+                tmem_.zero_row(d.tmem_row);
+            }
             break;
 
-        case InstructionType::MOV_A2G:
-            // gpr[rd] <- acc[rs1&0xF]. accum_val already holds the source
-            // accumulator; the result is written to the GPRF below (has_rd).
-            result = accum_val;
+        case InstructionType::TWAIT:
+            // Issue-stage gate only (like BARRIER): functionally a no-op. The
+            // outstanding-tensor-counter wait is enforced entirely by the
+            // warp scheduler (spec sec 2.5), not by any state change here.
             break;
 
         case InstructionType::TLOOKUP: {
@@ -247,36 +297,6 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             evt.mem_size[lane] = 4;
             evt.is_shared_store = true;
             shared_mem_.write32(addr, rs2_val);
-            break;
-        }
-
-        case InstructionType::SHARED_LOAD_ACCUM: {
-            // SHLDA: acc[rd&0xF] <- shmem[rs1 + imm_i]. Identical scratchpad
-            // read and AGU routing as SHARED_LOAD (is_shared_load drives the
-            // shared-memory FIFO + bank-conflict timing), but the result is
-            // routed to the accumulator file below via writes_accum rather than
-            // the GPRF. The byte address is recorded for the SharedMemoryUnit's
-            // bank-conflict analysis; mem_size is 4.
-            uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
-            evt.mem_addresses[lane] = addr;
-            evt.mem_size[lane] = 4;
-            evt.is_shared_load = true;
-            result = shared_mem_.read32(addr);
-            break;
-        }
-
-        case InstructionType::SHARED_STORE_ACCUM: {
-            // SHSTA: shmem[rs1 + imm_s] <- acc[rs2&0xF]. Same byte-addressed
-            // scratchpad write and AGU routing as SHARED_STORE, but the store
-            // data is the accumulator value (accum_val, already read because
-            // reads_accum is set) instead of a GPRF rs2. The is_shared_store
-            // flag routes the AGU push to the shared-memory FIFO.
-            uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
-            evt.mem_addresses[lane] = addr;
-            evt.store_data[lane] = accum_val;
-            evt.mem_size[lane] = 4;
-            evt.is_shared_store = true;
-            shared_mem_.write32(addr, accum_val);
             break;
         }
 
@@ -327,13 +347,11 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
 
         evt.results[lane] = result;
 
-        // Route the write. Accumulator-destined ops (VDOT8, MOV_G2A) write the
-        // accumulator file; everything else writes the GPRF under the existing
-        // has_rd guard. The two are mutually exclusive by construction
-        // (writes_accum ops set has_rd=false).
-        if (d.writes_accum) {
-            accum_file_.write(warp_id, lane, d.accum_index, result);
-        } else if (d.has_rd && d.rd != 0 && d.type != InstructionType::ECALL &&
+        // Route the write to the GPRF under the has_rd guard. TMEM writes
+        // (TMMA/TMEMLD/TMEMZ) are NOT routed here -- they write
+        // FunctionalTensorMemory directly in their case bodies above and
+        // always have has_rd=false, so they never reach this path.
+        if (d.has_rd && d.rd != 0 && d.type != InstructionType::ECALL &&
             d.type != InstructionType::EBREAK && d.type != InstructionType::BRANCH &&
             d.type != InstructionType::STORE && d.type != InstructionType::FENCE &&
             d.type != InstructionType::INVALID) {

@@ -3,6 +3,7 @@
 #include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
 #include "gpu_sim/timing/divide_unit.h"
+#include "gpu_sim/timing/tensor_unit.h"
 
 #include <algorithm>
 #include <cassert>
@@ -17,14 +18,14 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
         case ExecUnit::DIVIDE:   return SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
         case ExecUnit::TLOOKUP:  return SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP;
         case ExecUnit::LDST:     return SchedulerIssueOutcome::UNIT_BUSY_LDST;
-        case ExecUnit::ACCUM:    return SchedulerIssueOutcome::UNIT_BUSY_ACCUM;
+        case ExecUnit::TENSOR:   return SchedulerIssueOutcome::UNIT_BUSY_TENSOR;
         case ExecUnit::SYSTEM:
         case ExecUnit::NONE:
             break;
     }
     // Unreachable: this is called only from the issue gate, which fires for an
-    // op that writes the GPRF or the accumulator file — always one of the
-    // dispatch units above. SYSTEM/NONE never reach here.
+    // op that writes the GPRF — always one of the dispatch units above.
+    // SYSTEM/NONE never reach here.
     assert(false && "unit_busy_outcome: non-dispatch unit");
     return SchedulerIssueOutcome::UNIT_BUSY_ALU;
 }
@@ -47,7 +48,8 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
         bitmap_len, std::nullopt));
     register_state(&rr_pointer_, &unit_busy_, &writeback_bitmap_,
                    &bitmap_head_, &output_,
-                   &diagnostics_, &ldst_issued_total_, &barrier_arrived_);
+                   &diagnostics_, &ldst_issued_total_, &tensor_issued_total_,
+                   &barrier_arrived_);
 }
 
 void WarpScheduler::set_dependencies(Scoreboard* scoreboard,
@@ -68,14 +70,13 @@ bool WarpScheduler::is_scoreboard_clear(WarpId warp, const DecodedInstruction& d
     // RAW: every source GPRF operand must have no in-flight write.
     if (d.num_src_regs >= 1 && scoreboard_->current_pending(warp, d.rs1)) return false;
     if (d.num_src_regs >= 2 && scoreboard_->current_pending(warp, d.rs2)) return false;
-    // Accumulator-file hazard. A single pending bit per (warp, accum_index)
-    // covers both directions in one check: VDOT8 RAW+WAW (it reads and writes
-    // the same accumulator), MOV_G2A WAW (writes the accumulator), and MOV_A2G
-    // RAW (reads the accumulator). With no DSP-cascade forwarding a
-    // same-accumulator VDOT8 chain stalls on this bit exactly like a MUL chain
-    // stalls on its rd. The accumulator file has no r0, so no index is exempt.
-    if ((d.reads_accum || d.writes_accum) &&
-        scoreboard_->current_accum_pending(warp, d.accum_index)) {
+    // TMEMRD auto-interlock (spec sec 4.3, 8): TMEMRD is the only TMEM op
+    // outside the tensor orchestrator FIFO's program-order guarantee, so
+    // hardware must stall it explicitly while its own warp's
+    // outstanding-tensor counter is nonzero -- otherwise it could read a
+    // TMEM row a same-warp TMMA/TMEMLD/TMEMZ is still writing.
+    if (d.type == InstructionType::TMEM_READ &&
+        scoreboard_->current_outstanding_tensor(warp) != 0) {
         return false;
     }
     // WAW: a write to rd must not race an earlier in-flight write to the same
@@ -105,19 +106,19 @@ size_t WarpScheduler::bitmap_slot(uint32_t offset) const {
 
 void WarpScheduler::evaluate() {
     // Writeback-stall freeze guard. The arbiter (sequenced first in the
-    // evaluate sweep) asserts next_writeback_stall() when a load preempted a
-    // fixed-latency GPRF writeback OR when a SHLDA accumulator result preempted
-    // the AccumUnit on the accumulator port (§4.7). On a stalled cycle the
-    // scheduler early-returns: it issues nothing, advances no issue bookkeeping
-    // (bitmap_head_, the writeback reservation, unit_busy_, the LDST counters),
-    // and its commit() is gated — so the writeback schedule freezes in lockstep
-    // with the pipeline it models. No instruction is lost: the already-issued
-    // instruction is held in current_output_ by the gated commit() (this is
-    // exactly why the accumulator-port preemption asserts the GLOBAL stall — a
-    // lane-local stall that let the scheduler keep running would drop the op
-    // sitting in current_output_ that the frozen operand collector cannot
-    // consume). The body below never runs on a stalled cycle, so the
-    // scheduler's Stats increments stay safely in evaluate().
+    // evaluate sweep) asserts next_writeback_stall() when a load takes the
+    // GPRF writeback port while a due fixed/divide writeback must hold (§4.7 —
+    // the only writeback-stall source now that the accumulator port is gone).
+    // On a stalled cycle the scheduler early-returns: it issues nothing,
+    // advances no issue bookkeeping (bitmap_head_, the writeback reservation,
+    // unit_busy_, the LDST/tensor in-flight counters), and its commit() is
+    // gated — so the writeback schedule freezes in lockstep with the pipeline
+    // it models. No instruction is lost: the already-issued instruction is
+    // held in current_output_ by the gated commit() (this is exactly why the
+    // stall is GLOBAL — a lane-local stall that let the scheduler keep running
+    // would drop the op sitting in current_output_ that the frozen operand
+    // collector cannot consume). The body below never runs on a stalled cycle,
+    // so the scheduler's Stats increments stay safely in evaluate().
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
@@ -224,15 +225,35 @@ void WarpScheduler::evaluate() {
             continue;
         }
 
+        // TWAIT gate (spec sec 2.5, 4.3): a per-warp issue-stage gate on the
+        // warp's OWN outstanding-tensor counter, distinct from the TMEMRD
+        // interlock above. v1 requires decoded.imm == 0 (the decoder rejects
+        // a nonzero TWAIT as INVALID), so this is always a full producer-side
+        // drain; the imm read here future-proofs for a reserved nonzero
+        // wait_group(N) variant. Placed before the combined issue gate below
+        // (TWAIT's target_unit is SYSTEM, which the gate never blocks) so a
+        // TWAIT-blocked warp is diagnosed distinctly rather than falling
+        // through to READY_NOT_SELECTED.
+        if (decoded.type == InstructionType::TWAIT) {
+            const uint8_t threshold = static_cast<uint8_t>(decoded.imm);
+            if (scoreboard_ != nullptr &&
+                scoreboard_->current_outstanding_tensor(w) > threshold) {
+                stats_.twait_stall_cycles++;
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::AT_TWAIT;
+                continue;
+            }
+        }
+
         // Combined issue gate ------------------------------------------------
         const ExecUnit target = decoded.target_unit;
         const bool writes_back = decoded.has_rd && decoded.rd != 0;
         // offset is read by both the bitmap conflict check and the reservation
-        // at issue. Harmless for LDST / SYSTEM / ACCUM (offset 0, never
-        // reserve a GPRF slot). VDOT8 and MOV_G2A run on the ACCUM unit, which
-        // retires on the separate accumulator writeback port and reserves no
-        // bitmap slot — the accum scoreboard hazard (checked above in
-        // is_scoreboard_clear) handles their ordering.
+        // at issue. Harmless for LDST / SYSTEM / TENSOR (offset 0, never
+        // reserve a GPRF slot). TMMA/TMEMLD/TMEMZ run on the TENSOR
+        // orchestrator, which is entirely off-arbiter and reserves no bitmap
+        // slot — the tensor-FIFO occupancy gate below (and the
+        // outstanding-tensor counter's own ordering guarantee, spec sec 8)
+        // handles their backpressure/ordering instead.
         const uint32_t offset = issue_to_writeback_offset(target);
 
         if (target == ExecUnit::LDST) {
@@ -267,9 +288,7 @@ void WarpScheduler::evaluate() {
             // one op of either type, so spacing is correctly enforced.
             const bool issue_is_shared =
                 decoded.type == InstructionType::SHARED_LOAD ||
-                decoded.type == InstructionType::SHARED_STORE ||
-                decoded.type == InstructionType::SHARED_LOAD_ACCUM ||
-                decoded.type == InstructionType::SHARED_STORE_ACCUM;
+                decoded.type == InstructionType::SHARED_STORE;
             const uint32_t fifo_size =
                 ldst_ ? (issue_is_shared ? ldst_->current_shared_fifo_size()
                                          : ldst_->current_fifo_size()) : 0;
@@ -329,10 +348,38 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
                 continue;
             }
-        } else {
+        } else if (target == ExecUnit::TENSOR) {
+            // Tensor-FIFO occupancy accounting (spec sec 4.3): a direct clone
+            // of the LDST FIFO-occupancy gate above. NO unit-busy poll (no
+            // unit_busy_[TENSOR] countdown) and NO writeback-bitmap slot --
+            // TMMA/TMEMLD/TMEMZ are entirely off-arbiter (spec sec 4.6.1,
+            // 4.7). tensor_unit_ may be null in unit tests => treat the FIFO
+            // as never full.
+            const uint64_t fifo_pushes =
+                tensor_unit_ != nullptr ? tensor_unit_->current_fifo_pushes() : 0;
+            const uint32_t fifo_size =
+                tensor_unit_ != nullptr ? tensor_unit_->current_fifo_size() : 0;
+            const uint32_t fifo_depth =
+                tensor_unit_ != nullptr ? tensor_unit_->current_fifo_capacity() : 0;
+            // Read .next() -- intra-stage staged self-read, same shape as
+            // ldst_issued_total_ above.
+            const uint64_t in_flight = tensor_issued_total_.next() - fifo_pushes;
+            if (fifo_depth != 0 &&
+                fifo_size + static_cast<uint32_t>(in_flight) + 1 > fifo_depth) {
+                stats_.warp_stall_unit_busy[w]++;
+                stats_.tensor_fifo_full_stall_cycles++;
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_TENSOR;
+                continue;
+            }
+        } else if (target != ExecUnit::NONE) {
             // Structural hazard: kUnitIterationLatency is 0 for the fully-
             // pipelined ALU / MULTIPLY, so this never blocks them; armed only
-            // for the iterative TLOOKUP.
+            // for the iterative TLOOKUP. ExecUnit::NONE (an INVALID-decoded
+            // instruction, spec §4.8.3) has no entry in the kExecUnitCount-
+            // sized tables and reserves no structural/writeback slot, so it is
+            // excluded from this branch and falls through to selection, where
+            // the dispatch block retires it scheduler-side (no opcoll, no
+            // execution unit).
             if (unit_busy_.next()[exec_unit_index(target)] > 0) {
                 stats_.warp_stall_unit_busy[w]++;
                 stats_.scheduler_unit_busy_stall_cycles[exec_unit_index(target)]++;
@@ -352,19 +399,13 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = unit_busy_outcome(target);
                 continue;
             }
-            // No accumulator writeback-port hazard: VDOT8 / MOV_G2A run on the
-            // ACCUM unit (target == ACCUM, kUnitIterationLatency 0, offset 0),
-            // so they fall through this branch with no structural busy gate and
-            // reserve no slot. The single-latency ACCUM unit plus the
-            // one-op-per-cycle scheduler make a two-accumulator-result port
-            // collision impossible, so no bitmap is needed; the accum
-            // scoreboard hazard (above) handles RAW/WAW.
         }
 
         // Every operand gather is now a uniform single operand-collector cycle
-        // (VDOT8's accumulator comes from the separate accumulator file, not a
-        // third GPRF read port), so the scheduler issues at most one op per
-        // cycle through the single-slot opcoll without any cooldown gate.
+        // (TMMA reads its weight base through the rd-field mux on the existing
+        // two-source gather path, spec sec 4.4 -- no third GPRF port), so the
+        // scheduler issues at most one op per cycle through the single-slot
+        // opcoll without any cooldown gate.
 
         diagnostics_.next_mut()[w] = SchedulerIssueOutcome::READY_NOT_SELECTED;
 
@@ -403,6 +444,39 @@ void WarpScheduler::evaluate() {
         stats_.total_instructions_issued++;
         stats_.warp_instructions[selected_warp]++;
         stats_.barrier_arrivals++;
+    } else if (has_selected_entry &&
+               selected_entry.decoded.type == InstructionType::TWAIT) {
+        // ---- TWAIT (producer-side drain) ------------------------------------
+        // Consumed entirely scheduler-side, mirroring BARRIER: it occupies the
+        // cycle's single issue slot but is never dispatched to an execution
+        // unit and reserves no writeback slot. Unlike BARRIER it does not park
+        // the warp going forward -- the scan-time gate above already ensured
+        // the warp's outstanding-tensor counter was <= the wait threshold
+        // before this warp could be selected, so once selected TWAIT simply
+        // completes (a functional no-op, spec sec 2.5) and issue continues
+        // normally next cycle.
+        func_model_.execute(selected_warp, selected_entry.pc);
+        warps_[selected_warp].instr_buffer.stage_pop();
+        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
+        stats_.total_instructions_issued++;
+        stats_.warp_instructions[selected_warp]++;
+    } else if (has_selected_entry &&
+               selected_entry.decoded.type == InstructionType::INVALID) {
+        // ---- INVALID (illegal / unrecognized opcode) ------------------------
+        // Retired silently scheduler-side (spec §4.8.3): it occupies the
+        // cycle's single issue slot and is counted as issued, but has no
+        // execution unit -- it is NEVER dispatched to the operand collector
+        // (so it burns no opcoll cycle and reserves no writeback slot). It is
+        // deliberately NOT run through func_model_.execute(): functional
+        // execution of an INVALID latches the illegal-instruction panic (cause
+        // 0x2), and the timing model, by contract, does not raise that panic
+        // (the model-divergence caveat in §4.8.3). In practice INVALID only
+        // appears as uninitialized-BRAM fetch-ahead padding past a kernel's
+        // ECALL/EBREAK, so the warp is deactivated by that exit regardless.
+        warps_[selected_warp].instr_buffer.stage_pop();
+        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
+        stats_.total_instructions_issued++;
+        stats_.warp_instructions[selected_warp]++;
     } else if (has_selected_entry) {
         IssueOutput out;
         out.decoded = selected_entry.decoded;
@@ -455,16 +529,23 @@ void WarpScheduler::evaluate() {
             if (writes_back) {
                 writeback_bitmap_.next_mut()[bitmap_slot(offset)] = target;
             }
-        } else {
+        } else if (target == ExecUnit::TENSOR) {
+            // TENSOR reserves no writeback-bitmap slot (off-arbiter, spec sec
+            // 4.6.1/4.7) and arms no unit_busy_ countdown (no compile-time
+            // structural hazard -- backpressure is the FIFO-occupancy gate
+            // above). Advance the issued-total for that gate.
+            tensor_issued_total_.set_next(tensor_issued_total_.next() + 1);
+        } else if (target != ExecUnit::NONE) {
             // Arm the structural-hazard countdown for iterative units.
+            // ExecUnit::NONE (INVALID, spec §4.8.3) has no table entry and
+            // reserves no slot -- excluded here for the same reason as the
+            // issue-gate branch above; it is retired scheduler-side.
             if (kUnitIterationLatency[exec_unit_index(target)] > 0) {
                 unit_busy_.next_mut()[exec_unit_index(target)] =
                     kUnitIterationLatency[exec_unit_index(target)];
             }
             // Reserve the GPRF writeback slot for fixed-latency ops that write
-            // back to the GPRF. The ACCUM unit (VDOT8 / MOV_G2A) reserves no
-            // slot (offset 0, writes_back false) — it retires on the separate
-            // accumulator writeback port, which never needs deconfliction.
+            // back to the GPRF.
             if (writes_back) {
                 writeback_bitmap_.next_mut()[bitmap_slot(offset)] = target;
             }
@@ -473,11 +554,15 @@ void WarpScheduler::evaluate() {
         if (scoreboard_ != nullptr && writes_back) {
             scoreboard_->set_pending(selected_warp, d.rd);
         }
-        // Mark the accumulator destination pending so a same-accumulator RAW/WAW
-        // hazard stalls at issue until this op's accumulator writeback commits
-        // (cleared on the arbiter's accum port at issue + offset).
-        if (scoreboard_ != nullptr && d.writes_accum) {
-            scoreboard_->set_accum_pending(selected_warp, d.accum_index);
+        // Increment the issuing warp's outstanding-tensor counter for every
+        // TMEM-writing op (TMMA/TMEMLD/TMEMZ, spec sec 4.3, 8). The
+        // orchestrator's backward completion wire (TensorUnit::commit())
+        // decrements it asynchronously when that op's TMEM write commits.
+        if (scoreboard_ != nullptr &&
+            (d.type == InstructionType::TMMA ||
+             d.type == InstructionType::TMEM_LOAD ||
+             d.type == InstructionType::TMEM_ZERO)) {
+            scoreboard_->increment_outstanding_tensor(selected_warp);
         }
 
         diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;

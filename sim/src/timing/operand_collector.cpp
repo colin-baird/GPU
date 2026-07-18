@@ -63,9 +63,9 @@ void OperandCollector::commit() {
     // preserved and the cycle re-evaluates identically next tick. The frozen
     // current_output_ is exactly the frozen input the (re-runnable) downstream
     // units pull idempotently. The opcoll honors the GLOBAL writeback stall
-    // like every other issue/execute stage; that single stall now also covers
-    // an accumulator-port preemption (§4.7), so a held ACCUM-bound op is frozen
-    // along with the rest of the front-end and re-presented next cycle.
+    // (a load preempting a due fixed/divide writeback, §4.7) like every other
+    // issue/execute stage, so a held op is frozen along with the rest of the
+    // front-end and re-presented next cycle.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }

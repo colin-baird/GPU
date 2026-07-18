@@ -14,11 +14,11 @@ namespace gpu_sim {
 // Scheduler issue-scoreboard constants.
 //
 // `ExecUnit` (in types.h) has no COUNT sentinel; the tables below are indexed
-// by the enum value of the seven real units (ALU..ACCUM, excluding NONE), so
+// by the enum value of the seven real units (ALU..TENSOR, excluding NONE), so
 // the count is fixed here. Enum order is ALU, MULTIPLY, DIVIDE, LDST, TLOOKUP,
-// SYSTEM, ACCUM, NONE — note LDST precedes TLOOKUP and ACCUM is last before
+// SYSTEM, TENSOR, NONE — note LDST precedes TLOOKUP and TENSOR is last before
 // NONE, so the table initializers below must follow that order.
-constexpr uint32_t kExecUnitCount = 7;  // ALU..ACCUM
+constexpr uint32_t kExecUnitCount = 7;  // ALU..TENSOR
 
 // Fixed iteration / pipeline latencies. TLOOKUP is an iterative fixed-latency
 // unit (a single busy flag + countdown — see tlookup_unit.h); its latency is
@@ -73,7 +73,13 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                // FIFO accounting
     t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency;  // sequential
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                // no fixed unit
-    t[exec_unit_index(ExecUnit::ACCUM)]    = 0;                // fully pipelined
+    t[exec_unit_index(ExecUnit::TENSOR)]   = 0;                // off-arbiter
+                                                               // orchestrator,
+                                                               // self-scheduled
+                                                               // (own FIFO
+                                                               // occupancy gate,
+                                                               // not this
+                                                               // countdown)
     return t;
 }();
 
@@ -82,10 +88,11 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
 // path is REGISTERED, contributing 3 cycles of pipeline depth across the
 // chain. The live scheduler uses compute_issue_to_writeback_offset(unit,
 // configured_mul_depth); this default table is retained for tests that
-// explicitly bind the default. VDOT8 and MOV_G2A run on the ACCUM unit, which
-// retires on the separate accumulator writeback port and reserves NO bitmap
-// slot (offset 0): its latency is internal to the unit (the multiply pipeline
-// depth, reused by AccumUnit), not a reserved-slot offset.
+// explicitly bind the default. TMEMRD runs on the ALU (offset 3, an ordinary
+// GPRF writeback); TMMA/TMEMLD/TMEMZ run on the TENSOR orchestrator, which is
+// entirely off-arbiter (spec sec 4.6.1, 4.7) and reserves NO GPRF bitmap slot
+// (offset 0) — its completion timing is governed by the orchestrator's own
+// stream/FIFO schedule, not a reserved-slot offset.
 constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     std::array<uint32_t, kExecUnitCount> t{};
     t[exec_unit_index(ExecUnit::ALU)]      = 3;                      // 0 + 3 REGISTERED edges
@@ -96,9 +103,10 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
     t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency + 2;    // (LATENCY-1) + 3
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                      // no writeback
-    t[exec_unit_index(ExecUnit::ACCUM)]    = 0;                      // separate accum
-                                                                     // port; reserves
-                                                                     // no GPRF slot
+    t[exec_unit_index(ExecUnit::TENSOR)]   = 0;                      // off-arbiter
+                                                                     // orchestrator;
+                                                                     // reserves no
+                                                                     // GPRF slot
     return t;
 }();
 
@@ -122,11 +130,12 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
             // FIFO. See divide_unit.h.
             offset = kDivideLatency + 2;
             break;
-        case ExecUnit::ACCUM:
-            // The ACCUM unit (VDOT8 / MOV_G2A) retires on the separate
-            // accumulator writeback port; it reserves no GPRF bitmap slot, so
-            // its issue->writeback offset is 0 (its real latency is internal
-            // to the unit, modelled by its own pipeline).
+        case ExecUnit::TENSOR:
+            // The TENSOR orchestrator (TMMA/TMEMLD/TMEMZ) is entirely
+            // off-arbiter (spec sec 4.6.1, 4.7); it reserves no GPRF bitmap
+            // slot, so its issue->writeback offset is 0. (TMEMRD, the one
+            // TMEM-adjacent op that DOES retire on the GPRF port, runs on the
+            // ALU and uses the ALU case above.)
             offset = 0;
             break;
         case ExecUnit::LDST:
@@ -171,26 +180,6 @@ struct WritebackEntry {
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
     uint64_t issue_cycle = 0;  // For latency tracking
-    // Accumulator-file writeback bypass. When writes_accum is set the result is
-    // destined for the special-purpose accumulator file (VDOT8 / MOV_G2A), not
-    // the GPRF, so the arbiter drains it on the separate accumulator writeback
-    // port and clears the accumulator pending bit at accum_index. dest_reg is
-    // forced to 0 on such entries so the GPRF clear path never fires.
-    bool writes_accum = false;
-    uint8_t accum_index = 0;
-
-    // Route this entry's destination, keeping the accumulator-write invariant
-    // in one place: an accumulator-destined result (VDOT8 / MOV_G2A) sets
-    // writes_accum and forces dest_reg=0 so only the arbiter's separate accum
-    // port retires it; a GPRF result carries the architectural rd. Every
-    // accum-writing unit funnels through here so none can forget the dest_reg=0
-    // zeroing — omitting it would double-retire the entry via the GPRF clear
-    // path on top of the accum-port clear.
-    void route_dest(bool to_accum, uint8_t rd, uint8_t acc_index) {
-        writes_accum = to_accum;
-        accum_index = acc_index;
-        dest_reg = to_accum ? 0 : rd;
-    }
 };
 
 // COMBINATIONAL-backward branch-redirect signal. The producer (ALUUnit)
@@ -275,22 +264,13 @@ public:
     // cycle its single-entry buffer becomes valid (so current_has_result()
     // already means "due"), and the gather buffer is a pure variable source.
     virtual bool current_writeback_due() const { return false; }
-
-    // REGISTERED unit->arbiter edge. True when this source's committed result
-    // is destined for the accumulator file (VDOT8 / MOV_G2A) rather than the
-    // GPRF, so the arbiter drains it on the separate accumulator writeback port
-    // (clear_accum_pending) instead of the single-winner GPRF arbitration. The
-    // AccumUnit (the sole fixed-latency accumulator writer) overrides it by
-    // peeking its committed result buffer; every other source leaves the
-    // default false (a GPRF / load / divide writeback never targets the accum
-    // file).
-    virtual bool current_result_writes_accum() const { return false; }
 };
 
 // Test-only ExecutionUnit subclass: a queue of pre-built WritebackEntry values
 // that tests inject directly via enqueue() and the WritebackArbiter pops via
 // consume_result(). Not used in production — production wb-arbiter sources
-// are the fixed-latency units (ALU/MULTIPLY/ACCUM/DIVIDE/TLOOKUP), the
+// are the fixed-latency units (ALU/MULTIPLY/DIVIDE/TLOOKUP), the TENSOR
+// orchestrator (off-arbiter — see tensor_unit.h), the
 // LoadGatherBufferFile, and the SharedMemoryUnit. Even so, the
 // class participates in production wiring through the same WritebackArbiter
 // interface as the real units, so discipline-compliance matters even for the

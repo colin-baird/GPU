@@ -42,7 +42,6 @@ DispatchInput make_unit_input(ExecUnit unit, uint8_t rd,
     in.decoded.target_unit = unit;
     in.decoded.has_rd = true;
     in.decoded.rd = rd;
-    in.decoded.writes_accum = false;
     in.decoded.muldiv_op = mop;
     in.decoded.raw = 0;
     in.warp_id = 0;

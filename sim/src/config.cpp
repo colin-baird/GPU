@@ -54,6 +54,18 @@ void SimConfig::validate() const {
     if (lookup_table_entries < 1) {
         throw std::invalid_argument("lookup_table_entries must be >= 1");
     }
+    if (tensor_array_dim != 16) {
+        // v1 only supports the fixed 16x16x16 weight-stationary array
+        // (square tiles only, spec sec 2.2/sec 10).
+        throw std::invalid_argument("tensor_array_dim must be 16 in v1");
+    }
+    if (tmem_rows < 1 || tmem_rows > 4096) {
+        // 4096 is the range spanned by the 12-bit imm12 TMEM row index.
+        throw std::invalid_argument("tmem_rows must be in [1, 4096]");
+    }
+    if (tensor_fifo_depth < 1) {
+        throw std::invalid_argument("tensor_fifo_depth must be >= 1");
+    }
     if (shared_mem_size_words < 1) {
         throw std::invalid_argument("shared_mem_size_words must be >= 1");
     }
@@ -204,6 +216,9 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "write_buffer_depth") config.write_buffer_depth = num;
         else if (key == "max_outstanding_writes") config.max_outstanding_writes = num;
         else if (key == "lookup_table_entries") config.lookup_table_entries = num;
+        else if (key == "tensor_array_dim") config.tensor_array_dim = num;
+        else if (key == "tmem_rows") config.tmem_rows = num;
+        else if (key == "tensor_fifo_depth") config.tensor_fifo_depth = num;
         else if (key == "shared_mem_size_words") config.shared_mem_size_words = num;
         else if (key == "shared_mem_fifo_depth") config.shared_mem_fifo_depth = num;
         else if (key == "shared_mem_banks") config.shared_mem_banks = num;
@@ -288,6 +303,9 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         else if (key == "write_buffer_depth") write_buffer_depth = num;
         else if (key == "max_outstanding_writes") max_outstanding_writes = num;
         else if (key == "lookup_table_entries") lookup_table_entries = num;
+        else if (key == "tensor_array_dim") tensor_array_dim = num;
+        else if (key == "tmem_rows") tmem_rows = num;
+        else if (key == "tensor_fifo_depth") tensor_fifo_depth = num;
         else if (key == "shared_mem_size_words") shared_mem_size_words = num;
         else if (key == "shared_mem_fifo_depth") shared_mem_fifo_depth = num;
         else if (key == "shared_mem_banks") shared_mem_banks = num;

@@ -54,9 +54,9 @@ void ALUUnit::evaluate() {
     if (has_pending_.next()) {
         const DispatchInput& in = pending_input_.next();
         // Only writeback ops present a result to the writeback arbiter. The
-        // ALU is GPRF-only now (MOV_G2A moved to the ACCUM unit); a GPRF
-        // writeback is (has_rd && rd != 0). MOV_A2G (acc -> gpr) is an ordinary
-        // GPRF writeback here (has_rd=true, writes_accum=false). A non-writeback
+        // ALU is GPRF-only; a GPRF writeback is (has_rd && rd != 0). TMEMRD
+        // (TMEM row -> GPR, spec §4.6) runs on the ALU as an ordinary
+        // fixed-latency GPRF writeback here (has_rd=true). A non-writeback
         // ALU op — a conditional branch, an ALU op writing x0 — reserves NO
         // writeback slot at issue, so it must not occupy any writeback port
         // either. Producing a result buffer entry for it would make the arbiter

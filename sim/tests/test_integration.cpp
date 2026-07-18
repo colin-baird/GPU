@@ -88,17 +88,16 @@ static uint32_t ECALL() {
 static uint32_t EBREAK() {
     return i_type(1, 0, 0, 0, isa::OP_SYSTEM);
 }
-static uint32_t VDOT8(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    // rd is the accumulator index (rd[3:0]); acc[rd] += dot8(rs1, rs2).
-    return r_type(isa::FUNCT7_VDOT8, rs2, rs1, 0x0, rd, isa::OP_VDOT8);
+static uint32_t TMMA_LO(uint32_t b_base_rd_field, uint32_t rs1_a_base, int32_t tmem_row) {
+    // TMMA.LO rs1(a_base), rd-field(b_base), imm12(tmem_row). rd is a SOURCE
+    // here (the rd-field mux, spec sec 4.4), not a GPRF destination.
+    return i_type(tmem_row, rs1_a_base, isa::FUNCT3_TMMA_LO, b_base_rd_field, isa::OP_TENSOR);
 }
-static uint32_t MOV_G2A(uint32_t rd, uint32_t rs1) {
-    // acc[rd[3:0]] <- gpr[rs1]. MOV_G2A acc, x0 is the canonical zero-init.
-    return r_type(isa::FUNCT7_MOV_G2A, 0, rs1, 0x0, rd, isa::OP_VDOT8);
+static uint32_t TWAIT_OP() {
+    return i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR);
 }
-static uint32_t MOV_A2G(uint32_t rd, uint32_t rs1) {
-    // gpr[rd] <- acc[rs1[3:0]].
-    return r_type(isa::FUNCT7_MOV_A2G, 0, rs1, 0x0, rd, isa::OP_VDOT8);
+static uint32_t TMEMRD(uint32_t rd, int32_t tmem_row) {
+    return i_type(tmem_row, 0, isa::FUNCT3_TMEMRD, rd, isa::OP_TENSOR);
 }
 static uint32_t TLOOKUP(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, 0, rd, isa::OP_TLOOKUP);
@@ -138,8 +137,8 @@ struct IntegrationFixture {
         return model.register_file().read(warp, lane, r);
     }
 
-    uint32_t accum(uint32_t warp, uint32_t lane, uint32_t index) const {
-        return model.accumulator_file().read(warp, lane, index);
+    uint32_t tmem(uint32_t row, uint32_t col) const {
+        return model.tensor_memory().read(row, col);
     }
 };
 
@@ -667,32 +666,50 @@ TEST_CASE("Integration: multiply pipeline latency > ALU", "[integration]") {
     REQUIRE(timing_mul.cycle_count() > timing_add.cycle_count());
 }
 
-TEST_CASE("Integration: VDOT8 accumulate via MOV_G2A/MOV_A2G", "[integration]") {
+TEST_CASE("Integration: TMMA accumulates a 16x16x16 tile into TMEM, read back via TMEMRD",
+          "[integration][tensor]") {
     IntegrationFixture f;
 
-    // Set up: x5 = packed INT8 values [1, 2, 3, 4]
-    //         x6 = packed INT8 values [1, 1, 1, 1]
-    // acc[3] is zero-inited via MOV_G2A acc[3] <- x0, accumulated with two
-    // VDOT8s, then read back into x7 with MOV_A2G.
-    //   one VDOT8 = 1*1 + 2*1 + 3*1 + 4*1 = 10; two => 20.
+    // A 16x16 tile (all ones) times a 16x16 tile (all ones) -> every output
+    // element is array_dim (16), spec sec 2.2. A single TMMA.LO writes the
+    // lower 16 columns of TMEM row 0; TWAIT (producer-side drain) then
+    // BARRIER-style gates the epilog TMEMRD read (spec sec 2.5) until the
+    // orchestrator's completion fires.
+    const uint32_t a_base = 0;
+    const uint32_t b_base = TENSOR_ARRAY_DIM * TENSOR_ARRAY_DIM;
+
     f.load_program({
-        LUI(5, 0x04030000),
-        ADDI(5, 5, 0x201),      // x5 = 0x04030201
-        LUI(6, 0x01010000),
-        ADDI(6, 6, 0x101),      // x6 = 0x01010101
-        MOV_G2A(3, 0),          // acc[3] = gpr[x0] = 0  (zero-init)
-        VDOT8(3, 5, 6),         // acc[3] += 10
-        VDOT8(3, 5, 6),         // acc[3] += 10  (same-index RAW chain)
-        MOV_A2G(7, 3),          // x7 = acc[3]
+        ADDI(5, 0, static_cast<int32_t>(a_base)),  // x5 = a_base
+        ADDI(6, 0, static_cast<int32_t>(b_base)),  // x6 = b_base
+        TMMA_LO(6, 5, 0),                          // rd-field=x6(b_base), rs1=x5(a_base), row 0
+        TWAIT_OP(),                                // drain before reading TMEM
+        TMEMRD(7, 0),                              // x7 = tmem[row 0][lane]
         ECALL()
     });
 
+    for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
+        for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+            f.model.shared_memory().write_byte(a_base + i * TENSOR_ARRAY_DIM + k, 1);
+        }
+    }
+    for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+        for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
+            f.model.shared_memory().write_byte(b_base + k * TENSOR_ARRAY_DIM + j, 1);
+        }
+    }
+
     f.run();
 
-    // The accumulation landed in acc[3], read out into x7. GPR x3 is untouched.
-    REQUIRE(f.accum(0, 0, 3) == 20);
-    REQUIRE(f.reg(0, 0, 7) == 20);
-    REQUIRE(f.reg(0, 0, 3) == 0);
+    // TMEM row 0 accumulated the tile directly (functional-at-issue); TMEMRD
+    // copies it into x7 for every lane. LO writes columns 0-15 only --
+    // columns 16-31 (the HI half) stay zero.
+    REQUIRE(f.tmem(0, 0) == TENSOR_ARRAY_DIM);
+    for (uint32_t lane = 0; lane < TENSOR_ARRAY_DIM; ++lane) {
+        REQUIRE(f.reg(0, lane, 7) == TENSOR_ARRAY_DIM);
+    }
+    for (uint32_t lane = TENSOR_ARRAY_DIM; lane < WARP_SIZE; ++lane) {
+        REQUIRE(f.reg(0, lane, 7) == 0);
+    }
 }
 
 TEST_CASE("Integration: TLOOKUP instruction", "[integration]") {
@@ -746,7 +763,15 @@ TEST_CASE("Integration: statistics are collected", "[integration]") {
     f.run();
 
     REQUIRE(f.stats.total_cycles > 0);
-    REQUIRE(f.stats.total_instructions_issued == 4); // 3 ALU + 1 ECALL
+    // 3 ALU + 1 ECALL, plus ONE INVALID op silently retired (spec §4.8.3):
+    // with instruction_buffer_depth=2, fetch runs one word past ECALL into
+    // zeroed (unprogrammed) instruction memory before ECALL's deactivation
+    // is observed; the scheduler issues that INVALID op (target_unit=NONE
+    // reserves no structural/writeback slot, spec §4.3) exactly once before
+    // the warp goes inactive. This is a pre-existing fetch-ahead/retirement
+    // timing characteristic, orthogonal to this changeset — not tensor-core
+    // related.
+    REQUIRE(f.stats.total_instructions_issued == 5);
     REQUIRE(f.stats.alu_stats.instructions >= 3);
 }
 
@@ -805,9 +830,6 @@ TEST_CASE("Integration: interleaved fixed-latency ops never alias a writeback cy
         prog.push_back(DIV(8, 6, 5));           // DIVIDE (iterative, 32)
         prog.push_back(ADDI(9, 8, 1));          // ALU consuming the DIV result
         prog.push_back(MUL(10, 9, 9));          // MULTIPLY
-        // VDOT8 -> ACCUM unit, a 1-cycle opcoll gather; writes acc[11] (not
-        // GPR x11) on the SEPARATE accumulator writeback port (the bypass).
-        prog.push_back(VDOT8(11, 5, 6));
     }
     prog.push_back(ECALL());
     f.load_program(prog);

@@ -2,6 +2,7 @@
 
 #include "gpu_sim/timing/reg.h"
 #include "gpu_sim/types.h"
+#include <cassert>
 
 namespace gpu_sim {
 
@@ -11,12 +12,16 @@ namespace gpu_sim {
 // hand-rolled double-buffer did.
 struct ScoreboardBits {
     bool pending[MAX_WARPS][NUM_REGS] = {};
-    // Parallel pending bits for the special-purpose accumulator register file
-    // (VDOT8 / MOV_G2A / MOV_A2G). Tracked independently of the GPRF pending
-    // array above, so a VDOT8 accumulator write never stalls a GPRF reader and
-    // vice versa. Lives inside the same ScoreboardBits POD, so it rides the
-    // existing single Reg<ScoreboardBits> double-buffer with no extra enroll.
-    bool pending_accum[MAX_WARPS][NUM_ACCUM_REGS] = {};
+    // Per-warp outstanding-tensor counter (spec sec 4.6.1, 7.1, 8): the
+    // number of TMEM-writing ops (TMMA/TMEMLD/TMEMZ) issued by this warp that
+    // have not yet had their completion (backward decrement wire from the
+    // tensor orchestrator) fire. Incremented at issue by the scheduler,
+    // decremented at completion by the TensorUnit. Width bounded by
+    // tensor_fifo_depth (the FIFO-occupancy gate caps total in-flight ops
+    // before this could overflow); uint8_t is ample headroom. Lives inside
+    // the same ScoreboardBits POD, so it rides the existing single
+    // Reg<ScoreboardBits> double-buffer with no extra enroll.
+    uint8_t outstanding_tensor[MAX_WARPS] = {};
 };
 
 class Scoreboard : public RegisteredStage {
@@ -46,20 +51,25 @@ public:
         bits_.next_mut().pending[warp][reg] = false;
     }
 
-    // Accumulator-file pending bits — same REGISTERED double-buffer discipline
-    // as the GPRF trio above, but with NO r0 special-case (the accumulator file
-    // has no hardwired-zero index). current_* reads committed state (scheduler
-    // hazard check); set_*/clear_* write the next slot (issue / writeback).
-    bool current_accum_pending(WarpId warp, RegIndex index) const {
-        return bits_.current().pending_accum[warp][index];
+    // Outstanding-tensor counter — same REGISTERED double-buffer discipline as
+    // the GPRF pending bits above. current_* reads committed state (the
+    // scheduler's TMEMRD auto-interlock / TWAIT gate, spec sec 4.3, 8);
+    // increment/decrement write the next slot. A same-cycle increment (a new
+    // TMMA/TMEMLD/TMEMZ issuing) and decrement (an older one's completion
+    // firing) for the same warp compose correctly: both mutate next_mut() in
+    // place, so evaluate-order within the cycle does not matter.
+    uint8_t current_outstanding_tensor(WarpId warp) const {
+        return bits_.current().outstanding_tensor[warp];
     }
 
-    void set_accum_pending(WarpId warp, RegIndex index) {
-        bits_.next_mut().pending_accum[warp][index] = true;
+    void increment_outstanding_tensor(WarpId warp) {
+        ++bits_.next_mut().outstanding_tensor[warp];
     }
 
-    void clear_accum_pending(WarpId warp, RegIndex index) {
-        bits_.next_mut().pending_accum[warp][index] = false;
+    void decrement_outstanding_tensor(WarpId warp) {
+        assert(bits_.next().outstanding_tensor[warp] > 0 &&
+               "decrement_outstanding_tensor: counter underflow");
+        --bits_.next_mut().outstanding_tensor[warp];
     }
 
     // Flip double-buffered state.

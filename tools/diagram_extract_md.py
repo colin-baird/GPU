@@ -26,7 +26,7 @@ MODULES: list[tuple[str, str]] = [
     # Execute units (siblings).
     ("ALUUnit",                 "Execute"),
     ("MultiplyUnit",            "Execute"),
-    ("AccumUnit",               "Execute"),
+    ("TensorUnit",              "Execute"),
     ("DivideUnit",              "Execute"),
     ("TLookupUnit",             "Execute"),
     ("LdStUnit",                "Execute"),
@@ -60,7 +60,7 @@ ALIAS_PATTERNS_RAW: list[tuple[str, str]] = [
     (r"\bPanicController\b",         "PanicController"),
     (r"\bTLookupUnit\b",             "TLookupUnit"),
     (r"\bMultiplyUnit\b",            "MultiplyUnit"),
-    (r"\bAccumUnit\b",               "AccumUnit"),
+    (r"\bTensorUnit\b",              "TensorUnit"),
     (r"\bDivideUnit\b",              "DivideUnit"),
     (r"\bDecodeStage\b",             "DecodeStage"),
     (r"\bFetchStage\b",              "FetchStage"),
@@ -181,13 +181,14 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("WarpScheduler",        "OperandCollector", "REGISTERED", "issue"),
         ("OperandCollector",     "ALUUnit",          "REGISTERED", "operands"),
         ("OperandCollector",     "MultiplyUnit",     "REGISTERED", "operands"),
-        ("OperandCollector",     "AccumUnit",        "REGISTERED", "operands"),
+        ("OperandCollector",     "TensorUnit",       "REGISTERED", "operands"),
         ("OperandCollector",     "DivideUnit",       "REGISTERED", "operands"),
         ("OperandCollector",     "TLookupUnit",      "REGISTERED", "operands"),
         ("OperandCollector",     "LdStUnit",         "REGISTERED", "operands"),
         ("ALUUnit",              "WritebackArbiter", "REGISTERED", "result"),
         ("MultiplyUnit",         "WritebackArbiter", "REGISTERED", "result"),
-        ("AccumUnit",            "WritebackArbiter", "REGISTERED", "result"),
+        # TensorUnit is off-arbiter (sole TMEM writer, spec §4.6.1/§4.7): it
+        # presents no result at the WritebackArbiter.
         ("DivideUnit",           "WritebackArbiter", "REGISTERED", "result"),
         ("TLookupUnit",          "WritebackArbiter", "REGISTERED", "result"),
         # LdStUnit is NOT a writeback source: load results flow through
@@ -256,7 +257,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     14: [
         ("ALUUnit",              "PanicController", "REGISTERED", "drained"),
         ("MultiplyUnit",         "PanicController", "REGISTERED", "drained"),
-        ("AccumUnit",            "PanicController", "REGISTERED", "drained"),
+        ("TensorUnit",           "PanicController", "REGISTERED", "drained"),
         ("DivideUnit",           "PanicController", "REGISTERED", "drained"),
         ("TLookupUnit",          "PanicController", "REGISTERED", "drained"),
         ("LdStUnit",             "PanicController", "REGISTERED", "drained"),
@@ -283,7 +284,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     16: [
         ("WritebackArbiter", "ALUUnit",          "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "MultiplyUnit",     "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "AccumUnit",        "COMBINATIONAL", "writeback stall"),
+        ("WritebackArbiter", "TensorUnit",       "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "DivideUnit",       "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "TLookupUnit",      "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "LdStUnit",         "COMBINATIONAL", "writeback stall"),
@@ -328,11 +329,30 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("SharedMemoryUnit", "WritebackArbiter", "REGISTERED",    "result"),
         ("SharedMemoryUnit", "PanicController",  "REGISTERED",    "drained"),
     ],
-    # Note: the accumulator-port preemption (a SHLDA result over the AccumUnit,
-    # §4.7) does NOT add cross-stage edges of its own — it asserts the GLOBAL
-    # `next_writeback_stall()`, whose fan-out to the AccumUnit, OperandCollector,
-    # and WarpScheduler is already covered by row 16. There is no separate
-    # local-stall wire and no OperandCollector→WarpScheduler edge.
+    # Row 21: the TENSOR orchestrator's cross-stage edges (spec §4.6.1/§5.7).
+    #   - The SMEM-streamer ownership handshake with the SharedMemoryUnit is a
+    #     REGISTERED committed-state read in BOTH directions: TensorUnit reads
+    #     the SharedMemoryUnit's committed busy before asserting the grant, and
+    #     the SharedMemoryUnit reads TensorUnit's committed grant before popping
+    #     new shared_mem_fifo_ work.
+    #   - The scheduler's tensor-FIFO occupancy gate reads TensorUnit's
+    #     committed FIFO size/pushes (a REGISTERED back-pressure accessor, a
+    #     clone of the LdSt FIFO-occupancy gate).
+    # (The OperandCollector→TensorUnit issue edge, the TensorUnit→Scoreboard
+    # counter-decrement, the TensorUnit→PanicController drained query, and the
+    # WritebackArbiter→TensorUnit writeback-stall fan-out are covered by rows
+    # 7, 8, 14, and 16 respectively.)
+    21: [
+        ("SharedMemoryUnit", "TensorUnit",       "REGISTERED",    "smem busy"),
+        ("TensorUnit",       "SharedMemoryUnit", "REGISTERED",    "smem grant"),
+        ("TensorUnit",       "WarpScheduler",    "REGISTERED",    "tensor FIFO occupancy"),
+    ],
+    # Row 22: TensorUnit completion drives the per-warp outstanding-tensor
+    # counter decrement into the scoreboard (staged backward write, spec
+    # §4.6.1/§8) -- the matching increment is scheduler-side at issue.
+    22: [
+        ("TensorUnit",       "Scoreboard",       "REGISTERED",    "tensor counter"),
+    ],
 }
 
 

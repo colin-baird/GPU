@@ -222,7 +222,23 @@ public:
     bool port_claimed() const { return port_claimed_; }
     void claim_port() { port_claimed_ = true; }
 
-    void seed() override {}  // the committed deque is the only state
+    void seed() override {
+        // Re-establish "next == current" for the staging side, exactly as
+        // Reg::seed() copies next_ = current_. On a normal cycle the previous
+        // commit() already drained the staging (staged_pushes_ empty, pops_ 0,
+        // port free), so this is a no-op. It matters only when the owning
+        // stage SKIPPED its commit() the previous cycle -- the global
+        // writeback-stall freeze, where a frozen unit early-returns from
+        // commit() (spec sec 4.7). Without this, a push/pop staged in the
+        // frozen cycle's evaluate() would survive uncommitted and re-stack on
+        // the next re-evaluated cycle (the DivideUnit completion FIFO and the
+        // TENSOR orchestrator FIFO both stage in evaluate() and freeze in
+        // commit(), so the leak would breach their load-proof depth bounds).
+        // Discarding it here makes a frozen cycle re-derive identically.
+        staged_pushes_.clear();
+        pops_ = 0;
+        port_claimed_ = false;
+    }
 
     void commit() override {
         std::uint32_t to_pop = pops_;
