@@ -10,10 +10,11 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 
 ## Architecture at a Glance
 
-- **ISA:** RV32IM + two custom instructions (VDOT8 for packed INT8 dot-product accumulate, TLOOKUP for fast nonlinear function approximation)
+- **ISA:** RV32IM + custom tensor-core extension (TMMA tile matmul, TMEMRD/TMEMZ/TMEMLD tensor-memory moves, TWAIT completion gate) and TLOOKUP for fast nonlinear function approximation
 - **Pipeline:** Fetch → Decode → Issue (warp scheduler) → Operand Collect → Dispatch → Execute → Writeback
 - **Warps:** 32 threads per warp, 4–8 resident warps per SM (parameterizable)
-- **Execution units:** ALU, pipelined multiply/VDOT8, iterative divide, LD/ST, TLOOKUP — each with independent dispatch controllers
+- **Tensor core:** 16×16 weight-stationary systolic array (INT8×INT8→INT32), fed exclusively from shared memory, accumulating into an SM-global Tensor Memory (TMEM, 32 banks × 128 rows); async multi-outstanding via an orchestrator FIFO with per-warp outstanding counters
+- **Execution units:** ALU, pipelined multiply, iterative divide, LD/ST, TLOOKUP, tensor orchestrator (TENSOR) — each with independent dispatch controllers
 - **Memory:** Direct-mapped L1 data cache (write-through, write-allocate), MSHRs for non-blocking misses, address coalescing, external memory via Avalon-MM behind a swappable bus wrapper
 - **Host interface:** CSR register block for kernel configuration, DMA engine for loading instruction and lookup table BRAMs before launch
 
@@ -29,7 +30,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 - **Untested Changes Log:** [/UNTESTED.md](/UNTESTED.md) — tracker for changes that passed regression but lack targeted test coverage
 - **Onboarding Guide:** [/resources/onboarding.md](/resources/onboarding.md) — introduction to the project, codebase map, build/test/run instructions, and workflow overview for new contributors
 - **Refactor Workflow:** [/resources/refactor_workflow.md](/resources/refactor_workflow.md) — phased checklist for behavior-preserving multi-step refactors (regression-as-contract, consolidation review, no test-authoring round). Distinct from `multi-agent-workflow`, which is shaped for feature additions.
-- **kernel_cc Programming Model:** [/resources/kernel_cc_programming_model.md](/resources/kernel_cc_programming_model.md) — how to write kernels in CUDA-flavored C/C++ (the `kernel_cc` frontend): the `gpu.h` intrinsics, the no-divergence uniformity contract, the accumulator/shared-memory model, the per-lane-stack ABI, `add_gpu_kernel()`, and the latency-hiding / register-pressure performance levers.
+- **kernel_cc Programming Model:** [/resources/kernel_cc_programming_model.md](/resources/kernel_cc_programming_model.md) — how to write kernels in CUDA-flavored C/C++ (the `kernel_cc` frontend): the `gpu.h` intrinsics, the no-divergence uniformity contract, the tensor-core/TMEM/shared-memory model, the per-lane-stack ABI, `add_gpu_kernel()`, and the latency-hiding / register-pressure performance levers.
 
 ## Project Structure
 
@@ -45,7 +46,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   src/                           # Entry point, backend abstraction, backends
   include/runner/                # Runner headers
 /kernel_cc/                    # CUDA-flavored C/C++ kernel frontend (compiles to RISC-V ELF via riscv-gcc)
-  include/gpu.h                  # Intrinsics: identity CSRs, CUDA aliases, accumulator/shared-mem/TLOOKUP/barrier
+  include/gpu.h                  # Intrinsics: identity CSRs, CUDA aliases, tensor-core (TMMA/TMEM/TWAIT)/shared-mem/TLOOKUP/barrier
   runtime/                       # crt0.S (arg capture + per-lane stack) and gpu_kernel.ld.in (linker template)
   cmake/AddGpuKernel.cmake       # add_gpu_kernel() helper: C/C++ kernel -> ELF
   examples/                      # Worked C ports (gemv, matmul_shared)
