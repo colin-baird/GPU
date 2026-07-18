@@ -153,6 +153,18 @@ struct Stats {
     uint64_t tensor_mma_count = 0;
     uint64_t tensor_tile_cycles = 0;
     uint64_t tensor_stream_smem_blocked_cycles = 0;
+    // Orchestrator-FIFO occupancy histogram (spec Appendix B.3: "tensor_fifo_
+    // occupancy histogram"). Index N counts non-frozen cycles on which the
+    // committed FIFO held exactly N queued TMEM-writing ops, for N in 0..16 --
+    // a fixed 17-bucket array (occupancy 0 = empty through 16 = full at the
+    // default tensor_fifo_depth). Mirrors the shape of
+    // shared_mem_conflict_histogram/unique_lines_histogram; unlike those two,
+    // the bucket count is fixed rather than sized from WARP_SIZE, so a
+    // tensor_fifo_depth configured above 16 clamps into the last bucket.
+    // Sampled once per non-frozen cycle in TensorUnit::commit() (never on a
+    // writeback-stall-frozen re-evaluation, which returns before reaching the
+    // sample point).
+    std::array<uint64_t, 17> tensor_fifo_occupancy_histogram{};
 
     // Writeback. fixed_writeback_preempted_cycles counts cycles a DUE
     // reserved-slot writeback was held off because a higher-priority load took

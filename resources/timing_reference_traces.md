@@ -79,7 +79,6 @@ arbiter_consume(T) = T + 2 + ExecLatency
         For the WORST case k=32 there is no opportunistic window: the result is
         DUE at its reserved slot the moment it appears, draining at T + 34
         (= T + 2 + 32), i.e. ExecLatency = 32 either way.
-    VDOT8: ExecLatency = STAGES, plus +1 for the extra operand-collector cycle
 ```
 
 Cycle positions: issue @T → operand-collect @T+1 → unit input @T+2 → execute →
@@ -88,15 +87,18 @@ table (§4.7) exactly:
 
 | Unit | Spec offset (§4.7) | `2 + ExecLatency` |
 |---|---|---|
-| ALU / CSR | 3 | 2+1 |
+| ALU / CSR (also `TMEMRD`) | 3 | 2+1 |
 | Multiply | STAGES+2 = 5 | 2+3 |
 | Divide (reserved slot at issue+34; opportunistic early drain) | 34 (reserved); actual = 2 + k | 2 + k (worst 34) |
 | TLOOKUP | 19 | 2+17 |
-| VDOT8 | Multiply+1 = 6 | 3+3 |
 
 Three registered forward edges (`scheduler→opcoll→unit→arbiter`); the
 operand-collector occupancy contributes the remainder (§4.7, timing_discipline
-row 7).
+row 7). `TMMA`/`TMEMLD`/`TMEMZ` present **no** entry here — they are off-arbiter
+(§4.6.1, §4.7) and their completion timing is governed entirely by the tensor
+orchestrator's own schedule, not this table. See Group E below. `TMEMRD` is the
+one TMEM-adjacent op that *does* retire through this table, as an ordinary
+ALU-path op (§4.7) — see E2.
 
 ### P3 — Scoreboard set/clear visibility (§4.7, §8)
 
@@ -664,17 +666,219 @@ longer preempts (it buffers in its completion FIFO instead).
 
 ---
 
+## Group E — Tensor orchestrator
+
+Derived from §4.6.1 (the pinned timing constants and the `TMEMLD`/`TMEMZ`
+ordering rule), §2.2/§2.2.1 (`TMMA`/`TMEMRD`/`TMEMZ` semantics), §2.5/§4.3/§8
+(`TWAIT`/`TMEMRD` counter gates, the double-buffered scoreboard's decrement
+visibility), and §5.7 (the SMEM-streamer ownership handshake). Config:
+`tensor_array_dim = 16`, `tensor_fifo_depth = 16` (both defaults, §3),
+single warp unless noted.
+
+**Clean-room note.** These six scenarios were derived from the spec sections
+above alone, without reading `tensor_unit.cpp`. Two sub-cycle links in the
+chain are not pinned to the cycle by spec prose alone and are flagged before
+being fixed to a choice (see the callouts inline and
+[Ambiguities — resolution](#ambiguities--resolution-against-the-simulator)):
+(1) whether the tensor orchestrator's own FIFO-accept cycle is also the
+earliest cycle its internal SMEM-request/scheduling logic can observe that
+entry (an intra-unit question the cross-*stage* discipline of §11 doesn't
+by itself pin), and (2) whether "the cycle after the grant commits" (§4.6.1)
+counts one or two registered hops from the request condition to the stream
+actually starting. Both were fixed to the two-hop / same-pass reading below
+and cross-checked against the simulator via `sim/tests/test_reference_traces.cpp`
+(Group E, `[reftrace][tensor]`) — see the resolution note.
+
+### E1 — Single TMMA from idle: weight/activation/completion identity *(exact)*
+
+Let `S` be the cycle the weight stream begins (idle array — no scheduled
+entry ahead of it). §4.6.1's pinned formulas (`a_start = S+1`,
+`array_dim = 16`):
+
+```
+weight stream:      S    .. S+15    (16 cycles, one row/cycle)
+activation stream:   S+1 .. S+16    (16 cycles, one row/cycle; a_start = S+1)
+completion (last output row, i=15): (S+1+15) + 16 + 1 = S + 33
+```
+
+Setting `S = 0` reproduces the spec's own worked idle-array example verbatim
+(weight 0–15, activation 1–16, completion 33) — a sanity check that this is
+just §4.6.1's identity restated symbolically, independent of how `S` itself
+is reached upstream (that's E-follow-on below).
+
+**Concrete instantiation (ties `S` to a full-pipeline issue cycle).** For a
+clean single-warp launch (P1), `TMMA` issues at scheduler cycle `T = 3`.
+`TMMA` completes operand collection in the same 1 cycle as any other op
+(§4.4 — no third GPRF port, no extra opcoll cycle), so by P2's generic
+`issue → opcoll → unit-input` offset, the orchestrator accepts it into the
+FIFO at `A = T + 2 = 5`. From an idle SM, `SharedMemoryUnit` is trivially
+committed-busy-false, so the SMEM-ownership request condition (§5.7:
+"committed-busy false AND an op needs SMEM") is true the same cycle the op
+is accepted — **FLAGGED**: this equates "FIFO-accept cycle" with "earliest
+cycle the orchestrator's own request logic can see the entry," an intra-unit
+sequencing detail §11's cross-*stage* discipline doesn't separately pin.
+Then (§5.7's "one cycle to acquire" REGISTERED grant, §4.6.1's "streams
+start the cycle after the grant commits" — **FLAGGED**, see the Group E
+preamble): grant visible at `A+1 = 6`; weight-stream start `S = A+2 = 7`.
+
+```
+S = T + 4 = 7
+weight stream:     7  .. 22
+activation stream:  8  .. 23
+completion:        S + 33 = 40
+```
+
+**Observable:** `total_mma_completion_cycle == 40` for `{TMMA_LO; TWAIT; ECALL}`
+issued from a clean single-warp launch.
+
+### E2 — Back-to-back TMMA pair: steady-state +16 *(exact, relative)*
+
+Weight streams of consecutive `TMMA`s run back-to-back (bubble-free
+double-buffering, §4.6.1), so the second tile's weight-stream start is
+`S₂ = S₁ + array_dim = S₁ + 16` regardless of `S₁`'s absolute value (i.e.
+independent of the E1 accept/grant chain above):
+
+```
+S₂ = S₁ + 16
+completion₂ = S₂ + 33 = (S₁ + 33) + 16 = completion₁ + 16
+```
+
+**Observable:** the second `TMMA`'s completion is exactly 16 cycles after the
+first's. Already validated by `test_tensor_orchestrator.cpp`'s "two warps'
+TMMAs complete in issue (arrival) order, 16 cycles apart in steady state" —
+not re-added here.
+
+### E3 — TMEMZ immediately after a TMMA: the symmetric completion identity *(exact, relative)*
+
+§4.6.1 states this directly and symmetrically: "a `TMEMZ` following a `TMMA`
+completing at cycle `C` executes at `C` and completes at `C+1`." No
+dependence on how `C` was reached.
+
+```
+TMMA completes @C  =>  TMEMZ executes @C, completes @C+1
+```
+
+**Observable:** `TMEMZ`'s completion is exactly 1 cycle after the preceding
+`TMMA`'s. Already validated by `test_tensor_orchestrator.cpp`'s "TMEMZ
+immediately after a TMMA completes exactly 1 cycle after the TMMA" — not
+re-added here.
+
+### E4 — TMEMRD: ordinary ALU offset-3, gated by the auto-interlock *(exact)*
+
+`TMEMRD` executes on the `ALU` as an ordinary fixed-latency op — 1-cycle
+`ExecLatency`, offset 3 from P2's table, identical to any other ALU op
+(§4.7) — but is ineligible for *issue* while its own warp's outstanding-
+tensor counter is nonzero (the auto-interlock, §4.3/§8), since it is the
+only TMEM op outside the orchestrator FIFO's program-order guarantee.
+
+Given the warp's last outstanding tensor op completes at cycle `C`: the
+orchestrator's backward decrement wire writes the counter's `next_` state at
+`C` (§4.6.1); the scoreboard is double-buffered (§8), so the clear is
+**visible to the scheduler at `C+1`** — the same visibility rule as an
+ordinary GPRF `clear_pending` (P3). `TMEMRD` becomes eligible and issues at
+`C+1` (assuming it is the warp's head instruction, as here):
+
+```
+scheduler_issue(TMEMRD) = C + 1
+unit-input (P2)          = C + 1 + 2 = C + 3
+arbiter-consume           = (C+3) + 1 = C + 4     (ALU ExecLatency = 1)
+```
+
+**Concrete instantiation** (`{TMMA_LO; TMEMRD; ECALL}`, single warp, clean
+launch): `C = 40` (E1). `TMEMRD`'s unit-accept (stamped `issue_cycle`) is
+`C + 3 = 43`; its arbiter-consume (`commit_cycle`) is `44` — `commit_cycle -
+issue_cycle == 1`, confirming the "ordinary ALU op" claim independent of the
+interlock's own timing.
+
+**Observable:** `TMEMRD`'s stamped `issue_cycle == completion + 3`;
+`commit_cycle - issue_cycle == 1`; `source_unit == ALU`.
+
+### E5 — TWAIT: consumed at issue the first cycle the counter reads 0 *(exact)*
+
+Identical eligibility rule to E4 (§2.5: "`TWAIT imm` is ineligible while the
+counter is `> imm`", v1 `imm = 0`), but `TWAIT` is issue-consumed (§4.3/§4.9
+gate, like `BARRIER`) rather than dispatched — no operand collection, no
+execution unit, no writeback slot. Given the last outstanding op completes
+at `C`:
+
+```
+scheduler_issue(TWAIT) = C + 1     (issues the same cycle it becomes eligible)
+```
+
+The next (independent, already-buffered) instruction can then issue the
+following cycle, `C + 2`; its own unit-accept (2-operand ALU op, P2) is
+`C + 2 + 2 = C + 4`.
+
+**Concrete instantiation** (`{TMMA_LO; TWAIT; ADDI; ECALL}`, single warp,
+clean launch): `C = 40` (E1, unperturbed — `TWAIT`/`ADDI` don't touch SMEM
+or the tensor FIFO, so the preceding `TMMA`'s own schedule is unaffected by
+what follows it in the program). The `ADDI`'s stamped `issue_cycle = 44 = C+4`.
+
+**Observable:** the first independent instruction after `TWAIT` has stamped
+`issue_cycle == completion + 4`. (Directly corroborates the dedicated tensor
+suite's `twait_release_cycle == completion + 1` convention — E5 just carries
+that one cycle further through an ordinary dependent ALU op to get an
+arbiter-observable number.)
+
+### E6 — SMEM ownership: grant, stream-start, and release-at-stream-end *(exact, one flagged hop)*
+
+Three separate claims, all from §5.7/§4.6.1:
+
+1. **Grant.** "The streamer requests ownership and waits... it reads the
+   `SharedMemoryUnit`'s committed busy state... before asserting the grant"
+   — a REGISTERED, one-cycle-to-acquire `Reg<bool>`. Given the request
+   condition (`SharedMemoryUnit` committed-busy false AND an op needs SMEM)
+   first true at cycle `X`: grant visible (current) at `X+1`.
+2. **Stream start.** §4.6.1: "streams start the cycle after the grant
+   commits" — read as a *second* registered hop from the grant becoming
+   visible: `S = (X+1) + 1 = X+2`. **FLAGGED**: spec prose alone doesn't
+   fully rule out reading "commits" and "asserts" as the same event (which
+   would put `S = X+1` instead, folding the two hops into one) — see the
+   Group E preamble.
+3. **Release.** Ownership is scoped to "any stream or `TMEMLD` burst
+   active" (§4.6.1/§5.7), and the drain phase after the last activation
+   read touches only TMEM, not SMEM — so ownership covers the *stream
+   window*, not full completion: `[S, S + array_dim]` (weight ∪ activation,
+   using E1's `array_dim = 16` window `[S, S+16]`), releasing (grant
+   de-asserts) the cycle after the last activation read, `S + array_dim + 1
+   = S + 17` — **16 cycles before** the op's own completion at `S + 33`
+   (E1). This is a direct consequence of E1's per-op window identity, not a
+   new primitive.
+
+**Concrete instantiation** (single `TMMA` from idle, `T = 3`): `X = A = 5`
+(E1) → grant visible `6` → `S = 7` → weight `7..22`, activation `8..23` →
+release `24` → completion `40` (E1). Ownership is held for exactly 18
+cycles (`7..24` inclusive of both the acquire cycle and the release cycle) —
+consistent with `test_smem_stream_arbitration.cpp`'s independently-measured
+`tensor_stream_smem_blocked_cycles == 18` for one tile, which that file's own
+comment already flags as "the precise +0/+1 registration detail... not
+pinned to the cycle by the spec text alone."
+
+**Observable:** a queued `SHLD` retires strictly before the owning `TMMA`'s
+own completion (already validated by `test_smem_stream_arbitration.cpp`'s
+"SMEM releases at stream end" test — not re-added here); the E1 concrete
+completion cycle (40) independently corroborates the grant/stream-start hop
+count assumed above, since E1 matched the simulator exactly on first
+derivation (see the resolution note).
+
+---
+
 ## Comparison against the simulator (results)
 
 Wired up in two test files on the default `fixed` backend:
-`sim/tests/test_reference_traces.cpp` (full-pipeline groups A, B, D) and
+`sim/tests/test_reference_traces.cpp` (full-pipeline groups A, B, D, E) and
 `sim/tests/test_reference_memory_traces.cpp` (subsystem-direct group C,
 ticking coalescing→cache→memory-interface→gather one cycle at a time in the
 exact `TimingModel::tick()` order). Groups A, B, D matched the reference with
 **no divergence**. The memory harness **corrected the reference's P5 fill-region
 edge accounting by one cycle** (and surfaced one test-only address-aliasing
 artifact) — see [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
-Highlights, with measured actuals:
+Group E's three absolute-cycle cases (E1/E4/E5) also matched **with no
+divergence on first derivation** — including the two flagged sub-cycle hops
+(the FIFO-accept/SMEM-request intra-unit timing and the "cycle after the
+grant commits" two-hop reading) — so both flags are downgraded to "resolved
+by measurement" rather than left open; see the resolution note. Highlights,
+with measured actuals:
 
 | Check | Reference | Measured | Verdict |
 |---|---|---|---|
@@ -698,6 +902,9 @@ Highlights, with measured actuals:
 | C3 fully-scattered cadence (first→last line) | 31 (1 cmd/cyc) | 31 | ✅ |
 | C5 store hit: write-through, no gather wb | yes | yes | ✅ |
 | C6 5th miss stalls `MSHR_FULL`; reads | yes; 5 | yes; 5 | ✅ |
+| E1 single-TMMA completion from idle (`T=3`) | 40 | 40 | ✅ exact |
+| E4 `TMEMRD` unit-accept / commit-issue offset | `C+3`; 1 | `C+3`=43; 1 | ✅ |
+| E5 first post-`TWAIT` dependent issue | `C+4` | `C+4`=44 | ✅ |
 
 Group-C structural facts and D2 are asserted by the pre-existing suite (all
 green): `test_cache` (coalesced-hit 32-slot fill, MSHR exhaustion, write-ack pin
@@ -734,6 +941,11 @@ counters are cited only where a scenario calls them out.
 | C7 | hit-path 1-cycle stall; `fill_conflict_retry_cycles≥1` |
 | D1 | dependent issue cycle; clear-via-gather (not fixed offset) |
 | D2 | `fixed_writeback_preempted_cycles≥1`; `total_cycles` +1; frozen-cycle issue gap |
+| E1 | absolute `TMMA` completion cycle from idle (`tensor_mma_count` delta) |
+| E2, E3 | relative completion spacing/identity — covered by the dedicated tensor suite, not re-added here |
+| E4 | `TMEMRD` stamped `issue_cycle` (= completion+3); `commit_cycle - issue_cycle` (ordinary ALU offset) |
+| E5 | first post-`TWAIT` dependent op's stamped `issue_cycle` (= completion+4) |
+| E6 | SMEM grant/release timing — covered by the dedicated `test_smem_stream_arbitration.cpp` suite, not re-added here |
 
 ---
 
@@ -827,6 +1039,30 @@ reference **fixed a choice**. Status after running the comparison:
    exhaustion and gives the expected 5. The pre-existing
    `test_cache_mshr_merging` ("MSHRFile slot freed this cycle not reusable until
    next") pins the registered free→reuse `+1`.
+8. **Tensor orchestrator: FIFO-accept/SMEM-request intra-unit timing, and the
+   grant→stream-start hop count (E1/E6).** **RESOLVED — matched on first
+   derivation, no correction needed.** Two links in the E1/E6 chain were
+   flagged before measurement: (a) whether the orchestrator's own
+   SMEM-request logic can observe a FIFO entry the same cycle `accept()`
+   pushes it, or only from the following (registered-FIFO-visible) cycle,
+   and (b) whether "streams start the cycle after the grant commits"
+   (§4.6.1) is one registered hop from the request condition or two. The
+   reference fixed both to the "same intra-unit pass" / "two hops" reading
+   (§ Group E preamble) and derived a single concrete number — `TMMA`
+   completion `== 40` for a clean single-warp launch (`T=3`) — that
+   depends on **both** flagged choices simultaneously (a one-hop or
+   next-cycle-visible reading would each shift the answer). `sim/tests/
+   test_reference_traces.cpp`'s `RefTrace E1` measured exactly **40** with
+   no adjustment, and `RefTrace E4`/`E5` (which chain off the same `C=40`)
+   also matched exactly. Because a wrong choice on either flagged hop would
+   have produced a different number and the measurement lines up exactly,
+   both flags are downgraded from "open ambiguity" to "resolved by
+   measurement" — matching how P5's flagged edges were resolved by the
+   memory harness (items 2/3 above), not asserted from source inspection.
+   The counter-decrement-visibility rule reused in E4/E5 (`C+1`) was
+   already independently corroborated by the pre-existing
+   `twait_release_cycle == completion + 1` convention in
+   `test_tensor_orchestrator.cpp`/`test_twait_interlock.cpp`.
 
 ### Residual open item
 

@@ -54,6 +54,16 @@ uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t off) { return b_type(off, rs2, 
 uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t off) { return b_type(off, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH); }
 uint32_t JALR(uint32_t rd, uint32_t rs1, int32_t imm) { return i_type(imm, rs1, 0, rd, isa::OP_JALR); }
 uint32_t ECALL() { return i_type(0, 0, 0, 0, isa::OP_SYSTEM); }
+// TMMA.LO rd_field(b_base), rs1(a_base), imm12(tmem_row) -- mirrors
+// test_tensor_orchestrator.cpp's encoder. x0/x0 is a valid (all-zero) SMEM
+// address pair; Group E only probes timing, not tile contents.
+uint32_t TMMA_LO(uint32_t b_base_field, uint32_t a_base, int32_t tmem_row) {
+    return i_type(tmem_row, a_base, isa::FUNCT3_TMMA_LO, b_base_field, isa::OP_TENSOR);
+}
+uint32_t TMEMRD(uint32_t rd, int32_t tmem_row) {
+    return i_type(tmem_row, 0, isa::FUNCT3_TMEMRD, rd, isa::OP_TENSOR);
+}
+uint32_t TWAIT() { return i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR); }
 
 // ---- a recording full-pipeline run -----------------------------------------
 struct WbRec {
@@ -114,6 +124,42 @@ struct PipeRun {
     }
     uint32_t reg(uint32_t w, uint32_t l, uint32_t r) const { return model.register_file().read(w, l, r); }
 };
+
+// ---- Group E support: TENSOR is off-arbiter, so its completions never show
+// up in PipeRun's WritebackEntry stream. Absolute completion cycles are
+// tracked via stats.tensor_mma_count deltas instead -- the same technique
+// test_tensor_orchestrator.cpp's file header documents as the only
+// completion-timing observability route through the full TimingModel (no
+// public accessor for the Scoreboard's outstanding-tensor counter or the
+// TensorUnit's FIFO exists at this level). Returns the absolute cycle
+// (TimingModel::cycle_count()) at which the (n+1)-th TMMA completion fires,
+// or nullopt if fewer than n+1 completions occur within max_cycles.
+std::optional<uint64_t> tmma_completion_cycle(const std::vector<uint32_t>& prog,
+                                              uint32_t num_warps, uint32_t n,
+                                              uint64_t max_cycles = 5000) {
+    SimConfig config;
+    config.num_warps = num_warps;
+    config.start_pc = 0;
+    config.instruction_buffer_depth = 3;
+    FunctionalModel model(config);
+    for (size_t i = 0; i < prog.size(); ++i)
+        model.instruction_memory().write(static_cast<uint32_t>(i), prog[i]);
+    model.init_kernel(config);
+    Stats stats;
+    TimingModel timing(config, model, stats);
+    uint64_t prev = 0;
+    uint32_t seen = 0;
+    for (uint64_t i = 0; i < max_cycles; ++i) {
+        const bool keep = timing.tick();
+        if (stats.tensor_mma_count > prev) {
+            if (seen == n) return timing.cycle_count();
+            ++seen;
+            prev = stats.tensor_mma_count;
+        }
+        if (!keep) break;
+    }
+    return std::nullopt;
+}
 
 }  // namespace
 
@@ -363,4 +409,90 @@ TEST_CASE("RefTrace C-hit-vs-miss: 2nd same-line load hits; one external read", 
     // two total line requests.
     CHECK(r.stats.unique_lines_histogram[0] == 2);
     CHECK(r.stats.total_line_requests == 2);
+}
+
+// =============================== Group E =====================================
+// Tensor orchestrator (spec sec 4.6.1/2.2/2.5/8). The other four dedicated
+// tensor test files (test_tensor_orchestrator.cpp, test_twait_interlock.cpp,
+// test_smem_stream_arbitration.cpp, test_tensor_backpressure.cpp) already
+// cover the RELATIVE claims from the reference doc's Group E (steady-state
+// 16-cycle back-to-back spacing; the TMEMZ-after-TMMA completion+1 identity;
+// SMEM ownership releasing at stream end, not completion) via issue-cycle
+// deltas that are immune to any frontend-depth offset. The three cases below
+// are the reference-trace-style ABSOLUTE-cycle claims that aren't exercised
+// elsewhere -- tied to P1's fixed first-issue cycle (3), matching this
+// file's Group A/B/D convention.
+
+TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
+          "absolute cycle from a clean single-warp launch",
+          "[reftrace][tensor]") {
+    // T=3 (P1, clean single-warp launch) -> unit-input/accept A=T+2=5 (P2's
+    // generic issue->unit-input offset applies to TENSOR identically to
+    // every other unit -- TMMA completes operand collection in 1 cycle,
+    // sec 4.4) -> SMEM ownership grant condition (SharedMemoryUnit
+    // committed-busy false AND an op needs SMEM) true @A (SharedMemoryUnit
+    // idle from launch) -> grant visible @A+1=6 (sec 5.7: REGISTERED grant,
+    // one cycle to acquire) -> weight-stream start S = (grant-visible
+    // cycle)+1 = A+2 = 7 (sec 4.6.1: "streams start the cycle after the
+    // grant commits") -> completion = S + 2*array_dim + 1 = S+33 = 40
+    // (sec 4.6.1's pinned formula, array_dim=16). FLAGGED (see the
+    // reference doc's Ambiguities): the exact accept->grant->stream-start
+    // hop count (two registered hops vs. one) is the one link in this
+    // chain not pinned to the cycle by spec text alone.
+    auto c = tmma_completion_cycle({TMMA_LO(0, 0, 5), TWAIT(), ECALL()}, 1, 0);
+    REQUIRE(c.has_value());
+    CAPTURE(*c);
+    CHECK(*c == 40);
+}
+
+TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ALU offset-3 plus interlock'): "
+          "TMEMRD is an ordinary ALU offset-3 op once the auto-interlock releases",
+          "[reftrace][tensor]") {
+    auto completion = tmma_completion_cycle({TMMA_LO(0, 0, 5), TMEMRD(10, 5), ECALL()}, 1, 0);
+    REQUIRE(completion.has_value());
+
+    PipeRun r(1);
+    r.run({TMMA_LO(0, 0, 5), TMEMRD(10, 5), ECALL()});
+    const WbRec* rd = r.first(0, 10);
+    REQUIRE(rd);
+    CAPTURE(*completion, rd->issue_cycle, rd->commit_cycle);
+
+    // Ordinary ALU op once eligible: unit-input -> arbiter is ExecLatency=1
+    // cycle (P2), identical to any other ALU op (sec 4.7: "TMEMRD ...
+    // retires as an ordinary fixed-latency ALU-path source").
+    CHECK(rd->source_unit == ExecUnit::ALU);
+    CHECK(rd->commit_cycle - rd->issue_cycle == 1);
+
+    // Auto-interlock: TMEMRD is ineligible while the warp's own
+    // outstanding-tensor counter is nonzero (sec 4.3/8), clearing visible
+    // the cycle after the TMMA's completion commits (sec 4.6.1's backward
+    // decrement wire into the double-buffered scoreboard, sec 8) -- so
+    // TMEMRD's scheduler-issue cycle is completion+1, and its stamped
+    // issue_cycle (unit-accept) is scheduler_issue+2.
+    CHECK(rd->issue_cycle == *completion + 1 + 2);
+}
+
+TEST_CASE("RefTrace E3 (Group E sec 'TWAIT consumed at issue'): TWAIT releases "
+          "the cycle after the completion that clears the counter, then "
+          "issue-consumes same cycle",
+          "[reftrace][tensor]") {
+    auto completion = tmma_completion_cycle(
+        {TMMA_LO(0, 0, 5), TWAIT(), ADDI(20, 0, 99), ECALL()}, 1, 0);
+    REQUIRE(completion.has_value());
+
+    PipeRun r(1);
+    r.run({TMMA_LO(0, 0, 5), TWAIT(), ADDI(20, 0, 99), ECALL()});
+    const WbRec* after = r.first(0, 20);
+    REQUIRE(after);
+    CAPTURE(*completion, after->issue_cycle);
+
+    // TWAIT is issue-consumed (a functional no-op, sec 2.5/4.3): it becomes
+    // eligible at completion+1 (registered scoreboard read -- the same
+    // completion+1 identity used throughout the dedicated tensor test
+    // files' twait_release_cycle helper) and issues that same cycle,
+    // immediately advancing the PC with no dispatch output. The next
+    // (independent) instruction issues the following cycle, completion+2,
+    // whose stamped issue_cycle (unit-accept, 2-operand ALU op) is
+    // scheduler_issue+2 = completion+4.
+    CHECK(after->issue_cycle == *completion + 4);
 }

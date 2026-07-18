@@ -284,6 +284,23 @@ TEST_CASE("Cache: MSHR stall clears once a fill completes", "[cache]") {
     auto results = make_results();
 
     // Commit between allocations so each scans the committed current_entries_.
+    //
+    // NOTE on which warp's read actually reaches memory: process_load()'s
+    // miss path stages the external read via
+    // mem_if.set_next_read_request(), which writes a SINGLE-SLOT
+    // PulseReg<PendingMemoryRequest> (mem_if's read_request_). This loop
+    // only calls cache.commit() between iterations, never mem_if.commit() --
+    // so each iteration's set_next_read_request() silently overwrites the
+    // previous iteration's still-uncommitted staged request. Only the LAST
+    // allocation's read (i = NUM_MSHRS-1, warp (NUM_MSHRS-1) % NUM_WARPS)
+    // is still staged when tick_mem() below finally calls mem_if.commit(),
+    // so only that one MSHR's external read is ever actually submitted and
+    // will ever complete; the other three MSHRs stay allocated but
+    // permanently unfulfilled for the rest of this test. That's fine here
+    // -- the test's claim is only that freeing ONE MSHR via a completed
+    // fill clears the MSHR_FULL stall, not that all four fill -- but it
+    // does mean the retry below must target the one warp whose fill
+    // genuinely lands, not warp 0.
     for (uint32_t i = 0; i < NUM_MSHRS; ++i) {
         uint32_t addr = i * LINE_SIZE * 100;
         f.claim(i % NUM_WARPS, static_cast<uint8_t>(i + 1));
@@ -291,6 +308,7 @@ TEST_CASE("Cache: MSHR stall clears once a fill completes", "[cache]") {
                                      1, 0, 0));
         f.cache.commit();
     }
+    constexpr uint32_t kFilledWarp = (NUM_MSHRS - 1) % NUM_WARPS;
 
     // Retry load sees the stall. No claim needed: process_load rejects on
     // MSHR exhaustion before touching the gather buffer.
@@ -302,7 +320,9 @@ TEST_CASE("Cache: MSHR stall clears once a fill completes", "[cache]") {
     f.tick_mem(MEM_LATENCY);
     f.cache.handle_responses();
     f.gather_file.commit();  // latch staged has_result
-    // Drain the writeback so the buffer is free.
+    // Drain the writeback so the buffer is free. Only kFilledWarp's buffer
+    // ever completes (see the NOTE above), so this drains exactly one
+    // buffer.
     while (f.gather_file.current_has_result()) {
         (void)f.gather_file.consume_result();
         f.gather_file.commit();  // re-latch after each consume
@@ -310,10 +330,14 @@ TEST_CASE("Cache: MSHR stall clears once a fill completes", "[cache]") {
     f.end_cycle();
 
     f.cache.evaluate();
-    // Now that an MSHR is free, the retry is accepted. Warp 0 is idle (its
-    // gather buffer was just drained), so claim before issuing the new load.
-    f.claim(0);
-    REQUIRE(f.cache.process_load(NUM_MSHRS * LINE_SIZE * 100, 0, FULL_MASK,
+    // Now that an MSHR is free, the retry is accepted. kFilledWarp is the
+    // warp whose gather buffer was just drained (the other three warps
+    // claimed above are still busy -- their reads never reached memory,
+    // per the NOTE above -- so claiming warp 0 here would trip the
+    // gather buffer's "claim lands on a busy buffer" assert whenever
+    // kFilledWarp != 0).
+    f.claim(kFilledWarp);
+    REQUIRE(f.cache.process_load(NUM_MSHRS * LINE_SIZE * 100, kFilledWarp, FULL_MASK,
                                  results, 3, 0, 0));
 }
 

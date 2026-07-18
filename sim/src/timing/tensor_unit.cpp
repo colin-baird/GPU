@@ -189,6 +189,23 @@ void TensorUnit::commit() {
     }
     next_completion_.reset();
 
+    // Tensor-FIFO occupancy histogram (spec Appendix B.3: "tensor_fifo_
+    // occupancy histogram"). Sampled once per non-frozen commit -- the
+    // writeback-stall early return above already guarantees a frozen
+    // re-evaluation never reaches this point, so no separate gating flag is
+    // needed here (unlike tensor_tile_cycles/tensor_stream_smem_blocked_cycles
+    // below, which are gated on scratch flags because they capture something
+    // that only sometimes happened THIS cycle -- FIFO occupancy is always
+    // defined). Bucket = the committed FIFO size at the start of this cycle
+    // (fifo_.current_size(), read before commit_all() applies this cycle's
+    // push/pop), clamped into the last bucket for any tensor_fifo_depth
+    // configured larger than the histogram's 17 buckets.
+    {
+        const size_t occupancy = std::min(
+            fifo_.current_size(), stats_.tensor_fifo_occupancy_histogram.size() - 1);
+        stats_.tensor_fifo_occupancy_histogram[occupancy]++;
+    }
+
     // Utilization / occupancy stats, gated on this-cycle scratch flags so a
     // re-evaluated stalled cycle (which returned above) never double-counts.
     if (tile_active_this_cycle_.value()) {

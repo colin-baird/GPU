@@ -140,6 +140,16 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "TMMA completions:          " << tensor_mma_count << "\n";
     out << "Tile-active cycles:        " << tensor_tile_cycles << "\n";
     out << "Streamer SMEM-blocked cyc.:" << tensor_stream_smem_blocked_cycles << "\n";
+    {
+        uint64_t total_samples = 0;
+        for (uint64_t c : tensor_fifo_occupancy_histogram) total_samples += c;
+        out << "FIFO occupancy histogram:  " << total_samples << " cycles\n";
+        for (uint32_t n = 0; n < tensor_fifo_occupancy_histogram.size(); ++n) {
+            if (tensor_fifo_occupancy_histogram[n] == 0) continue;
+            out << "  occupancy " << std::setw(2) << n << ":           "
+                << tensor_fifo_occupancy_histogram[n] << "\n";
+        }
+    }
     out << "\n";
 
     out << "--- Writeback ---\n";
@@ -256,6 +266,12 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"tensor_tile_cycles\": " << tensor_tile_cycles << ",\n";
     out << "  \"tensor_stream_smem_blocked_cycles\": "
         << tensor_stream_smem_blocked_cycles << ",\n";
+    out << "  \"tensor_fifo_occupancy_histogram\": [";
+    for (uint32_t n = 0; n < tensor_fifo_occupancy_histogram.size(); ++n) {
+        if (n > 0) out << ", ";
+        out << tensor_fifo_occupancy_histogram[n];
+    }
+    out << "],\n";
 
     // Writeback
     out << "  \"fixed_writeback_preempted_cycles\": "

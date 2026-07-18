@@ -1026,6 +1026,6 @@ The following counters are useful diagnostics but are not frozen architectural m
 - `branch_predictions`
 - `branch_mispredictions`
 - `fetch_skip_count`
-- `tensor_mma_count`, `tensor_tile_cycles`, `tensor_fifo_occupancy` histogram, `tensor_fifo_full_stall_cycles`, `tensor_stream_smem_blocked_cycles`, `twait_stall_cycles`
+- `tensor_mma_count`, `tensor_tile_cycles`, `tensor_fifo_occupancy_histogram`, `tensor_fifo_full_stall_cycles`, `tensor_stream_smem_blocked_cycles`, `twait_stall_cycles`
 
 They may be checked by tests when explicitly called out, but they are not the core performance contract. (These replace the deleted `accum_stats` / `accum_writeback_preempted_cycles` counters from the earlier VDOT8/ACCUM design.)
