@@ -25,7 +25,8 @@ namespace {
 constexpr uint32_t kInputLength = 128;
 constexpr uint32_t kTileOutputs = 32;
 constexpr uint32_t kInputWords = kInputLength / 4;
-constexpr uint32_t kTileStrideBytes = kInputWords * kTileOutputs * sizeof(uint32_t);
+constexpr uint32_t kTileK = 16;                     // tensor-core reduction tile width
+constexpr uint32_t kKTiles = kInputLength / kTileK; // 8 k-tiles (must match K_TILES in the kernel)
 constexpr uint32_t kActivationBase = 512;
 constexpr uint32_t kActivationEntries = 256;
 constexpr uint32_t kActivationScale = 256;
@@ -190,30 +191,35 @@ void load_input_vector(const std::vector<int8_t>& input, FlatMemory& memory) {
     }
 }
 
+// Kernel-friendly weight^T tile packing (must match
+// fused_linear_activation_kernel.S's B_lo/B_hi tile addressing): for warp w,
+// k-tile kt (0..kKTiles-1), half h (0=LO cols, 1=HI cols), a contiguous 256 B
+// row-major 16x16 INT8 tile at
+//   weights_base + ((w*kKTiles + kt)*2 + h) * 256
+// holding tile[k_local][j_local] = weights[w*32 + h*16 + j_local][kt*16 + k_local]
+// -- i.e. weights^T, pre-tiled so the kernel can stage each tile as a flat
+// 64-word copy (COPY_TILE256) with no runtime transposition. Mirrors
+// gemv_bench.cpp's load_matrix exactly (same idiom, K=128 instead of K=256).
 void load_weight_tiles(const std::vector<int8_t>& weights, uint32_t output_count,
                        uint32_t weights_base, FlatMemory& memory) {
-    const uint32_t tile_count = output_count / kTileOutputs;
+    const uint32_t num_warps = output_count / kTileOutputs;
 
-    for (uint32_t tile = 0; tile < tile_count; ++tile) {
-        for (uint32_t chunk = 0; chunk < kInputWords / 4; ++chunk) {
-            for (uint32_t lane = 0; lane < kTileOutputs; ++lane) {
-                const uint32_t output_index = tile * kTileOutputs + lane;
-                const uint32_t input_base = chunk * 16;
-                const uint32_t chunk_base = weights_base +
-                                            tile * kTileStrideBytes +
-                                            chunk * 4 * kTileOutputs * sizeof(uint32_t) +
-                                            lane * sizeof(uint32_t);
-
-                // Match the kernel's lane-major tile layout: four packed words per chunk,
-                // spaced one 32-lane stride apart so each lane can stream them with fixed offsets.
-                for (uint32_t pack = 0; pack < 4; ++pack) {
-                    const uint32_t pack_base = input_base + pack * 4;
-                    const uint32_t packed = pack_int8x4(
-                        weights[output_index * kInputLength + pack_base + 0],
-                        weights[output_index * kInputLength + pack_base + 1],
-                        weights[output_index * kInputLength + pack_base + 2],
-                        weights[output_index * kInputLength + pack_base + 3]);
-                    memory.write32(chunk_base + pack * kTileOutputs * sizeof(uint32_t), packed);
+    for (uint32_t warp = 0; warp < num_warps; ++warp) {
+        for (uint32_t kt = 0; kt < kKTiles; ++kt) {
+            for (uint32_t half = 0; half < 2; ++half) {
+                const uint32_t tile_index = (warp * kKTiles + kt) * 2 + half;
+                const uint32_t tile_base = weights_base + tile_index * 256u;
+                for (uint32_t k_local = 0; k_local < kTileK; ++k_local) {
+                    for (uint32_t j4 = 0; j4 < 16; j4 += 4) {
+                        const uint32_t out_row0 = warp * kTileOutputs + half * 16 + j4;
+                        const uint32_t col = kt * kTileK + k_local;
+                        const uint32_t packed = pack_int8x4(
+                            weights[(out_row0 + 0) * kInputLength + col],
+                            weights[(out_row0 + 1) * kInputLength + col],
+                            weights[(out_row0 + 2) * kInputLength + col],
+                            weights[(out_row0 + 3) * kInputLength + col]);
+                        memory.write32(tile_base + k_local * 16u + j4, packed);
+                    }
                 }
             }
         }
@@ -334,8 +340,8 @@ int main(int argc, char* argv[]) {
 
         const uint32_t input_bytes = kInputWords * sizeof(uint32_t);
         const uint32_t weights_base = (kInputBase + input_bytes + 0xFFFu) & ~0xFFFu;
-        const uint32_t tile_count = output_count / kTileOutputs;
-        const uint32_t weights_bytes = tile_count * kTileStrideBytes;
+        const uint32_t num_warps_for_weights = output_count / kTileOutputs;
+        const uint32_t weights_bytes = num_warps_for_weights * kKTiles * 2u * 256u;
         const uint32_t output_base = (weights_base + weights_bytes + 0xFFFu) & ~0xFFFu;
 
         SimConfig config;

@@ -16,11 +16,12 @@ using namespace gpu_sim;
 
 namespace {
 
-constexpr uint32_t kTileCols = 32;
-// Must match MATMUL_M_TILE in matmul_kernel.S. Each warp folds this many rows
-// of A into a single tile_n iteration, reusing every B-chunk M_TILE times to
-// lift arithmetic intensity. M must be divisible by this value.
-constexpr uint32_t kMTile = 4;
+// Tensor-core geometry constants; must match matmul_kernel.S. Each warp owns a
+// 16-row M-band and computes 16x32 output super-tiles (two N-adjacent 16x16
+// TMMA tiles, LO+HI) reducing K in 16-wide tiles.
+constexpr uint32_t kTensorTileM = 16;  // systolic array dimension (tensor_array_dim)
+constexpr uint32_t kSuperTileN = 32;   // LO+HI super-tile width
+constexpr uint32_t kTileK = 16;        // reduction tile width
 constexpr uint32_t kABaseDefault = 0x00002000;
 
 struct Shape {
@@ -33,9 +34,6 @@ struct Shape {
     uint32_t c_base = 0;
 
     uint32_t a_bytes_per_row() const { return k; }
-    uint32_t b_tile_stride_bytes() const {
-        return (k / 4u) * kTileCols * static_cast<uint32_t>(sizeof(uint32_t));
-    }
     uint32_t c_bytes_per_row() const {
         return n * static_cast<uint32_t>(sizeof(int32_t));
     }
@@ -76,6 +74,8 @@ void print_usage(const char* argv0) {
               << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n";
     std::cerr << "Defaults: --num-warps=" << MAX_WARPS
               << " --memory-latency=" << SimConfig{}.external_memory_latency_cycles << " --max-cycles=5000000 --memory-backend=fixed\n";
+    std::cerr << "Constraints: N % " << kSuperTileN << " == 0, K % " << kTileK
+              << " == 0, M % (num_warps*" << kTensorTileM << ") == 0.\n";
 }
 
 uint32_t parse_u32(const std::string& value, const std::string& name) {
@@ -150,16 +150,24 @@ Options parse_options(int argc, char* argv[]) {
         throw std::invalid_argument("unknown argument: " + arg);
     }
 
-    if (options.shape.n % kTileCols != 0) {
+    if (options.num_warps < 1 || options.num_warps > MAX_WARPS) {
+        throw std::invalid_argument("--num-warps must be in [1, " +
+                                    std::to_string(MAX_WARPS) + "]");
+    }
+    if (options.shape.n % kSuperTileN != 0) {
         throw std::invalid_argument("--n must be a multiple of " +
-                                    std::to_string(kTileCols));
+                                    std::to_string(kSuperTileN));
     }
-    if (options.shape.k % 16u != 0u) {
-        throw std::invalid_argument("--k must be a multiple of 16");
+    if (options.shape.k % kTileK != 0u) {
+        throw std::invalid_argument("--k must be a multiple of " +
+                                    std::to_string(kTileK));
     }
-    if (options.shape.m % kMTile != 0u) {
-        throw std::invalid_argument("--m must be a multiple of " +
-                                    std::to_string(kMTile));
+    const uint32_t band_rows = options.num_warps * kTensorTileM;
+    if (options.shape.m % band_rows != 0u) {
+        throw std::invalid_argument(
+            "--m must be a multiple of num_warps*" + std::to_string(kTensorTileM) +
+            " (= " + std::to_string(band_rows) +
+            ") so each warp's 16-row M-bands tile evenly across M");
     }
     options.shape.recompute_bases();
 
@@ -230,24 +238,21 @@ void load_a_matrix(const std::vector<int8_t>& a, const Shape& shape,
     }
 }
 
-void load_b_tiles(const std::vector<int8_t>& b, const Shape& shape,
-                  FlatMemory& memory) {
-    for (uint32_t tile = 0; tile < shape.n / kTileCols; ++tile) {
-        for (uint32_t chunk = 0; chunk < shape.k / 4; ++chunk) {
-            for (uint32_t lane = 0; lane < kTileCols; ++lane) {
-                const uint32_t col = tile * kTileCols + lane;
-                const uint32_t k = chunk * 4;
-                const uint32_t packed = pack_int8x4(
-                    b[(k + 0) * shape.n + col],
-                    b[(k + 1) * shape.n + col],
-                    b[(k + 2) * shape.n + col],
-                    b[(k + 3) * shape.n + col]);
-                const uint32_t addr = shape.b_base +
-                                      tile * shape.b_tile_stride_bytes() +
-                                      chunk * kTileCols * sizeof(uint32_t) +
-                                      lane * sizeof(uint32_t);
-                memory.write32(addr, packed);
-            }
+// B is plain row-major INT8, identical in shape to load_a_matrix applied to a
+// (K x N) matrix: the kernel's STAGE_TILE stages arbitrary 16x16 sub-tiles
+// directly out of a row-major source at runtime, so no host-side
+// transposition or block-major packing is needed for the tensor-core kernel.
+void load_b_matrix(const std::vector<int8_t>& b, const Shape& shape,
+                   FlatMemory& memory) {
+    for (uint32_t row = 0; row < shape.k; ++row) {
+        for (uint32_t col = 0; col < shape.n; col += 4) {
+            const uint32_t packed = pack_int8x4(
+                b[row * shape.n + col + 0],
+                b[row * shape.n + col + 1],
+                b[row * shape.n + col + 2],
+                b[row * shape.n + col + 3]);
+            const uint32_t addr = shape.b_base + row * shape.n + col;
+            memory.write32(addr, packed);
         }
     }
 }
@@ -341,7 +346,7 @@ void print_summary(const Options& options, const TimingModel& timing, const Stat
     const double cycles = static_cast<double>(timing.cycle_count());
     const double macs_per_cycle = macs / cycles;
 
-    std::cout << "Matmul kernel verified\n";
+    std::cout << "Matmul (tensor-core) kernel verified\n";
     std::cout << "  dimensions: " << s.m << "x" << s.n << "x" << s.k << "\n";
     std::cout << "  resident warps: " << options.num_warps << "\n";
     std::cout << "  memory backend: " << options.memory_backend << "\n";
@@ -386,7 +391,7 @@ int main(int argc, char* argv[]) {
 
         const MatmulCase test_case = build_case(options.shape);
         load_a_matrix(test_case.a, options.shape, model.memory());
-        load_b_tiles(test_case.b, options.shape, model.memory());
+        load_b_matrix(test_case.b, options.shape, model.memory());
         clear_c_matrix(options.shape, model.memory());
         model.init_kernel(config);
 
@@ -408,18 +413,12 @@ int main(int argc, char* argv[]) {
             return 3;
         }
 
-        // Fully coalesced traffic: every memory access touches exactly one
-        // 128-byte line, so all accesses land in histogram bucket 1 and no
-        // access touches 2+ lines.
-        uint64_t multi_line_accesses = 0;
-        for (uint32_t n = 1; n < WARP_SIZE; ++n) {
-            multi_line_accesses += stats.unique_lines_histogram[n];
-        }
-        if (multi_line_accesses != 0) {
-            std::cerr << "Expected fully coalesced memory traffic, observed "
-                      << multi_line_accesses << " multi-line accesses\n";
-            return 4;
-        }
+        // The tensor-core tile-staging loads (STAGE_TILE) legitimately span
+        // multiple cache lines per warp-access -- each of the 8 distinct tile
+        // rows a warp stages is a separate row-stride-S global address, not a
+        // single coalesced line -- so this benchmark does not assert fully
+        // coalesced traffic (matmul_shared_bench.cpp does the same). Correctness
+        // is checked below.
 
         if (!verify_output(model, options.shape, test_case.reference)) {
             return 5;

@@ -1,185 +1,277 @@
     .option norvc
 
-    # M, N, K are passed at runtime through kernel_args (x4, x5, x6).
-    # MATMUL_M_TILE controls how many rows of A each warp folds into a single
-    # tile_n iteration: a single B-chunk is reused across MATMUL_M_TILE rows
-    # before being evicted, lifting arithmetic intensity by that factor over
-    # the previous 1-row-per-warp scheme. M must be a multiple of
-    # MATMUL_M_TILE (host-side validation).
-    .ifndef MATMUL_M_TILE
-    .equ MATMUL_M_TILE, 4
-    .endif
-
-    .equ MATMUL_TILE_COLS, 32                          # SIMT lane width (HW constant)
-    .equ B_CHUNK_BYTES, (MATMUL_TILE_COLS * 4)         # 128 bytes per K-chunk per tile
-    .equ B_INNER_STRIDE, (B_CHUNK_BYTES * 4)           # 512 bytes per k_loop iter (4 chunks)
-
-    # custom-0 (opcode 0x0b, funct3 0x0). VDOT8 accumulates a packed INT8
-    # dot-product into a dedicated 16-entry per-lane ACCUMULATOR file, NOT a
-    # GPR. For VDOT8/MOV_G2A the rd-position register token is an ACCUMULATOR
-    # INDEX (only its low 4 bits select acc[0..15]); for MOV_A2G the
-    # rs1-position token is the accumulator index. `.insn r` only accepts
-    # register tokens, so accumulator index N is written as the token `xN`
-    # (e.g. x0 -> acc[0], x3 -> acc[3]). Reading `VDOT8 x0, ...` does NOT
-    # clobber GPR x0 — x0 here names accumulator 0.
+    # ============================================================================
+    # Baseline tensor-core matmul: C[M x N] = A[M x K] . B[K x N], all row-major
+    # INT8, INT32 accumulate, via the weight-stationary 16x16 systolic array
+    # (TMMA). Companion to tests/matmul_shared/matmul_shared_kernel.S -- same
+    # C = A * B contract and INT8 layout, kept as a separate A/B benchmark
+    # target under tools/bench_compare.py.
     #
-    # Accumulator-index map for this kernel (one per M-tile row):
-    #   acc[0] = row 0   acc[1] = row 1   acc[2] = row 2   acc[3] = row 3
-    # readout GPRs (via MOV_A2G) are x12, x29, x30, x31 respectively.
-    .macro VDOT8 acc, rs1, rs2       # acc[acc&0xF] += dot8(gpr[rs1], gpr[rs2])
-        .insn r 0x0b, 0x0, 0x00, \acc, \rs1, \rs2
+    # Because every TMMA operand must be staged through the shared-memory
+    # scratchpad (SMEM is the tensor core's only input source, spec sec 5.7),
+    # and because TMEM output rows are per-warp immediates rather than runtime
+    # addresses (forcing exclusive per-warp ownership rather than the old
+    # multi-warp cooperative block staging), this kernel's design converges
+    # with matmul_shared's: both stage tiles through a private per-warp SMEM
+    # region and both walk M/N/K identically. This is an expected consequence
+    # of the tensor-core pivot, not an oversight -- see matmul_shared_kernel.S
+    # for the fully commented design; this file mirrors it verbatim.
+    #
+    # Per-warp ownership (no cross-warp cooperation; see the TMEM-immediate trap
+    # below). Warp w owns the 16-row band(s) [w*16, w*16+16), striding by
+    # num_warps*16 across M. For each owned M-band, the warp walks N in 32-wide
+    # super-tiles and, for each, reduces K in 16-wide tiles:
+    #
+    #   * LO/HI super-tile pairing (the epilog trap). A lone 16x16 tile's TMEMRD
+    #     would leave lanes 16-31 with foreign data -- there is no lane masking,
+    #     no divergence. So every output tile is a 16-row x 32-column super-tile:
+    #     two N-adjacent 16x16 B tiles (columns n..n+16 and n+16..n+32)
+    #     accumulated into the LO and HI halves of the SAME 16 TMEM rows. One
+    #     TMEMRD per row then yields a full 32-wide output row -> one coalesced
+    #     32-lane SW.
+    #
+    #   * Per-warp TMEM regions (immediate-only rows). TMMA/TMEMRD/TMEMZ take the
+    #     TMEM row as a 12-bit IMMEDIATE, never a register -- it cannot be
+    #     computed from warp_id at runtime. So this file branches ONCE on
+    #     warp_id into one of MAX_WARPS (8) otherwise-identical code blocks
+    #     (macro MM_BODY, instantiated per warp with its TMEM row baked in as a
+    #     literal). Warp w's TMEM row base is w*16 (tmem_rows=128 = 8*16).
+    #
+    #   * Per-warp SMEM staging regions. Warp w stages at SMEM byte base w*2048
+    #     (16 KB / 8 warps). Within that: A tile at +0 (256 B), B_lo tile at
+    #     +256 (256 B), B_hi tile at +512 (256 B). Because each warp's region is
+    #     disjoint, no BARRIER is needed anywhere in this kernel -- warps never
+    #     observe each other's staged data.
+    #
+    #   * TWAIT before restaging (the SMEM WAR trap). TMMAs are async: a later
+    #     SHST restaging the SAME buffer could -- in a narrow grant-handoff
+    #     window -- land before an un-streamed TMMA has read it. So each K-tile
+    #     iteration ENDS with the two TMMAs, and the NEXT iteration BEGINS with
+    #     TWAIT before restaging (conservative until wait_group(N) exists). The
+    #     final TMEMRD epilog needs no TWAIT -- TMEMRD auto-interlocks on the
+    #     issuing warp's own outstanding-tensor counter in hardware.
+    #
+    # Tile staging (STAGE_TILE): a 16x16 INT8 row-major tile is copied from a
+    # row-major global matrix (row stride S bytes) into a contiguous 256 B SMEM
+    # tile via two 32-lane SHST passes (half=0 rows 0-7, half=8 rows 8-15). Lane
+    # l covers tile row (half + l>>2), tile byte-in-row (l&3)*4: global word at
+    # tile_origin + row*S + byte_in_row (LW), SHST to smem_dest + row*16 +
+    # byte_in_row. Fully divergence-free: lane_id feeds addresses only.
+    #
+    # Host-side validation (matmul_bench.cpp) guarantees:
+    #   N % 32 == 0,  K % 16 == 0,  M % (num_warps*16) == 0.
+    # ============================================================================
+
+    # ---- custom-0 tensor-core ops (spec sec 2.2/2.2.1) ----
+    # TMMA.LO/HI a_smem, b_smem, row: tmem[row+i][half] += A[i][k]*B[k][j].
+    # rs1 = a_base (activation SMEM byte base); the rd FIELD (not a GPRF write)
+    # is read as b_base (weight SMEM byte base) via decode's rd-field-source mux.
+    .macro TMMA_LO a_smem, b_smem, row
+        .insn i 0x0b, 0x0, \b_smem, \a_smem, \row
     .endm
-    .macro MOV_G2A acc, rs1          # acc[acc&0xF] <- gpr[rs1]  (rs1=x0 zeros it)
-        .insn r 0x0b, 0x0, 0x01, \acc, \rs1, x0
+    .macro TMMA_HI a_smem, b_smem, row
+        .insn i 0x0b, 0x1, \b_smem, \a_smem, \row
     .endm
-    .macro MOV_A2G rd, acc           # gpr[rd] <- acc[acc&0xF]
-        .insn r 0x0b, 0x0, 0x02, \rd, \acc, x0
+    .macro TMEMRD rd, row          # gpr_lane_c[rd] <- tmem[row][c], real GPRF write
+        .insn i 0x0b, 0x2, \rd, x0, \row
+    .endm
+    .macro TMEMZ row               # tmem[row][c] <- 0 for all c (full-row overwrite)
+        .insn i 0x0b, 0x3, x0, x0, \row
+    .endm
+    .macro TWAIT                   # stall until this warp's outstanding-tensor counter == 0
+        .insn i 0x0b, 0x4, x0, x0, 0
+    .endm
+
+    # ---- Shared-memory word access (GPRF <-> scratchpad, custom-2/custom-3) ----
+    .macro SHST rs2, rs1, imm       # shmem[rs1+imm] <- gpr[rs2]
+        .insn s 0x7b, 0x2, \rs2, \imm(\rs1)
+    .endm
+
+    # ---- Stage a 16x16 row-major INT8 tile from global (row stride = \stride
+    #      bytes) into a contiguous 256 B SMEM tile at \dst. \row0/\col0 are
+    #      the tile's origin (element indices; 1 byte/element so also byte
+    #      offsets). \lh2 = lane_id>>2 (0..7), \bir = (lane_id&3)*4. Clobbers
+    #      \s0, \s1, \s2. ----
+    .macro STAGE_TILE dst, src, stride, row0, col0, lh2, bir, s0, s1, s2
+        mul  \s0, \row0, \stride       # s0 = row0*stride
+        add  \s0, \s0, \src
+        add  \s0, \s0, \col0           # s0 = tile_origin (byte addr)
+        mul  \s1, \lh2, \stride        # s1 = lane_hi2*stride (per-lane)
+        add  \s1, \s1, \bir
+        add  \s1, \s1, \s0             # s1 = global addr, half 0
+        slli \s2, \lh2, 4              # s2 = lane_hi2*16
+        add  \s2, \s2, \bir
+        add  \s2, \s2, \dst            # s2 = smem addr, half 0
+        lw   \s0, 0(\s1)
+        SHST \s0, \s2, 0
+        slli \s0, \stride, 3           # s0 = 8*stride
+        add  \s1, \s1, \s0             # s1 = global addr, half 1 (rows +8)
+        addi \s2, \s2, 128             # s2 = smem addr, half 1
+        lw   \s0, 0(\s1)
+        SHST \s0, \s2, 0
+    .endm
+
+    # ---- Per-warp compute body. \trow = warp*16 (both the TMEM row base and,
+    #      not coincidentally, the initial M-row -- both use a 16-row unit). ----
+    .macro MM_BODY trow
+        li   x10, \trow                 # x10 = m_row (current M-band start)
+m_loop\@:
+        bgeu x10, x4, m_done\@          # x4 = M
+        mv   x24, x0                    # x24 = n_col
+n_loop\@:
+        bgeu x24, x5, n_done\@          # x5 = N
+
+        TMEMZ (\trow+0)
+        TMEMZ (\trow+1)
+        TMEMZ (\trow+2)
+        TMEMZ (\trow+3)
+        TMEMZ (\trow+4)
+        TMEMZ (\trow+5)
+        TMEMZ (\trow+6)
+        TMEMZ (\trow+7)
+        TMEMZ (\trow+8)
+        TMEMZ (\trow+9)
+        TMEMZ (\trow+10)
+        TMEMZ (\trow+11)
+        TMEMZ (\trow+12)
+        TMEMZ (\trow+13)
+        TMEMZ (\trow+14)
+        TMEMZ (\trow+15)
+
+        mv   x25, x0                    # x25 = kt (K-tile origin, element units)
+k_loop\@:
+        bgeu x25, x6, k_done\@          # x6 = K
+
+        TWAIT                           # drain before restaging (no-op if idle)
+
+        # A tile: A[m_row..+16][kt..+16], row stride K (x6)
+        STAGE_TILE x17, x1, x6, x10, x25, x20, x21, x26, x27, x28
+        # B_lo tile: B[kt..+16][n_col..+16], row stride N (x5)
+        STAGE_TILE x18, x2, x5, x25, x24, x20, x21, x26, x27, x28
+        # B_hi tile: B[kt..+16][n_col+16..+32]
+        addi x29, x24, 16
+        STAGE_TILE x19, x2, x5, x25, x29, x20, x21, x26, x27, x28
+
+        TMMA_LO x17, x18, \trow
+        TMMA_HI x17, x19, \trow
+
+        addi x25, x25, 16
+        j    k_loop\@
+k_done\@:
+
+        # Epilog: 16 x (TMEMRD + coalesced 32-lane SW), stride N (x23).
+        mul  x30, x10, x5               # m_row * N
+        add  x30, x30, x24               # + n_col
+        add  x30, x30, x8                # + lane
+        slli x30, x30, 2                 # * 4 (bytes)
+        add  x30, x30, x3                # + c_base
+        TMEMRD x31, (\trow+0)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+1)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+2)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+3)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+4)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+5)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+6)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+7)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+8)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+9)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+10)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+11)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+12)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+13)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+14)
+        sw   x31, 0(x30)
+        add  x30, x30, x23
+        TMEMRD x31, (\trow+15)
+        sw   x31, 0(x30)
+
+        addi x24, x24, 32
+        j    n_loop\@
+n_done\@:
+        add  x10, x10, x15               # m_row += num_warps*16
+        j    m_loop\@
+m_done\@:
     .endm
 
     .section .text
     .globl _start
 _start:
-    # x1 = A_base, x2 = B_base, x3 = C_base, x4 = M, x5 = N, x6 = K
-    mv x18, x1                # x18 = A_base
-    mv x19, x2                # x19 = B_base
-    mv x20, x3                # x20 = C_base
-    mv x21, x4                # x21 = M
-    mv x14, x6                # x14 = K (= bytes per A row, INT8)
-    slli x28, x5, 2           # x28 = N * 4 (bytes per C row, INT32)
-    srli x25, x5, 5           # x25 = TILE_COUNT = N / MATMUL_TILE_COLS
-    slli x26, x6, 5           # x26 = B_TILE_STRIDE_BYTES = K * MATMUL_TILE_COLS
-    srli x2,  x6, 4           # x2  = CHUNK_ITERATIONS = K / 16
+    # Kernel args: x1=A_base, x2=B_base, x3=C_base, x4=M, x5=N, x6=K
+    csrr x7, 0xC00            # x7 = warp_id
+    csrr x8, 0xC01            # x8 = lane_id
+    csrr x9, 0xC02            # x9 = num_warps
 
-    csrr x22, 0xC00           # warp_id
-    csrr x23, 0xC01           # lane_id
-    csrr x24, 0xC02           # num_warps
+    # Warp-independent derived values, computed once before the dispatch.
+    slli x15, x9, 4            # x15 = num_warps*16 (M-band stride)
+    slli x16, x7, 11           # x16 = warp_smem_base = warp_id*2048
+    mv   x17, x16               # x17 = a_tile_smem   = warp_smem_base + 0
+    addi x18, x16, 256          # x18 = blo_tile_smem = warp_smem_base + 256
+    addi x19, x16, 512          # x19 = bhi_tile_smem = warp_smem_base + 512
+    srli x20, x8, 2             # x20 = lane_hi2 = lane_id>>2
+    andi x21, x8, 3
+    slli x21, x21, 2            # x21 = byte_in_row = (lane_id&3)*4
+    slli x23, x5, 2             # x23 = c_row_stride = N*4
 
-    # Convert to m-block coordinates: each warp owns MATMUL_M_TILE rows per
-    # outer step, striding by num_warps * MATMUL_M_TILE.
-    li   x1,  MATMUL_M_TILE
-    mul  x22, x22, x1         # x22 = current m_block base row index
-    mul  x24, x24, x1         # x24 = m_block stride
+    # Branch once on warp_id into one of 8 otherwise-identical bodies (the TMEM
+    # row is an immediate and cannot be computed from warp_id at runtime).
+    beq  x7, x0, case0
+    li   x11, 1
+    beq  x7, x11, case1
+    li   x11, 2
+    beq  x7, x11, case2
+    li   x11, 3
+    beq  x7, x11, case3
+    li   x11, 4
+    beq  x7, x11, case4
+    li   x11, 5
+    beq  x7, x11, case5
+    li   x11, 6
+    beq  x7, x11, case6
+    j    case7
 
-    slli x27, x23, 2          # x27 = lane * 4 (per-lane byte offset)
-
-m_block_loop:
-    bgeu x22, x21, done
-
-    # Stash row 0's A base for this m-block in x3. Rows 1-3 are derived from
-    # it inside tile_n_loop — three adds are cheaper than burning three
-    # registers as stash slots, and the freed registers (x4/x5/x6) become
-    # scratch in the inner K-loop.
-    mul  x3,  x22, x14
-    add  x3,  x18, x3         # row 0 base
-
-    # x10 = C output address for (row 0 of m-block, tile_n=0, this lane).
-    # Stride-128 advanced per tile_n; row-stride x28 added at store time.
-    mul  x10, x22, x28
-    add  x10, x20, x10
-    add  x10, x10, x27
-
-    mv   x15, x19             # x15 = B current tile base (advances by x26)
-    addi x11, x0,  0          # x11 = tile_n index
-
-tile_n_loop:
-    bgeu x11, x25, m_block_advance
-
-    # Reset the four A-row pointers (rows 1..3 derived from row 0 + i*K) and
-    # the per-lane B-chunk pointer.
-    mv   x13, x3
-    add  x7,  x13, x14
-    add  x8,  x7,  x14
-    add  x9,  x8,  x14
-    add  x1,  x15, x27        # x1 = per-lane B chunk pointer (lane*4 inside tile)
-
-    # Zero the four output accumulators (acc[0..3]). The token after MOV_G2A
-    # is an ACCUMULATOR INDEX, not a GPR; rs1=x0 sources GPR x0 to zero it.
-    MOV_G2A x0, x0            # acc[0] = 0  (row 0)
-    MOV_G2A x1, x0            # acc[1] = 0  (row 1)
-    MOV_G2A x2, x0            # acc[2] = 0  (row 2)
-    MOV_G2A x3, x0            # acc[3] = 0  (row 3)
-
-    mv   x16, x2              # K-chunk countdown
-
-k_loop:
-    # ---- Chunk 0: B-load once, fold across 4 A-rows ----
-    lw   x17, 0(x1)
-    lw   x5,  0(x13)
-    VDOT8 x0, x5, x17        # acc[0] (row 0) += dot8
-    lw   x5,  0(x7)
-    VDOT8 x1, x5, x17        # acc[1] (row 1) += dot8
-    lw   x5,  0(x8)
-    VDOT8 x2, x5, x17        # acc[2] (row 2) += dot8
-    lw   x5,  0(x9)
-    VDOT8 x3, x5, x17        # acc[3] (row 3) += dot8
-
-    # ---- Chunk 1 ----
-    lw   x17, 128(x1)
-    lw   x5,  4(x13)
-    VDOT8 x0, x5, x17        # acc[0] (row 0) += dot8
-    lw   x5,  4(x7)
-    VDOT8 x1, x5, x17        # acc[1] (row 1) += dot8
-    lw   x5,  4(x8)
-    VDOT8 x2, x5, x17        # acc[2] (row 2) += dot8
-    lw   x5,  4(x9)
-    VDOT8 x3, x5, x17        # acc[3] (row 3) += dot8
-
-    # ---- Chunk 2 ----
-    lw   x17, 256(x1)
-    lw   x5,  8(x13)
-    VDOT8 x0, x5, x17        # acc[0] (row 0) += dot8
-    lw   x5,  8(x7)
-    VDOT8 x1, x5, x17        # acc[1] (row 1) += dot8
-    lw   x5,  8(x8)
-    VDOT8 x2, x5, x17        # acc[2] (row 2) += dot8
-    lw   x5,  8(x9)
-    VDOT8 x3, x5, x17        # acc[3] (row 3) += dot8
-
-    # ---- Chunk 3 ----
-    lw   x17, 384(x1)
-    lw   x5,  12(x13)
-    VDOT8 x0, x5, x17        # acc[0] (row 0) += dot8
-    lw   x5,  12(x7)
-    VDOT8 x1, x5, x17        # acc[1] (row 1) += dot8
-    lw   x5,  12(x8)
-    VDOT8 x2, x5, x17        # acc[2] (row 2) += dot8
-    lw   x5,  12(x9)
-    VDOT8 x3, x5, x17        # acc[3] (row 3) += dot8
-
-    # Advance pointers by 16 K-elements (4 chunks).
-    addi x13, x13, 16
-    addi x7,  x7,  16
-    addi x8,  x8,  16
-    addi x9,  x9,  16
-    addi x1,  x1,  B_INNER_STRIDE
-    addi x16, x16, -1
-    bnez x16, k_loop
-
-    # Read each accumulator out to a GPR (the rs1-position token is the
-    # accumulator INDEX), then store as before:
-    #   acc[0]->x12  acc[1]->x29  acc[2]->x30  acc[3]->x31
-    # Store the four accumulators back to C[(m_block + i), (tile_n*32 + lane)].
-    MOV_A2G x12, x0           # x12 <- acc[0]
-    sw   x12, 0(x10)
-    add  x16, x10, x28
-    MOV_A2G x29, x1           # x29 <- acc[1]
-    sw   x29, 0(x16)
-    add  x16, x16, x28
-    MOV_A2G x30, x2           # x30 <- acc[2]
-    sw   x30, 0(x16)
-    add  x16, x16, x28
-    MOV_A2G x31, x3           # x31 <- acc[3]
-    sw   x31, 0(x16)
-
-    # Advance to next N-tile: B tile base by stride, C output by 32 INT32s.
-    add  x15, x15, x26
-    addi x10, x10, B_CHUNK_BYTES
-    addi x11, x11, 1
-    bltu x11, x25, tile_n_loop
-
-m_block_advance:
-    add  x22, x22, x24
-    j    m_block_loop
+case0:  MM_BODY 0
+        j done
+case1:  MM_BODY 16
+        j done
+case2:  MM_BODY 32
+        j done
+case3:  MM_BODY 48
+        j done
+case4:  MM_BODY 64
+        j done
+case5:  MM_BODY 80
+        j done
+case6:  MM_BODY 96
+        j done
+case7:  MM_BODY 112
 
 done:
     ecall

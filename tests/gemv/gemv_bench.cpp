@@ -20,6 +20,8 @@ namespace {
 constexpr uint32_t kRowsPerWarp = 32;
 constexpr uint32_t kCols = 256;
 constexpr uint32_t kPackedCols = kCols / 4;
+constexpr uint32_t kTileK = 16;               // tensor-core reduction tile width
+constexpr uint32_t kKTiles = kCols / kTileK;  // 16 k-tiles
 
 constexpr uint32_t kMatrixBase = 0x00002000;
 
@@ -151,29 +153,37 @@ GemvCase build_case(uint32_t rows) {
     return test_case;
 }
 
-void load_matrix(const std::vector<int8_t>& matrix, uint32_t rows, FlatMemory& memory) {
-    // Lane-major tile layout: within each warp's tile, packed words for all 32
-    // lanes are stored contiguously per column chunk so that adjacent lanes are
-    // 4 bytes apart and all 32 addresses fall within one 128-byte cache line.
+// Kernel-friendly W^T tile packing (must match gemv_kernel.S's B_lo/B_hi tile
+// addressing): for warp w, k-tile kt (0..kKTiles-1), half h (0=LO cols,
+// 1=HI cols), a contiguous 256 B row-major 16x16 INT8 tile at
+//   matrix_base + ((w*kKTiles + kt)*2 + h) * 256
+// holding tile[k_local][j_local] = matrix[w*32 + h*16 + j_local][kt*16 + k_local]
+// -- i.e. W^T, pre-tiled so the kernel can stage each tile as a flat 64-word
+// copy (COPY_TILE256) with no runtime transposition. The reference/verify path
+// (build_case/verify_output) is untouched and still reads the original
+// row-major `matrix` vector -- only this packing (how it lands in simulated
+// memory) changes.
+void load_matrix(const std::vector<int8_t>& matrix, uint32_t rows, uint32_t matrix_base,
+                 FlatMemory& memory) {
     const uint32_t num_warps = rows / kRowsPerWarp;
-    const uint32_t tile_stride = kPackedCols * kRowsPerWarp * sizeof(uint32_t);
-    const uint32_t chunk_stride = kRowsPerWarp * sizeof(uint32_t);
 
     for (uint32_t warp = 0; warp < num_warps; ++warp) {
-        for (uint32_t chunk = 0; chunk < kPackedCols; ++chunk) {
-            for (uint32_t lane = 0; lane < kRowsPerWarp; ++lane) {
-                const uint32_t row = warp * kRowsPerWarp + lane;
-                const uint32_t col = chunk * 4;
-                const uint32_t packed = pack_int8x4(
-                    matrix[row * kCols + col + 0],
-                    matrix[row * kCols + col + 1],
-                    matrix[row * kCols + col + 2],
-                    matrix[row * kCols + col + 3]);
-                const uint32_t addr = kMatrixBase +
-                                      warp * tile_stride +
-                                      chunk * chunk_stride +
-                                      lane * sizeof(uint32_t);
-                memory.write32(addr, packed);
+        for (uint32_t kt = 0; kt < kKTiles; ++kt) {
+            for (uint32_t half = 0; half < 2; ++half) {
+                const uint32_t tile_index = (warp * kKTiles + kt) * 2 + half;
+                const uint32_t tile_base = matrix_base + tile_index * 256u;
+                for (uint32_t k_local = 0; k_local < kTileK; ++k_local) {
+                    for (uint32_t j4 = 0; j4 < 16; j4 += 4) {
+                        const uint32_t out_row0 = warp * kRowsPerWarp + half * 16 + j4;
+                        const uint32_t col = kt * kTileK + k_local;
+                        const uint32_t packed = pack_int8x4(
+                            matrix[(out_row0 + 0) * kCols + col],
+                            matrix[(out_row0 + 1) * kCols + col],
+                            matrix[(out_row0 + 2) * kCols + col],
+                            matrix[(out_row0 + 3) * kCols + col]);
+                        memory.write32(tile_base + k_local * 16u + j4, packed);
+                    }
+                }
             }
         }
     }
@@ -320,7 +330,7 @@ int main(int argc, char* argv[]) {
         config.start_pc = load_program(model, GEMV_KERNEL_ELF);
 
         const GemvCase test_case = build_case(rows);
-        load_matrix(test_case.matrix, rows, model.memory());
+        load_matrix(test_case.matrix, rows, kMatrixBase, model.memory());
         load_vector(test_case.vector, vector_base, model.memory());
         clear_output(rows, output_base, model.memory());
         model.init_kernel(config);

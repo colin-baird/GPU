@@ -8,16 +8,68 @@
  * the intrinsics. See resources/kernel_cc_programming_model.md for the full
  * programming model, the no-divergence/uniformity contract, and worked examples.
  *
- * TWO HARDWARE TRUTHS that differ from real CUDA — read these:
+ * HARDWARE TRUTHS that differ from real CUDA — read these:
  *   1. NO intra-warp divergence. All 32 lanes of a warp execute the SAME
  *      instruction every cycle. `lane_id` may feed addresses and data freely,
  *      but control flow (if/for/while conditions) MUST be warp-uniform. A
  *      lane-varying branch is undefined behavior. Use gpu_select() for a
  *      lane-varying *value* without diverging.
- *   2. Separate ACCUMULATOR FILE. VDOT8, MOV_G2A, MOV_A2G, SHLDA, SHSTA target a per-lane file
- *      of 16 int32 accumulators (acc0..acc15), distinct from the GPRs and
- *      reachable only through the intrinsics below. The accumulator index is a
- *      COMPILE-TIME literal 0..15 (it is encoded as a register token).
+ *   2. Weight-stationary TENSOR CORE, not a per-lane accumulator file. A 16x16
+ *      systolic array computes 16x16x16 INT8x INT8->INT32 tile matmuls directly
+ *      out of the shared-memory scratchpad, accumulating into a dedicated
+ *      SM-global Tensor Memory (TMEM, spec sec 2.2/7.1) — NOT the GPRs and NOT
+ *      per-lane. `gpu_tmma_lo`/`gpu_tmma_hi` enqueue one tile-matmul each
+ *      (columns 0-15 / 16-31); `gpu_tmemrd` reads one full TMEM row out to all
+ *      32 GPRF lanes (lane c <- column c); `gpu_tmemz` zeros a row;
+ *      `gpu_tmemld` overwrites a row from a raw 32-word SMEM burst.
+ *   3. TMMA is ASYNC and MULTI-OUTSTANDING. Issuing a TMMA/TMEMLD/TMEMZ merely
+ *      enqueues it into the tensor orchestrator's FIFO and increments the
+ *      issuing warp's outstanding-tensor counter; completion is asynchronous
+ *      and decrements the counter via a backward wire (spec sec 4.6.1). A warp
+ *      may keep several tensor ops in flight at once. `gpu_tmemrd` auto-
+ *      interlocks on its OWN warp's counter (it will not issue while any of
+ *      this warp's TMMA/TMEMLD/TMEMZ are still outstanding) — no explicit wait
+ *      is needed before reading back your own writes. Restaging the SAME SMEM
+ *      buffer a still-outstanding TMMA is reading from is a software
+ *      responsibility: call `gpu_twait()` (drain to 0) before overwriting a
+ *      staging tile you are about to re-issue a TMMA against (see the LO/HI +
+ *      TWAIT idiom below). `TWAIT` only observes the issuing warp's own
+ *      counter — cross-warp handoff is the `gpu_twait()` + `__syncthreads()`
+ *      idiom (spec sec 2.5, sec 9.1).
+ *   4. TMEM rows are IMMEDIATE-ONLY. `row` in every gpu_tmem-family/gpu_tmma_lo/
+ *      gpu_tmma_hi call below must be a COMPILE-TIME LITERAL (0..4095) — it is
+ *      encoded directly
+ *      into the instruction's 12-bit immediate field, so it cannot be computed
+ *      at runtime from a variable. Each function is `always_inline` and takes
+ *      `row` through a GCC "i" (immediate) asm constraint: as long as the call
+ *      site passes a real constant expression AND the translation unit is
+ *      compiled with optimization enabled (-O1 or higher — the default kernel_cc
+ *      OPT is -O2, see AddGpuKernel.cmake), the constant folds through the
+ *      forced inline and the constraint is satisfied at compile time; a
+ *      non-constant argument fails to compile ("impossible constraint"), not a
+ *      silent runtime bug. Because per-warp output regions need distinct TMEM
+ *      rows but the row can't be computed from `gpu_warp_id()`, the standard
+ *      pattern is: branch ONCE on warp_id into `num_warps` otherwise-identical
+ *      code blocks, each calling an always_inline helper with a literal row
+ *      argument baked per block:
+ *          #define KERNEL_BODY(ROW) do { ... gpu_tmemz(ROW); ... } while (0)
+ *          switch (gpu_warp_id()) {
+ *            case 0: KERNEL_BODY(0);  break;
+ *            case 1: KERNEL_BODY(16); break;
+ *            ...
+ *          }
+ *      (inter-warp divergence — different warps taking different switch cases
+ *      — is allowed; only intra-warp control flow must stay uniform.)
+ *   5. LO/HI super-tile pairing. A lone 16x16 tile's TMEMRD would leave lanes
+ *      16-31 with another tile's data (no lane masking, no divergence), so
+ *      kernels compute output in 16-row x 32-column super-tiles: two
+ *      N-adjacent 16x16 tiles accumulated into the LO and HI halves of the SAME
+ *      16 TMEM rows via `gpu_tmma_lo` then `gpu_tmma_hi`. One `gpu_tmemrd(row)`
+ *      per super-tile row then yields a full 32-wide output row.
+ *   6. All tensor-op GPR operands (`a_base`, `b_base`) are read from lane 0
+ *      only — every TMMA/TMEMLD is warp-uniform (the same uniformity contract
+ *      as control flow), even though the values it reads/writes (SMEM tiles,
+ *      TMEM rows) are shared, not per-lane.
  *
  * Entry point: define
  *     int kernel_main(uint32_t arg0, uint32_t arg1, uint32_t arg2,
@@ -68,43 +120,6 @@ GPU_INLINE gpu_dim3 gpu_gridDim(void)   { gpu_dim3 d; d.x = gpu_num_warps(); d.y
 #define gridDim   gpu_gridDim()
 
 /* ---------------------------------------------------------------------------
- * Accumulator file (acc0..acc15). The index is a compile-time literal.
- *
- * ORDERING: every accumulator op is `volatile` so the compiler keeps these
- * statements in program order relative to one another — program order is
- * accumulate order, which is the running-sum semantics. They carry NO "memory"
- * clobber: the accumulator file is neither global nor shared memory, and a
- * memory clobber would needlessly block load scheduling in hot loops.
- * Independent accumulators (acc0 vs acc1) stay in source order while the
- * hardware scoreboard overlaps their execution to hide the 3-cycle latency, so
- * interleaving independent accumulators still hides latency.
- * ------------------------------------------------------------------------- */
-#define GPU_DEFINE_ACC_OPS(N)                                                        \
-  /* acc[N] += dot8(a, b): four signed INT8xINT8 products of a and b. */             \
-  GPU_INLINE void GPU_CAT(gpu_vdot8_acc, N)(uint32_t a, uint32_t b) {                \
-    __asm__ volatile(".insn r 0x0b, 0x0, 0x00, x" #N ", %0, %1" :: "r"(a), "r"(b)); }\
-  /* acc[N] <- gpr value. */                                                         \
-  GPU_INLINE void GPU_CAT(gpu_g2a_acc, N)(uint32_t v) {                              \
-    __asm__ volatile(".insn r 0x0b, 0x0, 0x01, x" #N ", %0, x0" :: "r"(v)); }        \
-  /* acc[N] <- 0. */                                                                 \
-  GPU_INLINE void GPU_CAT(gpu_acc_zero_acc, N)(void) {                               \
-    __asm__ volatile(".insn r 0x0b, 0x0, 0x01, x" #N ", x0, x0" ::: ); }             \
-  /* return acc[N] into a gpr. */                                                    \
-  GPU_INLINE uint32_t GPU_CAT(gpu_a2g_acc, N)(void) {                                \
-    uint32_t v; __asm__ volatile(".insn r 0x0b, 0x0, 0x02, %0, x" #N ", x0" : "=r"(v)); return v; }
-GPU_DEFINE_ACC_OPS(0)  GPU_DEFINE_ACC_OPS(1)  GPU_DEFINE_ACC_OPS(2)  GPU_DEFINE_ACC_OPS(3)
-GPU_DEFINE_ACC_OPS(4)  GPU_DEFINE_ACC_OPS(5)  GPU_DEFINE_ACC_OPS(6)  GPU_DEFINE_ACC_OPS(7)
-GPU_DEFINE_ACC_OPS(8)  GPU_DEFINE_ACC_OPS(9)  GPU_DEFINE_ACC_OPS(10) GPU_DEFINE_ACC_OPS(11)
-GPU_DEFINE_ACC_OPS(12) GPU_DEFINE_ACC_OPS(13) GPU_DEFINE_ACC_OPS(14) GPU_DEFINE_ACC_OPS(15)
-#undef GPU_DEFINE_ACC_OPS
-
-/* Public accumulator API — ACC must be a literal 0..15 (or a macro expanding to one). */
-#define vdot8(ACC, A, B)  GPU_CAT(gpu_vdot8_acc, ACC)((A), (B))   /* acc[ACC] += dot8(A,B) */
-#define gpu_g2a(ACC, V)   GPU_CAT(gpu_g2a_acc, ACC)((V))          /* acc[ACC] <- V          */
-#define gpu_acc_zero(ACC) GPU_CAT(gpu_acc_zero_acc, ACC)()        /* acc[ACC] <- 0          */
-#define gpu_a2g(ACC)      GPU_CAT(gpu_a2g_acc, ACC)()             /* returns acc[ACC]       */
-
-/* ---------------------------------------------------------------------------
  * Shared-memory scratchpad (32 banks; bank = (byte_addr>>2)&31). Addresses are
  * a GPR base + a literal immediate offset. These carry a "memory" clobber so
  * they are ordered against each other and across __syncthreads().
@@ -117,19 +132,77 @@ GPU_DEFINE_ACC_OPS(12) GPU_DEFINE_ACC_OPS(13) GPU_DEFINE_ACC_OPS(14) GPU_DEFINE_
 #define gpu_shst(VAL, BASE, IMM)                                                              \
     __asm__ volatile(".insn s 0x7b, 0x2, %0, " GPU_STR(IMM) "(%1)"                            \
                      :: "r"((uint32_t)(VAL)), "r"((uint32_t)(BASE)) : "memory")
-/* acc[ACC] <- shmem[(base+IMM)>>2] (ACC literal). */
-#define gpu_shlda(ACC, BASE, IMM)                                                             \
-    __asm__ volatile(".insn i 0x5b, 0x3, x" GPU_STR(ACC) ", %0, " GPU_STR(IMM)               \
-                     :: "r"((uint32_t)(BASE)) : "memory")
-/* shmem[(base+IMM)>>2] <- acc[ACC] (ACC literal). */
-#define gpu_shsta(ACC, BASE, IMM)                                                             \
-    __asm__ volatile(".insn s 0x7b, 0x3, x" GPU_STR(ACC) ", " GPU_STR(IMM) "(%0)"            \
-                     :: "r"((uint32_t)(BASE)) : "memory")
 
 /* All-warp barrier: every pre-barrier shared store is visible to every
  * post-barrier shared load across all resident warps. */
 GPU_INLINE void __syncthreads(void) { __asm__ volatile(".insn i 0x5b, 0x0, x0, x0, 0" ::: "memory"); }
 GPU_INLINE void gpu_barrier(void)   { __syncthreads(); }
+
+/* ---------------------------------------------------------------------------
+ * Tensor core (weight-stationary 16x16 systolic array -> TMEM). See the
+ * hardware-truths block above for the async/interlock/immediate-row contract.
+ * `row` (and, for the TMMA pair, the whole instruction) must be a compile-time
+ * literal 0..4095 — pass through a real constant expression, not a runtime
+ * variable, and build with optimization enabled (kernel_cc default: -O2).
+ *
+ * All five ops carry a "memory" clobber: TMMA/TMEMLD read the SMEM scratchpad
+ * (ordered against gpu_shst), and all of them touch TMEM state the compiler
+ * has no other visibility into, so every op here must stay ordered relative
+ * to its neighbors exactly as written.
+ * ------------------------------------------------------------------------- */
+/* Enqueue a 16x16x16 tile-matmul, output columns 0-15 (LO half):
+ * tmem[row+i][0..15]  += sext(A[i][k]) * sext(B[k][j])  for i,k,j in 0..15,
+ * A row-major at SMEM byte base a_base, B row-major at SMEM byte base b_base.
+ * a_base/b_base are read from lane 0 only (warp-uniform). Async: this only
+ * enqueues into the tensor orchestrator FIFO (spec sec 4.6.1); it does not
+ * block and does not touch the GPRF. */
+GPU_INLINE void gpu_tmma_lo(uint32_t a_base, uint32_t b_base, int row) {
+    __asm__ volatile(".insn i 0x0b, 0x0, %0, %1, %2"
+                     :: "r"(b_base), "r"(a_base), "i"(row) : "memory");
+}
+/* Same as gpu_tmma_lo but output columns 16-31 (HI half). Pair every LO with a
+ * HI into the SAME row (the LO/HI super-tile idiom, hardware-truth 5 above) so
+ * one gpu_tmemrd(row) yields a full 32-wide output row. */
+GPU_INLINE void gpu_tmma_hi(uint32_t a_base, uint32_t b_base, int row) {
+    __asm__ volatile(".insn i 0x0b, 0x1, %0, %1, %2"
+                     :: "r"(b_base), "r"(a_base), "i"(row) : "memory");
+}
+/* Read one full TMEM row out to all 32 GPRF lanes: lane c <- tmem[row][c].
+ * Auto-interlocked: issues only once THIS warp's outstanding-tensor counter is
+ * 0 (i.e. every TMMA/TMEMLD/TMEMZ this warp has issued has completed) — no
+ * explicit gpu_twait() is needed before a same-warp readback. Ordinary GPRF
+ * writeback (runs on the ALU), unlike the async TMMA/TMEMZ/TMEMLD below. */
+GPU_INLINE uint32_t gpu_tmemrd(int row) {
+    uint32_t v;
+    __asm__ volatile(".insn i 0x0b, 0x2, %0, x0, %1"
+                     : "=r"(v) : "i"(row) : "memory");
+    return v;
+}
+/* Zero one full TMEM row (all 32 columns), overwrite semantics. Async: rides
+ * the tensor orchestrator FIFO like TMMA/TMEMLD. Call before the first TMMA
+ * pair into a super-tile you intend to overwrite rather than accumulate onto
+ * (TMMA always accumulates, +=, never overwrites). */
+GPU_INLINE void gpu_tmemz(int row) {
+    __asm__ volatile(".insn i 0x0b, 0x3, x0, x0, %0" :: "i"(row) : "memory");
+}
+/* Overwrite one full TMEM row from a raw 32-word SMEM burst:
+ * tmem[row][c] <- smem_word(addr + 4*c) for c in 0..31. Unlike gpu_shld, the
+ * row is NOT added to addr — addr is the SMEM byte base alone. Async: rides
+ * the tensor orchestrator FIFO. */
+GPU_INLINE void gpu_tmemld(uint32_t addr, int row) {
+    __asm__ volatile(".insn i 0x5b, 0x3, x0, %0, %1"
+                     :: "r"(addr), "i"(row) : "memory");
+}
+/* Stall the issuing warp until its own outstanding-tensor counter is 0 — a
+ * full drain of every TMMA/TMEMLD/TMEMZ this warp has issued (v1 supports only
+ * a full drain; the immediate is always 0). Needed before RESTAGING an SMEM
+ * tile a still-outstanding TMMA might still be streaming from (the SMEM WAR
+ * hazard) — NOT before gpu_tmemrd, which auto-interlocks on its own. The
+ * standard per-k-tile idiom is: TMMA.LO, TMMA.HI, then TWAIT at the TOP of the
+ * next iteration, immediately before that iteration's restaging SHSTs. */
+GPU_INLINE void gpu_twait(void) {
+    __asm__ volatile(".insn i 0x0b, 0x4, x0, x0, 0" ::: "memory");
+}
 
 /* ---------------------------------------------------------------------------
  * TLOOKUP — nonlinear-function table read. rd <- lookup_table[BASE + IMM].
