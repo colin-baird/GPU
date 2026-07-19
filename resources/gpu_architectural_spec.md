@@ -246,7 +246,7 @@ A `JOIN` reached by a branch that stayed **uniform** finds no entry tagged with 
 | Register file total    | 16–32 KB (logical)     | Scales with active warp count. The simulator always allocates the full `MAX_WARPS × 32 × 32 × 4 = 32 KB` flat array regardless of `num_warps`; only the active warps' banks are used |
 | Tensor array dimension (`tensor_array_dim`) | 16 | K = M = N = array dimension for the weight-stationary systolic array (§2.2, §4.6.1); fixed at 16 in v1 |
 | Tensor Memory (`tmem_rows`) | 128 (16 KB) | SM-global, 32 banks (columns) × 32-bit × `tmem_rows`; parameterizable, validated ≤ 4096 (the 12-bit immediate's range), §7.1 |
-| Tensor orchestrator FIFO (`tensor_fifo_depth`) | 16 (= 2 × `MAX_WARPS`) | Depth of the single FIFO holding all in-flight `TMMA`/`TMEMLD`/`TMEMZ` ops across all warps (§4.6.1) |
+| Tensor orchestrator FIFO (`tensor_fifo_depth`) | 16 (= 2 × `MAX_WARPS`) | Depth of the single FIFO holding all in-flight `TMMA`/`TMEMLD`/`TMEMZ` ops across all warps (§4.6.1). Legal range [1, 255]: the FIFO-occupancy gate is the only bound on one warp's outstanding count, and the per-warp outstanding-tensor counter (§8) is 8-bit |
 | Outstanding-tensor counter | 1 per warp, width bounded by `tensor_fifo_depth` | Replaces the old per-warp accumulator pending array; tracks each warp's in-flight TMEM-writing ops (§8) |
 
 ---
@@ -1035,7 +1035,7 @@ All architectural questions have been resolved. This appendix records the resolu
 - ~~Program loading interface~~ → Resolved: DMA from external memory (§6.1, §6.2, §6.7).
 - ~~Interrupt and exception handling~~ → Resolved: no exceptions; ECALL marks warp inactive, EBREAK triggers whole-SM panic with diagnostic capture, host polls STATUS.DONE and STATUS.PANIC (§6.5).
 - ~~Coalescing granularity~~ → Resolved: minimum-line-request (leader-election) coalescing — one request per unique 128-byte line touched, issued one per cycle (§5.2).
-- ~~MSHR design details~~ → Resolved: parameterizable count (default 4), stall on exhaustion, no duplicate detection/merging, separate fill paths for load and store misses (§5.3.1).
+- ~~MSHR design details~~ → Resolved: parameterizable count (default 4), stall on exhaustion, same-line duplicate detection with secondary-chain merging (§5.3.1), separate fill paths for load and store misses (§5.3.1).
 - ~~Writeback arbiter policy~~ → Resolved: fixed-priority — variable-latency load gather buffers win the port over fixed-latency units; fixed-vs-fixed contention is prevented at issue by the scheduler's binding writeback bitmap; single-cycle parallel write to all 32 banks (§4.7).
 - ~~Register file forwarding~~ → Resolved: no forwarding; scoreboard prevents reads of pending registers; 1-cycle gap after clear is acceptable (§4.7, §8).
 - ~~Lookup-table instruction~~ → Resolved: TLOOKUP custom instruction in custom-1 opcode space, I-type encoding, dedicated functional unit, pipelined dual-port BRAM with 17-cycle warp latency, host-loaded BRAM (§2.3).

@@ -56,14 +56,16 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Load config
+    // Load config. from_json / apply_cli_overrides throw on unreadable
+    // files and malformed values, so they sit inside the same try block as
+    // validate() — a bad config exits with a clean message, not an
+    // uncaught-exception terminate.
     SimConfig config;
-    if (!config_path.empty()) {
-        config = SimConfig::from_json(config_path);
-    }
-    config.apply_cli_overrides(argc, argv);
-
     try {
+        if (!config_path.empty()) {
+            config = SimConfig::from_json(config_path);
+        }
+        config.apply_cli_overrides(argc, argv);
         config.validate();
     } catch (const std::exception& e) {
         std::cerr << "Config error: " << e.what() << "\n";

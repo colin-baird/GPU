@@ -18,7 +18,9 @@ struct ScoreboardBits {
     // tensor orchestrator) fire. Incremented at issue by the scheduler,
     // decremented at completion by the TensorUnit. Width bounded by
     // tensor_fifo_depth (the FIFO-occupancy gate caps total in-flight ops
-    // before this could overflow); uint8_t is ample headroom. Lives inside
+    // before this could overflow), and SimConfig::validate() enforces
+    // tensor_fifo_depth <= 255 so a legal configuration can never wrap
+    // this uint8_t. Lives inside
     // the same ScoreboardBits POD, so it rides the existing single
     // Reg<ScoreboardBits> double-buffer with no extra enroll.
     uint8_t outstanding_tensor[MAX_WARPS] = {};

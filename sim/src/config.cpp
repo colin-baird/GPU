@@ -70,6 +70,15 @@ void SimConfig::validate() const {
     if (tensor_fifo_depth < 1) {
         throw std::invalid_argument("tensor_fifo_depth must be >= 1");
     }
+    if (tensor_fifo_depth > 255) {
+        // The FIFO-occupancy issue gate is the only bound on a single warp's
+        // outstanding-tensor count, and the scoreboard's per-warp counter is
+        // uint8_t (scoreboard.h): a depth of 256+ could wrap it and release
+        // TMEMRD/TWAIT early.
+        throw std::invalid_argument(
+            "tensor_fifo_depth must be <= 255 (per-warp outstanding-tensor "
+            "counters are 8-bit)");
+    }
     if (shared_mem_size_words < 1) {
         throw std::invalid_argument("shared_mem_size_words must be >= 1");
     }
@@ -211,6 +220,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         if (key == "num_warps") config.num_warps = num;
         else if (key == "instruction_mem_size_bytes") config.instruction_mem_size_bytes = num;
         else if (key == "instruction_buffer_depth") config.instruction_buffer_depth = num;
+        else if (key == "divergence_stack_depth") config.divergence_stack_depth = num;
         else if (key == "multiply_pipeline_stages") config.multiply_pipeline_stages = num;
         else if (key == "num_ldst_units") config.num_ldst_units = num;
         else if (key == "addr_gen_fifo_depth") config.addr_gen_fifo_depth = num;

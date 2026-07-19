@@ -197,3 +197,35 @@ TEST_CASE("SimConfig::apply_cli_overrides sets divergence_stack_depth",
     c.apply_cli_overrides(av.argc(), av.argv());
     CHECK(c.divergence_stack_depth == 8u);
 }
+
+TEST_CASE("SimConfig: tensor_fifo_depth capped at 255 (8-bit outstanding "
+          "counter)",
+          "[config]") {
+    // The scheduler's FIFO-occupancy gate is the only bound on a single
+    // warp's outstanding-tensor count, and the scoreboard's per-warp
+    // counter is uint8_t -- a depth of 256+ could wrap it and release
+    // TMEMRD/TWAIT early (spec sec 3 parameter table: legal range [1, 255]).
+    SimConfig c;
+    c.tensor_fifo_depth = 255;
+    REQUIRE_NOTHROW(c.validate());
+    c.tensor_fifo_depth = 256;
+    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+    c.tensor_fifo_depth = 0;
+    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+}
+
+TEST_CASE("SimConfig: divergence_stack_depth is parsed from JSON, not just "
+          "the CLI",
+          "[config]") {
+    // Regression: the key was accepted (and validated) via
+    // apply_cli_overrides but missing from from_json's key table, so a JSON
+    // config setting it was silently ignored.
+    const std::string path = write_temp_json(R"({
+        "divergence_stack_depth": 7,
+        "num_warps": 2
+    })");
+    SimConfig c = SimConfig::from_json(path);
+    CHECK(c.divergence_stack_depth == 7u);
+    CHECK(c.num_warps == 2u);
+    std::remove(path.c_str());
+}
