@@ -72,6 +72,21 @@ struct WarpTraceSnapshot {
     bool has_memory_address = false;
     uint32_t first_memory_address = 0;
     bool coalesced_memory = false;
+
+    // Warp-divergence observability (spec sec 2.6). has_active_mask is true
+    // only at snapshot sites that have direct access to the instruction's
+    // TraceEvent/WritebackEntry active_mask (operand-collect, ALU, LD/ST
+    // addr-gen/FIFO/coalescing, and writeback-wait for the gather buffer and
+    // every fixed-latency unit) -- the multiply pipeline snapshot (fully
+    // flattened, no mask field) and MSHR entries (a different fill-wait
+    // lane_mask, not the architectural active mask) are not wired, so their
+    // slices leave this false rather than report a misleadingly "full" mask.
+    // div_outcome is populated only at the two sites that carry a full
+    // TraceEvent for a control op (operand-collect, ALU); it stays NONE
+    // everywhere else, including every non-control instruction.
+    bool has_active_mask = false;
+    uint32_t active_mask = 0xFFFFFFFFu;
+    DivergenceOutcome div_outcome = DivergenceOutcome::NONE;
 };
 
 struct CycleTraceSnapshot {
@@ -98,6 +113,7 @@ struct CycleTraceSnapshot {
 
 const char* to_string(WarpTraceState state);
 const char* to_string(WarpRestReason reason);
+const char* to_string(DivergenceOutcome outcome);
 
 using TraceArgValue = std::variant<int64_t, uint64_t, double, std::string, bool>;
 using TraceArgs = std::vector<std::pair<std::string, TraceArgValue>>;

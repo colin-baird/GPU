@@ -108,6 +108,12 @@ void ALUUnit::evaluate() {
 
         const DivergenceOutcome div = in.trace.div_outcome;
 
+        // SETRPC carries is_branch=false and div_outcome=NONE, so it never
+        // enters either branch below -- it is a pure arm-the-register op that
+        // resolves at issue in the functional model, not here. Its Stats
+        // counter (setrpc_issued) is therefore counted at scheduler issue
+        // time instead (sim/src/timing/warp_scheduler.cpp), the only point
+        // downstream of decode that can identify it by InstructionType.
         if (in.trace.is_branch && !repeat_evaluation) {
             // Conditional branch / JAL / JALR resolution. A DIVERGENT
             // conditional branch (DIVERGE_PUSH, spec sec 2.6/4.2) ALWAYS
@@ -119,6 +125,12 @@ void ALUUnit::evaluate() {
             // JAL/JALR keep the exact predicted-vs-actual behavior of the
             // pre-divergence model.
             const bool diverged = (div == DivergenceOutcome::DIVERGE_PUSH);
+            // Counted once per resolve (this whole block is gated on
+            // !repeat_evaluation): a DIVERGE_PUSH is always a flush (see
+            // `flush` below), so this is a strict subset of branch_flushes.
+            if (diverged) {
+                stats_.divergent_branches++;
+            }
             const bool direction_mispredict = branch_mispredicted(in);
             const bool flush = diverged || direction_mispredict;
             const uint32_t actual_target = diverged
@@ -177,6 +189,13 @@ void ALUUnit::evaluate() {
             // resolves in one cycle (documented simplification, spec sec 2.6).
             // JOIN is not a predicted-direction branch: it never touches the
             // branch predictor or branch_predictions.
+            //
+            // The three JOIN Stats counters (join_switches/join_merges/
+            // join_nops) are unconditional -- they partition every JOIN
+            // resolve by outcome regardless of whether a branch_tracker_ is
+            // wired (unit tests may omit it); only the shadow-clearing
+            // note_resolved_correctly() call stays gated on branch_tracker_,
+            // matching the pre-existing behavior for that call.
             if (div == DivergenceOutcome::JOIN_SWITCH) {
                 RedirectRequest req;
                 req.valid = true;
@@ -184,8 +203,16 @@ void ALUUnit::evaluate() {
                 req.target_pc = in.trace.div_next_pc;  // parked group other_pc
                 next_redirect_.drive(req);
                 stats_.branch_flushes++;
-            } else if (branch_tracker_) {
-                branch_tracker_->note_resolved_correctly(in.warp_id);
+                stats_.join_switches++;
+            } else {
+                if (div == DivergenceOutcome::JOIN_MERGE) {
+                    stats_.join_merges++;
+                } else if (div == DivergenceOutcome::JOIN_NOP) {
+                    stats_.join_nops++;
+                }
+                if (branch_tracker_) {
+                    branch_tracker_->note_resolved_correctly(in.warp_id);
+                }
             }
         }
 

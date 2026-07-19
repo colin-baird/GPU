@@ -55,6 +55,15 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Branch flushes:            " << branch_flushes << "\n";
     out << "\n";
 
+    out << "--- Warp Divergence ---\n";
+    out << "SETRPC issued:              " << setrpc_issued << "\n";
+    out << "Divergent branches:         " << divergent_branches << "\n";
+    out << "JOIN switches:               " << join_switches << "\n";
+    out << "JOIN merges:                 " << join_merges << "\n";
+    out << "JOIN no-ops:                 " << join_nops << "\n";
+    out << "Reconvergence stack peak:    " << divergence_stack_peak << "\n";
+    out << "\n";
+
     out << "--- Execution Units ---\n";
     auto print_unit = [&](const char* name, const UnitStats& s) {
         out << name << ": busy=" << s.busy_cycles << " instructions=" << s.instructions;
@@ -182,6 +191,12 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"branch_predictions\": " << branch_predictions << ",\n";
     out << "  \"branch_mispredictions\": " << branch_mispredictions << ",\n";
     out << "  \"branch_flushes\": " << branch_flushes << ",\n";
+    out << "  \"setrpc_issued\": " << setrpc_issued << ",\n";
+    out << "  \"divergent_branches\": " << divergent_branches << ",\n";
+    out << "  \"join_switches\": " << join_switches << ",\n";
+    out << "  \"join_merges\": " << join_merges << ",\n";
+    out << "  \"join_nops\": " << join_nops << ",\n";
+    out << "  \"divergence_stack_peak\": " << divergence_stack_peak << ",\n";
     {
         auto emit_unit_array = [&](const char* name,
                                    const std::array<uint64_t, NUM_REAL_EXEC_UNITS>& arr) {

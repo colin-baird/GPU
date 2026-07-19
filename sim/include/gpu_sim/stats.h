@@ -70,6 +70,36 @@ struct Stats {
     uint64_t branch_mispredictions = 0;
     uint64_t branch_flushes = 0;
 
+    // Warp divergence (spec sec 2.6). All counted at the ALU's evaluate()
+    // resolve point (sim/src/timing/alu_unit.cpp), the same site
+    // branch_predictions/branch_mispredictions/branch_flushes use, EXCEPT
+    // setrpc_issued (SETRPC never reaches that resolve code -- it carries
+    // DivergenceOutcome::NONE -- so it is counted at scheduler issue instead,
+    // sim/src/timing/warp_scheduler.cpp) and divergence_stack_peak (read from
+    // the functional model's own running high-water mark, mirrored into Stats
+    // every issue). divergent_branches counts DIVERGE_PUSH resolutions (a
+    // conditional branch whose taken mask split the active set -- a subset of
+    // branch_flushes). join_switches / join_merges / join_nops partition
+    // every JOIN resolution by outcome (join_switches is also a subset of
+    // branch_flushes; join_merges/join_nops flush nothing). join_merges
+    // counts MERGE RESOLUTIONS -- one per JOIN instruction the ALU resolved
+    // as JOIN_MERGE -- NOT raw stack entries drained: the functional model
+    // may collapse several same-rpc stack entries into a single JOIN_MERGE
+    // outcome in one JOIN execution (spec sec 2.6, "several same-A entries
+    // ... can merge in one JOIN execution"), and the timing model resolves
+    // that as ONE ALU event, so this counter answers "how many JOINs
+    // merged," not "how many stack entries were popped." divergence_stack_peak
+    // is the maximum number of LIVE entries observed in any single warp's
+    // reconvergence stack at any point during the run -- one scalar
+    // high-water mark across all warps, not summed or per-warp. All six read
+    // 0 on a uniform (divergence-free) binary.
+    uint64_t divergent_branches = 0;
+    uint64_t join_switches = 0;
+    uint64_t join_merges = 0;
+    uint64_t join_nops = 0;
+    uint64_t setrpc_issued = 0;
+    uint64_t divergence_stack_peak = 0;
+
     // Per execution unit
     struct UnitStats {
         uint64_t busy_cycles = 0;

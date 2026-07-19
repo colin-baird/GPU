@@ -28,3 +28,8 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **What changed:** Added the `tensor_fifo_occupancy_histogram` field promised by spec Appendix B.3 (`std::array<uint64_t, 17>`, occupancy 0..16). Incremented once per non-frozen cycle in `TensorUnit::commit()` (bucket = `fifo_.current_size()`, clamped into the last bucket), and wired into `Stats::report`/`Stats::report_json`.
 - **Why untested:** partially covered — `test_tensor_mixed_contention.cpp` asserts the histogram's upper bound (zero cycles recorded above `tensor_fifo_depth`, checked exhaustively for both depth 2 and 16 across ~4.6k-cycle storms), so gross miscounting or over-depth sampling now fails a test. Still open: no test asserts individual bucket VALUES against a hand-derived occupancy trace.
 - **Test priority:** low
+
+## Warp-divergence observability counters (phase 5)
+- **What:** `Stats` fields `setrpc_issued`, `divergent_branches`, `join_switches`, `join_merges`, `join_nops`, `divergence_stack_peak`; trace args `active_lane_count`/`div_outcome`.
+- **Status:** validated manually (hand-built divergent kernel shows the exact expected counter set; gemv_cc shows setrpc_issued/join_nops only; fully-pruned matmul_shared_cc all-zero) but no committed Catch2 assertions yet.
+- **Plan:** counter assertions land with the phase-6 test round (ragged-gemv demo bench).

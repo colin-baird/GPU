@@ -73,6 +73,15 @@ public:
     // warp will execute. Full 32-lane mask when the warp is fully converged.
     uint32_t active_mask(WarpId warp) const { return active_mask_[warp]; }
 
+    // High-water mark of the reconvergence stack depth (spec sec 2.6),
+    // observed across ALL warps and the whole run so far. Updated inside
+    // push_div_stack() -- the only mutator that can grow a stack -- so it is
+    // always current with no separate polling loop. Timing/observability-only
+    // (Stats::divergence_stack_peak mirrors this after every issue, sec
+    // trace_and_perf_counters.md); does not affect functional correctness.
+    // Zero on a divergence-free binary (no warp ever pushes).
+    uint32_t divergence_stack_peak() const { return div_stack_peak_; }
+
 private:
     uint32_t execute_load(MemOp op, uint32_t addr);
     void execute_store(MemOp op, uint32_t addr, uint32_t data);
@@ -101,6 +110,9 @@ private:
     std::array<uint32_t, MAX_WARPS> active_mask_{};
     std::array<ArmedRpc, MAX_WARPS> armed_rpc_{};
     std::array<std::vector<DivStackEntry>, MAX_WARPS> div_stack_{};
+    // High-water mark backing divergence_stack_peak(). Monotonic non-
+    // decreasing within a run; reset to 0 on init_kernel()/reset().
+    uint32_t div_stack_peak_ = 0;
 
     bool panicked_ = false;
     uint32_t panic_warp_ = 0;

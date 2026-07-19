@@ -192,6 +192,23 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_WRITEBACK` | Warp is in `WRITEBACK_WAIT` (result parked, arbiter has not yet consumed). |
 | `WAIT_BARRIER` | Scheduler reported `AT_BARRIER` — warp has arrived at a `BARRIER` and is parked until every resident warp arrives. Rendered as the slice name `wait_barrier`; the warp's timeline state is `AT_BARRIER`. |
 
+**Warp divergence adds no new `WarpTraceState`/`WarpRestReason` (spec §2.6,
+Phase 5 — evaluated and deliberately left unchanged).** A diverged warp is
+never idle: at every cycle it is actively running one of its two paths
+through the ordinary pipeline states above (`FETCH`/`EXECUTE_ALU`/etc, now
+additionally decorated with `active_lane_count`/`div_outcome`, §3.4/3.7) —
+the parked group is architectural state sitting on the reconvergence stack,
+not a warp-level rest condition, so there is nothing analogous to
+`WAIT_BARRIER` to add. The one point where a diverged warp genuinely blocks —
+a `JOIN` whose outcome is unresolved — is already covered by the existing
+`WAIT_BRANCH_SHADOW` machinery: the scheduler treats `JOIN` as
+shadow-setting exactly like a branch (it may redirect via `JOIN_SWITCH`), so
+the warp is ineligible to issue further until the ALU resolves it, and that
+wait already renders as `WAIT_BRANCH_SHADOW` with no divergence-specific
+reason needed. Divergence observability is therefore delivered entirely
+through counters (§5.3) and per-instruction trace args (§3.4, §3.7), not
+through new timeline states.
+
 #### Slice args (warp tracks)
 
 Every warp slice carries a JSON `args` object with:
@@ -208,12 +225,33 @@ Every warp slice carries a JSON `args` object with:
   lanes (spec §2.6) share a cache line — computed from `unique_line_count()`
   seeded with the instruction's `active_mask`, so a fully-converged instruction
   is the pre-divergence all-32-lanes check.
+- `active_lane_count` (uint, optional), `div_outcome` (string, optional) —
+  warp-divergence observability (spec §2.6). `active_lane_count` is a popcount
+  of the instruction's `active_mask`, emitted only when
+  `WarpTraceSnapshot::has_active_mask` is true — i.e. only at the specific
+  pipeline states listed in the table below, which are exactly the ones with
+  direct access to a `TraceEvent`/`WritebackEntry` active mask:
+  `OPERAND_COLLECT`, `EXECUTE_ALU`, `ADDR_GEN`, `LDST_FIFO`, `COALESCING`, and
+  `WRITEBACK_WAIT` (all four fixed-latency units plus the load gather buffer,
+  whose mask is `expected_mask`). `EXECUTE_MUL` (the multiply pipeline
+  snapshot is fully flattened, no mask field) and `MEMORY_WAIT` (the MSHR's
+  `lane_mask` is a different fill-wait concept, not the architectural active
+  mask) are NOT wired and never carry this arg, rather than reporting a
+  misleadingly "full" mask. `div_outcome` (one of `uniform_branch`,
+  `diverge_push`, `join_switch`, `join_merge`, `join_nop`, or omitted for
+  `none`) is populated only at `OPERAND_COLLECT` and `EXECUTE_ALU` — the two
+  states that carry a full `TraceEvent` for a control op — and only when it is
+  not `none`. On a fully-uniform binary every emitted `active_lane_count` is
+  32 and `div_outcome` never appears.
 
 #### Slice coalescing
 
 Adjacent cycles with the same `(state, rest_reason, pc, raw_instruction, target_unit, dest_reg, branch_taken, branch_target, has_memory_address, first_memory_address, coalesced_memory)` key collapse into one complete event. The key function is
-`make_warp_key` in `timing_model.cpp`. A change in any field flushes the prior
-slice and starts a new one at the current cycle. This keeps trace size
+`make_warp_key` in `timing_model.cpp`; it deliberately does NOT include
+`active_lane_count`/`div_outcome` — `pc`/`raw_instruction` already change
+whenever the underlying instruction changes, so no additional discriminator
+is needed to split slices correctly. A change in any key field flushes the
+prior slice and starts a new one at the current cycle. This keeps trace size
 proportional to state transitions, not cycle count.
 
 ### 3.5 Hardware-block tracks
@@ -260,6 +298,18 @@ Perfetto counter tracks named after the keys.
 | `pinned_lines` | number of cache lines pinned by dependent chains | `pinned_lines` |
 | `write_buffer_depth` | write-buffer occupancy | `write_buffer_depth` |
 
+No per-warp "active lanes" counter track exists (spec §2.6, Phase 5). It was
+considered and deliberately not built: every counter above shares one thread
+(`kCounterPid, tid=1`) on the `Timing Counters` track — `ChromeTraceWriter`
+identifies a Perfetto counter track by `(pid, tid, name)`, so a genuinely
+per-warp counter series would need a distinct `tid` per warp (its own
+`write_thread_metadata` call, mirroring the warp-state-track pattern in §3.3)
+— new infrastructure this phase intentionally did not add. Per-warp
+active-lane fidelity is instead delivered without any new track: every warp
+slice's `active_lane_count` arg (§3.4) and every `issue` instant event's
+`active_lane_count` arg (§3.7) already carry it, visible on hover/click in
+Perfetto and queryable from `slice.args`/`args` in the trace-event JSON.
+
 ### 3.7 Instant events
 
 Instant events are `ph:"i"` markers with `s:"t"` (thread scope). They mark
@@ -268,8 +318,8 @@ discrete pipeline actions. All carry a base args payload of
 
 | Event | Track | When emitted | Extra args |
 |-------|-------|--------------|------------|
-| `issue` | Warp track of issuing warp | Every cycle the scheduler committed an issue output | — |
-| `branch_redirect` | Warp track of branching warp | When the operand-collector output corresponds to a branch that mispredicted | `branch_target` |
+| `issue` | Warp track of issuing warp | Every cycle the scheduler committed an issue output | `active_lane_count` (popcount of the issued instruction's active mask); `div_outcome` (omitted when `none`) — spec §2.6. `IssueOutput` always carries the functional model's `TraceEvent`, so unlike the warp-track slices (§3.4), this event carries both args for EVERY issued instruction regardless of target unit — the single universal per-instruction site for divergence observability. |
+| `branch_redirect` | Warp track of branching warp | When the operand-collector output corresponds to a branch that mispredicted (a plain predicted-vs-actual-target check; this pre-existing firing condition is NOT divergence-aware, so it does not fire for every `DIVERGE_PUSH`/`JOIN_SWITCH` — see `branch_flushes` in §5.3 for the complete count) | `branch_target` |
 | `writeback` | Warp track of writing warp | Every cycle the writeback arbiter committed a result | — |
 | `panic_trigger` | Panic hardware track | Once, the cycle decode detected EBREAK and triggered panic | `cycle`, `panic_warp`, `panic_pc` |
 | `cache_miss_alloc` | Cache hardware track | When a cache miss allocated an MSHR | `line_addr`, `is_store`, `merged_secondary` |
@@ -404,6 +454,53 @@ uses the same field names; the text report groups them under labeled headings.
 | `branch_mispredictions` | Predictions whose direction/target disagreed with the execution result. A **divergence** flush (a divergent branch or a `JOIN_SWITCH`, §2.6) is *not* counted here unless the static direction was also wrong — a mask-driven flush is not a direction misprediction. |
 | `branch_flushes` | Fetch redirects that flush the warp's instruction buffer. Includes ordinary mispredictions **and** the two divergence redirects (spec §2.6/§4.2): a **divergent conditional branch** (`DIVERGE_PUSH`, which always flushes to the fall-through because the active mask narrowed) and a **`JOIN_SWITCH`** (redirect to the parked group). Uniform branches and `SETRPC`/`JOIN_MERGE`/`JOIN_NOP` contribute no flush. On a divergence-free binary this equals the mispredict count exactly. |
 
+#### Warp divergence (spec §2.6)
+
+All six fields below are counted at the ALU's `evaluate()` resolve point in
+[`sim/src/timing/alu_unit.cpp`](../sim/src/timing/alu_unit.cpp) — the same
+site `branch_predictions`/`branch_mispredictions`/`branch_flushes` use, and
+gated the same way (once per resolve, not per stalled re-evaluation) —
+**except** `setrpc_issued`, which is counted at scheduler issue time in
+[`sim/src/timing/warp_scheduler.cpp`](../sim/src/timing/warp_scheduler.cpp)
+because `SETRPC` carries `DivergenceOutcome::NONE` and never reaches the
+ALU's divergence-outcome resolve code (it only arms a reconvergence-PC
+register in the functional model at execute — the scheduler's generic issue
+path, keyed on `InstructionType::SETRPC`, is the only point downstream of
+decode that can identify it), and `divergence_stack_peak`, which is mirrored
+from the functional model's own running high-water mark (see below).
+
+| Field | Meaning |
+|-------|---------|
+| `setrpc_issued` | `SETRPC` instructions issued. Arms a reconvergence PC; never itself pushes or pops the stack. |
+| `divergent_branches` | Conditional-branch resolutions the ALU classified `DIVERGE_PUSH` — a strict subset of `branch_flushes` (every `DIVERGE_PUSH` is always a flush; see §5.3 Pipeline). |
+| `join_switches` | `JOIN` resolutions classified `JOIN_SWITCH` — also a strict subset of `branch_flushes`. |
+| `join_merges` | `JOIN` resolutions classified `JOIN_MERGE` — reconverged, no flush. **Counts MERGE RESOLUTIONS, not raw stack entries drained.** The functional model may collapse several same-`rpc` stack entries into a single `JOIN_MERGE` outcome within one `JOIN` execution (spec §2.6: "a loop that diverged in several iterations stacks several same-rpc entries" and drains them all in one `JOIN`), and the timing model resolves that as ONE ALU event — so this counter answers "how many `JOIN`s merged," never "how many stack entries were popped." |
+| `join_nops` | `JOIN` resolutions classified `JOIN_NOP` (stack empty, or top-of-stack `rpc` didn't match this `JOIN`'s address) — no flush, no stack effect. |
+| `divergence_stack_peak` | High-water mark of the reconvergence stack depth, observed across ALL warps over the whole run — one scalar peak, not summed or per-warp. Tracked inside `FunctionalModel::push_div_stack()` (the only mutator that can grow a stack) via the `FunctionalModel::divergence_stack_peak()` accessor, and mirrored into `Stats` once per instruction issue in `WarpScheduler::evaluate()` (a plain copy is correct because the source is monotonic non-decreasing within a run). |
+
+**A binary containing no `SETRPC`/`JOIN` at all** — every hand-written `.S`
+kernel, since `tools/divergence_pass.py` only instruments kernels built
+through `add_gpu_kernel()` — shows all six fields at exactly 0.
+
+**A `kernel_cc` binary built through the divergence pass is a different
+case, and only four of the six fields are guaranteed 0 on it.** The pass
+instruments every conditional branch it cannot statically prove uniform
+(conservative taint dataflow; see the Phase-4 commit and
+`tools/divergence_pass.py`), so `setrpc_issued` and `join_nops` can be
+**non-zero even when no lane ever actually diverges at runtime**: a
+provably-uniform branch still gets `SETRPC`+`JOIN` bracketing if the pass's
+taint analysis could not prove it, the branch resolves `UNIFORM_BRANCH`
+every time (no stack push), and each of its `JOIN`s consequently resolves
+`JOIN_NOP` (empty stack). `divergent_branches`, `join_switches`,
+`join_merges`, and `divergence_stack_peak` are the four fields that are
+authoritative evidence of **actual** runtime divergence and are guaranteed 0
+on any binary where no lane ever takes a different path from its
+warp-mates, instrumented or not. Empirically: `gemv_cc_kernel.elf` (pass
+pruned some but not all of its branches) shows `setrpc_issued=64`,
+`join_nops=4`, and the other four fields all 0; `matmul_shared_cc_kernel.elf`
+(the pass proved all 56 of its branches uniform and pruned every one) shows
+all six fields at 0, identical to an uninstrumented `.S` kernel.
+
 #### Per execution unit (`UnitStats { busy_cycles, instructions }`)
 
 Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`,
@@ -482,9 +579,10 @@ counters (§4.6.1).
 ### 5.4 Report formats
 
 - **Text (`Stats::report`)**: `=== GPU Simulator Statistics ===` with named
-  sections for Global, Per-Warp, Pipeline, Execution Units, Memory System, and
-  Writeback. Percentages and derived metrics (IPC, utilization, hit rate, avg
-  load latency) appear where applicable.
+  sections for Global, Per-Warp, Pipeline, Warp Divergence, Execution Units,
+  Memory System, Shared Memory, Tensor Core, and Writeback. Percentages and
+  derived metrics (IPC, utilization, hit rate, avg load latency) appear where
+  applicable.
 - **JSON (`Stats::report_json`, enabled by `--json`)**: a single flat object.
   All scalar fields appear as top-level keys; per-warp arrays are emitted as
   JSON arrays of length `num_warps`. The key set is stable and intended to be

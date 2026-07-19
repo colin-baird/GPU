@@ -48,6 +48,18 @@ const char* to_string(WarpRestReason reason) {
     }
 }
 
+const char* to_string(DivergenceOutcome outcome) {
+    switch (outcome) {
+        case DivergenceOutcome::UNIFORM_BRANCH: return "uniform_branch";
+        case DivergenceOutcome::DIVERGE_PUSH:   return "diverge_push";
+        case DivergenceOutcome::JOIN_SWITCH:    return "join_switch";
+        case DivergenceOutcome::JOIN_MERGE:     return "join_merge";
+        case DivergenceOutcome::JOIN_NOP:       return "join_nop";
+        case DivergenceOutcome::NONE:           return "none";
+        default:                                return "unknown";
+    }
+}
+
 ChromeTraceWriter::ChromeTraceWriter(const std::string& path) : path_(path) {
     out_.open(path_);
     if (!out_.is_open()) {

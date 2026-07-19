@@ -483,6 +483,13 @@ void WarpScheduler::evaluate() {
         out.warp_id = selected_warp;
         out.pc = selected_entry.pc;
         out.trace = func_model_.execute(selected_warp, selected_entry.pc);
+        // Mirror the functional model's reconvergence-stack high-water mark
+        // (spec sec 2.6) into Stats every issue. The source value is
+        // monotonic non-decreasing (updated only inside
+        // FunctionalModel::push_div_stack), so a straight copy always
+        // reflects the peak seen so far across every warp; a divergence-free
+        // binary never pushes, so this stays 0.
+        stats_.divergence_stack_peak = func_model_.divergence_stack_peak();
         out.prediction = selected_entry.prediction;
         output_.set_next(out);
 
@@ -568,6 +575,14 @@ void WarpScheduler::evaluate() {
         diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
         stats_.total_instructions_issued++;
         stats_.warp_instructions[selected_warp]++;
+        // SETRPC never reaches the ALU's divergence-outcome resolve code
+        // (spec sec 2.6: it carries DivergenceOutcome::NONE and arms its
+        // reconvergence PC entirely in the functional model at execute), so
+        // it is counted here at issue instead -- the only point downstream of
+        // decode that can identify it by InstructionType.
+        if (d.type == InstructionType::SETRPC) {
+            stats_.setrpc_issued++;
+        }
 
         if (branch_tracker_ != nullptr &&
             (d.type == InstructionType::BRANCH ||

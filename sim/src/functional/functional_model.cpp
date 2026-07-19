@@ -2,6 +2,7 @@
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/functional/alu.h"
 #include "gpu_sim/isa.h"
+#include <algorithm>
 #include <array>
 
 namespace gpu_sim {
@@ -29,6 +30,7 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     panic_cause_ = 0;
     panic_pc_ = 0;
     sequence_counter_ = 0;
+    div_stack_peak_ = 0;
 
     // TMEM has no kernel-argument seeding; it starts cleared on every kernel
     // launch (spec sec 6.6).
@@ -61,6 +63,7 @@ void FunctionalModel::reset() {
     panic_cause_ = 0;
     panic_pc_ = 0;
     sequence_counter_ = 0;
+    div_stack_peak_ = 0;
     for (uint32_t w = 0; w < MAX_WARPS; ++w) {
         warp_active_[w] = false;
         active_mask_[w] = FULL_ACTIVE_MASK;
@@ -73,6 +76,8 @@ bool FunctionalModel::push_div_stack(WarpId warp, uint32_t rpc, uint32_t other_p
                                      uint32_t other_mask, uint32_t restore_mask) {
     if (div_stack_[warp].size() >= config_.divergence_stack_depth) return false;
     div_stack_[warp].push_back({rpc, other_pc, other_mask, restore_mask});
+    div_stack_peak_ = std::max(div_stack_peak_,
+                               static_cast<uint32_t>(div_stack_[warp].size()));
     return true;
 }
 

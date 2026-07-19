@@ -101,6 +101,19 @@ TraceArgs make_warp_args(const WarpTraceSnapshot& warp, uint64_t cycle) {
                           static_cast<uint64_t>(warp.first_memory_address));
         args.emplace_back("coalesced_memory", warp.coalesced_memory);
     }
+    // Warp-divergence observability (spec sec 2.6, trace_and_perf_counters.md
+    // sec 3.4). Only emitted at snapshot sites that populated has_active_mask
+    // -- see the WarpTraceSnapshot comment for exactly which pipeline states
+    // that covers. active_lane_count is a popcount of active_mask so the GUI
+    // doesn't need to decode the raw bitmask by hand; div_outcome is only
+    // added when it's not NONE (i.e. only for a resolved control op).
+    if (warp.has_active_mask) {
+        args.emplace_back("active_lane_count",
+                          static_cast<uint64_t>(__builtin_popcount(warp.active_mask)));
+        if (warp.div_outcome != DivergenceOutcome::NONE) {
+            args.emplace_back("div_outcome", std::string(to_string(warp.div_outcome)));
+        }
+    }
     return args;
 }
 
@@ -1029,6 +1042,22 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         warp.branch_target = branch_target;
     };
 
+    // Warp-divergence observability companion to set_warp() (spec sec 2.6).
+    // Called immediately after set_warp() at the specific call sites below
+    // that have direct access to a TraceEvent/WritebackEntry active_mask, so
+    // it always decorates the SAME instruction set_warp() just described for
+    // that warp this cycle (never a stale one from an earlier call).
+    auto set_divergence = [&](uint32_t warp_id, uint32_t active_mask,
+                              DivergenceOutcome outcome = DivergenceOutcome::NONE) {
+        if (warp_id >= config_.num_warps) {
+            return;
+        }
+        auto& warp = snapshot.warps[warp_id];
+        warp.has_active_mask = true;
+        warp.active_mask = active_mask;
+        warp.div_outcome = outcome;
+    };
+
     if (fetch_->current_output()) {
         const auto& fetch = *fetch_->current_output();
         set_warp(fetch.warp_id, WarpTraceState::FETCH, WarpRestReason::NONE,
@@ -1047,6 +1076,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  issue->trace.is_load || issue->trace.is_store,
                  issue->trace.is_load || issue->trace.is_store ? issue->trace.mem_addresses[0] : 0,
                  false, issue->trace.branch_taken, issue->trace.branch_target);
+        set_divergence(issue->warp_id, issue->trace.active_mask, issue->trace.div_outcome);
     }
 
     if (const auto* pending = alu_->pending_input()) {
@@ -1055,6 +1085,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  pending->trace.is_load || pending->trace.is_store,
                  pending->trace.is_load || pending->trace.is_store ? pending->trace.mem_addresses[0] : 0,
                  false, pending->trace.branch_taken, pending->trace.branch_target);
+        set_divergence(pending->warp_id, pending->trace.active_mask, pending->trace.div_outcome);
     }
 
     for (const auto& mul_entry : mul_->pipeline_snapshot()) {
@@ -1078,6 +1109,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  pending->trace.pc, pending->trace.decoded.raw, ExecUnit::LDST,
                  pending->dest_reg, pending->is_load || pending->is_store,
                  pending->is_load || pending->is_store ? pending->trace.mem_addresses[0] : 0);
+        set_divergence(pending->warp_id, pending->trace.active_mask);
     }
 
     // Classify the FIFO head warp as AT_REST with the cmd-stall reason when
@@ -1108,6 +1140,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  entry.trace.pc, entry.trace.decoded.raw, ExecUnit::LDST, entry.dest_reg,
                  entry.is_load || entry.is_store,
                  entry.is_load || entry.is_store ? entry.trace.mem_addresses[0] : 0);
+        set_divergence(entry.warp_id, entry.trace.active_mask);
     }
 
     if (const auto* entry = coalescing_->current_entry()) {
@@ -1144,6 +1177,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  ExecUnit::LDST, entry->dest_reg, entry->is_load || entry->is_store,
                  entry->is_load || entry->is_store ? entry->trace.mem_addresses[0] : 0,
                  fully_coalesced);
+        set_divergence(entry->warp_id, entry->trace.active_mask);
     }
 
     for (uint32_t i = 0; i < cache_->mshrs().num_entries(); ++i) {
@@ -1170,10 +1204,12 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     if (const auto* wb = alu_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
+        set_divergence(wb->warp_id, wb->active_mask);
     }
     if (const auto* wb = mul_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
+        set_divergence(wb->warp_id, wb->active_mask);
     }
     // TENSOR has no result_entry()/writeback-buffer analog -- it is
     // off-arbiter and never presents a WRITEBACK_WAIT snapshot (spec sec
@@ -1182,10 +1218,12 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     if (const auto* wb = div_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
+        set_divergence(wb->warp_id, wb->active_mask);
     }
     if (const auto* wb = tlookup_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
+        set_divergence(wb->warp_id, wb->active_mask);
     }
     for (uint32_t w = 0; w < gather_file_->num_buffers(); ++w) {
         const auto& buf = gather_file_->buffer(w);
@@ -1197,6 +1235,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
             buf.filled_count == static_cast<uint32_t>(__builtin_popcount(buf.expected_mask))) {
             set_warp(w, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                      buf.pc, buf.raw_instruction, ExecUnit::LDST, buf.dest_reg);
+            set_divergence(w, buf.expected_mask);
         }
     }
 
@@ -1430,12 +1469,25 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
 
     if (scheduler_->current_output()) {
         const auto& issue = *scheduler_->current_output();
+        TraceArgs issue_args = instruction_args(snapshot.cycle, issue.warp_id,
+                                                issue.pc, issue.decoded.raw,
+                                                issue.decoded.target_unit,
+                                                issue.decoded.rd);
+        // Warp-divergence observability (spec sec 2.6): "issue" fires exactly
+        // once per issued instruction regardless of target unit, and
+        // IssueOutput always carries the functional model's TraceEvent, so
+        // this is the single universal per-instruction site for these two
+        // args (unlike the warp-track slices, which only carry them at the
+        // specific pipeline stages listed on WarpTraceSnapshot).
+        issue_args.emplace_back(
+            "active_lane_count",
+            static_cast<uint64_t>(__builtin_popcount(issue.trace.active_mask)));
+        if (issue.trace.div_outcome != DivergenceOutcome::NONE) {
+            issue_args.emplace_back("div_outcome",
+                                    std::string(to_string(issue.trace.div_outcome)));
+        }
         structured_trace_->write_instant("issue", snapshot.cycle, kWarpPid,
-                                         static_cast<int>(issue.warp_id + 1),
-                                         instruction_args(snapshot.cycle, issue.warp_id,
-                                                          issue.pc, issue.decoded.raw,
-                                                          issue.decoded.target_unit,
-                                                          issue.decoded.rd));
+                                         static_cast<int>(issue.warp_id + 1), issue_args);
     }
 
     if (opcoll_->current_output() &&
