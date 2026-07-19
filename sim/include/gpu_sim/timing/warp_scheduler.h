@@ -57,7 +57,8 @@ class WarpScheduler : public PipelineStage, public RegisteredStage {
 public:
     WarpScheduler(uint32_t num_warps, WarpState* warps,
                   FunctionalModel& func_model, Stats& stats,
-                  uint32_t multiply_pipeline_stages = kMulPipelineStages);
+                  uint32_t multiply_pipeline_stages = kMulPipelineStages,
+                  uint32_t num_multiply_lanes = kNumMultiplyLanes);
 
     // Seed all registered state at the top of the tick.
     // TimingModel::tick() calls scheduler_->seed_next() alongside the other
@@ -187,6 +188,7 @@ private:
     FunctionalModel& func_model_;        // config (back-pointer)
     Stats& stats_;                       // config (back-pointer)
     uint32_t multiply_pipeline_stages_;  // config
+    uint32_t num_multiply_lanes_;        // config
 
     // Wired by TimingModel via set_dependencies(). Tests that only construct
     // a WarpScheduler may leave these null (no scoreboard/branch hazard;
@@ -224,8 +226,14 @@ private:
     // Per-unit structural-hazard countdown. Set to the unit's iteration
     // latency when an op is issued to it; decremented once per non-frozen
     // cycle at the top of evaluate(); issue to that unit is blocked while > 0.
-    // TLOOKUP uses the compile-time kUnitIterationLatency table
-    // (fully-pipelined ALU / MULTIPLY have latency 0 and are never armed).
+    // TLOOKUP uses the compile-time kUnitIterationLatency table (the
+    // fully-pipelined ALU has latency 0 and is never armed).
+    // MULTIPLY uses this countdown with the runtime drain spacing
+    // multiply_iteration_latency_ below: its num_multiply_lanes-wide front
+    // end holds one op while the warp drains through in
+    // ceil(WARP_SIZE / lanes) groups, so consecutive MULTIPLY issues must be
+    // spaced by the group count — the same single-front-end-slot shape as
+    // LDST addr-gen.
     // DIVIDE has a data-dependent compute latency and is NOT armed from
     // kUnitIterationLatency (its slot there is 0); instead this slot models
     // the short issue->accept->busy-observable TRAVEL window
@@ -250,6 +258,14 @@ private:
     // LdSt unit is wired (unit-test default) — LDST issue then has no addr-gen
     // structural gate, matching the empty-FIFO default.
     uint32_t ldst_iteration_latency_ = 0;  // config
+
+    // MULTIPLY issue-spacing countdown value,
+    // compute_multiply_drain_groups(num_multiply_lanes) — runtime-configured
+    // like ldst_iteration_latency_, but derivable at construction (no unit
+    // back-pointer needed). 1 when the unit is warp-wide (lanes == 32), which
+    // arms a countdown that expires before the next cycle's gate — i.e. no
+    // effective input gate, the historical fully-pipelined behavior.
+    uint32_t multiply_iteration_latency_ = 1;  // config
 
     // Writeback-slot bitmap — the binding fixed-latency writeback schedule. A
     // circular array sized from the configured fixed-latency offsets; each

@@ -172,7 +172,7 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     fetch_->set_decode(decode_.get());
     scheduler_ = std::make_unique<WarpScheduler>(
         config.num_warps, warps_.data(), func_model, stats,
-        config.multiply_pipeline_stages);
+        config.multiply_pipeline_stages, config.num_multiply_lanes);
     opcoll_ = std::make_unique<OperandCollector>(stats);
     fetch_->set_branch_tracker(&branch_tracker_);
 
@@ -190,7 +190,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     alu_->set_branch_predictor(branch_predictor_.get());
     fetch_->set_alu(alu_.get());
     decode_->set_alu(alu_.get());
-    mul_ = std::make_unique<MultiplyUnit>(config.multiply_pipeline_stages, stats);
+    mul_ = std::make_unique<MultiplyUnit>(config.multiply_pipeline_stages, stats,
+                                          config.num_multiply_lanes);
     tensor_ = std::make_unique<TensorUnit>(config.tensor_array_dim,
                                            config.tensor_fifo_depth, stats);
     div_ = std::make_unique<DivideUnit>(stats);

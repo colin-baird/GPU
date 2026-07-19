@@ -19,15 +19,20 @@ public:
         uint8_t dest_reg = 0;
     };
 
-    MultiplyUnit(uint32_t pipeline_stages, Stats& stats)
-        : pipeline_stages_(pipeline_stages), stats_(stats) {
+    MultiplyUnit(uint32_t pipeline_stages, Stats& stats,
+                 uint32_t num_lanes = kNumMultiplyLanes)
+        : pipeline_stages_(pipeline_stages),
+          drain_groups_(compute_multiply_drain_groups(num_lanes)),
+          stats_(stats) {
         register_state(&pipeline_, &result_buffer_);
     }
 
     bool current_busy() const override {
-        // The scheduler does not poll this — MULTIPLY is fully pipelined
-        // (kUnitIterationLatency 0) and issue-gated by the writeback bitmap
-        // alone. current_busy() serves only the panic-drain query
+        // The scheduler does not poll this — MULTIPLY's input-side structural
+        // hazard (the num_lanes-wide front end draining a warp over
+        // drain_groups_ cycles) is enforced by the scheduler's own
+        // multiply_iteration_latency_ countdown, and its writeback hazard by
+        // the bitmap. current_busy() serves only the panic-drain query
         // (execution_units_drained / pipeline_drained), which needs "is any
         // work still in flight": committed pipeline non-empty or a committed
         // result not yet retired.
@@ -76,6 +81,14 @@ private:
     };
 
     uint32_t pipeline_stages_;  // config
+    // ceil(WARP_SIZE / num_lanes): lane-groups a warp drains through the
+    // front end. Adds (drain_groups_ - 1) cycles to each op's completion (the
+    // last group enters the pipeline that much after accept). Like
+    // LdStUnit::accept(), accept() itself is unconditional — the scheduler's
+    // issue-spacing countdown guarantees the front end has freed; an unspaced
+    // accept (impossible from the integrated scheduler) would overlap drains
+    // the physical front end cannot.
+    uint32_t drain_groups_;     // config
     Stats& stats_;              // back-pointer
     // The multiply pipeline and result buffer are both Reg<T>. accept() /
     // evaluate() write only the staged slot; commit() latches. The result

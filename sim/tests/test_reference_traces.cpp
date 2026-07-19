@@ -403,7 +403,7 @@ TEST_CASE("RefTrace A1: RAW ALU->ALU stalls dependent by 4 issue cycles", "[reft
     CHECK(d->issue_cycle - p->issue_cycle == 4);  // T_d - T_p = 3 + ExecLat(ALU=1)
 }
 
-TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 6 issue cycles", "[reftrace][scoreboard]") {
+TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 13 issue cycles", "[reftrace][scoreboard]") {
     PipeRun r(1);
     r.run({MUL(5, 1, 2), ADD(6, 5, 3), ECALL()});
     const WbRec* p = r.first(0, 5);
@@ -411,7 +411,9 @@ TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 6 issue cycles", "[reft
     REQUIRE(p);
     REQUIRE(d);
     CAPTURE(p->issue_cycle, d->issue_cycle);
-    CHECK(d->issue_cycle - p->issue_cycle == 6);  // 3 + ExecLat(MUL=STAGES=3)
+    // 3 + ExecLat(MUL) where ExecLat = STAGES(3) + the 4-lane drain tail
+    // (ceil(32/4) - 1 = 7) = 10 (reference doc P2/A2).
+    CHECK(d->issue_cycle - p->issue_cycle == 13);
 }
 
 TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 35 issue cycles", "[reftrace][scoreboard]") {

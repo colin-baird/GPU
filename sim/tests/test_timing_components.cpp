@@ -448,9 +448,10 @@ TEST_CASE("MultiplyUnit: consecutive results drain through the pipeline register
     // next_result_buffer_. (In the full machine the scheduler's writeback
     // bitmap guarantees the prior result was consumed before a fresh one is
     // produced.) This test feeds a 1-stage MUL one op per cycle and verifies
-    // each result appears, is consumed, and clears.
+    // each result appears, is consumed, and clears. Warp-wide lanes (32) pin
+    // a zero lane-drain tail — the drain tail has its own test below.
     Stats stats;
-    MultiplyUnit mul(1, stats);
+    MultiplyUnit mul(1, stats, /*num_lanes=*/32);
     auto first = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_MUL, 5,
                                           isa::OP_ALU_R));
     auto second = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_MUL, 6,
@@ -489,8 +490,10 @@ TEST_CASE("MultiplyUnit: 3-stage pipelined throughput (II=1)",
     // was not actually pipelined would serialize — the second op's result would
     // appear at cycle 2*STAGES instead of STAGES+1. This binds both the II=1
     // acceptance and the multi-stage fill/drain shape.
+    // Warp-wide lanes (32): zero lane-drain tail, isolating the II=1 /
+    // stage-depth shape. The narrow-lane drain tail has its own test below.
     Stats stats;
-    MultiplyUnit mul(3, stats);
+    MultiplyUnit mul(3, stats, /*num_lanes=*/32);
     auto op0 = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_MUL, 5,
                                         isa::OP_ALU_R));
     auto op1 = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_MUL, 6,
@@ -537,6 +540,39 @@ TEST_CASE("MultiplyUnit: 3-stage pipelined throughput (II=1)",
     REQUIRE(wb2.dest_reg == 7);
 
     REQUIRE(stats.mul_stats.instructions == 3);
+}
+
+TEST_CASE("MultiplyUnit: narrow lane front end adds the (groups-1) drain tail",
+          "[timing]") {
+    // Spec §4.4: the multiply unit is num_multiply_lanes wide; a warp drains
+    // through its front end in ceil(WARP_SIZE/lanes) groups, and the last
+    // group enters the pipeline (groups - 1) cycles after accept. The unit's
+    // occupancy is therefore stages + (groups - 1): with the default 4 lanes
+    // (8 groups) and a 3-stage pipeline the result pops 7 cycles after a
+    // warp-wide unit's would.
+    constexpr uint32_t kStages = 3;
+    constexpr uint32_t kLanes = 4;
+    const uint32_t groups = compute_multiply_drain_groups(kLanes);
+    REQUIRE(groups == 8);
+
+    Stats stats;
+    MultiplyUnit mul(kStages, stats, kLanes);
+    auto op = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_MUL, 5,
+                                       isa::OP_ALU_R));
+    mul.accept(DispatchInput{op.decoded, op.trace, op.warp_id, op.pc}, 0);
+
+    // The warp-wide equivalent would pop after kStages evaluates; the narrow
+    // unit holds the op for the (groups - 1)-cycle drain tail on top.
+    for (uint32_t c = 0; c < kStages + groups - 2; ++c) {
+        mul.evaluate();
+        mul.commit();
+        REQUIRE_FALSE(mul.current_has_result());
+        REQUIRE(mul.current_busy());
+    }
+    mul.evaluate();
+    mul.commit();
+    REQUIRE(mul.current_has_result());
+    REQUIRE(mul.consume_result().dest_reg == 5);
 }
 
 TEST_CASE("DivideUnit: result appears after data-dependent latency", "[timing]") {

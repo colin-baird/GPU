@@ -25,6 +25,11 @@ void SimConfig::validate() const {
     if (multiply_pipeline_stages < 1) {
         throw std::invalid_argument("multiply_pipeline_stages must be >= 1");
     }
+    if (num_multiply_lanes < 1 || num_multiply_lanes > WARP_SIZE ||
+        WARP_SIZE % num_multiply_lanes != 0) {
+        throw std::invalid_argument(
+            "num_multiply_lanes must divide WARP_SIZE and be in [1, 32]");
+    }
     if (divergence_stack_depth < 1) {
         throw std::invalid_argument("divergence_stack_depth must be >= 1");
     }
@@ -222,6 +227,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "instruction_buffer_depth") config.instruction_buffer_depth = num;
         else if (key == "divergence_stack_depth") config.divergence_stack_depth = num;
         else if (key == "multiply_pipeline_stages") config.multiply_pipeline_stages = num;
+        else if (key == "num_multiply_lanes") config.num_multiply_lanes = num;
         else if (key == "num_ldst_units") config.num_ldst_units = num;
         else if (key == "addr_gen_fifo_depth") config.addr_gen_fifo_depth = num;
         else if (key == "l1_cache_size_bytes") config.l1_cache_size_bytes = num;
@@ -308,6 +314,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"instruction_mem_size_bytes", &instruction_mem_size_bytes},
             {"instruction_buffer_depth", &instruction_buffer_depth},
             {"multiply_pipeline_stages", &multiply_pipeline_stages},
+            {"num_multiply_lanes", &num_multiply_lanes},
             {"num_ldst_units", &num_ldst_units},
             {"addr_gen_fifo_depth", &addr_gen_fifo_depth},
             {"l1_cache_size_bytes", &l1_cache_size_bytes},

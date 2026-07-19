@@ -25,6 +25,13 @@ struct SimConfig {
     // Pipeline
     uint32_t instruction_buffer_depth = 3;
     uint32_t multiply_pipeline_stages = 3;
+    // Physical multiply lanes (spec sec 4.4). Narrower than the warp: a warp
+    // drains through in ceil(WARP_SIZE / num_multiply_lanes) groups, which
+    // sets both the consecutive-MUL issue spacing and the lane-drain tail of
+    // the writeback offset. Must divide WARP_SIZE. Default 4 — post-tensor-
+    // core-pivot scalar MUL traffic no longer justifies a warp-wide bank of
+    // 32x32 multipliers (~the DSP budget of the whole systolic array).
+    uint32_t num_multiply_lanes = 4;
 
     // Warp divergence (spec sec 2.6). Per-warp reconvergence-stack depth: the
     // number of parked-group entries a warp may hold before a divergent branch

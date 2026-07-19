@@ -102,12 +102,14 @@ struct WbObservation {
 // unique) committed writeback to register `dest_reg`.
 WbObservation run_and_capture(const std::vector<uint32_t>& program,
                               uint32_t dest_reg,
-                              uint32_t multiply_pipeline_stages = kMulPipelineStages) {
+                              uint32_t multiply_pipeline_stages = kMulPipelineStages,
+                              uint32_t num_multiply_lanes = kNumMultiplyLanes) {
     SimConfig config;
     config.num_warps = 1;
     config.start_pc = 0;
     config.instruction_buffer_depth = 2;
     config.multiply_pipeline_stages = multiply_pipeline_stages;
+    config.num_multiply_lanes = num_multiply_lanes;
     config.external_memory_latency_cycles = kProbeMemoryLatency;
 
     FunctionalModel model(config);
@@ -164,7 +166,9 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         {"ALU/ADDI",  encode_addi(5, 0, 7),    ExecUnit::ALU,
          /*1-cycle ALU + the REGISTERED unit->arbiter edge*/ 1},
         {"MULTIPLY",  encode_mul(5, 1, 2),     ExecUnit::MULTIPLY,
-         defaults.multiply_pipeline_stages},
+         /*pipeline depth + the (groups-1) lane-drain tail (spec sec 4.4)*/
+         defaults.multiply_pipeline_stages +
+             (compute_multiply_drain_groups(defaults.num_multiply_lanes) - 1)},
         {"TLOOKUP",   encode_tlookup(5, 1, 0), ExecUnit::TLOOKUP, kTlookupLatency},
     };
 
@@ -183,7 +187,8 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         // writeback-slot offset — the value the issue gate reserves against
         // and that the arbiter asserts (count_fixed_with_result()<=1).
         const uint32_t offset = compute_issue_to_writeback_offset(
-            c.unit, defaults.multiply_pipeline_stages);
+            c.unit, defaults.multiply_pipeline_stages,
+            defaults.num_multiply_lanes);
         REQUIRE(offset == latency + kFrontPipelineTransit);
 
         // Distinct pipelines, here strictly increasing latency in table order.
@@ -203,7 +208,8 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     // dividend EXPLICITLY and pin two deterministic points. The reserved-slot
     // offset is now the largest fixed offset (= kDivideLatency + 2):
     REQUIRE(compute_issue_to_writeback_offset(
-                ExecUnit::DIVIDE, defaults.multiply_pipeline_stages) ==
+                ExecUnit::DIVIDE, defaults.multiply_pipeline_stages,
+                defaults.num_multiply_lanes) ==
             kDivideLatency + 2);
 
     // (a) Mid-value dividend pins the actual formula (not just the clamp
@@ -248,14 +254,56 @@ TEST_CASE("Instruction latency: configured multiply depth changes writeback offs
     REQUIRE(obs.entry.source_unit == ExecUnit::MULTIPLY);
 
     const uint64_t latency = obs.commit_cycle - obs.entry.issue_cycle;
-    REQUIRE(latency == kConfiguredMulStages);
+    REQUIRE(latency == kConfiguredMulStages +
+            (compute_multiply_drain_groups(kNumMultiplyLanes) - 1));
 
     constexpr uint32_t kFrontPipelineTransit = 2;
     const uint32_t runtime_offset = compute_issue_to_writeback_offset(
-        ExecUnit::MULTIPLY, kConfiguredMulStages);
+        ExecUnit::MULTIPLY, kConfiguredMulStages, kNumMultiplyLanes);
     REQUIRE(runtime_offset == latency + kFrontPipelineTransit);
     REQUIRE(runtime_offset !=
             kIssueToWritebackOffset[exec_unit_index(ExecUnit::MULTIPLY)]);
+}
+
+TEST_CASE("Instruction latency: configured multiply lane count changes writeback offset",
+          "[timing][latency]") {
+    // num_multiply_lanes (spec sec 4.4) sets the lane-drain tail: a warp
+    // drains through the multiply front end in ceil(WARP_SIZE/lanes) groups,
+    // and the last group's results complete (groups - 1) cycles after a
+    // warp-wide unit's would. A warp-wide configuration (lanes == 32) has no
+    // tail — the historical fully-pipelined latency — and the default narrow
+    // unit adds exactly (groups - 1).
+    constexpr uint32_t kWarpWideLanes = 32;
+    const WbObservation wide = run_and_capture(
+        {encode_mul(5, 1, 2), encode_ecall()}, /*dest_reg=*/5,
+        kMulPipelineStages, kWarpWideLanes);
+    REQUIRE(wide.seen);
+    REQUIRE(wide.entry.source_unit == ExecUnit::MULTIPLY);
+    const uint64_t wide_latency = wide.commit_cycle - wide.entry.issue_cycle;
+    REQUIRE(wide_latency == kMulPipelineStages);
+
+    const WbObservation narrow = run_and_capture(
+        {encode_mul(5, 1, 2), encode_ecall()}, /*dest_reg=*/5,
+        kMulPipelineStages, kNumMultiplyLanes);
+    REQUIRE(narrow.seen);
+    const uint64_t narrow_latency =
+        narrow.commit_cycle - narrow.entry.issue_cycle;
+    REQUIRE(narrow_latency ==
+            wide_latency + (compute_multiply_drain_groups(kNumMultiplyLanes) - 1));
+
+    // Back-to-back MULs to independent registers issue spaced by the drain
+    // group count — the scheduler's multiply_iteration_latency_ countdown
+    // (spec sec 4.3), the same single-front-end-slot spacing as LDST addr-gen.
+    const WbObservation second = run_and_capture(
+        {encode_mul(5, 1, 2), encode_mul(6, 1, 2), encode_ecall()},
+        /*dest_reg=*/6, kMulPipelineStages, kNumMultiplyLanes);
+    const WbObservation first = run_and_capture(
+        {encode_mul(5, 1, 2), encode_mul(6, 1, 2), encode_ecall()},
+        /*dest_reg=*/5, kMulPipelineStages, kNumMultiplyLanes);
+    REQUIRE(first.seen);
+    REQUIRE(second.seen);
+    REQUIRE(second.entry.issue_cycle - first.entry.issue_cycle ==
+            compute_multiply_drain_groups(kNumMultiplyLanes));
 }
 
 TEST_CASE("Instruction latency: issue and operand-collection cycles are accounted for",
@@ -339,7 +387,8 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
     // reserved-slot offset).
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::TENSOR) == 0);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::MULTIPLY) ==
-            kMulPipelineStages + 2);
+            kMulPipelineStages + 2 +
+            (compute_multiply_drain_groups(kNumMultiplyLanes) - 1));
 }
 
 TEST_CASE("Instruction latency: the load pipeline is variable and exceeds the memory latency",
@@ -658,7 +707,9 @@ TEST_CASE("Writeback stall: multiply pipeline deque is frozen, not drained",
     const std::set<uint64_t> freeze = {2, 3};  // mid-pipeline, two cycles
 
     Stats stats;
-    MultiplyUnit dut(kStages, stats);
+    // Warp-wide lanes (32): zero lane-drain tail, so the freeze window and
+    // the kStages + 2 retire expectation stay aligned with the annotations.
+    MultiplyUnit dut(kStages, stats, /*num_lanes=*/32);
     DispatchInput in;
     in.decoded = Decoder::decode(encode_mul(5, 1, 2));
     in.warp_id = 0;

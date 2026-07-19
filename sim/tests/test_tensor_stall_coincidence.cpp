@@ -161,9 +161,13 @@ std::vector<uint32_t> make_mem_block(uint32_t base_hi20, int32_t iterations,
 // steady-state 16-cycle completion cadence once the FIFO fills), then drains
 // with TWAIT and reads the tile back with TMEMRD for an end-to-end
 // functional check.
-std::vector<uint32_t> make_tensor_block(int32_t iterations, int32_t tmem_row) {
+std::vector<uint32_t> make_tensor_block(int32_t iterations, int32_t tmem_row,
+                                        int32_t phase_prologue = 0) {
     std::vector<uint32_t> b;
-    b.push_back(ADDI(1, 0, 0));    // 0: x1 = a_base = 0 (SMEM addr of A)
+    for (int32_t p = 0; p < phase_prologue; ++p) {
+        b.push_back(ADDI(9, 9, 1));  // shifts the completion cadence phase
+    }
+    b.push_back(ADDI(1, 0, 0));    // x1 = a_base = 0 (SMEM addr of A)
     b.push_back(ADDI(2, 0, 512));  // 1: x2 = b_base = 512 (SMEM addr of B)
     b.push_back(ADDI(20, 0, iterations));  // 2: loop counter
     // loop_start = local idx 3
@@ -218,6 +222,15 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     constexpr int32_t kTmmaIters = 150;     // ~33 + 149*16 ~= 2417 cycles alone: a long window
     constexpr int32_t kMemIters = 400;      // dense LDST/ALU/MUL traffic spanning that window
     constexpr int32_t kTmemRow = 5;
+    // One filler instruction ahead of the tensor block shifts the TMMA
+    // chain's completion cadence relative to the mem warps' stall pattern.
+    // The 4-lane multiply unit's 8-cycle issue spacing (spec sec 4.3/4.4)
+    // re-phased the locked stall/completion interleave and the unshifted
+    // program stopped producing the engineered stall->completion adjacency;
+    // any prologue shift of 1..14 restores it (measured plateau — only the
+    // boundary phases 0 and 15 miss), so 1 is a robust choice, not a knife
+    // edge.
+    constexpr int32_t kTensorPhasePrologue = 1;
 
     SimConfig config;
     config.num_warps = 4;
@@ -247,7 +260,7 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     size_t mem1_start = append_block(prog, make_mem_block(0x10, kMemIters, 0));
     size_t mem2_start = append_block(prog, make_mem_block(0x11, kMemIters, 1));
     size_t mem3_start = append_block(prog, make_mem_block(0x12, kMemIters, 2));
-    size_t tensor_start = append_block(prog, make_tensor_block(kTmmaIters, kTmemRow));
+    size_t tensor_start = append_block(prog, make_tensor_block(kTmmaIters, kTmemRow, kTensorPhasePrologue));
 
     prog[br1_idx] = BEQ(6, 30, static_cast<int32_t>((mem1_start - br1_idx) * 4));
     prog[br2_idx] = BEQ(6, 30, static_cast<int32_t>((mem2_start - br2_idx) * 4));

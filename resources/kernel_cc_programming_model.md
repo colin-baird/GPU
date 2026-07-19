@@ -468,7 +468,13 @@ spill costs roughly **32× a recompute**. Consequences:
 - **Recompute, don't carry.** Unlike a normal CPU port, prefer recomputing an
   address with a `mul` inside a loop over carrying a running pointer across a
   long loop, when carrying would push the live set into spills. (Carrying running
-  pointers to "save multiplies" is a classic pessimization here.)
+  pointers to "save multiplies" is a classic pessimization here.) One nuance:
+  the multiply unit is narrow (`num_multiply_lanes`, default 4 — spec §4.4), so
+  a `mul` has a 12-cycle issue→writeback latency and consecutive `mul`s issue at
+  most one per 8 cycles. Recompute with shifts/adds when the stride is a
+  power of two; a real `mul` recompute is still far cheaper than a spill, but
+  no longer nearly free, so don't gratuitously multiply in the innermost loop
+  when an add-carried index costs no extra live register.
 - **Keep the hot loop's live set small.** TMEM accumulation state lives off the
   GPRs entirely (in TMEM, not GPR-resident); keep the SMEM tile addresses and
   loop indices that *are* GPR-resident minimal.

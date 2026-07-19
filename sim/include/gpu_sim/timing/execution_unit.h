@@ -43,25 +43,49 @@ constexpr uint32_t kExecUnitCount = 7;  // ALU..TENSOR
 constexpr uint32_t kDivideLatency = 32;
 constexpr uint32_t kTlookupLatency = 17;
 constexpr uint32_t kMulPipelineStages = 3;
+// Default multiply lane count (SimConfig::num_multiply_lanes). The multiply
+// unit is deliberately narrower than the warp: post-tensor-core-pivot, scalar
+// MUL/MULH* traffic is scaffolding (rescale, interpolation, address math), so
+// a warp-wide bank of 32 32x32 multipliers (~the DSP budget of the entire
+// 16x16 INT8 systolic array) is not warranted. A warp drains through the
+// lanes in ceil(WARP_SIZE / lanes) groups, LDST-addr-gen style.
+constexpr uint32_t kNumMultiplyLanes = 4;
 
 inline constexpr uint32_t exec_unit_index(ExecUnit u) {
     return static_cast<uint32_t>(u);
 }
 
+// Number of lane-groups a warp drains through the multiply unit's front end:
+// ceil(WARP_SIZE / num_multiply_lanes). Group i enters the multiply pipeline
+// i cycles after accept, so the last result completes (groups - 1) cycles
+// after a full-width unit's would — the term added to the writeback offset —
+// and the front end frees for the next op after `groups` cycles — the
+// scheduler's issue-spacing countdown.
+inline constexpr uint32_t compute_multiply_drain_groups(uint32_t num_multiply_lanes) {
+    return (WARP_SIZE + num_multiply_lanes - 1) / num_multiply_lanes;
+}
+
 // Per-unit structural-hazard iteration latency. 0 => no compile-time
 // structural input gate. >0 => iterative: the unit cannot accept a new op for
-// this many cycles after an issue to it. ALUUnit and MultiplyUnit accept()
-// unconditionally (one op/cycle, fully pipelined). TLookupUnit carries a
-// single busy flag the next accept() would clobber, so it is iterative with a
-// compile-time latency. DivideUnit also carries a single busy slot, but its
-// latency is data-dependent (radix-2 early-out) and can be delayed by LDST
-// preemption, so it CANNOT use a compile-time countdown: its structural
-// hazard is gated by the scheduler's backward busy-wire read of the divide
-// unit plus a small issue->accept travel window (see warp_scheduler.cpp).
+// this many cycles after an issue to it. ALUUnit accept()s unconditionally
+// (one op/cycle, fully pipelined). MULTIPLY has a runtime-configured drain
+// spacing (compute_multiply_drain_groups(num_multiply_lanes)) armed from the
+// scheduler's multiply_iteration_latency_, not this table — the same shape as
+// LDST's runtime addr-gen spacing. TLookupUnit carries a single busy flag the
+// next accept() would clobber, so it is iterative with a compile-time
+// latency. DivideUnit also carries a single busy slot, but its latency is
+// data-dependent (radix-2 early-out) and can be delayed by LDST preemption,
+// so it CANNOT use a compile-time countdown: its structural hazard is gated
+// by the scheduler's backward busy-wire read of the divide unit plus a small
+// issue->accept travel window (see warp_scheduler.cpp).
 constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
     std::array<uint32_t, kExecUnitCount> t{};
     t[exec_unit_index(ExecUnit::ALU)]      = 0;                // fully pipelined
-    t[exec_unit_index(ExecUnit::MULTIPLY)] = 0;                // fully pipelined
+    t[exec_unit_index(ExecUnit::MULTIPLY)] = 0;                // runtime drain
+                                                               // spacing (see
+                                                               // above), not a
+                                                               // compile-time
+                                                               // latency
     t[exec_unit_index(ExecUnit::DIVIDE)]   = 0;                // variable latency:
                                                                // structural hazard
                                                                // enforced by the
@@ -96,7 +120,10 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
 constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     std::array<uint32_t, kExecUnitCount> t{};
     t[exec_unit_index(ExecUnit::ALU)]      = 3;                      // 0 + 3 REGISTERED edges
-    t[exec_unit_index(ExecUnit::MULTIPLY)] = kMulPipelineStages + 2; // (stages-1) + 3
+    t[exec_unit_index(ExecUnit::MULTIPLY)] =                         // (stages-1) + 3
+        kMulPipelineStages + 2 +                                     //   + lane-drain tail:
+        (compute_multiply_drain_groups(kNumMultiplyLanes) - 1);      //   last group enters
+                                                                     //   (groups-1) late
     t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideLatency + 2;     // worst-case
                                                                      // reserved slot;
                                                                      // (LATENCY-1) + 3
@@ -111,14 +138,20 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
 }();
 
 inline constexpr uint32_t compute_issue_to_writeback_offset(
-    ExecUnit unit, uint32_t multiply_pipeline_stages) {
+    ExecUnit unit, uint32_t multiply_pipeline_stages,
+    uint32_t num_multiply_lanes) {
     uint32_t offset = 0;
     switch (unit) {
         case ExecUnit::ALU:
             offset = 3;
             break;
         case ExecUnit::MULTIPLY:
-            offset = multiply_pipeline_stages + 2;
+            // The last of the ceil(WARP_SIZE/lanes) lane-groups enters the
+            // multiply pipeline (groups - 1) cycles after accept, so the
+            // full-warp result completes that much after a warp-wide unit's
+            // stages-deep offset.
+            offset = multiply_pipeline_stages + 2 +
+                     (compute_multiply_drain_groups(num_multiply_lanes) - 1);
             break;
         case ExecUnit::TLOOKUP:
             offset = kTlookupLatency + 2;
@@ -148,28 +181,35 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
     return offset;
 }
 
-// Per-issue issue->writeback offset for the default multiply depth.
+// Per-issue issue->writeback offset for the default multiply depth/lanes.
 inline constexpr uint32_t compute_issue_to_writeback_offset(ExecUnit unit) {
-    return compute_issue_to_writeback_offset(unit, kMulPipelineStages);
+    return compute_issue_to_writeback_offset(unit, kMulPipelineStages,
+                                             kNumMultiplyLanes);
 }
 
-inline constexpr uint32_t compute_writeback_bitmap_len(uint32_t multiply_pipeline_stages) {
+inline constexpr uint32_t compute_writeback_bitmap_len(
+    uint32_t multiply_pipeline_stages, uint32_t num_multiply_lanes) {
     // DIVIDE is included again: it reserves a worst-case writeback slot at
     // issue + (kDivideLatency + 2), the largest offset, so the bitmap must be
     // long enough to hold it (LDST loads retire variably via the gather
     // buffer and still reserve nothing).
     return 1 + std::max({
-        compute_issue_to_writeback_offset(ExecUnit::ALU, multiply_pipeline_stages),
-        compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, multiply_pipeline_stages),
-        compute_issue_to_writeback_offset(ExecUnit::DIVIDE, multiply_pipeline_stages),
-        compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, multiply_pipeline_stages),
+        compute_issue_to_writeback_offset(ExecUnit::ALU, multiply_pipeline_stages,
+                                          num_multiply_lanes),
+        compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, multiply_pipeline_stages,
+                                          num_multiply_lanes),
+        compute_issue_to_writeback_offset(ExecUnit::DIVIDE, multiply_pipeline_stages,
+                                          num_multiply_lanes),
+        compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, multiply_pipeline_stages,
+                                          num_multiply_lanes),
     });
 }
 
 // Default bitmap length. WarpScheduler sizes its live bitmap with the runtime
-// multiply depth; this constant remains for default-config test expectations.
+// multiply depth/lanes; this constant remains for default-config test
+// expectations.
 constexpr uint32_t kWritebackBitmapLen =
-    compute_writeback_bitmap_len(kMulPipelineStages);
+    compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes);
 
 struct WritebackEntry {
     bool valid = false;

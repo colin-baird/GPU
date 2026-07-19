@@ -66,7 +66,13 @@ For an op issued at cycle `T`:
 
 ```
 arbiter_consume(T) = T + 2 + ExecLatency
-    ExecLatency = 1 (ALU, CSR reads) | STAGES=3 (MUL) | 17 (TLOOKUP)
+    ExecLatency = 1 (ALU, CSR reads) | 17 (TLOOKUP)
+        MUL: STAGES + (ceil(32/LANES) - 1). The multiply unit is
+        num_multiply_lanes wide (spec sec 4.4, default 4); a warp drains
+        through its front end in ceil(32/LANES) groups, the last entering the
+        STAGES-deep pipeline (groups - 1) cycles after accept. Default
+        STAGES=3, LANES=4 -> ExecLatency = 3 + 7 = 10. Consecutive MULs also
+        issue at most once per ceil(32/LANES) = 8 cycles (spec sec 4.3).
     DIV is DECOUPLED compute/writeback (§4.6). Its COMPUTE count k (leading-
         zero-skip early-out) = clamp(max over lanes of (msb(|dividend|) + 1),
         1, 32), divisor-independent; dividend==0 -> 1; worst case (any
@@ -197,10 +203,12 @@ I0: MUL x5, x1, x2
 I1: ADD x6, x5, x3     # RAW
 ```
 
-`ExecLatency(MUL)=3`. I0 @3; `arbiter_consume=3+2+3=8`; `clear x5` visible @9. I1
-issues @**9**. (Multiply pipeline occupies unit cycles 5,6,7; result consumed @8.)
+`ExecLatency(MUL) = STAGES + (ceil(32/LANES) - 1) = 3 + 7 = 10`. I0 @3;
+`arbiter_consume=3+2+10=15`; `clear x5` visible @16. I1 issues @**16**. (The
+4-lane front end drains the warp over unit cycles 5-12; the last group exits
+the 3-stage pipeline @14; result consumed @15.)
 
-**Observables:** I1 issue cycle = 9; RAW stall = 5 cycles; per-unit MUL count = 1.
+**Observables:** I1 issue cycle = 16; RAW stall = 12 cycles; per-unit MUL count = 1.
 
 ### A3 — RAW, DIV → ALU *(exact)*
 
@@ -1275,7 +1283,7 @@ with measured actuals:
 | Independent-issue spacing | 1/cycle | 1/cycle | ✅ |
 | ALU issue→writeback offset (P2) | 3 | 3 | ✅ |
 | A1 RAW ALU→ALU stall (issue diff) | 4 | 4 | ✅ |
-| A2 RAW MUL→ALU | 6 | 6 | ✅ |
+| A2 RAW MUL→ALU (4-lane drain tail, `3 + ExecLat(3+7)`) | 13 | 13 | ✅ |
 | A3 RAW DIV→ALU (`INT_MIN/1` → 32 iters, reserved-slot drain @issue+34) | 35 | 35 | ✅ |
 | A4 WAW hold; final `x5` (no reorder) (`10/2` → 4 iters, opportunistic drain @issue+6) | 7; 10 | 7; 10 | ✅ |
 | A5 WAR not tracked (issue diff) | 1 | 1 | ✅ |

@@ -26,7 +26,10 @@ void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
     entry.wb.active_mask = input.trace.active_mask;
     // GPRF destination: a plain MUL writes the architectural rd.
     entry.wb.dest_reg = input.decoded.rd;
-    entry.cycles_remaining = pipeline_stages_;
+    // Total occupancy = lane-drain tail + pipeline depth: the last of the
+    // drain_groups_ lane-groups enters the pipeline (drain_groups_ - 1)
+    // cycles after accept, and the warp result is complete when it exits.
+    entry.cycles_remaining = pipeline_stages_ + (drain_groups_ - 1);
     pipeline_.next_mut().push_back(entry);
     // mul_stats.instructions is incremented in commit() (gated on
     // accepted_this_cycle_), not here.

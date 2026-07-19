@@ -63,7 +63,9 @@ TEST_CASE("MultiplyUnit: a MUL to x0 presents no writeback result",
 
     // Negative: MUL x0 — after the 1-stage pipeline drains, no result presents.
     {
-        MultiplyUnit mul(1, stats);
+        // Warp-wide lanes (32): zero lane-drain tail so the 1-stage pipeline
+        // drains on the exact cycles annotated below.
+        MultiplyUnit mul(1, stats, /*num_lanes=*/32);
         mul.accept(make_unit_input(ExecUnit::MULTIPLY, /*rd=*/0), 0);
         mul.evaluate();  // head drains into the result buffer (valid suppressed)
         mul.commit();
@@ -78,7 +80,7 @@ TEST_CASE("MultiplyUnit: a MUL to x0 presents no writeback result",
 
     // Positive control: an identical MUL to a real register DOES present.
     {
-        MultiplyUnit mul(1, stats);
+        MultiplyUnit mul(1, stats, /*num_lanes=*/32);
         mul.accept(make_unit_input(ExecUnit::MULTIPLY, /*rd=*/5), 0);
         mul.evaluate();
         mul.commit();

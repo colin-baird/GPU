@@ -420,9 +420,10 @@ TEST_CASE("WarpScheduler: multiply writeback bitmap uses configured pipeline dep
     f.load_and_push(0, 0, encode_mul(5, 1, 2));
 
     const uint32_t runtime_offset = compute_issue_to_writeback_offset(
-        ExecUnit::MULTIPLY, kConfiguredMulStages);
+        ExecUnit::MULTIPLY, kConfiguredMulStages, kNumMultiplyLanes);
     REQUIRE(runtime_offset ==
-            kConfiguredMulStages + 2);
+            kConfiguredMulStages + 2 +
+            (compute_multiply_drain_groups(kNumMultiplyLanes) - 1));
     REQUIRE(runtime_offset !=
             kIssueToWritebackOffset[exec_unit_index(ExecUnit::MULTIPLY)]);
 
