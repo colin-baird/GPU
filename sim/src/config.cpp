@@ -3,6 +3,7 @@
 #include <sstream>
 #include <cstring>
 #include <algorithm>
+#include <set>
 
 namespace gpu_sim {
 
@@ -286,7 +287,27 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             continue;
         }
 
-        // Numeric fields — reject bad values
+        // Numeric fields — reject bad values for KNOWN keys only. Unknown
+        // keys are not ours to validate: backends parse their own flags
+        // (--trace-file=..., --lookup-table=..., --max-cycles=... in
+        // perf_sim_backend), and hijacking them here used to throw
+        // std::invalid_argument on any non-numeric value.
+        static const std::set<std::string> kNumericKeys = {
+            "num_warps", "instruction_mem_size_bytes",
+            "instruction_buffer_depth", "multiply_pipeline_stages",
+            "num_ldst_units", "addr_gen_fifo_depth", "l1_cache_size_bytes",
+            "num_mshrs", "write_buffer_depth", "max_outstanding_writes",
+            "lookup_table_entries", "tensor_array_dim", "tmem_rows",
+            "tensor_fifo_depth", "shared_mem_size_words",
+            "shared_mem_fifo_depth", "shared_mem_banks",
+            "shared_mem_bram_latency_cycles",
+            "external_memory_latency_cycles", "external_memory_size_bytes",
+            "dramsim3_request_fifo_depth", "dramsim3_bytes_per_burst",
+            "dramsim3_write_commit_latency_tck", "start_pc",
+            "divergence_stack_depth",
+            "arg0", "arg1", "arg2", "arg3", "arg4", "arg5"};
+        if (kNumericKeys.find(key) == kNumericKeys.end()) continue;
+
         uint32_t num;
         try {
             num = static_cast<uint32_t>(std::stoul(val));
@@ -319,6 +340,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         else if (key == "dramsim3_bytes_per_burst") dramsim3_bytes_per_burst = num;
         else if (key == "dramsim3_write_commit_latency_tck") dramsim3_write_commit_latency_tck = num;
         else if (key == "start_pc") start_pc = num;
+        else if (key == "divergence_stack_depth") divergence_stack_depth = num;
         else if (key == "arg0") kernel_args[0] = num;
         else if (key == "arg1") kernel_args[1] = num;
         else if (key == "arg2") kernel_args[2] = num;

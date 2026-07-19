@@ -165,3 +165,35 @@ TEST_CASE("SimConfig::apply_cli_overrides sets DRAMSim3 knobs", "[config]") {
     CHECK(c.dramsim3_bytes_per_burst == 32u);
     REQUIRE_NOTHROW(c.validate());
 }
+
+TEST_CASE("SimConfig::apply_cli_overrides ignores backend-owned flags",
+          "[config]") {
+    // Backend-parsed flags (--trace-file, --lookup-table, --max-cycles in
+    // perf_sim_backend) share argv with the config parser. Unknown keys with
+    // non-numeric values must be skipped, not hijacked into the numeric
+    // parser (which used to throw std::invalid_argument on --trace-file).
+    Argv av({
+        "prog",
+        "--trace-file=/tmp/out.json",
+        "--lookup-table=tables.bin",
+        "--num-warps=4",
+    });
+
+    SimConfig c;
+    REQUIRE_NOTHROW(c.apply_cli_overrides(av.argc(), av.argv()));
+    CHECK(c.num_warps == 4u);  // known keys still apply
+
+    // A KNOWN numeric key with a garbage value must still throw.
+    Argv bad({"prog", "--num-warps=lots"});
+    SimConfig b;
+    REQUIRE_THROWS_AS(b.apply_cli_overrides(bad.argc(), bad.argv()),
+                      std::invalid_argument);
+}
+
+TEST_CASE("SimConfig::apply_cli_overrides sets divergence_stack_depth",
+          "[config]") {
+    Argv av({"prog", "--divergence-stack-depth=8"});
+    SimConfig c;
+    c.apply_cli_overrides(av.argc(), av.argv());
+    CHECK(c.divergence_stack_depth == 8u);
+}

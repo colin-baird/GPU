@@ -112,8 +112,8 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg.substr(0, 16) == "--lookup-table=") {
-            lookup_table_path = arg.substr(16);
+        if (arg.substr(0, 15) == "--lookup-table=") {
+            lookup_table_path = arg.substr(15);
         } else if (arg.substr(0, 13) == "--trace-file=") {
             trace_file_path = arg.substr(13);
         } else if (arg == "--json") {
