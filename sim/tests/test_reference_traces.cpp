@@ -1363,4 +1363,24 @@ TEST_CASE("RefTrace/Phase3 end-to-end: a divergent LW retires via masked "
     // line request, so total_line_requests would read 2, not 1.
     REQUIRE(r.stats.unique_lines_histogram[0] == 1);
     REQUIRE(r.stats.total_line_requests == 1);
+
+    // Warp-divergence observability counters (spec sec 2.6;
+    // resources/trace_and_perf_counters.md Warp Divergence). This program's
+    // shape is exactly one SETRPC-armed BLT (lanes 0-15 taken -> else, lanes
+    // 16-31 not-taken -> the divergent LW) and exactly one JOIN, executed by
+    // a single resident warp: SETRPC issues once; the BLT's taken mask
+    // (lanes 0-15) is a proper, nonempty subset of the active mask, so it
+    // resolves as DIVERGE_PUSH (divergent_branches); the not-taken group
+    // (16-31) runs first and its trailing JAL lands directly on JOIN, whose
+    // stack top matches this JOIN's own address with a nonempty other_mask
+    // (the parked 0-15 group) -> JOIN_SWITCH; the switched-in else group
+    // re-executes the SAME JOIN with other_mask now cleared -> JOIN_MERGE,
+    // draining the stack to empty. One push, one switch, one merge, zero
+    // no-ops, and the stack never holds more than the single pushed entry.
+    CHECK(r.stats.setrpc_issued == 1);
+    CHECK(r.stats.divergent_branches == 1);
+    CHECK(r.stats.join_switches == 1);
+    CHECK(r.stats.join_merges == 1);
+    CHECK(r.stats.join_nops == 0);
+    CHECK(r.stats.divergence_stack_peak == 1);
 }

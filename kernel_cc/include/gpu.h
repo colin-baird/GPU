@@ -9,11 +9,16 @@
  * programming model, the no-divergence/uniformity contract, and worked examples.
  *
  * HARDWARE TRUTHS that differ from real CUDA — read these:
- *   1. NO intra-warp divergence. All 32 lanes of a warp execute the SAME
- *      instruction every cycle. `lane_id` may feed addresses and data freely,
- *      but control flow (if/for/while conditions) MUST be warp-uniform. A
- *      lane-varying branch is undefined behavior. Use gpu_select() for a
- *      lane-varying *value* without diverging.
+ *   1. Intra-warp divergence IS supported (spec 2.6): lane-varying
+ *      if/for/while just works — the build pipeline auto-inserts
+ *      SETRPC/JOIN reconvergence points and the hardware serializes the
+ *      two sides under an active mask. The residual contract: indirect
+ *      jumps/function pointers, tensor ops, BARRIER, and kernel exit must
+ *      still be executed by the full warp (runtime panics enforce this),
+ *      and out-of-line calls in divergent regions should stay
+ *      always_inline. gpu_select() remains available as the BRANCHLESS
+ *      alternative when a divergent region's serialization cost matters
+ *      (see kernel_cc_programming_model.md, Performance guidance).
  *   2. Weight-stationary TENSOR CORE, not a per-lane accumulator file. A 16x16
  *      systolic array computes 16x16x16 INT8x INT8->INT32 tile matmuls directly
  *      out of the shared-memory scratchpad, accumulating into a dedicated

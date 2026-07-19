@@ -2,20 +2,21 @@
 
 This repository contains a from-scratch GPU design aimed at FPGA implementation, plus a C++ performance simulator and runner used to execute and benchmark kernels today. The target machine is a single streaming multiprocessor (SM) that executes 32-thread SIMT warps using RV32IM plus custom instructions for quantized LLM inference.
 
-The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA feasibility: integer-only arithmetic, a single SM, a small per-SM shared-memory scratchpad with an all-warp `BARRIER`, and no divergence handling.
+The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA feasibility: integer-only arithmetic, a single SM, a small per-SM shared-memory scratchpad with an all-warp `BARRIER`, and hardware warp-divergence support (active mask + reconvergence stack) rather than a full SIMT divergence stack hierarchy.
 
 ## Current Scope
 
 - Performance simulator with functional and timing execution modes
 - Backend runner that loads ELF or raw binaries and dispatches them through the simulator
-- RV32IM decode/execute support plus a weight-stationary tensor core (`TMMA.LO`/`TMMA.HI`, `TMEMRD`, `TMEMZ`, `TWAIT`, `TMEMLD`), `TLOOKUP`, `SHLD`/`SHST` (per-SM shared-memory load/store), and `BARRIER` (all-warp synchronization)
+- RV32IM decode/execute support plus a weight-stationary tensor core (`TMMA.LO`/`TMMA.HI`, `TMEMRD`, `TMEMZ`, `TWAIT`, `TMEMLD`), `TLOOKUP`, `SHLD`/`SHST` (per-SM shared-memory load/store), `BARRIER` (all-warp synchronization), and warp divergence (`SETRPC`/`JOIN` active-mask + reconvergence-stack scheme)
+- Automatic warp-divergence instrumentation (`tools/divergence_pass.py`) wired into `add_gpu_kernel()`, with uniform-branch pruning and observability counters
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
-- Workload-style benchmarks for `matmul`, `matmul_shared` (a 2D-blocked shared-memory variant of `matmul`), `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
+- Workload-style benchmarks for `matmul`, `matmul_shared` (a 2D-blocked shared-memory variant of `matmul`), `gemv`, `gemv_ragged` (warp-divergence demonstration), `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
 
 ## Architecture At A Glance
 
-- **ISA:** RV32IM + a weight-stationary tensor core (`TMMA.LO`/`TMMA.HI`, `TMEMRD`, `TMEMZ`, `TWAIT`, `TMEMLD`) + `TLOOKUP` + `SHLD`/`SHST` (shared-memory load/store) + `BARRIER` (all-warp synchronization)
+- **ISA:** RV32IM + a weight-stationary tensor core (`TMMA.LO`/`TMMA.HI`, `TMEMRD`, `TMEMZ`, `TWAIT`, `TMEMLD`) + `TLOOKUP` + `SHLD`/`SHST` (shared-memory load/store) + `BARRIER` (all-warp synchronization) + warp divergence (`SETRPC`/`JOIN` per-warp active mask and reconvergence stack, spec §2.6)
 - **Pipeline:** Fetch -> Decode -> Issue -> Operand Collect -> Dispatch -> Execute -> Writeback
 - **Warps:** 32 threads per warp, with 4-8 resident warps parameterized in config
 - **Execution units:** ALU (also runs `TMEMRD`), pipelined scalar multiply, `TENSOR` (the tensor orchestrator: a FIFO of queued tile-matmul/TMEM ops driving a 16x16 weight-stationary systolic array and its shared-memory streamer), iterative divide, LD/ST, `TLOOKUP`
@@ -49,12 +50,18 @@ tests/                      Benchmarks and ISA test flows
   matmul_shared/              2D-blocked shared-memory matmul kernel + harness
   gemv/                       GEMV kernel + benchmark harness
   gemv_cc/                    C (kernel_cc) port of gemv + A/B parity bench
+  gemv_ragged_cc/             C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
   matmul_shared_cc/           C (kernel_cc) port of matmul_shared + A/B parity bench
   fused_linear_activation/    Fused linear + activation benchmark
   softmax_row/                Softmax-row benchmark
   embedding_gather/           Embedding gather benchmark
   layernorm_lite/             Lightweight layernorm benchmark
   synthetic/                  Targeted spec-edge kernels
+
+tools/                      Developer tooling (Python)
+  divergence_pass.py          Warp-divergence assembly instrumentation pass (SETRPC/JOIN insertion)
+  bench_compare.py            A/B benchmark comparison and history tracking
+  lint_timing_naming.py       Cross-stage accessor-naming lint
 
 resources/                  Design and simulator documentation
 ```
@@ -139,14 +146,19 @@ int kernel_main(uint32_t in, uint32_t out, uint32_t a2,
 ```
 
 Build it with the `add_gpu_kernel()` CMake helper (see `tests/gemv_cc/`); the
-resulting ELF runs through the unchanged runner and bench flow. Mind the two
-hardware rules — no intra-warp divergence (control flow must be warp-uniform) and
+resulting ELF runs through the unchanged runner and bench flow. Lane-varying
+control flow (`if`/`for`/`while` on `lane_id` or on loaded data) is supported —
+`add_gpu_kernel()` runs every source through an automatic instrumentation pass
+(`tools/divergence_pass.py`) that inserts hardware reconvergence points, so a
+kernel just writes ordinary C (see `tests/gemv_ragged_cc/` for a worked
+divergent example). A residual contract still applies — indirect jumps must
+be warp-uniform, tensor ops/`BARRIER`/kernel exit require the full warp — and
 the tensor core's immediate-only TMEM row addressing (`gpu_tmma_lo`/`gpu_tmma_hi`/
 `gpu_tmemrd`/`gpu_tmemz`/`gpu_tmemld` all take compile-time-literal rows, never a
-register). The gemv port
+register) is unrelated and unchanged. The gemv port
 matches the hand-written assembly. See
 [resources/kernel_cc_programming_model.md](resources/kernel_cc_programming_model.md)
-for the full programming model and performance guidance.
+for the full programming model, the residual uniformity contract, and performance guidance.
 
 ## Testing
 

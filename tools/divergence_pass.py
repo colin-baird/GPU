@@ -159,6 +159,12 @@ from pathlib import Path
 # label. JOIN: I-type in OP_TENSOR, funct3 0x6, no operands.
 SETRPC_TEMPLATE = "\t.insn b 0x0b, 0x5, x0, x0, {label}"
 JOIN_INSN = "\t.insn i 0x0b, 0x6, x0, x0, 0"
+# Single source of truth for matching what the templates emit: derive the
+# regexes from the emission strings so the encoding can never drift between
+# emitter, span checker, and verifier.
+SETRPC_RE = re.compile(
+    re.escape(SETRPC_TEMPLATE.strip().format(label="\x00")).replace("\x00", r"(\S+)"))
+JOIN_RE = re.compile(re.escape(JOIN_INSN.strip()))
 
 # ── Control-transfer vocabulary ────────────────────────────────────────
 # Conditional branches: the base RV32IM forms plus every GAS pseudo-branch
@@ -974,7 +980,7 @@ class Instrumenter:
         setrpc_at: dict[str, int] = {}
         join_at: dict[str, int] = {}
         instr_index = 0
-        setrpc_re = re.compile(r"\.insn b 0x0b, 0x5, x0, x0, (\S+)")
+        setrpc_re = SETRPC_RE  # derived from SETRPC_TEMPLATE (single source of truth)
         for line in lines:
             m = setrpc_re.search(line)
             if m:
@@ -1067,8 +1073,8 @@ class Verifier:
                 ok = False
         return ok
 
-    _SETRPC_RE = re.compile(r"\.insn b 0x0b, 0x5, x0, x0, (\S+)")
-    _JOIN_RE = re.compile(r"\.insn i 0x0b, 0x6, x0, x0, 0")
+    _SETRPC_RE = SETRPC_RE  # derived from SETRPC_TEMPLATE
+    _JOIN_RE = JOIN_RE  # derived from JOIN_INSN
 
     def _verify_function(self, name: str, body: list[str]) -> bool:
         ok = True

@@ -64,10 +64,13 @@ tests/                     Workload benchmarks and ISA compliance
   matmul/ matmul_shared/ gemv/ softmax_row/
   fused_linear_activation/ embedding_gather/ layernorm_lite/
   gemv_cc/ matmul_shared_cc/   C (kernel_cc) kernel ports + A/B parity benches
+  gemv_ragged_cc/            C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 
 tools/                     Developer tooling (Python)
+  divergence_pass.py         Warp-divergence assembly instrumentation pass (SETRPC/JOIN insertion,
+                              uniform-branch pruning); runs automatically inside add_gpu_kernel()
   bench_compare.py           A/B benchmark comparison and history tracking
   lint_timing_naming.py      Cross-stage accessor-naming lint (CTest: timing_naming_lint)
   render_signal_diagram.py   Architecture-poster renderer (DOT/Mermaid/draw.io/SVG/PNG)
@@ -182,6 +185,33 @@ Kernel arguments are passed as `--arg0=N` through `--arg5=N` and arrive in regis
 
 ---
 
+## Writing Kernels: the Divergence Pass
+
+Kernels written in `kernel_cc` (see `kernel_cc/examples/`) can use ordinary
+lane-varying `if`/`for`/`while` — a bounds guard on `lane_id`, a data-dependent
+loop trip count, whatever the C source needs. This works without any extra
+effort from the kernel author: `add_gpu_kernel()` (`kernel_cc/cmake/AddGpuKernel.cmake`)
+compiles each source to assembly, then runs it through `tools/divergence_pass.py`,
+which inserts the `SETRPC`/`JOIN` reconvergence instructions the hardware's
+active-mask/reconvergence-stack scheme needs (spec §2.6), before assembling
+and linking as usual. You do not invoke the pass yourself and do not write
+`SETRPC`/`JOIN` by hand in a C kernel — it is purely a build-pipeline step.
+
+**If the pass rejects a kernel** (a build-time error naming a function), the
+cause is one of a small number of static checks: a non-`ret` indirect jump
+(a jump table — should not occur under the forced `-fno-jump-tables`), a
+cross-function `tail` call, worst-case divergence-stack nesting past
+`--max-depth` (default 32), or a `SETRPC`→`JOIN` span exceeding the B-type
+±4094-byte immediate reach. The error message names the function and the
+specific limit; see `tools/divergence_pass.py`'s module docstring for the
+full check list, and `resources/kernel_cc_programming_model.md`'s "residual
+uniformity contract" section for what each limit means for kernel authors.
+`tools/test_divergence_pass.py` (CTest-registered) is the pass's own
+regression suite and a good source of worked examples if you need to see a
+specific check trigger.
+
+---
+
 ## Testing
 
 ### Unit tests
@@ -193,6 +223,8 @@ ctest --test-dir build --output-on-failure
 Tests live in `sim/tests/`. Each `test_*.cpp` covers a specific subsystem (cache, decoder, scoreboard, branch predictor, timing components, etc.). Top-level CTest also runs Python tooling checks for timing discipline: `timing_naming_lint` and `signal_diagram_ast_snapshot`.
 
 The tensor core's behavioral reference lives across five dedicated files — `test_tensor_memory.cpp` (TMEM read/write/overwrite/accumulate semantics), `test_tensor_orchestrator.cpp` (FIFO ordering, tile timing, back-to-back double-buffering), `test_tensor_backpressure.cpp` (tensor-FIFO occupancy gating at issue), `test_twait_interlock.cpp` (the `TWAIT`/`TMEMRD` auto-interlock gates), and `test_smem_stream_arbitration.cpp` (the SMEM-streamer ownership handshake and stream-end release) — plus Group E of `test_reference_traces.cpp`, which cross-checks the orchestrator's cycle-by-cycle timing against the hand-derived traces in `resources/timing_reference_traces.md`.
+
+Warp divergence's behavioral reference is spread similarly: `sim/tests/test_divergence_functional.cpp` (active-mask/reconvergence-stack semantics in the functional model — push/switch/merge/no-op, the uniform-only-op panics, masked `TMEMRD`), Group F of `test_reference_traces.cpp` (the timing-model control path against the hand-derived divergent-branch/JOIN traces in `resources/timing_reference_traces.md`), `tools/test_divergence_pass.py` (the instrumentation pass itself — CFG/IPDOM construction, ret unification, uniform-branch pruning, the static build-time checks), and `tests/gemv_ragged_cc/` (the end-to-end ragged-row GEMV demonstration bench, exercising real runtime divergence through the full build pipeline).
 
 The devcontainer installs the tooling these checks need: Graphviz for diagram rendering plus a version-matched clang/libclang/Python binding stack. It also sets `CLANG_RESOURCE_DIR` so libclang can find compiler builtin headers during AST extraction instead of producing a partial graph.
 

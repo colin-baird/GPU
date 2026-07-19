@@ -312,7 +312,8 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.num_src_regs = 0;
                 break;
             case isa::FUNCT3_SETRPC:
-                // SETRPC <label>: push a SYNC reconvergence entry (spec sec 2.6).
+                // SETRPC <label>: arm the per-warp reconvergence PC; only a
+                // subsequent DIVERGENT branch pushes (spec sec 2.6).
                 // B-type in the custom-0 space (rs1=rs2=x0); the B-immediate is
                 // the signed byte offset to the reconvergence PC. No GPRF write,
                 // no GPRF sources. Resolves on the ALU (the branch-resolver home).

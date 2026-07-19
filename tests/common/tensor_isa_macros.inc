@@ -31,10 +31,11 @@
     # ---- Warp-divergence reconvergence control (spec sec 2.6) ----
     # These are pass-inserted in kernel_cc (tools/divergence_pass.py, Phase 4);
     # they are provided here for hand-written divergent .S kernels. DIVERGE_RPC
-    # pushes a SYNC reconvergence entry whose PC is \label (B-type, B-imm =
-    # signed byte offset to \label, so the assembler computes the fixup);
-    # DIVERGE_JOIN pops the divergence stack (I-type, no operands).
-    .macro DIVERGE_RPC label        # SETRPC \label: push {SYNC, active, rpc=\label}
+    # arms the per-warp reconvergence PC with \label (B-type, B-imm = signed
+    # byte offset to \label, so the assembler computes the fixup); only a
+    # subsequent DIVERGENT branch pushes a stack entry. DIVERGE_JOIN drains
+    # entries tagged with its own address -- switch/merge/no-op (spec 2.6).
+    .macro DIVERGE_RPC label        # SETRPC \label: arm rpc=\label (no push)
         .insn b 0x0b, 0x5, x0, x0, \label
     .endm
     .macro DIVERGE_JOIN             # JOIN: pop the divergence stack (switch or merge)

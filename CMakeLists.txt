@@ -45,6 +45,12 @@ if(BUILD_TESTS)
     add_subdirectory(tests/gemv_cc)
     add_subdirectory(tests/matmul_shared_cc)
 
+    # Warp-divergence demonstration workload (kernel_cc frontend; no
+    # hand-written assembly counterpart): a ragged-row GEMV whose
+    # bounds-guard early return genuinely diverges when `rows` is not a
+    # multiple of 32 (project-plans/gently-forking-fjord.md Phase 6).
+    add_subdirectory(tests/gemv_ragged_cc)
+
     # Cross-stage accessor naming lint. Phase 6 of the
     # naming-and-access-discipline refactor: enforcement mode (any
     # finding fails the test). Use `tools/lint_timing_naming.py

@@ -1,5 +1,67 @@
 # Plan: Warp Divergence — Active Mask, Reconvergence Stack, and the Assembly Instrumentation Pass
 
+## STATUS (2026-07-18): all phases complete
+
+Phases 0-6 below have all landed: ISA + functional model (Phase 1), timing-model
+control path (Phase 2), memory-path + execution-unit mask correctness (Phase 3),
+the instrumentation pass and `AddGpuKernel.cmake` build integration (Phase 4),
+observability counters and the Group F reference-trace suite (Phase 5), and the
+full documentation sweep plus the ragged-row gemv workload demo (Phase 6,
+`tests/gemv_ragged_cc/`). The full regression suite and the uniform-invariance
+A/B checks are green. Notable deviations from the plan as originally written
+below:
+
+- **SETRPC's encoding was pinned to B-type**, not decided ad hoc — this
+  document's own Phase-0 risk note (item 2 under "Risks / open questions")
+  anticipated the choice; the resolution (B-type, native GAS PC-relative
+  fixups) is recorded there. Called out here because it is easy to assume
+  I-type from the "custom-0, funct3 0x5/0x6" framing alone: GAS rejects
+  shifted label-difference immediates for the forward references SETRPC
+  needs, so I-type was never viable.
+- **The reconvergence scheme was revised mid-flight (v3, "armed-rpc").** The
+  original design in "ISA semantics" below (SYNC/DIV, SETRPC *pushes*) was
+  found broken during Phase-4 pass validation on two ordinary CFG shapes: a
+  compare chain sharing one reconvergence block (a skipped branch's SETRPC
+  still hits that branch's JOIN, unbalancing pushes/pops) and a uniform loop
+  (one SYNC pushed per iteration against a single exit JOIN, overflowing the
+  stack). The armed-rpc replacement — SETRPC only *arms* a pending
+  reconvergence PC, only a genuinely divergent branch pushes, JOIN drains by
+  address match — fixes both and is what shipped; see the in-line revision
+  note under "ISA semantics" and spec §2.6 for the actual semantics.
+- **No timing-side mask/stack registers.** Phase 2 as scoped below called for
+  `WarpState` to gain mask + stack registers and an extended `RedirectRequest`
+  payload. The shipped design keeps the mask and stack entirely
+  functional-model-owned (spec §2.6): the timing model consumes
+  `TraceEvent.active_mask` / `DivergenceOutcome` / `div_next_pc` and reuses
+  the existing unmodified `RedirectRequest{valid, warp_id, target_pc}` wire
+  for both divergence redirects. Simpler than planned, and the
+  single-in-order-pass argument for why the functional model can safely own
+  this state is recorded in spec §2.6's "Design decision" paragraph.
+- **`--prune-uniform` shipped ON by default, not behind a flag.** Item 7 under
+  "The instrumentation pass" below says to "ship conservative instrument-all
+  first; add `--prune-uniform` behind a flag with A/B evidence." That
+  sentence is stale: pruning became load-bearing, not optional, once
+  `matmul_shared_cc` (register-bound, built at `-O1`) was instrumented —
+  instrument-all's uniform `switch(warp_id)` compare chain at `-O1` blows the
+  B-type ±4094-byte SETRPC→JOIN span (6664 B observed), which pruning avoids
+  entirely by proving the chain uniform and emitting zero SETRPC/JOIN. With a
+  real in-tree kernel depending on it to build at all, pruning shipped
+  default-on (`--prune-uniform`, disable with `--no-prune-uniform`) rather
+  than behind an opt-in flag.
+- **The uniform-branch taint analysis gained stack-slot tracking**, beyond
+  what item 7 below sketched (a plain "sources: `csrr 0xC01` and loads"
+  analysis). Treating every load as tainted is safe (it never wrongly prunes
+  a divergent branch) but overly conservative: it made an ordinary uniform
+  value that gcc merely spilled to and reloaded from its own stack slot look
+  lane-varying purely because it round-tripped through a `lw`, leaving
+  branches unpruned that a real hardware designer would expect pruned. The
+  shipped analysis tracks per-offset `sp`-relative stack-slot taint (a
+  store's source taint marks the slot; a load from that slot inherits it),
+  so a uniform value survives a spill/reload round trip while a
+  lane-varying reload (a per-lane spill at a different runtime address)
+  still taints correctly. See
+  `tools/divergence_pass.py`'s "Register taint analysis" section.
+
 ## Context
 
 The hardware today executes one PC per warp with all 32 lanes in lockstep. Intra-warp
@@ -180,10 +242,13 @@ snapshot + verifier like `lint_timing_naming.py` / `test_signal_diagram.py`).
 6. Verifier mode (CTest): every conditional branch is preceded by SETRPC; SETRPC/JOIN
    balanced along all CFG paths; snapshot test of instrumented output for the two example
    kernels (catches gcc asm-dialect drift on toolchain bumps).
-7. *Optional, later:* forward taint analysis (sources: `csrr 0xC01` and loads) to prove
-   branches uniform and skip instrumenting them — gemv's 9 branches are all uniform loop
-   bounds, so this recovers ~zero overhead for uniform kernels. Ship conservative
-   instrument-all first; add `--prune-uniform` behind a flag with A/B evidence.
+7. Forward taint analysis (sources: `csrr 0xC01` and loads, refined during implementation
+   with per-slot stack-reload tracking — see STATUS above) to prove branches uniform and
+   skip instrumenting them — gemv's 9 branches are all uniform loop bounds, so this
+   recovers ~zero overhead for uniform kernels. Shipped as `--prune-uniform`, **on by
+   default** — see STATUS above for why "ship instrument-all first, add pruning behind a
+   flag" (this bullet's original wording) did not survive contact with the `-O1`
+   matmul_shared build.
 
 **Build integration** (`AddGpuKernel.cmake`): split the single command into
 (a) `gcc -S` per C source → `.s`, (b) `divergence_pass.py in.s -o out.s --max-depth N`,

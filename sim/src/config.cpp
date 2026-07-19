@@ -3,7 +3,7 @@
 #include <sstream>
 #include <cstring>
 #include <algorithm>
-#include <set>
+
 
 namespace gpu_sim {
 
@@ -287,66 +287,57 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             continue;
         }
 
-        // Numeric fields — reject bad values for KNOWN keys only. Unknown
-        // keys are not ours to validate: backends parse their own flags
+        // Numeric fields — one name→field table so the "is this key ours"
+        // check and the assignment can never drift apart. Unknown keys are
+        // not ours to validate: backends parse their own flags
         // (--trace-file=..., --lookup-table=..., --max-cycles=... in
         // perf_sim_backend), and hijacking them here used to throw
         // std::invalid_argument on any non-numeric value.
-        static const std::set<std::string> kNumericKeys = {
-            "num_warps", "instruction_mem_size_bytes",
-            "instruction_buffer_depth", "multiply_pipeline_stages",
-            "num_ldst_units", "addr_gen_fifo_depth", "l1_cache_size_bytes",
-            "num_mshrs", "write_buffer_depth", "max_outstanding_writes",
-            "lookup_table_entries", "tensor_array_dim", "tmem_rows",
-            "tensor_fifo_depth", "shared_mem_size_words",
-            "shared_mem_fifo_depth", "shared_mem_banks",
-            "shared_mem_bram_latency_cycles",
-            "external_memory_latency_cycles", "external_memory_size_bytes",
-            "dramsim3_request_fifo_depth", "dramsim3_bytes_per_burst",
-            "dramsim3_write_commit_latency_tck", "start_pc",
-            "divergence_stack_depth",
-            "arg0", "arg1", "arg2", "arg3", "arg4", "arg5"};
-        if (kNumericKeys.find(key) == kNumericKeys.end()) continue;
+        const std::pair<const char*, uint32_t*> numeric_fields[] = {
+            {"num_warps", &num_warps},
+            {"instruction_mem_size_bytes", &instruction_mem_size_bytes},
+            {"instruction_buffer_depth", &instruction_buffer_depth},
+            {"multiply_pipeline_stages", &multiply_pipeline_stages},
+            {"num_ldst_units", &num_ldst_units},
+            {"addr_gen_fifo_depth", &addr_gen_fifo_depth},
+            {"l1_cache_size_bytes", &l1_cache_size_bytes},
+            {"num_mshrs", &num_mshrs},
+            {"write_buffer_depth", &write_buffer_depth},
+            {"max_outstanding_writes", &max_outstanding_writes},
+            {"lookup_table_entries", &lookup_table_entries},
+            {"tensor_array_dim", &tensor_array_dim},
+            {"tmem_rows", &tmem_rows},
+            {"tensor_fifo_depth", &tensor_fifo_depth},
+            {"shared_mem_size_words", &shared_mem_size_words},
+            {"shared_mem_fifo_depth", &shared_mem_fifo_depth},
+            {"shared_mem_banks", &shared_mem_banks},
+            {"shared_mem_bram_latency_cycles", &shared_mem_bram_latency_cycles},
+            {"external_memory_latency_cycles", &external_memory_latency_cycles},
+            {"external_memory_size_bytes", &external_memory_size_bytes},
+            {"dramsim3_request_fifo_depth", &dramsim3_request_fifo_depth},
+            {"dramsim3_bytes_per_burst", &dramsim3_bytes_per_burst},
+            {"dramsim3_write_commit_latency_tck", &dramsim3_write_commit_latency_tck},
+            {"start_pc", &start_pc},
+            {"divergence_stack_depth", &divergence_stack_depth},
+            {"arg0", &kernel_args[0]},
+            {"arg1", &kernel_args[1]},
+            {"arg2", &kernel_args[2]},
+            {"arg3", &kernel_args[3]},
+            {"arg4", &kernel_args[4]},
+            {"arg5", &kernel_args[5]},
+        };
+        uint32_t* field = nullptr;
+        for (const auto& [name, ptr] : numeric_fields) {
+            if (key == name) { field = ptr; break; }
+        }
+        if (field == nullptr) continue;  // backend-owned or unknown key
 
-        uint32_t num;
         try {
-            num = static_cast<uint32_t>(std::stoul(val));
+            *field = static_cast<uint32_t>(std::stoul(val));
         } catch (const std::exception&) {
             throw std::invalid_argument(
                 "Invalid numeric value for --" + key + ": " + val);
         }
-
-        if (key == "num_warps") num_warps = num;
-        else if (key == "instruction_mem_size_bytes") instruction_mem_size_bytes = num;
-        else if (key == "instruction_buffer_depth") instruction_buffer_depth = num;
-        else if (key == "multiply_pipeline_stages") multiply_pipeline_stages = num;
-        else if (key == "num_ldst_units") num_ldst_units = num;
-        else if (key == "addr_gen_fifo_depth") addr_gen_fifo_depth = num;
-        else if (key == "l1_cache_size_bytes") l1_cache_size_bytes = num;
-        else if (key == "num_mshrs") num_mshrs = num;
-        else if (key == "write_buffer_depth") write_buffer_depth = num;
-        else if (key == "max_outstanding_writes") max_outstanding_writes = num;
-        else if (key == "lookup_table_entries") lookup_table_entries = num;
-        else if (key == "tensor_array_dim") tensor_array_dim = num;
-        else if (key == "tmem_rows") tmem_rows = num;
-        else if (key == "tensor_fifo_depth") tensor_fifo_depth = num;
-        else if (key == "shared_mem_size_words") shared_mem_size_words = num;
-        else if (key == "shared_mem_fifo_depth") shared_mem_fifo_depth = num;
-        else if (key == "shared_mem_banks") shared_mem_banks = num;
-        else if (key == "shared_mem_bram_latency_cycles") shared_mem_bram_latency_cycles = num;
-        else if (key == "external_memory_latency_cycles") external_memory_latency_cycles = num;
-        else if (key == "external_memory_size_bytes") external_memory_size_bytes = num;
-        else if (key == "dramsim3_request_fifo_depth") dramsim3_request_fifo_depth = num;
-        else if (key == "dramsim3_bytes_per_burst") dramsim3_bytes_per_burst = num;
-        else if (key == "dramsim3_write_commit_latency_tck") dramsim3_write_commit_latency_tck = num;
-        else if (key == "start_pc") start_pc = num;
-        else if (key == "divergence_stack_depth") divergence_stack_depth = num;
-        else if (key == "arg0") kernel_args[0] = num;
-        else if (key == "arg1") kernel_args[1] = num;
-        else if (key == "arg2") kernel_args[2] = num;
-        else if (key == "arg3") kernel_args[3] = num;
-        else if (key == "arg4") kernel_args[4] = num;
-        else if (key == "arg5") kernel_args[5] = num;
     }
 }
 

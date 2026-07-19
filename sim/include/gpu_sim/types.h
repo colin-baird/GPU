@@ -61,7 +61,7 @@ enum class InstructionType : uint8_t {
     TMEM_READ,      // gpr_lane_c[rd] <- tmem[row][c] for all lanes (custom-0 funct3=0x2)
     TMEM_ZERO,      // tmem[row][*] <- 0 (custom-0 funct3=0x3)
     TWAIT,          // stall issuing warp until outstanding-tensor counter <= imm (custom-0 funct3=0x4)
-    SETRPC,         // push a SYNC reconvergence entry (rpc = pc + B-imm) (custom-0 funct3=0x5)
+    SETRPC,         // arm the reconvergence PC (rpc = pc + B-imm); no stack push (custom-0 funct3=0x5)
     JOIN,           // pop the divergence stack: switch to parked path or reconverge (custom-0 funct3=0x6)
     ECALL,
     EBREAK,

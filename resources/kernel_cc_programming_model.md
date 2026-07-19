@@ -16,13 +16,18 @@ register-bound kernel (many baked TMEM-row cases, many staging bases live at
 once) pays a larger gap — see Performance guidance below.
 
 > **Hardware truths that differ from real CUDA — read these first.**
-> 1. **No intra-warp divergence.** All 32 lanes of a warp execute the *same*
->    instruction every cycle. `lane_id` may feed addresses and data freely, but
->    **control flow (if/for/while conditions) must be warp-uniform.** A
->    lane-varying branch is undefined behavior. Use `gpu_select()` for a
->    lane-varying *value* without diverging. Exception: branching once on
->    `gpu_warp_id()` is allowed (inter-warp divergence) — see the TMEM-row
->    pattern below.
+> 1. **Intra-warp divergence is supported, with a residual contract.**
+>    Lane-varying `if`/`for`/`while` — on `lane_id`, on loaded data, on
+>    anything — works directly: the build pipeline auto-inserts SETRPC/JOIN
+>    reconvergence points around every branch the compiler cannot prove
+>    warp-uniform (spec §2.6). What is still off-limits: indirect jumps/
+>    function pointers/computed `goto` must be warp-uniform; `TMMA`/
+>    `TMEMLD`/`TMEMZ`/`TWAIT`/`BARRIER`/kernel exit require the full warp;
+>    and there are build-time limits on divergence-stack nesting depth and
+>    per-region span. See "The residual uniformity contract" below for the
+>    complete list and how each is enforced. `gpu_select()` is now a
+>    *performance* choice rather than a correctness requirement — see
+>    "Performance guidance."
 > 2. **Weight-stationary tensor core, not a per-lane accumulator file.** A 16x16
 >    systolic array computes 16x16x16 INT8xINT8->INT32 tile matmuls directly out
 >    of the shared-memory scratchpad, accumulating into a dedicated SM-global
@@ -78,6 +83,7 @@ exactly like an assembly kernel.
 | `kernel_cc/cmake/AddGpuKernel.cmake` | `add_gpu_kernel()` — compiles C/C++ → ELF with the runtime and the configured linker script. |
 | `kernel_cc/examples/gemv_kernel.c` | Worked port of `tests/gemv/gemv_kernel.S` (tensor-core GEMV; N=1 against the 16-row tile, an accepted v1 inefficiency). |
 | `kernel_cc/examples/matmul_shared_kernel.c` | Worked port of `tests/matmul_shared/matmul_shared_kernel.S` (tensor-core matmul, register-bound example). |
+| `kernel_cc/examples/gemv_ragged_kernel.c` | The warp-divergence demonstration kernel — ragged-row GEMV, one row per lane, bounds-guard early return; see "Worked example" below. |
 
 ## Programming model
 
@@ -95,15 +101,152 @@ resident-warp count.
 | — | `blockDim.x` | 32 (constant) |
 | `gpu_global_thread_id()` | — | `warp_id*32 + lane_id` |
 
-### The uniformity contract (no divergence)
+### The residual uniformity contract
 
-Every `if`/`for`/`while` condition must evaluate identically for all 32 lanes of
-a warp. Safe: bounds derived from kernel args, `warp_id`, `num_warps`. Unsafe: a
-branch whose condition depends on `lane_id` (or on per-lane loaded data) such
-that lanes disagree — that is undefined behavior on this hardware (there is no
-per-lane mask or PC). `lane_id` belongs in **address and data** computation only.
-To choose a per-lane *value* without branching, use the branchless
-`gpu_select(cond, a, b)`, which lowers to arithmetic.
+Lane-varying control flow — `if`/`for`/`while` on `lane_id`, on `warp_id`, on
+loaded data, on anything — is supported directly. You do not need to
+restructure a kernel to avoid a data-dependent branch. This works because
+every `add_gpu_kernel()` build runs each source file through a three-stage
+pipeline (see `kernel_cc/cmake/AddGpuKernel.cmake`):
+
+1. **Compile to assembly** (`riscv-gcc -S`).
+2. **Instrument** (`tools/divergence_pass.py`) — computes each function's
+   control-flow graph and immediate post-dominators, then inserts a `SETRPC`
+   immediately before every conditional branch the pass cannot prove
+   warp-uniform and a matching `JOIN` at that branch's reconvergence point.
+   A conservative per-function taint analysis proves many branches uniform
+   ahead of time — a `switch (gpu_warp_id())` compare chain, a loop bound
+   derived only from kernel args or from a uniform stack reload — and
+   **prunes** them: they get no `SETRPC`/`JOIN` at all, so warp-uniform code
+   paths pay zero instrumentation overhead. Pruning is on by default
+   (`--prune-uniform`); even a branch the analysis wrongly prunes fails
+   loudly at runtime (panic cause `0x6`, "divergent branch with no armed
+   SETRPC") rather than silently corrupting a lane's state, so the analysis
+   is free to be aggressive.
+3. **Assemble and link** against `crt0.S` and the configured linker script,
+   exactly as before.
+
+At runtime the hardware tracks a per-warp active-lane mask and a bounded
+reconvergence stack (spec §2.6): a divergent branch parks the lanes that
+didn't take it, runs the taken lanes to the `JOIN`, then resumes the parked
+group. All of this is automatic — you write ordinary C control flow.
+
+What remains a hard contract, each with an explicit enforcement mechanism:
+
+- **(a) Indirect control transfers must be warp-uniform.** A function
+  pointer, computed `goto`, or lane-varying `switch` that could lower to a
+  jump table must resolve to the *same* target on every active lane.
+  `add_gpu_kernel()` forces `-fno-jump-tables` so a lane-varying `switch`
+  cannot silently become an indirect jump the instrumentation pass can't see
+  through; if a `JALR`'s active lanes ever do compute different targets, the
+  functional model panics (cause `0x4`, "non-uniform indirect jump") instead
+  of executing garbage.
+- **(b) Tensor ops, `BARRIER`, and kernel exit require the full warp.**
+  `TMMA`/`TMEMLD`/`TMEMZ`/`TWAIT`/`BARRIER`/`ECALL`/`EBREAK` all require
+  `active_mask` = all-ones; executing one under a partial mask panics (cause
+  `0x3`). In practice this means a **guard-style early return is fine** — the
+  classic CUDA bounds check (`if (row >= rows) return;`) reconverges every
+  lane at the function's unified epilogue before `crt0`'s `ECALL` ever runs,
+  so it always sees a full mask (see the ragged-row GEMV example below).
+  What is *not* fine is returning, `break`ing, or jumping out of a divergent
+  region on a path that still has a `BARRIER` or tensor op ahead of it for
+  the *other* lanes — that leaves the skipped lanes permanently parked while
+  the other lanes block on a full-warp op, which deadlocks (or panics, if the
+  op itself somehow runs under a partial mask).
+- **(c) Keep callees `always_inline` inside divergent regions.** Per-function
+  instrumentation is self-balanced across an out-of-line `call`, but a callee
+  invoked from inside a divergent region adds a runtime stack depth the pass
+  cannot see statically. The pass **warns** (does not error) on any `call`
+  reachable from between a `SETRPC` and its `JOIN`; the working rule is to
+  keep helper functions `always_inline` (as every intrinsic and helper in
+  this header already is) so they never appear as out-of-line calls in the
+  first place.
+- **(d) Divergence-stack depth is bounded — 32 by default.** Each live
+  divergent region costs exactly one reconvergence-stack entry
+  (`divergence_stack_depth`, default 32, `SimConfig`); the pass statically
+  rejects at build time any function whose worst-case nesting exceeds the
+  configured depth (`--max-depth`), so overflow is normally a build error.
+  If it somehow still occurred at runtime, it would panic (cause `0x5`)
+  rather than wrapping silently.
+- **(e) A `SETRPC`→`JOIN` span is bounded to ±4094 bytes.** `SETRPC` is a
+  B-type instruction; its immediate is a signed PC-relative byte offset, so
+  the reconvergence point must be reachable from the branch. The pass
+  computes an exact byte count between every inserted `SETRPC` and its
+  `JOIN` and hard-errors at build time if a region is too large to
+  instrument, naming the function and the span (the assembler's own B-type
+  fixup-overflow error is the backstop if this estimate is ever an
+  under-count). Splitting an oversized divergent region into smaller pieces
+  resolves it; so does pruning, whenever the region turns out to be provably
+  uniform — this is exactly what makes `--prune-uniform` load-bearing rather
+  than optional for `-O1` builds with a large uniform `switch(warp_id)`
+  compare chain (`matmul_shared_cc`'s dispatch, at `-O1`, blows the span
+  under instrument-all; pruning proves it uniform and emits nothing).
+
+To choose a per-lane *value* without any branch at all — regardless of these
+contracts — `gpu_select(cond, a, b)` still exists and lowers to branchless
+arithmetic; see "Performance guidance" below for when it beats an actual
+divergent branch.
+
+### Worked example: ragged-row GEMV (divergence in practice)
+
+`kernel_cc/examples/gemv_ragged_kernel.c` (bench: `tests/gemv_ragged_cc/`) is
+the warp-divergence demonstration kernel: one output row per lane
+(`row = blockIdx.x * 32 + threadIdx.x`), computed via a plain `lw`-based dot
+product rather than the tensor core (an arbitrary row count doesn't map onto
+the tensor core's fixed weight-stationary tiling — see `gemv_kernel.c` for
+that port). `rows` need not be a multiple of 32:
+
+```c
+const uint32_t row = blockIdx.x * 32u + threadIdx.x;
+if (row >= rows) {
+    return 0;   /* out-of-range lane: no matrix row to reduce, no store */
+}
+```
+
+This is the classic CUDA bounds-guard idiom. The guard condition derives
+from `threadIdx.x`, so whenever `rows` is not a multiple of 32 the lanes of
+the last warp genuinely disagree on whether to take it — a real divergent
+branch, not something the taint analysis could prune. Under the old
+uniformity contract this pattern was forbidden outright. With hardware
+divergence support it just works: the instrumentation pass places a
+`SETRPC` before the guard branch and, because `-O2` duplicates this
+function's epilogue into more than one `ret` site, unifies them into one so
+both the early-return path and the compute path reconverge to a full active
+mask at a single `ret` — before `crt0`'s `ECALL` ever executes under a
+partial mask (contract item (b) above).
+
+The bench (`tests/gemv_ragged_cc/gemv_ragged_cc_bench.cpp`) runs two
+scenarios back to back in one binary to make the point concrete:
+
+- **RAGGED** (`rows=100`, 4 warps = 128 lanes): the last warp splits 4
+  active lanes against 28 early-returning lanes — a genuine runtime
+  divergence. The bench asserts output correctness for rows 0-99, that
+  memory past row 99's output slot is untouched, that the divergence
+  counters actually fired, and zero panics.
+- **UNIFORM** (`rows=128`): `rows` is an exact multiple of the lane count,
+  so the same guard is uniformly not-taken everywhere in the same compiled
+  binary — data-dependent divergence, zero hardware divergence at runtime,
+  `divergent_branches == 0`.
+
+Same source, same compiled instrumentation, two different runtime
+divergence outcomes depending only on the input — divergence is a runtime
+property, not a static one.
+
+### Divergence observability
+
+Six `Stats` counters diagnose divergence behavior at runtime (see
+`resources/trace_and_perf_counters.md` for the full catalog): `setrpc_issued`,
+`divergent_branches`, `join_switches`, `join_merges`, `join_nops`, and
+`divergence_stack_peak`. Because the pass instruments every branch it cannot
+prove uniform, `setrpc_issued` and `join_nops` can be nonzero even on a run
+where no lane ever actually diverges (a branch the pass conservatively kept,
+but that happens to resolve uniform on every input, still pays its
+`SETRPC`/`JOIN` issue slots). The four fields that are authoritative
+evidence of **actual** runtime divergence — guaranteed zero on a fully
+uniform run — are `divergent_branches`, `join_switches`, `join_merges`, and
+`divergence_stack_peak`. Use these to confirm a kernel you expect to
+diverge (like the ragged-row GEMV above) actually does, or to catch an
+accidental divergence in a kernel you expect to stay uniform.
 
 ### The tensor core
 
@@ -150,8 +293,10 @@ argument fails to compile ("impossible constraint"), not a silent runtime bug.
 Because per-warp output regions need distinct TMEM rows, the standard pattern
 branches ONCE on `warp_id` into `num_warps` otherwise-identical code blocks,
 each invoking an `always_inline` helper with a literal `row` baked per case
-(inter-warp divergence — different warps taking different `switch` cases — is
-allowed; only intra-warp control flow must stay uniform):
+(this switch is warp-uniform by construction — `gpu_warp_id()` never varies
+across the lanes of a single warp, so it never diverges regardless of the
+residual contract above; the pattern is required here by the row-immediate
+constraint, not by any control-flow restriction):
 
 ```c
 GPU_INLINE void kernel_body(uint32_t a, uint32_t b, int row) {
@@ -175,12 +320,26 @@ expressions is an ordinary compile-time constant once `row` itself is inlined
 to a literal, with no unrolling required (see `MM_TMEMZ_ALL16`/
 `MM_EPILOG_ALL16` in `matmul_shared_kernel.c` for the pattern).
 
-**LO/HI super-tile pairing.** A lone 16x16 tile's `gpu_tmemrd` would leave
-lanes 16-31 with another tile's data (no lane masking, no divergence). Compute
-output in 16-row x 32-column super-tiles instead: two N-adjacent 16x16 B tiles
-accumulated into the LO and HI halves of the SAME 16 TMEM rows via
-`gpu_tmma_lo` then `gpu_tmma_hi`. One `gpu_tmemrd(row)` per super-tile row
-then yields a full 32-wide output row — one coalesced 32-lane store.
+**LO/HI super-tile pairing.** Under a **full active mask**, a lone 16x16
+tile's `gpu_tmemrd` would leave lanes 16-31 with another tile's data (no
+result for those columns). Compute output in 16-row x 32-column super-tiles
+instead: two N-adjacent 16x16 B tiles accumulated into the LO and HI halves
+of the SAME 16 TMEM rows via `gpu_tmma_lo` then `gpu_tmma_hi`. One
+`gpu_tmemrd(row)` per super-tile row then yields a full 32-wide output row —
+one coalesced 32-lane store. This is still the right default for
+straight-line, full-warp kernels.
+
+**Divergence relaxes this — masked `gpu_tmemrd` is a supported alternative.**
+`TMEMRD` is explicitly the one tensor op that is per-lane maskable (spec
+§2.6): under a partial active mask (e.g. a divergent region where only lanes
+0-15 are active) it simply does not write the inactive lanes, so a single
+16x16 tile's `gpu_tmemrd` is architecturally valid there without pairing —
+each active lane gets its own tile's correct result, and there's no "other
+tile's garbage" to worry about because the inactive lanes write nothing at
+all. Reach for this when your kernel's lanes are already split by an
+upstream divergent branch and a half-warp readback is the natural shape;
+keep the LO/HI pairing for ordinary full-mask code, where it beats two
+masked half-stores.
 
 ### Shared memory and barriers
 
@@ -248,9 +407,40 @@ DMEM [0x03FC0000, 0x04000000)  per-lane stacks           (8 warps * 32 lanes * 1
 
 ## Performance guidance
 
-These two levers determine whether a C kernel matches hand-written assembly.
+These levers determine whether a C kernel matches hand-written assembly.
 
-### 1. Keep the tensor core fed: restage ahead, TWAIT only where required
+### 1. `gpu_select` vs a divergent branch — a performance choice, not a correctness one
+
+Both compile and run correctly today (see "The residual uniformity contract"
+above), so this is purely about cost. A conditional branch the instrumentation
+pass could not prune costs:
+
+- **~2 extra instructions per unpruned region**, paid even when the branch
+  turns out uniform at runtime — the inserted `SETRPC` and `JOIN`. A `JOIN`
+  against an empty stack is a cheap no-op, not a stall.
+- **Full serialization when the branch actually diverges at runtime.** Both
+  sides of the branch run, one after the other, on disjoint lane subsets —
+  never both at once. The clean-room timing reference trace F1 (a simple
+  forward `if`/`else`, `resources/timing_reference_traces.md`) works this out
+  exactly: a genuinely diverged path costs **8 cycles** more than the same
+  binary taken uniformly (5 cycles for the `JOIN_SWITCH` refill, plus the
+  serialized second body and its own `JOIN` resolve). That cost is per
+  divergence *event*, not a fixed kernel-wide tax — a warp whose branch
+  resolves uniform on the current input pays only the two cheap issue slots;
+  loose round-robin scheduling can also hide much of the serialization
+  latency behind other resident warps' work.
+
+`gpu_select(cond, a, b)` sidesteps this for a lane-varying *value* — it
+lowers to branchless arithmetic (`(a & mask) | (b & ~mask)`), so there is no
+`SETRPC`/`JOIN`, no reconvergence-stack entry, and no risk of runtime
+serialization regardless of how the condition varies across lanes. Prefer it
+over a branch when you only need to pick between two cheap-to-compute
+values; reach for an actual divergent `if` when the two sides do
+meaningfully different, expensive work (different memory access patterns,
+different loop trip counts) where computing both unconditionally would cost
+more than the divergence itself.
+
+### 2. Keep the tensor core fed: restage ahead, TWAIT only where required
 
 `gpu_tmma_lo`/`gpu_tmma_hi` are async and multi-outstanding, so the SM does not
 stall on them the way it stalls on a dependent load — the risk is instead
@@ -262,7 +452,7 @@ iteration, immediately before that iteration's restaging `gpu_shst`s — never
 inside the epilog (`gpu_tmemrd` auto-interlocks on its own) and never more than
 once per iteration.
 
-### 2. Minimize register pressure — spills are 32× costly
+### 3. Minimize register pressure — spills are 32× costly
 
 A compiler spill writes `sw reg, off(sp)`. Because each lane has its own stack
 1 KB away, one *uniform* spill scatters across **32 distinct cache lines**, so a
@@ -311,9 +501,18 @@ case, revisiting `-O1` vs `-O2`) is future work, not blocking correctness.
   heap, RTTI, exceptions, or global constructors).
 - Default `OPT` is `-O2`; pass `-O1` for register-bound kernels (above).
 - All kernels build with `-march=rv32im_zicsr -mabi=ilp32 -ffreestanding
-  -nostdlib -nostartfiles -fno-builtin -ffunction-sections -Wl,--gc-sections`.
-- Skips gracefully (no-op) if no RISC-V cross-compiler is found, exactly like the
-  assembly kernels.
+  -nostdlib -nostartfiles -fno-builtin -ffunction-sections -Wl,--gc-sections
+  -fno-jump-tables -fno-optimize-sibling-calls`. `-fno-jump-tables` backs
+  contract item (a). `-fno-optimize-sibling-calls` keeps every function's
+  control-flow graph self-contained by forbidding tail-call-optimized
+  cross-function edges, which the pass's per-function CFG/IPDOM analysis
+  cannot see through — the same underlying concern as item (c)'s call-nesting
+  caveat, one level up (a tail call vs. an ordinary out-of-line call).
+- Every source file passes through the divergence instrumentation pass
+  (compile to `.s`, `tools/divergence_pass.py`, then assemble/link) between
+  compilation and assembly, so a `python3` interpreter is as much a build
+  prerequisite as the RISC-V cross-compiler; `add_gpu_kernel()` skips
+  gracefully (no-op) if either is missing, exactly like the assembly kernels.
 
 The default compiler is `riscv64-unknown-elf-gcc` (already a project dependency).
 clang can target the same ISA (`--target=riscv32-unknown-elf -march=rv32im_zicsr
@@ -321,8 +520,13 @@ clang can target the same ISA (`--target=riscv32-unknown-elf -march=rv32im_zicsr
 
 ## Limitations / out of scope
 
-- No intra-warp divergence analysis or predication (document and use
-  `gpu_select`; this is the programmer's responsibility).
+- Intra-warp divergence works for ordinary control flow, but the residual
+  contract above still applies: indirect jumps/function pointers/computed
+  `goto` must be warp-uniform, `TMMA`/`TMEMLD`/`TMEMZ`/`TWAIT`/`BARRIER`/exit
+  require the full warp, out-of-line calls inside divergent regions should
+  stay `always_inline`, and both stack-nesting depth (32 default) and
+  per-region span (±4094 B) have build-time limits enforced by
+  `tools/divergence_pass.py`.
 - TMEM rows and shared-memory offsets must be compile-time constants (a
   12-bit-immediate-field constraint of the ISA encoding); no C `for` loop over
   a TMEM row offset (manually unroll instead — see "The tensor core" above).
