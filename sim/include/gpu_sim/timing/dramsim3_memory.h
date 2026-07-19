@@ -152,13 +152,18 @@ private:
         uint64_t submit_cycle     = 0;
     };
 
-    // One synthetic write ack, scheduled per submit_write. DRAMSim3's own
+    // One synthetic write ack, created per submit_write. DRAMSim3's own
     // write callback fires at submit+1 (it models a posted write) and folds
     // multiple in-flight same-line writes into one event — neither faithful
     // to write durability nor 1:1 with write-throughs. So the wrapper
     // synthesizes a write ack per submit_write, released a parameterized
-    // DRAM-cycle commit latency after the write is issued to DRAM. This is
-    // 1:1 with the cache's outstanding-write counter by construction.
+    // DRAM-cycle commit latency after the write is issued to DRAM — counted
+    // from the acceptance of the line's LAST chunk by AddTransaction, not
+    // from submission into the request FIFO: under WillAcceptTransaction
+    // backpressure or a deep FIFO backlog, submission-anchored timing would
+    // release the ack (and the cache's write-through pin, spec §5.3.2)
+    // before the write ever reached DRAM. This is 1:1 with the cache's
+    // outstanding-write counter by construction.
     struct PendingWriteAck {
         uint32_t line_addr = 0;
         uint64_t release_dram_tick = 0;
@@ -213,13 +218,15 @@ private:
     Reg<double> phase_;
 
     // Total DRAMSim3 ClockTicks issued since construction or last reset.
-    // The DRAM cycle counter that gates write-ack release timing:
-    // `submit_write` reads start-of-tick `dram_ticks_.current()` to schedule
-    // a synthetic ack at `+ write_commit_latency_tck_`, and the DRAM-half
-    // release-tick gate (`release_dram_tick <= dram_ticks_`) reads the
-    // just-incremented staged value via `.next()`. Lives here (with phase_,
-    // not under the "Simulator instrumentation" heading) because both are
-    // architectural CDC scheduling state.
+    // The DRAM cycle counter that gates write-ack release timing: the
+    // chunk-issue loop stamps a graduating ack's release tick as
+    // `dram_ticks_.next() + write_commit_latency_tck_` when the line's last
+    // chunk is accepted, and the release-tick gate (`release_dram_tick <=
+    // dram_ticks_`) reads the just-incremented staged value via `.next()`
+    // — both intra-evaluate staged self-reads (the DRAM half is the sole
+    // producer). Lives here (with phase_, not under the "Simulator
+    // instrumentation" heading) because both are architectural CDC
+    // scheduling state.
     Reg<size_t> dram_ticks_;
 
     // ── Internal scheduling state ──────────────────────────────────────────
@@ -259,23 +266,38 @@ private:
     // the same tick — the literal RTL wr_en && !stall AND-gate translation.
     Wire<bool> request_stall_;
 
-    // Synthetic write acks awaiting their commit latency. One per
-    // submit_write, sorted by release tick (submit order, constant
-    // latency); the front-most ready entry is promoted into the write-ack
-    // RegFifo each DRAM-clock evaluate.
-    //
-    // The class internally splits into a fabric-clock half (submit_write,
-    // called from evaluate_fabric) and a DRAM-clock half (the release-tick
-    // drain inside evaluate_dram); the fabric half is the sole producer
-    // (stage_push per submit), the DRAM half is the sole consumer
-    // (stage_pop per released ack). The FIFO is an intra-class member but
-    // its commit boundary models the same fabric/DRAM sub-stage discipline
-    // that dramsim3_request_fifo_ models cross-class — pushes stage from
-    // the fabric half, become visible to the next tick's DRAM-half consumer
-    // after commit. The result is one fabric cycle of CDC latency on the
-    // submit→release path, consistent with the rest of the fabric/DRAM
-    // boundary. Enrolled in the existing register_state(...) call
-    // (RegFifo<T> derives RegBase like Reg<T>).
+    // Write acks whose line has NOT yet fully issued to DRAM. One line_addr
+    // per submit_write, in submit order — which is also the order the
+    // request FIFO issues write chunks, so the head entry is always the
+    // write whose chunks are draining next. Produced by the fabric half
+    // (stage_push in submit_write); consumed by the DRAM half (stage_pop
+    // when the line's last chunk is accepted by AddTransaction, at which
+    // point the entry graduates into pending_write_acks_ with its release
+    // tick stamped). The one-fabric-cycle staging latency matches the
+    // request FIFO's own CDC traversal, so an entry becomes visible to the
+    // DRAM half in lockstep with its chunks.
+    RegFifo<uint32_t> unscheduled_write_acks_;
+
+    // Write chunks issued (AddTransaction-accepted) toward the HEAD entry of
+    // unscheduled_write_acks_. DRAM-half intra-evaluate staged self-read
+    // (same shape as phase_/dram_ticks_): reaches chunks_per_line_ exactly
+    // when the head write's last chunk issues, then resets to 0 for the
+    // next write. Write chunks issue strictly in FIFO order (reads may
+    // interleave but never reorder writes), so a simple count suffices.
+    Reg<uint32_t> head_write_chunks_issued_;
+
+    // Synthetic write acks awaiting their commit latency: entries graduate
+    // here from unscheduled_write_acks_ when their line's last chunk is
+    // accepted by DRAM, stamped release_dram_tick = issue tick +
+    // write_commit_latency_tck_. Sorted by release tick by construction
+    // (graduation order is chunk-issue order; the latency is a constant),
+    // so the release drain's front-pop is correct. Both producer (the
+    // chunk-issue loop) and consumer (the release-tick drain) live in the
+    // DRAM half; staged pushes commit at the fabric-cycle boundary, so a
+    // graduation is visible to the release drain one fabric cycle later —
+    // consistent with the rest of the fabric/DRAM boundary. Enrolled in
+    // the register_state(...) call (RegFifo<T> derives RegBase like
+    // Reg<T>).
     RegFifo<PendingWriteAck> pending_write_acks_;
 
     // Per-MSHR read reassembly. Indexed by mshr_id; sized to cfg.num_mshrs.

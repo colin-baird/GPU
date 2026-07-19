@@ -40,7 +40,8 @@ DRAMSim3Memory::DRAMSim3Memory(const SimConfig& cfg, Stats& stats)
     // partitioning is enforced by call discipline, not by separate commits.
     read_assembly_.initialize(std::vector<ReadAssembly>(cfg.num_mshrs));
     register_state(&read_request_, &write_request_,
-                   &write_chunks_in_fifo_, &pending_write_acks_,
+                   &write_chunks_in_fifo_, &unscheduled_write_acks_,
+                   &head_write_chunks_issued_, &pending_write_acks_,
                    &read_assembly_, &read_chunk_to_mshr_,
                    &phase_, &dram_ticks_);
     rebuild_memory_system();
@@ -140,22 +141,21 @@ bool DRAMSim3Memory::submit_write(uint32_t line_addr) {
     }
     write_chunks_in_fifo_.next_mut() += chunks_per_line_;
     stats_.external_memory_writes++;
-    // Schedule one synthetic write ack for this write-through, released
-    // write_commit_latency_tck_ DRAM cycles from now (the write being issued
-    // to DRAM). Exactly one ack per submit_write — 1:1 with the cache's
-    // outstanding-write counter, with no same-line folding.
-    // submit_write is invoked only from evaluate_fabric (drain of the
-    // committed write-request PulseReg), which is sequenced strictly before
-    // evaluate_dram's ++dram_ticks_. So this read is start-of-tick committed
-    // state — the previous tick's final dram_ticks_ — exactly what the
-    // pre-wrap plain-field read returned. Use .current() to encode that.
-    //
-    // stage_push onto the RegFifo<PendingWriteAck>; commit lands the entry
-    // into current_, so the next tick's evaluate_dram release-tick drain
-    // observes it. The one-fabric-cycle staging latency this introduces is
-    // the literal CDC traversal latency.
-    pending_write_acks_.stage_push(
-        {line_addr, dram_ticks_.current() + write_commit_latency_tck_});
+    // Register exactly one synthetic write ack for this write-through — 1:1
+    // with the cache's outstanding-write counter, with no same-line folding.
+    // The ack's release timer does NOT start here: spec §5.6 releases the
+    // ack write_commit_latency_tck_ DRAM cycles after the write is ISSUED
+    // to DRAM, and under WillAcceptTransaction backpressure (or a request-
+    // FIFO backlog deeper than the commit latency) issuance can lag this
+    // submit by arbitrarily many cycles — a submit-anchored timer would
+    // release the cache's write-through pin before the write existed in
+    // DRAM. The entry therefore waits, unstamped, in submit order; the
+    // DRAM half stamps its release tick when the line's last chunk is
+    // accepted by AddTransaction (see evaluate_dram). stage_push commits at
+    // the fabric-cycle boundary — the entry becomes visible to the DRAM
+    // half in lockstep with its chunks in the request FIFO (same CDC
+    // traversal latency).
+    unscheduled_write_acks_.stage_push(line_addr);
     return true;
 }
 
@@ -227,6 +227,33 @@ void DRAMSim3Memory::evaluate_dram() {
                         // committed state and only sees this change after
                         // the fabric-cycle commit.
                         write_chunks_in_fifo_.next_mut() -= 1u;
+                        // Count this chunk toward the head unscheduled
+                        // write ack; when the line's last chunk is
+                        // accepted, stamp the ack's release tick (issue
+                        // tick + commit latency) and graduate it into
+                        // pending_write_acks_. Write chunks issue strictly
+                        // in FIFO order, so the head entry is always this
+                        // chunk's owning write. Intra-evaluate staged
+                        // self-reads (this evaluate is the sole producer
+                        // of both Regs), same shape as phase_/dram_ticks_.
+                        head_write_chunks_issued_.next_mut() += 1u;
+                        if (head_write_chunks_issued_.next() == chunks_per_line_) {
+                            const std::size_t head =
+                                unscheduled_write_acks_.pops_staged();
+                            assert(unscheduled_write_acks_.current_size() > head &&
+                                   "DRAMSim3Memory: write chunk issued with no "
+                                   "matching unscheduled write ack");
+                            const uint32_t ack_line =
+                                unscheduled_write_acks_.current()[head];
+                            assert(ack_line == c.line_addr &&
+                                   "DRAMSim3Memory: unscheduled write-ack order "
+                                   "diverged from write-chunk issue order");
+                            pending_write_acks_.stage_push(
+                                {ack_line,
+                                 dram_ticks_.next() + write_commit_latency_tck_});
+                            unscheduled_write_acks_.stage_pop();
+                            head_write_chunks_issued_.set_next(0);
+                        }
                     } else {
                         read_chunk_to_mshr_.next_mut()[c.chunk_byte_addr] = c.mshr_id;
                     }
@@ -288,9 +315,10 @@ bool DRAMSim3Memory::is_idle() const {
     if (request_fifo_ && !request_fifo_->current_empty()) return false;
     if (mem_responses_ && !mem_responses_->current_empty()) return false;
     if (mem_write_acks_ && !mem_write_acks_->current_empty()) return false;
-    // pending_write_acks_ is a RegFifo; the committed slot is the live
+    // Both write-ack FIFOs are RegFifos; the committed slot is the live
     // state, matching the rest of the FIFO discipline (staged pushes from
     // this tick don't count until commit).
+    if (!unscheduled_write_acks_.current_empty()) return false;
     if (!pending_write_acks_.current_empty()) return false;
     if (read_request_.current().valid || read_request_.next().valid) return false;
     if (write_request_.current().valid || write_request_.next().valid) return false;
@@ -301,9 +329,12 @@ bool DRAMSim3Memory::is_idle() const {
 }
 
 size_t DRAMSim3Memory::in_flight_count() const {
-    // A write is in flight from submit_write until its synthetic ack releases.
-    // pending_write_acks_ is a RegFifo; current_size() is the committed count.
-    size_t n = pending_write_acks_.current_size();
+    // A write is in flight from submit_write until its synthetic ack
+    // releases: first unscheduled (chunks not yet fully issued to DRAM),
+    // then pending (commit-latency countdown). current_size() is the
+    // committed count on both.
+    size_t n = unscheduled_write_acks_.current_size() +
+               pending_write_acks_.current_size();
     for (const auto& a : read_assembly_.current()) {
         if (a.active) ++n;
     }

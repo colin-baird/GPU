@@ -718,8 +718,8 @@ latency.
 The internal DRAM-scheduling state is wrapped in `Reg<T>` /
 `RegFifo<T>` and enrolled in the class's `RegisteredStage` so
 `commit_all()` flips every sub-state in lockstep at the cycle boundary
-(five `Reg<T>`, one `RegFifo<T>`, plus the two
-`PulseReg<PendingMemoryRequest>` request slots, eight enrollments
+(six `Reg<T>`, two `RegFifo<T>`, plus the two
+`PulseReg<PendingMemoryRequest>` request slots, ten enrollments
 total):
 
 - `write_chunks_in_fifo_` — `Reg<uint32_t>`. Fabric half increments by
@@ -737,21 +737,34 @@ total):
   chunks_per_line_ > write_region_capacity_`. The cache's
   `drain_write_buffer` runs later in the memory-ordering carve-out and
   reads via the one-line `next_request_stall()` forwarder.
-- `pending_write_acks_` — `RegFifo<PendingWriteAck>`. The fabric half
-  (`submit_write`, called from `evaluate_fabric`) is the sole producer
-  (`stage_push` per submit, sorted by `release_dram_tick` — submit
-  order, constant latency); the DRAM half (`evaluate_dram` release-
-  tick drain loop) is the sole consumer (multi-`stage_pop` via the
-  `pops_` counter, peeking at `current()[pops_staged()]`). Ownership
-  stays on `DRAMSim3Memory` because the producer and consumer are
-  sub-stages of one class — the FIFO is not crossing a class boundary,
-  only the fabric/DRAM sub-stage boundary. Commit happens in the
-  class's ungated `commit_all()` so committed-state reads see
-  start-of-tick state, matching the rest of the FIFO discipline. The
-  commit-boundary staging introduces one fabric cycle of latency on
-  the submit→release-eligible path; in practice this is masked by the
-  much larger `write_commit_latency_tck_` DRAM-tick release latency
-  (default 30 DRAM ticks ≈ 11 fabric cycles at the 400/150 MHz ratio).
+- `unscheduled_write_acks_` — `RegFifo<uint32_t>`. Write acks whose
+  line has not yet fully issued to DRAM: one `line_addr` per
+  `submit_write` (fabric-half `stage_push`, submit order — the same
+  order the request FIFO issues write chunks). The DRAM half's
+  chunk-issue loop counts accepted write chunks toward the head entry
+  via `head_write_chunks_issued_` (`Reg<uint32_t>`); when the line's
+  last chunk is accepted by `AddTransaction`, the entry graduates into
+  `pending_write_acks_` stamped with `release_dram_tick = issue tick +
+  write_commit_latency_tck_`. Anchoring the timer at issuance (not at
+  submit) keeps the ack — and the cache's write-through pin — from
+  releasing before the write reaches DRAM under
+  `WillAcceptTransaction` backpressure or a deep request-FIFO backlog
+  (spec §5.6's "after the write is issued to DRAM").
+- `pending_write_acks_` — `RegFifo<PendingWriteAck>`. Stamped write
+  acks awaiting their commit latency; sorted by `release_dram_tick` by
+  construction (graduation order is chunk-issue order, constant
+  latency). Producer (the chunk-issue loop) and consumer (the
+  release-tick drain, multi-`stage_pop` via the `pops_` counter,
+  peeking at `current()[pops_staged()]`) both live in the DRAM half.
+  Ownership stays on `DRAMSim3Memory` because producer and consumer
+  are sub-stages of one class — the FIFO is not crossing a class
+  boundary. Commit happens in the class's ungated `commit_all()` so
+  committed-state reads see start-of-tick state, matching the rest of
+  the FIFO discipline. The commit-boundary staging introduces one
+  fabric cycle of latency on the graduation→release-eligible path; in
+  practice this is masked by the much larger
+  `write_commit_latency_tck_` DRAM-tick release latency (default 30
+  DRAM ticks ≈ 11 fabric cycles at the 400/150 MHz ratio).
 - `read_assembly_` — `Reg<std::vector<ReadAssembly>>`, sized to
   `num_mshrs` at construction / reset. Fabric half activates a slot on
   `submit_read`; DRAM half decrements `chunks_remaining` on each

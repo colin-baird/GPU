@@ -843,3 +843,72 @@ TEST_CASE("DRAMSim3Memory: same-line writes each get their own write ack",
     f2.tick();
     CHECK_FALSE(mem2.current_has_write_ack());  // not yet — commit latency pending
 }
+
+TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
+          "(backlog regression)",
+          "[dramsim3_memory]") {
+    // Spec sec 5.6: the synthetic write ack releases
+    // dramsim3_write_commit_latency_tck DRAM cycles after the write is
+    // ISSUED to DRAM -- counted from the line's last chunk being accepted by
+    // AddTransaction, not from submit_write. Before this anchoring, the
+    // timer started when chunks entered the request FIFO; with a FIFO
+    // backlog deeper than the commit latency, every ack released on the
+    // submit-anchored schedule while its chunks were still queued -- the
+    // ack (and the cache's write-through pin release) preceded the write
+    // reaching DRAM.
+    //
+    // Construct the backlog deterministically by making the DRAM clock 4x
+    // SLOWER than the fabric clock (ticks_per_fabric = 0.25 -> at most one
+    // chunk issues every 4 fabric cycles) and submitting 6 lines' worth of
+    // chunks (24) up front. Issuance alone then needs >= 24 DRAM ticks
+    // (~96 fabric cycles); the last write's ack cannot release before
+    // ~(24 + 30) ticks (~216 fabric cycles). The old submit-anchored timer
+    // released ALL 6 acks at ~30 ticks (~120-130 fabric cycles), so the
+    // lower bound below fails on the old behavior with a wide margin.
+    Stats stats;
+    SimConfig cfg = make_dramsim3_config(4, "ackissuance");
+    cfg.fpga_clock_mhz = 400.0;
+    cfg.dram_clock_mhz = 100.0;   // ticks_per_fabric = 0.25
+    cfg.write_buffer_depth = 6;
+    cfg.max_outstanding_writes = 6;
+    cfg.dramsim3_request_fifo_depth = (4 + 6) * 4;
+    cfg.validate();
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+
+    constexpr uint32_t kWrites = 6;
+    for (uint32_t i = 0; i < kWrites; ++i) {
+        REQUIRE(mem.submit_write(0x100 + i));
+    }
+    f.mem.commit();
+    f.commit_cross_stage();
+    REQUIRE(mem.in_flight_count() == kWrites);
+
+    uint32_t acks = 0;
+    uint32_t cycles = 0;
+    uint64_t last_ack_cycle = 0;
+    for (; cycles < 20000 && acks < kWrites; ++cycles) {
+        f.tick();
+        while (mem.current_has_write_ack()) {
+            const auto ack = pop_write_ack(f);
+            f.commit_cross_stage();
+            CHECK(ack.is_write);
+            // Issuance order == submit order, constant latency => acks
+            // arrive in submit order.
+            CHECK(ack.line_addr == 0x100 + acks);
+            ++acks;
+            last_ack_cycle = cycles;
+        }
+    }
+    REQUIRE(acks == kWrites);   // still exactly 1:1 with submits
+
+    // Issuance-anchored lower bound: 24 chunks at <= 1 chunk / 4 fabric
+    // cycles, then a 30-DRAM-tick (~120-fabric-cycle) commit window for the
+    // last line. DRAM-side refresh/bank stalls only push this later, so
+    // the bound is safe; the old submit-anchored release (~130 fabric
+    // cycles) sits far below it.
+    CHECK(last_ack_cycle >= 160);
+
+    CHECK(mem.in_flight_count() == 0);
+    CHECK(mem.is_idle());
+}
