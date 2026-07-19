@@ -20,6 +20,9 @@ void TLookupUnit::accept(const DispatchInput& input, uint64_t cycle) {
     pr.pc = input.pc;
     pr.raw_instruction = input.decoded.raw;
     pr.issue_cycle = cycle;
+    // Per-lane active mask this op executed under (spec sec 2.6/4.7);
+    // observability-only, full mask on uniform code.
+    pr.active_mask = input.trace.active_mask;
     // tlookup_stats.instructions is incremented in commit() (gated on
     // accepted_this_cycle_), not here.
     accepted_this_cycle_.drive(true);

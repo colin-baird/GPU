@@ -80,6 +80,10 @@ void ALUUnit::evaluate() {
         rb.pc = in.pc;
         rb.raw_instruction = in.decoded.raw;
         rb.issue_cycle = pending_cycle_.value();
+        // Carry the per-lane active mask this op executed under (spec sec
+        // 2.6/4.7). Timing/observability-only — the functional model already
+        // applied the masked GPRF write at execute. Full mask on uniform code.
+        rb.active_mask = in.trace.active_mask;
         // alu_stats.busy_cycles / .instructions are incremented in commit()
         // (gated on processed_this_cycle_), not here.
 
@@ -101,25 +105,50 @@ void ALUUnit::evaluate() {
         const bool repeat_evaluation =
             (wb_arbiter_ != nullptr) &&
             wb_arbiter_->current_was_stalled_last_cycle();
+
+        const DivergenceOutcome div = in.trace.div_outcome;
+
         if (in.trace.is_branch && !repeat_evaluation) {
-            const bool mispredicted = branch_mispredicted(in);
-            const uint32_t actual_target = in.trace.branch_taken
-                ? in.trace.branch_target
-                : (in.pc + 4);
+            // Conditional branch / JAL / JALR resolution. A DIVERGENT
+            // conditional branch (DIVERGE_PUSH, spec sec 2.6/4.2) ALWAYS
+            // flushes to the fall-through PC, regardless of what the static
+            // predictor guessed: the functional model narrowed the active mask
+            // at execute, so the speculatively fetched full-mask fall-through
+            // path is invalid and must be refetched even when the static
+            // direction was right (pinned policy). A uniform branch and
+            // JAL/JALR keep the exact predicted-vs-actual behavior of the
+            // pre-divergence model.
+            const bool diverged = (div == DivergenceOutcome::DIVERGE_PUSH);
+            const bool direction_mispredict = branch_mispredicted(in);
+            const bool flush = diverged || direction_mispredict;
+            const uint32_t actual_target = diverged
+                ? in.trace.div_next_pc  // fall-through (pc + 4)
+                : (in.trace.branch_taken ? in.trace.branch_target
+                                         : (in.pc + 4));
             stats_.branch_predictions++;
             if (branch_predictor_) {
                 branch_predictor_->update(in.pc, in.decoded, in.prediction,
                                           in.trace.branch_taken,
                                           in.trace.branch_target);
             }
-            if (mispredicted) {
+            if (flush) {
                 // Assert the combinational-backward redirect this cycle.
                 RedirectRequest req;
                 req.valid = true;
                 req.warp_id = in.warp_id;
                 req.target_pc = actual_target;
                 next_redirect_.drive(req);
-                stats_.branch_mispredictions++;
+                // A mask-driven divergence flush is a real frontend refill, so
+                // it credits branch_flushes — but never branch_mispredictions:
+                // a divergent branch executes BOTH directions, so "predicted
+                // direction vs actual direction" is meaningless for it, and
+                // counting it would make the stat depend on branch direction
+                // (backward diverging branches predict taken, then get forced
+                // to the fall-through side first). Only uniform branches can
+                // mispredict (spec sec 4.2).
+                if (direction_mispredict && !diverged) {
+                    stats_.branch_mispredictions++;
+                }
                 stats_.branch_flushes++;
             } else if (branch_tracker_) {
                 // Correct prediction: clear the in-flight bit (writes the
@@ -130,6 +159,34 @@ void ALUUnit::evaluate() {
             // the arbiter's was_stalled_last_cycle Reg is the dedup signal
             // source, and it captures stall history regardless of what the
             // ALU does.
+        } else if (!repeat_evaluation &&
+                   (div == DivergenceOutcome::JOIN_SWITCH ||
+                    div == DivergenceOutcome::JOIN_MERGE ||
+                    div == DivergenceOutcome::JOIN_NOP)) {
+            // JOIN resolves on the ALU (spec sec 2.6/4.2). It entered the
+            // branch shadow at issue (the scheduler treats JOIN as
+            // shadow-setting, like a branch), so it must retire the shadow at
+            // resolve. JOIN_SWITCH redirects to the parked group exactly like a
+            // mispredicted branch — full instruction-buffer flush + refill,
+            // crediting branch_flushes — with the deferred shadow-clear handled
+            // by FetchStage::apply_redirect. JOIN_MERGE / JOIN_NOP resolve like
+            // a correctly-predicted (fall-through) branch: no flush, shadow
+            // cleared here. A multi-merge (several same-rpc entries) is folded
+            // into this one resolve — the functional model drained them all at
+            // execute, so the timing model sees a single JOIN_MERGE and
+            // resolves in one cycle (documented simplification, spec sec 2.6).
+            // JOIN is not a predicted-direction branch: it never touches the
+            // branch predictor or branch_predictions.
+            if (div == DivergenceOutcome::JOIN_SWITCH) {
+                RedirectRequest req;
+                req.valid = true;
+                req.warp_id = in.warp_id;
+                req.target_pc = in.trace.div_next_pc;  // parked group other_pc
+                next_redirect_.drive(req);
+                stats_.branch_flushes++;
+            } else if (branch_tracker_) {
+                branch_tracker_->note_resolved_correctly(in.warp_id);
+            }
         }
 
         has_pending_.set_next(false);

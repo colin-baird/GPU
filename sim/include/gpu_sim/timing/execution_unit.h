@@ -180,6 +180,14 @@ struct WritebackEntry {
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
     uint64_t issue_cycle = 0;  // For latency tracking
+    // Per-lane active mask this result was produced under (spec sec 2.6/4.7).
+    // The functional model owns the architectural GPRF write and already
+    // applies the per-lane enables at execute time, so this field is
+    // timing/observability-only: it makes the masked writeback visible to the
+    // cycle snapshot / trace without the timing model re-deriving the mask.
+    // Defaults to the full 32-lane mask so a uniform (divergence-free) binary
+    // is bit-identical to the pre-divergence model.
+    uint32_t active_mask = 0xFFFFFFFFu;
 };
 
 // COMBINATIONAL-backward branch-redirect signal. The producer (ALUUnit)

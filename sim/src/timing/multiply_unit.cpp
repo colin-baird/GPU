@@ -21,6 +21,9 @@ void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
     entry.wb.pc = input.pc;
     entry.wb.raw_instruction = input.decoded.raw;
     entry.wb.issue_cycle = cycle;
+    // Per-lane active mask this op executed under (spec sec 2.6/4.7);
+    // observability-only, full mask on uniform code.
+    entry.wb.active_mask = input.trace.active_mask;
     // GPRF destination: a plain MUL writes the architectural rd.
     entry.wb.dest_reg = input.decoded.rd;
     entry.cycles_remaining = pipeline_stages_;

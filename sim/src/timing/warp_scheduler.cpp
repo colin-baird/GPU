@@ -572,9 +572,15 @@ void WarpScheduler::evaluate() {
         if (branch_tracker_ != nullptr &&
             (d.type == InstructionType::BRANCH ||
              d.type == InstructionType::JAL ||
-             d.type == InstructionType::JALR)) {
+             d.type == InstructionType::JALR ||
+             d.type == InstructionType::JOIN)) {
             // Write into next_; visible to scheduler via current_ after
-            // commit() flips at end of cycle.
+            // commit() flips at end of cycle. JOIN enters the branch shadow
+            // like any branch (spec sec 2.6/4.2): its top-of-stack outcome is
+            // unknown at issue, so it may redirect (JOIN_SWITCH) and the warp
+            // must stay ineligible until the ALU resolves it. SETRPC is
+            // deliberately NOT shadow-setting — it only arms a reconvergence PC
+            // and never redirects, so it issues like a plain ALU op.
             branch_tracker_->note_branch_issued(selected_warp);
         }
     }

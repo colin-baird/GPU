@@ -65,6 +65,39 @@ uint32_t TMEMRD(uint32_t rd, int32_t tmem_row) {
 }
 uint32_t TWAIT() { return i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR); }
 
+// ---- Group F: warp-divergence encoders (spec sec 2.6; mirrors
+// test_divergence_functional.cpp's local helpers) ---------------------------
+uint32_t j_type(int32_t imm, uint32_t rd, uint32_t opcode) {
+    uint32_t bit20 = (imm >> 20) & 1;
+    uint32_t bits10_1 = (imm >> 1) & 0x3FF;
+    uint32_t bit11 = (imm >> 11) & 1;
+    uint32_t bits19_12 = (imm >> 12) & 0xFF;
+    return (bit20 << 31) | (bits10_1 << 21) | (bit11 << 20) | (bits19_12 << 12) |
+           (rd << 7) | opcode;
+}
+// SETRPC <rpc_offset>: B-type, rs1=rs2=x0, imm = signed byte offset to the
+// reconvergence PC (spec sec 2.6).
+uint32_t SETRPC(int32_t rpc_offset) {
+    return b_type(rpc_offset, /*rs2=*/0, /*rs1=*/0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
+}
+// JOIN: I-type, rd=rs1=x0, imm=0 -- the reconvergence address is simply the
+// PC this instruction is placed at (spec sec 2.6).
+uint32_t JOIN() {
+    return i_type(0, /*rs1=*/0, isa::FUNCT3_JOIN, /*rd=*/0, isa::OP_TENSOR);
+}
+uint32_t BLT(uint32_t rs1, uint32_t rs2, int32_t off) {
+    return b_type(off, rs2, rs1, isa::FUNCT3_BLT, isa::OP_BRANCH);
+}
+// SLT rd,rs1,rs2: rd = (rs1 < rs2) ? 1 : 0 (signed). Used by F5's dependency-
+// free trip-count init (spec sec 2.2's base RV32I encoding, funct3=0x2).
+uint32_t SLT(uint32_t rd, uint32_t rs1, uint32_t rs2) {
+    return r_type(isa::FUNCT7_BASE, rs2, rs1, isa::FUNCT3_SLT, rd, isa::OP_ALU_R);
+}
+uint32_t JAL(uint32_t rd, int32_t off) { return j_type(off, rd, isa::OP_JAL); }
+uint32_t CSRRS(uint32_t rd, uint16_t csr_addr) {
+    return i_type(csr_addr, 0, isa::FUNCT3_CSRRS, rd, isa::OP_SYSTEM);
+}
+
 // ---- a recording full-pipeline run -----------------------------------------
 struct WbRec {
     uint32_t warp_id = 0;
@@ -79,6 +112,7 @@ struct PipeRun {
     FunctionalModel model;
     Stats stats;
     std::vector<WbRec> wbs;
+    uint64_t total_cycles = 0;  // TimingModel::cycle_count() at run completion (Group F4)
 
     explicit PipeRun(uint32_t num_warps) : config(), model(config) {
         config.num_warps = num_warps;
@@ -98,6 +132,7 @@ struct PipeRun {
         std::optional<std::pair<uint32_t, uint64_t>> last_key;  // (warp, issue_cycle)
         for (uint64_t i = 0; i < max_cycles; ++i) {
             const bool keep = timing.tick();
+            total_cycles = timing.cycle_count();
             const auto& wb = timing.current_committed_writeback();
             if (wb.has_value()) {
                 std::pair<uint32_t, uint64_t> key{wb->warp_id, wb->issue_cycle};
@@ -159,6 +194,137 @@ std::optional<uint64_t> tmma_completion_cycle(const std::vector<uint32_t>& prog,
         if (!keep) break;
     }
     return std::nullopt;
+}
+
+// ---- Group F support: direct FunctionalModel driving (mirrors
+// test_divergence_functional.cpp's run_warp/next_pc/load_program helpers,
+// duplicated here since those are file-local to a different TU). Used for
+// the F3 stack/pop-order check, which is an architectural (functional-model)
+// claim -- spec sec 2.6 -- not something the timing-model's WbRec stream can
+// observe directly (JOIN/SETRPC/branches never write a GPRF register).
+// JOIN_SWITCH redirects via div_next_pc; every other outcome (UNIFORM_BRANCH
+// taken, DIVERGE_PUSH falling through with branch_taken=false, JOIN_MERGE/
+// JOIN_NOP, SETRPC, JAL/JALR) is covered by the generic is_branch/
+// branch_taken check or the plain pc+4 fallthrough.
+uint32_t f_next_pc(const TraceEvent& evt, uint32_t pc) {
+    if (evt.div_outcome == DivergenceOutcome::JOIN_SWITCH) {
+        return evt.div_next_pc;
+    } else if (evt.is_branch && evt.branch_taken) {
+        return evt.branch_target;
+    } else {
+        return pc + 4;
+    }
+}
+std::vector<TraceEvent> f_run_warp(FunctionalModel& model, uint32_t start_pc,
+                                    WarpId warp = 0, uint32_t max_steps = 300) {
+    std::vector<TraceEvent> events;
+    uint32_t pc = start_pc;
+    for (uint32_t step = 0; step < max_steps; ++step) {
+        if (!model.is_warp_active(warp)) break;
+        if (model.is_panicked()) break;
+        TraceEvent evt = model.execute(warp, pc);
+        events.push_back(evt);
+        if (model.is_panicked()) break;
+        if (evt.is_ecall || evt.is_ebreak) break;
+        pc = f_next_pc(evt, pc);
+    }
+    return events;
+}
+void f_load_program(FunctionalModel& model, const std::vector<uint32_t>& words) {
+    for (uint32_t i = 0; i < words.size(); ++i)
+        model.instruction_memory().write(i, words[i]);
+}
+// Lanes [lo, hi] inclusive as a bitmask (mirrors test_divergence_functional.cpp).
+uint32_t f_lane_mask(uint32_t lo, uint32_t hi) {
+    uint32_t mask = 0;
+    for (uint32_t l = lo; l <= hi; ++l) mask |= (1u << l);
+    return mask;
+}
+constexpr uint32_t F_FULL_MASK = 0xFFFFFFFFu;
+
+// ---- Group F support: the F1/F2/negative-control if/else skeleton (spec
+// sec 2.6, doc Group F scenarios F1/F2). Word-index layout:
+//   0: CSRRS x1,lane_id   4: SETRPC join   8: BLT x1,x2,else
+//   c: ifA (x10=111)     10: ifB (x11=222) 14: JAL join (over else)
+//  18: else (x12=333)    1c: JOIN          20: next (x13=444)   24: ECALL
+// x1 = lane_id is a GENUINE per-lane source; kernel_args (config.kernel_args)
+// only preload lane-UNIFORM values (register_file.h's init_warp broadcasts
+// the same 6 scalars to every lane), so no per-lane condition can come from
+// kernel_args alone -- an explicit CSRRS is structurally unavoidable for a
+// real divergent branch. x2 = threshold comes from kernel_args[1] (free, no
+// extra instruction, uniform is fine since it's just the split point).
+// threshold=16 reproduces F1's split exactly (T = lanes 0-15 take the
+// "else" body, Mif = lanes 16-31 fall through to the "if" body). threshold=0
+// makes BLT (lane_id < 0) uniformly false for every lane -- always
+// not-taken, used by the negative control (same divergence-CAPABLE binary,
+// uniform runtime condition).
+//
+// Because of the mandatory leading CSRRS, this skeleton's absolute cycles are
+// NOT simply the doc's F1 numbers plus one back-to-back issue slot: BLT
+// genuinely READS x1 (rs1), which CSRRS just wrote, so it is a true RAW
+// consumer (spec sec 4.2/A1's scoreboard rule: a dependent instruction
+// cannot issue before producer_issue+4), not merely "one extra independent
+// op ahead of SETRPC". SETRPC sits between them but does not read x1, so it
+// covers only 1 of the 4 required cycles -- BLT is held to CSRRS_issue+4,
+// not CSRRS_issue+2. Confirmed empirically (a standalone CSRRS-then-BLT
+// probe with no SETRPC in between lands on the identical cycle): SETRPC
+// issues at scheduler-cycle 4 (doc: 3, +1, unaffected -- it doesn't read
+// x1), but BLT (T_br) issues at scheduler-cycle 7 (doc: 4, +3, RAW-bound,
+// not +1). Every DP2/DP3/DP4 relative offset (+5 flush refill, +3
+// correct-resolve bubble, +1 back-to-back) composes exactly as pinned from
+// that corrected T_br=7 anchor -- validated against F2's literal doc-exact
+// numbers below, where x1 comes from kernel_args (pre-existing state, never
+// "issued", so BLT there has no RAW wait at all and matches the doc's T_br=4
+// verbatim).
+std::vector<uint32_t> build_f1_shape() {
+    return {
+        CSRRS(1, isa::CSR_LANE_ID),      // 0x00
+        SETRPC(0x1c - 0x04),             // 0x04 arm rpc = join (0x1c)
+        BLT(1, 2, 0x18 - 0x08),          // 0x08 branch -> else (0x18)
+        ADDI(10, 0, 111),                // 0x0c if A
+        ADDI(11, 0, 222),                // 0x10 if B
+        JAL(0, 0x1c - 0x14),             // 0x14 j join (skip else)
+        ADDI(12, 0, 333),                // 0x18 else C
+        JOIN(),                          // 0x1c join
+        ADDI(13, 0, 444),                // 0x20 next (reconverged)
+        ECALL(),                         // 0x24
+    };
+}
+
+// F2's minimal skeleton (doc "Same binary as F1, but bne is uniform
+// not-taken"): NO CSRRS needed -- the doc's own abstraction assumes x1/x2
+// are already in registers, and since F2's condition is uniform by
+// construction, kernel_args (lane-uniform) suffice directly with zero setup
+// instructions. This hits the doc's literal absolute cycles (SETRPC issues
+// at scheduler-cycle 3, matching the file's established P1 calibration).
+// x1 = kernel_args[0] (any value >= threshold), x2 = kernel_args[1]
+// (threshold) -- BLT(x1,x2) is uniformly false (not-taken) for every lane.
+std::vector<uint32_t> build_f2_instrumented() {
+    return {
+        SETRPC(0x18 - 0x00),             // 0x00 arm rpc = join (0x18)
+        BLT(1, 2, 0x14 - 0x04),          // 0x04 branch -> else (0x14), uniform not-taken
+        ADDI(10, 0, 111),                // 0x08 if A
+        ADDI(11, 0, 222),                // 0x0c if B
+        JAL(0, 0x18 - 0x10),             // 0x10 j join (skip else)
+        ADDI(12, 0, 333),                // 0x14 else C (dead)
+        JOIN(),                          // 0x18 join (empty stack -> no-op)
+        ADDI(13, 0, 444),                // 0x1c next (reconverged)
+        ECALL(),                         // 0x20
+    };
+}
+
+// Bare comparison (doc "identical code with the SETRPC/JOIN removed"): the
+// same if/else shape with no reconvergence bookkeeping at all.
+std::vector<uint32_t> build_f2_bare() {
+    return {
+        BLT(1, 2, 0x10 - 0x00),          // 0x00 branch -> else (0x10), uniform not-taken
+        ADDI(10, 0, 111),                // 0x04 if A
+        ADDI(11, 0, 222),                // 0x08 if B
+        JAL(0, 0x14 - 0x0c),             // 0x0c j next (skip else)
+        ADDI(12, 0, 333),                // 0x10 else C (dead)
+        ADDI(13, 0, 444),                // 0x14 next
+        ECALL(),                         // 0x18
+    };
 }
 
 }  // namespace
@@ -495,4 +661,620 @@ TEST_CASE("RefTrace E3 (Group E sec 'TWAIT consumed at issue'): TWAIT releases "
     // whose stamped issue_cycle (unit-accept, 2-operand ALU op) is
     // scheduler_issue+2 = completion+4.
     CHECK(after->issue_cycle == *completion + 4);
+}
+
+// =============================== Group F =====================================
+// Warp divergence: SETRPC/JOIN and divergent branches (spec sec 2.6/4.2,
+// resources/timing_reference_traces.md Group F). That doc's own status note:
+// clean-room, PRE-implementation traces -- "pinned intended cycle behavior,"
+// not yet measured against the simulator (unlike Groups A-E). These tests are
+// the first measurement, transcribing scenarios F1-F5.
+//
+// Shared derivation used throughout (validated against F2's literal doc-exact
+// numbers below, which need no extra setup instructions and so measure the
+// doc's absolute cycles directly):
+//   - correctly-resolved branch/JAL/JOIN (no flush): next_issue = this_issue + 3
+//     (2-cycle single-warp shadow bubble + 1 issue slot -- DP4/DP5/P4-correct).
+//   - flushed branch/JOIN_SWITCH/mispredict: next_issue = this_issue + 5
+//     (full refill -- DP2/DP3/P4-mispredict).
+//   - back-to-back independent ops: next_issue = this_issue + 1 (P1/A6).
+// A WritebackEntry's stamped issue_cycle (unit-accept) is scheduler_issue + 2
+// for the 2-operand-class ALU ops used as markers here (file header note).
+
+TEST_CASE("RefTrace F1: divergent forward if/else -- reconvergence, flush/"
+          "mispredict counts, two-phase JOIN (SWITCH then MERGE)",
+          "[reftrace][divergence]") {
+    PipeRun r(1);
+    r.config.kernel_args[1] = 16;  // x2 = threshold (T = lanes 0-15 take "else")
+    r.run(build_f1_shape());
+
+    const WbRec* if_a = r.first(0, 10);
+    const WbRec* if_b = r.first(0, 11);
+    const WbRec* else_c = r.first(0, 12);
+    const WbRec* next = r.first(0, 13);
+    REQUIRE(if_a);
+    REQUIRE(if_b);
+    REQUIRE(else_c);
+    REQUIRE(next);
+    CAPTURE(if_a->issue_cycle, if_b->issue_cycle, else_c->issue_cycle, next->issue_cycle);
+
+    // DP2: CSRRS@3, SETRPC@4 (doesn't read x1, back-to-back). BLT DOES read
+    // x1 (rs1) -- a genuine RAW consumer of CSRRS's write, held to
+    // CSRRS_issue+4 = 7 (A1's scoreboard rule), not the naive back-to-back
+    // +2 = 5; SETRPC's one intervening independent slot only covers 1 of the
+    // 4 required cycles. So T_br=7 (see build_f1_shape()'s comment).
+    // Divergent -> flush -> refill; first narrowed-path ("if A") issue =
+    // T_br+5 = 12 (stamped unit-accept = scheduler_issue+2 = 14).
+    CHECK(if_a->issue_cycle == 14);
+    // Independent back-to-back "if B" (scheduler_issue 13, stamped 15).
+    CHECK(if_b->issue_cycle == 15);
+    // DP3: JAL issues @14 (scheduler_issue, back-to-back after if B).
+    // JOIN#1 issues @ JAL_issue+3 = 17 (JAL is a correctly-predicted
+    // unconditional jump: 2-cycle single-warp shadow bubble, no flush).
+    // JOIN_SWITCH -> flush -> refill; first switched-path ("else C") issue =
+    // JOIN#1_issue+5 = 22 (stamped 24). This is the timing-sensitive proof
+    // that the JOIN actually redirected to the parked group's other_pc: if
+    // the timing model failed to implement JOIN_SWITCH's flush+redirect
+    // (e.g. treated JOIN as a plain no-op or stubbed its resolve latency to
+    // 0), "else C" would either never execute at all or issue at a
+    // materially different cycle.
+    CHECK(else_c->issue_cycle == 24);
+    // DP4: JOIN#2 issues @ else_C_issue+1 = 23 (back-to-back). JOIN_MERGE ->
+    // no flush; reconverged "next" issues @ JOIN#2_issue+3 = 26 (stamped 28).
+    CHECK(next->issue_cycle == 28);
+
+    // branch_flushes: the divergent BLT (DP2) + JOIN_SWITCH (DP3) = 2. The
+    // JAL (correctly predicted taken) and JOIN_MERGE (correctly resolved, no
+    // flush) contribute 0. A 0-cycle-stubbed divergence unit (or one with
+    // the mask-driven flush gate removed) would read 0 or 1 here, never 2 --
+    // this is the primary claim this test is built to catch.
+    CHECK(r.stats.branch_flushes == 2);
+    // branch_mispredictions: the divergent BLT resolves to the SAME target
+    // (pc+4) the static predictor guessed (forward => predicted not-taken),
+    // so it is a mask-driven flush WITHOUT a direction misprediction (spec
+    // sec 4.2's flagged-then-resolved ambiguity #3). JOIN never touches the
+    // predictor (spec sec 2.6). JAL never mispredicts (its target is known
+    // statically).
+    CHECK(r.stats.branch_mispredictions == 0);
+    // branch_predictions: only true is_branch resolutions count (the BLT and
+    // the one executed JAL); JOIN is explicitly excluded.
+    CHECK(r.stats.branch_predictions == 2);
+
+    // Per-lane split sanity (functional-oracle, secondary to the cycle
+    // checks above): T = lanes 0-15 took the else body, Mif = lanes 16-31
+    // ran the if body -- proves the mask sequence M -> Mif -> Melse -> M
+    // landed on the correct lanes, not just at the correct cycles.
+    for (uint32_t lane = 0; lane < 16; ++lane) {
+        CHECK(r.reg(0, lane, 10) == 0);
+        CHECK(r.reg(0, lane, 12) == 333);
+    }
+    for (uint32_t lane = 16; lane < 32; ++lane) {
+        CHECK(r.reg(0, lane, 10) == 111);
+        CHECK(r.reg(0, lane, 12) == 0);
+    }
+}
+
+TEST_CASE("RefTrace F2: uniform not-taken through the instrumented shape -- "
+          "instrument-all overhead exact (reconverged @15 vs bare @11)",
+          "[reftrace][divergence]") {
+    PipeRun instrumented(1);
+    instrumented.config.kernel_args[0] = 999;  // x1 (>= threshold -> not-taken)
+    instrumented.config.kernel_args[1] = 16;   // x2 = threshold
+    instrumented.run(build_f2_instrumented());
+
+    PipeRun bare(1);
+    bare.config.kernel_args[0] = 999;
+    bare.config.kernel_args[1] = 16;
+    bare.run(build_f2_bare());
+
+    const WbRec* inst_next = instrumented.first(0, 13);
+    const WbRec* bare_next = bare.first(0, 13);
+    REQUIRE(inst_next);
+    REQUIRE(bare_next);
+    CAPTURE(inst_next->issue_cycle, bare_next->issue_cycle);
+
+    // Doc-exact absolute cycles (this skeleton needs no CSRRS -- a uniform
+    // condition is achievable directly from kernel_args, see
+    // build_f2_instrumented()'s comment): SETRPC@3, BLT(uniform not-taken,
+    // DP5)@4 -> correct resolve -> "if A"@7 -> "if B"@8 -> JAL@9 ->
+    // JOIN(empty stack, DP4 no-op)@12 -> reconverged "next"@15 (stamped 17).
+    // Bare: BLT@3 -> "if A"@6 -> "if B"@7 -> JAL@8 -> "next"@11 (stamped 13).
+    CHECK(inst_next->issue_cycle == 17);
+    CHECK(bare_next->issue_cycle == 13);
+
+    // The 4-cycle delta = SETRPC's own issue slot (+1) + JOIN's issue slot
+    // (+1) + JOIN's 2-cycle shadow bubble (+2) -- irreducible even though
+    // JOIN never redirects here (it always enters the shadow at issue, spec
+    // sec 2.6 policy note 4). A 0-cycle-stubbed JOIN shadow would collapse
+    // this to a 2-cycle delta, not 4 -- this is the timing-sensitive
+    // assertion (values alone would pass trivially under the oracle: the
+    // architectural result is identical either way).
+    CHECK(inst_next->issue_cycle - bare_next->issue_cycle == 4);
+
+    CHECK(instrumented.stats.branch_flushes == 0);
+    CHECK(instrumented.stats.branch_mispredictions == 0);
+    CHECK(bare.stats.branch_flushes == 0);
+}
+
+TEST_CASE("RefTrace F1 negative control: uniform runtime condition through a "
+          "divergence-CAPABLE binary produces zero flushes, guarding against "
+          "divergence machinery leaking into uniform execution",
+          "[reftrace][divergence]") {
+    // Reuses build_f1_shape() -- the EXACT same divergence-capable binary as
+    // the F1 test above (CSRRS lane_id feeding a genuinely per-lane BLT,
+    // SETRPC-armed, JOIN-terminated) -- with threshold=0 so BLT(lane_id<0)
+    // is uniformly false for all 32 lanes. This is a stronger guard-rail
+    // than F2 alone: F2's uniformity is baked in by construction (kernel_args
+    // never vary by lane), whereas this exercises the ACTUAL taken_mask==0
+    // classifier path on a genuine per-lane CSR read that simply happens to
+    // agree everywhere.
+    PipeRun r(1);
+    r.config.kernel_args[1] = 0;  // x2 = 0 -> BLT(lane_id<0) always false
+    r.run(build_f1_shape());
+
+    CHECK(r.stats.branch_flushes == 0);
+    CHECK(r.stats.branch_mispredictions == 0);
+
+    const WbRec* next = r.first(0, 13);
+    REQUIRE(next);
+    CAPTURE(next->issue_cycle);
+
+    // BLT still READS x1 (rs1) as its own operand even though it resolves
+    // not-taken -- the RAW dependency on CSRRS's write is about the operand
+    // read, not the branch direction, so T_br=7 here too (see the F1 test's
+    // comment / build_f1_shape()'s comment for the derivation). Expected via
+    // the same +3/+1 "correct resolve" formula used throughout this file:
+    // CSRRS@3, SETRPC@4, BLT(T_br=7, correct, uniform not-taken) ->
+    // "if A"@T_br+3=10 -> "if B"@11 -> JAL@12 -> JOIN(empty stack, no-op)
+    // @JAL_issue+3=15 -> "next"@JOIN_issue+3=18 (stamped 20).
+    CHECK(next->issue_cycle == 20);
+
+    // Cross-check against F2's OWN instrumented number. F2's BLT reads x1
+    // from kernel_args (pre-existing state that was never "issued" by a
+    // dynamic instruction), so it has NO RAW wait at all and matches the
+    // doc's literal T_br=4; this skeleton's BLT reads a CSRRS-produced x1
+    // and is RAW-bound to CSRRS_issue+4=7, three cycles later than F2's
+    // T_br=4. That +3 is the entire structural difference between the two
+    // skeletons (one mandatory setup instruction, whose consumer must wait
+    // out the full scoreboard latency rather than just occupy an issue
+    // slot); confirming it holds exactly is the guard against divergence
+    // machinery leaking ANY extra overhead beyond that difference into an
+    // otherwise-uniform run.
+    PipeRun f2(1);
+    f2.config.kernel_args[0] = 999;
+    f2.config.kernel_args[1] = 16;
+    f2.run(build_f2_instrumented());
+    const WbRec* f2_next = f2.first(0, 13);
+    REQUIRE(f2_next);
+    CAPTURE(f2_next->issue_cycle);
+    CHECK(next->issue_cycle == f2_next->issue_cycle + 3);
+}
+
+// ---------------------------------------------------------------------------
+// F3 -- nested 2-deep divergence. Stack pop-order/peak-depth is an
+// architectural (FunctionalModel) claim -- the timing model's WbRec stream
+// cannot observe it directly (JOIN/SETRPC/branches never write a GPRF
+// register), so this half drives FunctionalModel directly (mirrors
+// test_divergence_functional.cpp's established pattern). The doc explicitly
+// flags F3's absolute cycles as "spot," not exact, so the timing half below
+// checks branch_flushes plus a handful of the pinned relative offsets rather
+// than the full table.
+//
+// Program (outer if/else; inner if/else nested in the outer's not-taken
+// side): x1=lane_id; x2=16 (outer threshold, kernel_args[1]); x3=24 (inner
+// threshold, kernel_args[2]). To = lanes 0-15 (outer taken -> outer_else).
+// M&~To = lanes 16-31 continue into the inner region. Ti = lanes 16-23
+// (inner taken, within the active 16-31 -> inner_else). M&~To&~Ti = lanes
+// 24-31 (inner_if, the peak-narrowing region, mask depth 2).
+// ---------------------------------------------------------------------------
+TEST_CASE("RefTrace F3: nested 2-deep divergence -- stack pop-order and peak "
+          "depth (functional)",
+          "[reftrace][divergence]") {
+    SimConfig config;
+    config.num_warps = 1;
+    config.start_pc = 0;
+    config.kernel_args[1] = 16;  // x2 = outer threshold
+    config.kernel_args[2] = 24;  // x3 = inner threshold
+    FunctionalModel model(config);
+
+    std::vector<uint32_t> prog;
+    prog.push_back(CSRRS(1, isa::CSR_LANE_ID));           // 0: 0x00
+    size_t setrpc_o_idx = prog.size();
+    prog.push_back(0);                                     // 1: 0x04 SETRPC Jo (patched)
+    size_t blt_o_idx = prog.size();
+    prog.push_back(0);                                     // 2: 0x08 BLT outer (patched)
+    size_t setrpc_i_idx = prog.size();
+    prog.push_back(0);                                     // 3: 0x0c SETRPC Ji (patched)
+    size_t blt_i_idx = prog.size();
+    prog.push_back(0);                                     // 4: 0x10 BLT inner (patched)
+    prog.push_back(ADDI(14, 0, 1));                         // 5: 0x14 inner_if
+    size_t jal_i_idx = prog.size();
+    prog.push_back(0);                                     // 6: 0x18 j Ji (patched)
+    size_t inner_else_idx = prog.size();
+    prog.push_back(ADDI(15, 0, 2));                         // 7: 0x1c inner_else
+    size_t join_i_idx = prog.size();
+    prog.push_back(JOIN());                                 // 8: 0x20 JOIN(Ji)
+    size_t jal_o_idx = prog.size();
+    prog.push_back(0);                                      // 9: 0x24 j Jo (patched)
+    size_t outer_else_idx = prog.size();
+    prog.push_back(ADDI(16, 0, 3));                          // 10: 0x28 outer_else
+    size_t join_o_idx = prog.size();
+    prog.push_back(JOIN());                                  // 11: 0x2c JOIN(Jo)
+    prog.push_back(ADDI(17, 0, 4));                           // 12: 0x30 next
+    prog.push_back(ECALL());                                  // 13: 0x34
+
+    prog[setrpc_o_idx] = SETRPC(static_cast<int32_t>((join_o_idx - setrpc_o_idx) * 4));
+    prog[blt_o_idx] = BLT(1, 2, static_cast<int32_t>((outer_else_idx - blt_o_idx) * 4));
+    prog[setrpc_i_idx] = SETRPC(static_cast<int32_t>((join_i_idx - setrpc_i_idx) * 4));
+    prog[blt_i_idx] = BLT(1, 3, static_cast<int32_t>((inner_else_idx - blt_i_idx) * 4));
+    prog[jal_i_idx] = JAL(0, static_cast<int32_t>((join_i_idx - jal_i_idx) * 4));
+    prog[jal_o_idx] = JAL(0, static_cast<int32_t>((join_o_idx - jal_o_idx) * 4));
+
+    f_load_program(model, prog);
+    auto events = f_run_warp(model, 0);
+    REQUIRE_FALSE(model.is_panicked());
+    REQUIRE(events.size() == 16);
+
+    // Peak depth 2: while BOTH Eo and Ei are pushed, the active mask is the
+    // intersection of their complements (lanes 24-31) -- only possible if
+    // two entries are simultaneously in effect (a single-entry/overflowing
+    // stack could never produce this narrower mask).
+    CHECK(events[2].div_outcome == DivergenceOutcome::DIVERGE_PUSH);   // bne_o
+    CHECK(events[2].active_mask == F_FULL_MASK);
+    CHECK(events[4].div_outcome == DivergenceOutcome::DIVERGE_PUSH);   // bne_i
+    CHECK(events[4].active_mask == f_lane_mask(16, 31));
+    CHECK(events[5].active_mask == f_lane_mask(24, 31));  // inner_if: PEAK narrowing
+
+    // Pop order: Ei (inner, pushed second) merges FIRST (event 9), Eo
+    // (outer, pushed first) merges LAST (event 13) -- LIFO, not FIFO.
+    CHECK(events[7].div_outcome == DivergenceOutcome::JOIN_SWITCH);   // JOIN(Ji)#1
+    CHECK(events[7].active_mask == f_lane_mask(24, 31));
+    CHECK(events[8].active_mask == f_lane_mask(16, 23));              // inner_else
+    CHECK(events[9].div_outcome == DivergenceOutcome::JOIN_MERGE);    // JOIN(Ji)#2 -- Ei popped
+    CHECK(events[9].active_mask == f_lane_mask(16, 23));
+    CHECK(events[10].active_mask == f_lane_mask(16, 31));             // restored to M&~To
+
+    CHECK(events[11].div_outcome == DivergenceOutcome::JOIN_SWITCH);  // JOIN(Jo)#1
+    CHECK(events[11].active_mask == f_lane_mask(16, 31));
+    CHECK(events[12].active_mask == f_lane_mask(0, 15));               // outer_else
+    CHECK(events[13].div_outcome == DivergenceOutcome::JOIN_MERGE);   // JOIN(Jo)#2 -- Eo popped
+    CHECK(events[13].active_mask == f_lane_mask(0, 15));
+    CHECK(events[14].active_mask == F_FULL_MASK);                      // fully reconverged
+
+    for (uint32_t lane = 0; lane < 16; ++lane) {
+        CHECK(model.register_file().read(0, lane, 16) == 3);   // outer_else ran
+        CHECK(model.register_file().read(0, lane, 14) == 0);   // inner_if never ran
+        CHECK(model.register_file().read(0, lane, 15) == 0);   // inner_else never ran
+    }
+    for (uint32_t lane = 16; lane < 24; ++lane) {
+        CHECK(model.register_file().read(0, lane, 15) == 2);   // inner_else ran
+        CHECK(model.register_file().read(0, lane, 14) == 0);
+    }
+    for (uint32_t lane = 24; lane < 32; ++lane) {
+        CHECK(model.register_file().read(0, lane, 14) == 1);   // inner_if ran
+        CHECK(model.register_file().read(0, lane, 15) == 0);
+    }
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        CHECK(model.register_file().read(0, lane, 17) == 4);   // next: all lanes
+    }
+}
+
+TEST_CASE("RefTrace F3: nested 2-deep divergence -- spot timing "
+          "(branch_flushes and the pinned relative refill offsets)",
+          "[reftrace][divergence]") {
+    PipeRun r(1);
+    r.config.kernel_args[1] = 16;
+    r.config.kernel_args[2] = 24;
+
+    std::vector<uint32_t> prog;
+    prog.push_back(CSRRS(1, isa::CSR_LANE_ID));
+    size_t setrpc_o_idx = prog.size();
+    prog.push_back(0);
+    size_t blt_o_idx = prog.size();
+    prog.push_back(0);
+    size_t setrpc_i_idx = prog.size();
+    prog.push_back(0);
+    size_t blt_i_idx = prog.size();
+    prog.push_back(0);
+    prog.push_back(ADDI(14, 0, 1));  // inner_if
+    size_t jal_i_idx = prog.size();
+    prog.push_back(0);
+    size_t inner_else_idx = prog.size();
+    prog.push_back(ADDI(15, 0, 2));  // inner_else
+    size_t join_i_idx = prog.size();
+    prog.push_back(JOIN());
+    size_t jal_o_idx = prog.size();
+    prog.push_back(0);
+    size_t outer_else_idx = prog.size();
+    prog.push_back(ADDI(16, 0, 3));  // outer_else
+    size_t join_o_idx = prog.size();
+    prog.push_back(JOIN());
+    prog.push_back(ADDI(17, 0, 4));  // next
+    prog.push_back(ECALL());
+
+    prog[setrpc_o_idx] = SETRPC(static_cast<int32_t>((join_o_idx - setrpc_o_idx) * 4));
+    prog[blt_o_idx] = BLT(1, 2, static_cast<int32_t>((outer_else_idx - blt_o_idx) * 4));
+    prog[setrpc_i_idx] = SETRPC(static_cast<int32_t>((join_i_idx - setrpc_i_idx) * 4));
+    prog[blt_i_idx] = BLT(1, 3, static_cast<int32_t>((inner_else_idx - blt_i_idx) * 4));
+    prog[jal_i_idx] = JAL(0, static_cast<int32_t>((join_i_idx - jal_i_idx) * 4));
+    prog[jal_o_idx] = JAL(0, static_cast<int32_t>((join_o_idx - jal_o_idx) * 4));
+
+    r.run(prog);
+
+    const WbRec* inner_if = r.first(0, 14);
+    const WbRec* outer_else = r.first(0, 16);
+    const WbRec* next = r.first(0, 17);
+    REQUIRE(inner_if);
+    REQUIRE(outer_else);
+    REQUIRE(next);
+    CAPTURE(inner_if->issue_cycle, outer_else->issue_cycle, next->issue_cycle);
+
+    // Doc's F3 chain, with bne_o's T_bro corrected from the naive
+    // "+1 back-to-back" to the RAW-bound CSRRS_issue+4=7 (bne_o reads x1;
+    // see the F1 test's comment / build_f1_shape()'s comment for why this
+    // dominates over SETRPC's single intervening independent slot).
+    // bne_i, unlike bne_o, has NO additional RAW wait -- by the time it
+    // executes, CSRRS's write resolved many cycles earlier, so it issues
+    // back-to-back right after SETRPC Ji like an ordinary independent op:
+    // SETRPC Jo@4, bne_o(T_bro=7, RAW-bound) (DP2 flush) -> SETRPC Ji@12,
+    // bne_i@13 (DP2 flush) -> inner_if@18 (=bne_i+5) -> j Ji@19 ->
+    // JOIN(Ji)#1@22 (DP3 flush) -> inner_else@27 (=JOIN1+5) ->
+    // JOIN(Ji)#2@28 -> j Jo@31 -> JOIN(Jo)#1@34 (DP3 flush) ->
+    // outer_else@39 (=JOIN1_Jo+5) -> JOIN(Jo)#2@40 -> next@43 (stamped 45).
+    CHECK(inner_if->issue_cycle == 20);    // scheduler_issue 18, stamped +2
+    CHECK(outer_else->issue_cycle == 41);  // scheduler_issue 39, stamped +2
+    CHECK(next->issue_cycle == 45);        // scheduler_issue 43, stamped +2
+
+    // Two divergent branches (bne_o, bne_i) + two JOIN_SWITCHes = 4, exactly
+    // as the doc pins ("branch_flushes += 4"). The two JOIN_MERGEs and the
+    // two JALs contribute 0.
+    CHECK(r.stats.branch_flushes == 4);
+}
+
+TEST_CASE("RefTrace F4: two-warp interleave -- W1 absorbs W0's divergence "
+          "bubbles (total_cycles strictly less than the serial sum)",
+          "[reftrace][divergence]") {
+    constexpr uint32_t kChainLen = 20;
+    constexpr uint32_t kPoolBase = 21;
+    constexpr uint32_t kPoolSize = 8;
+
+    // ---- solo W0: the F1 divergent shape alone ---------------------------
+    PipeRun w0(1);
+    w0.config.kernel_args[1] = 16;
+    w0.run(build_f1_shape());
+    REQUIRE(w0.total_cycles > 0);
+
+    // ---- solo W1: the same independent ALU chain alone, no dispatch ------
+    std::vector<uint32_t> w1_solo_prog;
+    for (uint32_t i = 0; i < kChainLen; ++i)
+        w1_solo_prog.push_back(ADDI(kPoolBase + (i % kPoolSize), 0, static_cast<int32_t>(i)));
+    w1_solo_prog.push_back(ECALL());
+    PipeRun w1(1);
+    w1.run(w1_solo_prog);
+    REQUIRE(w1.total_cycles > 0);
+
+    // ---- combined: warp 0 takes the F1 shape, warp 1 takes the chain -----
+    // Dispatch on CSR_WARP_ID (warp-invariant within a warp -- always a
+    // UNIFORM_BRANCH, never divergent, never touches the divergence
+    // accounting the F1/F3 tests exercise).
+    std::vector<uint32_t> combined;
+    combined.push_back(CSRRS(9, isa::CSR_WARP_ID));
+    size_t beq_idx = combined.size();
+    combined.push_back(0);  // BEQ x9,x0,-> w0_path (patched)
+    for (uint32_t i = 0; i < kChainLen; ++i)
+        combined.push_back(ADDI(kPoolBase + (i % kPoolSize), 0, static_cast<int32_t>(i)));
+    size_t skip_idx = combined.size();
+    combined.push_back(0);  // JAL x0,-> ecall (patched, skips w0_path)
+    size_t w0_start = combined.size();
+    combined.push_back(CSRRS(1, isa::CSR_LANE_ID));
+    size_t setrpc_idx = combined.size();
+    combined.push_back(0);  // SETRPC -> join (patched)
+    size_t blt_idx = combined.size();
+    combined.push_back(0);  // BLT -> else (patched)
+    combined.push_back(ADDI(10, 0, 111));
+    combined.push_back(ADDI(11, 0, 222));
+    size_t jal_idx = combined.size();
+    combined.push_back(0);  // JAL -> join (patched)
+    size_t else_idx = combined.size();
+    combined.push_back(ADDI(12, 0, 333));
+    size_t join_idx = combined.size();
+    combined.push_back(JOIN());
+    combined.push_back(ADDI(13, 0, 444));
+    size_t ecall_idx = combined.size();
+    combined.push_back(ECALL());
+
+    combined[beq_idx] = BEQ(9, 0, static_cast<int32_t>((w0_start - beq_idx) * 4));
+    combined[skip_idx] = JAL(0, static_cast<int32_t>((ecall_idx - skip_idx) * 4));
+    combined[setrpc_idx] = SETRPC(static_cast<int32_t>((join_idx - setrpc_idx) * 4));
+    combined[blt_idx] = BLT(1, 2, static_cast<int32_t>((else_idx - blt_idx) * 4));
+    combined[jal_idx] = JAL(0, static_cast<int32_t>((join_idx - jal_idx) * 4));
+
+    PipeRun both(2);
+    both.config.kernel_args[1] = 16;
+    both.run(combined);
+    REQUIRE(both.total_cycles > 0);
+
+    CAPTURE(w0.total_cycles, w1.total_cycles, both.total_cycles);
+    // The core A7-style latency-hiding claim (spec sec 11 Principle 4)
+    // applied to divergence instead of a divide: running both warps
+    // together costs strictly less than the serial sum, because the
+    // round-robin scheduler (spec sec 4.3) fills W0's shadow/refill idle
+    // slots with W1's independent, branch-free chain. A timing model that
+    // didn't actually interleave (serialized warps instead of round-robin
+    // issuing) would produce combined >= w0 + w1. Paired with F1/F3's
+    // exact-cycle checks above (a 0-cycle-stubbed divergence unit would
+    // trivially satisfy this weaker inequality too).
+    CHECK(both.total_cycles < w0.total_cycles + w1.total_cycles);
+
+    // Warp 0's divergent path still reaches full reconvergence under
+    // interleaving (not just in isolation).
+    for (uint32_t lane = 0; lane < 16; ++lane) CHECK(both.reg(0, lane, 12) == 333);
+    for (uint32_t lane = 16; lane < 32; ++lane) CHECK(both.reg(0, lane, 10) == 111);
+    // Warp 1's chain ran every pool register to its final value.
+    for (uint32_t i = kChainLen - kPoolSize; i < kChainLen; ++i)
+        CHECK(both.reg(1, 0, kPoolBase + (i % kPoolSize)) == i);
+}
+
+// ---------------------------------------------------------------------------
+// F5 -- divergent loop-exit (lane-varying trip count). The reference's own
+// program abstracts away a loop-carried RAW dependency: "loop: ADD body;
+// SETRPC exit; bne notdone,loop" reads the just-written counter one
+// instruction later than the scoreboard's RAW latency allows, which would
+// stall the exit branch +2 cycles beyond what the doc's absolute numbers
+// assume. This is choice (a): a dependency-free F5-equivalent that keeps a
+// REAL per-lane trip count (lanes P=0-15 run 2 iterations, Q=16-31 run 1)
+// but pads the loop body with two independent filler instructions between
+// the counter write and SETRPC/branch, so the counter's consumer (the
+// backward branch) always lands on its natural back-to-back issue slot --
+// exactly at producer_issue+4, satisfying the RAW-clear requirement (spec
+// sec 4.2/A1) with zero extra stall. This restores the reference's
+// (implicit, idealized) assumption of a hazard-free loop body without
+// changing the DP2/DP3/P4-mispredict refill arithmetic under test.
+//
+// Because a real trip counter also needs a one-time per-lane init (CSRRS
+// lane_id -> SLT -> ADDI, itself a short RAW chain with its own, uninteresting
+// setup-only stalls), this test does NOT hand-derive an absolute cycle for
+// the loop's start. Instead it measures the first iteration's body-issue
+// cycle directly (B1, via its own WbRec) and asserts every subsequent cycle
+// as a DELTA from B1/B2 using the DP2/DP3/DP4/P4-mispredict formulas --
+// exactly the scenario's actual timing claims, without needing to predict
+// the setup chain's stall count by hand.
+// ---------------------------------------------------------------------------
+TEST_CASE("RefTrace F5: divergent loop-exit -- mask/stack walk (functional)",
+          "[reftrace][divergence]") {
+    SimConfig config;
+    config.num_warps = 1;
+    config.start_pc = 0;
+    config.kernel_args[1] = 16;  // x2 = threshold (P = lanes 0-15, 2 iters)
+    FunctionalModel model(config);
+
+    std::vector<uint32_t> prog;
+    prog.push_back(CSRRS(1, isa::CSR_LANE_ID));  // 0: x1 = lane_id
+    prog.push_back(SLT(4, 1, 2));                // 1: x4 = (lane_id < 16)
+    prog.push_back(ADDI(3, 4, 1));               // 2: x3 = 1 + x4 (remaining iters)
+    size_t loop_idx = prog.size();
+    prog.push_back(ADDI(3, 3, -1));               // 3: loop: x3 -= 1 (body)
+    prog.push_back(ADDI(8, 0, 1));                 // 4: filler1 (independent)
+    prog.push_back(ADDI(9, 0, 2));                 // 5: filler2 (independent)
+    size_t setrpc_idx = prog.size();
+    prog.push_back(0);                              // 6: SETRPC exit (patched)
+    size_t bne_idx = prog.size();
+    prog.push_back(0);                              // 7: BNE x3,x0,loop (patched)
+    size_t exit_idx = prog.size();
+    prog.push_back(JOIN());                         // 8: exit: JOIN
+    prog.push_back(ADDI(20, 0, 777));                // 9: next
+    prog.push_back(ECALL());                          // 10
+
+    prog[setrpc_idx] = SETRPC(static_cast<int32_t>((exit_idx - setrpc_idx) * 4));
+    prog[bne_idx] = BNE(3, 0, static_cast<int32_t>((loop_idx - bne_idx) * 4));
+
+    f_load_program(model, prog);
+    auto events = f_run_warp(model, 0);
+    REQUIRE_FALSE(model.is_panicked());
+
+    // Locate the events by decoded type/pc rather than a fixed index, since
+    // this walk is easier to read that way.
+    std::vector<size_t> bne_events, join_events, body_events;
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (events[i].decoded.type == InstructionType::BRANCH) bne_events.push_back(i);
+        if (events[i].decoded.type == InstructionType::JOIN) join_events.push_back(i);
+        if (events[i].pc == loop_idx * 4) body_events.push_back(i);
+    }
+    REQUIRE(bne_events.size() == 2);   // exactly 2 dynamic branch resolutions
+    REQUIRE(join_events.size() == 2);  // exit JOIN: SWITCH then MERGE
+    REQUIRE(body_events.size() == 2);  // exactly 2 loop iterations total
+
+    // iter1 body runs under the FULL mask (divergence hasn't happened yet).
+    CHECK(events[body_events[0]].active_mask == F_FULL_MASK);
+    // bne#1: DIVERGENT (mixed trip counts) -- pushes one entry, active
+    // narrows to Q (the exiting lanes fall through to the exit JOIN first).
+    CHECK(events[bne_events[0]].div_outcome == DivergenceOutcome::DIVERGE_PUSH);
+    CHECK(events[join_events[0]].div_outcome == DivergenceOutcome::JOIN_SWITCH);
+    CHECK(events[join_events[0]].active_mask == f_lane_mask(16, 31));  // Q at entry
+    // iter2 body runs ONLY under P (the continuing lanes) -- Q is parked.
+    CHECK(events[body_events[1]].active_mask == f_lane_mask(0, 15));
+    // bne#2: uniform (only P active, and all P lanes now agree: exit).
+    CHECK(events[bne_events[1]].div_outcome == DivergenceOutcome::UNIFORM_BRANCH);
+    CHECK(events[join_events[1]].div_outcome == DivergenceOutcome::JOIN_MERGE);
+    CHECK(events[join_events[1]].active_mask == f_lane_mask(0, 15));  // P at entry
+
+    // Fully reconverged tail.
+    CHECK(events.back().pc != 0);  // sanity: walk actually advanced
+    CHECK(model.register_file().read(0, 0, 20) == 777);
+    for (uint32_t lane = 0; lane < 32; ++lane)
+        CHECK(model.register_file().read(0, lane, 20) == 777);  // ALL lanes reconverged
+}
+
+TEST_CASE("RefTrace F5: divergent loop-exit -- key-cycle relative offsets "
+          "(DP2/DP3/P4-mispredict) and branch_flushes",
+          "[reftrace][divergence]") {
+    PipeRun r(1);
+    r.config.kernel_args[1] = 16;
+
+    std::vector<uint32_t> prog;
+    prog.push_back(CSRRS(1, isa::CSR_LANE_ID));
+    prog.push_back(SLT(4, 1, 2));
+    prog.push_back(ADDI(3, 4, 1));
+    size_t loop_idx = prog.size();
+    prog.push_back(ADDI(3, 3, -1));
+    prog.push_back(ADDI(8, 0, 1));
+    prog.push_back(ADDI(9, 0, 2));
+    size_t setrpc_idx = prog.size();
+    prog.push_back(0);
+    size_t bne_idx = prog.size();
+    prog.push_back(0);
+    size_t exit_idx = prog.size();
+    prog.push_back(JOIN());
+    prog.push_back(ADDI(20, 0, 777));
+    prog.push_back(ECALL());
+
+    prog[setrpc_idx] = SETRPC(static_cast<int32_t>((exit_idx - setrpc_idx) * 4));
+    prog[bne_idx] = BNE(3, 0, static_cast<int32_t>((loop_idx - bne_idx) * 4));
+
+    r.run(prog);
+
+    auto x3_writes = r.all(0, 3);
+    REQUIRE(x3_writes.size() == 3);  // init + iter1 body + iter2 body (P-lanes only)
+    const uint64_t b1 = x3_writes[1]->issue_cycle;  // iter1 body (mask M)
+    const uint64_t b2 = x3_writes[2]->issue_cycle;  // iter2 body (mask P only)
+    CAPTURE(b1, b2);
+
+    // DP2 + DP3 chain, anchored on the MEASURED first-iteration body cycle
+    // (sidesteps hand-deriving the one-time CSRRS->SLT->ADDI setup chain's
+    // own stall, which is not part of this scenario's claim): body(B1) ->
+    // filler1(B1+1) -> filler2(B1+2) -> SETRPC(B1+3) -> bne#1(B1+4, natural,
+    // no extra stall since the 2 fillers exactly satisfy the RAW-clear
+    // requirement) -> DIVERGENT flush -> JOIN(exit)#1 issues @ bne1+5 =
+    // B1+9 -> JOIN_SWITCH flush -> iter2 body issues @ JOIN1+5 = B1+14.
+    // This is the direct, timing-sensitive proof of the DP2+DP3 refill: a
+    // 0-cycle-stubbed flush (or a missing redirect) would make iter2's body
+    // issue back-to-back or not at all, never exactly 14 cycles later.
+    CHECK(b2 == b1 + 14);
+
+    const WbRec* next = r.first(0, 20);
+    REQUIRE(next);
+    CAPTURE(next->issue_cycle);
+    // iter2: body(B2) -> filler1'(B2+1) -> filler2'(B2+2) -> SETRPC'(B2+3)
+    // -> bne#2(B2+4, natural). bne#2 is a UNIFORM backward branch predicted
+    // taken (static direction predictor) but architecturally not-taken (the
+    // remaining P lanes now agree: exit) -- an ordinary P4 direction
+    // misprediction, +5 refill -> JOIN(exit)#2 issues @ bne2+5 = B2+9.
+    // JOIN_MERGE (no flush) -> reconverged "next" issues @ JOIN2+3 = B2+12.
+    CHECK(next->issue_cycle == b2 + 12);
+
+    // branch_flushes += 3: the divergent bne#1 (DP2), the JOIN_SWITCH (DP3),
+    // and the ordinary uniform loop-exit mispredict bne#2 (P4) -- exactly as
+    // the doc pins, regardless of the setup-chain's own (uninteresting)
+    // stall cost.
+    CHECK(r.stats.branch_flushes == 3);
+
+    // Only bne#2 (uniform, predicted-taken, actually not-taken) counts as a
+    // misprediction. bne#1 diverges (DIVERGE_PUSH): a divergent branch
+    // executes BOTH directions, so direction misprediction is meaningless
+    // for it and it credits branch_flushes only -- counting it would make
+    // the stat depend on branch direction (backward diverging branches
+    // predict taken, then get forced to the fall-through side first). This
+    // matches the doc's F5 narrative and trace_and_perf_counters.md
+    // ("divergence flushes are not conflated into branch_mispredictions").
+    CHECK(r.stats.branch_mispredictions == 1);
 }

@@ -398,9 +398,9 @@ uses the same field names; the text report groups them under labeled headings.
 | `barrier_arrivals` | `BARRIER` instructions issued — one per warp per barrier reached (§4.9). For a single all-warp barrier this equals the resident warp count; in an N-iteration loop it is N × warps. |
 | `barrier_releases` | Barrier release broadcasts — one each time every resident warp has arrived and the parked warps are freed. One per satisfied barrier (N for an N-iteration loop). |
 | `operand_collector_busy_cycles` | Cycles during which the operand collector was occupied. With the uniform single-cycle gather, every issued instruction occupies the collector for exactly one cycle (`TMMA` reads its weight base through the rd-field mux on the existing two source ports — no extra opcoll cycle). `BARRIER`, `TWAIT`, and `INVALID` are retired scheduler-side and never enter the collector. |
-| `branch_predictions` | Predictions scored (equal to branch/JAL/JALR completions). |
-| `branch_mispredictions` | Predictions whose direction/target disagreed with the execution result. |
-| `branch_flushes` | Fetch redirects caused by mispredictions. |
+| `branch_predictions` | Predictions scored (equal to branch/JAL/JALR completions). A `JOIN` (spec §2.6) is not counted here — it enters the branch shadow but has no predictor entry. |
+| `branch_mispredictions` | Predictions whose direction/target disagreed with the execution result. A **divergence** flush (a divergent branch or a `JOIN_SWITCH`, §2.6) is *not* counted here unless the static direction was also wrong — a mask-driven flush is not a direction misprediction. |
+| `branch_flushes` | Fetch redirects that flush the warp's instruction buffer. Includes ordinary mispredictions **and** the two divergence redirects (spec §2.6/§4.2): a **divergent conditional branch** (`DIVERGE_PUSH`, which always flushes to the fall-through because the active mask narrowed) and a **`JOIN_SWITCH`** (redirect to the parked group). Uniform branches and `SETRPC`/`JOIN_MERGE`/`JOIN_NOP` contribute no flush. On a divergence-free binary this equals the mispredict count exactly. |
 
 #### Per execution unit (`UnitStats { busy_cycles, instructions }`)
 
