@@ -291,6 +291,43 @@ std::vector<uint32_t> build_f1_shape() {
     };
 }
 
+// Phase 3 end-to-end skeleton: a genuinely divergent LOAD. x1 = lane_id;
+// x5 = lane_id*4 + 1024 (address, via MUL then ADDI); x2 = threshold
+// (kernel_args[1]); x4 = 4 (MUL multiplier, kernel_args[3]). Lanes >=
+// threshold fall through to the LW (the divergent memory op); lanes <
+// threshold take the else body (an unrelated register write, so there is no
+// WAW ambiguity on x10 -- only the LW ever writes it). The reconverged tail
+// reads x10, which can only issue once the scoreboard's pending bit on x10
+// clears -- i.e. once the LW's gather buffer actually retires its writeback.
+// The +1024 offset is deliberate: it pushes the active lanes' real addresses
+// onto line 8 (1024/128), strictly away from line 0 -- the line a freshly
+// default-constructed TraceEvent's mem_addresses[lane]==0 (an inactive
+// lane's untouched/"stale" slot) would fall on. This makes the
+// total_line_requests==1 check below genuinely discriminate a masked
+// residual seed (spec §5.2) from an unmasked one: an unmasked seed would
+// pull in the 16 (distinct-from-real) stale zero-addresses and require a
+// SECOND line request for line 0, not merge invisibly into line 8. Word-
+// index layout:
+//   0: CSRRS x1,lane_id   4: MUL x5,x1,x4      8: ADDI x5,x5,1024
+//   c: SETRPC join       10: BLT x1,x2,else   14: LW x10,0(x5)
+//  18: JAL join (skip else)  1c: else (x11=999)  20: JOIN
+//  24: ADD x13,x10,x0    28: ECALL
+std::vector<uint32_t> build_divergent_load_shape() {
+    return {
+        CSRRS(1, isa::CSR_LANE_ID),      // 0x00
+        MUL(5, 1, 4),                    // 0x04  x5 = lane_id * x4(=4)
+        ADDI(5, 5, 1024),                // 0x08  x5 += 1024 (push off line 0)
+        SETRPC(0x20 - 0x0c),             // 0x0c  arm rpc = join (0x20)
+        BLT(1, 2, 0x1c - 0x10),          // 0x10  lane_id < threshold -> else
+        LW(10, 5, 0),                    // 0x14  if-body: divergent load, addr=lane_id*4+1024
+        JAL(0, 0x20 - 0x18),             // 0x18  skip else -> join
+        ADDI(11, 0, 999),                // 0x1c  else-body (unrelated dest)
+        JOIN(),                          // 0x20  join
+        ADD(13, 10, 0),                  // 0x24  reconverged: RAW on x10
+        ECALL(),                         // 0x28
+    };
+}
+
 // F2's minimal skeleton (doc "Same binary as F1, but bne is uniform
 // not-taken"): NO CSRRS needed -- the doc's own abstraction assumes x1/x2
 // are already in registers, and since F2's condition is uniform by
@@ -1277,4 +1314,53 @@ TEST_CASE("RefTrace F5: divergent loop-exit -- key-cycle relative offsets "
     // matches the doc's F5 narrative and trace_and_perf_counters.md
     // ("divergence flushes are not conflated into branch_mispredictions").
     CHECK(r.stats.branch_mispredictions == 1);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 end-to-end: the memory-path mask mirror (coalescer residual seed
+// §5.2, gather-buffer completion §5.2.1, and the TimingModel snapshot's
+// fully_coalesced/WRITEBACK_WAIT mirrors around build_cycle_snapshot()'s
+// ~1139/~1190 checks) reached through a REAL divergent kernel driven by
+// SETRPC/JOIN and a genuine per-lane branch, rather than a hand-built
+// DispatchInput/TraceEvent.
+// ---------------------------------------------------------------------------
+TEST_CASE("RefTrace/Phase3 end-to-end: a divergent LW retires via masked "
+          "gather completion, and its dependent instruction is not blocked "
+          "forever (divergent load never hangs, driven by a real kernel)",
+          "[reftrace][divergence][coalescing][gather_buffer]") {
+    PipeRun r(1);
+    r.config.kernel_args[1] = 16;  // x2 = threshold: lanes 0-15 -> else, lanes 16-31 -> LW
+    r.config.kernel_args[3] = 4;   // x4 = 4 (MUL multiplier: address = lane_id*4)
+    r.run(build_divergent_load_shape(), /*max_cycles=*/2000);
+
+    // Regression guard: if the gather buffer's completion check still gated
+    // on filled_count==WARP_SIZE (the pre-Phase-3 predicate) instead of
+    // popcount(expected_mask), the divergent LW -- only 16 lanes (16..31)
+    // are active for it -- would NEVER complete: its writeback would never
+    // reach the arbiter, x10's scoreboard-pending bit would never clear, and
+    // the dependent "ADD x13,x10,x0" could never issue (the ordinary RAW
+    // scoreboard gate, spec §8), so ECALL would never execute and the run
+    // would consume the entire max_cycles budget. Both WbRecs existing,
+    // well inside the budget, is therefore the load-bearing, non-oracle-
+    // carried signal -- the architectural register VALUE would be correct
+    // under the functional-model oracle even if the timing model hung.
+    const WbRec* load_wb = r.first(0, 10);
+    const WbRec* dependent_wb = r.first(0, 13);
+    REQUIRE(load_wb);
+    REQUIRE(load_wb->source_unit == ExecUnit::LDST);
+    REQUIRE(dependent_wb);
+    REQUIRE(r.total_cycles < 500);  // nowhere near the 2000-cycle hang budget
+
+    // The mirrored fully_coalesced/histogram accounting (spec §5.2): all 16
+    // active lanes' addresses (lane_id*4 + 1024 for lane_id in [16,31], i.e.
+    // byte offsets 1088..1148) fall within the single 128-byte line 8, so
+    // the coalescer issues exactly ONE line request for this, the kernel's
+    // only load. This genuinely discriminates a masked residual seed from a
+    // leaked (unmasked) one: an unmasked seed would additionally pull in
+    // lanes 0-15's untouched TraceEvent.mem_addresses slots (default 0,
+    // line 0 -- see build_divergent_load_shape()'s comment for why the
+    // +1024 offset makes this separation deliberate) and require a SECOND
+    // line request, so total_line_requests would read 2, not 1.
+    REQUIRE(r.stats.unique_lines_histogram[0] == 1);
+    REQUIRE(r.stats.total_line_requests == 1);
 }

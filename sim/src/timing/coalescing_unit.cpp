@@ -37,8 +37,11 @@ uint32_t leader_match_mask(const std::array<uint32_t, WARP_SIZE>& addresses,
 } // namespace
 
 uint32_t unique_line_count(const std::array<uint32_t, WARP_SIZE>& addresses,
-                           uint32_t line_size) {
-    uint32_t remaining = 0xFFFFFFFFu;
+                           uint32_t line_size, uint32_t active_mask) {
+    // Seeded from the caller's active mask (§2.6) instead of a hardcoded
+    // all-lanes value: inactive lanes carry stale addresses and must not
+    // contribute a line to the count.
+    uint32_t remaining = active_mask;
     uint32_t lines = 0;
     while (remaining != 0) {
         uint32_t leader;
@@ -112,22 +115,28 @@ void CoalescingUnit::evaluate() {
         processing_.set_next(true);
 
         // Leader-election coalescing: initialize the residual lane mask to
-        // all 32 lanes. The per-cycle drain (Steps 1 and 3) issues one line
-        // request per unique line, clearing matched lanes on cache accept.
+        // the warp's active mask (§2.6) -- an inactive lane carries a stale
+        // address from a divergent instruction and must generate no line
+        // request or MSHR allocation. The per-cycle drain (Steps 1 and 3)
+        // issues one line request per unique line, clearing matched lanes on
+        // cache accept.
         const auto& entry = current_entry_.next();
-        residual_mask_.set_next(0xFFFFFFFFu);
+        residual_mask_.set_next(entry.trace.active_mask);
 
         // Record the unique-lines-per-access histogram. The number of unique
         // 128-byte lines determines how many cycles this warp will occupy the
-        // coalescer (1 fully coalesced .. 32 fully scattered).
-        uint32_t unique_lines = unique_line_count(entry.trace.mem_addresses, line_size_);
+        // coalescer (1 fully coalesced .. popcount(active_mask) fully
+        // scattered). Seeded from the same active mask as residual_mask_
+        // above so the histogram/stat and the actual drain cannot drift.
+        uint32_t unique_lines = unique_line_count(entry.trace.mem_addresses, line_size_,
+                                                  entry.trace.active_mask);
         stats_.unique_lines_histogram[unique_lines - 1]++;
         stats_.total_line_requests += unique_lines;
 
         if (entry.is_load) {
             gather_file_.claim(entry.warp_id, entry.dest_reg,
                                entry.trace.pc, entry.issue_cycle,
-                               entry.trace.decoded.raw);
+                               entry.trace.decoded.raw, entry.trace.active_mask);
         }
     }
 

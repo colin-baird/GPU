@@ -25,7 +25,8 @@ bool LoadGatherBufferFile::current_busy(uint32_t warp_id) const {
 }
 
 void LoadGatherBufferFile::claim(uint32_t warp_id, uint8_t dest_reg, uint32_t pc,
-                                 uint64_t issue_cycle, uint32_t raw_instruction) {
+                                 uint64_t issue_cycle, uint32_t raw_instruction,
+                                 uint32_t active_mask) {
     // REGISTERED claim. Writes only into the staged claim_request_;
     // gather_file_.evaluate() at the next tick reads the committed
     // claim_request_ (after commit flips next -> current) and applies the
@@ -41,6 +42,7 @@ void LoadGatherBufferFile::claim(uint32_t warp_id, uint8_t dest_reg, uint32_t pc
     req.pc = pc;
     req.issue_cycle = issue_cycle;
     req.raw_instruction = raw_instruction;
+    req.active_mask = active_mask;
     // claim() does NOT touch the shared port-claim flag — arbitration is
     // owned at the LoadGatherBufferFile level (single physical extraction
     // port per spec §5.3). A fresh claim does not imply a port write; the
@@ -120,6 +122,11 @@ void LoadGatherBufferFile::evaluate() {
         buf.pc = req.pc;
         buf.issue_cycle = req.issue_cycle;
         buf.raw_instruction = req.raw_instruction;
+        // Latch the active mask (§2.6) at claim time -- completion for this
+        // buffer is filled_count == popcount(expected_mask), not
+        // filled_count == WARP_SIZE, so a divergent load's inactive lanes
+        // (which never receive a fill) do not block retirement.
+        buf.expected_mask = req.active_mask;
 
         // Drive the per-warp "claim applied this cycle" bit. Coalescing's
         // current_busy(warp_id) reads (committed[warp].busy || wire[warp]).
@@ -172,9 +179,10 @@ void LoadGatherBufferFile::commit() {
     //
     // A completed load whose architectural destination is x0 writes nothing —
     // the GPRF write is a nop (spec §8). The load still executed in full (it
-    // claimed a buffer, accessed the cache/memory, and assembled all 32 lanes),
-    // but its result must NOT be presented to the writeback arbiter: doing so
-    // would occupy the shared writeback port for a write that does nothing.
+    // claimed a buffer, accessed the cache/memory, and assembled every active
+    // lane, §2.6), but its result must NOT be presented to the writeback
+    // arbiter: doing so would occupy the shared writeback port for a write
+    // that does nothing.
     // So drop the completed x0 buffer right here — free the slot in the
     // about-to-be-committed copy exactly as a release would, but WITHOUT
     // advancing the round-robin pointer (x0 loads never compete for the port,
@@ -186,7 +194,13 @@ void LoadGatherBufferFile::commit() {
     // reservation has to be reconciled.
     bool any_full = false;
     for (auto& buf : buffers_.next_mut()) {
-        if (!(buf.busy && buf.filled_count == WARP_SIZE)) {
+        // Completion is filled_count == popcount(expected_mask) (§2.6), not
+        // filled_count == WARP_SIZE: a divergent load's inactive lanes never
+        // receive a fill, so gating on WARP_SIZE would hang the warp forever.
+        // A uniform load has expected_mask == 0xFFFFFFFFu, so popcount == 32
+        // and this is bit-identical to the pre-divergence check.
+        if (!(buf.busy &&
+              buf.filled_count == static_cast<uint32_t>(__builtin_popcount(buf.expected_mask)))) {
             continue;
         }
         if (buf.dest_reg == 0) {
@@ -241,7 +255,11 @@ WritebackEntry LoadGatherBufferFile::consume_result() {
     for (uint32_t i = 0; i < num_warps_; ++i) {
         uint32_t idx = (rr + i) % num_warps_;
         const auto& buf = current_buffers[idx];
-        if (buf.busy && buf.filled_count == WARP_SIZE) {
+        // Completion is filled_count == popcount(expected_mask) (§2.6) --
+        // see the mirror check in commit() above and in TimingModel's trace
+        // snapshot for the rationale.
+        if (buf.busy &&
+            buf.filled_count == static_cast<uint32_t>(__builtin_popcount(buf.expected_mask))) {
             WritebackEntry wb;
             wb.valid = true;
             wb.warp_id = idx;

@@ -37,18 +37,21 @@ uint32_t DivideUnit::compute_iterations(const DispatchInput& input) {
     // standard sequential (restoring/non-restoring) FSM divider that starts at
     // the dividend's most-significant set bit and emits one quotient bit per
     // cycle down to bit 0. The iteration count is therefore the number of
-    // significant dividend bits and is DIVISOR-INDEPENDENT. All 32 lanes are
-    // active (the spec has no divergence). For each lane:
+    // significant dividend bits and is DIVISOR-INDEPENDENT. Only ACTIVE lanes
+    // (§2.6) participate in the max-iterations reduction -- an inactive
+    // lane's dividend is stale and must not lengthen the operation. For each
+    // active lane:
     //   iters = msb(|dividend|) + 1            (dividend's significant-bit count)
     //   dividend == 0 -> 1                      (msb_index(0)==0, so 0+1==1)
     // Div-by-zero is NOT special-cased here: a divisor-independent FSM iterates
     // over the dividend regardless, and the architectural RV32M result (-1 /
     // dividend) is produced by the functional model, not by this timing count.
-    // The per-warp count is clamp(max over lanes, 1, kMaxDivideIterations).
+    // The per-warp count is clamp(max over active lanes, 1, kMaxDivideIterations).
     const bool is_signed = (input.decoded.muldiv_op == MulDivOp::DIV ||
                             input.decoded.muldiv_op == MulDivOp::REM);
     uint32_t warp_iters = 1;
     for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
+        if (!((input.trace.active_mask >> lane) & 1u)) continue;
         const uint32_t raw_dividend = input.trace.div_dividend[lane];
         const uint64_t dividend_mag =
             is_signed ? signed_magnitude(raw_dividend) : raw_dividend;

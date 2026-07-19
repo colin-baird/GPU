@@ -238,6 +238,57 @@ TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divid
     latency_to_result(div, mixed(), 32);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3 warp-divergence test: compute_iterations skips INACTIVE lanes
+// (spec §4.6/§3 -- "Only ACTIVE lanes participate in the max-iterations
+// reduction -- an inactive lane's dividend is stale and must not lengthen
+// the operation").
+// ---------------------------------------------------------------------------
+
+TEST_CASE("DivideUnit: compute_iterations skips INACTIVE lanes -- a worst-"
+          "case dividend in an inactive lane does not lengthen the op",
+          "[divide][timing][divergence]") {
+    // Active lanes 0..30 all carry dividend 3 (msb(3)=1 -> 2 iterations);
+    // lane 31 is given the worst-case dividend INT32_MIN (msb=31 -> 32
+    // iterations, the clamp ceiling) but is EXCLUDED from the active mask.
+    auto build = [](uint32_t mask) {
+        auto in = make_div_input(MulDivOp::DIV, /*dividend=*/3, /*divisor=*/1);
+        in.trace.div_dividend[31] = 0x80000000u; // INT32_MIN
+        in.trace.active_mask = mask;
+        return in;
+    };
+
+    // Masked case: lane 31 inactive -> max over ACTIVE lanes is msb(3)+1=2.
+    // Would-fail-if-stubbed check: an implementation that scanned all 32
+    // lanes regardless of active_mask would read 32 here instead of 2.
+    {
+        Stats stats;
+        DivideUnit div(stats);
+        div.accept(build(0x7FFFFFFFu), 0); // lanes 0..30 active, lane 31 inactive
+        div.commit();
+        REQUIRE(div.current_cycles_remaining() == 2);
+    }
+
+    // Contrast: full mask includes lane 31 -> max becomes 32. Proves the
+    // masked result above is genuinely mask-driven, not a property of the
+    // dividend array alone.
+    {
+        Stats stats;
+        DivideUnit div(stats);
+        div.accept(build(0xFFFFFFFFu), 0);
+        div.commit();
+        REQUIRE(div.current_cycles_remaining() == 32);
+    }
+
+    // Cross-check the surfaced-result timing for the masked (short) case:
+    // negative-space -- the result must appear at cycle 2, not 32 (and not
+    // hang, if the mask were leaked as an ineligibility flag rather than an
+    // iteration-count filter).
+    Stats stats2;
+    DivideUnit div2(stats2);
+    latency_to_result(div2, build(0x7FFFFFFFu), 2);
+}
+
 TEST_CASE("DivideUnit: short divide does NOT report a result before its cycle", "[divide][timing]") {
     // Strong negative-space test that fails if divide were stubbed to 0 cycles.
     // 100/3 -> msb(100)+1 = 7 iterations. The result must be absent on cycles

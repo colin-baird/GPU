@@ -6,7 +6,7 @@
 namespace gpu_sim {
 
 uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
-                              uint32_t num_banks) {
+                              uint32_t num_banks, uint32_t active_mask) {
     // Iterative residual-mask loop, analog of CoalescingUnit's
     // leader_match_mask / unique_line_count pair but keyed on bank instead of
     // 128-byte cache line. Each iteration serves at most one DISTINCT word
@@ -20,8 +20,16 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
     assert(num_banks > 0 && "bank_conflict_degree: num_banks must be > 0");
     assert((num_banks & (num_banks - 1)) == 0 &&
            "bank_conflict_degree: num_banks must be a power of two");
+    // The functional model guarantees active_mask != 0 for any executing
+    // instruction (§2.6) -- assert the assumption rather than handling a
+    // zero mask (which would never terminate the residual-mask loop below).
+    assert(active_mask != 0 &&
+           "bank_conflict_degree: active_mask must be non-zero");
     const uint32_t bank_mask = num_banks - 1;
-    uint32_t remaining = 0xFFFFFFFFu;
+    // Seeded from the caller's active mask instead of a hardcoded all-lanes
+    // value: inactive lanes carry stale addresses and must not contribute a
+    // word to any bank.
+    uint32_t remaining = active_mask;
     uint32_t cycles = 0;
     while (remaining != 0) {
         // For each bank: pick the lowest residual lane in that bank (the
@@ -195,7 +203,7 @@ void SharedMemoryUnit::evaluate() {
     pending_entry_.set_next(front);
     busy_.set_next(true);
     const uint32_t degree =
-        bank_conflict_degree(front.trace.mem_addresses, num_banks_);
+        bank_conflict_degree(front.trace.mem_addresses, num_banks_, front.trace.active_mask);
     cycles_remaining_.set_next(bram_latency_cycles_ + degree);
 
     // Per-op stats (recorded once at pop). The histogram index is degree - 1
@@ -207,8 +215,10 @@ void SharedMemoryUnit::evaluate() {
     } else {
         stats_.shared_mem_stores++;
     }
-    assert(degree >= 1 && degree <= WARP_SIZE &&
-           "bank_conflict_degree must be in [1, WARP_SIZE]");
+    const uint32_t active_lanes =
+        static_cast<uint32_t>(__builtin_popcount(front.trace.active_mask));
+    assert(degree >= 1 && degree <= active_lanes &&
+           "bank_conflict_degree must be in [1, popcount(active_mask)]");
     stats_.shared_mem_bank_conflicts += (degree - 1);
     stats_.shared_mem_conflict_histogram[degree - 1]++;
 }

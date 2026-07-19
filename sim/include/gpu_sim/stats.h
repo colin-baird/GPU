@@ -95,6 +95,8 @@ struct Stats {
     // lines, for N in 1..32: index 0 = fully coalesced (1 line), index 31 =
     // fully scattered (32 lines). total_line_requests is the sum of unique
     // lines over all accesses — the number of cache line requests issued.
+    // A divergent access (§2.6) counts only its ACTIVE lanes' lines; inactive
+    // lanes' stale addresses never contribute a line request.
     std::array<uint64_t, WARP_SIZE> unique_lines_histogram{};
     uint64_t total_line_requests = 0;
     uint64_t external_memory_reads = 0;
@@ -107,9 +109,10 @@ struct Stats {
     uint64_t gather_buffer_port_conflict_cycles = 0;
     // Completed loads whose destination register is x0. The load executed in
     // full (claimed a gather buffer, accessed the cache/memory, and assembled
-    // all 32 lanes), but writing x0 is a nop, so the completed gather buffer is
-    // dropped without being presented to the writeback arbiter — it occupies no
-    // writeback-port cycle. Counts one per such dropped load.
+    // every active lane, §2.6), but writing x0 is a nop, so the completed
+    // gather buffer is dropped without being presented to the writeback
+    // arbiter — it occupies no writeback-port cycle. Counts one per such
+    // dropped load.
     uint64_t loads_dropped_x0 = 0;
     uint64_t mshr_merged_loads = 0;
     uint64_t mshr_merged_stores = 0;
@@ -134,13 +137,15 @@ struct Stats {
     // Sum over warps of (bank_conflict_degree - 1), i.e. the EXTRA cycles
     // spent serializing bank conflicts beyond the 1-cycle conflict-free
     // baseline. A fully conflict-free / fully-broadcast access contributes 0;
-    // an all-same-bank distinct-words access contributes 31.
+    // an all-same-bank distinct-words access contributes 31. A divergent
+    // access (§2.6) computes degree over only its ACTIVE lanes; inactive
+    // lanes' stale addresses cannot inflate the conflict degree.
     uint64_t shared_mem_bank_conflicts = 0;
     // Bank-conflict-degree histogram. Index N-1 counts warp accesses whose
-    // degree (= max distinct words per bank, broadcast-aware) was exactly N,
-    // for N in 1..WARP_SIZE. Index 0 = fully coalesced/broadcast (degree 1),
-    // index 31 = worst-case 32-way conflict. Mirrors the shape of
-    // unique_lines_histogram.
+    // degree (= max distinct words per bank, broadcast-aware, over active
+    // lanes only) was exactly N, for N in 1..WARP_SIZE. Index 0 = fully
+    // coalesced/broadcast (degree 1), index 31 = worst-case 32-way conflict.
+    // Mirrors the shape of unique_lines_histogram.
     std::array<uint64_t, WARP_SIZE> shared_mem_conflict_histogram{};
 
     // Tensor core (weight-stationary systolic array orchestrator, spec sec

@@ -22,6 +22,12 @@ struct LoadGatherBuffer {
     uint32_t pc = 0;
     uint64_t issue_cycle = 0;
     uint32_t raw_instruction = 0;
+    // The load's active mask (§2.6), latched at claim time. Completion is
+    // filled_count == popcount(expected_mask), not filled_count == WARP_SIZE
+    // -- a divergent load's inactive lanes never receive a fill and must not
+    // block retirement. Defaults to all-ones so a uniform load is
+    // bit-identical to the pre-divergence WARP_SIZE check.
+    uint32_t expected_mask = 0xFFFFFFFFu;
 };
 
 // REGISTERED claim-request slot. Coalescing's claim() writes the staged
@@ -35,6 +41,9 @@ struct GatherClaimRequest {
     uint32_t pc = 0;
     uint64_t issue_cycle = 0;
     uint32_t raw_instruction = 0;
+    // The load's active mask (§2.6), forwarded to LoadGatherBuffer::expected_mask
+    // when the deferred claim is applied.
+    uint32_t active_mask = 0xFFFFFFFFu;
 };
 
 // REGISTERED buffer-release slot. consume_result() is a pure read of
@@ -88,9 +97,13 @@ public:
     // busy flag and metadata are applied at the next tick by evaluate()
     // reading the committed claim_request_. Coalescing's per-warp claim/use
     // protocol guarantees at most one claim per cycle (it processes one FIFO
-    // entry at a time), so a single-slot request is sufficient.
+    // entry at a time), so a single-slot request is sufficient. `active_mask`
+    // (§2.6) is latched into the claimed buffer's expected_mask, defining
+    // completion as filled_count == popcount(active_mask); defaults to
+    // all-ones for uniform (non-divergent) callers.
     void claim(uint32_t warp_id, uint8_t dest_reg, uint32_t pc,
-               uint64_t issue_cycle, uint32_t raw_instruction);
+               uint64_t issue_cycle, uint32_t raw_instruction,
+               uint32_t active_mask = 0xFFFFFFFFu);
 
     // Attempts to write `values` for the lanes selected by `lane_mask` into the
     // gather buffer for `warp_id`. Returns false iff another source already
@@ -119,9 +132,9 @@ public:
     // signal becomes active. Delegates to reset().
     void flush();
     // REGISTERED has-result. Returns the committed has_result_ flag (latched
-    // at commit when filled_count reaches WARP_SIZE for any buffer); the
-    // writeback arbiter and timing-model drain checks see committed state
-    // for this source.
+    // at commit when filled_count reaches popcount(expected_mask) for any
+    // buffer, §2.6); the writeback arbiter and timing-model drain checks see
+    // committed state for this source.
     bool current_has_result() const override { return has_result_.current(); }
     // Pure read of committed buffers_; stages a release into next_release_
     // which commit() applies.
@@ -207,9 +220,9 @@ private:
 
     // REGISTERED has-result flag. commit() recomputes it from the
     // about-to-be-committed buffer state (true iff any buffer has busy &&
-    // filled_count==WARP_SIZE), stages it via set_next, then commit_all()
-    // flips. The writeback arbiter reads it via current_has_result() ->
-    // has_result_.current().
+    // filled_count==popcount(expected_mask), §2.6), stages it via set_next,
+    // then commit_all() flips. The writeback arbiter reads it via
+    // current_has_result() -> has_result_.current().
     Reg<bool> has_result_;
 };
 

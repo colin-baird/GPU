@@ -481,3 +481,102 @@ TEST_CASE("LoadGatherBuffer: FILL wins port over same-cycle HIT", "[gather_buffe
     REQUIRE(buf.values[1] == 1000);
     REQUIRE(buf.filled_count == 2);
 }
+
+// ===========================================================================
+// Phase 3 warp-divergence tests: gather completion under a partial active
+// mask (spec §5.2.1 -- "completion is filled_count == popcount(expected_mask),
+// not filled_count == 32 ... a divergent load's inactive lanes are never
+// claimed a slot ... and so correctly never block completion"). This is the
+// "divergent load never hangs" regression: pre-Phase-3 code compared
+// filled_count against WARP_SIZE unconditionally, so a load claimed under a
+// partial mask (whose inactive lanes never receive a fill) would stay
+// incomplete forever.
+// ===========================================================================
+
+TEST_CASE("LoadGatherBuffer: a load claimed under a partial mask retires at "
+          "popcount(mask), not WARP_SIZE (divergent load never hangs)",
+          "[gather_buffer][divergence]") {
+    Stats stats;
+    LoadGatherBufferFile file(NUM_WARPS, stats);
+
+    // 8-lane mask (mirrors the "partial write populates only selected
+    // slots" test's mask shape above).
+    const uint32_t mask = (1u << 0) | (1u << 4) | (1u << 7) | (1u << 12) |
+                          (1u << 17) | (1u << 20) | (1u << 25) | (1u << 31);
+    file.claim(0, /*dest_reg=*/9, /*pc=*/0, /*issue_cycle=*/0, /*raw=*/0,
+              /*active_mask=*/mask);
+    // Apply REGISTERED claim (which now also latches expected_mask). Note
+    // evaluate() only stages the claim's effects into next_buffers_; a
+    // SUBSEQUENT commit() is what flips them into the committed buffer()
+    // view (mirrors the "partial write populates only selected slots" test's
+    // claim->commit->evaluate->write->commit sequencing above).
+    file.commit();
+    file.evaluate();
+    REQUIRE(file.current_busy(0));
+
+    auto values = make_values(500);
+    // Write exactly the masked lanes -- exactly what the coalescer's
+    // residual-mask-seeded drain (spec §5.2) would produce for a divergent
+    // load: inactive lanes never generate a line request, so they never
+    // reach try_write() at all.
+    REQUIRE(file.try_write(0, mask, values,
+                           LoadGatherBufferFile::GatherWriteSource::FILL));
+    file.commit();  // flips BOTH the claim's expected_mask and the fill into current
+
+    REQUIRE(file.buffer(0).expected_mask == mask);
+    // The regression: filled_count == popcount(mask) == 8, NOT 32, so
+    // completion must fire now. A revert to the pre-fix filled_count==
+    // WARP_SIZE check would leave current_has_result() false forever, since
+    // no more lanes will ever be written for this load.
+    REQUIRE(file.buffer(0).filled_count == 8);
+    REQUIRE(file.current_has_result());
+
+    // Inactive slots (not in mask) stay invalid -- they never claimed a
+    // value.
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        bool expected = (mask >> i) & 1u;
+        REQUIRE(file.buffer(0).slot_valid[i] == expected);
+    }
+
+    WritebackEntry wb = file.consume_result();
+    REQUIRE(wb.valid);
+    REQUIRE(wb.warp_id == 0);
+    REQUIRE(wb.dest_reg == 9);
+    file.commit();
+    REQUIRE_FALSE(file.current_busy(0)); // buffer released normally
+}
+
+TEST_CASE("LoadGatherBuffer: a full-mask (uniform) load still requires all "
+          "32 slots to complete (contrast)", "[gather_buffer][divergence]") {
+    Stats stats;
+    LoadGatherBufferFile file(NUM_WARPS, stats);
+
+    // Default active_mask == 0xFFFFFFFFu (uniform / non-divergent caller) --
+    // bit-identical to the pre-divergence WARP_SIZE check.
+    file.claim(0, /*dest_reg=*/9, 0, 0, 0);
+    file.commit();
+    file.evaluate();
+    REQUIRE(file.current_busy(0));
+
+    // Write the SAME 8-lane subset as the partial-mask test above.
+    const uint32_t mask = (1u << 0) | (1u << 4) | (1u << 7) | (1u << 12) |
+                          (1u << 17) | (1u << 20) | (1u << 25) | (1u << 31);
+    auto values = make_values(500);
+    REQUIRE(file.try_write(0, mask, values,
+                           LoadGatherBufferFile::GatherWriteSource::FILL));
+    file.commit();  // flips both the claim's expected_mask and the fill into current
+
+    REQUIRE(file.buffer(0).expected_mask == FULL_MASK);
+    // Unlike the divergent case above, 8 of 32 is NOT enough for a uniform
+    // (full-mask) load.
+    REQUIRE(file.buffer(0).filled_count == 8);
+    REQUIRE_FALSE(file.current_has_result());
+
+    // Fill the remaining 24 lanes; only now does completion fire.
+    const uint32_t remaining = ~mask;
+    REQUIRE(file.try_write(0, remaining, values,
+                           LoadGatherBufferFile::GatherWriteSource::FILL));
+    file.commit();
+    REQUIRE(file.buffer(0).filled_count == WARP_SIZE);
+    REQUIRE(file.current_has_result());
+}

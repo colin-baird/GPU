@@ -47,10 +47,13 @@ constexpr uint32_t kDefaultBramLatency = 1;
 
 // Build a SHLD/SHST AddrGenFIFOEntry directly from a per-lane address vector.
 // `is_load` selects SHLD vs SHST; `dest_reg` is the architectural rd (set to 0
-// to model x0-destined SHLD drops).
+// to model x0-destined SHLD drops). `active_mask` (spec §2.6) defaults to
+// all-ones (uniform / non-divergent); callers testing the masked
+// bank-conflict seed pass an explicit partial mask.
 AddrGenFIFOEntry make_shared_entry(uint32_t warp_id, uint8_t dest_reg,
                                    bool is_load,
-                                   const std::array<uint32_t, WARP_SIZE>& addrs) {
+                                   const std::array<uint32_t, WARP_SIZE>& addrs,
+                                   uint32_t active_mask = 0xFFFFFFFFu) {
     AddrGenFIFOEntry e;
     e.valid = true;
     e.warp_id = warp_id;
@@ -65,6 +68,7 @@ AddrGenFIFOEntry make_shared_entry(uint32_t warp_id, uint8_t dest_reg,
     e.trace.is_shared_load = is_load;
     e.trace.is_shared_store = !is_load;
     e.trace.mem_addresses = addrs;
+    e.trace.active_mask = active_mask;
     e.trace.decoded.rd = dest_reg;
     e.trace.decoded.has_rd = is_load;
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
@@ -238,6 +242,41 @@ TEST_CASE("bank_conflict_degree: degree is in [1, WARP_SIZE]", "[shared_memory]"
 }
 
 // ---------------------------------------------------------------------------
+// Phase 3 warp-divergence tests: masked bank-conflict seed (spec §5.7 --
+// "an inactive lane carries a stale address and is excluded from the
+// residual set entirely -- it contributes no word to any bank and cannot
+// inflate the conflict degree"). Note: bank_conflict_degree asserts
+// active_mask != 0 (the functional model guarantees this for any executing
+// instruction, §2.6) -- a zero-mask call is therefore an unrepresentable
+// input for this unit and is deliberately NOT exercised here.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("bank_conflict_degree: a partial mask ignores inactive lanes' "
+          "conflicting addresses (broadcast under mask vs conflict under full)",
+          "[shared_memory][divergence]") {
+    // Reuses the "broadcast merge happens BEFORE bank residual count" array
+    // from above: lanes 0..15 all read word 0 (bank 0); lanes 16..31 read
+    // DISTINCT words 32,64,...,512 (also bank 0). Under the FULL mask this
+    // is 17 distinct words on bank 0 (1 broadcast + 16 distinct) -> degree 17.
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t i = 0; i < 16; ++i) a[i] = 0;
+    for (uint32_t i = 16; i < 32; ++i) a[i] = ((i - 15) * 32) << 2;
+
+    // Under a mask that keeps ONLY the broadcast half (lanes 0-15, all
+    // reading word 0), the conflicting lanes 16-31 are excluded at the
+    // source entirely -- they contribute no word to bank 0 -- so the degree
+    // collapses to 1.
+    constexpr uint32_t BROADCAST_MASK = 0x0000FFFFu; // lanes 0-15
+    REQUIRE(bank_conflict_degree(a, 32, BROADCAST_MASK) == 1);
+
+    // Contrast: the SAME addresses under the full mask still give 17 -- the
+    // masked result above is genuinely mask-driven, not a property of the
+    // address pattern alone (would-fail-if-stubbed: an implementation that
+    // ignored active_mask would read 17 for the masked call too).
+    REQUIRE(bank_conflict_degree(a, 32, 0xFFFFFFFFu) == 17);
+}
+
+// ---------------------------------------------------------------------------
 // SharedMemoryUnit occupancy tests (claims 1, 11, 12).
 // ---------------------------------------------------------------------------
 
@@ -365,6 +404,37 @@ TEST_CASE("SharedMemoryUnit: SHLD occupancy with non-default bram_latency",
     REQUIRE(f4.unit.current_cycles_remaining() == 5);  // 4 + 1
 }
 
+TEST_CASE("SharedMemoryUnit: cycles_remaining / drain latency reflects the "
+          "masked conflict degree, not the full-mask degree",
+          "[shared_memory][timing][divergence]") {
+    // Same broadcast-vs-conflict address array used by the
+    // bank_conflict_degree masked-mask test above: masked (lanes 0-15 only)
+    // -> degree 1; full mask -> degree 17.
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t i = 0; i < 16; ++i) a[i] = 0;
+    for (uint32_t i = 16; i < 32; ++i) a[i] = ((i - 15) * 32) << 2;
+    constexpr uint32_t BROADCAST_MASK = 0x0000FFFFu;
+
+    // Masked case: degree 1 -> cycles_remaining = bram_lat(1) + 1 = 2. A
+    // would-fail-if-stubbed check: if the unit still seeded the drain with
+    // the full mask, this would read 18 instead.
+    {
+        ShUnitFixture f;
+        f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, BROADCAST_MASK));
+        f.tick();
+        REQUIRE(f.unit.busy());
+        REQUIRE(f.unit.current_cycles_remaining() == 2);
+    }
+    // Contrast, full mask: degree 17 -> cycles_remaining = 1 + 17 = 18.
+    {
+        ShUnitFixture f;
+        f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, 0xFFFFFFFFu));
+        f.tick();
+        REQUIRE(f.unit.busy());
+        REQUIRE(f.unit.current_cycles_remaining() == 18);
+    }
+}
+
 TEST_CASE("SharedMemoryUnit: SHST occupies cycles then frees, no writeback",
           "[shared_memory][timing]") {
     // Plan: "for a store, just occupies the cycles then releases." A SHST
@@ -481,6 +551,27 @@ TEST_CASE("SharedMemoryUnit: shared_mem_conflict_histogram[degree - 1] increment
         if (i == 0 || i == 7 || i == 31) continue;
         REQUIRE(f.stats.shared_mem_conflict_histogram[i] == 0);
     }
+}
+
+TEST_CASE("SharedMemoryUnit: conflict histogram indexes the masked degree, "
+          "not the full-mask degree", "[shared_memory][stats][divergence]") {
+    // Claim: the histogram/degree/drain-latency are all derived from the
+    // SAME masked bank_conflict_degree() call (spec §5.7's "single source of
+    // truth" contract), so the histogram bucket must track the masked
+    // degree, not what the full-mask degree would have been.
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t i = 0; i < 16; ++i) a[i] = 0;
+    for (uint32_t i = 16; i < 32; ++i) a[i] = ((i - 15) * 32) << 2;
+    constexpr uint32_t BROADCAST_MASK = 0x0000FFFFu;
+
+    ShUnitFixture f;
+    f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, BROADCAST_MASK));
+    f.tick(); // pop: degree computed and recorded at pop
+    // Masked degree 1 -> bucket[0]; the full-mask degree (17 -> bucket[16])
+    // must NOT have been touched.
+    REQUIRE(f.stats.shared_mem_conflict_histogram[0] == 1);
+    REQUIRE(f.stats.shared_mem_conflict_histogram[16] == 0);
+    REQUIRE(f.stats.shared_mem_bank_conflicts == 0); // degree-1 contributes 0
 }
 
 // ---------------------------------------------------------------------------

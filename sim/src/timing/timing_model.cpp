@@ -1130,14 +1130,16 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
             state = WarpTraceState::AT_REST;
             reason = WarpRestReason::WAIT_L1_WRITE_BUFFER;
         }
-        // coalesced_memory trace arg: true iff all 32 lanes alias the same
-        // 128-byte line (fully coalesced). Under leader-election the warp may
-        // touch several lines; this flag reports the fully-coalesced case for
-        // continuity with the prior schema. Shares unique_line_count() with
-        // the coalescer's histogram accounting so the two cannot drift.
+        // coalesced_memory trace arg: true iff all ACTIVE lanes (§2.6) alias
+        // the same 128-byte line (fully coalesced). Under leader-election the
+        // warp may touch several lines; this flag reports the fully-coalesced
+        // case for continuity with the prior schema. Shares unique_line_count()
+        // -- seeded with the same active mask -- with the coalescer's
+        // histogram accounting so the two cannot drift.
         bool fully_coalesced =
             unique_line_count(entry->trace.mem_addresses,
-                              config_.cache_line_size_bytes) == 1;
+                              config_.cache_line_size_bytes,
+                              entry->trace.active_mask) == 1;
         set_warp(entry->warp_id, state, reason, entry->trace.pc, entry->trace.decoded.raw,
                  ExecUnit::LDST, entry->dest_reg, entry->is_load || entry->is_store,
                  entry->is_load || entry->is_store ? entry->trace.mem_addresses[0] : 0,
@@ -1187,7 +1189,12 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     }
     for (uint32_t w = 0; w < gather_file_->num_buffers(); ++w) {
         const auto& buf = gather_file_->buffer(w);
-        if (buf.busy && buf.filled_count == WARP_SIZE) {
+        // Mirrors LoadGatherBufferFile's own completion predicate (§2.6):
+        // filled_count == popcount(expected_mask), not WARP_SIZE, so a
+        // divergent load's WRITEBACK_WAIT snapshot is reported once its
+        // active lanes are filled rather than never.
+        if (buf.busy &&
+            buf.filled_count == static_cast<uint32_t>(__builtin_popcount(buf.expected_mask))) {
             set_warp(w, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                      buf.pc, buf.raw_instruction, ExecUnit::LDST, buf.dest_reg);
         }

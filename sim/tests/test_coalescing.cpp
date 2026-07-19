@@ -19,8 +19,11 @@ constexpr uint32_t NUM_WARPS = 4;
 constexpr uint32_t MEM_LATENCY = 4;
 
 // Build a DispatchInput for a load instruction with given per-lane addresses.
+// `active_mask` (spec §2.6) defaults to all-ones (uniform / non-divergent);
+// callers testing the masked residual seed pass an explicit partial mask.
 DispatchInput make_load_dispatch(uint32_t warp_id, uint8_t dest_reg,
-                                 const std::array<uint32_t, WARP_SIZE>& addrs) {
+                                 const std::array<uint32_t, WARP_SIZE>& addrs,
+                                 uint32_t active_mask = 0xFFFFFFFFu) {
     DispatchInput input;
     input.warp_id = warp_id;
     input.pc = 0;
@@ -33,6 +36,7 @@ DispatchInput make_load_dispatch(uint32_t warp_id, uint8_t dest_reg,
     input.trace.is_load = true;
     input.trace.is_store = false;
     input.trace.mem_addresses = addrs;
+    input.trace.active_mask = active_mask;
     input.trace.decoded.rd = dest_reg;
     input.trace.decoded.has_rd = true;
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
@@ -43,8 +47,10 @@ DispatchInput make_load_dispatch(uint32_t warp_id, uint8_t dest_reg,
 }
 
 // Build a DispatchInput for a store with given per-lane addresses.
+// `active_mask` defaults to all-ones; see make_load_dispatch() above.
 DispatchInput make_store_dispatch(uint32_t warp_id,
-                                  const std::array<uint32_t, WARP_SIZE>& addrs) {
+                                  const std::array<uint32_t, WARP_SIZE>& addrs,
+                                  uint32_t active_mask = 0xFFFFFFFFu) {
     DispatchInput input;
     input.warp_id = warp_id;
     input.pc = 0;
@@ -55,6 +61,7 @@ DispatchInput make_store_dispatch(uint32_t warp_id,
     input.trace.is_load = false;
     input.trace.is_store = true;
     input.trace.mem_addresses = addrs;
+    input.trace.active_mask = active_mask;
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
         input.trace.mem_size[i] = 4;
         input.trace.store_data[i] = i;
@@ -728,4 +735,149 @@ TEST_CASE("Coalescing: occupancy equals unique-line count for an all-hit two-lin
     REQUIRE(f.stats.unique_lines_histogram[1] >= 1);
     (void)busy_cycles_with_work;
     (void)f.gather_file.consume_result();
+}
+
+// ===========================================================================
+// Phase 3 warp-divergence tests: masked residual seed (spec §5.2 -- "a lane
+// that is inactive at issue carries a stale address ... and must generate no
+// line request or MSHR allocation"). Each test binds to that clause.
+// ===========================================================================
+
+// Even lanes (active, mask 0x55555555) alias line 0; odd lanes (INACTIVE)
+// carry stale addresses on a DIFFERENT line (line 1). Only the active lanes'
+// line may generate a request.
+//
+// Would-fail-if-stubbed check: if the residual mask were still seeded
+// 0xFFFFFFFF (ignoring active_mask), a second MSHR for line 1 would appear
+// and total_line_requests would read 2, not 1; the gather buffer would also
+// wait forever for the 16 lanes that will never be written (see the gather-
+// buffer file's own regression test for that half of the claim).
+TEST_CASE("Coalescing: half-mask load generates a line request only for the "
+          "active lanes' line", "[coalescing][divergence]") {
+    CoalFixture f;
+
+    std::array<uint32_t, WARP_SIZE> addrs;
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        addrs[i] = (i % 2 == 0) ? (i * 4)              // even lanes -> line 0
+                                 : (LINE_SIZE + i * 4); // odd (inactive) -> line 1
+    }
+    constexpr uint32_t EVEN_MASK = 0x55555555u; // lanes 0,2,4,...,30
+    auto input = make_load_dispatch(0, 5, addrs, EVEN_MASK);
+    f.ldst.accept(input, 1);
+    settle_ldst(f.ldst, f.addr_gen_fifo);
+
+    // Pull: masked unique-line count is 1 (only line 0, from the 16 active
+    // lanes) -- the odd lanes' line-1 addresses are excluded at the source.
+    f.tick();
+    REQUIRE(f.stats.unique_lines_histogram[0] == 1);
+    REQUIRE(f.stats.total_line_requests == 1);
+    for (uint32_t n = 1; n < WARP_SIZE; ++n) {
+        REQUIRE(f.stats.unique_lines_histogram[n] == 0);
+    }
+
+    // Drive to the single MSHR allocation: exactly one MSHR, carrying the
+    // even-lane mask (not the full 32-bit mask), and the coalescer never
+    // issues a second request for the odd lanes' line.
+    for (uint32_t step = 0; step < 16 && f.cache.active_mshr_count() < 1; ++step) {
+        f.tick();
+    }
+    REQUIRE(f.cache.active_mshr_count() == 1);
+    const auto& mshrs = f.cache.mshrs();
+    uint32_t found_mask = 0;
+    uint32_t valid_count = 0;
+    for (uint32_t idx = 0; idx < mshrs.num_entries(); ++idx) {
+        const auto& e = mshrs.current_at(idx);
+        if (e.valid) { found_mask = e.lane_mask; ++valid_count; }
+    }
+    REQUIRE(valid_count == 1);
+    REQUIRE(found_mask == EVEN_MASK);
+
+    // Drain to completion: the gather buffer completes at
+    // popcount(EVEN_MASK)==16, not WARP_SIZE -- the mask-aware completion
+    // check exercised end-to-end through the real memory pipeline.
+    for (uint32_t step = 0;
+         step < 8 * MEM_LATENCY && !f.gather_file.current_has_result(); ++step) {
+        f.tick();
+    }
+    REQUIRE(f.gather_file.current_has_result());
+    REQUIRE(f.gather_file.buffer(0).filled_count == 16);
+}
+
+// Contrast case: the SAME addresses under a FULL mask touch two lines (even
+// lanes line 0, odd lanes line 1) -> 2 line requests, not 1. Proves the
+// half-mask test above is genuinely exercising the mask, not an address
+// pattern that happens to coalesce regardless.
+TEST_CASE("Coalescing: the same addresses under a full mask issue the larger "
+          "two-line request count (contrast)", "[coalescing][divergence]") {
+    CoalFixture f;
+
+    std::array<uint32_t, WARP_SIZE> addrs;
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        addrs[i] = (i % 2 == 0) ? (i * 4) : (LINE_SIZE + i * 4);
+    }
+    auto input = make_load_dispatch(0, 6, addrs, 0xFFFFFFFFu);
+    f.ldst.accept(input, 1);
+    settle_ldst(f.ldst, f.addr_gen_fifo);
+
+    f.tick();
+    REQUIRE(f.stats.unique_lines_histogram[1] == 1); // 2 lines
+    REQUIRE(f.stats.total_line_requests == 2);
+
+    for (uint32_t step = 0; step < 32 && f.cache.active_mshr_count() < 2; ++step) {
+        f.tick();
+    }
+    REQUIRE(f.cache.active_mshr_count() == 2);
+}
+
+// §5.2: "Because the store path drives its line requests off the same
+// residual-mask loop as loads, a divergent store's inactive lanes are
+// excluded automatically -- no separate mask plumbing is needed." A masked
+// store must never touch the inactive lanes' line.
+TEST_CASE("Coalescing: masked store never issues a line request for the "
+          "inactive lanes' line", "[coalescing][divergence]") {
+    CoalFixture f;
+
+    std::array<uint32_t, WARP_SIZE> addrs;
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        addrs[i] = (i % 2 == 0) ? (i * 4) : (LINE_SIZE + i * 4);
+    }
+    constexpr uint32_t EVEN_MASK = 0x55555555u;
+    auto input = make_store_dispatch(0, addrs, EVEN_MASK);
+    f.ldst.accept(input, 1);
+    settle_ldst(f.ldst, f.addr_gen_fifo);
+
+    f.tick();
+    REQUIRE(f.stats.unique_lines_histogram[0] == 1); // only line 0
+    REQUIRE(f.stats.total_line_requests == 1);
+
+    // Track whether line 1 (the inactive odd lanes' line) is EVER allocated
+    // an MSHR across the full drain -- it must not be.
+    bool line1_ever_seen = false;
+    for (uint32_t step = 0;
+         step < 64 && (!f.coal.is_idle() || !f.cache.is_idle());
+         ++step) {
+        f.tick();
+        const auto& mshrs = f.cache.mshrs();
+        for (uint32_t idx = 0; idx < mshrs.num_entries(); ++idx) {
+            const auto& e = mshrs.current_at(idx);
+            if (e.valid && e.cache_line_addr == 1) line1_ever_seen = true;
+        }
+    }
+    REQUIRE_FALSE(line1_ever_seen);
+    REQUIRE(f.stats.store_misses == 1);
+    REQUIRE(f.stats.total_line_requests == 1);
+
+    // Cross-check: a later FULL-mask load to line 1 still misses cleanly --
+    // proves line 1's cache state was never touched by the masked store (had
+    // the mask leaked and line 1 gotten installed/written, this probe would
+    // spuriously hit instead of missing).
+    std::array<uint32_t, WARP_SIZE> line1_addrs;
+    line1_addrs.fill(LINE_SIZE);
+    auto probe = make_load_dispatch(1, 7, line1_addrs, 0xFFFFFFFFu);
+    f.ldst.accept(probe, 2);
+    settle_ldst(f.ldst, f.addr_gen_fifo);
+    for (uint32_t step = 0; step < 16 && f.stats.load_misses == 0; ++step) {
+        f.tick();
+    }
+    REQUIRE(f.stats.load_misses == 1); // fresh miss, not a hit off a leaked write
 }

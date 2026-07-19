@@ -8,21 +8,28 @@
 
 namespace gpu_sim {
 
-// Number of bank-cycles a warp's 32 word accesses require under a 32-bank
-// scratchpad: the maximum (over banks) of the count of distinct word indices
-// that map to that bank. Lanes reading the SAME word are merged into one
-// access (broadcast), regardless of bank; lanes whose bank is already claimed
-// this cycle but whose word differs stay residual into the next cycle. This
-// is the single source of truth for the bank-conflict-driven serialization
-// cost -- shared by the SharedMemoryUnit per-warp drain, the conflict
-// histogram, and any trace-level "conflict-free" flag, so the three cannot
-// drift. Analog of unique_line_count() in coalescing_unit.h.
+// Number of bank-cycles a warp's ACTIVE-lane word accesses require under a
+// 32-bank scratchpad: the maximum (over banks) of the count of distinct word
+// indices that map to that bank. Lanes reading the SAME word are merged into
+// one access (broadcast), regardless of bank; lanes whose bank is already
+// claimed this cycle but whose word differs stay residual into the next
+// cycle. Inactive lanes (cleared in `active_mask`, §2.6) carry stale
+// addresses and are excluded entirely -- they contribute no word and cannot
+// inflate the conflict degree. This is the single source of truth for the
+// bank-conflict-driven serialization cost -- shared by the SharedMemoryUnit
+// per-warp drain, the conflict histogram, and any trace-level "conflict-free"
+// flag, so the three cannot drift. Analog of unique_line_count() in
+// coalescing_unit.h.
 //
 // `num_banks` must be a power of two and <= WARP_SIZE; the caller (the
 // SharedMemoryUnit and config validation) enforces both. Word index is
-// (byte_addr >> 2); bank index is word_idx & (num_banks - 1).
+// (byte_addr >> 2); bank index is word_idx & (num_banks - 1). `active_mask`
+// defaults to all-ones so a uniform (non-divergent) caller is bit-identical
+// to the pre-divergence behavior; it must be non-zero (the functional model
+// guarantees active_mask != 0 for any executing instruction, §2.6).
 uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
-                              uint32_t num_banks);
+                              uint32_t num_banks,
+                              uint32_t active_mask = 0xFFFFFFFFu);
 
 // Per-SM scratchpad backend. Pops one AddrGenFIFOEntry from the cross-stage
 // shared_mem_fifo_ at a time, runs the bank-parallel residual-mask drain

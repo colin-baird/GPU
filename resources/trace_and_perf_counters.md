@@ -204,8 +204,10 @@ Every warp slice carries a JSON `args` object with:
   `ldst`, `system`, `none`.
 - `branch_target` (uint, optional) — only when `branch_taken`.
 - `first_memory_address`, `coalesced_memory` (optional pair) — only when the
-  instruction has a memory address; `coalesced_memory` is true iff all 32 lanes
-  share a cache line.
+  instruction has a memory address; `coalesced_memory` is true iff all ACTIVE
+  lanes (spec §2.6) share a cache line — computed from `unique_line_count()`
+  seeded with the instruction's `active_mask`, so a fully-converged instruction
+  is the pre-divergence all-32-lanes check.
 
 #### Slice coalescing
 
@@ -426,14 +428,14 @@ report rows: `ALU`, `MUL`, `DIV`, `LD/ST`, `TLOOKUP`; JSON keys: `alu`, `mul`,
 | Hit rate (derived) | `100 × cache_hits / (cache_hits + cache_misses)`, emitted in the text report only. |
 | `mshr_stall_cycles` | Cycles the coalescer was unable to issue into a full MSHR file. |
 | `write_buffer_stall_cycles` | Cycles a store hit or store fill could not proceed because the write buffer was full. |
-| `unique_lines_histogram` | Per-access histogram of the number of unique 128-byte lines a memory access touched under leader-election coalescing. A `std::array<uint64_t, 32>` indexed by `unique-line-count - 1`: index 0 counts fully-coalesced accesses (1 line), index 31 counts fully-scattered accesses (32 lines). Incremented once per warp memory access when the coalescer pulls the batch. JSON emits this as a 32-element `unique_lines_histogram` array; the text report prints one line per non-empty bucket plus a total access count. |
-| `total_line_requests` | Sum of unique lines over all memory accesses — the total number of 128-byte cache line requests the coalescer issued. Equals `Σ (index+1) × unique_lines_histogram[index]`. |
+| `unique_lines_histogram` | Per-access histogram of the number of unique 128-byte lines a memory access touched under leader-election coalescing. A `std::array<uint64_t, 32>` indexed by `unique-line-count - 1`: index 0 counts fully-coalesced accesses (1 line), index 31 counts fully-scattered accesses (32 lines). Incremented once per warp memory access when the coalescer pulls the batch. A divergent access (spec §2.6) counts unique lines over only its ACTIVE lanes — the coalescer's residual mask seeds from `TraceEvent.active_mask`, so an inactive lane's stale address never contributes a line. JSON emits this as a 32-element `unique_lines_histogram` array; the text report prints one line per non-empty bucket plus a total access count. |
+| `total_line_requests` | Sum of unique lines over all memory accesses — the total number of 128-byte cache line requests the coalescer issued. Equals `Σ (index+1) × unique_lines_histogram[index]`. Inherits the same active-lane-only counting as `unique_lines_histogram`. |
 | `external_memory_reads` / `external_memory_writes` | Requests submitted to the external memory interface. |
 | `external_read_latency_total` / `external_read_latency_count` | Sum and count of submit→response cycles for completed external reads. Both backends populate these (FixedLatencyMemory adds `latency_` per completion; DRAMSim3Memory measures actual fabric-clock delta). The text report emits the derived average; used to calibrate the fixed-backend default against the DRAMSim3 backend. |
 | `total_load_latency` / `total_loads_completed` | Used to derive average load latency (`total_load_latency / total_loads_completed`), emitted in the text report. |
 | `gather_buffer_stall_cycles` | Cycles the coalescer stalled because the target warp's gather buffer was busy. |
 | `gather_buffer_port_conflict_cycles` | Cycles a HIT lost the gather-buffer write port to a same-cycle FILL. |
-| `loads_dropped_x0` | Completed loads whose destination is `x0`. The load executed in full (claimed a gather buffer, accessed cache/memory, assembled all 32 lanes), but writing `x0` is a nop, so the completed buffer is dropped without occupying a writeback-port cycle (never presented to the writeback arbiter). One per dropped load. |
+| `loads_dropped_x0` | Completed loads whose destination is `x0`. The load executed in full (claimed a gather buffer, accessed cache/memory, assembled every active lane, spec §2.6), but writing `x0` is a nop, so the completed buffer is dropped without occupying a writeback-port cycle (never presented to the writeback arbiter). One per dropped load. |
 | `mshr_merged_loads` / `mshr_merged_stores` | Secondary-MSHR allocations (same-line merges). |
 | `line_pin_stall_cycles` | Cycles a miss stalled because the target set was pinned by a different line. |
 | `secondary_drain_cycles` | Cycles spent draining dependent chains after a primary fill. |
@@ -448,8 +450,8 @@ report rows: `ALU`, `MUL`, `DIV`, `LD/ST`, `TLOOKUP`; JSON keys: `alu`, `mul`,
 |-------|---------|
 | `shared_mem_loads` | `SHLD` instructions consumed by the `SharedMemoryUnit` (one count per warp access on FIFO pop). |
 | `shared_mem_stores` | `SHST` instructions consumed by the `SharedMemoryUnit`. |
-| `shared_mem_bank_conflicts` | Sum over warp accesses of `(bank_conflict_degree - 1)` -- the *extra* cycles spent serializing bank conflicts beyond the 1-cycle conflict-free baseline. A fully conflict-free / fully-broadcast access adds 0; an all-same-bank distinct-words access adds 31. |
-| `shared_mem_conflict_histogram` | `std::array<uint64_t, 32>` indexed by `bank_conflict_degree - 1`: index 0 = conflict-free / fully-broadcast accesses (degree 1), index 31 = worst-case 32-way conflict (degree 32). Mirrors the shape of `unique_lines_histogram`. JSON emits this as a 32-element array; the text report prints one line per non-empty bucket plus a total access count. |
+| `shared_mem_bank_conflicts` | Sum over warp accesses of `(bank_conflict_degree - 1)` -- the *extra* cycles spent serializing bank conflicts beyond the 1-cycle conflict-free baseline. A fully conflict-free / fully-broadcast access adds 0; an all-same-bank distinct-words access adds 31. A divergent access (spec §2.6) computes degree over only its ACTIVE lanes -- `bank_conflict_degree`'s residual mask seeds from `TraceEvent.active_mask`, so an inactive lane's stale address cannot inflate the degree. |
+| `shared_mem_conflict_histogram` | `std::array<uint64_t, 32>` indexed by `bank_conflict_degree - 1`: index 0 = conflict-free / fully-broadcast accesses (degree 1), index 31 = worst-case 32-way conflict (degree 32, active lanes only). Mirrors the shape of `unique_lines_histogram`. JSON emits this as a 32-element array; the text report prints one line per non-empty bucket plus a total access count. |
 
 Scheduler `shared_mem_fifo_`-full stalls fold into the existing `scheduler_ldst_fifo_full_stall_cycles` counter (the gate is the same combined LDST FIFO-occupancy accounting; per-FIFO size and capacity are used per-issue but the stall is counted with one scalar today).
 

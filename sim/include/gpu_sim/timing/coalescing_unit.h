@@ -9,13 +9,17 @@
 
 namespace gpu_sim {
 
-// Number of unique `line_size`-byte lines a warp's 32 lane addresses touch
-// (1..WARP_SIZE), computed by the same leader-election grouping the coalescing
-// unit uses to issue line requests. Shared with the trace layer's
+// Number of unique `line_size`-byte lines a warp's ACTIVE lane addresses touch
+// (1..popcount(active_mask)), computed by the same leader-election grouping
+// the coalescing unit uses to issue line requests. Inactive lanes (cleared in
+// `active_mask`, §2.6) contribute no addresses and generate no line requests.
+// `active_mask` defaults to all-ones so a uniform (non-divergent) caller is
+// bit-identical to the pre-divergence behavior. Shared with the trace layer's
 // fully-coalesced flag (count == 1) so the histogram accounting and the trace
 // flag cannot drift apart.
 uint32_t unique_line_count(const std::array<uint32_t, WARP_SIZE>& addresses,
-                           uint32_t line_size);
+                           uint32_t line_size,
+                           uint32_t active_mask = 0xFFFFFFFFu);
 
 class CoalescingUnit : public RegisteredStage {
 public:
@@ -33,9 +37,11 @@ public:
         if (!processing_.current()) return std::nullopt;
         return current_entry_.current().warp_id;
     }
-    // Residual lane mask: lanes of the current warp not yet serviced. All
-    // 32 lanes set on pull, cleared per leader-elected line request as the
-    // cache accepts them; empty (0) means the warp is fully serviced.
+    // Residual lane mask: lanes of the current warp not yet serviced. Seeded
+    // from the warp's active mask (trace.active_mask, §2.6) on pull -- an
+    // inactive lane carries a stale address and must generate no line
+    // request -- and cleared per leader-elected line request as the cache
+    // accepts them; empty (0) means the warp is fully serviced.
     uint32_t residual_mask() const { return residual_mask_.current(); }
     const AddrGenFIFOEntry* current_entry() const {
         return processing_.current() ? &current_entry_.current() : nullptr;
