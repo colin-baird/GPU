@@ -691,6 +691,28 @@ bool TimingModel::tick() {
         panic_triggered_this_tick = true;
     }
 
+    // Functional-panic observation (spec sec 4.8.3). A fault the functional
+    // model detects at issue -- a uniform-only op under a partial mask (cause
+    // 0x3), a non-uniform JALR (0x4), a divergent branch past the stack depth
+    // (0x5), or a divergent branch with no armed SETRPC (0x6) -- latches
+    // FunctionalModel::is_panicked() but raises NO decode-level EBREAK request
+    // and does NOT retire the offending warp. Without observing it here the
+    // timing pipeline would spin forever on a never-retired warp (run(0) never
+    // returns). Drive the SAME panic FSM used for EBREAK so the SM drains and
+    // halts (STATUS.DONE/STATUS.PANIC) and the runner's end-of-run
+    // is_panicked() exit path fires. The functional model already latched the
+    // cause, so use the cause-preserving entry point (which skips the r31 read
+    // that EBREAK's trigger() performs). Registered observation, mirroring the
+    // EBREAK path: the fault was latched during last cycle's scheduler issue.
+    if (!panic_triggered_this_tick && !panic_->is_active() &&
+        func_model_.is_panicked()) {
+        panic_->trigger_functional(func_model_.panic_warp(),
+                                   func_model_.panic_pc(),
+                                   func_model_.panic_cause());
+        pending_panic_flush_.drive(true);
+        panic_triggered_this_tick = true;
+    }
+
     // -------------------------------------------------------------------
     // Tick discipline. See resources/timing_discipline.md for the full
     // contract.

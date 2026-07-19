@@ -503,6 +503,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         // marked spent, staying on the stack until the group returns to merge).
         bool did_switch = false;
         bool did_merge = false;
+        uint32_t merged_entries = 0;  // pops on the MERGE path (spec sec 2.6)
         while (!div_stack_[warp_id].empty() &&
                div_stack_[warp_id].back().rpc == pc) {
             DivStackEntry& top = div_stack_[warp_id].back();
@@ -516,12 +517,18 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             active_mask_[warp_id] = top.restore_mask;
             div_stack_[warp_id].pop_back();
             did_merge = true;
+            ++merged_entries;
         }
         if (did_switch) {
             evt.div_outcome = DivergenceOutcome::JOIN_SWITCH;
         } else if (did_merge) {
             evt.div_outcome = DivergenceOutcome::JOIN_MERGE;
             evt.div_next_pc = pc + 4;  // reconverged; fall through
+            // Stamp how many entries this merge drained so the timing model can
+            // charge the RAM-backed stack's one-cycle-per-pop cost (spec sec
+            // 2.6). Functional semantics are UNCHANGED -- the drain above is
+            // still atomic; this is a timing hint only.
+            evt.join_entries_drained = merged_entries;
         } else {
             // Top-of-stack rpc did not match (a skipped-SETRPC path legitimately
             // reaches another region's JOIN) or the stack is empty: no-op.

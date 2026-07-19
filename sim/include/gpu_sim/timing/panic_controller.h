@@ -13,6 +13,15 @@ public:
     PanicController(uint32_t num_warps, WarpState* warps, FunctionalModel& func_model);
 
     void trigger(uint32_t warp_id, uint32_t pc);
+    // Trigger the panic FSM for a fault the FUNCTIONAL model already detected
+    // and latched at issue -- a uniform-only op under a partial mask, a
+    // non-uniform JALR, a reconvergence-stack overflow, or a divergent branch
+    // with no armed SETRPC (spec sec 2.6 / 4.8.3). Unlike EBREAK (trigger()),
+    // the cause is already latched by FunctionalModel::execute(), so this entry
+    // point SKIPS the r31-read step (step 1) and starts the drain directly at
+    // step 2, preserving the latched cause for host diagnostics rather than
+    // clobbering it with an unrelated r31 value.
+    void trigger_functional(uint32_t warp_id, uint32_t pc, uint32_t cause);
     void evaluate();
     void reset();
 

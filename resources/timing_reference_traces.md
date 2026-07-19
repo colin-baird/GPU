@@ -877,12 +877,16 @@ resolution and the extended redirect request), and §4.7 (writeback), plus the
 **pinned divergence timing policy** recorded below. Single warp unless a scenario
 says otherwise; default `divergence_stack_depth = 32`.
 
-> **Status — clean-room, PRE-implementation (Phase 2).** Unlike Groups A–E, these
-> traces are written *before* the timing-model home for the mask/stack exists
-> (§2.6 "later-phase"; plan risk #3). They **pin the intended cycle behavior** for
-> the implementer to hit, and are **not yet measured** against the simulator — there
-> is no "resolution against the simulator" for Group F yet. A simulator mismatch at
-> any Group F cycle is a triage point, not automatically a reference error.
+> **Status — clean-room, transcribed and green (as of 2026-07-19).** These traces
+> were written *before* the timing-model home for the mask/stack existed (Phase 2)
+> and pinned the intended cycle behavior for the implementer to hit. They have
+> since been **transcribed into `sim/tests/test_reference_traces.cpp` (Group F,
+> `[reftrace][divergence]`) and measured green** against the simulator, exactly like
+> Groups A/B/D/E. F1–F5 matched their pinned cycles on the first measurement (F5's
+> absolute cycles carry the loop-carried-RAW annotation folded into the resolution
+> note below), and every flag at the end of this group is now resolved by the
+> shipped implementation — annotated inline. A residual Group F cycle mismatch would
+> now be a regression, not an unmeasured reference.
 
 **Semantics — v3 "armed-rpc"** (this supersedes any `SYNC`/`DIV`-two-entry stack
 description still present in spec §2.6 / §3, which is being rewritten concurrently;
@@ -1159,6 +1163,27 @@ Key issue cycles (per-iteration `SETRPC`): `body`@3, `SETRPC`@4, `bne#1`@5
 `bne#2`); peak stack depth **1**; only the *diverging* iteration pushes — the second
 (uniform) iteration touches the stack not at all.
 
+> **Resolution (against the simulator) — loop-carried-RAW correction.** The
+> absolute cycles just above (`body@3, SETRPC@4, bne#1@5`, i.e. `bne` at
+> `body+2`) silently assume a **hazard-free loop body**: they contradict this
+> document's own **A1 RAW primitive**, under which the `bne`, which reads the
+> counter the `body` just wrote, cannot issue until `producer_issue + 4`
+> (`body+4`), not `body+2`. The idealized numbers would therefore under-count the
+> exit branch by **+2 cycles** per iteration on the literal three-instruction
+> loop. The measured transcription (`RefTrace F5`,
+> `sim/tests/test_reference_traces.cpp`) restores the reference's *intended*
+> hazard-free assumption without changing any DP2/DP3/P4 refill arithmetic: it
+> pads the body with **two independent filler instructions** between the counter
+> write and `SETRPC`/`bne`, so the `bne` lands on its natural back-to-back slot at
+> exactly `body+4` — satisfying the RAW-clear with zero extra stall. With that
+> padding the relative chain the scenario actually claims holds exactly:
+> `bne#1 = body+4`, `JOIN#1 = bne#1+5` (DP2→DP3 refill), iter-2 `body = JOIN#1+5`,
+> `bne#2 = body+4`, `JOIN#2 = bne#2+5` (P4 mispredict), `next = JOIN#2+3` (DP4).
+> Because the setup chain (`CSRRS→SLT→ADDI`) has its own one-time RAW stalls, the
+> test anchors on the *measured* first-body cycle and asserts every later cycle as
+> a **delta**, rather than hand-deriving an absolute loop-start cycle. The `+2`
+> correction is folded in here so this section no longer contradicts A1.
+
 **Per-iteration `SETRPC` is benign under v3.** Because `SETRPC` only *arms* a
 register (no push), re-executing it every iteration merely re-writes `rpc = exit`;
 the stack never over-fills. (Under the earlier two-entry `SYNC`/`DIV` scheme a
@@ -1171,56 +1196,59 @@ triggering the multi-merge drain at loop exit — see flags.
 
 ### F — Ambiguities and policy flags to validate
 
-These are the points the timing implementer and the doc-auditor should scrutinize
-(pre-implementation, so all are *open* — none is yet resolved against the simulator):
+These were the points the timing implementer and the doc-auditor were asked to
+scrutinize. Every one is now **resolved by the shipped implementation** (Phase 2+),
+following the same P5/C precedent used for Groups C/E — the resolution is recorded
+inline rather than left open:
 
-1. **`SETRPC` arm-visibility sub-cycle (DP1).** Fixed to *armed at ALU resolve
-   `T+2`, visible `T+3`* (P4 mask/stack visibility). Correctness here relies only on
-   `SETRPC` sitting immediately before its branch (its resolve leads the branch's by
-   one cycle); a model that armed at issue rather than resolve would shift the
-   visibility cycle without breaking the ordering in these traces.
+1. **`SETRPC` arm-visibility sub-cycle (DP1).** **RESOLVED — matched.** Shipped as
+   *armed at ALU resolve, visible the next cycle* (P4 mask/stack visibility).
+   Correctness relies only on `SETRPC` sitting immediately before its branch (its
+   resolve leads the branch's by one cycle), and F1/F2 measured green on the pinned
+   cycles with that reading.
 2. **Divergent-branch flush when the redirect target equals the predicted
-   fall-through (F1, forward case).** The pinned policy flushes unconditionally
-   because the mask changes (policy note 3). A future optimization could re-stamp the
-   new mask onto the already-fetched in-flight instructions and **skip** the flush
-   (saving the DP2 5-cycle refill whenever the static direction was right). If the
-   implementation optimizes this, F1/F3/F5 cycle counts drop and that is a
-   *policy/spec* decision, not a reference bug.
-3. **Counter attribution.** These traces credit divergent branches and
-   `JOIN_SWITCH` to `branch_flushes`. Whether they *also* bump
-   `branch_mispredictions` (directionally F1's `bne` predicted correctly — it went
-   fall-through — yet still flushed) or a dedicated divergence counter
-   (`divergent_branches` / `divergence_flushes`, plus the active-lane-occupancy
-   counter used in F4) is a Phase-5 observability choice, **not pinned**. Recommend
-   separate divergence counters so a mask-driven flush is not conflated with a
-   direction misprediction.
-4. **`JOIN` always enters the shadow (DP4), even as a no-op.** The 2-cycle
-   single-warp bubble in F2 (and every `JOIN_MERGE`) follows from policy note 2
-   (`TOS` is unknown at issue, so `JOIN` must reserve the shadow like any branch). If
-   a design could prove a `JOIN` never redirects and skip the shadow, F2's overhead
-   drops to ~2 cycles. Flagged as a policy choice.
-5. **Multi-merge in one `JOIN` resolve (DP4).** When several same-`rpc` entries sit
-   on the stack (short-circuit `&&`/`||`; the F5 3-group case), one `JOIN_MERGE`
-   resolve pops **all** of them. The reference fixes this to a **single resolve
-   cycle** (all pops folded into the one ALU evaluate). Whether the hardware instead
-   takes one cycle per popped entry is **not pinned by spec prose** — this is the
-   sharpest sub-cycle ambiguity in the group and the most likely place for a
-   simulator to legitimately diverge. F1/F3/F5 as written never stack same-`rpc`
-   entries, so their absolute cycles are unaffected either way; only a multi-merge
-   workload would expose the choice.
-6. **Two-warp exact interleave (F4).** Spot only — the absolute issue schedule
-   depends on W1's chain length and the round-robin phase; the contracted invariant
-   is "W0's divergence bubbles are absorbed by W1," not a specific cycle.
+   fall-through (F1, forward case).** **RESOLVED — shipped flush-unconditionally.**
+   The implementation flushes on every `DIVERGE_PUSH` regardless of the static
+   direction (the mask changed, so the in-flight full-mask fetches are invalid) —
+   policy note 3, `ALUUnit::evaluate()`'s `diverged` path. The future
+   re-stamp-and-skip optimization remains a possible *policy/spec* change (it would
+   lower F1/F3/F5 cycle counts), not a reference bug.
+3. **Counter attribution.** **RESOLVED — as recommended (separate divergence
+   counters).** The implementation credits a divergent branch and a `JOIN_SWITCH` to
+   `branch_flushes` and to dedicated counters (`divergent_branches`,
+   `join_switches`, plus `join_merges`/`join_nops` and the active-lane-count trace
+   arg), and **never** bumps `branch_mispredictions` for a mask-driven flush — so a
+   divergence flush is not conflated with a direction misprediction. (F1's `bne`
+   predicted the direction correctly yet flushed, and does not count as a
+   mispredict; F5 confirms only the uniform loop-exit `bne` mispredicts.)
+4. **`JOIN` always enters the shadow (DP4), even as a no-op.** **RESOLVED — shipped
+   always-shadowed.** The scheduler treats `InstructionType::JOIN` as shadow-setting
+   (its top-of-stack outcome is unknown at issue), so every `JOIN` reserves the
+   shadow; F2's measured 2-cycle single-warp bubble on a no-op `JOIN` confirms it.
+   Skipping the shadow for a provably-non-redirecting `JOIN` remains a possible
+   future optimization.
+5. **Multi-merge in one `JOIN` resolve (DP4).** **RESOLVED — iterative, one cycle
+   per drained entry.** This was flagged as the sharpest sub-cycle ambiguity, and the
+   shipped model resolves it *against* the reference's original "single fold" guess:
+   the functional model drains all same-`rpc` spent entries atomically at execute and
+   stamps the count, and the timing model charges the RAM-backed stack's cost of
+   **one cycle per drained entry** — an N-entry `JOIN_MERGE` holds the ALU N−1 extra
+   cycles (spec §2.6/§4.2). F1/F3/F5 as written never stack same-`rpc` entries (every
+   merge is N=1), so their absolute cycles are **unaffected**; the
+   `RefTrace F5-multi` test constructs a 3-group ragged loop and measures the N=2
+   exit merge holding exactly one cycle longer than an N=1 control.
+6. **Two-warp exact interleave (F4).** **RESOLVED — spot invariant, matched.** Still
+   spot by nature (the absolute schedule depends on W1's chain length and the
+   round-robin phase); the contracted invariant "W0's divergence bubbles are absorbed
+   by W1" is asserted by the `RefTrace F4` test (`total_cycles` strictly below the
+   serial sum), not a specific cycle.
 
-**Spec-text conflict to report (do not resolve here).** The v3 armed-rpc semantics
-above conflict with the *currently-committed* spec text, which is being rewritten
-concurrently: spec §2.6 (lines ~197/216) describes a **two-entry** `SYNC`/`DIV`
-stack pushed by `SETRPC` and the branch ("a divergent region costs 2 stack
-entries"), and §3's parameter table (line ~236) lists `divergence_stack_depth = 16`
-"covers 8 nested regions." Under v3 a divergent region costs **1** entry and the
-default depth is **32** (covers 32 nested regions). These traces follow the pinned
-v3 policy; the spec-text reconciliation is the implementation agent's rewrite, not
-this document's to make.
+**Spec-text reconciliation — DONE.** The v3 armed-rpc semantics in this group are now
+the committed spec: §2.6 describes the single-entry armed-rpc scheme (a divergent
+region costs **1** stack entry, `SETRPC` never pushes), and §3's parameter table
+lists `divergence_stack_depth = 32` (each live entry parks ≥1 disjoint lane, so ≤31
+can ever be live). The earlier two-entry `SYNC`/`DIV` stack and the depth-16 "covers
+8 nested regions" text have been removed; no spec-text conflict remains.
 
 ---
 

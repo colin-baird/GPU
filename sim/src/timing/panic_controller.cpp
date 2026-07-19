@@ -24,6 +24,23 @@ void PanicController::trigger(uint32_t warp_id, uint32_t pc) {
     panic_cause_.set_next(0);
 }
 
+void PanicController::trigger_functional(uint32_t warp_id, uint32_t pc,
+                                         uint32_t cause) {
+    active_.set_next(true);
+    done_.set_next(false);
+    // Start at the drain step (2), NOT the r31-read step (1). A functional
+    // panic is detected inside FunctionalModel::execute() at issue, which has
+    // already read the offending architectural state and latched panic_cause_.
+    // There is no EBREAK r31 convention to reproduce here, so re-running step 1
+    // would only overwrite the real divergence cause with an unrelated r31
+    // value. Drain and halt otherwise identically to the EBREAK path.
+    step_.set_next(2);
+    drain_cycles_.set_next(0);
+    panic_warp_.set_next(warp_id);
+    panic_pc_.set_next(pc);
+    panic_cause_.set_next(cause);
+}
+
 void PanicController::evaluate() {
     // Cross-cycle committed-state reads. After seed_all() at top-of-tick,
     // next_ == current_, so the case dispatch is equivalent either way; we

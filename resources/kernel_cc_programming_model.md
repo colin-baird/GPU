@@ -415,9 +415,16 @@ Both compile and run correctly today (see "The residual uniformity contract"
 above), so this is purely about cost. A conditional branch the instrumentation
 pass could not prune costs:
 
-- **~2 extra instructions per unpruned region**, paid even when the branch
-  turns out uniform at runtime — the inserted `SETRPC` and `JOIN`. A `JOIN`
-  against an empty stack is a cheap no-op, not a stall.
+- **One `SETRPC` per dynamic execution of the branch, plus one `JOIN` per
+  region exit** — paid even when the branch turns out uniform at runtime. For
+  a straight-line `if` that is ~2 extra instructions total, but for a kept
+  *loop* branch the `SETRPC` re-arms **every iteration** (a 16-iteration loop
+  costs 16 SETRPCs + 1 JOIN, ~18 dynamic instructions per warp), and a
+  multi-return function adds one unification jump per return path. Measured
+  on `gemv_cc` (8 kept regions, all uniform loop bounds): **+5.0% issued
+  instructions but only +0.22% cycles at 8 warps** — latency hiding absorbs
+  nearly all of the extra issue slots. A `JOIN` against an empty stack is a
+  cheap no-op, not a stall.
 - **Full serialization when the branch actually diverges at runtime.** Both
   sides of the branch run, one after the other, on disjoint lane subsets —
   never both at once. The clean-room timing reference trace F1 (a simple

@@ -60,6 +60,7 @@ POSITIVE = [
     ("warp_chain", dp.DEFAULT_MAX_DEPTH),
     ("lane_id_branch", dp.DEFAULT_MAX_DEPTH),
     ("load_branch", dp.DEFAULT_MAX_DEPTH),
+    ("escaped_slot", dp.DEFAULT_MAX_DEPTH),
     ("gemv_kernel", dp.DEFAULT_MAX_DEPTH),
     ("matmul_shared_kernel", dp.DEFAULT_MAX_DEPTH),
     ("matmul_shared_kernel_o1", dp.DEFAULT_MAX_DEPTH),
@@ -227,6 +228,23 @@ def test_load_derived_branch_kept_uniform_pruned():
     assert inst.kept_branches == 1
     assert inst.pruned_branches == 1
     assert out.count("0x0b, 0x5, x0, x0") == 1
+
+
+def test_escaped_stack_slot_branches_kept():
+    """Audit-finding-2 regression (taint soundness). Function 1: a uniform
+    value is spilled to a slot whose ADDRESS escapes into a0 before a call
+    -- the callee may store lane-varying data through the pointer, so the
+    post-call reload must be tainted and its branch KEPT. Function 2: after
+    `addi t0, sp, 20` (frame-address escape), a store through the non-sp
+    base t0 may alias any slot, so the reload of 20(sp) is tainted and its
+    branch KEPT. Also pins the .insn funct3-literal fix: hex literals like
+    the `0x2` in `.insn i 0x0b, 0x2, ...` must NOT lex as x2/sp and fake a
+    frame escape (that false trigger would un-prune all of matmul)."""
+    inst, out = _instrument("escaped_slot")
+    assert inst.kept_branches == 2
+    assert inst.pruned_branches == 0
+    assert out.count("0x0b, 0x5, x0, x0") == 2
+    assert dp.Verifier().verify(out)
 
 
 def test_no_prune_uniform_snapshot():

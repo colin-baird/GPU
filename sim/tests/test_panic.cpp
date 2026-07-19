@@ -24,6 +24,79 @@ static uint32_t encode_ebreak() {
     return i_type(1, 0, 0, 0, isa::OP_SYSTEM);
 }
 
+static uint32_t encode_ecall() {
+    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
+}
+
+// B-type encoder + the warp-divergence / control ops needed to drive a warp
+// into a partial-mask state before it executes a uniform-only op (spec sec
+// 2.6). Mirrors the encoders in test_reference_traces.cpp.
+static uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3,
+                       uint32_t op) {
+    uint32_t b12 = (imm >> 12) & 1, b11 = (imm >> 11) & 1;
+    uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
+    return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
+           (b4_1 << 8) | (b11 << 7) | op;
+}
+static uint32_t encode_csrrs(uint32_t rd, uint16_t csr) {
+    return i_type(csr, 0, isa::FUNCT3_CSRRS, rd, isa::OP_SYSTEM);
+}
+static uint32_t encode_setrpc(int32_t rpc_offset) {
+    return b_type(rpc_offset, 0, 0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
+}
+static uint32_t encode_join() {
+    return i_type(0, 0, isa::FUNCT3_JOIN, 0, isa::OP_TENSOR);
+}
+static uint32_t encode_blt(uint32_t rs1, uint32_t rs2, int32_t off) {
+    return b_type(off, rs2, rs1, isa::FUNCT3_BLT, isa::OP_BRANCH);
+}
+
+// Regression for the FIX-1 hang: a partial-mask ECALL panics functionally
+// (cause 0x3) but was never observed by the TIMING model, so the offending
+// warp was never retired and TimingModel::run() spun forever. TimingModel::tick()
+// now observes FunctionalModel::is_panicked() and drives the panic FSM, so the
+// run drains and halts within a bounded cycle count with the cause preserved.
+TEST_CASE("Panic: partial-mask ECALL in a TIMING run terminates (FIX-1 hang regression)",
+          "[panic][divergence]") {
+    SimConfig config;
+    config.num_warps = 1;
+    config.start_pc = 0;
+    config.kernel_args[1] = 16;  // x2 = divergence threshold (lanes < 16 vs >=)
+
+    FunctionalModel model(config);
+    // 0x00 CSRRS x1, lane_id     -> x1 = per-lane id
+    // 0x04 SETRPC join(0x14)     -> arm reconvergence PC so the branch diverges
+    //                               (rather than panicking 0x6 for no-armed-rpc)
+    // 0x08 BLT   x1, x2, else    -> DIVERGENT: taken lanes 0-15 parked, active
+    //                               narrows to lanes 16-31 (the fall-through side)
+    // 0x0c ECALL                 -> executed under the PARTIAL mask -> panic 0x3
+    // 0x10 else: ADDI x10,x0,1
+    // 0x14 join: JOIN
+    // 0x18 ECALL                 -> never reached (panic already latched)
+    model.instruction_memory().write(0, encode_csrrs(1, isa::CSR_LANE_ID));
+    model.instruction_memory().write(1, encode_setrpc(0x14 - 0x04));
+    model.instruction_memory().write(2, encode_blt(1, 2, 0x10 - 0x08));
+    model.instruction_memory().write(3, encode_ecall());
+    model.instruction_memory().write(4, encode_addi(10, 0, 1));
+    model.instruction_memory().write(5, encode_join());
+    model.instruction_memory().write(6, encode_ecall());
+    model.init_kernel(config);
+
+    Stats stats;
+    TimingModel timing(config, model, stats);
+    constexpr uint64_t kBound = 500;
+    timing.run(kBound);
+
+    // The run must TERMINATE (drain + halt), not spin to the cycle cap.
+    CHECK(timing.cycle_count() < kBound);
+    // The functional panic stays latched with its ORIGINAL cause (the panic
+    // FSM's cause-preserving entry point skips the EBREAK r31 read).
+    REQUIRE(model.is_panicked());
+    CHECK(model.panic_warp() == 0);
+    CHECK(model.panic_cause() == isa::PANIC_PARTIAL_MASK_OP);
+    CHECK(model.panic_pc() == 0x0c);
+}
+
 TEST_CASE("Panic: EBREAK halts simulation", "[panic]") {
     SimConfig config;
     config.num_warps = 1;

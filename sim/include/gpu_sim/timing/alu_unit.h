@@ -149,6 +149,27 @@ private:
     // Test-only override; when set, evaluate() reads it into next_redirect_.
     std::optional<RedirectRequest> redirect_override_;  // test-only-override
 
+    // JOIN multi-merge iterative drain (spec sec 2.6 / 4.2). A JOIN_MERGE that
+    // drains N parked-group stack entries models N sequential pops of the
+    // RAM-backed per-warp reconvergence stack, so the ALU holds the resolve for
+    // N-1 extra cycles: join_merges is counted (and, for N>=2, the shadow-clear
+    // is DEFERRED) on the first resolve cycle, then join_drain_remaining_ counts
+    // down one entry per cycle and note_resolved_correctly() clears the shadow
+    // on the final pop. N<=1 (every non-ragged merge) arms nothing and is
+    // bit-identical to the pre-drain single-cycle merge.
+    //
+    // These two Regs are NOT enrolled in register_state (so commit_all() does
+    // not touch them) and are committed UNCONDITIONALLY by commit(), ahead of
+    // its writeback-stall self-gate. That is deliberate: the drain's ADVANCE is
+    // separately gated on !next_writeback_stall() inside evaluate() (so it
+    // freezes in lockstep with the stalled pipeline), while committing the Reg
+    // unconditionally is what lets the first-cycle arm SURVIVE a writeback stall
+    // that coincides with the JOIN's resolve cycle -- a stall-gated commit_all()
+    // would drop the staged arm and hang the warp. evaluate() re-derives next_
+    // from current_ every cycle, so no seed_next() is required.
+    Reg<uint32_t> join_drain_remaining_{0};  // timing-naming-allow: committed unconditionally by commit() (see member comment), deliberately NOT enrolled in register_state so the stall-gated commit_all() cannot drop the first-cycle drain arm
+    Reg<uint32_t> join_drain_warp_{0};  // timing-naming-allow: companion to join_drain_remaining_; unconditional commit, see member comment
+
     // Once-per-branch dedup for the side-effects above reads
     // `wb_arbiter_->current_was_stalled_last_cycle()` — a REGISTERED
     // backward edge from the arbiter that captures "the previous cycle's

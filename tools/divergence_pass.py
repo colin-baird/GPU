@@ -50,20 +50,37 @@ Algorithm (per the plan's "instrumentation pass" section):
      (warp id / num warps), immediates / `lui` / `auipc`, and the a0-a5
      kernel-ABI launch args at function entry. Propagation: a destination is
      tainted iff any source register is; `call` conservatively taints all
-     caller-saved registers (a0-a7, t0-t6, ra); the CFG merge is the union
-     of taints; iterate to a fixpoint. When in doubt, taint -- the analysis
-     is conservative by construction. A branch is pruned iff every register
+     caller-saved registers (a0-a7, t0-t6, ra) AND every tracked stack
+     slot; the CFG merge is the union of taints; iterate to a fixpoint.
+     When in doubt, taint. A branch is pruned iff every register
      its condition reads is untainted at the branch; the depth (5) and span
      (5) static checks run AFTER pruning, over the surviving branches only,
      so a pruned uniform compare chain no longer inflates either.
+
+     STACK-SLOT SOUNDNESS (hardened per the final audit). Slot tracking
+     holds only while constant sp-relative offsets reliably name frame
+     slots and only direct sp-relative stores can write them. Three
+     escape hatches enforce that: (1) a `call` taints every tracked slot
+     (a callee may store lane-varying data through any escaped frame
+     pointer, e.g. `foo(&local)`); (2) once a frame address is
+     materialized into a register (`addi rd, sp, imm`, `mv rd, sp`,
+     `add rd, sp, x`, `sw sp, ...`, or an `.insn` operand naming sp), any
+     store through a non-sp base may alias the frame and taints every
+     slot; (3) any rewrite of sp other than the prologue/epilogue
+     `addi sp, sp, imm` form (e.g. `lw sp, ...`, alloca-style
+     adjustment) disables slot tracking for the whole function. Incoming
+     pointer arguments cannot alias the frame (it did not exist at the
+     call site). Register-level taint needs no such hatches -- every def
+     is visible in the instruction stream.
 
      DEFENCE IN DEPTH. The pruning is an optimisation, not a correctness
      dependency: even a WRONGLY pruned divergent branch fails LOUDLY at
      runtime -- the functional model panics with cause 0x6 ("divergent
      branch with no armed SETRPC", spec §2.6/§4.8.3) the instant a pruned
      branch actually diverges -- it can never silently corrupt a warp's
-     mask. So the analysis is free to be aggressive within its conservative
-     rules; the runtime is the backstop.
+     mask. So the analysis is free to be aggressive within the rules
+     above; the runtime is the backstop for the residual assumptions
+     (e.g. exotic codegen this textual scan misclassifies).
 
   4b. Insertion. For every SURVIVING (non-pruned) conditional branch (all
      RV32IM forms plus the pseudo-branches) a `SETRPC .Ldiv_join_<k>` is
@@ -613,7 +630,35 @@ def _first_reg(ops: list[str]) -> str | None:
     return REG_ALIASES.get(ops[0].strip())
 
 
-def _apply_insn(tainted: set[str], line: str) -> None:
+class _SlotCtx:
+    """Per-function stack-slot tracking policy (audit finding 2 hardening).
+
+    `all_slots`: every `@<off>` slot key the function references.
+    `frame_escaped`: a frame address was materialized into a register
+        (`addi rd, sp, imm` / `mv rd, sp` / `add rd, sp, x` / `sw sp, ...`
+        / an `.insn` naming sp). After an escape, a store through ANY
+        non-sp base may alias the frame, so such stores taint every slot;
+        likewise a `call` may store lane-varying data through the escaped
+        pointer, so calls taint every slot (see `_taint_out`).
+    `slots_disabled`: `sp` is rewritten by something other than the
+        prologue/epilogue `addi sp, sp, imm` form, so offset keys are
+        unreliable; slot tracking is disabled outright (reloads always
+        taint, stores never clear).
+    """
+
+    def __init__(self, all_slots: frozenset[str] = frozenset(),
+                 frame_escaped: bool = False,
+                 slots_disabled: bool = False) -> None:
+        self.all_slots = all_slots
+        self.frame_escaped = frame_escaped
+        self.slots_disabled = slots_disabled
+
+
+_PERMISSIVE_CTX = _SlotCtx()
+
+
+def _apply_insn(tainted: set[str], line: str,
+                ctx: _SlotCtx = _PERMISSIVE_CTX) -> None:
     """Update `tainted` in place with one body line's def/use effect.
 
     `sp` and `zero` are pinned by the caller (sp always tainted -- it is
@@ -634,7 +679,7 @@ def _apply_insn(tainted: set[str], line: str) -> None:
         if rd is None:
             return
         slot = _sp_slot(ops[1]) if len(ops) > 1 else None
-        if slot is not None:
+        if slot is not None and not ctx.slots_disabled:
             # Stack reload: uniform iff the slot's last store was uniform
             # (each lane reloads its own copy of a value all lanes stored
             # identically). Unknown/tainted slot -> tainted.
@@ -643,20 +688,30 @@ def _apply_insn(tainted: set[str], line: str) -> None:
             else:
                 tainted.discard(rd)
         else:
-            # Load from arbitrary memory (non-sp base): lane-varying source.
+            # Load from arbitrary memory (non-sp base), or slot tracking
+            # disabled: lane-varying source.
             tainted.add(rd)
         return
     if mn in STORE_MNEMONICS:
         # A store defines no register but updates a stack slot's taint: an
         # sp-relative store of an untainted value marks the slot uniform;
-        # storing a tainted value (or to a non-sp address) taints it.
+        # storing a tainted value taints it. With slot tracking disabled,
+        # stores never clear. A non-sp-base store normally cannot touch the
+        # frame (no register holds a frame address before an escape, and an
+        # incoming pointer cannot alias a frame that did not exist at the
+        # call), but AFTER a frame-address escape it may alias any slot, so
+        # it taints them all.
         slot = _sp_slot(ops[1]) if len(ops) > 1 else None
         if slot is not None:
+            if ctx.slots_disabled:
+                return
             rs = _first_reg(ops)
             if rs is not None and rs in tainted:
                 tainted.add(slot)
             else:
                 tainted.discard(slot)
+        elif ctx.frame_escaped:
+            tainted |= ctx.all_slots
         return
     if mn == "csrr":
         rd = _first_reg(ops)
@@ -696,19 +751,27 @@ def _pin(s: set[str]) -> set[str]:
     return s
 
 
-def _taint_before_terminator(block: Block, in_set: set[str]) -> set[str]:
+def _taint_before_terminator(block: Block, in_set: set[str],
+                             ctx: _SlotCtx = _PERMISSIVE_CTX) -> set[str]:
     """Taint state just before the block's terminator (body applied)."""
     s = set(in_set)
     for line in block.body:
-        _apply_insn(s, line)
+        _apply_insn(s, line, ctx)
     return _pin(s)
 
 
-def _taint_out(block: Block, in_set: set[str]) -> set[str]:
+def _taint_out(block: Block, in_set: set[str],
+               ctx: _SlotCtx = _PERMISSIVE_CTX) -> set[str]:
     """Taint state leaving the block (body + terminator's clobber effect)."""
-    s = _taint_before_terminator(block, in_set)
+    s = _taint_before_terminator(block, in_set, ctx)
     if block.terminator and block.terminator.kind == CALL:
         s |= CALLER_SAVED
+        # A callee can store lane-varying data through any escaped frame
+        # pointer (e.g. foo(&local)); tracked slots cannot be trusted
+        # across a call. Tainting all of them (not just caller-saved
+        # REGISTERS) closes the escaped-slot-across-call hole from the
+        # final audit.
+        s |= ctx.all_slots
     return _pin(s)
 
 
@@ -738,12 +801,55 @@ def _compute_uniform_branches(fn: Function) -> set[int]:
     # a never-written (or incoming) slot must default to lane-varying. Union
     # merge then keeps a slot uniform only where every path cleared it.
     all_slots: set[str] = set()
+    frame_escaped = False
+    slots_disabled = False
     for b in fn.blocks:
         for line in b.body:
             for op in _operands(line):
                 slot = _sp_slot(op)
                 if slot is not None:
                     all_slots.add(slot)
+            mn = _mnemonic(line)
+            ops = _operands(line)
+            if not mn:
+                # An `.insn` naming sp: treat as a frame-address escape
+                # (cheap and conservative). NB: cannot use _registers_in on
+                # a raw `.insn` line — its opcode/funct3 hex literals (e.g.
+                # the `0x2` in `.insn i 0x0b, 0x2, ...`) lex as x-register
+                # tokens (`x2` == sp). Only exact non-hex operand tokens
+                # count as register names here.
+                if line.strip().startswith(".insn"):
+                    for tok in line.strip().split(",")[1:]:
+                        tok = tok.strip().split("(")[-1].rstrip(")").strip()
+                        if not tok.lower().startswith("0x") and \
+                                REG_ALIASES.get(tok) == "sp":
+                            frame_escaped = True
+                continue
+            if mn in STORE_MNEMONICS:
+                # `sw sp, ...` spills the frame pointer itself -> escape.
+                if _first_reg(ops) == "sp":
+                    frame_escaped = True
+                continue
+            if mn in LOAD_MNEMONICS:
+                # `lw sp, ...` rewrites sp from memory -> offset keys are
+                # unreliable for the whole function.
+                if _first_reg(ops) == "sp":
+                    slots_disabled = True
+                continue
+            rd = _first_reg(ops)
+            srcs = [r for op_ in ops[1:] for r in _registers_in(op_)]
+            if rd == "sp":
+                # Only the prologue/epilogue `addi sp, sp, imm` form keeps
+                # constant offsets meaningful; anything else disables slot
+                # tracking (audit finding 2: unchecked frame-constant-sp
+                # assumption).
+                if not (mn == "addi" and srcs == ["sp"]):
+                    slots_disabled = True
+            elif "sp" in srcs:
+                # A frame address materialized into a register
+                # (`addi rd, sp, imm` / `mv rd, sp` / `add rd, sp, x`).
+                frame_escaped = True
+    ctx = _SlotCtx(frozenset(all_slots), frame_escaped, slots_disabled)
     entry_taint = _pin(set(ALL_REGS - UNIFORM_ENTRY_ARGS - {"zero"}))
     entry_taint |= all_slots
 
@@ -761,14 +867,14 @@ def _compute_uniform_branches(fn: Function) -> set[int]:
     out: dict[int, set[str]] = {}
     for i in range(n):
         inn[i] = set(entry_taint) if (i == 0 or not preds[i]) else set()
-        out[i] = _taint_out(fn.blocks[i], inn[i])
+        out[i] = _taint_out(fn.blocks[i], inn[i], ctx)
 
     changed = True
     while changed:
         changed = False
         for i in range(n):
             new_in = block_in(i, out)
-            new_out = _taint_out(fn.blocks[i], new_in)
+            new_out = _taint_out(fn.blocks[i], new_in, ctx)
             if new_in != inn[i] or new_out != out[i]:
                 inn[i] = new_in
                 out[i] = new_out
@@ -778,7 +884,7 @@ def _compute_uniform_branches(fn: Function) -> set[int]:
     for b in fn.blocks:
         if not (b.terminator and b.terminator.kind == COND):
             continue
-        before = _taint_before_terminator(b, inn[b.index])
+        before = _taint_before_terminator(b, inn[b.index], ctx)
         reads = _registers_in(b.terminator.text)
         if all(r not in before for r in reads):
             uniform.add(b.index)

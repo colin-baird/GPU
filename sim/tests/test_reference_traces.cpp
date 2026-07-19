@@ -1317,6 +1317,118 @@ TEST_CASE("RefTrace F5: divergent loop-exit -- key-cycle relative offsets "
 }
 
 // ---------------------------------------------------------------------------
+// F5-multi: iterative JOIN multi-merge drain (spec sec 2.6/4.2). The functional
+// model drains all same-rpc spent entries atomically at execute, but the timing
+// model charges the RAM-backed reconvergence stack's cost of ONE CYCLE PER
+// DRAINED ENTRY: a JOIN_MERGE popping N entries holds the ALU N-1 extra cycles
+// at resolve. This test builds ONE ragged-loop skeleton and runs it two ways,
+// differing ONLY in the number of divergent iterations (hence the number of
+// same-rpc entries the final exit JOIN merges):
+//   * N=2: three trip-count groups (lanes run 3 / 2 / 1 iterations) -> the loop
+//          diverges on iterations 1 AND 2, stacking two same-rpc entries; the
+//          exit JOIN's final resolution is a JOIN_MERGE that pops BOTH.
+//   * N=1: two trip-count groups (lanes run 3 / 1 iterations) -> diverges only
+//          on iteration 1; the exit JOIN's final MERGE pops a single entry.
+// Both share the IDENTICAL last-iteration exit tail (body -> 2 fillers ->
+// SETRPC -> uniform mispredicted bne -> JOIN -> reconverged "next"), so the
+// delta from the last loop-body issue to the reconverged "next" issue isolates
+// exactly the merge's hold: it must be EXACTLY ONE CYCLE longer for N=2 than
+// for N=1 (= the modelled extra stack pop). A model that folded a multi-merge
+// into one cycle (the pre-FIX behaviour) would make the two deltas equal.
+// ---------------------------------------------------------------------------
+TEST_CASE("RefTrace F5-multi: iterative JOIN multi-merge charges one cycle per "
+          "drained entry (N=2 exit JOIN holds exactly 1 cycle longer than N=1)",
+          "[reftrace][divergence]") {
+    // Shared ragged-loop skeleton. x2/x3 (kernel_args[1]/[2]) are the two
+    // trip-count thresholds; the counter x6 = 1 + (lane<x2) + (lane<x3) lands
+    // in {1,2,3} (three groups) or {1,3} (two groups) depending on whether the
+    // thresholds differ. Two independent fillers between the body and the
+    // branch satisfy the counter's RAW-clear so the bne issues back-to-back
+    // (mirrors the F5 test's hazard-free-body construction).
+    auto build = []() {
+        std::vector<uint32_t> prog;
+        prog.push_back(CSRRS(1, isa::CSR_LANE_ID));  // 0: x1 = lane_id
+        prog.push_back(SLT(4, 1, 2));                // 1: x4 = lane < x2
+        prog.push_back(SLT(5, 1, 3));                // 2: x5 = lane < x3
+        prog.push_back(ADDI(6, 4, 1));               // 3: x6 = x4 + 1
+        prog.push_back(ADD(6, 6, 5));                // 4: x6 += x5  -> {1,2,3}
+        size_t loop_idx = prog.size();
+        prog.push_back(ADDI(6, 6, -1));               // 5: loop: body x6 -= 1
+        prog.push_back(ADDI(8, 0, 1));                // 6: filler1 (independent)
+        prog.push_back(ADDI(9, 0, 2));                // 7: filler2 (independent)
+        size_t setrpc_idx = prog.size();
+        prog.push_back(0);                            // 8: SETRPC exit (patched)
+        size_t bne_idx = prog.size();
+        prog.push_back(0);                            // 9: BNE x6,x0,loop (patched)
+        size_t exit_idx = prog.size();
+        prog.push_back(JOIN());                       // 10: exit: JOIN
+        prog.push_back(ADDI(20, 0, 777));             // 11: next (reconverged)
+        prog.push_back(ECALL());                      // 12
+        prog[setrpc_idx] = SETRPC(static_cast<int32_t>((exit_idx - setrpc_idx) * 4));
+        prog[bne_idx] = BNE(6, 0, static_cast<int32_t>((loop_idx - bne_idx) * 4));
+        return prog;
+    };
+
+    // N=2: three groups {3,2,1 iterations} -> diverges twice -> exit merge pops 2.
+    PipeRun n2(1);
+    n2.config.kernel_args[1] = 11;  // x2 threshold
+    n2.config.kernel_args[2] = 22;  // x3 threshold
+    n2.run(build());
+
+    // N=1: two groups {3,1 iterations} -> diverges once -> exit merge pops 1.
+    PipeRun n1(1);
+    n1.config.kernel_args[1] = 16;  // x2 == x3 -> only two distinct groups
+    n1.config.kernel_args[2] = 16;
+    n1.run(build());
+
+    // Scenario shape: N=2 stacks two same-rpc entries (two divergent branches,
+    // two JOIN_SWITCHes) merged by ONE final JOIN_MERGE; N=1 stacks one.
+    CHECK(n2.stats.divergent_branches == 2);
+    CHECK(n2.stats.join_switches == 2);
+    CHECK(n2.stats.join_merges == 1);   // merge RESOLUTIONS, not entries popped
+    CHECK(n1.stats.divergent_branches == 1);
+    CHECK(n1.stats.join_switches == 1);
+    CHECK(n1.stats.join_merges == 1);
+
+    // Peak stack depth is the tell that N=2 really stacked two entries.
+    CHECK(n2.stats.divergence_stack_peak == 2);
+    CHECK(n1.stats.divergence_stack_peak == 1);
+
+    auto n2_bodies = n2.all(0, 6);
+    auto n1_bodies = n1.all(0, 6);
+    const WbRec* n2_next = n2.first(0, 20);
+    const WbRec* n1_next = n1.first(0, 20);
+    REQUIRE(n2_next);
+    REQUIRE(n1_next);
+    REQUIRE(n2_bodies.size() >= 1);
+    REQUIRE(n1_bodies.size() >= 1);
+
+    // Last loop-body issue (the final iteration, group A only in both runs) ->
+    // reconverged "next" issue. The exit tail is structurally identical, so any
+    // difference is the JOIN merge's hold.
+    const uint64_t n2_delta = n2_next->issue_cycle - n2_bodies.back()->issue_cycle;
+    const uint64_t n1_delta = n1_next->issue_cycle - n1_bodies.back()->issue_cycle;
+    CAPTURE(n1_delta, n2_delta);
+
+    // THE claim: the N=2 exit JOIN holds exactly one extra cycle (the modelled
+    // second stack pop) relative to the N=1 control.
+    CHECK(n2_delta == n1_delta + 1);
+
+    // Absolute deltas per the DP4/P4 formula (last body B -> filler1 B+1 ->
+    // filler2 B+2 -> SETRPC B+3 -> bne B+4 (uniform, predicted-taken but
+    // actually not-taken -> P4 mispredict +5) -> JOIN B+9 -> JOIN_MERGE: N=1
+    // resolves +3 -> next B+12; N=2 holds one extra pop -> next B+13).
+    CHECK(n1_delta == 12);
+    CHECK(n2_delta == 13);
+
+    // Both runs fully reconverge (every lane reaches "next").
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        CHECK(n2.reg(0, lane, 20) == 777);
+        CHECK(n1.reg(0, lane, 20) == 777);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Phase 3 end-to-end: the memory-path mask mirror (coalescer residual seed
 // §5.2, gather-buffer completion §5.2.1, and the TimingModel snapshot's
 // fully_coalesced/WRITEBACK_WAIT mirrors around build_cycle_snapshot()'s
