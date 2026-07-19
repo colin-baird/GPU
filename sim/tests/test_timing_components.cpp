@@ -1754,3 +1754,144 @@ TEST_CASE("Depth-1 buffer starves immediately after one issue under fetch stall"
     REQUIRE(stats.warp_stall_buffer_empty[0] == 1);
 }
 
+// Spec §4.2 "EBREAK and decode backpressure": when decode holds a pending
+// instruction it cannot push into a full warp buffer, EBREAK detection is
+// deferred. The stalled instruction takes priority (it was fetched first and
+// must not be lost); the EBREAK sits in the fetch output register and is
+// decoded only once the pending instruction commits and frees decode.
+//
+// This is a pure priority/ordering test at the stage level — no functional
+// oracle is involved (DecodeStage never touches the functional model), so a
+// value check would be meaningless here; the assertions bind directly to the
+// decode-stage backpressure gate. Removing the "pending takes priority" gate
+// (so decode read the fetch output while pending is stuck) would make the
+// EBREAK fire prematurely and fail part (a); the deferred-then-detected
+// sequence in parts (b)/(c) would also break.
+//
+// STATUS (adversarial finding): part (a) passes. Parts (b)/(c) FAIL against
+// the current implementation: DecodeStage::evaluate() returns at the top when
+// a carried-forward pending is valid (decode_stage.cpp `if
+// (pending_.next().valid) return;`) — before the pending->buffer push-retry —
+// so a stalled pending instruction never commits even after a buffer slot
+// frees. This contradicts the spec ("...until the pending instruction commits
+// and frees the decode stage") AND the implementation's own comment ("decode
+// retries next cycle"). Flagged to the orchestrator as a suspected spec
+// violation; the test asserts the spec, not the current (buggy) behavior.
+TEST_CASE("DecodeStage: EBREAK deferred while a pending instruction is stalled on a full buffer",
+          "[timing]") {
+    Stats stats;
+    StaticDirectionalBranchPredictor predictor;
+    InstructionMemory imem(64);
+    // PC 0: a plain non-EBREAK ALU op P (ADDI x5, x0, 7) — the instruction
+    //       that will get stuck in decode's pending slot.
+    // PC 4: EBREAK E (imm==1, funct3 ECALL/EBREAK, OP_SYSTEM) — must remain in
+    //       the fetch output register, undetected, until the stall clears.
+    imem.write(0, i_type(7, 0, isa::FUNCT3_ADD_SUB, 5, isa::OP_ALU_I));
+    imem.write(1, i_type(1, 0, 0, 0, isa::OP_SYSTEM));
+
+    std::vector<WarpState> warps;
+    warps.emplace_back(3);  // buffer depth 3 (spec default)
+    warps[0].reset(0);
+
+    FetchStage fetch(1, warps.data(), imem, predictor, stats);
+    DecodeStage decode(warps.data(), fetch);
+    // Fetch reads decode.current_busy()/current_pending_warp() as the
+    // READY/STALL + reservation signals (mirrors TimingModel wiring).
+    fetch.set_decode(&decode);
+
+    // --- Phase 1: fetch P into the fetch output register. ---
+    warps[0].seed_next();
+    fetch.evaluate();
+    fetch.commit();
+    warps[0].commit();
+    REQUIRE(fetch.current_output().has_value());
+    REQUIRE(fetch.current_output()->pc == 0);  // holds P
+    REQUIRE(warps[0].pc_.current() == 4);       // PC advanced to E
+
+    // --- Phase 2: force the buffer full and let decode pull P into pending. ---
+    // Fill the buffer so the staged push fails and P carries forward in the
+    // pending slot — the exact "pending stalled on a full buffer" state §4.2
+    // describes. (Direct pushes mirror the "redirect drops carried-forward
+    // pending decode" fixture above.)
+    warps[0].instr_buffer.push(BufferEntry{});
+    warps[0].instr_buffer.push(BufferEntry{});
+    warps[0].instr_buffer.push(BufferEntry{});
+    REQUIRE(warps[0].instr_buffer.is_full());
+
+    decode.seed_next();
+    decode.evaluate();
+    decode.commit();
+    REQUIRE(decode.current_pending_warp().has_value());       // P is stuck
+    REQUIRE(*decode.current_pending_warp() == 0);
+    REQUIRE_FALSE(decode.current_ebreak_request().valid);     // no panic yet
+    REQUIRE(warps[0].instr_buffer.size() == 3);               // P not enqueued
+
+    // --- Phase 3: land EBREAK E in the fetch output register while P stays
+    // stuck in pending. Drain the buffer momentarily so fetch is eligible, and
+    // present decode as "ready" to fetch (override) so the READY/STALL gate
+    // does not simply retain P; the reservation still counts the real pending
+    // (P) and the held output. Then refill the buffer to the full state. ---
+    warps[0].instr_buffer.pop();
+    warps[0].instr_buffer.pop();
+    warps[0].instr_buffer.pop();
+    fetch.set_decode_ready_override(true);
+    fetch.set_decode_pending_warp_override(std::optional<uint32_t>(0));
+    warps[0].seed_next();
+    fetch.evaluate();
+    fetch.commit();
+    warps[0].commit();
+    // Fetch replaced P with E in its output register; pending (P) is untouched.
+    REQUIRE(fetch.current_output().has_value());
+    REQUIRE(fetch.current_output()->pc == 4);  // holds E now
+    REQUIRE(Decoder::decode(fetch.current_output()->raw_instruction).type ==
+            InstructionType::EBREAK);
+    REQUIRE(decode.current_pending_warp().has_value());  // P still stuck
+    // Restore real backpressure (decode is busy) and refill the buffer full.
+    fetch.set_decode_ready_override(false);
+    warps[0].instr_buffer.push(BufferEntry{});
+    warps[0].instr_buffer.push(BufferEntry{});
+    warps[0].instr_buffer.push(BufferEntry{});
+    REQUIRE(warps[0].instr_buffer.is_full());
+
+    // === (a) While P is stalled, decode must raise NO ebreak request, even
+    // though an EBREAK sits in the fetch output register. A premature panic
+    // here is the spec violation this guards against. Check several cycles of
+    // negative space — the deferral must hold every cycle the stall persists. ===
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        decode.seed_next();
+        decode.evaluate();
+        decode.commit();
+        REQUIRE_FALSE(decode.current_ebreak_request().valid);   // deferred
+        REQUIRE(decode.current_pending_warp().has_value());     // P still stuck
+        REQUIRE(warps[0].instr_buffer.size() == 3);             // buffer unchanged
+        REQUIRE(fetch.current_output()->pc == 4);               // E still parked
+    }
+
+    // === (b) P must not be lost: when a buffer slot frees, the pending
+    // instruction commits into the buffer intact and frees the decode stage. ===
+    warps[0].instr_buffer.pop();  // free one slot (size 3 -> 2)
+    REQUIRE(warps[0].instr_buffer.size() == 2);
+    decode.seed_next();
+    decode.evaluate();
+    decode.commit();
+    warps[0].instr_buffer.commit();  // apply the staged pending->buffer push
+    REQUIRE_FALSE(decode.current_pending_warp().has_value());  // decode freed
+    REQUIRE(warps[0].instr_buffer.size() == 3);                // P pushed in
+    REQUIRE_FALSE(decode.current_ebreak_request().valid);      // still no panic
+
+    // === (c) Only now — the stall cleared — is the EBREAK pulled from the
+    // fetch output register, decoded, and its request raised (correct warp/PC),
+    // and the EBREAK itself is not enqueued into the buffer. ===
+    uint32_t buffer_size_before = warps[0].instr_buffer.size();
+    decode.seed_next();
+    decode.evaluate();
+    decode.commit();
+    warps[0].instr_buffer.commit();
+    REQUIRE(decode.current_ebreak_request().valid);
+    REQUIRE(decode.current_ebreak_request().warp_id == 0);
+    REQUIRE(decode.current_ebreak_request().pc == 4);
+    // EBREAK is a side-channel signal, never a buffer entry.
+    REQUIRE(warps[0].instr_buffer.size() == buffer_size_before);
+    REQUIRE_FALSE(decode.current_pending_warp().has_value());
+}
+

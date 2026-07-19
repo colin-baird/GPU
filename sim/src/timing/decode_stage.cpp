@@ -45,7 +45,19 @@ void DecodeStage::evaluate() {
     // evaluate() consumes and mutates the staged pending slot (seeded equal
     // to the committed slot by seed_next()). This is an intra-stage self-read
     // of seeded carry-forward state — next().
-    if (pending_.next().valid) return;
+    if (pending_.next().valid) {
+        // Carried-forward pending: retry the buffer push (§4.2 decode
+        // backpressure). Even when the retry succeeds, no new fetch output is
+        // consumed this cycle — the committed busy state fetch observed still
+        // reflects the stall, and the fetch output register (which may hold a
+        // deferred EBREAK) is decoded only once the stall has cleared.
+        if (!warps_[pending_.next().target_warp].instr_buffer.is_full()) {
+            warps_[pending_.next().target_warp].instr_buffer.stage_push(
+                pending_.next().entry);
+            pending_.next_mut().valid = false;
+        }
+        return;
+    }
 
     const auto& fetch_out = fetch_.current_output();
     if (!fetch_out) return;

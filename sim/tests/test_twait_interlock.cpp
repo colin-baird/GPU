@@ -441,3 +441,159 @@ TEST_CASE("TwaitInterlock: TWAIT+BARRIER idiom safely hands a TMEM row from "
         REQUIRE(f.model.memory().read32(global_base + lane * 4) == 0u);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Claim (a) -- ISSUE-STAGE RAW gate on TMMA's rd-FIELD register (spec sec
+// 2.2, 4.3, 8): "The scoreboard treats the register named by the `rd` field
+// as an ordinary RAW source (§8), not a WAW destination." Decode routes the
+// rd-field bits (the weight SMEM base, b_base) onto the rs2 gather path, so
+// the issue-stage scoreboard must hold a TMMA whose rd-field names a register
+// with an in-flight write until that write commits -- exactly as it would for
+// an ordinary rs2 source.
+//
+// The decode-level field mux is already covered by test_decoder.cpp's
+// "TMMA.LO field mux". This test binds the MISSING half: that the WARP
+// SCHEDULER actually gates issue on the rd-field register.
+//
+// Instrument (mirrors the TMEMRD auto-interlock test above): the specific
+// instruction blocked at issue is identified by WAIT_SCOREBOARD carrying the
+// TMMA's own PC, plus an issue-cycle delta against a control program whose
+// long-latency producer writes an UNRELATED register. The delta must equal
+// the producer's remaining scoreboard-pending window (the count of
+// WAIT_SCOREBOARD cycles the TMMA rests). This is NOT oracle-carried: the
+// functional model computes the same TMEM values whether or not the RAW gate
+// engages, so deleting the gate (or stubbing timing to 0 cycles) leaves the
+// values correct but collapses the delta to 0 and removes the WAIT_SCOREBOARD
+// span -- both asserted-against here.
+//
+// Registers: the producer is MUL x5,x0,x0 (result 0, a genuine long-latency
+// GPRF writer that marks x5 pending for its full pipeline window). x5 is then
+// the TMMA's rd-field / b_base -- value 0 is a valid SMEM base, and the tile
+// read from zeroed SMEM into a fresh TMEM row is well-defined. End with
+// TWAIT + ECALL to drain, matching this file's other tensor programs.
+// ---------------------------------------------------------------------------
+TEST_CASE("TwaitInterlock: TMMA's rd-field register is RAW-gated at issue by an "
+          "in-flight producer write",
+          "[integration][tensor][twait][scoreboard]") {
+    // Program under test: producer writes x5, then a TMMA whose rd FIELD
+    // (b_base) names x5. The TMMA (program index 1, byte 4) must stall at
+    // issue on WAIT_SCOREBOARD until the MUL's write to x5 commits.
+    TensorFixture ft(1);
+    ft.load_program({
+        MUL(/*rd=*/5, /*rs1=*/0, /*rs2=*/0),         // long-latency writer of x5
+        TMMA_LO(/*b_base_field=*/5, /*a_base=*/0, /*row=*/5),  // rd field == x5 -> rs2
+        TWAIT(),
+        ECALL(),
+    });
+    RunResult rt = run_and_record(ft.config, ft.model, ft.stats, 5000);
+    REQUIRE(rt.completed);
+
+    // The RAW gate engaged, and it blocked exactly the TMMA -- not the MUL
+    // (which has no pending source) and not the TWAIT. pc_at_first_reason
+    // names the FIRST WAIT_SCOREBOARD-blocked instruction; it must be the
+    // TMMA at byte 4. Fails if the rd-field register is not RAW-checked
+    // (TMMA would issue one cycle after MUL, never blocked at all).
+    auto blocked_pc = pc_at_first_reason(rt, 0, WarpRestReason::WAIT_SCOREBOARD);
+    REQUIRE(blocked_pc.has_value());
+    REQUIRE(*blocked_pc == 1u * 4u);
+    const uint64_t raw_stall_cycles =
+        count_cycles_with_reason(rt, 0, WarpRestReason::WAIT_SCOREBOARD);
+    REQUIRE(raw_stall_cycles > 0);
+    REQUIRE(ft.stats.tensor_mma_count == 1);
+
+    // Control: identical structure, but the producer writes an UNRELATED
+    // register (x6). x5 is never made pending, so the TMMA's rd-field RAW
+    // check passes and it issues without a scoreboard stall.
+    TensorFixture fc(1);
+    fc.load_program({
+        MUL(/*rd=*/6, /*rs1=*/0, /*rs2=*/0),         // writes x6, NOT x5
+        TMMA_LO(/*b_base_field=*/5, /*a_base=*/0, /*row=*/5),
+        TWAIT(),
+        ECALL(),
+    });
+    RunResult rc = run_and_record(fc.config, fc.model, fc.stats, 5000);
+    REQUIRE(rc.completed);
+
+    // The TMMA's PC (byte 4) is NEVER scoreboard-blocked in the control.
+    bool tmma_blocked_in_control = false;
+    for (const auto& rec : rc.history) {
+        if (rec.rest_reason[0] == WarpRestReason::WAIT_SCOREBOARD && rec.pc[0] == 1u * 4u) {
+            tmma_blocked_in_control = true;
+            break;
+        }
+    }
+    REQUIRE_FALSE(tmma_blocked_in_control);
+
+    // Issue-cycle delta: the test and control differ ONLY in which register
+    // the producer writes (x5 vs x6), so the extra time the test takes to
+    // complete is exactly the delay the rd-field RAW dependency injects. The
+    // RAW hazard shifts the whole downstream timeline (TMMA issue -> tensor
+    // completion -> TWAIT release -> ECALL), so the delta is strictly
+    // positive. Deleting the rd-field RAW gate collapses it to 0.
+    //
+    // The delta (the full producer pending window seen from completion) is
+    // >= the visible WAIT_SCOREBOARD span, not equal to it: part of the
+    // producer's outstanding write is absorbed upstream as WAIT_WRITEBACK /
+    // frontend warmup before the TMMA ever reaches the front of the issue
+    // buffer where the scoreboard check runs, so only the tail of the window
+    // is attributed to WAIT_SCOREBOARD at the TMMA's PC. Both quantities are
+    // strictly positive iff the rd-field RAW gate engaged.
+    const uint64_t test_last = rt.history.back().cycle;
+    const uint64_t ctrl_last = rc.history.back().cycle;
+    REQUIRE(test_last > ctrl_last);
+    REQUIRE(test_last - ctrl_last >= raw_stall_cycles);
+}
+
+// ---------------------------------------------------------------------------
+// Claim (b) -- TMMA's rd-field register is NOT a WAW destination and is NEVER
+// marked pending at issue (spec sec 2.2, 4.3, 8: "not a WAW destination (the
+// instruction has `has_rd = false`)"). This is the DEADLOCK-revealing
+// direction and is genuinely a timing test, not oracle-carried: if the
+// scheduler wrongly marked the rd-field register (x5) pending at TMMA issue,
+// that pending bit would never clear -- the TMMA runs on the off-arbiter
+// tensor orchestrator and never takes a GPRF writeback (spec sec 4.7), so
+// nothing would ever call clear_pending(x5). A following instruction that
+// WRITES x5 would then WAW-stall forever and the warp could never reach its
+// ECALL, hanging the run to the cycle cap.
+//
+// Program: TMMA (rd field == x5), then ADDI x5,x0,42 (a plain GPRF writer of
+// x5), then TWAIT + ECALL. The run must COMPLETE, the ADDI (index 1, byte 4)
+// must never rest on WAIT_SCOREBOARD attributable to x5, and x5 must end at
+// 42 (proving the ADDI actually issued and committed). Every one of these
+// fails if the rd-field register were spuriously marked pending.
+// ---------------------------------------------------------------------------
+TEST_CASE("TwaitInterlock: TMMA does not mark its rd-field register pending; a "
+          "following writer of that register issues without deadlock",
+          "[integration][tensor][twait][scoreboard]") {
+    TensorFixture f(1);
+    f.load_program({
+        TMMA_LO(/*b_base_field=*/5, /*a_base=*/0, /*row=*/5),  // rd field == x5
+        ADDI(/*rd=*/5, /*rs1=*/0, /*imm=*/42),                 // writes x5
+        TWAIT(),
+        ECALL(),
+    });
+    RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
+
+    // Load-bearing deadlock detector: had the TMMA marked x5 pending, the
+    // ADDI's WAW check would never clear and the warp would hang to the cap.
+    REQUIRE(r.completed);
+    REQUIRE(f.stats.tensor_mma_count == 1);
+
+    // Negative-space: the ADDI (byte 4, writes x5) is never scoreboard-gated
+    // -- there is no in-flight write to x5 for it to WAW against, precisely
+    // because the TMMA did not create one.
+    bool addi_ever_blocked = false;
+    for (const auto& rec : r.history) {
+        if (rec.rest_reason[0] == WarpRestReason::WAIT_SCOREBOARD && rec.pc[0] == 1u * 4u) {
+            addi_ever_blocked = true;
+            break;
+        }
+    }
+    REQUIRE_FALSE(addi_ever_blocked);
+
+    // The ADDI actually issued and committed its write (all lanes; ADDI is
+    // warp-uniform here since rs1 == x0).
+    for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
+        REQUIRE(f.reg(0, lane, 5) == 42u);
+    }
+}
