@@ -61,5 +61,12 @@ if(BUILD_TESTS)
                          ${CMAKE_SOURCE_DIR}/tests/test_signal_diagram.py)
         set_tests_properties(signal_diagram_ast_snapshot PROPERTIES
                              ENVIRONMENT "GPU_SIGNAL_COMPILE_DB=${CMAKE_BINARY_DIR}/compile_commands.json")
+        # Divergence instrumentation pass: CFG/IPDOM/insertion snapshots,
+        # --verify structural checks, static depth/span rejection, and
+        # assemble-clean checks on the real kernel fixtures (assembly steps
+        # skip gracefully when no RISC-V cross-compiler is present).
+        add_test(NAME divergence_pass
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_divergence_pass.py)
     endif()
 endif()

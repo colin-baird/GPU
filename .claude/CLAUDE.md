@@ -52,12 +52,16 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   examples/                      # Worked C ports (gemv, matmul_shared)
 /tests/                        # Backend-agnostic test suites
   common/                        # Shared kernel .S assets (tensor_isa_macros.inc: .insn encodings + STAGE_TILE)
+  divergence_pass/               # Instrumentation-pass fixtures + expected snapshots (consumed by tools/test_divergence_pass.py)
   riscv-isa/                     # Official RISC-V ISA compliance tests
   synthetic/                     # Targeted spec-edge kernels
   gemv_cc/  matmul_shared_cc/    # C (kernel_cc) kernel ports + A/B parity benches
   test_signal_diagram.py         # CTest-registered snapshot test for the AST signal-flow extractor
 /tools/                        # Developer tooling
   bench_compare.py               # A/B benchmark comparison and history tracking
+  divergence_pass.py             # Warp-divergence asm instrumentation: CFG/IPDOM SETRPC/JOIN insertion,
+                                 #   uniform-branch taint pruning, static depth/span checks (runs inside add_gpu_kernel)
+  test_divergence_pass.py        # Snapshot/verifier harness for the pass (CTest: divergence_pass)
   lint_timing_naming.py          # Cross-stage accessor-naming lint (CTest: timing_naming_lint)
   pipeline_order.py              # Canonical module/pipeline ordering shared by lint and renderer
   render_signal_diagram.py       # Architecture poster renderer: emits DOT/Mermaid/draw.io/SVG/PNG

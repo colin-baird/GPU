@@ -53,10 +53,27 @@ function(add_gpu_kernel ELF_TARGET)
         set(ELF ${CMAKE_CURRENT_BINARY_DIR}/${ELF_TARGET}.elf)
     endif()
 
+    # The divergence instrumentation pass runs between compilation and
+    # assembly (compile -S -> instrument -> assemble/link), so a Python 3
+    # interpreter is as much a build prerequisite as the cross-compiler.
+    if(NOT GPU_KERNEL_PYTHON3)
+        find_program(GPU_KERNEL_PYTHON3 NAMES python3)
+    endif()
+    if(NOT GPU_KERNEL_PYTHON3)
+        message(STATUS "Skipping ${ELF_TARGET}: python3 (divergence pass) not found")
+        return()
+    endif()
+
     set(_crt0 ${KERNEL_CC_DIR}/runtime/crt0.S)
+    set(_divergence_pass ${CMAKE_SOURCE_DIR}/tools/divergence_pass.py)
+    # -fno-jump-tables: a lane-varying switch must not become an indirect
+    # jump the pass's CFG cannot see through (non-uniform JALR is UB; spec
+    # 2.6). -fno-optimize-sibling-calls: a tail call is a cross-function
+    # CFG edge the per-function IPDOM instrumentation cannot balance.
     set(_flags
         -march=rv32im_zicsr -mabi=ilp32
         ${K_OPT} -ffreestanding -nostdlib -nostartfiles -fno-builtin
+        -fno-jump-tables -fno-optimize-sibling-calls
         -I${KERNEL_CC_DIR}/include
         -ffunction-sections -fdata-sections -Wl,--gc-sections)
     if(K_CXX)
@@ -65,11 +82,35 @@ function(add_gpu_kernel ELF_TARGET)
         list(APPEND _flags -std=gnu11)
     endif()
 
+    # Stage 1+2 per source file: compile to assembly, then insert
+    # SETRPC/JOIN reconvergence points (divergence_pass.py computes
+    # per-function immediate post-dominators; spec 2.6). crt0.S is
+    # hand-written, warp-uniform by construction, and stays uninstrumented.
+    set(_instrumented_sources)
+    foreach(_src ${K_SOURCES})
+        get_filename_component(_src_name ${_src} NAME_WE)
+        set(_raw_s ${CMAKE_CURRENT_BINARY_DIR}/${ELF_TARGET}_${_src_name}.s)
+        set(_div_s ${CMAKE_CURRENT_BINARY_DIR}/${ELF_TARGET}_${_src_name}.div.s)
+        add_custom_command(
+            OUTPUT ${_raw_s}
+            COMMAND ${RISCV_CC} ${_flags} -S -o ${_raw_s} ${_src}
+            DEPENDS ${_src} ${KERNEL_CC_DIR}/include/gpu.h
+            COMMENT "Compiling ${_src_name} to assembly (stage 1/3)"
+            VERBATIM)
+        add_custom_command(
+            OUTPUT ${_div_s}
+            COMMAND ${GPU_KERNEL_PYTHON3} ${_divergence_pass} ${_raw_s} -o ${_div_s}
+            DEPENDS ${_raw_s} ${_divergence_pass}
+            COMMENT "Instrumenting ${_src_name} with SETRPC/JOIN (stage 2/3)"
+            VERBATIM)
+        list(APPEND _instrumented_sources ${_div_s})
+    endforeach()
+
     add_custom_command(
         OUTPUT ${ELF}
-        COMMAND ${RISCV_CC} ${_flags} -T ${GPU_KERNEL_LD} -o ${ELF} ${_crt0} ${K_SOURCES}
-        DEPENDS ${_crt0} ${GPU_KERNEL_LD} ${KERNEL_CC_DIR}/include/gpu.h ${K_SOURCES}
-        COMMENT "Compiling GPU kernel ${ELF_TARGET} (C/C++ -> RISC-V ELF)"
+        COMMAND ${RISCV_CC} ${_flags} -T ${GPU_KERNEL_LD} -o ${ELF} ${_crt0} ${_instrumented_sources}
+        DEPENDS ${_crt0} ${GPU_KERNEL_LD} ${_instrumented_sources}
+        COMMENT "Assembling and linking GPU kernel ${ELF_TARGET} (stage 3/3)"
         VERBATIM)
 
     add_custom_target(${ELF_TARGET} DEPENDS ${ELF})
