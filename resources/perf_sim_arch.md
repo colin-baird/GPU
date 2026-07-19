@@ -73,10 +73,10 @@ Binary loading utilities. Provides both model-independent parsing and convenienc
 - **Struct `ProgramSegment`**: `vaddr`, `data` (byte vector). One loadable segment from an ELF or raw binary.
 - **Struct `ProgramImage`**: `entry_pc`, `segments`. Model-independent representation of a parsed program binary, consumed by backends.
 - **`load_program_image(path)`** -> `ProgramImage`. Parses ELF32 or raw binary without loading into any model. ELF loader reads `PT_LOAD` segments; raw binary produces a single segment at address 0.
-- **`load_image_into_model(FunctionalModel&, image)`**: Copies `ProgramImage` segments into the model's memories. Segments with `vaddr` below `instruction_mem_size` go to instruction memory, others to data memory.
+- **`load_image_into_model(FunctionalModel&, image)`**: Copies `ProgramImage` segments into the model's memories. Segments with `vaddr` below `instruction_mem_size` go to instruction memory (vaddr must be word-aligned; a trailing partial word is zero-padded), others to data memory. A segment that does not fit its target memory — including one straddling the instruction-memory boundary — throws `std::runtime_error`; segments are never silently clipped or dropped.
 - **`load_program(FunctionalModel&, path)`** -> `uint32_t` entry PC. Convenience wrapper: calls `load_program_image()` then `load_image_into_model()`.
-- **`load_lookup_table(FunctionalModel&, path)`**: Reads binary file into `LookupTable`.
-- **`load_data(FunctionalModel&, path, base_addr)`**: Reads raw data into `FlatMemory`.
+- **`load_lookup_table(FunctionalModel&, path)`**: Reads binary file into `LookupTable`. Throws if the file holds more entries than `lookup_table_entries`.
+- **`load_data(FunctionalModel&, path, base_addr)`**: Reads raw data into `FlatMemory`. Throws if the file does not fit at `base_addr`.
 
 ### `include/gpu_sim/stats.h` -- `src/stats.cpp`
 

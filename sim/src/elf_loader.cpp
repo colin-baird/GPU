@@ -1,8 +1,9 @@
 #include "gpu_sim/elf_loader.h"
-#include <fstream>
-#include <vector>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
+#include <vector>
 
 // Minimal ELF32 definitions (portable, no dependency on system <elf.h>)
 namespace {
@@ -50,6 +51,13 @@ bool is_elf(const std::vector<uint8_t>& data) {
     if (data.size() < sizeof(Elf32_Ehdr)) return false;
     return data[0] == ELFMAG0 && data[1] == ELFMAG1 &&
            data[2] == ELFMAG2 && data[3] == ELFMAG3;
+}
+
+std::string to_hex(uint64_t value) {
+    char buf[19];
+    std::snprintf(buf, sizeof(buf), "%llx",
+                  static_cast<unsigned long long>(value));
+    return std::string(buf);
 }
 
 std::vector<uint8_t> read_file(const std::string& path) {
@@ -128,26 +136,56 @@ ProgramImage load_program_image(const std::string& path) {
 }
 
 void load_image_into_model(FunctionalModel& model, const ProgramImage& image) {
-    uint32_t instr_mem_end = model.instruction_memory().size_bytes();
+    const uint64_t instr_mem_end = model.instruction_memory().size_bytes();
+    const uint64_t data_mem_end = model.memory().size();
 
     for (const auto& seg : image.segments) {
-        if (seg.vaddr < instr_mem_end) {
-            // Load into instruction memory
-            uint32_t copy_size = std::min(static_cast<uint32_t>(seg.data.size()),
-                instr_mem_end - seg.vaddr);
-            uint32_t num_instrs = copy_size / 4;
-            for (uint32_t j = 0; j < num_instrs; ++j) {
+        const uint64_t seg_begin = seg.vaddr;
+        const uint64_t seg_end = seg_begin + seg.data.size();
+        if (seg_begin < instr_mem_end) {
+            // Instruction-memory segment: must fit entirely below the
+            // instruction/data boundary and start word-aligned. A segment
+            // that does not fit means the binary was linked for a larger
+            // instruction memory than this configuration provides —
+            // executing with clipped code is worse than failing the load.
+            if (seg_end > instr_mem_end) {
+                throw std::runtime_error(
+                    "load_image_into_model: segment [0x" + to_hex(seg_begin) +
+                    ", 0x" + to_hex(seg_end) + ") exceeds instruction memory (" +
+                    std::to_string(instr_mem_end) + " bytes); increase "
+                    "instruction_mem_size_bytes or relink the binary");
+            }
+            if (seg_begin % 4 != 0) {
+                throw std::runtime_error(
+                    "load_image_into_model: instruction segment vaddr 0x" +
+                    to_hex(seg_begin) + " is not 4-byte aligned");
+            }
+            const size_t full_words = seg.data.size() / 4;
+            for (size_t j = 0; j < full_words; ++j) {
                 uint32_t instr;
                 std::memcpy(&instr, seg.data.data() + j * 4, 4);
-                model.instruction_memory().write(seg.vaddr / 4 + j, instr);
+                model.instruction_memory().write(
+                    static_cast<uint32_t>(seg.vaddr / 4 + j), instr);
+            }
+            // A trailing partial word is zero-padded rather than dropped.
+            const size_t rem = seg.data.size() % 4;
+            if (rem != 0) {
+                uint32_t instr = 0;
+                std::memcpy(&instr, seg.data.data() + full_words * 4, rem);
+                model.instruction_memory().write(
+                    static_cast<uint32_t>(seg.vaddr / 4 + full_words), instr);
             }
         } else {
-            // Load into data memory
-            uint32_t copy_size = static_cast<uint32_t>(seg.data.size());
-            if (seg.vaddr + copy_size <= model.memory().size()) {
-                std::memcpy(model.memory().data() + seg.vaddr,
-                            seg.data.data(), copy_size);
+            // Data-memory segment.
+            if (seg_end > data_mem_end) {
+                throw std::runtime_error(
+                    "load_image_into_model: segment [0x" + to_hex(seg_begin) +
+                    ", 0x" + to_hex(seg_end) + ") exceeds data memory (" +
+                    std::to_string(data_mem_end) + " bytes); increase "
+                    "external_memory_size_bytes or relink the binary");
             }
+            std::memcpy(model.memory().data() + seg.vaddr,
+                        seg.data.data(), seg.data.size());
         }
     }
 }
@@ -162,7 +200,12 @@ void load_lookup_table(FunctionalModel& model, const std::string& path) {
     auto data = read_file(path);
     uint32_t num_entries = static_cast<uint32_t>(data.size()) / 4;
     uint32_t max_entries = model.lookup_table().num_entries();
-    num_entries = std::min(num_entries, max_entries);
+    if (num_entries > max_entries) {
+        throw std::runtime_error(
+            "load_lookup_table: file holds " + std::to_string(num_entries) +
+            " entries but lookup_table_entries is " +
+            std::to_string(max_entries) + "; increase lookup_table_entries");
+    }
 
     for (uint32_t i = 0; i < num_entries; ++i) {
         uint32_t val;
@@ -182,7 +225,10 @@ void load_data(FunctionalModel& model, const std::string& path, uint32_t base_ad
     uint32_t copy_size = static_cast<uint32_t>(data.size());
     uint32_t available = mem_size - base_addr;
     if (copy_size > available) {
-        copy_size = available;
+        throw std::runtime_error("load_data: file \"" + path + "\" (" +
+            std::to_string(copy_size) + " bytes) does not fit at base_addr " +
+            std::to_string(base_addr) + " (only " + std::to_string(available) +
+            " of " + std::to_string(mem_size) + " bytes available)");
     }
     std::memcpy(model.memory().data() + base_addr, data.data(), copy_size);
 }

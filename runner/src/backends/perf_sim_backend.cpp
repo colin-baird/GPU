@@ -131,7 +131,12 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
 
     // Create functional model and load program image
     FunctionalModel model(config);
-    load_image(model, image);
+    try {
+        load_image(model, image);
+    } catch (const std::exception& e) {
+        std::cerr << "Error loading program image: " << e.what() << "\n";
+        return 1;
+    }
 
     if (config.start_pc == 0 && image.entry_pc != 0) {
         config.start_pc = image.entry_pc;
