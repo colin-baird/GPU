@@ -367,3 +367,148 @@ TEST_CASE("SmemStreamArbitration: tensor_stream_smem_blocked_cycles is nonzero a
     REQUIRE(two_tiles >= 2 * one_tile - 2);
     REQUIRE(two_tiles <= 2 * one_tile + 2);
 }
+
+// ---------------------------------------------------------------------------
+// Unit-level regression for the same-cycle acquisition race (spec sec 5.7).
+//
+// Claim: on the one cycle where the streamer stages the ownership grant
+// (SharedMemoryUnit's committed busy reads false, committed grant still
+// false), the SharedMemoryUnit must NOT pop a new SHLD/SHST from
+// shared_mem_fifo_. Before the next_smem_acquire combinational-backward
+// wire existed, both sides read only the other's committed state, saw each
+// other idle, and started in the same cycle -- next cycle the tensor stream
+// and the shared access both ran, violating the exclusive-port contract.
+//
+// Driven at the unit level (TensorUnit + SharedMemoryUnit + the cross-stage
+// RegFifo, cross-wired exactly as TimingModel wires them) so the coincidence
+// cycle is constructed deterministically rather than hoped for via program
+// timing. Evaluate order mirrors the production sweep: tensor (backward
+// producer of the acquire wire) before shared (consumer).
+// ---------------------------------------------------------------------------
+#include "gpu_sim/timing/ldst_unit.h"
+#include "gpu_sim/timing/shared_memory_unit.h"
+#include "gpu_sim/timing/tensor_unit.h"
+
+namespace {
+
+struct RaceFixture {
+    Stats stats;
+    RegFifo<AddrGenFIFOEntry> fifo;
+    SharedMemoryUnit shared_unit;
+    TensorUnit tensor_unit;
+
+    RaceFixture()
+        : shared_unit(/*num_banks=*/16, /*bram_latency_cycles=*/1, stats),
+          tensor_unit(/*array_dim=*/16, /*fifo_depth=*/16, stats) {
+        shared_unit.set_shared_mem_fifo(&fifo);
+        shared_unit.set_tensor_unit(&tensor_unit);
+        tensor_unit.set_shared_memory_unit(&shared_unit);
+    }
+
+    // One tick in production order: seeds, tensor.evaluate (drives the
+    // acquire wire), shared.evaluate (reads it), commits, cross-stage FIFO
+    // commit last (TimingModel::commit_cross_stage_fifos analog). accept()
+    // must run AFTER the seeds (in production it is called from inside
+    // TensorUnit::evaluate via the opcoll pull) -- seed_all() would discard
+    // a push staged before it.
+    void tick(const DispatchInput* accept_input = nullptr) {
+        tensor_unit.seed_next();
+        shared_unit.seed_next();
+        if (accept_input != nullptr) {
+            tensor_unit.accept(*accept_input, 0);
+        }
+        tensor_unit.evaluate();
+        shared_unit.evaluate();
+        tensor_unit.commit();
+        shared_unit.commit();
+        fifo.commit();
+    }
+};
+
+DispatchInput make_tmma_input() {
+    DispatchInput input;
+    input.decoded.type = InstructionType::TMMA;
+    input.decoded.target_unit = ExecUnit::TENSOR;
+    input.decoded.tmem_row = 0;
+    input.decoded.tmma_hi = false;
+    input.warp_id = 0;
+    input.pc = 0;
+    return input;
+}
+
+AddrGenFIFOEntry make_shld_entry() {
+    AddrGenFIFOEntry e;
+    e.valid = true;
+    e.warp_id = 1;
+    e.dest_reg = 5;
+    e.is_load = true;
+    e.trace.decoded.type = InstructionType::SHARED_LOAD;
+    e.trace.is_shared_load = true;
+    e.trace.active_mask = 0xFFFFFFFFu;
+    for (int lane = 0; lane < 32; ++lane) {
+        e.trace.mem_addresses[lane] = 0;  // broadcast, conflict-free
+        e.trace.results[lane] = 42;
+    }
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("SmemStreamArbitration: SharedMemoryUnit does not pop a new entry "
+          "on the streamer's acquisition cycle (same-cycle race regression)",
+          "[tensor][smem][unit]") {
+    RaceFixture f;
+
+    // Cycle 1: a TMMA lands in the tensor FIFO (staged push; committed at
+    // end of cycle) and an SHLD lands in the shared-memory FIFO. Neither
+    // side can act on either yet -- both reads are committed-state.
+    const DispatchInput tmma = make_tmma_input();
+    f.fifo.stage_push(make_shld_entry());
+    f.tick(&tmma);
+    REQUIRE(f.tensor_unit.current_busy());          // TMMA committed
+    REQUIRE(f.fifo.current_size() == 1);            // SHLD committed
+    REQUIRE_FALSE(f.tensor_unit.current_smem_owned());
+    REQUIRE_FALSE(f.shared_unit.current_busy());
+
+    // Cycle 2 -- the constructed coincidence: the streamer sees the
+    // SharedMemoryUnit committed-idle and stages the grant; the
+    // SharedMemoryUnit sees a committed SHLD at its FIFO head and the
+    // committed grant still false. Without the acquire wire both would
+    // start. The wire must make the SharedMemoryUnit defer.
+    f.tick();
+    CHECK(f.tensor_unit.current_smem_owned());
+    CHECK_FALSE(f.shared_unit.current_busy());      // pop deferred
+    CHECK(f.fifo.current_size() == 1);              // entry still queued
+
+    // Exclusivity invariant across the whole stream window: while the
+    // grant is held, the SharedMemoryUnit never starts.
+    for (int i = 0; i < 200 && f.tensor_unit.current_smem_owned(); ++i) {
+        CHECK_FALSE(f.shared_unit.current_busy());
+        f.tick();
+    }
+    REQUIRE_FALSE(f.tensor_unit.current_smem_owned());  // stream ended
+
+    // After release the queued SHLD drains normally and returns its data.
+    for (int i = 0; i < 10 && !f.shared_unit.current_has_result(); ++i) {
+        f.tick();
+    }
+    REQUIRE(f.shared_unit.current_has_result());
+    WritebackEntry wb = f.shared_unit.consume_result();
+    CHECK(wb.warp_id == 1);
+    CHECK(wb.dest_reg == 5);
+    CHECK(wb.values[0] == 42);
+}
+
+TEST_CASE("SmemStreamArbitration: no tensor SMEM demand leaves the "
+          "SharedMemoryUnit pop path unaffected",
+          "[tensor][smem][unit]") {
+    // Sanity complement: with no tensor op queued, the acquire wire never
+    // asserts and the SHLD pops on its first eligible cycle.
+    RaceFixture f;
+    f.fifo.stage_push(make_shld_entry());
+    f.tick();                                   // SHLD commits into the FIFO
+    REQUIRE(f.fifo.current_size() == 1);
+    f.tick();                                   // idle-pop cycle
+    CHECK(f.shared_unit.current_busy());
+    CHECK(f.fifo.current_empty());
+}

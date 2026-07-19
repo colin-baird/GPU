@@ -812,6 +812,15 @@ bool TimingModel::tick() {
     // cmd_in_flight_) state.
     coalescing_->evaluate();
 
+    // TensorUnit evaluates BEFORE SharedMemoryUnit: it is the backward
+    // producer of the same-cycle SMEM-ownership acquire wire
+    // (next_smem_acquire, spec §5.7) that the SharedMemoryUnit's idle-pop
+    // gate reads -- the standard producer-before-consumer ordering for a
+    // combinational-backward Wire. Its other inputs (opcoll output, the
+    // SharedMemoryUnit's busy state) are committed reads, so hoisting it
+    // out of the unit block below changes nothing else.
+    tensor_->evaluate();
+
     // SharedMemoryUnit is the consumer of the SECOND cross-stage AGU FIFO
     // (the shared-memory path); it sits in dataflow parallel to the
     // coalescing -> cache -> gather-buffer chain. As a writeback source it is
@@ -832,7 +841,6 @@ bool TimingModel::tick() {
     // combinational ALU->frontend redirect works.
     alu_->evaluate();
     mul_->evaluate();
-    tensor_->evaluate();
     div_->evaluate();
     tlookup_->evaluate();
     ldst_->evaluate();

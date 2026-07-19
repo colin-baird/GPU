@@ -93,6 +93,11 @@ bool TensorUnit::compute_needs_smem_request(uint64_t now) const {
 }
 
 void TensorUnit::evaluate() {
+    // Top-of-evaluate de-assert of the same-cycle acquire wire (Wire
+    // convention): re-driven below if the grant is staged this cycle. On a
+    // stalled re-evaluated cycle the reset+re-drive repeats identically.
+    smem_acquire_.reset();
+
     // Logical-clock tick, mirroring DivideUnit: commit() holds on a
     // writeback stall, so this advances exactly once per non-frozen cycle.
     logical_cycle_.set_next(logical_cycle_.current() + 1);
@@ -115,11 +120,20 @@ void TensorUnit::evaluate() {
     // between tiles) -- the default (seeded next_ == current_) already
     // encodes "hold" when neither the acquire nor the release condition
     // fires this cycle.
+    //
+    // The committed-busy read alone leaves a same-cycle race: the
+    // SharedMemoryUnit could pop a new SHLD/SHST in this very cycle (its
+    // committed busy still reads false here) while we stage the grant. The
+    // smem_acquire_ Wire closes it -- the SharedMemoryUnit's idle-pop gate
+    // (which evaluates AFTER this unit in the sweep) ORs it with the
+    // committed grant, so a same-cycle tie resolves in the streamer's
+    // favor (absolute priority, spec sec 5.7).
     const bool needs_smem_now = compute_needs_smem_request(now);
     const bool shared_mem_busy =
         shared_mem_unit_ != nullptr && shared_mem_unit_->current_busy();
     if (!smem_owned_.current() && needs_smem_now && !shared_mem_busy) {
         smem_owned_.set_next(true);
+        smem_acquire_.drive(true);
     } else if (smem_owned_.current() && !needs_smem_now) {
         smem_owned_.set_next(false);
     }
@@ -228,6 +242,7 @@ void TensorUnit::reset() {
     accepted_this_cycle_.reset();
     tile_active_this_cycle_.reset();
     next_completion_.reset();
+    smem_acquire_.reset();
 }
 
 WritebackEntry TensorUnit::consume_result() {

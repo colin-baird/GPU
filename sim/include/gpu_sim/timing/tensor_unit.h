@@ -96,6 +96,18 @@ public:
     // from shared_mem_fifo_.
     bool current_smem_owned() const { return smem_owned_.current(); }
 
+    // COMBINATIONAL backward acquire wire (spec sec 5.7): asserted during
+    // evaluate() on the cycle the streamer STAGES the ownership grant
+    // (smem_owned_ commits at end of this cycle). SharedMemoryUnit's
+    // idle-pop gate ORs this with current_smem_owned() so both sides cannot
+    // start in the same cycle: without it, the SharedMemoryUnit could pop a
+    // new SHLD/SHST in the very cycle the streamer observes it idle and
+    // stages the grant -- next cycle both would run, violating exclusivity.
+    // Requires TensorUnit::evaluate() to run BEFORE
+    // SharedMemoryUnit::evaluate() in the sweep (backward producer before
+    // consumer). Tie goes to the streamer, matching its absolute priority.
+    bool next_smem_acquire() const { return smem_acquire_.value(); }
+
 private:
     // One in-flight (scheduled but not yet completed) op's computed
     // absolute-logical-cycle completion time, plus its type (needed to
@@ -172,6 +184,9 @@ private:
     Wire<bool> accepted_this_cycle_;
     Wire<bool> tile_active_this_cycle_;
     Wire<CompletionRequest> next_completion_;
+    // Same-cycle ownership-acquire signal (see next_smem_acquire()). Reset
+    // at the top of evaluate(), driven when the grant is staged.
+    Wire<bool> smem_acquire_;
 
     // Nullptr-tolerant back-pointers.
     OperandCollector* opcoll_ = nullptr;             // back-pointer

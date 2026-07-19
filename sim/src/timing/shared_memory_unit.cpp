@@ -168,11 +168,20 @@ void SharedMemoryUnit::evaluate() {
     // tensor orchestrator's SMEM streamer holds the scratchpad, this unit
     // must not start draining a new SHLD/SHST -- a REGISTERED committed-state
     // read of the streamer's grant Reg (one cycle to acquire, one to
-    // release). An in-flight access already popped continues regardless
-    // (guarded above by the busy_.next() early return); only the IDLE-pop
-    // path is blocked. nullptr-tolerant: no tensor unit wired => never
-    // blocked, matching prior (pre-tensor-core) behavior exactly.
-    if (tensor_unit_ != nullptr && tensor_unit_->current_smem_owned()) {
+    // release), ORed with the streamer's same-cycle COMBINATIONAL acquire
+    // wire (next_smem_acquire): on the one cycle where the streamer stages
+    // the grant, the committed grant still reads false here, and without
+    // the wire this unit could pop a new entry in that same cycle -- both
+    // sides would then run concurrently next cycle, violating exclusivity.
+    // TensorUnit::evaluate() runs before this unit in the sweep (backward
+    // producer before consumer), so the wire is valid to read; the tie
+    // resolves in the streamer's favor (absolute priority). An in-flight
+    // access already popped continues regardless (guarded above by the
+    // busy_.next() early return); only the IDLE-pop path is blocked.
+    // nullptr-tolerant: no tensor unit wired => never blocked, matching
+    // prior (pre-tensor-core) behavior exactly.
+    if (tensor_unit_ != nullptr && (tensor_unit_->current_smem_owned() ||
+                                    tensor_unit_->next_smem_acquire())) {
         return;
     }
 

@@ -43,13 +43,22 @@ MODULE_ORDER: tuple[str, ...] = (
     "OperandCollector",
     "ALUUnit",
     "MultiplyUnit",
-    "TensorUnit",
     "DivideUnit",
     "TLookupUnit",
     "LdStUnit",
     "CoalescingUnit",
     "LoadGatherBufferFile",
     "SharedMemoryUnit",
+    # TensorUnit sits AFTER SharedMemoryUnit: the tensor orchestrator's
+    # SMEM streamer is the scratchpad port's exclusive-ownership arbiter
+    # (spec §5.7), so for the shared-memory drain path it is the
+    # downstream authority — its combinational acquire wire
+    # (next_smem_acquire) is back-pressure flowing upstream into the
+    # SharedMemoryUnit's idle-pop gate, and the evaluate sweep runs the
+    # TensorUnit before the SharedMemoryUnit accordingly. Its issue-side
+    # edges (opcoll→unit pull, FIFO-occupancy gate, scoreboard
+    # decrement) are direction-compatible with this position too.
+    "TensorUnit",
     "L1Cache",
     "ExternalMemoryInterface",
     "WritebackArbiter",

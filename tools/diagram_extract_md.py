@@ -331,10 +331,12 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     ],
     # Row 21: the TENSOR orchestrator's cross-stage edges (spec §4.6.1/§5.7).
     #   - The SMEM-streamer ownership handshake with the SharedMemoryUnit is a
-    #     REGISTERED committed-state read in BOTH directions: TensorUnit reads
+    #     REGISTERED committed-state read in BOTH directions — TensorUnit reads
     #     the SharedMemoryUnit's committed busy before asserting the grant, and
     #     the SharedMemoryUnit reads TensorUnit's committed grant before popping
-    #     new shared_mem_fifo_ work.
+    #     new shared_mem_fifo_ work — plus one COMBINATIONAL backward acquire
+    #     wire (next_smem_acquire) closing the same-cycle acquisition tie: the
+    #     SharedMemoryUnit's idle-pop gate ORs it with the committed grant.
     #   - The scheduler's tensor-FIFO occupancy gate reads TensorUnit's
     #     committed FIFO size/pushes (a REGISTERED back-pressure accessor, a
     #     clone of the LdSt FIFO-occupancy gate).
@@ -345,6 +347,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     21: [
         ("SharedMemoryUnit", "TensorUnit",       "REGISTERED",    "smem busy"),
         ("TensorUnit",       "SharedMemoryUnit", "REGISTERED",    "smem grant"),
+        ("TensorUnit",       "SharedMemoryUnit", "COMBINATIONAL", "smem acquire"),
         ("TensorUnit",       "WarpScheduler",    "REGISTERED",    "tensor FIFO occupancy"),
     ],
     # Row 22: TensorUnit completion drives the per-warp outstanding-tensor

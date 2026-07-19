@@ -86,13 +86,16 @@ public:
     void set_ldst_unit(LdStUnit* ldst) { ldst_ = ldst; }
     // Back-pointer to the tensor orchestrator's SMEM streamer (spec sec
     // 5.7). evaluate()'s idle-pop path reads current_smem_owned() (a
-    // REGISTERED committed-state read) before popping a new entry from
-    // shared_mem_fifo_: while the streamer holds exclusive SMEM ownership,
-    // this unit must not start draining a queued SHLD/SHST. An in-flight
-    // access already popped continues draining regardless — the streamer
-    // waits for it via the SharedMemoryUnit's own current_busy() read on its
-    // side of the handshake. nullptr-tolerant for unit tests (no tensor unit
-    // wired => ownership is never held, matching prior behavior exactly).
+    // REGISTERED committed-state read) ORed with next_smem_acquire() (the
+    // streamer's same-cycle COMBINATIONAL acquire wire — TensorUnit must
+    // evaluate before this unit) before popping a new entry from
+    // shared_mem_fifo_: while the streamer holds — or is acquiring —
+    // exclusive SMEM ownership, this unit must not start draining a queued
+    // SHLD/SHST. An in-flight access already popped continues draining
+    // regardless — the streamer waits for it via the SharedMemoryUnit's own
+    // current_busy() read on its side of the handshake. nullptr-tolerant for
+    // unit tests (no tensor unit wired => ownership is never held, matching
+    // prior behavior exactly).
     void set_tensor_unit(const class TensorUnit* tensor_unit) {
         tensor_unit_ = tensor_unit;
     }
