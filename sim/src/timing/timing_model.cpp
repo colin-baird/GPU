@@ -523,6 +523,16 @@ bool TimingModel::tick() {
         // committed state and stages transitions via set_next() /
         // next_mut() onto seeded next_ slots.
         panic_->seed_next();
+        // Seed the scoreboard: tensor completions continue during the
+        // panic drain (tensor_->commit() below stages
+        // decrement_outstanding_tensor into the scoreboard's next_ slot),
+        // and the drain check (execution_units_drained ->
+        // tensor_counters_drained) reads COMMITTED counters. Without this
+        // seed/commit pair the staged decrements never latch, the drain
+        // check keeps seeing stale outstanding counts, and every
+        // tensor-outstanding panic waits out the full MAX_DRAIN_CYCLES
+        // escape hatch instead of detecting quiescence.
+        scoreboard_.seed_next();
         // Apply any deferred claim before cache evaluates so that
         // FILL/secondary writes deposited this cycle observe the
         // freshly-applied claim metadata. In the panic path this is a no-op
@@ -566,6 +576,13 @@ bool TimingModel::tick() {
         cache_->commit();
         mem_if_->commit();
         gather_file_->commit();
+        // Latch the scoreboard AFTER tensor_->commit() (which stages this
+        // cycle's completion decrement), mirroring the non-panic commit
+        // order, so the next panic tick's drain check reads the decremented
+        // committed counters. The wb_arbiter's stall wire was reset by its
+        // flush() at panic entry and the arbiter never evaluates in this
+        // branch, so tensor completions are never stall-frozen here.
+        scoreboard_.commit();
         // Latch the panic FSM's Regs. Ungated by design — the panic flow
         // runs independently of the writeback-stall gate. Sequenced before
         // record_cycle_trace(false) below so the post-commit snapshot reads
@@ -932,6 +949,30 @@ bool TimingModel::tick() {
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         warps_[w].instr_buffer.commit(flush_bits[w]);
         warps_[w].commit();
+    }
+    // Panic-flush counter compensation, staged BEFORE the scoreboard commit
+    // below so it latches this same tick (the panic branch's seed_next()
+    // would discard a post-commit staged write next tick). A TMMA/TMEMLD/
+    // TMEMZ increments its warp's outstanding-tensor counter at ISSUE, but
+    // the decrement only fires from the TensorUnit's completion — and the
+    // two ops possibly still in the issue->accept travel window (the
+    // scheduler's committed output slot, issued this tick, and the opcoll's
+    // committed output slot, issued last tick) are dropped by the
+    // pending_panic_flush_ cascade at the end of this tick and never reach
+    // the unit. Without compensation their counters leak and the panic
+    // drain's tensor_counters_drained() check can never see zero — forcing
+    // the MAX_DRAIN_CYCLES escape hatch. (Ops the TensorUnit already
+    // accepted are no longer in these slots — post-commit, each slot holds
+    // only the not-yet-consumed op — so no completion double-decrements.)
+    if (pending_panic_flush_.value()) {
+        if (const auto& issued = scheduler_->current_output();
+            issued && issued->decoded.target_unit == ExecUnit::TENSOR) {
+            scoreboard_.decrement_outstanding_tensor(issued->warp_id);
+        }
+        if (const auto& dispatched = opcoll_->current_output();
+            dispatched && dispatched->decoded.target_unit == ExecUnit::TENSOR) {
+            scoreboard_.decrement_outstanding_tensor(dispatched->warp_id);
+        }
     }
     scoreboard_.commit();
     // Flip branch-shadow tracker. Sequenced after every stage that may have

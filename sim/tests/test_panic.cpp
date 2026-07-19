@@ -271,3 +271,74 @@ TEST_CASE("PanicController: reset clears state", "[panic]") {
     REQUIRE_FALSE(panic.is_active());
     REQUIRE_FALSE(panic.is_done());
 }
+
+// ---------------------------------------------------------------------------
+// Regression: the panic drain must OBSERVE tensor completions, not wait out
+// the escape hatch. Tensor completions during the panic drain stage their
+// scoreboard decrement (TensorUnit::commit ->
+// decrement_outstanding_tensor), and the drain check
+// (execution_units_drained -> tensor_counters_drained) reads COMMITTED
+// counters -- so the panic branch of TimingModel::tick() must seed and
+// commit the scoreboard like the normal branch does. Before that, the
+// staged decrements never latched, the drain check saw stale outstanding
+// counts forever, and every tensor-outstanding panic burned the full
+// MAX_DRAIN_CYCLES (32) escape hatch before halting.
+//
+// Two distinct paths must both keep the counter consistent:
+//   * bubbles >= 1: the TMEMZ (single execute cycle, completion at start+1
+//     -- the shortest tensor op) reaches the TensorUnit before the panic
+//     flush; its completion fires in the first drain cycles and its
+//     decrement must LATCH (the seed/commit pair in the panic branch).
+//   * bubbles == 0: the TMEMZ is still in the issue->accept travel window
+//     (the scheduler/opcoll committed output slots) when the panic flush
+//     drops it -- it never reaches the unit, so its issue-time increment
+//     must be compensated at flush (the pending_panic_flush_ decrement
+//     block staged before the trigger tick's scoreboard commit).
+// Either omission forces the ~32-cycle escape hatch, comfortably outside
+// the +12-cycle tolerance asserted here.
+// ---------------------------------------------------------------------------
+static uint32_t encode_tmemz(uint32_t row) {
+    return i_type(static_cast<int32_t>(row), 0, isa::FUNCT3_TMEMZ, 0,
+                  isa::OP_TENSOR);
+}
+
+TEST_CASE("Panic: drain detects tensor-counter quiescence instead of waiting "
+          "out the escape hatch",
+          "[panic][tensor]") {
+    auto run_cycles = [](bool with_tensor_op, int bubbles) -> uint64_t {
+        SimConfig config;
+        config.num_warps = 1;
+        config.start_pc = 0;
+        FunctionalModel model(config);
+        // 0x00: TMEMZ row0 (or NOP)  # outstanding-tensor counter -> 1
+        //       <bubbles x NOP>
+        //       EBREAK               # panic with the tensor op in flight
+        uint32_t idx = 0;
+        model.instruction_memory().write(
+            idx++, with_tensor_op ? encode_tmemz(0) : encode_addi(0, 0, 0));
+        for (int b = 0; b < bubbles; ++b) {
+            model.instruction_memory().write(idx++, encode_addi(0, 0, 0));
+        }
+        model.instruction_memory().write(idx++, encode_ebreak());
+        model.init_kernel(config);
+
+        Stats stats;
+        TimingModel timing(config, model, stats);
+        timing.run(1000);
+        REQUIRE(timing.cycle_count() < 1000);
+        REQUIRE(model.is_panicked());
+        return timing.cycle_count();
+    };
+
+    SECTION("tensor op accepted by the unit: completion latches during drain") {
+        const uint64_t baseline = run_cycles(false, /*bubbles=*/2);
+        const uint64_t with_tensor = run_cycles(true, /*bubbles=*/2);
+        CHECK(with_tensor <= baseline + 12);
+    }
+    SECTION("tensor op flushed in the issue->accept window: counter "
+            "compensated at flush") {
+        const uint64_t baseline = run_cycles(false, /*bubbles=*/0);
+        const uint64_t with_tensor = run_cycles(true, /*bubbles=*/0);
+        CHECK(with_tensor <= baseline + 12);
+    }
+}
