@@ -61,12 +61,30 @@ enum class InstructionType : uint8_t {
     TMEM_READ,      // gpr_lane_c[rd] <- tmem[row][c] for all lanes (custom-0 funct3=0x2)
     TMEM_ZERO,      // tmem[row][*] <- 0 (custom-0 funct3=0x3)
     TWAIT,          // stall issuing warp until outstanding-tensor counter <= imm (custom-0 funct3=0x4)
+    SETRPC,         // push a SYNC reconvergence entry (rpc = pc + B-imm) (custom-0 funct3=0x5)
+    JOIN,           // pop the divergence stack: switch to parked path or reconverge (custom-0 funct3=0x6)
     ECALL,
     EBREAK,
     CSR,
     FENCE,
     BARRIER,        // all-warp synchronization (custom-2 funct3=0x0); functional no-op
     INVALID
+};
+
+// Control-flow outcome of an instruction with respect to the per-warp active
+// mask and divergence stack (spec sec 2.6). Carried on TraceEvent so the timing
+// model (Phase 2) can drive the same push/redirect/merge the functional model
+// resolved at execute time. NONE for every non-control instruction, for
+// unconditional JAL/JALR (their redirect rides the existing branch_taken /
+// branch_target fields, unchanged), and for SETRPC (which only arms the pending
+// reconvergence PC — no stack effect, no redirect).
+enum class DivergenceOutcome : uint8_t {
+    UNIFORM_BRANCH,   // conditional branch: all active lanes agreed (no stack change)
+    DIVERGE_PUSH,     // conditional branch split: entry pushed, active mask narrowed
+    JOIN_SWITCH,      // JOIN drained an entry with a parked group: redirect to it
+    JOIN_MERGE,       // JOIN drained one or more spent entries: reconverged, fall through
+    JOIN_NOP,         // JOIN whose top-of-stack rpc did not match its address: no-op
+    NONE
 };
 
 enum class AluOp : uint8_t {

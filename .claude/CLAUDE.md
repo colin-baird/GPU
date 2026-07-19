@@ -6,7 +6,7 @@
 
 A from-scratch GPU design in Verilog targeting FPGA synthesis and simulation. The goal is a single streaming multiprocessor (SM) that executes SIMT warps of 32 threads using the RISC-V RV32IM ISA with custom extensions, ultimately running quantized LLM inference (INT8×INT8 → INT32 accumulate).
 
-The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA feasibility: integer-only arithmetic, no divergence handling, single SM. A per-SM shared-memory scratchpad (banked, SHLD/SHST; see spec §5.7) is implemented; cross-warp barriers/synchronization remain out of scope.
+The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA feasibility: integer-only arithmetic, single SM. Warp-divergence support (per-warp active mask + armed-rpc reconvergence stack, SETRPC/JOIN; spec §2.6) is implemented in the functional model; the timing model and the automatic assembly instrumentation pass are in progress (see `project-plans/gently-forking-fjord.md`). A per-SM shared-memory scratchpad (banked, SHLD/SHST; spec §5.7) and an all-resident-warp BARRIER (spec §2.5, §4.9) are implemented.
 
 ## Architecture at a Glance
 

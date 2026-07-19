@@ -34,7 +34,13 @@ int PerfSimBackend::run_functional_only(FunctionalModel& model,
             TraceEvent evt = model.execute(w, pcs[w]);
             ++total_instructions;
 
-            if (evt.is_branch && evt.branch_taken) {
+            // Divergence-aware PC advance (spec sec 2.6). A JOIN that pops a DIV
+            // entry redirects to the parked taken path; every other outcome
+            // (uniform branch, DIVERGE_PUSH continuing at fall-through, SETRPC,
+            // JOIN merge) advances via the scalar branch fields or falls through.
+            if (evt.div_outcome == DivergenceOutcome::JOIN_SWITCH) {
+                pcs[w] = evt.div_next_pc;
+            } else if (evt.is_branch && evt.branch_taken) {
                 pcs[w] = evt.branch_target;
             } else {
                 pcs[w] += 4;

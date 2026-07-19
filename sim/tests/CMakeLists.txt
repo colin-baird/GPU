@@ -10,6 +10,7 @@ endfunction()
 
 add_gpu_test(test_reg test_reg.cpp)
 add_gpu_test(test_decoder test_decoder.cpp)
+add_gpu_test(test_divergence_functional test_divergence_functional.cpp)
 add_gpu_test(test_tensor_memory test_tensor_memory.cpp)
 add_gpu_test(test_alu test_alu.cpp)
 add_gpu_test(test_functional test_functional.cpp)

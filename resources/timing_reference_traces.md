@@ -352,6 +352,13 @@ serialized (not overlapped); per-unit DIV count = 2 over ≈ 2×32 cycles for th
 
 ## Group B — Branch redirection
 
+> **Uniform-only baseline.** Every scenario in Group B is a *fully-converged* warp
+> (all-ones active mask, no `SETRPC`/`JOIN`, no divergent branch). These remain
+> exactly valid under warp divergence (§2.6): a uniform branch behaves identically
+> with or without divergence support (primitive DP5). The divergent counterparts —
+> mask-narrowing branches, `JOIN_SWITCH`/`JOIN_MERGE`, and the instrument-all
+> overhead — live in **Group F**.
+
 ### B1 — Correctly-predicted backward branch (taken) *(exact)*
 
 ```
@@ -860,6 +867,360 @@ own completion (already validated by `test_smem_stream_arbitration.cpp`'s
 completion cycle (40) independently corroborates the grant/stream-start hop
 count assumed above, since E1 matched the simulator exactly on first
 derivation (see the resolution note).
+
+---
+
+## Group F — Warp divergence: SETRPC/JOIN and divergent branches
+
+Derived from spec §2.6 (active mask + reconvergence stack), §4.2 (per-lane branch
+resolution and the extended redirect request), and §4.7 (writeback), plus the
+**pinned divergence timing policy** recorded below. Single warp unless a scenario
+says otherwise; default `divergence_stack_depth = 32`.
+
+> **Status — clean-room, PRE-implementation (Phase 2).** Unlike Groups A–E, these
+> traces are written *before* the timing-model home for the mask/stack exists
+> (§2.6 "later-phase"; plan risk #3). They **pin the intended cycle behavior** for
+> the implementer to hit, and are **not yet measured** against the simulator — there
+> is no "resolution against the simulator" for Group F yet. A simulator mismatch at
+> any Group F cycle is a triage point, not automatically a reference error.
+
+**Semantics — v3 "armed-rpc"** (this supersedes any `SYNC`/`DIV`-two-entry stack
+description still present in spec §2.6 / §3, which is being rewritten concurrently;
+see the flags at the end of this group for the resulting spec-text conflict):
+
+- **`SETRPC rpc`** — a plain ALU op that **arms** a per-warp `rpc` register. No stack
+  push, no redirect, no branch shadow.
+- **Uniform conditional branch** — *exactly* today's P4 behavior (scalar taken/target
+  redirect), no stack effect and no mask change, regardless of any preceding
+  `SETRPC`.
+- **Divergent conditional branch** — pushes **one** stack entry
+  `E = {rpc (from the armed register), other_pc = taken target, other_mask = taken
+  lanes, restore_mask = active mask}`, sets `active &= ~taken` (not-taken side runs
+  first), and resolves as a **mispredict-style flush redirecting to the
+  FALL-THROUGH** PC.
+- **`JOIN` at address `A`** — pop-driven, three cases:
+  - stack empty **or** `TOS.rpc != A` → **no-op**: resolves like a correctly-predicted
+    branch (shadow cleared, no flush).
+  - `TOS.rpc == A` and `TOS.other_mask != 0` → **`JOIN_SWITCH`**: mispredict-style
+    flush + redirect to `other_pc` with `active ← other_mask`; the entry **remains**
+    with `other_mask` cleared (the switched-to path re-executes this same `JOIN`).
+  - `TOS.rpc == A` and `TOS.other_mask == 0` → **`JOIN_MERGE`**: `active ←
+    restore_mask`, pop, and the drain **continues to further same-`rpc` entries in
+    the same resolve** (multi-merge in one resolve — **FLAGGED**); resolves without
+    flush (fall-through was correct).
+- One stack entry per *open divergent* region (uniform regions cost nothing on the
+  stack); depth 32 covers 32 nested divergent regions.
+
+**Pinned timing policy** (treat as spec for these traces):
+
+1. `SETRPC` executes in the ALU like a simple ALU op — never redirects, never enters
+   the branch shadow; it arms `rpc` as a side effect at resolve.
+2. `JOIN` issues to the ALU and **enters the branch shadow at issue** (warp
+   ineligible until resolution, like any branch); static prediction = fall-through.
+   `JOIN_MERGE` / no-op therefore resolve like a correctly-predicted branch (no
+   flush; shadow cleared at ALU resolve). `JOIN_SWITCH` resolves like a *mispredicted*
+   branch: full instruction-buffer flush + redirect to `other_pc` with `other_mask`
+   applied — the exact cycle offsets of P4's mispredict.
+3. A **divergent** conditional branch always resolves as a mispredict-style flush
+   *regardless of static prediction*: redirect to the fall-through PC,
+   `active &= ~taken`, entry pushed at resolve. **Policy note:** even when the static
+   predictor guessed not-taken and the fall-through path was already being fetched,
+   the fetch is **still flushed** — the mask must change, so the in-flight
+   full-mask fetches are invalid.
+4. A **uniform** branch under a preceding `SETRPC` behaves exactly like the P4
+   scenarios; the arm + `JOIN` add no cycles beyond the two instructions themselves.
+5. Mask/stack mutations become architecturally visible with the **same timing as PC
+   redirects** — applied by fetch off the resolve-cycle redirect wire, visible the
+   next cycle.
+
+### Divergence primitives (DP1–DP5)
+
+These extend **P4** (branch resolution / redirect). Cycle offsets are relative to
+the primitive's issue cycle `T`.
+
+- **DP1 — `SETRPC` (ALU-like arm, no shadow).** Issue @`T`; the next instruction
+  issues @`T+1` (back-to-back, like any independent ALU op). Arms `rpc` at ALU
+  resolve @`T+2`, visible @`T+3` (mask/stack visibility = P4 redirect timing). No
+  redirect, no flush, no shadow. Because `SETRPC` sits immediately before its branch,
+  its resolve (@`T+2`) is exactly one cycle *before* the branch's resolve
+  (@`T+1+2`), so `rpc` is always armed in time. *(Flagged: the exact arm-visibility
+  sub-cycle — fixed to registered visible-next-cycle.)*
+- **DP2 — divergent conditional branch.** Issue @`T` (`branch_in_flight` vis @`T+1`,
+  warp ineligible); ALU resolves @`T+2` → push `E`, `active &= ~taken`, **flush** +
+  redirect to fall-through. Redirected fetch @`T+3` → buffer @`T+4` → **first
+  narrowed-path issue @`T+5`**. `branch_flushes += 1`. Offsets identical to P4
+  mispredict; flushes even when statically predicted not-taken (policy note 3).
+- **DP3 — `JOIN_SWITCH`** (`TOS.rpc == A`, `other_mask != 0`). Issue @`T` enters the
+  shadow (vis @`T+1`); resolves @`T+2` → **flush** + redirect to `other_pc`,
+  `active ← other_mask`, entry retained with `other_mask ← 0`. **First switched-path
+  issue @`T+5`.** `branch_flushes += 1`. = P4 mispredict.
+- **DP4 — `JOIN_MERGE` / `JOIN` no-op** (`TOS.rpc == A` & `other_mask == 0`, restoring
+  `restore_mask` and popping — draining further same-`rpc` entries in the same resolve
+  [**FLAGGED**]; **or** stack empty / `TOS.rpc != A`, a pure no-op). Issue @`T` enters
+  the shadow (vis @`T+1`); resolves @`T+2` correct (fall-through predicted), **no
+  flush**, shadow cleared @`T+2` (scheduler sees @`T+3`). **Next issue @`T+3`.**
+  `branch_flushes += 0`. = P4 correct-prediction — a 2-cycle single-warp shadow
+  bubble, hidden by warp-switching with ≥2 resident warps.
+- **DP5 — uniform branch under `SETRPC`.** = P4 verbatim (correct → +0; mispredict →
+  +flush). No stack entry, no mask change. The `SETRPC` (DP1) and `JOIN` (DP4 no-op)
+  contribute only their own issue slots and the `JOIN` shadow bubble.
+
+---
+
+### F1 — Divergent forward branch (if/else) *(exact)*
+
+```
+0x00 SETRPC join          # I0  arm rpc = join (0x18)
+0x04 bne   x1, x2, else   # I1  DIVERGENT; forward → predicted NOT-TAKEN
+0x08 ADD   ... (if A)     # I2  fall-through / not-taken side
+0x0c ADD   ... (if B)     # I3
+0x10 j     join           # I4  JAL over the else body
+0x14 ADD   ... (else C)   # I5  else:  (= bne taken target)
+0x18 JOIN                 # I6  join:  (reconvergence address A = 0x18)
+0x1c ...                  # I7  next (reconverged)
+```
+
+Masks: `M = 0xFFFF_FFFF` (all lanes); take-the-else lanes (condition true)
+`T = 0x0000_FFFF`; if-side `Mif = ~T = 0xFFFF_0000`; else-side `Melse = T =
+0x0000_FFFF`. Branch issue cycle `T_br = 4`; JOIN#1 issue `T_j1 = 14`.
+
+| Cycle | Fetch | Issue | Mask@issue | Divergence / redirect event |
+|---|---|---|---|---|
+| 1 | I0 `SETRPC`(0x00) | — | — | |
+| 2 | I1 `bne`(0x04) | — | — | decode I0 |
+| 3 | I2(0x08, pred n/t) | I0 `SETRPC` | M | arms `rpc=0x18` @resolve 5 (vis 6); no shadow (DP1) |
+| 4 | I3(0x0c) | I1 `bne` | M | branch `T_br=4`; fwd pred not-taken; shadow set (vis 5) |
+| 5 | I4 `j`(0x10) | — (shadow) | — | |
+| 6 | — (flush) | — (shadow) | — | `bne` resolves @6 **DIVERGENT** (DP2): push `E{rpc 0x18, other_pc 0x14, other_mask T, restore M}`; `active←Mif`; flush; redirect fall-through 0x08; shadow cleared by fetch (vis 7); `branch_flushes+1` |
+| 7 | 0x08 I2 (if A) | — | — | redirected fetch |
+| 8 | 0x0c I3 (if B) | — | — | |
+| 9 | 0x10 I4 `j` | I2 (if A) | **Mif** | first narrowed-path issue `= T_br+5` |
+| 10 | 0x18 I6 `JOIN` (j pred-taken) | I3 (if B) | **Mif** | |
+| 11 | 0x1c I7 | I4 `j` (JAL) | Mif | JAL pred-taken→0x18; shadow (vis 12) |
+| 12 | — | — (shadow) | — | |
+| 13 | — | — (shadow) | — | JAL resolves @13 correct; no flush; clear vis 14 |
+| 14 | — | I6 `JOIN` #1 | Mif | `T_j1=14`; enters shadow (vis 15); `TOS=E`, `rpc` matches |
+| 15 | (0x1c pred f/t; flushed) | — (shadow) | — | |
+| 16 | — | — (shadow) | — | `JOIN` resolves @16 **JOIN_SWITCH** (`other_mask=T≠0`, DP3): flush; redirect `other_pc 0x14`; `active←Melse`; `E.other_mask←0` (entry retained); clear vis 17; `branch_flushes+1` |
+| 17 | 0x14 I5 (else C) | — | — | redirected fetch |
+| 18 | 0x18 I6 `JOIN` | — | — | |
+| 19 | 0x1c I7 | I5 (else C) | **Melse** | first switched-path issue `= T_j1+5` |
+| 20 | — | I6 `JOIN` #2 | Melse | JOIN `T=20`; enters shadow (vis 21); `TOS=E` |
+| 21 | — | — (shadow) | — | |
+| 22 | — | — (shadow) | — | `JOIN` resolves @22 **JOIN_MERGE** (`other_mask=0`, DP4): `active←restore M`; pop `E`; no flush; clear vis 23 |
+| 23 | — | I7 (next) | **M** | reconverged (full mask) |
+
+**Observables:** the reconverged instruction issues @**23**; `branch_flushes += 2`
+(the divergent `bne` and the `JOIN_SWITCH`); peak stack depth **1** (a single entry,
+retained across the switch, popped at the merge); the `JOIN` static instruction is
+issued **twice** (SWITCH then MERGE); mask sequence `M → Mif → Melse → M`. The
+divergent path costs **8 cycles** over the uniform pass of the same binary (F2's
+@15) — 5 for the `JOIN_SWITCH` refill plus the serial else body (`elseC` issue + the
+second `JOIN`).
+
+### F2 — Uniform not-taken branch through the instrumented shape: instrument-all overhead *(exact)*
+
+Same binary as F1, but the `bne` is **uniform not-taken** (all active lanes fall
+through). Per DP5 the branch is pure P4 (correctly predicted not-taken → no flush);
+`SETRPC` arms `rpc` harmlessly; the `JOIN` sees an **empty stack** → no-op (DP4). The
+else body is never fetched.
+
+| Cycle | Issue | Mask | Event |
+|---|---|---|---|
+| 3 | I0 `SETRPC` | M | arms `rpc` (no effect); no shadow |
+| 4 | I1 `bne` | M | uniform, fwd pred not-taken; shadow vis 5 |
+| 6 | — (shadow) | — | `bne` resolves @6 **correct** (DP5); no flush; no push; no mask change; clear vis 7 |
+| 7 | I2 (if A) | M | `= T_br+3` |
+| 8 | I3 (if B) | M | |
+| 9 | I4 `j` (JAL) | M | pred-taken 0x18; shadow vis 10 |
+| 11 | — | — | JAL resolves @11 correct |
+| 12 | I6 `JOIN` | M | `T=12`; enters shadow (vis 13); stack empty |
+| 14 | — (shadow) | — | `JOIN` resolves @14 **no-op** — like a correctly-predicted branch (DP4); no flush; clear vis 15 |
+| 15 | I7 (next) | M | reconverged |
+
+**Bare comparison** (identical code with the `SETRPC`/`JOIN` removed): `bne` issues
+@3 (P1), correct @5, `if A`@6, `if B`@7, `j`@8, `next`@**11**.
+
+**Overhead of instrument-all on a uniform branch = 4 single-warp cycles** (15 − 11):
+`SETRPC`'s issue slot (+1) + the `JOIN`'s issue slot (+1) + the `JOIN`'s 2-cycle
+shadow bubble (+2). The two shadow cycles are the *only* part that vanishes with
+warp-switching (≥2 resident warps), leaving the **irreducible cost of exactly 2
+extra dynamic instructions** per instrumented branch region — matching §2.6's
+"two cheap instructions per instrumented branch region." The `JOIN` shadow is the
+whole latency story; on a saturated multi-warp machine the throughput cost is 2
+issue slots.
+
+### F3 — Nested divergence (2-deep, minimal bodies) *(stack exact; cycles spot)*
+
+Outer if/else with an inner if/else in the outer not-taken side. Each `SETRPC`
+arms; each divergent branch pushes **one** entry.
+
+```
+0x00 SETRPC Jo(0x28)      # arm rpc = Jo
+0x04 bne_o  (DIVERGENT)   # To = outer-taken lanes
+0x08 SETRPC Ji(0x1c)      # arm rpc = Ji     (outer if-body)
+0x0c bne_i  (DIVERGENT)   # Ti ⊆ (M & ~To)
+0x10 ADD inner_if ; 0x14 j Ji
+0x18 ADD inner_else       # (bne_i taken target)
+0x1c JOIN (Ji)            # inner reconverge, A = 0x1c
+0x20 j Jo
+0x24 ADD outer_else       # (bne_o taken target)
+0x28 JOIN (Jo)            # outer reconverge, A = 0x28
+0x2c next
+```
+
+Stack over time (top = rightmost); `Eo = {rpc 0x28, To, restore M}`,
+`Ei = {rpc 0x1c, Ti, restore M&~To}`:
+
+| Event | Stack | Active mask |
+|---|---|---|
+| `SETRPC Jo` (arm) | `[]` | M |
+| `bne_o` divergent (push `Eo`) | `[Eo]` | M & ~To |
+| `SETRPC Ji` (arm) | `[Eo]` | M & ~To |
+| `bne_i` divergent (push `Ei`) | `[Eo, Ei]` **(peak depth 2)** | (M&~To) & ~Ti |
+| inner_if body … `JOIN(Ji)` #1 **SWITCH** (`Ei.other_mask→0`) | `[Eo, Ei]` | Ti |
+| inner_else … `JOIN(Ji)` #2 **MERGE** (pop `Ei`) | `[Eo]` | M & ~To |
+| `j Jo` … `JOIN(Jo)` #1 **SWITCH** (`Eo.other_mask→0`) | `[Eo]` | To |
+| outer_else … `JOIN(Jo)` #2 **MERGE** (pop `Eo`) | `[]` | M (reconverged) |
+
+**Pop order `Ei` then `Eo` (LIFO); peak depth 2** — one entry per open divergent
+region (contrast the stale two-entry-per-region spec text; see flags). Key issue
+cycles (each divergent branch and each `JOIN_SWITCH` is a DP2/DP3 +5 refill; each
+`JOIN_MERGE` a DP4 +2 shadow; the two `j` are JAL +2): `SETRPC Jo`@3, `bne_o`@4 →
+`SETRPC Ji`@9, `bne_i`@10 → `inner_if`@15, `j Ji`@16 → `JOIN(Ji)#1`@19 →
+`inner_else`@24, `JOIN(Ji)#2`@25 → `j Jo`@28 → `JOIN(Jo)#1`@31 → `outer_else`@36,
+`JOIN(Jo)#2`@37 → **next @40**. Four sub-paths serialized; `branch_flushes += 4`
+(two divergent branches, two switches). *(Cycles tagged spot — the full frontend
+interleave is intricate; the stack contents and the +5/+2 offsets are the exact
+invariants.)*
+
+**Multi-merge note (flagged).** This shape uses **distinct** reconvergence PCs
+(`Ji ≠ Jo`), so no single `JOIN` resolve drains more than one entry. Two divergent
+branches sharing **one** reconvergence PC — e.g. gcc's short-circuit `if (a && b)`,
+two branches whose IPDOM is the same join — would leave two same-`rpc` entries, and
+the final `JOIN_MERGE` drains **both in one resolve** (DP4). Whether that multi-pop
+costs one cycle or one-per-entry is not pinned; see flags.
+
+### F4 — Two-warp interleaving: W0 diverges while W1 runs uniform *(2W, spot)*
+
+```
+W0: the F1 divergent if/else (SETRPC; bne DIVERGENT; if A,B; j; else C; JOIN×2)
+W1: a long chain of independent ALU ops (no branches, no divergence)
+```
+
+W0's divergent region (issue cycles 3–23, F1) contains ~11 idle issue slots — the
+DP2 refill (bne @4 → if A @9), the JAL shadow (@12–13), the DP3 refill (JOIN#1 @14
+→ else C @19), and the two `JOIN` shadows (@15–16, @21–22). The loose round-robin
+scheduler (§4.3) finds **W1 eligible** on every cycle W0 is in a shadow or refill
+window and issues W1's ALU ops into those slots.
+
+**Observables (spot):** W0's divergence **serialization latency is hidden** by W1 —
+`total_cycles ≪ (W0-alone 20) + (W1-alone)`, exactly the A7 latency-hiding story
+(§11 Principle 4) applied to divergence instead of a divide. During W0's diverged
+window a new **active-lane-occupancy** counter reads `popcount(Mif)` then
+`popcount(Melse)` (< 32) while W1 contributes full-mask occupancy; the aggregate SM
+issue slot utilization stays high even though W0 alone is half-idle. Exact
+interleave alignment requires tuning W1's chain length (cf. A7/B5) — the invariant
+(W0's bubbles absorbed by W1) is the contracted result, not an absolute cycle.
+
+### F5 — Divergent loop-exit branch (lane-varying trip count) *(key-cycle exact; flagged)*
+
+Do-while loop; lanes `Q` run **1** iteration, lanes `P` run **2** (`M = P ∪ Q`).
+
+```
+0x00 loop: ADD body
+0x04 SETRPC exit(0x0c)     # arm rpc = exit   (per-iteration; arm-only ⇒ benign, see below)
+0x08 bne notdone, loop     # backward (0x00); taken = continue = notdone
+0x0c exit: JOIN            # A = 0x0c
+0x10 next
+```
+
+Semantics walk (`E = {rpc 0x0c, other_pc 0x00, other_mask = P, restore = M}`):
+
+| Event | Stack | Active mask |
+|---|---|---|
+| iter1 body; `SETRPC` arm | `[]` | M |
+| `bne` #1: taken=`P`, exit=`Q` → **DIVERGENT**, push `E` | `[E]` | Q (fall through to exit) |
+| `JOIN(0x0c)` #1 **SWITCH** (`other_mask=P≠0`; `E.other_mask→0`) → redirect loop | `[E]` | P |
+| iter2 body; `SETRPC` re-arm | `[E]` | P |
+| `bne` #2: taken=∅ → **uniform not-taken**, no push (mispredict: pred taken) | `[E]` | P (fall through to exit) |
+| `JOIN(0x0c)` #2 **MERGE** (`other_mask=0`, pop `E`) | `[]` | M (reconverged) |
+
+The exiting lanes `Q` reach the exit `JOIN`, which **switches away** to `P` (the
+continuing lanes) — so `Q` is **parked** (inactive, held in `E.restore_mask = M`)
+from `JOIN`#1 until `JOIN`#2 restores the full mask. Reconvergence is exactly at the
+loop exit.
+
+Key issue cycles (per-iteration `SETRPC`): `body`@3, `SETRPC`@4, `bne#1`@5
+(DIVERGENT, DP2 flush → exit) → `JOIN#1`@10 (SWITCH, DP3 flush → loop) → `body`@15,
+`SETRPC`@16, `bne#2`@17 (uniform backward, pred-taken **mispredict** → exit, P4) →
+`JOIN#2`@22 (MERGE, DP4 no-flush shadow) → **next @25**. `branch_flushes += 3`
+(divergent `bne#1`, `JOIN_SWITCH`, and the ordinary uniform loop-exit mispredict
+`bne#2`); peak stack depth **1**; only the *diverging* iteration pushes — the second
+(uniform) iteration touches the stack not at all.
+
+**Per-iteration `SETRPC` is benign under v3.** Because `SETRPC` only *arms* a
+register (no push), re-executing it every iteration merely re-writes `rpc = exit`;
+the stack never over-fills. (Under the earlier two-entry `SYNC`/`DIV` scheme a
+per-iteration `SETRPC` would push a fresh `SYNC` each pass and mis-reconverge, which
+would have forced preheader-only placement — the armed-rpc scheme removes that
+constraint. This is a genuine functional-correctness improvement of v3 worth calling
+out.) A **3-group** trip-count spread (e.g. 1/2/3 iterations) would make `bne`
+diverge on two successive iterations, pushing **two** same-`rpc` entries and
+triggering the multi-merge drain at loop exit — see flags.
+
+### F — Ambiguities and policy flags to validate
+
+These are the points the timing implementer and the doc-auditor should scrutinize
+(pre-implementation, so all are *open* — none is yet resolved against the simulator):
+
+1. **`SETRPC` arm-visibility sub-cycle (DP1).** Fixed to *armed at ALU resolve
+   `T+2`, visible `T+3`* (P4 mask/stack visibility). Correctness here relies only on
+   `SETRPC` sitting immediately before its branch (its resolve leads the branch's by
+   one cycle); a model that armed at issue rather than resolve would shift the
+   visibility cycle without breaking the ordering in these traces.
+2. **Divergent-branch flush when the redirect target equals the predicted
+   fall-through (F1, forward case).** The pinned policy flushes unconditionally
+   because the mask changes (policy note 3). A future optimization could re-stamp the
+   new mask onto the already-fetched in-flight instructions and **skip** the flush
+   (saving the DP2 5-cycle refill whenever the static direction was right). If the
+   implementation optimizes this, F1/F3/F5 cycle counts drop and that is a
+   *policy/spec* decision, not a reference bug.
+3. **Counter attribution.** These traces credit divergent branches and
+   `JOIN_SWITCH` to `branch_flushes`. Whether they *also* bump
+   `branch_mispredictions` (directionally F1's `bne` predicted correctly — it went
+   fall-through — yet still flushed) or a dedicated divergence counter
+   (`divergent_branches` / `divergence_flushes`, plus the active-lane-occupancy
+   counter used in F4) is a Phase-5 observability choice, **not pinned**. Recommend
+   separate divergence counters so a mask-driven flush is not conflated with a
+   direction misprediction.
+4. **`JOIN` always enters the shadow (DP4), even as a no-op.** The 2-cycle
+   single-warp bubble in F2 (and every `JOIN_MERGE`) follows from policy note 2
+   (`TOS` is unknown at issue, so `JOIN` must reserve the shadow like any branch). If
+   a design could prove a `JOIN` never redirects and skip the shadow, F2's overhead
+   drops to ~2 cycles. Flagged as a policy choice.
+5. **Multi-merge in one `JOIN` resolve (DP4).** When several same-`rpc` entries sit
+   on the stack (short-circuit `&&`/`||`; the F5 3-group case), one `JOIN_MERGE`
+   resolve pops **all** of them. The reference fixes this to a **single resolve
+   cycle** (all pops folded into the one ALU evaluate). Whether the hardware instead
+   takes one cycle per popped entry is **not pinned by spec prose** — this is the
+   sharpest sub-cycle ambiguity in the group and the most likely place for a
+   simulator to legitimately diverge. F1/F3/F5 as written never stack same-`rpc`
+   entries, so their absolute cycles are unaffected either way; only a multi-merge
+   workload would expose the choice.
+6. **Two-warp exact interleave (F4).** Spot only — the absolute issue schedule
+   depends on W1's chain length and the round-robin phase; the contracted invariant
+   is "W0's divergence bubbles are absorbed by W1," not a specific cycle.
+
+**Spec-text conflict to report (do not resolve here).** The v3 armed-rpc semantics
+above conflict with the *currently-committed* spec text, which is being rewritten
+concurrently: spec §2.6 (lines ~197/216) describes a **two-entry** `SYNC`/`DIV`
+stack pushed by `SETRPC` and the branch ("a divergent region costs 2 stack
+entries"), and §3's parameter table (line ~236) lists `divergence_stack_depth = 16`
+"covers 8 nested regions." Under v3 a divergent region costs **1** entry and the
+default depth is **32** (covers 32 nested regions). These traces follow the pinned
+v3 policy; the spec-text reconciliation is the implementation agent's rewrite, not
+this document's to make.
 
 ---
 

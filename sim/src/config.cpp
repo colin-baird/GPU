@@ -24,6 +24,9 @@ void SimConfig::validate() const {
     if (multiply_pipeline_stages < 1) {
         throw std::invalid_argument("multiply_pipeline_stages must be >= 1");
     }
+    if (divergence_stack_depth < 1) {
+        throw std::invalid_argument("divergence_stack_depth must be >= 1");
+    }
     if (num_ldst_units < 1 || num_ldst_units > 32) {
         throw std::invalid_argument("num_ldst_units must be in [1, 32]");
     }

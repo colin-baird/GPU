@@ -311,8 +311,28 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.has_rd = false;
                 d.num_src_regs = 0;
                 break;
+            case isa::FUNCT3_SETRPC:
+                // SETRPC <label>: push a SYNC reconvergence entry (spec sec 2.6).
+                // B-type in the custom-0 space (rs1=rs2=x0); the B-immediate is
+                // the signed byte offset to the reconvergence PC. No GPRF write,
+                // no GPRF sources. Resolves on the ALU (the branch-resolver home).
+                d.type = InstructionType::SETRPC;
+                d.target_unit = ExecUnit::ALU;
+                d.has_rd = false;
+                d.num_src_regs = 0;
+                d.imm = isa::imm_b(instruction);
+                break;
+            case isa::FUNCT3_JOIN:
+                // JOIN: pop the divergence stack (spec sec 2.6). I-type with
+                // rd=rs1=x0, imm=0; no operands, no GPRF write. Resolves on the
+                // ALU like a branch (it can redirect to the parked path).
+                d.type = InstructionType::JOIN;
+                d.target_unit = ExecUnit::ALU;
+                d.has_rd = false;
+                d.num_src_regs = 0;
+                break;
             default:
-                // funct3 = 0x5-0x7: reserved, illegal.
+                // funct3 = 0x7: reserved, illegal.
                 d.type = InstructionType::INVALID;
                 break;
         }

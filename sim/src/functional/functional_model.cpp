@@ -6,6 +6,12 @@
 
 namespace gpu_sim {
 
+// The fully-converged active mask: every lane in the warp active. A warp with
+// no divergence carries this mask on every instruction, which is what makes a
+// uniform binary bit-identical to the pre-divergence model.
+static constexpr uint32_t FULL_ACTIVE_MASK =
+    (WARP_SIZE >= 32) ? 0xFFFFFFFFu : ((1u << WARP_SIZE) - 1u);
+
 FunctionalModel::FunctionalModel(const SimConfig& config)
     : config_(config),
       tmem_(config.tmem_rows),
@@ -32,6 +38,11 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     shared_mem_.reset();
 
     for (uint32_t w = 0; w < MAX_WARPS; ++w) {
+        // Every warp starts fully converged: all 32 lanes active, no armed rpc,
+        // empty stack.
+        active_mask_[w] = FULL_ACTIVE_MASK;
+        armed_rpc_[w] = ArmedRpc{};
+        div_stack_[w].clear();
         if (w < config.num_warps) {
             warp_active_[w] = true;
             reg_file_.init_warp(w, config.kernel_args);
@@ -52,7 +63,17 @@ void FunctionalModel::reset() {
     sequence_counter_ = 0;
     for (uint32_t w = 0; w < MAX_WARPS; ++w) {
         warp_active_[w] = false;
+        active_mask_[w] = FULL_ACTIVE_MASK;
+        armed_rpc_[w] = ArmedRpc{};
+        div_stack_[w].clear();
     }
+}
+
+bool FunctionalModel::push_div_stack(WarpId warp, uint32_t rpc, uint32_t other_pc,
+                                     uint32_t other_mask, uint32_t restore_mask) {
+    if (div_stack_[warp].size() >= config_.divergence_stack_depth) return false;
+    div_stack_[warp].push_back({rpc, other_pc, other_mask, restore_mask});
+    return true;
 }
 
 void FunctionalModel::latch_panic(WarpId warp, uint32_t pc, uint32_t cause) {
@@ -111,7 +132,59 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     evt.decoded = Decoder::decode(instr_word);
     const auto& d = evt.decoded;
 
+    const uint32_t mask = active_mask_[warp_id];
+    evt.active_mask = mask;
+
+    // The reconvergence PC armed by a preceding SETRPC (spec sec 2.6). A
+    // divergent branch consumes it; every instruction re-derives the armed slot
+    // for the NEXT instruction at the end of execute() (SETRPC arms, everything
+    // else clears — the pass guarantees SETRPC is adjacent to its branch).
+    const ArmedRpc armed = armed_rpc_[warp_id];
+
+    // Uniform-only contract (spec sec 2.6): tensor ops, BARRIER, and the
+    // whole-warp control ops (ECALL/EBREAK) require a full active mask. A
+    // partial mask means a warp-uniform op was placed inside a divergent region
+    // — a fatal error. TMEMRD is deliberately absent: it is genuinely per-lane,
+    // and masked lanes simply do not read.
+    if (mask != FULL_ACTIVE_MASK) {
+        switch (d.type) {
+        case InstructionType::TMMA:
+        case InstructionType::TMEM_LOAD:
+        case InstructionType::TMEM_ZERO:
+        case InstructionType::TWAIT:
+        case InstructionType::BARRIER:
+        case InstructionType::ECALL:
+        case InstructionType::EBREAK:
+            latch_panic(warp_id, pc, isa::PANIC_PARTIAL_MASK_OP);
+            return evt;
+        default:
+            break;
+        }
+    }
+
+    // Per-lane control accumulators, resolved after the lane sweep. BRANCH
+    // builds a taken-mask over the active lanes; JALR checks that every active
+    // lane computes the same target (a non-uniform indirect jump is illegal).
+    uint32_t taken_mask = 0;
+    bool jalr_target_set = false;
+    uint32_t jalr_target = 0;
+    bool jalr_nonuniform = false;
+
     for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
+        // Inactive lanes have NO architectural effect: no register write, no
+        // memory access, no TLOOKUP/TMEM read. Their per-lane TraceEvent arrays
+        // are zeroed deterministically so a masked lane can never leak a stale
+        // value into the timing model.
+        if (!((mask >> lane) & 1u)) {
+            evt.results[lane] = 0;
+            evt.mem_addresses[lane] = 0;
+            evt.store_data[lane] = 0;
+            evt.mem_size[lane] = 0;
+            evt.div_dividend[lane] = 0;
+            evt.tlookup_indices[lane] = 0;
+            continue;
+        }
+
         uint32_t rs1_val = reg_file_.read(warp_id, lane, d.rs1);
         uint32_t rs2_val = reg_file_.read(warp_id, lane, d.rs2);
         uint32_t result = 0;
@@ -134,28 +207,29 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
 
         case InstructionType::JAL:
-            result = pc + 4;  // Return address
-            if (lane == 0) {
-                evt.is_branch = true;
-                evt.branch_taken = true;
-                evt.branch_target = pc + static_cast<uint32_t>(d.imm);
-            }
+            result = pc + 4;  // Return address (control resolved after the sweep)
             break;
 
-        case InstructionType::JALR:
+        case InstructionType::JALR: {
             result = pc + 4;  // Return address
-            if (lane == 0) {
-                evt.is_branch = true;
-                evt.branch_taken = true;
-                evt.branch_target = (rs1_val + static_cast<uint32_t>(d.imm)) & ~1u;
+            // Every active lane must agree on the target (spec sec 2.6): a
+            // lane-varying indirect jump has no single-PC representation.
+            uint32_t lane_target = (rs1_val + static_cast<uint32_t>(d.imm)) & ~1u;
+            if (!jalr_target_set) {
+                jalr_target = lane_target;
+                jalr_target_set = true;
+            } else if (lane_target != jalr_target) {
+                jalr_nonuniform = true;
             }
             break;
+        }
 
         case InstructionType::BRANCH:
-            if (lane == 0) {
-                evt.is_branch = true;
-                evt.branch_taken = evaluate_branch(d.branch_op, rs1_val, rs2_val);
-                evt.branch_target = pc + static_cast<uint32_t>(d.imm);
+            // Per-lane comparison (spec sec 2.6): active lanes that take the
+            // branch join the taken-mask. The uniform-vs-divergent decision is
+            // made after the sweep from taken_mask.
+            if (evaluate_branch(d.branch_op, rs1_val, rs2_val)) {
+                taken_mask |= (1u << lane);
             }
             break;
 
@@ -261,6 +335,12 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             // warp scheduler (spec sec 2.5), not by any state change here.
             break;
 
+        case InstructionType::SETRPC:
+        case InstructionType::JOIN:
+            // No per-lane effect: the mask/stack mutation and redirect outcome
+            // are resolved once after the lane sweep (spec sec 2.6).
+            break;
+
         case InstructionType::TLOOKUP: {
             uint32_t index = rs1_val + static_cast<uint32_t>(d.imm);
             evt.tlookup_indices[lane] = index;
@@ -357,6 +437,105 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             d.type != InstructionType::INVALID) {
             reg_file_.write(warp_id, lane, d.rd, result);
         }
+    }
+
+    // Control-flow resolution (spec sec 2.6, armed-rpc scheme). Runs once after
+    // the lane sweep so it sees the full taken-mask / JALR uniformity and
+    // updates the warp's active mask and reconvergence stack in program order.
+    // JAL/JALR keep the scalar branch fields (unconditional, no divergence); a
+    // conditional branch is uniform (scalar fields) or divergent (push using the
+    // armed rpc); JOIN drains matching stack entries. SETRPC only arms — handled
+    // in the armed-slot update after this switch.
+    switch (d.type) {
+    case InstructionType::JAL:
+        evt.is_branch = true;
+        evt.branch_taken = true;
+        evt.branch_target = pc + static_cast<uint32_t>(d.imm);
+        break;
+
+    case InstructionType::JALR:
+        if (jalr_nonuniform) {
+            latch_panic(warp_id, pc, isa::PANIC_NONUNIFORM_JUMP);
+            break;
+        }
+        evt.is_branch = true;
+        evt.branch_taken = true;
+        evt.branch_target = jalr_target;
+        break;
+
+    case InstructionType::BRANCH:
+        evt.is_branch = true;
+        evt.branch_target = pc + static_cast<uint32_t>(d.imm);
+        if (taken_mask == 0 || taken_mask == mask) {
+            // Uniform: every active lane agrees. Exactly today's behavior — the
+            // scalar branch_taken/branch_target fields drive the redirect.
+            evt.branch_taken = (taken_mask == mask);
+            evt.div_outcome = DivergenceOutcome::UNIFORM_BRANCH;
+        } else if (!armed.valid) {
+            // Divergent with no armed SETRPC: the pass failed to instrument this
+            // branch (or hand-asm forgot SETRPC) — there is no reconvergence PC.
+            latch_panic(warp_id, pc, isa::PANIC_DIVERGENT_NO_RPC);
+        } else {
+            // Divergent: park the taken lanes and continue at the fall-through
+            // with the not-taken lanes. The entry drains at the armed rpc's JOIN.
+            if (!push_div_stack(warp_id, armed.addr, evt.branch_target,
+                                taken_mask, mask)) {
+                latch_panic(warp_id, pc, isa::PANIC_DIV_STACK_OVERFLOW);
+                break;
+            }
+            active_mask_[warp_id] = mask & ~taken_mask;
+            evt.branch_taken = false;  // not-taken side runs first
+            evt.div_outcome = DivergenceOutcome::DIVERGE_PUSH;
+            evt.div_next_pc = pc + 4;
+        }
+        break;
+
+    case InstructionType::JOIN: {
+        // Drain every top-of-stack entry whose rpc matches this JOIN's address.
+        // A spent entry (other_mask == 0) merges (restore its mask, pop, keep
+        // draining — several same-rpc entries from a divergent loop can merge in
+        // one JOIN). A live entry switches execution to its parked group (and is
+        // marked spent, staying on the stack until the group returns to merge).
+        bool did_switch = false;
+        bool did_merge = false;
+        while (!div_stack_[warp_id].empty() &&
+               div_stack_[warp_id].back().rpc == pc) {
+            DivStackEntry& top = div_stack_[warp_id].back();
+            if (top.other_mask != 0) {
+                active_mask_[warp_id] = top.other_mask;
+                evt.div_next_pc = top.other_pc;
+                top.other_mask = 0;  // spent; entry stays for the later merge
+                did_switch = true;
+                break;
+            }
+            active_mask_[warp_id] = top.restore_mask;
+            div_stack_[warp_id].pop_back();
+            did_merge = true;
+        }
+        if (did_switch) {
+            evt.div_outcome = DivergenceOutcome::JOIN_SWITCH;
+        } else if (did_merge) {
+            evt.div_outcome = DivergenceOutcome::JOIN_MERGE;
+            evt.div_next_pc = pc + 4;  // reconverged; fall through
+        } else {
+            // Top-of-stack rpc did not match (a skipped-SETRPC path legitimately
+            // reaches another region's JOIN) or the stack is empty: no-op.
+            evt.div_outcome = DivergenceOutcome::JOIN_NOP;
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+
+    // Re-derive the armed reconvergence slot for the NEXT instruction: SETRPC
+    // arms {rpc = pc + sext(B-imm)}; every other instruction (including a branch
+    // that just consumed the arm) clears it (spec sec 2.6).
+    if (d.type == InstructionType::SETRPC) {
+        armed_rpc_[warp_id] = ArmedRpc{true, pc + static_cast<uint32_t>(d.imm)};
+    } else {
+        armed_rpc_[warp_id] = ArmedRpc{};
     }
 
     return evt;

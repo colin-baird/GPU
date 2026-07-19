@@ -353,14 +353,85 @@ TEST_CASE("Decoder: TWAIT with nonzero imm is INVALID (v1 requires imm=0)",
             == InstructionType::INVALID);
 }
 
-TEST_CASE("Decoder: custom-0 (OP_TENSOR) reserved funct3 0x5-0x7 is invalid",
+TEST_CASE("Decoder: custom-0 (OP_TENSOR) reserved funct3 0x7 is invalid",
           "[decoder][tensor]") {
-    REQUIRE(Decoder::decode(i_type(0, 1, 0x5, 2, isa::OP_TENSOR)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(i_type(0, 1, 0x6, 2, isa::OP_TENSOR)).type
-            == InstructionType::INVALID);
+    // funct3 0x5/0x6 used to be reserved too but now decode SETRPC/JOIN (spec
+    // sec 2.6) -- see the dedicated SETRPC/JOIN decode tests below. Only 0x7
+    // remains reserved/illegal.
     REQUIRE(Decoder::decode(i_type(0, 1, 0x7, 2, isa::OP_TENSOR)).type
             == InstructionType::INVALID);
+}
+
+TEST_CASE("Decoder: SETRPC (custom-0 funct3=0x5, B-type) extracts a positive B-imm",
+          "[decoder][divergence]") {
+    // SETRPC <label>: B-type, rs1=rs2=x0, funct3=0x5, opcode=custom-0
+    // (0b0001011). B-imm = signed byte offset to the reconvergence PC.
+    //
+    // Raw word constructed by hand from the RISC-V B-type layout (NOT via the
+    // b_type() test helper or isa::imm_b(), to avoid a shared encode/decode
+    // bug masking itself) for imm = +64 (0b0..0_0100_0000, 13-bit signed
+    // field with implicit LSB=0):
+    //   bit[31]    = imm[12]    = 0
+    //   bits[30:25]= imm[10:5]  = 0b000010  (imm bit 6 is the only set bit)
+    //   bits[24:20]= rs2        = 0b00000
+    //   bits[19:15]= rs1        = 0b00000
+    //   bits[14:12]= funct3     = 0b101 (0x5)
+    //   bits[11:8] = imm[4:1]   = 0b0000
+    //   bit[7]     = imm[11]    = 0
+    //   bits[6:0]  = opcode     = 0b0001011
+    // Assembled: 0000_0100_0000_0000_0101_0000_0000_1011 = 0x0400500B
+    uint32_t instr = 0x0400500Bu;
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::SETRPC);
+    REQUIRE(d.imm == 64);
+    REQUIRE(d.target_unit == ExecUnit::ALU);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 0);
+}
+
+TEST_CASE("Decoder: SETRPC (custom-0 funct3=0x5, B-type) extracts a negative B-imm",
+          "[decoder][divergence]") {
+    // Same instruction family as above, imm = -64. Two's-complement 13-bit
+    // field (implicit LSB=0) for -64 is 0x1FC0 (8192 - 64 = 8128 = 0x1FC0):
+    //   bit12     = (0x1FC0 >> 12) & 1 = 1
+    //   bit11     = (0x1FC0 >> 11) & 1 = 1
+    //   bits10_5  = (0x1FC0 >> 5) & 0x3F  = 0x3E  (0b111110)
+    //   bits4_1   = (0x1FC0 >> 1) & 0xF   = 0x0
+    // Assembled (rs1=rs2=0, funct3=0x5, opcode=0x0B):
+    //   bit31=1, bits30:25=0x3E, bits24:20=0, bits19:15=0, bits14:12=0x5,
+    //   bits11:8=0x0, bit7=1, bits6:0=0x0B
+    //   = 1111_1100_0000_0000_0101_0000_1000_1011 = 0xFC00508B
+    uint32_t instr = 0xFC00508Bu;
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::SETRPC);
+    REQUIRE(d.imm == -64);
+    REQUIRE(d.target_unit == ExecUnit::ALU);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 0);
+}
+
+TEST_CASE("Decoder: SETRPC B-imm round-trips through the shared b_type() helper too",
+          "[decoder][divergence]") {
+    // Cross-check the hand-derived words above against the pre-existing
+    // b_type() helper (already exercised by the BRANCH decode tests in this
+    // file) for a spread of offsets, including the ±4KB span boundary.
+    for (int32_t imm : {2, -2, 64, -64, 4094, -4096}) {
+        uint32_t instr = b_type(imm, /*rs2=*/0, /*rs1=*/0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
+        auto d = Decoder::decode(instr);
+        REQUIRE(d.type == InstructionType::SETRPC);
+        REQUIRE(d.imm == imm);
+    }
+}
+
+TEST_CASE("Decoder: JOIN (custom-0 funct3=0x6, I-type) has no operands, targets ALU",
+          "[decoder][divergence]") {
+    // JOIN: I-type, rd=rs1=x0, imm=0 (.insn i 0x0b, 0x6, x0, x0, 0).
+    uint32_t instr = i_type(0, /*rs1=*/0, isa::FUNCT3_JOIN, /*rd=*/0, isa::OP_TENSOR);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::JOIN);
+    REQUIRE(d.target_unit == ExecUnit::ALU);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 0);
 }
 
 TEST_CASE("Decoder: TMEMLD (custom-2 funct3=0x3, the freed SHLDA slot)",

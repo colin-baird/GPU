@@ -26,6 +26,14 @@ struct SimConfig {
     uint32_t instruction_buffer_depth = 3;
     uint32_t multiply_pipeline_stages = 3;
 
+    // Warp divergence (spec sec 2.6). Per-warp reconvergence-stack depth: the
+    // number of parked-group entries a warp may hold before a divergent branch
+    // overflows (a fatal panic). Each live entry parks at least one lane
+    // disjoint from the active set, so at most 31 can be live at once (32 lanes,
+    // active set non-empty); the default 32 covers the worst case — a ragged
+    // loop whose 32 lanes each exit in a different iteration.
+    uint32_t divergence_stack_depth = 32;
+
     // Load/Store
     uint32_t num_ldst_units = 8;
     uint32_t addr_gen_fifo_depth = 4;

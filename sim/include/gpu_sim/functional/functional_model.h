@@ -6,8 +6,30 @@
 #include "gpu_sim/functional/tensor_memory.h"
 #include "gpu_sim/functional/memory.h"
 #include <array>
+#include <vector>
 
 namespace gpu_sim {
+
+// The pending reconvergence PC armed by SETRPC (spec sec 2.6). SETRPC does not
+// push; it arms this slot, which the immediately-following conditional branch
+// consumes (or any other instruction clears). Architectural state per warp.
+struct ArmedRpc {
+    bool valid = false;
+    uint32_t addr = 0;
+};
+
+// A reconvergence-stack entry (spec sec 2.6, armed-rpc scheme). Pushed by a
+// divergent conditional branch: the not-taken lanes stay active and run the
+// fall-through, while the taken lanes are parked in {other_pc, other_mask}. A
+// JOIN whose address equals rpc switches active execution to the parked group
+// (clearing other_mask so the entry is now spent), and later restores
+// restore_mask (all lanes that were active at the branch) as reconvergence.
+struct DivStackEntry {
+    uint32_t rpc = 0;           // reconvergence PC (the JOIN address that drains this entry)
+    uint32_t other_pc = 0;      // parked group's resume PC (the branch target)
+    uint32_t other_mask = 0;    // parked lanes; set to 0 once switched-to (spent)
+    uint32_t restore_mask = 0;  // full active mask at the branch, restored on merge
+};
 
 class FunctionalModel {
 public:
@@ -46,10 +68,20 @@ public:
     // Reset all state
     void reset();
 
+    // Per-warp active mask accessor (spec sec 2.6). Architectural state, exactly
+    // like the register file: the mask under which the next instruction of this
+    // warp will execute. Full 32-lane mask when the warp is fully converged.
+    uint32_t active_mask(WarpId warp) const { return active_mask_[warp]; }
+
 private:
     uint32_t execute_load(MemOp op, uint32_t addr);
     void execute_store(MemOp op, uint32_t addr, uint32_t data);
     uint8_t mem_access_size(MemOp op) const;
+
+    // Push a parked-group entry for the warp; returns false (overflow) when the
+    // stack is already at config_.divergence_stack_depth.
+    bool push_div_stack(WarpId warp, uint32_t rpc, uint32_t other_pc,
+                        uint32_t other_mask, uint32_t restore_mask);
 
     SimConfig config_;
     FunctionalRegisterFile reg_file_;
@@ -60,6 +92,16 @@ private:
     SharedMemory shared_mem_;
 
     std::array<bool, MAX_WARPS> warp_active_{};
+
+    // Warp-divergence architectural state (spec sec 2.6, armed-rpc scheme).
+    // Per-warp active mask (reset all-ones), the pending SETRPC-armed
+    // reconvergence PC, and the parked-group stack (bounded by
+    // config_.divergence_stack_depth). Updated at execute time, in program
+    // order — paths are serialized by the stack, so this is sound.
+    std::array<uint32_t, MAX_WARPS> active_mask_{};
+    std::array<ArmedRpc, MAX_WARPS> armed_rpc_{};
+    std::array<std::vector<DivStackEntry>, MAX_WARPS> div_stack_{};
+
     bool panicked_ = false;
     uint32_t panic_warp_ = 0;
     uint32_t panic_cause_ = 0;

@@ -55,6 +55,19 @@ struct TraceEvent {
     bool branch_taken = false;
     Address branch_target = 0;
 
+    // Warp-divergence state (spec sec 2.6). The functional model owns the
+    // architectural active mask and reconvergence stack; it stamps every
+    // TraceEvent with the mask this instruction executed under and, for control
+    // ops, the divergence outcome the timing model needs to reproduce the same
+    // push/redirect/merge (Phase 2). active_mask defaults to the full 32-lane
+    // mask so a uniform binary (no divergence anywhere) is bit-identical to the
+    // pre-divergence model: every lane active, div_outcome NONE. div_next_pc
+    // carries the resulting PC for control outcomes that need one (parked-group
+    // target for JOIN_SWITCH; fall-through for DIVERGE_PUSH / JOIN_MERGE).
+    uint32_t active_mask = 0xFFFFFFFFu;
+    DivergenceOutcome div_outcome = DivergenceOutcome::NONE;
+    Address div_next_pc = 0;
+
     // Control flow
     bool is_ecall = false;
     bool is_ebreak = false;

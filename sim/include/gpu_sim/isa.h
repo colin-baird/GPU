@@ -42,6 +42,14 @@ static constexpr uint32_t FUNCT3_TMEMZ   = 0x3;
 // imm12. v1 requires imm12 == 0 (decodes as INVALID otherwise); consumed at
 // issue like BARRIER, never dispatched.
 static constexpr uint32_t FUNCT3_TWAIT   = 0x4;
+// SETRPC/JOIN: warp-divergence reconvergence control (spec sec 2.6). These are
+// control-flow, not tensor ops, but occupy the free custom-0 funct3 slots
+// (0x5/0x6) because the decoder pattern and B-immediate extraction already
+// exist here. SETRPC is B-type (rs1=rs2=x0, B-imm = signed byte offset to the
+// reconvergence PC); JOIN is I-type (rd=rs1=x0, imm=0, no operands). funct3 0x7
+// remains reserved/illegal.
+static constexpr uint32_t FUNCT3_SETRPC  = 0x5;
+static constexpr uint32_t FUNCT3_JOIN    = 0x6;
 
 // custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3. The 32-bit word width
 // (FUNCT3_SHW = 0x2) is the shared-memory access; other funct3 values decode as
@@ -118,6 +126,16 @@ static constexpr uint32_t FUNCT3_ECALL_EBREAK = 0x0;
 static constexpr uint32_t FUNCT3_CSRRW  = 0x1;
 static constexpr uint32_t FUNCT3_CSRRS  = 0x2;
 static constexpr uint32_t FUNCT3_CSRRC  = 0x3;
+
+// Hardware-defined panic cause codes (spec sec 4.8.3) latched by the functional
+// model via latch_panic(). 0x2 is the pre-existing illegal-instruction cause;
+// 0x3-0x6 are the warp-divergence runtime asserts (spec sec 2.6). EBREAK carries
+// an arbitrary software cause from r31 and does not use these.
+static constexpr uint32_t PANIC_ILLEGAL_INSTR      = 0x2;
+static constexpr uint32_t PANIC_PARTIAL_MASK_OP    = 0x3;  // uniform-only op under partial mask
+static constexpr uint32_t PANIC_NONUNIFORM_JUMP    = 0x4;  // JALR targets differ across active lanes
+static constexpr uint32_t PANIC_DIV_STACK_OVERFLOW = 0x5;  // divergent branch past depth
+static constexpr uint32_t PANIC_DIVERGENT_NO_RPC   = 0x6;  // divergent branch with no armed SETRPC
 
 // CSR addresses for GPU thread identity
 static constexpr uint16_t CSR_WARP_ID   = 0xC00;
