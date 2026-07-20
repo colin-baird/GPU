@@ -16,6 +16,7 @@ add_library(gpu_sim_lib
     src/stats.cpp
     src/functional/alu.cpp
     src/functional/functional_model.cpp
+    src/functional/sfu_eval.cpp
     src/timing/branch_predictor.cpp
     src/timing/fetch_stage.cpp
     src/timing/decode_stage.cpp
@@ -25,7 +26,7 @@ add_library(gpu_sim_lib
     src/timing/multiply_unit.cpp
     src/timing/tensor_unit.cpp
     src/timing/divide_unit.cpp
-    src/timing/tlookup_unit.cpp
+    src/timing/sfu_unit.cpp
     src/timing/ldst_unit.cpp
     src/timing/shared_memory_unit.cpp
     src/timing/writeback_arbiter.cpp

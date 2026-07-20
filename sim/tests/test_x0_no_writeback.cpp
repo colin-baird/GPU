@@ -23,7 +23,7 @@
 #include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/multiply_unit.h"
 #include "gpu_sim/timing/operand_collector.h"
-#include "gpu_sim/timing/tlookup_unit.h"
+#include "gpu_sim/timing/sfu_unit.h"
 #include "gpu_sim/types.h"
 
 #include <cstdint>
@@ -89,17 +89,17 @@ TEST_CASE("MultiplyUnit: a MUL to x0 presents no writeback result",
     }
 }
 
-TEST_CASE("TLookupUnit: a TLOOKUP to x0 presents no writeback result",
+TEST_CASE("SfuUnit: a TLOOKUP to x0 presents no writeback result",
           "[timing][x0]") {
     Stats stats;
 
     // Negative: TLOOKUP x0 — no result across the whole latency, nor after it.
     {
-        TLookupUnit tlookup(stats);
-        tlookup.accept(make_unit_input(ExecUnit::TLOOKUP, /*rd=*/0), 0);
+        SfuUnit tlookup(stats);
+        tlookup.accept(make_unit_input(ExecUnit::SFU, /*rd=*/0), 0);
         tlookup.commit();
         REQUIRE(tlookup.busy());
-        for (uint32_t i = 0; i < kTlookupLatency; ++i) {
+        for (uint32_t i = 0; i < compute_sfu_occupancy(kNumSfuLanes); ++i) {
             REQUIRE_FALSE(tlookup.current_has_result());
             tlookup.evaluate();
             tlookup.commit();
@@ -110,10 +110,10 @@ TEST_CASE("TLookupUnit: a TLOOKUP to x0 presents no writeback result",
 
     // Positive control: TLOOKUP to a real register DOES present after latency.
     {
-        TLookupUnit tlookup(stats);
-        tlookup.accept(make_unit_input(ExecUnit::TLOOKUP, /*rd=*/5), 0);
+        SfuUnit tlookup(stats);
+        tlookup.accept(make_unit_input(ExecUnit::SFU, /*rd=*/5), 0);
         tlookup.commit();
-        for (uint32_t i = 0; i < kTlookupLatency; ++i) {
+        for (uint32_t i = 0; i < compute_sfu_occupancy(kNumSfuLanes); ++i) {
             tlookup.evaluate();
             tlookup.commit();
         }

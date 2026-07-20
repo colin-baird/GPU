@@ -214,6 +214,25 @@ TEST_CASE("SimConfig: tensor_fifo_depth capped at 255 (8-bit outstanding "
     CHECK_THROWS_AS(c.validate(), std::invalid_argument);
 }
 
+TEST_CASE("SimConfig::validate rejects num_sfu_lanes that does not divide WARP_SIZE",
+          "[config][sfu]") {
+    // Spec §2.3.4: num_sfu_lanes must divide WARP_SIZE (like num_multiply_lanes)
+    // so the ceil(WARP_SIZE/lanes) drain-group arithmetic is exact. A value that
+    // does not divide, is zero, or exceeds WARP_SIZE must be rejected with a
+    // clean std::invalid_argument, not silently accepted.
+    SimConfig c;
+    c.num_sfu_lanes = 2;   // default, divides 32
+    REQUIRE_NOTHROW(c.validate());
+    c.num_sfu_lanes = 4;   // divides 32
+    REQUIRE_NOTHROW(c.validate());
+    c.num_sfu_lanes = 3;   // does NOT divide 32
+    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+    c.num_sfu_lanes = 0;   // degenerate
+    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+    c.num_sfu_lanes = WARP_SIZE + 1;  // wider than the warp
+    CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+}
+
 TEST_CASE("SimConfig: divergence_stack_depth is parsed from JSON, not just "
           "the CLI",
           "[config]") {

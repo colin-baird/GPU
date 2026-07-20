@@ -1,6 +1,7 @@
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/functional/alu.h"
+#include "gpu_sim/functional/sfu_eval.h"
 #include "gpu_sim/isa.h"
 #include <algorithm>
 #include <array>
@@ -351,6 +352,16 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             evt.tlookup_indices[lane] = index;
             evt.is_tlookup = true;
             result = lookup_table_.read(index);
+            break;
+        }
+
+        case InstructionType::SFU: {
+            // Unified PWL special function (spec sec 2.3). The bit-exact
+            // evaluator reads the descriptor selected by sfu_func_id and the
+            // segment table, both host-loaded into the lookup-table BRAM.
+            evt.is_sfu = true;
+            evt.sfu_func_id = d.sfu_func_id;
+            result = sfu_evaluate(lookup_table_, d.sfu_func_id, rs1_val);
             break;
         }
 

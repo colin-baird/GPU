@@ -454,7 +454,7 @@ TEST_CASE("Decoder: TLOOKUP", "[decoder]") {
     uint32_t instr = i_type(256, 1, 0, 5, isa::OP_TLOOKUP);
     auto d = Decoder::decode(instr);
     REQUIRE(d.type == InstructionType::TLOOKUP);
-    REQUIRE(d.target_unit == ExecUnit::TLOOKUP);
+    REQUIRE(d.target_unit == ExecUnit::SFU);
     REQUIRE(d.has_rd == true);
     REQUIRE(d.num_src_regs == 1);
     REQUIRE(d.imm == 256);

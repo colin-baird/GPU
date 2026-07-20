@@ -561,7 +561,7 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages, kNumMultiplyLanes);
     const uint32_t mul_off = compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, kMulPipelineStages, kNumMultiplyLanes);
     const uint32_t div_off = compute_issue_to_writeback_offset(ExecUnit::DIVIDE, kMulPipelineStages, kNumMultiplyLanes);
-    const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, kMulPipelineStages, kNumMultiplyLanes);
+    const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes);
     const uint32_t expected_len = 1 + std::max({alu_off, mul_off, div_off, tlookup_off});
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == expected_len);
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == 1 + kDivideLatency + 2);

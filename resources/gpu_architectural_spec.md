@@ -9,7 +9,7 @@
 
 ## 1. Overview
 
-A single streaming multiprocessor (SM) executing SIMT warps of 32 threads, using the **RV32IM** instruction set with two custom extensions — a weight-stationary systolic tensor core (SMEM-fed, TMEM-backed, async multi-outstanding) for INT8×INT8→INT32 tile matrix-multiply-accumulate, and a table-lookup instruction (`TLOOKUP`) for nonlinear-function approximation. The design is integer-only, targeting quantized neural network inference workloads. The architecture is modeled loosely on NVIDIA SM concepts but simplified for FPGA feasibility.
+A single streaming multiprocessor (SM) executing SIMT warps of 32 threads, using the **RV32IM** instruction set with two custom extensions — a weight-stationary systolic tensor core (SMEM-fed, TMEM-backed, async multi-outstanding) for INT8×INT8→INT32 tile matrix-multiply-accumulate, and a programmable piecewise-linear Special Function Unit (`SFU`, with a raw `TLOOKUP` mode) for nonlinear-function approximation. The design is integer-only, targeting quantized neural network inference workloads. The architecture is modeled loosely on NVIDIA SM concepts but simplified for FPGA feasibility.
 
 **Pipeline:** Fetch → Decode → Issue (Warp Scheduler) → Operand Collect → Dispatch → Execute → Writeback
 
@@ -97,54 +97,117 @@ Two of the five `custom-0` tensor instructions (§2.2) move data between shared 
 - **`TMEMZ`** zeros an entire TMEM row (all 32 columns) in one op — full-row only, so tiles that pack `LO`/`HI` halves into the same rows cannot zero independently; either don't share rows across independently-reused tiles, or re-initialize via `TMEMLD`. Routed to `ExecUnit::TENSOR`, rides the orchestrator FIFO, increments the outstanding-tensor counter.
 - `custom-0` `funct3` `0x5`/`0x6` are the warp-divergence control instructions `SETRPC`/`JOIN` (§2.6); `funct3 = 0x7` is **reserved** and decodes as illegal.
 
-### 2.3 Custom Extension: Table Lookup
+### 2.3 Custom Extension: Special Function Unit (SFU)
 
-A custom instruction, `TLOOKUP`, provides fast access to a dedicated lookup table BRAM for nonlinear function approximation, bypassing the data cache path entirely.
+The **Special Function Unit (SFU)** is a programmable piecewise-linear (PWL) function evaluator that computes INT8-grade nonlinear activations, reciprocals, roots, exponentials, and logarithms in **one instruction per element**, plus a raw table-read mode for legacy `TLOOKUP` and arbitrary user tables. It bypasses the data cache path entirely and is fed from a host-loaded segment-table BRAM.
 
-**Encoding:** I-type format in the RISC-V `custom-1` opcode space (opcode `0101011`) — `TLOOKUP rd, rs1, imm12`
+Both instructions live in the RISC-V `custom-1` opcode space (opcode `0101011`) and route to the same functional unit (`ExecUnit::SFU`), split by `funct3`:
 
-**Semantics:**
+| Instr     | `funct3` | Format | Semantics |
+|-----------|----------|--------|-----------|
+| `TLOOKUP` | `0x0`    | I-type | `rd ← table[rs1 + sign_extend(imm12)]` — raw table read |
+| `SFU`     | `0x1`    | I-type | `rd ← f_fid(rs1)` where `fid = imm12[3:0]` selects a function descriptor |
+
+- **`TLOOKUP` (funct3 = 0)** is byte-for-byte the legacy behavior: `rs1 + imm12` addresses the BRAM and the 32-bit entry is returned verbatim. `imm12` is the base offset selecting a sub-table region. It is also **function ID 0** in the SFU per-function stats.
+- **`SFU` (funct3 = 1)** evaluates one of **16 host-loaded function descriptors** selected by `imm12[3:0]`. The upper immediate bits `imm12[11:4]` are **reserved-zero** — a nonzero value decodes as an illegal instruction (§4.8.3). `funct3` values `0x2–0x7` are reserved and decode as illegal.
+- Both are standard **2-operand instructions** (`rs1` + immediate → `rd`), 1 cycle in the operand collector.
+
+#### 2.3.1 The PWL datapath
+
+Every non-RAW function decomposes into the same three steps — **range-reduce → look up a linear segment → denormalize** — realized by one shared per-lane datapath configured by a function descriptor:
+
 ```
-table_addr ← rs1 + sign_extend(imm12)
-rd ← lookup_table_bram[table_addr]
+ rs1 ─▶ PRE (clamp / CLZ-normalize / int-frac split / phase-wrap, symmetry fold)
+     ─▶ segment table read: 32-bit entry = base[15:0] | slope[31:16] (slope int16)
+     ─▶ DSP interpolate: y = ((base << 16) + slope·f16 + 2^15) >> 16
+     ─▶ POST (barrel shift by sideband e/i, exponent add/pack, symmetry fixup, saturate) ─▶ rd
 ```
 
-- `rs1` provides the table index (typically computed from the input value).
-- `imm12` (12-bit signed immediate) provides the **base offset** selecting which function's sub-table to access (e.g., softmax entries start at offset 0, GELU at offset 256, SiLU at offset 512).
-- The sum `rs1 + imm12` forms the BRAM read address. The 12-bit signed immediate spans a 4096-offset range; the actual addressable region is bounded by the lookup-table BRAM size (default 1024 entries; larger with parameterization).
-- `rd` receives the 32-bit table entry.
-- This is a standard **2-operand instruction** (rs1 + immediate → rd). 1 cycle in the operand collector.
+**PRE modes (range reduction):**
+- **RAW** — bypass: `rd ← table[rs1 + table_base]`, entry returned verbatim (legacy `TLOOKUP`; an all-zero descriptor is RAW).
+- **CLAMP** — saturate `|x|` to `[0, 2^AUX)`, split into a segment index and fraction; the input is a **signed** value (Q(.)`F_IN`). For the sigmoid family. An **overflow mode** bit selects behavior beyond the clamp: **flat** (bounded functions hold the boundary value) or **linear**, which **substitutes the unclamped `|x|` for the interpolant, bypassing the table read**. Linear overflow feeds the substituted value into the symmetry fixup so the GLU family yields `y = x` above the clamp and `y = 0` below it (both correct limits). Substituting the *unclamped* value is load-bearing: clamp-into-table followed by the `−|x|` fixup would give `f(bound) − |x|` on the folded negative branch, which is catastrophically wrong.
+- **EXP_SPLIT** — treat the input as an **unsigned magnitude** `u` (u16), split into integer part `i` (→ POST shift sideband) and fraction `f` (→ table). Beyond the table domain the output underflows to a true zero rather than piling up phantom mass at a clamp edge.
+- **CLZ_NORM** — count leading zeros, normalize the mantissa into `[1, 2)`; the shift amount `e` rides the sideband. For `RECIP`, `LOG2`, `RECIP_NORM`.
+- **CLZ_NORM_EVEN** — force the normalization shift even so the mantissa is in `[1, 4)`, indexed as two per-octave halves selected by the mantissa MSB (`[1,2)` fine, `[2,4)` 2× coarser). POST then shifts by exactly `e/2` — no odd/even correction. For `RSQRT`.
+- **WRAP** — mask the phase to one turn (a free bit mask), fold by quarter-wave symmetry. `AUX` is a quarter-turn phase offset (0 = sin, 1 = cos). Exact `+1.0` saturation at the quarter point. For `SIN`/`COS`.
 
-**Hardware mapping:**
-- `TLOOKUP` has a **dedicated functional unit** with its own local dispatch controller, independent from ALU, multiply, and LD/ST paths.
-- The TLOOKUP unit contains a read port into the lookup table BRAM. It does not use the data cache or coalescing unit.
-- **Latency:** Each BRAM read takes 2 cycles (cycle 1: address presented; cycle 2: data out), but reads are **pipelined** — a new read can be issued every cycle. The BRAM is **true dual-port**, so both ports are used for simultaneous reads, giving 2 lanes per cycle throughput. Total warp latency: **17 cycles** (ceil(32 lanes / 2 ports) = 16 issue cycles + 1 pipeline drain cycle for the last pair's results). The TLOOKUP unit asserts busy for the full duration.
-- The TLOOKUP unit asserts a **busy signal** back to the global scheduler, like all other functional units.
+**Symmetry folds** (halve the stored domain): **ODD** `f(−x) = −f(x)` (tanh; also the sin half-wave sign), **GLU** `f(−x) = f(x) − x` (SiLU, GELU), **COMPL** `f(−x) = 1 − f(x)` (sigmoid).
 
-**Lookup table BRAM:**
-- **Size:** Parameterizable (default: 4 KB = 1024 × 32-bit entries).
-- **Contents:** Host-loaded via DMA before kernel launch, alongside instruction BRAM loading. Different functions occupy different address ranges within the same BRAM.
-- **Read-only at runtime.** A second BRAM port (write) is used only during host loading; it is idle during execution.
-- **Typical partitioning (default 1024 entries):**
+**Interpolation** is a fixed convention, **not** a per-descriptor shift: the slope is stored in base-LSBs-per-segment, the intra-segment fraction `f` is left-aligned to Q0.16 (zero-padded), and the DSP computes `y = ((base << 16) + slope·f16 + 2^15) >> 16` (the rounding half OR'd into the zero low bits). This is provably bit-identical to a variable-fraction-width form; the table generator owns the slope scaling. `base` is interpreted as int16 or uint16 per the descriptor's `BASE_UNSIGNED` bit; `slope` is always a two's-complement int16.
 
-| Function   | Base offset | Entries | Description                        |
-|------------|-------------|---------|------------------------------------|
-| exp (softmax) | 0        | 256     | Exponential approximation          |
-| GELU       | 256         | 256     | Gaussian error linear unit         |
-| SiLU       | 512         | 256     | Sigmoid linear unit                |
-| rsqrt      | 768         | 256     | Reciprocal square root (layer norm)|
+**POST modes (denormalize):**
+- **NONE** — no shift (CLAMP family; the symmetry fixup and saturation apply).
+- **SHR_I** — `>> i` with round-to-nearest (EXP2NEG). Output Q0.16.
+- **SHR_E** — shift by exponent `e` into Q0.31 (RECIP): `sh = e − 15`, `y = (sh ≥ 0) ? round(interp >> sh) : interp << −sh`.
+- **SHR_E_HALF** — shift by `e/2` into Q0.31 (RSQRT).
+- **ADD_E** — `(e << 16) + interp` (LOG2). Output Q5.16.
+- **NORM_PACK** — **bypass the shifter**: `rd = (e << 16) | mantissa` (RECIP_NORM). This preserves the full ~16-bit relative precision at any input magnitude; the fixed-Q0.31 `RECIP` output otherwise collapses to `31 − e` significant bits, a **row-wide scale error** on a softmax denominator. `RECIP_NORM` is the standard softmax epilog and shares `RECIP`'s table region (zero extra entries).
 
-**Software interpolation pattern:**
+All POST shifts round to nearest (add `2^(sh−1)` before shifting); this is load-bearing for the EXP2NEG underflow-to-zero behavior. Because Q0.16 cannot represent 1.0 exactly, `EXP2NEG(0)`, `RECIP(1)`, and `RSQRT(1)` all saturate to `65535` (−1.5e-5); `SIN(¼ turn)` is exactly `+16384`. The golden model encodes these saturations explicitly so the RTL matches bit-for-bit.
+
+#### 2.3.2 Locked per-function configuration
+
+The formats below are locked by the accuracy study (`tools/sfu_tablegen.py`, the bit-exact golden model and production table generator). Table images are **per-workload** — descriptors bind function IDs to whatever regions a loaded image defines; no real workload needs all functions resident.
+
+| Fn ID | Name | PRE | SYM | POST | Input | Output | Segs |
+|-------|------|-----|-----|------|-------|--------|------|
+| 0  | `RAW` / `TLOOKUP` | RAW | — | — | address | raw 32b | n/a |
+| 1  | `EXP2NEG` (`2^-u`) | EXP_SPLIT | — | SHR_I | u16 U5.11, `[0,32)` | Q0.16 | 128 |
+| 2  | `RECIP` | CLZ_NORM | — | SHR_E | u32 ≥ 1 | Q0.31 | 128 |
+| 3  | `RSQRT` | CLZ_NORM_EVEN | — | SHR_E_HALF | u32 ≥ 1 | Q0.31 | 128 (2×64) |
+| 4  | `SILU` | CLAMP ±8, linear ovf | GLU | NONE | S Q4.11 | S Q4.11 | 128 |
+| 5  | `GELU` | CLAMP ±8, linear ovf | GLU | NONE | S Q4.11 | S Q4.11 | 128 |
+| 6  | `SIGMOID` | CLAMP ±8, flat ovf | COMPL | NONE | S Q4.11 | Q0.15 | 128 |
+| 7  | `TANH` | CLAMP ±8, flat ovf | ODD | NONE | S Q4.11 | S Q1.14 | 128 |
+| 8  | `LOG2` | CLZ_NORM | — | ADD_E | u32 ≥ 1 | U Q5.16 | 64 |
+| 9  | `SIN` | WRAP (AUX=0) | ODD | NONE | Q0.16 turns | S Q1.14 | 64 |
+| 10 | `COS` | WRAP (AUX=1) | ODD | NONE | Q0.16 turns | S Q1.14 | 64 |
+| 11 | `RECIP_NORM` | CLZ_NORM | — | NORM_PACK | u32 ≥ 1 | `(e<<16)\|mant` | 0 (shares `RECIP`) |
+
+For the CLZ-normalized families (`RECIP`/`RSQRT`/`LOG2`/`RECIP_NORM`) the intra-segment fraction width is a fixed **12 bits** (a datapath convention, not a descriptor field; `F_IN` is 0 for these). `SIGMOID` is the only COMPL function, so its complement constant is the Q0.15 representation of 1.0 (`1 << 15`).
+
+#### 2.3.3 Image + descriptor layout
+
+The host image is a single DMA stream of **1040 little-endian 32-bit words**:
+- **Words `[0 .. 1023]`** — the segment-table BRAM. Each entry packs one `(base, slope)` pair: `entry = base[15:0] | slope[31:16]`.
+- **Words `[1024 .. 1039]`** — the 16 function descriptors (one per function ID). Words at or above 1024 route to descriptor state regardless of the configured table size.
+
+A plain **1024-word** (table-only) load leaves every descriptor zero — an all-zero descriptor decodes as RAW, so unconfigured slots behave like legacy `TLOOKUP` over the table region. The image is generated together with the tables by `tools/sfu_tablegen.py` (model and production artifact are the same code, so they cannot drift). Descriptor bit fields:
+
+| Bits | Field | Meaning |
+|------|-------|---------|
+| `[3:0]`   | PRE           | 0 RAW, 1 CLAMP, 2 EXP_SPLIT, 3 CLZ_NORM, 4 CLZ_NORM_EVEN, 5 WRAP |
+| `[5:4]`   | SYM           | 0 NONE, 1 ODD, 2 GLU, 3 COMPL |
+| `[8:6]`   | POST          | 0 NONE, 1 SHR_I, 2 SHR_E, 3 SHR_E_HALF, 4 ADD_E, 5 NORM_PACK |
+| `[9]`     | OVF           | 0 flat, 1 linear (substitute unclamped `|x|`, bypass table) |
+| `[13:10]` | F_IN          | input fraction bits (CLAMP / EXP_SPLIT families) |
+| `[17:14]` | LOG2SEGS      | log2 of the segment count |
+| `[27:18]` | TABLE_BASE    | word index of the function's table region |
+| `[28]`    | BASE_UNSIGNED | 0 → base is int16 (sign-extended); 1 → uint16 |
+| `[30:29]` | AUX           | CLAMP: log2 of domain bound; WRAP: quarter-turn phase offset |
+| `[31]`    | reserved      | 0 |
+
+These constants live in `sim/include/gpu_sim/sfu_descriptor.h` (the single C++ source of truth, mirroring the tablegen layout).
+
+#### 2.3.4 Hardware mapping
+
+- The SFU has a **dedicated functional unit** with its own local dispatch controller, independent of ALU, multiply, and LD/ST. It reads the segment BRAM and evaluates the descriptor; it does not use the data cache or coalescing unit.
+- **Datapath:** one true-dual-port BRAM36 + `num_sfu_lanes` DSP48 lanes (default 2 lanes = 2 DSPs). The 5-stage pipeline (`SFU_PIPE_DEPTH`) is: S0 PRE, S1 BRAM address, S2 BRAM data, S3 DSP multiply, S4 DSP post-add + POST.
+- **Latency:** the per-warp occupancy is `ceil(WARP_SIZE / num_sfu_lanes)` issue cycles + the 5-stage pipeline drain. At the default 2 lanes: `ceil(32/2) + 5 = 21` cycles. The unit asserts busy for the full duration; its single busy slot means a second warp cannot be accepted until the countdown completes and the result is consumed. A raw `TLOOKUP` shares this unified pipeline, so its warp latency is 21 cycles (was 17 before the rework).
+- `num_sfu_lanes` is parameterizable (default 2, must divide `WARP_SIZE`) like `num_multiply_lanes`; each +2 lanes adds one BRAM36 replica + 2 DSPs.
+
+**Host loading:** the image is host-loaded via DMA before kernel launch, alongside instruction BRAM loading (§6.2). Read-only at runtime; the write port is used only during host loading.
+
+**Software (pre-SFU) interpolation pattern** — the old multi-instruction TLOOKUP idiom that the `SFU` instruction replaces with a single op:
 ```
-# Compute interpolated GELU(x):
-# Assume r1 = table index (integer part), r2 = fractional part (fixed-point)
-TLOOKUP  r3, r1, 256       # r3 = table[256 + index]     (GELU base offset)
-ADDI     t0, r1, 1         # t0 = index + 1
+# Compute interpolated GELU(x) the old way (now one `SFU rd, rs1, GELU_ID`):
+TLOOKUP  r3, r1, 256       # r3 = table[256 + index]
+ADDI     t0, r1, 1
 TLOOKUP  r4, t0, 256       # r4 = table[256 + index + 1]
-SUB      r5, r4, r3        # r5 = table[index+1] - table[index]
-MUL      r5, r5, r2        # r5 = diff * frac
-SRA      r5, r5, FRAC_BITS # fixed-point shift
-ADD      r3, r3, r5        # r3 = interpolated result
+SUB      r5, r4, r3
+MUL      r5, r5, r2
+SRA      r5, r5, FRAC_BITS
+ADD      r3, r3, r5        # interpolated result
 ```
 
 ### 2.4 Custom Extension: Shared Memory Access
@@ -195,7 +258,7 @@ Intra-warp control-flow divergence is supported through a per-warp **active mask
 The armed-rpc scheme was chosen over a naive "`SETRPC` pushes a SYNC entry / `JOIN` pops" design because the naive form breaks on two ordinary CFG shapes the pass emits: (a) a **compare chain** where several branches share one reconvergence block — a path that skips one branch's `SETRPC` still executes that branch's `JOIN`, so pushes and pops no longer balance; and (b) a **uniform loop** whose in-body `SETRPC` pushes one entry per iteration but whose single `JOIN` at the exit pops only one — a leak that overflows the stack. The armed-rpc scheme fixes both: `SETRPC` never pushes (it only *arms* a pending reconvergence PC that the very next branch consumes), and a `JOIN` acts only on stack entries tagged with its own address, so a `JOIN` a path never diverged into is a harmless no-op.
 
 **Per-warp architectural state:**
-- **Active mask** — a 32-bit lane mask (bit *c* = lane *c* active). Reset to all-ones (fully converged) at kernel launch. An instruction executes, and has architectural effect, only on its active lanes; inactive lanes read/write no register and issue no memory/TLOOKUP/TMEM access.
+- **Active mask** — a 32-bit lane mask (bit *c* = lane *c* active). Reset to all-ones (fully converged) at kernel launch. An instruction executes, and has architectural effect, only on its active lanes; inactive lanes read/write no register and issue no memory/SFU/TMEM access.
 - **Armed rpc** — a `{valid, addr}` slot. `SETRPC` sets it; the next instruction consumes it (a divergent branch) or clears it (anything else). Not a stack — a single pending value.
 - **Parked-group stack** — up to `divergence_stack_depth` entries (default 32), each `{rpc, other_pc, other_mask, restore_mask}`. Pushed by a divergent branch: `rpc` is the armed reconvergence address (the `JOIN` that will drain the entry), `other_pc`/`other_mask` are the parked taken-side's resume PC and lanes, and `restore_mask` is the full active mask at the branch (restored at reconvergence).
 
@@ -321,7 +384,7 @@ Buffer:        W0←   W1←   W2←   W3←   W0←   W1←   W2←   W3←
 - A round-robin pointer increments by 1 each cycle. The scheduler scans from the pointer position through the warp vector to find the **first eligible** warp. The issued warp may differ from the pointer position — this is the "loose" aspect.
 - **Eligibility:** `buffer_not_empty AND no_branch_in_flight AND scoreboard_clear AND no_issue_hazard`, where `no_issue_hazard` is evaluated entirely from the scheduler's own issue bookkeeping (see below) — the scheduler does **not** poll the operand collector or execution units for ready signals.
 - **Issue bookkeeping (replaces availability polling).** The scheduler predicts unit and writeback-port availability from its own *issue history* rather than reading downstream `busy` signals. This makes the issue→execute path a clean set of REGISTERED forward edges (the scheduler never combinationally reads a downstream consumer). The bookkeeping has four parts:
-  - **Per-unit structural-hazard countdown** (`unit_busy_[]`). When an op is issued to a unit, the scheduler arms an iteration-latency countdown for that unit; issue to that unit is blocked while the countdown is non-zero. The countdown decrements once per non-frozen cycle. The fully-pipelined `ALU` has iteration latency 0 and **no input-side structural gate** — it is limited only by the writeback bitmap. `MULTIPLY` uses this countdown with a **runtime** spacing of `ceil(WARP_SIZE / num_multiply_lanes)` (default `ceil(32/4)` = 8): its lane front end holds exactly one op while the warp drains through in groups, so a second issue before the front end frees would clobber the drain — the same single-slot shape as LDST addr-gen below. `TLOOKUP` (17) carries a compile-time latency: its single busy slot a second `accept()` would clobber. `LDST` uses this countdown for the runtime addr-gen latency `ceil(WARP_SIZE / num_ldst_units)`: its address-generation stage holds exactly one op and `LdStUnit::accept()` overwrites it unconditionally, so consecutive LDST issues must be spaced. `DIVIDE` has a **data-dependent compute latency** (its radix-2 early-out resolves on the dividend's leading-zero count), so its **compute** slot is **not** gated by a compile-time 32-cycle countdown. Instead the scheduler gates DIV **compute** issue on the divide unit's backward busy signal (`DivideUnit::current_busy()`, which now reflects **compute occupancy only** — a result buffered in the completion FIFO does not make the unit busy, §4.6), arming the `unit_busy_[DIVIDE]` slot only with a small issue→accept **travel window** (the ~3 registered edges scheduler→opcoll→unit during which the unit's busy bit is not yet observable); once the window elapses the busy signal takes over. The DIVIDE **writeback** hazard is handled separately by the binding writeback bitmap below: a divide reserves its worst-case slot at `issue + 34` exactly like a fixed-latency unit, so it never collides with a fixed writeback.
+  - **Per-unit structural-hazard countdown** (`unit_busy_[]`). When an op is issued to a unit, the scheduler arms an iteration-latency countdown for that unit; issue to that unit is blocked while the countdown is non-zero. The countdown decrements once per non-frozen cycle. The fully-pipelined `ALU` has iteration latency 0 and **no input-side structural gate** — it is limited only by the writeback bitmap. `MULTIPLY` uses this countdown with a **runtime** spacing of `ceil(WARP_SIZE / num_multiply_lanes)` (default `ceil(32/4)` = 8): its lane front end holds exactly one op while the warp drains through in groups, so a second issue before the front end frees would clobber the drain — the same single-slot shape as LDST addr-gen below. `SFU` uses this countdown with a **runtime** occupancy `ceil(WARP_SIZE / num_sfu_lanes) + SFU_PIPE_DEPTH` (default `ceil(32/2) + 5` = 21): its single busy slot holds one op for the whole occupancy, so a second issue before it frees would clobber the drain — the same single-slot shape as MULTIPLY. Its compile-time `kUnitIterationLatency[SFU]` slot is 0; the spacing is armed from the scheduler's `sfu_iteration_latency_`. `LDST` uses this countdown for the runtime addr-gen latency `ceil(WARP_SIZE / num_ldst_units)`: its address-generation stage holds exactly one op and `LdStUnit::accept()` overwrites it unconditionally, so consecutive LDST issues must be spaced. `DIVIDE` has a **data-dependent compute latency** (its radix-2 early-out resolves on the dividend's leading-zero count), so its **compute** slot is **not** gated by a compile-time 32-cycle countdown. Instead the scheduler gates DIV **compute** issue on the divide unit's backward busy signal (`DivideUnit::current_busy()`, which now reflects **compute occupancy only** — a result buffered in the completion FIFO does not make the unit busy, §4.6), arming the `unit_busy_[DIVIDE]` slot only with a small issue→accept **travel window** (the ~3 registered edges scheduler→opcoll→unit during which the unit's busy bit is not yet observable); once the window elapses the busy signal takes over. The DIVIDE **writeback** hazard is handled separately by the binding writeback bitmap below: a divide reserves its worst-case slot at `issue + 34` exactly like a fixed-latency unit, so it never collides with a fixed writeback.
   - **Binding writeback-slot bitmap** (`writeback_bitmap_`). A circular array modelling the reserved-slot writeback schedule. Each occupied entry marks a near-future cycle on which a writeback is already promised. When an op that writes back via a reserved slot is issued — a fixed-latency unit **or a divide** (which reserves its worst-case slot at `bitmap_head_ + 34`, §4.6) — the scheduler reserves the bitmap entry at `bitmap_head_ + issue_to_writeback_offset`; the issue gate refuses any such op whose predicted writeback cycle is already claimed. This is **binding** — it is enforced at issue and is the reason fixed-vs-fixed (and fixed-vs-due-divide) writeback contention cannot occur (§4.7). `bitmap_head_` advances one slot per non-frozen cycle. The bitmap holds **reserved-slot reservations** (the fixed units and divide); LDST loads retire variably via the gather buffer and reserve nothing. The writeback arbiter does not consult the bitmap directly (it observes each source's `current_has_result()` / `current_writeback_due()`). The bitmap is **frozen** on a writeback-stall cycle (see §4.7) — `bitmap_head_` does not advance. Because the divide's reservation at `34` is the largest offset, it sets the circular bitmap length (1 + 34 = 35).
   - **LDST FIFO-occupancy accounting.** The scheduler tracks a monotonic count of ops ever issued to LDST (`ldst_issued_total_`); the count in transit but not yet in the LdSt addr-gen FIFO is the difference between that and the FIFO's committed push counter. Adding the current FIFO depth gives the exact future FIFO occupancy, and the scheduler blocks an LDST issue that would overflow the FIFO. This is event-driven scheduler-side accounting — it does not poll the FIFO for a "full" signal.
   - **Tensor-FIFO occupancy accounting (`WAIT_TENSOR_FIFO_FULL`).** `TMMA`/`TMEMLD`/`TMEMZ` — every TMEM-writing op — issue into the tensor orchestrator's single FIFO (§4.6.1). This is a direct clone of the LDST FIFO-occupancy gate above: the scheduler tracks a monotonic `tensor_issued_total_`, subtracts the FIFO's committed push counter to get the in-flight-but-not-yet-pushed count, adds the current committed FIFO depth, and blocks issue (`WAIT_TENSOR_FIFO_FULL`) when that sum would overflow `tensor_fifo_depth`. This event-driven accounting subsumes the issue→FIFO travel window — there is no separate countdown. Tensor ops have **no unit-busy poll** (no `unit_busy_[TENSOR]` countdown) and reserve **no** GPRF writeback-bitmap slot — the orchestrator is off-arbiter (§4.6.1, §4.7); this replaces the old "no accumulator writeback-slot bitmap" bullet.
@@ -347,10 +410,10 @@ A pipeline stage between issue and functional unit dispatch. It reads source ope
 
 ### 4.5 Functional Unit Dispatch
 
-- Each functional unit group (ALU, multiply, TENSOR, divide, LD/ST, TLOOKUP) has its **own local dispatch controller**.
+- Each functional unit group (ALU, multiply, TENSOR, divide, LD/ST, SFU) has its **own local dispatch controller**.
 - The operand collector hands off (warp tag + decoded instruction + operand values) to the target unit's dispatch controller.
 - The local dispatch controller drains 32 threads through its execution units over multiple cycles and asserts a **busy signal** back to the global scheduler.
-- This enables overlapped execution: e.g., one warp draining through ALU while another warp's lookup dispatches to TLOOKUP simultaneously.
+- This enables overlapped execution: e.g., one warp draining through ALU while another warp's lookup dispatches to SFU simultaneously.
 
 ### 4.6 Execution Units
 
@@ -363,7 +426,7 @@ All units use a **valid-in / valid-out interface**. Warp tag and destination reg
 | TENSOR          | The tensor orchestrator: a FIFO of queued `TMMA`/`TMEMLD`/`TMEMZ` ops (all TMEM writers) plus the 16×16 weight-stationary systolic array and its SMEM streamer (§4.6.1); off-arbiter, async completion via a backward per-warp counter-decrement wire; reserves no GPRF writeback-bitmap slot | See §4.6.1 — steady state 16 cycles/tile (`tensor_array_dim`), first-tile fill ~33 cycles |
 | Divide          | Iterative (radix-2) with **early-out**; **decoupled compute/writeback** — compute frees early, but the result reserves a worst-case writeback slot at `issue + 34` and drains opportunistically (never preempts a fixed unit); follows stock RV32M div-by-zero behavior (DIV/0 → −1, REM/0 → dividend) | Per-warp compute = `clamp(max over ACTIVE lanes of (msb(\|dividend\|) + 1), 1, 32)` (§2.6, divisor-independent); writeback at-or-before `issue + 34` |
 | LD/ST           | Address generation only; decoupled from cache via FIFO          | Variable (see §5)           |
-| TLOOKUP         | Pipelined dual-port BRAM read; bypasses data cache              | 17 cycles (2 lanes/cycle pipelined) |
+| SFU             | PWL evaluator (raw TLOOKUP + PWL functions); bypasses data cache | `ceil(WARP_SIZE/num_sfu_lanes) + 5` cycles (= 21 @ 2 lanes) |
 
 **Divide early-out.** The radix-2 divider models a standard sequential (restoring / non-restoring) FSM that starts at the dividend's most-significant set bit and emits one quotient bit per cycle down to bit 0 — so it resolves early when the dividend has leading zeros, before the worst-case 32 iterations. For each **active** lane (§2.6; inactive lanes are excluded from the reduction entirely — a stale masked-off dividend must not lengthen the operation), the iteration count is `msb(|dividend|) + 1` (the number of significant dividend bits), where `msb(x)` is the 0-based index of the most-significant set bit. This count is **divisor-independent**: a leading-zero-skip FSM scans the dividend and does not inspect the divisor. Signed ops (DIV/REM) use the dividend magnitude; unsigned ops (DIVU/REMU) use the raw value. Edge cases: a zero dividend takes 1; `|INT_MIN|` and any 32-significant-bit dividend take the full 32. Division by zero is **not** special-cased in the latency model — the FSM iterates over the dividend regardless, and the architectural RV32M result (`−1` / dividend) is produced by the functional model, not by this timing count. The per-warp **compute** count is the max iteration count across the active lanes, clamped to `[1, 32]`; a fully-converged warp reduces over all 32 lanes, unchanged from the pre-divergence behavior. The iteration-count policy is computed in the timing model when the divide unit accepts the warp; the functional model only forwards the raw per-lane dividend (and the active mask via `TraceEvent.active_mask`).
 
@@ -399,7 +462,7 @@ So first-tile fill to first completion is **33 cycles** from idle. In **steady s
 
 **Orchestration and completion.** The FIFO (depth `tensor_fifo_depth`, default 16 = `2 × MAX_WARPS`) holds every queued TMEM-writing op from all warps in arrival order; ops **start** in FIFO order, and **completions** — a `TMMA`'s last output row committing, or a `TMEMLD`/`TMEMZ`'s row write committing — are strictly serialized through the FIFO head, at most one completion per cycle. Each completion drives a **backward counter-decrement wire** for the issuing warp (modelled on the load gather buffer's `next_release_` / the `DivideUnit`'s `next_drain_` precedent, §5.2.1/§4.6), read by the scoreboard's outstanding-tensor counter (§8) the same cycle. Because the orchestrator is the **sole** TMEM writer and retires strictly in FIFO (= arrival) order, a single warp's own TMEM writes can never reorder relative to each other — no additional scoreboard ordering is needed within a warp (§7.1, §8).
 
-**`TENSOR` is a canonical frozen unit.** `TENSOR` is added to the set of units whose `commit()` gates on the global writeback stall (§4.7): on a stalled cycle, stream slot advancement pauses and no completion fires, so the cycle re-evaluates identically once the stall clears — the same `seed_next()`/gated-`commit()` discipline as `ALU`/`MULTIPLY`/`DIVIDE`/`TLOOKUP`/`LDST`.
+**`TENSOR` is a canonical frozen unit.** `TENSOR` is added to the set of units whose `commit()` gates on the global writeback stall (§4.7): on a stalled cycle, stream slot advancement pauses and no completion fires, so the cycle re-evaluates identically once the stall clears — the same `seed_next()`/gated-`commit()` discipline as `ALU`/`MULTIPLY`/`DIVIDE`/`SFU`/`LDST`.
 
 **SMEM streamer.** The orchestrator's streamer performs all SMEM reads for `TMMA` weight/activation streams and `TMEMLD` bursts; address generation is internal to the streamer (base + 16 B × cycle for tile streams, one 32-word burst for `TMEMLD`). While any stream or burst is active, the streamer owns the shared-memory scratchpad **exclusively** — see §5.7 for the full ownership/arbitration contract with the `SharedMemoryUnit`.
 
@@ -411,9 +474,9 @@ So first-tile fill to first completion is **33 cycles** from idle. In **steady s
 
 **Single GPRF writeback port.** The arbiter drives one physically single writeback port per cycle: the single-winner priority lattice below (load > reserved fixed writeback > opportunistic divide drain). Clears the GPRF scoreboard bit on commit. There is no separate accumulator port — TMEM has no writeback-arbiter presence at all. `TMMA`/`TMEMLD`/`TMEMZ` present **nothing** at the arbiter: the tensor orchestrator is the **sole** TMEM writer and writes it directly (§4.6.1, §7.1), so they never contend for the GPRF port. `TMEMRD` is the one TMEM-adjacent op that *does* use this port — it retires as an **ordinary fixed-latency ALU-path source**, exactly like any other ALU op, with a normal writeback-bitmap reservation (§4.3, offset 3).
 
-**Per-unit writeback buffer:** Each fixed-latency execution unit (ALU, multiply, TLOOKUP) has a **single-entry buffer** that holds one complete warp result (32 values + warp tag + destination register ID). The dispatch controller collects results as threads exit the execution unit; once all 32 threads have completed, the buffer is marked valid. `TMEMRD` uses the ALU's buffer like any other ALU op. The divide unit instead uses a small **completion FIFO** (§4.6): its compute frees early, but the result waits for a reserved writeback slot, so several early-finished results may buffer at once (depth-34 bound, §4.6). Variable-latency loads retire through a separate **per-warp gather buffer file** (§5.2.1) rather than a single-entry per-unit buffer — the MSHR fill path may have multiple outstanding loads (one per warp) assembling in parallel, so the gather buffer holds `num_warps` buffer slots.
+**Per-unit writeback buffer:** Each fixed-latency execution unit (ALU, multiply, SFU) has a **single-entry buffer** that holds one complete warp result (32 values + warp tag + destination register ID). The dispatch controller collects results as threads exit the execution unit; once all 32 threads have completed, the buffer is marked valid. `TMEMRD` uses the ALU's buffer like any other ALU op. The divide unit instead uses a small **completion FIFO** (§4.6): its compute frees early, but the result waits for a reserved writeback slot, so several early-finished results may buffer at once (depth-34 bound, §4.6). Variable-latency loads retire through a separate **per-warp gather buffer file** (§5.2.1) rather than a single-entry per-unit buffer — the MSHR fill path may have multiple outstanding loads (one per warp) assembling in parallel, so the gather buffer holds `num_warps` buffer slots.
 
-**`x0`-destined ops occupy no writeback port.** An op whose architectural destination is `x0` writes nothing — the write is silently discarded (§8) — and the scheduler reserves **no** writeback-bitmap slot for it at issue (the bitmap is armed only when `has_rd && rd != 0`, §4.3). To keep the producing unit consistent with that reservation, the unit suppresses the result it would otherwise present to the arbiter: a fixed-latency unit (ALU, multiply, TLOOKUP — including a `TMEMRD` to `x0`) leaves its single-entry buffer **invalid**, and the divide unit enqueues **nothing** into its completion FIFO when compute finishes. The op still occupies its execution resource for the normal latency (it consumed a pipeline stage / a divide compute slot), but it presents no writeback and so cannot collide with a genuine bitmap-scheduled writeback at the port — preserving the "at most one *due* writeback per cycle" invariant below. A **load** to `x0` is handled at its retirement point rather than at issue (it reserves no bitmap slot — loads are variable-latency): the load executes in full — it claims a gather buffer, accesses the cache/memory, and assembles every active lane (§2.6) — but when its gather buffer completes it is **dropped** rather than presented to the writeback arbiter (§5.2.1), so it occupies no writeback-port cycle.
+**`x0`-destined ops occupy no writeback port.** An op whose architectural destination is `x0` writes nothing — the write is silently discarded (§8) — and the scheduler reserves **no** writeback-bitmap slot for it at issue (the bitmap is armed only when `has_rd && rd != 0`, §4.3). To keep the producing unit consistent with that reservation, the unit suppresses the result it would otherwise present to the arbiter: a fixed-latency unit (ALU, multiply, SFU — including a `TMEMRD` to `x0`) leaves its single-entry buffer **invalid**, and the divide unit enqueues **nothing** into its completion FIFO when compute finishes. The op still occupies its execution resource for the normal latency (it consumed a pipeline stage / a divide compute slot), but it presents no writeback and so cannot collide with a genuine bitmap-scheduled writeback at the port — preserving the "at most one *due* writeback per cycle" invariant below. A **load** to `x0` is handled at its retirement point rather than at issue (it reserves no bitmap slot — loads are variable-latency): the load executes in full — it claims a gather buffer, accesses the cache/memory, and assembles every active lane (§2.6) — but when its gather buffer completes it is **dropped** rather than presented to the writeback arbiter (§5.2.1), so it occupies no writeback-port cycle.
 
 **Writeback arbiter:** the per-cycle priority lattice is:
 
@@ -425,7 +488,7 @@ So first-tile fill to first completion is **33 cycles** from idle. In **steady s
 
 - A reserved-slot source not selected holds until the next cycle; a merely-buffered (not-yet-due) divide simply stays in its FIFO. A shared-memory completion that loses to a gather-buffer retirement holds its result via the **loser-holds mechanic** — `consume_result()` is a pure read on both LDST-typed sources, so re-presenting next cycle is sound — and retires on the first subsequent cycle without gather-buffer contention.
 - **Fixed-vs-fixed (and fixed-vs-due-divide) contention cannot occur.** The scheduler's binding writeback bitmap (§4.3) reserves a writeback slot at issue for every fixed-latency op **and for every divide** (the divide reserves its worst-case slot at `issue + 34`), and refuses any second op that would land on the same cycle. So at most one *due* writeback — a fixed unit **or** a due divide — presents on any cycle; the arbiter asserts this as a hardware invariant.
-- **Combinational-backward writeback stall.** When **either** LDST-typed source (the gather buffer or the shared-memory completion) takes the port while a **due** reserved-slot writeback (a ready fixed unit, or a divide whose reserved slot is this cycle) must hold, the arbiter asserts a combinational-backward **writeback stall** signal for that cycle. The stall freezes the issue/execute path — the six canonical execution units (`ALU`/`MULTIPLY`/`TENSOR`/`DIVIDE`/`TLOOKUP`/`LDST`), the operand collector, and the warp scheduler all hold their state (the units and operand collector skip their register flip; the scheduler early-returns and skips its flip, including freezing the writeback bitmap and the tensor-FIFO in-flight accounting). The `TENSOR` unit honors this global stall exactly like the fixed-latency units (§4.6.1): its stream slots pause and no completion fires on a stalled cycle, so it re-presents/re-evaluates identically on the next non-stalled cycle — even though `TENSOR` itself never presents at this arbiter. The held loser's result is retained by the frozen flip; the next cycle re-evaluates identically and the now-uncontested due writeback wins the port. **The divide no longer preempts a fixed unit** (it buffers in its completion FIFO instead), so an LDST-over-due-writeback collision is the *only* writeback-stall source; a merely-buffered, not-due divide is never a loser and triggers no stall. There is no winner-exemption among the frozen units: the divide is never consumed while a stall is asserted (it wins only in the no-loser due/opportunistic tiers, and is the held loser when an LDST source preempts it). The arbiter is sequenced first in the cycle so the stall is visible same-cycle to every consumer.
+- **Combinational-backward writeback stall.** When **either** LDST-typed source (the gather buffer or the shared-memory completion) takes the port while a **due** reserved-slot writeback (a ready fixed unit, or a divide whose reserved slot is this cycle) must hold, the arbiter asserts a combinational-backward **writeback stall** signal for that cycle. The stall freezes the issue/execute path — the six canonical execution units (`ALU`/`MULTIPLY`/`TENSOR`/`DIVIDE`/`SFU`/`LDST`), the operand collector, and the warp scheduler all hold their state (the units and operand collector skip their register flip; the scheduler early-returns and skips its flip, including freezing the writeback bitmap and the tensor-FIFO in-flight accounting). The `TENSOR` unit honors this global stall exactly like the fixed-latency units (§4.6.1): its stream slots pause and no completion fires on a stalled cycle, so it re-presents/re-evaluates identically on the next non-stalled cycle — even though `TENSOR` itself never presents at this arbiter. The held loser's result is retained by the frozen flip; the next cycle re-evaluates identically and the now-uncontested due writeback wins the port. **The divide no longer preempts a fixed unit** (it buffers in its completion FIFO instead), so an LDST-over-due-writeback collision is the *only* writeback-stall source; a merely-buffered, not-due divide is never a loser and triggers no stall. There is no winner-exemption among the frozen units: the divide is never consumed while a stall is asserted (it wins only in the no-loser due/opportunistic tiers, and is the held loser when an LDST source preempts it). The arbiter is sequenced first in the cycle so the stall is visible same-cycle to every consumer.
 - **Shared-memory unit is exempt from the writeback-stall freeze.** Unlike the six canonical units, the `SharedMemoryUnit` does **not** gate its `commit()` on `writeback_stall_`. Its internal advancement — the bank-conflict drain countdown, idle FIFO pops on `shared_mem_fifo_`, and x0-drop accounting — proceeds every cycle, since the BRAM read pipeline is independent of the writeback port. The unit's only hold mechanism is the **loser-holds mechanic** against the gather buffer: when the arbiter selects the gather buffer as the LDST winner, it never calls `consume_result()` on the shared-memory unit, so the unit's `next_release_` wire stays de-asserted, its `commit()` skips the release block, and `result_buffer_` re-presents next cycle. This narrows the shared-memory unit's hold sensitivity to "a memory-system load is retiring this cycle" — the only contention source spec-§5.7 promises it must worry about.
 - LDST-vs-LDST contention (gather + shared both presenting the same cycle) does **not** assert the writeback stall — the loser-holds mechanic absorbs the conflict without freezing the rest of the pipeline.
 
@@ -436,7 +499,7 @@ So first-tile fill to first completion is **33 cycles** from idle. In **steady s
 | ALU        | 3 (also `TMEMRD`)                       |
 | Multiply   | `multiply_pipeline_stages` + 2 + (`ceil(32 / num_multiply_lanes)` − 1) — the lane-drain tail: the last lane-group enters the pipeline (groups − 1) cycles after accept (default `STAGES`=3, 4 lanes → 3 + 2 + 7 = 12) |
 | Divide     | `DIVIDE_MAX_ITERATIONS` + 2 (= 34) — the **reserved** (worst-case) slot; the actual drain may be earlier (opportunistic, §4.6/§4.7) |
-| TLOOKUP    | `TLOOKUP_LATENCY` + 2 (= 19)             |
+| SFU        | `ceil(WARP_SIZE/num_sfu_lanes)+5` + 2 (= 23 @ 2 lanes) |
 
 The constant `+2`/`+3` term is the sum of the three registered forward edges on the issue/execute path (operand-collector latency contributes the rest). `TMEMRD` runs on the `ALU` and gathers in a single operand-collector cycle like every other op, so it reserves the ordinary ALU bitmap offset (3) and retires on the single GPRF port. `TMMA`/`TMEMLD`/`TMEMZ` present **no** entry in this table — they are off-arbiter (§4.6.1, §4.7) and reserve no GPRF writeback-bitmap slot at all; their completion timing is governed entirely by the tensor orchestrator (§4.6.1). The GPRF offsets are correctness-critical: they are the exact values the scheduler's writeback bitmap reserves against, and the writeback arbiter asserts at runtime that at most one *due* GPRF writeback (a fixed unit or a due divide) presents per cycle. The bitmap is sized from the configured offsets — the Divide reservation at `34` is the largest, so it sets the circular bitmap length (1 + 34 = 35) — and changing `multiply_pipeline_stages` or `num_multiply_lanes` changes the Multiply reservation distance. The divide's reserved offset bounds its writeback *no later than* `issue + 34`; the actual drain is decoupled and may be earlier (§4.6). (LDST loads still retire variably through the gather buffer; neither they nor tensor ops reserve a GPRF bitmap slot.)
 
@@ -839,7 +902,7 @@ The SM is controlled by an external host CPU (soft-core on FPGA or external proc
 The host follows this sequence to launch a kernel:
 
 1. **Load program:** Write `DMA_SRC_ADDR`, `DMA_LENGTH`, and set `DMA_TARGET = 00` (instruction BRAM) in `DMA_CTRL`. Set `DMA_START`. Poll `DMA_DONE` until complete.
-2. **Load lookup tables:** Write `DMA_SRC_ADDR`, `DMA_LENGTH`, and set `DMA_TARGET = 01` (lookup table BRAM) in `DMA_CTRL`. Set `DMA_START`. Poll `DMA_DONE` until complete.
+2. **Load the SFU image:** Write `DMA_SRC_ADDR`, `DMA_LENGTH`, and set `DMA_TARGET = 01` (lookup table BRAM) in `DMA_CTRL`. Set `DMA_START`. Poll `DMA_DONE` until complete. The image is the SFU segment-table + descriptor stream (§2.3.3): a plain 1024-word load populates only the table (descriptors stay zero = RAW), a 1040-word load also populates the 16 function descriptors.
 3. **Configure kernel:** Write `NUM_WARPS`, `START_PC`, and `ARG0`–`ARG5`.
 4. **Launch:** Write 1 to `CTRL.START`. The SM initializes all active warps (sets PCs, preloads argument registers, clears scoreboards) and begins fetch/decode/execute.
 5. **Wait for completion:** Poll `STATUS`. When `DONE` is set:
@@ -974,7 +1037,7 @@ A dedicated **SM-global** output memory backs the tensor core (§2.2, §4.6.1) �
 
 ### 9.2 Nonlinear Function Approximation
 
-- Implemented via the **TLOOKUP** custom instruction (§2.3), which reads from a dedicated lookup table BRAM bypassing the data cache.
+- Implemented via the **SFU** (§2.3): a single `SFU` instruction per element evaluates a piecewise-linear approximation (exp/reciprocal/rsqrt/SiLU/GELU/sigmoid/tanh/sin/cos/log2), replacing the former ~8–10-instruction two-`TLOOKUP` + interpolate idiom. Raw `TLOOKUP` (funct3 = 0) remains for arbitrary user tables. The evaluator bypasses the data cache and is fed from a host-loaded segment-table BRAM.
 - Table BRAM: parameterizable size (default 4 KB = 1024 × 32-bit entries), host-loaded before kernel launch.
 - Default partitioning: 256 entries each for exp (softmax), GELU, SiLU, and reciprocal square root (layer norm).
 - **Linear interpolation** between adjacent table entries is performed in software using standard ALU and MUL instructions (see §2.3 for the instruction sequence).
@@ -994,7 +1057,6 @@ The following features are explicitly deferred:
 | Feature                          | Reason for deferral                                                   |
 |----------------------------------|-----------------------------------------------------------------------|
 | Floating point                   | Integer-only is sufficient for quantized inference                    |
-| Special function units (SFU)     | Replaced by lookup tables                                            |
 | Multiple SMs / inter-SM fabric   | Single SM first; multi-SM is a scaling exercise                       |
 | Most hardware-triggered panic sources | Phase 1 panic is primarily software-driven (EBREAK). The functional model additionally raises the illegal-instruction panic (cause `0x2`) and the warp-divergence contract panics (causes `0x3`–`0x6`, §2.6/§4.8.3). Other cause codes in `0x01`–`0xFF` (e.g., watchdog timeout) remain reserved for future hardware faults |
 | Variable tile height (`N`)       | v1 fixes `N = 16` (square tiles only) — `TMMA` always streams a full 16-row activation tile, even for GEMV-shaped (`N = 1`) workloads (§9.1). A variable-`N` `TMMA` variant is future work |
@@ -1038,7 +1100,7 @@ All architectural questions have been resolved. This appendix records the resolu
 - ~~MSHR design details~~ → Resolved: parameterizable count (default 4), stall on exhaustion, same-line duplicate detection with secondary-chain merging (§5.3.1), separate fill paths for load and store misses (§5.3.1).
 - ~~Writeback arbiter policy~~ → Resolved: fixed-priority — variable-latency load gather buffers win the port over fixed-latency units; fixed-vs-fixed contention is prevented at issue by the scheduler's binding writeback bitmap; single-cycle parallel write to all 32 banks (§4.7).
 - ~~Register file forwarding~~ → Resolved: no forwarding; scoreboard prevents reads of pending registers; 1-cycle gap after clear is acceptable (§4.7, §8).
-- ~~Lookup-table instruction~~ → Resolved: TLOOKUP custom instruction in custom-1 opcode space, I-type encoding, dedicated functional unit, pipelined dual-port BRAM with 17-cycle warp latency, host-loaded BRAM (§2.3).
+- ~~Lookup-table instruction~~ / ~~special function unit~~ → Resolved: unified `SFU` in the custom-1 opcode space (funct3 = 0 raw `TLOOKUP`, funct3 = 1 PWL `SFU`), a dedicated 5-stage PWL evaluator over a host-loaded segment-table + descriptor image, `ceil(32/num_sfu_lanes)+5`-cycle warp latency (21 @ 2 lanes), §2.3.
 - ~~VDOT8 overflow behavior~~ → Resolved: wrapping (2's complement), consistent with RV32I convention; software manages range (§2.2). **Superseded:** TMEM accumulation is likewise wrapping INT32; the headroom analysis is now per-tile (~8,192 chained TMMAs, `K` ≈ 131,072, §2.2).
 - ~~VDOT8 encoding details~~ → Resolved: R-type in custom-0, funct7=0000000, funct3=000 (§2.2). **Superseded:** the tensor core uses five I-type instructions in custom-0 selected by `funct3` (`TMMA.LO`=0x0, `TMMA.HI`=0x1, `TMEMRD`=0x2, `TMEMZ`=0x3, `TWAIT`=0x4), plus `TMEMLD` in the freed custom-2 `funct3=0x3` slot (§2.2, §2.2.1).
 - ~~DSP slice packing for VDOT8~~ → Resolved: left as an FPGA-synthesis implementation detail (physical mapping, not architecture); see the §2.2 note. There is no separate "FPGA Implementation Notes" document. **Superseded:** the same deferral applies to the 16×16 systolic array's 256 INT8 multipliers (§2.2).

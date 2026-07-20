@@ -77,7 +77,18 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     print_unit("MUL    ", mul_stats);
     print_unit("DIV    ", div_stats);
     print_unit("LD/ST  ", ldst_stats);
-    print_unit("TLOOKUP", tlookup_stats);
+    out << "SFU    : busy=" << sfu_stats.busy_cycles
+        << " instructions=" << sfu_stats.instructions;
+    if (total_cycles > 0) {
+        out << " utilization=" << std::fixed << std::setprecision(1)
+            << (100.0 * sfu_stats.busy_cycles / total_cycles) << "%";
+    }
+    out << "\n";
+    for (uint32_t f = 0; f < sfu_stats.func_instructions.size(); ++f) {
+        if (sfu_stats.func_instructions[f] == 0) continue;
+        out << "  fn " << std::setw(2) << f << ":                 "
+            << sfu_stats.func_instructions[f] << "\n";
+    }
     out << "\n";
 
     out << "--- Memory System ---\n";
@@ -229,7 +240,14 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     emit_unit("mul", mul_stats);
     emit_unit("div", div_stats);
     emit_unit("ldst", ldst_stats);
-    emit_unit("tlookup", tlookup_stats);
+    out << "  \"sfu_busy_cycles\": " << sfu_stats.busy_cycles << ",\n";
+    out << "  \"sfu_instructions\": " << sfu_stats.instructions << ",\n";
+    out << "  \"sfu_func_instructions\": [";
+    for (uint32_t f = 0; f < sfu_stats.func_instructions.size(); ++f) {
+        if (f > 0) out << ", ";
+        out << sfu_stats.func_instructions[f];
+    }
+    out << "],\n";
 
     // Memory system
     out << "  \"cache_hits\": " << cache_hits << ",\n";

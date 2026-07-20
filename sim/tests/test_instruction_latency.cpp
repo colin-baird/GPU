@@ -26,7 +26,7 @@
 #include "gpu_sim/timing/multiply_unit.h"
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/timing_model.h"
-#include "gpu_sim/timing/tlookup_unit.h"
+#include "gpu_sim/timing/sfu_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
 
 #include <functional>
@@ -169,7 +169,7 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
          /*pipeline depth + the (groups-1) lane-drain tail (spec sec 4.4)*/
          defaults.multiply_pipeline_stages +
              (compute_multiply_drain_groups(defaults.num_multiply_lanes) - 1)},
-        {"TLOOKUP",   encode_tlookup(5, 1, 0), ExecUnit::TLOOKUP, kTlookupLatency},
+        {"TLOOKUP",   encode_tlookup(5, 1, 0), ExecUnit::SFU, compute_sfu_occupancy(kNumSfuLanes)},
     };
 
     uint64_t prev_latency = 0;
@@ -350,7 +350,7 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
     const std::vector<Case> cases = {
         {"ALU/ADDI", encode_addi(5, 0, 7),    ExecUnit::ALU,      1},
         {"MULTIPLY", encode_mul(5, 1, 2),     ExecUnit::MULTIPLY, 1},
-        {"TLOOKUP",  encode_tlookup(5, 1, 0), ExecUnit::TLOOKUP,  1},
+        {"TLOOKUP",  encode_tlookup(5, 1, 0), ExecUnit::SFU,  1},
         {"TMEMRD",   encode_tmemrd(5, 0),     ExecUnit::ALU,      1},
     };
 
@@ -798,7 +798,7 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
 
     SECTION("TLOOKUP") {
         Stats stats;
-        TLookupUnit dut(stats);
+        SfuUnit dut(stats);
         DispatchInput in;
         in.decoded = Decoder::decode(encode_tlookup(5, 1, 0));
         in.warp_id = 0;
@@ -817,10 +817,19 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
             });
 
         CHECK(out.preempted == 2u);
-        CHECK(out.retire_latency == kTlookupLatency + 2);
+        CHECK(out.retire_latency == compute_sfu_occupancy(kNumSfuLanes) + 2);
         CHECK(cyc_remaining[5] == cyc_remaining[4]);
         CHECK(cyc_remaining[6] == cyc_remaining[4]);
         CHECK(cyc_remaining[7] == cyc_remaining[4] - 1);
+
+        // Stat accounting is gated on the writeback stall (SfuUnit::commit
+        // early-returns on a stalled cycle): the two frozen cycles must NOT be
+        // counted. busy_cycles therefore equals the occupancy (21), not the
+        // occupancy + 2 stall cycles, and the op is counted exactly once. This
+        // fails if the stats were bumped in evaluate()/accept() instead of the
+        // gated commit(), or if the freeze re-counted the re-evaluated cycles.
+        CHECK(stats.sfu_stats.busy_cycles == compute_sfu_occupancy(kNumSfuLanes));
+        CHECK(stats.sfu_stats.instructions == 1u);
     }
 }
 

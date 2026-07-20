@@ -93,7 +93,7 @@ MODULE_CLUSTER: dict[str, str] = {
     "MultiplyUnit":            "Execute",
     "TensorUnit":              "Execute",
     "DivideUnit":              "Execute",
-    "TLookupUnit":             "Execute",
+    "SfuUnit":                 "Execute",
     "LdStUnit":                "Execute",
     "CoalescingUnit":          "Memory",
     "LoadGatherBufferFile":    "Memory",
@@ -135,7 +135,7 @@ REQUIRED_TIMING_MODEL_FIELDS: dict[str, str] = {
     "mul_":            "MultiplyUnit",
     "tensor_":         "TensorUnit",
     "div_":            "DivideUnit",
-    "tlookup_":        "TLookupUnit",
+    "sfu_":            "SfuUnit",
     "ldst_":           "LdStUnit",
     "mem_if_":         "ExternalMemoryInterface",
     "gather_file_":    "LoadGatherBufferFile",
@@ -158,7 +158,7 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
     ("OperandCollector", "MultiplyUnit",     "REGISTERED"),
     ("OperandCollector", "TensorUnit",       "REGISTERED"),
     ("OperandCollector", "DivideUnit",       "REGISTERED"),
-    ("OperandCollector", "TLookupUnit",      "REGISTERED"),
+    ("OperandCollector", "SfuUnit",          "REGISTERED"),
     ("OperandCollector", "LdStUnit",         "REGISTERED"),
 
     # Fixed and variable result sources registered with the writeback arbiter.
@@ -171,7 +171,7 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
     ("ALUUnit",              "WritebackArbiter", "REGISTERED"),
     ("MultiplyUnit",         "WritebackArbiter", "REGISTERED"),
     ("DivideUnit",           "WritebackArbiter", "REGISTERED"),
-    ("TLookupUnit",          "WritebackArbiter", "REGISTERED"),
+    ("SfuUnit",              "WritebackArbiter", "REGISTERED"),
     ("LoadGatherBufferFile", "WritebackArbiter", "REGISTERED"),
 
     # Panic drained-query side channel.
@@ -179,7 +179,7 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
     ("MultiplyUnit",     "PanicController", "REGISTERED"),
     ("TensorUnit",       "PanicController", "REGISTERED"),
     ("DivideUnit",       "PanicController", "REGISTERED"),
-    ("TLookupUnit",      "PanicController", "REGISTERED"),
+    ("SfuUnit",          "PanicController", "REGISTERED"),
     ("LdStUnit",         "PanicController", "REGISTERED"),
     ("OperandCollector", "PanicController", "REGISTERED"),
     ("WritebackArbiter", "PanicController", "REGISTERED"),

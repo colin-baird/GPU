@@ -16,7 +16,7 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
         case ExecUnit::ALU:      return SchedulerIssueOutcome::UNIT_BUSY_ALU;
         case ExecUnit::MULTIPLY: return SchedulerIssueOutcome::UNIT_BUSY_MULTIPLY;
         case ExecUnit::DIVIDE:   return SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
-        case ExecUnit::TLOOKUP:  return SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP;
+        case ExecUnit::SFU:      return SchedulerIssueOutcome::UNIT_BUSY_SFU;
         case ExecUnit::LDST:     return SchedulerIssueOutcome::UNIT_BUSY_LDST;
         case ExecUnit::TENSOR:   return SchedulerIssueOutcome::UNIT_BUSY_TENSOR;
         case ExecUnit::SYSTEM:
@@ -33,27 +33,36 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
 WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
                              FunctionalModel& func_model, Stats& stats,
                              uint32_t multiply_pipeline_stages,
-                             uint32_t num_multiply_lanes)
+                             uint32_t num_multiply_lanes,
+                             uint32_t num_sfu_lanes)
     : num_warps_(num_warps), warps_(warps),
       func_model_(func_model), stats_(stats),
       multiply_pipeline_stages_(multiply_pipeline_stages),
-      num_multiply_lanes_(num_multiply_lanes) {
+      num_multiply_lanes_(num_multiply_lanes),
+      num_sfu_lanes_(num_sfu_lanes) {
     if (multiply_pipeline_stages_ == 0) {
         throw std::invalid_argument("multiply_pipeline_stages must be >= 1");
     }
     if (num_multiply_lanes_ == 0 || num_multiply_lanes_ > WARP_SIZE) {
         throw std::invalid_argument("num_multiply_lanes must be in [1, 32]");
     }
+    if (num_sfu_lanes_ == 0 || num_sfu_lanes_ > WARP_SIZE) {
+        throw std::invalid_argument("num_sfu_lanes must be in [1, 32]");
+    }
     // MULTIPLY drain spacing: the lane front end frees for the next op only
     // after all ceil(WARP_SIZE / lanes) groups have entered the pipeline.
     multiply_iteration_latency_ =
         compute_multiply_drain_groups(num_multiply_lanes_);
+    // SFU busy-occupancy / issue spacing: ceil(WARP_SIZE / num_sfu_lanes) issue
+    // cycles + the 5-stage pipeline drain (the single busy slot holds one op for
+    // the whole occupancy, so consecutive issues space by this).
+    sfu_iteration_latency_ = compute_sfu_occupancy(num_sfu_lanes_);
     // Size BOTH slots of the bitmap register so seed_all() / commit_all() copy
     // same-sized vectors and so the in-place mutation in evaluate() addresses a
     // sized buffer.
     const size_t bitmap_len =
         compute_writeback_bitmap_len(multiply_pipeline_stages_,
-                                     num_multiply_lanes_);
+                                     num_multiply_lanes_, num_sfu_lanes_);
     writeback_bitmap_.initialize(std::vector<std::optional<ExecUnit>>(
         bitmap_len, std::nullopt));
     register_state(&rr_pointer_, &unit_busy_, &writeback_bitmap_,
@@ -91,7 +100,7 @@ bool WarpScheduler::is_scoreboard_clear(WarpId warp, const DecodedInstruction& d
     }
     // WAW: a write to rd must not race an earlier in-flight write to the same
     // register. Execution-unit latencies are asymmetric (ALU 3, MUL 12,
-    // TLOOKUP 19, DIV and LDST variable), so a later instruction can reach the
+    // SFU 23, DIV and LDST variable), so a later instruction can reach the
     // writeback arbiter before an earlier one — two pending writes to one rd
     // could otherwise retire out of program order. Stalling issue until the
     // prior write commits keeps per-(warp, register) writeback in program
@@ -102,7 +111,7 @@ bool WarpScheduler::is_scoreboard_clear(WarpId warp, const DecodedInstruction& d
 
 uint32_t WarpScheduler::issue_to_writeback_offset(ExecUnit unit) const {
     return compute_issue_to_writeback_offset(unit, multiply_pipeline_stages_,
-                                             num_multiply_lanes_);
+                                             num_multiply_lanes_, num_sfu_lanes_);
 }
 
 size_t WarpScheduler::bitmap_slot(uint32_t offset) const {
@@ -149,7 +158,7 @@ void WarpScheduler::evaluate() {
     bitmap_next[bitmap_head_.next()] = std::nullopt;  // reserved cycle elapsed
     bitmap_head_.next_mut() = (bitmap_head_.next() + 1) % bitmap_next.size();
     for (auto& b : unit_busy_.next_mut()) {
-        if (b > 0) --b;  // TLOOKUP latency, LDST addr-gen, DIVIDE travel window
+        if (b > 0) --b;  // SFU occupancy, LDST addr-gen, DIVIDE travel window
     }
 
     // ---- Barrier release (broadcast) --------------------------------------
@@ -388,7 +397,7 @@ void WarpScheduler::evaluate() {
             // multiply_iteration_latency_ for MULTIPLY (its
             // num_multiply_lanes-wide front end drains a warp over
             // ceil(WARP_SIZE/lanes) cycles, LDST-addr-gen style) and with the
-            // compile-time latency for the iterative TLOOKUP.
+            // runtime occupancy sfu_iteration_latency_ for the iterative SFU.
             // ExecUnit::NONE (an INVALID-decoded
             // instruction, spec §4.8.3) has no entry in the kExecUnitCount-
             // sized tables and reserves no structural/writeback slot, so it is
@@ -570,6 +579,12 @@ void WarpScheduler::evaluate() {
             if (target == ExecUnit::MULTIPLY) {
                 unit_busy_.next_mut()[exec_unit_index(ExecUnit::MULTIPLY)] =
                     multiply_iteration_latency_;
+            } else if (target == ExecUnit::SFU) {
+                // Runtime occupancy spacing (compute_sfu_occupancy), the SFU
+                // analog of MULTIPLY's drain-group spacing. Its
+                // kUnitIterationLatency slot is 0, so this branch is required.
+                unit_busy_.next_mut()[exec_unit_index(ExecUnit::SFU)] =
+                    sfu_iteration_latency_;
             } else if (kUnitIterationLatency[exec_unit_index(target)] > 0) {
                 unit_busy_.next_mut()[exec_unit_index(target)] =
                     kUnitIterationLatency[exec_unit_index(target)];
@@ -653,7 +668,7 @@ void WarpScheduler::reset() {
     reset_all();
     const size_t bitmap_len =
         compute_writeback_bitmap_len(multiply_pipeline_stages_,
-                                     num_multiply_lanes_);
+                                     num_multiply_lanes_, num_sfu_lanes_);
     writeback_bitmap_.initialize(std::vector<std::optional<ExecUnit>>(
         bitmap_len, std::nullopt));
 }

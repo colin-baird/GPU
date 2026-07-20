@@ -16,7 +16,7 @@ constexpr int kOpcollTid = 1;
 constexpr int kAluTid = 2;
 constexpr int kMulTid = 3;
 constexpr int kDivTid = 4;
-constexpr int kTlookupTid = 5;
+constexpr int kSfuTid = 5;
 constexpr int kLdstTid = 6;
 constexpr int kCoalescerTid = 7;
 constexpr int kCacheTid = 8;
@@ -30,7 +30,7 @@ const char* exec_unit_name(ExecUnit unit) {
         case ExecUnit::ALU:      return "alu";
         case ExecUnit::MULTIPLY: return "multiply";
         case ExecUnit::DIVIDE:   return "divide";
-        case ExecUnit::TLOOKUP:  return "tlookup";
+        case ExecUnit::SFU:  return "sfu";
         case ExecUnit::LDST:     return "ldst";
         case ExecUnit::SYSTEM:   return "system";
         case ExecUnit::TENSOR:   return "tensor";
@@ -45,7 +45,7 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::UNIT_BUSY_ALU:     return WarpRestReason::WAIT_UNIT_ALU;
         case SchedulerIssueOutcome::UNIT_BUSY_MULTIPLY:return WarpRestReason::WAIT_UNIT_MULTIPLY;
         case SchedulerIssueOutcome::UNIT_BUSY_DIVIDE:  return WarpRestReason::WAIT_UNIT_DIVIDE;
-        case SchedulerIssueOutcome::UNIT_BUSY_TLOOKUP: return WarpRestReason::WAIT_UNIT_TLOOKUP;
+        case SchedulerIssueOutcome::UNIT_BUSY_SFU: return WarpRestReason::WAIT_UNIT_SFU;
         case SchedulerIssueOutcome::UNIT_BUSY_LDST:    return WarpRestReason::WAIT_UNIT_LDST;
         case SchedulerIssueOutcome::UNIT_BUSY_TENSOR:  return WarpRestReason::WAIT_TENSOR_FIFO_FULL;
         case SchedulerIssueOutcome::BRANCH_SHADOW:     return WarpRestReason::WAIT_BRANCH_SHADOW;
@@ -172,7 +172,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     fetch_->set_decode(decode_.get());
     scheduler_ = std::make_unique<WarpScheduler>(
         config.num_warps, warps_.data(), func_model, stats,
-        config.multiply_pipeline_stages, config.num_multiply_lanes);
+        config.multiply_pipeline_stages, config.num_multiply_lanes,
+        config.num_sfu_lanes);
     opcoll_ = std::make_unique<OperandCollector>(stats);
     fetch_->set_branch_tracker(&branch_tracker_);
 
@@ -195,7 +196,7 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     tensor_ = std::make_unique<TensorUnit>(config.tensor_array_dim,
                                            config.tensor_fifo_depth, stats);
     div_ = std::make_unique<DivideUnit>(stats);
-    tlookup_ = std::make_unique<TLookupUnit>(stats);
+    sfu_ = std::make_unique<SfuUnit>(stats, config.num_sfu_lanes);
     ldst_ = std::make_unique<LdStUnit>(config.num_ldst_units,
                                        config.addr_gen_fifo_depth,
                                        config.shared_mem_fifo_depth, stats);
@@ -236,7 +237,7 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     wb_arbiter_->add_source(alu_.get());
     wb_arbiter_->add_source(mul_.get());
     wb_arbiter_->add_source(div_.get());
-    wb_arbiter_->add_source(tlookup_.get());
+    wb_arbiter_->add_source(sfu_.get());
     // TENSOR is NOT registered here -- the orchestrator never presents at the
     // writeback arbiter at all (spec sec 4.6.1, 4.7); it is the sole TMEM
     // writer and writes TMEM directly. TMEMRD (the one TMEM-adjacent op that
@@ -272,9 +273,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     div_->set_operand_collector(opcoll_.get());
     div_->set_writeback_arbiter(wb_arbiter_.get());
     div_->set_sim_cycle(&cycle_);
-    tlookup_->set_operand_collector(opcoll_.get());
-    tlookup_->set_writeback_arbiter(wb_arbiter_.get());
-    tlookup_->set_sim_cycle(&cycle_);
+    sfu_->set_operand_collector(opcoll_.get());
+    sfu_->set_writeback_arbiter(wb_arbiter_.get());
+    sfu_->set_sim_cycle(&cycle_);
     ldst_->set_operand_collector(opcoll_.get());
     ldst_->set_writeback_arbiter(wb_arbiter_.get());
     ldst_->set_sim_cycle(&cycle_);
@@ -356,7 +357,7 @@ void TimingModel::initialize_trace_writer() {
     structured_trace_->write_thread_metadata(kHardwarePid, kAluTid, "ALU", 1);
     structured_trace_->write_thread_metadata(kHardwarePid, kMulTid, "Multiply", 2);
     structured_trace_->write_thread_metadata(kHardwarePid, kDivTid, "Divide", 3);
-    structured_trace_->write_thread_metadata(kHardwarePid, kTlookupTid, "TLookup", 4);
+    structured_trace_->write_thread_metadata(kHardwarePid, kSfuTid, "SFU", 4);
     structured_trace_->write_thread_metadata(kHardwarePid, kLdstTid, "LD/ST", 5);
     structured_trace_->write_thread_metadata(kHardwarePid, kCoalescerTid, "Coalescer", 6);
     structured_trace_->write_thread_metadata(kHardwarePid, kCacheTid, "Cache", 7);
@@ -387,7 +388,7 @@ bool TimingModel::pipeline_drained() const {
            !mul_->current_busy() && !mul_->current_has_result() &&
            !tensor_->current_busy() && tensor_counters_drained() &&
            !div_->current_busy() && !div_->current_has_result() &&
-           !tlookup_->current_busy() && !tlookup_->current_has_result() &&
+           !sfu_->current_busy() && !sfu_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
            !shared_mem_unit_->current_busy() &&
            !shared_mem_unit_->current_has_result() &&
@@ -404,7 +405,7 @@ bool TimingModel::execution_units_drained() const {
            !mul_->current_busy() && !mul_->current_has_result() &&
            !tensor_->current_busy() && tensor_counters_drained() &&
            !div_->current_busy() && !div_->current_has_result() &&
-           !tlookup_->current_busy() && !tlookup_->current_has_result() &&
+           !sfu_->current_busy() && !sfu_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
            !shared_mem_unit_->current_busy() &&
            !shared_mem_unit_->current_has_result() &&
@@ -446,7 +447,7 @@ void TimingModel::commit_cross_stage_fifos() {
 }
 
 void TimingModel::discard_writeback_results() {
-    // consume_result() on the fixed-latency units (ALU/MUL/TLOOKUP) is a pure
+    // consume_result() on the fixed-latency units (ALU/MUL/SFU) is a pure
     // read — the result buffer is a plain double-buffered pipeline register
     // that self-clears: the panic-path evaluate() assigns next_result_buffer_
     // fresh ({valid:false} when idle) and commit() flips it, so a stale result
@@ -549,7 +550,7 @@ bool TimingModel::tick() {
         mul_->evaluate();
         tensor_->evaluate();
         div_->evaluate();
-        tlookup_->evaluate();
+        sfu_->evaluate();
         ldst_->evaluate();
         shared_mem_unit_->evaluate();
         coalescing_->evaluate();
@@ -570,7 +571,7 @@ bool TimingModel::tick() {
         mul_->commit();
         tensor_->commit();
         div_->commit();
-        tlookup_->commit();
+        sfu_->commit();
         ldst_->commit();
         shared_mem_unit_->commit();
         coalescing_->commit();
@@ -648,7 +649,7 @@ bool TimingModel::tick() {
     mul_->seed_next();
     tensor_->seed_next();
     div_->seed_next();
-    tlookup_->seed_next();
+    sfu_->seed_next();
     ldst_->seed_next();
     shared_mem_unit_->seed_next();
 
@@ -753,7 +754,7 @@ bool TimingModel::tick() {
     //      gather_file
     //      {cache.evaluate -> mem_if.evaluate -> cache.drain_write_buffer}
     //      coalescing
-    //      alu / mul / div / tlookup / ldst
+    //      alu / mul / div / sfu / ldst
     //      opcoll
     //      fetch
     //      decode
@@ -860,7 +861,7 @@ bool TimingModel::tick() {
     alu_->evaluate();
     mul_->evaluate();
     div_->evaluate();
-    tlookup_->evaluate();
+    sfu_->evaluate();
     ldst_->evaluate();
 
     // REGISTERED scheduler->opcoll edge — opcoll's evaluate() pulls
@@ -917,7 +918,7 @@ bool TimingModel::tick() {
     mul_->commit();
     tensor_->commit();
     div_->commit();
-    tlookup_->commit();
+    sfu_->commit();
     ldst_->commit();
     shared_mem_unit_->commit();
     coalescing_->commit();
@@ -1047,7 +1048,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     snapshot.mul_busy = mul_->busy();
     snapshot.mul_pipeline_occupancy = mul_->pipeline_occupancy();
     snapshot.div_busy = div_->busy();
-    snapshot.tlookup_busy = tlookup_->busy();
+    snapshot.sfu_busy = sfu_->busy();
     snapshot.ldst_busy = ldst_->busy();
     snapshot.ldst_fifo_depth = ldst_->current_fifo_size();
     snapshot.active_mshrs = cache_->active_mshr_count();
@@ -1171,9 +1172,9 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  pending->pc, pending->raw_instruction, ExecUnit::DIVIDE, pending->dest_reg);
     }
 
-    if (const auto* pending = tlookup_->pending_entry()) {
-        set_warp(pending->warp_id, WarpTraceState::EXECUTE_TLOOKUP, WarpRestReason::NONE,
-                 pending->pc, pending->raw_instruction, ExecUnit::TLOOKUP, pending->dest_reg);
+    if (const auto* pending = sfu_->pending_entry()) {
+        set_warp(pending->warp_id, WarpTraceState::EXECUTE_SFU, WarpRestReason::NONE,
+                 pending->pc, pending->raw_instruction, ExecUnit::SFU, pending->dest_reg);
     }
 
     if (const auto* pending = ldst_->pending_entry()) {
@@ -1292,7 +1293,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
         set_divergence(wb->warp_id, wb->active_mask);
     }
-    if (const auto* wb = tlookup_->result_entry()) {
+    if (const auto* wb = sfu_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
         set_divergence(wb->warp_id, wb->active_mask);
@@ -1396,9 +1397,9 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
 
     emit_busy_track(3, kDivTid, "div", snapshot.div_busy, div_->result_entry(),
                     div_->active_warp(), div_->current_cycles_remaining());
-    emit_busy_track(4, kTlookupTid, "tlookup", snapshot.tlookup_busy,
-                    tlookup_->result_entry(), tlookup_->active_warp(),
-                    tlookup_->current_cycles_remaining());
+    emit_busy_track(4, kSfuTid, "sfu", snapshot.sfu_busy,
+                    sfu_->result_entry(), sfu_->active_warp(),
+                    sfu_->current_cycles_remaining());
     emit_busy_track(5, kLdstTid, "ldst", snapshot.ldst_busy, nullptr, ldst_->active_warp(),
                     ldst_->current_cycles_remaining());
 
@@ -1524,8 +1525,8 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                                      {{"value", static_cast<uint64_t>(snapshot.mul_pipeline_occupancy)}});
     structured_trace_->write_counter("div_busy", snapshot.cycle, kCounterPid, 1,
                                      {{"value", snapshot.div_busy ? 1ULL : 0ULL}});
-    structured_trace_->write_counter("tlookup_busy", snapshot.cycle, kCounterPid, 1,
-                                     {{"value", snapshot.tlookup_busy ? 1ULL : 0ULL}});
+    structured_trace_->write_counter("sfu_busy", snapshot.cycle, kCounterPid, 1,
+                                     {{"value", snapshot.sfu_busy ? 1ULL : 0ULL}});
     structured_trace_->write_counter("ldst_busy", snapshot.cycle, kCounterPid, 1,
                                      {{"value", snapshot.ldst_busy ? 1ULL : 0ULL}});
     structured_trace_->write_counter("ldst_fifo_depth", snapshot.cycle, kCounterPid, 1,
@@ -1691,7 +1692,7 @@ void TimingModel::finalize_trace() {
         flush_track_slice(warp_trace_slices_[w], kWarpPid, static_cast<int>(w + 1), end_cycle);
     }
     const int tids[kHardwareTrackCount] = {
-        kOpcollTid, kAluTid, kMulTid, kDivTid, kTlookupTid,
+        kOpcollTid, kAluTid, kMulTid, kDivTid, kSfuTid,
         kLdstTid, kCoalescerTid, kCacheTid, kWritebackTid, kPanicTid,
         kSharedMemTid
     };
@@ -1720,7 +1721,7 @@ void TimingModel::trace_cycle() const {
     std::cerr << " alu=" << (alu_->current_busy() ? "bsy" : "rdy");
     std::cerr << " mul=" << (mul_->current_busy() ? "bsy" : "rdy");
     std::cerr << " div=" << (div_->current_busy() ? "bsy" : "rdy");
-    std::cerr << " tlk=" << (tlookup_->current_busy() ? "bsy" : "rdy");
+    std::cerr << " tlk=" << (sfu_->current_busy() ? "bsy" : "rdy");
     std::cerr << " ldst=" << (ldst_->current_busy() ? "bsy" : "rdy");
 
     if (wb_arbiter_->current_committed_entry()) {

@@ -39,7 +39,7 @@ struct Stats {
     // has no unit-busy poll — its own backpressure is tensor_fifo_full_stall_cycles
     // below).
     //   - unit_busy: issue blocked because a non-pipelined unit (DIVIDE /
-    //     TLOOKUP) is still occupied by an iterative op (unit_busy_[u] > 0).
+    //     SFU) is still occupied by an iterative op (unit_busy_[u] > 0).
     //   - writeback_contention: issue blocked because the predicted writeback
     //     cycle is already claimed in the writeback bitmap (the scheduler
     //     proactively avoided a fixed-vs-fixed writeback collision).
@@ -109,7 +109,17 @@ struct Stats {
     UnitStats mul_stats;
     UnitStats div_stats;
     UnitStats ldst_stats;
-    UnitStats tlookup_stats;
+
+    // SFU (spec sec 2.3): busy_cycles + total instructions (like UnitStats),
+    // plus a per-function-ID breakdown. func_instructions[fid] counts SFU ops
+    // dispatched with function ID fid; raw TLOOKUP (funct3=0) counts as
+    // function 0. instructions == sum(func_instructions).
+    struct SfuStats {
+        uint64_t busy_cycles = 0;
+        uint64_t instructions = 0;
+        std::array<uint64_t, 16> func_instructions{};
+    };
+    SfuStats sfu_stats;
 
     // Memory system
     uint64_t cache_hits = 0;
@@ -204,7 +214,7 @@ struct Stats {
     // Writeback. fixed_writeback_preempted_cycles counts cycles a DUE
     // reserved-slot writeback was held off because a higher-priority load took
     // the port. The due writeback is either a fixed-latency unit (ALU/MUL/
-    // TLOOKUP) or a divide whose reserved slot is this cycle (a due divide
+    // SFU) or a divide whose reserved slot is this cycle (a due divide
     // counts as a reserved fixed writeback now). This is the ONLY remaining
     // writeback-stall source — a divide finishing alongside a fixed retire no
     // longer preempts (it buffers in its completion FIFO instead).

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "gpu_sim/types.h"
+#include "gpu_sim/sfu_descriptor.h"
 #include <algorithm>
+#include <array>
 #include <vector>
 #include <cstdint>
 #include <cstring>
@@ -96,6 +98,14 @@ private:
     std::vector<uint32_t> instructions_;
 };
 
+// The SFU segment-table BRAM plus the 16 function descriptors (spec sec 2.3).
+// The table holds (base, slope) segment entries; the descriptors (a fixed
+// 16-word side array, one per function ID) bind a function ID to a PRE/POST/
+// symmetry configuration and a table region. The host image is a single DMA
+// stream: words [0, kTableWords) populate the table and words
+// [kTableWords, kImageWords) route to the descriptor array (see
+// LookupTable::write). A plain (table-only) load leaves every descriptor zero,
+// which decodes as RAW — i.e. legacy TLOOKUP behavior over the table region.
 class LookupTable {
 public:
     explicit LookupTable(uint32_t num_entries)
@@ -109,9 +119,24 @@ public:
     }
 
     void write(uint32_t index, uint32_t value) {
-        if (index < entries_.size()) {
+        // The descriptor words occupy the fixed image tail [kTableWords,
+        // kImageWords), regardless of the configured table size — that is the
+        // host-image decode rule (spec sec 2.3), not a function of the BRAM
+        // depth. Table writes below that range land in the segment BRAM.
+        if (index >= sfu::kTableWords && index < sfu::kImageWords) {
+            descriptors_[index - sfu::kTableWords] = value;
+        } else if (index < entries_.size()) {
             entries_[index] = value;
         }
+    }
+
+    // Raw descriptor word for a function ID (0..kNumDescriptors-1). Out-of-
+    // range IDs read as 0 (RAW), matching an unconfigured slot.
+    uint32_t descriptor(uint32_t func_id) const {
+        return func_id < descriptors_.size() ? descriptors_[func_id] : 0u;
+    }
+    void set_descriptor(uint32_t func_id, uint32_t value) {
+        if (func_id < descriptors_.size()) descriptors_[func_id] = value;
     }
 
     uint32_t num_entries() const { return static_cast<uint32_t>(entries_.size()); }
@@ -120,6 +145,7 @@ public:
 
 private:
     std::vector<uint32_t> entries_;
+    std::array<uint32_t, sfu::kNumDescriptors> descriptors_{};
 };
 
 // Per-SM shared-memory (scratchpad) backing store for SHLD/SHST. Word-indexed

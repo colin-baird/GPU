@@ -9,9 +9,19 @@ namespace gpu_sim {
 
 class WritebackArbiter;
 
-class TLookupUnit : public ExecutionUnit, public RegisteredStage {
+// Special Function Unit (spec sec 2.3). Executes both the raw TLOOKUP table
+// read (function ID 0) and the unified PWL special functions (function IDs
+// 1..15) — the functional model owns the bit-exact result; this unit models
+// only the timing. Structurally it is the pre-rework TLookupUnit: a single busy
+// slot, a single-entry writeback buffer, a writeback-stall self-gate, and the
+// x0 writeback guard. The one change is that the busy occupancy is RUNTIME:
+// compute_sfu_occupancy(num_sfu_lanes) = ceil(WARP_SIZE / num_sfu_lanes) issue
+// cycles + SFU_PIPE_DEPTH (21 at the default 2 lanes), armed like MULTIPLY's
+// runtime drain spacing rather than a compile-time constant.
+class SfuUnit : public ExecutionUnit, public RegisteredStage {
 public:
-    explicit TLookupUnit(Stats& stats) : stats_(stats) {
+    SfuUnit(Stats& stats, uint32_t num_sfu_lanes = kNumSfuLanes)
+        : occupancy_(compute_sfu_occupancy(num_sfu_lanes)), stats_(stats) {
         register_state(&busy_, &cycles_remaining_, &pending_result_,
                        &result_buffer_);
     }
@@ -40,7 +50,7 @@ public:
     void reset() override { reset_all(); busy_this_cycle_.reset(); accepted_this_cycle_.reset(); }
     bool current_has_result() const override;
     WritebackEntry consume_result() override;
-    ExecUnit get_type() const override { return ExecUnit::TLOOKUP; }
+    ExecUnit get_type() const override { return ExecUnit::SFU; }
 
     void accept(const DispatchInput& input, uint64_t cycle);
     bool busy() const { return busy_.current(); }
@@ -59,10 +69,17 @@ public:
     }
 
 private:
-    // Pipelined dual-port BRAM: 2 lanes/cycle, ceil(32/2) + 1 drain = 17 cycles.
-    // The value lives in execution_unit.h as kTlookupLatency (single source
-    // of truth, also consumed by the scheduler issue gate).
-    static constexpr uint32_t TLOOKUP_LATENCY = kTlookupLatency;
+    // SFU function ID of an accepted op, for the per-function instruction
+    // stats: 0 for raw TLOOKUP (InstructionType::TLOOKUP), the decoded
+    // sfu_func_id for InstructionType::SFU.
+    static uint8_t func_id_of(const DecodedInstruction& d) {
+        return d.type == InstructionType::SFU ? d.sfu_func_id : uint8_t{0};
+    }
+
+    // Per-warp busy occupancy: compute_sfu_occupancy(num_sfu_lanes). Runtime-
+    // configured at construction (default 21 at 2 lanes), the SFU analog of
+    // MultiplyUnit::drain_groups_.
+    uint32_t occupancy_;        // config
 
     Stats& stats_;
     // Every cross-cycle field is a Reg<T>.
@@ -72,11 +89,12 @@ private:
     Reg<WritebackEntry> result_buffer_;
 
     // Per-cycle scratch flags for Stats relocation. evaluate() assigns
-    // busy_this_cycle_ fresh; accept() sets accepted_this_cycle_. Both
-    // consumed at commit() so a re-evaluated stalled cycle does not
-    // double-count tlookup_stats.
+    // busy_this_cycle_; accept() sets accepted_this_cycle_ / accepted_func_id_.
+    // Both consumed at commit() so a re-evaluated stalled cycle does not
+    // double-count sfu_stats.
     Wire<bool> busy_this_cycle_;
     Wire<bool> accepted_this_cycle_;
+    Wire<uint8_t> accepted_func_id_;
 
     // Nullptr-tolerant back-pointers for unit tests.
     OperandCollector* opcoll_ = nullptr;     // back-pointer

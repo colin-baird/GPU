@@ -26,7 +26,7 @@ enum class WarpTraceState : uint8_t {
     EXECUTE_ALU,
     EXECUTE_MUL,
     EXECUTE_DIV,
-    EXECUTE_TLOOKUP,
+    EXECUTE_SFU,
     ADDR_GEN,
     LDST_FIFO,
     COALESCING,
@@ -46,7 +46,7 @@ enum class WarpRestReason : uint8_t {
     WAIT_UNIT_ALU,
     WAIT_UNIT_MULTIPLY,
     WAIT_UNIT_DIVIDE,
-    WAIT_UNIT_TLOOKUP,
+    WAIT_UNIT_SFU,
     WAIT_UNIT_LDST,
     WAIT_TENSOR_FIFO_FULL,
     WAIT_ROUND_ROBIN,
@@ -101,7 +101,7 @@ struct CycleTraceSnapshot {
     bool mul_busy = false;
     uint32_t mul_pipeline_occupancy = 0;
     bool div_busy = false;
-    bool tlookup_busy = false;
+    bool sfu_busy = false;
     bool ldst_busy = false;
     uint32_t ldst_fifo_depth = 0;
     uint32_t active_mshrs = 0;

@@ -1,0 +1,6 @@
+# Deps for tools/sfu_capture.py ONLY (one-time capture runs).
+# The replay path (sfu_tablegen.py) needs numpy alone — keep it that way.
+torch>=2.2
+transformers>=4.40
+datasets>=2.18
+numpy>=1.24

@@ -44,7 +44,7 @@ enum class SchedulerIssueOutcome {
     UNIT_BUSY_ALU,
     UNIT_BUSY_MULTIPLY,
     UNIT_BUSY_DIVIDE,
-    UNIT_BUSY_TLOOKUP,
+    UNIT_BUSY_SFU,
     UNIT_BUSY_LDST,
     UNIT_BUSY_TENSOR,
     AT_BARRIER,
@@ -58,7 +58,8 @@ public:
     WarpScheduler(uint32_t num_warps, WarpState* warps,
                   FunctionalModel& func_model, Stats& stats,
                   uint32_t multiply_pipeline_stages = kMulPipelineStages,
-                  uint32_t num_multiply_lanes = kNumMultiplyLanes);
+                  uint32_t num_multiply_lanes = kNumMultiplyLanes,
+                  uint32_t num_sfu_lanes = kNumSfuLanes);
 
     // Seed all registered state at the top of the tick.
     // TimingModel::tick() calls scheduler_->seed_next() alongside the other
@@ -189,6 +190,7 @@ private:
     Stats& stats_;                       // config (back-pointer)
     uint32_t multiply_pipeline_stages_;  // config
     uint32_t num_multiply_lanes_;        // config
+    uint32_t num_sfu_lanes_;             // config
 
     // Wired by TimingModel via set_dependencies(). Tests that only construct
     // a WarpScheduler may leave these null (no scoreboard/branch hazard;
@@ -226,14 +228,18 @@ private:
     // Per-unit structural-hazard countdown. Set to the unit's iteration
     // latency when an op is issued to it; decremented once per non-frozen
     // cycle at the top of evaluate(); issue to that unit is blocked while > 0.
-    // TLOOKUP uses the compile-time kUnitIterationLatency table (the
-    // fully-pipelined ALU has latency 0 and is never armed).
+    // The fully-pipelined ALU has latency 0 and is never armed.
     // MULTIPLY uses this countdown with the runtime drain spacing
     // multiply_iteration_latency_ below: its num_multiply_lanes-wide front
     // end holds one op while the warp drains through in
     // ceil(WARP_SIZE / lanes) groups, so consecutive MULTIPLY issues must be
     // spaced by the group count — the same single-front-end-slot shape as
     // LDST addr-gen.
+    // SFU likewise uses this countdown with its runtime occupancy
+    // sfu_iteration_latency_ below (compute_sfu_occupancy(num_sfu_lanes)): its
+    // single busy slot holds one op for the whole per-warp occupancy, so
+    // consecutive SFU issues are spaced by that. Its slot in the compile-time
+    // kUnitIterationLatency table is 0.
     // DIVIDE has a data-dependent compute latency and is NOT armed from
     // kUnitIterationLatency (its slot there is 0); instead this slot models
     // the short issue->accept->busy-observable TRAVEL window
@@ -253,8 +259,8 @@ private:
 
     // LDST address-generation iteration latency, ceil(WARP_SIZE /
     // num_ldst_units). Captured from the wired LdSt unit in set_dependencies()
-    // because it is a runtime-configured value (unlike DIVIDE / TLOOKUP whose
-    // latencies are compile-time constants in kUnitIterationLatency). 0 when no
+    // because it is a runtime-configured value (unlike DIVIDE whose structural
+    // hazard is the backward busy wire, not a compile-time countdown). 0 when no
     // LdSt unit is wired (unit-test default) — LDST issue then has no addr-gen
     // structural gate, matching the empty-FIFO default.
     uint32_t ldst_iteration_latency_ = 0;  // config
@@ -266,6 +272,15 @@ private:
     // arms a countdown that expires before the next cycle's gate — i.e. no
     // effective input gate, the historical fully-pipelined behavior.
     uint32_t multiply_iteration_latency_ = 1;  // config
+
+    // SFU issue-spacing / busy-occupancy countdown value,
+    // compute_sfu_occupancy(num_sfu_lanes) — runtime-configured like
+    // multiply_iteration_latency_, derivable at construction. The SFU's single
+    // busy slot holds one op for its whole per-warp occupancy, so consecutive
+    // SFU issues must be spaced by this many cycles (the same single-slot shape
+    // as MULTIPLY / LDST addr-gen). Replaces the pre-rework compile-time
+    // kUnitIterationLatency[TLOOKUP] constant. 21 at the default 2 lanes.
+    uint32_t sfu_iteration_latency_ = 1;  // config
 
     // Writeback-slot bitmap — the binding fixed-latency writeback schedule. A
     // circular array sized from the configured fixed-latency offsets; each

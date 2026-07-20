@@ -27,6 +27,10 @@ struct DecodedInstruction {
     uint16_t tmem_row = 0;
     bool tmma_hi = false;
     uint16_t csr_addr = 0;
+    // SFU function ID (custom-1 funct3=0x1, imm12[3:0]). Selects the descriptor
+    // the SFU evaluates (spec sec 2.3). Raw TLOOKUP (funct3=0x0) leaves this 0
+    // and counts as SFU function 0 in the per-function stats.
+    uint8_t sfu_func_id = 0;
     uint32_t raw = 0;
 };
 
@@ -84,9 +88,13 @@ struct TraceEvent {
     bool is_ebreak = false;
     uint32_t panic_cause = 0;
 
-    // TLOOKUP
+    // TLOOKUP / SFU. is_tlookup marks the raw table-read path (per-lane indices
+    // captured in tlookup_indices). is_sfu marks the PWL special-function path;
+    // sfu_func_id is the descriptor/function ID (spec sec 2.3).
     bool is_tlookup = false;
     std::array<uint32_t, WARP_SIZE> tlookup_indices{};
+    bool is_sfu = false;
+    uint8_t sfu_func_id = 0;
 
     // DIVIDE — raw per-lane dividend captured by the functional model on the
     // DIV path. The timing model (DivideUnit::accept) reads this plus

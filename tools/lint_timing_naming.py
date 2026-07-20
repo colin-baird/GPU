@@ -180,7 +180,7 @@ TIMING_MODULES: set[str] = {
     "MultiplyUnit",
     "TensorUnit",
     "DivideUnit",
-    "TLookupUnit",
+    "SfuUnit",
     "LdStUnit",
     "CoalescingUnit",
     "LoadGatherBufferFile",

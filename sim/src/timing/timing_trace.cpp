@@ -11,7 +11,7 @@ const char* to_string(WarpTraceState state) {
         case WarpTraceState::EXECUTE_ALU:      return "execute_alu";
         case WarpTraceState::EXECUTE_MUL:      return "execute_mul";
         case WarpTraceState::EXECUTE_DIV:      return "execute_div";
-        case WarpTraceState::EXECUTE_TLOOKUP:  return "execute_tlookup";
+        case WarpTraceState::EXECUTE_SFU:  return "execute_sfu";
         case WarpTraceState::ADDR_GEN:         return "addr_gen";
         case WarpTraceState::LDST_FIFO:        return "ldst_fifo";
         case WarpTraceState::COALESCING:       return "coalescing";
@@ -34,7 +34,7 @@ const char* to_string(WarpRestReason reason) {
         case WarpRestReason::WAIT_UNIT_ALU:        return "wait_unit_alu";
         case WarpRestReason::WAIT_UNIT_MULTIPLY:   return "wait_unit_multiply";
         case WarpRestReason::WAIT_UNIT_DIVIDE:     return "wait_unit_divide";
-        case WarpRestReason::WAIT_UNIT_TLOOKUP:    return "wait_unit_tlookup";
+        case WarpRestReason::WAIT_UNIT_SFU:    return "wait_unit_sfu";
         case WarpRestReason::WAIT_UNIT_LDST:       return "wait_unit_ldst";
         case WarpRestReason::WAIT_TENSOR_FIFO_FULL:return "wait_tensor_fifo_full";
         case WarpRestReason::WAIT_ROUND_ROBIN:     return "wait_round_robin";

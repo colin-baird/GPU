@@ -139,7 +139,7 @@ internal identifiers; the names are what Perfetto displays.
 | Hardware Blocks (200) | 2 | ALU | ALU activity slices. |
 | Hardware Blocks (200) | 3 | Multiply | Pipelined multiplier occupancy slices. |
 | Hardware Blocks (200) | 4 | Divide | Iterative divider activity slices. |
-| Hardware Blocks (200) | 5 | TLookup | TLOOKUP activity slices. |
+| Hardware Blocks (200) | 5 | SFU | SFU activity slices (raw TLOOKUP + PWL functions). |
 | Hardware Blocks (200) | 6 | LD/ST | Address-generation activity slices. |
 | Hardware Blocks (200) | 7 | Coalescer | Leader-election lane drain; `lanes_remaining=<n>` slices. |
 | Hardware Blocks (200) | 8 | Cache | MSHR / write-buffer / pending-fill aggregate slice. |
@@ -162,7 +162,7 @@ are exhaustively enumerated in
 | `EXECUTE_ALU` | An ALU instruction for this warp is in the ALU's pending-input slot. |
 | `EXECUTE_MUL` | This warp has one or more entries in the multiplier pipeline snapshot. |
 | `EXECUTE_DIV` | Warp is the resident of the iterative divide unit. |
-| `EXECUTE_TLOOKUP` | Warp is the resident of the TLOOKUP unit. |
+| `EXECUTE_SFU` | Warp is the resident of the SFU unit (raw TLOOKUP or PWL function). |
 | `ADDR_GEN` | Warp is in the LD/ST address-generation stage. |
 | `LDST_FIFO` | Warp has an entry in the LD/ST output FIFO. |
 | `COALESCING` | Warp is in the coalescing unit, actively issuing cache requests. |
@@ -182,7 +182,7 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_FRONTEND` | Instruction buffer was empty, or the scheduler reported `BUFFER_EMPTY`. |
 | `WAIT_BRANCH_SHADOW` | Scheduler reported `BRANCH_SHADOW` (a branch/JAL/JALR is in flight). |
 | `WAIT_SCOREBOARD` | Scheduler reported `SCOREBOARD` (source register still pending writeback). |
-| `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_TLOOKUP` / `WAIT_UNIT_LDST` | Scheduler reported the corresponding `UNIT_BUSY_*`. |
+| `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_SFU` / `WAIT_UNIT_LDST` | Scheduler reported the corresponding `UNIT_BUSY_*`. |
 | `WAIT_TENSOR_FIFO_FULL` | Scheduler reported `UNIT_BUSY_TENSOR` — a `TMMA`/`TMEMLD`/`TMEMZ` could not issue because the tensor orchestrator's FIFO (default depth `2 × MAX_WARPS`) is full by the scheduler's in-flight occupancy accounting (`tensor_issued_total_` minus committed FIFO pushes; §4.3). Counted in `tensor_fifo_full_stall_cycles`. |
 | `WAIT_TWAIT` | Scheduler reported `AT_TWAIT` — a `TWAIT` warp is held because its own outstanding-tensor counter is still above the wait threshold (v1: > 0). Consumed at issue like `BARRIER` once the counter drains. Counted in `twait_stall_cycles`. |
 | `WAIT_ROUND_ROBIN` | Scheduler reported `READY_NOT_SELECTED` — warp was eligible but lost the round-robin arbitration. |
@@ -217,7 +217,7 @@ Every warp slice carries a JSON `args` object with:
 - `state` (string) — `to_string(WarpTraceState)`.
 - `rest_reason` (string, optional) — emitted iff `rest_reason != NONE`.
 - `pc`, `raw_instruction`, `dest_reg` (uint) — instruction identifying fields.
-- `target_unit` (string) — one of `alu`, `multiply`, `divide`, `tlookup`,
+- `target_unit` (string) — one of `alu`, `multiply`, `divide`, `sfu`,
   `ldst`, `system`, `none`.
 - `branch_target` (uint, optional) — only when `branch_taken`.
 - `first_memory_address`, `coalesced_memory` (optional pair) — only when the
@@ -265,7 +265,7 @@ Slices on the hardware tracks describe per-block occupancy. Each has a track-spe
 | ALU | `busy` when an entry is pending or a result is parked | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` (if result parked) |
 | Multiply | `busy` when any pipeline slot is occupied | `cycle`, `occupancy`, `writeback_warp` (if result parked) |
 | Divide | `busy` | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` |
-| TLookup | `busy` | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` |
+| SFU | `busy` | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` |
 | LD/ST | `busy` when address-gen has a pending entry | `cycle`, `warp`, `cycles_remaining` |
 | Coalescer | `lanes_remaining=<n>` — lanes of the active warp not yet serviced | `cycle`, `warp`, `residual_mask` (uint, bitmask of unserviced lanes), `lanes_remaining` (uint, popcount of the mask), `stall_reason` (optional: `mshr_full` or `write_buffer_full`) |
 | Cache | `active` whenever any MSHR or write-buffer entry exists or a fill is pending | `cycle`, `active_mshrs`, `secondary_mshrs`, `pinned_lines`, `write_buffer_depth`, `pending_fill_mshr` (optional) |
@@ -290,7 +290,7 @@ Perfetto counter tracks named after the keys.
 | `alu_busy` | 1/0 | `alu_busy` |
 | `mul_occupancy` | 0..`multiply_pipeline_stages` | `mul_pipeline_occupancy` |
 | `div_busy` | 1/0 | `div_busy` |
-| `tlookup_busy` | 1/0 | `tlookup_busy` |
+| `sfu_busy` | 1/0 | `sfu_busy` |
 | `ldst_busy` | 1/0 | `ldst_busy` |
 | `ldst_fifo_depth` | current FIFO size | `ldst_fifo_depth` |
 | `active_mshrs` | live MSHR entries | `active_mshrs` |
@@ -444,7 +444,7 @@ uses the same field names; the text report groups them under labeled headings.
 | `scheduler_idle_cycles` | Cycles the scheduler issued no instruction. |
 | `scheduler_frontend_stall_cycles` | Subset: at least one active warp had an empty buffer. |
 | `scheduler_stall_backend_cycles` | Subset: all active warps had buffered instructions but none could issue. |
-| `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the six `ExecUnit` values. Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`/`TLOOKUP`) or `LDST` (addr-gen slot) was still occupied. Only the `DIVIDE`, `TLOOKUP`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
+| `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the six `ExecUnit` values. Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`) or the single-slot `SFU`/`LDST` (addr-gen / occupancy) was still occupied. Only the `DIVIDE`, `SFU`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers the single GPRF port (`TMMA`/`TMEMLD`/`TMEMZ` are off-arbiter and reserve no bitmap slot, so they never contribute; `TMEMRD` retires on the ALU port like any fixed-latency op). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `scheduler_ldst_fifo_full_stall_cycles` | Scalar. Counts scheduler scans where an LDST issue was blocked by the event-driven LDST FIFO-occupancy gate (issuing would overflow the LdSt addr-gen FIFO). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `barrier_arrivals` | `BARRIER` instructions issued — one per warp per barrier reached (§4.9). For a single all-warp barrier this equals the resident warp count; in an N-iteration loop it is N × warps. |
@@ -503,18 +503,33 @@ all six fields at 0, identical to an uninstrumented `.S` kernel.
 
 #### Per execution unit (`UnitStats { busy_cycles, instructions }`)
 
-Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`,
-`tlookup_stats`. `mul_stats` is scalar-`MUL`-only. The `TENSOR` orchestrator
-has no `UnitStats` entry — its utilization is surfaced through the dedicated
-tensor counters below (`tensor_mma_count`, `tensor_tile_cycles`, …). Text
-report rows: `ALU`, `MUL`, `DIV`, `LD/ST`, `TLOOKUP`; JSON keys: `alu`, `mul`,
-`div`, `ldst`, `tlookup`.
+Emitted for each of `alu_stats`, `mul_stats`, `div_stats`, `ldst_stats`.
+`mul_stats` is scalar-`MUL`-only. The `TENSOR` orchestrator has no `UnitStats`
+entry — its utilization is surfaced through the dedicated tensor counters below
+(`tensor_mma_count`, `tensor_tile_cycles`, …). Text report rows: `ALU`, `MUL`,
+`DIV`, `LD/ST`; JSON keys: `alu`, `mul`, `div`, `ldst`.
 
 | Field | Meaning |
 |-------|---------|
 | `<unit>_busy_cycles` | Cycles the unit processed an instruction (incremented in the unit's `commit()`, gated so a writeback-stalled cycle is not double-counted). |
 | `<unit>_instructions` | Instructions accepted by the unit. |
 | Utilization (derived) | `100 × busy_cycles / total_cycles`, emitted in the text report only. |
+
+#### SFU (`SfuStats { busy_cycles, instructions, func_instructions[16] }`)
+
+The Special Function Unit (spec §2.3) generalizes the former `tlookup_stats`:
+alongside `busy_cycles` and total `instructions` (same semantics as `UnitStats`)
+it carries a per-function-ID breakdown. Raw `TLOOKUP` (funct3=0) counts as
+function **0**; each `SFU` op counts under its descriptor ID (1–15). Text report:
+an `SFU` row (`busy=… instructions=… utilization=…%`) followed by one `fn NN: …`
+line per non-zero function. JSON keys: `sfu_busy_cycles`, `sfu_instructions`,
+`sfu_func_instructions` (a 16-element array).
+
+| Field | Meaning |
+|-------|---------|
+| `sfu_busy_cycles` | Cycles the SFU processed an op (incremented in `commit()`, writeback-stall-gated). |
+| `sfu_instructions` | Total SFU ops accepted (`== sum(sfu_func_instructions)`). |
+| `sfu_func_instructions[fid]` | Ops accepted for function ID `fid` (0 = raw TLOOKUP). |
 
 #### Memory system
 
@@ -556,7 +571,7 @@ Scheduler `shared_mem_fifo_`-full stalls fold into the existing `scheduler_ldst_
 
 | Field | Meaning |
 |-------|---------|
-| `fixed_writeback_preempted_cycles` | Cycles a ready DUE reserved-slot writeback was the preempted loser at the writeback port because a higher-priority LOAD took it. The due writeback is either a fixed-latency unit (ALU, MUL, TLOOKUP) **or a divide whose reserved slot is this cycle** (a due divide counts as a reserved fixed writeback). The arbiter asserts a one-cycle writeback stall for that cycle (the loser holds and retires the next logical cycle). This is the ONLY remaining GLOBAL writeback-stall source — the divide no longer preempts a fixed unit (it buffers in its completion FIFO instead), so a divide finishing alongside a fixed retire does not increment this counter. The scheduler's binding writeback bitmap (which DIVIDE now joins) makes fixed-vs-fixed and fixed-vs-due-divide contention impossible. |
+| `fixed_writeback_preempted_cycles` | Cycles a ready DUE reserved-slot writeback was the preempted loser at the writeback port because a higher-priority LOAD took it. The due writeback is either a fixed-latency unit (ALU, MUL, SFU) **or a divide whose reserved slot is this cycle** (a due divide counts as a reserved fixed writeback). The arbiter asserts a one-cycle writeback stall for that cycle (the loser holds and retires the next logical cycle). This is the ONLY remaining GLOBAL writeback-stall source — the divide no longer preempts a fixed unit (it buffers in its completion FIFO instead), so a divide finishing alongside a fixed retire does not increment this counter. The scheduler's binding writeback bitmap (which DIVIDE now joins) makes fixed-vs-fixed and fixed-vs-due-divide contention impossible. |
 | `divide_opportunistic_drain_count` | Number of divides that drained from the completion FIFO into an otherwise-idle writeback cycle BEFORE their reserved slot — the early-exit latency win. High when the writeback port has slack (the common case at IPC < 1). |
 | `divide_reserved_drain_count` | Number of divides that drained at their reserved writeback slot (`issue + 34`), the fallback when the port stayed busy through the whole opportunistic window. For a worst-case 32-iteration divide there is no opportunistic window, so it always drains here. |
 | `divide_completion_fifo_max_occupancy` | High-water mark of the divide completion-FIFO occupancy over the run. Validates the load-proof depth bound at runtime (expected ≤ 34, typically ≪ 34). |

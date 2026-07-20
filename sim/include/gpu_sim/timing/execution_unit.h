@@ -2,6 +2,7 @@
 
 #include "gpu_sim/types.h"
 #include "gpu_sim/trace_event.h"
+#include "gpu_sim/sfu_descriptor.h"
 #include "gpu_sim/timing/reg.h"
 #include <algorithm>
 #include <array>
@@ -15,14 +16,17 @@ namespace gpu_sim {
 //
 // `ExecUnit` (in types.h) has no COUNT sentinel; the tables below are indexed
 // by the enum value of the seven real units (ALU..TENSOR, excluding NONE), so
-// the count is fixed here. Enum order is ALU, MULTIPLY, DIVIDE, LDST, TLOOKUP,
-// SYSTEM, TENSOR, NONE — note LDST precedes TLOOKUP and TENSOR is last before
+// the count is fixed here. Enum order is ALU, MULTIPLY, DIVIDE, LDST, SFU,
+// SYSTEM, TENSOR, NONE — note LDST precedes SFU and TENSOR is last before
 // NONE, so the table initializers below must follow that order.
 constexpr uint32_t kExecUnitCount = 7;  // ALU..TENSOR
 
-// Fixed iteration / pipeline latencies. TLOOKUP is an iterative fixed-latency
-// unit (a single busy flag + countdown — see tlookup_unit.h); its latency is
-// the single source of truth here and the unit references this constant.
+// Fixed iteration / pipeline latencies. The SFU (spec sec 2.3) is an iterative
+// fixed-shape unit (a single busy flag + countdown — see sfu_unit.h) whose
+// per-warp occupancy is RUNTIME: ceil(WARP_SIZE / num_sfu_lanes) issue cycles
+// plus the 5-stage pipeline drain (SFU_PIPE_DEPTH). Like MULTIPLY it is armed
+// from a scheduler-side runtime value (sfu_iteration_latency_), NOT from the
+// compile-time kUnitIterationLatency table, so its slot there is 0.
 // MULTIPLY is a fully-pipelined unit whose depth is the SimConfig field
 // `multiply_pipeline_stages` (default 3). The default constant below is used
 // only for default-table documentation/tests; the live WarpScheduler computes
@@ -41,8 +45,11 @@ constexpr uint32_t kExecUnitCount = 7;  // ALU..TENSOR
 // (compute-only) plus a small travel-window countdown; the writeback-side
 // hazard is the reserved bitmap slot.
 constexpr uint32_t kDivideLatency = 32;
-constexpr uint32_t kTlookupLatency = 17;
 constexpr uint32_t kMulPipelineStages = 3;
+// Default SFU lane count (SimConfig::num_sfu_lanes). The SFU is narrower than
+// the warp (one true-dual-port BRAM36 + two DSP48s at the default): a warp
+// drains through in ceil(WARP_SIZE / lanes) issue cycles, LDST-addr-gen style.
+constexpr uint32_t kNumSfuLanes = 2;
 // Default multiply lane count (SimConfig::num_multiply_lanes). The multiply
 // unit is deliberately narrower than the warp: post-tensor-core-pivot, scalar
 // MUL/MULH* traffic is scaffolding (rescale, interpolation, address math), so
@@ -65,15 +72,34 @@ inline constexpr uint32_t compute_multiply_drain_groups(uint32_t num_multiply_la
     return (WARP_SIZE + num_multiply_lanes - 1) / num_multiply_lanes;
 }
 
+// Number of lane-groups a warp drains through the SFU front end:
+// ceil(WARP_SIZE / num_sfu_lanes). This is the per-warp issue spacing (the
+// scheduler's sfu_iteration_latency_ / the unit's busy occupancy minus the
+// drain).
+inline constexpr uint32_t compute_sfu_drain_groups(uint32_t num_sfu_lanes) {
+    return (WARP_SIZE + num_sfu_lanes - 1) / num_sfu_lanes;
+}
+
+// Per-warp SFU occupancy (spec sec 2.3/4.6): the drain-group issue window plus
+// the 5-stage pipeline drain (SFU_PIPE_DEPTH). This is the value the SfuUnit
+// loads into its busy countdown AND the scheduler arms into unit_busy_[SFU].
+// At the default num_sfu_lanes = 2: ceil(32/2) + 5 = 21. The writeback offset
+// is this + 2 (the two remaining REGISTERED forward edges), i.e. 23.
+inline constexpr uint32_t compute_sfu_occupancy(uint32_t num_sfu_lanes) {
+    return compute_sfu_drain_groups(num_sfu_lanes) + sfu::SFU_PIPE_DEPTH;
+}
+
 // Per-unit structural-hazard iteration latency. 0 => no compile-time
 // structural input gate. >0 => iterative: the unit cannot accept a new op for
 // this many cycles after an issue to it. ALUUnit accept()s unconditionally
 // (one op/cycle, fully pipelined). MULTIPLY has a runtime-configured drain
 // spacing (compute_multiply_drain_groups(num_multiply_lanes)) armed from the
 // scheduler's multiply_iteration_latency_, not this table — the same shape as
-// LDST's runtime addr-gen spacing. TLookupUnit carries a single busy flag the
-// next accept() would clobber, so it is iterative with a compile-time
-// latency. DivideUnit also carries a single busy slot, but its latency is
+// LDST's runtime addr-gen spacing. SfuUnit carries a single busy flag the next
+// accept() would clobber; its occupancy is likewise runtime
+// (compute_sfu_occupancy(num_sfu_lanes)) and armed from the scheduler's
+// sfu_iteration_latency_, so its slot here is 0 too. DivideUnit also carries a
+// single busy slot, but its latency is
 // data-dependent (radix-2 early-out) and can be delayed by LDST preemption,
 // so it CANNOT use a compile-time countdown: its structural hazard is gated
 // by the scheduler's backward busy-wire read of the divide unit plus a small
@@ -95,7 +121,11 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
                                                                // countdown, not a
                                                                // compile-time latency
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                // FIFO accounting
-    t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency;  // sequential
+    t[exec_unit_index(ExecUnit::SFU)]      = 0;                // runtime occupancy
+                                                               // (sfu_iteration_
+                                                               // latency_), not a
+                                                               // compile-time
+                                                               // latency
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                // no fixed unit
     t[exec_unit_index(ExecUnit::TENSOR)]   = 0;                // off-arbiter
                                                                // orchestrator,
@@ -128,7 +158,8 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
                                                                      // reserved slot;
                                                                      // (LATENCY-1) + 3
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
-    t[exec_unit_index(ExecUnit::TLOOKUP)]  = kTlookupLatency + 2;    // (LATENCY-1) + 3
+    t[exec_unit_index(ExecUnit::SFU)]      =                         // occupancy + 2
+        compute_sfu_occupancy(kNumSfuLanes) + 2;                     //   (= 21 + 2 = 23)
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                      // no writeback
     t[exec_unit_index(ExecUnit::TENSOR)]   = 0;                      // off-arbiter
                                                                      // orchestrator;
@@ -139,7 +170,7 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
 
 inline constexpr uint32_t compute_issue_to_writeback_offset(
     ExecUnit unit, uint32_t multiply_pipeline_stages,
-    uint32_t num_multiply_lanes) {
+    uint32_t num_multiply_lanes, uint32_t num_sfu_lanes = kNumSfuLanes) {
     uint32_t offset = 0;
     switch (unit) {
         case ExecUnit::ALU:
@@ -153,8 +184,12 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
             offset = multiply_pipeline_stages + 2 +
                      (compute_multiply_drain_groups(num_multiply_lanes) - 1);
             break;
-        case ExecUnit::TLOOKUP:
-            offset = kTlookupLatency + 2;
+        case ExecUnit::SFU:
+            // The SFU reserves a writeback slot at issue + (occupancy + 2): the
+            // runtime per-warp occupancy plus the two remaining REGISTERED
+            // forward edges. Structural relationship preserved from the pre-
+            // rework TLOOKUP (occupancy + 2). See compute_sfu_occupancy.
+            offset = compute_sfu_occupancy(num_sfu_lanes) + 2;
             break;
         case ExecUnit::DIVIDE:
             // The divide reserves a WORST-CASE writeback slot at issue so it
@@ -181,27 +216,28 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
     return offset;
 }
 
-// Per-issue issue->writeback offset for the default multiply depth/lanes.
+// Per-issue issue->writeback offset for the default multiply/SFU depth/lanes.
 inline constexpr uint32_t compute_issue_to_writeback_offset(ExecUnit unit) {
     return compute_issue_to_writeback_offset(unit, kMulPipelineStages,
-                                             kNumMultiplyLanes);
+                                             kNumMultiplyLanes, kNumSfuLanes);
 }
 
 inline constexpr uint32_t compute_writeback_bitmap_len(
-    uint32_t multiply_pipeline_stages, uint32_t num_multiply_lanes) {
+    uint32_t multiply_pipeline_stages, uint32_t num_multiply_lanes,
+    uint32_t num_sfu_lanes = kNumSfuLanes) {
     // DIVIDE is included again: it reserves a worst-case writeback slot at
     // issue + (kDivideLatency + 2), the largest offset, so the bitmap must be
     // long enough to hold it (LDST loads retire variably via the gather
     // buffer and still reserve nothing).
     return 1 + std::max({
         compute_issue_to_writeback_offset(ExecUnit::ALU, multiply_pipeline_stages,
-                                          num_multiply_lanes),
+                                          num_multiply_lanes, num_sfu_lanes),
         compute_issue_to_writeback_offset(ExecUnit::MULTIPLY, multiply_pipeline_stages,
-                                          num_multiply_lanes),
+                                          num_multiply_lanes, num_sfu_lanes),
         compute_issue_to_writeback_offset(ExecUnit::DIVIDE, multiply_pipeline_stages,
-                                          num_multiply_lanes),
-        compute_issue_to_writeback_offset(ExecUnit::TLOOKUP, multiply_pipeline_stages,
-                                          num_multiply_lanes),
+                                          num_multiply_lanes, num_sfu_lanes),
+        compute_issue_to_writeback_offset(ExecUnit::SFU, multiply_pipeline_stages,
+                                          num_multiply_lanes, num_sfu_lanes),
     });
 }
 
@@ -287,7 +323,7 @@ public:
     // committed result-buffer state (current_result_buffer_.valid); the
     // writeback arbiter reads it one cycle after the unit produced the
     // result. consume_result() is a PURE READ for the fixed-latency units
-    // (ALU/MUL/TLOOKUP) — it returns the committed WritebackEntry and mutates
+    // (ALU/MUL/SFU) — it returns the committed WritebackEntry and mutates
     // nothing. A preempted (unconsumed) fixed-latency result is held across a
     // writeback stall by the stalled unit's gated commit(); the unit's
     // evaluate() overwrites next_result_buffer_ fresh each non-stalled cycle,
@@ -317,7 +353,7 @@ public:
 // Test-only ExecutionUnit subclass: a queue of pre-built WritebackEntry values
 // that tests inject directly via enqueue() and the WritebackArbiter pops via
 // consume_result(). Not used in production — production wb-arbiter sources
-// are the fixed-latency units (ALU/MULTIPLY/DIVIDE/TLOOKUP), the TENSOR
+// are the fixed-latency units (ALU/MULTIPLY/DIVIDE/SFU), the TENSOR
 // orchestrator (off-arbiter — see tensor_unit.h), the
 // LoadGatherBufferFile, and the SharedMemoryUnit. Even so, the
 // class participates in production wiring through the same WritebackArbiter

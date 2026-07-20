@@ -63,6 +63,11 @@ static uint32_t encode_barrier() {
     return i_type(0, 0, isa::FUNCT3_BARRIER, 0, isa::OP_SHLD);
 }
 
+// TLOOKUP rd, rs1, imm — custom-1 funct3=0, targets the (iterative) SFU unit.
+static uint32_t encode_tlookup(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return i_type(imm, rs1, isa::FUNCT3_TLOOKUP_RAW, rd, isa::OP_TLOOKUP);
+}
+
 struct SchedulerFixture {
     SimConfig config;
     FunctionalModel func_model;
@@ -468,6 +473,53 @@ TEST_CASE("WarpScheduler: stalls when iterative target unit busy", "[scheduler]"
 
     REQUIRE(f.scheduler->current_diagnostics()[0]
             == SchedulerIssueOutcome::UNIT_BUSY_DIVIDE);
+}
+
+TEST_CASE("WarpScheduler: consecutive SFU issues are spaced by the SFU occupancy",
+          "[scheduler][sfu]") {
+    // Spec §4.3/§2.3.4: the SFU carries a single busy slot; the scheduler arms
+    // unit_busy_[SFU] to the runtime occupancy (compute_sfu_occupancy = 21 at
+    // the default 2 lanes) on issue, and refuses a second SFU/TLOOKUP issue
+    // (UNIT_BUSY_SFU) until that countdown elapses. This binds the issue-side
+    // structural hazard at the scheduler — distinct from the unit-level
+    // current_busy() gate tested in test_timing_components.cpp.
+    //
+    // Self-check: fails if unit_busy_[SFU] is never armed (second op would
+    // issue immediately) or armed to a wrong value (the measured gap would not
+    // equal the occupancy). A 0-cycle stub trips the "issues immediately"
+    // branch on the very next step.
+    SchedulerFixture f(1);
+    // rs1 = x0 so neither op has a scoreboard dependency (no writeback runs in
+    // this fixture, so a real rs1 could stay pending forever).
+    f.load_and_push(0, 0, encode_tlookup(5, 0, 0));
+    f.load_and_push(0, 4, encode_tlookup(6, 0, 0));
+
+    // Step 0: the first TLOOKUP issues and arms unit_busy_[SFU].
+    f.step();
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.rd == 5);
+    REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
+
+    // Subsequent steps: the second TLOOKUP must be blocked with UNIT_BUSY_SFU
+    // until the countdown clears, then issue. Measure the gap.
+    const uint32_t expected_gap = compute_sfu_occupancy(kNumSfuLanes);  // 21
+    uint32_t stall_cycles = 0;
+    bool second_issued = false;
+    for (uint32_t step = 1; step <= expected_gap + 4; ++step) {
+        f.step();
+        const auto diag = f.scheduler->current_diagnostics()[0];
+        const auto& out = f.scheduler->current_output();
+        if (out.has_value() && out->decoded.rd == 6 &&
+            diag == SchedulerIssueOutcome::ISSUED) {
+            second_issued = true;
+            REQUIRE(step == expected_gap);  // spaced by exactly the occupancy
+            break;
+        }
+        REQUIRE(diag == SchedulerIssueOutcome::UNIT_BUSY_SFU);
+        ++stall_cycles;
+    }
+    REQUIRE(second_issued);
+    REQUIRE(stall_cycles == expected_gap - 1);
 }
 
 TEST_CASE("WarpScheduler: round-robin fairness across warps", "[scheduler]") {

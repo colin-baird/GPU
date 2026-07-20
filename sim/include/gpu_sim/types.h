@@ -31,7 +31,7 @@ enum class ExecUnit : uint8_t {
     MULTIPLY,
     DIVIDE,
     LDST,
-    TLOOKUP,
+    SFU,        // unified special-function unit (raw TLOOKUP + PWL SFU ops)
     SYSTEM,
     TENSOR,
     NONE
@@ -54,7 +54,8 @@ enum class InstructionType : uint8_t {
     MUL,
     DIV,
     TMMA,           // 16x16x16 weight-stationary tile matmul (custom-0 funct3=0x0/0x1)
-    TLOOKUP,
+    TLOOKUP,        // raw table read: rd <- table[rs1 + imm] (custom-1 funct3=0x0); SFU fn 0
+    SFU,            // PWL special function: rd <- f_fid(rs1) (custom-1 funct3=0x1)
     SHARED_LOAD,    // GPR <- shmem[rs1 + imm_i] (custom-2 funct3=0x2)
     SHARED_STORE,   // shmem[rs1 + imm_s] <- rs2 (custom-3 funct3=0x2)
     TMEM_LOAD,      // tmem[row] <- 32 SMEM words at gpr[rs1] (custom-2 funct3=0x3)

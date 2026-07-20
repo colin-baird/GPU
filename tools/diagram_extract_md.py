@@ -28,7 +28,7 @@ MODULES: list[tuple[str, str]] = [
     ("MultiplyUnit",            "Execute"),
     ("TensorUnit",              "Execute"),
     ("DivideUnit",              "Execute"),
-    ("TLookupUnit",             "Execute"),
+    ("SfuUnit",             "Execute"),
     ("LdStUnit",                "Execute"),
     # Memory subsystem.
     ("CoalescingUnit",          "Memory"),
@@ -58,7 +58,7 @@ ALIAS_PATTERNS_RAW: list[tuple[str, str]] = [
     (r"\bCoalescingUnit\b",          "CoalescingUnit"),
     (r"\bWarpScheduler\b",           "WarpScheduler"),
     (r"\bPanicController\b",         "PanicController"),
-    (r"\bTLookupUnit\b",             "TLookupUnit"),
+    (r"\bSfuUnit\b",             "SfuUnit"),
     (r"\bMultiplyUnit\b",            "MultiplyUnit"),
     (r"\bTensorUnit\b",              "TensorUnit"),
     (r"\bDivideUnit\b",              "DivideUnit"),
@@ -80,7 +80,7 @@ ALIAS_PATTERNS_RAW: list[tuple[str, str]] = [
     (r"\bscheduler\b",               "WarpScheduler"),
     (r"\bopcoll\b",                  "OperandCollector"),
     (r"\bmem_if",                    "ExternalMemoryInterface"),
-    (r"\btlookup\b",                 "TLookupUnit"),
+    (r"\bsfu\b",                 "SfuUnit"),
     (r"\bdecode\b",                  "DecodeStage"),
     (r"\bfetch\b",                   "FetchStage"),
     (r"\bldst\b",                    "LdStUnit"),
@@ -95,7 +95,7 @@ ALIAS_PATTERNS = [(re.compile(p, re.IGNORECASE), c) for p, c in ALIAS_PATTERNS_R
 # Modules that the prose pluralises into a generic group name. When the
 # group token appears in a cell, the listed canonical members are emitted.
 GROUP_FANOUT: dict[str, list[str]] = {
-    "ExecutionUnit": ["ALUUnit", "MultiplyUnit", "DivideUnit", "TLookupUnit", "LdStUnit"],
+    "ExecutionUnit": ["ALUUnit", "MultiplyUnit", "DivideUnit", "SfuUnit", "LdStUnit"],
 }
 GROUP_PATTERNS: list[tuple[re.Pattern[str], list[str]]] = [
     (re.compile(rf"\b{name}s?\b"), members) for name, members in GROUP_FANOUT.items()
@@ -183,14 +183,14 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("OperandCollector",     "MultiplyUnit",     "REGISTERED", "operands"),
         ("OperandCollector",     "TensorUnit",       "REGISTERED", "operands"),
         ("OperandCollector",     "DivideUnit",       "REGISTERED", "operands"),
-        ("OperandCollector",     "TLookupUnit",      "REGISTERED", "operands"),
+        ("OperandCollector",     "SfuUnit",      "REGISTERED", "operands"),
         ("OperandCollector",     "LdStUnit",         "REGISTERED", "operands"),
         ("ALUUnit",              "WritebackArbiter", "REGISTERED", "result"),
         ("MultiplyUnit",         "WritebackArbiter", "REGISTERED", "result"),
         # TensorUnit is off-arbiter (sole TMEM writer, spec §4.6.1/§4.7): it
         # presents no result at the WritebackArbiter.
         ("DivideUnit",           "WritebackArbiter", "REGISTERED", "result"),
-        ("TLookupUnit",          "WritebackArbiter", "REGISTERED", "result"),
+        ("SfuUnit",          "WritebackArbiter", "REGISTERED", "result"),
         # LdStUnit is NOT a writeback source: load results flow through
         # LdStUnit → addr_gen_fifo → CoalescingUnit → L1Cache →
         # LoadGatherBufferFile → WritebackArbiter.
@@ -259,7 +259,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("MultiplyUnit",         "PanicController", "REGISTERED", "drained"),
         ("TensorUnit",           "PanicController", "REGISTERED", "drained"),
         ("DivideUnit",           "PanicController", "REGISTERED", "drained"),
-        ("TLookupUnit",          "PanicController", "REGISTERED", "drained"),
+        ("SfuUnit",          "PanicController", "REGISTERED", "drained"),
         ("LdStUnit",             "PanicController", "REGISTERED", "drained"),
         ("OperandCollector",     "PanicController", "REGISTERED", "drained"),
         ("WritebackArbiter",     "PanicController", "REGISTERED", "drained"),
@@ -286,7 +286,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("WritebackArbiter", "MultiplyUnit",     "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "TensorUnit",       "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "DivideUnit",       "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "TLookupUnit",      "COMBINATIONAL", "writeback stall"),
+        ("WritebackArbiter", "SfuUnit",      "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "LdStUnit",         "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "OperandCollector", "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "WarpScheduler",    "COMBINATIONAL", "writeback stall"),

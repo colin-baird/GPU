@@ -51,6 +51,16 @@ static constexpr uint32_t FUNCT3_TWAIT   = 0x4;
 static constexpr uint32_t FUNCT3_SETRPC  = 0x5;
 static constexpr uint32_t FUNCT3_JOIN    = 0x6;
 
+// custom-1 (OP_TLOOKUP) funct3 variants (spec sec 2.3). funct3 = 0x0 is the raw
+// table read (legacy TLOOKUP: rd <- table[rs1 + imm12], byte-identical to the
+// pre-SFU-rework behavior, and function ID 0 for the SFU per-function stats).
+// funct3 = 0x1 is the unified PWL SFU: SFU rd, rs1, imm12 with imm12[3:0] the
+// function ID selecting one of 16 host-loaded descriptors; imm12[11:4] must be
+// zero (nonzero decodes as INVALID). Both route to ExecUnit::SFU. funct3
+// 0x2-0x7 are reserved and decode as INVALID.
+static constexpr uint32_t FUNCT3_TLOOKUP_RAW = 0x0;
+static constexpr uint32_t FUNCT3_SFU         = 0x1;
+
 // custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3. The 32-bit word width
 // (FUNCT3_SHW = 0x2) is the shared-memory access; other funct3 values decode as
 // INVALID and are reserved for future sub-word access widths. SHLD is an I-type

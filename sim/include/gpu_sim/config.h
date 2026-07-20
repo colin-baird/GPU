@@ -60,8 +60,14 @@ struct SimConfig {
     // does not bottleneck store throughput.
     uint32_t max_outstanding_writes = 32;
 
-    // Lookup table
+    // Lookup table / SFU
     uint32_t lookup_table_entries = 1024;
+    // Physical SFU lanes (spec sec 2.3/4.6). Like num_multiply_lanes, the unit
+    // is narrower than the warp: a warp drains through in
+    // ceil(WARP_SIZE / num_sfu_lanes) issue cycles, and the per-warp occupancy
+    // is that plus the 5-stage pipeline drain (SFU_PIPE_DEPTH). Must divide
+    // WARP_SIZE. Default 2 (one true-dual-port BRAM36 + two DSP48s).
+    uint32_t num_sfu_lanes = 2;
 
     // Tensor core (weight-stationary systolic array, spec sec 2.2/4.6.1/7.1)
     // K = M = N = tensor_array_dim (fixed 16 in v1: square tiles only).

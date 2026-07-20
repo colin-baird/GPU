@@ -15,7 +15,7 @@
 #include "gpu_sim/timing/multiply_unit.h"
 #include "gpu_sim/timing/tensor_unit.h"
 #include "gpu_sim/timing/divide_unit.h"
-#include "gpu_sim/timing/tlookup_unit.h"
+#include "gpu_sim/timing/sfu_unit.h"
 #include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/timing/shared_memory_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
@@ -123,7 +123,7 @@ private:
     // TMEM writer and is NOT registered as a writeback-arbiter source.
     std::unique_ptr<TensorUnit> tensor_;
     std::unique_ptr<DivideUnit> div_;
-    std::unique_ptr<TLookupUnit> tlookup_;
+    std::unique_ptr<SfuUnit> sfu_;
     std::unique_ptr<LdStUnit> ldst_;
     // Shared-memory (scratchpad) backend. Pops the second cross-stage FIFO
     // (shared_mem_fifo_) and serializes warp accesses by bank conflict; the

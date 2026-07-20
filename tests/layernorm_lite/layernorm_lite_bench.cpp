@@ -210,7 +210,7 @@ void dump_timeout_snapshot(const TimingModel& timing) {
               << " alu busy=" << snapshot.alu_busy
               << " mul busy=" << snapshot.mul_busy
               << " div busy=" << snapshot.div_busy
-              << " tlookup busy=" << snapshot.tlookup_busy
+              << " sfu busy=" << snapshot.sfu_busy
               << " ldst busy=" << snapshot.ldst_busy
               << " ldst fifo=" << snapshot.ldst_fifo_depth
               << " mshrs=" << snapshot.active_mshrs
@@ -281,7 +281,7 @@ void print_summary(const Options& options, uint32_t rows, const TimingModel& tim
               << " backend=" << stats.scheduler_stall_backend_cycles << ")\n";
     std::cout << "  elements/cycle: " << elements_per_cycle << "\n";
     std::cout << "  MUL instructions: " << stats.mul_stats.instructions << "\n";
-    std::cout << "  TLOOKUP instructions: " << stats.tlookup_stats.instructions << "\n";
+    std::cout << "  SFU instructions:     " << stats.sfu_stats.instructions << "\n";
     std::cout << "  cache hits/misses: " << stats.cache_hits
               << "/" << stats.cache_misses << "\n";
     std::cout << "  total line requests: " << stats.total_line_requests << "\n";

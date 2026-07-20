@@ -340,13 +340,37 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
         break;
     }
 
-    // ---- TLOOKUP (custom-1) ----
+    // ---- TLOOKUP / SFU (custom-1, spec sec 2.3) ----
+    // funct3 = 0x0: raw table read (legacy TLOOKUP). funct3 = 0x1: PWL SFU with
+    // imm12[3:0] = function ID (imm12[11:4] must be zero). Both route to
+    // ExecUnit::SFU. Other funct3 values are reserved/illegal.
     case isa::OP_TLOOKUP:
-        d.type = InstructionType::TLOOKUP;
-        d.target_unit = ExecUnit::TLOOKUP;
-        d.has_rd = true;
-        d.num_src_regs = 1;  // Only rs1 needs scoreboard check
-        d.imm = isa::imm_i(instruction);
+        switch (f3) {
+            case isa::FUNCT3_TLOOKUP_RAW:
+                d.type = InstructionType::TLOOKUP;
+                d.target_unit = ExecUnit::SFU;
+                d.has_rd = true;
+                d.num_src_regs = 1;  // Only rs1 needs scoreboard check
+                d.imm = isa::imm_i(instruction);
+                break;
+            case isa::FUNCT3_SFU: {
+                uint32_t imm12 = (instruction >> 20) & 0xFFF;
+                if ((imm12 & ~0xFu) != 0) {  // imm12[11:4] must be zero
+                    d.type = InstructionType::INVALID;
+                    break;
+                }
+                d.type = InstructionType::SFU;
+                d.target_unit = ExecUnit::SFU;
+                d.has_rd = true;
+                d.num_src_regs = 1;  // Only rs1 needs scoreboard check
+                d.sfu_func_id = static_cast<uint8_t>(imm12 & 0xF);
+                d.imm = static_cast<int32_t>(imm12);
+                break;
+            }
+            default:
+                d.type = InstructionType::INVALID;
+                break;
+        }
         break;
 
     // ---- custom-2 (OP_SHLD): shared-memory load + BARRIER + TMEMLD ----
