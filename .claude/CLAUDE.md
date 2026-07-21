@@ -216,6 +216,7 @@ When making changes directly (outside the multi-agent workflow) — bug fixes, c
 
 These apply to all agents and the orchestrator:
 
+- **C (kernel_cc) is the target language for benchmark kernels.** Write new benchmarks and kernel changes in kernel_cc, not hand-written assembly. Poor compilation results (spills, code-size overflows, allocator misbehavior) are problems to be solved — in the toolchain passes, build flags, or source-level discipline per `resources/kernel_cc_programming_model.md` — never a reason to fall back to hand-rolled `.S`. The existing `.S` kernels remain as performance references / A-B parity canaries only; diagnose C-vs-`.S` gaps (spill counts, `unique_lines_histogram`, instruction ratios) and escalate compilation weaknesses as their own work items.
 - When user instructions are ambiguous, surface the options under consideration and ask for clarification rather than silently picking one.
 - Consult the documentation and implementation files before relying on any interface.
 - When creating a new documentation artifact, use Markdown, place it in `./resources`, and add a pointer to the Key References section of `AGENTS.md`.
