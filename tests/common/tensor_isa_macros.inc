@@ -28,6 +28,14 @@
         .insn i 0x0b, 0x4, x0, x0, 0
     .endm
 
+    # ---- All-resident-warp barrier (custom-2 funct3=0x0, spec sec 2.5) ----
+    # Consumed at issue; no architectural effect. Pre-barrier SHSTs (across all
+    # warps) are visible to post-barrier consumers. Provides NO tensor ordering
+    # by itself: producers must TWAIT before the BARRIER (spec sec 2.5/9.1).
+    .macro BARRIER
+        .insn i 0x5b, 0x0, x0, x0, 0
+    .endm
+
     # ---- Warp-divergence reconvergence control (spec sec 2.6) ----
     # These are pass-inserted in kernel_cc (tools/divergence_pass.py, Phase 4);
     # they are provided here for hand-written divergent .S kernels. DIVERGE_RPC

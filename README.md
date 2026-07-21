@@ -12,7 +12,7 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 - Automatic warp-divergence instrumentation (`tools/divergence_pass.py`) wired into `add_gpu_kernel()`, with uniform-branch pruning and observability counters
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
-- Workload-style benchmarks for `matmul`, `matmul_shared` (a 2D-blocked shared-memory variant of `matmul`), `gemv`, `gemv_ragged` (warp-divergence demonstration), `fused_linear_activation`, `softmax_row`, `embedding_gather`, `layernorm_lite`, and the C (kernel_cc) SFU demonstrations `softmax_cc` and `rmsnorm_cc`
+- Workload-style benchmarks for `matmul` / `matmul_shared` (companion tensor-core kernels sharing the cooperative K-strip staging design), `gemv`, `gemv_ragged` (warp-divergence demonstration), `fused_linear_activation`, `softmax_row`, `embedding_gather`, `layernorm_lite`, and the C (kernel_cc) SFU demonstrations `softmax_cc` and `rmsnorm_cc`
 
 ## Architecture At A Glance
 
@@ -47,7 +47,7 @@ tests/                      Benchmarks and ISA test flows
   common/                     Shared kernel .S assets (tensor ISA .insn macros + tile staging)
   riscv-isa/                  RISC-V ISA compliance build/run scripts
   matmul/                     Matmul kernel + benchmark harness
-  matmul_shared/              2D-blocked shared-memory matmul kernel + harness
+  matmul_shared/              Companion tensor-core matmul (fully commented cooperative K-strip kernel) + harness
   gemv/                       GEMV kernel + benchmark harness
   gemv_cc/                    C (kernel_cc) port of gemv + A/B parity bench
   gemv_ragged_cc/             C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench

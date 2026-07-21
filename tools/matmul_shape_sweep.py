@@ -16,12 +16,13 @@ BENCH = os.path.join(REPO_ROOT, "build/tests/matmul/matmul_bench")
 DRAMSIM3_INI = os.path.join(REPO_ROOT, "sim/configs/dram/DDR3_4Gb_x16_800.ini")
 OUT_SVG = os.path.join(REPO_ROOT, "tools/roofline_matmul_shapes.svg")
 
-PEAK_COMPUTE = 64.0
+PEAK_COMPUTE = 256.0  # systolic array steady state: one 4096-MAC tile / 16 cycles
 PEAK_DRAM_OPT = 21.33
 PEAK_DRAM_SUST = 12.4
 CACHE_LINE = 128
 
-# M must be a multiple of MATMUL_M_TILE (=4) — see matmul_kernel.S.
+# Constraints (see matmul_bench.cpp): N % 32 == 0, K % 64 == 0,
+# M % (num_warps*16) == 0 — run_shape picks num_warps = min(8, M//16).
 SHAPES = [
     # (M,   N,   K)
     (128, 128, 128),  # original
@@ -37,9 +38,11 @@ SHAPES = [
 
 
 def run_shape(M, N, K):
+    num_warps = min(8, M // 16)
     out = subprocess.check_output(
         [BENCH, "--memory-backend=dramsim3",
          f"--dramsim3-config-path={DRAMSIM3_INI}",
+         f"--num-warps={num_warps}",
          f"--m={M}", f"--n={N}", f"--k={K}",
          "--max-cycles=20000000",
          "--json"],

@@ -21,7 +21,7 @@ namespace {
 // TMMA tiles, LO+HI) reducing K in 16-wide tiles.
 constexpr uint32_t kTensorTileM = 16;  // systolic array dimension (tensor_array_dim)
 constexpr uint32_t kSuperTileN = 32;   // LO+HI super-tile width
-constexpr uint32_t kTileK = 16;        // reduction tile width
+constexpr uint32_t kKStrip = 64;       // cooperative K-strip round (4 k-tiles)
 constexpr uint32_t kABaseDefault = 0x00002000;
 
 struct Shape {
@@ -74,7 +74,7 @@ void print_usage(const char* argv0) {
               << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n";
     std::cerr << "Defaults: --num-warps=" << MAX_WARPS
               << " --memory-latency=" << SimConfig{}.external_memory_latency_cycles << " --max-cycles=5000000 --memory-backend=fixed\n";
-    std::cerr << "Constraints: N % " << kSuperTileN << " == 0, K % " << kTileK
+    std::cerr << "Constraints: N % " << kSuperTileN << " == 0, K % " << kKStrip
               << " == 0, M % (num_warps*" << kTensorTileM << ") == 0.\n";
 }
 
@@ -158,9 +158,9 @@ Options parse_options(int argc, char* argv[]) {
         throw std::invalid_argument("--n must be a multiple of " +
                                     std::to_string(kSuperTileN));
     }
-    if (options.shape.k % kTileK != 0u) {
+    if (options.shape.k % kKStrip != 0u) {
         throw std::invalid_argument("--k must be a multiple of " +
-                                    std::to_string(kTileK));
+                                    std::to_string(kKStrip));
     }
     const uint32_t band_rows = options.num_warps * kTensorTileM;
     if (options.shape.m % band_rows != 0u) {
@@ -239,8 +239,8 @@ void load_a_matrix(const std::vector<int8_t>& a, const Shape& shape,
 }
 
 // B is plain row-major INT8, identical in shape to load_a_matrix applied to a
-// (K x N) matrix: the kernel's STAGE_TILE stages arbitrary 16x16 sub-tiles
-// directly out of a row-major source at runtime, so no host-side
+// (K x N) matrix: the kernel's cooperative B-strip staging reads arbitrary
+// sub-tiles directly out of a row-major source at runtime, so no host-side
 // transposition or block-major packing is needed for the tensor-core kernel.
 void load_b_matrix(const std::vector<int8_t>& b, const Shape& shape,
                    FlatMemory& memory) {
@@ -413,11 +413,10 @@ int main(int argc, char* argv[]) {
             return 3;
         }
 
-        // The tensor-core tile-staging loads (STAGE_TILE) legitimately span
-        // multiple cache lines per warp-access -- each of the 8 distinct tile
-        // rows a warp stages is a separate row-stride-S global address, not a
-        // single coalesced line -- so this benchmark does not assert fully
-        // coalesced traffic (matmul_shared_bench.cpp does the same). Correctness
+        // The tensor-core strip-staging loads legitimately span multiple
+        // cache lines per warp-access (an A row-pair pass touches two
+        // row-stride-K lines; a B unit pass touches four row-stride-N
+        // lines), so this benchmark does not assert fully coalesced traffic (matmul_shared_bench.cpp does the same). Correctness
         // is checked below.
 
         if (!verify_output(model, options.shape, test_case.reference)) {
