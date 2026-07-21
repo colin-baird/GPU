@@ -13,7 +13,7 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 - Automatic spill-interleave rewrite (`tools/spill_interleave_pass.py`) wired into `add_gpu_kernel()`: per-lane stack spills become an interleaved arena so uniform spills coalesce to one cache line instead of scattering across 32 lanes
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
-- Workload-style benchmarks for `matmul` / `matmul_shared` (companion tensor-core kernels sharing the cooperative K-strip staging design), `gemv`, `gemv_ragged` (warp-divergence demonstration), `fused_linear_activation`, `softmax_row`, `embedding_gather`, `layernorm_lite`, and the C (kernel_cc) SFU demonstrations `softmax_cc` and `rmsnorm_cc`
+- Workload-style benchmarks, **C-primary** (kernel_cc is the target benchmark language): `matmul_shared_cc`, `gemv_cc`, `fused_linear_activation_cc`, `softmax_row_cc`, `embedding_gather_cc`, `layernorm_lite_cc`, plus the SFU demonstrations `softmax_cc` / `rmsnorm_cc` and the warp-divergence demonstration `gemv_ragged_cc`. The hand-written `.S` benches (`matmul` / `matmul_shared` — companion tensor-core kernels sharing the cooperative K-strip staging design — `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, `layernorm_lite`) remain in the suite as reference baselines / A-B parity canaries
 
 ## Architecture At A Glance
 
@@ -54,9 +54,13 @@ tests/                      Benchmarks and ISA test flows
   gemv_ragged_cc/             C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
   matmul_shared_cc/           C (kernel_cc) port of matmul_shared + A/B parity bench
   fused_linear_activation/    Fused linear + activation benchmark
-  softmax_row/                Softmax-row benchmark
-  embedding_gather/           Embedding gather benchmark
-  layernorm_lite/             Lightweight layernorm benchmark
+  softmax_row/                Softmax-row benchmark (.S reference)
+  softmax_row_cc/             C (kernel_cc) softmax-row port -- primary
+  embedding_gather/           Embedding gather benchmark (.S reference)
+  embedding_gather_cc/        C (kernel_cc) embedding-gather port -- primary
+  layernorm_lite/             Lightweight layernorm benchmark (.S reference)
+  layernorm_lite_cc/          C (kernel_cc) layernorm-lite port -- primary
+  fused_linear_activation_cc/ C (kernel_cc) fused linear+SiLU port -- primary
   softmax_cc/                 C (kernel_cc) softmax bench: SFU EXP2NEG + in-kernel RECIP_NORM epilog
   rmsnorm_cc/                 C (kernel_cc) RMSNorm bench: SFU RSQRT on a cross-lane sum-of-squares
   synthetic/                  Targeted spec-edge kernels

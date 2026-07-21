@@ -25,7 +25,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = REPO_ROOT / "tools" / ".bench_history.db"
 DEFAULT_DRAMSIM3_INI = REPO_ROOT / "sim" / "configs" / "dram" / "DDR3_4Gb_x16_800.ini"
 
+# C (kernel_cc) benches first -- the PRIMARY set the project tunes and
+# reports (CLAUDE.md: C is the target benchmark language); the hand-written
+# .S benches follow as reference baselines / A-B parity canaries. Keep in
+# sync with tests/run_workload_benchmarks.sh.
 BENCHMARK_SPECS = [
+    ("matmul_shared_cc", "tests/matmul_shared_cc/matmul_shared_cc_bench"),
+    ("gemv_cc", "tests/gemv_cc/gemv_cc_bench"),
+    ("fused_linear_activation_cc",
+     "tests/fused_linear_activation_cc/fused_linear_activation_cc_bench"),
+    ("softmax_row_cc", "tests/softmax_row_cc/softmax_row_cc_bench"),
+    ("embedding_gather_cc", "tests/embedding_gather_cc/embedding_gather_cc_bench"),
+    ("layernorm_lite_cc", "tests/layernorm_lite_cc/layernorm_lite_cc_bench"),
+    ("softmax_cc", "tests/softmax_cc/softmax_cc_bench"),
+    ("rmsnorm_cc", "tests/rmsnorm_cc/rmsnorm_cc_bench"),
     ("matmul", "tests/matmul/matmul_bench"),
     ("matmul_shared", "tests/matmul_shared/matmul_shared_bench"),
     ("gemv", "tests/gemv/gemv_bench"),

@@ -83,6 +83,10 @@ exactly like an assembly kernel.
 | `kernel_cc/cmake/AddGpuKernel.cmake` | `add_gpu_kernel()` — compiles C/C++ → ELF with the runtime and the configured linker script. |
 | `kernel_cc/examples/gemv_kernel.c` | Worked port of `tests/gemv/gemv_kernel.S` (tensor-core GEMV; N=1 against the 16-row tile, an accepted v1 inefficiency). |
 | `kernel_cc/examples/matmul_shared_kernel.c` | Worked port of `tests/matmul_shared/matmul_shared_kernel.S` (tensor-core matmul, register-bound example). |
+| `kernel_cc/examples/fused_linear_activation_kernel.c` | Tensor-core linear layer + bit-exact SFU SiLU epilog (port of `fused_linear_activation_kernel.S`). |
+| `kernel_cc/examples/softmax_row_kernel.c` | SFU EXP2NEG softmax row (port of `softmax_row_kernel.S`, bit-exact). |
+| `kernel_cc/examples/embedding_gather_kernel.c` | Per-lane gather-copy (port of `embedding_gather_kernel.S`). |
+| `kernel_cc/examples/layernorm_lite_kernel.c` | SFU RSQRT layernorm-lite (port of `layernorm_lite_kernel.S`, bit-exact). |
 | `kernel_cc/examples/gemv_ragged_kernel.c` | The warp-divergence demonstration kernel — ragged-row GEMV, one row per lane, bounds-guard early return; see "Worked example" below. |
 
 ## Programming model

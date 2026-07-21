@@ -84,7 +84,22 @@ else
 fi
 benchmark_args=("${backend_args[@]}" "${benchmark_args[@]}")
 
+# C (kernel_cc) benchmarks are the PRIMARY set — the canonical numbers the
+# project tunes and reports (see CLAUDE.md General Instructions: C is the
+# target benchmark language). The hand-written .S benchmarks follow as
+# REFERENCE entries, kept as performance baselines / A-B parity canaries;
+# a widening C-vs-.S gap on a pair is a compilation-quality work item.
 benchmark_specs=(
+    # --- primary (kernel_cc / C) ---
+    "matmul_shared_cc:tests/matmul_shared_cc/matmul_shared_cc_bench"
+    "gemv_cc:tests/gemv_cc/gemv_cc_bench"
+    "fused_linear_activation_cc:tests/fused_linear_activation_cc/fused_linear_activation_cc_bench"
+    "softmax_row_cc:tests/softmax_row_cc/softmax_row_cc_bench"
+    "embedding_gather_cc:tests/embedding_gather_cc/embedding_gather_cc_bench"
+    "layernorm_lite_cc:tests/layernorm_lite_cc/layernorm_lite_cc_bench"
+    "softmax_cc:tests/softmax_cc/softmax_cc_bench"
+    "rmsnorm_cc:tests/rmsnorm_cc/rmsnorm_cc_bench"
+    # --- reference (hand-written .S baselines) ---
     "matmul:tests/matmul/matmul_bench"
     "matmul_shared:tests/matmul_shared/matmul_shared_bench"
     "gemv:tests/gemv/gemv_bench"
@@ -92,8 +107,6 @@ benchmark_specs=(
     "softmax_row:tests/softmax_row/softmax_row_bench"
     "embedding_gather:tests/embedding_gather/embedding_gather_bench"
     "layernorm_lite:tests/layernorm_lite/layernorm_lite_bench"
-    "softmax_cc:tests/softmax_cc/softmax_cc_bench"
-    "rmsnorm_cc:tests/rmsnorm_cc/rmsnorm_cc_bench"
 )
 
 is_selected() {

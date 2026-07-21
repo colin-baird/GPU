@@ -61,7 +61,9 @@ kernel_cc/                 CUDA-flavored C/C++ kernel frontend (compiles to RISC
 
 tests/                     Workload benchmarks and ISA compliance
   riscv-isa/                 Official RISC-V ISA compliance test flow
-  matmul/ matmul_shared/ gemv/ softmax_row/
+  matmul_shared_cc/ gemv_cc/ fused_linear_activation_cc/     (C -- primary)
+  softmax_row_cc/ embedding_gather_cc/ layernorm_lite_cc/
+  matmul/ matmul_shared/ gemv/ softmax_row/                   (.S -- reference)
   fused_linear_activation/ embedding_gather/ layernorm_lite/
   gemv_cc/ matmul_shared_cc/   C (kernel_cc) kernel ports + A/B parity benches
   gemv_ragged_cc/            C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
