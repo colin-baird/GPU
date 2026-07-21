@@ -71,10 +71,13 @@ public:
     // fires. nullptr-tolerant for unit tests that only want FIFO/timing
     // behavior without a live scoreboard.
     void set_scoreboard(Scoreboard* scoreboard) { scoreboard_ = scoreboard; }
-    // REGISTERED backward read of the SharedMemoryUnit's committed busy
-    // state (spec sec 5.7): the streamer may only assert the SMEM-ownership
-    // grant once the SharedMemoryUnit reports current_busy() == false (an
-    // in-flight shared access must finish draining first).
+    // REGISTERED backward read of the SharedMemoryUnit's committed
+    // stream-port-busy state (spec sec 5.7): the streamer may only assert
+    // the SMEM-ownership grant once the SharedMemoryUnit reports
+    // current_stream_port_busy() == false -- an in-flight occupant of the
+    // port(s) the streamer needs (a load, under dual-port banks; any access,
+    // under single-port banks) must finish draining first. An in-flight
+    // SHST under dual-port banks does not delay the grant.
     void set_shared_memory_unit(const SharedMemoryUnit* shared_mem_unit) {
         shared_mem_unit_ = shared_mem_unit;
     }
@@ -91,21 +94,24 @@ public:
     uint32_t current_fifo_capacity() const { return fifo_depth_; }
 
     // REGISTERED grant Reg for the SMEM-streamer ownership handshake (spec
-    // sec 5.7): true once the streamer holds exclusive SMEM ownership.
-    // Consumed by SharedMemoryUnit::evaluate() before popping a new entry
-    // from shared_mem_fifo_.
+    // sec 5.7): true once the streamer holds the scratchpad read ports
+    // (dual-port banks) or the whole port (single-port banks). Consumed by
+    // SharedMemoryUnit::evaluate() before popping a new SHLD -- and, under
+    // single-port banks, any entry -- from shared_mem_fifo_.
     bool current_smem_owned() const { return smem_owned_.current(); }
 
     // COMBINATIONAL backward acquire wire (spec sec 5.7): asserted during
     // evaluate() on the cycle the streamer STAGES the ownership grant
     // (smem_owned_ commits at end of this cycle). SharedMemoryUnit's
     // idle-pop gate ORs this with current_smem_owned() so both sides cannot
-    // start in the same cycle: without it, the SharedMemoryUnit could pop a
-    // new SHLD/SHST in the very cycle the streamer observes it idle and
-    // stages the grant -- next cycle both would run, violating exclusivity.
-    // Requires TensorUnit::evaluate() to run BEFORE
+    // claim the read ports in the same cycle: without it, the
+    // SharedMemoryUnit could pop a new SHLD in the very cycle the streamer
+    // observes the ports free and stages the grant -- next cycle both would
+    // occupy the read ports. Requires TensorUnit::evaluate() to run BEFORE
     // SharedMemoryUnit::evaluate() in the sweep (backward producer before
     // consumer). Tie goes to the streamer, matching its absolute priority.
+    // A SHST popping on the acquisition cycle is legal under dual-port
+    // banks (write ports are outside the grant).
     bool next_smem_acquire() const { return smem_acquire_.value(); }
 
 private:
@@ -175,9 +181,10 @@ private:
     // holds on a writeback stall (mirrors DivideUnit::logical_cycle_), so
     // absolute schedule times stay aligned with the frozen bitmap.
     Reg<uint64_t> logical_cycle_;
-    // SMEM-streamer exclusive-ownership grant (spec sec 5.7). One cycle to
-    // acquire, one cycle to release -- the same double-buffered Reg shape as
-    // every other cross-stage grant.
+    // SMEM-streamer read-port ownership grant (spec sec 5.7; covers the
+    // whole port under single-port banks). One cycle to acquire, one cycle
+    // to release -- the same double-buffered Reg shape as every other
+    // cross-stage grant.
     Reg<bool> smem_owned_;
 
     // Per-cycle scratch flags / requests, consumed and reset at commit().

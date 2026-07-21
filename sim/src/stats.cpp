@@ -143,6 +143,7 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "--- Shared Memory ---\n";
     out << "Shared mem loads:          " << shared_mem_loads << "\n";
     out << "Shared mem stores:         " << shared_mem_stores << "\n";
+    out << "Stores during stream:      " << shared_mem_stores_during_stream << "\n";
     out << "Bank conflict extra cycles:" << shared_mem_bank_conflicts << "\n";
     {
         uint64_t total_accesses_hist = 0;
@@ -286,6 +287,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     // Shared memory
     out << "  \"shared_mem_loads\": " << shared_mem_loads << ",\n";
     out << "  \"shared_mem_stores\": " << shared_mem_stores << ",\n";
+    out << "  \"shared_mem_stores_during_stream\": "
+        << shared_mem_stores_during_stream << ",\n";
     out << "  \"shared_mem_bank_conflicts\": " << shared_mem_bank_conflicts << ",\n";
     out << "  \"shared_mem_conflict_histogram\": [";
     for (uint32_t n = 0; n < WARP_SIZE; ++n) {

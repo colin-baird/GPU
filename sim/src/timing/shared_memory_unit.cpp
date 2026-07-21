@@ -80,9 +80,10 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
 
 SharedMemoryUnit::SharedMemoryUnit(uint32_t num_banks,
                                    uint32_t bram_latency_cycles,
-                                   Stats& stats)
+                                   Stats& stats, bool dual_port)
     : num_banks_(num_banks),
       bram_latency_cycles_(bram_latency_cycles),
+      dual_port_(dual_port),
       stats_(stats) {
     register_state(&busy_, &cycles_remaining_, &pending_entry_,
                    &result_buffer_);
@@ -164,24 +165,31 @@ void SharedMemoryUnit::evaluate() {
         return;
     }
 
-    // Tensor-streamer exclusive-ownership gate (spec sec 5.7). While the
-    // tensor orchestrator's SMEM streamer holds the scratchpad, this unit
-    // must not start draining a new SHLD/SHST -- a REGISTERED committed-state
-    // read of the streamer's grant Reg (one cycle to acquire, one to
-    // release), ORed with the streamer's same-cycle COMBINATIONAL acquire
-    // wire (next_smem_acquire): on the one cycle where the streamer stages
-    // the grant, the committed grant still reads false here, and without
-    // the wire this unit could pop a new entry in that same cycle -- both
-    // sides would then run concurrently next cycle, violating exclusivity.
-    // TensorUnit::evaluate() runs before this unit in the sweep (backward
-    // producer before consumer), so the wire is valid to read; the tie
-    // resolves in the streamer's favor (absolute priority). An in-flight
-    // access already popped continues regardless (guarded above by the
-    // busy_.next() early return); only the IDLE-pop path is blocked.
-    // nullptr-tolerant: no tensor unit wired => never blocked, matching
-    // prior (pre-tensor-core) behavior exactly.
-    if (tensor_unit_ != nullptr && (tensor_unit_->current_smem_owned() ||
-                                    tensor_unit_->next_smem_acquire())) {
+    // Tensor-streamer ownership gate (spec sec 5.7). While the tensor
+    // orchestrator's SMEM streamer holds the scratchpad read ports, this
+    // unit must not start draining a new SHLD -- a REGISTERED
+    // committed-state read of the streamer's grant Reg (one cycle to
+    // acquire, one to release), ORed with the streamer's same-cycle
+    // COMBINATIONAL acquire wire (next_smem_acquire): on the one cycle
+    // where the streamer stages the grant, the committed grant still reads
+    // false here, and without the wire this unit could pop a new load in
+    // that same cycle -- both sides would then occupy the read ports
+    // concurrently next cycle. TensorUnit::evaluate() runs before this unit
+    // in the sweep (backward producer before consumer), so the wire is
+    // valid to read; the tie resolves in the streamer's favor (absolute
+    // priority). An in-flight access already popped continues regardless
+    // (guarded above by the busy_.next() early return); only the IDLE-pop
+    // path is gated. With dual-port (1R1W) banks the grant covers only the
+    // read ports, so the FIFO head's type decides below: a SHST drains on
+    // the independent write ports even while the grant is held; a SHLD
+    // waits (and, the FIFO being in-order, holds back any stores queued
+    // behind it). Single-port banks block the pop path outright, as
+    // before. nullptr-tolerant: no tensor unit wired => never blocked,
+    // matching prior (pre-tensor-core) behavior exactly.
+    const bool streamer_holds_read_ports =
+        tensor_unit_ != nullptr && (tensor_unit_->current_smem_owned() ||
+                                    tensor_unit_->next_smem_acquire());
+    if (streamer_holds_read_ports && !dual_port_) {
         return;
     }
 
@@ -202,6 +210,11 @@ void SharedMemoryUnit::evaluate() {
         ldst_ != nullptr
             ? ldst_->current_shared_fifo_front()
             : shared_mem_fifo_->current_front();
+    // Dual-port read-port gate (see the ownership comment above): only a
+    // load contends with the streamer's read-port grant.
+    if (streamer_holds_read_ports && front.trace.is_shared_load) {
+        return;
+    }
     // Stage the pop on the cross-stage FIFO; the pop applies at
     // TimingModel::commit_cross_stage_fifos() -- the same ungated pass that
     // commits the AGU FIFO. (No same-cycle in-place mutation of the FIFO.)
@@ -223,6 +236,11 @@ void SharedMemoryUnit::evaluate() {
         stats_.shared_mem_loads++;
     } else {
         stats_.shared_mem_stores++;
+        // Only stores reach the pop path while the streamer holds the read
+        // ports (dual-port mode) -- count the write-port overlap.
+        if (streamer_holds_read_ports) {
+            stats_.shared_mem_stores_during_stream++;
+        }
     }
     const uint32_t active_lanes =
         static_cast<uint32_t>(__builtin_popcount(front.trace.active_mask));

@@ -187,14 +187,22 @@ struct Stats {
     // coalesced/broadcast (degree 1), index 31 = worst-case 32-way conflict.
     // Mirrors the shape of unique_lines_histogram.
     std::array<uint64_t, WARP_SIZE> shared_mem_conflict_histogram{};
+    // SHST accesses that started draining (popped from shared_mem_fifo_)
+    // while the tensor streamer held its SMEM read-port grant -- the direct
+    // observability signal for the dual-port write-port overlap (spec sec
+    // 5.7, shared_mem_dual_port). Always 0 in single-port mode, where the
+    // grant blocks the whole pop path.
+    uint64_t shared_mem_stores_during_stream = 0;
 
     // Tensor core (weight-stationary systolic array orchestrator, spec sec
     // 4.6.1). tensor_mma_count is the number of TMMA ops completed (each one
     // 16x16x16 = 4096 MACs). tensor_tile_cycles counts cycles in which any
     // weight/activation stream or TMEMLD/TMEMZ execute cycle is active (array
     // utilization). tensor_stream_smem_blocked_cycles counts cycles the
-    // streamer holds exclusive SMEM ownership (the SHLD/SHST starvation
-    // window, spec sec 5.7).
+    // streamer holds its SMEM ownership grant -- the read ports under
+    // dual-port banks (the SHLD starvation window; SHST drains concurrently
+    // on the write ports), the whole port under single-port banks (the
+    // SHLD/SHST starvation window). Spec sec 5.7.
     uint64_t tensor_mma_count = 0;
     uint64_t tensor_tile_cycles = 0;
     uint64_t tensor_stream_smem_blocked_cycles = 0;

@@ -198,6 +198,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         // Boolean fields
         if (key == "trace_enabled") { config.trace_enabled = (val == "true"); continue; }
         if (key == "functional_only") { config.functional_only = (val == "true"); continue; }
+        if (key == "shared_mem_dual_port") { config.shared_mem_dual_port = (val == "true"); continue; }
 
         // String fields
         if (key == "memory_backend") { config.memory_backend = val; continue; }
@@ -289,6 +290,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         // Boolean flags handled separately
         if (key == "trace_enabled") { trace_enabled = (val == "true" || val == "1"); continue; }
         if (key == "functional_only") { functional_only = (val == "true" || val == "1"); continue; }
+        if (key == "shared_mem_dual_port") { shared_mem_dual_port = (val == "true" || val == "1"); continue; }
 
         // String fields
         if (key == "memory_backend") { memory_backend = val; continue; }

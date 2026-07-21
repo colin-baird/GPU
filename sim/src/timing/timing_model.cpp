@@ -201,7 +201,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                        config.addr_gen_fifo_depth,
                                        config.shared_mem_fifo_depth, stats);
     shared_mem_unit_ = std::make_unique<SharedMemoryUnit>(
-        config.shared_mem_banks, config.shared_mem_bram_latency_cycles, stats);
+        config.shared_mem_banks, config.shared_mem_bram_latency_cycles, stats,
+        config.shared_mem_dual_port);
 
     if (config.memory_backend == "dramsim3") {
 #ifdef GPU_SIM_USE_DRAMSIM3
@@ -299,9 +300,11 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // SMEM-streamer ownership handshake (spec sec 5.7), both directions
     // REGISTERED committed-state reads -- evaluate order between the two
     // units is therefore not constrained; the arbiter stays first in the
-    // sweep as before. TensorUnit reads SharedMemoryUnit's committed busy
-    // state before asserting the grant; SharedMemoryUnit reads TensorUnit's
-    // committed grant before popping a new shared_mem_fifo_ entry.
+    // sweep as before. TensorUnit reads SharedMemoryUnit's committed
+    // stream-port-busy state (a read-port occupant under dual-port banks;
+    // any in-flight access under single-port) before asserting the grant;
+    // SharedMemoryUnit reads TensorUnit's committed grant before popping a
+    // new SHLD (and, single-port only, any entry) from shared_mem_fifo_.
     tensor_->set_shared_memory_unit(shared_mem_unit_.get());
     shared_mem_unit_->set_tensor_unit(tensor_.get());
     opcoll_->set_scheduler(scheduler_.get());
@@ -836,8 +839,8 @@ bool TimingModel::tick() {
     // (next_smem_acquire, spec §5.7) that the SharedMemoryUnit's idle-pop
     // gate reads -- the standard producer-before-consumer ordering for a
     // combinational-backward Wire. Its other inputs (opcoll output, the
-    // SharedMemoryUnit's busy state) are committed reads, so hoisting it
-    // out of the unit block below changes nothing else.
+    // SharedMemoryUnit's stream-port-busy state) are committed reads, so
+    // hoisting it out of the unit block below changes nothing else.
     tensor_->evaluate();
 
     // SharedMemoryUnit is the consumer of the SECOND cross-stage AGU FIFO

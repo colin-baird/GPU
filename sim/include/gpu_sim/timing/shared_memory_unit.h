@@ -47,10 +47,28 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
 // SHLD execute, so there is no per-lane gather-buffer file to maintain.
 class SharedMemoryUnit : public ExecutionUnit, public RegisteredStage {
 public:
+    // `dual_port` selects simple-dual-port (1R1W) banks (spec sec 5.7,
+    // config shared_mem_dual_port): the tensor streamer's grant then covers
+    // only the READ ports, so a SHST at the FIFO head drains on the write
+    // ports concurrently with an active stream. Defaulted so existing call
+    // sites model the default (dual-port) hardware.
     SharedMemoryUnit(uint32_t num_banks, uint32_t bram_latency_cycles,
-                     Stats& stats);
+                     Stats& stats, bool dual_port = true);
 
     bool current_busy() const override { return busy_.current(); }
+
+    // REGISTERED committed read for the tensor streamer's grant
+    // precondition (spec sec 5.7): true while an in-flight access occupies
+    // the port(s) the streamer needs. Dual-port banks: only a load holds
+    // the read ports, so an in-flight SHST does not delay stream start (a
+    // drained SHLD result still held for the writeback arbiter keeps busy_
+    // -- and thus the read ports -- reserved until consumed, matching the
+    // single in-flight drain FSM). Single-port banks: any in-flight access
+    // holds the sole read/write port, identical to current_busy().
+    bool current_stream_port_busy() const {
+        if (!dual_port_) return busy_.current();
+        return busy_.current() && pending_entry_.current().trace.is_shared_load;
+    }
 
     void seed_next() override { seed_all(); }
     void evaluate() override;
@@ -89,13 +107,16 @@ public:
     // REGISTERED committed-state read) ORed with next_smem_acquire() (the
     // streamer's same-cycle COMBINATIONAL acquire wire — TensorUnit must
     // evaluate before this unit) before popping a new entry from
-    // shared_mem_fifo_: while the streamer holds — or is acquiring —
-    // exclusive SMEM ownership, this unit must not start draining a queued
-    // SHLD/SHST. An in-flight access already popped continues draining
-    // regardless — the streamer waits for it via the SharedMemoryUnit's own
-    // current_busy() read on its side of the handshake. nullptr-tolerant for
-    // unit tests (no tensor unit wired => ownership is never held, matching
-    // prior behavior exactly).
+    // shared_mem_fifo_: while the streamer holds — or is acquiring — the
+    // scratchpad read ports, this unit must not start draining a queued
+    // SHLD. With dual-port (1R1W) banks a SHST at the FIFO head drains on
+    // the independent write ports regardless of the grant; with single-port
+    // banks the grant blocks both. An in-flight access already popped
+    // continues draining regardless — the streamer waits for a read-port
+    // occupant via the SharedMemoryUnit's own current_stream_port_busy()
+    // read on its side of the handshake. nullptr-tolerant for unit tests
+    // (no tensor unit wired => ownership is never held, matching prior
+    // behavior exactly).
     void set_tensor_unit(const class TensorUnit* tensor_unit) {
         tensor_unit_ = tensor_unit;
     }
@@ -117,6 +138,7 @@ public:
 private:
     uint32_t num_banks_;            // config
     uint32_t bram_latency_cycles_;  // config
+    bool dual_port_;                // config (shared_mem_dual_port)
     Stats& stats_;                  // back-pointer
 
     // Iterative carry-forward state. busy_ is true between pop and the cycle

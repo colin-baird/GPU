@@ -459,6 +459,16 @@ iteration, immediately before that iteration's restaging `gpu_shst`s — never
 inside the epilog (`gpu_tmemrd` auto-interlocks on its own) and never more than
 once per iteration.
 
+Note that with the default simple-dual-port scratchpad banks
+(`shared_mem_dual_port`, spec §5.7), restaging `gpu_shst`s drain on the banks'
+write ports even while a tensor stream is actively reading — stores no longer
+wait out tensor streams (their own warp's or another's); only `gpu_shld`
+still does. The `gpu_twait()` discipline above is therefore not about port
+contention at all: it is the **data hazard** — the hardware gives no ordering
+guarantee between a store and a stream that reads the same words, so the wait
+is what keeps you from overwriting a tile a still-outstanding TMMA is
+streaming.
+
 ### 3. Minimize register pressure — spills are 32× costly
 
 A compiler spill writes `sw reg, off(sp)`. Because each lane has its own stack

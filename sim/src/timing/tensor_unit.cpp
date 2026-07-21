@@ -114,24 +114,32 @@ void TensorUnit::evaluate() {
     // ---- SMEM-streamer ownership request/grant (spec sec 5.7) -----------
     // Request whenever any in-flight (scheduled) entry, or the next
     // not-yet-scheduled entry, needs SMEM. The grant is asserted only once
-    // the SharedMemoryUnit's COMMITTED busy state is false -- a REGISTERED
-    // backward read, one-cycle handoff. Released only when nothing needs
-    // SMEM anymore. Held with absolute priority otherwise (no yielding
-    // between tiles) -- the default (seeded next_ == current_) already
-    // encodes "hold" when neither the acquire nor the release condition
-    // fires this cycle.
+    // the SharedMemoryUnit's COMMITTED stream-port-busy state is false -- a
+    // REGISTERED backward read, one-cycle handoff. The streamer only reads,
+    // so with dual-port (1R1W) banks that read reports a read-port occupant
+    // only (an in-flight SHLD, or a drained SHLD result still held for the
+    // writeback arbiter); an in-flight SHST drains on the independent write
+    // ports and must not delay stream start. Single-port banks report any
+    // in-flight access, the original exclusive handoff. Released only when
+    // nothing needs SMEM anymore. Held with absolute priority otherwise (no
+    // yielding between tiles) -- the default (seeded next_ == current_)
+    // already encodes "hold" when neither the acquire nor the release
+    // condition fires this cycle.
     //
-    // The committed-busy read alone leaves a same-cycle race: the
-    // SharedMemoryUnit could pop a new SHLD/SHST in this very cycle (its
-    // committed busy still reads false here) while we stage the grant. The
-    // smem_acquire_ Wire closes it -- the SharedMemoryUnit's idle-pop gate
-    // (which evaluates AFTER this unit in the sweep) ORs it with the
-    // committed grant, so a same-cycle tie resolves in the streamer's
-    // favor (absolute priority, spec sec 5.7).
+    // The committed read alone leaves a same-cycle race: the
+    // SharedMemoryUnit could pop a new SHLD in this very cycle (its
+    // committed state still reads read-port-free here) while we stage the
+    // grant. The smem_acquire_ Wire closes it -- the SharedMemoryUnit's
+    // idle-pop gate (which evaluates AFTER this unit in the sweep) ORs it
+    // with the committed grant, so a same-cycle tie resolves in the
+    // streamer's favor (absolute priority, spec sec 5.7). A SHST popping on
+    // the acquisition cycle is fine -- write ports are not covered by the
+    // grant in dual-port mode.
     const bool needs_smem_now = compute_needs_smem_request(now);
-    const bool shared_mem_busy =
-        shared_mem_unit_ != nullptr && shared_mem_unit_->current_busy();
-    if (!smem_owned_.current() && needs_smem_now && !shared_mem_busy) {
+    const bool stream_port_busy =
+        shared_mem_unit_ != nullptr &&
+        shared_mem_unit_->current_stream_port_busy();
+    if (!smem_owned_.current() && needs_smem_now && !stream_port_busy) {
         smem_owned_.set_next(true);
         smem_acquire_.drive(true);
     } else if (smem_owned_.current() && !needs_smem_now) {

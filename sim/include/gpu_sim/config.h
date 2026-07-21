@@ -94,6 +94,13 @@ struct SimConfig {
     uint32_t shared_mem_banks = 32;
     // Fixed per-warp BRAM latency added on top of the bank-conflict count.
     uint32_t shared_mem_bram_latency_cycles = 1;
+    // Simple-dual-port (1R1W) scratchpad banks (spec sec 5.7). When true
+    // (default -- FPGA BRAMs provide 1R1W natively), the tensor streamer's
+    // ownership grant covers only the banks' READ ports: SHST drains on the
+    // independent write ports concurrently with an active stream, while SHLD
+    // still waits. False models a single shared read/write port per bank
+    // (the original exclusive arbitration, kept for A/B comparison).
+    bool shared_mem_dual_port = true;
 
     // External memory
     // Default chosen to match the weighted-mean DRAMSim3 read latency across
