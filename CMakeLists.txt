@@ -81,5 +81,12 @@ if(BUILD_TESTS)
         add_test(NAME divergence_pass
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tools/test_divergence_pass.py)
+        # Spill-interleave pass: per-lane-stack -> interleaved-arena rewrite
+        # (off(sp) accesses -> tp-relative) snapshots, all-or-nothing bail
+        # semantics, and the static stack-depth hard error. Assembly steps
+        # skip gracefully when no RISC-V cross-compiler is present.
+        add_test(NAME spill_interleave_pass
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_spill_interleave_pass.py)
     endif()
 endif()

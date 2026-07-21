@@ -12,7 +12,7 @@
 # the hand-written assembly on prefill-shaped runs. Re-measure BOTH -O1 and
 # -O2 and the spill count after any change: allocation at this register
 # pressure is fragile.
-add_gpu_kernel(matmul_shared_cc_kernel OPT -O1
+add_gpu_kernel(matmul_shared_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c)
 
 if(NOT TARGET matmul_shared_cc_kernel)

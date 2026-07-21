@@ -29,7 +29,9 @@
 # ============================================================================
 
 function(add_gpu_kernel ELF_TARGET)
-    cmake_parse_arguments(K "CXX" "OPT;OUTPUT" "SOURCES" ${ARGN})
+    cmake_parse_arguments(K
+        "CXX;NO_SPILL_INTERLEAVE;REQUIRE_SPILL_INTERLEAVE"
+        "OPT;OUTPUT" "SOURCES" ${ARGN})
 
     if(NOT K_SOURCES)
         message(FATAL_ERROR "add_gpu_kernel(${ELF_TARGET}): SOURCES is required")
@@ -65,6 +67,7 @@ function(add_gpu_kernel ELF_TARGET)
     endif()
 
     set(_crt0 ${KERNEL_CC_DIR}/runtime/crt0.S)
+    set(_spill_pass ${CMAKE_SOURCE_DIR}/tools/spill_interleave_pass.py)
     set(_divergence_pass ${CMAKE_SOURCE_DIR}/tools/divergence_pass.py)
     # -fno-jump-tables: a lane-varying switch must not become an indirect
     # jump the pass's CFG cannot see through (non-uniform JALR is UB; spec
@@ -82,26 +85,54 @@ function(add_gpu_kernel ELF_TARGET)
         list(APPEND _flags -std=gnu11)
     endif()
 
-    # Stage 1+2 per source file: compile to assembly, then insert
-    # SETRPC/JOIN reconvergence points (divergence_pass.py computes
-    # per-function immediate post-dominators; spec 2.6). crt0.S is
-    # hand-written, warp-uniform by construction, and stays uninstrumented.
+    # Spill-interleave pass options (default: enabled, non-required).
+    #   NO_SPILL_INTERLEAVE      -- skip the stage entirely (compile straight
+    #                               to the divergence pass, as before).
+    #   REQUIRE_SPILL_INTERLEAVE -- pass --require so a source change that
+    #                               trips a bail fails the build loudly rather
+    #                               than silently regressing to scattered spills.
+    set(_spill_require_flag)
+    if(K_REQUIRE_SPILL_INTERLEAVE)
+        set(_spill_require_flag --require)
+    endif()
+
+    # Stage 1..3 per source file: compile to assembly, interleave per-lane
+    # spills (spill_interleave_pass.py rewrites off(sp) accesses to be
+    # tp-relative so uniform spills coalesce; project-plans/spill-interleave-pass.md),
+    # then insert SETRPC/JOIN reconvergence points (divergence_pass.py computes
+    # per-function immediate post-dominators; spec 2.6). The spill pass runs
+    # BEFORE the divergence pass so its inserted li/add ALU ops are plain
+    # instructions the divergence CFG/span analysis handles natively. crt0.S
+    # is hand-written, warp-uniform by construction, initialises tp, and stays
+    # uninstrumented by both passes.
     set(_instrumented_sources)
     foreach(_src ${K_SOURCES})
         get_filename_component(_src_name ${_src} NAME_WE)
         set(_raw_s ${CMAKE_CURRENT_BINARY_DIR}/${ELF_TARGET}_${_src_name}.s)
+        set(_spill_s ${CMAKE_CURRENT_BINARY_DIR}/${ELF_TARGET}_${_src_name}.spill.s)
         set(_div_s ${CMAKE_CURRENT_BINARY_DIR}/${ELF_TARGET}_${_src_name}.div.s)
         add_custom_command(
             OUTPUT ${_raw_s}
             COMMAND ${RISCV_CC} ${_flags} -S -o ${_raw_s} ${_src}
             DEPENDS ${_src} ${KERNEL_CC_DIR}/include/gpu.h
-            COMMENT "Compiling ${_src_name} to assembly (stage 1/3)"
+            COMMENT "Compiling ${_src_name} to assembly (stage 1/4)"
             VERBATIM)
+        if(K_NO_SPILL_INTERLEAVE)
+            set(_pre_div ${_raw_s})
+        else()
+            add_custom_command(
+                OUTPUT ${_spill_s}
+                COMMAND ${GPU_KERNEL_PYTHON3} ${_spill_pass} ${_spill_require_flag} ${_raw_s} -o ${_spill_s}
+                DEPENDS ${_raw_s} ${_spill_pass}
+                COMMENT "Interleaving per-lane spills in ${_src_name} (stage 2/4)"
+                VERBATIM)
+            set(_pre_div ${_spill_s})
+        endif()
         add_custom_command(
             OUTPUT ${_div_s}
-            COMMAND ${GPU_KERNEL_PYTHON3} ${_divergence_pass} ${_raw_s} -o ${_div_s}
-            DEPENDS ${_raw_s} ${_divergence_pass}
-            COMMENT "Instrumenting ${_src_name} with SETRPC/JOIN (stage 2/3)"
+            COMMAND ${GPU_KERNEL_PYTHON3} ${_divergence_pass} ${_pre_div} -o ${_div_s}
+            DEPENDS ${_pre_div} ${_divergence_pass}
+            COMMENT "Instrumenting ${_src_name} with SETRPC/JOIN (stage 3/4)"
             VERBATIM)
         list(APPEND _instrumented_sources ${_div_s})
     endforeach()
@@ -110,7 +141,7 @@ function(add_gpu_kernel ELF_TARGET)
         OUTPUT ${ELF}
         COMMAND ${RISCV_CC} ${_flags} -T ${GPU_KERNEL_LD} -o ${ELF} ${_crt0} ${_instrumented_sources}
         DEPENDS ${_crt0} ${GPU_KERNEL_LD} ${_instrumented_sources}
-        COMMENT "Assembling and linking GPU kernel ${ELF_TARGET} (stage 3/3)"
+        COMMENT "Assembling and linking GPU kernel ${ELF_TARGET} (stage 4/4)"
         VERBATIM)
 
     add_custom_target(${ELF_TARGET} DEPENDS ${ELF})

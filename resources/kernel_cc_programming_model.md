@@ -515,11 +515,50 @@ guarantee between a store and a stream that reads the same words, so the wait
 is what keeps you from overwriting a tile a still-outstanding TMMA is
 streaming.
 
-### 3. Minimize register pressure — spills are 32× costly
+### 3. Minimize register pressure — spills coalesce, but only if they qualify
 
-A compiler spill writes `sw reg, off(sp)`. Because each lane has its own stack
-1 KB away, one *uniform* spill scatters across **32 distinct cache lines**, so a
-spill costs roughly **32× a recompute**. Consequences:
+A compiler spill writes `sw reg, off(sp)`. Each lane has its own 1 KB-apart
+stack slice, so *naively* one **uniform** spill scatters across **32 distinct
+cache lines** — a spill would cost roughly **32× a recompute**.
+
+**The spill-interleave pass removes that penalty for the common case.**
+`add_gpu_kernel()` runs an automatic assembly pass
+(`tools/spill_interleave_pass.py`) *before* the divergence pass that
+reinterprets each warp's 32 KB stack block as an **interleaved arena**: virtual
+stack word *k* of lane *l* lives at `T_w − (k+1)*128 + l*4`, so all 32 lanes'
+copies of one slot form a single 128-byte line. Every `off(sp)` spill/reload is
+rewritten to be relative to a reserved cursor register (`tp`, the physical
+address of the word at virtual `sp`; `gp` is scratch), leaving `sp` as a dead
+virtual pointer. A **uniform** spill then coalesces to **one** cache line
+instead of 32. `crt0` initialises `tp` and the linker aligns `__stack_top` to
+128 B; the ABI is otherwise unchanged.
+
+**When the pass bails, the 32× cost returns.** The rewrite is
+**all-or-nothing per translation unit** and only sound when no frame slot's
+*address is taken*. If any function in a file does something that could alias an
+interleaved frame through a raw pointer, the pass leaves the **entire file
+byte-identical** (scattered contiguous stack, old cost) and warns. It bails when
+`sp` appears as anything other than a memory-access base `off(sp)` (in
+`{lw,sw,lh,lhu,lb,lbu,sh,sb}`) or the frame adjust `addi sp,sp,imm` — i.e. on
+`addi rd,sp,imm` (address taken / `&local`), `mv rd,sp`, a dynamic/`sub sp,sp,rN`
+frame, `sp` as an ALU source, or a frame-pointer spill/reload. **Residual
+contract:** *don't take the address of a stack local (or pass `&local` to a
+non-inlined callee) in a kernel that relies on interleaved spills* — it forces
+the whole file back to scattered spills. There is also a static **hard error**
+(not a bail): if the worst-case call-chain frame sum exceeds the 1 KB per-lane
+budget, the build fails rather than silently corrupting neighbouring lanes.
+
+Two `add_gpu_kernel()` options control the stage:
+- `REQUIRE_SPILL_INTERLEAVE` — pass `--require` so a source change that trips a
+  bail *fails the build loudly* instead of silently regressing to scattered
+  spills. `matmul_shared_cc_kernel` sets this (its register discipline is
+  fragile; a bail would be a silent perf cliff).
+- `NO_SPILL_INTERLEAVE` — skip the stage entirely (compile straight to the
+  divergence pass).
+
+Register pressure still matters even with coalescing (each spill is a real
+extra load/store, and a *lane-varying* spill still touches multiple lines up to
+the active-lane count), so the consequences below stand:
 
 - **Recompute, don't carry.** Unlike a normal CPU port, prefer recomputing an
   address with a `mul` inside a loop over carrying a running pointer across a
@@ -568,31 +607,40 @@ spill costs roughly **32× a recompute**. Consequences:
      loop state into spills.
   Expect **fragility**: allocation at this pressure is a knife's edge, and a
   structurally innocent change (hoisting one staging call out of the arms)
-  re-introduced per-round spills and a 5x traffic regression before being
-  reverted. Re-check `grep -c '(sp)' <kernel>.s` and the
-  `unique_lines_histogram` 32-line bucket after any edit to a register-bound
-  kernel.
+  re-introduced per-round spills and a large traffic regression before being
+  reverted. The spill-interleave pass now *coalesces* those uniform per-round
+  spills to one line each, but the discipline still matters (fewer spills is
+  still fewer instructions). Re-check `grep -c '(sp)' <kernel>.s` (the raw
+  pre-pass assembly, to gauge spill count) and the `unique_lines_histogram`
+  32-line bucket (which should stay **0** — a non-zero bucket means a spill
+  the pass could not coalesce, i.e. a bail, or a genuinely lane-varying
+  access) after any edit to a register-bound kernel.
 
 ### Current measurements (DRAMSim3 DDR3-800, 8 warps)
 
-Measured after the cooperative-K-strip redesign of both matmul kernels and the
-register-discipline pass on the C port described above:
+Measured after the cooperative-K-strip redesign of both matmul kernels, the
+register-discipline pass on the C port described above, and the
+spill-interleave pass (which coalesces the residual per-super-tile spills):
 
 | Shape | Cycles (asm) | Cycles (C) | Delta | C MACs/cyc |
 |-------|--------------|------------|-------|------------|
-| 128x128x128 (default) | 20314 | 124291 | +512% | 16.9 |
-| 128x768x768 (prefill-shaped) | 554482 | 792475 | **+43%** | 95.3 |
+| 128x128x128 (default) | 20314 | 26585 | +31% | 78.9 |
+| 128x768x768 (prefill-shaped) | 554482 | 567900 | **+2.4%** | 132.9 |
 
-matmul_shared remains the register-pressure ceiling: the assembly spills
-nothing by hand; the C port's residual gap is a handful of per-super-tile
-stack accesses around the two cold helper calls, each a 32-line scattered
-access (the per-lane-stack cost above). The gap concentrates in the
-per-super-tile constant overhead, which is why the tiny default shape shows
-+512% while the realistic prefill shape shows +43%. Also note IMEM: the eight
+(Before the spill-interleave pass these were 124291 / +512% and 792475 / +43%
+respectively; the pass closes nearly the entire residual gap.) matmul_shared
+was the register-pressure ceiling: the assembly spills nothing by hand, and the
+C port's residual gap was a handful of per-super-tile stack accesses around the
+two cold helper calls, each formerly a 32-line scattered access. With the
+spill-interleave pass those uniform spills coalesce to a single 128-byte line
+(`unique_lines_histogram[31]` drops from ~332 to 0 at the default shape), so the
+prefill shape now sits within ~2.4% of the hand-written assembly. Also note
+IMEM: the eight
 per-warp switch arms put the C port at ~6.7 KB of the 8 KB instruction
-memory — inlining the remaining cold helpers into the arms (which would
-remove most of the residual gap) does not fit. Both ports are correct on
-every shape and warp count tested (`--num-warps` 1..8, including non-power-
+memory — inlining the remaining cold helpers into the arms does not fit, but
+with spills coalesced this is no longer the dominant residual cost. Both ports
+are correct on every shape and warp count tested (`--num-warps` 1..8,
+including non-power-
 of-two).
 
 ## Build integration

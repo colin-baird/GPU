@@ -50,7 +50,11 @@ SECTIONS
         __bss_end = .;
     } > DMEM
 
-    __stack_top = 0x04000000;   /* top of 64 MB DMEM; per-lane stacks descend from here */
+    /* Top of 64 MB DMEM; per-warp 32 KB stack blocks descend from here.
+       ALIGN(128): the spill-interleave pass (tools/spill_interleave_pass.py)
+       lays 32 lanes' copies of a slot into one 128 B line based at __stack_top;
+       128 B alignment keeps every coalesced access on a single cache line. */
+    __stack_top = ALIGN(0x04000000, 128);
 
     /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame) *(.riscv.attributes) }
 }

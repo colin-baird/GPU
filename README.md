@@ -10,6 +10,7 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 - Backend runner that loads ELF or raw binaries and dispatches them through the simulator
 - RV32IM decode/execute support plus a weight-stationary tensor core (`TMMA.LO`/`TMMA.HI`, `TMEMRD`, `TMEMZ`, `TWAIT`, `TMEMLD`), `SFU`/`TLOOKUP` (hardware piecewise-linear special functions + raw table read), `SHLD`/`SHST` (per-SM shared-memory load/store), `BARRIER` (all-warp synchronization), and warp divergence (`SETRPC`/`JOIN` active-mask + reconvergence-stack scheme)
 - Automatic warp-divergence instrumentation (`tools/divergence_pass.py`) wired into `add_gpu_kernel()`, with uniform-branch pruning and observability counters
+- Automatic spill-interleave rewrite (`tools/spill_interleave_pass.py`) wired into `add_gpu_kernel()`: per-lane stack spills become an interleaved arena so uniform spills coalesce to one cache line instead of scattering across 32 lanes
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
 - Workload-style benchmarks for `matmul` / `matmul_shared` (companion tensor-core kernels sharing the cooperative K-strip staging design), `gemv`, `gemv_ragged` (warp-divergence demonstration), `fused_linear_activation`, `softmax_row`, `embedding_gather`, `layernorm_lite`, and the C (kernel_cc) SFU demonstrations `softmax_cc` and `rmsnorm_cc`
@@ -62,6 +63,7 @@ tests/                      Benchmarks and ISA test flows
 
 tools/                      Developer tooling (Python)
   divergence_pass.py          Warp-divergence assembly instrumentation pass (SETRPC/JOIN insertion)
+  spill_interleave_pass.py    Spill-interleave assembly pass (off(sp) spills -> tp-relative interleaved arena)
   bench_compare.py            A/B benchmark comparison and history tracking
   lint_timing_naming.py       Cross-stage accessor-naming lint
 
@@ -150,10 +152,13 @@ int kernel_main(uint32_t in, uint32_t out, uint32_t a2,
 Build it with the `add_gpu_kernel()` CMake helper (see `tests/gemv_cc/`); the
 resulting ELF runs through the unchanged runner and bench flow. Lane-varying
 control flow (`if`/`for`/`while` on `lane_id` or on loaded data) is supported —
-`add_gpu_kernel()` runs every source through an automatic instrumentation pass
-(`tools/divergence_pass.py`) that inserts hardware reconvergence points, so a
-kernel just writes ordinary C (see `tests/gemv_ragged_cc/` for a worked
-divergent example). A residual contract still applies — indirect jumps must
+`add_gpu_kernel()` runs every source through two automatic assembly passes: a
+spill-interleave pass (`tools/spill_interleave_pass.py`) that rewrites per-lane
+stack spills into an interleaved arena so a uniform spill coalesces to one
+cache line instead of scattering across 32 per-lane stacks, then a divergence
+instrumentation pass (`tools/divergence_pass.py`) that inserts hardware
+reconvergence points — so a kernel just writes ordinary C (see
+`tests/gemv_ragged_cc/` for a worked divergent example). A residual contract still applies — indirect jumps must
 be warp-uniform, tensor ops/`BARRIER`/kernel exit require the full warp — and
 the tensor core's immediate-only TMEM row addressing (`gpu_tmma_lo`/`gpu_tmma_hi`/
 `gpu_tmemrd`/`gpu_tmemz`/`gpu_tmemld` all take compile-time-literal rows, never a

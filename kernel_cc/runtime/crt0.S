@@ -37,6 +37,22 @@ _start:
     sub  sp, sp, t0
     andi sp, sp, -16         # 16-byte align (RISC-V ABI)
 
+    # --- 1c. Interleaved-spill cursor: tp = physical address of the word at
+    #        virtual sp for THIS lane (see tools/spill_interleave_pass.py).
+    #        tp = __stack_top - warp_id*32768 - 128 + lane_id*4
+    #        The spill-interleave pass rewrites every off(sp) access to be
+    #        tp-relative so a uniform spill coalesces to one 128 B line instead
+    #        of scattering across 32 per-lane stacks. Set unconditionally: it
+    #        is harmless if the pass bails (then nothing dereferences tp).
+    csrr t0, 0xC00             # warp_id
+    csrr t1, 0xC01             # lane_id
+    slli t0, t0, 15           # warp_id * 32768
+    slli t1, t1, 2            # lane_id * 4
+    la   tp, __stack_top
+    sub  tp, tp, t0           # - warp_id*32768
+    add  tp, tp, t1           # + lane_id*4
+    addi tp, tp, -128         # - 128 (the (k+1) bias; top 128 B per block unused)
+
     # --- 2. Zero .bss (warp-uniform addresses; idempotent across lanes) --------
     la   t0, __bss_start
     la   t1, __bss_end
