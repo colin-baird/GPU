@@ -28,6 +28,8 @@ add_custom_target(softmax_row_kernel DEPENDS ${SOFTMAX_ROW_KERNEL_ELF})
 add_executable(softmax_row_bench softmax_row_bench.cpp)
 add_dependencies(softmax_row_bench softmax_row_kernel)
 target_link_libraries(softmax_row_bench PRIVATE gpu_sim_lib)
-target_compile_definitions(softmax_row_bench PRIVATE SOFTMAX_ROW_KERNEL_ELF="${SOFTMAX_ROW_KERNEL_ELF}")
+target_compile_definitions(softmax_row_bench PRIVATE
+    SOFTMAX_ROW_KERNEL_ELF="${SOFTMAX_ROW_KERNEL_ELF}"
+    SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_bringup_image.bin")
 
 add_test(NAME softmax_row_bench COMMAND softmax_row_bench)

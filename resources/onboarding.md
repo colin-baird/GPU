@@ -65,6 +65,7 @@ tests/                     Workload benchmarks and ISA compliance
   fused_linear_activation/ embedding_gather/ layernorm_lite/
   gemv_cc/ matmul_shared_cc/   C (kernel_cc) kernel ports + A/B parity benches
   gemv_ragged_cc/            C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
+  softmax_cc/ rmsnorm_cc/    C (kernel_cc) SFU demonstration benches (EXP2NEG + in-kernel RECIP_NORM; RSQRT)
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 

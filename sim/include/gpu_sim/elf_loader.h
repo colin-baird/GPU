@@ -38,6 +38,17 @@ void load_image_into_model(FunctionalModel& model, const ProgramImage& image);
 // Load a lookup table from a raw binary file (sequence of 32-bit LE values).
 void load_lookup_table(FunctionalModel& model, const std::string& path);
 
+// Parse an SFU segment-table + descriptor image (spec sec 2.3.3) from a raw
+// binary file (sequence of 32-bit LE words) into a standalone LookupTable,
+// without touching any model. Words [0, kTableWords) populate the segment
+// table, words [kTableWords, kImageWords) the 16 descriptors; a plain
+// (<= table-size) load leaves descriptors zero (= RAW). Throws if the file
+// exceeds kImageWords. Shares its file-reading/size-validation logic with
+// load_lookup_table(); used both by that function and by benches that need a
+// host-side LookupTable to compute a bit-exact SFU reference via
+// sfu_evaluate().
+LookupTable load_lookup_table_image(const std::string& path);
+
 // Load raw data into external memory at a given address.
 void load_data(FunctionalModel& model, const std::string& path, uint32_t base_addr);
 

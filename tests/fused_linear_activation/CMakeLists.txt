@@ -31,6 +31,7 @@ add_executable(fused_linear_activation_bench fused_linear_activation_bench.cpp)
 add_dependencies(fused_linear_activation_bench fused_linear_activation_kernel)
 target_link_libraries(fused_linear_activation_bench PRIVATE gpu_sim_lib)
 target_compile_definitions(fused_linear_activation_bench PRIVATE
-    FUSED_LINEAR_ACTIVATION_KERNEL_ELF="${FUSED_LINEAR_ACTIVATION_KERNEL_ELF}")
+    FUSED_LINEAR_ACTIVATION_KERNEL_ELF="${FUSED_LINEAR_ACTIVATION_KERNEL_ELF}"
+    SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_bringup_image.bin")
 
 add_test(NAME fused_linear_activation_bench COMMAND fused_linear_activation_bench)

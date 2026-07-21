@@ -92,6 +92,8 @@ benchmark_specs=(
     "softmax_row:tests/softmax_row/softmax_row_bench"
     "embedding_gather:tests/embedding_gather/embedding_gather_bench"
     "layernorm_lite:tests/layernorm_lite/layernorm_lite_bench"
+    "softmax_cc:tests/softmax_cc/softmax_cc_bench"
+    "rmsnorm_cc:tests/rmsnorm_cc/rmsnorm_cc_bench"
 )
 
 is_selected() {

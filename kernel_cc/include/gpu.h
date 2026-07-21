@@ -219,6 +219,81 @@ GPU_INLINE void gpu_twait(void) {
                      : "=r"(gpu__rd) : "r"((uint32_t)(BASE))); gpu__rd; })
 
 /* ---------------------------------------------------------------------------
+ * SFU — programmable piecewise-linear special-function unit (spec 2.3). Same
+ * opcode/unit as TLOOKUP (custom-1, ExecUnit::SFU) but funct3 = 0x1 and the
+ * immediate is a FUNCTION ID, not a table offset: `rd <- f_fid(rs1)` where
+ * `fid = imm12[3:0]` selects one of 16 host-loaded function descriptors.
+ * imm12[11:4] must be zero — a nonzero value decodes as an illegal instruction
+ * (spec 4.8.3), so FID must stay in [0,15]. No "memory" clobber: like TLOOKUP,
+ * this reads the segment-table BRAM, not data memory.
+ *
+ * The function-ID assignment (spec 2.3.2, locked by tools/sfu_tablegen.py):
+ *   0  RAW         — covered by gpu_tlookup(), not by gpu_sfu()/a wrapper here.
+ *   1  EXP2NEG     2^-u
+ *   2  RECIP       1/x
+ *   3  RSQRT       1/sqrt(x)
+ *   4  SILU        x * sigmoid(x)
+ *   5  GELU        Gaussian error linear unit
+ *   6  SIGMOID     1/(1+e^-x)
+ *   7  TANH        tanh(x)
+ *   8  LOG2        log2(x)
+ *   9  SIN         sin(2*pi*x) (input in turns)
+ *   10 COS         cos(2*pi*x) (input in turns)
+ *   11 RECIP_NORM  1/x, full-precision normalized-pack form (softmax epilog)
+ * ------------------------------------------------------------------------- */
+#define GPU_SFU_FID_RAW        0
+#define GPU_SFU_FID_EXP2NEG    1
+#define GPU_SFU_FID_RECIP      2
+#define GPU_SFU_FID_RSQRT      3
+#define GPU_SFU_FID_SILU       4
+#define GPU_SFU_FID_GELU       5
+#define GPU_SFU_FID_SIGMOID    6
+#define GPU_SFU_FID_TANH       7
+#define GPU_SFU_FID_LOG2       8
+#define GPU_SFU_FID_SIN        9
+#define GPU_SFU_FID_COS        10
+#define GPU_SFU_FID_RECIP_NORM 11
+
+/* rd <- f_FID(x). FID must be a compile-time literal in [0,15] (imm12[3:0];
+ * imm12[11:4] must be zero or the instruction decodes ILLEGAL). Prefer the
+ * named wrappers below unless FID is itself a build-time constant expression
+ * from elsewhere. */
+#define gpu_sfu(FID, X) ({ uint32_t gpu__rd;                                                  \
+    __asm__ volatile(".insn i 0x2b, 0x1, %0, %1, " GPU_STR(FID)                               \
+                     : "=r"(gpu__rd) : "r"((uint32_t)(X))); gpu__rd; })
+
+/* EXP2NEG: input u16 U5.11 magnitude in [0,32), computes 2^-u. Output Q0.16. */
+GPU_INLINE uint32_t gpu_exp2neg(uint32_t x) { return gpu_sfu(GPU_SFU_FID_EXP2NEG, x); }
+/* RECIP: input u32 >= 1. Output Q0.31, 1/x. Loses relative precision on large
+ * inputs (fixed output point) — see gpu_recip_norm() for the softmax-safe
+ * form. */
+GPU_INLINE uint32_t gpu_recip(uint32_t x) { return gpu_sfu(GPU_SFU_FID_RECIP, x); }
+/* RSQRT: input u32 >= 1. Output Q0.31, 1/sqrt(x). */
+GPU_INLINE uint32_t gpu_rsqrt(uint32_t x) { return gpu_sfu(GPU_SFU_FID_RSQRT, x); }
+/* SILU: input signed Q4.11, output signed Q4.11. x * sigmoid(x). */
+GPU_INLINE uint32_t gpu_silu(uint32_t x) { return gpu_sfu(GPU_SFU_FID_SILU, x); }
+/* GELU: input signed Q4.11, output signed Q4.11. */
+GPU_INLINE uint32_t gpu_gelu(uint32_t x) { return gpu_sfu(GPU_SFU_FID_GELU, x); }
+/* SIGMOID: input signed Q4.11, output Q0.15. */
+GPU_INLINE uint32_t gpu_sigmoid(uint32_t x) { return gpu_sfu(GPU_SFU_FID_SIGMOID, x); }
+/* TANH: input signed Q4.11, output signed Q1.14. */
+GPU_INLINE uint32_t gpu_tanh(uint32_t x) { return gpu_sfu(GPU_SFU_FID_TANH, x); }
+/* LOG2: input u32 >= 1, output unsigned Q5.16, log2(x). */
+GPU_INLINE uint32_t gpu_log2(uint32_t x) { return gpu_sfu(GPU_SFU_FID_LOG2, x); }
+/* SIN: input Q0.16 turns (0x0000 = 0, 0x10000 wraps to a full turn), output
+ * signed Q1.14. */
+GPU_INLINE uint32_t gpu_sin(uint32_t x) { return gpu_sfu(GPU_SFU_FID_SIN, x); }
+/* COS: input Q0.16 turns, output signed Q1.14. */
+GPU_INLINE uint32_t gpu_cos(uint32_t x) { return gpu_sfu(GPU_SFU_FID_COS, x); }
+/* RECIP_NORM: input u32 >= 1, output (e<<16)|mantissa in Q0.16 — full relative
+ * precision at any input magnitude (bypasses the fixed-point shifter that
+ * gpu_recip() uses). This is the standard softmax-denominator path: a plain
+ * gpu_recip() on a wide dynamic-range sum loses precision as a row-wide scale
+ * error, because its output point is fixed at Q0.31 regardless of the
+ * reciprocal's true exponent. */
+GPU_INLINE uint32_t gpu_recip_norm(uint32_t x) { return gpu_sfu(GPU_SFU_FID_RECIP_NORM, x); }
+
+/* ---------------------------------------------------------------------------
  * Kernel termination.
  * ------------------------------------------------------------------------- */
 GPU_INLINE __attribute__((noreturn)) void kernel_exit(void) {

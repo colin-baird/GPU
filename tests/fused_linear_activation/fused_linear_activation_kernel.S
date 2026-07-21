@@ -6,8 +6,9 @@
     # 16x16 systolic array (TMMA). Follows the gemv_kernel.S mapping exactly for
     # the linear part (see that file's header for the full derivation): each
     # warp produces 32 outputs (one LO/HI TMEM row pair) reducing K=128 in eight
-    # 16-wide tiles, then applies the existing quantize + TLOOKUP epilog to the
-    # TMEMRD result instead of a plain SW.
+    # 16-wide tiles, then applies an SFU SiLU epilog (requant to Q4.11, one SFU
+    # SILU op, requant back to int8-grade) to the TMEMRD result instead of a
+    # plain SW.
     #
     #   * Per-warp TMEM/SMEM regions: identical convention to gemv_kernel.S --
     #     warp w's TMEM row base is w*16 (only row+0 used), SMEM staging region
@@ -21,24 +22,26 @@
     #     matmul_shared_kernel.S/gemv_kernel.S. TMEMRD epilog needs no TWAIT.
     #
     # Epilog: TMEMRD yields the 32 linear outputs (lane c = output c); each lane
-    # then quantizes (>>5, +128) and looks up its own SiLU table entry (TLOOKUP)
-    # before the coalesced 32-lane SW -- unchanged from the pre-tensor-core
-    # kernel's activation stage.
+    # then requants the INT32 accumulator into S Q4.11, evaluates SiLU in one
+    # SFU op (spec sec 2.3), and requants the Q4.11 result down to an int8-grade
+    # activation before the coalesced 32-lane SW.
     #
     # Host-side validation (fused_linear_activation_bench.cpp) guarantees
     # output_count = num_warps*32, input length K = 128 fixed.
     # ============================================================================
 
     .equ K_TILES, 8                  # K=128 / 16 per tile
-    .equ ACTIVATION_BASE, 512
+
+    # SFU function IDs (spec sec 2.3.2 locked table).
+    .equ SILU, 4
 
     # Tensor-core .insn encodings + SHST (+ STAGE_TILE, unused here) live in the
     # shared file (single source of truth across the four bench kernels).
 #include "tensor_isa_macros.inc"
 
-    # ---- custom-1 table lookup (kernel-local: only this bench uses it) ----
-    .macro TLOOKUP rd, rs1, imm
-        .insn i 0x2b, 0x0, \rd, \rs1, \imm
+    # ---- custom-1 SFU op: rd <- f_fid(rs1), fid in imm12[3:0] (spec sec 2.3) --
+    .macro SFU rd, rs1, fid
+        .insn i 0x2b, 0x1, \rd, \rs1, \fid
     .endm
 
     # ---- Stage the mostly-zero A (input) tile for k-tile \kt (tile index,
@@ -102,9 +105,9 @@ k_loop\@:
         bnez x25, k_loop\@
 
         TMEMRD x26, \trow                 # x26 = 32 linear outputs, lane c = output col c
-        srai x26, x26, 5
-        addi x26, x26, 128
-        TLOOKUP x26, x26, ACTIVATION_BASE
+        slli x26, x26, 1                  # requant INT32 accum -> S Q4.11 (x = accum/1024)
+        SFU  x26, x26, SILU               # SiLU(x) in S Q4.11
+        srai x26, x26, 5                  # requant Q4.11 -> int8 grade (SiLU(x) * 64)
         li   x27, (\trow*8)               # warp*128 byte offset (trow=warp*16)
         add  x27, x27, x3                 # x3 = output_base
         add  x27, x27, x16                # + lane*4

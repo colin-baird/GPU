@@ -1,18 +1,15 @@
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/functional/sfu_eval.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/types.h"
-#include <array>
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <exception>
 #include <iostream>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,11 +20,19 @@ using namespace gpu_sim;
 #define LAYERNORM_LITE_KERNEL_ELF "layernorm_lite_kernel.elf"
 #endif
 
+#ifndef SFU_IMAGE_PATH
+#define SFU_IMAGE_PATH "sfu_bringup_image.bin"
+#endif
+
 namespace {
 
 constexpr uint32_t kVectorLen = 64;
 constexpr uint32_t kInputBase = 0x00002000;
-constexpr uint32_t kLookupBase = 768;
+
+// SFU function ID (spec sec 2.3.2 locked table) + output requant shift; the
+// shift MUST match layernorm_lite_kernel.S.
+constexpr uint8_t kFidRsqrt = 3;
+constexpr uint32_t kOutputShift = 22;
 
 struct Options {
     uint32_t num_warps = MAX_WARPS;
@@ -116,29 +121,13 @@ int8_t make_input_value(uint32_t row, uint32_t col) {
     return static_cast<int8_t>(static_cast<int32_t>(value) - 7);
 }
 
-uint32_t make_rsqrt_value(uint32_t idx) {
-    const double scale = static_cast<double>(1u << 15);
-    const double input = 1.0 + static_cast<double>(idx);
-    const double rsqrt = 1.0 / std::sqrt(input);
-    const auto value = static_cast<int64_t>(std::llround(rsqrt * scale));
-    return static_cast<uint32_t>(
-        std::clamp<int64_t>(value, 0, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
-}
-
-std::array<uint32_t, 256> build_rsqrt_table() {
-    std::array<uint32_t, 256> table{};
-    for (uint32_t i = 0; i < table.size(); ++i) {
-        table[i] = make_rsqrt_value(i);
-    }
-    return table;
-}
-
-LayernormLiteCase build_case(uint32_t rows) {
+// Bit-exact reference: sum of squares (INT32) -> RSQRT (Q0.31, via sfu_evaluate
+// on the same image the simulator runs) -> per-element rescale with the same
+// 32-bit multiply + arithmetic shift the kernel performs.
+LayernormLiteCase build_case(uint32_t rows, const LookupTable& sfu_table) {
     LayernormLiteCase test_case;
     test_case.input.resize(rows * kVectorLen);
     test_case.reference.resize(rows * kVectorLen);
-
-    const auto rsqrt_table = build_rsqrt_table();
 
     for (uint32_t row = 0; row < rows; ++row) {
         int32_t sumsq = 0;
@@ -148,15 +137,15 @@ LayernormLiteCase build_case(uint32_t rows) {
             sumsq += static_cast<int32_t>(value) * static_cast<int32_t>(value);
         }
 
-        uint32_t idx = static_cast<uint32_t>(sumsq >> 4);
-        if (idx > 255u) {
-            idx = 255u;
-        }
-        const int32_t factor = static_cast<int32_t>(rsqrt_table[idx]);
+        // RSQRT's U32 input contract requires ssq >= 1 (guard matches kernel).
+        const uint32_t ssq = sumsq == 0 ? 1u : static_cast<uint32_t>(sumsq);
+        const uint32_t r = sfu_evaluate(sfu_table, kFidRsqrt, ssq);  // Q0.31
 
         for (uint32_t col = 0; col < kVectorLen; ++col) {
             const int32_t x = static_cast<int32_t>(test_case.input[row * kVectorLen + col]);
-            const int32_t y = static_cast<int32_t>((static_cast<int64_t>(x) * factor) >> 15);
+            const int32_t prod =
+                static_cast<int32_t>(static_cast<uint32_t>(x) * r);  // mul low 32
+            const int32_t y = prod >> kOutputShift;                  // srai
             test_case.reference[row * kVectorLen + col] = static_cast<int8_t>(y);
         }
     }
@@ -179,13 +168,6 @@ void clear_transposed_output(uint32_t rows, uint32_t output_base, FlatMemory& me
             const uint32_t addr = output_base + col * rows + row;
             memory.write8(addr, 0);
         }
-    }
-}
-
-void load_rsqrt_table(LookupTable& table) {
-    const auto rsqrt_table = build_rsqrt_table();
-    for (uint32_t i = 0; i < rsqrt_table.size(); ++i) {
-        table.write(kLookupBase + i, rsqrt_table[i]);
     }
 }
 
@@ -313,11 +295,12 @@ int main(int argc, char* argv[]) {
         FunctionalModel model(config);
         config.start_pc = load_program(model, LAYERNORM_LITE_KERNEL_ELF);
 
-        const LayernormLiteCase test_case = build_case(rows);
+        const LookupTable sfu_table = load_lookup_table_image(SFU_IMAGE_PATH);
+        const LayernormLiteCase test_case = build_case(rows, sfu_table);
         load_transposed_input(test_case.input, rows, model.memory());
         clear_transposed_output(rows, output_base, model.memory());
-        load_rsqrt_table(model.lookup_table());
         model.init_kernel(config);
+        load_lookup_table(model, SFU_IMAGE_PATH);
 
         Stats stats;
         TimingTraceOptions trace_options{options.trace_file_path};

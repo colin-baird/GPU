@@ -12,7 +12,7 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 - Automatic warp-divergence instrumentation (`tools/divergence_pass.py`) wired into `add_gpu_kernel()`, with uniform-branch pruning and observability counters
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
-- Workload-style benchmarks for `matmul`, `matmul_shared` (a 2D-blocked shared-memory variant of `matmul`), `gemv`, `gemv_ragged` (warp-divergence demonstration), `fused_linear_activation`, `softmax_row`, `embedding_gather`, and `layernorm_lite`
+- Workload-style benchmarks for `matmul`, `matmul_shared` (a 2D-blocked shared-memory variant of `matmul`), `gemv`, `gemv_ragged` (warp-divergence demonstration), `fused_linear_activation`, `softmax_row`, `embedding_gather`, `layernorm_lite`, and the C (kernel_cc) SFU demonstrations `softmax_cc` and `rmsnorm_cc`
 
 ## Architecture At A Glance
 
@@ -56,6 +56,8 @@ tests/                      Benchmarks and ISA test flows
   softmax_row/                Softmax-row benchmark
   embedding_gather/           Embedding gather benchmark
   layernorm_lite/             Lightweight layernorm benchmark
+  softmax_cc/                 C (kernel_cc) softmax bench: SFU EXP2NEG + in-kernel RECIP_NORM epilog
+  rmsnorm_cc/                 C (kernel_cc) RMSNorm bench: SFU RSQRT on a cross-lane sum-of-squares
   synthetic/                  Targeted spec-edge kernels
 
 tools/                      Developer tooling (Python)

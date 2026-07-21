@@ -196,22 +196,41 @@ uint32_t load_program(FunctionalModel& model, const std::string& path) {
     return image.entry_pc;
 }
 
-void load_lookup_table(FunctionalModel& model, const std::string& path) {
+LookupTable load_lookup_table_image(const std::string& path) {
     auto data = read_file(path);
     uint32_t num_words = static_cast<uint32_t>(data.size()) / 4;
-    uint32_t max_entries = model.lookup_table().num_entries();
-    // A plain table-only load is <= the configured table size. A full SFU image
-    // (spec sec 2.3) is the table followed by the 16 descriptor words at the
-    // fixed tail [kTableWords, kImageWords): words at or above kTableWords route
-    // to descriptor state (LookupTable::write), so a 1040-word image is valid
-    // even when lookup_table_entries is the default 1024. Reject anything past
-    // the descriptor tail, or a table region larger than the BRAM.
+    // A plain table-only load is <= the table size. A full SFU image (spec
+    // sec 2.3) is the table followed by the 16 descriptor words at the fixed
+    // tail [kTableWords, kImageWords): words at or above kTableWords route to
+    // descriptor state (LookupTable::write), so a 1040-word image is valid.
+    // Reject anything past the descriptor tail.
     if (num_words > sfu::kImageWords) {
         throw std::runtime_error(
-            "load_lookup_table: file holds " + std::to_string(num_words) +
+            "load_lookup_table_image: file holds " + std::to_string(num_words) +
             " words but the SFU image is at most " +
             std::to_string(sfu::kImageWords) + " (table + 16 descriptors)");
     }
+
+    LookupTable table(sfu::kTableWords);
+    for (uint32_t i = 0; i < num_words; ++i) {
+        uint32_t val;
+        std::memcpy(&val, data.data() + i * 4, 4);
+        table.write(i, val);
+    }
+    return table;
+}
+
+void load_lookup_table(FunctionalModel& model, const std::string& path) {
+    LookupTable image = load_lookup_table_image(path);
+
+    // Re-derive the file's word count for the model-capacity check below;
+    // load_lookup_table_image() already validated it against kImageWords and
+    // decoded it into `image`.
+    const uint32_t num_words = static_cast<uint32_t>(read_file(path).size()) / 4;
+    const uint32_t max_entries = model.lookup_table().num_entries();
+    // Reject a table region larger than the BRAM this model was configured
+    // with -- silently dropping table entries would leave the model with an
+    // incomplete SFU image.
     if (num_words > max_entries && num_words <= sfu::kTableWords) {
         throw std::runtime_error(
             "load_lookup_table: file holds " + std::to_string(num_words) +
@@ -220,8 +239,12 @@ void load_lookup_table(FunctionalModel& model, const std::string& path) {
     }
 
     for (uint32_t i = 0; i < num_words; ++i) {
-        uint32_t val;
-        std::memcpy(&val, data.data() + i * 4, 4);
+        // LookupTable::read() only exposes the segment-table entries; the
+        // descriptor tail [kTableWords, kImageWords) must come from
+        // descriptor(), or every descriptor word would be copied as 0.
+        const uint32_t val = (i >= sfu::kTableWords)
+            ? image.descriptor(i - sfu::kTableWords)
+            : image.read(i);
         model.lookup_table().write(i, val);
     }
 }

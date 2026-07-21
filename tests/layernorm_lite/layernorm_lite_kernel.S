@@ -1,10 +1,21 @@
     .option norvc
 
     .equ VECTOR_LEN, 64
-    .equ RSQRT_TABLE_BASE, 768
 
-    .macro TLOOKUP rd, rs1, imm
-        .insn i 0x2b, 0x0, \rd, \rs1, \imm
+    # SFU function IDs (spec sec 2.3.2 locked table).
+    .equ RSQRT, 3
+
+    # Output requant: RSQRT(ssq) is Q0.31 = 2^31 / sqrt(ssq). The normalized
+    # activation is x / rms(x) = x * sqrt(d) / sqrt(ssq) = x * r * sqrt(d) /
+    # 2^31 (d = VECTOR_LEN = 64, sqrt(d) = 8 = 2^3). Storing x*r >> OUTPUT_SHIFT
+    # therefore holds x/rms(x) * 2^(28-OUTPUT_SHIFT); OUTPUT_SHIFT = 22 scales
+    # the normalized value by 2^6 = 64 into a well-populated int8 range for this
+    # bench's data (ssq ~ 2^10, r ~ 2^26, x in [-7,7], so x*r < 2^31).
+    .equ OUTPUT_SHIFT, 22
+
+    # ---- custom-1 SFU op: rd <- f_fid(rs1), fid in imm12[3:0] (spec sec 2.3) --
+    .macro SFU rd, rs1, fid
+        .insn i 0x2b, 0x1, \rd, \rs1, \fid
     .endm
 
     .section .text
@@ -40,13 +51,11 @@ sum_loop:
     addi x27, x27, -1
     bnez x27, sum_loop
 
-    srai x11, x10, 4
-    addi x12, x0, 255
-    bltu x11, x12, idx_ok
-    mv x11, x12
-
-idx_ok:
-    TLOOKUP x13, x11, RSQRT_TABLE_BASE
+    # RSQRT's U32 input contract requires ssq >= 1; guard the degenerate row.
+    bnez x10, ssq_ok
+    li x10, 1
+ssq_ok:
+    SFU x13, x10, RSQRT        # x13 = rsqrt(ssq) in Q0.31
 
     mv x26, x24
     mv x27, x25
@@ -54,8 +63,8 @@ idx_ok:
 
 scale_loop:
     lb x14, 0(x26)
-    mul x14, x14, x13
-    srai x14, x14, 15
+    mul x14, x14, x13          # x * r (fits int32 for this bench's data)
+    srai x14, x14, OUTPUT_SHIFT
     sb x14, 0(x27)
     add x26, x26, x20
     add x27, x27, x20

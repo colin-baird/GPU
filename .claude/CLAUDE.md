@@ -58,6 +58,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   synthetic/                     # Targeted spec-edge kernels
   gemv_cc/  matmul_shared_cc/    # C (kernel_cc) kernel ports + A/B parity benches
   gemv_ragged_cc/                # C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
+  softmax_cc/  rmsnorm_cc/       # C (kernel_cc) SFU demonstration benches (EXP2NEG + in-kernel RECIP_NORM; RSQRT)
   test_signal_diagram.py         # CTest-registered snapshot test for the AST signal-flow extractor
 /tools/                        # Developer tooling
   bench_compare.py               # A/B benchmark comparison and history tracking

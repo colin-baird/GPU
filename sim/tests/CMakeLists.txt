@@ -54,6 +54,17 @@ target_compile_definitions(test_sfu PRIVATE
     SFU_BRINGUP_IMAGE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../tests/common/sfu_bringup_image.bin"
     SFU_GOLDEN_VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../tests/common/sfu_golden_vectors.bin")
 
+# SFU full-pipeline integration tests (fetch->decode->issue->operand-collect->
+# SfuUnit->writeback), plus the gpu.h SFU function-ID constant parity guard.
+add_gpu_test(test_sfu_integration test_sfu_integration.cpp)
+target_compile_definitions(test_sfu_integration PRIVATE
+    SFU_BRINGUP_IMAGE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../tests/common/sfu_bringup_image.bin")
+
+add_gpu_test(test_sfu_fid_constants test_sfu_fid_constants.cpp)
+target_include_directories(test_sfu_fid_constants PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel_cc/include")
+target_compile_definitions(test_sfu_fid_constants PRIVATE
+    SFU_BRINGUP_IMAGE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../tests/common/sfu_bringup_image.bin")
+
 if(GPU_SIM_USE_DRAMSIM3)
     add_gpu_test(test_dramsim3_memory test_dramsim3_memory.cpp)
     target_compile_definitions(test_dramsim3_memory PRIVATE

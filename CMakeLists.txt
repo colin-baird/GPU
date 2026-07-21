@@ -45,6 +45,13 @@ if(BUILD_TESTS)
     add_subdirectory(tests/gemv_cc)
     add_subdirectory(tests/matmul_shared_cc)
 
+    # SFU compiled-C demonstration benches (kernel_cc frontend): softmax_cc
+    # exercises EXP2NEG + IN-KERNEL RECIP_NORM (shared-memory cross-lane
+    # reduction), rmsnorm_cc exercises RSQRT on an in-kernel sum of squares.
+    # Both verify bit-exactly against sfu_evaluate on the loaded SFU image.
+    add_subdirectory(tests/softmax_cc)
+    add_subdirectory(tests/rmsnorm_cc)
+
     # Warp-divergence demonstration workload (kernel_cc frontend; no
     # hand-written assembly counterpart): a ragged-row GEMV whose
     # bounds-guard early return genuinely diverges when `rows` is not a

@@ -29,6 +29,7 @@ add_executable(layernorm_lite_bench layernorm_lite_bench.cpp)
 add_dependencies(layernorm_lite_bench layernorm_lite_kernel)
 target_link_libraries(layernorm_lite_bench PRIVATE gpu_sim_lib)
 target_compile_definitions(layernorm_lite_bench PRIVATE
-    LAYERNORM_LITE_KERNEL_ELF="${LAYERNORM_LITE_KERNEL_ELF}")
+    LAYERNORM_LITE_KERNEL_ELF="${LAYERNORM_LITE_KERNEL_ELF}"
+    SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_bringup_image.bin")
 
 add_test(NAME layernorm_lite_bench COMMAND layernorm_lite_bench)

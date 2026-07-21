@@ -1,9 +1,9 @@
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/functional/sfu_eval.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
-#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -20,6 +20,10 @@ using namespace gpu_sim;
 #define FUSED_LINEAR_ACTIVATION_KERNEL_ELF ""
 #endif
 
+#ifndef SFU_IMAGE_PATH
+#define SFU_IMAGE_PATH "sfu_bringup_image.bin"
+#endif
+
 namespace {
 
 constexpr uint32_t kInputLength = 128;
@@ -27,11 +31,15 @@ constexpr uint32_t kTileOutputs = 32;
 constexpr uint32_t kInputWords = kInputLength / 4;
 constexpr uint32_t kTileK = 16;                     // tensor-core reduction tile width
 constexpr uint32_t kKTiles = kInputLength / kTileK; // 8 k-tiles (must match K_TILES in the kernel)
-constexpr uint32_t kActivationBase = 512;
-constexpr uint32_t kActivationEntries = 256;
-constexpr uint32_t kActivationScale = 256;
-constexpr int32_t kIndexBias = 128;
-constexpr int32_t kIndexShift = 5;
+
+// SFU function ID (spec sec 2.3.2 locked table) and the epilog requant shifts;
+// both MUST match fused_linear_activation_kernel.S. The INT32 accumulator (|.|
+// <= 2048 for this data) is mapped to S Q4.11 as accum << 1 (x = accum/1024,
+// well inside SiLU's +-8 clamp), and the Q4.11 SiLU result is requant to an
+// int8-grade activation (SiLU(x) * 64) by >> 5.
+constexpr uint8_t kFidSilu = 4;
+constexpr uint32_t kAccumToQ411Shift = 1;
+constexpr uint32_t kQ411ToInt8Shift = 5;
 
 constexpr uint32_t kInputBase = 0x00002000;
 
@@ -48,7 +56,6 @@ struct Options {
 struct WorkloadCase {
     std::vector<int8_t> input;
     std::vector<int8_t> weights;
-    std::vector<int32_t> lookup_table;
     std::vector<int32_t> reference;
 };
 
@@ -136,21 +143,14 @@ int8_t make_weight_value(uint32_t output_index, uint32_t input_index) {
     return static_cast<int8_t>(static_cast<int32_t>(value) - 4);
 }
 
-int32_t arithmetic_shift_right(int32_t value, uint32_t shift) {
-    return value >> shift;
-}
-
-int32_t silu_q8_from_index(int32_t index) {
-    const double x = static_cast<double>(index - kIndexBias) / 32.0;
-    const double silu = x / (1.0 + std::exp(-x));
-    return static_cast<int32_t>(std::lround(silu * static_cast<double>(kActivationScale)));
-}
-
-WorkloadCase build_case(uint32_t output_count) {
+// Bit-exact reference for the epilog: the INT32 linear accumulator is requant
+// to S Q4.11 (accum << 1), evaluated through SiLU via sfu_evaluate on the same
+// image the simulator runs (spec sec 2.3), then requant to an int8-grade
+// activation (>> 5) -- mirroring the kernel's SFU epilog exactly.
+WorkloadCase build_case(uint32_t output_count, const LookupTable& sfu_table) {
     WorkloadCase test_case;
     test_case.input.resize(kInputLength);
     test_case.weights.resize(output_count * kInputLength);
-    test_case.lookup_table.assign(1024, 0);
     test_case.reference.assign(output_count, 0);
 
     for (uint32_t i = 0; i < kInputLength; ++i) {
@@ -163,18 +163,16 @@ WorkloadCase build_case(uint32_t output_count) {
         }
     }
 
-    for (uint32_t i = 0; i < kActivationEntries; ++i) {
-        test_case.lookup_table[kActivationBase + i] = silu_q8_from_index(static_cast<int32_t>(i));
-    }
-
     for (uint32_t out = 0; out < output_count; ++out) {
         int32_t accum = 0;
         for (uint32_t in = 0; in < kInputLength; ++in) {
             accum += static_cast<int32_t>(test_case.input[in]) *
                      static_cast<int32_t>(test_case.weights[out * kInputLength + in]);
         }
-        const int32_t index = arithmetic_shift_right(accum, kIndexShift) + kIndexBias;
-        test_case.reference[out] = test_case.lookup_table[kActivationBase + static_cast<uint32_t>(index)];
+        const int32_t x_q411 = accum << kAccumToQ411Shift;
+        const uint32_t silu = sfu_evaluate(sfu_table, kFidSilu,
+                                           static_cast<uint32_t>(x_q411));
+        test_case.reference[out] = static_cast<int32_t>(silu) >> kQ411ToInt8Shift;
     }
 
     return test_case;
@@ -324,6 +322,7 @@ void print_summary(const Options& options, const TimingModel& timing, const Stat
               << " backend=" << stats.scheduler_stall_backend_cycles << ")\n";
     std::cout << "  MACs/cycle: " << macs_per_cycle << "\n";
     std::cout << "  outputs/cycle: " << outputs_per_cycle << "\n";
+    std::cout << "  SFU instructions: " << stats.sfu_stats.instructions << "\n";
     std::cout << "  cache hits/misses: " << stats.cache_hits
               << "/" << stats.cache_misses << "\n";
     std::cout << "  total line requests: " << stats.total_line_requests << "\n";
@@ -358,14 +357,13 @@ int main(int argc, char* argv[]) {
         FunctionalModel model(config);
         config.start_pc = load_program(model, FUSED_LINEAR_ACTIVATION_KERNEL_ELF);
 
-        const WorkloadCase test_case = build_case(output_count);
+        const LookupTable sfu_table = load_lookup_table_image(SFU_IMAGE_PATH);
+        const WorkloadCase test_case = build_case(output_count, sfu_table);
         load_input_vector(test_case.input, model.memory());
         load_weight_tiles(test_case.weights, output_count, weights_base, model.memory());
         clear_output(output_count, output_base, model.memory());
         model.init_kernel(config);
-        for (uint32_t i = 0; i < test_case.lookup_table.size(); ++i) {
-            model.lookup_table().write(i, static_cast<uint32_t>(test_case.lookup_table[i]));
-        }
+        load_lookup_table(model, SFU_IMAGE_PATH);
 
         Stats stats;
         TimingTraceOptions trace_options{options.trace_file_path};

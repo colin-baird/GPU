@@ -77,7 +77,7 @@ exactly like an assembly kernel.
 
 | File | Role |
 |------|------|
-| `kernel_cc/include/gpu.h` | Intrinsics header (identity CSRs, CUDA aliases, tensor-core/shared-mem/TLOOKUP/barrier intrinsics, `gpu_select`, INT8 pack/unpack, global load/store). |
+| `kernel_cc/include/gpu.h` | Intrinsics header (identity CSRs, CUDA aliases, tensor-core/shared-mem/TLOOKUP/SFU/barrier intrinsics, `gpu_select`, INT8 pack/unpack, global load/store). |
 | `kernel_cc/runtime/crt0.S` | The real `_start`: captures ARG0..ARG5 from x1..x6, sets a per-lane stack, zeroes `.bss`, calls `kernel_main`, ECALLs. |
 | `kernel_cc/runtime/gpu_kernel.ld.in` | Linker-script template; `@IMEM_BYTES@` is substituted by CMake from `GPU_INSTR_MEM_BYTES`. |
 | `kernel_cc/cmake/AddGpuKernel.cmake` | `add_gpu_kernel()` — compiles C/C++ → ELF with the runtime and the configured linker script. |
@@ -361,9 +361,54 @@ uint32_t w = gpu_shld(base, 128);// gpr <- shmem[(base+128)>>2]
 emitted as real `lw`/`sw` through the cache/timing path), `kernel_exit()`
 (ECALL), `gpu_panic()` (EBREAK).
 
+### The special function unit (SFU)
+
+`gpu_sfu(fid, x)` and its named wrappers evaluate one of 16 host-loaded
+piecewise-linear function descriptors in a single instruction (spec 2.3). It
+shares `gpu_tlookup`'s opcode and unit (`ExecUnit::SFU`) but a different
+`funct3`, and critically a different immediate meaning: **the immediate is a
+function ID, 0..15, not a table offset** — `gpu_tlookup`'s base-offset idiom
+(`tlookup(base, base+1), ...` for manual interpolation) does not apply here.
+`fid` must be a compile-time literal, same constraint as the tensor-core `row`
+arguments above.
+
+| Intrinsic | Input | Output |
+|-----------|-------|--------|
+| `gpu_exp2neg(x)` | u16 U5.11 magnitude, `[0,32)` | Q0.16, `2^-u` |
+| `gpu_recip(x)` | u32 >= 1 | Q0.31, `1/x` |
+| `gpu_rsqrt(x)` | u32 >= 1 | Q0.31, `1/sqrt(x)` |
+| `gpu_silu(x)` | signed Q4.11 | signed Q4.11 |
+| `gpu_gelu(x)` | signed Q4.11 | signed Q4.11 |
+| `gpu_sigmoid(x)` | signed Q4.11 | Q0.15 |
+| `gpu_tanh(x)` | signed Q4.11 | signed Q1.14 |
+| `gpu_log2(x)` | u32 >= 1 | unsigned Q5.16 |
+| `gpu_sin(x)` | Q0.16 turns | signed Q1.14 |
+| `gpu_cos(x)` | Q0.16 turns | signed Q1.14 |
+| `gpu_recip_norm(x)` | u32 >= 1 | `(e<<16)\|mantissa`, Q0.16 mantissa |
+
+`gpu_recip` vs `gpu_recip_norm`: `gpu_recip` packs its reciprocal into a fixed
+Q0.31 output point, so it only has `31 - e` significant bits at large input
+magnitudes — a row-wide scale error if you sum several `gpu_recip` outputs of
+very different magnitude (e.g. a softmax denominator). `gpu_recip_norm` is the
+standard softmax epilog: it bypasses that fixed-point shift and returns
+`(exponent << 16) | mantissa`, preserving full ~16-bit relative precision at
+any input magnitude, at the cost of the caller doing exponent-aware math
+instead of consuming a plain fixed-point value. Reach for `gpu_recip_norm`
+whenever the reciprocal feeds a reduction across widely-varying magnitudes;
+plain `gpu_recip` is fine for a single, bounded-range division.
+
+**Host loading.** Function descriptors are read-only state loaded via DMA
+before kernel launch, generated together with the segment tables by
+`python3 tools/sfu_tablegen.py emit` (one combined 1040-word image; see spec
+2.3.3). A table-only image leaves every descriptor zero, and an all-zero
+descriptor decodes as function ID 0 (`RAW`) — so loading just the table
+region without descriptors keeps legacy `gpu_tlookup` behavior working
+unchanged; you only need the full `emit` image once a kernel actually calls
+`gpu_sfu`/one of its wrappers.
+
 ### Intrinsic reference
 
-| Intrinsic | Semantics | `row`/`imm` literal? |
+| Intrinsic | Semantics | `row`/`imm`/`fid` literal? |
 |-----------|-----------|----------------------|
 | `gpu_tmma_lo(a_smem, b_smem, row)` | `tmem[row+i][0..15] += A[i][k]*B[k][j]`; enqueue, async | yes |
 | `gpu_tmma_hi(a_smem, b_smem, row)` | same, columns 16..31 | yes |
@@ -374,6 +419,7 @@ emitted as real `lw`/`sw` through the cache/timing path), `kernel_exit()`
 | `gpu_shld(base, imm)` / `gpu_shst(val, base, imm)` | shared-memory load/store | `imm` yes |
 | `__syncthreads()` / `gpu_barrier()` | all-resident-warp barrier | — |
 | `gpu_tlookup(base, imm)` | nonlinear-function table read | `imm` yes |
+| `gpu_sfu(fid, x)` / named wrappers (`gpu_exp2neg`, `gpu_recip`, `gpu_rsqrt`, `gpu_silu`, `gpu_gelu`, `gpu_sigmoid`, `gpu_tanh`, `gpu_log2`, `gpu_sin`, `gpu_cos`, `gpu_recip_norm`) | one-instruction PWL special function; see table above | `fid` yes |
 | `gpu_load_u32(addr)` / `gpu_store_u32(addr, v)` | global memory (real `lw`/`sw`) | no |
 | `gpu_select(cond, a, b)` | branchless `cond ? a : b` | no |
 | `gpu_pack_i8x4` / `gpu_unpack_i8` | INT8 pack/unpack helpers | no |
