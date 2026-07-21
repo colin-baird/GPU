@@ -540,26 +540,60 @@ spill costs roughly **32× a recompute**. Consequences:
   register-bound (many baked per-warp TMEM/SMEM bases plus tile-staging
   scratch) and uses `-O1`. Compute-bound kernels (e.g. gemv) keep the default
   `-O2`.
+- **At the pressure ceiling, take allocation out of the allocator's hands.**
+  The cooperative-K-strip matmul port sits at the register-file limit, and the
+  techniques that got it from ~15x to ~1.4x of the hand-written assembly
+  (DRAMSim3, 128x768x768) are all about *removing allocator discretion*:
+  1. **Keep the hot path call-free.** A call clobbers every caller-saved
+     register, so anything live across it needs a callee-saved home — and once
+     those run out, the allocator parks loop state in stack slots it then
+     load-modify-stores *per iteration*. The port bakes the whole K-strip round
+     loop into the per-warp `switch` arms (macro `MM_KB_LOOP`) so the round
+     path contains no calls; only the cold per-super-tile blocks (TMEMZ batch,
+     epilog readback) remain out-of-line.
+  2. **Pin the outer live set with local register variables**
+     (`register uint32_t m asm("s4") = ...`): the handful of values live across
+     the whole (m, n) walk get explicit callee-saved homes the allocator cannot
+     spill. Pin only what is genuinely live across calls; over-pinning starves
+     the arms.
+  3. **Rematerialize instead of carrying.** `gpu_warp_id()`/`gpu_lane_id()`/
+     `gpu_num_warps()` are one `csrr` each — re-read them at each use site
+     rather than holding them live (the intrinsics are volatile asm, so the
+     compiler cannot CSE them away, but beware: it may still compute once and
+     *spill* the result if the value is held in a long-lived variable).
+  4. **Tie staging cursors to single registers** with an empty asm
+     (`__asm__("" : "+r"(g), "+r"(d))` at the end of each unrolled pass):
+     without it, GCC reassociates an 8-pass address chain into several
+     parallel base+offset cursors, and the extra live registers evict real
+     loop state into spills.
+  Expect **fragility**: allocation at this pressure is a knife's edge, and a
+  structurally innocent change (hoisting one staging call out of the arms)
+  re-introduced per-round spills and a 5x traffic regression before being
+  reverted. Re-check `grep -c '(sp)' <kernel>.s` and the
+  `unique_lines_histogram` 32-line bucket after any edit to a register-bound
+  kernel.
 
-### Current measurements (fixed-latency backend, default shape, 8 warps)
+### Current measurements (DRAMSim3 DDR3-800, 8 warps)
 
-The tensor-core pivot changed both kernels' designs substantially (per-warp
-TMEM/SMEM ownership, LO/HI super-tiles, TWAIT-gated restaging), so the parity
-numbers from the pre-pivot VDOT8-based ports no longer apply and have not yet
-been re-measured with the same fixed-vs-DRAM-backend rigor. Rough figures from
-`--json` on the fixed backend (`--num-warps=8`, default shape):
+Measured after the cooperative-K-strip redesign of both matmul kernels and the
+register-discipline pass on the C port described above:
 
-| Kernel | OPT | Cycles (asm) | Cycles (C) | Delta |
-|--------|-----|--------------|------------|-------|
-| gemv | `-O2` | 8507 | 8693 | +2.2% |
-| matmul_shared | `-O1` | 37865 | 154715 | +308.6% |
+| Shape | Cycles (asm) | Cycles (C) | Delta | C MACs/cyc |
+|-------|--------------|------------|-------|------------|
+| 128x128x128 (default) | 20314 | 124291 | +512% | 16.9 |
+| 128x768x768 (prefill-shaped) | 554482 | 792475 | **+43%** | 95.3 |
 
-matmul_shared is the register-pressure ceiling: eight baked per-warp TMEM/SMEM
-literal cases plus per-tile staging scratch, hand-tuned in assembly to spill
-nothing, which the C ABI's per-lane-stack spill cost (above) cannot fully
-match. Both ports are correct on every shape tested (`--num-warps` 1..8); a
-deeper re-tuning pass (splitting the 8-way `switch` into a smaller live set per
-case, revisiting `-O1` vs `-O2`) is future work, not blocking correctness.
+matmul_shared remains the register-pressure ceiling: the assembly spills
+nothing by hand; the C port's residual gap is a handful of per-super-tile
+stack accesses around the two cold helper calls, each a 32-line scattered
+access (the per-lane-stack cost above). The gap concentrates in the
+per-super-tile constant overhead, which is why the tiny default shape shows
++512% while the realistic prefill shape shows +43%. Also note IMEM: the eight
+per-warp switch arms put the C port at ~6.7 KB of the 8 KB instruction
+memory — inlining the remaining cold helpers into the arms (which would
+remove most of the residual gap) does not fit. Both ports are correct on
+every shape and warp count tested (`--num-warps` 1..8, including non-power-
+of-two).
 
 ## Build integration
 

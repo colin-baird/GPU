@@ -2,11 +2,16 @@
 # kernel_cc/examples/matmul_shared_kernel.c to a RISC-V ELF and runs it through
 # the same harness as the assembly matmul_shared, so the two can be A/B
 # compared. Skips gracefully if no RISC-V cross-compiler.
-# -O1: this kernel is register-bound (8 accumulator tiles + many staging bases).
-# At -O2, loop-invariant motion hoists address bases into long-lived registers
-# that then spill, and each uniform spill scatters across the 32 per-lane stacks
-# (32 cache lines), inflating DRAM traffic. -O1 hoists less and roughly halves the
-# gap to the hand-written assembly. See resources/kernel_cc_programming_model.md.
+# -O1: this kernel is register-bound (per-warp switch arms carrying the whole
+# K-strip round loop). At -O2, loop-invariant motion hoists address bases into
+# long-lived registers that then spill, and each uniform spill scatters across
+# the 32 per-lane stacks (32 cache lines), inflating DRAM traffic. Together
+# with the source-level register discipline (call-free round path, pinned
+# outer live set, CSR rematerialization -- see the kernel's header and
+# resources/kernel_cc_programming_model.md sec 3), -O1 lands within ~1.4x of
+# the hand-written assembly on prefill-shaped runs. Re-measure BOTH -O1 and
+# -O2 and the spill count after any change: allocation at this register
+# pressure is fragile.
 add_gpu_kernel(matmul_shared_cc_kernel OPT -O1
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c)
 

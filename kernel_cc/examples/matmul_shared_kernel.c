@@ -2,34 +2,79 @@
  * matmul_shared_kernel.c — C port of tests/matmul_shared/matmul_shared_kernel.S
  * (kernel_cc frontend). Tensor-core matmul: C[M x N] = A[M x K] . B[K x N],
  * all row-major INT8, INT32 accumulate, via the weight-stationary 16x16
- * systolic array. See matmul_shared_kernel.S's header comment for the full
- * per-warp-ownership / LO-HI-super-tile / TWAIT design rationale (this is a
- * line-for-line port).
+ * systolic array. This is a port of the COOPERATIVE K-STRIP design — see
+ * matmul_shared_kernel.S's header comment for the full rationale. Summary:
  *
- * TMEM rows are immediate-only (gpu.h hardware-truth 4), so the per-warp
- * output-row base can't be computed from gpu_warp_id() at runtime: this
- * kernel branches ONCE on warp_id into 8 otherwise-identical bodies, each
- * invoking the always_inline MM_BODY() helper with a literal `trow` argument
- * baked per case (inter-warp divergence is allowed; the body itself stays
- * warp-uniform). See resources/kernel_cc_programming_model.md.
+ *   - Warp w owns the 16-row M-band(s) [w*16, w*16+16) (TMEM rows are
+ *     per-warp immediates), but all warps walk (n, k) in LOCKSTEP and share
+ *     ONE cooperatively staged B strip per 64-element K-strip round, so B is
+ *     fetched from DRAM once per M-pass instead of once per warp.
+ *   - The B strip is DOUBLE-BUFFERED (ping-pong parity at 8192 + p*2048):
+ *     each round stages the NEXT round's strip after issuing its own TMMAs,
+ *     overlapping the fetch with array streaming. One gpu_twait() +
+ *     __syncthreads() collective drain per round (spec sec 2.5/9.1 idiom)
+ *     proves the parity being overwritten has no un-streamed reader; the
+ *     private A strips (warp w at w*1024, four contiguous 256 B tiles per
+ *     64-element strip) need only the warp's own gpu_twait().
+ *   - A is staged in line-friendly 64-element strips: 8 row-pair passes,
+ *     each 32-lane load covering two full 64 B row segments.
+ *
+ * TMEM rows are immediate-only (gpu.h hardware-truth 4), so every
+ * TMEMZ/TMMA/TMEMRD site needs the warp's row base as a literal. Unlike the
+ * .S (which instantiates the whole body 8x) and the previous C port (which
+ * inlined mm_body 8x and OVERFLOWED the 8 KB IMEM once the cooperative
+ * round body grew), this port keeps ONE shared copy of the loops and staging
+ * code and switches on warp_id only inside the three TMEM-touching blocks
+ * (MM_TMEMZ / the per-round TMMA batch / the epilog readback), each an 8-way
+ * switch over literal-baked arms; the K-strip round loop itself is ALSO
+ * instantiated per warp inside a dispatch switch (macro MM_KB_LOOP) so the
+ * hot path contains no function calls -- see MM_KB_LOOP's comment. All the
+ * switches are warp-uniform (warp_id is lane-uniform). Everything
+ * else that was assembly-time-literal in the .S (the B staging unit start =
+ * warp_id, the A strip base = warp*1024, the initial M-row = warp*16) is an
+ * ordinary runtime value here. See resources/kernel_cc_programming_model.md.
+ *
+ * Host-side validation (matmul_shared_cc_bench.cpp) guarantees:
+ *   N % 32 == 0,  K % 64 == 0,  M % (num_warps*16) == 0.
  * ============================================================================ */
 #include "gpu.h"
 
-/* Stage a 16x16 row-major INT8 tile from global (row stride `stride` bytes)
- * into a contiguous 256 B SMEM tile at `dst`. `row0`/`col0` are the tile's
- * origin (element indices; 1 byte/element so also byte offsets). `lane_hi2` =
- * lane_id>>2 (0..7), `bir` = (lane_id&3)*4. Mirrors STAGE_TILE in
- * matmul_shared_kernel.S exactly. */
-GPU_INLINE void stage_tile(uint32_t dst, uint32_t src, uint32_t stride,
-                           uint32_t row0, uint32_t col0, uint32_t lane_hi2,
-                           uint32_t bir) {
-    const uint32_t tile_origin = src + row0 * stride + col0;
-    const uint32_t half0_global = tile_origin + lane_hi2 * stride + bir;
-    const uint32_t half0_smem = dst + (lane_hi2 << 4) + bir;
-    gpu_shst(gpu_load_u32(half0_global), half0_smem, 0);
-    const uint32_t half1_global = half0_global + (stride << 3);
-    gpu_shst(gpu_load_u32(half1_global), half0_smem, 128);
+/* Cooperative staging of one 64x32 B strip into the ping-pong parity at
+ * `dst_base`. Unit u covers strip k-rows 4u..4u+4 with one 32-lane pass
+ * (lane l -> k-row 4u + (l>>3), byte-in-row (l&7)*4); warp w stages units
+ * u = w, w+num_warps, ... — a partition of 0..15 for any num_warps <= 16.
+ * `b_gn` folds every k-invariant global term (b_base + n_col + the lane's
+ * (l>>3)*N + (l&7)*4 decomposition) and `lane_dst` folds the parity base and
+ * the lane's SMEM decomposition ((l&7)>>2)*256 + (l>>3)*16 + (l&3)*4 -- both
+ * folded by the caller to keep the register live-set small (this kernel sits
+ * right at RV32's allocatable-register budget; every extra live value spills,
+ * and a spilled uniform scatters across the 32 per-lane stacks, costing a
+ * write-allocate line fetch per lane). The strip lands as four 512 B
+ * tile-PAIRS (pair t at +t*512: B_lo 256 B then B_hi 256 B). */
+GPU_INLINE void b_stage_units(uint32_t b_gn, uint32_t n, uint32_t kb,
+                              uint32_t lane_dst, uint32_t warp,
+                              uint32_t num_warps) {
+    for (uint32_t u = warp; u < 16u; u += num_warps) {
+        const uint32_t g = b_gn + (kb + (u << 2)) * n;
+        const uint32_t d = lane_dst + ((u >> 2) << 9) + ((u & 3u) << 6);
+        gpu_shst(gpu_load_u32(g), d, 0);
+    }
 }
+
+/* One A-strip staging pass: 32 lanes cover two full 64 B row segments. The
+ * global cursor walks by 2K (a row pair) and the SMEM cursor by 32 B per
+ * pass; gpu_shst's IMM must be a literal token, so the cursor lives in a
+ * register and IMM stays 0. The empty asm ties each pass's cursors to ONE
+ * register apiece: without it, GCC reassociates the 8-pass chain into
+ * several parallel base+offset cursors, and the extra live registers push
+ * the surrounding loop state into per-lane stack spills (32-line scattered
+ * accesses -- see b_stage_units) that cost far more than the serial chain. */
+#define MM_A_PASS(G, D, TWO_K) do {                                           \
+    gpu_shst(gpu_load_u32(G), (D), 0);                                        \
+    (G) += (TWO_K);                                                           \
+    (D) += 32u;                                                               \
+    __asm__("" : "+r"(G), "+r"(D));                                           \
+} while (0)
 
 /* Zero all 16 TMEM rows of the super-tile at TROW, and read+store all 16 rows
  * back out. Manually unrolled (NOT a C for-loop over the row offset): `row`
@@ -69,66 +114,169 @@ GPU_INLINE void stage_tile(uint32_t dst, uint32_t src, uint32_t stride,
     gpu_store_u32((C_PTR), gpu_tmemrd((TROW)+15));                            \
 } while (0)
 
-/* Per-warp compute body. `trow` = warp*16 -- both the TMEM row base and the
- * initial M-row (both use a 16-row unit, so the same literal serves both). */
-GPU_INLINE void mm_body(uint32_t a_base, uint32_t b_base, uint32_t c_base,
-                        uint32_t m, uint32_t n, uint32_t k,
-                        uint32_t lane, uint32_t stride_m, uint32_t a_smem,
-                        uint32_t blo_smem, uint32_t bhi_smem,
-                        uint32_t lane_hi2, uint32_t bir, uint32_t c_row_stride,
-                        int trow) {
-    for (uint32_t m_row = (uint32_t)trow; m_row < m; m_row += stride_m) {
-        for (uint32_t n_col = 0u; n_col < n; n_col += 32u) {
-            MM_TMEMZ_ALL16(trow);
-
-            for (uint32_t kt = 0u; kt < k; kt += 16u) {
-                gpu_twait(); /* drain before restaging (no-op if idle) */
-
-                stage_tile(a_smem, a_base, k, m_row, kt, lane_hi2, bir);
-                stage_tile(blo_smem, b_base, n, kt, n_col, lane_hi2, bir);
-                stage_tile(bhi_smem, b_base, n, kt, n_col + 16u, lane_hi2, bir);
-
-                gpu_tmma_lo(a_smem, blo_smem, trow);
-                gpu_tmma_hi(a_smem, bhi_smem, trow);
-            }
-
-            uint32_t c_ptr = c_base + (m_row * n + n_col + lane) * 4u;
-            MM_EPILOG_ALL16(trow, c_ptr, c_row_stride);
-        }
+/* The three TMEM-row-literal blocks, each an 8-way warp_id switch over
+ * literal-baked arms (see header). Deliberately NOT inlined: as real calls,
+ * each body's register needs are allocated independently, so the big switch
+ * arms cannot force the caller's loop state into per-lane stack spills (a
+ * spilled uniform costs a 32-line scattered access -- see b_stage_units). */
+#define GPU_NOINLINE static __attribute__((noinline))
+GPU_NOINLINE void mm_tmemz_for_warp(uint32_t warp) {
+    switch (warp) {
+        case 0: MM_TMEMZ_ALL16(0);   break;
+        case 1: MM_TMEMZ_ALL16(16);  break;
+        case 2: MM_TMEMZ_ALL16(32);  break;
+        case 3: MM_TMEMZ_ALL16(48);  break;
+        case 4: MM_TMEMZ_ALL16(64);  break;
+        case 5: MM_TMEMZ_ALL16(80);  break;
+        case 6: MM_TMEMZ_ALL16(96);  break;
+        case 7: MM_TMEMZ_ALL16(112); break;
+        default: break;
     }
 }
 
-int kernel_main(uint32_t a_base, uint32_t b_base, uint32_t c_base,
-                uint32_t m, uint32_t n, uint32_t k) {
-    const uint32_t warp = gpu_warp_id();
-    const uint32_t lane = gpu_lane_id();
-    const uint32_t num_warps = gpu_num_warps();
+/* 4 k-tiles: TMMA_LO/HI per tile (async, queued). A warp's TMMAs reading its
+ * own just-staged tiles rely on same-warp issue order, as the .S does. */
+#define MM_TMMA8(A_BUF, CUR, TROW) do {                                       \
+    gpu_tmma_lo((A_BUF),        (CUR),          (TROW));                      \
+    gpu_tmma_hi((A_BUF),        (CUR) + 256u,   (TROW));                      \
+    gpu_tmma_lo((A_BUF) + 256u, (CUR) + 512u,   (TROW));                      \
+    gpu_tmma_hi((A_BUF) + 256u, (CUR) + 768u,   (TROW));                      \
+    gpu_tmma_lo((A_BUF) + 512u, (CUR) + 1024u,  (TROW));                      \
+    gpu_tmma_hi((A_BUF) + 512u, (CUR) + 1280u,  (TROW));                      \
+    gpu_tmma_lo((A_BUF) + 768u, (CUR) + 1536u,  (TROW));                      \
+    gpu_tmma_hi((A_BUF) + 768u, (CUR) + 1792u,  (TROW));                      \
+} while (0)
 
-    const uint32_t stride_m = num_warps << 4;          /* num_warps*16 */
-    const uint32_t warp_smem_base = warp << 11;         /* warp*2048 */
-    const uint32_t a_smem = warp_smem_base;
-    const uint32_t blo_smem = warp_smem_base + 256u;
-    const uint32_t bhi_smem = warp_smem_base + 512u;
-    const uint32_t lane_hi2 = lane >> 2;
-    const uint32_t bir = (lane & 3u) << 2;
-    const uint32_t c_row_stride = n << 2;
-
-#define MM_CASE(TROW)                                                         \
-    mm_body(a_base, b_base, c_base, m, n, k, lane, stride_m, a_smem,          \
-            blo_smem, bhi_smem, lane_hi2, bir, c_row_stride, (TROW))
-
+GPU_NOINLINE void mm_epilog_for_warp(uint32_t warp, uint32_t c_ptr,
+                                   uint32_t c_row_stride) {
     switch (warp) {
-        case 0: MM_CASE(0);   break;
-        case 1: MM_CASE(16);  break;
-        case 2: MM_CASE(32);  break;
-        case 3: MM_CASE(48);  break;
-        case 4: MM_CASE(64);  break;
-        case 5: MM_CASE(80);  break;
-        case 6: MM_CASE(96);  break;
-        case 7: MM_CASE(112); break;
+        case 0: MM_EPILOG_ALL16(0,   c_ptr, c_row_stride); break;
+        case 1: MM_EPILOG_ALL16(16,  c_ptr, c_row_stride); break;
+        case 2: MM_EPILOG_ALL16(32,  c_ptr, c_row_stride); break;
+        case 3: MM_EPILOG_ALL16(48,  c_ptr, c_row_stride); break;
+        case 4: MM_EPILOG_ALL16(64,  c_ptr, c_row_stride); break;
+        case 5: MM_EPILOG_ALL16(80,  c_ptr, c_row_stride); break;
+        case 6: MM_EPILOG_ALL16(96,  c_ptr, c_row_stride); break;
+        case 7: MM_EPILOG_ALL16(112, c_ptr, c_row_stride); break;
         default: break;
     }
-#undef MM_CASE
+}
+
+/* Rematerialize the lane-invariant SMEM staging destinations from CSRs at
+ * each use site (a handful of ALU ops) instead of keeping them live across
+ * the loops -- register pressure, not instruction count, is what hurts here.
+ * A strip dest = warp*1024 + ((l&15)>>2)*256 + (l>>4)*16 + (l&3)*4 (the
+ * ((l&15)>>2) term is the tile split: byte 16t of a strip row lands in
+ * contiguous 256 B tile t). B strip dest (parity-relative) =
+ * ((l&7)>>2)*256 + (l>>3)*16 + (l&3)*4 (LO/HI half select). */
+GPU_INLINE uint32_t a_lane_dest_remat(uint32_t warp) {
+    const uint32_t l = gpu_lane_id();
+    return (warp << 10) + (((l & 15u) >> 2) << 8) + ((l >> 4) << 4) +
+           ((l & 3u) << 2);
+}
+GPU_INLINE uint32_t b_lane_dest_remat(void) {
+    const uint32_t l = gpu_lane_id();
+    return (((l & 7u) >> 2) << 8) + ((l >> 3) << 4) + ((l & 3u) << 2);
+}
+
+/* The whole per-(m,n) K-strip loop for one warp, with the TMEM row base
+ * baked as a literal. Instantiated once per warp inside the dispatch switch
+ * below (mirroring the .S's per-warp MM_BODY): keeping the round path free
+ * of function calls is what keeps it free of per-lane stack traffic -- a
+ * call clobbers every caller-saved register, and anything the allocator
+ * then parks in a stack slot costs a 32-line scattered access per touch
+ * (see b_stage_units's comment). Inside the arm the live set (folded
+ * global bases, n/k bounds, kb, cur, the staging cursors) fits the
+ * register file outright. */
+#define MM_KB_LOOP(TROW, A_GM, B_GN, N_, K_, CUR)                             \
+    do {                                                                      \
+        (CUR) = 8192u + 2048u;                                                \
+        gpu_twait();     /* drain own tensor ops (incl. the TMEMZs) */        \
+        __syncthreads(); /* ALL drained -> parity 0 is dead */                \
+        b_stage_units((B_GN), (N_), 0u,                                       \
+                      ((CUR) ^ 2048u) + b_lane_dest_remat(),                  \
+                      (uint32_t)(TROW) >> 4, gpu_num_warps());                \
+        for (uint32_t kb = 0u; kb < (K_); kb += 64u) {                        \
+            gpu_twait();     /* drain OWN queued tensor ops */                \
+            __syncthreads(); /* ALL drained round r-1; B(r) visible */        \
+            (CUR) ^= 2048u;  /* flip: current strip = B(r) */                 \
+            uint32_t g = (A_GM) + kb;                                         \
+            uint32_t d = a_lane_dest_remat((uint32_t)(TROW) >> 4);            \
+            const uint32_t two_k = (K_) << 1;                                 \
+            MM_A_PASS(g, d, two_k);                                           \
+            MM_A_PASS(g, d, two_k);                                           \
+            MM_A_PASS(g, d, two_k);                                           \
+            MM_A_PASS(g, d, two_k);                                           \
+            MM_A_PASS(g, d, two_k);                                           \
+            MM_A_PASS(g, d, two_k);                                           \
+            MM_A_PASS(g, d, two_k);                                           \
+            MM_A_PASS(g, d, two_k);                                           \
+            MM_TMMA8(((uint32_t)(TROW)) << 6, (CUR), (TROW));                 \
+            if (kb + 64u < (K_)) {                                            \
+                b_stage_units((B_GN), (N_), kb + 64u,                         \
+                              ((CUR) ^ 2048u) + b_lane_dest_remat(),          \
+                              (uint32_t)(TROW) >> 4, gpu_num_warps());        \
+            }                                                                 \
+        }                                                                     \
+    } while (0)
+
+int kernel_main(uint32_t a_base, uint32_t b_base, uint32_t c_base_a,
+                uint32_t m_a, uint32_t n_a, uint32_t k_a) {
+    /* The eight values live across the whole (m, n) walk, PINNED to
+     * callee-saved registers. Left to its own devices the allocator gives
+     * the callee-saved registers to the switch arms' internals and keeps
+     * THESE in stack slots (load-modify-store per n iteration) -- and on
+     * this ABI every stack-slot access scatters across the 32 per-lane
+     * stacks (one line fetch per lane; see b_stage_units's comment).
+     * Pinning removes that discretion. The arms are call-free, so their
+     * internals (kb, cur, the staging cursors) live entirely in
+     * caller-saved registers and never touch the stack either. */
+    register uint32_t a_g0   asm("s1");
+    register uint32_t b_g0   asm("s2");
+    register uint32_t c_base asm("s3") = c_base_a;
+    register uint32_t m      asm("s4") = m_a;
+    register uint32_t n      asm("s5") = n_a;
+    register uint32_t k      asm("s6") = k_a;
+    register uint32_t m_row  asm("s7");
+    register uint32_t n_col  asm("s8");
+
+    /* Fold every loop-invariant global-address term into one base each:
+     * a_g0 = a_base + (lane>>4)*K + (lane&15)*4 (A strip, pass row 0)
+     * b_g0 = b_base + (lane>>3)*N + (lane&7)*4  (B strip, unit row 0)
+     * warp_id/lane_id/num_warps are re-read from their CSRs where needed
+     * (one csrr apiece) rather than held live. */
+    {
+        const uint32_t lane0 = gpu_lane_id();
+        a_g0 = a_base + (lane0 >> 4) * k + ((lane0 & 15u) << 2);
+        b_g0 = b_base + (lane0 >> 3) * n + ((lane0 & 7u) << 2);
+    }
+
+    /* Identical trip counts across warps -- the all-warp __syncthreads()
+     * depends on m/n/k/num_warps being warp-uniform. */
+    for (m_row = gpu_warp_id() << 4; m_row < m;
+         m_row += gpu_num_warps() << 4) {
+        for (n_col = 0u; n_col < n; n_col += 32u) {
+            mm_tmemz_for_warp(gpu_warp_id());
+
+            uint32_t cur;
+            switch (gpu_warp_id()) {
+                case 0: MM_KB_LOOP(0,   a_g0 + m_row * k, b_g0 + n_col, n, k, cur); break;
+                case 1: MM_KB_LOOP(16,  a_g0 + m_row * k, b_g0 + n_col, n, k, cur); break;
+                case 2: MM_KB_LOOP(32,  a_g0 + m_row * k, b_g0 + n_col, n, k, cur); break;
+                case 3: MM_KB_LOOP(48,  a_g0 + m_row * k, b_g0 + n_col, n, k, cur); break;
+                case 4: MM_KB_LOOP(64,  a_g0 + m_row * k, b_g0 + n_col, n, k, cur); break;
+                case 5: MM_KB_LOOP(80,  a_g0 + m_row * k, b_g0 + n_col, n, k, cur); break;
+                case 6: MM_KB_LOOP(96,  a_g0 + m_row * k, b_g0 + n_col, n, k, cur); break;
+                case 7: MM_KB_LOOP(112, a_g0 + m_row * k, b_g0 + n_col, n, k, cur); break;
+                default: break;
+            }
+            (void)cur;
+
+            mm_epilog_for_warp(
+                gpu_warp_id(),
+                c_base + (m_row * n + n_col + gpu_lane_id()) * 4u, n << 2);
+        }
+    }
 
     return 0;
 }

@@ -37,7 +37,7 @@ namespace {
 // 16x16 TMMA tiles, LO+HI) reducing K in 16-wide tiles.
 constexpr uint32_t kTensorTileM = 16;  // systolic array dimension (tensor_array_dim)
 constexpr uint32_t kSuperTileN = 32;   // LO+HI super-tile width
-constexpr uint32_t kTileK = 16;        // reduction tile width
+constexpr uint32_t kKStrip = 64;       // cooperative K-strip round (4 k-tiles)
 constexpr uint32_t kABaseDefault = 0x00002000;
 // Per-warp shared-scratchpad staging budget: 16 KB / MAX_WARPS = 2048 B/warp
 // (A tile 256 B + B_lo tile 256 B + B_hi tile 256 B, well under budget).
@@ -93,7 +93,7 @@ void print_usage(const char* argv0) {
               << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n";
     std::cerr << "Defaults: --num-warps=" << MAX_WARPS
               << " --memory-latency=" << SimConfig{}.external_memory_latency_cycles << " --max-cycles=5000000 --memory-backend=fixed\n";
-    std::cerr << "Constraints: N % " << kSuperTileN << " == 0, K % " << kTileK
+    std::cerr << "Constraints: N % " << kSuperTileN << " == 0, K % " << kKStrip
               << " == 0, M % (num_warps*" << kTensorTileM << ") == 0.\n";
 }
 
@@ -177,9 +177,9 @@ Options parse_options(int argc, char* argv[]) {
         throw std::invalid_argument("--n must be a multiple of " +
                                     std::to_string(kSuperTileN));
     }
-    if (options.shape.k % kTileK != 0u) {
+    if (options.shape.k % kKStrip != 0u) {
         throw std::invalid_argument("--k must be a multiple of " +
-                                    std::to_string(kTileK));
+                                    std::to_string(kKStrip));
     }
     const uint32_t band_rows = options.num_warps * kTensorTileM;
     if (options.shape.m % band_rows != 0u) {
