@@ -7,13 +7,14 @@
 // and the error-prefix string.
 //
 // The kernel computes C via the weight-stationary 16x16 systolic array
-// (TMMA): each warp owns a 16-row band of M (striding by num_warps*16 across
-// M for shapes with more than one band per warp), walks N in 32-wide
-// super-tiles, and reduces K in 16-wide tiles, staging A/B tiles through its
-// own private region of the shared scratchpad. A and B are both plain
-// row-major INT8 in global memory -- no host-side transposition or tiling is
-// needed, since the kernel stages arbitrary 16x16 sub-tiles directly out of a
-// row-major source (see stage_tile in matmul_shared_kernel.c).
+// (TMMA) on a 64x128 SM output tile (at the default 8 warps): the warps form a
+// 2x4 grid (n_blocks = min(num_warps,4) columns x m_bands = num_warps/n_blocks
+// rows), each warp owning a 32(M)x32(N) sub-tile and reducing K in K_s=64
+// strips. A/B strips are cooperatively staged into a double-buffered region of
+// the shared scratchpad. A and B are both plain row-major INT8 in global memory
+// -- no host-side transposition or tiling is needed, since the kernel stages
+// arbitrary 16x16 sub-tiles directly out of a row-major source (see
+// mm_stage_a/mm_stage_b in matmul_shared_kernel.c).
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
@@ -32,16 +33,26 @@ using namespace gpu_sim;
 
 namespace {
 
-// Tensor-core geometry constants; must match matmul_shared_kernel.S. Each warp
-// owns a 16-row M-band and computes 16x32 output super-tiles (two N-adjacent
-// 16x16 TMMA tiles, LO+HI) reducing K in 16-wide tiles.
-constexpr uint32_t kTensorTileM = 16;  // systolic array dimension (tensor_array_dim)
-constexpr uint32_t kSuperTileN = 32;   // LO+HI super-tile width
-constexpr uint32_t kKStrip = 64;       // cooperative K-strip round (4 k-tiles)
+// Tensor-core geometry constants; must match matmul_shared_kernel.c. The warps
+// form an n_blocks x m_bands grid (n_blocks = min(num_warps,4), m_bands =
+// num_warps/n_blocks), each warp computing a 32(M)x32(N) sub-tile and reducing
+// K in K_s=64 strips. The SM output tile is (32*m_bands) x (32*n_blocks).
+constexpr uint32_t kSubTile = 32;       // per-warp sub-tile edge (M and N)
+constexpr uint32_t kKStrip = 64;        // cooperative K-strip round (4 k-tiles)
+constexpr uint32_t kMaxNBlocks = 4;     // n_blocks = min(num_warps, 4)
 constexpr uint32_t kABaseDefault = 0x00002000;
-// Per-warp shared-scratchpad staging budget: 16 KB / MAX_WARPS = 2048 B/warp
-// (A tile 256 B + B_lo tile 256 B + B_hi tile 256 B, well under budget).
-constexpr uint32_t kSharedWordsPerWarp = 2048u / 4u;
+// Cooperative staging footprint per parity = (m_bands + n_blocks) strips of
+// 2048 B, double-buffered. Worst case (8 warps: 2+4 strips) = 24 KB <= the
+// 32 KB (8192-word) scratchpad.
+constexpr uint32_t kStripBytes = 2048u;
+
+// Warp grid derived from the resident-warp count (must match kernel_main).
+uint32_t n_blocks_for(uint32_t num_warps) {
+    return num_warps < kMaxNBlocks ? num_warps : kMaxNBlocks;
+}
+uint32_t m_bands_for(uint32_t num_warps) {
+    return num_warps / n_blocks_for(num_warps);
+}
 
 struct Shape {
     uint32_t m = 128;
@@ -93,8 +104,10 @@ void print_usage(const char* argv0) {
               << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n";
     std::cerr << "Defaults: --num-warps=" << MAX_WARPS
               << " --memory-latency=" << SimConfig{}.external_memory_latency_cycles << " --max-cycles=5000000 --memory-backend=fixed\n";
-    std::cerr << "Constraints: N % " << kSuperTileN << " == 0, K % " << kKStrip
-              << " == 0, M % (num_warps*" << kTensorTileM << ") == 0.\n";
+    std::cerr << "Constraints: num_warps in {1,2,3,4,8}; M % (32*m_bands) == 0, "
+                 "N % (32*n_blocks) == 0, K % " << kKStrip << " == 0\n"
+              << "  (n_blocks = min(num_warps,4), m_bands = num_warps/n_blocks; "
+                 "at 8 warps: M % 64, N % 128).\n";
 }
 
 uint32_t parse_u32(const std::string& value, const std::string& name) {
@@ -173,25 +186,39 @@ Options parse_options(int argc, char* argv[]) {
         throw std::invalid_argument("--num-warps must be in [1, " +
                                     std::to_string(MAX_WARPS) + "]");
     }
-    if (options.shape.n % kSuperTileN != 0) {
-        throw std::invalid_argument("--n must be a multiple of " +
-                                    std::to_string(kSuperTileN));
+    // The warp grid is n_blocks x m_bands with n_blocks = min(num_warps,4) and
+    // m_bands = num_warps/n_blocks; num_warps must partition evenly into the
+    // grid (num_warps % n_blocks == 0), i.e. one of {1,2,3,4,8}.
+    const uint32_t n_blocks = n_blocks_for(options.num_warps);
+    const uint32_t m_bands = m_bands_for(options.num_warps);
+    if (options.num_warps % n_blocks != 0u) {
+        throw std::invalid_argument(
+            "--num-warps=" + std::to_string(options.num_warps) +
+            " does not tile the warp grid; accepted values are {1, 2, 3, 4, 8}");
+    }
+    const uint32_t tile_m = kSubTile * m_bands;   // SM tile M = 32*m_bands
+    const uint32_t tile_n = kSubTile * n_blocks;  // SM tile N = 32*n_blocks
+    if (options.shape.m % tile_m != 0u) {
+        throw std::invalid_argument(
+            "--m must be a multiple of 32*m_bands (= " + std::to_string(tile_m) +
+            ") so the 32-row warp sub-tiles tile evenly across M");
+    }
+    if (options.shape.n % tile_n != 0u) {
+        throw std::invalid_argument(
+            "--n must be a multiple of 32*n_blocks (= " + std::to_string(tile_n) +
+            ") so the 32-column warp sub-tiles tile evenly across N");
     }
     if (options.shape.k % kKStrip != 0u) {
         throw std::invalid_argument("--k must be a multiple of " +
                                     std::to_string(kKStrip));
     }
-    const uint32_t band_rows = options.num_warps * kTensorTileM;
-    if (options.shape.m % band_rows != 0u) {
+    // Double-buffered cooperative staging footprint = 2 * (m_bands + n_blocks)
+    // strips of 2048 B must fit the 32 KB scratchpad. Worst case is 8 warps.
+    if (2u * (m_bands + n_blocks) * kStripBytes >
+        SimConfig{}.shared_mem_size_words * 4u) {
         throw std::invalid_argument(
-            "--m must be a multiple of num_warps*" + std::to_string(kTensorTileM) +
-            " (= " + std::to_string(band_rows) +
-            ") so each warp's 16-row M-bands tile evenly across M");
+            "warp grid staging footprint exceeds the shared scratchpad");
     }
-    // Per-warp SMEM staging footprint (A + B_lo + B_hi tiles, 256 B each) must
-    // fit the 2048 B/warp budget carved out of the 16 KB scratchpad.
-    static_assert(3u * 256u <= kSharedWordsPerWarp * 4u,
-                  "per-warp tensor-core staging tiles exceed the 2048 B/warp budget");
     options.shape.recompute_bases();
 
     return options;
@@ -262,8 +289,8 @@ void load_a_matrix(const std::vector<int8_t>& a, const Shape& shape,
 }
 
 // B is plain row-major INT8, identical in shape to load_a_matrix applied to a
-// (K x N) matrix: the kernel's STAGE_TILE stages arbitrary 16x16 sub-tiles
-// directly out of a row-major source at runtime, so no host-side
+// (K x N) matrix: the kernel's cooperative staging (mm_stage_b) reads arbitrary
+// 16x16 sub-tiles directly out of a row-major source at runtime, so no host-side
 // transposition or block-major packing is needed for the tensor-core kernel.
 void load_b_matrix(const std::vector<int8_t>& b, const Shape& shape,
                    FlatMemory& memory) {
@@ -439,11 +466,11 @@ int main(int argc, char* argv[]) {
             return 3;
         }
 
-        // The tensor-core tile-staging loads (STAGE_TILE) legitimately span
-        // multiple cache lines per warp-access -- each of the 8 distinct tile
-        // rows a warp stages is a separate row-stride-S global address, not a
-        // single coalesced line -- so this benchmark does not assert fully
-        // coalesced traffic. Correctness is checked below.
+        // The cooperative tile-staging loads (mm_stage_a/mm_stage_b)
+        // legitimately span multiple cache lines per warp-access -- each staged
+        // row segment is a separate row-stride-S global address, not a single
+        // coalesced line -- so this benchmark does not assert fully coalesced
+        // traffic. Correctness is checked below.
 
         if (!verify_output(model, options.shape, test_case.reference)) {
             return 5;

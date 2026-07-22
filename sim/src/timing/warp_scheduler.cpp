@@ -487,6 +487,9 @@ void WarpScheduler::evaluate() {
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::TMEMBASE) {
         // ---- TMEMBASE (per-warp TMEM base register write) -------------------
+        // This arm's body is deliberately identical to the TWAIT arm above
+        // (issue-consumed: execute, pop, mark ISSUED, count) -- if the
+        // issue-consumed sequence changes, update both arms together.
         // Consumed entirely scheduler-side, mirroring TWAIT's dispatch: it
         // occupies the cycle's single issue slot but is never dispatched to an
         // execution unit, engages no operand collector, reserves no

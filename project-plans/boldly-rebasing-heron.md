@@ -1,5 +1,36 @@
 # Plan: TMEMBASE + Wishlist Sizing — Unified Matmul Capacity Migration
 
+## STATUS (2026-07-21): Stages 1a/1b/2 landed; Stage 3 superseded by a measured, narrower follow-up
+
+- **Stage 1a** (commit 52cb4b3): TMEMBASE landed exactly as specified; cycle-identical gate
+  passed (all 15 workload benches and the DRAMSim3 prefill bit-for-bit at 567,900 cycles —
+  the re-measured baseline for this tree; the plan's 554,482 was the stale figure).
+- **Stage 1b** (commit f2e5913): `.text` 7,636 → 1,564 B (better than the ≤2,200 target),
+  census exactly 16/16/8, spills 50 → 7, prefill −0.81% (within the ±1% window; explained:
+  removed per-tile dispatch switches, issued instructions −14%).
+- **Stage 2** (commit follows this note): capacity defaults + the 64×128 re-tile landed with
+  one accepted deviation (line-aligned B fetch — required to realize `w_B=1`; the plan's
+  "b_stage_units-style" sketch would have kept `w_B≈4`) and two fix-loop iterations on
+  kernel-body overhead. **Final gate vs targets (as-committed tree): cycles 443,045 (PASS ≤450k),
+  MAC/cyc 170.41 (PASS ≥170, at the line and layout-sensitive), DRAM 4.41 MB (miss 4.2),
+  AI 17.1 (miss 18).** Versus pre-plan baseline:
+  cycles −21.6%, DRAM −45%, MAC/cyc +27%, zero collateral on the other 14 benches, 67/67
+  regression. Accepted by user decision with the misses recorded.
+- **Recorded outcome per the Stage-2 gate note:** the run is no longer drain-bound
+  (`twait_stall` 188,798 → 1,843; `mshr_stall` 225k → 53k; array duty 68% with
+  `tensor_tile_cycles` ≈ the 294,912 floor). **The final-pass audit corrected the in-flight
+  diagnosis of the remaining DRAM excess:** the A stream is exactly the modeled `w_A=2`;
+  the ~56 excess lines/round are **per-warp spill-arena reloads** — 7 tp-relative loads of
+  hoisted round-invariants per warp per round, missing ~always under the 128-line staging
+  sweep of the 32-set L1. (The session's first diagnosis — A half-line re-fetch — was a
+  confounded isolation: nw=8→4 halves A passes and warp count together. Recorded in
+  `evenly-lining-egret.md`.)
+- **Stage 3 as written below is superseded** by `project-plans/evenly-lining-egret.md`:
+  first eliminate the arena reloads (recompute lane-swizzle invariants from CSRs — the
+  fix-loop's hoist-to-memory was a pessimization at a ~100% miss rate), then full-line A
+  staging (`w_A→1`) at the existing 32 KB SMEM. Predicted after both: DRAM ≈ 2.8 MB,
+  AI ≈ 27. The `TWAIT wait_group` item stays parked behind it.
+
 **Supersedes** `brightly-tiling-heron.md` (TMEM/SMEM/IMEM sizing + re-tiling) and
 `quietly-rebasing-kestrel.md` (per-warp TMEM base register). Both source plans were
 reviewed against the code and spec (all citations verified, session of 2026-07-21); this

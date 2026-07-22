@@ -13,7 +13,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 - **ISA:** RV32IM + custom tensor-core extension (TMMA tile matmul, TMEMRD/TMEMZ/TMEMLD tensor-memory moves, TWAIT completion gate) and an SFU extension for nonlinear functions (SFU: hardware piecewise-linear evaluation of exp2/recip/rsqrt/SiLU/GELU/sigmoid/tanh/sin/cos/log2 over host-loaded table+descriptor images; TLOOKUP: legacy raw table read, same unit)
 - **Pipeline:** Fetch → Decode → Issue (warp scheduler) → Operand Collect → Dispatch → Execute → Writeback
 - **Warps:** 32 threads per warp, 4–8 resident warps per SM (parameterizable)
-- **Tensor core:** 16×16 weight-stationary systolic array (INT8×INT8→INT32), fed exclusively from shared memory, accumulating into an SM-global Tensor Memory (TMEM, 32 banks × 128 rows); async multi-outstanding via an orchestrator FIFO with per-warp outstanding counters
+- **Tensor core:** 16×16 weight-stationary systolic array (INT8×INT8→INT32), fed exclusively from shared memory, accumulating into an SM-global Tensor Memory (TMEM, 32 banks × 256 rows); async multi-outstanding via an orchestrator FIFO with per-warp outstanding counters
 - **Execution units:** ALU, pipelined multiply, iterative divide, LD/ST, SFU (special functions; serves TLOOKUP too), tensor orchestrator (TENSOR) — each with independent dispatch controllers
 - **Memory:** Direct-mapped L1 data cache (write-through, write-allocate), MSHRs for non-blocking misses, address coalescing, external memory via Avalon-MM behind a swappable bus wrapper
 - **Host interface:** CSR register block for kernel configuration, DMA engine for loading instruction and lookup table BRAMs before launch
@@ -23,6 +23,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 - **Architectural specification:** [/resources/gpu_architectural_spec.md](/resources/gpu_architectural_spec.md) — the fully specified architectural spec covering ISA, pipeline, memory system, host interface, register file, scoreboard, and all design decisions.
 - **RISC-V ISA reference:** [/resources/RISCV_CARD.md](/resources/RISCV_CARD.md) — reference card for the RISC-V instruction set. The base ISA for this project is RV32IM (integer base + multiply/divide extension).
 - **Performance Sim Documentation:** [/resources/perf_sim_arch.md](/resources/perf_sim_arch.md) — a single reference sheet covering every file in the simulator
+- **FPGA Resource Budget:** [/resources/fpga_resource_budget.md](/resources/fpga_resource_budget.md) — M10K block + DSP audit for the DE-10 Nano Cyclone V SE 5CSEBA6 at the current defaults (geometry-rule estimates, not a Quartus fit)
 - **Trace & Performance Counters:** [/resources/trace_and_perf_counters.md](/resources/trace_and_perf_counters.md) — operator-facing reference for `--trace`, `--trace-file`, the Chrome/Perfetto track layout and event schema, and the `Stats` counter catalog
 - **C++ Coding Standard:** [/resources/cpp_coding_standard.md](/resources/cpp_coding_standard.md) — naming, formatting, ownership, error handling, and structural conventions for all C++ code
 - **Timing Discipline:** [/resources/timing_discipline.md](/resources/timing_discipline.md) — cross-stage signaling discipline (REGISTERED / COMBINATIONAL / READY/STALL) for the timing model, with a per-boundary inventory and the phased refactor plan
@@ -91,6 +92,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   gpu_architectural_spec.md      # Full architectural spec (the source of truth)
   RISCV_CARD.md                  # RISC-V ISA reference card
   perf_sim_arch.md               # Documentation for the simulator and runner
+  fpga_resource_budget.md        # M10K block + DSP audit for the DE-10 Nano Cyclone V SE 5CSEBA6
   trace_and_perf_counters.md     # Trace generation and performance-counter reference
   cpp_coding_standard.md         # C++ style and conventions for the simulator
   timing_discipline.md           # Cross-stage signaling discipline for the timing model

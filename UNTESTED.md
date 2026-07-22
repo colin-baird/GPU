@@ -35,3 +35,10 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **What changed:** Added the `tensor_fifo_occupancy_histogram` field promised by spec Appendix B.3 (`std::array<uint64_t, 17>`, occupancy 0..16). Incremented once per non-frozen cycle in `TensorUnit::commit()` (bucket = `fifo_.current_size()`, clamped into the last bucket), and wired into `Stats::report`/`Stats::report_json`.
 - **Why untested:** partially covered — `test_tensor_mixed_contention.cpp` asserts the histogram's upper bound (zero cycles recorded above `tensor_fifo_depth`, checked exhaustively for both depth 2 and 16 across ~4.6k-cycle storms), so gross miscounting or over-depth sampling now fails a test. Still open: no test asserts individual bucket VALUES against a hand-derived occupancy trace.
 - **Test priority:** low
+
+### matmul_shared_cc re-tile: num_warps ∈ {1,2,3} general staging path + bench shape rejection
+- **Date:** 2026-07-21
+- **Commit:** (stage 2 of project-plans/boldly-rebasing-heron.md)
+- **What changed:** The 64×128 re-tile gives the kernel two staging paths: the line-aligned fast path (n_blocks==4, i.e. num_warps 4/8 — the benchmarked configs) and a general per-unit path for num_warps 1–3. The bench also gained shape/warp-count validation (accepts {1,2,3,4,8}, rejects 5–7; M % 32·m_bands, N % 32·n_blocks, K % 64).
+- **Why untested:** deferred — the general path and the validation rejections were verified by hand (implementor ran nw=1/2/3 at legal shapes bit-exact, and confirmed the nw=5/6/7 rejection message), but no ctest-registered case exercises them; the registered bench runs the default 8-warp shape only.
+- **Test priority:** medium

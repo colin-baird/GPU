@@ -85,7 +85,7 @@ exactly like an assembly kernel.
 | `kernel_cc/runtime/gpu_kernel.ld.in` | Linker-script template; `@IMEM_BYTES@` is substituted by CMake from `GPU_INSTR_MEM_BYTES`. |
 | `kernel_cc/cmake/AddGpuKernel.cmake` | `add_gpu_kernel()` — compiles C/C++ → ELF with the runtime and the configured linker script. |
 | `kernel_cc/examples/gemv_kernel.c` | Worked port of `tests/gemv/gemv_kernel.S` (tensor-core GEMV; N=1 against the 16-row tile, an accepted v1 inefficiency). |
-| `kernel_cc/examples/matmul_shared_kernel.c` | Worked port of `tests/matmul_shared/matmul_shared_kernel.S` (tensor-core matmul, register-bound example). |
+| `kernel_cc/examples/matmul_shared_kernel.c` | Cooperative tensor-core matmul, the recommended 64×128 SM tile (2×4 warp grid, 32×32 sub-tiles, cooperative double-buffered A+B staging; register-bound example). The `.S` kernels are older-geometry A/B references. |
 | `kernel_cc/examples/fused_linear_activation_kernel.c` | Tensor-core linear layer + bit-exact SFU SiLU epilog (port of `fused_linear_activation_kernel.S`). |
 | `kernel_cc/examples/softmax_row_kernel.c` | SFU EXP2NEG softmax row (port of `softmax_row_kernel.S`, bit-exact). |
 | `kernel_cc/examples/embedding_gather_kernel.c` | Per-lane gather-copy (port of `embedding_gather_kernel.S`). |
@@ -315,8 +315,8 @@ required) and issue-consumed, so keep it outside any divergent region:
 ```c
 switch (gpu_warp_id()) {              // set-once: the only warp branch
     case 0: gpu_set_tmem_base(0);  break;
-    case 1: gpu_set_tmem_base(16); break;
-    /* ... case w: gpu_set_tmem_base(16*w); ... */
+    case 1: gpu_set_tmem_base(32); break;
+    /* ... case w: gpu_set_tmem_base(rows_per_warp*w); ... */
 }
 /* one shared body, base-relative literals — runs on every warp */
 gpu_tmemz(0);
@@ -338,8 +338,8 @@ exactly as an oversized literal behaved before.
 not guaranteed at any optimization level and reliably fails to compile in
 practice. Manually unroll instead — a flat sequence of `row+<literal>`
 expressions is an ordinary compile-time constant once `row` itself is inlined
-to a literal, with no unrolling required (see `MM_TMEMZ_ALL16`/
-`MM_EPILOG_ALL16` in `matmul_shared_kernel.c` for the pattern).
+to a literal, with no unrolling required (see `MM_TMEMZ_ALL32`/
+`MM_EPILOG_ALL32` in `matmul_shared_kernel.c` for the pattern).
 
 **LO/HI super-tile pairing.** Under a **full active mask**, a lone 16x16
 tile's `gpu_tmemrd` would leave lanes 16-31 with another tile's data (no
@@ -361,6 +361,28 @@ all. Reach for this when your kernel's lanes are already split by an
 upstream divergent branch and a half-warp readback is the natural shape;
 keep the LO/HI pairing for ordinary full-mask code, where it beats two
 masked half-stores.
+
+**Recommended matmul SM tile: 64×128, cooperatively staged.**
+`matmul_shared_kernel.c` is the worked reference. It tiles an `M_t × N_t =
+64 × 128` SM output tile (`K_s = 64` K-strips) chosen to maximize arithmetic
+intensity against the 256-row TMEM: `AI_eff = M_t·N_t / (M_t·w_A + N_t·w_B) =
+8192/256 = 32` MAC/DRAM-byte (line-waste `w_A = 128/K_s = 2`, `w_B = 1` at
+`N_t ≥ 128`). The resident warps form an `n_blocks × m_bands` grid
+(`n_blocks = min(num_warps, 4)`, `m_bands = num_warps / n_blocks`; a 2×4 grid at
+8 warps); warp `w` owns grid cell `(w / n_blocks, w % n_blocks)` — a 32×32
+sub-tile of 1,024 accumulators in TMEM rows `32w…32w+31` (set-once base `32w`,
+so `rows_per_warp = 32`). The **SMEM map** per parity is `m_bands` A strips
+(32 M-rows × 64 K-bytes = 2,048 B, laid out as 8 contiguous 256 B tiles, shared-
+read by a band's warps) + `n_blocks` B strips (64 K-rows × 32 N-bytes = 2,048 B,
+laid out as 4 LO/HI tile-pairs, shared-read by a block's warps), double-buffered:
+`2·(m_bands + n_blocks)·2048 B` = 24 KB at 8 warps ≤ the 32 KB scratchpad. The
+key move for AI is **cooperative staging** — all warps partition the round's
+line-passes (96 at 8 warps: A 32 + B 64) rather than each warp staging its own
+operands, so every A/B strip is fetched from DRAM once per SM tile instead of
+once per warp. The host bench (`matmul_shared_cc_bench.cpp`) enforces the
+matching shape constraints: `num_warps ∈ {1,2,3,4,8}` (`num_warps %
+min(num_warps,4) == 0`), `M % (32·m_bands) == 0`, `N % (32·n_blocks) == 0`,
+`K % 64 == 0` (at 8 warps: `M % 64`, `N % 128`).
 
 ### Shared memory and barriers
 

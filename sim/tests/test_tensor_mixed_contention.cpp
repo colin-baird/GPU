@@ -443,13 +443,13 @@ constexpr int32_t kLs5IterStride = 2040;
 constexpr int32_t kTlookupIndex = 12;
 constexpr uint32_t kTlookupValue = 4242;
 
-// SMEM layout (bytes; budget shared_mem_size_words=4096 -> 16384 bytes).
+// SMEM layout (bytes; budget shared_mem_size_words=8192 -> 32768 bytes).
 constexpr int32_t kSmemA0 = 0, kSmemB0 = 512;
 constexpr int32_t kSmemA1 = 1024, kSmemB1 = 1536;
 constexpr int32_t kSmemA7 = 4096, kSmemB7 = 8192;
 constexpr int32_t kSmemShTraffic = 12288;
 
-// TMEM rows (disjoint, well within the default 128-row budget).
+// TMEM rows (disjoint, well within the default 256-row budget).
 constexpr int32_t kRow0 = 10, kRow1 = 30, kRow7 = 50;
 
 // Global memory layout (bytes; budget external_memory_size_bytes = 64 MB).

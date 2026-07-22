@@ -74,8 +74,10 @@ struct SimConfig {
     uint32_t tensor_array_dim = 16;
     // Tensor Memory (TMEM) row count. 32 banks (columns) x 32-bit x
     // tmem_rows; validate() rejects tmem_rows > 4096, the range spanned by
-    // the 12-bit imm12 TMEM row index.
-    uint32_t tmem_rows = 128;
+    // the 12-bit imm12 TMEM row index. Default 256 rows = 32 KB (32 banks x
+    // 256 x 32b) — one M10K per bank at the native x32 depth, and the capacity
+    // the recommended 64x128 matmul SM tile fills (8 warps x 32 rows, spec 9.1).
+    uint32_t tmem_rows = 256;
     // Depth of the single FIFO holding all in-flight TMMA/TMEMLD/TMEMZ ops
     // (from every warp) inside the tensor orchestrator. Default 2 x MAX_WARPS.
     uint32_t tensor_fifo_depth = 16;
@@ -83,8 +85,9 @@ struct SimConfig {
     // Shared memory (scratchpad)
     // The per-SM scratchpad backing SHLD/SHST. Word-only, 4-byte aligned;
     // bank = (byte_addr >> 2) & (banks-1) (so consecutive words fall in
-    // consecutive banks). The default 4096 words = 16 KB.
-    uint32_t shared_mem_size_words = 4096;
+    // consecutive banks). The default 8192 words = 32 KB — holds the recommended
+    // 64x128 matmul SM tile's double-buffered A+B strips (24 KB, spec 9.1).
+    uint32_t shared_mem_size_words = 8192;
     // Depth of the SECOND cross-stage decoupling FIFO between the AGU and the
     // SharedMemoryUnit (mirrors addr_gen_fifo_depth for the global path).
     uint32_t shared_mem_fifo_depth = 4;

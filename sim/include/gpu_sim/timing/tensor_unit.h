@@ -21,6 +21,14 @@ class SharedMemoryUnit;
 struct TensorOp {
     InstructionType type = InstructionType::INVALID;
     uint32_t warp_id = 0;
+    // Raw decoded immediate (the imm12 row literal), carried for trace/debug
+    // only -- it is never consumed behaviorally by this unit (the functional
+    // model already resolved effective_row = (tmem_base[warp] + imm12) &
+    // 0xFFF at issue, spec sec 2.2, and it is that resolved value the FIFO's
+    // TMEM writes actually target, not this field). An RTL translation of
+    // this FIFO entry must carry the ISSUE-TIME-resolved effective row, not
+    // the raw literal: resolving rows at FIFO-drain time would mis-bind a
+    // since-rebased TMEMBASE against ops still queued ahead of it.
     uint16_t tmem_row = 0;
     bool tmma_hi = false;
     uint32_t pc = 0;

@@ -64,11 +64,11 @@
  *      Because per-warp output regions need distinct TMEM rows but the row can't
  *      be computed from `gpu_warp_id()`, the SET-ONCE idiom replaces the old
  *      per-warp-switch idiom: set the base ONCE from warp_id, then write a
- *      SINGLE shared body using base-relative literals 0..15 (no per-warp
+ *      SINGLE shared body using base-relative literals 0..31 (no per-warp
  *      code duplication):
  *          switch (gpu_warp_id()) {          // set-once: the only warp branch
  *            case 0: gpu_set_tmem_base(0);   break;
- *            case 1: gpu_set_tmem_base(16);  break;
+ *            case 1: gpu_set_tmem_base(32);  break;
  *            ...
  *          }
  *          ... gpu_tmemz(0); gpu_tmma_lo(0, a, b); gpu_tmemrd(0); ...  // one body

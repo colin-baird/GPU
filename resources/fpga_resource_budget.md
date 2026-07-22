@@ -1,0 +1,90 @@
+# FPGA Device-Resource Budget (DE-10 Nano, Cyclone V SE 5CSEBA6)
+
+On-chip memory (M10K block) and DSP audit for the single-SM design, at the
+**post-capacity-migration defaults** (TMEM 256 rows / 32 KB, SMEM 8192 words /
+32 KB). This is the reference for "does the design still fit the DE-10 Nano?"
+
+> **Caveat — read first.** Every M10K count here — and every DSP-block count
+> in the [DSP budget](#dsp-budget) section below — is an **estimate from
+> block-geometry rules, not a Quartus fitter report.** The two M10K lines
+> carrying the most estimation risk are **GPRF (64)** and **L1 (32)**, both
+> port/width-driven: if either needs true-dual-port at ×16 it doubles, putting
+> the total at **~282 blocks (≈51%)**. That still fits, and changes no sizing
+> decision. The DSP estimate carries comparable risk (§ DSP budget: it assumes
+> 3 packed INT8 multipliers per variable-precision block, unverified) — **back
+> all of these numbers with a real synthesis run before quoting them anywhere
+> load-bearing.**
+
+## M10K block audit
+
+The Cyclone V SE 5CSEBA6 has **≈557 M10K blocks** (5,570 Kbit ≈ 5.5 **Mbit**,
+not MByte). Current per-structure estimate:
+
+| Structure | Geometry | Logical | M10K | Block util |
+|---|---|---|---|---|
+| GPRF | 32 banks × 256 words × 32b, 2R1W (2 replicas) | 32 KB | 64 | 100% |
+| L1 data | 32 lines × 128 B, 1024-bit extract width | 4 KB | 32 | 12% |
+| SMEM | 32 banks × **256** words × 32b | **32 KB** | 32 | **100%** |
+| TMEM | 32 banks × **256** rows × 32b | **32 KB** | 32 | **100%** |
+| IMEM | 2048 × 32b | 8 KB | 8 | 100% |
+| SFU table | 1040 × 32b, **one shared true-dual-port BRAM** for both lanes (spec §2.3.4: "one true-dual-port BRAM36... each +2 lanes adds one BRAM36 replica") | 4 KB | 6 | ~68% |
+| Reconvergence stack, FIFOs, MSHRs | — | ~36 Kb | ~12 | — |
+| **Total** | | | **≈186** | |
+
+**≈186 of ≈557 M10K blocks (≈33%).**
+
+*(SFU table sizing: TDP caps native block width at ×16 (see below), so a
+32-bit-wide shared table needs width-paired blocks, each pair 512 words deep
+(8,192 usable bits / 16 bits) → `ceil(1040/512) = 3` pairs = **6 M10K blocks**,
+~68% filled. The alternate, non-shared reading — 2 independently-ported
+lanes, each its own private ×32 single-port copy at `ceil(1040/256) = 5`
+blocks — would instead total **10 blocks**. Spec §2.3.4 ("one true-dual-port
+BRAM36... each +2 lanes adds one BRAM36 replica") specifies the shared
+reading, used above.)*
+
+## Why both capacity doublings cost zero blocks
+
+The M10K geometry rules that make the migration free:
+
+- One M10K holds **10,240 bits raw / 8,192 usable** bits in its native **×32**
+  configuration — i.e. **256 words × 32 bits**. (Max width is ×16 in true-dual-
+  port mode.)
+- A per-bank structure occupies **at least one block per bank**, and one block
+  spans **256 words** natively at ×32.
+- Before the migration, SMEM and TMEM banks each held **128 words = 4,096 bits**
+  — **half** the block. They already cost one M10K per bank (the one-block-per-
+  bank minimum), so the second half was simply unused.
+- **Doubling either to 256 words/bank fills that unused half — zero additional
+  blocks.** SMEM 16 → 32 KB and TMEM 128 → 256 rows both move from 50% to 100%
+  M10K utilization at the same 32 blocks apiece. This is the whole reason the
+  64×128 re-tile (which needs 24 KB SMEM and 256 TMEM rows) carries no BRAM cost
+  and why the previously-planned IMEM 8 → 16 KB bump (+8 M10K) was **retired** —
+  `TMEMBASE` collapsed the duplicated warp arms, so `.text` no longer overflows
+  8 KB.
+
+## DSP budget
+
+The 16×16 weight-stationary systolic array is the dominant DSP consumer: 256
+INT8×INT8→INT32 MACs (one per PE). A Cyclone V variable-precision DSP block
+packs **~3 9×9 multipliers** in INT8 mode, so the array alone needs
+`ceil(256 / 3) ≈ 86` of the 5CSEBA6's **112 DSP blocks (≈77%)** — before
+adding the scalar multiply unit (`num_multiply_lanes`, default 4) and the SFU
+(`num_sfu_lanes`, default 2 DSP48-equivalent lanes), which push total
+utilization to **≈80%+**. That is **not** a comfortable margin: it holds only
+if the array's MACs actually pack 3-per-block as assumed, and it leaves
+little room for the 4 multiply lanes and SFU without spilling some INT8 MACs
+into ALM-based (fabric) multipliers instead of DSP blocks. DSP is a real
+constraint at single-SM scale, not free headroom — see the caveat above; this
+86-of-112 figure is a geometry estimate, not a Quartus fit.
+
+## Headroom
+
+At ≈186 of ≈557 M10K (≈33%), roughly **two-thirds of on-chip memory is free** —
+ample for a second SM's worth of GPRF/caches, a larger SFU image, or the gated
+Stage-3 SMEM 32 → 64 KB (+32 M10K → ~218 blocks / ≈39%) should a later
+measurement show the kernel is still memory-bound. Even the worst-case GPRF/L1
+port-doubling estimate (~282 blocks / ≈51%) leaves headroom. M10K is not the
+binding resource, but DSP is closer to its limit (≈80%+, see DSP budget
+above) — a real synthesis run should confirm DSP fit before scaling the array
+or adding a second SM. **All of this is geometry-rule arithmetic; a Quartus
+fit is the authority before any of it is quoted as a hardware guarantee.**
