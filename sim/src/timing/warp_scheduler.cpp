@@ -485,6 +485,24 @@ void WarpScheduler::evaluate() {
         stats_.total_instructions_issued++;
         stats_.warp_instructions[selected_warp]++;
     } else if (has_selected_entry &&
+               selected_entry.decoded.type == InstructionType::TMEMBASE) {
+        // ---- TMEMBASE (per-warp TMEM base register write) -------------------
+        // Consumed entirely scheduler-side, mirroring TWAIT's dispatch: it
+        // occupies the cycle's single issue slot but is never dispatched to an
+        // execution unit, engages no operand collector, reserves no
+        // writeback-bitmap slot, and arms no unit_busy_ countdown. Unlike
+        // BARRIER it does NOT park the warp, and unlike TWAIT it has NO
+        // scan-time gate (there is nothing to wait on): TMEMBASE is
+        // immediate-only and issue-consumed, so func_model_.execute() latches
+        // the new base in program order with no hazard (spec sec 2.5) and issue
+        // continues normally next cycle. The base write and PC advance both
+        // happen inside execute().
+        func_model_.execute(selected_warp, selected_entry.pc);
+        warps_[selected_warp].instr_buffer.stage_pop();
+        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
+        stats_.total_instructions_issued++;
+        stats_.warp_instructions[selected_warp]++;
+    } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::INVALID) {
         // ---- INVALID (illegal / unrecognized opcode) ------------------------
         // Retired silently scheduler-side (spec §4.8.3): it occupies the

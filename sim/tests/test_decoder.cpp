@@ -489,13 +489,53 @@ TEST_CASE("Decoder: custom-2 SHLD still decodes after the funct3 split", "[decod
     REQUIRE(d.rs1 == 3);
 }
 
+TEST_CASE("Decoder: TMEMBASE (custom-2 funct3=0x1)", "[decoder][tensor]") {
+    // Spec §2.4/§2.5: custom-2 funct3=0x1 is TMEMBASE, the per-warp TMEM base
+    // register write. Immediate-only -- rs1/rd ignored, no GPRF/memory effect;
+    // routed to ExecUnit::SYSTEM so the scheduler consumes it at issue (like
+    // BARRIER) rather than dispatching it. The 12-bit base is carried in
+    // tmem_row so the functional model can read it.
+    uint32_t instr = i_type(64, /*rs1 ignored*/ 3, isa::FUNCT3_TMEMBASE,
+                            /*rd ignored*/ 7, isa::OP_SHLD);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::TMEMBASE);
+    REQUIRE(d.target_unit == ExecUnit::SYSTEM);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 0);
+    REQUIRE(d.tmem_row == 64);
+}
+
+TEST_CASE("Decoder: TMEMBASE captures imm12 mod 4096 across the sign boundary",
+          "[decoder][tensor]") {
+    // Spec §2.2/§2.5: the base is the raw 12-bit immediate, effective_row later
+    // wraps with & 0xFFF. The decoder stores imm_i(instruction) & 0xFFF, so a
+    // negative or "large" imm12 encoding must land as its unsigned 12-bit value
+    // -- never a sign-extended 32-bit quantity that would blow past a 12-bit
+    // base or index a nonexistent row.
+    // -1 encodes field 0xFFF -> base 4095 (the top of the 12-bit range).
+    REQUIRE(Decoder::decode(i_type(-1, 0, isa::FUNCT3_TMEMBASE, 0, isa::OP_SHLD))
+                .tmem_row == 4095);
+    // Field 0x800 is the most-negative imm12 (-2048), which must be captured as
+    // 2048, NOT sign-extended to a huge value.
+    REQUIRE(Decoder::decode(i_type(0x800, 0, isa::FUNCT3_TMEMBASE, 0, isa::OP_SHLD))
+                .tmem_row == 2048);
+    // The largest positive imm12 (0x7FF = 2047) is captured verbatim.
+    REQUIRE(Decoder::decode(i_type(0x7FF, 0, isa::FUNCT3_TMEMBASE, 0, isa::OP_SHLD))
+                .tmem_row == 2047);
+    REQUIRE(Decoder::decode(i_type(0, 0, isa::FUNCT3_TMEMBASE, 0, isa::OP_SHLD))
+                .tmem_row == 0);
+}
+
 TEST_CASE("Decoder: custom-2 undefined funct3 is invalid", "[decoder][barrier]") {
-    // funct3 0x0 (BARRIER), 0x2 (SHLD), and 0x3 (TMEMLD) are defined on
-    // custom-2; the rest are reserved (future sub-word widths) and decode as
-    // INVALID.
-    REQUIRE(Decoder::decode(i_type(0, 0, 0x1, 0, isa::OP_SHLD)).type
-            == InstructionType::INVALID);
+    // funct3 0x0 (BARRIER), 0x1 (TMEMBASE), 0x2 (SHLD), and 0x3 (TMEMLD) are
+    // defined on custom-2; funct3 0x4-0x7 are reserved and decode as INVALID.
+    // (0x1 moved from reserved to TMEMBASE in spec §2.4 -- exercised by the
+    // TMEMBASE decode cases above.)
     REQUIRE(Decoder::decode(i_type(0, 0, 0x4, 0, isa::OP_SHLD)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x5, 0, isa::OP_SHLD)).type
+            == InstructionType::INVALID);
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x6, 0, isa::OP_SHLD)).type
             == InstructionType::INVALID);
     REQUIRE(Decoder::decode(i_type(0, 0, 0x7, 0, isa::OP_SHLD)).type
             == InstructionType::INVALID);

@@ -383,6 +383,11 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
     //   routed to ExecUnit::SYSTEM so it passes the scheduler's structural gates
     //   harmlessly (it is consumed scheduler-side, never dispatched). Pairs sync
     //   with the scratchpad opcode space.
+    // funct3 = FUNCT3_TMEMBASE (0x1): TMEMBASE, the per-warp TMEM base register
+    //   write. Immediate-only (rs1/rd ignored); latches imm12 as the warp's TMEM
+    //   base so later TMEM rows resolve to (base + row_imm) & 0xFFF. Routed to
+    //   ExecUnit::SYSTEM and consumed at issue like BARRIER (never dispatched);
+    //   the imm12 base is carried in tmem_row.
     // funct3 = FUNCT3_TMEMLD (0x3, freed by deleting SHLDA): TMEMLD, a 32-word
     //   SMEM burst read into a TMEM row. Unlike SHLD the immediate is NOT
     //   added to the address — rs1 alone is the SMEM byte base, and imm12 is
@@ -411,6 +416,22 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.target_unit = ExecUnit::SYSTEM;
                 d.has_rd = false;
                 d.num_src_regs = 0;
+                break;
+            case isa::FUNCT3_TMEMBASE:
+                // TMEMBASE imm12: latch imm12 as the issuing warp's per-warp
+                // TMEM base register (spec sec 2.2). Immediate-only — rs1/rd
+                // ignored, no GPRF or memory effect. Routed to ExecUnit::SYSTEM
+                // so it passes the scheduler's structural gates harmlessly and
+                // is consumed at issue (never dispatched). The 12-bit base is
+                // carried in tmem_row (reusing the tensor-op row field: same
+                // raw zero-extended imm12), which the functional model reads to
+                // update tmem_base_[warp].
+                d.type = InstructionType::TMEMBASE;
+                d.target_unit = ExecUnit::SYSTEM;
+                d.has_rd = false;
+                d.num_src_regs = 0;
+                d.tmem_row = static_cast<uint16_t>(
+                    static_cast<uint32_t>(isa::imm_i(instruction)) & 0xFFFu);
                 break;
             default:
                 d.type = InstructionType::INVALID;

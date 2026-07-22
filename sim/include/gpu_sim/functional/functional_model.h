@@ -110,6 +110,15 @@ private:
     std::array<uint32_t, MAX_WARPS> active_mask_{};
     std::array<ArmedRpc, MAX_WARPS> armed_rpc_{};
     std::array<std::vector<DivStackEntry>, MAX_WARPS> div_stack_{};
+
+    // Per-warp TMEM base register (spec sec 2.2, 3). Written by TMEMBASE
+    // (custom-2 funct3=0x1); every TMEM row reference by this warp resolves to
+    // effective_row = (tmem_base_[warp] + row_imm) & 0xFFF, computed once per
+    // instruction (multi-row sweeps then index effective_row + i with no
+    // re-wrap; rows past the last hit the sec 7.1 clamp). 12-bit value; reset
+    // to 0 on construction, reset(), and every kernel launch so a binary that
+    // never issues TMEMBASE is bit-identical to the pre-TMEMBASE model.
+    std::array<uint16_t, MAX_WARPS> tmem_base_{};
     // High-water mark backing divergence_stack_peak(). Monotonic non-
     // decreasing within a run; reset to 0 on init_kernel()/reset().
     uint32_t div_stack_peak_ = 0;

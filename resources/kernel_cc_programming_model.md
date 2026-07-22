@@ -34,15 +34,18 @@ once) pays a larger gap — see Performance guidance below.
 >    Tensor Memory (TMEM) — not the GPRs, not per-lane. `gpu_tmma_lo`/
 >    `gpu_tmma_hi` enqueue one tile-matmul each; `gpu_tmemrd` reads a full TMEM
 >    row out to all 32 GPRF lanes; `gpu_tmemz` zeros a row.
-> 3. **TMMA is async and multi-outstanding; TMEM rows are compile-time
->    literals.** Issuing a TMMA only enqueues it — completion is asynchronous.
->    `gpu_tmemrd` auto-interlocks on its own warp's outstanding-tensor counter
->    (no explicit wait needed before reading back your own writes), but
->    **restaging** an SMEM tile a still-outstanding TMMA might be reading needs
->    an explicit `gpu_twait()`. The TMEM `row` argument is encoded as a 12-bit
->    immediate — it must be a real compile-time constant, not a runtime
->    variable, and per-warp output rows are selected by branching once on
->    `gpu_warp_id()` into literal-baked cases, not by computing the row. See
+> 3. **TMMA is async and multi-outstanding; TMEM rows are base-relative
+>    compile-time literals.** Issuing a TMMA only enqueues it — completion is
+>    asynchronous. `gpu_tmemrd` auto-interlocks on its own warp's
+>    outstanding-tensor counter (no explicit wait needed before reading back your
+>    own writes), but **restaging** an SMEM tile a still-outstanding TMMA might
+>    be reading needs an explicit `gpu_twait()`. The TMEM `row` argument is
+>    encoded as a 12-bit immediate — it must be a real compile-time constant, not
+>    a runtime variable — but it names a row **relative to the per-warp TMEM base
+>    register**: `effective_row = (base + row) & 0xFFF`. Per-warp output regions
+>    are selected by the **set-once idiom** — `gpu_set_tmem_base(base)` once from
+>    `gpu_warp_id()`, then a single shared kernel body of base-relative literals
+>    — not by duplicating the body across `warp_id` cases with distinct rows. See
 >    "The tensor core" below for the full contract and the worked pattern.
 
 ## Quick start
@@ -258,9 +261,12 @@ A weight-stationary 16x16 systolic array computes 16x16x16 INT8xINT8->INT32
 tile matmuls directly out of shared memory, accumulating into TMEM (a
 dedicated SM-global memory, distinct from the GPRs and from shared memory).
 `row` is a compile-time literal 0..4095 in every call below (encoded as a
-12-bit immediate — see "TMEM rows are compile-time literals" further down).
+12-bit immediate), interpreted **relative to the per-warp TMEM base register**:
+`effective_row = (base + row) & 0xFFF` — see "TMEM rows are base-relative
+literals" further down.
 
 ```c
+gpu_set_tmem_base(0);                // this warp's TMEM base = 0 (later rows are base-relative)
 gpu_tmemz(0);                        // tmem[0][*] = 0            (overwrite, full row)
 gpu_tmma_lo(a_smem, b_smem, 0);      // tmem[0+i][0..15]  += A[i][k]*B[k][j]  (enqueue, async)
 gpu_tmma_hi(a_smem, b_smem2, 0);     // tmem[0+i][16..31] += A[i][k]*B2[k][j] (enqueue, async)
@@ -285,7 +291,7 @@ tile a still-outstanding TMMA might still be streaming from needs an explicit
 iteration's restaging `gpu_shst`s (see `gemv_kernel.c`'s and
 `matmul_shared_kernel.c`'s inner loops).
 
-**TMEM rows are compile-time literals — the per-warp dispatch pattern.**
+**TMEM rows are base-relative literals — the set-once dispatch pattern.**
 `row` is encoded directly into the instruction's 12-bit immediate field, so it
 cannot be computed from `gpu_warp_id()` at runtime. `gpu.h`'s tensor
 intrinsics are `always_inline` functions taking `row` through a GCC `"i"`
@@ -294,26 +300,37 @@ expression and the translation unit is optimized (`-O1` or higher — the
 default `kernel_cc` `OPT` is `-O2`), the constant folds through the forced
 inline and the constraint is satisfied at compile time; a non-constant
 argument fails to compile ("impossible constraint"), not a silent runtime bug.
-Because per-warp output regions need distinct TMEM rows, the standard pattern
-branches ONCE on `warp_id` into `num_warps` otherwise-identical code blocks,
-each invoking an `always_inline` helper with a literal `row` baked per case
-(this switch is warp-uniform by construction — `gpu_warp_id()` never varies
-across the lanes of a single warp, so it never diverges regardless of the
-residual contract above; the pattern is required here by the row-immediate
-constraint, not by any control-flow restriction):
+
+But the literal `row` is **not** an absolute TMEM row: each warp carries a
+12-bit **per-warp TMEM base register** (written by `gpu_set_tmem_base(base)`,
+itself an immediate), and every TMEM reference resolves to
+`effective_row = (base + row) & 0xFFF`. Because per-warp output regions need
+distinct TMEM rows, the standard pattern is the **set-once idiom**: branch ONCE
+on `warp_id` to set the base, then run a SINGLE shared body of base-relative
+literals `0..rows_per_warp-1` — no per-warp code duplication. The set-once
+switch is warp-uniform by construction (`gpu_warp_id()` never varies across a
+warp's lanes) and `gpu_set_tmem_base` is itself warp-uniform (full active mask
+required) and issue-consumed, so keep it outside any divergent region:
 
 ```c
-GPU_INLINE void kernel_body(uint32_t a, uint32_t b, int row) {
-    gpu_tmemz(row);
-    gpu_tmma_lo(a, b, row);
-    /* ... */
+switch (gpu_warp_id()) {              // set-once: the only warp branch
+    case 0: gpu_set_tmem_base(0);  break;
+    case 1: gpu_set_tmem_base(16); break;
+    /* ... case w: gpu_set_tmem_base(16*w); ... */
 }
-switch (gpu_warp_id()) {
-    case 0: kernel_body(a, b, 0);  break;
-    case 1: kernel_body(a, b, 16); break;
-    /* ... */
-}
+/* one shared body, base-relative literals — runs on every warp */
+gpu_tmemz(0);
+gpu_tmma_lo(a, b, 0);
+/* ... */
 ```
+
+This replaces the older idiom of duplicating the whole body across `num_warps`
+`warp_id` arms with a distinct literal row baked into each arm — the set-once
+base collapses the arms to one, freeing the instruction memory the duplication
+consumed. A multi-row op (`gpu_tmma_lo`'s 16-row accumulate, `gpu_tmemld`)
+wraps ONCE on `(base + row)` then sweeps `effective_row + i` with no re-wrap;
+rows past the last physical TMEM row silently clamp (write dropped, read zero),
+exactly as an oversized literal behaved before.
 
 **No C `for` loop over the row offset.** A loop such as
 `for (int r = 0; r < 16; ++r) gpu_tmemz(row + r);` requires the compiler to
@@ -414,7 +431,8 @@ unchanged; you only need the full `emit` image once a kernel actually calls
 
 | Intrinsic | Semantics | `row`/`imm`/`fid` literal? |
 |-----------|-----------|----------------------|
-| `gpu_tmma_lo(a_smem, b_smem, row)` | `tmem[row+i][0..15] += A[i][k]*B[k][j]`; enqueue, async | yes |
+| `gpu_set_tmem_base(base)` | set this warp's TMEM base register; later `row`s resolve to `(base+row)&0xFFF`; issue-consumed, warp-uniform | yes |
+| `gpu_tmma_lo(a_smem, b_smem, row)` | `tmem[eff_row+i][0..15] += A[i][k]*B[k][j]` (`eff_row=(base+row)&0xFFF`); enqueue, async | yes |
 | `gpu_tmma_hi(a_smem, b_smem, row)` | same, columns 16..31 | yes |
 | `gpu_tmemrd(row)` | `lane c <- tmem[row][c]`; auto-interlocked, ordinary GPRF writeback | yes |
 | `gpu_tmemz(row)` | `tmem[row][*] <- 0`; enqueue, async | yes |
@@ -677,7 +695,7 @@ clang can target the same ISA (`--target=riscv32-unknown-elf -march=rv32im_zicsr
 
 - Intra-warp divergence works for ordinary control flow, but the residual
   contract above still applies: indirect jumps/function pointers/computed
-  `goto` must be warp-uniform, `TMMA`/`TMEMLD`/`TMEMZ`/`TWAIT`/`BARRIER`/exit
+  `goto` must be warp-uniform, `TMMA`/`TMEMLD`/`TMEMZ`/`TMEMBASE`/`TWAIT`/`BARRIER`/exit
   require the full warp, out-of-line calls inside divergent regions should
   stay `always_inline`, and both stack-nesting depth (32 default) and
   per-region span (±4094 B) have build-time limits enforced by

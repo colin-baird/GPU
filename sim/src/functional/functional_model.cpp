@@ -46,6 +46,10 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
         active_mask_[w] = FULL_ACTIVE_MASK;
         armed_rpc_[w] = ArmedRpc{};
         div_stack_[w].clear();
+        // Per-warp TMEM base resets to 0 on every kernel launch (spec sec 2.2,
+        // 6.6), alongside the TMEM clear above, so a binary that never issues
+        // TMEMBASE addresses rows exactly as it did pre-TMEMBASE.
+        tmem_base_[w] = 0;
         if (w < config.num_warps) {
             warp_active_[w] = true;
             reg_file_.init_warp(w, config.kernel_args);
@@ -70,6 +74,7 @@ void FunctionalModel::reset() {
         active_mask_[w] = FULL_ACTIVE_MASK;
         armed_rpc_[w] = ArmedRpc{};
         div_stack_[w].clear();
+        tmem_base_[w] = 0;
     }
 }
 
@@ -157,6 +162,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         case InstructionType::TMMA:
         case InstructionType::TMEM_LOAD:
         case InstructionType::TMEM_ZERO:
+        case InstructionType::TMEMBASE:
         case InstructionType::TWAIT:
         case InstructionType::BARRIER:
         case InstructionType::ECALL:
@@ -299,8 +305,14 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                     }
                 }
                 auto tile = execute_tmma_tile(a_tile, b_tile);
+                // Resolve the TMEM base once (spec sec 2.2): wrap (base + imm)
+                // to 12 bits, then sweep the 16 accumulate rows as
+                // effective_row + i with NO re-wrap — rows past the last hit
+                // the sec 7.1 clamp (out-of-range write dropped).
+                const uint32_t effective_row =
+                    (tmem_base_[warp_id] + d.tmem_row) & 0xFFFu;
                 for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
-                    tmem_.accumulate_half(d.tmem_row + i, d.tmma_hi, tile[i].data());
+                    tmem_.accumulate_half(effective_row + i, d.tmma_hi, tile[i].data());
                 }
             }
             break;
@@ -316,7 +328,10 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
                     words[c] = shared_mem_.read32(addr + 4 * c);
                 }
-                tmem_.load_row(d.tmem_row, words);
+                // Base-relative row, wrapped once (spec sec 2.2).
+                const uint32_t effective_row =
+                    (tmem_base_[warp_id] + d.tmem_row) & 0xFFFu;
+                tmem_.load_row(effective_row, words);
             }
             break;
         }
@@ -325,13 +340,29 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             // TMEMRD: gpr_lane_c[rd] <- tmem[row][c] for every lane. Naturally
             // per-lane (unlike the other tensor ops): each lane's result is a
             // different TMEM column, written to the GPRF below via has_rd.
-            result = tmem_.read(d.tmem_row, lane);
+            // Base-relative row, wrapped once (spec sec 2.2); an out-of-range
+            // row reads back zero (sec 7.1 clamp).
+            result = tmem_.read((tmem_base_[warp_id] + d.tmem_row) & 0xFFFu, lane);
             break;
 
         case InstructionType::TMEM_ZERO:
             // TMEMZ: tmem[row][*] <- 0. Warp-uniform, no operands.
+            // Base-relative row, wrapped once (spec sec 2.2).
             if (lane == 0) {
-                tmem_.zero_row(d.tmem_row);
+                tmem_.zero_row((tmem_base_[warp_id] + d.tmem_row) & 0xFFFu);
+            }
+            break;
+
+        case InstructionType::TMEMBASE:
+            // TMEMBASE imm12: latch the issuing warp's per-warp TMEM base
+            // register (spec sec 2.2). Warp-uniform, no per-lane effect; the
+            // 12-bit base (carried in d.tmem_row) is applied to every LATER
+            // TMEM row reference. Because the functional model executes at
+            // issue in program order, this base is visible to every subsequent
+            // TMEM op and to no earlier one — hence no hazard, no scoreboard
+            // bit, no issue gate (spec sec 2.5).
+            if (lane == 0) {
+                tmem_base_[warp_id] = static_cast<uint16_t>(d.tmem_row & 0xFFFu);
             }
             break;
 

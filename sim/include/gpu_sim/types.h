@@ -69,6 +69,7 @@ enum class InstructionType : uint8_t {
     CSR,
     FENCE,
     BARRIER,        // all-warp synchronization (custom-2 funct3=0x0); functional no-op
+    TMEMBASE,       // per-warp TMEM base register write (custom-2 funct3=0x1); issue-consumed
     INVALID
 };
 

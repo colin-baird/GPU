@@ -86,6 +86,15 @@ static constexpr uint32_t FUNCT3_TMEMLD = 0x3;
 // scratchpad opcode space.
 static constexpr uint32_t FUNCT3_BARRIER = 0x0;
 
+// custom-2 (OP_SHLD) funct3 = 0x1: TMEMBASE imm12, the per-warp TMEM base
+// register write (spec sec 2.2). Immediate-only (rs1/rd ignored), no GPRF or
+// memory effect: it latches imm12 (12-bit) as the issuing warp's TMEM base, and
+// every subsequent TMEM row reference resolves to (base + row_imm) & 0xFFF.
+// Consumed at issue like BARRIER/TWAIT (never dispatched to an execution unit),
+// but unlike TWAIT it has no scan-time gate and unlike BARRIER it does not park
+// the warp. custom-2 funct3 0x4-0x7 remain reserved and decode as INVALID.
+static constexpr uint32_t FUNCT3_TMEMBASE = 0x1;
+
 // funct7 values
 static constexpr uint32_t FUNCT7_BASE  = 0x00;
 static constexpr uint32_t FUNCT7_ALT   = 0x20;  // SUB, SRA
