@@ -39,11 +39,17 @@ _start:
 
     # --- 1c. Interleaved-spill cursor: tp = physical address of the word at
     #        virtual sp for THIS lane (see tools/spill_interleave_pass.py).
-    #        tp = __stack_top - warp_id*32768 - 128 + lane_id*4
+    #        tp = __stack_top - warp_id*32768 - warp_id*1024 - 128 + lane_id*4
     #        The spill-interleave pass rewrites every off(sp) access to be
     #        tp-relative so a uniform spill coalesces to one 128 B line instead
     #        of scattering across 32 per-lane stacks. Set unconditionally: it
     #        is harmless if the pass bails (then nothing dereferences tp).
+    #        The extra -warp_id*1024 is a per-warp set-skew: the warp stack
+    #        stride 32768 is congruent to 0 mod the direct-mapped L1 set span,
+    #        so without the skew all warps' copies of spill slot k alias to the
+    #        same set and round-robin execution thrashes it at ~100% miss. The
+    #        1024 B skew (>= the 8-line hot-frame span) puts each warp's frame
+    #        in disjoint sets.
     csrr t0, 0xC00             # warp_id
     csrr t1, 0xC01             # lane_id
     slli t0, t0, 15           # warp_id * 32768
@@ -52,6 +58,9 @@ _start:
     sub  tp, tp, t0           # - warp_id*32768
     add  tp, tp, t1           # + lane_id*4
     addi tp, tp, -128         # - 128 (the (k+1) bias; top 128 B per block unused)
+    csrr t0, 0xC00             # warp_id (t0 is dead here; re-read, it was clobbered above)
+    slli t0, t0, 10            # warp_id * 1024
+    sub  tp, tp, t0            # - warp_id*1024 (per-warp set-skew; see comment above)
 
     # --- 2. Zero .bss (warp-uniform addresses; idempotent across lanes) --------
     la   t0, __bss_start

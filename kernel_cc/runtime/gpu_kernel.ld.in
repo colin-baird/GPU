@@ -11,6 +11,12 @@
  *   DMEM [0x03F00000,   0x03FC0000)     .rodata/.data/.bss      (kernel constants+globals)
  *   DMEM [0x03FC0000,   0x04000000)     per-lane stacks         (8*32*1KB = 256 KB)
  *
+ * The interleaved spill arena (tools/spill_interleave_pass.py) applies a
+ * per-warp set-skew: warp w's arena base is dropped an extra w*1024 B (crt0
+ * step 1c). Warp nw-1's window can therefore dip (MAX_WARPS-1)*1024 = 7168 B
+ * below the stack region bottom (0x03FC0000) into the top of kernel-data DMEM;
+ * the ASSERT below keeps the highest kernel-data symbol clear of that dip.
+ *
  * The ELF loader routes a segment to instruction BRAM iff vaddr < instr_mem_end,
  * else to data memory. A `lw` reads data memory, NOT instruction BRAM, so any
  * .rodata the compiler emits (read by load instructions) MUST live high in DMEM,
@@ -58,3 +64,9 @@ SECTIONS
 
     /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame) *(.riscv.attributes) }
 }
+
+/* Per-warp set-skew guard: crt0 drops warp w's interleaved spill arena an extra
+   w*1024 B, so warp MAX_WARPS-1's window dips up to (MAX_WARPS-1)*1024 =
+   7*1024 = 7168 B below the stack region bottom (0x03FC0000). Keep the top of
+   kernel data clear of that worst-case dip. */
+ASSERT(__bss_end <= 0x03FC0000 - 7168, "kernel data overruns the per-warp skewed spill arena (needs 7168 B clear below 0x03FC0000)")

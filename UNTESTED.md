@@ -42,3 +42,9 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **What changed:** The 64×128 re-tile gives the kernel two staging paths: the line-aligned fast path (n_blocks==4, i.e. num_warps 4/8 — the benchmarked configs) and a general per-unit path for num_warps 1–3. The bench also gained shape/warp-count validation (accepts {1,2,3,4,8}, rejects 5–7; M % 32·m_bands, N % 32·n_blocks, K % 64).
 - **Why untested:** deferred — the general path and the validation rejections were verified by hand (implementor ran nw=1/2/3 at legal shapes bit-exact, and confirmed the nw=5/6/7 rejection message), but no ctest-registered case exercises them; the registered bench runs the default 8-warp shape only.
 - **Test priority:** medium
+
+## Skew-dip linker ASSERT (negative case)
+- **Date:** 2026-07-22
+- **What changed:** `gpu_kernel.ld.in` gained `ASSERT(__bss_end <= 0x03FC0000 - 7168, ...)` guarding the per-warp arena set-skew's worst-case dip (warp 7's arena extends 7 KB below the stack region into top-of-DMEM headroom).
+- **Why untested:** the assert's *passing* side is exercised by every kernel link; the *failing* side (a kernel whose .bss grows into the reserved 7 KB) has no negative link test — CTest has no expect-link-failure harness. Priority low: the assert is declarative and fires loudly at build time.
+- **Commit:** (stage A of project-plans/evenly-lining-egret.md)

@@ -569,13 +569,23 @@ cache lines** — a spill would cost roughly **32× a recompute**.
 `add_gpu_kernel()` runs an automatic assembly pass
 (`tools/spill_interleave_pass.py`) *before* the divergence pass that
 reinterprets each warp's 32 KB stack block as an **interleaved arena**: virtual
-stack word *k* of lane *l* lives at `T_w − (k+1)*128 + l*4`, so all 32 lanes'
-copies of one slot form a single 128-byte line. Every `off(sp)` spill/reload is
-rewritten to be relative to a reserved cursor register (`tp`, the physical
-address of the word at virtual `sp`; `gp` is scratch), leaving `sp` as a dead
-virtual pointer. A **uniform** spill then coalesces to **one** cache line
+stack word *k* of lane *l* (warp *w*) lives at
+`T_w − w*1024 − (k+1)*128 + l*4` (with `T_w = __stack_top − w*32768`), so all 32
+lanes' copies of one slot form a single 128-byte line. Every `off(sp)`
+spill/reload is rewritten to be relative to a reserved cursor register (`tp`, the
+physical address of the word at virtual `sp`; `gp` is scratch), leaving `sp` as a
+dead virtual pointer. A **uniform** spill then coalesces to **one** cache line
 instead of 32. `crt0` initialises `tp` and the linker aligns `__stack_top` to
 128 B; the ABI is otherwise unchanged.
+
+The `− w*1024` term is a **per-warp set-skew**. The warp stack stride 32768 is
+congruent to 0 modulo the direct-mapped L1's set span, so without the skew every
+warp's copy of spill slot *k* aliases to the *same* cache set — round-robin
+warp execution then thrashes that set at ~100% miss regardless of L1 capacity.
+Skewing each warp's arena base down by `w*1024` (≥ the 8-line hot-frame span)
+lands the warps' frames in disjoint sets, converting those cross-warp
+conflict misses into hits. The skew is a pure `tp`-init change in `crt0`; the
+rewrite rules stay `tp`-relative and unchanged.
 
 **When the pass bails, the 32× cost returns.** The rewrite is
 **all-or-nothing per translation unit** and only sound when no frame slot's
