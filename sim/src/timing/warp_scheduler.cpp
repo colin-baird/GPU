@@ -247,15 +247,18 @@ void WarpScheduler::evaluate() {
 
         // TWAIT gate (spec sec 2.5, 4.3): a per-warp issue-stage gate on the
         // warp's OWN outstanding-tensor counter, distinct from the TMEMRD
-        // interlock above. v1 requires decoded.imm == 0 (the decoder rejects
-        // a nonzero TWAIT as INVALID), so this is always a full producer-side
-        // drain; the imm read here future-proofs for a reserved nonzero
-        // wait_group(N) variant. Placed before the combined issue gate below
-        // (TWAIT's target_unit is SYSTEM, which the gate never blocks) so a
-        // TWAIT-blocked warp is diagnosed distinctly rather than falling
-        // through to READY_NOT_SELECTED.
+        // interlock above. decoded.imm is the UNSIGNED 12-bit wait threshold
+        // (wait_group(N), spec sec 2.5): the warp is held while its own
+        // outstanding-tensor counter is strictly greater than the threshold,
+        // and issues once the counter is <= threshold. imm == 0 is the
+        // full-drain case (the original TWAIT behavior, bit-for-bit). The
+        // counter is a uint8_t so it promotes cleanly against the threshold.
+        // Placed before the combined issue gate below (TWAIT's target_unit is
+        // SYSTEM, which the gate never blocks) so a TWAIT-blocked warp is
+        // diagnosed distinctly rather than falling through to
+        // READY_NOT_SELECTED.
         if (decoded.type == InstructionType::TWAIT) {
-            const uint8_t threshold = static_cast<uint8_t>(decoded.imm);
+            const uint32_t threshold = static_cast<uint32_t>(decoded.imm);
             if (scoreboard_ != nullptr &&
                 scoreboard_->current_outstanding_tensor(w) > threshold) {
                 stats_.twait_stall_cycles++;

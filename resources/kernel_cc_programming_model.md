@@ -291,6 +291,17 @@ tile a still-outstanding TMMA might still be streaming from needs an explicit
 iteration's restaging `gpu_shst`s (see `gemv_kernel.c`'s and
 `matmul_shared_kernel.c`'s inner loops).
 
+`gpu_twait_group(n)` is the **partial-drain** variant: it holds the warp only
+while its outstanding-tensor counter is `> n`, so it releases with up to `n` of
+this warp's tensor ops still in flight (`gpu_twait_group(0)` is exactly
+`gpu_twait()`). The canonical use is double-buffered pipelining: issue the
+current round's `BATCH`-op TMMA batch, then `gpu_twait_group(BATCH)` to wait for
+all *prior* rounds to finish while the current round's batch keeps running —
+overlapping tensor compute with the next round's staging instead of draining to
+zero every round. Because it observes only the issuing warp's own counter, it
+is not a cross-warp rendezvous; cross-warp handoff still uses the
+`gpu_twait()` + `__syncthreads()` idiom.
+
 **TMEM rows are base-relative literals — the set-once dispatch pattern.**
 `row` is encoded directly into the instruction's 12-bit immediate field, so it
 cannot be computed from `gpu_warp_id()` at runtime. `gpu.h`'s tensor
@@ -471,7 +482,8 @@ unchanged; you only need the full `emit` image once a kernel actually calls
 | `gpu_tmemrd(row)` | `lane c <- tmem[row][c]`; auto-interlocked, ordinary GPRF writeback | yes |
 | `gpu_tmemz(row)` | `tmem[row][*] <- 0`; enqueue, async | yes |
 | `gpu_tmemld(addr, row)` | `tmem[row][c] <- smem_word(addr+4c)`; enqueue, async | yes |
-| `gpu_twait()` | stall until this warp's outstanding-tensor counter is 0 | — |
+| `gpu_twait()` | stall until this warp's outstanding-tensor counter is 0 (a full drain) | — |
+| `gpu_twait_group(n)` | stall while this warp's outstanding-tensor counter is `> n`, releasing with up to `n` of its own tensor ops still in flight; `gpu_twait_group(0)` == `gpu_twait()` | `n` yes |
 | `gpu_shld(base, imm)` / `gpu_shst(val, base, imm)` | shared-memory load/store | `imm` yes |
 | `__syncthreads()` / `gpu_barrier()` | all-resident-warp barrier | — |
 | `gpu_tlookup(base, imm)` | nonlinear-function table read | `imm` yes |

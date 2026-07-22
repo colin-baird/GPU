@@ -38,8 +38,9 @@ static constexpr uint32_t FUNCT3_TMEMRD  = 0x2;
 // TMEMZ imm12: tmem[imm12][c] <- 0 for c in 0..31 (full-row overwrite, rides
 // the tensor orchestrator FIFO).
 static constexpr uint32_t FUNCT3_TMEMZ   = 0x3;
-// TWAIT imm12: issuing warp stalls until its outstanding-tensor counter <=
-// imm12. v1 requires imm12 == 0 (decodes as INVALID otherwise); consumed at
+// TWAIT imm12: issuing warp stalls while its outstanding-tensor counter is >
+// imm12, and issues once it is <= imm12. imm12 is an unsigned 12-bit wait
+// threshold (wait_group(N)); imm12 == 0 is the full-drain case. Consumed at
 // issue like BARRIER, never dispatched.
 static constexpr uint32_t FUNCT3_TWAIT   = 0x4;
 // SETRPC/JOIN: warp-divergence reconvergence control (spec sec 2.6). These are

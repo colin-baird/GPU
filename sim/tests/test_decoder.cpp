@@ -341,16 +341,39 @@ TEST_CASE("Decoder: TWAIT imm=0 is valid, issue-consumed on SYSTEM", "[decoder][
     REQUIRE(d.imm == 0);
 }
 
-TEST_CASE("Decoder: TWAIT with nonzero imm is INVALID (v1 requires imm=0)",
+TEST_CASE("Decoder: TWAIT nonzero imm decodes as an unsigned wait_group threshold",
           "[decoder][tensor]") {
-    // Spec §2.5: v1 requires imm12 == 0; reserved for a future partial
-    // wait_group(N). Any nonzero value must decode as illegal.
-    REQUIRE(Decoder::decode(i_type(1, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(i_type(-1, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(i_type(4095, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR)).type
-            == InstructionType::INVALID);
+    // Spec §2.5 (revised): imm12 is an UNSIGNED 12-bit wait threshold
+    // (wait_group(N)). A nonzero value is legal and decodes as TWAIT with
+    // d.imm carrying the zero-extended 12-bit threshold. The instruction is
+    // still issue-consumed on SYSTEM with no operands or GPRF write.
+    auto d1 = Decoder::decode(i_type(1, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR));
+    REQUIRE(d1.type == InstructionType::TWAIT);
+    REQUIRE(d1.target_unit == ExecUnit::SYSTEM);
+    REQUIRE(d1.has_rd == false);
+    REQUIRE(d1.num_src_regs == 0);
+    REQUIRE(d1.imm == 1);
+
+    // Top of the imm12 range decodes as the exact unsigned value 4095.
+    auto d_max = Decoder::decode(i_type(4095, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR));
+    REQUIRE(d_max.type == InstructionType::TWAIT);
+    REQUIRE(d_max.imm == 4095);
+
+    // A sign-bit-set encoding (imm[11] == 1) must be ZERO-extended (masked to
+    // 0xFFF), not sign-extended: a threshold is unsigned. The i_type helper
+    // masks its argument to 12 bits, so imm = -1 places 0xFFF in the field;
+    // imm_i() would sign-extend that to -1, but the decoder masks it back to
+    // 0xFFF = 4095. A regression to sign-extension would surface here as a
+    // negative d.imm (which, promoted against the unsigned counter in the
+    // scheduler, would make the gate never stall).
+    auto d_neg = Decoder::decode(i_type(-1, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR));
+    REQUIRE(d_neg.type == InstructionType::TWAIT);
+    REQUIRE(d_neg.imm == 4095);
+
+    // An isolated sign bit (imm field 0x800) masks to 2048, not a negative.
+    auto d_signbit = Decoder::decode(i_type(0x800, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR));
+    REQUIRE(d_signbit.type == InstructionType::TWAIT);
+    REQUIRE(d_signbit.imm == 2048);
 }
 
 TEST_CASE("Decoder: custom-0 (OP_TENSOR) reserved funct3 0x7 is invalid",

@@ -225,14 +225,30 @@ GPU_INLINE void gpu_set_tmem_base(int base) {
     __asm__ volatile(".insn i 0x5b, 0x1, x0, x0, %0" :: "i"(base) : "memory");
 }
 /* Stall the issuing warp until its own outstanding-tensor counter is 0 — a
- * full drain of every TMMA/TMEMLD/TMEMZ this warp has issued (v1 supports only
- * a full drain; the immediate is always 0). Needed before RESTAGING an SMEM
- * tile a still-outstanding TMMA might still be streaming from (the SMEM WAR
- * hazard) — NOT before gpu_tmemrd, which auto-interlocks on its own. The
- * standard per-k-tile idiom is: TMMA.LO, TMMA.HI, then TWAIT at the TOP of the
- * next iteration, immediately before that iteration's restaging SHSTs. */
+ * full drain of every TMMA/TMEMLD/TMEMZ this warp has issued (this is
+ * gpu_twait_group(0); use gpu_twait_group(N) for a partial wait_group drain).
+ * Needed before RESTAGING an SMEM tile a still-outstanding TMMA might still be
+ * streaming from (the SMEM WAR hazard) — NOT before gpu_tmemrd, which
+ * auto-interlocks on its own. The standard per-k-tile idiom is: TMMA.LO,
+ * TMMA.HI, then TWAIT at the TOP of the next iteration, immediately before that
+ * iteration's restaging SHSTs. */
 GPU_INLINE void gpu_twait(void) {
     __asm__ volatile(".insn i 0x0b, 0x4, x0, x0, 0" ::: "memory");
+}
+/* Partial drain (wait_group): stall the issuing warp WHILE its own
+ * outstanding-tensor counter is greater than N, releasing once at most N of
+ * this warp's TMMA/TMEMLD/TMEMZ ops remain outstanding. gpu_twait_group(0) is
+ * exactly gpu_twait() (full drain). The canonical use is double-buffered
+ * pipelining: issue round r's TMMA batch, then gpu_twait_group(BATCH) to wait
+ * for all PRIOR rounds to complete while round r's batch keeps running --
+ * overlapping tensor compute with the next round's staging instead of draining
+ * to zero every round. N is a COMPILE-TIME LITERAL (0..4095), encoded directly
+ * into the 12-bit immediate via the "i" constraint (same idiom as
+ * gpu_set_tmem_base); a non-constant argument fails to compile. Like
+ * gpu_twait() this only observes the issuing warp's OWN counter -- cross-warp
+ * handoff still needs the gpu_twait() + __syncthreads() idiom. */
+GPU_INLINE void gpu_twait_group(int n) {
+    __asm__ volatile(".insn i 0x0b, 0x4, x0, x0, %0" :: "i"(n) : "memory");
 }
 
 /* ---------------------------------------------------------------------------

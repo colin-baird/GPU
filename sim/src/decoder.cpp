@@ -296,20 +296,20 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.tmem_row = tmem_row12;
                 break;
             case isa::FUNCT3_TWAIT:
-                // TWAIT imm12: issuing warp stalls until its outstanding-tensor
-                // counter <= imm12. v1 requires imm12 == 0; nonzero is ILLEGAL
-                // (reserved for a future partial wait_group(N)). Consumed at
-                // issue like BARRIER — no operands, no GPRF write, no unit
-                // dispatch.
-                d.imm = isa::imm_i(instruction);
-                if (d.imm != 0) {
-                    d.type = InstructionType::INVALID;
-                    break;
-                }
+                // TWAIT imm12: issuing warp stalls while its outstanding-tensor
+                // counter is > imm12, and is consumed at issue once the counter
+                // is <= imm12. imm12 is an UNSIGNED 12-bit wait threshold
+                // (wait_group(N)); imm12 == 0 is the full-drain case (backward
+                // compatible with the original TWAIT). Store the zero-extended
+                // raw 12-bit immediate (a threshold is never sign-extended),
+                // mirroring the TMEM row field. Consumed at issue like BARRIER —
+                // no operands, no GPRF write, no unit dispatch.
                 d.type = InstructionType::TWAIT;
                 d.target_unit = ExecUnit::SYSTEM;
                 d.has_rd = false;
                 d.num_src_regs = 0;
+                d.imm = static_cast<int32_t>(
+                    static_cast<uint32_t>(isa::imm_i(instruction)) & 0xFFFu);
                 break;
             case isa::FUNCT3_SETRPC:
                 // SETRPC <label>: arm the per-warp reconvergence PC; only a
