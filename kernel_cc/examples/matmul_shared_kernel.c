@@ -16,38 +16,57 @@
  *     shared body then names base-relative literal rows 0..31. At the default
  *     8 warps x 32 rows (256) exactly fills the 256-row TMEM.
  *   - Arithmetic intensity. Fixing the 8,192-accumulator TMEM area and
- *     minimizing waste-weighted perimeter M_t*w_A + N_t*w_B (w_A = 128/K_s = 2,
- *     w_B = 1 at N_t >= 128) gives N_t = 2*M_t -> 64x128, AI_eff = 8192/256 =
- *     32 (~29 with C write-through) vs 9.7 for the old 128x32 tile. Per K_s=64
- *     round the SM streams A 64 lines + B 64 lines = 16 KB for 524,288 MACs
- *     (~8 B/cyc required, deep under the 21.3 B/cyc DDR3-800 wall).
+ *     minimizing waste-weighted perimeter M_t*w_A + N_t*w_B (w_A = 1 via
+ *     full-line A staging, w_B = 1 at N_t >= 128) gives N_t = 2*M_t -> 64x128,
+ *     AI_eff = M_t*N_t/(M_t*w_A + N_t*w_B) = 8192/192 = 42.7 (~35 at the K=768
+ *     bench shape once C write-through traffic is counted) vs 32 for the old
+ *     half-line-A tile (w_A = 2). Averaged over a
+ *     round the SM streams A 32 lines + B 64 lines = 96 DRAM lines / 524,288
+ *     MACs (~8 B/cyc required, deep under the 21.3 B/cyc DDR3-800 wall).
  *
- * SMEM MAP (per parity, at 8 warps):
- *   - A strips: one per m_band, 32 rows x 64 K-bytes = 2,048 B each, laid out
- *     as 8 contiguous 256 B tiles (2 M-row-groups x 4 k-tiles; tile (mrg,kt) at
- *     mrg*1024 + kt*256, element [i][kk] at i*16 + kk). Shared-READ by the 4
- *     warps of the band; cooperatively STAGED by all warps.
- *   - B strips: one per n_block, 64 k-rows x 32 N-bytes = 2,048 B each, laid
- *     out as 4 tile-pairs (tile-pair kt at kt*512: LO 256 B then HI 256 B).
- *     Shared-READ by the 2 warps of the block; cooperatively STAGED by all.
- *   - Per parity = (m_bands + n_blocks) * 2,048 B = 12,288 B; double-buffered
- *     (parity stride = that), total 24,576 B <= 32,768 B scratchpad.
- *   Both A and B strips ride the SAME double-buffered parity region: each round
- *   stages the NEXT round's whole parity (all strips) after issuing its TMMAs,
- *   overlapping fetch with array streaming. One gpu_twait() + __syncthreads()
- *   collective drain per round (spec 2.5/9.1) proves the parity being
- *   overwritten has no un-streamed reader.
+ * FULL-LINE A STAGING (w_A -> 1). A is row-major with K-stride, so a K_s=64
+ * strip covers only the low OR high 64 K-bytes of A's 128-B cache line; staging
+ * per round re-fetched each A line twice (w_A = 2). Instead A is staged in whole
+ * 128-B lines (128 K-columns = one "super-strip") ONCE per TWO compute rounds:
+ * round 2j consumes the super-strip's low 64 K-columns, round 2j+1 the high 64.
+ * Each A line is fetched exactly once (w_A = 1). B keeps its per-round cadence.
  *
- * COOPERATIVE STAGING: 96 staging passes touching 128 DRAM lines/round (A: 32
- * two-line passes, B: 64 single-line passes) partitioned across the warps by
- * a stride-num_warps loop (12 passes/warp at 8 warps). Each pass is one
- * 32-lane global load + SMEM store; the
- * lane->(global,SMEM) swizzles (mm_stage_a / mm_stage_b) fold the tiled
- * destination so a row-major source needs no host-side transposition. B
- * staging is LINE-ALIGNED at the primary geometry (N_t = 128 B = one cache
- * line): each B pass reads one k-row's full 128 contiguous N-bytes across all
- * 4 n_block strips (w_B = 1), the move that realizes AI_eff = 32 — see
- * mm_stage_b for why per-n_block staging would fetch each line 4x.
+ * SMEM MAP (32,768 B, EXACTLY FULL at 8 warps): two independently ping-ponged
+ * regions with decoupled parities.
+ *   - A region [0, 16,384): two A-parities of 8,192 B each. A parity holds one
+ *     64-row x 128-K super-strip = 2 bands x (2 M-row-groups x 8 k-tiles); band
+ *     mb at mb*4096, split into a low half [+0,+2048) (k-tiles 0..3, K-cols
+ *     0..63) and a high half [+2048,+4096) (k-tiles 4..7, K-cols 64..127), each
+ *     laid out mrg*1024 + kt4*256, element [i][kk] at i*16 + kk. A parity flips
+ *     per super-strip (every 2 rounds). Shared-READ by a band's 4 warps;
+ *     cooperatively STAGED by all warps.
+ *   - B region [16,384, 32,768): two B-parities of 8,192 B each. A parity holds
+ *     n_blocks B strips (64 k-rows x 32 N-bytes = 2,048 B, strip nb at nb*2048,
+ *     laid out as 4 tile-pairs kt*512: LO 256 B then HI 256 B). B parity flips
+ *     per round. Shared-READ by a block's 2 warps; cooperatively STAGED by all.
+ *   The A and B parities are DECOUPLED (A every 2 rounds, B every round); both
+ *   parity selectors are recomputed from the round index kb (no ping-pong state
+ *   in the round loop). The next super-strip's A / next round's B are staged
+ *   after this round's TMMAs, overlapping fetch with array streaming. ONE
+ *   gpu_twait() + __syncthreads() collective drain per round (spec 2.5/9.1)
+ *   covers both stagings' cross-warp visibility and the overwrite hazard (see
+ *   the round-loop invariant comment in kernel_main).
+ *
+ * COOPERATIVE STAGING: partitioned across the warps by a stride-num_warps loop.
+ * B: 64 single-line passes/round (8 passes/warp at 8 warps). A: 64 full-line
+ * passes per super-strip (8 passes/warp at 8 warps), issued on even rounds only.
+ * Each pass is one 32-lane global load + SMEM store; the lane->(global,SMEM)
+ * swizzles (mm_stage_a / mm_stage_b) fold the tiled destination so a row-major
+ * source needs no host-side transposition. Both A and B staging are LINE-ALIGNED
+ * at the primary geometry: an A pass reads one M-row's full 128 contiguous
+ * K-bytes (w_A = 1); a B pass reads one k-row's full 128 contiguous N-bytes
+ * across all 4 n_block strips (w_B = 1) — the moves that realize AI_eff = 42.7.
+ *
+ * RAGGED K-TAIL: K % 64 == 0 is the contract. When K % 128 == 64 the last
+ * super-strip is a HALF (64 K-columns, one round): floor(K/128) full-line
+ * super-strips are staged by mm_stage_a, then one trailing half-line strip by
+ * mm_stage_a_half (into the low half of its parity; the high half is never
+ * read). Only that epilogue strip differs — the main loop is a single path.
  *
  * Host-side validation (matmul_shared_cc_bench.cpp) guarantees:
  *   num_warps in {1,2,3,4,8},  M % (32*m_bands) == 0,
@@ -65,21 +84,64 @@
 
 #define GPU_NOINLINE static __attribute__((noinline))
 
-/* Cooperative A staging: stage all m_bands A strips of one K_s=64 round into
- * parity base `dst`. The strip lands as 8 contiguous 256 B tiles
- * (mrg*1024 + kt*256), the row-major 16x16 layout TMMA streams.
+/* Cooperative FULL-LINE A staging: stage one 64-row x 128-K super-strip (all
+ * m_bands, both K-halves) into A-parity base `dst`; `kb` is the super-strip's
+ * base K-column. Each pass reads one M-row's full 128 contiguous K-bytes (one
+ * cache line, w_A = 1) with all 32 lanes (lane l -> K-cols 4l..4l+3) and folds
+ * it into the tiled super-strip: band mb at mb*4096, K-half h = (K-col>>6) at
+ * h*2048, k-tile-in-half kt4 at kt4*256, element [i][kk] at i*16 + kk. Round 2j
+ * later reads the low half (h=0), round 2j+1 the high half (h=2048).
  *
- * HOT PATH (n_blocks == 4, num_warps 4 or 8). The 32 A-passes are split into
- * CONTIGUOUS 4-pass blocks — warp `warp` owns passes [4*warp, 4*warp+4), a run
- * of 4 row-pairs that stays inside ONE band (mb = warp>>2) and ONE M-row-group
- * (mrg constant). Contiguity makes both the global source and the tiled SMEM
- * dest linear: the per-round base (g0/d0, one multiply for g0) is hoisted out of
- * the pass sequence, and each pass advances g by 2*K (next row-pair) and d by
- * 32 B (next tile row-pair) by CONSTANT increment — no per-pass multiply, no
- * per-pass bit-slicing. The cursor-tie asm keeps g/d one register apiece.
- * General n_blocks<4 (num_warps 1/2/3) uses the per-pass stride partition. */
+ * HOT PATH (n_blocks == 4, num_warps 4 or 8): exactly 8 full-line passes/warp.
+ * Warp `warp` owns the CONTIGUOUS super-strip rows [8*warp, 8*warp+8), a run
+ * that stays inside ONE band and ONE M-row-group (mb, mrg constant), so the
+ * global source and tiled dest are linear: g0/d0 are hoisted (one multiply for
+ * g0), and each pass advances g by K (next M-row) and d by 16 B (next tile row)
+ * by CONSTANT increment — no per-pass multiply or bit-slicing. The cursor-tie
+ * asm keeps g/d one register apiece. General n_blocks<4 (num_warps 1/2/3,
+ * m_bands == 1, 32 rows) uses the per-row stride partition. */
 GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
                            uint32_t kb, uint32_t dst) {
+    const uint32_t l = gpu_lane_id();
+    const uint32_t warp = gpu_warp_id();
+    const uint32_t nw = gpu_num_warps();
+    const uint32_t lane_g = l << 2;                     /* K-col 4l of the line */
+    const uint32_t lane_d = ((l >> 4) << 11) +          /* K-half h: 2048 */
+                            (((l >> 2) & 3u) << 8) +     /* k-tile-in-half: 256 */
+                            ((l & 3u) << 2);             /* word in tile row */
+    if (nw >= 4u) {                         /* n_blocks == 4 */
+        const uint32_t row0 = warp << 3;    /* super-strip rows [8w, 8w+8) */
+        uint32_t g = a_base + (m_row + row0) * k + kb + lane_g;
+        uint32_t d = dst + ((warp >> 2) << 12) +        /* band mb: 4096 */
+                     (((warp >> 1) & 1u) << 10) +       /* M-row-group mrg: 1024 */
+                     ((warp & 1u) << 7) + lane_d;       /* i0 = 8*(w&1): *16 */
+        __asm__("" : "+r"(g), "+r"(d));
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            gpu_shst(gpu_load_u32(g), d, 0);
+            g += k;
+            d += 16u;
+            __asm__("" : "+r"(g), "+r"(d));
+        }
+        return;
+    }
+    /* nw < 4u here (nw >= 4u returned above): m_bands == 1, 32 full-line rows. */
+    for (uint32_t grow = warp; grow < 32u; grow += nw) {
+        const uint32_t g = a_base + (m_row + grow) * k + kb + lane_g;
+        const uint32_t d = dst + (((grow >> 4) & 1u) << 10) +
+                           ((grow & 15u) << 4) + lane_d;
+        gpu_shst(gpu_load_u32(g), d, 0);
+    }
+}
+
+/* Ragged-K tail: stage a HALF super-strip (64 K-columns = k-tiles 0..3) into
+ * the LOW half of A-parity base `dst`; `kb` is the strip's base K-column. Used
+ * once per output tile when K % 128 == 64 (the trailing strip); the high half
+ * of that parity is never read. The destination layout is identical to the low
+ * half mm_stage_a produces, so MM_TMMA8 reads it the same way. This is the
+ * former half-line staging (16-lane 64-B half-line passes), with the band
+ * stride bumped from the old 2,048-B strip to the 4,096-B super-strip band. */
+GPU_INLINE void mm_stage_a_half(uint32_t a_base, uint32_t m_row, uint32_t k,
+                                uint32_t kb, uint32_t dst) {
     const uint32_t l = gpu_lane_id();
     const uint32_t warp = gpu_warp_id();
     const uint32_t nw = gpu_num_warps();
@@ -92,7 +154,7 @@ GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
         const uint32_t mrg = q >> 1;        /* M-row-group (0 or 1) */
         const uint32_t twok = k << 1;
         uint32_t g = a_base + (m_row + (mb << 5) + (q << 3)) * k + kb + lane_g;
-        uint32_t d = dst + (mb << 11) + (mrg << 10) +
+        uint32_t d = dst + (mb << 12) + (mrg << 10) +
                      ((((q & 1u) << 3) + lrow) << 4) + lane_d;
         __asm__("" : "+r"(g), "+r"(d));
         for (uint32_t j = 0u; j < 4u; ++j) {
@@ -111,14 +173,14 @@ GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
         const uint32_t rp = ap & 15u;
         const uint32_t sr = (rp << 1) + lrow;
         const uint32_t g = a_base + (m_row + (mb << 5) + (rp << 1)) * k + kb + lane_g;
-        const uint32_t d = dst + (mb << 11) + ((sr >> 4) << 10) +
+        const uint32_t d = dst + (mb << 12) + ((sr >> 4) << 10) +
                            ((sr & 15u) << 4) + lane_d;
         gpu_shst(gpu_load_u32(g), d, 0);
     }
 }
 
-/* Cooperative B staging: stage all n_blocks B strips of one round into parity
- * base `dst` (B strips start after the m_bands A strips). B strips land as 4
+/* Cooperative B staging: stage all n_blocks B strips of one round into B-parity
+ * base `dst` (strip nb at nb*2048 within the B region). B strips land as 4
  * tile-pairs (kt*512, LO then HI), each a row-major 16x16 tile TMMA streams.
  *
  * HOT PATH (n_blocks == 4, num_warps 4 or 8) — LINE-ALIGNED + CONTIGUOUS. The
@@ -146,7 +208,7 @@ GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
                                 (((l & 7u) >> 2) << 8) + /* LO/HI half */
                                 ((l & 3u) << 2);         /* word in tile row */
         uint32_t g = b_base + (kb + kr0) * n + n_col + (l << 2);
-        uint32_t d = dst + (m_bands << 11) + ((kr0 >> 4) << 9) +
+        uint32_t d = dst + ((kr0 >> 4) << 9) +
                      ((kr0 & 15u) << 4) + lane_d;
         __asm__("" : "+r"(g), "+r"(d));
         for (uint32_t blk = rpw >> 2; blk != 0u; --blk) { /* rpw is 8 or 16 */
@@ -158,7 +220,6 @@ GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
         return;
     }
     const uint32_t n_blocks = nw;
-    const uint32_t a_region = 2048u;  /* m_bands == nw/n_blocks == 1 in this (nw < 4) path */
     const uint32_t lane_g = (l >> 3) * n + ((l & 7u) << 2);
     const uint32_t lane_d = (((l & 7u) >> 2) << 8) + ((l >> 3) << 4) +
                             ((l & 3u) << 2);
@@ -167,7 +228,7 @@ GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
         const uint32_t nb = bu >> 4;
         const uint32_t u = bu & 15u;
         const uint32_t g = b_base + (kb + (u << 2)) * n + n_col + (nb << 5) + lane_g;
-        const uint32_t d = dst + a_region + (nb << 11) + ((u >> 2) << 9) +
+        const uint32_t d = dst + (nb << 11) + ((u >> 2) << 9) +
                            ((u & 3u) << 6) + lane_d;
         gpu_shst(gpu_load_u32(g), d, 0);
     }
@@ -277,34 +338,66 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
     register uint32_t k      asm("s6") = k_a;
     register uint32_t m_row  asm("s7");
     register uint32_t n_col  asm("s8");
-    const uint32_t stride = (m_bands + n_blocks) << 11;  /* parity stride (B) */
-    const uint32_t a_off  = mb << 11;                    /* warp A strip @ parity */
-    const uint32_t b_off  = (m_bands + nb) << 11;        /* warp B strip @ parity */
+    const uint32_t a_off = mb << 12;   /* warp A band @ super-strip (4096 B) */
+    const uint32_t b_off = nb << 11;   /* warp B strip @ B parity (2048 B) */
 
     for (m_row = 0u; m_row < m; m_row += m_t) {
         for (n_col = 0u; n_col < n; n_col += n_t) {
             mm_tmemz();
 
-            /* Cooperative K-strip loop. Both A and B strips ride the double-
-             * buffered parity region: stage round r+1 into the other parity
-             * while TMMA(r) streams the current one. The twait + __syncthreads()
-             * at the top of each round drains everyone's round r-1 TMMAs and
-             * publishes round r's staged strips. `cur` toggles between parity
-             * base 0 and `stride` via `cur = stride - cur`. */
-            uint32_t cur = stride;
+            /* Cooperative K-strip loop with DECOUPLED double buffers.
+             *   SMEM: A region [0,16384) = 2 A-parities x 8192 B super-strips;
+             *         B region [16384,32768) = 2 B-parities x 8192 B (4 strips).
+             * A parity flips per 128-K super-strip (every 2 rounds), B parity
+             * per round; both selectors are recomputed from the round index kb,
+             * so NO ping-pong state is carried across the loop:
+             *   A parity base = (kb & 128) << 6          -> 0    or 8192
+             *   A K-half off  = (kb & 64)  << 5          -> 0    or 2048
+             *   B parity base = 16384 + ((kb & 64) << 7) -> 16384 or 24576
+             * BARRIER INVARIANT (one twait + __syncthreads per round). The
+             * barrier atop round r drains every warp's round r-1 TMMAs. That
+             * (a) frees the B parity round r+1 overwrites [last read at r-1],
+             * and (b) on even rounds frees the A parity super-strip j+1
+             * overwrites [that parity was last read by super-strip j-1 at rounds
+             * 2j-2/2j-1, drained here]. A super-strip staged on round 2j is not
+             * read until round 2j+2 -- two barriers later, so it is visible; B
+             * staged on round r is read on round r+1, one barrier later. Thus a
+             * single barrier per round covers BOTH stagings; no second barrier
+             * is added despite the decoupled cadence. */
             gpu_twait();      /* drain own TMEMZs */
-            __syncthreads();  /* all drained -> parity 0 dead */
-            mm_stage_a(a_base, m_row, k, 0u, stride - cur);
-            mm_stage_b(b_base, n_col, n, 0u, stride - cur);
+            __syncthreads();  /* all drained -> parity-0 buffers dead */
+            /* Prologue: super-strip 0 -> A parity 0, round-0 B -> B parity 0. */
+            if (k >= 128u) {
+                mm_stage_a(a_base, m_row, k, 0u, 0u);
+            } else {
+                mm_stage_a_half(a_base, m_row, k, 0u, 0u);
+            }
+            mm_stage_b(b_base, n_col, n, 0u, 16384u);
             for (uint32_t kb = 0u; kb < k; kb += 64u) {
                 gpu_twait();      /* drain OWN queued tensor ops */
                 __syncthreads();  /* all drained round r-1; round r visible */
-                cur = stride - cur;
-                MM_TMMA8(cur + a_off,          cur + b_off, 0);
-                MM_TMMA8(cur + a_off + 1024u,  cur + b_off, 16);
+                const uint32_t a_cur =
+                    ((kb & 128u) << 6) + a_off + ((kb & 64u) << 5);
+                const uint32_t b_cur = 16384u + ((kb & 64u) << 7) + b_off;
+                MM_TMMA8(a_cur,          b_cur, 0);
+                MM_TMMA8(a_cur + 1024u,  b_cur, 16);
+                /* Stage next round's B (every round) into the other B parity. */
                 if (kb + 64u < k) {
-                    mm_stage_a(a_base, m_row, k, kb + 64u, stride - cur);
-                    mm_stage_b(b_base, n_col, n, kb + 64u, stride - cur);
+                    mm_stage_b(b_base, n_col, n, kb + 64u,
+                               16384u + (((kb + 64u) & 64u) << 7));
+                }
+                /* Stage next super-strip's A (even rounds only) into the other
+                 * A parity: full line, or a half-line for the ragged tail. */
+                if ((kb & 64u) == 0u) {
+                    const uint32_t s = kb + 128u;   /* next super-strip base K */
+                    if (s < k) {
+                        const uint32_t a_next = (s & 128u) << 6;
+                        if (k - s >= 128u) {
+                            mm_stage_a(a_base, m_row, k, s, a_next);
+                        } else {
+                            mm_stage_a_half(a_base, m_row, k, s, a_next);
+                        }
+                    }
                 }
             }
 

@@ -65,8 +65,9 @@ SECTIONS
     /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame) *(.riscv.attributes) }
 }
 
-/* Per-warp set-skew guard: crt0 drops warp w's interleaved spill arena an extra
-   w*1024 B, so warp MAX_WARPS-1's window dips up to (MAX_WARPS-1)*1024 =
-   7*1024 = 7168 B below the stack region bottom (0x03FC0000). Keep the top of
-   kernel data clear of that worst-case dip. */
+/* Skew-dip guard; see the memory-map comment at the top of this file for the
+   7168 B derivation (7168 encodes MAX_WARPS=8 — revisit if that grows). Guards
+   script-placed sections only: __bss_end is the last placed output section, so
+   a writable ORPHAN section (none exist under -ffreestanding today) would be
+   laid above it by ld's orphan heuristics, inside the reserved dip, unguarded. */
 ASSERT(__bss_end <= 0x03FC0000 - 7168, "kernel data overruns the per-warp skewed spill arena (needs 7168 B clear below 0x03FC0000)")

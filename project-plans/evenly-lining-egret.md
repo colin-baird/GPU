@@ -1,5 +1,28 @@
 # Plan: Arena Set-Skew, Then Full-Line A Staging — Closing the Stage-2 Gate Misses
 
+## STATUS — IMPLEMENTED 2026-07-22 (both fixes; all gates PASS)
+
+- **Fix 1 (arena set-skew): committed `af9f595`.** Prefill 437,204 → 425,881 cycles,
+  DRAM 3.98 → 3.50 MB, MAC/cyc 177.3, slope 124 — every gate met, reproducing the
+  scratch experiment exactly. Cross-bench: softmax_cc −2.8%, fused −2.7%, gemv −1.1%;
+  the three flat C benches shift only by the 3 added crt0 startup instructions
+  (verified zero tp accesses); `.S` benches byte-identical.
+- **Fix 2 (full-line A staging + ragged tail): committed with this STATUS update.**
+  Final prefill: **417,806 cycles / 2.86 MB / AI 26.4 / MAC-cyc 180.7 / slope 103.3**
+  — all six gates PASS (targets 420k / 3.0 / 24 / 178 / 105). Census invariants hold
+  (TMEMZ 32 / TMEMRD 32 / TMEMBASE 8 / TMMA 16); zero collateral on the other 14
+  benches; 67/67 regression; bit-exact at K ∈ {64…768} incl. K%128==64, nw {1,2,3,4,8}.
+  `.text` 3,100 → 3,592 B (tail path).
+- **Fable audit: all six soundness claims VERIFIED**, with corrections of record:
+  (a) the ec95a62-baseline census was SETRPC/JOIN **3/3**, not 2/2 — the new build's
+  2/2 is a *correct pruning* of a formerly taint-instrumented uniform branch, not
+  "unchanged"; (b) the executed hot path retains **~2 arena reloads/round average**
+  (`384(tp)` every round, `256/512(tp)` on even rounds) — L1 hits post-skew, matching
+  the ~1k residual misses; (c) skew "disjoint sets" holds for ≤8-line frames only —
+  re-derive before deepening frames; (d) ld ASSERT guards script-placed sections
+  only (orphan caveat now in the .ld comment); (e) spec §5.7 gained an explicit RTL
+  note: barrier release must wait for SHST drain (simulator gets this for free).
+
 **Follow-up to** `boldly-rebasing-heron.md` (see its STATUS block). Scoped replacement for
 that plan's Stage 3. **Rewritten twice:** (1) 2026-07-21 after the final-pass audit refuted
 the original "A half-line re-fetch" diagnosis; (2) 2026-07-22 after a directed experiment

@@ -41,10 +41,12 @@ constexpr uint32_t kSubTile = 32;       // per-warp sub-tile edge (M and N)
 constexpr uint32_t kKStrip = 64;        // cooperative K-strip round (4 k-tiles)
 constexpr uint32_t kMaxNBlocks = 4;     // n_blocks = min(num_warps, 4)
 constexpr uint32_t kABaseDefault = 0x00002000;
-// Cooperative staging footprint per parity = (m_bands + n_blocks) strips of
-// 2048 B, double-buffered. Worst case (8 warps: 2+4 strips) = 24 KB <= the
-// 32 KB (8192-word) scratchpad.
-constexpr uint32_t kStripBytes = 2048u;
+// SMEM layout (matmul_shared_kernel.c): two decoupled, independently ping-ponged
+// regions at fixed offsets -- A [0,16384) = 2 parities x 8192-B super-strips
+// (64 M-rows x 128 K-cols) and B [16384,32768) = 2 parities x 8192 B (n_blocks B
+// strips of 2,048 B each). The fixed 2*8192 (A) + 2*8192 (B) = 32 KB layout
+// is exactly full at 8 warps; smaller warp counts leave the regions partly used.
+constexpr uint32_t kSmemFootprintBytes = 32768u;   // 2x8192 A + 2x8192 B (fixed)
 
 // Warp grid derived from the resident-warp count (must match kernel_main).
 uint32_t n_blocks_for(uint32_t num_warps) {
@@ -212,12 +214,12 @@ Options parse_options(int argc, char* argv[]) {
         throw std::invalid_argument("--k must be a multiple of " +
                                     std::to_string(kKStrip));
     }
-    // Double-buffered cooperative staging footprint = 2 * (m_bands + n_blocks)
-    // strips of 2048 B must fit the 32 KB scratchpad. Worst case is 8 warps.
-    if (2u * (m_bands + n_blocks) * kStripBytes >
-        SimConfig{}.shared_mem_size_words * 4u) {
+    // The fixed decoupled A+B double-buffered layout (kSmemFootprintBytes) must
+    // fit the scratchpad. It is warp-count-independent (fixed region offsets) and
+    // exactly fills the default 32 KB at 8 warps.
+    if (kSmemFootprintBytes > SimConfig{}.shared_mem_size_words * 4u) {
         throw std::invalid_argument(
-            "warp grid staging footprint exceeds the shared scratchpad");
+            "staging footprint exceeds the shared scratchpad");
     }
     options.shape.recompute_bases();
 

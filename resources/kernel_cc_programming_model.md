@@ -366,23 +366,35 @@ masked half-stores.
 `matmul_shared_kernel.c` is the worked reference. It tiles an `M_t × N_t =
 64 × 128` SM output tile (`K_s = 64` K-strips) chosen to maximize arithmetic
 intensity against the 256-row TMEM: `AI_eff = M_t·N_t / (M_t·w_A + N_t·w_B) =
-8192/256 = 32` MAC/DRAM-byte (line-waste `w_A = 128/K_s = 2`, `w_B = 1` at
-`N_t ≥ 128`). The resident warps form an `n_blocks × m_bands` grid
-(`n_blocks = min(num_warps, 4)`, `m_bands = num_warps / n_blocks`; a 2×4 grid at
-8 warps); warp `w` owns grid cell `(w / n_blocks, w % n_blocks)` — a 32×32
-sub-tile of 1,024 accumulators in TMEM rows `32w…32w+31` (set-once base `32w`,
-so `rows_per_warp = 32`). The **SMEM map** per parity is `m_bands` A strips
-(32 M-rows × 64 K-bytes = 2,048 B, laid out as 8 contiguous 256 B tiles, shared-
-read by a band's warps) + `n_blocks` B strips (64 K-rows × 32 N-bytes = 2,048 B,
-laid out as 4 LO/HI tile-pairs, shared-read by a block's warps), double-buffered:
-`2·(m_bands + n_blocks)·2048 B` = 24 KB at 8 warps ≤ the 32 KB scratchpad. The
-key move for AI is **cooperative staging** — all warps partition the round's
-line-passes (96 at 8 warps: A 32 + B 64) rather than each warp staging its own
-operands, so every A/B strip is fetched from DRAM once per SM tile instead of
-once per warp. The host bench (`matmul_shared_cc_bench.cpp`) enforces the
-matching shape constraints: `num_warps ∈ {1,2,3,4,8}` (`num_warps %
-min(num_warps,4) == 0`), `M % (32·m_bands) == 0`, `N % (32·n_blocks) == 0`,
-`K % 64 == 0` (at 8 warps: `M % 64`, `N % 128`).
+8192/192 = 42.7` MAC/DRAM-byte (DRAM line-waste `w_A = 1` via full-line A
+staging, `w_B = 1` at `N_t ≥ 128`). The resident warps form an `n_blocks ×
+m_bands` grid (`n_blocks = min(num_warps, 4)`, `m_bands = num_warps / n_blocks`;
+a 2×4 grid at 8 warps); warp `w` owns grid cell `(w / n_blocks, w % n_blocks)` —
+a 32×32 sub-tile of 1,024 accumulators in TMEM rows `32w…32w+31` (set-once base
+`32w`, so `rows_per_warp = 32`). The **SMEM map** (32 KB, **exactly full** at
+8 warps) is two independently ping-ponged regions with **decoupled parities**:
+an A region `[0,16384)` of 2 parities × 8,192-B **super-strips** (64 M-rows ×
+128 K-columns; band `mb` at `mb·4096`, split into a low half `[+0,+2048)` =
+K-cols 0–63 and a high half `[+2048,+4096)` = K-cols 64–127, each `mrg·1024 +
+kt4·256`), and a B region `[16384,32768)` of 2 parities × 8,192 B (`n_blocks` B
+strips of 2,048 B, strip `nb` at `nb·2048`, 4 LO/HI tile-pairs). **Full-line A
+staging (`w_A → 1`):** A is row-major with K-stride, so a `K_s=64` strip is only
+the low or high 64 K-bytes of A's 128-B cache line — staging per round refetched
+each line twice. Instead A is staged in whole 128-B lines once per **two** rounds
+(round `2j` reads the super-strip's low half, `2j+1` the high half; A parity
+flips per super-strip, B parity per round — both selectors recomputed from the
+round index, no ping-pong state in the loop). The key move for AI is
+**cooperative staging** — all warps partition the passes (B 64 single-line
+passes/round; A 64 full-line passes/super-strip, i.e. 32/round averaged) rather
+than each warp staging its own operands, so every strip is fetched from DRAM once
+per SM tile. A **single** `gpu_twait()` + `__syncthreads()` per round covers both
+stagings despite the decoupled cadence. `K % 64 == 0` is the contract; when
+`K % 128 == 64` the trailing super-strip is a single half-line (64-K) tail round
+(`mm_stage_a_half`) — a tail path, not a dual staging path. The host bench
+(`matmul_shared_cc_bench.cpp`) enforces the matching shape constraints:
+`num_warps ∈ {1,2,3,4,8}` (`num_warps % min(num_warps,4) == 0`),
+`M % (32·m_bands) == 0`, `N % (32·n_blocks) == 0`, `K % 64 == 0` (at 8 warps:
+`M % 64`, `N % 128`).
 
 ### Shared memory and barriers
 
