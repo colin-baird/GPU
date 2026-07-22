@@ -2,7 +2,8 @@
 
 On-chip memory (M10K block) and DSP audit for the single-SM design, at the
 **post-capacity-migration defaults** (TMEM 256 rows / 32 KB, SMEM 8192 words /
-32 KB). This is the reference for "does the design still fit the DE-10 Nano?"
+32 KB, L1 256 lines / 32 KB). This is the reference for "does the design still
+fit the DE-10 Nano?"
 
 > **Caveat — read first.** Every M10K count here — and every DSP-block count
 > in the [DSP budget](#dsp-budget) section below — is an **estimate from
@@ -23,7 +24,7 @@ not MByte). Current per-structure estimate:
 | Structure | Geometry | Logical | M10K | Block util |
 |---|---|---|---|---|
 | GPRF | 32 banks × 256 words × 32b, 2R1W (2 replicas) | 32 KB | 64 | 100% |
-| L1 data | 32 lines × 128 B, 1024-bit extract width | 4 KB | 32 | 12% |
+| L1 data | **256** lines × 128 B, 1024-bit extract width | **32 KB** | 32 | **100%** |
 | SMEM | 32 banks × **256** words × 32b | **32 KB** | 32 | **100%** |
 | TMEM | 32 banks × **256** rows × 32b | **32 KB** | 32 | **100%** |
 | IMEM | 2048 × 32b | 8 KB | 8 | 100% |
@@ -56,7 +57,14 @@ The M10K geometry rules that make the migration free:
   bank minimum), so the second half was simply unused.
 - **Doubling either to 256 words/bank fills that unused half — zero additional
   blocks.** SMEM 16 → 32 KB and TMEM 128 → 256 rows both move from 50% to 100%
-  M10K utilization at the same 32 blocks apiece. This is the whole reason the
+  M10K utilization at the same 32 blocks apiece.
+- **The L1 data array is the same story, only more so.** Its 1024-bit extract
+  width forces 32 parallel blocks, each contributing 32 bits per line — so each
+  128 B line consumes one word in every block. At 32 lines (4 KB) the blocks
+  sat at 12% depth; growing to **256 lines (32 KB) fills all 256 words per
+  block at the same 32 M10K** — the direct-mapped index widens from 5 to 8
+  bits, the tag shrinks correspondingly, and no new comparators or ports are
+  added. This is the whole reason the
   64×128 re-tile (which needs 24 KB SMEM and 256 TMEM rows) carries no BRAM cost
   and why the previously-planned IMEM 8 → 16 KB bump (+8 M10K) was **retired** —
   `TMEMBASE` collapsed the duplicated warp arms, so `.text` no longer overflows

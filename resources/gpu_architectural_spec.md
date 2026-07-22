@@ -662,7 +662,7 @@ Each resident warp owns a dedicated **load gather buffer** that assembles the 32
 
 | Parameter         | Value                              |
 |-------------------|------------------------------------|
-| Size              | 4 KB (parameterizable)             |
+| Size              | 32 KB (parameterizable). Default 256 lines fills the L1 data array's 32 M10K blocks at their native ×32 depth (256 words/block) — the same zero-cost depth-fill argument as the SMEM/TMEM capacity migration; see the FPGA resource budget |
 | Associativity     | Direct-mapped                      |
 | Line size         | 128 bytes (fixed — `SimConfig::validate()` rejects any other value in Phase 1) |
 | Write policy      | Write-through + write-allocate     |

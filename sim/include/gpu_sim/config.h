@@ -46,7 +46,7 @@ struct SimConfig {
     uint32_t addr_gen_fifo_depth = 4;
 
     // Cache
-    uint32_t l1_cache_size_bytes = 4096;
+    uint32_t l1_cache_size_bytes = 32768;
     uint32_t cache_line_size_bytes = 128;
     uint32_t num_mshrs = 4;
     uint32_t write_buffer_depth = 4;
