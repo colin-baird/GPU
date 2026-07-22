@@ -45,19 +45,41 @@
  *     laid out as 4 tile-pairs kt*512: LO 256 B then HI 256 B). B parity flips
  *     per round. Shared-READ by a block's 2 warps; cooperatively STAGED by all.
  *   The A and B parities are DECOUPLED (A every 2 rounds, B every round); both
- *   parity selectors are recomputed from the round index kb (no ping-pong state
- *   in the round loop). The next super-strip's A / next round's B are staged
- *   after this round's TMMAs, overlapping fetch with array streaming. Each round
- *   uses the canonical wait_group DOUBLE-BUFFER pattern: issue batch r's 16
- *   TMMAs behind batch r-1 already in the orchestrator FIFO, gpu_twait_group(16)
- *   to retire batch r-1 while batch r streams, then two collective __syncthreads
- *   (a visibility barrier atop the round and a drain barrier before staging) —
- *   the array never drains to empty at a round boundary (spec 2.5/9.1; see the
- *   round-loop invariant comment in kernel_main).
+ *   parity selectors are recomputed from the round index kb XOR a per-tile
+ *   CONTINUITY PHASE (held in a_off/b_off bit 13), so NO ping-pong state is
+ *   carried in the round loop. The next super-strip's A / next round's B are
+ *   staged after this round's TMMAs, overlapping fetch with array streaming.
+ *   Each round uses the canonical wait_group DOUBLE-BUFFER pattern: issue batch
+ *   r's 16 TMMAs behind batch r-1 already in the orchestrator FIFO,
+ *   gpu_twait_group(16) to retire batch r-1 while batch r streams, then two
+ *   collective __syncthreads (a visibility barrier atop the round and a drain
+ *   barrier before staging) — the array never drains to empty at a round
+ *   boundary (spec 2.5/9.1; see the round-loop invariant comment in kernel_main).
+ *
+ * CROSS-TILE SOFTWARE PIPELINE (eliminates the tile-boundary array bubble). The
+ * LAST round's [drain barrier -> stage] slot stages nothing for the current
+ * tile, so it instead stages the NEXT (m,n) tile's round-0 A super-strip 0 +
+ * round-0 B, overlapping the current tile's epilog TMEMRD readback. So the next
+ * tile's round 0 finds its operands already staged and the array resumes without
+ * the former ~5k-cycle idle bubble. This is only safe because the parity
+ * sequence is made globally CONTINUOUS across tiles: the per-tile phase (toggled
+ * A by S&1, B by R&1, with S = ceil(K/128) super-strips and R = K/64 rounds)
+ * guarantees the parities the next tile's round 0 reads were last read within
+ * this tile at batch <= R-2, which the last round's drain barrier has globally
+ * drained. Without continuity, an odd S or odd R would restart the next tile on
+ * the parity the in-flight final batch is still reading (K=384: S=3), corrupting
+ * it. The COLD PROLOGUE (kernel_main, before the walk) seeds only tile 0; every
+ * later tile is seeded by its predecessor's cross-tile stage, so the walk body
+ * carries no per-tile prologue staging and no prologue barrier — the next tile's
+ * round-0 BARRIER_vis is the first barrier after all cross-tile staging and
+ * supplies the visibility ordering (see the kernel_main invariant for the full
+ * per-shape derivation of the <= R-2 bound and the barrier justification).
  *
  * COOPERATIVE STAGING: partitioned across the warps by a stride-num_warps loop.
  * B: 64 single-line passes/round (8 passes/warp at 8 warps). A: 64 full-line
- * passes per super-strip (8 passes/warp at 8 warps), issued on even rounds only.
+ * passes per super-strip (8 passes/warp at 8 warps), issued on even rounds
+ * within a tile (plus once on the last round for the next tile's super-strip 0,
+ * per the CROSS-TILE PIPELINE above).
  * Each pass is one 32-lane global load + SMEM store; the lane->(global,SMEM)
  * swizzles (mm_stage_a / mm_stage_b) fold the tiled destination so a row-major
  * source needs no host-side transposition. Both A and B staging are LINE-ALIGNED
@@ -81,7 +103,11 @@
  * (m,n)-walk state is PINNED to callee-saved registers, the staging swizzles are
  * rematerialized per call rather than held live, and the K-strip round loop is
  * kept free of un-inlined calls. Build with REQUIRE_SPILL_INTERLEAVE (a bail
- * fails the build).
+ * fails the build). The cross-tile pipeline adds a handful of walk-entry spill
+ * slots; most of them are lane-varying (not uniform), but that is harmless here
+ * — the interleave arena coalesces uniform and lane-varying spills alike, and
+ * these live only on the once-per-kernel entry/exit and cold per-tile paths, so
+ * the hot round loop stays spill-free.
  * ============================================================================ */
 #include "gpu.h"
 
@@ -237,6 +263,32 @@ GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
     }
 }
 
+/* Stage the A super-strip whose base K-column is `kb` into parity base `dst`,
+ * picking the full-line (mm_stage_a) vs half-line (mm_stage_a_half) path by the
+ * ONE half-line threshold: a strip is full iff it has >= 128 K-columns left
+ * (k - kb >= 128), else it is the ragged 64-K tail. Every A-staging site funnels
+ * through here so the threshold lives in exactly one place. */
+GPU_INLINE void mm_stage_a_auto(uint32_t a_base, uint32_t m_row, uint32_t k,
+                                uint32_t kb, uint32_t dst) {
+    if (k - kb >= 128u) {
+        mm_stage_a(a_base, m_row, k, kb, dst);
+    } else {
+        mm_stage_a_half(a_base, m_row, k, kb, dst);
+    }
+}
+
+/* Stage a tile's ROUND-0 operands: super-strip 0 (A) into parity base `a_dst`
+ * and the round-0 B strips into parity base `b_dst`, at SM-tile origin
+ * (m_row, n_col). Shared by tile 0's cold prologue and every later tile's
+ * last-round cross-tile stage (identical shape, different bases/parities). */
+GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
+                                uint32_t m_row, uint32_t n_col,
+                                uint32_t n, uint32_t k,
+                                uint32_t a_dst, uint32_t b_dst) {
+    mm_stage_a_auto(a_base, m_row, k, 0u, a_dst);
+    mm_stage_b(b_base, n_col, n, 0u, b_dst);
+}
+
 /* Zero the warp's 32 output TMEM rows, and read+store all 32 back out. Manually
  * unrolled (NOT a C for-loop over the row offset): `row` must be a literal at
  * each gpu_tmemz/gpu_tmemrd site (gpu.h hardware-truth 4). The per-warp base
@@ -349,8 +401,38 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
     register uint32_t k      asm("s6") = k_a;
     register uint32_t m_row  asm("s7");
     register uint32_t n_col  asm("s8");
-    const uint32_t a_off = mb << 12;   /* warp A band @ super-strip (4096 B) */
-    const uint32_t b_off = nb << 11;   /* warp B strip @ B parity (2048 B) */
+    /* A band / B strip within a parity, with the CONTINUITY PHASE folded into
+     * bit 13 (the 8192-B parity selector). a_off/b_off start at phase 0 for
+     * tile 0 and are XOR-advanced by S&1 / R&1 at each tile boundary (below),
+     * so the A/B parity SEQUENCE is globally continuous across SM tiles instead
+     * of restarting at parity 0 each tile. This is what makes cross-tile
+     * staging (staging tile t+1's round-0 buffers during tile t's last round)
+     * safe for every K%64==0 shape — see the CROSS-TILE PIPELINE note below.
+     * mb (bit 12) and the phase (bit 13) are disjoint bits, so a read XORs the
+     * per-round parity selector into bit 13 while the band in bit 12 is
+     * untouched; no new live round-loop state (a_off/b_off already existed). */
+    uint32_t a_off = mb << 12;   /* warp A band @ super-strip (4096 B) | phase<<13 */
+    uint32_t b_off = nb << 11;   /* warp B strip @ B parity  (2048 B) | phase<<13 */
+
+    /* COLD PROLOGUE (tile 0 only, phase 0): stage super-strip 0 -> A parity 0
+     * and round-0 B -> B parity 0, so tile 0's round 0 has operands staged.
+     * Every later tile's round-0 operands are instead staged by the PREVIOUS
+     * tile's last-round cross-tile step (below), so the steady-state (m,n) walk
+     * carries NO per-tile prologue staging and NO prologue barrier. Hoisting
+     * tile 0's staging here (rather than an in-walk first-tile branch) keeps the
+     * walk body branch-light. Visibility of these stores to tile 0's round-0
+     * TMMAs is provided by that round's BARRIER_vis (the first __syncthreads()
+     * that follows). mm_stage_round0 picks full vs half super-strip 0 internally
+     * (full when k>=128; half at k<128 == K==64). */
+    mm_stage_round0(a_base, b_base, 0u, 0u, n, k, 0u, 16384u);
+
+    /* Continuity-phase advance amounts. K-only, so walk-invariant and computed
+     * ONCE: A flips its parity sequence when the super-strip count S=ceil(K/128)
+     * is odd, B when the round count R=K/64 is odd. The single pair of locals is
+     * used at BOTH the cross-tile a_dst/b_dst construction and the post-epilog
+     * a_off/b_off advance, so the two can never drift bit-for-bit. */
+    const uint32_t a_ph = (((k + 127u) >> 7) & 1u) << 13;   /* (S&1) << 13 */
+    const uint32_t b_ph = ((k >> 6) & 1u) << 13;            /* (R&1) << 13 */
 
     for (m_row = 0u; m_row < m; m_row += m_t) {
         for (n_col = 0u; n_col < n; n_col += n_t) {
@@ -359,11 +441,14 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              *   SMEM: A region [0,16384) = 2 A-parities x 8192 B super-strips;
              *         B region [16384,32768) = 2 B-parities x 8192 B (4 strips).
              * A parity flips per 128-K super-strip (every 2 rounds), B parity
-             * per round; both selectors are recomputed from the round index kb,
-             * so NO ping-pong state is carried across the loop:
-             *   A parity base = (kb & 128) << 6          -> 0    or 8192
-             *   A K-half off  = (kb & 64)  << 5          -> 0    or 2048
-             *   B parity base = 16384 + ((kb & 64) << 7) -> 16384 or 24576
+             * per round. Both selectors are recomputed from kb XOR the tile's
+             * continuity phase held in a_off/b_off bit 13, so NO ping-pong state
+             * is carried across the loop:
+             *   A parity base = (a_off & 8192) ^ ((kb & 128) << 6)  -> 0 / 8192
+             *   A K-half off  = (kb & 64) << 5                      -> 0 / 2048
+             *   B parity base = (b_off & 8192) ^ ((kb & 64)  << 7)  -> 0 / 8192
+             * (the read below folds a_off's band into the A parity base for
+             * free: a_off ^ ((kb&128)<<6) yields band|parity in one XOR).
              *
              * WHY TWO BARRIERS PER ROUND. TWAIT watches ONLY the issuing warp's
              * own outstanding-tensor counter, but the A/B parities are read by
@@ -372,6 +457,11 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              *   - BARRIER_vis (atop the round): orders every warp's staging of
              *     round r (issued last round) BEFORE any warp's batch-r TMMA can
              *     reach the array, so a TMMA never reads a half-staged parity.
+             *     For round 0 it also orders the cross-tile / cold-prologue
+             *     staging of THIS tile's round-0 operands (it is the first
+             *     barrier after that staging), which is why the old per-tile
+             *     prologue barrier is gone (see the CROSS-TILE PIPELINE
+             *     paragraph below).
              *   - BARRIER_drain (before staging): gpu_twait_group(16) gives this
              *     warp the per-warp fact "my batch r-1 is done"; the barrier
              *     converts 8 such per-warp facts into the GLOBAL "all warps'
@@ -383,47 +473,80 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              *     drained here]. Neither barrier idles the array: batch r is
              *     already queued in the FIFO (issued above) when the drain wait
              *     runs, so the array streams batch r-1 then batch r across both
-             *     syncs instead of going empty at the round boundary. */
-            /* Prologue (round -1's staging step): super-strip 0 -> A parity 0,
-             * round-0 B -> B parity 0. mm_tmemz's 32 TMEMZs stay in flight (the
-             * first round's gpu_twait_group(16) drains them); the barrier here
-             * is the cross-tile BARRIER_drain — the previous tile's mm_epilog
-             * TMEMRDs already drained each warp's own TMMAs to 0, and this
-             * collective makes that global so parity 0 is free to overwrite. */
+             *     syncs instead of going empty at the round boundary.
+             *
+             * CROSS-TILE PIPELINE. The LAST round's [drain barrier -> stage]
+             * slot stages nothing for THIS tile (no next round), so it stages
+             * the NEXT tile's round-0 A super-strip 0 + round-0 B into the
+             * CONTINUITY parities, overlapping the epilog and eliminating the
+             * array-idle bubble at the tile boundary. Safety rests on the
+             * continuity phase: the next tile's round 0 reads A parity
+             * P_A = A_phase ^ (S&1) and B parity P_B = B_phase ^ (R&1) (local
+             * super-strip/round index 0), where S = ceil(K/128) super-strips and
+             * R = K/64 rounds per tile. Within THIS tile the last batch that
+             * reads P_A is super-strip S-2's high half at round 2S-3, and the
+             * last batch that reads P_B is round R-2 -- BOTH <= R-2 for every
+             * shape:
+             *   K%128==0 (S super-strips, R=2S rounds): last round R-1=2S-1;
+             *     A last read 2S-3 = R-3, B last read R-2. Continuity moves the
+             *     next tile OFF the parity the in-flight final batch (round R-1,
+             *     which reads super-strip S-1 = P_A^1 and round R-1 = P_B^1) is
+             *     still using -- WITHOUT it an odd S (e.g. K=384: S=3) would put
+             *     super-strip S-1 back on parity 0 and the cross-tile stage would
+             *     clobber it.
+             *   K%128==64 (tail; S=ceil(K/128), R=2S-1 odd, last round even):
+             *     A last read of P_A is super-strip S-2 high half at 2S-3 = R-2,
+             *     B last read R-2. The tail's last super-strip S-1 is a HALF on
+             *     parity P_A^1, never touched by the cross-tile stage.
+             *   K==64 (single round, S=R=1): P_A/P_B are the OTHER parity, last
+             *     read by tile t-1 (fully drained), never by this tile
+             *     (2S-3 = R-2 = -1 < 0). The structure degenerates correctly:
+             *     every round is a last round.
+             * In all cases the parity the cross-tile stage overwrites was last
+             * read at batch <= R-2, and this round's (round R-1's) BARRIER_drain
+             * globally drains all batches <= R-2. So the overwrite is safe. */
             mm_tmemz();
-            __syncthreads();  /* prev tile's parity-0 readers all done globally */
-            if (k >= 128u) {
-                mm_stage_a(a_base, m_row, k, 0u, 0u);
-            } else {
-                mm_stage_a_half(a_base, m_row, k, 0u, 0u);
-            }
-            mm_stage_b(b_base, n_col, n, 0u, 16384u);
             for (uint32_t kb = 0u; kb < k; kb += 64u) {
                 __syncthreads();  /* BARRIER_vis: round-r staging visible */
                 const uint32_t a_cur =
-                    ((kb & 128u) << 6) + a_off + ((kb & 64u) << 5);
-                const uint32_t b_cur = 16384u + ((kb & 64u) << 7) + b_off;
+                    (a_off ^ ((kb & 128u) << 6)) + ((kb & 64u) << 5);
+                const uint32_t b_cur =
+                    16384u + (b_off ^ ((kb & 64u) << 7));
                 MM_TMMA8(a_cur,          b_cur, 0);
                 MM_TMMA8(a_cur + 1024u,  b_cur, 16);
                 gpu_twait_group(MM_TMMA_BATCH);  /* batch r queued; batch r-1 done */
                 __syncthreads();  /* BARRIER_drain: ALL warps' batch r-1 done */
-                /* Stage next round's B (every round) into the other B parity. */
                 if (kb + 64u < k) {
+                    /* NOT the last round: stage THIS tile's next round. B every
+                     * round into the other B parity; A on even rounds into the
+                     * other A parity (full line, or half for the ragged tail). */
                     mm_stage_b(b_base, n_col, n, kb + 64u,
-                               16384u + (((kb + 64u) & 64u) << 7));
-                }
-                /* Stage next super-strip's A (even rounds only) into the other
-                 * A parity: full line, or a half-line for the ragged tail. Same
-                 * [drain barrier -> stage] slot as regular B staging. */
-                if ((kb & 64u) == 0u) {
-                    const uint32_t s = kb + 128u;   /* next super-strip base K */
-                    if (s < k) {
-                        const uint32_t a_next = (s & 128u) << 6;
-                        if (k - s >= 128u) {
-                            mm_stage_a(a_base, m_row, k, s, a_next);
-                        } else {
-                            mm_stage_a_half(a_base, m_row, k, s, a_next);
+                               16384u + ((b_off & 8192u) ^ (((kb + 64u) & 64u) << 7)));
+                    if ((kb & 64u) == 0u) {
+                        const uint32_t s = kb + 128u;   /* next super-strip base K */
+                        if (s < k) {
+                            const uint32_t a_next =
+                                (a_off & 8192u) ^ ((s & 128u) << 6);
+                            mm_stage_a_auto(a_base, m_row, k, s, a_next);
                         }
+                    }
+                } else {
+                    /* LAST round: cross-tile stage the NEXT tile's round-0
+                     * operands into the continuity parities, unless this is the
+                     * final tile. Next-tile bases are recomputed here (cold path)
+                     * and the phase amounts reuse the walk-invariant a_ph/b_ph.
+                     * The allocator does hoist a_dst into a callee-saved register
+                     * live across the round loop, which is harmless -- the hot
+                     * round loop stays spill-free (see the .div.s hot-path
+                     * check). */
+                    uint32_t n_col_next = n_col + n_t;
+                    uint32_t m_row_next = m_row;
+                    if (n_col_next >= n) { n_col_next = 0u; m_row_next = m_row + m_t; }
+                    if (m_row_next < m) {          /* uniform: skip on final tile */
+                        const uint32_t a_dst = (a_off & 8192u) ^ a_ph;
+                        const uint32_t b_dst = 16384u + ((b_off & 8192u) ^ b_ph);
+                        mm_stage_round0(a_base, b_base, m_row_next, n_col_next,
+                                        n, k, a_dst, b_dst);
                     }
                 }
             }
@@ -431,6 +554,12 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
             mm_epilog(c_base + ((m_row + (mb << 5)) * n + n_col + (nb << 5) +
                                 gpu_lane_id()) * 4u,
                       n << 2);
+            /* Advance the continuity phase for the next tile: A by S&1 (odd
+             * super-strip count flips the A parity sequence), B by R&1 — the
+             * same a_ph/b_ph used to build the cross-tile a_dst/b_dst above, so
+             * the two sites stay bit-identical. */
+            a_off ^= a_ph;
+            b_off ^= b_ph;
         }
     }
 

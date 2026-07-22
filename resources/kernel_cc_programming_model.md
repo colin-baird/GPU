@@ -410,9 +410,30 @@ and a **drain barrier** after `gpu_twait_group(16)` converts the per-warp "my
 batch _r-1_ is done" facts into the global "all batch _r-1_ done" that staging
 needs before overwriting the parity batch _r-1_ was reading (a super-strip staged
 on round `2j` is first read on round `2j+2`, and the drain barrier there covers
-all batches ≤ `2j-1`). `K % 64 == 0` is the contract; when
+all batches ≤ `2j-1`). The kernel is additionally **cross-tile software
+pipelined**: the _last_ round's staging slot (which has no next round to stage
+for the current tile) stages the _next_ `(m,n)` tile's round-0 A super-strip 0 +
+round-0 B, overlapping the current tile's `mm_epilog` `gpu_tmemrd` readback so the
+array does not idle at the SM-tile boundary. That is only safe because the A/B
+parity sequence is made **globally continuous across tiles** — a per-tile phase
+(A toggled by `S&1`, B by `R&1`, for `S = ceil(K/128)` super-strips and
+`R = K/64` rounds) folded into the existing per-tile band/strip offset registers
+(so it costs no new round-loop live state) — which guarantees the parities the
+next tile's round 0 reads were last read within the current tile at batch
+≤ `R-2`, already globally drained by that last round's drain barrier. Without
+continuity an odd `S` or `R` (e.g. `K = 384`, `S = 3`) would restart the next
+tile on the parity the in-flight final batch is still reading and corrupt it.
+Because the cross-tile stage runs before the epilog under the last round's drain
+barrier, the per-tile **prologue barrier is gone**: the next tile's round-0
+visibility barrier is the first barrier after all cross-tile staging, and each
+tile's own `mm_tmemz` needs none (its `TMEMZ`s are ordered after that tile's
+epilog `gpu_tmemrd`s by program order and before its batch-0 TMMAs by FIFO
+order). Only tile 0 keeps a cold prologue staging step (hoisted ahead of the
+walk). `K % 64 == 0` is the contract; when
 `K % 128 == 64` the trailing super-strip is a single half-line (64-K) tail round
-(`mm_stage_a_half`) — a tail path, not a dual staging path. The host bench
+(`mm_stage_a_half`) — a tail path, not a dual staging path — and `K = 64` (single
+round) degenerates to strict per-tile double-buffering across the two parities.
+The host bench
 (`matmul_shared_cc_bench.cpp`) enforces the matching shape constraints:
 `num_warps ∈ {1,2,3,4,8}` (`num_warps % min(num_warps,4) == 0`),
 `M % (32·m_bands) == 0`, `N % (32·n_blocks) == 0`, `K % 64 == 0` (at 8 warps:
