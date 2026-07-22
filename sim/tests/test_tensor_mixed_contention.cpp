@@ -627,7 +627,7 @@ TEST_CASE("TensorMixedContention: every execution-unit class active across 8 war
     SECTION("tensor_fifo_depth = 2 (aggressive FIFO-full backpressure)") {
         run_mixed_contention(2);
     }
-    SECTION("tensor_fifo_depth = 16 (default)") {
+    SECTION("tensor_fifo_depth = 16 (explicit; default is 128)") {
         run_mixed_contention(16);
     }
 }

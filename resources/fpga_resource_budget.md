@@ -30,9 +30,10 @@ not MByte). Current per-structure estimate:
 | IMEM | 2048 × 32b | 8 KB | 8 | 100% |
 | SFU table | 1040 × 32b, **one shared true-dual-port BRAM** for both lanes (spec §2.3.4: "one true-dual-port BRAM36... each +2 lanes adds one BRAM36 replica") | 4 KB | 6 | ~68% |
 | Reconvergence stack, FIFOs, MSHRs | — | ~36 Kb | ~12 | — |
-| **Total** | | | **≈186** | |
+| Tensor orchestrator FIFO | 128 entries × ~50b RTL command records (op type, warp, issue-resolved TMEM row, two OC-gathered SMEM bases; the sim struct's extra ~50b are trace/debug-only fields RTL omits). `tensor_fifo_depth`, 2026-07 wait_group sizing; the old 16-deep FIFO fit in registers | ~6.4 Kb | ~2 | — |
+| **Total** | | | **≈188** | |
 
-**≈186 of ≈557 M10K blocks (≈33%).**
+**≈188 of ≈557 M10K blocks (≈34%).**
 
 *(SFU table sizing: TDP caps native block width at ×16 (see below), so a
 32-bit-wide shared table needs width-paired blocks, each pair 512 words deep
@@ -87,7 +88,7 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 
 ## Headroom
 
-At ≈186 of ≈557 M10K (≈33%), roughly **two-thirds of on-chip memory is free** —
+At ≈188 of ≈557 M10K (≈34%), roughly **two-thirds of on-chip memory is free** —
 ample for a second SM's worth of GPRF/caches, a larger SFU image, or the gated
 Stage-3 SMEM 32 → 64 KB (+32 M10K → ~218 blocks / ≈39%) should a later
 measurement show the kernel is still memory-bound. Even the worst-case GPRF/L1

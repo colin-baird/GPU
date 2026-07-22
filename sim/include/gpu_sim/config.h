@@ -79,8 +79,14 @@ struct SimConfig {
     // the recommended 64x128 matmul SM tile fills (8 warps x 32 rows, spec 9.1).
     uint32_t tmem_rows = 256;
     // Depth of the single FIFO holding all in-flight TMMA/TMEMLD/TMEMZ ops
-    // (from every warp) inside the tensor orchestrator. Default 2 x MAX_WARPS.
-    uint32_t tensor_fifo_depth = 16;
+    // (from every warp) inside the tensor orchestrator. Default 128: the
+    // wait_group double-buffered matmul keeps up to two 16-op batches per warp
+    // in flight (8 warps x 32 = 256 nominal, but the array drains one batch
+    // while the next queues, and the 2026-07 depth sweep found 128 optimal —
+    // deeper adds no occupancy and 16, the old 2 x MAX_WARPS default, throttles
+    // issue and idles the array ~26k cycles/prefill). validate() caps at 255
+    // (per-warp outstanding-tensor counters are 8-bit).
+    uint32_t tensor_fifo_depth = 128;
 
     // Shared memory (scratchpad)
     // The per-SM scratchpad backing SHLD/SHST. Word-only, 4-byte aligned;

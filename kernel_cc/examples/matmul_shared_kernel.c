@@ -47,10 +47,13 @@
  *   The A and B parities are DECOUPLED (A every 2 rounds, B every round); both
  *   parity selectors are recomputed from the round index kb (no ping-pong state
  *   in the round loop). The next super-strip's A / next round's B are staged
- *   after this round's TMMAs, overlapping fetch with array streaming. ONE
- *   gpu_twait() + __syncthreads() collective drain per round (spec 2.5/9.1)
- *   covers both stagings' cross-warp visibility and the overwrite hazard (see
- *   the round-loop invariant comment in kernel_main).
+ *   after this round's TMMAs, overlapping fetch with array streaming. Each round
+ *   uses the canonical wait_group DOUBLE-BUFFER pattern: issue batch r's 16
+ *   TMMAs behind batch r-1 already in the orchestrator FIFO, gpu_twait_group(16)
+ *   to retire batch r-1 while batch r streams, then two collective __syncthreads
+ *   (a visibility barrier atop the round and a drain barrier before staging) —
+ *   the array never drains to empty at a round boundary (spec 2.5/9.1; see the
+ *   round-loop invariant comment in kernel_main).
  *
  * COOPERATIVE STAGING: partitioned across the warps by a stride-num_warps loop.
  * B: 64 single-line passes/round (8 passes/warp at 8 warps). A: 64 full-line
@@ -286,6 +289,14 @@ GPU_NOINLINE void mm_epilog(uint32_t c_ptr, uint32_t c_row_stride) {
  * (LO), +256 (HI). TROW is the base-relative row of the row-group (0 or 16). A
  * warp's TMMAs reading its own just-staged tiles rely on same-warp issue
  * order. */
+/* The per-round TMMA batch a warp issues into the orchestrator FIFO: two
+ * MM_TMMA8 invocations (row-groups 0 and 16) = 16 TMMAs. It is exactly the
+ * gpu_twait_group threshold in the round loop: waiting for the counter to fall
+ * to MM_TMMA_BATCH retires everything the warp issued BEFORE this round's batch
+ * (the prior round's 16 TMMAs, and on the first round the 32 tile-start TMEMZs)
+ * while this round's 16 stay in flight. Tie any change to the MM_TMMA8 count. */
+#define MM_TMMA_BATCH 16u
+
 #define MM_TMMA8(A_BUF, B_BUF, TROW) do {                                     \
     gpu_tmma_lo((A_BUF),        (B_BUF),          (TROW));                     \
     gpu_tmma_hi((A_BUF),        (B_BUF) + 256u,   (TROW));                     \
@@ -343,9 +354,8 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
 
     for (m_row = 0u; m_row < m; m_row += m_t) {
         for (n_col = 0u; n_col < n; n_col += n_t) {
-            mm_tmemz();
-
-            /* Cooperative K-strip loop with DECOUPLED double buffers.
+            /* Cooperative K-strip loop with DECOUPLED double buffers, driven by
+             * the wait_group double-buffer pattern (spec 2.5/9.1).
              *   SMEM: A region [0,16384) = 2 A-parities x 8192 B super-strips;
              *         B region [16384,32768) = 2 B-parities x 8192 B (4 strips).
              * A parity flips per 128-K super-strip (every 2 rounds), B parity
@@ -354,19 +364,34 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              *   A parity base = (kb & 128) << 6          -> 0    or 8192
              *   A K-half off  = (kb & 64)  << 5          -> 0    or 2048
              *   B parity base = 16384 + ((kb & 64) << 7) -> 16384 or 24576
-             * BARRIER INVARIANT (one twait + __syncthreads per round). The
-             * barrier atop round r drains every warp's round r-1 TMMAs. That
-             * (a) frees the B parity round r+1 overwrites [last read at r-1],
-             * and (b) on even rounds frees the A parity super-strip j+1
-             * overwrites [that parity was last read by super-strip j-1 at rounds
-             * 2j-2/2j-1, drained here]. A super-strip staged on round 2j is not
-             * read until round 2j+2 -- two barriers later, so it is visible; B
-             * staged on round r is read on round r+1, one barrier later. Thus a
-             * single barrier per round covers BOTH stagings; no second barrier
-             * is added despite the decoupled cadence. */
-            gpu_twait();      /* drain own TMEMZs */
-            __syncthreads();  /* all drained -> parity-0 buffers dead */
-            /* Prologue: super-strip 0 -> A parity 0, round-0 B -> B parity 0. */
+             *
+             * WHY TWO BARRIERS PER ROUND. TWAIT watches ONLY the issuing warp's
+             * own outstanding-tensor counter, but the A/B parities are read by
+             * EVERY warp's TMMAs (a band's 4 warps share an A super-strip; a
+             * block's 2 warps share a B strip). So each round needs BOTH:
+             *   - BARRIER_vis (atop the round): orders every warp's staging of
+             *     round r (issued last round) BEFORE any warp's batch-r TMMA can
+             *     reach the array, so a TMMA never reads a half-staged parity.
+             *   - BARRIER_drain (before staging): gpu_twait_group(16) gives this
+             *     warp the per-warp fact "my batch r-1 is done"; the barrier
+             *     converts 8 such per-warp facts into the GLOBAL "all warps'
+             *     batch r-1 is done" that staging needs before overwriting the
+             *     parity batch r-1 was reading. It (a) frees the B parity round
+             *     r+1 overwrites [last read at r-1] and (b) on even rounds frees
+             *     the A parity super-strip j+1 overwrites [last read by
+             *     super-strip j-1 at rounds 2j-2/2j-1, all <= 2j-1 and so
+             *     drained here]. Neither barrier idles the array: batch r is
+             *     already queued in the FIFO (issued above) when the drain wait
+             *     runs, so the array streams batch r-1 then batch r across both
+             *     syncs instead of going empty at the round boundary. */
+            /* Prologue (round -1's staging step): super-strip 0 -> A parity 0,
+             * round-0 B -> B parity 0. mm_tmemz's 32 TMEMZs stay in flight (the
+             * first round's gpu_twait_group(16) drains them); the barrier here
+             * is the cross-tile BARRIER_drain — the previous tile's mm_epilog
+             * TMEMRDs already drained each warp's own TMMAs to 0, and this
+             * collective makes that global so parity 0 is free to overwrite. */
+            mm_tmemz();
+            __syncthreads();  /* prev tile's parity-0 readers all done globally */
             if (k >= 128u) {
                 mm_stage_a(a_base, m_row, k, 0u, 0u);
             } else {
@@ -374,20 +399,22 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
             }
             mm_stage_b(b_base, n_col, n, 0u, 16384u);
             for (uint32_t kb = 0u; kb < k; kb += 64u) {
-                gpu_twait();      /* drain OWN queued tensor ops */
-                __syncthreads();  /* all drained round r-1; round r visible */
+                __syncthreads();  /* BARRIER_vis: round-r staging visible */
                 const uint32_t a_cur =
                     ((kb & 128u) << 6) + a_off + ((kb & 64u) << 5);
                 const uint32_t b_cur = 16384u + ((kb & 64u) << 7) + b_off;
                 MM_TMMA8(a_cur,          b_cur, 0);
                 MM_TMMA8(a_cur + 1024u,  b_cur, 16);
+                gpu_twait_group(MM_TMMA_BATCH);  /* batch r queued; batch r-1 done */
+                __syncthreads();  /* BARRIER_drain: ALL warps' batch r-1 done */
                 /* Stage next round's B (every round) into the other B parity. */
                 if (kb + 64u < k) {
                     mm_stage_b(b_base, n_col, n, kb + 64u,
                                16384u + (((kb + 64u) & 64u) << 7));
                 }
                 /* Stage next super-strip's A (even rounds only) into the other
-                 * A parity: full line, or a half-line for the ragged tail. */
+                 * A parity: full line, or a half-line for the ragged tail. Same
+                 * [drain barrier -> stage] slot as regular B staging. */
                 if ((kb & 64u) == 0u) {
                     const uint32_t s = kb + 128u;   /* next super-strip base K */
                     if (s < k) {

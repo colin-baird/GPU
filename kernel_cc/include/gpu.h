@@ -43,7 +43,9 @@
  *      idiom (spec sec 2.5, sec 9.1).
  *   4. TMEM rows are BASE-RELATIVE LITERALS. `row` in every gpu_tmem-family/
  *      gpu_tmma_lo/gpu_tmma_hi call below must still be a COMPILE-TIME LITERAL
- *      (0..4095) — it is encoded directly into the instruction's 12-bit
+ *      (0..2047 — the assembler bounds .insn i immediates to the signed
+ *      I-type range; thresholds >= the FIFO depth never stall anyway) — it
+ *      is encoded directly into the instruction's 12-bit
  *      immediate field, so it cannot be computed at runtime from a variable.
  *      Each function is `always_inline` and takes `row` through a GCC "i"
  *      (immediate) asm constraint: as long as the call site passes a real
@@ -158,7 +160,9 @@ GPU_INLINE void gpu_barrier(void)   { __syncthreads(); }
  * Tensor core (weight-stationary 16x16 systolic array -> TMEM). See the
  * hardware-truths block above for the async/interlock/immediate-row contract.
  * `row` (and, for the TMMA pair, the whole instruction) must be a compile-time
- * literal 0..4095 — pass through a real constant expression, not a runtime
+ * literal 0..2047 (the assembler bounds .insn i immediates to the signed
+ * I-type range; rows 2048..4095 would need the negative-literal encoding) —
+ * pass through a real constant expression, not a runtime
  * variable, and build with optimization enabled (kernel_cc default: -O2).
  *
  * All five ops carry a "memory" clobber: TMMA/TMEMLD read the SMEM scratchpad
@@ -214,7 +218,8 @@ GPU_INLINE void gpu_tmemld(uint32_t addr, int row) {
  *     effective_row = (base + row_literal) & 0xFFF
  * so a single base-relative kernel body can address per-warp output regions
  * (the SET-ONCE idiom, hardware-truth 4 above). `base` must be a COMPILE-TIME
- * LITERAL (0..4095) — it is encoded directly into the 12-bit immediate field via
+ * LITERAL (0..2047 as written; 2048..4095 needs the negative-literal .insn
+ * encoding) — it is encoded directly into the 12-bit immediate field via
  * the "i" constraint. Immediate-only and issue-consumed: no operands, no GPRF or
  * memory effect, no execution unit, no hazard — the functional model applies the
  * base in program order, so every later TMEM op sees it. Warp-uniform (full

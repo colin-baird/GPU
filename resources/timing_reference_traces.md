@@ -687,7 +687,7 @@ Derived from §4.6.1 (the pinned timing constants and the `TMEMLD`/`TMEMZ`
 ordering rule), §2.2/§2.2.1 (`TMMA`/`TMEMRD`/`TMEMZ` semantics), §2.5/§4.3/§8
 (`TWAIT`/`TMEMRD` counter gates, the double-buffered scoreboard's decrement
 visibility), and §5.7 (the SMEM-streamer ownership handshake). Config:
-`tensor_array_dim = 16`, `tensor_fifo_depth = 16` (both defaults, §3),
+`tensor_array_dim = 16`, `tensor_fifo_depth = 16` (an explicit override of the 128 default, chosen so the traces exercise the occupancy gate; `tensor_array_dim` is the default, §3),
 single warp unless noted.
 
 **Clean-room note.** These six scenarios were derived from the spec sections

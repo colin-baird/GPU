@@ -398,8 +398,19 @@ round index, no ping-pong state in the loop). The key move for AI is
 **cooperative staging** — all warps partition the passes (B 64 single-line
 passes/round; A 64 full-line passes/super-strip, i.e. 32/round averaged) rather
 than each warp staging its own operands, so every strip is fetched from DRAM once
-per SM tile. A **single** `gpu_twait()` + `__syncthreads()` per round covers both
-stagings despite the decoupled cadence. `K % 64 == 0` is the contract; when
+per SM tile. Each round runs the **wait_group double-buffer pattern**: it issues
+its 16-TMMA batch _r_ behind batch _r-1_ already in the orchestrator FIFO, then
+`gpu_twait_group(16)` retires batch _r-1_ (the warp's own counter falling to the
+per-round batch size) while batch _r_ keeps the array fed, so the FIFO never
+drains empty at a round boundary. This needs **two** collective barriers per
+round, because `TWAIT` observes only the issuing warp's own counter while the
+A/B parities are shared across warps: a **visibility barrier** atop the round
+orders every warp's round-_r_ staging before any warp's batch-_r_ TMMA reads it,
+and a **drain barrier** after `gpu_twait_group(16)` converts the per-warp "my
+batch _r-1_ is done" facts into the global "all batch _r-1_ done" that staging
+needs before overwriting the parity batch _r-1_ was reading (a super-strip staged
+on round `2j` is first read on round `2j+2`, and the drain barrier there covers
+all batches ≤ `2j-1`). `K % 64 == 0` is the contract; when
 `K % 128 == 64` the trailing super-strip is a single half-line (64-K) tail round
 (`mm_stage_a_half`) — a tail path, not a dual staging path. The host bench
 (`matmul_shared_cc_bench.cpp`) enforces the matching shape constraints:

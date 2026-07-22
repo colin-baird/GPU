@@ -414,7 +414,7 @@ TEST_CASE("TwaitWaitGroup: TWAIT N observes only the issuing warp's own counter"
 
 // ---------------------------------------------------------------------------
 // imm >= 256 (beyond the outstanding counter's range) is a harmless never-
-// stall no-op. The counter saturates at tensor_fifo_depth (default 16, spec
+// stall no-op. The counter saturates at tensor_fifo_depth (<= 255, spec
 // sec 8), well below 256, so `counter > 256` can never hold. This also guards
 // against the pre-change truncation bug: the gate once cast the threshold to
 // uint8_t, which would have folded 256 -> 0 and forced a FULL DRAIN. With two
