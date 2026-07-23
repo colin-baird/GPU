@@ -52,6 +52,17 @@ public:
         std::memcpy(&data_[addr], &val, 4);
     }
 
+    // Non-throwing bounds predicate (spec §4.8.4 point 8). The architectural
+    // load/store path in FunctionalModel::execute() checks every active lane's
+    // address with this BEFORE committing any lane's read/write, latching a
+    // memory-out-of-bounds panic (cause 0x7) on violation rather than throwing.
+    // Address-only and cheap — no data touched. The throwing check_bounds()
+    // below remains for the host-side loaders (§5.4), which legitimately hard-
+    // error on a bad image.
+    bool in_bounds(Address addr, uint32_t size) const {
+        return addr < data_.size() && size <= data_.size() - addr;
+    }
+
     // Bulk access for loading binaries
     uint8_t* data() { return data_.data(); }
     const uint8_t* data() const { return data_.data(); }
@@ -78,6 +89,24 @@ public:
             throw std::out_of_range("Instruction fetch out of bounds: pc=" + std::to_string(pc));
         }
         return instructions_[index];
+    }
+
+    // Non-throwing bounds predicate for the architectural fetch in
+    // FunctionalModel::execute(), which latches a runaway-PC panic (cause 0x8,
+    // spec §4.8.4) on a committed-path fetch past the end of instruction memory
+    // instead of throwing. Address-only.
+    bool in_bounds(Address pc) const { return (pc / 4) < instructions_.size(); }
+
+    // Relaxed read for the SPECULATIVE timing fetch stage (spec §4.2, §4.8):
+    // a wrong-path or past-end PC is normal speculation and must never fault or
+    // crash. An out-of-range fetch returns 0x0 (decodes to INVALID) with no
+    // architectural consequence — such a word is squashed by a redirect flush,
+    // or the warp retires (ECALL/EBREAK) before it could issue. Only the
+    // committed-path fetch in execute() (guarded by in_bounds() above) turns a
+    // runaway PC into cause 0x8.
+    uint32_t read_relaxed(Address pc) const {
+        uint32_t index = pc / 4;
+        return index < instructions_.size() ? instructions_[index] : 0u;
     }
 
     void write(uint32_t index, uint32_t instruction) {

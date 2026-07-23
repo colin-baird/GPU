@@ -34,6 +34,27 @@ int PerfSimBackend::run_functional_only(FunctionalModel& model,
             TraceEvent evt = model.execute(w, pcs[w]);
             ++total_instructions;
 
+            // Per-instruction panic precision (contract §5, defect D5). Check
+            // immediately after THIS warp's execute() so no other warp executes
+            // after a fault, and the faulting warp's own PC is NOT advanced
+            // below (its committed state stays at PANIC_PC). This covers every
+            // fault source uniformly — EBREAK (r31 cause), illegal instruction
+            // (0x2), the divergence faults (0x3-0x6), and the memory / runaway-
+            // fetch faults (0x7 / 0x8) — matching the timing backend's
+            // (halts?, warp, pc, cause) outcome.
+            if (model.is_panicked()) {
+                std::cerr << "PANIC: warp=" << w << " pc=0x" << std::hex
+                          << model.panic_pc() << " cause=" << std::dec
+                          << model.panic_cause() << "\n";
+                std::cout << "\nPanic warp " << w << " registers (lane 0):\n";
+                for (int r = 0; r < 32; ++r) {
+                    std::cout << "  x" << r << " = 0x" << std::hex
+                              << model.register_file().read(w, 0, r)
+                              << std::dec << "\n";
+                }
+                return 1;
+            }
+
             // Divergence-aware PC advance (spec sec 2.6). A JOIN that pops a DIV
             // entry redirects to the parked taken path; every other outcome
             // (uniform branch, DIVERGE_PUSH continuing at fall-through, SETRPC,
@@ -45,26 +66,9 @@ int PerfSimBackend::run_functional_only(FunctionalModel& model,
             } else {
                 pcs[w] += 4;
             }
-
-            if (evt.is_ecall || evt.is_ebreak) {
-                if (evt.is_ebreak) {
-                    std::cerr << "PANIC: warp=" << w << " pc=0x" << std::hex
-                              << evt.pc << " cause=" << std::dec
-                              << evt.panic_cause << "\n";
-                    std::cout << "\nPanic warp " << w
-                              << " registers (lane 0):\n";
-                    for (int r = 0; r < 32; ++r) {
-                        std::cout << "  x" << r << " = 0x" << std::hex
-                                  << model.register_file().read(w, 0, r)
-                                  << std::dec << "\n";
-                    }
-                    return 1;
-                }
-            }
         }
 
         if (!any_active) break;
-        if (model.is_panicked()) break;
 
         ++cycle;
         if (max_cycles > 0 && cycle >= max_cycles) {
@@ -89,9 +93,9 @@ int PerfSimBackend::run_functional_only(FunctionalModel& model,
         }
     }
 
-    if (model.is_panicked()) return 1;
-
-    // Check for max-cycle timeout
+    // A panic returns 1 immediately from inside the loop (per-instruction
+    // check above), so reaching here means the run either completed or timed
+    // out. Check for max-cycle timeout.
     for (uint32_t w = 0; w < config.num_warps; ++w) {
         if (model.is_warp_active(w)) {
             std::cerr << "Error: functional simulation did not complete (timeout or hang)\n";

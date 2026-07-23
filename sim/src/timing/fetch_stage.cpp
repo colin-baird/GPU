@@ -119,7 +119,12 @@ void FetchStage::evaluate() {
         if (warps_[w].active_.current() && !deactivating && !will_be_full) {
             uint32_t pc = warps_[w].pc_.current();
             FetchOutput out;
-            out.raw_instruction = imem_.read(pc);
+            // Speculative fetch: a wrong-path or past-end PC is normal
+            // speculation and must never fault (spec §4.8). read_relaxed()
+            // returns 0x0 (INVALID) for an out-of-range PC; only the committed-
+            // path fetch in FunctionalModel::execute() turns a runaway PC into a
+            // panic (cause 0x8).
+            out.raw_instruction = imem_.read_relaxed(pc);
             out.warp_id = w;
             out.pc = pc;
             out.prediction = predictor_.predict(pc, out.raw_instruction);

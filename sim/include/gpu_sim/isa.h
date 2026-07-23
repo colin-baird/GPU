@@ -156,6 +156,8 @@ static constexpr uint32_t PANIC_PARTIAL_MASK_OP    = 0x3;  // uniform-only op un
 static constexpr uint32_t PANIC_NONUNIFORM_JUMP    = 0x4;  // JALR targets differ across active lanes
 static constexpr uint32_t PANIC_DIV_STACK_OVERFLOW = 0x5;  // divergent branch past depth
 static constexpr uint32_t PANIC_DIVERGENT_NO_RPC   = 0x6;  // divergent branch with no armed SETRPC
+static constexpr uint32_t PANIC_MEM_OOB            = 0x7;  // data load/store address out of bounds
+static constexpr uint32_t PANIC_FETCH_OOB          = 0x8;  // runaway PC: instruction fetch out of bounds
 
 // CSR addresses for GPU thread identity
 static constexpr uint16_t CSR_WARP_ID   = 0xC00;

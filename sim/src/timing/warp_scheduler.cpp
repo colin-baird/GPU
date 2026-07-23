@@ -524,16 +524,33 @@ void WarpScheduler::evaluate() {
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::INVALID) {
         // ---- INVALID (illegal / unrecognized opcode) ------------------------
-        // Retired silently scheduler-side (spec §4.8.3): it occupies the
-        // cycle's single issue slot and is counted as issued, but has no
-        // execution unit -- it is NEVER dispatched to the operand collector
-        // (so it burns no opcoll cycle and reserves no writeback slot). It is
-        // deliberately NOT run through func_model_.execute(): functional
-        // execution of an INVALID latches the illegal-instruction panic (cause
-        // 0x2), and the timing model, by contract, does not raise that panic
-        // (the model-divergence caveat in §4.8.3). In practice INVALID only
-        // appears as uninitialized-BRAM fetch-ahead padding past a kernel's
-        // ECALL/EBREAK, so the warp is deactivated by that exit regardless.
+        // Consumed entirely scheduler-side, mirroring EBREAK's issue-consumed
+        // shape: it occupies the cycle's single issue slot but is never
+        // dispatched to an execution unit, engages no operand collector, and
+        // reserves no writeback-bitmap slot. This is a fault-REGISTRATION point
+        // (spec §4.8.4 point 5, backend parity): running func_model_.execute()
+        // here latches the illegal-instruction panic (cause 0x2) exactly as the
+        // functional-only backend does — closing the model-divergence gap so
+        // both backends halt on an illegal instruction. A committed-path fetch
+        // whose PC ran past instruction memory latches cause 0x8 instead (the
+        // execute() runaway-PC guard). Selection sits behind the branch-shadow
+        // issue gate, so a wrong-path INVALID never reaches this point — it is
+        // squashed by the redirect flush with no architectural effect. The
+        // top-of-tick FunctionalModel::is_panicked() observation in
+        // TimingModel::tick() picks up the latched cause next tick and drives
+        // the panic FSM (drain + halt).
+        //
+        // Committed-path guard (contract §1): an INVALID is only functionally
+        // executed — and only latches a fault — while its warp is still live.
+        // Fetch-ahead INVALID padding past a terminating ECALL (issued during
+        // the ECALL deactivation-latency window, from zeroed instruction
+        // memory) is off the committed path: the functional model already
+        // marked the warp inactive at the ECALL's issue, so we skip execute()
+        // and retire the padding silently, exactly as before. Only an INVALID
+        // reached in real program flow on a live warp raises cause 0x2.
+        if (func_model_.is_warp_active(selected_warp)) {
+            func_model_.execute(selected_warp, selected_entry.pc);
+        }
         warps_[selected_warp].instr_buffer.stage_pop();
         diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
         stats_.total_instructions_issued++;

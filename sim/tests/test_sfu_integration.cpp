@@ -299,21 +299,17 @@ TEST_CASE("SFU integration: documented saturation corners through the full model
 }
 
 // ---------------------------------------------------------------------------
-// 3. Illegal encodings and the panic path (spec sec 4.8.3). IMPORTANT: the
-//    spec explicitly documents a model-divergence caveat here -- cause 0x2
-//    (illegal instruction) is latched by the FUNCTIONAL model but the TIMING
-//    model deliberately does NOT observe it (warp_scheduler.cpp's INVALID
-//    handling: "deliberately NOT run through func_model_.execute()... the
-//    timing model, by contract, does not raise that panic"). So there are
-//    two distinct, correct assertions -- NOT one "full model panics" claim:
+// 3. Illegal encodings and the panic path (spec sec 4.8.3, 4.8.4). Backend
+//    parity (contract §5): an illegal instruction latches cause 0x2 and halts
+//    the SM in BOTH backends. The old model-divergence gap (the timing model
+//    silently retiring INVALID) is closed — the scheduler now routes INVALID
+//    through func_model_.execute() at issue, exactly like EBREAK. So there are
+//    two distinct, correct assertions:
 //      (a) FunctionalModel::execute() on the illegal word DOES latch cause
-//          0x2 (the gap the task description asked to check: existing tests
-//          only assert Decoder::decode() type, never that executing it
-//          actually panics).
-//      (b) A full TimingModel run containing the same illegal word does NOT
-//          halt on it -- it retires silently and the run completes normally,
-//          matching the documented contract exactly (a regression lock on
-//          the documented gap, not evidence of a bug).
+//          0x2 (the functional oracle).
+//      (b) A full TimingModel run containing the same illegal word DOES halt
+//          on it with cause 0x2 (issue-registered at the illegal word's PC,
+//          not the later EBREAK), matching the functional backend.
 // ---------------------------------------------------------------------------
 TEST_CASE("SFU integration: SFU word with nonzero imm12[11:4] latches illegal-instruction "
           "panic (cause 0x2) in the FUNCTIONAL model", "[sfu][panic]") {
@@ -353,31 +349,29 @@ TEST_CASE("SFU integration: custom-1 funct3 in [2,7] latches illegal-instruction
     }
 }
 
-TEST_CASE("SFU integration: illegal SFU/custom-1 encodings do NOT halt a full TimingModel "
-          "run (documented model-divergence gap, spec sec 4.8.3)", "[sfu][integration][panic]") {
+TEST_CASE("SFU integration: an illegal encoding halts a full TimingModel run with cause 0x2 "
+          "at the illegal word's PC (backend parity, spec sec 4.8.4)", "[sfu][integration][panic]") {
     // Same illegal SFU word as above, but run through the FULL pipeline this
-    // time, followed by ordinary instructions and an EBREAK. If the timing
-    // model ever started observing cause 0x2 (partially fixing the gap
-    // without updating this contract), the run would halt at the illegal
-    // word's PC instead of reaching the EBREAK -- this test pins the CURRENT
-    // documented behavior so such a change is a visible, deliberate decision.
+    // time, followed by ordinary instructions and an EBREAK. The timing model
+    // now routes INVALID through func_model_.execute() at issue (defect D4),
+    // so the run must halt on the FIRST illegal word (cause 0x2, at pc 0) --
+    // it must NOT run through to the trailing ADDI/EBREAK. This pins the
+    // closed backend-parity contract.
     SfuFixture f;
     f.load_program({
-        SFU_NONZERO_UPPER_IMM(5, 0, 0x010),  // illegal: imm12[11:4] != 0
+        SFU_NONZERO_UPPER_IMM(5, 0, 0x010),  // illegal: imm12[11:4] != 0  (pc 0)
         SFU_ILLEGAL_FUNCT3(6, 0, 4, 0),      // illegal: custom-1 funct3=4
-        ADDI(7, 0, 0x42),                    // must still execute afterward
+        ADDI(7, 0, 0x42),                    // must NOT execute (halt precedes it)
         EBREAK(),
     });
 
     const uint64_t cycles = f.run(1000);
 
-    CHECK(cycles < 1000);            // reached EBREAK, did not spin
-    CHECK(f.reg(0, 0, 7) == 0x42u);  // instructions after the illegal words retired
-    // The FUNCTIONAL model's is_panicked() is irrelevant here by design: the
-    // scheduler never calls func_model_.execute() on an INVALID-decoded
-    // instruction (see warp_scheduler.cpp), so it never gets set by the
-    // illegal words in the first place. EBREAK is what ultimately halts the
-    // run, exactly as EBREAK would with no illegal words present at all.
+    CHECK(cycles < 1000);                    // halted via panic drain, did not spin
+    REQUIRE(f.model.is_panicked());
+    CHECK(f.model.panic_cause() == isa::PANIC_ILLEGAL_INSTR);  // cause 0x2
+    CHECK(f.model.panic_pc() == 0u);         // registered at the first illegal word
+    CHECK(f.reg(0, 0, 7) == 0u);             // the post-illegal ADDI never issued
 }
 
 // ---------------------------------------------------------------------------

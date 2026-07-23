@@ -144,7 +144,28 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     TraceEvent evt;
     evt.warp_id = warp_id;
     evt.pc = pc;
+
+    // Belt-and-braces (contract §3): once any fault is latched, no further
+    // instruction functionally executes — register/memory state at PANIC_PC
+    // reflects exactly the instructions issued before the fault. The timing
+    // backend already guarantees this (single-issue + the top-of-tick
+    // issue-inhibit never re-enters execute() after a fault); this guard makes
+    // it structural for every caller (notably the functional-only backend) and
+    // is side-effect-free — it returns a default event and does not advance the
+    // sequence counter.
+    if (panicked_) return evt;
+
     evt.sequence_number = sequence_counter_++;
+
+    // Runaway-PC fault (spec §4.8.4 point 8): a committed-path fetch past the
+    // end of instruction memory latches cause 0x8 with no architectural effect,
+    // rather than throwing. The speculative timing fetch tolerates the same OOB
+    // benignly via InstructionMemory::read_relaxed(); only this issue-path fetch
+    // registers the fault.
+    if (!instr_mem_.in_bounds(pc)) {
+        latch_panic(warp_id, pc, isa::PANIC_FETCH_OOB);
+        return evt;
+    }
 
     uint32_t instr_word = instr_mem_.read(pc);
     evt.decoded = Decoder::decode(instr_word);
@@ -181,13 +202,54 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
     }
 
+    // Memory out-of-bounds pre-check (spec §4.8.4 point 8, contract §3.3b).
+    // Validate every active lane's effective address against FlatMemory bounds
+    // BEFORE the main sweep commits any lane's read or write, so a fault
+    // suppresses ALL of the instruction's architectural effects (no partial-lane
+    // store, no rd write) — the faulting instruction's own writes are suppressed.
+    // Address-only and cheap. Shared-memory (SHLD/SHST) is intentionally excluded:
+    // the scratchpad clamps/drops out-of-range access (§5.7) with no fault path.
+    if (d.type == InstructionType::LOAD || d.type == InstructionType::STORE) {
+        const uint8_t size = mem_access_size(d.mem_op);
+        for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
+            if (!((mask >> lane) & 1u)) continue;
+            uint32_t rs1_val = reg_file_.read(warp_id, lane, d.rs1);
+            uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
+            if (!memory_.in_bounds(addr, size)) {
+                latch_panic(warp_id, pc, isa::PANIC_MEM_OOB);
+                return evt;
+            }
+        }
+    }
+
+    // JALR own-write suppression (spec §4.8.4 point 3b, defect D7). A non-uniform
+    // indirect jump (active lanes disagree on the computed target) is a fatal
+    // fault whose OWN link-register writes (pc+4 to rd) must be suppressed.
+    // Resolve uniformity in this pre-pass — BEFORE the main sweep writes any
+    // link — so the fault latches cause 0x4 with zero architectural mutation.
+    if (d.type == InstructionType::JALR) {
+        bool target_set = false;
+        uint32_t target = 0;
+        for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
+            if (!((mask >> lane) & 1u)) continue;
+            uint32_t rs1_val = reg_file_.read(warp_id, lane, d.rs1);
+            uint32_t lane_target = (rs1_val + static_cast<uint32_t>(d.imm)) & ~1u;
+            if (!target_set) {
+                target = lane_target;
+                target_set = true;
+            } else if (lane_target != target) {
+                latch_panic(warp_id, pc, isa::PANIC_NONUNIFORM_JUMP);
+                return evt;
+            }
+        }
+    }
+
     // Per-lane control accumulators, resolved after the lane sweep. BRANCH
-    // builds a taken-mask over the active lanes; JALR checks that every active
-    // lane computes the same target (a non-uniform indirect jump is illegal).
+    // builds a taken-mask over the active lanes; JALR uniformity was already
+    // proven in the pre-pass above, so the sweep just records the shared target.
     uint32_t taken_mask = 0;
     bool jalr_target_set = false;
     uint32_t jalr_target = 0;
-    bool jalr_nonuniform = false;
 
     for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
         // Inactive lanes have NO architectural effect: no register write, no
@@ -230,15 +292,13 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
 
         case InstructionType::JALR: {
-            result = pc + 4;  // Return address
-            // Every active lane must agree on the target (spec sec 2.6): a
-            // lane-varying indirect jump has no single-PC representation.
+            result = pc + 4;  // Return address (link written under has_rd below)
+            // Uniformity was proven in the pre-pass, so record the shared target
+            // (from the first active lane) for the post-sweep redirect.
             uint32_t lane_target = (rs1_val + static_cast<uint32_t>(d.imm)) & ~1u;
             if (!jalr_target_set) {
                 jalr_target = lane_target;
                 jalr_target_set = true;
-            } else if (lane_target != jalr_target) {
-                jalr_nonuniform = true;
             }
             break;
         }
@@ -508,10 +568,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         break;
 
     case InstructionType::JALR:
-        if (jalr_nonuniform) {
-            latch_panic(warp_id, pc, isa::PANIC_NONUNIFORM_JUMP);
-            break;
-        }
+        // Uniformity guaranteed by the pre-sweep pass (a non-uniform target
+        // would have latched cause 0x4 and returned before any link write).
         evt.is_branch = true;
         evt.branch_taken = true;
         evt.branch_target = jalr_target;
