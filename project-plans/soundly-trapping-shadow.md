@@ -1,7 +1,7 @@
 # Plan: A firm fault-registration & termination contract (wrong-path EBREAK, panic precision, fault unification)
 
 **Branch:** `feature-exploration` (plan only; implementation branch TBD)
-**Status:** draft for review — investigation complete (3 parallel Opus audits: timing path, functional path, spec/tests/runner), plan awaiting user sign-off on the decision points in §7
+**Status:** IMPLEMENTED — all phases landed (Phase 1 `8d9d1b8`, Phase 2 `9902b08`, Phase 3 `385043a`, consolidation `ce9a0d4`); suite 80/80, all phases benchmark-cycle-neutral. User approved Option B (issue-time EBREAK) and the §7 recommendations. Remaining follow-ups (from consolidation review, deliberately deferred to a refactor pass): extract a shared RV32 instruction-encoder header for the six sim/tests files that copy `i_type`/`b_type`/etc.; extract the 5×-repeated issue-consumed tail in `warp_scheduler.cpp` (BARRIER/TWAIT/TMEMBASE/INVALID/EBREAK) into a helper. Alignment-fault implementation remains out of scope (spec-reconciled only, per §7.5).
 **Author:** orchestrator
 
 ---
