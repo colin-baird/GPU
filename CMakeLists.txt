@@ -76,6 +76,14 @@ if(BUILD_TESTS)
     # the Phase-0 golden.
     add_subdirectory(tests/layernorm_full_cc)
 
+    # Softmax-causal test bench, Phase 2b (project-plans/precious-tumbling-melody.md):
+    # the in-kernel CAUSAL softmax epilog for GPT-2 attention -- int32 [T][T]
+    # scores -> max-scaled int8 P (masked entries 0) + int32 row denominators,
+    # bit-identical to tools/gpt2_model.py `_attention_fixed`'s softmax steps.
+    # Synthetic-only (no P golden in the artifact set by design; real validation
+    # arrives end-to-end in Phase 2c). Runtime row-max + sum SMEM+BARRIER trees.
+    add_subdirectory(tests/softmax_causal_cc)
+
     # GPT-2 prefill, Phase 1 (project-plans/precious-tumbling-melody.md): the
     # multi-launch plumbing later phases build on -- a 256 MiB memory map, a
     # host-side launch sequencer (tests/common/launch_sequencer.h), and

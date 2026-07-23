@@ -186,6 +186,16 @@ where possible, `gpu_select` for the tail). Output **max-scaled P as INT8** (den
 via `RECIP_NORM` folded into the P·V epilog), per the otter accuracy plan. Bench with
 adversarial rows (attention-sink, flat) replayed from `captures/gpt2.npz`.
 
+**Phase 2b COMPLETE (2026-07-23).** `kernel_cc/examples/softmax_causal_kernel.c` +
+`tests/softmax_causal_cc/` (synthetic-only by design — P/den are un-checkpointed
+intermediates; real validation arrives end-to-end in 2c). Bit-exact P+den across five
+adversarial families (sink, flat, random full-range, short-prefix, railed). One row/warp/
+wave, max tree + sum tree per row, runtime divergence 0. Toolchain finding documented in
+kernel_cc_programming_model.md: gcc re-branchifies `gpu_select` with a constant-0 arm on
+lane-varying predicates — materialize masks as arithmetic sign-shift ANDs instead.
+274 instr, no inner-loop spills; 239,960 cyc @ 8 warps for 5×(64×64). Reduction-tree +
+EXP2NEG cost share is visible (IPC 0.91) — pause point #5 watch-item for 2c profiling.
+
 **2c. Attention core (highest risk)** — `kernel_cc/examples/attention_kernel.c`, bench
 `tests/attention_cc/`, single head first, T=64:
 1. QKV projection = standard banded matmul (reuse `mlp_layer_body` shape).

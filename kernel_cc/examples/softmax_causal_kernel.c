@@ -1,0 +1,187 @@
+/* ============================================================================
+ * softmax_causal_kernel.c — in-kernel CAUSAL softmax epilog for GPT-2 attention
+ * (kernel_cc frontend), Phase 2b of project-plans/precious-tumbling-melody.md.
+ *
+ * Consumes an int32 [T][T] score matrix and emits, per row i, max-scaled int8 P
+ * (masked entries zero) plus an int32 row denominator. Bit-identical to the
+ * softmax steps of tools/gpt2_model.py `_attention_fixed` (masked / rowmax /
+ * delta / u / e / p_q / den) at T=64. The P·V + RECIP_NORM normalization is
+ * deliberately NOT here — it is Phase 2c's attention-kernel epilog, which
+ * consumes this P/den pair. See softmax_causal_params.h for the full math and
+ * the constant derivations.
+ *
+ * Layout: T=64 score rows x T=64 columns. ONE row per warp per wave; warps
+ * sweep the row space in a FIXED number of waves
+ * (num_waves = ceil(T / num_warps), uniform across all warps and lanes) so
+ * every resident warp executes the SAME number of __syncthreads() barriers —
+ * BARRIER is all-resident-warp (spec sec 2.5/4.9); an unequal per-warp barrier
+ * count would deadlock. The `row < T` guard derives solely from warp_id + a
+ * uniform loop bound (never lane_id), so it is warp-uniform (the divergence
+ * pass prunes it): the guard wraps only the per-lane WORK and the final stores,
+ * NEVER a barrier. Out-of-range rows in the final wave still store their seed
+ * (INT32_MIN for the max tree, 0 for the sum tree) into their per-warp
+ * reduction region and cross both barriers.
+ *
+ * Within a row each lane owns SC_CHUNKS=2 strided columns col = lane + 32*j
+ * (32*2 = 64). Causal validity (col <= row) is per-lane DATA, kept branchless
+ * with gpu_select — it never becomes real control-flow divergence. Two
+ * cross-lane reductions per wave over a per-warp 32-word SMEM region (reused
+ * between the two — safe: within a warp the 32 lanes run in lockstep, so the
+ * sum store cannot race the max read; across warps the regions are disjoint):
+ *   1. rowmax = MAX over valid columns of score   (int32; invalid seeded
+ *               INT32_MIN so they never win the max)
+ *   2. den    = SUM over columns of the stored p  (int32; masked p already 0)
+ *
+ * Per-column chain (see softmax_causal_params.h):
+ *   delta = rowmax - score                    (int32; wraps defined via u32 sub)
+ *   u     = clip(sra_round((int64)delta*M, s), 0, 65535)
+ *   e     = EXP2NEG(u)                         (Q0.16, SFU fid 1)
+ *   p     = valid ? clip(sra_round(e, P_RSHIFT), 0, 127) : 0   (int8)
+ * delta is int32 and M is int32; their product is taken as (int64_t)delta * M
+ * so gcc emits the MUL/MULH pair (int32 x int32 -> int64) — the full 64-bit
+ * product before the rounding shift, never the truncated low word.
+ *
+ * NOTE on the INT32_MIN max seed vs the reference's -(1<<30): identical for any
+ * real score row (scores fit ~+-2^20, and column i is always valid so rowmax is
+ * a real score). INT32_MIN is the strictly-correct "never wins" seed and only
+ * differs from -(1<<30) for synthetic scores below -2^30 (which real attention
+ * never produces); the bench golden uses the same INT32_MIN seed, so kernel and
+ * golden stay bit-exact by construction.
+ *
+ * Args (mirroring _attention_fixed's softmax portion):
+ *   arg0 scores_base  int32 row-major [T][T]  (Q.K^T scores)
+ *   arg1 p_out_base   int8  row-major [T][T]  (max-scaled P; masked entries 0)
+ *   arg2 den_out_base int32[T]                (per-row denominator, >= 1)
+ *   arg3 score_m      int32                   (score requant multiplier M)
+ *   arg4 shift_s      uint32                  (score requant shift s; s >= 1)
+ *   arg5 unused
+ * ============================================================================ */
+#include "gpu.h"
+#include "softmax_causal_params.h"
+
+/* Round-to-nearest arithmetic right shift by k >= 1: (v + (1<<(k-1))) >> k.
+ * Mirrors gpt2_model.py sra_round for k > 0 (the score requant s and P_RSHIFT
+ * are both positive). */
+static inline int32_t sc_sra_round32(int32_t v, uint32_t k) {
+    return (v + (int32_t)(1u << (k - 1u))) >> k;
+}
+
+static inline int32_t sc_sra_round64(int64_t v, uint32_t k) {
+    return (int32_t)((v + ((int64_t)1 << (k - 1u))) >> k);
+}
+
+/* Branchless signed min/max via gpu_select (a<b / a>b are values, not control
+ * flow) — used for both the cross-lane reduction and the per-lane saturating
+ * clamps. Plain `if`-clamps on per-lane data (u, p) would lower to real branches
+ * that split the active mask at runtime (measured divergence); gpu_select keeps
+ * the whole per-column chain warp-uniform. */
+static inline int32_t sc_smax(int32_t a, int32_t b) {
+    return (int32_t)gpu_select((uint32_t)(a > b), (uint32_t)a, (uint32_t)b);
+}
+static inline int32_t sc_smin(int32_t a, int32_t b) {
+    return (int32_t)gpu_select((uint32_t)(a < b), (uint32_t)a, (uint32_t)b);
+}
+
+/* Per-column P: max-scaled int8, zero when masked.
+ *
+ * `valid_mask` is the causal predicate materialized as an ARITHMETIC all-ones/
+ * all-zeros word (0xFFFFFFFF valid, 0 masked) — NOT a 0/1 bool. gpu_select with
+ * a constant-0 arm collapses to `p & (0-cond)`, which gcc's cost model then
+ * "optimizes" back into a real branch on lane-varying `col <= row` (measured
+ * runtime divergence). Building the mask from a sign shift and ANDing it keeps
+ * the whole per-column chain branchless / warp-uniform (see the call site). */
+static inline int32_t sc_column_p(int32_t rowmax, int32_t score, int32_t valid_mask,
+                                  int32_t score_m, uint32_t shift_s) {
+    /* delta = rowmax - score, defined two's-complement wrap (avoids signed
+     * overflow UB so kernel and golden wrap identically on adversarial rows). */
+    const int32_t delta = (int32_t)((uint32_t)rowmax - (uint32_t)score);
+    /* int32 x int32 -> int64: gcc emits MUL (low) + MULH (high). */
+    const int64_t prod = (int64_t)delta * (int64_t)score_m;
+    /* clip(u, 0, 65535) — branchless (u is per-lane data). */
+    int32_t u = sc_sra_round64(prod, shift_s);
+    u = sc_smin(sc_smax(u, 0), SC_U16_MAX);
+    const uint32_t e = gpu_exp2neg((uint32_t)u);        /* Q0.16 */
+    /* clip(sra_round(e, 9), 0, 127) — e >= 0 so p >= 0; cap at 127 branchless. */
+    const int32_t p = sc_smin(sc_sra_round32((int32_t)e, SC_P_RSHIFT), SC_P_MAX);
+    /* causal mask zeroes invalid columns (branchless AND, see the note above). */
+    return p & valid_mask;
+}
+
+int kernel_main(uint32_t scores_base, uint32_t p_out_base, uint32_t den_out_base,
+                uint32_t score_m, uint32_t shift_s, uint32_t arg5) {
+    (void)arg5;
+
+    const uint32_t warp = gpu_warp_id();
+    const uint32_t lane = gpu_lane_id();
+    const uint32_t num_warps = gpu_num_warps();
+    const int32_t m = (int32_t)score_m;
+
+    /* 128 B (32 words) of shared memory per warp for the cross-lane reductions. */
+    const uint32_t smem_base = warp * (SC_LANES * 4u);
+
+    /* Fixed wave count (uniform across all warps and lanes) — see header. */
+    const uint32_t num_waves = (SC_T + num_warps - 1u) / num_warps;
+
+    for (uint32_t wave = 0u; wave < num_waves; ++wave) {
+        const uint32_t row = wave * num_warps + warp;   /* uniform across lanes */
+        const int active = row < SC_T;
+        const uint32_t row_scores = scores_base + row * SC_T * 4u;   /* int32 row */
+
+        /* -------- Reduction 1: rowmax = max over VALID columns of score ----- */
+        int32_t lane_max = (int32_t)0x80000000;   /* INT32_MIN seed */
+        if (active) {
+            for (uint32_t j = 0u; j < SC_CHUNKS; ++j) {
+                const uint32_t col = lane + SC_LANES * j;
+                const int32_t score =
+                    (int32_t)gpu_load_u32(row_scores + col * 4u);
+                /* valid_mask = 0xFFFFFFFF if col <= row else 0, via a sign shift
+                 * (col,row in [0,63] so row-col never overflows int32). */
+                const int32_t valid_mask =
+                    ~(((int32_t)row - (int32_t)col) >> 31);
+                /* invalid columns seeded INT32_MIN so they never win the max. */
+                const int32_t masked =
+                    (score & valid_mask) | ((int32_t)0x80000000 & ~valid_mask);
+                lane_max = sc_smax(lane_max, masked);
+            }
+        }
+        gpu_shst((uint32_t)lane_max, smem_base + lane * 4u, 0);
+        __syncthreads();
+        int32_t rowmax = (int32_t)0x80000000;
+        for (uint32_t c = 0u; c < SC_LANES; ++c) {
+            rowmax = sc_smax(rowmax, (int32_t)gpu_shld(smem_base + c * 4u, 0));
+        }
+
+        /* -------- P pass + Reduction 2: den = sum over columns of stored p -- */
+        int32_t lane_psum = 0;
+        if (active) {
+            for (uint32_t j = 0u; j < SC_CHUNKS; ++j) {
+                const uint32_t col = lane + SC_LANES * j;
+                const int32_t score =
+                    (int32_t)gpu_load_u32(row_scores + col * 4u);
+                const int32_t valid_mask =
+                    ~(((int32_t)row - (int32_t)col) >> 31);
+                const int32_t p = sc_column_p(rowmax, score, valid_mask, m, shift_s);
+                *(volatile int8_t*)(uintptr_t)(p_out_base + row * SC_T + col) =
+                    (int8_t)p;
+                lane_psum += p;
+            }
+        }
+        gpu_shst((uint32_t)lane_psum, smem_base + lane * 4u, 0);
+        __syncthreads();
+        int32_t den = 0;
+        for (uint32_t c = 0u; c < SC_LANES; ++c) {
+            den += (int32_t)gpu_shld(smem_base + c * 4u, 0);
+        }
+        if (den < 1) {
+            den = 1;                                  /* den = max(sum, 1) */
+        }
+
+        /* One int32 den per row: every lane redundantly stores the same
+         * uniform value to the same address (branchless; avoids a lane guard). */
+        if (active) {
+            gpu_store_u32(den_out_base + row * 4u, (uint32_t)den);
+        }
+    }
+
+    return 0;
+}

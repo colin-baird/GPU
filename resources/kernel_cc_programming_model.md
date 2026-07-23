@@ -93,6 +93,7 @@ exactly like an assembly kernel.
 | `kernel_cc/examples/gemv_ragged_kernel.c` | The warp-divergence demonstration kernel — ragged-row GEMV, one row per lane, bounds-guard early return; see "Worked example" below. |
 | `kernel_cc/examples/mlp_forward_kernel.c` | The first end-to-end inference kernel — embedding gather -> linear+SiLU -> linear -> RMSNorm -> logits, chained across warps in one launch via SMEM-resident A-tile-major activations (bench: `tests/mlp_forward_cc/`); see "Chaining layers" below. |
 | `kernel_cc/examples/layernorm_full_kernel.c` | The first kernel to compute real GPT-2 math — mean-subtracted LayerNorm (int16 in / int8 out) with per-channel γ/β fold: two cross-lane SMEM+BARRIER reductions (Σx, then Σc'²), `RSQRT`, and the signed×unsigned MULHSU requant idiom (see the SFU section). Bit-exact to `tools/gpt2_model.py` `_ln_apply`; bench `tests/layernorm_full_cc/` has an opt-in `--real` mode against real layer-0 weights. |
+| `kernel_cc/examples/softmax_causal_kernel.c` | The in-kernel CAUSAL softmax epilog for GPT-2 attention (Phase 2b) — int32 [T][T] score rows → runtime row-max (SMEM+BARRIER max tree, invalid lanes seeded `INT32_MIN`) + branchless causal mask → `EXP2NEG` → max-scaled int8 P (masked entries 0) + int32 row denominators (sum tree). Bit-exact to the softmax steps of `tools/gpt2_model.py` `_attention_fixed`; `EXP2NEG(u)` on an `(int64)delta*M` product (MUL/MULH pair) with a u16 clip; fully warp-uniform (see the zero-arm-select note above). Bench `tests/softmax_causal_cc/` is synthetic-only (the P·V + `RECIP_NORM` normalization is Phase 2c's epilog). |
 
 ## Programming model
 
@@ -668,6 +669,20 @@ values; reach for an actual divergent `if` when the two sides do
 meaningfully different, expensive work (different memory access patterns,
 different loop trip counts) where computing both unconditionally would cost
 more than the divergence itself.
+
+**Watch the zero-arm select.** `gpu_select(cond, v, 0)` — a mask with a
+constant-0 arm — collapses to `v & (0-cond)`, and gcc's cost model happily
+"optimizes" *that* back into a real conditional branch (skip the combine when
+`cond` is false). If `cond` is lane-varying (e.g. a causal `col <= row` mask)
+the pass then keeps that branch and it **splits the active mask at runtime** —
+the exact divergence `gpu_select` was meant to avoid. `softmax_causal_kernel.c`
+hit this masking attention P to zero; the fix is to apply the predicate as an
+explicit arithmetic AND built from a **sign shift**, not a boolean:
+`int32_t vmask = ~(((int32_t)row - (int32_t)col) >> 31); p &= vmask;` (all-ones
+when valid, zero when masked). gcc treats the shift-derived word as data and
+keeps the AND branchless — verified by `divergent_branches == 0` in the bench.
+A select whose false arm is a *non-zero* value (e.g. seeding an invalid max
+lane with `INT32_MIN`) does not trip this and stays branchless as written.
 
 ### 2. Keep the tensor core fed: restage ahead, TWAIT only where required
 
