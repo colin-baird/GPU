@@ -152,15 +152,14 @@ blob at 0x0400_0000, 128-B-aligned scratch above; producer/consumer/panic smoke 
 CTest: gpt2_launch_smoke, gpt2_launch_smoke_w3, gpt2_artifact_load w/ SKIP_RETURN_CODE 77
 when weights absent). Hidden-assumption sweep: nothing in the sim breaks at 256 MiB (L1
 math address-agnostic, validate() has no cap, u32 bounds fine); dramsim3 backend verified
-manually. **Latent timing-model defect found (deferred, bench-side workaround in place):
-an `EBREAK` fetched in the branch shadow of an unresolved same-warp redirect (e.g. a
-panic block emitted after a function's `ret`) is speculatively decoded and latches a
-spurious panic at low warp counts (reproduced at 1–6 warps, masked at 7–8). Proposed fix:
-decode-stage squash of EBREAK under an in-flight redirect for the same warp
-(decode_stage.cpp targets mask). Note for kernel authors until fixed: keep `gpu_panic()`
-out of `ret`-shadow positions (entry-point panics work); per-lane data panics are
-independently impossible by contract (divergence pass rejects lane-varying branches to
-noreturn blocks) — surface per-lane status words to the host instead.**
+manually. A latent timing-model defect found here (wrong-path `EBREAK` in a `ret`'s
+branch shadow latching a spurious panic at 1–6 warps) was **fixed separately by the
+fault-contract work** (`project-plans/soundly-trapping-shadow.md`: fault registration at
+ISSUE behind the branch-shadow gate, spec §4.8) — warp-uniform `gpu_panic()` is now safe
+in any position and the smoke consumer's null-base guard exercises exactly the
+once-dangerous placement as a standing regression test. Still true by contract:
+per-lane data panics are impossible (the divergence pass rejects lane-varying branches
+to noreturn blocks) — kernels surface per-lane status words to the host instead.
 
 ## Phase 2 — New kernel building blocks (each with its own targeted bench + bit-exact C++ golden)
 
