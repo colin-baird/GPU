@@ -145,10 +145,9 @@ int main(int argc, char* argv[]) {
             return kExitNoPanicSnapshot;
         }
 
-        // panic_active is true from PanicController::trigger() through the
-        // tick that sets done_=true. The panic span therefore covers
-        // step-1 latch (1 tick) + step-2 drain (≤ MAX_DRAIN_CYCLES) + step-3
-        // halt (1 tick).
+        // panic_active is true from PanicController::trigger_functional()
+        // through the tick that sets done_=true. The panic span therefore
+        // covers step-2 drain (≤ MAX_DRAIN_CYCLES) + step-3 halt (1 tick).
         const uint64_t panic_span = panic_last_active_cycle - panic_first_active_cycle + 1;
 
         const bool ok_panic_cause  = model.panic_cause() == kPanicCause;

@@ -413,7 +413,7 @@ returns.
 |-------|---------|-----------------|----------|
 | **State predicate** | `bool` | `<prefix>_<adjective>` | `current_busy()`, `next_stalled()`, `current_in_flight(w)`, `current_pending(w, r)`, `current_fifo_empty()` |
 | **Possession predicate** | `bool` | `<prefix>_has_<noun>` | `current_has_result()`, `current_has_response()` |
-| **Payload accessor** | non-`bool` (`std::optional<T>`, payload struct, scalar id) | `<prefix>_<noun>` | `current_output()`, `current_pending_warp()`, `next_redirect()`, `current_ebreak_request()`, `current_fifo_front()` |
+| **Payload accessor** | non-`bool` (`std::optional<T>`, payload struct, scalar id) | `<prefix>_<noun>` | `current_output()`, `current_pending_warp()`, `next_redirect()`, `current_fifo_front()` |
 
 Rules:
 
