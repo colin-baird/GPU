@@ -698,7 +698,6 @@ KNOWN_ACCESSOR_NAMES = (
     "is_pending", "is_active", "is_busy", "has_pending_work",
     "has_response", "has_pending", "pending_warp", "pending_fill",
     "committed_entry", "current_output", "current_redirect_request",
-    "current_ebreak_request",
 )
 KNOWN_ACCESSOR_RE = re.compile(
     r"^(" + "|".join(re.escape(n) for n in KNOWN_ACCESSOR_NAMES) + r")$"
@@ -958,12 +957,10 @@ EDGE_LABEL_OVERRIDES: dict[tuple[str, str, str], str] = {
 #   - Panic-flush cascade: TimingModel makes the actual `flush()` calls
 #     gated by `pending_panic_flush_`, but the conceptual source is
 #     PanicController arming the flush via its evaluate() drain.
-#   - DecodeStage/L1Cache -> TimingModel: TimingModel reads
-#     `decode_->current_ebreak_request()` and cache trace events from
-#     `tick()` and `record_cycle_trace()` respectively; we don't walk
-#     TimingModel's orchestration methods because the bulk of their
-#     calls are evaluate()/commit() lifecycle calls that would
-#     over-generate edges.
+#   - L1Cache -> TimingModel: TimingModel reads cache trace events from
+#     `record_cycle_trace()`; we don't walk TimingModel's orchestration
+#     methods because the bulk of their calls are evaluate()/commit()
+#     lifecycle calls that would over-generate edges.
 MANUAL_AST_EDGES: list[tuple[str, str, str, str]] = [
     # (src, dst, classification, label)
     ("PanicController", "WarpScheduler",        "REGISTERED", "flush"),
@@ -971,7 +968,6 @@ MANUAL_AST_EDGES: list[tuple[str, str, str, str]] = [
     ("PanicController", "LoadGatherBufferFile", "REGISTERED", "flush"),
     ("PanicController", "WritebackArbiter",     "REGISTERED", "flush"),
 
-    ("DecodeStage", "TimingModel", "REGISTERED", "ebreak"),
     ("L1Cache",     "TimingModel", "REGISTERED", "trace events"),
 
     # Cross-stage Wires owned by TimingModel. Pass B/C does not walk
@@ -984,8 +980,14 @@ MANUAL_AST_EDGES: list[tuple[str, str, str, str]] = [
     #   - instr_buffer_flush_request_: FetchStage::apply_redirect drives
     #     this Wire; per-warp InstructionBuffer::commit(flush_bit)
     #     invoked from TimingModel's commit phase reads its bit.
-    ("TimingModel", "FetchStage",  "COMBINATIONAL", "deactivation"),
-    ("FetchStage",  "TimingModel", "COMBINATIONAL", "instr_buffer flush"),
+    #   - panic_issue_inhibit_ (defect D2 / spec §4.8): TimingModel's
+    #     top-of-tick panic observation drives this Wire when it observes
+    #     FunctionalModel::is_panicked(); WarpScheduler::evaluate reads it
+    #     via set_panic_issue_inhibit back-pointer to suppress this cycle's
+    #     issue (per-boundary inventory row 23).
+    ("TimingModel", "FetchStage",   "COMBINATIONAL", "deactivation"),
+    ("FetchStage",  "TimingModel",  "COMBINATIONAL", "instr_buffer flush"),
+    ("TimingModel", "WarpScheduler", "COMBINATIONAL", "panic inhibit"),
 ]
 # Note: branch resolution lives in `ALUUnit::evaluate()`
 # (`note_resolved_correctly`), so the `ALUUnit → BranchShadowTracker`

@@ -152,10 +152,20 @@ private:
     // sim-instrumentation taxonomy.
     uint64_t cycle_ = 0;  // sim-instrumentation
     // Evaluate→commit handoff within a single tick. Driven at top-of-tick
-    // when the committed ebreak request is observed; read at the
-    // commit-phase panic-flush cascade. Wire<bool> encodes the transient
+    // when a pending fault is observed and the panic FSM is triggered; read at
+    // the commit-phase panic-flush cascade. Wire<bool> encodes the transient
     // semantics.
     Wire<bool> pending_panic_flush_;
+    // Panic issue-inhibit Wire (defect D2, contract §3). Driven at top-of-tick
+    // on the same cycle as pending_panic_flush_ (when a fault is observed and
+    // the panic FSM triggers), read by WarpScheduler::evaluate() later in the
+    // same tick to suppress that cycle's issue. Closes the boundary-cycle
+    // commit window in which one more instruction from another warp would
+    // functionally execute before the flush cascade. Reset at top-of-tick — the
+    // wire's role is one tick: producer is the top-of-tick panic observation,
+    // consumer is scheduler.evaluate(), both within the same tick. The panic
+    // branch of tick() does not run the scheduler, so the wire is inert there.
+    Wire<bool> panic_issue_inhibit_;
     // Per-warp ECALL deactivation request. The ECALL-retirement path (off
     // opcoll's committed output) drives a per-warp bit mid-tick BEFORE
     // fetch.evaluate() reads warp eligibility; fetch combinationally masks

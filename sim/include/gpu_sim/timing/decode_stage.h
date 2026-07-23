@@ -12,17 +12,6 @@ namespace gpu_sim {
 
 class ALUUnit;  // forward decl: decode reads alu.next_redirect()
 
-// REGISTERED EBREAK side-channel. evaluate() writes next_ebreak_request_
-// when it sees an EBREAK at decode; commit() flips next_ -> current_;
-// TimingModel::tick() observes current_ebreak_request() at the top of the
-// *next* tick (one cycle later) and triggers the panic controller. The
-// +1 cycle delay is intentional.
-struct EBreakRequest {
-    bool valid = false;
-    uint32_t warp_id = 0;
-    uint32_t pc = 0;
-};
-
 class DecodeStage : public PipelineStage, public RegisteredStage {
 public:
     DecodeStage(WarpState* warps, FetchStage& fetch);
@@ -38,12 +27,6 @@ public:
     void commit() override;
     void reset() override;
 
-    // REGISTERED ebreak signal: TimingModel reads current_ebreak_request()
-    // at the top of the next cycle (after this cycle's commit() latched the
-    // staged value) to decide whether to call panic_->trigger().
-    const EBreakRequest& current_ebreak_request() const {
-        return ebreak_request_.current();
-    }
     std::optional<uint32_t> current_pending_warp() const {
         if (!pending_.current().valid) return std::nullopt;
         return pending_.current().target_warp;
@@ -106,13 +89,6 @@ private:
         uint32_t target_warp;
         bool valid = false;
     };
-
-    // REGISTERED ebreak side-channel: evaluate() stages the request;
-    // commit() latches it; TimingModel reads current_ebreak_request() at
-    // the top of the next tick. seed_next() seeds it alongside pending_,
-    // which is byte-identical because evaluate() unconditionally restages
-    // the value (EBreakRequest{}) at its top before any conditional write.
-    Reg<EBreakRequest> ebreak_request_;
 
     // Pending decode register (see PendingDecode above).
     Reg<PendingDecode> pending_;

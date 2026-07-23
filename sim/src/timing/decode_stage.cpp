@@ -5,24 +5,15 @@ namespace gpu_sim {
 
 DecodeStage::DecodeStage(WarpState* warps, FetchStage& fetch)
     : warps_(warps), fetch_(fetch) {
-    register_state(&ebreak_request_, &pending_);
+    register_state(&pending_);
 }
 
 void DecodeStage::seed_next() {
     // Re-establish the carry-forward pending slot at the top of the tick.
-    // seed_all() also seeds ebreak_request_, which is a no-op observable
-    // because evaluate() unconditionally restages it (EBreakRequest{}) at
-    // its top before any conditional write.
     seed_all();
 }
 
 void DecodeStage::evaluate() {
-    // Write only into the staged slot. commit() latches it; TimingModel
-    // observes the committed value at the top of the *next* tick. Reset the
-    // staged slot to invalid each evaluate to prevent a stale request from
-    // carrying.
-    ebreak_request_.set_next(EBreakRequest{});
-
     // Apply the COMBINATIONAL-backward redirect-invalidate at the top of
     // evaluate(), BEFORE the carry-forward guard. The ALU resolved the
     // branch earlier in this same tick (back-to-front sweep); fetch.evaluate()
@@ -49,8 +40,9 @@ void DecodeStage::evaluate() {
         // Carried-forward pending: retry the buffer push (§4.2 decode
         // backpressure). Even when the retry succeeds, no new fetch output is
         // consumed this cycle — the committed busy state fetch observed still
-        // reflects the stall, and the fetch output register (which may hold a
-        // deferred EBREAK) is decoded only once the stall has cleared.
+        // reflects the stall, and the fetch output register is decoded only
+        // once the stall has cleared. EBREAK carries here like any instruction
+        // (spec §4.8: fault registration is at issue, not decode).
         if (!warps_[pending_.next().target_warp].instr_buffer.is_full()) {
             warps_[pending_.next().target_warp].instr_buffer.stage_push(
                 pending_.next().entry);
@@ -73,13 +65,10 @@ void DecodeStage::evaluate() {
 
     DecodedInstruction decoded = Decoder::decode(fetch_out->raw_instruction);
 
-    if (decoded.type == InstructionType::EBREAK) {
-        ebreak_request_.next_mut().valid = true;
-        ebreak_request_.next_mut().warp_id = fetch_out->warp_id;
-        ebreak_request_.next_mut().pc = fetch_out->pc;
-        return;
-    }
-
+    // EBREAK is enrolled into the instruction buffer like any instruction
+    // (spec §4.8, contract §1): fault registration happens at ISSUE, behind
+    // the scheduler's branch-shadow gate, so a wrong-path EBREAK squashed by a
+    // redirect flush never registers a panic. Decode has no fault role.
     BufferEntry entry;
     entry.decoded = decoded;
     entry.warp_id = fetch_out->warp_id;
@@ -107,22 +96,19 @@ void DecodeStage::evaluate() {
 }
 
 void DecodeStage::commit() {
-    // Latch the registered state. The REGISTERED ebreak side-channel —
-    // TimingModel reads current_ebreak_request() at the *top* of the next
-    // tick to decide whether to panic_->trigger(). The double-buffered
-    // pending slot — evaluate() wrote the staged value and already applied
-    // any redirect-invalidate to it the same cycle the branch resolved.
-    // The pending->buffer push is not done here. evaluate() stages the push
-    // via instr_buffer.stage_push(); the per-warp commit driven from
+    // Latch the registered state. The double-buffered pending slot —
+    // evaluate() wrote the staged value and already applied any
+    // redirect-invalidate to it the same cycle the branch resolved. The
+    // pending->buffer push is not done here. evaluate() stages the push via
+    // instr_buffer.stage_push(); the per-warp commit driven from
     // TimingModel::tick() applies the staged push pop-then-push alongside
     // pending_'s flip.
     commit_all();
 }
 
 void DecodeStage::reset() {
-    // reset_all() clears both the committed and staged slots of
-    // ebreak_request_ and pending_ (each back to its value-initialized state,
-    // which is the prior reset's {} / valid=false).
+    // reset_all() clears both the committed and staged slots of pending_
+    // (back to its value-initialized state, valid=false).
     reset_all();
     redirect_override_.reset();
 }

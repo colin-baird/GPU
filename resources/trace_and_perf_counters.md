@@ -170,7 +170,7 @@ are exhaustively enumerated in
 | `WRITEBACK_WAIT` | Warp has a result parked in an execution unit's result buffer, or a gather buffer is full and waiting on the arbiter. |
 | `AT_REST` | Warp is active but not owning any pipeline resource — see `WarpRestReason`. |
 | `AT_BARRIER` | Warp has issued a `BARRIER` and is parked awaiting release (every resident warp must arrive). Distinct from `AT_REST` so the barrier-wait span — whose width is the arrival skew — is visible directly on the timeline. |
-| `PANIC_DRAIN` | Simulation is draining after a panic — an EBREAK, or a functional-model fault the timing run observed via `FunctionalModel::is_panicked()` (a partial-mask uniform-only op or an uninstrumented/overflowing divergent branch, spec §4.8.3). |
+| `PANIC_DRAIN` | Simulation is draining after a panic. Every fault registers at **issue** inside the functional model (EBREAK's r31 cause, or a divergence fault 0x3–0x6 — a partial-mask uniform-only op, a non-uniform JALR, or an uninstrumented/overflowing divergent branch) and the timing run observes it via `FunctionalModel::is_panicked()` at the top of the next tick (spec §4.8). |
 | `RETIRED` | Warp has deactivated (ECALL or explicit termination). |
 
 When a warp is `AT_REST` its slice name is the `WarpRestReason` instead of the
@@ -321,7 +321,7 @@ discrete pipeline actions. All carry a base args payload of
 | `issue` | Warp track of issuing warp | Every cycle the scheduler committed an issue output | `active_lane_count` (popcount of the issued instruction's active mask); `div_outcome` (omitted when `none`) — spec §2.6. `IssueOutput` always carries the functional model's `TraceEvent`, so unlike the warp-track slices (§3.4), this event carries both args for EVERY issued instruction regardless of target unit — the single universal per-instruction site for divergence observability. |
 | `branch_redirect` | Warp track of branching warp | When the operand-collector output corresponds to a branch that mispredicted (a plain predicted-vs-actual-target check; this pre-existing firing condition is NOT divergence-aware, so it does not fire for every `DIVERGE_PUSH`/`JOIN_SWITCH` — see `branch_flushes` in §5.3 for the complete count) | `branch_target` |
 | `writeback` | Warp track of writing warp | Every cycle the writeback arbiter committed a result | — |
-| `panic_trigger` | Panic hardware track | Once, the cycle panic was triggered — either decode detecting EBREAK, or `TimingModel::tick()` observing a functional-model fault (partial-mask op / uninstrumented or overflowing divergent branch, spec §4.8.3) | `cycle`, `panic_warp`, `panic_pc` |
+| `panic_trigger` | Panic hardware track | Once, the cycle panic was triggered — `TimingModel::tick()` observing a functional-model fault via `is_panicked()` (EBREAK registered at issue with its r31 cause, or a divergence fault 0x3–0x6; spec §4.8) | `cycle`, `panic_warp`, `panic_pc` |
 | `cache_miss_alloc` | Cache hardware track | When a cache miss allocated an MSHR | `line_addr`, `is_store`, `merged_secondary` |
 | `memory_response_complete` | Cache hardware track | When an MSHR fill completed | `line_addr`, `is_store`, `chain_length_at_fill`, `deferred` |
 | `secondary_drain` | Cache hardware track | When a secondary MSHR retired (one chain step) | `line_addr`, `is_store` |

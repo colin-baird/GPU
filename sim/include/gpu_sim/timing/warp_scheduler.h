@@ -119,6 +119,21 @@ public:
     // empty-FIFO default convention used for a null LdStUnit).
     void set_tensor_unit(TensorUnit* tensor_unit) { tensor_unit_ = tensor_unit; }
 
+    // Wire the COMBINATIONAL-backward panic issue-inhibit Wire owned by
+    // TimingModel (contract §3, defect D2). TimingModel drives it at
+    // top-of-tick on the cycle it observes a pending fault and fires the panic
+    // trigger; the scheduler reads it at the top of evaluate() and issues
+    // nothing that cycle, closing the boundary-cycle commit window in which one
+    // more instruction from another warp would otherwise functionally execute
+    // before the flush cascade. Same shape as the writeback-stall freeze: the
+    // pending_panic_flush_ cascade resets the scheduler at this tick's commit
+    // anyway, so an inhibited evaluate() need only refrain from issuing.
+    // Nullptr-tolerant: tests that exercise the scheduler in isolation see no
+    // inhibit asserted.
+    void set_panic_issue_inhibit(const Wire<bool>* inhibit) {
+        panic_issue_inhibit_ = inhibit;
+    }
+
     // Test hooks. Unit tests exercise WarpScheduler without a real opcoll /
     // execution-unit set, so they drive the issue scoreboard directly:
     //  - test_set_unit_busy arms a unit's structural-hazard countdown; the
@@ -207,6 +222,11 @@ private:
     // Wired via set_tensor_unit(). Null in unit tests => the tensor FIFO gate
     // treats the FIFO as empty/never-full.
     TensorUnit* tensor_unit_ = nullptr;              // back-pointer
+    // Wired via set_panic_issue_inhibit(). COMBINATIONAL-backward Wire owned by
+    // TimingModel: driven at top-of-tick when a fault is observed and the panic
+    // FSM is triggered, read at the top of evaluate() to suppress this cycle's
+    // issue (defect D2). Null in unit tests => never inhibited.
+    const Wire<bool>* panic_issue_inhibit_ = nullptr;  // back-pointer
 
     // ---- Issue scoreboard --------------------------------------------------
     // Every cross-cycle register is a Reg<T>. The in-place-mutated

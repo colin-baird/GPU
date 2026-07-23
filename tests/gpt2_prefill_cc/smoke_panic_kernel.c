@@ -4,12 +4,11 @@
  * negative sub-test to confirm the launch sequencer detects and reports a
  * panicked launch (LaunchResult::panicked) and stops the sequence.
  *
- * The ebreak sits at the ENTRY of kernel_main (the target of crt0's
- * `call kernel_main`), NOT after a `ret`, so it is reached by the normal
- * fetch/redirect flow rather than in a branch shadow — unlike a gpu_panic()
- * emitted after a function's return, which the timing model can speculatively
- * decode at low warp counts (see smoke_consumer_kernel.c and the Phase-1
- * report). This is the safe, reliable way to trigger a panic from a kernel.
+ * An unconditional gpu_panic() at the ENTRY of kernel_main: the fault is on the
+ * committed (non-speculative) path and registers at ISSUE (spec §4.8), so the
+ * panic fires deterministically at every warp count. (A gpu_panic() in a
+ * ret-shadow position is now equally safe — the wrong-path EBREAK defect it
+ * used to trip is fixed; the consumer kernel exercises that placement.)
  * ============================================================================ */
 #include "gpu.h"
 

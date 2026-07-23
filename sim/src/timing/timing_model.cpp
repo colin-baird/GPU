@@ -317,6 +317,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // orchestrator's REGISTERED committed FIFO accessors, a direct clone of
     // the LDST FIFO-occupancy gate (spec sec 4.3).
     scheduler_->set_tensor_unit(tensor_.get());
+    // Panic issue-inhibit (defect D2): the scheduler reads this
+    // COMBINATIONAL-backward Wire at the top of evaluate() and issues nothing
+    // on the cycle the top-of-tick panic observation drives it.
+    scheduler_->set_panic_issue_inhibit(&panic_issue_inhibit_);
 
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(), func_model);
     // Wire the drained-query callable into the panic controller. The
@@ -500,6 +504,11 @@ bool TimingModel::tick() {
     // de-asserted and every per-warp commit is a normal
     // apply-staged-ops path.
     instr_buffer_flush_request_.reset();
+    // Panic issue-inhibit Wire (defect D2) — top-of-tick de-assert. Driven
+    // below by the top-of-tick panic observation on the cycle a fault fires the
+    // trigger; read by scheduler.evaluate() the same tick. Reset here so a tick
+    // with no trigger leaves it inert.
+    panic_issue_inhibit_.reset();
 
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         if (warps_[w].active_.current()) {
@@ -700,38 +709,29 @@ bool TimingModel::tick() {
     // is idempotent.
     panic_->seed_next();
 
-    // REGISTERED ebreak observation. decode.commit() at end of the previous
-    // cycle latched current_ebreak_request_. Trigger the panic controller
-    // at the *top* of this tick. Set pending_panic_flush_ so the
-    // commit-phase cascade at end of tick calls flush() on scheduler /
-    // opcoll / gather_file / wb_arbiter.
-    const auto& ebreak_req = decode_->current_ebreak_request();
+    // Functional-panic observation (spec §4.8, contract §1). EVERY fault now
+    // registers inside FunctionalModel::execute() at issue: a uniform-only op
+    // under a partial mask (cause 0x3), a non-uniform JALR (0x4), a divergent
+    // branch past the stack depth (0x5), a divergent branch with no armed
+    // SETRPC (0x6), or an EBREAK (r31-lane-0 cause). Each latches
+    // FunctionalModel::is_panicked() but does NOT retire the offending warp.
+    // Without observing it here the timing pipeline would spin forever on a
+    // never-retired warp (run(0) never returns). This is a REGISTERED
+    // observation: the fault was latched during last cycle's scheduler issue,
+    // behind the branch-shadow issue gate, so it is provably on the committed
+    // path — a wrong-path EBREAK never reaches issue and so never latches.
+    // trigger_functional() drains and halts (STATUS.DONE/STATUS.PANIC),
+    // preserving the already-latched cause. On the same cycle, drive
+    // panic_issue_inhibit_ so scheduler.evaluate() (later in this tick) issues
+    // nothing — closing the boundary-cycle commit window (defect D2) — and arm
+    // pending_panic_flush_ so the commit-phase cascade flushes the pipeline.
     bool panic_triggered_this_tick = false;
-    if (ebreak_req.valid && !panic_->is_active()) {
-        panic_->trigger(ebreak_req.warp_id, ebreak_req.pc);
-        pending_panic_flush_.drive(true);
-        panic_triggered_this_tick = true;
-    }
-
-    // Functional-panic observation (spec sec 4.8.3). A fault the functional
-    // model detects at issue -- a uniform-only op under a partial mask (cause
-    // 0x3), a non-uniform JALR (0x4), a divergent branch past the stack depth
-    // (0x5), or a divergent branch with no armed SETRPC (0x6) -- latches
-    // FunctionalModel::is_panicked() but raises NO decode-level EBREAK request
-    // and does NOT retire the offending warp. Without observing it here the
-    // timing pipeline would spin forever on a never-retired warp (run(0) never
-    // returns). Drive the SAME panic FSM used for EBREAK so the SM drains and
-    // halts (STATUS.DONE/STATUS.PANIC) and the runner's end-of-run
-    // is_panicked() exit path fires. The functional model already latched the
-    // cause, so use the cause-preserving entry point (which skips the r31 read
-    // that EBREAK's trigger() performs). Registered observation, mirroring the
-    // EBREAK path: the fault was latched during last cycle's scheduler issue.
-    if (!panic_triggered_this_tick && !panic_->is_active() &&
-        func_model_.is_panicked()) {
+    if (!panic_->is_active() && func_model_.is_panicked()) {
         panic_->trigger_functional(func_model_.panic_warp(),
                                    func_model_.panic_pc(),
                                    func_model_.panic_cause());
         pending_panic_flush_.drive(true);
+        panic_issue_inhibit_.drive(true);
         panic_triggered_this_tick = true;
     }
 
@@ -902,12 +902,13 @@ bool TimingModel::tick() {
     fetch_->evaluate();
     decode_->evaluate();
 
-    // EBREAK detection does not short-circuit the tick. Decode writes
-    // next_ebreak_request_ in its own evaluate(); commit() flips it; the
-    // *next* tick's top-of-tick observation (above) calls panic_->trigger()
-    // and arms pending_panic_flush_, which the commit-phase block at the
-    // end of this tick honors via
-    // scheduler/opcoll/gather_file/wb_arbiter -> flush().
+    // EBREAK detection does not short-circuit the tick. EBREAK is issue-
+    // consumed by the scheduler like BARRIER (spec §4.8): scheduler.evaluate()
+    // runs func_model_.execute() for it, which latches the whole-SM panic. The
+    // *next* tick's top-of-tick observation (above) sees is_panicked(), calls
+    // trigger_functional(), and arms pending_panic_flush_ (honored by the
+    // commit-phase scheduler/opcoll/gather_file/wb_arbiter -> flush() cascade)
+    // plus panic_issue_inhibit_ (which suppresses that next tick's issue).
 
     // Scheduler reads next_writeback_stall() at the top of evaluate()
     // (early-return on a stalled cycle) and produces next_output_.
@@ -999,9 +1000,10 @@ bool TimingModel::tick() {
 
     // Panic-flush cascade at the commit-phase boundary.
     // pending_panic_flush_ was armed at the top of this tick when
-    // current_ebreak_request_ was observed valid. Each stage's flush() body
-    // matches its reset() body for the panic case. The branch_tracker is
-    // also reset to its pre-panic clean state.
+    // func_model_.is_panicked() was observed (a fault registered at last
+    // cycle's issue). Each stage's flush() body matches its reset() body for
+    // the panic case. The branch_tracker is also reset to its pre-panic clean
+    // state.
     if (pending_panic_flush_.value()) {
         scheduler_->flush();
         opcoll_->flush();

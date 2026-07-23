@@ -143,6 +143,19 @@ void WarpScheduler::evaluate() {
         return;
     }
 
+    // Panic issue-inhibit (defect D2, contract §3). COMBINATIONAL-backward Wire
+    // driven by TimingModel::tick() at top-of-tick on the cycle it observes a
+    // pending fault (EBREAK or divergence) and fires the panic trigger. The
+    // back-to-front sweep runs the top-of-tick drive before this evaluate(), so
+    // the value is fresh. When asserted the scheduler issues nothing — no
+    // func_model_.execute() call, no architectural mutation — closing the
+    // boundary-cycle commit window. The pending_panic_flush_ cascade resets the
+    // scheduler at this tick's commit, so an early return (like the writeback
+    // stall above) is sufficient and leaves no stale issue state.
+    if (panic_issue_inhibit_ != nullptr && panic_issue_inhibit_->value()) {
+        return;
+    }
+
     output_.set_next(std::nullopt);
     diagnostics_.next_mut().fill(SchedulerIssueOutcome::INACTIVE);
 
@@ -521,6 +534,28 @@ void WarpScheduler::evaluate() {
         // (the model-divergence caveat in §4.8.3). In practice INVALID only
         // appears as uninitialized-BRAM fetch-ahead padding past a kernel's
         // ECALL/EBREAK, so the warp is deactivated by that exit regardless.
+        warps_[selected_warp].instr_buffer.stage_pop();
+        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
+        stats_.total_instructions_issued++;
+        stats_.warp_instructions[selected_warp]++;
+    } else if (has_selected_entry &&
+               selected_entry.decoded.type == InstructionType::EBREAK) {
+        // ---- EBREAK (fatal panic) -------------------------------------------
+        // Consumed entirely scheduler-side, mirroring BARRIER's issue-consumed
+        // shape: it occupies the cycle's single issue slot but is never
+        // dispatched to an execution unit, engages no operand collector, and
+        // reserves no writeback-bitmap slot (the SM is halting). This is the
+        // fault-REGISTRATION point (spec §4.8, contract §1): running
+        // func_model_.execute() here latches the whole-SM panic with the
+        // r31-lane-0 cause, exactly as a divergence fault (cause 0x3-0x6) does
+        // at issue. Because selection happens behind the branch-shadow issue
+        // gate, a wrong-path EBREAK can never reach this point — it stays in
+        // the instruction buffer until its shadowing branch resolves, and a
+        // redirect flush then discards it with no architectural effect. The
+        // top-of-tick FunctionalModel::is_panicked() observation in
+        // TimingModel::tick() picks up the latched cause next tick and drives
+        // the panic FSM (drain + halt).
+        func_model_.execute(selected_warp, selected_entry.pc);
         warps_[selected_warp].instr_buffer.stage_pop();
         diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
         stats_.total_instructions_issued++;

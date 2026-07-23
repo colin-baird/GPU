@@ -238,13 +238,14 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("ALUUnit", "FetchStage",  "COMBINATIONAL", "redirect"),
         ("ALUUnit", "DecodeStage", "COMBINATIONAL", "redirect"),
     ],
-    # Row 13 mixes two distinct signals: (a) DecodeStage publishes the
-    # EBREAK request that TimingModel reads at top-of-tick, and (b) the
-    # panic-flush cascade where PanicController triggers flush() on
-    # scheduler / opcoll / gather buffer / writeback arbiter at the
-    # commit-phase boundary.
+    # Row 13 is the panic-flush cascade: PanicController triggers flush()
+    # on scheduler / opcoll / gather buffer / writeback arbiter at the
+    # commit-phase boundary. The panic is armed by the top-of-tick
+    # FunctionalModel::is_panicked() observation (spec §4.8) — every fault,
+    # including EBREAK (issue-consumed by the scheduler), registers inside
+    # FunctionalModel::execute() at issue, so there is no decode-stage
+    # ebreak side-channel anymore.
     13: [
-        ("DecodeStage",     "TimingModel",          "REGISTERED", "ebreak"),
         ("PanicController", "WarpScheduler",        "REGISTERED", "flush"),
         ("PanicController", "OperandCollector",     "REGISTERED", "flush"),
         ("PanicController", "LoadGatherBufferFile", "REGISTERED", "flush"),
@@ -312,6 +313,15 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # WarpState list).
     19: [
         ("FetchStage", "TimingModel", "COMBINATIONAL", "instr_buffer flush"),
+    ],
+    # Row 23: TimingModel-owned panic issue-inhibit Wire (defect D2 /
+    # spec §4.8). TimingModel's top-of-tick panic observation drives
+    # `panic_issue_inhibit_` when it observes FunctionalModel::is_panicked();
+    # WarpScheduler::evaluate reads the wire via the nullptr-tolerant
+    # back-pointer and issues nothing that cycle, closing the boundary-cycle
+    # commit window.
+    23: [
+        ("TimingModel", "WarpScheduler", "COMBINATIONAL", "panic inhibit"),
     ],
     # Row 20: second cross-stage AGU FIFO (LdStUnit ⇄ SharedMemoryUnit) plus
     # the SharedMemoryUnit result edge to the writeback arbiter and a panic

@@ -1260,6 +1260,118 @@ can ever be live). The earlier two-entry `SYNC`/`DIV` stack and the depth-16 "co
 
 ---
 
+## Group G — Fault registration & termination
+
+Derived from §4.8 (panic mechanism, issue-registration), §4.8.4 (the
+fault-registration & termination contract), §4.9 (issue-consumed `SYSTEM` ops),
+and the tick discipline (`timing_discipline.md` rows 13, 22–23). The load-bearing
+change from earlier drafts: a fault is registered at **issue** (the functional
+`execute()` event), never at decode, so the registration cycle is derived from
+P1/P2 exactly like any issue, and the panic-controller hops follow from the
+one-REGISTERED-cycle observation edge.
+
+### G1 — Committed EBREAK: issue-register → observe → inhibit/flush → drain → halt *(registration hops exact; drain spot)*
+
+```
+I0: ADDI x31, x0, 0xAB   # panic cause into r31
+I1: EBREAK               # PC = 0x04
+```
+
+`num_warps = 1`. Per P1, I0 issues @3 (the functional `execute()` writes
+`x31 = 0xAB` at that same issue event), and I1 (EBREAK) issues @**4**. EBREAK is
+**issue-consumed** like `BARRIER` (§4.9): the scheduler runs `execute()` for it —
+which reads `r31` lane 0 (= `0xAB`, already written by I0's issue) and latches the
+panic `{warp = 0, pc = 0x04, cause = 0xAB}` — pops the buffer, and produces **no**
+operand-collector output, engages no execution unit, reserves no writeback slot.
+`is_panicked()` is now set (latched during @4's issue).
+
+The observation edge is REGISTERED (one cycle, like P3's scoreboard visibility):
+the fault latched during @4 is observed at the **top of @5**, which fires
+`trigger_functional(0, 0x04, 0xAB)`, drives the `panic_issue_inhibit_` wire, and
+arms `pending_panic_flush_`.
+
+| Cycle | Issue | Panic FSM / control |
+|---|---|---|
+| 3 | I0 (writes x31=0xAB) | — |
+| 4 | **I1 EBREAK** → `execute()` latches panic {w0, 0x04, 0xAB}; issue-consumed | `is_panicked()` set this cycle |
+| 5 | **— (inhibited)** | top-of-tick: observe `is_panicked()` → `trigger_functional`; drive issue-inhibit (nothing issues); arm flush. Commit @5: scheduler/opcoll/gather/wb `flush()` + branch-tracker reset; FSM `active_←true` (vis @6) |
+| 6 | (panic branch — no scheduler) | FSM **drain** (step 2): poll `execution_units_drained()`; I0's writeback (`arbiter_consume(3)=6`, P2) still draining |
+| 7 | (panic branch) | drained → advance toward halt |
+| 8… | (panic branch) | mark all warps inactive; `done_`; `STATUS.PANIC` + `STATUS.DONE` set together |
+
+**Observables (exact):** EBREAK issues @4; `PANIC_WARP = 0`, `PANIC_PC = 0x04`,
+`PANIC_CAUSE = 0xAB`, `PANIC_LANE = 0`. **No instruction issues after @4** — the
+inhibit wire makes @5 an empty issue slot (contract §4.8.4 point 3a; the
+boundary-cycle commit window is closed). The registration→observation gap is
+exactly **1 cycle**.
+
+**Observables (spot):** drain completes within a small bounded number of cycles
+(≤ `MAX_DRAIN_CYCLES = 32`, here just the ALU writeback of I0); `STATUS.DONE` and
+`STATUS.PANIC` are asserted on the same cycle; the run terminates well under any
+sane cycle cap. The exact drain length depends on the in-flight ALU interleave
+and is a *finding to triage*, not a fixed reference number.
+
+**Wrong-path variant (the headline immunity).** Place the EBREAK in a branch
+shadow — e.g. immediately after a function `ret` (a `JALR`, always mispredicted
+by B4's policy) so it is speculatively fetched on the fall-through:
+
+```
+I0: JALR x0, x1, 0    # ret; predicted fall-through → EBREAK fetched speculatively
+I1: EBREAK            # wrong path (the ret actually redirects elsewhere)
+```
+
+The branch-shadow issue gate (§4.3) holds warp 0 out of issue while the `JALR` is
+unresolved, so the EBREAK **cannot issue** in the shadow. The ALU resolves the
+`JALR` @T+2 and redirects; fetch flushes the buffer (B4), discarding the EBREAK.
+It **never issues, never executes, never latches a panic** — no spurious halt at
+any warp count (contract §4.8.4 point 2). This is exactly the defect the
+issue-registration design removes: the earlier decode-registered EBREAK fired a
+panic from this wrong-path position before the branch could resolve.
+
+### G2 — Normal ECALL termination → DONE *(retirement hops exact; DONE-visibility spot)*
+
+```
+I0: ADDI x1, x0, 7
+I1: ECALL               # retires warp 0; last resident warp → SM done
+```
+
+`num_warps = 1`. I0 issues @3, I1 (ECALL) issues @**4**. Unlike EBREAK/BARRIER,
+`ECALL` is **not** issue-consumed: it flows to operand collection (§4.9 contrast),
+and the whole-warp retirement is applied off the operand collector's committed
+output. The functional `execute()` at @4 marks the warp inactive functionally;
+the timing-model retirement lags by the REGISTERED scheduler→opcoll edge.
+
+| Cycle | Issue | Retirement / control |
+|---|---|---|
+| 3 | I0 | — |
+| 4 | **I1 ECALL** → `execute()` sets `is_ecall`, warp inactive (functional) | scheduler output = ECALL (committed end @4) |
+| 5 | — | opcoll pulls scheduler output (ECALL); opcoll output committed end @5 |
+| 6 | — | ECALL-retirement step reads opcoll output → `active_.set_next(false)` + `deactivation_request_` masks warp 0 in fetch this cycle; `active_` committed false end @6 |
+
+**Termination.** At the end of a tick, the SM halts when `all_warps_done()` **and**
+`pipeline_drained()` both hold (spec §4.7 / §6.5). Once warp 0 is inactive (@6) and
+I0's ALU writeback (`arbiter_consume(3)=6`) has drained, the SM raises
+`STATUS.DONE`.
+
+**Observables (exact):** ECALL issues @4; the warp is functionally inactive at @4
+and timing-inactive (committed) at @6; no instruction past the ECALL issues.
+
+**Observables (spot):** `STATUS.DONE` asserts once the frontend/backend and the
+memory subsystem are all idle. **DONE memory guarantee (contract §4.8.4 point 6):**
+`pipeline_drained()` includes the L1 write buffer, MSHRs, and memory interface, so
+a variant that ends with an outstanding store —
+
+```
+I0: SW  x2, 0(x1)       # write-through store in flight
+I1: ECALL
+```
+
+— does **not** raise `STATUS.DONE` until that store is globally visible (the write
+buffer and its write-ack have drained), even though warp 0 retired at the ECALL.
+The exact DONE cycle depends on the memory-edge accounting (P5) and is spot.
+
+---
+
 ## Comparison against the simulator (results)
 
 Wired up in two test files on the default `fixed` backend:

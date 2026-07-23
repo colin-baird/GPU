@@ -9,21 +9,23 @@
  * pattern plus a per-warp completion flag, and stamps a per-lane verification
  * status word (0 == pass) that the host asserts on.
  *
- * WHY VERIFICATION IS SURFACED RATHER THAN A gpu_panic():
- *   1. gpu_panic() is `ebreak`, a NORETURN op. The divergence instrumentation
- *      pass (tools/divergence_pass.py) only leaves a conditional branch to a
- *      noreturn block uninstrumented when it proves the branch WARP-UNIFORM, and
- *      every memory load taints — a per-lane readback is lane-varying by
- *      construction. So "panic on a per-lane data mismatch" cannot even compile.
- *   2. Even a warp-uniform gpu_panic() is unsafe in a kernel that also returns
- *      normally: the compiler emits the ebreak block right after the function's
- *      `ret`, and the timing model speculatively fetches/decodes it in the ret's
- *      branch shadow at low warp counts, spuriously panicking (see the bench's
- *      panic fixture and the Phase-1 report). No production kernel uses
- *      gpu_panic() for this reason.
- * The consumer therefore verifies branchlessly and stamps a per-lane status word
- * (0 == pass) for the host to check; gpu_panic() itself is exercised separately
- * by gpt2_smoke_panic_kernel.c (an unconditional entry-point panic).
+ * WHY THE PER-LANE VERIFICATION IS SURFACED RATHER THAN A gpu_panic():
+ *   gpu_panic() is `ebreak`, a NORETURN op. The divergence instrumentation pass
+ *   (tools/divergence_pass.py) only leaves a conditional branch to a noreturn
+ *   block uninstrumented when it proves the branch WARP-UNIFORM, and every
+ *   memory load taints — a per-lane readback is lane-varying by construction.
+ *   So "panic on a per-lane data mismatch" cannot even compile. The per-lane
+ *   verdict is therefore stamped branchlessly into a status word (0 == pass).
+ *
+ * The kernel ALSO carries a warp-uniform launch-integrity gate that DOES use
+ * gpu_panic() (see the null-base check below). This exercises the fault-
+ * registration contract (spec §4.8): the compiler outlines the noreturn ebreak
+ * block after kernel_main's `ret`, so on a well-formed launch it sits in the
+ * ret's branch shadow and is fetched speculatively — but fault registration is
+ * at ISSUE, behind the branch-shadow gate, so the redirect flush discards it
+ * with no spurious panic at any warp count. (A prior kernel-side workaround
+ * banned this placement while a wrong-path EBREAK latched a spurious panic at
+ * 1–6 warps; that defect is fixed, so the natural gpu_panic() gate is restored.)
  *
  * Args: arg0 = producer_base, arg1 = seed, arg2 = consumer_base. arg3..arg5
  * unused. Control flow is warp-uniform except the guarded per-warp flag write.
@@ -41,6 +43,18 @@ int kernel_main(uint32_t producer_base, uint32_t seed, uint32_t consumer_base,
     const uint32_t lane = gpu_lane_id();
     const uint32_t total = gpu_num_warps() * 32u;
     const uint32_t gid = warp * 32u + lane;
+
+    // Warp-uniform launch-integrity gate. producer_base and consumer_base are
+    // kernel arguments — identical across all lanes — so this branch is
+    // warp-uniform and the divergence pass leaves it uninstrumented; gpu_panic()
+    // (NORETURN) is outlined after the function's `ret`. On a well-formed launch
+    // (non-null bases) the guard is never taken and the outlined ebreak lands in
+    // the ret's branch shadow: with fault registration at ISSUE (spec §4.8) it
+    // is fetched speculatively but flushed, never latching a panic, at any warp
+    // count. Only a genuinely corrupt (null-base) launch panics here.
+    if (producer_base == 0u || consumer_base == 0u) {
+        gpu_panic();
+    }
 
     const uint32_t pattern = gpt2_smoke_pattern(seed, warp, lane);
 

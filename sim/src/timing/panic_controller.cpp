@@ -12,28 +12,16 @@ PanicController::PanicController(uint32_t num_warps, WarpState* warps,
                    &panic_warp_, &panic_pc_, &panic_cause_);
 }
 
-void PanicController::trigger(uint32_t warp_id, uint32_t pc) {
-    active_.set_next(true);
-    done_.set_next(false);
-    // Decode already consumed cycle 1 by asserting panic-pending.
-    // The first panic-controller tick performs the cycle-2 latch work.
-    step_.set_next(1);
-    drain_cycles_.set_next(0);
-    panic_warp_.set_next(warp_id);
-    panic_pc_.set_next(pc);
-    panic_cause_.set_next(0);
-}
-
 void PanicController::trigger_functional(uint32_t warp_id, uint32_t pc,
                                          uint32_t cause) {
     active_.set_next(true);
     done_.set_next(false);
-    // Start at the drain step (2), NOT the r31-read step (1). A functional
-    // panic is detected inside FunctionalModel::execute() at issue, which has
-    // already read the offending architectural state and latched panic_cause_.
-    // There is no EBREAK r31 convention to reproduce here, so re-running step 1
-    // would only overwrite the real divergence cause with an unrelated r31
-    // value. Drain and halt otherwise identically to the EBREAK path.
+    // Every fault registers inside FunctionalModel::execute() at issue (spec
+    // §4.8, contract §1): a divergence fault (cause 0x3-0x6) or an EBREAK
+    // (r31-lane-0 cause) has already read the offending architectural state and
+    // latched panic_cause_ via FunctionalModel::latch_panic before this trigger
+    // runs. The FSM therefore starts directly at the drain step (2), preserving
+    // the already-latched cause for host diagnostics rather than re-deriving it.
     step_.set_next(2);
     drain_cycles_.set_next(0);
     panic_warp_.set_next(warp_id);
@@ -48,15 +36,6 @@ void PanicController::evaluate() {
     if (!active_.current() || done_.current()) return;
 
     switch (step_.current()) {
-    case 1:
-        // Cycle 2: read r31 lane 0 and latch host-visible panic diagnostics.
-        // panic_warp_ is read via current() (committed value from the trigger
-        // cycle's commit); panic_cause_ is staged via set_next() for the
-        // commit-phase latch.
-        panic_cause_.set_next(func_model_.register_file().read(panic_warp_.current(), 0, 31));
-        func_model_.latch_panic(panic_warp_.current(), panic_pc_.current(), panic_cause_.next());
-        step_.set_next(2);
-        break;
     case 2: {
         // Drain already-dispatched work until the machine is quiescent.
         // Query the wired callable; when unwired (test fixtures that don't

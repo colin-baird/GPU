@@ -88,6 +88,13 @@ bool FunctionalModel::push_div_stack(WarpId warp, uint32_t rpc, uint32_t other_p
 }
 
 void FunctionalModel::latch_panic(WarpId warp, uint32_t pc, uint32_t cause) {
+    // First-latch-wins (contract §4). Once a fault is latched, a later fault
+    // never overwrites its cause/warp/pc. This enforces the priority rule: an
+    // execute-registered fault (older in program order, provably on the
+    // committed path) beats any later trigger. With EBREAK unified into the
+    // functional execute() path (issue-registered, spec §4.8), single-issue
+    // already serializes fault sources, but the guard stays as the invariant.
+    if (panicked_) return;
     panicked_ = true;
     panic_warp_ = warp;
     panic_cause_ = cause;

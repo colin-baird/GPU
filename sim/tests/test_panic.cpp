@@ -132,8 +132,9 @@ TEST_CASE("Panic: multi-warp EBREAK marks all warps inactive", "[panic]") {
 
     FunctionalModel model(config);
 
-    // All warps will fetch ADDI then EBREAK
-    // EBREAK is detected at decode and triggers panic, halting all warps
+    // All warps will fetch ADDI then EBREAK. EBREAK registers a fault at ISSUE
+    // (spec §4.8): the first warp to issue its EBREAK latches the whole-SM
+    // panic (first-latch-wins), and the top-of-tick observation halts all warps.
     model.instruction_memory().write(0, encode_addi(5, 0, 1));
     model.instruction_memory().write(1, encode_ebreak());
     model.init_kernel(config);
@@ -171,27 +172,26 @@ TEST_CASE("PanicController: state machine progression", "[panic]") {
     REQUIRE_FALSE(panic.is_done());
 
     // PanicController is a RegisteredStage with seven Reg<T> FSM fields. Tests
-    // must drive seed_next()/commit() around trigger()/evaluate() to mirror
-    // the TimingModel::tick() discipline — set_next() in trigger / evaluate
-    // stages the new state; commit() latches it into current_ so the public
-    // accessors (is_active(), is_done(), step()) reflect it on the subsequent
-    // call. Without commit() the staged value never becomes visible to the
-    // readers.
+    // must drive seed_next()/commit() around trigger_functional()/evaluate() to
+    // mirror the TimingModel::tick() discipline — set_next() in the trigger /
+    // evaluate stages the new state; commit() latches it into current_ so the
+    // public accessors (is_active(), is_done(), step()) reflect it on the
+    // subsequent call. Without commit() the staged value never becomes visible
+    // to the readers.
 
-    // Trigger panic
-    panic.trigger(0, 0x04);
+    // Every fault registers inside FunctionalModel::execute() at issue and
+    // latches its cause there (contract §1). Mirror that: latch the functional
+    // panic first, then trigger_functional() to start the drain FSM directly at
+    // step 2, preserving the already-latched cause.
+    model.latch_panic(0, 0x04, 0xAB);
+    panic.trigger_functional(0, 0x04, 0xAB);
     panic.commit();  // latch trigger's staged writes
     REQUIRE(panic.is_active());
     REQUIRE_FALSE(panic.is_done());
-
-    // Decode already consumed cycle 1; the first panic-controller tick latches diagnostics.
-    panic.seed_next();
-    panic.evaluate(); // step 1 -> 2
-    panic.commit();
-    REQUIRE_FALSE(panic.is_done());
-    REQUIRE(model.is_panicked());
-    REQUIRE(model.panic_warp() == 0);
-    REQUIRE(model.panic_pc() == 0x04);
+    REQUIRE(panic.step() == 2);  // starts at the drain step (no r31-read step)
+    REQUIRE(panic.panic_warp() == 0);
+    REQUIRE(panic.panic_pc() == 0x04);
+    REQUIRE(panic.panic_cause() == 0xAB);  // cause preserved, not re-derived
 
     // Drain step -- report units not drained
     drained = false;
@@ -263,7 +263,7 @@ TEST_CASE("PanicController: reset clears state", "[panic]") {
     warps.back().reset(0);
 
     PanicController panic(1, warps.data(), model);
-    panic.trigger(0, 0);
+    panic.trigger_functional(0, 0, 0);
     panic.commit();  // latch trigger's staged writes
     REQUIRE(panic.is_active());
 

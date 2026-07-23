@@ -12,15 +12,14 @@ class PanicController : public RegisteredStage {
 public:
     PanicController(uint32_t num_warps, WarpState* warps, FunctionalModel& func_model);
 
-    void trigger(uint32_t warp_id, uint32_t pc);
     // Trigger the panic FSM for a fault the FUNCTIONAL model already detected
     // and latched at issue -- a uniform-only op under a partial mask, a
-    // non-uniform JALR, a reconvergence-stack overflow, or a divergent branch
-    // with no armed SETRPC (spec sec 2.6 / 4.8.3). Unlike EBREAK (trigger()),
-    // the cause is already latched by FunctionalModel::execute(), so this entry
-    // point SKIPS the r31-read step (step 1) and starts the drain directly at
-    // step 2, preserving the latched cause for host diagnostics rather than
-    // clobbering it with an unrelated r31 value.
+    // non-uniform JALR, a reconvergence-stack overflow, a divergent branch with
+    // no armed SETRPC (spec sec 2.6 / 4.8.3), or an EBREAK (r31-lane-0 cause).
+    // Every fault now registers inside FunctionalModel::execute() at issue
+    // (spec §4.8, contract §1), so the cause is already latched by
+    // FunctionalModel::latch_panic before this call; the FSM starts the drain
+    // directly at step 2, preserving the latched cause for host diagnostics.
     void trigger_functional(uint32_t warp_id, uint32_t pc, uint32_t cause);
     void evaluate();
     void reset();
@@ -62,10 +61,10 @@ private:
     // `register_state(...)` in the constructor body. evaluate() reads
     // current_ for the case discriminator (which equals next_ at
     // start-of-evaluate after seed_all()) and writes staged transitions via
-    // set_next() / next_mut(). trigger() likewise stages all seven via
-    // set_next(); the TimingModel::tick() commit phase calls commit_all()
-    // (in both panic and non-panic branches) to latch the staged values at
-    // the cycle boundary.
+    // set_next() / next_mut(). trigger_functional() likewise stages all seven
+    // via set_next() (step_ = 2, the drain step); the TimingModel::tick()
+    // commit phase calls commit_all() (in both panic and non-panic branches)
+    // to latch the staged values at the cycle boundary.
     Reg<bool> active_{false};
     Reg<bool> done_{false};
     Reg<uint32_t> step_{0};
