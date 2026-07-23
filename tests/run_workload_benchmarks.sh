@@ -103,6 +103,8 @@ benchmark_specs=(
     "layernorm_full_cc:tests/layernorm_full_cc/layernorm_full_cc_bench"
     "softmax_causal_cc:tests/softmax_causal_cc/softmax_causal_cc_bench"
     "attention_head_cc:tests/attention_head_cc/attention_head_cc_bench"
+    "requant_epilog_cc:tests/requant_epilog_cc/requant_epilog_cc_bench"
+    "resid_add16_cc:tests/resid_add16_cc/resid_add16_cc_bench"
     # --- reference (hand-written .S baselines) ---
     "matmul:tests/matmul/matmul_bench"
     "matmul_shared:tests/matmul_shared/matmul_shared_bench"

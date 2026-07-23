@@ -252,6 +252,50 @@ bit-exact, fuse launches only where profiling says the launch/round-trip overhea
 **Exit:** block-0 output bit-exact vs golden; first perf snapshot (cycles/token,
 DRAM-bandwidth utilization vs roofline for the matmul stages).
 
+**Phase 3 COMPLETE (2026-07-23).** `tests/gpt2_block_cc/` chains ONE full GPT-2 layer-0
+block as **20 fine-grained host launches** (ln1 → qkv matmul+requant → attention ×12 →
+proj matmul+requant → resid1 → ln2 → fc1 matmul+GELU → fc2 matmul+requant → resid2) via
+`launch_sequencer`, and after **every** stage compares the full output buffer element-exact
+vs its Phase-0 golden. **ALL 13 checked stages bit-exact**, block-0 output (`blk0_resid2`,
+int16 [64][768]) matches element-exact. CTest `gpt2_block_cc_real` (SKIP 77 without weights;
+real-only by design — a whole-block C++ golden would just duplicate `fixed_forward`).
+
+Two new kernels (`kernel_cc/examples/`), each with a synthetic weights-free CI bench
+(`requant_epilog_cc_bench(_w3)`, `resid_add16_cc_bench(_w3)`, registered in the workload
+script), both bit-exact vs a C++ golden, runtime divergence 0:
+- `requant_epilog_kernel.c` — int32→int8 projection requant, two ELFs from one source:
+  PLAIN (`matmul_static`+sat8) and GELU (fc1 pre-GELU-Q4.11 requant → branchless |x|≥16
+  passthrough-vs-`gpu_gelu` via sign-shift AND masks → post-GELU per-column requant).
+  Elementwise, no barriers; the requant shift is a kernel ARG so its 64-bit variable-shift
+  lowering prunes. Health: 154 (PLAIN) / 278 (GELU) instr, divergence 0; the GELU build has
+  a few lane-varying loop-body spills from its higher live set, harmless (SFU-bound: the
+  `gpu_gelu` op is the cost, ~129 k SFU busy cyc, not the spills).
+- `resid_add16_kernel.c` — int16 `static16` residual carry add (178 instr, divergence 0).
+
+**Matmul strategy — `matmul_shared` reused UNCHANGED.** It reads A and B as **plain
+row-major INT8** and writes C as **raw int32**, with **M/N/K as RUNTIME args** → ONE ELF
+covers all four projection shapes (no per-shape builds; the plan's "if dims are
+compile-time" branch does not apply). B is the weight **transposed [in][out]** (built at
+bench load time from the artifact's [out][in] blob) — this is **NOT** `pack_weight_tiles`
+(that 256-B tiling is for the older gemv-style kernels; `matmul_shared` stages sub-tiles
+from a row-major source itself, per `mm_stage_a`/`mm_stage_b`). At 8 warps all four shapes
+satisfy its constraints: qkv (M=64,N=2304,K=768), proj (768,768), fc1 (3072,768),
+fc2 (768,3072) all meet M%64==0, N%128==0, K%64==0. Supported warp counts inherit
+`matmul_shared`'s {1,2,3,4,8}; the block bench validates against that set (the other kernels
+handle any count). New committed asset: `tests/common/sfu_gpt2_image.bin` (the **gpt2** SFU
+image — fid 5 is `gelu_tanh`; the shipped `sfu_bringup_image.bin` has the EXACT gelu at fid
+5, which would NOT match the fc1 golden).
+
+**Phase-3 perf snapshot (8 warps, fixed-latency backend, ~4.01M block cycles).** The four
+matmuls dominate: qkv 12.2%, proj 4.1%, fc1 16.3%, fc2 15.4% (sum ≈48%), tensor tile-cycles
+45.5% of the block, twait 17.1%. Attention ×12 is the single largest stage at 21.2%. The
+elementwise epilogs are cheap (each requant/resid 1.6–4.6%; the GELU epilog 12.1%, SFU-bound
+by `gpu_gelu`). LN is 3.4% each. **Pause-point #5 (reduction/barrier cost): NOT triggered.**
+Barrier arrivals (16,192 total) and the reduction trees live in the LN + attention stages
+(the matmuls' barriers are the cooperative-staging visibility/drain pair, not reductions);
+the block is matmul/tensor-bound, not reduction-bound. No hardware wall hit — Phase 3 is a
+pure kernel-composition effort, no spec change.
+
 ## Phase 4 — Full 12-layer prefill + logits (the deliverable)
 
 `tests/gpt2_prefill_cc/`: host loop over 12 layers (per-layer weight regions already

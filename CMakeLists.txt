@@ -100,6 +100,22 @@ if(BUILD_TESTS)
     # persistent FlatMemory; opt-in artifact-load test skips without weights.
     add_subdirectory(tests/gpt2_prefill_cc)
 
+    # GPT-2 block building blocks, Phase 3 (project-plans/precious-tumbling-melody.md):
+    # the two new elementwise epilog kernels the block chain needs, each with a
+    # synthetic weights-free CI bench bit-exact vs a C++ golden. requant_epilog
+    # is the int32->int8 projection requant (PLAIN + GELU modes); resid_add16 is
+    # the int16 static residual carry add.
+    add_subdirectory(tests/requant_epilog_cc)
+    add_subdirectory(tests/resid_add16_cc)
+
+    # GPT-2 block-0 end-to-end, Phase 3: one full transformer block (real layer-0
+    # weights) chained as 20+ fine-grained host launches via the launch
+    # sequencer, every stage bit-exact vs its Phase-0 golden. Reuses the
+    # layernorm_full / attention_head / matmul_shared / requant_epilog /
+    # resid_add16 ELFs (subdirs above), so it is added after them. Real-only
+    # (SKIPs without models/gpt2/artifacts/).
+    add_subdirectory(tests/gpt2_block_cc)
+
     # Cross-stage accessor naming lint. Phase 6 of the
     # naming-and-access-discipline refactor: enforcement mode (any
     # finding fails the test). Use `tools/lint_timing_naming.py
