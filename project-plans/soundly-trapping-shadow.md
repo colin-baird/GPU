@@ -1,7 +1,7 @@
 # Plan: A firm fault-registration & termination contract (wrong-path EBREAK, panic precision, fault unification)
 
 **Branch:** `feature-exploration` (plan only; implementation branch TBD)
-**Status:** IMPLEMENTED — all phases landed (Phase 1 `8d9d1b8`, Phase 2 `9902b08`, Phase 3 `385043a`, consolidation `ce9a0d4`); suite 80/80, all phases benchmark-cycle-neutral. User approved Option B (issue-time EBREAK) and the §7 recommendations. Remaining follow-ups (from consolidation review, deliberately deferred to a refactor pass): extract a shared RV32 instruction-encoder header for the six sim/tests files that copy `i_type`/`b_type`/etc.; extract the 5×-repeated issue-consumed tail in `warp_scheduler.cpp` (BARRIER/TWAIT/TMEMBASE/INVALID/EBREAK) into a helper. Alignment-fault implementation remains out of scope (spec-reconciled only, per §7.5).
+**Status:** IMPLEMENTED — all phases landed (Phase 1 `8d9d1b8`, Phase 2 `9902b08`, Phase 3 `385043a`, consolidation `ce9a0d4`); suite 80/80, all phases benchmark-cycle-neutral. User approved Option B (issue-time EBREAK) and the §7 recommendations. Phase 4 (user-requested follow-up) also landed: the consolidation refactors (shared `sim/tests/rv32_encode.h` encoder header across 28 test files; `WarpScheduler::issue_consumed()` helper) in `5e969b9`, and the misaligned-access fault (cause 0x9 — data alignment with lane-order-outer/alignment-before-bounds-inner priority, control-flow-target alignment with link/redirect suppression, scratchpad carve-out) in `b83f318`, suite 81/81, still benchmark-cycle-neutral. No follow-ups remain open.
 **Author:** orchestrator
 
 ---
