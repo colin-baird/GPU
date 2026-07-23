@@ -6,7 +6,7 @@
 
 A from-scratch GPU design in Verilog targeting FPGA synthesis and simulation. The goal is a single streaming multiprocessor (SM) that executes SIMT warps of 32 threads using the RISC-V RV32IM ISA with custom extensions, ultimately running quantized LLM inference (INT8×INT8 → INT32 accumulate).
 
-The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA feasibility: integer-only arithmetic, single SM. Warp-divergence support (per-warp active mask + armed-rpc reconvergence stack, SETRPC/JOIN; spec §2.6) is fully implemented — functional model, timing-model control path, and the automatic assembly instrumentation pass (`tools/divergence_pass.py`, wired into `add_gpu_kernel()` with uniform-branch pruning) — with observability counters and a ragged-row gemv demo (`tests/gemv_ragged_cc/`); see `project-plans/gently-forking-fjord.md` for the design history. A per-SM shared-memory scratchpad (banked, SHLD/SHST; spec §5.7) and an all-resident-warp BARRIER (spec §2.5, §4.9) are implemented. The project's first end-to-end inference bench (`tests/mlp_forward_cc/`) chains embedding gather → linear+SiLU → linear → RMSNorm → logits across warps in one launch via SMEM-resident A-tile-major activations; see `project-plans/calmly-chaining-crane.md` for the design history.
+The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA feasibility: integer-only arithmetic, single SM. Warp-divergence support (per-warp active mask + armed-rpc reconvergence stack, SETRPC/JOIN; spec §2.6) is fully implemented — functional model, timing-model control path, and the automatic assembly instrumentation pass (`tools/divergence_pass.py`, wired into `add_gpu_kernel()` with uniform-branch pruning) — with observability counters and a ragged-row gemv demo (`tests/gemv_ragged_cc/`); see `project-plans/gently-forking-fjord.md` for the design history. A per-SM shared-memory scratchpad (banked, SHLD/SHST; spec §5.7) and an all-resident-warp BARRIER (spec §2.5, §4.9) are implemented. The project's first end-to-end inference bench (`tests/mlp_forward_cc/`) chains embedding gather → linear+SiLU → linear → RMSNorm → logits across warps in one launch via SMEM-resident A-tile-major activations; see `project-plans/calmly-chaining-crane.md` for the design history. Real GPT-2 124M prefill is now in progress (`project-plans/precious-tumbling-melody.md`): Phase 0 locked a bit-exact integer recipe (artifacts under `models/gpt2/artifacts/`, tooling in `tools/gpt2_model.py`), Phase 1 built the 256 MiB multi-launch harness (`tests/common/launch_sequencer.h`, `tests/gpt2_prefill_cc/`), and Phase 2a landed the first kernel to compute real GPT-2 math — a true mean-subtracted LayerNorm with per-channel γ/β fold (`kernel_cc/examples/layernorm_full_kernel.c`, `tests/layernorm_full_cc/`), whose `--real` mode reproduces the real layer-0 LayerNorm bit-identically to the Phase-0 model.
 
 ## Architecture at a Glance
 
@@ -51,7 +51,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   runtime/                       # crt0.S (arg capture + per-lane stack) and gpu_kernel.ld.in (linker template)
   cmake/AddGpuKernel.cmake       # add_gpu_kernel() helper: C/C++ kernel -> ELF
   examples/                      # Worked C kernels (gemv, matmul_shared, gemv_ragged, fused_linear_activation,
-                                 #   softmax_row, embedding_gather, layernorm_lite, mlp_forward) -- the PRIMARY benchmark kernels
+                                 #   softmax_row, embedding_gather, layernorm_lite, mlp_forward, layernorm_full) -- the PRIMARY benchmark kernels
 /tests/                        # Backend-agnostic test suites
   common/                        # Shared kernel .S assets (tensor_isa_macros.inc), host weight-tile
                                  #   packer (weight_tile_packer.h), host multi-launch sequencer
@@ -68,6 +68,10 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   softmax_cc/  rmsnorm_cc/       # C (kernel_cc) SFU demonstration benches (EXP2NEG + in-kernel RECIP_NORM; RSQRT)
   mlp_forward_cc/                # C (kernel_cc) end-to-end MLP-forward inference bench: gather -> linear+SiLU ->
                                  #   linear -> RMSNorm -> logits chained in one launch (first end-to-end inference bench)
+  layernorm_full_cc/             # C (kernel_cc) mean-subtracted LayerNorm (per-channel gamma/beta fold, int16 in /
+                                 #   int8 out): the first kernel to compute real GPT-2 math -- synthetic bit-exact
+                                 #   bench + opt-in --real mode (layer-0 ln1 on real weights vs Phase-0 golden;
+                                 #   project-plans/precious-tumbling-melody.md Phase 2a)
   gpt2_prefill_cc/               # GPT-2 prefill Phase-1 plumbing (project-plans/precious-tumbling-melody.md):
                                  #   256 MiB memory map, host multi-launch sequencer, artifact loading; producer->
                                  #   consumer smoke sequence + opt-in artifact-load test (skips without weights)

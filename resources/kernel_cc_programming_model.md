@@ -92,6 +92,7 @@ exactly like an assembly kernel.
 | `kernel_cc/examples/layernorm_lite_kernel.c` | SFU RSQRT layernorm-lite (port of `layernorm_lite_kernel.S`, bit-exact). |
 | `kernel_cc/examples/gemv_ragged_kernel.c` | The warp-divergence demonstration kernel — ragged-row GEMV, one row per lane, bounds-guard early return; see "Worked example" below. |
 | `kernel_cc/examples/mlp_forward_kernel.c` | The first end-to-end inference kernel — embedding gather -> linear+SiLU -> linear -> RMSNorm -> logits, chained across warps in one launch via SMEM-resident A-tile-major activations (bench: `tests/mlp_forward_cc/`); see "Chaining layers" below. |
+| `kernel_cc/examples/layernorm_full_kernel.c` | The first kernel to compute real GPT-2 math — mean-subtracted LayerNorm (int16 in / int8 out) with per-channel γ/β fold: two cross-lane SMEM+BARRIER reductions (Σx, then Σc'²), `RSQRT`, and the signed×unsigned MULHSU requant idiom (see the SFU section). Bit-exact to `tools/gpt2_model.py` `_ln_apply`; bench `tests/layernorm_full_cc/` has an opt-in `--real` mode against real layer-0 weights. |
 
 ## Programming model
 
@@ -547,6 +548,28 @@ any input magnitude, at the cost of the caller doing exponent-aware math
 instead of consuming a plain fixed-point value. Reach for `gpu_recip_norm`
 whenever the reciprocal feeds a reduction across widely-varying magnitudes;
 plain `gpu_recip` is fine for a single, bounded-range division.
+
+**Signed × unsigned Q0.31 products (the MULHSU requant idiom).** `gpu_recip` /
+`gpu_rsqrt` return an **unsigned** Q0.31 word whose top bit is a value bit — a
+scale up to `2^31 - 2^15`, not a sign. When you multiply a *signed* scalar (a
+mean-centered activation, a residual) by that unsigned reciprocal and need the
+**full 64-bit** product before the requant shift, write it so the two operands
+keep their true signedness:
+
+```c
+const uint32_t r  = gpu_rsqrt(ssq);            /* Q0.31, UNSIGNED */
+const int64_t  cr = (int64_t)c * (uint32_t)r;  /* signed(c) x unsigned(r) */
+const int32_t  t  = (int32_t)((cr + (1LL << (Q-1))) >> Q);  /* round + arith shr */
+```
+
+gcc lowers `(int64_t)c * (uint32_t)r` to `MUL` + **`MULHSU`** (signed rs1 ×
+unsigned rs2 → high word) — exactly the RV32IM instruction for this mixed-sign
+64-bit multiply. Two traps: casting `r` to `(int32_t)` misreads a large Q0.31
+value as negative (its top bit is data), and taking only the low 32 bits (a
+plain `int32_t` product) silently drops the high word whenever `|c*r|` exceeds
+`2^31` — which it routinely does at Q0.31. `layernorm_full_kernel.c` uses this
+for `c·r` (mean-centered activation × `RSQRT`) before the per-channel γ fold,
+whose ordinary signed×signed `M` product lowers to `MUL`/`MULH` instead.
 
 **Host loading.** Function descriptors are read-only state loaded via DMA
 before kernel launch, generated together with the segment tables by

@@ -169,6 +169,16 @@ single pass accumulating Σx and Σx² (INT32), cross-lane/chunk reduction via S
 mean subtract, `RSQRT(var)` Q0.31, per-channel γ (mul+shift) + β, `sat8`. Extends the
 `rmsnorm_cc` idiom; no hardware ask expected.
 
+**Phase 2a COMPLETE (2026-07-23).** `kernel_cc/examples/layernorm_full_kernel.c` +
+`tests/layernorm_full_cc/` (synthetic CI bench w/ C++ golden, `_w3` adversarial variant,
+opt-in `--real` mode). Real mode: layer-0 ln1 over `h0.resid` golden → **bit-exact vs
+`blk0_post_ln1` across all 49,152 outputs** (136,303 cycles / 126,696 instr at 8 warps;
+sink-token row correctly zeros). One token/warp/wave, two SMEM+BARRIER reductions/wave
+(barrier counts uniform by construction), MULHSU signed×unsigned Q0.31 idiom documented
+in kernel_cc_programming_model.md. Healthy compilation (254 instr, spill-interleave
+clean, no inner-loop spills). No hardware ask; watch-item: reduction-tree cost share
+once attention stacks more reductions (pause point #5).
+
 **2b. Full in-kernel softmax w/ causal mask** — extend the `softmax_cc` pattern with
 runtime row-max reduction (SMEM+BARRIER max, mirroring the existing sum reduction) and a
 causal mask (positions j>i contribute zero — mask before max, keep control warp-uniform

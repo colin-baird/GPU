@@ -68,6 +68,14 @@ if(BUILD_TESTS)
     # host-side reference chain.
     add_subdirectory(tests/mlp_forward_cc)
 
+    # LayerNorm-full test bench, Phase 2a (project-plans/precious-tumbling-melody.md):
+    # mean-subtracted LayerNorm with per-channel gamma/beta fold, int16 in /
+    # int8 out -- the first kernel to compute real GPT-2 math (bit-identical to
+    # tools/gpt2_model.py `_ln_apply`). Synthetic bench (CI) + opt-in --real mode
+    # that computes layer-0 ln1 on real weights and checks it bit-exact against
+    # the Phase-0 golden.
+    add_subdirectory(tests/layernorm_full_cc)
+
     # GPT-2 prefill, Phase 1 (project-plans/precious-tumbling-melody.md): the
     # multi-launch plumbing later phases build on -- a 256 MiB memory map, a
     # host-side launch sequencer (tests/common/launch_sequencer.h), and

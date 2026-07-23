@@ -13,7 +13,7 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 - Automatic spill-interleave rewrite (`tools/spill_interleave_pass.py`) wired into `add_gpu_kernel()`: per-lane stack spills become an interleaved arena so uniform spills coalesce to one cache line instead of scattering across 32 lanes
 - Unit tests for simulator subsystems
 - RISC-V ISA compliance flow
-- Workload-style benchmarks, **C-primary** (kernel_cc is the target benchmark language): `matmul_shared_cc`, `gemv_cc`, `fused_linear_activation_cc`, `softmax_row_cc`, `embedding_gather_cc`, `layernorm_lite_cc`, plus the SFU demonstrations `softmax_cc` / `rmsnorm_cc`, the warp-divergence demonstration `gemv_ragged_cc`, and `mlp_forward_cc` — the first end-to-end inference benchmark, chaining embedding gather -> linear+SiLU -> linear -> RMSNorm -> logits across warps in one launch. The hand-written `.S` benches (`matmul` / `matmul_shared` — companion tensor-core kernels sharing the cooperative K-strip staging design — `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, `layernorm_lite`) remain in the suite as reference baselines / A-B parity canaries
+- Workload-style benchmarks, **C-primary** (kernel_cc is the target benchmark language): `matmul_shared_cc`, `gemv_cc`, `fused_linear_activation_cc`, `softmax_row_cc`, `embedding_gather_cc`, `layernorm_lite_cc`, plus the SFU demonstrations `softmax_cc` / `rmsnorm_cc`, the warp-divergence demonstration `gemv_ragged_cc`, `mlp_forward_cc` — the first end-to-end inference benchmark, chaining embedding gather -> linear+SiLU -> linear -> RMSNorm -> logits across warps in one launch — and `layernorm_full_cc`, mean-subtracted LayerNorm with per-channel gamma/beta fold (int16 in / int8 out): the first kernel to compute real GPT-2 math bit-identically (opt-in `--real` mode verifies layer-0 ln1 on real weights against the Phase-0 golden). The hand-written `.S` benches (`matmul` / `matmul_shared` — companion tensor-core kernels sharing the cooperative K-strip staging design — `gemv`, `fused_linear_activation`, `softmax_row`, `embedding_gather`, `layernorm_lite`) remain in the suite as reference baselines / A-B parity canaries
 
 ## Architecture At A Glance
 
@@ -43,7 +43,7 @@ kernel_cc/                  CUDA-flavored C/C++ kernel frontend (compiles to RIS
   runtime/                    crt0.S (arg capture + per-lane stack), gpu_kernel.ld.in (linker template)
   cmake/                      AddGpuKernel.cmake (add_gpu_kernel() helper)
   examples/                   Worked C kernels (gemv, matmul_shared, gemv_ragged, fused_linear_activation,
-                              softmax_row, embedding_gather, layernorm_lite, mlp_forward)
+                              softmax_row, embedding_gather, layernorm_lite, mlp_forward, layernorm_full)
 
 tests/                      Benchmarks and ISA test flows
   common/                     Shared kernel .S assets (tensor ISA .insn macros + tile staging)
@@ -65,6 +65,7 @@ tests/                      Benchmarks and ISA test flows
   softmax_cc/                 C (kernel_cc) softmax bench: SFU EXP2NEG + in-kernel RECIP_NORM epilog
   rmsnorm_cc/                 C (kernel_cc) RMSNorm bench: SFU RSQRT on a cross-lane sum-of-squares
   mlp_forward_cc/             C (kernel_cc) end-to-end MLP-forward inference bench: gather -> linear+SiLU -> linear -> RMSNorm -> logits chained in one launch -- the first end-to-end inference benchmark
+  layernorm_full_cc/          C (kernel_cc) mean-subtracted LayerNorm (per-channel gamma/beta fold, int16 in / int8 out): the first kernel to compute real GPT-2 math -- synthetic bit-exact bench + opt-in --real mode checking layer-0 ln1 on real weights against the Phase-0 golden
   gpt2_prefill_cc/            GPT-2 prefill Phase-1 plumbing: 256 MiB memory map, host multi-launch sequencer (tests/common/launch_sequencer.h), artifact loading; producer->consumer smoke sequence + opt-in artifact-load test (skips without weights)
   synthetic/                  Targeted spec-edge kernels
 
