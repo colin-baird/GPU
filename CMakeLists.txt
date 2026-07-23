@@ -68,6 +68,13 @@ if(BUILD_TESTS)
     # host-side reference chain.
     add_subdirectory(tests/mlp_forward_cc)
 
+    # GPT-2 prefill, Phase 1 (project-plans/precious-tumbling-melody.md): the
+    # multi-launch plumbing later phases build on -- a 256 MiB memory map, a
+    # host-side launch sequencer (tests/common/launch_sequencer.h), and
+    # artifact-blob loading. Producer->consumer two-ELF smoke sequence over one
+    # persistent FlatMemory; opt-in artifact-load test skips without weights.
+    add_subdirectory(tests/gpt2_prefill_cc)
+
     # Cross-stage accessor naming lint. Phase 6 of the
     # naming-and-access-discipline refactor: enforcement mode (any
     # finding fails the test). Use `tools/lint_timing_naming.py

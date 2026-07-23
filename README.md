@@ -65,6 +65,7 @@ tests/                      Benchmarks and ISA test flows
   softmax_cc/                 C (kernel_cc) softmax bench: SFU EXP2NEG + in-kernel RECIP_NORM epilog
   rmsnorm_cc/                 C (kernel_cc) RMSNorm bench: SFU RSQRT on a cross-lane sum-of-squares
   mlp_forward_cc/             C (kernel_cc) end-to-end MLP-forward inference bench: gather -> linear+SiLU -> linear -> RMSNorm -> logits chained in one launch -- the first end-to-end inference benchmark
+  gpt2_prefill_cc/            GPT-2 prefill Phase-1 plumbing: 256 MiB memory map, host multi-launch sequencer (tests/common/launch_sequencer.h), artifact loading; producer->consumer smoke sequence + opt-in artifact-load test (skips without weights)
   synthetic/                  Targeted spec-edge kernels
 
 tools/                      Developer tooling (Python)

@@ -145,6 +145,23 @@ manifest from the binary alone and reproduces the logits bit-identically. CI:
 
 **Exit:** 124 MB blob loads; two-launch smoke test passes under CTest.
 
+**Phase 1 COMPLETE (2026-07-23).** `tests/common/launch_sequencer.h` (persistent
+FunctionalModel/FlatMemory, fresh TimingModel+Stats per launch, run_launch/run_sequence);
+`tests/gpt2_prefill_cc/` (gpt2_layout.h 256 MiB map — legacy 64 MB untouched, artifact
+blob at 0x0400_0000, 128-B-aligned scratch above; producer/consumer/panic smoke kernels;
+CTest: gpt2_launch_smoke, gpt2_launch_smoke_w3, gpt2_artifact_load w/ SKIP_RETURN_CODE 77
+when weights absent). Hidden-assumption sweep: nothing in the sim breaks at 256 MiB (L1
+math address-agnostic, validate() has no cap, u32 bounds fine); dramsim3 backend verified
+manually. **Latent timing-model defect found (deferred, bench-side workaround in place):
+an `EBREAK` fetched in the branch shadow of an unresolved same-warp redirect (e.g. a
+panic block emitted after a function's `ret`) is speculatively decoded and latches a
+spurious panic at low warp counts (reproduced at 1–6 warps, masked at 7–8). Proposed fix:
+decode-stage squash of EBREAK under an in-flight redirect for the same warp
+(decode_stage.cpp targets mask). Note for kernel authors until fixed: keep `gpu_panic()`
+out of `ret`-shadow positions (entry-point panics work); per-lane data panics are
+independently impossible by contract (divergence pass rejects lane-varying branches to
+noreturn blocks) — surface per-lane status words to the host instead.**
+
 ## Phase 2 — New kernel building blocks (each with its own targeted bench + bit-exact C++ golden)
 
 **2a. True LayerNorm** — `kernel_cc/examples/layernorm_full_kernel.c`, bench

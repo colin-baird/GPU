@@ -1,0 +1,113 @@
+// ============================================================================
+// launch_sequencer.h — host-side sequencer for running a list of kernel
+// launches against ONE persistent FunctionalModel/FlatMemory, per
+// project-plans/precious-tumbling-melody.md § Phase 1.
+//
+// The GPT-2 prefill bring-up is host-driven multi-launch: a C++ host loop
+// re-launches kernels per layer/stage and the activations round-trip through
+// external memory. This header packages that loop. FlatMemory (external DRAM)
+// persists across launches — that is the whole point — while each launch gets a
+// fresh TimingModel and fresh Stats so per-launch cycles/counters stay
+// separable.
+//
+// What init_kernel() DOES reset on every launch (so callers do not have to):
+//   * the register file (re-seeded with this launch's kernel_args),
+//   * the per-warp active mask + armed-rpc + divergence stacks,
+//   * Tensor Memory (TMEM), cleared,
+//   * SharedMemory (the SHLD/SHST scratchpad), cleared.
+// What it does NOT touch: FlatMemory (external DRAM) — it persists. The L1 data
+// cache lives in the TimingModel, so a fresh TimingModel per launch also starts
+// the cache cold; because the cache is write-through, resident FlatMemory is
+// already coherent with anything a prior launch stored.
+//
+// Header-only, C++17.
+// ============================================================================
+#pragma once
+
+#include "gpu_sim/config.h"
+#include "gpu_sim/elf_loader.h"
+#include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/stats.h"
+#include "gpu_sim/timing/timing_model.h"
+#include "gpu_sim/timing/timing_trace.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gpu_sim {
+
+// One kernel launch: which ELF to run, the six kernel arguments seeded into
+// x1..x6 of every lane, and the per-launch cycle budget.
+struct LaunchStep {
+    std::string elf_path;
+    std::array<uint32_t, 6> kernel_args{};
+    uint64_t max_cycles = 5'000'000;
+};
+
+// Outcome of a single launch. `completed` is true iff every resident warp went
+// inactive within max_cycles; `panicked` reflects an ebreak (gpu_panic). The
+// per-launch Stats and cycle count are captured for aggregation by the caller.
+struct LaunchResult {
+    bool completed = false;
+    bool panicked = false;
+    uint64_t cycles = 0;
+    Stats stats;
+
+    // A launch "succeeded" iff it drained without panicking.
+    bool ok() const { return completed && !panicked; }
+};
+
+// Runs ONE launch against a persistent model. Mutates `config` in place
+// (start_pc from the loaded ELF, kernel_args from the step) — the caller's
+// SimConfig carries all the non-per-launch fields (num_warps, backend, memory
+// size, latencies) and is reused across the whole sequence.
+inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
+                               const LaunchStep& step,
+                               const TimingTraceOptions& trace_options = {}) {
+    // load_program returns the ELF entry point; init_kernel then re-seeds the
+    // register file and clears per-launch state (see the header comment) while
+    // FlatMemory is left untouched.
+    config.start_pc = load_program(model, step.elf_path);
+    config.kernel_args = step.kernel_args;
+    config.validate();
+    model.init_kernel(config);
+
+    LaunchResult result;
+    // Fresh TimingModel + fresh Stats (result.stats) so this launch's cycle
+    // count and counters are independent of its neighbours.
+    TimingModel timing(config, model, result.stats, trace_options);
+    timing.run(step.max_cycles);
+    result.cycles = timing.cycle_count();
+
+    result.completed = true;
+    for (uint32_t warp = 0; warp < config.num_warps; ++warp) {
+        if (model.is_warp_active(warp)) {
+            result.completed = false;
+            break;
+        }
+    }
+    result.panicked = model.is_panicked();
+    return result;
+}
+
+// Runs a sequence of launches over one persistent model, stopping on the first
+// launch that fails to complete or panics. The returned vector holds one
+// LaunchResult per launch attempted (shorter than `steps` iff it stopped early);
+// inspect the last element to see why it stopped.
+inline std::vector<LaunchResult> run_sequence(FunctionalModel& model, SimConfig& config,
+                                              const std::vector<LaunchStep>& steps,
+                                              const TimingTraceOptions& trace_options = {}) {
+    std::vector<LaunchResult> results;
+    results.reserve(steps.size());
+    for (const LaunchStep& step : steps) {
+        results.push_back(run_launch(model, config, step, trace_options));
+        if (!results.back().ok()) {
+            break;
+        }
+    }
+    return results;
+}
+
+} // namespace gpu_sim
