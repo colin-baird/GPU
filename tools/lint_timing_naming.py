@@ -284,6 +284,7 @@ LIFECYCLE_METHODS: set[str] = {
     "panic_warp",
     "panic_pc",
     "panic_cause",
+    "drain_timed_out",
 
     # ───── Drain / aggregate-idle predicates ────────────────────────
     # Distinct from the back-pressure `current_busy()` signal: an idle

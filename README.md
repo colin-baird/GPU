@@ -141,6 +141,21 @@ The main entry point is `build/runner/gpu_sim`.
 
 Run `./build/runner/gpu_sim --help` for the full CLI.
 
+### Exit codes
+
+`gpu_sim` returns a distinct exit code per outcome so scripts can tell a panic
+from a hang from a bad invocation:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Clean completion — all warps retired (`STATUS.DONE`). |
+| `2` | Panic — a whole-SM `EBREAK` / hardware fault. A `PANIC: warp= pc= cause=` line is printed to stderr (with `drain_timeout=1` appended if the post-panic drain stalled). |
+| `3` | Timeout / hang — `--max-cycles` exhausted with work still resident. |
+| `4` | Load / config error — bad program image, config, lookup table, `--data` spec, or invocation. |
+
+Value `1` is unused, so an uncaught-exception crash stays distinguishable. The
+codes are defined once in `runner/include/runner/exit_codes.h`.
+
 ## Writing Kernels in C/C++
 
 Kernels can be written in CUDA-flavored **C/C++** (compiled by `riscv-gcc`)

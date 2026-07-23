@@ -12,6 +12,12 @@ struct Stats {
     // Global
     uint64_t total_cycles = 0;
     uint64_t total_instructions_issued = 0;
+    // Set true iff a whole-SM panic drain hit MAX_DRAIN_CYCLES without the
+    // pipeline going quiescent — the escape-hatch halt (spec §4.8.1 step 5,
+    // §4.8.4 point 7). A stuck unit is otherwise indistinguishable from a
+    // clean drain; the runner's panic diagnostic surfaces this bit. Stays
+    // false on a normal drain-then-halt and on any non-panicking run.
+    bool panic_drain_timeout = false;
 
     // Per-warp
     std::array<uint64_t, MAX_WARPS> warp_instructions{};

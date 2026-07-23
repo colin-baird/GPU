@@ -161,7 +161,8 @@ TEST_CASE("PanicController: state machine progression", "[panic]") {
         warps.back().reset(0);
     }
 
-    PanicController panic(2, warps.data(), model);
+    Stats stats;
+    PanicController panic(2, warps.data(), model, stats);
 
     // The controller queries a wired callable inside evaluate() for the
     // units-drained signal. The test drives the bool through a captured local.
@@ -171,7 +172,7 @@ TEST_CASE("PanicController: state machine progression", "[panic]") {
     REQUIRE_FALSE(panic.is_active());
     REQUIRE_FALSE(panic.is_done());
 
-    // PanicController is a RegisteredStage with seven Reg<T> FSM fields. Tests
+    // PanicController is a RegisteredStage with eight Reg<T> FSM fields. Tests
     // must drive seed_next()/commit() around trigger_functional()/evaluate() to
     // mirror the TimingModel::tick() discipline — set_next() in the trigger /
     // evaluate stages the new state; commit() latches it into current_ so the
@@ -262,7 +263,8 @@ TEST_CASE("PanicController: reset clears state", "[panic]") {
     warps.emplace_back(2);
     warps.back().reset(0);
 
-    PanicController panic(1, warps.data(), model);
+    Stats stats;
+    PanicController panic(1, warps.data(), model, stats);
     panic.trigger_functional(0, 0, 0);
     panic.commit();  // latch trigger's staged writes
     REQUIRE(panic.is_active());

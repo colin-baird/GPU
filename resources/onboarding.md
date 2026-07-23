@@ -187,6 +187,8 @@ For the complete reference on trace generation (track layout, event schema, Perf
 
 Kernel arguments are passed as `--arg0=N` through `--arg5=N` and arrive in registers `r1`–`r6`.
 
+**Exit codes.** `gpu_sim` returns a distinct code per outcome (defined in `runner/include/runner/exit_codes.h`): `0` = clean completion (all warps retired), `2` = panic (whole-SM `EBREAK`/fault; a `PANIC: warp= pc= cause=` line goes to stderr, plus `drain_timeout=1` if the post-panic drain stalled), `3` = timeout/hang (`--max-cycles` exhausted with work remaining), `4` = load/config error (bad image, config, lookup table, `--data`, or invocation). Value `1` is unused so an uncaught-exception crash stays distinguishable; downstream `!= 0` checks still mean "failed".
+
 ---
 
 ## Writing Kernels: the Divergence Pass

@@ -30,6 +30,21 @@ constexpr uint32_t kMaxDrainCycles = 32;
 // Software panic cause (spec §4.8.3 reserves 0x100+ for software use).
 constexpr uint32_t kPanicCause = 0x101;
 
+// This bench is a self-checking harness: CTest treats exit 0 as pass and ANY
+// non-zero as fail. The named codes below are this harness's OWN assertion-
+// outcome diagnostics for a human reading CI logs — they are deliberately NOT
+// the runner exit-code taxonomy (runner/include/runner/exit_codes.h, values
+// {0,2,3,4} = clean/panic/timeout/load-config). Keeping them named and
+// documented here is the reconciliation: there is one runner taxonomy (shared
+// header) and one test-harness diagnostic set (here), with no bare magic
+// integers masquerading as the other.
+constexpr int kExitPass = 0;             // all assertions held
+constexpr int kExitBadUsage = 1;         // argument parse / setup exception
+constexpr int kExitDidNotComplete = 2;   // kernel still running at max-cycles
+constexpr int kExitNoPanic = 3;          // expected EBREAK panic never latched
+constexpr int kExitNoPanicSnapshot = 4;  // panic_active never observed in trace
+constexpr int kExitAssertMismatch = 6;   // cause / drain-bound / div-busy mismatch
+
 struct Options {
     uint32_t num_warps = 1;
     uint64_t max_cycles = 1024;
@@ -119,15 +134,15 @@ int main(int argc, char* argv[]) {
 
         if (!finished) {
             std::cerr << "Kernel did not complete within " << opts.max_cycles << " cycles\n";
-            return 2;
+            return kExitDidNotComplete;
         }
         if (!model.is_panicked()) {
             std::cerr << "Kernel did not panic (expected EBREAK panic)\n";
-            return 3;
+            return kExitNoPanic;
         }
         if (!saw_panic) {
             std::cerr << "Timing snapshot never reported panic_active=true\n";
-            return 4;
+            return kExitNoPanicSnapshot;
         }
 
         // panic_active is true from PanicController::trigger() through the
@@ -186,9 +201,10 @@ int main(int argc, char* argv[]) {
                       << "  panic_pc: 0x" << std::hex << model.panic_pc() << std::dec << "\n";
         }
 
-        return (ok_panic_cause && ok_drain_bound && ok_div_busy) ? 0 : 6;
+        return (ok_panic_cause && ok_drain_bound && ok_div_busy)
+                   ? kExitPass : kExitAssertMismatch;
     } catch (const std::exception& e) {
         std::cerr << "panic_drain_test_bench error: " << e.what() << "\n";
-        return 1;
+        return kExitBadUsage;
     }
 }

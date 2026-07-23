@@ -4,13 +4,15 @@
 #include "gpu_sim/timing/reg.h"
 #include "gpu_sim/timing/warp_state.h"
 #include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/stats.h"
 #include <functional>
 
 namespace gpu_sim {
 
 class PanicController : public RegisteredStage {
 public:
-    PanicController(uint32_t num_warps, WarpState* warps, FunctionalModel& func_model);
+    PanicController(uint32_t num_warps, WarpState* warps,
+                    FunctionalModel& func_model, Stats& stats);
 
     // Trigger the panic FSM for a fault the FUNCTIONAL model already detected
     // and latched at issue -- a uniform-only op under a partial mask, a
@@ -30,8 +32,10 @@ public:
     void seed_next() { seed_all(); }
     // Latch staged state into committed state at end-of-tick. Mirrors the
     // `commit()` helper on Scoreboard. Ungated by design — the panic flow
-    // runs independently of the writeback-stall gate.
-    void commit() { commit_all(); }
+    // runs independently of the writeback-stall gate. Also records the
+    // drain-timeout stat (a Stats side effect belongs in commit(), never
+    // evaluate() — coding standard § "Stats increments belong in commit()").
+    void commit();
 
     bool is_active() const { return active_.current(); }
     bool is_done() const { return done_.current(); }
@@ -39,6 +43,13 @@ public:
     uint32_t panic_warp() const { return panic_warp_.current(); }
     uint32_t panic_pc() const { return panic_pc_.current(); }
     uint32_t panic_cause() const { return panic_cause_.current(); }
+
+    // True iff the drain step reached MAX_DRAIN_CYCLES without the pipeline
+    // ever going quiescent — the escape-hatch halt (§4.8.1 step 5, defect D9),
+    // distinct from a clean drain. Stays false on a normal drain-then-halt.
+    // Exposed for tests; the runner surfaces the same signal via the
+    // `panic_drain_timeout` Stats field this controller sets in commit().
+    bool drain_timed_out() const { return drain_timed_out_.current(); }
 
     // Wired callable used by evaluate() to query whether all execution units
     // / opcoll / ldst FIFO / writeback arbiter are drained. The caller
@@ -56,6 +67,7 @@ private:
     uint32_t num_warps_;  // config
     WarpState* warps_;    // back-pointer
     FunctionalModel& func_model_;
+    Stats& stats_;        // back-pointer
 
     // The FSM's seven fields are `Reg<T>`s, enrolled via
     // `register_state(...)` in the constructor body. evaluate() reads
@@ -72,6 +84,9 @@ private:
     Reg<uint32_t> panic_warp_{0};
     Reg<uint32_t> panic_pc_{0};
     Reg<uint32_t> panic_cause_{0};
+    // Latched true when the drain step exits via the MAX_DRAIN_CYCLES
+    // escape hatch (a stuck unit) rather than a clean quiescence.
+    Reg<bool> drain_timed_out_{false};
 
     // Wiring-based drained query. nullptr-tolerant: when unset (e.g. tests
     // that never wire it), the controller treats units as drained

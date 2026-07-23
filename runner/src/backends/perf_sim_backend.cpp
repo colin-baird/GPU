@@ -1,4 +1,5 @@
 #include "runner/backends/perf_sim_backend.h"
+#include "runner/exit_codes.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
@@ -8,6 +9,33 @@
 #include <cstring>
 
 namespace gpu_sim {
+
+namespace {
+
+// Single source of the panic diagnostic shared by both backend paths (defect
+// D8b). Prints the machine-readable `PANIC: warp= pc= cause=` line to stderr
+// and the faulting warp's lane-0 register dump to stdout — the functional and
+// timing paths must emit identical text. When `drain_timed_out` is set the
+// line also flags the MAX_DRAIN_CYCLES escape-hatch halt (defect D9); the
+// functional backend has no drain, so it always passes false.
+void print_panic_diagnostic(const FunctionalModel& model, bool drain_timed_out) {
+    const uint32_t warp = model.panic_warp();
+    std::cerr << "PANIC: warp=" << warp << " pc=0x" << std::hex
+              << model.panic_pc() << " cause=0x" << model.panic_cause()
+              << std::dec;
+    if (drain_timed_out) {
+        std::cerr << " drain_timeout=1 (pipeline did not quiesce within "
+                     "MAX_DRAIN_CYCLES)";
+    }
+    std::cerr << "\n";
+    std::cout << "\nPanic warp " << warp << " registers (lane 0):\n";
+    for (int r = 0; r < 32; ++r) {
+        std::cout << "  x" << r << " = 0x" << std::hex
+                  << model.register_file().read(warp, 0, r) << std::dec << "\n";
+    }
+}
+
+} // namespace
 
 void PerfSimBackend::load_image(FunctionalModel& model,
                                 const ProgramImage& image) {
@@ -43,16 +71,9 @@ int PerfSimBackend::run_functional_only(FunctionalModel& model,
             // fetch faults (0x7 / 0x8) — matching the timing backend's
             // (halts?, warp, pc, cause) outcome.
             if (model.is_panicked()) {
-                std::cerr << "PANIC: warp=" << w << " pc=0x" << std::hex
-                          << model.panic_pc() << " cause=" << std::dec
-                          << model.panic_cause() << "\n";
-                std::cout << "\nPanic warp " << w << " registers (lane 0):\n";
-                for (int r = 0; r < 32; ++r) {
-                    std::cout << "  x" << r << " = 0x" << std::hex
-                              << model.register_file().read(w, 0, r)
-                              << std::dec << "\n";
-                }
-                return 1;
+                // Functional backend has no timing drain, so no drain-timeout.
+                print_panic_diagnostic(model, /*drain_timed_out=*/false);
+                return runner_exit::PANIC;
             }
 
             // Divergence-aware PC advance (spec sec 2.6). A JOIN that pops a DIV
@@ -93,17 +114,17 @@ int PerfSimBackend::run_functional_only(FunctionalModel& model,
         }
     }
 
-    // A panic returns 1 immediately from inside the loop (per-instruction
-    // check above), so reaching here means the run either completed or timed
-    // out. Check for max-cycle timeout.
+    // A panic returns runner_exit::PANIC immediately from inside the loop
+    // (per-instruction check above), so reaching here means the run either
+    // completed or timed out. Check for max-cycle timeout.
     for (uint32_t w = 0; w < config.num_warps; ++w) {
         if (model.is_warp_active(w)) {
             std::cerr << "Error: functional simulation did not complete (timeout or hang)\n";
-            return 1;
+            return runner_exit::TIMEOUT;
         }
     }
 
-    return 0;
+    return runner_exit::CLEAN;
 }
 
 int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
@@ -128,7 +149,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             } catch (const std::exception&) {
                 std::cerr << "Error: invalid --max-cycles value: "
                           << arg.substr(13) << "\n";
-                return 1;
+                return runner_exit::LOAD_CONFIG;
             }
         }
     }
@@ -139,7 +160,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         load_image(model, image);
     } catch (const std::exception& e) {
         std::cerr << "Error loading program image: " << e.what() << "\n";
-        return 1;
+        return runner_exit::LOAD_CONFIG;
     }
 
     if (config.start_pc == 0 && image.entry_pc != 0) {
@@ -152,7 +173,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             load_lookup_table(model, lookup_table_path);
         } catch (const std::exception& e) {
             std::cerr << "Error loading lookup table: " << e.what() << "\n";
-            return 1;
+            return runner_exit::LOAD_CONFIG;
         }
     }
 
@@ -164,7 +185,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             auto at_pos = spec.find('@');
             if (at_pos == std::string::npos) {
                 std::cerr << "Error: --data requires format <file>@<addr>\n";
-                return 1;
+                return runner_exit::LOAD_CONFIG;
             }
             std::string data_path = spec.substr(0, at_pos);
             uint32_t addr;
@@ -174,13 +195,13 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             } catch (const std::exception&) {
                 std::cerr << "Error: invalid address in --data: "
                           << spec.substr(at_pos + 1) << "\n";
-                return 1;
+                return runner_exit::LOAD_CONFIG;
             }
             try {
                 load_data(model, data_path, addr);
             } catch (const std::exception& e) {
                 std::cerr << "Error loading data: " << e.what() << "\n";
-                return 1;
+                return runner_exit::LOAD_CONFIG;
             }
         }
     }
@@ -221,7 +242,14 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         }
     }
 
-    if (model.is_panicked()) return 1;
+    if (model.is_panicked()) {
+        // Timing path now emits the same PANIC diagnostic the functional path
+        // does (defect D8b), flagging a drain-timeout if the drain hit
+        // MAX_DRAIN_CYCLES without quiescing (defect D9 — the stat is set by
+        // PanicController::commit()).
+        print_panic_diagnostic(model, stats.panic_drain_timeout);
+        return runner_exit::PANIC;
+    }
 
     // Check if simulation ended due to max-cycle timeout rather than completion
     bool all_done = true;
@@ -233,10 +261,10 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     }
     if (!all_done) {
         std::cerr << "Error: simulation did not complete (timeout or hang)\n";
-        return 1;
+        return runner_exit::TIMEOUT;
     }
 
-    return 0;
+    return runner_exit::CLEAN;
 }
 
 } // namespace gpu_sim

@@ -47,6 +47,27 @@ neither. Example invocation producing all three outputs at once:
     --json > stats.json 2> text_trace.log
 ```
 
+### 1.1 Exit codes
+
+The runner returns a distinct process exit code per outcome so automation can
+tell a panic from a hang from a bad invocation (spec §4.8.4 point 7). Defined
+once as shared named constants in
+[`runner/include/runner/exit_codes.h`](../runner/include/runner/exit_codes.h)
+and used by both `main.cpp` and the perf_sim backend's functional and timing
+paths:
+
+| Code | Constant | Meaning |
+|------|----------|---------|
+| `0` | `runner_exit::CLEAN` | All warps retired; `STATUS.DONE`, no panic. |
+| `2` | `runner_exit::PANIC` | Whole-SM panic (EBREAK / hardware fault). A `PANIC: warp= pc=0x… cause=0x…` line is printed to stderr by both backends; a drain-timeout appends `drain_timeout=1`. |
+| `3` | `runner_exit::TIMEOUT` | `--max-cycles` exhausted with work still resident, or a hang. |
+| `4` | `runner_exit::LOAD_CONFIG` | Program-image / config / lookup-table / `--data` load error, or a bad invocation. |
+
+Value `1` is deliberately unused, so a stray uncaught-exception path stays
+distinguishable from every deliberate outcome. Downstream `!= 0` checks
+(`bench_compare.py`, `run_workload_benchmarks.sh`, `matmul_shape_sweep.py`)
+remain valid — any non-zero code still means "failed".
+
 ---
 
 ## 2. Text Trace (`--trace` / `--trace-text`)
@@ -421,6 +442,7 @@ uses the same field names; the text report groups them under labeled headings.
 | `total_cycles` | Total cycles executed by the timing model. Equal to the final value of `TimingModel::cycle_count()`. |
 | `total_instructions_issued` | Number of instructions that reached a dispatch unit. |
 | `ipc` (derived) | `total_instructions_issued / total_cycles`. Emitted in both reports when `total_cycles > 0`. Text uses 3 decimals; JSON uses 6. |
+| `panic_drain_timeout` (`bool`) | `true` iff a whole-SM panic drain hit `MAX_DRAIN_CYCLES` without the pipeline going quiescent — the escape-hatch halt (spec §4.8.1 step 5, §4.8.4 point 7, defect D9), a stuck-unit symptom distinct from a clean drain. Set once in `PanicController::commit()` (which also exposes the twin `drain_timed_out()` accessor for tests). Stays `false` on a normal drain-then-halt and on any non-panicking run. Text report: prints a `Panic drain timeout: yes (…)` line only when `true`. JSON report: always emitted as `"panic_drain_timeout": true\|false`. The runner's `PANIC:` diagnostic appends `drain_timeout=1` when set. |
 
 #### Per-warp (arrays of length `MAX_WARPS`; only the first `num_warps` are reported)
 

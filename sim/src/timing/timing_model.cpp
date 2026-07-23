@@ -322,7 +322,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // on the cycle the top-of-tick panic observation drives it.
     scheduler_->set_panic_issue_inhibit(&panic_issue_inhibit_);
 
-    panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(), func_model);
+    panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(),
+                                               func_model, stats_);
     // Wire the drained-query callable into the panic controller. The
     // callable reads only committed (current_*) accessors on each unit /
     // opcoll / ldst / wb_arbiter.

@@ -13,6 +13,9 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         out << "IPC:                       " << std::fixed << std::setprecision(3)
             << static_cast<double>(total_instructions_issued) / static_cast<double>(total_cycles) << "\n";
     }
+    if (panic_drain_timeout) {
+        out << "Panic drain timeout:       yes (pipeline did not quiesce within MAX_DRAIN_CYCLES)\n";
+    }
     out << "\n";
 
     out << "--- Per-Warp ---\n";
@@ -187,6 +190,7 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     // Global
     out << "  \"total_cycles\": " << total_cycles << ",\n";
     out << "  \"total_instructions_issued\": " << total_instructions_issued << ",\n";
+    out << "  \"panic_drain_timeout\": " << (panic_drain_timeout ? "true" : "false") << ",\n";
     if (total_cycles > 0) {
         out << "  \"ipc\": " << std::fixed << std::setprecision(6)
             << static_cast<double>(total_instructions_issued) / static_cast<double>(total_cycles) << ",\n";

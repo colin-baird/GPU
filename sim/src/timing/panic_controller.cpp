@@ -3,13 +3,14 @@
 namespace gpu_sim {
 
 PanicController::PanicController(uint32_t num_warps, WarpState* warps,
-                                 FunctionalModel& func_model)
-    : num_warps_(num_warps), warps_(warps), func_model_(func_model) {
+                                 FunctionalModel& func_model, Stats& stats)
+    : num_warps_(num_warps), warps_(warps), func_model_(func_model),
+      stats_(stats) {
     // Enroll the FSM Regs so seed_all() / commit_all() / reset_all() drive
     // them uniformly. The member initializers above seeded both halves of
     // each Reg, so no explicit reset is required here.
     register_state(&active_, &done_, &step_, &drain_cycles_,
-                   &panic_warp_, &panic_pc_, &panic_cause_);
+                   &panic_warp_, &panic_pc_, &panic_cause_, &drain_timed_out_);
 }
 
 void PanicController::trigger_functional(uint32_t warp_id, uint32_t pc,
@@ -47,6 +48,12 @@ void PanicController::evaluate() {
         const bool drained = drained_query_ ? drained_query_() : true;
         if (drained || new_drain >= MAX_DRAIN_CYCLES) {
             step_.set_next(3);
+            // Distinguish the escape-hatch halt (a unit never quiesced) from a
+            // clean drain (defect D9). The stat is recorded in commit(), not
+            // here, per the Stats-in-commit discipline.
+            if (!drained) {
+                drain_timed_out_.set_next(true);
+            }
         }
         break;
     }
@@ -65,6 +72,17 @@ void PanicController::evaluate() {
         }
         done_.set_next(true);
         break;
+    }
+}
+
+void PanicController::commit() {
+    commit_all();
+    // Mirror the latched drain-timeout distinction into Stats for the host
+    // surface (defect D9). Idempotent: once the Reg latches true the SM is
+    // halting, so re-asserting the same bool on subsequent panic ticks is a
+    // no-op. Placed in commit() (not evaluate()) per the Stats-in-commit rule.
+    if (drain_timed_out_.current()) {
+        stats_.panic_drain_timeout = true;
     }
 }
 

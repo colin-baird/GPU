@@ -1,6 +1,7 @@
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
 #include "runner/backend.h"
+#include "runner/exit_codes.h"
 #include <iostream>
 #include <string>
 
@@ -28,7 +29,7 @@ static void print_usage(const char* progname) {
 int main(int argc, char* argv[]) {
     if (argc < 2) {
         print_usage(argv[0]);
-        return 1;
+        return runner_exit::LOAD_CONFIG;
     }
 
     // Parse top-level options
@@ -40,7 +41,7 @@ int main(int argc, char* argv[]) {
         std::string arg = argv[i];
         if (arg == "--help") {
             print_usage(argv[0]);
-            return 0;
+            return runner_exit::CLEAN;
         } else if (arg.substr(0, 10) == "--backend=") {
             backend_name = arg.substr(10);
         } else if (arg.substr(0, 9) == "--config=") {
@@ -53,7 +54,7 @@ int main(int argc, char* argv[]) {
     if (program_path.empty()) {
         std::cerr << "Error: no program file specified\n";
         print_usage(argv[0]);
-        return 1;
+        return runner_exit::LOAD_CONFIG;
     }
 
     // Load config. from_json / apply_cli_overrides throw on unreadable
@@ -69,7 +70,7 @@ int main(int argc, char* argv[]) {
         config.validate();
     } catch (const std::exception& e) {
         std::cerr << "Config error: " << e.what() << "\n";
-        return 1;
+        return runner_exit::LOAD_CONFIG;
     }
 
     // Load program image
@@ -78,14 +79,14 @@ int main(int argc, char* argv[]) {
         image = load_program_image(program_path);
     } catch (const std::exception& e) {
         std::cerr << "Error loading program: " << e.what() << "\n";
-        return 1;
+        return runner_exit::LOAD_CONFIG;
     }
 
     // Create and run backend
     auto backend = create_backend(backend_name);
     if (!backend) {
         std::cerr << "Error: unknown backend '" << backend_name << "'\n";
-        return 1;
+        return runner_exit::LOAD_CONFIG;
     }
 
     return backend->run(image, config, argc, argv);
