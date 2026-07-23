@@ -1,57 +1,22 @@
 #include "catch.hpp"
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/isa.h"
+#include "rv32_encode.h"
 #include <array>
 #include <vector>
 
 using namespace gpu_sim;
 
 // ---------------------------------------------------------------------------
-// Encoding helpers (mirrors the local helpers in test_decoder.cpp /
-// test_functional.cpp -- duplicated here since those are file-local/anonymous
-// and this is a fresh translation unit).
+// Encoding helpers. The core positional encoders (r/i/s/b/j_type) come from
+// rv32_encode.h; the file-local encode_* wrappers below layer on top.
 // ---------------------------------------------------------------------------
 
 namespace {
 
-uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                 uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode;
-}
-
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3, uint32_t rd,
-                 uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                 uint32_t opcode) {
-    uint32_t imm_hi = (imm >> 5) & 0x7F;
-    uint32_t imm_lo = imm & 0x1F;
-    return (imm_hi << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (imm_lo << 7) | opcode;
-}
-
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                 uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
-
-uint32_t j_type(int32_t imm, uint32_t rd, uint32_t opcode) {
-    uint32_t bit20 = (imm >> 20) & 1;
-    uint32_t bits10_1 = (imm >> 1) & 0x3FF;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits19_12 = (imm >> 12) & 0xFF;
-    return (bit20 << 31) | (bits10_1 << 21) | (bit11 << 20) | (bits19_12 << 12) |
-           (rd << 7) | opcode;
-}
-
-// Custom-0 / custom-2 tensor + divergence instruction encoders.
+// Custom-0 / custom-2 tensor + divergence instruction encoders. The core
+// positional encoders (r/i/s/b/j_type) come from rv32_encode.h; the file-local
+// encode_* wrappers below layer on top of them.
 uint32_t encode_setrpc(int32_t rpc_offset) {
     return b_type(rpc_offset, /*rs2=*/0, /*rs1=*/0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
 }

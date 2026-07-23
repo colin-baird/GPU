@@ -13,41 +13,9 @@
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/branch_shadow_tracker.h"
 #include "gpu_sim/decoder.h"
+#include "rv32_encode.h"
 
 using namespace gpu_sim;
-
-// Instruction encoding helpers
-static uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                        uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-static uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                        uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
-
-static uint32_t encode_addi(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-
-static uint32_t encode_beq(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
-}
-
-static uint32_t encode_bne(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH);
-}
-
-static uint32_t encode_ecall() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
 
 TEST_CASE("Branch: taken branch redirects fetch and flushes", "[branch]") {
     SimConfig config;
@@ -63,11 +31,11 @@ TEST_CASE("Branch: taken branch redirects fetch and flushes", "[branch]") {
     // 0x08: ADDI x6, x0, 99   (should be skipped)
     // 0x0C: ADDI x7, x0, 42
     // 0x10: ECALL
-    model.instruction_memory().write(0, encode_addi(5, 0, 1));
-    model.instruction_memory().write(1, encode_beq(0, 0, 8));
-    model.instruction_memory().write(2, encode_addi(6, 0, 99));
-    model.instruction_memory().write(3, encode_addi(7, 0, 42));
-    model.instruction_memory().write(4, encode_ecall());
+    model.instruction_memory().write(0, ADDI(5, 0, 1));
+    model.instruction_memory().write(1, BEQ(0, 0, 8));
+    model.instruction_memory().write(2, ADDI(6, 0, 99));
+    model.instruction_memory().write(3, ADDI(7, 0, 42));
+    model.instruction_memory().write(4, ECALL());
     model.init_kernel(config);
 
     Stats stats;
@@ -98,10 +66,10 @@ TEST_CASE("Branch: not-taken branch has no flush penalty", "[branch]") {
     // 0x04: BNE  x0, x0, +8   (never taken: x0 == x0)
     // 0x08: ADDI x6, x0, 42   (falls through)
     // 0x0C: ECALL
-    model.instruction_memory().write(0, encode_addi(5, 0, 1));
-    model.instruction_memory().write(1, encode_bne(0, 0, 8));
-    model.instruction_memory().write(2, encode_addi(6, 0, 42));
-    model.instruction_memory().write(3, encode_ecall());
+    model.instruction_memory().write(0, ADDI(5, 0, 1));
+    model.instruction_memory().write(1, BNE(0, 0, 8));
+    model.instruction_memory().write(2, ADDI(6, 0, 42));
+    model.instruction_memory().write(3, ECALL());
     model.init_kernel(config);
 
     Stats stats;
@@ -127,10 +95,10 @@ TEST_CASE("Branch: loop counts correctly", "[branch]") {
     // 0x04: ADDI x5, x5, 1     # increment counter
     // 0x08: BNE  x5, x6, -4    # branch back to 0x04 if x5 != x6
     // 0x0C: ECALL
-    model.instruction_memory().write(0, encode_addi(6, 0, 5));
-    model.instruction_memory().write(1, encode_addi(5, 5, 1));
-    model.instruction_memory().write(2, encode_bne(5, 6, -4));
-    model.instruction_memory().write(3, encode_ecall());
+    model.instruction_memory().write(0, ADDI(6, 0, 5));
+    model.instruction_memory().write(1, ADDI(5, 5, 1));
+    model.instruction_memory().write(2, BNE(5, 6, -4));
+    model.instruction_memory().write(3, ECALL());
     model.init_kernel(config);
 
     Stats stats;
@@ -163,12 +131,12 @@ TEST_CASE("Branch: shadow instructions from mispredicted branch do not commit", 
     // 0x0C: ADDI x7, x0, 88      # shadow instruction (bad path) — must NOT commit
     // 0x10: ADDI x8, x0, 42      # branch target (good path)
     // 0x14: ECALL
-    model.instruction_memory().write(0, encode_addi(5, 0, 1));
-    model.instruction_memory().write(1, encode_beq(0, 0, 12));
-    model.instruction_memory().write(2, encode_addi(6, 0, 99));
-    model.instruction_memory().write(3, encode_addi(7, 0, 88));
-    model.instruction_memory().write(4, encode_addi(8, 0, 42));
-    model.instruction_memory().write(5, encode_ecall());
+    model.instruction_memory().write(0, ADDI(5, 0, 1));
+    model.instruction_memory().write(1, BEQ(0, 0, 12));
+    model.instruction_memory().write(2, ADDI(6, 0, 99));
+    model.instruction_memory().write(3, ADDI(7, 0, 88));
+    model.instruction_memory().write(4, ADDI(8, 0, 42));
+    model.instruction_memory().write(5, ECALL());
     model.init_kernel(config);
 
     Stats stats;
@@ -243,7 +211,7 @@ TEST_CASE("Branch: scheduler gates re-issue while branch is in flight", "[branch
 
     // Put a follow-up ADDI into the buffer so that, without the gate, the
     // scheduler would happily issue it while the BEQ is in flight.
-    auto addi_raw = encode_addi(5, 0, 7);
+    auto addi_raw = ADDI(5, 0, 7);
     func_model.instruction_memory().write(1, addi_raw);
     BufferEntry follow_up;
     follow_up.decoded = Decoder::decode(addi_raw);
@@ -326,11 +294,11 @@ TEST_CASE("Branch: no branches => branch-shadow counter stays zero", "[branch][t
     config.instruction_buffer_depth = 2;
 
     FunctionalModel model(config);
-    model.instruction_memory().write(0, encode_addi(5, 0, 1));
-    model.instruction_memory().write(1, encode_addi(6, 0, 2));
-    model.instruction_memory().write(2, encode_addi(7, 0, 3));
-    model.instruction_memory().write(3, encode_addi(8, 0, 4));
-    model.instruction_memory().write(4, encode_ecall());
+    model.instruction_memory().write(0, ADDI(5, 0, 1));
+    model.instruction_memory().write(1, ADDI(6, 0, 2));
+    model.instruction_memory().write(2, ADDI(7, 0, 3));
+    model.instruction_memory().write(3, ADDI(8, 0, 4));
+    model.instruction_memory().write(4, ECALL());
     model.init_kernel(config);
 
     Stats stats;
@@ -355,10 +323,10 @@ TEST_CASE("Branch: taken branch incurs pipeline flush penalty", "[branch]") {
 
     // Compare a straight-line program with a branch program
     // Straight-line: 3 ADDIs + ECALL
-    model.instruction_memory().write(0, encode_addi(5, 0, 1));
-    model.instruction_memory().write(1, encode_addi(6, 0, 2));
-    model.instruction_memory().write(2, encode_addi(7, 0, 3));
-    model.instruction_memory().write(3, encode_ecall());
+    model.instruction_memory().write(0, ADDI(5, 0, 1));
+    model.instruction_memory().write(1, ADDI(6, 0, 2));
+    model.instruction_memory().write(2, ADDI(7, 0, 3));
+    model.instruction_memory().write(3, ECALL());
     model.init_kernel(config);
 
     Stats stats_straight;
@@ -368,11 +336,11 @@ TEST_CASE("Branch: taken branch incurs pipeline flush penalty", "[branch]") {
 
     // Branch program: ADDI + BEQ(taken) + ADDI + ECALL
     FunctionalModel model2(config);
-    model2.instruction_memory().write(0, encode_addi(5, 0, 1));
-    model2.instruction_memory().write(1, encode_beq(0, 0, 8));   // jump to 0x0C
-    model2.instruction_memory().write(2, encode_addi(6, 0, 99));  // skipped
-    model2.instruction_memory().write(3, encode_addi(7, 0, 3));
-    model2.instruction_memory().write(4, encode_ecall());
+    model2.instruction_memory().write(0, ADDI(5, 0, 1));
+    model2.instruction_memory().write(1, BEQ(0, 0, 8));   // jump to 0x0C
+    model2.instruction_memory().write(2, ADDI(6, 0, 99));  // skipped
+    model2.instruction_memory().write(3, ADDI(7, 0, 3));
+    model2.instruction_memory().write(4, ECALL());
     model2.init_kernel(config);
 
     Stats stats_branch;
@@ -409,11 +377,11 @@ TEST_CASE("Branch: mispredict flush drains warp buffer and forces refill delay",
 
     FunctionalModel model(config);
     // Forward taken BEQ causes a mispredict and flush.
-    model.instruction_memory().write(0, encode_addi(5, 0, 1));
-    model.instruction_memory().write(1, encode_beq(0, 0, 8));  // -> 0x0C
-    model.instruction_memory().write(2, encode_addi(6, 0, 99));
-    model.instruction_memory().write(3, encode_addi(7, 0, 42));
-    model.instruction_memory().write(4, encode_ecall());
+    model.instruction_memory().write(0, ADDI(5, 0, 1));
+    model.instruction_memory().write(1, BEQ(0, 0, 8));  // -> 0x0C
+    model.instruction_memory().write(2, ADDI(6, 0, 99));
+    model.instruction_memory().write(3, ADDI(7, 0, 42));
+    model.instruction_memory().write(4, ECALL());
     model.init_kernel(config);
 
     Stats stats;
@@ -489,7 +457,7 @@ TEST_CASE("Fetch: will_be_full gate skips warp when decode-pending + buf near fu
     Stats stats;
     StaticDirectionalBranchPredictor predictor;
     InstructionMemory imem(64);
-    imem.write(0, encode_addi(5, 0, 1));
+    imem.write(0, ADDI(5, 0, 1));
 
     std::vector<WarpState> warps;
     warps.emplace_back(3);  // depth 3
@@ -550,8 +518,8 @@ TEST_CASE("Fetch: will_be_full gate counts the fetch→decode register",
     Stats stats;
     StaticDirectionalBranchPredictor predictor;
     InstructionMemory imem(64);
-    imem.write(0, encode_addi(5, 0, 1));
-    imem.write(1, encode_addi(6, 0, 2));
+    imem.write(0, ADDI(5, 0, 1));
+    imem.write(1, ADDI(6, 0, 2));
 
     std::vector<WarpState> warps;
     warps.emplace_back(3);  // depth 3
@@ -597,13 +565,13 @@ TEST_CASE("Fetch: stalls only when all decode FIFOs are truly full", "[fetch]") 
     // With depth-2 buffer and 1 warp, once the buffer is full the fetch
     // must stall.  The decode-pending visibility should let fetch avoid
     // the spurious stall where decode is about to fill the last slot.
-    model.instruction_memory().write(0, encode_addi(1, 0, 1));
-    model.instruction_memory().write(1, encode_addi(2, 0, 2));
-    model.instruction_memory().write(2, encode_addi(3, 0, 3));
-    model.instruction_memory().write(3, encode_addi(4, 0, 4));
-    model.instruction_memory().write(4, encode_addi(5, 0, 5));
-    model.instruction_memory().write(5, encode_addi(6, 0, 6));
-    model.instruction_memory().write(6, encode_ecall());
+    model.instruction_memory().write(0, ADDI(1, 0, 1));
+    model.instruction_memory().write(1, ADDI(2, 0, 2));
+    model.instruction_memory().write(2, ADDI(3, 0, 3));
+    model.instruction_memory().write(3, ADDI(4, 0, 4));
+    model.instruction_memory().write(4, ADDI(5, 0, 5));
+    model.instruction_memory().write(5, ADDI(6, 0, 6));
+    model.instruction_memory().write(6, ECALL());
     model.init_kernel(config);
 
     Stats stats;

@@ -196,6 +196,17 @@ public:
 private:
     bool is_scoreboard_clear(WarpId warp, const DecodedInstruction& d) const;
     static SchedulerIssueOutcome unit_busy_outcome(ExecUnit unit);
+
+    // Common tail shared by every issue-consumed arm (BARRIER, TWAIT,
+    // TMEMBASE, INVALID, EBREAK): pop the buffer, record the issue outcome in
+    // the committed diagnostics, and count the issue. The per-arm
+    // func_model_.execute() call stays at the call site (it is unconditional
+    // for most arms but guarded by is_warp_active() for INVALID). Called only
+    // from evaluate(), which early-returns on a stalled cycle, so the Stats
+    // increments here are safe outside commit() (the documented scheduler
+    // exception to the Stats-in-commit rule).
+    void issue_consumed(WarpId warp,
+                        SchedulerIssueOutcome outcome = SchedulerIssueOutcome::ISSUED);
     uint32_t issue_to_writeback_offset(ExecUnit unit) const;
     size_t bitmap_slot(uint32_t offset) const;
 

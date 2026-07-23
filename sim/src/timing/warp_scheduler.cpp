@@ -30,6 +30,13 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
     return SchedulerIssueOutcome::UNIT_BUSY_ALU;
 }
 
+void WarpScheduler::issue_consumed(WarpId warp, SchedulerIssueOutcome outcome) {
+    warps_[warp].instr_buffer.stage_pop();
+    diagnostics_.next_mut()[warp] = outcome;
+    stats_.total_instructions_issued++;
+    stats_.warp_instructions[warp]++;
+}
+
 WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
                              FunctionalModel& func_model, Stats& stats,
                              uint32_t multiply_pipeline_stages,
@@ -478,11 +485,8 @@ void WarpScheduler::evaluate() {
         // advance at the bottom of evaluate() runs for this path too, so
         // round-robin fairness is preserved without an early return.
         func_model_.execute(selected_warp, selected_entry.pc);
-        warps_[selected_warp].instr_buffer.stage_pop();
         barrier_arrived_.next_mut()[selected_warp] = true;
-        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::AT_BARRIER;
-        stats_.total_instructions_issued++;
-        stats_.warp_instructions[selected_warp]++;
+        issue_consumed(selected_warp, SchedulerIssueOutcome::AT_BARRIER);
         stats_.barrier_arrivals++;
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::TWAIT) {
@@ -496,16 +500,12 @@ void WarpScheduler::evaluate() {
         // completes (a functional no-op, spec sec 2.5) and issue continues
         // normally next cycle.
         func_model_.execute(selected_warp, selected_entry.pc);
-        warps_[selected_warp].instr_buffer.stage_pop();
-        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
-        stats_.total_instructions_issued++;
-        stats_.warp_instructions[selected_warp]++;
+        issue_consumed(selected_warp);
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::TMEMBASE) {
         // ---- TMEMBASE (per-warp TMEM base register write) -------------------
-        // This arm's body is deliberately identical to the TWAIT arm above
-        // (issue-consumed: execute, pop, mark ISSUED, count) -- if the
-        // issue-consumed sequence changes, update both arms together.
+        // Issue-consumed exactly like TWAIT: execute, then the shared
+        // issue_consumed() tail (pop, mark ISSUED, count).
         // Consumed entirely scheduler-side, mirroring TWAIT's dispatch: it
         // occupies the cycle's single issue slot but is never dispatched to an
         // execution unit, engages no operand collector, reserves no
@@ -517,10 +517,7 @@ void WarpScheduler::evaluate() {
         // continues normally next cycle. The base write and PC advance both
         // happen inside execute().
         func_model_.execute(selected_warp, selected_entry.pc);
-        warps_[selected_warp].instr_buffer.stage_pop();
-        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
-        stats_.total_instructions_issued++;
-        stats_.warp_instructions[selected_warp]++;
+        issue_consumed(selected_warp);
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::INVALID) {
         // ---- INVALID (illegal / unrecognized opcode) ------------------------
@@ -551,10 +548,7 @@ void WarpScheduler::evaluate() {
         if (func_model_.is_warp_active(selected_warp)) {
             func_model_.execute(selected_warp, selected_entry.pc);
         }
-        warps_[selected_warp].instr_buffer.stage_pop();
-        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
-        stats_.total_instructions_issued++;
-        stats_.warp_instructions[selected_warp]++;
+        issue_consumed(selected_warp);
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::EBREAK) {
         // ---- EBREAK (fatal panic) -------------------------------------------
@@ -573,10 +567,7 @@ void WarpScheduler::evaluate() {
         // TimingModel::tick() picks up the latched cause next tick and drives
         // the panic FSM (drain + halt).
         func_model_.execute(selected_warp, selected_entry.pc);
-        warps_[selected_warp].instr_buffer.stage_pop();
-        diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
-        stats_.total_instructions_issued++;
-        stats_.warp_instructions[selected_warp]++;
+        issue_consumed(selected_warp);
     } else if (has_selected_entry) {
         IssueOutput out;
         out.decoded = selected_entry.decoded;

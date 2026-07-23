@@ -19,6 +19,7 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "rv32_encode.h"
 
 #include <cstdint>
 #include <vector>
@@ -27,33 +28,6 @@ using namespace gpu_sim;
 
 namespace {
 
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t opcode) {
-    uint32_t imm_hi = (imm >> 5) & 0x7F;
-    uint32_t imm_lo = imm & 0x1F;
-    return (imm_hi << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (imm_lo << 7) | opcode;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
-
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH);
-}
 uint32_t SHLD(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_SHW, rd, isa::OP_SHLD);
 }
@@ -62,13 +36,6 @@ uint32_t SHST(uint32_t rs2, uint32_t rs1, int32_t imm) {
 }
 uint32_t BARRIER() {
     return i_type(0, 0, isa::FUNCT3_BARRIER, 0, isa::OP_SHLD);
-}
-uint32_t ECALL() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-uint32_t CSRRS_FROM_X0(uint32_t rd, uint16_t csr) {
-    return (static_cast<uint32_t>(csr) << 20) | (0 << 15) |
-           (isa::FUNCT3_CSRRS << 12) | (rd << 7) | isa::OP_SYSTEM;
 }
 
 struct BarrierFixture {
@@ -130,7 +97,7 @@ TEST_CASE("Barrier integration: orders producer SHST before consumer SHLD",
     f.model = FunctionalModel(f.config);
 
     f.load_program({
-        CSRRS_FROM_X0(6, isa::CSR_WARP_ID),  // 0x00
+        CSRRS(6, isa::CSR_WARP_ID),  // 0x00
         ADDI(5, 0, 0x123),                   // 0x04
         BNE(6, 0, 0x08),                     // 0x08: reader -> 0x10
         SHST(5, 1, 32),                      // 0x0C: writer stores pre-barrier
@@ -180,7 +147,7 @@ TEST_CASE("Barrier integration: a retired warp does not deadlock the barrier",
     f.model = FunctionalModel(f.config);
 
     f.load_program({
-        CSRRS_FROM_X0(6, isa::CSR_WARP_ID),  // 0x00
+        CSRRS(6, isa::CSR_WARP_ID),  // 0x00
         BNE(6, 0, 0x0C),                     // 0x04: warp 1 -> 0x10
         BARRIER(),                           // 0x08: warp 0 only
         ECALL(),                             // 0x0C: warp 0 done

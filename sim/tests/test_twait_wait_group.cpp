@@ -44,6 +44,7 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "rv32_encode.h"
 
 #include <array>
 #include <cstdint>
@@ -54,15 +55,6 @@ using namespace gpu_sim;
 
 namespace {
 
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-uint32_t ECALL() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
 // TMMA.LO rd_field(b_base), rs1(a_base), imm12(tmem_row). x0/x0 is a valid
 // (all-zero) SMEM address pair; these timing tests care only about WHEN each op
 // starts/completes, not the tile's numeric contents.

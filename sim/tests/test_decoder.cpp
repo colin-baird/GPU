@@ -2,40 +2,9 @@
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/isa.h"
 #include "gpu_sim/types.h"
+#include "rv32_encode.h"
 
 using namespace gpu_sim;
-
-// Helper to build R-type instruction
-static uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1,
-                        uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode;
-}
-
-// Helper to build I-type instruction
-static uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                        uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-// Helper to build S-type instruction
-static uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                        uint32_t funct3, uint32_t opcode) {
-    uint32_t imm_hi = (imm >> 5) & 0x7F;
-    uint32_t imm_lo = imm & 0x1F;
-    return (imm_hi << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (imm_lo << 7) | opcode;
-}
-
-// Helper to build B-type instruction
-static uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                        uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
 
 TEST_CASE("Decoder: ADD", "[decoder]") {
     // ADD x5, x1, x2: funct7=0x00, rs2=2, rs1=1, funct3=0, rd=5, opcode=0110011

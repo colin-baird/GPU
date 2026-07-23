@@ -51,6 +51,7 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "rv32_encode.h"
 
 #include <array>
 #include <cstdint>
@@ -61,34 +62,6 @@ using namespace gpu_sim;
 
 namespace {
 
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
-
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH);
-}
-uint32_t ECALL() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-uint32_t CSRRS_FROM_X0(uint32_t rd, uint16_t csr) {
-    return (static_cast<uint32_t>(csr) << 20) | (0 << 15) |
-           (isa::FUNCT3_CSRRS << 12) | (rd << 7) | isa::OP_SYSTEM;
-}
 // TMMA.LO/HI rd_field(b_base), rs1(a_base), imm12(tmem_row). x0/x0 is a valid
 // (all-zero) SMEM address pair -- these timing tests don't care about the
 // tile's numeric contents (GEMM correctness is covered by
@@ -287,7 +260,7 @@ TEST_CASE("TensorOrchestrator: completion order follows arrival order, not warp 
     constexpr int kDelayInstrs = 20;
 
     std::vector<uint32_t> program;
-    program.push_back(CSRRS_FROM_X0(6, isa::CSR_WARP_ID));  // 0x00: x6 = warp_id
+    program.push_back(CSRRS(6, isa::CSR_WARP_ID));  // 0x00: x6 = warp_id
     // warp 1 skips the delay block straight to its TMMA.
     program.push_back(BNE(6, 0, static_cast<int32_t>((kDelayInstrs + 1) * 4)));  // 0x04
     for (int i = 0; i < kDelayInstrs; ++i) {
@@ -502,7 +475,7 @@ TEST_CASE("TensorOrchestrator: a warp's counter is independent of another warp's
     // instruction_buffer_depth=3) between the two warps' blocks absorbs that
     // speculative overrun safely.
     std::vector<uint32_t> prog;
-    prog.push_back(CSRRS_FROM_X0(6, isa::CSR_WARP_ID));  // 0x00
+    prog.push_back(CSRRS(6, isa::CSR_WARP_ID));  // 0x00
     prog.push_back(BNE(6, 0, /*to warp1 block*/ 0));     // 0x04 (patched below)
     prog.push_back(TMMA_LO(0, 0, 5));                    // warp 0 block
     prog.push_back(TWAIT());

@@ -18,39 +18,9 @@
 #include "gpu_sim/timing/sfu_unit.h"
 #include "gpu_sim/timing/warp_scheduler.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "rv32_encode.h"
 
 using namespace gpu_sim;
-
-static uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                       uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-static uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1,
-                       uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-static uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                       uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
-
-static uint32_t j_type(int32_t imm, uint32_t rd, uint32_t opcode) {
-    uint32_t bit20 = (imm >> 20) & 0x1;
-    uint32_t bits10_1 = (imm >> 1) & 0x3FF;
-    uint32_t bit11 = (imm >> 11) & 0x1;
-    uint32_t bits19_12 = (imm >> 12) & 0xFF;
-    return (bit20 << 31) | (bits19_12 << 12) | (bit11 << 20) |
-           (bits10_1 << 21) | (rd << 7) | opcode;
-}
 
 static IssueOutput make_issue_output(uint32_t raw, uint32_t warp_id = 0, uint32_t pc = 0) {
     IssueOutput issue;

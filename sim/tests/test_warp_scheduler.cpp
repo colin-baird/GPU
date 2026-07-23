@@ -7,20 +7,12 @@
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/isa.h"
+#include "rv32_encode.h"
 
 using namespace gpu_sim;
 
-// Instruction encoding helpers
-static uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                        uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-// ADDI rd, rs1, imm
-static uint32_t encode_addi(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
+// Instruction encoding helpers -- shared positional/mnemonic encoders come from
+// rv32_encode.h; the tensor / shared-memory / TLOOKUP helpers below are local.
 
 // TMMA.LO rs1, rd_field(b_base), imm12 — I-type, custom-0 funct3=0x0. rs1 is
 // the activation SMEM base; the rd FIELD (not a GPRF write) is the weight
@@ -37,25 +29,6 @@ static uint32_t encode_tmemrd(uint32_t rd, int32_t tmem_row) {
 // TWAIT imm12 (v1: must be 0) — no operands, issue-consumed like BARRIER.
 static uint32_t encode_twait() {
     return i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR);
-}
-
-// R-type encoder (used for the M-extension ops below).
-static uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1,
-                       uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-// DIV rd, rs1, rs2 — targets the iterative DivideUnit.
-static uint32_t encode_div(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_DIV, rd,
-                  isa::OP_ALU_R);
-}
-
-// MUL rd, rs1, rs2 — targets the fully-pipelined MultiplyUnit.
-static uint32_t encode_mul(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_MUL, rd,
-                  isa::OP_ALU_R);
 }
 
 // BARRIER — all-warp synchronization (custom-2 opcode, funct3=0x0). No operands.
@@ -151,7 +124,7 @@ struct SchedulerFixture {
 
 TEST_CASE("WarpScheduler: issues from non-empty buffer", "[scheduler]") {
     SchedulerFixture f(1);
-    f.load_and_push(0, 0, encode_addi(5, 0, 42));
+    f.load_and_push(0, 0, ADDI(5, 0, 42));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -167,7 +140,7 @@ TEST_CASE("WarpScheduler: issues from non-empty buffer", "[scheduler]") {
 TEST_CASE("WarpScheduler: skips warp with empty buffer", "[scheduler]") {
     SchedulerFixture f(2);
     // Only warp 1 has an instruction
-    f.load_and_push(1, 0, encode_addi(5, 0, 42));
+    f.load_and_push(1, 0, ADDI(5, 0, 42));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -187,7 +160,7 @@ TEST_CASE("WarpScheduler: stalls on scoreboard hazard", "[scheduler]") {
     f.scoreboard.commit();
 
     // Push ADDI x6, x5, 1 -- reads x5 which is pending
-    f.load_and_push(0, 0, encode_addi(6, 5, 1));
+    f.load_and_push(0, 0, ADDI(6, 5, 1));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -337,7 +310,7 @@ TEST_CASE("WarpScheduler: stalls a WAW hazard to keep same-register writeback in
 
     // Cycle 0: MUL x5, x1, x2 issues freely (x1/x2 not pending) and marks x5
     // pending for the warp.
-    f.load_and_push(0, 0, encode_mul(5, 1, 2));
+    f.load_and_push(0, 0, MUL(5, 1, 2));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -350,7 +323,7 @@ TEST_CASE("WarpScheduler: stalls a WAW hazard to keep same-register writeback in
     // Cycle 1: ADDI x5, x0, 99 -- writes x5 (still pending) but reads only x0.
     // Pure WAW: a source-only scoreboard check would let it through. It must
     // be stalled, and reported as a scoreboard stall.
-    f.load_and_push(0, 4, encode_addi(5, 0, 99));
+    f.load_and_push(0, 4, ADDI(5, 0, 99));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -395,7 +368,7 @@ TEST_CASE("WarpScheduler: stalls on writeback-bitmap contention", "[scheduler]")
     // writeback slot for this cycle's issue, then verify a writing ALU op
     // cannot issue (its offset-0 reservation collides).
     SchedulerFixture f(1);
-    f.load_and_push(0, 0, encode_addi(5, 0, 42)); // ALU op, writes x5
+    f.load_and_push(0, 0, ADDI(5, 0, 42)); // ALU op, writes x5
 
     // test_reserve_writeback_slot stamps writeback_bitmap_[head + offset]
     // pre-evaluate. evaluate() first clears the old head and advances
@@ -423,7 +396,7 @@ TEST_CASE("WarpScheduler: multiply writeback bitmap uses configured pipeline dep
     // multiply offset, not the default-depth constant.
     constexpr uint32_t kConfiguredMulStages = 5;
     SchedulerFixture f(1, kConfiguredMulStages);
-    f.load_and_push(0, 0, encode_mul(5, 1, 2));
+    f.load_and_push(0, 0, MUL(5, 1, 2));
 
     const uint32_t runtime_offset = compute_issue_to_writeback_offset(
         ExecUnit::MULTIPLY, kConfiguredMulStages, kNumMultiplyLanes);
@@ -455,7 +428,7 @@ TEST_CASE("WarpScheduler: stalls when iterative target unit busy", "[scheduler]"
     // new one. The structural-hazard countdown unit_busy_ models this; arm it
     // directly via the test hook.
     SchedulerFixture f(1);
-    f.load_and_push(0, 0, encode_div(5, 1, 2)); // DIV -> DivideUnit
+    f.load_and_push(0, 0, DIV(5, 1, 2)); // DIV -> DivideUnit
 
     // Arm the DIVIDE countdown. evaluate() decrements it once at the top, so
     // arm with 2 to leave it at 1 (still > 0) when the gate reads it.
@@ -527,7 +500,7 @@ TEST_CASE("WarpScheduler: round-robin fairness across warps", "[scheduler]") {
 
     // Load instructions for all 4 warps
     for (uint32_t w = 0; w < 4; ++w) {
-        f.load_and_push(w, 0, encode_addi(5, 0, static_cast<int32_t>(w + 1)));
+        f.load_and_push(w, 0, ADDI(5, 0, static_cast<int32_t>(w + 1)));
     }
 
     // Issue 4 instructions -- should see different warps
@@ -553,8 +526,8 @@ TEST_CASE("WarpScheduler: round-robin fairness across warps", "[scheduler]") {
 
 TEST_CASE("WarpScheduler: diagnostics mark issued and ready_not_selected warps", "[scheduler]") {
     SchedulerFixture f(2);
-    f.load_and_push(0, 0, encode_addi(5, 0, 1));
-    f.load_and_push(1, 0, encode_addi(6, 0, 2));
+    f.load_and_push(0, 0, ADDI(5, 0, 1));
+    f.load_and_push(1, 0, ADDI(6, 0, 2));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -567,7 +540,7 @@ TEST_CASE("WarpScheduler: diagnostics mark issued and ready_not_selected warps",
 
 TEST_CASE("WarpScheduler: sets scoreboard pending on issue", "[scheduler]") {
     SchedulerFixture f(1);
-    f.load_and_push(0, 0, encode_addi(5, 0, 42)); // rd=5
+    f.load_and_push(0, 0, ADDI(5, 0, 42)); // rd=5
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -589,7 +562,7 @@ TEST_CASE("WarpScheduler: RR pointer advances even when idle", "[scheduler]") {
     REQUIRE(f.stats.scheduler_idle_cycles == 1);
 
     // Now put instruction in warp 1 only -- should be found after RR wraps
-    f.load_and_push(1, 0, encode_addi(5, 0, 42));
+    f.load_and_push(1, 0, ADDI(5, 0, 42));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -613,7 +586,7 @@ TEST_CASE("WarpScheduler: scoreboard-stalled warp becomes eligible next cycle wh
     f.scoreboard.set_pending(0, 5);
     f.scoreboard.commit();
 
-    f.load_and_push(0, 0, encode_addi(6, 5, 1));
+    f.load_and_push(0, 0, ADDI(6, 5, 1));
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();
@@ -653,7 +626,7 @@ TEST_CASE("WarpScheduler: fully-pipelined ALU issues one op per cycle",
     // cycle (modeling a steady frontend) rather than front-loading all 8.
     for (uint32_t i = 0; i < kCount; ++i) {
         f.load_and_push(0, static_cast<uint32_t>(i * 4),
-                        encode_addi(static_cast<uint32_t>(5 + i), 0, i + 1));
+                        ADDI(static_cast<uint32_t>(5 + i), 0, i + 1));
 
         f.scoreboard.seed_next();
         f.scheduler->evaluate();
@@ -702,7 +675,7 @@ TEST_CASE("WarpScheduler: BARRIER blocks all warps until the last arrives, then 
     SchedulerFixture f(2);
     for (uint32_t w = 0; w < 2; ++w) {
         f.load_and_push(w, 0, encode_barrier());
-        f.load_and_push(w, 4, encode_addi(5, 0, 7));
+        f.load_and_push(w, 4, ADDI(5, 0, 7));
     }
 
     // Cycle 0: one warp arrives; no release; no dispatch (arrival != dispatch).

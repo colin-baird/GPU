@@ -23,6 +23,7 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/sfu_descriptor.h"
 #include "gpu_sim/types.h"
+#include "rv32_encode.h"
 
 #include <cstdint>
 #include <fstream>
@@ -83,13 +84,6 @@ LookupTable load_bringup_image() {
 
 int32_t as_s32(uint32_t v) { return static_cast<int32_t>(v); }
 uint32_t as_u32(int32_t v) { return static_cast<uint32_t>(v); }
-
-// I-type encoder (mirrors the shared test helpers).
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3, uint32_t rd,
-                uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
 
 uint32_t floor_log2(uint32_t u) {
     uint32_t e = 0;

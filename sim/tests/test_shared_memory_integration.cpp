@@ -24,6 +24,7 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "rv32_encode.h"
 
 #include <cstdint>
 #include <vector>
@@ -33,59 +34,6 @@ using namespace gpu_sim;
 // ========== Instruction encoding helpers (same shape as test_integration.cpp) ==========
 
 namespace {
-
-uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode;
-}
-
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t opcode) {
-    uint32_t imm_hi = (imm >> 5) & 0x7F;
-    uint32_t imm_lo = imm & 0x1F;
-    return (imm_hi << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (imm_lo << 7) | opcode;
-}
-
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
-
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t ADD(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_BASE, rs2, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_R);
-}
-uint32_t MUL(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_MUL, rd, isa::OP_ALU_R);
-}
-uint32_t LW(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_LW, rd, isa::OP_LOAD);
-}
-uint32_t SW(uint32_t rs2, uint32_t rs1, int32_t imm) {
-    return s_type(imm, rs2, rs1, isa::FUNCT3_SW, isa::OP_STORE);
-}
-uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
-}
-uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH);
-}
-uint32_t ECALL() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
 
 // Shared-memory encoders.
 //
@@ -98,11 +46,6 @@ uint32_t SHLD(uint32_t rd, uint32_t rs1, int32_t imm) {
 }
 uint32_t SHST(uint32_t rs2, uint32_t rs1, int32_t imm) {
     return s_type(imm, rs2, rs1, isa::FUNCT3_SHW, isa::OP_SHST);
-}
-// CSRRS rd, csr, x0 — used to read CSR_WARP_ID / CSR_LANE_ID into a GPR.
-uint32_t CSRRS_FROM_X0(uint32_t rd, uint16_t csr) {
-    return (static_cast<uint32_t>(csr) << 20) | (0 << 15) |
-           (isa::FUNCT3_CSRRS << 12) | (rd << 7) | isa::OP_SYSTEM;
 }
 
 // Fixture mirroring test_integration.cpp's IntegrationFixture. Single-warp by
@@ -150,7 +93,7 @@ struct ShmemFixture {
 // touching x1, so this collision is benign.
 std::vector<uint32_t> per_lane_addr_in_x1(int32_t stride_bytes) {
     return {
-        CSRRS_FROM_X0(7, isa::CSR_LANE_ID),   // x7 = lane_id
+        CSRRS(7, isa::CSR_LANE_ID),   // x7 = lane_id
         ADDI(9, 0, stride_bytes),             // x9 = stride_bytes
         MUL(8, 7, 9),                         // x8 = lane_id * stride_bytes
         ADD(1, 1, 8),                         // x1 = x1 + lane_id * stride_bytes
@@ -180,7 +123,7 @@ TEST_CASE("Shared memory integration: store-then-load same warp", "[integration]
     // intentionally orthogonal to this test — we only assert that whatever
     // SHST landed appears in the destination GPR for every lane.
     f.load_program({
-        CSRRS_FROM_X0(7, isa::CSR_LANE_ID),   // x7 = lane_id (per-lane data)
+        CSRRS(7, isa::CSR_LANE_ID),   // x7 = lane_id (per-lane data)
         ADDI(5, 7, 100),                       // x5 = lane_id + 100
         SHST(5, 1, 16),                        // shmem[x1+16] = x5
         SHLD(6, 1, 16),                        // x6 = shmem[x1+16]
@@ -279,7 +222,7 @@ TEST_CASE("Shared memory integration: cross-warp visibility (per-SM scope)",
     // For 0x04 -> 0x18: offset = +0x14.  For 0x0C -> 0x08: offset = -0x04.
 
     f.load_program({
-        CSRRS_FROM_X0(6, isa::CSR_WARP_ID),       // 0x00: x6 = warp_id
+        CSRRS(6, isa::CSR_WARP_ID),       // 0x00: x6 = warp_id
         BEQ(6, 0, reader_to_writer_offset),       // 0x04: if warp_id == 0 -> writer
         SHLD(5, 1, 32),                           // 0x08: reader: x5 = shmem[x1+32]
         BEQ(5, 0, loop_back_offset),              // 0x0C: if x5 == 0 -> loop
@@ -520,7 +463,7 @@ TEST_CASE("Shared memory integration: mixed global + shared LD/ST coexist",
     //   reg[lane] x11 == 1000+lane (from SHLD; same word the lane just wrote)
     //   memory[0x2000 + lane*4 + 64] == 1000+lane (from SW)
     f.load_program({
-        CSRRS_FROM_X0(7, isa::CSR_LANE_ID),   // 0x00: x7 = lane_id
+        CSRRS(7, isa::CSR_LANE_ID),   // 0x00: x7 = lane_id
         ADDI(9, 0, 4),                         // 0x04: x9 = 4
         MUL(8, 7, 9),                          // 0x08: x8 = lane_id * 4
         ADD(1, 1, 8),                          // 0x0C: x1 += x8

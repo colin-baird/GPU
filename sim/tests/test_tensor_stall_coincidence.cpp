@@ -49,6 +49,7 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "rv32_encode.h"
 
 #include <cstdint>
 #include <vector>
@@ -57,50 +58,14 @@ using namespace gpu_sim;
 
 namespace {
 
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
+// ---- file-local encoders (shared ones come from rv32_encode.h) -------------
+// u_type / LUI kept local: this file's u_type takes a pre-shifted 20-bit field
+// (imm20 << 12), diverging from the full-32-bit-value variant elsewhere.
 uint32_t u_type(uint32_t imm20, uint32_t rd, uint32_t opcode) {
     return (imm20 << 12) | (rd << 7) | opcode;
 }
-
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t MUL(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_MUL, rd, isa::OP_ALU_R);
-}
-uint32_t LW(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_LW, rd, isa::OP_LOAD);
-}
-uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
-}
-uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH);
-}
 uint32_t LUI(uint32_t rd, uint32_t imm20) {
     return u_type(imm20, rd, isa::OP_LUI);
-}
-uint32_t ECALL() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-uint32_t CSRRS_FROM_X0(uint32_t rd, uint16_t csr) {
-    return (static_cast<uint32_t>(csr) << 20) | (0 << 15) |
-           (isa::FUNCT3_CSRRS << 12) | (rd << 7) | isa::OP_SYSTEM;
 }
 uint32_t TMMA_LO(uint32_t b_base_field, uint32_t a_base, int32_t tmem_row) {
     return i_type(tmem_row, a_base, isa::FUNCT3_TMMA_LO, b_base_field, isa::OP_TENSOR);
@@ -241,7 +206,7 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     std::vector<uint32_t> prog;
     // Dispatcher: warp_id 1/2/3 -> mem block; warp_id 0 -> tensor block
     // (unconditional fallthrough branch after the three false comparisons).
-    prog.push_back(CSRRS_FROM_X0(6, isa::CSR_WARP_ID));  // 0
+    prog.push_back(CSRRS(6, isa::CSR_WARP_ID));  // 0
     prog.push_back(ADDI(30, 0, 1));                      // 1
     size_t br1_idx = prog.size();
     prog.push_back(0);  // 2: BEQ x6,x30,-> mem1 (patched)

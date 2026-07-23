@@ -36,21 +36,13 @@
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/isa.h"
+#include "rv32_encode.h"
 
 #include <vector>
 
 using namespace gpu_sim;
 
 namespace {
-
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t f3, uint32_t rd, uint32_t op) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) |
-           (rd << 7) | op;
-}
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t EBREAK() { return i_type(1, 0, 0, 0, isa::OP_SYSTEM); }
 
 void load(FunctionalModel& m, const std::vector<uint32_t>& words) {
     for (uint32_t i = 0; i < words.size(); ++i) m.instruction_memory().write(i, words[i]);

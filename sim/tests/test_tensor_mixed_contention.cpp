@@ -82,6 +82,7 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "rv32_encode.h"
 
 #include <cstdint>
 #include <vector>
@@ -90,53 +91,15 @@ using namespace gpu_sim;
 
 namespace {
 
-// ---- raw encoders ----------------------------------------------------------
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t funct3, uint32_t opcode) {
-    uint32_t imm_hi = (imm >> 5) & 0x7F;
-    uint32_t imm_lo = imm & 0x1F;
-    return (imm_hi << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (imm_lo << 7) | opcode;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
+// ---- file-local encoders (shared ones come from rv32_encode.h) -------------
+// u_type / LUI kept local: this file's u_type takes a pre-shifted 20-bit field
+// (imm20 << 12), diverging from the full-32-bit-value variant elsewhere. REM,
+// SHLD/SHST and TLOOKUP are file-specific mnemonics.
 uint32_t u_type(uint32_t imm20, uint32_t rd, uint32_t opcode) {
     return (imm20 << 12) | (rd << 7) | opcode;
 }
-
-// ---- convenience encoders ---------------------------------------------------
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t ADD(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_BASE, rs2, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_R);
-}
-uint32_t MUL(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_MUL, rd, isa::OP_ALU_R);
-}
-uint32_t DIV(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_DIV, rd, isa::OP_ALU_R);
-}
 uint32_t REM(uint32_t rd, uint32_t rs1, uint32_t rs2) {
     return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_REM, rd, isa::OP_ALU_R);
-}
-uint32_t LW(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_LW, rd, isa::OP_LOAD);
-}
-uint32_t SW(uint32_t rs2, uint32_t rs1, int32_t imm) {
-    return s_type(imm, rs2, rs1, isa::FUNCT3_SW, isa::OP_STORE);
 }
 uint32_t SHLD(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_SHW, rd, isa::OP_SHLD);
@@ -147,21 +110,8 @@ uint32_t SHST(uint32_t rs2, uint32_t rs1, int32_t imm) {
 uint32_t TLOOKUP(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, 0, rd, isa::OP_TLOOKUP);
 }
-uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
-}
-uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH);
-}
 uint32_t LUI(uint32_t rd, uint32_t imm20) {
     return u_type(imm20, rd, isa::OP_LUI);
-}
-uint32_t ECALL() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-uint32_t CSRRS_FROM_X0(uint32_t rd, uint16_t csr) {
-    return (static_cast<uint32_t>(csr) << 20) | (0 << 15) |
-           (isa::FUNCT3_CSRRS << 12) | (rd << 7) | isa::OP_SYSTEM;
 }
 uint32_t TMMA_LO(uint32_t b_base_field, uint32_t a_base, int32_t tmem_row) {
     return i_type(tmem_row, a_base, isa::FUNCT3_TMMA_LO, b_base_field, isa::OP_TENSOR);
@@ -272,7 +222,7 @@ std::vector<uint32_t> make_tensor_producer_block(int32_t a_base, int32_t b_base,
     b.push_back(TWAIT());
     b.push_back(TMEMRD(10, tmem_row));
     emit_const(b, 3, result_base);
-    b.push_back(CSRRS_FROM_X0(7, isa::CSR_LANE_ID));
+    b.push_back(CSRRS(7, isa::CSR_LANE_ID));
     b.push_back(ADDI(9, 0, 4));
     b.push_back(MUL(8, 7, 9));
     b.push_back(ADD(3, 3, 8));
@@ -358,7 +308,7 @@ std::vector<uint32_t> make_ls_scattered_block(int32_t base, int32_t iters,
                                                int32_t lane_stride, int32_t iter_stride) {
     std::vector<uint32_t> b;
     emit_const(b, 1, base);
-    b.push_back(CSRRS_FROM_X0(7, isa::CSR_LANE_ID));
+    b.push_back(CSRRS(7, isa::CSR_LANE_ID));
     b.push_back(ADDI(9, 0, lane_stride));
     b.push_back(MUL(8, 7, 9));
     b.push_back(ADD(1, 1, 8));
@@ -470,7 +420,7 @@ void run_mixed_contention(uint32_t tensor_fifo_depth) {
     FunctionalModel model(config);
 
     std::vector<uint32_t> prog;
-    prog.push_back(CSRRS_FROM_X0(6, isa::CSR_WARP_ID));  // 0: x6 = warp_id
+    prog.push_back(CSRRS(6, isa::CSR_WARP_ID));  // 0: x6 = warp_id
 
     // 7-way cascade (warp_id 0..6 explicit, warp_id 7 falls through to the
     // unconditional final branch) -- mirrors test_tensor_stall_coincidence.cpp's

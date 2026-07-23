@@ -32,6 +32,7 @@
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/isa.h"
+#include "rv32_encode.h"
 
 #include <array>
 #include <vector>
@@ -40,68 +41,17 @@ using namespace gpu_sim;
 
 namespace {
 
-// ---- encoders --------------------------------------------------------------
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t f3, uint32_t rd, uint32_t op) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) |
-           (rd << 7) | op;
-}
-uint32_t r_type(uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t rd,
-                uint32_t op) {
-    return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op;
-}
-uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t op) {
-    uint32_t hi = (imm >> 5) & 0x7F, lo = imm & 0x1F;
-    return (hi << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (lo << 7) | op;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t op) {
-    uint32_t b12 = (imm >> 12) & 1, b11 = (imm >> 11) & 1;
-    uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
-    return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
-           (b4_1 << 8) | (b11 << 7) | op;
-}
-uint32_t j_type(int32_t imm, uint32_t rd, uint32_t op) {
-    uint32_t b20 = (imm >> 20) & 1, b10_1 = (imm >> 1) & 0x3FF;
-    uint32_t b11 = (imm >> 11) & 1, b19_12 = (imm >> 12) & 0xFF;
-    return (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (rd << 7) | op;
-}
+// ---- file-local encoders (shared ones come from rv32_encode.h) -------------
+// u_type / LUI kept local: this file's LUI takes a pre-shifted 20-bit field
+// (imm20 << 12), which diverges from the full-32-bit-value variant elsewhere.
+// SLLI is likewise file-specific and stays local.
 uint32_t u_type(uint32_t imm20, uint32_t rd, uint32_t op) {
     return (imm20 << 12) | (rd << 7) | op;
-}
-
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t ADD(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_BASE, rs2, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_R);
 }
 uint32_t SLLI(uint32_t rd, uint32_t rs1, uint32_t shamt) {
     return i_type(shamt, rs1, isa::FUNCT3_SLL, rd, isa::OP_ALU_I);
 }
 uint32_t LUI(uint32_t rd, uint32_t imm20) { return u_type(imm20, rd, isa::OP_LUI); }
-uint32_t CSRRS(uint32_t rd, uint16_t csr) {
-    return i_type(csr, 0, isa::FUNCT3_CSRRS, rd, isa::OP_SYSTEM);
-}
-uint32_t LW(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_LW, rd, isa::OP_LOAD);
-}
-uint32_t SW(uint32_t rs2, uint32_t rs1, int32_t imm) {
-    return s_type(imm, rs2, rs1, isa::FUNCT3_SW, isa::OP_STORE);
-}
-uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t off) {
-    return b_type(off, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
-}
-uint32_t BLT(uint32_t rs1, uint32_t rs2, int32_t off) {
-    return b_type(off, rs2, rs1, isa::FUNCT3_BLT, isa::OP_BRANCH);
-}
-uint32_t JAL(uint32_t rd, int32_t off) { return j_type(off, rd, isa::OP_JAL); }
-uint32_t JALR(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, /*funct3=*/0, rd, isa::OP_JALR);
-}
-uint32_t SETRPC(int32_t rpc_offset) {
-    return b_type(rpc_offset, 0, 0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
-}
-uint32_t ECALL() { return i_type(0, 0, 0, 0, isa::OP_SYSTEM); }
-uint32_t EBREAK() { return i_type(1, 0, 0, 0, isa::OP_SYSTEM); }
 // A genuinely illegal encoding: custom-1 (OP_TLOOKUP) with a reserved funct3 in
 // [2,7]. Confirmed INVALID by the decoder (test_sfu_integration.cpp locks the
 // same family). Not the SFU legal funct3 (1) nor the raw-TLOOKUP funct3 (0).

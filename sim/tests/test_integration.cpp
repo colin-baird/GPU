@@ -5,6 +5,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/isa.h"
 #include "gpu_sim/decoder.h"
+#include "rv32_encode.h"
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -12,81 +13,15 @@
 using namespace gpu_sim;
 
 // ========== Instruction encoding helpers ==========
-
-static uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1,
-                        uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode;
-}
-
-static uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                        uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-static uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                        uint32_t funct3, uint32_t opcode) {
-    uint32_t imm_hi = (imm >> 5) & 0x7F;
-    uint32_t imm_lo = imm & 0x1F;
-    return (imm_hi << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (imm_lo << 7) | opcode;
-}
-
-static uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                        uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
+// Shared positional/mnemonic encoders come from rv32_encode.h. u_type / LUI are
+// kept local: this file's u_type takes a full 32-bit value (masked to the upper
+// 20 bits), which diverges from the 20-bit-field variant used elsewhere.
 
 static uint32_t u_type(int32_t imm, uint32_t rd, uint32_t opcode) {
     return (static_cast<uint32_t>(imm) & 0xFFFFF000) | (rd << 7) | opcode;
 }
-
-static uint32_t j_type(int32_t imm, uint32_t rd, uint32_t opcode) {
-    uint32_t bit20 = (imm >> 20) & 1;
-    uint32_t bits10_1 = (imm >> 1) & 0x3FF;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits19_12 = (imm >> 12) & 0xFF;
-    return (bit20 << 31) | (bits10_1 << 21) | (bit11 << 20) |
-           (bits19_12 << 12) | (rd << 7) | opcode;
-}
-
-// Convenience encoders
-static uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-static uint32_t ADD(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_BASE, rs2, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_R);
-}
-static uint32_t MUL(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_MUL, rd, isa::OP_ALU_R);
-}
-static uint32_t LW(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_LW, rd, isa::OP_LOAD);
-}
-static uint32_t SW(uint32_t rs2, uint32_t rs1, int32_t imm) {
-    return s_type(imm, rs2, rs1, isa::FUNCT3_SW, isa::OP_STORE);
-}
-static uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
-}
-static uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH);
-}
-static uint32_t JAL(uint32_t rd, int32_t offset) {
-    return j_type(offset, rd, isa::OP_JAL);
-}
 static uint32_t LUI(uint32_t rd, int32_t imm_upper) {
     return u_type(imm_upper, rd, isa::OP_LUI);
-}
-static uint32_t ECALL() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-static uint32_t EBREAK() {
-    return i_type(1, 0, 0, 0, isa::OP_SYSTEM);
 }
 static uint32_t TMMA_LO(uint32_t b_base_rd_field, uint32_t rs1_a_base, int32_t tmem_row) {
     // TMMA.LO rs1(a_base), rd-field(b_base), imm12(tmem_row). rd is a SOURCE
@@ -101,9 +36,6 @@ static uint32_t TMEMRD(uint32_t rd, int32_t tmem_row) {
 }
 static uint32_t TLOOKUP(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, 0, rd, isa::OP_TLOOKUP);
-}
-static uint32_t DIV(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_DIV, rd, isa::OP_ALU_R);
 }
 
 // Helper: set up a single-warp config and return model + timing

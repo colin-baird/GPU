@@ -23,6 +23,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
+#include "rv32_encode.h"
 
 #include <cstdint>
 #include <optional>
@@ -32,28 +33,8 @@ using namespace gpu_sim;
 
 namespace {
 
-// ---- encoders (mirrors test_integration.cpp) -------------------------------
-uint32_t r_type(uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t rd, uint32_t op) {
-    return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op;
-}
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t f3, uint32_t rd, uint32_t op) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t op) {
-    uint32_t b12 = (imm >> 12) & 1, b11 = (imm >> 11) & 1;
-    uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
-    return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
-           (b4_1 << 8) | (b11 << 7) | op;
-}
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) { return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I); }
-uint32_t ADD(uint32_t rd, uint32_t rs1, uint32_t rs2) { return r_type(isa::FUNCT7_BASE, rs2, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_R); }
-uint32_t MUL(uint32_t rd, uint32_t rs1, uint32_t rs2) { return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_MUL, rd, isa::OP_ALU_R); }
-uint32_t DIV(uint32_t rd, uint32_t rs1, uint32_t rs2) { return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_DIV, rd, isa::OP_ALU_R); }
-uint32_t LW(uint32_t rd, uint32_t rs1, int32_t imm) { return i_type(imm, rs1, isa::FUNCT3_LW, rd, isa::OP_LOAD); }
-uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t off) { return b_type(off, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH); }
-uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t off) { return b_type(off, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH); }
-uint32_t JALR(uint32_t rd, uint32_t rs1, int32_t imm) { return i_type(imm, rs1, 0, rd, isa::OP_JALR); }
-uint32_t ECALL() { return i_type(0, 0, 0, 0, isa::OP_SYSTEM); }
+// ---- file-local encoders (shared positional/mnemonic ones come from
+// rv32_encode.h); these are the tensor + SLT helpers this file needs -----------
 // TMMA.LO rd_field(b_base), rs1(a_base), imm12(tmem_row) -- mirrors
 // test_tensor_orchestrator.cpp's encoder. x0/x0 is a valid (all-zero) SMEM
 // address pair; Group E only probes timing, not tile contents.
@@ -64,38 +45,10 @@ uint32_t TMEMRD(uint32_t rd, int32_t tmem_row) {
     return i_type(tmem_row, 0, isa::FUNCT3_TMEMRD, rd, isa::OP_TENSOR);
 }
 uint32_t TWAIT() { return i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR); }
-
-// ---- Group F: warp-divergence encoders (spec sec 2.6; mirrors
-// test_divergence_functional.cpp's local helpers) ---------------------------
-uint32_t j_type(int32_t imm, uint32_t rd, uint32_t opcode) {
-    uint32_t bit20 = (imm >> 20) & 1;
-    uint32_t bits10_1 = (imm >> 1) & 0x3FF;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits19_12 = (imm >> 12) & 0xFF;
-    return (bit20 << 31) | (bits10_1 << 21) | (bit11 << 20) | (bits19_12 << 12) |
-           (rd << 7) | opcode;
-}
-// SETRPC <rpc_offset>: B-type, rs1=rs2=x0, imm = signed byte offset to the
-// reconvergence PC (spec sec 2.6).
-uint32_t SETRPC(int32_t rpc_offset) {
-    return b_type(rpc_offset, /*rs2=*/0, /*rs1=*/0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
-}
-// JOIN: I-type, rd=rs1=x0, imm=0 -- the reconvergence address is simply the
-// PC this instruction is placed at (spec sec 2.6).
-uint32_t JOIN() {
-    return i_type(0, /*rs1=*/0, isa::FUNCT3_JOIN, /*rd=*/0, isa::OP_TENSOR);
-}
-uint32_t BLT(uint32_t rs1, uint32_t rs2, int32_t off) {
-    return b_type(off, rs2, rs1, isa::FUNCT3_BLT, isa::OP_BRANCH);
-}
 // SLT rd,rs1,rs2: rd = (rs1 < rs2) ? 1 : 0 (signed). Used by F5's dependency-
 // free trip-count init (spec sec 2.2's base RV32I encoding, funct3=0x2).
 uint32_t SLT(uint32_t rd, uint32_t rs1, uint32_t rs2) {
     return r_type(isa::FUNCT7_BASE, rs2, rs1, isa::FUNCT3_SLT, rd, isa::OP_ALU_R);
-}
-uint32_t JAL(uint32_t rd, int32_t off) { return j_type(off, rd, isa::OP_JAL); }
-uint32_t CSRRS(uint32_t rd, uint16_t csr_addr) {
-    return i_type(csr_addr, 0, isa::FUNCT3_CSRRS, rd, isa::OP_SYSTEM);
 }
 
 // ---- a recording full-pipeline run -----------------------------------------

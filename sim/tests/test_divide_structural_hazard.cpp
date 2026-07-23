@@ -25,6 +25,7 @@
 #include "gpu_sim/timing/divide_unit.h"
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/warp_scheduler.h"
+#include "rv32_encode.h"
 
 #include <memory>
 #include <vector>
@@ -32,15 +33,6 @@
 using namespace gpu_sim;
 
 namespace {
-
-uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
-           (rd << 7) | opcode;
-}
-uint32_t encode_div(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_DIV, rd, isa::OP_ALU_R);
-}
 
 // Build a DispatchInput-style WarpTrace operand set for a DIV with a known
 // iteration count (used to drive a wired DivideUnit). The count depends ONLY on
@@ -90,7 +82,7 @@ struct SchedFixture {
 
     void push_div(uint32_t warp, uint32_t pc, uint8_t rd, uint32_t rs1, uint32_t rs2) {
         BufferEntry e;
-        e.decoded = Decoder::decode(encode_div(rd, rs1, rs2));
+        e.decoded = Decoder::decode(DIV(rd, rs1, rs2));
         e.warp_id = warp;
         e.pc = pc;
         warps[warp].instr_buffer.push(e);

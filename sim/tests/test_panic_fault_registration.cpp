@@ -21,54 +21,13 @@
 #include "gpu_sim/timing/warp_state.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/isa.h"
+#include "rv32_encode.h"
 
 #include <array>
 
 using namespace gpu_sim;
 
 namespace {
-
-// ---- encoders (mirror test_panic.cpp / test_reference_traces.cpp) ----------
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t f3, uint32_t rd, uint32_t op) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) |
-           (rd << 7) | op;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t op) {
-    uint32_t b12 = (imm >> 12) & 1, b11 = (imm >> 11) & 1;
-    uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
-    return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
-           (b4_1 << 8) | (b11 << 7) | op;
-}
-uint32_t j_type(int32_t imm, uint32_t rd, uint32_t opcode) {
-    uint32_t bit20 = (imm >> 20) & 1;
-    uint32_t bits10_1 = (imm >> 1) & 0x3FF;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits19_12 = (imm >> 12) & 0xFF;
-    return (bit20 << 31) | (bits10_1 << 21) | (bit11 << 20) | (bits19_12 << 12) |
-           (rd << 7) | opcode;
-}
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t CSRRS(uint32_t rd, uint16_t csr) {
-    return i_type(csr, 0, isa::FUNCT3_CSRRS, rd, isa::OP_SYSTEM);
-}
-uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t off) {
-    return b_type(off, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
-}
-uint32_t BLT(uint32_t rs1, uint32_t rs2, int32_t off) {
-    return b_type(off, rs2, rs1, isa::FUNCT3_BLT, isa::OP_BRANCH);
-}
-uint32_t JAL(uint32_t rd, int32_t off) { return j_type(off, rd, isa::OP_JAL); }
-uint32_t JALR(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, /*funct3=*/0, rd, isa::OP_JALR);
-}
-uint32_t SETRPC(int32_t rpc_offset) {
-    return b_type(rpc_offset, 0, 0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
-}
-uint32_t JOIN() { return i_type(0, 0, isa::FUNCT3_JOIN, 0, isa::OP_TENSOR); }
-uint32_t EBREAK() { return i_type(1, 0, 0, 0, isa::OP_SYSTEM); }
-uint32_t ECALL() { return i_type(0, 0, 0, 0, isa::OP_SYSTEM); }
 
 // Load a program (byte-addressed layout: instruction word k lives at byte 4*k)
 // and run to completion under the given config.

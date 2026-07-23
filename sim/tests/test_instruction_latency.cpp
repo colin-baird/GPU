@@ -28,6 +28,7 @@
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/sfu_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
+#include "rv32_encode.h"
 
 #include <functional>
 #include <set>
@@ -37,19 +38,8 @@ using namespace gpu_sim;
 
 namespace {
 
-// --- minimal RV32IM + custom-extension encoders -----------------------------
-
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3, uint32_t rd,
-                uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
-           (rd << 7) | opcode;
-}
+// --- minimal RV32IM + custom-extension encoders. The core positional encoders
+// (i/r/b_type) come from rv32_encode.h; the encode_* wrappers layer on top. ---
 
 uint32_t encode_addi(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
@@ -650,15 +640,6 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
 
 namespace {
 
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
 uint32_t encode_beq(uint32_t rs1, uint32_t rs2, int32_t offset) {
     return b_type(offset, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
 }

@@ -27,6 +27,7 @@
 #include "gpu_sim/timing/branch_shadow_tracker.h"
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/isa.h"
+#include "rv32_encode.h"
 
 #include <array>
 #include <cstdint>
@@ -37,26 +38,8 @@ using namespace gpu_sim;
 
 namespace {
 
-// --- encoding helpers (mirrors the file-local helpers in the neighbor suites) -
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3, uint32_t rd,
-                uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
-           (rd << 7) | opcode;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t funct3,
-                uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
+// --- encoding helpers. Core positional encoders (i/r/b_type) come from
+// rv32_encode.h; the file-local encode_* wrappers below layer on top.
 
 // TMEMBASE imm12 -- custom-2 funct3=0x1, rs1/rd ignored.
 uint32_t encode_tmembase(int32_t imm) {

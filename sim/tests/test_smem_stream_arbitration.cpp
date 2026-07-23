@@ -41,6 +41,7 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "rv32_encode.h"
 
 #include <array>
 #include <cstdint>
@@ -52,53 +53,8 @@ using namespace gpu_sim;
 
 namespace {
 
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t opcode) {
-    uint32_t bit12 = (imm >> 12) & 1;
-    uint32_t bit11 = (imm >> 11) & 1;
-    uint32_t bits10_5 = (imm >> 5) & 0x3F;
-    uint32_t bits4_1 = (imm >> 1) & 0xF;
-    return (bit12 << 31) | (bits10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
-           (funct3 << 12) | (bits4_1 << 8) | (bit11 << 7) | opcode;
-}
-uint32_t r_type(uint32_t funct7, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode;
-}
-
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t ADD(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_BASE, rs2, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_R);
-}
-uint32_t MUL(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(isa::FUNCT7_MULDIV, rs2, rs1, isa::FUNCT3_MUL, rd, isa::OP_ALU_R);
-}
-uint32_t BNE(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BNE, isa::OP_BRANCH);
-}
-uint32_t ECALL() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-uint32_t CSRRS_FROM_X0(uint32_t rd, uint16_t csr) {
-    return (static_cast<uint32_t>(csr) << 20) | (0 << 15) |
-           (isa::FUNCT3_CSRRS << 12) | (rd << 7) | isa::OP_SYSTEM;
-}
 uint32_t SHLD(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_SHW, rd, isa::OP_SHLD);
-}
-uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1,
-                uint32_t funct3, uint32_t opcode) {
-    uint32_t imm_hi = (imm >> 5) & 0x7F;
-    uint32_t imm_lo = imm & 0x1F;
-    return (imm_hi << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
-           (imm_lo << 7) | opcode;
 }
 uint32_t SHST(uint32_t rs2, uint32_t rs1, int32_t imm) {
     return s_type(imm, rs2, rs1, isa::FUNCT3_SHW, isa::OP_SHST);
@@ -211,7 +167,7 @@ TEST_CASE("SmemStreamArbitration: an SHLD queued during a long back-to-back TMMA
 
     auto build_program = [&](bool with_tmma_stream) {
         std::vector<uint32_t> prog;
-        prog.push_back(CSRRS_FROM_X0(6, isa::CSR_WARP_ID));  // 0x00
+        prog.push_back(CSRRS(6, isa::CSR_WARP_ID));  // 0x00
         prog.push_back(BNE(6, 0, 0));                        // 0x04 (patched below)
         if (with_tmma_stream) {
             for (int i = 0; i < kNumTmma; ++i) prog.push_back(TMMA_LO(0, 0, i));
@@ -288,7 +244,7 @@ TEST_CASE("SmemStreamArbitration: a bank-conflict-heavy SHLD delays a following 
     auto run_case = [](int32_t stride_bytes) {
         TensorFixture f(1);
         std::vector<uint32_t> prog = {
-            CSRRS_FROM_X0(7, isa::CSR_LANE_ID),  // x7 = lane_id
+            CSRRS(7, isa::CSR_LANE_ID),  // x7 = lane_id
             ADDI(9, 0, stride_bytes),            // x9 = stride
             MUL(8, 7, 9),                        // x8 = lane_id * stride
             ADDI(5, 0, 0),                       // x5 = smem base (0)
@@ -408,7 +364,7 @@ TEST_CASE("SmemStreamArbitration: an SHST queued during a long TMMA stream "
 
     auto build_program = [&]() {
         std::vector<uint32_t> prog;
-        prog.push_back(CSRRS_FROM_X0(6, isa::CSR_WARP_ID));  // 0x00
+        prog.push_back(CSRRS(6, isa::CSR_WARP_ID));  // 0x00
         prog.push_back(BNE(6, 0, 0));                        // 0x04 (patched)
         for (int i = 0; i < kNumTmma; ++i) prog.push_back(TMMA_LO(0, 0, i));
         prog.push_back(TWAIT());

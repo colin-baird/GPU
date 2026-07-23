@@ -6,50 +6,9 @@
 #include "gpu_sim/timing/warp_state.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/isa.h"
+#include "rv32_encode.h"
 
 using namespace gpu_sim;
-
-// Instruction encoding helpers
-static uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3,
-                        uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-
-static uint32_t encode_addi(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-
-static uint32_t encode_ebreak() {
-    return i_type(1, 0, 0, 0, isa::OP_SYSTEM);
-}
-
-static uint32_t encode_ecall() {
-    return i_type(0, 0, 0, 0, isa::OP_SYSTEM);
-}
-
-// B-type encoder + the warp-divergence / control ops needed to drive a warp
-// into a partial-mask state before it executes a uniform-only op (spec sec
-// 2.6). Mirrors the encoders in test_reference_traces.cpp.
-static uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3,
-                       uint32_t op) {
-    uint32_t b12 = (imm >> 12) & 1, b11 = (imm >> 11) & 1;
-    uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
-    return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
-           (b4_1 << 8) | (b11 << 7) | op;
-}
-static uint32_t encode_csrrs(uint32_t rd, uint16_t csr) {
-    return i_type(csr, 0, isa::FUNCT3_CSRRS, rd, isa::OP_SYSTEM);
-}
-static uint32_t encode_setrpc(int32_t rpc_offset) {
-    return b_type(rpc_offset, 0, 0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
-}
-static uint32_t encode_join() {
-    return i_type(0, 0, isa::FUNCT3_JOIN, 0, isa::OP_TENSOR);
-}
-static uint32_t encode_blt(uint32_t rs1, uint32_t rs2, int32_t off) {
-    return b_type(off, rs2, rs1, isa::FUNCT3_BLT, isa::OP_BRANCH);
-}
 
 // Regression for the FIX-1 hang: a partial-mask ECALL panics functionally
 // (cause 0x3) but was never observed by the TIMING model, so the offending
@@ -73,13 +32,13 @@ TEST_CASE("Panic: partial-mask ECALL in a TIMING run terminates (FIX-1 hang regr
     // 0x10 else: ADDI x10,x0,1
     // 0x14 join: JOIN
     // 0x18 ECALL                 -> never reached (panic already latched)
-    model.instruction_memory().write(0, encode_csrrs(1, isa::CSR_LANE_ID));
-    model.instruction_memory().write(1, encode_setrpc(0x14 - 0x04));
-    model.instruction_memory().write(2, encode_blt(1, 2, 0x10 - 0x08));
-    model.instruction_memory().write(3, encode_ecall());
-    model.instruction_memory().write(4, encode_addi(10, 0, 1));
-    model.instruction_memory().write(5, encode_join());
-    model.instruction_memory().write(6, encode_ecall());
+    model.instruction_memory().write(0, CSRRS(1, isa::CSR_LANE_ID));
+    model.instruction_memory().write(1, SETRPC(0x14 - 0x04));
+    model.instruction_memory().write(2, BLT(1, 2, 0x10 - 0x08));
+    model.instruction_memory().write(3, ECALL());
+    model.instruction_memory().write(4, ADDI(10, 0, 1));
+    model.instruction_memory().write(5, JOIN());
+    model.instruction_memory().write(6, ECALL());
     model.init_kernel(config);
 
     Stats stats;
@@ -108,9 +67,9 @@ TEST_CASE("Panic: EBREAK halts simulation", "[panic]") {
     // 0x00: ADDI x31, x0, 0xAB  # Set panic cause
     // 0x04: ADDI x0, x0, 0      # Bubble so x31 reaches committed state
     // 0x08: EBREAK
-    model.instruction_memory().write(0, encode_addi(31, 0, 0xAB));
-    model.instruction_memory().write(1, encode_addi(0, 0, 0));
-    model.instruction_memory().write(2, encode_ebreak());
+    model.instruction_memory().write(0, ADDI(31, 0, 0xAB));
+    model.instruction_memory().write(1, ADDI(0, 0, 0));
+    model.instruction_memory().write(2, EBREAK());
     model.init_kernel(config);
 
     Stats stats;
@@ -135,8 +94,8 @@ TEST_CASE("Panic: multi-warp EBREAK marks all warps inactive", "[panic]") {
     // All warps will fetch ADDI then EBREAK. EBREAK registers a fault at ISSUE
     // (spec §4.8): the first warp to issue its EBREAK latches the whole-SM
     // panic (first-latch-wins), and the top-of-tick observation halts all warps.
-    model.instruction_memory().write(0, encode_addi(5, 0, 1));
-    model.instruction_memory().write(1, encode_ebreak());
+    model.instruction_memory().write(0, ADDI(5, 0, 1));
+    model.instruction_memory().write(1, EBREAK());
     model.init_kernel(config);
 
     Stats stats;
@@ -231,12 +190,12 @@ TEST_CASE("Panic: committed writeback stays frozen once panic is active", "[pani
     config.multiply_pipeline_stages = 3;
 
     FunctionalModel model(config);
-    model.instruction_memory().write(0, encode_addi(1, 0, 2));
-    model.instruction_memory().write(1, encode_addi(2, 0, 3));
+    model.instruction_memory().write(0, ADDI(1, 0, 2));
+    model.instruction_memory().write(1, ADDI(2, 0, 3));
     model.instruction_memory().write(
         2, (isa::FUNCT7_MULDIV << 25) | (2 << 20) | (1 << 15) |
                (isa::FUNCT3_MUL << 12) | (5 << 7) | isa::OP_ALU_R);
-    model.instruction_memory().write(3, encode_ebreak());
+    model.instruction_memory().write(3, EBREAK());
     model.init_kernel(config);
 
     Stats stats;
@@ -317,11 +276,11 @@ TEST_CASE("Panic: drain detects tensor-counter quiescence instead of waiting "
         //       EBREAK               # panic with the tensor op in flight
         uint32_t idx = 0;
         model.instruction_memory().write(
-            idx++, with_tensor_op ? encode_tmemz(0) : encode_addi(0, 0, 0));
+            idx++, with_tensor_op ? encode_tmemz(0) : ADDI(0, 0, 0));
         for (int b = 0; b < bubbles; ++b) {
-            model.instruction_memory().write(idx++, encode_addi(0, 0, 0));
+            model.instruction_memory().write(idx++, ADDI(0, 0, 0));
         }
-        model.instruction_memory().write(idx++, encode_ebreak());
+        model.instruction_memory().write(idx++, EBREAK());
         model.init_kernel(config);
 
         Stats stats;

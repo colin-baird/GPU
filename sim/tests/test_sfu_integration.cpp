@@ -23,6 +23,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/types.h"
+#include "rv32_encode.h"
 
 #include <cstdint>
 #include <fstream>
@@ -72,23 +73,9 @@ void load_bringup_image_into(FunctionalModel& model, LookupTable* host_mirror = 
     }
 }
 
-// ---- Instruction encoders (mirrors test_integration.cpp / test_sfu_timing.cpp) ----
+// ---- Instruction encoders. Core i/b_type + ADDI/ECALL/EBREAK come from
+// rv32_encode.h; the SFU/TLOOKUP and encode_* helpers below are file-local. ----
 
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3, uint32_t rd, uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t funct3, uint32_t opcode) {
-    uint32_t b12 = (imm >> 12) & 1, b11 = (imm >> 11) & 1;
-    uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
-    return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
-           (b4_1 << 8) | (b11 << 7) | opcode;
-}
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
-uint32_t ECALL() { return i_type(0, 0, 0, 0, isa::OP_SYSTEM); }
-uint32_t EBREAK() { return i_type(1, 0, 0, 0, isa::OP_SYSTEM); }
 uint32_t TLOOKUP(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_TLOOKUP_RAW, rd, isa::OP_TLOOKUP);
 }

@@ -17,18 +17,13 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/sfu_unit.h"
+#include "rv32_encode.h"
 
 #include <cstdint>
 
 using namespace gpu_sim;
 
 namespace {
-
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t funct3, uint32_t rd,
-                uint32_t opcode) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) |
-           (funct3 << 12) | (rd << 7) | opcode;
-}
 
 // TLOOKUP rd, rs1, imm (custom-1 funct3=0).
 uint32_t encode_tlookup(uint32_t rd, uint32_t rs1, int32_t imm) {

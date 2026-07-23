@@ -31,6 +31,7 @@
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/isa.h"
+#include "rv32_encode.h"
 
 #include <array>
 #include <vector>
@@ -39,37 +40,13 @@ using namespace gpu_sim;
 
 namespace {
 
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t f3, uint32_t rd, uint32_t op) {
-    return (static_cast<uint32_t>(imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) |
-           (rd << 7) | op;
-}
-uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t op) {
-    uint32_t hi = (imm >> 5) & 0x7F, lo = imm & 0x1F;
-    return (hi << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (lo << 7) | op;
-}
-uint32_t b_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3, uint32_t op) {
-    uint32_t b12 = (imm >> 12) & 1, b11 = (imm >> 11) & 1;
-    uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
-    return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
-           (b4_1 << 8) | (b11 << 7) | op;
-}
+// u_type / LUI kept local: this file's LUI takes a pre-shifted 20-bit field
+// (imm20 << 12), which diverges from the full-32-bit-value variant elsewhere,
+// so it is not part of the shared rv32_encode.h set.
 uint32_t u_type(uint32_t imm20, uint32_t rd, uint32_t op) {
     return (imm20 << 12) | (rd << 7) | op;
 }
-uint32_t ADDI(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
 uint32_t LUI(uint32_t rd, uint32_t imm20) { return u_type(imm20, rd, isa::OP_LUI); }
-uint32_t SW(uint32_t rs2, uint32_t rs1, int32_t imm) {
-    return s_type(imm, rs2, rs1, isa::FUNCT3_SW, isa::OP_STORE);
-}
-uint32_t CSRRS(uint32_t rd, uint16_t csr) {
-    return i_type(csr, 0, isa::FUNCT3_CSRRS, rd, isa::OP_SYSTEM);
-}
-uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t off) {
-    return b_type(off, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
-}
-uint32_t ECALL() { return i_type(0, 0, 0, 0, isa::OP_SYSTEM); }
 
 void load(FunctionalModel& m, const std::vector<uint32_t>& words) {
     for (uint32_t i = 0; i < words.size(); ++i) m.instruction_memory().write(i, words[i]);

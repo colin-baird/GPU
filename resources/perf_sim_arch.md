@@ -932,6 +932,8 @@ See [`/resources/trace_and_perf_counters.md`](/resources/trace_and_perf_counters
 
 All tests use Catch2 v2.13.10 (single-header at `sim/tests/vendor/catch.hpp`). Run from the build directory: `./tests/test_<name>`.
 
+Shared test helper: `sim/tests/rv32_encode.h` — a header-only set of `inline` RV32IM (+ custom-extension) instruction encoders in namespace `gpu_sim` (the positional `r_type`/`i_type`/`s_type`/`b_type`/`j_type` builders plus the universally-identical mnemonics `ADDI`/`ADD`/`MUL`/`DIV`/`LW`/`SW`/`BEQ`/`BNE`/`BLT`/`JAL`/`JALR`/`ECALL`/`EBREAK`/`CSRRS`/`SETRPC`/`JOIN`). It is the single source of truth for the encoders that were previously copy-pasted across the test suite; `u_type`/`LUI` (two divergent semantics exist) and file-specific tensor / shared-memory / SFU mnemonics remain local to the files that need them, layered on top of the shared core encoders.
+
 | File | Focus |
 |------|-------|
 | `test_reg.cpp` | State primitives (`reg.h`): `Reg<T>` staged-vs-committed isolation, seed idempotence, stalled-cycle re-run, `next_mut` in-place mutation, reset, `initialize`; `PulseReg<T>` self-clearing default on commit, no-driver vs driven cycles, stalled re-default, producer/consumer pulse handshake, in-place `next_mut` mutation, reset, `initialize`; `RegFifo<T>` staged push/pop ordering, single-enqueue port claim, multi-push and multi-pop; `Wire<T>` drive/reset (with parameterized default); `RegisteredStage` uniform seed/commit/reset, gated-commit freeze, enrollment of `PulseReg` alongside `Reg`/`RegFifo`. |
