@@ -202,19 +202,30 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
     }
 
-    // Memory out-of-bounds pre-check (spec §4.8.4 point 8, contract §3.3b).
-    // Validate every active lane's effective address against FlatMemory bounds
-    // BEFORE the main sweep commits any lane's read or write, so a fault
-    // suppresses ALL of the instruction's architectural effects (no partial-lane
-    // store, no rd write) — the faulting instruction's own writes are suppressed.
-    // Address-only and cheap. Shared-memory (SHLD/SHST) is intentionally excluded:
-    // the scratchpad clamps/drops out-of-range access (§5.7) with no fault path.
+    // Memory alignment + out-of-bounds pre-check (spec §2.1, §4.8.4 point 8,
+    // causes 0x9/0x7). Validate every active lane's effective address BEFORE the
+    // main sweep commits any lane's read or write, so a fault suppresses ALL of
+    // the instruction's architectural effects (no partial-lane store, no rd
+    // write) — the faulting instruction's own writes are suppressed. For each
+    // active lane in lane order, ALIGNMENT is checked first, then bounds; the
+    // first violating lane determines the latched cause (0x9 misaligned before
+    // 0x7 OOB within a lane). Natural alignment (LW/SW 4-byte, LH/LHU/SH 2-byte,
+    // byte access always aligned) also guarantees no 128-byte line crossing
+    // (§5.2), so that pipeline assumption is enforced here rather than assumed.
+    // Address-only and cheap. Shared-memory (SHLD/SHST) is intentionally
+    // excluded: the scratchpad is word-masked and clamp-tolerant (§5.7) with no
+    // fault path.
     if (d.type == InstructionType::LOAD || d.type == InstructionType::STORE) {
         const uint8_t size = mem_access_size(d.mem_op);
+        const uint32_t align_mask = static_cast<uint32_t>(size) - 1u;  // size is a power of two
         for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
             if (!((mask >> lane) & 1u)) continue;
             uint32_t rs1_val = reg_file_.read(warp_id, lane, d.rs1);
             uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
+            if (addr & align_mask) {
+                latch_panic(warp_id, pc, isa::PANIC_MISALIGNED);
+                return evt;
+            }
             if (!memory_.in_bounds(addr, size)) {
                 latch_panic(warp_id, pc, isa::PANIC_MEM_OOB);
                 return evt;
@@ -222,11 +233,16 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
     }
 
-    // JALR own-write suppression (spec §4.8.4 point 3b, defect D7). A non-uniform
-    // indirect jump (active lanes disagree on the computed target) is a fatal
-    // fault whose OWN link-register writes (pc+4 to rd) must be suppressed.
-    // Resolve uniformity in this pre-pass — BEFORE the main sweep writes any
-    // link — so the fault latches cause 0x4 with zero architectural mutation.
+    // Control-flow target own-write suppression (spec §4.8.4 point 3b, causes
+    // 0x4/0x9). An indirect/unconditional jump whose OWN link-register write
+    // (pc+4 to rd) would otherwise commit in the lane sweep is checked here,
+    // BEFORE the sweep, so a fault latches with zero architectural mutation.
+    //
+    // JALR: active lanes must agree on the computed target (non-uniform ⇒ 0x4),
+    // and the shared target must be 4-byte aligned. JALR masks only bit 0
+    // (RV32I), so a target ≡ 2 (mod 4) is reachable and is an
+    // instruction-address-misaligned fault (0x9). Uniformity is checked first —
+    // a non-uniform jump has no single target to align-check.
     if (d.type == InstructionType::JALR) {
         bool target_set = false;
         uint32_t target = 0;
@@ -241,6 +257,21 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 latch_panic(warp_id, pc, isa::PANIC_NONUNIFORM_JUMP);
                 return evt;
             }
+        }
+        if (target_set && (target & 0x3u)) {
+            latch_panic(warp_id, pc, isa::PANIC_MISALIGNED);
+            return evt;
+        }
+    }
+
+    // JAL: unconditional taken jump to pc + sext(J-imm). The J-immediate is a
+    // multiple of 2, so a target ≡ 2 (mod 4) is reachable and faults 0x9. Hoist
+    // above the lane sweep so the link write (pc+4 to rd) is suppressed.
+    if (d.type == InstructionType::JAL) {
+        uint32_t target = pc + static_cast<uint32_t>(d.imm);
+        if (target & 0x3u) {
+            latch_panic(warp_id, pc, isa::PANIC_MISALIGNED);
+            return evt;
         }
     }
 
@@ -578,6 +609,17 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     case InstructionType::BRANCH:
         evt.is_branch = true;
         evt.branch_target = pc + static_cast<uint32_t>(d.imm);
+        // Instruction-address-misaligned (cause 0x9). A TAKEN branch to a target
+        // PC that is not 4-byte aligned faults at the branch's issue with the
+        // redirect suppressed; a conditional branch has no register write, so
+        // nothing else to suppress. A NOT-taken branch (taken_mask == 0) never
+        // faults even if its encoded target is misaligned (RISC-V semantics). The
+        // check precedes the divergence resolution below, so a divergent branch
+        // to a bad target latches 0x9 rather than pushing the reconvergence stack.
+        if (taken_mask != 0 && (evt.branch_target & 0x3u)) {
+            latch_panic(warp_id, pc, isa::PANIC_MISALIGNED);
+            break;
+        }
         if (taken_mask == 0 || taken_mask == mask) {
             // Uniform: every active lane agrees. Exactly today's behavior — the
             // scalar branch_taken/branch_target fields drive the redirect.

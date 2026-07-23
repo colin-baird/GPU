@@ -158,6 +158,7 @@ static constexpr uint32_t PANIC_DIV_STACK_OVERFLOW = 0x5;  // divergent branch p
 static constexpr uint32_t PANIC_DIVERGENT_NO_RPC   = 0x6;  // divergent branch with no armed SETRPC
 static constexpr uint32_t PANIC_MEM_OOB            = 0x7;  // data load/store address out of bounds
 static constexpr uint32_t PANIC_FETCH_OOB          = 0x8;  // runaway PC: instruction fetch out of bounds
+static constexpr uint32_t PANIC_MISALIGNED         = 0x9;  // misaligned data address or control-flow target
 
 // CSR addresses for GPU thread identity
 static constexpr uint16_t CSR_WARP_ID   = 0xC00;
