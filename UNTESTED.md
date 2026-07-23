@@ -43,6 +43,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** deferred — the general path and the validation rejections were verified by hand (implementor ran nw=1/2/3 at legal shapes bit-exact, and confirmed the nw=5/6/7 rejection message), but no ctest-registered case exercises them; the registered bench runs the default 8-warp shape only.
 - **Test priority:** medium
 
+### gpt2_model.py weights-dependent subcommands
+- **Date:** 2026-07-22
+- **Commit:** (Phase 0 of project-plans/precious-tumbling-melody.md)
+- **What changed:** New `tools/gpt2_model.py`: safetensors loader, BPE tokenizer, float reference forward, V3 fixed-point forward + quant study, artifact/golden emitter with round-trip gate.
+- **Why untested:** partially covered — `gpt2_model_selftest` (CTest) exercises the quantize+forward paths on a synthetic no-weights config, and the weights-dependent subcommands (`check`/`quant`/`emit`/`verify-artifacts`) carry their own hard gates but require the real 550 MB checkpoint in `models/gpt2/`, which is never committed, so CI cannot run them. They were verified manually (all PASS, twice independently) on 2026-07-22. The tokenizer/loader/float-forward paths have no synthetic CTest coverage.
+- **Test priority:** low (the weights-dependent gates re-run automatically whenever a developer with the checkpoint touches the tool; Phase 4's synthetic-small bench will add CI coverage of the recipe end-to-end)
+
 ## Skew-dip linker ASSERT (negative case)
 - **Date:** 2026-07-22
 - **What changed:** `gpu_kernel.ld.in` gained `ASSERT(__bss_end <= 0x03FC0000 - 7168, ...)` guarding the per-warp arena set-skew's worst-case dip (warp 7's arena extends 7 KB below the stack region into top-of-DMEM headroom).

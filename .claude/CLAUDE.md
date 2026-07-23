@@ -85,6 +85,12 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   diagram_extract_md.py          # Markdown-driven extractor (cross-check via `--source=markdown`)
   sfu_tablegen.py                # SFU accuracy model + table/descriptor image + golden-vector generator
                                  #   (report / real / emit / vectors); the model IS the production tablegen
+  gpt2_model.py                  # GPT-2 124M Phase-0 tool (numpy-only): safetensors loader, BPE tokenizer,
+                                 #   float reference + kernel-faithful V3 fixed-point forward (SmoothQuant fold,
+                                 #   int16 residual carry, SFU nonlinearities from sfu_tablegen). Subcommands:
+                                 #   tokenize / float / check / quant (accuracy study) / selftest (CTest:
+                                 #   gpt2_model_selftest) / emit (int8 weight blobs + gpt2_manifest.h/.bin +
+                                 #   integer goldens) / verify-artifacts (round-trip gate). Needs models/gpt2/
   sfu_capture.py                 # One-time host-side capture of real-LLM special-function inputs
                                  #   (torch/MPS; deps in capture-requirements.txt; output replayed by sfu_tablegen)
   capture-requirements.txt       # Python deps for sfu_capture.py only (replay stays numpy-only)

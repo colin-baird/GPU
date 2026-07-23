@@ -55,6 +55,10 @@ dramsim3epoch.json
 /.venv-capture/
 /captures/
 
+# GPT-2 model weights (downloaded locally, never committed — 550 MB blob;
+# tools/gpt2_model.py loads models/gpt2/ and errors clearly when absent)
+/models/
+
 # Transient validation/benchmark logs
 /ab_comparison.log
 /build.log

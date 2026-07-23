@@ -1,0 +1,235 @@
+# GPT-2 Prefill on the SM — Phased Plan (`precious-tumbling-melody`)
+
+## Context
+
+The project has reached its first end-to-end inference bench (`tests/mlp_forward_cc/`:
+gather → linear+SiLU → linear → RMSNorm → logits in one launch). The natural next step —
+explicitly deferred as "phase 2" in `project-plans/calmly-chaining-crane.md` — is a real
+transformer: **GPT-2 124M with real weights**, producing next-token logits that agree with
+the actual float model.
+
+**Agreed scope (user decisions, 2026-07-22):**
+- **End deliverable:** full 12-layer GPT-2 124M prefill over a fixed prompt (T=64 tokens),
+  next-token logits for the last position, compared against the real float model
+  (top-1/top-k agreement). Autoregressive decode + KV cache is a planned follow-on, not
+  part of this effort.
+- **Sequencing:** host-driven multi-launch — a C++ host loop re-launches kernels per
+  layer/stage, activations round-trip through external memory. (`FlatMemory` persists
+  across `init_kernel` calls; `load_program` can swap ELFs between launches.)
+- **Hardware pause rule:** the architecture is not frozen. When a phase hits a hardware
+  limitation (candidates listed in § Hardware pause points), pause implementation, write
+  up the options with measured perf data and FPGA-budget impact
+  (`resources/fpga_resource_budget.md`), and decide with the user before proceeding.
+
+## What exists vs. what's new
+
+| Have (reuse) | Where |
+|---|---|
+| INT8 tensor-core matmul w/ SMEM staging, wait-group double-buffering | `kernel_cc/examples/matmul_shared_kernel.c`, `mlp_forward_kernel.c` |
+| Layer chaining, requant-pack epilog (`sat8`, mul+shift), band partitioning | `mlp_forward_kernel.c` (`mlp_layer_body`) |
+| Softmax idioms: max-subtract, ×log2e requant, `EXP2NEG`, `RECIP_NORM`, in-kernel cross-lane sum | `tests/softmax_cc/softmax_kernel.c` |
+| RMS-style norm (`RSQRT` on raw ssq) | `rmsnorm_kernel.c`, `layernorm_lite_kernel.c` |
+| **Validated `gpt2` SFU image preset** (GELU-tanh, TANH, EXP2NEG, RECIP, RSQRT, LOG2, RECIP_NORM) + real GPT-2 activation captures (`captures/gpt2.npz`) | `tools/sfu_tablegen.py`, `tools/sfu_capture.py` |
+| Weight tile packer (B-operand transposed 256-B tiles) | `tests/common/weight_tile_packer.h` |
+| Raw-blob loader into external memory | `load_data()` in `sim/src/elf_loader.cpp` |
+| Accuracy groundwork: "store attention P max-scaled, not normalized"; RECIP_NORM for real softmax rows | `project-plans/warmly-saturating-otter-accuracy.md` |
+
+**New builds:** true LayerNorm (mean subtraction + per-channel γ/β), in-kernel softmax with
+runtime max + causal mask, attention (runtime-computed Kᵀ/V operand staging — the
+"computed-operand transpose"), residual adds with rescale, host multi-launch sequencing,
+real-weight quantization + golden-generation tooling, memory-map headroom for 124 MB of
+weights.
+
+## Model constants (GPT-2 124M)
+
+vocab 50257 (pad to 50304 cols for lm_head), d_model 768, 12 layers, 12 heads,
+head_dim 64, d_ff 3072, learned positional embeddings, LayerNorm (mean + γ/β, pre-norm),
+GELU (tanh approx — matches SFU `gelu_tanh`), biases on all linears (preload into TMEM via
+`TMEMLD` instead of `TMEMZ`). Weights ≈ 124 MB INT8. Prefill T = 64 (4 token-tiles;
+per-head 64×64 INT32 scores = 128 TMEM rows of 256 — fits without score tiling; keep T a
+parameter but don't build score tiling in v1).
+
+---
+
+## Phase 0 — Quantization study + model prep (offline tooling; de-risks accuracy)
+
+Goal: **prove the integer recipe reproduces float GPT-2 closely enough before writing any
+kernel**, and produce the artifacts every later phase consumes.
+
+New tool `tools/gpt2_model.py` (numpy-only, style of `sfu_tablegen.py`):
+1. **Load real weights** from a local `model.safetensors` (safetensors is JSON header +
+   raw tensors — parseable with numpy alone; document the download step; the file itself
+   is never committed — `.gitignore` it, benches skip gracefully when absent, same pattern
+   as the missing-cross-compiler skip).
+2. **Float reference forward** in numpy (float32) → reference logits for the fixed prompt.
+   (Optional torch/HF cross-check runs on the user's laptop later — keep it a separate
+   script with its own requirements, like `sfu_capture.py`. Not a blocker.)
+3. **Bit-exact fixed-point forward** simulating exactly the kernel math: INT8×INT8→INT32
+   matmuls, mul+shift requant with `sat8`, LayerNorm via `RSQRT`, softmax via
+   `EXP2NEG`+max-scaled P, GELU via the **same PWL datapath objects `sfu_tablegen.py`
+   already implements** (import them — SFU math bit-identical to hardware by
+   construction).
+4. **Quantization recipe** (starting point; the study validates or amends it):
+   per-channel symmetric INT8 weights (per-channel scale folds into the per-column requant
+   multiplier — epilog already does per-element mul+shift, per-lane multipliers loaded
+   from a 32-entry table), static per-tensor activation scales calibrated from
+   `captures/gpt2.npz` + prompt activations. Known risk: GPT-2 activation outliers after
+   LN. Fallback ladder if top-1 agreement is poor: per-token dynamic activation scale
+   (runtime max reduction — same idiom softmax needs anyway) → INT16 for the residual
+   stream (scalar-side only; tensor core stays INT8).
+5. **Emit artifacts:** row-major INT8 weight blobs + scale/shift/bias manifest (a generated
+   C header of constants, pattern of `mlp_forward_params.h`), tokenized fixed prompt,
+   **golden intermediate activations per layer + final logits** as `.bin` files (the
+   bit-exact expected values benches compare against — avoids hand-writing a 12-layer C++
+   golden model; per-block benches in Phases 2–3 still use small C++ goldens per project
+   convention).
+
+**Exit:** accuracy report (top-1/top-5 next-token agreement, logit KL) meeting a bar we
+set from the data (target: top-1 agreement on the fixed prompt's next token and ≥90%
+top-1 agreement across all 64 positions — revisit once measured). Recipe locked.
+
+**Findings so far (2026-07-22, `tools/gpt2_model.py` WP1+WP2):**
+- Real GPT-2 124M loaded, tokenized, and reproduced in float numpy (gates: NLL
+  natural 2.66 vs shuffled 7.29 nats/tok; coherent greedy generations). Note: 124M's
+  greedy completion of the pangram is `","` (`" dog"` ranks 5) — known-answer gates use
+  top-5 membership.
+- **Static per-tensor INT8 activations fail outright** on real weights: the position-0
+  attention-sink token (channel magnitudes ~2980 vs <90 elsewhere) rails the residual
+  scale → 93% of the stream quantizes to zero, garbage logits. Per-token power-of-2
+  dynamic scaling (row absmax → LOG2 SFU → shift-only requant) recovers held-out
+  last-position argmax; 31% all-position top-1 — still short of target.
+- Remaining loss is per-CHANNEL LN-γ outliers (ln_f output ~96% zeros even with
+  per-token scaling) → WP2b in flight: exact γ-fold smoothing (γ/d, weights absorb d),
+  per-column epilog folding, separate lm_head quant, int16-static-residual variant.
+- **Kernel-viability rule established:** every tensor-core matmul operand must be INT8
+  (int16 would exile that matmul to the scalar path). int16 is allowed only for
+  scalar-side values (residual carry, LN internals). The plan's earlier "INT16 for
+  attention P / lm_head input" fallback wording is void where it touches matmul inputs.
+- If per-token dynamic scaling survives into the final recipe, Phases 2–4 kernels gain a
+  new required idiom: per-row absmax reduction + LOG2 + variable-shift requant on
+  residual adds and LN outputs.
+
+**Phase 0 COMPLETE (2026-07-22). Recipe locked: V3** — int16 static residual carry
+(scalar-side; LN pre-shift p=16, Q=28, worst-case SSQ 2^28.75) + SmoothQuant γ-fold
+smoothing (α=0.7 global, exact fold: γ/d into LN, d into consumer weight rows) +
+per-column epilog folding (ctx→c_proj, GELU→c_proj) + separately quantized per-channel
+lm_head (padded 50257→50304; consumers read only the true vocab — zero pad rows emit
+logit 0). **No per-token dynamic anywhere; SFU set = EXP2NEG, RSQRT, RECIP_NORM, GELU.**
+Held-out study prompt: 89.1% all-position top-1, 96.9% float-top1∈quant-top5,
+last-position argmax match, KL 0.605, logits cos 0.968. Known residual risks: flat-
+distribution near-ties can flip (in-calib paragraph last position: float ' a' 0.225 vs
+' more' 0.208 flips); int16 residual rails 12% at the position-0 sink token (watch at
+longer T); mid-layer attn_out/mlp_out fidelity (cos 0.6–0.8) is masked by the residual
+(post_resid2 ≥ 0.976) — matters if launches get fused. Artifacts (deterministic,
+sha-verified): `models/gpt2/artifacts/` — `gpt2_artifacts.bin` (164 MB: int8 [out][in]
+weight blobs in pack_weight_tiles orientation, biases, all (M,s)/LN constants),
+`gpt2_manifest.h` (+JSON sidecar), 111 integer-domain golden checkpoints + index,
+study tokens + bit-exact int32 logits. Round-trip gate: `verify-artifacts` rebuilds the
+manifest from the binary alone and reproduces the logits bit-identically. CI:
+`gpt2_model_selftest` (CTest, weights-free). Tool: `tools/gpt2_model.py`
+(tokenize / float / check / quant / selftest / emit / verify-artifacts).
+
+## Phase 1 — Memory map + multi-launch harness (sim/host, no kernels)
+
+1. Raise `external_memory_size_bytes` to 256 MB for this bench (config-only). **Keep the
+   existing 64 MB map** (code/stacks/data untouched); place weights + activations + golden
+   regions **above 0x0400_0000**. Verify nothing assumes memory ends at 64 MB (L1 and
+   coalescer are address-agnostic; `load_data` bounds-checks against `memory().size()`).
+2. Host sequencing helper (lives with the bench, e.g. `tests/gpt2_prefill_cc/launcher.h`):
+   run a list of (ELF, kernel_args[]) launches — `load_program` → `init_kernel` →
+   `timing.run` → poll `all_warps_inactive` — reusing one `FunctionalModel`/`FlatMemory`.
+   Fresh `TimingModel` per launch keeps stats separable; aggregate cycles across launches.
+3. Smoke test: two-launch toy (producer kernel writes, consumer kernel reads) to pin down
+   any hidden per-launch state (L1 contents may persist — fine, it's write-through;
+   confirm SMEM reset per `init_kernel` is acceptable).
+
+**Exit:** 124 MB blob loads; two-launch smoke test passes under CTest.
+
+## Phase 2 — New kernel building blocks (each with its own targeted bench + bit-exact C++ golden)
+
+**2a. True LayerNorm** — `kernel_cc/examples/layernorm_full_kernel.c`, bench
+`tests/layernorm_full_cc/`. One token row per warp-wave, 768 cols = 24 chunks of 32 lanes;
+single pass accumulating Σx and Σx² (INT32), cross-lane/chunk reduction via SMEM+BARRIER,
+mean subtract, `RSQRT(var)` Q0.31, per-channel γ (mul+shift) + β, `sat8`. Extends the
+`rmsnorm_cc` idiom; no hardware ask expected.
+
+**2b. Full in-kernel softmax w/ causal mask** — extend the `softmax_cc` pattern with
+runtime row-max reduction (SMEM+BARRIER max, mirroring the existing sum reduction) and a
+causal mask (positions j>i contribute zero — mask before max, keep control warp-uniform
+where possible, `gpu_select` for the tail). Output **max-scaled P as INT8** (denominator
+via `RECIP_NORM` folded into the P·V epilog), per the otter accuracy plan. Bench with
+adversarial rows (attention-sink, flat) replayed from `captures/gpt2.npz`.
+
+**2c. Attention core (highest risk)** — `kernel_cc/examples/attention_kernel.c`, bench
+`tests/attention_cc/`, single head first, T=64:
+1. QKV projection = standard banded matmul (reuse `mlp_layer_body` shape).
+2. **Runtime B-operand staging:** K (and V) come out of TMEM row-major per token; the
+   scores matmul needs Kᵀ in B-tile layout. Software transpose-repack: `TMEMRD` row → 32
+   lanes hold 32 features → per-lane computed-address `SHST` scatter into 256-B tile
+   layout (register base + immediate offset — supported). **Measure its cycle share
+   immediately** — this is hardware pause point #1.
+3. Q·Kᵀ per head (head_dim 64 = 4 k-tiles) → 64×64 INT32 scores in TMEM.
+4. Mask + softmax epilog (2b) → INT8 max-scaled P tiles in SMEM (A-operand layout).
+5. P·V (V pre-staged in B layout via the same repack) → per-head context.
+6. Concat heads + output projection; `RECIP_NORM` denominator applied in the epilog.
+Loop 12 heads. SMEM budget table goes in this phase's params header before coding
+(Q/K/V/P/staging vs 32 KB — expect per-head processing to fit comfortably).
+
+**Exit:** each bench bit-exact vs its C++ golden (which calls `sfu_evaluate` on the gpt2
+image), and cross-checked against Phase-0 numpy fixed-point on the same inputs.
+
+## Phase 3 — One transformer block end-to-end (real layer-0 weights)
+
+Chain ln1 → attention → residual add → ln2 → MLP (GELU, d_ff 3072 = 96 output bands) →
+residual, at T=64, as **fine-grained host launches** during bring-up (ln / qkv+attn /
+proj+residual / ln / mlp+residual), each stage validated against Phase-0 golden
+intermediates. Residual adds in INT32 with per-layer-boundary rescale (mul+shift from the
+manifest). MLP reuses the `mlp_forward` body with GELU (Q4.11) instead of SiLU. Once
+bit-exact, fuse launches only where profiling says the launch/round-trip overhead matters.
+
+**Exit:** block-0 output bit-exact vs golden; first perf snapshot (cycles/token,
+DRAM-bandwidth utilization vs roofline for the matmul stages).
+
+## Phase 4 — Full 12-layer prefill + logits (the deliverable)
+
+`tests/gpt2_prefill_cc/`: host loop over 12 layers (per-layer weight regions already
+resident — no reload), final LayerNorm, lm_head logits for the **last token only**
+(768×50304 padded; ~38 MB weight read — the single biggest matmul; reuse the banded
+kernel). Verify: (a) bit-exact vs Phase-0 fixed-point golden logits, (b) top-1/top-k
+agreement vs float reference per the Phase-0 bar.
+
+Benchmark integration: the real-weights bench is **opt-in** (skips without the weights
+file, never in default CTest/CI); add a **synthetic-small config** (e.g. 2 layers,
+d_model 128, generated weights) registered in `run_workload_benchmarks.sh` +
+CTest so regressions are caught continuously. Report cycles, tokens/s at DE-10 DDR3
+timing, per-stage breakdown from the trace.
+
+**Exit:** real-weights prefill produces the float model's top-1 next token for the fixed
+prompt; perf report written; follow-on plan (decode + KV cache) sketched as a new plan doc.
+
+## Hardware pause points (pause + decide with user when hit)
+
+1. **Computed-operand transpose** (Phase 2c step 2): if the K/V SHST repack dominates
+   attention cycles → options: `TMEMST` (TMEM row → SMEM burst, dual of `TMEMLD`),
+   transposed-write TMEMRD variant, or SMEM write-transpose assist. Likeliest ask.
+2. **Requant epilog throughput** on the 4-lane MUL (already ranked the bottleneck in
+   `matmul-kernel-ceiling-hw-knobs` memory; §9.2 measured ~47% mul-busy): options: wider
+   MUL, fused requant-saturate-store assist.
+3. **SMEM 32 KB** pressure in attention at larger T (fine at T=64; parameterizable knob
+   exists — an FPGA budget question, not a design change).
+4. **IMEM 8 KB / ~2048 instructions** per kernel: mitigated by multi-launch; escalate only
+   if a single stage overflows after size tuning.
+5. **Softmax/LN reduction cost** (SMEM+BARRIER trees): only if profiling shows it; a
+   warp-reduce assist would be a spec addition.
+6. `external_memory_size_bytes` bump is config, not hardware (DE-10 has 1 GB DDR3).
+
+## Documentation & process
+
+- Trigger-table obligations per phase: new benches/kernels → `README.md`, `perf_sim_arch.md`
+  (new files), `kernel_cc_programming_model.md` (new idioms: computed-operand staging,
+  max-scaled P, per-channel requant); any hardware change lands spec-first in
+  `gpu_architectural_spec.md`. New tools documented in `AGENTS.md` Key References if they
+  become standing artifacts. `UNTESTED.md` discipline throughout.
+- Phases 2–4 fit the multi-agent workflow (implement → validate → test-author) if invoked;
+  Phase 0–1 are tooling/infra and fine single-agent.
+- Each phase commits atomically (code + docs + tests), gated on full regression.

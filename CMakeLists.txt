@@ -98,5 +98,12 @@ if(BUILD_TESTS)
         add_test(NAME spill_interleave_pass
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tools/test_spill_interleave_pass.py)
+        # GPT-2 Phase-0 fixed-point model self-test: tiny synthetic config
+        # (no weights) exercising the V1-V4 quantize+forward paths, every
+        # chk* guard, determinism, and a float-vs-quant sanity bound. Fast,
+        # CI-able; the real-weights `quant`/`emit` paths need models/gpt2/.
+        add_test(NAME gpt2_model_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/gpt2_model.py selftest)
     endif()
 endif()
