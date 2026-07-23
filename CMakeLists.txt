@@ -84,6 +84,15 @@ if(BUILD_TESTS)
     # arrives end-to-end in Phase 2c). Runtime row-max + sum SMEM+BARRIER trees.
     add_subdirectory(tests/softmax_causal_cc)
 
+    # Attention-head test bench, Phase 2c (project-plans/precious-tumbling-melody.md):
+    # single-head causal attention (T=64, head_dim=64) -- int8 Q/K/V from DRAM ->
+    # int8 context, chaining the computed-operand K-transpose staging, Q.K^T,
+    # inline 2b softmax, P.V, and the RECIP_NORM + per-column requant epilog in
+    # one launch. Bit-identical to tools/gpt2_model.py `_attention_fixed` (one
+    # head). Synthetic bench (CI) + the pause-point-#1 K-transpose measurement +
+    # opt-in --real mode (all 12 layer-0 heads bit-exact vs the Phase-0 golden).
+    add_subdirectory(tests/attention_head_cc)
+
     # GPT-2 prefill, Phase 1 (project-plans/precious-tumbling-melody.md): the
     # multi-launch plumbing later phases build on -- a 256 MiB memory map, a
     # host-side launch sequencer (tests/common/launch_sequencer.h), and

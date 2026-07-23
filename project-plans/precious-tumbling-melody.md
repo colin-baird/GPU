@@ -214,6 +214,32 @@ Loop 12 heads. SMEM budget table goes in this phase's params header before codin
 **Exit:** each bench bit-exact vs its C++ golden (which calls `sfu_evaluate` on the gpt2
 image), and cross-checked against Phase-0 numpy fixed-point on the same inputs.
 
+**Phase 2c COMPLETE (2026-07-23).** `kernel_cc/examples/attention_head_kernel.c` +
+`tests/attention_head_cc/` (params header `attention_head_params.h`). Single head per
+launch (T=64, head_dim=64), int8 Q/K/V from DRAM → int8 context; the qkv projection is
+NOT part of this kernel (Phase 3 runs it as its own launch, per the plan). Pipeline in
+one launch: stage Q (A-tile) + K (Bᵀ, computed-operand transpose) + V (B-tile) → Q·Kᵀ
+TMMA (TMEM rows 0–127) → copy scores to SMEM → inline 2b softmax (max-scaled int8 P into
+an A-tile + int32 den) → P·V TMMA (rows 128–255) → copy ctx to SMEM → RECIP_NORM +
+per-column requant epilog. **Bit-exact vs `_attention_fixed`**: synthetic CI bench
+(`_bench` + `_w3`, element-exact vs an in-C++ golden using `sfu_evaluate` for EXP2NEG +
+RECIP_NORM) and `--real` (SKIP 77) over **all 12 real layer-0 heads** vs
+`goldens/blk0_ctx.bin` (49,152 int8 values, 0 mismatches) — this also real-validates 2b's
+softmax. Health: 1023 instr (< 2048 IMEM cap), spill-interleave clean (no inner-loop
+spills), **runtime divergence 0**, TMEM 256/256 rows, SMEM 28 KB live peak / 32 KB.
+
+**Pause point #1 verdict — NOT triggered.** The K-transpose repack measurement (8 warps,
+synthetic): full 70,440 cyc; staging-only-with-transpose 3,278 cyc (4.7% of full);
+staging-only-no-transpose 1,991 cyc. **Transpose premium = 1,287 cyc ≈ 1.8% of the full
+kernel** (well under the 20% flag). Finding: the B-tile *destination* layout is identical
+for Kᵀ and V-style staging (same 2-way write bank conflict from the 16-byte `k_local`
+stride), so the premium is **entirely read-side** (4 stride-`HD` byte-loads + a pack per
+transposed word, vs one contiguous word-load). At T=64/head_dim=64, single head, the
+computed-operand transpose is NOT an attention bottleneck — no hardware discussion needed
+now (revisit only if larger T / fused multi-head staging changes the ratio). The full
+kernel's real costs are the reduction/barrier trees (176 barriers) and tensor waits
+(twait 11,409 cyc) — the pause-point-#5 watch-item, not #1.
+
 ## Phase 3 — One transformer block end-to-end (real layer-0 weights)
 
 Chain ln1 → attention → residual add → ln2 → MLP (GELU, d_ff 3072 = 96 output bands) →

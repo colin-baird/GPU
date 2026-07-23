@@ -94,6 +94,7 @@ exactly like an assembly kernel.
 | `kernel_cc/examples/mlp_forward_kernel.c` | The first end-to-end inference kernel — embedding gather -> linear+SiLU -> linear -> RMSNorm -> logits, chained across warps in one launch via SMEM-resident A-tile-major activations (bench: `tests/mlp_forward_cc/`); see "Chaining layers" below. |
 | `kernel_cc/examples/layernorm_full_kernel.c` | The first kernel to compute real GPT-2 math — mean-subtracted LayerNorm (int16 in / int8 out) with per-channel γ/β fold: two cross-lane SMEM+BARRIER reductions (Σx, then Σc'²), `RSQRT`, and the signed×unsigned MULHSU requant idiom (see the SFU section). Bit-exact to `tools/gpt2_model.py` `_ln_apply`; bench `tests/layernorm_full_cc/` has an opt-in `--real` mode against real layer-0 weights. |
 | `kernel_cc/examples/softmax_causal_kernel.c` | The in-kernel CAUSAL softmax epilog for GPT-2 attention (Phase 2b) — int32 [T][T] score rows → runtime row-max (SMEM+BARRIER max tree, invalid lanes seeded `INT32_MIN`) + branchless causal mask → `EXP2NEG` → max-scaled int8 P (masked entries 0) + int32 row denominators (sum tree). Bit-exact to the softmax steps of `tools/gpt2_model.py` `_attention_fixed`; `EXP2NEG(u)` on an `(int64)delta*M` product (MUL/MULH pair) with a u16 clip; fully warp-uniform (see the zero-arm-select note above). Bench `tests/softmax_causal_cc/` is synthetic-only (the P·V + `RECIP_NORM` normalization is Phase 2c's epilog). |
+| `kernel_cc/examples/attention_head_kernel.c` | The attention core (Phase 2c) — single-head causal attention (T=64, head_dim=64), int8 Q/K/V from DRAM → int8 context in one launch. Chains the **computed-operand Kᵀ transpose staging** (see below), Q·Kᵀ via TMMA, the inline 2b softmax, P·V via TMMA, and the **RECIP_NORM unpack epilog** (see below). Bit-exact to `tools/gpt2_model.py` `_attention_fixed` (bench `tests/attention_head_cc/`: synthetic CI + `--real` over all 12 real layer-0 heads). Illustrates two IMEM levers: per-phase `GPU_NOINLINE` helpers (keep uniform CSRs un-spilled so the ownership guards prune) and looping the 8 TMEM super-tiles via a `gpu_set_tmem_base` switch + base-relative literal rows (instead of an 8× unroll). |
 
 ## Programming model
 
@@ -506,6 +507,59 @@ establishes.
    then reuse the **same** 16 base-relative rows in turn (`gpu_tmemz` before
    each band's first TMMA pair), rather than allocating a fresh TMEM region per
    layer.
+
+### Attention: computed-operand transpose staging + the RECIP_NORM epilog
+
+`kernel_cc/examples/attention_head_kernel.c` (bench `tests/attention_head_cc/`)
+adds two idioms the earlier benches don't need.
+
+**Computed-operand Kᵀ transpose staging.** The scores matmul needs `B = Kᵀ` in
+B-tile layout, but K arrives row-major `[key][dim]`. Unlike a weight blob
+(pre-tiled host-side by `pack_weight_tiles`), K is a runtime operand, so the
+kernel transposes it while staging: each destination B-tile word gathers 4 keys
+(`tile[k_local][j0..j0+3] = K[key0..key0+3][kt*16+k_local]`) that are stride-`HD`
+apart in DRAM — **4 byte-loads** (`gpu_load_u32(addr & ~3)` + `gpu_unpack_i8`) +
+a `gpu_pack_i8x4`, vs the single contiguous word-load a non-transposed copy (V,
+or the `ATTN_NO_TRANSPOSE` ablation) does. The B-tile *destination* layout is
+identical either way (so both have the same 2-way write bank conflict from the
+16-byte `k_local` row stride); the transpose premium is **entirely read-side**.
+Measured at T=64/head_dim=64 it is ~2% of the full-kernel cycles (bench prints
+full / staging-only / staging-only-no-transpose) — the "computed-operand
+transpose" hardware pause point (plan #1) is **not** triggered at this shape.
+
+**The RECIP_NORM unpack epilog.** The softmax stores *un-normalized* max-scaled
+int8 P and an int32 denominator `den = Σ(stored P)`; normalization folds into the
+P·V epilog. `gpu_recip_norm(den)` (SFU fid 11) returns a **packed word**
+`(eexp << 16) | mant` — a Q0.16 mantissa of `1/den` plus a CLZ exponent, giving
+full relative precision at any `den` magnitude (unlike `gpu_recip`'s fixed Q0.31
+point, which loses bits for a wide-range sum). Unpack and apply as a
+rounding right shift by a **runtime** amount:
+
+```c
+uint32_t packed = gpu_recip_norm(den);
+uint32_t mant = packed & 0xFFFF, eexp = packed >> 16;   // eexp can be 0 (den==1)
+int32_t raw = rshift_round_rt((int64_t)ctx_num * mant, eexp);   // k>=0; k==0 -> v
+```
+
+`rshift_round_rt` must mirror numpy `rshift_round` exactly, **including
+`rshift_round(v, 0) == v`** — `den == 1` yields `eexp == 0` (reachable per the
+reference contract, though real dens are ≫ 1). The per-column requant that
+follows (`sat8(sra_round(raw * cx_m[col], cx_s))`, per-column `cx_m` from DRAM)
+is the same MUL/MULH + rounding-shift + branchless-`sat8` pattern as the other
+requant epilogs.
+
+**Note on runtime shift amounts and false divergence.** A 64-bit variable shift
+by a *loaded* amount (`score_s`/`cx_s` read from a DRAM params block) lowers to
+gcc's branchy shift helper, and the divergence pass taints every load — so those
+internal branches get instrumented and, if the enclosing function is large enough
+to spill, can blow the SETRPC→JOIN span. Two fixes, both used here: (1) split the
+kernel into per-phase `GPU_NOINLINE` helpers so uniform CSRs (`warp`/`num_warps`)
+stay un-spilled and the ownership guards prune; (2) pass the loaded shift amounts
+as **function arguments** — `a0`–`a5` are seeded warp-uniform at each function's
+entry, so the shift-lowering branches prune (the values *are* uniform in fact).
+A shift by a genuinely per-row runtime value (`eexp` from a `den` load) still
+instruments, but is uniform across a warp's lanes, so it never splits at runtime
+(0 measured divergence).
 
 ### Other intrinsics
 
