@@ -99,6 +99,7 @@ benchmark_specs=(
     "layernorm_lite_cc:tests/layernorm_lite_cc/layernorm_lite_cc_bench"
     "softmax_cc:tests/softmax_cc/softmax_cc_bench"
     "rmsnorm_cc:tests/rmsnorm_cc/rmsnorm_cc_bench"
+    "mlp_forward_cc:tests/mlp_forward_cc/mlp_forward_cc_bench"
     # --- reference (hand-written .S baselines) ---
     "matmul:tests/matmul/matmul_bench"
     "matmul_shared:tests/matmul_shared/matmul_shared_bench"

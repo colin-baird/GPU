@@ -91,6 +91,7 @@ exactly like an assembly kernel.
 | `kernel_cc/examples/embedding_gather_kernel.c` | Per-lane gather-copy (port of `embedding_gather_kernel.S`). |
 | `kernel_cc/examples/layernorm_lite_kernel.c` | SFU RSQRT layernorm-lite (port of `layernorm_lite_kernel.S`, bit-exact). |
 | `kernel_cc/examples/gemv_ragged_kernel.c` | The warp-divergence demonstration kernel — ragged-row GEMV, one row per lane, bounds-guard early return; see "Worked example" below. |
+| `kernel_cc/examples/mlp_forward_kernel.c` | The first end-to-end inference kernel — embedding gather -> linear+SiLU -> linear -> RMSNorm -> logits, chained across warps in one launch via SMEM-resident A-tile-major activations (bench: `tests/mlp_forward_cc/`); see "Chaining layers" below. |
 
 ## Programming model
 
@@ -452,6 +453,58 @@ __syncthreads();                 // all-warp BARRIER: pre-barrier stores visible
 uint32_t w = gpu_shld(base, 128);// gpr <- shmem[(base+128)>>2]
 ```
 
+### Chaining layers: SMEM-resident activations and the requant-pack epilog
+
+`kernel_cc/examples/mlp_forward_kernel.c` (bench: `tests/mlp_forward_cc/`) is
+the first kernel to chain multiple layers — embedding gather -> linear+SiLU ->
+linear -> RMSNorm -> logits — across warps in **one launch**, rather than one
+kernel per layer. Its header comment is the authoritative reference for the
+exact SMEM map and addressing math; this section names the four idioms it
+establishes.
+
+1. **SMEM-resident, A-tile-major inter-layer activations.** Activations never
+   round-trip through global memory between layers: each layer's epilog writes
+   its INT8 output directly into an SMEM region laid out as a sequence of
+   row-major 16x16 A-tiles, i.e. already in the layout `gpu_tmma_lo`/`_hi`
+   stream — the next layer passes `a_region_base + kt*256` straight to TMMA
+   with **no staging copy for A** (only B/weights are staged per k-tile, as
+   usual). This also keeps cross-layer handoff inside BARRIER's contracted
+   guarantee (shared-memory store->load visibility across warps, spec §2.5);
+   global memory has no analogous stated guarantee.
+2. **The requant-pack epilog.** `gpu_tmemrd(row)` hands lane `c` one TMEM
+   *column* per call, but a packed A-tile word holds 4 columns of one token
+   row, and SMEM stores are word-granular (no byte stores) — packing needs one
+   cross-lane bounce through a private per-warp scratch region: (a) **scatter**
+   each lane's requantized, **saturating**-clamped (`sat8`, explicit
+   `[-128,127]` clamp — new relative to `fused_linear_activation`'s epilog,
+   which relies on data range instead and is not safe once layers chain) INT8
+   byte into `scratch[row][lane]`; (b) **repack**, after the layer boundary's
+   `__syncthreads()`, where each lane reads 4 scratch words, `gpu_pack_i8x4`s
+   them, and stores one packed word into the destination A-tile position (an
+   affine band -> tile-column map). Write it once as a shared helper
+   parameterized by (scratch base, dest base, shift constants, activation
+   on/off) and reuse it across layers, as `mlp_epilog_row`/`mlp_repack_word` do
+   for L1 and L2.
+3. **Cross-warp layer chaining with boundary-only barriers.** `__syncthreads()`
+   appears **only** at layer boundaries — never inside a band loop, a k-tile
+   loop, or an epilog. This is safe because each warp's epilog opens with
+   `gpu_tmemrd`, which auto-interlocks on that warp's own outstanding-tensor
+   counter (gpu.h hardware-truth 3): by the time every warp reaches the next
+   boundary barrier, every TMMA reading the previous activation region has
+   already retired, so no extra `gpu_twait()` is needed at the boundary itself
+   (the one `gpu_twait()` per k-tile iteration is the ordinary SMEM-restage
+   hazard from "The tensor core" above). Because there is no barrier inside a
+   band loop, per-warp band counts may be **unequal** when the band count
+   isn't a multiple of `num_warps` — legal only because nothing there
+   barriers; the shared per-layer body keeps every layer's barrier count
+   uniform across all resident warps regardless.
+4. **Multi-layer TMEM reuse via the set-once base idiom.** One
+   `switch (gpu_warp_id())` at kernel top sets each warp's TMEM base once (the
+   usual set-once pattern — see "The tensor core" above); every layer's bands
+   then reuse the **same** 16 base-relative rows in turn (`gpu_tmemz` before
+   each band's first TMMA pair), rather than allocating a fresh TMEM region per
+   layer.
+
 ### Other intrinsics
 
 `gpu_tlookup(base, imm)` (nonlinear-function table read), `gpu_select`,
@@ -761,6 +814,11 @@ of-two).
   (`-std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics`; no stdlib,
   heap, RTTI, exceptions, or global constructors).
 - Default `OPT` is `-O2`; pass `-O1` for register-bound kernels (above).
+- `INCLUDES <dirs…>` adds extra `-I` directories to the kernel compile, one
+  per listed directory — for a per-bench shared-constants header that must
+  resolve identically for the kernel and its C++ harness (`tests/mlp_forward_cc/CMakeLists.txt`
+  passes its own directory so `mlp_forward_kernel.c` and `mlp_forward_cc_bench.cpp`
+  both `#include "mlp_forward_params.h"` unmodified).
 - All kernels build with `-march=rv32im_zicsr -mabi=ilp32 -ffreestanding
   -nostdlib -nostartfiles -fno-builtin -ffunction-sections -Wl,--gc-sections
   -fno-jump-tables -fno-optimize-sibling-calls`. `-fno-jump-tables` backs

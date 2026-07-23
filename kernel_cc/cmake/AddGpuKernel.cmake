@@ -31,7 +31,7 @@
 function(add_gpu_kernel ELF_TARGET)
     cmake_parse_arguments(K
         "CXX;NO_SPILL_INTERLEAVE;REQUIRE_SPILL_INTERLEAVE"
-        "OPT;OUTPUT" "SOURCES" ${ARGN})
+        "OPT;OUTPUT" "SOURCES;INCLUDES" ${ARGN})
 
     if(NOT K_SOURCES)
         message(FATAL_ERROR "add_gpu_kernel(${ELF_TARGET}): SOURCES is required")
@@ -79,6 +79,12 @@ function(add_gpu_kernel ELF_TARGET)
         -fno-jump-tables -fno-optimize-sibling-calls
         -I${KERNEL_CC_DIR}/include
         -ffunction-sections -fdata-sections -Wl,--gc-sections)
+    # INCLUDES: extra -I directories (e.g. a per-bench shared-constants header
+    # that must resolve identically for the kernel and its C++ harness; see
+    # tests/mlp_forward_cc/CMakeLists.txt).
+    foreach(_inc ${K_INCLUDES})
+        list(APPEND _flags -I${_inc})
+    endforeach()
     if(K_CXX)
         list(APPEND _flags -std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics)
     else()

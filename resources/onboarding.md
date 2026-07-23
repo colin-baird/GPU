@@ -68,6 +68,7 @@ tests/                     Workload benchmarks and ISA compliance
   gemv_cc/ matmul_shared_cc/   C (kernel_cc) kernel ports + A/B parity benches
   gemv_ragged_cc/            C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
   softmax_cc/ rmsnorm_cc/    C (kernel_cc) SFU demonstration benches (EXP2NEG + in-kernel RECIP_NORM; RSQRT)
+  mlp_forward_cc/            C (kernel_cc) end-to-end MLP-forward inference bench: gather -> linear+SiLU -> linear -> RMSNorm -> logits chained in one launch -- the first end-to-end inference benchmark
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 

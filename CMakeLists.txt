@@ -62,6 +62,12 @@ if(BUILD_TESTS)
     # multiple of 32 (project-plans/gently-forking-fjord.md Phase 6).
     add_subdirectory(tests/gemv_ragged_cc)
 
+    # MLP-forward inference test bench (project-plans/calmly-chaining-crane.md):
+    # the first end-to-end chain (gather -> linear+SiLU -> linear -> RMSNorm ->
+    # logits) across warps in one launch, verified bit-exact against a
+    # host-side reference chain.
+    add_subdirectory(tests/mlp_forward_cc)
+
     # Cross-stage accessor naming lint. Phase 6 of the
     # naming-and-access-discipline refactor: enforcement mode (any
     # finding fails the test). Use `tools/lint_timing_naming.py

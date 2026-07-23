@@ -10,6 +10,7 @@
 #include "gpu_sim/functional/sfu_eval.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "../common/weight_tile_packer.h"
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -132,13 +133,6 @@ Options parse_options(int argc, char* argv[]) {
     return options;
 }
 
-uint32_t pack_int8x4(int8_t v0, int8_t v1, int8_t v2, int8_t v3) {
-    return static_cast<uint32_t>(static_cast<uint8_t>(v0)) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(v1)) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(v2)) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(v3)) << 24);
-}
-
 int8_t make_input_value(uint32_t index) {
     const uint32_t value = (index * 7u + 3u) % 9u;
     return static_cast<int8_t>(static_cast<int32_t>(value) - 4);
@@ -192,40 +186,6 @@ void load_input_vector(const std::vector<int8_t>& input, FlatMemory& memory) {
                                             input[base + 2],
                                             input[base + 3]);
         memory.write32(kInputBase + chunk * sizeof(uint32_t), packed);
-    }
-}
-
-// Kernel-friendly weight^T tile packing (must match
-// fused_linear_activation_kernel.c's B_lo/B_hi tile addressing): for warp w,
-// k-tile kt (0..kKTiles-1), half h (0=LO cols, 1=HI cols), a contiguous 256 B
-// row-major 16x16 INT8 tile at
-//   weights_base + ((w*kKTiles + kt)*2 + h) * 256
-// holding tile[k_local][j_local] = weights[w*32 + h*16 + j_local][kt*16 + k_local]
-// -- i.e. weights^T, pre-tiled so the kernel can stage each tile as a flat
-// 64-word copy (copy_tile256) with no runtime transposition.
-void load_weight_tiles(const std::vector<int8_t>& weights, uint32_t output_count,
-                       uint32_t weights_base, FlatMemory& memory) {
-    const uint32_t num_warps = output_count / kTileOutputs;
-
-    for (uint32_t warp = 0; warp < num_warps; ++warp) {
-        for (uint32_t kt = 0; kt < kKTiles; ++kt) {
-            for (uint32_t half = 0; half < 2; ++half) {
-                const uint32_t tile_index = (warp * kKTiles + kt) * 2 + half;
-                const uint32_t tile_base = weights_base + tile_index * 256u;
-                for (uint32_t k_local = 0; k_local < kTileK; ++k_local) {
-                    for (uint32_t j4 = 0; j4 < 16; j4 += 4) {
-                        const uint32_t out_row0 = warp * kTileOutputs + half * 16 + j4;
-                        const uint32_t col = kt * kTileK + k_local;
-                        const uint32_t packed = pack_int8x4(
-                            weights[(out_row0 + 0) * kInputLength + col],
-                            weights[(out_row0 + 1) * kInputLength + col],
-                            weights[(out_row0 + 2) * kInputLength + col],
-                            weights[(out_row0 + 3) * kInputLength + col]);
-                        memory.write32(tile_base + k_local * 16u + j4, packed);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -365,7 +325,7 @@ int main(int argc, char* argv[]) {
         const LookupTable sfu_table = load_lookup_table_image(SFU_IMAGE_PATH);
         const WorkloadCase test_case = build_case(output_count, sfu_table);
         load_input_vector(test_case.input, model.memory());
-        load_weight_tiles(test_case.weights, output_count, weights_base, model.memory());
+        pack_weight_tiles(test_case.weights, output_count, kInputLength, weights_base, model.memory());
         clear_output(output_count, output_base, model.memory());
         model.init_kernel(config);
         load_lookup_table(model, SFU_IMAGE_PATH);
