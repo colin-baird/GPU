@@ -25,6 +25,12 @@ Subcommands:
     tokenize "text"                 encode/decode round-trip
     float <model_dir> --prompt ...  run forward, print top-k next-token preds
     check <model_dir>               acceptance-gate suite (exit nonzero on fail)
+    quant <model_dir>               fixed-point quantization accuracy study
+    selftest                        weights-free synthetic end-to-end regression
+    emit <model_dir> [out]          pack V3 artifacts + integer goldens
+    verify-artifacts <out_dir>      rebuild manifest from the blob, re-gate
+    decode <model_dir> [--steps N]  greedy autoregressive decode golden trace
+                        [--emit]      (float + fixed free-run, agreement, emit)
 
 Download the weights (never committed; `/models/` is gitignored):
     the bench expects models/gpt2/{model.safetensors,config.json,vocab.json,
@@ -1907,6 +1913,37 @@ def cmd_selftest(argv):
         print(f"  {name}: chk*=held det={det} sha={digest} "
               f"corr={corr:.4f} gelu_over={gov:.3f}%  "
               f"[{'OK' if vok else 'FAIL'}]")
+    # decode helper coverage (weights-free): drive the pure trace/agreement
+    # bookkeeping through the synthetic bundle's float + fixed forwards.
+    mani = build_manifest(bundle, scales, acc=acc, cfg=variants['V3'])
+    vt = bundle.vocab_size
+    prompt = list(study_ids[:8])
+    n_dec = 3
+    fgen, frows = _free_running_greedy(
+        lambda ids: gpt2_forward(bundle, ids)[-1], prompt, n_dec, vt)
+    fgen2, _ = _free_running_greedy(
+        lambda ids: gpt2_forward(bundle, ids)[-1], prompt, n_dec, vt)
+    qgen, _ = _free_running_greedy(
+        lambda ids: fixed_forward(bundle, mani, ids)[-1], prompt, n_dec, vt)
+    fr_ok = (len(fgen) == n_dec and len(frows) == n_dec
+             and all(0 <= t < vt for t in fgen + qgen) and fgen == fgen2)
+    n_ag, n_tot, per = _teacher_forced_agreement(
+        lambda ids: fixed_forward(bundle, mani, ids)[-1], prompt, fgen, vt)
+    # first teacher-forced context is prompt-only == the fixed free-run's step 0.
+    tf_ok = (n_tot == n_dec and 0 <= n_ag <= n_tot and len(per) == n_dec
+             and per[0] == (qgen[0] == fgen[0]))
+    div_ok = (_first_divergence([1, 2, 3], [1, 2, 3]) == -1
+              and _first_divergence([1, 2, 3], [1, 9, 3]) == 1
+              and _first_divergence([1], [1, 2]) == -1
+              and _first_divergence(qgen, fgen)
+              == (-1 if qgen == fgen else next(
+                  i for i in range(n_dec) if qgen[i] != fgen[i])))
+    dec_ok = fr_ok and tf_ok and div_ok
+    ok = ok and dec_ok
+    print(f"  decode helpers: free_run={fr_ok} teacher_forced={tf_ok} "
+          f"first_div={div_ok}  fgen={fgen} qgen={qgen} "
+          f"agree={n_ag}/{n_tot}  [{'OK' if dec_ok else 'FAIL'}]")
+
     dt = time.time() - t0
     print(f"  wall: {dt:.2f}s")
     print("RESULT:", "PASS" if ok else "FAIL")
@@ -2202,6 +2239,224 @@ def cmd_verify_artifacts(argv):
     sys.exit(0)
 
 
+# ---------------------------------------------------------------------------
+# Autoregressive greedy decode (`decode`) -- Phase 0 of quietly-caching-heron
+# ---------------------------------------------------------------------------
+#
+# The correctness argument (plan doc): in the V3 integer math, KV-cached
+# incremental decode and a full re-forward at the grown length are exactly
+# equal on the last row (matmul rows independent, softmax row t depends only on
+# score row t, LN/residual/requant per-token, all scales static).  So the golden
+# generator just re-runs `fixed_forward` at each grown length and takes the last
+# row -- and the simulator's KV-cached implementation matching these goldens IS
+# the verification of that equivalence.  These three helpers are pure (driven by
+# a caller-supplied forward callback) so the synthetic selftest exercises the
+# trace/agreement bookkeeping without weights.
+
+
+def _free_running_greedy(forward_row_fn, prompt_ids, n_steps, vocab_true):
+    """Greedy free-run: forward the current sequence, argmax the last-row logits
+    over [0, vocab_true), append, repeat n_steps times.  `forward_row_fn(ids)`
+    returns the last-row logits (any array whose first vocab_true entries are the
+    true-vocab logits).  Returns (generated_ids, per_step_rows)."""
+    seq = list(prompt_ids)
+    gen, rows = [], []
+    for _ in range(n_steps):
+        row = np.asarray(forward_row_fn(seq))
+        rows.append(row)
+        nxt = int(np.argmax(row[:vocab_true]))
+        gen.append(nxt)
+        seq.append(nxt)
+    return gen, rows
+
+
+def _teacher_forced_agreement(fixed_row_fn, prompt_ids, float_gen, vocab_true):
+    """Stepwise fixed-vs-float argmax agreement on the FLOAT trace's contexts.
+    For each step k the context is prompt + float_gen[:k]; the float argmax on
+    that context is float_gen[k] by construction, so only the fixed forward is
+    re-run.  Returns (n_agree, n_total, per_step_bool)."""
+    seq = list(prompt_ids)
+    agree = []
+    for ftok in float_gen:
+        q_arg = int(np.argmax(np.asarray(fixed_row_fn(seq))[:vocab_true]))
+        agree.append(q_arg == int(ftok))
+        seq.append(int(ftok))
+    return sum(agree), len(agree), agree
+
+
+def _first_divergence(a, b):
+    """Index of the first position where sequences a and b differ, or -1 if the
+    common prefix agrees over min(len(a), len(b))."""
+    for i, (x, y) in enumerate(zip(a, b)):
+        if int(x) != int(y):
+            return i
+    return -1
+
+
+def _write_decode_artifacts(dec_dir, m, prompt_ids, fixed_gen, decode_logits,
+                            step0_ic):
+    """Deterministically emit the decode golden tree under `dec_dir`:
+        decode_tokens_i32.bin   int32 [prompt_len + n_steps]  (fixed trace ids)
+        decode_logits_i32.bin   int32 [n_steps][vocab_true]   (fixed last rows)
+        goldens/<stage>.bin     step-0 (T=prompt_len+1) LAST ROW of every per-
+                                layer fixed stage the prefill goldens cover, plus
+                                ln_f and the logits row (reusing _golden_names /
+                                the fixed_forward int_coll mechanism)
+        decode_index.json       file list (sha256/shape/dtype) + N + generated ids
+    Returns the index dict."""
+    os.makedirs(dec_dir, exist_ok=True)
+    gdir = os.path.join(dec_dir, 'goldens')
+    os.makedirs(gdir, exist_ok=True)
+    files = []
+
+    def _emit(name, fn, arr):
+        arr = np.ascontiguousarray(arr)
+        raw = arr.tobytes(order='C')
+        with open(os.path.join(dec_dir, fn), 'wb') as f:
+            f.write(raw)
+        files.append(dict(name=name, file=fn, dtype=str(arr.dtype),
+                          shape=list(arr.shape), sha256=_sha256(raw)))
+
+    tokens = np.asarray(list(prompt_ids) + list(fixed_gen), np.int32)
+    _emit('decode_tokens', 'decode_tokens_i32.bin', tokens)
+    logits = np.stack([np.asarray(r, np.int32) for r in decode_logits])
+    _emit('decode_logits', 'decode_logits_i32.bin', logits)
+    # step-0 (T=prompt_len+1) per-stage last-row goldens.  h0.resid IS included:
+    # its last row is the fed-back token's embedding output — the gate for the
+    # decode chain's launch-0 (resid_add16 embedding) stage in Phase 3.
+    for name in (_golden_names(m) if step0_ic else []):
+        arr = step0_ic[name]
+        row = arr if name == 'logits_i32' else np.asarray(arr)[-1]
+        _emit('step0.' + name, 'goldens/' + name.replace('.', '_') + '.bin', row)
+    index = dict(n_steps=len(fixed_gen), prompt_len=len(prompt_ids),
+                 vocab_true=int(m['vocab_size']),
+                 step0_context_len=len(prompt_ids) + 1,
+                 generated_ids=[int(x) for x in fixed_gen], files=files)
+    with open(os.path.join(dec_dir, 'decode_index.json'), 'w') as f:
+        json.dump(index, f, indent=1, sort_keys=True)
+    return index
+
+
+def cmd_decode(argv):
+    if not argv or argv[0].startswith('-'):
+        print("usage: decode <model_dir> [--steps N] [--emit]",
+              file=sys.stderr)
+        sys.exit(1)
+    model_dir = argv[0]
+    n_steps = 32
+    do_emit = False
+    rest = argv[1:]
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == '--steps':
+            n_steps = int(rest[i + 1])
+            i += 2
+        elif a == '--emit':
+            do_emit = True
+            i += 1
+        else:
+            print(f"unknown decode arg: {a}", file=sys.stderr)
+            sys.exit(1)
+    if n_steps < 1:
+        print("--steps must be >= 1", file=sys.stderr)
+        sys.exit(1)
+
+    tok = Tokenizer(model_dir)
+    bundle = Gpt2Weights(model_dir)
+    art_dir = os.path.join(model_dir, 'artifacts')
+    # Manifest comes straight from the committed blob (the exact constants the
+    # kernels carry) -- no re-calibration, no recipe change (plan discipline).
+    m, study_ids, expected = _load_artifacts(art_dir)
+    prompt = list(int(x) for x in study_ids)
+    vocab_true = int(m['vocab_size'])
+    plen = len(prompt)
+    print(f"decode: model={model_dir} prompt={plen} tokens steps={n_steps} "
+          f"vocab_true={vocab_true}  (T grows {plen} -> {plen + n_steps})")
+
+    # (1) FLOAT free-running greedy trace (the reference text).
+    float_gen, _ = _free_running_greedy(
+        lambda ids: gpt2_forward(bundle, ids)[-1], prompt, n_steps, vocab_true)
+
+    # (2) FIXED free-running greedy trace (THE golden the sim must reproduce).
+    #     Capture each step's int32 last-row logits and, at T=prompt_len+1, the
+    #     full per-stage int_coll for the step-0 goldens.
+    fixed_gen, decode_logits, step0_ic = [], [], None
+    seq = list(prompt)
+    for _ in range(n_steps):
+        ic = {}
+        row = fixed_forward(bundle, m, seq, int_coll=ic)[-1]
+        decode_logits.append(np.asarray(ic['logits_i32'], np.int32))
+        if len(seq) == plen + 1:
+            step0_ic = ic
+        nxt = int(np.argmax(row[:vocab_true]))
+        fixed_gen.append(nxt)
+        seq.append(nxt)
+    # Internal correctness anchor: step-0 (T=prompt_len) fixed logits are the
+    # committed study logits bit-for-bit (the G4 gate, self-checked here).
+    logits0_ok = bool(np.array_equal(decode_logits[0], expected))
+    assert logits0_ok, "decode step-0 logits differ from study_logits_i32"
+
+    # (4) Health: one extra forward at the FINAL length (T = prompt_len + N,
+    #     the full generated sequence) exercises the chk* guards at max T and
+    #     supplies the int16 residual rail number.  Completing without an
+    #     assertion IS the zero-chk-violation gate.
+    health, final_ic = {}, {}
+    fixed_forward(bundle, m, seq, health=health, int_coll=final_ic)
+    rr = health.get('rail_resid') or [0, 0, 1]
+    rail_resid_pct = 100.0 * rr[0] / rr[2]
+    nl = int(m['n_layer'])
+    sink_row = np.asarray(final_ic[f'blk{nl - 1}.resid2'])[0]
+    sink_rail_pct = 100.0 * float(np.mean(np.abs(sink_row) >= 127))
+    final_len = len(seq)
+
+    # (3) Teacher-forced stepwise agreement on the float trace's contexts.
+    n_agree, n_tot, _ = _teacher_forced_agreement(
+        lambda ids: fixed_forward(bundle, m, ids)[-1], prompt, float_gen,
+        vocab_true)
+    agree_frac = n_agree / n_tot if n_tot else 0.0
+    div = _first_divergence(fixed_gen, float_gen)
+
+    float_text = tok.decode(float_gen)
+    fixed_text = tok.decode(fixed_gen)
+    print("\n" + "=" * 70)
+    print(f"  step-0 fixed logits == study_logits_i32.bin : "
+          f"{'OK' if logits0_ok else 'FAIL'}")
+    print(f"  FLOAT free-run ids : {float_gen}")
+    print(f"  FLOAT free-run text: {float_text!r}")
+    print(f"  FIXED free-run ids : {fixed_gen}")
+    print(f"  FIXED free-run text: {fixed_text!r}")
+    print(f"  first free-running divergence step: "
+          f"{'none' if div < 0 else div}")
+    print(f"  teacher-forced agreement: {n_agree}/{n_tot} = "
+          f"{100 * agree_frac:.2f}%")
+    print(f"  int16 residual rail (|q|>=127, aggregate) @ T={final_len}: "
+          f"{rail_resid_pct:.2f}%   (~12% at T=64 anchor)")
+    print(f"  sink-token (pos 0) resid rail @ T={final_len}: "
+          f"{sink_rail_pct:.2f}%")
+    print(f"  chk* range guards: held at every T in [{plen}, {final_len}]")
+    print("=" * 70)
+
+    if do_emit:
+        if step0_ic is None:
+            print("  (--emit needs --steps >= 2 for step-0 goldens; skipping "
+                  "golden emission)", file=sys.stderr)
+        dec_dir = os.path.join(art_dir, 'decode')
+        index = _write_decode_artifacts(dec_dir, m, prompt, fixed_gen,
+                                        decode_logits,
+                                        step0_ic if step0_ic is not None
+                                        else {})
+        print(f"\nEMIT -> {dec_dir}")
+        for rec in index['files']:
+            p = os.path.join(dec_dir, rec['file'])
+            print(f"    {rec['file']:<34} {os.path.getsize(p):>10,} B  "
+                  f"{rec['dtype']:>5} {str(rec['shape']):<12} "
+                  f"{rec['sha256'][:16]}")
+        print(f"  decode_index.json: {len(index['files'])} files, "
+              f"n_steps={index['n_steps']}")
+    print("RESULT: PASS")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
     if cmd == "tokenize":
@@ -2218,6 +2473,8 @@ def main():
         cmd_emit(sys.argv[2:])
     elif cmd == "verify-artifacts":
         cmd_verify_artifacts(sys.argv[2:])
+    elif cmd == "decode":
+        cmd_decode(sys.argv[2:])
     else:
         print(f"unknown command: {cmd}", file=sys.stderr)
         sys.exit(1)

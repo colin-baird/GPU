@@ -132,7 +132,9 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   int16 residual carry, SFU nonlinearities from sfu_tablegen). Subcommands:
                                  #   tokenize / float / check / quant (accuracy study) / selftest (CTest:
                                  #   gpt2_model_selftest) / emit (int8 weight blobs + gpt2_manifest.h/.bin +
-                                 #   integer goldens) / verify-artifacts (round-trip gate). Needs models/gpt2/
+                                 #   integer goldens) / verify-artifacts (round-trip gate) / decode (greedy
+                                 #   autoregressive decode golden traces + step-0 stage goldens for
+                                 #   project-plans/quietly-caching-heron.md). Needs models/gpt2/
   sfu_capture.py                 # One-time host-side capture of real-LLM special-function inputs
                                  #   (torch/MPS; deps in capture-requirements.txt; output replayed by sfu_tablegen)
   capture-requirements.txt       # Python deps for sfu_capture.py only (replay stays numpy-only)
