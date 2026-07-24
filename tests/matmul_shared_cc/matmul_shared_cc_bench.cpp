@@ -90,6 +90,7 @@ struct Options {
     std::string dramsim3_config_path = "";
     std::string trace_file_path = "";
     std::string kernel_elf = MATMUL_SHARED_CC_KERNEL_ELF;
+    bool mt16 = false;  // --mt16: kernel built with MM_MT16 (16-row sub-tiles)
     Shape shape;
 };
 
@@ -181,6 +182,10 @@ Options parse_options(int argc, char* argv[]) {
             options.kernel_elf = arg.substr(13);
             continue;
         }
+        if (arg == "--mt16") {
+            options.mt16 = true;
+            continue;
+        }
         throw std::invalid_argument("unknown argument: " + arg);
     }
 
@@ -198,12 +203,19 @@ Options parse_options(int argc, char* argv[]) {
             "--num-warps=" + std::to_string(options.num_warps) +
             " does not tile the warp grid; accepted values are {1, 2, 3, 4, 8}");
     }
-    const uint32_t tile_m = kSubTile * m_bands;   // SM tile M = 32*m_bands
+    // SM tile M = 32*m_bands (16*m_bands for an MM_MT16 kernel build, whose
+    // per-warp sub-tile is 16 rows; its hot staging paths need num_warps >= 4).
+    const uint32_t sub_m = options.mt16 ? kSubTile / 2 : kSubTile;
+    const uint32_t tile_m = sub_m * m_bands;
     const uint32_t tile_n = kSubTile * n_blocks;  // SM tile N = 32*n_blocks
+    if (options.mt16 && options.num_warps < 4u) {
+        throw std::invalid_argument("--mt16 requires --num-warps >= 4");
+    }
     if (options.shape.m % tile_m != 0u) {
         throw std::invalid_argument(
-            "--m must be a multiple of 32*m_bands (= " + std::to_string(tile_m) +
-            ") so the 32-row warp sub-tiles tile evenly across M");
+            "--m must be a multiple of " + std::to_string(sub_m) + "*m_bands (= " +
+            std::to_string(tile_m) +
+            ") so the warp sub-tiles tile evenly across M");
     }
     if (options.shape.n % tile_n != 0u) {
         throw std::invalid_argument(

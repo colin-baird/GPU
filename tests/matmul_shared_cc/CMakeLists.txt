@@ -25,3 +25,22 @@ target_link_libraries(matmul_shared_cc_bench PRIVATE gpu_sim_lib)
 target_compile_definitions(matmul_shared_cc_bench PRIVATE MATMUL_SHARED_CC_KERNEL_ELF="${matmul_shared_cc_kernel_ELF}")
 
 add_test(NAME matmul_shared_cc_bench COMMAND matmul_shared_cc_bench)
+
+# MM_MT16 variant: 16-row per-warp sub-tiles (SM tile 16*m_bands x 128) for
+# narrow-M shapes — the last-token-only lm_head pads M to 32 instead of 64,
+# halving the padded tensor work. Same source, DEFINES-selected; hot staging
+# paths require num_warps >= 4 (bench --mt16 enforces the relaxed M rule).
+add_gpu_kernel(matmul_shared_mt16_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    DEFINES MM_MT16=1)
+if(TARGET matmul_shared_mt16_cc_kernel)
+    add_dependencies(matmul_shared_cc_bench matmul_shared_mt16_cc_kernel)
+    # Full-warp + 4-warp coverage, K%128==0 and the ragged K%128==64 tail.
+    add_test(NAME matmul_shared_mt16_w8 COMMAND matmul_shared_cc_bench --mt16
+        --kernel-elf=${matmul_shared_mt16_cc_kernel_ELF} --num-warps=8
+        --m=32 --n=256 --k=192)
+    add_test(NAME matmul_shared_mt16_w4 COMMAND matmul_shared_cc_bench --mt16
+        --kernel-elf=${matmul_shared_mt16_cc_kernel_ELF} --num-warps=4
+        --m=48 --n=128 --k=128)
+endif()

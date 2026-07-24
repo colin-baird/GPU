@@ -875,6 +875,30 @@ the active-lane count), so the consequences below stand:
   the pass could not coalesce, i.e. a bail, or a genuinely lane-varying
   access) after any edit to a register-bound kernel.
 
+### 4. 64-bit fixed-point math: force `mulh`, specialize runtime shifts
+
+Two codegen traps cost real cycles in requant-style epilogs (found while
+fusing the GPT-2 epilogs into `matmul_shared` —
+`project-plans/keenly-fusing-swift.md`):
+
+- **The widening-multiply pitfall.** At `-O1` riscv-gcc lowers
+  `(int64_t)i32 * (int64_t)i32` as a FULL 64x64 DImode multiply — **4**
+  MUL-unit ops instead of the widening `mul`+`mulh` pair. On the single-slot
+  4-lane multiply unit (8-cycle occupancy per warp op) that doubles the MUL
+  pressure of every fixed-point rescale. When a 64-bit product matters, get
+  the high word explicitly (inline-asm `mulh`, as `mmf_mulh32` in
+  `matmul_shared_kernel.c`, or a signed*unsigned form the compiler folds, as
+  `layernorm_full_kernel.c`'s `(int64_t)c * (uint32_t)r`) and check the `.s`.
+- **Runtime-shift lowering.** A 64-bit `>> k` with runtime `k` emits `k>=32`
+  branches; inside a NOINLINE helper the divergence pass cannot prove them
+  uniform (callee args are not taint-tracked) and instruments them. If the
+  shift's side of 32 is a static contract (it is for every GPT-2 requant
+  stage), specialize: `k in [33,63]` needs only the high word
+  (`mulh` + add + `sra`, ~4 ops — the low word can neither carry into nor
+  contribute a kept bit); `k in [1,31]` is a branch-free two-word funnel
+  (~9 ops). See `mmf_mul_sra_round_hi/_lo` and the host-asserted per-mode
+  ranges in `tests/matmul_shared_cc/matmul_fused_params.h`.
+
 ### Current measurements (DRAMSim3 DDR3-800, 8 warps)
 
 Measured after the cooperative-K-strip redesign of both matmul kernels, the

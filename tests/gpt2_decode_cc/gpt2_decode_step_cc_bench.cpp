@@ -217,7 +217,9 @@ int run_step(const Options& opt) {
                          kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
                          kFc2C, kMlpOut, kAttnParams, kRqParams};
     const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
-                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF};
+                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
+                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
+                         MATMUL_FUSED_RESID_ELF};
 
     std::vector<LayerRT> layers(kNLayer);
     for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {

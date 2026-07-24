@@ -111,6 +111,27 @@
  * ============================================================================ */
 #include "gpu.h"
 
+/* ---- compile-time build modes (add_gpu_kernel DEFINES; default = classic) --
+ * MM_FUSE selects the writeback epilog (tests/matmul_shared_cc/
+ * matmul_fused_params.h holds the full contract + host-side param block):
+ *   0 raw int32 C store (classic)     1 fused PLAIN requant -> int8
+ *   2 fused GELU chain -> int8        3 fused requant + resid_add16 -> int16
+ * In fused modes arg2 is the param-block base (not c_base) and arg3 packs
+ * M | sA<<16 | sB<<24 so the shift amounts stay warp-uniform-provable.
+ * MM_MT16 halves the per-warp sub-tile to 16(M)x32(N) (one M-row-group): the
+ * SM tile becomes 16*m_bands x 128, M % (16*m_bands) == 0, hot staging paths
+ * require num_warps >= 4 (host contract). Used for narrow-M shapes (the
+ * last-token-only lm_head) where 64-row padding wastes the tensor array. */
+#ifndef MM_FUSE
+#define MM_FUSE 0
+#endif
+#ifndef MM_MT16
+#define MM_MT16 0
+#endif
+#if MM_FUSE
+#include "matmul_fused_params.h"
+#endif
+
 #define GPU_NOINLINE static __attribute__((noinline))
 
 /* Cooperative FULL-LINE A staging: stage one 64-row x 128-K super-strip (all
@@ -139,6 +160,21 @@ GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
                             (((l >> 2) & 3u) << 8) +     /* k-tile-in-half: 256 */
                             ((l & 3u) << 2);             /* word in tile row */
     if (nw >= 4u) {                         /* n_blocks == 4 */
+#if MM_MT16
+        /* 16-row bands: the super-strip is 16*m_bands rows (32 at nw=8, 16 at
+         * nw=4), 4 contiguous rows per warp, mrg always 0. */
+        const uint32_t row0 = warp << 2;    /* super-strip rows [4w, 4w+4) */
+        uint32_t g = a_base + (m_row + row0) * k + kb + lane_g;
+        uint32_t d = dst + ((warp >> 2) << 12) +        /* band mb: 4096 */
+                     ((warp & 3u) << 6) + lane_d;       /* i0 = 4*(w&3): *16 */
+        __asm__("" : "+r"(g), "+r"(d));
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            gpu_shst(gpu_load_u32(g), d, 0);
+            g += k;
+            d += 16u;
+            __asm__("" : "+r"(g), "+r"(d));
+        }
+#else
         const uint32_t row0 = warp << 3;    /* super-strip rows [8w, 8w+8) */
         uint32_t g = a_base + (m_row + row0) * k + kb + lane_g;
         uint32_t d = dst + ((warp >> 2) << 12) +        /* band mb: 4096 */
@@ -151,10 +187,12 @@ GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
             d += 16u;
             __asm__("" : "+r"(g), "+r"(d));
         }
+#endif
         return;
     }
-    /* nw < 4u here (nw >= 4u returned above): m_bands == 1, 32 full-line rows. */
-    for (uint32_t grow = warp; grow < 32u; grow += nw) {
+    /* nw < 4u here (nw >= 4u returned above): m_bands == 1, 32 (16 at MM_MT16)
+     * full-line rows; grow < 16 keeps mrg 0, so the layout terms degenerate. */
+    for (uint32_t grow = warp; grow < (MM_MT16 ? 16u : 32u); grow += nw) {
         const uint32_t g = a_base + (m_row + grow) * k + kb + lane_g;
         const uint32_t d = dst + (((grow >> 4) & 1u) << 10) +
                            ((grow & 15u) << 4) + lane_d;
@@ -178,6 +216,22 @@ GPU_INLINE void mm_stage_a_half(uint32_t a_base, uint32_t m_row, uint32_t k,
     const uint32_t lane_d = (((l & 15u) >> 2) << 8) + ((l & 3u) << 2);
     const uint32_t lrow = l >> 4;
     if (nw >= 4u) {                         /* n_blocks == 4 */
+#if MM_MT16
+        /* 16-row bands (mrg always 0): warp stages rows [4q, 4q+4) of band mb
+         * as 2 half-line passes x 2 lrow rows. */
+        const uint32_t mb = warp >> 2;      /* band (0 or 1) */
+        const uint32_t q = warp & 3u;       /* 0..3 within band */
+        const uint32_t twok = k << 1;
+        uint32_t g = a_base + (m_row + (mb << 4) + (q << 2)) * k + kb + lane_g;
+        uint32_t d = dst + (mb << 12) + (((q << 2) + lrow) << 4) + lane_d;
+        __asm__("" : "+r"(g), "+r"(d));
+        for (uint32_t j = 0u; j < 2u; ++j) {
+            gpu_shst(gpu_load_u32(g), d, 0);
+            g += twok;
+            d += 32u;
+            __asm__("" : "+r"(g), "+r"(d));
+        }
+#else
         const uint32_t mb = warp >> 2;      /* band (0 or 1) */
         const uint32_t q = warp & 3u;       /* 0..3 within band */
         const uint32_t mrg = q >> 1;        /* M-row-group (0 or 1) */
@@ -192,11 +246,13 @@ GPU_INLINE void mm_stage_a_half(uint32_t a_base, uint32_t m_row, uint32_t k,
             d += 32u;
             __asm__("" : "+r"(g), "+r"(d));
         }
+#endif
         return;
     }
     /* nw < 4u here (nw >= 4u returned above), so n_blocks == nw and
-     * m_bands == nw / n_blocks == 1: one 16-row-pair band, 16 A-passes. */
-    const uint32_t total = 16u;
+     * m_bands == 1: one 16-row-pair band (8 row-pairs at MM_MT16, whose
+     * sr < 16 keeps the mrg term 0), 16 (8) A-passes. */
+    const uint32_t total = MM_MT16 ? 8u : 16u;
     for (uint32_t ap = warp; ap < total; ap += nw) {
         const uint32_t mb = ap >> 4;
         const uint32_t rp = ap & 15u;
@@ -293,20 +349,27 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
  * unrolled (NOT a C for-loop over the row offset): `row` must be a literal at
  * each gpu_tmemz/gpu_tmemrd site (gpu.h hardware-truth 4). The per-warp base
  * offset lives in the TMEM base register, so the literals here are just 0..31. */
-#define MM_TMEMZ_ALL32 do {                                                   \
+#define MM_TMEMZ_LO16 do {                                                    \
     gpu_tmemz(0);  gpu_tmemz(1);  gpu_tmemz(2);  gpu_tmemz(3);                \
     gpu_tmemz(4);  gpu_tmemz(5);  gpu_tmemz(6);  gpu_tmemz(7);                \
     gpu_tmemz(8);  gpu_tmemz(9);  gpu_tmemz(10); gpu_tmemz(11);               \
     gpu_tmemz(12); gpu_tmemz(13); gpu_tmemz(14); gpu_tmemz(15);               \
+} while (0)
+#if MM_MT16
+#define MM_TMEMZ_ALL32 MM_TMEMZ_LO16
+#else
+#define MM_TMEMZ_ALL32 do {                                                   \
+    MM_TMEMZ_LO16;                                                            \
     gpu_tmemz(16); gpu_tmemz(17); gpu_tmemz(18); gpu_tmemz(19);               \
     gpu_tmemz(20); gpu_tmemz(21); gpu_tmemz(22); gpu_tmemz(23);               \
     gpu_tmemz(24); gpu_tmemz(25); gpu_tmemz(26); gpu_tmemz(27);               \
     gpu_tmemz(28); gpu_tmemz(29); gpu_tmemz(30); gpu_tmemz(31);               \
 } while (0)
+#endif
 
 #define MM_EPILOG_ONE(ROW, C_PTR, C_STRIDE)                                   \
     gpu_store_u32((C_PTR), gpu_tmemrd(ROW)); (C_PTR) += (C_STRIDE)
-#define MM_EPILOG_ALL32(C_PTR, C_STRIDE) do {                                 \
+#define MM_EPILOG_LO16(C_PTR, C_STRIDE) do {                                  \
     MM_EPILOG_ONE(0,  (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(1,  (C_PTR), (C_STRIDE)); \
     MM_EPILOG_ONE(2,  (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(3,  (C_PTR), (C_STRIDE)); \
     MM_EPILOG_ONE(4,  (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(5,  (C_PTR), (C_STRIDE)); \
@@ -315,6 +378,12 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
     MM_EPILOG_ONE(10, (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(11, (C_PTR), (C_STRIDE)); \
     MM_EPILOG_ONE(12, (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(13, (C_PTR), (C_STRIDE)); \
     MM_EPILOG_ONE(14, (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(15, (C_PTR), (C_STRIDE)); \
+} while (0)
+#if MM_MT16
+#define MM_EPILOG_ALL32(C_PTR, C_STRIDE) MM_EPILOG_LO16((C_PTR), (C_STRIDE))
+#else
+#define MM_EPILOG_ALL32(C_PTR, C_STRIDE) do {                                 \
+    MM_EPILOG_LO16((C_PTR), (C_STRIDE));                                      \
     MM_EPILOG_ONE(16, (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(17, (C_PTR), (C_STRIDE)); \
     MM_EPILOG_ONE(18, (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(19, (C_PTR), (C_STRIDE)); \
     MM_EPILOG_ONE(20, (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(21, (C_PTR), (C_STRIDE)); \
@@ -324,6 +393,7 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
     MM_EPILOG_ONE(28, (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(29, (C_PTR), (C_STRIDE)); \
     MM_EPILOG_ONE(30, (C_PTR), (C_STRIDE)); MM_EPILOG_ONE(31, (C_PTR), (C_STRIDE)); \
 } while (0)
+#endif
 
 /* mm_tmemz is inlined (NO register operands — 32 immediate TMEMZ — so a call
  * boundary would only force the per-tile loop invariants to be saved/restored
@@ -332,9 +402,166 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
  * of kernel_main keeps it from perturbing the pinned (m,n)-walk state (measured:
  * inlining it raised the spill count and DRAM traffic). */
 GPU_INLINE void mm_tmemz(void) { MM_TMEMZ_ALL32; }
+#if !MM_FUSE
 GPU_NOINLINE void mm_epilog(uint32_t c_ptr, uint32_t c_row_stride) {
     MM_EPILOG_ALL32(c_ptr, c_row_stride);
 }
+#else
+/* ---- FUSED writeback epilogs (MM_FUSE modes; matmul_fused_params.h) --------
+ * The requant/GELU/residual math is applied per TMEMRD row readback in a
+ * NOINLINE epilog so none of its state is live across the K-round loop (the
+ * same isolation rationale as mm_epilog). The per-element core is itself a
+ * NOINLINE helper: the unrolled row sites stay small (TMEMRD + bias add +
+ * call + store) and the IMEM cost of the 64-bit multiply/shift/saturate chain
+ * is paid once, not 32 times. The math is copied VERBATIM from
+ * requant_epilog_kernel.c / resid_add16_kernel.c so the fused output is
+ * bit-identical to the standalone-launch composition. Shift amounts arrive
+ * via the packed arg3 (warp-uniform), so the 64-bit variable-shift lowering's
+ * internal branches prune; per-column bias/M are per-LANE data loaded once
+ * per output tile (amortized over the sub-tile's rows). */
+/* mulh via inline asm: at -O1 GCC lowers (int64)i32*(int64)i32 as a FULL
+ * 64x64 DImode multiply (4 MUL-unit ops) instead of the widening mul+mulh
+ * pair — on the single-slot 4-lane multiply unit (8-cycle occupancy per op)
+ * that doubles the epilog's MUL pressure. Forcing the high word through mulh
+ * pins every 64-bit product to exactly 2 MUL ops. */
+static inline int32_t mmf_mulh32(int32_t x, int32_t y) {
+    int32_t r;
+    __asm__("mulh %0, %1, %2" : "=r"(r) : "r"(x), "r"(y));
+    return r;
+}
+
+/* (int32)((x*y + (1<<(k-1))) >> k) on the widened 64-bit product — bit-
+ * identical to gpt2_model.py sra_round, BRANCH-FREE (the generic int64
+ * variable-shift lowering emits k>=32 branches the divergence pass would have
+ * to instrument inside a NOINLINE callee), and SPECIALIZED by the shift's
+ * compile-time-known side of 32 (the matmul_fused_params.h per-mode contract;
+ * host-asserted in run_block). Two variants:
+ *
+ *   _hi: k in [33,63]. The rounding constant 2^(k-1) and the kept result
+ *        bits live entirely in the HIGH product word: the low word can
+ *        neither carry nor contribute a kept bit, so the low multiply is
+ *        skipped outright — mulh + add + sra, ~4 ops.
+ *   _lo: k in [1,31]. Classic two-word funnel: round in the low word,
+ *        carry-propagate, (lo>>k)|(hi<<(32-k)), ~9 ops.
+ *
+ * All shift amounts are 32-bit with values in [0,31] — no branches. */
+static inline int32_t mmf_mul_sra_round_hi(int32_t x, int32_t y, uint32_t k) {
+    const int32_t hi = mmf_mulh32(x, y);
+    return (hi + (int32_t)(1u << (k - 33u))) >> (k - 32u);
+}
+static inline int32_t mmf_mul_sra_round_lo(int32_t x, int32_t y, uint32_t k) {
+    const uint32_t lo = (uint32_t)x * (uint32_t)y;
+    const int32_t hi = mmf_mulh32(x, y);
+    const uint32_t rnd = 1u << (k - 1u);
+    const uint32_t lo2 = lo + rnd;
+    const int32_t hi2 = hi + (int32_t)(lo2 < lo);
+    return (int32_t)((lo2 >> k) | ((uint32_t)hi2 << (32u - k)));
+}
+static inline int32_t mmf_smax(int32_t a, int32_t b) {
+    return (int32_t)gpu_select((uint32_t)(a > b), (uint32_t)a, (uint32_t)b);
+}
+static inline int32_t mmf_smin(int32_t a, int32_t b) {
+    return (int32_t)gpu_select((uint32_t)(a < b), (uint32_t)a, (uint32_t)b);
+}
+static inline int32_t mmf_sat8(int32_t v) {
+    return mmf_smax(mmf_smin(v, MMF_SAT8), -MMF_SAT8);
+}
+
+#if MM_FUSE == 1
+GPU_NOINLINE int32_t mmf_rq8(int32_t a, int32_t mcol, uint32_t sa) {
+    return mmf_sat8(mmf_mul_sra_round_hi(a, mcol, sa));
+}
+#elif MM_FUSE == 2
+GPU_NOINLINE int32_t mmf_gelu8(int32_t a, int32_t mcol, int32_t gm,
+                               uint32_t s1, uint32_t s2) {
+    /* pre-GELU requant to Q4.11 (per-column M, shared s1). */
+    const int32_t x411 = mmf_mul_sra_round_lo(a, mcol, s1);
+    const int32_t xclip =
+        mmf_smin(mmf_smax(x411, MMF_GELU_CLIP_LO), MMF_GELU_CLIP_HI);
+    const int32_t gel = (int32_t)gpu_gelu((uint32_t)xclip);
+    /* Branchless |x|>=16 passthrough via sign-shift AND masks (the 2b lesson:
+     * a zero-arm gpu_select re-branchifies). */
+    const int32_t hi_mask = ~((x411 - MMF_GELU_BOUND) >> 31);
+    const int32_t lo_mask = (x411 + (MMF_GELU_BOUND - 1)) >> 31;
+    const int32_t gout = (x411 & hi_mask) | (gel & ~(hi_mask | lo_mask));
+    return mmf_sat8(mmf_mul_sra_round_hi(gout, gm, s2));
+}
+#elif MM_FUSE == 3
+static inline int32_t mmf_sat16(int32_t v) {
+    return mmf_smax(mmf_smin(v, MMF_SAT16), -MMF_SAT16);
+}
+GPU_NOINLINE int32_t mmf_resid16(int32_t a, int32_t mcol, uint32_t sa,
+                                 int32_t h, int32_t m16h, int32_t m16a,
+                                 uint32_t sb) {
+    const int32_t y8 = mmf_sat8(mmf_mul_sra_round_hi(a, mcol, sa));
+    const int32_t acc = mmf_mul_sra_round_lo(h, m16h, sb) +
+                        mmf_mul_sra_round_lo(y8, m16a, sb);
+    return mmf_sat16(acc);
+}
+#endif
+
+/* Fused epilog for the warp's sub-tile: (row0, col0) is the sub-tile origin in
+ * the output, n the row stride. TMEMRD's auto-interlock drains the warp's
+ * still-in-flight last TMMA batch before the first row is read. */
+GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
+                                  uint32_t n, uint32_t m_pack) {
+    const uint32_t sa = (m_pack >> MMF_SHIFT_A_LSB) & MMF_SHIFT_MASK;
+    const uint32_t sb = m_pack >> MMF_SHIFT_B_LSB;
+    const uint32_t col = col0 + gpu_lane_id();
+    const uint32_t y_base = gpu_load_u32(params + MMF_PARAM_Y);
+    const int32_t bias =
+        (int32_t)gpu_load_u32(gpu_load_u32(params + MMF_PARAM_BIAS) + col * 4u);
+    const int32_t mcol =
+        (int32_t)gpu_load_u32(gpu_load_u32(params + MMF_PARAM_M) + col * 4u);
+#if MM_FUSE == 1
+    (void)sb;
+    uint32_t y_ptr = y_base + row0 * n + col;
+    const uint32_t stride = n;
+#define MMF_ONE(R) do {                                                       \
+    const int32_t a_ = (int32_t)gpu_tmemrd(R) + bias;                          \
+    *(volatile int8_t*)(uintptr_t)y_ptr = (int8_t)mmf_rq8(a_, mcol, sa);       \
+    y_ptr += stride;                                                           \
+} while (0)
+#elif MM_FUSE == 2
+    const int32_t gm =
+        (int32_t)gpu_load_u32(gpu_load_u32(params + MMF_PARAM_GM) + col * 4u);
+    uint32_t y_ptr = y_base + row0 * n + col;
+    const uint32_t stride = n;
+#define MMF_ONE(R) do {                                                       \
+    const int32_t a_ = (int32_t)gpu_tmemrd(R) + bias;                          \
+    *(volatile int8_t*)(uintptr_t)y_ptr =                                      \
+        (int8_t)mmf_gelu8(a_, mcol, gm, sa, sb);                               \
+    y_ptr += stride;                                                           \
+} while (0)
+#elif MM_FUSE == 3
+    const uint32_t h_base = gpu_load_u32(params + MMF_PARAM_H);
+    const int32_t m16h = (int32_t)gpu_load_u32(params + MMF_PARAM_M16H);
+    const int32_t m16a = (int32_t)gpu_load_u32(params + MMF_PARAM_M16A);
+    uint32_t h_ptr = h_base + (row0 * n + col) * 2u;
+    uint32_t y_ptr = y_base + (row0 * n + col) * 2u;
+    const uint32_t stride = n * 2u;
+#define MMF_ONE(R) do {                                                       \
+    const int32_t a_ = (int32_t)gpu_tmemrd(R) + bias;                          \
+    const int32_t h_ = *(volatile int16_t*)(uintptr_t)h_ptr;                   \
+    *(volatile int16_t*)(uintptr_t)y_ptr =                                     \
+        (int16_t)mmf_resid16(a_, mcol, sa, h_, m16h, m16a, sb);                \
+    h_ptr += stride;                                                           \
+    y_ptr += stride;                                                           \
+} while (0)
+#endif
+    MMF_ONE(0);  MMF_ONE(1);  MMF_ONE(2);  MMF_ONE(3);
+    MMF_ONE(4);  MMF_ONE(5);  MMF_ONE(6);  MMF_ONE(7);
+    MMF_ONE(8);  MMF_ONE(9);  MMF_ONE(10); MMF_ONE(11);
+    MMF_ONE(12); MMF_ONE(13); MMF_ONE(14); MMF_ONE(15);
+#if !MM_MT16
+    MMF_ONE(16); MMF_ONE(17); MMF_ONE(18); MMF_ONE(19);
+    MMF_ONE(20); MMF_ONE(21); MMF_ONE(22); MMF_ONE(23);
+    MMF_ONE(24); MMF_ONE(25); MMF_ONE(26); MMF_ONE(27);
+    MMF_ONE(28); MMF_ONE(29); MMF_ONE(30); MMF_ONE(31);
+#endif
+#undef MMF_ONE
+}
+#endif  /* MM_FUSE */
 
 /* One M-row-group's k-tiles for the warp's sub-tile: 4 k-tiles, LO/HI per tile
  * (8 TMMAs). A tile kt at A_BUF + kt*256; B tile-pair kt at B_BUF + kt*512
@@ -342,12 +569,17 @@ GPU_NOINLINE void mm_epilog(uint32_t c_ptr, uint32_t c_row_stride) {
  * warp's TMMAs reading its own just-staged tiles rely on same-warp issue
  * order. */
 /* The per-round TMMA batch a warp issues into the orchestrator FIFO: two
- * MM_TMMA8 invocations (row-groups 0 and 16) = 16 TMMAs. It is exactly the
+ * MM_TMMA8 invocations (row-groups 0 and 16) = 16 TMMAs (one invocation = 8 at
+ * MM_MT16, whose sub-tile is a single row-group). It is exactly the
  * gpu_twait_group threshold in the round loop: waiting for the counter to fall
  * to MM_TMMA_BATCH retires everything the warp issued BEFORE this round's batch
  * (the prior round's 16 TMMAs, and on the first round the 32 tile-start TMEMZs)
  * while this round's 16 stay in flight. Tie any change to the MM_TMMA8 count. */
+#if MM_MT16
+#define MM_TMMA_BATCH 8u
+#else
 #define MM_TMMA_BATCH 16u
+#endif
 
 #define MM_TMMA8(A_BUF, B_BUF, TROW) do {                                     \
     gpu_tmma_lo((A_BUF),        (B_BUF),          (TROW));                     \
@@ -370,7 +602,8 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
     const uint32_t m_bands = nw / n_blocks;
     const uint32_t mb = w / n_blocks;
     const uint32_t nb = w - mb * n_blocks;
-    const uint32_t m_t = m_bands << 5;                   /* SM tile M = 32*m_bands */
+    /* SM tile M = 32*m_bands (16*m_bands at MM_MT16). */
+    const uint32_t m_t = m_bands << (MM_MT16 ? 4 : 5);
     const uint32_t n_t = n_blocks << 5;                  /* SM tile N = 32*n_blocks */
 
     /* Set-once TMEM base: the ONLY inter-warp branch. Warp w's 32-row output
@@ -396,7 +629,14 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
     register uint32_t a_base asm("s1") = a_base_a;
     register uint32_t b_base asm("s2") = b_base_a;
     register uint32_t c_base asm("s3") = c_base_a;
+#if MM_FUSE
+    /* Fused modes pack M | sA<<16 | sB<<24 into arg3 (matmul_fused_params.h);
+     * the walk uses the unpacked M, the epilog re-derives the shifts from the
+     * original packed arg (still warp-uniform) at its cold call site. */
+    register uint32_t m      asm("s4") = m_a & MMF_M_MASK;
+#else
     register uint32_t m      asm("s4") = m_a;
+#endif
     register uint32_t n      asm("s5") = n_a;
     register uint32_t k      asm("s6") = k_a;
     register uint32_t m_row  asm("s7");
@@ -513,7 +753,9 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                 const uint32_t b_cur =
                     16384u + (b_off ^ ((kb & 64u) << 7));
                 MM_TMMA8(a_cur,          b_cur, 0);
+#if !MM_MT16
                 MM_TMMA8(a_cur + 1024u,  b_cur, 16);
+#endif
                 gpu_twait_group(MM_TMMA_BATCH);  /* batch r queued; batch r-1 done */
                 __syncthreads();  /* BARRIER_drain: ALL warps' batch r-1 done */
                 if (kb + 64u < k) {
@@ -551,9 +793,14 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                 }
             }
 
-            mm_epilog(c_base + ((m_row + (mb << 5)) * n + n_col + (nb << 5) +
-                                gpu_lane_id()) * 4u,
+#if MM_FUSE
+            mm_epilog_fused(c_base, m_row + (mb << (MM_MT16 ? 4 : 5)),
+                            n_col + (nb << 5), n, m_a);
+#else
+            mm_epilog(c_base + ((m_row + (mb << (MM_MT16 ? 4 : 5))) * n +
+                                n_col + (nb << 5) + gpu_lane_id()) * 4u,
                       n << 2);
+#endif
             /* Advance the continuity phase for the next tile: A by S&1 (odd
              * super-strip count flips the A parity sequence), B by R&1 — the
              * same a_ph/b_ph used to build the cross-tile a_dst/b_dst above, so

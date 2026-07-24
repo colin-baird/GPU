@@ -74,13 +74,34 @@ add_gpu_kernel(resid_add16_synth_cc_kernel
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
     DEFINES RA_COLS=128u RA_CHUNKS=4u)
 
+# FUSED-EPILOG matmul variants (same matmul_shared source; MM_FUSE selects the
+# writeback epilog per tests/matmul_shared_cc/matmul_fused_params.h). These
+# replace the standalone requant_epilog / resid_add16 launches in the prefill
+# chain, applying the epilog math directly to the TMEMRD readback — deleting
+# the int32-C DRAM round trip and hiding the elementwise work in the matmul's
+# idle issue slots. Same -O1 / spill rationale as matmul_shared_cc_kernel.
+add_gpu_kernel(matmul_fused_plain_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=1)
+add_gpu_kernel(matmul_fused_gelu_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=2)
+add_gpu_kernel(matmul_fused_resid_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=3)
+
 # The bench reuses the same six block-stage ELFs as gpt2_block_cc, plus the two
 # synth variants above. It builds only when every required kernel target exists
 # (a weights-free checkout still configures cleanly; --real SKIPs at runtime).
 set(_gpt2_prefill_needed
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel
-    resid_add16_cc_kernel layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel)
+    resid_add16_cc_kernel layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
+    matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
+    matmul_fused_resid_cc_kernel matmul_shared_mt16_cc_kernel)
 set(_gpt2_prefill_ok TRUE)
 foreach(_t ${_gpt2_prefill_needed})
     if(NOT TARGET ${_t})
@@ -106,6 +127,10 @@ if(_gpt2_prefill_ok)
         RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
         LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
         RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}"
+        MATMUL_FUSED_PLAIN_ELF="${matmul_fused_plain_cc_kernel_ELF}"
+        MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
+        MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
+        MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
         SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
         GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)

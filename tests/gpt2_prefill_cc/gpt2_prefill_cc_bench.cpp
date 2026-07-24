@@ -197,7 +197,9 @@ int run_real(const Options& opt) {
                          kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
                          kFc2C, kMlpOut, kAttnParams, kRqParams};
     const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
-                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF};
+                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
+                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
+                         MATMUL_FUSED_RESID_ELF};
 
     std::vector<Agg> layer_agg(kNLayer);
     Agg total;
@@ -254,14 +256,21 @@ int run_real(const Options& opt) {
               << (lnf_mism == 0 ? "BIT-EXACT vs ln_f golden" : "MISMATCH") << "\n";
     if (lnf_mism != 0) return kExitMismatch;
 
-    // lm_head: raw int32 logits (sep_lm; NO requant). M=T, N=vocab_pad, K=C.
-    do_launch(model, config, MATMUL_SHARED_ELF, {kLnf, kLmWt, kLmC, kT, kVocabPad, kC},
+    // lm_head: raw int32 logits (sep_lm; NO requant). Only the LAST token's
+    // logits row is consumed, so when the warp grid supports it (nw >= 4) use
+    // the MM_MT16 narrow-M build (16-row sub-tiles) over the last 32 ln_f rows:
+    // M pads to 32 instead of 64, halving the padded lm_head tensor work.
+    const bool narrow_lm = opt.num_warps >= 4u;
+    const uint32_t lm_m = narrow_lm ? 32u : kT;
+    const uint32_t lm_a = kLnf + (kT - lm_m) * kC;
+    do_launch(model, config, narrow_lm ? MATMUL_MT16_ELF : MATMUL_SHARED_ELF,
+              {lm_a, kLmWt, kLmC, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, lm_agg, "lm_head");
     if (g_failed) return kExitIncomplete;
     std::cout << "  lm_head: cycles=" << lm_agg.cycles << "\n";
 
     // Compare the LAST token's first vocab_true int32 logits bit-exact.
-    const uint32_t last_row = (kT - 1u) * kVocabPad;
+    const uint32_t last_row = (lm_m - 1u) * kVocabPad;
     const int32_t* gl = reinterpret_cast<const int32_t*>(g_logits.data());
     uint32_t logit_mism = 0;
     for (uint32_t v = 0; v < kVocabTrue; ++v) {
@@ -429,7 +438,10 @@ int run_synth(const Options& opt) {
     using gpt2_synth::gen_wt;
 
     // Shifts / attention constants (self-consistent: golden mirrors kernel).
-    const uint32_t kLnS = 30, kQkvS = 22, kProjS = 22, kFc1S = 20, kGeluS = 20, kFc2S = 22;
+    // qkv/proj/fc2/gelu shifts sit in the fused-epilog hi range [33,63] and
+    // fc1 in the lo range [1,31] (matmul_fused_params.h contract), mirroring
+    // the real manifest ranges; the golden composes with the same constants.
+    const uint32_t kLnS = 30, kQkvS = 33, kProjS = 33, kFc1S = 20, kGeluS = 33, kFc2S = 33;
     const uint32_t kEps = 0;
     const int32_t kScoreM = 1632463904; const uint32_t kScoreS = 30, kCtxS = 45;
     const int32_t kResid1H = 1077045, kResid1A = 1077748313; const uint32_t kResid1S = 22;
@@ -534,7 +546,9 @@ int run_synth(const Options& opt) {
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
     const ChainElfs elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
-                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF};
+                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF,
+                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
+                         MATMUL_FUSED_RESID_ELF};
     Agg total;
     for (uint32_t L = 0; L < NL; ++L) {
         LayerRT Lr{

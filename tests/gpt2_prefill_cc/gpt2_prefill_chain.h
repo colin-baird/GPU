@@ -28,6 +28,7 @@
 #include "gpu_sim/stats.h"
 
 #include "../common/launch_sequencer.h"
+#include "../matmul_shared_cc/matmul_fused_params.h"
 #include "attention_head_params.h"
 #include "requant_epilog_params.h"
 
@@ -203,6 +204,15 @@ struct BlockBufs {
 struct BlockDims { uint32_t C, QKV_N, FF, T, n_head, hd; };
 struct ChainElfs {
     std::string ln, attn, matmul, rq_plain, rq_gelu, resid;
+    // FUSED-EPILOG matmul variants (MM_FUSE builds of matmul_shared;
+    // matmul_fused_params.h). When mm_fplain is non-empty, run_block uses the
+    // fused chain: qkv -> mm_fplain (matmul+requant, int8 out), proj/fc2 ->
+    // mm_fresid (matmul+requant+resid_add16, int16 out; the int8 delta is not
+    // materialized), fc1 -> mm_fgelu (matmul+GELU chain, int8 out) — deleting
+    // the standalone epilog/resid launches and the int32-C round trips. The
+    // classic fields above remain for the unfused chain (and gpt2_block_cc's
+    // stage-granular gating).
+    std::string mm_fplain, mm_fgelu, mm_fresid;
 };
 
 // Optional post-qkv-requant hook (see header comment). Invoked once per layer,
@@ -218,6 +228,13 @@ inline bool do_launch(FunctionalModel& model, SimConfig& config, const std::stri
     const LaunchStep step{elf, args, max_cycles};
     const LaunchResult lr = run_launch(model, config, step);
     agg.add(lr, c);
+    if (std::getenv("GPT2_STAGE_CYCLES") != nullptr) {
+        std::cerr << "    [stage] " << stage << ": " << lr.cycles << " cyc, "
+                  << lr.stats.total_instructions_issued << " issued, tile "
+                  << lr.stats.tensor_tile_cycles << ", mul_busy "
+                  << lr.stats.mul_stats.busy_cycles << ", sfu_busy "
+                  << lr.stats.sfu_stats.busy_cycles << "\n";
+    }
     if (!lr.completed || lr.panicked) {
         std::cerr << "  stage '" << stage << "': kernel "
                   << (lr.panicked ? "panicked" : "did not complete") << "\n";
@@ -240,18 +257,63 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
         mem.write32(b.rq_params + RQ_PARAM_M, m);
         mem.write32(b.rq_params + RQ_PARAM_GELU_M, gm);
     };
+    // Fused-epilog matmul plumbing (matmul_fused_params.h): the param block
+    // reuses b.rq_params (both layouts fit kParam; a launch reads it once).
+    // GPT2_NO_FUSE=1 forces the classic unfused chain for A/B measurement.
+    const bool fused =
+        !elf.mm_fplain.empty() && std::getenv("GPT2_NO_FUSE") == nullptr;
+    auto write_mmf = [&](uint32_t y, uint32_t bias, uint32_t m, uint32_t gm,
+                         uint32_t h, int32_t m16h, int32_t m16a) {
+        mem.write32(b.rq_params + MMF_PARAM_Y, y);
+        mem.write32(b.rq_params + MMF_PARAM_BIAS, bias);
+        mem.write32(b.rq_params + MMF_PARAM_M, m);
+        mem.write32(b.rq_params + MMF_PARAM_GM, gm);
+        mem.write32(b.rq_params + MMF_PARAM_H, h);
+        mem.write32(b.rq_params + MMF_PARAM_M16H, static_cast<uint32_t>(m16h));
+        mem.write32(b.rq_params + MMF_PARAM_M16A, static_cast<uint32_t>(m16a));
+    };
+    // hi: shift must be in [33,63] (high-word specialization); lo: [1,31]
+    // (two-word funnel) — the matmul_fused_params.h per-mode contract.
+    auto sh_hi = [](uint32_t s, const char* what) {
+        if (s < MMF_SHIFT_HI_MIN || s > 63u) {
+            throw std::runtime_error(std::string("fused-epilog shift ") + what +
+                                     " violates the [33,63] contract");
+        }
+        return s;
+    };
+    auto sh_lo = [](uint32_t s, const char* what) {
+        if (s < 1u || s > MMF_SHIFT_LO_MAX) {
+            throw std::runtime_error(std::string("fused-epilog shift ") + what +
+                                     " violates the [1,31] contract");
+        }
+        return s;
+    };
+    auto mmf_pack = [](uint32_t m, uint32_t sa, uint32_t sb) {
+        if (m > MMF_M_MASK || sa > MMF_SHIFT_MASK || sb > MMF_SHIFT_MASK) {
+            throw std::runtime_error("mmf_pack: M/shift out of packed-arg range");
+        }
+        return m | (sa << MMF_SHIFT_A_LSB) | (sb << MMF_SHIFT_B_LSB);
+    };
 
     // 1 ln1: resid_cur(i16) -> post_ln(i8)
     do_launch(model, config, elf.ln,
               {b.resid_cur, b.post_ln, L.ln1_mln, L.ln1_bq, L.ln1_s, L.ln1_eps},
               opt.max_cycles, Cls::LN, agg, "ln1");
-    // 2 qkv matmul: post_ln . qkvW -> qkvC(i32)
-    do_launch(model, config, elf.matmul, {b.post_ln, L.qkv_wt, b.qkvC, T, QKV_N, C},
-              opt.max_cycles, Cls::Matmul, agg, "qkv matmul");
-    // 3 qkv requant -> qkv(i8)
-    write_rq(L.qkv_bias, L.qkv_m, 0);
-    do_launch(model, config, elf.rq_plain, {b.qkvC, b.qkv, b.rq_params, QKV_N, L.qkv_s, 0},
-              opt.max_cycles, Cls::Epilog, agg, "qkv requant");
+    if (fused) {
+        // 2+3 fused qkv matmul+requant: post_ln . qkvW -> qkv(i8)
+        write_mmf(b.qkv, L.qkv_bias, L.qkv_m, 0, 0, 0, 0);
+        do_launch(model, config, elf.mm_fplain,
+                  {b.post_ln, L.qkv_wt, b.rq_params, mmf_pack(T, sh_hi(L.qkv_s, "qkv_s"), 0), QKV_N, C},
+                  opt.max_cycles, Cls::Matmul, agg, "qkv matmul+requant");
+    } else {
+        // 2 qkv matmul: post_ln . qkvW -> qkvC(i32)
+        do_launch(model, config, elf.matmul, {b.post_ln, L.qkv_wt, b.qkvC, T, QKV_N, C},
+                  opt.max_cycles, Cls::Matmul, agg, "qkv matmul");
+        // 3 qkv requant -> qkv(i8)
+        write_rq(L.qkv_bias, L.qkv_m, 0);
+        do_launch(model, config, elf.rq_plain, {b.qkvC, b.qkv, b.rq_params, QKV_N, L.qkv_s, 0},
+                  opt.max_cycles, Cls::Epilog, agg, "qkv requant");
+    }
     // qkv HOOK: bufs.qkv now holds int8 Q|K|V for all T rows (decode K/V harvest).
     if (after_qkv) after_qkv();
     // 4 attention x n_head: qkv -> ctx(i8)
@@ -279,23 +341,48 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
             }
         }
     }
-    // 5 proj matmul: ctx . projW -> projC(i32)
-    do_launch(model, config, elf.matmul, {b.ctx, L.proj_wt, b.projC, T, C, C},
-              opt.max_cycles, Cls::Matmul, agg, "proj matmul");
-    // 6 proj requant -> attn_out(i8)
-    write_rq(L.proj_bias, L.proj_m, 0);
-    do_launch(model, config, elf.rq_plain, {b.projC, b.attn_out, b.rq_params, C, L.proj_s, 0},
-              opt.max_cycles, Cls::Epilog, agg, "proj requant");
-    // 7 resid add 1: resid_cur + attn_out -> resid1(i16)
-    do_launch(model, config, elf.resid,
-              {b.resid_cur, b.attn_out, b.resid1,
-               static_cast<uint32_t>(L.resid1_m16h), static_cast<uint32_t>(L.resid1_m16a),
-               L.resid1_s16},
-              opt.max_cycles, Cls::Resid, agg, "resid1");
+    if (fused) {
+        // 5+6+7 fused proj matmul+requant+resid1: ctx . projW (+resid_cur
+        // carry) -> resid1(i16); the int8 delta is not materialized.
+        write_mmf(b.resid1, L.proj_bias, L.proj_m, 0,
+                  b.resid_cur, L.resid1_m16h, L.resid1_m16a);
+        do_launch(model, config, elf.mm_fresid,
+                  {b.ctx, L.proj_wt, b.rq_params, mmf_pack(T, sh_hi(L.proj_s, "proj_s"), sh_lo(L.resid1_s16, "resid1_s16")), C, C},
+                  opt.max_cycles, Cls::Matmul, agg, "proj matmul+requant+resid1");
+    } else {
+        // 5 proj matmul: ctx . projW -> projC(i32)
+        do_launch(model, config, elf.matmul, {b.ctx, L.proj_wt, b.projC, T, C, C},
+                  opt.max_cycles, Cls::Matmul, agg, "proj matmul");
+        // 6 proj requant -> attn_out(i8)
+        write_rq(L.proj_bias, L.proj_m, 0);
+        do_launch(model, config, elf.rq_plain, {b.projC, b.attn_out, b.rq_params, C, L.proj_s, 0},
+                  opt.max_cycles, Cls::Epilog, agg, "proj requant");
+        // 7 resid add 1: resid_cur + attn_out -> resid1(i16)
+        do_launch(model, config, elf.resid,
+                  {b.resid_cur, b.attn_out, b.resid1,
+                   static_cast<uint32_t>(L.resid1_m16h), static_cast<uint32_t>(L.resid1_m16a),
+                   L.resid1_s16},
+                  opt.max_cycles, Cls::Resid, agg, "resid1");
+    }
     // 8 ln2: resid1 -> post_ln(i8)
     do_launch(model, config, elf.ln,
               {b.resid1, b.post_ln, L.ln2_mln, L.ln2_bq, L.ln2_s, L.ln2_eps},
               opt.max_cycles, Cls::LN, agg, "ln2");
+    if (fused) {
+        // 9+10 fused fc1 matmul+GELU chain: post_ln . fc1W -> gelu(i8)
+        write_mmf(b.gelu, L.fc1_bias, L.fc1_m, L.gelu_m, 0, 0, 0);
+        do_launch(model, config, elf.mm_fgelu,
+                  {b.post_ln, L.fc1_wt, b.rq_params, mmf_pack(T, sh_lo(L.fc1_s, "fc1_s"), sh_hi(L.gelu_s, "gelu_s")), FF, C},
+                  opt.max_cycles, Cls::Matmul, agg, "fc1 matmul+gelu");
+        // 11+12+13 fused fc2 matmul+requant+resid2: gelu . fc2W (+resid1
+        // carry) -> resid_cur(i16) [next layer input]
+        write_mmf(b.resid_cur, L.fc2_bias, L.fc2_m, 0,
+                  b.resid1, L.resid2_m16h, L.resid2_m16a);
+        do_launch(model, config, elf.mm_fresid,
+                  {b.gelu, L.fc2_wt, b.rq_params, mmf_pack(T, sh_hi(L.fc2_s, "fc2_s"), sh_lo(L.resid2_s16, "resid2_s16")), C, FF},
+                  opt.max_cycles, Cls::Matmul, agg, "fc2 matmul+requant+resid2");
+        return;
+    }
     // 9 fc1 matmul: post_ln . fc1W -> fc1C(i32)
     do_launch(model, config, elf.matmul, {b.post_ln, L.fc1_wt, b.fc1C, T, FF, C},
               opt.max_cycles, Cls::Matmul, agg, "fc1 matmul");

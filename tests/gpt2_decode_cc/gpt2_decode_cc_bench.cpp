@@ -254,7 +254,9 @@ int run_real(const Options& opt) {
                          kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
                          kFc2C, kMlpOut, kAttnParams, kRqParams};
     const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
-                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF};
+                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
+                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
+                         MATMUL_FUSED_RESID_ELF};
 
     uint32_t total_mism = 0;
     uint64_t total_cycles = emb_agg.cycles;
@@ -363,7 +365,10 @@ int run_synth(const Options& opt) {
 
     // --- deterministic synthetic weights + constants (shared generators) ---
     using namespace gpt2_synth;
-    const uint32_t kLnS = 30, kQkvS = 22, kProjS = 22, kFc1S = 20, kGeluS = 20, kFc2S = 22;
+    // qkv/proj/fc2/gelu shifts sit in the fused-epilog hi range [33,63] and
+    // fc1 in the lo range [1,31] (matmul_fused_params.h contract), mirroring
+    // the real manifest ranges; the golden composes with the same constants.
+    const uint32_t kLnS = 30, kQkvS = 33, kProjS = 33, kFc1S = 20, kGeluS = 33, kFc2S = 33;
     const uint32_t kEps = 0;
     const int32_t kScoreM = 1632463904; const uint32_t kScoreS = 30, kCtxS = 45;
     const int32_t kResid1H = 1077045, kResid1A = 1077748313; const uint32_t kResid1S = 22;
@@ -461,7 +466,9 @@ int run_synth(const Options& opt) {
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
     const ChainElfs elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
-                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF};
+                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF,
+                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
+                         MATMUL_FUSED_RESID_ELF};
     uint64_t total_cycles = 0;
     for (uint32_t L = 0; L < NL; ++L) {
         LayerRT Lr{
