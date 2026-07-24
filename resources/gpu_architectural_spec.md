@@ -457,7 +457,21 @@ The `TENSOR` unit is the tensor orchestrator: a single FIFO of queued TMEM-writi
 
 - **Weight load via row broadcast.** A weight tile's 16 rows are presented on a shared bus to all 16 array rows, one row latched per cycle via per-row enables — 16 cycles to load a tile.
 - **Diagonal wavefront, double-buffered weights.** Each PE holds two weight slots; as the diagonal activation wavefront passes a PE, it switches from the front buffer to the back buffer. Tile *n+1*'s weights can stream into the back buffer while tile *n*'s activations are still streaming through the front buffer — **bubble-free back-to-back tiles** for consecutive `TMMA`s (no idle cycles between tiles in steady state).
-- **SMEM stream channels.** A `TMMA`'s weight stream occupies SMEM channels 16–31 at 16 B/cyc; its activation stream occupies channels 0–15 at 16 B/cyc. The activation stream starts **1 cycle after** the weight stream starts, subject to the *previous* `TMMA`'s activation stream having finished (activation streams of consecutive `TMMA`s do not overlap; weight streams of consecutive `TMMA`s run back-to-back, feeding the double buffer).
+- **SMEM stream cadence.** A `TMMA`'s weight stream and its activation stream each read **one tile row per cycle** (`tensor_array_dim` bytes = 16 B/cyc at the default geometry) from the scratchpad's read ports. The activation stream starts **1 cycle after** the weight stream starts, subject to the *previous* `TMMA`'s activation stream having finished (activation streams of consecutive `TMMA`s do not overlap; weight streams of consecutive `TMMA`s run back-to-back, feeding the double buffer). Which **banks** those reads land on is governed by the operand contract below, not by any fixed channel assignment.
+
+##### Operand bank contract (C1–C3)
+
+The streamer reads the scratchpad through the same 32-bank structure as `SHLD`/`SHST` (`bank = (byte_addr >> 2) & (banks − 1)`, §5.7), so its per-cycle read set is subject to the same bank rules. Unlike `SHLD`/`SHST`, however, **a conflict cannot be absorbed as extra cycles**: the systolic array streams on a fixed cadence and has no backpressure path — once a tile's weight stream starts, a PE column expects its byte on a specific cycle, and there is no mechanism to stall the diagonal wavefront mid-tile. Conflict-free operand placement is therefore a **contract on software**, not a cost the hardware absorbs:
+
+- **C1 — Alignment.** Both `TMMA` operand bases are `tensor_array_dim`-byte (tile-row) aligned; a `TMEMLD` base is word aligned. An unaligned base makes a row read straddle two bank groups, which both guarantees collisions and defeats static analysis.
+- **C2 — Inter-stream disjointness.** The weight and activation streams must never contend for a bank in the same cycle. Under a contiguous tile layout each cycle's read is an aligned 4-word group whose bank quad is `((base >> 4) + c) & 7`; the cycle index `c` cancels between the two streams (the activation stream's one-cycle skew is exactly compensated by its one-lower row index), leaving the **static** condition: the two streams collide on every overlapped cycle iff `((a_base >> 4) − (b_base >> 4)) & 7 == 1`, and never otherwise. (Two operand tiles that *overlap* read identical words, which broadcast-merge into a single bank access rather than conflicting.)
+- **C3 — Intra-stream freedom from conflict.** One stream's own words in a single cycle occupy distinct banks. Automatic for a contiguous aligned tile row (4 consecutive words = 4 distinct banks); it becomes a real obligation only if tile rows are ever stored non-contiguously.
+
+All three are decidable at issue from the two operand registers alone — no data-dependent state, no lookahead — so enforcement costs a comparator.
+
+**No bank-range guarantee.** The hardware promises **nothing** about *which* banks an operand occupies. Software may place tiles anywhere satisfying C1–C3. (An earlier revision of this section asserted a fixed split — weights on channels 16–31, activations on 0–15. That is unachievable and has been withdrawn: a 256-B tile walked linearly at 16 B/cyc spans two full 128-B bank rows, so it necessarily touches all 32 banks; confining a stream to half the banks would require strided tile storage at double the footprint.)
+
+The performance model implements C1–C3 as an observation-only check (`analyze_stream_banks()`; the `tensor_stream_*` counters in `resources/trace_and_perf_counters.md`), which shares its bank arithmetic with `bank_conflict_degree()` so the streamer and the `SharedMemoryUnit` cannot drift.
 
 **Timing constants (pinned).** Let `a_start` be the cycle the activation stream begins (1 cycle after the weight stream begins). Activation row `i` enters the array at `a_start + i`; output row `i` commits to TMEM at `(a_start + i) + tensor_array_dim + 1`. From an idle array (`tensor_array_dim = 16`):
 
@@ -478,7 +492,9 @@ So first-tile fill to first completion is **33 cycles** from idle. In **steady s
 
 **`TENSOR` is a canonical frozen unit.** `TENSOR` is added to the set of units whose `commit()` gates on the global writeback stall (§4.7): on a stalled cycle, stream slot advancement pauses and no completion fires, so the cycle re-evaluates identically once the stall clears — the same `seed_next()`/gated-`commit()` discipline as `ALU`/`MULTIPLY`/`DIVIDE`/`SFU`/`LDST`.
 
-**SMEM streamer.** The orchestrator's streamer performs all SMEM reads for `TMMA` weight/activation streams and `TMEMLD` bursts; address generation is internal to the streamer (base + 16 B × cycle for tile streams, one 32-word burst for `TMEMLD`). While any stream or burst is active, the streamer owns the scratchpad banks' **read ports** exclusively — `SHLD` waits, while `SHST` drains concurrently on the write ports under the default dual-port banks — see §5.7 for the full ownership/arbitration contract with the `SharedMemoryUnit`.
+**SMEM streamer.** The orchestrator's streamer performs all SMEM reads for `TMMA` weight/activation streams and `TMEMLD` bursts; address generation is internal to the streamer (base + `tensor_array_dim` B × cycle for tile streams, one 32-word burst for `TMEMLD`) and takes its bases from the instruction's operands, so the **operand bank contract C1–C3 above is the software-side obligation that keeps those reads conflict-free**. While any stream or burst is active, the streamer owns the scratchpad banks' **read ports** exclusively — `SHLD` waits, while `SHST` drains concurrently on the write ports under the default dual-port banks — see §5.7 for the full ownership/arbitration contract with the `SharedMemoryUnit`.
+
+Note the streamer's read *bandwidth* is well under what the grant reserves: two streams × one tile row/cycle = 8 words/cycle of the 32 the banks can supply. The exclusive read-port grant is an arbitration simplification (§5.7), not a bandwidth requirement.
 
 ### 4.7 Writeback
 
@@ -872,7 +888,7 @@ The two backends share `MemoryResponse` semantics so the cache code is agnostic 
 
 ### 5.7 Shared Memory / Scratchpad
 
-A small **per-SM scratchpad** backs the `SHLD` / `SHST` instructions (§2.4) and is also the sole input source for the tensor core's `TMMA`/`TMEMLD` operations (§2.2, §4.6.1). It is on-chip BRAM with no MSHRs, no external-memory path, and no coherence hardware -- a pure low-latency banked SRAM staging area for tiled compute (matmul tiles, softmax staging, etc.).
+A small **per-SM scratchpad** backs the `SHLD` / `SHST` instructions (§2.4) and is also the sole input source for the tensor core's `TMMA`/`TMEMLD` operations (§2.2, §4.6.1). The bank-conflict serialization described below applies to `SHLD`/`SHST`; the tensor streamer reads the same banks but **cannot** serialize (it has no backpressure path into the array), so its operand placement is governed by the C1–C3 contract in §4.6.1 instead. It is on-chip BRAM with no MSHRs, no external-memory path, and no coherence hardware -- a pure low-latency banked SRAM staging area for tiled compute (matmul tiles, softmax staging, etc.).
 
 | Parameter                       | Default | Notes                                                                                       |
 |---------------------------------|---------|---------------------------------------------------------------------------------------------|
@@ -1111,7 +1127,7 @@ The following features are explicitly deferred:
 | Reuse-resident-weights flag      | A flag to skip the weight stream when consecutive `TMMA`s share weights (halving SMEM traffic) is reserved in the funct space but not implemented in v1 (§2.2). `TMEMBASE` was placed in `custom-2 funct3 = 0x1`, deliberately leaving `custom-0 funct3 = 0x7` reserved for this flag |
 | Register-operand `TMEMBASE`      | `TMEMBASE` is immediate-only in v1 (§2.5). A register-operand form (`TMEMBASE rs1`) would need operand collection and a base-pending issue gate (the base would no longer be resolvable at issue in program order); deferred. Bases used in practice are small literals well inside `imm12` |
 | Asynchronous global→SMEM writes  | The future fix for `SHLD` starvation under the tensor streamer's read-port-ownership window (§5.7) — out of scope for v1. The **store** side is already addressed in v1: with the default simple-dual-port banks (`shared_mem_dual_port`, §5.7), `SHST` drains on the write ports concurrently with an active stream |
-| Bank-conflict modeling on the tensor stream | v1 assumes a conflict-free SMEM layout for `TMMA` weight/activation streams and `TMEMLD` bursts (16 B/cyc and 32 words/cycle respectively); the stream does not model bank contention the way `SHLD`/`SHST` do (§5.7) |
+| Enforcement of the tensor-stream operand contract | The bank behavior of `TMMA`/`TMEMLD` streams **is** now modelled against the C1–C3 operand contract (§4.6.1), but the check is **observation-only**: violations increment the `tensor_stream_*` counters and print a one-shot diagnostic rather than faulting. Promoting them to an architectural fault (a new `EBREAK` cause, the correct behavior given the array cannot stall mid-tile) is planned, not implemented |
 
 ---
 

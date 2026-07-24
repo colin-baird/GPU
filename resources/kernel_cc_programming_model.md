@@ -288,6 +288,27 @@ tensor op is warp-uniform); `gpu_tmma_lo`/`gpu_tmma_hi` read A row-major at
 `a_smem` and B row-major at `b_smem`, both 16x16 INT8 tiles staged via
 `gpu_shst` beforehand.
 
+**Where you put those tiles is a contract, not a free choice.** The array
+streams one tile row per cycle straight out of the 32-bank scratchpad and
+**cannot stall mid-tile** — it has no backpressure path — so unlike `SHLD`/
+`SHST`, a bank conflict on the stream is not something the hardware absorbs as
+extra cycles. Spec §4.6.1 states the obligation as C1–C3; in kernel terms:
+
+- **Align both bases to 16 B.** Staging tiles at multiples of 256 B (what every
+  kernel here does) satisfies this with room to spare.
+- **Do not place the A and B tiles of one `TMMA` at a 16 B "residue-1" offset.**
+  Concretely, avoid `((a_smem >> 4) - (b_smem >> 4)) & 7 == 1` — that offset makes
+  the weight and activation streams collide on the *same bank every cycle* of the
+  tile. Keeping the A and B regions at separate 256 B-aligned bases (again, the
+  existing convention) makes this a non-issue.
+- **Keep a tile's 16 rows contiguous.** Non-contiguous rows can put one stream's
+  own 4 words into the same bank.
+
+Violations are currently reported, not enforced: the `tensor_stream_*` counters
+count them and the first one in a run prints a `std::cerr` diagnostic naming the
+offending PC and bases. Treat that diagnostic as a bug in your staging layout —
+it means the kernel would not run correctly on real banked BRAM.
+
 **Async, and the SMEM restage hazard.** `gpu_tmma_lo`/`hi`/`gpu_tmemz`/
 `gpu_tmemld` only enqueue into the tensor orchestrator's FIFO; completion is
 asynchronous and a warp may have several outstanding at once. `gpu_tmemrd`
