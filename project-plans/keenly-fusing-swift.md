@@ -79,6 +79,12 @@ replaced. Two codegen fixes made it net-positive:
 After both fixes the synth A/B is positive on every stage (qkv −11.5k,
 proj+resid1 −9.0k, fc1+gelu −8.4k, fc2+resid2 −9.1k per layer at synth dims).
 
+> **Follow-up:** the warp-specialization-vs-TMEMST question below has been
+> resolved by a measured design study — see
+> `project-plans/epilog-overlap-design-study.md` (verdict: reject warp
+> specialization; TMEMST is the right assist at ~1.21× cumulative, but a
+> dual-issue front end is the larger lever at ~1.35×, ~1.5× combined).
+
 ## Findings that gate further prefill speedup (recorded levers)
 
 1. **TMEMRD auto-interlock blocks same-warp epilog/compute overlap.** The
