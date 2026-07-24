@@ -118,6 +118,14 @@ if(BUILD_TESTS)
     # (SKIPs without models/gpt2/artifacts/).
     add_subdirectory(tests/gpt2_block_cc)
 
+    # GPT-2 autoregressive decode + KV cache, Phase 1
+    # (project-plans/quietly-caching-heron.md): the KV-cache memory map
+    # (gpt2_decode_layout.h) + host decode-loop harness. NO new kernels -- it
+    # drives the shared prefill chain (tests/gpt2_prefill_cc/gpt2_prefill_chain.h)
+    # with a post-qkv hook to harvest K/V, and reuses the block-stage + synth
+    # variant ELFs, so it is added AFTER gpt2_prefill_cc / the kernel subdirs.
+    add_subdirectory(tests/gpt2_decode_cc)
+
     # Cross-stage accessor naming lint. Phase 6 of the
     # naming-and-access-discipline refactor: enforcement mode (any
     # finding fails the test). Use `tools/lint_timing_naming.py

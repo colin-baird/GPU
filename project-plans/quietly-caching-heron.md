@@ -96,6 +96,24 @@ int16 residual rail 11.96% @ T=96 (vs 11.99% @ T=64 — flat); sink-token row ra
 **Exit:** cache-init from a real prefill matches the qkv goldens' K/V columns; loop
 skeleton runs N steps under CTest (synthetic).
 
+**Phase 1 COMPLETE (2026-07-23).** `tests/gpt2_decode_cc/` (gpt2_decode_layout.h +
+gpt2_decode_cc_bench + CMake): pinned KV cache at `GPT2_KV_BASE 0x18000000` (384 MiB;
+prefill scratch high-water is ~353 MiB, no-overlap static-asserted), per layer K then
+V, int8 head-major `[12][96][64]` (append = one 64-B row per head), 1.73 MB total,
+dual-language index helpers. The prefill chain infra was factored, behavior-preserving,
+into `tests/gpt2_prefill_cc/gpt2_prefill_chain.h` (do_launch/run_block + an optional
+post-qkv hook — the K/V harvest point) and `gpt2_prefill_synth.h` (single-source synth
+fixture generators), consumed by both benches (prefill bench −357 lines, all its gates
+still green/bit-exact). CTest: `gpt2_decode_kvinit_real` (SKIP 77; harvests K/V from
+all 12 layers' qkv stages and verifies **every cached byte — 12 layers × 12 heads ×
+64 rows × 64 B of K and of V — bit-exact vs the blkL_qkv goldens**, ~48.1M chain
+cycles since lm_head is skipped), `gpt2_decode_kvinit_synth` (+`_w2`) (kvinit vs the
+C++ stage golden + a stubbed 32-step decode-loop skeleton verifying cache append
+offsets, cell contents, and argmax-feedback bookkeeping). Regression 100/100.
+Phase-2 notes recorded: the shared `kQkv` scratch buffer is overwritten every layer,
+so the harvest hook must fire inside `run_block` (it does); qkv row layout is
+`[Q(768)|K(768)|V(768)]` with head h's K at cols 768+64h.
+
 ### Phase 2 — Decode-shaped kernels
 
 - **Single-token elementwise variants** of `layernorm_full` / `resid_add16` /

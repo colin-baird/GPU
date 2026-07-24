@@ -96,7 +96,10 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   to the Phase-0 model (argmax 262 ' the'). Real mode (opt-in, skips w/o weights)
                                  #   + always-run synthetic-small end-to-end CI regression (2 layers, d_model 128).
                                  #   Per-layer constants via gpt2_layer_consts.h (h0..h11 manifest X-macro table);
-                                 #   layout gpt2_prefill_layout.h; shared run_block chain generalizing gpt2_block_cc
+                                 #   layout gpt2_prefill_layout.h. The chain infra (do_launch/run_block with a
+                                 #   post-qkv hook) and the synth fixture generators are factored into shared
+                                 #   headers gpt2_prefill_chain.h / gpt2_prefill_synth.h, consumed by this bench
+                                 #   AND gpt2_decode_cc
   requant_epilog_cc/             # C (kernel_cc) int32->int8 projection requant epilog (Phase 3): PLAIN
                                  #   (matmul_static+sat8; qkv/proj/fc2) + GELU (fc1 pre-GELU-Q4.11 requant,
                                  #   |x|>=16 passthrough vs gpu_gelu, post-GELU requant) modes. Synthetic CI
@@ -109,6 +112,13 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   fc1+GELU -> fc2+requant -> resid2), every stage bit-exact vs its Phase-0
                                  #   golden. Reuses layernorm_full/attention_head/matmul_shared/requant_epilog/
                                  #   resid_add16 ELFs. REAL-ONLY (skips without weights); the Phase-3 perf snapshot
+  gpt2_decode_cc/                # GPT-2 autoregressive decode (project-plans/quietly-caching-heron.md). Phase-1
+                                 #   plumbing: pinned KV-cache map (gpt2_decode_layout.h: per layer K then V, int8
+                                 #   head-major [12][96][64] at 0x18000000, append = one 64-B row/head) + host
+                                 #   decode-loop harness. Runs the shared prefill chain with a post-qkv hook to
+                                 #   harvest prompt K/V into the cache (real mode: bit-exact vs blkL_qkv goldens,
+                                 #   all 12 layers; synth: vs the C++ stage golden + a stubbed 32-step loop
+                                 #   skeleton verifying append/feedback bookkeeping)
   test_signal_diagram.py         # CTest-registered snapshot test for the AST signal-flow extractor
 /tools/                        # Developer tooling
   bench_compare.py               # A/B benchmark comparison and history tracking
