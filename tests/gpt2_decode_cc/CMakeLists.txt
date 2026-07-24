@@ -144,3 +144,86 @@ if(_gpt2_step_ok)
              --artifacts-dir=${_gpt2_artifacts_dir})
     set_tests_properties(gpt2_decode_step_real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
+
+# --------------------------------------------------------------------------
+# Phase 4 (THE deliverable): N-token greedy GENERATION end-to-end
+# (gpt2_decode_gen_cc_bench). Prefill -> g[0] -> loop run_decode_step to
+# generate the rest, ids + per-step logits gated. Two modes: --real (full
+# GPT-2 124M, SKIP 77 without weights/decode goldens) and the always-run
+# synthetic-small decode loop WITH embedding feedback (2 layers, d_model 128).
+#
+# Two extra DEFINES combos of existing sources for the synth decode config:
+# single-token (LN_TOKENS=1 / RA_ROWS=1) at the synth width (d_model=128).
+# --------------------------------------------------------------------------
+add_gpu_kernel(layernorm_full_synth_t1_cc_kernel
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
+    DEFINES LN_DMODEL=128u LN_CHUNKS=4u LN_TOKENS=1u)
+add_gpu_kernel(resid_add16_synth_t1_cc_kernel
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/resid_add16_kernel.c
+    DEFINES RA_COLS=128u RA_CHUNKS=4u RA_ROWS=1u)
+
+set(_gpt2_gen_needed
+    layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
+    requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
+    layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
+    requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
+    layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
+    layernorm_full_synth_t1_cc_kernel resid_add16_synth_t1_cc_kernel
+    attention_decode_synth_cc_kernel)
+set(_gpt2_gen_ok TRUE)
+foreach(_t ${_gpt2_gen_needed})
+    if(NOT TARGET ${_t})
+        message(STATUS "Skipping gpt2_decode_gen_cc_bench: kernel target ${_t} not built")
+        set(_gpt2_gen_ok FALSE)
+    endif()
+endforeach()
+
+if(_gpt2_gen_ok)
+    add_executable(gpt2_decode_gen_cc_bench gpt2_decode_gen_cc_bench.cpp)
+    add_dependencies(gpt2_decode_gen_cc_bench ${_gpt2_gen_needed})
+    target_link_libraries(gpt2_decode_gen_cc_bench PRIVATE gpu_sim_lib)
+    target_include_directories(gpt2_decode_gen_cc_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
+        ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
+        ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+    target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE
+        LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
+        ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
+        MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
+        REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
+        REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
+        RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
+        LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
+        REQUANT_PLAIN_T1_ELF="${requant_epilog_plain_t1_cc_kernel_ELF}"
+        REQUANT_GELU_T1_ELF="${requant_epilog_gelu_t1_cc_kernel_ELF}"
+        RESID_ADD16_T1_ELF="${resid_add16_t1_cc_kernel_ELF}"
+        ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}"
+        LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
+        RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}"
+        LAYERNORM_FULL_SYNTH_T1_ELF="${layernorm_full_synth_t1_cc_kernel_ELF}"
+        RESID_ADD16_SYNTH_T1_ELF="${resid_add16_synth_t1_cc_kernel_ELF}"
+        ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}"
+        SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
+        GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
+    if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
+        target_include_directories(gpt2_decode_gen_cc_bench PRIVATE ${_gpt2_artifacts_dir})
+        target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
+    endif()
+
+    # Synthetic-small decode-loop generation, always runs (no weights). d_model=128
+    # (2 heads) -> matmul_shared warp-grid supports {1,2,4,8} but NOT 3 (see the
+    # prefill synth note); adversarial variant uses 2 warps.
+    add_test(NAME gpt2_decode_gen_synth COMMAND gpt2_decode_gen_cc_bench)
+    add_test(NAME gpt2_decode_gen_synth_w2 COMMAND gpt2_decode_gen_cc_bench --num-warps=2)
+
+    # Real N-token generation: opt-in, SKIPs (exit 77) without weights or the
+    # decode/ golden tree. CTest runs --steps 4 (bounds the standing regression);
+    # the full 32-step trace is run by hand for the perf report.
+    add_test(NAME gpt2_decode_gen_real COMMAND gpt2_decode_gen_cc_bench --real --steps 4
+             --artifacts-dir=${_gpt2_artifacts_dir})
+    set_tests_properties(gpt2_decode_gen_real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+endif()

@@ -1,9 +1,10 @@
 # GPT-2 Autoregressive Decode + KV Cache (`quietly-caching-heron`)
 
-**Status: ACTIVE — Phase 0 in progress.** Promoted from sketch 2026-07-23 on user
-go-ahead ("follow up the prefill kernel with a decode kernel so we can do inference
-end to end"). Follow-on to `precious-tumbling-melody` (full 12-layer prefill, complete:
-last-token logits bit-exact, argmax ' the').
+**Status: COMPLETE (2026-07-24) — all phases done; the simulator does end-to-end
+inference.** Promoted from sketch 2026-07-23 on user go-ahead ("follow up the prefill
+kernel with a decode kernel so we can do inference end to end"). Follow-on to
+`precious-tumbling-melody` (full 12-layer prefill, complete: last-token logits
+bit-exact, argmax ' the').
 
 ## Scope (user decisions, 2026-07-23)
 
@@ -215,6 +216,33 @@ prefill + 32 steps ≈ 1.19B cycles. Regression 108/108.
 **Exit:** end-to-end inference (prefill → generated text) on the simulator, ids exact
 vs golden; perf + utilization report written; hardware-lever question written up for
 a future decision (no hardware change in this effort).
+
+**Phase 4 COMPLETE (2026-07-24) — THE DELIVERABLE.**
+`tests/gpt2_decode_cc/gpt2_decode_gen_cc_bench` loops the untouched Phase-3
+`run_decode_step`: prefill argmax = g[0] (262), then N−1 steps feeding g[k−1] at
+t_prev=64+k−1 → g[k]. **Full 32-token real run: all 32 generated ids == the Phase-0
+fixed free-running golden trace** (`262 614 286 262 614 286 …` = ' the year of the
+year of …') **and all 32 per-step int32 logits rows bit-exact** (id_fail=0,
+logit_fail=0); KV bound asserted (last fed token at cache position 94 < T_MAX 96).
+CTest `gpt2_decode_gen_real` keeps a `--steps 4` prefix as the standing real
+regression (~4 min); `gpt2_decode_gen_synth` (+`_w2`) always-run runs the SAME step
+machinery — including true argmax-feedback embedding via synthetic wte/wpe and two
+new DEFINES combos (`layernorm_full_synth_t1`, `resid_add16_synth_t1`) — vs a C++
+golden, and is registered in `run_workload_benchmarks.sh`. Regression 111/111,
+0 skips.
+
+**Perf report (8 warps).** Fixed backend: prefill 58,810,512 cyc; 31 decode steps
+1,093,459,538; grand total 1,152,270,050; **35.27M cycles/decode-token ≈ 4.25
+tok/s** at 150 MHz. dramsim3 DDR3-800 (from `--steps 4`): prefill +5.1%,
+**+7.1%/decode-token → ~3.97 tok/s**; honest 32-token projection ≈ 1.23B cycles.
+Step class split: **matmul 95.2%** / attention 2.1% / epilog 1.7% / LN 0.7% /
+resid 0.4%. **Standing hardware-lever record (pause point 1, pre-waived, now fully
+quantified):** batch-1 decode wastes 63/64 tensor A-tile rows (measured vs the
+scalar-SIMT alternative, which is worse — MUL-bound); decode is ~38× more expensive
+per token than prefill. Levers if decode perf is ever wanted: narrow-M tile mode,
+batching ~16 decode streams (restores prefill-like utilization), or a wider multiply
+unit (which would also flip the scalar-path verdict). No hardware change was needed
+or made anywhere in this effort.
 
 ## Hardware pause points
 
