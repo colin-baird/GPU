@@ -312,6 +312,46 @@ shape, rather than trusting a hand derivation.
   `num_warps ∈ {1,2,3,4,8}` and both `K mod 128 ∈ {0,64}` cases, **and** reproduces the
   known-bad degree 8 for the current layout (negative control).
 
+#### Phase 2 result — THE RECOMMENDED LAYOUT IS DEAD (2026-07-24)
+
+`tools/tensor_layout_check.py` (registered as CTest `tensor_layout_check`, self-validating:
+it exits nonzero unless its model reproduces both measured facts about the shipping layout).
+Negative control passed — the model independently reproduces degree-8 staging *and* the
+zero-violation stream census.
+
+**The row-interleaved layout satisfies staging and breaks the stream contract.** Staging
+goes to degree 1 across all 256 passes, exactly as designed — and **128 of 1024 TMMA operand
+pairs violate C2**. That figure is invariant: all 8 B-region quad rotations, and a
+*rotating* address generator (a hardware swizzle, tested to be thorough), give identical
+128/1024.
+
+An exhaustive search settles it. There are only **two** ways to pack 8 tiles × 16 rows ×
+16 B into a 2048-B group as `tile*Ta + row*Sa` — `(256,16)` contiguous and `(16,128)`
+row-interleaved. Across all 32 configurations (both A packings × both B packings × 8
+rotations): **infeasible**.
+
+**The obstruction is structural, and 1/8 is exactly what theory predicts:**
+- Degree-1 staging *requires* a pass's 32 lane-words to cover all 32 banks, i.e. the 8 tiles
+  it touches sit on 8 distinct bank quads — one each.
+- C2 requires a TMMA's A tile to avoid the colliding quad of the B tile it streams against.
+- A band's **4 warps share one A tile** but consume **all 8 B tiles** of a group (that
+  sharing is the entire point of the cooperative design). So whatever quad the A tile
+  occupies, exactly one of those 8 B tiles sits on the colliding quad — and that pairing is
+  issued.
+
+Equivalently: the shipping layout is C2-safe precisely *because* every tile is 256-B aligned,
+so every tile's quad sequence is identical and the relative offset is always 0. Degree-1
+staging demands the opposite — tiles spread across 8 distinct quads. **The two requirements
+are direct negations of each other.**
+
+**What this means for the effort.** The correctness goal is already met and was met before
+this plan started: the shipping layout satisfies C1–C3 with zero violations (Phase 0 census).
+The 8-way staging conflict is a *performance* cost on `SHST`, which the hardware genuinely
+can absorb — it serializes on the write ports, it is already modelled, and it is already
+charged. Phases 3–4 as written would trade a real correctness property for a partial
+performance win. **They should not proceed as specified.** Decision required — see
+§ Phase 2 fallout.
+
 ### Phase 3 — Model + ISA change, with `matmul_shared` converted atomically
 
 Apply the layout to the functional model's `TMMA`/`TMEMLD` operand addressing, the timing
@@ -356,6 +396,25 @@ existing `trigger_functional` path.
 if any of that chain is disabled under § Deferred conversions, that blurb must say so.
 
 ---
+
+## Phase 2 fallout — options (decision required)
+
+Phase 2 proved the recommended layout infeasible. The remaining paths, with what each buys:
+
+| # | Option | Streamer contract | Staging | Cost |
+|---|---|---|---|---|
+| 1 | **Stop after Phase 5.** Keep the shipping layout; keep the modelled contract; promote the check to a hard fault. Treat degree-8 staging as a separate perf item. | Already clean, now enforced | unchanged (degree 8) | none — Phases 3–4 dropped |
+| 2 | **Relax B staging to degree 2.** Theory says C2 becomes satisfiable once a B group spans ≤4 quads instead of 8. Whether a concrete layout exists that also keeps the stream quad well-defined is **unproven** — the natural 64-B-row construction makes the stream quad sweep and re-collides. | would hold if realizable | A degree 1, B degree 2 | more Phase-2 design, may still fail |
+| 3 | **Change the pairing, not the layout.** The obstruction comes from 4 warps sharing one A tile while consuming all 8 B tiles. A different warp→(band, n_block) mapping changes which pairs occur. | possible | possible | re-derives the cooperative decomposition and its `AI_eff = 42.7` |
+| 4 | **Widen the stream** (the deferred follow-on). More words/cycle changes the per-cycle bank set entirely and re-opens the space. | re-derived | re-derived | large; re-derives §4.6.1 timing constants |
+
+**Recommendation: option 1.** It banks everything this effort has actually established — the
+contract is written, modelled, tested, and about to be enforced — without trading a
+correctness property for a partial perf win. The staging conflict is real (2,688 cycles in
+`matmul_shared_cc`) but it is the kind of cost the hardware is built to absorb, and it is
+now measured rather than invisible. Options 2–4 are worth their own effort, with option 3
+the most likely to succeed if the staging win is judged worth re-deriving the tile
+decomposition for.
 
 ## Documentation obligations (trigger table)
 

@@ -166,6 +166,15 @@ if(BUILD_TESTS)
         add_test(NAME spill_interleave_pass
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tools/test_spill_interleave_pass.py)
+        # Tensor operand SMEM layout checker: proves, for each candidate tile
+        # placement, whether cooperative staging is bank-conflict-free AND the
+        # spec §4.6.1 stream contract C1-C3 holds. Self-validating -- it exits
+        # nonzero if its model fails to reproduce the two MEASURED facts about
+        # the shipping layout (degree-8 staging, zero stream violations), so a
+        # drift in the kernel's layout that invalidates the model is caught.
+        add_test(NAME tensor_layout_check
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/tensor_layout_check.py)
         # GPT-2 Phase-0 fixed-point model self-test: tiny synthetic config
         # (no weights) exercising the V1-V4 quantize+forward paths, every
         # chk* guard, determinism, and a float-vs-quant sanity bound. Fast,
