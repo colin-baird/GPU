@@ -96,6 +96,28 @@ SHLD + requant + store from SMEM scratch         ; NO interlock — plain SMEM
 The existing `twait_group` thresholds already order this correctly; no new
 barrier or flag machinery.
 
+**§3b — Why the SMEM bounce is load-bearing (vs relaxing the TMEMRD
+interlock / "better barriers").** The obvious-looking alternative — read
+TMEM straight into registers by relaxing TMEMRD's counter==0 gate to a
+TWAIT-style threshold (or a `TMEMRD.NC` variant ordered by an explicit
+TWAIT) — fails on TMEM **capacity**, not on synchronization. A register-
+direct epilog consumes tile t's rows gradually across tile t+1's rounds, so
+those rows must stay VALID all that time → tile t and t+1 need disjoint TMEM
+→ ping-pong → half-size tiles. That geometry is measured: the 32×128 tile
+runs at **155 MAC/cyc vs 232** (MT16-at-8-warps on the real shapes, +49% on
+qkv) because rounds double against constant per-round staging — a penalty
+LARGER than the entire epilog prize (+239k vs +124k on qkv). TMEMST avoids
+the ping-pong entirely because the copy-out happens IN FIFO ORDER at full
+geometry: the warp queues `[tile-t final TMMAs][TMEMST ×32][TMEMZ ×32]
+[tile-t+1 round-0 TMMAs]` and the orchestrator retires them in sequence —
+each row is drained to SMEM before the TMEMZ that recycles it, while the
+SMEM copy has no ordering relationship with TMEM at all and can be consumed
+whenever. The bounce through SMEM is not overhead — it is the mechanism
+that decouples accumulator lifetime from TMEM occupancy. (Better/subset
+BARRIERs don't bear on this either: the hazard is per-warp FIFO ordering
+against the warp's own TMEMZ/TMMA stream; no cross-warp sync is involved in
+the epilog, since each warp reads only its own sub-tile rows.)
+
 **Hardware requirements (all modest, geometry-rule estimates):**
 1. Orchestrator drain engine that services TMEMST **concurrently** with TMMA
    streaming of later FIFO entries (ordering is safe: a TMEMST reads rows
@@ -107,12 +129,17 @@ barrier or flag machinery.
    concurrency is load-bearing, put it in the spec if adopted.
 2. SMEM write-port arbitration for the burst vs SHST (idle-slot stealing is
    plenty: staging writes are ~16 words/warp/round).
-3. **SMEM scratch: +1 KB minimum** (8 warps × 128 B/row, chunked). SMEM is
-   exactly full at 32 KB and banks are one-M10K-deep, so any growth deepens
-   all 32 banks: **+32 M10K** (running audit ≈188→220 of 557, ~40%; the
-   worst-case caveat total ≈314, ~56% — fits). No free carve exists: the
-   would-be-dead B parity at tile end is still being read by the in-flight
-   final batch, and the continuity parities are taken by cross-tile staging.
+3. **SMEM scratch: 4 KB/warp = 32 KB total.** All 32 of a warp's rows must
+   be TMEMST-drained before the next tile's TMEMZs (FIFO order, see §3b) and
+   are consumed gradually across the next tile's rounds, so the full
+   sub-tile must be resident at once — chunking below 32 rows is impossible
+   without re-splitting the tile. SMEM is exactly full at 32 KB and banks
+   are one-M10K-deep (256 words), so deepening every bank by one block —
+   **+32 M10K** — buys exactly +1 KB/bank = **+32 KB**, precisely the
+   scratch needed (running audit ≈188→220 of 557, ~40%; worst-case caveat
+   ≈314, ~56% — fits). No free carve exists: the would-be-dead B parity at
+   tile end is still being read by the in-flight final batch, and the
+   continuity parities are taken by cross-tile staging.
 4. Functional + timing model, decoder, an intrinsic, spec §2.2/§4.6.1/§7
    edits, divergence-pass op table entry.
 
@@ -127,17 +154,31 @@ the decode step's readbacks get the same treatment (small, <0.5M).
 the entire non-tensor 46% of the run is issue-serialized. First-order stack
 (fixed backend, cumulative over the 58.81M pre-fusion baseline):
 
+Per-stage dual-issue floors (new floor = max(instr/2, unit occupancy, array
+time); measured unit occupancies in parens):
+
+| stage | today | 2-wide floor | binder after dual-issue |
+|---|---|---|---|
+| LN (per launch) | 136.3k | ~78k | **4-lane MUL** (51% busy = 70k) |
+| attention (per head) | 70.5k | ~44k | reduction/barrier latency chains |
+| qkv epilog segment | 124k | ~82k | **MUL** (83k busy) |
+| fc1 gelu segment | 446k | ~222k | **MUL** (224k) over SFU (129k) |
+| proj resid segment | 119k | ~83k | **MUL** (83k) |
+| fc2 resid segment | 118k | ~118k (no gain) | **MUL-bound already** (121k) |
+
 | configuration | prefill est. | cumulative |
 |---|---|---|
 | today (fused + MT16 lm_head) | 54.30M (measured) | 1.083× |
 | + TMEMST alone | ~48.5M | ~1.21× |
-| + dual-issue alone (no TMEMST) | ~43.5M | ~1.35× |
-| + both | ~38–40M | ~1.5× |
+| + dual-issue alone (no TMEMST) | ~46.4M | ~1.27× |
+| + both | ~40.3M | ~1.46× |
 
-(Dual-issue estimates assume ~1.7 effective IPC on issue-dense stages, not
-2.0 — deps and single-slot MUL/SFU still bind; treat as sizing, not promise.
-A second warp scheduler also multiplies decode, where 95% of the step is
-matmul-shaped work with the same epilog/issue structure.)
+(The dual-issue-alone number is lower than a naive instr/2 estimate because
+the 4-lane MUL becomes the binding resource in LN and the resid epilogs the
+moment issue stops being the wall — the old "wider MUL" pause-point-#2 lever
+re-enters immediately AFTER a dual-issue front end. A second scheduler port
+also multiplies decode, where 95% of the step is matmul-shaped work with the
+same epilog/issue structure.)
 
 ## 5. Recommendation
 
