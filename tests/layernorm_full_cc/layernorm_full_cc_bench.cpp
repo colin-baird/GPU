@@ -37,6 +37,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include "../common/gpt2_stage_goldens.h"
 #include "../common/launch_sequencer.h"
 #include "layernorm_full_params.h"
 
@@ -97,22 +98,9 @@ constexpr uint32_t kSynYBase = 0x00300000u;   // int8  [64][768] = 48 KB
 constexpr uint32_t kSynShift = 30u;           // shared requant shift s
 constexpr uint32_t kSynEpsSsq = 40u;          // SSQ epsilon
 
-// --- shared integer primitives (bit-identical to layernorm_full_kernel.c) ---
-
-int32_t sra_round32(int32_t v, uint32_t k) {
-    return (v + static_cast<int32_t>(1u << (k - 1u))) >> k;
-}
-int32_t sra_round64(int64_t v, uint32_t k) {
-    return static_cast<int32_t>((v + (static_cast<int64_t>(1) << (k - 1u))) >> k);
-}
-int8_t sat8(int32_t v) {
-    if (v > 127) {
-        v = 127;
-    } else if (v < -127) {
-        v = -127;
-    }
-    return static_cast<int8_t>(v);
-}
+// Bit-exact stage-golden math (LayerNorm row incl. RSQRT via the SFU image)
+// lives in the shared header tests/common/gpt2_stage_goldens.h — one copy for
+// all the GPT-2 benches. This bench uses gpt2_golden::ln_reference_row.
 
 struct Options {
     bool real_mode = false;
@@ -230,35 +218,6 @@ int32_t gen_bq(uint32_t ch) {
     return static_cast<int32_t>(h % 61u) - 30;   // [-30, 30]
 }
 
-// Bit-exact host golden for one row — mirrors layernorm_full_kernel.c exactly.
-void ln_reference_row(const int16_t* x, const int32_t* mln, const int32_t* bq,
-                      uint32_t shift_s, uint32_t eps_ssq,
-                      const LookupTable& sfu_table, int8_t* out) {
-    int32_t s_sum = 0;
-    for (uint32_t ch = 0; ch < kDModel; ++ch) {
-        s_sum += static_cast<int32_t>(x[ch]);
-    }
-    int32_t ssq = 0;
-    for (uint32_t ch = 0; ch < kDModel; ++ch) {
-        const int32_t c = static_cast<int32_t>(kDModel) * static_cast<int32_t>(x[ch]) - s_sum;
-        const int32_t cp = sra_round32(c, LN_P);
-        ssq += cp * cp;
-    }
-    int32_t ssq_eps = ssq + static_cast<int32_t>(eps_ssq);
-    if (ssq_eps < 1) {
-        ssq_eps = 1;
-    }
-    const uint32_t r = sfu_evaluate(sfu_table, kFidRsqrt, static_cast<uint32_t>(ssq_eps));
-    for (uint32_t ch = 0; ch < kDModel; ++ch) {
-        const int32_t c = static_cast<int32_t>(kDModel) * static_cast<int32_t>(x[ch]) - s_sum;
-        const int64_t cr = static_cast<int64_t>(c) * r;   // signed x unsigned
-        const int32_t t = sra_round64(cr, LN_Q);
-        const int64_t tm = static_cast<int64_t>(t) * mln[ch];
-        const int32_t y = sra_round64(tm, shift_s) + bq[ch];
-        out[ch] = sat8(y);
-    }
-}
-
 // --- file helpers (real mode) -----------------------------------------------
 
 uint64_t file_size_or_absent(const std::string& path) {
@@ -345,8 +304,9 @@ int run_synthetic(const Options& options) {
         for (uint32_t col = 0; col < kDModel; ++col) {
             x[row * kDModel + col] = gen_x(row, col);
         }
-        ln_reference_row(&x[row * kDModel], mln.data(), bq.data(), kSynShift,
-                         kSynEpsSsq, sfu_table, &reference[row * kDModel]);
+        gpt2_golden::ln_reference_row(&x[row * kDModel], kDModel, LN_P, LN_Q,
+                                      mln.data(), bq.data(), kSynShift, kSynEpsSsq,
+                                      sfu_table, kFidRsqrt, &reference[row * kDModel]);
     }
 
     SimConfig config;

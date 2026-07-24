@@ -1,7 +1,7 @@
 // ============================================================================
 // gpt2_phase1_smoke.cpp — Phase-1 host bench for the GPT-2 prefill plan
 // (project-plans/precious-tumbling-melody.md § Phase 1). NO new simulator
-// behavior: this exercises the plumbing later phases build on — a 256 MiB
+// behavior: this exercises the plumbing later phases build on — a 512 MiB
 // external-memory map, host-driven sequential kernel launches over one
 // persistent FunctionalModel/FlatMemory (tests/common/launch_sequencer.h), and
 // artifact-blob loading via load_data().
@@ -65,7 +65,7 @@ constexpr int kExitMismatch = 4;
 constexpr int kExitSkip = 77;  // CTest SKIP_RETURN_CODE
 
 constexpr uint32_t kCanaryLow = 0xCA11AB1Eu;   // written at GPT2_ARTIFACT_BASE
-constexpr uint32_t kCanaryHigh = 0xDEADBEEFu;  // written near the top of 256 MiB
+constexpr uint32_t kCanaryHigh = 0xDEADBEEFu;  // written near the top of 512 MiB
 
 // Returns file size, or 0 if the file is absent/unopenable (artifact-present
 // gate; defined below).
@@ -233,12 +233,12 @@ int do_launch_smoke(const Options& options) {
     config.validate();
     FunctionalModel model(config);
 
-    // Big-memory canaries: writing near the top of 256 MiB only succeeds if
+    // Big-memory canaries: writing near the top of 512 MiB only succeeds if
     // FlatMemory really is that large (write32 bounds-checks and would throw
     // otherwise). Placed well clear of the scratch smoke regions.
     model.memory().write32(GPT2_ARTIFACT_BASE, kCanaryLow);
     model.memory().write32(GPT2_MEM_BYTES - 4u, kCanaryHigh);
-    std::cout << "launch smoke: 256 MiB memory, num_warps=" << options.num_warps
+    std::cout << "launch smoke: 512 MiB memory, num_warps=" << options.num_warps
               << ", backend=" << options.memory_backend << "\n";
 
     const int rc = run_and_verify_smoke(model, config);
@@ -254,7 +254,7 @@ int do_launch_smoke(const Options& options) {
                   << " high=0x" << high << std::dec << ")\n";
         return kExitMismatch;
     }
-    std::cout << "  canaries intact at 0x04000000 and top-of-256MiB\n";
+    std::cout << "  canaries intact at 0x04000000 and top-of-512MiB\n";
 
     // Negative sub-test: exercise gpu_panic() + the sequencer's panic handling.
     const int prc = run_and_verify_panic(model, config);

@@ -1,14 +1,17 @@
 /* ============================================================================
- * gpt2_layout.h — Phase-1 GPT-2 prefill memory map (per
- * project-plans/precious-tumbling-melody.md § Phase 1).
+ * gpt2_layout.h — GPT-2 prefill memory map (per
+ * project-plans/precious-tumbling-melody.md § Phase 1 + § Phase 4).
  *
  * Dual-language header: #define constants are language-agnostic and the two
  * inline helpers are valid in both gnu11 (the kernel_cc smoke kernels) and
  * gnu++17 (the host bench), so the map and the producer/consumer pattern
  * cannot drift between the RISC-V kernels and their C++ harness.
  *
- * MEMORY MAP (256 MiB external memory for this bench; SimConfig
- * external_memory_size_bytes = GPT2_MEM_BYTES):
+ * MEMORY MAP (512 MiB external memory for this bench; SimConfig
+ * external_memory_size_bytes = GPT2_MEM_BYTES). Phase 1 sized this at 256 MiB
+ * for the artifact blob + block-0 scratch; Phase 4 (the full 12-layer prefill)
+ * bumps it to 512 MiB to hold, ABOVE the blob, the host-pre-transposed weight
+ * matrices for all 12 layers + lm_head, plus the activation / int32-C scratch:
  *
  *   [0x00000000, 0x04000000)  LEGACY 64 MB MAP — UNTOUCHED.
  *                             Kernel code (IMEM is separate), bench data
@@ -20,14 +23,29 @@
  *                             artifact region below never collides with them).
  *   [0x04000000, scratch)     ARTIFACT BLOB — gpt2_artifacts.bin loaded here
  *                             via load_data() (164,355,840 bytes of int8
- *                             weights, biases, and (M,s)/LN constants).
- *   [scratch,    256 MiB)     SCRATCH — activation round-trips + smoke-test
- *                             producer/consumer regions. Aligned up to a
- *                             128-byte cache line above the artifact blob.
+ *                             weights, biases, and (M,s)/LN constants). The
+ *                             weights are row-major [out][in] (pack_weight_tiles
+ *                             input orientation).
+ *   [scratch,    512 MiB)     SCRATCH, two sub-regions bump-allocated by the
+ *                             host (see gpt2_prefill_layout.h / gpt2_block_layout.h):
  *
- * Nothing in the simulator assumes memory ends at 64 MB: the L1 cache and the
- * coalescer are address-agnostic and load_data() bounds-checks against
- * memory().size(). See the Phase-1 hidden-assumption sweep in the plan.
+ *       (a) TRANSPOSED-WEIGHTS region. The host pre-transposes every matmul B
+ *           operand from the blob's [out][in] to row-major [in][out] once at
+ *           load time (matmul_shared reads B as plain row-major [K][N]). For the
+ *           full prefill this is 12 layers x (qkv 1.7 + proj 0.6 + fc1 2.3 +
+ *           fc2 2.3 MB) ~= 81 MB, plus lm_head 768 x 50304 ~= 38.6 MB, ~118 MB
+ *           total. This host-side transposition is ONE-TIME weight prep (the
+ *           real system's HPS DMA analog), NOT simulated fabric traffic.
+ *
+ *       (b) ACTIVATION / SCRATCH region. int16 residual ping-pong, int8 stage
+ *           buffers, and int32 C accumulator buffers (the lm_head C is the
+ *           biggest single buffer: 64 x 50304 x 4 ~= 12.9 MB).
+ *
+ * The DE-10 Nano DDR3 model channel is 1 GiB, so 512 MiB is comfortable.
+ *
+ * Nothing in the simulator assumes memory ends at 64 MB (or 256 MB): the L1
+ * cache and the coalescer are address-agnostic and load_data() bounds-checks
+ * against memory().size(). See the Phase-1 hidden-assumption sweep in the plan.
  * ============================================================================ */
 #ifndef GPT2_LAYOUT_H
 #define GPT2_LAYOUT_H
@@ -36,8 +54,10 @@
 
 /* --- top-level map --------------------------------------------------------- */
 
-/* Total external memory for the GPT-2 prefill bench: 256 MiB = 268,435,456 B. */
-#define GPT2_MEM_BYTES        (256u * 1024u * 1024u)
+/* Total external memory for the GPT-2 prefill bench: 512 MiB = 536,870,912 B.
+ * (Phase 1 was 256 MiB; Phase 4's full 12-layer transposed-weights + lm_head
+ * residency needs the extra headroom.) */
+#define GPT2_MEM_BYTES        (512u * 1024u * 1024u)
 
 /* First byte above the untouched legacy 64 MB map (== the linker's __stack_top,
  * 0x04000000); the per-lane stacks grow DOWN from here so this base is clear. */
@@ -53,7 +73,7 @@
  * line (cache_line_size_bytes default). */
 #define GPT2_SCRATCH_BASE     (((GPT2_ARTIFACT_BASE + GPT2_ARTIFACT_BYTES) + 127u) & ~127u)
 
-/* --- static assertions (fit the 256 MiB map) ------------------------------ */
+/* --- static assertions (fit the 512 MiB map) ------------------------------ */
 
 #if defined(__cplusplus)
 #define GPT2_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
@@ -64,11 +84,11 @@
 GPT2_STATIC_ASSERT(GPT2_ARTIFACT_BASE == 64u * 1024u * 1024u,
                    "artifact base must sit exactly at the 64 MB legacy boundary");
 GPT2_STATIC_ASSERT((uint64_t)GPT2_ARTIFACT_BASE + GPT2_ARTIFACT_BYTES <= GPT2_MEM_BYTES,
-                   "artifact blob overruns 256 MiB");
+                   "artifact blob overruns 512 MiB");
 GPT2_STATIC_ASSERT(GPT2_SCRATCH_BASE >= GPT2_ARTIFACT_BASE + GPT2_ARTIFACT_BYTES,
                    "scratch base must sit above the artifact blob");
 GPT2_STATIC_ASSERT(GPT2_SCRATCH_BASE < GPT2_MEM_BYTES,
-                   "scratch base overruns 256 MiB");
+                   "scratch base overruns 512 MiB");
 GPT2_STATIC_ASSERT((GPT2_SCRATCH_BASE & 127u) == 0u,
                    "scratch base must be 128-byte aligned");
 

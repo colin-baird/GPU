@@ -31,7 +31,7 @@
 function(add_gpu_kernel ELF_TARGET)
     cmake_parse_arguments(K
         "CXX;NO_SPILL_INTERLEAVE;REQUIRE_SPILL_INTERLEAVE"
-        "OPT;OUTPUT" "SOURCES;INCLUDES" ${ARGN})
+        "OPT;OUTPUT" "SOURCES;INCLUDES;DEFINES" ${ARGN})
 
     if(NOT K_SOURCES)
         message(FATAL_ERROR "add_gpu_kernel(${ELF_TARGET}): SOURCES is required")
@@ -84,6 +84,13 @@ function(add_gpu_kernel ELF_TARGET)
     # tests/mlp_forward_cc/CMakeLists.txt).
     foreach(_inc ${K_INCLUDES})
         list(APPEND _flags -I${_inc})
+    endforeach()
+    # DEFINES: extra preprocessor -D flags (e.g. re-dimensioning a
+    # dimension-parameterized kernel for a smaller CI config; the kernel's shared
+    # params header must guard the overridable macros with #ifndef). Backward
+    # compatible: kernels that pass no DEFINES compile exactly as before.
+    foreach(_def ${K_DEFINES})
+        list(APPEND _flags -D${_def})
     endforeach()
     if(K_CXX)
         list(APPEND _flags -std=gnu++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics)

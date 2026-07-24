@@ -69,7 +69,7 @@ tests/                      Benchmarks and ISA test flows
   layernorm_full_cc/          C (kernel_cc) mean-subtracted LayerNorm (per-channel gamma/beta fold, int16 in / int8 out): the first kernel to compute real GPT-2 math -- synthetic bit-exact bench + opt-in --real mode checking layer-0 ln1 on real weights against the Phase-0 golden
   softmax_causal_cc/          C (kernel_cc) in-kernel CAUSAL softmax epilog for GPT-2 attention (Phase 2b): int32 [T][T] scores -> max-scaled int8 P (masked entries 0) + int32 row denominators; runtime row-max + sum SMEM+BARRIER trees, branchless causal mask. Synthetic-only (no P golden by design; real validation is end-to-end in Phase 2c)
   attention_head_cc/          C (kernel_cc) single-head causal attention (Phase 2c): int8 Q/K/V from DRAM -> int8 context in one launch, chaining the computed-operand K^T staging, Q.K^T, the inline 2b softmax, P.V, and a RECIP_NORM + per-column requant epilog. Bit-exact vs `_attention_fixed` (synthetic CI + --real: all 12 layer-0 heads vs the Phase-0 golden). Carries the pause-point-#1 K-transpose-repack measurement (full vs staging-only vs staging-only-no-transpose)
-  gpt2_prefill_cc/            GPT-2 prefill Phase-1 plumbing: 256 MiB memory map, host multi-launch sequencer (tests/common/launch_sequencer.h), artifact loading; producer->consumer smoke sequence + opt-in artifact-load test (skips without weights)
+  gpt2_prefill_cc/            GPT-2 prefill: Phase-1 plumbing (512 MiB memory map, host multi-launch sequencer tests/common/launch_sequencer.h, artifact loading; producer->consumer smoke) AND the Phase-4 FLAGSHIP -- gpt2_prefill_cc_bench chains all 12 blocks + ln_f + lm_head, producing last-token logits BIT-EXACT to the Phase-0 model (argmax 262 ' the'). Real mode (opt-in, skips without weights) + always-run synthetic-small end-to-end CI regression (2 layers, d_model 128) vs a C++ golden from tests/common/gpt2_stage_goldens.h
   requant_epilog_cc/          C (kernel_cc) int32->int8 projection requant epilog (Phase 3): PLAIN (matmul_static+sat8) + GELU (fc1 pre-GELU-Q4.11 requant, |x|>=16 passthrough vs gpu_gelu, post-GELU requant) modes; synthetic CI bench both modes bit-exact vs a C++ golden (sfu_evaluate for GELU)
   resid_add16_cc/             C (kernel_cc) int16 static residual carry add (Phase 3, V3 static16): two rescales shifted separately, summed in int32, sat16; synthetic CI bench
   gpt2_block_cc/              GPT-2 block-0 END-TO-END bench (Phase 3): one full transformer block (real layer-0 weights) chained as 20+ fine-grained host launches, every stage bit-exact vs its Phase-0 golden (block output blk0_resid2 element-exact). Reuses layernorm_full/attention_head/matmul_shared/requant_epilog/resid_add16 ELFs; REAL-ONLY (skips without weights). Prints the Phase-3 per-stage cycle table + perf snapshot
@@ -269,6 +269,22 @@ python3 tools/bench_compare.py --baseline HEAD~1
 ```
 
 `bench_compare.py` builds the baseline in a temporary worktree, runs both sides under DRAMSim3 by default, stores results in `tools/.bench_history.db`, and prints a delta table. Pass `--fixed-memory` to compare under the fixed-latency stub instead.
+
+### GPT-2 124M prefill (flagship demo)
+
+The full GPT-2 124M prefill runs the fixed T=64 study prompt through all 12 transformer blocks + final LayerNorm + the 50304-wide lm_head, on the simulator, producing next-token logits **bit-exact** to the Phase-0 fixed-point reference model. It is host-driven multi-launch (embedding gather → 12 blocks → ln_f → lm_head), reusing the layernorm_full / attention_head / matmul_shared / requant_epilog / resid_add16 kernels unchanged.
+
+The real-weights bench is **opt-in** and skips (exit 77) without the weights. Prepare them once with `tools/gpt2_model.py` (download `model.safetensors` per that tool's instructions; the weights are never committed), which emits `models/gpt2/artifacts/`. Then:
+
+```bash
+# full 12-layer prefill, real weights (fixed-latency backend)
+./build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --real --artifacts-dir=models/gpt2/artifacts
+# honest DE-10 DDR3-800 cycle count
+./build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --real --artifacts-dir=models/gpt2/artifacts \
+    --memory-backend=dramsim3 --dramsim3-config-path=sim/configs/dram/DDR3_4Gb_x16_800.ini
+```
+
+It prints per-layer + stage-class (matmul / attention / epilog / LN / resid) cycle breakdowns, cycles/token, tokens/s at the 150 MHz fabric clock, and the top-10 logits; it verifies the last token's int32 logits bit-exact and that argmax == 262 (` the`, the float model's top-1). The always-run synthetic-small variant (`gpt2_prefill_cc_bench` with no args) exercises the same launch chain end-to-end in CI.
 
 ## Configuration And Tracing
 

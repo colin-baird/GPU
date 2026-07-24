@@ -313,6 +313,55 @@ timing, per-stage breakdown from the trace.
 **Exit:** real-weights prefill produces the float model's top-1 next token for the fixed
 prompt; perf report written; follow-on plan (decode + KV cache) sketched as a new plan doc.
 
+**Phase 4 COMPLETE (2026-07-23).** `tests/gpt2_prefill_cc/gpt2_prefill_cc_bench.cpp` runs
+the full 12-layer GPT-2 124M prefill and produces last-token logits **BIT-EXACT** to the
+Phase-0 model: all 50257 int32 logits match `study_logits_i32.bin` (0 mismatches) and
+argmax == **262 (' the')** == the float model's top-1. Verified on both backends (T=64,
+8 warps): fixed-latency **58,810,512 cycles** (919k cycles/token, 163.2 tokens/s @ 150 MHz)
+and dramsim3 DDR3-800 **61,831,336 cycles** (966k cycles/token, 155.3 tokens/s) — the
+honest DE-10 number is ~5% above the fixed stub (row-buffer/bus contention). Stage-class
+split (fixed): matmul 57.1%, attention 17.3%, epilog 16.2%, LN 5.8%, resid 3.6%; the
+50304-wide lm_head is the single biggest matmul (~10.5M cycles, ~18% of the run). Per-layer
+gating (resid1 + resid2 vs the `blkL` goldens) is green for all 12 layers; ln_f is bit-exact
+vs its golden.
+
+- **ZERO new kernels** (host-orchestration phase, as scoped). The 12-block chain generalizes
+  the Phase-3 `gpt2_block` launch logic into a shared `run_block` routine over a runtime
+  layer loop; per-layer constants come from the `h0..h11` manifest macros via an X-macro
+  table (`tests/gpt2_prefill_cc/gpt2_layer_consts.h`). The memory map is bumped to 512 MiB
+  (`gpt2_layout.h`) to hold all 12 layers' + lm_head host-transposed weights resident
+  (~118 MB, one-time HPS-DMA weight-prep analog) plus the activation/int32-C scratch
+  (`gpt2_prefill_layout.h`; lm_head C is 12.9 MB).
+- **Embedding decision (a):** a real prefill starts from token ids. The `h0.resid` golden IS
+  the embedding output, and its math (`sat16(sra_round(wte_q[id]·M16_1, s16) +
+  sra_round(wpe_q[pos]·M16_2, s16))`) is EXACTLY `resid_add16` (int16 carry·M16h + int8
+  delta·M16a, summed, sat16). So launch 0 gathers wte/wpe rows host-side (address
+  arithmetic, the HPS-DMA gather analog) and runs the existing `resid_add16` ELF with the
+  `emb.M16_*`/`emb.s16` constants — bit-exact vs `h0.resid`, no new kernel.
+- **lm_head:** `sep_lm` raw int32 logits (`matmul_shared` M=64/N=50304/K=768, NO requant);
+  argmax taken over the TRUE 50257 vocab (pad columns emit logit 0 and are excluded).
+- **Continuous regression:** a synthetic-small end-to-end config (2 layers, d_model 128 =
+  2 heads, d_ff 512, vocab 256, T=64) drives the SAME launch chain (embedding skipped —
+  starts from a synthetic int16 residual) and is verified against a C++ golden composed
+  from the single-copy stage-golden routines factored into `tests/common/gpt2_stage_goldens.h`
+  (the four Phase-2/3 unit benches were refactored to consume it — one copy, all still
+  bit-exact/green). CTest `gpt2_prefill_cc_synth` (+ `_w2`) always runs and is registered in
+  `run_workload_benchmarks.sh`; `gpt2_prefill_cc_real` (SKIP 77 without weights) is opt-in.
+  The synth reuses the six block-stage ELFs plus two re-dimensioned variant ELFs
+  (`layernorm_full_synth` / `resid_add16_synth`, same sources, `add_gpu_kernel`'s new
+  `DEFINES` overriding the `#ifndef`-guarded `LN_DMODEL`/`RA_COLS`). NB: d_model=128 makes
+  `num_warps=3` invalid for the N=128 matmuls (matmul_shared needs `N%(32·n_blocks)==0`,
+  i.e. `N%96==0` at 3 warps), so the adversarial variant uses 2 warps (`_w2`).
+- **12-layer-scale observations:** no hardware wall — a pure kernel-composition/orchestration
+  effort, no spec change (pause points untriggered). Per-layer cost is flat (~4.00M cycles
+  each, fixed) — the residual stream stays healthy across all 12 layers (per-layer resid1/2
+  gating green), consistent with the Phase-0 note that mid-layer attn/mlp fidelity is masked
+  by the residual. Runtime divergence is ~106 (fixed): a handful of LN sat8-clamp rails on
+  real data across 12 layers (all correctly reconverged via SETRPC/JOIN); the synthetic
+  adversarial config rails far more (~2377, all in the LN class) — real GPT-2 LN stays
+  in-range. Matmul dominance (57%) confirms the pause-point-#2 requant-throughput / matmul
+  ceiling as the standing hardware-lever question for any future speedup.
+
 ## Hardware pause points (pause + decide with user when hit)
 
 1. **Computed-operand transpose** (Phase 2c step 2): if the K/V SHST repack dominates

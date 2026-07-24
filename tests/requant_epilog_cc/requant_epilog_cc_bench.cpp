@@ -22,6 +22,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include "../common/gpt2_stage_goldens.h"
 #include "../common/launch_sequencer.h"
 #include "requant_epilog_params.h"
 
@@ -64,15 +65,9 @@ constexpr uint32_t kMBase = 0x00250000u;
 constexpr uint32_t kGmBase = 0x00260000u;
 constexpr uint32_t kParamsBase = 0x00270000u;
 
-// --- integer primitives (bit-identical to requant_epilog_kernel.c) -----------
-int32_t sra_round64(int64_t v, uint32_t k) {
-    return static_cast<int32_t>((v + (static_cast<int64_t>(1) << (k - 1u))) >> k);
-}
-int32_t sat8(int32_t v) {
-    if (v > RQ_SAT8) v = RQ_SAT8;
-    if (v < -RQ_SAT8) v = -RQ_SAT8;
-    return v;
-}
+// The requant golden math (PLAIN + GELU) lives in the shared header
+// tests/common/gpt2_stage_goldens.h — one copy for all the GPT-2 benches. This
+// bench uses gpt2_golden::requant_plain_elem / requant_gelu_elem.
 
 uint32_t mix(uint32_t h) {
     h ^= h >> 15; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
@@ -155,29 +150,12 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
     std::vector<int8_t> golden(kRows * n);
     for (uint32_t r = 0; r < kRows; ++r) {
         for (uint32_t c = 0; c < n; ++c) {
-            const int32_t a = cacc[r * n + c] + bias[c];   // bias in acc domain
-            int32_t y8;
-            if (!gelu_mode) {
-                y8 = sat8(sra_round64(static_cast<int64_t>(a) * m[c], s1));
-            } else {
-                const int32_t x411 = sra_round64(static_cast<int64_t>(a) * m[c], s1);
-                int32_t xclip = x411;
-                if (xclip < RQ_GELU_CLIP_LO) xclip = RQ_GELU_CLIP_LO;
-                if (xclip > RQ_GELU_CLIP_HI) xclip = RQ_GELU_CLIP_HI;
-                const int32_t gel = static_cast<int32_t>(
-                    sfu_evaluate(sfu, static_cast<uint8_t>(RQ_SFU_FID_GELU),
-                                 static_cast<uint32_t>(xclip)));
-                int32_t gout;
-                if (x411 >= RQ_GELU_BOUND) {
-                    gout = x411;
-                } else if (x411 <= -RQ_GELU_BOUND) {
-                    gout = 0;
-                } else {
-                    gout = gel;
-                }
-                y8 = sat8(sra_round64(static_cast<int64_t>(gout) * gm[c], s2));
-            }
-            golden[r * n + c] = static_cast<int8_t>(y8);
+            const int32_t acc = cacc[r * n + c];
+            golden[r * n + c] =
+                !gelu_mode
+                    ? gpt2_golden::requant_plain_elem(acc, bias[c], m[c], s1)
+                    : gpt2_golden::requant_gelu_elem(acc, bias[c], m[c], s1, gm[c], s2,
+                                                     sfu, static_cast<uint8_t>(RQ_SFU_FID_GELU));
         }
     }
 

@@ -32,9 +32,20 @@
 
 /* ---- Dims (both fixed at compile time; every block residual add is [64][768]) */
 #define RA_ROWS   64u    /* T: token rows                                       */
-#define RA_COLS   768u   /* d_model                                             */
 #define RA_LANES  32u    /* warp width                                          */
+/* RA_COLS / RA_CHUNKS default to GPT-2 d_model=768 but are #ifndef-overridable
+ * via add_gpu_kernel DEFINES so the Phase-4 synthetic prefill (d_model=128,
+ * RA_CHUNKS=4) can build a re-dimensioned variant ELF from this same source.
+ * The default build is byte-for-byte unchanged; the RA_LANES*RA_CHUNKS==RA_COLS
+ * assert below still pins the tiling. The embedding gather+requant (Phase 4
+ * launch 0) also reuses this kernel: wte-row int16 carry + wpe-row int8 delta
+ * with the emb.M16_1 / emb.M16_2 / emb.s16 constants -> the h0.resid int16. */
+#ifndef RA_COLS
+#define RA_COLS   768u   /* d_model                                             */
+#endif
+#ifndef RA_CHUNKS
 #define RA_CHUNKS 24u    /* columns per lane: col = lane + 32*j (32*24 == 768)  */
+#endif
 
 /* ---- Saturation (chk_i16 np.clip(-32767, 32767)) ------------------------- */
 #define RA_SAT16  32767

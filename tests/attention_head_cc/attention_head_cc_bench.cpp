@@ -33,6 +33,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include "../common/gpt2_stage_goldens.h"
 #include "../common/launch_sequencer.h"
 #include "attention_head_params.h"
 
@@ -95,90 +96,10 @@ constexpr uint32_t kCtxBase = 0x00103000u; // int8 [64][64]
 constexpr uint32_t kParamsBase = 0x00104000u;
 constexpr uint32_t kCxmBase = 0x00104100u; // int32 [64]
 
-// --- shared integer primitives (bit-identical to attention_head_kernel.c) ----
-
-int32_t sra_round32(int32_t v, uint32_t k) {
-    return (v + static_cast<int32_t>(1u << (k - 1u))) >> k;
-}
-int32_t sra_round64(int64_t v, uint32_t k) {
-    return static_cast<int32_t>((v + (static_cast<int64_t>(1) << (k - 1u))) >> k);
-}
-// rshift_round with a RUNTIME shift (mirrors numpy rshift_round incl. k==0 -> v).
-int32_t rshift_round_rt(int64_t v, uint32_t k) {
-    if (k == 0u) {
-        return static_cast<int32_t>(v);
-    }
-    return static_cast<int32_t>((v + (static_cast<int64_t>(1) << (k - 1u))) >> k);
-}
-int32_t smax(int32_t a, int32_t b) { return a > b ? a : b; }
-int32_t smin(int32_t a, int32_t b) { return a < b ? a : b; }
-int8_t sat8(int32_t v) {
-    if (v > ATTN_SAT8) v = ATTN_SAT8;
-    if (v < -ATTN_SAT8) v = -ATTN_SAT8;
-    return static_cast<int8_t>(v);
-}
-
-// Bit-exact single-head golden — mirrors tools/gpt2_model.py `_attention_fixed`
-// (one head) AND attention_head_kernel.c exactly. q/k/v are [T][HD] int8;
-// cx_m is [HD] int32; ctx_out is [T][HD] int8.
-void attention_head_reference(const int8_t* q, const int8_t* k, const int8_t* v,
-                              const LookupTable& sfu, int32_t score_m,
-                              uint32_t score_s, const int32_t* cx_m, uint32_t cx_s,
-                              int8_t* ctx_out) {
-    std::vector<int32_t> score(kT * kT);
-    for (uint32_t i = 0; i < kT; ++i) {
-        for (uint32_t j = 0; j < kT; ++j) {
-            int32_t acc = 0;
-            for (uint32_t d = 0; d < kHD; ++d) {
-                acc += static_cast<int32_t>(q[i * kHD + d]) *
-                       static_cast<int32_t>(k[j * kHD + d]);
-            }
-            score[i * kT + j] = acc;
-        }
-    }
-    for (uint32_t i = 0; i < kT; ++i) {
-        // rowmax over valid (causal j<=i) columns; invalid seeded INT32_MIN.
-        int32_t rowmax = INT32_MIN;
-        for (uint32_t j = 0; j <= i; ++j) {
-            rowmax = smax(rowmax, score[i * kT + j]);
-        }
-        std::array<int32_t, ATTN_T> p{};
-        int32_t den = 0;
-        for (uint32_t j = 0; j < kT; ++j) {
-            const int32_t sc = score[i * kT + j];
-            const int32_t delta = static_cast<int32_t>(
-                static_cast<uint32_t>(rowmax) - static_cast<uint32_t>(sc));
-            const int64_t prod = static_cast<int64_t>(delta) * static_cast<int64_t>(score_m);
-            int32_t u = smin(smax(sra_round64(prod, score_s), 0),
-                             static_cast<int32_t>(ATTN_U16_MAX));
-            const uint32_t e = sfu_evaluate(sfu, kFidExp2Neg, static_cast<uint32_t>(u));
-            int32_t pv = smin(sra_round32(static_cast<int32_t>(e), ATTN_P_RSHIFT), ATTN_P_MAX);
-            if (j > i) {
-                pv = 0;  // causal mask
-            }
-            p[j] = pv;
-            den += pv;
-        }
-        if (den < 1) {
-            den = 1;
-        }
-        const uint32_t packed =
-            sfu_evaluate(sfu, kFidRecipNorm, static_cast<uint32_t>(den));
-        const uint32_t mant = packed & 0xFFFFu;
-        const uint32_t eexp = packed >> 16;
-        for (uint32_t col = 0; col < kHD; ++col) {
-            int32_t ctx_num = 0;
-            for (uint32_t j = 0; j < kT; ++j) {
-                ctx_num += p[j] * static_cast<int32_t>(v[j * kHD + col]);
-            }
-            const int32_t raw =
-                rshift_round_rt(static_cast<int64_t>(ctx_num) * static_cast<int64_t>(mant), eexp);
-            const int8_t cq =
-                sat8(sra_round64(static_cast<int64_t>(raw) * static_cast<int64_t>(cx_m[col]), cx_s));
-            ctx_out[i * kHD + col] = cq;
-        }
-    }
-}
+// Bit-exact single-head golden (mirrors tools/gpt2_model.py `_attention_fixed`
+// one head AND attention_head_kernel.c) now lives in the shared header
+// tests/common/gpt2_stage_goldens.h — one copy for all the GPT-2 benches. This
+// bench uses gpt2_golden::attention_head_reference.
 
 // --- deterministic synthetic inputs -----------------------------------------
 
@@ -305,8 +226,9 @@ int verify_synthetic(const Options& options, const LookupTable& sfu) {
     gen_constants(score_m, score_s, cx_m, cx_s);
 
     std::vector<int8_t> golden(kT * kHD);
-    attention_head_reference(q.data(), k.data(), v.data(), sfu, score_m, score_s,
-                             cx_m.data(), cx_s, golden.data());
+    gpt2_golden::attention_head_reference(q.data(), k.data(), v.data(), kT, kHD, sfu,
+                                          kFidExp2Neg, kFidRecipNorm, score_m, score_s,
+                                          cx_m.data(), cx_s, golden.data());
 
     SimConfig config = make_config(options, SimConfig{}.external_memory_size_bytes);
     config.validate();

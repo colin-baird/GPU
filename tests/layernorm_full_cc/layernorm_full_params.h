@@ -32,9 +32,18 @@
 
 /* ---- Dims (fixed at compile time) ---------------------------------------- */
 #define LN_TOKENS   64u   /* T: token rows (GPT-2 prefill sequence length) */
+/* LN_DMODEL / LN_CHUNKS default to GPT-2 d_model=768 but are #ifndef-overridable
+ * via add_gpu_kernel DEFINES so a smaller CI config (e.g. the Phase-4 synthetic
+ * prefill at d_model=128, LN_CHUNKS=4) can build a re-dimensioned variant ELF
+ * from this same source. The default build is byte-for-byte unchanged; the
+ * LN_LANES*LN_CHUNKS==LN_DMODEL assert below still pins the tiling. */
+#ifndef LN_DMODEL
 #define LN_DMODEL   768u  /* D: normalized dimension (GPT-2 d_model)        */
+#endif
 #define LN_LANES    32u   /* warp width; each lane owns LN_CHUNKS channels  */
+#ifndef LN_CHUNKS
 #define LN_CHUNKS   24u   /* channels per lane: ch = lane + LN_LANES*j      */
+#endif
 
 /* ---- Pre-shift p and c*r shift Q (derived offline from n=768, in_bits=16;
  * see _ln_manifest overflow design). LOCKED — static-asserted below and

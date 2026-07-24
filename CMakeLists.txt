@@ -93,13 +93,6 @@ if(BUILD_TESTS)
     # opt-in --real mode (all 12 layer-0 heads bit-exact vs the Phase-0 golden).
     add_subdirectory(tests/attention_head_cc)
 
-    # GPT-2 prefill, Phase 1 (project-plans/precious-tumbling-melody.md): the
-    # multi-launch plumbing later phases build on -- a 256 MiB memory map, a
-    # host-side launch sequencer (tests/common/launch_sequencer.h), and
-    # artifact-blob loading. Producer->consumer two-ELF smoke sequence over one
-    # persistent FlatMemory; opt-in artifact-load test skips without weights.
-    add_subdirectory(tests/gpt2_prefill_cc)
-
     # GPT-2 block building blocks, Phase 3 (project-plans/precious-tumbling-melody.md):
     # the two new elementwise epilog kernels the block chain needs, each with a
     # synthetic weights-free CI bench bit-exact vs a C++ golden. requant_epilog
@@ -107,6 +100,15 @@ if(BUILD_TESTS)
     # the int16 static residual carry add.
     add_subdirectory(tests/requant_epilog_cc)
     add_subdirectory(tests/resid_add16_cc)
+
+    # GPT-2 prefill, Phase 1 + Phase 4 (project-plans/precious-tumbling-melody.md):
+    # the multi-launch plumbing (a 512 MiB memory map, the host-side launch
+    # sequencer, artifact-blob loading) AND the flagship deliverable -- the full
+    # 12-layer prefill producing next-token logits bit-exact to the Phase-0 model
+    # (gpt2_prefill_cc_bench), plus a synthetic-small always-run CI regression.
+    # Added AFTER the block-stage kernel subdirs (layernorm_full / attention_head /
+    # matmul_shared / requant_epilog / resid_add16) since it reuses their ELFs.
+    add_subdirectory(tests/gpt2_prefill_cc)
 
     # GPT-2 block-0 end-to-end, Phase 3: one full transformer block (real layer-0
     # weights) chained as 20+ fine-grained host launches via the launch

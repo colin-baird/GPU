@@ -15,6 +15,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include "../common/gpt2_stage_goldens.h"
 #include "../common/launch_sequencer.h"
 #include "resid_add16_params.h"
 
@@ -44,14 +45,9 @@ constexpr uint32_t kHBase = 0x00100000u;   // int16 [64][768]
 constexpr uint32_t kDeltaBase = 0x00120000u;  // int8 [64][768]
 constexpr uint32_t kOutBase = 0x00140000u;   // int16 [64][768]
 
-int32_t sra_round64(int64_t v, uint32_t k) {
-    return static_cast<int32_t>((v + (static_cast<int64_t>(1) << (k - 1u))) >> k);
-}
-int32_t sat16(int32_t v) {
-    if (v > RA_SAT16) v = RA_SAT16;
-    if (v < -RA_SAT16) v = -RA_SAT16;
-    return v;
-}
+// The resid-add16 golden math lives in the shared header
+// tests/common/gpt2_stage_goldens.h — one copy for all the GPT-2 benches. This
+// bench uses gpt2_golden::resid_add16_elem.
 uint32_t mix(uint32_t h) {
     h ^= h >> 15; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
     return h;
@@ -121,10 +117,7 @@ int main(int argc, char* argv[]) {
         // C++ golden.
         std::vector<int16_t> golden(kRows * kCols);
         for (uint32_t i = 0; i < kRows * kCols; ++i) {
-            const int32_t acc =
-                sra_round64(static_cast<int64_t>(h[i]) * m16h, s16) +
-                sra_round64(static_cast<int64_t>(delta[i]) * m16a, s16);
-            golden[i] = static_cast<int16_t>(sat16(acc));
+            golden[i] = gpt2_golden::resid_add16_elem(h[i], delta[i], m16h, m16a, s16);
         }
 
         SimConfig config;

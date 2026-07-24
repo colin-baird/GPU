@@ -54,3 +54,76 @@ add_test(NAME gpt2_launch_smoke_w3 COMMAND gpt2_phase1_smoke --mode=launch --num
 add_test(NAME gpt2_artifact_load COMMAND gpt2_phase1_smoke --mode=artifact
          --artifacts-dir=${_gpt2_artifacts_dir})
 set_tests_properties(gpt2_artifact_load PROPERTIES SKIP_RETURN_CODE 77)
+
+# ============================================================================
+# Phase 4: gpt2_prefill_cc_bench — the full 12-layer prefill deliverable, plus a
+# synthetic-small (2 layers, d_model=128) always-run CI regression.
+# ============================================================================
+
+# Re-dimensioned variant ELFs for the synthetic-small config (d_model=128,
+# d_ff=512). Same kernel SOURCES as the 768-wide production ELFs; the params
+# headers #ifndef-guard LN_DMODEL/LN_CHUNKS and RA_COLS/RA_CHUNKS so a DEFINES
+# override re-tiles them. NOT new kernels (this phase is host orchestration) —
+# alternate-dimension builds of existing kernels for the small CI config.
+add_gpu_kernel(layernorm_full_synth_cc_kernel
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+    DEFINES LN_DMODEL=128u LN_CHUNKS=4u)
+add_gpu_kernel(resid_add16_synth_cc_kernel
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/resid_add16_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+    DEFINES RA_COLS=128u RA_CHUNKS=4u)
+
+# The bench reuses the same six block-stage ELFs as gpt2_block_cc, plus the two
+# synth variants above. It builds only when every required kernel target exists
+# (a weights-free checkout still configures cleanly; --real SKIPs at runtime).
+set(_gpt2_prefill_needed
+    layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
+    requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel
+    resid_add16_cc_kernel layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel)
+set(_gpt2_prefill_ok TRUE)
+foreach(_t ${_gpt2_prefill_needed})
+    if(NOT TARGET ${_t})
+        message(STATUS "Skipping gpt2_prefill_cc_bench: kernel target ${_t} not built")
+        set(_gpt2_prefill_ok FALSE)
+    endif()
+endforeach()
+
+if(_gpt2_prefill_ok)
+    add_executable(gpt2_prefill_cc_bench gpt2_prefill_cc_bench.cpp)
+    add_dependencies(gpt2_prefill_cc_bench ${_gpt2_prefill_needed})
+    target_link_libraries(gpt2_prefill_cc_bench PRIVATE gpu_sim_lib)
+    target_include_directories(gpt2_prefill_cc_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+    target_compile_definitions(gpt2_prefill_cc_bench PRIVATE
+        LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
+        ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
+        MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
+        REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
+        REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
+        RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
+        LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
+        RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}"
+        SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
+        GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
+    if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
+        target_include_directories(gpt2_prefill_cc_bench PRIVATE ${_gpt2_artifacts_dir})
+        target_compile_definitions(gpt2_prefill_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
+    endif()
+
+    # Synthetic-small end-to-end, always runs (no weights). d_model=128 (2 heads)
+    # -> matmul_shared's N%(32*n_blocks) tiling supports {1,2,4,8} warps but NOT 3
+    # (n_blocks=3 needs N%96==0, which the 128-wide proj/fc2 and 256-wide lm_head
+    # columns violate), so the adversarial variant uses a valid non-8 partition (2
+    # warps -> n_blocks 2 vs 4).
+    add_test(NAME gpt2_prefill_cc_synth COMMAND gpt2_prefill_cc_bench)
+    add_test(NAME gpt2_prefill_cc_synth_w2 COMMAND gpt2_prefill_cc_bench --num-warps=2)
+
+    # Real 12-layer prefill: opt-in, SKIPs (exit 77) without models/gpt2/artifacts/.
+    # Generous timeout (the 50304-wide lm_head is the single biggest matmul).
+    add_test(NAME gpt2_prefill_cc_real COMMAND gpt2_prefill_cc_bench --real
+             --artifacts-dir=${_gpt2_artifacts_dir})
+    set_tests_properties(gpt2_prefill_cc_real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200)
+endif()

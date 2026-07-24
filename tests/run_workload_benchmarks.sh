@@ -105,6 +105,7 @@ benchmark_specs=(
     "attention_head_cc:tests/attention_head_cc/attention_head_cc_bench"
     "requant_epilog_cc:tests/requant_epilog_cc/requant_epilog_cc_bench"
     "resid_add16_cc:tests/resid_add16_cc/resid_add16_cc_bench"
+    "gpt2_prefill_cc:tests/gpt2_prefill_cc/gpt2_prefill_cc_bench"
     # --- reference (hand-written .S baselines) ---
     "matmul:tests/matmul/matmul_bench"
     "matmul_shared:tests/matmul_shared/matmul_shared_bench"
