@@ -126,6 +126,12 @@ if(BUILD_TESTS)
     # variant ELFs, so it is added AFTER gpt2_prefill_cc / the kernel subdirs.
     add_subdirectory(tests/gpt2_decode_cc)
 
+    # GPT-2 decode-shaped kernels, Phase 2
+    # (project-plans/quietly-caching-heron.md): variable-T single-row decode
+    # attention for all heads of one layer. Consumes the pinned KV-cache layout
+    # (tests/gpt2_decode_cc/gpt2_decode_layout.h), so it is added after it.
+    add_subdirectory(tests/attention_decode_cc)
+
     # Cross-stage accessor naming lint. Phase 6 of the
     # naming-and-access-discipline refactor: enforcement mode (any
     # finding fails the test). Use `tools/lint_timing_naming.py

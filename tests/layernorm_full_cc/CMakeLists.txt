@@ -9,17 +9,26 @@
 # Skips gracefully if no RISC-V cross-compiler / python3.
 add_gpu_kernel(layernorm_full_cc_kernel INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c)
+# Single-token (1-row) decode variant: same source, LN_TOKENS overridden to 1 via
+# DEFINES (project-plans/quietly-caching-heron.md Phase 2). The fixed-wave
+# structure keeps the barrier count uniform at T=1 (num_waves = ceil(1/nw) = 1,
+# every resident warp crosses both barriers; only warp 0 owns the row). Exercised
+# by the same bench under --t1.
+add_gpu_kernel(layernorm_full_t1_cc_kernel INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
+    DEFINES LN_TOKENS=1u)
 
 if(NOT TARGET layernorm_full_cc_kernel)
     return()
 endif()
 
 add_executable(layernorm_full_cc_bench layernorm_full_cc_bench.cpp)
-add_dependencies(layernorm_full_cc_bench layernorm_full_cc_kernel)
+add_dependencies(layernorm_full_cc_bench layernorm_full_cc_kernel layernorm_full_t1_cc_kernel)
 target_link_libraries(layernorm_full_cc_bench PRIVATE gpu_sim_lib)
 target_include_directories(layernorm_full_cc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(layernorm_full_cc_bench PRIVATE
     LAYERNORM_FULL_KERNEL_ELF="${layernorm_full_cc_kernel_ELF}"
+    LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
     SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_bringup_image.bin")
 
 # Real mode (--real) needs the GPT-2 memory map (tests/gpt2_prefill_cc) and, when
@@ -41,6 +50,9 @@ add_test(NAME layernorm_full_cc_bench COMMAND layernorm_full_cc_bench)
 # distribution (22/21/21) that exercises the guarded-wave barrier discipline
 # (every warp must still execute an identical barrier count).
 add_test(NAME layernorm_full_cc_bench_w3 COMMAND layernorm_full_cc_bench --num-warps=3)
+# Single-token (1-row) decode variant: only warp 0 owns the row, but ALL warps
+# cross both barriers (num_waves = 1) — the barrier-uniformity check at T=1.
+add_test(NAME layernorm_full_cc_bench_t1 COMMAND layernorm_full_cc_bench --t1)
 
 # Real mode: layer-0 ln1 on real GPT-2 weights, bit-exact vs the Phase-0 golden.
 # SKIPs (exit 77) when models/gpt2/artifacts/ is absent.

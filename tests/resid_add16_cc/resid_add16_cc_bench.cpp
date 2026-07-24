@@ -29,6 +29,9 @@
 #ifndef RESID_ADD16_ELF
 #define RESID_ADD16_ELF "resid_add16_cc_kernel.elf"
 #endif
+#ifndef RESID_ADD16_T1_ELF
+#define RESID_ADD16_T1_ELF "resid_add16_t1_cc_kernel.elf"
+#endif
 
 using namespace gpu_sim;
 
@@ -56,6 +59,7 @@ uint32_t mix(uint32_t h) {
 struct Options {
     uint32_t num_warps = MAX_WARPS;
     uint64_t max_cycles = 5'000'000;
+    bool t1 = false;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path;
 };
@@ -66,11 +70,13 @@ Options parse_options(int argc, char* argv[]) {
         const std::string arg = argv[i];
         if (arg == "--help") {
             std::cerr << "Usage: " << argv[0]
-                      << " [--num-warps=N] [--max-cycles=N] [--json]\n"
+                      << " [--num-warps=N] [--max-cycles=N] [--t1] [--json]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n";
             std::exit(0);
         } else if (arg == "--json") {
             /* accepted + ignored */
+        } else if (arg == "--t1") {
+            o.t1 = true;   /* single-token (1-row) decode variant */
         } else if (arg.rfind("--num-warps=", 0) == 0) {
             o.num_warps = static_cast<uint32_t>(std::stoul(arg.substr(12), nullptr, 0));
         } else if (arg.rfind("--max-cycles=", 0) == 0) {
@@ -102,9 +108,13 @@ int main(int argc, char* argv[]) {
         const int32_t m16a = 1077748313;
         const uint32_t s16 = 22u;
 
-        std::vector<int16_t> h(kRows * kCols);
-        std::vector<int8_t> delta(kRows * kCols);
-        for (uint32_t r = 0; r < kRows; ++r) {
+        // --t1: single-token (1-row) decode variant exercises the RA_ROWS=1 ELF.
+        const uint32_t rows = options.t1 ? 1u : kRows;
+        const char* elf = options.t1 ? RESID_ADD16_T1_ELF : RESID_ADD16_ELF;
+
+        std::vector<int16_t> h(rows * kCols);
+        std::vector<int8_t> delta(rows * kCols);
+        for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t c = 0; c < kCols; ++c) {
                 // carry spans the full int16 range (incl. values that rail out16).
                 h[r * kCols + c] =
@@ -115,8 +125,8 @@ int main(int argc, char* argv[]) {
         }
 
         // C++ golden.
-        std::vector<int16_t> golden(kRows * kCols);
-        for (uint32_t i = 0; i < kRows * kCols; ++i) {
+        std::vector<int16_t> golden(rows * kCols);
+        for (uint32_t i = 0; i < rows * kCols; ++i) {
             golden[i] = gpt2_golden::resid_add16_elem(h[i], delta[i], m16h, m16a, s16);
         }
 
@@ -126,13 +136,13 @@ int main(int argc, char* argv[]) {
         config.dramsim3_config_path = options.dramsim3_config_path;
         config.validate();
         FunctionalModel model(config);
-        for (uint32_t i = 0; i < kRows * kCols; ++i) {
+        for (uint32_t i = 0; i < rows * kCols; ++i) {
             model.memory().write16(kHBase + i * 2u, static_cast<uint16_t>(h[i]));
             model.memory().write8(kDeltaBase + i, static_cast<uint8_t>(delta[i]));
             model.memory().write16(kOutBase + i * 2u, 0);
         }
 
-        const LaunchStep step{RESID_ADD16_ELF,
+        const LaunchStep step{elf,
                               {kHBase, kDeltaBase, kOutBase,
                                static_cast<uint32_t>(m16h), static_cast<uint32_t>(m16a), s16},
                               options.max_cycles};
@@ -144,7 +154,7 @@ int main(int argc, char* argv[]) {
         }
 
         uint32_t mismatches = 0;
-        for (uint32_t i = 0; i < kRows * kCols; ++i) {
+        for (uint32_t i = 0; i < rows * kCols; ++i) {
             const int16_t got = static_cast<int16_t>(model.memory().read16(kOutBase + i * 2u));
             if (got != golden[i]) {
                 if (mismatches < 8) {
@@ -159,9 +169,9 @@ int main(int argc, char* argv[]) {
             return kExitMismatch;
         }
 
-        std::cout << "resid_add16 (C kernel_cc) verified\n";
+        std::cout << "resid_add16 (C kernel_cc) verified" << (options.t1 ? " [t1]" : "") << "\n";
         std::cout << "  resident warps: " << options.num_warps << "\n";
-        std::cout << "  [64][768] int16 carry + int8 delta -> int16: element-exact vs golden\n";
+        std::cout << "  [" << rows << "][768] int16 carry + int8 delta -> int16: element-exact vs golden\n";
         std::cout << "  divergent branches: " << lr.stats.divergent_branches
                   << (lr.stats.divergent_branches == 0 ? " (uniform)\n" : "\n");
         // Canonical metric lines for run_workload_benchmarks.sh.

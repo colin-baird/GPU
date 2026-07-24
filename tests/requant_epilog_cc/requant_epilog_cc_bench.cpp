@@ -40,6 +40,12 @@
 #ifndef REQUANT_EPILOG_GELU_ELF
 #define REQUANT_EPILOG_GELU_ELF "requant_epilog_gelu_cc_kernel.elf"
 #endif
+#ifndef REQUANT_EPILOG_PLAIN_T1_ELF
+#define REQUANT_EPILOG_PLAIN_T1_ELF "requant_epilog_plain_t1_cc_kernel.elf"
+#endif
+#ifndef REQUANT_EPILOG_GELU_T1_ELF
+#define REQUANT_EPILOG_GELU_T1_ELF "requant_epilog_gelu_t1_cc_kernel.elf"
+#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
 #endif
@@ -77,6 +83,7 @@ uint32_t mix(uint32_t h) {
 struct Options {
     uint32_t num_warps = MAX_WARPS;
     uint64_t max_cycles = 5'000'000;
+    bool t1 = false;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path;
 };
@@ -87,11 +94,13 @@ Options parse_options(int argc, char* argv[]) {
         const std::string arg = argv[i];
         if (arg == "--help") {
             std::cerr << "Usage: " << argv[0]
-                      << " [--num-warps=N] [--max-cycles=N] [--json]\n"
+                      << " [--num-warps=N] [--max-cycles=N] [--t1] [--json]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n";
             std::exit(0);
         } else if (arg == "--json") {
             /* accepted + ignored (structured metrics come from the printed lines) */
+        } else if (arg == "--t1") {
+            o.t1 = true;   /* single-token (1-row) decode variant */
         } else if (arg.rfind("--num-warps=", 0) == 0) {
             o.num_warps = static_cast<uint32_t>(std::stoul(arg.substr(12), nullptr, 0));
         } else if (arg.rfind("--max-cycles=", 0) == 0) {
@@ -128,10 +137,12 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
     const uint32_t n = gelu_mode ? 3072u : 768u;
     const uint32_t chunks = n / 32u;
     (void)chunks;
+    // --t1: single-token (1-row) decode variant exercises the RQ_ROWS=1 ELFs.
+    const uint32_t rows = options.t1 ? 1u : kRows;
 
     // Deterministic int32 accumulators spanning the passthrough + mid ranges.
-    std::vector<int32_t> cacc(kRows * n);
-    for (uint32_t r = 0; r < kRows; ++r) {
+    std::vector<int32_t> cacc(rows * n);
+    for (uint32_t r = 0; r < rows; ++r) {
         for (uint32_t c = 0; c < n; ++c) {
             const uint32_t h = mix(0xABCDu * (gelu_mode ? 3u : 1u) + r * 131u + c * 977u);
             cacc[r * n + c] = static_cast<int32_t>(h % 400001u) - 200000;  // [-200000,200000]
@@ -147,8 +158,8 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
     }
 
     // ---- C++ golden -----------------------------------------------------------
-    std::vector<int8_t> golden(kRows * n);
-    for (uint32_t r = 0; r < kRows; ++r) {
+    std::vector<int8_t> golden(rows * n);
+    for (uint32_t r = 0; r < rows; ++r) {
         for (uint32_t c = 0; c < n; ++c) {
             const int32_t acc = cacc[r * n + c];
             golden[r * n + c] =
@@ -169,7 +180,7 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
     if (gelu_mode) {
         load_lookup_table(model, SFU_IMAGE_PATH);   // fid 5 gelu_tanh
     }
-    for (uint32_t i = 0; i < kRows * n; ++i) {
+    for (uint32_t i = 0; i < rows * n; ++i) {
         model.memory().write32(kCBase + i * 4u, static_cast<uint32_t>(cacc[i]));
         model.memory().write8(kYBase + i, 0);
     }
@@ -185,7 +196,9 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
     model.memory().write32(kParamsBase + RQ_PARAM_GELU_M, kGmBase);
     const uint32_t shifts = gelu_mode ? (s1 | (s2 << 16)) : s1;
 
-    const std::string elf = gelu_mode ? REQUANT_EPILOG_GELU_ELF : REQUANT_EPILOG_PLAIN_ELF;
+    const std::string elf =
+        options.t1 ? (gelu_mode ? REQUANT_EPILOG_GELU_T1_ELF : REQUANT_EPILOG_PLAIN_T1_ELF)
+                   : (gelu_mode ? REQUANT_EPILOG_GELU_ELF : REQUANT_EPILOG_PLAIN_ELF);
     const LaunchStep step{elf, {kCBase, kYBase, kParamsBase, n, shifts, 0u}, options.max_cycles};
     const LaunchResult lr = run_launch(model, config, step);
     total_cycles += lr.cycles;
@@ -198,7 +211,7 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
     }
 
     uint32_t mismatches = 0;
-    for (uint32_t i = 0; i < kRows * n; ++i) {
+    for (uint32_t i = 0; i < rows * n; ++i) {
         const int8_t got = static_cast<int8_t>(model.memory().read8(kYBase + i));
         if (got != golden[i]) {
             if (mismatches < 8) {
@@ -213,7 +226,7 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
         std::cerr << "requant_epilog[" << tag << "]: " << mismatches << " mismatch(es)\n";
         return false;
     }
-    std::cout << "  " << tag << " (N=" << n << "): element-exact vs golden; "
+    std::cout << "  " << tag << " (M=" << rows << " N=" << n << "): element-exact vs golden; "
               << "cycles=" << lr.cycles << " issued=" << lr.stats.total_instructions_issued
               << " divergent=" << lr.stats.divergent_branches
               << (lr.stats.divergent_branches == 0 ? " (uniform)\n" : "\n");
@@ -226,7 +239,7 @@ int main(int argc, char* argv[]) {
     try {
         const Options options = parse_options(argc, argv);
         const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
-        std::cout << "requant_epilog (C kernel_cc) verified\n";
+        std::cout << "requant_epilog (C kernel_cc) verified" << (options.t1 ? " [t1]" : "") << "\n";
         std::cout << "  resident warps: " << options.num_warps << "\n";
         uint64_t total_cycles = 0, total_issued = 0;
         if (!run_and_check(options, sfu, /*gelu_mode=*/false, total_cycles, total_issued)) {

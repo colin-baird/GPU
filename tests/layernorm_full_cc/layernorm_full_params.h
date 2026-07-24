@@ -31,7 +31,14 @@
 #define LAYERNORM_FULL_PARAMS_H
 
 /* ---- Dims (fixed at compile time) ---------------------------------------- */
+/* LN_TOKENS defaults to the 64-row GPT-2 prefill sequence length but is
+ * #ifndef-overridable via add_gpu_kernel DEFINES so a single-token decode build
+ * (LN_TOKENS=1u, project-plans/quietly-caching-heron.md Phase 2) re-dimensions
+ * the row count from this same source. The fixed-wave/barrier structure keeps
+ * the barrier count uniform at any row count (num_waves = ceil(T/num_warps)). */
+#ifndef LN_TOKENS
 #define LN_TOKENS   64u   /* T: token rows (GPT-2 prefill sequence length) */
+#endif
 /* LN_DMODEL / LN_CHUNKS default to GPT-2 d_model=768 but are #ifndef-overridable
  * via add_gpu_kernel DEFINES so a smaller CI config (e.g. the Phase-4 synthetic
  * prefill at d_model=128, LN_CHUNKS=4) can build a re-dimensioned variant ELF

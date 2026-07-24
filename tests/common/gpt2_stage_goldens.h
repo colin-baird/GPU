@@ -236,6 +236,80 @@ inline void attention_head_reference(const int8_t* q, const int8_t* k,
     }
 }
 
+// ============================================================================
+// Decode-step single-row causal attention (project-plans/quietly-caching-heron.md
+// § Phase 2). The autoregressive decode step computes attention for ONE new
+// query row against T_cur cached keys/values, per head. This is exactly the
+// LAST row (query index i = T_cur - 1) of a full forward at grown length T_cur:
+// that query attends to every cached position 0..T_cur-1, all causal-valid, so
+// NO causal mask is applied (unlike attention_head_reference's [T][T] grid).
+//
+// It reuses the SAME integer primitives as attention_head_reference above
+// (sra_round64 / smax / smin / rshift_round_rt / sat8 and the kAttn* constants)
+// so the decode kernel (attention_decode_kernel.c) is bit-identical to this
+// golden AND to the last-row slice of tools/gpt2_model.py `_attention_fixed` at
+// the grown length. Inputs are ONE head's slice:
+//   q   : int8 [hd]              the new query row (this head's 64 cols)
+//   k   : int8 [t_cur][hd]       cached keys, row-major (stride hd)
+//   v   : int8 [t_cur][hd]       cached values, row-major (stride hd)
+//   cx_m: int32 [hd]             this head's per-column ctx requant multipliers
+// and it writes ctx_out : int8 [hd] (this head's context row).
+// ============================================================================
+inline void attention_decode_row_reference(const int8_t* q, const int8_t* k,
+                                           const int8_t* v, uint32_t t_cur,
+                                           uint32_t hd,
+                                           const gpu_sim::LookupTable& sfu,
+                                           uint8_t fid_exp2neg,
+                                           uint8_t fid_recip_norm,
+                                           int32_t score_m, uint32_t score_s,
+                                           const int32_t* cx_m, uint32_t cx_s,
+                                           int8_t* ctx_out) {
+    // scores = q . K[t]^T over t in [0, t_cur); rowmax over ALL of them (every
+    // cached position is causal-valid for the last query row).
+    std::vector<int32_t> score(t_cur);
+    int32_t rowmax = INT32_MIN;
+    for (uint32_t t = 0; t < t_cur; ++t) {
+        int32_t acc = 0;
+        for (uint32_t d = 0; d < hd; ++d) {
+            acc += static_cast<int32_t>(q[d]) * static_cast<int32_t>(k[t * hd + d]);
+        }
+        score[t] = acc;
+        rowmax = smax(rowmax, acc);
+    }
+    // max-scaled int8 P + int32 denominator (identical chain to the [T][T] path,
+    // no causal zeroing since every t < t_cur is valid).
+    std::vector<int32_t> p(t_cur);
+    int32_t den = 0;
+    for (uint32_t t = 0; t < t_cur; ++t) {
+        const int32_t delta = static_cast<int32_t>(
+            static_cast<uint32_t>(rowmax) - static_cast<uint32_t>(score[t]));
+        const int64_t prod = static_cast<int64_t>(delta) * static_cast<int64_t>(score_m);
+        const int32_t u = smin(smax(sra_round64(prod, score_s), 0), kAttnU16Max);
+        const uint32_t e = gpu_sim::sfu_evaluate(sfu, fid_exp2neg, static_cast<uint32_t>(u));
+        const int32_t pv = smin(sra_round32(static_cast<int32_t>(e), kAttnPRshift), kAttnPMax);
+        p[t] = pv;
+        den += pv;
+    }
+    if (den < 1) {
+        den = 1;
+    }
+    const uint32_t packed =
+        gpu_sim::sfu_evaluate(sfu, fid_recip_norm, static_cast<uint32_t>(den));
+    const uint32_t mant = packed & 0xFFFFu;
+    const uint32_t eexp = packed >> 16;
+    // ctx = P . V over t in [0, t_cur), RECIP_NORM(den) then per-column requant.
+    for (uint32_t col = 0; col < hd; ++col) {
+        int32_t ctx_num = 0;
+        for (uint32_t t = 0; t < t_cur; ++t) {
+            ctx_num += p[t] * static_cast<int32_t>(v[t * hd + col]);
+        }
+        const int32_t raw = rshift_round_rt(
+            static_cast<int64_t>(ctx_num) * static_cast<int64_t>(mant), eexp);
+        ctx_out[col] =
+            sat8(sra_round64(static_cast<int64_t>(raw) * static_cast<int64_t>(cx_m[col]), cx_s));
+    }
+}
+
 }  // namespace gpt2_golden
 
 #endif  // GPT2_STAGE_GOLDENS_H

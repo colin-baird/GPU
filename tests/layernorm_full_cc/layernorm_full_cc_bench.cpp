@@ -67,6 +67,9 @@ static_assert(GPT2_h0_ln1_Q == LN_Q, "manifest ln1 Q disagrees with LN_Q");
 #ifndef LAYERNORM_FULL_KERNEL_ELF
 #define LAYERNORM_FULL_KERNEL_ELF "layernorm_full_cc_kernel.elf"
 #endif
+#ifndef LAYERNORM_FULL_T1_ELF
+#define LAYERNORM_FULL_T1_ELF "layernorm_full_t1_cc_kernel.elf"
+#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_bringup_image.bin"
 #endif
@@ -104,6 +107,7 @@ constexpr uint32_t kSynEpsSsq = 40u;          // SSQ epsilon
 
 struct Options {
     bool real_mode = false;
+    bool t1 = false;
     uint32_t num_warps = MAX_WARPS;
     uint32_t memory_latency = SimConfig{}.external_memory_latency_cycles;
     uint64_t max_cycles = 5000000;
@@ -116,7 +120,7 @@ struct Options {
 
 void print_usage(const char* argv0) {
     std::cerr << "Usage: " << argv0
-              << " [--real] [--num-warps=<1-" << MAX_WARPS << ">] [--memory-latency=<cycles>]\n"
+              << " [--real] [--t1] [--num-warps=<1-" << MAX_WARPS << ">] [--memory-latency=<cycles>]\n"
               << "         [--max-cycles=<N>] [--json] [--memory-backend=<fixed|dramsim3>]\n"
               << "         [--dramsim3-config-path=<file.ini>] [--artifacts-dir=<dir>]\n";
 }
@@ -145,6 +149,8 @@ Options parse_options(int argc, char* argv[]) {
             std::exit(0);
         } else if (arg == "--real") {
             options.real_mode = true;
+        } else if (arg == "--t1") {
+            options.t1 = true;   /* single-token (1-row) decode variant */
         } else if (arg == "--json") {
             options.json_output = true;
         } else if (arg.rfind("--num-warps=", 0) == 0) {
@@ -248,10 +254,10 @@ std::vector<uint8_t> read_file(const std::string& path, size_t expect_bytes) {
 // --- reporting --------------------------------------------------------------
 
 void print_summary(const char* label, const Options& options, uint64_t cycles,
-                   const Stats& stats) {
-    const double elements = static_cast<double>(kTokens) * static_cast<double>(kDModel);
+                   const Stats& stats, uint32_t tokens) {
+    const double elements = static_cast<double>(tokens) * static_cast<double>(kDModel);
     std::cout << label << " verified\n";
-    std::cout << "  tokens x d_model: " << kTokens << " x " << kDModel << "\n";
+    std::cout << "  tokens x d_model: " << tokens << " x " << kDModel << "\n";
     std::cout << "  resident warps: " << options.num_warps << "\n";
     std::cout << "  memory backend: " << options.memory_backend << "\n";
     std::cout << "  external memory latency: " << options.memory_latency << " cycles\n";
@@ -268,12 +274,12 @@ void print_summary(const char* label, const Options& options, uint64_t cycles,
     std::cout << "  cache hits/misses: " << stats.cache_hits << "/" << stats.cache_misses << "\n";
 }
 
-void print_json(uint64_t cycles, const Stats& stats, uint32_t num_warps) {
+void print_json(uint64_t cycles, const Stats& stats, uint32_t num_warps, uint32_t tokens) {
     std::ostringstream ss;
     stats.report_json(ss, num_warps);
     std::string json = ss.str();
     const double cyclesd = static_cast<double>(cycles);
-    const double elements = static_cast<double>(kTokens) * static_cast<double>(kDModel);
+    const double elements = static_cast<double>(tokens) * static_cast<double>(kDModel);
     auto pos = json.rfind('}');
     std::ostringstream derived;
     derived << std::setprecision(6)
@@ -290,17 +296,21 @@ void print_json(uint64_t cycles, const Stats& stats, uint32_t num_warps) {
 int run_synthetic(const Options& options) {
     const LookupTable sfu_table = load_lookup_table_image(SFU_IMAGE_PATH);
 
+    // --t1: single-token (1-row) decode variant exercises the LN_TOKENS=1 ELF.
+    const uint32_t tokens = options.t1 ? 1u : kTokens;
+    const char* elf = options.t1 ? LAYERNORM_FULL_T1_ELF : LAYERNORM_FULL_KERNEL_ELF;
+
     // Build inputs + bit-exact golden.
-    std::vector<int16_t> x(kTokens * kDModel);
+    std::vector<int16_t> x(tokens * kDModel);
     std::vector<int32_t> mln(kDModel);
     std::vector<int32_t> bq(kDModel);
-    std::vector<int8_t> reference(kTokens * kDModel);
+    std::vector<int8_t> reference(tokens * kDModel);
 
     for (uint32_t ch = 0; ch < kDModel; ++ch) {
         mln[ch] = gen_mln(ch);
         bq[ch] = gen_bq(ch);
     }
-    for (uint32_t row = 0; row < kTokens; ++row) {
+    for (uint32_t row = 0; row < tokens; ++row) {
         for (uint32_t col = 0; col < kDModel; ++col) {
             x[row * kDModel + col] = gen_x(row, col);
         }
@@ -323,17 +333,17 @@ int run_synthetic(const Options& options) {
     config.validate();
 
     FunctionalModel model(config);
-    config.start_pc = load_program(model, LAYERNORM_FULL_KERNEL_ELF);
+    config.start_pc = load_program(model, elf);
 
     // Stage inputs (int16 x, int32 Mln/bq) into external memory.
-    for (uint32_t i = 0; i < kTokens * kDModel; ++i) {
+    for (uint32_t i = 0; i < tokens * kDModel; ++i) {
         model.memory().write16(kSynXBase + i * 2u, static_cast<uint16_t>(x[i]));
     }
     for (uint32_t ch = 0; ch < kDModel; ++ch) {
         model.memory().write32(kSynMlnBase + ch * 4u, static_cast<uint32_t>(mln[ch]));
         model.memory().write32(kSynBqBase + ch * 4u, static_cast<uint32_t>(bq[ch]));
     }
-    for (uint32_t i = 0; i < kTokens * kDModel; ++i) {
+    for (uint32_t i = 0; i < tokens * kDModel; ++i) {
         model.memory().write8(kSynYBase + i, 0);
     }
 
@@ -360,7 +370,7 @@ int run_synthetic(const Options& options) {
     uint32_t mismatches = 0;
     uint32_t railed = 0;
     uint32_t zeros = 0;
-    for (uint32_t i = 0; i < kTokens * kDModel; ++i) {
+    for (uint32_t i = 0; i < tokens * kDModel; ++i) {
         const int8_t got = static_cast<int8_t>(model.memory().read8(kSynYBase + i));
         const int8_t exp = reference[i];
         if (got != exp) {
@@ -385,11 +395,12 @@ int run_synthetic(const Options& options) {
     }
 
     if (options.json_output) {
-        print_json(timing.cycle_count(), stats, config.num_warps);
+        print_json(timing.cycle_count(), stats, config.num_warps, tokens);
     } else {
-        print_summary("LayerNorm-full (C kernel_cc, synthetic)", options,
-                      timing.cycle_count(), stats);
-        const double total = static_cast<double>(kTokens * kDModel);
+        print_summary(options.t1 ? "LayerNorm-full (C kernel_cc, synthetic) [t1]"
+                                 : "LayerNorm-full (C kernel_cc, synthetic)",
+                      options, timing.cycle_count(), stats, tokens);
+        const double total = static_cast<double>(tokens * kDModel);
         std::cout << "  output health: railed " << railed << " ("
                   << (100.0 * railed / total) << "%), zeros " << zeros << " ("
                   << (100.0 * zeros / total) << "%)\n";

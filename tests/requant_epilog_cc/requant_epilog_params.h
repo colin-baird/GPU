@@ -53,9 +53,15 @@
 #define REQUANT_EPILOG_PARAMS_H
 
 /* ---- Dims (M fixed at compile time; N is a runtime arg) ------------------- */
+/* RQ_ROWS defaults to the 64-row GPT-2 prefill T but is #ifndef-overridable via
+ * add_gpu_kernel DEFINES so a single-token decode build (RQ_ROWS=1u,
+ * project-plans/quietly-caching-heron.md Phase 2) re-dimensions the row count
+ * from this same source (elementwise; the fixed-wave guard stays uniform). */
+#ifndef RQ_ROWS
 #define RQ_ROWS   64u   /* M: token rows (GPT-2 prefill T). All block stages are
                          * [64][N], so M is compile-time; N (768/2304/3072) is a
                          * runtime arg -> one PLAIN ELF covers all three shapes. */
+#endif
 #define RQ_LANES  32u   /* warp width; each lane owns N/32 strided columns      */
 
 /* ---- Requant constants (mirror gpt2_model.py) ---------------------------- */

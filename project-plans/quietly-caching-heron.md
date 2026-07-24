@@ -140,6 +140,38 @@ so the harvest hook must fire inside `run_block` (it does); qkv row layout is
 extended where needed) in a weights-free synthetic CI bench, runtime divergence 0,
 compilation healthy.
 
+**Phase 2 COMPLETE (2026-07-24).** Two parallel work packages, both bit-exact, full
+regression 107/107:
+- **Single-token variants:** `layernorm_full_t1` / `resid_add16_t1` /
+  `requant_epilog_{plain,gelu}_t1` ELFs via `add_gpu_kernel(DEFINES ...)` overriding
+  the now-`#ifndef`-guarded row-count macros to 1 (zero kernel-source changes; LN's
+  barrier structure verified uniform at 1 row). Always-run `--t1` CTest coverage in
+  the three existing bench dirs.
+- **PROJECTION-PATH DECISION: reuse `matmul_shared` UNCHANGED, M padded to 64**
+  (row 0 real, rows 1–63 garbage, only C row 0 consumed). The scalar-SIMT prototype
+  `gemv_scalar_kernel.c` (39 instr, divergence 0, coalesced column ownership) LOST
+  on all five decode shapes — measured (8 warps, fixed backend, cycles):
+  qkv 489k vs 718k, proj 165k vs 240k, fc1 652k vs 961k, fc2 616k vs 957k,
+  lm_head 10.54M vs 15.67M (matmul-M64 vs gemv_scalar; ratio ~0.64–0.69). Root
+  cause: one MUL per MAC saturates the narrow 4-lane multiply unit (~70% mul-busy,
+  cache hit ~76%, mem idle ~3%) — the scalar path is compute-bound on MUL, not
+  memory-bound. Kernel + `--measure` mode kept in `tests/gpt2_decode_cc/` as the
+  standing measurement baseline. **Pre-waived pause-point record:** decode's tensor
+  path wastes 63/64 A-tile rows by construction; future hardware levers if decode
+  perf is ever wanted = narrow-M tile mode, batching decode streams, or a wider
+  multiply unit (which would also flip the scalar-path verdict).
+- **`attention_decode_kernel.c`** (+ `tests/attention_decode_cc/`): one launch = one
+  layer's all-head decode attention; scalar q·K dots over T_cur cached keys (pinned
+  KV layout), 2b softmax chain with `t < T_cur` validity as branchless data (no
+  causal mask on the last row), P·V with coalesced V loads, RECIP_NORM + per-column
+  requant. Runtime `T_cur`; heads sweep warps in uniform waves, 2 barriers/wave;
+  598 instr, 0 spills, divergence 0; SMEM 7,168 B @ 8 warps. Bit-exact vs the new
+  append-only `gpt2_golden::attention_decode_row_reference` (last-row slice of
+  `_attention_fixed`) across T_cur {1,33,65,96} × {12,2} heads × warp counts
+  {8,3,2}. **Phase-3 budget number: 65,083 cycles/layer** (T_cur=96, 12 heads,
+  8 warps) — attention is ~3% of a decode step; the padded matmuls (~23M/step +
+  lm_head 10.5M) will dominate, consistent with the pre-waived pause point.
+
 ### Phase 3 — One decode step end-to-end (T 64→65, real weights)
 
 Chain step 0 as fine-grained host launches (ln1 → qkv → append K/V → attention ×12 →

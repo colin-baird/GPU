@@ -52,13 +52,15 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   cmake/AddGpuKernel.cmake       # add_gpu_kernel() helper: C/C++ kernel -> ELF
   examples/                      # Worked C kernels (gemv, matmul_shared, gemv_ragged, fused_linear_activation,
                                  #   softmax_row, embedding_gather, layernorm_lite, mlp_forward, layernorm_full,
-                                 #   softmax_causal, attention_head, requant_epilog, resid_add16) -- the PRIMARY
+                                 #   softmax_causal, attention_head, requant_epilog, resid_add16, gemv_scalar,
+                                 #   attention_decode) -- the PRIMARY
                                  #   benchmark kernels
 /tests/                        # Backend-agnostic test suites
   common/                        # Shared kernel .S assets (tensor_isa_macros.inc), host weight-tile
                                  #   packer (weight_tile_packer.h), host multi-launch sequencer
                                  #   (launch_sequencer.h), single-copy GPT-2 stage-golden math
                                  #   (gpt2_stage_goldens.h — LN row / int32 matmul / requant PLAIN+GELU /
+                                 #   decode-row attention /
                                  #   resid-add16 / single-head attention; consumed by the Phase-2/3 unit
                                  #   benches AND the Phase-4 synthetic prefill golden) + SFU fixtures
                                  #   (sfu_bringup_image.bin, sfu_gpt2_image.bin [fid 5 == gelu_tanh, for the
@@ -118,7 +120,15 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   decode-loop harness. Runs the shared prefill chain with a post-qkv hook to
                                  #   harvest prompt K/V into the cache (real mode: bit-exact vs blkL_qkv goldens,
                                  #   all 12 layers; synth: vs the C++ stage golden + a stubbed 32-step loop
-                                 #   skeleton verifying append/feedback bookkeeping)
+                                 #   skeleton verifying append/feedback bookkeeping). Phase 2: also hosts
+                                 #   gemv_scalar_cc_bench (M=1 projection-path CI + the opt-in --measure
+                                 #   five-shape matmul_shared-M64-vs-gemv_scalar comparison; matmul_shared won)
+  attention_decode_cc/           # C (kernel_cc) variable-T single-row decode attention (decode Phase 2): one
+                                 #   launch = one layer's all heads for the single new token, q.K dots over
+                                 #   T_cur cached keys from the pinned KV cache, 2b softmax (no causal mask),
+                                 #   P.V, RECIP_NORM + per-column requant. Synthetic CI bench bit-exact vs
+                                 #   gpt2_golden::attention_decode_row_reference (T_cur 1/33/65/96, real+synth
+                                 #   head counts, multiple warp counts)
   test_signal_diagram.py         # CTest-registered snapshot test for the AST signal-flow extractor
 /tools/                        # Developer tooling
   bench_compare.py               # A/B benchmark comparison and history tracking

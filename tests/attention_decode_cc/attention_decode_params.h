@@ -1,0 +1,109 @@
+/* ============================================================================
+ * attention_decode_params.h — shared dims/constants + SMEM budget + param-block
+ * layout for the attention_decode_cc bench (host, C++) and kernel (kernel_cc,
+ * C). Plain macros only (no enums/templates) so this header compiles unmodified
+ * under both -std=gnu11 (kernel_cc/AddGpuKernel.cmake) and -std=c++17 (the
+ * bench) — one place so the two sides cannot drift (mirrors
+ * attention_head_params.h / softmax_causal_params.h).
+ *
+ * Kernel: `attention_decode` — variable-T single-row decode attention for ALL
+ * heads of ONE layer (project-plans/quietly-caching-heron.md § Phase 2). For the
+ * single new token (one query row) it computes, per head h:
+ *   scores[t] = q_h . K_h[t]   for t in [0, T_cur)   (scalar per-lane MACs)
+ *   1-row variable-length softmax (max-scaled int8 P + int32 den; NO causal
+ *   mask — every cached position is valid for the last row; the t < T_cur
+ *   validity is per-lane DATA masked branchlessly, 2b idiom)
+ *   ctx_h[d]  = RECIP_NORM(den) + per-column requant over sum_t p[t]*V_h[t][d]
+ * bit-identical to the last-row slice of tools/gpt2_model.py `_attention_fixed`
+ * at grown length T_cur (golden gpt2_golden::attention_decode_row_reference).
+ *
+ * Q comes from the step's qkv row (int8 [3*n_head*head_dim], layout
+ * [Q|K|V]; head h's q at Q-block cols 64h..64h+63). K and V come from the PINNED
+ * KV cache (head-major [n_head][T_MAX][head_dim] int8; see gpt2_decode_layout.h)
+ * — this kernel does NOT append the new token's K/V (that is a separate step).
+ *
+ * HEADS SWEEP WARPS IN UNIFORM WAVES. num_waves = ceil(n_head/num_warps); in
+ * wave w warp `warp` owns head = w*num_warps + warp (active iff head < n_head).
+ * Every resident warp executes the SAME barrier count regardless of active head
+ * (inactive slots store reduction seeds and cross every barrier — the 2a/2b
+ * discipline). Two all-warp barriers per wave (rowmax tree, then den tree).
+ *
+ * ARGS (crt0 always marshals six):
+ *   arg0 qkv_base   int8 [3*n_head*head_dim] row  (the step's qkv row; Q used)
+ *   arg1 k_base     int8 [n_head][T_MAX][hd]      (this layer's K cache block)
+ *   arg2 v_base     int8 [n_head][T_MAX][hd]      (this layer's V cache block)
+ *   arg3 ctx_out    int8 [n_head*head_dim] row    (this layer's ctx row, output)
+ *   arg4 params     int32 block (see AD_PARAM_* below)
+ *   arg5 t_cur      uint32  number of cached positions (RUNTIME, warp-uniform)
+ *
+ * PARAMS BLOCK (arg4 -> DRAM int32 words, uniform; read once):
+ *   [0] score_m   int32   score requant multiplier M
+ *   [1] score_s   uint32  score requant shift s (>= 1)
+ *   [2] cx_s      uint32  ctx requant shared shift (>= 1)
+ *   [3] cx_m_base uint32  DRAM base of this LAYER's n_head*head_dim per-column
+ *                         int32 ctx M (indexed by global column 64h + d)
+ * ============================================================================ */
+#ifndef ATTENTION_DECODE_PARAMS_H
+#define ATTENTION_DECODE_PARAMS_H
+
+/* ---- Dims (fixed at compile time) ---------------------------------------- */
+#define AD_HEAD_DIM   64u   /* head_dim (== GPT2_KV_HEAD_DIM)                  */
+#define AD_T_MAX      96u   /* max cached positions (== GPT2_DECODE_T_MAX)     */
+#define AD_LANES      32u   /* warp width                                     */
+/* Cached positions each lane owns (strided t = lane + 32*chunk). 96/32 = 3. */
+#define AD_CHUNKS     (AD_T_MAX / AD_LANES)
+
+/* Compile-time head count. Real GPT-2 config is 12; the synthetic-small CI
+ * config is 2. One source builds both via a DEFINES override with an #ifndef
+ * guard (Phase-4 synthetic-variant precedent). */
+#ifndef AD_N_HEAD
+#define AD_N_HEAD     12u
+#endif
+
+/* ---- Quant constants (mirror gpt2_model.py _attention_fixed) ------------- */
+#define AD_P_RSHIFT   9u      /* e (Q0.16) -> max-scaled int8 P: sra_round(e,9) */
+#define AD_U16_MAX    65535   /* EXP2NEG U5.11 input clip (u16 domain)          */
+#define AD_P_MAX      127     /* symmetric int8 max (max-scaled P clip)         */
+#define AD_SAT8       127     /* ctx requant sat8 clip (chk_i8 np.clip -127,127)*/
+
+/* ---- SFU function IDs (spec sec 2.3.2 locked table; mirror gpu.h) --------- */
+#define AD_SFU_FID_EXP2NEG    1u
+#define AD_SFU_FID_RECIP_NORM 11u
+
+/* ---- Params-block word offsets (bytes into arg4) ------------------------- */
+#define AD_PARAM_SCORE_M   0u
+#define AD_PARAM_SCORE_S   4u
+#define AD_PARAM_CX_S      8u
+#define AD_PARAM_CX_M_BASE 12u
+
+/* ============================================================================
+ * SMEM MAP (32,768 B budget). Three per-warp regions, indexed by warp id:
+ *   scores : AD_T_MAX int32 per warp   (this warp's head's score row)
+ *   p      : AD_T_MAX int32 per warp   (this warp's head's stored int8 P, as
+ *                                       int32 words for the P.V accumulation)
+ *   red    : 32 int32 per warp         (cross-lane max/sum reduction scratch)
+ * At the default 8 warps: (96+96+32)*4 = 896 B/warp * 8 = 7,168 B <= 32 KB.
+ * ------------------------------------------------------------------------- */
+#define AD_SMEM_SCORE_OFF      0u
+#define AD_SMEM_SCORE_PER_WARP (AD_T_MAX * 4u)                 /* 384 B         */
+#define AD_SMEM_P_OFF          (AD_SMEM_SCORE_OFF + AD_SMEM_SCORE_PER_WARP * 8u)
+#define AD_SMEM_P_PER_WARP     (AD_T_MAX * 4u)                 /* 384 B         */
+#define AD_SMEM_RED_OFF        (AD_SMEM_P_OFF + AD_SMEM_P_PER_WARP * 8u)
+#define AD_SMEM_RED_PER_WARP   (AD_LANES * 4u)                 /* 128 B         */
+#define AD_SMEM_PEAK           (AD_SMEM_RED_OFF + AD_SMEM_RED_PER_WARP * 8u)
+
+/* ---- static assertions --------------------------------------------------- */
+#if defined(__cplusplus)
+#define AD_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define AD_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
+AD_STATIC_ASSERT(AD_T_MAX % AD_LANES == 0u,
+                 "T_MAX must be a multiple of the warp width (strided t owners)");
+AD_STATIC_ASSERT(AD_HEAD_DIM == 2u * AD_LANES,
+                 "head_dim must be 2*lanes (each lane owns 2 output columns)");
+AD_STATIC_ASSERT(AD_P_RSHIFT == 9u, "P_RSHIFT is 9 (mirrors _P_RSHIFT)");
+AD_STATIC_ASSERT(AD_SMEM_PEAK <= 32768u, "SMEM peak exceeds 32 KB");
+
+#endif /* ATTENTION_DECODE_PARAMS_H */

@@ -11,6 +11,31 @@
 
 set(_gpt2_artifacts_dir ${CMAKE_SOURCE_DIR}/models/gpt2/artifacts)
 
+# --------------------------------------------------------------------------
+# Phase 2 (A2): scalar-path M=1 GEMV kernel + projection-path measurement.
+# gemv_scalar computes the raw int32 accumulator y[1][N]=x[1][K].W[K][N] WITHOUT
+# the tensor core (candidate path (c)); the bench also drives matmul_shared
+# M-padded-to-64 (candidate (a)) for the cycles comparison. New kernel, no new
+# weight prep (W is the same host-transposed [K][N] layout matmul_shared reads).
+# --------------------------------------------------------------------------
+add_gpu_kernel(gemv_scalar_cc_kernel
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/gemv_scalar_kernel.c)
+
+if(TARGET gemv_scalar_cc_kernel AND TARGET matmul_shared_cc_kernel)
+    add_executable(gemv_scalar_cc_bench gemv_scalar_cc_bench.cpp)
+    add_dependencies(gemv_scalar_cc_bench gemv_scalar_cc_kernel matmul_shared_cc_kernel)
+    target_link_libraries(gemv_scalar_cc_bench PRIVATE gpu_sim_lib)
+    target_include_directories(gemv_scalar_cc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(gemv_scalar_cc_bench PRIVATE
+        GEMV_SCALAR_ELF="${gemv_scalar_cc_kernel_ELF}"
+        MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}")
+    # CI (default): small M=1 shapes bit-exact vs a local golden, divergence 0.
+    add_test(NAME gemv_scalar_cc_bench COMMAND gemv_scalar_cc_bench)
+    add_test(NAME gemv_scalar_cc_bench_w4 COMMAND gemv_scalar_cc_bench --num-warps=4)
+    # The five-shape both-paths measurement is opt-in (--measure): run by hand /
+    # the orchestrator for the pause-point record, not a CI gate.
+endif()
+
 set(_gpt2_decode_needed
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel

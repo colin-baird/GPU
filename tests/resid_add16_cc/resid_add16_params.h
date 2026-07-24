@@ -31,7 +31,13 @@
 #define RESID_ADD16_PARAMS_H
 
 /* ---- Dims (both fixed at compile time; every block residual add is [64][768]) */
+/* RA_ROWS defaults to the 64-row GPT-2 prefill T but is #ifndef-overridable via
+ * add_gpu_kernel DEFINES so a single-token decode build (RA_ROWS=1u,
+ * project-plans/quietly-caching-heron.md Phase 2) re-dimensions the row count
+ * from this same source (elementwise; the fixed-wave guard stays uniform). */
+#ifndef RA_ROWS
 #define RA_ROWS   64u    /* T: token rows                                       */
+#endif
 #define RA_LANES  32u    /* warp width                                          */
 /* RA_COLS / RA_CHUNKS default to GPT-2 d_model=768 but are #ifndef-overridable
  * via add_gpu_kernel DEFINES so the Phase-4 synthetic prefill (d_model=128,
