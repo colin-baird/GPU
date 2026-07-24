@@ -122,7 +122,12 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   all 12 layers; synth: vs the C++ stage golden + a stubbed 32-step loop
                                  #   skeleton verifying append/feedback bookkeeping). Phase 2: also hosts
                                  #   gemv_scalar_cc_bench (M=1 projection-path CI + the opt-in --measure
-                                 #   five-shape matmul_shared-M64-vs-gemv_scalar comparison; matmul_shared won)
+                                 #   five-shape matmul_shared-M64-vs-gemv_scalar comparison; matmul_shared won).
+                                 #   Phase 3: gpt2_decode_step_cc_bench (real-only) runs prefill + ONE decode
+                                 #   step (run_decode_step in gpt2_decode_step.h: embedding -> 12x[ln1 -> qkv
+                                 #   M64 -> requant_t1 -> KV append -> attention_decode -> proj -> resid ->
+                                 #   ln2 -> fc1+GELU -> fc2 -> resid] -> ln_f -> lm_head), all 111 stage gates
+                                 #   bit-exact vs the decode/ step-0 goldens, argmax 262 -> 614 == golden trace
   attention_decode_cc/           # C (kernel_cc) variable-T single-row decode attention (decode Phase 2): one
                                  #   launch = one layer's all heads for the single new token, q.K dots over
                                  #   T_cur cached keys from the pinned KV cache, 2b softmax (no causal mask),

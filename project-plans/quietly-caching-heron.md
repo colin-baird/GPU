@@ -181,6 +181,25 @@ trace's first generated token.
 
 **Exit:** step-0 bit-exact per stage; first cycles/decode-token measurement.
 
+**Phase 3 COMPLETE (2026-07-24).** `tests/gpt2_decode_cc/gpt2_decode_step.h`
+(`run_decode_step` — a pure function of (fed_token, t_prev, t_cur) over the fixed
+buffer/weight/cache set, returning the argmax id; designed for the Phase-4 loop) +
+`gpt2_decode_step_cc_bench` (CTest `gpt2_decode_step_real`, SKIP 77 without weights
+or the decode goldens). Runs prefill WITH lm_head + K/V harvest, cross-checks the
+prefill argmax == `decode_tokens[64]` (262), then chains ONE decode step at M=1
+shapes: embedding (`resid_add16_t1`) → 12×[ln1_t1 → qkv `matmul_shared` M-padded-64
+→ requant_t1 → host K/V append at t=64 → `attention_decode` (T_cur=65) → proj+
+requant_t1 → resid_t1 → ln2_t1 → fc1+GELU_t1 → fc2+requant_t1 → resid_t1] → ln_f_t1
+→ lm_head M64. **All 111 stage gates bit-exact** (h0.resid + 9×12 + ln_f +
+logits_i32; logits also match `decode_logits_i32.bin` row 1), **argmax = 614** ==
+`decode_tokens[65]`. Buffers: the step reuses the dead prefill scratch 1:1 (row 0
+live; A-staging pad rows zeroed once at init, outside the loop); prefill argmax read
+from kLmC row 63 BEFORE the step overwrites it. Cycles (8 warps, fixed): prefill
+58.81M, decode step **35.22M** (~4.3 decode-tok/s @ 150 MHz), step class split
+**matmul 95.3%** / attention 2.0% / epilog 1.7% / LN 0.7% / resid 0.4% — the
+M-padding waste is the whole story, exactly the pre-waived pause point. Projected
+prefill + 32 steps ≈ 1.19B cycles. Regression 108/108.
+
 ### Phase 4 — N-token greedy decode end-to-end (the deliverable)
 
 - Real weights: prefill + 32 decode steps; generated ids match the Phase-0 fixed

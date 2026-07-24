@@ -118,19 +118,23 @@ if(BUILD_TESTS)
     # (SKIPs without models/gpt2/artifacts/).
     add_subdirectory(tests/gpt2_block_cc)
 
-    # GPT-2 autoregressive decode + KV cache, Phase 1
-    # (project-plans/quietly-caching-heron.md): the KV-cache memory map
-    # (gpt2_decode_layout.h) + host decode-loop harness. NO new kernels -- it
-    # drives the shared prefill chain (tests/gpt2_prefill_cc/gpt2_prefill_chain.h)
-    # with a post-qkv hook to harvest K/V, and reuses the block-stage + synth
-    # variant ELFs, so it is added AFTER gpt2_prefill_cc / the kernel subdirs.
-    add_subdirectory(tests/gpt2_decode_cc)
-
     # GPT-2 decode-shaped kernels, Phase 2
     # (project-plans/quietly-caching-heron.md): variable-T single-row decode
     # attention for all heads of one layer. Consumes the pinned KV-cache layout
-    # (tests/gpt2_decode_cc/gpt2_decode_layout.h), so it is added after it.
+    # (tests/gpt2_decode_cc/gpt2_decode_layout.h) as an INCLUDE path only (headers
+    # need no target ordering), so it is added BEFORE gpt2_decode_cc — whose
+    # Phase-3 decode-step bench links the attention_decode_cc_kernel ELF.
     add_subdirectory(tests/attention_decode_cc)
+
+    # GPT-2 autoregressive decode + KV cache, Phases 1 + 3
+    # (project-plans/quietly-caching-heron.md): the KV-cache memory map
+    # (gpt2_decode_layout.h) + host decode harness. The Phase-1 kvinit bench
+    # drives the shared prefill chain (tests/gpt2_prefill_cc/gpt2_prefill_chain.h)
+    # with a post-qkv K/V-harvest hook; the Phase-3 decode-step bench runs one
+    # full decode step end-to-end (run_decode_step, gpt2_decode_step.h) reusing
+    # the block-stage, t1 single-token, and attention_decode ELFs. Added AFTER
+    # gpt2_prefill_cc / attention_decode_cc / the kernel subdirs it reuses.
+    add_subdirectory(tests/gpt2_decode_cc)
 
     # Cross-stage accessor naming lint. Phase 6 of the
     # naming-and-access-discipline refactor: enforcement mode (any
