@@ -388,6 +388,11 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             if (lane == 0) {
                 uint32_t a_base = rs1_val;
                 uint32_t b_base = rs2_val;
+                // Capture the raw operand bases for the timing model's SMEM
+                // streamer bank model (spec sec 4.6.1). Pure observation --
+                // the architectural effect below is unchanged.
+                evt.tensor_a_base = a_base;
+                evt.tensor_b_base = b_base;
                 std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> a_tile{};
                 std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> b_tile{};
                 for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
@@ -422,6 +427,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             // TMEM row, spec sec 2.2.1). Warp-uniform: addr is lane 0's rs1.
             if (lane == 0) {
                 uint32_t addr = rs1_val;
+                // Burst base for the streamer bank model (spec sec 4.6.1);
+                // TMEMLD has no second operand, so tensor_b_base stays 0.
+                evt.tensor_a_base = addr;
                 std::array<uint32_t, TMEM_BANKS> words{};
                 for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
                     words[c] = shared_mem_.read32(addr + 4 * c);

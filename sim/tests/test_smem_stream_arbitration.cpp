@@ -437,7 +437,10 @@ struct RaceFixture {
     explicit RaceFixture(bool dual_port = true)
         : shared_unit(/*num_banks=*/16, /*bram_latency_cycles=*/1, stats,
                       dual_port),
-          tensor_unit(/*array_dim=*/16, /*fifo_depth=*/16, stats) {
+          // num_banks matches shared_unit's above so the fixture models one
+          // consistent scratchpad geometry.
+          tensor_unit(/*array_dim=*/16, /*fifo_depth=*/16, stats,
+                      /*num_banks=*/16) {
         shared_unit.set_shared_mem_fifo(&fifo);
         shared_unit.set_tensor_unit(&tensor_unit);
         tensor_unit.set_shared_memory_unit(&shared_unit);

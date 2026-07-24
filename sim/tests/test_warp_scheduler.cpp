@@ -276,7 +276,8 @@ TEST_CASE("WarpScheduler: tensor-FIFO occupancy gate refuses TMMA issue when the
     // saturates (tensor_issued_total_ - current_fifo_pushes()) == 1, exactly
     // filling the depth-1 gate and refusing a second issue.
     SchedulerFixture f(1);
-    TensorUnit tensor_unit(/*array_dim=*/16, /*fifo_depth=*/1, f.stats);
+    TensorUnit tensor_unit(/*array_dim=*/16, /*fifo_depth=*/1, f.stats,
+                           /*num_banks=*/32);
     f.scheduler->set_tensor_unit(&tensor_unit);
 
     f.load_and_push(0, 0, encode_tmma_lo(5, 6, 1));

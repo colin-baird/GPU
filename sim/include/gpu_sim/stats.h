@@ -227,6 +227,34 @@ struct Stats {
     // sample point).
     std::array<uint64_t, 17> tensor_fifo_occupancy_histogram{};
 
+    // SMEM streamer bank model (spec sec 4.6.1 operand contract C1-C3).
+    // OBSERVATION ONLY: none of these feed back into timing -- a systolic
+    // array streaming on a fixed cadence has no backpressure path, so a
+    // streamer bank conflict cannot be absorbed as extra cycles the way a
+    // SHLD/SHST conflict is. They exist to prove the operand layout software
+    // stages is realizable on real banked BRAM.
+    //
+    // *_violations count OPS (one TMMA/TMEMLD each) that broke a clause:
+    // align = C1 (operand base not tile-row aligned), interstream = C2 (the
+    // weight and activation streams contend for a bank in the same cycle),
+    // intrastream = C3 (one stream's own words in a cycle collide).
+    // contract_violations counts ops breaking ANY clause, so it is <= the sum
+    // of the three (one op can break several).
+    uint64_t tensor_stream_align_violations = 0;
+    uint64_t tensor_stream_interstream_violations = 0;
+    uint64_t tensor_stream_intrastream_violations = 0;
+    uint64_t tensor_stream_contract_violations = 0;
+    // Summed (degree - 1) over every modelled stream cycle: the serialization
+    // the banks WOULD impose if the streamer could stall. A magnitude for
+    // ranking violations, not a cycle count that was actually charged.
+    uint64_t tensor_stream_bank_conflict_cycles = 0;
+    // Worst-per-op degree histogram, same shape/indexing as
+    // shared_mem_conflict_histogram: index N-1 counts ops whose worst
+    // modelled per-cycle degree was exactly N. Index 0 (degree 1) is the
+    // conflict-free bucket and should be the ONLY populated bucket once the
+    // operand layout conforms.
+    std::array<uint64_t, WARP_SIZE> tensor_stream_conflict_histogram{};
+
     // Writeback. fixed_writeback_preempted_cycles counts cycles a DUE
     // reserved-slot writeback was held off because a higher-priority load took
     // the port. The due writeback is either a fixed-latency unit (ALU/MUL/

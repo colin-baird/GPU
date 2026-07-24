@@ -105,6 +105,19 @@ struct TraceEvent {
     // zeros and does not depend on the divisor.
     std::array<uint32_t, WARP_SIZE> div_dividend{};
 
+    // TENSOR — raw SMEM operand bases captured by the functional model on the
+    // TMMA / TMEMLD path, read from lane 0 (both ops are warp-uniform, spec
+    // sec 2.2). Same shape and rationale as div_dividend above: the functional
+    // model captures the raw operand, and the POLICY that consumes it lives
+    // entirely in the timing model — here, the tensor orchestrator's SMEM
+    // streamer bank-conflict model (spec sec 4.6.1, 5.7). TMMA sets both
+    // (tensor_a_base = rs1 = activation tile, tensor_b_base = the rd-field
+    // mux = weight tile); TMEMLD sets tensor_a_base only (its 32-word burst
+    // base) and leaves tensor_b_base 0. Untouched (0) for every other
+    // instruction type, and unread unless decoded.type is TMMA/TMEM_LOAD.
+    uint32_t tensor_a_base = 0;
+    uint32_t tensor_b_base = 0;
+
     // CSR
     bool is_csr = false;
     uint16_t csr_addr = 0;

@@ -174,6 +174,22 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
                 << tensor_fifo_occupancy_histogram[n] << "\n";
         }
     }
+    out << "Stream contract violations:" << tensor_stream_contract_violations
+        << " (align " << tensor_stream_align_violations
+        << ", inter-stream " << tensor_stream_interstream_violations
+        << ", intra-stream " << tensor_stream_intrastream_violations << ")\n";
+    out << "Stream bank-conflict cyc.: " << tensor_stream_bank_conflict_cycles
+        << " (modelled, never charged)\n";
+    {
+        uint64_t total_ops = 0;
+        for (uint64_t c : tensor_stream_conflict_histogram) total_ops += c;
+        out << "Stream degree histogram:   " << total_ops << " ops\n";
+        for (uint32_t n = 0; n < WARP_SIZE; ++n) {
+            if (tensor_stream_conflict_histogram[n] == 0) continue;
+            out << "  degree " << std::setw(2) << (n + 1) << ":             "
+                << tensor_stream_conflict_histogram[n] << "\n";
+        }
+    }
     out << "\n";
 
     out << "--- Writeback ---\n";
@@ -310,6 +326,22 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     for (uint32_t n = 0; n < tensor_fifo_occupancy_histogram.size(); ++n) {
         if (n > 0) out << ", ";
         out << tensor_fifo_occupancy_histogram[n];
+    }
+    out << "],\n";
+    out << "  \"tensor_stream_align_violations\": "
+        << tensor_stream_align_violations << ",\n";
+    out << "  \"tensor_stream_interstream_violations\": "
+        << tensor_stream_interstream_violations << ",\n";
+    out << "  \"tensor_stream_intrastream_violations\": "
+        << tensor_stream_intrastream_violations << ",\n";
+    out << "  \"tensor_stream_contract_violations\": "
+        << tensor_stream_contract_violations << ",\n";
+    out << "  \"tensor_stream_bank_conflict_cycles\": "
+        << tensor_stream_bank_conflict_cycles << ",\n";
+    out << "  \"tensor_stream_conflict_histogram\": [";
+    for (uint32_t n = 0; n < WARP_SIZE; ++n) {
+        if (n > 0) out << ", ";
+        out << tensor_stream_conflict_histogram[n];
     }
     out << "],\n";
 

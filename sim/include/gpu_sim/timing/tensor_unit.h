@@ -34,7 +34,59 @@ struct TensorOp {
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
     uint64_t issue_cycle = 0;
+    // SMEM operand bases, copied from the functional model's TraceEvent
+    // capture (trace_event.h tensor_a_base/tensor_b_base). Consumed ONLY by
+    // the streamer bank model below -- the orchestrator's scheduling and
+    // completion timing are address-independent (spec sec 4.6.1). TMMA sets
+    // both (activation, weight); TMEMLD sets a_base only; TMEMZ neither.
+    uint32_t a_base = 0;
+    uint32_t b_base = 0;
 };
+
+// ---------------------------------------------------------------------------
+// SMEM streamer bank model (spec sec 4.6.1 operand contract C1-C3).
+//
+// The orchestrator's streamer reads one tile row (array_dim bytes) per cycle
+// per stream: the weight stream over relative cycles [0, array_dim), the
+// activation stream over [1, array_dim] (it starts one cycle later, spec sec
+// 4.6.1). With the scratchpad's `bank = (byte_addr >> 2) & (banks - 1)` map
+// (spec sec 5.7) each such row read presents array_dim/4 words to the banks.
+//
+// The three contract clauses this reports on:
+//   C1  both operand bases are tile-row aligned;
+//   C2  the weight and activation streams never contend for a bank in the
+//       same cycle (inter-stream);
+//   C3  one stream's own words in a cycle occupy distinct banks
+//       (intra-stream) -- automatic for a contiguous aligned row read, and a
+//       real obligation only once tile rows are stored non-contiguously.
+//
+// A PURE function of the op's operand bases and the machine geometry, holding
+// no simulation state, so the timing model, a unit test, and (later) an
+// issue-time fault check all share one implementation and cannot drift -- the
+// same single-source-of-truth discipline as bank_conflict_degree() itself,
+// which this delegates the actual bank arithmetic to.
+struct StreamBankAnalysis {
+    bool align_violation = false;        // C1
+    bool interstream_violation = false;  // C2
+    bool intrastream_violation = false;  // C3
+    // Worst per-cycle bank-conflict degree over the modelled stream window
+    // (1 == conflict-free). Degree is the max distinct words mapping to any
+    // one bank, broadcast-merged, exactly as for SHLD/SHST.
+    uint32_t worst_degree = 1;
+    // Sum of (degree - 1) over the modelled cycles: the serialization the
+    // banks would impose if the streamer could stall. It cannot (see the
+    // plan's "Why a fault, not a stall"), so this is a diagnostic magnitude,
+    // never a timing input.
+    uint64_t conflict_cycles = 0;
+
+    bool any_violation() const {
+        return align_violation || interstream_violation || intrastream_violation;
+    }
+};
+
+StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
+                                        uint32_t b_base, uint32_t array_dim,
+                                        uint32_t num_banks);
 
 // The tensor orchestrator (TENSOR unit): a FIFO + occupancy-modelled
 // streamer/array. Off-arbiter -- see execution_unit.h's kIssueToWritebackOffset
@@ -45,8 +97,13 @@ struct TensorOp {
 // buffer's next_release_.
 class TensorUnit : public ExecutionUnit, public RegisteredStage {
 public:
-    TensorUnit(uint32_t array_dim, uint32_t fifo_depth, Stats& stats)
-        : array_dim_(array_dim), fifo_depth_(fifo_depth), stats_(stats) {
+    // `num_banks` is the scratchpad bank count (SimConfig::shared_mem_banks,
+    // spec sec 5.7) -- needed only by the streamer bank model, which is pure
+    // observation and feeds nothing back into scheduling.
+    TensorUnit(uint32_t array_dim, uint32_t fifo_depth, Stats& stats,
+               uint32_t num_banks)
+        : array_dim_(array_dim), fifo_depth_(fifo_depth), stats_(stats),
+          num_banks_(num_banks) {
         register_state(&fifo_, &scheduled_, &fifo_pushes_total_,
                        &logical_cycle_, &smem_owned_);
     }
@@ -171,6 +228,7 @@ private:
     uint32_t array_dim_;   // config (tensor_array_dim)
     uint32_t fifo_depth_;  // config (tensor_fifo_depth)
     Stats& stats_;         // back-pointer
+    uint32_t num_banks_;   // config (shared_mem_banks); bank model only
 
     // The orchestrator FIFO: every queued TMEM-writing op from every warp,
     // in arrival order. Entirely owned by this unit (unlike the cross-stage
@@ -202,6 +260,36 @@ private:
     // Same-cycle ownership-acquire signal (see next_smem_acquire()). Reset
     // at the top of evaluate(), driven when the grant is staged.
     Wire<bool> smem_acquire_;
+    // Streamer bank analysis for an op scheduled THIS cycle, staged in
+    // evaluate() and folded into Stats by commit(). It rides a Wire rather
+    // than being counted inline for the same reason accepted_this_cycle_
+    // does: commit() early-returns on a writeback stall, discarding the
+    // staged schedule push, and the next cycle re-evaluates identically --
+    // counting at evaluate() time would double-count every stalled cycle.
+    struct ScheduledAnalysis {
+        bool valid = false;
+        StreamBankAnalysis analysis;
+        // Carried for the one-shot diagnostic below, not for accounting.
+        InstructionType type = InstructionType::INVALID;
+        uint32_t warp_id = 0;
+        uint32_t pc = 0;
+        uint32_t a_base = 0;
+        uint32_t b_base = 0;
+    };
+    Wire<ScheduledAnalysis> scheduled_analysis_;
+
+    // One-shot latch for the first operand-contract violation of a run. The
+    // counters alone are invisible to the benches that print their own
+    // summaries rather than Stats::print_summary (attention_head, the gpt2
+    // chain), so the first violation also announces itself on stderr with the
+    // offending bases -- otherwise a violating kernel would look identical to
+    // a conforming one in those runs. Silent when the run is clean, so a
+    // conforming suite's output is byte-for-byte unchanged. Per-unit (not
+    // process-global) state, so each run reports independently.
+    // Not clocked state: a pure diagnostic latch, never read by any timing
+    // decision and deliberately NOT double-buffered (a re-evaluated stalled
+    // cycle must not re-print).
+    bool violation_reported_ = false;  // sim-instrumentation
 
     // Nullptr-tolerant back-pointers.
     OperandCollector* opcoll_ = nullptr;             // back-pointer

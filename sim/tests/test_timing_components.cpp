@@ -630,7 +630,8 @@ TEST_CASE("DivideUnit: compute-busy across the iteration window; FIFO holds the 
 TEST_CASE("TensorUnit: accept pushes into the FIFO; current_busy reflects occupancy",
           "[timing][tensor]") {
     Stats stats;
-    TensorUnit tensor(/*array_dim=*/16, /*fifo_depth=*/4, stats);
+    TensorUnit tensor(/*array_dim=*/16, /*fifo_depth=*/4, stats,
+                      /*num_banks=*/32);
 
     DispatchInput input;
     input.decoded.type = InstructionType::TMMA;
@@ -666,7 +667,8 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
     // 2 + 33 = 35 -- i.e. the 35th evaluate()/commit() pair after accept().
     Stats stats;
     Scoreboard scoreboard;
-    TensorUnit tensor(/*array_dim=*/16, /*fifo_depth=*/4, stats);
+    TensorUnit tensor(/*array_dim=*/16, /*fifo_depth=*/4, stats,
+                      /*num_banks=*/32);
     tensor.set_scoreboard(&scoreboard);
 
     constexpr WarpId kWarp = 2;
