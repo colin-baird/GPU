@@ -394,22 +394,30 @@ TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 
 // (bubble-free) case (spec sec 4.6.1).
 //
 // Derivation (array_dim = 16, S1 = first TMMA's weight_start):
-//   * Back-to-back (no interleaved op): second TMMA's weight_start =
+//   * Back-to-back (no interleaved op): the second TMMA's operands are
+//     prefetched into the staging buffer while the first tile streams, so
+//     the start gate is already satisfied and its weight_start =
 //     S1 + array_dim (bubble-free double-buffered chaining) -> its
 //     completion = S1 + 16 + 33 = TMMA1.completion + 16.
 //   * With a TMEMLD interleaved: by the identity established in the TMEMZ
 //     test above, TMEMLD starts AT TMMA1.completion, and (like TMEMZ)
-//     completes 1 cycle later, i.e. at TMMA1.completion + 1. The second
-//     TMMA then starts at TMEMLD's completion (the explicit spec bullet:
-//     "A TMMA that follows a TMEMLD/TMEMZ ... starts its weight stream the
-//     cycle after that op's SMEM/execute cycle") = TMMA1.completion + 1,
-//     and completes 33 cycles later: TMMA1.completion + 34.
+//     completes 1 cycle later, i.e. at TMMA1.completion + 1. A staging fill
+//     may not overlap a TMEMLD's burst (spec §4.6.1: the burst is a
+//     full-bandwidth read on the same ports and the fill engine cannot
+//     arbitrate against it), so the second TMMA's fill is held until the
+//     burst cycle has passed -- i.e. it starts at TMEMLD.completion =
+//     TMMA1.completion + 1 -- and takes 2 bank-row fetches (its A tile is
+//     the resident one -- both TMMAs here use a_base = x0 = 0 -- so the A
+//     refetch is skipped). Operands are resident at TMMA1.completion + 3,
+//     which is also its weight_start (the pipeline-ordering bound,
+//     TMEMLD.completion, is earlier), and it completes 33 cycles later:
+//     TMMA1.completion + 36.
 //   => the bubble case's second-TMMA completion is
-//      (TMMA1.completion + 34) - (TMMA1.completion + 16) = 18 cycles later
+//      (TMMA1.completion + 36) - (TMMA1.completion + 16) = 20 cycles later
 //      than the back-to-back case.
 // ---------------------------------------------------------------------------
 TEST_CASE("TensorOrchestrator: a TMEMLD between two TMMAs delays the second TMMA's "
-          "completion by 18 cycles versus back-to-back",
+          "completion by 20 cycles versus back-to-back",
           "[integration][tensor]") {
     TensorFixture fC(1);  // back-to-back baseline
     fC.load_program({
@@ -438,7 +446,7 @@ TEST_CASE("TensorOrchestrator: a TMEMLD between two TMMAs delays the second TMMA
     REQUIRE(releaseD.has_value());
     REQUIRE(tmma_completion_cycles(rD).size() == 2);
 
-    REQUIRE(*releaseD - *releaseC == 18);
+    REQUIRE(*releaseD - *releaseC == 20);
 }
 
 // ---------------------------------------------------------------------------

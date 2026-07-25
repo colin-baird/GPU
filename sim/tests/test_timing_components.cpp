@@ -657,14 +657,17 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
           "[timing][tensor]") {
     // Spec §4.6.1's pinned timing constants (array_dim=16): a TMMA's last
     // output row commits at weight_start + 2*array_dim + 1 = weight_start +
-    // 33. From a cold start, the streamer must also acquire SMEM ownership
-    // (§5.7) -- a one-cycle REGISTERED handoff (request this cycle, commit
-    // true, stream starts next cycle) -- so the very first TMMA's weight
-    // stream actually begins one logical cycle later than an already-owned
-    // streamer would. With accept() landing before any evaluate() (logical
-    // cycle 0), ownership is requested on logical cycle 1 and granted
-    // (committed) for logical cycle 2, so weight_start = 2 and completion =
-    // 2 + 33 = 35 -- i.e. the 35th evaluate()/commit() pair after accept().
+    // 33. From a cold start the streamer must first acquire SMEM ownership
+    // (§5.7) -- a one-cycle REGISTERED handoff (request this cycle, committed
+    // next) -- and then FILL the operand staging buffer before the weight
+    // stream may begin (§4.6.1's start gate). With accept() landing before
+    // any evaluate() (logical cycle 0), ownership is requested on logical
+    // cycle 1 and committed for cycle 2; the fill runs on cycles 2..5 (four
+    // 128-B bank-row fetches: a 256-B tile is two such reads, and A and B are
+    // fetched on SEPARATE cycles -- a cold start has no resident A tile to
+    // reuse); operands are resident at cycle 6, so weight_start = 6 and
+    // completion = 6 + 33 = 39 -- i.e. the 39th evaluate()/commit() pair
+    // after accept().
     Stats stats;
     Scoreboard scoreboard;
     TensorUnit tensor(/*array_dim=*/16, /*fifo_depth=*/4, stats,
@@ -683,7 +686,7 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
     tensor.accept(input, 0);
     tensor.commit();
 
-    for (uint32_t cycle = 1; cycle <= 34; ++cycle) {
+    for (uint32_t cycle = 1; cycle <= 38; ++cycle) {
         scoreboard.seed_next();
         tensor.evaluate();
         tensor.commit();
@@ -696,7 +699,7 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
         REQUIRE(scoreboard.current_outstanding_tensor(kWarp) == 1);
     }
 
-    // The 35th evaluate()/commit() observes the completion and stages the
+    // The 39th evaluate()/commit() observes the completion and stages the
     // backward counter-decrement wire; commit() applies it.
     scoreboard.seed_next();
     tensor.evaluate();

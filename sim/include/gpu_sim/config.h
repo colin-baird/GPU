@@ -87,6 +87,21 @@ struct SimConfig {
     // issue and idles the array ~26k cycles/prefill). validate() caps at 255
     // (per-warp outstanding-tensor counters are 8-bit).
     uint32_t tensor_fifo_depth = 128;
+    // SMEM -> array operand staging buffer (spec sec 4.6.1). Capacity in
+    // tile-PAIR slots; one slot holds one TMMA's activation tile plus its
+    // weight tile (2 x tensor_array_dim^2 bytes = 512 B at the default
+    // geometry). Default 2 = ~1 KB: one pair streaming into the array while
+    // the next pair fills from SMEM, which is the double buffering that keeps
+    // the steady-state cadence at tensor_array_dim cycles/tile. A value of 1
+    // serializes fill behind stream (an A/B knob, not a supported operating
+    // point); validate() rejects 0.
+    uint32_t tensor_stage_pair_slots = 2;
+    // Skip the activation-tile refetch when an incoming TMMA's a_base equals
+    // the tile already resident in the staging buffer (spec sec 4.6.1). The
+    // MM_TMMA8 idiom issues TMMA.LO/TMMA.HI against the SAME A tile, so this
+    // halves activation fetch traffic on the hit. Set false to measure the
+    // reuse win (tensor_stage_a_reuse_hits then reads 0).
+    bool tensor_stage_a_reuse = true;
 
     // Shared memory (scratchpad)
     // The per-SM scratchpad backing SHLD/SHST. Word-only, 4-byte aligned;

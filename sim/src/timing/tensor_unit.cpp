@@ -110,7 +110,7 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
     op.issue_cycle = cycle;
     // Operand bases the functional model captured at execute (spec sec 2.2:
     // both ops are warp-uniform and read their bases from lane 0). Consumed
-    // only by the streamer bank model.
+    // by the operand staging buffer and the streamer bank model.
     op.a_base = input.trace.tensor_a_base;
     op.b_base = input.trace.tensor_b_base;
     fifo_.stage_push(op);
@@ -160,25 +160,120 @@ uint64_t TensorUnit::compute_pipeline_earliest(InstructionType type, uint64_t no
     return earliest;
 }
 
-bool TensorUnit::compute_needs_smem_request(uint64_t now) const {
-    // A scheduled entry holds SMEM only while its stream/burst window is
-    // still open (spec sec 5.7: release at stream end, not completion).
-    // TMMA started at S: weight stream [S, S+array_dim-1], activation stream
-    // [S+1, S+array_dim] -- SMEM needed while now <= S+array_dim, i.e.
-    // now <= completion - (array_dim + 1). TMEMLD executes at S =
-    // completion - 1 -- SMEM needed while now < completion. TMEMZ never.
-    for (const auto& entry : scheduled_.current()) {
-        if (!needs_smem(entry.type)) continue;
+// ---------------------------------------------------------------------------
+// Operand staging buffer (spec sec 4.6.1).
+// ---------------------------------------------------------------------------
+
+uint32_t TensorUnit::compute_tile_fetches(uint32_t base) const {
+    // One fetch = one 128-B ALIGNED bank-row read = one word per bank, which
+    // is conflict-free BY CONSTRUCTION (an aligned 128-B read touches each of
+    // the 32 banks exactly once). A contiguous array_dim x array_dim INT8
+    // tile therefore costs however many bank rows it SPANS: exactly two for a
+    // bank-row-aligned 256-B tile (100% of bytes used), three for a tile that
+    // is 16-B aligned (contract C1) but straddles a bank-row boundary. The
+    // extra read is the only cost of such a base -- it cannot cause a
+    // conflict, because each read is still one word per bank.
+    const uint32_t tile_bytes = array_dim_ * array_dim_;
+    const uint32_t row_bytes = num_banks_ * 4u;
+    if (row_bytes == 0) return 1u;
+    const uint32_t offset = base % row_bytes;
+    return (offset + tile_bytes + row_bytes - 1u) / row_bytes;
+}
+
+uint32_t TensorUnit::compute_stage_fetch_cycles(uint32_t a_base, uint32_t b_base,
+                                                bool a_reused) const {
+    // A and B are fetched on SEPARATE cycles, never concurrently -- that
+    // separation is what makes inter-stream bank contention structurally
+    // impossible. A reuse hit skips the activation tile's reads entirely.
+    return (a_reused ? 0u : compute_tile_fetches(a_base)) +
+           compute_tile_fetches(b_base);
+}
+
+uint32_t TensorUnit::compute_stage_slots_in_use(uint64_t now) const {
+    // A pair slot is held from the cycle its fill starts until its operand
+    // stream ends. filled_ / scheduled_ / fifo_ are index-aligned prefixes,
+    // so entry i of filled_ is entry i of scheduled_ once it has started.
+    const auto& fills = filled_.current();
+    const auto& sched = scheduled_.current();
+    const size_t scheduled_count = sched.size();
+    uint32_t used = 0;
+    for (size_t i = 0; i < fills.size(); ++i) {
+        if (!fills[i].occupies_slot) continue;
+        if (i >= scheduled_count) {
+            ++used;  // filled (or filling) but not yet streaming
+            continue;
+        }
+        // Streaming: weight [S, S+array_dim-1], activation [S+1, S+array_dim]
+        // out of the buffer, with completion = S + 2*array_dim + 1. The slot
+        // frees the cycle after the last activation row is consumed.
         const uint64_t stream_end =
-            entry.type == InstructionType::TMMA
-                ? entry.completion_cycle - (array_dim_ + 1)
-                : entry.completion_cycle - 1;
-        if (now <= stream_end) return true;
+            sched[i].completion_cycle - (array_dim_ + 1);
+        if (now <= stream_end) ++used;
+    }
+    return used;
+}
+
+bool TensorUnit::compute_stage_fill_startable(uint64_t now) const {
+    const size_t filled_count = filled_.current_size();
+    if (filled_count >= fifo_.current_size()) return false;  // nothing to fill
+
+    // The fill engine reads one bank row per cycle: a new fill starts only
+    // after the previous one's last read. filled_.back() is always the most
+    // recently started fill (fills proceed in FIFO order).
+    if (!filled_.current_empty() &&
+        now <= filled_.current().back().fill_end_cycle) {
+        return false;
+    }
+
+    // Never let a fill overlap a TMEMLD's burst: it is a full-bandwidth
+    // 32-word read on the same ports, and the fill engine has no way to
+    // arbitrate against it. A TMEMLD's burst cycle is only known once it is
+    // scheduled (it is completion - 1), so an unscheduled TMEMLD ahead of us
+    // blocks outright and a scheduled one blocks until its burst cycle has
+    // passed. TMEMLD/TMEMZ are strictly ordered (spec sec 4.6.1) so at most
+    // one such entry is ever pending; TMEMZ touches no SMEM and never blocks.
+    const auto& queue = fifo_.current();
+    const auto& sched = scheduled_.current();
+    const size_t scheduled_count = sched.size();
+    for (size_t i = 0; i < filled_count; ++i) {
+        if (queue[i].type != InstructionType::TMEM_LOAD) continue;
+        if (i >= scheduled_count) return false;
+        if (now < sched[i].completion_cycle) return false;
+    }
+
+    const TensorOp& op = queue[filled_count];
+    if (!uses_stage_buffer(op.type)) return true;  // no buffer, no capacity
+    return compute_stage_slots_in_use(now) < stage_pair_slots_;
+}
+
+uint32_t TensorUnit::current_stage_slots() const {
+    return compute_stage_slots_in_use(logical_cycle_.current());
+}
+
+bool TensorUnit::compute_needs_smem_request(uint64_t now) const {
+    // (a) A TMEMLD burst: its single full-bandwidth 32-word SMEM read is its
+    //     execute cycle (= completion - 1), and it bypasses the staging
+    //     buffer entirely.
+    for (const auto& entry : scheduled_.current()) {
+        if (entry.type != InstructionType::TMEM_LOAD) continue;
+        if (now < entry.completion_cycle) return true;
     }
     const size_t scheduled_count = scheduled_.current_size();
-    const size_t fifo_size = fifo_.current_size();
-    if (scheduled_count < fifo_size) {
-        if (needs_smem(fifo_.current()[scheduled_count].type)) return true;
+    if (scheduled_count < fifo_.current_size() &&
+        fifo_.current()[scheduled_count].type == InstructionType::TMEM_LOAD) {
+        return true;
+    }
+    // (b) A staging fill in progress this cycle.
+    if (!filled_.current_empty() &&
+        now <= filled_.current().back().fill_end_cycle) {
+        return true;
+    }
+    // (c) A staging fill that could start this cycle but for the grant. The
+    //     grant is a REGISTERED Reg, so the request has to lead the fill by
+    //     one cycle.
+    if (compute_stage_fill_startable(now)) {
+        const TensorOp& next_fill = fifo_.current()[filled_.current_size()];
+        if (uses_stage_buffer(next_fill.type)) return true;
     }
     return false;
 }
@@ -237,22 +332,82 @@ void TensorUnit::evaluate() {
         smem_owned_.set_next(false);
     }
 
+    // ---- Operand staging buffer: start a fill, if eligible ---------------
+    // The fill for FIFO entry i starts up to `stage_pair_slots_` entries
+    // ahead of the entry currently streaming -- that prefetch distance is the
+    // double buffering that keeps the steady-state cadence at array_dim
+    // cycles/tile despite the start gate. A TMMA's fill additionally needs
+    // the SMEM read-port grant COMMITTED (a REGISTERED read, spec sec 5.7).
+    //
+    // `staged_fill` is a plain local, not a member: it exists only to let a
+    // ZERO-COST fill entry (TMEMLD/TMEMZ, which do not use the buffer) be
+    // consumed by the schedule block below in the same evaluate. Within one
+    // stage that is ordinary combinational logic, and it keeps TMEMLD/TMEMZ
+    // timing bit-identical to the pre-buffer model. A real (fetching) fill
+    // can never be consumed same-cycle: its ready_cycle is strictly greater
+    // than `now`.
+    const FillEntry* staged_fill = nullptr;
+    FillEntry staged_fill_storage;
+    if (compute_stage_fill_startable(now)) {
+        const TensorOp& fill_op = fifo_.current()[filled_.current_size()];
+        if (!uses_stage_buffer(fill_op.type)) {
+            // TMEMLD/TMEMZ: no staging work, no slot, no start constraint.
+            filled_.stage_push(staged_fill_storage);
+            staged_fill = &staged_fill_storage;
+        } else if (smem_owned_.current()) {
+            const BufferedTile& resident = buffered_a_.current();
+            const bool a_reused = stage_a_reuse_ && resident.valid &&
+                                  resident.base == fill_op.a_base;
+            const uint32_t fetch_cycles = compute_stage_fetch_cycles(
+                fill_op.a_base, fill_op.b_base, a_reused);
+            staged_fill_storage.fetch_cycles = fetch_cycles;
+            staged_fill_storage.fill_end_cycle = now + fetch_cycles - 1;
+            staged_fill_storage.ready_cycle = now + fetch_cycles;
+            staged_fill_storage.occupies_slot = true;
+            staged_fill_storage.a_reused = a_reused;
+            filled_.stage_push(staged_fill_storage);
+            staged_fill = &staged_fill_storage;
+            buffered_a_.set_next(BufferedTile{true, fill_op.a_base});
+            FillRecord rec;
+            rec.valid = true;
+            rec.fetch_cycles = fetch_cycles;
+            rec.a_reused = a_reused;
+            stage_fill_this_cycle_.drive(rec);
+        }
+    }
+
     // ---- Schedule the next not-yet-scheduled FIFO entry, if eligible -----
     // Scheduled entries are always a prefix of fifo_ (scheduling proceeds
     // strictly in FIFO/arrival order -- back-to-back TMMAs chain forward,
     // and TMEMLD/TMEMZ block anything from starting ahead of them).
     const size_t scheduled_count = scheduled_.current_size();
     const size_t fifo_size = fifo_.current_size();
+    const size_t filled_count = filled_.current_size();
+    const FillEntry* op_fill = nullptr;
+    if (scheduled_count < filled_count) {
+        op_fill = &filled_.current()[scheduled_count];
+    } else if (scheduled_count == filled_count) {
+        op_fill = staged_fill;  // may be null
+    }
     if (scheduled_count < fifo_size) {
         const TensorOp& next_op = fifo_.current()[scheduled_count];
         const uint64_t earliest = compute_pipeline_earliest(next_op.type, now);
-        const bool op_needs_smem = needs_smem(next_op.type);
-        // The op may only START once SMEM ownership was granted on a PRIOR
-        // cycle (COMMITTED true) -- "streams begin only once smem_owned_ is
-        // committed true" (spec sec 5.7). TMEMZ needs no SMEM and is never
-        // gated by this.
-        const bool smem_ok = !op_needs_smem || smem_owned_.current();
-        if (now >= earliest && smem_ok) {
+        // TMEMLD still takes its SMEM burst directly from the scratchpad, so
+        // it may only START once ownership was granted on a PRIOR cycle
+        // (COMMITTED true, spec sec 5.7). A TMMA reads the staging buffer
+        // instead and is gated by fill residency below; TMEMZ by neither.
+        const bool smem_ok = next_op.type != InstructionType::TMEM_LOAD ||
+                             smem_owned_.current();
+        // The start gate (spec sec 4.6.1): a TMMA's weight stream may only
+        // BEGIN once both operands are fully resident -- its fill entry
+        // exists and its ready_cycle has passed. The array is never stalled
+        // mid-tile: a slow fill delays a tile START, it never interrupts one.
+        const bool operands_resident =
+            op_fill != nullptr && now >= op_fill->ready_cycle;
+        if (now >= earliest && smem_ok && !operands_resident) {
+            stage_start_stalled_.drive(true);
+        }
+        if (now >= earliest && smem_ok && operands_resident) {
             ScheduledEntry entry;
             entry.completion_cycle = compute_completion(next_op.type, now);
             entry.type = next_op.type;
@@ -309,6 +464,9 @@ void TensorUnit::commit() {
     if (next_completion_.value().valid) {
         fifo_.stage_pop();
         scheduled_.stage_pop();
+        // filled_ is a superset prefix of scheduled_; the head of all three
+        // is the same op, so they pop together and stay index-aligned.
+        filled_.stage_pop();
         if (scoreboard_ != nullptr) {
             scoreboard_->decrement_outstanding_tensor(next_completion_.value().warp_id);
         }
@@ -345,6 +503,22 @@ void TensorUnit::commit() {
     }
     if (accepted_this_cycle_.value()) {
         fifo_pushes_total_.set_next(fifo_pushes_total_.next() + 1);
+    }
+
+    // Operand staging buffer (spec sec 4.6.1), gated on the same kind of
+    // per-cycle scratch flag as the counters above.
+    if (stage_fill_this_cycle_.value().valid) {
+        const FillRecord& rec = stage_fill_this_cycle_.value();
+        stats_.tensor_stage_fills++;
+        stats_.tensor_stage_fetch_cycles += rec.fetch_cycles;
+        if (rec.a_reused) {
+            stats_.tensor_stage_a_reuse_hits++;
+        } else {
+            stats_.tensor_stage_a_reuse_misses++;
+        }
+    }
+    if (stage_start_stalled_.value()) {
+        stats_.tensor_stage_start_stall_cycles++;
     }
 
     // Streamer bank model (spec sec 4.6.1 C1-C3), folded in exactly once per
@@ -386,6 +560,8 @@ void TensorUnit::commit() {
     accepted_this_cycle_.reset();
     tile_active_this_cycle_.reset();
     scheduled_analysis_.reset();
+    stage_fill_this_cycle_.reset();
+    stage_start_stalled_.reset();
 
     commit_all();
 }
@@ -397,6 +573,8 @@ void TensorUnit::reset() {
     next_completion_.reset();
     smem_acquire_.reset();
     scheduled_analysis_.reset();
+    stage_fill_this_cycle_.reset();
+    stage_start_stalled_.reset();
 }
 
 WritebackEntry TensorUnit::consume_result() {

@@ -195,7 +195,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                           config.num_multiply_lanes);
     tensor_ = std::make_unique<TensorUnit>(config.tensor_array_dim,
                                            config.tensor_fifo_depth, stats,
-                                           config.shared_mem_banks);
+                                           config.shared_mem_banks,
+                                           config.tensor_stage_pair_slots,
+                                           config.tensor_stage_a_reuse);
     div_ = std::make_unique<DivideUnit>(stats);
     sfu_ = std::make_unique<SfuUnit>(stats, config.num_sfu_lanes);
     ldst_ = std::make_unique<LdStUnit>(config.num_ldst_units,

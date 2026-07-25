@@ -227,6 +227,26 @@ struct Stats {
     // sample point).
     std::array<uint64_t, 17> tensor_fifo_occupancy_histogram{};
 
+    // SMEM -> array operand staging buffer (spec sec 4.6.1).
+    // tensor_stage_fills counts staging fills STARTED (one per TMMA; TMEMLD
+    // bypasses the buffer and TMEMZ reads no SMEM, so neither contributes).
+    // tensor_stage_fetch_cycles is the total 128-B bank-row fetch cycles
+    // those fills consumed -- the streamer's true SMEM read-port footprint,
+    // which under the buffer is the ownership window rather than the whole
+    // tile period. tensor_stage_a_reuse_hits counts TMMAs whose activation
+    // tile was already resident (a_base == the buffered A tile) so the A
+    // refetch was skipped, halving that fill's cost; _misses counts the rest.
+    // hits + misses == tensor_stage_fills. tensor_stage_start_stall_cycles
+    // counts cycles on which the next op was otherwise eligible to start
+    // (pipeline ordering satisfied) but its operands were not yet resident --
+    // the start gate's cost. It is 0 in steady state, where the fill of tile
+    // n+1 completes during tile n's stream.
+    uint64_t tensor_stage_fills = 0;
+    uint64_t tensor_stage_fetch_cycles = 0;
+    uint64_t tensor_stage_a_reuse_hits = 0;
+    uint64_t tensor_stage_a_reuse_misses = 0;
+    uint64_t tensor_stage_start_stall_cycles = 0;
+
     // SMEM streamer bank model (spec sec 4.6.1 operand contract C1-C3).
     // OBSERVATION ONLY: none of these feed back into timing -- a systolic
     // array streaming on a fixed cadence has no backpressure path, so a

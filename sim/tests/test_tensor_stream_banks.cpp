@@ -153,9 +153,12 @@ Stats run_one_tensor_op(InstructionType type, uint32_t a_base,
 
     tensor.accept(input, 0);
     tensor.commit();
-    // A handful of cycles: ownership handshake, then the schedule push that
-    // triggers the analysis. Well short of the 33-cycle completion.
-    for (uint32_t c = 0; c < 6; ++c) {
+    // A handful of cycles: ownership handshake, the operand staging buffer's
+    // fill (2 aligned bank-row reads per tile, 3 for a tile straddling a
+    // bank row -- which is what the C1-violating cases below do), then the
+    // schedule push that triggers the analysis. Well short of the 33-cycle
+    // completion.
+    for (uint32_t c = 0; c < 12; ++c) {
         tensor.evaluate();
         tensor.commit();
     }

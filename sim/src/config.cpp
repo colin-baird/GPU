@@ -89,6 +89,11 @@ void SimConfig::validate() const {
             "tensor_fifo_depth must be <= 255 (per-warp outstanding-tensor "
             "counters are 8-bit)");
     }
+    if (tensor_stage_pair_slots < 1) {
+        // Zero slots means no TMMA operand can ever become resident, so no
+        // weight stream could ever start (spec sec 4.6.1's start gate).
+        throw std::invalid_argument("tensor_stage_pair_slots must be >= 1");
+    }
     if (shared_mem_size_words < 1) {
         throw std::invalid_argument("shared_mem_size_words must be >= 1");
     }
@@ -199,6 +204,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         if (key == "trace_enabled") { config.trace_enabled = (val == "true"); continue; }
         if (key == "functional_only") { config.functional_only = (val == "true"); continue; }
         if (key == "shared_mem_dual_port") { config.shared_mem_dual_port = (val == "true"); continue; }
+        if (key == "tensor_stage_a_reuse") { config.tensor_stage_a_reuse = (val == "true"); continue; }
 
         // String fields
         if (key == "memory_backend") { config.memory_backend = val; continue; }
@@ -246,6 +252,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "tensor_array_dim") config.tensor_array_dim = num;
         else if (key == "tmem_rows") config.tmem_rows = num;
         else if (key == "tensor_fifo_depth") config.tensor_fifo_depth = num;
+        else if (key == "tensor_stage_pair_slots") config.tensor_stage_pair_slots = num;
         else if (key == "shared_mem_size_words") config.shared_mem_size_words = num;
         else if (key == "shared_mem_fifo_depth") config.shared_mem_fifo_depth = num;
         else if (key == "shared_mem_banks") config.shared_mem_banks = num;
@@ -291,6 +298,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         if (key == "trace_enabled") { trace_enabled = (val == "true" || val == "1"); continue; }
         if (key == "functional_only") { functional_only = (val == "true" || val == "1"); continue; }
         if (key == "shared_mem_dual_port") { shared_mem_dual_port = (val == "true" || val == "1"); continue; }
+        if (key == "tensor_stage_a_reuse") { tensor_stage_a_reuse = (val == "true" || val == "1"); continue; }
 
         // String fields
         if (key == "memory_backend") { memory_backend = val; continue; }
@@ -334,6 +342,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"tensor_array_dim", &tensor_array_dim},
             {"tmem_rows", &tmem_rows},
             {"tensor_fifo_depth", &tensor_fifo_depth},
+            {"tensor_stage_pair_slots", &tensor_stage_pair_slots},
             {"shared_mem_size_words", &shared_mem_size_words},
             {"shared_mem_fifo_depth", &shared_mem_fifo_depth},
             {"shared_mem_banks", &shared_mem_banks},

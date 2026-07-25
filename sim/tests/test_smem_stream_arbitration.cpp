@@ -145,21 +145,24 @@ RunResult run_and_record(SimConfig& config, FunctionalModel& model, Stats& stats
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Claim: while the tensor streamer owns the scratchpad (exclusive,
-// absolute priority across back-to-back tiles, spec sec 5.7), a queued SHLD
-// from another warp is delayed relative to an uncontended baseline, but
-// still returns correct data once it finally drains.
+// Claim: with the SMEM->array operand staging buffer (spec sec 4.6.1) the
+// streamer's read-port ownership window is the FILL window, not the stream
+// window -- so an SHLD queued during a long back-to-back TMMA run is NOT
+// starved. This is the direct inverse of the pre-buffer behavior, where the
+// streamer held the read ports for essentially the whole 16-cycle tile
+// period and a queued SHLD waited out the entire run.
 //
-// Warp 0 runs a long chain of 8 back-to-back TMMAs (holding SMEM ownership
-// for ~8*16=128 cycles of streaming); warp 1 issues a single SHLD from a
-// known pre-staged word almost immediately. Compared against a baseline
-// where warp 0 does nothing (immediate ECALL, so the OTHER warp still
-// exists and RR/frontend dynamics are comparable -- only the tensor
-// workload differs), the SHLD's retire cycle must be pushed out
-// substantially.
+// Warp 0 runs a chain of 8 back-to-back TMMAs (~8*16 = 128 cycles of
+// streaming); warp 1 issues a single SHLD from a known pre-staged word
+// almost immediately. Compared against a baseline where warp 0 does nothing
+// (immediate ECALL, so the OTHER warp still exists and RR/frontend dynamics
+// are comparable -- only the tensor workload differs), the SHLD's retire
+// cycle must stay within a small bound: at worst it waits out one fill
+// window (<= 2 tiles' worth of bank-row fetches plus the grant handoff),
+// never the ~128-cycle stream run.
 // ---------------------------------------------------------------------------
 TEST_CASE("SmemStreamArbitration: an SHLD queued during a long back-to-back TMMA "
-          "stream is delayed but still returns correct data",
+          "stream is NOT starved -- the ownership window is the fill window",
           "[integration][tensor][smem]") {
     constexpr uint32_t kKnownAddr = 100;  // byte address, word-aligned
     constexpr uint32_t kKnownValue = 0xABCD1234;
@@ -204,12 +207,18 @@ TEST_CASE("SmemStreamArbitration: an SHLD queued during a long back-to-back TMMA
         REQUIRE(contended.reg(1, lane, 10) == kKnownValue);
     }
 
-    // The load-bearing timing claim: substantially delayed. 8 back-to-back
-    // tiles hold ownership for roughly 8*array_dim=128 cycles; a bound of
-    // 4*array_dim=64 is a safe, spec-grounded margin well below that (rules
-    // out "a few cycles of unrelated frontend jitter" while not overfitting
-    // to the exact streaming-window arithmetic).
-    REQUIRE(rContended.shld_retire_cycle - rBaseline.shld_retire_cycle >= 64);
+    // The load-bearing timing claim: bounded, not starved. The streamer only
+    // holds the read ports while a fill runs, so the worst the SHLD can wait
+    // is one grant handoff plus one cold (4-fetch) fill window. A bound of
+    // array_dim = 16 is comfortably above that and far below the ~128-cycle
+    // stream run the pre-buffer model made it wait.
+    REQUIRE(rContended.shld_retire_cycle >= rBaseline.shld_retire_cycle);
+    REQUIRE(rContended.shld_retire_cycle - rBaseline.shld_retire_cycle < 16);
+
+    // Corroborating: the whole 8-tile run holds the grant for far less than
+    // the 8*array_dim = 128 cycles the streams themselves occupy.
+    REQUIRE(rContended.final_tensor_stream_smem_blocked_cycles > 0);
+    REQUIRE(rContended.final_tensor_stream_smem_blocked_cycles < 8 * 16);
 }
 
 // ---------------------------------------------------------------------------
@@ -272,21 +281,21 @@ TEST_CASE("SmemStreamArbitration: a bank-conflict-heavy SHLD delays a following 
 }
 
 // ---------------------------------------------------------------------------
-// Claim: SMEM ownership is released at STREAM END, not at the TMMA's full
-// completion (spec sec 4.6.1/5.7). A lone TMMA followed immediately by an
-// SHLD: since ownership releases after the activation stream finishes
-// (~array_dim+1 cycles in), well before the full ~2*array_dim+1-cycle
-// completion latency, the queued SHLD should retire (drain through
-// SharedMemoryUnit) BEFORE the TMMA's completion (its outstanding-tensor
-// counter decrement) fires.
+// Claim: SMEM ownership is released at FILL END, not at stream end and not
+// at the TMMA's full completion (spec sec 4.6.1/5.7). A lone TMMA followed
+// immediately by an SHLD: ownership releases once the operand staging
+// buffer's fill has finished -- long before the stream itself finishes, let
+// alone the full ~2*array_dim+1-cycle completion latency -- so the queued
+// SHLD retires (drains through SharedMemoryUnit) BEFORE the TMMA's
+// completion fires.
 //
-// This is the sharpest possible falsifier of "SMEM held until completion":
-// if ownership were (incorrectly) held through full completion, the SHLD
-// could not possibly retire first -- shared_mem_fifo_ would still be
-// blocked at that point.
+// This is the sharpest falsifier of "SMEM held through the stream": for a
+// single tile the whole ownership window is one grant handoff plus a cold
+// 4-fetch fill = 5 cycles, versus the array_dim+1 = 17-cycle stream window
+// the pre-buffer model charged.
 // ---------------------------------------------------------------------------
-TEST_CASE("SmemStreamArbitration: SMEM releases at stream end -- a queued SHLD "
-          "retires before the TMMA's own completion",
+TEST_CASE("SmemStreamArbitration: SMEM releases at fill end -- one tile's grant "
+          "window is the fill window, not the stream window",
           "[integration][tensor][smem]") {
     TensorFixture f(1);
     f.load_program({
@@ -303,64 +312,103 @@ TEST_CASE("SmemStreamArbitration: SMEM releases at stream end -- a queued SHLD "
     // The load-bearing claim.
     REQUIRE(r.shld_retire_cycle < r.tmma_completion_cycle);
 
-    // Corroborating: the blocked-cycle count itself should reflect roughly
-    // the stream window (~array_dim+1 = 17 cycles for array_dim=16), NOT
-    // the full completion latency (2*array_dim+1 = 33) -- a tight range
-    // rather than an exact literal, since the precise +0/+1 registration
-    // detail of the acquire/release Reg pair is not pinned to the cycle by
-    // the spec text alone (empirically confirmed at 18 for array_dim=16).
-    REQUIRE(r.final_tensor_stream_smem_blocked_cycles >= 16);
-    REQUIRE(r.final_tensor_stream_smem_blocked_cycles <= 20);
+    // Exact window: 1 cycle to stage the grant (the REGISTERED acquire) plus
+    // 4 bank-row fetches for a cold tile pair (a 256-B tile is two 128-B
+    // aligned reads; A and B are fetched on separate cycles and no A tile is
+    // resident yet) = 5. Well under the array_dim+1 = 17-cycle stream window
+    // the pre-buffer model charged.
+    REQUIRE(r.final_tensor_stream_smem_blocked_cycles == 5);
 }
 
 // ---------------------------------------------------------------------------
 // Claim: tensor_stream_smem_blocked_cycles (spec sec 5.7/trace_and_perf_
-// counters.md: "cycles the streamer holds exclusive SMEM ownership") is
-// nonzero whenever a TMMA stream actually ran, and scales with the number
-// of chained tiles (two back-to-back tiles hold ownership for roughly
-// double one tile's window).
+// counters.md: "cycles the streamer holds its SMEM ownership grant") now
+// tracks the number of BANK-ROW FETCHES the staging buffer performed, not
+// the number of streamed cycles -- and the A-operand reuse rule (spec sec
+// 4.6.1) makes a second tile against the SAME activation base cost half as
+// many fetches as one against a different base.
+//
+// All three programs use b_base = x0 = 0; the variants differ only in the
+// activation base register, which is x0 (=0) for the reuse case and a
+// register preloaded with a distinct 256-B-aligned tile base otherwise.
 // ---------------------------------------------------------------------------
-TEST_CASE("SmemStreamArbitration: tensor_stream_smem_blocked_cycles is nonzero and "
-          "scales with the number of streamed tiles",
+TEST_CASE("SmemStreamArbitration: the grant window tracks staging fetches, and "
+          "A-operand reuse halves the second tile's fill",
           "[integration][tensor][smem]") {
-    auto run_with_n_tmma = [](int n) {
+    auto run_prog = [](const std::vector<uint32_t>& prog) {
         TensorFixture f(1);
-        std::vector<uint32_t> prog;
-        for (int i = 0; i < n; ++i) prog.push_back(TMMA_LO(0, 0, i));
-        prog.push_back(TWAIT());
-        prog.push_back(ECALL());
         f.load_program(prog);
         RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
         REQUIRE(r.completed);
-        return r.final_tensor_stream_smem_blocked_cycles;
+        return std::make_pair(r.final_tensor_stream_smem_blocked_cycles,
+                              f.stats);
     };
 
-    uint64_t one_tile = run_with_n_tmma(1);
-    uint64_t two_tiles = run_with_n_tmma(2);
+    // One tile: grant handoff (1) + cold fill (2 reads for A + 2 for B) = 5.
+    auto [one_tile, one_stats] =
+        run_prog({TMMA_LO(0, 0, 0), TWAIT(), ECALL()});
+    CHECK(one_tile == 5);
+    CHECK(one_stats.tensor_stage_fills == 1);
+    CHECK(one_stats.tensor_stage_fetch_cycles == 4);
+    CHECK(one_stats.tensor_stage_a_reuse_hits == 0);
+    CHECK(one_stats.tensor_stage_a_reuse_misses == 1);
 
-    REQUIRE(one_tile > 0);
-    REQUIRE(two_tiles > one_tile);
-    // Bubble-free back-to-back chaining (spec sec 4.6.1): the second tile's
-    // weight stream starts exactly array_dim=16 cycles after the first's,
-    // so two chained tiles hold ownership for almost exactly double one
-    // tile's window (within a small constant of registration slack).
-    REQUIRE(two_tiles >= 2 * one_tile - 2);
-    REQUIRE(two_tiles <= 2 * one_tile + 2);
+    // Two tiles sharing the SAME activation tile (both a_base = x0 = 0): the
+    // second fill skips the A refetch, so it costs 2 fetches, not 4, and it
+    // runs back-to-back with the first (the grant is never released between
+    // them because the second fill is startable the cycle the first ends).
+    auto [two_reuse, reuse_stats] =
+        run_prog({TMMA_LO(0, 0, 0), TMMA_LO(0, 0, 1), TWAIT(), ECALL()});
+    CHECK(two_reuse == 7);
+    CHECK(reuse_stats.tensor_stage_fills == 2);
+    CHECK(reuse_stats.tensor_stage_fetch_cycles == 6);
+    CHECK(reuse_stats.tensor_stage_a_reuse_hits == 1);
+    CHECK(reuse_stats.tensor_stage_a_reuse_misses == 1);
+
+    // Two tiles with DISTINCT activation tiles: the second fill is a reuse
+    // miss and costs the full 4 fetches.
+    auto [two_distinct, distinct_stats] = run_prog({
+        ADDI(5, 0, 1024),           // x5 = a distinct 256-B-aligned tile base
+        TMMA_LO(0, 0, 0),           // a_base = x0 = 0
+        TMMA_LO(0, 5, 1),           // a_base = x5 = 1024
+        TWAIT(),
+        ECALL(),
+    });
+    CHECK(distinct_stats.tensor_stage_fills == 2);
+    CHECK(distinct_stats.tensor_stage_fetch_cycles == 8);
+    CHECK(distinct_stats.tensor_stage_a_reuse_hits == 0);
+    CHECK(distinct_stats.tensor_stage_a_reuse_misses == 2);
+    // Strictly more read-port ownership than the reuse case -- the direct
+    // observable consequence of the reuse rule.
+    CHECK(two_distinct > two_reuse);
+
+    // In every case the grant window stays far below the streams' own
+    // occupancy (n tiles stream for n*array_dim cycles).
+    CHECK(two_reuse < 2 * 16);
+    CHECK(two_distinct < 2 * 16);
 }
 
 // ---------------------------------------------------------------------------
-// End-to-end dual-port claim (spec sec 5.7): a SHST issued while another
-// warp's long back-to-back TMMA stream holds the read-port grant drains
-// concurrently (write ports) under the default dual-port banks, but waits
-// out the whole stream under shared_mem_dual_port = false. Same program,
-// same two-warp shape as the SHLD-delay test above -- only the config knob
-// differs between the two runs.
+// End-to-end dual-port claim (spec sec 5.7): a SHST popped while the tensor
+// streamer holds the read-port grant drains concurrently on the write ports
+// under the default dual-port banks, but is blocked outright under
+// shared_mem_dual_port = false (the grant covers the whole pop path there).
+// Same program in both runs -- only the config knob differs.
+//
+// The staging buffer shrinks the grant window to the fill window, so a
+// SINGLE store is no longer reliably inside it; warp 1 therefore issues a
+// run of stores against warp 0's back-to-back TMMA chain so at least one
+// pop lands in a fill window. The single-port side of the claim is
+// STRUCTURAL (the counter can only ever be 0 there) and needs no such luck.
+// The cycle-exact port-classification behavior is pinned deterministically
+// by the unit-level RaceFixture cases further down this file.
 // ---------------------------------------------------------------------------
-TEST_CASE("SmemStreamArbitration: an SHST queued during a long TMMA stream "
-          "drains concurrently under dual-port banks, waits under single-port",
+TEST_CASE("SmemStreamArbitration: an SHST overlaps the streamer's fill window "
+          "under dual-port banks, never under single-port",
           "[integration][tensor][smem][dualport]") {
     constexpr uint32_t kAddr = 200;  // byte address, word-aligned
     constexpr int kNumTmma = 8;
+    constexpr int kNumStores = 24;
 
     auto build_program = [&]() {
         std::vector<uint32_t> prog;
@@ -373,7 +421,9 @@ TEST_CASE("SmemStreamArbitration: an SHST queued during a long TMMA stream "
         const size_t warp1_block_start = prog.size();
         prog[1] = BNE(6, 0, static_cast<int32_t>((warp1_block_start - 1) * 4));
         prog.push_back(ADDI(9, 0, 77));                      // store value
-        prog.push_back(SHST(/*rs2=*/9, /*rs1=*/0, static_cast<int32_t>(kAddr)));
+        for (int i = 0; i < kNumStores; ++i) {
+            prog.push_back(SHST(/*rs2=*/9, /*rs1=*/0, static_cast<int32_t>(kAddr)));
+        }
         prog.push_back(ECALL());
         return prog;
     };
@@ -393,13 +443,12 @@ TEST_CASE("SmemStreamArbitration: an SHST queued during a long TMMA stream "
     RunResult dual = run_with_port_mode(true);
     RunResult single = run_with_port_mode(false);
 
-    // Dual-port: the store began draining inside the streamer's ownership
-    // window. Single-port: it could not, and its pop is pushed past the
-    // ~8*array_dim = 128-cycle stream run (same >= 64 margin as the SHLD
-    // delay test above).
-    CHECK(dual.final_shared_mem_stores_during_stream == 1);
+    // Dual-port: at least one store began draining inside a fill window.
+    CHECK(dual.final_shared_mem_stores_during_stream >= 1);
+    // Single-port: structurally impossible -- the grant gates the pop path.
     CHECK(single.final_shared_mem_stores_during_stream == 0);
-    REQUIRE(single.shst_pop_cycle - dual.shst_pop_cycle >= 64);
+    // Blocking the pop path can only ever delay the first store's pop.
+    CHECK(single.shst_pop_cycle >= dual.shst_pop_cycle);
 }
 
 // ---------------------------------------------------------------------------

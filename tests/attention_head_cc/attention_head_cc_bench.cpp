@@ -279,6 +279,15 @@ int verify_synthetic(const Options& options, const LookupTable& sfu) {
         return kExitMismatch;
     }
 
+    // --json emits the full Stats block for the verified run instead of the
+    // human summary (the project-wide benchmark convention that
+    // tools/bench_compare.py consumes). The verification above still runs and
+    // still gates the exit code -- --json only replaces the report format.
+    if (options.json_output) {
+        lr.stats.report_json(std::cout, options.num_warps);
+        return kExitOk;
+    }
+
     // run_workload_benchmarks.sh parses "  cycles:" / "  issued instructions:".
     std::cout << "attention-head (C kernel_cc, synthetic) verified\n";
     std::cout << "  T x head_dim (causal): " << kT << " x " << kHD << "\n";
@@ -382,7 +391,12 @@ int run_synthetic(const Options& options) {
         return rc;
     }
     // Measurement runs only when we can build all three variants (8-warp CI).
-    if (options.num_warps == MAX_WARPS) {
+    // Skipped under --json: verify_synthetic() has already written a complete
+    // JSON object to stdout, and measure() emits a human-readable table, which
+    // would leave trailing non-JSON text after it. Consumers (bench_compare.py,
+    // and any json.loads of the whole stream) parse stdout as ONE document, so
+    // the report must be the only thing on it.
+    if (options.num_warps == MAX_WARPS && !options.json_output) {
         return measure(options);
     }
     return kExitOk;

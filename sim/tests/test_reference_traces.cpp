@@ -589,18 +589,22 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     // every other unit -- TMMA completes operand collection in 1 cycle,
     // sec 4.4) -> SMEM ownership grant condition (SharedMemoryUnit
     // committed-busy false AND an op needs SMEM) true @A (SharedMemoryUnit
-    // idle from launch) -> grant visible @A+1=6 (sec 5.7: REGISTERED grant,
-    // one cycle to acquire) -> weight-stream start S = (grant-visible
-    // cycle)+1 = A+2 = 7 (sec 4.6.1: "streams start the cycle after the
-    // grant commits") -> completion = S + 2*array_dim + 1 = S+33 = 40
+    // idle from launch) -> grant COMMITTED @A+2=7 (sec 5.7: REGISTERED grant,
+    // staged @6, readable @7) -> the operand staging buffer's fill runs on
+    // cycles 7..10: 4 bank-row fetches (sec 4.6.1 -- a 256-B tile is two
+    // 128-B aligned bank-row reads, and A and B are fetched on SEPARATE
+    // cycles; this is a COLD start so the A tile is not resident and both
+    // operands are fetched) -> operands resident, weight-stream start S = 11
+    // (sec 4.6.1's start gate: the stream begins only once both operands are
+    // fully resident) -> completion = S + 2*array_dim + 1 = S+33 = 44
     // (sec 4.6.1's pinned formula, array_dim=16). FLAGGED (see the
-    // reference doc's Ambiguities): the exact accept->grant->stream-start
+    // reference doc's Ambiguities): the exact accept->grant->fill-start
     // hop count (two registered hops vs. one) is the one link in this
     // chain not pinned to the cycle by spec text alone.
     auto c = tmma_completion_cycle({TMMA_LO(0, 0, 5), TWAIT(), ECALL()}, 1, 0);
     REQUIRE(c.has_value());
     CAPTURE(*c);
-    CHECK(*c == 40);
+    CHECK(*c == 44);
 }
 
 TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ALU offset-3 plus interlock'): "
