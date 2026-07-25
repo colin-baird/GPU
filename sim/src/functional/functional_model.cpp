@@ -393,6 +393,20 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 // the architectural effect below is unchanged.
                 evt.tensor_a_base = a_base;
                 evt.tensor_b_base = b_base;
+                // Operand bank-row alignment (spec sec 4.6.1). The staging
+                // buffer fills with ALIGNED bank-row reads, so an aligned base
+                // makes a tile a fixed 2-read fill; an unaligned one straddles
+                // and needs 3, which would force a variable-length fill
+                // sequencer into the orchestrator. Enforced rather than
+                // absorbed so that control stays fixed-length -- the cost to
+                // software is nil (every kernel already stages 256-B-aligned
+                // tiles). Checked before the tile is consumed so a violating
+                // kernel faults instead of silently costing an extra fetch.
+                if (!tensor_operand_aligned(a_base) ||
+                    !tensor_operand_aligned(b_base)) {
+                    latch_panic(warp_id, pc, isa::PANIC_TENSOR_OPERAND_ALIGN);
+                    break;
+                }
                 std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> a_tile{};
                 std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> b_tile{};
                 for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
@@ -430,6 +444,14 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 // Burst base for the streamer bank model (spec sec 4.6.1);
                 // TMEMLD has no second operand, so tensor_b_base stays 0.
                 evt.tensor_a_base = addr;
+                // TMEMLD's burst is specified as a SINGLE full-bandwidth
+                // bank-row read (spec sec 2.2.1). An unaligned base would span
+                // two rows and break exactly that claim, so the same alignment
+                // contract applies.
+                if (!tensor_operand_aligned(addr)) {
+                    latch_panic(warp_id, pc, isa::PANIC_TENSOR_OPERAND_ALIGN);
+                    break;
+                }
                 std::array<uint32_t, TMEM_BANKS> words{};
                 for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
                     words[c] = shared_mem_.read32(addr + 4 * c);

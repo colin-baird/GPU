@@ -62,6 +62,15 @@ public:
     uint32_t panic_pc() const { return panic_pc_; }
     void latch_panic(WarpId warp, uint32_t pc, uint32_t cause);
 
+    // Tensor operand bank-row alignment (spec sec 4.6.1). The staging buffer
+    // fills from SMEM with aligned bank-row reads, so a TMMA/TMEMLD operand
+    // base must sit on a bank row: `shared_mem_banks * 4` bytes (128 B at the
+    // default geometry). Violation is PANIC_TENSOR_OPERAND_ALIGN.
+    bool tensor_operand_aligned(uint32_t base) const {
+        const uint32_t row_bytes = config_.shared_mem_banks * 4u;
+        return row_bytes == 0 || (base % row_bytes) == 0;
+    }
+
     // Initialize all warps for kernel launch
     void init_kernel(const SimConfig& config);
 

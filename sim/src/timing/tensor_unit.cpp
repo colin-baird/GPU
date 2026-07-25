@@ -24,73 +24,60 @@ static uint32_t degree_of(const std::array<uint32_t, WARP_SIZE>& addrs,
 StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
                                         uint32_t b_base, uint32_t array_dim,
                                         uint32_t num_banks) {
+    // FILL model (spec sec 4.6.1). The array is no longer fed directly from
+    // the scratchpad -- the staging buffer is, with ALIGNED BANK-ROW reads.
+    // That collapses the old three-clause operand contract:
+    //
+    //   C2 (inter-stream) is VACUOUS. The activation and weight tiles are
+    //      fetched on separate cycles, so the two can no longer contend for a
+    //      bank in the same cycle. There is nothing left to check.
+    //   C3 (intra-stream) is STRUCTURAL. An aligned `num_banks * 4`-byte read
+    //      touches each bank exactly once, so a fill is conflict-free by
+    //      construction regardless of what software staged. Asserted below,
+    //      not merely reported.
+    //   C1 survives, but its JOB changed. It no longer prevents a conflict
+    //      (impossible now); it keeps the fill FIXED-LENGTH. A bank-row
+    //      aligned tile is exactly two reads; a straddling one is three, which
+    //      would force a variable-length fill sequencer into the orchestrator.
+    //      Enforcing it instead of absorbing it is what keeps that control
+    //      path a fixed-count shifter -- and it costs software nothing, since
+    //      every kernel already stages 256-B-aligned tiles.
+    //
+    // So this is now a one-clause check. It is retained as a separate pure
+    // function (rather than folded into the fill path) because the functional
+    // model enforces the same rule at issue as PANIC_TENSOR_OPERAND_ALIGN, and
+    // the two must not drift.
     StreamBankAnalysis out;
+    const uint32_t row_bytes = num_banks * 4u;
+    if (row_bytes == 0 || array_dim == 0) return out;
 
-    if (type == InstructionType::TMEM_LOAD) {
-        // A single full-bandwidth 32-word burst (spec sec 2.2.1): one word
-        // per bank by construction, so C2/C3 are vacuous and only the C1
-        // word-alignment obligation applies.
-        out.align_violation = (a_base % 4u) != 0u;
-        return out;
-    }
-    if (type != InstructionType::TMMA || array_dim == 0) {
-        return out;  // TMEMZ touches no SMEM.
-    }
+    const bool reads_smem = (type == InstructionType::TMMA ||
+                             type == InstructionType::TMEM_LOAD);
+    if (!reads_smem) return out;  // TMEMZ touches no SMEM.
 
-    // One tile row per cycle per stream. A 16x16 INT8 tile row is array_dim
-    // bytes wide, presenting array_dim/4 words to the banks each cycle.
-    const uint32_t row_bytes = array_dim;
-    const uint32_t row_words = row_bytes / 4u;
-    if (row_words == 0 || 2 * row_words > WARP_SIZE) {
-        return out;  // Geometry outside what this model covers.
+    // TMEMLD carries one operand; TMMA carries both.
+    out.align_violation = (a_base % row_bytes) != 0u;
+    if (type == InstructionType::TMMA) {
+        out.align_violation =
+            out.align_violation || (b_base % row_bytes) != 0u;
     }
 
-    // C1: tile-row alignment. An unaligned base makes a row read straddle two
-    // bank groups, which both defeats the static analysis and guarantees
-    // collisions against the other stream.
-    out.align_violation =
-        (a_base % row_bytes) != 0u || (b_base % row_bytes) != 0u;
-
-    // Walk the overlapped window: weight stream on relative cycles
-    // [0, array_dim), activation on [1, array_dim].
-    for (uint32_t t = 0; t <= array_dim; ++t) {
-        std::array<uint32_t, WARP_SIZE> w_addrs{};
-        std::array<uint32_t, WARP_SIZE> a_addrs{};
-        std::array<uint32_t, WARP_SIZE> both{};
-        uint32_t w_n = 0, a_n = 0, both_n = 0;
-
-        if (t < array_dim) {  // weight stream active
-            for (uint32_t w = 0; w < row_words; ++w) {
-                const uint32_t addr = b_base + t * row_bytes + w * 4u;
-                w_addrs[w_n++] = addr;
-                both[both_n++] = addr;
-            }
-        }
-        if (t >= 1) {  // activation stream active (started one cycle later)
-            const uint32_t c = t - 1;
-            for (uint32_t w = 0; w < row_words; ++w) {
-                const uint32_t addr = a_base + c * row_bytes + w * 4u;
-                a_addrs[a_n++] = addr;
-                both[both_n++] = addr;
-            }
-        }
-        if (both_n == 0) continue;
-
-        const uint32_t w_deg = degree_of(w_addrs, w_n, num_banks);
-        const uint32_t a_deg = degree_of(a_addrs, a_n, num_banks);
-        const uint32_t both_deg = degree_of(both, both_n, num_banks);
-
-        // A stream colliding with ITSELF is C3; a combined degree that
-        // exceeds what either stream causes alone is contention BETWEEN the
-        // streams, which is C2. Splitting it this way keeps the two clauses
-        // independently attributable instead of lumping every conflict
-        // together.
-        if (w_deg > 1 || a_deg > 1) out.intrastream_violation = true;
-        if (both_deg > std::max(w_deg, a_deg)) out.interstream_violation = true;
-
-        out.worst_degree = std::max(out.worst_degree, both_deg);
-        out.conflict_cycles += both_deg - 1;
+    // C3, verified rather than assumed: enumerate one fill read and confirm it
+    // occupies every bank exactly once. This is a structural invariant of the
+    // aligned bank-row read, so a failure here means the geometry assumption
+    // (num_banks * 4 bytes per row, 4-byte words) has been broken, not that
+    // software staged something bad.
+    if (num_banks <= WARP_SIZE) {
+        std::array<uint32_t, WARP_SIZE> row{};
+        const uint32_t row_base = a_base - (a_base % row_bytes);
+        for (uint32_t w = 0; w < num_banks; ++w) row[w] = row_base + w * 4u;
+        const uint32_t deg = degree_of(row, num_banks, num_banks);
+        out.intrastream_violation = (deg != 1u);
+        out.worst_degree = deg;
     }
+
+    // conflict_cycles stays 0: a fill cannot serialize. An unaligned base
+    // costs an extra FETCH (compute_tile_fetches), never a bank conflict.
     return out;
 }
 

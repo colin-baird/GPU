@@ -159,6 +159,11 @@ static constexpr uint32_t PANIC_DIVERGENT_NO_RPC   = 0x6;  // divergent branch w
 static constexpr uint32_t PANIC_MEM_OOB            = 0x7;  // data load/store address out of bounds
 static constexpr uint32_t PANIC_FETCH_OOB          = 0x8;  // runaway PC: instruction fetch out of bounds
 static constexpr uint32_t PANIC_MISALIGNED         = 0x9;  // misaligned data address or control-flow target
+// TMMA/TMEMLD operand base not bank-row aligned (spec sec 4.6.1 operand
+// contract). Distinct from PANIC_MISALIGNED, which is about word alignment on
+// the ordinary data path: this is the tensor streamer's fill-length contract,
+// and the required alignment is shared_mem_banks*4 bytes, not 4.
+static constexpr uint32_t PANIC_TENSOR_OPERAND_ALIGN = 0xA;
 
 // CSR addresses for GPU thread identity
 static constexpr uint16_t CSR_WARP_ID   = 0xC00;
