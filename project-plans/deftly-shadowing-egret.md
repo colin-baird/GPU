@@ -1,0 +1,181 @@
+# Epilog overlap: relaxed TMEMRD interlock + double-buffered TMEM
+
+**Thesis.** Delete the `TMEMRD` auto-interlock (a hardware guarantee) in favor of the
+software `TWAIT` wait-group discipline (a contract), double `tmem_rows` 256 → 512 so
+each warp owns two accumulator parities, and restructure `matmul_shared`'s fused
+epilogs to run in the shadow of the next tile's TMMAs. This attacks the largest
+remaining prefill bottleneck: **epilog serialization inside the matmul launches,
+~875k cycles/layer above the array floor** (measured 2026-07-26 post-copy-engine;
+per-layer matmul class 2.644M vs a 1.769M pure-array floor, `twait` 10.7M of the
+48.1M-cycle prefill).
+
+**Why now.** The copy engine (`swiftly-ferrying-osprey`) closed the operand side —
+the four per-layer matmuls run at 95–96% of array peak *during their compute
+windows*, and the lm_head narrow-M step (commit 49aad39) closed the padding side.
+What remains on the matmul stages is output-side: results cannot leave TMEM while
+the same warp has tensor ops in flight, so every fused epilog costs a full
+`gpu_twait()` drain with the array idle. The fc1 GELU epilog alone is ~483k
+cycles/layer of MUL/SFU work — units that are otherwise near-idle during matmul
+stages and could run entirely under the array.
+
+## Locked decisions (user, 2026-07-26)
+
+1. **Relaxed `TMEMRD`**: legal at nonzero outstanding-tensor count. Software must
+   structure `TWAIT imm` so it never reads a row with a pending same-warp write.
+   Rationale: the orchestrator FIFO's per-warp program-order retirement (spec
+   §4.6.1, already a recorded RTL obligation from the wait_group work) makes
+   `outstanding == k` mean exactly "all but the newest k ops have retired" — a
+   precise row-safety predicate for regular loops. This mirrors the copy path's
+   `CPWAIT` philosophy verbatim (§4.3: the copy counter "gates nothing else").
+2. **TMEM 256 → 512 rows, cost accepted.** Per-bank 256×32b (one M10K) becomes
+   512×32b (two M10Ks): TMEM 32 → 64 M10Ks, budget ~190 → ~222 of 557. **No ISA
+   change**: the row immediate is already 12-bit with `& 0xFFF` wrap and a defined
+   clamp at `tmem_rows` (§7.1); only the config default and clamp bound move.
+3. **`TMEMST` is REJECTED** (recorded analysis, this conversation): its drain rate
+   is no better than the register path (~1 row/cycle either way); the row-reuse
+   sequence `TMMA(N) → TMEMST(N) → TMMA(N+1, same rows)` puts the burst on the
+   array's critical path; and the epilog math must happen in registers regardless,
+   so TMEMST forces a TMEM→SMEM→`SHLD`→GPRF round trip plus write-port contention
+   against the copy engine's absolute priority. Its only advantage — avoiding the
+   TMEM capacity cost — is moot once decision 2 pays that cost. Do not resurrect
+   without new evidence (e.g. TMEM capacity becoming binding for wider n_blocks).
+4. **Warp specialization not pursued** — same TMEM-area cost as decision 2 with a
+   much larger kernel rewrite; it remains the fallback if issue-bandwidth
+   contention (risk 1) caps the same-warp overlap.
+
+## Contract change (spec deltas, Phase 1)
+
+- **§4.3 scoreboard gates**: delete the `TMEMRD` clause ("ineligible while its own
+  warp's counter is nonzero"). Replace with: `TMEMRD` issues like any ALU op; a
+  `TMEMRD` of a row targeted by any of the issuing warp's *own* not-yet-retired
+  tensor ops returns an **UNPREDICTABLE** value (contract language mirroring
+  engine-written SMEM under `CPWAIT` discipline). Cross-warp rules are unchanged
+  (TWAIT→BARRIER idiom, §2.5/§9.1).
+- **§7.1 TMEM**: sole-reader paragraph updated (auto-interlock reference →
+  software discipline); read-during-write of a *different* row is defined and
+  already exercised cross-warp today; `tmem_rows` default 512.
+- **§8 counters**: outstanding-tensor counter semantics unchanged; note that it is
+  now the *only* mechanism ordering same-warp reads (via `TWAIT`).
+- **RTL obligation (new)**: TMEM banks must service one orchestrator write and one
+  `TMEMRD` read per cycle to *different* rows (1R1W BRAM — already implied by
+  cross-warp traffic; now load-bearing for same-warp overlap). Same-row
+  simultaneous read/write may return anything (matches UNPREDICTABLE).
+- `kernel_cc_programming_model.md` + `gpu.h` HARDWARE TRUTHS: the new discipline,
+  with the parity idiom as the worked example.
+
+## The sim hazard checker (Phase 0 — the safety net)
+
+The failure mode of a contract violation is **silent numerical corruption in RTL
+that the simulator would never show**: the functional model executes in program
+order, so a kernel that reads a pending row still gets the "right" answer in
+simulation. That is exactly the model-drift shape the tensor bank census guarded
+against, and it gets the same treatment:
+
+- Timing model tracks, per warp, the set of TMEM rows with enqueued-but-unretired
+  writes (orchestrator FIFO entries expand to row ranges: TMMA = 16 rows from its
+  effective row, TMEMLD/TMEMZ = 1). On `TMEMRD` issue, if the row is in the
+  issuing warp's pending set, count `tmemrd_hazard_violations` (Stats) and, under
+  a config flag (default ON in tests), **fail loudly** (panic-equivalent).
+- This is simulator-side observability, NOT hardware: RTL keeps only the counter.
+  The checker is the permanent regression guard that shipping kernels honor the
+  contract.
+- Phase 0 lands it observation-only *with the interlock still in place*: the count
+  must be zero everywhere (the interlock makes violations impossible), proving the
+  checker itself is quiet before it becomes the enforcement mechanism.
+
+## Phases
+
+### Phase 0 — hazard checker + baselines
+Checker (observation-only) + `tmemrd_hazard_violations` counter + a
+`tmemrd_issued_nonzero_count` counter (must be 0 today: every shipping kernel
+drains before reading — this is the inertness proof for Phase 1). Capture
+baseline workload RESULT lines + real prefill/decode-step numbers.
+- **Gate:** zero on both counters across ctest + all 23 workload benches; benches
+  cycle-identical (counters only). Docs: `trace_and_perf_counters.md`.
+
+### Phase 1 — interlock removal + contract
+Delete the gate (`warp_scheduler.cpp:103–110`); spec deltas above; checker's
+fatal-under-test mode ON. Rewrite the affected `test_twait_interlock.cpp` cases:
+"TMEMRD right after a TMMA (no TWAIT) is held at issue" becomes two tests —
+(a) TMEMRD to a **disjoint** row issues immediately at nonzero count and returns
+the committed value; (b) TMEMRD to a **pending** row trips the checker. New test:
+wait-group partial drain then read of the retired prefix.
+- **Gate:** full ctest green; all benches **cycle-identical** to Phase 0 (the
+  Phase-0 counter proved the gate never fires on shipping kernels); doc walk.
+
+### Phase 2 — `tmem_rows` 512
+Config default + validate bound; clamp tests extended to the 511/512 boundary
+(`test_tmembase.cpp`); `fpga_resource_budget.md` TMEM row (32 → 64 M10Ks, total
+≈222/557).
+- **Gate:** cycle-identical everywhere (rows 256–511 untouched by any kernel);
+  budget doc updated.
+
+### Phase 3 — `matmul_shared` shadowed epilog (the deliverable)
+Per-warp TMEM area doubles: `gpu_set_tmem_base(64*w)`; accumulator parity = row
+offset +32, flipped per SM-tile (mirroring the SMEM parity in `a_off`/`b_off`
+bit 13). Round-loop restructure, building on the existing cross-tile pipeline
+(which already pre-stages tile N+1's round-0 operands during tile N's last
+round): after tile N's last TMMA batch, enqueue tile N+1's `TMEMZ`+round-0 TMMAs
+into the other parity, `gpu_twait_group(<count of tile-N+1 ops in flight>)` —
+which guarantees every tile-N op has retired — then run tile N's fused epilog
+(TMEMRD from the retired parity + requant/GELU/resid + stores) while the array
+executes tile N+1. Behind an `MM_SHADOW_EPILOG` DEFINES toggle, default OFF until
+Phase 4; composes with MM_FUSE 0–3, MM_MT16, MM_SIMT_STAGE (build matrix in the
+CMake variant list, CTests per combination actually shipped).
+- **Gate:** bit-exact in every registered config (the bench self-checks + the
+  hazard checker fatal); `bench_compare` — hard gate is no-regression on every
+  bench, the matmul default shape and workload shape reported with the
+  tensor-idle / twait / MUL+SFU-busy deltas. REQUIRE_SPILL_INTERLEAVE must stay
+  clean (register pressure is risk 2; a bail fails the build loudly).
+
+### Phase 4 — flagship propagation + default flip
+Rebuild the fused ELF variants with `MM_SHADOW_EPILOG`; real GPT-2 gates: prefill
+logits bit-exact (argmax 262), decode-step 111 stage gates + 32-step trace exact;
+perf capture fixed + dramsim3. Flip the toggle default if and only if every bench
+holds or improves; record the per-stage before/after (qkv/fc1/fc2/proj) and the
+new prefill bottleneck ranking.
+- **Gate:** ctest full, 23/23 workloads, real modes bit-exact, `bench_compare`
+  clean; README/CLAUDE.md/onboarding numbers refreshed.
+
+### Phase 5 — consolidation + closeout
+Consolidation review over the range; deferred-hygiene log; plan result sections
+filled; memory updates.
+
+## Measured expectations (report, don't promise)
+
+Ceiling: ~875k/layer × 12 ≈ **10.5M cycles** of epilog-above-floor, of which the
+overlappable share is bounded by (a) issue bandwidth — the epilog stream now
+competes with staging-descriptor issue and TMMA enqueue in the same warps — and
+(b) MUL/SFU throughput (GELU: ~221k MUL + ~129k SFU busy per layer, against units
+mostly idle in matmul windows today, so (b) should not bind). Honest outcome
+range: prefill 48.1M → ~40–45M. The attention stages (10.2M, 3% tensor-busy) and
+LN (3.4M) are untouched by design and become the next ranking.
+
+## Risks & pause points
+
+1. **Issue-bandwidth contention eats the overlap.** If Phase 3 measures < ~30% of
+   the per-layer ceiling, PAUSE and write up — the recorded fallback is warp
+   specialization (locked decision 4), not ad-hoc issue-width hardware.
+2. **Register pressure.** The shadowed epilog holds parity state + epilog
+   temporaries live across the TMMA-enqueue region in a kernel already at the
+   allocatable budget. REQUIRE_SPILL_INTERLEAVE bails loudly; the mitigation
+   toolbox is the file's existing discipline (rematerialize swizzles, branchless
+   selects, pinned walk state).
+3. **Checker false positives** on the parity `TMEMZ` burst (tile N+1 zeroing rides
+   the FIFO while tile N's epilog reads the other parity — disjoint rows by
+   construction; the checker validates exactly this).
+4. **Barrier interaction.** The staging visibility barriers (CPWAIT→BARRIER) are
+   all-resident-warp; a warp deep in its epilog delays co-warps' next staging
+   round. The round structure already tolerates this shape (epilogs were longer
+   before fusion); Phase 3 reports `barrier` stall deltas.
+5. **Decode/MT16 variants.** MT16's 16-row sub-tile parity is +16 rows; decode's
+   M-padded launches inherit whatever the fused ELFs do — Phase 4 gates cover it.
+
+## Non-goals
+
+- **`TMEMST`** (rejected, decision 3 — keep the analysis, not the option open).
+- **Warp specialization** (fallback only, via pause rule).
+- **ISA changes** — no new instructions, no encoding changes; `imm12` already
+  spans 4096 rows.
+- **Attention/LN restructure, row-masked TMMA / narrow-M hardware** — separate
+  efforts (the latter's case is decode, per the lm_head DDR3 wall measurement).
