@@ -177,7 +177,7 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     scheduler_ = std::make_unique<WarpScheduler>(
         config.num_warps, warps_.data(), func_model, stats,
         config.multiply_pipeline_stages, config.num_multiply_lanes,
-        config.num_sfu_lanes);
+        config.num_sfu_lanes, config.tmemrd_hazard_fatal);
     opcoll_ = std::make_unique<OperandCollector>(stats);
     fetch_->set_branch_tracker(&branch_tracker_);
 
@@ -354,6 +354,19 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // COMBINATIONAL-backward Wire at the top of evaluate() and issues nothing
     // on the cycle the top-of-tick panic observation drives it.
     scheduler_->set_panic_issue_inhibit(&panic_issue_inhibit_);
+
+    // Same-warp TMEMRD hazard checker (tmem_hazard_tracker.h). OBSERVATION
+    // ONLY -- not a stage, not seeded/committed, and on no modelled edge. It
+    // is sized from config.tmem_rows so the clamp boundary it applies is the
+    // machine's, and back-pointed into the two stages that own the events it
+    // shadows: the scheduler records a TMMA/TMEMLD/TMEMZ's row set at issue
+    // (next to the outstanding-tensor increment) and checks a TMEMRD's row at
+    // issue; the tensor orchestrator retires that row set at completion (next
+    // to the decrement).
+    tmem_hazard_ = std::make_unique<TmemHazardTracker>(config.num_warps,
+                                                       config.tmem_rows);
+    scheduler_->set_tmem_hazard_tracker(tmem_hazard_.get());
+    tensor_->set_tmem_hazard_tracker(tmem_hazard_.get());
 
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(),
                                                func_model, stats_);

@@ -36,6 +36,7 @@ All tracing flags are parsed by the runner. Source of truth:
 | `--json` | perf counters | Switches end-of-run stats from the human-readable text format to machine-parseable JSON (written to `stdout`). |
 | `--max-cycles=<N>` | (lifecycle) | Bounds simulation; any partially written trace file is still finalized on shutdown. |
 | `--functional-only` | (lifecycle) | Skips the timing model entirely. Disables both the text trace and structured trace (neither is produced without a `TimingModel`). |
+| `--tmemrd-hazard-fatal=<true\|1>` | perf counters | Turns a detected same-warp `TMEMRD` hazard (`tmemrd_hazard_violations`, §5.3 Tensor core) from a counted event into an immediate `std::runtime_error` that aborts the run. Sets `SimConfig::tmemrd_hazard_fatal`; also settable as `"tmemrd_hazard_fatal": true` in a JSON config. Default off — the counter always counts. |
 
 The text and structured channels are independent: you can pass both, one, or
 neither. Example invocation producing all three outputs at once:
@@ -635,6 +636,25 @@ counters (§4.6.1).
 | `tensor_stream_conflict_histogram` | `std::array<uint64_t, 32>` indexed by worst-per-op degree − 1, same shape/indexing as `shared_mem_conflict_histogram`. Index 0 (degree 1) is the conflict-free bucket and should be the only populated one while the operand layout conforms. Counted once per scheduled SMEM-reading op in `TensorUnit::commit()`, gated on a per-cycle `Wire` so a writeback-stall-frozen re-evaluation cannot double-count. `TMEMZ` reads no SMEM and is never analyzed, so it does not appear. |
 | `tensor_fifo_full_stall_cycles` | Scheduler scans where a `TMMA`/`TMEMLD`/`TMEMZ` could not issue because the orchestrator FIFO was full by in-flight occupancy accounting (surfaced to warp tracks as `WAIT_TENSOR_FIFO_FULL`). |
 | `twait_stall_cycles` | Scheduler scans where a `TWAIT imm` warp was held because its own outstanding-tensor counter was still `> imm` (the unsigned 12-bit wait threshold; `imm = 0` is a full drain). Surfaced as `WAIT_TWAIT`. |
+| `tmemrd_issued_nonzero_count` | `TMEMRD`s that **issued** while the issuing warp's outstanding-tensor counter was nonzero. Counted at TMEMRD issue in `WarpScheduler::evaluate()`. While the `TMEMRD` auto-interlock (§4.3) is in place this is **structurally 0** — the gate holds such a read at issue — so a nonzero value means the interlock has been removed and software's `TWAIT` wait-group discipline is now the only thing ordering same-warp reads. Not a performance metric: it is the *inertness* measurement for the interlock-removal work (`project-plans/deftly-shadowing-egret.md`). |
+| `tmemrd_hazard_violations` | `TMEMRD`s whose resolved TMEM row was covered by one of the **issuing warp's own** enqueued-but-not-yet-retired `TMMA`/`TMEMLD`/`TMEMZ` writes. **Any nonzero value is a software-contract violation, not a performance datum**: the read would be silent numerical corruption on RTL (the orchestrator writes that row cycles later) while remaining *silently correct* in this simulator, because the functional model executes at issue in program order and hands back the architecturally settled value. This counter is the only thing that can see it. Counted at TMEMRD issue in `WarpScheduler::evaluate()`; `SimConfig::tmemrd_hazard_fatal` (`--tmemrd-hazard-fatal=true`, §1) escalates it to an immediate `std::runtime_error`. |
+
+The last two rows come from the **same-warp TMEMRD hazard checker**
+([`sim/include/gpu_sim/timing/tmem_hazard_tracker.h`](../sim/include/gpu_sim/timing/tmem_hazard_tracker.h)),
+which — like the streamer bank model above — is **pure simulator
+instrumentation with no RTL analog**: it holds no `Reg`/`Wire`, sits on no
+REGISTERED or COMBINATIONAL edge, and no scheduling decision reads it. Per
+warp it keeps a *refcount* (not a bitmap — chained `TMMA`s legitimately
+accumulate into the same rows) of TMEM rows with enqueued-but-unretired
+writes. Rows are added at issue in `WarpScheduler::evaluate()` next to the
+`Scoreboard::increment_outstanding_tensor()` call and removed at completion in
+`TensorUnit::commit()` next to the matching decrement, so the pending-row set
+and the outstanding-tensor counter can never disagree about what is in flight.
+Row sets mirror spec §7.1 exactly: `effective_row = (tmem_base[warp] + imm12)
+& 0xFFF` resolved once, a `TMMA` sweeping 16 rows from there **without
+re-wrapping**, `TMEMLD`/`TMEMZ` touching one, and any row `≥ tmem_rows`
+clamped — a dropped write never enters the pending set and cannot raise a
+false hazard.
 
 #### Copy engine (spec §2.7, §4.6.2, §5.7; Appendix B.3)
 

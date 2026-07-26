@@ -227,6 +227,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         if (key == "functional_only") { config.functional_only = (val == "true"); continue; }
         if (key == "shared_mem_dual_port") { config.shared_mem_dual_port = (val == "true"); continue; }
         if (key == "tensor_stage_a_reuse") { config.tensor_stage_a_reuse = (val == "true"); continue; }
+        if (key == "tmemrd_hazard_fatal") { config.tmemrd_hazard_fatal = (val == "true"); continue; }
 
         // String fields
         if (key == "memory_backend") { config.memory_backend = val; continue; }
@@ -323,6 +324,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         if (key == "functional_only") { functional_only = (val == "true" || val == "1"); continue; }
         if (key == "shared_mem_dual_port") { shared_mem_dual_port = (val == "true" || val == "1"); continue; }
         if (key == "tensor_stage_a_reuse") { tensor_stage_a_reuse = (val == "true" || val == "1"); continue; }
+        if (key == "tmemrd_hazard_fatal") { tmemrd_hazard_fatal = (val == "true" || val == "1"); continue; }
 
         // String fields
         if (key == "memory_backend") { memory_backend = val; continue; }

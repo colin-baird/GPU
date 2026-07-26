@@ -5,9 +5,11 @@
 #include "gpu_sim/timing/divide_unit.h"
 #include "gpu_sim/timing/tensor_unit.h"
 #include "gpu_sim/timing/copy_engine.h"
+#include "gpu_sim/timing/tmem_hazard_tracker.h"
 
 #include <algorithm>
 #include <cassert>
+#include <sstream>
 #include <stdexcept>
 
 namespace gpu_sim {
@@ -45,12 +47,14 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
                              FunctionalModel& func_model, Stats& stats,
                              uint32_t multiply_pipeline_stages,
                              uint32_t num_multiply_lanes,
-                             uint32_t num_sfu_lanes)
+                             uint32_t num_sfu_lanes,
+                             bool tmemrd_hazard_fatal)
     : num_warps_(num_warps), warps_(warps),
       func_model_(func_model), stats_(stats),
       multiply_pipeline_stages_(multiply_pipeline_stages),
       num_multiply_lanes_(num_multiply_lanes),
-      num_sfu_lanes_(num_sfu_lanes) {
+      num_sfu_lanes_(num_sfu_lanes),
+      tmemrd_hazard_fatal_(tmemrd_hazard_fatal) {
     if (multiply_pipeline_stages_ == 0) {
         throw std::invalid_argument("multiply_pipeline_stages must be >= 1");
     }
@@ -118,6 +122,59 @@ bool WarpScheduler::is_scoreboard_clear(WarpId warp, const DecodedInstruction& d
     // order.
     if (d.has_rd && d.rd != 0 && scoreboard_->current_pending(warp, d.rd)) return false;
     return true;
+}
+
+void WarpScheduler::observe_tmem_hazard(WarpId warp, const DecodedInstruction& d,
+                                        uint32_t pc) {
+    const bool is_tmem_write = d.type == InstructionType::TMMA ||
+                               d.type == InstructionType::TMEM_LOAD ||
+                               d.type == InstructionType::TMEM_ZERO;
+    const bool is_tmem_read = d.type == InstructionType::TMEM_READ;
+    if (!is_tmem_write && !is_tmem_read) return;
+
+    // Base-relative row resolution, spec sec 2.2 / 7.1: wrap (base + imm12)
+    // to 12 bits ONCE. Read from the functional model rather than a shadow
+    // copy so the checker cannot drift from the base TMEMBASE actually
+    // latched; this instruction's func_model_.execute() has already run at
+    // this point, and no TMEM op mutates the base, so it is the same value
+    // the architectural access used.
+    const uint32_t effective_row =
+        (static_cast<uint32_t>(func_model_.tmem_base(warp)) + d.tmem_row) & 0xFFFu;
+
+    if (is_tmem_write) {
+        if (tmem_hazard_ != nullptr) {
+            tmem_hazard_->record_write(warp, d.type, effective_row);
+        }
+        return;
+    }
+
+    // TMEMRD. The committed outstanding-tensor counter is exactly what the
+    // auto-interlock gate read moments ago for this same warp (at most one
+    // instruction issues per cycle, so nothing this cycle has changed it).
+    // While that gate exists this must be 0 -- the inertness proof that no
+    // shipping kernel relies on it firing.
+    if (scoreboard_ != nullptr &&
+        scoreboard_->current_outstanding_tensor(warp) != 0) {
+        stats_.tmemrd_issued_nonzero_count++;
+    }
+    if (tmem_hazard_ == nullptr ||
+        !tmem_hazard_->current_row_pending(warp, effective_row)) {
+        return;
+    }
+    stats_.tmemrd_hazard_violations++;
+    if (!tmemrd_hazard_fatal_) return;
+    // Fatal mode: a plain std::runtime_error, the codebase's existing
+    // "programming error, abandon the run" mechanism (cpp_coding_standard.md
+    // § Error Handling). Deliberately NOT an architectural panic cause -- the
+    // checker has no RTL analog, so it must not invent an ISA fault.
+    std::ostringstream msg;
+    msg << "TMEMRD same-warp hazard: warp " << warp << " pc=0x" << std::hex
+        << pc << std::dec << " read TMEM row " << effective_row
+        << " while one of its own enqueued TMMA/TMEMLD/TMEMZ ops still had "
+           "that row pending -- the value is UNPREDICTABLE on hardware (spec "
+           "sec 4.3, 7.1). Restructure the kernel's TWAIT wait-group "
+           "discipline.";
+    throw std::runtime_error(msg.str());
 }
 
 uint32_t WarpScheduler::issue_to_writeback_offset(ExecUnit unit) const {
@@ -739,6 +796,14 @@ void WarpScheduler::evaluate() {
              d.type == InstructionType::TMEM_ZERO)) {
             scoreboard_->increment_outstanding_tensor(selected_warp);
         }
+        // Observation-only TMEM hazard bookkeeping, deliberately placed
+        // alongside the counter it shadows: the checker's pending-row set and
+        // the outstanding-tensor counter must gain and lose an op on exactly
+        // the same events, or the checker would report a window the counter
+        // does not (see tmem_hazard_tracker.h). Records the row set for a
+        // TMMA/TMEMLD/TMEMZ; checks the row for a TMEMRD. Nothing here feeds
+        // back into issue, timing, or any Reg.
+        observe_tmem_hazard(selected_warp, d, selected_entry.pc);
         // Increment the issuing warp's outstanding-copy counter for every
         // CPASYNC (spec sec 2.7, 4.3, 8). The copy engine's backward
         // completion wire (CopyEngine::commit()) decrements it asynchronously

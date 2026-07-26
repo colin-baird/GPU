@@ -184,6 +184,18 @@ struct SimConfig {
     // Simulation options
     bool trace_enabled = false;
     bool functional_only = false;
+    // Make the same-warp TMEMRD hazard checker FATAL instead of merely
+    // counted. The checker (TmemHazardTracker, timing model only -- pure
+    // simulator instrumentation, no RTL analog) flags a TMEMRD that reads a
+    // TMEM row one of the issuing warp's own not-yet-retired TMMA/TMEMLD/
+    // TMEMZ ops will write. The functional model executes at issue in program
+    // order and would return the "right" value regardless, so on real
+    // hardware this is silent numerical corruption; the checker is the only
+    // thing that can see it. Default false: it always counts
+    // (Stats::tmemrd_hazard_violations), and with the TMEMRD auto-interlock
+    // in place (spec sec 4.3) the count is structurally 0. Set true to turn a
+    // violation into an immediate std::runtime_error.
+    bool tmemrd_hazard_fatal = false;
 
     void validate() const;
 

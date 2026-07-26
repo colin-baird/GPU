@@ -1,6 +1,7 @@
 #include "gpu_sim/timing/tensor_unit.h"
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/shared_memory_unit.h"
+#include "gpu_sim/timing/tmem_hazard_tracker.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
 
 #include <algorithm>
@@ -456,6 +457,14 @@ void TensorUnit::commit() {
         filled_.stage_pop();
         if (scoreboard_ != nullptr) {
             scoreboard_->decrement_outstanding_tensor(next_completion_.value().warp_id);
+        }
+        // Observation-only: retire this op's row set from the same-warp TMEMRD
+        // hazard checker on exactly the event that drops the outstanding-tensor
+        // counter, so the pending-row set and the counter can never disagree
+        // about what is still in flight. Retirement is per-warp FIFO order,
+        // which the orchestrator's single FIFO makes program order.
+        if (tmem_hazard_ != nullptr) {
+            tmem_hazard_->retire_write(next_completion_.value().warp_id);
         }
         if (next_completion_.value().type == InstructionType::TMMA) {
             stats_.tensor_mma_count++;

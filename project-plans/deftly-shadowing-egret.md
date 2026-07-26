@@ -93,15 +93,45 @@ baseline workload RESULT lines + real prefill/decode-step numbers.
 - **Gate:** zero on both counters across ctest + all 23 workload benches; benches
   cycle-identical (counters only). Docs: `trace_and_perf_counters.md`.
 
-### Phase 1 — interlock removal + contract
-Delete the gate (`warp_scheduler.cpp:103–110`); spec deltas above; checker's
-fatal-under-test mode ON. Rewrite the affected `test_twait_interlock.cpp` cases:
-"TMEMRD right after a TMMA (no TWAIT) is held at issue" becomes two tests —
-(a) TMEMRD to a **disjoint** row issues immediately at nonzero count and returns
-the committed value; (b) TMEMRD to a **pending** row trips the checker. New test:
-wait-group partial drain then read of the retired prefix.
-- **Gate:** full ctest green; all benches **cycle-identical** to Phase 0 (the
-  Phase-0 counter proved the gate never fires on shipping kernels); doc walk.
+### Phase 1 — kernel drain discipline, then interlock removal
+
+**AMENDED after the Phase-0 finding (2026-07-26).** The original premise —
+"every shipping kernel TWAITs to 0 before TMEMRD, so gate deletion is inert" —
+is **false**. The Phase-0 checker, run with the gate experimentally disabled,
+measured 453 `tmemrd_issued_nonzero_count` / 386 `tmemrd_hazard_violations` on
+`matmul_shared_cc_bench` alone: the kernels *lean on the auto-interlock as
+their drain mechanism*, exactly as `gpu.h`'s hardware-truths taught ("no
+explicit `gpu_twait()` is needed before a same-warp readback"). Deleting the
+gate without kernel changes would trip the fatal checker across the tensor
+benches. The phase therefore splits:
+
+**Phase 1a — explicit drains, interlock still in place.** Insert
+`gpu_twait()` (or the tightest correct wait-group) immediately before every
+same-warp TMEMRD sequence in every TMEMRD-using kernel: the `kernel_cc`
+examples (matmul_shared incl. all MM_FUSE/MT16 variants, gemv, fla,
+mlp_forward, attention_head, attention_decode, gemv_ragged if applicable) AND
+the `.S` reference kernels / `tests/common/tensor_isa_macros.inc` (the parity
+canaries must honor the new contract too). Rewrite the `gpu.h` hardware-truth
+and `kernel_cc_programming_model.md` guidance: the drain before readback is
+now SOFTWARE'S obligation. Semantically redundant under the existing
+interlock, so outputs are bit-exact by construction; the extra TWAIT issue
+slots may shift cycles marginally.
+- **Gate:** full ctest green; all benches bit-exact; `bench_compare` deltas
+  reported and accepted only if ≈0 (a few cycles per epilog site).
+
+**Phase 1b — interlock removal + contract.** Delete the gate
+(`warp_scheduler.cpp:103–110`); spec deltas above; checker's fatal-under-test
+mode ON everywhere. Rewrite the affected `test_twait_interlock.cpp` cases:
+"TMEMRD right after a TMMA (no TWAIT) is held at issue" becomes (a) TMEMRD to
+a **disjoint** row issues immediately at nonzero count and returns the
+committed value; (b) TMEMRD to a **pending** row trips the checker (fatal and
+non-fatal modes). New test: wait-group partial drain then read of the retired
+prefix. Targeted unit tests for the tracker (positive path now exercisable);
+remove the Phase-0 `UNTESTED.md` entry.
+- **Gate:** full ctest green; all benches **cycle-identical to Phase 1a**
+  (post-1a, every read follows an explicit drain, so the gate is dead logic —
+  verified by `tmemrd_issued_nonzero_count == 0` across the suite with the
+  gate deleted); doc walk.
 
 ### Phase 2 — `tmem_rows` 512
 Config default + validate bound; clamp tests extended to the 511/512 boundary

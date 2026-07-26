@@ -197,6 +197,10 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
                 << tensor_stream_conflict_histogram[n] << "\n";
         }
     }
+    out << "TMEMRD at nonzero count:   " << tmemrd_issued_nonzero_count << "\n";
+    out << "TMEMRD hazard violations:  " << tmemrd_hazard_violations
+        << (tmemrd_hazard_violations != 0 ? "  *** SOFTWARE CONTRACT VIOLATION ***" : "")
+        << "\n";
     out << "\n";
 
     out << "--- Copy Engine ---\n";
@@ -373,6 +377,10 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         out << tensor_stream_conflict_histogram[n];
     }
     out << "],\n";
+    out << "  \"tmemrd_issued_nonzero_count\": "
+        << tmemrd_issued_nonzero_count << ",\n";
+    out << "  \"tmemrd_hazard_violations\": "
+        << tmemrd_hazard_violations << ",\n";
 
     // Copy engine
     out << "  \"copy_descriptors_completed\": "

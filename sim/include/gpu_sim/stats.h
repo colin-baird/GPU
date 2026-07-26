@@ -283,6 +283,29 @@ struct Stats {
     // operand layout conforms.
     std::array<uint64_t, WARP_SIZE> tensor_stream_conflict_histogram{};
 
+    // Same-warp TMEMRD hazard checker (TmemHazardTracker). OBSERVATION ONLY,
+    // like the streamer bank model above, and with no RTL analog at all: it
+    // guards a failure the simulator is otherwise structurally blind to,
+    // because the functional model executes at issue in program order and a
+    // TMEMRD of a still-pending row returns the "right" value here while it
+    // would return a torn/stale one on hardware.
+    //   tmemrd_issued_nonzero_count  TMEMRDs that ISSUED while the issuing
+    //     warp's outstanding-tensor counter was nonzero. Structurally 0 while
+    //     the TMEMRD auto-interlock (spec sec 4.3) holds such a read at issue;
+    //     it is the inertness proof that no shipping kernel depends on the
+    //     interlock ever firing.
+    //   tmemrd_hazard_violations     TMEMRDs whose resolved TMEM row was
+    //     covered by one of the issuing warp's own enqueued-but-unretired
+    //     TMMA/TMEMLD/TMEMZ writes -- a SOFTWARE-CONTRACT violation that would
+    //     corrupt silently on RTL. Any nonzero value is a bug in the kernel,
+    //     not a performance datum. SimConfig::tmemrd_hazard_fatal turns it
+    //     into an immediate std::runtime_error.
+    // Both counted at TMEMRD issue in WarpScheduler::evaluate() (the
+    // documented Stats-in-evaluate exception: the scheduler early-returns on a
+    // writeback-stall cycle, so its body never runs twice for one cycle).
+    uint64_t tmemrd_issued_nonzero_count = 0;
+    uint64_t tmemrd_hazard_violations = 0;
+
     // Asynchronous global->SMEM copy engine (spec sec 2.7, 4.6.2, 5.7;
     // Appendix B.3). All informational -- none is a frozen architectural
     // metric, and every one is 0 for a binary that issues no CPASYNC.

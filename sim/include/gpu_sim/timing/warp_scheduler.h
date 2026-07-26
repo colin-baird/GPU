@@ -28,6 +28,7 @@ class WritebackArbiter;
 class DivideUnit;
 class TensorUnit;
 class CopyEngine;
+class TmemHazardTracker;
 
 struct IssueOutput {
     DecodedInstruction decoded;
@@ -62,7 +63,8 @@ public:
                   FunctionalModel& func_model, Stats& stats,
                   uint32_t multiply_pipeline_stages = kMulPipelineStages,
                   uint32_t num_multiply_lanes = kNumMultiplyLanes,
-                  uint32_t num_sfu_lanes = kNumSfuLanes);
+                  uint32_t num_sfu_lanes = kNumSfuLanes,
+                  bool tmemrd_hazard_fatal = false);
 
     // Seed all registered state at the top of the tick.
     // TimingModel::tick() calls scheduler_->seed_next() alongside the other
@@ -144,6 +146,19 @@ public:
         panic_issue_inhibit_ = inhibit;
     }
 
+    // Wire the same-warp TMEMRD hazard checker. PURE SIMULATOR
+    // INSTRUMENTATION (tmem_hazard_tracker.h): this is NOT a cross-stage
+    // signal -- the tracker holds no Reg/Wire, is on no REGISTERED or
+    // COMBINATIONAL edge, and nothing the scheduler reads from it affects
+    // issue eligibility, timing, or any Reg. At TMEMRD issue the scheduler
+    // asks whether the read's resolved row carries one of the same warp's own
+    // enqueued-but-unretired tensor writes and counts the answer; at
+    // TMMA/TMEMLD/TMEMZ issue it records that op's row set. Null in unit
+    // tests => no tracking, no checking.
+    void set_tmem_hazard_tracker(TmemHazardTracker* tracker) {
+        tmem_hazard_ = tracker;
+    }
+
     // Test hooks. Unit tests exercise WarpScheduler without a real opcoll /
     // execution-unit set, so they drive the issue scoreboard directly:
     //  - test_set_unit_busy arms a unit's structural-hazard countdown; the
@@ -220,6 +235,14 @@ private:
     uint32_t issue_to_writeback_offset(ExecUnit unit) const;
     size_t bitmap_slot(uint32_t offset) const;
 
+    // Observation-only TMEM bookkeeping for an instruction that is issuing
+    // THIS cycle. Records the row set of a TMMA/TMEMLD/TMEMZ into the hazard
+    // tracker and, for a TMEMRD, checks its row against the issuing warp's own
+    // pending set. Affects no issue decision and no Reg -- see
+    // set_tmem_hazard_tracker(). Throws std::runtime_error on a detected
+    // hazard when tmemrd_hazard_fatal_ is set.
+    void observe_tmem_hazard(WarpId warp, const DecodedInstruction& d, uint32_t pc);
+
     uint32_t num_warps_;                 // config
     WarpState* warps_;                   // config (back-pointer)
     FunctionalModel& func_model_;        // config (back-pointer)
@@ -251,6 +274,14 @@ private:
     // FSM is triggered, read at the top of evaluate() to suppress this cycle's
     // issue (defect D2). Null in unit tests => never inhibited.
     const Wire<bool>* panic_issue_inhibit_ = nullptr;  // back-pointer
+    // Wired via set_tmem_hazard_tracker(). Observation-only checker, never a
+    // timing input. Null in unit tests => no tracking, no checking.
+    TmemHazardTracker* tmem_hazard_ = nullptr;         // back-pointer
+    // SimConfig::tmemrd_hazard_fatal: turn a detected hazard from a counted
+    // event into an immediate std::runtime_error. False in Phase 0 -- the
+    // TMEMRD auto-interlock still makes a hazard impossible, so the counter
+    // must read 0 everywhere and the fatal path must never be reachable.
+    const bool tmemrd_hazard_fatal_;  // config
 
     // ---- Issue scoreboard --------------------------------------------------
     // Every cross-cycle register is a Reg<T>. The in-place-mutated

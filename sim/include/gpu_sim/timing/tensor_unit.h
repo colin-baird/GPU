@@ -11,6 +11,7 @@ namespace gpu_sim {
 class WritebackArbiter;
 class Scoreboard;
 class SharedMemoryUnit;
+class TmemHazardTracker;
 
 // One queued TMEM-writing op (TMMA.LO/HI, TMEMLD, TMEMZ) inside the tensor
 // orchestrator's single FIFO (spec sec 4.6.1). Every field is copied from the
@@ -183,6 +184,15 @@ public:
     // SHST under dual-port banks does not delay the grant.
     void set_shared_memory_unit(const SharedMemoryUnit* shared_mem_unit) {
         shared_mem_unit_ = shared_mem_unit;
+    }
+    // Wire the same-warp TMEMRD hazard checker. PURE SIMULATOR
+    // INSTRUMENTATION (tmem_hazard_tracker.h) -- no Reg/Wire, no REGISTERED or
+    // COMBINATIONAL edge, no timing effect. commit() retires the completing
+    // op's row set from the tracker on exactly the event that drives the
+    // scoreboard's backward outstanding-tensor decrement, so the two stay in
+    // lockstep. nullptr-tolerant for unit tests.
+    void set_tmem_hazard_tracker(TmemHazardTracker* tracker) {
+        tmem_hazard_ = tracker;
     }
 
     // REGISTERED accessors for the scheduler's FIFO-occupancy gate (the LDST
@@ -419,6 +429,9 @@ private:
     const uint64_t* sim_cycle_ = nullptr;            // back-pointer
     Scoreboard* scoreboard_ = nullptr;               // back-pointer
     const SharedMemoryUnit* shared_mem_unit_ = nullptr; // back-pointer
+    // Wired via set_tmem_hazard_tracker(). Observation-only; retired from in
+    // commit() next to the outstanding-tensor decrement.
+    TmemHazardTracker* tmem_hazard_ = nullptr;          // back-pointer
 };
 
 } // namespace gpu_sim

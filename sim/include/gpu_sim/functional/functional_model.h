@@ -87,6 +87,14 @@ public:
         return row_bytes == 0 || (base % row_bytes) == 0;
     }
 
+    // Per-warp TMEM base register (spec sec 2.2). Architectural state, like
+    // active_mask() above: every TMEM row reference of this warp resolves to
+    // effective_row = (tmem_base(warp) + imm12) & 0xFFF, once, at issue. Read
+    // by the timing model's TMEM hazard checker so its row arithmetic is the
+    // SAME base the functional write/read path used, rather than a shadow copy
+    // that could drift from TMEMBASE.
+    uint16_t tmem_base(WarpId warp) const { return tmem_base_[warp]; }
+
     // Initialize all warps for kernel launch
     void init_kernel(const SimConfig& config);
 
