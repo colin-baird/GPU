@@ -178,10 +178,11 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   sfu_capture.py                 # One-time host-side capture of real-LLM special-function inputs
                                  #   (torch/MPS; deps in capture-requirements.txt; output replayed by sfu_tablegen)
   capture-requirements.txt       # Python deps for sfu_capture.py only (replay stays numpy-only)
-  tensor_layout_check.py         # Tensor operand SMEM layout checker: proves whether a candidate tile
-                                 #   placement gives bank-conflict-free cooperative staging AND satisfies the
-                                 #   spec 4.6.1 stream contract C1-C3 (CTest: tensor_layout_check; self-validating
-                                 #   against the shipping layout's measured degree-8 staging / zero violations)
+  tensor_layout_check.py         # Tensor operand SMEM layout checker: validates the shipping Phase-C
+                                 #   grouped-region + intra-tile-XOR-swizzle layout (spec 2.2) — full-line
+                                 #   staging degree 1, ragged tail degree 2, C1 alignment, conflict-free
+                                 #   fills, per-tile bijection (CTest: tensor_layout_check; the pre-swizzle
+                                 #   layout's measured degree-8 staging is the model-drift negative control)
   matmul_shape_sweep.py          # Matmul shape-sweep benchmark helper
   roofline_matmul.py             # Roofline plot generator for the matmul benchmark
   requirements.txt               # Python deps for the AST extractor/lint (libclang>=18)

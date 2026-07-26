@@ -56,12 +56,21 @@ A **16×16 weight-stationary systolic array** computes `C[N×16] = A[N×K] · B[
 - `imm12` is the **TMEM base row literal** (the row that output row 0 accumulates into), interpreted relative to the per-warp TMEM base register: `effective_row = (tmem_base[warp] + imm12) & 0xFFF` (§2.5, §3).
 - **All three register values (`a_base`, `b_base`, and later `TMEMRD`'s destination) are read from lane 0 only** — every tensor instruction is warp-uniform (the `kernel_cc` uniformity contract).
 
-**Tile math and memory layout.** Both tiles are row-major contiguous INT8 in shared memory:
+**Tile math and memory layout.** Both tiles are contiguous 256 B INT8 blocks in shared memory, stored under the **intra-tile XOR row swizzle**: logical tile row `r` occupies the 16-byte chunk `swz(r, base)` of the tile, with bytes linear within the chunk:
 
 ```
-A[i][k] at byte  a_base + i*16 + k     (i, k in 0..15)
-B[k][j] at byte  b_base + k*16 + j     (k, j in 0..15)
+swz(r, base) = (r & 8) | ((r & 7) ^ T),   T = (base >> 8) & 7      (≡ r ^ T, since T has no bit 3)
+
+A[i][k] at byte  a_base + swz(i, a_base)*16 + k     (i, k in 0..15)
+B[k][j] at byte  b_base + swz(k, b_base)*16 + j     (k, j in 0..15)
 ```
+
+The swizzle is architectural — software stores operand tiles through it and `TMMA` reads them back through it. Its properties:
+
+- **`T` comes from the operand base alone** (bits 10:8) — one 3-bit extract in the streamer's address generator, no side-band state and no encoding change. For the 256 B-aligned tiles every kernel stages, the swizzled byte address of an element is obtained from its plain row-major address `a` as `a ^ ((a >> 4) & 0x70)` (self-keying; the `gpu_tile_swz` helper in `kernel_cc`).
+- **The permutation is a bijection on rows 0..15 for every `T` and keeps the tile contiguous**: it reorders rows only *within* each 128 B half (bit 3 of the row index is preserved), so the tile still occupies its own 256 B span and the staging buffer's fixed two-bank-row fill (§4.6.1) is unchanged.
+- **Purpose: conflict-free cooperative staging.** Consecutive 256 B tile slots carry consecutive `T`, so when a cooperative staging pass writes one matrix row across 8 consecutive tiles (the `matmul_shared` idiom), the 8 within-tile destinations land on 8 *distinct* bank quads (`(r ^ T) & 7`) instead of one — `SHST` staging drops from 8-way bank conflict to conflict-free. A layout in which the 8 tiles of one pass occupy one contiguous 2,048 B group is what realizes this; kernels whose passes touch fewer tiles get a smaller (or no) reduction — e.g. 64 B half-line tail passes reach degree 2, not 1.
+- **Scope.** The swizzle applies to `TMMA` operand tiles only. `TMEMLD`'s 32-word burst (§2.2.1) and all non-tile SMEM data remain linear.
 
 Output row `i` accumulates into TMEM row `effective_row + i` (where `effective_row = (tmem_base[warp] + imm12) & 0xFFF`, §2.2 base-relative addressing), in the half selected by `LO`/`HI` (`half = 0` for `LO`, `half = 1` for `HI`), columns `half*16 + j`:
 
@@ -511,7 +520,7 @@ So first-tile fill to first completion is **33 cycles** from idle. In **steady s
 
 **`TENSOR` is a canonical frozen unit.** `TENSOR` is added to the set of units whose `commit()` gates on the global writeback stall (§4.7): on a stalled cycle, stream slot advancement pauses and no completion fires, so the cycle re-evaluates identically once the stall clears — the same `seed_next()`/gated-`commit()` discipline as `ALU`/`MULTIPLY`/`DIVIDE`/`SFU`/`LDST`.
 
-**SMEM streamer.** The orchestrator's streamer performs all SMEM reads for `TMMA` operand fills and `TMEMLD` bursts; address generation is internal to the streamer (aligned bank-row reads walking the operand tile for a fill, one 32-word burst for `TMEMLD`) and takes its bases from the instruction's operands. While a fill or a `TMEMLD` burst is active, the streamer owns the scratchpad banks' **read ports** exclusively — `SHLD` waits, while `SHST` drains concurrently on the write ports under the default dual-port banks — see §5.7 for the full ownership/arbitration contract with the `SharedMemoryUnit`.
+**SMEM streamer.** The orchestrator's streamer performs all SMEM reads for `TMMA` operand fills and `TMEMLD` bursts; address generation is internal to the streamer (aligned bank-row reads walking the operand tile for a fill, one 32-word burst for `TMEMLD`) and takes its bases from the instruction's operands. The §2.2 intra-tile XOR row swizzle costs the fill path **nothing**: a swizzled tile still occupies the same contiguous 256 B (the permutation stays within each 128 B half), so the fill is the same fixed two-bank-row read; the row *un-permutation* (`chunk = r ^ ((base >> 8) & 7)`, a 3-bit XOR on the buffer read index) is applied when rows are read **out of the staging buffer** into the array, off the SMEM critical path entirely. While a fill or a `TMEMLD` burst is active, the streamer owns the scratchpad banks' **read ports** exclusively — `SHLD` waits, while `SHST` drains concurrently on the write ports under the default dual-port banks — see §5.7 for the full ownership/arbitration contract with the `SharedMemoryUnit`.
 
 Note the streamer now uses the **full** read bandwidth it holds: a fill read is `shared_mem_banks` words, all 32 the banks can supply, for the few cycles it holds the grant — as opposed to the pre-buffer design, which reserved the read ports for the whole tile period while consuming 8 words/cycle of 32. Holding all the ports for a quarter of the time and using all of them beats holding them all the time and using a quarter, and it is what makes the exclusive grant an honest arbitration simplification rather than a starvation source.
 

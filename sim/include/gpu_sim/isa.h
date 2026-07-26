@@ -165,6 +165,25 @@ static constexpr uint32_t PANIC_MISALIGNED         = 0x9;  // misaligned data ad
 // and the required alignment is shared_mem_banks*4 bytes, not 4.
 static constexpr uint32_t PANIC_TENSOR_OPERAND_ALIGN = 0xA;
 
+// Intra-tile XOR row swizzle for TMMA operand tiles (spec sec 2.2). Logical
+// tile row r (0..15) of the 16x16 INT8 operand tile at `base` is stored at
+// 16-byte chunk
+//     chunk(r, T) = (r & 8) | ((r & 7) ^ T),   T = (base >> 8) & 7
+// (equivalently r ^ T, since T has no bit 3). The permutation is a bijection
+// on 0..15 for every T and keeps the tile CONTIGUOUS (its 256 B span and the
+// streamer's fixed two-bank-row fill are unchanged); it only reorders rows
+// within the two 128-B halves. Purpose: the 8 tiles of one cooperative
+// staging pass sit at consecutive 256-B slots (T = 0..7), so XOR-ing the row
+// by T spreads one matrix row's 8 within-tile destinations across all 8 bank
+// quads -- staging writes go from 8-way bank conflict to conflict-free
+// (project-plans/neatly-banking-tanager.md Phase C). For a 256-B-aligned base
+// this reduces to addr ^= (addr >> 4) & 0x70 on the unswizzled byte address
+// (the kernel-side gpu_tile_swz identity in kernel_cc/include/gpu.h).
+inline uint32_t tensor_tile_row_addr(uint32_t base, uint32_t row) {
+    const uint32_t t = (base >> 8) & 7u;
+    return base + (((row & 8u) | ((row & 7u) ^ t)) << 4);
+}
+
 // CSR addresses for GPU thread identity
 static constexpr uint16_t CSR_WARP_ID   = 0xC00;
 static constexpr uint16_t CSR_LANE_ID   = 0xC01;

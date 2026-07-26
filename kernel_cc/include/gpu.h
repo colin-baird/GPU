@@ -170,9 +170,28 @@ GPU_INLINE void gpu_barrier(void)   { __syncthreads(); }
  * has no other visibility into, so every op here must stay ordered relative
  * to its neighbors exactly as written.
  * ------------------------------------------------------------------------- */
+/* Intra-tile XOR row swizzle (spec sec 2.2): TMMA operand tiles are NOT
+ * plain row-major -- logical tile row r lives at 16-B chunk
+ * (r & 8) | ((r & 7) ^ T) within the tile, T = (tile_base >> 8) & 7. For the
+ * 256-B-aligned tiles every kernel stages, the swizzled byte address of an
+ * element is obtained from its plain row-major address by
+ *     addr ^ ((addr >> 4) & 0x70)
+ * -- the address is self-keying (bits 10:8 are the tile's T; the XOR permutes
+ * the row bits 6:4 and leaves the half bit 7 and the byte-in-row bits alone).
+ * EVERY SMEM write (or non-TMMA read) of a TMMA operand tile element must go
+ * through this mapping; TMMA reads it back implicitly. Rationale: consecutive
+ * 256-B tile slots get distinct T, so a cooperative staging pass that writes
+ * one matrix row across 8 consecutive tiles lands on 8 distinct bank quads
+ * (conflict-free) instead of one. TMEMLD/TMEMRD rows and all non-tile SMEM
+ * data are unaffected. */
+GPU_INLINE uint32_t gpu_tile_swz(uint32_t addr) {
+    return addr ^ ((addr >> 4) & 0x70u);
+}
+
 /* Enqueue a 16x16x16 tile-matmul, output columns 0-15 (LO half):
  * tmem[row+i][0..15]  += sext(A[i][k]) * sext(B[k][j])  for i,k,j in 0..15,
- * A row-major at SMEM byte base a_base, B row-major at SMEM byte base b_base.
+ * A at SMEM byte base a_base, B at SMEM byte base b_base, both stored under
+ * the intra-tile XOR row swizzle above (gpu_tile_swz).
  * a_base/b_base are read from lane 0 only (warp-uniform). Async: this only
  * enqueues into the tensor orchestrator FIFO (spec sec 4.6.1); it does not
  * block and does not touch the GPRF. */

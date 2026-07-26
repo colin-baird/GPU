@@ -284,14 +284,40 @@ gpu_tmemld(smem_addr, 8);            // tmem[8][*] <- 32-word SMEM burst at smem
 ```
 
 `a_smem`/`b_smem` are SMEM byte bases (GPRs, read from lane 0 only — every
-tensor op is warp-uniform); `gpu_tmma_lo`/`gpu_tmma_hi` read A row-major at
-`a_smem` and B row-major at `b_smem`, both 16x16 INT8 tiles staged via
-`gpu_shst` beforehand.
+tensor op is warp-uniform); `gpu_tmma_lo`/`gpu_tmma_hi` read A at `a_smem` and
+B at `b_smem`, both 16x16 INT8 tiles staged via `gpu_shst` beforehand **in the
+swizzled tile layout below**.
+
+**Tile layout: the intra-tile XOR row swizzle (spec §2.2).** Operand tiles are
+NOT plain row-major. Logical tile row `r` (0..15) lives at 16-byte chunk
+`(r & 8) | ((r & 7) ^ T)` of the tile, `T = (tile_base >> 8) & 7`; bytes are
+linear within the chunk. For the 256-B-aligned tiles every kernel stages this
+means: compute the element's plain row-major address, then apply
+
+```c
+addr = gpu_tile_swz(addr);      /* addr ^ ((addr >> 4) & 0x70) — self-keying */
+```
+
+**Every** SMEM write of a tile element must go through this mapping (and any
+`gpu_shld` read-back of tile data must too); `gpu_tmma_*` reads it back
+implicitly. Copying a host-packed row-major 256 B tile blob into SMEM stays a
+flat 64-word copy with the destination XOR-ed by the hoisted per-tile key
+`(dst >> 4) & 0x70` (see `copy_tile256` in `gemv_kernel.c`); host-side packers
+(`tests/common/weight_tile_packer.h`) stay plainly row-major. Why it exists:
+consecutive 256 B tile slots get distinct `T`, so a cooperative staging pass
+writing one matrix row across 8 consecutive tiles lands on 8 distinct bank
+quads — staging `SHST`s go from 8-way bank conflict to conflict-free, provided
+your layout puts the 8 tiles of one pass in one contiguous 2,048 B group (the
+`matmul_shared_kernel.c` A/B region grouping is the worked example). A tile
+whose base has `T = 0` (e.g. `warp*2048`) gets the identity permutation, so
+purely per-warp-private single tiles need no code change. `gpu_tmemld` bursts
+and non-tile SMEM data are unaffected.
 
 **Where you put those tiles is a contract, not a free choice.** The array is fed
 through a small operand staging buffer that the streamer fills with aligned
-128-byte bank-row reads. That makes bank conflicts on the operand path
-impossible by construction, but it imposes one rule in exchange:
+128-byte bank-row reads (the swizzle costs the fill nothing — the tile is still
+one contiguous 256 B). That makes bank conflicts on the operand path impossible
+by construction, but it imposes one rule in exchange:
 
 > **Align every `gpu_tmma_*` / `gpu_tmemld` SMEM base to 128 bytes.**
 
@@ -411,10 +437,14 @@ a 32×32 sub-tile of 1,024 accumulators in TMEM rows `32w…32w+31` (set-once ba
 `32w`, so `rows_per_warp = 32`). The **SMEM map** (32 KB, **exactly full** at
 8 warps) is two independently ping-ponged regions with **decoupled parities**:
 an A region `[0,16384)` of 2 parities × 8,192-B **super-strips** (64 M-rows ×
-128 K-columns; band `mb` at `mb·4096`, split into a low half `[+0,+2048)` =
-K-cols 0–63 and a high half `[+2048,+4096)` = K-cols 64–127, each `mrg·1024 +
-kt4·256`), and a B region `[16384,32768)` of 2 parities × 8,192 B (`n_blocks` B
-strips of 2,048 B, strip `nb` at `nb·2048`, 4 LO/HI tile-pairs). **Full-line A
+128 K-columns; band `mb` at `mb·4096`, M-row-group `mrg` at `mrg·2048`, k-tile
+`kt = h·4 + kt4` at `kt·256` — so each (band, mrg) is one contiguous 2,048-B
+8-tile group), and a B region `[16384,32768)` of 2 parities × 8,192 B (k-tile
+group `kt` at `kt·2048`, tile `nb·2 + half` at `(nb·2+half)·256`). Both
+groupings put the 8 tiles one cooperative staging pass touches in one
+contiguous group, which is what lets the §2.2 intra-tile XOR row swizzle
+(`gpu_tile_swz`) make every full-line staging pass bank-conflict-free
+(degree 1; the ragged `K % 128 == 64` half-line tail reaches only degree 2). **Full-line A
 staging (`w_A → 1`):** A is row-major with K-stride, so a `K_s=64` strip is only
 the low or high 64 K-bytes of A's 128-B cache line — staging per round refetched
 each line twice. Instead A is staged in whole 128-B lines once per **two** rounds

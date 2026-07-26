@@ -55,7 +55,10 @@
 
     # ---- Stage the mostly-zero A tile for k-tile \kt (tile index, 0..15):
     #      row (\lh2's half) 0 holds x[kt*16..kt*16+16), all other rows are
-    #      zero. \lh2 = lane_id>>2, \bir = (lane_id&3)*4. Clobbers \s0,\s1,\s2. ----
+    #      zero. \lh2 = lane_id>>2, \bir = (lane_id&3)*4. Clobbers \s0,\s1,\s2.
+    #      The intra-tile row swizzle (spec 2.2) is the IDENTITY here: \dst =
+    #      warp*2048 gives T = (dst>>8)&7 = 0, so plain row-major addresses
+    #      are already the swizzled ones. ----
     .macro GEMV_STAGE_A dst, xbase, kt, lh2, bir, s0, s1, s2
         slli \s0, \kt, 4                # kt*16 = byte offset of this tile in x_packed
         add  \s0, \s0, \bir              # + (lane&3)*4
@@ -72,17 +75,22 @@
         SHST x0, \s0, 0
     .endm
 
-    # ---- Copy a contiguous pre-packed 256 B (64-word) tile from \src to \dst
-    #      via two 32-lane passes (lane l -> word l, then word l+32). \lane4 =
-    #      lane_id*4. Clobbers \s0,\s1. ----
-    .macro COPY_TILE256 dst, src, lane4, s0, s1
+    # ---- Copy a contiguous pre-packed row-major 256 B (64-word) tile from
+    #      \src to \dst via two 32-lane passes (lane l -> word l, then word
+    #      l+32), applying the intra-tile XOR row swizzle (spec 2.2) on the
+    #      destination. \lane4 = lane_id*4. Clobbers \s0,\s1,\s2. ----
+    .macro COPY_TILE256 dst, src, lane4, s0, s1, s2
+        srli \s2, \dst, 4
+        andi \s2, \s2, 0x70             # intra-tile row swizzle key (spec 2.2)
         add  \s0, \src, \lane4
         lw   \s1, 0(\s0)
         add  \s0, \dst, \lane4
+        xor  \s0, \s0, \s2
         SHST \s1, \s0, 0
         add  \s0, \src, \lane4
         lw   \s1, 128(\s0)
         add  \s0, \dst, \lane4
+        xor  \s0, \s0, \s2
         SHST \s1, \s0, 128
     .endm
 
@@ -99,9 +107,9 @@ k_loop\@:
         TWAIT                            # drain before restaging (no-op if idle)
 
         GEMV_STAGE_A x11, x2, x17, x14, x15, x18, x19, x20
-        COPY_TILE256 x12, x23, x16, x21, x22
+        COPY_TILE256 x12, x23, x16, x21, x22, x18
         addi x24, x23, 256
-        COPY_TILE256 x13, x24, x16, x21, x22
+        COPY_TILE256 x13, x24, x16, x21, x22, x18
 
         TMMA_LO x11, x12, \trow
         TMMA_HI x11, x13, \trow

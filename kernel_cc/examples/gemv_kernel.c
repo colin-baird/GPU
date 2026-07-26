@@ -21,7 +21,9 @@
 /* Stage the mostly-zero A tile for k-tile `kt` (tile index, 0..K_TILES-1):
  * row 0 holds x[kt*16..kt*16+16), all other rows are zero. Branchless mask on
  * lane_hi2 (row within the current half), exactly mirroring GEMV_STAGE_A in
- * gemv_kernel.S. */
+ * gemv_kernel.S. NOTE the intra-tile XOR row swizzle (gpu_tile_swz, spec 2.2)
+ * is the IDENTITY here: a_smem = warp*2048 gives T = (a_smem>>8)&7 = 0, so the
+ * plain row-major addresses below are already the swizzled ones. */
 GPU_INLINE void gemv_stage_a(uint32_t dst, uint32_t xbase, uint32_t kt,
                              uint32_t lane_hi2, uint32_t bir) {
     const uint32_t raw = gpu_load_u32(xbase + (kt << 4) + bir);
@@ -31,11 +33,15 @@ GPU_INLINE void gemv_stage_a(uint32_t dst, uint32_t xbase, uint32_t kt,
     gpu_shst(0u, half0_addr, 128);
 }
 
-/* Copy a contiguous pre-packed 256 B (64-word) tile from `src` to `dst` via
- * two 32-lane passes (lane l -> word l, then word l+32). */
+/* Copy a contiguous pre-packed row-major 256 B (64-word) tile from `src` to
+ * `dst` via two 32-lane passes (lane l -> word l, then word l+32), applying
+ * the intra-tile XOR row swizzle (gpu_tile_swz, spec 2.2) on the destination:
+ * the hoisted key s permutes the row bits 6:4, so the host blob stays plainly
+ * row-major and each pass still covers 32 distinct banks (degree 1). */
 GPU_INLINE void copy_tile256(uint32_t dst, uint32_t src, uint32_t lane4) {
-    gpu_shst(gpu_load_u32(src + lane4), dst + lane4, 0);
-    gpu_shst(gpu_load_u32(src + lane4 + 128u), dst + lane4, 128);
+    const uint32_t s = (dst >> 4) & 0x70u;      /* tile swizzle key */
+    gpu_shst(gpu_load_u32(src + lane4), (dst + lane4) ^ s, 0);
+    gpu_shst(gpu_load_u32(src + lane4 + 128u), (dst + lane4) ^ s, 128);
 }
 
 /* Per-warp compute body. `row` = warp*16 (TMEM row base; only row+0 is used).

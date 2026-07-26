@@ -172,14 +172,15 @@ uint32_t encode_tmemld(uint32_t rs1, int32_t tmem_row) {
     return i_type(tmem_row, rs1, isa::FUNCT3_TMEMLD, 0, isa::OP_SHLD);
 }
 
-// Stage a TENSOR_ARRAY_DIM x TENSOR_ARRAY_DIM row-major INT8 tile into
-// functional shared memory at `base` (spec §2.2: A[i][k] at base + i*16 + k,
-// B[k][j] at base + k*16 + j -- both are the same row-major layout).
+// Stage a TENSOR_ARRAY_DIM x TENSOR_ARRAY_DIM INT8 tile into functional
+// shared memory at `base` per spec §2.2: logical row r lives at the swizzled
+// chunk isa::tensor_tile_row_addr(base, r) (A and B use the same layout).
 template <typename Fn>
 void stage_tile(SharedMemory& mem, uint32_t base, Fn value_at) {
     for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        const uint32_t row_addr = isa::tensor_tile_row_addr(base, row);
         for (uint32_t col = 0; col < TENSOR_ARRAY_DIM; ++col) {
-            mem.write_byte(base + row * TENSOR_ARRAY_DIM + col,
+            mem.write_byte(row_addr + col,
                             static_cast<uint8_t>(value_at(row, col)));
         }
     }

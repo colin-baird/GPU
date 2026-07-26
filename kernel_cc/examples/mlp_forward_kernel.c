@@ -75,14 +75,17 @@ GPU_INLINE int32_t sat8(int32_t v) {
     return v;
 }
 
-/* Copy a contiguous pre-packed 256 B (64-word) tile from `src` to `dst` via
- * two 32-lane passes (lane l -> word l, then word l+32). Identical to
- * fused_linear_activation_kernel.c's copy_tile256 -- the weight blob is
- * already pre-tiled (tests/common/weight_tile_packer.h), so B staging is a
- * flat copy, no transpose. */
+/* Copy a contiguous pre-packed row-major 256 B (64-word) tile from `src` to
+ * `dst` via two 32-lane passes (lane l -> word l, then word l+32), applying
+ * the intra-tile XOR row swizzle (gpu_tile_swz, spec 2.2) on the destination.
+ * Identical to fused_linear_activation_kernel.c's copy_tile256 -- the weight
+ * blob is already pre-tiled (tests/common/weight_tile_packer.h) and stays
+ * plainly row-major in DRAM; the swizzle is folded in here, at the one place
+ * the tile enters SMEM. */
 GPU_INLINE void copy_tile256(uint32_t dst, uint32_t src, uint32_t lane4) {
-    gpu_shst(gpu_load_u32(src + lane4), dst + lane4, 0);
-    gpu_shst(gpu_load_u32(src + lane4 + 128u), dst + lane4, 128);
+    const uint32_t s = (dst >> 4) & 0x70u;      /* tile swizzle key */
+    gpu_shst(gpu_load_u32(src + lane4), (dst + lane4) ^ s, 0);
+    gpu_shst(gpu_load_u32(src + lane4 + 128u), (dst + lane4) ^ s, 128);
 }
 
 /* Zero this warp's 16 TMEM output rows (base-relative literals 0..15) ahead
@@ -173,7 +176,10 @@ GPU_INLINE void mlp_repack_word(uint32_t i, uint32_t lane, uint32_t band,
                                           (int8_t)gpu_unpack_i8(w1, 0),
                                           (int8_t)gpu_unpack_i8(w2, 0),
                                           (int8_t)gpu_unpack_i8(w3, 0));
-    gpu_shst(packed, dest_base + (j0 >> 4) * 256u + t * 16u + (j0 & 12u), 0);
+    /* Destination is a TMMA operand tile element -> swizzled (spec 2.2). */
+    gpu_shst(packed,
+             gpu_tile_swz(dest_base + (j0 >> 4) * 256u + t * 16u + (j0 & 12u)),
+             0);
 }
 
 /* Shared body for all three linear layers (L1, L2, logits), parameterized by
@@ -265,7 +271,9 @@ int kernel_main(uint32_t emb_table_base, uint32_t token_ids_base, uint32_t weigh
             const uint32_t token_id = gpu_load_u32(token_ids_base + t * 4u);
             const uint32_t src = emb_table_base + token_id * MLP_D_MODEL + w * 4u;
             const uint32_t val = gpu_load_u32(src);
-            const uint32_t dst = MLP_SMEM_X_OFF + (w >> 2) * 256u + t * 16u + (w & 3u) * 4u;
+            /* X is a TMMA operand tile region -> swizzled dest (spec 2.2). */
+            const uint32_t dst = gpu_tile_swz(
+                MLP_SMEM_X_OFF + (w >> 2) * 256u + t * 16u + (w & 3u) * 4u);
             gpu_shst(val, dst, 0);
         }
     }
@@ -303,8 +311,11 @@ int kernel_main(uint32_t emb_table_base, uint32_t token_ids_base, uint32_t weigh
             if (t < MLP_TOKENS) {
                 uint32_t ssq = 0u;
                 for (uint32_t w16 = 0u; w16 < 16u; ++w16) {
+                    /* Y/N is a tile region: SHLD must read through the same
+                     * swizzle the repack stored through (spec 2.2). */
                     const uint32_t word = gpu_shld(
-                        MLP_SMEM_YN_OFF + (w16 >> 2) * 256u + t * 16u + (w16 & 3u) * 4u, 0);
+                        gpu_tile_swz(MLP_SMEM_YN_OFF + (w16 >> 2) * 256u +
+                                     t * 16u + (w16 & 3u) * 4u), 0);
                     for (uint32_t k = 0u; k < 4u; ++k) {
                         const int32_t b = gpu_unpack_i8(word, k);
                         ssq += (uint32_t)(b * b);
@@ -323,8 +334,8 @@ int kernel_main(uint32_t emb_table_base, uint32_t token_ids_base, uint32_t weigh
                      * bails on for the whole file. Four named scalars keep
                      * every spill (if any) a plain load/store the pass can
                      * still coalesce. */
-                    const uint32_t addr =
-                        MLP_SMEM_YN_OFF + (lane >> 2) * 256u + t * 16u + (lane & 3u) * 4u;
+                    const uint32_t addr = gpu_tile_swz(
+                        MLP_SMEM_YN_OFF + (lane >> 2) * 256u + t * 16u + (lane & 3u) * 4u);
                     const uint32_t word = gpu_shld(addr, 0);
                     const int32_t y0 = gpu_unpack_i8(word, 0);
                     const int32_t y1 = gpu_unpack_i8(word, 1);

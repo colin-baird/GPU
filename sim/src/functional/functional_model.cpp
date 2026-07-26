@@ -407,18 +407,25 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                     latch_panic(warp_id, pc, isa::PANIC_TENSOR_OPERAND_ALIGN);
                     break;
                 }
+                // Tile rows are stored under the intra-tile XOR row swizzle
+                // (spec sec 2.2): logical row r lives at the 16-B chunk
+                // isa::tensor_tile_row_addr(base, r) derives from the operand
+                // base's bits 10:8 -- one 3-bit extract in hardware, no
+                // side-band state. Row bytes stay linear within a chunk.
                 std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> a_tile{};
                 std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> b_tile{};
                 for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
+                    const uint32_t a_row = isa::tensor_tile_row_addr(a_base, i);
                     for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
-                        a_tile[i][k] = static_cast<int8_t>(
-                            shared_mem_.read_byte(a_base + i * TENSOR_ARRAY_DIM + k));
+                        a_tile[i][k] =
+                            static_cast<int8_t>(shared_mem_.read_byte(a_row + k));
                     }
                 }
                 for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
+                    const uint32_t b_row = isa::tensor_tile_row_addr(b_base, k);
                     for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
-                        b_tile[k][j] = static_cast<int8_t>(
-                            shared_mem_.read_byte(b_base + k * TENSOR_ARRAY_DIM + j));
+                        b_tile[k][j] =
+                            static_cast<int8_t>(shared_mem_.read_byte(b_row + j));
                     }
                 }
                 auto tile = execute_tmma_tile(a_tile, b_tile);

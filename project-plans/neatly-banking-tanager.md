@@ -416,6 +416,94 @@ now measured rather than invisible. Options 2–4 are worth their own effort, wi
 the most likely to succeed if the staging win is judged worth re-deriving the tile
 decomposition for.
 
+*(What actually happened: a variant of option 1 was taken and then extended. Phases A–C
+below replaced Phases 3–5 as written.)*
+
+---
+
+## Phases A–C — the staging-buffer continuation (2026-07-25)
+
+The infeasibility proof above holds only for the **direct-streaming** design it modelled.
+Phase A changed that design, which re-opened the layout question Phase 2 had closed.
+
+### Phase A — operand staging buffer (commit `3d3e75d`)
+
+The array is no longer fed directly from the scratchpad: an SM-global staging buffer sits
+between them, filled with aligned full-width 128-B bank-row reads, **A and B fetched on
+separate cycles**. Fill conflicts are structurally impossible; a tile start gates on both
+operands resident; steady-state cadence unchanged. Full result in the commit message.
+
+### Phase B — contract collapse (commit `ecf16cf`)
+
+Under the buffer, C2 is **vacuous** (separate fetch cycles) and C3 is **structural**
+(aligned bank-row fills). The operand contract collapsed to the single C1 bank-row-alignment
+rule, enforced as `PANIC_TENSOR_OPERAND_ALIGN` (cause `0xA`). This is what Phase 5's
+enforcement became. Full result in the commit message.
+
+### Phase C — intra-tile XOR row swizzle: staging degree 8 → 1 — COMPLETE (2026-07-25)
+
+With C2 vacuous, the obstruction in § Phase 2 fallout dissolved: a swizzle that standalone
+costs 37.5% C2 violations is now free. The shipped design (spec §2.2):
+
+```
+chunk_in_tile(r, T) = (r & 8) | ((r & 7) ^ (T & 7)) ≡ r ^ T,    T = (tile_base >> 8) & 7
+```
+
+Logical tile row `r` is stored at that 16-B chunk; `TMMA` un-permutes on read (`T` from the
+operand base alone — one 3-bit extract; buffer-readout XOR, off the fill path). The tile
+stays contiguous, so Phase A's two-bank-row fill is untouched. For 256-B-aligned tiles the
+swizzled address is self-keying: `addr ^ ((addr >> 4) & 0x70)` (`gpu_tile_swz` in `gpu.h`) —
+which meant **host-side tile packers needed no change at all**: the flat-copy staging sites
+(`copy_tile256` et al.) fold the XOR into the destination with one hoisted key, and
+`weight_tile_packer.h` blobs stay plainly row-major. (The original sketch had the host
+pre-swizzle keyed on the destination slot; the self-keyed identity made that unnecessary.)
+
+`matmul_shared`'s regions were regrouped so one staging pass's 8 tiles occupy one contiguous
+2,048-B group (`T` = 0..7): A `parity·8192 + band·4096 + mrg·2048 + kt·256` (`kt = h·4 +
+kt4`), B `parity·8192 + kt·2048 + (nb·2+half)·256`. Same sizes, pure reordering; the
+decoupled parity ping-pong and cross-tile continuity phase carry over with three constant
+changes (K-half term `<<4`, mrg stride 2048, `b_off = nb<<9`).
+
+**Results (all 35 bench outputs verified, 23 workload benches pass, ctest 116/116 including
+the real GPT-2 prefill bit-exact argmax-262 and 32-step decode-trace oracles):**
+
+- `matmul_shared_cc`: staging **degree 8 → 1** (`shared_mem_conflict_histogram` all 384
+  passes in the degree-1 bucket; `shared_mem_bank_conflicts` 2,688 → **0**).
+- `attention_head_cc`: 544 → **352** conflict cycles (the P-repack passes went degree 4 → 1
+  under the swizzle; the remaining 352 are the degree-2 Q/K/V staging word-pair patterns,
+  which touch one tile per pass and are untouched by design).
+- **Cycles: the win was already hidden.** `matmul_shared_cc` 22,374 → 22,596 (+1.0%),
+  suite-wide deltas −0.6%..+2.8% (`mlp_forward_cc` worst), GPT-2 prefill +0.21%, decode
+  +0.31%. Exactly the plan's risk #3: the 2,688 serialization cycles drained on the
+  write ports concurrently with the tensor stream, so eliminating them buys ~nothing at
+  today's shapes, while the swizzle's extra address ops (+527 issued instructions in
+  `matmul_shared_cc`) cost ~1%. **The value of Phase C is the hardware-plausibility
+  property** — staging no longer depends on the write path absorbing 8-deep serialization —
+  not a cycle win. The unconverted-grouping `.S` references pay more (+5.3% `matmul.S`,
+  whose per-store swizzle adds 2 instructions ×16 stores/round).
+- **Known limitation (recorded, not hidden):** `mm_stage_a_half` (ragged K-tail,
+  `K % 128 == 64`) improves only **degree 4 → 2** — its 64-B half-line passes touch 4 tiles
+  × 2 rows whose swizzled chunks share 4 quads. The narrow-B path (`num_warps < 4`) stays
+  at its pre-existing degree 2. Documented in the kernel header and asserted exactly (not
+  merely bounded) by the checker.
+- `tools/tensor_layout_check.py` rewritten for the current reality: validates the shipping
+  grouped+swizzled layout (degree 1 full-line, degree 2 tail, C1 alignment, conflict-free
+  fills, per-tile bijection) with the **pre-swizzle layout's measured degree-8 staging as
+  the model-drift negative control**. The Phase-2 C2/C3 stream model is gone from the tool
+  (the contract it modelled no longer exists); the Phase-2 infeasibility finding remains
+  recorded above and in the tool's header.
+- `.div.s` spill profile **byte-identical** to pre-change (same 38 arena ops at the same
+  labels): the hot round loop stays spill-free; `REQUIRE_SPILL_INTERLEAVE` builds clean.
+- Every tensor kernel converted in the same change — C (`matmul_shared`, `gemv`,
+  `fused_linear_activation`, `mlp_forward`, `attention_head`) and `.S` references
+  (`matmul_shared.S`, `matmul.S`, `gemv.S`, `fla.S`); `attention_decode` uses no tensor ops
+  and needed nothing. **No deferred conversions; § Deferred conversions stays empty.**
+
+Docs: spec §2.2 (the swizzle is ISA), §4.6.1 (fill unaffected; readout un-permutation),
+`kernel_cc_programming_model.md` (the kernel-author rule + `gpu_tile_swz`),
+`perf_sim_arch.md` (`isa::tensor_tile_row_addr`, functional-model TMMA reads), `AGENTS.md`
+(checker blurb). No trace/perf-counter surface changed.
+
 ## Documentation obligations (trigger table)
 
 | Change | Doc |

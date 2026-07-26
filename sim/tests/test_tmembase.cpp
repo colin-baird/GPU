@@ -84,10 +84,11 @@ int32_t gemm(uint32_t i, uint32_t j) {
         acc += static_cast<int32_t>(ref_a(i, k)) * static_cast<int32_t>(ref_b(k, j));
     return acc;
 }
+// Writes through the spec 2.2 intra-tile row swizzle (tensor_tile_row_addr).
 void stage_tile(SharedMemory& mem, uint32_t base, int8_t (*value_at)(uint32_t, uint32_t)) {
     for (uint32_t r = 0; r < TENSOR_ARRAY_DIM; ++r)
         for (uint32_t c = 0; c < TENSOR_ARRAY_DIM; ++c)
-            mem.write_byte(base + r * TENSOR_ARRAY_DIM + c,
+            mem.write_byte(isa::tensor_tile_row_addr(base, r) + c,
                            static_cast<uint8_t>(value_at(r, c)));
 }
 

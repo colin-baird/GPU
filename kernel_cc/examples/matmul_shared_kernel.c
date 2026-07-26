@@ -32,18 +32,26 @@
  * Each A line is fetched exactly once (w_A = 1). B keeps its per-round cadence.
  *
  * SMEM MAP (32,768 B, EXACTLY FULL at 8 warps): two independently ping-ponged
- * regions with decoupled parities.
+ * regions with decoupled parities. Both regions are GROUPED so that the 8
+ * tiles one cooperative staging pass touches occupy one contiguous 2,048-B
+ * run of 8 consecutive 256-B tile slots -- which, combined with the ISA's
+ * intra-tile XOR row swizzle (gpu_tile_swz in gpu.h; T = (tile_base>>8)&7 =
+ * the tile's index within its group here), makes every full-line staging pass
+ * bank-conflict-free (degree 1): the pass writes one matrix row at 8 distinct
+ * within-tile chunks, one per bank quad.
  *   - A region [0, 16,384): two A-parities of 8,192 B each. A parity holds one
- *     64-row x 128-K super-strip = 2 bands x (2 M-row-groups x 8 k-tiles); band
- *     mb at mb*4096, split into a low half [+0,+2048) (k-tiles 0..3, K-cols
- *     0..63) and a high half [+2048,+4096) (k-tiles 4..7, K-cols 64..127), each
- *     laid out mrg*1024 + kt4*256, element [i][kk] at i*16 + kk. A parity flips
- *     per super-strip (every 2 rounds). Shared-READ by a band's 4 warps;
+ *     64-row x 128-K super-strip = 2 bands x 2 M-row-groups x 8 k-tiles:
+ *     band mb at mb*4096, M-row-group mrg at mrg*2048, k-tile kt = h*4 + kt4
+ *     at kt*256 (h = K-half = K-col>>6, kt4 = tile within the half), element
+ *     [i][kk] at the SWIZZLED chunk of row i, byte kk. A parity flips per
+ *     super-strip (every 2 rounds). Shared-READ by a band's 4 warps;
  *     cooperatively STAGED by all warps.
  *   - B region [16,384, 32,768): two B-parities of 8,192 B each. A parity holds
- *     n_blocks B strips (64 k-rows x 32 N-bytes = 2,048 B, strip nb at nb*2048,
- *     laid out as 4 tile-pairs kt*512: LO 256 B then HI 256 B). B parity flips
- *     per round. Shared-READ by a block's 2 warps; cooperatively STAGED by all.
+ *     one round's 64 k-rows x 128 N-bytes as 4 k-tile groups kt at kt*2048,
+ *     each holding the 8 tiles (nb*2 + half) at (nb*2+half)*256 (strip nb,
+ *     LO/HI half), element [k][j] at the SWIZZLED chunk of row k, byte j. B
+ *     parity flips per round. Shared-READ by a block's 2 warps; cooperatively
+ *     STAGED by all.
  *   The A and B parities are DECOUPLED (A every 2 rounds, B every round); both
  *   parity selectors are recomputed from the round index kb XOR a per-tile
  *   CONTINUITY PHASE (held in a_off/b_off bit 13), so NO ping-pong state is
@@ -138,27 +146,34 @@
  * m_bands, both K-halves) into A-parity base `dst`; `kb` is the super-strip's
  * base K-column. Each pass reads one M-row's full 128 contiguous K-bytes (one
  * cache line, w_A = 1) with all 32 lanes (lane l -> K-cols 4l..4l+3) and folds
- * it into the tiled super-strip: band mb at mb*4096, K-half h = (K-col>>6) at
- * h*2048, k-tile-in-half kt4 at kt4*256, element [i][kk] at i*16 + kk. Round 2j
- * later reads the low half (h=0), round 2j+1 the high half (h=2048).
+ * it into the tiled super-strip: band mb at mb*4096, M-row-group mrg at
+ * mrg*2048, k-tile kt = l>>2 (= h*4 + kt4, so one pass spans a full 2,048-B
+ * 8-tile group) at kt*256, element [i][kk] at the swizzled chunk of row i
+ * (gpu_tile_swz), byte kk. Round 2j later reads k-tiles 0..3 (the low K-half),
+ * round 2j+1 k-tiles 4..7. The swizzle puts the 8 tiles' row-i chunks on 8
+ * DISTINCT bank quads (chunk low bits = (i&7)^kt), so the pass's 32 lanes
+ * cover all 32 banks: staging degree 1 (was 8 pre-swizzle).
  *
  * HOT PATH (n_blocks == 4, num_warps 4 or 8): exactly 8 full-line passes/warp.
  * Warp `warp` owns the CONTIGUOUS super-strip rows [8*warp, 8*warp+8), a run
- * that stays inside ONE band and ONE M-row-group (mb, mrg constant), so the
- * global source and tiled dest are linear: g0/d0 are hoisted (one multiply for
- * g0), and each pass advances g by K (next M-row) and d by 16 B (next tile row)
- * by CONSTANT increment — no per-pass multiply or bit-slicing. The cursor-tie
- * asm keeps g/d one register apiece. General n_blocks<4 (num_warps 1/2/3,
- * m_bands == 1, 32 rows) uses the per-row stride partition. */
+ * that stays inside ONE band, ONE M-row-group, and ONE 128-B tile half (mb,
+ * mrg, i&8 constant), so the global source and the UNSWIZZLED dest cursor are
+ * linear: g0/d0 are hoisted (one multiply for g0), and each pass advances g by
+ * K (next M-row) and d by 16 B (next tile row) by CONSTANT increment — no
+ * per-pass multiply or bit-slicing. The swizzle is applied at the store as
+ * d ^ s with the per-lane constant s = (d>>4)&0x70 hoisted out of the loop (d
+ * bits 10:8 = the lane's k-tile, constant across the run; the XOR touches only
+ * row bits 6:4, which never carry within the run). The cursor-tie asm keeps
+ * g/d one register apiece. General n_blocks<4 (num_warps 1/2/3, m_bands == 1,
+ * 32 rows) uses the per-row stride partition. */
 GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
                            uint32_t kb, uint32_t dst) {
     const uint32_t l = gpu_lane_id();
     const uint32_t warp = gpu_warp_id();
     const uint32_t nw = gpu_num_warps();
     const uint32_t lane_g = l << 2;                     /* K-col 4l of the line */
-    const uint32_t lane_d = ((l >> 4) << 11) +          /* K-half h: 2048 */
-                            (((l >> 2) & 3u) << 8) +     /* k-tile-in-half: 256 */
-                            ((l & 3u) << 2);             /* word in tile row */
+    const uint32_t lane_d = ((l >> 2) << 8) +           /* k-tile kt = l>>2: 256 */
+                            ((l & 3u) << 2);            /* word in tile row */
     if (nw >= 4u) {                         /* n_blocks == 4 */
 #if MM_MT16
         /* 16-row bands: the super-strip is 16*m_bands rows (32 at nw=8, 16 at
@@ -167,9 +182,10 @@ GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
         uint32_t g = a_base + (m_row + row0) * k + kb + lane_g;
         uint32_t d = dst + ((warp >> 2) << 12) +        /* band mb: 4096 */
                      ((warp & 3u) << 6) + lane_d;       /* i0 = 4*(w&3): *16 */
+        const uint32_t s = (d >> 4) & 0x70u;            /* tile swizzle key */
         __asm__("" : "+r"(g), "+r"(d));
         for (uint32_t j = 0u; j < 4u; ++j) {
-            gpu_shst(gpu_load_u32(g), d, 0);
+            gpu_shst(gpu_load_u32(g), d ^ s, 0);
             g += k;
             d += 16u;
             __asm__("" : "+r"(g), "+r"(d));
@@ -178,11 +194,12 @@ GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
         const uint32_t row0 = warp << 3;    /* super-strip rows [8w, 8w+8) */
         uint32_t g = a_base + (m_row + row0) * k + kb + lane_g;
         uint32_t d = dst + ((warp >> 2) << 12) +        /* band mb: 4096 */
-                     (((warp >> 1) & 1u) << 10) +       /* M-row-group mrg: 1024 */
+                     (((warp >> 1) & 1u) << 11) +       /* M-row-group mrg: 2048 */
                      ((warp & 1u) << 7) + lane_d;       /* i0 = 8*(w&1): *16 */
+        const uint32_t s = (d >> 4) & 0x70u;            /* tile swizzle key */
         __asm__("" : "+r"(g), "+r"(d));
         for (uint32_t j = 0u; j < 8u; ++j) {
-            gpu_shst(gpu_load_u32(g), d, 0);
+            gpu_shst(gpu_load_u32(g), d ^ s, 0);
             g += k;
             d += 16u;
             __asm__("" : "+r"(g), "+r"(d));
@@ -194,19 +211,23 @@ GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
      * full-line rows; grow < 16 keeps mrg 0, so the layout terms degenerate. */
     for (uint32_t grow = warp; grow < (MM_MT16 ? 16u : 32u); grow += nw) {
         const uint32_t g = a_base + (m_row + grow) * k + kb + lane_g;
-        const uint32_t d = dst + (((grow >> 4) & 1u) << 10) +
+        const uint32_t d = dst + (((grow >> 4) & 1u) << 11) +
                            ((grow & 15u) << 4) + lane_d;
-        gpu_shst(gpu_load_u32(g), d, 0);
+        gpu_shst(gpu_load_u32(g), gpu_tile_swz(d), 0);
     }
 }
 
 /* Ragged-K tail: stage a HALF super-strip (64 K-columns = k-tiles 0..3) into
- * the LOW half of A-parity base `dst`; `kb` is the strip's base K-column. Used
- * once per output tile when K % 128 == 64 (the trailing strip); the high half
- * of that parity is never read. The destination layout is identical to the low
- * half mm_stage_a produces, so MM_TMMA8 reads it the same way. This is the
- * former half-line staging (16-lane 64-B half-line passes), with the band
- * stride bumped from the old 2,048-B strip to the 4,096-B super-strip band. */
+ * the low-K-half tile slots of A-parity base `dst`; `kb` is the strip's base
+ * K-column. Used once per output tile when K % 128 == 64 (the trailing strip);
+ * k-tiles 4..7 of that parity are never read. The destination layout is
+ * identical to the k-tiles 0..3 mm_stage_a produces, so MM_TMMA8 reads it the
+ * same way. This is the former half-line staging (16-lane 64-B half-line
+ * passes). KNOWN LIMITATION: a half-line pass touches only 4 tiles (T=0..3)
+ * at 2 rows each, and rows r/r+1 (r even) hit the SAME 4 bank quads under the
+ * XOR swizzle ((r^T) and ((r+1)^T) span one quad 4-set), so the tail stages at
+ * degree 2, not the full-line path's degree 1 (pre-swizzle it was degree 4).
+ * See project-plans/neatly-banking-tanager.md Phase C. */
 GPU_INLINE void mm_stage_a_half(uint32_t a_base, uint32_t m_row, uint32_t k,
                                 uint32_t kb, uint32_t dst) {
     const uint32_t l = gpu_lane_id();
@@ -226,7 +247,7 @@ GPU_INLINE void mm_stage_a_half(uint32_t a_base, uint32_t m_row, uint32_t k,
         uint32_t d = dst + (mb << 12) + (((q << 2) + lrow) << 4) + lane_d;
         __asm__("" : "+r"(g), "+r"(d));
         for (uint32_t j = 0u; j < 2u; ++j) {
-            gpu_shst(gpu_load_u32(g), d, 0);
+            gpu_shst(gpu_load_u32(g), gpu_tile_swz(d), 0);
             g += twok;
             d += 32u;
             __asm__("" : "+r"(g), "+r"(d));
@@ -237,11 +258,11 @@ GPU_INLINE void mm_stage_a_half(uint32_t a_base, uint32_t m_row, uint32_t k,
         const uint32_t mrg = q >> 1;        /* M-row-group (0 or 1) */
         const uint32_t twok = k << 1;
         uint32_t g = a_base + (m_row + (mb << 5) + (q << 3)) * k + kb + lane_g;
-        uint32_t d = dst + (mb << 12) + (mrg << 10) +
+        uint32_t d = dst + (mb << 12) + (mrg << 11) +
                      ((((q & 1u) << 3) + lrow) << 4) + lane_d;
         __asm__("" : "+r"(g), "+r"(d));
         for (uint32_t j = 0u; j < 4u; ++j) {
-            gpu_shst(gpu_load_u32(g), d, 0);
+            gpu_shst(gpu_load_u32(g), gpu_tile_swz(d), 0);
             g += twok;
             d += 32u;
             __asm__("" : "+r"(g), "+r"(d));
@@ -258,25 +279,29 @@ GPU_INLINE void mm_stage_a_half(uint32_t a_base, uint32_t m_row, uint32_t k,
         const uint32_t rp = ap & 15u;
         const uint32_t sr = (rp << 1) + lrow;
         const uint32_t g = a_base + (m_row + (mb << 5) + (rp << 1)) * k + kb + lane_g;
-        const uint32_t d = dst + (mb << 12) + ((sr >> 4) << 10) +
+        const uint32_t d = dst + (mb << 12) + ((sr >> 4) << 11) +
                            ((sr & 15u) << 4) + lane_d;
-        gpu_shst(gpu_load_u32(g), d, 0);
+        gpu_shst(gpu_load_u32(g), gpu_tile_swz(d), 0);
     }
 }
 
 /* Cooperative B staging: stage all n_blocks B strips of one round into B-parity
- * base `dst` (strip nb at nb*2048 within the B region). B strips land as 4
- * tile-pairs (kt*512, LO then HI), each a row-major 16x16 tile TMMA streams.
+ * base `dst`. Tiles land grouped by k-tile: group kt at kt*2048, tile
+ * (nb*2 + half) at (nb*2+half)*256 within the group, rows swizzled
+ * (gpu_tile_swz) — so one pass's 8 destination tiles are the 8 slots of one
+ * group and its row-k chunks land on 8 distinct bank quads: degree 1.
  *
  * HOT PATH (n_blocks == 4, num_warps 4 or 8) — LINE-ALIGNED + CONTIGUOUS. The
  * SM tile is N_t = 128 B wide = exactly one cache line, so warp `warp` owns the
  * CONTIGUOUS k-row block [warp*rpw, warp*rpw+rpw) (rpw = 64/num_warps = 8 or
- * 16), which stays inside ONE k-tile (kr0>>4 constant). One pass per k-row
- * reads that k-row's full 128 contiguous N-bytes (lane l -> N-col n_col+4l,
- * w_B=1 — every DRAM line fully used) and scatters to the 4 n_block strips by
- * lane (strip = l>>3). g0/d0 are hoisted; each pass advances g by N (next
- * k-row) and d by 16 B (next tile row) by CONSTANT increment — no per-pass
- * multiply or bit-slicing. Staging per-n_block instead would fetch each line
+ * 16), which stays inside ONE k-tile group (kr0>>4 constant). One pass per
+ * k-row reads that k-row's full 128 contiguous N-bytes (lane l -> N-col
+ * n_col+4l, w_B=1 — every DRAM line fully used) and scatters to the group's 8
+ * tiles by lane (tile nb*2+half = l>>2). g0/d0 are hoisted; each pass advances
+ * g by N (next k-row) and the UNSWIZZLED cursor d by 16 B (next tile row) by
+ * CONSTANT increment — no per-pass multiply or bit-slicing; the swizzle is the
+ * hoisted per-lane XOR key s at the store (d bits 10:8 = the lane's tile slot,
+ * constant across the run). Staging per-n_block instead would fetch each line
  * four times at 25% use and the re-tile's AI gain evaporates. General
  * n_blocks<4 (num_warps 1/2/3): narrower-than-a-line tile, per-unit partition
  * (unit u -> strip k-rows 4u..4u+4), accepted higher waste at those counts. */
@@ -289,18 +314,18 @@ GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
         const uint32_t m_bands = nw >> 2;           /* nw/4 */
         const uint32_t rpw = 32u >> m_bands;        /* 16 (nw=4) or 8 (nw=8) */
         const uint32_t kr0 = warp * rpw;
-        const uint32_t lane_d = ((l >> 3) << 11) +      /* n_block strip base */
-                                (((l & 7u) >> 2) << 8) + /* LO/HI half */
-                                ((l & 3u) << 2);         /* word in tile row */
+        const uint32_t lane_d = ((l >> 2) << 8) +       /* tile nb*2+half: 256 */
+                                ((l & 3u) << 2);        /* word in tile row */
         uint32_t g = b_base + (kb + kr0) * n + n_col + (l << 2);
-        uint32_t d = dst + ((kr0 >> 4) << 9) +
+        uint32_t d = dst + ((kr0 >> 4) << 11) +
                      ((kr0 & 15u) << 4) + lane_d;
+        const uint32_t s = (d >> 4) & 0x70u;            /* tile swizzle key */
         __asm__("" : "+r"(g), "+r"(d));
         for (uint32_t blk = rpw >> 2; blk != 0u; --blk) { /* rpw is 8 or 16 */
-            gpu_shst(gpu_load_u32(g), d, 0); g += n; d += 16u; __asm__("" : "+r"(g), "+r"(d));
-            gpu_shst(gpu_load_u32(g), d, 0); g += n; d += 16u; __asm__("" : "+r"(g), "+r"(d));
-            gpu_shst(gpu_load_u32(g), d, 0); g += n; d += 16u; __asm__("" : "+r"(g), "+r"(d));
-            gpu_shst(gpu_load_u32(g), d, 0); g += n; d += 16u; __asm__("" : "+r"(g), "+r"(d));
+            gpu_shst(gpu_load_u32(g), d ^ s, 0); g += n; d += 16u; __asm__("" : "+r"(g), "+r"(d));
+            gpu_shst(gpu_load_u32(g), d ^ s, 0); g += n; d += 16u; __asm__("" : "+r"(g), "+r"(d));
+            gpu_shst(gpu_load_u32(g), d ^ s, 0); g += n; d += 16u; __asm__("" : "+r"(g), "+r"(d));
+            gpu_shst(gpu_load_u32(g), d ^ s, 0); g += n; d += 16u; __asm__("" : "+r"(g), "+r"(d));
         }
         return;
     }
@@ -313,9 +338,9 @@ GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
         const uint32_t nb = bu >> 4;
         const uint32_t u = bu & 15u;
         const uint32_t g = b_base + (kb + (u << 2)) * n + n_col + (nb << 5) + lane_g;
-        const uint32_t d = dst + (nb << 11) + ((u >> 2) << 9) +
+        const uint32_t d = dst + ((u >> 2) << 11) + (nb << 9) +
                            ((u & 3u) << 6) + lane_d;
-        gpu_shst(gpu_load_u32(g), d, 0);
+        gpu_shst(gpu_load_u32(g), gpu_tile_swz(d), 0);
     }
 }
 
@@ -564,10 +589,11 @@ GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
 #endif  /* MM_FUSE */
 
 /* One M-row-group's k-tiles for the warp's sub-tile: 4 k-tiles, LO/HI per tile
- * (8 TMMAs). A tile kt at A_BUF + kt*256; B tile-pair kt at B_BUF + kt*512
- * (LO), +256 (HI). TROW is the base-relative row of the row-group (0 or 16). A
- * warp's TMMAs reading its own just-staged tiles rely on same-warp issue
- * order. */
+ * (8 TMMAs). A tile kt4 at A_BUF + kt4*256 (A_BUF carries the K-half term, so
+ * the 4 tiles are group slots h*4+kt4); B tiles of k-tile kt at
+ * B_BUF + kt*2048 (LO, group slot nb*2) and +256 (HI, slot nb*2+1). TROW is
+ * the base-relative row of the row-group (0 or 16). A warp's TMMAs reading its
+ * own just-staged tiles rely on same-warp issue order. */
 /* The per-round TMMA batch a warp issues into the orchestrator FIFO: two
  * MM_TMMA8 invocations (row-groups 0 and 16) = 16 TMMAs (one invocation = 8 at
  * MM_MT16, whose sub-tile is a single row-group). It is exactly the
@@ -584,12 +610,12 @@ GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
 #define MM_TMMA8(A_BUF, B_BUF, TROW) do {                                     \
     gpu_tmma_lo((A_BUF),        (B_BUF),          (TROW));                     \
     gpu_tmma_hi((A_BUF),        (B_BUF) + 256u,   (TROW));                     \
-    gpu_tmma_lo((A_BUF) + 256u, (B_BUF) + 512u,   (TROW));                     \
-    gpu_tmma_hi((A_BUF) + 256u, (B_BUF) + 768u,   (TROW));                     \
-    gpu_tmma_lo((A_BUF) + 512u, (B_BUF) + 1024u,  (TROW));                     \
-    gpu_tmma_hi((A_BUF) + 512u, (B_BUF) + 1280u,  (TROW));                     \
-    gpu_tmma_lo((A_BUF) + 768u, (B_BUF) + 1536u,  (TROW));                     \
-    gpu_tmma_hi((A_BUF) + 768u, (B_BUF) + 1792u,  (TROW));                     \
+    gpu_tmma_lo((A_BUF) + 256u, (B_BUF) + 2048u,  (TROW));                     \
+    gpu_tmma_hi((A_BUF) + 256u, (B_BUF) + 2304u,  (TROW));                     \
+    gpu_tmma_lo((A_BUF) + 512u, (B_BUF) + 4096u,  (TROW));                     \
+    gpu_tmma_hi((A_BUF) + 512u, (B_BUF) + 4352u,  (TROW));                     \
+    gpu_tmma_lo((A_BUF) + 768u, (B_BUF) + 6144u,  (TROW));                     \
+    gpu_tmma_hi((A_BUF) + 768u, (B_BUF) + 6400u,  (TROW));                     \
 } while (0)
 
 int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
@@ -652,7 +678,7 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
      * per-round parity selector into bit 13 while the band in bit 12 is
      * untouched; no new live round-loop state (a_off/b_off already existed). */
     uint32_t a_off = mb << 12;   /* warp A band @ super-strip (4096 B) | phase<<13 */
-    uint32_t b_off = nb << 11;   /* warp B strip @ B parity  (2048 B) | phase<<13 */
+    uint32_t b_off = nb << 9;    /* warp B strip @ group slot nb*2 (512 B) | phase<<13 */
 
     /* COLD PROLOGUE (tile 0 only, phase 0): stage super-strip 0 -> A parity 0
      * and round-0 B -> B parity 0, so tile 0's round 0 has operands staged.
@@ -685,7 +711,8 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              * continuity phase held in a_off/b_off bit 13, so NO ping-pong state
              * is carried across the loop:
              *   A parity base = (a_off & 8192) ^ ((kb & 128) << 6)  -> 0 / 8192
-             *   A K-half off  = (kb & 64) << 5                      -> 0 / 2048
+             *   A K-half off  = (kb & 64) << 4                      -> 0 / 1024
+             *     (K-half h selects k-tile group slots h*4..h*4+3, i.e. +1024)
              *   B parity base = (b_off & 8192) ^ ((kb & 64)  << 7)  -> 0 / 8192
              * (the read below folds a_off's band into the A parity base for
              * free: a_off ^ ((kb&128)<<6) yields band|parity in one XOR).
@@ -749,12 +776,12 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
             for (uint32_t kb = 0u; kb < k; kb += 64u) {
                 __syncthreads();  /* BARRIER_vis: round-r staging visible */
                 const uint32_t a_cur =
-                    (a_off ^ ((kb & 128u) << 6)) + ((kb & 64u) << 5);
+                    (a_off ^ ((kb & 128u) << 6)) + ((kb & 64u) << 4);
                 const uint32_t b_cur =
                     16384u + (b_off ^ ((kb & 64u) << 7));
                 MM_TMMA8(a_cur,          b_cur, 0);
 #if !MM_MT16
-                MM_TMMA8(a_cur + 1024u,  b_cur, 16);
+                MM_TMMA8(a_cur + 2048u,  b_cur, 16);
 #endif
                 gpu_twait_group(MM_TMMA_BATCH);  /* batch r queued; batch r-1 done */
                 __syncthreads();  /* BARRIER_drain: ALL warps' batch r-1 done */

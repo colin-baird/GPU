@@ -146,13 +146,15 @@ std::optional<uint32_t> pc_at_first_reason(const RunResult& r, uint32_t warp,
     return std::nullopt;
 }
 
-// Stage a 16x16 row-major INT8 tile into functional shared memory (spec sec
-// 2.2: A[i][k] at base+i*16+k, B[k][j] at base+k*16+j -- identical layout).
+// Stage a 16x16 INT8 tile into functional shared memory per spec sec 2.2:
+// logical row r at the swizzled chunk isa::tensor_tile_row_addr(base, r)
+// (A and B use the identical layout).
 template <typename Fn>
 void stage_tile(SharedMemory& mem, uint32_t base, Fn value_at) {
     for (uint32_t row = 0; row < TENSOR_ARRAY_DIM; ++row) {
+        const uint32_t row_addr = isa::tensor_tile_row_addr(base, row);
         for (uint32_t col = 0; col < TENSOR_ARRAY_DIM; ++col) {
-            mem.write_byte(base + row * TENSOR_ARRAY_DIM + col,
+            mem.write_byte(row_addr + col,
                             static_cast<uint8_t>(value_at(row, col)));
         }
     }

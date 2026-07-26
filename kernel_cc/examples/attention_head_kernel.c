@@ -188,7 +188,9 @@ GPU_INLINE void attn_stage_q(uint32_t q_base, uint32_t warp, uint32_t lane,
         const uint32_t mg = ti >> 2;
         const uint32_t kt = ti & 3u;
         const uint32_t src = q_base + (mg * 16u + i) * ATTN_HD + kt * 16u + p * 8u;
-        const uint32_t dst = ATTN_SMEM_Q_OFF + ti * 256u + i * 16u + p * 8u;
+        /* TMMA operand tile -> intra-tile XOR row swizzle (spec 2.2). */
+        const uint32_t dst =
+            gpu_tile_swz(ATTN_SMEM_Q_OFF + ti * 256u + i * 16u + p * 8u);
         gpu_shst(gpu_load_u32(src), dst, 0);
         gpu_shst(gpu_load_u32(src + 4u), dst + 4u, 0);
     }
@@ -209,7 +211,9 @@ GPU_INLINE void attn_stage_b_flat(uint32_t src_base, uint32_t smem_off,
         const uint32_t half = ti & 1u;
         const uint32_t src = src_base + (kt * 16u + k_local) * ATTN_HD +
                              band * 32u + half * 16u + p * 8u;
-        const uint32_t d = smem_off + ti * 256u + k_local * 16u + p * 8u;
+        /* TMMA operand tile -> intra-tile XOR row swizzle (spec 2.2). */
+        const uint32_t d =
+            gpu_tile_swz(smem_off + ti * 256u + k_local * 16u + p * 8u);
         gpu_shst(gpu_load_u32(src), d, 0);
         gpu_shst(gpu_load_u32(src + 4u), d + 4u, 0);
     }
@@ -233,7 +237,9 @@ GPU_INLINE void attn_stage_k_transpose(uint32_t k_base, uint32_t warp,
         const uint32_t half = ti & 1u;
         const uint32_t col = kt * 16u + k_local;            /* dim column        */
         const uint32_t keybase = band * 32u + half * 16u;   /* first key of tile */
-        const uint32_t dstrow = ATTN_SMEM_K_OFF + ti * 256u + k_local * 16u;
+        /* TMMA operand tile row -> intra-tile XOR row swizzle (spec 2.2). */
+        const uint32_t dstrow =
+            gpu_tile_swz(ATTN_SMEM_K_OFF + ti * 256u + k_local * 16u);
         for (uint32_t jj = 0u; jj < 2u; ++jj) {
             const uint32_t jword = jhalf * 2u + jj;
             const uint32_t krow0 = (keybase + jword * 4u) * ATTN_HD + col;
@@ -372,8 +378,11 @@ GPU_NOINLINE void attn_phase_softmax(int32_t score_m, uint32_t score_s) {
             const int8_t p1 = (int8_t)gpu_shld(pack_base + (c0 + 1u) * 4u, 0);
             const int8_t p2 = (int8_t)gpu_shld(pack_base + (c0 + 2u) * 4u, 0);
             const int8_t p3 = (int8_t)gpu_shld(pack_base + (c0 + 3u) * 4u, 0);
+            /* P is a TMMA operand tile -> swizzled dest (spec 2.2). */
             gpu_shst(gpu_pack_i8x4(p0, p1, p2, p3),
-                     ATTN_SMEM_P_OFF + (mg * 4u + kt) * 256u + i * 16u + wg * 4u, 0);
+                     gpu_tile_swz(ATTN_SMEM_P_OFF + (mg * 4u + kt) * 256u +
+                                  i * 16u + wg * 4u),
+                     0);
         }
     }
 }

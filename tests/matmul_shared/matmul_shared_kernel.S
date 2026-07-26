@@ -73,8 +73,9 @@
     # SMEM layout (16 KB scratchpad):
     #   [0    .. 8192)  private A strips: warp w at w*1024. One strip = the
     #                   warp's A[m_row..+16][kb..+64] as FOUR contiguous 256 B
-    #                   tiles (tile t = K-columns kb+16t..kb+16t+16), 16 B
-    #                   row-major rows inside each tile, as the streamer needs.
+    #                   tiles (tile t = K-columns kb+16t..kb+16t+16), 16 B rows
+    #                   inside each tile stored under the intra-tile XOR row
+    #                   swizzle (spec 2.2: row r at chunk r ^ ((base>>8)&7)).
     #   [8192 .. 12288) shared B strip, DOUBLE-BUFFERED: parity p at
     #                   8192 + p*2048. One strip = B[kb..+64][n..+32] as four
     #                   512 B tile-PAIRS (pair t at +t*512: B_lo 256 B then
@@ -134,6 +135,9 @@ b_stage\@:
         andi x19, x21, 3
         slli x19, x19, 6                # (u&3)*64 (4-row group within pair)
         add  x26, x26, x19
+        srli x19, x26, 4
+        andi x19, x19, 0x70             # intra-tile row swizzle key (spec 2.2)
+        xor  x26, x26, x19
         SHST x20, x26, 0
         add  x21, x21, x9               # u += num_warps
         j    b_stage\@
@@ -147,6 +151,8 @@ b_done\@:
         li   x7, 2048                   # x7 = B parity flip constant
         li   x17, (\trow*64)            # x17 = a_buf = warp*1024
         add  x12, x12, x17              # x12 = a_lane_dest (absolute)
+        srli x29, x12, 4
+        andi x29, x29, 0x70             # x29 = A-tile swizzle key (spec 2.2)
         li   x10, \trow                 # x10 = m_row (current M-band start)
 m_loop\@:
         bgeu x10, x4, m_done\@          # x4 = M
@@ -185,34 +191,52 @@ kb_loop\@:
         BARRIER                         # ALL drained round r-1; B(r) visible
         xor  x18, x18, x7               # flip: current strip = B(r) (x7 = 2048)
 
-        # ---- Private A strip: 8 row-pair passes, SMEM dest imm walks j*32 ----
+        # ---- Private A strip: 8 row-pair passes; the unswizzled dest walks
+        #      j*32, and each store applies the intra-tile XOR row swizzle
+        #      (spec 2.2) via the hoisted per-lane key x29 ----
         mul  x19, x10, x6               # m_row * K
         add  x19, x19, x25              # + kb
         add  x19, x19, x1               # + A_base
         add  x19, x19, x11              # + a_lane_glob -> pass-0 word addr
         lw   x20, 0(x19)
-        SHST x20, x12, 0
+        addi x21, x12, 0
+        xor  x21, x21, x29              # intra-tile row swizzle (spec 2.2)
+        SHST x20, x21, 0
         add  x19, x19, x16              # += 2K
         lw   x20, 0(x19)
-        SHST x20, x12, 32
+        addi x21, x12, 32
+        xor  x21, x21, x29              # intra-tile row swizzle (spec 2.2)
+        SHST x20, x21, 0
         add  x19, x19, x16
         lw   x20, 0(x19)
-        SHST x20, x12, 64
+        addi x21, x12, 64
+        xor  x21, x21, x29              # intra-tile row swizzle (spec 2.2)
+        SHST x20, x21, 0
         add  x19, x19, x16
         lw   x20, 0(x19)
-        SHST x20, x12, 96
+        addi x21, x12, 96
+        xor  x21, x21, x29              # intra-tile row swizzle (spec 2.2)
+        SHST x20, x21, 0
         add  x19, x19, x16
         lw   x20, 0(x19)
-        SHST x20, x12, 128
+        addi x21, x12, 128
+        xor  x21, x21, x29              # intra-tile row swizzle (spec 2.2)
+        SHST x20, x21, 0
         add  x19, x19, x16
         lw   x20, 0(x19)
-        SHST x20, x12, 160
+        addi x21, x12, 160
+        xor  x21, x21, x29              # intra-tile row swizzle (spec 2.2)
+        SHST x20, x21, 0
         add  x19, x19, x16
         lw   x20, 0(x19)
-        SHST x20, x12, 192
+        addi x21, x12, 192
+        xor  x21, x21, x29              # intra-tile row swizzle (spec 2.2)
+        SHST x20, x21, 0
         add  x19, x19, x16
         lw   x20, 0(x19)
-        SHST x20, x12, 224
+        addi x21, x12, 224
+        xor  x21, x21, x29              # intra-tile row swizzle (spec 2.2)
+        SHST x20, x21, 0
 
         # ---- 4 k-tiles: TMMA_LO/HI per tile, bases addi'd off x17/x18 ----
         addi x19, x17, 0                # A tile 0
