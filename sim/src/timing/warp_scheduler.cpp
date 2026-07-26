@@ -19,13 +19,16 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
         case ExecUnit::SFU:      return SchedulerIssueOutcome::UNIT_BUSY_SFU;
         case ExecUnit::LDST:     return SchedulerIssueOutcome::UNIT_BUSY_LDST;
         case ExecUnit::TENSOR:   return SchedulerIssueOutcome::UNIT_BUSY_TENSOR;
+        case ExecUnit::COPY:
         case ExecUnit::SYSTEM:
         case ExecUnit::NONE:
             break;
     }
     // Unreachable: this is called only from the issue gate, which fires for an
     // op that writes the GPRF — always one of the dispatch units above.
-    // SYSTEM/NONE never reach here.
+    // SYSTEM/NONE never reach here, and COPY has no scheduler arm yet (the
+    // copy engine is a timing-model unit; until it exists, no shipping kernel
+    // issues CPASYNC through the timing model).
     assert(false && "unit_busy_outcome: non-dispatch unit");
     return SchedulerIssueOutcome::UNIT_BUSY_ALU;
 }

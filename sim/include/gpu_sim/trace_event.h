@@ -118,6 +118,23 @@ struct TraceEvent {
     uint32_t tensor_a_base = 0;
     uint32_t tensor_b_base = 0;
 
+    // COPY — the fully resolved copy descriptor captured by the functional
+    // model on the CPASYNC path, read from lane 0 (warp-uniform). Same shape
+    // and rationale as tensor_a_base/tensor_b_base above: the functional model
+    // commits the copy at issue and publishes the descriptor here so the
+    // timing-model copy engine can schedule its line reads and SMEM row writes
+    // WITHOUT reading functional-model state (the per-warp CPSHAPE register in
+    // particular). copy_src_base is the global byte base G, copy_dest_base the
+    // SMEM byte base D, copy_row_stride the global row stride S. The shape
+    // snapshot rides copy_shape_packed in the CPSHAPE wire format (bits [15:0]
+    // row_bytes L, [27:16] rows R, [31:28] mode) so one field carries the whole
+    // descriptor tail. Untouched (0) for every other instruction type, and
+    // unread unless decoded.type is COPY_ASYNC.
+    uint32_t copy_src_base = 0;
+    uint32_t copy_dest_base = 0;
+    uint32_t copy_row_stride = 0;
+    uint32_t copy_shape_packed = 0;
+
     // CSR
     bool is_csr = false;
     uint16_t csr_addr = 0;

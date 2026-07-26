@@ -15,11 +15,11 @@ namespace gpu_sim {
 // Scheduler issue-scoreboard constants.
 //
 // `ExecUnit` (in types.h) has no COUNT sentinel; the tables below are indexed
-// by the enum value of the seven real units (ALU..TENSOR, excluding NONE), so
+// by the enum value of the eight real units (ALU..COPY, excluding NONE), so
 // the count is fixed here. Enum order is ALU, MULTIPLY, DIVIDE, LDST, SFU,
-// SYSTEM, TENSOR, NONE — note LDST precedes SFU and TENSOR is last before
+// SYSTEM, TENSOR, COPY, NONE — note LDST precedes SFU and COPY is last before
 // NONE, so the table initializers below must follow that order.
-constexpr uint32_t kExecUnitCount = 7;  // ALU..TENSOR
+constexpr uint32_t kExecUnitCount = 8;  // ALU..COPY
 
 // Fixed iteration / pipeline latencies. The SFU (spec sec 2.3) is an iterative
 // fixed-shape unit (a single busy flag + countdown — see sfu_unit.h) whose
@@ -134,6 +134,11 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
                                                                // occupancy gate,
                                                                // not this
                                                                // countdown)
+    t[exec_unit_index(ExecUnit::COPY)]     = 0;                // off-arbiter copy
+                                                               // engine, same
+                                                               // shape as TENSOR
+                                                               // (own command
+                                                               // FIFO gate)
     return t;
 }();
 
@@ -164,6 +169,10 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     t[exec_unit_index(ExecUnit::TENSOR)]   = 0;                      // off-arbiter
                                                                      // orchestrator;
                                                                      // reserves no
+                                                                     // GPRF slot
+    t[exec_unit_index(ExecUnit::COPY)]     = 0;                      // off-arbiter
+                                                                     // copy engine;
+                                                                     // no result, no
                                                                      // GPRF slot
     return t;
 }();
@@ -204,6 +213,11 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
             // slot, so its issue->writeback offset is 0. (TMEMRD, the one
             // TMEM-adjacent op that DOES retire on the GPRF port, runs on the
             // ALU and uses the ALU case above.)
+            offset = 0;
+            break;
+        case ExecUnit::COPY:
+            // The copy engine (CPASYNC, spec sec 2.7) is off-arbiter like the
+            // TENSOR orchestrator: no result, no GPRF writeback slot.
             offset = 0;
             break;
         case ExecUnit::LDST:

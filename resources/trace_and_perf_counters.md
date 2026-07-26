@@ -239,7 +239,9 @@ Every warp slice carries a JSON `args` object with:
 - `rest_reason` (string, optional) — emitted iff `rest_reason != NONE`.
 - `pc`, `raw_instruction`, `dest_reg` (uint) — instruction identifying fields.
 - `target_unit` (string) — one of `alu`, `multiply`, `divide`, `sfu`,
-  `ldst`, `system`, `none`.
+  `ldst`, `system`, `tensor`, `copy`, `none`. (`copy` is the asynchronous
+  global→SMEM copy engine, the `CPASYNC` target. Its timing unit does not
+  exist yet, so the string is currently unreachable in a shipping run.)
 - `branch_target` (uint, optional) — only when `branch_taken`.
 - `first_memory_address`, `coalesced_memory` (optional pair) — only when the
   instruction has a memory address; `coalesced_memory` is true iff all ACTIVE
@@ -466,8 +468,8 @@ uses the same field names; the text report groups them under labeled headings.
 | `scheduler_idle_cycles` | Cycles the scheduler issued no instruction. |
 | `scheduler_frontend_stall_cycles` | Subset: at least one active warp had an empty buffer. |
 | `scheduler_stall_backend_cycles` | Subset: all active warps had buffered instructions but none could issue. |
-| `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the six `ExecUnit` values. Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`) or the single-slot `SFU`/`LDST` (addr-gen / occupancy) was still occupied. Only the `DIVIDE`, `SFU`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
-| `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers the single GPRF port (`TMMA`/`TMEMLD`/`TMEMZ` are off-arbiter and reserve no bitmap slot, so they never contribute; `TMEMRD` retires on the ALU port like any fixed-latency op). A finer breakdown of `warp_stall_unit_busy[]`. |
+| `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the `NUM_REAL_EXEC_UNITS` (= 8) real `ExecUnit` values, in enum order `ALU, MULTIPLY, DIVIDE, LDST, SFU, SYSTEM, TENSOR, COPY` — this is also the element order of the JSON array. (`COPY`, the async copy engine's `CPASYNC` target, was appended when the copy-engine ISA landed; its slot stays zero until the engine's scheduler arm exists.) Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`) or the single-slot `SFU`/`LDST` (addr-gen / occupancy) was still occupied. Only the `DIVIDE`, `SFU`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
+| `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array, same 8-element `ExecUnit` indexing/order as the row above. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers the single GPRF port (`TMMA`/`TMEMLD`/`TMEMZ` are off-arbiter and reserve no bitmap slot, so they never contribute; `TMEMRD` retires on the ALU port like any fixed-latency op). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `scheduler_ldst_fifo_full_stall_cycles` | Scalar. Counts scheduler scans where an LDST issue was blocked by the event-driven LDST FIFO-occupancy gate (issuing would overflow the LdSt addr-gen FIFO). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `barrier_arrivals` | `BARRIER` instructions issued — one per warp per barrier reached (§4.9). For a single all-warp barrier this equals the resident warp count; in an N-iteration loop it is N × warps. |
 | `barrier_releases` | Barrier release broadcasts — one each time every resident warp has arrived and the parked warps are freed. One per satisfied barrier (N for an N-iteration loop). |

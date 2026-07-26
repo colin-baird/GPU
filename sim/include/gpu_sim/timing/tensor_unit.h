@@ -46,18 +46,18 @@ struct TensorOp {
 };
 
 // ---------------------------------------------------------------------------
-// SMEM streamer bank model (spec sec 4.6.1 operand contract C1-C3).
+// SMEM streamer bank model -- OBSERVATION-ONLY CENSUS of the historical
+// C1-C3 operand contract.
 //
-// TODO(phase-B): this model still describes the PRE-staging-buffer streamer
-// (weight stream on relative cycles [0, array_dim), activation on
-// [1, array_dim], both reading directly from the scratchpad). With the
-// operand staging buffer (below) the array is fed from the buffer, and the
-// buffer is filled with full-width 128-B bank-row reads that fetch A and B on
-// SEPARATE cycles -- which makes C2 (inter-stream contention) structurally
-// impossible and turns C1/C3 into statements about the fill, not the stream.
-// The clauses are deliberately left UNCHANGED here so the Phase-0 census
-// remains comparable; reworking them is Phase B of
-// project-plans/neatly-banking-tanager.md.
+// Phase B of project-plans/neatly-banking-tanager.md collapsed the
+// architectural contract to the single C1 bank-row-alignment rule (enforced
+// at issue as PANIC_TENSOR_OPERAND_ALIGN, spec sec 4.6.1): under the operand
+// staging buffer (below) the array is fed from the buffer, the buffer is
+// filled with full-width 128-B bank-row reads fetching A and B on SEPARATE
+// cycles, so C2 (inter-stream contention) is structurally impossible and C3
+// is automatic for the aligned fill. This model deliberately KEEPS computing
+// the pre-staging-buffer stream window's C1/C2/C3 census so the tensor_stream_*
+// counters stay comparable with the Phase-0 baseline; only C1 is architecture.
 //
 // The orchestrator's streamer reads one tile row (array_dim bytes) per cycle
 // per stream: the weight stream over relative cycles [0, array_dim), the
@@ -65,7 +65,8 @@ struct TensorOp {
 // 4.6.1). With the scratchpad's `bank = (byte_addr >> 2) & (banks - 1)` map
 // (spec sec 5.7) each such row read presents array_dim/4 words to the banks.
 //
-// The three contract clauses this reports on:
+// The three census clauses this reports on (historical contract; C1-only
+// in architecture, see above):
 //   C1  both operand bases are tile-row aligned;
 //   C2  the weight and activation streams never contend for a bank in the
 //       same cycle (inter-stream);

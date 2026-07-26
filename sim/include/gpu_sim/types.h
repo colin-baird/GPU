@@ -34,12 +34,13 @@ enum class ExecUnit : uint8_t {
     SFU,        // unified special-function unit (raw TLOOKUP + PWL SFU ops)
     SYSTEM,
     TENSOR,
+    COPY,       // asynchronous global->SMEM copy engine (CPASYNC)
     NONE
 };
 
 // Count of real execution units (every ExecUnit value except the NONE
 // sentinel). Sizes the per-unit stats arrays indexed by ExecUnit.
-static constexpr uint32_t NUM_REAL_EXEC_UNITS = 7;
+static constexpr uint32_t NUM_REAL_EXEC_UNITS = 8;
 
 enum class InstructionType : uint8_t {
     ALU_R,
@@ -70,6 +71,9 @@ enum class InstructionType : uint8_t {
     FENCE,
     BARRIER,        // all-warp synchronization (custom-2 funct3=0x0); functional no-op
     TMEMBASE,       // per-warp TMEM base register write (custom-2 funct3=0x1); issue-consumed
+    COPY_ASYNC,     // enqueue one 2D global->SMEM copy descriptor (custom-2 funct3=0x4)
+    COPY_SHAPE,     // set the per-warp copy shape {S, R, L, mode} (custom-2 funct3=0x5)
+    COPY_WAIT,      // wait_group on the outstanding-copy counter (custom-2 funct3=0x6)
     INVALID
 };
 

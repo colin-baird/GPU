@@ -508,6 +508,115 @@ __syncthreads();                 // all-warp BARRIER: pre-barrier stores visible
 uint32_t w = gpu_shld(base, 128);// gpr <- shmem[(base+128)>>2]
 ```
 
+### The asynchronous copy engine (global -> SMEM staging)
+
+> **Status:** the ISA and the functional model are complete (the copy commits at
+> issue, in program order, exactly like TMMA), but the **timing-model copy
+> engine does not exist yet** — no command FIFO, no outstanding-copy counter, no
+> `CPWAIT` scheduler gate. Until it lands, a kernel that issues these
+> intrinsics will produce correct results with meaningless cycle counts and no
+> `gpu_cp_wait*()` enforcement. Do not convert a bench yet; the section below is
+> the contract those conversions will be written against.
+
+There are **two** ways to get an operand tile from DRAM into the scratchpad.
+The SIMT path is the `gpu_load_u32` + `gpu_shst` loop above: fully general, and
+the only option for anything computed. The second is the **copy engine**, a
+fixed-function 2D-strided mover that does the whole staging pass — the loads,
+the address arithmetic, and the stores — as *one instruction*, off the issue
+port. It exists because staging dominated the issue mix: on `matmul_shared_cc`
+~71% of issued instructions were staging and its address math, in the shadow of
+an array that was already the bottleneck.
+
+Three intrinsics:
+
+```c
+gpu_cp_shape(stride, GPU_CP_SHAPE_PACK(rows, row_bytes, mode));  // set the shape (once)
+gpu_cp_async(gsrc, sdst);                                        // enqueue one descriptor
+gpu_cp_wait_group(n);                                            // partial drain
+gpu_cp_wait();                                                   // full drain == group(0)
+```
+
+A descriptor copies `R` rows of `L` contiguous bytes each, read from global
+memory at row stride `S`:
+
+```c
+/* Stage a 64x64 INT8 A-tile from DRAM into the swizzled tile layout TMMA reads. */
+gpu_cp_shape(/*S=*/lda, GPU_CP_SHAPE_PACK(/*rows=*/64, /*row_bytes=*/64,
+                                          GPU_CP_MODE_TILE));
+gpu_cp_async(a_dram + row0 * lda + k0, /*sdst=*/A_TILE_SMEM);   /* 256-B aligned */
+gpu_cp_wait();            /* my copies have landed in SMEM     */
+__syncthreads();          /* ...and are now visible to everyone */
+gpu_tmma_lo(A_TILE_SMEM, B_TILE_SMEM, 0);
+```
+
+`gpu_cp_shape()` is **set-once-per-configuration**, like `gpu_set_tmem_base()`,
+and both its operands are ordinary runtime GPRs (nothing here is an immediate).
+Every later `gpu_cp_async()` **snapshots** the shape, so re-shaping between
+descriptors is fine and never disturbs one already in flight. Build the packed
+word with `GPU_CP_SHAPE_PACK(rows, row_bytes, mode)` — bits `[15:0]` row_bytes,
+`[27:16]` rows, `[31:28]` mode — which constant-folds when its arguments are
+literals.
+
+**Two destination modes:**
+
+| Mode | Destination of source byte `(r, j)` |
+|------|--------------------------------------|
+| `GPU_CP_MODE_LINEAR` | `sdst + r*L + j` — rows packed contiguously. For staging that is *not* a TMMA operand tile (raw vectors, TMEMLD rows, plain buffers). |
+| `GPU_CP_MODE_TILE` | the spec §2.2 **swizzled grouped tile layout** TMMA reads: 16-B chunk `c = j>>4` of row `r` becomes within-tile row `r&15` of the `c`-th 256-B tile slot of group `r>>4`, with the self-keyed `gpu_tile_swz()` XOR applied. This is byte-for-byte what a cooperative `gpu_shst` staging loop produces — you just stop writing the address math. |
+
+**Descriptor legality is enforced, not degraded.** A violating descriptor raises
+a runtime panic (cause `0xB`) at the `gpu_cp_async` and copies nothing:
+
+- `R >= 1`; `L >= 4` and `L % 4 == 0`; `S % 4 == 0`; `gsrc % 4 == 0`
+- `GPU_CP_MODE_LINEAR`: `sdst % 4 == 0`
+- `GPU_CP_MODE_TILE`: `L % 16 == 0` **and** `sdst % 256 == 0` (tile-slot aligned
+  — this is what makes the XOR a per-tile row permutation and every engine SMEM
+  write conflict-free)
+- the mode field must be `LINEAR` or `TILE`; other values are reserved
+- a `gpu_cp_async` **before this warp's first `gpu_cp_shape`** panics: the reset
+  shape is `R = 0`, deliberately illegal.
+
+A global source read out of bounds raises the ordinary memory fault (cause
+`0x7`); SMEM destination writes are clamp-tolerant like `gpu_shst`.
+
+**Synchronization — the same shape as `gpu_twait`.** A descriptor is
+asynchronous and counted: issuing it increments this warp's **outstanding-copy**
+counter (a second counter, independent of the tensor one), and
+`gpu_cp_wait_group(N)` holds the warp while more than `N` of *its own* copies
+are outstanding. A copy counts as complete only when its last SMEM write has
+landed, so a released `gpu_cp_wait()` means "the data is in the scratchpad."
+
+- **Same warp reading its own staged tile:** `gpu_cp_wait()` (or a wait_group
+  that covers that descriptor) is enough. There is **no** auto-interlock — TMMA
+  will happily stream a destination region a copy is still filling.
+- **Cross-warp handoff:** the wait observes only the issuing warp's counter, so
+  promote it: producer `gpu_cp_wait()` -> `__syncthreads()` -> consumers read.
+  Identical to the `gpu_twait()` + `__syncthreads()` idiom, and it slots into
+  the existing two-barrier round structure without adding a barrier.
+- **Double buffering:** issue round `r+1`'s descriptors, then
+  `gpu_cp_wait_group(BATCH)` to wait only for round `r`'s — staging overlaps
+  compute instead of draining to zero every round, exactly as
+  `gpu_twait_group()` does for the tensor FIFO.
+
+**Relaxed global coherence (read this before pointing a descriptor at kernel
+output).** Engine reads bypass L1. They are coherent only with data written
+*before* the launch (host/DMA, or a previous launch). Reading a region that a
+SIMT global store wrote *in this launch* is **undefined** — there is no fence.
+Note that the functional model applies every effect in program order at issue,
+so a kernel that breaks this rule can still pass in simulation while being wrong
+in hardware; the rule is the contract, not the model's behavior.
+
+**When to use which path.** Use the copy engine for straight 2D-strided tiles
+out of DRAM — the overwhelming majority of matmul/GEMV/elementwise staging.
+Keep **computed operands** on the SIMT `gpu_shst` path: transposes, repacks,
+gathers, anything whose destination index is a function of the data or of a
+non-affine index expression. `attention_head`'s Kᵀ transpose staging and its P
+repack are the canonical examples, and they are cheap — the K-transpose repack
+measured ~2% of the full attention kernel — so there is nothing to win by
+contorting them into a descriptor. The descriptor format is deliberately one
+shape (no transpose, no im2col, no gather); if a staging pattern does not fit,
+that is a signal to keep it SIMT, not to work around the format.
+
 ### Chaining layers: SMEM-resident activations and the requant-pack epilog
 
 `kernel_cc/examples/mlp_forward_kernel.c` (bench: `tests/mlp_forward_cc/`) is
@@ -700,6 +809,11 @@ unchanged; you only need the full `emit` image once a kernel actually calls
 | `gpu_twait()` | stall until this warp's outstanding-tensor counter is 0 (a full drain) | — |
 | `gpu_twait_group(n)` | stall while this warp's outstanding-tensor counter is `> n`, releasing with up to `n` of its own tensor ops still in flight; `gpu_twait_group(0)` == `gpu_twait()` | `n` yes |
 | `gpu_shld(base, imm)` / `gpu_shst(val, base, imm)` | shared-memory load/store | `imm` yes |
+| `gpu_cp_shape(stride, packed)` | set this warp's copy shape `{S, R, L, mode}`; snapshotted by every later `gpu_cp_async`; warp-uniform, issue-consumed | no (both GPRs) |
+| `gpu_cp_async(gsrc, sdst)` | enqueue one 2D global->SMEM copy descriptor; async, increments the outstanding-copy counter | no |
+| `gpu_cp_wait_group(n)` | stall while this warp's outstanding-**copy** counter is `> n` | `n` yes |
+| `gpu_cp_wait()` | full drain of this warp's copies == `gpu_cp_wait_group(0)` | — |
+| `GPU_CP_SHAPE_PACK(rows, row_bytes, mode)` | pack the `gpu_cp_shape` word; `mode` is `GPU_CP_MODE_LINEAR` / `GPU_CP_MODE_TILE` | constant-folds |
 | `__syncthreads()` / `gpu_barrier()` | all-resident-warp barrier | — |
 | `gpu_tlookup(base, imm)` | nonlinear-function table read | `imm` yes |
 | `gpu_sfu(fid, x)` / named wrappers (`gpu_exp2neg`, `gpu_recip`, `gpu_rsqrt`, `gpu_silu`, `gpu_gelu`, `gpu_sigmoid`, `gpu_tanh`, `gpu_log2`, `gpu_sin`, `gpu_cos`, `gpu_recip_norm`) | one-instruction PWL special function; see table above | `fid` yes |

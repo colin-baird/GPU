@@ -31,6 +31,22 @@ struct DivStackEntry {
     uint32_t restore_mask = 0;  // full active mask at the branch, restored on merge
 };
 
+// The per-warp copy shape written by CPSHAPE and snapshotted by every
+// subsequent CPASYNC (spec sec 2.7, the async copy engine). Architectural
+// state per warp, in the TMEMBASE mould: set-once-per-configuration, written
+// under lane 0, cleared on reset()/init_kernel(). `stride` is the global row
+// stride S in bytes (the raw rs1 value); the remaining three fields are the
+// unpacked rs2 word (bits [15:0] row_bytes L, [27:16] rows R, [31:28] mode).
+// The all-zero default is deliberately ILLEGAL as a descriptor (R = 0, L = 0),
+// so a CPASYNC issued before any CPSHAPE panics PANIC_COPY_DESC rather than
+// copying something arbitrary.
+struct CopyShape {
+    uint32_t stride = 0;
+    uint32_t rows = 0;
+    uint32_t row_bytes = 0;
+    uint32_t mode = 0;
+};
+
 class FunctionalModel {
 public:
     explicit FunctionalModel(const SimConfig& config);
@@ -128,6 +144,14 @@ private:
     // to 0 on construction, reset(), and every kernel launch so a binary that
     // never issues TMEMBASE is bit-identical to the pre-TMEMBASE model.
     std::array<uint16_t, MAX_WARPS> tmem_base_{};
+
+    // Per-warp copy shape register (spec sec 2.7, the async copy engine).
+    // Written by CPSHAPE (custom-2 funct3=0x5) under lane 0; every subsequent
+    // CPASYNC of the same warp SNAPSHOTS it into the descriptor it enqueues, so
+    // a later CPSHAPE never retroactively changes an already-issued copy. Reset
+    // to the all-zero (illegal) shape on construction, reset(), and every
+    // kernel launch, exactly like tmem_base_ above.
+    std::array<CopyShape, MAX_WARPS> copy_shape_{};
     // High-water mark backing divergence_stack_peak(). Monotonic non-
     // decreasing within a run; reset to 0 on init_kernel()/reset().
     uint32_t div_stack_peak_ = 0;

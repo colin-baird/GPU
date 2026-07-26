@@ -393,7 +393,17 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
     //   added to the address — rs1 alone is the SMEM byte base, and imm12 is
     //   entirely the TMEM row. Routes to ExecUnit::TENSOR (never touches the
     //   AGU/LDST path) and rides the tensor orchestrator FIFO.
-    // All other funct3 values decode as INVALID (reserved for sub-word widths).
+    // funct3 = FUNCT3_CPASYNC (0x4) / FUNCT3_CPSHAPE (0x5) / FUNCT3_CPWAIT
+    //   (0x6): the asynchronous copy-engine ops (global -> SMEM 2D-strided
+    //   operand staging, spec sec 2.7). CPASYNC and CPSHAPE are S-type (two
+    //   GPRF sources, no rd, imm12 reserved 0 — the SHST encoding template);
+    //   CPWAIT is I-type with a zero-extended 12-bit wait threshold (the TWAIT
+    //   template). CPASYNC routes to ExecUnit::COPY (off-arbiter, like the
+    //   tensor orchestrator); CPSHAPE runs on the ALU with no writeback (the
+    //   SETRPC/JOIN precedent — its architectural effect happens in the
+    //   functional model at issue); CPWAIT is issue-consumed on SYSTEM like
+    //   TWAIT.
+    // funct3 0x7 decodes as INVALID (the one remaining reserved custom-2 slot).
     case isa::OP_SHLD:
         switch (f3) {
             case isa::FUNCT3_SHW:
@@ -433,7 +443,44 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.tmem_row = static_cast<uint16_t>(
                     static_cast<uint32_t>(isa::imm_i(instruction)) & 0xFFFu);
                 break;
+            case isa::FUNCT3_CPASYNC:
+                // CPASYNC rs1, rs2: enqueue one 2D copy descriptor. rs1 =
+                // global source base G, rs2 = SMEM destination base D; the
+                // shape rides the issuing warp's CPSHAPE state. S-type (the
+                // SHST template) with imm12 reserved 0 — the immediate is not
+                // read, so it is left at its default. Off-arbiter: no rd, no
+                // writeback slot.
+                d.type = InstructionType::COPY_ASYNC;
+                d.target_unit = ExecUnit::COPY;
+                d.has_rd = false;
+                d.num_src_regs = 2;
+                break;
+            case isa::FUNCT3_CPSHAPE:
+                // CPSHAPE rs1, rs2: set the per-warp copy shape. rs1 = global
+                // row stride S, rs2 = the packed {row_bytes, rows, mode} word.
+                // S-type like CPASYNC; runs on the ALU with no writeback (the
+                // SETRPC/JOIN precedent — the architectural effect is applied
+                // by the functional model at issue, in program order).
+                d.type = InstructionType::COPY_SHAPE;
+                d.target_unit = ExecUnit::ALU;
+                d.has_rd = false;
+                d.num_src_regs = 2;
+                break;
+            case isa::FUNCT3_CPWAIT:
+                // CPWAIT imm12: hold the issuing warp while its own
+                // outstanding-copy counter is > imm12; imm12 == 0 is the full
+                // drain. The threshold is an UNSIGNED 12-bit value (never
+                // sign-extended), stored zero-extended exactly like TWAIT's.
+                // Consumed at issue — no operands, no GPRF write.
+                d.type = InstructionType::COPY_WAIT;
+                d.target_unit = ExecUnit::SYSTEM;
+                d.has_rd = false;
+                d.num_src_regs = 0;
+                d.imm = static_cast<int32_t>(
+                    static_cast<uint32_t>(isa::imm_i(instruction)) & 0xFFFu);
+                break;
             default:
+                // funct3 = 0x7: the one remaining reserved custom-2 slot.
                 d.type = InstructionType::INVALID;
                 break;
         }

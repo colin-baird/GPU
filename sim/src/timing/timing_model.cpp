@@ -34,6 +34,7 @@ const char* exec_unit_name(ExecUnit unit) {
         case ExecUnit::LDST:     return "ldst";
         case ExecUnit::SYSTEM:   return "system";
         case ExecUnit::TENSOR:   return "tensor";
+        case ExecUnit::COPY:     return "copy";
         default:                 return "none";
     }
 }

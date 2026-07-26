@@ -93,8 +93,44 @@ static constexpr uint32_t FUNCT3_BARRIER = 0x0;
 // every subsequent TMEM row reference resolves to (base + row_imm) & 0xFFF.
 // Consumed at issue like BARRIER/TWAIT (never dispatched to an execution unit),
 // but unlike TWAIT it has no scan-time gate and unlike BARRIER it does not park
-// the warp. custom-2 funct3 0x4-0x7 remain reserved and decode as INVALID.
+// the warp.
 static constexpr uint32_t FUNCT3_TMEMBASE = 0x1;
+
+// custom-2 (OP_SHLD) funct3 = 0x4/0x5/0x6: the asynchronous copy-engine ops
+// (global -> SMEM 2D-strided operand staging). All three are warp-uniform
+// (full active mask required; operands taken from lane 0).
+//   CPASYNC rs1, rs2 (S-type, imm12 reserved 0): enqueue one 2D copy
+//     descriptor. rs1 = global source base G, rs2 = SMEM destination base D;
+//     the shape {S, R, L, mode} is snapshotted from the issuing warp's CPSHAPE
+//     state. Routes to ExecUnit::COPY.
+//   CPSHAPE rs1, rs2 (S-type, imm12 reserved 0): set the per-warp copy shape.
+//     rs1 = global row stride S in bytes, rs2 = the packed shape word (see
+//     COPY_SHAPE_* below). Set-once-per-configuration state in the TMEMBASE
+//     mould, but register-operand; runs on the ALU with no writeback.
+//   CPWAIT imm12 (I-type): wait_group on the issuing warp's outstanding-copy
+//     counter — the warp is held while the counter is > imm12 (zero-extended);
+//     imm12 == 0 is the full drain. Issue-consumed exactly like TWAIT.
+// custom-2 funct3 0x7 remains reserved and decodes as INVALID.
+static constexpr uint32_t FUNCT3_CPASYNC = 0x4;
+static constexpr uint32_t FUNCT3_CPSHAPE = 0x5;
+static constexpr uint32_t FUNCT3_CPWAIT  = 0x6;
+
+// CPSHAPE packed-shape word layout (the rs2 operand): bits [15:0] row_bytes L,
+// bits [27:16] rows R, bits [31:28] mode. Mirrored kernel-side by
+// GPU_CP_SHAPE_PACK in kernel_cc/include/gpu.h.
+static constexpr uint32_t COPY_SHAPE_ROW_BYTES_SHIFT = 0;
+static constexpr uint32_t COPY_SHAPE_ROW_BYTES_MASK  = 0xFFFFu;
+static constexpr uint32_t COPY_SHAPE_ROWS_SHIFT      = 16;
+static constexpr uint32_t COPY_SHAPE_ROWS_MASK       = 0xFFFu;
+static constexpr uint32_t COPY_SHAPE_MODE_SHIFT      = 28;
+static constexpr uint32_t COPY_SHAPE_MODE_MASK       = 0xFu;
+
+// Copy destination modes. LINEAR packs the descriptor's rows contiguously at
+// the destination; TILE scatters them into the spec sec 2.7 (sec 2.2-swizzled) grouped
+// tile layout (see copy_tile_dest_addr below). Every other mode value is
+// reserved and panics PANIC_COPY_DESC at the consuming CPASYNC.
+static constexpr uint32_t COPY_MODE_LINEAR = 0x0;
+static constexpr uint32_t COPY_MODE_TILE   = 0x1;
 
 // funct7 values
 static constexpr uint32_t FUNCT7_BASE  = 0x00;
@@ -164,6 +200,13 @@ static constexpr uint32_t PANIC_MISALIGNED         = 0x9;  // misaligned data ad
 // the ordinary data path: this is the tensor streamer's fill-length contract,
 // and the required alignment is shared_mem_banks*4 bytes, not 4.
 static constexpr uint32_t PANIC_TENSOR_OPERAND_ALIGN = 0xA;
+// CPASYNC descriptor legality violation: a shape/base combination the copy
+// engine's fixed-function address generator cannot express (R < 1; L < 4 or
+// L % 4 != 0; S % 4 != 0; G % 4 != 0; LINEAR D % 4 != 0; TILE L % 16 != 0 or
+// D % 256 != 0; a reserved mode value). Distinct from PANIC_MISALIGNED, which
+// is the ordinary data path's natural-alignment rule: this is the engine's
+// descriptor contract, checked at issue before any byte is copied.
+static constexpr uint32_t PANIC_COPY_DESC = 0xB;
 
 // Intra-tile XOR row swizzle for TMMA operand tiles (spec sec 2.2). Logical
 // tile row r (0..15) of the 16x16 INT8 operand tile at `base` is stored at
@@ -182,6 +225,30 @@ static constexpr uint32_t PANIC_TENSOR_OPERAND_ALIGN = 0xA;
 inline uint32_t tensor_tile_row_addr(uint32_t base, uint32_t row) {
     const uint32_t t = (base >> 8) & 7u;
     return base + (((row & 8u) | ((row & 7u) ^ t)) << 4);
+}
+
+// Destination byte address of source element (row, col) of a TILE-mode copy
+// descriptor (the async copy engine, spec sec 2.7; swizzle per sec 2.2). Closed form, and
+// the SINGLE definition shared by the functional model, the engine's RTL
+// address generator, and the tests -- they cannot drift.
+//
+// Step 1 is the plain row-major GROUPED address: 16-byte chunk c = col >> 4 of
+// row r lands in within-tile row (r & 15) of the c-th 256-B tile slot of group
+// (r >> 4), where a group is the (row_bytes/16) tile slots covering one band of
+// 16 source rows:
+//     d = dest_base + (r >> 4)*(L/16)*256 + (c)*256 + ((r & 15) << 4) + (col & 15)
+// Step 2 applies the self-keyed intra-tile XOR row swizzle
+//     d ^= (d >> 4) & 0x70
+// which is exactly tensor_tile_row_addr() expressed on the unswizzled byte
+// address (valid because a TILE descriptor's destination base is required to
+// be 256-B tile-slot aligned -- PANIC_COPY_DESC otherwise). The XOR is a
+// per-tile bijection, so the copy writes each tile's 256 bytes exactly once
+// and every 16-B chunk of one source row lands on a distinct bank quad.
+inline uint32_t copy_tile_dest_addr(uint32_t dest_base, uint32_t row_bytes,
+                                    uint32_t row, uint32_t col) {
+    const uint32_t d = dest_base + (row >> 4) * (row_bytes / 16u) * 256u +
+                       (col >> 4) * 256u + ((row & 15u) << 4) + (col & 15u);
+    return d ^ ((d >> 4) & 0x70u);
 }
 
 // CSR addresses for GPU thread identity

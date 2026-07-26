@@ -88,6 +88,35 @@
  *      only — every TMMA/TMEMLD is warp-uniform (the same uniformity contract
  *      as control flow), even though the values it reads/writes (SMEM tiles,
  *      TMEM rows) are shared, not per-lane.
+ *   7. Operand staging has a SECOND path: the asynchronous COPY ENGINE, a
+ *      fixed-function global->SMEM mover driven by 2D-strided descriptors
+ *      (`gpu_cp_shape` / `gpu_cp_async` / `gpu_cp_wait_group`, below). One
+ *      `gpu_cp_async` replaces a whole cooperative load+`gpu_shst` staging
+ *      loop and its address arithmetic, freeing issue slots in the shadow of a
+ *      TMMA run. Its contract, in four parts:
+ *        (a) ASYNC + COUNTED, exactly like TMMA. Issuing a descriptor
+ *            increments the issuing warp's OUTSTANDING-COPY counter (a second
+ *            counter, independent of the tensor one); `gpu_cp_wait_group(N)`
+ *            releases when at most N of this warp's copies remain, and a copy
+ *            counts as complete only when its last SMEM write has landed.
+ *        (b) The wait observes ONLY the issuing warp's own counter. Cross-warp
+ *            handoff is the standard promotion: producer `gpu_cp_wait()` then
+ *            `__syncthreads()`, then consumers read — the same idiom as
+ *            `gpu_twait()` + `__syncthreads()`. There is NO hardware ordering
+ *            between engine writes and tensor streams: wait (and barrier, if
+ *            another warp staged it) before a TMMA reads the destination.
+ *        (c) RELAXED GLOBAL COHERENCE. Engine reads bypass L1. They are
+ *            coherent only with data written before the launch (host/DMA or a
+ *            previous launch). Reading a region a SIMT global store wrote in
+ *            THIS launch is undefined — no fence is provided. (The functional
+ *            model applies effects in program order, so such a kernel may pass
+ *            in simulation while being wrong in hardware. The rule is the
+ *            contract, not the model's behavior.)
+ *        (d) DESCRIPTOR LEGALITY IS ENFORCED. Illegal shapes/bases panic with
+ *            cause 0xB rather than degrading — see the rules at gpu_cp_shape.
+ *      Use the engine for straight 2D-strided tiles out of DRAM; keep COMPUTED
+ *      operands (transposes, repacks, gathers — e.g. attention's K^T and P) on
+ *      the SIMT `gpu_shst` path, which the engine does not replace.
  *
  * Entry point: define
  *     int kernel_main(uint32_t arg0, uint32_t arg1, uint32_t arg2,
@@ -273,6 +302,81 @@ GPU_INLINE void gpu_twait(void) {
  * handoff still needs the gpu_twait() + __syncthreads() idiom. */
 GPU_INLINE void gpu_twait_group(int n) {
     __asm__ volatile(".insn i 0x0b, 0x4, x0, x0, %0" :: "i"(n) : "memory");
+}
+
+/* ---------------------------------------------------------------------------
+ * Asynchronous COPY ENGINE — 2D-strided global -> SMEM operand staging
+ * (hardware-truth 7 below). Three instructions on custom-2:
+ *   gpu_cp_shape(stride, packed)  set the per-warp copy shape (S-type, 0x5)
+ *   gpu_cp_async(gsrc, sdst)      enqueue one descriptor      (S-type, 0x4)
+ *   gpu_cp_wait_group(n)          wait_group on the counter   (I-type, 0x6)
+ *   gpu_cp_wait()                 = gpu_cp_wait_group(0), the full drain
+ *
+ * The shape is {S, R, L, mode}: R rows of L contiguous bytes each, read from
+ * global at row stride S. gpu_cp_shape() is set-once-per-configuration, like
+ * gpu_set_tmem_base(); every LATER gpu_cp_async() SNAPSHOTS it, so re-shaping
+ * never retroactively changes a descriptor already in flight. Both operands are
+ * ordinary GPRs (runtime values) — unlike the TMEM row, nothing here is an
+ * immediate. Build the packed word with GPU_CP_SHAPE_PACK, which constant-folds
+ * to a single LUI/ADDI pair when its arguments are literals.
+ *
+ * Destination modes:
+ *   GPU_CP_MODE_LINEAR  row r lands at sdst + r*L (rows packed contiguously).
+ *   GPU_CP_MODE_TILE    the copy lands in the spec 2.2 SWIZZLED GROUPED TILE
+ *                       layout that TMMA reads: 16-B chunk c = j>>4 of row r
+ *                       becomes within-tile row (r & 15) of the c-th 256-B tile
+ *                       slot of group (r >> 4), with the self-keyed
+ *                       gpu_tile_swz() XOR applied. This is exactly what a
+ *                       cooperative gpu_shst() staging loop produces — the
+ *                       engine does the address math in hardware.
+ *
+ * Descriptor LEGALITY (violation = runtime panic, cause 0xB, no partial copy):
+ *   R >= 1;  L >= 4 and L % 4 == 0;  S % 4 == 0;  gsrc % 4 == 0;
+ *   LINEAR: sdst % 4 == 0;  TILE: L % 16 == 0 and sdst % 256 == 0;
+ *   mode must be LINEAR or TILE (other values are reserved).
+ * A gpu_cp_async() issued before this warp's first gpu_cp_shape() panics (the
+ * reset shape is R = 0, deliberately illegal). Global reads out of bounds raise
+ * the ordinary memory fault (cause 0x7); SMEM writes are clamp-tolerant like
+ * gpu_shst().
+ * ------------------------------------------------------------------------- */
+#define GPU_CP_MODE_LINEAR 0u
+#define GPU_CP_MODE_TILE   1u
+/* Pack {rows, row_bytes, mode} into the gpu_cp_shape() rs2 word: bits [15:0]
+ * row_bytes, [27:16] rows, [31:28] mode. */
+#define GPU_CP_SHAPE_PACK(ROWS, ROW_BYTES, MODE)                                              \
+    ((((uint32_t)(MODE) & 0xFu) << 28) | (((uint32_t)(ROWS) & 0xFFFu) << 16) |                \
+     ((uint32_t)(ROW_BYTES) & 0xFFFFu))
+
+/* Set this warp's copy shape: STRIDE = global row stride in bytes, PACKED =
+ * GPU_CP_SHAPE_PACK(...). Warp-uniform and issue-consumed; keep it outside any
+ * divergent region. The "memory" clobber pins it in place relative to the
+ * gpu_cp_async() calls whose descriptors it defines. */
+GPU_INLINE void gpu_cp_shape(uint32_t stride, uint32_t packed) {
+    __asm__ volatile(".insn s 0x5b, 0x5, %0, 0(%1)"
+                     :: "r"(packed), "r"(stride) : "memory");
+}
+/* Enqueue one copy descriptor: GSRC = global byte source base, SDST = SMEM byte
+ * destination base, shape from the last gpu_cp_shape(). ASYNC — this only
+ * enqueues into the copy engine and increments this warp's outstanding-copy
+ * counter; the data is NOT in the scratchpad until a gpu_cp_wait*() releases.
+ * Warp-uniform (both operands read from lane 0). */
+GPU_INLINE void gpu_cp_async(uint32_t gsrc, uint32_t sdst) {
+    __asm__ volatile(".insn s 0x5b, 0x4, %0, 0(%1)"
+                     :: "r"(sdst), "r"(gsrc) : "memory");
+}
+/* Partial drain (wait_group): stall this warp WHILE its own outstanding-copy
+ * counter is greater than N, releasing once at most N of its copies remain in
+ * flight. N is a COMPILE-TIME LITERAL (0..4095) encoded into the 12-bit
+ * immediate via the "i" constraint — the same idiom as gpu_twait_group(). The
+ * canonical double-buffered shape is: issue round r+1's descriptors, then
+ * gpu_cp_wait_group(BATCH) to wait only for round r's, so staging overlaps
+ * compute instead of draining to zero every round. */
+GPU_INLINE void gpu_cp_wait_group(int n) {
+    __asm__ volatile(".insn i 0x5b, 0x6, x0, x0, %0" :: "i"(n) : "memory");
+}
+/* Full drain: stall until every copy this warp issued has landed in SMEM. */
+GPU_INLINE void gpu_cp_wait(void) {
+    __asm__ volatile(".insn i 0x5b, 0x6, x0, x0, 0" ::: "memory");
 }
 
 /* ---------------------------------------------------------------------------

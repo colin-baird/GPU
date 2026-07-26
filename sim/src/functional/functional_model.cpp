@@ -50,6 +50,10 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
         // 6.6), alongside the TMEM clear above, so a binary that never issues
         // TMEMBASE addresses rows exactly as it did pre-TMEMBASE.
         tmem_base_[w] = 0;
+        // Per-warp copy shape resets to the all-zero (illegal) descriptor on
+        // every kernel launch, so a CPASYNC before the launch's first CPSHAPE
+        // faults instead of inheriting a previous launch's shape.
+        copy_shape_[w] = CopyShape{};
         if (w < config.num_warps) {
             warp_active_[w] = true;
             reg_file_.init_warp(w, config.kernel_args);
@@ -75,6 +79,7 @@ void FunctionalModel::reset() {
         armed_rpc_[w] = ArmedRpc{};
         div_stack_[w].clear();
         tmem_base_[w] = 0;
+        copy_shape_[w] = CopyShape{};
     }
 }
 
@@ -180,11 +185,11 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     // else clears — the pass guarantees SETRPC is adjacent to its branch).
     const ArmedRpc armed = armed_rpc_[warp_id];
 
-    // Uniform-only contract (spec sec 2.6): tensor ops, BARRIER, and the
-    // whole-warp control ops (ECALL/EBREAK) require a full active mask. A
-    // partial mask means a warp-uniform op was placed inside a divergent region
-    // — a fatal error. TMEMRD is deliberately absent: it is genuinely per-lane,
-    // and masked lanes simply do not read.
+    // Uniform-only contract (spec sec 2.6): tensor ops, the copy-engine ops,
+    // BARRIER, and the whole-warp control ops (ECALL/EBREAK) require a full
+    // active mask. A partial mask means a warp-uniform op was placed inside a
+    // divergent region — a fatal error. TMEMRD is deliberately absent: it is
+    // genuinely per-lane, and masked lanes simply do not read.
     if (mask != FULL_ACTIVE_MASK) {
         switch (d.type) {
         case InstructionType::TMMA:
@@ -192,6 +197,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         case InstructionType::TMEM_ZERO:
         case InstructionType::TMEMBASE:
         case InstructionType::TWAIT:
+        case InstructionType::COPY_ASYNC:
+        case InstructionType::COPY_SHAPE:
+        case InstructionType::COPY_WAIT:
         case InstructionType::BARRIER:
         case InstructionType::ECALL:
         case InstructionType::EBREAK:
@@ -505,6 +513,119 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             // Issue-stage gate only (like BARRIER): functionally a no-op. The
             // outstanding-tensor-counter wait is enforced entirely by the
             // warp scheduler (spec sec 2.5), not by any state change here.
+            break;
+
+        case InstructionType::COPY_SHAPE:
+            // CPSHAPE rs1, rs2: latch the issuing warp's copy shape (spec sec
+            // 2.2). Warp-uniform, no per-lane effect and no GPRF write; the
+            // stride comes from rs1 and the {row_bytes, rows, mode} triple is
+            // unpacked from rs2. NOTHING is validated here: legality is a
+            // property of the whole descriptor (shape + bases), so it is
+            // checked once at the consuming CPASYNC. Because the functional
+            // model executes at issue in program order, this shape is visible
+            // to every LATER CPASYNC of this warp and to no earlier one.
+            if (lane == 0) {
+                CopyShape shape;
+                shape.stride = rs1_val;
+                shape.row_bytes = (rs2_val >> isa::COPY_SHAPE_ROW_BYTES_SHIFT) &
+                                  isa::COPY_SHAPE_ROW_BYTES_MASK;
+                shape.rows = (rs2_val >> isa::COPY_SHAPE_ROWS_SHIFT) &
+                             isa::COPY_SHAPE_ROWS_MASK;
+                shape.mode = (rs2_val >> isa::COPY_SHAPE_MODE_SHIFT) &
+                             isa::COPY_SHAPE_MODE_MASK;
+                copy_shape_[warp_id] = shape;
+            }
+            break;
+
+        case InstructionType::COPY_ASYNC: {
+            // CPASYNC rs1, rs2: enqueue one 2D global->SMEM copy descriptor
+            // (spec sec 2.7). Warp-uniform: G/D are read from lane 0 only.
+            // Architecturally the whole copy happens HERE, at issue, in program
+            // order -- exactly like TMMA's tile matmul. The timing-model copy
+            // engine models only the cycles.
+            if (lane == 0) {
+                const uint32_t src_base = rs1_val;
+                const uint32_t dest_base = rs2_val;
+                const CopyShape shape = copy_shape_[warp_id];
+                // Publish the fully resolved descriptor for the timing model
+                // (the tensor_a_base precedent). Pure observation -- captured
+                // before the legality gate so a faulting descriptor is still
+                // visible to a trace consumer.
+                evt.copy_src_base = src_base;
+                evt.copy_dest_base = dest_base;
+                evt.copy_row_stride = shape.stride;
+                evt.copy_shape_packed =
+                    (shape.mode << isa::COPY_SHAPE_MODE_SHIFT) |
+                    (shape.rows << isa::COPY_SHAPE_ROWS_SHIFT) |
+                    (shape.row_bytes << isa::COPY_SHAPE_ROW_BYTES_SHIFT);
+                // Descriptor legality (spec sec 2.7). The engine's address
+                // generator is fixed-function: it walks whole 32-bit words out
+                // of aligned global lines into whole SMEM words, and in TILE
+                // mode it needs 16-B chunks landing in 256-B tile slots for the
+                // self-keyed XOR to stay a per-tile row permutation. Everything
+                // below is that contract, checked BEFORE any byte moves so a
+                // violating kernel faults with zero architectural effect.
+                const bool mode_ok = shape.mode == isa::COPY_MODE_LINEAR ||
+                                     shape.mode == isa::COPY_MODE_TILE;
+                bool legal = mode_ok && shape.rows >= 1 &&
+                             shape.row_bytes >= 4 &&
+                             (shape.row_bytes % 4u) == 0 &&
+                             (shape.stride % 4u) == 0 && (src_base % 4u) == 0;
+                if (legal && shape.mode == isa::COPY_MODE_LINEAR) {
+                    legal = (dest_base % 4u) == 0;
+                }
+                if (legal && shape.mode == isa::COPY_MODE_TILE) {
+                    legal = (shape.row_bytes % 16u) == 0 &&
+                            (dest_base % 256u) == 0;
+                }
+                if (!legal) {
+                    latch_panic(warp_id, pc, isa::PANIC_COPY_DESC);
+                    break;
+                }
+                // Global out-of-bounds follows the ordinary data-path
+                // convention (cause 0x7): validate every source row's extent
+                // first, so a partially-in-bounds descriptor writes nothing.
+                // 64-bit arithmetic keeps a wrapping G + r*S from aliasing back
+                // into range.
+                bool src_in_bounds = true;
+                for (uint32_t r = 0; r < shape.rows && src_in_bounds; ++r) {
+                    const uint64_t row_addr = static_cast<uint64_t>(src_base) +
+                                              static_cast<uint64_t>(r) * shape.stride;
+                    src_in_bounds =
+                        row_addr + shape.row_bytes <= 0xFFFFFFFFull &&
+                        memory_.in_bounds(static_cast<uint32_t>(row_addr),
+                                          shape.row_bytes);
+                }
+                if (!src_in_bounds) {
+                    latch_panic(warp_id, pc, isa::PANIC_MEM_OOB);
+                    break;
+                }
+                // The copy itself. Destination addressing is the one thing that
+                // differs between the modes: LINEAR packs rows contiguously,
+                // TILE scatters through the shared closed form in isa.h (the
+                // SAME function the engine's RTL address generator and the
+                // tests use). SMEM writes go through the masked, clamp-tolerant
+                // byte API -- an out-of-range destination is silently dropped,
+                // exactly like SHST (spec sec 5.7); there is no SMEM fault path.
+                for (uint32_t r = 0; r < shape.rows; ++r) {
+                    const uint32_t row_src = src_base + r * shape.stride;
+                    for (uint32_t j = 0; j < shape.row_bytes; ++j) {
+                        const uint32_t dest =
+                            shape.mode == isa::COPY_MODE_TILE
+                                ? isa::copy_tile_dest_addr(dest_base,
+                                                           shape.row_bytes, r, j)
+                                : dest_base + r * shape.row_bytes + j;
+                        shared_mem_.write_byte(dest, memory_.read8(row_src + j));
+                    }
+                }
+            }
+            break;
+        }
+
+        case InstructionType::COPY_WAIT:
+            // Issue-stage gate only, exactly like TWAIT: functionally a no-op.
+            // The outstanding-copy-counter wait is enforced by the warp
+            // scheduler (spec sec 2.5), not by any state change here.
             break;
 
         case InstructionType::SETRPC:

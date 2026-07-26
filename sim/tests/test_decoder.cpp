@@ -518,19 +518,78 @@ TEST_CASE("Decoder: TMEMBASE captures imm12 mod 4096 across the sign boundary",
                 .tmem_row == 0);
 }
 
+TEST_CASE("Decoder: CPASYNC (custom-2 funct3=0x4)", "[decoder][copy]") {
+    // CPASYNC rs1, rs2: enqueue one 2D global->SMEM copy descriptor. S-type
+    // (the SHST encoding template): rs1 = global source base G, rs2 = SMEM
+    // destination base D, no rd, imm12 reserved. Routes to ExecUnit::COPY --
+    // off-arbiter like the tensor orchestrator, so no writeback slot.
+    uint32_t instr = s_type(/*imm=*/0, /*rs2=*/9, /*rs1=*/4,
+                            isa::FUNCT3_CPASYNC, isa::OP_SHLD);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::COPY_ASYNC);
+    REQUIRE(d.target_unit == ExecUnit::COPY);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 2);
+    REQUIRE(d.rs1 == 4);
+    REQUIRE(d.rs2 == 9);
+}
+
+TEST_CASE("Decoder: CPSHAPE (custom-2 funct3=0x5)", "[decoder][copy]") {
+    // CPSHAPE rs1, rs2: set the per-warp copy shape. Same S-type shape as
+    // CPASYNC (rs1 = global row stride S, rs2 = the packed shape word), but it
+    // resolves on the ALU with no writeback -- the SETRPC/JOIN precedent.
+    uint32_t instr = s_type(/*imm=*/0, /*rs2=*/13, /*rs1=*/2,
+                            isa::FUNCT3_CPSHAPE, isa::OP_SHLD);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::COPY_SHAPE);
+    REQUIRE(d.target_unit == ExecUnit::ALU);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 2);
+    REQUIRE(d.rs1 == 2);
+    REQUIRE(d.rs2 == 13);
+}
+
+TEST_CASE("Decoder: CPWAIT (custom-2 funct3=0x6)", "[decoder][copy]") {
+    // CPWAIT imm12: wait_group against the outstanding-COPY counter. I-type,
+    // issue-consumed on SYSTEM exactly like TWAIT: no operands, no GPRF write.
+    uint32_t instr = i_type(3, /*rs1 ignored*/ 5, isa::FUNCT3_CPWAIT,
+                            /*rd ignored*/ 6, isa::OP_SHLD);
+    auto d = Decoder::decode(instr);
+    REQUIRE(d.type == InstructionType::COPY_WAIT);
+    REQUIRE(d.target_unit == ExecUnit::SYSTEM);
+    REQUIRE(d.has_rd == false);
+    REQUIRE(d.num_src_regs == 0);
+    REQUIRE(d.imm == 3);
+}
+
+TEST_CASE("Decoder: CPWAIT threshold is zero-extended, never sign-extended",
+          "[decoder][copy]") {
+    // The wait threshold is an UNSIGNED 12-bit count (the TWAIT rule): a "-1"
+    // encoding is the field 0xFFF = 4095, not a negative int32 that would
+    // compare as an unreachable threshold.
+    REQUIRE(Decoder::decode(i_type(-1, 0, isa::FUNCT3_CPWAIT, 0, isa::OP_SHLD)).imm
+            == 4095);
+    REQUIRE(Decoder::decode(i_type(0x800, 0, isa::FUNCT3_CPWAIT, 0, isa::OP_SHLD)).imm
+            == 2048);
+    REQUIRE(Decoder::decode(i_type(0, 0, isa::FUNCT3_CPWAIT, 0, isa::OP_SHLD)).imm
+            == 0);
+}
+
 TEST_CASE("Decoder: custom-2 undefined funct3 is invalid", "[decoder][barrier]") {
-    // funct3 0x0 (BARRIER), 0x1 (TMEMBASE), 0x2 (SHLD), and 0x3 (TMEMLD) are
-    // defined on custom-2; funct3 0x4-0x7 are reserved and decode as INVALID.
-    // (0x1 moved from reserved to TMEMBASE in spec §2.4 -- exercised by the
-    // TMEMBASE decode cases above.)
-    REQUIRE(Decoder::decode(i_type(0, 0, 0x4, 0, isa::OP_SHLD)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(i_type(0, 0, 0x5, 0, isa::OP_SHLD)).type
-            == InstructionType::INVALID);
-    REQUIRE(Decoder::decode(i_type(0, 0, 0x6, 0, isa::OP_SHLD)).type
-            == InstructionType::INVALID);
+    // funct3 0x0 (BARRIER), 0x1 (TMEMBASE), 0x2 (SHLD), 0x3 (TMEMLD), 0x4
+    // (CPASYNC), 0x5 (CPSHAPE), and 0x6 (CPWAIT) are defined on custom-2. Only
+    // funct3 0x7 remains reserved and decodes as INVALID -- the copy-engine ops
+    // consumed 0x4-0x6, which this suite previously asserted were reserved.
     REQUIRE(Decoder::decode(i_type(0, 0, 0x7, 0, isa::OP_SHLD)).type
             == InstructionType::INVALID);
+    // Guard against a silent regression the other way: the three claimed slots
+    // must NOT decode as INVALID.
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x4, 0, isa::OP_SHLD)).type
+            == InstructionType::COPY_ASYNC);
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x5, 0, isa::OP_SHLD)).type
+            == InstructionType::COPY_SHAPE);
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x6, 0, isa::OP_SHLD)).type
+            == InstructionType::COPY_WAIT);
 }
 
 TEST_CASE("Decoder: custom-3 funct3=0x3 (the deleted SHSTA slot) is invalid",
