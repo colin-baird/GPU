@@ -115,6 +115,30 @@ tile's epilog runs unshadowed (the classic path).
 - **Gate:** documents only; benches untouched. If (1) contradicts the
   adjacency argument, STOP and revisit locked decision 2 with the user.
 
+**Phase 0 result (2026-07-26): GATE TRIGGERED — disposition PROCEED, design
+corrected.** Measured (fixed backend): nw=1 A-reuse is **50.0%** on every
+projection shape — BELOW nw=8's 57.8/57.7/57.9/60.7%, contradicting the
+adjacency prediction as stated. Corrected mechanism: reuse today = LO/HI
+pairs sharing an A tile (4 hits per 8-op batch = the exact 50% floor) plus
+FINE same-M-band cross-warp interleaving landing identical A sequences
+adjacent (the extra ~8%); the shadow's 35% collapse was that interleaving
+splitting pairs. Disposition rationale: (a) a single tensor-issuing warp
+makes the 50% floor STRUCTURAL — no other warp exists to split a pair; the
+worst-case tax vs today is ~4–6k fetch cycles/launch (~1%), inside the
+pre-accepted envelope, and the shadow's collapse mode is impossible; (b) the
+single enqueuer unlocks **A-TILE-MAJOR issue order** — all 4 N-blocks of a
+band consume the same A tile, unownable by any one warp today — giving 8
+consecutive same-A ops (~87.5% reuse, ABOVE today's 57.8%, ~4× less
+stage-fetch). A-major order is now a Phase-1 design REQUIREMENT, with the
+reuse counter as its gate. Budget table (steering warp, 64×128 SM tile):
+64 TMMAs/round; lazy per-sub-tile TMEMZ (32 rows) immediately before that
+sub-tile's first TMMAs; wait-group threshold ≤128 ⇒ peak outstanding ~224
+< 255 (uint8 holds); round 0 needs one intra-round wait (else 320-op burst);
+FIFO-128 absorbs a 64-op round burst, round-0 excess rides the issue-gate
+backpressure. Baselines: workloads capture = egret Phase-5 file (code
+unchanged); real prefill standing number 48,115,198 (shadow=0 arm of the
+egret Phase-3 measurement).
+
 ### Phase 1 — MM_WARP_SPEC, classic epilog (MM_FUSE=0)
 The kernel restructure at its simplest: role branch, steering-warp round
 loop (lazy TMEMZ, wait-groups, per-tile barrier), fleet drain of raw int32 C.
