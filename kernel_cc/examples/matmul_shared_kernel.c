@@ -134,6 +134,81 @@
  * variant; the round structure, the SMEM map, and the TMMA reads are identical
  * in both modes.
  *
+ * SHADOWED EPILOG (MM_SHADOW_EPILOG=1). By default a tile's epilog runs with the
+ * array IDLE: the last round's batch is drained to zero (MM_EPILOG_DRAIN) before
+ * the first TMEMRD, and the next tile's TMMAs cannot be enqueued until the epilog
+ * has freed the accumulator rows. With MM_SHADOW_EPILOG the warp uses BOTH of its
+ * TMEM accumulator parities (spec 7.1's 512-row TMEM = 8 warps x 2 x 32 rows), so
+ * tile N's epilog reads parity p while the array accumulates tile N+1 into p^1.
+ *
+ *   PARITY ADDRESSING. Warp w owns TMEM rows 2*MM_PAR_ROWS*w .. +2*MM_PAR_ROWS-1,
+ *   split into two MM_PAR_ROWS-row parities. The base register ALWAYS names the
+ *   parity currently being accumulated — which is also the parity the next epilog
+ *   reads — so the round loop, TMEMZ and the whole epilog keep their base-relative
+ *   literals 0..MM_PAR_ROWS-1 UNCHANGED (no duplicated epilog body; IMEM is 8 KB
+ *   and the fused epilogs are the largest thing in it). Only the tile-boundary
+ *   launch of the NEXT tile names the other parity, at literal offset
+ *   +MM_PAR_ROWS when the current parity is the low half and -MM_PAR_ROWS when it
+ *   is the high half; the negative form is legal and exact under the spec 7.1
+ *   wrap-once rule, effective_row = (base + imm12) & 0xFFF. Those are the only two
+ *   duplicated code sites (mm_shadow_launch_hi / _lo). The base is re-pointed once
+ *   per tile by mm_set_tmem_base_q(q), q = 2*w + parity, a 16-arm literal switch
+ *   (base MM_PAR_ROWS*q). Corners at 8 warps: q=15 -> base 480, rows 480..511;
+ *   MM_MT16 q=15 -> base 240, rows 240..255 — exactly the physical TMEM.
+ *   A relative "previous parity" literal cannot work for BOTH parities (it would
+ *   have to be -32 from one and +32 from the other), which is why the base moves
+ *   and the epilog does not.
+ *
+ *   ROUND-LOOP ROTATION. The loop is re-associated so a tile is ENTERED with its
+ *   round-0 batch already in flight: the body becomes [TWAIT_group, BARRIER_drain,
+ *   stage r+1, CPWAIT, BARRIER_vis, issue r+1] and the last round is peeled. The
+ *   emitted global sequence per warp is IDENTICAL to the single-parity form (same
+ *   instructions, same order, 2 barriers per round), so every WAR/RAW argument in
+ *   the round-loop invariant carries over verbatim. Tile 0's batch 0 is seeded by
+ *   the shadow prologue; every later tile's by its predecessor's boundary.
+ *
+ *   THE SHADOW WINDOW, and why it is safe. At the tile boundary, after the
+ *   cross-tile stage and its BARRIER_vis, the warp enqueues MM_SHADOW_GROUP ops =
+ *   MM_PAR_ROWS TMEMZ (zeroing parity p^1) followed by MM_TMMA_BATCH TMMAs into
+ *   p^1. Then the epilog runs, and its drain is the WAIT-GROUP form
+ *   gpu_twait_group(MM_SHADOW_GROUP) rather than a full gpu_twait():
+ *     RAW. The orchestrator retires a warp's TMEM writes in issue order (spec
+ *     4.6.1), so "outstanding <= MM_SHADOW_GROUP" can only hold once every op
+ *     older than the just-enqueued group has retired — i.e. every write to
+ *     parity p is committed before the first TMEMRD of p. If any tile-N op were
+ *     still outstanding, all MM_SHADOW_GROUP newer ones would be too and the
+ *     count would exceed the threshold.
+ *     WAR. The epilog reads parity p only; the in-flight group writes p^1 only.
+ *     Disjoint rows, so the spec 7.1 UNPREDICTABLE case never arises (the
+ *     simulator's same-warp hazard checker is fatal by default and validates
+ *     exactly this).
+ *     TMEMZ-before-TMMA. Same FIFO-order argument: the zeroing of p^1 is enqueued
+ *     ahead of the TMMAs that accumulate onto it, so it needs no wait or barrier.
+ *     Parity p^1 was last READ by tile N-1's epilog, which completed before tile
+ *     N's rounds began.
+ *   The drain keeps its Phase-1a placement (after the epilog's per-column bias/M
+ *   loads, immediately before the first TMEMRD) so those DRAM loads still ride
+ *   the wait. On the FINAL tile there is no next tile to enqueue, so the walk
+ *   issues a plain gpu_twait() at the call site and the wait-group threshold is
+ *   trivially met.
+ *
+ *   BARRIER INTERACTION (the invariant to hold on to). All warps reach the
+ *   boundary BARRIER_vis together; each then runs its epilog independently, and
+ *   the next barrier any of them reaches is tile N+1's round-0 BARRIER_drain. So
+ *   every co-warp's epilog executes inside that one window and a slow warp delays
+ *   only that drain barrier — by which time the array already holds all warps'
+ *   tile-N+1 round-0 batches. No epilog ever runs across a barrier, and the
+ *   per-round barrier count is unchanged, so no warp can be one barrier ahead.
+ *
+ *   COST. Two parities per warp is the full 512-row TMEM at 8 warps, and .text
+ *   grows ~1.3-1.5 KB (the peeled round, the two launch arms, the 16-arm base
+ *   switch). Note the divergence pass's SETRPC is a B-type branch: a
+ *   reconvergence target more than 4 KiB from its arming site cannot be encoded
+ *   and GAS silently mis-relaxes it, so the launch arms are deliberately NOINLINE
+ *   (they keep ~400 B out of kernel_main, which the MM_SIMT_STAGE build needs to
+ *   stay inside the reach of its whole-walk region). tools/divergence_pass.py
+ *   fails the build if a span ever exceeds it.
+ *
  * Host-side validation (matmul_shared_cc_bench.cpp) guarantees:
  *   num_warps in {1,2,3,4,8},  M % (32*m_bands) == 0,
  *   N % (32*n_blocks) == 0,  K % 64 == 0.
@@ -174,7 +249,12 @@
  * last-token-only lm_head) where 64-row padding wastes the tensor array.
  * MM_SIMT_STAGE=1 restores the pre-copy-engine cooperative load+gpu_shst
  * staging (the A/B correctness oracle; see the SIMT-STAGING TOGGLE note in the
- * file header). It composes with every MM_FUSE mode and with MM_MT16. */
+ * file header). It composes with every MM_FUSE mode and with MM_MT16.
+ * MM_SHADOW_EPILOG=1 runs each SM tile's epilog in the SHADOW of the NEXT
+ * tile's already-enqueued TMMAs, using the warp's SECOND TMEM accumulator
+ * parity (see the SHADOWED EPILOG note in the file header). It composes with
+ * every MM_FUSE mode, with MM_MT16 and with MM_SIMT_STAGE; at 0 the kernel is
+ * byte-identical to the single-parity form. */
 #ifndef MM_FUSE
 #define MM_FUSE 0
 #endif
@@ -183,6 +263,9 @@
 #endif
 #ifndef MM_SIMT_STAGE
 #define MM_SIMT_STAGE 0
+#endif
+#ifndef MM_SHADOW_EPILOG
+#define MM_SHADOW_EPILOG 0
 #endif
 #if MM_FUSE
 #include "matmul_fused_params.h"
@@ -510,25 +593,60 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
     mm_stage_b(b_base, n_col, n, 0u, b_dst);
 }
 
-/* Zero the warp's 32 output TMEM rows, and read+store all 32 back out. Manually
+/* Rows in ONE per-warp accumulator parity: the warp's sub-tile height in TMEM
+ * rows (32, or 16 for the single-M-row-group MM_MT16 sub-tile). Under
+ * MM_SHADOW_EPILOG the warp owns TWO such parities and the row literals below
+ * are offset by +/- MM_PAR_ROWS to name the other one. */
+#if MM_MT16
+#define MM_PAR_ROWS 16
+#else
+#define MM_PAR_ROWS 32
+#endif
+
+/* The per-round TMMA batch a warp issues into the orchestrator FIFO: two
+ * MM_TMMA8 invocations (row-groups 0 and 16) = 16 TMMAs (one invocation = 8 at
+ * MM_MT16, whose sub-tile is a single row-group). It is exactly the
+ * gpu_twait_group threshold in the round loop: waiting for the counter to fall
+ * to MM_TMMA_BATCH retires everything the warp issued BEFORE this round's batch
+ * (the prior round's 16 TMMAs, and — in the single-parity form — the 32
+ * tile-start TMEMZs) while this round's 16 stay in flight. Tie any change to
+ * the MM_TMMA8 count. */
+#if MM_MT16
+#define MM_TMMA_BATCH 8u
+#else
+#define MM_TMMA_BATCH 16u
+#endif
+
+/* Zero one parity's TMEM rows, and read+store all of them back out. Manually
  * unrolled (NOT a C for-loop over the row offset): `row` must be a literal at
  * each gpu_tmemz/gpu_tmemrd site (gpu.h hardware-truth 4). The per-warp base
- * offset lives in the TMEM base register, so the literals here are just 0..31. */
-#define MM_TMEMZ_LO16 do {                                                    \
-    gpu_tmemz(0);  gpu_tmemz(1);  gpu_tmemz(2);  gpu_tmemz(3);                \
-    gpu_tmemz(4);  gpu_tmemz(5);  gpu_tmemz(6);  gpu_tmemz(7);                \
-    gpu_tmemz(8);  gpu_tmemz(9);  gpu_tmemz(10); gpu_tmemz(11);               \
-    gpu_tmemz(12); gpu_tmemz(13); gpu_tmemz(14); gpu_tmemz(15);               \
+ * offset lives in the TMEM base register, so the literals here are just
+ * OFF+0..OFF+31 with OFF = 0 for the base-relative parity the epilog reads and
+ * OFF = +/-MM_PAR_ROWS for the other one (MM_SHADOW_EPILOG; the negative form
+ * resolves through the spec 7.1 wrap-once rule, `(base + imm12) & 0xFFF`). */
+#define MM_TMEMZ_LO16(OFF) do {                                               \
+    gpu_tmemz((OFF)+0);  gpu_tmemz((OFF)+1);                                  \
+    gpu_tmemz((OFF)+2);  gpu_tmemz((OFF)+3);                                  \
+    gpu_tmemz((OFF)+4);  gpu_tmemz((OFF)+5);                                  \
+    gpu_tmemz((OFF)+6);  gpu_tmemz((OFF)+7);                                  \
+    gpu_tmemz((OFF)+8);  gpu_tmemz((OFF)+9);                                  \
+    gpu_tmemz((OFF)+10); gpu_tmemz((OFF)+11);                                 \
+    gpu_tmemz((OFF)+12); gpu_tmemz((OFF)+13);                                 \
+    gpu_tmemz((OFF)+14); gpu_tmemz((OFF)+15);                                 \
 } while (0)
 #if MM_MT16
-#define MM_TMEMZ_ALL32 MM_TMEMZ_LO16
+#define MM_TMEMZ_ALL32(OFF) MM_TMEMZ_LO16(OFF)
 #else
-#define MM_TMEMZ_ALL32 do {                                                   \
-    MM_TMEMZ_LO16;                                                            \
-    gpu_tmemz(16); gpu_tmemz(17); gpu_tmemz(18); gpu_tmemz(19);               \
-    gpu_tmemz(20); gpu_tmemz(21); gpu_tmemz(22); gpu_tmemz(23);               \
-    gpu_tmemz(24); gpu_tmemz(25); gpu_tmemz(26); gpu_tmemz(27);               \
-    gpu_tmemz(28); gpu_tmemz(29); gpu_tmemz(30); gpu_tmemz(31);               \
+#define MM_TMEMZ_ALL32(OFF) do {                                              \
+    MM_TMEMZ_LO16(OFF);                                                       \
+    gpu_tmemz((OFF)+16); gpu_tmemz((OFF)+17);                                 \
+    gpu_tmemz((OFF)+18); gpu_tmemz((OFF)+19);                                 \
+    gpu_tmemz((OFF)+20); gpu_tmemz((OFF)+21);                                 \
+    gpu_tmemz((OFF)+22); gpu_tmemz((OFF)+23);                                 \
+    gpu_tmemz((OFF)+24); gpu_tmemz((OFF)+25);                                 \
+    gpu_tmemz((OFF)+26); gpu_tmemz((OFF)+27);                                 \
+    gpu_tmemz((OFF)+28); gpu_tmemz((OFF)+29);                                 \
+    gpu_tmemz((OFF)+30); gpu_tmemz((OFF)+31);                                 \
 } while (0)
 #endif
 
@@ -540,8 +658,22 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
  * after each epilog's address setup and per-column bias/M loads, immediately
  * before its first TMEMRD — so that setup issues in the shadow of the drain
  * instead of behind it (measured: draining at the call site instead costs
- * ~18 cycles per epilog site). */
+ * ~18 cycles per epilog site).
+ *
+ * Under MM_SHADOW_EPILOG the drain is the WAIT-GROUP form, not a full drain:
+ * the caller has already enqueued the NEXT SM tile's MM_SHADOW_GROUP ops
+ * (MM_PAR_ROWS TMEMZ + MM_TMMA_BATCH TMMAs, all into the OTHER parity), so
+ * "outstanding <= MM_SHADOW_GROUP" is exactly "every op of the tile being read
+ * has retired" by per-warp FIFO program order (spec 4.6.1) — while the array
+ * keeps streaming the next tile. On the FINAL tile nothing new is enqueued, so
+ * the caller issues a full gpu_twait() before the call and this threshold is
+ * trivially already met. */
+#if MM_SHADOW_EPILOG
+#define MM_SHADOW_GROUP (MM_TMMA_BATCH + MM_PAR_ROWS)
+#define MM_EPILOG_DRAIN() gpu_twait_group(MM_SHADOW_GROUP)
+#else
 #define MM_EPILOG_DRAIN() gpu_twait()
+#endif
 
 #define MM_EPILOG_ONE(ROW, C_PTR, C_STRIDE)                                   \
     gpu_store_u32((C_PTR), gpu_tmemrd(ROW)); (C_PTR) += (C_STRIDE)
@@ -577,7 +709,37 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
  * over 32 TMEMRD+store pairs is a real live-set, and allocating it independently
  * of kernel_main keeps it from perturbing the pinned (m,n)-walk state (measured:
  * inlining it raised the spill count and DRAM traffic). */
-GPU_INLINE void mm_tmemz(void) { MM_TMEMZ_ALL32; }
+GPU_INLINE void mm_tmemz(void) { MM_TMEMZ_ALL32(0); }
+#if MM_SHADOW_EPILOG
+/* Set the issuing warp's TMEM base to accumulator slot `q` = 2*warp + parity,
+ * i.e. row MM_PAR_ROWS*q — the set-once idiom (spec 9.1) generalized to the
+ * TWO parities per warp the 512-row TMEM affords (spec 7.1). gpu_set_tmem_base
+ * needs a compile-time literal, hence the 16 literal arms; NOINLINE so the
+ * arms exist ONCE for both call sites (kernel entry and the per-tile parity
+ * flip). At 8 warps the top slot is q=15 -> base 480, rows 480..511 (240..255
+ * at MM_MT16) — exactly the physical TMEM. */
+GPU_NOINLINE void mm_set_tmem_base_q(uint32_t q) {
+    switch (q) {
+        case 0:  gpu_set_tmem_base(MM_PAR_ROWS * 0);  break;
+        case 1:  gpu_set_tmem_base(MM_PAR_ROWS * 1);  break;
+        case 2:  gpu_set_tmem_base(MM_PAR_ROWS * 2);  break;
+        case 3:  gpu_set_tmem_base(MM_PAR_ROWS * 3);  break;
+        case 4:  gpu_set_tmem_base(MM_PAR_ROWS * 4);  break;
+        case 5:  gpu_set_tmem_base(MM_PAR_ROWS * 5);  break;
+        case 6:  gpu_set_tmem_base(MM_PAR_ROWS * 6);  break;
+        case 7:  gpu_set_tmem_base(MM_PAR_ROWS * 7);  break;
+        case 8:  gpu_set_tmem_base(MM_PAR_ROWS * 8);  break;
+        case 9:  gpu_set_tmem_base(MM_PAR_ROWS * 9);  break;
+        case 10: gpu_set_tmem_base(MM_PAR_ROWS * 10); break;
+        case 11: gpu_set_tmem_base(MM_PAR_ROWS * 11); break;
+        case 12: gpu_set_tmem_base(MM_PAR_ROWS * 12); break;
+        case 13: gpu_set_tmem_base(MM_PAR_ROWS * 13); break;
+        case 14: gpu_set_tmem_base(MM_PAR_ROWS * 14); break;
+        case 15: gpu_set_tmem_base(MM_PAR_ROWS * 15); break;
+        default: break;
+    }
+}
+#endif
 #if !MM_FUSE
 GPU_NOINLINE void mm_epilog(uint32_t c_ptr, uint32_t c_row_stride) {
     MM_EPILOG_DRAIN();
@@ -748,19 +910,6 @@ GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
  * B_BUF + kt*2048 (LO, group slot nb*2) and +256 (HI, slot nb*2+1). TROW is
  * the base-relative row of the row-group (0 or 16). A warp's TMMAs reading its
  * own just-staged tiles rely on same-warp issue order. */
-/* The per-round TMMA batch a warp issues into the orchestrator FIFO: two
- * MM_TMMA8 invocations (row-groups 0 and 16) = 16 TMMAs (one invocation = 8 at
- * MM_MT16, whose sub-tile is a single row-group). It is exactly the
- * gpu_twait_group threshold in the round loop: waiting for the counter to fall
- * to MM_TMMA_BATCH retires everything the warp issued BEFORE this round's batch
- * (the prior round's 16 TMMAs, and on the first round the 32 tile-start TMEMZs)
- * while this round's 16 stay in flight. Tie any change to the MM_TMMA8 count. */
-#if MM_MT16
-#define MM_TMMA_BATCH 8u
-#else
-#define MM_TMMA_BATCH 16u
-#endif
-
 #define MM_TMMA8(A_BUF, B_BUF, TROW) do {                                     \
     gpu_tmma_lo((A_BUF),        (B_BUF),          (TROW));                     \
     gpu_tmma_hi((A_BUF),        (B_BUF) + 256u,   (TROW));                     \
@@ -771,6 +920,67 @@ GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
     gpu_tmma_lo((A_BUF) + 768u, (B_BUF) + 6144u,  (TROW));                     \
     gpu_tmma_hi((A_BUF) + 768u, (B_BUF) + 6400u,  (TROW));                     \
 } while (0)
+
+/* One round's whole MM_TMMA_BATCH: the sub-tile's M-row-groups (two at
+ * 32 rows, one at MM_MT16) read from A super-strip halves 2,048 B apart.
+ * ROFF is the parity offset added to every base-relative row literal — 0 for
+ * the parity the TMEM base register currently names, +/-MM_PAR_ROWS for the
+ * warp's other parity (MM_SHADOW_EPILOG). */
+#if MM_MT16
+#define MM_ISSUE_BATCH(A_CUR, B_CUR, ROFF) MM_TMMA8((A_CUR), (B_CUR), (ROFF))
+#else
+#define MM_ISSUE_BATCH(A_CUR, B_CUR, ROFF) do {                               \
+    MM_TMMA8((A_CUR),         (B_CUR), (ROFF));                               \
+    MM_TMMA8((A_CUR) + 2048u, (B_CUR), (ROFF) + 16);                          \
+} while (0)
+#endif
+
+#if MM_SHADOW_EPILOG
+/* SHADOW LAUNCH: enqueue the NEXT SM tile's accumulator zeroing and its
+ * round-0 TMMA batch into the warp's OTHER parity (row offset ROFF), leaving
+ * exactly MM_SHADOW_GROUP ops in flight ahead of the current tile's epilog.
+ * TMEMZ FIRST is load-bearing: the orchestrator retires a warp's TMEM writes
+ * in issue order (spec 4.6.1), so the zeroing is guaranteed to land before the
+ * TMMAs that accumulate onto it — no barrier, no wait.
+ *
+ * The two parity arms are NOINLINE and BRANCH-FREE. Out-of-lining keeps ~400 B
+ * of immediate-only TMEM ops out of kernel_main, which matters: the divergence
+ * pass's SETRPC is a B-type branch, so a reconvergence target more than 4 KiB
+ * from its arming site cannot be encoded, and kernel_main's outer walk sits
+ * inside one such region in the MM_SIMT_STAGE build (see the SHADOWED EPILOG
+ * note in the file header). Branch-free matters because a callee reached with
+ * an RPC already armed must not consume it. */
+#define MM_SHADOW_LAUNCH_BODY(A_CUR, B_CUR, ROFF) do {                        \
+    MM_TMEMZ_ALL32(ROFF);                                                     \
+    MM_ISSUE_BATCH((A_CUR), (B_CUR), (ROFF));                                 \
+} while (0)
+GPU_NOINLINE void mm_shadow_launch_hi(uint32_t a_cur, uint32_t b_cur) {
+    MM_SHADOW_LAUNCH_BODY(a_cur, b_cur, MM_PAR_ROWS);
+}
+GPU_NOINLINE void mm_shadow_launch_lo(uint32_t a_cur, uint32_t b_cur) {
+    MM_SHADOW_LAUNCH_BODY(a_cur, b_cur, -MM_PAR_ROWS);
+}
+
+/* Stage the operands round KN of THIS tile needs: its B strips into the other
+ * B parity every round, plus -- when KN opens the second half of a super-strip
+ * pair, so a NEW 128-K super-strip comes due two rounds out -- that super-strip
+ * into the other A parity (full line, or the L=64 ragged tail). KN is the base
+ * K-column of the round being staged; the caller has just passed the drain
+ * barrier that frees the parities written here. Names the enclosing scope's
+ * walk state directly (a macro, not a helper, so nothing is forced live across
+ * a call boundary in the round loop). */
+#define MM_STAGE_ROUND(KN) do {                                               \
+    mm_stage_b(b_base, n_col, n, (KN),                                        \
+               16384u + ((b_off & 8192u) ^ (((KN) & 64u) << 7)));             \
+    if (((KN) & 64u) != 0u) {                                                 \
+        const uint32_t s_ = (KN) + 64u;                                       \
+        if (s_ < k) {                                                         \
+            mm_stage_a_auto(a_base, m_row, k, s_,                             \
+                            (a_off & 8192u) ^ ((s_ & 128u) << 6));            \
+        }                                                                     \
+    }                                                                         \
+} while (0)
+#endif  /* MM_SHADOW_EPILOG */
 
 int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                 uint32_t m_a, uint32_t n_a, uint32_t k_a) {
@@ -786,6 +996,15 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
     const uint32_t m_t = m_bands << (MM_MT16 ? 4 : 5);
     const uint32_t n_t = n_blocks << 5;                  /* SM tile N = 32*n_blocks */
 
+#if MM_SHADOW_EPILOG
+    /* Two accumulator parities per warp: slot q = 2*w + p at TMEM row
+     * MM_PAR_ROWS*q (spec 7.1's 512-row TMEM = 8 warps x 2 x 32 rows). q is the
+     * ONLY parity state the walk carries; the base register always names the
+     * parity CURRENTLY being accumulated, which is also the parity the next
+     * epilog reads at literals 0..MM_PAR_ROWS-1. */
+    uint32_t q = w << 1;                                 /* p = 0 for tile 0 */
+    mm_set_tmem_base_q(q);
+#else
     /* Set-once TMEM base: the ONLY inter-warp branch. Warp w's 32-row output
      * region is TMEM rows 32*w..32*w+31; set the base to 32*w once, then the
      * shared body names literal rows 0..31 (gpu_set_tmem_base needs a compile-
@@ -801,6 +1020,7 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
         case 7: gpu_set_tmem_base(224); break;
         default: break;
     }
+#endif
 
     /* Pinned (m,n)-walk state (see the register-discipline note in the header).
      * The (m_row, n_col) SM-tile origin is warp-UNIFORM (uniform bounds and
@@ -854,6 +1074,35 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
      * a_off/b_off advance, so the two can never drift bit-for-bit. */
     const uint32_t a_ph = (((k + 127u) >> 7) & 1u) << 13;   /* (S&1) << 13 */
     const uint32_t b_ph = ((k >> 6) & 1u) << 13;            /* (R&1) << 13 */
+
+#if MM_SHADOW_EPILOG
+    /* SHADOW PROLOGUE (tile 0 only). Every LATER tile enters its body with its
+     * accumulator parity already zeroed and its round-0 TMMA batch already in
+     * the orchestrator FIFO (both enqueued by the predecessor's MM_SHADOW_LAUNCH
+     * — that is what the epilog runs in the shadow of). Tile 0 has no
+     * predecessor, so it is seeded here: zero parity 0, then promote the cold
+     * prologue's staging with the round-0 MM_STAGE_WAIT + BARRIER_vis and issue
+     * batch 0. This is the ONE barrier the walk owes outside the round loop; the
+     * per-tile barrier count is unchanged at 2 per round (see the round-loop
+     * invariant). */
+    mm_tmemz();
+    MM_STAGE_WAIT();
+    __syncthreads();                    /* BARRIER_vis: tile 0 round-0 staging */
+    MM_ISSUE_BATCH(a_off, 16384u + b_off, 0);
+#endif
+
+    /* Epilog call for the current (m_row, n_col) tile: identical in both walk
+     * forms, so it is written once. */
+#if MM_FUSE
+#define MM_EPILOG_CALL()                                                      \
+    mm_epilog_fused(c_base, m_row + (mb << (MM_MT16 ? 4 : 5)),                \
+                    n_col + (nb << 5), n, m_a)
+#else
+#define MM_EPILOG_CALL()                                                      \
+    mm_epilog(c_base + ((m_row + (mb << (MM_MT16 ? 4 : 5))) * n +             \
+                        n_col + (nb << 5) + gpu_lane_id()) * 4u,              \
+              n << 2)
+#endif
 
     for (m_row = 0u; m_row < m; m_row += m_t) {
         for (n_col = 0u; n_col < n; n_col += n_t) {
@@ -969,7 +1218,12 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              * is an engine descriptor enqueued at that point rather than a run
              * of SHSTs. The cross-tile descriptors additionally get the whole
              * epilog (32 TMEMRD + store pairs) as free copy latency before the
-             * next tile's round-0 MM_STAGE_WAIT looks at them. */
+             * next tile's round-0 MM_STAGE_WAIT looks at them -- EXCEPT under
+             * MM_SHADOW_EPILOG, which needs those bytes visible BEFORE the
+             * epilog (that is what its shadow launch reads), so there the wait
+             * and its barrier sit ahead of the epilog and the copy latency
+             * overlaps the tail of this tile's last TMMA batch instead. */
+#if !MM_SHADOW_EPILOG
             mm_tmemz();
             for (uint32_t kb = 0u; kb < k; kb += 64u) {
                 MM_STAGE_WAIT();  /* my round-r copies have landed in SMEM */
@@ -978,16 +1232,18 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                     (a_off ^ ((kb & 128u) << 6)) + ((kb & 64u) << 4);
                 const uint32_t b_cur =
                     16384u + (b_off ^ ((kb & 64u) << 7));
-                MM_TMMA8(a_cur,          b_cur, 0);
-#if !MM_MT16
-                MM_TMMA8(a_cur + 2048u,  b_cur, 16);
-#endif
+                MM_ISSUE_BATCH(a_cur, b_cur, 0);
                 gpu_twait_group(MM_TMMA_BATCH);  /* batch r queued; batch r-1 done */
                 __syncthreads();  /* BARRIER_drain: ALL warps' batch r-1 done */
                 if (kb + 64u < k) {
                     /* NOT the last round: stage THIS tile's next round. B every
                      * round into the other B parity; A on even rounds into the
-                     * other A parity (full line, or half for the ragged tail). */
+                     * other A parity (full line, or half for the ragged tail).
+                     * Written out rather than routed through MM_STAGE_ROUND
+                     * below: the two forms are semantically identical but the
+                     * macro's expansion perturbs -O1's allocation here, and
+                     * this path must stay byte-identical to the pre-
+                     * MM_SHADOW_EPILOG build (verified by objcopy). */
                     mm_stage_b(b_base, n_col, n, kb + 64u,
                                16384u + ((b_off & 8192u) ^ (((kb + 64u) & 64u) << 7)));
                     if ((kb & 64u) == 0u) {
@@ -1019,22 +1275,78 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                 }
             }
 
-#if MM_FUSE
-            mm_epilog_fused(c_base, m_row + (mb << (MM_MT16 ? 4 : 5)),
-                            n_col + (nb << 5), n, m_a);
-#else
-            mm_epilog(c_base + ((m_row + (mb << (MM_MT16 ? 4 : 5))) * n +
-                                n_col + (nb << 5) + gpu_lane_id()) * 4u,
-                      n << 2);
-#endif
+            MM_EPILOG_CALL();
             /* Advance the continuity phase for the next tile: A by S&1 (odd
              * super-strip count flips the A parity sequence), B by R&1 — the
              * same a_ph/b_ph used to build the cross-tile a_dst/b_dst above, so
              * the two sites stay bit-identical. */
             a_off ^= a_ph;
             b_off ^= b_ph;
+#else       /* MM_SHADOW_EPILOG: the ROTATED round loop (see the file header) */
+            /* Tile entry invariant: this tile's parity is zeroed and its
+             * round-0 batch is ALREADY in the FIFO (prologue, or the previous
+             * tile's MM_SHADOW_LAUNCH). The loop body is the SAME six steps in
+             * the same global order as the single-parity form above, merely
+             * re-associated so that "issue batch r+1" is the tail of iteration
+             * r rather than the head of iteration r+1:
+             *     ... T, Bd, S(r+1), W, Bv, I(r+1) | T, Bd, S(r+2), W, Bv, ...
+             * Consequently every WAR/RAW argument in the round-loop invariant
+             * above carries over verbatim (same instructions, same order, same
+             * barrier count of 2 per round). */
+            for (uint32_t kb = 0u; kb + 64u < k; kb += 64u) {
+                gpu_twait_group(MM_TMMA_BATCH); /* batch r queued; batch r-1 done */
+                __syncthreads();  /* BARRIER_drain: ALL warps' batch r-1 done */
+                const uint32_t kn = kb + 64u;
+                MM_STAGE_ROUND(kn);
+                MM_STAGE_WAIT();  /* my round-(r+1) copies have landed in SMEM */
+                __syncthreads();  /* BARRIER_vis: round-(r+1) staging visible */
+                const uint32_t a_cur =
+                    (a_off ^ ((kn & 128u) << 6)) + ((kn & 64u) << 4);
+                const uint32_t b_cur =
+                    16384u + (b_off ^ ((kn & 64u) << 7));
+                MM_ISSUE_BATCH(a_cur, b_cur, 0);
+            }
+            /* Last round's drain barrier (the loop above exits with round R-1's
+             * batch queued), then the cross-tile stage — unchanged in placement
+             * and in its WAR argument. */
+            gpu_twait_group(MM_TMMA_BATCH);
+            __syncthreads();      /* BARRIER_drain: ALL warps' batch R-2 done */
+            uint32_t n_col_next = n_col + n_t;
+            uint32_t m_row_next = m_row;
+            if (n_col_next >= n) { n_col_next = 0u; m_row_next = m_row + m_t; }
+            const uint32_t more = (uint32_t)(m_row_next < m);  /* warp-uniform */
+            if (more != 0u) {
+                mm_stage_round0(a_base, b_base, m_row_next, n_col_next, n, k,
+                                (a_off & 8192u) ^ a_ph,
+                                16384u + ((b_off & 8192u) ^ b_ph));
+                MM_STAGE_WAIT();
+                __syncthreads();  /* BARRIER_vis: NEXT tile's round-0 staging */
+                /* Advance the continuity phase, then launch the next tile into
+                 * the OTHER parity. The base register still names THIS tile's
+                 * parity, so the other one is +MM_PAR_ROWS when the current
+                 * parity is the low half of the warp's 2*MM_PAR_ROWS-row region
+                 * and -MM_PAR_ROWS when it is the high half (the negative form
+                 * resolves through the spec 7.1 wrap-once rule). Both arms are
+                 * selected by the warp-UNIFORM parity bit of q. */
+                a_off ^= a_ph;
+                b_off ^= b_ph;
+                if ((q & 1u) == 0u) {
+                    mm_shadow_launch_hi(a_off, 16384u + b_off);
+                } else {
+                    mm_shadow_launch_lo(a_off, 16384u + b_off);
+                }
+            } else {
+                gpu_twait();      /* final tile: nothing to shadow, full drain */
+            }
+            MM_EPILOG_CALL();     /* reads this tile's parity at literals 0..31 */
+            if (more != 0u) {
+                q ^= 1u;
+                mm_set_tmem_base_q(q);
+            }
+#endif  /* MM_SHADOW_EPILOG */
         }
     }
+#undef MM_EPILOG_CALL
 
     return 0;
 }

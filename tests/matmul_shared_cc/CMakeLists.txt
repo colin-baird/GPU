@@ -68,6 +68,66 @@ if(TARGET matmul_shared_simt_cc_kernel)
         --m=64 --n=64 --k=128)
 endif()
 
+# MM_SHADOW_EPILOG variants: the fused/classic writeback epilog of SM tile N
+# runs in the SHADOW of tile N+1's already-enqueued TMMAs, using the warp's
+# SECOND TMEM accumulator parity (project-plans/deftly-shadowing-egret.md
+# Phase 3). Same source, same results — only the tile-boundary schedule and the
+# TMEM row map differ, so every registered shape must stay bit-exact and the
+# same-warp TMEMRD hazard checker (fatal by default) must stay silent.
+add_gpu_kernel(matmul_shared_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    DEFINES MM_SHADOW_EPILOG=1)
+if(TARGET matmul_shared_shadow_cc_kernel)
+    add_dependencies(matmul_shared_cc_bench matmul_shared_shadow_cc_kernel)
+    add_test(NAME matmul_shared_shadow_w8 COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_shadow_cc_kernel_ELF} --num-warps=8)
+    add_test(NAME matmul_shared_shadow_w4_ragged COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_shadow_cc_kernel_ELF} --num-warps=4
+        --m=64 --n=128 --k=192)
+    # Workload shape (the suite's matmul entry) and the degenerate K=64 shape,
+    # where every round is a last round and the shadow launch is the only
+    # cross-tile overlap the walk has.
+    add_test(NAME matmul_shared_shadow_w8_workload COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_shadow_cc_kernel_ELF} --num-warps=8
+        --m=64 --n=1024 --k=256)
+    add_test(NAME matmul_shared_shadow_w1 COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_shadow_cc_kernel_ELF} --num-warps=1
+        --m=64 --n=64 --k=64)
+endif()
+
+# MM_MT16 + MM_SHADOW_EPILOG: the 16-row sub-tile's parity is +/-16 rows, so
+# the warp region is 32 rows and slot 15 lands at rows 240..255.
+add_gpu_kernel(matmul_shared_mt16_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    DEFINES MM_MT16=1 MM_SHADOW_EPILOG=1)
+if(TARGET matmul_shared_mt16_shadow_cc_kernel)
+    add_dependencies(matmul_shared_cc_bench matmul_shared_mt16_shadow_cc_kernel)
+    add_test(NAME matmul_shared_mt16_shadow_w8 COMMAND matmul_shared_cc_bench --mt16
+        --kernel-elf=${matmul_shared_mt16_shadow_cc_kernel_ELF} --num-warps=8
+        --m=32 --n=256 --k=192)
+    add_test(NAME matmul_shared_mt16_shadow_w4 COMMAND matmul_shared_cc_bench --mt16
+        --kernel-elf=${matmul_shared_mt16_shadow_cc_kernel_ELF} --num-warps=4
+        --m=48 --n=128 --k=128)
+endif()
+
+# MM_SIMT_STAGE + MM_SHADOW_EPILOG: the staging-independence check. The shadow
+# restructure only moves TMEM/TWAIT work, so it must compose with the SIMT
+# staging oracle exactly as it does with the copy-engine path.
+add_gpu_kernel(matmul_shared_simt_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    DEFINES MM_SIMT_STAGE=1 MM_SHADOW_EPILOG=1)
+if(TARGET matmul_shared_simt_shadow_cc_kernel)
+    add_dependencies(matmul_shared_cc_bench matmul_shared_simt_shadow_cc_kernel)
+    add_test(NAME matmul_shared_simt_shadow_w8 COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_simt_shadow_cc_kernel_ELF} --num-warps=8)
+    add_test(NAME matmul_shared_simt_shadow_w4_ragged COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_simt_shadow_cc_kernel_ELF} --num-warps=4
+        --m=64 --n=128 --k=192)
+endif()
+
 # Engine-staged default build: the same warp-count / ragged-tail coverage the
 # oracle variant gets, so the two are compared on identical shapes.
 add_test(NAME matmul_shared_cc_w4_ragged COMMAND matmul_shared_cc_bench

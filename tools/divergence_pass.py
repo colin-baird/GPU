@@ -112,12 +112,14 @@ Algorithm (per the plan's "instrumentation pass" section):
          case is 1 stack entry per nested region (uniform branches never
          touch the stack);
        * a SETRPC->JOIN span exceeding the B-type +-4094-byte reach. The
-         estimate is EXACT: 4 bytes per instruction (`.option norvc`) over
-         every instruction between the SETRPC and its JOIN label, counting
-         the SETRPC / JOIN lines this pass inserts. It omits only assembler
-         padding, so it under-counts (never over-rejects). The assembler's
-         B-fixup overflow is the ultimate backstop; this is an earlier,
-         friendlier error.
+         estimate sums MACHINE WORDS (`_instruction_words`): 4 bytes for an
+         instruction or `.insn`, 8 for the two-word pseudo-instructions
+         (`call`, `la`, and the spill arena's `li gp, <big>`), over every
+         line between the SETRPC and its JOIN label. It omits only
+         assembler padding. THIS IS THE ONLY GUARD -- GAS does not reject
+         an out-of-range `.insn b`; it silently relaxes it into an
+         inverted-funct3 instruction plus a `j`, which assembles cleanly
+         and mis-executes (see B_IMM_MAX_BYTES).
 
   6. `--verify` mode. Re-parses an already-instrumented file and checks
      the structural invariants: every conditional branch is immediately
@@ -198,17 +200,32 @@ RETURN_ADDRESS_REGS = frozenset({"ra", "x1"})
 
 # Span limit. The SETRPC B-imm is a 13-bit signed even offset reaching
 # -4096..+4094 bytes; +4094 bounds a forward SETRPC->JOIN span. The check
-# is EXACT rather than margined: 4 bytes per instruction (`.option norvc`
-# semantics, no compressed insns) counted over every instruction between
-# the SETRPC and its JOIN label -- including the SETRPC / JOIN `.insn`
-# lines this pass itself inserts. It only omits assembler padding
-# (`.align`), which makes the estimate an UNDER-count of the true byte
-# distance, never an over-count, so the pass can never reject code the
-# assembler would accept (beyond the documented 4-bytes-per-instruction
-# assumption). The assembler's B-type fixup-overflow error is the ultimate
-# backstop; this check is just an earlier, friendlier failure.
+# sums the MACHINE WORDS each line occupies (`_instruction_words`): 4 bytes
+# for a real instruction or a `.insn` directive, 8 for the multi-word
+# pseudo-instructions GCC and the spill-interleave pass emit (`call`,
+# `la`/`lla`, and `li` with an immediate outside the 12-bit signed range --
+# the spill arena's `li gp, <big>` form appears on every interleaved spill,
+# so ignoring it under-counts a real kernel badly). Only assembler padding
+# (`.align`) is omitted. This matches the PRE-linker-relaxation layout the
+# assembler itself uses when it decides whether a branch fits, which is the
+# decision this check has to predict; the linker may later shrink `call`s to
+# `jal` and leave the final encoded offset a few percent smaller (measured
+# 3,568 estimated vs 3,456 encoded on the MM_SIMT_STAGE shadow build).
+#
+# THIS CHECK IS THE ONLY GUARD -- the assembler is NOT a backstop. GAS does
+# not reject an out-of-range `.insn b`: it silently applies ordinary branch
+# relaxation, INVERTING the funct3 (0x5 SETRPC -> 0x4, which decodes as
+# `TWAIT 0` in this ISA) and appending a `j` to the far target. The result
+# assembles cleanly and mis-executes -- the armed region is skipped outright.
+# Measured 2026-07-26 on the MM_SHADOW_EPILOG + MM_SIMT_STAGE matmul build
+# (project-plans/deftly-shadowing-egret.md Phase 3), whose whole-walk region
+# crossed 4 KiB. Keep the estimate conservative; a false build failure is a
+# clear message, a missed one is a silent miscompile.
 BYTES_PER_INSTRUCTION = 4
 B_IMM_MAX_BYTES = 4094
+
+# Pseudo-instructions that always expand to two machine words.
+TWO_WORD_MNEMONICS = frozenset({"call", "tail", "la", "lla", "lga"})
 
 # Per the "armed-rpc" v3 reconvergence scheme (spec §2.6): SETRPC only arms
 # a per-warp rpc register; ONLY a genuinely divergent branch pushes, and a
@@ -266,6 +283,36 @@ def _is_instruction_line(text: str) -> bool:
     if s.startswith("."):
         return s.startswith(".insn")
     return True
+
+
+def _instruction_words(text: str) -> int:
+    """Machine words a line occupies, for the SETRPC->JOIN span estimate.
+
+    1 for an ordinary instruction or a `.insn` directive, 2 for the
+    multi-word pseudo-instructions this toolchain emits (`call`/`tail`/`la`,
+    and `li rd, imm` outside the 12-bit signed range, which GAS expands to
+    `lui`+`addi`). A symbol-operand load/store (`lw rd, sym`, no `(base)`)
+    is also two words. Unrecognised forms count as 1 -- the RV32IM base ISA
+    has no other multi-word encodings."""
+    s = text.strip()
+    if not _is_instruction_line(s):
+        return 0
+    if s.startswith("."):
+        return 1
+    mnemonic = s.split(None, 1)[0].lower()
+    if mnemonic in TWO_WORD_MNEMONICS:
+        return 2
+    operands = _operands(s)
+    if mnemonic == "li" and len(operands) == 2:
+        try:
+            value = int(operands[1], 0)
+        except ValueError:
+            return 2
+        return 1 if -2048 <= value <= 2047 else 2
+    if (mnemonic in LOAD_MNEMONICS or mnemonic in STORE_MNEMONICS) and \
+            len(operands) == 2 and "(" not in operands[1]:
+        return 2  # `lw rd, symbol` -> lui + lw
+    return 1
 
 
 # Terminator classification kinds.
@@ -1085,31 +1132,33 @@ class Instrumenter:
         # index in the emitted stream, then bound the distance.
         setrpc_at: dict[str, int] = {}
         join_at: dict[str, int] = {}
-        instr_index = 0
+        word_index = 0
         setrpc_re = SETRPC_RE  # derived from SETRPC_TEMPLATE (single source of truth)
         for line in lines:
             m = setrpc_re.search(line)
             if m:
-                setrpc_at[m.group(1)] = instr_index
+                setrpc_at[m.group(1)] = word_index
             lm = LABEL_RE.match(line)
             if lm and lm.group(1).startswith(".Ldiv_join_"):
-                join_at[lm.group(1)] = instr_index
-            if _is_instruction_line(line):
-                instr_index += 1
+                join_at[lm.group(1)] = word_index
+            word_index += _instruction_words(line)
         for label, s_idx in setrpc_at.items():
             j_idx = join_at.get(label)
             if j_idx is None:
                 continue
-            # Exact byte distance from the SETRPC instruction to its JOIN
-            # label = (# instructions between them, inclusive of inserted
-            # SETRPC/JOIN lines) * 4 bytes. Under-counts only assembler
-            # padding, so it never over-rejects.
+            # Byte distance from the SETRPC instruction to its JOIN label =
+            # (machine words between them, inclusive of the inserted
+            # SETRPC/JOIN lines) * 4 bytes. Omits only assembler padding.
             span_bytes = abs(j_idx - s_idx) * BYTES_PER_INSTRUCTION
             if span_bytes > B_IMM_MAX_BYTES:
                 raise PassError(
                     f"{fn.name}: SETRPC->{label} span is {span_bytes} bytes, "
                     f"over the B-type +-{B_IMM_MAX_BYTES} B reach. Split the "
-                    f"region or shorten the function.")
+                    f"region or shorten the function (out-line straight-line "
+                    f"blocks, or make the arming branch provably uniform so it "
+                    f"is pruned). The assembler will NOT catch this: it "
+                    f"silently relaxes the SETRPC into a different "
+                    f"instruction plus a jump.")
 
 
 # ── File segmentation ──────────────────────────────────────────────────

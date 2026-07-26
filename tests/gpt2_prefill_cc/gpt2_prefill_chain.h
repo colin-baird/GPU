@@ -67,6 +67,12 @@ constexpr uint8_t kFidGelu = 5;
 // ---- options ---------------------------------------------------------------
 struct Options {
     bool real_mode = false;
+    // Run the chain's matmul stages on the MM_SHADOW_EPILOG builds: the fused
+    // writeback epilog of SM tile N executes while the array streams tile
+    // N+1's already-enqueued TMMAs, out of the warp's second TMEM accumulator
+    // parity (project-plans/deftly-shadowing-egret.md). Results must be
+    // bit-identical to the default builds; only the schedule differs.
+    bool shadow_matmul = false;
     uint32_t num_warps = MAX_WARPS;
     uint64_t max_cycles = 200'000'000;
     std::string memory_backend = "fixed";
@@ -83,10 +89,12 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             std::cerr << "Usage: " << argv[0]
                       << " [--real] [--num-warps=N] [--max-cycles=N]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n"
-                      << "         [--artifacts-dir=<dir>]\n";
+                      << "         [--artifacts-dir=<dir>] [--shadow-matmul]\n";
             std::exit(0);
         } else if (arg == "--real") {
             o.real_mode = true;
+        } else if (arg == "--shadow-matmul") {
+            o.shadow_matmul = true;
         } else if (arg.rfind("--num-warps=", 0) == 0) {
             o.num_warps = static_cast<uint32_t>(std::stoul(arg.substr(12), nullptr, 0));
         } else if (arg.rfind("--max-cycles=", 0) == 0) {

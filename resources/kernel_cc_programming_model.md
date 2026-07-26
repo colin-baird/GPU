@@ -1045,6 +1045,61 @@ guarantee between a store and a stream that reads the same words, so the wait
 is what keeps you from overwriting a tile a still-outstanding TMMA is
 streaming.
 
+### 2b. Two accumulator parities: running an epilog in the array's shadow
+
+TMEM is 512 rows (spec §7.1) — twice the accumulator area the recommended
+64×128 matmul tile needs — so a warp can own **two** output regions and
+alternate them per output tile: read tile *N*'s results out of parity `p` while
+the array is already accumulating tile *N+1* into `p^1`. `matmul_shared_kernel.c`
+implements this behind `MM_SHADOW_EPILOG=1`; the three mechanics generalize.
+
+**Address the second parity with a negative row literal, not a second code
+body.** TMEM rows are compile-time literals, so a two-region kernel naively
+needs two copies of every TMEM-touching block — unaffordable in an 8 KB IMEM.
+Instead, keep the base register pointed at the parity you are *accumulating*
+(which is also the one the next epilog *reads*, so the round loop, the `TMEMZ`
+zeroing and the entire epilog keep literals `0..N-1` unchanged), and give only
+the *other* parity an explicit offset: `+N` from a low-half base, `−N` from a
+high-half base. A negative literal is exact — `imm12` is the raw 12-bit field
+and the row resolves as `(base + imm12) & 0xFFF` (spec §2.2) — provided
+`base − N >= 0`. Re-point the base once per tile with a
+`gpu_set_tmem_base` switch indexed by `2*warp + parity`. A *single* relative
+literal cannot serve both parities (it would have to be `−N` from one and `+N`
+from the other), which is why the base moves and the epilog does not.
+
+**Order the readback with a wait-group, not a full drain.** Enqueue the next
+tile's `TMEMZ`s and its first TMMA batch (call the total `G`) *before* the
+epilog, then open the epilog with `gpu_twait_group(G)` instead of
+`gpu_twait()`. Because the orchestrator retires a warp's TMEM writes in issue
+order, `outstanding <= G` can only hold once every op older than that group has
+retired — so the rows you are about to read are committed, while the array
+keeps streaming. The in-flight group writes only the other parity, so the
+§7.1 `UNPREDICTABLE` same-row case never arises. The `TMEMZ`s ride ahead of the
+TMMAs in the same FIFO, so the zeroing needs no wait or barrier of its own.
+Keep the wait *after* the epilog's own per-column bias/scale loads so those DRAM
+loads issue in the wait's shadow. On the final tile there is nothing to enqueue:
+fall back to `gpu_twait()`.
+
+**Watch the SETRPC reach when the kernel grows.** The divergence pass's `SETRPC`
+is a B-type branch, so a reconvergence target more than ±4 KiB from its arming
+site is unencodable, and a big `kernel_main` with a whole-walk uniform region
+(common once the spill-interleave arena makes loop bounds look lane-varying to
+the taint analysis) can cross that. `tools/divergence_pass.py` fails the build
+with an explicit span error; the fix is to out-line straight-line blocks
+(`GPU_NOINLINE`, and keep them branch-free so a callee reached with an RPC
+already armed cannot consume it) or to make the arming branch provably uniform.
+
+**Measured (2026-07-26): this is currently a small LOSS, and the toggle ships
+OFF.** On real GPT-2 prefill the shadowed form cuts `twait_stall_cycles` 17%
+(12.83M → 10.64M) but total cycles rise 0.7% (48.12M → 48.45M), all of it in
+the matmul stages; on the standalone production shapes (`64×2304×768`,
+`64×3072×768`) `twait` falls 45–47% while totals rise 1.3–1.8%. The cause is
+measurable: keeping a second tile resident deepens orchestrator-FIFO occupancy,
+which interleaves the warps' TMMA issue more finely and drops the streamer's
+single-entry **A-tile reuse** from ~58% to ~35%, lengthening `tensor_tile_cycles`
+on a path that is already ~97% array-bound. Use the idiom when the epilog is
+long *and* the array has slack; do not assume it is free.
+
 ### 3. Minimize register pressure — spills coalesce, but only if they qualify
 
 A compiler spill writes `sw reg, off(sp)`. Each lane has its own 1 KB-apart

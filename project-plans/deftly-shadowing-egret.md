@@ -201,7 +201,57 @@ CMake variant list, CTests per combination actually shipped).
   tensor-idle / twait / MUL+SFU-busy deltas. REQUIRE_SPILL_INTERLEAVE must stay
   clean (register pressure is risk 2; a bail fails the build loudly).
 
+**Phase 3 result (2026-07-26): COMPLETE — and the PAUSE POINT (risk 1) FIRED.**
+
+The shadowed epilog is implemented, correct, and **ships default-OFF**:
+`MM_SHADOW_EPILOG=1` builds for classic/MT16/SIMT/fused-plain/gelu/resid, all
+bit-exact (8 new matmul CTests + 2 prefill-synth CTests + real prefill both
+ways, argmax 262), hazard violations 0 everywhere, `=0` `.text` byte-identical
+to pre-change, REQUIRE_SPILL_INTERLEAVE clean, largest shadow ELF 77% of IMEM.
+
+*Parity mechanism as landed* (deviates from the plan's fixed-wrap-immediate
+sketch, which is unsound — the previous parity's displacement alternates in
+SIGN as the base flips, so no single literal serves both): the base register
+always names the parity being ACCUMULATED (round loop, TMEMZ, and epilog keep
+literals 0..31 unchanged — zero epilog duplication); only the tile-boundary
+launch names the other parity (±MM_PAR_ROWS, warp-uniform branch on q&1);
+`mm_set_tmem_base_q()` is a 16-arm literal switch. Negative row literals are
+now a sanctioned §2.2/§7.1 idiom (gpu.h hardware-truth 4).
+
+*Measured outcome:* overlap delivered **0% of the ~10.5M ceiling** — shadow=1
+REGRESSES: real prefill 48.115M → 48.446M (+0.69%), standalone +0.7–2.8%,
+even though `twait` fell 17–53%. Mechanism (measured, not inferred): at 8
+resident warps, cross-warp switching ALREADY hides the per-warp drain; the
+above-floor time in the matmul class is the fused epilogs' own MUL/SFU/issue
+work plus A-staging fetch. Holding a second tile in the orchestrator FIFO
+deepens occupancy (+23–43% fifo-full stalls), interleaves warps' TMMAs more
+finely, and collapses the streamer's SINGLE-ENTRY A-tile reuse 58% → 35%
+(+17k stage-fetch cycles on fc1), landing directly on tile-cycles (~97% of
+total at production shapes). The plan's premise — that the 875k/layer above
+floor is drain serialization — is falsified for the 8-warp regime.
+
+*Recorded levers, in order:* (1) **streamer A-tile buffer depth** (per-warp or
+2-entry) — the concrete hardware prerequisite this measurement exposes for
+same-warp pipelining ever paying; (2) warp specialization (locked decision 4's
+fallback); (3) accept ~48.1M and attack attention/LN instead. USER DECISION.
+
+*Scope additions accepted by the orchestrator:* (a) `divergence_pass.py`
+span-estimate fix — line-counting → machine-WORD counting — after a
+reproduced SILENT MISCOMPILE: GAS relaxes a far `.insn b` SETRPC (>4 KiB) by
+inverting funct3 5→4, which decodes as TWAIT 0, plus an unconditional `j`
+past the bracketed region (all-zero output, no panic). The pass's span check
+now errs high; the false "assembler B-fixup overflow is the backstop"
+docstring corrected; 18/18 pass tests; no false positive across the repo.
+(b) `--shadow-matmul` prefill-chain plumbing (the only bit-exact gate for the
+fused shadow ELFs). *Deliberate duplication recorded:* the non-shadow round
+loop keeps its staging inline — consolidating through the shared macro
+perturbs -O1 allocation and breaks `=0` byte-identity (comment in kernel).
+
 ### Phase 4 — flagship propagation + default flip
+**NOT EXECUTED — obviated by the Phase-3 pause point.** The flip condition
+("iff every bench holds") is decisively unmet; the fused shadow ELFs exist
+and stay gated by the synth-chain CTests as regression armor. Real-mode
+decode gates for shadow=1 are moot while the toggle is off.
 Rebuild the fused ELF variants with `MM_SHADOW_EPILOG`; real GPT-2 gates: prefill
 logits bit-exact (argmax 262), decode-step 111 stage gates + 32-step trace exact;
 perf capture fixed + dramsim3. Flip the toggle default if and only if every bench

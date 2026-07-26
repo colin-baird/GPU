@@ -93,6 +93,25 @@ add_gpu_kernel(matmul_fused_resid_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
     DEFINES MM_FUSE=3)
 
+# MM_SHADOW_EPILOG builds of the same three fused variants: the requant/GELU/
+# residual epilog of SM tile N runs while the array streams tile N+1's
+# already-enqueued TMMAs, out of the warp's second TMEM accumulator parity
+# (project-plans/deftly-shadowing-egret.md Phase 3). Selected by the bench's
+# --shadow-matmul; results are bit-identical by contract, so the synth chain
+# gate below is a direct A/B on the whole fused chain.
+add_gpu_kernel(matmul_fused_plain_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=1 MM_SHADOW_EPILOG=1)
+add_gpu_kernel(matmul_fused_gelu_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=2 MM_SHADOW_EPILOG=1)
+add_gpu_kernel(matmul_fused_resid_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=3 MM_SHADOW_EPILOG=1)
+
 # The bench reuses the same six block-stage ELFs as gpt2_block_cc, plus the two
 # synth variants above. It builds only when every required kernel target exists
 # (a weights-free checkout still configures cleanly; --real SKIPs at runtime).
@@ -101,7 +120,10 @@ set(_gpt2_prefill_needed
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel
     resid_add16_cc_kernel layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
     matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
-    matmul_fused_resid_cc_kernel matmul_shared_mt16_cc_kernel)
+    matmul_fused_resid_cc_kernel matmul_shared_mt16_cc_kernel
+    matmul_shared_shadow_cc_kernel matmul_shared_mt16_shadow_cc_kernel
+    matmul_fused_plain_shadow_cc_kernel matmul_fused_gelu_shadow_cc_kernel
+    matmul_fused_resid_shadow_cc_kernel)
 set(_gpt2_prefill_ok TRUE)
 foreach(_t ${_gpt2_prefill_needed})
     if(NOT TARGET ${_t})
@@ -131,6 +153,11 @@ if(_gpt2_prefill_ok)
         MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
         MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
         MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
+        MATMUL_SHARED_SHADOW_ELF="${matmul_shared_shadow_cc_kernel_ELF}"
+        MATMUL_MT16_SHADOW_ELF="${matmul_shared_mt16_shadow_cc_kernel_ELF}"
+        MATMUL_FUSED_PLAIN_SHADOW_ELF="${matmul_fused_plain_shadow_cc_kernel_ELF}"
+        MATMUL_FUSED_GELU_SHADOW_ELF="${matmul_fused_gelu_shadow_cc_kernel_ELF}"
+        MATMUL_FUSED_RESID_SHADOW_ELF="${matmul_fused_resid_shadow_cc_kernel_ELF}"
         SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
         GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
@@ -145,6 +172,15 @@ if(_gpt2_prefill_ok)
     # warps -> n_blocks 2 vs 4).
     add_test(NAME gpt2_prefill_cc_synth COMMAND gpt2_prefill_cc_bench)
     add_test(NAME gpt2_prefill_cc_synth_w2 COMMAND gpt2_prefill_cc_bench --num-warps=2)
+
+    # Same synthetic chain on the MM_SHADOW_EPILOG matmul builds — the only
+    # always-run bit-exactness gate on the fused shadow variants (MM_FUSE 1/2/3
+    # end to end plus the classic lm_head), and the one that proves the parity
+    # flip survives 20+ launches per layer. The same-warp TMEMRD hazard checker
+    # is fatal by default, so a mis-timed shadow readback aborts the run.
+    add_test(NAME gpt2_prefill_cc_synth_shadow COMMAND gpt2_prefill_cc_bench --shadow-matmul)
+    add_test(NAME gpt2_prefill_cc_synth_shadow_w2 COMMAND gpt2_prefill_cc_bench
+             --shadow-matmul --num-warps=2)
 
     # Real 12-layer prefill: opt-in, SKIPs (exit 77) without models/gpt2/artifacts/.
     # Generous timeout (the 50304-wide lm_head is the single biggest matmul).

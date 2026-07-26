@@ -55,7 +55,7 @@
  *      sec 9.1).
  *   4. TMEM rows are BASE-RELATIVE LITERALS. `row` in every gpu_tmem-family/
  *      gpu_tmma_lo/gpu_tmma_hi call below must still be a COMPILE-TIME LITERAL
- *      (0..2047 — the assembler bounds .insn i immediates to the signed
+ *      (-2048..2047 — the assembler bounds .insn i immediates to the signed
  *      I-type range; thresholds >= the FIFO depth never stall anyway) — it
  *      is encoded directly into the instruction's 12-bit
  *      immediate field, so it cannot be computed at runtime from a variable.
@@ -74,6 +74,12 @@
  *      wraps ONCE on (base + row) and then sweeps effective_row + i with no
  *      re-wrap — rows past the last silently clamp (out-of-range write dropped,
  *      read zero), exactly as an oversized literal behaved before.
+ *      A NEGATIVE literal is legal and exact: the encoded imm12 is the raw
+ *      12-bit field, so `row = -k` resolves to `(base - k) & 0xFFF`. That is
+ *      how a kernel names a SECOND per-warp region below its base without
+ *      duplicating the body for both regions (matmul_shared_kernel.c's
+ *      MM_SHADOW_EPILOG parity idiom). Keep `base - k >= 0` or the wrap lands
+ *      near row 4095 and the clamp drops the access.
  *
  *      Because per-warp output regions need distinct TMEM rows but the row can't
  *      be computed from `gpu_warp_id()`, the SET-ONCE idiom replaces the old
