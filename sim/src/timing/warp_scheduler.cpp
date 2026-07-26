@@ -328,8 +328,9 @@ void WarpScheduler::evaluate() {
         }
 
         // TWAIT gate (spec sec 2.5, 4.3): a per-warp issue-stage gate on the
-        // warp's OWN outstanding-tensor counter, distinct from the TMEMRD
-        // interlock above. decoded.imm is the UNSIGNED 12-bit wait threshold
+        // warp's OWN outstanding-tensor counter — the sole hardware ordering
+        // mechanism for same-warp TMEM readback since the auto-interlock's
+        // deletion. decoded.imm is the UNSIGNED 12-bit wait threshold
         // (wait_group(N), spec sec 2.5): the warp is held while its own
         // outstanding-tensor counter is strictly greater than the threshold,
         // and issues once the counter is <= threshold. imm == 0 is the

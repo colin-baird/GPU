@@ -292,8 +292,12 @@ def _instruction_words(text: str) -> int:
     multi-word pseudo-instructions this toolchain emits (`call`/`tail`/`la`,
     and `li rd, imm` outside the 12-bit signed range, which GAS expands to
     `lui`+`addi`). A symbol-operand load/store (`lw rd, sym`, no `(base)`)
-    is also two words. Unrecognised forms count as 1 -- the RV32IM base ISA
-    has no other multi-word encodings."""
+    is also two words. Unrecognised forms count as 1. Known latent gaps,
+    both currently inert (verified against every generated .s in the repo:
+    only `call` appears multi-word today): the 3-operand store pseudo
+    `sw rs2, sym, rt` is not recognised, and data directives (.zero/.word/
+    .string) would count as 0 if they ever appeared inside .text.
+    TODO(egret-P5): extend if either form ever shows up in a span check."""
     s = text.strip()
     if not _is_instruction_line(s):
         return 0

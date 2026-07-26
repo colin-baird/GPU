@@ -148,7 +148,7 @@ TEST_CASE("Scoreboard: tensor counter increment invisible until commit",
     Scoreboard sb;
 
     // A staged increment must not be visible to the current-value reader
-    // (the scheduler's TMEMRD-interlock / TWAIT gate) until the cycle
+    // (the scheduler's TWAIT gate) until the cycle
     // boundary. If increment mutated committed state directly, the pre-commit
     // REQUIRE below would read 1 and fail.
     sb.seed_next();

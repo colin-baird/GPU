@@ -683,8 +683,9 @@ longer preempts (it buffers in its completion FIFO instead).
 
 ## Group E — Tensor orchestrator
 
-Derived from §4.6.1 (the pinned timing constants and the `TMEMLD`/`TMEMZ`
-ordering rule), §2.2/§2.2.1 (`TMMA`/`TMEMRD`/`TMEMZ` semantics), §2.5/§4.3/§8
+Derived from §4.6.1 (the operand staging buffer, the pinned timing constants,
+and the `TMEMLD`/`TMEMZ` ordering rule), §2.2/§2.2.1
+(`TMMA`/`TMEMRD`/`TMEMZ` semantics), §2.5/§4.3/§8
 (`TWAIT`/`TMEMRD` counter gates, the double-buffered scoreboard's decrement
 visibility), and §5.7 (the SMEM-streamer ownership handshake). Config:
 `tensor_array_dim = 16`, `tensor_fifo_depth = 16` (an explicit override of the 128 default, chosen so the traces exercise the occupancy gate; `tensor_array_dim` is the default, §3),
@@ -695,16 +696,45 @@ above alone, without reading `tensor_unit.cpp`. Two sub-cycle links in the
 chain are not pinned to the cycle by spec prose alone and are flagged before
 being fixed to a choice (see the callouts inline and
 [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator)):
-(1) whether the tensor orchestrator's own FIFO-accept cycle is also the
-earliest cycle its internal SMEM-request/scheduling logic can observe that
-entry (an intra-unit question the cross-*stage* discipline of §11 doesn't
-by itself pin), and (2) whether "the cycle after the grant commits" (§4.6.1)
-counts one or two registered hops from the request condition to the stream
-actually starting. Both were fixed to the two-hop / same-pass reading below
-and cross-checked against the simulator via `sim/tests/test_reference_traces.cpp`
-(Group E, `[reftrace][tensor]`) — see the resolution note.
 
-### E1 — Single TMMA from idle: weight/activation/completion identity *(exact)*
+- **Flag E-a — request visibility.** Whether the tensor orchestrator's own
+  FIFO-accept cycle is also the earliest cycle its internal SMEM-request /
+  fill-scheduling logic can observe that entry (an intra-unit question the
+  cross-*stage* discipline of §11 doesn't by itself pin).
+- **Flag E-b — accept → grant → fill-start hop count.** §5.7 pins the *width*
+  of the streamer's ownership window ("one acquire cycle plus 2–4 fetch cycles
+  per tile") but not its absolute placement: whether the counted acquire cycle
+  is the cycle the grant is *staged* (one registered hop from the request
+  condition to the first bank-row fetch) or the cycle it is first *committed*
+  (two hops). Either reading alone shifts every absolute number in E1/E5/E6
+  by one cycle.
+
+**The two flags are not independently observable.** Each shifts the chain by
+one cycle, and they shift it in *opposite* directions: a late request (E-a
+reading 2) combined with a one-hop grant→fetch (E-b reading 1) lands on the
+same cycle as the same-pass / two-hop pair chosen here. What E1's completion
+cycle pins is therefore only their **sum** — `FIFO accept → first bank-row
+fetch = 2 registered hops` — plus the separately-derived `last fetch →
+weight-stream start = 1`. A trace that matches E1 exactly still says nothing
+about which of those two cycles belongs to FIFO visibility and which to the
+grant register.
+
+Both are fixed to the same-pass / two-hop reading below and cross-checked
+against the simulator via `sim/tests/test_reference_traces.cpp` (Group E,
+`[reftrace][tensor]`) — see the resolution note.
+
+**Post-staging-buffer re-derivation (honesty note).** E1, E5's concrete
+instantiation, and E6 were originally derived against a §4.6.1 in which the
+array streamed **directly** from the scratchpad and "streams start the cycle
+after the grant commits"; that sentence no longer exists in the spec. They
+were re-derived against the current §4.6.1 operand staging buffer and §5.7
+fill-window ownership contract. Unlike the original pass, this re-derivation
+was **not blind** — the corresponding test assertions already existed — so it
+is weaker evidence than a first-derivation match, and the resolution note
+records it as such. Everything the flags above admit is still stated as a
+choice, not as a measurement.
+
+### E1 — Single TMMA from idle: fill, weight/activation, completion identity *(exact, two flagged hops)*
 
 Let `S` be the cycle the weight stream begins (idle array — no scheduled
 entry ahead of it). §4.6.1's pinned formulas (`a_start = S+1`,
@@ -721,30 +751,83 @@ Setting `S = 0` reproduces the spec's own worked idle-array example verbatim
 just §4.6.1's identity restated symbolically, independent of how `S` itself
 is reached upstream (that's E-follow-on below).
 
-**Concrete instantiation (ties `S` to a full-pipeline issue cycle).** For a
-clean single-warp launch (P1), `TMMA` issues at scheduler cycle `T = 3`.
-`TMMA` completes operand collection in the same 1 cycle as any other op
-(§4.4 — no third GPRF port, no extra opcoll cycle), so by P2's generic
-`issue → opcoll → unit-input` offset, the orchestrator accepts it into the
-FIFO at `A = T + 2 = 5`. From an idle SM, `SharedMemoryUnit` is trivially
-committed-busy-false, so the SMEM-ownership request condition (§5.7:
-"committed-busy false AND an op needs SMEM") is true the same cycle the op
-is accepted — **FLAGGED**: this equates "FIFO-accept cycle" with "earliest
-cycle the orchestrator's own request logic can see the entry," an intra-unit
-sequencing detail §11's cross-*stage* discipline doesn't separately pin.
-Then (§5.7's "one cycle to acquire" REGISTERED grant, §4.6.1's "streams
-start the cycle after the grant commits" — **FLAGGED**, see the Group E
-preamble): grant visible at `A+1 = 6`; weight-stream start `S = A+2 = 7`.
+**Concrete instantiation (ties `S` to a full-pipeline issue cycle).** Seven
+hops, each tied to a spec sentence; the two the prose does not pin are
+flagged.
+
+1. **Issue (P1).** Clean single-warp launch: `TMMA` issues at scheduler cycle
+   `T = 3`.
+2. **Accept (§4.4, P2).** `TMMA` completes operand collection in the same
+   1 cycle as any other op (no third GPRF port, no extra opcoll cycle), so by
+   P2's generic `issue → opcoll → unit-input` offset the orchestrator accepts
+   it into the FIFO at `A = T + 2 = 5`.
+3. **Request (§5.7).** The streamer "requests the grant only when it has a
+   fill to run (or a `TMEMLD` burst to issue)" and, before asserting it,
+   "reads the `SharedMemoryUnit`'s **committed** stream-port-busy state
+   (`current_stream_port_busy()`)". From an idle SM that predicate is
+   trivially false, so the request condition is first true the same cycle the
+   op is accepted: `X = A = 5`. **FLAGGED (E-a)** — this equates the
+   FIFO-accept cycle with the earliest cycle the orchestrator's own fill logic
+   can see the entry, an intra-unit sequencing detail §11's cross-*stage*
+   discipline doesn't separately pin.
+4. **Grant (§5.7).** A REGISTERED grant (`Reg<bool>`, "one cycle to acquire,
+   one cycle to release"): staged during `X`, committed (readable) at
+   `X + 1 = 6`. §5.7's COMBINATIONAL backward acquire wire
+   (`next_smem_acquire`) closes the one-cycle acquisition race during the
+   evaluate of `X` itself and costs no cycle.
+5. **Fill (§4.6.1, operand staging buffer).** The array is *not* fed from the
+   scratchpad: the streamer fills the buffer with "aligned bank-row reads" of
+   `shared_mem_banks × 4` = 128 B, "a contiguous 256 B tile at a bank-row-aligned
+   base is exactly **2** such reads", and "A and B are fetched on **separate
+   cycles**, never concurrently". This is a cold start — no activation tile is
+   resident, so the A-reuse rule does not fire — giving a **4-cycle fill**.
+   Placing the first fetch on the cycle after the grant commits: fetches at
+   `7, 8, 9, 10`. **FLAGGED (E-b)** — §5.7's "one acquire cycle plus 2–4 fetch
+   cycles per tile" pins the window's width (5 for a cold pair) but not
+   whether the counted acquire cycle is `X` (fetches `6..9`) or `X+1`
+   (fetches `7..10`); this reference takes the two-hop reading, the same hop
+   count the pre-buffer revision of this scenario used for grant → stream
+   start.
+6. **Stream start — the start gate (§4.6.1).** "A `TMMA`'s weight stream may
+   only **begin** once **both** of its operands are fully resident in the
+   buffer." The last fetch retires at the end of cycle 10, so full residency
+   is committed state from 11 (§11 Principle 7's registered read):
+   `S = 11`. (A forwarding path letting the array consume a row on the cycle
+   its fetch retires would give `S = 10`; §4.6.1 offers none, and its framing
+   of the fill as a *start gate* rather than a mid-stream stall reads as a
+   residency test, not a bypass.)
+7. **Array and completion (§4.6.1, pinned).** Unchanged by the buffer — the
+   symbolic identity above applies from `S`.
 
 ```
-S = T + 4 = 7
-weight stream:     7  .. 22
-activation stream:  8  .. 23
-completion:        S + 33 = 40
+T = 3        TMMA scheduler-issue (P1)
+A = 5        orchestrator FIFO accept (P2)
+X = 5        SMEM grant requested (fill pending, read ports free)  [FLAG E-a]
+6            grant committed
+7  .. 10     staging fill: 4 aligned bank-row fetches (A: 2, B: 2) [FLAG E-b]
+S = 11       weight-stream start (both operands resident)
+11 .. 26     weight stream
+12 .. 27     activation stream (a_start = S+1)
+44           completion: S + 33
 ```
 
-**Observable:** `total_mma_completion_cycle == 40` for `{TMMA_LO; TWAIT; ECALL}`
-issued from a clean single-warp launch.
+So `S = T + 8` and completion `= T + 41 = 44`. The staging buffer costs this
+scenario exactly the cold pair's **4 fetch cycles** against the pre-buffer
+chain (`S = T + 4`, completion 40); no other term in the identity moves.
+The completion cycle pins the composite `accept → first fetch = 2` and
+`last fetch → S = 1`, not the internal split flags E-a and E-b argue over
+(§ Group E preamble).
+
+*Corollary (not an observable of this program).* An A-reuse hit halves the
+fill to 2 fetches (§4.6.1), which would move a cold-array op's start to
+`S = 9` and its completion to 42. A single-`TMMA` program can never hit it
+(nothing is resident at launch), and a second `TMMA` is governed by E2's
+back-to-back weight-stream cadence rather than by its own fill, so this is
+recorded as arithmetic, not as a claim.
+
+**Observable:** the `TMMA`'s completion cycle — the cycle `tensor_mma_count`
+increments — is **44** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
+single-warp launch.
 
 ### E2 — Back-to-back TMMA pair: steady-state +16 *(exact, relative)*
 
@@ -847,9 +930,10 @@ following cycle, `C + 2`; its own unit-accept (2-operand ALU op, P2) is
 `C + 2 + 2 = C + 4`.
 
 **Concrete instantiation** (`{TMMA_LO; TWAIT; ADDI; ECALL}`, single warp,
-clean launch): `C = 40` (E1, unperturbed — `TWAIT`/`ADDI` don't touch SMEM
-or the tensor FIFO, so the preceding `TMMA`'s own schedule is unaffected by
-what follows it in the program). The `ADDI`'s stamped `issue_cycle = 44 = C+4`.
+clean launch): `C = 44` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
+nor enter the tensor FIFO, so they perturb neither the preceding `TMMA`'s
+staging fill nor its array schedule). The `ADDI`'s stamped
+`issue_cycle = 48 = C+4`.
 
 **Observable:** the first independent instruction after `TWAIT` has stamped
 `issue_cycle == completion + 4`. (Directly corroborates the dedicated tensor
@@ -857,46 +941,67 @@ suite's `twait_release_cycle == completion + 1` convention — E5 just carries
 that one cycle further through an ordinary dependent ALU op to get an
 arbiter-observable number.)
 
-### E6 — SMEM ownership: grant, stream-start, and release-at-stream-end *(exact, one flagged hop)*
+### E6 — SMEM ownership: grant, the fill window, and release-before-the-stream *(exact, one flagged hop)*
 
 Three separate claims, all from §5.7/§4.6.1:
 
-1. **Grant.** "The streamer requests ownership and waits... it reads the
-   `SharedMemoryUnit`'s committed busy state... before asserting the grant"
-   — a REGISTERED, one-cycle-to-acquire `Reg<bool>`. Given the request
-   condition (`SharedMemoryUnit` committed-busy false AND an op needs SMEM)
-   first true at cycle `X`: grant visible (current) at `X+1`.
-2. **Stream start.** §4.6.1: "streams start the cycle after the grant
-   commits" — read as a *second* registered hop from the grant becoming
-   visible: `S = (X+1) + 1 = X+2`. **FLAGGED**: spec prose alone doesn't
-   fully rule out reading "commits" and "asserts" as the same event (which
-   would put `S = X+1` instead, folding the two hops into one) — see the
-   Group E preamble.
-3. **Release.** Ownership is scoped to "any stream or `TMEMLD` burst
-   active" (§4.6.1/§5.7), and the drain phase after the last activation
-   read touches only TMEM, not SMEM — so ownership covers the *stream
-   window*, not full completion: `[S, S + array_dim]` (weight ∪ activation,
-   using E1's `array_dim = 16` window `[S, S+16]`), releasing (grant
-   de-asserts) the cycle after the last activation read, `S + array_dim + 1
-   = S + 17` — **16 cycles before** the op's own completion at `S + 33`
-   (E1). This is a direct consequence of E1's per-op window identity, not a
-   new primitive.
+1. **Grant.** "The streamer requests ownership and waits for any in-flight
+   `SharedMemoryUnit` access **that occupies the read ports** to finish
+   draining — it reads the `SharedMemoryUnit`'s **committed**
+   stream-port-busy state (`current_stream_port_busy()`)... before asserting
+   the grant" — a REGISTERED `Reg<bool>`, "one cycle to acquire, one cycle to
+   release". Given the request condition (a staging fill or `TMEMLD` burst
+   pending AND committed stream-port-busy false) first true at cycle `X`:
+   grant committed (readable) at `X+1`. No `SHLD` can pop underneath the
+   handoff on cycle `X`, because §5.7's COMBINATIONAL backward acquire wire
+   (`next_smem_acquire`) is ORed into the `SharedMemoryUnit`'s load-pop gate
+   during that same evaluate — an arbitration tie-break, not a cycle.
+2. **What the grant covers: the fill, not the tile.** §5.7: "the streamer
+   requests the grant only when it has a fill to run (or a `TMEMLD` burst to
+   issue) and releases it as soon as that fill's last bank-row read retires —
+   it does **not** hold the grant while a tile streams into the array",
+   quantified in the same paragraph as "one acquire cycle plus 2–4 fetch
+   cycles per tile". With E1's cold 4-fetch fill at `X+2 .. X+5`, the grant
+   is held over `[X+1, X+5]` — **5 cycles** — and de-asserts (reads false)
+   at `X+6`. **FLAGGED**: this is E1's flag E-b and nothing more — reading
+   the counted acquire cycle as the *staging* cycle instead would place the
+   identical 5-cycle window at `[X, X+4]`. The window's **width** is pinned
+   either way; only its placement is not.
+3. **Release lands before the stream, not after it.** Because the array is
+   fed from the staging buffer, ownership ends at fill end — which by E1's
+   start gate is the cycle the weight stream *begins*. The whole
+   `[S, S+33]` array + drain interval therefore runs with the scratchpad read
+   ports free, and a queued `SHLD` waits at most one fill window rather than
+   a tile period: §5.7's "`SHLD` starvation under a tensor stream is
+   therefore **no longer a characteristic of the design**". Consecutive fills
+   that become startable back-to-back keep the grant without yielding (§5.7),
+   so the bound is one fill *run*, not one fill.
 
 **Concrete instantiation** (single `TMMA` from idle, `T = 3`): `X = A = 5`
-(E1) → grant visible `6` → `S = 7` → weight `7..22`, activation `8..23` →
-release `24` → completion `40` (E1). Ownership is held for exactly 18
-cycles (`7..24` inclusive of both the acquire cycle and the release cycle) —
-consistent with `test_smem_stream_arbitration.cpp`'s independently-measured
-`tensor_stream_smem_blocked_cycles == 18` for one tile, which that file's own
-comment already flags as "the precise +0/+1 registration detail... not
-pinned to the cycle by the spec text alone."
+(E1) → grant committed `6` → fill fetches `7..10` → release `11`, the same
+cycle the weight stream starts → weight `11..26`, activation `12..27` →
+completion `44` (E1). Ownership is held for exactly **5** cycles (`6..10`),
+against a 33-cycle array latency and a 16-cycle steady-state tile period —
+where the pre-buffer design held it for the whole `array_dim + 1 = 17`-cycle
+stream window.
+
+**Reconciliation with the simulator.** `test_smem_stream_arbitration.cpp`
+independently measures `tensor_stream_smem_blocked_cycles == 5` for one tile
+("SMEM releases at fill end — one tile's grant window is the fill window,
+not the stream window"), and that file's own comment decomposes the 5 exactly
+as this derivation does: "1 cycle to stage the grant (the REGISTERED acquire)
+plus 4 bank-row fetches for a cold tile pair". The agreement corroborates the
+fetch count and the release rule but says nothing about flag E-b, which
+shifts the window without changing its width — the absolute placement is
+pinned only by E1's completion cycle. The same file's fetch-accounting case
+corroborates claim 3's no-yield clause from the other side: a second `TMMA`
+against the *same* activation tile adds 2 fetches rather than 4 (7 grant
+cycles total, one uninterrupted window), and a distinct-A pair strictly more.
 
 **Observable:** a queued `SHLD` retires strictly before the owning `TMMA`'s
-own completion (already validated by `test_smem_stream_arbitration.cpp`'s
-"SMEM releases at stream end" test — not re-added here); the E1 concrete
-completion cycle (40) independently corroborates the grant/stream-start hop
-count assumed above, since E1 matched the simulator exactly on first
-derivation (see the resolution note).
+own completion (already validated by the `test_smem_stream_arbitration.cpp`
+case named above — not re-added here), and the grant window is
+`1 + fetch_cycles` rather than `array_dim + 1`.
 
 ---
 
@@ -1404,12 +1509,13 @@ exact `TimingModel::tick()` order). Groups A, B, D matched the reference with
 **no divergence**. The memory harness **corrected the reference's P5 fill-region
 edge accounting by one cycle** (and surfaced one test-only address-aliasing
 artifact) — see [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
-Group E's three absolute-cycle cases (E1/E4/E5) also matched **with no
-divergence on first derivation** — including the two flagged sub-cycle hops
-(the FIFO-accept/SMEM-request intra-unit timing and the "cycle after the
-grant commits" two-hop reading) — so both flags are downgraded to "resolved
-by measurement" rather than left open; see the resolution note. Highlights,
-with measured actuals:
+Group E's three absolute-cycle cases (E1/E4/E5) match, including the two
+flagged sub-cycle hops (the FIFO-accept/SMEM-request intra-unit timing and
+the accept→grant→fill-start two-hop reading). Their absolute numbers moved
+by the staging buffer's cold 4-cycle fill (`C` 40 → **44**) and were
+**re-derived after** that change rather than blind, so the flags are recorded
+as "consistent with the simulator" rather than resolved by it; see the
+resolution note. Highlights, with measured actuals:
 
 | Check | Reference | Measured | Verdict |
 |---|---|---|---|
@@ -1433,9 +1539,9 @@ with measured actuals:
 | C3 fully-scattered cadence (first→last line) | 31 (1 cmd/cyc) | 31 | ✅ |
 | C5 store hit: write-through, no gather wb | yes | yes | ✅ |
 | C6 5th miss stalls `MSHR_FULL`; reads | yes; 5 | yes; 5 | ✅ |
-| E1 single-TMMA completion from idle (`T=3`) | 40 | 40 | ✅ exact |
-| E4 `TMEMRD` unit-accept / commit-issue offset | `C+3`; 1 | `C+3`=43; 1 | ✅ |
-| E5 first post-`TWAIT` dependent issue | `C+4` | `C+4`=44 | ✅ |
+| E1 single-TMMA completion from idle (`T=3`) | 44 | 44 | ✅ exact (re-derived post-staging-buffer — see resolution 8) |
+| E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / commit-issue offset | `C+4`; 1 | `C+4`=48; 1 | ✅ |
+| E5 first post-`TWAIT` dependent issue | `C+4` | `C+4`=48 | ✅ |
 
 Group-C structural facts and D2 are asserted by the pre-existing suite (all
 green): `test_cache` (coalesced-hit 32-slot fill, MSHR exhaustion, write-ack pin
@@ -1474,9 +1580,9 @@ counters are cited only where a scenario calls them out.
 | D2 | `fixed_writeback_preempted_cycles≥1`; `total_cycles` +1; frozen-cycle issue gap |
 | E1 | absolute `TMMA` completion cycle from idle (`tensor_mma_count` delta) |
 | E2, E3 | relative completion spacing/identity — covered by the dedicated tensor suite, not re-added here |
-| E4 | `TMEMRD` stamped `issue_cycle` (= completion+3); `commit_cycle - issue_cycle` (ordinary ALU offset) |
+| E4 | `TMEMRD` stamped `issue_cycle` ((a) `TMMA_issue+3`, ungated; (b) completion+4 behind the `TWAIT` drain); `commit_cycle - issue_cycle` (ordinary ALU offset) |
 | E5 | first post-`TWAIT` dependent op's stamped `issue_cycle` (= completion+4) |
-| E6 | SMEM grant/release timing — covered by the dedicated `test_smem_stream_arbitration.cpp` suite, not re-added here |
+| E6 | SMEM grant/fill-window timing (`tensor_stream_smem_blocked_cycles`) — covered by the dedicated `test_smem_stream_arbitration.cpp` suite, not re-added here |
 
 ---
 
@@ -1571,25 +1677,45 @@ reference **fixed a choice**. Status after running the comparison:
    `test_cache_mshr_merging` ("MSHRFile slot freed this cycle not reusable until
    next") pins the registered free→reuse `+1`.
 8. **Tensor orchestrator: FIFO-accept/SMEM-request intra-unit timing, and the
-   grant→stream-start hop count (E1/E6).** **RESOLVED — matched on first
-   derivation, no correction needed.** Two links in the E1/E6 chain were
-   flagged before measurement: (a) whether the orchestrator's own
-   SMEM-request logic can observe a FIFO entry the same cycle `accept()`
-   pushes it, or only from the following (registered-FIFO-visible) cycle,
-   and (b) whether "streams start the cycle after the grant commits"
-   (§4.6.1) is one registered hop from the request condition or two. The
-   reference fixed both to the "same intra-unit pass" / "two hops" reading
-   (§ Group E preamble) and derived a single concrete number — `TMMA`
-   completion `== 40` for a clean single-warp launch (`T=3`) — that
-   depends on **both** flagged choices simultaneously (a one-hop or
-   next-cycle-visible reading would each shift the answer). `sim/tests/
-   test_reference_traces.cpp`'s `RefTrace E1` measured exactly **40** with
-   no adjustment, and `RefTrace E4`/`E5` (which chain off the same `C=40`)
-   also matched exactly. Because a wrong choice on either flagged hop would
-   have produced a different number and the measurement lines up exactly,
-   both flags are downgraded from "open ambiguity" to "resolved by
-   measurement" — matching how P5's flagged edges were resolved by the
-   memory harness (items 2/3 above), not asserted from source inspection.
+   accept→grant→fill-start hop count (E1/E6).** **MATCHED — but re-derived
+   after the fact once, so held at "consistent" rather than "resolved by
+   measurement".** Two links in the E1/E6 chain are flagged: (E-a) whether
+   the orchestrator's own SMEM-request/fill logic can observe a FIFO entry
+   the same cycle `accept()` pushes it, or only from the following
+   (registered-FIFO-visible) cycle, and (E-b) whether the acquire cycle §5.7
+   counts in the ownership window is the cycle the grant is staged (one
+   registered hop to the first bank-row fetch) or the cycle it is committed
+   (two hops). The reference fixes both to the "same intra-unit pass" /
+   "two hops" reading (§ Group E preamble). Note what a matching completion
+   cycle can and cannot settle: the two flags shift the chain in opposite
+   directions, so only their **sum** — `FIFO accept → first bank-row fetch =
+   2 registered hops` — is observable. The split between them stays open.
+
+   *History, stated plainly because the doc's clean-room rule requires it.*
+   The original derivation predated the operand staging buffer: the array
+   streamed straight from the scratchpad, the flagged hop was
+   grant→*stream*-start (spec text at the time: "streams start the cycle
+   after the grant commits", since deleted), and the derived completion was
+   **40**, which `sim/tests/test_reference_traces.cpp`'s `RefTrace E1`
+   measured exactly, blind and with no adjustment. The staging buffer
+   (§4.6.1) then inserted a 4-cycle cold fill ahead of the stream and moved
+   ownership to the fill window (§5.7), so E1/E5/E6 were **re-derived**
+   against the current spec text: fill `7..10`, `S = 11`, completion
+   **44** — which is what `RefTrace E1` asserts today, with `RefTrace E2`/`E3`
+   (doc E4/E5) chaining off the same `C` at `C+4 = 48`. That agreement is
+   real but was *not* obtained blind, so flags E-a and E-b are recorded as
+   **consistent with the simulator**, not as independently resolved by it;
+   the original blind match on the pre-buffer chain remains the stronger
+   evidence for the hop count itself, which the re-derivation carries over
+   unchanged. E6's `tensor_stream_smem_blocked_cycles == 5` cross-check is
+   invariant to E-b (it pins the window's width, not its placement). A second,
+   unit-level arm's-length corroborator exists for the shape of the chain:
+   `sim/tests/test_tensor_stage_buffer.cpp`'s start-gate and grant-window
+   cases work the same `accept → +2 → 4 fetches → stream start` offset and
+   the same 5-cycle grant window on a directly-ticked orchestrator fixture,
+   and additionally pin the negative — the grant is released while the tile
+   is still streaming and the op still in flight, not because the work
+   finished.
    The counter-decrement-visibility rule reused in E4/E5 (`C+1`) was
    already independently corroborated by the pre-existing
    `twait_release_cycle == completion + 1` convention in

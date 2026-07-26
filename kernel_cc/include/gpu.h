@@ -207,8 +207,10 @@ GPU_INLINE void gpu_barrier(void)   { __syncthreads(); }
  * Tensor core (weight-stationary 16x16 systolic array -> TMEM). See the
  * hardware-truths block above for the async/drain/immediate-row contract.
  * `row` (and, for the TMMA pair, the whole instruction) must be a compile-time
- * literal 0..2047 (the assembler bounds .insn i immediates to the signed
- * I-type range; rows 2048..4095 would need the negative-literal encoding) —
+ * literal -2048..2047 (the assembler bounds .insn i immediates to the signed
+ * I-type range); a NEGATIVE literal resolves through the spec 7.1 wrap-once
+ * rule to `base + 4096 + row` and is the sanctioned way to name a second
+ * per-warp region (hardware-truth 4, the MM_SHADOW_EPILOG parity idiom) —
  * pass through a real constant expression, not a runtime
  * variable, and build with optimization enabled (kernel_cc default: -O2).
  *

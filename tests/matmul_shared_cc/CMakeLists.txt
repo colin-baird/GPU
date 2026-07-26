@@ -123,6 +123,8 @@ if(TARGET matmul_shared_simt_shadow_cc_kernel)
     add_dependencies(matmul_shared_cc_bench matmul_shared_simt_shadow_cc_kernel)
     add_test(NAME matmul_shared_simt_shadow_w8 COMMAND matmul_shared_cc_bench
         --kernel-elf=${matmul_shared_simt_shadow_cc_kernel_ELF} --num-warps=8)
+    add_test(NAME matmul_shared_simt_shadow_w1 COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_simt_shadow_cc_kernel_ELF} --num-warps=1)
     add_test(NAME matmul_shared_simt_shadow_w4_ragged COMMAND matmul_shared_cc_bench
         --kernel-elf=${matmul_shared_simt_shadow_cc_kernel_ELF} --num-warps=4
         --m=64 --n=128 --k=192)

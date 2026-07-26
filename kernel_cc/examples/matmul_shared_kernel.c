@@ -14,7 +14,8 @@
  *     in TMEM rows 32w .. 32w+31, selected ONCE at entry by the set-once base
  *     switch (gpu_set_tmem_base(32*w), spec 9.1 / gpu.h hardware-truth 4); the
  *     shared body then names base-relative literal rows 0..31. At the default
- *     8 warps x 32 rows (256) exactly fills the 256-row TMEM.
+ *     8 warps x 64 rows (two 32-row parities each, MM_SHADOW_EPILOG-ready)
+ *     exactly fills the 512-row TMEM; the single-parity form uses the low half.
  *   - Arithmetic intensity. Fixing the 8,192-accumulator TMEM area and
  *     minimizing waste-weighted perimeter M_t*w_A + N_t*w_B (w_A = 1 via
  *     full-line A staging, w_B = 1 at N_t >= 128) gives N_t = 2*M_t -> 64x128,
@@ -1240,7 +1241,9 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                      * round into the other B parity; A on even rounds into the
                      * other A parity (full line, or half for the ragged tail).
                      * Written out rather than routed through MM_STAGE_ROUND
-                     * below: the two forms are semantically identical but the
+                     * (defined above, and compiled out entirely at
+                     * MM_SHADOW_EPILOG=0): the two forms are semantically
+                     * identical but the
                      * macro's expansion perturbs -O1's allocation here, and
                      * this path must stay byte-identical to the pre-
                      * MM_SHADOW_EPILOG build (verified by objcopy). */

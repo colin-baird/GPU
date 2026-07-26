@@ -264,6 +264,45 @@ new prefill bottleneck ranking.
 Consolidation review over the range; deferred-hygiene log; plan result sections
 filled; memory updates.
 
+**Phase 5 result (2026-07-26): COMPLETE.** Consolidation review over
+3f83a41..HEAD: no blockers, no dead code from the gate deletion, CMake lists
+clean, UNTESTED handled correctly, all three deliberate-duplication
+justifications verified to hold. Applied: 5 stale-interlock/geometry comment
+fixes (warp_scheduler, test_scoreboard, gpu.h row-literal range — now states
+the sanctioned −2048..2047 with the wrap idiom — matmul_shared header, spec
+§10 "default 128" pre-existing drift), the MM_STAGE_ROUND comment correction,
+divergence-pass docstring latent-gap TODO, and the missing
+`matmul_shared_simt_shadow_w1` CTest (suite → 140). The deferred
+reference-trace debt was re-derived clean-room (not egret's drift — it
+predates the staging buffer): E1 completion 40 → 44 (each hop spec-cited,
+flags E-a/E-b restructured with the sum-not-split correction), E5's concrete
+C/ADDI numbers, E6 rewritten to the 5-cycle fill-window ownership contract,
+stale E4 summary rows (43 → 48), plus an honesty note that the re-derivation
+was post-hoc, downgrading "resolved" to "consistent with". perf_sim_arch's
+unit-test table gained the 16 missing rows.
+
+**Deferred hygiene (recorded, not done):** the ~127-line TensorFixture/
+encoder block now exists in 3 sim test files (test_twait_interlock /
+test_twait_wait_group / test_tmem_hazard_tracker) with a TWAIT()-signature
+drift between the first two — hoisting must first reconcile
+rv32_encode.h:13's file-local-mnemonics rationale. Two cosmetic
+reference-trace nits (P2's "see E2" naming, E1's legacy "E-follow-on"
+phrase).
+
+## Final state
+
+All six phases committed. The architecture carries the relaxed-TMEMRD
+contract permanently (spec, checker, kernel discipline, tests); TMEM is 512
+rows; MM_SHADOW_EPILOG exists, is fully gated, and ships OFF. Prefill
+remains 48.1M cycles (the egret range is perf-neutral by design: every
+phase gate was cycle-identity except 1a's ≤0.5% drain shifts). The effort's
+measured verdict: same-warp epilog overlap does NOT pay at 8 warps because
+warp switching already hides the drain and deeper FIFO occupancy poisons
+the streamer's single-entry A-tile reuse. THE recorded next levers:
+(1) streamer A-tile buffer depth (hardware, prerequisite for any same-warp
+pipelining payoff), (2) warp specialization (software, large rewrite),
+(3) accept and attack attention/LN instead. User decision.
+
 ## Measured expectations (report, don't promise)
 
 Ceiling: ~875k/layer × 12 ≈ **10.5M cycles** of epilog-above-floor, of which the
