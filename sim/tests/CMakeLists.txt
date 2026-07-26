@@ -54,6 +54,14 @@ add_gpu_test(test_tensor_stream_banks test_tensor_stream_banks.cpp)
 add_gpu_test(test_tensor_stage_buffer test_tensor_stage_buffer.cpp)
 add_gpu_test(test_tensor_stall_coincidence test_tensor_stall_coincidence.cpp)
 add_gpu_test(test_tensor_mixed_contention test_tensor_mixed_contention.cpp)
+add_gpu_test(test_copy_engine test_copy_engine.cpp)
+add_gpu_test(test_copy_write_arbitration test_copy_write_arbitration.cpp)
+add_gpu_test(test_copy_backpressure_wait test_copy_backpressure_wait.cpp)
+# The copy engine's shared-transport test also exercises the DRAMSim3 backend's
+# per-id read-assembly sizing (spec sec 5.6), which needs the DRAM .ini path.
+add_gpu_test(test_copy_memory_path test_copy_memory_path.cpp)
+target_compile_definitions(test_copy_memory_path PRIVATE
+    DRAMSIM3_TEST_INI_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../configs/dram/DDR3_4Gb_x16_800.ini")
 add_gpu_test(test_sfu_timing test_sfu_timing.cpp)
 
 # SFU functional / golden-vector parity tests. The fixture paths (image +

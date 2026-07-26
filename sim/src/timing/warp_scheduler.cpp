@@ -4,6 +4,7 @@
 #include "gpu_sim/timing/writeback_arbiter.h"
 #include "gpu_sim/timing/divide_unit.h"
 #include "gpu_sim/timing/tensor_unit.h"
+#include "gpu_sim/timing/copy_engine.h"
 
 #include <algorithm>
 #include <cassert>
@@ -19,16 +20,16 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
         case ExecUnit::SFU:      return SchedulerIssueOutcome::UNIT_BUSY_SFU;
         case ExecUnit::LDST:     return SchedulerIssueOutcome::UNIT_BUSY_LDST;
         case ExecUnit::TENSOR:   return SchedulerIssueOutcome::UNIT_BUSY_TENSOR;
-        case ExecUnit::COPY:
+        case ExecUnit::COPY:     return SchedulerIssueOutcome::UNIT_BUSY_COPY;
         case ExecUnit::SYSTEM:
         case ExecUnit::NONE:
             break;
     }
     // Unreachable: this is called only from the issue gate, which fires for an
     // op that writes the GPRF — always one of the dispatch units above.
-    // SYSTEM/NONE never reach here, and COPY has no scheduler arm yet (the
-    // copy engine is a timing-model unit; until it exists, no shipping kernel
-    // issues CPASYNC through the timing model).
+    // SYSTEM/NONE never reach here (neither has a dispatch unit); COPY and
+    // TENSOR reach the gate through their own FIFO-occupancy arms, which set
+    // their outcome directly rather than calling this helper.
     assert(false && "unit_busy_outcome: non-dispatch unit");
     return SchedulerIssueOutcome::UNIT_BUSY_ALU;
 }
@@ -78,7 +79,7 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
     register_state(&rr_pointer_, &unit_busy_, &writeback_bitmap_,
                    &bitmap_head_, &output_,
                    &diagnostics_, &ldst_issued_total_, &tensor_issued_total_,
-                   &barrier_arrived_);
+                   &copy_issued_total_, &barrier_arrived_);
 }
 
 void WarpScheduler::set_dependencies(Scoreboard* scoreboard,
@@ -290,6 +291,26 @@ void WarpScheduler::evaluate() {
             }
         }
 
+        // CPWAIT gate (spec sec 2.7.3, 4.3): the exact twin of the TWAIT gate
+        // above against the warp's OWN outstanding-COPY counter (spec sec 8).
+        // decoded.imm is the UNSIGNED 12-bit wait threshold (wait_group(N)):
+        // the warp is held while the counter is strictly greater than the
+        // threshold and issues once it is <=; imm == 0 is the full drain,
+        // meaning "every descriptor this warp enqueued has landed in the
+        // scratchpad". Unlike the tensor counter this one gates nothing else
+        // -- there is no reader instruction to auto-interlock, because
+        // engine-written scratchpad data is read by ordinary SHLD/TMMA under
+        // software's CPWAIT discipline (spec sec 5.7).
+        if (decoded.type == InstructionType::COPY_WAIT) {
+            const uint32_t threshold = static_cast<uint32_t>(decoded.imm);
+            if (scoreboard_ != nullptr &&
+                scoreboard_->current_outstanding_copy(w) > threshold) {
+                stats_.cpwait_stall_cycles++;
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::AT_CPWAIT;
+                continue;
+            }
+        }
+
         // Combined issue gate ------------------------------------------------
         const ExecUnit target = decoded.target_unit;
         const bool writes_back = decoded.has_rd && decoded.rd != 0;
@@ -417,6 +438,28 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_TENSOR;
                 continue;
             }
+        } else if (target == ExecUnit::COPY) {
+            // Copy-FIFO occupancy accounting (spec sec 4.3,
+            // WAIT_COPY_FIFO_FULL): a direct clone of the tensor gate above.
+            // NO unit-busy poll and NO writeback-bitmap slot -- CPASYNC is
+            // entirely off-arbiter (spec sec 4.6.2, 4.7). copy_engine_ may be
+            // null in unit tests => treat the FIFO as never full.
+            const uint64_t fifo_pushes =
+                copy_engine_ != nullptr ? copy_engine_->current_fifo_pushes() : 0;
+            const uint32_t fifo_size =
+                copy_engine_ != nullptr ? copy_engine_->current_fifo_size() : 0;
+            const uint32_t fifo_depth =
+                copy_engine_ != nullptr ? copy_engine_->current_fifo_capacity() : 0;
+            // Read .next() -- intra-stage staged self-read, same shape as
+            // tensor_issued_total_ above.
+            const uint64_t in_flight = copy_issued_total_.next() - fifo_pushes;
+            if (fifo_depth != 0 &&
+                fifo_size + static_cast<uint32_t>(in_flight) + 1 > fifo_depth) {
+                stats_.warp_stall_unit_busy[w]++;
+                stats_.copy_fifo_full_stall_cycles++;
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_COPY;
+                continue;
+            }
         } else if (target != ExecUnit::NONE) {
             // Structural hazard: never armed for the fully-pipelined ALU;
             // armed with the runtime drain spacing
@@ -501,6 +544,18 @@ void WarpScheduler::evaluate() {
         // the warp's outstanding-tensor counter was <= the wait threshold
         // before this warp could be selected, so once selected TWAIT simply
         // completes (a functional no-op, spec sec 2.5) and issue continues
+        // normally next cycle.
+        func_model_.execute(selected_warp, selected_entry.pc);
+        issue_consumed(selected_warp);
+    } else if (has_selected_entry &&
+               selected_entry.decoded.type == InstructionType::COPY_WAIT) {
+        // ---- CPWAIT (copy-engine wait_group) --------------------------------
+        // The exact TWAIT twin (spec sec 2.7.3): issue-consumed, never
+        // dispatched to an execution unit, engages no operand collector, and
+        // reserves no writeback slot. The scan-time gate above already
+        // ensured the warp's outstanding-COPY counter was <= the wait
+        // threshold before this warp could be selected, so once selected
+        // CPWAIT simply completes (a functional no-op) and issue continues
         // normally next cycle.
         func_model_.execute(selected_warp, selected_entry.pc);
         issue_consumed(selected_warp);
@@ -636,6 +691,11 @@ void WarpScheduler::evaluate() {
             // structural hazard -- backpressure is the FIFO-occupancy gate
             // above). Advance the issued-total for that gate.
             tensor_issued_total_.set_next(tensor_issued_total_.next() + 1);
+        } else if (target == ExecUnit::COPY) {
+            // COPY reserves no writeback-bitmap slot (off-arbiter, spec sec
+            // 4.6.2/4.7) and arms no unit_busy_ countdown -- backpressure is
+            // the copy-FIFO occupancy gate above. Advance its issued-total.
+            copy_issued_total_.set_next(copy_issued_total_.next() + 1);
         } else if (target != ExecUnit::NONE) {
             // Arm the structural-hazard countdown for iterative units.
             // MULTIPLY's spacing is the runtime drain-group count (its lane
@@ -678,6 +738,14 @@ void WarpScheduler::evaluate() {
              d.type == InstructionType::TMEM_LOAD ||
              d.type == InstructionType::TMEM_ZERO)) {
             scoreboard_->increment_outstanding_tensor(selected_warp);
+        }
+        // Increment the issuing warp's outstanding-copy counter for every
+        // CPASYNC (spec sec 2.7, 4.3, 8). The copy engine's backward
+        // completion wire (CopyEngine::commit()) decrements it asynchronously
+        // when that descriptor's LAST scratchpad write commits. CPSHAPE (ALU)
+        // and CPWAIT (issue-consumed) touch no counter.
+        if (scoreboard_ != nullptr && d.type == InstructionType::COPY_ASYNC) {
+            scoreboard_->increment_outstanding_copy(selected_warp);
         }
 
         diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;

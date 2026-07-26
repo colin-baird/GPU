@@ -62,15 +62,16 @@ class SignalDiagramTests(unittest.TestCase):
         )
 
     def test_module_count(self) -> None:
-        # 5 PipelineStage subclasses + 8 leaf ExecutionUnit subclasses +
-        # 7 standalone modules = 20. The 8 ExecutionUnits include the AccumUnit
-        # (the dedicated ACCUM unit for VDOT8 / MOV_G2A) and SharedMemoryUnit
-        # (the per-SM scratchpad backend).
+        # 5 PipelineStage subclasses + 9 leaf ExecutionUnit subclasses +
+        # 7 standalone modules = 21. The 9 ExecutionUnits include the
+        # TensorUnit (the tensor orchestrator), the SharedMemoryUnit (the
+        # per-SM scratchpad backend), and the CopyEngine (the asynchronous
+        # global->SMEM copy engine, spec §4.6.2).
         self.assertFalse(
             self.ast_result.errors,
             f"AST extractor reported errors: {self.ast_result.errors}",
         )
-        self.assertEqual(len(self.ast_result.modules), 20)
+        self.assertEqual(len(self.ast_result.modules), 21)
 
     def test_module_set_matches_markdown(self) -> None:
         ast_names = {m.name for m in self.ast_result.modules}

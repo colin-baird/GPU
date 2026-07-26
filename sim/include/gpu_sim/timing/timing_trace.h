@@ -49,13 +49,17 @@ enum class WarpRestReason : uint8_t {
     WAIT_UNIT_SFU,
     WAIT_UNIT_LDST,
     WAIT_TENSOR_FIFO_FULL,
+    // Copy engine (spec sec 2.7, 4.3, 4.6.2): issue blocked by the
+    // copy-FIFO occupancy gate, and the CPWAIT wait_group hold.
+    WAIT_COPY_FIFO_FULL,
     WAIT_ROUND_ROBIN,
     WAIT_L1_MSHR,
     WAIT_L1_WRITE_BUFFER,
     WAIT_MEMORY_RESPONSE,
     WAIT_WRITEBACK,
     WAIT_BARRIER,
-    WAIT_TWAIT
+    WAIT_TWAIT,
+    WAIT_CPWAIT
 };
 
 struct WarpTraceSnapshot {

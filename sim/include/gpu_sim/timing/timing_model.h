@@ -14,6 +14,7 @@
 #include "gpu_sim/timing/alu_unit.h"
 #include "gpu_sim/timing/multiply_unit.h"
 #include "gpu_sim/timing/tensor_unit.h"
+#include "gpu_sim/timing/copy_engine.h"
 #include "gpu_sim/timing/divide_unit.h"
 #include "gpu_sim/timing/sfu_unit.h"
 #include "gpu_sim/timing/ldst_unit.h"
@@ -72,6 +73,12 @@ private:
     // the counter decrement are the SAME event, but the two drain queries
     // must not race a same-cycle completion).
     bool tensor_counters_drained() const;
+    // The exact peer of tensor_counters_drained() for the copy engine (spec
+    // sec 4.6.2 Drain): true iff every warp's outstanding-copy counter is
+    // zero. Needed for the same reason -- the scheduler increments at issue
+    // but the engine's FIFO push lags by the REGISTERED issue->accept travel,
+    // so an empty command FIFO alone is not proof of quiescence.
+    bool copy_counters_drained() const;
     void discard_writeback_results();
     bool all_warps_done() const;
     // Dedicated ungated commit pass for cross-stage FIFOs. Sequenced in
@@ -122,6 +129,13 @@ private:
     // and its SMEM streamer (spec sec 4.6.1). Off-arbiter -- it is the sole
     // TMEM writer and is NOT registered as a writeback-arbiter source.
     std::unique_ptr<TensorUnit> tensor_;
+    // The asynchronous global->SMEM copy engine (CPASYNC): a command FIFO of
+    // 2D-strided descriptors driving a row walker that reads full lines over
+    // the SHARED external-memory transport as an id-range client (spec sec
+    // 5.3.4) and lands each completed row in the scratchpad under a
+    // write-port grant it wins by priority (spec sec 5.7). Off-arbiter like
+    // the tensor orchestrator -- NOT registered as a writeback-arbiter source.
+    std::unique_ptr<CopyEngine> copy_engine_;
     std::unique_ptr<DivideUnit> div_;
     std::unique_ptr<SfuUnit> sfu_;
     std::unique_ptr<LdStUnit> ldst_;

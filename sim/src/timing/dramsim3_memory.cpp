@@ -19,7 +19,8 @@ DRAMSim3Memory::DRAMSim3Memory(const SimConfig& cfg, Stats& stats)
       write_region_capacity_(cfg.write_buffer_depth *
                              (cfg.cache_line_size_bytes /
                               cfg.dramsim3_bytes_per_burst)),
-      read_response_queue_capacity_(cfg.num_mshrs),
+      read_response_queue_capacity_(cfg.num_mshrs +
+                                    cfg.copy_engine_max_inflight),
       write_ack_queue_capacity_(cfg.max_outstanding_writes +
                                 (cfg.cache_line_size_bytes /
                                  cfg.dramsim3_bytes_per_burst)),
@@ -33,12 +34,18 @@ DRAMSim3Memory::DRAMSim3Memory(const SimConfig& cfg, Stats& stats)
         throw std::invalid_argument(
             "DRAMSim3Memory: cache_line_size_bytes < dramsim3_bytes_per_burst");
     }
-    // Size the per-MSHR read-assembly vector once, then enroll every Reg in
+    // Size the per-id read-assembly vector once, then enroll every Reg in
     // the registered set so commit_all() / reset_all() drive them uniformly.
+    // The vector is indexed by the RESPONSE ID, whose space is shared by two
+    // clients (spec sec 5.3.4): [0, num_mshrs) are cache MSHR indices and
+    // [num_mshrs, num_mshrs + copy_engine_max_inflight) are copy-engine line
+    // buffers. DRAMSim3Memory is the one backend that is not id-blind, so it
+    // is the one that has to be sized for both.
     // Both clock halves (evaluate_fabric / evaluate_dram) share the same
     // registered set since neither is writeback-stall-gated; the fabric/DRAM
     // partitioning is enforced by call discipline, not by separate commits.
-    read_assembly_.initialize(std::vector<ReadAssembly>(cfg.num_mshrs));
+    read_assembly_.initialize(
+        std::vector<ReadAssembly>(cfg.num_mshrs + cfg.copy_engine_max_inflight));
     register_state(&read_request_, &write_request_,
                    &write_chunks_in_fifo_, &unscheduled_write_acks_,
                    &head_write_chunks_issued_, &pending_write_acks_,
@@ -80,9 +87,10 @@ bool DRAMSim3Memory::submit_read(uint32_t line_addr, uint32_t mshr_id) {
     if (mshr_id >= assembly.size()) {
         throw std::out_of_range("DRAMSim3Memory: mshr_id out of range");
     }
-    // Architectural invariant: at most num_mshrs reads can be in flight at
-    // once, and the request FIFO reserves num_mshrs * chunks_per_line slots
-    // for reads. The bound is checked against the committed size plus any
+    // Architectural invariant: at most (num_mshrs + copy_engine_max_inflight)
+    // reads can be in flight at once -- one per MSHR plus one per copy-engine
+    // line buffer (spec sec 5.3.4) -- and the request FIFO reserves that many
+    // times chunks_per_line slots for reads. The bound is checked against the committed size plus any
     // pushes already staged this fabric cycle (multi-line submits within
     // one cycle from a stressed path).
     const std::size_t fifo_occupancy =
@@ -348,8 +356,10 @@ void DRAMSim3Memory::reset() {
     // responsibility (or the test fixture's, for fixtures that own local
     // RegFifos).
     reset_all();
-    // read_assembly_ defaults to an empty vector after reset_all(); re-size it.
-    read_assembly_.initialize(std::vector<ReadAssembly>(cfg_.num_mshrs));
+    // read_assembly_ defaults to an empty vector after reset_all(); re-size it
+    // over the full shared id space (cache MSHRs + copy-engine line buffers).
+    read_assembly_.initialize(std::vector<ReadAssembly>(
+        cfg_.num_mshrs + cfg_.copy_engine_max_inflight));
     // phase_ and dram_ticks_ are enrolled in register_state and cleared by
     // reset_all() above.
     fabric_cycle_ = 0;
@@ -379,7 +389,8 @@ void DRAMSim3Memory::on_read_complete(uint64_t addr) {
     --a.chunks_remaining;
     if (a.chunks_remaining == 0) {
         // Architectural invariant: the read response queue is bounded by
-        // num_mshrs (at most one response per in-flight MSHR).
+        // num_mshrs + copy_engine_max_inflight (at most one response per
+        // in-flight MSHR plus one per in-flight copy-engine line buffer).
         assert(mem_responses_ &&
                "DRAMSim3Memory: mem_responses_ back-pointer required for completion");
         const std::size_t depth =

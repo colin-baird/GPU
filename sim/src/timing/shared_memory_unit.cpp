@@ -1,4 +1,5 @@
 #include "gpu_sim/timing/shared_memory_unit.h"
+#include "gpu_sim/timing/copy_engine.h"
 #include "gpu_sim/timing/tensor_unit.h"
 
 #include <cassert>
@@ -193,6 +194,24 @@ void SharedMemoryUnit::evaluate() {
         return;
     }
 
+    // Copy-engine WRITE-port ownership gate (spec sec 5.7) -- the mirror of
+    // the streamer gate above with the roles swapped. The engine has absolute
+    // priority on the write ports: while it holds the grant (a REGISTERED
+    // committed read) or is acquiring it this very cycle (the COMBINATIONAL
+    // backward acquire wire, which resolves the one-cycle acquisition tie in
+    // the engine's favor), a SHST at the head does not pop. Under dual-port
+    // (1R1W) banks a SHLD at the head pops regardless -- it contends with the
+    // streamer's read grant, not this one -- so the head's type decides below.
+    // Under single-port banks there is one shared port per bank and the
+    // engine's grant blocks the whole pop path, just as the streamer's does.
+    // CopyEngine::evaluate() runs before this unit in the sweep, so the
+    // acquire wire is valid to read. nullptr-tolerant: no engine wired =>
+    // never blocked, matching prior (pre-copy-engine) behavior exactly.
+    const bool engine_holds_write_ports =
+        copy_engine_ != nullptr &&
+        (copy_engine_->current_smem_write_owned() ||
+         copy_engine_->next_smem_write_acquire());
+
     // Idle: try to pop a new entry from the cross-stage shared-memory FIFO.
     // The committed-state read goes through LdStUnit's REGISTERED accessors
     // (current_shared_fifo_empty / current_shared_fifo_front) -- the same
@@ -213,6 +232,18 @@ void SharedMemoryUnit::evaluate() {
     // Dual-port read-port gate (see the ownership comment above): only a
     // load contends with the streamer's read-port grant.
     if (streamer_holds_read_ports && front.trace.is_shared_load) {
+        return;
+    }
+    // Copy-engine write-port gate (see the ownership comment above): a STORE
+    // at the head is withheld while the engine owns/acquires the write ports;
+    // under single-port banks a load is withheld too. The counter watches the
+    // priority-inversion residual the spec's one-cycle ownership windows
+    // bound (Appendix B.3).
+    if (engine_holds_write_ports &&
+        (!dual_port_ || !front.trace.is_shared_load)) {
+        if (!front.trace.is_shared_load) {
+            stats_.copy_write_port_blocked_shst_cycles++;
+        }
         return;
     }
     // Stage the pop on the cross-stage FIFO; the pop applies at

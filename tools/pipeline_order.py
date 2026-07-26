@@ -59,6 +59,17 @@ MODULE_ORDER: tuple[str, ...] = (
     # edges (opcoll→unit pull, FIFO-occupancy gate, scoreboard
     # decrement) are direction-compatible with this position too.
     "TensorUnit",
+    # CopyEngine sits beside TensorUnit and AFTER SharedMemoryUnit for the
+    # same reason: it is the scratchpad WRITE-port ownership arbiter (spec
+    # §5.7), so for the shared-memory drain path it is the downstream
+    # authority — its combinational acquire wire (next_smem_write_acquire) is
+    # back-pressure flowing upstream into the SharedMemoryUnit's store-pop
+    # gate, and the evaluate sweep runs the CopyEngine before the
+    # SharedMemoryUnit accordingly. Its remaining `next_*` cross-module reads
+    # (the memory interface's staged read-request slot, the writeback stall)
+    # both target modules further downstream, so this slot classifies every
+    # one of its combinational edges correctly.
+    "CopyEngine",
     "L1Cache",
     "ExternalMemoryInterface",
     "WritebackArbiter",

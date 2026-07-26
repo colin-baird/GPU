@@ -27,6 +27,7 @@ class LdStUnit;
 class WritebackArbiter;
 class DivideUnit;
 class TensorUnit;
+class CopyEngine;
 
 struct IssueOutput {
     DecodedInstruction decoded;
@@ -47,8 +48,10 @@ enum class SchedulerIssueOutcome {
     UNIT_BUSY_SFU,
     UNIT_BUSY_LDST,
     UNIT_BUSY_TENSOR,
+    UNIT_BUSY_COPY,
     AT_BARRIER,
     AT_TWAIT,
+    AT_CPWAIT,
     READY_NOT_SELECTED,
     ISSUED
 };
@@ -118,6 +121,13 @@ public:
     // Null in unit tests => the FIFO is treated as never full (matching the
     // empty-FIFO default convention used for a null LdStUnit).
     void set_tensor_unit(TensorUnit* tensor_unit) { tensor_unit_ = tensor_unit; }
+
+    // Wire the CopyEngine so the copy-FIFO occupancy gate (spec sec 4.3,
+    // WAIT_COPY_FIFO_FULL) can read its REGISTERED committed FIFO accessors
+    // (current_fifo_size / current_fifo_pushes / current_fifo_capacity) — a
+    // direct clone of the tensor-FIFO gate. Null in unit tests => the FIFO is
+    // treated as never full (the empty-FIFO default convention).
+    void set_copy_engine(CopyEngine* copy_engine) { copy_engine_ = copy_engine; }
 
     // Wire the COMBINATIONAL-backward panic issue-inhibit Wire owned by
     // TimingModel (contract §3, defect D2). TimingModel drives it at
@@ -233,6 +243,9 @@ private:
     // Wired via set_tensor_unit(). Null in unit tests => the tensor FIFO gate
     // treats the FIFO as empty/never-full.
     TensorUnit* tensor_unit_ = nullptr;              // back-pointer
+    // Wired via set_copy_engine(). Null in unit tests => the copy FIFO gate
+    // treats the FIFO as empty/never-full.
+    CopyEngine* copy_engine_ = nullptr;              // back-pointer
     // Wired via set_panic_issue_inhibit(). COMBINATIONAL-backward Wire owned by
     // TimingModel: driven at top-of-tick when a fault is observed and the panic
     // FSM is triggered, read at the top of evaluate() to suppress this cycle's
@@ -358,6 +371,15 @@ private:
     // This event-driven accounting subsumes the issue->FIFO travel window --
     // there is no separate countdown, and no unit_busy_[TENSOR] slot.
     Reg<uint64_t> tensor_issued_total_;
+
+    // Copy-FIFO occupancy accounting: the exact twin of tensor_issued_total_
+    // above, for the copy engine's single command FIFO (spec sec 4.3,
+    // 4.6.2). The in-transit population is (copy_issued_total_ -
+    // copy_engine_->current_fifo_pushes()); adding the FIFO's current
+    // committed depth gives the exact future occupancy the gate checks
+    // against copy_fifo_depth. CPASYNC has no unit_busy_[COPY] slot and no
+    // writeback-bitmap reservation -- the engine is off-arbiter.
+    Reg<uint64_t> copy_issued_total_;
 
     Reg<std::optional<IssueOutput>> output_;
     Reg<std::array<SchedulerIssueOutcome, MAX_WARPS>> diagnostics_;

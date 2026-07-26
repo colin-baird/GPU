@@ -94,6 +94,23 @@ void SimConfig::validate() const {
         // weight stream could ever start (spec sec 4.6.1's start gate).
         throw std::invalid_argument("tensor_stage_pair_slots must be >= 1");
     }
+    if (copy_fifo_depth < 1) {
+        throw std::invalid_argument("copy_fifo_depth must be >= 1");
+    }
+    if (copy_fifo_depth > 255) {
+        // The copy-FIFO occupancy issue gate is the only bound on a single
+        // warp's outstanding-copy count, and the scoreboard's per-warp
+        // counter is uint8_t (scoreboard.h): a depth of 256+ could wrap it
+        // and release CPWAIT early (spec sec 4.6.2).
+        throw std::invalid_argument(
+            "copy_fifo_depth must be <= 255 (per-warp outstanding-copy "
+            "counters are 8-bit)");
+    }
+    if (copy_engine_max_inflight < 1) {
+        // Zero line buffers means the row walker can never issue a read, so
+        // no descriptor could ever complete (spec sec 4.6.2).
+        throw std::invalid_argument("copy_engine_max_inflight must be >= 1");
+    }
     if (shared_mem_size_words < 1) {
         throw std::invalid_argument("shared_mem_size_words must be >= 1");
     }
@@ -139,21 +156,26 @@ void SimConfig::validate() const {
         throw std::invalid_argument(
             "cache_line_size_bytes must be a multiple of dramsim3_bytes_per_burst");
     }
-    // The request FIFO must absorb a worst-case submit when every MSHR has a
-    // read in flight and the write buffer drains a write the same cycle. Each
-    // cache submit pushes `chunks_per_line` entries; if there isn't space the
-    // backend silently rejects the request (cache call sites are void-return)
-    // and the cache hangs waiting for a fill or write-ack that never comes.
+    // The request FIFO must absorb a worst-case submit when every MSHR AND
+    // every copy-engine line buffer has a read in flight and the write buffer
+    // drains a write the same cycle (spec sec 5.6). Each submit pushes
+    // `chunks_per_line` entries; if there isn't space the backend silently
+    // rejects the request (cache call sites are void-return) and the cache
+    // hangs waiting for a fill or write-ack that never comes -- and omitting
+    // the engine's term would stall cache WRITES in a way that did not
+    // previously exist.
     if (memory_backend == "dramsim3") {
         const uint32_t chunks_per_line =
             cache_line_size_bytes / dramsim3_bytes_per_burst;
         const uint32_t min_fifo_depth =
-            (num_mshrs + write_buffer_depth) * chunks_per_line;
+            (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
+            chunks_per_line;
         if (dramsim3_request_fifo_depth < min_fifo_depth) {
             throw std::invalid_argument(
                 "dramsim3_request_fifo_depth (" +
                 std::to_string(dramsim3_request_fifo_depth) +
-                ") must be >= (num_mshrs + write_buffer_depth) * "
+                ") must be >= (num_mshrs + copy_engine_max_inflight + "
+                "write_buffer_depth) * "
                 "(cache_line_size_bytes / dramsim3_bytes_per_burst) = " +
                 std::to_string(min_fifo_depth));
         }
@@ -253,6 +275,8 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "tmem_rows") config.tmem_rows = num;
         else if (key == "tensor_fifo_depth") config.tensor_fifo_depth = num;
         else if (key == "tensor_stage_pair_slots") config.tensor_stage_pair_slots = num;
+        else if (key == "copy_fifo_depth") config.copy_fifo_depth = num;
+        else if (key == "copy_engine_max_inflight") config.copy_engine_max_inflight = num;
         else if (key == "shared_mem_size_words") config.shared_mem_size_words = num;
         else if (key == "shared_mem_fifo_depth") config.shared_mem_fifo_depth = num;
         else if (key == "shared_mem_banks") config.shared_mem_banks = num;
@@ -343,6 +367,8 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"tmem_rows", &tmem_rows},
             {"tensor_fifo_depth", &tensor_fifo_depth},
             {"tensor_stage_pair_slots", &tensor_stage_pair_slots},
+            {"copy_fifo_depth", &copy_fifo_depth},
+            {"copy_engine_max_inflight", &copy_engine_max_inflight},
             {"shared_mem_size_words", &shared_mem_size_words},
             {"shared_mem_fifo_depth", &shared_mem_fifo_depth},
             {"shared_mem_banks", &shared_mem_banks},

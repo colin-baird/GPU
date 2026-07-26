@@ -34,7 +34,10 @@ SimConfig make_dramsim3_config(uint32_t num_mshrs = 4,
     c.dram_clock_mhz       = 400.0;
     c.cache_line_size_bytes      = 128;
     c.dramsim3_bytes_per_burst   = 32;
-    c.dramsim3_request_fifo_depth = 64;  // generous so step 6 never backpressures
+    // Generous so step 6 never backpressures, and >= the validated minimum
+    // (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
+    // chunks_per_line for every num_mshrs this helper is called with.
+    c.dramsim3_request_fifo_depth = 128;
     c.validate();
     return c;
 }
@@ -410,7 +413,8 @@ TEST_CASE("DRAMSim3Memory: worst-case cache traffic never drops requests",
     const uint32_t chunks_per_line =
         cfg.cache_line_size_bytes / cfg.dramsim3_bytes_per_burst;
     cfg.dramsim3_request_fifo_depth =
-        (cfg.num_mshrs + cfg.write_buffer_depth) * chunks_per_line;
+        (cfg.num_mshrs + cfg.copy_engine_max_inflight + cfg.write_buffer_depth) *
+        chunks_per_line;
     cfg.validate();
     MemFixture f(cfg, stats);
     auto& mem = f.mem;
@@ -579,7 +583,7 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
     // small number of stores even though DDR3 is fast.
     cfg.write_buffer_depth = 1;
     cfg.dramsim3_request_fifo_depth =
-        (cfg.num_mshrs + cfg.write_buffer_depth) *
+        (cfg.num_mshrs + cfg.copy_engine_max_inflight + cfg.write_buffer_depth) *
         (cfg.cache_line_size_bytes / cfg.dramsim3_bytes_per_burst);
     cfg.validate();
 
@@ -871,7 +875,8 @@ TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
     cfg.dram_clock_mhz = 100.0;   // ticks_per_fabric = 0.25
     cfg.write_buffer_depth = 6;
     cfg.max_outstanding_writes = 6;
-    cfg.dramsim3_request_fifo_depth = (4 + 6) * 4;
+    cfg.dramsim3_request_fifo_depth =
+        (4 + cfg.copy_engine_max_inflight + 6) * 4;
     cfg.validate();
     MemFixture f(cfg, stats);
     auto& mem = f.mem;

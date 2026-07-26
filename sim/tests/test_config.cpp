@@ -49,22 +49,25 @@ TEST_CASE("SimConfig: default values for memory-backend knobs", "[config]") {
     CHECK(c.dramsim3_output_dir == "/tmp/dramsim3");
     CHECK(c.fpga_clock_mhz == Approx(150.0));
     CHECK(c.dram_clock_mhz == Approx(400.0));
-    CHECK(c.dramsim3_request_fifo_depth == 32u);
+    CHECK(c.dramsim3_request_fifo_depth == 64u);
     CHECK(c.dramsim3_bytes_per_burst == 32u);
     REQUIRE_NOTHROW(c.validate());
 }
 
 TEST_CASE("SimConfig: default DRAMSim3 request FIFO depth equals worst case",
           "[config]") {
-    // The default sizing is exactly (num_mshrs + write_buffer_depth) *
-    // (cache_line_size_bytes / dramsim3_bytes_per_burst). Anything larger is
-    // wasteful; anything smaller can drop requests under worst-case cache
-    // traffic. Reads off SimConfig defaults to make the relationship explicit.
+    // The default sizing is exactly (num_mshrs + copy_engine_max_inflight +
+    // write_buffer_depth) * (cache_line_size_bytes /
+    // dramsim3_bytes_per_burst) -- one term per read requester (spec §5.3.4)
+    // plus the write buffer. Anything larger is wasteful; anything smaller
+    // can drop requests under worst-case traffic. Reads off SimConfig
+    // defaults to make the relationship explicit.
     SimConfig c;
     const uint32_t chunks_per_line =
         c.cache_line_size_bytes / c.dramsim3_bytes_per_burst;
     const uint32_t worst_case =
-        (c.num_mshrs + c.write_buffer_depth) * chunks_per_line;
+        (c.num_mshrs + c.copy_engine_max_inflight + c.write_buffer_depth) *
+        chunks_per_line;
     REQUIRE(c.dramsim3_request_fifo_depth == worst_case);
 }
 
@@ -76,7 +79,7 @@ TEST_CASE("SimConfig::from_json parses all DRAMSim3 knobs", "[config]") {
         "dramsim3_output_dir": "/tmp/dramsim3-test",
         "fpga_clock_mhz": 200.0,
         "dram_clock_mhz": 533.3,
-        "dramsim3_request_fifo_depth": 32,
+        "dramsim3_request_fifo_depth": 64,
         "dramsim3_bytes_per_burst": 32
     })";
     const std::string path = write_temp_json(json);
@@ -89,7 +92,7 @@ TEST_CASE("SimConfig::from_json parses all DRAMSim3 knobs", "[config]") {
     CHECK(c.dramsim3_output_dir == "/tmp/dramsim3-test");
     CHECK(c.fpga_clock_mhz == Approx(200.0));
     CHECK(c.dram_clock_mhz == Approx(533.3));
-    CHECK(c.dramsim3_request_fifo_depth == 32u);
+    CHECK(c.dramsim3_request_fifo_depth == 64u);
     CHECK(c.dramsim3_bytes_per_burst == 32u);
     REQUIRE_NOTHROW(c.validate());
 }
@@ -126,12 +129,13 @@ TEST_CASE("SimConfig::validate rejects undersized DRAMSim3 request FIFO",
           "[config]") {
     SimConfig c;
     c.memory_backend = "dramsim3";
-    // (num_mshrs + write_buffer_depth) * chunks_per_line = (4+4)*4 = 32.
-    c.dramsim3_request_fifo_depth = 16;
+    // (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
+    // chunks_per_line = (4+8+4)*4 = 64.
+    c.dramsim3_request_fifo_depth = 32;
     REQUIRE_THROWS_AS(c.validate(), std::invalid_argument);
 
     // Exactly the minimum is acceptable.
-    c.dramsim3_request_fifo_depth = 32;
+    c.dramsim3_request_fifo_depth = 64;
     REQUIRE_NOTHROW(c.validate());
 
     // The check is gated on memory_backend; under "fixed" it doesn't fire.

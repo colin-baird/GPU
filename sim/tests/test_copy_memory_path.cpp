@@ -1,0 +1,367 @@
+// Adversarial tests for the copy engine's share of the EXTERNAL-MEMORY
+// TRANSPORT as an id-range client (gpu_architectural_spec.md sec 5.3.4).
+//
+// The engine gets no second memory port. It rides the same registered
+// read-request slot, the same in-flight set, and the same response FIFO the
+// L1 uses, with ownership decided by a range check on the response id:
+//
+//   | [0, num_mshrs)                              | L1 cache (MSHR index)  |
+//   | [num_mshrs, num_mshrs + max_inflight)       | copy engine (line buf) |
+//
+// Four claims, one per test case:
+//
+//   1. REQUEST SLOT, CACHE PRIORITY. There is one registered read-request
+//      slot per cycle. The cache takes it whenever it wants it; the engine
+//      -- which evaluates after the cache/mem_if block -- stages a read only
+//      on cycles it reads `next_read_request_staged()` false, and defers to
+//      the next cycle otherwise. An idle engine perturbs nothing.
+//
+//   2. RESPONSE ROUTING BY ID RANGE. The cache's handle_responses() leaves a
+//      copy-range head UN-POPPED; the engine pops it later in the same
+//      sweep. Both clients' traffic completes correctly with both in flight.
+//
+//   3. THE ACCEPTED HEAD-OF-LINE COUPLING. A cache fill DEFERRED at the
+//      response-FIFO head (its target set holds a write-ack pin) leaves a
+//      second cache response un-popped, and a copy line queued behind THAT
+//      waits out the deferral window. It is delayed; it is never wedged --
+//      and the unconditional write-ack drain that clears the pin is never
+//      blocked by the copy-range skip (spec sec 5.3.3's deadlock invariant).
+//
+//   4. THE DRAMSIM3 BACKEND IS NOT ID-BLIND. Its per-id read-assembly array
+//      and read-response-queue bound are sized num_mshrs +
+//      copy_engine_max_inflight, so a copy-range id indexes a live slot
+//      rather than throwing std::out_of_range (spec sec 5.6 backend sizing).
+
+#include "catch.hpp"
+#include "gpu_sim/config.h"
+#include "gpu_sim/isa.h"
+#include "gpu_sim/stats.h"
+#include "gpu_sim/timing/cache.h"
+#include "gpu_sim/timing/copy_engine.h"
+#include "gpu_sim/timing/load_gather_buffer.h"
+#include "gpu_sim/timing/memory_interface.h"
+#include "gpu_sim/timing/reg.h"
+#ifdef GPU_SIM_USE_DRAMSIM3
+#include "gpu_sim/timing/dramsim3_memory.h"
+#endif
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+using namespace gpu_sim;
+
+namespace {
+
+constexpr uint32_t kLine = 128;
+constexpr uint32_t kBanks = 32;
+constexpr uint32_t kNumMshrs = 4;
+constexpr uint32_t kInflight = 4;
+constexpr uint32_t kCacheSize = 1024;          // 8 sets at 128 B lines
+constexpr uint32_t kNumSets = kCacheSize / kLine;
+constexpr uint32_t kWbDepth = 4;
+constexpr uint32_t kMaxOutstandingWrites = 4;
+constexpr uint32_t kMemLatency = 6;
+constexpr uint32_t kNumWarps = 2;
+constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+
+std::array<uint32_t, WARP_SIZE> make_results(uint32_t base) {
+    std::array<uint32_t, WARP_SIZE> r{};
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) r[i] = base + i;
+    return r;
+}
+
+// L1Cache + CopyEngine over ONE FixedLatencyMemory and ONE pair of
+// cross-stage response FIFOs, ticked in the production sweep order:
+//   cache.evaluate -> mem.evaluate_fabric -> cache.drain_write_buffer ->
+//   copy_engine.evaluate -> commits -> the ungated cross-stage FIFO pass.
+struct SharedTransportFixture {
+    Stats stats;
+    RegFifo<MemoryResponse> responses;
+    RegFifo<MemoryResponse> write_acks;
+    FixedLatencyMemory mem{kMemLatency, stats};
+    LoadGatherBufferFile gather_file{kNumWarps, stats};
+    L1Cache cache{kCacheSize, kLine, kNumMshrs, kWbDepth,
+                  kMaxOutstandingWrites, mem, gather_file, stats};
+    CopyEngine engine{/*fifo_depth=*/8, kInflight, kNumMshrs, kLine, kBanks,
+                      stats};
+    uint64_t cycle = 0;
+    // Set false to model "the write buffer never drains", which holds a
+    // per-set write-ack pin open for as long as the test needs.
+    bool drain_writes = true;
+
+    SharedTransportFixture() {
+        mem.set_response_queues(&responses, &write_acks);
+        engine.set_memory_interface(&mem);
+    }
+
+    static DispatchInput make_desc(uint32_t warp, uint32_t src_base,
+                                   uint32_t rows, uint32_t row_bytes) {
+        DispatchInput input;
+        input.decoded.type = InstructionType::COPY_ASYNC;
+        input.decoded.target_unit = ExecUnit::COPY;
+        input.warp_id = warp;
+        input.trace.copy_src_base = src_base;
+        input.trace.copy_dest_base = 0;
+        input.trace.copy_row_stride = row_bytes;
+        input.trace.copy_shape_packed =
+            (isa::COPY_MODE_LINEAR << isa::COPY_SHAPE_MODE_SHIFT) |
+            (rows << isa::COPY_SHAPE_ROWS_SHIFT) |
+            (row_bytes << isa::COPY_SHAPE_ROW_BYTES_SHIFT);
+        return input;
+    }
+
+    void claim(uint32_t warp_id, uint8_t dest_reg = 1) {
+        gather_file.claim(warp_id, dest_reg, /*pc=*/0, /*issue_cycle=*/0,
+                          /*raw_instruction=*/0);
+        gather_file.commit();
+        gather_file.evaluate();
+    }
+
+    // `cache_load_addr`, when set, is issued through the cache's direct
+    // process_load() path during this tick's cache phase -- which stages a
+    // read into the shared request slot on a miss, exactly as the cache's
+    // own evaluate() would.
+    void tick(const DispatchInput* copy_in = nullptr,
+              const uint32_t* cache_load_addr = nullptr,
+              const uint32_t* cache_store_line = nullptr) {
+        engine.seed_next();
+        gather_file.seed_next();
+        cache.evaluate();
+        if (cache_load_addr != nullptr) {
+            claim(/*warp_id=*/0);
+            cache.process_load(*cache_load_addr, 0, kFullMask,
+                               make_results(0x1000), cycle, 0, 0);
+        }
+        if (cache_store_line != nullptr) {
+            cache.process_store(*cache_store_line, 1, cycle, 0, 0);
+        }
+        mem.evaluate_fabric();
+        if (drain_writes) cache.drain_write_buffer();
+        if (copy_in != nullptr) engine.accept(*copy_in, cycle);
+        engine.evaluate();
+        engine.commit();
+        cache.commit();
+        mem.commit();
+        gather_file.commit();
+        responses.commit();
+        write_acks.commit();
+        ++cycle;
+    }
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// CLAIM 1: cache priority on the shared read-request slot (spec sec 5.3.4).
+// On a cycle the cache stages a read, the engine must NOT also stage one --
+// there is exactly one slot -- and it must retry the very next cycle rather
+// than dropping the line (which would leak a line buffer forever).
+//
+// The falsifier is an engine that ignores `next_read_request_staged()`: it
+// would overwrite the cache's PulseReg entry, and the cache's MSHR would
+// wait on a fill that never comes.
+// ---------------------------------------------------------------------------
+TEST_CASE("CopyMemoryPath: the cache wins the request slot and the engine "
+          "defers exactly one cycle",
+          "[copy][memory]") {
+    SharedTransportFixture f;
+    const DispatchInput d = SharedTransportFixture::make_desc(0, 0x8000, 1, kLine);
+
+    f.tick(&d);   // cycle 1: descriptor accepted (commits at end of cycle)
+    REQUIRE(f.stats.copy_line_reads == 0);
+
+    // Cycle 2: the engine is ready to issue its first line read AND the cache
+    // takes a compulsory miss on the same cycle. The cache must win.
+    const uint32_t load_addr = 0x0000;
+    f.tick(nullptr, &load_addr);
+    CHECK(f.stats.load_misses == 1);
+    CHECK(f.stats.copy_line_reads == 0);   // engine deferred
+
+    // Cycle 3: the slot is free again, so the engine takes it immediately.
+    f.tick();
+    CHECK(f.stats.copy_line_reads == 1);
+
+    // Both requests are genuinely in flight and both complete.
+    for (uint64_t i = 0; i < 200 && f.stats.copy_descriptors_completed == 0; ++i) {
+        f.tick();
+    }
+    CHECK(f.stats.copy_descriptors_completed == 1);
+    CHECK(f.gather_file.buffer(0).filled_count == WARP_SIZE);
+}
+
+// ---------------------------------------------------------------------------
+// CLAIM 2: responses route by id range with disjoint head ownership (spec
+// sec 5.3.4). With one cache fill and several copy lines in flight over the
+// SAME response FIFO, each client consumes only its own ids: the cache's
+// gather buffer fills and every copy descriptor completes.
+//
+// The falsifier is a cache that pops indiscriminately: it would index its
+// MSHR file with a copy-range id (out of range) and the engine would wait
+// forever on a response it never sees.
+// ---------------------------------------------------------------------------
+TEST_CASE("CopyMemoryPath: cache fills and copy lines interleave on one "
+          "response FIFO",
+          "[copy][memory]") {
+    SharedTransportFixture f;
+    // Four rows -> four copy line reads, interleaved with a cache miss.
+    const DispatchInput d = SharedTransportFixture::make_desc(0, 0x8000, 4, kLine);
+    f.tick(&d);
+    const uint32_t load_addr = 0x0000;
+    f.tick(nullptr, &load_addr);
+
+    for (uint64_t i = 0; i < 400 && f.stats.copy_descriptors_completed == 0; ++i) {
+        f.tick();
+    }
+    CHECK(f.stats.copy_descriptors_completed == 1);
+    CHECK(f.stats.copy_line_reads == 4);
+    CHECK(f.stats.copy_rows_written == 4);
+    CHECK(f.stats.load_misses == 1);
+    // The cache's own fill landed: all 32 gather slots are populated.
+    CHECK(f.gather_file.buffer(0).filled_count == WARP_SIZE);
+    // Nothing was left stranded on the shared FIFO.
+    CHECK(f.responses.current_empty());
+    CHECK(f.engine.current_inflight_lines() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// CLAIM 3: the accepted head-of-line coupling, and the invariant it must NOT
+// break (spec sec 5.3.4 / 5.3.3).
+//
+// Scenario: a write-through pins set S. A load to a DIFFERENT tag in set S
+// misses; its fill is DEFERRED on the pin and parks in pending_fill_. A
+// second cache miss's response then sits at the FIFO head UN-POPPED (the
+// cache early-returns while a fill is deferred), and a copy line queued
+// behind it is stuck -- delayed, not wedged.
+//
+// The two things asserted are the two halves of the argument:
+//   (a) the copy line IS delayed while the deferral holds (the coupling is
+//       real and documented, not accidentally absent);
+//   (b) once the write buffer drains and the ack clears the pin, everything
+//       unwinds -- the deferred fill installs, the second fill pops, and the
+//       copy line drains to a completed descriptor.
+// The write-ack drain runs unconditionally throughout: the copy-range skip
+// adds no early return ahead of it, which is exactly why (b) can happen.
+// ---------------------------------------------------------------------------
+TEST_CASE("CopyMemoryPath: a copy line behind a deferred cache fill is "
+          "delayed, then drains once the pin clears",
+          "[copy][memory]") {
+    SharedTransportFixture f;
+    f.drain_writes = false;   // hold the write-ack pin open
+
+    // 1. Write-through to line 0 (set 0) -- installs tag 0 and pins set 0.
+    const uint32_t store_line = 0;
+    f.tick(nullptr, nullptr, &store_line);
+    REQUIRE(f.stats.store_hits + f.stats.store_misses == 1);
+
+    // 2. Load a different tag in the SAME set: line kNumSets (set 0, tag 1).
+    const uint32_t conflicting_addr = kNumSets * kLine;
+    f.tick(nullptr, &conflicting_addr);
+    REQUIRE(f.stats.load_misses == 1);
+
+    // 3. A second, unrelated cache miss in another set (line 1, set 1).
+    const uint32_t second_addr = 1 * kLine;
+    f.tick(nullptr, &second_addr);
+    REQUIRE(f.stats.load_misses == 2);
+
+    // 4. The copy descriptor -- its line read is issued after both cache
+    //    reads, so its response sits BEHIND them in the shared FIFO.
+    const DispatchInput d = SharedTransportFixture::make_desc(0, 0x8000, 1, kLine);
+    f.tick(&d);
+    for (int i = 0; i < 3 && f.stats.copy_line_reads == 0; ++i) f.tick();
+    REQUIRE(f.stats.copy_line_reads == 1);
+
+    // 5. Run well past the memory latency with the write buffer held. The
+    //    deferred fill cannot install, so the second fill is never popped and
+    //    the copy line behind it is never seen by the engine.
+    for (int i = 0; i < 60; ++i) f.tick();
+    CHECK(f.stats.write_ack_pin_stall_cycles > 0);   // the deferral is real
+    CHECK(f.stats.copy_descriptors_completed == 0);  // (a) genuinely delayed
+    CHECK(f.engine.current_inflight_lines() == 1);   // its response is stuck
+
+    // 6. Release the pin: drain the write buffer so the ack returns. The
+    //    ack drain is unconditional -- it runs even while the fill is
+    //    deferred, which is what lets the pin clear at all.
+    f.drain_writes = true;
+    for (int i = 0; i < 200 && f.stats.copy_descriptors_completed == 0; ++i) {
+        f.tick();
+    }
+    CHECK(f.stats.copy_descriptors_completed == 1);  // (b) never wedged
+    CHECK(f.engine.current_inflight_lines() == 0);
+    CHECK(f.responses.current_empty());
+}
+
+#ifdef GPU_SIM_USE_DRAMSIM3
+// ---------------------------------------------------------------------------
+// CLAIM 4: DRAMSim3Memory is the one backend that INTERPRETS the response id
+// (spec sec 5.3.4 / 5.6): it indexes its per-id read-assembly array and
+// bounds its read-response queue by it. Both are sized
+// num_mshrs + copy_engine_max_inflight, so a copy-range id is a live slot.
+//
+// The falsifier is the pre-Phase-3 sizing (num_mshrs alone): submit_read()
+// throws std::out_of_range on the first engine request, so this test would
+// abort rather than complete a descriptor.
+// ---------------------------------------------------------------------------
+TEST_CASE("CopyMemoryPath: DRAMSim3 accepts copy-range response ids",
+          "[copy][memory][dramsim3]") {
+    Stats stats;
+    SimConfig cfg;
+    cfg.memory_backend = "dramsim3";
+    cfg.dramsim3_config_path = DRAMSIM3_TEST_INI_PATH;
+    cfg.dramsim3_output_dir = "/tmp/gpu_sim_dramsim3_copy_path";
+    cfg.num_mshrs = kNumMshrs;
+    cfg.copy_engine_max_inflight = kInflight;
+    cfg.cache_line_size_bytes = kLine;
+    cfg.dramsim3_bytes_per_burst = 32;
+    cfg.dramsim3_request_fifo_depth =
+        (cfg.num_mshrs + cfg.copy_engine_max_inflight + cfg.write_buffer_depth) *
+        (cfg.cache_line_size_bytes / cfg.dramsim3_bytes_per_burst);
+    cfg.validate();
+
+    RegFifo<MemoryResponse> responses;
+    RegFifo<MemoryResponse> write_acks;
+    RegFifo<DRAMSim3PendingChunk> request_fifo;
+    DRAMSim3Memory mem(cfg, stats);
+    mem.set_response_queues(&responses, &write_acks);
+    mem.set_request_fifo(&request_fifo);
+    CopyEngine engine(/*fifo_depth=*/8, kInflight, kNumMshrs, kLine, kBanks,
+                      stats);
+    engine.set_memory_interface(&mem);
+
+    // The backend's per-id structures must span the whole shared id space.
+    CHECK(mem.read_response_queue_capacity() ==
+          kNumMshrs + kInflight);
+
+    // Four rows: the engine drives four distinct copy-range ids
+    // (num_mshrs .. num_mshrs + 3) through the assembly array.
+    DispatchInput d;
+    d.decoded.type = InstructionType::COPY_ASYNC;
+    d.decoded.target_unit = ExecUnit::COPY;
+    d.warp_id = 0;
+    d.trace.copy_src_base = 0x8000;
+    d.trace.copy_row_stride = kLine;
+    d.trace.copy_shape_packed =
+        (isa::COPY_MODE_LINEAR << isa::COPY_SHAPE_MODE_SHIFT) |
+        (4u << isa::COPY_SHAPE_ROWS_SHIFT) |
+        (kLine << isa::COPY_SHAPE_ROW_BYTES_SHIFT);
+
+    uint64_t cycle = 0;
+    for (uint64_t i = 0; i < 4000 && stats.copy_descriptors_completed == 0; ++i) {
+        engine.seed_next();
+        mem.evaluate_fabric();
+        mem.evaluate_dram();
+        if (i == 0) engine.accept(d, cycle);
+        engine.evaluate();
+        engine.commit();
+        mem.commit();
+        request_fifo.commit();
+        responses.commit();
+        write_acks.commit();
+        ++cycle;
+    }
+    CHECK(stats.copy_descriptors_completed == 1);
+    CHECK(stats.copy_line_reads == 4);
+    CHECK(stats.copy_rows_written == 4);
+    CHECK(engine.current_inflight_lines() == 0);
+}
+#endif  // GPU_SIM_USE_DRAMSIM3

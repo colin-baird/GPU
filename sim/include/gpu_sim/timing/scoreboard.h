@@ -24,6 +24,17 @@ struct ScoreboardBits {
     // the same ScoreboardBits POD, so it rides the existing single
     // Reg<ScoreboardBits> double-buffer with no extra enroll.
     uint8_t outstanding_tensor[MAX_WARPS] = {};
+    // Per-warp outstanding-COPY counter (spec sec 2.7, 4.6.2, 8): the number
+    // of CPASYNC descriptors issued by this warp whose last scratchpad write
+    // has not yet committed (the copy engine's backward decrement wire).
+    // Incremented at issue by the scheduler, decremented at completion by the
+    // CopyEngine. It gates exactly one instruction, CPWAIT. Width bounded by
+    // copy_fifo_depth (the copy-FIFO occupancy gate caps total in-flight
+    // descriptors before this could overflow), and SimConfig::validate()
+    // enforces copy_fifo_depth <= 255 so a legal configuration can never wrap
+    // this uint8_t -- the identical coupling outstanding_tensor has. Rides
+    // the same single Reg<ScoreboardBits> double-buffer with no extra enroll.
+    uint8_t outstanding_copy[MAX_WARPS] = {};
 };
 
 class Scoreboard : public RegisteredStage {
@@ -72,6 +83,26 @@ public:
         assert(bits_.next().outstanding_tensor[warp] > 0 &&
                "decrement_outstanding_tensor: counter underflow");
         --bits_.next_mut().outstanding_tensor[warp];
+    }
+
+    // Outstanding-copy counter — the exact peer of the tensor counter above
+    // (spec sec 8). current_* is read by the scheduler's CPWAIT scan-time
+    // gate; increment fires at CPASYNC issue and decrement from the copy
+    // engine's backward completion wire. A same-cycle increment/decrement for
+    // the same warp composes in the staged next_ value exactly as it does for
+    // the tensor counter.
+    uint8_t current_outstanding_copy(WarpId warp) const {
+        return bits_.current().outstanding_copy[warp];
+    }
+
+    void increment_outstanding_copy(WarpId warp) {
+        ++bits_.next_mut().outstanding_copy[warp];
+    }
+
+    void decrement_outstanding_copy(WarpId warp) {
+        assert(bits_.next().outstanding_copy[warp] > 0 &&
+               "decrement_outstanding_copy: counter underflow");
+        --bits_.next_mut().outstanding_copy[warp];
     }
 
     // Flip double-buffered state.

@@ -70,6 +70,17 @@ public:
         return busy_.current() && pending_entry_.current().trace.is_shared_load;
     }
 
+    // REGISTERED committed read for the copy engine's WRITE-port grant
+    // precondition (spec sec 5.7) -- the exact mirror of
+    // current_stream_port_busy(). Dual-port banks: only a store mid-drain
+    // holds the write ports, so an in-flight SHLD does not delay an engine
+    // row write. Single-port banks: any in-flight access holds the sole
+    // read/write port, identical to current_busy().
+    bool current_write_port_busy() const {
+        if (!dual_port_) return busy_.current();
+        return busy_.current() && !pending_entry_.current().trace.is_shared_load;
+    }
+
     void seed_next() override { seed_all(); }
     void evaluate() override;
     void commit() override;
@@ -120,6 +131,23 @@ public:
     void set_tensor_unit(const class TensorUnit* tensor_unit) {
         tensor_unit_ = tensor_unit;
     }
+    // Back-pointer to the asynchronous copy engine (spec sec 4.6.2, 5.7).
+    // evaluate()'s idle-pop path reads current_smem_write_owned() (a
+    // REGISTERED committed-state read) ORed with next_smem_write_acquire()
+    // (the engine's same-cycle COMBINATIONAL acquire wire — CopyEngine must
+    // evaluate before this unit) before popping a STORE from
+    // shared_mem_fifo_: while the engine holds — or is acquiring — the
+    // scratchpad write ports, this unit must not start draining a queued
+    // SHST. SHLD pops are unaffected under dual-port (1R1W) banks; under
+    // single-port banks the grant blocks the whole pop path. An in-flight
+    // access already popped continues draining regardless — the engine waits
+    // for a write-port occupant via this unit's own current_write_port_busy()
+    // on its side of the handshake. nullptr-tolerant for unit tests (no copy
+    // engine wired => the grant is never held, matching prior behavior
+    // exactly).
+    void set_copy_engine(const class CopyEngine* copy_engine) {
+        copy_engine_ = copy_engine;
+    }
 
     // Snapshot/trace accessors. The unit's current pending entry (the warp
     // being serviced) is exposed for trace classification; nullptr when idle.
@@ -162,6 +190,7 @@ private:
     RegFifo<AddrGenFIFOEntry>* shared_mem_fifo_ = nullptr;  // back-pointer
     LdStUnit* ldst_ = nullptr;                              // back-pointer
     const class TensorUnit* tensor_unit_ = nullptr;         // back-pointer
+    const class CopyEngine* copy_engine_ = nullptr;         // back-pointer
 };
 
 } // namespace gpu_sim

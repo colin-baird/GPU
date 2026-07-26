@@ -23,7 +23,8 @@ constexpr int kCacheTid = 8;
 constexpr int kWritebackTid = 9;
 constexpr int kPanicTid = 10;
 constexpr int kSharedMemTid = 11;
-constexpr size_t kHardwareTrackCount = 11;
+constexpr int kCopyTid = 12;
+constexpr size_t kHardwareTrackCount = 12;
 
 const char* exec_unit_name(ExecUnit unit) {
     switch (unit) {
@@ -49,9 +50,11 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::UNIT_BUSY_SFU: return WarpRestReason::WAIT_UNIT_SFU;
         case SchedulerIssueOutcome::UNIT_BUSY_LDST:    return WarpRestReason::WAIT_UNIT_LDST;
         case SchedulerIssueOutcome::UNIT_BUSY_TENSOR:  return WarpRestReason::WAIT_TENSOR_FIFO_FULL;
+        case SchedulerIssueOutcome::UNIT_BUSY_COPY:    return WarpRestReason::WAIT_COPY_FIFO_FULL;
         case SchedulerIssueOutcome::BRANCH_SHADOW:     return WarpRestReason::WAIT_BRANCH_SHADOW;
         case SchedulerIssueOutcome::AT_BARRIER:        return WarpRestReason::WAIT_BARRIER;
         case SchedulerIssueOutcome::AT_TWAIT:          return WarpRestReason::WAIT_TWAIT;
+        case SchedulerIssueOutcome::AT_CPWAIT:         return WarpRestReason::WAIT_CPWAIT;
         case SchedulerIssueOutcome::READY_NOT_SELECTED:return WarpRestReason::WAIT_ROUND_ROBIN;
         default:                                       return WarpRestReason::NONE;
     }
@@ -199,6 +202,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                            config.shared_mem_banks,
                                            config.tensor_stage_pair_slots,
                                            config.tensor_stage_a_reuse);
+    copy_engine_ = std::make_unique<CopyEngine>(
+        config.copy_fifo_depth, config.copy_engine_max_inflight,
+        config.num_mshrs, config.cache_line_size_bytes,
+        config.shared_mem_banks, stats, config.shared_mem_dual_port);
     div_ = std::make_unique<DivideUnit>(stats);
     sfu_ = std::make_unique<SfuUnit>(stats, config.num_sfu_lanes);
     ldst_ = std::make_unique<LdStUnit>(config.num_ldst_units,
@@ -275,6 +282,14 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // Backward completion wire target: TensorUnit::commit() decrements the
     // issuing warp's outstanding-tensor counter directly (spec sec 4.6.1, 8).
     tensor_->set_scoreboard(&scoreboard_);
+    copy_engine_->set_operand_collector(opcoll_.get());
+    copy_engine_->set_writeback_arbiter(wb_arbiter_.get());
+    copy_engine_->set_sim_cycle(&cycle_);
+    // Backward completion wire target: CopyEngine::commit() decrements the
+    // issuing warp's outstanding-copy counter directly (spec sec 4.6.2, 8).
+    copy_engine_->set_scoreboard(&scoreboard_);
+    // Shared external-memory transport, id-range client (spec sec 5.3.4).
+    copy_engine_->set_memory_interface(mem_if_.get());
     div_->set_operand_collector(opcoll_.get());
     div_->set_writeback_arbiter(wb_arbiter_.get());
     div_->set_sim_cycle(&cycle_);
@@ -311,6 +326,16 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // new SHLD (and, single-port only, any entry) from shared_mem_fifo_.
     tensor_->set_shared_memory_unit(shared_mem_unit_.get());
     shared_mem_unit_->set_tensor_unit(tensor_.get());
+    // Copy-engine WRITE-port grant (spec sec 5.7), the mirror image of the
+    // streamer handshake above: the engine reads the SharedMemoryUnit's
+    // committed write-port-busy state before asserting the grant; the
+    // SharedMemoryUnit reads the engine's committed grant (ORed with its
+    // same-cycle COMBINATIONAL acquire wire) before popping a new SHST. The
+    // engine also reads the streamer's committed grant, consulted only under
+    // single-port banks where the ordering is streamer > engine > SIMT.
+    copy_engine_->set_shared_memory_unit(shared_mem_unit_.get());
+    copy_engine_->set_tensor_unit(tensor_.get());
+    shared_mem_unit_->set_copy_engine(copy_engine_.get());
     opcoll_->set_scheduler(scheduler_.get());
     opcoll_->set_writeback_arbiter(wb_arbiter_.get());
     scheduler_->set_writeback_arbiter(wb_arbiter_.get());
@@ -321,6 +346,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // orchestrator's REGISTERED committed FIFO accessors, a direct clone of
     // the LDST FIFO-occupancy gate (spec sec 4.3).
     scheduler_->set_tensor_unit(tensor_.get());
+    // COPY-FIFO occupancy gate: the scheduler reads the copy engine's
+    // REGISTERED committed FIFO accessors, a direct clone of the tensor gate
+    // (spec sec 4.3).
+    scheduler_->set_copy_engine(copy_engine_.get());
     // Panic issue-inhibit (defect D2): the scheduler reads this
     // COMBINATIONAL-backward Wire at the top of evaluate() and issues nothing
     // on the cycle the top-of-tick panic observation drives it.
@@ -376,6 +405,7 @@ void TimingModel::initialize_trace_writer() {
     structured_trace_->write_thread_metadata(kHardwarePid, kWritebackTid, "Writeback", 8);
     structured_trace_->write_thread_metadata(kHardwarePid, kPanicTid, "Panic", 9);
     structured_trace_->write_thread_metadata(kHardwarePid, kSharedMemTid, "Shared Memory", 10);
+    structured_trace_->write_thread_metadata(kHardwarePid, kCopyTid, "Copy Engine", 11);
 
     structured_trace_->write_process_metadata(kCounterPid, "Counters");
     structured_trace_->write_thread_metadata(kCounterPid, 1, "Timing Counters", 0);
@@ -394,11 +424,23 @@ bool TimingModel::tensor_counters_drained() const {
     return true;
 }
 
+bool TimingModel::copy_counters_drained() const {
+    // Same race window as tensor_counters_drained(): the scheduler increments
+    // a warp's outstanding-copy counter at CPASYNC issue, but opcoll->engine
+    // is a REGISTERED forward edge, so accept() (and therefore the command
+    // FIFO's non-emptiness) lags issue by a cycle.
+    for (uint32_t w = 0; w < config_.num_warps; ++w) {
+        if (scoreboard_.current_outstanding_copy(w) != 0) return false;
+    }
+    return true;
+}
+
 bool TimingModel::pipeline_drained() const {
     return !opcoll_->current_busy() &&
            !alu_->current_busy() && !alu_->current_has_result() &&
            !mul_->current_busy() && !mul_->current_has_result() &&
            !tensor_->current_busy() && tensor_counters_drained() &&
+           !copy_engine_->current_busy() && copy_counters_drained() &&
            !div_->current_busy() && !div_->current_has_result() &&
            !sfu_->current_busy() && !sfu_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
@@ -416,6 +458,7 @@ bool TimingModel::execution_units_drained() const {
            !alu_->current_busy() && !alu_->current_has_result() &&
            !mul_->current_busy() && !mul_->current_has_result() &&
            !tensor_->current_busy() && tensor_counters_drained() &&
+           !copy_engine_->current_busy() && copy_counters_drained() &&
            !div_->current_busy() && !div_->current_has_result() &&
            !sfu_->current_busy() && !sfu_->current_has_result() &&
            !ldst_->current_busy() && ldst_->current_fifo_empty() &&
@@ -565,6 +608,12 @@ bool TimingModel::tick() {
 
         alu_->evaluate();
         mul_->evaluate();
+        // The copy engine evaluates BEFORE both the TensorUnit and the
+        // SharedMemoryUnit for the same reason the TensorUnit does: it is the
+        // backward producer of the same-cycle SMEM write-port acquire wire
+        // (next_smem_write_acquire, spec sec 5.7) that the SharedMemoryUnit's
+        // store-pop gate reads. Its other inputs are committed reads.
+        copy_engine_->evaluate();
         tensor_->evaluate();
         div_->evaluate();
         sfu_->evaluate();
@@ -587,6 +636,7 @@ bool TimingModel::tick() {
         alu_->commit();
         mul_->commit();
         tensor_->commit();
+        copy_engine_->commit();
         div_->commit();
         sfu_->commit();
         ldst_->commit();
@@ -665,6 +715,7 @@ bool TimingModel::tick() {
     alu_->seed_next();
     mul_->seed_next();
     tensor_->seed_next();
+    copy_engine_->seed_next();
     div_->seed_next();
     sfu_->seed_next();
     ldst_->seed_next();
@@ -839,6 +890,16 @@ bool TimingModel::tick() {
     // cmd_in_flight_) state.
     coalescing_->evaluate();
 
+    // The copy engine evaluates AFTER the cache / memory-interface carve-out
+    // above -- so it observes the cache's claim on the shared read-request
+    // slot and this cycle's committed responses (spec sec 5.3.4) -- and
+    // BEFORE both the TensorUnit and the SharedMemoryUnit, so its
+    // combinational-backward write-port acquire wire (next_smem_write_acquire,
+    // spec sec 5.7) is driven before its consumer reads it. It also reads the
+    // TensorUnit's committed read-port grant (single-port fallback ordering
+    // streamer > engine > SIMT), a REGISTERED read that constrains nothing.
+    copy_engine_->evaluate();
+
     // TensorUnit evaluates BEFORE SharedMemoryUnit: it is the backward
     // producer of the same-cycle SMEM-ownership acquire wire
     // (next_smem_acquire, spec §5.7) that the SharedMemoryUnit's idle-pop
@@ -926,6 +987,7 @@ bool TimingModel::tick() {
     alu_->commit();
     mul_->commit();
     tensor_->commit();
+    copy_engine_->commit();
     div_->commit();
     sfu_->commit();
     ldst_->commit();
@@ -983,6 +1045,19 @@ bool TimingModel::tick() {
         if (const auto& dispatched = opcoll_->current_output();
             dispatched && dispatched->decoded.target_unit == ExecUnit::TENSOR) {
             scoreboard_.decrement_outstanding_tensor(dispatched->warp_id);
+        }
+        // The same compensation for CPASYNC (spec sec 4.6.2): it increments
+        // the warp's outstanding-COPY counter at ISSUE, and a descriptor
+        // still in the issue->accept travel window is dropped by the flush
+        // cascade and never reaches the engine. Without this the counter
+        // leaks and copy_counters_drained() can never see zero.
+        if (const auto& issued = scheduler_->current_output();
+            issued && issued->decoded.target_unit == ExecUnit::COPY) {
+            scoreboard_.decrement_outstanding_copy(issued->warp_id);
+        }
+        if (const auto& dispatched = opcoll_->current_output();
+            dispatched && dispatched->decoded.target_unit == ExecUnit::COPY) {
+            scoreboard_.decrement_outstanding_copy(dispatched->warp_id);
         }
     }
     scoreboard_.commit();
@@ -1525,6 +1600,33 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                            kSharedMemTid, "", "", {}, snapshot.cycle);
     }
 
+    // Copy Engine hardware track (spec sec 4.6.2). Emits a busy slice while
+    // the command FIFO holds work; the slice carries the committed FIFO
+    // depth, the outstanding line-read count, the started-but-unwritten row
+    // count, and whether the engine currently owns the scratchpad write
+    // ports -- so the track shows queueing, memory exposure, and write-port
+    // ownership together.
+    if (copy_engine_->current_busy()) {
+        TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)}};
+        args.emplace_back("fifo_depth",
+                          static_cast<uint64_t>(copy_engine_->current_fifo_size()));
+        args.emplace_back("inflight_lines",
+                          static_cast<uint64_t>(copy_engine_->current_inflight_lines()));
+        args.emplace_back("pending_rows",
+                          static_cast<uint64_t>(copy_engine_->current_pending_rows()));
+        args.emplace_back("write_port_owned",
+                          copy_engine_->current_smem_write_owned());
+        update_track_slice(
+            hardware_trace_slices_[11], kHardwarePid, kCopyTid,
+            "copy:" + std::to_string(copy_engine_->current_fifo_size()) + ":" +
+                std::to_string(copy_engine_->current_inflight_lines()) + ":" +
+                std::to_string(copy_engine_->current_pending_rows()),
+            "busy", args, snapshot.cycle);
+    } else {
+        update_track_slice(hardware_trace_slices_[11], kHardwarePid, kCopyTid,
+                           "", "", {}, snapshot.cycle);
+    }
+
     structured_trace_->write_counter("active_warps", snapshot.cycle, kCounterPid, 1,
                                      {{"value", static_cast<uint64_t>(snapshot.active_warps)}});
     structured_trace_->write_counter("opcoll_busy", snapshot.cycle, kCounterPid, 1,
@@ -1704,7 +1806,7 @@ void TimingModel::finalize_trace() {
     const int tids[kHardwareTrackCount] = {
         kOpcollTid, kAluTid, kMulTid, kDivTid, kSfuTid,
         kLdstTid, kCoalescerTid, kCacheTid, kWritebackTid, kPanicTid,
-        kSharedMemTid
+        kSharedMemTid, kCopyTid
     };
     for (size_t i = 0; i < hardware_trace_slices_.size(); ++i) {
         flush_track_slice(hardware_trace_slices_[i], kHardwarePid, tids[i], end_cycle);

@@ -27,6 +27,7 @@ MODULES: list[tuple[str, str]] = [
     ("ALUUnit",                 "Execute"),
     ("MultiplyUnit",            "Execute"),
     ("TensorUnit",              "Execute"),
+    ("CopyEngine",              "Execute"),
     ("DivideUnit",              "Execute"),
     ("SfuUnit",             "Execute"),
     ("LdStUnit",                "Execute"),
@@ -61,6 +62,7 @@ ALIAS_PATTERNS_RAW: list[tuple[str, str]] = [
     (r"\bSfuUnit\b",             "SfuUnit"),
     (r"\bMultiplyUnit\b",            "MultiplyUnit"),
     (r"\bTensorUnit\b",              "TensorUnit"),
+    (r"\bCopyEngine\b",              "CopyEngine"),
     (r"\bDivideUnit\b",              "DivideUnit"),
     (r"\bDecodeStage\b",             "DecodeStage"),
     (r"\bFetchStage\b",              "FetchStage"),
@@ -73,6 +75,7 @@ ALIAS_PATTERNS_RAW: list[tuple[str, str]] = [
     # forms drop the trailing `\b` so member-access syntax like
     # `branch_tracker_.foo()` matches (the trailing `_` is a word char,
     # which would otherwise defeat `\b`).
+    (r"\bcopy_engine",               "CopyEngine"),
     (r"\bbranch_tracker",            "BranchShadowTracker"),
     (r"\bgather_file",               "LoadGatherBufferFile"),
     (r"\bwb_arbiter",                "WritebackArbiter"),
@@ -182,6 +185,10 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("OperandCollector",     "ALUUnit",          "REGISTERED", "operands"),
         ("OperandCollector",     "MultiplyUnit",     "REGISTERED", "operands"),
         ("OperandCollector",     "TensorUnit",       "REGISTERED", "operands"),
+        # CopyEngine is off-arbiter too (spec §4.6.2/§4.7): a CPASYNC arrives
+        # over the same REGISTERED opcoll pull edge but the engine presents
+        # no result at the WritebackArbiter.
+        ("OperandCollector",     "CopyEngine",       "REGISTERED", "operands"),
         ("OperandCollector",     "DivideUnit",       "REGISTERED", "operands"),
         ("OperandCollector",     "SfuUnit",      "REGISTERED", "operands"),
         ("OperandCollector",     "LdStUnit",         "REGISTERED", "operands"),
@@ -259,6 +266,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("ALUUnit",              "PanicController", "REGISTERED", "drained"),
         ("MultiplyUnit",         "PanicController", "REGISTERED", "drained"),
         ("TensorUnit",           "PanicController", "REGISTERED", "drained"),
+        ("CopyEngine",           "PanicController", "REGISTERED", "drained"),
         ("DivideUnit",           "PanicController", "REGISTERED", "drained"),
         ("SfuUnit",          "PanicController", "REGISTERED", "drained"),
         ("LdStUnit",             "PanicController", "REGISTERED", "drained"),
@@ -286,6 +294,7 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("WritebackArbiter", "ALUUnit",          "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "MultiplyUnit",     "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "TensorUnit",       "COMBINATIONAL", "writeback stall"),
+        ("WritebackArbiter", "CopyEngine",       "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "DivideUnit",       "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "SfuUnit",      "COMBINATIONAL", "writeback stall"),
         ("WritebackArbiter", "LdStUnit",         "COMBINATIONAL", "writeback stall"),
@@ -365,6 +374,33 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # §4.6.1/§8) -- the matching increment is scheduler-side at issue.
     22: [
         ("TensorUnit",       "Scoreboard",       "REGISTERED",    "tensor counter"),
+    ],
+    # Row 24: the CopyEngine's id-range share of the external-memory
+    # transport (spec §5.3.4). The COMBINATIONAL edge is the same-cycle peek
+    # at the shared read-request slot (cache priority); the REGISTERED pair
+    # is the staged read request / staged response pop and the committed
+    # response reads. The cache-side range skip adds no edge of its own --
+    # L1Cache <-> ExternalMemoryInterface is already row 15.
+    24: [
+        ("ExternalMemoryInterface", "CopyEngine",              "COMBINATIONAL", "read slot taken"),
+        ("ExternalMemoryInterface", "CopyEngine",              "REGISTERED",    "line response"),
+        ("CopyEngine",              "ExternalMemoryInterface", "REGISTERED",    "line request"),
+    ],
+    # Row 25: the CopyEngine's scratchpad WRITE-port grant (the mirror of
+    # row 21's read-port grant) plus the scheduler's copy-FIFO occupancy
+    # gate and the single-port-fallback read of the streamer's grant.
+    25: [
+        ("SharedMemoryUnit", "CopyEngine",       "REGISTERED",    "write port busy"),
+        ("CopyEngine",       "SharedMemoryUnit", "REGISTERED",    "write-port grant"),
+        ("CopyEngine",       "SharedMemoryUnit", "COMBINATIONAL", "write-port acquire"),
+        ("TensorUnit",       "CopyEngine",       "REGISTERED",    "streamer grant"),
+        ("CopyEngine",       "WarpScheduler",    "REGISTERED",    "copy FIFO occupancy"),
+    ],
+    # Row 26: CopyEngine completion drives the per-warp outstanding-copy
+    # counter decrement into the scoreboard (spec §4.6.2/§8) -- the exact
+    # peer of row 22. The matching increment is scheduler-side at issue.
+    26: [
+        ("CopyEngine",       "Scoreboard",       "REGISTERED",    "copy counter"),
     ],
 }
 

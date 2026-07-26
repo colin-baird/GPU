@@ -179,6 +179,7 @@ TIMING_MODULES: set[str] = {
     "ALUUnit",
     "MultiplyUnit",
     "TensorUnit",
+    "CopyEngine",
     "DivideUnit",
     "SfuUnit",
     "LdStUnit",

@@ -167,6 +167,7 @@ internal identifiers; the names are what Perfetto displays.
 | Hardware Blocks (200) | 9 | Writeback | Writeback arbiter activity. |
 | Hardware Blocks (200) | 10 | Panic | Panic drain state. |
 | Hardware Blocks (200) | 11 | Shared Memory | `SharedMemoryUnit` activity slices (per-warp scratchpad access, bank-conflict drain). |
+| Hardware Blocks (200) | 12 | Copy Engine | `CopyEngine` activity slices (command-FIFO depth, outstanding line reads, pending rows, write-port ownership). |
 | Counters (300) | 1 | Timing Counters | Host track for all per-cycle counter samples (§3.6). |
 
 ### 3.4 Warp state track
@@ -205,7 +206,9 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_SCOREBOARD` | Scheduler reported `SCOREBOARD` (source register still pending writeback). |
 | `WAIT_UNIT_ALU` / `WAIT_UNIT_MULTIPLY` / `WAIT_UNIT_DIVIDE` / `WAIT_UNIT_SFU` / `WAIT_UNIT_LDST` | Scheduler reported the corresponding `UNIT_BUSY_*`. |
 | `WAIT_TENSOR_FIFO_FULL` | Scheduler reported `UNIT_BUSY_TENSOR` — a `TMMA`/`TMEMLD`/`TMEMZ` could not issue because the tensor orchestrator's FIFO (default depth 128; `tensor_fifo_depth`) is full by the scheduler's in-flight occupancy accounting (`tensor_issued_total_` minus committed FIFO pushes; §4.3). Counted in `tensor_fifo_full_stall_cycles`. |
+| `WAIT_COPY_FIFO_FULL` | Scheduler reported `UNIT_BUSY_COPY` — a `CPASYNC` could not issue because the copy engine's command FIFO (default depth 16; `copy_fifo_depth`) is full by the scheduler's in-flight occupancy accounting (`copy_issued_total_` minus committed FIFO pushes; §4.3). The exact clone of the tensor gate above. Counted in `copy_fifo_full_stall_cycles`. |
 | `WAIT_TWAIT` | Scheduler reported `AT_TWAIT` — a `TWAIT imm` warp is held because its own outstanding-tensor counter is still `> imm` (`imm` is the unsigned 12-bit wait threshold; `imm = 0` is a full drain). Consumed at issue like `BARRIER` once the counter falls to `≤ imm`. Counted in `twait_stall_cycles`. |
+| `WAIT_CPWAIT` | Scheduler reported `AT_CPWAIT` — a `CPWAIT imm` warp is held because its own outstanding-**copy** counter is still `> imm` (`imm` is the unsigned 12-bit wait threshold; `imm = 0` is a full drain, meaning "every descriptor this warp enqueued has landed in the scratchpad"). Consumed at issue like `TWAIT` once the counter falls to `<= imm`. Counted in `cpwait_stall_cycles`. |
 | `WAIT_ROUND_ROBIN` | Scheduler reported `READY_NOT_SELECTED` — warp was eligible but lost the round-robin arbitration. |
 | `WAIT_L1_MSHR` | The cache reported `CacheStallReason::MSHR_FULL` while this warp was in the coalescer. |
 | `WAIT_L1_WRITE_BUFFER` | Cache reported `WRITE_BUFFER_FULL`, or a store fill is blocked by the write buffer. |
@@ -240,8 +243,9 @@ Every warp slice carries a JSON `args` object with:
 - `pc`, `raw_instruction`, `dest_reg` (uint) — instruction identifying fields.
 - `target_unit` (string) — one of `alu`, `multiply`, `divide`, `sfu`,
   `ldst`, `system`, `tensor`, `copy`, `none`. (`copy` is the asynchronous
-  global→SMEM copy engine, the `CPASYNC` target. Its timing unit does not
-  exist yet, so the string is currently unreachable in a shipping run.)
+  global→SMEM copy engine, the `CPASYNC` target, spec §4.6.2. `CPSHAPE`
+  reports `alu` and `CPWAIT` reports `system` — only `CPASYNC` is
+  dispatched to the engine.)
 - `branch_target` (uint, optional) — only when `branch_taken`.
 - `first_memory_address`, `coalesced_memory` (optional pair) — only when the
   instruction has a memory address; `coalesced_memory` is true iff all ACTIVE
@@ -295,6 +299,7 @@ Slices on the hardware tracks describe per-block occupancy. Each has a track-spe
 | Writeback | `commit` if arbiter committed, `pending` if ≥1 source ready but not committed, empty otherwise | `cycle`, `warp`, `dest_reg` (on commit) or `cycle`, `ready_sources` (on pending) |
 | Panic | `panic_drain` while active | `cycle`, `panic_warp`, `step` |
 | Shared Memory | `busy` while a SHLD/SHST access is in flight in the `SharedMemoryUnit` | `cycle`, `warp` (optional, active warp), `cycles_remaining` (BRAM-latency + bank-conflict drain countdown), `shared_fifo_depth` (current `shared_mem_fifo_` size) |
+| Copy Engine | `busy` while the `CopyEngine`'s command FIFO holds work or a line read is outstanding | `cycle`, `fifo_depth` (committed command-FIFO size), `inflight_lines` (outstanding global line reads, ≤ `copy_engine_max_inflight`), `pending_rows` (started-but-unwritten descriptor rows), `write_port_owned` (bool — the engine holds the scratchpad write-port grant, §5.7) |
 
 Empty hardware slices (key = `""`) flush the currently open slice and produce
 no new one — this is how the tracks become dashed/empty in Perfetto.
@@ -468,12 +473,12 @@ uses the same field names; the text report groups them under labeled headings.
 | `scheduler_idle_cycles` | Cycles the scheduler issued no instruction. |
 | `scheduler_frontend_stall_cycles` | Subset: at least one active warp had an empty buffer. |
 | `scheduler_stall_backend_cycles` | Subset: all active warps had buffered instructions but none could issue. |
-| `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the `NUM_REAL_EXEC_UNITS` (= 8) real `ExecUnit` values, in enum order `ALU, MULTIPLY, DIVIDE, LDST, SFU, SYSTEM, TENSOR, COPY` — this is also the element order of the JSON array. (`COPY`, the async copy engine's `CPASYNC` target, was appended when the copy-engine ISA landed; its slot stays zero until the engine's scheduler arm exists.) Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`) or the single-slot `SFU`/`LDST` (addr-gen / occupancy) was still occupied. Only the `DIVIDE`, `SFU`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
-| `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array, same 8-element `ExecUnit` indexing/order as the row above. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers the single GPRF port (`TMMA`/`TMEMLD`/`TMEMZ` are off-arbiter and reserve no bitmap slot, so they never contribute; `TMEMRD` retires on the ALU port like any fixed-latency op). A finer breakdown of `warp_stall_unit_busy[]`. |
+| `scheduler_unit_busy_stall_cycles[ExecUnit]` | Per-unit array indexed by the `NUM_REAL_EXEC_UNITS` (= 8) real `ExecUnit` values, in enum order `ALU, MULTIPLY, DIVIDE, LDST, SFU, SYSTEM, TENSOR, COPY` — this is also the element order of the JSON array. (`COPY`, the async copy engine's `CPASYNC` target.) Both the `TENSOR` and `COPY` slots stay **zero** by construction: neither op has a unit-busy poll — their issue backpressure is FIFO-occupancy accounting, counted separately in `tensor_fifo_full_stall_cycles` / `copy_fifo_full_stall_cycles`. Counts scheduler scans blocked because the target unit's structural-hazard countdown (`unit_busy_[]`) was non-zero — i.e. a non-pipelined unit (`DIVIDE`) or the single-slot `SFU`/`LDST` (addr-gen / occupancy) was still occupied. Only the `DIVIDE`, `SFU`, and `LDST` slots are ever non-zero (the fully-pipelined `ALU`/`MULTIPLY` have iteration latency 0; the `SYSTEM` slot stays zero). A finer breakdown of `warp_stall_unit_busy[]`. |
+| `scheduler_writeback_contention_stall_cycles[ExecUnit]` | Per-unit array, same 8-element `ExecUnit` indexing/order as the row above. Counts scheduler scans where a fixed-latency op could not issue because its predicted writeback cycle was already claimed in the scheduler's binding writeback bitmap — the scheduler proactively avoided a writeback collision. Covers the single GPRF port (`TMMA`/`TMEMLD`/`TMEMZ` and `CPASYNC` are off-arbiter and reserve no bitmap slot, so they never contribute; `TMEMRD` retires on the ALU port like any fixed-latency op, and `CPSHAPE` runs on the ALU with no `rd` so it reserves nothing either). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `scheduler_ldst_fifo_full_stall_cycles` | Scalar. Counts scheduler scans where an LDST issue was blocked by the event-driven LDST FIFO-occupancy gate (issuing would overflow the LdSt addr-gen FIFO). A finer breakdown of `warp_stall_unit_busy[]`. |
 | `barrier_arrivals` | `BARRIER` instructions issued — one per warp per barrier reached (§4.9). For a single all-warp barrier this equals the resident warp count; in an N-iteration loop it is N × warps. |
 | `barrier_releases` | Barrier release broadcasts — one each time every resident warp has arrived and the parked warps are freed. One per satisfied barrier (N for an N-iteration loop). |
-| `operand_collector_busy_cycles` | Cycles during which the operand collector was occupied. With the uniform single-cycle gather, every issued instruction occupies the collector for exactly one cycle (`TMMA` reads its weight base through the rd-field mux on the existing two source ports — no extra opcoll cycle). `BARRIER`, `TWAIT`, and `INVALID` are retired scheduler-side and never enter the collector. |
+| `operand_collector_busy_cycles` | Cycles during which the operand collector was occupied. With the uniform single-cycle gather, every issued instruction occupies the collector for exactly one cycle (`TMMA` reads its weight base through the rd-field mux on the existing two source ports — no extra opcoll cycle). `BARRIER`, `TWAIT`, `TMEMBASE`, `CPWAIT`, and `INVALID` are retired scheduler-side and never enter the collector; `CPASYNC` and `CPSHAPE` are ordinary two-source S-type gathers and do occupy it for one cycle. |
 | `branch_predictions` | Predictions scored (equal to branch/JAL/JALR completions). A `JOIN` (spec §2.6) is not counted here — it enters the branch shadow but has no predictor entry. A **divergent** conditional branch (`DIVERGE_PUSH`) **is** counted (it is a real branch completion), even though it never trains the predictor and never bumps `branch_mispredictions` — so on a divergent binary the mispredict *rate* `branch_mispredictions / branch_predictions` has an inflated denominator (divergent branches add to the denominator but never the numerator). |
 | `branch_mispredictions` | Predictions whose direction/target disagreed with the execution result. A **divergence** flush — a divergent conditional branch (`DIVERGE_PUSH`) or a `JOIN_SWITCH` (§2.6) — is **never** counted here, even when the static direction also happened to be wrong: a mask-driven flush executes both directions, so "predicted vs actual direction" is meaningless for it, and counting it would make the stat depend on branch direction. Only uniform branches (and JAL/JALR) can raise this counter. |
 | `branch_flushes` | Fetch redirects that flush the warp's instruction buffer. Includes ordinary mispredictions **and** the two divergence redirects (spec §2.6/§4.2): a **divergent conditional branch** (`DIVERGE_PUSH`, which always flushes to the fall-through because the active mask narrowed) and a **`JOIN_SWITCH`** (redirect to the parked group). Uniform branches and `SETRPC`/`JOIN_MERGE`/`JOIN_NOP` contribute no flush. On a divergence-free binary this equals the mispredict count exactly. |
@@ -630,11 +635,30 @@ counters (§4.6.1).
 | `tensor_fifo_full_stall_cycles` | Scheduler scans where a `TMMA`/`TMEMLD`/`TMEMZ` could not issue because the orchestrator FIFO was full by in-flight occupancy accounting (surfaced to warp tracks as `WAIT_TENSOR_FIFO_FULL`). |
 | `twait_stall_cycles` | Scheduler scans where a `TWAIT imm` warp was held because its own outstanding-tensor counter was still `> imm` (the unsigned 12-bit wait threshold; `imm = 0` is a full drain). Surfaced as `WAIT_TWAIT`. |
 
+#### Copy engine (spec §2.7, §4.6.2, §5.7; Appendix B.3)
+
+The `COPY` unit is off-arbiter like the tensor orchestrator (no writeback, no
+`UnitStats` entry), so its activity is surfaced through these dedicated scalar
+counters. All are **informational**, not frozen architectural metrics, and
+every one of them reads 0 for a binary that issues no `CPASYNC` — the
+inertness property the engine's introduction was gated on.
+
+| Field | Meaning |
+|-------|---------|
+| `copy_descriptors_completed` | Descriptors whose **last scratchpad write committed** — the `CPWAIT` release event (§4.6.2). Incremented in `CopyEngine::commit()`; completions are strictly serialized through the command-FIFO head, at most one per cycle, in arrival order. Equals the number of `CPASYNC`s issued on a completed run. |
+| `copy_rows_written` | Descriptor rows fully written to the scratchpad under the write-port grant. A row costs `ceil(row_bytes / (4 · shared_mem_banks))` port-owned cycles (one per conflict-free bank-row group), so this counts *rows*, not cycles. Sums to `Σ rows` over all completed descriptors. |
+| `copy_line_reads` | Covering global line reads the row walker issued onto the shared transport: `ceil((offset_in_line + L) / cache_line_size_bytes)` per row, where `offset_in_line = (G + r·S) mod cache_line_size_bytes`. An **unaligned** source base costs an extra read per row — the direct diagnostic for a descriptor whose `G`/`S` are not line-friendly. |
+| `copy_engine_busy_cycles` | Cycles the command FIFO held work (or a descriptor was accepted this cycle) — the engine's occupancy/utilization measure, the peer of `tensor_tile_cycles`. Gated on a this-cycle scratch flag so a writeback-stall-frozen cycle is not double-counted. |
+| `copy_mem_wait_cycles` | Busy cycles on which **no row was written while at least one line read was outstanding** — the memory-latency exposure the in-flight budget exists to hide. Raising `copy_engine_max_inflight` should shrink this with the row/line/descriptor totals unchanged; if it does not, the bottleneck is the write port or the request slot, not memory concurrency. |
+| `copy_fifo_full_stall_cycles` | Scheduler scans where a `CPASYNC` could not issue because the copy engine's command FIFO was full by in-flight occupancy accounting (`copy_issued_total_` minus committed FIFO pushes; §4.3). Surfaced to warp tracks as `WAIT_COPY_FIFO_FULL`. The exact clone of `tensor_fifo_full_stall_cycles`. |
+| `cpwait_stall_cycles` | Scheduler scans where a `CPWAIT imm` warp was held because its own outstanding-**copy** counter was still `> imm` (the unsigned 12-bit wait threshold; `imm = 0` is a full drain). Surfaced as `WAIT_CPWAIT`. |
+| `copy_write_port_blocked_shst_cycles` | Cycles a `SHST` at the head of `shared_mem_fifo_` was withheld because the engine owned — or was acquiring — the scratchpad write ports (§5.7). The **priority-inversion watch counter**: the engine has absolute priority on the write side, and this is the residual cost to the SIMT store path. Structurally bounded (one cycle per bank-row group, DRAM-paced), so a large value means an engine-heavy kernel is also doing heavy `SHST` staging — the case to re-examine. Counted by `SharedMemoryUnit::evaluate()`, not by the engine. Always 0 when no descriptor is in flight; loads are never counted here (under dual-port banks they pop regardless; under single-port banks the grant blocks them but this counter stays store-only). |
+
 ### 5.4 Report formats
 
 - **Text (`Stats::report`)**: `=== GPU Simulator Statistics ===` with named
   sections for Global, Per-Warp, Pipeline, Warp Divergence, Execution Units,
-  Memory System, Shared Memory, Tensor Core, and Writeback. Percentages and
+  Memory System, Shared Memory, Tensor Core, Copy Engine, and Writeback. Percentages and
   derived metrics (IPC, utilization, hit rate, avg load latency) appear where
   applicable.
 - **JSON (`Stats::report_json`, enabled by `--json`)**: a single flat object.
@@ -677,6 +701,22 @@ Observability has dedicated coverage in
 Unit tests for `Stats` live implicitly across the component tests, which are
 the sole producers of the counters they verify. End-to-end validation of
 counter values happens in `test_integration.cpp` (the "stats collection" case).
+
+The copy engine's observability surface has its own coverage:
+
+- [`sim/tests/test_copy_engine.cpp`](../sim/tests/test_copy_engine.cpp) pins
+  `copy_descriptors_completed` / `copy_rows_written` / `copy_line_reads`
+  against closed-form derivations of the row walker, and asserts that a
+  deeper `copy_engine_max_inflight` strictly reduces `copy_mem_wait_cycles`
+  with the other three unchanged.
+- [`sim/tests/test_copy_write_arbitration.cpp`](../sim/tests/test_copy_write_arbitration.cpp)
+  pins `copy_write_port_blocked_shst_cycles` (it fires only for a withheld
+  head `SHST`, never for a load).
+- [`sim/tests/test_copy_backpressure_wait.cpp`](../sim/tests/test_copy_backpressure_wait.cpp)
+  pins `copy_fifo_full_stall_cycles` / `cpwait_stall_cycles` and the
+  `WAIT_COPY_FIFO_FULL` / `WAIT_CPWAIT` rest reasons on the committed
+  per-cycle snapshot, including the all-zero case for a binary that issues
+  no `CPASYNC`.
 
 ---
 

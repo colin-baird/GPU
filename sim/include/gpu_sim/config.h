@@ -102,6 +102,20 @@ struct SimConfig {
     // halves activation fetch traffic on the hit. Set false to measure the
     // reuse win (tensor_stage_a_reuse_hits then reads 0).
     bool tensor_stage_a_reuse = true;
+    // Depth of the copy engine's single command FIFO, holding every enqueued-
+    // but-incomplete CPASYNC descriptor from every warp (spec sec 4.6.2).
+    // validate() enforces [1, 255]: the FIFO-occupancy issue gate is the only
+    // bound on one warp's outstanding-copy count and the per-warp counter is
+    // 8-bit -- the identical coupling tensor_fifo_depth has.
+    uint32_t copy_fifo_depth = 16;
+    // Concurrent 128-B global line reads the copy engine may have
+    // outstanding, one line buffer each (spec sec 4.6.2). Deliberately above
+    // num_mshrs (default 4) -- staging concurrency is no longer capped by the
+    // cache's miss parallelism. It is also the WIDTH of the engine's
+    // response-id range [num_mshrs, num_mshrs + copy_engine_max_inflight)
+    // (spec sec 5.3.4) and a term in the DRAMSim3 request-FIFO capacity bound
+    // (spec sec 5.6). validate() enforces >= 1.
+    uint32_t copy_engine_max_inflight = 8;
 
     // Shared memory (scratchpad)
     // The per-SM scratchpad backing SHLD/SHST. Word-only, 4-byte aligned;
@@ -143,13 +157,15 @@ struct SimConfig {
     std::string dramsim3_output_dir = "/tmp/dramsim3";
     double      fpga_clock_mhz = 150.0;
     double      dram_clock_mhz = 400.0;             // DDR3-800 I/O = 400 MHz
-    // Sized to exactly absorb the cache's worst-case simultaneous in-flight
-    // submits: (num_mshrs + write_buffer_depth) chunks_per_line. validate()
-    // rejects any value below this minimum. The default tracks the simulator
-    // defaults (4 MSHRs + 4-deep write buffer + 4 chunks/line = 32). Sizing
-    // larger than the minimum is wasteful — the cache cannot produce more
-    // outstanding chunks than the architectural bound.
-    uint32_t    dramsim3_request_fifo_depth = 32;
+    // Sized to exactly absorb both read requesters' and the write buffer's
+    // worst-case simultaneous in-flight submits:
+    // (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
+    // chunks_per_line (spec sec 5.6). validate() rejects any value below this
+    // minimum. The default tracks the simulator defaults (4 MSHRs + 8
+    // copy-engine line buffers + 4-deep write buffer, chunked by 4 = 64).
+    // Sizing larger than the minimum is wasteful — the three clients together
+    // cannot produce more outstanding chunks than the architectural sum.
+    uint32_t    dramsim3_request_fifo_depth = 64;
     uint32_t    dramsim3_bytes_per_burst = 32;      // BL8 x 32-bit = 32 B
     // Synthetic write-commit latency, in DRAM cycles (tCK): how long after a
     // write-through is issued to DRAM its write ack is released to the cache

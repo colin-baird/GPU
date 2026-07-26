@@ -15,6 +15,7 @@ add_subdirectory(mshr_same_line_race)
 add_subdirectory(jalr_storm)
 add_subdirectory(divide_chain)
 add_subdirectory(panic_drain_test)
+add_subdirectory(copy_engine_smoke)
 
 # The exit-code taxonomy test spawns the runner executable (gpu_sim). Only wire
 # it up when that target is present — the full-project build adds the runner

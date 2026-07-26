@@ -436,6 +436,18 @@ void L1Cache::handle_responses() {
     // same-cycle stage_push.
     if (mem_if_.current_has_response()) {
         auto resp = mem_if_.current_response_front();
+        // Shared response FIFO, disjoint head ownership by id range (spec
+        // §5.3.4). Ids in [num_mshrs, num_mshrs + copy_engine_max_inflight)
+        // belong to the copy engine's line buffers, not to this MSHR file:
+        // leave the head UN-POPPED and consume nothing this cycle. The
+        // engine, evaluating later in the same sweep, pops it. The two pops
+        // are mutually exclusive by the range check, and this skip adds no
+        // early return ahead of the unconditional write-ack drain above, so
+        // the §5.3.3 deadlock invariant is untouched. Never true with an
+        // idle engine: no instruction can produce a copy-range id.
+        if (resp.mshr_id >= mshrs_.num_entries()) {
+            return;
+        }
         mem_if_.stage_response_pop();
 
         auto& pf = pending_fill_.next_mut();

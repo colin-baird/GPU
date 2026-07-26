@@ -84,6 +84,14 @@ public:
     // Cache reads same-cycle (cache.evaluate runs before mem_if.evaluate
     // in tick order; cache reads the value mem_if produced last cycle).
     virtual bool next_request_stall() const = 0;
+    // COMBINATIONAL backward peek at THIS cycle's read-request slot: true
+    // once a requester has staged a read into it. There is exactly one
+    // registered read-request slot per cycle and two clients share it
+    // (spec §5.3.4): the L1 takes it whenever it wants it, and the copy
+    // engine — which evaluates after the cache/mem_if block — stages a read
+    // only on cycles this reads false. Asserted == blocking for the engine,
+    // matching the polarity of every other backward stall on this surface.
+    virtual bool next_read_request_staged() const = 0;
 
     // Direct synchronous API. Test-direct path: tests that exercise mem_if
     // in isolation (test_dramsim3_memory, test_timing_components) push
@@ -167,6 +175,12 @@ public:
     // unbounded, so the producer half has no condition under which it
     // would assert.
     bool next_request_stall() const override { return request_stall_.value(); }
+    // Same-cycle peek at the staged read-request slot (spec §5.3.4). The
+    // PulseReg defaults to T{} every cycle, so `next().valid` is exactly
+    // "a requester has claimed the slot this cycle".
+    bool next_read_request_staged() const override {
+        return read_request_.next().valid;
+    }
 
     bool submit_read(uint32_t line_addr, uint32_t mshr_id) override;
     bool submit_write(uint32_t line_addr) override;

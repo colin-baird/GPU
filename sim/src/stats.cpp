@@ -49,6 +49,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         out << "  LDST FIFO-full stall:    " << scheduler_ldst_fifo_full_stall_cycles << "\n";
         out << "  Tensor FIFO-full stall:  " << tensor_fifo_full_stall_cycles << "\n";
         out << "  TWAIT stall:             " << twait_stall_cycles << "\n";
+        out << "  Copy FIFO-full stall:    " << copy_fifo_full_stall_cycles << "\n";
+        out << "  CPWAIT stall:            " << cpwait_stall_cycles << "\n";
     }
     out << "Barrier arrivals:          " << barrier_arrivals << "\n";
     out << "Barrier releases:          " << barrier_releases << "\n";
@@ -197,6 +199,17 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     }
     out << "\n";
 
+    out << "--- Copy Engine ---\n";
+    out << "Descriptors completed:     " << copy_descriptors_completed << "\n";
+    out << "Rows written:              " << copy_rows_written << "\n";
+    out << "Line reads:                " << copy_line_reads << "\n";
+    out << "Engine busy cycles:        " << copy_engine_busy_cycles << "\n";
+    out << "Memory-wait cycles:        " << copy_mem_wait_cycles << "\n";
+    out << "FIFO-full stall cycles:    " << copy_fifo_full_stall_cycles << "\n";
+    out << "CPWAIT stall cycles:       " << cpwait_stall_cycles << "\n";
+    out << "SHST write-port blocked:   " << copy_write_port_blocked_shst_cycles << "\n";
+    out << "\n";
+
     out << "--- Writeback ---\n";
     out << "Fixed WB preempted cycles: " << fixed_writeback_preempted_cycles << "\n";
     out << "Divide opportunistic drains: " << divide_opportunistic_drain_count << "\n";
@@ -253,6 +266,9 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         out << "  \"tensor_fifo_full_stall_cycles\": "
             << tensor_fifo_full_stall_cycles << ",\n";
         out << "  \"twait_stall_cycles\": " << twait_stall_cycles << ",\n";
+        out << "  \"copy_fifo_full_stall_cycles\": "
+            << copy_fifo_full_stall_cycles << ",\n";
+        out << "  \"cpwait_stall_cycles\": " << cpwait_stall_cycles << ",\n";
     }
     out << "  \"barrier_arrivals\": " << barrier_arrivals << ",\n";
     out << "  \"barrier_releases\": " << barrier_releases << ",\n";
@@ -357,6 +373,16 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         out << tensor_stream_conflict_histogram[n];
     }
     out << "],\n";
+
+    // Copy engine
+    out << "  \"copy_descriptors_completed\": "
+        << copy_descriptors_completed << ",\n";
+    out << "  \"copy_rows_written\": " << copy_rows_written << ",\n";
+    out << "  \"copy_line_reads\": " << copy_line_reads << ",\n";
+    out << "  \"copy_engine_busy_cycles\": " << copy_engine_busy_cycles << ",\n";
+    out << "  \"copy_mem_wait_cycles\": " << copy_mem_wait_cycles << ",\n";
+    out << "  \"copy_write_port_blocked_shst_cycles\": "
+        << copy_write_port_blocked_shst_cycles << ",\n";
 
     // Writeback
     out << "  \"fixed_writeback_preempted_cycles\": "

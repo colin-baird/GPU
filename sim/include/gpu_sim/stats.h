@@ -61,6 +61,14 @@ struct Stats {
     // Cycles a warp was ineligible at TWAIT because its outstanding-tensor
     // counter was still above the wait threshold (v1: always 0).
     uint64_t twait_stall_cycles = 0;
+    // Cycles a CPASYNC issue was refused because the copy engine's
+    // FIFO-occupancy accounting (§4.3, WAIT_COPY_FIFO_FULL — the tensor-gate
+    // clone) predicted an overflow. Distinct from
+    // scheduler_unit_busy_stall_cycles because COPY has no unit-busy poll.
+    uint64_t copy_fifo_full_stall_cycles = 0;
+    // Cycles a warp was ineligible at CPWAIT because its outstanding-copy
+    // counter was still above the wait threshold (§2.7.3).
+    uint64_t cpwait_stall_cycles = 0;
 
     // Barrier synchronization (all-warp BARRIER). barrier_arrivals counts
     // BARRIER instructions issued (one per warp per barrier reached);
@@ -274,6 +282,33 @@ struct Stats {
     // conflict-free bucket and should be the ONLY populated bucket once the
     // operand layout conforms.
     std::array<uint64_t, WARP_SIZE> tensor_stream_conflict_histogram{};
+
+    // Asynchronous global->SMEM copy engine (spec sec 2.7, 4.6.2, 5.7;
+    // Appendix B.3). All informational -- none is a frozen architectural
+    // metric, and every one is 0 for a binary that issues no CPASYNC.
+    //   copy_descriptors_completed  descriptors whose LAST scratchpad write
+    //                               committed (the CPWAIT release event).
+    //   copy_rows_written           descriptor rows fully written to the
+    //                               scratchpad under the write-port grant.
+    //   copy_line_reads             covering global line reads the row walker
+    //                               issued onto the shared transport.
+    //   copy_engine_busy_cycles     cycles the command FIFO held work.
+    //   copy_mem_wait_cycles        busy cycles on which no row was written
+    //                               while a line read was outstanding -- the
+    //                               memory-latency exposure the in-flight
+    //                               budget exists to hide.
+    //   copy_write_port_blocked_shst_cycles  cycles a SHST at the shared-mem
+    //                               FIFO head was withheld because the engine
+    //                               owned (or was acquiring) the write ports
+    //                               -- the priority-inversion watch counter
+    //                               (spec sec 5.7). Counted by the
+    //                               SharedMemoryUnit, not the engine.
+    uint64_t copy_descriptors_completed = 0;
+    uint64_t copy_rows_written = 0;
+    uint64_t copy_line_reads = 0;
+    uint64_t copy_engine_busy_cycles = 0;
+    uint64_t copy_mem_wait_cycles = 0;
+    uint64_t copy_write_port_blocked_shst_cycles = 0;
 
     // Writeback. fixed_writeback_preempted_cycles counts cycles a DUE
     // reserved-slot writeback was held off because a higher-priority load took

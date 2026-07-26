@@ -89,9 +89,16 @@ public:
     void set_next_write_request(uint32_t line_addr) override;
     // COMBINATIONAL backward stall — true when the write region of the
     // request FIFO can't accept another write's worth of chunks. Reads
-    // are never stalled (the read region is sized to num_mshrs * chunks_per_line).
+    // are never stalled (the read region is sized to
+    // (num_mshrs + copy_engine_max_inflight) * chunks_per_line).
     // Backed by request_stall_ Wire<bool>; one-line forwarder to .value().
     bool next_request_stall() const override { return request_stall_.value(); }
+    // Same-cycle peek at the staged read-request slot (spec §5.3.4), the
+    // copy engine's cache-priority arbitration read. Same PulseReg shape as
+    // FixedLatencyMemory's.
+    bool next_read_request_staged() const override {
+        return read_request_.next().valid;
+    }
 
     bool submit_read(uint32_t line_addr, uint32_t mshr_id) override;
     bool submit_write(uint32_t line_addr) override;
@@ -182,9 +189,11 @@ private:
     uint32_t line_size_;         // config
     uint32_t chunks_per_line_;   // config
     // The request FIFO is logically split into two reserved regions:
-    //   - reads: num_mshrs * chunks_per_line slots, never starved by writes,
-    //     guaranteeing submit_read always succeeds (since at most num_mshrs
-    //     reads can be in flight by MSHR construction).
+    //   - reads: (num_mshrs + copy_engine_max_inflight) * chunks_per_line
+    //     slots — one term per read requester (spec sec 5.3.4) — never
+    //     starved by writes, guaranteeing submit_read always succeeds (at
+    //     most num_mshrs cache reads are in flight by MSHR construction plus
+    //     at most copy_engine_max_inflight copy-engine line reads).
     //   - writes: write_buffer_depth * chunks_per_line slots — submit_write
     //     returns false when the write region is full, which the cache
     //     consumes as backpressure (drain_write_buffer pops only on success).
@@ -194,7 +203,9 @@ private:
     uint32_t write_region_capacity_; // config
     // Architectural bounds on the two completion queues, each asserted at
     // its push site:
-    //   - read responses: at most one per in-flight MSHR, so num_mshrs.
+    //   - read responses: at most one per in-flight MSHR plus one per
+    //     in-flight copy-engine line buffer, so
+    //     num_mshrs + copy_engine_max_inflight (spec sec 5.3.4).
     //   - write acks: the cache caps enqueued-but-unacked write-throughs at
     //     max_outstanding_writes; the synthetic write ack is 1:1 with
     //     submit_write, so the write-ack queue holds a subset of those. The
@@ -300,7 +311,10 @@ private:
     // Reg<T>).
     RegFifo<PendingWriteAck> pending_write_acks_;
 
-    // Per-MSHR read reassembly. Indexed by mshr_id; sized to cfg.num_mshrs.
+    // Per-id read reassembly. Indexed by the RESPONSE ID over the shared id
+    // space (spec sec 5.3.4): cache MSHR indices in [0, num_mshrs) and
+    // copy-engine line buffers in [num_mshrs, num_mshrs +
+    // copy_engine_max_inflight). Sized to the sum.
     // Owned by the DRAM-clock half (the submit_read entry that activates a
     // slot is also written by the fabric half — intra-tick next_mut() shape).
     Reg<std::vector<ReadAssembly>> read_assembly_;
