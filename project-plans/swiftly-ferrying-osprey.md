@@ -599,10 +599,17 @@ the first id, so one of the two requesters never receives its response and its
 `read_assembly_` slot stays `active` forever. The map was safe under the cache's MSHR
 merging (never two MSHRs for one line); the copy engine is an independent requester with
 no such invariant and, at `S = L = 16`, routinely has 8 concurrent reads of the *same*
-line. This is a **latent Phase-3 bug, not a Phase-5 one** — reverting the kernels only
-returns it to unreachable. Logged in `UNTESTED.md`. Note `tests/run_workload_benchmarks.sh`
-has a dramsim3 mode, so any future engine kernel with same-line row concurrency will hang
-the workload suite.
+line. This is a **latent Phase-3 bug, not a Phase-5 one** — and the initial assessment
+that reverting the kernels "returns it to unreachable" was **wrong**: the shipped
+`matmul_shared` conversion reaches it at `K = 64` (stride-64 ragged-tail rows, two per
+line), verified by running `matmul_shared_cc_bench --k=64 --memory-backend=dramsim3`
+against the Phase-4 tree — watchdog timeout, warps parked at `wait_cpwait`.
+**FIXED in this same phase's commit**: `read_chunk_to_mshr_` became a chunk → waiter-list
+map and duplicate in-flight reads merge memory-side (one DRAM transaction, every waiter
+satisfied at completion — a real controller's read-merge queue). The K=64 repro passes;
+default-shape dramsim3 timing is unchanged (the merge never fires without duplicates);
+a targeted regression test straddling the cache/engine id ranges landed in
+`test_dramsim3_memory.cpp`, and the interim `UNTESTED.md` entry was retired with it.
 
 **Deferral table.**
 
@@ -647,10 +654,33 @@ convertible**, and even then the expected result is neutral rather than a win. O
 Docs updated in this phase regardless of the deferral: the "when to use which path"
 boundary rule in `resources/kernel_cc_programming_model.md` (now including the
 `L`-width rule and the pre-tiled-source anti-pattern, with the attention kernels as the
-canonical SIMT-side examples), a factual no-cross-row-line-reuse note in spec §4.6.2,
-and the `UNTESTED.md` entry for the DRAMSim3 hazard.
+canonical SIMT-side examples) and a factual no-cross-row-line-reuse note in spec §4.6.2.
+The DRAMSim3 hazard was fixed in-phase (above), so no `UNTESTED.md` entry survives.
 
 ### Phase 6 — Consolidation, docs, commit
+
+#### Phase 6 result — COMPLETE (2026-07-26)
+
+`consolidation-reviewer` over `8ea4dcc..HEAD`: 0 blockers surviving triage. Applied in
+the Phase-6 commit: shared `isa::pack_copy_shape`/`unpack_copy_shape` (8 hand-rolled
+sites converted; the packing layout stays independently pinned by
+`copy_engine_smoke_kernel.S`'s literal encodings + byte checks, recorded in the isa.h
+comment); the three CP test encoders promoted into `rv32_encode.h` (local clones and
+hand-rolled ADDI/BLT/SETRPC deleted); `CopyOp::pc/raw_instruction/issue_cycle` kept with
+the TensorOp-parity justification comment; a TILE-address agreement check added to
+`copy_engine_smoke_bench` (the isa.h "cannot drift" claim is now test-enforced); the
+plan's own Phase-5 record corrected (the DRAMSim3 deadlock was reachable and FIXED
+in-range, not left latent); orchestrator docs (README, onboarding incl. a stale
+pre-wait_group TWAIT bullet, AGENTS.md blurb + structure, fpga_resource_budget copy-
+engine row ≈2 M10K → total ≈190/557).
+
+**Deferred hygiene (logged, non-blocking):** extract a shared `copy_test_support.h`
+fixture header for the four `test_copy_*.cpp` files; collapse the scheduler's
+TENSOR/COPY FIFO-gate near-clones and the TWAIT/CPWAIT/TMEMBASE issue-consumed arms
+behind small helpers; reduce the six-way restatement of the §2.7 legality list to
+one normative copy (spec §2.7) + pointers; pre-existing `trace_and_perf_counters.md`
+gemv divergence-counter example drift (measures 128/8 today vs documented 64/4 —
+predates this effort).
 
 `consolidation-reviewer` over the full range (expected finds: dead staging helpers,
 duplicated descriptor math between functional model and tests). Doc obligations table

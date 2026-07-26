@@ -17,6 +17,13 @@
 //     than by calling isa::copy_tile_dest_addr(), so a change to the shipping
 //     helper has to break this test instead of silently agreeing with itself.
 //
+// The TILE address math therefore exists in more than one place (this file's
+// reference, isa::copy_tile_dest_addr(), and the functional model's walk
+// through it). isa.h claims that single definition "cannot drift"; this bench
+// is what ENFORCES the claim, by asserting the two independent statements agree
+// on every (row, col) of the descriptor extent -- see check_tile_addr_agreement()
+// below -- in addition to validating the copied bytes end to end.
+//
 // It also checks the engine's own counters (spec Appendix B.3): one
 // completion per descriptor per warp, R rows written per descriptor, and the
 // exact covering-line count derived from the descriptor geometry.
@@ -24,6 +31,7 @@
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
@@ -159,16 +167,19 @@ std::vector<uint8_t> expected_linear() {
 //
 // The XOR is a per-tile bijection, so every destination byte is written
 // exactly once -- asserted below by the write-coverage check.
+uint32_t ref_tile_dest(uint32_t r, uint32_t j) {
+    const uint32_t d = kTileDest + (r >> 4) * (kTileRowBytes / 16u) * 256u +
+                       (j >> 4) * 256u + ((r & 15u) << 4) + (j & 15u);
+    return d ^ ((d >> 4) & 0x70u);
+}
+
 std::vector<uint8_t> expected_tile(bool& bijective) {
     const uint32_t span = kTileRows * kTileRowBytes;
     std::vector<uint8_t> out(span, 0);
     std::vector<uint8_t> written(span, 0);
     for (uint32_t r = 0; r < kTileRows; ++r) {
         for (uint32_t j = 0; j < kTileRowBytes; ++j) {
-            uint32_t d = kTileDest + (r >> 4) * (kTileRowBytes / 16u) * 256u +
-                         (j >> 4) * 256u + ((r & 15u) << 4) + (j & 15u);
-            d ^= (d >> 4) & 0x70u;
-            const uint32_t off = d - kTileDest;
+            const uint32_t off = ref_tile_dest(r, j) - kTileDest;
             out[off] = source_byte(r * kTileStride + j);
             written[off]++;
         }
@@ -178,6 +189,25 @@ std::vector<uint8_t> expected_tile(bool& bijective) {
         if (written[i] != 1) bijective = false;
     }
     return out;
+}
+
+// Cross-check: the reference above and the shipping isa::copy_tile_dest_addr()
+// must agree on every element of the descriptor extent. isa.h names this
+// function as the enforcement of its "single definition ... cannot drift"
+// claim, so the two statements of the layout are compared directly here rather
+// than only indirectly through the copied bytes (which a compensating pair of
+// errors in the walk and the reference could in principle survive).
+uint32_t check_tile_addr_agreement() {
+    uint32_t mismatches = 0;
+    for (uint32_t r = 0; r < kTileRows; ++r) {
+        for (uint32_t j = 0; j < kTileRowBytes; ++j) {
+            if (isa::copy_tile_dest_addr(kTileDest, kTileRowBytes, r, j) !=
+                ref_tile_dest(r, j)) {
+                ++mismatches;
+            }
+        }
+    }
+    return mismatches;
 }
 
 } // namespace
@@ -246,14 +276,18 @@ int main(int argc, char* argv[]) {
              covering_lines(kSrcBase, kTileStride, kTileRows, kTileRowBytes,
                             config.cache_line_size_bytes)) * warps;
 
+        const uint32_t tile_addr_mismatches = check_tile_addr_agreement();
+
         const bool match_linear = linear_mismatches == 0;
         const bool match_tile = tile_mismatches == 0;
+        const bool match_tile_addr = tile_addr_mismatches == 0;
         const bool match_descriptors =
             stats.copy_descriptors_completed == want_descriptors;
         const bool match_rows = stats.copy_rows_written == want_rows;
         const bool match_lines = stats.copy_line_reads == want_lines;
-        const bool ok = match_linear && match_tile && tile_bijective &&
-                        match_descriptors && match_rows && match_lines;
+        const bool ok = match_linear && match_tile && match_tile_addr &&
+                        tile_bijective && match_descriptors && match_rows &&
+                        match_lines;
 
         if (opts.json_output) {
             std::ostringstream ss;
@@ -267,9 +301,11 @@ int main(int argc, char* argv[]) {
                   << ",\n  \"expected_lines\": " << want_lines
                   << ",\n  \"linear_mismatches\": " << linear_mismatches
                   << ",\n  \"tile_mismatches\": " << tile_mismatches
+                  << ",\n  \"tile_addr_mismatches\": " << tile_addr_mismatches
                   << ",\n  \"tile_bijective\": " << (tile_bijective ? "true" : "false")
                   << ",\n  \"match_linear\": " << (match_linear ? "true" : "false")
                   << ",\n  \"match_tile\": " << (match_tile ? "true" : "false")
+                  << ",\n  \"match_tile_addr\": " << (match_tile_addr ? "true" : "false")
                   << ",\n  \"match_descriptors\": " << (match_descriptors ? "true" : "false")
                   << ",\n  \"match_rows\": " << (match_rows ? "true" : "false")
                   << ",\n  \"match_lines\": " << (match_lines ? "true" : "false");
@@ -285,6 +321,10 @@ int main(int argc, char* argv[]) {
                       << (match_tile ? " OK" : " MISMATCH")
                       << "  (per-tile bijection: "
                       << (tile_bijective ? "OK" : "BROKEN") << ")\n";
+            std::cout << "  TILE address agreement (reference vs "
+                         "isa::copy_tile_dest_addr): " << tile_addr_mismatches
+                      << " mismatches"
+                      << (match_tile_addr ? " OK" : " MISMATCH") << "\n";
             std::cout << "  descriptors completed: " << stats.copy_descriptors_completed
                       << "  (expected " << want_descriptors << ")"
                       << (match_descriptors ? " OK" : " MISMATCH") << "\n";

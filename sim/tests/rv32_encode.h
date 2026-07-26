@@ -14,7 +14,8 @@
 // because one file needs a wait-group-threshold arity. Tensor / shared-memory
 // and other file-specific mnemonics (TMMA_LO, TMEMRD, SHLD, SFU, ...) remain
 // local as well; they are thin wrappers over the shared positional encoders
-// below.
+// below. The three copy-engine ops (CPASYNC / CPSHAPE / CPWAIT) DO qualify --
+// every test that encodes them encodes them identically -- so they live here.
 
 #include "gpu_sim/isa.h"
 
@@ -131,6 +132,25 @@ inline uint32_t SETRPC(int32_t rpc_offset) {
 // instruction is placed at (spec sec 2.6).
 inline uint32_t JOIN() {
     return i_type(0, 0, isa::FUNCT3_JOIN, 0, isa::OP_TENSOR);
+}
+
+// The three asynchronous copy-engine ops (custom-2, spec sec 2.7). Unlike the
+// other custom-extension mnemonics these ARE identical everywhere they appear,
+// so they live here rather than being restated per test file.
+
+// CPASYNC rs1, rs2: enqueue one copy descriptor. S-type, imm12 reserved 0.
+inline uint32_t CPASYNC(uint32_t rs1_gsrc, uint32_t rs2_sdst) {
+    return s_type(0, rs2_sdst, rs1_gsrc, isa::FUNCT3_CPASYNC, isa::OP_SHLD);
+}
+
+// CPSHAPE rs1, rs2: set this warp's copy shape. S-type, imm12 reserved 0.
+inline uint32_t CPSHAPE(uint32_t rs1_stride, uint32_t rs2_packed) {
+    return s_type(0, rs2_packed, rs1_stride, isa::FUNCT3_CPSHAPE, isa::OP_SHLD);
+}
+
+// CPWAIT imm12: wait_group on this warp's outstanding-copy counter. I-type.
+inline uint32_t CPWAIT(int32_t threshold) {
+    return i_type(threshold, 0, isa::FUNCT3_CPWAIT, 0, isa::OP_SHLD);
 }
 
 } // namespace gpu_sim

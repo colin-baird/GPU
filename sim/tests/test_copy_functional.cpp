@@ -4,10 +4,11 @@
 // functions, and the PANIC_COPY_DESC (0xB) descriptor-legality contract.
 // Written against project-plans/swiftly-ferrying-osprey.md § The ISA surface.
 //
-// Scope: FunctionalModel::execute() ONLY. The timing-model copy engine does not
-// exist yet (plan Phase 3), so nothing here runs a kernel through the timing
-// model or the runner -- the architectural claim under test is that a CPASYNC
-// commits the WHOLE copy at issue, in program order, exactly like TMMA.
+// Scope: FunctionalModel::execute() ONLY. The timing-model copy engine is
+// tested separately (test_copy_engine.cpp and peers), so nothing here runs a
+// kernel through the timing model or the runner -- the architectural claim
+// under test is that a CPASYNC commits the WHOLE copy at issue, in program
+// order, exactly like TMMA.
 //
 // Claim map:
 //   LINEAR addressing   -> "CopyEngine ISA: LINEAR copy ..."
@@ -37,31 +38,13 @@ using namespace gpu_sim;
 
 namespace {
 
-// --- encoding helpers (positional encoders come from rv32_encode.h) ---------
+// --- encoding helpers -------------------------------------------------------
+// The positional encoders, ADDI / BLT / SETRPC, and the three copy-engine
+// mnemonics (CPASYNC / CPSHAPE / CPWAIT) all come from rv32_encode.h; only the
+// tensor mnemonics this file needs are local.
 
-// CPASYNC rs1, rs2 -- custom-2 funct3=0x4, S-type, imm12 reserved 0.
-uint32_t encode_cpasync(uint32_t rs1_gsrc, uint32_t rs2_sdst) {
-    return s_type(0, rs2_sdst, rs1_gsrc, isa::FUNCT3_CPASYNC, isa::OP_SHLD);
-}
-// CPSHAPE rs1, rs2 -- custom-2 funct3=0x5, S-type, imm12 reserved 0.
-uint32_t encode_cpshape(uint32_t rs1_stride, uint32_t rs2_packed) {
-    return s_type(0, rs2_packed, rs1_stride, isa::FUNCT3_CPSHAPE, isa::OP_SHLD);
-}
-// CPWAIT imm12 -- custom-2 funct3=0x6, I-type.
-uint32_t encode_cpwait(int32_t threshold) {
-    return i_type(threshold, 0, isa::FUNCT3_CPWAIT, 0, isa::OP_SHLD);
-}
-uint32_t encode_addi(uint32_t rd, uint32_t rs1, int32_t imm) {
-    return i_type(imm, rs1, isa::FUNCT3_ADD_SUB, rd, isa::OP_ALU_I);
-}
 uint32_t encode_csrrs_lane_id(uint32_t rd) {
     return i_type(isa::CSR_LANE_ID, 0, isa::FUNCT3_CSRRS, rd, isa::OP_SYSTEM);
-}
-uint32_t encode_setrpc(int32_t rpc_offset) {
-    return b_type(rpc_offset, 0, 0, isa::FUNCT3_SETRPC, isa::OP_TENSOR);
-}
-uint32_t encode_blt(uint32_t rs1, uint32_t rs2, int32_t offset) {
-    return b_type(offset, rs2, rs1, isa::FUNCT3_BLT, isa::OP_BRANCH);
 }
 uint32_t encode_tmma(uint32_t rs1, uint32_t rd_field, int32_t row, bool hi) {
     return i_type(row, rs1, hi ? isa::FUNCT3_TMMA_HI : isa::FUNCT3_TMMA_LO,
@@ -69,13 +52,6 @@ uint32_t encode_tmma(uint32_t rs1, uint32_t rd_field, int32_t row, bool hi) {
 }
 uint32_t encode_tmemrd(uint32_t rd, int32_t row) {
     return i_type(row, 0, isa::FUNCT3_TMEMRD, rd, isa::OP_TENSOR);
-}
-
-// The kernel-side GPU_CP_SHAPE_PACK, restated independently so a packing-layout
-// change has to break this test rather than silently agree with itself.
-uint32_t pack_shape(uint32_t rows, uint32_t row_bytes, uint32_t mode) {
-    return ((mode & 0xFu) << 28) | ((rows & 0xFFFu) << 16) |
-           (row_bytes & 0xFFFFu);
 }
 
 SimConfig make_config(uint32_t num_warps = 1) {
@@ -120,13 +96,13 @@ struct CopyFixture {
                 uint32_t row_bytes, uint32_t mode, uint32_t src_bytes = 0)
         : config(make_config()), model(config) {
         config.kernel_args[0] = stride;                              // x1 = S
-        config.kernel_args[1] = pack_shape(rows, row_bytes, mode);   // x2 = packed
+        config.kernel_args[1] = isa::pack_copy_shape(rows, row_bytes, mode);   // x2 = packed
         config.kernel_args[2] = gsrc;                                // x3 = G
         config.kernel_args[3] = sdst;                                // x4 = D
         model.init_kernel(config);
         if (src_bytes > 0) fill_global(model.memory(), gsrc, src_bytes);
-        model.instruction_memory().write(0, encode_cpshape(1, 2));
-        model.instruction_memory().write(1, encode_cpasync(3, 4));
+        model.instruction_memory().write(0, CPSHAPE(1, 2));
+        model.instruction_memory().write(1, CPASYNC(3, 4));
     }
 
     void run() {
@@ -249,7 +225,7 @@ TEST_CASE("CopyEngine ISA: TILE-staged operands feed TMMA directly",
     const uint32_t kA = 0x8000, kB = 0x9000;   // global sources
     const uint32_t kASmem = 0x0000, kBSmem = 0x0100;  // 256-B tile slots
     config.kernel_args[0] = 16;                                    // x1 = S
-    config.kernel_args[1] = pack_shape(16, 16, isa::COPY_MODE_TILE);  // x2
+    config.kernel_args[1] = isa::pack_copy_shape(16, 16, isa::COPY_MODE_TILE);  // x2
     config.kernel_args[2] = kA;      // x3
     config.kernel_args[3] = kASmem;  // x4
     config.kernel_args[4] = kB;      // x5
@@ -272,9 +248,9 @@ TEST_CASE("CopyEngine ISA: TILE-staged operands feed TMMA directly",
         }
     }
 
-    model.instruction_memory().write(0, encode_cpshape(1, 2));
-    model.instruction_memory().write(1, encode_cpasync(3, 4));
-    model.instruction_memory().write(2, encode_cpasync(5, 6));
+    model.instruction_memory().write(0, CPSHAPE(1, 2));
+    model.instruction_memory().write(1, CPASYNC(3, 4));
+    model.instruction_memory().write(2, CPASYNC(5, 6));
     model.instruction_memory().write(3, encode_tmma(4, 6, 0, /*hi=*/false));
     model.instruction_memory().write(4, encode_tmemrd(7, 0));
     for (uint32_t i = 0; i < 4; ++i) model.execute(0, i * 4);
@@ -307,19 +283,19 @@ TEST_CASE("CopyEngine ISA: CPSHAPE is snapshotted at CPASYNC, not applied "
     auto config = make_config();
     const uint32_t kGsrc = 0x3000, kD1 = 0x200, kD2 = 0x600;
     config.kernel_args[0] = 8;                                        // x1 = S_A
-    config.kernel_args[1] = pack_shape(2, 8, isa::COPY_MODE_LINEAR);  // x2 = A
+    config.kernel_args[1] = isa::pack_copy_shape(2, 8, isa::COPY_MODE_LINEAR);  // x2 = A
     config.kernel_args[2] = kGsrc;                                    // x3 = G
     config.kernel_args[3] = kD1;                                      // x4
-    config.kernel_args[4] = pack_shape(4, 16, isa::COPY_MODE_LINEAR); // x5 = B
+    config.kernel_args[4] = isa::pack_copy_shape(4, 16, isa::COPY_MODE_LINEAR); // x5 = B
     config.kernel_args[5] = kD2;                                      // x6
     FunctionalModel model(config);
     model.init_kernel(config);
     fill_global(model.memory(), kGsrc, 256);
 
-    model.instruction_memory().write(0, encode_cpshape(1, 2));   // shape A
-    model.instruction_memory().write(1, encode_cpasync(3, 4));   // copy #1
-    model.instruction_memory().write(2, encode_cpshape(1, 5));   // shape B
-    model.instruction_memory().write(3, encode_cpasync(3, 6));   // copy #2
+    model.instruction_memory().write(0, CPSHAPE(1, 2));   // shape A
+    model.instruction_memory().write(1, CPASYNC(3, 4));   // copy #1
+    model.instruction_memory().write(2, CPSHAPE(1, 5));   // shape B
+    model.instruction_memory().write(3, CPASYNC(3, 6));   // copy #2
     for (uint32_t i = 0; i < 4; ++i) model.execute(0, i * 4);
     REQUIRE_FALSE(model.is_panicked());
 
@@ -346,19 +322,19 @@ TEST_CASE("CopyEngine ISA: copy shape is per-warp and does not cross-talk",
     auto config = make_config(/*num_warps=*/2);
     const uint32_t kGsrc = 0x3000, kD0 = 0x200, kD1 = 0x600;
     config.kernel_args[0] = 4;                                        // x1 = S
-    config.kernel_args[1] = pack_shape(1, 4, isa::COPY_MODE_LINEAR);  // x2
+    config.kernel_args[1] = isa::pack_copy_shape(1, 4, isa::COPY_MODE_LINEAR);  // x2
     config.kernel_args[2] = kGsrc;                                    // x3
     config.kernel_args[3] = kD0;                                      // x4
-    config.kernel_args[4] = pack_shape(8, 32, isa::COPY_MODE_LINEAR); // x5
+    config.kernel_args[4] = isa::pack_copy_shape(8, 32, isa::COPY_MODE_LINEAR); // x5
     config.kernel_args[5] = kD1;                                      // x6
     FunctionalModel model(config);
     model.init_kernel(config);
     fill_global(model.memory(), kGsrc, 1024);
 
-    model.instruction_memory().write(0, encode_cpshape(1, 2));   // warp 0: 1x4
-    model.instruction_memory().write(1, encode_cpshape(1, 5));   // warp 1: 8x32
-    model.instruction_memory().write(2, encode_cpasync(3, 4));   // warp 0
-    model.instruction_memory().write(3, encode_cpasync(3, 6));   // warp 1
+    model.instruction_memory().write(0, CPSHAPE(1, 2));   // warp 0: 1x4
+    model.instruction_memory().write(1, CPSHAPE(1, 5));   // warp 1: 8x32
+    model.instruction_memory().write(2, CPASYNC(3, 4));   // warp 0
+    model.instruction_memory().write(3, CPASYNC(3, 6));   // warp 1
     model.execute(0, 0);
     model.execute(1, 4);
     model.execute(0, 8);
@@ -382,13 +358,13 @@ TEST_CASE("CopyEngine ISA: init_kernel()/reset() clears the copy shape",
     // instead.
     auto config = make_config();
     config.kernel_args[0] = 4;                                        // x1 = S
-    config.kernel_args[1] = pack_shape(1, 4, isa::COPY_MODE_LINEAR);  // x2
+    config.kernel_args[1] = isa::pack_copy_shape(1, 4, isa::COPY_MODE_LINEAR);  // x2
     config.kernel_args[2] = 0x1000;                                   // x3 = G
     config.kernel_args[3] = 0x100;                                    // x4 = D
     FunctionalModel model(config);
     model.init_kernel(config);
-    model.instruction_memory().write(0, encode_cpshape(1, 2));
-    model.instruction_memory().write(1, encode_cpasync(3, 4));
+    model.instruction_memory().write(0, CPSHAPE(1, 2));
+    model.instruction_memory().write(1, CPASYNC(3, 4));
     model.execute(0, 0);
     model.execute(0, 4);
     REQUIRE_FALSE(model.is_panicked());
@@ -408,7 +384,7 @@ TEST_CASE("CopyEngine ISA: CPASYNC before any CPSHAPE panics (cause 0xB)",
     config.kernel_args[3] = 0x100;   // x4 = D
     FunctionalModel model(config);
     model.init_kernel(config);
-    model.instruction_memory().write(0, encode_cpasync(3, 4));
+    model.instruction_memory().write(0, CPASYNC(3, 4));
     model.execute(0, 0);
     REQUIRE(model.is_panicked());
     REQUIRE(model.panic_cause() == isa::PANIC_COPY_DESC);
@@ -493,13 +469,13 @@ TEST_CASE("CopyEngine ISA: out-of-bounds source panics with cause 0x7 and "
     auto config = make_config();
     const uint32_t kGsrc = config.external_memory_size_bytes - 64;
     config.kernel_args[0] = 64;                                        // x1 = S
-    config.kernel_args[1] = pack_shape(4, 64, isa::COPY_MODE_LINEAR);  // x2
+    config.kernel_args[1] = isa::pack_copy_shape(4, 64, isa::COPY_MODE_LINEAR);  // x2
     config.kernel_args[2] = kGsrc;                                     // x3
     config.kernel_args[3] = 0x100;                                     // x4
     FunctionalModel model(config);
     model.init_kernel(config);
-    model.instruction_memory().write(0, encode_cpshape(1, 2));
-    model.instruction_memory().write(1, encode_cpasync(3, 4));
+    model.instruction_memory().write(0, CPSHAPE(1, 2));
+    model.instruction_memory().write(1, CPASYNC(3, 4));
     model.execute(0, 0);
     model.execute(0, 4);
     // Row 0 is exactly in bounds; rows 1..3 run off the end. The whole
@@ -522,15 +498,15 @@ TEST_CASE("CopyEngine ISA: partial active mask panics (cause 0x3)",
     // of them inside a divergent region is a fatal PANIC_PARTIAL_MASK_OP.
     struct Case { const char* name; uint32_t instr; };
     const Case cases[] = {
-        {"CPSHAPE", encode_cpshape(1, 2)},
-        {"CPASYNC", encode_cpasync(3, 4)},
-        {"CPWAIT",  encode_cpwait(0)},
+        {"CPSHAPE", CPSHAPE(1, 2)},
+        {"CPASYNC", CPASYNC(3, 4)},
+        {"CPWAIT",  CPWAIT(0)},
     };
     for (const Case& c : cases) {
         INFO("uniform-only op under a partial mask: " << c.name);
         auto config = make_config();
         config.kernel_args[0] = 64;
-        config.kernel_args[1] = pack_shape(4, 64, isa::COPY_MODE_LINEAR);
+        config.kernel_args[1] = isa::pack_copy_shape(4, 64, isa::COPY_MODE_LINEAR);
         config.kernel_args[2] = 0x1000;
         config.kernel_args[3] = 0x100;
         FunctionalModel model(config);
@@ -538,9 +514,9 @@ TEST_CASE("CopyEngine ISA: partial active mask panics (cause 0x3)",
         // 0: x7=lane_id; 4: x8=16; 8: SETRPC arm; 12: BLT (divergent -- the
         // fall-through keeps lanes 16-31); 16: the op under test.
         model.instruction_memory().write(0, encode_csrrs_lane_id(7));
-        model.instruction_memory().write(1, encode_addi(8, 0, 16));
-        model.instruction_memory().write(2, encode_setrpc(1000));
-        model.instruction_memory().write(3, encode_blt(7, 8, 1000));
+        model.instruction_memory().write(1, ADDI(8, 0, 16));
+        model.instruction_memory().write(2, SETRPC(1000));
+        model.instruction_memory().write(3, BLT(7, 8, 1000));
         model.instruction_memory().write(4, c.instr);
         for (uint32_t i = 0; i < 4; ++i) model.execute(0, i * 4);
         REQUIRE_FALSE(model.is_panicked());
@@ -563,17 +539,17 @@ TEST_CASE("CopyEngine ISA: CPWAIT is an architectural no-op",
     auto config = make_config();
     const uint32_t kGsrc = 0x1000, kSdst = 0x100;
     config.kernel_args[0] = 4;                                        // x1 = S
-    config.kernel_args[1] = pack_shape(1, 4, isa::COPY_MODE_LINEAR);  // x2
+    config.kernel_args[1] = isa::pack_copy_shape(1, 4, isa::COPY_MODE_LINEAR);  // x2
     config.kernel_args[2] = kGsrc;                                    // x3
     config.kernel_args[3] = kSdst;                                    // x4
     FunctionalModel model(config);
     model.init_kernel(config);
     fill_global(model.memory(), kGsrc, 64);
 
-    model.instruction_memory().write(0, encode_cpshape(1, 2));
-    model.instruction_memory().write(1, encode_cpwait(0));
-    model.instruction_memory().write(2, encode_cpasync(3, 4));
-    model.instruction_memory().write(3, encode_cpwait(4095));
+    model.instruction_memory().write(0, CPSHAPE(1, 2));
+    model.instruction_memory().write(1, CPWAIT(0));
+    model.instruction_memory().write(2, CPASYNC(3, 4));
+    model.instruction_memory().write(3, CPWAIT(4095));
     for (uint32_t i = 0; i < 4; ++i) {
         auto evt = model.execute(0, i * 4);
         REQUIRE_FALSE(model.is_panicked());
@@ -619,7 +595,7 @@ TEST_CASE("CopyEngine ISA: CPASYNC publishes the resolved descriptor on the "
     REQUIRE(evt.copy_dest_base == kSdst);
     REQUIRE(evt.copy_row_stride == kStride);
     REQUIRE(evt.copy_shape_packed
-            == pack_shape(kRows, kRowBytes, isa::COPY_MODE_TILE));
+            == isa::pack_copy_shape(kRows, kRowBytes, isa::COPY_MODE_TILE));
     // Non-copy instructions leave the fields alone.
     auto shape_evt = f.model.execute(0, 0);
     REQUIRE(shape_evt.copy_src_base == 0);

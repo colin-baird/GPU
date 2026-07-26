@@ -125,6 +125,47 @@ static constexpr uint32_t COPY_SHAPE_ROWS_MASK       = 0xFFFu;
 static constexpr uint32_t COPY_SHAPE_MODE_SHIFT      = 28;
 static constexpr uint32_t COPY_SHAPE_MODE_MASK       = 0xFu;
 
+// The {R, L, mode} triple a CPSHAPE rs2 word carries. The stride S is the
+// separate rs1 operand and is deliberately NOT part of the packed word.
+struct CopyShapeFields {
+    uint32_t rows = 0;
+    uint32_t row_bytes = 0;
+    uint32_t mode = 0;
+};
+
+// Pack / unpack the CPSHAPE rs2 word, in terms of the COPY_SHAPE_* constants
+// above. The SINGLE simulator-side statement of the field layout -- the
+// functional model's CPSHAPE unpack and CPASYNC descriptor publish, the timing
+// engine's accept(), and the tests all route through these, so those four
+// cannot drift apart.
+//
+// The kernel-side GPU_CP_SHAPE_PACK macro (kernel_cc/include/gpu.h) is a
+// SECOND, independent statement of the same layout and must stay that way:
+// kernel_cc sources are compiled by riscv-gcc for the device and cannot
+// include simulator headers. The two must agree by hand. What catches a
+// divergence is the test suite driving REAL encodings end to end -- the
+// hand-written packed literals in
+// tests/synthetic/copy_engine_smoke/copy_engine_smoke_kernel.S (0x00040040 =
+// 4x64 LINEAR, 0x10100010 = 16x16 TILE), whose destination bytes the smoke
+// bench checks, plus test_copy_functional.cpp's descriptor decode tests, which
+// run CPSHAPE/CPASYNC through the functional model and pin the resolved
+// {G, D, S, packed shape} the timing engine consumes.
+inline uint32_t pack_copy_shape(uint32_t rows, uint32_t row_bytes,
+                                uint32_t mode) {
+    return ((mode & COPY_SHAPE_MODE_MASK) << COPY_SHAPE_MODE_SHIFT) |
+           ((rows & COPY_SHAPE_ROWS_MASK) << COPY_SHAPE_ROWS_SHIFT) |
+           ((row_bytes & COPY_SHAPE_ROW_BYTES_MASK) << COPY_SHAPE_ROW_BYTES_SHIFT);
+}
+
+inline CopyShapeFields unpack_copy_shape(uint32_t packed) {
+    CopyShapeFields fields;
+    fields.rows = (packed >> COPY_SHAPE_ROWS_SHIFT) & COPY_SHAPE_ROWS_MASK;
+    fields.row_bytes =
+        (packed >> COPY_SHAPE_ROW_BYTES_SHIFT) & COPY_SHAPE_ROW_BYTES_MASK;
+    fields.mode = (packed >> COPY_SHAPE_MODE_SHIFT) & COPY_SHAPE_MODE_MASK;
+    return fields;
+}
+
 // Copy destination modes. LINEAR packs the descriptor's rows contiguously at
 // the destination; TILE scatters them into the spec sec 2.7 (sec 2.2-swizzled) grouped
 // tile layout (see copy_tile_dest_addr below). Every other mode value is
@@ -230,7 +271,11 @@ inline uint32_t tensor_tile_row_addr(uint32_t base, uint32_t row) {
 // Destination byte address of source element (row, col) of a TILE-mode copy
 // descriptor (the async copy engine, spec sec 2.7; swizzle per sec 2.2). Closed form, and
 // the SINGLE definition shared by the functional model, the engine's RTL
-// address generator, and the tests -- they cannot drift.
+// address generator, and the tests -- they cannot drift. That claim is
+// ENFORCED, not merely asserted: copy_engine_smoke_bench
+// (tests/synthetic/copy_engine_smoke/) walks the full descriptor extent and
+// requires this function and its own independent restatement of the spec
+// sec 2.7.2 closed form to agree on every (row, col).
 //
 // Step 1 is the plain row-major GROUPED address: 16-byte chunk c = col >> 4 of
 // row r lands in within-tile row (r & 15) of the c-th 256-B tile slot of group

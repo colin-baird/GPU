@@ -31,9 +31,10 @@ not MByte). Current per-structure estimate:
 | SFU table | 1040 × 32b, **one shared true-dual-port BRAM** for both lanes (spec §2.3.4: "one true-dual-port BRAM36... each +2 lanes adds one BRAM36 replica") | 4 KB | 6 | ~68% |
 | Reconvergence stack, FIFOs, MSHRs | — | ~36 Kb | ~12 | — |
 | Tensor orchestrator FIFO | 128 entries × ~50b RTL command records (op type, warp, issue-resolved TMEM row, two OC-gathered SMEM bases; the sim struct's extra ~50b are trace/debug-only fields RTL omits). `tensor_fifo_depth`, 2026-07 wait_group sizing; the old 16-deep FIFO fit in registers | ~6.4 Kb | ~2 | — |
-| **Total** | | | **≈188** | |
+| Copy engine | 8 × 128 B line buffers (`copy_engine_max_inflight`, spec §4.6.2) + 16-entry command FIFO (~110b RTL descriptor records: two bases, stride, packed shape, warp; sim extras are trace-only) ≈ 8 Kb + 1.8 Kb | ~1.3 KB | ~2 | — |
+| **Total** | | | **≈190** | |
 
-**≈188 of ≈557 M10K blocks (≈34%).**
+**≈190 of ≈557 M10K blocks (≈34%).**
 
 *(SFU table sizing: TDP caps native block width at ×16 (see below), so a
 32-bit-wide shared table needs width-paired blocks, each pair 512 words deep

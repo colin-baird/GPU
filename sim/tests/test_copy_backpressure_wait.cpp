@@ -46,29 +46,15 @@ using namespace gpu_sim;
 
 namespace {
 
-// --- encoders (positional helpers come from rv32_encode.h) ------------------
+// --- encoders (ADDI / CPASYNC / CPSHAPE / CPWAIT and the positional helpers
+// all come from rv32_encode.h) -----------------------------------------------
 // LUI is not in rv32_encode.h; this variant takes the pre-shifted 20-bit
 // field, matching the local convention in test_tensor_stall_coincidence.cpp.
 uint32_t LUI(uint32_t rd, uint32_t imm20) {
     return (imm20 << 12) | (rd << 7) | isa::OP_LUI;
 }
-uint32_t CPASYNC(uint32_t rs1_gsrc, uint32_t rs2_sdst) {
-    return s_type(0, rs2_sdst, rs1_gsrc, isa::FUNCT3_CPASYNC, isa::OP_SHLD);
-}
-uint32_t CPSHAPE(uint32_t rs1_stride, uint32_t rs2_packed) {
-    return s_type(0, rs2_packed, rs1_stride, isa::FUNCT3_CPSHAPE, isa::OP_SHLD);
-}
-uint32_t CPWAIT(int32_t threshold) {
-    return i_type(threshold, 0, isa::FUNCT3_CPWAIT, 0, isa::OP_SHLD);
-}
 uint32_t SHLD(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_SHW, rd, isa::OP_SHLD);
-}
-
-// The kernel-side GPU_CP_SHAPE_PACK, restated independently.
-uint32_t pack_shape(uint32_t rows, uint32_t row_bytes, uint32_t mode) {
-    return ((mode & 0xFu) << 28) | ((rows & 0xFFFu) << 16) |
-           (row_bytes & 0xFFFFu);
 }
 
 // Source region for every descriptor below: well inside the default 64 MB
@@ -109,7 +95,8 @@ std::vector<uint32_t> prologue(uint32_t rows) {
     p.push_back(LUI(1, kSrcBase >> 12));
     p.push_back(ADDI(2, 0, 0));
     p.push_back(ADDI(3, 0, static_cast<int32_t>(kRowBytes)));
-    const uint32_t packed = pack_shape(rows, kRowBytes, /*LINEAR=*/0);
+    const uint32_t packed =
+        isa::pack_copy_shape(rows, kRowBytes, isa::COPY_MODE_LINEAR);
     // packed has mode 0 and rows < 4096, so the value is
     // (rows << 16) | kRowBytes -- representable as LUI + ADDI.
     p.push_back(LUI(4, packed >> 12));

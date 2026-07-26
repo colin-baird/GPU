@@ -39,6 +39,13 @@ struct CopyOp {
     // modes place a row's words one per bank and so cost the same
     // conflict-free write groups (spec sec 4.6.2).
     uint32_t mode = 0;
+    // Provenance of the CPASYNC that enqueued this descriptor. Written by
+    // accept() and not read by this unit; kept for parity with TensorOp
+    // (tensor_unit.h), which carries the identical triple on the identical
+    // terms -- its `pc` feeds the orchestrator's debug dump and its
+    // `raw_instruction`/`issue_cycle` are likewise write-only. These are what
+    // any FIFO-state dump or per-descriptor trace slice would have to name,
+    // and an RTL translation of the entry carries them for the same reason.
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
     uint64_t issue_cycle = 0;

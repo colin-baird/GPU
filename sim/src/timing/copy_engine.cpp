@@ -61,11 +61,11 @@ void CopyEngine::accept(const DispatchInput& input, uint64_t cycle) {
     op.src_base = input.trace.copy_src_base;
     op.dest_base = input.trace.copy_dest_base;
     op.row_stride = input.trace.copy_row_stride;
-    const uint32_t packed = input.trace.copy_shape_packed;
-    op.row_bytes = (packed >> isa::COPY_SHAPE_ROW_BYTES_SHIFT) &
-                   isa::COPY_SHAPE_ROW_BYTES_MASK;
-    op.rows = (packed >> isa::COPY_SHAPE_ROWS_SHIFT) & isa::COPY_SHAPE_ROWS_MASK;
-    op.mode = (packed >> isa::COPY_SHAPE_MODE_SHIFT) & isa::COPY_SHAPE_MODE_MASK;
+    const isa::CopyShapeFields shape =
+        isa::unpack_copy_shape(input.trace.copy_shape_packed);
+    op.row_bytes = shape.row_bytes;
+    op.rows = shape.rows;
+    op.mode = shape.mode;
     op.pc = input.pc;
     op.raw_instruction = input.decoded.raw;
     op.issue_cycle = cycle;

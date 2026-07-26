@@ -517,7 +517,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
 
         case InstructionType::COPY_SHAPE:
             // CPSHAPE rs1, rs2: latch the issuing warp's copy shape (spec sec
-            // 2.2). Warp-uniform, no per-lane effect and no GPRF write; the
+            // 2.7). Warp-uniform, no per-lane effect and no GPRF write; the
             // stride comes from rs1 and the {row_bytes, rows, mode} triple is
             // unpacked from rs2. NOTHING is validated here: legality is a
             // property of the whole descriptor (shape + bases), so it is
@@ -525,14 +525,12 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             // model executes at issue in program order, this shape is visible
             // to every LATER CPASYNC of this warp and to no earlier one.
             if (lane == 0) {
+                const isa::CopyShapeFields fields = isa::unpack_copy_shape(rs2_val);
                 CopyShape shape;
                 shape.stride = rs1_val;
-                shape.row_bytes = (rs2_val >> isa::COPY_SHAPE_ROW_BYTES_SHIFT) &
-                                  isa::COPY_SHAPE_ROW_BYTES_MASK;
-                shape.rows = (rs2_val >> isa::COPY_SHAPE_ROWS_SHIFT) &
-                             isa::COPY_SHAPE_ROWS_MASK;
-                shape.mode = (rs2_val >> isa::COPY_SHAPE_MODE_SHIFT) &
-                             isa::COPY_SHAPE_MODE_MASK;
+                shape.row_bytes = fields.row_bytes;
+                shape.rows = fields.rows;
+                shape.mode = fields.mode;
                 copy_shape_[warp_id] = shape;
             }
             break;
@@ -554,10 +552,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 evt.copy_src_base = src_base;
                 evt.copy_dest_base = dest_base;
                 evt.copy_row_stride = shape.stride;
-                evt.copy_shape_packed =
-                    (shape.mode << isa::COPY_SHAPE_MODE_SHIFT) |
-                    (shape.rows << isa::COPY_SHAPE_ROWS_SHIFT) |
-                    (shape.row_bytes << isa::COPY_SHAPE_ROW_BYTES_SHIFT);
+                evt.copy_shape_packed = isa::pack_copy_shape(
+                    shape.rows, shape.row_bytes, shape.mode);
                 // Descriptor legality (spec sec 2.7). The engine's address
                 // generator is fixed-function: it walks whole 32-bit words out
                 // of aligned global lines into whole SMEM words, and in TILE
