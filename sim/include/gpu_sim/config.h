@@ -74,10 +74,14 @@ struct SimConfig {
     uint32_t tensor_array_dim = 16;
     // Tensor Memory (TMEM) row count. 32 banks (columns) x 32-bit x
     // tmem_rows; validate() rejects tmem_rows > 4096, the range spanned by
-    // the 12-bit imm12 TMEM row index. Default 256 rows = 32 KB (32 banks x
-    // 256 x 32b) — one M10K per bank at the native x32 depth, and the capacity
-    // the recommended 64x128 matmul SM tile fills (8 warps x 32 rows, spec 9.1).
-    uint32_t tmem_rows = 256;
+    // the 12-bit imm12 TMEM row index. Default 512 rows = 64 KB (32 banks x
+    // 512 x 32b) — two M10Ks per bank (spec 7.1, resources/
+    // fpga_resource_budget.md). That is twice the 256 rows the recommended
+    // 64x128 matmul SM tile occupies (8 warps x 32 rows, spec 9.1): the second
+    // half gives every warp a SECOND accumulator region, so an epilog can read
+    // one parity's retired rows while the array accumulates the next SM tile
+    // into the other.
+    uint32_t tmem_rows = 512;
     // Depth of the single FIFO holding all in-flight TMMA/TMEMLD/TMEMZ ops
     // (from every warp) inside the tensor orchestrator. Default 128: the
     // wait_group double-buffered matmul keeps up to two 16-op batches per warp

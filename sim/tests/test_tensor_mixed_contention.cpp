@@ -399,7 +399,7 @@ constexpr int32_t kSmemA1 = 1024, kSmemB1 = 1536;
 constexpr int32_t kSmemA7 = 4096, kSmemB7 = 8192;
 constexpr int32_t kSmemShTraffic = 12288;
 
-// TMEM rows (disjoint, well within the default 256-row budget).
+// TMEM rows (disjoint, well within the default 512-row budget).
 constexpr int32_t kRow0 = 10, kRow1 = 30, kRow7 = 50;
 
 // Global memory layout (bytes; budget external_memory_size_bytes = 64 MB).

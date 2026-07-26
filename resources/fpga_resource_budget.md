@@ -1,7 +1,7 @@
 # FPGA Device-Resource Budget (DE-10 Nano, Cyclone V SE 5CSEBA6)
 
 On-chip memory (M10K block) and DSP audit for the single-SM design, at the
-**post-capacity-migration defaults** (TMEM 256 rows / 32 KB, SMEM 8192 words /
+**post-capacity-migration defaults** (TMEM 512 rows / 64 KB, SMEM 8192 words /
 32 KB, L1 256 lines / 32 KB). This is the reference for "does the design still
 fit the DE-10 Nano?"
 
@@ -10,7 +10,7 @@ fit the DE-10 Nano?"
 > block-geometry rules, not a Quartus fitter report.** The two M10K lines
 > carrying the most estimation risk are **GPRF (64)** and **L1 (32)**, both
 > port/width-driven: if either needs true-dual-port at ×16 it doubles, putting
-> the total at **~282 blocks (≈51%)**. That still fits, and changes no sizing
+> the total at **~318 blocks (≈57%)**. That still fits, and changes no sizing
 > decision. The DSP estimate carries comparable risk (§ DSP budget: it assumes
 > 3 packed INT8 multipliers per variable-precision block, unverified) — **back
 > all of these numbers with a real synthesis run before quoting them anywhere
@@ -26,15 +26,15 @@ not MByte). Current per-structure estimate:
 | GPRF | 32 banks × 256 words × 32b, 2R1W (2 replicas) | 32 KB | 64 | 100% |
 | L1 data | **256** lines × 128 B, 1024-bit extract width | **32 KB** | 32 | **100%** |
 | SMEM | 32 banks × **256** words × 32b | **32 KB** | 32 | **100%** |
-| TMEM | 32 banks × **256** rows × 32b | **32 KB** | 32 | **100%** |
+| TMEM | 32 banks × **512** rows × 32b | **64 KB** | **64** | **100%** |
 | IMEM | 2048 × 32b | 8 KB | 8 | 100% |
 | SFU table | 1040 × 32b, **one shared true-dual-port BRAM** for both lanes (spec §2.3.4: "one true-dual-port BRAM36... each +2 lanes adds one BRAM36 replica") | 4 KB | 6 | ~68% |
 | Reconvergence stack, FIFOs, MSHRs | — | ~36 Kb | ~12 | — |
 | Tensor orchestrator FIFO | 128 entries × ~50b RTL command records (op type, warp, issue-resolved TMEM row, two OC-gathered SMEM bases; the sim struct's extra ~50b are trace/debug-only fields RTL omits). `tensor_fifo_depth`, 2026-07 wait_group sizing; the old 16-deep FIFO fit in registers | ~6.4 Kb | ~2 | — |
 | Copy engine | 8 × 128 B line buffers (`copy_engine_max_inflight`, spec §4.6.2) + 16-entry command FIFO (~110b RTL descriptor records: two bases, stride, packed shape, warp; sim extras are trace-only) ≈ 8 Kb + 1.8 Kb | ~1.3 KB | ~2 | — |
-| **Total** | | | **≈190** | |
+| **Total** | | | **≈222** | |
 
-**≈190 of ≈557 M10K blocks (≈34%).**
+**≈222 of ≈557 M10K blocks (≈40%).**
 
 *(SFU table sizing: TDP caps native block width at ×16 (see below), so a
 32-bit-wide shared table needs width-paired blocks, each pair 512 words deep
@@ -45,9 +45,10 @@ blocks — would instead total **10 blocks**. Spec §2.3.4 ("one true-dual-port
 BRAM36... each +2 lanes adds one BRAM36 replica") specifies the shared
 reading, used above.)*
 
-## Why both capacity doublings cost zero blocks
+## Why the 128 → 256 word/bank doublings cost zero blocks
 
-The M10K geometry rules that make the migration free:
+The M10K geometry rules that made *that* migration free (and, by the same
+arithmetic, why the later **TMEM 256 → 512** does not — see below):
 
 - One M10K holds **10,240 bits raw / 8,192 usable** bits in its native **×32**
   configuration — i.e. **256 words × 32 bits**. (Max width is ×16 in true-dual-
@@ -72,6 +73,19 @@ The M10K geometry rules that make the migration free:
   `TMEMBASE` collapsed the duplicated warp arms, so `.text` no longer overflows
   8 KB.
 
+### Why TMEM 256 → 512 rows is *not* free (+32 M10K)
+
+The free-doubling argument above runs out at exactly one block per bank. A
+TMEM bank at 256 rows × 32b holds **8,192 bits = one M10K, 100% filled** — the
+unused half is gone. Going to **512 rows × 32b = 16,384 bits** therefore needs
+a **second block per bank**: TMEM **32 → 64 M10K**, the single largest line
+item in the audit after GPRF, and the reason the total moved ≈190 → ≈222.
+Depth-cascading two ×32 blocks per bank adds only the high address bit's
+block-select mux and no extra ports, so the 1R1W obligation of spec §7.1 is
+unaffected. The capacity buys per-warp accumulator **double-buffering** — two
+256-row parities, so a warp's epilog can read one parity's retired rows while
+the array accumulates the next SM tile into the other (spec §7.1, §9.1).
+
 ## DSP budget
 
 The 16×16 weight-stationary systolic array is the dominant DSP consumer: 256
@@ -89,11 +103,11 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 
 ## Headroom
 
-At ≈188 of ≈557 M10K (≈34%), roughly **two-thirds of on-chip memory is free** —
+At ≈222 of ≈557 M10K (≈40%), roughly **three-fifths of on-chip memory is free** —
 ample for a second SM's worth of GPRF/caches, a larger SFU image, or the gated
-Stage-3 SMEM 32 → 64 KB (+32 M10K → ~218 blocks / ≈39%) should a later
+Stage-3 SMEM 32 → 64 KB (+32 M10K → ~254 blocks / ≈46%) should a later
 measurement show the kernel is still memory-bound. Even the worst-case GPRF/L1
-port-doubling estimate (~282 blocks / ≈51%) leaves headroom. M10K is not the
+port-doubling estimate (~318 blocks / ≈57%) leaves headroom. M10K is not the
 binding resource, but DSP is closer to its limit (≈80%+, see DSP budget
 above) — a real synthesis run should confirm DSP fit before scaling the array
 or adding a second SM. **All of this is geometry-rule arithmetic; a Quartus

@@ -361,6 +361,110 @@ TEST_CASE("TMEMBASE: wrap-once-then-clamp -- (base+imm) wraps mod 4096, then sec
 }
 
 // ===========================================================================
+// The clamp boundary at the DEFAULT geometry (spec sec 3, 7.1: 512 rows). The
+// cases above pin the clamp RULE at test-chosen bounds; these pin the shipping
+// BOUNDARY, so a silent regression of SimConfig::tmem_rows (or a consumer that
+// hardcodes a row count instead of reading it) fails here.
+//
+// Self-check: every assertion below is bound to the configured row count, so
+// dropping the default back to 256 makes the row-511 write vanish (clamped)
+// and the straddling sweep write only 0 rows instead of 8 -- both fail loudly.
+// ===========================================================================
+namespace {
+constexpr uint32_t kDefaultTmemRows = 512;
+}  // namespace
+
+TEST_CASE("TMEM clamp boundary: the default geometry is 512 rows -- 511 lands, 512 drops",
+          "[functional][tensor][tmembase]") {
+    // The default itself is the claim: the boundary the rest of this test case
+    // exercises is the machine's, not a fixture's.
+    REQUIRE(SimConfig{}.tmem_rows == kDefaultTmemRows);
+
+    SimConfig config;  // defaults, INCLUDING tmem_rows
+    config.num_warps = 1;
+    config.start_pc = 0;
+    FunctionalModel model(config);
+    REQUIRE(model.tensor_memory().num_rows() == kDefaultTmemRows);
+    const uint32_t smem = 0;
+    for (uint32_t c = 0; c < TMEM_BANKS; ++c)
+        model.shared_memory().write32(smem + 4 * c, 6000 + c);
+
+    SECTION("the last in-range row (511) is written and reads back") {
+        // Reached through the BASE, not a bare literal, so the base adder is on
+        // the tested path: 500 + 11 = 511 < tmem_rows.
+        model.instruction_memory().write(0, encode_tmembase(500));
+        model.instruction_memory().write(1, encode_tmemld(0, 11));   // -> row 511
+        model.instruction_memory().write(2, encode_tmemrd(5, 11));   // -> row 511
+        model.execute(0, 0);
+        model.execute(0, 4);
+        auto rd = model.execute(0, 8);
+        REQUIRE_FALSE(model.is_panicked());
+        for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
+            REQUIRE(model.tensor_memory().read(kDefaultTmemRows - 1, c) == 6000 + c);
+            REQUIRE(rd.results[c] == 6000 + c);
+        }
+    }
+
+    SECTION("the first out-of-range row (512) is clamp-dropped and reads zero") {
+        // 500 + 12 = 512 == tmem_rows: the write is silently dropped and the
+        // read returns all-zero columns -- no fault, no panic (sec 7.1).
+        model.instruction_memory().write(0, encode_tmembase(500));
+        model.instruction_memory().write(1, encode_tmemld(0, 12));   // -> row 512
+        model.instruction_memory().write(2, encode_tmemrd(5, 12));   // -> row 512
+        model.execute(0, 0);
+        model.execute(0, 4);
+        auto rd = model.execute(0, 8);
+        REQUIRE_FALSE(model.is_panicked());
+        for (uint32_t c = 0; c < TMEM_BANKS; ++c) REQUIRE(rd.results[c] == 0);
+        // Nothing landed anywhere: neither at the clamped row's index modulo
+        // the size, nor at the last in-range row.
+        for (uint32_t r = 0; r < kDefaultTmemRows; ++r)
+            for (uint32_t c = 0; c < TMEM_BANKS; ++c)
+                REQUIRE(model.tensor_memory().read(r, c) == 0);
+    }
+}
+
+TEST_CASE("TMEM clamp boundary: a TMMA sweep straddling 511 writes only the in-range prefix",
+          "[functional][tensor][tmembase]") {
+    // Spec sec 7.1 at the default geometry: base 504 puts the 16-row sweep at
+    // 504..519, so GEMM output rows 0..7 land in rows 504..511 and rows 8..15
+    // run off the end and are dropped. No re-wrap, so the folded targets
+    // (rows 0..7) must stay zero.
+    SimConfig config;  // defaults, INCLUDING tmem_rows
+    config.num_warps = 1;
+    config.start_pc = 0;
+    const uint32_t a_base = 0, b_base = 1024;
+    config.kernel_args[0] = a_base;
+    config.kernel_args[1] = b_base;
+    FunctionalModel model(config);
+    stage_tile(model.shared_memory(), a_base, ref_a);
+    stage_tile(model.shared_memory(), b_base, ref_b);
+
+    const uint32_t kBase = kDefaultTmemRows - 8;  // 504: half the sweep in range
+    model.instruction_memory().write(0, encode_tmembase(static_cast<int32_t>(kBase)));
+    model.instruction_memory().write(1, encode_tmma(1, 2, 0, false));
+    model.execute(0, 0);
+    model.execute(0, 4);
+    REQUIRE_FALSE(model.is_panicked());
+
+    // In-range prefix: rows 504..511 hold GEMM output rows 0..7.
+    for (uint32_t i = 0; i < 8; ++i)
+        for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j)
+            REQUIRE(static_cast<int32_t>(model.tensor_memory().read(kBase + i, j)) == gemm(i, j));
+    // Everything below the prefix is untouched -- in particular rows 0..15, the
+    // targets a re-wrapping sweep would have folded onto.
+    for (uint32_t r = 0; r < kBase; ++r)
+        for (uint32_t c = 0; c < TMEM_BANKS; ++c)
+            REQUIRE(model.tensor_memory().read(r, c) == 0);
+    // The clamped tail is unreadable: TMEMRD of row 512 (base 504 + imm 8)
+    // returns zeros rather than GEMM row 8.
+    model.instruction_memory().write(2, encode_tmemrd(5, 8));
+    auto rd = model.execute(0, 8);
+    REQUIRE_FALSE(model.is_panicked());
+    for (uint32_t c = 0; c < TMEM_BANKS; ++c) REQUIRE(rd.results[c] == 0);
+}
+
+// ===========================================================================
 // Partial active mask + TMEMBASE -> PANIC_PARTIAL_MASK_OP (spec sec 2.6, cause
 // 0x3). TMEMBASE writes a whole-warp register and joins the same fatal-panic
 // switch as TMMA/TMEMLD/TMEMZ/TWAIT/BARRIER. Diverge lanes 0-15 vs 16-31, then

@@ -171,6 +171,18 @@ Config default + validate bound; clamp tests extended to the 511/512 boundary
 - **Gate:** cycle-identical everywhere (rows 256–511 untouched by any kernel);
   budget doc updated.
 
+**Phase 2 result (2026-07-26): COMPLETE.** `tmem_rows` 256 → 512; every
+consumer already read config (no hardcode stragglers); clamp-boundary tests
+added at the shipping default (test_tmembase 13 cases, tracker 9); spec
+§3/§5.1/§7.1/§9.1/§10 updated (upper 256 rows described as the reserved
+second parity, unused by the single-parity kernel form); budget doc TMEM
+32 → 64 M10Ks, total ≈222/557 (~40%), with a new "why this doubling is NOT
+free" subsection. Gates: ctest 129/129; 23/23 workloads cycle-identical to
+Phase 1b; counters zero. **Deferred hygiene (Phase 5):**
+`perf_sim_arch.md`'s unit-test table is missing rows for 16 pre-existing
+test files (incl. test_tmembase, test_twait_wait_group, the five
+test_panic_*).
+
 ### Phase 3 — `matmul_shared` shadowed epilog (the deliverable)
 Per-warp TMEM area doubles: `gpu_set_tmem_base(64*w)`; accumulator parity = row
 offset +32, flipped per SM-tile (mirroring the SMEM parity in `a_off`/`b_off`

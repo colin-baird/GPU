@@ -34,7 +34,7 @@ The ISA is vanilla **RV32IM** (integer + multiply/divide) plus:
 
 Each of the 32 threads in a warp has its own copy of the 32 RISC-V registers. Register `r0` is always zero. Kernel arguments arrive in `r1`–`r6` at startup.
 
-Separately, the tensor core has a dedicated **SM-global Tensor Memory** (TMEM, spec §7.1) — 32 banks (columns) × 32-bit × 256 rows by default, one shared address space for *all* resident warps, not a per-lane structure like the GPRF. The tensor orchestrator is TMEM's **sole writer** (`TMMA` accumulates, `TMEMLD`/`TMEMZ` overwrite); `TMEMRD` is its **sole reader**. TMEM has no presence on the writeback arbiter at all — the orchestrator writes it directly — and tracks in-flight writes via a per-warp **outstanding-tensor counter** (§8) rather than a per-register scoreboard pending bit.
+Separately, the tensor core has a dedicated **SM-global Tensor Memory** (TMEM, spec §7.1) — 32 banks (columns) × 32-bit × 512 rows by default, one shared address space for *all* resident warps, not a per-lane structure like the GPRF. The tensor orchestrator is TMEM's **sole writer** (`TMMA` accumulates, `TMEMLD`/`TMEMZ` overwrite); `TMEMRD` is its **sole reader**. TMEM has no presence on the writeback arbiter at all — the orchestrator writes it directly — and tracks in-flight writes via a per-warp **outstanding-tensor counter** (§8) rather than a per-register scoreboard pending bit.
 
 ---
 

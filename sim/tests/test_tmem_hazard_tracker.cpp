@@ -186,6 +186,33 @@ TEST_CASE("TmemHazardTracker: rows beyond tmem_rows are clamped away, never pend
     tracker.retire_write(0);  // pops the clamped TMEMZ -- no underflow
 }
 
+TEST_CASE("TmemHazardTracker: the clamp boundary is the machine's, not a fixture's",
+          "[tensor][tmem_hazard]") {
+    // The case above proves the clamp arithmetic at an arbitrary bound; this
+    // one pins it to the SHIPPING geometry (spec sec 3: tmem_rows default 512)
+    // and to the wiring that supplies it -- TimingModel sizes the tracker from
+    // config.tmem_rows, so a tracker built with a hardcoded row count would
+    // silently mis-clamp every sweep near the top of TMEM.
+    const SimConfig config;  // defaults
+    REQUIRE(config.tmem_rows == 512);
+
+    TmemHazardTracker tracker(config.num_warps, config.tmem_rows);
+    const uint32_t base = config.tmem_rows - 8;  // 504: rows 504..511 in, 512..519 out
+    tracker.record_write(0, InstructionType::TMMA, base);
+
+    REQUIRE_FALSE(tracker.current_row_pending(0, base - 1));
+    for (uint32_t row = base; row < config.tmem_rows; ++row) {
+        REQUIRE(tracker.current_row_pending(0, row));
+    }
+    REQUIRE_FALSE(tracker.current_row_pending(0, config.tmem_rows));
+    REQUIRE_FALSE(tracker.current_row_pending(0, config.tmem_rows + 7));
+
+    tracker.retire_write(0);
+    for (uint32_t row = base; row < config.tmem_rows; ++row) {
+        REQUIRE_FALSE(tracker.current_row_pending(0, row));
+    }
+}
+
 TEST_CASE("TmemHazardTracker: pending sets are per warp", "[tensor][tmem_hazard]") {
     // Cross-warp TMEM races are the program's responsibility (spec sec 7.1),
     // ordered by TWAIT + BARRIER -- the checker must not flag them.
