@@ -40,11 +40,12 @@
  *            targeted by one of the issuing warp's own not-yet-retired
  *            TMMA/TMEMLD/TMEMZ ops yields an UNPREDICTABLE value. One drain
  *            covers the whole readback sequence, not one per row.
- *            (Current hardware still auto-interlocks TMEMRD on a nonzero own
- *            counter, but that guarantee is BEING RETIRED — do not write
- *            kernels that lean on it. The simulator counts every TMEMRD
- *            issued at a nonzero count and every pending-row read; both must
- *            stay zero.)
+ *            HARDWARE DOES NOT INTERLOCK THIS: `TMEMRD` issues like any ALU
+ *            op at any outstanding count (spec sec 4.3), exactly as
+ *            engine-written SMEM is readable before its `gpu_cpwait()`. The
+ *            simulator's checker aborts the run on a pending-row read
+ *            (`tmemrd_hazard_violations`, fatal by default) and counts every
+ *            TMEMRD issued at a nonzero count.
  *        (b) SMEM WAR. Call `gpu_twait()` before overwriting a staging tile a
  *            still-outstanding TMMA may be reading from, i.e. before
  *            restaging a buffer you are about to re-issue a TMMA against (see

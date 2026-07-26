@@ -104,15 +104,15 @@ bool WarpScheduler::is_scoreboard_clear(WarpId warp, const DecodedInstruction& d
     // RAW: every source GPRF operand must have no in-flight write.
     if (d.num_src_regs >= 1 && scoreboard_->current_pending(warp, d.rs1)) return false;
     if (d.num_src_regs >= 2 && scoreboard_->current_pending(warp, d.rs2)) return false;
-    // TMEMRD auto-interlock (spec sec 4.3, 8): TMEMRD is the only TMEM op
-    // outside the tensor orchestrator FIFO's program-order guarantee, so
-    // hardware must stall it explicitly while its own warp's
-    // outstanding-tensor counter is nonzero -- otherwise it could read a
-    // TMEM row a same-warp TMMA/TMEMLD/TMEMZ is still writing.
-    if (d.type == InstructionType::TMEM_READ &&
-        scoreboard_->current_outstanding_tensor(warp) != 0) {
-        return false;
-    }
+    // No TMEMRD gate here (spec sec 4.3, 7.1, 8): TMEMRD issues like any other
+    // ALU-path op, at any outstanding-tensor count. Ordering a TMEMRD against
+    // the issuing warp's own not-yet-retired TMMA/TMEMLD/TMEMZ writes is
+    // SOFTWARE's obligation via TWAIT (full or wait-group) -- reading a row
+    // one of them still targets is UNPREDICTABLE, exactly as engine-written
+    // SMEM is before its CPWAIT. observe_tmem_hazard() below is the
+    // simulator-side checker for that contract; it is instrumentation, not a
+    // gate.
+    //
     // WAW: a write to rd must not race an earlier in-flight write to the same
     // register. Execution-unit latencies are asymmetric (ALU 3, MUL 12,
     // SFU 23, DIV and LDST variable), so a later instruction can reach the
@@ -148,11 +148,12 @@ void WarpScheduler::observe_tmem_hazard(WarpId warp, const DecodedInstruction& d
         return;
     }
 
-    // TMEMRD. The committed outstanding-tensor counter is exactly what the
-    // auto-interlock gate read moments ago for this same warp (at most one
-    // instruction issues per cycle, so nothing this cycle has changed it).
-    // While that gate exists this must be 0 -- the inertness proof that no
-    // shipping kernel relies on it firing.
+    // TMEMRD. The committed outstanding-tensor counter is this warp's count as
+    // the issue gate saw it (at most one instruction issues per cycle, so
+    // nothing this cycle has changed it). Nonzero means the kernel read TMEM
+    // without a preceding full drain -- legal under the relaxed contract, but
+    // only if the wait-group threshold provably retired the target rows, so
+    // the count is worth watching on its own.
     if (scoreboard_ != nullptr &&
         scoreboard_->current_outstanding_tensor(warp) != 0) {
         stats_.tmemrd_issued_nonzero_count++;
@@ -354,10 +355,10 @@ void WarpScheduler::evaluate() {
         // the warp is held while the counter is strictly greater than the
         // threshold and issues once it is <=; imm == 0 is the full drain,
         // meaning "every descriptor this warp enqueued has landed in the
-        // scratchpad". Unlike the tensor counter this one gates nothing else
-        // -- there is no reader instruction to auto-interlock, because
-        // engine-written scratchpad data is read by ordinary SHLD/TMMA under
-        // software's CPWAIT discipline (spec sec 5.7).
+        // scratchpad". Like the tensor counter it gates nothing else: both
+        // reader sides are software's discipline -- engine-written scratchpad
+        // data is read by ordinary SHLD/TMMA after a CPWAIT (spec sec 5.7),
+        // TMEM rows by an ungated TMEMRD after a TWAIT (spec sec 4.3, 7.1).
         if (decoded.type == InstructionType::COPY_WAIT) {
             const uint32_t threshold = static_cast<uint32_t>(decoded.imm);
             if (scoreboard_ != nullptr &&

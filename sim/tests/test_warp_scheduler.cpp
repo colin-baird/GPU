@@ -192,11 +192,18 @@ TEST_CASE("WarpScheduler: TMMA issues and increments the outstanding-tensor coun
     REQUIRE(f.scoreboard.current_outstanding_tensor(0) == 1);
 }
 
-TEST_CASE("WarpScheduler: TMEMRD auto-interlocks on its own warp's outstanding-tensor counter",
+TEST_CASE("WarpScheduler: TMEMRD issues at a nonzero outstanding-tensor counter (no gate)",
           "[scheduler][scoreboard][tensor]") {
-    // Spec §4.3/§8: TMEMRD is the only TMEM op outside the orchestrator
-    // FIFO's program-order guarantee, so it must stall explicitly while its
-    // own warp's outstanding-tensor counter is nonzero -- the auto-interlock.
+    // Spec §4.3/§8: the outstanding-tensor counter drives exactly ONE issue
+    // gate, TWAIT's. TMEMRD has none -- it is scheduled like any other
+    // ALU-path op and may issue at any outstanding count; ordering it against
+    // the warp's own queued TMEM writes is software's TWAIT discipline (a
+    // read of a still-pending row is UNPREDICTABLE, §7.1).
+    //
+    // Not vacuous: the counter is deliberately left at 1 for the whole test,
+    // so the deleted gate would have held this issue forever. The paired
+    // TWAIT case below (same fixture shape, same nonzero counter) is the
+    // control proving the counter itself is live and readable here.
     SchedulerFixture f(1);
 
     f.scoreboard.seed_next();
@@ -210,13 +217,44 @@ TEST_CASE("WarpScheduler: TMEMRD auto-interlocks on its own warp's outstanding-t
     f.scheduler->commit();
     f.scoreboard.commit();
 
+    REQUIRE(f.scoreboard.current_outstanding_tensor(0) == 1);
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::TMEM_READ);
+    REQUIRE(f.stats.warp_stall_scoreboard[0] == 0);
+    REQUIRE(f.stats.total_instructions_issued == 1);
+    // The audit counter fires: this read issued without a preceding drain.
+    // (No TmemHazardTracker is wired in this fixture, so the row-pending
+    // violation counter stays 0 -- that path is covered end-to-end in
+    // test_tmem_hazard_tracker.cpp / test_twait_interlock.cpp.)
+    REQUIRE(f.stats.tmemrd_issued_nonzero_count == 1);
+    REQUIRE(f.stats.tmemrd_hazard_violations == 0);
+}
+
+TEST_CASE("WarpScheduler: TMEMRD still honors the ordinary GPRF WAW gate",
+          "[scheduler][scoreboard][tensor]") {
+    // Negative-space companion to the case above: deleting the TMEMRD counter
+    // gate must not have deleted its ORDINARY scoreboard checks. TMEMRD marks
+    // its GPRF rd pending like any ALU-path op (spec §8), so a TMEMRD whose rd
+    // already has an in-flight write is held on WAW exactly like an ADDI.
+    SchedulerFixture f(1);
+
+    f.scoreboard.seed_next();
+    f.scoreboard.set_pending(0, 5);  // an in-flight write to x5
+    f.scoreboard.commit();
+
+    f.load_and_push(0, 0, encode_tmemrd(5, 2));  // TMEMRD -> x5
+
+    f.scoreboard.seed_next();
+    f.scheduler->evaluate();
+    f.scheduler->commit();
+    f.scoreboard.commit();
+
     REQUIRE_FALSE(f.scheduler->current_output().has_value());
     REQUIRE(f.stats.warp_stall_scoreboard[0] == 1);
 
-    // Once the counter clears (the orchestrator's completion decrement), the
-    // same TMEMRD issues normally.
+    // Once the earlier write commits, the same TMEMRD issues.
     f.scoreboard.seed_next();
-    f.scoreboard.decrement_outstanding_tensor(0);
+    f.scoreboard.clear_pending(0, 5);
     f.scoreboard.commit();
 
     f.scoreboard.seed_next();

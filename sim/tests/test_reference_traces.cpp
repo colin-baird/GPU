@@ -607,31 +607,57 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     CHECK(*c == 44);
 }
 
-TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ALU offset-3 plus interlock'): "
-          "TMEMRD is an ordinary ALU offset-3 op once the auto-interlock releases",
+TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-3'): "
+          "TMEMRD issues in program order at a nonzero outstanding count, and "
+          "TWAIT is what orders it",
           "[reftrace][tensor]") {
-    auto completion = tmma_completion_cycle({TMMA_LO(0, 0, 5), TMEMRD(10, 5), ECALL()}, 1, 0);
+    // Doc E4(a) -- NO GATE. The outstanding-tensor counter gates TWAIT and
+    // nothing else (sec 4.3/8), so a TMEMRD following a TMMA issues on the
+    // very next scheduler cycle rather than waiting for the completion. Row
+    // 40 is disjoint from the 16 rows TMMA row 5 sweeps (5..20), so the read
+    // is contract-legal (sec 7.1) -- which is exactly why it is observable:
+    // the same trace on row 5 would be an UNPREDICTABLE read and the hazard
+    // checker would abort the run.
+    //
+    //   TMMA scheduler-issue   = 3  (P1, clean single-warp launch)
+    //   TMEMRD scheduler-issue = 4  (P1 back-to-back independent spacing)
+    //   TMEMRD unit-accept     = 6  (P2, scheduler_issue + 2)
+    //   TMEMRD arbiter-consume = 7  (ALU ExecLatency 1)
+    PipeRun ungated(1);
+    ungated.run({TMMA_LO(0, 0, 5), TMEMRD(10, 40), ECALL()});
+    const WbRec* ug = ungated.first(0, 10);
+    REQUIRE(ug);
+    CAPTURE(ug->issue_cycle, ug->commit_cycle);
+    CHECK(ug->source_unit == ExecUnit::ALU);
+    CHECK(ug->commit_cycle - ug->issue_cycle == 1);
+    CHECK(ug->issue_cycle == 6);
+    // The read really did happen with the TMMA still in flight (had a gate
+    // survived, this would be 0 and issue_cycle would sit ~30 cycles later).
+    CHECK(ungated.stats.tmemrd_issued_nonzero_count == 1);
+    CHECK(ungated.stats.tmemrd_hazard_violations == 0);
+
+    // Doc E4(b) -- the SOFTWARE drain. The contract-conformant readback is
+    // {TMMA; TWAIT; TMEMRD}: TWAIT releases and is issue-consumed at
+    // completion+1 (E3/E5 -- the orchestrator's backward decrement writes the
+    // counter's next_ state at the completion cycle and the double-buffered
+    // scoreboard makes it visible the cycle after), so the TMEMRD behind it
+    // issues at completion+2 and its stamped unit-accept is completion+4.
+    const std::vector<uint32_t> drained = {TMMA_LO(0, 0, 5), TWAIT(),
+                                           TMEMRD(10, 5), ECALL()};
+    auto completion = tmma_completion_cycle(drained, 1, 0);
     REQUIRE(completion.has_value());
 
     PipeRun r(1);
-    r.run({TMMA_LO(0, 0, 5), TMEMRD(10, 5), ECALL()});
+    r.run(drained);
     const WbRec* rd = r.first(0, 10);
     REQUIRE(rd);
     CAPTURE(*completion, rd->issue_cycle, rd->commit_cycle);
-
-    // Ordinary ALU op once eligible: unit-input -> arbiter is ExecLatency=1
-    // cycle (P2), identical to any other ALU op (sec 4.7: "TMEMRD ...
-    // retires as an ordinary fixed-latency ALU-path source").
     CHECK(rd->source_unit == ExecUnit::ALU);
     CHECK(rd->commit_cycle - rd->issue_cycle == 1);
-
-    // Auto-interlock: TMEMRD is ineligible while the warp's own
-    // outstanding-tensor counter is nonzero (sec 4.3/8), clearing visible
-    // the cycle after the TMMA's completion commits (sec 4.6.1's backward
-    // decrement wire into the double-buffered scoreboard, sec 8) -- so
-    // TMEMRD's scheduler-issue cycle is completion+1, and its stamped
-    // issue_cycle (unit-accept) is scheduler_issue+2.
-    CHECK(rd->issue_cycle == *completion + 1 + 2);
+    CHECK(rd->issue_cycle == *completion + 2 + 2);
+    // Drained before the read: neither checker counter fires.
+    CHECK(r.stats.tmemrd_issued_nonzero_count == 0);
+    CHECK(r.stats.tmemrd_hazard_violations == 0);
 }
 
 TEST_CASE("RefTrace E3 (Group E sec 'TWAIT consumed at issue'): TWAIT releases "

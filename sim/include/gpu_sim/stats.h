@@ -290,10 +290,10 @@ struct Stats {
     // TMEMRD of a still-pending row returns the "right" value here while it
     // would return a torn/stale one on hardware.
     //   tmemrd_issued_nonzero_count  TMEMRDs that ISSUED while the issuing
-    //     warp's outstanding-tensor counter was nonzero. Structurally 0 while
-    //     the TMEMRD auto-interlock (spec sec 4.3) holds such a read at issue;
-    //     it is the inertness proof that no shipping kernel depends on the
-    //     interlock ever firing.
+    //     warp's outstanding-tensor counter was nonzero. Legal (hardware has
+    //     no TMEMRD issue gate, spec sec 4.3) but only safe when the warp's
+    //     TWAIT threshold provably retired the rows being read, so a nonzero
+    //     value marks a kernel to audit against the wait-group discipline.
     //   tmemrd_hazard_violations     TMEMRDs whose resolved TMEM row was
     //     covered by one of the issuing warp's own enqueued-but-unretired
     //     TMMA/TMEMLD/TMEMZ writes -- a SOFTWARE-CONTRACT violation that would

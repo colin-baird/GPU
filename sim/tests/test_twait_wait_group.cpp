@@ -282,15 +282,17 @@ TEST_CASE("TwaitWaitGroup: TWAIT N with N+1 outstanding releases on the cycle th
 // to the tensor orchestrator FIFO, increments the outstanding counter by 0,
 // dispatches to no unit, reserves no writeback, and advances the PC.
 //
-// Load-bearing negative-space probe: a trailing TMEMRD auto-interlocks on the
-// warp's own counter reaching 0. Exactly one TMMA is outstanding, so once it
-// completes the counter is 0 and the TMEMRD (hence the ECALL) can proceed. If
-// the nonzero TWAIT had wrongly pushed a phantom tensor op / bumped the
-// counter, that phantom would never complete, the counter would never reach 0,
-// and the TMEMRD would hang the run to the cycle cap -- so `r.completed` is
-// the real assertion that TWAIT touched neither FIFO nor counter. The
-// issued-count delta against a TWAIT-free control confirms the "+1 issue slot,
-// nothing more" half.
+// Load-bearing negative-space probe: a trailing FULL-drain TWAIT(0) can only
+// release once the warp's counter reaches 0. Exactly one TMMA is outstanding,
+// so once it completes the counter is 0 and the drain (hence the ECALL) can
+// proceed. If the nonzero-imm TWAIT had wrongly pushed a phantom tensor op /
+// bumped the counter, that phantom would never complete, the counter would
+// never reach 0, and the run would hang to the cycle cap -- so `r.completed`
+// is the real assertion that TWAIT touched neither FIFO nor counter. (Before
+// the TMEMRD gate was deleted this probe rode on the TMEMRD's own drain; the
+// full-drain TWAIT is the same detector expressed in the surviving gate.) The
+// issued-count delta against a TWAIT(5)-free control confirms the "+1 issue
+// slot, nothing more" half.
 // ---------------------------------------------------------------------------
 TEST_CASE("TwaitWaitGroup: a nonzero-imm TWAIT is issue-consumed and pushes nothing "
           "to the tensor FIFO",
@@ -301,27 +303,42 @@ TEST_CASE("TwaitWaitGroup: a nonzero-imm TWAIT is issue-consumed and pushes noth
     TensorFixture with_twait(1);
     with_twait.load_program({
         TMMA_LO(0, 0, 5),
-        TWAIT(/*threshold=*/5),  // counter == 1 <= 5 -> passes immediately
+        TWAIT(/*threshold=*/5),  // idx 1 (pc 4): counter == 1 <= 5 -> passes
+        TWAIT(/*threshold=*/0),  // idx 2 (pc 8): the drain / hang detector
         TMEMRD(/*rd=*/10, /*row=*/5),
         ECALL(),
     });
     RunResult r = run_and_record(with_twait.config, with_twait.model, with_twait.stats, 5000);
 
-    // If TWAIT had pushed a non-completing FIFO entry (or bumped the counter),
-    // the trailing TMEMRD's full-drain auto-interlock would never open and the
-    // run would hit the cap. Completion is the proof it did neither.
+    // If TWAIT(5) had pushed a non-completing FIFO entry (or bumped the
+    // counter), the trailing full drain would never open and the run would hit
+    // the cap. Completion is the proof it did neither.
     REQUIRE(r.completed);
-    // The nonzero TWAIT itself never stalled (counter 1 <= 5) and is not a
-    // tensor op -- only the one TMMA completes.
-    REQUIRE(with_twait.stats.twait_stall_cycles == 0);
-    REQUIRE(count_cycles_with_reason(r, 0, WarpRestReason::WAIT_TWAIT) == 0);
     REQUIRE(with_twait.stats.tensor_mma_count == 1);
 
-    // Issued-count delta: the TWAIT is consumed as exactly one issue slot.
-    // Control is the identical program with the TWAIT removed.
+    // The nonzero TWAIT itself never stalled: every WAIT_TWAIT observation in
+    // the run belongs to the full drain at pc 8, never to the TWAIT(5) at pc 4.
+    bool nonzero_twait_ever_stalled = false;
+    for (const auto& rec : r.history) {
+        if (rec.rest_reason[0] == WarpRestReason::WAIT_TWAIT && rec.pc[0] == 1u * 4u) {
+            nonzero_twait_ever_stalled = true;
+            break;
+        }
+    }
+    REQUIRE_FALSE(nonzero_twait_ever_stalled);
+    REQUIRE(pc_at_first_reason(r, 0, WarpRestReason::WAIT_TWAIT) == 2u * 4u);
+
+    // The readback obeyed the contract: drained before the read, so neither
+    // hazard-checker counter fires (spec sec 4.3/7.1).
+    REQUIRE(with_twait.stats.tmemrd_issued_nonzero_count == 0);
+    REQUIRE(with_twait.stats.tmemrd_hazard_violations == 0);
+
+    // Issued-count delta: the nonzero TWAIT is consumed as exactly one issue
+    // slot. Control is the identical program with only that TWAIT removed.
     TensorFixture control(1);
     control.load_program({
         TMMA_LO(0, 0, 5),
+        TWAIT(/*threshold=*/0),
         TMEMRD(/*rd=*/10, /*row=*/5),
         ECALL(),
     });
@@ -332,25 +349,31 @@ TEST_CASE("TwaitWaitGroup: a nonzero-imm TWAIT is issue-consumed and pushes noth
 }
 
 // ---------------------------------------------------------------------------
-// CLAIM 4 (unchanged): the TMEMRD auto-interlock is ALWAYS a full drain
-// (blocks while the warp's own counter != 0), independent of any preceding
-// TWAIT threshold. A large-imm TWAIT that passed without draining must NOT let
-// a following TMEMRD skip its own drain-to-zero gate.
+// CLAIM 4 (REWRITTEN for the relaxed contract): a TMEMRD following a
+// large-imm TWAIT that passed WITHOUT draining is not held by anything -- the
+// warp's TWAIT threshold is the ONLY ordering mechanism, and if software picks
+// one that leaves the target rows in flight, hardware does not save it (spec
+// sec 4.3/7.1). Previously this site asserted the opposite (the TMEMRD's own
+// drain-to-zero interlock); the gate is deleted, so the claim inverts.
 //
-// TWAIT 16 passes immediately (1 outstanding <= 16, zero stall cycles), yet
-// the TMEMRD still blocks on WAIT_SCOREBOARD until the lone TMMA completes and
-// the counter reaches 0. If the TMEMRD interlock wrongly shared the TWAIT
-// threshold (or were relaxed by the passing TWAIT), it would issue with the
-// counter at 1 and never block.
+// Structure: TWAIT 16 passes immediately (1 outstanding <= 16, zero stall
+// cycles) and the TMEMRD then issues while that TMMA is still in flight,
+// never resting on WAIT_SCOREBOARD. Row 40 is disjoint from the 16 rows TMMA
+// row 5 sweeps (5..20), so the read is legal-but-undrained: the audit counter
+// tmemrd_issued_nonzero_count fires, the violation counter does not.
+//
+// The control pins that the delay is genuinely software's to place: the same
+// program with the threshold tightened to 0 stalls at the TWAIT and issues the
+// TMEMRD only after the completion, with the audit counter back at 0.
 // ---------------------------------------------------------------------------
-TEST_CASE("TwaitWaitGroup: TMEMRD auto-interlock stays a full drain after a "
-          "large-imm TWAIT passes without draining",
+TEST_CASE("TwaitWaitGroup: after a large-imm TWAIT passes, a TMEMRD issues "
+          "undrained -- the threshold is the only ordering mechanism",
           "[integration][tensor][twait][wait_group][scoreboard]") {
     TensorFixture f(1);
     f.load_program({
-        TMMA_LO(0, 0, 5),          // idx 0: counter -> 1
-        TWAIT(/*threshold=*/16),   // idx 1: 1 <= 16 -> passes, no stall
-        TMEMRD(/*rd=*/10, /*row=*/5),  // idx 2 (pc 8): must still wait for 0
+        TMMA_LO(0, 0, 5),               // idx 0: counter -> 1, rows 5..20
+        TWAIT(/*threshold=*/16),        // idx 1: 1 <= 16 -> passes, no stall
+        TMEMRD(/*rd=*/10, /*row=*/40),  // idx 2 (pc 8): disjoint row, no gate
         ECALL(),
     });
     RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
@@ -361,14 +384,31 @@ TEST_CASE("TwaitWaitGroup: TMEMRD auto-interlock stays a full drain after a "
     REQUIRE(f.stats.twait_stall_cycles == 0);
     REQUIRE(count_cycles_with_reason(r, 0, WarpRestReason::WAIT_TWAIT) == 0);
 
-    // The TMEMRD (pc = idx 2 * 4 = 8) nonetheless blocked at issue on
-    // WAIT_SCOREBOARD until the counter drained to 0 -- the auto-interlock is
-    // untouched by the passing TWAIT. It is the FIRST scoreboard-blocked
-    // instruction in the run (the TMMA's x0/x0 sources are never pending).
-    auto blocked_pc = pc_at_first_reason(r, 0, WarpRestReason::WAIT_SCOREBOARD);
-    REQUIRE(blocked_pc.has_value());
-    REQUIRE(*blocked_pc == 2u * 4u);
-    REQUIRE(count_cycles_with_reason(r, 0, WarpRestReason::WAIT_SCOREBOARD) > 0);
+    // The TMEMRD (pc = idx 2 * 4 = 8) is never held at issue: no gate reads
+    // the outstanding-tensor counter on its behalf. Nothing else in this
+    // program can produce a WAIT_SCOREBOARD either (the TMMA's x0/x0 sources
+    // are never pending), so the blanket assertion is exact here.
+    REQUIRE(count_cycles_with_reason(r, 0, WarpRestReason::WAIT_SCOREBOARD) == 0);
+    // It genuinely read TMEM with the TMMA still outstanding, on a row that
+    // TMMA does not target -- legal, and audited.
+    REQUIRE(f.stats.tmemrd_issued_nonzero_count == 1);
+    REQUIRE(f.stats.tmemrd_hazard_violations == 0);
+
+    // Control: threshold 0 makes the same readback wait, and the audit
+    // counter drops to 0 -- proving the undrained read above was software's
+    // choice of threshold, not an artifact of the harness.
+    TensorFixture drained(1);
+    drained.load_program({
+        TMMA_LO(0, 0, 5),
+        TWAIT(/*threshold=*/0),
+        TMEMRD(/*rd=*/10, /*row=*/40),
+        ECALL(),
+    });
+    RunResult rd = run_and_record(drained.config, drained.model, drained.stats, 5000);
+    REQUIRE(rd.completed);
+    REQUIRE(drained.stats.twait_stall_cycles > 0);
+    REQUIRE(drained.stats.tmemrd_issued_nonzero_count == 0);
+    REQUIRE(drained.stats.tmemrd_hazard_violations == 0);
 }
 
 // ---------------------------------------------------------------------------

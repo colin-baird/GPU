@@ -778,40 +778,62 @@ TMMA completes @C  =>  TMEMZ executes @C, completes @C+1
 immediately after a TMMA completes exactly 1 cycle after the TMMA" — not
 re-added here.
 
-### E4 — TMEMRD: ordinary ALU offset-3, gated by the auto-interlock *(exact)*
+### E4 — TMEMRD: ungated, ordinary ALU offset-3 *(exact)*
 
 `TMEMRD` executes on the `ALU` as an ordinary fixed-latency op — 1-cycle
 `ExecLatency`, offset 3 from P2's table, identical to any other ALU op
-(§4.7) — but is ineligible for *issue* while its own warp's outstanding-
-tensor counter is nonzero (the auto-interlock, §4.3/§8), since it is the
-only TMEM op outside the orchestrator FIFO's program-order guarantee.
+(§4.7) — and it carries **no issue gate at all** (§4.3): the per-warp
+outstanding-tensor counter gates `TWAIT` and nothing else. Ordering a
+`TMEMRD` against the issuing warp's own queued TMEM writes is software's
+`TWAIT` discipline; a read of a row one of those writes still targets is
+UNPREDICTABLE (§7.1), which is a *data* contract with no timing content.
+There are therefore two derivations, and both are pinned by spec text alone.
 
-Given the warp's last outstanding tensor op completes at cycle `C`: the
-orchestrator's backward decrement wire writes the counter's `next_` state at
-`C` (§4.6.1); the scoreboard is double-buffered (§8), so the clear is
-**visible to the scheduler at `C+1`** — the same visibility rule as an
-ordinary GPRF `clear_pending` (P3). `TMEMRD` becomes eligible and issues at
-`C+1` (assuming it is the warp's head instruction, as here):
+**(a) No gate — the read issues in program order.** With nothing else in the
+warp's way, a `TMEMRD` following a `TMMA` issues on the next scheduler cycle
+(P1's back-to-back independent-issue spacing of 1), *regardless* of the
+`TMMA`'s outstanding count:
 
 ```
-scheduler_issue(TMEMRD) = C + 1
-unit-input (P2)          = C + 1 + 2 = C + 3
-arbiter-consume           = (C+3) + 1 = C + 4     (ALU ExecLatency = 1)
+scheduler_issue(TMMA)   = T          (= 3 on a clean single-warp launch, P1)
+scheduler_issue(TMEMRD) = T + 1
+unit-input (P2)         = T + 3
+arbiter-consume         = T + 4      (ALU ExecLatency = 1)
 ```
 
-**Concrete instantiation** (`{TMMA_LO; TMEMRD; ECALL}`, single warp, clean
-launch): `C = 40` (E1). `TMEMRD`'s unit-accept (stamped `issue_cycle`) is
-`C + 3 = 43`; its arbiter-consume (`commit_cycle`) is `44` — `commit_cycle -
-issue_cycle == 1`, confirming the "ordinary ALU op" claim independent of the
-interlock's own timing.
+For this to be a *legal* program the `TMEMRD` must name a row disjoint from
+the 16 rows the `TMMA` sweeps (§7.1) — e.g. `TMMA` at row 5 (rows 5–20) and
+`TMEMRD` at row 40. That disjointness is what makes the trace observable
+without the simulator's hazard checker aborting the run.
 
-**Observable:** `TMEMRD`'s stamped `issue_cycle == completion + 3`;
-`commit_cycle - issue_cycle == 1`; `source_unit == ALU`.
+**(b) With the software drain — `TWAIT` supplies the ordering.** The
+contract-conformant readback is `{TMMA; TWAIT; TMEMRD}`. `TWAIT` releases at
+`C + 1` per E5 (`C` = the last outstanding op's completion; the
+orchestrator's backward decrement writes the counter's `next_` state at `C`
+and the double-buffered scoreboard makes it visible at `C+1`, §4.6.1/§8) and
+is issue-consumed that same cycle, so the `TMEMRD` behind it issues the
+following cycle:
+
+```
+scheduler_issue(TWAIT)  = C + 1
+scheduler_issue(TMEMRD) = C + 2
+unit-input (P2)         = C + 4
+arbiter-consume         = C + 5
+```
+
+**Observable:** (a) for `{TMMA_LO row 5; TMEMRD row 40; ECALL}` the
+`TMEMRD`'s stamped `issue_cycle` is `TMMA_issue + 3` — it does *not* wait
+for the completion, which is the whole content of the gate's deletion; (b)
+for `{TMMA_LO row 5; TWAIT; TMEMRD row 5; ECALL}` the stamped `issue_cycle`
+is `completion + 4`. In both, `commit_cycle - issue_cycle == 1` and
+`source_unit == ALU` — the "ordinary ALU op" claim, independent of any
+ordering mechanism.
 
 ### E5 — TWAIT: consumed at issue the first cycle the counter reads 0 *(exact)*
 
-Identical eligibility rule to E4 (§2.5: "`TWAIT imm` is ineligible while the
-counter is `> imm`", v1 `imm = 0`), but `TWAIT` is issue-consumed (§4.3/§4.9
+`TWAIT` carries the counter's *only* eligibility rule (§2.5: "`TWAIT imm` is
+ineligible while the counter is `> imm`"; `imm = 0` is the full drain — E4(b)
+reuses this release cycle), and it is issue-consumed (§4.3/§4.9
 gate, like `BARRIER`) rather than dispatched — no operand collection, no
 execution unit, no writeback slot. Given the last outstanding op completes
 at `C`:

@@ -48,6 +48,7 @@ add_gpu_test(test_writeback_arbiter_dual_ldst test_writeback_arbiter_dual_ldst.c
 add_gpu_test(test_tensor_orchestrator test_tensor_orchestrator.cpp)
 add_gpu_test(test_tensor_backpressure test_tensor_backpressure.cpp)
 add_gpu_test(test_twait_interlock test_twait_interlock.cpp)
+add_gpu_test(test_tmem_hazard_tracker test_tmem_hazard_tracker.cpp)
 add_gpu_test(test_twait_wait_group test_twait_wait_group.cpp)
 add_gpu_test(test_smem_stream_arbitration test_smem_stream_arbitration.cpp)
 add_gpu_test(test_tensor_stream_banks test_tensor_stream_banks.cpp)

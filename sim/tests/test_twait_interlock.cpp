@@ -1,13 +1,16 @@
-// Integration tests for TWAIT and the TMEMRD auto-interlock, driven
-// end-to-end through the full TimingModel.
+// Integration tests for TWAIT and the ungated-TMEMRD readback contract,
+// driven end-to-end through the full TimingModel.
 //
 // Spec oracles:
 //   * gpu_architectural_spec.md sec 2.5 (TWAIT: "the issuing warp is
 //     ineligible for scheduling while its own outstanding-tensor counter is
 //     greater than imm12"; issue-consumed, never dispatched).
-//   * gpu_architectural_spec.md sec 4.3 / sec 8 (TMEMRD auto-interlock:
-//     "ineligible while its own warp's outstanding-tensor counter is
-//     nonzero"; per-warp only, no cross-warp rendezvous).
+//   * gpu_architectural_spec.md sec 4.3 / sec 7.1 / sec 8 (TMEMRD has NO
+//     issue gate -- it issues like any ALU-path op at any outstanding-tensor
+//     count; a read of a row one of the issuing warp's own not-yet-retired
+//     TMMA/TMEMLD/TMEMZ ops targets returns an UNPREDICTABLE value, and the
+//     software discipline is an explicit TWAIT whose threshold guarantees
+//     those rows retired. Per-warp only, no cross-warp rendezvous).
 //   * gpu_architectural_spec.md sec 2.5's TWAIT+BARRIER idiom for cross-warp
 //     TMEM producer/consumer handoff ("TWAIT (producer flush) -> BARRIER ->
 //     consumers TMEMRD").
@@ -39,6 +42,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 using namespace gpu_sim;
@@ -53,6 +57,10 @@ uint32_t TMEMRD(uint32_t rd, int32_t tmem_row) {
 }
 uint32_t TWAIT() {
     return i_type(0, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR);
+}
+// TWAIT with an explicit unsigned wait threshold (wait_group(N), spec sec 2.5).
+uint32_t TWAIT_GROUP(int32_t threshold) {
+    return i_type(threshold, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR);
 }
 uint32_t BARRIER() {
     return i_type(0, 0, isa::FUNCT3_BARRIER, 0, isa::OP_SHLD);
@@ -205,67 +213,91 @@ TEST_CASE("TwaitInterlock: TWAIT with an already-zero counter costs no stall cyc
 }
 
 // ---------------------------------------------------------------------------
-// Claim: TMEMRD auto-interlocks on its OWN warp's outstanding-tensor
-// counter (spec sec 4.3/4.6.1/8) -- a TMEMRD issued right after a TMMA (no
-// explicit TWAIT) is held at issue until the TMMA completes.
+// Shared staging for the readback-contract cases below: A is a scaled
+// identity (A[i][i]=2, else 0), B is constant 3, so a TMMA.LO's output row i,
+// col j = A[i][i]*B[i][j] = 6 for every i,j in the LO half.
 //
-// Two independent signals, in order of how load-bearing they are for the
-// TIMING claim under test:
-//   1. (Primary, timing) pc_at_first_reason must name the TMEMRD's own
-//      address -- proving the SPECIFIC instruction blocked at issue is the
-//      TMEMRD, via WAIT_SCOREBOARD (the auto-interlock shares the ordinary
-//      RAW/WAW scoreboard gate's outcome/rest-reason). This assertion would
-//      fail if the interlock check were removed (TMEMRD would issue
-//      immediately, one cycle after the TMMA, and never show up blocked at
-//      all) or misattributed to gate a DIFFERENT instruction.
-//   2. (Secondary, functional wiring only) the values landed in x10 must
-//      match the independently-computed GEMM reference. This assertion is
-//      explicitly flagged oracle-carried: the functional model executes
-//      TMMA's accumulate eagerly (at issue, in program order) regardless of
-//      when the TIMING model exposes it, so the value would still be
-//      correct even with the interlock gate completely deleted -- it is
-//      included only to confirm the TMEMRD is wired to the right TMEM row,
-//      not as evidence the interlock works.
+// Staged AFTER load_program(): FunctionalModel::init_kernel() (called both by
+// the constructor and again by load_program(), matching the reload convention
+// used throughout this file and the barrier/shared-memory integration test
+// fixtures) zeroes the scratchpad on every kernel launch (spec sec 6.6) --
+// staging any earlier would be silently wiped before the TimingModel runs.
 // ---------------------------------------------------------------------------
-TEST_CASE("TwaitInterlock: TMEMRD right after a TMMA (no TWAIT) is held at issue "
-          "by the auto-interlock until the TMMA completes",
-          "[integration][tensor][twait]") {
-    TensorFixture f(1);
-    const uint32_t a_base = 0;
-    const uint32_t b_base = 512;
-    f.config.kernel_args[0] = a_base;  // x1
-    f.config.kernel_args[1] = b_base;  // x2
-    f.model = FunctionalModel(f.config);
+namespace {
 
-    f.load_program({
-        TMMA_LO(/*b_base_field=*/2, /*a_base=*/1, /*row=*/5),
-        TMEMRD(/*rd=*/10, /*row=*/5),
-        ECALL(),
-    });
-    // A is a scaled identity (A[i][i]=2, else 0); B is constant 3. Output
-    // row i, col j (LO half) = A[i][i]*B[i][j] = 6 for every i,j. Staged
-    // AFTER load_program(): FunctionalModel::init_kernel() (called
-    // both by the constructor and again by load_program(), matching the
-    // reload convention used throughout this file and the barrier/shared-
-    // memory integration test fixtures) zeroes the scratchpad on every
-    // kernel launch (spec sec 6.6) -- staging any earlier would be silently
-    // wiped before the TimingModel ever runs.
+constexpr uint32_t kABase = 0;
+constexpr uint32_t kBBase = 512;
+
+void stage_gemm_operands(FunctionalModel& model) {
     auto a_val = [](uint32_t i, uint32_t k) -> int8_t { return (i == k) ? 2 : 0; };
     auto b_val = [](uint32_t, uint32_t) -> int8_t { return 3; };
-    stage_tile(f.model.shared_memory(), a_base, a_val);
-    stage_tile(f.model.shared_memory(), b_base, b_val);
+    stage_tile(model.shared_memory(), kABase, a_val);
+    stage_tile(model.shared_memory(), kBBase, b_val);
+}
+
+// x1 = A base, x2 = B base (the operand registers every TMMA_LO below names).
+void set_operand_args(TensorFixture& f) {
+    f.config.kernel_args[0] = kABase;
+    f.config.kernel_args[1] = kBBase;
+    f.model = FunctionalModel(f.config);
+}
+
+bool blocked_at_pc(const RunResult& r, uint32_t warp, WarpRestReason reason, uint32_t pc) {
+    for (const auto& rec : r.history) {
+        if (rec.rest_reason[warp] == reason && rec.pc[warp] == pc) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Claim (a) -- NO GATE, DISJOINT ROW. TMEMRD has no issue gate of its own
+// (spec sec 4.3): with the warp's outstanding-tensor counter nonzero it still
+// issues in program order, and a read of a row NOT covered by any in-flight
+// same-warp write returns the committed value (spec sec 7.1: read-during-
+// write of a different row is defined).
+//
+// Program shape is the Phase-3 accumulator-parity idiom in miniature: drain
+// row 5, launch a second TMMA into the disjoint rows 40..55, then read row 5
+// while that second tile is in flight.
+//
+// Not oracle-carried on the timing side: the deleted gate would have held the
+// TMEMRD at WAIT_SCOREBOARD until the second TMMA completed, which the
+// negative-space assertion on its PC rules out, and tmemrd_issued_nonzero_count
+// == 1 positively witnesses that the read really did issue at a nonzero count.
+// The x10 value check IS oracle-carried (the functional model accumulates at
+// issue in program order regardless) and is included only to confirm the read
+// is wired to the right TMEM row.
+// ---------------------------------------------------------------------------
+TEST_CASE("TwaitInterlock: TMEMRD of a disjoint row issues immediately at a nonzero "
+          "outstanding count and returns the committed value",
+          "[integration][tensor][twait][tmemrd_contract]") {
+    TensorFixture f(1);
+    set_operand_args(f);
+
+    f.load_program({
+        TMMA_LO(/*b_base_field=*/2, /*a_base=*/1, /*row=*/5),   // idx 0: rows 5..20
+        TWAIT(),                                                // idx 1: row 5 retires
+        TMMA_LO(/*b_base_field=*/2, /*a_base=*/1, /*row=*/40),  // idx 2: rows 40..55
+        TMEMRD(/*rd=*/10, /*row=*/5),                           // idx 3 (pc 12)
+        TWAIT(),                                                // idx 4
+        ECALL(),
+    });
+    stage_gemm_operands(f.model);
 
     RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
     REQUIRE(r.completed);
+    REQUIRE(f.stats.tensor_mma_count == 2);
 
-    // Primary timing claim: the interlock actually engaged, and blocked
-    // exactly the TMEMRD (program index 1, byte offset 4).
-    auto blocked_pc = pc_at_first_reason(r, 0, WarpRestReason::WAIT_SCOREBOARD);
-    REQUIRE(blocked_pc.has_value());
-    REQUIRE(*blocked_pc == 1 * 4);
-    REQUIRE(count_cycles_with_reason(r, 0, WarpRestReason::WAIT_SCOREBOARD) > 0);
+    // The read issued with the second TMMA still outstanding...
+    REQUIRE(f.stats.tmemrd_issued_nonzero_count == 1);
+    // ...on a row that TMMA does not target, so it is contract-legal.
+    REQUIRE(f.stats.tmemrd_hazard_violations == 0);
+    // ...and was never held at issue (pc = idx 3 * 4 = 12).
+    REQUIRE_FALSE(blocked_at_pc(r, 0, WarpRestReason::WAIT_SCOREBOARD, 3u * 4u));
 
-    // Secondary (oracle-carried, wiring-only) correctness check.
+    // Wiring check (oracle-carried): row 5's committed LO half.
     for (uint32_t lane = 0; lane < 16; ++lane) {
         REQUIRE(f.reg(0, lane, 10) == 6);
     }
@@ -275,10 +307,116 @@ TEST_CASE("TwaitInterlock: TMEMRD right after a TMMA (no TWAIT) is held at issue
 }
 
 // ---------------------------------------------------------------------------
-// Claim: the auto-interlock is PER-WARP ONLY -- "TMEMRD observes only the
-// issuing warp's own counter" (spec sec 2.5/4.3/8). A second warp's TMEMRD,
-// whose OWN counter is zero, must never be blocked merely because a
-// DIFFERENT warp has an outstanding TMMA.
+// Claim (b) -- PENDING ROW IS A CONTRACT VIOLATION. The same program without
+// the drain reads row 5 while the TMMA that writes rows 5..20 is still
+// enqueued. Hardware returns UNPREDICTABLE data (spec sec 4.3/7.1); the
+// simulator cannot show that (the functional model accumulates at issue in
+// program order and hands back the settled value), so the TmemHazardTracker
+// is the only witness. Both of its modes are pinned here:
+//   * SimConfig::tmemrd_hazard_fatal = true (the DEFAULT): the run aborts
+//     with std::runtime_error at the offending issue.
+//   * false: the run completes and the violation is counted instead.
+// The non-fatal arm is what makes the fatal arm non-vacuous -- it shows the
+// program is otherwise a perfectly ordinary, completing kernel.
+// ---------------------------------------------------------------------------
+TEST_CASE("TwaitInterlock: TMEMRD of a row a same-warp TMMA still has pending trips "
+          "the hazard checker (fatal and non-fatal modes)",
+          "[integration][tensor][twait][tmemrd_contract]") {
+    const std::vector<uint32_t> violating_program = {
+        TMMA_LO(/*b_base_field=*/2, /*a_base=*/1, /*row=*/5),  // rows 5..20
+        TMEMRD(/*rd=*/10, /*row=*/5),                          // no drain: pending
+        TWAIT(),
+        ECALL(),
+    };
+
+    SECTION("fatal mode (the default) aborts the run") {
+        TensorFixture f(1);
+        REQUIRE(f.config.tmemrd_hazard_fatal);  // pin the default itself
+        set_operand_args(f);
+        f.load_program(violating_program);
+        stage_gemm_operands(f.model);
+
+        REQUIRE_THROWS_AS(run_and_record(f.config, f.model, f.stats, 5000),
+                          std::runtime_error);
+        REQUIRE(f.stats.tmemrd_hazard_violations == 1);
+    }
+
+    SECTION("non-fatal mode counts the violation and completes") {
+        TensorFixture f(1);
+        f.config.tmemrd_hazard_fatal = false;
+        set_operand_args(f);
+        f.load_program(violating_program);
+        stage_gemm_operands(f.model);
+
+        RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
+        REQUIRE(r.completed);
+        REQUIRE(f.stats.tensor_mma_count == 1);
+        REQUIRE(f.stats.tmemrd_issued_nonzero_count == 1);
+        REQUIRE(f.stats.tmemrd_hazard_violations == 1);
+        // The read was never held at issue either -- the violation is exactly
+        // "it issued when it should not have" (pc = idx 1 * 4 = 4).
+        REQUIRE_FALSE(blocked_at_pc(r, 0, WarpRestReason::WAIT_SCOREBOARD, 1u * 4u));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim (c) -- WAIT-GROUP PARTIAL DRAIN THEN READ OF THE RETIRED PREFIX. The
+// wait_group threshold is a precise row-safety predicate because the
+// orchestrator retires a warp's TMEM writes in program order (spec sec 4.6.1):
+// with three TMMAs enqueued, `TWAIT 2` releases once the counter is <= 2, i.e.
+// once the OLDEST has retired -- so reading that first tile's row is safe
+// while the other two are still in flight.
+//
+// This is the discipline Phase 3's shadowed epilog is built on, and it is the
+// case the checker must NOT flag: violations stay 0 while
+// tmemrd_issued_nonzero_count is positive (the read genuinely happened with
+// tensor ops outstanding, not after an accidental full drain).
+// ---------------------------------------------------------------------------
+TEST_CASE("TwaitInterlock: a wait-group partial drain makes the retired prefix's rows "
+          "safe to read while later ops are still in flight",
+          "[integration][tensor][twait][wait_group][tmemrd_contract]") {
+    TensorFixture f(1);
+    set_operand_args(f);
+
+    f.load_program({
+        TMMA_LO(/*b_base_field=*/2, /*a_base=*/1, /*row=*/5),   // rows 5..20
+        TMMA_LO(/*b_base_field=*/2, /*a_base=*/1, /*row=*/40),  // rows 40..55
+        TMMA_LO(/*b_base_field=*/2, /*a_base=*/1, /*row=*/80),  // rows 80..95
+        TWAIT_GROUP(/*threshold=*/2),  // releases once the OLDEST has retired
+        TMEMRD(/*rd=*/10, /*row=*/5),  // the retired prefix's row
+        TWAIT(),
+        ECALL(),
+    });
+    stage_gemm_operands(f.model);
+
+    RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
+    REQUIRE(r.completed);
+    REQUIRE(f.stats.tensor_mma_count == 3);
+
+    // The partial drain really was partial: the read issued with the two
+    // younger TMMAs still outstanding, and no row it touched was pending.
+    REQUIRE(f.stats.tmemrd_issued_nonzero_count == 1);
+    REQUIRE(f.stats.tmemrd_hazard_violations == 0);
+
+    // The value read is the retired tile's, not zero.
+    for (uint32_t lane = 0; lane < 16; ++lane) {
+        REQUIRE(f.reg(0, lane, 10) == 6);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim: the readback contract is PER-WARP ONLY (spec sec 2.5/4.3/7.1/8).
+// A second warp's TMEMRD must never be blocked, nor flagged by the hazard
+// checker, merely because a DIFFERENT warp has an outstanding TMMA -- even
+// when it reads exactly the row that TMMA is writing. Cross-warp TMEM races
+// are the program's responsibility (sec 7.1), ordered by TWAIT + BARRIER
+// (the case below this one), not by anything per-warp.
+//
+// Warp 1 therefore reads row 5 -- inside the 16 rows (5..20) warp 0's
+// in-flight TMMA sweeps. With tmemrd_hazard_fatal defaulting to true, a
+// checker that tracked pending rows globally instead of per warp would abort
+// this run outright; a scheduler gate that read a shared counter would stall
+// warp 1's TMEMRD at WAIT_SCOREBOARD. Both are asserted against.
 // ---------------------------------------------------------------------------
 TEST_CASE("TwaitInterlock: a second warp's TMEMRD is not blocked by another warp's "
           "outstanding TMMA",
@@ -294,7 +432,9 @@ TEST_CASE("TwaitInterlock: a second warp's TMEMRD is not blocked by another warp
     for (int i = 0; i < 6; ++i) prog.push_back(ADDI(5, 5, 1));  // overrun padding
     const size_t warp1_block_start = prog.size();
     prog[1] = BNE(6, 0, static_cast<int32_t>((warp1_block_start - 1) * 4));
-    prog.push_back(TMEMRD(10, 0));                       // warp 1: bare TMEMRD, no TMMA of its own
+    // warp 1: bare TMEMRD of row 5 -- inside warp 0's in-flight TMMA sweep,
+    // but warp 1 has no tensor op of its own.
+    prog.push_back(TMEMRD(10, 5));
     prog.push_back(ECALL());
 
     const uint32_t tmemrd_pc = static_cast<uint32_t>(warp1_block_start * 4);
@@ -307,14 +447,12 @@ TEST_CASE("TwaitInterlock: a second warp's TMEMRD is not blocked by another warp
     // outstanding-tensor window while warp 1 attempts its TMEMRD).
     REQUIRE(count_cycles_with_reason(r, 0, WarpRestReason::WAIT_TWAIT) > 0);
     // Load-bearing negative-space assertion: warp 1's TMEMRD (at
-    // tmemrd_pc) is NEVER gated by WAIT_SCOREBOARD -- if the interlock
-    // accidentally read a shared/global counter instead of the issuing
-    // warp's own, it would stall here too. (Not a blanket
-    // count-with-reason == 0: warp 1 also runs the same CSRRS -> BNE
-    // preamble as warp 0, which legitimately incurs its own ORDINARY
-    // WAIT_SCOREBOARD RAW-hazard cycle waiting for x6's CSR read to commit
-    // -- that is unrelated to the auto-interlock and must not be
-    // conflated with it.)
+    // tmemrd_pc) is NEVER gated by WAIT_SCOREBOARD -- if some gate read a
+    // shared/global outstanding-tensor counter instead of the issuing warp's
+    // own, it would stall here. (Not a blanket count-with-reason == 0: warp 1
+    // also runs the same CSRRS -> BNE preamble as warp 0, which legitimately
+    // incurs its own ORDINARY WAIT_SCOREBOARD RAW-hazard cycle waiting for
+    // x6's CSR read to commit -- unrelated, and must not be conflated.)
     bool tmemrd_ever_blocked = false;
     for (const auto& rec : r.history) {
         if (rec.rest_reason[1] == WarpRestReason::WAIT_SCOREBOARD && rec.pc[1] == tmemrd_pc) {
@@ -323,6 +461,13 @@ TEST_CASE("TwaitInterlock: a second warp's TMEMRD is not blocked by another warp
         }
     }
     REQUIRE_FALSE(tmemrd_ever_blocked);
+
+    // The hazard checker is per-warp too: warp 1 read a row warp 0 had
+    // pending and that is NOT a violation (spec sec 7.1 -- cross-warp races
+    // are the program's responsibility, ordered by TWAIT + BARRIER). Under
+    // the default fatal mode a global tracker would have thrown before ever
+    // reaching this line; the counter assertion pins it either way.
+    REQUIRE(f.stats.tmemrd_hazard_violations == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -370,9 +515,9 @@ TEST_CASE("TwaitInterlock: TWAIT+BARRIER idiom safely hands a TMEM row from "
     prog.push_back(ECALL());
 
     f.load_program(prog);
-    // Staged AFTER load_program() -- see the comment in the TMEMRD
-    // auto-interlock test above (init_kernel() zeroes the scratchpad on
-    // every kernel launch, spec sec 6.6).
+    // Staged AFTER load_program() -- see stage_gemm_operands()'s comment
+    // above (init_kernel() zeroes the scratchpad on every kernel launch,
+    // spec sec 6.6).
     auto a_val = [](uint32_t i, uint32_t k) -> int8_t { return (i == k) ? 2 : 0; };
     auto b_val = [](uint32_t, uint32_t) -> int8_t { return 3; };
     stage_tile(f.model.shared_memory(), a_base, a_val);
@@ -411,7 +556,8 @@ TEST_CASE("TwaitInterlock: TWAIT+BARRIER idiom safely hands a TMEM row from "
 // "TMMA.LO field mux". This test binds the MISSING half: that the WARP
 // SCHEDULER actually gates issue on the rd-field register.
 //
-// Instrument (mirrors the TMEMRD auto-interlock test above): the specific
+// Instrument (a genuine WAIT_SCOREBOARD gate, unlike TMEMRD's deleted one):
+// the specific
 // instruction blocked at issue is identified by WAIT_SCOREBOARD carrying the
 // TMMA's own PC, plus an issue-cycle delta against a control program whose
 // long-latency producer writes an UNRELATED register. The delta must equal

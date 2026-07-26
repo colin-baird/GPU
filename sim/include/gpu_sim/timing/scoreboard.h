@@ -66,7 +66,7 @@ public:
 
     // Outstanding-tensor counter — same REGISTERED double-buffer discipline as
     // the GPRF pending bits above. current_* reads committed state (the
-    // scheduler's TMEMRD auto-interlock / TWAIT gate, spec sec 4.3, 8);
+    // scheduler's TWAIT issue gate, spec sec 4.3, 8);
     // increment/decrement write the next slot. A same-cycle increment (a new
     // TMMA/TMEMLD/TMEMZ issuing) and decrement (an older one's completion
     // firing) for the same warp compose correctly: both mutate next_mut() in

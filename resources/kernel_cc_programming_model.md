@@ -357,10 +357,13 @@ software's job, in two distinct places:
    `gpu_shst`s (see `gemv_kernel.c`'s and `matmul_shared_kernel.c`'s inner
    loops).
 
-The simulator enforces (1): it counts every `TMEMRD` issued while the warp's
-outstanding-tensor counter is nonzero (`tmemrd_issued_nonzero_count`) and every
-read of an actually-pending row (`tmemrd_hazard_violations`, fatal under the
-test configuration). Both must stay zero across the suite.
+Nothing in hardware backs (1) up — `TMEMRD` has no issue gate (spec §4.3), so a
+missing drain is silent numerical corruption on RTL. The simulator is what
+catches it: it counts every `TMEMRD` issued while the warp's outstanding-tensor
+counter is nonzero (`tmemrd_issued_nonzero_count`) and aborts the run on a read
+of an actually-pending row (`tmemrd_hazard_violations`, **fatal by default** —
+`--tmemrd-hazard-fatal=false` downgrades it to a count). Both must stay zero
+across the suite.
 
 `gpu_twait_group(n)` is the **partial-drain** variant: it holds the warp only
 while its outstanding-tensor counter is `> n`, so it releases with up to `n` of

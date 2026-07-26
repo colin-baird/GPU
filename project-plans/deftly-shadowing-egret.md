@@ -150,6 +150,20 @@ remove the Phase-0 `UNTESTED.md` entry.
   verified by `tmemrd_issued_nonzero_count == 0` across the suite with the
   gate deleted); doc walk.
 
+**Phase 1b result (2026-07-26): COMPLETE.** Gate deleted; checker fatal by
+default (`--tmemrd-hazard-fatal=false` is the opt-out). Spec §2.2.1/§4.3/
+§7.1/§8 + Appendix A carry the UNPREDICTABLE contract and the new 1R1W TMEM
+bank RTL obligation; spec greps clean of "interlock". Four test files
+rewritten to the new semantics + new `test_tmem_hazard_tracker` (6 unit + 2
+end-to-end cases; positive path covered, UNTESTED entry removed);
+`timing_reference_traces.md` E4 re-derived both ways (no-gate disjoint-row
+issue; TWAIT-supplied ordering). Gates: ctest **129/129** incl. real GPT-2;
+23/23 workloads **cycle-identical to Phase 1a**; counters zero suite-wide.
+**Deferred hygiene (Phase 5):** pre-existing E1 drift in
+`timing_reference_traces.md` — doc derives single-TMMA completion C=40, test
+asserts 44 via the operand staging buffer's 4 fetch cycles; the doc's E1
+predates the staging buffer (not an egret artifact).
+
 ### Phase 2 — `tmem_rows` 512
 Config default + validate bound; clamp tests extended to the 511/512 boundary
 (`test_tmembase.cpp`); `fpga_resource_budget.md` TMEM row (32 → 64 M10Ks, total

@@ -64,7 +64,7 @@ public:
                   uint32_t multiply_pipeline_stages = kMulPipelineStages,
                   uint32_t num_multiply_lanes = kNumMultiplyLanes,
                   uint32_t num_sfu_lanes = kNumSfuLanes,
-                  bool tmemrd_hazard_fatal = false);
+                  bool tmemrd_hazard_fatal = true);
 
     // Seed all registered state at the top of the tick.
     // TimingModel::tick() calls scheduler_->seed_next() alongside the other
@@ -278,9 +278,10 @@ private:
     // timing input. Null in unit tests => no tracking, no checking.
     TmemHazardTracker* tmem_hazard_ = nullptr;         // back-pointer
     // SimConfig::tmemrd_hazard_fatal: turn a detected hazard from a counted
-    // event into an immediate std::runtime_error. False in Phase 0 -- the
-    // TMEMRD auto-interlock still makes a hazard impossible, so the counter
-    // must read 0 everywhere and the fatal path must never be reachable.
+    // event into an immediate std::runtime_error. TRUE by default -- with no
+    // TMEMRD issue gate in hardware (spec sec 4.3), a pending-row read is a
+    // software-contract violation that corrupts silently on RTL, so the
+    // development simulator fails loudly. Set false only to measure.
     const bool tmemrd_hazard_fatal_;  // config
 
     // ---- Issue scoreboard --------------------------------------------------
@@ -373,9 +374,9 @@ private:
     // reserve here. Their only issue-side backpressure is the tensor-FIFO
     // occupancy gate below (tensor_issued_total_); their completion ordering
     // is guaranteed by the orchestrator's single FIFO, so no scoreboard
-    // ordering among themselves is needed either (spec sec 8) -- only the
-    // TMEMRD auto-interlock and the TWAIT gate read the outstanding-tensor
-    // counter (see is_scoreboard_clear() and the TWAIT issue-consumed path).
+    // ordering among themselves is needed either (spec sec 8) -- the TWAIT
+    // gate is the only reader of the outstanding-tensor counter (see the
+    // TWAIT issue-consumed path; TMEMRD has no gate of its own).
 
     // LDST FIFO-occupancy accounting: a scheduler-side monotonic count of ops
     // ever issued to LDST. The in-transit population is the difference

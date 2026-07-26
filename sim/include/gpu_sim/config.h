@@ -191,11 +191,13 @@ struct SimConfig {
     // TMEMZ ops will write. The functional model executes at issue in program
     // order and would return the "right" value regardless, so on real
     // hardware this is silent numerical corruption; the checker is the only
-    // thing that can see it. Default false: it always counts
-    // (Stats::tmemrd_hazard_violations), and with the TMEMRD auto-interlock
-    // in place (spec sec 4.3) the count is structurally 0. Set true to turn a
-    // violation into an immediate std::runtime_error.
-    bool tmemrd_hazard_fatal = false;
+    // thing that can see it. Hardware has no TMEMRD issue gate (spec sec 4.3):
+    // ordering a same-warp readback is software's TWAIT discipline, so a
+    // detected violation is a kernel bug, not a tuning datum. Default TRUE --
+    // a development simulator fails loudly. Set false (JSON
+    // "tmemrd_hazard_fatal": false, or --tmemrd-hazard-fatal=false) to let a
+    // run continue and merely count (Stats::tmemrd_hazard_violations).
+    bool tmemrd_hazard_fatal = true;
 
     void validate() const;
 
