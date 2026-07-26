@@ -527,10 +527,11 @@ on any binary where no lane ever takes a different path from its
 warp-mates, instrumented or not. Empirically: `gemv_cc_kernel.elf` (pass
 pruned some but not all of its branches) shows `setrpc_issued=64`,
 `join_nops=4`, and the other four fields all 0; `matmul_shared_cc_kernel.elf`
-keeps its K-strip staging and cross-tile `(m,n)`-walk branches instrumented (the
-taint analysis cannot prune them all), so `setrpc_issued` and `join_nops` are
-nonzero and scale with the tile/round count (e.g. `setrpc_issued=120`,
-`join_nops=96` at `128×256×384`), yet all four authoritative fields stay 0 —
+keeps its copy-descriptor round-robin loops and cross-tile `(m,n)`-walk branches
+instrumented (the taint analysis cannot prune a bound derived from
+`gpu_warp_id()`/`gpu_num_warps()`), so `setrpc_issued` and `join_nops` are
+nonzero and scale with the tile/round count (e.g. `setrpc_issued=712`,
+`join_nops=544` at `128×256×384`), yet all four authoritative fields stay 0 —
 every one of those branches is warp-uniform and resolves without a stack push.
 
 #### Per execution unit (`UnitStats { busy_cycles, instructions }`)

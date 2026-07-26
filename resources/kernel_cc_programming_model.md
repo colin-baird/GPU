@@ -441,32 +441,43 @@ an A region `[0,16384)` of 2 parities × 8,192-B **super-strips** (64 M-rows ×
 `kt = h·4 + kt4` at `kt·256` — so each (band, mrg) is one contiguous 2,048-B
 8-tile group), and a B region `[16384,32768)` of 2 parities × 8,192 B (k-tile
 group `kt` at `kt·2048`, tile `nb·2 + half` at `(nb·2+half)·256`). Both
-groupings put the 8 tiles one cooperative staging pass touches in one
-contiguous group, which is what lets the §2.2 intra-tile XOR row swizzle
-(`gpu_tile_swz`) make every full-line staging pass bank-conflict-free
-(degree 1; the ragged `K % 128 == 64` half-line tail reaches only degree 2). **Full-line A
+groupings put the 8 tiles one staging descriptor fills in one contiguous group,
+which is what lets the §2.2 intra-tile XOR row swizzle (`gpu_tile_swz`) make
+every staged row bank-conflict-free (degree 1, including the ragged
+`K % 128 == 64` tail — the SIMT half-line pass that tail used to need reached
+only degree 2). **Full-line A
 staging (`w_A → 1`):** A is row-major with K-stride, so a `K_s=64` strip is only
 the low or high 64 K-bytes of A's 128-B cache line — staging per round refetched
 each line twice. Instead A is staged in whole 128-B lines once per **two** rounds
 (round `2j` reads the super-strip's low half, `2j+1` the high half; A parity
 flips per super-strip, B parity per round — both selectors recomputed from the
 round index, no ping-pong state in the loop). The key move for AI is
-**cooperative staging** — all warps partition the passes (B 64 single-line
-passes/round; A 64 full-line passes/super-strip, i.e. 32/round averaged) rather
-than each warp staging its own operands, so every strip is fetched from DRAM once
-per SM tile. Each round runs the **wait_group double-buffer pattern**: it issues
+**cooperative staging** — all warps partition the work rather than each warp
+staging its own operands, so every strip is fetched from DRAM once per SM tile.
+Since the copy-engine conversion that partition is over **descriptors**, not
+per-lane passes: one `gpu_cp_async` TILE descriptor per 16-row destination group
+(A `{R=16, L=128, S=K}` per M-row-group, `L=64` for the ragged tail; B
+`{R=16, L=N_t, S=N}` per k-tile group), 4 of each per round at 8 warps,
+round-robined over the warps. See *The asynchronous copy engine* below for the
+three conversion rules this kernel is the worked example of. Each round runs the **wait_group double-buffer pattern**: it issues
 its 16-TMMA batch _r_ behind batch _r-1_ already in the orchestrator FIFO, then
 `gpu_twait_group(16)` retires batch _r-1_ (the warp's own counter falling to the
 per-round batch size) while batch _r_ keeps the array fed, so the FIFO never
-drains empty at a round boundary. This needs **two** collective barriers per
-round, because `TWAIT` observes only the issuing warp's own counter while the
-A/B parities are shared across warps: a **visibility barrier** atop the round
-orders every warp's round-_r_ staging before any warp's batch-_r_ TMMA reads it,
+drains empty at a round boundary. This needs a per-warp `gpu_cp_wait()` plus **two** collective barriers per
+round, because both per-warp counters (`TWAIT`'s and `CPWAIT`'s) observe only the
+issuing warp while the A/B parities are staged and read across warps: the
+`gpu_cp_wait()` atop the round establishes "my round-_r_ descriptors have landed
+in SMEM", the **visibility barrier** immediately after it promotes those
+per-warp facts so that every warp's round-_r_ staging is ordered before any
+warp's batch-_r_ TMMA reads it,
 and a **drain barrier** after `gpu_twait_group(16)` converts the per-warp "my
 batch _r-1_ is done" facts into the global "all batch _r-1_ done" that staging
 needs before overwriting the parity batch _r-1_ was reading (a super-strip staged
 on round `2j` is first read on round `2j+2`, and the drain barrier there covers
-all batches ≤ `2j-1`). The kernel is additionally **cross-tile software
+all batches ≤ `2j-1`; that write-after-read argument is unaffected by
+asynchronous staging, because a descriptor's SMEM writes strictly follow its
+enqueue and every staging `gpu_cp_async` is issued after the drain barrier). The
+kernel is additionally **cross-tile software
 pipelined**: the _last_ round's staging slot (which has no next round to stage
 for the current tile) stages the _next_ `(m,n)` tile's round-0 A super-strip 0 +
 round-0 B, overlapping the current tile's `mm_epilog` `gpu_tmemrd` readback so the
@@ -486,9 +497,10 @@ tile's own `mm_tmemz` needs none (its `TMEMZ`s are ordered after that tile's
 epilog `gpu_tmemrd`s by program order and before its batch-0 TMMAs by FIFO
 order). Only tile 0 keeps a cold prologue staging step (hoisted ahead of the
 walk). `K % 64 == 0` is the contract; when
-`K % 128 == 64` the trailing super-strip is a single half-line (64-K) tail round
-(`mm_stage_a_half`) — a tail path, not a dual staging path — and `K = 64` (single
-round) degenerates to strict per-tile double-buffering across the two parities.
+`K % 128 == 64` the trailing super-strip is a 64-K tail round — the same copy
+descriptor with `L = 64` instead of 128, a tail *shape*, not a second staging
+path — and `K = 64` (single round) degenerates to strict per-tile
+double-buffering across the two parities.
 The host bench
 (`matmul_shared_cc_bench.cpp`) enforces the matching shape constraints:
 `num_warps ∈ {1,2,3,4,8}` (`num_warps % min(num_warps,4) == 0`),
@@ -509,14 +521,6 @@ uint32_t w = gpu_shld(base, 128);// gpr <- shmem[(base+128)>>2]
 ```
 
 ### The asynchronous copy engine (global -> SMEM staging)
-
-> **Status:** the ISA and the functional model are complete (the copy commits at
-> issue, in program order, exactly like TMMA), but the **timing-model copy
-> engine does not exist yet** — no command FIFO, no outstanding-copy counter, no
-> `CPWAIT` scheduler gate. Until it lands, a kernel that issues these
-> intrinsics will produce correct results with meaningless cycle counts and no
-> `gpu_cp_wait*()` enforcement. Do not convert a bench yet; the section below is
-> the contract those conversions will be written against.
 
 There are **two** ways to get an operand tile from DRAM into the scratchpad.
 The SIMT path is the `gpu_load_u32` + `gpu_shst` loop above: fully general, and
@@ -597,6 +601,52 @@ landed, so a released `gpu_cp_wait()` means "the data is in the scratchpad."
   `gpu_cp_wait_group(BATCH)` to wait only for round `r`'s — staging overlaps
   compute instead of draining to zero every round, exactly as
   `gpu_twait_group()` does for the tensor FIFO.
+
+**Converting a cooperative SIMT stager: the three rules.**
+`kernel_cc/examples/matmul_shared_kernel.c` is the worked example — its whole
+staging layer is descriptors, with the old routines kept behind
+`MM_SIMT_STAGE=1` as an A/B oracle. Three things generalize:
+
+1. **One descriptor per destination GROUP, and pick `R` so the group term
+   vanishes.** The TILE address function's group term is
+   `(r >> 4)·(L/16)·256`, i.e. it assumes destination groups are packed at
+   `(L/16)` tile slots apiece. If your layout uses a *fixed* group stride
+   regardless of `L` (matmul_shared keeps 8 slots / 2,048 B per group even when
+   only `2·n_blocks` slots are used at `num_warps < 4`), issue **`R = 16`**
+   descriptors — one per group — and the term is identically zero, leaving the
+   group stride entirely to your own destination address. Descriptor issue is
+   one instruction; do not contort a layout to fold groups into one descriptor.
+2. **Round-robin the descriptors over the warps** (`for (i = warp; i < n;
+   i += nw)`), the same partition the SIMT passes used. It keeps per-warp
+   outstanding counts and command-FIFO occupancy low, and no warp becomes a
+   serialization point. Warps that draw no descriptor in a round just fall
+   through their wait — correctness rests on the barrier, not on who issued.
+   A single-issuer variant concentrates the FIFO-occupancy issue gate on one
+   warp for no reduction in engine work.
+3. **`gpu_cp_wait()` replaces "stores completed at issue", the barriers do not
+   move.** A SIMT stager's writes are complete when its code has run; an
+   engine stager's are not. So the wait goes immediately *before* the
+   visibility barrier that already existed, and everything downstream is
+   unchanged. The **write-after-read** direction needs no new reasoning at all:
+   a descriptor's SMEM writes strictly follow its enqueue, so "enqueued after
+   the drain barrier" bounds the engine exactly as "issued after the drain
+   barrier" bounded the stores. Only the read-after-write direction changes,
+   and the wait is what buys it back.
+
+One caveat the conversion surfaced: **keep the descriptor loop's bounds
+branchless.** `min`/`max` over `gpu_num_warps()` written as a C ternary becomes a
+branch the divergence pass cannot prove uniform, so it gets `SETRPC`/`JOIN`
+bracketing in the hot staging path; rewriting the two of them with `gpu_select`
+was worth ~340 issued instructions and 7 spill-arena slots on `matmul_shared`.
+
+Measured on `matmul_shared_cc` (default shape, 8 warps), engine build vs the
+`MM_SIMT_STAGE=1` oracle: 15,823 → 13,418 cycles (−15%), 11,235 → 8,474 issued
+instructions (−25%), ALU 8,067 → 6,090, LDST 1,888 → 1,056, 384 → 0 `SHST`s,
+`mshr_stall_cycles` 2,731 → 2,059, `.text` 4,856 → 2,776 B, spill-arena ops
+38 → 31. The array is now unambiguously the binding constraint — warps stall on
+a full tensor FIFO rather than on staging work (`tensor_fifo_full_stall_cycles`
+2,044 → 6,755, `tensor_tile_cycles` unchanged at ~9,000 out of 13,418) — which
+is the intended structural shift, not a regression.
 
 **Relaxed global coherence (read this before pointing a descriptor at kernel
 output).** Engine reads bypass L1. They are coherent only with data written

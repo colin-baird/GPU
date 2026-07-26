@@ -33,11 +33,11 @@
  *
  * SMEM MAP (32,768 B, EXACTLY FULL at 8 warps): two independently ping-ponged
  * regions with decoupled parities. Both regions are GROUPED so that the 8
- * tiles one cooperative staging pass touches occupy one contiguous 2,048-B
+ * tiles one staging descriptor fills occupy one contiguous 2,048-B
  * run of 8 consecutive 256-B tile slots -- which, combined with the ISA's
  * intra-tile XOR row swizzle (gpu_tile_swz in gpu.h; T = (tile_base>>8)&7 =
- * the tile's index within its group here), makes every full-line staging pass
- * bank-conflict-free (degree 1): the pass writes one matrix row at 8 distinct
+ * the tile's index within its group here), makes every staged row
+ * bank-conflict-free (degree 1): the row lands at 8 distinct
  * within-tile chunks, one per bank quad.
  *   - A region [0, 16,384): two A-parities of 8,192 B each. A parity holds one
  *     64-row x 128-K super-strip = 2 bands x 2 M-row-groups x 8 k-tiles:
@@ -59,10 +59,11 @@
  *   staged after this round's TMMAs, overlapping fetch with array streaming.
  *   Each round uses the canonical wait_group DOUBLE-BUFFER pattern: issue batch
  *   r's 16 TMMAs behind batch r-1 already in the orchestrator FIFO,
- *   gpu_twait_group(16) to retire batch r-1 while batch r streams, then two
- *   collective __syncthreads (a visibility barrier atop the round and a drain
- *   barrier before staging) — the array never drains to empty at a round
- *   boundary (spec 2.5/9.1; see the round-loop invariant comment in kernel_main).
+ *   gpu_twait_group(16) to retire batch r-1 while batch r streams, plus a
+ *   per-warp gpu_cp_wait() and two collective __syncthreads (the wait and a
+ *   visibility barrier atop the round, a drain barrier before staging) — the
+ *   array never drains to empty at a round boundary (spec 2.5/9.1; see the
+ *   round-loop invariant comment in kernel_main).
  *
  * CROSS-TILE SOFTWARE PIPELINE (eliminates the tile-boundary array bubble). The
  * LAST round's [drain barrier -> stage] slot stages nothing for the current
@@ -83,23 +84,55 @@
  * supplies the visibility ordering (see the kernel_main invariant for the full
  * per-shape derivation of the <= R-2 bound and the barrier justification).
  *
- * COOPERATIVE STAGING: partitioned across the warps by a stride-num_warps loop.
- * B: 64 single-line passes/round (8 passes/warp at 8 warps). A: 64 full-line
- * passes per super-strip (8 passes/warp at 8 warps), issued on even rounds
- * within a tile (plus once on the last round for the next tile's super-strip 0,
- * per the CROSS-TILE PIPELINE above).
- * Each pass is one 32-lane global load + SMEM store; the lane->(global,SMEM)
- * swizzles (mm_stage_a / mm_stage_b) fold the tiled destination so a row-major
- * source needs no host-side transposition. Both A and B staging are LINE-ALIGNED
- * at the primary geometry: an A pass reads one M-row's full 128 contiguous
- * K-bytes (w_A = 1); a B pass reads one k-row's full 128 contiguous N-bytes
- * across all 4 n_block strips (w_B = 1) — the moves that realize AI_eff = 42.7.
+ * STAGING IS COPY-ENGINE DESCRIPTORS (spec 2.7 / 4.6.2), not SIMT loads+SHSTs.
+ * Every staging move this kernel makes is a plain 2D-strided read of a row-major
+ * source into the SWIZZLED GROUPED TILE layout, i.e. exactly one CPASYNC TILE
+ * descriptor {R rows, L row-bytes, global row stride S} per destination GROUP:
+ *   - A: one descriptor per 16-row M-row-group -> {R=16, L=128, S=k},
+ *        source G = a_base + (m_row + 16g)*k + kb, destination D = the group's
+ *        2,048-B run of 8 tile slots. A super-strip is m_t/16 such descriptors
+ *        (4 at 8 warps, 2 at 1-4 warps, m_bands at MM_MT16).
+ *   - B: one descriptor per 16-k-row k-tile group -> {R=16, L=N_t, S=n},
+ *        source G = b_base + (kb + 16t)*n + n_col, destination D = dst + t*2048.
+ *        A round is always 4 such descriptors (64 k-rows). R=16 (rather than one
+ *        R=64 descriptor) is what makes the SAME code cover n_blocks < 4, whose
+ *        groups keep the 8-slot 2,048-B stride even though only 2*n_blocks slots
+ *        are used: with R=16 the descriptor's group term (r>>4)*(L/16)*256 is
+ *        identically zero, so the kernel's group stride stays its own business.
+ * The TILE address function IS this kernel's old staging walk in closed form
+ * (spec 2.7.2), so the destination bytes are identical to what the SIMT path
+ * wrote — the swizzle, the grouping, and the degree-1 bank scatter all carry
+ * over unchanged, now generated in the engine's address generator.
+ *
+ * DESCRIPTOR DISTRIBUTION: ROUND-ROBIN over the resident warps (warp w takes
+ * descriptors w, w+nw, ...), the same stride-num_warps cooperative partition the
+ * SIMT passes used. A round enqueues at most 4 B descriptors plus (on even
+ * rounds, and on the cross-tile/prologue stage) at most 4 A descriptors, so the
+ * shared 16-deep command FIFO peaks at 8 entries — half full, and measured
+ * copy_fifo_full_stall_cycles = 0. Per-warp outstanding counts stay at 2 for
+ * num_warps >= 4 and at most 8 at 1-2 warps (where one warp owns the whole
+ * partition anyway), far under the 255-count budget. (A single-issuer design
+ * was rejected: it concentrates a round's 8 descriptors on one warp, so that
+ * warp alone absorbs the FIFO-occupancy issue gate while the others idle at the
+ * barrier, for no reduction in engine work.) Warps with no descriptor in a
+ * round (warps 4-7 at 8 warps) simply fall through their CPWAIT — correctness
+ * rests on the barrier, not on who issued.
  *
  * RAGGED K-TAIL: K % 64 == 0 is the contract. When K % 128 == 64 the last
- * super-strip is a HALF (64 K-columns, one round): floor(K/128) full-line
- * super-strips are staged by mm_stage_a, then one trailing half-line strip by
- * mm_stage_a_half (into the low half of its parity; the high half is never
- * read). Only that epilogue strip differs — the main loop is a single path.
+ * super-strip is a HALF (64 K-columns, one round), which is the SAME descriptor
+ * with L = 64 instead of 128: legal (L % 16 == 0), it spans tile slots 0..3 of
+ * each group (the low K-half; the high half is never read), and the engine
+ * writes whole rows under its own port grant, so the tail stages at bank-
+ * conflict degree 1 like everything else. The old SIMT half-line pass's
+ * degree-2 limitation (project-plans/neatly-banking-tanager.md Phase C) is gone.
+ * L is the ONLY thing that differs, so A staging is a single code path.
+ *
+ * SIMT-STAGING TOGGLE: building with MM_SIMT_STAGE=1 restores the original
+ * cooperative load+gpu_shst staging routines verbatim (mm_stage_a /
+ * mm_stage_a_half / mm_stage_b) and drops the CPWAITs. It is the permanent A/B
+ * correctness oracle for the engine path and is registered as its own CTest
+ * variant; the round structure, the SMEM map, and the TMMA reads are identical
+ * in both modes.
  *
  * Host-side validation (matmul_shared_cc_bench.cpp) guarantees:
  *   num_warps in {1,2,3,4,8},  M % (32*m_bands) == 0,
@@ -111,11 +144,20 @@
  * (m,n)-walk state is PINNED to callee-saved registers, the staging swizzles are
  * rematerialized per call rather than held live, and the K-strip round loop is
  * kept free of un-inlined calls. Build with REQUIRE_SPILL_INTERLEAVE (a bail
- * fails the build). The cross-tile pipeline adds a handful of walk-entry spill
+ * fails the build). MEASURED effect of the descriptor conversion (-O1, vs the
+ * MM_SIMT_STAGE build): .text 4,856 -> 2,776 B (-43%; MM_MT16 4,240 -> 2,388),
+ * spill-arena ops 38 -> 31 (MM_MT16 42 -> 29), REQUIRE_SPILL_INTERLEAVE clean in
+ * both modes. Note the branchless min/max in the staging routines is load-
+ * bearing for this: written as `nw < 4 ? .. : ..` the same code cost ~340 extra
+ * issued instructions per run and 7 more spill-arena ops, because the divergence
+ * pass must bracket every warp-id-derived branch it cannot prove uniform.
+ * The cross-tile pipeline adds a handful of walk-entry spill
  * slots; most of them are lane-varying (not uniform), but that is harmless here
- * — the interleave arena coalesces uniform and lane-varying spills alike, and
- * these live only on the once-per-kernel entry/exit and cold per-tile paths, so
- * the hot round loop stays spill-free.
+ * — the interleave arena coalesces uniform and lane-varying spills alike. The
+ * round loop's TMMA/wait/barrier section is spill-free; the staging helper
+ * reloads ~5 walk-invariant values from the arena per round (the SIMT build
+ * does the same), each a single coalesced line for the whole warp rather than a
+ * 32-line scatter, which is exactly what REQUIRE_SPILL_INTERLEAVE guarantees.
  * ============================================================================ */
 #include "gpu.h"
 
@@ -129,18 +171,33 @@
  * MM_MT16 halves the per-warp sub-tile to 16(M)x32(N) (one M-row-group): the
  * SM tile becomes 16*m_bands x 128, M % (16*m_bands) == 0, hot staging paths
  * require num_warps >= 4 (host contract). Used for narrow-M shapes (the
- * last-token-only lm_head) where 64-row padding wastes the tensor array. */
+ * last-token-only lm_head) where 64-row padding wastes the tensor array.
+ * MM_SIMT_STAGE=1 restores the pre-copy-engine cooperative load+gpu_shst
+ * staging (the A/B correctness oracle; see the SIMT-STAGING TOGGLE note in the
+ * file header). It composes with every MM_FUSE mode and with MM_MT16. */
 #ifndef MM_FUSE
 #define MM_FUSE 0
 #endif
 #ifndef MM_MT16
 #define MM_MT16 0
 #endif
+#ifndef MM_SIMT_STAGE
+#define MM_SIMT_STAGE 0
+#endif
 #if MM_FUSE
 #include "matmul_fused_params.h"
 #endif
 
 #define GPU_NOINLINE static __attribute__((noinline))
+
+#if MM_SIMT_STAGE
+/* ===========================================================================
+ * SIMT STAGING PATH (MM_SIMT_STAGE=1) — the pre-copy-engine routines, kept
+ * VERBATIM as the A/B correctness oracle for the descriptor path below. Every
+ * destination byte the two paths write is identical (the copy engine's TILE
+ * address function is this walk in closed form, spec 2.7.2), so a bit-exact
+ * diff between the two builds is a direct check on the engine.
+ * ========================================================================= */
 
 /* Cooperative FULL-LINE A staging: stage one 64-row x 128-K super-strip (all
  * m_bands, both K-halves) into A-parity base `dst`; `kb` is the super-strip's
@@ -357,6 +414,89 @@ GPU_INLINE void mm_stage_a_auto(uint32_t a_base, uint32_t m_row, uint32_t k,
         mm_stage_a_half(a_base, m_row, k, kb, dst);
     }
 }
+
+/* SIMT stores complete in program order at issue, so the round's BARRIER_vis
+ * alone establishes staging visibility — no per-warp completion wait. */
+#define MM_STAGE_WAIT() do { } while (0)
+
+#else   /* !MM_SIMT_STAGE */
+/* ===========================================================================
+ * COPY-ENGINE STAGING PATH (default) — spec 2.7 / 4.6.2. Both routines below
+ * emit exactly one CPSHAPE plus a round-robin slice of CPASYNC descriptors;
+ * they issue NO loads, NO SHSTs, and no address arithmetic beyond the two
+ * cursors. See the file header (STAGING IS COPY-ENGINE DESCRIPTORS,
+ * DESCRIPTOR DISTRIBUTION, RAGGED K-TAIL) for the derivation.
+ * ========================================================================= */
+
+/* Byte distance between consecutive A M-row-groups in a parity. Non-MT16 packs
+ * two 16-row groups (mrg 0/1) per 4,096-B band, so consecutive groups are
+ * 2,048 B apart across bands too; MM_MT16 uses one group per band, so they are
+ * a whole band apart. In both cases group g holds global rows
+ * [m_row + 16g, m_row + 16g + 16). */
+#if MM_MT16
+#define MM_A_GROUP_STRIDE 4096u
+#else
+#define MM_A_GROUP_STRIDE 2048u
+#endif
+
+/* Shape word with row_bytes left at 0, to be OR-ed with the runtime L. */
+#define MM_TILE_R16 GPU_CP_SHAPE_PACK(16u, 0u, GPU_CP_MODE_TILE)
+
+/* Cooperative A staging: enqueue this warp's share of the m_t/16 TILE
+ * descriptors that fill one A super-strip at parity base `dst`, `kb` being the
+ * strip's base K-column. L = 128 for a full super-strip; the ragged K%128==64
+ * tail is the same descriptor with L = 64 (tile slots 0..3 = the low K-half),
+ * so the ONE half-strip threshold still lives in exactly one place and the two
+ * cases share a single code path. */
+GPU_INLINE void mm_stage_a_auto(uint32_t a_base, uint32_t m_row, uint32_t k,
+                                uint32_t kb, uint32_t dst) {
+    const uint32_t warp = gpu_warp_id();
+    const uint32_t nw = gpu_num_warps();
+    /* m_bands = max(nw>>2, 1), branchless: nw>>2 is 0 exactly when nw < 4. */
+    const uint32_t m_bands = gpu_select(nw >> 2, nw >> 2, 1u);
+    const uint32_t n_grp = MM_MT16 ? m_bands : (m_bands << 1);
+    /* k and kb are multiples of 64, so (k-kb)>>7 is nonzero iff >= 128 K-cols
+     * remain — a full super-strip. Branchless (gpu_select) so the divergence
+     * pass sees no branch at all on this warp-uniform predicate. */
+    const uint32_t row_bytes = gpu_select((k - kb) >> 7, 128u, 64u);
+    gpu_cp_shape(k, MM_TILE_R16 | row_bytes);
+    uint32_t g = a_base + (m_row + (warp << 4)) * k + kb;
+    uint32_t d = dst + warp * MM_A_GROUP_STRIDE;
+    for (uint32_t i = warp; i < n_grp; i += nw) {
+        gpu_cp_async(g, d);
+        g += (nw << 4) * k;
+        d += nw * MM_A_GROUP_STRIDE;
+    }
+}
+
+/* Cooperative B staging: enqueue this warp's share of the 4 TILE descriptors
+ * that fill one round's 64 k-rows x N_t bytes at parity base `dst`, one per
+ * 16-k-row k-tile group (group t at dst + t*2048). L = N_t = 32*n_blocks, so a
+ * descriptor row is the k-row's full N_t contiguous bytes across all strips
+ * (w_B = 1) and lands on tile slots 0..2*n_blocks-1 of the group. */
+GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
+                           uint32_t kb, uint32_t dst) {
+    const uint32_t warp = gpu_warp_id();
+    const uint32_t nw = gpu_num_warps();
+    /* n_blocks = min(nw, 4), branchless (same nw>>2 predicate). */
+    const uint32_t n_blocks = gpu_select(nw >> 2, 4u, nw);
+    gpu_cp_shape(n, MM_TILE_R16 | (n_blocks << 5));
+    uint32_t g = b_base + (kb + (warp << 4)) * n + n_col;
+    uint32_t d = dst + (warp << 11);
+    for (uint32_t t = warp; t < 4u; t += nw) {
+        gpu_cp_async(g, d);
+        g += (nw << 4) * n;
+        d += nw << 11;
+    }
+}
+
+/* Engine copies are ASYNC: the round loop drains this warp's own descriptors
+ * before the round's BARRIER_vis promotes them to all-warp visibility (spec
+ * 5.7 copy-engine ordering contract, rule 1). A full drain is exactly right —
+ * at this point the only outstanding copies are the ones staged for THIS round
+ * (the previous round's were drained by the previous MM_STAGE_WAIT). */
+#define MM_STAGE_WAIT() gpu_cp_wait()
+#endif  /* MM_SIMT_STAGE */
 
 /* Stage a tile's ROUND-0 operands: super-strip 0 (A) into parity base `a_dst`
  * and the round-0 B strips into parity base `b_dst`, at SM-tile origin
@@ -686,9 +826,10 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
      * tile's last-round cross-tile step (below), so the steady-state (m,n) walk
      * carries NO per-tile prologue staging and NO prologue barrier. Hoisting
      * tile 0's staging here (rather than an in-walk first-tile branch) keeps the
-     * walk body branch-light. Visibility of these stores to tile 0's round-0
-     * TMMAs is provided by that round's BARRIER_vis (the first __syncthreads()
-     * that follows). mm_stage_round0 picks full vs half super-strip 0 internally
+     * walk body branch-light. Visibility of this staging to tile 0's round-0
+     * TMMAs is provided by that round's MM_STAGE_WAIT + BARRIER_vis (the first
+     * wait/barrier pair that follows; under MM_SIMT_STAGE the wait is empty and
+     * the barrier alone suffices). mm_stage_round0 picks full vs half strip 0
      * (full when k>=128; half at k<128 == K==64). */
     mm_stage_round0(a_base, b_base, 0u, 0u, n, k, 0u, 16384u);
 
@@ -717,18 +858,33 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              * (the read below folds a_off's band into the A parity base for
              * free: a_off ^ ((kb&128)<<6) yields band|parity in one XOR).
              *
-             * WHY TWO BARRIERS PER ROUND. TWAIT watches ONLY the issuing warp's
-             * own outstanding-tensor counter, but the A/B parities are read by
-             * EVERY warp's TMMAs (a band's 4 warps share an A super-strip; a
-             * block's 2 warps share a B strip). So each round needs BOTH:
-             *   - BARRIER_vis (atop the round): orders every warp's staging of
-             *     round r (issued last round) BEFORE any warp's batch-r TMMA can
-             *     reach the array, so a TMMA never reads a half-staged parity.
+             * WHY A PER-WARP WAIT PLUS TWO BARRIERS PER ROUND. Both per-warp
+             * completion counters (outstanding-tensor for TWAIT, outstanding-
+             * copy for CPWAIT) watch ONLY the issuing warp, but the A/B parities
+             * are staged and read COOPERATIVELY (a band's 4 warps share an A
+             * super-strip; a block's 2 warps share a B strip; the staging
+             * descriptors are round-robined across all warps). So each round
+             * needs all three:
+             *   - MM_STAGE_WAIT (atop the round, engine builds only): the
+             *     per-warp fact "the descriptors I enqueued for round r have
+             *     LANDED in the scratchpad". Copies are asynchronous — nothing
+             *     about having issued a CPASYNC says its bytes are there — so
+             *     this is what the following barrier has to promote. (Under
+             *     MM_SIMT_STAGE it is empty: SIMT stores complete at issue in
+             *     program order, which is the fact the engine build must buy
+             *     back with CPWAIT.)
+             *   - BARRIER_vis (atop the round): converts those per-warp facts
+             *     into the GLOBAL "every warp's round-r staging is complete",
+             *     ordering it BEFORE any warp's batch-r TMMA can reach the
+             *     array, so a TMMA never reads a half-staged parity. This is
+             *     exactly the spec 5.7 promotion CPWAIT -> BARRIER -> read; the
+             *     barrier's role is unchanged from the SIMT path, only the fact
+             *     it promotes is.
              *     For round 0 it also orders the cross-tile / cold-prologue
              *     staging of THIS tile's round-0 operands (it is the first
-             *     barrier after that staging), which is why the old per-tile
-             *     prologue barrier is gone (see the CROSS-TILE PIPELINE
-             *     paragraph below).
+             *     barrier after that staging, and the MM_STAGE_WAIT above it is
+             *     the first wait), which is why the old per-tile prologue
+             *     barrier is gone (see the CROSS-TILE PIPELINE paragraph below).
              *   - BARRIER_drain (before staging): gpu_twait_group(16) gives this
              *     warp the per-warp fact "my batch r-1 is done"; the barrier
              *     converts 8 such per-warp facts into the GLOBAL "all warps'
@@ -741,6 +897,29 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              *     already queued in the FIFO (issued above) when the drain wait
              *     runs, so the array streams batch r-1 then batch r across both
              *     syncs instead of going empty at the round boundary.
+             *
+             * WAR SAFETY UNDER ASYNC STAGING. BARRIER_drain protects a parity
+             * from being overwritten while a TMMA still reads it, and that
+             * argument survives the move to the engine UNCHANGED, because the
+             * engine cannot write ahead of its descriptor: a CPASYNC's SMEM
+             * writes strictly FOLLOW its enqueue (spec 4.6.2 — the row walker
+             * only starts on a descriptor once it is in the command FIFO), and
+             * every staging CPASYNC in this loop is issued AFTER BARRIER_drain.
+             * So "descriptor enqueued after the drain barrier" gives exactly
+             * what "SHST issued after the drain barrier" gave: no write to the
+             * parity can precede the global drain of the batches that read it.
+             * What the engine does NOT preserve is the converse (RAW) fact —
+             * a SIMT store was complete the moment it issued, an engine write
+             * is not — and that is precisely the gap MM_STAGE_WAIT fills before
+             * BARRIER_vis. Nothing else about the parity algebra changes: the
+             * regions, the parity selectors and the continuity phase are the
+             * same bytes and the same schedule in both builds.
+             * Note also that the round's TMMAs read the OTHER parity from the
+             * one being staged, so an in-flight engine write and an in-flight
+             * tensor stream never touch the same words — the spec 5.7 read-
+             * during-write hazard (which the engine's write-port grant does NOT
+             * resolve) is avoided structurally by the double buffering, exactly
+             * as it was for concurrent SHSTs.
              *
              * CROSS-TILE PIPELINE. The LAST round's [drain barrier -> stage]
              * slot stages nothing for THIS tile (no next round), so it stages
@@ -771,9 +950,15 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              *     every round is a last round.
              * In all cases the parity the cross-tile stage overwrites was last
              * read at batch <= R-2, and this round's (round R-1's) BARRIER_drain
-             * globally drains all batches <= R-2. So the overwrite is safe. */
+             * globally drains all batches <= R-2. So the overwrite is safe --
+             * and by the WAR-SAFETY note above, equally safe when the overwrite
+             * is an engine descriptor enqueued at that point rather than a run
+             * of SHSTs. The cross-tile descriptors additionally get the whole
+             * epilog (32 TMEMRD + store pairs) as free copy latency before the
+             * next tile's round-0 MM_STAGE_WAIT looks at them. */
             mm_tmemz();
             for (uint32_t kb = 0u; kb < k; kb += 64u) {
+                MM_STAGE_WAIT();  /* my round-r copies have landed in SMEM */
                 __syncthreads();  /* BARRIER_vis: round-r staging visible */
                 const uint32_t a_cur =
                     (a_off ^ ((kb & 128u) << 6)) + ((kb & 64u) << 4);

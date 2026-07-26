@@ -44,3 +44,33 @@ if(TARGET matmul_shared_mt16_cc_kernel)
         --kernel-elf=${matmul_shared_mt16_cc_kernel_ELF} --num-warps=4
         --m=48 --n=128 --k=128)
 endif()
+
+# MM_SIMT_STAGE variant: the pre-copy-engine cooperative load+SHST staging,
+# retained as the permanent A/B correctness oracle for the descriptor path
+# (project-plans/swiftly-ferrying-osprey.md Phase 4). Same source, same round
+# structure and SMEM map; only the staging mechanism differs, so a bit-exact
+# result from both builds directly validates the copy engine's TILE address
+# function against the kernel's hand-written staging walk.
+add_gpu_kernel(matmul_shared_simt_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    DEFINES MM_SIMT_STAGE=1)
+if(TARGET matmul_shared_simt_cc_kernel)
+    add_dependencies(matmul_shared_cc_bench matmul_shared_simt_cc_kernel)
+    # Warp-count sweep + the ragged K%128==64 tail on the oracle build.
+    add_test(NAME matmul_shared_simt_w8 COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_simt_cc_kernel_ELF} --num-warps=8)
+    add_test(NAME matmul_shared_simt_w4_ragged COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_simt_cc_kernel_ELF} --num-warps=4
+        --m=64 --n=128 --k=192)
+    add_test(NAME matmul_shared_simt_w1 COMMAND matmul_shared_cc_bench
+        --kernel-elf=${matmul_shared_simt_cc_kernel_ELF} --num-warps=1
+        --m=64 --n=64 --k=128)
+endif()
+
+# Engine-staged default build: the same warp-count / ragged-tail coverage the
+# oracle variant gets, so the two are compared on identical shapes.
+add_test(NAME matmul_shared_cc_w4_ragged COMMAND matmul_shared_cc_bench
+    --num-warps=4 --m=64 --n=128 --k=192)
+add_test(NAME matmul_shared_cc_w1 COMMAND matmul_shared_cc_bench
+    --num-warps=1 --m=64 --n=64 --k=128)

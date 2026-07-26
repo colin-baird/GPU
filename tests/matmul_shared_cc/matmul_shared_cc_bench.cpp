@@ -13,8 +13,10 @@
 // strips. A/B strips are cooperatively staged into a double-buffered region of
 // the shared scratchpad. A and B are both plain row-major INT8 in global memory
 // -- no host-side transposition or tiling is needed, since the kernel stages
-// arbitrary 16x16 sub-tiles directly out of a row-major source (see
-// mm_stage_a/mm_stage_b in matmul_shared_kernel.c).
+// arbitrary 16x16 sub-tiles directly out of a row-major source with copy-engine
+// 2D-strided TILE descriptors (see mm_stage_a_auto/mm_stage_b in
+// matmul_shared_kernel.c; MM_SIMT_STAGE=1 builds the pre-engine SIMT stager,
+// which writes byte-identical scratchpad contents).
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
@@ -304,8 +306,9 @@ void load_a_matrix(const std::vector<int8_t>& a, const Shape& shape,
 
 // B is plain row-major INT8, identical in shape to load_a_matrix applied to a
 // (K x N) matrix: the kernel's cooperative staging (mm_stage_b) reads arbitrary
-// 16x16 sub-tiles directly out of a row-major source at runtime, so no host-side
-// transposition or block-major packing is needed for the tensor-core kernel.
+// 16x16 sub-tiles directly out of a row-major source at runtime -- one copy-engine
+// TILE descriptor per k-tile group -- so no host-side transposition or
+// block-major packing is needed for the tensor-core kernel.
 void load_b_matrix(const std::vector<int8_t>& b, const Shape& shape,
                    FlatMemory& memory) {
     for (uint32_t row = 0; row < shape.k; ++row) {
@@ -480,11 +483,12 @@ int main(int argc, char* argv[]) {
             return 3;
         }
 
-        // The cooperative tile-staging loads (mm_stage_a/mm_stage_b)
-        // legitimately span multiple cache lines per warp-access -- each staged
-        // row segment is a separate row-stride-S global address, not a single
-        // coalesced line -- so this benchmark does not assert fully coalesced
-        // traffic. Correctness is checked below.
+        // Tile staging is off the SIMT path entirely (copy-engine descriptors),
+        // and under MM_SIMT_STAGE the cooperative staging loads legitimately
+        // span multiple cache lines per warp-access -- each staged row segment
+        // is a separate row-stride-S global address, not a single coalesced
+        // line -- so this benchmark does not assert fully coalesced traffic.
+        // Correctness is checked below.
 
         if (!verify_output(model, options.shape, test_case.reference)) {
             return 5;
