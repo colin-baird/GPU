@@ -110,6 +110,19 @@ proj+resid1 −9.0k, fc1+gelu −8.4k, fc2+resid2 −9.1k per layer at synth dim
    ~nothing. Further lm_head cycles come only from wider LDST issue or
    top-k-aware vocab pruning (software, approximate — out while bit-exactness
    is the contract).
+   **[SUPERSEDED 2026-07-26, post-copy-engine
+   (`project-plans/swiftly-ferrying-osprey.md`).]** The copy engine deleted
+   the ~4.9 B/cyc staging wall this verdict rested on: the M=32 lm_head then
+   measured 5.26M cycles at ~235/256 MACs/cyc — **array-bound on padded
+   rows**. The M=16 step this finding waved off is reachable without the
+   rejected 1×8 grid: the shipping MT16 build at **num_warps=4** is a 1×4
+   grid (N_t=128, M % 16), measured 2,666,322 cycles at the lm_head shape
+   (1.97×). The prefill bench's real-mode lm_head launch now uses it
+   (4-warp launch override, M pads to 16); real prefill 50.71M → 48.11M,
+   bit-exact. Below M=16 is the ISA floor (16-row TMMA tiles) — hardware
+   territory, and on honest DDR3 (~10.7 B/cyc) the M=16 lm_head already
+   sits near the 38.6 MB weight-streaming wall, so row-masked TMMA pays on
+   decode, not here.
 3. **Attention (18.7% of the fused run) has no micro-fix left**: 86.6% issue
    occupancy, 7 static muls, SFU 4k/70k cycles. Halving it is an algorithmic
    restructure (fewer softmax passes / packed int8 stores / two rows per

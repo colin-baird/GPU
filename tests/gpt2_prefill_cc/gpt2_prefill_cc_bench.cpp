@@ -257,15 +257,24 @@ int run_real(const Options& opt) {
     if (lnf_mism != 0) return kExitMismatch;
 
     // lm_head: raw int32 logits (sep_lm; NO requant). Only the LAST token's
-    // logits row is consumed, so when the warp grid supports it (nw >= 4) use
-    // the MM_MT16 narrow-M build (16-row sub-tiles) over the last 32 ln_f rows:
-    // M pads to 32 instead of 64, halving the padded lm_head tensor work.
+    // logits row is consumed, so when the warp grid supports it (nw >= 4) run
+    // the MM_MT16 narrow-M build (16-row sub-tiles) as a 4-WARP launch (a 1x4
+    // warp grid) over the last 16 ln_f rows: M pads to 16 instead of 64. The
+    // 4-warp override is deliberate: at 8 warps MT16 is a 2x4 grid (M=32), and
+    // post-copy-engine this stage is ARRAY-bound on padded rows (~235 of 256
+    // MACs/cyc), so halving padded M nearly halves the stage (measured
+    // 5,263,981 -> 2,666,322 cycles standalone at this shape). The old
+    // "M=16 gains ~nothing" verdict (keenly-fusing-swift finding #2) predates
+    // the engine, when B-staging at ~4.9 B/cyc was the wall.
     const bool narrow_lm = opt.num_warps >= 4u;
-    const uint32_t lm_m = narrow_lm ? 32u : kT;
+    const uint32_t lm_m = narrow_lm ? 16u : kT;
     const uint32_t lm_a = kLnf + (kT - lm_m) * kC;
+    const uint32_t chain_warps = config.num_warps;
+    if (narrow_lm) config.num_warps = 4u;
     do_launch(model, config, narrow_lm ? MATMUL_MT16_ELF : MATMUL_SHARED_ELF,
               {lm_a, kLmWt, kLmC, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, lm_agg, "lm_head");
+    config.num_warps = chain_warps;
     if (g_failed) return kExitIncomplete;
     std::cout << "  lm_head: cycles=" << lm_agg.cycles << "\n";
 
