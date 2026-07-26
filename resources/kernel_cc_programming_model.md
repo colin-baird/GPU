@@ -656,16 +656,63 @@ Note that the functional model applies every effect in program order at issue,
 so a kernel that breaks this rule can still pass in simulation while being wrong
 in hardware; the rule is the contract, not the model's behavior.
 
-**When to use which path.** Use the copy engine for straight 2D-strided tiles
-out of DRAM — the overwhelming majority of matmul/GEMV/elementwise staging.
-Keep **computed operands** on the SIMT `gpu_shst` path: transposes, repacks,
-gathers, anything whose destination index is a function of the data or of a
-non-affine index expression. `attention_head`'s Kᵀ transpose staging and its P
-repack are the canonical examples, and they are cheap — the K-transpose repack
-measured ~2% of the full attention kernel — so there is nothing to win by
-contorting them into a descriptor. The descriptor format is deliberately one
-shape (no transpose, no im2col, no gather); if a staging pattern does not fit,
-that is a signal to keep it SIMT, not to work around the format.
+**When to use which path.** Two questions decide it, and a staging site must
+pass **both** to be worth converting.
+
+*1. Is it a computed operand?* If the destination index is a function of the
+data, or of any non-affine index expression, keep it on the SIMT `gpu_shst`
+path — the descriptor format is deliberately one 2D-strided shape (no
+transpose, no im2col, no gather, no constant fill), so it simply cannot express
+these. The canonical examples, all permanently SIMT by design:
+
+| Kernel | Site | Why it cannot be a descriptor |
+|---|---|---|
+| `attention_head` | Kᵀ transpose staging (`attn_stage_k_transpose`), P copyback from `gpu_tmemrd` | A transpose and a TMEM readback. Cheap anyway — the Kᵀ repack measured ~2% of the full kernel |
+| `attention_decode` | per-lane score writes, P writes, the reduction tree | Values computed in registers; there is no global source to describe |
+| `softmax_causal` | row-max / row-sum reduction trees, P writes | Same |
+| `mlp_forward` | Phase-A embedding gather | Source address indexed through `token_ids` — a data-dependent gather |
+| `mlp_forward` | requant-pack scatter/repack | Cross-lane transpose of TMEM readback; there is no global source at all |
+| `gemv`, `fused_linear_activation` | the mostly-zero A tile | A 16 B broadcast into row 0 of an otherwise **zero** tile; the engine copies bytes, it cannot write constants |
+
+*2. Is the source shaped so the engine is efficient?* This is the part that is
+easy to get wrong, because an inefficient descriptor is still perfectly
+**correct**. The engine's cost is driven almost entirely by **`L`, the row
+width**, on two independent axes (spec §4.6.2):
+
+- **Reads.** The row walker issues covering line reads **per row, with no reuse
+  across rows**. If consecutive rows share a cache line — which is exactly what
+  `S == L` with small `L` means — that line is re-fetched once per row. At
+  `L = 16, S = 16` that is **8× the DRAM traffic** of the equivalent SIMT loop.
+- **Writes.** A row costs one port-owned scratchpad cycle *regardless of its
+  width*. `L = 128` (one bank row at the default 32 banks) fills every bank;
+  `L = 16` fills four of thirty-two.
+
+So: **aim for `L ≥ 128` and `S > L`.** `matmul_shared` stages a plain row-major
+matrix and naturally lands on `{R = 16, L = 128, S = lda}` — full bank-row
+writes, one line read per row, no line shared between rows. That is the shape
+the format is built for.
+
+The anti-pattern is a source that is **already pre-tiled into 256 B TMMA
+tiles** (anything packed by `tests/common/weight_tile_packer.h`). There the only
+descriptor that reproduces the bytes is `{R = 32·tiles, L = 16, S = 16}` — with
+`L = 16` the address function's chunk term vanishes, so source chunk `c` lands
+at within-tile row `c & 15` of tile slot `c >> 4`, and no other `(R, L)`
+reproduces that mapping. It is correct, and it is the worst case on both axes at
+once. `gemv`, `fused_linear_activation` and `mlp_forward` were converted,
+measured (+61% / +54% / −1.4% cycles, 7.8× / 7.7× / 3.1× DRAM reads) and
+**reverted** for exactly this reason; see the Phase-5 result in
+`project-plans/swiftly-ferrying-osprey.md` for the full derivation and the
+options that would change the verdict. If your operand blob is pre-tiled,
+either stage it SIMT or re-pack it row-major first — do not reach for a
+descriptor just because the copy is "flat".
+
+One honest caveat on the table above: `attention_head`'s *Q* and *V* staging
+(`attn_stage_q`, `attn_stage_b_flat`) are plain strided copies, not computed
+operands — they fail only test 2, not test 1. Their source rows are
+`ATTN_HD = 64 B` apart and a tile row is 16 B, so a descriptor there would be
+`{L = 16, S = 64}`: 2× read amplification and the same 16 B write rows. They
+stay SIMT for the width reason, and because the whole staging layer is a small
+share of that kernel.
 
 ### Chaining layers: SMEM-resident activations and the requant-pack epilog
 

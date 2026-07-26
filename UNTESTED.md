@@ -55,3 +55,4 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **What changed:** `gpu_kernel.ld.in` gained `ASSERT(__bss_end <= 0x03FC0000 - 7168, ...)` guarding the per-warp arena set-skew's worst-case dip (warp 7's arena extends 7 KB below the stack region into top-of-DMEM headroom).
 - **Why untested:** the assert's *passing* side is exercised by every kernel link; the *failing* side (a kernel whose .bss grows into the reserved 7 KB) has no negative link test — CTest has no expect-link-failure harness. Priority low: the assert is declarative and fires loudly at build time.
 - **Commit:** (stage A of project-plans/evenly-lining-egret.md)
+

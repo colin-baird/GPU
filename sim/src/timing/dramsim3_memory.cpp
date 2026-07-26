@@ -229,6 +229,7 @@ void DRAMSim3Memory::evaluate_dram() {
             if (already_staged < committed.size()) {
                 const auto& c = committed[already_staged];
                 if (mem_->WillAcceptTransaction(c.chunk_byte_addr, c.is_write)) {
+                    bool issue_to_dram = true;
                     if (c.is_write) {
                         // One chunk consumed: the staged write-chunk
                         // counter decrements by one. The cache reads
@@ -263,9 +264,26 @@ void DRAMSim3Memory::evaluate_dram() {
                             head_write_chunks_issued_.set_next(0);
                         }
                     } else {
-                        read_chunk_to_mshr_.next_mut()[c.chunk_byte_addr] = c.mshr_id;
+                        // Two in-flight reads of one chunk are legal since the
+                        // copy engine became a second requester (the cache's
+                        // MSHR merge forbids the cache-only case, but an
+                        // engine row read may alias a cache miss or another
+                        // engine row, e.g. matmul_shared's ragged-K tail at
+                        // K=64: two 64-B rows in one line). A plain
+                        // chunk->id map overwrites the first waiter and
+                        // deadlocks it, so the map holds a waiter LIST and
+                        // duplicate in-flight reads merge memory-side: one
+                        // DRAM transaction, every waiter satisfied when it
+                        // completes (what a real controller's read-merge
+                        // queue does).
+                        auto& waiters =
+                            read_chunk_to_mshr_.next_mut()[c.chunk_byte_addr];
+                        issue_to_dram = waiters.empty();
+                        waiters.push_back(c.mshr_id);
                     }
-                    mem_->AddTransaction(c.chunk_byte_addr, c.is_write);
+                    if (issue_to_dram) {
+                        mem_->AddTransaction(c.chunk_byte_addr, c.is_write);
+                    }
                     request_fifo_->stage_pop();
                 }
             }
@@ -380,31 +398,35 @@ void DRAMSim3Memory::on_read_complete(uint64_t addr) {
     auto& chunk_to_mshr = read_chunk_to_mshr_.next_mut();
     auto it = chunk_to_mshr.find(addr);
     if (it == chunk_to_mshr.end()) return;
-    const uint32_t mshr_id = it->second;
+    // One DRAM transaction may satisfy several waiters (duplicate in-flight
+    // reads of one chunk merge memory-side at issue; see evaluate_dram).
+    const std::vector<uint32_t> waiters = std::move(it->second);
     chunk_to_mshr.erase(it);
 
     auto& assembly = read_assembly_.next_mut();
-    auto& a = assembly[mshr_id];
-    if (a.chunks_remaining == 0 || !a.active) return;
-    --a.chunks_remaining;
-    if (a.chunks_remaining == 0) {
-        // Architectural invariant: the read response queue is bounded by
-        // num_mshrs + copy_engine_max_inflight (at most one response per
-        // in-flight MSHR plus one per in-flight copy-engine line buffer).
-        assert(mem_responses_ &&
-               "DRAMSim3Memory: mem_responses_ back-pointer required for completion");
-        const std::size_t depth =
-            mem_responses_->current_size() + mem_responses_->pushes_staged() + 1u;
-        assert(depth <= read_response_queue_capacity_ &&
-               "DRAMSim3Memory read response queue overflow on read completion");
-        MemoryResponse resp{a.line_addr, mshr_id, false};
-        mem_responses_->stage_push(resp);
-        stats_.external_read_latency_total +=
-            (fabric_cycle_ - a.submit_cycle);
-        stats_.external_read_latency_count++;
-        a.active = false;
-        if (depth > max_response_queue_) {
-            max_response_queue_ = depth;
+    for (const uint32_t mshr_id : waiters) {
+        auto& a = assembly[mshr_id];
+        if (a.chunks_remaining == 0 || !a.active) continue;
+        --a.chunks_remaining;
+        if (a.chunks_remaining == 0) {
+            // Architectural invariant: the read response queue is bounded by
+            // num_mshrs + copy_engine_max_inflight (at most one response per
+            // in-flight MSHR plus one per in-flight copy-engine line buffer).
+            assert(mem_responses_ &&
+                   "DRAMSim3Memory: mem_responses_ back-pointer required for completion");
+            const std::size_t depth =
+                mem_responses_->current_size() + mem_responses_->pushes_staged() + 1u;
+            assert(depth <= read_response_queue_capacity_ &&
+                   "DRAMSim3Memory read response queue overflow on read completion");
+            MemoryResponse resp{a.line_addr, mshr_id, false};
+            mem_responses_->stage_push(resp);
+            stats_.external_read_latency_total +=
+                (fabric_cycle_ - a.submit_cycle);
+            stats_.external_read_latency_count++;
+            a.active = false;
+            if (depth > max_response_queue_) {
+                max_response_queue_ = depth;
+            }
         }
     }
 }

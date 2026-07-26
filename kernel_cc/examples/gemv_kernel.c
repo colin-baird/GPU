@@ -12,6 +12,23 @@
  * the always_inline GEMV_BODY() helper with a literal `row` argument baked
  * per case (inter-warp divergence is allowed; the body itself stays
  * warp-uniform). See resources/kernel_cc_programming_model.md.
+ *
+ * STAGING STAYS SIMT — DELIBERATE, MEASURED (project-plans/
+ * swiftly-ferrying-osprey.md Phase 5). Neither staging site below converts to a
+ * copy-engine descriptor (spec 2.7):
+ *   - The A tile is a COMPUTED operand: a 16-B broadcast into row 0 of an
+ *     otherwise ZERO tile, and the engine copies bytes, it cannot write
+ *     constants.
+ *   - The B weight pair is a flat contiguous copy, but the blob is ALREADY
+ *     pre-tiled into 256-B tiles (tests/common/weight_tile_packer.h), which
+ *     forces the one descriptor that reproduces those bytes to be
+ *     {R=32, L=16, S=16, TILE} -- the format's worst case on both axes at
+ *     once (rows share a source line, so the engine re-reads each line 8x;
+ *     and a 16-B row still costs a whole port-owned SMEM write cycle).
+ *     Measured on the converted build: 6,849 -> 11,019 cycles (+61%) and
+ *     524 -> 4,106 external reads, so it was reverted.
+ * The "when to use which path" rule in resources/kernel_cc_programming_model.md
+ * generalizes this: descriptors want a ROW-MAJOR source with L >= 128 B.
  * ============================================================================ */
 #include "gpu.h"
 

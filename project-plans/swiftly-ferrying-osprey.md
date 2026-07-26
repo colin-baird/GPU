@@ -537,6 +537,119 @@ sufficient, per-kernel, recorded.
   `neatly-banking-tanager` breakage-discipline shape — nothing runs unvalidated, and
   nothing is silently half-converted).
 
+#### Phase 5 result — ALL THREE CONVERSIONS DEFERRED; **pause point hit** (2026-07-25)
+
+All three kernels were converted, measured, and **reverted**. The conversions were
+correct (every bench self-validated bit-exact in every registered configuration), but
+they lose on the perf gate for a single shared, structural reason, and one of them
+uncovered a latent **deadlock** in the Phase-3 engine. Per the hardware pause rule this
+is written up rather than worked around; no descriptor mode was added and no engine
+change was made. Nothing from the conversion ships — `gemv_kernel.c`,
+`fused_linear_activation_kernel.c` and `mlp_forward_kernel.c` are byte-identical to
+their pre-Phase-5 state.
+
+**The root cause: a pre-tiled source blob forces `L = 16`, the descriptor's worst case
+on BOTH sides.** All three kernels stage weights from `tests/common/weight_tile_packer.h`
+blobs that are *already* cut into row-major 256 B TMMA tiles. A k-tile's LO+HI pair is
+512 contiguous source bytes landing in two consecutive 256 B tile slots, and the *only*
+descriptor that reproduces those bytes is `{R = 32, L = 16, S = 16, TILE}` — verified
+against the §2.7.2 address function (with `L = 16` the chunk term `(j>>4)·256` vanishes,
+so source chunk `c` maps to within-tile row `c & 15` of tile slot `c >> 4`, which is
+exactly what the two `copy_tile256` passes wrote, hoisted XOR key and all). No other
+`(R, L)` works: for a contiguous source the descriptor sends chunk `r·(L/16) + jc` to
+slot `(r>>4)·(L/16) + jc`, row `r & 15`, which equals the required `(c>>4, c&15)` **only**
+at `L = 16`. Contorting the shape is impossible; re-packing the blob is out of scope
+(the untouched `.S` reference kernels read the same bytes, and `weight_tile_packer.h` is
+shared across benches). By contrast `matmul_shared` stages a *plain row-major matrix*,
+which is why it gets `L = 128` and hits both sweet spots.
+
+At `L = 16` the engine is penalised twice, independently:
+
+1. **8× line-read amplification.** The row walker issues covering line reads **per row,
+   with no reuse across rows** (§4.6.2). With `S = L = 16`, eight consecutive rows sit in
+   one 128 B line, so each line is fetched 8×. Measured `copy_line_reads ==
+   copy_rows_written` exactly (4,096 / 4,096 on `gemv_cc`), and `external_memory_reads`
+   524 → 4,106.
+2. **1/8 write-port utilisation.** A row is one port-owned cycle regardless of width
+   (§4.6.2), so a 16 B row writes 4 words into a 32-bank machine. `gemv_cc` spends 4,096
+   engine write cycles moving what 768 `SHST`s moved in ~1,536 — and the grant is a
+   single serialised resource across all 8 warps.
+
+**Measured (default config, `--json`, fixed backend; before = current `main`):**
+
+| Bench | cycles before → after | issued | `external_memory_reads` | `copy_line_reads` / `copy_rows_written` | `copy_write_port_blocked_shst_cycles` |
+|---|---|---|---|---|---|
+| `gemv_cc` | 6,849 → **11,019 (+61%)** | 3,112 → 2,326 (−25%) | 524 → 4,106 (**7.8×**) | 4,096 / 4,096 | 278 |
+| `fused_linear_activation_cc` | 3,802 → **5,863 (+54%)** | 1,913 → 1,512 (−21%) | 266 → 2,057 (**7.7×**) | 2,048 / 2,048 | 164 |
+| `mlp_forward_cc` | 24,440 → 24,109 (−1.4%) | 17,470 → 16,336 (−6.5%) | 881 → 2,750 (**3.1×**) | 2,304 / 2,304 | 47 |
+
+The structural deliverable *did* land — issue counts and `SHST`s fell exactly as
+predicted (`gemv_cc` LDST instructions 1,416 → 392, `shared_mem_stores` 768 → 256) — but
+the engine-side cost swamps it. `mlp_forward_cc` looks neutral only because it is
+ALU/epilog-bound (13.8k ALU ops dominate); it still carries the same 3.1× DRAM
+amplification and would surface it on a bandwidth-limited backend. Deferring it too
+keeps one root cause, one decision, and one future re-conversion.
+
+**BLOCKER — DRAMSim3 deadlocks on two concurrent reads to the same line.**
+`gemv_cc --memory-backend=dramsim3` **hangs** (2,000,000-cycle timeout, all 8 warps
+`at_rest rest=wait_cpwait`). `DRAMSim3Memory::read_chunk_to_mshr_` is an
+`unordered_map<chunk_byte_addr, id>` (`dramsim3_memory.cpp:266`, consumed in
+`on_read_complete`, `:376-385`): a second in-flight read of the same chunk **overwrites**
+the first id, so one of the two requesters never receives its response and its
+`read_assembly_` slot stays `active` forever. The map was safe under the cache's MSHR
+merging (never two MSHRs for one line); the copy engine is an independent requester with
+no such invariant and, at `S = L = 16`, routinely has 8 concurrent reads of the *same*
+line. This is a **latent Phase-3 bug, not a Phase-5 one** — reverting the kernels only
+returns it to unreachable. Logged in `UNTESTED.md`. Note `tests/run_workload_benchmarks.sh`
+has a dramsim3 mode, so any future engine kernel with same-line row concurrency will hang
+the workload suite.
+
+**Deferral table.**
+
+| Kernel | Staging site | Status | Why |
+|---|---|---|---|
+| `gemv_kernel.c` | B weight LO/HI pair (`copy_tile256` ×2) | **deferred** | Pre-tiled blob forces `L = 16`; +61% cycles, 7.8× DRAM reads |
+| `gemv_kernel.c` | A tile (`gemv_stage_a`) | **SIMT by design** | Computed operand: mostly-zero tile with a 16 B broadcast into row 0; the format cannot write the zeros |
+| `fused_linear_activation_kernel.c` | B weight LO/HI pair | **deferred** | Same root cause; +54% cycles, 7.7× DRAM reads |
+| `fused_linear_activation_kernel.c` | A tile (`fla_stage_a`) | **SIMT by design** | Same as gemv's A tile |
+| `mlp_forward_kernel.c` | Per-k-tile B weight pair | **deferred** | Same root cause; cycle-neutral but 3.1× DRAM reads, and grouped with the other two for one decision |
+| `mlp_forward_kernel.c` | Phase-A embedding gather | **SIMT by design** | Data-dependent gather through `token_ids` — an explicit descriptor non-goal |
+| `mlp_forward_kernel.c` | Requant-pack scatter/repack | **SIMT by design** | Cross-lane transpose of TMEM readback; no global source at all |
+| `attention_head` / `attention_decode` / `softmax_causal` | Kᵀ transpose staging, P repack | **SIMT by design** (unchanged, was never in scope) | Computed operands; the Kᵀ repack measured ~2% of `attention_head` |
+
+**Options for the user (no work done on any of them).**
+
+- **(A) Give the row walker cross-row line reuse.** Satisfy a row from a line already in
+  flight or resident in the ≤ `copy_engine_max_inflight` line buffers — in RTL 8 address
+  comparators, in the model a small tag check before `set_next_read_request`. Fixes
+  penalty 1 outright (`gemv_cc` 4,096 → ~512 line reads, i.e. parity with the SIMT
+  path's DRAM traffic). **Provably inert for `matmul_shared`**, whose rows are ≥ 128 B
+  apart and never share a line, so the Phase-3/4 numbers are untouched. Does *not* fix
+  penalty 2: `gemv_cc` would still floor at ~4,096 engine write cycles, so the expected
+  outcome is roughly break-even, not a win. Requires §4.6.2 spec text and a targeted test.
+- **(B) Widen the engine write path.** Let one port-owned cycle drain several ready rows
+  when their destination words are bank-disjoint (at `L = 16` under the TILE swizzle,
+  8 consecutive rows of one tile occupy 8 distinct bank quads — provably conflict-free).
+  Fixes penalty 2. Larger microarchitecture change; changes §4.6.2's "one row per
+  port-owned cycle" contract and would need re-validating against `matmul_shared`.
+- **(C) Re-pack the weight blob** so a descriptor row spans 8 tile slots (`L = 128`).
+  Fixes both penalties and makes these kernels look like `matmul_shared`, but changes
+  `weight_tile_packer.h` — i.e. the DRAM bytes the untouched `.S` reference kernels read.
+  Explicitly conflicts with the "`.S` references stay parity canaries" non-goal.
+- **(D) Accept the boundary as drawn.** Leave all three SIMT permanently. The descriptor
+  format wants a row-major source with `L ≥ 128 B`; a source already pre-tiled into
+  256 B tiles is simply outside it. Costs nothing, and is what the tree currently is.
+
+**(A) + a same-line-safe DRAMSim3 map is the minimum needed to make ANY of these three
+convertible**, and even then the expected result is neutral rather than a win. Options
+(B) and (C) are what would turn them into wins.
+
+Docs updated in this phase regardless of the deferral: the "when to use which path"
+boundary rule in `resources/kernel_cc_programming_model.md` (now including the
+`L`-width rule and the pre-tiled-source anti-pattern, with the attention kernels as the
+canonical SIMT-side examples), a factual no-cross-row-line-reuse note in spec §4.6.2,
+and the `UNTESTED.md` entry for the DRAMSim3 hazard.
+
 ### Phase 6 — Consolidation, docs, commit
 
 `consolidation-reviewer` over the full range (expected finds: dead staging helpers,

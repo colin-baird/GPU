@@ -18,6 +18,14 @@
  *
  * TMEM rows are immediate-only (gpu.h hardware-truth 4): the per-warp output
  * row is baked per switch(warp_id) case, exactly as in gemv_kernel.c.
+ *
+ * STAGING STAYS SIMT — DELIBERATE, MEASURED. Same two reasons as gemv_kernel.c
+ * (see its header for the derivation): the A tile is a computed mostly-zero
+ * broadcast, and the pre-tiled weight blob forces the copy-engine descriptor
+ * for the B pair to {R=32, L=16, S=16, TILE}, the format's worst case. The
+ * converted build measured 3,802 -> 5,863 cycles (+54%) with 266 -> 2,057
+ * external reads and was reverted (project-plans/swiftly-ferrying-osprey.md
+ * Phase 5).
  * ============================================================================ */
 #include "gpu.h"
 

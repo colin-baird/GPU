@@ -201,6 +201,47 @@ TEST_CASE("DRAMSim3Memory: 8 reads with distinct mshr_ids each return once",
     CHECK(mem.is_idle());
 }
 
+TEST_CASE("DRAMSim3Memory: two concurrent reads of one line both complete "
+          "(waiter-list merge)",
+          "[dramsim3_memory]") {
+    // Regression for the copy-engine-era deadlock: with a single-id
+    // chunk->requester map, the second in-flight read of a chunk overwrote
+    // the first waiter's entry, so one requester's assembly never completed
+    // and its warp parked forever (reachable from matmul_shared's ragged-K
+    // tail at K=64 under dramsim3: two 64-B descriptor rows in one line).
+    // The map now holds a waiter list and duplicate in-flight reads merge
+    // memory-side: one DRAM transaction, every waiter satisfied when it
+    // completes. Ids straddle the cache/copy-engine ranges deliberately
+    // (num_mshrs = 4 here, so 2 is a cache id and 6 an engine id).
+    Stats stats;
+    SimConfig cfg = make_dramsim3_config(4, "sameline");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+
+    constexpr uint32_t LINE_ADDR = 0x200;
+    REQUIRE(mem.submit_read(LINE_ADDR, 2));
+    REQUIRE(mem.submit_read(LINE_ADDR, 6));
+    f.mem.commit();
+    f.commit_cross_stage();
+    CHECK(mem.in_flight_count() == 2u);
+
+    pump_until_drained(f);
+
+    std::set<uint32_t> seen_mshrs;
+    uint32_t responses = 0;
+    while (mem.next_has_response()) {
+        auto r = pop_response(f);
+        f.commit_cross_stage();
+        CHECK_FALSE(r.is_write);
+        CHECK(r.line_addr == LINE_ADDR);
+        CHECK(seen_mshrs.insert(r.mshr_id).second);
+        ++responses;
+    }
+    CHECK(responses == 2u);
+    CHECK(seen_mshrs == std::set<uint32_t>{2u, 6u});
+    CHECK(mem.is_idle());
+}
+
 TEST_CASE("DRAMSim3Memory: external-read-latency counters track completed reads only",
           "[dramsim3_memory]") {
     // The DRAMSim3 backend measures each completed read's fabric-cycle latency

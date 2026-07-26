@@ -319,13 +319,20 @@ private:
     // slot is also written by the fabric half — intra-tick next_mut() shape).
     Reg<std::vector<ReadAssembly>> read_assembly_;
 
-    // Reverse map from a read chunk's byte address to its owning MSHR.
-    // DRAM-clock half. Associative (not direct-indexed) by deliberate
-    // exception to the no-hot-path-map rule: keys are sparse 64-bit DRAM byte
-    // addresses arriving at the third-party DRAMSim3 completion callback, where
-    // no compact direct index exists. This is a model-side bookkeeping map at
-    // the backend boundary, not synthesized hardware.
-    Reg<std::unordered_map<uint64_t, uint32_t>> read_chunk_to_mshr_;
+    // Reverse map from a read chunk's byte address to its WAITER LIST — every
+    // in-flight requester id awaiting that chunk. A list, not a single id:
+    // since the copy engine became a second read requester, two in-flight
+    // reads of one chunk are legal (an engine row may alias a cache miss or
+    // another engine row — matmul_shared's ragged-K tail at K=64 does this),
+    // and duplicates merge memory-side at issue (one DRAM transaction, all
+    // waiters satisfied at its completion). A single-id map overwrites the
+    // first waiter and deadlocks it. DRAM-clock half. Associative (not
+    // direct-indexed) by deliberate exception to the no-hot-path-map rule:
+    // keys are sparse 64-bit DRAM byte addresses arriving at the third-party
+    // DRAMSim3 completion callback, where no compact direct index exists.
+    // This is a model-side bookkeeping map at the backend boundary, not
+    // synthesized hardware.
+    Reg<std::unordered_map<uint64_t, std::vector<uint32_t>>> read_chunk_to_mshr_;
 
     // ── Simulator instrumentation (not modeled clocked hardware) ───────────
     // Fabric-clock cycle counter, incremented once per evaluate(). Used to
