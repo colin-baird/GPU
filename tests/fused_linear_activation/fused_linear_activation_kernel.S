@@ -19,7 +19,8 @@
     #   * The A tile (input, mostly zero) is staged branchlessly exactly as in
     #     GEMV_STAGE_A: only row 0 (the first 4 lanes of half 0) is nonzero.
     #   * TWAIT before restaging (the SMEM WAR trap): same idiom as
-    #     matmul_shared_kernel.S/gemv_kernel.S. TMEMRD epilog needs no TWAIT.
+    #     matmul_shared_kernel.S/gemv_kernel.S. The TMEMRD epilog gets its own
+    #     TWAIT too -- the readback drain is software's obligation.
     #
     # Epilog: TMEMRD yields the 32 linear outputs (lane c = output c); each lane
     # then requants the INT32 accumulator into S Q4.11, evaluates SiLU in one
@@ -111,6 +112,7 @@ k_loop\@:
         addi x25, x25, -1
         bnez x25, k_loop\@
 
+        TWAIT                             # readback drain (software obligation)
         TMEMRD x26, \trow                 # x26 = 32 linear outputs, lane c = output col c
         slli x26, x26, 1                  # requant INT32 accum -> S Q4.11 (x = accum/1024)
         SFU  x26, x26, SILU               # SiLU(x) in S Q4.11

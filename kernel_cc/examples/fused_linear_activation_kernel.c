@@ -86,7 +86,11 @@ GPU_INLINE void fla_body(uint32_t weights_base, uint32_t input_base,
     }
 
     /* SFU SiLU epilog — bit-exact with the .S: requant INT32 accum -> S Q4.11,
-     * one SILU op, requant Q4.11 -> int8-grade activation. */
+     * one SILU op, requant Q4.11 -> int8-grade activation. Opens with the
+     * SOFTWARE READBACK DRAIN (gpu.h hardware-truth 3a): the last k-tile's
+     * TMMA pair is still in flight here, and reading a TMEM row a same-warp
+     * tensor op has not yet retired is UNPREDICTABLE. */
+    gpu_twait();
     const uint32_t acc = gpu_tmemrd(row);
     const int32_t x_q411 = (int32_t)acc << ACCUM_TO_Q411_SHIFT;
     const uint32_t silu = gpu_silu((uint32_t)x_q411);

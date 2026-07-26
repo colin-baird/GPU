@@ -84,6 +84,11 @@ GPU_INLINE void gemv_body(uint32_t b_base, uint32_t vec_base, uint32_t out_base,
         b_lo_ptr += 512u;
     }
 
+    /* SOFTWARE DRAIN before the readback (gpu.h hardware-truth 3a): the last
+     * k-tile's TMMA pair is still in flight here, and TMEMRD of a row a
+     * same-warp tensor op has not yet retired is UNPREDICTABLE. One drain
+     * covers the whole readback sequence (a single row here). */
+    gpu_twait();
     const uint32_t y = gpu_tmemrd(row);
     gpu_store_u32(out_base + (uint32_t)row * 8u + lane4, y);
     (void)lane;

@@ -183,12 +183,17 @@ no_bnext\@:
 kb_done\@:
 
         # Epilog: 16 x (TMEMRD + coalesced 32-lane SW), stride N*4 (x23).
-        # TMEMRD auto-interlocks on the warp's own outstanding-tensor counter.
+        # SOFTWARE READBACK DRAIN: the kb_loop exits before its top-of-round
+        # TWAIT, so the last round's 8 TMMAs are still in flight; reading a
+        # TMEM row a same-warp tensor op has not retired is UNPREDICTABLE.
+        # One TWAIT covers all 16 readbacks, placed AFTER the address setup
+        # so that setup issues in the shadow of the drain.
         mul  x30, x10, x5               # m_row * N
         add  x30, x30, x24              # + n_col
         add  x30, x30, x8               # + lane
         slli x30, x30, 2                # * 4 (bytes)
         add  x30, x30, x3               # + c_base
+        TWAIT
         TMEMRD x31, (\trow+0)
         sw   x31, 0(x30)
         add  x30, x30, x23

@@ -44,7 +44,9 @@
     #         4 x { TMMA_LO t ; TMMA_HI t }  #   async, queued to orchestrator
     #         when kb+64 < K:                #   overlap with array streaming:
     #           stage my share of B(r+1)     #   into the ~current parity
-    #       epilog: 16 x (TMEMRD + coalesced 32-lane SW)
+    #       epilog: TWAIT                    #   readback drain (software's
+    #                                        #      obligation, see below)
+    #               16 x (TMEMRD + coalesced 32-lane SW)
     #
     #   * The TWAIT->BARRIER pair is the spec sec 2.5/9.1 producer-flush idiom.
     #     TWAIT alone drains only the issuing warp's tensor ops; the barrier
@@ -56,6 +58,13 @@
     #     private A strip needs only the warp's own TWAIT, and a warp's TMMAs
     #     reading its own just-staged tiles rely on same-warp issue order,
     #     exactly as the pre-cooperative design did.
+    #
+    #   * The EPILOG TWAIT is a separate obligation from the restaging one:
+    #     reading a TMEM row one of the issuing warp's own not-yet-retired
+    #     TMMA/TMEMZ/TMEMLD ops targets returns an UNPREDICTABLE value, so
+    #     software must drain before a same-warp readback. The kb_loop exits
+    #     ahead of its top-of-round TWAIT, leaving the last round's 8 TMMAs in
+    #     flight, hence the explicit TWAIT at the epilog head.
     #
     #   * LO/HI super-tile pairing (the epilog trap). A lone 16x16 tile's TMEMRD
     #     would leave lanes 16-31 with foreign data -- there is no lane masking.
@@ -272,12 +281,17 @@ no_bnext\@:
 kb_done\@:
 
         # Epilog: 16 x (TMEMRD + coalesced 32-lane SW), stride N*4 (x23).
-        # TMEMRD auto-interlocks on the warp's own outstanding-tensor counter.
+        # SOFTWARE READBACK DRAIN: the kb_loop exits before its top-of-round
+        # TWAIT, so the last round's 8 TMMAs are still in flight; reading a
+        # TMEM row a same-warp tensor op has not retired is UNPREDICTABLE.
+        # One TWAIT covers all 16 readbacks, placed AFTER the address setup
+        # so that setup issues in the shadow of the drain.
         mul  x30, x10, x5               # m_row * N
         add  x30, x30, x24              # + n_col
         add  x30, x30, x8               # + lane
         slli x30, x30, 2                # * 4 (bytes)
         add  x30, x30, x3               # + c_base
+        TWAIT
         TMEMRD x31, (\trow+0)
         sw   x31, 0(x30)
         add  x30, x30, x23

@@ -49,19 +49,21 @@
  * inside an epilog. This is safe because:
  *   (a) the requant-pack epilog's scatter-then-repack is same-warp SMEM
  *       traffic (program-ordered, no barrier needed);
- *   (b) each warp's epilog opens with gpu_tmemrd, which auto-interlocks on
- *       that warp's OWN outstanding-tensor counter (gpu.h hardware-truth 3)
- *       -- so by the time every warp reaches the next layer-boundary
- *       barrier, every TMMA that read the previous activation region has
- *       long since retired; no explicit gpu_twait() is needed at a boundary;
+ *   (b) each warp's epilog OPENS WITH AN EXPLICIT gpu_twait() (the software
+ *       readback drain, gpu.h hardware-truth 3a) -- so by the time every warp
+ *       reaches the next layer-boundary barrier, every TMMA that read the
+ *       previous activation region has already retired; no ADDITIONAL
+ *       gpu_twait() is needed at a boundary;
  *   (c) band loops may run an UNEQUAL number of iterations across warps when
  *       bands is not a multiple of num_warps -- legal only because they
  *       contain no barrier.
- * The one gpu_twait() in this file sits at the top of each k-tile iteration,
- * immediately before restaging this warp's private B-staging tile (blo/bhi):
- * the classic SMEM WAR hazard against a still-outstanding TMMA reading the
- * tile this warp is about to overwrite (gpu.h hardware-truth 3, the LO/HI +
- * TWAIT idiom already used by fused_linear_activation_kernel.c's fla_body).
+ * The two gpu_twait() sites in this file are (i) the top of each k-tile
+ * iteration, immediately before restaging this warp's private B-staging tile
+ * (blo/bhi) -- the classic SMEM WAR hazard against a still-outstanding TMMA
+ * reading the tile this warp is about to overwrite -- and (ii) the readback
+ * drain immediately before the band's 16 TMEMRDs (both per gpu.h
+ * hardware-truth 3, the LO/HI + TWAIT idiom already used by
+ * fused_linear_activation_kernel.c's fla_body).
  *
  * ALL THREE STAGING SITES STAY SIMT — DELIBERATE (project-plans/
  * swiftly-ferrying-osprey.md Phase 5). The Phase-A embedding gather is indexed
@@ -231,6 +233,10 @@ GPU_INLINE void mlp_layer_body(uint32_t weights_base, uint32_t w_blob_off,
             b_ptr += 512u;
         }
 
+        /* SOFTWARE DRAIN before the readback sequence (gpu.h hardware-truth
+         * 3a): the last k-tile's TMMA pair is still in flight here. One drain
+         * covers all 16 TMEMRDs of this band's epilog. */
+        gpu_twait();
         MLP_EPILOG16(mode, band, lane, scratch, logits_out);
 
         if (mode != MLP_MODE_LOGITS) {

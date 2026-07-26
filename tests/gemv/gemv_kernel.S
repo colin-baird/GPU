@@ -41,7 +41,9 @@
     #     with the two TMMAs, and the next iteration begins with TWAIT before
     #     restaging (conservative until wait_group(N) exists; see
     #     matmul_shared_kernel.S for the full rationale). The final TMEMRD
-    #     epilog needs no TWAIT -- it auto-interlocks in hardware.
+    #     epilog gets its OWN TWAIT: the readback drain is software's
+    #     obligation (the last k-tile's TMMAs are still in flight when the
+    #     loop exits).
     #
     # Host-side validation (gemv_bench.cpp) guarantees rows = num_warps*32,
     # K = 256 fixed.
@@ -119,6 +121,7 @@ k_loop\@:
         addi x25, x25, -1
         bnez x25, k_loop\@
 
+        TWAIT                             # readback drain (software obligation)
         TMEMRD x26, \trow                 # x26 = 32 y-values, lane c = output col c
         li   x27, (\trow*8)               # (trow/16)*32*4 = trow*8 = warp*128 byte offset
         add  x27, x27, x3

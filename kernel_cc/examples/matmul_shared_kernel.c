@@ -532,6 +532,17 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
 } while (0)
 #endif
 
+/* SOFTWARE READBACK DRAIN (gpu.h hardware-truth 3a). The round loop exits on
+ * its partial gpu_twait_group(MM_TMMA_BATCH), so the LAST round's batch of
+ * MM_TMMA_BATCH TMMAs is still in flight when an epilog starts; reading a TMEM
+ * row one of them has not yet retired is UNPREDICTABLE. ONE drain covers the
+ * whole 32-row (16 at MM_MT16) readback sequence. Placed as LATE as possible —
+ * after each epilog's address setup and per-column bias/M loads, immediately
+ * before its first TMEMRD — so that setup issues in the shadow of the drain
+ * instead of behind it (measured: draining at the call site instead costs
+ * ~18 cycles per epilog site). */
+#define MM_EPILOG_DRAIN() gpu_twait()
+
 #define MM_EPILOG_ONE(ROW, C_PTR, C_STRIDE)                                   \
     gpu_store_u32((C_PTR), gpu_tmemrd(ROW)); (C_PTR) += (C_STRIDE)
 #define MM_EPILOG_LO16(C_PTR, C_STRIDE) do {                                  \
@@ -569,6 +580,7 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
 GPU_INLINE void mm_tmemz(void) { MM_TMEMZ_ALL32; }
 #if !MM_FUSE
 GPU_NOINLINE void mm_epilog(uint32_t c_ptr, uint32_t c_row_stride) {
+    MM_EPILOG_DRAIN();
     MM_EPILOG_ALL32(c_ptr, c_row_stride);
 }
 #else
@@ -666,8 +678,9 @@ GPU_NOINLINE int32_t mmf_resid16(int32_t a, int32_t mcol, uint32_t sa,
 #endif
 
 /* Fused epilog for the warp's sub-tile: (row0, col0) is the sub-tile origin in
- * the output, n the row stride. TMEMRD's auto-interlock drains the warp's
- * still-in-flight last TMMA batch before the first row is read. */
+ * the output, n the row stride. Opens its per-column bias/M loads FIRST, then
+ * MM_EPILOG_DRAIN()s the warp's last TMMA batch just before the first TMEMRD,
+ * so those DRAM loads ride the drain window. */
 GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
                                   uint32_t n, uint32_t m_pack) {
     const uint32_t sa = (m_pack >> MMF_SHIFT_A_LSB) & MMF_SHIFT_MASK;
@@ -714,6 +727,7 @@ GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
     y_ptr += stride;                                                           \
 } while (0)
 #endif
+    MM_EPILOG_DRAIN();
     MMF_ONE(0);  MMF_ONE(1);  MMF_ONE(2);  MMF_ONE(3);
     MMF_ONE(4);  MMF_ONE(5);  MMF_ONE(6);  MMF_ONE(7);
     MMF_ONE(8);  MMF_ONE(9);  MMF_ONE(10); MMF_ONE(11);

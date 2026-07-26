@@ -150,7 +150,12 @@ GPU_INLINE int32_t attn_column_p(int32_t rowmax, int32_t score,
 /* Copy the 16 base-relative TMEM rows out to SMEM: lane c of TMEMRD(i) holds
  * column c of query row (rg*16+i), scattered to SMEM word ((D0) + i*256) (D0
  * folds the row-group/band base + lane; +i*256 steps one 64-int32 SMEM row,
- * folded into the address since SHST's IMM is a signed 12-bit field). */
+ * folded into the address since SHST's IMM is a signed 12-bit field).
+ * READBACK DRAIN (gpu.h hardware-truth 3a): this macro needs NO gpu_twait() of
+ * its own — both callers (attn_phase_copyback_scores / _ctx) run after the
+ * gpu_twait() that closes the matching matmul phase, and neither enqueues a
+ * tensor op in between (gpu_set_tmem_base is issue-consumed, BARRIER is not a
+ * tensor op), so the issuing warp's counter is provably 0 at every TMEMRD. */
 #define ATTN_COPYBACK16_REL(D0) do {                                          \
     gpu_shst(gpu_tmemrd(0),  (D0) + 0u,    0);                                \
     gpu_shst(gpu_tmemrd(1),  (D0) + 256u,  0);                                \

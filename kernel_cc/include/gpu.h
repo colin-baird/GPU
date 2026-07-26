@@ -31,16 +31,27 @@
  *      enqueues it into the tensor orchestrator's FIFO and increments the
  *      issuing warp's outstanding-tensor counter; completion is asynchronous
  *      and decrements the counter via a backward wire (spec sec 4.6.1). A warp
- *      may keep several tensor ops in flight at once. `gpu_tmemrd` auto-
- *      interlocks on its OWN warp's counter (it will not issue while any of
- *      this warp's TMMA/TMEMLD/TMEMZ are still outstanding) — no explicit wait
- *      is needed before reading back your own writes. Restaging the SAME SMEM
- *      buffer a still-outstanding TMMA is reading from is a software
- *      responsibility: call `gpu_twait()` (drain to 0) before overwriting a
- *      staging tile you are about to re-issue a TMMA against (see the LO/HI +
- *      TWAIT idiom below). `TWAIT` only observes the issuing warp's own
- *      counter — cross-warp handoff is the `gpu_twait()` + `__syncthreads()`
- *      idiom (spec sec 2.5, sec 9.1).
+ *      may keep several tensor ops in flight at once. ORDERING A TENSOR OP
+ *      AGAINST ANYTHING ELSE IS SOFTWARE'S OBLIGATION, via `gpu_twait()` /
+ *      `gpu_twait_group(N)`. Two distinct obligations, both yours:
+ *        (a) READBACK DRAIN. Call `gpu_twait()` (or a `gpu_twait_group(N)`
+ *            that provably retires the rows in question) BEFORE the first
+ *            `gpu_tmemrd` of a same-warp readback sequence. Reading a TMEM row
+ *            targeted by one of the issuing warp's own not-yet-retired
+ *            TMMA/TMEMLD/TMEMZ ops yields an UNPREDICTABLE value. One drain
+ *            covers the whole readback sequence, not one per row.
+ *            (Current hardware still auto-interlocks TMEMRD on a nonzero own
+ *            counter, but that guarantee is BEING RETIRED — do not write
+ *            kernels that lean on it. The simulator counts every TMEMRD
+ *            issued at a nonzero count and every pending-row read; both must
+ *            stay zero.)
+ *        (b) SMEM WAR. Call `gpu_twait()` before overwriting a staging tile a
+ *            still-outstanding TMMA may be reading from, i.e. before
+ *            restaging a buffer you are about to re-issue a TMMA against (see
+ *            the LO/HI + TWAIT idiom below).
+ *      `TWAIT` only observes the issuing warp's own counter — cross-warp
+ *      handoff is the `gpu_twait()` + `__syncthreads()` idiom (spec sec 2.5,
+ *      sec 9.1).
  *   4. TMEM rows are BASE-RELATIVE LITERALS. `row` in every gpu_tmem-family/
  *      gpu_tmma_lo/gpu_tmma_hi call below must still be a COMPILE-TIME LITERAL
  *      (0..2047 — the assembler bounds .insn i immediates to the signed
@@ -187,7 +198,7 @@ GPU_INLINE void gpu_barrier(void)   { __syncthreads(); }
 
 /* ---------------------------------------------------------------------------
  * Tensor core (weight-stationary 16x16 systolic array -> TMEM). See the
- * hardware-truths block above for the async/interlock/immediate-row contract.
+ * hardware-truths block above for the async/drain/immediate-row contract.
  * `row` (and, for the TMMA pair, the whole instruction) must be a compile-time
  * literal 0..2047 (the assembler bounds .insn i immediates to the signed
  * I-type range; rows 2048..4095 would need the negative-literal encoding) —
@@ -236,10 +247,12 @@ GPU_INLINE void gpu_tmma_hi(uint32_t a_base, uint32_t b_base, int row) {
                      :: "r"(b_base), "r"(a_base), "i"(row) : "memory");
 }
 /* Read one full TMEM row out to all 32 GPRF lanes: lane c <- tmem[row][c].
- * Auto-interlocked: issues only once THIS warp's outstanding-tensor counter is
- * 0 (i.e. every TMMA/TMEMLD/TMEMZ this warp has issued has completed) — no
- * explicit gpu_twait() is needed before a same-warp readback. Ordinary GPRF
- * writeback (runs on the ALU), unlike the async TMMA/TMEMZ/TMEMLD below. */
+ * DRAIN FIRST — software's obligation (hardware-truth 3a): `row` must not be
+ * targeted by any of THIS warp's not-yet-retired TMMA/TMEMLD/TMEMZ ops, or the
+ * value is UNPREDICTABLE. Precede the first gpu_tmemrd of a readback sequence
+ * with gpu_twait() (or a gpu_twait_group(N) that provably retires those rows).
+ * Ordinary GPRF writeback (runs on the ALU), unlike the async
+ * TMMA/TMEMZ/TMEMLD below. */
 GPU_INLINE uint32_t gpu_tmemrd(int row) {
     uint32_t v;
     __asm__ volatile(".insn i 0x0b, 0x2, %0, x0, %1"
@@ -280,11 +293,13 @@ GPU_INLINE void gpu_set_tmem_base(int base) {
 /* Stall the issuing warp until its own outstanding-tensor counter is 0 — a
  * full drain of every TMMA/TMEMLD/TMEMZ this warp has issued (this is
  * gpu_twait_group(0); use gpu_twait_group(N) for a partial wait_group drain).
- * Needed before RESTAGING an SMEM tile a still-outstanding TMMA might still be
- * streaming from (the SMEM WAR hazard) — NOT before gpu_tmemrd, which
- * auto-interlocks on its own. The standard per-k-tile idiom is: TMMA.LO,
- * TMMA.HI, then TWAIT at the TOP of the next iteration, immediately before that
- * iteration's restaging SHSTs. */
+ * Needed in TWO places (hardware-truth 3): before RESTAGING an SMEM tile a
+ * still-outstanding TMMA might still be streaming from (the SMEM WAR hazard),
+ * AND before the first gpu_tmemrd of a same-warp readback sequence (the
+ * readback drain). The standard per-k-tile idiom is: TMMA.LO, TMMA.HI, then
+ * TWAIT at the TOP of the next iteration, immediately before that iteration's
+ * restaging SHSTs; the epilog that follows the last iteration opens with its
+ * own TWAIT before the TMEMRDs. */
 GPU_INLINE void gpu_twait(void) {
     __asm__ volatile(".insn i 0x0b, 0x4, x0, x0, 0" ::: "memory");
 }

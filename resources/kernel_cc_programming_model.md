@@ -36,10 +36,12 @@ once) pays a larger gap — see Performance guidance below.
 >    row out to all 32 GPRF lanes; `gpu_tmemz` zeros a row.
 > 3. **TMMA is async and multi-outstanding; TMEM rows are base-relative
 >    compile-time literals.** Issuing a TMMA only enqueues it — completion is
->    asynchronous. `gpu_tmemrd` auto-interlocks on its own warp's
->    outstanding-tensor counter (no explicit wait needed before reading back your
->    own writes), but **restaging** an SMEM tile a still-outstanding TMMA might
->    be reading needs an explicit `gpu_twait()`. The TMEM `row` argument is
+>    asynchronous. Ordering a tensor op against anything else is **software's**
+>    obligation, in two places: an explicit `gpu_twait()` **before the first
+>    `gpu_tmemrd` of a same-warp readback sequence** (reading a row one of your
+>    own unretired tensor ops targets is UNPREDICTABLE), and an explicit
+>    `gpu_twait()` before **restaging** an SMEM tile a still-outstanding TMMA
+>    might be reading. The TMEM `row` argument is
 >    encoded as a 12-bit immediate — it must be a real compile-time constant, not
 >    a runtime variable — but it names a row **relative to the per-warp TMEM base
 >    register**: `effective_row = (base + row) & 0xFFF`. Per-warp output regions
@@ -278,8 +280,8 @@ gpu_set_tmem_base(0);                // this warp's TMEM base = 0 (later rows ar
 gpu_tmemz(0);                        // tmem[0][*] = 0            (overwrite, full row)
 gpu_tmma_lo(a_smem, b_smem, 0);      // tmem[0+i][0..15]  += A[i][k]*B[k][j]  (enqueue, async)
 gpu_tmma_hi(a_smem, b_smem2, 0);     // tmem[0+i][16..31] += A[i][k]*B2[k][j] (enqueue, async)
-gpu_twait();                         // stall until this warp's outstanding TMMAs are all done
-uint32_t row0 = gpu_tmemrd(0);       // lane c <- tmem[0][c]; auto-interlocked, no twait needed
+gpu_twait();                         // READBACK DRAIN — required before the TMEMRD below
+uint32_t row0 = gpu_tmemrd(0);       // lane c <- tmem[0][c]
 gpu_tmemld(smem_addr, 8);            // tmem[8][*] <- 32-word SMEM burst at smem_addr (overwrite)
 ```
 
@@ -332,16 +334,33 @@ You no longer have to reason about *which* banks a tile lands on. The earlier
 rules about avoiding particular offsets between the A and B tiles are gone: the
 two operands are fetched on separate cycles, so they cannot collide.
 
-**Async, and the SMEM restage hazard.** `gpu_tmma_lo`/`hi`/`gpu_tmemz`/
-`gpu_tmemld` only enqueue into the tensor orchestrator's FIFO; completion is
-asynchronous and a warp may have several outstanding at once. `gpu_tmemrd`
-auto-interlocks on its own warp's outstanding-tensor counter, so no explicit
-wait is needed before reading back your own writes. But **restaging** an SMEM
-tile a still-outstanding TMMA might still be streaming from needs an explicit
-`gpu_twait()` first — the standard idiom is: issue the LO/HI pair, then
-`gpu_twait()` at the *top* of the next iteration, immediately before that
-iteration's restaging `gpu_shst`s (see `gemv_kernel.c`'s and
-`matmul_shared_kernel.c`'s inner loops).
+**Async: the readback drain and the SMEM restage hazard.** `gpu_tmma_lo`/`hi`/
+`gpu_tmemz`/`gpu_tmemld` only enqueue into the tensor orchestrator's FIFO;
+completion is asynchronous and a warp may have several outstanding at once.
+Nothing in hardware orders a tensor op against anything else — that is
+software's job, in two distinct places:
+
+1. **The readback drain.** Before the *first* `gpu_tmemrd` of a same-warp
+   readback sequence, call `gpu_twait()` (or a `gpu_twait_group(N)` that
+   provably retires the rows being read). A `gpu_tmemrd` of a row targeted by
+   one of the issuing warp's own not-yet-retired `TMMA`/`TMEMLD`/`TMEMZ` ops
+   returns an **UNPREDICTABLE** value. One drain covers the whole sequence —
+   not one per row (see the 32-row epilog in `matmul_shared_kernel.c`, which
+   drains once before the first row). Note the shape of the trap: a k-round
+   loop closed by `gpu_twait_group(BATCH)` leaves `BATCH` TMMAs in flight when
+   it exits, so *the epilog needs its own drain* even though the loop waits
+   every round.
+2. **The SMEM restage hazard.** Restaging an SMEM tile a still-outstanding TMMA
+   might still be streaming from needs an explicit `gpu_twait()` first — the
+   standard idiom is: issue the LO/HI pair, then `gpu_twait()` at the *top* of
+   the next iteration, immediately before that iteration's restaging
+   `gpu_shst`s (see `gemv_kernel.c`'s and `matmul_shared_kernel.c`'s inner
+   loops).
+
+The simulator enforces (1): it counts every `TMEMRD` issued while the warp's
+outstanding-tensor counter is nonzero (`tmemrd_issued_nonzero_count`) and every
+read of an actually-pending row (`tmemrd_hazard_violations`, fatal under the
+test configuration). Both must stay zero across the suite.
 
 `gpu_twait_group(n)` is the **partial-drain** variant: it holds the warp only
 while its outstanding-tensor counter is `> n`, so it releases with up to `n` of
@@ -591,8 +610,8 @@ are outstanding. A copy counts as complete only when its last SMEM write has
 landed, so a released `gpu_cp_wait()` means "the data is in the scratchpad."
 
 - **Same warp reading its own staged tile:** `gpu_cp_wait()` (or a wait_group
-  that covers that descriptor) is enough. There is **no** auto-interlock — TMMA
-  will happily stream a destination region a copy is still filling.
+  that covers that descriptor) is enough. Nothing is implicit — TMMA will
+  happily stream a destination region a copy is still filling.
 - **Cross-warp handoff:** the wait observes only the issuing warp's counter, so
   promote it: producer `gpu_cp_wait()` -> `__syncthreads()` -> consumers read.
   Identical to the `gpu_twait()` + `__syncthreads()` idiom, and it slots into
@@ -748,13 +767,13 @@ establishes.
    for L1 and L2.
 3. **Cross-warp layer chaining with boundary-only barriers.** `__syncthreads()`
    appears **only** at layer boundaries — never inside a band loop, a k-tile
-   loop, or an epilog. This is safe because each warp's epilog opens with
-   `gpu_tmemrd`, which auto-interlocks on that warp's own outstanding-tensor
-   counter (gpu.h hardware-truth 3): by the time every warp reaches the next
-   boundary barrier, every TMMA reading the previous activation region has
-   already retired, so no extra `gpu_twait()` is needed at the boundary itself
-   (the one `gpu_twait()` per k-tile iteration is the ordinary SMEM-restage
-   hazard from "The tensor core" above). Because there is no barrier inside a
+   loop, or an epilog. This is safe because each warp's epilog opens with its
+   readback-drain `gpu_twait()` (gpu.h hardware-truth 3a): by the time every
+   warp reaches the next boundary barrier, every TMMA reading the previous
+   activation region has already retired, so no *additional* `gpu_twait()` is
+   needed at the boundary itself (the other one, at the top of each k-tile
+   iteration, is the ordinary SMEM-restage hazard from "The tensor core"
+   above). Because there is no barrier inside a
    band loop, per-warp band counts may be **unequal** when the band count
    isn't a multiple of `num_warps` — legal only because nothing there
    barriers; the shared per-layer body keeps every layer's barrier count
@@ -900,7 +919,7 @@ unchanged; you only need the full `emit` image once a kernel actually calls
 | `gpu_set_tmem_base(base)` | set this warp's TMEM base register; later `row`s resolve to `(base+row)&0xFFF`; issue-consumed, warp-uniform | yes |
 | `gpu_tmma_lo(a_smem, b_smem, row)` | `tmem[eff_row+i][0..15] += A[i][k]*B[k][j]` (`eff_row=(base+row)&0xFFF`); enqueue, async | yes |
 | `gpu_tmma_hi(a_smem, b_smem, row)` | same, columns 16..31 | yes |
-| `gpu_tmemrd(row)` | `lane c <- tmem[row][c]`; auto-interlocked, ordinary GPRF writeback | yes |
+| `gpu_tmemrd(row)` | `lane c <- tmem[row][c]`; ordinary GPRF writeback. **Drain first** — `row` must not be targeted by any unretired tensor op of this warp, or the value is UNPREDICTABLE | yes |
 | `gpu_tmemz(row)` | `tmem[row][*] <- 0`; enqueue, async | yes |
 | `gpu_tmemld(addr, row)` | `tmem[row][c] <- smem_word(addr+4c)`; enqueue, async | yes |
 | `gpu_twait()` | stall until this warp's outstanding-tensor counter is 0 (a full drain) | — |
@@ -1005,13 +1024,13 @@ lane with `INT32_MIN`) does not trip this and stays branchless as written.
 
 `gpu_tmma_lo`/`gpu_tmma_hi` are async and multi-outstanding, so the SM does not
 stall on them the way it stalls on a dependent load — the risk is instead
-**over-synchronizing**: calling `gpu_twait()` more often than the SMEM restage
-hazard requires serializes the tensor core behind its own drain and gives up
-the back-to-back-tile throughput the array is built for. Follow the pattern in
-"The tensor core" above exactly: `gpu_twait()` once, at the top of each k-tile
-iteration, immediately before that iteration's restaging `gpu_shst`s — never
-inside the epilog (`gpu_tmemrd` auto-interlocks on its own) and never more than
-once per iteration.
+**over-synchronizing**: calling `gpu_twait()` more often than the two
+obligations require serializes the tensor core behind its own drain and gives
+up the back-to-back-tile throughput the array is built for. Follow the pattern
+in "The tensor core" above exactly: `gpu_twait()` once at the top of each
+k-tile iteration, immediately before that iteration's restaging `gpu_shst`s,
+and once more at the head of the epilog (the readback drain) — never more than
+once per iteration, and never once per `gpu_tmemrd` row.
 
 Note that with the default simple-dual-port scratchpad banks
 (`shared_mem_dual_port`, spec §5.7), restaging `gpu_shst`s drain on the banks'

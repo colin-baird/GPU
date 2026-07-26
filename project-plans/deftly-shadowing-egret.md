@@ -119,6 +119,23 @@ slots may shift cycles marginally.
 - **Gate:** full ctest green; all benches bit-exact; `bench_compare` deltas
   reported and accepted only if ≈0 (a few cycles per epilog site).
 
+**Phase 1a result (2026-07-26): COMPLETE.** Drains inserted at 9 sites
+(4 kernel_cc epilogs incl. both matmul_shared epilog macros; 4 `.S`
+references; attention_head verified already-drained by its phase-closing
+`gpu_twait()`s — comment recorded). All other kernels grepped clean of
+TMEMRD. Gate-off experiment (throw-on-nonzero-count, dominating both
+counters): **zero across every bench, and gate-on vs gate-off cycle counts
+bit-identical across all 20 benches** — the interlock is dead logic; 1b is
+provably inert. ctest 128/128 incl. the three real GPT-2 gates. Deltas ≤0.5%
+(matmul_shared_cc −48, mlp −97, `.S` refs +75/+10 — nothing to hide under
+the drain there). **Placement finding for Phase 3:** a drain at the epilog
+*call site* cost +293 cycles; moving it after the per-column bias/M loads
+(immediately before the first TMEMRD) turned −48 — the drain's shadow must
+swallow the epilog's own DRAM loads. **1b scope widening:** three more test
+files construct TMEMRD-at-nonzero-count and need rewriting alongside
+test_twait_interlock.cpp: `test_warp_scheduler.cpp:195`,
+`test_reference_traces.cpp:610`, `test_twait_wait_group.cpp:295,346`.
+
 **Phase 1b — interlock removal + contract.** Delete the gate
 (`warp_scheduler.cpp:103–110`); spec deltas above; checker's fatal-under-test
 mode ON everywhere. Rewrite the affected `test_twait_interlock.cpp` cases:
