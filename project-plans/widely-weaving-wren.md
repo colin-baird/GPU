@@ -454,6 +454,254 @@ share ~0.9M cycles); docs walked (CLAUDE.md/README decode passages, this
 plan's result sections, heron pause-point cross-reference); consolidation
 review; UNTESTED entries for anything not covered by the standing gates.
 
+### Phase 3 results (2026-07-26/27) — measurement closeout
+
+**THE DELIVERABLE NUMBER — quote this one.** A full **32-token generation at
+B = 16** (the prefill argmax plus 31 decode steps, T_cur growing 65 → 95),
+measured end to end, 8 warps:
+
+| backend | mean cycles/step | cycles/token | **aggregate tok/s** | vs batch-1 |
+|---|---|---|---|---|
+| fixed | 22,832,872 | 1,427,055 | **105.11** | 7.12× |
+| dramsim3 (DDR3-1600 x16) | 28,088,272 | 1,755,517 | **85.44** | 8.60× |
+
+Both rows are measured over all 31 steps, not extrapolated
+(`tmp/gateA_fixed_b16_s31.txt`, `tmp/ddr3_b16_s31.txt`), and both runs are
+gate-A bit-exact on all 16 streams.
+
+**The Phase-2 headline figures — 108.51 tok/s fixed and 87.68 DDR3 — are
+`--steps 1` SNAPSHOTS taken at T_cur = 65, the cheapest step of the trace.**
+They are not the end-to-end rate and should not be quoted as the deliverable.
+Attention cost grows with T_cur, so the honest whole-trace numbers are lower:
+**105.11 tok/s fixed (−3.1% vs the snapshot) and 85.44 tok/s DDR3 (−2.6%)**.
+Both are decode steady state (prefill excluded); § "Prefill is not free" below
+prices it in.
+
+**Gate A over the FULL trace — bit-exact, 31/31 steps.**
+`--real --batch 16 --steps 31`, fixed backend, batched attention arm
+(`tmp/gateA_fixed_b16_s31.txt`).
+
+- **16 streams × 31 steps × 50,257 true-vocab columns = 24,927,472 int32
+  logit comparisons, `logit_fail=0`.** Every per-step argmax matches
+  `decode_tokens_i32.bin`, `id_fail=0`. `pad_nonzero=0` (rows 16..63 of
+  post_ln/ctx/gelu/ln_f still all-zero after 31 steps).
+- The generated trace is `262 614 286 262 614 286 …` (32 ids, period-3
+  ` the` / ` year` / ` of`) — element-identical to
+  `decode_tokens_i32.bin[64:96]`, which IS the `tools/gpt2_model.py` fixed
+  free-running trace. The simulator reproduces the Phase-0 tool's whole
+  32-token generation on 16 concurrent streams.
+- **Bound arithmetic, verified against the bench's own check** (`--steps` is
+  capped at `GPT2_DECODE_STEPS − 1 = 31`, and the harness rejects
+  `kT + steps − 1 >= GPT2_DECODE_T_MAX`): at `steps = 31` the last fed token
+  lands at cache position 94 and grows the cache to T_cur = 95 < 96. 31 steps
+  is simultaneously the KV-capacity maximum and the golden-trace maximum (the
+  golden holds `GPT2_DECODE_STEPS` = 32 logits rows, row 0 being the prefill).
+  No bound violation; no slack left either.
+
+**Gate B over the FULL trace — bit-exact, 31/31 steps.**
+`--real --batch 2 --steps 31`, fixed backend (`tmp/gateB_fixed_b2_s31.txt`).
+Stream 1 (study prompt rotated by 32, its own genuine prefill, prefill argmax
+**2479** ≠ stream 0's 262) is **bit-exact vs its batch-1 solo re-run across all
+31 steps** — `0 differing steps`, ids and full logits rows. The solo arm is the
+LOOPED single-stream kernel, so this doubles as a 31-step cross-arm oracle. The
+positive control confirms streams 0 and 1 genuinely differ, so the gate is not
+vacuous. Stream 0 passed gate A over the same 31 steps. 2 genuine prefills, no
+memoization.
+
+**Trace-length scaling: 100% of the growth is attention.** Per-step cycles at
+B = 16 run 22,118,426 (T_cur = 65) → 23,541,883 (T_cur = 95), **+1,423,457
+cycles, +6.44%**, monotone across all 31 steps; mean 22,832,872. The class
+totals divided by 31 locate every cycle of it:
+
+| class | mean/step over 31 steps | step 1 (T_cur = 65) | delta |
+|---|---|---|---|
+| matmul | 8,465,604.0 | 8,465,604 | **+0.0** |
+| attention | 10,477,036.4 | 9,762,648 | **+714,388** |
+| epilog | 2,440,327.0 | 2,440,327 | **+0.0** |
+| LN | 892,414.0 | 892,356 | +58 |
+| resid | 557,491.0 | 557,491 | **+0.0** |
+
+matmul, epilog and resid are **exactly** T-invariant: their 31-step class
+totals are exactly 31 × the step-1 value, to the cycle. (The bench reports
+class totals per run, not per step, so this is the strongest statement the
+instrumentation supports — but a zero-residual mean over 31 monotonically
+growing steps leaves no room for per-step variation.)
+The step-1 column reproduces the Phase-2 `--steps 1` row exactly (22,118,426).
+At B = 2 the same growth is +179,379 (+1.66%): attention is a smaller share
+there, so the trace-length penalty is smaller too — **the more you batch, the
+more the growing-T_cur tax matters**, because batching moves the step's mass
+into the one class that grows.
+
+**Per-stream latency and the true speedup.** The gate-B run also measures a
+batch-1 baseline over the *identical* 31-step trace: 314,894,764 cycles / 31 =
+10,157,896 cycles/step (14.77 tok/s). Against it, B = 16 costs **2.248× the
+per-stream step latency** (plan said ~2.1×) and delivers **7.12× the aggregate
+throughput** (105.11 / 14.77).
+
+**Prefill is not free, and the deliverable number excludes it.** 105.11 tok/s is
+decode steady state. Priced end-to-end for 512 tokens (16 streams × 32):
+
+| accounting | fixed cycles | fixed tok/s | DDR3 cycles | DDR3 tok/s |
+|---|---|---|---|---|
+| decode steps only (496 tokens) | 707,819,046 | **105.11** | 870,736,430 | **85.44** |
+| + the one memoized prefill (identical prompts, as measured) | 751,575,130 | 102.19 | 917,118,542 | 83.74 |
+| + 16 genuine prefills (distinct prompts — the serving case) | 1,407,916,390 | **54.55** | 1,612,850,222 | **47.62** |
+
+The last row is the honest number for a real 16-way serving batch of *distinct*
+prompts at a 64-token prompt and 32-token generation: prefill is per-stream and
+sequential by design (plan § scope 4), so it costs 700M cycles and halves the
+end-to-end rate. Batched prefill remains the stated non-goal, and this is what
+it would be worth.
+
+**DDR3 measurement.** dramsim3, `sim/configs/dram/DDR3_4Gb_x16_800.ini`,
+8 warps, real weights, gate A bit-exact at every point
+(`tmp/ddr3_b{1,4,8,16}_s2.txt`). Cycles are the FIRST step (T_cur = 65) so they
+compare like-for-like against the fixed `--steps 1` table; the 2-step means are
+within 0.1%.
+
+| B | step cycles | cycles/token | agg tok/s | matmul class/step | attention/step |
+|---|---|---|---|---|---|
+| 1 | 15,047,596 | 15,047,596 | 9.97 | 13,387,247 | 721,558 |
+| 4 | 17,307,737 | 4,326,934 | 34.67 | 13,387,247 | 2,537,417 |
+| 8 | 20,525,951 | 2,565,744 | 58.46 | 13,387,247 | 5,028,644 |
+| 16 | **27,370,983** | **1,710,686** | **87.68** | 13,387,247 | 10,017,242 |
+
+The B = 1 point reproduces the recorded 15.05M / ~10.0 tok/s reference exactly.
+
+**DDR3 over the full 32-token trace** (`tmp/ddr3_b16_s31.txt`,
+`tmp/ddr3_b1_s31.txt`; both gate-A bit-exact, 31/31 steps):
+
+| B | first step | last step | growth | mean/step | cycles/token | agg tok/s |
+|---|---|---|---|---|---|---|
+| 1 | 15,047,596 | 15,141,275 | +0.62% | 15,093,783 | 15,093,783 | 9.94 |
+| 16 | 27,370,983 | 28,808,438 | +5.25% | 28,088,272 | **1,755,517** | **85.44** |
+
+**8.60× aggregate throughput for 1.86× per-stream step latency** — a *better*
+latency trade than the fixed backend's 2.248×, because on DDR3 the batch shares
+a weight stall that batch-1 pays in full. The batch-1 trace grows only 0.62%
+across the whole generation (attention is 5% of its step); the B = 16 trace
+grows 5.25%, again because batching moves the step's mass into the one class
+that grows with T_cur.
+
+**The weight wall is amortized exactly as predicted.** The matmul class is
+**13,387,247 cycles/step at every B** — 123,568,128 B of weights at
+**9.23 B/cycle**, against the plan's ~9 B/cyc / 13.73M-cycle analytic floor. It
+IS the floor, and it is B-invariant, so at B = 16 it amortizes to **836,703
+cycles/token** versus the plan's projected ~0.9M. **This is the thesis, and it
+is confirmed on honest DRAM.** The strongest form of the statement available:
+over the 31-step traces the matmul class total is **415,004,657 cycles at B = 1
+and 415,004,657 at B = 16** — the same integer, 16× the tokens, zero extra
+weight traffic.
+
+**But the step total MISSED the projection.** The plan expected the step to land
+near `max(compute, ~13.8M memory floor)` ≈ 22–24M → "~100+ tok/s aggregate".
+Measured: **27.37M cycles/step, 87.68 tok/s** — 14% above the top of the
+projected range, 12% below the projected rate. **The `max()` model is wrong for
+this harness, and the reason is launch serialization.** Decomposing the DDR3
+step against the fixed-backend step at the same B:
+
+| class | fixed | DDR3 | delta |
+|---|---|---|---|
+| matmul | 8,465,604 | 13,387,247 | **+4,921,643** |
+| attention | 9,762,648 | 10,017,242 | +254,594 |
+| epilog | 2,440,327 | 2,477,661 | +37,334 |
+| LN | 892,356 | 925,953 | +33,597 |
+| resid | 557,491 | 582,288 | +24,797 |
+| **step** | **22,118,426** | **27,390,390** | **+5,271,964** |
+
+Memory stall **adds to** compute rather than hiding under it, because the five
+matmuls and the attention/elementwise stages are separate host launches that
+run one after another. While the matmul launches sit on DRAM there is no
+attention work resident to overlap with, so `step_DDR3 ≈ step_fixed + 4.92M`
+(the weight stall) `+ ~0.35M` (everything else). The same decomposition at
+B = 1 gives +4,941,617, of which matmul is +4,921,643 — **the entire DDR3
+penalty is the B-invariant weight stream at every batch size**. Overlapping it
+would require fusing or co-scheduling launches, which is a harness/hardware
+item well outside this plan.
+
+Incidental, recorded because it contradicts a natural assumption: at B = 1 the
+epilog class is **23,376 cycles FASTER** on DDR3 than on the fixed-latency
+backend (and resid 976 faster). DRAM row-buffer hits beating a flat fixed
+latency is expected, but it means "DDR3 ≥ fixed" is not a per-class invariant.
+
+**Risk #3 (KV read growth) — VERDICT: it materialized, and it is negligible.**
+The plan asked for a measurement, not a projection. Analytically, B = 16 at
+T_cur = 65 reads 12 layers × 2 × 12 heads × 65 × 64 × 16 = **19,169,280 B
+(18.28 MiB)** of cached K/V per step against **117.84 MiB** of weights — 15.5%.
+The measurement isolates its cost cleanly, because KV reads live entirely in the
+attention class: that class's DDR3-over-fixed penalty is **+34,629 cycles/step
+at B = 1 and +254,594 at B = 16**, so the batching-attributable KV term is
+**+219,965 cycles/step = 0.80% of the B = 16 step**. Per *stream* the penalty
+falls (34,629 → 15,912), i.e. the batched reads get better DRAM locality, not
+worse. The reason 15.5% more traffic costs under 1% more time is the Phase-2
+diagnostic: attention runs at 0.82 IPC with 62% scalar-MUL occupancy, so its
+DRAM traffic hides under MAC work. **KV growth does not add materially to the
+floor at B ≤ 16.** The full-trace runs confirm it end to end, where KV reads
+grow to 26.72 MiB/step by T_cur = 95: averaged over all 31 steps the attention
+class is 10,715,114 on DDR3 vs 10,477,036 fixed, **+238,078 cycles/step =
+0.85% of the DDR3 step** — the same sub-1% verdict, sustained across the entire
+generation rather than sampled at one T_cur.
+
+**`lmC` argmax footprint (Phase-0 audit watch-item) — confirmed absent from
+simulated cycles.** The per-stream argmax is a host loop over
+`FlatMemory::read32` (`gpt2_decode_batch.h` § per-stream argmax, and
+`gpt2_decode_prefill.h::argmax_true_vocab`), executed outside any `do_launch`,
+so the 3.2 MB/step read at B = 16 is functional-model traffic that the timing
+model never sees. Empirically confirmed: the matmul class — which contains the
+lm_head launch that writes `lmC` — is the same integer at every B on both
+backends (8,465,604 fixed / 13,387,247 DDR3). Nothing of the 16× argmax
+footprint appears. **It is a host-harness cost only, exactly as predicted.**
+
+**Where decode stands now.** Class shares at B = 16, fixed backend, averaged
+over the full 32-token trace (not the T_cur = 65 snapshot):
+
+| rank | class | mean cycles/step | share | character |
+|---|---|---|---|---|
+| 1 | attention | 10,477,036 | **45.9%** | compute-bound scalar MACs; the ONLY class that grows with T_cur |
+| 2 | matmul | 8,465,604 | 37.1% | B- and T-invariant; on DDR3 becomes 13.39M and IS the weight-streaming floor |
+| 3 | epilog (requant) | 2,440,327 | 10.7% | B-dependent, T-invariant; the Phase-1 overshoot, still untouched |
+| 4 | LN | 892,414 | 3.9% | |
+| 5 | resid | 557,491 | 2.4% | |
+
+On DDR3 the top two swap, over the same full trace: matmul 13,387,247 (47.7%)
+ahead of attention 10,715,114 (38.1%), then epilog 2,477,661 (8.8%), LN 925,962
+(3.3%), resid 582,288 (2.1%).
+
+Ranked remaining bottlenecks:
+
+1. **Attention scalar MACs (fixed backend's #1, 45.9%).** Unchanged conclusion
+   from Phase 2 — cutting it means cutting scalar multiplies (packed SIMD, or a
+   tensor-core formulation of the 1×64 · 64×T_cur dots). Hardware/ISA, out of
+   scope. Phase 3 adds one fact: this class also owns 100% of the trace-length
+   growth, so its share rises as generations get longer. At T_cur = 95 it is
+   already 10.9M of a 23.5M step (46.5%).
+2. **The weight stream (DDR3's #1, 48.9%).** At the floor and B-invariant;
+   batching is the only software lever and it has been fully taken. Past this,
+   faster DRAM or larger B (needs M = 32/64 tiles, which attention cost makes
+   unattractive).
+3. **Launch serialization between classes.** New from Phase 3: it is what turns
+   the DDR3 weight stall into +4.92M of step time instead of overlapped time.
+   Worth ~5M cycles/step at B = 16 if it could be hidden.
+4. **Epilog/requant, 2.44M/step (10.7%).** The Phase-1 overshoot, called out in
+   Phase 2's standing observations and still not looked at. Cheapest unexplored
+   software item on the list.
+
+**Updating the plan's opening thesis against what was achieved.** The thesis
+targeted **~110 aggregate tok/s at B = 16 (fixed)** from a 14.8 tok/s baseline,
+with per-stream step latency growing only ~2×. Delivered: **108.51 tok/s at the
+T_cur = 65 snapshot (−1.4% vs target) and 105.11 tok/s over the honest full
+32-token trace (−4.4% vs target)**, at 2.248× per-stream latency (vs ~2.1×
+projected). The DDR3 side targeted ~100+ tok/s and delivered **87.68 at the
+snapshot, 85.44 over the full trace (−15%)**. Every
+individual mechanism the thesis rested on was confirmed exactly — matmul
+invariant in B (to the integer), weight traffic amortized to 837k cycles/token
+against a projected ~900k, KV growth measured and negligible — and the misses
+are all in the classes the thesis did not model: elementwise growth (Phase 1,
+−7%), attention's irreducible per-stream MACs (Phase 2, which is why ~150 tok/s
+was never reachable), trace-length growth (Phase 3, −3.1%), and cross-class
+serialization on DDR3 (Phase 3, −12%). **The lever worked; the accounting around
+it was optimistic in four separate places.**
+
 ## Measured expectations (report, don't promise)
 
 From the 2026-07-26 measurements: matmul 8.48M/step invariant; attention
