@@ -192,8 +192,19 @@ void LoadGatherBufferFile::commit() {
     // complete buffer by the arbiter or the trace path (both read committed
     // state). LDST reserves no writeback-bitmap slot, so no scheduler-side
     // reservation has to be reconciled.
+    //
+    // The scan itself reads buffers_.next() — the CONST staged accessor — and
+    // reaches for next_mut() only inside the x0-drop branch that actually
+    // writes. next_mut() marks the register dirty unconditionally (it hands
+    // out a mutable reference and cannot tell), so scanning through it would
+    // pin this ~1.5 KB vector dirty on every cycle of every run and defeat
+    // the seed/commit skip; see resources/timing_discipline.md § The
+    // dirty-flag skip. Writing an entry does not disturb the remaining reads:
+    // the drop only ever touches the entry just examined.
     bool any_full = false;
-    for (auto& buf : buffers_.next_mut()) {
+    const std::size_t num_buffers = buffers_.next().size();
+    for (std::size_t w = 0; w < num_buffers; ++w) {
+        const auto& buf = buffers_.next()[w];
         // Completion is filled_count == popcount(expected_mask) (§2.6), not
         // filled_count == WARP_SIZE: a divergent load's inactive lanes never
         // receive a fill, so gating on WARP_SIZE would hang the warp forever.
@@ -204,9 +215,10 @@ void LoadGatherBufferFile::commit() {
             continue;
         }
         if (buf.dest_reg == 0) {
-            buf.busy = false;
-            buf.slot_valid.fill(false);
-            buf.filled_count = 0;
+            auto& dropped = buffers_.next_mut()[w];
+            dropped.busy = false;
+            dropped.slot_valid.fill(false);
+            dropped.filled_count = 0;
             stats_.loads_dropped_x0++;
             continue;
         }

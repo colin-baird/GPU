@@ -275,6 +275,20 @@ Two rules follow for anyone writing a stage:
    reason; spelled the other way they cost ~15 GB of pointless copying on one
    GPT-2 block.
 
+One deliberate non-application: the fixed-latency units (ALU, MULTIPLY, SFU)
+open `evaluate()` with an unconditional `result_buffer_.set_next(WritebackEntry{})`,
+which arms the register every cycle. It is NOT guarded on
+`result_buffer_.next().valid`, because those units set `wb.valid = writes_back`
+while populating every other field regardless — an op with `rd == 0` leaves the
+slot invalid but fully populated, so a guard keyed on `valid` would stop
+scrubbing fields that the unconditional write currently clears. The write is
+serving as those units' seed (the ALU has no `seed_next()` at all), and making
+it skippable means restructuring the fill path to leave the slot either
+all-default or fully valid. Measured worth: ~1.4 GB per GPT-2 block, about 6%
+of the post-skip copy traffic — not enough to justify the change. The right
+long-term home for these slots is `PulseReg<T>`, whose semantics they are
+hand-rolling.
+
 The invariant is checkable rather than merely asserted by review: configure
 with `-DGPU_SIM_REG_VERIFY=ON` (plus assertions enabled) and every clean
 `seed()`/`commit()` compares the two slots and aborts on a mismatch. Running

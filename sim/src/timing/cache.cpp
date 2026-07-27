@@ -611,15 +611,33 @@ void L1Cache::evaluate() {
     // set_next(current()) instead would mark the register dirty every cycle
     // and defeat that -- for tags_ / outstanding_writes_ that self-seed alone
     // was 15 GB of pointless copying on one GPT-2 block.
+    //
+    // Each clear is guarded on the flag already being set. next_mut() marks
+    // the register dirty whether or not the assignment changes anything, so
+    // an unguarded `.valid = false` on an already-invalid event would copy
+    // the whole struct every cycle for nothing (these four fire on well under
+    // 1% of cycles). Guarding is exact rather than approximate here: when the
+    // flag is already clear the staged and committed structs are identical
+    // byte-for-byte, so the skipped commit latches the same value the copy
+    // would have.
     last_miss_event_.seed();
-    last_miss_event_.next_mut().valid = false;
+    if (last_miss_event_.next().valid) {
+        last_miss_event_.next_mut().valid = false;
+    }
     last_fill_event_.seed();
-    last_fill_event_.next_mut().valid = false;
-    last_fill_event_.next_mut().deferred = false;
+    if (last_fill_event_.next().valid || last_fill_event_.next().deferred) {
+        auto& fill_ev = last_fill_event_.next_mut();
+        fill_ev.valid = false;
+        fill_ev.deferred = false;
+    }
     last_drain_event_.seed();
-    last_drain_event_.next_mut().valid = false;
+    if (last_drain_event_.next().valid) {
+        last_drain_event_.next_mut().valid = false;
+    }
     last_pin_stall_event_.seed();
-    last_pin_stall_event_.next_mut().valid = false;
+    if (last_pin_stall_event_.next().valid) {
+        last_pin_stall_event_.next_mut().valid = false;
+    }
     pending_fill_.seed();
     // REGISTERED tag array: seed next from current so an un-touched set
     // carries forward; complete_fill / drain_secondary_chain_head write
