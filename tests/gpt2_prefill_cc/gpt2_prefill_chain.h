@@ -82,6 +82,9 @@ struct Options {
     // MM_WARP_SPEC is a fixed 1-steering + 7-fleet shape, so it is valid only
     // at num_warps == 8 (the caller SKIPs otherwise).
     bool wspec_matmul = false;
+    // Explicit opt-out for real mode's shape-aware default (see the
+    // resolve step at the end of parse_options).
+    bool no_wspec_matmul = false;
     uint32_t num_warps = MAX_WARPS;
     uint64_t max_cycles = 200'000'000;
     std::string memory_backend = "fixed";
@@ -98,7 +101,7 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             std::cerr << "Usage: " << argv[0]
                       << " [--real] [--num-warps=N] [--max-cycles=N]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n"
-                      << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul]\n";
+                      << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul] [--no-wspec-matmul]\n";
             std::exit(0);
         } else if (arg == "--real") {
             o.real_mode = true;
@@ -106,6 +109,8 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             o.shadow_matmul = true;
         } else if (arg == "--wspec-matmul") {
             o.wspec_matmul = true;
+        } else if (arg == "--no-wspec-matmul") {
+            o.no_wspec_matmul = true;
         } else if (arg.rfind("--num-warps=", 0) == 0) {
             o.num_warps = static_cast<uint32_t>(std::stoul(arg.substr(12), nullptr, 0));
         } else if (arg.rfind("--max-cycles=", 0) == 0) {
@@ -130,6 +135,21 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
     if (o.shadow_matmul && o.wspec_matmul) {
         throw std::invalid_argument(
             "--shadow-matmul and --wspec-matmul are mutually exclusive execution shapes");
+    }
+    // SHAPE-AWARE DEFAULT (project-plans/solely-steering-stork.md Phase 3):
+    // real mode's M=64/K=768 projections measured -13.7%/layer under the
+    // warp-specialized fused matmuls (real prefill 48.115M -> 43.756M,
+    // bit-exact), so --real at 8 warps defaults to wspec; the synthetic
+    // chain's K=128 shapes sit BELOW the measured window boundary (+4.0%)
+    // and keep the data-parallel ELFs. --no-wspec-matmul restores the
+    // pre-stork real-mode chain (the A/B arm); --wspec-matmul still opts
+    // the synth chain in for its CI gate.
+    if (o.real_mode && o.num_warps == 8u && !o.no_wspec_matmul &&
+        !o.shadow_matmul) {
+        o.wspec_matmul = true;
+    }
+    if (o.no_wspec_matmul) {
+        o.wspec_matmul = false;
     }
     return o;
 }

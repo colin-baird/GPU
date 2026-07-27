@@ -280,6 +280,20 @@ bit-exactness is untouched.
   flipped; bench_compare-clean if flipped); real prefill argmax 262,
   0 logit mismatches.
 
+**Phase 3 result (2026-07-26): COMPLETE — FLIPPED, shape-aware.** Real
+12-layer prefill on the wspec fused chain: **43,756,084 cycles (219.4
+tok/s fixed)**, DDR3 **46,382,112 (~207 tok/s)** — −9.1% / −8.6% vs the
+48.115M / 50.77M baselines — both **bit-exact** (argmax 262, 0 logit
+mismatches); attention/LN/resid cycle-identical (clean attribution);
+lm_head untouched (keeps the 4-warp MT16 build). The flip is the
+shape-aware default in `parse_options`: `--real` at 8 warps selects the
+wspec ELFs; `--no-wspec-matmul` is the A/B opt-out; the synthetic chain
+keeps data-parallel builds per the measured K=128 boundary (+4.0%).
+The DDR3 result confirms Phase 1's latency-sweep prediction: the single
+issuer's deep FIFO backlog absorbs honest-memory latency (the win is
+larger, not smaller, relative to what the fixed backend's +2.4% classic
+boundary cost would suggest).
+
 ### Phase 4 — consolidation + closeout
 Consolidation review over the range; decide with the user whether
 MM_SHADOW_EPILOG variants retire (superseded) or stay as the A/B ablation;
