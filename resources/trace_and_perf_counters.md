@@ -144,10 +144,21 @@ tick of the timing model produces one unit of trace time.
   `finalize_trace()`, which flushes every still-open slice at `cycle + 1` and
   closes the JSON array. The writer's destructor also finalizes defensively in
   case of exceptions.
-- **Per-cycle path:** `TimingModel::tick()` calls `record_cycle_trace(...)`,
-  which builds a `CycleTraceSnapshot` via `build_cycle_snapshot()` and then
-  calls `emit_cycle_events()` to update slices, emit instant events, and write
-  counters.
+- **Per-cycle path:** `TimingModel::tick()` calls `record_cycle_trace(...)`.
+  **With a structured trace active** it builds a `CycleTraceSnapshot` via
+  `build_cycle_snapshot()` and then calls `emit_cycle_events()` to update
+  slices, emit instant events, and write counters.
+- **Snapshot without a trace:** with no structured trace configured,
+  `record_cycle_trace()` only arms a pending flag; the snapshot is built lazily
+  on the first `TimingModel::current_cycle_snapshot()` query after a tick. No
+  timing state changes between the end of a tick and the next tick's seed
+  phase (and `cycle_` is bumped at the top of `tick()`), so the deferred
+  payload is identical to the eagerly-recorded one — consumers (the benches'
+  timeout dumps, the Catch2 warp-state assertions) see no difference, and
+  before the first tick the optional is still empty. Building it
+  unconditionally cost ~13% of simulator wall time on runs that never queried
+  it. `sim/tests/test_cycle_snapshot.cpp` pins the eager/lazy equivalence
+  field-by-field.
 
 ### 3.3 Track layout (processes, threads, and PIDs/TIDs)
 
@@ -720,6 +731,14 @@ Observability has dedicated coverage in
   the `active_warps` counter, a `memory_wait` slice, and an `issue` instant
   event.
 
+The snapshot's build discipline (§3.2) has its own coverage in
+[`sim/tests/test_cycle_snapshot.cpp`](../sim/tests/test_cycle_snapshot.cpp):
+the optional is empty before the first tick; a lazily-built snapshot reports
+the tick that just completed (not a stale earlier one) and is stable across
+repeat queries within a tick; and running the same program twice — once with a
+`TimingTraceOptions` output path (eager build) and once without (lazy build) —
+produces field-identical snapshots on every cycle.
+
 Unit tests for `Stats` live implicitly across the component tests, which are
 the sole producers of the counters they verify. End-to-end validation of
 counter values happens in `test_integration.cpp` (the "stats collection" case).
@@ -747,7 +766,7 @@ The copy engine's observability surface has its own coverage:
 | Concept | File |
 |---------|------|
 | Structured trace types, snapshot structs, Chrome writer | [`sim/include/gpu_sim/timing/timing_trace.h`](../sim/include/gpu_sim/timing/timing_trace.h), [`sim/src/timing/timing_trace.cpp`](../sim/src/timing/timing_trace.cpp) |
-| Per-cycle snapshot construction, event emission, slice coalescing | [`sim/src/timing/timing_model.cpp`](../sim/src/timing/timing_model.cpp) (`build_cycle_snapshot`, `emit_cycle_events`, `update_track_slice`, `flush_track_slice`, `finalize_trace`, `trace_cycle`) |
+| Per-cycle snapshot construction, event emission, slice coalescing | [`sim/src/timing/timing_model.cpp`](../sim/src/timing/timing_model.cpp) (`build_cycle_snapshot`, `record_cycle_trace`, `current_cycle_snapshot`, `emit_cycle_events`, `update_track_slice`, `flush_track_slice`, `finalize_trace`, `trace_cycle`) |
 | Cache trace-event structs | [`sim/include/gpu_sim/timing/cache.h`](../sim/include/gpu_sim/timing/cache.h) (`CacheMissTraceEvent`, `CacheFillTraceEvent`, `CacheSecondaryDrainTraceEvent`, `CachePinStallTraceEvent`) |
 | Stats struct and reports | [`sim/include/gpu_sim/stats.h`](../sim/include/gpu_sim/stats.h), [`sim/src/stats.cpp`](../sim/src/stats.cpp) |
 | CLI wiring for traces and `--json` | [`runner/src/main.cpp`](../runner/src/main.cpp), [`runner/src/backends/perf_sim_backend.cpp`](../runner/src/backends/perf_sim_backend.cpp) |

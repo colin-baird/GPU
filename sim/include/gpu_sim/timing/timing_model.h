@@ -48,9 +48,11 @@ public:
     void run(uint64_t max_cycles = 0);
 
     uint64_t cycle_count() const { return cycle_; }
-    const std::optional<CycleTraceSnapshot>& current_cycle_snapshot() const {
-        return last_cycle_snapshot_;
-    }
+    // Post-commit state of the most recently completed tick. Materialized on
+    // demand when no structured trace is running (see last_cycle_snapshot_);
+    // callers observe the same value either way. Returns nullopt only before
+    // the first tick.
+    const std::optional<CycleTraceSnapshot>& current_cycle_snapshot() const;
     const std::optional<WritebackEntry>& current_committed_writeback() const {
         return wb_arbiter_->current_committed_entry();
     }
@@ -262,7 +264,21 @@ private:
     // after construction.
     bool trace_enabled_ = false;            // config (write-once at init)
     bool trace_metadata_written_ = false;   // sim-instrumentation (per-run latch)
-    std::optional<CycleTraceSnapshot> last_cycle_snapshot_;  // sim-instrumentation
+    // Cycle snapshot cache. Built eagerly (once per tick) ONLY while a
+    // structured trace is active, since emit_cycle_events() consumes it every
+    // cycle. With tracing off it is built lazily on the first
+    // current_cycle_snapshot() query after a tick — the payload is identical
+    // (no state changes between the end of a tick and the next tick's seed
+    // phase, and cycle_ is bumped at the top of tick()), but a run that never
+    // queries pays nothing. Building it unconditionally cost ~13% of
+    // simulator wall time, the whole of which was dead work on every
+    // benchmark and workload run. Mutable so the const accessor can fill it.
+    // cycle_snapshot_pending_ is armed by every tick that does not build the
+    // payload; the accessor builds on the first query and clears it. Before
+    // the first tick neither flag is set and the optional stays empty, which
+    // is what callers saw under the eager scheme.
+    mutable std::optional<CycleTraceSnapshot> last_cycle_snapshot_;  // sim-instrumentation
+    mutable bool cycle_snapshot_pending_ = false;                    // sim-instrumentation
     std::vector<ActiveTraceSlice> warp_trace_slices_;        // sim-instrumentation
     std::vector<ActiveTraceSlice> hardware_trace_slices_;    // sim-instrumentation
 

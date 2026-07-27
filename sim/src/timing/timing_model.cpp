@@ -1432,10 +1432,27 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
 }
 
 void TimingModel::record_cycle_trace(bool panic_triggered) {
-    last_cycle_snapshot_ = build_cycle_snapshot();
-    if (structured_trace_) {
-        emit_cycle_events(*last_cycle_snapshot_, panic_triggered);
+    // Only the structured trace needs the snapshot on every cycle. Otherwise
+    // just arm the lazy build: nothing mutates timing state between here and
+    // the next tick's seed phase, so a snapshot materialized at query time is
+    // byte-identical to one built here — and a run whose snapshot is never
+    // queried (every benchmark that completes, the whole workload suite) skips
+    // the per-cycle scan entirely.
+    if (structured_trace_ == nullptr) {
+        cycle_snapshot_pending_ = true;
+        return;
     }
+    last_cycle_snapshot_ = build_cycle_snapshot();
+    cycle_snapshot_pending_ = false;
+    emit_cycle_events(*last_cycle_snapshot_, panic_triggered);
+}
+
+const std::optional<CycleTraceSnapshot>& TimingModel::current_cycle_snapshot() const {
+    if (cycle_snapshot_pending_) {
+        last_cycle_snapshot_ = build_cycle_snapshot();
+        cycle_snapshot_pending_ = false;
+    }
+    return last_cycle_snapshot_;
 }
 
 void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool panic_triggered) {
