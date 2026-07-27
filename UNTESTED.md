@@ -56,3 +56,10 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** the assert's *passing* side is exercised by every kernel link; the *failing* side (a kernel whose .bss grows into the reserved 7 KB) has no negative link test — CTest has no expect-link-failure harness. Priority low: the assert is declarative and fires loudly at build time.
 - **Commit:** (stage A of project-plans/evenly-lining-egret.md)
 
+
+### Fused MM_WARP_SPEC variants lack standalone real-K CTests
+- **Date:** 2026-07-26
+- **Commit:** (stork Phase 2)
+- **What changed:** matmul_fused_{plain,gelu,resid}_wspec ELFs are CI-gated only via the synthetic prefill chain (K=128) plus a scratchpad A/B harness at the real K=768 shapes (all outputs byte-identical to the default fused builds, not committed).
+- **Why untested:** matmul_shared_cc_bench has no fused-mode path — a pre-existing gap shared with the egret fused-shadow variants; a fused-capable bench mode is a test-author item.
+- **Test priority:** medium (real-mode prefill CTest covers the composition end-to-end once Phase 3 lands)

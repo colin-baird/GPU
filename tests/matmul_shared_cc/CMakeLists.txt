@@ -136,8 +136,10 @@ endif()
 # order, all CPWAIT/TWAIT -- while warps 1..7 drain the PREVIOUS TMEM parity's
 # epilog inside the array's compute window, synchronized by one all-warp
 # BARRIER per SM tile. Requires num_warps == 8 (--wspec enforces the fixed
-# 64x128 tile rule: M % 64 == 0, N % 128 == 0, K % 64 == 0). Classic (raw
-# int32) epilog only in this phase.
+# 64x128 tile rule: M % 64 == 0, N % 128 == 0, K % 64 == 0). This ELF is the
+# CLASSIC (raw int32) epilog; the FUSED fleet epilogs (MM_FUSE 1/2/3, where the
+# shape actually pays off) build in tests/gpt2_prefill_cc/ alongside the other
+# fused variants and are gated by gpt2_prefill_cc_synth_wspec.
 add_gpu_kernel(matmul_shared_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}

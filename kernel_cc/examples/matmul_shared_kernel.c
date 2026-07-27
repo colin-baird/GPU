@@ -311,15 +311,37 @@
  * round-1 descriptors sooner. The total TMEMZ work is unchanged from the
  * data-parallel form (8 warps x 32 rows = the same 256 rows per SM tile).
  *
+ * THE FUSED FLEET (MM_WARP_SPEC x MM_FUSE 1/2/3). The whole point of the shape
+ * is to run the REQUANT/GELU/RESIDUAL epilog — not the raw int32 store — inside
+ * the array window, so the fleet drives mm_epilog_fused unchanged: same
+ * MMF_ONE row bodies, same per-column bias/M contract, same output bytes. Two
+ * things differ from the data-parallel form, both because a fleet warp owns no
+ * tensor op:
+ *   - MM_EPILOG_DRAIN compiles out. A fleet warp's outstanding-tensor counter
+ *     is provably zero; the per-tile BARRIER is the whole ordering story.
+ *   - The epilog's opening per-column bias/M DRAM loads no longer ride that
+ *     drain, so their miss sits at the head of the fleet's post-barrier work.
+ *     PREFETCHING them one barrier early (touch the lines before arriving, let
+ *     the fills run under the barrier wait) was implemented and MEASURED: it
+ *     buys −0.04% (qkv) / −0.09% (proj) and COSTS +0.35% (fc1) / +0.10% (fc2)
+ *     — a net loss, because the ~1..5k extra issued instructions are real while
+ *     the latency they hide is not on the binding path (the fleet finishes well
+ *     inside the array window; the residual tile-boundary cost is transport and
+ *     MUL contention, not the fleet's own critical path). So the loads stay
+ *     exactly where mm_epilog_fused already puts them.
+ * The fleet's `ep_base` argument is arg2 in both forms: the raw C base when
+ * !MM_FUSE, the param-block base when MM_FUSE (matmul_fused_params.h).
+ *
  * COMPOSITION. MM_WARP_SPEC=1 is a distinct execution shape, not a modifier:
  * it requires num_warps == 8 (1 steering + 7 fleet, host-enforced) and is
  * mutually exclusive with MM_MT16, MM_SIMT_STAGE and MM_SHADOW_EPILOG (static
- * #error). MM_FUSE stays 0 in this phase — the fused fleet epilogs are Phase 2
- * of project-plans/solely-steering-stork.md. At MM_WARP_SPEC=0 every byte of
- * the emitted .text is unchanged (CI-diffed against the six shipping variants).
- * The one structural asymmetry to know about: 8 sub-tiles over 7 fleet warps
- * means warp 1 drains two and warps 2..7 one each, so the fleet's critical path
- * is 2 sub-tiles; the split-ratio knob is Phase 2's business.
+ * #error). It DOES compose with every MM_FUSE mode. At MM_WARP_SPEC=0 every
+ * byte of the emitted .text is unchanged (CI-diffed against the twelve shipping
+ * non-wspec variants). The one structural asymmetry to know about: 8 sub-tiles
+ * over 7 fleet warps means warp 1 drains two and warps 2..7 one each, so the
+ * fleet's critical path is 2 sub-tiles. Blending the steering warp into the
+ * drain (8 shares over 8 warps) was measured and REJECTED — see the
+ * ROLE-BLENDING note above mm_ws_steer.
  *
  * Host-side validation (matmul_shared_cc_bench.cpp) guarantees:
  *   num_warps in {1,2,3,4,8},  M % (32*m_bands) == 0,
@@ -392,9 +414,6 @@
 #endif
 #if MM_WARP_SPEC && (MM_MT16 || MM_SIMT_STAGE || MM_SHADOW_EPILOG)
 #error "MM_WARP_SPEC is a distinct execution shape: it composes with none of MM_MT16 / MM_SIMT_STAGE / MM_SHADOW_EPILOG"
-#endif
-#if MM_WARP_SPEC && MM_FUSE
-#error "MM_WARP_SPEC currently supports only the classic MM_FUSE=0 epilog (Phase 2 adds the fused fleet epilogs)"
 #endif
 #if MM_FUSE
 #include "matmul_fused_params.h"
@@ -797,7 +816,14 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
  * keeps streaming the next tile. On the FINAL tile nothing new is enqueued, so
  * the caller issues a full gpu_twait() before the call and this threshold is
  * trivially already met. */
-#if MM_SHADOW_EPILOG
+/* Under MM_WARP_SPEC the epilog is the FLEET's, and a fleet warp issues no
+ * TMMA/TMEMZ/TMEMLD at all: its own outstanding-tensor counter is provably
+ * zero, so the drain is a no-op and compiles out. The ordering against the
+ * STEERING warp's writes is the per-tile BARRIER (spec 2.5/7.1's cross-warp
+ * TWAIT -> BARRIER -> TMEMRD idiom), not a per-warp wait. */
+#if MM_WARP_SPEC
+#define MM_EPILOG_DRAIN() do { } while (0)
+#elif MM_SHADOW_EPILOG
 #define MM_SHADOW_GROUP (MM_TMMA_BATCH + MM_PAR_ROWS)
 #define MM_EPILOG_DRAIN() gpu_twait_group(MM_SHADOW_GROUP)
 #else
@@ -977,7 +1003,10 @@ GPU_NOINLINE int32_t mmf_resid16(int32_t a, int32_t mcol, uint32_t sa,
 /* Fused epilog for the warp's sub-tile: (row0, col0) is the sub-tile origin in
  * the output, n the row stride. Opens its per-column bias/M loads FIRST, then
  * MM_EPILOG_DRAIN()s the warp's last TMMA batch just before the first TMEMRD,
- * so those DRAM loads ride the drain window. */
+ * so those DRAM loads ride the drain window. Under MM_WARP_SPEC the drain
+ * compiles out (a fleet warp has nothing outstanding); the loads stay here
+ * anyway — see the fused-fleet note in the file header for the measurement
+ * that rejected prefetching them across the per-tile barrier. */
 GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
                                   uint32_t n, uint32_t m_pack) {
     const uint32_t sa = (m_pack >> MMF_SHIFT_A_LSB) & MMF_SHIFT_MASK;
@@ -1263,18 +1292,41 @@ GPU_NOINLINE void mm_ws_issue_round(uint32_t a_cur, uint32_t b_cur,
     MM_WS_MRG(a_cur + 6144u, b_cur, 144);
 }
 
-/* Fleet epilog for one 32-row sub-tile at the currently latched base. No
- * MM_EPILOG_DRAIN: a fleet warp issues no TMMA/TMEMZ/TMEMLD, so its own
- * outstanding-tensor counter is always zero and a TWAIT would be a proven
- * no-op —
- * the ordering against the STEERING warp's writes is the per-tile barrier. */
-GPU_NOINLINE void mm_ws_epilog(uint32_t c_ptr, uint32_t c_row_stride) {
-    MM_EPILOG_ALL32(c_ptr, c_row_stride);
-}
+/* One fleet sub-tile's epilog, named against the currently latched TMEM base.
+ * Sub-tile S = m_band*4 + nb of the SM tile at (m_row, n_col), so its output
+ * origin is (m_row + 32*(S>>2), n_col + 32*(S&3)). A macro rather than a
+ * helper so the classic and fused forms share the fleet loop verbatim while
+ * each names only the state it needs from the enclosing scope. */
+#if MM_FUSE
+#define MM_WS_EPILOG(S)                                                       \
+    mm_epilog_fused(ep_base, m_row + (((S) >> 2) << 5),                       \
+                    n_col + (((S) & 3u) << 5), n, m_pack)
+#else
+#define MM_WS_EPILOG(S)                                                       \
+    mm_epilog(ep_base + ((m_row + (((S) >> 2) << 5)) * n + n_col +            \
+                         (((S) & 3u) << 5) + lane) * 4u, n << 2)
+#endif
 
 /* THE STEERING WARP (warp 0). Owns every descriptor, every TMEM write and
  * every wait of every SM tile; runs no epilog. Its barrier is the LAST thing
- * in each tile iteration. */
+ * in each tile iteration.
+ *
+ * ROLE BLENDING — MEASURED AND REJECTED (stork Phase 2). The obvious follow-on
+ * is to give warp 0 one sub-tile share too (8 over 8 instead of 8 over 7), so
+ * the fleet's critical warp drains one sub-tile rather than two. It was built
+ * (previous tile's sub-tile 7, prev coords derived from the walk, drained just
+ * ahead of the tile's gpu_twait) and it LOSES on every projection shape:
+ *   qkv 547,314 -> 566,474 (+3.5%)   proj 223,570 -> 252,409 (+12.9%)
+ *   fc1 844,750 -> 973,942 (+15.3%)  fc2 666,684 ->  695,268 (+4.3%)
+ * The counter that names the mechanism is twait_stall_cycles, which collapses
+ * to 1,747 on all four shapes (from 31,436 / 10,489 / 41,574 / 10,622): warp 0
+ * spends the array-drain window running an epilog instead of waiting, so the
+ * drain stops overlapping anything and the epilog lands on the tile boundary
+ * SERIALLY. The premise was wrong — the fleet is not the critical path here.
+ * Its two-sub-tile warp finishes well inside the array window (the residual
+ * per-tile cost is transport and MUL contention, not fleet latency), so taking
+ * work off it buys nothing while putting a whole sub-tile on the steering
+ * warp's serial tail costs the full epilog minus the drain it displaced. */
 GPU_NOINLINE void mm_ws_steer(uint32_t a_base, uint32_t b_base,
                               uint32_t m, uint32_t n, uint32_t k) {
     /* Continuity-phase advance amounts, exactly as in the data-parallel walk:
@@ -1379,12 +1431,21 @@ GPU_NOINLINE void mm_ws_steer(uint32_t a_base, uint32_t b_base,
  * FIRST thing in each tile iteration, so barrier k separates "steering
  * finished tile k" from "fleet drains tile k" and both roles execute exactly
  * one barrier per (m_row, n_col) iteration. The final tile's epilog runs after
- * the last barrier, unpartnered. */
-GPU_NOINLINE void mm_ws_fleet(uint32_t c_base, uint32_t m, uint32_t n) {
+ * the last barrier, unpartnered. `ep_base` is the raw int32 C base in the
+ * classic form and the fused param-block base in the MM_FUSE forms (arg2 in
+ * both cases, matmul_fused_params.h); `m_pack` carries the packed shift
+ * amounts the fused epilog re-derives (unused, and unpassed, when !MM_FUSE). */
+GPU_NOINLINE void mm_ws_fleet(uint32_t ep_base, uint32_t m, uint32_t n
+#if MM_FUSE
+                              , uint32_t m_pack
+#endif
+                              ) {
     /* Sub-tile share: 8 sub-tiles over 7 fleet warps by the stride-7 partition
      * — warp 1 takes s = 0 and 7, warps 2..7 take s = 1..6. Warp-uniform. */
     const uint32_t wf = gpu_warp_id() - 1u;
+#if !MM_FUSE
     const uint32_t lane = gpu_lane_id();
+#endif
     uint32_t qpar = 0u;
 
     for (uint32_t m_row = 0u; m_row < m; m_row += MM_WS_TILE_M) {
@@ -1393,26 +1454,35 @@ GPU_NOINLINE void mm_ws_fleet(uint32_t c_base, uint32_t m, uint32_t n) {
             for (uint32_t s = wf; s < 8u; s += 7u) {
                 /* Sub-tile s = m_band*4 + nb of parity qpar>>3. */
                 mm_set_tmem_base_q(qpar + s);
-                mm_ws_epilog(c_base +
-                                 ((m_row + ((s >> 2) << 5)) * n + n_col +
-                                  ((s & 3u) << 5) + lane) * 4u,
-                             n << 2);
+                MM_WS_EPILOG(s);
             }
             qpar ^= 8u;
         }
     }
 }
+#undef MM_WS_EPILOG
 
 int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                 uint32_t m_a, uint32_t n_a, uint32_t k_a) {
+    /* Fused modes pack M | sA<<16 | sB<<24 into arg3; the walk uses the
+     * unpacked M and the fleet re-derives the shifts from the packed word. */
+#if MM_FUSE
+    const uint32_t m = m_a & MMF_M_MASK;
+#else
+    const uint32_t m = m_a;
+#endif
     /* The ONE role branch. It reads only CSR 0xC00 (warp id), which the
      * divergence pass classifies as a warp-uniform taint source, so it is
      * pruned: no SETRPC brackets it and both role bodies — with their
      * BARRIER/TMEMBASE/TMMA full-active-mask requirements — run unarmed. */
     if (gpu_warp_id() == 0u) {
-        mm_ws_steer(a_base_a, b_base_a, m_a, n_a, k_a);
+        mm_ws_steer(a_base_a, b_base_a, m, n_a, k_a);
     } else {
-        mm_ws_fleet(c_base_a, m_a, n_a);
+        mm_ws_fleet(c_base_a, m, n_a
+#if MM_FUSE
+                    , m_a
+#endif
+                    );
     }
     return 0;
 }

@@ -1172,6 +1172,36 @@ absorbs `CPWAIT` stalls that eight shallow per-warp backlogs cannot. The lesson
 is the general one: warp specialization pays for the *work you move into the
 window*, so measure the epilog's size before adopting it.
 
+**Measured (2026-07-26), FUSED epilogs, `MM_FUSE=1/2/3` — the payoff case.**
+Give the fleet a *real* epilog (per-column requant, the GELU chain, the int16
+residual carry) and the same restructure wins on every GPT-2 projection shape
+at `M=64`: qkv `2304×768` 585,804 → 547,338; proj `768×768` 274,647 → 223,594;
+fc1 `3072×768` 1,064,378 → 844,774; fc2 `768×3072` 719,424 → 666,708 cycles —
+**31 / 43 / 49 / 44%** of the epilog's added wall time recovered (44.5%
+aggregated over one layer). The kernel change is almost nothing: the fleet
+calls the *unmodified* fused epilog helper, and the only edit is that its
+`gpu_twait()` drain compiles out (a warp that issues no tensor op has nothing
+outstanding, and the per-tile barrier already orders it against the steering
+warp). Three practical notes fall out of the measurement:
+
+- **The window, not the fleet, is the constraint.** The gain is bounded by how
+  much array time the tile has. At `K=768` (12 rounds ≈ 24.6k array cycles per
+  tile) a 32-row fused epilog fits; at `K=128` (2 rounds ≈ 4.1k) it does not,
+  and the warp-specialized build is **+4%**. Compute the ratio before adopting.
+- **Do not micro-optimize the fleet's latency.** Prefetching the epilog's
+  per-column `bias`/`M` lines one barrier early — the classic "hide the miss
+  under the barrier wait" move, and a real win in the data-parallel form where
+  those loads ride the `TWAIT` — measured −0.04%/−0.09% on two shapes and
+  +0.35%/+0.10% on the other two. The fleet has slack; the extra issued
+  instructions do not.
+- **Do not blend the roles.** Handing the steering warp an eighth epilog share
+  so the fleet's critical warp drains one sub-tile instead of two costs
+  **+3.5…+15.3%**. `twait_stall_cycles` names the mechanism: it collapses to
+  ~1.7k, i.e. the steering warp now spends the array-drain window running an
+  epilog, so the drain stops overlapping anything and the epilog lands on the
+  tile boundary serially. A specialized warp's idleness at the boundary is
+  *load-bearing*; filling it is not free.
+
 ### 3. Minimize register pressure — spills coalesce, but only if they qualify
 
 A compiler spill writes `sw reg, off(sp)`. Each lane has its own 1 KB-apart

@@ -190,6 +190,86 @@ engine counters / mul+sfu busy.
   packed-SIMD (shrinks the fleet's stream) and the 2-compute-warp +
   grouped-barrier contingency. No silent tuning.
 
+**Phase 2 result (2026-07-26): COMPLETE — pause point CLEARED (aggregate
+recovery 44.5% of window (a) / 42.6% of window (b), A-reuse 87.5% vs the 57.9%
+nw=8 baseline), toggle ships default-OFF pending Phase 3's flip decision.**
+MM_WARP_SPEC × MM_FUSE {1,2,3} landed: the fleet drives the *unmodified*
+`mm_epilog_fused` body; the only kernel edit is that `MM_EPILOG_DRAIN` compiles
+out under MM_WARP_SPEC (a fleet warp issues no tensor op, so its outstanding
+counter is provably zero and the per-tile BARRIER is the whole ordering story).
+The Phase-1 `#error` for FUSE is gone; the MT16/SIMT_STAGE/SHADOW `#error`
+stays (MT16 is a different SM-tile geometry, SIMT_STAGE a different staging
+mechanism, SHADOW a competing use of the second TMEM parity — none composes).
+
+**The verdict (fixed backend, standalone real GPT-2 projection shapes, M=64).**
+Window (a) = default-fused − default-classic; window (b) = default-fused − its
+array floor (`tensor_tile_cycles`); RECOVERY = default-fused − wspec-fused.
+
+| stage (mode) | N×K | classic | fused dflt | fused wspec | Δ | win (a) | win (b) | rec (a) | rec (b) |
+|---|---|---|---|---|---|---|---|---|---|
+| qkv (PLAIN) | 2304×768 | 461,455 | 585,804 | **547,338** | −6.6% | 124,349 | 135,020 | **30.9%** | **28.5%** |
+| proj (RESID) | 768×768 | 155,769 | 274,647 | **223,594** | −18.6% | 118,878 | 124,393 | 42.9% | 41.0% |
+| fc1 (GELU) | 3072×768 | 613,484 | 1,064,378 | **844,774** | −20.6% | 450,894 | 463,000 | 48.7% | 47.4% |
+| fc2 (RESID) | 768×3072 | 600,700 | 719,424 | **666,708** | −7.3% | 118,724 | 126,785 | 44.4% | 41.6% |
+| **layer Σ** | | 1,831,408 | 2,644,253 | **2,282,414** | −13.7% | 812,845 | 849,198 | **44.5%** | **42.6%** |
+
+Supporting counters (fused default → fused wspec): A-reuse 57.2–57.9% →
+**87.5%** on all four shapes (structural, ABOVE the nw=8 baseline — the second
+pause-point condition is satisfied, not merely survived); `twait` 264,151 →
+31,436 (qkv), 325,421 → 41,574 (fc1); `tensor_fifo_full_stall` −84% (qkv) /
+−90% (fc1); issued −32% (qkv) / −20% (fc1) / −39% (fc2);
+`tensor_outstanding_peak` 26 → 128 (the single issuer rides the FIFO gate, as
+in Phase 1); `tmemrd_hazard_violations` 0 everywhere. `tensor_tile_cycles` rises
+1–6% under wspec (450,784 → 463,296 on qkv) — the array is busy *longer* even
+at 87.5% reuse, which is the tile-boundary serialization Phase 1 isolated.
+
+**Report prominently: qkv is the borderline shape** — 30.9% on window (a) but
+**28.5% on window (b)**, i.e. it straddles the 30% pause-point line depending on
+which window definition is used. It is the shape with the *shortest* fused
+epilog (PLAIN, one requant) against a large N, so its epilog window is the
+smallest fraction of the launch. Per the pause point, no tuning was attempted
+past this; the two schedule experiments the phase called for were run, measured
+and reported below, and both were rejected on their numbers.
+
+**Experiment 1 — per-column bias/M scheduling (the Phase-1a placement finding's
+successor): REJECTED, kept as-is.** The fleet has no TWAIT for those DRAM loads
+to ride, so they were prefetched one barrier early (touch the lines before
+arriving at the per-tile barrier; BARRIER gates issue, not completion, so the
+fills run under the barrier wait). Measured warm vs no-warm: qkv 547,138 vs
+547,338 (−0.04%), proj 223,396 vs 223,594 (−0.09%), fc1 847,755 vs 844,774
+(**+0.35%**), fc2 667,390 vs 666,708 (**+0.10%**) — a net loss. Mechanism: the
+extra 0.9–4.6k issued instructions are real, the latency they hide is not on the
+binding path. The loads stay exactly where `mm_epilog_fused` already puts them.
+
+**Experiment 2 — steering-warp role blending (8 shares over 8 warps):
+REJECTED.** Built (warp 0 drains sub-tile 7 of the *previous* tile, prev coords
+derived from the walk, placed just ahead of the tile's `gpu_twait`; fleet share
+becomes exactly one sub-tile each). Measured, no-blend → blend: qkv 547,314 →
+566,474 (+3.5%), proj 223,570 → 252,409 (+12.9%), fc1 844,750 → 973,942
+(+15.3%), fc2 666,684 → 695,268 (+4.3%). The counter that names the mechanism
+is `twait_stall_cycles`, which collapses to **1,747 on all four shapes**: warp 0
+now spends the array-drain window running an epilog, so the drain stops
+overlapping anything and the epilog lands on the tile boundary *serially*. The
+plan's premise was wrong — the fleet is **not** the critical path (its
+two-sub-tile warp finishes inside the array window; the residual per-tile cost
+is memory-transport and MUL-unit contention). Non-blended ships.
+
+**The gain is a WINDOW effect and inverts when the window is too small.** On the
+synthetic-small chain (`K=128`: 2 rounds/tile ≈ 4.1k array cycles against ~18k
+of fused epilog) wspec is **+4.0%** end-to-end (938,376 → 976,069), per stage
+qkv +0.4%, proj +15.5%, fc1 +9.1%, fc2 +12.7%. Bit-exact, and reported here
+because it is the honest boundary of the result, not a defect.
+
+Gates: **ctest 147/147** (2 new: `gpt2_prefill_cc_synth_wspec` bit-exact vs the
+C++ golden, `_wspec_w2` correctly SKIPs the non-8-warp count); `MM_WARP_SPEC=0`
+`.text` byte-identical on all **twelve** non-wspec variants (objcopy+cmp);
+wspec-classic `.text` unchanged in size (3,148 B, content reordered only —
+`mm_ws_epilog` was folded into `mm_epilog` once the drain compiled out);
+fused wspec `.text` 4,084 / 4,540 / 5,192 B of 8,192 (the fattest bodies yet,
+and still *smaller* than the shadow fused variants at 5,200/5,656/6,308);
+REQUIRE_SPILL_INTERLEAVE clean on all three; zero SETRPC in the role bodies;
+hazard counters 0.
+
 ### Phase 3 — prefill integration + flip decision
 `--warp-spec` ELF selection through the prefill chain (the
 `--shadow-matmul` plumbing pattern); real 12-layer prefill bit-exact both

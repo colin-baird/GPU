@@ -113,6 +113,21 @@
 #ifndef MATMUL_MT16_SHADOW_ELF
 #define MATMUL_MT16_SHADOW_ELF "matmul_shared_mt16_shadow_cc_kernel.elf"
 #endif
+// MM_WARP_SPEC builds of the classic + three fused matmuls, selected by
+// --wspec-matmul (Options::wspec_matmul). Bit-identical results by contract;
+// only the role split, the schedule and the TMEM row map differ.
+#ifndef MATMUL_SHARED_WSPEC_ELF
+#define MATMUL_SHARED_WSPEC_ELF "matmul_shared_wspec_cc_kernel.elf"
+#endif
+#ifndef MATMUL_FUSED_PLAIN_WSPEC_ELF
+#define MATMUL_FUSED_PLAIN_WSPEC_ELF "matmul_fused_plain_wspec_cc_kernel.elf"
+#endif
+#ifndef MATMUL_FUSED_GELU_WSPEC_ELF
+#define MATMUL_FUSED_GELU_WSPEC_ELF "matmul_fused_gelu_wspec_cc_kernel.elf"
+#endif
+#ifndef MATMUL_FUSED_RESID_WSPEC_ELF
+#define MATMUL_FUSED_RESID_WSPEC_ELF "matmul_fused_resid_wspec_cc_kernel.elf"
+#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
 #endif
@@ -126,14 +141,33 @@ struct MatmulElfs {
     const char* fused_gelu;
     const char* fused_resid;
 };
-inline MatmulElfs matmul_elfs(bool shadow) {
-    if (shadow) {
+inline MatmulElfs matmul_elfs(const gpt2_chain::Options& opt) {
+    if (opt.shadow_matmul) {
         return {MATMUL_SHARED_SHADOW_ELF, MATMUL_MT16_SHADOW_ELF,
                 MATMUL_FUSED_PLAIN_SHADOW_ELF, MATMUL_FUSED_GELU_SHADOW_ELF,
                 MATMUL_FUSED_RESID_SHADOW_ELF};
     }
+    if (opt.wspec_matmul) {
+        // The narrow-M lm_head slot keeps the DEFAULT MM_MT16 build: real mode
+        // runs it as a 4-warp M=16 launch, and MM_WARP_SPEC is a fixed 8-warp
+        // shape with a 64-row SM tile, so the two are mutually exclusive by
+        // construction (the kernel enforces it with a static #error).
+        return {MATMUL_SHARED_WSPEC_ELF, MATMUL_MT16_ELF,
+                MATMUL_FUSED_PLAIN_WSPEC_ELF, MATMUL_FUSED_GELU_WSPEC_ELF,
+                MATMUL_FUSED_RESID_WSPEC_ELF};
+    }
     return {MATMUL_SHARED_ELF, MATMUL_MT16_ELF, MATMUL_FUSED_PLAIN_ELF,
             MATMUL_FUSED_GELU_ELF, MATMUL_FUSED_RESID_ELF};
+}
+
+// MM_WARP_SPEC is 1 steering warp + 7 epilog-fleet warps: the role split, the
+// 64x128 SM tile and the barrier-count invariant all assume exactly 8 resident
+// warps. SKIP rather than mis-run at any other count.
+inline bool wspec_warp_gate(const gpt2_chain::Options& opt) {
+    if (!opt.wspec_matmul || opt.num_warps == 8u) return true;
+    std::cout << "SKIP: --wspec-matmul requires --num-warps=8 (1 steering + 7 fleet); got "
+              << opt.num_warps << "\n";
+    return false;
 }
 } // namespace
 #ifndef GPT2_ARTIFACTS_DIR
@@ -234,7 +268,7 @@ int run_real(const Options& opt) {
     const BlockBufs bufs{kResidCur, kResid1, kPostLn, kQkvC, kQkv, kQHead, kKHead,
                          kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
                          kFc2C, kMlpOut, kAttnParams, kRqParams};
-    const MatmulElfs mm = matmul_elfs(opt.shadow_matmul);
+    const MatmulElfs mm = matmul_elfs(opt);
     const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
                          mm.fused_plain, mm.fused_gelu, mm.fused_resid};
@@ -592,7 +626,7 @@ int run_synth(const Options& opt) {
     const BlockDims dims{C, QKV_N, FF, T, NHEAD, HD};
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
-    const MatmulElfs mm = matmul_elfs(opt.shadow_matmul);
+    const MatmulElfs mm = matmul_elfs(opt);
     const ChainElfs elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF,
                          mm.fused_plain, mm.fused_gelu, mm.fused_resid};
@@ -679,6 +713,9 @@ int run_synth(const Options& opt) {
 int main(int argc, char* argv[]) {
     try {
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
+        if (!wspec_warp_gate(options)) {
+            return kExitSkip;
+        }
         if (options.real_mode) {
 #if defined(GPT2_HAVE_MANIFEST)
             return run_real(options);

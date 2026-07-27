@@ -73,6 +73,15 @@ struct Options {
     // parity (project-plans/deftly-shadowing-egret.md). Results must be
     // bit-identical to the default builds; only the schedule differs.
     bool shadow_matmul = false;
+    // Run the chain's matmul stages on the MM_WARP_SPEC builds: warp 0 steers
+    // the whole 64x128 SM tile (all descriptors, all TMEMZ/TMMA, all waits)
+    // while warps 1..7 run the fused writeback epilog of the PREVIOUS TMEM
+    // parity inside the array's compute window
+    // (project-plans/solely-steering-stork.md). Results must be bit-identical
+    // to the default builds; only the schedule and the TMEM map differ.
+    // MM_WARP_SPEC is a fixed 1-steering + 7-fleet shape, so it is valid only
+    // at num_warps == 8 (the caller SKIPs otherwise).
+    bool wspec_matmul = false;
     uint32_t num_warps = MAX_WARPS;
     uint64_t max_cycles = 200'000'000;
     std::string memory_backend = "fixed";
@@ -89,12 +98,14 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             std::cerr << "Usage: " << argv[0]
                       << " [--real] [--num-warps=N] [--max-cycles=N]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n"
-                      << "         [--artifacts-dir=<dir>] [--shadow-matmul]\n";
+                      << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul]\n";
             std::exit(0);
         } else if (arg == "--real") {
             o.real_mode = true;
         } else if (arg == "--shadow-matmul") {
             o.shadow_matmul = true;
+        } else if (arg == "--wspec-matmul") {
+            o.wspec_matmul = true;
         } else if (arg.rfind("--num-warps=", 0) == 0) {
             o.num_warps = static_cast<uint32_t>(std::stoul(arg.substr(12), nullptr, 0));
         } else if (arg.rfind("--max-cycles=", 0) == 0) {
@@ -115,6 +126,10 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
     if (!ok) {
         throw std::invalid_argument(
             "--num-warps must be in {1,2,3,4,8} (matmul_shared warp-grid constraint)");
+    }
+    if (o.shadow_matmul && o.wspec_matmul) {
+        throw std::invalid_argument(
+            "--shadow-matmul and --wspec-matmul are mutually exclusive execution shapes");
     }
     return o;
 }
@@ -237,11 +252,21 @@ inline bool do_launch(FunctionalModel& model, SimConfig& config, const std::stri
     const LaunchResult lr = run_launch(model, config, step);
     agg.add(lr, c);
     if (std::getenv("GPT2_STAGE_CYCLES") != nullptr) {
+        // The tensor-side counters are what the warp-specialization work is
+        // judged on (project-plans/solely-steering-stork.md): tile = the array
+        // floor, twait = warp time parked on the completion gate, a_reuse =
+        // the streamer's single-entry activation-buffer hit rate, fifo_full =
+        // issue blocked by orchestrator-FIFO occupancy.
+        const uint64_t hits = lr.stats.tensor_stage_a_reuse_hits;
+        const uint64_t fills = hits + lr.stats.tensor_stage_a_reuse_misses;
         std::cerr << "    [stage] " << stage << ": " << lr.cycles << " cyc, "
                   << lr.stats.total_instructions_issued << " issued, tile "
                   << lr.stats.tensor_tile_cycles << ", mul_busy "
                   << lr.stats.mul_stats.busy_cycles << ", sfu_busy "
-                  << lr.stats.sfu_stats.busy_cycles << "\n";
+                  << lr.stats.sfu_stats.busy_cycles << ", twait "
+                  << lr.stats.twait_stall_cycles << ", a_reuse " << hits << "/" << fills
+                  << ", fifo_full " << lr.stats.tensor_fifo_full_stall_cycles
+                  << ", peak " << lr.stats.tensor_outstanding_peak << "\n";
     }
     if (!lr.completed || lr.panicked) {
         std::cerr << "  stage '" << stage << "': kernel "
