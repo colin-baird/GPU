@@ -1,0 +1,176 @@
+# Batched decode streams (`widely-weaving-wren`)
+
+**Thesis.** Decode B independent token streams per step by making rows 0..B−1
+of the existing M-padded matmul A-staging buffers real — one stream's
+activation per row — so the five per-step matmul launches (already computing
+16 rows and discarding 15 post-MT16) produce B tokens for the same cycles and
+the same ~124 MB/step weight stream. Target: **~110 aggregate tok/s at B=16
+(fixed backend)** from the measured 2026-07-26 baseline of 10.11M cycles/token
+(~14.8 tok/s), with per-stream step latency growing only ~2×. This is the #1
+recorded decode lever past the DDR3 weight-streaming wall
+(`quietly-caching-heron` pause point 1; the 2026-07 bottleneck audit), and v1
+is **pure host-harness + DEFINES-rebuild work — zero new hardware, zero new
+kernel source in Phase 1**.
+
+**Why this shape (all inputs measured).**
+
+- Post-MT16, every decode matmul runs the `MM_MT16` build at 4 warps: 16 rows
+  computed, 1 useful. Per step: projections 5.81M + lm_head 2.67M = **8.48M
+  cycles — invariant for 1..16 streams**. Batching divides the per-token
+  matmul cost by B with literally no launch change.
+- The weight stream is the wall on honest DRAM: 15.05M cycles/step DDR3 vs
+  ~13.8M streaming floor (124 MB at ~9 B/cyc). B=16 amortizes it to
+  ~0.9M cycles/token — the only software route past the wall (faster DRAM is
+  the only hardware route; sub-M=16 row-masked TMMA is measured-superseded).
+- `attention_decode` is per-stream by construction (57.3k cyc × 12
+  layers = 0.69M/stream/step at T_cur=65, scalar-MUL-bound, tile 0) and
+  becomes the dominant class at B≥8. v1 loops it (zero kernel work); the
+  Phase-2 batched variant is the one piece of new device code in the plan.
+- Stream independence is exact: batch-1 semantics per stream, weights shared,
+  no cross-stream math anywhere. This gives a free, maximally strict
+  correctness gate (below) with **no new golden tooling**.
+
+## Proposed scope (defaults — confirm at kickoff)
+
+1. **Lockstep batching only**: all B streams at the same position (same
+   t_prev/t_cur every step). Continuous batching (ragged T_cur, streams
+   joining/leaving) is a NON-GOAL for v1; nothing here forecloses it, but it
+   pushes per-stream T_cur and masking into the attention kernel and a
+   scheduler into the harness.
+2. **B=16 is the design point** (fills the MT16 tile exactly). B is a runtime
+   harness parameter 1..16; B>16 (M=32/64 builds) is out — attention dominates
+   before the bigger tiles pay.
+3. **Greedy decoding per stream** (argmax), matching the existing benches.
+4. **Prefill stays per-stream sequential** through the existing best-arm chain
+   (B × 43.76M one-time). Batched prefill is a non-goal.
+5. **Real-mode CI shape**: identical-prompt independence gates (below) rather
+   than new multi-prompt goldens from `tools/gpt2_model.py`. Distinct-prompt
+   real traces are an optional Phase-3 extra, not a dependency.
+
+## The structure
+
+**Memory map (stream-major KV).** The pinned cache generalizes to B contiguous
+copies of the existing per-layer/per-head layout:
+`kv_base(s) = GPT2_KV_BASE + s * kv_stride` where `kv_stride` is the current
+single-stream footprint (12 layers × 2 × 12 heads × 96 × 64 = 2,654,208 B;
+B=16 ≈ 42.5 MB — fits the 512 MiB map with the ~124 MB weight residency).
+Attention addressing = existing offsets + stream base; append = B rows/head/
+layer. Activation staging: the existing [64][K] A-buffers hold rows 0..B−1
+live (one per stream); rows B..63 stay zero (same discipline as today's rows
+1..63 — the zeroing happens once at init and the row-targeted kernels never
+touch pad rows).
+
+**Per-step chain (`run_decode_step_batched`, lockstep).** Host embeds B fed
+tokens (B wte/wpe row gathers) → per layer: B-row LN → qkv matmul (MT16,
+UNCHANGED) → B-row requant → KV append ×B → attention (B launches v1 /
+1 launch v2) → proj → B-row resid → ln2 → fc1+GELU → fc2 → resid → ln_f →
+lm_head (MT16, UNCHANGED, all 16 rows now meaningful for B=16) → B host
+argmaxes → feed back.
+
+**Elementwise B-row variants.** `layernorm_full_t1` / `requant_epilog_*_t1` /
+`resid_add16_t1` are row-count DEFINES builds (`LN_TOKENS` / `RA_ROWS` / the
+requant row define); batched decode adds `=B` combos — the established
+pattern (the synth t1 combos in `tests/gpt2_decode_cc/CMakeLists.txt` are
+exactly this).
+
+**Correctness gates (the independence property).** A batched run's stream s
+must equal a batch-1 run of the same prompt bit-for-bit:
+- **Real gate A (identical prompts)**: B=16 copies of the study prompt →
+  every stream's per-step int32 logits row must equal the EXISTING
+  `decode_logits_i32.bin` golden exactly, all steps.
+- **Real gate B (spot independence)**: B=2, stream 0 = study prompt gated as
+  above; stream 1 = a shifted variant gated stream-vs-solo (run it batch-1 in
+  the same process, compare bit-exact).
+- **Synth CI (always-run)**: B∈{2,4} at d_model 128, same machinery vs the
+  C++ stage goldens per stream + cross-checked against B=1 runs.
+
+## Phases
+
+**Phase 0 — layout + audit (no behavior change).** Write
+`gpt2_decode_layout.h` stream-major extension (kv_stride, kv_base(s), budget
+constants) + the batched-buffer plan. Audit: (a) the three elementwise row
+defines accept arbitrary row counts ≤64 at both real and synth widths (build
+`=16` and `=4` combos, run their unit benches vs goldens); (b) DRAM budget
+table (weights + B×KV + B-row staging within 512 MiB); (c) confirm
+`attention_decode`'s SMEM peak is per-launch (stream-loop v1 adds none).
+*Gate:* audit table in this doc; `=B` ELF combos build and pass unit gates.
+
+**Phase 1 — batched lockstep harness (the bulk; host code only).**
+`run_decode_step_batched` in a shared header beside `gpt2_decode_step.h`
+(B=1 must reduce to the existing path — keep `run_decode_step` delegating or
+gated-identical); B-row elementwise launches; v1 attention = B launches with
+per-stream kv_base; per-stream argmax + feedback loop; sequential prefills
+filling per-stream caches via the existing harvest hook. New bench
+`gpt2_decode_batch_cc_bench`: synth CI (B=2/4, always-run, registered in
+`run_workload_benchmarks.sh`) + real gates A and B (SKIP 77 without
+weights/goldens). *Gate:* all independence gates bit-exact; perf snapshot
+(cycles/step, cycles/token, class split) recorded here. *Expectation to check:*
+step ≈ 8.48M + B×0.69M + elementwise(B) ≈ 21–22M at B=16 (~1.35M/token).
+
+**Phase 2 — batched attention kernel (the one new device-code piece;
+conditional on the Phase-1 profile, which is expected to show attention
+~50%).** `attention_decode` variant: one launch = one layer × all heads × all
+B streams (outer stream loop, warp-uniform stream indices from a launch arg,
+kv_base = base + s×stride; per-row math byte-identical). A/B vs the looped
+form — outputs must be bit-exact by construction; adopt only on measured win.
+*Gate:* bit-exact vs v1 on all gates; measured delta recorded (target: the
+B×launch serialization and per-launch staging amortized; attention class
+meaningfully down at B=16).
+
+**Phase 3 — closeout.** Batched N-token generation mode in the bench (the
+Phase-4-style deliverable: B streams × N tokens, gates A/B over the full
+trace); DDR3 measurement (expect the weight wall amortized: per-token memory
+share ~0.9M cycles); docs walked (CLAUDE.md/README decode passages, this
+plan's result sections, heron pause-point cross-reference); consolidation
+review; UNTESTED entries for anything not covered by the standing gates.
+
+## Measured expectations (report, don't promise)
+
+From the 2026-07-26 measurements: matmul 8.48M/step invariant; attention
+0.69M/stream/step at T_cur=65 (grows ~linearly toward T=96); elementwise
+~1.5–2M/step at B=16 (B-row builds; today 0.9M at 1 row). **v1 at B=16 ≈
+21–22M cycles/step ≈ 1.35M/token ≈ ~110 tok/s aggregate fixed** (~7.5× the
+14.8 tok/s baseline), step latency ~2.1× a batch-1 step. DDR3: weight
+traffic unchanged per step → ~0.9M cycles/token amortized; expect the step
+to land near max(compute, ~13.8M memory floor) ≈ ~22–24M → ~100+ tok/s
+aggregate. Phase 2 target: attention class down enough to approach
+~150 tok/s; beyond that the levers are the packed-SIMD ISA item (audit
+memory: attacks the softmax/LN scalar streams) — out of scope here.
+
+## Risks
+
+1. **Elementwise row-define limits**: a `=16` combo may hit register/SMEM
+   assumptions sized for 1 or 64 rows. Phase 0 builds and unit-gates them
+   first; fallback is per-row looped launches (host cost only).
+2. **Pad-row discipline**: with B<16 live rows, rows B..15 of A-staging must
+   stay zero across steps (the t1 argument generalizes: B-row kernels touch
+   only rows 0..B−1). Stated invariant + a synth gate at B<tile.
+3. **KV read growth**: B streams read B× cached K/V (~19 MB/step at B=16 vs
+   124 MB weights) — small, but on DDR3 it adds to the floor; the Phase-3
+   DDR3 measurement is the check, not a projection.
+4. **Divergence-pass taint in the batched attention kernel**: the stream loop
+   must keep stream indices warp-uniform (launch-arg + CSR idiom, the
+   attention_head noinline-helper pattern) or SETRPC/JOIN spans blow up.
+   Phase 2 checks the .div.s like every kernel effort.
+5. **Bench wall-time**: real gate A is B=16 streams × N steps of simulation.
+   Keep CTest at N=2 steps (the standing-regression bound); full traces by
+   hand for the perf record, as with `gpt2_decode_gen_real --steps 4`.
+
+## Non-goals
+
+- **Continuous/ragged batching** (per-stream T_cur, admission): v1 is
+  lockstep; recorded as the natural v2 if serving-shaped work ever matters.
+- **Batched prefill** (prompt phase stays sequential per stream).
+- **Any hardware change**: no row-masked TMMA (superseded), no wider MUL, no
+  memory-system work. If a Phase-1/2 measurement contradicts the expectations
+  above, that is a pause point to record, not a license to add hardware.
+- **Sampling beyond greedy; B>16; cross-stream anything.**
+
+## Documentation & process
+
+Standard trigger-table walk per phase commit (README/CLAUDE.md decode
+passages, this plan's result sections; `perf_sim_arch.md` only if sim/runner
+files change — none expected). New bench registered in
+`run_workload_benchmarks.sh` (synth). The refactor-workflow checklist does
+NOT apply (new behavior); this is a feature effort — single-agent by default,
+with the multi-agent workflow available if the user invokes it.

@@ -254,8 +254,9 @@ CI variant). Measured ~3.7× per shape (qkv 461k→123k, proj 156k→42k, fc1
 (~10.0 tok/s)** — all 111 stage gates and 4-step generation ids/logits still
 bit-exact. Step split is now matmul 83.7% / attention 6.8% / epilog 5.9%. On
 DDR3 the step sits near the ~124 MB/token weight-streaming floor (~13.8M cyc at
-~9 B/cyc), so pause point 1's remaining levers are batched decode streams or
-faster external memory; sub-M=16 row-masked TMMA is superseded (memory-bound).
+~9 B/cyc), so pause point 1's remaining levers are batched decode streams
+(planned: `project-plans/widely-weaving-wren.md`) or faster external memory;
+sub-M=16 row-masked TMMA is superseded (memory-bound).
 
 ## Hardware pause points
 
