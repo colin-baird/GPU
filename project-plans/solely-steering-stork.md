@@ -302,6 +302,42 @@ step and inherit this structure for free once flipped); docs walked
 (spec §9.1 execution-shape bullet, programming model §2b successor,
 README/CLAUDE.md numbers); plan result sections; memory updates.
 
+**Phase 4 result (2026-07-26): COMPLETE.** Consolidation review over
+b684c26..HEAD: the four known-justified items verified clean (no
+mm_fuse_measure references, guards recorded, counter observation-only,
+UNTESTED entry present). Applied: the load-bearing cross-tile
+continuity-phase formula extracted to ONE shared macro
+(MM_CONTINUITY_PHASE_A/_B — a macro, not an inline, so all `=0` builds
+stay .text byte-identical, verified on five representative ELFs);
+perf_sim_arch's stale "flip is Phase 3's" wording replaced with the landed
+flip + numbers; UNTESTED entry's met conditional revised. Recorded, not
+done: the one-line ragged-tail predicate duplication (marginal payoff);
+the `--wspec-matmul --no-wspec-matmul` silent-resolve asymmetry is
+INTENTIONAL (scripts append the opt-out as an override; a hard error would
+break that idiom).
+
+**OPEN USER DECISION — MM_SHADOW_EPILOG retirement.** The review's
+evidence: wspec supersedes the shadow effort's goal and beats it on every
+measured axis (real prefill −9.1% vs +0.7%; A-reuse 87.5% vs 35%); the
+shadow family carries 6 ELF variants and ~11 CTests of build-matrix
+weight. Options: retire (delete the kernel branch + CMake + CTests), or
+keep as a permanent ablation record. Not actioned unilaterally.
+
+## Final state
+
+Prefill: **43,756,084 cycles / 219.4 tok/s fixed; 46,382,112 / ~207 tok/s
+DDR3 — bit-exact, argmax 262.** Cumulative over the three efforts since
+54.3M (osprey engine → egret contract/TMEM → stork specialization):
+−19.4%, with every intermediate gate bit-exact. New prefill profile:
+matmul 30.04M (68.6%), attention 10.22M (23.4% — now the clear #1 target),
+LN 3.42M (7.8%), lm_head 2.67M. The remaining matmul-class gap above the
+array floor is ~55% of the old epilog window (the unrecovered share:
+per-tile pipeline fill/drain and the fleet's issue-bound stream — the
+packed-SIMD companion lever applies to the latter). Decode inherits the
+wspec ELFs for free if its harness adopts the same shape-aware default
+(recorded follow-on; its M=1-padded-to-64 K=768 projections are exactly
+the winning shapes).
+
 ## Measured expectations (report, don't promise)
 
 Ceiling ~875k/layer; the issue-accounting margin is ~25%, so the honest

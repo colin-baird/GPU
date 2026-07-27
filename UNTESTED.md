@@ -62,4 +62,4 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Commit:** (stork Phase 2)
 - **What changed:** matmul_fused_{plain,gelu,resid}_wspec ELFs are CI-gated only via the synthetic prefill chain (K=128) plus a scratchpad A/B harness at the real K=768 shapes (all outputs byte-identical to the default fused builds, not committed).
 - **Why untested:** matmul_shared_cc_bench has no fused-mode path — a pre-existing gap shared with the egret fused-shadow variants; a fused-capable bench mode is a test-author item.
-- **Test priority:** medium (real-mode prefill CTest covers the composition end-to-end once Phase 3 lands)
+- **Test priority:** low (Phase 3 landed: `gpt2_prefill_cc_real` now runs the fused wspec ELFs at real K=768 by default when weights are present; the gap remains only for weightless CI checkouts)

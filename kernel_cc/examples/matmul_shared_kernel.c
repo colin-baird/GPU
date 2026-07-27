@@ -765,6 +765,16 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
 #define MM_TMMA_BATCH 16u
 #endif
 
+/* Cross-tile SMEM-parity continuity phase (bit 13 of a_off/b_off): the parity
+ * the NEXT tile's round-0 staging must land in so it never clobbers a parity
+ * an in-flight batch is still reading (S = strips = ceil(k/128), R = rounds =
+ * k/64). ONE definition shared by the data-parallel walk and mm_ws_steer — a
+ * macro, not an inline, so both expansions are textually identical and the
+ * =0 builds' -O1 byte-identity cannot be perturbed (the egret MM_STAGE_ROUND
+ * lesson). */
+#define MM_CONTINUITY_PHASE_A(k) ((((k) + 127u) >> 7) & 1u) << 13  /* (S&1)<<13 */
+#define MM_CONTINUITY_PHASE_B(k) (((k) >> 6) & 1u) << 13           /* (R&1)<<13 */
+
 /* Zero one parity's TMEM rows, and read+store all of them back out. Manually
  * unrolled (NOT a C for-loop over the row offset): `row` must be a literal at
  * each gpu_tmemz/gpu_tmemrd site (gpu.h hardware-truth 4). The per-warp base
@@ -1334,8 +1344,8 @@ GPU_NOINLINE void mm_ws_steer(uint32_t a_base, uint32_t b_base,
      * R = K/64 is odd, keeping the parity sequence globally continuous across
      * SM tiles so the cross-tile stage can never clobber a parity an in-flight
      * batch is still reading. */
-    const uint32_t a_ph = (((k + 127u) >> 7) & 1u) << 13;   /* (S&1) << 13 */
-    const uint32_t b_ph = ((k >> 6) & 1u) << 13;            /* (R&1) << 13 */
+    const uint32_t a_ph = MM_CONTINUITY_PHASE_A(k);
+    const uint32_t b_ph = MM_CONTINUITY_PHASE_B(k);
     /* a_off/b_off carry ONLY the continuity phase now (bit 13): the band and
      * strip bits the data-parallel form kept here were the warp's share of the
      * tile, and this warp's share is the whole tile. */
@@ -1579,8 +1589,8 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
      * is odd, B when the round count R=K/64 is odd. The single pair of locals is
      * used at BOTH the cross-tile a_dst/b_dst construction and the post-epilog
      * a_off/b_off advance, so the two can never drift bit-for-bit. */
-    const uint32_t a_ph = (((k + 127u) >> 7) & 1u) << 13;   /* (S&1) << 13 */
-    const uint32_t b_ph = ((k >> 6) & 1u) << 13;            /* (R&1) << 13 */
+    const uint32_t a_ph = MM_CONTINUITY_PHASE_A(k);
+    const uint32_t b_ph = MM_CONTINUITY_PHASE_B(k);
 
 #if MM_SHADOW_EPILOG
     /* SHADOW PROLOGUE (tile 0 only). Every LATER tile enters its body with its
