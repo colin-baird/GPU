@@ -64,9 +64,8 @@
 #ifndef ATTENTION_HEAD_ELF
 #define ATTENTION_HEAD_ELF "attention_head_cc_kernel.elf"
 #endif
-#ifndef MATMUL_SHARED_ELF
-#define MATMUL_SHARED_ELF "matmul_shared_cc_kernel.elf"
-#endif
+// Matmul ELF macros + arm selection (matmul_elfs / wspec_warp_gate) come from
+// gpt2_prefill_chain.h; CMake target_compile_definitions supply the real paths.
 #ifndef REQUANT_PLAIN_ELF
 #define REQUANT_PLAIN_ELF "requant_epilog_plain_cc_kernel.elf"
 #endif
@@ -253,10 +252,10 @@ int run_real(const Options& opt) {
     const BlockBufs bufs{kResidCur, kResid1, kPostLn, kQkvC, kQkv, kQHead, kKHead,
                          kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
                          kFc2C, kMlpOut, kAttnParams, kRqParams};
-    const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
+    const MatmulElfs mm = matmul_elfs(opt);
+    const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
-                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
-                         MATMUL_FUSED_RESID_ELF};
+                         mm.fused_plain, mm.fused_gelu, mm.fused_resid};
 
     uint32_t total_mism = 0;
     uint64_t total_cycles = emb_agg.cycles;
@@ -465,10 +464,10 @@ int run_synth(const Options& opt) {
     const BlockDims dims{C, QKV_N, FF, T, NHEAD, HD};
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
-    const ChainElfs elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
+    const MatmulElfs mm = matmul_elfs(opt);
+    const ChainElfs elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF,
-                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
-                         MATMUL_FUSED_RESID_ELF};
+                         mm.fused_plain, mm.fused_gelu, mm.fused_resid};
     uint64_t total_cycles = 0;
     for (uint32_t L = 0; L < NL; ++L) {
         LayerRT Lr{
@@ -607,6 +606,9 @@ int run_synth(const Options& opt) {
 int main(int argc, char* argv[]) {
     try {
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
+        if (!wspec_warp_gate(options)) {
+            return kExitSkip;
+        }
         if (options.real_mode) {
 #if defined(GPT2_HAVE_MANIFEST)
             return run_real(options);

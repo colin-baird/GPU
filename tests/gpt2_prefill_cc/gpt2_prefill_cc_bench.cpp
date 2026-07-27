@@ -76,9 +76,6 @@
 #ifndef ATTENTION_HEAD_ELF
 #define ATTENTION_HEAD_ELF "attention_head_cc_kernel.elf"
 #endif
-#ifndef MATMUL_SHARED_ELF
-#define MATMUL_SHARED_ELF "matmul_shared_cc_kernel.elf"
-#endif
 #ifndef REQUANT_PLAIN_ELF
 #define REQUANT_PLAIN_ELF "requant_epilog_plain_cc_kernel.elf"
 #endif
@@ -95,81 +92,15 @@
 #ifndef RESID_ADD16_SYNTH_ELF
 #define RESID_ADD16_SYNTH_ELF "resid_add16_synth_cc_kernel.elf"
 #endif
-// MM_SHADOW_EPILOG builds of the same four matmul kernels, selected by
-// --shadow-matmul (Options::shadow_matmul). Bit-identical results by contract;
-// only the tile-boundary schedule and the TMEM row map differ.
-#ifndef MATMUL_SHARED_SHADOW_ELF
-#define MATMUL_SHARED_SHADOW_ELF "matmul_shared_shadow_cc_kernel.elf"
-#endif
-#ifndef MATMUL_FUSED_PLAIN_SHADOW_ELF
-#define MATMUL_FUSED_PLAIN_SHADOW_ELF "matmul_fused_plain_shadow_cc_kernel.elf"
-#endif
-#ifndef MATMUL_FUSED_GELU_SHADOW_ELF
-#define MATMUL_FUSED_GELU_SHADOW_ELF "matmul_fused_gelu_shadow_cc_kernel.elf"
-#endif
-#ifndef MATMUL_FUSED_RESID_SHADOW_ELF
-#define MATMUL_FUSED_RESID_SHADOW_ELF "matmul_fused_resid_shadow_cc_kernel.elf"
-#endif
-#ifndef MATMUL_MT16_SHADOW_ELF
-#define MATMUL_MT16_SHADOW_ELF "matmul_shared_mt16_shadow_cc_kernel.elf"
-#endif
-// MM_WARP_SPEC builds of the classic + three fused matmuls, selected by
-// --wspec-matmul (Options::wspec_matmul). Bit-identical results by contract;
-// only the role split, the schedule and the TMEM row map differ.
-#ifndef MATMUL_SHARED_WSPEC_ELF
-#define MATMUL_SHARED_WSPEC_ELF "matmul_shared_wspec_cc_kernel.elf"
-#endif
-#ifndef MATMUL_FUSED_PLAIN_WSPEC_ELF
-#define MATMUL_FUSED_PLAIN_WSPEC_ELF "matmul_fused_plain_wspec_cc_kernel.elf"
-#endif
-#ifndef MATMUL_FUSED_GELU_WSPEC_ELF
-#define MATMUL_FUSED_GELU_WSPEC_ELF "matmul_fused_gelu_wspec_cc_kernel.elf"
-#endif
-#ifndef MATMUL_FUSED_RESID_WSPEC_ELF
-#define MATMUL_FUSED_RESID_WSPEC_ELF "matmul_fused_resid_wspec_cc_kernel.elf"
-#endif
+// The matmul execution-shape macro fallbacks (classic / MM_SHADOW_EPILOG /
+// MM_WARP_SPEC / MM_MT16) and the arm-selection helpers (MatmulElfs,
+// matmul_elfs, wspec_warp_gate) live in gpt2_prefill_chain.h, shared with the
+// decode harness; this bench's CMake target_compile_definitions supply the
+// real paths.
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
 #endif
 
-namespace {
-// The four matmul ELFs the chain launches, default or MM_SHADOW_EPILOG.
-struct MatmulElfs {
-    const char* shared;
-    const char* mt16;
-    const char* fused_plain;
-    const char* fused_gelu;
-    const char* fused_resid;
-};
-inline MatmulElfs matmul_elfs(const gpt2_chain::Options& opt) {
-    if (opt.shadow_matmul) {
-        return {MATMUL_SHARED_SHADOW_ELF, MATMUL_MT16_SHADOW_ELF,
-                MATMUL_FUSED_PLAIN_SHADOW_ELF, MATMUL_FUSED_GELU_SHADOW_ELF,
-                MATMUL_FUSED_RESID_SHADOW_ELF};
-    }
-    if (opt.wspec_matmul) {
-        // The narrow-M lm_head slot keeps the DEFAULT MM_MT16 build: real mode
-        // runs it as a 4-warp M=16 launch, and MM_WARP_SPEC is a fixed 8-warp
-        // shape with a 64-row SM tile, so the two are mutually exclusive by
-        // construction (the kernel enforces it with a static #error).
-        return {MATMUL_SHARED_WSPEC_ELF, MATMUL_MT16_ELF,
-                MATMUL_FUSED_PLAIN_WSPEC_ELF, MATMUL_FUSED_GELU_WSPEC_ELF,
-                MATMUL_FUSED_RESID_WSPEC_ELF};
-    }
-    return {MATMUL_SHARED_ELF, MATMUL_MT16_ELF, MATMUL_FUSED_PLAIN_ELF,
-            MATMUL_FUSED_GELU_ELF, MATMUL_FUSED_RESID_ELF};
-}
-
-// MM_WARP_SPEC is 1 steering warp + 7 epilog-fleet warps: the role split, the
-// 64x128 SM tile and the barrier-count invariant all assume exactly 8 resident
-// warps. SKIP rather than mis-run at any other count.
-inline bool wspec_warp_gate(const gpt2_chain::Options& opt) {
-    if (!opt.wspec_matmul || opt.num_warps == 8u) return true;
-    std::cout << "SKIP: --wspec-matmul requires --num-warps=8 (1 steering + 7 fleet); got "
-              << opt.num_warps << "\n";
-    return false;
-}
-} // namespace
 #ifndef GPT2_ARTIFACTS_DIR
 #define GPT2_ARTIFACTS_DIR ""
 #endif

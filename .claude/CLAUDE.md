@@ -127,7 +127,10 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   plumbing: pinned KV-cache map (gpt2_decode_layout.h: per layer K then V, int8
                                  #   head-major [12][96][64] at 0x18000000, append = one 64-B row/head) + host
                                  #   decode-loop harness. Runs the shared prefill chain with a post-qkv hook to
-                                 #   harvest prompt K/V into the cache (real mode: bit-exact vs blkL_qkv goldens,
+                                 #   harvest prompt K/V into the cache; all three benches resolve their prefill
+                                 #   matmuls through the shared matmul_elfs() arm selection (gpt2_prefill_chain.h)
+                                 #   + the narrow-M MT16 lm_head override, so the harness prefill IS the flagship
+                                 #   configuration (measured cycle-identical: 43.76M) (real mode: bit-exact vs blkL_qkv goldens,
                                  #   all 12 layers; synth: vs the C++ stage golden + a stubbed 32-step loop
                                  #   skeleton verifying append/feedback bookkeeping). Phase 2: also hosts
                                  #   gemv_scalar_cc_bench (M=1 projection-path CI + the opt-in --measure

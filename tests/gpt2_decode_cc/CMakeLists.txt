@@ -36,12 +36,37 @@ if(TARGET gemv_scalar_cc_kernel AND TARGET matmul_shared_cc_kernel)
     # the orchestrator for the pause-point record, not a CI gate.
 endif()
 
+# Matmul execution-shape arm: the decode benches resolve their prefill-chain
+# matmul ELFs through gpt2_prefill_chain.h matmul_elfs(), which can select the
+# MM_WARP_SPEC arm (the real-mode 8-warp default) or the MM_SHADOW_EPILOG
+# ablation arm, plus the MM_MT16 narrow-M build for the decode step and the
+# prefill lm_head override. Shared kernel-target + compile-definition lists so
+# every chain-running bench carries the full arm set.
+set(_gpt2_mm_arm_kernels
+    matmul_shared_mt16_cc_kernel
+    matmul_shared_wspec_cc_kernel matmul_fused_plain_wspec_cc_kernel
+    matmul_fused_gelu_wspec_cc_kernel matmul_fused_resid_wspec_cc_kernel
+    matmul_shared_shadow_cc_kernel matmul_fused_plain_shadow_cc_kernel
+    matmul_fused_gelu_shadow_cc_kernel matmul_fused_resid_shadow_cc_kernel
+    matmul_shared_mt16_shadow_cc_kernel)
+set(_gpt2_mm_arm_defs
+    MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
+    MATMUL_SHARED_WSPEC_ELF="${matmul_shared_wspec_cc_kernel_ELF}"
+    MATMUL_FUSED_PLAIN_WSPEC_ELF="${matmul_fused_plain_wspec_cc_kernel_ELF}"
+    MATMUL_FUSED_GELU_WSPEC_ELF="${matmul_fused_gelu_wspec_cc_kernel_ELF}"
+    MATMUL_FUSED_RESID_WSPEC_ELF="${matmul_fused_resid_wspec_cc_kernel_ELF}"
+    MATMUL_SHARED_SHADOW_ELF="${matmul_shared_shadow_cc_kernel_ELF}"
+    MATMUL_FUSED_PLAIN_SHADOW_ELF="${matmul_fused_plain_shadow_cc_kernel_ELF}"
+    MATMUL_FUSED_GELU_SHADOW_ELF="${matmul_fused_gelu_shadow_cc_kernel_ELF}"
+    MATMUL_FUSED_RESID_SHADOW_ELF="${matmul_fused_resid_shadow_cc_kernel_ELF}"
+    MATMUL_MT16_SHADOW_ELF="${matmul_shared_mt16_shadow_cc_kernel_ELF}")
+
 set(_gpt2_decode_needed
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel
     resid_add16_cc_kernel layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
     matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
-    matmul_fused_resid_cc_kernel)
+    matmul_fused_resid_cc_kernel ${_gpt2_mm_arm_kernels})
 set(_gpt2_decode_ok TRUE)
 foreach(_t ${_gpt2_decode_needed})
     if(NOT TARGET ${_t})
@@ -71,6 +96,7 @@ if(_gpt2_decode_ok)
         MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
         LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
         RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}"
+        ${_gpt2_mm_arm_defs}
         SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
         GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
@@ -103,12 +129,11 @@ endif()
 # --------------------------------------------------------------------------
 set(_gpt2_step_needed
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
-    matmul_shared_mt16_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
     layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
     requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
     matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
-    matmul_fused_resid_cc_kernel)
+    matmul_fused_resid_cc_kernel ${_gpt2_mm_arm_kernels})
 set(_gpt2_step_ok TRUE)
 foreach(_t ${_gpt2_step_needed})
     if(NOT TARGET ${_t})
@@ -131,7 +156,7 @@ if(_gpt2_step_ok)
         LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
         ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
         MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
-        MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
+        ${_gpt2_mm_arm_defs}
         REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
         REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
         RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
@@ -177,8 +202,8 @@ add_gpu_kernel(resid_add16_synth_t1_cc_kernel
     DEFINES RA_COLS=128u RA_CHUNKS=4u RA_ROWS=1u)
 
 set(_gpt2_gen_needed
+    ${_gpt2_mm_arm_kernels}
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
-    matmul_shared_mt16_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
     layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
     requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
@@ -209,7 +234,7 @@ if(_gpt2_gen_ok)
         LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
         ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
         MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
-        MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
+        ${_gpt2_mm_arm_defs}
         REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
         REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
         RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"

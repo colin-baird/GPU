@@ -337,6 +337,15 @@ packed-SIMD companion lever applies to the latter). Decode inherits the
 wspec ELFs for free if its harness adopts the same shape-aware default
 (recorded follow-on; its M=1-padded-to-64 K=768 projections are exactly
 the winning shapes).
+**[Follow-on DONE 2026-07-26.]** The arm selection (`matmul_elfs` /
+`wspec_warp_gate`) moved from the flagship bench into the shared
+`gpt2_prefill_chain.h`, and all three decode benches (kvinit / step / gen)
+now resolve their prefill-chain matmuls through it plus the narrow-M MT16
+lm_head override: the decode harness's prefill portion measures
+**43,756,084 cycles — cycle-identical to the flagship** (was 55.46M),
+K/V harvest + all real gates bit-exact. (The decode STEP's own matmuls
+went MT16 in the same audit, not wspec — M=16 4-warp launches are mutually
+exclusive with the fixed 8-warp wspec shape by construction.)
 
 ## Measured expectations (report, don't promise)
 

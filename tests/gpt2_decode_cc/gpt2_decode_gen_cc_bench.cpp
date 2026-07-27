@@ -75,12 +75,8 @@
 #ifndef ATTENTION_HEAD_ELF
 #define ATTENTION_HEAD_ELF "attention_head_cc_kernel.elf"
 #endif
-#ifndef MATMUL_SHARED_ELF
-#define MATMUL_SHARED_ELF "matmul_shared_cc_kernel.elf"
-#endif
-#ifndef MATMUL_MT16_ELF
-#define MATMUL_MT16_ELF "matmul_shared_mt16_cc_kernel.elf"
-#endif
+// Matmul ELF macros + arm selection (matmul_elfs / wspec_warp_gate) come from
+// gpt2_prefill_chain.h; CMake target_compile_definitions supply the real paths.
 #ifndef REQUANT_PLAIN_ELF
 #define REQUANT_PLAIN_ELF "requant_epilog_plain_cc_kernel.elf"
 #endif
@@ -276,10 +272,10 @@ int run_real(const Options& opt, uint32_t steps) {
     const BlockBufs bufs{kResidCur, kResid1, kPostLn, kQkvC, kQkv, kQHead, kKHead,
                          kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
                          kFc2C, kMlpOut, kAttnParams, kRqParams};
-    const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
+    const MatmulElfs mm = matmul_elfs(opt);
+    const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
-                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
-                         MATMUL_FUSED_RESID_ELF};
+                         mm.fused_plain, mm.fused_gelu, mm.fused_resid};
 
     std::vector<LayerRT> layers(kNLayer);
     for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {
@@ -311,12 +307,22 @@ int run_real(const Options& opt, uint32_t steps) {
                GPT2_lnf_s, GPT2_lnf_eps_ssq},
               opt.max_cycles, Cls::LN, prefill, "prefill ln_f");
     if (g_failed) return kExitIncomplete;
-    do_launch(model, config, MATMUL_SHARED_ELF, {kLnf, kLmWt, kLmC, kT, kVocabPad, kC},
+    // Narrow-M lm_head (the flagship prefill bench's override): only the LAST
+    // token's logits row is consumed, so at nw >= 4 run the MM_MT16 build as a
+    // 4-warp launch over the last 16 ln_f rows (M pads to 16, not 64).
+    const bool narrow_lm = opt.num_warps >= 4u;
+    const uint32_t lm_m = narrow_lm ? 16u : kT;
+    const uint32_t lm_a = kLnf + (kT - lm_m) * kC;
+    const uint32_t chain_warps = config.num_warps;
+    if (narrow_lm) config.num_warps = 4u;
+    do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
+              {lm_a, kLmWt, kLmC, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, prefill, "prefill lm_head");
+    config.num_warps = chain_warps;
     if (g_failed) return kExitIncomplete;
 
     // g[0] = prefill argmax; cross-check == decode_tokens[64], logits vs row 0.
-    const uint32_t last_row = (kT - 1u) * kVocabPad;
+    const uint32_t last_row = (lm_m - 1u) * kVocabPad;
     uint32_t verify_fail = 0;
     {
         int32_t best = INT32_MIN; uint32_t best_id = 0;
@@ -725,10 +731,10 @@ int run_synth(const Options& opt, uint32_t steps) {
     const BlockDims dims{C, QKV_N, FF, T, NHEAD, HD};
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
-    const ChainElfs pf_elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, MATMUL_SHARED_ELF,
+    const MatmulElfs mm = matmul_elfs(opt);
+    const ChainElfs pf_elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, mm.shared,
                             REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF,
-                         MATMUL_FUSED_PLAIN_ELF, MATMUL_FUSED_GELU_ELF,
-                         MATMUL_FUSED_RESID_ELF};
+                            mm.fused_plain, mm.fused_gelu, mm.fused_resid};
     std::vector<LayerRT> layers(NL);
     for (uint32_t L = 0; L < NL; ++L) {
         layers[L] = LayerRT{
@@ -752,7 +758,7 @@ int run_synth(const Options& opt, uint32_t steps) {
     do_launch(model, config, LAYERNORM_FULL_SYNTH_ELF,
               {resid_cur, lnf, lnf_mln, lnf_bq, kLnS, kEps}, opt.max_cycles, Cls::LN, prefill, "ln_f");
     if (g_failed) return kExitIncomplete;
-    do_launch(model, config, MATMUL_SHARED_ELF, {lnf, lmWt, lmC, T, VOCAB, C},
+    do_launch(model, config, mm.shared, {lnf, lmWt, lmC, T, VOCAB, C},
               opt.max_cycles, Cls::Matmul, prefill, "lm_head");
     if (g_failed) return kExitIncomplete;
 
@@ -858,6 +864,9 @@ int main(int argc, char* argv[]) {
         for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--real") real = true;
         const uint32_t steps = extract_steps(argc, argv, real ? 32u : 6u);
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
+        if (!wspec_warp_gate(options)) {
+            return kExitSkip;
+        }
         if (options.real_mode) {
 #if defined(GPT2_HAVE_MANIFEST)
             return run_real(options, steps);
