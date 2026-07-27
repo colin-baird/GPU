@@ -50,8 +50,8 @@
 #include "attention_head_params.h"
 #include "gpt2_decode_layout.h"
 #include "gpt2_decode_step.h"
+#include "gpt2_decode_synth.h"
 #include "gpt2_prefill_chain.h"
-#include "gpt2_prefill_synth.h"
 #include "requant_epilog_params.h"
 
 #include <array>
@@ -70,90 +70,14 @@
 #include "gpt2_decode_prefill.h"   // shared real-weight prefill (weights, embed, blocks, head)
 #endif
 
-#ifndef LAYERNORM_FULL_ELF
-#define LAYERNORM_FULL_ELF "layernorm_full_cc_kernel.elf"
-#endif
-#ifndef ATTENTION_HEAD_ELF
-#define ATTENTION_HEAD_ELF "attention_head_cc_kernel.elf"
-#endif
-// Matmul ELF macros + arm selection (matmul_elfs / wspec_warp_gate) come from
-// gpt2_prefill_chain.h; CMake target_compile_definitions supply the real paths.
-#ifndef REQUANT_PLAIN_ELF
-#define REQUANT_PLAIN_ELF "requant_epilog_plain_cc_kernel.elf"
-#endif
-#ifndef REQUANT_GELU_ELF
-#define REQUANT_GELU_ELF "requant_epilog_gelu_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_ELF
-#define RESID_ADD16_ELF "resid_add16_cc_kernel.elf"
-#endif
-// Single-token (t1) decode-shaped variant ELFs + the decode attention kernel.
-#ifndef LAYERNORM_FULL_T1_ELF
-#define LAYERNORM_FULL_T1_ELF "layernorm_full_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_PLAIN_T1_ELF
-#define REQUANT_PLAIN_T1_ELF "requant_epilog_plain_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_GELU_T1_ELF
-#define REQUANT_GELU_T1_ELF "requant_epilog_gelu_t1_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_T1_ELF
-#define RESID_ADD16_T1_ELF "resid_add16_t1_cc_kernel.elf"
-#endif
-#ifndef ATTENTION_DECODE_ELF
-#define ATTENTION_DECODE_ELF "attention_decode_cc_kernel.elf"
-#endif
-// Synthetic-small (d_model=128 / d_ff=512) re-dimensioned variant ELFs.
-#ifndef LAYERNORM_FULL_SYNTH_ELF
-#define LAYERNORM_FULL_SYNTH_ELF "layernorm_full_synth_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_SYNTH_ELF
-#define RESID_ADD16_SYNTH_ELF "resid_add16_synth_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_SYNTH_T1_ELF
-#define LAYERNORM_FULL_SYNTH_T1_ELF "layernorm_full_synth_t1_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_SYNTH_T1_ELF
-#define RESID_ADD16_SYNTH_T1_ELF "resid_add16_synth_t1_cc_kernel.elf"
-#endif
-#ifndef ATTENTION_DECODE_SYNTH_ELF
-#define ATTENTION_DECODE_SYNTH_ELF "attention_decode_synth_cc_kernel.elf"
-#endif
-#ifndef SFU_IMAGE_PATH
-#define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
-#endif
-#ifndef GPT2_ARTIFACTS_DIR
-#define GPT2_ARTIFACTS_DIR ""
-#endif
+// The shared decode-bench ELF fallbacks (block stages, t1 variants,
+// attention_decode, the synth-width builds, SFU_IMAGE_PATH, GPT2_ARTIFACTS_DIR)
+// come from gpt2_decode_batch.h via gpt2_decode_step.h; the matmul ELF macros +
+// arm selection (matmul_elfs / wspec_warp_gate) come from gpt2_prefill_chain.h.
+// CMake target_compile_definitions supply the real paths for all of them.
 
 using namespace gpu_sim;
 using namespace gpt2_chain;
-
-namespace {
-
-// Fold a completed decode-step Agg into a running total (cycles + per-class).
-void fold(Agg& tot, const Agg& a) {
-    tot.cycles += a.cycles;
-    tot.issued += a.issued;
-    tot.tensor_tile += a.tensor_tile;
-    tot.twait += a.twait;
-    tot.barriers += a.barriers;
-    tot.divergent += a.divergent;
-    for (int ci = 0; ci < kNumCls; ++ci) tot.cls_cycles[ci] += a.cls_cycles[ci];
-}
-
-void print_class_split(const Agg& a) {
-    for (int ci = 0; ci < kNumCls; ++ci) {
-        const double pct = a.cycles ? 100.0 * static_cast<double>(a.cls_cycles[ci]) /
-                                          static_cast<double>(a.cycles)
-                                    : 0.0;
-        std::cout << "    " << std::left << std::setw(10) << cls_name(static_cast<Cls>(ci))
-                  << std::right << std::setw(14) << a.cls_cycles[ci] << std::fixed
-                  << std::setprecision(1) << std::setw(7) << pct << "%\n";
-    }
-}
-
-}  // namespace
 
 // ============================================================================
 // REAL MODE — full GPT-2 124M prefill + N-token greedy generation.
@@ -395,6 +319,7 @@ namespace {
 
 int run_synth(const Options& opt, uint32_t steps) {
     using namespace gpt2_decode_step;
+    using namespace gpt2_decode_synth;
     constexpr uint32_t T = GPT2_DECODE_PROMPT, C = 128, NHEAD = GPT2_KV_SYN_N_HEAD, HD = 64;
     constexpr uint32_t FF = 512, NL = GPT2_DECODE_SYN_N_LAYER, VOCAB = 256;
     constexpr uint32_t QKV_N = 3u * C, T_MAX = GPT2_DECODE_T_MAX;
@@ -405,29 +330,22 @@ int run_synth(const Options& opt, uint32_t steps) {
         return kExitError;
     }
 
+    SimConfig config;
+    config.num_warps = opt.num_warps;
+    config.memory_backend = opt.memory_backend;
+    config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.validate();
+    FunctionalModel model(config);
+    load_lookup_table(model, SFU_IMAGE_PATH);
+    auto& mem = model.memory();
+
     // --- DRAM map (64 MB config; clear of kernel stacks @ [0x03F00000)) ---
+    // The weight/constant/embedding images (and their host mirrors) come from
+    // the shared synth fixture, which allocates them in this same bump arena.
     uint32_t p = 0x00100000u;
     auto alloc = [&](uint32_t bytes) { uint32_t b = p; p += (bytes + 127u) & ~127u; return b; };
-    struct LW { uint32_t qkv, proj, fc1, fc2; };
-    std::vector<LW> lw(NL);
-    for (uint32_t L = 0; L < NL; ++L) {
-        lw[L].qkv = alloc(C * QKV_N); lw[L].proj = alloc(C * C);
-        lw[L].fc1 = alloc(C * FF); lw[L].fc2 = alloc(FF * C);
-    }
-    const uint32_t lmWt = alloc(C * VOCAB);
-    struct LC {
-        uint32_t ln1_mln, ln1_bq, ln2_mln, ln2_bq, qkv_bias, qkv_M, proj_bias, proj_M,
-                 fc1_bias, fc1_M, gelu_M, fc2_bias, fc2_M, ctx_M;
-    };
-    std::vector<LC> lc(NL);
-    for (uint32_t L = 0; L < NL; ++L) {
-        lc[L] = {alloc(C * 4), alloc(C * 4), alloc(C * 4), alloc(C * 4), alloc(QKV_N * 4),
-                 alloc(QKV_N * 4), alloc(C * 4), alloc(C * 4), alloc(FF * 4), alloc(FF * 4),
-                 alloc(FF * 4), alloc(C * 4), alloc(C * 4), alloc(C * 4)};
-    }
-    const uint32_t lnf_mln = alloc(C * 4), lnf_bq = alloc(C * 4);
-    // embedding tables: wte[VOCAB][C] int8, wpe[T_MAX][C] int8.
-    const uint32_t wteBase = alloc(VOCAB * C), wpeBase = alloc(T_MAX * C);
+    const SynthDims sd{C, QKV_N, FF, NL, NHEAD, HD, VOCAB, T, T_MAX};
+    const Fixture fx = build_synth_fixture(mem, alloc, sd, /*with_head=*/true);
     // activation buffers (all [64][*] so the M-padded decode matmuls have 64 rows).
     const uint32_t emb_wte = alloc(T * C * 2), emb_wpe = alloc(T * C);
     const uint32_t resid_cur = alloc(T * C * 2), resid1 = alloc(T * C * 2);
@@ -443,220 +361,27 @@ int run_synth(const Options& opt, uint32_t steps) {
         return kExitError;
     }
 
-    SimConfig config;
-    config.num_warps = opt.num_warps;
-    config.memory_backend = opt.memory_backend;
-    config.dramsim3_config_path = opt.dramsim3_config_path;
-    config.validate();
-    FunctionalModel model(config);
-    load_lookup_table(model, SFU_IMAGE_PATH);
-    auto& mem = model.memory();
-
-    // --- deterministic synthetic weights + constants (shared generators) ---
-    using namespace gpt2_synth;
-    // qkv/proj/fc2/gelu shifts sit in the fused-epilog hi range [33,63] and
-    // fc1 in the lo range [1,31] (matmul_fused_params.h contract), mirroring
-    // the real manifest ranges; the golden composes with the same constants.
-    const uint32_t kLnS = 30, kQkvS = 33, kProjS = 33, kFc1S = 20, kGeluS = 33, kFc2S = 33;
-    const uint32_t kEps = 0;
-    const int32_t kScoreM = 1632463904; const uint32_t kScoreS = 30, kCtxS = 45;
-    const int32_t kResid1H = 1077045, kResid1A = 1077748313; const uint32_t kResid1S = 22;
-    const int32_t kResid2H = 764720, kResid2A = 1075888625; const uint32_t kResid2S = 22;
-    // Embedding rescales: exact wte*8 + wpe*4 (moderate int16 range, no saturation).
-    const int32_t kEmbM1 = 33554432, kEmbM2 = 16777216; const uint32_t kEmbS = 22;
-
-    struct HW { std::vector<int8_t> qkv, proj, fc1, fc2; };
-    std::vector<HW> hw(NL);
-    struct HC {
-        std::vector<int32_t> ln1_mln, ln1_bq, ln2_mln, ln2_bq, qkv_bias, qkv_M, proj_bias,
-            proj_M, fc1_bias, fc1_M, gelu_M, fc2_bias, fc2_M, ctx_M;
-    };
-    std::vector<HC> hc(NL);
-    for (uint32_t L = 0; L < NL; ++L) {
-        gen_wt(mem, lw[L].qkv, C, QKV_N, 0x1000u + L * 7u, hw[L].qkv);
-        gen_wt(mem, lw[L].proj, C, C, 0x2000u + L * 7u, hw[L].proj);
-        gen_wt(mem, lw[L].fc1, C, FF, 0x3000u + L * 7u, hw[L].fc1);
-        gen_wt(mem, lw[L].fc2, FF, C, 0x4000u + L * 7u, hw[L].fc2);
-        gen_lnmln(mem, lc[L].ln1_mln, C, 0x11u + L, hc[L].ln1_mln);
-        gen_lnbq(mem, lc[L].ln1_bq, C, 0x12u + L, hc[L].ln1_bq);
-        gen_lnmln(mem, lc[L].ln2_mln, C, 0x13u + L, hc[L].ln2_mln);
-        gen_lnbq(mem, lc[L].ln2_bq, C, 0x14u + L, hc[L].ln2_bq);
-        gen_bias(mem, lc[L].qkv_bias, QKV_N, 0x21u + L, hc[L].qkv_bias);
-        gen_M(mem, lc[L].qkv_M, QKV_N, 0x22u + L, hc[L].qkv_M);
-        gen_bias(mem, lc[L].proj_bias, C, 0x23u + L, hc[L].proj_bias);
-        gen_M(mem, lc[L].proj_M, C, 0x24u + L, hc[L].proj_M);
-        gen_bias(mem, lc[L].fc1_bias, FF, 0x25u + L, hc[L].fc1_bias);
-        gen_M(mem, lc[L].fc1_M, FF, 0x26u + L, hc[L].fc1_M);
-        gen_M(mem, lc[L].gelu_M, FF, 0x27u + L, hc[L].gelu_M);
-        gen_bias(mem, lc[L].fc2_bias, C, 0x28u + L, hc[L].fc2_bias);
-        gen_M(mem, lc[L].fc2_M, C, 0x29u + L, hc[L].fc2_M);
-        gen_M(mem, lc[L].ctx_M, C, 0x2Au + L, hc[L].ctx_M);
-    }
-    std::vector<int8_t> lm_host; gen_wt(mem, lmWt, C, VOCAB, 0x5000u, lm_host);
-    std::vector<int32_t> lnf_mln_h, lnf_bq_h;
-    gen_lnmln(mem, lnf_mln, C, 0x31u, lnf_mln_h); gen_lnbq(mem, lnf_bq, C, 0x32u, lnf_bq_h);
-
-    // embedding tables + host mirrors (int8).
-    std::vector<int8_t> wte_host(static_cast<size_t>(VOCAB) * C), wpe_host(static_cast<size_t>(T_MAX) * C);
-    for (uint32_t v = 0; v < VOCAB; ++v)
-        for (uint32_t c = 0; c < C; ++c) {
-            const int8_t w = sy_i8(0x6000u + v * 131u + c * 977u);
-            wte_host[v * C + c] = w; mem.write8(wteBase + v * C + c, static_cast<uint8_t>(w));
-        }
-    for (uint32_t t = 0; t < T_MAX; ++t)
-        for (uint32_t c = 0; c < C; ++c) {
-            const int8_t w = sy_i8(0x7000u + t * 131u + c * 977u);
-            wpe_host[t * C + c] = w; mem.write8(wpeBase + t * C + c, static_cast<uint8_t>(w));
-        }
-    // synthetic prompt ids (64), deterministic in [0, VOCAB).
-    std::vector<uint32_t> prompt(T);
-    for (uint32_t t = 0; t < T; ++t) prompt[t] = sy_mix(0x8000u + t * 2654435761u) % VOCAB;
+    // Synthetic prompt ids (64), deterministic in [0, VOCAB): the shared
+    // fixture's stream-0 prompt, so this bench and the batched bench's stream 0
+    // decode the identical sequence.
+    const std::vector<uint32_t> prompt = synth_prompt(sd, 0u);
 
     // ======================= C++ GOLDEN =======================
-    using namespace gpt2_golden;
-    auto ln_row = [&](const int16_t* x, const std::vector<int32_t>& mln,
-                      const std::vector<int32_t>& bq, uint32_t s, int8_t* out) {
-        ln_reference_row(x, C, kLnP, kLnQ, mln.data(), bq.data(), s, kEps, sfu, kFidRsqrt, out);
-    };
-    // KV mirror per layer: K and V, int8 [NHEAD][T_MAX][HD] (head-major, like the cache).
-    std::vector<std::vector<int8_t>> Kmir(NL, std::vector<int8_t>(static_cast<size_t>(NHEAD) * T_MAX * HD, 0));
-    std::vector<std::vector<int8_t>> Vmir(NL, std::vector<int8_t>(static_cast<size_t>(NHEAD) * T_MAX * HD, 0));
-
-    // --- prefill golden: embedding -> 2 blocks -> ln_f -> lm_head -> g[0] ---
-    std::vector<int16_t> gr(static_cast<size_t>(T) * C);
-    for (uint32_t t = 0; t < T; ++t)
-        for (uint32_t c = 0; c < C; ++c)
-            gr[t * C + c] = resid_add16_elem(static_cast<int16_t>(wte_host[prompt[t] * C + c]),
-                                             wpe_host[t * C + c], kEmbM1, kEmbM2, kEmbS);
-    for (uint32_t L = 0; L < NL; ++L) {
-        std::vector<int8_t> pln(T * C);
-        for (uint32_t t = 0; t < T; ++t) ln_row(&gr[t * C], hc[L].ln1_mln, hc[L].ln1_bq, kLnS, &pln[t * C]);
-        std::vector<int32_t> qc(T * QKV_N);
-        matmul_i32(pln.data(), hw[L].qkv.data(), T, QKV_N, C, qc.data());
-        std::vector<int8_t> q8(T * QKV_N);
-        for (uint32_t t = 0; t < T; ++t) for (uint32_t c = 0; c < QKV_N; ++c)
-            q8[t * QKV_N + c] = requant_plain_elem(qc[t * QKV_N + c], hc[L].qkv_bias[c], hc[L].qkv_M[c], kQkvS);
-        // fill KV mirror prompt rows 0..T-1.
-        for (uint32_t h = 0; h < NHEAD; ++h) for (uint32_t t = 0; t < T; ++t) for (uint32_t d = 0; d < HD; ++d) {
-            Kmir[L][(h * T_MAX + t) * HD + d] = q8[t * QKV_N + 1u * C + h * HD + d];
-            Vmir[L][(h * T_MAX + t) * HD + d] = q8[t * QKV_N + 2u * C + h * HD + d];
-        }
-        std::vector<int8_t> gctx(T * C);
-        for (uint32_t h = 0; h < NHEAD; ++h) {
-            std::vector<int8_t> qh(T * HD), kh(T * HD), vh(T * HD), ch(T * HD);
-            for (uint32_t t = 0; t < T; ++t) for (uint32_t d = 0; d < HD; ++d) {
-                qh[t * HD + d] = q8[t * QKV_N + 0u * C + h * HD + d];
-                kh[t * HD + d] = q8[t * QKV_N + 1u * C + h * HD + d];
-                vh[t * HD + d] = q8[t * QKV_N + 2u * C + h * HD + d];
-            }
-            attention_head_reference(qh.data(), kh.data(), vh.data(), T, HD, sfu, kFidExp2Neg,
-                                     kFidRecipNorm, kScoreM, kScoreS, &hc[L].ctx_M[h * HD], kCtxS, ch.data());
-            for (uint32_t t = 0; t < T; ++t) for (uint32_t d = 0; d < HD; ++d)
-                gctx[t * C + h * HD + d] = ch[t * HD + d];
-        }
-        std::vector<int32_t> pc(T * C);
-        matmul_i32(gctx.data(), hw[L].proj.data(), T, C, C, pc.data());
-        std::vector<int8_t> ao(T * C);
-        for (uint32_t t = 0; t < T; ++t) for (uint32_t c = 0; c < C; ++c)
-            ao[t * C + c] = requant_plain_elem(pc[t * C + c], hc[L].proj_bias[c], hc[L].proj_M[c], kProjS);
-        std::vector<int16_t> r1(T * C);
-        for (uint32_t i = 0; i < T * C; ++i) r1[i] = resid_add16_elem(gr[i], ao[i], kResid1H, kResid1A, kResid1S);
-        std::vector<int8_t> pln2(T * C);
-        for (uint32_t t = 0; t < T; ++t) ln_row(&r1[t * C], hc[L].ln2_mln, hc[L].ln2_bq, kLnS, &pln2[t * C]);
-        std::vector<int32_t> f1(T * FF);
-        matmul_i32(pln2.data(), hw[L].fc1.data(), T, FF, C, f1.data());
-        std::vector<int8_t> glv(T * FF);
-        for (uint32_t t = 0; t < T; ++t) for (uint32_t c = 0; c < FF; ++c)
-            glv[t * FF + c] = requant_gelu_elem(f1[t * FF + c], hc[L].fc1_bias[c], hc[L].fc1_M[c], kFc1S,
-                                                hc[L].gelu_M[c], kGeluS, sfu, kFidGelu);
-        std::vector<int32_t> f2(T * C);
-        matmul_i32(glv.data(), hw[L].fc2.data(), T, C, FF, f2.data());
-        std::vector<int8_t> mo(T * C);
-        for (uint32_t t = 0; t < T; ++t) for (uint32_t c = 0; c < C; ++c)
-            mo[t * C + c] = requant_plain_elem(f2[t * C + c], hc[L].fc2_bias[c], hc[L].fc2_M[c], kFc2S);
-        for (uint32_t i = 0; i < T * C; ++i) gr[i] = resid_add16_elem(r1[i], mo[i], kResid2H, kResid2A, kResid2S);
-    }
-    std::vector<int8_t> glnf(T * C);
-    for (uint32_t t = 0; t < T; ++t) ln_row(&gr[t * C], lnf_mln_h, lnf_bq_h, kLnS, &glnf[t * C]);
-    std::vector<int32_t> glogit_pf(T * VOCAB);
-    matmul_i32(glnf.data(), lm_host.data(), T, VOCAB, C, glogit_pf.data());
-    std::vector<uint32_t> ggen;                 // golden generated ids
-    std::vector<std::vector<int32_t>> glogit;   // golden per-step logits (steps rows)
-    {
-        const int32_t* r = &glogit_pf[(T - 1u) * VOCAB];
-        glogit.emplace_back(r, r + VOCAB);
-        int32_t best = INT32_MIN; uint32_t bid = 0;
-        for (uint32_t v = 0; v < VOCAB; ++v) if (r[v] > best) { best = r[v]; bid = v; }
-        ggen.push_back(bid);
-    }
-
-    // --- decode golden: per step, single-row block with the KV mirror ---
-    for (uint32_t k = 1; k < steps; ++k) {
-        const uint32_t fed = ggen[k - 1u];
-        const uint32_t pos = T + k - 1u, t_cur = T + k;
-        std::vector<int16_t> rrow(C);
-        for (uint32_t c = 0; c < C; ++c)
-            rrow[c] = resid_add16_elem(static_cast<int16_t>(wte_host[fed * C + c]),
-                                       wpe_host[pos * C + c], kEmbM1, kEmbM2, kEmbS);
-        for (uint32_t L = 0; L < NL; ++L) {
-            std::vector<int8_t> pln(C);
-            ln_row(rrow.data(), hc[L].ln1_mln, hc[L].ln1_bq, kLnS, pln.data());
-            std::vector<int32_t> qc(QKV_N);
-            matmul_i32(pln.data(), hw[L].qkv.data(), 1, QKV_N, C, qc.data());
-            std::vector<int8_t> qrow(QKV_N);
-            for (uint32_t c = 0; c < QKV_N; ++c)
-                qrow[c] = requant_plain_elem(qc[c], hc[L].qkv_bias[c], hc[L].qkv_M[c], kQkvS);
-            // append this token's K/V at cache position `pos`.
-            for (uint32_t h = 0; h < NHEAD; ++h) for (uint32_t d = 0; d < HD; ++d) {
-                Kmir[L][(h * T_MAX + pos) * HD + d] = qrow[1u * C + h * HD + d];
-                Vmir[L][(h * T_MAX + pos) * HD + d] = qrow[2u * C + h * HD + d];
-            }
-            std::vector<int8_t> ctxrow(C);
-            for (uint32_t h = 0; h < NHEAD; ++h) {
-                attention_decode_row_reference(&qrow[h * HD], &Kmir[L][h * T_MAX * HD],
-                                               &Vmir[L][h * T_MAX * HD], t_cur, HD, sfu,
-                                               kFidExp2Neg, kFidRecipNorm, kScoreM, kScoreS,
-                                               &hc[L].ctx_M[h * HD], kCtxS, &ctxrow[h * HD]);
-            }
-            std::vector<int32_t> pc(C);
-            matmul_i32(ctxrow.data(), hw[L].proj.data(), 1, C, C, pc.data());
-            std::vector<int8_t> ao(C);
-            for (uint32_t c = 0; c < C; ++c)
-                ao[c] = requant_plain_elem(pc[c], hc[L].proj_bias[c], hc[L].proj_M[c], kProjS);
-            std::vector<int16_t> r1(C);
-            for (uint32_t c = 0; c < C; ++c) r1[c] = resid_add16_elem(rrow[c], ao[c], kResid1H, kResid1A, kResid1S);
-            std::vector<int8_t> pln2(C);
-            ln_row(r1.data(), hc[L].ln2_mln, hc[L].ln2_bq, kLnS, pln2.data());
-            std::vector<int32_t> f1(FF);
-            matmul_i32(pln2.data(), hw[L].fc1.data(), 1, FF, C, f1.data());
-            std::vector<int8_t> glv(FF);
-            for (uint32_t c = 0; c < FF; ++c)
-                glv[c] = requant_gelu_elem(f1[c], hc[L].fc1_bias[c], hc[L].fc1_M[c], kFc1S,
-                                           hc[L].gelu_M[c], kGeluS, sfu, kFidGelu);
-            std::vector<int32_t> f2(C);
-            matmul_i32(glv.data(), hw[L].fc2.data(), 1, C, FF, f2.data());
-            std::vector<int8_t> mo(C);
-            for (uint32_t c = 0; c < C; ++c)
-                mo[c] = requant_plain_elem(f2[c], hc[L].fc2_bias[c], hc[L].fc2_M[c], kFc2S);
-            for (uint32_t c = 0; c < C; ++c) rrow[c] = resid_add16_elem(r1[c], mo[c], kResid2H, kResid2A, kResid2S);
-        }
-        std::vector<int8_t> lnfrow(C);
-        ln_row(rrow.data(), lnf_mln_h, lnf_bq_h, kLnS, lnfrow.data());
-        std::vector<int32_t> logit(VOCAB);
-        matmul_i32(lnfrow.data(), lm_host.data(), 1, VOCAB, C, logit.data());
-        int32_t best = INT32_MIN; uint32_t bid = 0;
-        for (uint32_t v = 0; v < VOCAB; ++v) if (logit[v] > best) { best = logit[v]; bid = v; }
-        glogit.push_back(logit);
-        ggen.push_back(bid);
-    }
+    // The full host trace for this prompt: entry 0 is the prefill result, entry
+    // k the k-th decode step. `steps` counts the prefill as g[0], so the golden
+    // needs steps-1 decode steps. This is the B = 1 case of the same shared
+    // routine the batched bench runs per stream, so the two cannot drift.
+    const StreamTrace g = synth_golden_trace(fx, sfu, prompt, steps - 1u);
+    const std::vector<uint32_t>& ggen = g.ids;
+    const std::vector<std::vector<int32_t>>& glogit = g.logits;
 
     // ======================= DEVICE =======================
     // --- prefill device chain: embedding -> 2 blocks (+harvest) -> ln_f -> lm_head ---
     for (uint32_t t = 0; t < T; ++t)
         for (uint32_t c = 0; c < C; ++c) {
-            const int8_t w = wte_host[prompt[t] * C + c];
+            const int8_t w = fx.wte_host[prompt[t] * C + c];
             mem.write16(emb_wte + (t * C + c) * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
-            mem.write8(emb_wpe + t * C + c, static_cast<uint8_t>(wpe_host[t * C + c]));
+            mem.write8(emb_wpe + t * C + c, static_cast<uint8_t>(fx.wpe_host[t * C + c]));
         }
     Agg prefill;
     if (!do_launch(model, config, RESID_ADD16_SYNTH_ELF,
@@ -673,20 +398,8 @@ int run_synth(const Options& opt, uint32_t steps) {
     const ChainElfs pf_elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, mm.shared,
                             REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF,
                             mm.fused_plain, mm.fused_gelu, mm.fused_resid};
-    std::vector<LayerRT> layers(NL);
+    const std::vector<LayerRT> layers = make_layers(fx);
     for (uint32_t L = 0; L < NL; ++L) {
-        layers[L] = LayerRT{
-            lc[L].ln1_mln, lc[L].ln1_bq, kLnS, kEps,
-            lw[L].qkv, lc[L].qkv_bias, lc[L].qkv_M, kQkvS,
-            kScoreM, kScoreS, kCtxS, lc[L].ctx_M,
-            lw[L].proj, lc[L].proj_bias, lc[L].proj_M, kProjS,
-            kResid1H, kResid1A, kResid1S,
-            lc[L].ln2_mln, lc[L].ln2_bq, kLnS, kEps,
-            lw[L].fc1, lc[L].fc1_bias, lc[L].fc1_M, kFc1S,
-            lc[L].gelu_M, kGeluS,
-            lw[L].fc2, lc[L].fc2_bias, lc[L].fc2_M, kFc2S,
-            kResid2H, kResid2A, kResid2S,
-        };
         run_block(model, config, opt, dims, bufs, pf_elfs, layers[L], prefill, [&]() {
             for (uint32_t t = 0; t < T; ++t)
                 append_kv_row(mem, qkv + t * QKV_N, kv_base, L, t, NHEAD, HD, C, T_MAX);
@@ -694,9 +407,10 @@ int run_synth(const Options& opt, uint32_t steps) {
         if (g_failed) { std::cerr << "synth: prefill layer " << L << " failed\n"; return kExitIncomplete; }
     }
     do_launch(model, config, LAYERNORM_FULL_SYNTH_ELF,
-              {resid_cur, lnf, lnf_mln, lnf_bq, kLnS, kEps}, opt.max_cycles, Cls::LN, prefill, "ln_f");
+              {resid_cur, lnf, fx.lnf_mln, fx.lnf_bq, kLnS, kEps}, opt.max_cycles, Cls::LN,
+              prefill, "ln_f");
     if (g_failed) return kExitIncomplete;
-    do_launch(model, config, mm.shared, {lnf, lmWt, lmC, T, VOCAB, C},
+    do_launch(model, config, mm.shared, {lnf, fx.lm_wt, lmC, T, VOCAB, C},
               opt.max_cycles, Cls::Matmul, prefill, "lm_head");
     if (g_failed) return kExitIncomplete;
 
@@ -722,8 +436,8 @@ int run_synth(const Options& opt, uint32_t steps) {
         for (uint32_t i = 0; i < FF; ++i) mem.write8(gelu + r * FF + i, 0);
     }
     const DecodeModel M{
-        0u, wteBase, wpeBase, kEmbM1, kEmbM2, kEmbS,
-        lmWt, lnf_mln, lnf_bq, kLnS, kEps,
+        0u, fx.wte_base, fx.wpe_base, kEmbM1, kEmbM2, kEmbS,
+        fx.lm_wt, fx.lnf_mln, fx.lnf_bq, kLnS, kEps,
         C, QKV_N, FF, VOCAB, VOCAB, NHEAD, HD, T_MAX, kv_base,
     };
     const DecodeBufs db{emb_wte, emb_wpe, resid_cur, resid1, post_ln, qkvC, qkv,

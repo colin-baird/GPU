@@ -93,6 +93,69 @@
 #include <string>
 #include <vector>
 
+// ---- shared decode-bench ELF fallbacks --------------------------------------
+// CMake target_compile_definitions supply the real paths, so these #ifndef
+// defaults only fire in a standalone compile. They live here — the one header
+// every decode bench pulls in, directly or through gpt2_decode_step.h — rather
+// than being restated per bench: four benches repeating the same seventeen
+// blocks is exactly the kind of list that drifts one entry at a time. Bench-
+// specific ELFs (the batched-attention builds, the B-row row-count sets) stay in
+// the bench that uses them. The matmul ELF macros + arm selection come from
+// gpt2_prefill_chain.h.
+#ifndef LAYERNORM_FULL_ELF
+#define LAYERNORM_FULL_ELF "layernorm_full_cc_kernel.elf"
+#endif
+#ifndef ATTENTION_HEAD_ELF
+#define ATTENTION_HEAD_ELF "attention_head_cc_kernel.elf"
+#endif
+#ifndef REQUANT_PLAIN_ELF
+#define REQUANT_PLAIN_ELF "requant_epilog_plain_cc_kernel.elf"
+#endif
+#ifndef REQUANT_GELU_ELF
+#define REQUANT_GELU_ELF "requant_epilog_gelu_cc_kernel.elf"
+#endif
+#ifndef RESID_ADD16_ELF
+#define RESID_ADD16_ELF "resid_add16_cc_kernel.elf"
+#endif
+// Single-token (t1 == B-row count 1) decode variants + the decode attention kernel.
+#ifndef LAYERNORM_FULL_T1_ELF
+#define LAYERNORM_FULL_T1_ELF "layernorm_full_t1_cc_kernel.elf"
+#endif
+#ifndef REQUANT_PLAIN_T1_ELF
+#define REQUANT_PLAIN_T1_ELF "requant_epilog_plain_t1_cc_kernel.elf"
+#endif
+#ifndef REQUANT_GELU_T1_ELF
+#define REQUANT_GELU_T1_ELF "requant_epilog_gelu_t1_cc_kernel.elf"
+#endif
+#ifndef RESID_ADD16_T1_ELF
+#define RESID_ADD16_T1_ELF "resid_add16_t1_cc_kernel.elf"
+#endif
+#ifndef ATTENTION_DECODE_ELF
+#define ATTENTION_DECODE_ELF "attention_decode_cc_kernel.elf"
+#endif
+// Synthetic-small (d_model=128 / d_ff=512) re-dimensioned variants.
+#ifndef LAYERNORM_FULL_SYNTH_ELF
+#define LAYERNORM_FULL_SYNTH_ELF "layernorm_full_synth_cc_kernel.elf"
+#endif
+#ifndef RESID_ADD16_SYNTH_ELF
+#define RESID_ADD16_SYNTH_ELF "resid_add16_synth_cc_kernel.elf"
+#endif
+#ifndef LAYERNORM_FULL_SYNTH_T1_ELF
+#define LAYERNORM_FULL_SYNTH_T1_ELF "layernorm_full_synth_t1_cc_kernel.elf"
+#endif
+#ifndef RESID_ADD16_SYNTH_T1_ELF
+#define RESID_ADD16_SYNTH_T1_ELF "resid_add16_synth_t1_cc_kernel.elf"
+#endif
+#ifndef ATTENTION_DECODE_SYNTH_ELF
+#define ATTENTION_DECODE_SYNTH_ELF "attention_decode_synth_cc_kernel.elf"
+#endif
+#ifndef SFU_IMAGE_PATH
+#define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
+#endif
+#ifndef GPT2_ARTIFACTS_DIR
+#define GPT2_ARTIFACTS_DIR ""
+#endif
+
 namespace gpt2_decode_batch {
 
 using namespace gpu_sim;
@@ -212,6 +275,16 @@ struct BatchElfs {
 //   element_bytes: 1 = int8, 2 = int16, 4 = int32.
 using BatchStageGate = std::function<void(uint32_t stream, const std::string& key,
                                           uint32_t base, uint32_t count, int elem_bytes)>;
+
+// ---- one stream's decode trace ----------------------------------------------
+// One entry per produced token: the full int32 logits row over the TRUE vocab
+// and its argmax. Device runs and host goldens produce the same shape, which is
+// what makes every cross-check (batched-vs-solo, arm-vs-arm, device-vs-golden) a
+// plain element compare.
+struct StreamTrace {
+    std::vector<uint32_t> ids;
+    std::vector<std::vector<int32_t>> logits;
+};
 
 // Append one stream's fed-token K and V (from its just-computed int8 qkv row)
 // into that stream's KV cache at position `t` for one layer. The qkv row is

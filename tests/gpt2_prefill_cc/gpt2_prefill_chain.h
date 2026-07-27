@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -314,6 +315,29 @@ struct Agg {
         cls_div[static_cast<int>(c)] += lr.stats.divergent_branches;
     }
 };
+
+// Fold a completed stage/step Agg into a running total (cycles + per-class).
+inline void fold(Agg& tot, const Agg& a) {
+    tot.cycles += a.cycles;
+    tot.issued += a.issued;
+    tot.tensor_tile += a.tensor_tile;
+    tot.twait += a.twait;
+    tot.barriers += a.barriers;
+    tot.divergent += a.divergent;
+    for (int ci = 0; ci < kNumCls; ++ci) tot.cls_cycles[ci] += a.cls_cycles[ci];
+}
+
+// Per-class cycle table: absolute cycles and share of the aggregate.
+inline void print_class_split(const Agg& a) {
+    for (int ci = 0; ci < kNumCls; ++ci) {
+        const double pct = a.cycles ? 100.0 * static_cast<double>(a.cls_cycles[ci]) /
+                                          static_cast<double>(a.cycles)
+                                    : 0.0;
+        std::cout << "    " << std::left << std::setw(10) << cls_name(static_cast<Cls>(ci))
+                  << std::right << std::setw(14) << a.cls_cycles[ci] << std::fixed
+                  << std::setprecision(1) << std::setw(7) << pct << "%\n";
+    }
+}
 
 // ---- shared per-layer chain descriptors ------------------------------------
 // Absolute DRAM addresses + scalars for one layer, resolved from either the

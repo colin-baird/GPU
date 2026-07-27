@@ -43,8 +43,7 @@
  * Everything inside a stream is UNCHANGED: layers packed back-to-back, K then V
  * per layer, head-major then time. So every existing offset helper composes —
  * an address is just `stream base + existing per-layer/per-head offset`, and
- * stream 0's addresses are bit-identical to the single-stream map (the
- * unsuffixed helpers below are exactly the stream-0 wrappers).
+ * stream 0's addresses are bit-identical to the single-stream map.
  *
  * Append stays one 64-byte (head_dim) row per head per layer PER STREAM: a
  * batched step scatters B * n_layer * n_head short rows into K and the same
@@ -102,9 +101,8 @@ GPT2_STATIC_ASSERT((uint64_t)GPT2_KV_BASE + GPT2_KV_TOTAL_BYTES <= GPT2_MEM_BYTE
  * in the existing single-stream map shifts. */
 #define GPT2_KV_STREAM_STRIDE   GPT2_KV_TOTAL_BYTES
 
-/* Bytes for a given stream count, and for the full B=16 design point. */
-#define GPT2_KV_BATCH_BYTES(b)    ((b) * GPT2_KV_STREAM_STRIDE)
-#define GPT2_KV_ALL_STREAMS_BYTES GPT2_KV_BATCH_BYTES(GPT2_DECODE_MAX_STREAMS)
+/* Bytes for the full B=16 design point (the extent the map must hold). */
+#define GPT2_KV_ALL_STREAMS_BYTES (GPT2_DECODE_MAX_STREAMS * GPT2_KV_STREAM_STRIDE)
 
 /* Per-stream bases stay 128-B aligned iff the stride is a 128-B multiple. */
 GPT2_STATIC_ASSERT((GPT2_KV_STREAM_STRIDE & 127u) == 0u,
@@ -168,34 +166,15 @@ static inline uint32_t gpt2_kv_row_offset(uint32_t head, uint32_t t,
     return (head * t_max + t) * head_dim;
 }
 
-/* --- fixed-geometry convenience wrappers (real pinned config) -------------- */
-/* Base of stream S's cache in the pinned real batch (S == 0 -> GPT2_KV_BASE). */
+/* --- fixed-geometry convenience wrapper (real pinned config) --------------- */
+/* Base of stream S's cache in the pinned real batch (S == 0 -> GPT2_KV_BASE).
+ * This is the ONLY fixed-geometry wrapper: everything below a stream base is
+ * addressed through the generic gpt2_kv_{k,v}_base / gpt2_kv_row_offset helpers,
+ * because the synthetic-small config has its own dims (2 layers, 2 heads) and
+ * its own bump-allocated base and must share the same call sites. */
 static inline uint32_t gpt2_kv_base_of_stream(uint32_t stream) {
     return gpt2_kv_stream_base(GPT2_KV_BASE, stream, GPT2_DECODE_N_LAYER,
                                GPT2_KV_N_HEAD, GPT2_KV_HEAD_DIM, GPT2_DECODE_T_MAX);
-}
-/* base_of_s(stream, layer): base of layer L's K block in stream S's cache. */
-static inline uint32_t gpt2_kv_base_of_s(uint32_t stream, uint32_t layer) {
-    return gpt2_kv_k_base(gpt2_kv_base_of_stream(stream), layer, GPT2_KV_N_HEAD,
-                          GPT2_KV_HEAD_DIM, GPT2_DECODE_T_MAX);
-}
-/* V-block base of layer L in stream S's cache. */
-static inline uint32_t gpt2_kv_vbase_of_s(uint32_t stream, uint32_t layer) {
-    return gpt2_kv_v_base(gpt2_kv_base_of_stream(stream), layer, GPT2_KV_N_HEAD,
-                          GPT2_KV_HEAD_DIM, GPT2_DECODE_T_MAX);
-}
-/* base_of(layer): base of layer L's K block in the pinned real cache. Unchanged
- * single-stream semantics == stream 0. */
-static inline uint32_t gpt2_kv_base_of(uint32_t layer) {
-    return gpt2_kv_base_of_s(0u, layer);
-}
-/* V-block base of layer L in the pinned real cache (== stream 0). */
-static inline uint32_t gpt2_kv_vbase_of(uint32_t layer) {
-    return gpt2_kv_vbase_of_s(0u, layer);
-}
-/* offset(head, t): byte offset of the (head, t) row within a real K/V block. */
-static inline uint32_t gpt2_kv_offset(uint32_t head, uint32_t t) {
-    return gpt2_kv_row_offset(head, t, GPT2_KV_HEAD_DIM, GPT2_DECODE_T_MAX);
 }
 
 #endif /* GPT2_DECODE_LAYOUT_H */

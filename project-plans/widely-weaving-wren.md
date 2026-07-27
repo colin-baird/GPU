@@ -104,14 +104,22 @@ table (weights + B×KV + B-row staging within 512 MiB); (c) confirm
 
 **Layout.** `gpt2_decode_layout.h` gains `GPT2_DECODE_MAX_STREAMS` (16),
 `GPT2_KV_STREAM_STRIDE` (== the unchanged `GPT2_KV_TOTAL_BYTES`),
-`GPT2_KV_BATCH_BYTES(b)` / `GPT2_KV_ALL_STREAMS_BYTES`, a static assert that
-B=16 fits the map, and stream-aware helpers `gpt2_kv_stream_base(...)` (generic
-geometry, for the synth bump base) / `gpt2_kv_base_of_stream(s)` /
-`gpt2_kv_base_of_s(s,L)` / `gpt2_kv_vbase_of_s(s,L)`. The pre-existing
-`gpt2_kv_base_of(L)` / `gpt2_kv_vbase_of(L)` / `gpt2_kv_offset(h,t)` are
-re-expressed as the stream-0 wrappers with bit-identical semantics; all four
-existing decode benches pass unchanged (`gpt2_decode_step_real`,
-`gpt2_decode_gen_real` bit-exact).
+`GPT2_KV_ALL_STREAMS_BYTES`, a static assert that B=16 fits the map, and
+stream-aware helpers `gpt2_kv_stream_base(...)` (generic geometry, for the synth
+bump base) / `gpt2_kv_base_of_stream(s)`. All four existing decode benches pass
+unchanged (`gpt2_decode_step_real`, `gpt2_decode_gen_real` bit-exact).
+
+*(Consolidation correction, post-Phase-3. Phase 0 also added fixed-real-geometry
+wrappers `gpt2_kv_base_of_s(s,L)` / `gpt2_kv_vbase_of_s(s,L)` and re-expressed
+the pre-existing `gpt2_kv_base_of(L)` / `gpt2_kv_vbase_of(L)` /
+`gpt2_kv_offset(h,t)` as stream-0 wrappers. **All five turned out to be dead** —
+they only ever called each other. The shipped harness uses the generic
+`gpt2_kv_stream_base` + `gpt2_kv_k_base` form throughout, because the
+synthetic-small config has its own geometry and its own bump-allocated base and
+so cannot use a fixed-geometry wrapper. The five were deleted in the
+consolidation pass; `gpt2_kv_base_of_stream` is the one that earned its keep.
+The lesson worth carrying: Phase 0 wrote convenience wrappers for a call site
+Phase 1 had not yet written, and guessed the wrong shape.)*
 
 **(a) KV footprint.** Per stream: block 12·96·64 = 73,728 B; layer stride
 147,456 B; all 12 layers **1,769,472 B (1.6875 MiB)**. B=16 = **28,311,552 B
@@ -146,7 +154,11 @@ Rows 0..15 are therefore already addressable and already zero. Live extent at
 B=16 is 3,895,552 B (3.72 MiB) of the 15,597,824 B already allocated — 25%,
 zero new DRAM. Row addressing is uniform (`base + s * width * elem_bytes`; every
 buffer is dense row-major with pitch == its natural width), so v1 attention
-passes `b.qkv + s*QKV_N`, `b.ctx + s*C`, `gpt2_kv_{base,vbase}_of_s(s, L)`.
+passes `b.qkv + s*QKV_N`, `b.ctx + s*C`, and — as shipped — the K/V block bases
+from the GENERIC helpers, `gpt2_kv_{k,v}_base(gpt2_kv_stream_base(M.kv_base, s,
+n_layer, n_head, hd, t_max), L, …)`, not the fixed-real-geometry wrappers: the
+synthetic-small config has its own dims (2 layers, 2 heads) and its own
+bump-allocated cache base and must share the same call sites.
 `attn_params` / `rq_params` stay single shared blocks — their contents are
 per-*layer* constants, identical across streams under lockstep (the one place
 continuous batching would break, hence the non-goal). Pad rows are a *cycle*

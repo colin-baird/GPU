@@ -8,14 +8,12 @@
 //   * elementwise stages use the single-token (t1) kernel variants
 //     (layernorm_full_t1 / resid_add16_t1 / requant_epilog_{plain,gelu}_t1),
 //   * the four projections + lm_head run the MM_MT16 narrow-M matmul_shared
-//     build as 4-WARP launches with M padded to 16 (the 2026-07 bottleneck
-//     audit: decode matmuls are array-bound on padded rows post-copy-engine,
-//     so M 64 -> 16 is ~3.7x per shape — the same override the prefill bench
-//     ships for its lm_head). The live activation is row 0 of a 64-row
-//     A-staging buffer (rows 1..63 zeroed once at init, see the bench; MT16
-//     reads rows 0..15), and only C row 0 is consumed by the following t1
-//     requant / argmax. When the MT16 ELF is absent or num_warps < 4 (the
-//     w2 adversarial CI variant), the classic M=64 path is preserved,
+//     build as 4-warp launches (rationale and the classic-M=64 fallback are
+//     stated once at gpt2_decode_batch.h's kMPad / kMPadMt16, which is where
+//     the selection is implemented). The live activation is row 0 of the
+//     64-row A-staging buffers (rows 1..63 zeroed once at init, see the
+//     bench), and only C row 0 is consumed by the following t1 requant /
+//     argmax,
 //   * attention is the variable-T single-row `attention_decode` kernel reading
 //     the pinned KV cache (K/V of positions 0..T_cur-1) — the caller must have
 //     appended positions < t_prev already (prefill harvest) and this routine
@@ -32,9 +30,9 @@
 // (gpt2_decode_step_real / gpt2_decode_gen_real) are bit-exact AND
 // cycle-identical proof of the reduction.
 //
-// The shared pieces — DecodeBufs / DecodeModel / append_kv_row / the M-padding
-// constants — live in gpt2_decode_batch.h and are re-exported into this
-// namespace below, so existing `gpt2_decode_step::` callers are unaffected.
+// The shared pieces — DecodeBufs / DecodeModel / append_kv_row / kMPad — live in
+// gpt2_decode_batch.h and are re-exported into this namespace below for the
+// `gpt2_decode_step::` callers that already name them, so the move is invisible.
 //
 // PHASE-4 LOOPABILITY. run_decode_step is a pure function of (fed_token, t_prev,
 // t_cur) over a fixed buffer/weight/cache set. Its side effects are exactly:
@@ -86,20 +84,19 @@ using gpt2_decode_batch::append_kv_row;
 using gpt2_decode_batch::DecodeBufs;
 using gpt2_decode_batch::DecodeModel;
 using gpt2_decode_batch::kMPad;
-using gpt2_decode_batch::kMPadMt16;
 
 // ---- ELF bundle for the decode step (t1 elementwise + matmul + attn_decode) --
 // This is the B = 1 row-ELF set plus the B-invariant matmul/attention builds;
-// run_decode_step repackages it as a gpt2_decode_batch::BatchElfs.
+// run_decode_step repackages it as a gpt2_decode_batch::BatchElfs, whose
+// identically-named fields carry the field documentation.
 struct DecodeElfs {
     std::string ln_t1;        // layernorm_full_t1 (single-token LayerNorm)
-    std::string matmul;       // matmul_shared (classic, M padded to 64; fallback)
+    std::string matmul;
     std::string rq_plain_t1;  // requant_epilog_plain_t1
     std::string rq_gelu_t1;   // requant_epilog_gelu_t1
     std::string resid_t1;     // resid_add16_t1 (also drives the embedding add)
-    std::string attn_decode;  // attention_decode (all heads, this layer, T_cur)
-    std::string matmul_mt16;  // MM_MT16 narrow-M build (4-warp launches, M
-                              // padded to 16). Empty -> classic `matmul` path.
+    std::string attn_decode;
+    std::string matmul_mt16;
 };
 
 // gate(key, device_base_of_row0, element_count, element_bytes)

@@ -32,7 +32,8 @@
 //
 //   SYNTH CI (default; always runs, no weights). B in {1,2,4} at d_model 128,
 //     2 layers, 2 heads, vocab 256, DISTINCT deterministic prompts per stream
-//     (so the cross-check below has teeth). Per stream, two checks: (i) the
+//     (so the cross-check below has teeth; --dup-prompts narrows that to two
+//     distinct prompts to exercise the prefill memoization). Per stream, two checks: (i) the
 //     prefill logits row + every decode step's logits row and token id bit-exact
 //     vs a host C++ golden composed from tests/common/gpt2_stage_goldens.h, and
 //     (ii) STREAM-VS-SOLO — the same prompt re-run batch-1 in the same process
@@ -41,7 +42,9 @@
 //     CROSS-ARM — the identical batch re-run on the other attention arm from
 //     restored caches, required to match every stream and step. Plus the B<tile
 //     PAD-ROW gate (plan Risk #2): with B < 16 live rows, rows B..63 of the four
-//     matmul A-staging buffers must still be all-zero after the last step.
+//     matmul A-staging buffers must still be all-zero after the last step. Plus,
+//     under --prefill-each, the MEMO gate: streams sharing a prompt were
+//     prefilled independently, so their KV snapshots must be byte-identical.
 //
 //   REAL GATE A — identical prompts (--real --batch 16). B copies of the study
 //     prompt. Every stream's per-step int32 logits row must equal the existing
@@ -74,12 +77,17 @@
 // independent prefills, and `--prefill-each` forces a real per-stream prefill
 // for the record. The replication is itself verified: under --prefill-each,
 // every group of streams sharing a prompt must produce BYTE-IDENTICAL caches,
-// which is exactly what replication produces (run it at --real --batch 4
-// --steps 1 --prefill-each; B=2 is reserved for gate B's distinct prompts).
+// which is exactly what replication produces (verify_memo_groups). The synth
+// mode runs the SAME check and carries the standing CI gate for it — its
+// prompts are distinct per stream by default, so --dup-prompts gives stream s
+// prompt s%2 to create the shared-prompt groups; see the memo CTests. Real mode
+// exercises it at --real --batch 4 --steps 1 --prefill-each (B=2 is reserved
+// for gate B's distinct prompts).
 //
 // CLI: --batch B (default 16 real / 2 synth), --steps N (default 2; N is the
 // number of batched DECODE steps after prefill), --real, --artifacts-dir=<dir>,
-// --num-warps=N, --max-cycles=N, --prefill-each, --looped-attention,
+// --num-warps=N, --max-cycles=N, --prefill-each, --dup-prompts (synth: stream s
+// takes prompt s%2, so two streams share a prompt group), --looped-attention,
 // --batched-attention, --json. A B with no built row-count ELF set is rejected
 // by BatchElfs::elfs_for_rows (built row counts: {1,2,4,8,16} real,
 // {1,2,4} synth).
@@ -97,8 +105,8 @@
 #include "attention_head_params.h"
 #include "gpt2_decode_batch.h"
 #include "gpt2_decode_layout.h"
+#include "gpt2_decode_synth.h"
 #include "gpt2_prefill_chain.h"
-#include "gpt2_prefill_synth.h"
 #include "requant_epilog_params.h"
 
 #include <array>
@@ -119,66 +127,24 @@
 #include "gpt2_decode_prefill.h"   // shared real-weight prefill (weights, embed, blocks, head)
 #endif
 
-#ifndef LAYERNORM_FULL_ELF
-#define LAYERNORM_FULL_ELF "layernorm_full_cc_kernel.elf"
-#endif
-#ifndef ATTENTION_HEAD_ELF
-#define ATTENTION_HEAD_ELF "attention_head_cc_kernel.elf"
-#endif
-// Matmul ELF macros + arm selection (matmul_elfs / wspec_warp_gate) come from
-// gpt2_prefill_chain.h; CMake target_compile_definitions supply the real paths.
-#ifndef REQUANT_PLAIN_ELF
-#define REQUANT_PLAIN_ELF "requant_epilog_plain_cc_kernel.elf"
-#endif
-#ifndef REQUANT_GELU_ELF
-#define REQUANT_GELU_ELF "requant_epilog_gelu_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_ELF
-#define RESID_ADD16_ELF "resid_add16_cc_kernel.elf"
-#endif
-#ifndef ATTENTION_DECODE_ELF
-#define ATTENTION_DECODE_ELF "attention_decode_cc_kernel.elf"
-#endif
-#ifndef ATTENTION_DECODE_SYNTH_ELF
-#define ATTENTION_DECODE_SYNTH_ELF "attention_decode_synth_cc_kernel.elf"
-#endif
+// The shared decode-bench ELF fallbacks (block stages, the t1 == 1-row
+// variants, attention_decode, the synth-width builds, SFU_IMAGE_PATH,
+// GPT2_ARTIFACTS_DIR) come from gpt2_decode_batch.h; the matmul ELF macros +
+// arm selection (matmul_elfs / wspec_warp_gate) come from gpt2_prefill_chain.h.
+// Only this bench's own ELFs are declared here. CMake target_compile_definitions
+// supply the real paths.
+//
+// Batched-attention builds (plan Phase 2).
 #ifndef ATTENTION_DECODE_BATCH_ELF
 #define ATTENTION_DECODE_BATCH_ELF "attention_decode_batch_cc_kernel.elf"
 #endif
 #ifndef ATTENTION_DECODE_BATCH_SYNTH_ELF
 #define ATTENTION_DECODE_BATCH_SYNTH_ELF "attention_decode_batch_synth_cc_kernel.elf"
 #endif
-#ifndef LAYERNORM_FULL_SYNTH_ELF
-#define LAYERNORM_FULL_SYNTH_ELF "layernorm_full_synth_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_SYNTH_ELF
-#define RESID_ADD16_SYNTH_ELF "resid_add16_synth_cc_kernel.elf"
-#endif
-// Row-count (B) elementwise builds. Row count 1 is the pre-existing "t1" naming;
-// rows 2/4/8/16 are the widely-weaving-wren Phase-0B DEFINES combos. requant has
-// NO synth-width variant on purpose: its column count is a runtime kernel arg,
-// so the real-width RQ_ROWS=B ELFs serve both widths.
-#ifndef LAYERNORM_FULL_T1_ELF
-#define LAYERNORM_FULL_T1_ELF "layernorm_full_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_PLAIN_T1_ELF
-#define REQUANT_PLAIN_T1_ELF "requant_epilog_plain_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_GELU_T1_ELF
-#define REQUANT_GELU_T1_ELF "requant_epilog_gelu_t1_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_T1_ELF
-#define RESID_ADD16_T1_ELF "resid_add16_t1_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_SYNTH_T1_ELF
-#define LAYERNORM_FULL_SYNTH_T1_ELF "layernorm_full_synth_t1_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_SYNTH_T1_ELF
-#define RESID_ADD16_SYNTH_T1_ELF "resid_add16_synth_t1_cc_kernel.elf"
-#endif
-// Standalone-compile fallbacks for the B-row builds (CMake supplies the real
-// paths). GPT2_BATCH_ROW_ELFS(B) expands to the four real-width ELF paths in
-// RowElfs field order.
+// Row-count (B) elementwise builds, rows 2/4/8/16 (the widely-weaving-wren
+// Phase-0B DEFINES combos; row count 1 is the pre-existing "t1" naming).
+// requant has NO synth-width variant on purpose: its column count is a runtime
+// kernel arg, so the real-width RQ_ROWS=B ELFs serve both widths.
 #ifndef LAYERNORM_FULL_B2_ELF
 #define LAYERNORM_FULL_B2_ELF "layernorm_full_b2_cc_kernel.elf"
 #endif
@@ -203,29 +169,29 @@
 #ifndef RESID_ADD16_B16_ELF
 #define RESID_ADD16_B16_ELF "resid_add16_b16_cc_kernel.elf"
 #endif
-#ifndef REQUANT_PLAIN_B2_ELF
-#define REQUANT_PLAIN_B2_ELF "requant_epilog_plain_b2_cc_kernel.elf"
+#ifndef REQUANT_EPILOG_PLAIN_B2_ELF
+#define REQUANT_EPILOG_PLAIN_B2_ELF "requant_epilog_plain_b2_cc_kernel.elf"
 #endif
-#ifndef REQUANT_PLAIN_B4_ELF
-#define REQUANT_PLAIN_B4_ELF "requant_epilog_plain_b4_cc_kernel.elf"
+#ifndef REQUANT_EPILOG_PLAIN_B4_ELF
+#define REQUANT_EPILOG_PLAIN_B4_ELF "requant_epilog_plain_b4_cc_kernel.elf"
 #endif
-#ifndef REQUANT_PLAIN_B8_ELF
-#define REQUANT_PLAIN_B8_ELF "requant_epilog_plain_b8_cc_kernel.elf"
+#ifndef REQUANT_EPILOG_PLAIN_B8_ELF
+#define REQUANT_EPILOG_PLAIN_B8_ELF "requant_epilog_plain_b8_cc_kernel.elf"
 #endif
-#ifndef REQUANT_PLAIN_B16_ELF
-#define REQUANT_PLAIN_B16_ELF "requant_epilog_plain_b16_cc_kernel.elf"
+#ifndef REQUANT_EPILOG_PLAIN_B16_ELF
+#define REQUANT_EPILOG_PLAIN_B16_ELF "requant_epilog_plain_b16_cc_kernel.elf"
 #endif
-#ifndef REQUANT_GELU_B2_ELF
-#define REQUANT_GELU_B2_ELF "requant_epilog_gelu_b2_cc_kernel.elf"
+#ifndef REQUANT_EPILOG_GELU_B2_ELF
+#define REQUANT_EPILOG_GELU_B2_ELF "requant_epilog_gelu_b2_cc_kernel.elf"
 #endif
-#ifndef REQUANT_GELU_B4_ELF
-#define REQUANT_GELU_B4_ELF "requant_epilog_gelu_b4_cc_kernel.elf"
+#ifndef REQUANT_EPILOG_GELU_B4_ELF
+#define REQUANT_EPILOG_GELU_B4_ELF "requant_epilog_gelu_b4_cc_kernel.elf"
 #endif
-#ifndef REQUANT_GELU_B8_ELF
-#define REQUANT_GELU_B8_ELF "requant_epilog_gelu_b8_cc_kernel.elf"
+#ifndef REQUANT_EPILOG_GELU_B8_ELF
+#define REQUANT_EPILOG_GELU_B8_ELF "requant_epilog_gelu_b8_cc_kernel.elf"
 #endif
-#ifndef REQUANT_GELU_B16_ELF
-#define REQUANT_GELU_B16_ELF "requant_epilog_gelu_b16_cc_kernel.elf"
+#ifndef REQUANT_EPILOG_GELU_B16_ELF
+#define REQUANT_EPILOG_GELU_B16_ELF "requant_epilog_gelu_b16_cc_kernel.elf"
 #endif
 #ifndef LAYERNORM_FULL_SYNTH_B2_ELF
 #define LAYERNORM_FULL_SYNTH_B2_ELF "layernorm_full_synth_b2_cc_kernel.elf"
@@ -239,15 +205,12 @@
 #ifndef RESID_ADD16_SYNTH_B4_ELF
 #define RESID_ADD16_SYNTH_B4_ELF "resid_add16_synth_b4_cc_kernel.elf"
 #endif
+// GPT2_BATCH_ROW_ELFS(B) expands to the four real-width ELF paths in RowElfs
+// field order (so a literal grep for REQUANT_EPILOG_PLAIN_B8_ELF's use site
+// finds only this paste -- the macros above are all consumed).
 #define GPT2_BATCH_ROW_ELFS(B)                                             \
-    LAYERNORM_FULL_B##B##_ELF, REQUANT_PLAIN_B##B##_ELF,                   \
-        REQUANT_GELU_B##B##_ELF, RESID_ADD16_B##B##_ELF
-#ifndef SFU_IMAGE_PATH
-#define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
-#endif
-#ifndef GPT2_ARTIFACTS_DIR
-#define GPT2_ARTIFACTS_DIR ""
-#endif
+    LAYERNORM_FULL_B##B##_ELF, REQUANT_EPILOG_PLAIN_B##B##_ELF,            \
+        REQUANT_EPILOG_GELU_B##B##_ELF, RESID_ADD16_B##B##_ELF
 
 using namespace gpu_sim;
 using namespace gpt2_chain;
@@ -257,6 +220,7 @@ using gpt2_decode_batch::DecodeBufs;
 using gpt2_decode_batch::DecodeModel;
 using gpt2_decode_batch::kMPad;
 using gpt2_decode_batch::RowElfs;
+using gpt2_decode_batch::StreamTrace;
 using gpt2_decode_batch::run_decode_step_batched;
 
 namespace {
@@ -267,6 +231,8 @@ struct BatchOptions {
     uint32_t batch = 0;          // 0 => mode default (16 real / 2 synth)
     uint32_t steps = 2;          // batched DECODE steps after prefill
     bool prefill_each = false;   // force a genuine per-stream prefill
+    bool dup_prompts = false;    // synth: stream s gets prompt (s % 2), so two
+                                 // streams share a prompt group (memo coverage)
     bool json = false;
     // ATTENTION ARM A/B (plan § Phase 2). Neither flag => the shape-aware
     // default in use_batched_attention(); the flags force one arm for the A/B
@@ -306,6 +272,8 @@ BatchOptions extract_batch_options(int& argc, char* argv[]) {
             bo.steps = static_cast<uint32_t>(std::stoul(a.substr(8), nullptr, 0));
         } else if (a == "--prefill-each") {
             bo.prefill_each = true;
+        } else if (a == "--dup-prompts") {
+            bo.dup_prompts = true;
         } else if (a == "--json") {
             bo.json = true;
         } else {
@@ -319,37 +287,6 @@ BatchOptions extract_batch_options(int& argc, char* argv[]) {
     }
     return bo;
 }
-
-// ---- cycle bookkeeping -----------------------------------------------------
-void fold(Agg& tot, const Agg& a) {
-    tot.cycles += a.cycles;
-    tot.issued += a.issued;
-    tot.tensor_tile += a.tensor_tile;
-    tot.twait += a.twait;
-    tot.barriers += a.barriers;
-    tot.divergent += a.divergent;
-    for (int ci = 0; ci < kNumCls; ++ci) tot.cls_cycles[ci] += a.cls_cycles[ci];
-}
-
-void print_class_split(const Agg& a) {
-    for (int ci = 0; ci < kNumCls; ++ci) {
-        const double pct = a.cycles ? 100.0 * static_cast<double>(a.cls_cycles[ci]) /
-                                          static_cast<double>(a.cycles)
-                                    : 0.0;
-        std::cout << "    " << std::left << std::setw(10) << cls_name(static_cast<Cls>(ci))
-                  << std::right << std::setw(14) << a.cls_cycles[ci] << std::fixed
-                  << std::setprecision(1) << std::setw(7) << pct << "%\n";
-    }
-}
-
-// ---- per-stream decode trace ------------------------------------------------
-// One entry per executed decode step: the full int32 logits row over the TRUE
-// vocab and the argmax token id. Batched and solo runs produce the same shape,
-// which is what makes the stream-vs-solo gate a plain memcmp.
-struct StreamTrace {
-    std::vector<uint32_t> ids;
-    std::vector<std::vector<int32_t>> logits;
-};
 
 // Read one stream's int32 logits row (pitch `vocab_pad`, `vocab_true` values).
 std::vector<int32_t> read_logits_row(FlatMemory& mem, uint32_t lmC, uint32_t stream,
@@ -418,6 +355,33 @@ std::vector<uint8_t> kv_snapshot(FlatMemory& mem, uint32_t base, uint32_t bytes)
 
 void kv_restore(FlatMemory& mem, uint32_t base, const std::vector<uint8_t>& in) {
     for (size_t i = 0; i < in.size(); ++i) mem.write8(base + static_cast<uint32_t>(i), in[i]);
+}
+
+// MEMOIZATION VERIFICATION (--prefill-each). With memoization off, every stream
+// gets a genuine prefill, so streams sharing a prompt produce INDEPENDENTLY
+// COMPUTED snapshots. They must be byte-identical — which is exactly what the
+// memoized path produces by construction, so this is the standing proof that
+// replication is not a correctness shortcut. Returns the number of multi-stream
+// prompt groups found and, via `fail`, the number of byte-differing snapshots.
+uint32_t verify_memo_groups(const std::vector<PrefillSnap>& snaps, uint32_t& fail) {
+    uint32_t groups = 0;
+    for (size_t i = 0; i < snaps.size(); ++i) {
+        bool head = true;
+        for (size_t j = 0; j < i; ++j) {
+            if (snaps[j].prompt == snaps[i].prompt) { head = false; break; }
+        }
+        if (!head) continue;
+        uint32_t members = 0;
+        for (size_t j = i; j < snaps.size(); ++j) {
+            if (snaps[j].prompt != snaps[i].prompt) continue;
+            ++members;
+            if (snaps[j].kv != snaps[i].kv || snaps[j].first_token != snaps[i].first_token) {
+                ++fail;
+            }
+        }
+        if (members > 1u) ++groups;
+    }
+    return groups;
 }
 
 // ---- A-staging pad rows -----------------------------------------------------
@@ -655,22 +619,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     // exactly what replication produces.
     uint32_t memo_groups = 0, memo_fail = 0;
     if (bo.prefill_each) {
-        for (size_t i = 0; i < snaps.size(); ++i) {
-            bool head = true;
-            for (size_t j = 0; j < i; ++j) {
-                if (snaps[j].prompt == snaps[i].prompt) { head = false; break; }
-            }
-            if (!head) continue;
-            uint32_t members = 0;
-            for (size_t j = i; j < snaps.size(); ++j) {
-                if (snaps[j].prompt != snaps[i].prompt) continue;
-                ++members;
-                if (snaps[j].kv != snaps[i].kv || snaps[j].first_token != snaps[i].first_token) {
-                    ++memo_fail;
-                }
-            }
-            if (members > 1u) ++memo_groups;
-        }
+        memo_groups = verify_memo_groups(snaps, memo_fail);
         std::cout << "  MEMO-VERIFY: " << real_prefills << " genuine prefills, " << memo_groups
                   << " multi-stream prompt group(s), " << memo_fail
                   << " byte-differing snapshot(s)\n";
@@ -759,10 +708,10 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         BatchElfs be_solo = be;
         be_solo.batched_attn = false;
         std::vector<StreamTrace> solo;
-        std::vector<uint64_t> solo_cycles;
+        std::vector<uint64_t> solo_step_cycles;
         Agg solo_total;
         if (!run_steps(model, config, opt, Ms, layers, db, be_solo, kT, {s1.first_token}, steps,
-                       solo, solo_cycles, solo_total)) {
+                       solo, solo_step_cycles, solo_total)) {
             std::cerr << "  gate B: a solo decode launch failed\n";
             return kExitIncomplete;
         }
@@ -779,7 +728,9 @@ int run_real(const Options& opt, const BatchOptions& bo) {
                       << (gate_b_control == 0 ? "OK (they differ)" : "VACUOUS (identical!)")
                       << "\n";
             std::cout << "  solo decode cycles (" << steps << " steps): " << solo_total.cycles
-                      << "\n";
+                      << "  per step:";
+            for (const uint64_t c : solo_step_cycles) std::cout << " " << c;
+            std::cout << "\n";
         }
     }
 
@@ -830,6 +781,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
 namespace {
 
 int run_synth(const Options& opt, const BatchOptions& bo) {
+    using namespace gpt2_decode_synth;
     constexpr uint32_t T = GPT2_DECODE_PROMPT, C = 128, NHEAD = GPT2_KV_SYN_N_HEAD, HD = 64;
     constexpr uint32_t FF = 512, NL = GPT2_DECODE_SYN_N_LAYER, VOCAB = 256;
     constexpr uint32_t QKV_N = 3u * C, T_MAX = GPT2_DECODE_T_MAX;
@@ -853,9 +805,11 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     std::map<uint32_t, RowElfs> rows{
         {1u, RowElfs{LAYERNORM_FULL_SYNTH_T1_ELF, REQUANT_PLAIN_T1_ELF, REQUANT_GELU_T1_ELF,
                      RESID_ADD16_SYNTH_T1_ELF}},
-        {2u, RowElfs{LAYERNORM_FULL_SYNTH_B2_ELF, REQUANT_PLAIN_B2_ELF, REQUANT_GELU_B2_ELF,
+        {2u, RowElfs{LAYERNORM_FULL_SYNTH_B2_ELF, REQUANT_EPILOG_PLAIN_B2_ELF,
+                     REQUANT_EPILOG_GELU_B2_ELF,
                      RESID_ADD16_SYNTH_B2_ELF}},
-        {4u, RowElfs{LAYERNORM_FULL_SYNTH_B4_ELF, REQUANT_PLAIN_B4_ELF, REQUANT_GELU_B4_ELF,
+        {4u, RowElfs{LAYERNORM_FULL_SYNTH_B4_ELF, REQUANT_EPILOG_PLAIN_B4_ELF,
+                     REQUANT_EPILOG_GELU_B4_ELF,
                      RESID_ADD16_SYNTH_B4_ELF}},
     };
     const bool batched_attn = use_batched_attention(bo, B);
@@ -869,28 +823,22 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
 
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
 
+    SimConfig config;
+    config.num_warps = opt.num_warps;
+    config.memory_backend = opt.memory_backend;
+    config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.validate();
+    FunctionalModel model(config);
+    load_lookup_table(model, SFU_IMAGE_PATH);
+    auto& mem = model.memory();
+
     // --- DRAM map (64 MB config; clear of kernel stacks @ [0x03F00000)) ---
+    // The weight/constant/embedding images (and their host mirrors) come from
+    // the shared synth fixture, which allocates them in this same bump arena.
     uint32_t p = 0x00100000u;
     auto alloc = [&](uint32_t bytes) { uint32_t b = p; p += (bytes + 127u) & ~127u; return b; };
-    struct LW { uint32_t qkv, proj, fc1, fc2; };
-    std::vector<LW> lw(NL);
-    for (uint32_t L = 0; L < NL; ++L) {
-        lw[L].qkv = alloc(C * QKV_N); lw[L].proj = alloc(C * C);
-        lw[L].fc1 = alloc(C * FF); lw[L].fc2 = alloc(FF * C);
-    }
-    const uint32_t lmWt = alloc(C * VOCAB);
-    struct LC {
-        uint32_t ln1_mln, ln1_bq, ln2_mln, ln2_bq, qkv_bias, qkv_M, proj_bias, proj_M,
-                 fc1_bias, fc1_M, gelu_M, fc2_bias, fc2_M, ctx_M;
-    };
-    std::vector<LC> lc(NL);
-    for (uint32_t L = 0; L < NL; ++L) {
-        lc[L] = {alloc(C * 4), alloc(C * 4), alloc(C * 4), alloc(C * 4), alloc(QKV_N * 4),
-                 alloc(QKV_N * 4), alloc(C * 4), alloc(C * 4), alloc(FF * 4), alloc(FF * 4),
-                 alloc(FF * 4), alloc(C * 4), alloc(C * 4), alloc(C * 4)};
-    }
-    const uint32_t lnf_mln = alloc(C * 4), lnf_bq = alloc(C * 4);
-    const uint32_t wteBase = alloc(VOCAB * C), wpeBase = alloc(T_MAX * C);
+    const SynthDims sd{C, QKV_N, FF, NL, NHEAD, HD, VOCAB, T, T_MAX};
+    const Fixture fx = build_synth_fixture(mem, alloc, sd, /*with_head=*/true);
     // activation buffers (all [64][*] so the M-padded decode matmuls have 64 rows).
     const uint32_t emb_wte = alloc(T * C * 2), emb_wpe = alloc(T * C);
     const uint32_t resid_cur = alloc(T * C * 2), resid1 = alloc(T * C * 2);
@@ -912,254 +860,26 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         return kExitError;
     }
 
-    SimConfig config;
-    config.num_warps = opt.num_warps;
-    config.memory_backend = opt.memory_backend;
-    config.dramsim3_config_path = opt.dramsim3_config_path;
-    config.validate();
-    FunctionalModel model(config);
-    load_lookup_table(model, SFU_IMAGE_PATH);
-    auto& mem = model.memory();
-
-    // --- deterministic synthetic weights + constants (shared generators) ---
-    using namespace gpt2_synth;
-    // Same constant set as the single-stream generation bench: qkv/proj/fc2/gelu
-    // shifts in the fused-epilog hi range [33,63] and fc1 in the lo range [1,31]
-    // (matmul_fused_params.h contract), mirroring the real manifest ranges.
-    const uint32_t kLnS = 30, kQkvS = 33, kProjS = 33, kFc1S = 20, kGeluS = 33, kFc2S = 33;
-    const uint32_t kEps = 0;
-    const int32_t kScoreM = 1632463904; const uint32_t kScoreS = 30, kCtxS = 45;
-    const int32_t kResid1H = 1077045, kResid1A = 1077748313; const uint32_t kResid1S = 22;
-    const int32_t kResid2H = 764720, kResid2A = 1075888625; const uint32_t kResid2S = 22;
-    const int32_t kEmbM1 = 33554432, kEmbM2 = 16777216; const uint32_t kEmbS = 22;
-
-    struct HW { std::vector<int8_t> qkv, proj, fc1, fc2; };
-    std::vector<HW> hw(NL);
-    struct HC {
-        std::vector<int32_t> ln1_mln, ln1_bq, ln2_mln, ln2_bq, qkv_bias, qkv_M, proj_bias,
-            proj_M, fc1_bias, fc1_M, gelu_M, fc2_bias, fc2_M, ctx_M;
-    };
-    std::vector<HC> hc(NL);
-    for (uint32_t L = 0; L < NL; ++L) {
-        gen_wt(mem, lw[L].qkv, C, QKV_N, 0x1000u + L * 7u, hw[L].qkv);
-        gen_wt(mem, lw[L].proj, C, C, 0x2000u + L * 7u, hw[L].proj);
-        gen_wt(mem, lw[L].fc1, C, FF, 0x3000u + L * 7u, hw[L].fc1);
-        gen_wt(mem, lw[L].fc2, FF, C, 0x4000u + L * 7u, hw[L].fc2);
-        gen_lnmln(mem, lc[L].ln1_mln, C, 0x11u + L, hc[L].ln1_mln);
-        gen_lnbq(mem, lc[L].ln1_bq, C, 0x12u + L, hc[L].ln1_bq);
-        gen_lnmln(mem, lc[L].ln2_mln, C, 0x13u + L, hc[L].ln2_mln);
-        gen_lnbq(mem, lc[L].ln2_bq, C, 0x14u + L, hc[L].ln2_bq);
-        gen_bias(mem, lc[L].qkv_bias, QKV_N, 0x21u + L, hc[L].qkv_bias);
-        gen_M(mem, lc[L].qkv_M, QKV_N, 0x22u + L, hc[L].qkv_M);
-        gen_bias(mem, lc[L].proj_bias, C, 0x23u + L, hc[L].proj_bias);
-        gen_M(mem, lc[L].proj_M, C, 0x24u + L, hc[L].proj_M);
-        gen_bias(mem, lc[L].fc1_bias, FF, 0x25u + L, hc[L].fc1_bias);
-        gen_M(mem, lc[L].fc1_M, FF, 0x26u + L, hc[L].fc1_M);
-        gen_M(mem, lc[L].gelu_M, FF, 0x27u + L, hc[L].gelu_M);
-        gen_bias(mem, lc[L].fc2_bias, C, 0x28u + L, hc[L].fc2_bias);
-        gen_M(mem, lc[L].fc2_M, C, 0x29u + L, hc[L].fc2_M);
-        gen_M(mem, lc[L].ctx_M, C, 0x2Au + L, hc[L].ctx_M);
-    }
-    std::vector<int8_t> lm_host; gen_wt(mem, lmWt, C, VOCAB, 0x5000u, lm_host);
-    std::vector<int32_t> lnf_mln_h, lnf_bq_h;
-    gen_lnmln(mem, lnf_mln, C, 0x31u, lnf_mln_h); gen_lnbq(mem, lnf_bq, C, 0x32u, lnf_bq_h);
-
-    std::vector<int8_t> wte_host(static_cast<size_t>(VOCAB) * C),
-        wpe_host(static_cast<size_t>(T_MAX) * C);
-    for (uint32_t v = 0; v < VOCAB; ++v)
-        for (uint32_t c = 0; c < C; ++c) {
-            const int8_t w = sy_i8(0x6000u + v * 131u + c * 977u);
-            wte_host[v * C + c] = w; mem.write8(wteBase + v * C + c, static_cast<uint8_t>(w));
-        }
-    for (uint32_t t = 0; t < T_MAX; ++t)
-        for (uint32_t c = 0; c < C; ++c) {
-            const int8_t w = sy_i8(0x7000u + t * 131u + c * 977u);
-            wpe_host[t * C + c] = w; mem.write8(wpeBase + t * C + c, static_cast<uint8_t>(w));
-        }
-
-    // DISTINCT prompt per stream (the stream index enters the mix), so the
+    // --- prompts: DISTINCT per stream (the stream index enters the mix), so the
     // stream-vs-solo cross-check is not trivially satisfied by identical work.
-    auto stream_prompt = [&](uint32_t s) {
-        std::vector<uint32_t> pr(T);
-        for (uint32_t t = 0; t < T; ++t) {
-            pr[t] = sy_mix(0x8000u + s * 0x9E3779B9u + t * 2654435761u) % VOCAB;
-        }
-        return pr;
-    };
+    // --dup-prompts instead gives stream s prompt (s % 2), which is what puts
+    // two streams in one prompt group and so exercises the prefill memoization
+    // (and, under --prefill-each, its byte-identity verification). Adjacent
+    // streams still differ, so the positive control keeps its teeth.
     std::vector<std::vector<uint32_t>> prompts(B);
-    for (uint32_t s = 0; s < B; ++s) prompts[s] = stream_prompt(s);
+    for (uint32_t s = 0; s < B; ++s) {
+        prompts[s] = synth_prompt(sd, bo.dup_prompts ? (s % 2u) : s);
+    }
 
     // ======================= C++ GOLDEN =======================
-    using namespace gpt2_golden;
-    auto ln_row = [&](const int16_t* x, const std::vector<int32_t>& mln,
-                      const std::vector<int32_t>& bq, uint32_t s, int8_t* out) {
-        ln_reference_row(x, C, kLnP, kLnQ, mln.data(), bq.data(), s, kEps, sfu, kFidRsqrt, out);
-    };
-    // Full host trace for ONE prompt: index 0 is the prefill result, index k the
-    // k-th decode step. Structurally identical to the single-stream generation
-    // bench's golden, parameterized by the prompt.
-    auto golden_trace = [&](const std::vector<uint32_t>& prompt) {
-        StreamTrace tr;
-        std::vector<std::vector<int8_t>> Kmir(
-            NL, std::vector<int8_t>(static_cast<size_t>(NHEAD) * T_MAX * HD, 0));
-        std::vector<std::vector<int8_t>> Vmir(
-            NL, std::vector<int8_t>(static_cast<size_t>(NHEAD) * T_MAX * HD, 0));
-        std::vector<int16_t> gr(static_cast<size_t>(T) * C);
-        for (uint32_t t = 0; t < T; ++t)
-            for (uint32_t c = 0; c < C; ++c)
-                gr[t * C + c] = resid_add16_elem(static_cast<int16_t>(wte_host[prompt[t] * C + c]),
-                                                 wpe_host[t * C + c], kEmbM1, kEmbM2, kEmbS);
-        for (uint32_t L = 0; L < NL; ++L) {
-            std::vector<int8_t> pln(T * C);
-            for (uint32_t t = 0; t < T; ++t)
-                ln_row(&gr[t * C], hc[L].ln1_mln, hc[L].ln1_bq, kLnS, &pln[t * C]);
-            std::vector<int32_t> qc(T * QKV_N);
-            matmul_i32(pln.data(), hw[L].qkv.data(), T, QKV_N, C, qc.data());
-            std::vector<int8_t> q8(T * QKV_N);
-            for (uint32_t t = 0; t < T; ++t) for (uint32_t c = 0; c < QKV_N; ++c)
-                q8[t * QKV_N + c] =
-                    requant_plain_elem(qc[t * QKV_N + c], hc[L].qkv_bias[c], hc[L].qkv_M[c], kQkvS);
-            for (uint32_t h = 0; h < NHEAD; ++h) for (uint32_t t = 0; t < T; ++t)
-                for (uint32_t d = 0; d < HD; ++d) {
-                    Kmir[L][(h * T_MAX + t) * HD + d] = q8[t * QKV_N + 1u * C + h * HD + d];
-                    Vmir[L][(h * T_MAX + t) * HD + d] = q8[t * QKV_N + 2u * C + h * HD + d];
-                }
-            std::vector<int8_t> gctx(T * C);
-            for (uint32_t h = 0; h < NHEAD; ++h) {
-                std::vector<int8_t> qh(T * HD), kh(T * HD), vh(T * HD), ch(T * HD);
-                for (uint32_t t = 0; t < T; ++t) for (uint32_t d = 0; d < HD; ++d) {
-                    qh[t * HD + d] = q8[t * QKV_N + 0u * C + h * HD + d];
-                    kh[t * HD + d] = q8[t * QKV_N + 1u * C + h * HD + d];
-                    vh[t * HD + d] = q8[t * QKV_N + 2u * C + h * HD + d];
-                }
-                attention_head_reference(qh.data(), kh.data(), vh.data(), T, HD, sfu, kFidExp2Neg,
-                                         kFidRecipNorm, kScoreM, kScoreS, &hc[L].ctx_M[h * HD],
-                                         kCtxS, ch.data());
-                for (uint32_t t = 0; t < T; ++t) for (uint32_t d = 0; d < HD; ++d)
-                    gctx[t * C + h * HD + d] = ch[t * HD + d];
-            }
-            std::vector<int32_t> pc(T * C);
-            matmul_i32(gctx.data(), hw[L].proj.data(), T, C, C, pc.data());
-            std::vector<int8_t> ao(T * C);
-            for (uint32_t t = 0; t < T; ++t) for (uint32_t c = 0; c < C; ++c)
-                ao[t * C + c] =
-                    requant_plain_elem(pc[t * C + c], hc[L].proj_bias[c], hc[L].proj_M[c], kProjS);
-            std::vector<int16_t> r1(T * C);
-            for (uint32_t i = 0; i < T * C; ++i)
-                r1[i] = resid_add16_elem(gr[i], ao[i], kResid1H, kResid1A, kResid1S);
-            std::vector<int8_t> pln2(T * C);
-            for (uint32_t t = 0; t < T; ++t)
-                ln_row(&r1[t * C], hc[L].ln2_mln, hc[L].ln2_bq, kLnS, &pln2[t * C]);
-            std::vector<int32_t> f1(T * FF);
-            matmul_i32(pln2.data(), hw[L].fc1.data(), T, FF, C, f1.data());
-            std::vector<int8_t> glv(T * FF);
-            for (uint32_t t = 0; t < T; ++t) for (uint32_t c = 0; c < FF; ++c)
-                glv[t * FF + c] = requant_gelu_elem(f1[t * FF + c], hc[L].fc1_bias[c],
-                                                    hc[L].fc1_M[c], kFc1S, hc[L].gelu_M[c],
-                                                    kGeluS, sfu, kFidGelu);
-            std::vector<int32_t> f2(T * C);
-            matmul_i32(glv.data(), hw[L].fc2.data(), T, C, FF, f2.data());
-            std::vector<int8_t> mo(T * C);
-            for (uint32_t t = 0; t < T; ++t) for (uint32_t c = 0; c < C; ++c)
-                mo[t * C + c] =
-                    requant_plain_elem(f2[t * C + c], hc[L].fc2_bias[c], hc[L].fc2_M[c], kFc2S);
-            for (uint32_t i = 0; i < T * C; ++i)
-                gr[i] = resid_add16_elem(r1[i], mo[i], kResid2H, kResid2A, kResid2S);
-        }
-        std::vector<int8_t> glnf(T * C);
-        for (uint32_t t = 0; t < T; ++t)
-            ln_row(&gr[t * C], lnf_mln_h, lnf_bq_h, kLnS, &glnf[t * C]);
-        std::vector<int32_t> gl_pf(T * VOCAB);
-        matmul_i32(glnf.data(), lm_host.data(), T, VOCAB, C, gl_pf.data());
-        {
-            const int32_t* r = &gl_pf[(T - 1u) * VOCAB];
-            tr.logits.emplace_back(r, r + VOCAB);
-            int32_t best = INT32_MIN; uint32_t bid = 0;
-            for (uint32_t v = 0; v < VOCAB; ++v) if (r[v] > best) { best = r[v]; bid = v; }
-            tr.ids.push_back(bid);
-        }
-        // decode steps: single-row block over the KV mirror
-        std::vector<int16_t> rrow(C);
-        for (uint32_t k = 1; k <= steps; ++k) {
-            const uint32_t fed = tr.ids[k - 1u];
-            const uint32_t pos = T + k - 1u, t_cur = T + k;
-            for (uint32_t c = 0; c < C; ++c)
-                rrow[c] = resid_add16_elem(static_cast<int16_t>(wte_host[fed * C + c]),
-                                           wpe_host[pos * C + c], kEmbM1, kEmbM2, kEmbS);
-            for (uint32_t L = 0; L < NL; ++L) {
-                std::vector<int8_t> pln(C);
-                ln_row(rrow.data(), hc[L].ln1_mln, hc[L].ln1_bq, kLnS, pln.data());
-                std::vector<int32_t> qc(QKV_N);
-                matmul_i32(pln.data(), hw[L].qkv.data(), 1, QKV_N, C, qc.data());
-                std::vector<int8_t> qrow(QKV_N);
-                for (uint32_t c = 0; c < QKV_N; ++c)
-                    qrow[c] = requant_plain_elem(qc[c], hc[L].qkv_bias[c], hc[L].qkv_M[c], kQkvS);
-                for (uint32_t h = 0; h < NHEAD; ++h) for (uint32_t d = 0; d < HD; ++d) {
-                    Kmir[L][(h * T_MAX + pos) * HD + d] = qrow[1u * C + h * HD + d];
-                    Vmir[L][(h * T_MAX + pos) * HD + d] = qrow[2u * C + h * HD + d];
-                }
-                std::vector<int8_t> ctxrow(C);
-                for (uint32_t h = 0; h < NHEAD; ++h) {
-                    attention_decode_row_reference(&qrow[h * HD], &Kmir[L][h * T_MAX * HD],
-                                                   &Vmir[L][h * T_MAX * HD], t_cur, HD, sfu,
-                                                   kFidExp2Neg, kFidRecipNorm, kScoreM, kScoreS,
-                                                   &hc[L].ctx_M[h * HD], kCtxS, &ctxrow[h * HD]);
-                }
-                std::vector<int32_t> pc(C);
-                matmul_i32(ctxrow.data(), hw[L].proj.data(), 1, C, C, pc.data());
-                std::vector<int8_t> ao(C);
-                for (uint32_t c = 0; c < C; ++c)
-                    ao[c] = requant_plain_elem(pc[c], hc[L].proj_bias[c], hc[L].proj_M[c], kProjS);
-                std::vector<int16_t> r1(C);
-                for (uint32_t c = 0; c < C; ++c)
-                    r1[c] = resid_add16_elem(rrow[c], ao[c], kResid1H, kResid1A, kResid1S);
-                std::vector<int8_t> pln2(C);
-                ln_row(r1.data(), hc[L].ln2_mln, hc[L].ln2_bq, kLnS, pln2.data());
-                std::vector<int32_t> f1(FF);
-                matmul_i32(pln2.data(), hw[L].fc1.data(), 1, FF, C, f1.data());
-                std::vector<int8_t> glv(FF);
-                for (uint32_t c = 0; c < FF; ++c)
-                    glv[c] = requant_gelu_elem(f1[c], hc[L].fc1_bias[c], hc[L].fc1_M[c], kFc1S,
-                                               hc[L].gelu_M[c], kGeluS, sfu, kFidGelu);
-                std::vector<int32_t> f2(C);
-                matmul_i32(glv.data(), hw[L].fc2.data(), 1, C, FF, f2.data());
-                std::vector<int8_t> mo(C);
-                for (uint32_t c = 0; c < C; ++c)
-                    mo[c] = requant_plain_elem(f2[c], hc[L].fc2_bias[c], hc[L].fc2_M[c], kFc2S);
-                for (uint32_t c = 0; c < C; ++c)
-                    rrow[c] = resid_add16_elem(r1[c], mo[c], kResid2H, kResid2A, kResid2S);
-            }
-            std::vector<int8_t> lnfrow(C);
-            ln_row(rrow.data(), lnf_mln_h, lnf_bq_h, kLnS, lnfrow.data());
-            std::vector<int32_t> logit(VOCAB);
-            matmul_i32(lnfrow.data(), lm_host.data(), 1, VOCAB, C, logit.data());
-            int32_t best = INT32_MIN; uint32_t bid = 0;
-            for (uint32_t v = 0; v < VOCAB; ++v) if (logit[v] > best) { best = logit[v]; bid = v; }
-            tr.logits.push_back(logit);
-            tr.ids.push_back(bid);
-        }
-        return tr;
-    };
-
+    // Per prompt, the full host trace: entry 0 the prefill result, entry k the
+    // k-th decode step. The SAME shared routine the single-stream generation
+    // bench runs at B = 1, so the two benches' goldens cannot drift.
     std::vector<StreamTrace> golden(B);
-    for (uint32_t s = 0; s < B; ++s) golden[s] = golden_trace(prompts[s]);
+    for (uint32_t s = 0; s < B; ++s) golden[s] = synth_golden_trace(fx, sfu, prompts[s], steps);
 
     // ======================= DEVICE =======================
-    std::vector<LayerRT> layers(NL);
-    for (uint32_t L = 0; L < NL; ++L) {
-        layers[L] = LayerRT{
-            lc[L].ln1_mln, lc[L].ln1_bq, kLnS, kEps,
-            lw[L].qkv, lc[L].qkv_bias, lc[L].qkv_M, kQkvS,
-            kScoreM, kScoreS, kCtxS, lc[L].ctx_M,
-            lw[L].proj, lc[L].proj_bias, lc[L].proj_M, kProjS,
-            kResid1H, kResid1A, kResid1S,
-            lc[L].ln2_mln, lc[L].ln2_bq, kLnS, kEps,
-            lw[L].fc1, lc[L].fc1_bias, lc[L].fc1_M, kFc1S,
-            lc[L].gelu_M, kGeluS,
-            lw[L].fc2, lc[L].fc2_bias, lc[L].fc2_M, kFc2S,
-            kResid2H, kResid2A, kResid2S,
-        };
-    }
+    const std::vector<LayerRT> layers = make_layers(fx);
     const BlockDims dims{C, QKV_N, FF, T, NHEAD, HD};
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
@@ -1175,10 +895,10 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                              uint32_t& argmax_out, std::vector<int32_t>& logits_out) {
         for (uint32_t t = 0; t < T; ++t)
             for (uint32_t c = 0; c < C; ++c) {
-                const int8_t w = wte_host[prompt[t] * C + c];
+                const int8_t w = fx.wte_host[prompt[t] * C + c];
                 mem.write16(emb_wte + (t * C + c) * 2u,
                             static_cast<uint16_t>(static_cast<int16_t>(w)));
-                mem.write8(emb_wpe + t * C + c, static_cast<uint8_t>(wpe_host[t * C + c]));
+                mem.write8(emb_wpe + t * C + c, static_cast<uint8_t>(fx.wpe_host[t * C + c]));
             }
         if (!do_launch(model, config, RESID_ADD16_SYNTH_ELF,
                        {emb_wte, emb_wpe, resid_cur, static_cast<uint32_t>(kEmbM1),
@@ -1198,10 +918,10 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
             if (g_failed) return false;
         }
         do_launch(model, config, LAYERNORM_FULL_SYNTH_ELF,
-                  {resid_cur, lnf, lnf_mln, lnf_bq, kLnS, kEps}, opt.max_cycles, Cls::LN, prefill,
-                  "ln_f");
+                  {resid_cur, lnf, fx.lnf_mln, fx.lnf_bq, kLnS, kEps}, opt.max_cycles, Cls::LN,
+                  prefill, "ln_f");
         if (g_failed) return false;
-        do_launch(model, config, mm.shared, {lnf, lmWt, lmC, T, VOCAB, C}, opt.max_cycles,
+        do_launch(model, config, mm.shared, {lnf, fx.lm_wt, lmC, T, VOCAB, C}, opt.max_cycles,
                   Cls::Matmul, prefill, "lm_head");
         if (g_failed) return false;
         logits_out = read_logits_row(mem, lmC, T - 1u, VOCAB, VOCAB);
@@ -1244,6 +964,12 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         ++real_prefills;
     }
 
+    // --- MEMO-VERIFY (--prefill-each): streams sharing a prompt were prefilled
+    // independently here, so their snapshots must be byte-identical. Reached
+    // with --dup-prompts, which is what puts two streams in one prompt group.
+    uint32_t memo_groups = 0, memo_fail = 0;
+    if (bo.prefill_each) memo_groups = verify_memo_groups(snaps, memo_fail);
+
     // --- decode setup: pad rows B..63 of the A-staging buffers ---
     zero_rows(mem, post_ln, C, B);
     zero_rows(mem, ctx, C, B);
@@ -1251,8 +977,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     zero_rows(mem, lnf, C, B);
 
     const DecodeModel M{
-        0u, wteBase, wpeBase, kEmbM1, kEmbM2, kEmbS,
-        lmWt, lnf_mln, lnf_bq, kLnS, kEps,
+        0u, fx.wte_base, fx.wpe_base, kEmbM1, kEmbM2, kEmbS,
+        fx.lm_wt, fx.lnf_mln, fx.lnf_bq, kLnS, kEps,
         C, QKV_N, FF, VOCAB, VOCAB, NHEAD, HD, T_MAX, kv_base,
     };
     const DecodeBufs db{emb_wte, emb_wpe, resid_cur, resid1, post_ln, qkvC, qkv,
@@ -1293,6 +1019,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     const uint32_t solo_slot = B;
     uint32_t solo_diff = 0, solo_control = 0;
     Agg solo_total;
+    std::vector<uint64_t> solo_step_cycles;
     {
         // The solo re-runs always use the LOOPED arm's unmodified single-stream
         // attention kernel, so when the batch ran batched this doubles as a
@@ -1305,9 +1032,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
             const PrefillSnap& sn = snaps[snap_of[s]];
             kv_restore(mem, Ms.kv_base, sn.kv);
             std::vector<StreamTrace> solo;
-            std::vector<uint64_t> solo_cycles;
             if (!run_steps(model, config, opt, Ms, layers, db, be_solo, T, {sn.first_token}, steps,
-                           solo, solo_cycles, solo_total)) {
+                           solo, solo_step_cycles, solo_total)) {
                 std::cerr << "synth: solo re-run of stream " << s << " failed\n";
                 return kExitIncomplete;
             }
@@ -1326,6 +1052,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     // the default (plan Phase 2: "outputs must be bit-exact by construction"). ---
     uint32_t arm_diff = 0;
     Agg arm_total;
+    std::vector<uint64_t> arm_step_cycles;
     {
         BatchElfs be_alt = be;
         be_alt.batched_attn = !be.use_batched_attn();
@@ -1334,9 +1061,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                        snaps[snap_of[s]].kv);
         }
         std::vector<StreamTrace> alt;
-        std::vector<uint64_t> alt_cycles;
-        if (!run_steps(model, config, opt, M, layers, db, be_alt, T, fed0, steps, alt, alt_cycles,
-                       arm_total)) {
+        if (!run_steps(model, config, opt, M, layers, db, be_alt, T, fed0, steps, alt,
+                       arm_step_cycles, arm_total)) {
             std::cerr << "synth: cross-arm re-run failed\n";
             return kExitIncomplete;
         }
@@ -1345,7 +1071,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
 
     // ---- report ----
     const bool ok = (g_id_fail == 0) && (g_logit_fail == 0) && (pad_nonzero == 0) &&
-                    (solo_diff == 0) && (solo_control == 0) && (arm_diff == 0);
+                    (solo_diff == 0) && (solo_control == 0) && (arm_diff == 0) &&
+                    (memo_fail == 0);
     if (!bo.json) {
         std::cout << "gpt2_decode_batch (C kernel_cc, synthetic-small: " << NL
                   << " layers, d_model=" << C << ", " << NHEAD << " heads, d_ff=" << FF
@@ -1354,7 +1081,9 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         std::cout << "  resident warps: " << opt.num_warps << "  backend: " << opt.memory_backend
                   << "  attention arm: " << (be.use_batched_attn() ? "batched" : "looped") << "\n";
         std::cout << "  prefills: " << real_prefills << " genuine, " << replicated
-                  << " replicated (distinct prompts per stream)\n";
+                  << " replicated ("
+                  << (bo.dup_prompts ? "prompt s%2 per stream" : "distinct prompts per stream")
+                  << ")\n";
         for (uint32_t s = 0; s < B; ++s) {
             std::cout << "  stream " << s << " ids:";
             std::cout << " " << fed0[s];
@@ -1375,15 +1104,27 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                   << " vs " << (be.use_batched_attn() ? "looped" : "batched") << " attention, "
                   << arm_diff << " differing (stream, step) pairs; other-arm step cycles "
                   << arm_total.cycles << " vs " << step_total.cycles << "\n";
+        std::cout << "  GATE memo   : "
+                  << (bo.prefill_each
+                          ? std::to_string(memo_groups) + " multi-stream prompt group(s), " +
+                                std::to_string(memo_fail) + " byte-differing snapshot(s)"
+                          : std::string("not run (memoized prefill; --prefill-each verifies)"))
+                  << "\n";
         print_perf("synth", B, steps, prefill.cycles, step_total, step_cycles);
         std::cout << "  solo cross-check cycles (" << B << " x " << steps
-                  << " batch-1 steps): " << solo_total.cycles << "\n";
+                  << " batch-1 steps): " << solo_total.cycles << "  per step:";
+        for (const uint64_t c : solo_step_cycles) std::cout << " " << c;
+        std::cout << "\n  cross-arm re-run cycles (" << steps << " batched steps): "
+                  << arm_total.cycles << "  per step:";
+        for (const uint64_t c : arm_step_cycles) std::cout << " " << c;
+        std::cout << "\n";
     }
     if (!ok) {
         if (bo.json) print_json("synth", B, steps, prefill.cycles, step_total, false);
         std::cerr << "gpt2_decode_batch synth: MISMATCH (golden id " << g_id_fail << " / logits "
                   << g_logit_fail << ", solo " << solo_diff << ", pad " << pad_nonzero
-                  << ", control " << solo_control << ", arm " << arm_diff << ")\n";
+                  << ", control " << solo_control << ", arm " << arm_diff << ", memo " << memo_fail
+                  << ")\n";
         return kExitMismatch;
     }
     if (bo.json) {

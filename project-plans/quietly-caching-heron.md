@@ -258,6 +258,39 @@ DDR3 the step sits near the ~124 MB/token weight-streaming floor (~13.8M cyc at
 (planned: `project-plans/widely-weaving-wren.md`) or faster external memory;
 sub-M=16 row-masked TMMA is superseded (memory-bound).
 
+**[UPDATE 2026-07-27 — batched decode streams LANDED, pause point 1 CLOSED in
+software (`project-plans/widely-weaving-wren.md`).]** The "batching ~16 decode
+streams" lever above is implemented and measured. `run_decode_step_batched`
+(`tests/gpt2_decode_cc/gpt2_decode_batch.h`) decodes B lockstep streams per step
+by making rows 0..B−1 of the already-M-padded staging buffers real — one
+stream's activation per row — over B stream-major KV-cache copies, plus a
+flattened batched `attention_decode` arm (one launch per layer covering all
+heads × all streams). **Zero hardware change**; the elementwise stages are
+row-count DEFINES rebuilds of unmodified kernel sources.
+
+The prediction here — that batching "restores prefill-like utilization" — holds
+exactly, and to the integer: over a 31-step trace the matmul class totals
+**415,004,657 cycles at B=1 and 415,004,657 at B=16**, the same integer for 16×
+the tokens. Full 32-token generation at B=16: **1,427,055 cycles/token,
+105.11 aggregate tok/s fixed (7.12× the 14.8 baseline) / 85.44 tok/s dramsim3
+(8.60×)**, every step bit-exact vs `decode_logits_i32.bin` across all 16 streams
+and the full 50,257-column vocab. On DDR3 the weight stream amortizes to
+836,703 cycles/token, sitting on the analytic floor. The KV-read growth this
+plan's layout invited (B× cached K/V) costs 0.85% of the step — measured, not
+projected.
+
+Two things this measurement changes about the record above. First, "faster
+external memory" is no longer the *only* remaining route: the DDR3 step is
+27.37M vs a `max(compute, floor)` model's 22–24M, because the matmuls and
+attention are **separate serialized host launches**, so memory stall adds to
+compute instead of overlapping it — ~5M cycles/step of scheduling headroom that
+needs no faster DRAM. Second, the class ranking has inverted: attention is now
+the top decode class (44.1% at B=16) and, unlike before, it is real scalar-MAC
+work rather than launch serialization — a single launch measures IPC 0.82 with
+61.5% scalar-MUL occupancy and zero `twait`. Cutting it further means fewer
+MACs (packed SIMD, or a tensor-core form of the 1×64·64×T_cur dots), which is a
+NEW hardware pause point, recorded in the wren plan and not implemented.
+
 ## Hardware pause points
 
 1. **GEMV-shaped matmuls** — PRE-WAIVED for v1 by the user (bad perf accepted).

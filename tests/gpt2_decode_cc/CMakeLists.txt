@@ -61,19 +61,67 @@ set(_gpt2_mm_arm_defs
     MATMUL_FUSED_RESID_SHADOW_ELF="${matmul_fused_resid_shadow_cc_kernel_ELF}"
     MATMUL_MT16_SHADOW_ELF="${matmul_shared_mt16_shadow_cc_kernel_ELF}")
 
-set(_gpt2_decode_needed
+# Availability guard, shared by every bench below: set <outvar> FALSE (and say
+# which target is missing) if any listed kernel target was not built. A
+# weights-free / cross-compiler-free checkout must still configure.
+function(gpt2_require_targets _outvar _label)
+    set(_ok TRUE)
+    foreach(_t ${ARGN})
+        if(NOT TARGET ${_t})
+            message(STATUS "Skipping ${_label}: kernel target ${_t} not built")
+            set(_ok FALSE)
+        endif()
+    endforeach()
+    set(${_outvar} ${_ok} PARENT_SCOPE)
+endfunction()
+
+# ---------------------------------------------------------------------------
+# Shared chain-ELF groups. Every bench in this directory drives the same prefill
+# chain, so the kernel-target list and the matching compile-definition list are
+# stated ONCE per group here and composed per target below -- four hand-copied
+# ~19-macro lists is exactly what drifts one entry at a time.
+#
+#   _gpt2_chain_*      the 64-row block stages + matmul arms (ALL benches)
+#   _gpt2_t1_*         the 1-row (t1) decode variants + attention_decode
+#   _gpt2_synth_*      the synth-width (d_model=128) 64-row block stages
+#   _gpt2_synth_t1_*   the synth-width 1-row variants + synth attention_decode
+# ---------------------------------------------------------------------------
+set(_gpt2_chain_kernels
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
-    requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel
-    resid_add16_cc_kernel layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
-    matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
-    matmul_fused_resid_cc_kernel ${_gpt2_mm_arm_kernels})
-set(_gpt2_decode_ok TRUE)
-foreach(_t ${_gpt2_decode_needed})
-    if(NOT TARGET ${_t})
-        message(STATUS "Skipping gpt2_decode_cc_bench: kernel target ${_t} not built")
-        set(_gpt2_decode_ok FALSE)
-    endif()
-endforeach()
+    requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
+    matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel matmul_fused_resid_cc_kernel
+    ${_gpt2_mm_arm_kernels})
+set(_gpt2_chain_defs
+    LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
+    ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
+    MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
+    REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
+    REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
+    RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
+    MATMUL_FUSED_PLAIN_ELF="${matmul_fused_plain_cc_kernel_ELF}"
+    MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
+    MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
+    ${_gpt2_mm_arm_defs}
+    SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
+    GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
+
+set(_gpt2_t1_kernels
+    layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
+    requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel)
+set(_gpt2_t1_defs
+    LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
+    REQUANT_PLAIN_T1_ELF="${requant_epilog_plain_t1_cc_kernel_ELF}"
+    REQUANT_GELU_T1_ELF="${requant_epilog_gelu_t1_cc_kernel_ELF}"
+    RESID_ADD16_T1_ELF="${resid_add16_t1_cc_kernel_ELF}"
+    ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}")
+
+set(_gpt2_synth_kernels layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel)
+set(_gpt2_synth_defs
+    LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
+    RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}")
+
+set(_gpt2_decode_needed ${_gpt2_chain_kernels} ${_gpt2_synth_kernels})
+gpt2_require_targets(_gpt2_decode_ok gpt2_decode_cc_bench ${_gpt2_decode_needed})
 
 if(_gpt2_decode_ok)
     add_executable(gpt2_decode_cc_bench gpt2_decode_cc_bench.cpp)
@@ -83,22 +131,10 @@ if(_gpt2_decode_ok)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
+        ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
     target_compile_definitions(gpt2_decode_cc_bench PRIVATE
-        LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
-        ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
-        MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
-        REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
-        REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
-        RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
-        MATMUL_FUSED_PLAIN_ELF="${matmul_fused_plain_cc_kernel_ELF}"
-        MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
-        MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
-        LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
-        RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}"
-        ${_gpt2_mm_arm_defs}
-        SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
-        GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
+        ${_gpt2_chain_defs} ${_gpt2_synth_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_decode_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_decode_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
@@ -127,20 +163,8 @@ endif()
 # Needs the 64-row block ELFs, the t1 single-token variants, matmul_shared, and
 # the real (12-head) attention_decode ELF.
 # --------------------------------------------------------------------------
-set(_gpt2_step_needed
-    layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
-    requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
-    layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
-    requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
-    matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
-    matmul_fused_resid_cc_kernel ${_gpt2_mm_arm_kernels})
-set(_gpt2_step_ok TRUE)
-foreach(_t ${_gpt2_step_needed})
-    if(NOT TARGET ${_t})
-        message(STATUS "Skipping gpt2_decode_step_cc_bench: kernel target ${_t} not built")
-        set(_gpt2_step_ok FALSE)
-    endif()
-endforeach()
+set(_gpt2_step_needed ${_gpt2_chain_kernels} ${_gpt2_t1_kernels})
+gpt2_require_targets(_gpt2_step_ok gpt2_decode_step_cc_bench ${_gpt2_step_needed})
 
 if(_gpt2_step_ok)
     add_executable(gpt2_decode_step_cc_bench gpt2_decode_step_cc_bench.cpp)
@@ -153,23 +177,7 @@ if(_gpt2_step_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
     target_compile_definitions(gpt2_decode_step_cc_bench PRIVATE
-        LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
-        ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
-        MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
-        ${_gpt2_mm_arm_defs}
-        REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
-        REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
-        RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
-        MATMUL_FUSED_PLAIN_ELF="${matmul_fused_plain_cc_kernel_ELF}"
-        MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
-        MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
-        LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
-        REQUANT_PLAIN_T1_ELF="${requant_epilog_plain_t1_cc_kernel_ELF}"
-        REQUANT_GELU_T1_ELF="${requant_epilog_gelu_t1_cc_kernel_ELF}"
-        RESID_ADD16_T1_ELF="${resid_add16_t1_cc_kernel_ELF}"
-        ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}"
-        SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
-        GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
+        ${_gpt2_chain_defs} ${_gpt2_t1_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_decode_step_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_decode_step_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
@@ -200,6 +208,15 @@ add_gpu_kernel(resid_add16_synth_t1_cc_kernel
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/resid_add16_kernel.c
     DEFINES RA_COLS=128u RA_CHUNKS=4u RA_ROWS=1u)
+
+# Synth-width 1-row group (used by the generation and batched benches).
+set(_gpt2_synth_t1_kernels
+    layernorm_full_synth_t1_cc_kernel resid_add16_synth_t1_cc_kernel
+    attention_decode_synth_cc_kernel)
+set(_gpt2_synth_t1_defs
+    LAYERNORM_FULL_SYNTH_T1_ELF="${layernorm_full_synth_t1_cc_kernel_ELF}"
+    RESID_ADD16_SYNTH_T1_ELF="${resid_add16_synth_t1_cc_kernel_ELF}"
+    ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}")
 
 # --------------------------------------------------------------------------
 # Batched decode streams (project-plans/widely-weaving-wren.md Phase 0B):
@@ -237,18 +254,16 @@ foreach(_b 2 4 8 16)
     list(APPEND _gpt2_batch_kernels
         layernorm_full_b${_b}_cc_kernel resid_add16_b${_b}_cc_kernel
         requant_epilog_plain_b${_b}_cc_kernel requant_epilog_gelu_b${_b}_cc_kernel)
+    # The requant pair keeps the producing directory's REQUANT_EPILOG_* spelling
+    # (tests/requant_epilog_cc exports the same two macros for its own bench), so
+    # one ELF is not reachable under two macro names.
     list(APPEND _gpt2_batch_defs
         LAYERNORM_FULL_B${_b}_ELF="${layernorm_full_b${_b}_cc_kernel_ELF}"
         RESID_ADD16_B${_b}_ELF="${resid_add16_b${_b}_cc_kernel_ELF}"
-        REQUANT_PLAIN_B${_b}_ELF="${requant_epilog_plain_b${_b}_cc_kernel_ELF}"
-        REQUANT_GELU_B${_b}_ELF="${requant_epilog_gelu_b${_b}_cc_kernel_ELF}")
+        REQUANT_EPILOG_PLAIN_B${_b}_ELF="${requant_epilog_plain_b${_b}_cc_kernel_ELF}"
+        REQUANT_EPILOG_GELU_B${_b}_ELF="${requant_epilog_gelu_b${_b}_cc_kernel_ELF}")
 endforeach()
-set(_gpt2_batch_ok TRUE)
-foreach(_t ${_gpt2_batch_kernels})
-    if(NOT TARGET ${_t})
-        set(_gpt2_batch_ok FALSE)
-    endif()
-endforeach()
+gpt2_require_targets(_gpt2_batch_ok gpt2_decode_batch_kernels ${_gpt2_batch_kernels})
 if(_gpt2_batch_ok)
     add_custom_target(gpt2_decode_batch_kernels ALL)
     add_dependencies(gpt2_decode_batch_kernels ${_gpt2_batch_kernels})
@@ -265,24 +280,10 @@ endif()
 # builds the single-stream decode benches use.
 # --------------------------------------------------------------------------
 set(_gpt2_dbatch_needed
-    ${_gpt2_batch_kernels} ${_gpt2_mm_arm_kernels}
-    layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
-    requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
-    layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
-    requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
-    layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
-    layernorm_full_synth_t1_cc_kernel resid_add16_synth_t1_cc_kernel
-    attention_decode_synth_cc_kernel
-    attention_decode_batch_cc_kernel attention_decode_batch_synth_cc_kernel
-    matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
-    matmul_fused_resid_cc_kernel)
-set(_gpt2_dbatch_ok TRUE)
-foreach(_t ${_gpt2_dbatch_needed})
-    if(NOT TARGET ${_t})
-        message(STATUS "Skipping gpt2_decode_batch_cc_bench: kernel target ${_t} not built")
-        set(_gpt2_dbatch_ok FALSE)
-    endif()
-endforeach()
+    ${_gpt2_chain_kernels} ${_gpt2_t1_kernels} ${_gpt2_synth_kernels}
+    ${_gpt2_synth_t1_kernels} ${_gpt2_batch_kernels}
+    attention_decode_batch_cc_kernel attention_decode_batch_synth_cc_kernel)
+gpt2_require_targets(_gpt2_dbatch_ok gpt2_decode_batch_cc_bench ${_gpt2_dbatch_needed})
 
 if(_gpt2_dbatch_ok)
     add_executable(gpt2_decode_batch_cc_bench gpt2_decode_batch_cc_bench.cpp)
@@ -295,31 +296,10 @@ if(_gpt2_dbatch_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
     target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE
-        LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
-        ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
-        MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
-        ${_gpt2_mm_arm_defs}
-        REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
-        REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
-        RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
-        MATMUL_FUSED_PLAIN_ELF="${matmul_fused_plain_cc_kernel_ELF}"
-        MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
-        MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
-        LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
-        REQUANT_PLAIN_T1_ELF="${requant_epilog_plain_t1_cc_kernel_ELF}"
-        REQUANT_GELU_T1_ELF="${requant_epilog_gelu_t1_cc_kernel_ELF}"
-        RESID_ADD16_T1_ELF="${resid_add16_t1_cc_kernel_ELF}"
-        ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}"
-        LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
-        RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}"
-        LAYERNORM_FULL_SYNTH_T1_ELF="${layernorm_full_synth_t1_cc_kernel_ELF}"
-        RESID_ADD16_SYNTH_T1_ELF="${resid_add16_synth_t1_cc_kernel_ELF}"
-        ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}"
+        ${_gpt2_chain_defs} ${_gpt2_t1_defs} ${_gpt2_synth_defs} ${_gpt2_synth_t1_defs}
         ATTENTION_DECODE_BATCH_ELF="${attention_decode_batch_cc_kernel_ELF}"
         ATTENTION_DECODE_BATCH_SYNTH_ELF="${attention_decode_batch_synth_cc_kernel_ELF}"
-        ${_gpt2_batch_defs}
-        SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
-        GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
+        ${_gpt2_batch_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_decode_batch_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
@@ -340,6 +320,24 @@ if(_gpt2_dbatch_ok)
     add_test(NAME gpt2_decode_batch_synth_looped
              COMMAND gpt2_decode_batch_cc_bench --looped-attention)
 
+    # PREFILL-MEMOIZATION gates. The real gates' B=16 run replicates one prompt's
+    # post-prefill KV cache across streams instead of prefilling 16 times, so the
+    # replication path and its byte-identity verification both need standing
+    # coverage. Synth prompts are distinct per stream by default, so --dup-prompts
+    # narrows them to two (stream s takes prompt s%2), giving two multi-stream
+    # prompt groups at B=4. One step keeps both cheap.
+    #   _memo           : --prefill-each => every stream genuinely prefilled, so
+    #                     the shared-prompt snapshots must be BYTE-IDENTICAL
+    #                     (the MEMO gate; this is the path real gate A relies on).
+    #   _memo_replicate : memoization ON => 2 genuine prefills + 2 replicated
+    #                     caches, and the replicated streams must still be
+    #                     bit-exact vs the golden and vs their solo re-runs.
+    add_test(NAME gpt2_decode_batch_synth_memo
+             COMMAND gpt2_decode_batch_cc_bench --batch 4 --steps 1 --dup-prompts
+                     --prefill-each)
+    add_test(NAME gpt2_decode_batch_synth_memo_replicate
+             COMMAND gpt2_decode_batch_cc_bench --batch 4 --steps 1 --dup-prompts)
+
     # Real gates: opt-in, SKIP (exit 77) without weights or the decode/ golden
     # tree. CTest keeps both at --steps 2 (the standing-regression bound, plan
     # Risk #5); longer traces and the per-B perf sweep are run by hand.
@@ -352,23 +350,9 @@ if(_gpt2_dbatch_ok)
 endif()
 
 set(_gpt2_gen_needed
-    ${_gpt2_mm_arm_kernels}
-    layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
-    requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
-    layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
-    requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
-    layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
-    layernorm_full_synth_t1_cc_kernel resid_add16_synth_t1_cc_kernel
-    attention_decode_synth_cc_kernel
-    matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
-    matmul_fused_resid_cc_kernel)
-set(_gpt2_gen_ok TRUE)
-foreach(_t ${_gpt2_gen_needed})
-    if(NOT TARGET ${_t})
-        message(STATUS "Skipping gpt2_decode_gen_cc_bench: kernel target ${_t} not built")
-        set(_gpt2_gen_ok FALSE)
-    endif()
-endforeach()
+    ${_gpt2_chain_kernels} ${_gpt2_t1_kernels} ${_gpt2_synth_kernels}
+    ${_gpt2_synth_t1_kernels})
+gpt2_require_targets(_gpt2_gen_ok gpt2_decode_gen_cc_bench ${_gpt2_gen_needed})
 
 if(_gpt2_gen_ok)
     add_executable(gpt2_decode_gen_cc_bench gpt2_decode_gen_cc_bench.cpp)
@@ -381,28 +365,7 @@ if(_gpt2_gen_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
     target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE
-        LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
-        ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
-        MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
-        ${_gpt2_mm_arm_defs}
-        REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
-        REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
-        RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
-        MATMUL_FUSED_PLAIN_ELF="${matmul_fused_plain_cc_kernel_ELF}"
-        MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
-        MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
-        LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
-        REQUANT_PLAIN_T1_ELF="${requant_epilog_plain_t1_cc_kernel_ELF}"
-        REQUANT_GELU_T1_ELF="${requant_epilog_gelu_t1_cc_kernel_ELF}"
-        RESID_ADD16_T1_ELF="${resid_add16_t1_cc_kernel_ELF}"
-        ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}"
-        LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
-        RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}"
-        LAYERNORM_FULL_SYNTH_T1_ELF="${layernorm_full_synth_t1_cc_kernel_ELF}"
-        RESID_ADD16_SYNTH_T1_ELF="${resid_add16_synth_t1_cc_kernel_ELF}"
-        ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}"
-        SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
-        GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
+        ${_gpt2_chain_defs} ${_gpt2_t1_defs} ${_gpt2_synth_defs} ${_gpt2_synth_t1_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_decode_gen_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
