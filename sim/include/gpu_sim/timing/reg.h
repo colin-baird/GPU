@@ -5,7 +5,134 @@
 #include <deque>
 #include <vector>
 
+#if defined(GPU_SIM_REG_STATS) || defined(GPU_SIM_REG_VERIFY)
+#include <cstring>
+#include <type_traits>
+#endif
+#ifdef GPU_SIM_REG_STATS
+#include "gpu_sim/timing/reg_stats.h"
+#include <typeinfo>
+#endif
+
 namespace gpu_sim {
+
+#if defined(GPU_SIM_REG_STATS) || defined(GPU_SIM_REG_VERIFY)
+// Measurement / verification helpers. Compiled out entirely in a default
+// build; shared by the census (GPU_SIM_REG_STATS) and the invariant checker
+// (GPU_SIM_REG_VERIFY), either of which may be enabled without the other.
+namespace reg_measure {
+
+// Contiguous/sequence-container detection. `typename T::value_type` is not
+// SFINAE-safe inside is_same_v for scalar T, so specialize instead.
+template <typename T> struct is_seq_container : std::false_type {};
+template <typename E, typename A> struct is_seq_container<std::vector<E, A>> : std::true_type {};
+template <typename E, typename A> struct is_seq_container<std::deque<E, A>> : std::true_type {};
+template <typename T> inline constexpr bool is_seq_container_v = is_seq_container<T>::value;
+
+// Bytes one whole-value copy of `v` moves. Containers report their payload;
+// everything else reports sizeof.
+template <typename T>
+inline std::size_t value_bytes(const T& v) {
+    if constexpr (is_seq_container_v<T>) {
+        return v.size() * sizeof(typename T::value_type);
+    } else {
+        (void)v;
+        return sizeof(T);
+    }
+}
+
+// True when the two values are byte-identical. Only defined for the shapes we
+// can compare without an operator== on every payload struct; anything else
+// reports "not equal", which under-reports spurious arms rather than
+// over-reporting them.
+template <typename T>
+inline bool same_value(const T& a, const T& b) {
+    if constexpr (std::is_trivially_copyable_v<T>) {
+        return std::memcmp(&a, &b, sizeof(T)) == 0;
+    } else if constexpr (is_seq_container_v<T>) {
+        if constexpr (std::is_trivially_copyable_v<typename T::value_type>) {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (std::memcmp(&a[i], &b[i], sizeof(typename T::value_type)) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+}
+
+// True when same_value() actually compares (rather than conservatively
+// answering "different"). The verifier only asserts on these. Written as a
+// partial specialization rather than a `||` over `typename T::value_type`:
+// both operands of a variable-template `||` are instantiated, so the scalar
+// case would hard-error on the missing member type.
+template <typename T, bool = is_seq_container_v<T>>
+struct comparable : std::bool_constant<std::is_trivially_copyable_v<T>> {};
+template <typename T>
+struct comparable<T, true>
+    : std::bool_constant<std::is_trivially_copyable_v<typename T::value_type>> {};
+template <typename T> inline constexpr bool is_comparable_v = comparable<T>::value;
+
+} // namespace reg_measure
+#endif
+
+#ifdef GPU_SIM_REG_STATS
+// `bytes_moved` counts what a copy-always Reg<T> WOULD move, so the census
+// stays directly comparable across the dirty-flag change; `bytes_moved_armed`
+// is what this build actually moves.
+#define GPU_SIM_REG_COUNT_SEED()                                            \
+    do {                                                                    \
+        auto& s_ = stats();                                                 \
+        const std::size_t b_ = reg_measure::value_bytes(current_);          \
+        s_.seeds++;                                                         \
+        s_.bytes_moved += b_;                                               \
+        if (dirty_) { s_.seeds_armed++; s_.bytes_moved_armed += b_; }       \
+    } while (0)
+#define GPU_SIM_REG_COUNT_COMMIT()                                          \
+    do {                                                                    \
+        auto& s_ = stats();                                                 \
+        const std::size_t b_ = reg_measure::value_bytes(next_);             \
+        s_.commits++;                                                       \
+        s_.bytes_moved += b_;                                               \
+        if (dirty_) {                                                       \
+            s_.commits_armed++;                                             \
+            s_.bytes_moved_armed += b_;                                     \
+            if (reg_measure::same_value(current_, next_)) {                 \
+                s_.commits_armed_equal++;                                   \
+            }                                                               \
+        }                                                                   \
+    } while (0)
+#else
+#define GPU_SIM_REG_COUNT_SEED() do { } while (0)
+#define GPU_SIM_REG_COUNT_COMMIT() do { } while (0)
+#endif
+
+#ifdef GPU_SIM_REG_VERIFY
+#include <cassert>
+#include <type_traits>
+// Paranoid mode: prove `!dirty_ ⇒ next_ == current_` on every clean seed and
+// commit, for every type the comparison is meaningful on. Turning this on and
+// running the full regression is what licenses the skip — it checks the
+// invariant on every executed cycle rather than by inspection of the call
+// sites. Costly (a full compare per clean call); measurement builds only.
+#define GPU_SIM_REG_VERIFY_CLEAN()                                          \
+    do {                                                                    \
+        if constexpr (reg_measure::is_comparable_v<T>) {                    \
+            if (!dirty_) {                                                  \
+                assert(reg_measure::same_value(current_, next_) &&          \
+                       "Reg<T> invariant violated: clean register whose "   \
+                       "staged and committed values differ");               \
+            }                                                               \
+        }                                                                   \
+    } while (0)
+#else
+#define GPU_SIM_REG_VERIFY_CLEAN() do { } while (0)
+#endif
 
 // ─── State primitives for the cycle-accurate timing model ───────────────────
 //
@@ -75,31 +202,87 @@ public:
 
     // Staged read-write, for in-place mutation of the staged value (container
     // push, struct-field assignment, counter decrement) without a whole-value
-    // copy.
-    T& next_mut() { return next_; }
+    // copy. Marks the register dirty unconditionally — it hands out a mutable
+    // reference and cannot know whether the caller writes through it. A
+    // read-only walk of the staged value must use next(), not next_mut(): the
+    // difference is not cosmetic, it decides whether this register's copies
+    // can be skipped (see the dirty_ member comment).
+    T& next_mut() { dirty_ = true; return next_; }
 
     // Staged whole-value write.
-    void set_next(const T& value) { next_ = value; }
+    void set_next(const T& value) { dirty_ = true; next_ = value; }
 
-    // next_ = current_  — top-of-tick reseed; idempotent.
-    void seed() override { next_ = current_; }
+    // next_ = current_  — top-of-tick reseed; idempotent. Skipped when clean:
+    // the invariant below guarantees next_ already equals current_.
+    void seed() override {
+        GPU_SIM_REG_COUNT_SEED();
+        GPU_SIM_REG_VERIFY_CLEAN();
+        if (!dirty_) return;
+        next_ = current_;
+        dirty_ = false;
+    }
 
-    // current_ = next_  — cycle-boundary latch.
-    void commit() override { current_ = next_; }
+    // current_ = next_  — cycle-boundary latch. Skipped when clean, same
+    // reason; after the copy both slots are equal again, so the next seed()
+    // is a no-op too.
+    void commit() override {
+        GPU_SIM_REG_COUNT_COMMIT();
+        GPU_SIM_REG_VERIFY_CLEAN();
+        if (!dirty_) return;
+        current_ = next_;
+        dirty_ = false;
+    }
 
     // Reset BOTH slots so a post-reset evaluate() before the first seed()
     // never observes a stale staged value.
-    void reset() override { current_ = T{}; next_ = T{}; }
+    void reset() override { current_ = T{}; next_ = T{}; dirty_ = false; }
 
     // Initialize BOTH slots to the same value — for constructor / reset paths
     // that need to size a Reg<std::vector<...>> or seed a non-default value
     // before any evaluate runs. Equivalent to `set_next(value); commit();`
     // but doesn't require a transient half-state.
-    void initialize(const T& value) { current_ = value; next_ = value; }
+    void initialize(const T& value) { current_ = value; next_ = value; dirty_ = false; }
 
 private:
     T current_{};
     T next_{};
+
+    // ── The one invariant this type maintains ────────────────────────────
+    //   dirty_ == false  ⇒  next_ is value-equal to current_.
+    // Every mutator preserves it: the two staged writes set it, the two
+    // latches clear it after equalizing the slots, reset()/initialize()/the
+    // constructors write both slots at once. current_ has no mutator at all
+    // (see the current_mut() note above), which is what makes the invariant
+    // checkable in one place.
+    //
+    // It buys the skip in seed()/commit(). A register nothing staged a write
+    // to this cycle copies nothing, which is the common case: measured on
+    // gpt2_block, 78% of the 173 seed/commit calls per simulated cycle were
+    // clean, and three ~816-byte AddrGenFIFOEntry slots plus the MSHR vector
+    // — written on under 4% of cycles — were a third of ALL copy traffic.
+    // Configure with -DGPU_SIM_REG_VERIFY=ON to have every clean seed/commit
+    // assert the invariant by comparison, and -DGPU_SIM_REG_STATS=ON for the
+    // per-register census (sim/include/gpu_sim/timing/reg_stats.h).
+    //
+    // A stalled cycle still works: a stage whose commit_all() is gated off
+    // (the writeback-stall freeze) leaves dirty_ set, so the next tick's
+    // seed() performs the restoring copy and the re-evaluated cycle re-runs
+    // identically.
+    bool dirty_ = false;  // timing-naming-allow: Reg internal — the staged-write flag that IS this primitive's implementation (it cannot recursively wrap itself), not clocked state
+
+#ifdef GPU_SIM_REG_STATS
+    // Census state (see reg_stats.h). The counters key off the real dirty_
+    // flag, so the table reports what this build actually skipped.
+    reg_stats::TypeStats* stats_ = nullptr;  // sim-instrumentation
+
+    reg_stats::TypeStats& stats() {
+        if (stats_ == nullptr) {
+            stats_ = &reg_stats::entry_for(typeid(T).name());
+            stats_->instances++;
+        }
+        return *stats_;
+    }
+#endif
 };
 
 // A one-cycle pulse / command-slot register. Same shape as Reg<T> except:

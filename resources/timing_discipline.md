@@ -239,10 +239,51 @@ a same-cycle-visible mutation cannot be written by accident.
 
 | Classification | Primitive | Encoding |
 |----------------|-----------|----------|
-| REGISTERED (`current_*`) | `Reg<T>` | `current()` committed read; `set_next()`/`next_mut()` stage; `commit()` latches; `seed()` re-establishes `next_ = current_`. `initialize(value)` (used in constructors/reset paths) writes BOTH slots — semantically `set_next(value); commit();` without an evaluate boundary, for sized containers (`Reg<std::vector<...>>`) or non-default seeds |
+| REGISTERED (`current_*`) | `Reg<T>` | `current()` committed read; `set_next()`/`next_mut()` stage; `commit()` latches; `seed()` re-establishes `next_ = current_`. `initialize(value)` (used in constructors/reset paths) writes BOTH slots — semantically `set_next(value); commit();` without an evaluate boundary, for sized containers (`Reg<std::vector<...>>`) or non-default seeds. Both latches **skip their copy when no write was staged this cycle** (see "The dirty-flag skip" below) |
 | REGISTERED FIFO | `RegFifo<T>` | `current()` committed deque; `stage_push()` / `stage_pop()` stage intents; `commit()` applies pop-then-push; `seed()` is a no-op. Multi-push via a `staged_pushes_` deque and multi-pop via a `pops_` counter cover cross-clock-domain consumers that need >1 push or >1 pop per cycle. `pushes_staged()` / `pops_staged()` peek the staged counts; optional single-enqueue-port arbitration via `port_claimed()` / `claim_port()` — first claimer this cycle wins, the flag clears at `commit()` |
 | **MEMORYLESS PULSE** | `PulseReg<T>` | `current()` last cycle's latched pulse (T{} when no driver); `set_next()`/`next_mut()` stage; `commit()` latches **and resets `next_` to T{}**; `seed()` defaults `next_` to T{} too. `initialize(value)` is also provided for completeness. Producer must drive every cycle it wants a value to latch; silence latches T{} |
 | COMBINATIONAL backward (`next_*`) | `Wire<T>` | `drive()` asserts; `value()` reads; `reset()` restores the constructor-supplied default (or `T{}`). No committed twin, no `commit()`. The parameterized default is used at e.g. `L1Cache::fill_installed_set_{-1}` where `reset()` restores `-1` rather than `0` |
+
+### The dirty-flag skip
+
+`Reg<T>` carries a `dirty_` flag set by `set_next()` / `next_mut()` and
+cleared by `seed()` / `commit()` / `reset()` / `initialize()`, maintaining one
+invariant:
+
+> `dirty_ == false` ⇒ `next_` is value-equal to `current_`.
+
+Both latches early-out when clean, so a register nothing wrote this cycle
+copies nothing. This is a pure simulator optimization with no hardware
+meaning — the modeled behavior, and every simulated cycle count, is
+unchanged. It matters because the copies are not cheap in aggregate: measured
+on `gpt2_block_cc_real`, the model performs **173 seed/commit calls per
+simulated cycle** and, before the skip, moved **24.9 KB per cycle**. Three
+one-entry `Reg<AddrGenFIFOEntry>` slots (~816 B each, embedding a 32-lane
+`TraceEvent`) plus the MSHR vector — all written on under 4% of cycles — were
+a third of that traffic on their own.
+
+Two rules follow for anyone writing a stage:
+
+1. **A read-only walk of the staged value uses `next()`, not `next_mut()`.**
+   `next_mut()` hands out a mutable reference and must arm the flag
+   unconditionally, so a mutable scan pins its register dirty every cycle.
+2. **Self-seeding is spelled `X.seed()`, never `X.set_next(X.current())`.**
+   The two are semantically identical, but the second arms the flag and
+   defeats the skip. `L1Cache` (which has no `seed_next()` and self-seeds its
+   carry-forward registers at the top of `evaluate()`) and
+   `FetchStage::evaluate()`'s REGISTERED hold both use `seed()` for this
+   reason; spelled the other way they cost ~15 GB of pointless copying on one
+   GPT-2 block.
+
+The invariant is checkable rather than merely asserted by review: configure
+with `-DGPU_SIM_REG_VERIFY=ON` (plus assertions enabled) and every clean
+`seed()`/`commit()` compares the two slots and aborts on a mismatch. Running
+the regression suite under that build is what licenses the skip after any
+change to `Reg<T>` or to a staging call site. `-DGPU_SIM_REG_STATS=ON` adds
+the complementary per-register census (call counts, armed fraction, bytes
+moved, and armed-but-value-unchanged commits) printed at exit — the tool for
+finding the next rule-1 or rule-2 violation. Both options are OFF by default
+and compile out entirely.
 
 A class owning registers derives `RegisteredStage` and calls
 `register_state(&r1, &r2, ...)` once in its constructor body.

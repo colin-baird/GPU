@@ -64,6 +64,95 @@ TEST_CASE("Reg: next_mut allows in-place mutation of the staged value", "[reg]")
     REQUIRE(r.current().front() == 1);
 }
 
+// ─── Reg<T> dirty-flag skip ─────────────────────────────────────────────────
+//
+// seed()/commit() skip their copy when no caller staged a write, resting on
+// the invariant `!dirty_ ⇒ next_ == current_`. The skip is unobservable when
+// the flag is maintained correctly, so these cases pin the two ways it can go
+// wrong observably: a mutator that fails to ARM the flag (the write is then
+// silently dropped at the latch), and a latch that fails to CLEAR it. The
+// invariant itself is checked exhaustively by a -DGPU_SIM_REG_VERIFY=ON build
+// over the whole regression suite, not from here.
+
+TEST_CASE("Reg: set_next arms the latch — a whole-value write survives commit",
+          "[reg][dirty]") {
+    Reg<int> r{5};
+    r.seed();
+    r.set_next(9);
+    r.commit();
+    REQUIRE(r.current() == 9);  // fails if set_next() left the register clean
+}
+
+TEST_CASE("Reg: next_mut arms the latch — an in-place write survives commit",
+          "[reg][dirty]") {
+    Reg<std::deque<int>> r;
+    r.seed();
+    r.next_mut().push_back(4);
+    r.commit();
+    REQUIRE(r.current().size() == 1);  // fails if next_mut() left it clean
+    REQUIRE(r.current().front() == 4);
+}
+
+TEST_CASE("Reg: a container's staged push is discarded by a stalled re-seed",
+          "[reg][dirty]") {
+    // The container twin of the stalled-cycle case above: the skip must not
+    // let an uncommitted push survive into the re-evaluated cycle.
+    Reg<std::deque<int>> r;
+    r.next_mut().push_back(1);
+    r.commit();
+    REQUIRE(r.current().size() == 1);
+
+    r.seed();
+    r.next_mut().push_back(2);   // staged during a cycle whose commit is gated
+    REQUIRE(r.next().size() == 2);
+
+    r.seed();                    // next cycle re-derives from committed state
+    REQUIRE(r.next().size() == 1);
+    r.next_mut().push_back(3);
+    r.commit();
+    REQUIRE(r.current().size() == 2);  // exactly one push landed
+    REQUIRE(r.current().back() == 3);
+}
+
+TEST_CASE("Reg: commit clears the latch — an idle register holds its value",
+          "[reg][dirty]") {
+    // The steady state the skip exists for: cycles where nothing writes the
+    // register. A latch that failed to clear its flag would keep copying, and
+    // one that cleared it too eagerly would drop the value.
+    Reg<int> r;
+    r.set_next(11);
+    r.commit();
+    for (int cycle = 0; cycle < 8; ++cycle) {
+        r.seed();
+        r.commit();
+        REQUIRE(r.current() == 11);
+        REQUIRE(r.next() == 11);
+    }
+    r.set_next(12);   // still writable after an idle stretch
+    r.commit();
+    REQUIRE(r.current() == 12);
+}
+
+TEST_CASE("Reg: a read-only walk through next_mut() commits an equal value",
+          "[reg][dirty]") {
+    // next_mut() arms the register even when the caller writes nothing — it
+    // hands out a mutable reference and cannot tell. That costs a copy but
+    // must never change the value.
+    Reg<std::deque<int>> r;
+    r.next_mut().push_back(1);
+    r.next_mut().push_back(2);
+    r.commit();
+
+    r.seed();
+    int sum = 0;
+    for (auto& v : r.next_mut()) sum += v;  // scan, no write
+    r.commit();
+    REQUIRE(sum == 3);
+    REQUIRE(r.current().size() == 2);
+    REQUIRE(r.current().front() == 1);
+    REQUIRE(r.current().back() == 2);
+}
+
 TEST_CASE("Reg: reset clears both slots", "[reg]") {
     Reg<int> r{42};
     r.set_next(7);

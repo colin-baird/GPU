@@ -416,7 +416,7 @@ void L1Cache::handle_responses() {
     }
 
     // pending_fill_ is REGISTERED: read from current_, write next_. The
-    // top-of-evaluate seed (pending_fill_.set_next(pending_fill_.current()))
+    // top-of-evaluate seed (pending_fill_.seed(), i.e. next_ = current_)
     // carries a deferred fill forward unless this cycle's complete_fill
     // succeeds.
     if (pending_fill_.current().valid) {
@@ -606,24 +606,29 @@ void L1Cache::evaluate() {
     // whole struct from current (faithful to a Reg<T>'s auto-seed semantics)
     // then clear .valid. Faithful to pre-migration: only .valid was assigned;
     // the other fields are observationally dead when valid is false.
-    last_miss_event_.set_next(last_miss_event_.current());
+    // seed() IS `next_ = current_`, and it is dirty-aware: an untouched
+    // register skips the copy entirely (reg.h). Spelling it as an explicit
+    // set_next(current()) instead would mark the register dirty every cycle
+    // and defeat that -- for tags_ / outstanding_writes_ that self-seed alone
+    // was 15 GB of pointless copying on one GPT-2 block.
+    last_miss_event_.seed();
     last_miss_event_.next_mut().valid = false;
-    last_fill_event_.set_next(last_fill_event_.current());
+    last_fill_event_.seed();
     last_fill_event_.next_mut().valid = false;
     last_fill_event_.next_mut().deferred = false;
-    last_drain_event_.set_next(last_drain_event_.current());
+    last_drain_event_.seed();
     last_drain_event_.next_mut().valid = false;
-    last_pin_stall_event_.set_next(last_pin_stall_event_.current());
+    last_pin_stall_event_.seed();
     last_pin_stall_event_.next_mut().valid = false;
-    pending_fill_.set_next(pending_fill_.current());
+    pending_fill_.seed();
     // REGISTERED tag array: seed next from current so an un-touched set
     // carries forward; complete_fill / drain_secondary_chain_head write
     // tags_.next_mut(), commit() flips into tags_.current().
-    tags_.set_next(tags_.current());
+    tags_.seed();
     // REGISTERED write-ack pin counters: seed next from current. Enqueues
     // increment next_; the write-ack consumer decrements next_.
-    outstanding_writes_.set_next(outstanding_writes_.current());
-    outstanding_writes_total_.set_next(outstanding_writes_total_.current());
+    outstanding_writes_.seed();
+    outstanding_writes_total_.seed();
     // REGISTERED MSHR file: seed its next-state from committed state.
     mshrs_.seed_next();
 

@@ -40,11 +40,33 @@ add_library(gpu_sim_lib
     src/timing/panic_controller.cpp
     src/timing/timing_trace.cpp
     src/timing/timing_model.cpp
+    src/timing/reg_stats.cpp
 )
 
 target_include_directories(gpu_sim_lib PUBLIC include)
 target_compile_definitions(gpu_sim_lib PUBLIC GPU_MAX_WARPS=${GPU_MAX_WARPS})
 target_compile_definitions(gpu_sim_lib PUBLIC GPU_INSTR_MEM_BYTES=${GPU_INSTR_MEM_BYTES})
+
+# Measurement-only census of the Reg<T> double-buffer copies (see
+# sim/include/gpu_sim/timing/reg_stats.h). OFF by default: with the option off
+# Reg<T> compiles to exactly the shipping type and reg_stats.cpp to an empty
+# translation unit. Configure a scratch build with -DGPU_SIM_REG_STATS=ON to
+# get the per-Reg<T> armed/spurious/bytes table on stderr at exit.
+option(GPU_SIM_REG_STATS "Instrument Reg<T> seed/commit copies (measurement builds only)" OFF)
+if(GPU_SIM_REG_STATS)
+    target_compile_definitions(gpu_sim_lib PUBLIC GPU_SIM_REG_STATS=1)
+endif()
+
+# Paranoid check of the Reg<T> dirty-flag invariant (`!dirty_` implies the
+# staged and committed slots are equal), asserted on every clean seed/commit.
+# OFF by default -- it costs a full value comparison per clean call. Enable it
+# in a scratch build and run the regression suite to re-license the skip after
+# touching Reg<T> or any staging call site. Needs assertions, i.e. a build type
+# that does not define NDEBUG (or -UNDEBUG).
+option(GPU_SIM_REG_VERIFY "Assert the Reg<T> dirty-flag invariant every cycle (measurement builds only)" OFF)
+if(GPU_SIM_REG_VERIFY)
+    target_compile_definitions(gpu_sim_lib PUBLIC GPU_SIM_REG_VERIFY=1)
+endif()
 
 # DRAMSim3 (vendored via FetchContent). When the option is OFF the source file
 # that depends on DRAMSim3 is not compiled and the GPU_SIM_USE_DRAMSIM3 macro

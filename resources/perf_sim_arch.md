@@ -228,6 +228,17 @@ mutation cannot be written by accident.
   between clock edges, so a mid-cycle write to the committed slot has
   no synthesis analog. See `resources/timing_discipline.md` § State
   primitives for the five replacement patterns.
+  Both latches carry a **dirty-flag skip**: `set_next()` / `next_mut()`
+  arm a private `dirty_` flag, `seed()` / `commit()` / `reset()` /
+  `initialize()` clear it, and the two latches early-out when clean on
+  the invariant `!dirty_ ⇒ next_ == current_`. Pure simulator
+  optimization — no modeled behavior and no simulated cycle count
+  changes — worth ~20% of the real-workload wall clock, since the model
+  runs 173 seed/commit calls per simulated cycle. Two call-site rules
+  follow: read-only walks of the staged value use `next()` (a
+  `next_mut()` scan pins the register dirty forever), and self-seeding
+  is `X.seed()`, never `X.set_next(X.current())`. See
+  `resources/timing_discipline.md` § The dirty-flag skip.
 - **`PulseReg<T>`**: a memoryless one-cycle pulse / command slot.
   `current()` last cycle's latched pulse (T{} when no driver);
   `set_next()` / `next_mut()` stage; `commit()` latches **and resets
@@ -253,6 +264,25 @@ mutation cannot be written by accident.
   `seed_all()` / `commit_all()` / `reset_all()` drive them uniformly.
 
 See `resources/timing_discipline.md` § State primitives.
+
+### `include/gpu_sim/timing/reg_stats.h` -- `src/timing/reg_stats.cpp`
+
+Measurement-only census of the `Reg<T>` double-buffer copies, compiled in only
+under the CMake option `GPU_SIM_REG_STATS` (default OFF, at which point
+`Reg<T>` is byte-for-byte the shipping type and `reg_stats.cpp` is an empty
+translation unit). One `TypeStats` row per `Reg<T>` instantiation, keyed by
+demangled type name and printed to stderr from an `atexit()` handler:
+instances, seed/commit call counts, how many of those were **armed** (a caller
+had staged a write — the set the dirty-flag skip cannot avoid), bytes moved,
+and **spurious** arms (armed commits whose staged value compared equal to the
+committed one — the signature of a `next_mut()` scan that should be a `next()`
+scan, or of a `set_next(current())` self-seed).
+
+This is the instrument for the two dirty-flag call-site rules in
+`resources/timing_discipline.md` § The dirty-flag skip: a register showing a
+high armed fraction with a high spurious fraction is a call site to fix, not a
+limitation of `Reg<T>`. Its sibling option `GPU_SIM_REG_VERIFY` (also default
+OFF) asserts the underlying invariant on every clean latch.
 
 ### `include/gpu_sim/timing/pipeline_stage.h`
 
@@ -1005,7 +1035,7 @@ Shared test helper: `sim/tests/rv32_encode.h` — a header-only set of `inline` 
 
 | File | Focus |
 |------|-------|
-| `test_reg.cpp` | State primitives (`reg.h`): `Reg<T>` staged-vs-committed isolation, seed idempotence, stalled-cycle re-run, `next_mut` in-place mutation, reset, `initialize`; `PulseReg<T>` self-clearing default on commit, no-driver vs driven cycles, stalled re-default, producer/consumer pulse handshake, in-place `next_mut` mutation, reset, `initialize`; `RegFifo<T>` staged push/pop ordering, single-enqueue port claim, multi-push and multi-pop; `Wire<T>` drive/reset (with parameterized default); `RegisteredStage` uniform seed/commit/reset, gated-commit freeze, enrollment of `PulseReg` alongside `Reg`/`RegFifo`. |
+| `test_reg.cpp` | State primitives (`reg.h`): `Reg<T>` staged-vs-committed isolation, seed idempotence, stalled-cycle re-run, `next_mut` in-place mutation, reset, `initialize`; the dirty-flag skip (both mutators arm the latch so a staged write survives `commit()`, a container's uncommitted push is discarded by a stalled re-seed, an idle register holds its value across repeated clean seed/commit pairs, and a read-only walk through `next_mut()` commits an equal value); `PulseReg<T>` self-clearing default on commit, no-driver vs driven cycles, stalled re-default, producer/consumer pulse handshake, in-place `next_mut` mutation, reset, `initialize`; `RegFifo<T>` staged push/pop ordering, single-enqueue port claim, multi-push and multi-pop; `Wire<T>` drive/reset (with parameterized default); `RegisteredStage` uniform seed/commit/reset, gated-commit freeze, enrollment of `PulseReg` alongside `Reg`/`RegFifo`. |
 | `test_decoder.cpp` | Every RV32IM + TLOOKUP + ECALL/EBREAK/CSR encoding, including unsupported CSR/FENCE forms (FENCE decodes to `InstructionType::FENCE` NOP per the RV32I single-hart spec); the five `OP_TENSOR` (custom-0) tensor-core instructions -- `TMMA.LO`/`TMMA.HI` (the rd-field-as-rs2 mux with distinct rs1/rd fields, `tmem_row` extraction including imm bit 11 set to catch sign-extension bugs), `TMEMRD`, `TMEMZ`, `TWAIT` (imm is the unsigned wait threshold — imm=0 and nonzero both valid, stored zero-extended on `imm`); the warp-divergence control ops `SETRPC` (custom-0 funct3=0x5, B-type) and `JOIN` (funct3=0x6, I-type), with funct3=0x7 still reserved/INVALID; `TMEMLD` (custom-2 funct3=0x3, the freed SHLDA slot, routes to TENSOR not LDST); `BARRIER` (custom-2 funct3=0x0 → SYSTEM, no operands) with the regression that SHLD (funct3=0x2) still decodes after the funct3 split; the three copy-engine ops `CPASYNC` (custom-2 funct3=0x4, S-type → `ExecUnit::COPY`), `CPSHAPE` (0x5, S-type → ALU, no writeback), and `CPWAIT` (0x6, I-type → SYSTEM, zero-extended threshold), plus the reserved-slot regression that custom-2 funct3=0x7 is now the ONLY reserved slot (0x4–0x6 must not decode INVALID) and that the deleted SHSTA slot on custom-3 is still INVALID. |
 | `test_alu.cpp` | All ALU ops, MUL/DIV edge cases (overflow, div-by-zero, INT32_MIN/-1), `execute_tmma_tile` (identity-weight passthrough, signed values, max-magnitude 16x16x16 tile matmul), branch conditions. |
 | `test_divergence_functional.cpp` | Functional warp-divergence semantics (§2.6, armed-rpc scheme): uniform-invariance spot check (full mask + `NONE`/`UNIFORM_BRANCH` only on divergence-free code); inactive-lane no-architectural-effect (registers/memory/trace arrays, sentinel-seeded); `TMEMRD` allowed under partial mask; full-mask panics for TMMA/TMEMLD/TMEMZ/TWAIT/BARRIER/ECALL/EBREAK (cause 0x3); JALR target-uniformity (cause 0x4); divergent-branch-without-armed-SETRPC (cause 0x6, including arm-cleared-by-intervening-instruction); uniform branch inside an armed region (no stack effect, `JOIN_NOP`); divergent if/else outcome sequence (`DIVERGE_PUSH` → not-taken-first → `JOIN_SWITCH` → `JOIN_MERGE`) with per-path register isolation; the three §2.6 worked examples verbatim (compare chain with cross-region `JOIN_NOP`, uniform 64-iteration loop at `divergence_stack_depth=1`, ragged loop with multi-entry drain); stack-overflow boundary (cause 0x5). |

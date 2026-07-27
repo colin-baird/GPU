@@ -61,7 +61,7 @@ void FetchStage::evaluate() {
     const bool current_is_doomed =
         output_.current().has_value() && req.targets(output_.current()->warp_id);
     if (output_.current().has_value() && !current_is_doomed && !decode_ready) {
-        output_.set_next(output_.current());  // retain — REGISTERED hold
+        output_.seed();  // retain — REGISTERED hold (next_ = current_, dirty-aware)
         stats_.fetch_skip_count++;
         stats_.fetch_skip_backpressure++;
         rr_pointer_.set_next((rr_pointer_.current() + 1) % num_warps_);
