@@ -72,9 +72,13 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
   gemv_cc/  matmul_shared_cc/    # C (kernel_cc) PRIMARY benches (paired .S dirs are reference baselines).
                                  #   matmul_shared_cc also holds matmul_fused_params.h (the MM_FUSE fused-
                                  #   epilog contract), the MM_MT16 16-row-sub-tile variant ELF + CTests
-                                 #   (project-plans/keenly-fusing-swift.md), and the MM_SIMT_STAGE
+                                 #   (project-plans/keenly-fusing-swift.md), the MM_SIMT_STAGE
                                  #   SIMT-staging A/B variant (copy-engine oracle,
-                                 #   project-plans/swiftly-ferrying-osprey.md)
+                                 #   project-plans/swiftly-ferrying-osprey.md), the MM_SHADOW_EPILOG
+                                 #   same-warp overlap variants (default-off, pause-point record,
+                                 #   project-plans/deftly-shadowing-egret.md), and the MM_WARP_SPEC
+                                 #   steering-warp/epilog-fleet variant (bench --wspec,
+                                 #   project-plans/solely-steering-stork.md)
   fused_linear_activation_cc/    # C (kernel_cc) fused linear+SiLU primary bench
   softmax_row_cc/  embedding_gather_cc/  layernorm_lite_cc/   # C (kernel_cc) primary benches
   gemv_ragged_cc/                # C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench

@@ -152,6 +152,33 @@ bit-exact; hazard counters zero (fatal mode enforces).
   occupancy floor > 0 through epilog windows (the keep-alive proof);
   REQUIRE_SPILL_INTERLEAVE clean; .text sizes reported.
 
+**Phase 1 result (2026-07-26): COMPLETE — all structural gates green;
+classic-epilog cycles regress as the boundary cost, fused verdict deferred
+to Phase 2 by design.** MM_WARP_SPEC landed (steering warp + 7-warp fleet,
+one BARRIER/tile, both per-round barriers compiled out — single-issuer
+CPWAIT/TWAIT facts are already global). Gates: ctest 145/145 (5 new wspec
+CTests incl. an odd-tile-count barrier-invariant canary); `=0` .text
+byte-identical ×6; bit-exact everywhere; hazard counters 0; spill-interleave
+clean; wspec .text 3,148 B of 8,192; role branch fully pruned (zero
+SETRPC in kernel_main). **A-tile-major delivered exactly the structural
+87.5% on all four shapes** (fc1 57.9% → 87.5%, stage-fetch −20.8%) — the
+Phase-0 correction is validated. **uint8-overflow premise VOID**: the §4.3
+FIFO-occupancy issue gate hard-bounds a single issuer's counter at
+tensor_fifo_depth = 128 (new observation-only `tensor_outstanding_peak`
+counter confirms; plan's 64-TMMA/round arithmetic corrected to 128). Lazy
+zeroing retained on measurement (+16k on fc1 if zeroed up front). New spec
+commitment flagged and accepted: §7.1 cross-warp WAR RTL obligation
+(fleet TMEMRDs issued pre-barrier vs steering writes post-release).
+Perf, classic epilog (no window to recover — launch already 97.3%
+array-bound): +2.16% (qkv) to +7.58% (workload shape), isolated to ~1,600
+array-idle cycles per SM-tile boundary (the TWAIT-0 + barrier + fleet
+turnaround). Two forward-looking measurements: issued instructions nearly
+HALVED (fc1 312,746 → 159,826 — the issue slack Phase 2's fused epilogs
+consume), and at --memory-latency=64 wspec already WINS (−1.6%) — the
+single issuer's deep backlog absorbs latency eight shallow backlogs
+cannot. Phase 2 must beat the ~1,600/tile boundary cost with the fused
+window; the pause-point arithmetic accounts for it.
+
 ### Phase 2 — fused modes + the perf verdict (pause point lives here)
 MM_FUSE 1–3 fleet epilogs; split-ratio knob measured (7 fleet default);
 perf on the four projection shapes + standalone default shape, spec=1 vs

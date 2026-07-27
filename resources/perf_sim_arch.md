@@ -87,7 +87,7 @@ Binary loading utilities. Provides both model-independent parsing and convenienc
 
 Statistics collection and reporting.
 
-- **Struct `Stats`**: All counters default to 0. Grouped into Global, Per-warp, Pipeline, Warp divergence (§2.6: `setrpc_issued`, `divergent_branches`, `join_switches`, `join_merges`, `join_nops`, `divergence_stack_peak`), Per-unit (`UnitStats`), Memory system, Shared memory, Tensor core (including the two same-warp `TMEMRD` hazard-checker counters `tmemrd_issued_nonzero_count` / `tmemrd_hazard_violations`), Copy engine, and Writeback sections.
+- **Struct `Stats`**: All counters default to 0. Grouped into Global, Per-warp, Pipeline, Warp divergence (§2.6: `setrpc_issued`, `divergent_branches`, `join_switches`, `join_merges`, `join_nops`, `divergence_stack_peak`), Per-unit (`UnitStats`), Memory system, Shared memory, Tensor core (including the two same-warp `TMEMRD` hazard-checker counters `tmemrd_issued_nonzero_count` / `tmemrd_hazard_violations`, and the observation-only `tensor_outstanding_peak`, sampled from committed scoreboard state at the top of `TimingModel::tick()`), Copy engine, and Writeback sections.
 - **`report(ostream, num_warps)`**: Human-readable text summary.
 - **`report_json(ostream, num_warps)`**: Machine-parseable JSON.
 - For the full field catalog, report formats, and the relationship between Stats counters and structured-trace counter tracks, see [`/resources/trace_and_perf_counters.md`](/resources/trace_and_perf_counters.md) §5.

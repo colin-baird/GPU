@@ -130,6 +130,41 @@ if(TARGET matmul_shared_simt_shadow_cc_kernel)
         --m=64 --n=128 --k=192)
 endif()
 
+# MM_WARP_SPEC variant: the WARP-SPECIALIZED execution shape
+# (project-plans/solely-steering-stork.md Phase 1). Warp 0 steers the whole
+# 64x128 SM tile -- all copy-engine descriptors, all TMEMZ/TMMA in A-tile-major
+# order, all CPWAIT/TWAIT -- while warps 1..7 drain the PREVIOUS TMEM parity's
+# epilog inside the array's compute window, synchronized by one all-warp
+# BARRIER per SM tile. Requires num_warps == 8 (--wspec enforces the fixed
+# 64x128 tile rule: M % 64 == 0, N % 128 == 0, K % 64 == 0). Classic (raw
+# int32) epilog only in this phase.
+add_gpu_kernel(matmul_shared_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    DEFINES MM_WARP_SPEC=1)
+if(TARGET matmul_shared_wspec_cc_kernel)
+    add_dependencies(matmul_shared_cc_bench matmul_shared_wspec_cc_kernel)
+    # Default shape (2 SM tiles down M), the suite's workload shape (8 SM tiles
+    # across N), the ragged K%128==64 tail, an ODD tile count (the
+    # barrier-count-invariant canary: a deadlock from mismatched arrivals shows
+    # up as a max-cycles timeout), and the degenerate K=64 shape where every
+    # round is a last round.
+    add_test(NAME matmul_shared_wspec_w8 COMMAND matmul_shared_cc_bench --wspec
+        --kernel-elf=${matmul_shared_wspec_cc_kernel_ELF} --num-warps=8)
+    add_test(NAME matmul_shared_wspec_w8_workload COMMAND matmul_shared_cc_bench --wspec
+        --kernel-elf=${matmul_shared_wspec_cc_kernel_ELF} --num-warps=8
+        --m=64 --n=1024 --k=256)
+    add_test(NAME matmul_shared_wspec_w8_ragged COMMAND matmul_shared_cc_bench --wspec
+        --kernel-elf=${matmul_shared_wspec_cc_kernel_ELF} --num-warps=8
+        --m=64 --n=128 --k=192)
+    add_test(NAME matmul_shared_wspec_w8_odd_tiles COMMAND matmul_shared_cc_bench --wspec
+        --kernel-elf=${matmul_shared_wspec_cc_kernel_ELF} --num-warps=8
+        --m=192 --n=128 --k=192)
+    add_test(NAME matmul_shared_wspec_w8_k64 COMMAND matmul_shared_cc_bench --wspec
+        --kernel-elf=${matmul_shared_wspec_cc_kernel_ELF} --num-warps=8
+        --m=128 --n=256 --k=64)
+endif()
+
 # Engine-staged default build: the same warp-count / ragged-tail coverage the
 # oracle variant gets, so the two are compared on identical shapes.
 add_test(NAME matmul_shared_cc_w4_ragged COMMAND matmul_shared_cc_bench

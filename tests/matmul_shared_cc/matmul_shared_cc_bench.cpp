@@ -93,6 +93,13 @@ struct Options {
     std::string trace_file_path = "";
     std::string kernel_elf = MATMUL_SHARED_CC_KERNEL_ELF;
     bool mt16 = false;  // --mt16: kernel built with MM_MT16 (16-row sub-tiles)
+    // --wspec: kernel built with MM_WARP_SPEC (warp 0 steers the whole SM tile,
+    // warps 1..7 drain the previous TMEM parity). The warps no longer form an
+    // output grid, so the SM tile is the fixed 64x128 of spec 9.1 regardless of
+    // the warp count -- but the role split needs exactly 1 steering + 7 fleet
+    // warps, so num_warps must be 8 and the tile rule collapses to M % 64 == 0,
+    // N % 128 == 0 (which is what the grid rule already yields at 8 warps).
+    bool wspec = false;
     Shape shape;
 };
 
@@ -106,13 +113,16 @@ void print_usage(const char* argv0) {
     std::cerr << "Usage: " << argv0
               << " [--num-warps=<1-" << MAX_WARPS << ">] [--memory-latency=<cycles>] [--max-cycles=<N>]\n"
               << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file.ini>]\n"
-              << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n";
+              << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n"
+              << "         [--mt16] [--wspec]\n";
     std::cerr << "Defaults: --num-warps=" << MAX_WARPS
               << " --memory-latency=" << SimConfig{}.external_memory_latency_cycles << " --max-cycles=5000000 --memory-backend=fixed\n";
     std::cerr << "Constraints: num_warps in {1,2,3,4,8}; M % (32*m_bands) == 0, "
                  "N % (32*n_blocks) == 0, K % " << kKStrip << " == 0\n"
               << "  (n_blocks = min(num_warps,4), m_bands = num_warps/n_blocks; "
-                 "at 8 warps: M % 64, N % 128).\n";
+                 "at 8 warps: M % 64, N % 128).\n"
+              << "  --wspec (MM_WARP_SPEC kernel): num_warps == 8, fixed 64x128 SM tile "
+                 "(M % 64 == 0, N % 128 == 0).\n";
 }
 
 uint32_t parse_u32(const std::string& value, const std::string& name) {
@@ -188,6 +198,10 @@ Options parse_options(int argc, char* argv[]) {
             options.mt16 = true;
             continue;
         }
+        if (arg == "--wspec") {
+            options.wspec = true;
+            continue;
+        }
         throw std::invalid_argument("unknown argument: " + arg);
     }
 
@@ -212,6 +226,19 @@ Options parse_options(int argc, char* argv[]) {
     const uint32_t tile_n = kSubTile * n_blocks;  // SM tile N = 32*n_blocks
     if (options.mt16 && options.num_warps < 4u) {
         throw std::invalid_argument("--mt16 requires --num-warps >= 4");
+    }
+    if (options.wspec && options.mt16) {
+        throw std::invalid_argument(
+            "--wspec and --mt16 are mutually exclusive execution shapes");
+    }
+    // MM_WARP_SPEC needs exactly one steering warp plus a seven-warp epilog
+    // fleet. Its SM tile is the fixed 64x128, which the grid rule below already
+    // produces at 8 warps (m_bands 2, n_blocks 4), so this is the only extra
+    // constraint the shape imposes.
+    if (options.wspec && options.num_warps != 8u) {
+        throw std::invalid_argument(
+            "--wspec requires --num-warps=8 (1 steering warp + 7 epilog-fleet "
+            "warps); the SM tile is a fixed 64x128");
     }
     if (options.shape.m % tile_m != 0u) {
         throw std::invalid_argument(

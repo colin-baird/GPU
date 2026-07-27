@@ -1100,6 +1100,78 @@ single-entry **A-tile reuse** from ~58% to ~35%, lengthening `tensor_tile_cycles
 on a path that is already ~97% array-bound. Use the idiom when the epilog is
 long *and* the array has slack; do not assume it is free.
 
+### 2c. Warp specialization: one steering warp, an epilog fleet
+
+The idiom above is bounded by a warp's own program order — a `gpu_tmemrd` can
+never be reordered ahead of the warp's own pending writes, so the overlap only
+ever hides *its* epilog behind *its* next batch. The way past that is to stop
+writing one program for all warps and split them by **role**.
+`matmul_shared_kernel.c` implements this behind `MM_WARP_SPEC=1` (spec §9.1):
+warp 0 owns the entire SM tile — all `gpu_cp_async` descriptors, all
+`gpu_tmemz`/`gpu_tmma_*`, all `gpu_cp_wait`/`gpu_twait` — and warps 1..7 issue
+no tensor op at all, draining the *other* TMEM parity's writeback while the
+array runs. Four things generalize to any warp-specialized kernel.
+
+**Make the barrier count identical in both role bodies, and say so in a
+comment.** `__syncthreads()` releases only when every *resident* warp arrives
+(spec §4.9), so a role body that executes one more or one fewer barrier than
+its partner deadlocks — silently, as a `--max-cycles` timeout. The cheap
+structural guarantee is to give both roles the *same* warp-uniform loop nest
+and put exactly one barrier in each iteration of each, with none anywhere else
+(no prologue barrier, no tail barrier, none inside a helper). Where in the body
+the barrier sits is then free to differ, and that is what builds the pipeline:
+put the producer's at the **bottom** of its iteration and the consumer's at the
+**top** of its own, and barrier *k* automatically separates "producer finished
+item *k*" from "consumer drains item *k*". Register a CTest with an odd item
+count — a mismatch shows up there first.
+
+**Both hazard directions are the barrier's job, but only one has a wait.**
+Producer→consumer (RAW) is the standard `gpu_twait()` + `__syncthreads()`
+handoff. Consumer→producer (WAR — the fleet's `gpu_tmemrd`s of a parity versus
+the steering warp's next writes to it) has *no* counterpart instruction, and
+does not need one: `BARRIER` gates issue, so every read has issued before the
+release and a post-release TMEM write is still tens of cycles from committing
+(spec §7.1's cross-warp WAR obligation). Note which threshold the producer's
+drain can legitimately use: a wait-group only proves "everything older than the
+last `N` ops retired", so it works only if the producer has *already enqueued*
+`N` newer ops. In this shape it has not — the next tile's parity is the one the
+consumer is still reading — so the drain is a full `gpu_twait()`. That is
+cheaper than it looks: a full drain idles the *warp*, not the array, which
+keeps draining the backlog, and the warp has nothing else to do.
+
+**Deleting a barrier can be the point.** A per-round `__syncthreads()` in a
+cooperative kernel usually exists to promote a *per-warp* fact (`gpu_cp_wait`:
+"my copies landed"; `gpu_twait_group`: "my batch retired") into a *global* one,
+because staging and consumption are split across warps. Concentrate both on one
+warp and the per-warp fact is already the global fact — the two per-round
+barriers vanish and the kernel synchronizes once per output tile instead of
+twice per K-round. That is also what makes the single issuer affordable: its
+`CPWAIT` and barrier stalls ride the orchestrator-FIFO backlog it has already
+built, and the scheduler's FIFO occupancy gate paces its issue for free.
+
+**The single issuer owns the issue ORDER, which is a resource.** With eight
+warps interleaving in the shared orchestrator FIFO, no warp can control what
+lands adjacent to its own ops. One issuer can: this kernel reorders its `TMMA`
+stream **A-tile-major** — for each activation tile, all four N-blocks back to
+back — so the streamer's single-entry A-tile buffer (spec §4.6.1) hits on 7 of
+every 8 ops. Measured `tensor_stage_a_reuse_hits/(hits+misses)`: 57.9% → 87.5%,
+with `tensor_stage_fetch_cycles` down 21%. Watch `Stats::tensor_outstanding_peak`
+when you do this — one warp carrying a whole tile's ops sits at the
+`tensor_fifo_depth` cap continuously.
+
+**Measured (2026-07-26), classic `int32` epilog, `MM_FUSE=0`.** Structurally
+everything moves the right way (A-reuse 57.9→87.5%, `twait_stall_cycles` −90%,
+issued instructions −49%, `tensor_fifo_full_stall_cycles` −83%), but total
+cycles rise **2.2–7.6%** at the default 17-cycle memory latency: an unfused
+epilog is so short that the data-parallel form already runs ~97% array-bound,
+so there is no epilog window to recover and the new per-tile serialization
+(one warp ramping 256 `gpu_tmemz` while the fleet's store burst competes for
+issue slots) is a net cost. At a 64-cycle external latency the same kernel is
+**1.6% faster** than the data-parallel form — the deep single-issuer backlog
+absorbs `CPWAIT` stalls that eight shallow per-warp backlogs cannot. The lesson
+is the general one: warp specialization pays for the *work you move into the
+window*, so measure the epilog's size before adopting it.
+
 ### 3. Minimize register pressure — spills coalesce, but only if they qualify
 
 A compiler spill writes `sw reg, off(sp)`. Each lane has its own 1 KB-apart

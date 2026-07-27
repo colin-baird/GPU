@@ -306,6 +306,24 @@ struct Stats {
     uint64_t tmemrd_issued_nonzero_count = 0;
     uint64_t tmemrd_hazard_violations = 0;
 
+    // Peak per-warp outstanding-tensor counter observed over the run: the
+    // maximum of Scoreboard::current_outstanding_tensor(w) across every warp
+    // and every non-frozen cycle. OBSERVATION ONLY, like the two checkers
+    // above -- nothing reads it back.
+    //
+    // Why it exists: the counter is a uint8 (spec sec 8), and a kernel that
+    // CONCENTRATES a whole SM tile's tensor stream on one warp (the
+    // warp-specialized matmul_shared shape) puts hundreds of TMMA/TMEMZ ops on
+    // a single counter. Overflow is structurally impossible -- the scheduler's
+    // tensor-FIFO occupancy gate (spec sec 4.3) caps total in-flight ops at
+    // tensor_fifo_depth, which SimConfig::validate() bounds at 255, and the
+    // FIFO pops only at completion so its occupancy IS the in-flight count --
+    // but "impossible by a gate elsewhere" is exactly the kind of coupling
+    // worth measuring rather than asserting. A value at or near
+    // tensor_fifo_depth means the issuing warp is riding the occupancy gate;
+    // a value approaching 255 would mean the gate's bound has been broken.
+    uint64_t tensor_outstanding_peak = 0;
+
     // Asynchronous global->SMEM copy engine (spec sec 2.7, 4.6.2, 5.7;
     // Appendix B.3). All informational -- none is a frozen architectural
     // metric, and every one is 0 for a binary that issues no CPASYNC.

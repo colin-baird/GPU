@@ -575,6 +575,15 @@ bool TimingModel::tick() {
         if (warps_[w].active_.current()) {
             stats_.warp_cycles_active[w]++;
         }
+        // Observation-only peak of the per-warp outstanding-tensor counter
+        // (Stats::tensor_outstanding_peak). Sampled from COMMITTED scoreboard
+        // state at the top of the tick, before any of this cycle's issues or
+        // completions stage into next_, so it never double-counts on a
+        // writeback-stall re-evaluation.
+        const uint64_t outstanding = scoreboard_.current_outstanding_tensor(w);
+        if (outstanding > stats_.tensor_outstanding_peak) {
+            stats_.tensor_outstanding_peak = outstanding;
+        }
     }
 
     if (panic_->is_active()) {

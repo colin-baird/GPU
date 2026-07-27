@@ -201,6 +201,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "TMEMRD hazard violations:  " << tmemrd_hazard_violations
         << (tmemrd_hazard_violations != 0 ? "  *** SOFTWARE CONTRACT VIOLATION ***" : "")
         << "\n";
+    out << "Outstanding-tensor peak:   " << tensor_outstanding_peak
+        << " (per-warp max; uint8 counter, gated at tensor_fifo_depth)\n";
     out << "\n";
 
     out << "--- Copy Engine ---\n";
@@ -381,6 +383,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         << tmemrd_issued_nonzero_count << ",\n";
     out << "  \"tmemrd_hazard_violations\": "
         << tmemrd_hazard_violations << ",\n";
+    out << "  \"tensor_outstanding_peak\": "
+        << tensor_outstanding_peak << ",\n";
 
     // Copy engine
     out << "  \"copy_descriptors_completed\": "
