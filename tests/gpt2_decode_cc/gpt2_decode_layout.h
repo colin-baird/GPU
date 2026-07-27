@@ -32,6 +32,27 @@
  * The synthetic-small config (2 layers, 2 heads, head_dim 64) mirrors the
  * prefill synth and allocates its cache from that bench's own bump arena (below
  * the 64 MB kernel-stack region), NOT at GPT2_KV_BASE.
+ *
+ * STREAM-MAJOR EXTENSION (batched decode; project-plans/widely-weaving-wren.md).
+ * Batched lockstep decode runs B independent token streams per step. The cache
+ * generalizes to B CONTIGUOUS COPIES of the single-stream layout above:
+ *
+ *     kv_base(s) = GPT2_KV_BASE + s * GPT2_KV_STREAM_STRIDE,  s in [0, B)
+ *
+ * where GPT2_KV_STREAM_STRIDE == GPT2_KV_TOTAL_BYTES (one stream, all layers).
+ * Everything inside a stream is UNCHANGED: layers packed back-to-back, K then V
+ * per layer, head-major then time. So every existing offset helper composes —
+ * an address is just `stream base + existing per-layer/per-head offset`, and
+ * stream 0's addresses are bit-identical to the single-stream map (the
+ * unsuffixed helpers below are exactly the stream-0 wrappers).
+ *
+ * Append stays one 64-byte (head_dim) row per head per layer PER STREAM: a
+ * batched step scatters B * n_layer * n_head short rows into K and the same
+ * into V. Batching is LOCKSTEP — all B streams sit at the same position, so
+ * one t_prev/t_cur pair drives every stream and the attention kernel needs no
+ * per-stream length. (Continuous/ragged batching is a non-goal; see the plan's
+ * § Non-goals.) B = GPT2_DECODE_MAX_STREAMS = 16 is the design point (it fills
+ * the MT16 narrow-M matmul tile exactly); B > 16 is out of scope.
  * ============================================================================ */
 #ifndef GPT2_DECODE_LAYOUT_H
 #define GPT2_DECODE_LAYOUT_H
@@ -69,6 +90,28 @@ GPT2_STATIC_ASSERT((GPT2_KV_BASE & 127u) == 0u,
 GPT2_STATIC_ASSERT((uint64_t)GPT2_KV_BASE + GPT2_KV_TOTAL_BYTES <= GPT2_MEM_BYTES,
                    "KV cache overruns the 512 MiB map");
 
+/* --- batched decode streams (stream-major cache) --------------------------- */
+/* Design point B: 16 streams, which fills the MM_MT16 narrow-M matmul tile
+ * exactly (16 A rows computed, 16 useful). B is a RUNTIME harness parameter in
+ * [1, GPT2_DECODE_MAX_STREAMS]; B > 16 would need the M=32/64 matmul builds and
+ * is out of scope (project-plans/widely-weaving-wren.md § Non-goals). */
+#define GPT2_DECODE_MAX_STREAMS 16u
+
+/* Distance between consecutive streams' caches == one stream's whole footprint
+ * (all layers). GPT2_KV_TOTAL_BYTES keeps its single-stream meaning, so nothing
+ * in the existing single-stream map shifts. */
+#define GPT2_KV_STREAM_STRIDE   GPT2_KV_TOTAL_BYTES
+
+/* Bytes for a given stream count, and for the full B=16 design point. */
+#define GPT2_KV_BATCH_BYTES(b)    ((b) * GPT2_KV_STREAM_STRIDE)
+#define GPT2_KV_ALL_STREAMS_BYTES GPT2_KV_BATCH_BYTES(GPT2_DECODE_MAX_STREAMS)
+
+/* Per-stream bases stay 128-B aligned iff the stride is a 128-B multiple. */
+GPT2_STATIC_ASSERT((GPT2_KV_STREAM_STRIDE & 127u) == 0u,
+                   "KV stream stride must be 128-byte aligned");
+GPT2_STATIC_ASSERT((uint64_t)GPT2_KV_BASE + GPT2_KV_ALL_STREAMS_BYTES <= GPT2_MEM_BYTES,
+                   "batched KV cache overruns the 512 MiB map");
+
 /* --- synthetic-small KV-cache config (mirrors the prefill synth) ------------ */
 /* Same T_MAX / head_dim; fewer layers and heads. The synth cache base is a
  * runtime bump allocation in the small bench's 64 MB arena (see the bench), not
@@ -89,6 +132,17 @@ static inline uint32_t gpt2_kv_block_bytes(uint32_t n_head, uint32_t head_dim,
 static inline uint32_t gpt2_kv_layer_stride(uint32_t n_head, uint32_t head_dim,
                                             uint32_t t_max) {
     return 2u * gpt2_kv_block_bytes(n_head, head_dim, t_max);
+}
+
+/* Base of stream S's whole cache, given the batch base and geometry. Streams are
+ * contiguous copies of the all-layers single-stream footprint, so this is the
+ * only address change batching introduces. Generic in the geometry because the
+ * synthetic-small config has its own dims (2 layers, 2 heads) and its own
+ * bump-allocated base. */
+static inline uint32_t gpt2_kv_stream_base(uint32_t kv_base, uint32_t stream,
+                                           uint32_t n_layer, uint32_t n_head,
+                                           uint32_t head_dim, uint32_t t_max) {
+    return kv_base + stream * n_layer * gpt2_kv_layer_stride(n_head, head_dim, t_max);
 }
 
 /* Base of layer L's K block, given the cache base and geometry. */
@@ -115,15 +169,29 @@ static inline uint32_t gpt2_kv_row_offset(uint32_t head, uint32_t t,
 }
 
 /* --- fixed-geometry convenience wrappers (real pinned config) -------------- */
-/* base_of(layer): base of layer L's K block in the pinned real cache. */
-static inline uint32_t gpt2_kv_base_of(uint32_t layer) {
-    return gpt2_kv_k_base(GPT2_KV_BASE, layer, GPT2_KV_N_HEAD, GPT2_KV_HEAD_DIM,
-                          GPT2_DECODE_T_MAX);
+/* Base of stream S's cache in the pinned real batch (S == 0 -> GPT2_KV_BASE). */
+static inline uint32_t gpt2_kv_base_of_stream(uint32_t stream) {
+    return gpt2_kv_stream_base(GPT2_KV_BASE, stream, GPT2_DECODE_N_LAYER,
+                               GPT2_KV_N_HEAD, GPT2_KV_HEAD_DIM, GPT2_DECODE_T_MAX);
 }
-/* V-block base of layer L in the pinned real cache. */
+/* base_of_s(stream, layer): base of layer L's K block in stream S's cache. */
+static inline uint32_t gpt2_kv_base_of_s(uint32_t stream, uint32_t layer) {
+    return gpt2_kv_k_base(gpt2_kv_base_of_stream(stream), layer, GPT2_KV_N_HEAD,
+                          GPT2_KV_HEAD_DIM, GPT2_DECODE_T_MAX);
+}
+/* V-block base of layer L in stream S's cache. */
+static inline uint32_t gpt2_kv_vbase_of_s(uint32_t stream, uint32_t layer) {
+    return gpt2_kv_v_base(gpt2_kv_base_of_stream(stream), layer, GPT2_KV_N_HEAD,
+                          GPT2_KV_HEAD_DIM, GPT2_DECODE_T_MAX);
+}
+/* base_of(layer): base of layer L's K block in the pinned real cache. Unchanged
+ * single-stream semantics == stream 0. */
+static inline uint32_t gpt2_kv_base_of(uint32_t layer) {
+    return gpt2_kv_base_of_s(0u, layer);
+}
+/* V-block base of layer L in the pinned real cache (== stream 0). */
 static inline uint32_t gpt2_kv_vbase_of(uint32_t layer) {
-    return gpt2_kv_v_base(GPT2_KV_BASE, layer, GPT2_KV_N_HEAD, GPT2_KV_HEAD_DIM,
-                          GPT2_DECODE_T_MAX);
+    return gpt2_kv_vbase_of_s(0u, layer);
 }
 /* offset(head, t): byte offset of the (head, t) row within a real K/V block. */
 static inline uint32_t gpt2_kv_offset(uint32_t head, uint32_t t) {

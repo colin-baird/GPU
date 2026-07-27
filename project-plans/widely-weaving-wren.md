@@ -52,8 +52,13 @@ kernel source in Phase 1**.
 **Memory map (stream-major KV).** The pinned cache generalizes to B contiguous
 copies of the existing per-layer/per-head layout:
 `kv_base(s) = GPT2_KV_BASE + s * kv_stride` where `kv_stride` is the current
-single-stream footprint (12 layers × 2 × 12 heads × 96 × 64 = 2,654,208 B;
-B=16 ≈ 42.5 MB — fits the 512 MiB map with the ~124 MB weight residency).
+single-stream footprint (12 layers × 2 × 12 heads × 96 × 64 = **1,769,472 B**;
+B=16 = **27.0 MiB** — fits the 512 MiB map with the ~124 MB weight residency).
+*(Phase-0 correction: this passage originally read 2,654,208 B / ~42.5 MB — the
+factor list was right but the product substituted T_MAX for head_dim, a 1.5×
+overstatement. The header's `GPT2_KV_TOTAL_BYTES` has always been 1,769,472.
+The § Risks item-3 per-step KV *read* figure is computed from T_cur, not this
+footprint, and is unaffected.)*
 Attention addressing = existing offsets + stream base; append = B rows/head/
 layer. Activation staging: the existing [64][K] A-buffers hold rows 0..B−1
 live (one per stream); rows B..63 stay zero (same discipline as today's rows
@@ -94,6 +99,88 @@ defines accept arbitrary row counts ≤64 at both real and synth widths (build
 table (weights + B×KV + B-row staging within 512 MiB); (c) confirm
 `attention_decode`'s SMEM peak is per-launch (stream-loop v1 adds none).
 *Gate:* audit table in this doc; `=B` ELF combos build and pass unit gates.
+
+### Phase 0 results (2026-07-26) — COMPLETE, all gates green
+
+**Layout.** `gpt2_decode_layout.h` gains `GPT2_DECODE_MAX_STREAMS` (16),
+`GPT2_KV_STREAM_STRIDE` (== the unchanged `GPT2_KV_TOTAL_BYTES`),
+`GPT2_KV_BATCH_BYTES(b)` / `GPT2_KV_ALL_STREAMS_BYTES`, a static assert that
+B=16 fits the map, and stream-aware helpers `gpt2_kv_stream_base(...)` (generic
+geometry, for the synth bump base) / `gpt2_kv_base_of_stream(s)` /
+`gpt2_kv_base_of_s(s,L)` / `gpt2_kv_vbase_of_s(s,L)`. The pre-existing
+`gpt2_kv_base_of(L)` / `gpt2_kv_vbase_of(L)` / `gpt2_kv_offset(h,t)` are
+re-expressed as the stream-0 wrappers with bit-identical semantics; all four
+existing decode benches pass unchanged (`gpt2_decode_step_real`,
+`gpt2_decode_gen_real` bit-exact).
+
+**(a) KV footprint.** Per stream: block 12·96·64 = 73,728 B; layer stride
+147,456 B; all 12 layers **1,769,472 B (1.6875 MiB)**. B=16 = **28,311,552 B
+(27.0 MiB)**. Above `GPT2_KV_BASE` (0x18000000) the map has 128.0 MiB, so B=16
+uses 21% and 101.0 MiB stays free (the region would hold 75 streams). Synth
+(2 layers, 2 heads): 49,152 B/stream, 786,432 B at B=16 — trivial inside that
+bench's ~62 MiB bump arena.
+
+**(b) DRAM budget, 512 MiB map** (read from the layout headers, not estimated):
+
+| Region | Base | Size | End |
+|---|---|---|---|
+| Legacy 64 MB map (.data + per-lane stacks) | 0 | 67,108,864 | 64.0 MiB |
+| Artifact blob `gpt2_artifacts.bin` | 64.0 MiB | 164,355,840 | 220.74 MiB |
+| Transposed weights (12 layers + lm_head) | 220.74 MiB | **123,568,128** | 338.59 MiB (`kWtEnd`) |
+| Activation/decode staging | 338.59 MiB | **15,597,824** | 353.46 MiB (`kScratchEnd`) |
+| — gap — | 353.46 MiB | 32,022,528 | 384.0 MiB |
+| **KV cache, B=16** | 384.0 MiB | **28,311,552** | 411.0 MiB |
+| Free | 411.0 MiB | **105,906,176** | 512.0 MiB |
+
+Weights: 12 × 7,077,888 + 768·50304 = 123,568,128 B. Scratch high-water is
+dominated by `kLmC` (64×50304×4 = 12,877,824). **No overlap risk**: the
+30.54 MiB gap between `kScratchEnd` and `GPT2_KV_BASE` is guarded by the two
+existing `static_assert(GPT2_KV_BASE >= kScratchEnd)`, and batching grows only
+the KV region — upward, into reserved space, away from scratch.
+
+**(c) Staging buffers at B rows — NO allocation change needed.** Every
+`DecodeBufs` field is already backed by a **64-row** buffer in both real
+(`gpt2_prefill_layout.h` regions at `kT = 64`) and synth (`alloc(T * …)`,
+T = 64) mode; today only row 0 is live and rows 1..63 are zeroed once at init.
+Rows 0..15 are therefore already addressable and already zero. Live extent at
+B=16 is 3,895,552 B (3.72 MiB) of the 15,597,824 B already allocated — 25%,
+zero new DRAM. Row addressing is uniform (`base + s * width * elem_bytes`; every
+buffer is dense row-major with pitch == its natural width), so v1 attention
+passes `b.qkv + s*QKV_N`, `b.ctx + s*C`, `gpt2_kv_{base,vbase}_of_s(s, L)`.
+`attn_params` / `rq_params` stay single shared blocks — their contents are
+per-*layer* constants, identical across streams under lockstep (the one place
+continuous batching would break, hence the non-goal). Pad rows are a *cycle*
+concern, not a correctness one: each matmul output row is independent, so
+garbage in A rows B..15 pollutes only C rows B..15, which nobody reads.
+`lmC` is the one buffer whose touched footprint grows materially (3.2 MB read
+per step for 16 argmaxes vs 200 KB) — watch it in the Phase-3 DDR3 number.
+
+**(d) attention_decode SMEM — per-launch, 7,168 B of 32,768 B (21.9%).**
+Every SMEM address in the kernel is `*_OFF + warp * *_PER_WARP`, indexed by
+warp id ALONE — no dependence on `t_cur`, stream, or head beyond the
+compile-time `AD_N_HEAD`. The scratchpad is per-launch, so B sequential
+launches each peak at the same 7,168 B (peak is `max`, not `sum`). Even the
+Phase-2 batched variant adds none: the per-warp regions are already rewritten
+per head-wave, fenced by the two all-warp barriers. **SMEM is not a constraint
+anywhere in this plan.**
+
+**Risk #1 (elementwise row-define limits) is DEAD.** 20 new DEFINES ELFs build
+clean — `layernorm_full_b{2,4,8,16}`, `resid_add16_b{2,4,8,16}`,
+`requant_epilog_{plain,gelu}_b{2,4,8,16}` at real width, and
+`layernorm_full_synth_b{2,4}` / `resid_add16_synth_b{2,4}` at d_model 128.
+The three unit benches' `--t1` flag generalized to **`--rows N`** (`--t1` kept
+as an alias for `--rows 1`); 15 new CTest entries including one adversarial
+`--rows 16 --num-warps=3` per kernel (6 uneven waves, last wave one live row +
+two guarded-off warps). **Runtime divergence is 0 at every (rows, warps) combo
+tested** — 1/2/4/8/16/64 rows × both widths × the w3 variant — and the B≥4
+assembly is structurally identical to the 64-row default (no spill regression;
+B=2 differs by +4..8 B of text where one spill lands past the 12-bit `tp`
+immediate). Cycles scale as expected (LN 11.2k/13.4k/18.7k/35.2k at B=2/4/8/16
+vs 135k at 64; resid 6.4k/7.7k/11.9k/22.2k vs 84.6k). Full suite 162/162.
+
+**Clarification for Phase 1:** requant's column count `n` is a RUNTIME kernel
+arg, so the real-width `RQ_ROWS=B` ELFs serve the synth width too — there are
+no `requant_epilog_*_synth_b*` targets and the harness must not look for them.
 
 **Phase 1 — batched lockstep harness (the bulk; host code only).**
 `run_decode_step_batched` in a shared header beside `gpt2_decode_step.h`

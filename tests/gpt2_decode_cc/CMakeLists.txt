@@ -201,6 +201,44 @@ add_gpu_kernel(resid_add16_synth_t1_cc_kernel
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/resid_add16_kernel.c
     DEFINES RA_COLS=128u RA_CHUNKS=4u RA_ROWS=1u)
 
+# --------------------------------------------------------------------------
+# Batched decode streams (project-plans/widely-weaving-wren.md Phase 0B):
+# synth-width (d_model=128) B-row combos of the two row-parameterized
+# elementwise sources, for the synthetic CI stream counts B in {2,4}. Generated
+# targets (literal names, for grep and for the Phase-1 batched harness's
+# ${<target>_ELF} lookups):
+#   layernorm_full_synth_b2_cc_kernel   layernorm_full_synth_b4_cc_kernel
+#   resid_add16_synth_b2_cc_kernel      resid_add16_synth_b4_cc_kernel
+# requant_epilog needs no synth-width variant: its column count is a runtime
+# kernel arg, so the real-width RQ_ROWS=B ELFs (tests/requant_epilog_cc) serve
+# both widths. No standalone bench consumes these yet -- the aggregate target
+# below keeps them in the default build so a source change cannot silently
+# break them.
+# --------------------------------------------------------------------------
+set(_gpt2_batch_kernels)
+foreach(_b 2 4)
+    add_gpu_kernel(layernorm_full_synth_b${_b}_cc_kernel
+        INCLUDES ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+        SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
+        DEFINES LN_DMODEL=128u LN_CHUNKS=4u LN_TOKENS=${_b}u)
+    add_gpu_kernel(resid_add16_synth_b${_b}_cc_kernel
+        INCLUDES ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+        SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/resid_add16_kernel.c
+        DEFINES RA_COLS=128u RA_CHUNKS=4u RA_ROWS=${_b}u)
+    list(APPEND _gpt2_batch_kernels
+        layernorm_full_synth_b${_b}_cc_kernel resid_add16_synth_b${_b}_cc_kernel)
+endforeach()
+set(_gpt2_batch_ok TRUE)
+foreach(_t ${_gpt2_batch_kernels})
+    if(NOT TARGET ${_t})
+        set(_gpt2_batch_ok FALSE)
+    endif()
+endforeach()
+if(_gpt2_batch_ok)
+    add_custom_target(gpt2_decode_batch_kernels ALL)
+    add_dependencies(gpt2_decode_batch_kernels ${_gpt2_batch_kernels})
+endif()
+
 set(_gpt2_gen_needed
     ${_gpt2_mm_arm_kernels}
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel

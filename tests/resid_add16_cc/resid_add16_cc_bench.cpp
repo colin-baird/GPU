@@ -32,6 +32,18 @@
 #ifndef RESID_ADD16_T1_ELF
 #define RESID_ADD16_T1_ELF "resid_add16_t1_cc_kernel.elf"
 #endif
+#ifndef RESID_ADD16_B2_ELF
+#define RESID_ADD16_B2_ELF "resid_add16_b2_cc_kernel.elf"
+#endif
+#ifndef RESID_ADD16_B4_ELF
+#define RESID_ADD16_B4_ELF "resid_add16_b4_cc_kernel.elf"
+#endif
+#ifndef RESID_ADD16_B8_ELF
+#define RESID_ADD16_B8_ELF "resid_add16_b8_cc_kernel.elf"
+#endif
+#ifndef RESID_ADD16_B16_ELF
+#define RESID_ADD16_B16_ELF "resid_add16_b16_cc_kernel.elf"
+#endif
 
 using namespace gpu_sim;
 
@@ -56,10 +68,37 @@ uint32_t mix(uint32_t h) {
     return h;
 }
 
+// Row-count variants: each entry is a DEFINES rebuild of the same kernel source
+// with RA_ROWS pinned to `rows`. `--rows N` selects one (--t1 is the legacy
+// alias for `--rows 1`); B in {2,4,8,16} are the batched-decode stream counts of
+// project-plans/widely-weaving-wren.md.
+struct RowVariant {
+    uint32_t rows;
+    const char* elf;
+};
+
+constexpr RowVariant kRowVariants[] = {
+    {1u, RESID_ADD16_T1_ELF},   {2u, RESID_ADD16_B2_ELF},
+    {4u, RESID_ADD16_B4_ELF},   {8u, RESID_ADD16_B8_ELF},
+    {16u, RESID_ADD16_B16_ELF}, {kRows, RESID_ADD16_ELF},
+};
+
+const char* elf_for_rows(uint32_t rows) {
+    std::string supported;
+    for (const RowVariant& variant : kRowVariants) {
+        if (variant.rows == rows) {
+            return variant.elf;
+        }
+        supported += (supported.empty() ? "" : ", ") + std::to_string(variant.rows);
+    }
+    throw std::invalid_argument("no ELF built for --rows " + std::to_string(rows) +
+                                " (supported: " + supported + ")");
+}
+
 struct Options {
     uint32_t num_warps = MAX_WARPS;
     uint64_t max_cycles = 5'000'000;
-    bool t1 = false;
+    uint32_t rows = kRows;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path;
 };
@@ -70,13 +109,20 @@ Options parse_options(int argc, char* argv[]) {
         const std::string arg = argv[i];
         if (arg == "--help") {
             std::cerr << "Usage: " << argv[0]
-                      << " [--num-warps=N] [--max-cycles=N] [--t1] [--json]\n"
+                      << " [--num-warps=N] [--max-cycles=N] [--rows N] [--t1] [--json]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n";
             std::exit(0);
         } else if (arg == "--json") {
             /* accepted + ignored */
         } else if (arg == "--t1") {
-            o.t1 = true;   /* single-token (1-row) decode variant */
+            o.rows = 1u;   /* legacy alias for --rows 1 */
+        } else if (arg == "--rows") {
+            if (i + 1 >= argc) {
+                throw std::invalid_argument("--rows requires a value");
+            }
+            o.rows = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (arg.rfind("--rows=", 0) == 0) {
+            o.rows = static_cast<uint32_t>(std::stoul(arg.substr(7), nullptr, 0));
         } else if (arg.rfind("--num-warps=", 0) == 0) {
             o.num_warps = static_cast<uint32_t>(std::stoul(arg.substr(12), nullptr, 0));
         } else if (arg.rfind("--max-cycles=", 0) == 0) {
@@ -108,9 +154,10 @@ int main(int argc, char* argv[]) {
         const int32_t m16a = 1077748313;
         const uint32_t s16 = 22u;
 
-        // --t1: single-token (1-row) decode variant exercises the RA_ROWS=1 ELF.
-        const uint32_t rows = options.t1 ? 1u : kRows;
-        const char* elf = options.t1 ? RESID_ADD16_T1_ELF : RESID_ADD16_ELF;
+        // --rows N (and its --t1 alias) selects the matching RA_ROWS=N ELF; the
+        // golden below is generated for the same runtime row count.
+        const uint32_t rows = options.rows;
+        const char* elf = elf_for_rows(rows);
 
         std::vector<int16_t> h(rows * kCols);
         std::vector<int8_t> delta(rows * kCols);
@@ -169,7 +216,11 @@ int main(int argc, char* argv[]) {
             return kExitMismatch;
         }
 
-        std::cout << "resid_add16 (C kernel_cc) verified" << (options.t1 ? " [t1]" : "") << "\n";
+        std::cout << "resid_add16 (C kernel_cc) verified";
+        if (rows != kRows) {
+            std::cout << " [rows=" << rows << "]";
+        }
+        std::cout << "\n";
         std::cout << "  resident warps: " << options.num_warps << "\n";
         std::cout << "  [" << rows << "][768] int16 carry + int8 delta -> int16: element-exact vs golden\n";
         std::cout << "  divergent branches: " << lr.stats.divergent_branches

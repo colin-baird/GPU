@@ -70,6 +70,18 @@ static_assert(GPT2_h0_ln1_Q == LN_Q, "manifest ln1 Q disagrees with LN_Q");
 #ifndef LAYERNORM_FULL_T1_ELF
 #define LAYERNORM_FULL_T1_ELF "layernorm_full_t1_cc_kernel.elf"
 #endif
+#ifndef LAYERNORM_FULL_B2_ELF
+#define LAYERNORM_FULL_B2_ELF "layernorm_full_b2_cc_kernel.elf"
+#endif
+#ifndef LAYERNORM_FULL_B4_ELF
+#define LAYERNORM_FULL_B4_ELF "layernorm_full_b4_cc_kernel.elf"
+#endif
+#ifndef LAYERNORM_FULL_B8_ELF
+#define LAYERNORM_FULL_B8_ELF "layernorm_full_b8_cc_kernel.elf"
+#endif
+#ifndef LAYERNORM_FULL_B16_ELF
+#define LAYERNORM_FULL_B16_ELF "layernorm_full_b16_cc_kernel.elf"
+#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_bringup_image.bin"
 #endif
@@ -105,9 +117,37 @@ constexpr uint32_t kSynEpsSsq = 40u;          // SSQ epsilon
 // lives in the shared header tests/common/gpt2_stage_goldens.h — one copy for
 // all the GPT-2 benches. This bench uses gpt2_golden::ln_reference_row.
 
+// Row-count (token-count) variants: each entry is a DEFINES rebuild of the same
+// kernel source with LN_TOKENS pinned to `rows`. `--rows N` selects one (--t1 is
+// the legacy alias for `--rows 1`); B in {2,4,8,16} are the batched-decode
+// stream counts of project-plans/widely-weaving-wren.md. Synthetic mode only —
+// real mode always runs the full 64-token layer-0 row set.
+struct RowVariant {
+    uint32_t rows;
+    const char* elf;
+};
+
+constexpr RowVariant kRowVariants[] = {
+    {1u, LAYERNORM_FULL_T1_ELF},   {2u, LAYERNORM_FULL_B2_ELF},
+    {4u, LAYERNORM_FULL_B4_ELF},   {8u, LAYERNORM_FULL_B8_ELF},
+    {16u, LAYERNORM_FULL_B16_ELF}, {kTokens, LAYERNORM_FULL_KERNEL_ELF},
+};
+
+const char* elf_for_rows(uint32_t rows) {
+    std::string supported;
+    for (const RowVariant& variant : kRowVariants) {
+        if (variant.rows == rows) {
+            return variant.elf;
+        }
+        supported += (supported.empty() ? "" : ", ") + std::to_string(variant.rows);
+    }
+    throw std::invalid_argument("no ELF built for --rows " + std::to_string(rows) +
+                                " (supported: " + supported + ")");
+}
+
 struct Options {
     bool real_mode = false;
-    bool t1 = false;
+    uint32_t rows = kTokens;
     uint32_t num_warps = MAX_WARPS;
     uint32_t memory_latency = SimConfig{}.external_memory_latency_cycles;
     uint64_t max_cycles = 5000000;
@@ -120,7 +160,8 @@ struct Options {
 
 void print_usage(const char* argv0) {
     std::cerr << "Usage: " << argv0
-              << " [--real] [--t1] [--num-warps=<1-" << MAX_WARPS << ">] [--memory-latency=<cycles>]\n"
+              << " [--real] [--rows <N>] [--t1] [--num-warps=<1-" << MAX_WARPS
+              << ">] [--memory-latency=<cycles>]\n"
               << "         [--max-cycles=<N>] [--json] [--memory-backend=<fixed|dramsim3>]\n"
               << "         [--dramsim3-config-path=<file.ini>] [--artifacts-dir=<dir>]\n";
 }
@@ -150,7 +191,14 @@ Options parse_options(int argc, char* argv[]) {
         } else if (arg == "--real") {
             options.real_mode = true;
         } else if (arg == "--t1") {
-            options.t1 = true;   /* single-token (1-row) decode variant */
+            options.rows = 1u;   /* legacy alias for --rows 1 */
+        } else if (arg == "--rows") {
+            if (i + 1 >= argc) {
+                throw std::invalid_argument("--rows requires a value");
+            }
+            options.rows = parse_u32(argv[++i], "rows");
+        } else if (arg.rfind("--rows=", 0) == 0) {
+            options.rows = parse_u32(arg.substr(7), "rows");
         } else if (arg == "--json") {
             options.json_output = true;
         } else if (arg.rfind("--num-warps=", 0) == 0) {
@@ -253,7 +301,7 @@ std::vector<uint8_t> read_file(const std::string& path, size_t expect_bytes) {
 
 // --- reporting --------------------------------------------------------------
 
-void print_summary(const char* label, const Options& options, uint64_t cycles,
+void print_summary(const std::string& label, const Options& options, uint64_t cycles,
                    const Stats& stats, uint32_t tokens) {
     const double elements = static_cast<double>(tokens) * static_cast<double>(kDModel);
     std::cout << label << " verified\n";
@@ -271,6 +319,8 @@ void print_summary(const char* label, const Options& options, uint64_t cycles,
     std::cout << "  SFU instructions: " << stats.sfu_stats.instructions << "\n";
     std::cout << "  barrier arrivals/releases: " << stats.barrier_arrivals
               << "/" << stats.barrier_releases << "\n";
+    std::cout << "  divergent branches: " << stats.divergent_branches
+              << (stats.divergent_branches == 0 ? " (uniform)\n" : "\n");
     std::cout << "  cache hits/misses: " << stats.cache_hits << "/" << stats.cache_misses << "\n";
 }
 
@@ -296,9 +346,10 @@ void print_json(uint64_t cycles, const Stats& stats, uint32_t num_warps, uint32_
 int run_synthetic(const Options& options) {
     const LookupTable sfu_table = load_lookup_table_image(SFU_IMAGE_PATH);
 
-    // --t1: single-token (1-row) decode variant exercises the LN_TOKENS=1 ELF.
-    const uint32_t tokens = options.t1 ? 1u : kTokens;
-    const char* elf = options.t1 ? LAYERNORM_FULL_T1_ELF : LAYERNORM_FULL_KERNEL_ELF;
+    // --rows N (and its --t1 alias) selects the matching LN_TOKENS=N ELF; the
+    // golden below is generated for the same runtime token count.
+    const uint32_t tokens = options.rows;
+    const char* elf = elf_for_rows(tokens);
 
     // Build inputs + bit-exact golden.
     std::vector<int16_t> x(tokens * kDModel);
@@ -397,9 +448,11 @@ int run_synthetic(const Options& options) {
     if (options.json_output) {
         print_json(timing.cycle_count(), stats, config.num_warps, tokens);
     } else {
-        print_summary(options.t1 ? "LayerNorm-full (C kernel_cc, synthetic) [t1]"
-                                 : "LayerNorm-full (C kernel_cc, synthetic)",
-                      options, timing.cycle_count(), stats, tokens);
+        std::string label = "LayerNorm-full (C kernel_cc, synthetic)";
+        if (tokens != kTokens) {
+            label += " [rows=" + std::to_string(tokens) + "]";
+        }
+        print_summary(label, options, timing.cycle_count(), stats, tokens);
         const double total = static_cast<double>(tokens * kDModel);
         std::cout << "  output health: railed " << railed << " ("
                   << (100.0 * railed / total) << "%), zeros " << zeros << " ("
