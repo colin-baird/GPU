@@ -384,3 +384,55 @@ if(_gpt2_gen_ok)
              --artifacts-dir=${_gpt2_artifacts_dir})
     set_tests_properties(gpt2_decode_gen_real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
+
+# --------------------------------------------------------------------------
+# ARBITRARY-PROMPT completion demo (gpt2_generate_cc_bench). Same prefill chain
+# and same run_decode_step loop as the generation bench, but the prompt is a
+# file of int32 token ids (any length 1..64, padded to the fixed prefill T=64
+# and read back at row L-1) and there is no golden to gate against -- it reports
+# ids + the cycle breakdown. tools/gpt2_generate.py drives text -> ids -> bench
+# -> ids -> text, with an optional cross-check against tools/gpt2_model.py.
+# NO new kernels: the same ELF set gpt2_decode_gen_cc_bench uses.
+# --------------------------------------------------------------------------
+set(_gpt2_generate_needed ${_gpt2_chain_kernels} ${_gpt2_t1_kernels})
+gpt2_require_targets(_gpt2_generate_ok gpt2_generate_cc_bench ${_gpt2_generate_needed})
+
+if(_gpt2_generate_ok)
+    add_executable(gpt2_generate_cc_bench gpt2_generate_cc_bench.cpp)
+    add_dependencies(gpt2_generate_cc_bench ${_gpt2_generate_needed})
+    target_link_libraries(gpt2_generate_cc_bench PRIVATE gpu_sim_lib)
+    target_include_directories(gpt2_generate_cc_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
+        ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
+        ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+    target_compile_definitions(gpt2_generate_cc_bench PRIVATE
+        ${_gpt2_chain_defs} ${_gpt2_t1_defs})
+    if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
+        target_include_directories(gpt2_generate_cc_bench PRIVATE ${_gpt2_artifacts_dir})
+        target_compile_definitions(gpt2_generate_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
+    endif()
+
+    # FULL-LENGTH path (L = 64 == the flagship prefill shape): the committed
+    # study prompt is a valid --prompt-file, and its argmax is the known 262
+    # (' the'), so this gates the free-prompt driver against the decode trace's
+    # first token without needing any new golden. Opt-in (SKIP 77 w/o weights).
+    add_test(NAME gpt2_generate_real_study COMMAND gpt2_generate_cc_bench --steps=1
+             --prompt-file=${_gpt2_artifacts_dir}/study_tokens.bin --expect-first=262
+             --artifacts-dir=${_gpt2_artifacts_dir})
+    set_tests_properties(gpt2_generate_real_study PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+
+    # SHORT-PROMPT path (L < 64: pad-to-64 prefill, logits read at row L-1). No
+    # committed golden exists for a truncated prompt, so the gate is the Python
+    # fixed-point model: the wrapper tokenizes, runs the bench, and compares the
+    # generated ids against tools/gpt2_model.py's free-running fixed trace for
+    # the same prompt. SKIPs (77) without weights or numpy.
+    add_test(NAME gpt2_generate_real_short
+             COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+                     python3 ${CMAKE_SOURCE_DIR}/tools/gpt2_generate.py
+                     --text "The capital of France is"
+                     --steps 2 --verify --build-dir ${CMAKE_BINARY_DIR}
+                     --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
+    set_tests_properties(gpt2_generate_real_short PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+endif()

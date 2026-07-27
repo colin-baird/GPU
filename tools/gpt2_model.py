@@ -31,6 +31,11 @@ Subcommands:
     verify-artifacts <out_dir>      rebuild manifest from the blob, re-gate
     decode <model_dir> [--steps N]  greedy autoregressive decode golden trace
                         [--emit]      (float + fixed free-run, agreement, emit)
+    prompt <model_dir> --text ...   encode a prompt -> int32 ids [--out ids.bin]
+    detokenize <model_dir> --ids .. decode token ids back to text
+    gen-ref <model_dir> --text ...  fixed-point free-running greedy trace for an
+                        [--steps N]   ARBITRARY prompt (artifacts only) — the
+                                      reference for tools/gpt2_generate.py
 
 Download the weights (never committed; `/models/` is gitignored):
     the bench expects models/gpt2/{model.safetensors,config.json,vocab.json,
@@ -1389,6 +1394,121 @@ def cmd_tokenize(argv):
     print(f"roundtrip: {'OK' if tok.decode(ids) == text else 'MISMATCH'}")
 
 
+# ---------------------------------------------------------------------------
+# Free-prompt plumbing for the simulator demo (tools/gpt2_generate.py).
+#
+# The simulator's arbitrary-prompt bench (tests/gpt2_decode_cc/
+# gpt2_generate_cc_bench.cpp) speaks raw int32 token ids, so these three
+# subcommands are the text <-> ids boundary plus the fixed-point reference the
+# demo cross-checks against:
+#
+#     prompt      text -> ids (optionally written as an int32 .bin)
+#     detokenize  ids  -> text
+#     gen-ref     ids  -> the free-running greedy FIXED trace for that prompt,
+#                  i.e. what the simulator must reproduce, computed from the
+#                  committed artifacts alone (no safetensors needed).
+# ---------------------------------------------------------------------------
+
+
+def _arg_value(argv, flag, default=None):
+    """Value of `--flag v` or `--flag=v` in argv (last occurrence wins)."""
+    out = default
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == flag and i + 1 < len(argv):
+            out = argv[i + 1]
+            i += 2
+        elif a.startswith(flag + "="):
+            out = a[len(flag) + 1:]
+            i += 1
+        else:
+            i += 1
+    return out
+
+
+def _prompt_text(argv):
+    """--text "..." or --text-file <path> (the file's full contents)."""
+    text = _arg_value(argv, "--text")
+    path = _arg_value(argv, "--text-file")
+    if text is None and path is None:
+        print("expected --text \"...\" or --text-file <path>", file=sys.stderr)
+        sys.exit(1)
+    if path is not None:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    return text
+
+
+def cmd_prompt(argv):
+    """Encode a prompt to token ids; optionally emit the int32 .bin the
+    simulator's gpt2_generate bench reads."""
+    if not argv or argv[0].startswith('-'):
+        print("usage: prompt <model_dir> --text \"...\" | --text-file <path> "
+              "[--out ids.bin] [--max-len 64]", file=sys.stderr)
+        sys.exit(1)
+    model_dir = argv[0]
+    rest = argv[1:]
+    text = _prompt_text(rest)
+    max_len = int(_arg_value(rest, "--max-len", "64"))
+    out = _arg_value(rest, "--out")
+    ids = Tokenizer(model_dir).encode(text)
+    if len(ids) > max_len:
+        print(f"prompt is {len(ids)} tokens; the simulator's prefill attention "
+              f"tile caps it at {max_len} (shorten the prompt)", file=sys.stderr)
+        sys.exit(1)
+    if out:
+        np.asarray(ids, np.int32).tofile(out)
+    print(f"tokens {len(ids)}: {' '.join(str(i) for i in ids)}")
+    if out:
+        print(f"wrote {out} ({len(ids)} int32 ids)")
+
+
+def cmd_detokenize(argv):
+    """Decode whitespace/comma-separated token ids back to text."""
+    if not argv or argv[0].startswith('-'):
+        print("usage: detokenize <model_dir> --ids \"262 614 286\"",
+              file=sys.stderr)
+        sys.exit(1)
+    model_dir = argv[0]
+    raw = _arg_value(argv[1:], "--ids")
+    if raw is None:
+        print("expected --ids \"...\"", file=sys.stderr)
+        sys.exit(1)
+    ids = [int(x) for x in raw.replace(',', ' ').split()]
+    print(Tokenizer(model_dir).decode(ids))
+
+
+def cmd_gen_ref(argv):
+    """Free-running greedy FIXED-point trace for an arbitrary prompt — the
+    reference the simulator's arbitrary-prompt run is checked against.  Runs
+    from the committed artifacts (manifest + quantized weights), so it needs
+    neither model.safetensors nor a golden for this prompt."""
+    if not argv or argv[0].startswith('-'):
+        print("usage: gen-ref <model_dir> --text \"...\" | --text-file <path> "
+              "[--steps N] [--artifacts-dir <dir>]", file=sys.stderr)
+        sys.exit(1)
+    model_dir = argv[0]
+    rest = argv[1:]
+    text = _prompt_text(rest)
+    n_steps = int(_arg_value(rest, "--steps", "32"))
+    art_dir = _arg_value(rest, "--artifacts-dir",
+                         os.path.join(model_dir, 'artifacts'))
+    tok = Tokenizer(model_dir)
+    ids = tok.encode(text)
+    if not ids:
+        print("empty prompt", file=sys.stderr)
+        sys.exit(1)
+    m, _study_ids, _expected = _load_artifacts(art_dir)
+    stub = _bundle_from_manifest(m)
+    vocab_true = int(m['vocab_size'])
+    gen, _rows = _free_running_greedy(
+        lambda seq: fixed_forward(stub, m, seq)[-1], ids, n_steps, vocab_true)
+    print(f"prompt {len(ids)}: {' '.join(str(i) for i in ids)}")
+    print(f"generated {len(gen)}: {' '.join(str(i) for i in gen)}")
+    print(f"text: {tok.decode(ids + gen)!r}")
+
+
 def cmd_float(argv):
     if not argv:
         print("usage: float <model_dir> --prompt \"text\" [--top-k N]",
@@ -2461,6 +2581,12 @@ def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
     if cmd == "tokenize":
         cmd_tokenize(sys.argv[2:])
+    elif cmd == "prompt":
+        cmd_prompt(sys.argv[2:])
+    elif cmd == "detokenize":
+        cmd_detokenize(sys.argv[2:])
+    elif cmd == "gen-ref":
+        cmd_gen_ref(sys.argv[2:])
     elif cmd == "float":
         cmd_float(sys.argv[2:])
     elif cmd == "check":

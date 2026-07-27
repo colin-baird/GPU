@@ -179,12 +179,21 @@ inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options&
 }
 
 // ---- ln_f + lm_head --------------------------------------------------------
-// NARROW-M lm_head (the flagship prefill bench's override): only the LAST
-// token's logits row is consumed, so at nw >= 4 the MM_MT16 build runs as a
-// 4-warp launch over the last 16 ln_f rows (M pads to 16, not 64). Sets
-// `logits_row_base` to the DRAM base of that consumed int32 logits row.
+// NARROW-M lm_head (the flagship prefill bench's override): only ONE token's
+// logits row is consumed, so at nw >= 4 the MM_MT16 build runs as a 4-warp
+// launch over the 16 ln_f rows ENDING at that token (M pads to 16, not 64).
+// Sets `logits_row_base` to the DRAM base of that consumed int32 logits row.
+//
+// `last_row` is the ln_f row whose logits are wanted. It is kT - 1 for a
+// full-length (64-token) prompt — the flagship configuration — and L - 1 for a
+// SHORTER prompt padded out to kT (tests/gpt2_decode_cc/gpt2_generate_cc_bench.
+// cpp): causal attention plus per-row LN/requant make row L-1 independent of
+// rows >= L, so the padded prefill's row L-1 IS the length-L prefill's last row.
+// Below row 16 the window cannot END at `last_row` (there are no rows before
+// row 0), so it starts at row 0 instead and the wanted row is read from inside
+// it — the narrow launch still applies, only the read index moves.
 inline bool run_head(FunctionalModel& model, SimConfig& config, const Options& opt,
-                     Agg& agg, uint32_t& logits_row_base) {
+                     Agg& agg, uint32_t& logits_row_base, uint32_t last_row = kT - 1u) {
     const uint32_t AB = GPT2_ARTIFACT_BASE;
     do_launch(model, config, LAYERNORM_FULL_ELF,
               {kResidCur, kLnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
@@ -194,14 +203,16 @@ inline bool run_head(FunctionalModel& model, SimConfig& config, const Options& o
     const MatmulElfs mm = gpt2_chain::matmul_elfs(opt);
     const bool narrow_lm = opt.num_warps >= 4u;
     const uint32_t lm_m = narrow_lm ? 16u : kT;
-    const uint32_t lm_a = kLnf + (kT - lm_m) * kC;
+    const uint32_t win_start = (last_row + 1u >= lm_m) ? (last_row + 1u - lm_m) : 0u;
+    const uint32_t lm_a = kLnf + win_start * kC;
+    const uint32_t out_row = last_row - win_start;
     const uint32_t chain_warps = config.num_warps;
     if (narrow_lm) config.num_warps = 4u;
     do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
               {lm_a, kLmWt, kLmC, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, agg, "prefill lm_head");
     config.num_warps = chain_warps;
-    logits_row_base = kLmC + (lm_m - 1u) * kVocabPad * 4u;
+    logits_row_base = kLmC + out_row * kVocabPad * 4u;
     return !g_failed;
 }
 

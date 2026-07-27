@@ -340,6 +340,29 @@ Attention has two interchangeable, bit-identical arms. The **looped** arm (v1) i
 
 Measured on the fixed backend at 8 warps, batched arm: step cycles grow from 10.11M at B=1 (cycle-identical to the batch-1 path, which stays on the looped arm) to 22.12M at B=16 — **1.38M cycles/token, ~108.5 aggregate tokens/s, 7.3x batch-1** — with the matmul class flat at 8.47M/step for every B. Against the looped arm the batched attention class is 10.2–11.8% cheaper from B=2 on (11.07M → 9.76M at B=16, step −5.6%, 102.4 → 108.5 tok/s). The win is bounded by what the kernel is: at T_cur=65 one launch already runs at 0.82 IPC with the 4-lane scalar multiply unit 62% busy and zero completion-gate stall, so batching packs waves and drops launch prologues rather than filling idle slots.
 
+### Completing Your Own Prompt
+
+The benches above replay the committed study prompt so they can be gated bit-exactly. To run **arbitrary text** through the same machinery — real GPT-2 124M weights, real tensor-core kernels, real cycle counts — use the demo driver, which tokenizes, runs the simulator, and detokenizes the completion:
+
+```bash
+python3 tools/gpt2_generate.py --text "The capital of France is" --steps 8
+```
+
+It prints the completion plus the prefill/decode cycle split and the stage-class breakdown. `--verify` additionally recomputes the same prompt's greedy trace with the Phase-0 fixed-point model (`tools/gpt2_model.py gen-ref`) and requires the simulator's token ids to match it exactly; other flags are `--steps N`, `--num-warps`, `--memory-backend`, `--text-file`, `--json`, and `--pad-id`. Wall clock is minutes per token — the prefill is ~43.8M simulated cycles and each decode step ~10.1M.
+
+Because every prompt is prefilled at the fixed T=64 shape, the prefill costs the same ~43.76M cycles whatever its length (measured: 43,756,084 for the 64-token study prompt, 43,756,563 for a 5-token one) — a short prompt buys latency only in the decode steps that follow.
+
+Prompt limits come from the shipped kernel shapes, not the driver: **1–64 prompt tokens** (the prefill attention kernel holds a resident `[T][T]` score tile at `ATTN_T = 64`; a longer prompt needs a tiled score stage) and **prompt + generated ≤ 96 tokens** (`GPT2_DECODE_T_MAX`, the pinned KV-cache depth). A short prompt is padded out to T=64 and its logits are read from row `L-1`, which is exact rather than approximate: attention is causal and every other stage is per-row, so row `L-1` cannot depend on the padding.
+
+The underlying bench can also be driven directly with a file of int32 token ids (`tools/gpt2_model.py prompt models/gpt2 --text "…" --out ids.bin` writes one, and the committed `study_tokens.bin` is a valid input):
+
+```bash
+./build/tests/gpt2_decode_cc/gpt2_generate_cc_bench --prompt-file=ids.bin --steps=8 \
+    --artifacts-dir=models/gpt2/artifacts
+```
+
+Flags: `--prompt-file=`, `--prompt-len=L` (truncate the file to its first `L` ids), `--steps=N`, `--pad-id=`, `--expect-first=ID` (gate `g[0]`, used by the CTest against the study prompt's known argmax 262), `--json`. Generation is greedy argmax only.
+
 ## Configuration And Tracing
 
 The simulator configuration lives in `SimConfig` and can be supplied from JSON plus CLI overrides. Important runtime controls include:

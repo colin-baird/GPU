@@ -188,7 +188,19 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   build_synth_fixture / make_layers / synth_prompt) and the ONE host
                                  #   golden trace (synth_golden_trace: prefill row + N decode steps),
                                  #   shared by all three decode benches' synth modes so their goldens
-                                 #   cannot drift
+                                 #   cannot drift.
+                                 #   ARBITRARY-PROMPT DEMO: gpt2_generate_cc_bench (real-only, no new
+                                 #   kernels) takes a file of int32 token ids instead of the committed
+                                 #   study prompt and reports ids + the cycle split instead of gating
+                                 #   against a golden. A prompt of L < 64 tokens is padded to the fixed
+                                 #   prefill T=64 (--pad-id) and its logits read at row L-1 — exact, not
+                                 #   approximate: attention is causal and every other stage is per-row
+                                 #   (run_head in gpt2_decode_prefill.h takes the row). Limits: 1..64
+                                 #   prompt tokens (ATTN_T), prompt+generated <= 96 (KV depth). Gates:
+                                 #   gpt2_generate_real_study (study_tokens.bin, --expect-first=262 ==
+                                 #   the known argmax) and gpt2_generate_real_short (the short-prompt
+                                 #   pad path, ids gated vs tools/gpt2_model.py gen-ref via
+                                 #   tools/gpt2_generate.py --verify)
   attention_decode_cc/           # C (kernel_cc) variable-T single-row decode attention (decode Phase 2): one
                                  #   launch = one layer's all heads for the single new token, q.K dots over
                                  #   T_cur cached keys from the pinned KV cache, 2b softmax (no causal mask),
@@ -224,7 +236,15 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   gpt2_model_selftest) / emit (int8 weight blobs + gpt2_manifest.h/.bin +
                                  #   integer goldens) / verify-artifacts (round-trip gate) / decode (greedy
                                  #   autoregressive decode golden traces + step-0 stage goldens for
-                                 #   project-plans/quietly-caching-heron.md). Needs models/gpt2/
+                                 #   project-plans/quietly-caching-heron.md) / prompt (text -> int32 id
+                                 #   .bin) / detokenize (ids -> text) / gen-ref (fixed-point free-running
+                                 #   greedy trace for an ARBITRARY prompt, from artifacts alone — the
+                                 #   reference tools/gpt2_generate.py --verify gates against).
+                                 #   Needs models/gpt2/
+  gpt2_generate.py               # Text-in / text-out demo driver for the arbitrary-prompt bench:
+                                 #   tokenize -> gpt2_generate_cc_bench -> detokenize, printing the
+                                 #   completion + prefill/decode cycle split (--text/--text-file,
+                                 #   --steps, --num-warps, --memory-backend, --json, --verify)
   sfu_capture.py                 # One-time host-side capture of real-LLM special-function inputs
                                  #   (torch/MPS; deps in capture-requirements.txt; output replayed by sfu_tablegen)
   capture-requirements.txt       # Python deps for sfu_capture.py only (replay stays numpy-only)

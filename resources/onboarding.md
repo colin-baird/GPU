@@ -74,7 +74,11 @@ tests/                     Workload benchmarks and ISA compliance
   gpt2_decode_cc/            GPT-2 autoregressive decode: batch-1 generation (gpt2_decode_gen_cc_bench)
                               and BATCHED LOCKSTEP decode of B streams (gpt2_decode_batch_cc_bench,
                               --batch B / --steps N / --prefill-each / --dup-prompts,
-                              --looped-attention / --batched-attention A/B arms)
+                              --looped-attention / --batched-attention A/B arms),
+                              plus gpt2_generate_cc_bench: greedy completion of an ARBITRARY
+                              prompt (int32 ids in, ids + cycle split out; 1..64 prompt tokens,
+                              prompt+generated <= 96). Driven end to end, text in / text out,
+                              by tools/gpt2_generate.py
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 
@@ -82,6 +86,9 @@ tools/                     Developer tooling (Python)
   divergence_pass.py         Warp-divergence assembly instrumentation pass (SETRPC/JOIN insertion,
                               uniform-branch pruning); runs automatically inside add_gpu_kernel()
   bench_compare.py           A/B benchmark comparison and history tracking
+  gpt2_generate.py           Text-in / text-out demo driver: tokenize a prompt, run
+                              gpt2_generate_cc_bench on it, detokenize the completion, print
+                              the cycle split (--verify gates the ids against gpt2_model.py)
   lint_timing_naming.py      Cross-stage accessor-naming lint (CTest: timing_naming_lint)
   render_signal_diagram.py   Architecture-poster renderer (DOT/Mermaid/draw.io/SVG/PNG)
   diagram_extract_ast.py     libclang signal-flow extractor (default --source=ast)
