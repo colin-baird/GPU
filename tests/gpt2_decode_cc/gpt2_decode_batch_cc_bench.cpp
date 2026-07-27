@@ -13,8 +13,17 @@
 // LOCKSTEP CONTRACT. All B streams sit at the SAME cache position: one
 // (t_prev, t_cur) pair drives the whole batch, so `attn_params` / `rq_params`
 // stay single shared blocks (their contents are per-LAYER constants) and
-// `attention_decode` needs no per-stream length — v1 loops it, one launch per
-// stream. Continuous/ragged batching is a non-goal (plan § Non-goals).
+// `attention_decode` needs no per-stream length. Continuous/ragged batching is a
+// non-goal (plan § Non-goals).
+//
+// ATTENTION ARM A/B (plan § Phase 2). Two interchangeable, bit-identical arms:
+// the v1 LOOPED arm (B sequential launches of the unmodified single-stream
+// kernel) and the BATCHED arm (ONE launch of the AD_BATCHED build covering the
+// flattened n_head*n_stream (head, stream) work space). Default is shape-aware —
+// batched at B >= 2, looped at B = 1, where the arms do identical work;
+// --looped-attention / --batched-attention force one. The synth gates run the
+// batch through BOTH arms and require bit-identical traces, so the oracle cannot
+// rot.
 //
 // STREAM INDEPENDENCE is the whole correctness story: stream s reads and writes
 // only row s of every staging buffer and only its own KV-cache copy, so a
@@ -27,10 +36,12 @@
 //     prefill logits row + every decode step's logits row and token id bit-exact
 //     vs a host C++ golden composed from tests/common/gpt2_stage_goldens.h, and
 //     (ii) STREAM-VS-SOLO — the same prompt re-run batch-1 in the same process
-//     from an independent copy of its post-prefill KV cache, required to match
-//     the batched stream bit-for-bit. Plus the B<tile PAD-ROW gate (plan
-//     Risk #2): with B < 16 live rows, rows B..63 of the four matmul A-staging
-//     buffers must still be all-zero after the last step.
+//     from an independent copy of its post-prefill KV cache, ON THE LOOPED ARM,
+//     required to match the batched stream bit-for-bit; and (iii) WHOLE-BATCH
+//     CROSS-ARM — the identical batch re-run on the other attention arm from
+//     restored caches, required to match every stream and step. Plus the B<tile
+//     PAD-ROW gate (plan Risk #2): with B < 16 live rows, rows B..63 of the four
+//     matmul A-staging buffers must still be all-zero after the last step.
 //
 //   REAL GATE A — identical prompts (--real --batch 16). B copies of the study
 //     prompt. Every stream's per-step int32 logits row must equal the existing
@@ -42,9 +53,10 @@
 //     prompt, gated against the golden as in gate A. Stream 1 is a DIFFERENT
 //     64-token prompt derived deterministically from the study tokens by a left
 //     rotation of half the prompt length: alt[i] = study[(i + 32) % 64]. It has
-//     no golden, so it is gated STREAM-VS-SOLO (batch-1 re-run from an
-//     independent copy of its post-prefill KV cache), plus a POSITIVE CONTROL
-//     that streams 0 and 1 actually differ — if they matched, the gate would be
+//     no golden, so it is gated STREAM-VS-SOLO (batch-1 re-run ON THE LOOPED ARM
+//     from an independent copy of its post-prefill KV cache — which also makes
+//     this the real-weight cross-arm oracle), plus a POSITIVE CONTROL that
+//     streams 0 and 1 actually differ — if they matched, the gate would be
 //     vacuous.
 //
 // PREFILL MEMOIZATION (--prefill-each disables it) — READ THIS BEFORE TRUSTING
@@ -67,9 +79,10 @@
 //
 // CLI: --batch B (default 16 real / 2 synth), --steps N (default 2; N is the
 // number of batched DECODE steps after prefill), --real, --artifacts-dir=<dir>,
-// --num-warps=N, --max-cycles=N, --prefill-each, --json. A B with no built
-// row-count ELF set is rejected by BatchElfs::elfs_for_rows (built row counts:
-// {1,2,4,8,16} real, {1,2,4} synth).
+// --num-warps=N, --max-cycles=N, --prefill-each, --looped-attention,
+// --batched-attention, --json. A B with no built row-count ELF set is rejected
+// by BatchElfs::elfs_for_rows (built row counts: {1,2,4,8,16} real,
+// {1,2,4} synth).
 //
 // Exit codes: 0 ok, 1 error, 2 incomplete, 3 panic, 4 verify mismatch, 77 skip.
 // ============================================================================
@@ -128,6 +141,12 @@
 #endif
 #ifndef ATTENTION_DECODE_SYNTH_ELF
 #define ATTENTION_DECODE_SYNTH_ELF "attention_decode_synth_cc_kernel.elf"
+#endif
+#ifndef ATTENTION_DECODE_BATCH_ELF
+#define ATTENTION_DECODE_BATCH_ELF "attention_decode_batch_cc_kernel.elf"
+#endif
+#ifndef ATTENTION_DECODE_BATCH_SYNTH_ELF
+#define ATTENTION_DECODE_BATCH_SYNTH_ELF "attention_decode_batch_synth_cc_kernel.elf"
 #endif
 #ifndef LAYERNORM_FULL_SYNTH_ELF
 #define LAYERNORM_FULL_SYNTH_ELF "layernorm_full_synth_cc_kernel.elf"
@@ -249,14 +268,35 @@ struct BatchOptions {
     uint32_t steps = 2;          // batched DECODE steps after prefill
     bool prefill_each = false;   // force a genuine per-stream prefill
     bool json = false;
+    // ATTENTION ARM A/B (plan § Phase 2). Neither flag => the shape-aware
+    // default in use_batched_attention(); the flags force one arm for the A/B
+    // measurement and for keeping both arms under CI.
+    bool looped_attention = false;
+    bool batched_attention = false;
 };
+
+// Resolve the attention arm for a batch size. SHAPE-AWARE DEFAULT, mirroring
+// gpt2_prefill_chain.h's wspec-matmul default: the batched kernel's win is the
+// removal of B-1 launch serializations plus the packing of the flattened
+// (head, stream) waves, so it needs B >= 2 to have anything to remove. At B = 1
+// the two arms do identical work and the looped arm runs the unmodified
+// single-stream ELF, which keeps the shipped batch-1 decode path byte-identical.
+bool use_batched_attention(const BatchOptions& bo, uint32_t batch) {
+    if (bo.looped_attention) return false;
+    if (bo.batched_attention) return true;
+    return batch >= 2u;
+}
 
 BatchOptions extract_batch_options(int& argc, char* argv[]) {
     BatchOptions bo;
     int w = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--batch" && i + 1 < argc) {
+        if (a == "--looped-attention") {
+            bo.looped_attention = true;
+        } else if (a == "--batched-attention") {
+            bo.batched_attention = true;
+        } else if (a == "--batch" && i + 1 < argc) {
             bo.batch = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
         } else if (a.rfind("--batch=", 0) == 0) {
             bo.batch = static_cast<uint32_t>(std::stoul(a.substr(8), nullptr, 0));
@@ -273,6 +313,10 @@ BatchOptions extract_batch_options(int& argc, char* argv[]) {
         }
     }
     argc = w;
+    if (bo.looped_attention && bo.batched_attention) {
+        throw std::invalid_argument(
+            "--looped-attention and --batched-attention are mutually exclusive arms");
+    }
     return bo;
 }
 
@@ -459,6 +503,8 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     static_assert(static_cast<uint64_t>(GPT2_KV_BASE) + GPT2_KV_ALL_STREAMS_BYTES <= GPT2_MEM_BYTES,
                   "batched KV cache overruns the 512 MiB map");
     static_assert(kI32_Vocab == kMPad * kVocabPad * 4u, "lm_head C region size");
+    static_assert(kParam >= AD_PARAM_BYTES_BATCHED,
+                  "attention param region must hold the batched arm's words [4..7]");
 
     const uint32_t B = bo.batch ? bo.batch : GPT2_DECODE_MAX_STREAMS;
     const uint32_t steps = bo.steps;
@@ -530,7 +576,9 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     if (!bo.json) {
         std::cout << "gpt2_decode_batch (real weights): num_warps=" << opt.num_warps
                   << " backend=" << opt.memory_backend << " batch=" << B << " steps=" << steps
-                  << (bo.prefill_each ? " prefill-each" : " prefill-memoized") << "\n";
+                  << (bo.prefill_each ? " prefill-each" : " prefill-memoized")
+                  << " attention=" << (use_batched_attention(bo, B) ? "batched" : "looped")
+                  << "\n";
         std::cout << "  gates: A (identical prompts vs decode golden)"
                   << (gate_b ? " + B (stream 1 = study prompt rotated by 32, stream-vs-solo)" : "")
                   << "\n";
@@ -547,7 +595,9 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         {8u, RowElfs{GPT2_BATCH_ROW_ELFS(8)}},
         {16u, RowElfs{GPT2_BATCH_ROW_ELFS(16)}},
     };
-    const BatchElfs be{MATMUL_SHARED_ELF, MATMUL_MT16_ELF, ATTENTION_DECODE_ELF, rows};
+    const bool batched_attn = use_batched_attention(bo, B);
+    const BatchElfs be{MATMUL_SHARED_ELF,        MATMUL_MT16_ELF, ATTENTION_DECODE_ELF,
+                       ATTENTION_DECODE_BATCH_ELF, batched_attn,  rows};
     be.elfs_for_rows(B);   // throws with the built-row-count list if B is unbuilt
 
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
@@ -702,11 +752,17 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         kv_restore(mem, gpt2_kv_base_of_stream(solo_slot), s1.kv);
         DecodeModel Ms = M;
         Ms.kv_base = gpt2_kv_base_of_stream(solo_slot);
+        // The solo re-run always uses the LOOPED arm's unmodified single-stream
+        // kernel. When the batch ran batched (the B >= 2 default), this gate is
+        // therefore ALSO the cross-arm oracle: batched stream 1 must equal a
+        // looped batch-1 run bit-for-bit.
+        BatchElfs be_solo = be;
+        be_solo.batched_attn = false;
         std::vector<StreamTrace> solo;
         std::vector<uint64_t> solo_cycles;
         Agg solo_total;
-        if (!run_steps(model, config, opt, Ms, layers, db, be, kT, {s1.first_token}, steps, solo,
-                       solo_cycles, solo_total)) {
+        if (!run_steps(model, config, opt, Ms, layers, db, be_solo, kT, {s1.first_token}, steps,
+                       solo, solo_cycles, solo_total)) {
             std::cerr << "  gate B: a solo decode launch failed\n";
             return kExitIncomplete;
         }
@@ -802,7 +858,13 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         {4u, RowElfs{LAYERNORM_FULL_SYNTH_B4_ELF, REQUANT_PLAIN_B4_ELF, REQUANT_GELU_B4_ELF,
                      RESID_ADD16_SYNTH_B4_ELF}},
     };
-    const BatchElfs be{MATMUL_SHARED_ELF, MATMUL_MT16_ELF, ATTENTION_DECODE_SYNTH_ELF, rows};
+    const bool batched_attn = use_batched_attention(bo, B);
+    const BatchElfs be{MATMUL_SHARED_ELF,
+                       MATMUL_MT16_ELF,
+                       ATTENTION_DECODE_SYNTH_ELF,
+                       ATTENTION_DECODE_BATCH_SYNTH_ELF,
+                       batched_attn,
+                       rows};
     be.elfs_for_rows(B);   // throws with the built-row-count list if B is unbuilt
 
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
@@ -839,7 +901,9 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     const uint32_t fc1C = alloc(T * FF * 4), gelu = alloc(T * FF), fc2C = alloc(T * C * 4),
                    mlp_out = alloc(T * C);
     const uint32_t lnf = alloc(T * C), lmC = alloc(T * VOCAB * 4);
-    const uint32_t attn_params = alloc(128), rq_params = alloc(128);
+    constexpr uint32_t kSynthParamBytes = 128;   // >= the batched arm's 8 words
+    static_assert(kSynthParamBytes >= AD_PARAM_BYTES_BATCHED, "attn param block too small");
+    const uint32_t attn_params = alloc(kSynthParamBytes), rq_params = alloc(kSynthParamBytes);
     // One cache slot per stream plus one for the solo cross-check.
     const uint32_t kv_stride = NL * gpt2_kv_layer_stride(NHEAD, HD, T_MAX);
     const uint32_t kv_base = alloc((B + 1u) * kv_stride);
@@ -1230,6 +1294,11 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     uint32_t solo_diff = 0, solo_control = 0;
     Agg solo_total;
     {
+        // The solo re-runs always use the LOOPED arm's unmodified single-stream
+        // attention kernel, so when the batch ran batched this doubles as a
+        // cross-arm oracle (see also the whole-batch A/B below).
+        BatchElfs be_solo = be;
+        be_solo.batched_attn = false;
         DecodeModel Ms = M;
         Ms.kv_base = gpt2_kv_stream_base(kv_base, solo_slot, NL, NHEAD, HD, T_MAX);
         for (uint32_t s = 0; s < B; ++s) {
@@ -1237,7 +1306,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
             kv_restore(mem, Ms.kv_base, sn.kv);
             std::vector<StreamTrace> solo;
             std::vector<uint64_t> solo_cycles;
-            if (!run_steps(model, config, opt, Ms, layers, db, be, T, {sn.first_token}, steps,
+            if (!run_steps(model, config, opt, Ms, layers, db, be_solo, T, {sn.first_token}, steps,
                            solo, solo_cycles, solo_total)) {
                 std::cerr << "synth: solo re-run of stream " << s << " failed\n";
                 return kExitIncomplete;
@@ -1250,16 +1319,40 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         }
     }
 
+    // --- gate (iii): WHOLE-BATCH CROSS-ARM A/B. Re-run the identical batch on
+    // the other attention arm from restored post-prefill caches; the two arms
+    // must agree bit-for-bit on every stream and every step. This is the gate
+    // that keeps the looped arm alive as an oracle after the batched arm becomes
+    // the default (plan Phase 2: "outputs must be bit-exact by construction"). ---
+    uint32_t arm_diff = 0;
+    Agg arm_total;
+    {
+        BatchElfs be_alt = be;
+        be_alt.batched_attn = !be.use_batched_attn();
+        for (uint32_t s = 0; s < B; ++s) {
+            kv_restore(mem, gpt2_kv_stream_base(kv_base, s, NL, NHEAD, HD, T_MAX),
+                       snaps[snap_of[s]].kv);
+        }
+        std::vector<StreamTrace> alt;
+        std::vector<uint64_t> alt_cycles;
+        if (!run_steps(model, config, opt, M, layers, db, be_alt, T, fed0, steps, alt, alt_cycles,
+                       arm_total)) {
+            std::cerr << "synth: cross-arm re-run failed\n";
+            return kExitIncomplete;
+        }
+        for (uint32_t s = 0; s < B; ++s) arm_diff += trace_diff_steps(traces[s], alt[s]);
+    }
+
     // ---- report ----
     const bool ok = (g_id_fail == 0) && (g_logit_fail == 0) && (pad_nonzero == 0) &&
-                    (solo_diff == 0) && (solo_control == 0);
+                    (solo_diff == 0) && (solo_control == 0) && (arm_diff == 0);
     if (!bo.json) {
         std::cout << "gpt2_decode_batch (C kernel_cc, synthetic-small: " << NL
                   << " layers, d_model=" << C << ", " << NHEAD << " heads, d_ff=" << FF
                   << ", vocab=" << VOCAB << ", T=" << T << ", batch=" << B << ", steps=" << steps
                   << ")\n";
         std::cout << "  resident warps: " << opt.num_warps << "  backend: " << opt.memory_backend
-                  << "\n";
+                  << "  attention arm: " << (be.use_batched_attn() ? "batched" : "looped") << "\n";
         std::cout << "  prefills: " << real_prefills << " genuine, " << replicated
                   << " replicated (distinct prompts per stream)\n";
         for (uint32_t s = 0; s < B; ++s) {
@@ -1278,6 +1371,10 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                   << "\n";
         std::cout << "  GATE pad-row: rows " << B << ".." << (kMPad - 1u)
                   << " of post_ln/ctx/gelu/ln_f -> " << pad_nonzero << " nonzero bytes\n";
+        std::cout << "  GATE arm A/B: " << (be.use_batched_attn() ? "batched" : "looped")
+                  << " vs " << (be.use_batched_attn() ? "looped" : "batched") << " attention, "
+                  << arm_diff << " differing (stream, step) pairs; other-arm step cycles "
+                  << arm_total.cycles << " vs " << step_total.cycles << "\n";
         print_perf("synth", B, steps, prefill.cycles, step_total, step_cycles);
         std::cout << "  solo cross-check cycles (" << B << " x " << steps
                   << " batch-1 steps): " << solo_total.cycles << "\n";
@@ -1286,7 +1383,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         if (bo.json) print_json("synth", B, steps, prefill.cycles, step_total, false);
         std::cerr << "gpt2_decode_batch synth: MISMATCH (golden id " << g_id_fail << " / logits "
                   << g_logit_fail << ", solo " << solo_diff << ", pad " << pad_nonzero
-                  << ", control " << solo_control << ")\n";
+                  << ", control " << solo_control << ", arm " << arm_diff << ")\n";
         return kExitMismatch;
     }
     if (bo.json) {
@@ -1294,11 +1391,15 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         return kExitOk;
     }
     // canonical metric lines for run_workload_benchmarks.sh
-    std::cout << "  cycles: " << (prefill.cycles + step_total.cycles + solo_total.cycles) << "\n";
+    std::cout << "  cycles: "
+              << (prefill.cycles + step_total.cycles + solo_total.cycles + arm_total.cycles)
+              << "\n";
     std::cout << "  issued instructions: "
-              << (prefill.issued + step_total.issued + solo_total.issued) << "\n";
+              << (prefill.issued + step_total.issued + solo_total.issued + arm_total.issued)
+              << "\n";
     std::cout << "  RESULT gpt2_decode_batch_synth PASS (B=" << B << " x " << steps
-              << " decode steps bit-exact vs the C++ golden AND vs per-stream batch-1 re-runs)\n";
+              << " decode steps bit-exact vs the C++ golden, vs per-stream batch-1 re-runs, "
+                 "and across both attention arms)\n";
     return kExitOk;
 }
 

@@ -291,6 +291,162 @@ form — outputs must be bit-exact by construction; adopt only on measured win.
 B×launch serialization and per-launch staging amortized; attention class
 meaningfully down at B=16).
 
+### Phase 2 results (2026-07-26) — COMPLETE, bit-exact, adopted at B ≥ 2
+
+**Design override: FLATTEN, not nest.** The phase text above sketched an "outer
+stream loop". It was built as a **flattened work space** instead, and the
+difference is the point. The unit of work is the pair `(head, stream)`; there are
+`n_head * n_stream` of them and warp `w` in wave `v` owns
+`unit = v*num_warps + w`, decomposed `stream = unit / AD_N_HEAD`,
+`head = unit - stream*AD_N_HEAD`. A nested outer loop would have preserved the
+existing tail-wave waste once per stream — 12 heads over 8 warps is 2 waves at
+75% occupancy, so B=16 would run 32 waves, 16 of them half idle. Flattened, the
+same work is **24 fully packed waves**. The packing win rides on top of the
+launch-serialization win; both are in the measurement below and neither alone
+explains it.
+
+**What shipped.** `kernel_cc/examples/attention_decode_kernel.c` gains an
+`#if defined(AD_BATCHED)` `kernel_main`; the three `GPU_NOINLINE` phase helpers
+and every line of per-`(head, stream)` math are shared, unmodified source, and
+the stream bias is applied to the four base addresses at the call site
+(`k_base + stream*kv_stride`, `v_base + stream*kv_stride`,
+`qkv_base + stream*qkv_stride`, `ctx_out + stream*ctx_stride`). The single-stream
+build's `.text` and section layout are IDENTICAL to the pre-Phase-2 build
+(objdump-verified; the raw ELF hash is not a valid check — gcc embeds a random
+temp-object name in `.strtab`), so the shipped B=1 decode path is untouched:
+`gpt2_decode_step_real` / `gpt2_decode_gen_real` still pass, and the B=1 looped
+step still measures **10,107,715** cycles exactly.
+
+The batched fields are **params-block words [4..7]** (`n_stream`, `kv_stride`,
+`qkv_stride`, `ctx_stride`) — no new kernel args, and `n_stream` is a RUNTIME
+word, so ONE batched ELF per head count serves every B (two built:
+`attention_decode_batch_cc_kernel` at `AD_N_HEAD=12`,
+`attention_decode_batch_synth_cc_kernel` at 2). Host side,
+`gpt2_decode_batch.h`'s `BatchElfs` carries both ELFs plus an explicit
+`batched_attn` toggle (the `matmul_elfs()` arm pattern), and the bench exposes
+`--looped-attention` / `--batched-attention`.
+
+**Risk #4 (divergence-pass taint) — checked, small, explained.** The whole
+12-head kernel goes **12 → 14 SETRPC/JOIN spans**. The three phase helpers are
+UNCHANGED at 12 (their `active` guard arrives as a plain argument register and
+still prunes); the 2 new spans are both in `kernel_main`, on the wave loop's
+zero-trip guard and back-edge. Cause: `n_stream` arrives as a params-block
+**load**, and the pass treats every load as a lane-varying taint source
+regardless of how uniform its address looks, so the loop bound is tainted even
+though it is genuinely warp-uniform. **Runtime divergence is 0 at every measured
+point** — `attention_decode_cc_bench` sweeps T_cur ∈ {1,33,65,96} × head counts
+{12,2} × warps {8,3} (plus a `--num-warps=5` CTest) × n_stream {1,2,3}, 64 points,
+all BIT-EXACT, `divergent_branches` 0 everywhere. Codegen note worth recording:
+despite the compile-time divisor, gcc does **not** strength-reduce
+`unit / AD_N_HEAD` — it emits a `divu`/`remu` pair, once per wave on the
+warp-uniform path. Negligible, but assumed otherwise until the `.div.s` was read.
+
+**Diagnostic first: is `attention_decode` latency-bound or throughput-bound?**
+One v1 launch, real 12-head config, T_cur = 65, 8 warps (fixed backend):
+
+| cycles | issued | IPC | mul_busy | sfu_busy | twait | tensor tile |
+|---|---|---|---|---|---|---|
+| 57,300 | 46,779 | **0.82** | 35,249 (61.5%) | 1,008 (1.8%) | 0 | 0 |
+
+**Throughput-bound, not latency-bound.** Against a 1.0 issue ceiling the launch
+already issues 0.82, with the 4-lane scalar multiply unit occupied 62% of the
+launch and *zero* time parked on a completion gate. There are only ~18% idle
+issue slots for batching to fill. This predicts the result before it was measured:
+the win must come from **wave packing and per-launch overhead**, not from filling
+stalls, and it must be a *modest fraction* of the class.
+
+**A/B, real weights, fixed backend, 8 warps, `--steps 1`, T_cur = 65.** Cycles.
+Every run is gated: all streams' int32 logits rows bit-exact vs
+`decode_logits_i32.bin` over the full 50,257 true-vocab columns and every argmax
+vs `decode_tokens_i32.bin` — `id_fail=0 logit_fail=0` on all ten runs.
+
+| B | arm | step | attention | Δ attn | Δ step | cycles/token | agg tok/s |
+|---|---|---|---|---|---|---|---|
+| 1 | looped | 10,107,715 | 686,929 | — | — | 10,107,715 | 14.84 |
+| 1 | batched | 10,116,012 | 695,226 | **+1.21%** | +0.08% | 10,116,012 | 14.83 |
+| 2 | looped | 10,949,058 | 1,377,726 | — | — | 5,474,529 | 27.40 |
+| 2 | batched | 10,808,404 | 1,237,072 | **−10.21%** | −1.28% | 5,404,202 | 27.76 |
+| 4 | looped | 12,546,720 | 2,767,154 | — | — | 3,136,680 | 47.82 |
+| 4 | batched | 12,241,574 | 2,462,008 | **−11.03%** | −2.43% | 3,060,394 | 49.01 |
+| 8 | looped | 16,022,777 | 5,529,947 | — | — | 2,002,847 | 74.89 |
+| 8 | batched | 15,391,902 | 4,899,072 | **−11.41%** | −3.94% | 1,923,988 | 77.96 |
+| 16 | looped | 23,427,535 | 11,071,757 | — | — | 1,464,221 | 102.44 |
+| 16 | batched | **22,118,426** | **9,762,648** | **−11.82%** | **−5.59%** | **1,382,402** | **108.51** |
+
+matmul stays 8,465,604 at every B and on both arms; epilog / LN / resid are
+byte-for-byte identical between arms (the change touches nothing else). The
+looped column reproduces Phase 1 exactly at every B.
+
+**Reading the number honestly.** The attention class drops a consistent
+**~11–12%** from B=2 on, and the whole step **5.6%** at B=16 — **102.4 → 108.5
+aggregate tok/s**. That is a real win and it is *much smaller* than the wave
+arithmetic suggests. Per `(head, stream)` unit at B=16: 57,665 → 50,847 cycles.
+Naively, the looped arm runs 32 waves for 192 units and the batched arm 24, so
+if a wave's cost were occupancy-independent the ratio would be 0.75; measured
+0.882. The gap IS the diagnostic: a wave's cost is not occupancy-independent on a
+throughput-bound launch. A half-filled tail wave (4 of 8 warps) finishes faster
+per warp than a full one, because the 4-lane MUL, the LSU and the SFU are
+contended — so consolidating tail waves recovers the *fixed* per-wave cost
+(barriers, wave prologue, the phase-helper call sequence) but not the work
+itself. Add the removal of 15 of 16 launch prologues per layer (issued
+instructions fall ~4–5% per merged pair, measured standalone at n_stream 2 and 3)
+and ~11–12% is the whole available prize. **The plan's ~150 tok/s hope was not
+reachable through this lever**, and the diagnostic says why in one line: at 0.82
+IPC there was never 50% of idle attention time to reclaim.
+
+At B=1 the batched arm is **1.21% slower** on the attention class (the extra
+params loads, the divu/remu, the 2 instrumented spans) with nothing to amortize —
+exactly as expected, and the reason the adopted default is shape-aware.
+
+**Adopt: YES, at B ≥ 2.** `use_batched_attention()` in the bench selects batched
+for B ≥ 2 and looped at B = 1, mirroring the shape-aware `wspec_matmul` default
+in `gpt2_prefill_chain.h`. `--looped-attention` / `--batched-attention` force
+either arm. `gpt2_decode_step.h` (the B = 1 single-stream adapter) is pinned to
+the looped arm permanently, so `gpt2_decode_step_real` / `gpt2_decode_gen_real`
+stay cycle-identical.
+
+**Gates.** All Phase-1 gates re-pass on the batched arm, plus a new cross-arm
+oracle: the synth bench now re-runs the whole batch on the OTHER arm from
+restored post-prefill caches and requires bit-identical traces, and the
+stream-vs-solo re-runs (synth gate (ii), real gate B) were switched to the
+LOOPED arm so they double as arm-vs-arm comparisons.
+
+| Gate | Configuration | Result |
+|---|---|---|
+| Real A | `--real --batch 16 --steps 2` (CTest, batched default) | all 16 streams × 2 steps bit-exact vs `decode_logits_i32.bin` / `decode_tokens_i32.bin`; 139 s |
+| Real A, both arms | `--real --batch B --steps 1`, B ∈ {1,2,4,8,16} × {looped, batched} | 10/10 `id_fail=0 logit_fail=0` |
+| Real B | `--real --batch 2 --steps 2` (CTest) | batched stream 1 bit-exact vs its LOOPED batch-1 solo re-run; positive control confirms streams 0/1 differ; 198 s |
+| Synth CI | B ∈ {1,2,4}, distinct prompts, ± `--looped-attention` | golden + stream-vs-solo + cross-arm all 0 differing; pad-row 0 |
+| Unit, batched kernel | `attention_decode_cc_bench`, 64 points | every `(stream, head)` ctx row element-exact vs `attention_decode_row_reference`; divergence 0 |
+
+**CTest.** Three new entries — `attention_decode_cc_bench_w5` (5 warps divides
+none of the batched work spaces 12/24/36/2/4/6, so every point runs a partial
+tail wave), `gpt2_decode_batch_synth_b1` (exercises the B = 1 looped default AND
+the cross-arm gate at a 2-unit-over-8-warp wave), and
+`gpt2_decode_batch_synth_looped` (keeps the v1 arm as a first-class CI citizen).
+Full suite **170/170 pass** (167 before Phase 2 + 3, one pre-existing SKIP),
+including every real prefill/decode/block gate; 260 s at `-j3`. Workload suite
+24/24 pass. Note for `bench_compare` users: the `gpt2_decode_batch_cc` workload
+entry's `cycles` metric moves 2.84M → 3.17M because the synth bench now also runs
+the whole batch through the OTHER attention arm as a cross-arm gate — a gate
+addition, not a regression; the reported step cycles fall (378,623 looped →
+334,230 batched at synth B=2, −11.7%).
+
+**Standing observations for Phase 3.**
+
+1. Attention is still the top class at B=16 (9.76M of a 22.12M step, 44.1%) and
+   is now genuinely *work*, not serialization: 0.82 IPC, 62% scalar-MUL
+   occupancy, zero twait. Cutting it further means cutting scalar MACs — packed
+   SIMD, or a tensor-core formulation of the q·K and P·V dots at the awkward
+   1×64 · 64×T_cur shape. **Both are hardware/ISA items and out of scope here**
+   (plan § Non-goals); recorded as a pause point, not implemented.
+2. The elementwise overshoot from Phase 1 is untouched and is now the clear
+   second item: 3.89M/step at B=16 (17.6%), of which epilog (requant) is 2.44M.
+3. The `divu`/`remu` non-strength-reduction and the load-taint span cost are both
+   generic kernel_cc findings, written up as "Flatten nested work spaces into ONE
+   wave loop" in `resources/kernel_cc_programming_model.md` § Performance
+   guidance 5.
+
 **Phase 3 — closeout.** Batched N-token generation mode in the bench (the
 Phase-4-style deliverable: B streams × N tokens, gates A/B over the full
 trace); DDR3 measurement (expect the weight wall amortized: per-token memory

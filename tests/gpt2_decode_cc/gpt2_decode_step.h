@@ -116,8 +116,13 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
                                 const DecodeBufs& b, const DecodeElfs& e,
                                 uint32_t t_prev, uint32_t t_cur, uint32_t fed_token,
                                 const StageGate& gate, Agg& agg) {
+    // The single-stream path stays on the LOOPED attention arm permanently (empty
+    // batched ELF, toggle off): at B = 1 there is no launch serialization to
+    // amortize, and keeping the unmodified kernel here is what makes this routine
+    // cycle-identical to its pre-batching self.
     const gpt2_decode_batch::BatchElfs be{
-        e.matmul, e.matmul_mt16, e.attn_decode,
+        e.matmul, e.matmul_mt16, e.attn_decode, /*attn_decode_batched=*/std::string{},
+        /*batched_attn=*/false,
         {{1u, gpt2_decode_batch::RowElfs{e.ln_t1, e.rq_plain_t1, e.rq_gelu_t1, e.resid_t1}}}};
     // The single stream is always index 0 under a one-element batch, so the
     // adapter simply drops it.

@@ -45,6 +45,59 @@
  * the loaded shift amounts (score_s/cx_s) as ARGS — the attention_head lesson:
  * this keeps warp/num_warps un-spilled (guards prunable) and launders the
  * 64-bit variable-shift lowering's internal branches (a0-a5 seed warp-uniform).
+ *
+ * ---------------------------------------------------------------------------
+ * BATCHED BUILD (-DAD_BATCHED) — project-plans/widely-weaving-wren.md Phase 2.
+ * One launch = one layer x ALL heads x ALL B lockstep decode streams, replacing
+ * the v1 harness's B sequential per-stream launches. Everything above still
+ * holds per (head, stream); the two differences are:
+ *
+ *   1. FLATTENED WORK SPACE (not a nested outer stream loop). The unit of work
+ *      is the pair (head, stream) and there are n_head * n_stream of them, swept
+ *      over warps by the SAME uniform-wave rule: warp `warp` in wave v owns
+ *      unit = v*num_warps + warp, decomposed as
+ *          stream = unit / AD_N_HEAD,   head = unit - stream*AD_N_HEAD.
+ *      Measured lowering (check the .div.s if this source changes): despite the
+ *      compile-time divisor, gcc keeps the pair as one `divu` + one `remu` on
+ *      RV32IM rather than strength-reducing to multiply-high + shift. Two
+ *      iterative divides per WAVE — warp-uniform, amortized over a wave that
+ *      spends thousands of cycles in the three phase helpers — so this is noise,
+ *      not a reason to hand-lower it. Flattening is what packs the warps:
+ *      12 heads over 8 warps is 2 waves at 75% occupancy, and an outer stream
+ *      loop would repeat that waste B times; 12*16 = 192 units over 8 warps is
+ *      24 FULLY PACKED waves. The packing win rides on top of the launch-
+ *      serialization win, which is why the flattened form was chosen over the
+ *      plan's originally-sketched nested loop.
+ *
+ *   2. STREAM-BIASED BASES. The per-(head, stream) math is byte-identical to the
+ *      single-stream kernel — the caller-visible change is only that qkv/K/V/ctx
+ *      bases are biased by stream*stride before the phase helpers run, with the
+ *      strides arriving as params words (AD_PARAM_{KV,QKV,CTX}_STRIDE). The
+ *      helpers themselves are shared, unmodified source, and the batched
+ *      kernel_main is #if-guarded, so the single-stream build's .text and
+ *      section layout are IDENTICAL to its pre-Phase-2 build (verified by
+ *      objdump; the raw ELF hash is not a valid check — gcc embeds a random
+ *      temp-object name in .strtab that differs between any two builds).
+ *
+ * BARRIER DISCIPLINE IS UNCHANGED, and that is the deadlock-safety property.
+ * num_waves = ceil(n_head*n_stream/num_warps) is warp-uniform (n_stream is a
+ * uniform params word), so every warp executes the same two barriers per wave;
+ * `active = unit < n_head*n_stream` is warp-uniform (warp_id + uniform bound) and
+ * wraps only per-lane WORK. Inactive units still store the reduction seeds
+ * (INT32_MIN for the max tree, 0 for the sum tree) and cross both barriers. An
+ * inactive unit's decomposed stream index may exceed n_stream, so its biased
+ * bases are meaningless — harmless, because every load and store that would use
+ * them sits inside the `active` guard.
+ *
+ * DIVERGENCE-PASS COST (measured, real 12-head build). n_stream arrives as a
+ * params-block LOAD, and the pass treats every load as a lane-varying taint
+ * source regardless of how uniform its address looks, so the wave-loop bound is
+ * tainted and its zero-trip guard + back-edge are instrumented: kernel_main goes
+ * from 0 to 2 SETRPC/JOIN spans (whole kernel 12 -> 14; the three phase helpers
+ * are UNCHANGED at 12, because `active` reaches them as a plain argument
+ * register and their guards still prune). The branches are genuinely uniform, so
+ * the runtime divergent-branch counter stays 0 — verified by
+ * attention_decode_cc_bench across the T_cur x warp-count x n_stream matrix.
  * ============================================================================ */
 #include "gpu.h"
 #include "attention_decode_params.h"
@@ -229,6 +282,49 @@ GPU_NOINLINE void ad_phase_ctx(uint32_t v_base, uint32_t ctx_out,
 
 /* ---- kernel -------------------------------------------------------------- */
 
+#if defined(AD_BATCHED)
+
+/* Batched: one launch = one layer x all heads x all n_stream lockstep streams.
+ * See the BATCHED BUILD section of the header comment for the flattened work
+ * space, the uniformity argument and the barrier discipline. */
+int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
+                uint32_t ctx_out, uint32_t params_base, uint32_t t_cur) {
+    /* Uniform params (read once; all lanes read the same words). Words [4..7]
+     * are the batched extension — the bases arg0..arg3 name STREAM 0. */
+    const int32_t score_m = (int32_t)gpu_load_u32(params_base + AD_PARAM_SCORE_M);
+    const uint32_t score_s = gpu_load_u32(params_base + AD_PARAM_SCORE_S);
+    const uint32_t cx_s = gpu_load_u32(params_base + AD_PARAM_CX_S);
+    const uint32_t cx_m_base = gpu_load_u32(params_base + AD_PARAM_CX_M_BASE);
+    const uint32_t n_stream = gpu_load_u32(params_base + AD_PARAM_N_STREAM);
+    const uint32_t kv_stride = gpu_load_u32(params_base + AD_PARAM_KV_STRIDE);
+    const uint32_t qkv_stride = gpu_load_u32(params_base + AD_PARAM_QKV_STRIDE);
+    const uint32_t ctx_stride = gpu_load_u32(params_base + AD_PARAM_CTX_STRIDE);
+
+    const uint32_t warp = gpu_warp_id();
+    const uint32_t nw = gpu_num_warps();
+    const uint32_t n_unit = AD_N_HEAD * n_stream;      /* flattened work space  */
+    const uint32_t num_waves = (n_unit + nw - 1u) / nw;  /* uniform across warps */
+
+    for (uint32_t wave = 0u; wave < num_waves; ++wave) {
+        const uint32_t unit = wave * nw + warp;      /* uniform across lanes     */
+        const int active = unit < n_unit;
+        /* Warp-uniform divu/remu pair, once per wave (see the header note). */
+        const uint32_t stream = unit / AD_N_HEAD;
+        const uint32_t head = unit - stream * AD_N_HEAD;
+
+        ad_phase_scores(qkv_base + stream * qkv_stride, k_base + stream * kv_stride,
+                        t_cur, head, active);
+        __syncthreads();                /* BARRIER 1: lane maxima visible        */
+        ad_phase_softmax(score_m, score_s, t_cur, active);
+        __syncthreads();                /* BARRIER 2: P + partial sums visible    */
+        ad_phase_ctx(v_base + stream * kv_stride, ctx_out + stream * ctx_stride,
+                     cx_m_base, cx_s, t_cur, head, active);
+    }
+    return 0;
+}
+
+#else
+
 int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
                 uint32_t ctx_out, uint32_t params_base, uint32_t t_cur) {
     /* Uniform params (read once; all lanes read the same words). */
@@ -253,3 +349,5 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     }
     return 0;
 }
+
+#endif  /* AD_BATCHED */

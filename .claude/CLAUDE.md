@@ -183,7 +183,11 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   T_cur cached keys from the pinned KV cache, 2b softmax (no causal mask),
                                  #   P.V, RECIP_NORM + per-column requant. Synthetic CI bench bit-exact vs
                                  #   gpt2_golden::attention_decode_row_reference (T_cur 1/33/65/96, real+synth
-                                 #   head counts, multiple warp counts)
+                                 #   head counts, multiple warp counts). Also builds the AD_BATCHED arm
+                                 #   (project-plans/widely-weaving-wren.md Phase 2): one launch = one layer x
+                                 #   all heads x all B lockstep decode streams over a FLATTENED (head, stream)
+                                 #   work space, B + per-stream strides as runtime params words (one ELF per
+                                 #   head count serves every B); same bench sweeps it at n_stream 1/2/3
   test_signal_diagram.py         # CTest-registered snapshot test for the AST signal-flow extractor
 /tools/                        # Developer tooling
   bench_compare.py               # A/B benchmark comparison and history tracking

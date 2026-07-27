@@ -28,13 +28,32 @@
  * (inactive slots store reduction seeds and cross every barrier — the 2a/2b
  * discipline). Two all-warp barriers per wave (rowmax tree, then den tree).
  *
- * ARGS (crt0 always marshals six):
+ * BATCHED BUILD (-DAD_BATCHED, project-plans/widely-weaving-wren.md § Phase 2).
+ * One launch covers all heads of ONE layer for ALL B lockstep decode streams.
+ * The work space is FLATTENED, not nested: it is the n_head * n_stream set of
+ * (head, stream) units, swept over warps by the SAME uniform-wave rule
+ * (num_waves = ceil(n_head*n_stream/num_warps); warp `warp` in wave w owns
+ * unit = w*num_warps + warp). Flattening — rather than an outer stream loop
+ * around the existing head wave — is what packs the warps: 12 heads over 8 warps
+ * is 2 waves at 75% occupancy per stream, whereas 12*16 = 192 units over 8 warps
+ * is 24 fully-packed waves. Per-(head, stream) math is byte-identical to the
+ * single-stream kernel; the ONLY difference is that the four base addresses are
+ * biased by the stream's strides (see the params block below).
+ *
+ * ARGS (crt0 always marshals six; UNCHANGED by the batched build — the batched
+ * fields are params-block words, not new args):
  *   arg0 qkv_base   int8 [3*n_head*head_dim] row  (the step's qkv row; Q used)
+ *                   batched: STREAM 0's row; stream s at + s*qkv_stride
  *   arg1 k_base     int8 [n_head][T_MAX][hd]      (this layer's K cache block)
+ *                   batched: STREAM 0's block; stream s at + s*kv_stride
  *   arg2 v_base     int8 [n_head][T_MAX][hd]      (this layer's V cache block)
+ *                   batched: STREAM 0's block; stream s at + s*kv_stride
  *   arg3 ctx_out    int8 [n_head*head_dim] row    (this layer's ctx row, output)
+ *                   batched: STREAM 0's row; stream s at + s*ctx_stride
  *   arg4 params     int32 block (see AD_PARAM_* below)
- *   arg5 t_cur      uint32  number of cached positions (RUNTIME, warp-uniform)
+ *   arg5 t_cur      uint32  number of cached positions (RUNTIME, warp-uniform).
+ *                   Lockstep: ONE t_cur for every stream (ragged T_cur is a
+ *                   plan non-goal).
  *
  * PARAMS BLOCK (arg4 -> DRAM int32 words, uniform; read once):
  *   [0] score_m   int32   score requant multiplier M
@@ -42,6 +61,16 @@
  *   [2] cx_s      uint32  ctx requant shared shift (>= 1)
  *   [3] cx_m_base uint32  DRAM base of this LAYER's n_head*head_dim per-column
  *                         int32 ctx M (indexed by global column 64h + d)
+ *   -- words [4..7] are read ONLY by the AD_BATCHED build; the single-stream
+ *      kernel's param reads are exactly [0..3] as before --
+ *   [4] n_stream    uint32  live stream count B (RUNTIME: ONE batched ELF serves
+ *                           every B; there are no per-B builds)
+ *   [5] kv_stride   uint32  bytes between consecutive streams' KV caches
+ *   [6] qkv_stride  uint32  bytes between consecutive streams' qkv rows
+ *   [7] ctx_stride  uint32  bytes between consecutive streams' ctx rows
+ * The host writes words [4..7] only when launching the batched ELF; the offsets
+ * are declared unconditionally because the host harness (compiled without
+ * AD_BATCHED) needs them to address the block.
  * ============================================================================ */
 #ifndef ATTENTION_DECODE_PARAMS_H
 #define ATTENTION_DECODE_PARAMS_H
@@ -75,6 +104,15 @@
 #define AD_PARAM_SCORE_S   4u
 #define AD_PARAM_CX_S      8u
 #define AD_PARAM_CX_M_BASE 12u
+/* Batched-build extension (read only under -DAD_BATCHED; see the block comment).
+ * Declared unconditionally so the host harness can write them. */
+#define AD_PARAM_N_STREAM   16u
+#define AD_PARAM_KV_STRIDE  20u
+#define AD_PARAM_QKV_STRIDE 24u
+#define AD_PARAM_CTX_STRIDE 28u
+/* Bytes each build reads out of arg4 (hosts assert their param region fits). */
+#define AD_PARAM_BYTES         16u
+#define AD_PARAM_BYTES_BATCHED 32u
 
 /* ============================================================================
  * SMEM MAP (32,768 B budget). Three per-warp regions, indexed by warp id:
@@ -105,5 +143,9 @@ AD_STATIC_ASSERT(AD_HEAD_DIM == 2u * AD_LANES,
                  "head_dim must be 2*lanes (each lane owns 2 output columns)");
 AD_STATIC_ASSERT(AD_P_RSHIFT == 9u, "P_RSHIFT is 9 (mirrors _P_RSHIFT)");
 AD_STATIC_ASSERT(AD_SMEM_PEAK <= 32768u, "SMEM peak exceeds 32 KB");
+AD_STATIC_ASSERT(AD_PARAM_BYTES == AD_PARAM_CX_M_BASE + 4u,
+                 "single-stream params block is words [0..3]");
+AD_STATIC_ASSERT(AD_PARAM_BYTES_BATCHED == AD_PARAM_CTX_STRIDE + 4u,
+                 "batched params block is words [0..7]");
 
 #endif /* ATTENTION_DECODE_PARAMS_H */

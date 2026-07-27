@@ -100,7 +100,7 @@ exactly like an assembly kernel.
 | `kernel_cc/examples/requant_epilog_kernel.c` | The int32-accumulator → int8 projection **requant epilog** (Phase 3). Reads `matmul_shared`'s raw int32 C, folds the per-column int32 bias in the accumulator domain, applies a per-column int32 M with a shared rounding shift, and saturates to int8. Two COMPILE-TIME ELFs from one source: **PLAIN** (`matmul_static` + sat8; qkv/attn-proj/fc2) and **GELU** (`REQUANT_EPILOG_GELU`: the fc1 pre-GELU-Q4.11 requant, the branchless `|x|≥16` linear passthrough via **sign-shift AND masks** vs `gpu_gelu` fid 5, then the post-GELU per-column requant — mirrors `fixed_forward`). Elementwise (no barriers); the requant shift arrives as a kernel ARG so the 64-bit variable-shift lowering prunes (runtime divergence 0). Bench `tests/requant_epilog_cc/` (both modes bit-exact; GELU golden via `sfu_evaluate` on the **gpt2** image). |
 | `kernel_cc/examples/resid_add16_kernel.c` | The int16 static residual carry add (Phase 3, V3 `static16`). `acc = sra_round(h·M16h, s16) + sra_round(delta·M16a, s16)` (two rescales shifted **separately**, summed in int32), then sat16 — bit-identical to `fixed_forward`'s `resid_add` (resid16 branch). Both block dims are compile-time ([64][768]) so the six kernel args are exactly the ABI's six (no param block); elementwise, s16 as an ARG (divergence 0). Bench `tests/resid_add16_cc/`. Like `layernorm_full` and `requant_epilog`, the row-count macro is `#ifndef`-guarded so decode builds 1-row `_t1` variant ELFs via `add_gpu_kernel(DEFINES ...)`. |
 | `kernel_cc/examples/gemv_scalar_kernel.c` | Pure scalar-path SIMT M=1 GEMV (decode Phase 2 prototype): raw int32 `y[1][N] = x[1][K]·W[K][N]`, no tensor core / TMEM / SMEM / barriers. Lanes own **adjacent** output columns (coalesced W line per k-row; `x[k]` a uniform broadcast); carried row pointer instead of an address multiply; `N % 32 == 0` contract makes the wave guard warp-uniform (0 SETRPC/JOIN, 39 instr). **Measured loser** for the decode projections: the one-MUL-per-MAC stream saturates the narrow 4-lane multiply unit (~70% mul-busy) and runs ~1.4–1.55× slower than `matmul_shared` padded to M=64 on every decode shape — kept as the measurement baseline for the GEMV hardware-lever record (`tests/gpt2_decode_cc/gemv_scalar_cc_bench --measure`). |
-| `kernel_cc/examples/attention_decode_kernel.c` | Variable-T single-row decode attention for ALL heads of one layer (decode Phase 2): for the one new token, per head, scalar per-lane q·K dots over `T_cur` cached keys (K/V read from the pinned head-major KV cache, `tests/gpt2_decode_cc/gpt2_decode_layout.h`), the 2b softmax chain with the `t < T_cur` validity as branchless sign-shift-AND data (no causal mask — the last row attends to every cached position), P·V with adjacent-column lane ownership (coalesced V loads), and the RECIP_NORM + per-column requant epilog. Heads sweep warps in uniform waves, 2 barriers/wave; runtime `T_cur` arg; per-phase `GPU_NOINLINE` (the attention_head lesson). Bit-exact to the last-row slice of `_attention_fixed` (`gpt2_golden::attention_decode_row_reference`); bench `tests/attention_decode_cc/` (T_cur ∈ {1,33,65,96} × real/synth head counts × warp counts; divergence 0; 598 instr). |
+| `kernel_cc/examples/attention_decode_kernel.c` | Variable-T single-row decode attention for ALL heads of one layer (decode Phase 2): for the one new token, per head, scalar per-lane q·K dots over `T_cur` cached keys (K/V read from the pinned head-major KV cache, `tests/gpt2_decode_cc/gpt2_decode_layout.h`), the 2b softmax chain with the `t < T_cur` validity as branchless sign-shift-AND data (no causal mask — the last row attends to every cached position), P·V with adjacent-column lane ownership (coalesced V loads), and the RECIP_NORM + per-column requant epilog. Heads sweep warps in uniform waves, 2 barriers/wave; runtime `T_cur` arg; per-phase `GPU_NOINLINE` (the attention_head lesson). Bit-exact to the last-row slice of `_attention_fixed` (`gpt2_golden::attention_decode_row_reference`); bench `tests/attention_decode_cc/` (T_cur ∈ {1,33,65,96} × real/synth head counts × warp counts; divergence 0; 598 instr). A second COMPILE-TIME arm, **`AD_BATCHED`** (`project-plans/widely-weaving-wren.md` Phase 2), covers one layer × all heads × all B lockstep decode streams in ONE launch over a **flattened `(head, stream)` work space** (see "Flatten nested work spaces" below) with the batch size and the three per-stream strides as runtime params words, so one ELF per head count serves every B. Per-`(head, stream)` math and the phase helpers are shared, unmodified source; the single-stream ELF is byte-identical to its pre-Phase-2 build. |
 
 ## Programming model
 
@@ -1336,6 +1336,56 @@ fusing the GPT-2 epilogs into `matmul_shared` —
   contribute a kept bit); `k in [1,31]` is a branch-free two-word funnel
   (~9 ops). See `mmf_mul_sra_round_hi/_lo` and the host-asserted per-mode
   ranges in `tests/matmul_shared_cc/matmul_fused_params.h`.
+
+### 5. Flatten nested work spaces into ONE wave loop
+
+When a kernel already sweeps one index over warps in uniform waves
+(`num_waves = ceil(n_item / num_warps)`; warp `w` in wave `v` owns
+`item = v*num_warps + w`, guarded `active = item < n_item`) and a second,
+outer index appears — a batch, a stream, a head group — the obvious move is to
+wrap the existing wave loop in an outer `for`. **Do not.** That preserves the
+inner loop's tail-wave waste once per outer iteration. Instead FLATTEN: make the
+unit of work the *pair*, sweep `n_inner * n_outer` units over the same wave rule,
+and decompose
+
+```c
+const uint32_t unit  = wave * nw + warp;      /* warp-uniform            */
+const int      active = unit < n_inner * n_outer;
+const uint32_t outer = unit / N_INNER;        /* N_INNER compile-time    */
+const uint32_t inner = unit - outer * N_INNER;
+```
+
+`attention_decode_kernel.c`'s `AD_BATCHED` build is the worked example: 12 heads
+over 8 warps is 2 waves at 75% occupancy, so a nested stream loop at B=16 runs 32
+waves, 16 of them three-quarters idle; flattening the same work into 192 units
+runs **24 fully packed waves**. The packing win compounds with whatever the outer
+index was going to buy (there, the removal of B−1 launch serializations).
+
+Three properties to preserve, all of which the flattened form keeps for free:
+
+- **Barrier discipline.** `num_waves` stays warp-uniform, so every warp still
+  executes the same barrier count; inactive units still store the reduction
+  seeds and cross every barrier. This is the deadlock-safety property — do not
+  let the flattening tempt you into skipping a wave for idle warps.
+- **Uniformity.** `unit` is `warp_id` plus a uniform bound, so `outer`/`inner`
+  and the guard stay warp-uniform and the divergence pass prunes the guard.
+  Beware the one taint edge: if `n_outer` arrives as a params-block **load**
+  (the usual way to keep one ELF serving every batch size), the pass taints the
+  loop bound — loads are unconditionally lane-varying taint sources regardless
+  of how uniform the address looks — and instruments the wave loop's zero-trip
+  guard and back-edge. That cost is exactly 2 SETRPC/JOIN spans in the driver
+  function and **zero** runtime divergence; check the `.div.s` and the
+  `divergent_branches` counter rather than assuming either way.
+- **Out-of-range decompositions are fine.** An inactive unit can decompose to an
+  `outer` beyond `n_outer`; its derived base addresses are meaningless but never
+  dereferenced, because every load and store already sits inside the `active`
+  guard. Say so in a comment — it is the first thing a reader will question.
+
+Codegen note: gcc does **not** necessarily strength-reduce `unit / N_INNER` to a
+multiply-high even with a compile-time divisor — on RV32IM it happily emits a
+`divu`/`remu` pair. That is once per wave on the warp-uniform path, negligible
+against a wave that spends thousands of cycles in its phase helpers, but it is
+worth reading out of the `.s` rather than assuming.
 
 ### Current measurements (DRAMSim3 DDR3-800, 8 warps)
 

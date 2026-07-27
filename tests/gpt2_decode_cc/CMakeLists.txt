@@ -273,6 +273,7 @@ set(_gpt2_dbatch_needed
     layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
     layernorm_full_synth_t1_cc_kernel resid_add16_synth_t1_cc_kernel
     attention_decode_synth_cc_kernel
+    attention_decode_batch_cc_kernel attention_decode_batch_synth_cc_kernel
     matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
     matmul_fused_resid_cc_kernel)
 set(_gpt2_dbatch_ok TRUE)
@@ -314,6 +315,8 @@ if(_gpt2_dbatch_ok)
         LAYERNORM_FULL_SYNTH_T1_ELF="${layernorm_full_synth_t1_cc_kernel_ELF}"
         RESID_ADD16_SYNTH_T1_ELF="${resid_add16_synth_t1_cc_kernel_ELF}"
         ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}"
+        ATTENTION_DECODE_BATCH_ELF="${attention_decode_batch_cc_kernel_ELF}"
+        ATTENTION_DECODE_BATCH_SYNTH_ELF="${attention_decode_batch_synth_cc_kernel_ELF}"
         ${_gpt2_batch_defs}
         SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
         GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
@@ -327,8 +330,15 @@ if(_gpt2_dbatch_ok)
     # prefill synth note); the adversarial variant uses 2 warps, which also drops
     # the decode matmuls off the MM_MT16 4-warp path onto the classic M=64 build.
     add_test(NAME gpt2_decode_batch_synth COMMAND gpt2_decode_batch_cc_bench)
+    add_test(NAME gpt2_decode_batch_synth_b1 COMMAND gpt2_decode_batch_cc_bench --batch 1)
     add_test(NAME gpt2_decode_batch_synth_b4 COMMAND gpt2_decode_batch_cc_bench --batch 4)
     add_test(NAME gpt2_decode_batch_synth_w2 COMMAND gpt2_decode_batch_cc_bench --num-warps=2)
+    # Attention-arm A/B (project-plans/widely-weaving-wren.md Phase 2). The three
+    # entries above take the shape-aware default (batched at B >= 2); this one
+    # forces the v1 LOOPED arm so it stays exercised as the bit-exactness oracle.
+    # Either way the bench's cross-arm gate runs the batch through BOTH arms.
+    add_test(NAME gpt2_decode_batch_synth_looped
+             COMMAND gpt2_decode_batch_cc_bench --looped-attention)
 
     # Real gates: opt-in, SKIP (exit 77) without weights or the decode/ golden
     # tree. CTest keeps both at --steps 2 (the standing-regression bound, plan

@@ -73,7 +73,8 @@ tests/                     Workload benchmarks and ISA compliance
   gpt2_prefill_cc/           Full 12-layer GPT-2 124M prefill (the flagship deliverable)
   gpt2_decode_cc/            GPT-2 autoregressive decode: batch-1 generation (gpt2_decode_gen_cc_bench)
                               and BATCHED LOCKSTEP decode of B streams (gpt2_decode_batch_cc_bench,
-                              --batch B / --steps N / --prefill-each)
+                              --batch B / --steps N / --prefill-each,
+                              --looped-attention / --batched-attention A/B arms)
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 

@@ -21,9 +21,11 @@
 //     per-LAYER constants, identical across streams under lockstep. (This is the
 //     one place continuous/ragged batching would break, hence its non-goal
 //     status in the plan's § Non-goals.)
-//   * `attention_decode` takes one T_cur for every stream, so v1 needs no
-//     per-stream length and no kernel change: it is B sequential launches, one
-//     per stream, of the UNMODIFIED kernel. (Phase 2 batches the kernel itself.)
+//   * `attention_decode` takes one T_cur for every stream, so neither attention
+//     arm needs a per-stream length. The v1 LOOPED arm is B sequential launches,
+//     one per stream, of the unmodified single-stream kernel; the Phase-2
+//     BATCHED arm is ONE launch of the AD_BATCHED build covering the flattened
+//     (head, stream) work space. See BatchElfs for the A/B selection.
 //
 // STREAM INDEPENDENCE (the correctness property, and the whole correctness
 // gate). Every stream computes batch-1 semantics over shared weights; there is
@@ -176,7 +178,19 @@ struct BatchElfs {
     std::string matmul_mt16;  // MM_MT16 narrow-M build (4-warp launches, M padded
                               // to 16). Empty -> classic `matmul` path.
     std::string attn_decode;  // attention_decode (all heads, one layer, one stream)
+    // ATTENTION ARM (project-plans/widely-weaving-wren.md § Phase 2). The looped
+    // arm above issues B sequential per-stream launches; the AD_BATCHED build
+    // covers all heads x all streams in ONE launch over a flattened (head,
+    // stream) work space. Outputs are bit-identical by construction — the
+    // per-(head, stream) math is the same source — so the two are an A/B pair,
+    // selected explicitly (mirroring gpt2_prefill_chain.h's matmul_elfs() arms).
+    // Empty ELF or batched_attn == false -> the looped arm.
+    std::string attn_decode_batched;
+    bool batched_attn = false;
     std::map<uint32_t, RowElfs> row_elfs;  // keyed by built row count
+
+    // True iff the batched attention arm is both selected and available.
+    bool use_batched_attn() const { return batched_attn && !attn_decode_batched.empty(); }
 
     const RowElfs& elfs_for_rows(uint32_t rows) const {
         const auto it = row_elfs.find(rows);
@@ -249,6 +263,10 @@ inline std::vector<uint32_t> run_decode_step_batched(
     auto kv_of = [&](uint32_t s) {
         return gpt2_kv_stream_base(M.kv_base, s, n_layer, M.n_head, M.hd, M.t_max);
     };
+    // Bytes between consecutive streams' caches — the batched attention kernel's
+    // stream bias. Derived from the same helper the per-stream bases use, so the
+    // two cannot drift.
+    const uint32_t kv_stream_stride = kv_of(1u) - kv_of(0u);
     // Fire the stage gate once per stream, at that stream's row. `pitch` is the
     // buffer's row width in elements; `count` is how many the gate compares
     // (they differ only for the logits row: vocab_pad pitch, vocab_true count).
@@ -282,6 +300,17 @@ inline std::vector<uint32_t> run_decode_step_batched(
                   opt.max_cycles, Cls::Matmul, agg, stage);
         config.num_warps = chain_warps;
     };
+
+    // Batched-attention params words [4..7] are step-invariant (geometry, not
+    // per-layer constants), so they are written once here rather than per layer.
+    // The looped arm never reads them and they are left untouched for it.
+    const bool batched_attn = e.use_batched_attn();
+    if (batched_attn) {
+        mem.write32(b.attn_params + AD_PARAM_N_STREAM, n_stream);
+        mem.write32(b.attn_params + AD_PARAM_KV_STRIDE, kv_stream_stride);
+        mem.write32(b.attn_params + AD_PARAM_QKV_STRIDE, QKV_N);   // int8 qkv row pitch
+        mem.write32(b.attn_params + AD_PARAM_CTX_STRIDE, C);       // int8 ctx row pitch
+    }
 
     // ---- embedding: host-gather wte_q[fed_s] (i16) + wpe_q[t_prev] (i8) into
     // rows 0..B-1, then ONE B-row resid_add16 == h.resid. wpe is position-only,
@@ -329,21 +358,34 @@ inline std::vector<uint32_t> run_decode_step_batched(
                           M.hd, C, M.t_max);
         }
 
-        // attention_decode (all heads, this layer): B SEQUENTIAL launches of the
-        // unmodified per-stream kernel. The param block is shared — its contents
-        // are per-layer constants, identical across streams under lockstep.
+        // attention_decode (all heads, this layer). The param block is shared —
+        // its contents are per-layer constants, identical across streams under
+        // lockstep. Two interchangeable arms (see BatchElfs):
+        //   BATCHED: ONE launch over the flattened (head, stream) work space,
+        //     stream-0 bases plus the strides written above.
+        //   LOOPED (v1): B SEQUENTIAL launches of the unmodified per-stream
+        //     kernel, one per stream.
         mem.write32(b.attn_params + AD_PARAM_SCORE_M, static_cast<uint32_t>(lr.score_m));
         mem.write32(b.attn_params + AD_PARAM_SCORE_S, lr.score_s);
         mem.write32(b.attn_params + AD_PARAM_CX_S, lr.ctx_s);
         mem.write32(b.attn_params + AD_PARAM_CX_M_BASE, lr.ctx_m);
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            const uint32_t kv_s = kv_of(s);
-            const uint32_t kbase = gpt2_kv_k_base(kv_s, L, M.n_head, M.hd, M.t_max);
-            const uint32_t vbase = gpt2_kv_v_base(kv_s, L, M.n_head, M.hd, M.t_max);
-            do_launch(model, config, e.attn_decode,
-                      {row_of(b.qkv, s, QKV_N, 1u), kbase, vbase, row_of(b.ctx, s, C, 1u),
-                       b.attn_params, t_cur},
-                      opt.max_cycles, Cls::Attention, agg, "attention_decode");
+        if (batched_attn) {
+            const uint32_t kv0 = kv_of(0u);
+            do_launch(model, config, e.attn_decode_batched,
+                      {b.qkv, gpt2_kv_k_base(kv0, L, M.n_head, M.hd, M.t_max),
+                       gpt2_kv_v_base(kv0, L, M.n_head, M.hd, M.t_max), b.ctx, b.attn_params,
+                       t_cur},
+                      opt.max_cycles, Cls::Attention, agg, "attention_decode_batched");
+        } else {
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                const uint32_t kv_s = kv_of(s);
+                const uint32_t kbase = gpt2_kv_k_base(kv_s, L, M.n_head, M.hd, M.t_max);
+                const uint32_t vbase = gpt2_kv_v_base(kv_s, L, M.n_head, M.hd, M.t_max);
+                do_launch(model, config, e.attn_decode,
+                          {row_of(b.qkv, s, QKV_N, 1u), kbase, vbase, row_of(b.ctx, s, C, 1u),
+                           b.attn_params, t_cur},
+                          opt.max_cycles, Cls::Attention, agg, "attention_decode");
+            }
         }
         fire(p + "ctx", b.ctx, C, C, 1);
 
