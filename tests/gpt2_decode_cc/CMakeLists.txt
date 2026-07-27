@@ -211,11 +211,11 @@ add_gpu_kernel(resid_add16_synth_t1_cc_kernel
 #   resid_add16_synth_b2_cc_kernel      resid_add16_synth_b4_cc_kernel
 # requant_epilog needs no synth-width variant: its column count is a runtime
 # kernel arg, so the real-width RQ_ROWS=B ELFs (tests/requant_epilog_cc) serve
-# both widths. No standalone bench consumes these yet -- the aggregate target
-# below keeps them in the default build so a source change cannot silently
-# break them.
+# both widths. The list below gathers BOTH widths' B-row targets and their ELF
+# path definitions for the Phase-1B batched bench.
 # --------------------------------------------------------------------------
 set(_gpt2_batch_kernels)
+set(_gpt2_batch_defs)
 foreach(_b 2 4)
     add_gpu_kernel(layernorm_full_synth_b${_b}_cc_kernel
         INCLUDES ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
@@ -227,6 +227,21 @@ foreach(_b 2 4)
         DEFINES RA_COLS=128u RA_CHUNKS=4u RA_ROWS=${_b}u)
     list(APPEND _gpt2_batch_kernels
         layernorm_full_synth_b${_b}_cc_kernel resid_add16_synth_b${_b}_cc_kernel)
+    list(APPEND _gpt2_batch_defs
+        LAYERNORM_FULL_SYNTH_B${_b}_ELF="${layernorm_full_synth_b${_b}_cc_kernel_ELF}"
+        RESID_ADD16_SYNTH_B${_b}_ELF="${resid_add16_synth_b${_b}_cc_kernel_ELF}")
+endforeach()
+# Real-width B-row builds (tests/layernorm_full_cc, tests/resid_add16_cc,
+# tests/requant_epilog_cc). The requant pair serves BOTH widths.
+foreach(_b 2 4 8 16)
+    list(APPEND _gpt2_batch_kernels
+        layernorm_full_b${_b}_cc_kernel resid_add16_b${_b}_cc_kernel
+        requant_epilog_plain_b${_b}_cc_kernel requant_epilog_gelu_b${_b}_cc_kernel)
+    list(APPEND _gpt2_batch_defs
+        LAYERNORM_FULL_B${_b}_ELF="${layernorm_full_b${_b}_cc_kernel_ELF}"
+        RESID_ADD16_B${_b}_ELF="${resid_add16_b${_b}_cc_kernel_ELF}"
+        REQUANT_PLAIN_B${_b}_ELF="${requant_epilog_plain_b${_b}_cc_kernel_ELF}"
+        REQUANT_GELU_B${_b}_ELF="${requant_epilog_gelu_b${_b}_cc_kernel_ELF}")
 endforeach()
 set(_gpt2_batch_ok TRUE)
 foreach(_t ${_gpt2_batch_kernels})
@@ -237,6 +252,93 @@ endforeach()
 if(_gpt2_batch_ok)
     add_custom_target(gpt2_decode_batch_kernels ALL)
     add_dependencies(gpt2_decode_batch_kernels ${_gpt2_batch_kernels})
+endif()
+
+# --------------------------------------------------------------------------
+# Phase 1B (project-plans/widely-weaving-wren.md): the BATCHED LOCKSTEP decode
+# bench. B independent streams per step through gpt2_decode_batch.h's
+# run_decode_step_batched. Synth CI (always runs, B in {2,4}, golden +
+# stream-vs-solo + pad-row gates) and the two real gates (A: 16 identical study
+# prompts vs the decode golden; B: 2 streams, one rotated prompt, stream-vs-solo
+# with a positive control) which SKIP 77 without weights / decode goldens.
+# NO new kernels: the row-count ELFs above plus the same matmul / attention
+# builds the single-stream decode benches use.
+# --------------------------------------------------------------------------
+set(_gpt2_dbatch_needed
+    ${_gpt2_batch_kernels} ${_gpt2_mm_arm_kernels}
+    layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
+    requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
+    layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
+    requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
+    layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
+    layernorm_full_synth_t1_cc_kernel resid_add16_synth_t1_cc_kernel
+    attention_decode_synth_cc_kernel
+    matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
+    matmul_fused_resid_cc_kernel)
+set(_gpt2_dbatch_ok TRUE)
+foreach(_t ${_gpt2_dbatch_needed})
+    if(NOT TARGET ${_t})
+        message(STATUS "Skipping gpt2_decode_batch_cc_bench: kernel target ${_t} not built")
+        set(_gpt2_dbatch_ok FALSE)
+    endif()
+endforeach()
+
+if(_gpt2_dbatch_ok)
+    add_executable(gpt2_decode_batch_cc_bench gpt2_decode_batch_cc_bench.cpp)
+    add_dependencies(gpt2_decode_batch_cc_bench ${_gpt2_dbatch_needed})
+    target_link_libraries(gpt2_decode_batch_cc_bench PRIVATE gpu_sim_lib)
+    target_include_directories(gpt2_decode_batch_cc_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
+        ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
+        ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+    target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE
+        LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
+        ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
+        MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
+        ${_gpt2_mm_arm_defs}
+        REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
+        REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
+        RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
+        MATMUL_FUSED_PLAIN_ELF="${matmul_fused_plain_cc_kernel_ELF}"
+        MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
+        MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
+        LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
+        REQUANT_PLAIN_T1_ELF="${requant_epilog_plain_t1_cc_kernel_ELF}"
+        REQUANT_GELU_T1_ELF="${requant_epilog_gelu_t1_cc_kernel_ELF}"
+        RESID_ADD16_T1_ELF="${resid_add16_t1_cc_kernel_ELF}"
+        ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}"
+        LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
+        RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}"
+        LAYERNORM_FULL_SYNTH_T1_ELF="${layernorm_full_synth_t1_cc_kernel_ELF}"
+        RESID_ADD16_SYNTH_T1_ELF="${resid_add16_synth_t1_cc_kernel_ELF}"
+        ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}"
+        ${_gpt2_batch_defs}
+        SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
+        GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
+    if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
+        target_include_directories(gpt2_decode_batch_cc_bench PRIVATE ${_gpt2_artifacts_dir})
+        target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
+    endif()
+
+    # Synthetic-small batched decode, always runs (no weights). d_model=128
+    # (2 heads) -> matmul_shared's warp grid supports {1,2,4,8} but NOT 3 (see the
+    # prefill synth note); the adversarial variant uses 2 warps, which also drops
+    # the decode matmuls off the MM_MT16 4-warp path onto the classic M=64 build.
+    add_test(NAME gpt2_decode_batch_synth COMMAND gpt2_decode_batch_cc_bench)
+    add_test(NAME gpt2_decode_batch_synth_b4 COMMAND gpt2_decode_batch_cc_bench --batch 4)
+    add_test(NAME gpt2_decode_batch_synth_w2 COMMAND gpt2_decode_batch_cc_bench --num-warps=2)
+
+    # Real gates: opt-in, SKIP (exit 77) without weights or the decode/ golden
+    # tree. CTest keeps both at --steps 2 (the standing-regression bound, plan
+    # Risk #5); longer traces and the per-B perf sweep are run by hand.
+    add_test(NAME gpt2_decode_batch_real_a COMMAND gpt2_decode_batch_cc_bench --real
+             --batch 16 --steps 2 --artifacts-dir=${_gpt2_artifacts_dir})
+    add_test(NAME gpt2_decode_batch_real_b COMMAND gpt2_decode_batch_cc_bench --real
+             --batch 2 --steps 2 --artifacts-dir=${_gpt2_artifacts_dir})
+    set_tests_properties(gpt2_decode_batch_real_a gpt2_decode_batch_real_b
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
 
 set(_gpt2_gen_needed

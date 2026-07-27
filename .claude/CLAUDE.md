@@ -155,7 +155,29 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   was 33.63M pre-MT16, 3.3×) / 15.05M dramsim3 (~10.0 tok/s — near the
                                  #   ~124 MB/token weight-streaming wall); 32-token projection ~369M cycles
                                  #   fixed. Step split matmul 83.7% -- the M-pad pause point CLEARED in
-                                 #   software; past the wall = batched streams or faster DRAM
+                                 #   software; past the wall = batched streams or faster DRAM.
+                                 #   BATCHED LOCKSTEP DECODE (project-plans/widely-weaving-wren.md):
+                                 #   gpt2_decode_batch.h holds run_decode_step_batched (B streams per
+                                 #   step, rows 0..B-1 of the already-M-padded staging buffers, one
+                                 #   stream-major KV copy each, B sequential attention_decode launches,
+                                 #   shared attn/rq param blocks) plus the shared DecodeBufs/DecodeModel/
+                                 #   append_kv_row descriptors; gpt2_decode_step.h is now its B=1 adapter
+                                 #   so the two cannot drift. gpt2_decode_prefill.h factors the real
+                                 #   prefill (weight prep / embed / 12 blocks + K/V harvest into a given
+                                 #   stream base / ln_f + narrow-M lm_head) shared by all three real
+                                 #   decode benches. gpt2_decode_batch_cc_bench (--batch B, --steps N,
+                                 #   --prefill-each, --json) runs three gates: real A (CTest
+                                 #   gpt2_decode_batch_real_a, --batch 16) every stream's per-step logits
+                                 #   row bit-exact vs decode_logits_i32.bin over all 50257 true-vocab
+                                 #   columns; real B (gpt2_decode_batch_real_b, --batch 2) stream 1 =
+                                 #   study prompt rotated by 32, gated stream-vs-solo (batch-1 re-run
+                                 #   from an independent post-prefill KV copy) with a stream0 != stream1
+                                 #   positive control; and the always-run synth CI (gpt2_decode_batch_synth
+                                 #   / _b4 / _w2, distinct prompts per stream) gating every stream against
+                                 #   the C++ golden AND its own batch-1 re-run, plus the B<tile pad-row
+                                 #   invariant. Prefill is MEMOIZED BY PROMPT (identical prompts prefill
+                                 #   once, then a host byte copy of the KV region; --prefill-each forces
+                                 #   genuine per-stream prefills and cross-checks the replication)
   attention_decode_cc/           # C (kernel_cc) variable-T single-row decode attention (decode Phase 2): one
                                  #   launch = one layer's all heads for the single new token, q.K dots over
                                  #   T_cur cached keys from the pinned KV cache, 2b softmax (no causal mask),

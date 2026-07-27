@@ -1,0 +1,424 @@
+// ============================================================================
+// gpt2_decode_batch.h — the BATCHED LOCKSTEP decode-step launch routine for the
+// GPT-2 autoregressive-decode benches (project-plans/widely-weaving-wren.md
+// § Phase 1). run_decode_step_batched() advances B independent token streams by
+// one position each, in one pass of the same fine-grained host launch chain the
+// single-stream routine drives (gpt2_decode_step.h, which now DELEGATES here at
+// B=1 so the two cannot drift).
+//
+// WHY THIS EXISTS. Post-MT16 every decode matmul already computes 16 A rows and
+// discards 15: the five per-step matmul launches (four projections + lm_head)
+// cost the same cycles and stream the same ~124 MB of weights for B=1 as for
+// B=16. Making rows 0..B-1 of the existing M-padded A-staging buffers real —
+// one stream's activation per row — buys B tokens per step for the matmul cost
+// of one. That is the whole lever; it needs no new hardware, no new kernel
+// source, and no new DRAM.
+//
+// LOCKSTEP ASSUMPTION (the v1 contract). All B streams sit at the SAME cache
+// position: one t_prev / t_cur pair drives the whole batch. Consequences the
+// implementation relies on:
+//   * `attn_params` / `rq_params` stay SINGLE SHARED blocks — their contents are
+//     per-LAYER constants, identical across streams under lockstep. (This is the
+//     one place continuous/ragged batching would break, hence its non-goal
+//     status in the plan's § Non-goals.)
+//   * `attention_decode` takes one T_cur for every stream, so v1 needs no
+//     per-stream length and no kernel change: it is B sequential launches, one
+//     per stream, of the UNMODIFIED kernel. (Phase 2 batches the kernel itself.)
+//
+// STREAM INDEPENDENCE (the correctness property, and the whole correctness
+// gate). Every stream computes batch-1 semantics over shared weights; there is
+// NO cross-stream math anywhere in this routine. Stream s reads and writes only
+// row s of every staging buffer and only its own KV-cache copy, so a batched
+// run's stream s must be bit-identical to a batch-1 run of the same prompt.
+//
+// ROW ADDRESSING. Every DecodeBufs field is already backed by a 64-row buffer in
+// both real (gpt2_prefill_layout.h regions at kT = 64) and synthetic mode, and
+// every one of them is dense row-major with pitch == its natural width. So
+// stream s's row in ANY buffer is simply `base + s * width * elem_bytes` — no
+// new allocation, no new region, no pitch table.
+//
+// PAD-ROW INVARIANT. The matmul A-staging buffers are M-padded (64 rows for the
+// classic build, of which the MT16 build reads 16). Rows B..63 are zeroed ONCE
+// at init by the caller and the B-row elementwise kernels never touch them —
+// their fixed-wave loops guard `row < ROWS` with ROWS == B. Pad rows are
+// therefore a CYCLE concern, not a correctness one: each matmul output row is
+// independent, so anything left in A rows >= B pollutes only C rows >= B, which
+// nobody reads.
+//
+// KV CACHE. Streams get contiguous copies of the single-stream per-layer map
+// (gpt2_decode_layout.h § STREAM-MAJOR EXTENSION). Bases come from the GENERIC
+// gpt2_kv_stream_base(...) helper driven by DecodeModel's geometry fields plus
+// layers.size(), NOT the fixed real-config wrappers — the synthetic-small config
+// has its own dims (2 layers, 2 heads) and its own bump-allocated base.
+//
+// SIDE-EFFECT CONTRACT. run_decode_step_batched is a pure function of
+// (fed_tokens, t_prev, t_cur) over a fixed buffer/weight/cache set. Its effects
+// are exactly:
+//   (1) overwrites rows 0..B-1 of the decode scratch/staging buffers,
+//   (2) appends each stream's fed-token K/V at cache position t_prev, all layers,
+//   (3) writes stream s's next-token int32 logits into bufs.lmC row s,
+//   (4) accumulates cycle-class counts into `agg`,
+// and it RETURNS the B argmax token ids over the true vocab (the next fed
+// tokens). A caller loops it by feeding the returned ids back with t_prev/t_cur
+// incremented. A launch failure sets gpt2_chain::g_failed — the routine does NOT
+// early-return (so the launch sequence is identical whether or not a stage
+// fails) and the caller MUST check the flag before trusting the returned ids.
+//
+// The optional `gate` callback fires ONCE PER STREAM PER STAGE with the stream
+// index, a golden key ("blk3.qkv", "h0.resid", "ln_f", "logits_i32", ...), the
+// device base of THAT STREAM's row, its element count, and element size in
+// bytes. The keys are exactly the single-stream keys — the decode benches match
+// on them.
+//
+// Header-only, C++17. Names live in namespace gpt2_decode_batch. Requires the
+// prefill chain (gpt2_prefill_chain.h) for do_launch/LayerRT/Agg/Cls.
+// ============================================================================
+#ifndef GPT2_DECODE_BATCH_H
+#define GPT2_DECODE_BATCH_H
+
+#include "gpu_sim/config.h"
+#include "gpu_sim/functional/functional_model.h"
+
+#include "attention_decode_params.h"
+#include "gpt2_decode_layout.h"
+#include "gpt2_prefill_chain.h"
+#include "requant_epilog_params.h"
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace gpt2_decode_batch {
+
+using namespace gpu_sim;
+using gpt2_chain::Agg;
+using gpt2_chain::Cls;
+using gpt2_chain::do_launch;
+using gpt2_chain::g_failed;
+using gpt2_chain::LayerRT;
+using gpt2_chain::Options;
+
+// Matmul A-padding. The A/C staging buffers stay 64 rows (== GPT-2 prefill T;
+// classic matmul_shared tiles M over that fixed grid). The MT16 launch path pads
+// M to 16 instead — same buffers, rows 0..15 read, rows 0..B-1 live — cutting
+// the padded-row array time ~3.7x per shape (all decode N are % 128, the MT16
+// 1x4-grid N_t; all K are % 64).
+constexpr uint32_t kMPad = 64u;
+constexpr uint32_t kMPadMt16 = 16u;
+
+// B = 16 is the batched-decode design point precisely BECAUSE it fills the MT16
+// narrow-M tile exactly: the tile computes kMPadMt16 rows regardless, so streams
+// beyond that row count would need the wider M=32/64 builds and stop being free.
+// The two constants live in different headers (the stream cap is dual-language,
+// the tile row count is host C++), so couple them here.
+static_assert(GPT2_DECODE_MAX_STREAMS <= kMPadMt16,
+              "GPT2_DECODE_MAX_STREAMS must fit the MM_MT16 A-tile row count "
+              "(kMPadMt16); a larger batch needs the M=32/64 matmul builds");
+
+// ---- buffers (reused prefill scratch) ---------------------------------------
+// All fields are 64-row buffers, dense row-major with pitch == the natural width
+// noted below. Rows 0..B-1 are the live per-stream activations; rows B..63 are
+// zeroed once at init and never written (see PAD-ROW INVARIANT above).
+struct DecodeBufs {
+    uint32_t emb_wte, emb_wpe;   // embedding operands: int16 [C] / int8 [C] per row
+    uint32_t resid_cur, resid1;  // int16 residual carries (pitch C)
+    uint32_t post_ln;            // int8 [64][C] LN staging (qkv/fc1/lm_head A)
+    uint32_t qkvC;               // int32 [64][QKV_N] qkv matmul C
+    uint32_t qkv;                // int8 [64][QKV_N] qkv rows (Q|K|V)
+    uint32_t ctx;                // int8 [64][C] ctx staging (proj A; attn output)
+    uint32_t projC;              // int32 [64][C] proj matmul C
+    uint32_t attn_out;           // int8 [64][C] proj requant rows
+    uint32_t fc1C;               // int32 [64][FF] fc1 matmul C
+    uint32_t gelu;               // int8 [64][FF] gelu staging (fc2 A)
+    uint32_t fc2C;               // int32 [64][C] fc2 matmul C
+    uint32_t mlp_out;            // int8 [64][C] fc2 requant rows
+    uint32_t lnf;                // int8 [64][C] ln_f staging (lm_head A)
+    uint32_t lmC;                // int32 [64][VOCAB_PAD] lm_head C (logits per row)
+    uint32_t attn_params, rq_params;  // SHARED across streams (lockstep, see above)
+};
+
+// ---- model-level constants (manifest-resolved by the caller) -----------------
+// The layer count is deliberately NOT a field: it is layers.size(), which is
+// unambiguous in both the real (12) and synthetic (2) configs and cannot drift
+// from the per-layer constant table the same call already carries.
+struct DecodeModel {
+    uint32_t AB;                 // artifact base (DRAM)
+    uint32_t wte_q_off, wpe_q_off;   // int8 embedding tables (byte offsets)
+    int32_t  emb_m16_1, emb_m16_2;   // resid_add16 embedding multipliers
+    uint32_t emb_s16;
+    uint32_t lm_wt;              // transposed lm_head weight base [C][VOCAB_PAD]
+    uint32_t lnf_mln, lnf_bq, lnf_s, lnf_eps;   // ln_f constants (DRAM bases/scalars)
+    uint32_t C, QKV_N, FF, vocab_pad, vocab_true, n_head, hd, t_max;
+    uint32_t kv_base;           // pinned KV cache base of STREAM 0
+};
+
+// ---- ELF bundles -------------------------------------------------------------
+// The three row-parameterized elementwise kernels, built for ONE row count via
+// their DEFINES (LN_TOKENS / RQ_ROWS / RA_ROWS). requant needs no width variant:
+// its column count is a runtime kernel arg, so the real-width RQ_ROWS=B ELFs
+// serve the synthetic width too.
+struct RowElfs {
+    std::string ln;        // layernorm_full   (LN_TOKENS = rows)
+    std::string rq_plain;  // requant_epilog_plain (RQ_ROWS = rows)
+    std::string rq_gelu;   // requant_epilog_gelu  (RQ_ROWS = rows)
+    std::string resid;     // resid_add16      (RA_ROWS = rows; also the embedding add)
+};
+
+// The ELF set for a batched decode step: the B-invariant matmul / attention
+// builds plus a row-count-keyed table of elementwise sets. Row counts are a
+// BUILD-TIME choice (one ELF per count), so an unbuilt B is a harness
+// configuration error, never a silent fallback to a differently-shaped kernel.
+struct BatchElfs {
+    std::string matmul;       // matmul_shared (classic, M padded to 64; fallback)
+    std::string matmul_mt16;  // MM_MT16 narrow-M build (4-warp launches, M padded
+                              // to 16). Empty -> classic `matmul` path.
+    std::string attn_decode;  // attention_decode (all heads, one layer, one stream)
+    std::map<uint32_t, RowElfs> row_elfs;  // keyed by built row count
+
+    const RowElfs& elfs_for_rows(uint32_t rows) const {
+        const auto it = row_elfs.find(rows);
+        if (it != row_elfs.end()) return it->second;
+        std::string built;
+        for (const auto& kv : row_elfs) {
+            built += (built.empty() ? "" : ", ") + std::to_string(kv.first);
+        }
+        throw std::invalid_argument(
+            "gpt2_decode_batch: no elementwise ELF set registered for a " +
+            std::to_string(rows) + "-row batch (registered row counts: " +
+            (built.empty() ? std::string("none") : built) +
+            "). Build the LN_TOKENS/RQ_ROWS/RA_ROWS=" + std::to_string(rows) +
+            " DEFINES combos and add them to BatchElfs::row_elfs.");
+    }
+};
+
+// gate(stream, key, device_base_of_that_stream_row, element_count, element_bytes)
+//   element_bytes: 1 = int8, 2 = int16, 4 = int32.
+using BatchStageGate = std::function<void(uint32_t stream, const std::string& key,
+                                          uint32_t base, uint32_t count, int elem_bytes)>;
+
+// Append one stream's fed-token K and V (from its just-computed int8 qkv row)
+// into that stream's KV cache at position `t` for one layer. The qkv row is
+// [Q(C)|K(C)|V(C)]; head h's K at cols C+64h, V at cols 2C+64h. `kv_base` is the
+// STREAM's cache base (gpt2_kv_stream_base), not the batch base.
+inline void append_kv_row(FlatMemory& mem, uint32_t qkv_row, uint32_t kv_base,
+                          uint32_t layer, uint32_t t, uint32_t n_head,
+                          uint32_t head_dim, uint32_t C, uint32_t t_max) {
+    const uint32_t kbase = gpt2_kv_k_base(kv_base, layer, n_head, head_dim, t_max);
+    const uint32_t vbase = gpt2_kv_v_base(kv_base, layer, n_head, head_dim, t_max);
+    for (uint32_t h = 0; h < n_head; ++h) {
+        const uint32_t off = gpt2_kv_row_offset(h, t, head_dim, t_max);
+        const uint32_t ksrc = qkv_row + 1u * C + h * head_dim;
+        const uint32_t vsrc = qkv_row + 2u * C + h * head_dim;
+        for (uint32_t di = 0; di < head_dim; ++di) {
+            mem.write8(kbase + off + di, mem.read8(ksrc + di));
+            mem.write8(vbase + off + di, mem.read8(vsrc + di));
+        }
+    }
+}
+
+// Run ONE batched lockstep decode step for `fed_tokens.size()` streams (all at
+// position t_prev, growing the cache to t_cur). Returns the per-stream argmax
+// token ids over the true vocab. See the header comment for the full contract.
+inline std::vector<uint32_t> run_decode_step_batched(
+    FunctionalModel& model, SimConfig& config, const Options& opt, const DecodeModel& M,
+    const std::vector<LayerRT>& layers, const DecodeBufs& b, const BatchElfs& e,
+    uint32_t t_prev, uint32_t t_cur, const std::vector<uint32_t>& fed_tokens,
+    const BatchStageGate& gate, Agg& agg) {
+    auto& mem = model.memory();
+    const uint32_t C = M.C, QKV_N = M.QKV_N, FF = M.FF;
+
+    const uint32_t n_stream = static_cast<uint32_t>(fed_tokens.size());
+    if (n_stream == 0u || n_stream > GPT2_DECODE_MAX_STREAMS) {
+        throw std::invalid_argument(
+            "run_decode_step_batched: batch size must be in [1, " +
+            std::to_string(GPT2_DECODE_MAX_STREAMS) + "]; got " + std::to_string(n_stream));
+    }
+    // Build-time row-count selection: one elementwise ELF set for THIS B.
+    const RowElfs& re = e.elfs_for_rows(n_stream);
+    const uint32_t n_layer = static_cast<uint32_t>(layers.size());
+
+    // Stream s's row in any staging buffer (every buffer is dense row-major).
+    auto row_of = [](uint32_t base, uint32_t s, uint32_t width, uint32_t elem_bytes) {
+        return base + s * width * elem_bytes;
+    };
+    // Base of stream s's whole KV cache (generic geometry: the synthetic config
+    // has its own dims and its own bump-allocated base).
+    auto kv_of = [&](uint32_t s) {
+        return gpt2_kv_stream_base(M.kv_base, s, n_layer, M.n_head, M.hd, M.t_max);
+    };
+    // Fire the stage gate once per stream, at that stream's row. `pitch` is the
+    // buffer's row width in elements; `count` is how many the gate compares
+    // (they differ only for the logits row: vocab_pad pitch, vocab_true count).
+    auto fire = [&](const std::string& key, uint32_t base, uint32_t pitch, uint32_t count,
+                    int elem_bytes) {
+        if (!gate) return;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            gate(s, key, row_of(base, s, pitch, static_cast<uint32_t>(elem_bytes)), count,
+                 elem_bytes);
+        }
+    };
+
+    auto write_rq = [&](uint32_t bias, uint32_t m, uint32_t gm) {
+        mem.write32(b.rq_params + RQ_PARAM_BIAS, bias);
+        mem.write32(b.rq_params + RQ_PARAM_M, m);
+        mem.write32(b.rq_params + RQ_PARAM_GELU_M, gm);
+    };
+
+    // Projection/lm_head launcher: the MT16 narrow-M build as a 4-warp launch
+    // (M pads to 16) when available and the warp grid supports it; classic M=64
+    // otherwise. INVARIANT IN B — this is the launch batching leaves untouched,
+    // and the reason batching is free for the matmul class.
+    const bool mt16 = !e.matmul_mt16.empty() && opt.num_warps >= 4u;
+    const std::string& mm_elf = mt16 ? e.matmul_mt16 : e.matmul;
+    const uint32_t m_pad = mt16 ? kMPadMt16 : kMPad;
+    auto do_matmul = [&](uint32_t a, uint32_t w, uint32_t c_buf, uint32_t n, uint32_t k,
+                         const char* stage) {
+        const uint32_t chain_warps = config.num_warps;
+        if (mt16) config.num_warps = 4u;
+        do_launch(model, config, mm_elf, {a, w, c_buf, m_pad, n, k},
+                  opt.max_cycles, Cls::Matmul, agg, stage);
+        config.num_warps = chain_warps;
+    };
+
+    // ---- embedding: host-gather wte_q[fed_s] (i16) + wpe_q[t_prev] (i8) into
+    // rows 0..B-1, then ONE B-row resid_add16 == h.resid. wpe is position-only,
+    // so under lockstep every stream gathers the SAME wpe row. ----------------
+    {
+        const uint32_t wpe_row = M.AB + M.wpe_q_off + t_prev * C;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const uint32_t wte_row = M.AB + M.wte_q_off + fed_tokens[s] * C;
+            const uint32_t dst_wte = row_of(b.emb_wte, s, C, 2u);
+            const uint32_t dst_wpe = row_of(b.emb_wpe, s, C, 1u);
+            for (uint32_t ci = 0; ci < C; ++ci) {
+                const int8_t w = static_cast<int8_t>(mem.read8(wte_row + ci));
+                mem.write16(dst_wte + ci * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
+                mem.write8(dst_wpe + ci, mem.read8(wpe_row + ci));
+            }
+        }
+        do_launch(model, config, re.resid,
+                  {b.emb_wte, b.emb_wpe, b.resid_cur, static_cast<uint32_t>(M.emb_m16_1),
+                   static_cast<uint32_t>(M.emb_m16_2), M.emb_s16},
+                  opt.max_cycles, Cls::Resid, agg, "emb");
+        fire("h0.resid", b.resid_cur, C, C, 2);
+    }
+
+    // ---- transformer blocks -------------------------------------------------
+    for (uint32_t L = 0; L < n_layer; ++L) {
+        const LayerRT& lr = layers[L];
+        const std::string p = "blk" + std::to_string(L) + ".";
+
+        // ln1: resid_cur(i16) -> post_ln rows 0..B-1 (i8)
+        do_launch(model, config, re.ln,
+                  {b.resid_cur, b.post_ln, lr.ln1_mln, lr.ln1_bq, lr.ln1_s, lr.ln1_eps},
+                  opt.max_cycles, Cls::LN, agg, "ln1");
+        fire(p + "post_ln1", b.post_ln, C, C, 1);
+
+        // qkv matmul (B-invariant): post_ln . qkvW -> qkvC(i32); B-row requant
+        do_matmul(b.post_ln, lr.qkv_wt, b.qkvC, QKV_N, C, "qkv matmul");
+        write_rq(lr.qkv_bias, lr.qkv_m, 0);
+        do_launch(model, config, re.rq_plain, {b.qkvC, b.qkv, b.rq_params, QKV_N, lr.qkv_s, 0},
+                  opt.max_cycles, Cls::Epilog, agg, "qkv requant");
+        fire(p + "qkv", b.qkv, QKV_N, QKV_N, 1);
+
+        // append each stream's fed-token K/V (this layer) at cache position t_prev
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            append_kv_row(mem, row_of(b.qkv, s, QKV_N, 1u), kv_of(s), L, t_prev, M.n_head,
+                          M.hd, C, M.t_max);
+        }
+
+        // attention_decode (all heads, this layer): B SEQUENTIAL launches of the
+        // unmodified per-stream kernel. The param block is shared — its contents
+        // are per-layer constants, identical across streams under lockstep.
+        mem.write32(b.attn_params + AD_PARAM_SCORE_M, static_cast<uint32_t>(lr.score_m));
+        mem.write32(b.attn_params + AD_PARAM_SCORE_S, lr.score_s);
+        mem.write32(b.attn_params + AD_PARAM_CX_S, lr.ctx_s);
+        mem.write32(b.attn_params + AD_PARAM_CX_M_BASE, lr.ctx_m);
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const uint32_t kv_s = kv_of(s);
+            const uint32_t kbase = gpt2_kv_k_base(kv_s, L, M.n_head, M.hd, M.t_max);
+            const uint32_t vbase = gpt2_kv_v_base(kv_s, L, M.n_head, M.hd, M.t_max);
+            do_launch(model, config, e.attn_decode,
+                      {row_of(b.qkv, s, QKV_N, 1u), kbase, vbase, row_of(b.ctx, s, C, 1u),
+                       b.attn_params, t_cur},
+                      opt.max_cycles, Cls::Attention, agg, "attention_decode");
+        }
+        fire(p + "ctx", b.ctx, C, C, 1);
+
+        // proj matmul (B-invariant): ctx . projW -> projC(i32); B-row requant
+        do_matmul(b.ctx, lr.proj_wt, b.projC, C, C, "proj matmul");
+        write_rq(lr.proj_bias, lr.proj_m, 0);
+        do_launch(model, config, re.rq_plain, {b.projC, b.attn_out, b.rq_params, C, lr.proj_s, 0},
+                  opt.max_cycles, Cls::Epilog, agg, "proj requant");
+        fire(p + "attn_out", b.attn_out, C, C, 1);
+
+        // resid add 1: resid_cur + attn_out -> resid1(i16)
+        do_launch(model, config, re.resid,
+                  {b.resid_cur, b.attn_out, b.resid1, static_cast<uint32_t>(lr.resid1_m16h),
+                   static_cast<uint32_t>(lr.resid1_m16a), lr.resid1_s16},
+                  opt.max_cycles, Cls::Resid, agg, "resid1");
+        fire(p + "resid1", b.resid1, C, C, 2);
+
+        // ln2: resid1(i16) -> post_ln rows 0..B-1 (i8)
+        do_launch(model, config, re.ln,
+                  {b.resid1, b.post_ln, lr.ln2_mln, lr.ln2_bq, lr.ln2_s, lr.ln2_eps},
+                  opt.max_cycles, Cls::LN, agg, "ln2");
+        fire(p + "post_ln2", b.post_ln, C, C, 1);
+
+        // fc1 matmul (B-invariant): post_ln . fc1W -> fc1C(i32); B-row GELU requant
+        do_matmul(b.post_ln, lr.fc1_wt, b.fc1C, FF, C, "fc1 matmul");
+        write_rq(lr.fc1_bias, lr.fc1_m, lr.gelu_m);
+        {
+            const uint32_t shifts = lr.fc1_s | (lr.gelu_s << 16);
+            do_launch(model, config, re.rq_gelu, {b.fc1C, b.gelu, b.rq_params, FF, shifts, 0},
+                      opt.max_cycles, Cls::Epilog, agg, "fc1 gelu");
+        }
+        fire(p + "gelu", b.gelu, FF, FF, 1);
+
+        // fc2 matmul (B-invariant): gelu . fc2W -> fc2C(i32); B-row requant
+        do_matmul(b.gelu, lr.fc2_wt, b.fc2C, C, FF, "fc2 matmul");
+        write_rq(lr.fc2_bias, lr.fc2_m, 0);
+        do_launch(model, config, re.rq_plain, {b.fc2C, b.mlp_out, b.rq_params, C, lr.fc2_s, 0},
+                  opt.max_cycles, Cls::Epilog, agg, "fc2 requant");
+        fire(p + "mlp_out", b.mlp_out, C, C, 1);
+
+        // resid add 2: resid1 + mlp_out -> resid_cur(i16) [next layer input]
+        do_launch(model, config, re.resid,
+                  {b.resid1, b.mlp_out, b.resid_cur, static_cast<uint32_t>(lr.resid2_m16h),
+                   static_cast<uint32_t>(lr.resid2_m16a), lr.resid2_s16},
+                  opt.max_cycles, Cls::Resid, agg, "resid2");
+        fire(p + "resid2", b.resid_cur, C, C, 2);
+    }
+
+    // ---- ln_f + lm_head ----------------------------------------------------
+    do_launch(model, config, re.ln,
+              {b.resid_cur, b.lnf, M.lnf_mln, M.lnf_bq, M.lnf_s, M.lnf_eps},
+              opt.max_cycles, Cls::LN, agg, "ln_f");
+    fire("ln_f", b.lnf, C, C, 1);
+
+    // lm_head matmul (N=vocab_pad, K=C, NO requant): raw int32 logits, row per
+    // stream. B-invariant like the projections — at B = 16 all 16 tile rows are
+    // finally meaningful.
+    do_matmul(b.lnf, M.lm_wt, b.lmC, M.vocab_pad, C, "lm_head");
+    fire("logits_i32", b.lmC, M.vocab_pad, M.vocab_true, 4);
+
+    // ---- per-stream argmax over the TRUE vocab (pad columns excluded) -------
+    std::vector<uint32_t> ids(n_stream, 0u);
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const uint32_t base = row_of(b.lmC, s, M.vocab_pad, 4u);
+        int32_t best = INT32_MIN;
+        uint32_t best_id = 0;
+        for (uint32_t v = 0; v < M.vocab_true; ++v) {
+            const int32_t got = static_cast<int32_t>(mem.read32(base + v * 4u));
+            if (got > best) { best = got; best_id = v; }
+        }
+        ids[s] = best_id;
+    }
+    return ids;
+}
+
+}  // namespace gpt2_decode_batch
+
+#endif  // GPT2_DECODE_BATCH_H

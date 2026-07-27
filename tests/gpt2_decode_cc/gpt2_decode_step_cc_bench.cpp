@@ -58,6 +58,7 @@
 #include "gpt2_manifest.h"
 #include "gpt2_layer_consts.h"
 #include "gpt2_prefill_layout.h"
+#include "gpt2_decode_prefill.h"   // shared real-weight prefill (weights, embed, blocks, head)
 #endif
 
 #ifndef LAYERNORM_FULL_ELF
@@ -178,31 +179,11 @@ int run_step(const Options& opt) {
 
     // ---- weight prep (12 layers + lm_head, one-time HPS-DMA analog) ---------
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
-    for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {
-        const auto& c = kLayer[Lr];
-        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, layer_qkv_wt(Lr), mem);
-        load_weight_transposed(bin, c.proj_wq_off, kC, kC, layer_proj_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, layer_fc1_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, layer_fc2_wt(Lr), mem);
-    }
-    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, kLmWt, mem);
+    gpt2_decode_prefill::prep_weights(mem, bin);
 
     // ---- prefill launch 0: embedding gather + requant via resid_add16 ------
-    for (uint32_t t = 0; t < kT; ++t) {
-        const uint32_t id = static_cast<uint32_t>(tokens[t]);
-        const uint32_t wte_row = AB + GPT2_wte_q_OFF + id * kC;
-        const uint32_t wpe_row = AB + GPT2_wpe_q_OFF + t * kC;
-        for (uint32_t ci = 0; ci < kC; ++ci) {
-            const int8_t w = static_cast<int8_t>(mem.read8(wte_row + ci));
-            mem.write16(kEmbWte + (t * kC + ci) * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
-            mem.write8(kEmbWpe + t * kC + ci, mem.read8(wpe_row + ci));
-        }
-    }
     Agg prefill;
-    if (!do_launch(model, config, RESID_ADD16_ELF,
-                   {kEmbWte, kEmbWpe, kResidCur, static_cast<uint32_t>(GPT2_emb_M16_1),
-                    static_cast<uint32_t>(GPT2_emb_M16_2), GPT2_emb_s16},
-                   opt.max_cycles, Cls::Resid, prefill, "prefill embedding")) {
+    if (!gpt2_decode_prefill::embed_prompt(model, config, opt, tokens, prefill)) {
         return kExitIncomplete;
     }
     if (compare_region<int16_t>(model, kResidCur, g_h0, kT * kC, "prefill h0.resid") != 0) {
@@ -211,67 +192,18 @@ int run_step(const Options& opt) {
     }
 
     // ---- prefill 12-layer chain (WITH K/V harvest) -------------------------
-    const BlockDims dims{kC, kQkvN, kFF, kT, kNHead, kHD};
-    const BlockBufs bufs{kResidCur, kResid1, kPostLn, kQkvC, kQkv, kQHead, kKHead,
-                         kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
-                         kFc2C, kMlpOut, kAttnParams, kRqParams};
-    const MatmulElfs mm = matmul_elfs(opt);
-    const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, mm.shared,
-                         REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
-                         mm.fused_plain, mm.fused_gelu, mm.fused_resid};
-
-    std::vector<LayerRT> layers(kNLayer);
-    for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {
-        const auto& c = kLayer[Lr];
-        layers[Lr] = LayerRT{
-            AB + c.ln1_mln_off, AB + c.ln1_bq_off, c.ln1_s, c.ln1_eps_ssq,
-            layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
-            c.score_m, c.score_s, c.ctx_s, AB + c.ctx_m_off,
-            layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
-            c.resid1_m16h, c.resid1_m16a, c.resid1_s16,
-            AB + c.ln2_mln_off, AB + c.ln2_bq_off, c.ln2_s, c.ln2_eps_ssq,
-            layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
-            AB + c.gelu_m_off, c.gelu_s,
-            layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
-            c.resid2_m16h, c.resid2_m16a, c.resid2_s16,
-        };
-        run_block(model, config, opt, dims, bufs, elfs, layers[Lr], prefill, [&]() {
-            // Harvest this layer's prompt K/V (positions 0..63) into the pinned
-            // cache — the same append the decode step uses, one row per position.
-            for (uint32_t t = 0; t < kT; ++t) {
-                append_kv_row(mem, kQkv + t * kQkvN, GPT2_KV_BASE, Lr, t, kNHead, kHD, kC,
-                              GPT2_DECODE_T_MAX);
-            }
-        });
-        if (g_failed) { std::cerr << "  prefill layer " << Lr << " failed\n"; return kExitIncomplete; }
+    const std::vector<LayerRT> layers = gpt2_decode_prefill::build_layers(AB);
+    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, GPT2_KV_BASE, prefill)) {
+        return kExitIncomplete;
     }
 
     // ---- prefill ln_f + lm_head + argmax cross-check -----------------------
-    do_launch(model, config, LAYERNORM_FULL_ELF,
-              {kResidCur, kLnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
-               GPT2_lnf_s, GPT2_lnf_eps_ssq},
-              opt.max_cycles, Cls::LN, prefill, "prefill ln_f");
-    if (g_failed) return kExitIncomplete;
-    // Narrow-M lm_head (the flagship prefill bench's override): only the LAST
-    // token's logits row is consumed, so at nw >= 4 run the MM_MT16 build as a
-    // 4-warp launch over the last 16 ln_f rows (M pads to 16, not 64).
-    const bool narrow_lm = opt.num_warps >= 4u;
-    const uint32_t lm_m = narrow_lm ? 16u : kT;
-    const uint32_t lm_a = kLnf + (kT - lm_m) * kC;
-    const uint32_t chain_warps = config.num_warps;
-    if (narrow_lm) config.num_warps = 4u;
-    do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
-              {lm_a, kLmWt, kLmC, lm_m, kVocabPad, kC},
-              opt.max_cycles, Cls::Matmul, prefill, "prefill lm_head");
-    config.num_warps = chain_warps;
-    if (g_failed) return kExitIncomplete;
+    uint32_t logits_row = 0;
+    if (!gpt2_decode_prefill::run_head(model, config, opt, prefill, logits_row)) {
+        return kExitIncomplete;
+    }
     {
-        const uint32_t last_row = (lm_m - 1u) * kVocabPad;
-        int32_t best = INT32_MIN; uint32_t best_id = 0;
-        for (uint32_t v = 0; v < kVocabTrue; ++v) {
-            const int32_t got = static_cast<int32_t>(mem.read32(kLmC + (last_row + v) * 4u));
-            if (got > best) { best = got; best_id = v; }
-        }
+        const uint32_t best_id = gpt2_decode_prefill::argmax_true_vocab(mem, logits_row);
         std::cout << "  prefill argmax = " << best_id << " (expected fed token " << fed_token << ")\n";
         if (best_id != fed_token) {
             std::cerr << "  prefill argmax " << best_id << " != fed token " << fed_token << "\n";

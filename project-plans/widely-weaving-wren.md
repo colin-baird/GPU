@@ -194,6 +194,93 @@ weights/goldens). *Gate:* all independence gates bit-exact; perf snapshot
 (cycles/step, cycles/token, class split) recorded here. *Expectation to check:*
 step ≈ 8.48M + B×0.69M + elementwise(B) ≈ 21–22M at B=16 (~1.35M/token).
 
+### Phase 1 results (2026-07-26) — COMPLETE, all gates bit-exact
+
+**What shipped.** Phase 1A put the lockstep step routine in
+`tests/gpt2_decode_cc/gpt2_decode_batch.h` (`run_decode_step_batched`) with
+`gpt2_decode_step.h` reduced to its B=1 adapter — proven by the B=1 measurement
+below being *cycle-identical* (10,107,715) to `gpt2_decode_step_cc_bench`.
+Phase 1B added the bench `tests/gpt2_decode_cc/gpt2_decode_batch_cc_bench.cpp`
+(`--batch B`, `--steps N`, `--prefill-each`, `--json`), registered the synth arm
+in `tests/run_workload_benchmarks.sh`, and factored the real-weight prefill that
+all three decode benches share into `tests/gpt2_decode_cc/gpt2_decode_prefill.h`
+(weight prep / embedding / 12 blocks with K/V harvest into a caller-supplied
+stream base / ln_f + narrow-M lm_head). ZERO new kernels, zero hardware change.
+
+**Gates — all bit-exact.**
+
+| Gate | Configuration | Result |
+|---|---|---|
+| Real A (identical prompts) | `--real --batch 16 --steps 2` | all 16 streams x 2 steps bit-exact vs `decode_logits_i32.bin` over the full 50,257-column true vocab; every argmax == `decode_tokens_i32.bin`. Wall clock 2m18s |
+| Real B (spot independence) | `--real --batch 2 --steps 2` | stream 1 (study prompt rotated by 32) bit-exact vs its batch-1 solo re-run from an independent post-prefill KV copy; positive control confirms streams 0 and 1 DIFFER (argmax 262 vs 2479); stream 0 gated against the golden as in A. Wall clock 3m10s |
+| Synth CI (always-run) | B in {1,2,4}, distinct prompts | every stream's prefill + per-step logits row and id bit-exact vs the `gpt2_stage_goldens.h` C++ golden AND vs its own batch-1 re-run; positive control confirms the streams differ |
+| Pad-row (Risk #2) | every B < 16 | rows B..63 of `post_ln`/`ctx`/`gelu`/`ln_f` are 0 nonzero bytes after the last step, real and synth |
+| Memoization | `--real --batch 4 --steps 1 --prefill-each` | 4 genuine prefills of the same prompt produce BYTE-IDENTICAL KV snapshots (0 differing), and the resulting decode step is cycle-identical to the memoized B=4 run (12,546,720 both ways). Run at B=4, not B=2, because B=2 is reserved for gate B's distinct prompts. 4m40s vs 1m25s memoized |
+
+**Perf snapshot (fixed backend, 8 warps, `--steps 1`, T_cur = 65).** Cycles.
+
+| B | step cycles | cycles/token | aggregate tok/s | matmul | attention | epilog | LN | resid |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 10,107,715 | 10,107,715 | 14.8 | 8,465,604 | 686,929 | 594,040 | 236,919 | 124,223 |
+| 2 | 10,949,058 | 5,474,529 | 27.4 | 8,465,604 | 1,377,726 | 662,004 | 286,794 | 156,930 |
+| 4 | 12,546,720 | 3,136,680 | 47.8 | 8,465,604 | 2,767,154 | 776,384 | 338,976 | 198,602 |
+| 8 | 16,022,777 | 2,002,847 | 74.9 | 8,465,604 | 5,529,947 | 1,256,611 | 472,587 | 298,028 |
+| 16 | 23,427,535 | 1,464,221 | **102.4** | 8,465,604 | 11,071,757 | 2,440,327 | 892,356 | 557,491 |
+
+**Against the expectations, honestly.**
+
+- **matmul 8.48M/step invariant in B: CONFIRMED, exactly.** 8,465,604 cycles at
+  every B from 1 to 16 — the same five launches, bit-for-bit the same schedule.
+  This is the whole lever and it holds.
+- **attention ~0.69M per stream per step: CONFIRMED.** 686,929 / 688,863 /
+  691,789 / 691,243 / 691,985 per stream at B = 1/2/4/8/16. It is the dominant
+  class from B=8 on (47.3% at B=16), exactly as the plan predicted — Phase 2's
+  batched attention kernel is the indicated next step.
+- **Step ~21–22M at B=16: MISSED by ~7% — measured 23.43M.** The gap is
+  entirely the elementwise classes: the plan estimated ~1.5–2M at B=16, the
+  measurement is **3.89M** (epilog 2.44M + LN 0.89M + resid 0.56M). Elementwise
+  grows ~4.1x from B=1 to B=16 (0.96M -> 3.89M) — sublinear in B, but not
+  nearly as flat as the estimate assumed.
+- **~110 aggregate tok/s at B=16: MISSED — measured 102.4 tok/s** (1.464M
+  cycles/token), a **6.9x** speedup over the 14.8 tok/s batch-1 baseline rather
+  than the projected ~7.5x. Per-stream step latency grows 2.32x (10.11M ->
+  23.43M), close to the projected ~2.1x.
+- Phase 1A's scratch B=2 probe (10.95M) reproduces exactly (10,949,058 at
+  `--steps 1`; 10,954,846 averaged over two steps as T_cur grows).
+
+**Prefill memoization (and why it is not a correctness shortcut).** Prefill is
+per-stream and sequential, so gate A at B=16 would cost 16 x 43.76M cycles.
+A given token sequence is instead prefilled ONCE and later identical-prompt
+streams get that stream's KV region replicated by a host byte copy plus the
+prefill argmax. That pair is the ENTIRE carry from prefill into the step loop
+(the step's first act is to overwrite the residual rows from the fed-token
+embedding), the gates are all on the DECODE steps, gate B still runs two genuine
+independent prefills, and `--prefill-each` both disables the memoization and
+cross-checks that same-prompt caches come out byte-identical. Gate A's wall
+clock with memoization is 2m18s; without it, ~17 minutes.
+
+**CTest.** Five new entries — `gpt2_decode_batch_synth` (B=2),
+`gpt2_decode_batch_synth_b4` (B=4), `gpt2_decode_batch_synth_w2` (the
+adversarial 2-warp variant: d_model 128 tiles the matmul warp grid at {1,2,4,8}
+but NOT 3, and 2 warps also drops the decode matmuls off the MM_MT16 4-warp path
+onto the classic M=64 build), plus `gpt2_decode_batch_real_a` / `_real_b`
+(SKIP 77, TIMEOUT 3600, both at `--steps 2` per Risk #5). Full suite
+**167/167 pass** (162 before + 5), including every pre-existing real prefill/
+decode gate after the `gpt2_decode_prefill.h` extraction; real_a 151s, real_b
+197s, whole suite 5m37s at `-j3`.
+
+**Standing observations for Phase 2/3.**
+
+1. Attention is now the top class (47.3% at B=16) and is pure per-stream launch
+   serialization — the Phase-2 batched `attention_decode` is the indicated work,
+   and its ceiling is large (11.07M of a 23.43M step).
+2. The elementwise overshoot above is the second item: 3.89M/step at B=16, of
+   which the epilog (requant) class is 2.44M. Worth a look before assuming
+   Phase 2 alone reaches ~150 tok/s.
+3. The B=2 solo re-run costs 10,107,697 cycles vs the B=1 batched step's
+   10,107,715 — an 18-cycle delta from the solo run addressing a different KV
+   stream slot (different L1 set mapping), not from any batching effect.
+
 **Phase 2 — batched attention kernel (the one new device-code piece;
 conditional on the Phase-1 profile, which is expected to show attention
 ~50%).** `attention_decode` variant: one launch = one layer × all heads × all

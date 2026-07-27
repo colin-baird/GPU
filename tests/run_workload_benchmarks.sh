@@ -107,6 +107,7 @@ benchmark_specs=(
     "resid_add16_cc:tests/resid_add16_cc/resid_add16_cc_bench"
     "gpt2_prefill_cc:tests/gpt2_prefill_cc/gpt2_prefill_cc_bench"
     "gpt2_decode_gen_cc:tests/gpt2_decode_cc/gpt2_decode_gen_cc_bench"
+    "gpt2_decode_batch_cc:tests/gpt2_decode_cc/gpt2_decode_batch_cc_bench"
     # --- reference (hand-written .S baselines) ---
     "matmul:tests/matmul/matmul_bench"
     "matmul_shared:tests/matmul_shared/matmul_shared_bench"
