@@ -7,10 +7,15 @@
 //
 //   * elementwise stages use the single-token (t1) kernel variants
 //     (layernorm_full_t1 / resid_add16_t1 / requant_epilog_{plain,gelu}_t1),
-//   * the four projections + lm_head reuse matmul_shared UNCHANGED with M padded
-//     to 64 (the Phase-2 decision): the live activation is row 0 of a 64-row
-//     A-staging buffer (rows 1..63 zeroed once at init, see the bench), and only
-//     C row 0 is consumed by the following t1 requant / argmax,
+//   * the four projections + lm_head run the MM_MT16 narrow-M matmul_shared
+//     build as 4-WARP launches with M padded to 16 (the 2026-07 bottleneck
+//     audit: decode matmuls are array-bound on padded rows post-copy-engine,
+//     so M 64 -> 16 is ~3.7x per shape — the same override the prefill bench
+//     ships for its lm_head). The live activation is row 0 of a 64-row
+//     A-staging buffer (rows 1..63 zeroed once at init, see the bench; MT16
+//     reads rows 0..15), and only C row 0 is consumed by the following t1
+//     requant / argmax. When the MT16 ELF is absent or num_warps < 4 (the
+//     w2 adversarial CI variant), the classic M=64 path is preserved,
 //   * attention is the variable-T single-row `attention_decode` kernel reading
 //     the pinned KV cache (K/V of positions 0..T_cur-1) — the caller must have
 //     appended positions < t_prev already (prefill harvest) and this routine
@@ -64,11 +69,13 @@ using gpt2_chain::Options;
 // ---- ELF bundle for the decode step (t1 elementwise + matmul + attn_decode) --
 struct DecodeElfs {
     std::string ln_t1;        // layernorm_full_t1 (single-token LayerNorm)
-    std::string matmul;       // matmul_shared (UNCHANGED, M padded to 64)
+    std::string matmul;       // matmul_shared (classic, M padded to 64; fallback)
     std::string rq_plain_t1;  // requant_epilog_plain_t1
     std::string rq_gelu_t1;   // requant_epilog_gelu_t1
     std::string resid_t1;     // resid_add16_t1 (also drives the embedding add)
     std::string attn_decode;  // attention_decode (all heads, this layer, T_cur)
+    std::string matmul_mt16;  // MM_MT16 narrow-M build (4-warp launches, M
+                              // padded to 16). Empty -> classic `matmul` path.
 };
 
 // ---- buffers (reused prefill scratch). All matmul-A buffers are [64][K] with
@@ -104,9 +111,13 @@ struct DecodeModel {
     uint32_t kv_base;           // pinned KV cache base
 };
 
-// Matmul A-padding: matmul_shared tiles M at {1,2,3,4,8} warps over a fixed
-// 64-row grid (== GPT-2 prefill T); decode pads M to 64 with only row 0 live.
+// Matmul A-padding. The A/C staging buffers stay 64 rows (== GPT-2 prefill T;
+// classic matmul_shared tiles M over that fixed grid). The MT16 launch path
+// pads M to 16 instead — same buffers, rows 0..15 read, row 0 live — cutting
+// the padded-row array time ~3.7x per shape (all decode N are % 128, the MT16
+// 1x4-grid N_t; all K are % 64).
 constexpr uint32_t kMPad = 64u;
+constexpr uint32_t kMPadMt16 = 16u;
 
 // gate(key, device_base_of_row0, element_count, element_bytes)
 //   element_bytes: 1 = int8, 2 = int16, 4 = int32.
@@ -150,6 +161,21 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
         mem.write32(b.rq_params + RQ_PARAM_GELU_M, gm);
     };
 
+    // Projection/lm_head launcher: the MT16 narrow-M build as a 4-warp launch
+    // (M pads to 16) when available and the warp grid supports it; classic
+    // M=64 otherwise (mirrors the prefill bench's lm_head override).
+    const bool mt16 = !e.matmul_mt16.empty() && opt.num_warps >= 4u;
+    const std::string& mm_elf = mt16 ? e.matmul_mt16 : e.matmul;
+    const uint32_t m_pad = mt16 ? kMPadMt16 : kMPad;
+    auto do_matmul = [&](uint32_t a, uint32_t w, uint32_t c_buf, uint32_t n, uint32_t k,
+                         const char* stage) {
+        const uint32_t chain_warps = config.num_warps;
+        if (mt16) config.num_warps = 4u;
+        do_launch(model, config, mm_elf, {a, w, c_buf, m_pad, n, k},
+                  opt.max_cycles, Cls::Matmul, agg, stage);
+        config.num_warps = chain_warps;
+    };
+
     // ---- embedding: host-gather wte_q[fed] (i16) + wpe_q[t_prev] (i8), then
     // resid_add16_t1 == h.resid (the fed token's embedding row). --------------
     {
@@ -178,9 +204,8 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
                   opt.max_cycles, Cls::LN, agg, "ln1");
         if (gate) gate(p + "post_ln1", b.post_ln, C, 1);
 
-        // qkv matmul (M64): post_ln . qkvW -> qkvC(i32); requant_t1 -> qkv row 0
-        do_launch(model, config, e.matmul, {b.post_ln, lr.qkv_wt, b.qkvC, kMPad, QKV_N, C},
-                  opt.max_cycles, Cls::Matmul, agg, "qkv matmul");
+        // qkv matmul: post_ln . qkvW -> qkvC(i32); requant_t1 -> qkv row 0
+        do_matmul(b.post_ln, lr.qkv_wt, b.qkvC, QKV_N, C, "qkv matmul");
         write_rq(lr.qkv_bias, lr.qkv_m, 0);
         do_launch(model, config, e.rq_plain_t1, {b.qkvC, b.qkv, b.rq_params, QKV_N, lr.qkv_s, 0},
                   opt.max_cycles, Cls::Epilog, agg, "qkv requant");
@@ -201,9 +226,8 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
                   opt.max_cycles, Cls::Attention, agg, "attention_decode");
         if (gate) gate(p + "ctx", b.ctx, C, 1);
 
-        // proj matmul (M64): ctx . projW -> projC(i32); requant_t1 -> attn_out row 0
-        do_launch(model, config, e.matmul, {b.ctx, lr.proj_wt, b.projC, kMPad, C, C},
-                  opt.max_cycles, Cls::Matmul, agg, "proj matmul");
+        // proj matmul: ctx . projW -> projC(i32); requant_t1 -> attn_out row 0
+        do_matmul(b.ctx, lr.proj_wt, b.projC, C, C, "proj matmul");
         write_rq(lr.proj_bias, lr.proj_m, 0);
         do_launch(model, config, e.rq_plain_t1, {b.projC, b.attn_out, b.rq_params, C, lr.proj_s, 0},
                   opt.max_cycles, Cls::Epilog, agg, "proj requant");
@@ -222,9 +246,8 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
                   opt.max_cycles, Cls::LN, agg, "ln2");
         if (gate) gate(p + "post_ln2", b.post_ln, C, 1);
 
-        // fc1 matmul (M64): post_ln . fc1W -> fc1C(i32); gelu requant_t1 -> gelu row 0
-        do_launch(model, config, e.matmul, {b.post_ln, lr.fc1_wt, b.fc1C, kMPad, FF, C},
-                  opt.max_cycles, Cls::Matmul, agg, "fc1 matmul");
+        // fc1 matmul: post_ln . fc1W -> fc1C(i32); gelu requant_t1 -> gelu row 0
+        do_matmul(b.post_ln, lr.fc1_wt, b.fc1C, FF, C, "fc1 matmul");
         write_rq(lr.fc1_bias, lr.fc1_m, lr.gelu_m);
         {
             const uint32_t shifts = lr.fc1_s | (lr.gelu_s << 16);
@@ -233,9 +256,8 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
         }
         if (gate) gate(p + "gelu", b.gelu, FF, 1);
 
-        // fc2 matmul (M64): gelu . fc2W -> fc2C(i32); requant_t1 -> mlp_out row 0
-        do_launch(model, config, e.matmul, {b.gelu, lr.fc2_wt, b.fc2C, kMPad, C, FF},
-                  opt.max_cycles, Cls::Matmul, agg, "fc2 matmul");
+        // fc2 matmul: gelu . fc2W -> fc2C(i32); requant_t1 -> mlp_out row 0
+        do_matmul(b.gelu, lr.fc2_wt, b.fc2C, C, FF, "fc2 matmul");
         write_rq(lr.fc2_bias, lr.fc2_m, 0);
         do_launch(model, config, e.rq_plain_t1, {b.fc2C, b.mlp_out, b.rq_params, C, lr.fc2_s, 0},
                   opt.max_cycles, Cls::Epilog, agg, "fc2 requant");
@@ -255,9 +277,8 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
               opt.max_cycles, Cls::LN, agg, "ln_f");
     if (gate) gate("ln_f", b.lnf, C, 1);
 
-    // lm_head matmul (M64, N=vocab_pad, K=C, NO requant): raw int32 logits at row 0
-    do_launch(model, config, e.matmul, {b.lnf, M.lm_wt, b.lmC, kMPad, M.vocab_pad, C},
-              opt.max_cycles, Cls::Matmul, agg, "lm_head");
+    // lm_head matmul (N=vocab_pad, K=C, NO requant): raw int32 logits at row 0
+    do_matmul(b.lnf, M.lm_wt, b.lmC, M.vocab_pad, C, "lm_head");
     if (gate) gate("logits_i32", b.lmC, M.vocab_true, 4);
 
     // argmax over the TRUE vocab (row 0; pad columns excluded).

@@ -78,6 +78,9 @@
 #ifndef MATMUL_SHARED_ELF
 #define MATMUL_SHARED_ELF "matmul_shared_cc_kernel.elf"
 #endif
+#ifndef MATMUL_MT16_ELF
+#define MATMUL_MT16_ELF "matmul_shared_mt16_cc_kernel.elf"
+#endif
 #ifndef REQUANT_PLAIN_ELF
 #define REQUANT_PLAIN_ELF "requant_epilog_plain_cc_kernel.elf"
 #endif
@@ -351,7 +354,8 @@ int run_real(const Options& opt, uint32_t steps) {
                         kCtx, kProjC, kAttnOut, kFc1C, kGelu, kFc2C, kMlpOut, kLnf,
                         kLmC, kAttnParams, kRqParams};
     const DecodeElfs de{LAYERNORM_FULL_T1_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_T1_ELF,
-                        REQUANT_GELU_T1_ELF, RESID_ADD16_T1_ELF, ATTENTION_DECODE_ELF};
+                        REQUANT_GELU_T1_ELF, RESID_ADD16_T1_ELF, ATTENTION_DECODE_ELF,
+                        MATMUL_MT16_ELF};
 
     // ---- generation loop ---------------------------------------------------
     std::vector<uint32_t> gen_ids;
@@ -782,7 +786,8 @@ int run_synth(const Options& opt, uint32_t steps) {
                         ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, lnf, lmC,
                         attn_params, rq_params};
     const DecodeElfs de{LAYERNORM_FULL_SYNTH_T1_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_T1_ELF,
-                        REQUANT_GELU_T1_ELF, RESID_ADD16_SYNTH_T1_ELF, ATTENTION_DECODE_SYNTH_ELF};
+                        REQUANT_GELU_T1_ELF, RESID_ADD16_SYNTH_T1_ELF, ATTENTION_DECODE_SYNTH_ELF,
+                        MATMUL_MT16_ELF};
     Agg gen_total;
     for (uint32_t k = 1; k < steps; ++k) {
         const uint32_t fed = gen_ids[k - 1u];

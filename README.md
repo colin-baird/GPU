@@ -295,7 +295,7 @@ End-to-end inference (prefill + batch-1 greedy decode through the KV cache) — 
 ./build/tests/gpt2_decode_cc/gpt2_decode_gen_cc_bench --real --steps 32 --artifacts-dir=models/gpt2/artifacts
 ```
 
-It generates the 32-token greedy continuation one token at a time and verifies every generated id and every step's int32 logits row bit-exact against the fixed-point model's free-running trace (` the year of the year of …`). Decode is deliberately unoptimized for batch 1 (M=1 projections run on the tensor path padded to M=64): ~35.3M cycles/token, ~4.25 tokens/s at 150 MHz (fixed backend; ~3.97 on the DDR3 model).
+It generates the 32-token greedy continuation one token at a time and verifies every generated id and every step's int32 logits row bit-exact against the fixed-point model's free-running trace (` the year of the year of …`). The M=1 projections and lm_head run the narrow-M `MM_MT16` tensor build (4-warp launches, M padded to 16 instead of 64): ~10.1M cycles/token, ~14.8 tokens/s at 150 MHz on the fixed backend; ~15.0M / ~10.0 tokens/s on the DDR3 model, where batch-1 decode sits near the ~124 MB/token weight-streaming wall.
 
 ## Configuration And Tracing
 

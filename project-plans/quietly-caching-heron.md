@@ -244,6 +244,19 @@ batching ~16 decode streams (restores prefill-like utilization), or a wider mult
 unit (which would also flip the scalar-path verdict). No hardware change was needed
 or made anywhere in this effort.
 
+**[UPDATE 2026-07-26 — narrow-M lever LANDED (the 2026-07 bottleneck audit).]**
+The step's five matmuls (four projections + lm_head) now run the `MM_MT16` build
+as 4-warp launches with M padded to 16 (`run_decode_step` `do_matmul`; classic
+M=64 fallback when the MT16 ELF is absent or num_warps < 4, preserving the w2
+CI variant). Measured ~3.7× per shape (qkv 461k→123k, proj 156k→42k, fc1
+613k→164k, fc2 601k→154k, lm_head 10.01M→2.67M standalone-confirmed in-chain):
+**step 33.63M → 10,107,715 cycles fixed (~14.8 tok/s, 3.33×); dramsim3 15.05M
+(~10.0 tok/s)** — all 111 stage gates and 4-step generation ids/logits still
+bit-exact. Step split is now matmul 83.7% / attention 6.8% / epilog 5.9%. On
+DDR3 the step sits near the ~124 MB/token weight-streaming floor (~13.8M cyc at
+~9 B/cyc), so pause point 1's remaining levers are batched decode streams or
+faster external memory; sub-M=16 row-masked TMMA is superseded (memory-bound).
+
 ## Hardware pause points
 
 1. **GEMV-shaped matmuls** — PRE-WAIVED for v1 by the user (bad perf accepted).

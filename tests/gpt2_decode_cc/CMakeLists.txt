@@ -103,6 +103,7 @@ endif()
 # --------------------------------------------------------------------------
 set(_gpt2_step_needed
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
+    matmul_shared_mt16_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
     layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
     requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
@@ -130,6 +131,7 @@ if(_gpt2_step_ok)
         LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
         ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
         MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
+        MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
         REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
         REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
         RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"
@@ -176,6 +178,7 @@ add_gpu_kernel(resid_add16_synth_t1_cc_kernel
 
 set(_gpt2_gen_needed
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
+    matmul_shared_mt16_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
     layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
     requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel
@@ -206,6 +209,7 @@ if(_gpt2_gen_ok)
         LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
         ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
         MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
+        MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
         REQUANT_PLAIN_ELF="${requant_epilog_plain_cc_kernel_ELF}"
         REQUANT_GELU_ELF="${requant_epilog_gelu_cc_kernel_ELF}"
         RESID_ADD16_ELF="${resid_add16_cc_kernel_ELF}"

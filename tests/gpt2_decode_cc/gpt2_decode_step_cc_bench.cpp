@@ -69,6 +69,9 @@
 #ifndef MATMUL_SHARED_ELF
 #define MATMUL_SHARED_ELF "matmul_shared_cc_kernel.elf"
 #endif
+#ifndef MATMUL_MT16_ELF
+#define MATMUL_MT16_ELF "matmul_shared_mt16_cc_kernel.elf"
+#endif
 #ifndef REQUANT_PLAIN_ELF
 #define REQUANT_PLAIN_ELF "requant_epilog_plain_cc_kernel.elf"
 #endif
@@ -289,7 +292,8 @@ int run_step(const Options& opt) {
                         kCtx, kProjC, kAttnOut, kFc1C, kGelu, kFc2C, kMlpOut, kLnf,
                         kLmC, kAttnParams, kRqParams};
     const DecodeElfs de{LAYERNORM_FULL_T1_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_T1_ELF,
-                        REQUANT_GELU_T1_ELF, RESID_ADD16_T1_ELF, ATTENTION_DECODE_ELF};
+                        REQUANT_GELU_T1_ELF, RESID_ADD16_T1_ELF, ATTENTION_DECODE_ELF,
+                        MATMUL_MT16_ELF};
 
     // ---- stage gate: compare each live row bit-exact vs the decode golden ---
     uint32_t gate_count = 0, gate_fail = 0, gate_mism = 0;
