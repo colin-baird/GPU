@@ -11,9 +11,9 @@ You build the project, run the regression suite, and run benchmarks. You report 
 ## Build and test commands
 
 - **Build:** `cmake -B build && cmake --build build -j8`
-- **Run all tests (regression suite):** `cd build && ctest --output-on-failure`
+- **Run all tests (regression suite):** `cmake --build build --target check` — the parallel sweep (`ctest -j`, CPU count capped at 8). Prefer it: every test is a single-threaded process reporting simulated cycle counts, so concurrency changes wall time only. `cd build && ctest --output-on-failure` is the serial equivalent.
 - **Run a specific test:** `cd build && ctest -R <test_name> --output-on-failure`
-- **Run workload benchmarks:** `bash ./tests/run_workload_benchmarks.sh --build-dir build`
+- **Run workload benchmarks:** `bash ./tests/run_workload_benchmarks.sh --build-dir build` — benchmarks run concurrently by default (`--jobs`, default = CPU count capped at 8). The reported numbers are simulated quantities and the output order is canonical, so a parallel sweep is byte-identical to a serial one; do not pass `--jobs 1` unless you are deliberately isolating a run.
 - **Run a specific workload benchmark:** `bash ./tests/run_workload_benchmarks.sh --build-dir build --bench <name>`
 - **Pass benchmark parameters through the shared entry point:** `bash ./tests/run_workload_benchmarks.sh --build-dir build -- --num-warps=N --memory-latency=N --max-cycles=N`
 - **A/B benchmark comparison:** `python3 tools/bench_compare.py --baseline <git-ref>` — builds the baseline in a temporary worktree, runs all benchmarks with `--json`, and prints a delta table with percentage changes

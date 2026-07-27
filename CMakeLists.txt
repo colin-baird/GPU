@@ -183,4 +183,30 @@ if(BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tools/gpt2_model.py selftest)
     endif()
+
+    # `cmake --build build --target check` — the parallel test sweep. Every
+    # test is one single-threaded simulator process and every number the suite
+    # reports is a SIMULATED quantity (cycles, issued instructions, IPC), so
+    # concurrency changes only how long the sweep takes, never what it
+    # measures. The long real-weights GPT-2 benches dominate wall time and
+    # each holds a ~0.5 GB memory map, so the level is capped rather than set
+    # to the raw core count. Bare `ctest` stays serial (CTest has no
+    # configure-time default); export CTEST_PARALLEL_LEVEL to change that for
+    # direct invocations.
+    include(ProcessorCount)
+    ProcessorCount(GPU_HOST_CPUS)
+    if(GPU_HOST_CPUS EQUAL 0)
+        set(GPU_HOST_CPUS 1)
+    endif()
+    if(GPU_HOST_CPUS GREATER 8)
+        set(GPU_TEST_PARALLEL_LEVEL 8)
+    else()
+        set(GPU_TEST_PARALLEL_LEVEL ${GPU_HOST_CPUS})
+    endif()
+    add_custom_target(check
+                      COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
+                              -j ${GPU_TEST_PARALLEL_LEVEL}
+                      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+                      COMMENT "Running ctest -j${GPU_TEST_PARALLEL_LEVEL}"
+                      USES_TERMINAL)
 endif()

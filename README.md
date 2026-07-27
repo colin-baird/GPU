@@ -206,8 +206,16 @@ for the full programming model, the residual uniformity contract, and performanc
 From the repository root:
 
 ```bash
-ctest --test-dir build --output-on-failure
+cmake --build build --target check     # ctest -j (parallel — the fast path)
+ctest --test-dir build --output-on-failure   # serial
 ```
+
+The `check` target runs the whole suite concurrently (CPU count, capped at 8).
+Every test is one single-threaded simulator process reporting simulated cycle
+counts, so parallelism costs nothing in fidelity; it takes the full suite —
+including the long real-weights GPT-2 benches — from ~9 minutes to under 3.
+Bare `ctest` stays serial because CTest has no configure-time default; export
+`CTEST_PARALLEL_LEVEL=8` if you want direct invocations parallel too.
 
 Top-level CTest also runs Python timing-discipline checks, including the
 accessor lint and the AST signal-diagram snapshot.
@@ -262,6 +270,12 @@ The script defaults to the DRAMSim3 backend (DE-10 Nano DDR3-800 at `sim/configs
 
 ```bash
 bash ./tests/run_workload_benchmarks.sh --build-dir build --fixed-memory
+```
+
+Benchmarks run **concurrently by default** (`--jobs`, default = CPU count capped at 8; `--jobs 1` for the serial sweep). Each benchmark is a separate single-threaded process and everything the suite reports is a simulated quantity — cycles, issued instructions, IPC — so concurrency changes only how long the sweep takes, never what it measures. Output stays in the canonical benchmark order regardless of completion order, so the `RESULT` / `SUMMARY` stream is byte-identical to the serial sweep's.
+
+```bash
+bash ./tests/run_workload_benchmarks.sh --build-dir build --jobs 4
 ```
 
 For A/B comparisons against a baseline git ref:

@@ -229,8 +229,11 @@ specific check trigger.
 ### Unit tests
 
 ```bash
-ctest --test-dir build --output-on-failure
+cmake --build build --target check     # ctest -j (parallel — the fast path)
+ctest --test-dir build --output-on-failure   # serial
 ```
+
+The `check` target runs the suite concurrently (CPU count, capped at 8). Every test is a single-threaded simulator process reporting simulated cycles, so parallelism changes wall time only — the full suite including the real-weights GPT-2 benches drops from ~9 minutes to under 3. Bare `ctest` stays serial (CTest has no configure-time default); export `CTEST_PARALLEL_LEVEL=8` to parallelize direct invocations.
 
 Tests live in `sim/tests/`. Each `test_*.cpp` covers a specific subsystem (cache, decoder, scoreboard, branch predictor, timing components, etc.). Top-level CTest also runs Python tooling checks for timing discipline: `timing_naming_lint` and `signal_diagram_ast_snapshot`.
 
@@ -255,6 +258,8 @@ bash ./tests/run_workload_benchmarks.sh --build-dir build
 ```
 
 The script emits structured `RESULT` and `SUMMARY` lines. Run a subset with `--bench matmul --bench gemv`. Pass extra flags with `-- --num-warps=8`.
+
+Benchmarks run concurrently by default (`--jobs`, default = CPU count capped at 8; `--jobs 1` for the serial sweep). The reported numbers are all simulated quantities, so concurrency affects only wall time, and the output stays in canonical benchmark order — the `RESULT`/`SUMMARY` stream is byte-identical either way.
 
 Benchmarks default to the **DRAMSim3** backend (DE-10 Nano DDR3-800). Pass `--fixed-memory` to fall back to the fixed-latency stub. Unit tests stay on the fixed backend regardless — keep them that way unless you really do want a DRAM-aware regression, since DRAMSim3 cycle counts depend on row-buffer state and aren't suitable as oracles.
 

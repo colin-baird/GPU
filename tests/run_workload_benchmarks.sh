@@ -4,6 +4,7 @@ set -euo pipefail
 
 build_dir="build"
 fixed_memory=0
+jobs=""
 declare -a selected_benchmarks=()
 declare -a benchmark_args=()
 
@@ -15,7 +16,7 @@ default_dramsim3_ini="$repo_root/sim/configs/dram/DDR3_4Gb_x16_800.ini"
 
 usage() {
     cat <<'EOF'
-Usage: ./tests/run_workload_benchmarks.sh [--build-dir <dir>] [--bench <name>]... [--fixed-memory] [-- <benchmark args>...]
+Usage: ./tests/run_workload_benchmarks.sh [--build-dir <dir>] [--bench <name>]... [--fixed-memory] [--jobs <N>] [-- <benchmark args>...]
 
 Runs the canonical workload benchmark suite and emits structured RESULT lines
 for the validation agent to summarize.
@@ -24,10 +25,18 @@ By default the suite runs against the DRAMSim3 backend with the DE-10 Nano
 DDR3-800 config (sim/configs/dram/DDR3_4Gb_x16_800.ini). Pass --fixed-memory
 to fall back to the FixedLatencyMemory backend for ad-hoc runs.
 
+Benchmarks run CONCURRENTLY by default (see --jobs). Each one is a separate
+single-threaded process and every number the suite reports is a simulated
+quantity — cycles, issued instructions, IPC — so concurrency changes only how
+long the sweep takes, never what it measures. Output stays in the canonical
+benchmark order regardless of completion order.
+
 Options:
   --build-dir <dir>   Build directory containing benchmark executables. Default: build
   --bench <name>      Run only the named benchmark. May be repeated.
   --fixed-memory      Run benchmarks against the fixed-latency backend instead of DRAMSim3.
+  --jobs <N>          Benchmarks to run concurrently. Default: number of CPUs
+                      (capped at 8). Use --jobs 1 for the serial sweep.
   --help              Show this help.
 
 Any arguments after `--` are passed through to each benchmark executable.
@@ -54,6 +63,10 @@ while [[ $# -gt 0 ]]; do
         --fixed-memory)
             fixed_memory=1
             shift
+            ;;
+        --jobs)
+            jobs="$2"
+            shift 2
             ;;
         --help)
             usage
@@ -148,10 +161,41 @@ print_result() {
     echo "RESULT name=${name} status=${status} cycles=${cycles} issued_instructions=${issued} ipc=${ipc}"
 }
 
-total=0
-passed=0
-failed=0
+# Concurrency. Each benchmark is one single-threaded process, so the sweep is
+# embarrassingly parallel; the cap keeps a full-suite run from swamping a
+# developer machine (the GPT-2 entries are the memory-hungry ones).
+if [[ -z "$jobs" ]]; then
+    host_cpus="$( (command -v nproc >/dev/null && nproc) || echo 1)"
+    jobs=$(( host_cpus < 8 ? host_cpus : 8 ))
+    (( jobs < 1 )) && jobs=1
+fi
+if ! [[ "$jobs" =~ ^[0-9]+$ ]] || [[ "$jobs" -lt 1 ]]; then
+    echo "--jobs must be a positive integer, got: ${jobs}" >&2
+    exit 2
+fi
 
+# Per-benchmark stdout+stderr and exit status land in this scratch dir; the
+# report is assembled from it afterwards in benchmark_specs order, so the
+# RESULT / BEGIN_RAW / SUMMARY stream is byte-identical to the serial sweep's
+# regardless of who finishes first. Consumers (tools/bench_compare.py, the
+# validation agent) parse that order.
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/workload_bench.XXXXXX")"
+cleanup() { rm -rf "$work_dir"; }
+trap cleanup EXIT
+
+declare -a run_names=()
+
+# Run one benchmark to completion, capturing output and exit status. Runs in a
+# background subshell; writes only to files keyed by its own index.
+run_benchmark() {
+    local idx="$1"
+    local exe_path="$2"
+    local rc=0
+    "$exe_path" "${benchmark_args[@]}" > "${work_dir}/${idx}.out" 2>&1 || rc=$?
+    echo "$rc" > "${work_dir}/${idx}.rc"
+}
+
+idx=0
 for spec in "${benchmark_specs[@]}"; do
     name="${spec%%:*}"
     rel_path="${spec#*:}"
@@ -160,45 +204,77 @@ for spec in "${benchmark_specs[@]}"; do
         continue
     fi
 
-    total=$((total + 1))
+    run_names+=("$name")
     exe_path="${build_dir%/}/${rel_path}"
 
     if [[ ! -x "$exe_path" ]]; then
+        # Record the missing executable the same way a run would, so the
+        # report loop below has no special case.
+        echo "missing benchmark executable: ${exe_path}" > "${work_dir}/${idx}.out"
+        echo "missing" > "${work_dir}/${idx}.rc"
+        idx=$((idx + 1))
+        continue
+    fi
+
+    # Throttle to `jobs` concurrent benchmarks. `wait -n` returns when any one
+    # of them exits; the exit status is read from the .rc file, never from
+    # wait, so `set -e` has nothing to trip over.
+    while [[ "$(jobs -rp | wc -l)" -ge "$jobs" ]]; do
+        wait -n || true
+    done
+
+    run_benchmark "$idx" "$exe_path" &
+    idx=$((idx + 1))
+done
+
+wait
+
+total=0
+passed=0
+failed=0
+
+for i in "${!run_names[@]}"; do
+    name="${run_names[$i]}"
+    output="$(cat "${work_dir}/${i}.out")"
+    rc="$(cat "${work_dir}/${i}.rc")"
+    total=$((total + 1))
+
+    if [[ "$rc" == "missing" ]]; then
         print_result "$name" "missing" "na" "na" "na"
         echo "BEGIN_RAW name=${name}"
-        echo "missing benchmark executable: ${exe_path}"
+        printf '%s\n' "$output"
         echo "END_RAW name=${name}"
         failed=$((failed + 1))
         continue
     fi
 
-    if output="$("$exe_path" "${benchmark_args[@]}" 2>&1)"; then
-        cycles="$(parse_metric "$output" "cycles")"
-        issued="$(parse_metric "$output" "issued instructions")"
-        if [[ -n "$cycles" && -n "$issued" ]]; then
-            ipc="$(awk -v issued="$issued" -v cycles="$cycles" 'BEGIN { if (cycles > 0) printf "%.6f", issued / cycles; else print "na" }')"
-            print_result "$name" "pass" "$cycles" "$issued" "$ipc"
-            echo "BEGIN_RAW name=${name}"
-            printf '%s\n' "$output"
-            echo "END_RAW name=${name}"
-            passed=$((passed + 1))
-        else
-            # Exit code 0 but no performance metrics — treat as failure
-            print_result "$name" "fail" "na" "na" "na"
-            echo "BEGIN_RAW name=${name}"
-            printf '%s\n' "$output"
-            echo "  (benchmark exited 0 but produced no performance metrics)"
-            echo "END_RAW name=${name}"
-            failed=$((failed + 1))
-        fi
+    if [[ "$rc" -ne 0 ]]; then
+        print_result "$name" "fail" "na" "na" "na"
+        echo "BEGIN_RAW name=${name}"
+        printf '%s\n' "$output"
+        echo "END_RAW name=${name}"
+        failed=$((failed + 1))
         continue
     fi
 
-    print_result "$name" "fail" "na" "na" "na"
-    echo "BEGIN_RAW name=${name}"
-    printf '%s\n' "$output"
-    echo "END_RAW name=${name}"
-    failed=$((failed + 1))
+    cycles="$(parse_metric "$output" "cycles")"
+    issued="$(parse_metric "$output" "issued instructions")"
+    if [[ -n "$cycles" && -n "$issued" ]]; then
+        ipc="$(awk -v issued="$issued" -v cycles="$cycles" 'BEGIN { if (cycles > 0) printf "%.6f", issued / cycles; else print "na" }')"
+        print_result "$name" "pass" "$cycles" "$issued" "$ipc"
+        echo "BEGIN_RAW name=${name}"
+        printf '%s\n' "$output"
+        echo "END_RAW name=${name}"
+        passed=$((passed + 1))
+    else
+        # Exit code 0 but no performance metrics — treat as failure
+        print_result "$name" "fail" "na" "na" "na"
+        echo "BEGIN_RAW name=${name}"
+        printf '%s\n' "$output"
+        echo "  (benchmark exited 0 but produced no performance metrics)"
+        echo "END_RAW name=${name}"
+        failed=$((failed + 1))
+    fi
 done
 
 echo "SUMMARY total=${total} passed=${passed} failed=${failed}"
