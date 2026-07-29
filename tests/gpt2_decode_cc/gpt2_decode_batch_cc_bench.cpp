@@ -795,7 +795,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
 
     // ======================= DEVICE =======================
     const std::vector<LayerRT> layers = make_layers(fx);
-    const BlockDims dims{C, QKV_N, FF, T, NHEAD, HD};
+    const BlockDims dims{C, QKV_N, FF, T, T, NHEAD, HD};
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
     const MatmulElfs mm = matmul_elfs(opt);

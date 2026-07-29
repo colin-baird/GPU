@@ -40,6 +40,7 @@
 #include "gpt2_prefill_layout.h"
 
 #include <cstdint>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -80,7 +81,7 @@ using gpt2_chain::Options;
 using gpt2_chain::run_block;
 
 // ---- fixed descriptors over the real prefill scratch map --------------------
-inline BlockDims block_dims() { return BlockDims{kC, kQkvN, kFF, kT, kNHead, kHD}; }
+inline BlockDims block_dims() { return BlockDims{kC, kQkvN, kFF, kT, t_pad_m_for(kT), kNHead, kHD}; }
 
 inline BlockBufs block_bufs() {
     return BlockBufs{kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv, kMap.q_head, kMap.k_head,
@@ -164,6 +165,18 @@ inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options&
                        const std::vector<LayerRT>& layers, uint32_t kv_base, uint32_t t_max,
                        Agg& agg) {
     auto& mem = model.memory();
+    // The harvest appends prompt positions 0..kT-1 into a cache whose runtime
+    // depth is t_max, so a prompt longer than the cache would write past the
+    // stream's region. This prefill is pinned to kT (the decode benches' fixed
+    // prompt length); the check is here so an arbitrary-length caller cannot
+    // silently corrupt the KV map (arbitrary-length PREFILL harvests nothing —
+    // the prefill bench passes no hook — and lifting the cache depth is
+    // project-plans/firmly-braiding-finch.md P5).
+    if (kT > t_max) {
+        std::cerr << "  prefill K/V harvest needs a KV depth >= the prompt length ("
+                  << kT << " > " << t_max << ")\n";
+        return false;
+    }
     const BlockDims dims = block_dims();
     const BlockBufs bufs = block_bufs();
     const ChainElfs elfs = chain_elfs(gpt2_chain::matmul_elfs(opt));

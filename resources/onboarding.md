@@ -70,7 +70,9 @@ tests/                     Workload benchmarks and ISA compliance
   gemv_ragged_cc/            C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
   softmax_cc/ rmsnorm_cc/    C (kernel_cc) SFU demonstration benches (EXP2NEG + in-kernel RECIP_NORM; RSQRT)
   mlp_forward_cc/            C (kernel_cc) end-to-end MLP-forward inference bench: gather -> linear+SiLU -> linear -> RMSNorm -> logits chained in one launch -- the first end-to-end inference benchmark
-  gpt2_prefill_cc/           Full 12-layer GPT-2 124M prefill (the flagship deliverable)
+  gpt2_prefill_cc/           Full 12-layer GPT-2 124M prefill (the flagship deliverable);
+                              runs at ANY prompt length 1..1024 (--prompt-file / --seq-len,
+                              gated vs the fixed-point model by tools/gpt2_prefill_ref.py)
   gpt2_decode_cc/            GPT-2 autoregressive decode: batch-1 generation (gpt2_decode_gen_cc_bench)
                               and BATCHED LOCKSTEP decode of B streams (gpt2_decode_batch_cc_bench,
                               --batch B / --steps N / --prefill-each / --dup-prompts,

@@ -16,13 +16,28 @@
 //     the float model's top-1). Per-layer gating vs the blkL goldens; per-layer
 //     cycle table + stage-class breakdown + tokens/s at 150 MHz.
 //
-//   SYNTH (default; CTest gpt2_prefill_cc_synth + _w3, always runs): a small
+//     ARBITRARY PROMPT LENGTH (--prompt-file=<ids.bin>;
+//     project-plans/firmly-braiding-finch.md Phase 4): any prompt of
+//     T in [1, kMaxSeqLen=1024] ids runs the same chain. T pads to a 64-granular
+//     T_padM for the matmul M contract and (in the decomposed attention arm) to a
+//     128-granular T_padN for the score columns; the runtime PrefillLayout is
+//     sized from those and checked against the fixed 512 MiB map. The committed
+//     per-stage goldens exist only for the 64-token study prompt, so an arbitrary
+//     prompt is gated against the Phase-0 fixed-point model instead:
+//     --ref-logits=<file> (int32[vocab_true] last-token logits row, written by
+//     `tools/gpt2_model.py gen-ref --logits-out`) and --expect-first=<id> (the
+//     reference's argmax). tools/gpt2_prefill_ref.py drives the whole gate.
+//
+//   SYNTH (default; CTest gpt2_prefill_cc_synth + _w2, always runs): a small
 //     2-layer d_model=128 (2 heads) d_ff=512 vocab=256 config with deterministic
 //     host-generated weights/constants, end-to-end through the SAME launch chain,
 //     verified against a C++ golden composed from the shared per-stage golden
 //     routines (tests/common/gpt2_stage_goldens.h). Covers sequencing +
 //     inter-stage wiring (embedding is skipped: starts from a synthetic int16
 //     residual). Emits cycles / issued for run_workload_benchmarks.sh.
+//     --seq-len=T runs the same chain at any length (the always-run
+//     arbitrary-length CI shape is T=160 -> T_padM 192, T_padN 256, which
+//     exercises the padded-row/padded-column paths with no weights at all).
 //
 // EMBEDDING DECISION (real mode): option (a) — a real prefill starts from token
 // ids. The h0.resid golden IS the embedding output: h = sat16(sra_round(wte_q[id]
@@ -118,6 +133,42 @@ using namespace gpt2_chain;
 
 namespace {
 
+// ---- bench-local flags -----------------------------------------------------
+// Stripped from argv before the SHARED parser (gpt2_prefill_chain.h), which
+// rejects unknown arguments — the same split gpt2_generate_cc_bench uses. These
+// are prefill-length concerns only, so they do not belong in the shared Options
+// the decode benches also parse.
+struct PrefillArgs {
+    uint32_t seq_len = 0;         // synth: sequence length (0 = the default 64)
+    std::string prompt_file;      // real: int32 token-id file (empty = study prompt)
+    uint32_t prompt_len = 0;      // real: truncate the prompt to its first L ids
+    std::string ref_logits;       // real: int32[vocab_true] last-token logits row
+    int64_t expect_first = -1;    // real: expected argmax id (-1 = report only)
+};
+
+PrefillArgs extract_prefill_args(int& argc, char* argv[]) {
+    PrefillArgs a;
+    int w = 1;
+    for (int i = 1; i < argc; ++i) {
+        const std::string s = argv[i];
+        if (s.rfind("--seq-len=", 0) == 0) {
+            a.seq_len = static_cast<uint32_t>(std::stoul(s.substr(10), nullptr, 0));
+        } else if (s.rfind("--prompt-file=", 0) == 0) {
+            a.prompt_file = s.substr(14);
+        } else if (s.rfind("--prompt-len=", 0) == 0) {
+            a.prompt_len = static_cast<uint32_t>(std::stoul(s.substr(13), nullptr, 0));
+        } else if (s.rfind("--ref-logits=", 0) == 0) {
+            a.ref_logits = s.substr(13);
+        } else if (s.rfind("--expect-first=", 0) == 0) {
+            a.expect_first = static_cast<int64_t>(std::stoll(s.substr(15), nullptr, 0));
+        } else {
+            argv[w++] = argv[i];
+        }
+    }
+    argc = w;
+    return a;
+}
+
 // Build the DECOMPOSED prefill-attention arm's descriptors
 // (project-plans/firmly-braiding-finch.md Phase 3). `mm_s` is the S matmul's
 // arm — whatever matmul_shared build the chain resolved, wspec included, since
@@ -158,11 +209,14 @@ namespace {
 // ============================================================================
 // REAL MODE — full 12-layer GPT-2 124M prefill, bit-exact to the Phase-0 model.
 // ============================================================================
-int run_real(const Options& opt) {
+int run_real(const Options& opt, const PrefillArgs& ga) {
     using namespace gpt2_prefill;
     const std::string dir = opt.artifacts_dir;
     const std::string bin = dir + "/gpt2_artifacts.bin";
     const std::string gdir = dir + "/goldens/";
+    // STUDY mode is the committed 64-token prompt, the only length with per-stage
+    // goldens; an explicit --prompt-file is the arbitrary-length path.
+    const bool study = ga.prompt_file.empty();
     if (dir.empty() || file_size_or_absent(bin) == 0 ||
         file_size_or_absent(gdir + "h0_resid.bin") == 0 ||
         file_size_or_absent(dir + "/study_tokens.bin") == 0) {
@@ -170,13 +224,59 @@ int run_real(const Options& opt) {
                   << "\"); gpt2_prefill real bench skipped\n";
         return kExitSkip;
     }
+    if (!study && file_size_or_absent(ga.prompt_file) == 0) {
+        std::cout << "SKIP: prompt file \"" << ga.prompt_file << "\" not found\n";
+        return kExitSkip;
+    }
 
     const uint32_t AB = GPT2_ARTIFACT_BASE;
-    const auto tokens_raw = read_file(dir + "/study_tokens.bin", kT * 4u);
-    const int32_t* tokens = reinterpret_cast<const int32_t*>(tokens_raw.data());
-    const auto g_logits = read_file(dir + "/study_logits_i32.bin", kVocabTrue * 4u);
-    const auto g_h0 = read_file(gdir + "h0_resid.bin", kT * kC * 2u);
-    const auto g_lnf = read_file(gdir + "ln_f.bin", kT * kC);
+    // ---- prompt ------------------------------------------------------------
+    std::vector<int32_t> prompt;
+    {
+        const std::string path = study ? dir + "/study_tokens.bin" : ga.prompt_file;
+        const uint64_t bytes = file_size_or_absent(path);
+        if (bytes == 0 || (bytes % 4u) != 0) {
+            std::cerr << "prompt file " << path << " is not a non-empty int32 id array\n";
+            return kExitError;
+        }
+        const auto raw = read_file(path, static_cast<size_t>(bytes));
+        const int32_t* ids = reinterpret_cast<const int32_t*>(raw.data());
+        uint32_t n = static_cast<uint32_t>(bytes / 4u);
+        if (ga.prompt_len != 0u && ga.prompt_len < n) n = ga.prompt_len;
+        prompt.assign(ids, ids + n);
+    }
+    const uint32_t T = static_cast<uint32_t>(prompt.size());
+    // The model's own context ceiling: T positions must exist in wpe.
+    if (T == 0u || T > kMaxSeqLen) {
+        std::cerr << "prompt length " << T << " outside [1, " << kMaxSeqLen
+                  << "] (the wpe position-embedding extent)\n";
+        return kExitError;
+    }
+    if (study && T != kT) {
+        std::cerr << "study_tokens.bin holds " << T << " ids, expected " << kT << "\n";
+        return kExitError;
+    }
+    // The RUNTIME map for this prompt: token rows pad to 64 (matmul M), score
+    // columns to 128 (the wspec N contract). At T == 64 every offset equals the
+    // flagship constants (static-asserted in gpt2_prefill_layout.h).
+    const uint32_t t_pad_m = t_pad_m_for(T);
+    const uint32_t t_pad_n = t_pad_n_for(T);
+    const PrefillLayout lo = make_prefill_layout(t_pad_m, t_pad_n);
+    if (!layout_fits(lo)) {
+        std::cerr << "prompt length " << T << " needs " << lo.scratch_end
+                  << " bytes of the " << GPT2_MEM_BYTES
+                  << "-byte map (512 MiB is a hard budget; shorten the prompt)\n";
+        return kExitError;
+    }
+
+    const auto g_logits =
+        study ? read_file(dir + "/study_logits_i32.bin", kVocabTrue * 4u)
+              : (ga.ref_logits.empty() ? std::vector<uint8_t>()
+                                       : read_file(ga.ref_logits, kVocabTrue * 4u));
+    const auto g_h0 = study ? read_file(gdir + "h0_resid.bin", kT * kC * 2u)
+                            : std::vector<uint8_t>();
+    const auto g_lnf = study ? read_file(gdir + "ln_f.bin", kT * kC)
+                             : std::vector<uint8_t>();
 
     SimConfig config;
     config.num_warps = opt.num_warps;
@@ -191,36 +291,43 @@ int run_real(const Options& opt) {
 
     std::cout << "gpt2_prefill (12 layers, real weights): num_warps=" << opt.num_warps
               << " backend=" << opt.memory_backend << "\n";
+    std::cout << "  prompt: " << T << " tokens"
+              << (study ? " (committed study prompt)" : " (" + ga.prompt_file + ")")
+              << "  T_padM=" << t_pad_m << " T_padN=" << t_pad_n << "\n";
+    std::cout << "  map: scratch ends at " << lo.scratch_end << " of " << GPT2_MEM_BYTES
+              << " bytes\n";
     std::cout << "  pre-transposing weights (12 layers + lm_head, one-time HPS-DMA analog)...\n";
     for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {
         const auto& c = kLayer[Lr];
-        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, kMap.layer_qkv_wt(Lr), mem);
-        load_weight_transposed(bin, c.proj_wq_off, kC, kC, kMap.layer_proj_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, kMap.layer_fc1_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, kMap.layer_fc2_wt(Lr), mem);
+        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, lo.layer_qkv_wt(Lr), mem);
+        load_weight_transposed(bin, c.proj_wq_off, kC, kC, lo.layer_proj_wt(Lr), mem);
+        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, lo.layer_fc1_wt(Lr), mem);
+        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, lo.layer_fc2_wt(Lr), mem);
     }
     // lm_head weight [out=vocab_pad][in=C] -> [in=C][out=vocab_pad].
-    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, kMap.lm_wt, mem);
+    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, lo.lm_wt, mem);
 
     // ---- Launch 0: embedding gather + requant via resid_add16 --------------
     // Gather wte_q[id[t]] (sign-extended int16) and wpe_q[t] (int8), then run
     // resid_add16(wte, wpe, resid_cur, emb.M16_1, emb.M16_2, emb.s16) == h0.resid.
-    for (uint32_t t = 0; t < kT; ++t) {
-        const uint32_t id = static_cast<uint32_t>(tokens[t]);
+    // The wpe gather is position-generic: row t of the artifact's [1024][768]
+    // int8 position table, for any t < kMaxSeqLen.
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t id = static_cast<uint32_t>(prompt[t]);
         const uint32_t wte_row = AB + GPT2_wte_q_OFF + id * kC;
         const uint32_t wpe_row = AB + GPT2_wpe_q_OFF + t * kC;
         for (uint32_t ci = 0; ci < kC; ++ci) {
             const int8_t w = static_cast<int8_t>(mem.read8(wte_row + ci));
-            mem.write16(kMap.emb_wte + (t * kC + ci) * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
-            mem.write8(kMap.emb_wpe + t * kC + ci, mem.read8(wpe_row + ci));
+            mem.write16(lo.emb_wte + (t * kC + ci) * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
+            mem.write8(lo.emb_wpe + t * kC + ci, mem.read8(wpe_row + ci));
         }
     }
     Agg emb_agg;
     {
-        const std::array<uint32_t, 6> args{kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur,
+        const std::array<uint32_t, 6> args{lo.emb_wte, lo.emb_wpe, lo.resid_cur,
                                            static_cast<uint32_t>(GPT2_emb_M16_1),
                                            static_cast<uint32_t>(GPT2_emb_M16_2),
-                                           ra_arg5(GPT2_emb_s16, kT)};
+                                           ra_arg5(GPT2_emb_s16, T)};
         const LaunchStep step{RESID_ADD16_ELF, args, opt.max_cycles};
         const LaunchResult lr = run_launch(model, config, step);
         emb_agg.add(lr, Cls::Resid);
@@ -229,29 +336,36 @@ int run_real(const Options& opt) {
             return lr.panicked ? kExitPanic : kExitIncomplete;
         }
     }
-    const uint32_t emb_mism = compare_region<int16_t>(model, kMap.resid_cur, g_h0, kT * kC, "h0.resid");
-    std::cout << "  launch 0 embedding (resid_add16 gather+requant): "
-              << (emb_mism == 0 ? "BIT-EXACT vs h0.resid" : "MISMATCH") << "\n";
-    if (emb_mism != 0) return kExitMismatch;
+    if (study) {
+        const uint32_t emb_mism =
+            compare_region<int16_t>(model, lo.resid_cur, g_h0, T * kC, "h0.resid");
+        std::cout << "  launch 0 embedding (resid_add16 gather+requant): "
+                  << (emb_mism == 0 ? "BIT-EXACT vs h0.resid" : "MISMATCH") << "\n";
+        if (emb_mism != 0) return kExitMismatch;
+    } else {
+        std::cout << "  launch 0 embedding (resid_add16 gather+requant): done ("
+                  << T << " rows; gated end-to-end on the logits)\n";
+    }
 
     // ---- 12-layer chain ----------------------------------------------------
-    const BlockDims dims{kC, kQkvN, kFF, kT, kNHead, kHD};
-    const BlockBufs bufs{kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv, kMap.q_head, kMap.k_head,
-                         kMap.v_head, kMap.ctx_head, kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu,
-                         kMap.fc2_c, kMap.mlp_out, kMap.attn_params, kMap.rq_params};
+    const BlockDims dims{kC, kQkvN, kFF, T, t_pad_m, kNHead, kHD};
+    const BlockBufs bufs{lo.resid_cur, lo.resid1, lo.post_ln, lo.qkv_c, lo.qkv, lo.q_head, lo.k_head,
+                         lo.v_head, lo.ctx_head, lo.ctx, lo.proj_c, lo.attn_out, lo.fc1_c, lo.gelu,
+                         lo.fc2_c, lo.mlp_out, lo.attn_params, lo.rq_params};
     const MatmulElfs mm = matmul_elfs(opt);
     const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
                          mm.fused_plain, mm.fused_gelu, mm.fused_resid};
 
     // SHAPE-AWARE ATTENTION ARM. T == 64 keeps the fused single-launch
-    // attention_head (production and the strongest oracle); T > 64 must
-    // decompose. --decomposed-attn forces the decomposed arm at 64 for the A/B.
-    const gpt2_attn::DecompBufs dec_bufs{kMap.dec_kt, kMap.dec_v, kMap.dec_scores,
-                                         kMap.dec_p, kMap.dec_den, kMap.dec_c2};
-    const AttnDecomp dec = make_attn_decomp(kT, kMap.t_pad_m, kMap.t_pad_n, kHD,
+    // attention_head (production and the strongest oracle); every other length
+    // decomposes (the fused kernel is built for exactly ATTN_T rows).
+    // --decomposed-attn forces the decomposed arm at 64 for the A/B.
+    const gpt2_attn::DecompBufs dec_bufs{lo.dec_kt, lo.dec_v, lo.dec_scores,
+                                         lo.dec_p, lo.dec_den, lo.dec_c2};
+    const AttnDecomp dec = make_attn_decomp(T, lo.t_pad_m, lo.t_pad_n, kHD,
                                             dec_bufs, mm.shared);
-    const bool decomposed = use_decomposed_attn(opt, kT);
+    const bool decomposed = use_decomposed_attn(opt, T);
     if (decomposed && !decomposed_gate(opt, dec)) {
         return kExitSkip;
     }
@@ -269,14 +383,14 @@ int run_real(const Options& opt) {
         const auto& c = kLayer[Lr];
         LayerRT L{
             AB + c.ln1_mln_off, AB + c.ln1_bq_off, c.ln1_s, c.ln1_eps_ssq,
-            kMap.layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
+            lo.layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
             c.score_m, c.score_s, c.ctx_s, AB + c.ctx_m_off,
-            kMap.layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
+            lo.layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
             c.resid1_m16h, c.resid1_m16a, c.resid1_s16,
             AB + c.ln2_mln_off, AB + c.ln2_bq_off, c.ln2_s, c.ln2_eps_ssq,
-            kMap.layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
+            lo.layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
             AB + c.gelu_m_off, c.gelu_s,
-            kMap.layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
+            lo.layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
             c.resid2_m16h, c.resid2_m16a, c.resid2_s16,
         };
         Agg& a = layer_agg[Lr];
@@ -287,15 +401,22 @@ int run_real(const Options& opt) {
         }
         // Per-layer gate: resid1 + resid2 vs blkL goldens (full 13-stage compare
         // for L=0 is covered by gpt2_block_cc; here we gate the residual carries).
-        const std::string p = gdir + "blk" + std::to_string(Lr);
-        const auto g_r1 = read_file(p + "_resid1.bin", kT * kC * 2u);
-        const auto g_r2 = read_file(p + "_resid2.bin", kT * kC * 2u);
-        const uint32_t m1 = compare_region<int16_t>(model, kMap.resid1, g_r1, kT * kC, "resid1");
-        const uint32_t m2 = compare_region<int16_t>(model, kMap.resid_cur, g_r2, kT * kC, "resid2");
-        std::cout << "  layer " << std::setw(2) << Lr << ": cycles=" << std::setw(9) << a.cycles
-                  << "  resid1 " << (m1 == 0 ? "OK" : "FAIL") << "  resid2 "
-                  << (m2 == 0 ? "OK" : "FAIL") << "\n";
-        if (m1 != 0 || m2 != 0) return kExitMismatch;
+        // Those goldens exist for the 64-token study prompt only; an arbitrary
+        // prompt is gated end-to-end on the reference logits instead.
+        if (study) {
+            const std::string p = gdir + "blk" + std::to_string(Lr);
+            const auto g_r1 = read_file(p + "_resid1.bin", T * kC * 2u);
+            const auto g_r2 = read_file(p + "_resid2.bin", T * kC * 2u);
+            const uint32_t m1 = compare_region<int16_t>(model, lo.resid1, g_r1, T * kC, "resid1");
+            const uint32_t m2 = compare_region<int16_t>(model, lo.resid_cur, g_r2, T * kC, "resid2");
+            std::cout << "  layer " << std::setw(2) << Lr << ": cycles=" << std::setw(9) << a.cycles
+                      << "  resid1 " << (m1 == 0 ? "OK" : "FAIL") << "  resid2 "
+                      << (m2 == 0 ? "OK" : "FAIL") << "\n";
+            if (m1 != 0 || m2 != 0) return kExitMismatch;
+        } else {
+            std::cout << "  layer " << std::setw(2) << Lr << ": cycles=" << std::setw(9)
+                      << a.cycles << "\n";
+        }
         // Fold into totals.
         total.cycles += a.cycles; total.issued += a.issued; total.tensor_tile += a.tensor_tile;
         total.twait += a.twait; total.barriers += a.barriers; total.divergent += a.divergent;
@@ -305,14 +426,18 @@ int run_real(const Options& opt) {
     // ---- ln_f + lm_head ----------------------------------------------------
     Agg lnf_agg, lm_agg;
     do_launch(model, config, LAYERNORM_FULL_ELF,
-              {kMap.resid_cur, kMap.lnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
-               ln_arg4(GPT2_lnf_s, kT), GPT2_lnf_eps_ssq},
+              {lo.resid_cur, lo.lnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
+               ln_arg4(GPT2_lnf_s, T), GPT2_lnf_eps_ssq},
               opt.max_cycles, Cls::LN, lnf_agg, "ln_f");
     if (g_failed) return kExitIncomplete;
-    const uint32_t lnf_mism = compare_region<int8_t>(model, kMap.lnf, g_lnf, kT * kC, "ln_f");
-    std::cout << "  ln_f: cycles=" << lnf_agg.cycles << "  "
-              << (lnf_mism == 0 ? "BIT-EXACT vs ln_f golden" : "MISMATCH") << "\n";
-    if (lnf_mism != 0) return kExitMismatch;
+    if (study) {
+        const uint32_t lnf_mism = compare_region<int8_t>(model, lo.lnf, g_lnf, T * kC, "ln_f");
+        std::cout << "  ln_f: cycles=" << lnf_agg.cycles << "  "
+                  << (lnf_mism == 0 ? "BIT-EXACT vs ln_f golden" : "MISMATCH") << "\n";
+        if (lnf_mism != 0) return kExitMismatch;
+    } else {
+        std::cout << "  ln_f: cycles=" << lnf_agg.cycles << "\n";
+    }
 
     // lm_head: raw int32 logits (sep_lm; NO requant). Only the LAST token's
     // logits row is consumed, so when the warp grid supports it (nw >= 4) run
@@ -324,28 +449,40 @@ int run_real(const Options& opt) {
     // 5,263,981 -> 2,666,322 cycles standalone at this shape). The old
     // "M=16 gains ~nothing" verdict (keenly-fusing-swift finding #2) predates
     // the engine, when B-staging at ~4.9 B/cyc was the wall.
-    const bool narrow_lm = opt.num_warps >= 4u;
-    const uint32_t lm_m = narrow_lm ? 16u : kT;
-    const uint32_t lm_a = kMap.lnf + (kT - lm_m) * kC;
+    // The launch covers a WINDOW of ln_f rows ending at the last real token, so
+    // its M is independent of the prompt length: 16 rows on the narrow-M build,
+    // else kLmRows (64). Every window row is a real token row when T >= lm_m; for
+    // a shorter prompt the window starts at row 0 and the padded tail rows are
+    // computed and discarded. lm_c is sized for kLmRows (gpt2_prefill_layout.h).
+    const bool narrow_lm = opt.num_warps >= 4u && T >= 16u;
+    const uint32_t lm_m = narrow_lm ? 16u : kLmRows;
+    const uint32_t lm_row0 = T >= lm_m ? T - lm_m : 0u;
+    const uint32_t lm_a = lo.lnf + lm_row0 * kC;
     const uint32_t chain_warps = config.num_warps;
     if (narrow_lm) config.num_warps = 4u;
     do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
-              {lm_a, kMap.lm_wt, kMap.lm_c, lm_m, kVocabPad, kC},
+              {lm_a, lo.lm_wt, lo.lm_c, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, lm_agg, "lm_head");
     config.num_warps = chain_warps;
     if (g_failed) return kExitIncomplete;
-    std::cout << "  lm_head: cycles=" << lm_agg.cycles << "\n";
+    std::cout << "  lm_head: cycles=" << lm_agg.cycles << " (M=" << lm_m
+              << " over ln_f rows " << lm_row0 << ".." << (lm_row0 + lm_m - 1u) << ")\n";
 
-    // Compare the LAST token's first vocab_true int32 logits bit-exact.
-    const uint32_t last_row = (lm_m - 1u) * kVocabPad;
+    // Compare the LAST token's first vocab_true int32 logits bit-exact (against
+    // the study golden, or against a --ref-logits reference for other prompts).
+    const uint32_t last_row = (T - 1u - lm_row0) * kVocabPad;
+    const bool have_ref = !g_logits.empty();
     const int32_t* gl = reinterpret_cast<const int32_t*>(g_logits.data());
     uint32_t logit_mism = 0;
-    for (uint32_t v = 0; v < kVocabTrue; ++v) {
-        const int32_t got = static_cast<int32_t>(mem.read32(kMap.lm_c + (last_row + v) * 4u));
-        if (got != gl[v] && logit_mism < 4) {
-            std::cerr << "  logit mismatch at " << v << ": golden " << gl[v] << " got " << got << "\n";
+    if (have_ref) {
+        for (uint32_t v = 0; v < kVocabTrue; ++v) {
+            const int32_t got = static_cast<int32_t>(mem.read32(lo.lm_c + (last_row + v) * 4u));
+            if (got != gl[v] && logit_mism < 4) {
+                std::cerr << "  logit mismatch at " << v << ": reference " << gl[v]
+                          << " got " << got << "\n";
+            }
+            logit_mism += (got != gl[v]);
         }
-        logit_mism += (got != gl[v]);
     }
 
     // argmax over the TRUE vocab (pad columns emit logit 0 and must be excluded).
@@ -353,7 +490,7 @@ int run_real(const Options& opt) {
     std::vector<std::pair<int32_t, uint32_t>> top;
     top.reserve(kVocabTrue);
     for (uint32_t v = 0; v < kVocabTrue; ++v) {
-        const int32_t got = static_cast<int32_t>(mem.read32(kMap.lm_c + (last_row + v) * 4u));
+        const int32_t got = static_cast<int32_t>(mem.read32(lo.lm_c + (last_row + v) * 4u));
         top.emplace_back(got, v);
         if (got > best) { best = got; best_id = v; }
     }
@@ -396,7 +533,7 @@ int run_real(const Options& opt) {
                   << std::setprecision(1) << std::setw(6) << pct << "%\n";
     }
 
-    const double cyc_per_tok = static_cast<double>(total.cycles) / static_cast<double>(kT);
+    const double cyc_per_tok = static_cast<double>(total.cycles) / static_cast<double>(T);
     const double tok_per_s = kFabricMHz * 1e6 / cyc_per_tok;
     std::cout << "\nPERF SUMMARY (" << opt.num_warps << " warps, " << opt.memory_backend
               << " backend)\n";
@@ -408,8 +545,12 @@ int run_real(const Options& opt) {
               << std::setprecision(1) << tok_per_s << "\n";
 
     // ---- verdict -----------------------------------------------------------
-    std::cout << "\nLOGITS (last token, verified bit-exact vs study_logits_i32.bin)\n";
-    std::cout << "  logit mismatches (of " << kVocabTrue << "): " << logit_mism << "\n";
+    const std::string ref_name =
+        study ? "study_logits_i32.bin" : (have_ref ? ga.ref_logits : "(no reference given)");
+    std::cout << "\nLOGITS (last token, row " << (T - 1u) << "; reference " << ref_name << ")\n";
+    if (have_ref) {
+        std::cout << "  logit mismatches (of " << kVocabTrue << "): " << logit_mism << "\n";
+    }
     std::cout << "  argmax token id = " << best_id << " (int32 logit " << best << ")\n";
     std::cout << "  top-10 (token_id : int32_logit):\n";
     for (int i = 0; i < 10; ++i) {
@@ -421,12 +562,24 @@ int run_real(const Options& opt) {
         std::cerr << "\ngpt2_prefill: logits NOT bit-exact (" << logit_mism << " mismatches)\n";
         return kExitMismatch;
     }
-    if (best_id != 262u) {
-        std::cerr << "\ngpt2_prefill: argmax " << best_id << " != 262 (' the')\n";
+    // Study prompt: the committed argmax (262 == ' the', the float model's top-1).
+    // Arbitrary prompt: whatever the caller passed from the reference trace.
+    const int64_t want_id = study ? 262 : ga.expect_first;
+    if (want_id >= 0 && static_cast<int64_t>(best_id) != want_id) {
+        std::cerr << "\ngpt2_prefill: argmax " << best_id << " != " << want_id << "\n";
         return kExitMismatch;
     }
-    std::cout << "\n  RESULT gpt2_prefill_cc PASS  (last-token logits bit-exact; argmax 262 == "
-                 "float model top-1 ' the')\n";
+    if (study) {
+        std::cout << "\n  RESULT gpt2_prefill_cc PASS  (last-token logits bit-exact; argmax 262 == "
+                     "float model top-1 ' the')\n";
+    } else if (have_ref) {
+        std::cout << "\n  RESULT gpt2_prefill_cc PASS  (T=" << T
+                  << " last-token logits bit-exact vs the fixed-point reference; argmax "
+                  << best_id << ")\n";
+    } else {
+        std::cout << "\n  RESULT gpt2_prefill_cc PASS  (T=" << T
+                  << " prefill completed; no reference given, report only)\n";
+    }
     return kExitOk;
 }
 
@@ -440,10 +593,22 @@ int run_real(const Options& opt) {
 // ============================================================================
 namespace {
 
-int run_synth(const Options& opt) {
+int run_synth(const Options& opt, const PrefillArgs& ga) {
     // --- small config ---
-    constexpr uint32_t T = 64, C = 128, NHEAD = 2, HD = 64, FF = 512, VOCAB = 256, NL = 2;
+    constexpr uint32_t C = 128, NHEAD = 2, HD = 64, FF = 512, VOCAB = 256, NL = 2;
     constexpr uint32_t QKV_N = 3u * C;
+    // RUNTIME sequence length (--seq-len; default the flagship 64). The padded
+    // extents follow the same granularities as the real map: token rows to 64
+    // (the matmul M contract), score columns to 128 (the wspec N contract). This
+    // header cannot use gpt2_prefill_layout.h's helpers because the synth mode
+    // must build without the generated manifest.
+    const uint32_t T = ga.seq_len != 0u ? ga.seq_len : 64u;
+    const uint32_t TPM = ((T + 63u) / 64u) * 64u;
+    const uint32_t TPN = ((T + 127u) / 128u) * 128u;
+    if (T == 0u) {
+        std::cerr << "synth: --seq-len must be >= 1\n";
+        return kExitError;
+    }
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
 
     // --- DRAM map (64 MB config; clear of kernel .data/stacks @ [0x03F00000,...)) ---
@@ -469,17 +634,20 @@ int run_synth(const Options& opt) {
                  alloc(FF * 4), alloc(C * 4), alloc(C * 4), alloc(C * 4)};
     }
     const uint32_t lnf_mln = alloc(C * 4), lnf_bq = alloc(C * 4);
-    // activation buffers
-    const uint32_t resid_cur = alloc(T * C * 2), resid1 = alloc(T * C * 2);
-    const uint32_t post_ln = alloc(T * C), qkvC = alloc(T * QKV_N * 4), qkv = alloc(T * QKV_N);
-    const uint32_t qHead = alloc(T * HD), kHead = alloc(T * HD), vHead = alloc(T * HD), ctxHead = alloc(T * HD);
-    const uint32_t ctx = alloc(T * C), projC = alloc(T * C * 4), attn_out = alloc(T * C);
-    const uint32_t fc1C = alloc(T * FF * 4), gelu = alloc(T * FF), fc2C = alloc(T * C * 4), mlp_out = alloc(T * C);
-    const uint32_t lnf = alloc(T * C), lmC = alloc(T * VOCAB * 4);
+    // Activation buffers, sized by the PADDED row count: the matmul stages run at
+    // M = TPM, so every buffer they read or write must hold TPM rows even though
+    // only the first T rows are ever consumed.
+    const uint32_t resid_cur = alloc(TPM * C * 2), resid1 = alloc(TPM * C * 2);
+    const uint32_t post_ln = alloc(TPM * C), qkvC = alloc(TPM * QKV_N * 4), qkv = alloc(TPM * QKV_N);
+    const uint32_t qHead = alloc(TPM * HD), kHead = alloc(TPM * HD), vHead = alloc(TPM * HD),
+                   ctxHead = alloc(TPM * HD);
+    const uint32_t ctx = alloc(TPM * C), projC = alloc(TPM * C * 4), attn_out = alloc(TPM * C);
+    const uint32_t fc1C = alloc(TPM * FF * 4), gelu = alloc(TPM * FF), fc2C = alloc(TPM * C * 4),
+                   mlp_out = alloc(TPM * C);
+    const uint32_t lnf = alloc(TPM * C), lmC = alloc(TPM * VOCAB * 4);
     const uint32_t attn_params = alloc(128), rq_params = alloc(128);
-    // Decomposed-attention scratch (only touched under --decomposed-attn, but
-    // allocated unconditionally so the map is one shape).
-    constexpr uint32_t TPM = 64, TPN = 128;   // T=64 pads to (64 rows, 128 cols)
+    // Decomposed-attention scratch (used whenever T != 64 or --decomposed-attn,
+    // but allocated unconditionally so the map is one shape).
     const gpt2_attn::DecompBufs dec_bufs{
         alloc(HD * TPN), alloc(TPN * HD), alloc(TPM * TPN * 4),
         alloc(TPM * TPN), alloc(TPM * 4), alloc(TPM * HD * 4)};
@@ -615,15 +783,16 @@ int run_synth(const Options& opt) {
     matmul_i32(glnf.data(), lm_host.data(), T, VOCAB, C, glogit.data());
 
     // ============================ DEVICE CHAIN ============================
-    const BlockDims dims{C, QKV_N, FF, T, NHEAD, HD};
+    const BlockDims dims{C, QKV_N, FF, T, TPM, NHEAD, HD};
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
     const MatmulElfs mm = matmul_elfs(opt);
     const ChainElfs elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF,
                          mm.fused_plain, mm.fused_gelu, mm.fused_resid};
-    // Shape-aware attention arm (see run_real); T == 64 here, so the decomposed
-    // path runs only under --decomposed-attn, as the always-run A/B gate.
+    // Shape-aware attention arm (see run_real): at T == 64 the fused kernel is
+    // production and the decomposed path runs only under --decomposed-attn (the
+    // always-run A/B gate); any other length must decompose.
     const AttnDecomp dec = make_attn_decomp(T, TPM, TPN, HD, dec_bufs, mm.shared);
     const bool decomposed = use_decomposed_attn(opt, T);
     if (decomposed && !decomposed_gate(opt, dec)) {
@@ -651,7 +820,10 @@ int run_synth(const Options& opt) {
               {resid_cur, lnf, lnf_mln, lnf_bq, ln_arg4(kLnS, T), kEps},
               opt.max_cycles, Cls::LN, total, "ln_f");
     if (g_failed) return kExitIncomplete;
-    do_launch(model, config, mm.shared, {lnf, lmWt, lmC, T, VOCAB, C},
+    // lm_head over all TPM rows (the synth vocab is 256 columns, so unlike the
+    // real chain there is nothing to gain from a narrow-M window); only the first
+    // T logits rows are compared.
+    do_launch(model, config, mm.shared, {lnf, lmWt, lmC, TPM, VOCAB, C},
               opt.max_cycles, Cls::Matmul, total, "lm_head");
     if (g_failed) return kExitIncomplete;
 
@@ -715,19 +887,31 @@ int run_synth(const Options& opt) {
 
 int main(int argc, char* argv[]) {
     try {
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--help") {
+                std::cerr << "gpt2_prefill_cc_bench prompt-length flags:\n"
+                          << "  --seq-len=T        (synth) sequence length; default 64\n"
+                          << "  --prompt-file=F    (real) int32 token-id file; default the study prompt\n"
+                          << "  --prompt-len=L     (real) truncate the prompt to its first L ids\n"
+                          << "  --ref-logits=F     (real) int32[vocab_true] last-token logits reference\n"
+                          << "  --expect-first=ID  (real) required argmax of the last-token logits\n";
+                break;   // parse_options prints the shared usage and exits
+            }
+        }
+        const PrefillArgs prefill_args = extract_prefill_args(argc, argv);
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
         if (!wspec_warp_gate(options)) {
             return kExitSkip;
         }
         if (options.real_mode) {
 #if defined(GPT2_HAVE_MANIFEST)
-            return run_real(options);
+            return run_real(options, prefill_args);
 #else
             std::cout << "SKIP: --real requires gpt2_manifest.h (models/gpt2/artifacts/)\n";
             return kExitSkip;
 #endif
         }
-        return run_synth(options);
+        return run_synth(options, prefill_args);
     } catch (const std::exception& e) {
         std::cerr << "gpt2_prefill_cc_bench error: " << e.what() << "\n";
         return kExitError;

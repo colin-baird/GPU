@@ -69,7 +69,8 @@
  *                                             s >= 1; high bits = the score / P
  *                                             row stride t_pad_n (% 32 == 0,
  *                                             >= t_len)
- *   arg5 t_len        uint32                  (sequence length T; % 32 == 0)
+ *   arg5 t_len        uint32                  (sequence length T; any T >= 1 --
+ *                                             the row guard is warp-uniform)
  * ============================================================================ */
 #include "gpu.h"
 #include "softmax_causal_params.h"

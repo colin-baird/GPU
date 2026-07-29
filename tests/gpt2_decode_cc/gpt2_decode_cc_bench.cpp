@@ -252,7 +252,7 @@ int run_real(const Options& opt) {
     if (emb_mism != 0) return kExitMismatch;
 
     // ---- 12-layer chain with per-layer K/V harvest hook --------------------
-    const BlockDims dims{kC, kQkvN, kFF, kT, kNHead, kHD};
+    const BlockDims dims{kC, kQkvN, kFF, kT, t_pad_m_for(kT), kNHead, kHD};
     const BlockBufs bufs{kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv, kMap.q_head, kMap.k_head,
                          kMap.v_head, kMap.ctx_head, kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu,
                          kMap.fc2_c, kMap.mlp_out, kMap.attn_params, kMap.rq_params};
@@ -417,7 +417,7 @@ int run_synth(const Options& opt) {
     }
 
     // ---- DEVICE CHAIN: run the blocks with the K/V harvest hook --------------
-    const BlockDims dims{C, QKV_N, FF, T, NHEAD, HD};
+    const BlockDims dims{C, QKV_N, FF, T, T, NHEAD, HD};
     const BlockBufs bufs{resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
                          ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params};
     const MatmulElfs mm = matmul_elfs(opt);

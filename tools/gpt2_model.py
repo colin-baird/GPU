@@ -35,7 +35,10 @@ Subcommands:
     detokenize <model_dir> --ids .. decode token ids back to text
     gen-ref <model_dir> --text ...  fixed-point free-running greedy trace for an
                         [--steps N]   ARBITRARY prompt (artifacts only) — the
-                                      reference for tools/gpt2_generate.py
+                        [--logits-out f.bin]  reference for tools/gpt2_generate.py
+                                      and tools/gpt2_prefill_ref.py (--logits-out
+                                      writes the PROMPT's int32 last-token logits
+                                      row, the arbitrary-length prefill gate)
 
 Download the weights (never committed; `/models/` is gitignored):
     the bench expects models/gpt2/{model.safetensors,config.json,vocab.json,
@@ -1454,8 +1457,10 @@ def cmd_prompt(argv):
     out = _arg_value(rest, "--out")
     ids = Tokenizer(model_dir).encode(text)
     if len(ids) > max_len:
-        print(f"prompt is {len(ids)} tokens; the simulator's prefill attention "
-              f"tile caps it at {max_len} (shorten the prompt)", file=sys.stderr)
+        print(f"prompt is {len(ids)} tokens, above --max-len {max_len} "
+              f"(shorten the prompt or raise the cap; the caller owns the limit "
+              f"-- gpt2_generate's decode demo caps at 64, arbitrary-length "
+              f"prefill at 1024)", file=sys.stderr)
         sys.exit(1)
     if out:
         np.asarray(ids, np.int32).tofile(out)
@@ -1485,25 +1490,49 @@ def cmd_gen_ref(argv):
     from the committed artifacts (manifest + quantized weights), so it needs
     neither model.safetensors nor a golden for this prompt."""
     if not argv or argv[0].startswith('-'):
-        print("usage: gen-ref <model_dir> --text \"...\" | --text-file <path> "
-              "[--steps N] [--artifacts-dir <dir>]", file=sys.stderr)
+        print("usage: gen-ref <model_dir> "
+              "--text \"...\" | --text-file <path> | --ids-file <ids.bin> "
+              "[--steps N] [--artifacts-dir <dir>] [--logits-out f.bin]",
+              file=sys.stderr)
         sys.exit(1)
     model_dir = argv[0]
     rest = argv[1:]
-    text = _prompt_text(rest)
     n_steps = int(_arg_value(rest, "--steps", "32"))
+    logits_out = _arg_value(rest, "--logits-out")
+    # --ids-file takes the prompt as raw int32 ids instead of text, so a caller
+    # that needs an EXACT prompt length (the arbitrary-length prefill gate;
+    # tools/gpt2_prefill_ref.py) references the same ids the simulator reads.
+    ids_file = _arg_value(rest, "--ids-file")
+    text = None if ids_file else _prompt_text(rest)
     art_dir = _arg_value(rest, "--artifacts-dir",
                          os.path.join(model_dir, 'artifacts'))
     tok = Tokenizer(model_dir)
-    ids = tok.encode(text)
+    ids = ([int(i) for i in np.fromfile(ids_file, np.int32)] if ids_file
+           else tok.encode(text))
     if not ids:
         print("empty prompt", file=sys.stderr)
         sys.exit(1)
     m, _study_ids, _expected = _load_artifacts(art_dir)
     stub = _bundle_from_manifest(m)
     vocab_true = int(m['vocab_size'])
-    gen, _rows = _free_running_greedy(
-        lambda seq: fixed_forward(stub, m, seq)[-1], ids, n_steps, vocab_true)
+    # --logits-out captures the PREFILL step's raw int32 last-token logits row
+    # (int_coll['logits_i32'], the same quantity as study_logits_i32.bin): the
+    # bit-exact reference for an arbitrary-length prefill run on the simulator.
+    prefill_ic = {}
+    steps_done = []
+
+    def _row(seq):
+        first = not steps_done
+        steps_done.append(1)
+        if logits_out and first:
+            return fixed_forward(stub, m, seq, int_coll=prefill_ic)[-1]
+        return fixed_forward(stub, m, seq)[-1]
+
+    gen, _rows = _free_running_greedy(_row, ids, n_steps, vocab_true)
+    if logits_out:
+        np.asarray(prefill_ic['logits_i32'], np.int32).tofile(logits_out)
+        print(f"wrote {logits_out} "
+              f"({len(prefill_ic['logits_i32'])} int32 prefill logits)")
     print(f"prompt {len(ids)}: {' '.join(str(i) for i in ids)}")
     print(f"generated {len(gen)}: {' '.join(str(i) for i in gen)}")
     print(f"text: {tok.decode(ids + gen)!r}")

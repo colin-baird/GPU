@@ -17,11 +17,16 @@
 //   2. ACTIVATION / SCRATCH region, sized by the PADDED token-row count
 //      `t_pad_m`. Two int16 residual buffers (resid_cur holds the block's
 //      input/output carry; resid1 holds the mid-block carry), the int8 stage
-//      buffers, the int32 C accumulators (lm_head C is the biggest single
-//      buffer at t_pad_m x 50304 x 4 ~= 12.9 MB at 64 rows), per-head Q/K/V/ctx
-//      scratch, the ln_f + logits outputs, the embedding operand buffers, and
-//      two small param blocks. Every region is a 128-B multiple so bases stay
-//      aligned.
+//      buffers, the int32 C accumulators, per-head Q/K/V/ctx scratch, the ln_f +
+//      logits outputs, the embedding operand buffers, and two small param
+//      blocks. Every region is a 128-B multiple so bases stay aligned.
+//      ONE region is deliberately NOT t_pad_m-scaled: the lm_head C buffer is
+//      the biggest single allocation (64 x 50304 x 4 ~= 12.9 MB) and only the
+//      LAST token's logits row is ever consumed, so the lm_head launch's M is
+//      capped at kLmRows (64) regardless of the prompt length and the buffer is
+//      sized for that cap. At t_pad_m == 64 this is bit-for-bit the old sizing;
+//      at T = 1024 it saves ~193 MB, which is what keeps arbitrary-length
+//      prefill inside the 512 MiB map.
 //
 //   3. DECOMPOSED-ATTENTION scratch, sized by (t_pad_m, t_pad_n) and appended
 //      AFTER every pre-existing region so no established offset moves. The
@@ -36,7 +41,7 @@
 //        dec_c2     int32 [t_pad_m][HD]      C2 = P.V (the epilog's input)
 //      All are reused across heads and layers (one head in flight at a time).
 //
-// RUNTIME PARAMETERIZATION (project-plans/firmly-braiding-finch.md Phases 1+3).
+// RUNTIME PARAMETERIZATION (project-plans/firmly-braiding-finch.md Phases 1+3+4).
 // The map is a RUNTIME struct built by make_prefill_layout(t_pad_m, t_pad_n)
 // rather than a fixed constexpr bump allocation, so arbitrary-length prefill can
 // re-size the activation region without touching any call site. The allocation
@@ -48,6 +53,15 @@
 // T_padM vs T_padN: the token-row count pads to 64 (the matmul_shared SM-tile M
 // contract) and the SCORE COLUMN count pads to 128 (the wspec N contract), so the
 // two are separate parameters. t_pad_n does not affect any pre-existing field.
+//
+// ARBITRARY PROMPT LENGTH (Phase 4). A caller builds the map for its own prompt
+// with make_prefill_layout(t_pad_m_for(T), t_pad_n_for(T)) for any
+// T in [1, kMaxSeqLen] and then calls layout_fits() — the 512 MiB map is a hard
+// budget (map growth is out of scope), so a length that does not fit must fail
+// loudly rather than write past the end of memory. kMaxSeqLen is the position-
+// embedding extent from the manifest (1024 rows of wpe), which is the model's
+// own context limit; the map ends at ~353.5 MB at T = 64 and ~397.7 MB at
+// T = 1024, both inside the 512 MiB.
 // ============================================================================
 #ifndef GPT2_PREFILL_LAYOUT_H
 #define GPT2_PREFILL_LAYOUT_H
@@ -70,6 +84,10 @@ constexpr uint32_t kHD = GPT2_HEAD_DIM;       // 64
 constexpr uint32_t kVocabPad = GPT2_VOCAB_PAD;   // 50304
 constexpr uint32_t kVocabTrue = GPT2_VOCAB_TRUE; // 50257
 
+// Longest prompt the model itself can position-encode: the wpe artifact holds
+// GPT2_wpe_q_LEN int8 values == kMaxSeqLen rows of kC channels (1024 x 768).
+constexpr uint32_t kMaxSeqLen = GPT2_wpe_q_LEN / kC;   // 1024
+
 // ---- transposed-weight sizes (bytes, int8 [in][out]) -----------------------
 constexpr uint32_t kQkvWtBytes = kC * kQkvN;      // 1,769,472
 constexpr uint32_t kProjWtBytes = kC * kC;        // 589,824
@@ -88,6 +106,12 @@ constexpr uint32_t kTPadNGran = 128u;
 constexpr uint32_t pad_up(uint32_t v, uint32_t g) { return ((v + g - 1u) / g) * g; }
 constexpr uint32_t t_pad_m_for(uint32_t t) { return pad_up(t, kTPadMGran); }
 constexpr uint32_t t_pad_n_for(uint32_t t) { return pad_up(t, kTPadNGran); }
+
+// Rows the lm_head launch may cover (see the header note). Only the last token's
+// logits row is consumed, so the launch reads a WINDOW of at most this many ln_f
+// rows — 16 on the narrow-M MM_MT16 build, kTPadMGran on the classic build — and
+// the int32 logits buffer is sized for the cap instead of for t_pad_m.
+constexpr uint32_t kLmRows = kTPadMGran;   // 64
 
 // The whole prefill scratch map for one padded token-row count. Every field is
 // an absolute DRAM byte address; the weight-region fields are t_pad_m-invariant.
@@ -132,7 +156,7 @@ constexpr PrefillLayout make_prefill_layout(uint32_t t_pad_m, uint32_t t_pad_n) 
     const uint32_t i32_2304 = t_pad_m * kQkvN * 4u;    // int32 [T][2304]
     const uint32_t i32_768 = t_pad_m * kC * 4u;        // int32 [T][768]
     const uint32_t i32_3072 = t_pad_m * kFF * 4u;      // int32 [T][3072]
-    const uint32_t i32_vocab = t_pad_m * kVocabPad * 4u;   // int32 [T][50304]
+    const uint32_t i32_vocab = kLmRows * kVocabPad * 4u;   // int32 [kLmRows][50304]
     const uint32_t head = t_pad_m * kHD;               // int8  [T][64]
 
     PrefillLayout lo{};
@@ -177,6 +201,13 @@ constexpr PrefillLayout make_prefill_layout(uint32_t t_pad_m, uint32_t t_pad_n) 
     lo.dec_c2 = lo.dec_den + ((t_pad_m * 4u + 127u) & ~127u); // int32 [t_pad_m][HD]
     lo.scratch_end = lo.dec_c2 + t_pad_m * kHD * 4u;
     return lo;
+}
+
+// Does this map fit the fixed 512 MiB external memory? Arbitrary-length callers
+// MUST check (the ceiling is a budget, not an approximation): map growth beyond
+// 512 MiB is out of scope, so a length that does not fit is a clean failure.
+constexpr bool layout_fits(const PrefillLayout& lo) {
+    return lo.scratch_end <= GPT2_MEM_BYTES;
 }
 
 // The flagship (T = 64) map. Benches pinned to the 64-token prefill shape use
@@ -241,6 +272,16 @@ static_assert(kMap.wt_end > kMap.wt_base, "weight region wraps");
 static_assert(kMap.scratch_end < GPT2_MEM_BYTES,
               "gpt2 prefill scratch overruns 512 MiB");
 static_assert((kMap.resid_cur & 127u) == 0u, "activation region misaligned");
+
+// ---- arbitrary-length budget (Phase 4) --------------------------------------
+// The whole point of the runtime map: the model's own context ceiling must fit
+// the fixed 512 MiB. Checked here so a regression in any region's width is a
+// COMPILE error rather than a failed 1024-token run.
+static_assert(layout_fits(make_prefill_layout(t_pad_m_for(kMaxSeqLen),
+                                              t_pad_n_for(kMaxSeqLen))),
+              "gpt2 prefill scratch at the wpe ceiling (T=1024) overruns 512 MiB");
+static_assert(kMaxSeqLen >= kT, "the wpe extent must cover the flagship prompt");
+static_assert(kLmRows >= 16u, "the narrow-M lm_head window must fit lm_c");
 
 }  // namespace gpt2_prefill
 

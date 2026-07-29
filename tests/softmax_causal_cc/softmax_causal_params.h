@@ -39,7 +39,11 @@
  * a PADDED column stride:
  *
  *   t_len   (arg5)          the real sequence length: the number of score ROWS
- *                           processed AND the causal length. % SC_LANES == 0.
+ *                           processed AND the causal length. ANY value >= 1 --
+ *                           the row space is walked in ceil(t_len/num_warps)
+ *                           waves behind a warp-uniform `row < t_len` guard, so
+ *                           an arbitrary prompt length needs no row padding
+ *                           (project-plans/firmly-braiding-finch.md Phase 4).
  *   t_pad_n (arg4 high bits) the score / P ROW STRIDE in elements (T_padN, the
  *                           128-granular padded column count the S matmul
  *                           produces). % SC_LANES == 0, >= t_len.
@@ -79,7 +83,8 @@
 #endif
 
 SC_STATIC_ASSERT(SC_T_DEFAULT % SC_LANES == 0u,
-                 "the sequence length T must be a multiple of the warp width");
+                 "the default shape's row STRIDE (== SC_T_DEFAULT when the bench "
+                 "runs square) must be a multiple of the warp width");
 SC_STATIC_ASSERT(SC_ARG4(31u, 1024u) == (31u | (1024u << 8)),
                  "arg4 packing must be shift-in-low-8 | stride-in-high-bits");
 SC_STATIC_ASSERT(SC_P_RSHIFT == 9u, "P_RSHIFT is 9 (mirrors gpt2_model.py _P_RSHIFT)");

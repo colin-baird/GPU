@@ -240,6 +240,21 @@ if(_gpt2_prefill_ok)
     add_test(NAME gpt2_prefill_cc_synth_decomposed_w2
              COMMAND gpt2_prefill_cc_bench --decomposed-attn --num-warps=2)
 
+    # ARBITRARY-LENGTH synthetic prefill (project-plans/firmly-braiding-finch.md
+    # Phase 4): the same 2-layer chain at T=160, i.e. T_padM 192 (64-granular
+    # matmul M) and T_padN 256 (128-granular score columns). This is the
+    # always-run CI gate on every padded path at once -- padded matmul rows,
+    # runtime elementwise row counts, the decomposed attention arm at a non-64
+    # length, and the causal masking of padded score columns -- all against the
+    # same C++ stage goldens the T=64 chain uses. The w4 entry re-tiles the warp
+    # grid (m_bands 1 -> 32-row M tiles) over the same shape.
+    add_test(NAME gpt2_prefill_cc_synth_t160 COMMAND gpt2_prefill_cc_bench --seq-len=160)
+    add_test(NAME gpt2_prefill_cc_synth_t160_w4 COMMAND gpt2_prefill_cc_bench
+             --seq-len=160 --num-warps=4)
+    # A SHORTER-than-64 prompt is the other padded case: T_padM 64 with 24 padded
+    # matmul rows, and the decomposed arm at t_len < the tile.
+    add_test(NAME gpt2_prefill_cc_synth_t40 COMMAND gpt2_prefill_cc_bench --seq-len=40)
+
     # Real 12-layer prefill: opt-in, SKIPs (exit 77) without models/gpt2/artifacts/.
     # Generous timeout (the 50304-wide lm_head is the single biggest matmul).
     add_test(NAME gpt2_prefill_cc_real COMMAND gpt2_prefill_cc_bench --real
@@ -254,4 +269,26 @@ if(_gpt2_prefill_ok)
              --decomposed-attn --artifacts-dir=${_gpt2_artifacts_dir})
     set_tests_properties(gpt2_prefill_cc_real_decomposed
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200)
+
+    # ARBITRARY-LENGTH REAL prefill (project-plans/firmly-braiding-finch.md
+    # Phase 4). The committed per-stage goldens exist only for the 64-token study
+    # prompt, so these lengths are gated against the Phase-0 fixed-point model
+    # instead: tools/gpt2_prefill_ref.py tokenizes a prompt, truncates it to an
+    # exact length, gets `gpt2_model.py gen-ref`'s int32 last-token logits row +
+    # argmax for those very ids, and requires the simulator to reproduce both
+    # bit-exactly. Opt-in (numpy + weights + a built bench; SKIP 77 otherwise).
+    #   t200 — a NON-multiple of 64 and of 128: T_padM 256, T_padN 256.
+    #   t288 — beyond 256 with a T_padN that differs from T_padM (320 vs 384).
+    add_test(NAME gpt2_prefill_real_ref_t200
+             COMMAND ${CMAKE_COMMAND} -E env python3
+                     ${CMAKE_SOURCE_DIR}/tools/gpt2_prefill_ref.py
+                     --prompt-len 200 --build-dir ${CMAKE_BINARY_DIR}
+                     --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
+    add_test(NAME gpt2_prefill_real_ref_t288
+             COMMAND ${CMAKE_COMMAND} -E env python3
+                     ${CMAKE_SOURCE_DIR}/tools/gpt2_prefill_ref.py
+                     --prompt-len 288 --build-dir ${CMAKE_BINARY_DIR}
+                     --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
+    set_tests_properties(gpt2_prefill_real_ref_t200 gpt2_prefill_real_ref_t288
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 14400)
 endif()

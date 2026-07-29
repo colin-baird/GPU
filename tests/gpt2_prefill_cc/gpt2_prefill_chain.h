@@ -380,7 +380,16 @@ struct BlockBufs {
     uint32_t resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
              ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params;
 };
-struct BlockDims { uint32_t C, QKV_N, FF, T, n_head, hd; };
+// One layer's shape. `T` is the REAL token-row count (the elementwise stages'
+// runtime row count, the per-head slice count, the causal length); `t_pad_m` is
+// that count padded up to the matmul_shared SM-tile M contract, which is what
+// every matmul launch in the block uses as its M. They are equal at the flagship
+// T = 64 (and at every 64-multiple), so the padded rows only exist for
+// arbitrary-length prompts (project-plans/firmly-braiding-finch.md Phase 4).
+// Padded rows are computed but never consumed: the elementwise stages stop at T,
+// so a padded row's content is whatever the previous stage left there — exact by
+// construction, because no real row's value depends on any other row.
+struct BlockDims { uint32_t C, QKV_N, FF, T, t_pad_m, n_head, hd; };
 struct ChainElfs {
     std::string ln, attn, matmul, rq_plain, rq_gelu, resid;
     // FUSED-EPILOG matmul variants (MM_FUSE builds of matmul_shared;
@@ -408,11 +417,14 @@ struct AttnDecomp {
     gpt2_attn::DecompElfs elfs;
 };
 
-// Shape-aware arm selection: T > 64 MUST decompose (the fused kernel's whole
-// [T][T] score matrix is SMEM-resident and its TMEM map is exactly full at 64);
-// at T == 64 the fused arm wins and the decomposed path is the A/B gate only.
+// Shape-aware arm selection: the fused `attention_head` kernel is built for
+// EXACTLY ATTN_T (64) rows — its [T][T] score matrix is SMEM-resident and its
+// TMEM map is exactly full at that shape — so every other length must decompose,
+// longer ones because the fused kernel cannot hold them and shorter ones because
+// it cannot express them. At T == 64 the fused arm wins and the decomposed path
+// is the A/B gate only (--decomposed-attn).
 inline bool use_decomposed_attn(const Options& opt, uint32_t t_len) {
-    return t_len > ATTN_T || opt.decomposed_attn;
+    return t_len != ATTN_T || opt.decomposed_attn;
 }
 
 inline bool g_failed = false;
@@ -458,6 +470,11 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
                       const LayerRT& L, Agg& agg, const QkvHook& after_qkv = {},
                       const AttnDecomp* dec = nullptr) {
     const uint32_t T = d.T, C = d.C, QKV_N = d.QKV_N, FF = d.FF;
+    // Matmul M: the PADDED row count (see BlockDims). Elementwise stages keep T.
+    const uint32_t MM_M = d.t_pad_m;
+    if (MM_M < T) {
+        throw std::invalid_argument("BlockDims.t_pad_m must be >= T");
+    }
     auto& mem = model.memory();
     auto write_rq = [&](uint32_t bias, uint32_t m, uint32_t gm) {
         mem.write32(b.rq_params + RQ_PARAM_BIAS, bias);
@@ -510,11 +527,11 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
         // 2+3 fused qkv matmul+requant: post_ln . qkvW -> qkv(i8)
         write_mmf(b.qkv, L.qkv_bias, L.qkv_m, 0, 0, 0, 0);
         do_launch(model, config, elf.mm_fplain,
-                  {b.post_ln, L.qkv_wt, b.rq_params, mmf_pack(T, sh_hi(L.qkv_s, "qkv_s"), 0), QKV_N, C},
+                  {b.post_ln, L.qkv_wt, b.rq_params, mmf_pack(MM_M, sh_hi(L.qkv_s, "qkv_s"), 0), QKV_N, C},
                   opt.max_cycles, Cls::Matmul, agg, "qkv matmul+requant");
     } else {
         // 2 qkv matmul: post_ln . qkvW -> qkvC(i32)
-        do_launch(model, config, elf.matmul, {b.post_ln, L.qkv_wt, b.qkvC, T, QKV_N, C},
+        do_launch(model, config, elf.matmul, {b.post_ln, L.qkv_wt, b.qkvC, MM_M, QKV_N, C},
                   opt.max_cycles, Cls::Matmul, agg, "qkv matmul");
         // 3 qkv requant -> qkv(i8)
         write_rq(L.qkv_bias, L.qkv_m, 0);
@@ -576,11 +593,11 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
         write_mmf(b.resid1, L.proj_bias, L.proj_m, 0,
                   b.resid_cur, L.resid1_m16h, L.resid1_m16a);
         do_launch(model, config, elf.mm_fresid,
-                  {b.ctx, L.proj_wt, b.rq_params, mmf_pack(T, sh_hi(L.proj_s, "proj_s"), sh_lo(L.resid1_s16, "resid1_s16")), C, C},
+                  {b.ctx, L.proj_wt, b.rq_params, mmf_pack(MM_M, sh_hi(L.proj_s, "proj_s"), sh_lo(L.resid1_s16, "resid1_s16")), C, C},
                   opt.max_cycles, Cls::Matmul, agg, "proj matmul+requant+resid1");
     } else {
         // 5 proj matmul: ctx . projW -> projC(i32)
-        do_launch(model, config, elf.matmul, {b.ctx, L.proj_wt, b.projC, T, C, C},
+        do_launch(model, config, elf.matmul, {b.ctx, L.proj_wt, b.projC, MM_M, C, C},
                   opt.max_cycles, Cls::Matmul, agg, "proj matmul");
         // 6 proj requant -> attn_out(i8)
         write_rq(L.proj_bias, L.proj_m, 0);
@@ -601,19 +618,19 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
         // 9+10 fused fc1 matmul+GELU chain: post_ln . fc1W -> gelu(i8)
         write_mmf(b.gelu, L.fc1_bias, L.fc1_m, L.gelu_m, 0, 0, 0);
         do_launch(model, config, elf.mm_fgelu,
-                  {b.post_ln, L.fc1_wt, b.rq_params, mmf_pack(T, sh_lo(L.fc1_s, "fc1_s"), sh_hi(L.gelu_s, "gelu_s")), FF, C},
+                  {b.post_ln, L.fc1_wt, b.rq_params, mmf_pack(MM_M, sh_lo(L.fc1_s, "fc1_s"), sh_hi(L.gelu_s, "gelu_s")), FF, C},
                   opt.max_cycles, Cls::Matmul, agg, "fc1 matmul+gelu");
         // 11+12+13 fused fc2 matmul+requant+resid2: gelu . fc2W (+resid1
         // carry) -> resid_cur(i16) [next layer input]
         write_mmf(b.resid_cur, L.fc2_bias, L.fc2_m, 0,
                   b.resid1, L.resid2_m16h, L.resid2_m16a);
         do_launch(model, config, elf.mm_fresid,
-                  {b.gelu, L.fc2_wt, b.rq_params, mmf_pack(T, sh_hi(L.fc2_s, "fc2_s"), sh_lo(L.resid2_s16, "resid2_s16")), C, FF},
+                  {b.gelu, L.fc2_wt, b.rq_params, mmf_pack(MM_M, sh_hi(L.fc2_s, "fc2_s"), sh_lo(L.resid2_s16, "resid2_s16")), C, FF},
                   opt.max_cycles, Cls::Matmul, agg, "fc2 matmul+requant+resid2");
         return;
     }
     // 9 fc1 matmul: post_ln . fc1W -> fc1C(i32)
-    do_launch(model, config, elf.matmul, {b.post_ln, L.fc1_wt, b.fc1C, T, FF, C},
+    do_launch(model, config, elf.matmul, {b.post_ln, L.fc1_wt, b.fc1C, MM_M, FF, C},
               opt.max_cycles, Cls::Matmul, agg, "fc1 matmul");
     // 10 fc1 gelu -> gelu(i8)
     write_rq(L.fc1_bias, L.fc1_m, L.gelu_m);
@@ -623,7 +640,7 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
                   opt.max_cycles, Cls::Epilog, agg, "fc1 gelu");
     }
     // 11 fc2 matmul: gelu . fc2W -> fc2C(i32)
-    do_launch(model, config, elf.matmul, {b.gelu, L.fc2_wt, b.fc2C, T, C, FF},
+    do_launch(model, config, elf.matmul, {b.gelu, L.fc2_wt, b.fc2C, MM_M, C, FF},
               opt.max_cycles, Cls::Matmul, agg, "fc2 matmul");
     // 12 fc2 requant -> mlp_out(i8)
     write_rq(L.fc2_bias, L.fc2_m, 0);
