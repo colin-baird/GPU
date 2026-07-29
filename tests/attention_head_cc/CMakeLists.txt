@@ -30,13 +30,22 @@ add_executable(attention_head_cc_bench attention_head_cc_bench.cpp)
 add_dependencies(attention_head_cc_bench
     attention_head_cc_kernel
     attention_head_stageonly_cc_kernel
-    attention_head_notranspose_cc_kernel)
+    attention_head_notranspose_cc_kernel
+    # --decomposed A/B arm (project-plans/firmly-braiding-finch.md Phase 3):
+    # the same S / softmax / P.V / ctx-epilog launch chain the prefill chain
+    # takes at T > 64, driven here at the T=64 oracle shape.
+    matmul_shared_cc_kernel
+    softmax_causal_cc_kernel
+    attn_ctx_epilog_cc_kernel)
 target_link_libraries(attention_head_cc_bench PRIVATE gpu_sim_lib)
 target_include_directories(attention_head_cc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(attention_head_cc_bench PRIVATE
     ATTENTION_HEAD_KERNEL_ELF="${attention_head_cc_kernel_ELF}"
     ATTENTION_HEAD_STAGEONLY_ELF="${attention_head_stageonly_cc_kernel_ELF}"
     ATTENTION_HEAD_NOTRANSPOSE_ELF="${attention_head_notranspose_cc_kernel_ELF}"
+    MATMUL_SHARED_ELF="${matmul_shared_cc_kernel_ELF}"
+    SOFTMAX_CAUSAL_ELF="${softmax_causal_cc_kernel_ELF}"
+    ATTN_CTX_EPILOG_ELF="${attn_ctx_epilog_cc_kernel_ELF}"
     SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_bringup_image.bin")
 
 # Real mode (--real) needs the GPT-2 memory map (tests/gpt2_prefill_cc) and, when
@@ -65,3 +74,18 @@ add_test(NAME attention_head_cc_bench_w3 COMMAND attention_head_cc_bench --num-w
 add_test(NAME attention_head_cc_real COMMAND attention_head_cc_bench --real
          --artifacts-dir=${_gpt2_artifacts_dir})
 set_tests_properties(attention_head_cc_real PROPERTIES SKIP_RETURN_CODE 77)
+
+# DECOMPOSED-vs-FUSED A/B at the T=64 oracle shape
+# (project-plans/firmly-braiding-finch.md Phase 3). The decomposed arm is what
+# T > 64 prefill will run; at T == 64 it exists only to be gated, PER STAGE
+# (S / P + padding / den / C2 / ctx), against the reference the fused kernel is
+# itself gated against. Always-run synthetic CI + the real 12-head variant.
+add_test(NAME attention_head_cc_decomposed COMMAND attention_head_cc_bench --decomposed)
+# 4 warps: the S launch's SM tile becomes 32x128 (m_bands 1) -- a different
+# tiling of the same shape, still exact.
+add_test(NAME attention_head_cc_decomposed_w4
+         COMMAND attention_head_cc_bench --decomposed --num-warps=4)
+add_test(NAME attention_head_cc_decomposed_real
+         COMMAND attention_head_cc_bench --real --decomposed
+         --artifacts-dir=${_gpt2_artifacts_dir})
+set_tests_properties(attention_head_cc_decomposed_real PROPERTIES SKIP_RETURN_CODE 77)

@@ -23,14 +23,31 @@
 //      two small param blocks. Every region is a 128-B multiple so bases stay
 //      aligned.
 //
-// RUNTIME PARAMETERIZATION (project-plans/firmly-braiding-finch.md Phase 1).
-// The map is a RUNTIME struct built by make_prefill_layout(t_pad_m) rather than
-// a fixed constexpr bump allocation, so arbitrary-length prefill can re-size the
-// activation region without touching any call site. The allocation ORDER and the
-// alignment rules are unchanged, and the static_assert block at the bottom pins
-// every field at t_pad_m == 64 (== GPT2_SEQ_LEN) to the offsets the constexpr
-// map produced, field by field. The factory is constexpr, so those checks cost
-// nothing at run time.
+//   3. DECOMPOSED-ATTENTION scratch, sized by (t_pad_m, t_pad_n) and appended
+//      AFTER every pre-existing region so no established offset moves. The
+//      decomposed prefill-attention arm (project-plans/firmly-braiding-finch.md
+//      Phase 3) keeps the [T][T] score matrix in DRAM by design; these are the
+//      per-head buffers it round-trips through:
+//        dec_kt     int8  [HD][t_pad_n]      host-staged K^T matmul B operand
+//        dec_v      int8  [t_pad_n][HD]      K-padded V operand (pad rows zero)
+//        dec_scores int32 [t_pad_m][t_pad_n] S = Q.K^T
+//        dec_p      int8  [t_pad_m][t_pad_n] max-scaled P (padded cols zero)
+//        dec_den    int32 [t_pad_m]          per-row softmax denominators
+//        dec_c2     int32 [t_pad_m][HD]      C2 = P.V (the epilog's input)
+//      All are reused across heads and layers (one head in flight at a time).
+//
+// RUNTIME PARAMETERIZATION (project-plans/firmly-braiding-finch.md Phases 1+3).
+// The map is a RUNTIME struct built by make_prefill_layout(t_pad_m, t_pad_n)
+// rather than a fixed constexpr bump allocation, so arbitrary-length prefill can
+// re-size the activation region without touching any call site. The allocation
+// ORDER and the alignment rules are unchanged, and the static_assert block at the
+// bottom pins every field at (t_pad_m, t_pad_n) == (64, 128) to the offsets the
+// constexpr map produced, field by field. The factory is constexpr, so those
+// checks cost nothing at run time.
+//
+// T_padM vs T_padN: the token-row count pads to 64 (the matmul_shared SM-tile M
+// contract) and the SCORE COLUMN count pads to 128 (the wspec N contract), so the
+// two are separate parameters. t_pad_n does not affect any pre-existing field.
 // ============================================================================
 #ifndef GPT2_PREFILL_LAYOUT_H
 #define GPT2_PREFILL_LAYOUT_H
@@ -64,10 +81,19 @@ constexpr uint32_t kLmWtBytes = kC * kVocabPad;   // 38,633,472
 
 constexpr uint32_t kParam = 128u;   // param-block size (128-B aligned)
 
+// Padding granularities. Token rows pad to the matmul_shared SM-tile M (64);
+// score columns pad to the wspec N contract (128).
+constexpr uint32_t kTPadMGran = 64u;
+constexpr uint32_t kTPadNGran = 128u;
+constexpr uint32_t pad_up(uint32_t v, uint32_t g) { return ((v + g - 1u) / g) * g; }
+constexpr uint32_t t_pad_m_for(uint32_t t) { return pad_up(t, kTPadMGran); }
+constexpr uint32_t t_pad_n_for(uint32_t t) { return pad_up(t, kTPadNGran); }
+
 // The whole prefill scratch map for one padded token-row count. Every field is
 // an absolute DRAM byte address; the weight-region fields are t_pad_m-invariant.
 struct PrefillLayout {
     uint32_t t_pad_m;                       // padded token rows the buffers hold
+    uint32_t t_pad_n;                       // padded score COLUMNS (128-granular)
 
     // Transposed-weight region.
     uint32_t wt_base, lm_wt, wt_end;
@@ -76,7 +102,10 @@ struct PrefillLayout {
     uint32_t resid_cur, resid1, post_ln, qkv_c, qkv;
     uint32_t q_head, k_head, v_head, ctx_head, ctx;
     uint32_t proj_c, attn_out, fc1_c, gelu, fc2_c, mlp_out, lnf, lm_c;
-    uint32_t emb_wte, emb_wpe, attn_params, rq_params, scratch_end;
+    uint32_t emb_wte, emb_wpe, attn_params, rq_params, dec_base;
+
+    // Decomposed-attention scratch (appended after every pre-existing region).
+    uint32_t dec_kt, dec_v, dec_scores, dec_p, dec_den, dec_c2, scratch_end;
 
     // Per-(layer, matrix) transposed-weight bases.
     constexpr uint32_t layer_qkv_wt(uint32_t layer) const {
@@ -95,7 +124,7 @@ struct PrefillLayout {
 
 // Bump-allocate the map for `t_pad_m` padded token rows (each base = previous +
 // previous size; all sizes are 128-B multiples because every width is).
-constexpr PrefillLayout make_prefill_layout(uint32_t t_pad_m) {
+constexpr PrefillLayout make_prefill_layout(uint32_t t_pad_m, uint32_t t_pad_n) {
     const uint32_t i16_row = t_pad_m * kC * 2u;        // int16 [T][768]
     const uint32_t i8_768 = t_pad_m * kC;              // int8  [T][768]
     const uint32_t i8_2304 = t_pad_m * kQkvN;          // int8  [T][2304]
@@ -108,6 +137,7 @@ constexpr PrefillLayout make_prefill_layout(uint32_t t_pad_m) {
 
     PrefillLayout lo{};
     lo.t_pad_m = t_pad_m;
+    lo.t_pad_n = t_pad_n;
     lo.wt_base = GPT2_SCRATCH_BASE;
     lo.lm_wt = lo.wt_base + kNLayer * kLayerWtStride;
     lo.wt_end = lo.lm_wt + kLmWtBytes;
@@ -134,14 +164,26 @@ constexpr PrefillLayout make_prefill_layout(uint32_t t_pad_m) {
     lo.emb_wpe = lo.emb_wte + i16_row;            // int8 gathered wpe rows
     lo.attn_params = lo.emb_wpe + i8_768;         // attention param block
     lo.rq_params = lo.attn_params + kParam;       // requant param block
-    lo.scratch_end = lo.rq_params + kParam;
+    lo.dec_base = lo.rq_params + kParam;          // end of the pre-decomposed map
+
+    // Decomposed-attention scratch. Every width below is a multiple of 128 B
+    // (kHD == 64 and t_pad_n is 128-granular), so all bases stay 128-B aligned;
+    // dec_den is rounded up explicitly because t_pad_m*4 is only 256 B at 64.
+    lo.dec_kt = lo.dec_base;                                  // int8  [HD][t_pad_n]
+    lo.dec_v = lo.dec_kt + kHD * t_pad_n;                     // int8  [t_pad_n][HD]
+    lo.dec_scores = lo.dec_v + t_pad_n * kHD;                 // int32 [t_pad_m][t_pad_n]
+    lo.dec_p = lo.dec_scores + t_pad_m * t_pad_n * 4u;        // int8  [t_pad_m][t_pad_n]
+    lo.dec_den = lo.dec_p + t_pad_m * t_pad_n;                // int32 [t_pad_m]
+    lo.dec_c2 = lo.dec_den + ((t_pad_m * 4u + 127u) & ~127u); // int32 [t_pad_m][HD]
+    lo.scratch_end = lo.dec_c2 + t_pad_m * kHD * 4u;
     return lo;
 }
 
 // The flagship (T = 64) map. Benches pinned to the 64-token prefill shape use
 // this instance directly; arbitrary-length callers build their own with
-// make_prefill_layout(t_pad_m).
-constexpr PrefillLayout kMap = make_prefill_layout(kT);
+// make_prefill_layout(t_pad_m_for(T), t_pad_n_for(T)).
+constexpr PrefillLayout kMap =
+    make_prefill_layout(t_pad_m_for(kT), t_pad_n_for(kT));
 
 // ---- T = 64 offset lock -----------------------------------------------------
 // Field-by-field proof that the runtime factory reproduces the pre-runtime
@@ -174,7 +216,22 @@ static_assert(kMap.emb_wte - kMap.wt_end == 15450112u, "emb_wte moved");
 static_assert(kMap.emb_wpe - kMap.wt_end == 15548416u, "emb_wpe moved");
 static_assert(kMap.attn_params - kMap.wt_end == 15597568u, "attn_params moved");
 static_assert(kMap.rq_params - kMap.wt_end == 15597696u, "rq_params moved");
-static_assert(kMap.scratch_end - kMap.wt_end == 15597824u, "scratch_end moved");
+// dec_base is the FORMER scratch_end: the decomposed-attention regions are
+// appended above it, so this one assertion proves nothing below them moved.
+static_assert(kMap.dec_base - kMap.wt_end == 15597824u,
+              "a pre-decomposed activation region changed size");
+
+// Decomposed-attention scratch at (t_pad_m, t_pad_n) == (64, 128): kt 8 KB,
+// v 8 KB, scores 32 KB, p 8 KB, den 128 B (padded from 256 B of int32), c2 16 KB.
+static_assert(kMap.t_pad_n == 128u, "T=64 pads to 128 score columns");
+static_assert(kMap.dec_kt - kMap.dec_base == 0u, "dec_kt moved");
+static_assert(kMap.dec_v - kMap.dec_base == 8192u, "dec_v moved");
+static_assert(kMap.dec_scores - kMap.dec_base == 16384u, "dec_scores moved");
+static_assert(kMap.dec_p - kMap.dec_base == 49152u, "dec_p moved");
+static_assert(kMap.dec_den - kMap.dec_base == 57344u, "dec_den moved");
+static_assert(kMap.dec_c2 - kMap.dec_base == 57600u, "dec_c2 moved");
+static_assert(kMap.scratch_end - kMap.dec_base == 73984u, "scratch_end moved");
+static_assert((kMap.dec_c2 & 127u) == 0u, "decomposed scratch misaligned");
 
 static_assert(kMap.layer_qkv_wt(0) == kMap.wt_base, "layer 0 qkv weight moved");
 static_assert(kMap.layer_fc2_wt(11) + kFc2WtBytes == kMap.lm_wt,

@@ -34,12 +34,34 @@
 #define SOFTMAX_CAUSAL_PARAMS_H
 
 /* ---- Dims ------------------------------------------------------------------
- * T (the sequence length; scores are [T][T]) is a RUNTIME kernel arg (arg5) —
- * the packed-arg row-count idiom, here in the spare sixth arg. One ELF covers
- * every T that is a multiple of SC_LANES. The per-lane column count is derived
- * at run time as T / SC_LANES; SC_T_DEFAULT is only the bench's default shape. */
+ * TWO runtime dimensions, because the decomposed prefill-attention path
+ * (project-plans/firmly-braiding-finch.md Phase 3) stores the score matrix with
+ * a PADDED column stride:
+ *
+ *   t_len   (arg5)          the real sequence length: the number of score ROWS
+ *                           processed AND the causal length. % SC_LANES == 0.
+ *   t_pad_n (arg4 high bits) the score / P ROW STRIDE in elements (T_padN, the
+ *                           128-granular padded column count the S matmul
+ *                           produces). % SC_LANES == 0, >= t_len.
+ *
+ * The kernel sweeps all t_pad_n columns of each row, not just t_len: columns
+ * j >= t_len are >= t_len > i for every processed row i, so the EXISTING causal
+ * predicate (j <= i) masks them exactly like any other future column — seeded
+ * INT32_MIN in the max tree and stored as p = 0. That is the causality-by-
+ * padding argument, and it means the padded P columns are zero by construction,
+ * which is what makes the K-padded P.V matmul exact.
+ *
+ * arg4 packs the shift with the stride (the MM_FUSE arg3 precedent — the six
+ * crt0 arg slots are full): arg4 = (s & 0xFF) | (t_pad_n << 8). Use SC_ARG4().
+ * s <= 63 and t_pad_n <= 2^24-1 by contract; both stay warp-uniform (a0-a5 are
+ * seeded uniform), so no new divergence spans. */
 #define SC_T_DEFAULT 64u  /* the GPT-2 prefill sequence length (bench default)   */
-#define SC_LANES     32u  /* warp width; each lane owns T/SC_LANES columns       */
+#define SC_LANES     32u  /* warp width; each lane owns t_pad_n/SC_LANES columns */
+
+#define SC_SHIFT_MASK  0xFFu   /* arg4 low bits: the score requant shift s       */
+#define SC_STRIDE_LSB  8u      /* arg4 high bits: the score/P row stride T_padN  */
+#define SC_ARG4(s, stride) \
+    (((uint32_t)(s) & SC_SHIFT_MASK) | ((uint32_t)(stride) << SC_STRIDE_LSB))
 
 /* ---- Quant constants (mirror gpt2_model.py) ------------------------------ */
 #define SC_P_RSHIFT 9u      /* e (Q0.16) -> max-scaled int8 P: sra_round(e, 9)   */
@@ -58,6 +80,8 @@
 
 SC_STATIC_ASSERT(SC_T_DEFAULT % SC_LANES == 0u,
                  "the sequence length T must be a multiple of the warp width");
+SC_STATIC_ASSERT(SC_ARG4(31u, 1024u) == (31u | (1024u << 8)),
+                 "arg4 packing must be shift-in-low-8 | stride-in-high-bits");
 SC_STATIC_ASSERT(SC_P_RSHIFT == 9u, "P_RSHIFT is 9 (mirrors gpt2_model.py _P_RSHIFT)");
 
 #endif /* SOFTMAX_CAUSAL_PARAMS_H */

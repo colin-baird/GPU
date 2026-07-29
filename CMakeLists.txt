@@ -84,6 +84,17 @@ if(BUILD_TESTS)
     # arrives end-to-end in Phase 2c). Runtime row-max + sum SMEM+BARRIER trees.
     add_subdirectory(tests/softmax_causal_cc)
 
+    # Attention context epilog, Phase 3 of project-plans/firmly-braiding-finch.md:
+    # attention_head's phase 7b (per-row RECIP_NORM + per-column requant) as a
+    # standalone elementwise launch reading its int32 P.V accumulator from DRAM.
+    # The ONE new kernel of the DECOMPOSED prefill-attention path, which lifts
+    # the fixed T=64 prompt ceiling by keeping the [T][T] score matrix in DRAM
+    # and expressing the two matmuls as ordinary matmul_shared launches.
+    # Synthetic weights-free CI bench, element-exact vs the single-copy stage
+    # golden the fused attention golden also calls. Added BEFORE
+    # attention_head_cc / gpt2_prefill_cc, which link its ELF.
+    add_subdirectory(tests/attn_ctx_epilog_cc)
+
     # Attention-head test bench, Phase 2c (project-plans/precious-tumbling-melody.md):
     # single-head causal attention (T=64, head_dim=64) -- int8 Q/K/V from DRAM ->
     # int8 context, chaining the computed-operand K-transpose staging, Q.K^T,

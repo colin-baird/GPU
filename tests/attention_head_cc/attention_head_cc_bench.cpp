@@ -36,6 +36,7 @@
 #include "../common/gpt2_stage_goldens.h"
 #include "../common/launch_sequencer.h"
 #include "attention_head_params.h"
+#include "gpt2_attn_decomposed.h"
 
 #include <array>
 #include <cstdint>
@@ -63,6 +64,18 @@
 #endif
 #ifndef ATTENTION_HEAD_NOTRANSPOSE_ELF
 #define ATTENTION_HEAD_NOTRANSPOSE_ELF "attention_head_notranspose_cc_kernel.elf"
+#endif
+// The three ELFs the DECOMPOSED arm (--decomposed) launches alongside the new
+// attn_ctx_epilog kernel; mm_pv MUST be the data-parallel matmul_shared build
+// (that launch drops to 2 warps).
+#ifndef MATMUL_SHARED_ELF
+#define MATMUL_SHARED_ELF "matmul_shared_cc_kernel.elf"
+#endif
+#ifndef SOFTMAX_CAUSAL_ELF
+#define SOFTMAX_CAUSAL_ELF "softmax_causal_cc_kernel.elf"
+#endif
+#ifndef ATTN_CTX_EPILOG_ELF
+#define ATTN_CTX_EPILOG_ELF "attn_ctx_epilog_cc_kernel.elf"
 #endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_bringup_image.bin"
@@ -96,6 +109,42 @@ constexpr uint32_t kCtxBase = 0x00103000u; // int8 [64][64]
 constexpr uint32_t kParamsBase = 0x00104000u;
 constexpr uint32_t kCxmBase = 0x00104100u; // int32 [64]
 
+// ---- decomposed-arm scratch -------------------------------------------------
+// One offset block, added to whichever base the mode uses (the synthetic map
+// below, or GPT2_SCRATCH_BASE in real mode). Sized for T = 64 / T_padN = 128:
+// kt 8 KB, v 8 KB, scores 32 KB, p 8 KB, den 256 B, c2 16 KB.
+constexpr uint32_t kDecOffKt = 0x10000u;
+constexpr uint32_t kDecOffV = 0x12000u;
+constexpr uint32_t kDecOffScores = 0x14000u;
+constexpr uint32_t kDecOffP = 0x1C000u;
+constexpr uint32_t kDecOffDen = 0x1E000u;
+constexpr uint32_t kDecOffC2 = 0x20000u;
+
+constexpr uint32_t kTPadM = 64u;    // token rows pad to the matmul SM tile M
+constexpr uint32_t kTPadN = 128u;   // score columns pad to the wspec N contract
+
+gpt2_attn::DecompBufs dec_bufs(uint32_t base) {
+    gpt2_attn::DecompBufs b;
+    b.kt = base + kDecOffKt;
+    b.v = base + kDecOffV;
+    b.scores = base + kDecOffScores;
+    b.p = base + kDecOffP;
+    b.den = base + kDecOffDen;
+    b.c2 = base + kDecOffC2;
+    return b;
+}
+gpt2_attn::DecompDims dec_dims() {
+    gpt2_attn::DecompDims d;
+    d.t_len = kT;
+    d.t_pad_m = kTPadM;
+    d.t_pad_n = kTPadN;
+    d.hd = kHD;
+    return d;
+}
+gpt2_attn::DecompElfs dec_elfs() {
+    return {MATMUL_SHARED_ELF, MATMUL_SHARED_ELF, SOFTMAX_CAUSAL_ELF, ATTN_CTX_EPILOG_ELF};
+}
+
 // Bit-exact single-head golden (mirrors tools/gpt2_model.py `_attention_fixed`
 // one head AND attention_head_kernel.c) now lives in the shared header
 // tests/common/gpt2_stage_goldens.h — one copy for all the GPT-2 benches. This
@@ -112,8 +161,107 @@ int8_t gen_i8(uint32_t seed, uint32_t a, uint32_t b) {
     return static_cast<int8_t>(static_cast<int32_t>(h % 255u) - 127);   // [-127,127]
 }
 
+// Per-stage mismatch counts of one decomposed head against the reference trace.
+struct DecompMismatch {
+    uint32_t s = 0, p = 0, den = 0, c2 = 0, ctx = 0;
+    uint32_t total() const { return s + p + den + c2 + ctx; }
+};
+
+// Gate ONE decomposed head against the fused arm's math, stage by stage. The
+// trace comes from gpt2_golden::attention_head_reference — the same routine the
+// fused kernel is gated against end-to-end — so "decomposed == trace" plus the
+// standing "fused == trace" gate is a transitive per-stage decomposed-vs-fused
+// equality. `ctx_golden`/`ctx_stride` name the expected int8 context rows.
+//
+// PADDING is checked too, not assumed: the padded score columns
+// [t_len, t_pad_n) must come out of softmax_causal as P == 0 (which is what
+// makes the K-padded P.V matmul exact), and the padded rows are simply never
+// read. Padded S columns hold whatever the matmul computed against the zeroed
+// K^T columns and are deliberately NOT compared.
+DecompMismatch check_decomposed(FunctionalModel& model, const gpt2_attn::DecompDims& d,
+                                const gpt2_attn::DecompBufs& b,
+                                const gpt2_golden::AttentionHeadTrace& tr,
+                                uint32_t ctx_base, const int8_t* ctx_golden,
+                                uint32_t ctx_stride, const char* tag) {
+    DecompMismatch m;
+    auto& mem = model.memory();
+    for (uint32_t i = 0; i < d.t_len; ++i) {
+        for (uint32_t j = 0; j < d.t_pad_n; ++j) {
+            const int8_t got_p =
+                static_cast<int8_t>(mem.read8(b.p + i * d.t_pad_n + j));
+            if (j < d.t_len) {
+                const int32_t got_s = static_cast<int32_t>(
+                    mem.read32(b.scores + (i * d.t_pad_n + j) * 4u));
+                const int32_t exp_s = tr.score[static_cast<size_t>(i) * d.t_len + j];
+                if (got_s != exp_s) {
+                    if (m.s < 4) {
+                        std::cerr << tag << ": S mismatch at (" << i << "," << j
+                                  << "): golden " << exp_s << " got " << got_s << "\n";
+                    }
+                    ++m.s;
+                }
+                const int8_t exp_p = tr.p[static_cast<size_t>(i) * d.t_len + j];
+                if (got_p != exp_p) {
+                    if (m.p < 4) {
+                        std::cerr << tag << ": P mismatch at (" << i << "," << j
+                                  << "): golden " << static_cast<int32_t>(exp_p) << " got "
+                                  << static_cast<int32_t>(got_p) << "\n";
+                    }
+                    ++m.p;
+                }
+            } else if (got_p != 0) {
+                // A non-zero PADDED P column would silently corrupt the
+                // K-padded P.V reduction.
+                if (m.p < 4) {
+                    std::cerr << tag << ": padded P column (" << i << "," << j
+                              << ") is " << static_cast<int32_t>(got_p) << ", must be 0\n";
+                }
+                ++m.p;
+            }
+        }
+        const int32_t got_den = static_cast<int32_t>(mem.read32(b.den + i * 4u));
+        if (got_den != tr.den[i]) {
+            if (m.den < 4) {
+                std::cerr << tag << ": den mismatch at row " << i << ": golden "
+                          << tr.den[i] << " got " << got_den << "\n";
+            }
+            ++m.den;
+        }
+        for (uint32_t col = 0; col < d.hd; ++col) {
+            const int32_t got_c2 =
+                static_cast<int32_t>(mem.read32(b.c2 + (i * d.hd + col) * 4u));
+            const int32_t exp_c2 = tr.c2[static_cast<size_t>(i) * d.hd + col];
+            if (got_c2 != exp_c2) {
+                if (m.c2 < 4) {
+                    std::cerr << tag << ": C2 mismatch at (" << i << "," << col
+                              << "): golden " << exp_c2 << " got " << got_c2 << "\n";
+                }
+                ++m.c2;
+            }
+            const int8_t got_ctx =
+                static_cast<int8_t>(mem.read8(ctx_base + i * d.hd + col));
+            const int8_t exp_ctx = ctx_golden[static_cast<size_t>(i) * ctx_stride + col];
+            if (got_ctx != exp_ctx) {
+                if (m.ctx < 4) {
+                    std::cerr << tag << ": ctx mismatch at (" << i << "," << col
+                              << "): golden " << static_cast<int32_t>(exp_ctx) << " got "
+                              << static_cast<int32_t>(got_ctx) << "\n";
+                }
+                ++m.ctx;
+            }
+        }
+    }
+    return m;
+}
+
 struct Options {
     bool real_mode = false;
+    // Run the DECOMPOSED four-launch attention arm instead of the fused
+    // single-launch kernel (project-plans/firmly-braiding-finch.md Phase 3).
+    // At T == 64 this is an A/B gate ONLY -- the fused arm stays production --
+    // so the mode additionally verifies every intermediate (S, P+den, C2, ctx)
+    // against the reference the fused kernel is itself gated against.
+    bool decomposed = false;
     uint32_t num_warps = MAX_WARPS;
     uint32_t memory_latency = SimConfig{}.external_memory_latency_cycles;
     uint64_t max_cycles = 20'000'000;
@@ -146,10 +294,13 @@ Options parse_options(int argc, char* argv[]) {
             std::cerr << "Usage: " << argv[0]
                       << " [--real] [--num-warps=N] [--memory-latency=N] [--max-cycles=N]\n"
                       << "         [--json] [--memory-backend=<fixed|dramsim3>]\n"
-                      << "         [--dramsim3-config-path=<file>] [--artifacts-dir=<dir>]\n";
+                      << "         [--dramsim3-config-path=<file>] [--artifacts-dir=<dir>]\n"
+                      << "         [--decomposed]\n";
             std::exit(0);
         } else if (arg == "--real") {
             options.real_mode = true;
+        } else if (arg == "--decomposed") {
+            options.decomposed = true;
         } else if (arg == "--json") {
             options.json_output = true;
         } else if (arg.rfind("--num-warps=", 0) == 0) {
@@ -170,6 +321,12 @@ Options parse_options(int argc, char* argv[]) {
     }
     if (options.num_warps == 0 || options.num_warps > MAX_WARPS) {
         throw std::invalid_argument("num-warps must be in [1, " + std::to_string(MAX_WARPS) + "]");
+    }
+    if (options.decomposed && !gpt2_attn::decomposed_warp_gate(options.num_warps, dec_dims())) {
+        throw std::invalid_argument(
+            "--decomposed needs a matmul_shared warp grid whose SM tile divides "
+            "(T_padM=64, T_padN=128); num_warps=" + std::to_string(options.num_warps) +
+            " does not");
     }
     return options;
 }
@@ -226,9 +383,11 @@ int verify_synthetic(const Options& options, const LookupTable& sfu) {
     gen_constants(score_m, score_s, cx_m, cx_s);
 
     std::vector<int8_t> golden(kT * kHD);
+    gpt2_golden::AttentionHeadTrace trace;
     gpt2_golden::attention_head_reference(q.data(), k.data(), v.data(), kT, kHD, sfu,
                                           kFidExp2Neg, kFidRecipNorm, score_m, score_s,
-                                          cx_m.data(), cx_s, golden.data());
+                                          cx_m.data(), cx_s, golden.data(),
+                                          options.decomposed ? &trace : nullptr);
 
     SimConfig config = make_config(options, SimConfig{}.external_memory_size_bytes);
     config.validate();
@@ -251,6 +410,49 @@ int verify_synthetic(const Options& options, const LookupTable& sfu) {
     }
 
     LaunchResult lr;
+    if (options.decomposed) {
+        const gpt2_attn::DecompDims d = dec_dims();
+        const gpt2_attn::DecompBufs b = dec_bufs(kQBase);
+        const gpt2_attn::DecompConsts kc{score_m, score_s, kCxmBase, cx_s};
+        std::vector<LaunchResult> lrs;
+        const bool ok = gpt2_attn::run_head(model, config, options.max_cycles, d, b,
+                                            dec_elfs(), kc, kQBase, kKBase, kVBase,
+                                            kCtxBase, &lrs);
+        if (!ok) {
+            std::cerr << "attention_head[synthetic, decomposed]: stage '"
+                      << gpt2_attn::stage_name(
+                             static_cast<gpt2_attn::Stage>(lrs.size() - 1u))
+                      << "' " << (lrs.back().panicked ? "panicked" : "did not complete")
+                      << "\n";
+            return lrs.back().panicked ? kExitPanic : kExitIncomplete;
+        }
+        const DecompMismatch dm =
+            check_decomposed(model, d, b, trace, kCtxBase, golden.data(), kHD,
+                             "attention_head[synthetic, decomposed]");
+        std::cout << "attention-head DECOMPOSED A/B (C kernel_cc, synthetic)\n";
+        std::cout << "  T=" << d.t_len << " T_padM=" << d.t_pad_m << " T_padN=" << d.t_pad_n
+                  << " head_dim=" << d.hd << ", resident warps: " << options.num_warps << "\n";
+        uint64_t total = 0;
+        for (int i = 0; i < gpt2_attn::kNumStages; ++i) {
+            std::cout << "    " << std::left << std::setw(18)
+                      << gpt2_attn::stage_name(static_cast<gpt2_attn::Stage>(i))
+                      << std::right << " cyc=" << std::setw(9) << lrs[i].cycles
+                      << " issued=" << std::setw(9) << lrs[i].stats.total_instructions_issued
+                      << " divergent=" << lrs[i].stats.divergent_branches << "\n";
+            total += lrs[i].cycles;
+        }
+        std::cout << "  decomposed total cycles: " << total << "\n";
+        std::cout << "  per-stage mismatches: S=" << dm.s << " P(+padding)=" << dm.p
+                  << " den=" << dm.den << " C2=" << dm.c2 << " ctx=" << dm.ctx << "\n";
+        if (dm.total() != 0) {
+            std::cerr << "attention_head[synthetic, decomposed]: " << dm.total()
+                      << " mismatch(es) vs the fused arm's reference\n";
+            return kExitMismatch;
+        }
+        std::cout << "  RESULT attn_decomposed_ab PASS (every stage bit-exact vs the "
+                     "reference the fused arm is gated against)\n";
+        return kExitOk;
+    }
     if (!run_one(model, config, ATTENTION_HEAD_KERNEL_ELF,
                  {kQBase, kKBase, kVBase, kCtxBase, kParamsBase, 0u},
                  options.max_cycles, lr)) {
@@ -396,7 +598,7 @@ int run_synthetic(const Options& options) {
     // would leave trailing non-JSON text after it. Consumers (bench_compare.py,
     // and any json.loads of the whole stream) parse stdout as ONE document, so
     // the report must be the only thing on it.
-    if (options.num_warps == MAX_WARPS && !options.json_output) {
+    if (options.num_warps == MAX_WARPS && !options.json_output && !options.decomposed) {
         return measure(options);
     }
     return kExitOk;
@@ -459,9 +661,18 @@ int run_real(const Options& options) {
     const uint32_t ctx_base = GPT2_SCRATCH_BASE + 0x03000u;
     const uint32_t params_base = GPT2_SCRATCH_BASE + 0x04000u;
 
-    std::cout << "real attention (layer 0, " << n_head << " heads): num_warps="
+    std::cout << "real attention (layer 0, " << n_head << " heads"
+              << (options.decomposed ? ", DECOMPOSED arm" : "") << "): num_warps="
               << options.num_warps << " score_M=" << GPT2_h0_score_M
               << " score_s=" << GPT2_h0_score_s << " ctx_s=" << GPT2_h0_ctx_s << "\n";
+
+    // Decomposed A/B state: a host-side copy of the SFU image (for the
+    // per-stage reference trace) and the DRAM scratch block; unused on the
+    // fused arm, which gates against the artifact golden alone.
+    const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
+    const gpt2_attn::DecompDims dd = dec_dims();
+    const gpt2_attn::DecompBufs db = dec_bufs(GPT2_SCRATCH_BASE);
+    std::vector<int32_t> cx_m_host(kHD);
 
     uint64_t total_cycles = 0;
     uint32_t total_mismatches = 0;
@@ -480,6 +691,67 @@ int run_real(const Options& options) {
         model.memory().write32(params_base + ATTN_PARAM_SCORE_S, GPT2_h0_score_s);
         model.memory().write32(params_base + ATTN_PARAM_CX_S, GPT2_h0_ctx_s);
         model.memory().write32(params_base + ATTN_PARAM_CX_M_BASE, cx_m_base);
+
+        if (options.decomposed) {
+            // Reference trace for THIS head, from the same host-side Q/K/V the
+            // device sees, computed by the routine the fused arm is gated
+            // against — so per-stage equality is decomposed-vs-fused equality.
+            std::vector<int8_t> qh(kT * kHD), kh(kT * kHD), vh(kT * kHD), gh(kT * kHD);
+            for (uint32_t t = 0; t < kT; ++t) {
+                for (uint32_t di = 0; di < kHD; ++di) {
+                    qh[t * kHD + di] = static_cast<int8_t>(qkv[t * qkv_cols + 0u * ctx_cols + h * kHD + di]);
+                    kh[t * kHD + di] = static_cast<int8_t>(qkv[t * qkv_cols + 1u * ctx_cols + h * kHD + di]);
+                    vh[t * kHD + di] = static_cast<int8_t>(qkv[t * qkv_cols + 2u * ctx_cols + h * kHD + di]);
+                }
+            }
+            for (uint32_t c = 0; c < kHD; ++c) {
+                cx_m_host[c] = static_cast<int32_t>(model.memory().read32(cx_m_base + c * 4u));
+            }
+            gpt2_golden::AttentionHeadTrace trace;
+            gpt2_golden::attention_head_reference(qh.data(), kh.data(), vh.data(), kT, kHD,
+                                                  sfu, kFidExp2Neg, kFidRecipNorm,
+                                                  GPT2_h0_score_M, GPT2_h0_score_s,
+                                                  cx_m_host.data(), GPT2_h0_ctx_s, gh.data(),
+                                                  &trace);
+            const gpt2_attn::DecompConsts kc{GPT2_h0_score_M, GPT2_h0_score_s, cx_m_base,
+                                             GPT2_h0_ctx_s};
+            std::vector<LaunchResult> lrs;
+            if (!gpt2_attn::run_head(model, config, options.max_cycles, dd, db, dec_elfs(),
+                                     kc, q_base, k_base, v_base, ctx_base, &lrs)) {
+                std::cerr << "real head " << h << " [decomposed]: stage '"
+                          << gpt2_attn::stage_name(
+                                 static_cast<gpt2_attn::Stage>(lrs.size() - 1u))
+                          << "' " << (lrs.back().panicked ? "panicked" : "did not complete")
+                          << "\n";
+                return lrs.back().panicked ? kExitPanic : kExitIncomplete;
+            }
+            uint64_t head_cycles = 0;
+            for (const LaunchResult& r : lrs) head_cycles += r.cycles;
+            total_cycles += head_cycles;
+            // Per-stage vs the trace; ctx ALSO vs the artifact golden (the trace
+            // and the artifact must agree — that is the standing fused gate).
+            const std::string tag = "real head " + std::to_string(h) + " [decomposed]";
+            DecompMismatch dm = check_decomposed(model, dd, db, trace, ctx_base, gh.data(),
+                                                 kHD, tag.c_str());
+            uint32_t art = 0;
+            for (uint32_t t = 0; t < kT; ++t) {
+                for (uint32_t di = 0; di < kHD; ++di) {
+                    if (gh[t * kHD + di] !=
+                        static_cast<int8_t>(ctx_golden[t * ctx_cols + h * kHD + di])) {
+                        ++art;
+                    }
+                }
+            }
+            total_mismatches += dm.total() + art;
+            std::cout << "  head " << std::setw(2) << h << ": cycles=" << std::setw(9)
+                      << head_cycles << " (S " << lrs[0].cycles << " / softmax "
+                      << lrs[1].cycles << " / P.V " << lrs[2].cycles << " / epilog "
+                      << lrs[3].cycles << ")"
+                      << (dm.total() + art == 0
+                              ? "  BIT-EXACT (S/P/den/C2/ctx + blk0_ctx)\n"
+                              : "  MISMATCH x" + std::to_string(dm.total() + art) + "\n");
+            continue;
+        }
 
         LaunchResult lr;
         if (!run_one(model, config, ATTENTION_HEAD_KERNEL_ELF,

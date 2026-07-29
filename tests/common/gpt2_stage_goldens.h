@@ -171,6 +171,42 @@ inline int16_t resid_add16_elem(int32_t h, int32_t delta, int32_t m16h,
 }
 
 // ============================================================================
+// Attention context epilog, ONE row: RECIP_NORM(den) -> (mant, eexp), then per
+// column raw = rshift_round(c*mant, eexp) and cq = sat8(sra_round(raw*cx_m,
+// cx_s)). Bit-identical to attention_head_kernel.c phase 7b AND to the
+// standalone attn_ctx_epilog kernel (which is that phase reading C from DRAM).
+// `c_row` is the row's int32 P.V accumulator, `out_row` its int8 context.
+// ============================================================================
+inline void attn_ctx_epilog_row_reference(const int32_t* c_row, int32_t den,
+                                          uint32_t hd,
+                                          const gpu_sim::LookupTable& sfu,
+                                          uint8_t fid_recip_norm,
+                                          const int32_t* cx_m, uint32_t cx_s,
+                                          int8_t* out_row) {
+    const uint32_t packed =
+        gpu_sim::sfu_evaluate(sfu, fid_recip_norm, static_cast<uint32_t>(den));
+    const uint32_t mant = packed & 0xFFFFu;
+    const uint32_t eexp = packed >> 16;
+    for (uint32_t col = 0; col < hd; ++col) {
+        const int32_t raw = rshift_round_rt(
+            static_cast<int64_t>(c_row[col]) * static_cast<int64_t>(mant), eexp);
+        out_row[col] = sat8(sra_round64(
+            static_cast<int64_t>(raw) * static_cast<int64_t>(cx_m[col]), cx_s));
+    }
+}
+
+// Optional capture of the single-head attention intermediates, for the
+// decomposed-vs-fused per-stage A/B gate (project-plans/firmly-braiding-finch.md
+// Phase 3). Sizes: score/p are [t_len][t_len], den is [t_len], c2 (the raw P.V
+// int32 accumulator) is [t_len][hd].
+struct AttentionHeadTrace {
+    std::vector<int32_t> score;
+    std::vector<int8_t> p;
+    std::vector<int32_t> den;
+    std::vector<int32_t> c2;
+};
+
+// ============================================================================
 // Single-head causal attention. Bit-identical to the ONE-head slice of
 // tools/gpt2_model.py `_attention_fixed` AND attention_head_kernel.c: scores =
 // Q.K^T, causal max-scaled int8 softmax P (EXP2NEG), den = sum of stored P, P.V,
@@ -182,7 +218,8 @@ inline void attention_head_reference(const int8_t* q, const int8_t* k,
                                      uint8_t fid_exp2neg, uint8_t fid_recip_norm,
                                      int32_t score_m, uint32_t score_s,
                                      const int32_t* cx_m, uint32_t cx_s,
-                                     int8_t* ctx_out) {
+                                     int8_t* ctx_out,
+                                     AttentionHeadTrace* trace = nullptr) {
     std::vector<int32_t> score(static_cast<size_t>(t_len) * t_len);
     for (uint32_t i = 0; i < t_len; ++i) {
         for (uint32_t j = 0; j < t_len; ++j) {
@@ -193,6 +230,12 @@ inline void attention_head_reference(const int8_t* q, const int8_t* k,
             }
             score[i * t_len + j] = acc;
         }
+    }
+    if (trace != nullptr) {
+        trace->score = score;
+        trace->p.assign(static_cast<size_t>(t_len) * t_len, 0);
+        trace->den.assign(t_len, 0);
+        trace->c2.assign(static_cast<size_t>(t_len) * hd, 0);
     }
     std::vector<int32_t> p(t_len);
     for (uint32_t i = 0; i < t_len; ++i) {
@@ -218,20 +261,26 @@ inline void attention_head_reference(const int8_t* q, const int8_t* k,
         if (den < 1) {
             den = 1;
         }
-        const uint32_t packed =
-            gpu_sim::sfu_evaluate(sfu, fid_recip_norm, static_cast<uint32_t>(den));
-        const uint32_t mant = packed & 0xFFFFu;
-        const uint32_t eexp = packed >> 16;
+        // ctx numerator = P.V (the decomposed path's int32 C2), then the shared
+        // per-row RECIP_NORM + per-column requant epilog.
+        std::vector<int32_t> c2_row(hd);
         for (uint32_t col = 0; col < hd; ++col) {
             int32_t ctx_num = 0;
             for (uint32_t j = 0; j < t_len; ++j) {
                 ctx_num += p[j] * static_cast<int32_t>(v[j * hd + col]);
             }
-            const int32_t raw = rshift_round_rt(
-                static_cast<int64_t>(ctx_num) * static_cast<int64_t>(mant), eexp);
-            const int8_t cq =
-                sat8(sra_round64(static_cast<int64_t>(raw) * static_cast<int64_t>(cx_m[col]), cx_s));
-            ctx_out[i * hd + col] = cq;
+            c2_row[col] = ctx_num;
+        }
+        attn_ctx_epilog_row_reference(c2_row.data(), den, hd, sfu, fid_recip_norm,
+                                      cx_m, cx_s, &ctx_out[i * hd]);
+        if (trace != nullptr) {
+            for (uint32_t j = 0; j < t_len; ++j) {
+                trace->p[static_cast<size_t>(i) * t_len + j] = static_cast<int8_t>(p[j]);
+            }
+            trace->den[i] = den;
+            for (uint32_t col = 0; col < hd; ++col) {
+                trace->c2[static_cast<size_t>(i) * hd + col] = c2_row[col];
+            }
         }
     }
 }

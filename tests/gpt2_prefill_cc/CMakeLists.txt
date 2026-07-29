@@ -144,7 +144,12 @@ set(_gpt2_prefill_needed
     matmul_fused_plain_shadow_cc_kernel matmul_fused_gelu_shadow_cc_kernel
     matmul_fused_resid_shadow_cc_kernel matmul_shared_wspec_cc_kernel
     matmul_fused_plain_wspec_cc_kernel matmul_fused_gelu_wspec_cc_kernel
-    matmul_fused_resid_wspec_cc_kernel)
+    matmul_fused_resid_wspec_cc_kernel
+    # The DECOMPOSED prefill-attention arm's two extra kernels
+    # (project-plans/firmly-braiding-finch.md Phase 3): the S matmul and the
+    # P.V matmul reuse matmul_shared, so only the softmax and the new context
+    # epilog are additions.
+    softmax_causal_cc_kernel attn_ctx_epilog_cc_kernel)
 set(_gpt2_prefill_ok TRUE)
 foreach(_t ${_gpt2_prefill_needed})
     if(NOT TARGET ${_t})
@@ -162,7 +167,9 @@ if(_gpt2_prefill_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
         ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
-        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+        ${CMAKE_SOURCE_DIR}/tests/softmax_causal_cc
+        ${CMAKE_SOURCE_DIR}/tests/attn_ctx_epilog_cc)
     target_compile_definitions(gpt2_prefill_cc_bench PRIVATE
         LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
         ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"
@@ -185,6 +192,8 @@ if(_gpt2_prefill_ok)
         MATMUL_FUSED_PLAIN_WSPEC_ELF="${matmul_fused_plain_wspec_cc_kernel_ELF}"
         MATMUL_FUSED_GELU_WSPEC_ELF="${matmul_fused_gelu_wspec_cc_kernel_ELF}"
         MATMUL_FUSED_RESID_WSPEC_ELF="${matmul_fused_resid_wspec_cc_kernel_ELF}"
+        SOFTMAX_CAUSAL_ELF="${softmax_causal_cc_kernel_ELF}"
+        ATTN_CTX_EPILOG_ELF="${attn_ctx_epilog_cc_kernel_ELF}"
         SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
         GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
@@ -220,9 +229,29 @@ if(_gpt2_prefill_ok)
              --wspec-matmul --num-warps=2)
     set_tests_properties(gpt2_prefill_cc_synth_wspec_w2 PROPERTIES SKIP_RETURN_CODE 77)
 
+    # Same synthetic chain forced through the DECOMPOSED attention arm
+    # (project-plans/firmly-braiding-finch.md Phase 3): four DRAM-staged
+    # launches per head instead of the fused single launch. At T == 64 the
+    # decomposed path is NOT production -- the shape-aware arm select keeps the
+    # fused kernel -- so this is purely the always-run A/B gate that the
+    # decomposed chain the T > 64 work will use is bit-exact end to end.
+    add_test(NAME gpt2_prefill_cc_synth_decomposed
+             COMMAND gpt2_prefill_cc_bench --decomposed-attn)
+    add_test(NAME gpt2_prefill_cc_synth_decomposed_w2
+             COMMAND gpt2_prefill_cc_bench --decomposed-attn --num-warps=2)
+
     # Real 12-layer prefill: opt-in, SKIPs (exit 77) without models/gpt2/artifacts/.
     # Generous timeout (the 50304-wide lm_head is the single biggest matmul).
     add_test(NAME gpt2_prefill_cc_real COMMAND gpt2_prefill_cc_bench --real
              --artifacts-dir=${_gpt2_artifacts_dir})
     set_tests_properties(gpt2_prefill_cc_real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200)
+
+    # Real 12-layer prefill forced through the DECOMPOSED attention arm: the
+    # end-to-end bit-exactness gate on the arm at real weights (same last-token
+    # logits, same argmax 262). Opt-in; measures the decomposition overhead
+    # against the fused production number.
+    add_test(NAME gpt2_prefill_cc_real_decomposed COMMAND gpt2_prefill_cc_bench --real
+             --decomposed-attn --artifacts-dir=${_gpt2_artifacts_dir})
+    set_tests_properties(gpt2_prefill_cc_real_decomposed
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200)
 endif()

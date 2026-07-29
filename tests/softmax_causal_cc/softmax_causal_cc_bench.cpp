@@ -324,7 +324,7 @@ int run(const Options& options) {
 
         LaunchStep step{SOFTMAX_CAUSAL_KERNEL_ELF,
                         {kScoresBase, kPBase, kDenBase,
-                         static_cast<uint32_t>(kScoreM), kScoreS, kT},
+                         static_cast<uint32_t>(kScoreM), SC_ARG4(kScoreS, kT), kT},
                         options.max_cycles};
         const LaunchResult lr = run_launch(model, config, step, trace_options);
 

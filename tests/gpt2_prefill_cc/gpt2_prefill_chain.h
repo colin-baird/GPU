@@ -31,6 +31,7 @@
 #include "../common/launch_sequencer.h"
 #include "../matmul_shared_cc/matmul_fused_params.h"
 #include "attention_head_params.h"
+#include "gpt2_attn_decomposed.h"
 #include "requant_epilog_params.h"
 
 #include <array>
@@ -87,6 +88,13 @@ struct Options {
     // Explicit opt-out for real mode's shape-aware default (see the
     // resolve step at the end of parse_options).
     bool no_wspec_matmul = false;
+    // Force the DECOMPOSED prefill-attention arm at T == 64
+    // (project-plans/firmly-braiding-finch.md Phase 3). The arm is SHAPE-aware:
+    // T == 64 keeps the fused single-launch `attention_head` (production, and
+    // the strongest bit-exact oracle) and T > 64 takes the decomposed path, so
+    // this flag exists only to run the A/B gate at the oracle's shape. It must
+    // never change the T == 64 production cycle count when unset.
+    bool decomposed_attn = false;
     uint32_t num_warps = MAX_WARPS;
     uint64_t max_cycles = 200'000'000;
     std::string memory_backend = "fixed";
@@ -103,10 +111,13 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             std::cerr << "Usage: " << argv[0]
                       << " [--real] [--num-warps=N] [--max-cycles=N]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n"
-                      << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul] [--no-wspec-matmul]\n";
+                      << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul] [--no-wspec-matmul]\n"
+                      << "         [--decomposed-attn]\n";
             std::exit(0);
         } else if (arg == "--real") {
             o.real_mode = true;
+        } else if (arg == "--decomposed-attn") {
+            o.decomposed_attn = true;
         } else if (arg == "--shadow-matmul") {
             o.shadow_matmul = true;
         } else if (arg == "--wspec-matmul") {
@@ -387,6 +398,23 @@ struct ChainElfs {
 // right after the int8 qkv buffer (bufs.qkv) is fully written.
 using QkvHook = std::function<void()>;
 
+// The DECOMPOSED prefill-attention arm's descriptors (gpt2_attn_decomposed.h).
+// run_block takes a POINTER to one: null selects the fused single-launch
+// `attention_head` arm, which is what T == 64 production uses and which stays
+// byte-for-byte the same launch sequence it was before this arm existed.
+struct AttnDecomp {
+    gpt2_attn::DecompDims dims;
+    gpt2_attn::DecompBufs bufs;
+    gpt2_attn::DecompElfs elfs;
+};
+
+// Shape-aware arm selection: T > 64 MUST decompose (the fused kernel's whole
+// [T][T] score matrix is SMEM-resident and its TMEM map is exactly full at 64);
+// at T == 64 the fused arm wins and the decomposed path is the A/B gate only.
+inline bool use_decomposed_attn(const Options& opt, uint32_t t_len) {
+    return t_len > ATTN_T || opt.decomposed_attn;
+}
+
 inline bool g_failed = false;
 
 // Run one launch, accumulate into agg (class c), return completed && !panicked.
@@ -427,7 +455,8 @@ inline bool do_launch(FunctionalModel& model, SimConfig& config, const std::stri
 // invoked right after the qkv requant stage (bufs.qkv holds int8 Q|K|V).
 inline void run_block(FunctionalModel& model, SimConfig& config, const Options& opt,
                       const BlockDims& d, const BlockBufs& b, const ChainElfs& elf,
-                      const LayerRT& L, Agg& agg, const QkvHook& after_qkv = {}) {
+                      const LayerRT& L, Agg& agg, const QkvHook& after_qkv = {},
+                      const AttnDecomp* dec = nullptr) {
     const uint32_t T = d.T, C = d.C, QKV_N = d.QKV_N, FF = d.FF;
     auto& mem = model.memory();
     auto write_rq = [&](uint32_t bias, uint32_t m, uint32_t gm) {
@@ -504,14 +533,36 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
                 mem.write8(b.vHead + t * d.hd + di, mem.read8(b.qkv + row + 2u * C + h * d.hd + di));
             }
         }
-        mem.write32(b.attn_params + ATTN_PARAM_SCORE_M, static_cast<uint32_t>(L.score_m));
-        mem.write32(b.attn_params + ATTN_PARAM_SCORE_S, L.score_s);
-        mem.write32(b.attn_params + ATTN_PARAM_CX_S, L.ctx_s);
-        mem.write32(b.attn_params + ATTN_PARAM_CX_M_BASE, L.ctx_m + h * d.hd * 4u);
-        if (!do_launch(model, config, elf.attn,
-                       {b.qHead, b.kHead, b.vHead, b.ctxHead, b.attn_params, 0},
-                       opt.max_cycles, Cls::Attention, agg, "attention")) {
-            return;
+        if (dec != nullptr) {
+            // DECOMPOSED arm: four launches (S / softmax / P.V / ctx epilog)
+            // over DRAM-resident scores, all accounted to the attention class.
+            const gpt2_attn::DecompConsts k{L.score_m, L.score_s,
+                                            L.ctx_m + h * d.hd * 4u, L.ctx_s};
+            std::vector<LaunchResult> lrs;
+            const bool ok = gpt2_attn::run_head(model, config, opt.max_cycles, dec->dims,
+                                                dec->bufs, dec->elfs, k, b.qHead, b.kHead,
+                                                b.vHead, b.ctxHead, &lrs);
+            for (const LaunchResult& lr : lrs) {
+                agg.add(lr, Cls::Attention);
+            }
+            if (!ok) {
+                std::cerr << "  stage 'attention (decomposed, "
+                          << gpt2_attn::stage_name(
+                                 static_cast<gpt2_attn::Stage>(lrs.size() - 1u))
+                          << ")': kernel failed\n";
+                g_failed = true;
+                return;
+            }
+        } else {
+            mem.write32(b.attn_params + ATTN_PARAM_SCORE_M, static_cast<uint32_t>(L.score_m));
+            mem.write32(b.attn_params + ATTN_PARAM_SCORE_S, L.score_s);
+            mem.write32(b.attn_params + ATTN_PARAM_CX_S, L.ctx_s);
+            mem.write32(b.attn_params + ATTN_PARAM_CX_M_BASE, L.ctx_m + h * d.hd * 4u);
+            if (!do_launch(model, config, elf.attn,
+                           {b.qHead, b.kHead, b.vHead, b.ctxHead, b.attn_params, 0},
+                           opt.max_cycles, Cls::Attention, agg, "attention")) {
+                return;
+            }
         }
         for (uint32_t t = 0; t < T; ++t) {
             for (uint32_t di = 0; di < d.hd; ++di) {

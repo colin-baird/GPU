@@ -97,6 +97,14 @@
 // matmul_elfs, wspec_warp_gate) live in gpt2_prefill_chain.h, shared with the
 // decode harness; this bench's CMake target_compile_definitions supply the
 // real paths.
+// The DECOMPOSED prefill-attention arm's two extra ELFs (the S and P.V matmuls
+// reuse matmul_shared): project-plans/firmly-braiding-finch.md Phase 3.
+#ifndef SOFTMAX_CAUSAL_ELF
+#define SOFTMAX_CAUSAL_ELF "softmax_causal_cc_kernel.elf"
+#endif
+#ifndef ATTN_CTX_EPILOG_ELF
+#define ATTN_CTX_EPILOG_ELF "attn_ctx_epilog_cc_kernel.elf"
+#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
 #endif
@@ -107,6 +115,37 @@
 
 using namespace gpu_sim;
 using namespace gpt2_chain;
+
+namespace {
+
+// Build the DECOMPOSED prefill-attention arm's descriptors
+// (project-plans/firmly-braiding-finch.md Phase 3). `mm_s` is the S matmul's
+// arm — whatever matmul_shared build the chain resolved, wspec included, since
+// N = T_padN is 128-granular. The P.V matmul is pinned to the DATA-PARALLEL
+// build because N = head_dim = 64 forces a 2-warp SM tile.
+AttnDecomp make_attn_decomp(uint32_t t_len, uint32_t t_pad_m, uint32_t t_pad_n,
+                            uint32_t hd, const gpt2_attn::DecompBufs& bufs,
+                            const std::string& mm_s) {
+    AttnDecomp a;
+    a.dims = {t_len, t_pad_m, t_pad_n, hd};
+    a.bufs = bufs;
+    a.elfs = {mm_s, MATMUL_SHARED_ELF, SOFTMAX_CAUSAL_ELF, ATTN_CTX_EPILOG_ELF};
+    return a;
+}
+
+// The decomposed arm's S matmul inherits the caller's warp grid, so the grid's
+// SM tile must divide (T_padM, T_padN). Report + SKIP rather than mis-run.
+bool decomposed_gate(const Options& opt, const AttnDecomp& a) {
+    if (gpt2_attn::decomposed_warp_gate(opt.num_warps, a.dims)) {
+        return true;
+    }
+    std::cout << "SKIP: --decomposed-attn needs a matmul_shared warp grid whose SM tile "
+                 "divides (T_padM=" << a.dims.t_pad_m << ", T_padN=" << a.dims.t_pad_n
+              << "); got --num-warps=" << opt.num_warps << "\n";
+    return false;
+}
+
+}  // namespace
 
 // The real 12-layer chain needs the generated manifest (offsets + per-layer
 // constants); it is compiled only when present. The synthetic mode below owns
@@ -205,6 +244,21 @@ int run_real(const Options& opt) {
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
                          mm.fused_plain, mm.fused_gelu, mm.fused_resid};
 
+    // SHAPE-AWARE ATTENTION ARM. T == 64 keeps the fused single-launch
+    // attention_head (production and the strongest oracle); T > 64 must
+    // decompose. --decomposed-attn forces the decomposed arm at 64 for the A/B.
+    const gpt2_attn::DecompBufs dec_bufs{kMap.dec_kt, kMap.dec_v, kMap.dec_scores,
+                                         kMap.dec_p, kMap.dec_den, kMap.dec_c2};
+    const AttnDecomp dec = make_attn_decomp(kT, kMap.t_pad_m, kMap.t_pad_n, kHD,
+                                            dec_bufs, mm.shared);
+    const bool decomposed = use_decomposed_attn(opt, kT);
+    if (decomposed && !decomposed_gate(opt, dec)) {
+        return kExitSkip;
+    }
+    const AttnDecomp* dec_arm = decomposed ? &dec : nullptr;
+    std::cout << "  attention arm: " << (decomposed ? "DECOMPOSED (4 launches/head)"
+                                                    : "fused (1 launch/head)") << "\n";
+
     std::vector<Agg> layer_agg(kNLayer);
     Agg total;
     // Fold the embedding launch (resid class) into the totals.
@@ -226,7 +280,7 @@ int run_real(const Options& opt) {
             c.resid2_m16h, c.resid2_m16a, c.resid2_s16,
         };
         Agg& a = layer_agg[Lr];
-        run_block(model, config, opt, dims, bufs, elfs, L, a);
+        run_block(model, config, opt, dims, bufs, elfs, L, a, {}, dec_arm);
         if (g_failed) {
             std::cerr << "  layer " << Lr << " chain failed\n";
             return kExitIncomplete;
@@ -423,6 +477,12 @@ int run_synth(const Options& opt) {
     const uint32_t fc1C = alloc(T * FF * 4), gelu = alloc(T * FF), fc2C = alloc(T * C * 4), mlp_out = alloc(T * C);
     const uint32_t lnf = alloc(T * C), lmC = alloc(T * VOCAB * 4);
     const uint32_t attn_params = alloc(128), rq_params = alloc(128);
+    // Decomposed-attention scratch (only touched under --decomposed-attn, but
+    // allocated unconditionally so the map is one shape).
+    constexpr uint32_t TPM = 64, TPN = 128;   // T=64 pads to (64 rows, 128 cols)
+    const gpt2_attn::DecompBufs dec_bufs{
+        alloc(HD * TPN), alloc(TPN * HD), alloc(TPM * TPN * 4),
+        alloc(TPM * TPN), alloc(TPM * 4), alloc(TPM * HD * 4)};
     // All scratch is bump-allocated from 0x00100000 upward; the kernel_cc linker
     // pins code/.data/stacks to [0x03F00000, 0x04000000), so keep the DEFAULT
     // 64 MB external memory (shrinking it below the stack region panics every
@@ -562,6 +622,14 @@ int run_synth(const Options& opt) {
     const ChainElfs elfs{LAYERNORM_FULL_SYNTH_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF,
                          mm.fused_plain, mm.fused_gelu, mm.fused_resid};
+    // Shape-aware attention arm (see run_real); T == 64 here, so the decomposed
+    // path runs only under --decomposed-attn, as the always-run A/B gate.
+    const AttnDecomp dec = make_attn_decomp(T, TPM, TPN, HD, dec_bufs, mm.shared);
+    const bool decomposed = use_decomposed_attn(opt, T);
+    if (decomposed && !decomposed_gate(opt, dec)) {
+        return kExitSkip;
+    }
+    const AttnDecomp* dec_arm = decomposed ? &dec : nullptr;
     Agg total;
     for (uint32_t L = 0; L < NL; ++L) {
         LayerRT Lr{
@@ -576,7 +644,7 @@ int run_synth(const Options& opt) {
             lw[L].fc2, lc[L].fc2_bias, lc[L].fc2_M, kFc2S,
             kResid2H, kResid2A, kResid2S,
         };
-        run_block(model, config, opt, dims, bufs, elfs, Lr, total);
+        run_block(model, config, opt, dims, bufs, elfs, Lr, total, {}, dec_arm);
         if (g_failed) { std::cerr << "synth: layer " << L << " failed\n"; return kExitIncomplete; }
     }
     do_launch(model, config, LAYERNORM_FULL_SYNTH_ELF,
@@ -613,6 +681,8 @@ int run_synth(const Options& opt) {
 
     std::cout << "gpt2_prefill (C kernel_cc, synthetic-small: " << NL << " layers, d_model="
               << C << ", d_ff=" << FF << ", vocab=" << VOCAB << ", T=" << T << ") verified\n";
+    std::cout << "  attention arm: "
+              << (decomposed ? "DECOMPOSED (4 launches/head)" : "fused (1 launch/head)") << "\n";
     std::cout << "  resident warps: " << opt.num_warps << "\n";
     std::cout << "  memory backend: " << opt.memory_backend << "\n";
     std::cout << "  resid2 mismatches: " << mism << "  ln_f mismatches: " << lnf_m
