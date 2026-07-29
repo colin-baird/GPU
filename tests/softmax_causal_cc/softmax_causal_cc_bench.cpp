@@ -58,7 +58,7 @@ constexpr int kExitIncomplete = 2;
 constexpr int kExitPanic = 3;
 constexpr int kExitMismatch = 4;
 
-constexpr uint32_t kT = SC_T;   // 64
+constexpr uint32_t kT = SC_T_DEFAULT;   // 64 (T is a runtime kernel arg)
 constexpr uint8_t kFidExp2Neg = static_cast<uint8_t>(SC_SFU_FID_EXP2NEG);  // 1
 
 // Score requant (M, s). s = 11 (mirrors the softmax_row REQUANT_SH scale) and
@@ -324,7 +324,7 @@ int run(const Options& options) {
 
         LaunchStep step{SOFTMAX_CAUSAL_KERNEL_ELF,
                         {kScoresBase, kPBase, kDenBase,
-                         static_cast<uint32_t>(kScoreM), kScoreS, 0u},
+                         static_cast<uint32_t>(kScoreM), kScoreS, kT},
                         options.max_cycles};
         const LaunchResult lr = run_launch(model, config, step, trace_options);
 

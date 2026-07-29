@@ -30,15 +30,26 @@
 #ifndef LAYERNORM_FULL_PARAMS_H
 #define LAYERNORM_FULL_PARAMS_H
 
+/* ---- arg4 packing: token rows are a RUNTIME value -------------------------
+ * The token/row COUNT is passed at launch, so ONE ELF per WIDTH serves every
+ * row count (prefill T=64, single-token decode T=1, batched decode B in
+ * [1,16]) — the packed-arg row-count idiom (see
+ * resources/kernel_cc_programming_model.md). All six kernel args are already
+ * spoken for, so the count rides the spare high half of the requant-shift word
+ * (arg4): s is <= 63, rows <= LN_MAX_ROWS.
+ *
+ *   arg4 = (s & LN_SHIFT_MASK) | (rows << LN_ROWS_LSB)
+ *
+ * a0-a5 are seeded WARP-UNIFORM, so both unpacked fields are uniform: the
+ * `token < rows` guard still derives solely from warp_id + a uniform bound (the
+ * divergence pass prunes it) and the 64-bit variable-shift lowering's internal
+ * branches still prune. The fixed-wave/barrier structure keeps the barrier
+ * count uniform at any row count (num_waves = ceil(rows/num_warps)). */
+#define LN_SHIFT_MASK  0xFFFFu
+#define LN_ROWS_LSB    16u
+#define LN_MAX_ROWS    0xFFFFu
+
 /* ---- Dims (fixed at compile time) ---------------------------------------- */
-/* LN_TOKENS defaults to the 64-row GPT-2 prefill sequence length but is
- * #ifndef-overridable via add_gpu_kernel DEFINES so a single-token decode build
- * (LN_TOKENS=1u, project-plans/quietly-caching-heron.md Phase 2) re-dimensions
- * the row count from this same source. The fixed-wave/barrier structure keeps
- * the barrier count uniform at any row count (num_waves = ceil(T/num_warps)). */
-#ifndef LN_TOKENS
-#define LN_TOKENS   64u   /* T: token rows (GPT-2 prefill sequence length) */
-#endif
 /* LN_DMODEL / LN_CHUNKS default to GPT-2 d_model=768 but are #ifndef-overridable
  * via add_gpu_kernel DEFINES so a smaller CI config (e.g. the Phase-4 synthetic
  * prefill at d_model=128, LN_CHUNKS=4) can build a re-dimensioned variant ELF

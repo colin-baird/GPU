@@ -46,6 +46,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include "../common/elementwise_row_args.h"
 #include "../common/launch_sequencer.h"
 #include "attention_head_params.h"
 #include "requant_epilog_params.h"
@@ -332,7 +333,7 @@ int run_real(const Options& options) {
         StageRec s; s.name = "1  ln1";
         do_launch(s, LAYERNORM_FULL_ELF,
                   {kH0Resid, kPostLn1, AB + GPT2_h0_ln1_Mln_OFF, AB + GPT2_h0_ln1_bq_OFF,
-                   GPT2_h0_ln1_s, GPT2_h0_ln1_eps_ssq});
+                   gpt2_rows::ln_arg4(GPT2_h0_ln1_s, T), GPT2_h0_ln1_eps_ssq});
         s.mismatches = compare_region<int8_t>(model, kPostLn1, g_post_ln1, T * C, "post_ln1");
         failed |= (s.mismatches != 0); stages.push_back(s);
     }
@@ -346,7 +347,7 @@ int run_real(const Options& options) {
     {
         StageRec s; s.name = "3  qkv requant";
         write_rq_params(GPT2_h0_qkv_bias_OFF, GPT2_h0_qkv_M_OFF, 0);
-        do_launch(s, REQUANT_PLAIN_ELF, {kQkvC, kQkv, kRqParams, QKV_N, GPT2_h0_qkv_s, 0});
+        do_launch(s, REQUANT_PLAIN_ELF, {kQkvC, kQkv, kRqParams, QKV_N, GPT2_h0_qkv_s, T});
         s.mismatches = compare_region<int8_t>(model, kQkv, g_qkv, T * QKV_N, "qkv");
         failed |= (s.mismatches != 0); stages.push_back(s);
     }
@@ -396,7 +397,7 @@ int run_real(const Options& options) {
     {
         StageRec s; s.name = "6  proj requant";
         write_rq_params(GPT2_h0_proj_bias_OFF, GPT2_h0_proj_M_OFF, 0);
-        do_launch(s, REQUANT_PLAIN_ELF, {kProjC, kAttnOut, kRqParams, C, GPT2_h0_proj_s, 0});
+        do_launch(s, REQUANT_PLAIN_ELF, {kProjC, kAttnOut, kRqParams, C, GPT2_h0_proj_s, T});
         s.mismatches = compare_region<int8_t>(model, kAttnOut, g_attn_out, T * C, "attn_out");
         failed |= (s.mismatches != 0); stages.push_back(s);
     }
@@ -406,7 +407,8 @@ int run_real(const Options& options) {
         do_launch(s, RESID_ADD16_ELF,
                   {kH0Resid, kAttnOut, kResid1,
                    static_cast<uint32_t>(GPT2_h0_resid1_M16h),
-                   static_cast<uint32_t>(GPT2_h0_resid1_M16a), GPT2_h0_resid1_s16});
+                   static_cast<uint32_t>(GPT2_h0_resid1_M16a),
+                   gpt2_rows::ra_arg5(GPT2_h0_resid1_s16, T)});
         s.mismatches = compare_region<int16_t>(model, kResid1, g_resid1, T * C, "resid1");
         failed |= (s.mismatches != 0); stages.push_back(s);
     }
@@ -415,7 +417,7 @@ int run_real(const Options& options) {
         StageRec s; s.name = "8  ln2";
         do_launch(s, LAYERNORM_FULL_ELF,
                   {kResid1, kPostLn2, AB + GPT2_h0_ln2_Mln_OFF, AB + GPT2_h0_ln2_bq_OFF,
-                   GPT2_h0_ln2_s, GPT2_h0_ln2_eps_ssq});
+                   gpt2_rows::ln_arg4(GPT2_h0_ln2_s, T), GPT2_h0_ln2_eps_ssq});
         s.mismatches = compare_region<int8_t>(model, kPostLn2, g_post_ln2, T * C, "post_ln2");
         failed |= (s.mismatches != 0); stages.push_back(s);
     }
@@ -431,7 +433,7 @@ int run_real(const Options& options) {
         write_rq_params(GPT2_h0_fc1_bias_OFF, GPT2_h0_fc1_M_OFF, GPT2_h0_gelu_M_OFF);
         const uint32_t shifts = static_cast<uint32_t>(GPT2_h0_fc1_s) |
                                 (static_cast<uint32_t>(GPT2_h0_gelu_s) << 16);
-        do_launch(s, REQUANT_GELU_ELF, {kFc1C, kGelu, kRqParams, FF, shifts, 0});
+        do_launch(s, REQUANT_GELU_ELF, {kFc1C, kGelu, kRqParams, FF, shifts, T});
         s.mismatches = compare_region<int8_t>(model, kGelu, g_gelu, T * FF, "gelu");
         failed |= (s.mismatches != 0); stages.push_back(s);
     }
@@ -445,7 +447,7 @@ int run_real(const Options& options) {
     {
         StageRec s; s.name = "12 fc2 requant";
         write_rq_params(GPT2_h0_fc2_bias_OFF, GPT2_h0_fc2_M_OFF, 0);
-        do_launch(s, REQUANT_PLAIN_ELF, {kFc2C, kMlpOut, kRqParams, C, GPT2_h0_fc2_s, 0});
+        do_launch(s, REQUANT_PLAIN_ELF, {kFc2C, kMlpOut, kRqParams, C, GPT2_h0_fc2_s, T});
         s.mismatches = compare_region<int8_t>(model, kMlpOut, g_mlp_out, T * C, "mlp_out");
         failed |= (s.mismatches != 0); stages.push_back(s);
     }
@@ -455,7 +457,8 @@ int run_real(const Options& options) {
         do_launch(s, RESID_ADD16_ELF,
                   {kResid1, kMlpOut, kResid2,
                    static_cast<uint32_t>(GPT2_h0_resid2_M16h),
-                   static_cast<uint32_t>(GPT2_h0_resid2_M16a), GPT2_h0_resid2_s16});
+                   static_cast<uint32_t>(GPT2_h0_resid2_M16a),
+                   gpt2_rows::ra_arg5(GPT2_h0_resid2_s16, T)});
         s.mismatches = compare_region<int16_t>(model, kResid2, g_resid2, T * C, "resid2");
         failed |= (s.mismatches != 0); stages.push_back(s);
     }

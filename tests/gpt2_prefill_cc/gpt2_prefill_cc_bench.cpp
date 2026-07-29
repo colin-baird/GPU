@@ -155,13 +155,13 @@ int run_real(const Options& opt) {
     std::cout << "  pre-transposing weights (12 layers + lm_head, one-time HPS-DMA analog)...\n";
     for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {
         const auto& c = kLayer[Lr];
-        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, layer_qkv_wt(Lr), mem);
-        load_weight_transposed(bin, c.proj_wq_off, kC, kC, layer_proj_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, layer_fc1_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, layer_fc2_wt(Lr), mem);
+        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, kMap.layer_qkv_wt(Lr), mem);
+        load_weight_transposed(bin, c.proj_wq_off, kC, kC, kMap.layer_proj_wt(Lr), mem);
+        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, kMap.layer_fc1_wt(Lr), mem);
+        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, kMap.layer_fc2_wt(Lr), mem);
     }
     // lm_head weight [out=vocab_pad][in=C] -> [in=C][out=vocab_pad].
-    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, kLmWt, mem);
+    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, kMap.lm_wt, mem);
 
     // ---- Launch 0: embedding gather + requant via resid_add16 --------------
     // Gather wte_q[id[t]] (sign-extended int16) and wpe_q[t] (int8), then run
@@ -172,15 +172,16 @@ int run_real(const Options& opt) {
         const uint32_t wpe_row = AB + GPT2_wpe_q_OFF + t * kC;
         for (uint32_t ci = 0; ci < kC; ++ci) {
             const int8_t w = static_cast<int8_t>(mem.read8(wte_row + ci));
-            mem.write16(kEmbWte + (t * kC + ci) * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
-            mem.write8(kEmbWpe + t * kC + ci, mem.read8(wpe_row + ci));
+            mem.write16(kMap.emb_wte + (t * kC + ci) * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
+            mem.write8(kMap.emb_wpe + t * kC + ci, mem.read8(wpe_row + ci));
         }
     }
     Agg emb_agg;
     {
-        const std::array<uint32_t, 6> args{kEmbWte, kEmbWpe, kResidCur,
+        const std::array<uint32_t, 6> args{kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur,
                                            static_cast<uint32_t>(GPT2_emb_M16_1),
-                                           static_cast<uint32_t>(GPT2_emb_M16_2), GPT2_emb_s16};
+                                           static_cast<uint32_t>(GPT2_emb_M16_2),
+                                           ra_arg5(GPT2_emb_s16, kT)};
         const LaunchStep step{RESID_ADD16_ELF, args, opt.max_cycles};
         const LaunchResult lr = run_launch(model, config, step);
         emb_agg.add(lr, Cls::Resid);
@@ -189,16 +190,16 @@ int run_real(const Options& opt) {
             return lr.panicked ? kExitPanic : kExitIncomplete;
         }
     }
-    const uint32_t emb_mism = compare_region<int16_t>(model, kResidCur, g_h0, kT * kC, "h0.resid");
+    const uint32_t emb_mism = compare_region<int16_t>(model, kMap.resid_cur, g_h0, kT * kC, "h0.resid");
     std::cout << "  launch 0 embedding (resid_add16 gather+requant): "
               << (emb_mism == 0 ? "BIT-EXACT vs h0.resid" : "MISMATCH") << "\n";
     if (emb_mism != 0) return kExitMismatch;
 
     // ---- 12-layer chain ----------------------------------------------------
     const BlockDims dims{kC, kQkvN, kFF, kT, kNHead, kHD};
-    const BlockBufs bufs{kResidCur, kResid1, kPostLn, kQkvC, kQkv, kQHead, kKHead,
-                         kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
-                         kFc2C, kMlpOut, kAttnParams, kRqParams};
+    const BlockBufs bufs{kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv, kMap.q_head, kMap.k_head,
+                         kMap.v_head, kMap.ctx_head, kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu,
+                         kMap.fc2_c, kMap.mlp_out, kMap.attn_params, kMap.rq_params};
     const MatmulElfs mm = matmul_elfs(opt);
     const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
@@ -214,14 +215,14 @@ int run_real(const Options& opt) {
         const auto& c = kLayer[Lr];
         LayerRT L{
             AB + c.ln1_mln_off, AB + c.ln1_bq_off, c.ln1_s, c.ln1_eps_ssq,
-            layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
+            kMap.layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
             c.score_m, c.score_s, c.ctx_s, AB + c.ctx_m_off,
-            layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
+            kMap.layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
             c.resid1_m16h, c.resid1_m16a, c.resid1_s16,
             AB + c.ln2_mln_off, AB + c.ln2_bq_off, c.ln2_s, c.ln2_eps_ssq,
-            layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
+            kMap.layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
             AB + c.gelu_m_off, c.gelu_s,
-            layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
+            kMap.layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
             c.resid2_m16h, c.resid2_m16a, c.resid2_s16,
         };
         Agg& a = layer_agg[Lr];
@@ -235,8 +236,8 @@ int run_real(const Options& opt) {
         const std::string p = gdir + "blk" + std::to_string(Lr);
         const auto g_r1 = read_file(p + "_resid1.bin", kT * kC * 2u);
         const auto g_r2 = read_file(p + "_resid2.bin", kT * kC * 2u);
-        const uint32_t m1 = compare_region<int16_t>(model, kResid1, g_r1, kT * kC, "resid1");
-        const uint32_t m2 = compare_region<int16_t>(model, kResidCur, g_r2, kT * kC, "resid2");
+        const uint32_t m1 = compare_region<int16_t>(model, kMap.resid1, g_r1, kT * kC, "resid1");
+        const uint32_t m2 = compare_region<int16_t>(model, kMap.resid_cur, g_r2, kT * kC, "resid2");
         std::cout << "  layer " << std::setw(2) << Lr << ": cycles=" << std::setw(9) << a.cycles
                   << "  resid1 " << (m1 == 0 ? "OK" : "FAIL") << "  resid2 "
                   << (m2 == 0 ? "OK" : "FAIL") << "\n";
@@ -250,11 +251,11 @@ int run_real(const Options& opt) {
     // ---- ln_f + lm_head ----------------------------------------------------
     Agg lnf_agg, lm_agg;
     do_launch(model, config, LAYERNORM_FULL_ELF,
-              {kResidCur, kLnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
-               GPT2_lnf_s, GPT2_lnf_eps_ssq},
+              {kMap.resid_cur, kMap.lnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
+               ln_arg4(GPT2_lnf_s, kT), GPT2_lnf_eps_ssq},
               opt.max_cycles, Cls::LN, lnf_agg, "ln_f");
     if (g_failed) return kExitIncomplete;
-    const uint32_t lnf_mism = compare_region<int8_t>(model, kLnf, g_lnf, kT * kC, "ln_f");
+    const uint32_t lnf_mism = compare_region<int8_t>(model, kMap.lnf, g_lnf, kT * kC, "ln_f");
     std::cout << "  ln_f: cycles=" << lnf_agg.cycles << "  "
               << (lnf_mism == 0 ? "BIT-EXACT vs ln_f golden" : "MISMATCH") << "\n";
     if (lnf_mism != 0) return kExitMismatch;
@@ -271,11 +272,11 @@ int run_real(const Options& opt) {
     // the engine, when B-staging at ~4.9 B/cyc was the wall.
     const bool narrow_lm = opt.num_warps >= 4u;
     const uint32_t lm_m = narrow_lm ? 16u : kT;
-    const uint32_t lm_a = kLnf + (kT - lm_m) * kC;
+    const uint32_t lm_a = kMap.lnf + (kT - lm_m) * kC;
     const uint32_t chain_warps = config.num_warps;
     if (narrow_lm) config.num_warps = 4u;
     do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
-              {lm_a, kLmWt, kLmC, lm_m, kVocabPad, kC},
+              {lm_a, kMap.lm_wt, kMap.lm_c, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, lm_agg, "lm_head");
     config.num_warps = chain_warps;
     if (g_failed) return kExitIncomplete;
@@ -286,7 +287,7 @@ int run_real(const Options& opt) {
     const int32_t* gl = reinterpret_cast<const int32_t*>(g_logits.data());
     uint32_t logit_mism = 0;
     for (uint32_t v = 0; v < kVocabTrue; ++v) {
-        const int32_t got = static_cast<int32_t>(mem.read32(kLmC + (last_row + v) * 4u));
+        const int32_t got = static_cast<int32_t>(mem.read32(kMap.lm_c + (last_row + v) * 4u));
         if (got != gl[v] && logit_mism < 4) {
             std::cerr << "  logit mismatch at " << v << ": golden " << gl[v] << " got " << got << "\n";
         }
@@ -298,7 +299,7 @@ int run_real(const Options& opt) {
     std::vector<std::pair<int32_t, uint32_t>> top;
     top.reserve(kVocabTrue);
     for (uint32_t v = 0; v < kVocabTrue; ++v) {
-        const int32_t got = static_cast<int32_t>(mem.read32(kLmC + (last_row + v) * 4u));
+        const int32_t got = static_cast<int32_t>(mem.read32(kMap.lm_c + (last_row + v) * 4u));
         top.emplace_back(got, v);
         if (got > best) { best = got; best_id = v; }
     }
@@ -579,7 +580,8 @@ int run_synth(const Options& opt) {
         if (g_failed) { std::cerr << "synth: layer " << L << " failed\n"; return kExitIncomplete; }
     }
     do_launch(model, config, LAYERNORM_FULL_SYNTH_ELF,
-              {resid_cur, lnf, lnf_mln, lnf_bq, kLnS, kEps}, opt.max_cycles, Cls::LN, total, "ln_f");
+              {resid_cur, lnf, lnf_mln, lnf_bq, ln_arg4(kLnS, T), kEps},
+              opt.max_cycles, Cls::LN, total, "ln_f");
     if (g_failed) return kExitIncomplete;
     do_launch(model, config, mm.shared, {lnf, lmWt, lmC, T, VOCAB, C},
               opt.max_cycles, Cls::Matmul, total, "lm_head");

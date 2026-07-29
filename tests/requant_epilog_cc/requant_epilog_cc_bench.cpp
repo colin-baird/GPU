@@ -40,36 +40,6 @@
 #ifndef REQUANT_EPILOG_GELU_ELF
 #define REQUANT_EPILOG_GELU_ELF "requant_epilog_gelu_cc_kernel.elf"
 #endif
-#ifndef REQUANT_EPILOG_PLAIN_T1_ELF
-#define REQUANT_EPILOG_PLAIN_T1_ELF "requant_epilog_plain_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_T1_ELF
-#define REQUANT_EPILOG_GELU_T1_ELF "requant_epilog_gelu_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_PLAIN_B2_ELF
-#define REQUANT_EPILOG_PLAIN_B2_ELF "requant_epilog_plain_b2_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_B2_ELF
-#define REQUANT_EPILOG_GELU_B2_ELF "requant_epilog_gelu_b2_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_PLAIN_B4_ELF
-#define REQUANT_EPILOG_PLAIN_B4_ELF "requant_epilog_plain_b4_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_B4_ELF
-#define REQUANT_EPILOG_GELU_B4_ELF "requant_epilog_gelu_b4_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_PLAIN_B8_ELF
-#define REQUANT_EPILOG_PLAIN_B8_ELF "requant_epilog_plain_b8_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_B8_ELF
-#define REQUANT_EPILOG_GELU_B8_ELF "requant_epilog_gelu_b8_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_PLAIN_B16_ELF
-#define REQUANT_EPILOG_PLAIN_B16_ELF "requant_epilog_plain_b16_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_B16_ELF
-#define REQUANT_EPILOG_GELU_B16_ELF "requant_epilog_gelu_b16_cc_kernel.elf"
-#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
 #endif
@@ -84,7 +54,7 @@ constexpr int kExitIncomplete = 2;
 constexpr int kExitPanic = 3;
 constexpr int kExitMismatch = 4;
 
-constexpr uint32_t kRows = RQ_ROWS;  // 64
+constexpr uint32_t kRows = 64u;      // default row count (GPT-2 prefill T)
 
 // DRAM map (synthetic 64 MB config; clear of the kernel .data/stacks pinned to
 // [0x03F00000, 0x04000000)).
@@ -104,38 +74,11 @@ uint32_t mix(uint32_t h) {
     return h;
 }
 
-// Row-count variants: each entry is a pair of DEFINES rebuilds (PLAIN + GELU) of
-// the same kernel sources with RQ_ROWS pinned to `rows`. `--rows N` selects one
-// (--t1 is the legacy alias for `--rows 1`); B in {2,4,8,16} are the
-// batched-decode stream counts of project-plans/widely-weaving-wren.md. The
-// column count N stays a runtime kernel arg, so one ELF pair per B covers every
-// width.
-struct RowVariant {
-    uint32_t rows;
-    const char* plain_elf;
-    const char* gelu_elf;
-};
-
-constexpr RowVariant kRowVariants[] = {
-    {1u, REQUANT_EPILOG_PLAIN_T1_ELF, REQUANT_EPILOG_GELU_T1_ELF},
-    {2u, REQUANT_EPILOG_PLAIN_B2_ELF, REQUANT_EPILOG_GELU_B2_ELF},
-    {4u, REQUANT_EPILOG_PLAIN_B4_ELF, REQUANT_EPILOG_GELU_B4_ELF},
-    {8u, REQUANT_EPILOG_PLAIN_B8_ELF, REQUANT_EPILOG_GELU_B8_ELF},
-    {16u, REQUANT_EPILOG_PLAIN_B16_ELF, REQUANT_EPILOG_GELU_B16_ELF},
-    {kRows, REQUANT_EPILOG_PLAIN_ELF, REQUANT_EPILOG_GELU_ELF},
-};
-
-const RowVariant& variant_for_rows(uint32_t rows) {
-    std::string supported;
-    for (const RowVariant& variant : kRowVariants) {
-        if (variant.rows == rows) {
-            return variant;
-        }
-        supported += (supported.empty() ? "" : ", ") + std::to_string(variant.rows);
-    }
-    throw std::invalid_argument("no ELF built for --rows " + std::to_string(rows) +
-                                " (supported: " + supported + ")");
-}
+// Row count is a RUNTIME kernel arg (arg5), as is the column count N (arg3), so
+// ONE ELF pair (PLAIN + GELU) covers every count at every width: `--rows N`
+// simply changes the arg. --t1 is the legacy alias for `--rows 1`; B in
+// {2,4,8,16} are the batched-decode stream counts of
+// project-plans/widely-weaving-wren.md.
 
 struct Options {
     uint32_t num_warps = MAX_WARPS;
@@ -180,7 +123,9 @@ Options parse_options(int argc, char* argv[]) {
     if (o.num_warps == 0 || o.num_warps > MAX_WARPS) {
         throw std::invalid_argument("num-warps must be in [1, " + std::to_string(MAX_WARPS) + "]");
     }
-    variant_for_rows(o.rows);   // reject an unbuilt row count before any output
+    if (o.rows == 0u) {
+        throw std::invalid_argument("--rows must be >= 1");
+    }
     return o;
 }
 
@@ -202,10 +147,9 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
     const uint32_t n = gelu_mode ? 3072u : 768u;
     const uint32_t chunks = n / 32u;
     (void)chunks;
-    // --rows N (and its --t1 alias) selects the matching RQ_ROWS=N ELF pair; the
-    // golden below is generated for the same runtime row count.
-    const RowVariant& variant = variant_for_rows(options.rows);
-    const uint32_t rows = variant.rows;
+    // --rows N (and its --t1 alias) sets the RUNTIME row count passed in arg5;
+    // the golden below is generated for the same count.
+    const uint32_t rows = options.rows;
 
     // Deterministic int32 accumulators spanning the passthrough + mid ranges.
     std::vector<int32_t> cacc(rows * n);
@@ -263,8 +207,8 @@ bool run_and_check(const Options& options, const LookupTable& sfu, bool gelu_mod
     model.memory().write32(kParamsBase + RQ_PARAM_GELU_M, kGmBase);
     const uint32_t shifts = gelu_mode ? (s1 | (s2 << 16)) : s1;
 
-    const std::string elf = gelu_mode ? variant.gelu_elf : variant.plain_elf;
-    const LaunchStep step{elf, {kCBase, kYBase, kParamsBase, n, shifts, 0u}, options.max_cycles};
+    const std::string elf = gelu_mode ? REQUANT_EPILOG_GELU_ELF : REQUANT_EPILOG_PLAIN_ELF;
+    const LaunchStep step{elf, {kCBase, kYBase, kParamsBase, n, shifts, rows}, options.max_cycles};
     const LaunchResult lr = run_launch(model, config, step);
     total_cycles += lr.cycles;
     total_issued += lr.stats.total_instructions_issued;

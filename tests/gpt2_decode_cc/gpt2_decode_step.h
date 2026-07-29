@@ -5,14 +5,14 @@
 // T_cur-1 -> T_cur for a single fed token) as fine-grained host launches at
 // M=1 shapes, mirroring the prefill run_block() but:
 //
-//   * elementwise stages use the single-token (t1) kernel variants
-//     (layernorm_full_t1 / resid_add16_t1 / requant_epilog_{plain,gelu}_t1),
+//   * elementwise stages are the ordinary block-stage kernels launched with a
+//     row count of 1 (the count is a runtime launch argument, not a build),
 //   * the four projections + lm_head run the MM_MT16 narrow-M matmul_shared
 //     build as 4-warp launches (rationale and the classic-M=64 fallback are
 //     stated once at gpt2_decode_batch.h's kMPad / kMPadMt16, which is where
 //     the selection is implemented). The live activation is row 0 of the
 //     64-row A-staging buffers (rows 1..63 zeroed once at init, see the
-//     bench), and only C row 0 is consumed by the following t1 requant /
+//     bench), and only C row 0 is consumed by the following 1-row requant /
 //     argmax,
 //   * attention is the variable-T single-row `attention_decode` kernel reading
 //     the pinned KV cache (K/V of positions 0..T_cur-1) — the caller must have
@@ -23,7 +23,7 @@
 // above is exactly the B = 1 case of the batched lockstep routine, so this
 // header no longer implements it: run_decode_step() DELEGATES to
 // gpt2_decode_batch::run_decode_step_batched() with a one-element batch, a
-// one-entry row-ELF table {1 -> the t1 builds}, and an adapter that drops the
+// the same elementwise ELF set (launched at 1 row), and an adapter that drops the
 // (always 0) stream index from the gate. Single-stream and batched decode
 // therefore cannot drift — a change to the launch order, the KV addressing or
 // the MT16 override lands in both at once, and the standing real decode gates
@@ -43,7 +43,7 @@
 // and it RETURNS the argmax token id over the true vocab (the next fed token).
 // A caller loops it N times by feeding the returned id back as fed_token with
 // t_prev/t_cur incremented; the A-staging rows 1..63 stay zero across steps
-// because the t1 kernels only touch row 0.
+// because a 1-row elementwise launch only touches row 0.
 //
 // The optional `gate` callback fires after every stage with a golden key (e.g.
 // "blk3.qkv", "h0.resid", "ln_f", "logits_i32"), the device base of the live
@@ -85,16 +85,15 @@ using gpt2_decode_batch::DecodeBufs;
 using gpt2_decode_batch::DecodeModel;
 using gpt2_decode_batch::kMPad;
 
-// ---- ELF bundle for the decode step (t1 elementwise + matmul + attn_decode) --
-// This is the B = 1 row-ELF set plus the B-invariant matmul/attention builds;
+// ---- ELF bundle for the decode step (elementwise + matmul + attn_decode) -----
 // run_decode_step repackages it as a gpt2_decode_batch::BatchElfs, whose
 // identically-named fields carry the field documentation.
 struct DecodeElfs {
-    std::string ln_t1;        // layernorm_full_t1 (single-token LayerNorm)
+    std::string ln;         // layernorm_full
     std::string matmul;
-    std::string rq_plain_t1;  // requant_epilog_plain_t1
-    std::string rq_gelu_t1;   // requant_epilog_gelu_t1
-    std::string resid_t1;     // resid_add16_t1 (also drives the embedding add)
+    std::string rq_plain;   // requant_epilog_plain
+    std::string rq_gelu;    // requant_epilog_gelu
+    std::string resid;      // resid_add16 (also drives the embedding add)
     std::string attn_decode;
     std::string matmul_mt16;
 };
@@ -120,7 +119,7 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
     const gpt2_decode_batch::BatchElfs be{
         e.matmul, e.matmul_mt16, e.attn_decode, /*attn_decode_batched=*/std::string{},
         /*batched_attn=*/false,
-        {{1u, gpt2_decode_batch::RowElfs{e.ln_t1, e.rq_plain_t1, e.rq_gelu_t1, e.resid_t1}}}};
+        gpt2_decode_batch::RowElfs{e.ln, e.rq_plain, e.rq_gelu, e.resid}};
     // The single stream is always index 0 under a one-element batch, so the
     // adapter simply drops it.
     gpt2_decode_batch::BatchStageGate batch_gate;

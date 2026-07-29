@@ -67,21 +67,6 @@ static_assert(GPT2_h0_ln1_Q == LN_Q, "manifest ln1 Q disagrees with LN_Q");
 #ifndef LAYERNORM_FULL_KERNEL_ELF
 #define LAYERNORM_FULL_KERNEL_ELF "layernorm_full_cc_kernel.elf"
 #endif
-#ifndef LAYERNORM_FULL_T1_ELF
-#define LAYERNORM_FULL_T1_ELF "layernorm_full_t1_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_B2_ELF
-#define LAYERNORM_FULL_B2_ELF "layernorm_full_b2_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_B4_ELF
-#define LAYERNORM_FULL_B4_ELF "layernorm_full_b4_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_B8_ELF
-#define LAYERNORM_FULL_B8_ELF "layernorm_full_b8_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_B16_ELF
-#define LAYERNORM_FULL_B16_ELF "layernorm_full_b16_cc_kernel.elf"
-#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_bringup_image.bin"
 #endif
@@ -100,7 +85,7 @@ constexpr int kExitPanic = 3;
 constexpr int kExitMismatch = 4;
 constexpr int kExitSkip = 77;
 
-constexpr uint32_t kTokens = LN_TOKENS;   // 64
+constexpr uint32_t kTokens = 64u;         // default row count (GPT-2 prefill T)
 constexpr uint32_t kDModel = LN_DMODEL;   // 768
 constexpr uint8_t kFidRsqrt = LN_SFU_FID_RSQRT;  // 3
 
@@ -117,32 +102,17 @@ constexpr uint32_t kSynEpsSsq = 40u;          // SSQ epsilon
 // lives in the shared header tests/common/gpt2_stage_goldens.h — one copy for
 // all the GPT-2 benches. This bench uses gpt2_golden::ln_reference_row.
 
-// Row-count (token-count) variants: each entry is a DEFINES rebuild of the same
-// kernel source with LN_TOKENS pinned to `rows`. `--rows N` selects one (--t1 is
-// the legacy alias for `--rows 1`); B in {2,4,8,16} are the batched-decode
-// stream counts of project-plans/widely-weaving-wren.md. Synthetic mode only —
-// real mode always runs the full 64-token layer-0 row set.
-struct RowVariant {
-    uint32_t rows;
-    const char* elf;
-};
-
-constexpr RowVariant kRowVariants[] = {
-    {1u, LAYERNORM_FULL_T1_ELF},   {2u, LAYERNORM_FULL_B2_ELF},
-    {4u, LAYERNORM_FULL_B4_ELF},   {8u, LAYERNORM_FULL_B8_ELF},
-    {16u, LAYERNORM_FULL_B16_ELF}, {kTokens, LAYERNORM_FULL_KERNEL_ELF},
-};
-
-const char* elf_for_rows(uint32_t rows) {
-    std::string supported;
-    for (const RowVariant& variant : kRowVariants) {
-        if (variant.rows == rows) {
-            return variant.elf;
-        }
-        supported += (supported.empty() ? "" : ", ") + std::to_string(variant.rows);
+// Row count (token count) is a RUNTIME kernel value packed into the high half of
+// arg4 (layernorm_full_params.h), so ONE ELF covers every count: `--rows N`
+// simply changes the packed word. --t1 is the legacy alias for `--rows 1`;
+// B in {2,4,8,16} are the batched-decode stream counts of
+// project-plans/widely-weaving-wren.md. Synthetic mode only — real mode always
+// runs the full 64-token layer-0 row set.
+uint32_t ln_pack_arg4(uint32_t shift_s, uint32_t rows) {
+    if (shift_s > LN_SHIFT_MASK || rows > LN_MAX_ROWS) {
+        throw std::invalid_argument("layernorm_full: shift/rows out of packed-arg range");
     }
-    throw std::invalid_argument("no ELF built for --rows " + std::to_string(rows) +
-                                " (supported: " + supported + ")");
+    return shift_s | (rows << LN_ROWS_LSB);
 }
 
 struct Options {
@@ -221,6 +191,9 @@ Options parse_options(int argc, char* argv[]) {
     }
     if (options.num_warps == 0 || options.num_warps > MAX_WARPS) {
         throw std::invalid_argument("num-warps must be in [1, " + std::to_string(MAX_WARPS) + "]");
+    }
+    if (options.rows == 0u) {
+        throw std::invalid_argument("--rows must be >= 1");
     }
     return options;
 }
@@ -346,10 +319,10 @@ void print_json(uint64_t cycles, const Stats& stats, uint32_t num_warps, uint32_
 int run_synthetic(const Options& options) {
     const LookupTable sfu_table = load_lookup_table_image(SFU_IMAGE_PATH);
 
-    // --rows N (and its --t1 alias) selects the matching LN_TOKENS=N ELF; the
-    // golden below is generated for the same runtime token count.
+    // --rows N (and its --t1 alias) sets the RUNTIME token count passed in the
+    // high half of arg4; the golden below is generated for the same count.
     const uint32_t tokens = options.rows;
-    const char* elf = elf_for_rows(tokens);
+    const char* elf = LAYERNORM_FULL_KERNEL_ELF;
 
     // Build inputs + bit-exact golden.
     std::vector<int16_t> x(tokens * kDModel);
@@ -379,7 +352,7 @@ int run_synthetic(const Options& options) {
     config.kernel_args[1] = kSynYBase;
     config.kernel_args[2] = kSynMlnBase;
     config.kernel_args[3] = kSynBqBase;
-    config.kernel_args[4] = kSynShift;
+    config.kernel_args[4] = ln_pack_arg4(kSynShift, tokens);
     config.kernel_args[5] = kSynEpsSsq;
     config.validate();
 
@@ -527,7 +500,8 @@ int run_real(const Options& options) {
     load_lookup_table(model, SFU_IMAGE_PATH);
 
     LaunchStep step{LAYERNORM_FULL_KERNEL_ELF,
-                    {x_base, y_base, mln_base, bq_base, shift_s, eps_ssq},
+                    {x_base, y_base, mln_base, bq_base,
+                     ln_pack_arg4(shift_s, kTokens), eps_ssq},
                     options.max_cycles};
     TimingTraceOptions trace_options{options.trace_file_path};
     const LaunchResult result = run_launch(model, config, step, trace_options);

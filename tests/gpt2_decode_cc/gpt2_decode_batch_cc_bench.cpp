@@ -114,7 +114,6 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
-#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -141,76 +140,6 @@
 #ifndef ATTENTION_DECODE_BATCH_SYNTH_ELF
 #define ATTENTION_DECODE_BATCH_SYNTH_ELF "attention_decode_batch_synth_cc_kernel.elf"
 #endif
-// Row-count (B) elementwise builds, rows 2/4/8/16 (the widely-weaving-wren
-// Phase-0B DEFINES combos; row count 1 is the pre-existing "t1" naming).
-// requant has NO synth-width variant on purpose: its column count is a runtime
-// kernel arg, so the real-width RQ_ROWS=B ELFs serve both widths.
-#ifndef LAYERNORM_FULL_B2_ELF
-#define LAYERNORM_FULL_B2_ELF "layernorm_full_b2_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_B4_ELF
-#define LAYERNORM_FULL_B4_ELF "layernorm_full_b4_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_B8_ELF
-#define LAYERNORM_FULL_B8_ELF "layernorm_full_b8_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_B16_ELF
-#define LAYERNORM_FULL_B16_ELF "layernorm_full_b16_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_B2_ELF
-#define RESID_ADD16_B2_ELF "resid_add16_b2_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_B4_ELF
-#define RESID_ADD16_B4_ELF "resid_add16_b4_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_B8_ELF
-#define RESID_ADD16_B8_ELF "resid_add16_b8_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_B16_ELF
-#define RESID_ADD16_B16_ELF "resid_add16_b16_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_PLAIN_B2_ELF
-#define REQUANT_EPILOG_PLAIN_B2_ELF "requant_epilog_plain_b2_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_PLAIN_B4_ELF
-#define REQUANT_EPILOG_PLAIN_B4_ELF "requant_epilog_plain_b4_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_PLAIN_B8_ELF
-#define REQUANT_EPILOG_PLAIN_B8_ELF "requant_epilog_plain_b8_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_PLAIN_B16_ELF
-#define REQUANT_EPILOG_PLAIN_B16_ELF "requant_epilog_plain_b16_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_B2_ELF
-#define REQUANT_EPILOG_GELU_B2_ELF "requant_epilog_gelu_b2_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_B4_ELF
-#define REQUANT_EPILOG_GELU_B4_ELF "requant_epilog_gelu_b4_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_B8_ELF
-#define REQUANT_EPILOG_GELU_B8_ELF "requant_epilog_gelu_b8_cc_kernel.elf"
-#endif
-#ifndef REQUANT_EPILOG_GELU_B16_ELF
-#define REQUANT_EPILOG_GELU_B16_ELF "requant_epilog_gelu_b16_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_SYNTH_B2_ELF
-#define LAYERNORM_FULL_SYNTH_B2_ELF "layernorm_full_synth_b2_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_SYNTH_B4_ELF
-#define LAYERNORM_FULL_SYNTH_B4_ELF "layernorm_full_synth_b4_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_SYNTH_B2_ELF
-#define RESID_ADD16_SYNTH_B2_ELF "resid_add16_synth_b2_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_SYNTH_B4_ELF
-#define RESID_ADD16_SYNTH_B4_ELF "resid_add16_synth_b4_cc_kernel.elf"
-#endif
-// GPT2_BATCH_ROW_ELFS(B) expands to the four real-width ELF paths in RowElfs
-// field order (so a literal grep for REQUANT_EPILOG_PLAIN_B8_ELF's use site
-// finds only this paste -- the macros above are all consumed).
-#define GPT2_BATCH_ROW_ELFS(B)                                             \
-    LAYERNORM_FULL_B##B##_ELF, REQUANT_EPILOG_PLAIN_B##B##_ELF,            \
-        REQUANT_EPILOG_GELU_B##B##_ELF, RESID_ADD16_B##B##_ELF
 
 using namespace gpu_sim;
 using namespace gpt2_chain;
@@ -460,13 +389,16 @@ namespace {
 
 int run_real(const Options& opt, const BatchOptions& bo) {
     using namespace gpt2_prefill;
+    // RUNTIME KV-cache depth for this run. GPT2_DECODE_T_MAX is the pinned map
+    // budget's ceiling; every stride/address below is derived from this value.
+    constexpr uint32_t kTMax = GPT2_DECODE_T_MAX;
     namespace pf = gpt2_decode_prefill;
 
-    static_assert(GPT2_KV_BASE >= kScratchEnd,
+    static_assert(GPT2_KV_BASE >= kMap.scratch_end,
                   "KV cache base overlaps the prefill scratch region");
     static_assert(static_cast<uint64_t>(GPT2_KV_BASE) + GPT2_KV_ALL_STREAMS_BYTES <= GPT2_MEM_BYTES,
                   "batched KV cache overruns the 512 MiB map");
-    static_assert(kI32_Vocab == kMPad * kVocabPad * 4u, "lm_head C region size");
+    static_assert(kMap.emb_wte - kMap.lm_c == kMPad * kVocabPad * 4u, "lm_head C region size");
     static_assert(kParam >= AD_PARAM_BYTES_BATCHED,
                   "attention param region must hold the batched arm's words [4..7]");
 
@@ -499,9 +431,9 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         std::cerr << "  --steps must be in [1, " << (GPT2_DECODE_STEPS - 1u) << "]\n";
         return kExitError;
     }
-    if (kT + steps - 1u >= GPT2_DECODE_T_MAX) {
+    if (kT + steps - 1u >= kTMax) {
         std::cerr << "  KV bound violated: last fed position " << (kT + steps - 1u)
-                  << " >= T_MAX " << GPT2_DECODE_T_MAX << "\n";
+                  << " >= T_MAX " << kTMax << "\n";
         return kExitError;
     }
 
@@ -548,21 +480,13 @@ int run_real(const Options& opt, const BatchOptions& bo) {
                   << "\n";
     }
 
-    // Resolve the row-count ELF set BEFORE any simulation: an unbuilt B is a
-    // harness configuration error, and finding out after B prefills would waste
-    // tens of millions of simulated cycles.
-    std::map<uint32_t, RowElfs> rows{
-        {1u, RowElfs{LAYERNORM_FULL_T1_ELF, REQUANT_PLAIN_T1_ELF, REQUANT_GELU_T1_ELF,
-                     RESID_ADD16_T1_ELF}},
-        {2u, RowElfs{GPT2_BATCH_ROW_ELFS(2)}},
-        {4u, RowElfs{GPT2_BATCH_ROW_ELFS(4)}},
-        {8u, RowElfs{GPT2_BATCH_ROW_ELFS(8)}},
-        {16u, RowElfs{GPT2_BATCH_ROW_ELFS(16)}},
-    };
+    // The elementwise stages take their row count at launch, so ONE ELF set
+    // serves every B (project-plans/firmly-braiding-finch.md Phase 1).
+    const RowElfs rows{LAYERNORM_FULL_ELF, REQUANT_PLAIN_ELF, REQUANT_GELU_ELF,
+                       RESID_ADD16_ELF};
     const bool batched_attn = use_batched_attention(bo, B);
     const BatchElfs be{MATMUL_SHARED_ELF,        MATMUL_MT16_ELF, ATTENTION_DECODE_ELF,
                        ATTENTION_DECODE_BATCH_ELF, batched_attn,  rows};
-    be.elfs_for_rows(B);   // throws with the built-row-count list if B is unbuilt
 
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
     pf::prep_weights(mem, bin);
@@ -581,7 +505,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
                 if (snaps[i].prompt == prompts[s]) { reuse = static_cast<int>(i); break; }
             }
         }
-        const uint32_t kv_base = gpt2_kv_base_of_stream(s);
+        const uint32_t kv_base = gpt2_kv_base_of_stream(s, kTMax);
         if (reuse >= 0) {
             kv_restore(mem, kv_base, snaps[static_cast<size_t>(reuse)].kv);
             fed0[s] = snaps[static_cast<size_t>(reuse)].first_token;
@@ -598,15 +522,15 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         if (!pf::embed_prompt(model, config, opt, toks.data(), prefill)) return kExitIncomplete;
         // The study prompt's embedding has a golden; the rotated one does not.
         if (prompts[s] == study_prompt) {
-            h0_fail += (compare_region<int16_t>(model, kResidCur, g_h0, kT * kC,
+            h0_fail += (compare_region<int16_t>(model, kMap.resid_cur, g_h0, kT * kC,
                                                 "prefill h0.resid") != 0);
         }
-        if (!pf::run_blocks(model, config, opt, layers, kv_base, prefill)) return kExitIncomplete;
+        if (!pf::run_blocks(model, config, opt, layers, kv_base, kTMax, prefill)) return kExitIncomplete;
         uint32_t logits_row = 0;
         if (!pf::run_head(model, config, opt, prefill, logits_row)) return kExitIncomplete;
         fed0[s] = pf::argmax_true_vocab(mem, logits_row);
         snap_of[s] = static_cast<uint32_t>(snaps.size());
-        snaps.push_back(PrefillSnap{prompts[s], kv_snapshot(mem, kv_base, GPT2_KV_STREAM_STRIDE),
+        snaps.push_back(PrefillSnap{prompts[s], kv_snapshot(mem, kv_base, gpt2_kv_stream_bytes(kNLayer, kNHead, kHD, kTMax)),
                                     fed0[s]});
         ++real_prefills;
         if (!bo.json) {
@@ -626,22 +550,22 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     }
 
     // ---- decode setup: pad rows B..63 of the A-staging buffers -------------
-    zero_rows(mem, kPostLn, kC, B);
-    zero_rows(mem, kCtx, kC, B);
-    zero_rows(mem, kGelu, kFF, B);
-    zero_rows(mem, kLnf, kC, B);
+    zero_rows(mem, kMap.post_ln, kC, B);
+    zero_rows(mem, kMap.ctx, kC, B);
+    zero_rows(mem, kMap.gelu, kFF, B);
+    zero_rows(mem, kMap.lnf, kC, B);
 
     const DecodeModel M{
         AB, GPT2_wte_q_OFF, GPT2_wpe_q_OFF,
         GPT2_emb_M16_1, GPT2_emb_M16_2, GPT2_emb_s16,
-        kLmWt,
+        kMap.lm_wt,
         AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF, GPT2_lnf_s, GPT2_lnf_eps_ssq,
-        kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, GPT2_DECODE_T_MAX,
+        kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, kTMax,
         GPT2_KV_BASE,
     };
-    const DecodeBufs db{kEmbWte, kEmbWpe, kResidCur, kResid1, kPostLn, kQkvC, kQkv,
-                        kCtx, kProjC, kAttnOut, kFc1C, kGelu, kFc2C, kMlpOut, kLnf,
-                        kLmC, kAttnParams, kRqParams};
+    const DecodeBufs db{kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv,
+                        kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu, kMap.fc2_c, kMap.mlp_out, kMap.lnf,
+                        kMap.lm_c, kMap.attn_params, kMap.rq_params};
 
     // ---- batched decode steps ----------------------------------------------
     std::vector<StreamTrace> traces;
@@ -680,10 +604,10 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     // ---- PAD-ROW gate: rows B..63 must still be all-zero -------------------
     uint64_t pad_nonzero = 0;
     if (B < kMPad) {
-        pad_nonzero += count_nonzero_rows(mem, kPostLn, kC, B);
-        pad_nonzero += count_nonzero_rows(mem, kCtx, kC, B);
-        pad_nonzero += count_nonzero_rows(mem, kGelu, kFF, B);
-        pad_nonzero += count_nonzero_rows(mem, kLnf, kC, B);
+        pad_nonzero += count_nonzero_rows(mem, kMap.post_ln, kC, B);
+        pad_nonzero += count_nonzero_rows(mem, kMap.ctx, kC, B);
+        pad_nonzero += count_nonzero_rows(mem, kMap.gelu, kFF, B);
+        pad_nonzero += count_nonzero_rows(mem, kMap.lnf, kC, B);
     }
 
     // ---- GATE B: stream 1 vs a batch-1 re-run of the same prompt ------------
@@ -698,9 +622,9 @@ int run_real(const Options& opt, const BatchOptions& bo) {
             return kExitError;
         }
         const PrefillSnap& s1 = snaps[snap_of[1]];
-        kv_restore(mem, gpt2_kv_base_of_stream(solo_slot), s1.kv);
+        kv_restore(mem, gpt2_kv_base_of_stream(solo_slot, kTMax), s1.kv);
         DecodeModel Ms = M;
-        Ms.kv_base = gpt2_kv_base_of_stream(solo_slot);
+        Ms.kv_base = gpt2_kv_base_of_stream(solo_slot, kTMax);
         // The solo re-run always uses the LOOPED arm's unmodified single-stream
         // kernel. When the batch ran batched (the B >= 2 default), this gate is
         // therefore ALSO the cross-arm oracle: batched stream 1 must equal a
@@ -799,19 +723,11 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         std::cerr << "synth: --steps must be in [1, " << (T_MAX - T) << "]\n";
         return kExitError;
     }
-    // Row-count ELF set, resolved BEFORE any simulation so an unbuilt B fails
-    // fast. Synth-width LN/resid builds; requant's column count is a runtime
-    // kernel arg, so the real-width RQ_ROWS=B ELFs serve this width too.
-    std::map<uint32_t, RowElfs> rows{
-        {1u, RowElfs{LAYERNORM_FULL_SYNTH_T1_ELF, REQUANT_PLAIN_T1_ELF, REQUANT_GELU_T1_ELF,
-                     RESID_ADD16_SYNTH_T1_ELF}},
-        {2u, RowElfs{LAYERNORM_FULL_SYNTH_B2_ELF, REQUANT_EPILOG_PLAIN_B2_ELF,
-                     REQUANT_EPILOG_GELU_B2_ELF,
-                     RESID_ADD16_SYNTH_B2_ELF}},
-        {4u, RowElfs{LAYERNORM_FULL_SYNTH_B4_ELF, REQUANT_EPILOG_PLAIN_B4_ELF,
-                     REQUANT_EPILOG_GELU_B4_ELF,
-                     RESID_ADD16_SYNTH_B4_ELF}},
-    };
+    // ONE elementwise ELF set for every B (the row count is a launch argument).
+    // Synth-width LN/resid builds; requant's column count is a runtime kernel
+    // arg, so the real-width ELFs serve this width too.
+    const RowElfs rows{LAYERNORM_FULL_SYNTH_ELF, REQUANT_PLAIN_ELF, REQUANT_GELU_ELF,
+                       RESID_ADD16_SYNTH_ELF};
     const bool batched_attn = use_batched_attention(bo, B);
     const BatchElfs be{MATMUL_SHARED_ELF,
                        MATMUL_MT16_ELF,
@@ -819,7 +735,6 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                        ATTENTION_DECODE_BATCH_SYNTH_ELF,
                        batched_attn,
                        rows};
-    be.elfs_for_rows(B);   // throws with the built-row-count list if B is unbuilt
 
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
 
@@ -902,7 +817,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
             }
         if (!do_launch(model, config, RESID_ADD16_SYNTH_ELF,
                        {emb_wte, emb_wpe, resid_cur, static_cast<uint32_t>(kEmbM1),
-                        static_cast<uint32_t>(kEmbM2), kEmbS},
+                        static_cast<uint32_t>(kEmbM2), ra_arg5(kEmbS, T)},
                        opt.max_cycles, Cls::Resid, prefill, "synth embedding")) {
             return false;
         }
@@ -918,8 +833,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
             if (g_failed) return false;
         }
         do_launch(model, config, LAYERNORM_FULL_SYNTH_ELF,
-                  {resid_cur, lnf, fx.lnf_mln, fx.lnf_bq, kLnS, kEps}, opt.max_cycles, Cls::LN,
-                  prefill, "ln_f");
+                  {resid_cur, lnf, fx.lnf_mln, fx.lnf_bq, ln_arg4(kLnS, T), kEps},
+                  opt.max_cycles, Cls::LN, prefill, "ln_f");
         if (g_failed) return false;
         do_launch(model, config, mm.shared, {lnf, fx.lm_wt, lmC, T, VOCAB, C}, opt.max_cycles,
                   Cls::Matmul, prefill, "lm_head");

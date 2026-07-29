@@ -27,7 +27,9 @@ target_include_directories(gpt2_block_cc_bench PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc      # gpt2_layout.h
     ${CMAKE_SOURCE_DIR}/tests/attention_head_cc    # attention_head_params.h
-    ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)   # requant_epilog_params.h
+    ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc    # requant_epilog_params.h
+    ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc    # layernorm_full_params.h
+    ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)      # resid_add16_params.h
 target_compile_definitions(gpt2_block_cc_bench PRIVATE
     LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
     ATTENTION_HEAD_ELF="${attention_head_cc_kernel_ELF}"

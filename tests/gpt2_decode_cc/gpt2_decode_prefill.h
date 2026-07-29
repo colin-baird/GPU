@@ -83,9 +83,9 @@ using gpt2_chain::run_block;
 inline BlockDims block_dims() { return BlockDims{kC, kQkvN, kFF, kT, kNHead, kHD}; }
 
 inline BlockBufs block_bufs() {
-    return BlockBufs{kResidCur, kResid1, kPostLn, kQkvC, kQkv, kQHead, kKHead,
-                     kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
-                     kFc2C, kMlpOut, kAttnParams, kRqParams};
+    return BlockBufs{kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv, kMap.q_head, kMap.k_head,
+                     kMap.v_head, kMap.ctx_head, kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu,
+                     kMap.fc2_c, kMap.mlp_out, kMap.attn_params, kMap.rq_params};
 }
 
 inline ChainElfs chain_elfs(const MatmulElfs& mm) {
@@ -100,12 +100,12 @@ inline ChainElfs chain_elfs(const MatmulElfs& mm) {
 inline void prep_weights(FlatMemory& mem, const std::string& bin) {
     for (uint32_t L = 0; L < kNLayer; ++L) {
         const auto& c = kLayer[L];
-        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, layer_qkv_wt(L), mem);
-        load_weight_transposed(bin, c.proj_wq_off, kC, kC, layer_proj_wt(L), mem);
-        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, layer_fc1_wt(L), mem);
-        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, layer_fc2_wt(L), mem);
+        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, kMap.layer_qkv_wt(L), mem);
+        load_weight_transposed(bin, c.proj_wq_off, kC, kC, kMap.layer_proj_wt(L), mem);
+        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, kMap.layer_fc1_wt(L), mem);
+        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, kMap.layer_fc2_wt(L), mem);
     }
-    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, kLmWt, mem);
+    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, kMap.lm_wt, mem);
 }
 
 // ---- per-layer runtime constants from the manifest --------------------------
@@ -115,14 +115,14 @@ inline std::vector<LayerRT> build_layers(uint32_t AB) {
         const auto& c = kLayer[L];
         layers[L] = LayerRT{
             AB + c.ln1_mln_off, AB + c.ln1_bq_off, c.ln1_s, c.ln1_eps_ssq,
-            layer_qkv_wt(L), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
+            kMap.layer_qkv_wt(L), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
             c.score_m, c.score_s, c.ctx_s, AB + c.ctx_m_off,
-            layer_proj_wt(L), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
+            kMap.layer_proj_wt(L), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
             c.resid1_m16h, c.resid1_m16a, c.resid1_s16,
             AB + c.ln2_mln_off, AB + c.ln2_bq_off, c.ln2_s, c.ln2_eps_ssq,
-            layer_fc1_wt(L), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
+            kMap.layer_fc1_wt(L), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
             AB + c.gelu_m_off, c.gelu_s,
-            layer_fc2_wt(L), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
+            kMap.layer_fc2_wt(L), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
             c.resid2_m16h, c.resid2_m16a, c.resid2_s16,
         };
     }
@@ -131,7 +131,7 @@ inline std::vector<LayerRT> build_layers(uint32_t AB) {
 
 // ---- launch 0: embedding gather + requant (== h0.resid) ---------------------
 // Host-gathers wte_q[tokens[t]] (int16) and wpe_q[t] (int8) for the whole prompt,
-// then one resid_add16 launch produces the int16 residual carry in kResidCur.
+// then one resid_add16 launch produces the int16 residual carry in kMap.resid_cur.
 inline bool embed_prompt(FunctionalModel& model, SimConfig& config, const Options& opt,
                          const int32_t* tokens, Agg& agg) {
     auto& mem = model.memory();
@@ -142,23 +142,27 @@ inline bool embed_prompt(FunctionalModel& model, SimConfig& config, const Option
         const uint32_t wpe_row = AB + GPT2_wpe_q_OFF + t * kC;
         for (uint32_t ci = 0; ci < kC; ++ci) {
             const int8_t w = static_cast<int8_t>(mem.read8(wte_row + ci));
-            mem.write16(kEmbWte + (t * kC + ci) * 2u,
+            mem.write16(kMap.emb_wte + (t * kC + ci) * 2u,
                         static_cast<uint16_t>(static_cast<int16_t>(w)));
-            mem.write8(kEmbWpe + t * kC + ci, mem.read8(wpe_row + ci));
+            mem.write8(kMap.emb_wpe + t * kC + ci, mem.read8(wpe_row + ci));
         }
     }
     return do_launch(model, config, RESID_ADD16_ELF,
-                     {kEmbWte, kEmbWpe, kResidCur, static_cast<uint32_t>(GPT2_emb_M16_1),
-                      static_cast<uint32_t>(GPT2_emb_M16_2), GPT2_emb_s16},
+                     {kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, static_cast<uint32_t>(GPT2_emb_M16_1),
+                      static_cast<uint32_t>(GPT2_emb_M16_2),
+                      gpt2_rows::ra_arg5(GPT2_emb_s16, kT)},
                      opt.max_cycles, Cls::Resid, agg, "prefill embedding");
 }
 
 // ---- the 12-layer block chain, harvesting K/V into `kv_base` ----------------
 // `kv_base` is the base of ONE stream's whole cache (the batched bench passes
-// gpt2_kv_base_of_stream(s); the single-stream benches pass GPT2_KV_BASE ==
-// stream 0). Positions 0..kT-1 of every layer are appended, one row per head.
+// gpt2_kv_base_of_stream(s, t_max); the single-stream benches pass GPT2_KV_BASE
+// == stream 0). Positions 0..kT-1 of every layer are appended, one row per head.
+// `t_max` is the RUNTIME cache depth the addressing strides are built from (the
+// pinned real config's GPT2_DECODE_T_MAX is its budgeted ceiling).
 inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options& opt,
-                       const std::vector<LayerRT>& layers, uint32_t kv_base, Agg& agg) {
+                       const std::vector<LayerRT>& layers, uint32_t kv_base, uint32_t t_max,
+                       Agg& agg) {
     auto& mem = model.memory();
     const BlockDims dims = block_dims();
     const BlockBufs bufs = block_bufs();
@@ -166,8 +170,8 @@ inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options&
     for (uint32_t L = 0; L < kNLayer; ++L) {
         run_block(model, config, opt, dims, bufs, elfs, layers[L], agg, [&]() {
             for (uint32_t t = 0; t < kT; ++t) {
-                gpt2_decode_batch::append_kv_row(mem, kQkv + t * kQkvN, kv_base, L, t, kNHead,
-                                                 kHD, kC, GPT2_DECODE_T_MAX);
+                gpt2_decode_batch::append_kv_row(mem, kMap.qkv + t * kQkvN, kv_base, L, t, kNHead,
+                                                 kHD, kC, t_max);
             }
         });
         if (g_failed) {
@@ -196,23 +200,23 @@ inline bool run_head(FunctionalModel& model, SimConfig& config, const Options& o
                      Agg& agg, uint32_t& logits_row_base, uint32_t last_row = kT - 1u) {
     const uint32_t AB = GPT2_ARTIFACT_BASE;
     do_launch(model, config, LAYERNORM_FULL_ELF,
-              {kResidCur, kLnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
-               GPT2_lnf_s, GPT2_lnf_eps_ssq},
+              {kMap.resid_cur, kMap.lnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
+               gpt2_rows::ln_arg4(GPT2_lnf_s, kT), GPT2_lnf_eps_ssq},
               opt.max_cycles, Cls::LN, agg, "prefill ln_f");
     if (g_failed) return false;
     const MatmulElfs mm = gpt2_chain::matmul_elfs(opt);
     const bool narrow_lm = opt.num_warps >= 4u;
     const uint32_t lm_m = narrow_lm ? 16u : kT;
     const uint32_t win_start = (last_row + 1u >= lm_m) ? (last_row + 1u - lm_m) : 0u;
-    const uint32_t lm_a = kLnf + win_start * kC;
+    const uint32_t lm_a = kMap.lnf + win_start * kC;
     const uint32_t out_row = last_row - win_start;
     const uint32_t chain_warps = config.num_warps;
     if (narrow_lm) config.num_warps = 4u;
     do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
-              {lm_a, kLmWt, kLmC, lm_m, kVocabPad, kC},
+              {lm_a, kMap.lm_wt, kMap.lm_c, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, agg, "prefill lm_head");
     config.num_warps = chain_warps;
-    logits_row_base = kLmC + out_row * kVocabPad * 4u;
+    logits_row_base = kMap.lm_c + out_row * kVocabPad * 4u;
     return !g_failed;
 }
 

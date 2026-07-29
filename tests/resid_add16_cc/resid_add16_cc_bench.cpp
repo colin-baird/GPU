@@ -29,21 +29,6 @@
 #ifndef RESID_ADD16_ELF
 #define RESID_ADD16_ELF "resid_add16_cc_kernel.elf"
 #endif
-#ifndef RESID_ADD16_T1_ELF
-#define RESID_ADD16_T1_ELF "resid_add16_t1_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_B2_ELF
-#define RESID_ADD16_B2_ELF "resid_add16_b2_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_B4_ELF
-#define RESID_ADD16_B4_ELF "resid_add16_b4_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_B8_ELF
-#define RESID_ADD16_B8_ELF "resid_add16_b8_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_B16_ELF
-#define RESID_ADD16_B16_ELF "resid_add16_b16_cc_kernel.elf"
-#endif
 
 using namespace gpu_sim;
 
@@ -53,7 +38,7 @@ constexpr int kExitOk = 0;
 constexpr int kExitError = 1;
 constexpr int kExitMismatch = 4;
 
-constexpr uint32_t kRows = RA_ROWS;   // 64
+constexpr uint32_t kRows = 64u;       // default row count (GPT-2 prefill T)
 constexpr uint32_t kCols = RA_COLS;   // 768
 
 constexpr uint32_t kHBase = 0x00100000u;   // int16 [64][768]
@@ -68,31 +53,16 @@ uint32_t mix(uint32_t h) {
     return h;
 }
 
-// Row-count variants: each entry is a DEFINES rebuild of the same kernel source
-// with RA_ROWS pinned to `rows`. `--rows N` selects one (--t1 is the legacy
-// alias for `--rows 1`); B in {2,4,8,16} are the batched-decode stream counts of
+// Row count is a RUNTIME kernel value packed into the high half of arg5
+// (resid_add16_params.h), so ONE ELF covers every count: `--rows N` simply
+// changes the packed word. --t1 is the legacy alias for `--rows 1`; B in
+// {2,4,8,16} are the batched-decode stream counts of
 // project-plans/widely-weaving-wren.md.
-struct RowVariant {
-    uint32_t rows;
-    const char* elf;
-};
-
-constexpr RowVariant kRowVariants[] = {
-    {1u, RESID_ADD16_T1_ELF},   {2u, RESID_ADD16_B2_ELF},
-    {4u, RESID_ADD16_B4_ELF},   {8u, RESID_ADD16_B8_ELF},
-    {16u, RESID_ADD16_B16_ELF}, {kRows, RESID_ADD16_ELF},
-};
-
-const char* elf_for_rows(uint32_t rows) {
-    std::string supported;
-    for (const RowVariant& variant : kRowVariants) {
-        if (variant.rows == rows) {
-            return variant.elf;
-        }
-        supported += (supported.empty() ? "" : ", ") + std::to_string(variant.rows);
+uint32_t ra_pack_arg5(uint32_t s16, uint32_t rows) {
+    if (s16 > RA_SHIFT_MASK || rows > RA_MAX_ROWS) {
+        throw std::invalid_argument("resid_add16: shift/rows out of packed-arg range");
     }
-    throw std::invalid_argument("no ELF built for --rows " + std::to_string(rows) +
-                                " (supported: " + supported + ")");
+    return s16 | (rows << RA_ROWS_LSB);
 }
 
 struct Options {
@@ -138,6 +108,9 @@ Options parse_options(int argc, char* argv[]) {
     if (o.num_warps == 0 || o.num_warps > MAX_WARPS) {
         throw std::invalid_argument("num-warps must be in [1, " + std::to_string(MAX_WARPS) + "]");
     }
+    if (o.rows == 0u) {
+        throw std::invalid_argument("--rows must be >= 1");
+    }
     return o;
 }
 
@@ -154,10 +127,10 @@ int main(int argc, char* argv[]) {
         const int32_t m16a = 1077748313;
         const uint32_t s16 = 22u;
 
-        // --rows N (and its --t1 alias) selects the matching RA_ROWS=N ELF; the
-        // golden below is generated for the same runtime row count.
+        // --rows N (and its --t1 alias) sets the RUNTIME row count passed in the
+        // high half of arg5; the golden below is generated for the same count.
         const uint32_t rows = options.rows;
-        const char* elf = elf_for_rows(rows);
+        const char* elf = RESID_ADD16_ELF;
 
         std::vector<int16_t> h(rows * kCols);
         std::vector<int8_t> delta(rows * kCols);
@@ -191,7 +164,8 @@ int main(int argc, char* argv[]) {
 
         const LaunchStep step{elf,
                               {kHBase, kDeltaBase, kOutBase,
-                               static_cast<uint32_t>(m16h), static_cast<uint32_t>(m16a), s16},
+                               static_cast<uint32_t>(m16h), static_cast<uint32_t>(m16a),
+                               ra_pack_arg5(s16, rows)},
                               options.max_cycles};
         const LaunchResult lr = run_launch(model, config, step);
         if (!lr.completed || lr.panicked) {

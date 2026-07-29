@@ -6,7 +6,10 @@
  * layernorm_full_params.h for the full derivation, and
  * project-plans/precious-tumbling-melody.md Phase 2a.
  *
- * Layout: T=64 token rows x D=768 channels. ONE token per warp per wave; warps
+ * Layout: T token rows x D=768 channels, where T is a RUNTIME value packed into
+ * the high half of arg4 (layernorm_full_params.h) — one ELF per width serves the
+ * prefill (T=64), single-token decode (T=1) and batched-decode (T=B) row counts.
+ * ONE token per warp per wave; warps
  * sweep the token space in a FIXED number of waves
  * (num_waves = ceil(T / num_warps), uniform across all warps and lanes) so
  * every resident warp executes the SAME number of __syncthreads() barriers —
@@ -38,7 +41,7 @@
  *   arg1 y_base    int8  row-major [T][768]  (output activations)
  *   arg2 mln_base  int32[768]                (per-channel requant multiplier M)
  *   arg3 bq_base   int32[768]                (per-channel int32 bias)
- *   arg4 shift_s   uint32                    (shared requant shift s; s >= 1)
+ *   arg4 s_rows    uint32   s | (T << LN_ROWS_LSB)  (shift s >= 1; T token rows)
  *   arg5 eps_ssq   uint32                    (SSQ epsilon, added at the SSQ scale)
  * ============================================================================ */
 #include "gpu.h"
@@ -67,20 +70,30 @@ static inline int8_t ln_sat8(int32_t v) {
 }
 
 int kernel_main(uint32_t x_base, uint32_t y_base, uint32_t mln_base,
-                uint32_t bq_base, uint32_t shift_s, uint32_t eps_ssq) {
+                uint32_t bq_base, uint32_t s_rows, uint32_t eps_ssq) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
     const uint32_t num_warps = gpu_num_warps();
 
+    /* Unpack arg4: shift in the low half, token rows in the high half. Both
+     * fields are warp-uniform (a0-a5 are seeded uniform). */
+    const uint32_t shift_s = s_rows & LN_SHIFT_MASK;
+    const uint32_t tokens = s_rows >> LN_ROWS_LSB;
+
     /* 128 B (32 words) of shared memory per warp for the cross-lane reductions. */
     const uint32_t smem_base = warp * (LN_LANES * 4u);
 
-    /* Fixed wave count (uniform across all warps and lanes) — see header. */
-    const uint32_t num_waves = (LN_TOKENS + num_warps - 1u) / num_warps;
+    /* Fixed wave count (uniform across all warps and lanes) — see header. The
+     * rows <= num_warps fast path skips the iterative DIVIDE, which a
+     * single-row launch would otherwise pay once per resident warp: at the
+     * decode row counts it is always 1 wave. Both operands are warp-uniform, so
+     * the divergence pass prunes the branch. */
+    const uint32_t num_waves =
+        (tokens <= num_warps) ? 1u : ((tokens + num_warps - 1u) / num_warps);
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
         const uint32_t token = wave * num_warps + warp;   /* uniform across lanes */
-        const int active = token < LN_TOKENS;
+        const int active = token < tokens;
         const uint32_t row_x = x_base + token * LN_DMODEL * 2u;   /* int16 row */
 
         /* -------- Reduction 1: S = sum(x) over the 768-channel row -------- */

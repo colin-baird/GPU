@@ -136,6 +136,9 @@ void zero_pad_rows(FlatMemory& mem, uint32_t base, uint32_t row_bytes) {
 
 int run_generate(const Options& opt, const GenArgs& ga) {
     using namespace gpt2_prefill;
+    // RUNTIME KV-cache depth for this run. GPT2_DECODE_T_MAX is the pinned map
+    // budget's ceiling; every stride/address below is derived from this value.
+    constexpr uint32_t kTMax = GPT2_DECODE_T_MAX;
     using namespace gpt2_decode_step;
 
     const std::string dir = opt.artifacts_dir;
@@ -184,10 +187,10 @@ int run_generate(const Options& opt, const GenArgs& ga) {
     // Decode step k (k = 1..steps-1) feeds g[k-1] at position plen+k-1, so the
     // last cached position is plen+steps-2 and must stay inside the KV cache.
     const uint32_t last_fed_pos = (ga.steps >= 2u) ? (plen + ga.steps - 2u) : (plen - 1u);
-    if (last_fed_pos >= GPT2_DECODE_T_MAX) {
+    if (last_fed_pos >= kTMax) {
         std::cerr << "gpt2_generate: prompt(" << plen << ") + steps(" << ga.steps
                   << ") needs cache position " << last_fed_pos << " >= T_MAX "
-                  << GPT2_DECODE_T_MAX << " (raise GPT2_DECODE_T_MAX or shorten the run)\n";
+                  << kTMax << " (raise kTMax or shorten the run)\n";
         return kExitError;
     }
     std::vector<int32_t> padded(kT, static_cast<int32_t>(ga.pad_id));
@@ -215,7 +218,7 @@ int run_generate(const Options& opt, const GenArgs& ga) {
                   << "; logits read from row " << last_row
                   << " (causal: rows >= " << plen << " cannot affect it)\n";
         std::cout << "  KV bound: last fed token at cache position " << last_fed_pos
-                  << " < T_MAX " << GPT2_DECODE_T_MAX << "\n";
+                  << " < T_MAX " << kTMax << "\n";
         std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
     }
     gpt2_decode_prefill::prep_weights(mem, bin);
@@ -226,7 +229,7 @@ int run_generate(const Options& opt, const GenArgs& ga) {
         return kExitIncomplete;
     }
     const std::vector<LayerRT> layers = gpt2_decode_prefill::build_layers(AB);
-    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, GPT2_KV_BASE, prefill)) {
+    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, GPT2_KV_BASE, kTMax, prefill)) {
         return kExitIncomplete;
     }
     uint32_t logits_row = 0;
@@ -243,24 +246,24 @@ int run_generate(const Options& opt, const GenArgs& ga) {
     }
 
     // ---- decode-step setup --------------------------------------------------
-    zero_pad_rows(mem, kPostLn, kC);
-    zero_pad_rows(mem, kCtx, kC);
-    zero_pad_rows(mem, kGelu, kFF);
-    zero_pad_rows(mem, kLnf, kC);
+    zero_pad_rows(mem, kMap.post_ln, kC);
+    zero_pad_rows(mem, kMap.ctx, kC);
+    zero_pad_rows(mem, kMap.gelu, kFF);
+    zero_pad_rows(mem, kMap.lnf, kC);
 
     const DecodeModel M{
         AB, GPT2_wte_q_OFF, GPT2_wpe_q_OFF,
         GPT2_emb_M16_1, GPT2_emb_M16_2, GPT2_emb_s16,
-        kLmWt,
+        kMap.lm_wt,
         AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF, GPT2_lnf_s, GPT2_lnf_eps_ssq,
-        kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, GPT2_DECODE_T_MAX,
+        kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, kTMax,
         GPT2_KV_BASE,
     };
-    const DecodeBufs db{kEmbWte, kEmbWpe, kResidCur, kResid1, kPostLn, kQkvC, kQkv,
-                        kCtx, kProjC, kAttnOut, kFc1C, kGelu, kFc2C, kMlpOut, kLnf,
-                        kLmC, kAttnParams, kRqParams};
-    const DecodeElfs de{LAYERNORM_FULL_T1_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_T1_ELF,
-                        REQUANT_GELU_T1_ELF, RESID_ADD16_T1_ELF, ATTENTION_DECODE_ELF,
+    const DecodeBufs db{kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv,
+                        kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu, kMap.fc2_c, kMap.mlp_out, kMap.lnf,
+                        kMap.lm_c, kMap.attn_params, kMap.rq_params};
+    const DecodeElfs de{LAYERNORM_FULL_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_ELF,
+                        REQUANT_GELU_ELF, RESID_ADD16_ELF, ATTENTION_DECODE_ELF,
                         MATMUL_MT16_ELF};
 
     // ---- generation loop ----------------------------------------------------

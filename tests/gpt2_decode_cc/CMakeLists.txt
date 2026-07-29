@@ -81,10 +81,15 @@ endfunction()
 # stated ONCE per group here and composed per target below -- four hand-copied
 # ~19-macro lists is exactly what drifts one entry at a time.
 #
-#   _gpt2_chain_*      the 64-row block stages + matmul arms (ALL benches)
-#   _gpt2_t1_*         the 1-row (t1) decode variants + attention_decode
-#   _gpt2_synth_*      the synth-width (d_model=128) 64-row block stages
-#   _gpt2_synth_t1_*   the synth-width 1-row variants + synth attention_decode
+#   _gpt2_chain_*      the block stages + matmul arms (ALL benches)
+#   _gpt2_attn_*       the decode attention kernel
+#   _gpt2_synth_*      the synth-width (d_model=128) block stages
+#   _gpt2_synth_attn_* the synth-width decode attention kernel
+#
+# The elementwise block stages carry NO row-count variants: their row counts are
+# runtime kernel values (project-plans/firmly-braiding-finch.md Phase 1), so one
+# ELF per WIDTH serves prefill (64 rows), single-token decode (1) and batched
+# decode (B).
 # ---------------------------------------------------------------------------
 set(_gpt2_chain_kernels
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
@@ -105,15 +110,12 @@ set(_gpt2_chain_defs
     SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
     GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
 
-set(_gpt2_t1_kernels
-    layernorm_full_t1_cc_kernel requant_epilog_plain_t1_cc_kernel
-    requant_epilog_gelu_t1_cc_kernel resid_add16_t1_cc_kernel attention_decode_cc_kernel)
-set(_gpt2_t1_defs
-    LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
-    REQUANT_PLAIN_T1_ELF="${requant_epilog_plain_t1_cc_kernel_ELF}"
-    REQUANT_GELU_T1_ELF="${requant_epilog_gelu_t1_cc_kernel_ELF}"
-    RESID_ADD16_T1_ELF="${resid_add16_t1_cc_kernel_ELF}"
-    ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}")
+# Decode-only additions. The elementwise stages need NO row-count variant any
+# more (the count is a runtime kernel arg, project-plans/firmly-braiding-finch.md
+# Phase 1), so this group is just the decode attention kernel; the 64-row chain
+# group above supplies the elementwise ELFs at every row count.
+set(_gpt2_attn_kernels attention_decode_cc_kernel)
+set(_gpt2_attn_defs ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}")
 
 set(_gpt2_synth_kernels layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel)
 set(_gpt2_synth_defs
@@ -132,7 +134,9 @@ if(_gpt2_decode_ok)
         ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
-        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
+        ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
     target_compile_definitions(gpt2_decode_cc_bench PRIVATE
         ${_gpt2_chain_defs} ${_gpt2_synth_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
@@ -163,7 +167,7 @@ endif()
 # Needs the 64-row block ELFs, the t1 single-token variants, matmul_shared, and
 # the real (12-head) attention_decode ELF.
 # --------------------------------------------------------------------------
-set(_gpt2_step_needed ${_gpt2_chain_kernels} ${_gpt2_t1_kernels})
+set(_gpt2_step_needed ${_gpt2_chain_kernels} ${_gpt2_attn_kernels})
 gpt2_require_targets(_gpt2_step_ok gpt2_decode_step_cc_bench ${_gpt2_step_needed})
 
 if(_gpt2_step_ok)
@@ -175,9 +179,11 @@ if(_gpt2_step_ok)
         ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
-        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
+        ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
     target_compile_definitions(gpt2_decode_step_cc_bench PRIVATE
-        ${_gpt2_chain_defs} ${_gpt2_t1_defs})
+        ${_gpt2_chain_defs} ${_gpt2_attn_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_decode_step_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_decode_step_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
@@ -197,77 +203,14 @@ endif()
 # GPT-2 124M, SKIP 77 without weights/decode goldens) and the always-run
 # synthetic-small decode loop WITH embedding feedback (2 layers, d_model 128).
 #
-# Two extra DEFINES combos of existing sources for the synth decode config:
-# single-token (LN_TOKENS=1 / RA_ROWS=1) at the synth width (d_model=128).
+# NO extra row-count ELF combos: the elementwise row counts are runtime kernel
+# values (project-plans/firmly-braiding-finch.md Phase 1), so the synth-width
+# 64-row ELFs above serve the 1-row decode config too. Only the synth-width
+# decode attention kernel is decode-specific.
 # --------------------------------------------------------------------------
-add_gpu_kernel(layernorm_full_synth_t1_cc_kernel
-    INCLUDES ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
-    DEFINES LN_DMODEL=128u LN_CHUNKS=4u LN_TOKENS=1u)
-add_gpu_kernel(resid_add16_synth_t1_cc_kernel
-    INCLUDES ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/resid_add16_kernel.c
-    DEFINES RA_COLS=128u RA_CHUNKS=4u RA_ROWS=1u)
-
-# Synth-width 1-row group (used by the generation and batched benches).
-set(_gpt2_synth_t1_kernels
-    layernorm_full_synth_t1_cc_kernel resid_add16_synth_t1_cc_kernel
-    attention_decode_synth_cc_kernel)
-set(_gpt2_synth_t1_defs
-    LAYERNORM_FULL_SYNTH_T1_ELF="${layernorm_full_synth_t1_cc_kernel_ELF}"
-    RESID_ADD16_SYNTH_T1_ELF="${resid_add16_synth_t1_cc_kernel_ELF}"
+set(_gpt2_synth_attn_kernels attention_decode_synth_cc_kernel)
+set(_gpt2_synth_attn_defs
     ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}")
-
-# --------------------------------------------------------------------------
-# Batched decode streams (project-plans/widely-weaving-wren.md Phase 0B):
-# synth-width (d_model=128) B-row combos of the two row-parameterized
-# elementwise sources, for the synthetic CI stream counts B in {2,4}. Generated
-# targets (literal names, for grep and for the Phase-1 batched harness's
-# ${<target>_ELF} lookups):
-#   layernorm_full_synth_b2_cc_kernel   layernorm_full_synth_b4_cc_kernel
-#   resid_add16_synth_b2_cc_kernel      resid_add16_synth_b4_cc_kernel
-# requant_epilog needs no synth-width variant: its column count is a runtime
-# kernel arg, so the real-width RQ_ROWS=B ELFs (tests/requant_epilog_cc) serve
-# both widths. The list below gathers BOTH widths' B-row targets and their ELF
-# path definitions for the Phase-1B batched bench.
-# --------------------------------------------------------------------------
-set(_gpt2_batch_kernels)
-set(_gpt2_batch_defs)
-foreach(_b 2 4)
-    add_gpu_kernel(layernorm_full_synth_b${_b}_cc_kernel
-        INCLUDES ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
-        SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
-        DEFINES LN_DMODEL=128u LN_CHUNKS=4u LN_TOKENS=${_b}u)
-    add_gpu_kernel(resid_add16_synth_b${_b}_cc_kernel
-        INCLUDES ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
-        SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/resid_add16_kernel.c
-        DEFINES RA_COLS=128u RA_CHUNKS=4u RA_ROWS=${_b}u)
-    list(APPEND _gpt2_batch_kernels
-        layernorm_full_synth_b${_b}_cc_kernel resid_add16_synth_b${_b}_cc_kernel)
-    list(APPEND _gpt2_batch_defs
-        LAYERNORM_FULL_SYNTH_B${_b}_ELF="${layernorm_full_synth_b${_b}_cc_kernel_ELF}"
-        RESID_ADD16_SYNTH_B${_b}_ELF="${resid_add16_synth_b${_b}_cc_kernel_ELF}")
-endforeach()
-# Real-width B-row builds (tests/layernorm_full_cc, tests/resid_add16_cc,
-# tests/requant_epilog_cc). The requant pair serves BOTH widths.
-foreach(_b 2 4 8 16)
-    list(APPEND _gpt2_batch_kernels
-        layernorm_full_b${_b}_cc_kernel resid_add16_b${_b}_cc_kernel
-        requant_epilog_plain_b${_b}_cc_kernel requant_epilog_gelu_b${_b}_cc_kernel)
-    # The requant pair keeps the producing directory's REQUANT_EPILOG_* spelling
-    # (tests/requant_epilog_cc exports the same two macros for its own bench), so
-    # one ELF is not reachable under two macro names.
-    list(APPEND _gpt2_batch_defs
-        LAYERNORM_FULL_B${_b}_ELF="${layernorm_full_b${_b}_cc_kernel_ELF}"
-        RESID_ADD16_B${_b}_ELF="${resid_add16_b${_b}_cc_kernel_ELF}"
-        REQUANT_EPILOG_PLAIN_B${_b}_ELF="${requant_epilog_plain_b${_b}_cc_kernel_ELF}"
-        REQUANT_EPILOG_GELU_B${_b}_ELF="${requant_epilog_gelu_b${_b}_cc_kernel_ELF}")
-endforeach()
-gpt2_require_targets(_gpt2_batch_ok gpt2_decode_batch_kernels ${_gpt2_batch_kernels})
-if(_gpt2_batch_ok)
-    add_custom_target(gpt2_decode_batch_kernels ALL)
-    add_dependencies(gpt2_decode_batch_kernels ${_gpt2_batch_kernels})
-endif()
 
 # --------------------------------------------------------------------------
 # Phase 1B (project-plans/widely-weaving-wren.md): the BATCHED LOCKSTEP decode
@@ -276,12 +219,13 @@ endif()
 # stream-vs-solo + pad-row gates) and the two real gates (A: 16 identical study
 # prompts vs the decode golden; B: 2 streams, one rotated prompt, stream-vs-solo
 # with a positive control) which SKIP 77 without weights / decode goldens.
-# NO new kernels: the row-count ELFs above plus the same matmul / attention
-# builds the single-stream decode benches use.
+# NO new kernels and NO row-count ELF variants: the elementwise row counts are
+# runtime kernel values, so the same ELFs the single-stream decode benches use
+# cover every B.
 # --------------------------------------------------------------------------
 set(_gpt2_dbatch_needed
-    ${_gpt2_chain_kernels} ${_gpt2_t1_kernels} ${_gpt2_synth_kernels}
-    ${_gpt2_synth_t1_kernels} ${_gpt2_batch_kernels}
+    ${_gpt2_chain_kernels} ${_gpt2_attn_kernels} ${_gpt2_synth_kernels}
+    ${_gpt2_synth_attn_kernels}
     attention_decode_batch_cc_kernel attention_decode_batch_synth_cc_kernel)
 gpt2_require_targets(_gpt2_dbatch_ok gpt2_decode_batch_cc_bench ${_gpt2_dbatch_needed})
 
@@ -294,12 +238,13 @@ if(_gpt2_dbatch_ok)
         ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
-        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
+        ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
     target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE
-        ${_gpt2_chain_defs} ${_gpt2_t1_defs} ${_gpt2_synth_defs} ${_gpt2_synth_t1_defs}
+        ${_gpt2_chain_defs} ${_gpt2_attn_defs} ${_gpt2_synth_defs} ${_gpt2_synth_attn_defs}
         ATTENTION_DECODE_BATCH_ELF="${attention_decode_batch_cc_kernel_ELF}"
-        ATTENTION_DECODE_BATCH_SYNTH_ELF="${attention_decode_batch_synth_cc_kernel_ELF}"
-        ${_gpt2_batch_defs})
+        ATTENTION_DECODE_BATCH_SYNTH_ELF="${attention_decode_batch_synth_cc_kernel_ELF}")
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_decode_batch_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
@@ -350,8 +295,8 @@ if(_gpt2_dbatch_ok)
 endif()
 
 set(_gpt2_gen_needed
-    ${_gpt2_chain_kernels} ${_gpt2_t1_kernels} ${_gpt2_synth_kernels}
-    ${_gpt2_synth_t1_kernels})
+    ${_gpt2_chain_kernels} ${_gpt2_attn_kernels} ${_gpt2_synth_kernels}
+    ${_gpt2_synth_attn_kernels})
 gpt2_require_targets(_gpt2_gen_ok gpt2_decode_gen_cc_bench ${_gpt2_gen_needed})
 
 if(_gpt2_gen_ok)
@@ -363,9 +308,11 @@ if(_gpt2_gen_ok)
         ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
-        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
+        ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
     target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE
-        ${_gpt2_chain_defs} ${_gpt2_t1_defs} ${_gpt2_synth_defs} ${_gpt2_synth_t1_defs})
+        ${_gpt2_chain_defs} ${_gpt2_attn_defs} ${_gpt2_synth_defs} ${_gpt2_synth_attn_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_decode_gen_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
@@ -394,7 +341,7 @@ endif()
 # -> ids -> text, with an optional cross-check against tools/gpt2_model.py.
 # NO new kernels: the same ELF set gpt2_decode_gen_cc_bench uses.
 # --------------------------------------------------------------------------
-set(_gpt2_generate_needed ${_gpt2_chain_kernels} ${_gpt2_t1_kernels})
+set(_gpt2_generate_needed ${_gpt2_chain_kernels} ${_gpt2_attn_kernels})
 gpt2_require_targets(_gpt2_generate_ok gpt2_generate_cc_bench ${_gpt2_generate_needed})
 
 if(_gpt2_generate_ok)
@@ -406,9 +353,11 @@ if(_gpt2_generate_ok)
         ${CMAKE_SOURCE_DIR}/tests/gpt2_prefill_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_head_cc
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
-        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc)
+        ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
+        ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
     target_compile_definitions(gpt2_generate_cc_bench PRIVATE
-        ${_gpt2_chain_defs} ${_gpt2_t1_defs})
+        ${_gpt2_chain_defs} ${_gpt2_attn_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_generate_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_generate_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)

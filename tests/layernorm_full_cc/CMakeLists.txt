@@ -7,49 +7,28 @@
 # both the kernel and the bench (layernorm_full_cc_bench.cpp), so they cannot
 # drift; add this directory to the kernel's include path.
 # Skips gracefully if no RISC-V cross-compiler / python3.
+#
+# ONE ELF PER WIDTH. The token-row count is a RUNTIME kernel value (packed into
+# the high half of arg4; see layernorm_full_params.h), so the single-token decode
+# build and the batched-decode B-row builds that used to be separate LN_TOKENS
+# DEFINES variants are gone — this one ELF serves every row count. The
+# fixed-wave structure keeps the barrier count uniform at any row count
+# (num_waves = ceil(rows/num_warps); every resident warp crosses both barriers of
+# every wave, only warps owning a live token do work). The bench exercises the
+# row counts through --rows N.
 add_gpu_kernel(layernorm_full_cc_kernel INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c)
-# Single-token (1-row) decode variant: same source, LN_TOKENS overridden to 1 via
-# DEFINES (project-plans/quietly-caching-heron.md Phase 2). The fixed-wave
-# structure keeps the barrier count uniform at T=1 (num_waves = ceil(1/nw) = 1,
-# every resident warp crosses both barriers; only warp 0 owns the row). Exercised
-# by the same bench under --t1.
-add_gpu_kernel(layernorm_full_t1_cc_kernel INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
-    DEFINES LN_TOKENS=1u)
-# Batched-decode B-row variants (project-plans/widely-weaving-wren.md Phase 0B):
-# same source, LN_TOKENS overridden to B, for the batched-decode stream counts
-# B in {2,4,8,16}. The fixed-wave structure keeps the barrier count uniform at
-# any B (num_waves = ceil(B/nw), every resident warp crosses both barriers of
-# every wave; only warps owning a live token do work). Generated targets
-# (literal names, for grep and for the Phase-1 harness's ${<target>_ELF}):
-#   layernorm_full_b2_cc_kernel   layernorm_full_b4_cc_kernel
-#   layernorm_full_b8_cc_kernel   layernorm_full_b16_cc_kernel
-# Exercised by the same bench under --rows B.
-set(_ln_batch_targets)
-set(_ln_batch_defs)
-foreach(_b 2 4 8 16)
-    add_gpu_kernel(layernorm_full_b${_b}_cc_kernel INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-        SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
-        DEFINES LN_TOKENS=${_b}u)
-    list(APPEND _ln_batch_targets layernorm_full_b${_b}_cc_kernel)
-    list(APPEND _ln_batch_defs
-        LAYERNORM_FULL_B${_b}_ELF="${layernorm_full_b${_b}_cc_kernel_ELF}")
-endforeach()
 
 if(NOT TARGET layernorm_full_cc_kernel)
     return()
 endif()
 
 add_executable(layernorm_full_cc_bench layernorm_full_cc_bench.cpp)
-add_dependencies(layernorm_full_cc_bench layernorm_full_cc_kernel layernorm_full_t1_cc_kernel
-    ${_ln_batch_targets})
+add_dependencies(layernorm_full_cc_bench layernorm_full_cc_kernel)
 target_link_libraries(layernorm_full_cc_bench PRIVATE gpu_sim_lib)
 target_include_directories(layernorm_full_cc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(layernorm_full_cc_bench PRIVATE
     LAYERNORM_FULL_KERNEL_ELF="${layernorm_full_cc_kernel_ELF}"
-    LAYERNORM_FULL_T1_ELF="${layernorm_full_t1_cc_kernel_ELF}"
-    ${_ln_batch_defs}
     SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_bringup_image.bin")
 
 # Real mode (--real) needs the GPT-2 memory map (tests/gpt2_prefill_cc) and, when
@@ -71,11 +50,11 @@ add_test(NAME layernorm_full_cc_bench COMMAND layernorm_full_cc_bench)
 # distribution (22/21/21) that exercises the guarded-wave barrier discipline
 # (every warp must still execute an identical barrier count).
 add_test(NAME layernorm_full_cc_bench_w3 COMMAND layernorm_full_cc_bench --num-warps=3)
-# Single-token (1-row) decode variant: only warp 0 owns the row, but ALL warps
+# Single-token (1-row) decode row count: only warp 0 owns the row, but ALL warps
 # cross both barriers (num_waves = 1) — the barrier-uniformity check at T=1.
 add_test(NAME layernorm_full_cc_bench_t1 COMMAND layernorm_full_cc_bench --t1)
-# Batched-decode B-row variants (widely-weaving-wren Phase 0B): the LN_TOKENS=B
-# builds must be bit-exact vs the same golden at B rows.
+# Batched-decode B-row counts (widely-weaving-wren Phase 0B): the same ELF must
+# be bit-exact vs the same golden at B rows.
 foreach(_b 2 4 8 16)
     add_test(NAME layernorm_full_cc_bench_b${_b} COMMAND layernorm_full_cc_bench --rows ${_b})
 endforeach()

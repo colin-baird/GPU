@@ -41,8 +41,8 @@
 //
 // PAD-ROW INVARIANT. The matmul A-staging buffers are M-padded (64 rows for the
 // classic build, of which the MT16 build reads 16). Rows B..63 are zeroed ONCE
-// at init by the caller and the B-row elementwise kernels never touch them —
-// their fixed-wave loops guard `row < ROWS` with ROWS == B. Pad rows are
+// at init by the caller and the elementwise kernels never touch them — their
+// fixed-wave loops guard `row < rows` with the launch-supplied rows == B. Pad rows are
 // therefore a CYCLE concern, not a correctness one: each matmul output row is
 // independent, so anything left in A rows >= B pollutes only C rows >= B, which
 // nobody reads.
@@ -88,7 +88,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -117,19 +116,8 @@
 #ifndef RESID_ADD16_ELF
 #define RESID_ADD16_ELF "resid_add16_cc_kernel.elf"
 #endif
-// Single-token (t1 == B-row count 1) decode variants + the decode attention kernel.
-#ifndef LAYERNORM_FULL_T1_ELF
-#define LAYERNORM_FULL_T1_ELF "layernorm_full_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_PLAIN_T1_ELF
-#define REQUANT_PLAIN_T1_ELF "requant_epilog_plain_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_GELU_T1_ELF
-#define REQUANT_GELU_T1_ELF "requant_epilog_gelu_t1_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_T1_ELF
-#define RESID_ADD16_T1_ELF "resid_add16_t1_cc_kernel.elf"
-#endif
+// The decode attention kernel (the elementwise stages reuse the block-stage ELFs
+// above at any row count -- the count is a launch argument).
 #ifndef ATTENTION_DECODE_ELF
 #define ATTENTION_DECODE_ELF "attention_decode_cc_kernel.elf"
 #endif
@@ -139,12 +127,6 @@
 #endif
 #ifndef RESID_ADD16_SYNTH_ELF
 #define RESID_ADD16_SYNTH_ELF "resid_add16_synth_cc_kernel.elf"
-#endif
-#ifndef LAYERNORM_FULL_SYNTH_T1_ELF
-#define LAYERNORM_FULL_SYNTH_T1_ELF "layernorm_full_synth_t1_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_SYNTH_T1_ELF
-#define RESID_ADD16_SYNTH_T1_ELF "resid_add16_synth_t1_cc_kernel.elf"
 #endif
 #ifndef ATTENTION_DECODE_SYNTH_ELF
 #define ATTENTION_DECODE_SYNTH_ELF "attention_decode_synth_cc_kernel.elf"
@@ -221,15 +203,16 @@ struct DecodeModel {
 };
 
 // ---- ELF bundles -------------------------------------------------------------
-// The three row-parameterized elementwise kernels, built for ONE row count via
-// their DEFINES (LN_TOKENS / RQ_ROWS / RA_ROWS). requant needs no width variant:
-// its column count is a runtime kernel arg, so the real-width RQ_ROWS=B ELFs
-// serve the synthetic width too.
+// The four elementwise kernel builds. Their ROW COUNT is a runtime launch value
+// (project-plans/firmly-braiding-finch.md Phase 1), so one set covers every B —
+// only the WIDTH still picks a build. requant needs no width variant either: its
+// column count is a runtime kernel arg, so the real-width ELFs serve the
+// synthetic width too.
 struct RowElfs {
-    std::string ln;        // layernorm_full   (LN_TOKENS = rows)
-    std::string rq_plain;  // requant_epilog_plain (RQ_ROWS = rows)
-    std::string rq_gelu;   // requant_epilog_gelu  (RQ_ROWS = rows)
-    std::string resid;     // resid_add16      (RA_ROWS = rows; also the embedding add)
+    std::string ln;        // layernorm_full
+    std::string rq_plain;  // requant_epilog_plain
+    std::string rq_gelu;   // requant_epilog_gelu
+    std::string resid;     // resid_add16 (also drives the embedding add)
 };
 
 // The ELF set for a batched decode step: the B-invariant matmul / attention
@@ -250,25 +233,10 @@ struct BatchElfs {
     // Empty ELF or batched_attn == false -> the looped arm.
     std::string attn_decode_batched;
     bool batched_attn = false;
-    std::map<uint32_t, RowElfs> row_elfs;  // keyed by built row count
+    RowElfs elementwise;   // B-invariant: the row count is a launch argument
 
     // True iff the batched attention arm is both selected and available.
     bool use_batched_attn() const { return batched_attn && !attn_decode_batched.empty(); }
-
-    const RowElfs& elfs_for_rows(uint32_t rows) const {
-        const auto it = row_elfs.find(rows);
-        if (it != row_elfs.end()) return it->second;
-        std::string built;
-        for (const auto& kv : row_elfs) {
-            built += (built.empty() ? "" : ", ") + std::to_string(kv.first);
-        }
-        throw std::invalid_argument(
-            "gpt2_decode_batch: no elementwise ELF set registered for a " +
-            std::to_string(rows) + "-row batch (registered row counts: " +
-            (built.empty() ? std::string("none") : built) +
-            "). Build the LN_TOKENS/RQ_ROWS/RA_ROWS=" + std::to_string(rows) +
-            " DEFINES combos and add them to BatchElfs::row_elfs.");
-    }
 };
 
 // gate(stream, key, device_base_of_that_stream_row, element_count, element_bytes)
@@ -323,8 +291,9 @@ inline std::vector<uint32_t> run_decode_step_batched(
             "run_decode_step_batched: batch size must be in [1, " +
             std::to_string(GPT2_DECODE_MAX_STREAMS) + "]; got " + std::to_string(n_stream));
     }
-    // Build-time row-count selection: one elementwise ELF set for THIS B.
-    const RowElfs& re = e.elfs_for_rows(n_stream);
+    // The elementwise stages take their row count at launch (== the batch size),
+    // so ONE ELF set covers every B.
+    const RowElfs& re = e.elementwise;
     const uint32_t n_layer = static_cast<uint32_t>(layers.size());
 
     // Stream s's row in any staging buffer (every buffer is dense row-major).
@@ -402,7 +371,8 @@ inline std::vector<uint32_t> run_decode_step_batched(
         }
         do_launch(model, config, re.resid,
                   {b.emb_wte, b.emb_wpe, b.resid_cur, static_cast<uint32_t>(M.emb_m16_1),
-                   static_cast<uint32_t>(M.emb_m16_2), M.emb_s16},
+                   static_cast<uint32_t>(M.emb_m16_2),
+                   gpt2_rows::ra_arg5(M.emb_s16, n_stream)},
                   opt.max_cycles, Cls::Resid, agg, "emb");
         fire("h0.resid", b.resid_cur, C, C, 2);
     }
@@ -414,14 +384,16 @@ inline std::vector<uint32_t> run_decode_step_batched(
 
         // ln1: resid_cur(i16) -> post_ln rows 0..B-1 (i8)
         do_launch(model, config, re.ln,
-                  {b.resid_cur, b.post_ln, lr.ln1_mln, lr.ln1_bq, lr.ln1_s, lr.ln1_eps},
+                  {b.resid_cur, b.post_ln, lr.ln1_mln, lr.ln1_bq,
+                   gpt2_rows::ln_arg4(lr.ln1_s, n_stream), lr.ln1_eps},
                   opt.max_cycles, Cls::LN, agg, "ln1");
         fire(p + "post_ln1", b.post_ln, C, C, 1);
 
         // qkv matmul (B-invariant): post_ln . qkvW -> qkvC(i32); B-row requant
         do_matmul(b.post_ln, lr.qkv_wt, b.qkvC, QKV_N, C, "qkv matmul");
         write_rq(lr.qkv_bias, lr.qkv_m, 0);
-        do_launch(model, config, re.rq_plain, {b.qkvC, b.qkv, b.rq_params, QKV_N, lr.qkv_s, 0},
+        do_launch(model, config, re.rq_plain,
+                  {b.qkvC, b.qkv, b.rq_params, QKV_N, lr.qkv_s, n_stream},
                   opt.max_cycles, Cls::Epilog, agg, "qkv requant");
         fire(p + "qkv", b.qkv, QKV_N, QKV_N, 1);
 
@@ -465,20 +437,23 @@ inline std::vector<uint32_t> run_decode_step_batched(
         // proj matmul (B-invariant): ctx . projW -> projC(i32); B-row requant
         do_matmul(b.ctx, lr.proj_wt, b.projC, C, C, "proj matmul");
         write_rq(lr.proj_bias, lr.proj_m, 0);
-        do_launch(model, config, re.rq_plain, {b.projC, b.attn_out, b.rq_params, C, lr.proj_s, 0},
+        do_launch(model, config, re.rq_plain,
+                  {b.projC, b.attn_out, b.rq_params, C, lr.proj_s, n_stream},
                   opt.max_cycles, Cls::Epilog, agg, "proj requant");
         fire(p + "attn_out", b.attn_out, C, C, 1);
 
         // resid add 1: resid_cur + attn_out -> resid1(i16)
         do_launch(model, config, re.resid,
                   {b.resid_cur, b.attn_out, b.resid1, static_cast<uint32_t>(lr.resid1_m16h),
-                   static_cast<uint32_t>(lr.resid1_m16a), lr.resid1_s16},
+                   static_cast<uint32_t>(lr.resid1_m16a),
+                   gpt2_rows::ra_arg5(lr.resid1_s16, n_stream)},
                   opt.max_cycles, Cls::Resid, agg, "resid1");
         fire(p + "resid1", b.resid1, C, C, 2);
 
         // ln2: resid1(i16) -> post_ln rows 0..B-1 (i8)
         do_launch(model, config, re.ln,
-                  {b.resid1, b.post_ln, lr.ln2_mln, lr.ln2_bq, lr.ln2_s, lr.ln2_eps},
+                  {b.resid1, b.post_ln, lr.ln2_mln, lr.ln2_bq,
+                   gpt2_rows::ln_arg4(lr.ln2_s, n_stream), lr.ln2_eps},
                   opt.max_cycles, Cls::LN, agg, "ln2");
         fire(p + "post_ln2", b.post_ln, C, C, 1);
 
@@ -487,7 +462,8 @@ inline std::vector<uint32_t> run_decode_step_batched(
         write_rq(lr.fc1_bias, lr.fc1_m, lr.gelu_m);
         {
             const uint32_t shifts = lr.fc1_s | (lr.gelu_s << 16);
-            do_launch(model, config, re.rq_gelu, {b.fc1C, b.gelu, b.rq_params, FF, shifts, 0},
+            do_launch(model, config, re.rq_gelu,
+                      {b.fc1C, b.gelu, b.rq_params, FF, shifts, n_stream},
                       opt.max_cycles, Cls::Epilog, agg, "fc1 gelu");
         }
         fire(p + "gelu", b.gelu, FF, FF, 1);
@@ -495,21 +471,24 @@ inline std::vector<uint32_t> run_decode_step_batched(
         // fc2 matmul (B-invariant): gelu . fc2W -> fc2C(i32); B-row requant
         do_matmul(b.gelu, lr.fc2_wt, b.fc2C, C, FF, "fc2 matmul");
         write_rq(lr.fc2_bias, lr.fc2_m, 0);
-        do_launch(model, config, re.rq_plain, {b.fc2C, b.mlp_out, b.rq_params, C, lr.fc2_s, 0},
+        do_launch(model, config, re.rq_plain,
+                  {b.fc2C, b.mlp_out, b.rq_params, C, lr.fc2_s, n_stream},
                   opt.max_cycles, Cls::Epilog, agg, "fc2 requant");
         fire(p + "mlp_out", b.mlp_out, C, C, 1);
 
         // resid add 2: resid1 + mlp_out -> resid_cur(i16) [next layer input]
         do_launch(model, config, re.resid,
                   {b.resid1, b.mlp_out, b.resid_cur, static_cast<uint32_t>(lr.resid2_m16h),
-                   static_cast<uint32_t>(lr.resid2_m16a), lr.resid2_s16},
+                   static_cast<uint32_t>(lr.resid2_m16a),
+                   gpt2_rows::ra_arg5(lr.resid2_s16, n_stream)},
                   opt.max_cycles, Cls::Resid, agg, "resid2");
         fire(p + "resid2", b.resid_cur, C, C, 2);
     }
 
     // ---- ln_f + lm_head ----------------------------------------------------
     do_launch(model, config, re.ln,
-              {b.resid_cur, b.lnf, M.lnf_mln, M.lnf_bq, M.lnf_s, M.lnf_eps},
+              {b.resid_cur, b.lnf, M.lnf_mln, M.lnf_bq,
+               gpt2_rows::ln_arg4(M.lnf_s, n_stream), M.lnf_eps},
               opt.max_cycles, Cls::LN, agg, "ln_f");
     fire("ln_f", b.lnf, C, C, 1);
 

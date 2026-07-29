@@ -176,9 +176,12 @@ namespace {
 
 int run_real(const Options& opt) {
     using namespace gpt2_prefill;
+    // RUNTIME KV-cache depth for this run. GPT2_DECODE_T_MAX is the pinned map
+    // budget's ceiling; every stride/address below is derived from this value.
+    constexpr uint32_t kTMax = GPT2_DECODE_T_MAX;
     // The pinned KV cache must sit ABOVE the prefill scratch high-water mark and
     // fit the 512 MiB map (both layouts are in scope only here).
-    static_assert(GPT2_KV_BASE >= kScratchEnd,
+    static_assert(GPT2_KV_BASE >= kMap.scratch_end,
                   "KV cache base overlaps the prefill scratch region");
     static_assert(static_cast<uint64_t>(GPT2_KV_BASE) + GPT2_KV_TOTAL_BYTES <= GPT2_MEM_BYTES,
                   "KV cache overruns the 512 MiB map");
@@ -214,15 +217,15 @@ int run_real(const Options& opt) {
               << " backend=" << opt.memory_backend << "\n";
     std::cout << "  KV cache: base=0x" << std::hex << GPT2_KV_BASE << std::dec
               << " total=" << GPT2_KV_TOTAL_BYTES << " B (12 layers x 12 heads x "
-              << GPT2_DECODE_T_MAX << " x 64, K+V int8)\n";
+              << kTMax << " x 64, K+V int8)\n";
 
     std::cout << "  pre-transposing weights (12 layers, no lm_head for KV-init)...\n";
     for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {
         const auto& c = kLayer[Lr];
-        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, layer_qkv_wt(Lr), mem);
-        load_weight_transposed(bin, c.proj_wq_off, kC, kC, layer_proj_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, layer_fc1_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, layer_fc2_wt(Lr), mem);
+        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, kMap.layer_qkv_wt(Lr), mem);
+        load_weight_transposed(bin, c.proj_wq_off, kC, kC, kMap.layer_proj_wt(Lr), mem);
+        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, kMap.layer_fc1_wt(Lr), mem);
+        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, kMap.layer_fc2_wt(Lr), mem);
     }
 
     // ---- Launch 0: embedding gather + requant via resid_add16 (== h0.resid) --
@@ -232,27 +235,27 @@ int run_real(const Options& opt) {
         const uint32_t wpe_row = AB + GPT2_wpe_q_OFF + t * kC;
         for (uint32_t ci = 0; ci < kC; ++ci) {
             const int8_t w = static_cast<int8_t>(mem.read8(wte_row + ci));
-            mem.write16(kEmbWte + (t * kC + ci) * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
-            mem.write8(kEmbWpe + t * kC + ci, mem.read8(wpe_row + ci));
+            mem.write16(kMap.emb_wte + (t * kC + ci) * 2u, static_cast<uint16_t>(static_cast<int16_t>(w)));
+            mem.write8(kMap.emb_wpe + t * kC + ci, mem.read8(wpe_row + ci));
         }
     }
     Agg emb_agg;
     if (!do_launch(model, config, RESID_ADD16_ELF,
-                   {kEmbWte, kEmbWpe, kResidCur, static_cast<uint32_t>(GPT2_emb_M16_1),
-                    static_cast<uint32_t>(GPT2_emb_M16_2), GPT2_emb_s16},
+                   {kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, static_cast<uint32_t>(GPT2_emb_M16_1),
+                    static_cast<uint32_t>(GPT2_emb_M16_2), ra_arg5(GPT2_emb_s16, kT)},
                    opt.max_cycles, Cls::Resid, emb_agg, "embedding")) {
         return kExitIncomplete;
     }
-    const uint32_t emb_mism = compare_region<int16_t>(model, kResidCur, g_h0, kT * kC, "h0.resid");
+    const uint32_t emb_mism = compare_region<int16_t>(model, kMap.resid_cur, g_h0, kT * kC, "h0.resid");
     std::cout << "  launch 0 embedding: " << (emb_mism == 0 ? "BIT-EXACT vs h0.resid" : "MISMATCH")
               << "\n";
     if (emb_mism != 0) return kExitMismatch;
 
     // ---- 12-layer chain with per-layer K/V harvest hook --------------------
     const BlockDims dims{kC, kQkvN, kFF, kT, kNHead, kHD};
-    const BlockBufs bufs{kResidCur, kResid1, kPostLn, kQkvC, kQkv, kQHead, kKHead,
-                         kVHead, kCtxHead, kCtx, kProjC, kAttnOut, kFc1C, kGelu,
-                         kFc2C, kMlpOut, kAttnParams, kRqParams};
+    const BlockBufs bufs{kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv, kMap.q_head, kMap.k_head,
+                         kMap.v_head, kMap.ctx_head, kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu,
+                         kMap.fc2_c, kMap.mlp_out, kMap.attn_params, kMap.rq_params};
     const MatmulElfs mm = matmul_elfs(opt);
     const ChainElfs elfs{LAYERNORM_FULL_ELF, ATTENTION_HEAD_ELF, mm.shared,
                          REQUANT_PLAIN_ELF, REQUANT_GELU_ELF, RESID_ADD16_ELF,
@@ -264,20 +267,20 @@ int run_real(const Options& opt) {
         const auto& c = kLayer[Lr];
         const LayerRT L{
             AB + c.ln1_mln_off, AB + c.ln1_bq_off, c.ln1_s, c.ln1_eps_ssq,
-            layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
+            kMap.layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
             c.score_m, c.score_s, c.ctx_s, AB + c.ctx_m_off,
-            layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
+            kMap.layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
             c.resid1_m16h, c.resid1_m16a, c.resid1_s16,
             AB + c.ln2_mln_off, AB + c.ln2_bq_off, c.ln2_s, c.ln2_eps_ssq,
-            layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
+            kMap.layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
             AB + c.gelu_m_off, c.gelu_s,
-            layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
+            kMap.layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
             c.resid2_m16h, c.resid2_m16a, c.resid2_s16,
         };
         Agg agg;
         run_block(model, config, opt, dims, bufs, elfs, L, agg, [&]() {
             harvest_kv(mem, bufs.qkv, GPT2_KV_BASE, Lr, kT, kNHead, kHD, kC, kQkvN,
-                       GPT2_DECODE_T_MAX);
+                       kTMax);
         });
         if (g_failed) { std::cerr << "  layer " << Lr << " chain failed\n"; return kExitIncomplete; }
         total_cycles += agg.cycles;
@@ -285,7 +288,7 @@ int run_real(const Options& opt) {
         const auto g_qkv = read_file(gdir + "blk" + std::to_string(Lr) + "_qkv.bin", kT * kQkvN);
         const uint32_t m = verify_kv_vs_ref(mem, reinterpret_cast<const int8_t*>(g_qkv.data()),
                                             GPT2_KV_BASE, Lr, kT, kNHead, kHD, kC, kQkvN,
-                                            GPT2_DECODE_T_MAX);
+                                            kTMax);
         total_mism += m;
         std::cout << "  layer " << std::setw(2) << Lr << ": cycles=" << std::setw(9) << agg.cycles
                   << "  KV cache " << (m == 0 ? "BIT-EXACT vs blk" + std::to_string(Lr) + "_qkv"

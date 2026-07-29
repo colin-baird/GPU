@@ -10,7 +10,9 @@
  * consumes this P/den pair. See softmax_causal_params.h for the full math and
  * the constant derivations.
  *
- * Layout: T=64 score rows x T=64 columns. ONE row per warp per wave; warps
+ * Layout: T score rows x T columns, where T is a RUNTIME kernel arg (arg5), so
+ * one ELF covers every T that is a multiple of the warp width. ONE row per warp
+ * per wave; warps
  * sweep the row space in a FIXED number of waves
  * (num_waves = ceil(T / num_warps), uniform across all warps and lanes) so
  * every resident warp executes the SAME number of __syncthreads() barriers —
@@ -22,8 +24,8 @@
  * (INT32_MIN for the max tree, 0 for the sum tree) into their per-warp
  * reduction region and cross both barriers.
  *
- * Within a row each lane owns SC_CHUNKS=2 strided columns col = lane + 32*j
- * (32*2 = 64). Causal validity (col <= row) is per-lane DATA, kept branchless
+ * Within a row each lane owns T/32 strided columns col = lane + 32*j
+ * (2 chunks at T=64). Causal validity (col <= row) is per-lane DATA, kept branchless
  * with gpu_select — it never becomes real control-flow divergence. Two
  * cross-lane reductions per wave over a per-warp 32-word SMEM region (reused
  * between the two — safe: within a warp the 32 lanes run in lockstep, so the
@@ -54,7 +56,7 @@
  *   arg2 den_out_base int32[T]                (per-row denominator, >= 1)
  *   arg3 score_m      int32                   (score requant multiplier M)
  *   arg4 shift_s      uint32                  (score requant shift s; s >= 1)
- *   arg5 unused
+ *   arg5 t_len        uint32                  (sequence length T; % 32 == 0)
  * ============================================================================ */
 #include "gpu.h"
 #include "softmax_causal_params.h"
@@ -108,29 +110,31 @@ static inline int32_t sc_column_p(int32_t rowmax, int32_t score, int32_t valid_m
 }
 
 int kernel_main(uint32_t scores_base, uint32_t p_out_base, uint32_t den_out_base,
-                uint32_t score_m, uint32_t shift_s, uint32_t arg5) {
-    (void)arg5;
-
+                uint32_t score_m, uint32_t shift_s, uint32_t t_len) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
     const uint32_t num_warps = gpu_num_warps();
     const int32_t m = (int32_t)score_m;
 
+    /* Runtime sequence length (warp-uniform: a0-a5 are seeded uniform) and the
+     * derived per-lane column count. */
+    const uint32_t chunks = t_len / SC_LANES;
+
     /* 128 B (32 words) of shared memory per warp for the cross-lane reductions. */
     const uint32_t smem_base = warp * (SC_LANES * 4u);
 
     /* Fixed wave count (uniform across all warps and lanes) — see header. */
-    const uint32_t num_waves = (SC_T + num_warps - 1u) / num_warps;
+    const uint32_t num_waves = (t_len + num_warps - 1u) / num_warps;
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
         const uint32_t row = wave * num_warps + warp;   /* uniform across lanes */
-        const int active = row < SC_T;
-        const uint32_t row_scores = scores_base + row * SC_T * 4u;   /* int32 row */
+        const int active = row < t_len;
+        const uint32_t row_scores = scores_base + row * t_len * 4u;  /* int32 row */
 
         /* -------- Reduction 1: rowmax = max over VALID columns of score ----- */
         int32_t lane_max = (int32_t)0x80000000;   /* INT32_MIN seed */
         if (active) {
-            for (uint32_t j = 0u; j < SC_CHUNKS; ++j) {
+            for (uint32_t j = 0u; j < chunks; ++j) {
                 const uint32_t col = lane + SC_LANES * j;
                 const int32_t score =
                     (int32_t)gpu_load_u32(row_scores + col * 4u);
@@ -154,14 +158,14 @@ int kernel_main(uint32_t scores_base, uint32_t p_out_base, uint32_t den_out_base
         /* -------- P pass + Reduction 2: den = sum over columns of stored p -- */
         int32_t lane_psum = 0;
         if (active) {
-            for (uint32_t j = 0u; j < SC_CHUNKS; ++j) {
+            for (uint32_t j = 0u; j < chunks; ++j) {
                 const uint32_t col = lane + SC_LANES * j;
                 const int32_t score =
                     (int32_t)gpu_load_u32(row_scores + col * 4u);
                 const int32_t valid_mask =
                     ~(((int32_t)row - (int32_t)col) >> 31);
                 const int32_t p = sc_column_p(rowmax, score, valid_mask, m, shift_s);
-                *(volatile int8_t*)(uintptr_t)(p_out_base + row * SC_T + col) =
+                *(volatile int8_t*)(uintptr_t)(p_out_base + row * t_len + col) =
                     (int8_t)p;
                 lane_psum += p;
             }

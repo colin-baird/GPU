@@ -98,7 +98,7 @@ exactly like an assembly kernel.
 | `kernel_cc/examples/softmax_causal_kernel.c` | The in-kernel CAUSAL softmax epilog for GPT-2 attention (Phase 2b) — int32 [T][T] score rows → runtime row-max (SMEM+BARRIER max tree, invalid lanes seeded `INT32_MIN`) + branchless causal mask → `EXP2NEG` → max-scaled int8 P (masked entries 0) + int32 row denominators (sum tree). Bit-exact to the softmax steps of `tools/gpt2_model.py` `_attention_fixed`; `EXP2NEG(u)` on an `(int64)delta*M` product (MUL/MULH pair) with a u16 clip; fully warp-uniform (see the zero-arm-select note above). Bench `tests/softmax_causal_cc/` is synthetic-only (the P·V + `RECIP_NORM` normalization is Phase 2c's epilog). |
 | `kernel_cc/examples/attention_head_kernel.c` | The attention core (Phase 2c) — single-head causal attention (T=64, head_dim=64), int8 Q/K/V from DRAM → int8 context in one launch. Chains the **computed-operand Kᵀ transpose staging** (see below), Q·Kᵀ via TMMA, the inline 2b softmax, P·V via TMMA, and the **RECIP_NORM unpack epilog** (see below). Bit-exact to `tools/gpt2_model.py` `_attention_fixed` (bench `tests/attention_head_cc/`: synthetic CI + `--real` over all 12 real layer-0 heads). Illustrates two IMEM levers: per-phase `GPU_NOINLINE` helpers (keep uniform CSRs un-spilled so the ownership guards prune) and looping the 8 TMEM super-tiles via a `gpu_set_tmem_base` switch + base-relative literal rows (instead of an 8× unroll). |
 | `kernel_cc/examples/requant_epilog_kernel.c` | The int32-accumulator → int8 projection **requant epilog** (Phase 3). Reads `matmul_shared`'s raw int32 C, folds the per-column int32 bias in the accumulator domain, applies a per-column int32 M with a shared rounding shift, and saturates to int8. Two COMPILE-TIME ELFs from one source: **PLAIN** (`matmul_static` + sat8; qkv/attn-proj/fc2) and **GELU** (`REQUANT_EPILOG_GELU`: the fc1 pre-GELU-Q4.11 requant, the branchless `|x|≥16` linear passthrough via **sign-shift AND masks** vs `gpu_gelu` fid 5, then the post-GELU per-column requant — mirrors `fixed_forward`). Elementwise (no barriers); the requant shift arrives as a kernel ARG so the 64-bit variable-shift lowering prunes (runtime divergence 0). Bench `tests/requant_epilog_cc/` (both modes bit-exact; GELU golden via `sfu_evaluate` on the **gpt2** image). |
-| `kernel_cc/examples/resid_add16_kernel.c` | The int16 static residual carry add (Phase 3, V3 `static16`). `acc = sra_round(h·M16h, s16) + sra_round(delta·M16a, s16)` (two rescales shifted **separately**, summed in int32), then sat16 — bit-identical to `fixed_forward`'s `resid_add` (resid16 branch). Both block dims are compile-time ([64][768]) so the six kernel args are exactly the ABI's six (no param block); elementwise, s16 as an ARG (divergence 0). Bench `tests/resid_add16_cc/`. Like `layernorm_full` and `requant_epilog`, the row-count macro is `#ifndef`-guarded so decode builds 1-row `_t1` variant ELFs via `add_gpu_kernel(DEFINES ...)`. |
+| `kernel_cc/examples/resid_add16_kernel.c` | The int16 static residual carry add (Phase 3, V3 `static16`). `acc = sra_round(h·M16h, s16) + sra_round(delta·M16a, s16)` (two rescales shifted **separately**, summed in int32), then sat16 — bit-identical to `fixed_forward`'s `resid_add` (resid16 branch). The column tiling is compile-time and the six kernel args are exactly the ABI's six (no param block); elementwise, s16 as an ARG (divergence 0). Bench `tests/resid_add16_cc/`. Like `layernorm_full` and `requant_epilog`, the ROW COUNT is a RUNTIME launch value (packed into arg5's high half — see "Runtime row counts" below), so ONE ELF per width serves prefill, decode and every batched B. |
 | `kernel_cc/examples/gemv_scalar_kernel.c` | Pure scalar-path SIMT M=1 GEMV (decode Phase 2 prototype): raw int32 `y[1][N] = x[1][K]·W[K][N]`, no tensor core / TMEM / SMEM / barriers. Lanes own **adjacent** output columns (coalesced W line per k-row; `x[k]` a uniform broadcast); carried row pointer instead of an address multiply; `N % 32 == 0` contract makes the wave guard warp-uniform (0 SETRPC/JOIN, 39 instr). **Measured loser** for the decode projections: the one-MUL-per-MAC stream saturates the narrow 4-lane multiply unit (~70% mul-busy) and runs ~1.4–1.55× slower than `matmul_shared` padded to M=64 on every decode shape — kept as the measurement baseline for the GEMV hardware-lever record (`tests/gpt2_decode_cc/gemv_scalar_cc_bench --measure`). |
 | `kernel_cc/examples/attention_decode_kernel.c` | Variable-T single-row decode attention for ALL heads of one layer (decode Phase 2): for the one new token, per head, scalar per-lane q·K dots over `T_cur` cached keys (K/V read from the pinned head-major KV cache, `tests/gpt2_decode_cc/gpt2_decode_layout.h`), the 2b softmax chain with the `t < T_cur` validity as branchless sign-shift-AND data (no causal mask — the last row attends to every cached position), P·V with adjacent-column lane ownership (coalesced V loads), and the RECIP_NORM + per-column requant epilog. Heads sweep warps in uniform waves, 2 barriers/wave; runtime `T_cur` arg; per-phase `GPU_NOINLINE` (the attention_head lesson). Bit-exact to the last-row slice of `_attention_fixed` (`gpt2_golden::attention_decode_row_reference`); bench `tests/attention_decode_cc/` (T_cur ∈ {1,33,65,96} × real/synth head counts × warp counts; divergence 0; 598 instr). A second COMPILE-TIME arm, **`AD_BATCHED`** (`project-plans/widely-weaving-wren.md` Phase 2), covers one layer × all heads × all B lockstep decode streams in ONE launch over a **flattened `(head, stream)` work space** (see "Flatten nested work spaces" below) with the batch size and the three per-stream strides as runtime params words, so one ELF per head count serves every B. Per-`(head, stream)` math and the phase helpers are shared, unmodified source; the single-stream ELF is byte-identical to its pre-Phase-2 build. |
 
@@ -1387,6 +1387,45 @@ multiply-high even with a compile-time divisor — on RV32IM it happily emits a
 against a wave that spends thousands of cycles in its phase helpers, but it is
 worth reading out of the `.s` rather than assuming.
 
+### 6. Runtime row counts: pack the loop bound into a spare arg
+
+A kernel whose only shape variation is a **row/token count** should take that
+count at LAUNCH, not from a `DEFINES` rebuild. Baking it in multiplies ELFs
+without changing a single instruction's shape: the GPT-2 elementwise stages once
+shipped 26 variant ELFs whose sole difference was `LN_TOKENS` / `RQ_ROWS` /
+`RA_ROWS` (prefill 64, decode 1, batched decode B in {2,4,8,16}, times two
+widths, times PLAIN/GELU).
+
+The idiom (`project-plans/firmly-braiding-finch.md` Phase 1, following
+`matmul_shared`'s `MM_FUSE` arg3 precedent):
+
+- If the kernel has a **spare argument**, pass the count there —
+  `requant_epilog` takes `rows` in `arg5`.
+- If all six are spoken for, **pack it into the high half of a shift word**.
+  Requant/rescale shifts are `<= 63`, so the upper 16 bits are free:
+  `layernorm_full` sends `s | (rows << LN_ROWS_LSB)` in `arg4`,
+  `resid_add16` sends `s16 | (rows << RA_ROWS_LSB)` in `arg5`. The packing
+  constants live in the kernel's shared params header (which the host includes
+  too) and the host-side pack + range check lives once in
+  `tests/common/elementwise_row_args.h`.
+
+Two properties make this free rather than a divergence hazard:
+
+- **`a0`-`a5` are seeded warp-uniform** (crt0), so both unpacked fields are
+  uniform. The fixed-wave guard `row < rows` still derives from `warp_id` plus a
+  uniform bound, so the divergence pass prunes it — no new SETRPC/JOIN span, and
+  the `divergent_branches` counter stays 0. This is the crucial difference from
+  loading the count out of a params block, which is an unconditional taint source
+  (see the note in lever 5).
+- **The barrier count stays uniform.** `num_waves = ceil(rows / num_warps)` is
+  warp-uniform whether `rows` is a literal or an argument, so a reduction kernel
+  keeps its deadlock-safety property at every row count.
+
+Do NOT make a count runtime when it changes the *shape* of the code — a
+compile-time mode (`REQUANT_EPILOG_GELU`, `MM_FUSE`) or a per-lane chunk count
+that must unroll is a legitimate `DEFINES` variant. Only counts that appear
+solely as a loop bound and a guard qualify.
+
 ### Current measurements (DRAMSim3 DDR3-800, 8 warps)
 
 Measured after the cooperative-K-strip redesign of both matmul kernels, the
@@ -1427,6 +1466,16 @@ of-two).
   resolve identically for the kernel and its C++ harness (`tests/mlp_forward_cc/CMakeLists.txt`
   passes its own directory so `mlp_forward_kernel.c` and `mlp_forward_cc_bench.cpp`
   both `#include "mlp_forward_params.h"` unmodified).
+- `DEFINES <macro=value…>` adds `-D` flags, for variant ELFs that need a
+  different code SHAPE from one source (`REQUANT_EPILOG_GELU`, the `MM_*`
+  matmul execution shapes, the synthetic-width `LN_DMODEL`/`RA_COLS` dims).
+  Do NOT use it for a plain row/loop COUNT — pass that at launch instead (see
+  "Runtime row counts" above).
+- The compile step scans the kernel's `#include`s (`IMPLICIT_DEPENDS`), so a
+  change to a shared params header — or to a body a thin wrapper source
+  `#include`s, e.g. `requant_epilog_gelu_kernel.c` — re-triggers the build.
+  Without that, a header-only edit leaves a STALE ELF and the bench silently
+  runs the previous kernel.
 - All kernels build with `-march=rv32im_zicsr -mabi=ilp32 -ffreestanding
   -nostdlib -nostartfiles -fno-builtin -ffunction-sections -Wl,--gc-sections
   -fno-jump-tables -fno-optimize-sibling-calls`. `-fno-jump-tables` backs

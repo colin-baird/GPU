@@ -27,6 +27,7 @@
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/stats.h"
 
+#include "../common/elementwise_row_args.h"
 #include "../common/launch_sequencer.h"
 #include "../matmul_shared_cc/matmul_fused_params.h"
 #include "attention_head_params.h"
@@ -339,6 +340,15 @@ inline void print_class_split(const Agg& a) {
     }
 }
 
+// ---- packed-arg row counts for the elementwise stages -----------------------
+// The three elementwise block kernels take their ROW COUNT at run time, so one
+// ELF per width serves prefill (T rows), single-token decode (1) and batched
+// decode (B) — project-plans/firmly-braiding-finch.md Phase 1. The pack helpers
+// live in tests/common/elementwise_row_args.h (shared with the block bench);
+// re-exported here so every chain consumer names them the same way.
+using gpt2_rows::ln_arg4;
+using gpt2_rows::ra_arg5;
+
 // ---- shared per-layer chain descriptors ------------------------------------
 // Absolute DRAM addresses + scalars for one layer, resolved from either the
 // manifest (real) or host-generated constant buffers (synth).
@@ -465,7 +475,7 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
 
     // 1 ln1: resid_cur(i16) -> post_ln(i8)
     do_launch(model, config, elf.ln,
-              {b.resid_cur, b.post_ln, L.ln1_mln, L.ln1_bq, L.ln1_s, L.ln1_eps},
+              {b.resid_cur, b.post_ln, L.ln1_mln, L.ln1_bq, ln_arg4(L.ln1_s, T), L.ln1_eps},
               opt.max_cycles, Cls::LN, agg, "ln1");
     if (fused) {
         // 2+3 fused qkv matmul+requant: post_ln . qkvW -> qkv(i8)
@@ -479,7 +489,7 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
                   opt.max_cycles, Cls::Matmul, agg, "qkv matmul");
         // 3 qkv requant -> qkv(i8)
         write_rq(L.qkv_bias, L.qkv_m, 0);
-        do_launch(model, config, elf.rq_plain, {b.qkvC, b.qkv, b.rq_params, QKV_N, L.qkv_s, 0},
+        do_launch(model, config, elf.rq_plain, {b.qkvC, b.qkv, b.rq_params, QKV_N, L.qkv_s, T},
                   opt.max_cycles, Cls::Epilog, agg, "qkv requant");
     }
     // qkv HOOK: bufs.qkv now holds int8 Q|K|V for all T rows (decode K/V harvest).
@@ -523,18 +533,18 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
                   opt.max_cycles, Cls::Matmul, agg, "proj matmul");
         // 6 proj requant -> attn_out(i8)
         write_rq(L.proj_bias, L.proj_m, 0);
-        do_launch(model, config, elf.rq_plain, {b.projC, b.attn_out, b.rq_params, C, L.proj_s, 0},
+        do_launch(model, config, elf.rq_plain, {b.projC, b.attn_out, b.rq_params, C, L.proj_s, T},
                   opt.max_cycles, Cls::Epilog, agg, "proj requant");
         // 7 resid add 1: resid_cur + attn_out -> resid1(i16)
         do_launch(model, config, elf.resid,
                   {b.resid_cur, b.attn_out, b.resid1,
                    static_cast<uint32_t>(L.resid1_m16h), static_cast<uint32_t>(L.resid1_m16a),
-                   L.resid1_s16},
+                   ra_arg5(L.resid1_s16, T)},
                   opt.max_cycles, Cls::Resid, agg, "resid1");
     }
     // 8 ln2: resid1 -> post_ln(i8)
     do_launch(model, config, elf.ln,
-              {b.resid1, b.post_ln, L.ln2_mln, L.ln2_bq, L.ln2_s, L.ln2_eps},
+              {b.resid1, b.post_ln, L.ln2_mln, L.ln2_bq, ln_arg4(L.ln2_s, T), L.ln2_eps},
               opt.max_cycles, Cls::LN, agg, "ln2");
     if (fused) {
         // 9+10 fused fc1 matmul+GELU chain: post_ln . fc1W -> gelu(i8)
@@ -558,7 +568,7 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
     write_rq(L.fc1_bias, L.fc1_m, L.gelu_m);
     {
         const uint32_t shifts = L.fc1_s | (L.gelu_s << 16);
-        do_launch(model, config, elf.rq_gelu, {b.fc1C, b.gelu, b.rq_params, FF, shifts, 0},
+        do_launch(model, config, elf.rq_gelu, {b.fc1C, b.gelu, b.rq_params, FF, shifts, T},
                   opt.max_cycles, Cls::Epilog, agg, "fc1 gelu");
     }
     // 11 fc2 matmul: gelu . fc2W -> fc2C(i32)
@@ -566,13 +576,13 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
               opt.max_cycles, Cls::Matmul, agg, "fc2 matmul");
     // 12 fc2 requant -> mlp_out(i8)
     write_rq(L.fc2_bias, L.fc2_m, 0);
-    do_launch(model, config, elf.rq_plain, {b.fc2C, b.mlp_out, b.rq_params, C, L.fc2_s, 0},
+    do_launch(model, config, elf.rq_plain, {b.fc2C, b.mlp_out, b.rq_params, C, L.fc2_s, T},
               opt.max_cycles, Cls::Epilog, agg, "fc2 requant");
     // 13 resid add 2: resid1 + mlp_out -> resid_cur(i16) [next layer input]
     do_launch(model, config, elf.resid,
               {b.resid1, b.mlp_out, b.resid_cur,
                static_cast<uint32_t>(L.resid2_m16h), static_cast<uint32_t>(L.resid2_m16a),
-               L.resid2_s16},
+               ra_arg5(L.resid2_s16, T)},
               opt.max_cycles, Cls::Resid, agg, "resid2");
 }
 

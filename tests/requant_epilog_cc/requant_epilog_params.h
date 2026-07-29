@@ -32,8 +32,8 @@
  *     exact gelu). Used for fc1.
  *
  * ARGS (crt0 always marshals six):
- *   arg0 c_base       int32 [ROWS][N] row-major   (raw matmul accumulator)
- *   arg1 y_base       int8  [ROWS][N] row-major   (requantized output)
+ *   arg0 c_base       int32 [rows][N] row-major   (raw matmul accumulator)
+ *   arg1 y_base       int8  [rows][N] row-major   (requantized output)
  *   arg2 params_base  DRAM base of the param block below
  *   arg3 n            uint32  columns per row (RUNTIME: 768 / 2304 / 3072;
  *                             must be a multiple of RQ_LANES == 32)
@@ -42,7 +42,9 @@
  *                             warp-uniform, so the 64-bit variable-shift
  *                             lowering's internal branches prune; see the
  *                             kernel_cc runtime-shift note)
- *   arg5 unused
+ *   arg5 rows         uint32  token rows M (RUNTIME: 64 prefill / 1 decode /
+ *                             B batched) — the packed-arg row-count idiom, here
+ *                             in the spare sixth arg rather than packed bits
  *
  * PARAM BLOCK (arg2 -> DRAM u32 words, uniform, read once):
  *   [RQ_PARAM_BIAS] bias_base   u32  DRAM base of int32[N] per-column bias
@@ -52,16 +54,12 @@
 #ifndef REQUANT_EPILOG_PARAMS_H
 #define REQUANT_EPILOG_PARAMS_H
 
-/* ---- Dims (M fixed at compile time; N is a runtime arg) ------------------- */
-/* RQ_ROWS defaults to the 64-row GPT-2 prefill T but is #ifndef-overridable via
- * add_gpu_kernel DEFINES so a single-token decode build (RQ_ROWS=1u,
- * project-plans/quietly-caching-heron.md Phase 2) re-dimensions the row count
- * from this same source (elementwise; the fixed-wave guard stays uniform). */
-#ifndef RQ_ROWS
-#define RQ_ROWS   64u   /* M: token rows (GPT-2 prefill T). All block stages are
-                         * [64][N], so M is compile-time; N (768/2304/3072) is a
-                         * runtime arg -> one PLAIN ELF covers all three shapes. */
-#endif
+/* ---- Dims (both M and N are runtime args) --------------------------------- */
+/* Neither dimension is compile-time: N (768/2304/3072) arrives in arg3 and the
+ * row count M in arg5, so ONE PLAIN ELF (and one GELU ELF) covers every shape
+ * AND every row count — prefill T=64, single-token decode M=1, batched decode
+ * M=B. Both args are seeded warp-uniform, so the `row < rows` guard still
+ * derives from warp_id + a uniform bound and the divergence pass prunes it. */
 #define RQ_LANES  32u   /* warp width; each lane owns N/32 strided columns      */
 
 /* ---- Requant constants (mirror gpt2_model.py) ---------------------------- */

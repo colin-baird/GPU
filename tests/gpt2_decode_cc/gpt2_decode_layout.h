@@ -63,6 +63,10 @@
 /* --- decode schedule ------------------------------------------------------- */
 #define GPT2_DECODE_PROMPT   64u   /* fixed study prompt length (== GPT2_SEQ_LEN) */
 #define GPT2_DECODE_STEPS    32u   /* greedy-decode steps                         */
+/* Cache DEPTH CAPACITY: the number of positions the pinned map budget is sized
+ * for. The depth an individual run uses is a RUNTIME value (`t_max`) threaded
+ * through the gpt2_kv_* helpers and DecodeModel; this macro is the ceiling the
+ * static map-budget asserts below are stated against. */
 #define GPT2_DECODE_T_MAX    96u   /* prompt + steps: max cached positions        */
 
 GPT2_STATIC_ASSERT(GPT2_DECODE_T_MAX == GPT2_DECODE_PROMPT + GPT2_DECODE_STEPS,
@@ -166,15 +170,25 @@ static inline uint32_t gpt2_kv_row_offset(uint32_t head, uint32_t t,
     return (head * t_max + t) * head_dim;
 }
 
+/* Bytes one stream's whole cache occupies (all layers) for a given geometry --
+ * the distance between consecutive streams' bases, and the size of the byte
+ * range the batched bench snapshots/restores per stream. */
+static inline uint32_t gpt2_kv_stream_bytes(uint32_t n_layer, uint32_t n_head,
+                                            uint32_t head_dim, uint32_t t_max) {
+    return n_layer * gpt2_kv_layer_stride(n_head, head_dim, t_max);
+}
+
 /* --- fixed-geometry convenience wrapper (real pinned config) --------------- */
-/* Base of stream S's cache in the pinned real batch (S == 0 -> GPT2_KV_BASE).
- * This is the ONLY fixed-geometry wrapper: everything below a stream base is
- * addressed through the generic gpt2_kv_{k,v}_base / gpt2_kv_row_offset helpers,
- * because the synthetic-small config has its own dims (2 layers, 2 heads) and
- * its own bump-allocated base and must share the same call sites. */
-static inline uint32_t gpt2_kv_base_of_stream(uint32_t stream) {
+/* Base of stream S's cache in the pinned real batch (S == 0 -> GPT2_KV_BASE) at
+ * a RUNTIME cache depth `t_max`. Only the model geometry (layers, heads,
+ * head_dim) is fixed here: everything below a stream base is addressed through
+ * the generic gpt2_kv_{k,v}_base / gpt2_kv_row_offset helpers, because the
+ * synthetic-small config has its own dims (2 layers, 2 heads) and its own
+ * bump-allocated base and must share the same call sites. `t_max` must not
+ * exceed GPT2_DECODE_T_MAX, the depth the pinned map budget is sized for. */
+static inline uint32_t gpt2_kv_base_of_stream(uint32_t stream, uint32_t t_max) {
     return gpt2_kv_stream_base(GPT2_KV_BASE, stream, GPT2_DECODE_N_LAYER,
-                               GPT2_KV_N_HEAD, GPT2_KV_HEAD_DIM, GPT2_DECODE_T_MAX);
+                               GPT2_KV_N_HEAD, GPT2_KV_HEAD_DIM, t_max);
 }
 
 #endif /* GPT2_DECODE_LAYOUT_H */

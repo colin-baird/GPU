@@ -16,28 +16,37 @@
  *
  * where h is the int16 residual carry, delta the int8 stage delta (attn_out or
  * mlp_out), and out the int16 next carry. Both residual adds in a GPT-2 block
- * are [T=64][d_model=768], so BOTH dims are compile-time here -> the six kernel
- * args are exactly the ABI's six (no param block needed).
+ * are [T][d_model=768]; the width is compile-time and the row count rides arg5
+ * -> the six kernel args are exactly the ABI's six (no param block needed).
  *
  * ARGS (crt0 marshals six):
- *   arg0 h_base      int16 [64][768] row-major   (residual carry in)
- *   arg1 delta_base  int8  [64][768] row-major   (stage delta)
- *   arg2 out_base    int16 [64][768] row-major   (next carry, output)
+ *   arg0 h_base      int16 [T][768] row-major    (residual carry in)
+ *   arg1 delta_base  int8  [T][768] row-major    (stage delta)
+ *   arg2 out_base    int16 [T][768] row-major    (next carry, output)
  *   arg3 m16h        int32                        (carry rescale multiplier)
  *   arg4 m16a        int32                        (delta rescale multiplier)
- *   arg5 s16         uint32                       (shared rescale shift, >= 1)
+ *   arg5 s16_rows    uint32   s16 | (T << RA_ROWS_LSB)  (shift >= 1; T rows)
  * ============================================================================ */
 #ifndef RESID_ADD16_PARAMS_H
 #define RESID_ADD16_PARAMS_H
 
-/* ---- Dims (both fixed at compile time; every block residual add is [64][768]) */
-/* RA_ROWS defaults to the 64-row GPT-2 prefill T but is #ifndef-overridable via
- * add_gpu_kernel DEFINES so a single-token decode build (RA_ROWS=1u,
- * project-plans/quietly-caching-heron.md Phase 2) re-dimensions the row count
- * from this same source (elementwise; the fixed-wave guard stays uniform). */
-#ifndef RA_ROWS
-#define RA_ROWS   64u    /* T: token rows                                       */
-#endif
+/* ---- arg5 packing: token rows are a RUNTIME value --------------------------
+ * The row COUNT is passed at launch, so ONE ELF per WIDTH serves every row count
+ * (prefill T=64, single-token decode T=1, batched decode T=B) — the packed-arg
+ * row-count idiom (see resources/kernel_cc_programming_model.md). All six kernel
+ * args are already spoken for, so the count rides the spare high half of the
+ * rescale-shift word (arg5): s16 is <= 63, rows <= RA_MAX_ROWS.
+ *
+ *   arg5 = (s16 & RA_SHIFT_MASK) | (rows << RA_ROWS_LSB)
+ *
+ * a0-a5 are seeded WARP-UNIFORM, so both unpacked fields stay uniform: the
+ * `row < rows` guard is still pruned by the divergence pass and the 64-bit
+ * variable-shift lowering's internal branches still prune. */
+#define RA_SHIFT_MASK 0xFFFFu
+#define RA_ROWS_LSB   16u
+#define RA_MAX_ROWS   0xFFFFu
+
+/* ---- Dims (the column tiling is compile-time; the row count is arg5) ------- */
 #define RA_LANES  32u    /* warp width                                          */
 /* RA_COLS / RA_CHUNKS default to GPT-2 d_model=768 but are #ifndef-overridable
  * via add_gpu_kernel DEFINES so the Phase-4 synthetic prefill (d_model=128,

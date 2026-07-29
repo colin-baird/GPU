@@ -128,6 +128,11 @@ function(add_gpu_kernel ELF_TARGET)
             OUTPUT ${_raw_s}
             COMMAND ${RISCV_CC} ${_flags} -S -o ${_raw_s} ${_src}
             DEPENDS ${_src} ${KERNEL_CC_DIR}/include/gpu.h
+            # Scan the kernel's #includes so a params header (or a wrapper's
+            # #include of a shared kernel body, e.g. requant_epilog_gelu_kernel.c)
+            # re-triggers the compile. Without this a header-only change leaves a
+            # STALE ELF behind and the bench silently runs the previous kernel.
+            IMPLICIT_DEPENDS C ${_src}
             COMMENT "Compiling ${_src_name} to assembly (stage 1/4)"
             VERBATIM)
         if(K_NO_SPILL_INTERLEAVE)

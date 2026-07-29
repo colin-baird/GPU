@@ -33,10 +33,13 @@
 #ifndef SOFTMAX_CAUSAL_PARAMS_H
 #define SOFTMAX_CAUSAL_PARAMS_H
 
-/* ---- Dims (fixed at compile time) ---------------------------------------- */
-#define SC_T       64u   /* T: sequence length (GPT-2 prefill; scores are [T][T]) */
-#define SC_LANES   32u   /* warp width; each lane owns SC_CHUNKS columns          */
-#define SC_CHUNKS   2u   /* columns per lane: col = lane + SC_LANES*j (32*2 = 64)  */
+/* ---- Dims ------------------------------------------------------------------
+ * T (the sequence length; scores are [T][T]) is a RUNTIME kernel arg (arg5) —
+ * the packed-arg row-count idiom, here in the spare sixth arg. One ELF covers
+ * every T that is a multiple of SC_LANES. The per-lane column count is derived
+ * at run time as T / SC_LANES; SC_T_DEFAULT is only the bench's default shape. */
+#define SC_T_DEFAULT 64u  /* the GPT-2 prefill sequence length (bench default)   */
+#define SC_LANES     32u  /* warp width; each lane owns T/SC_LANES columns       */
 
 /* ---- Quant constants (mirror gpt2_model.py) ------------------------------ */
 #define SC_P_RSHIFT 9u      /* e (Q0.16) -> max-scaled int8 P: sra_round(e, 9)   */
@@ -53,8 +56,8 @@
 #define SC_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
-SC_STATIC_ASSERT(SC_LANES * SC_CHUNKS == SC_T,
-                 "lanes * columns-per-lane must tile the sequence length T");
+SC_STATIC_ASSERT(SC_T_DEFAULT % SC_LANES == 0u,
+                 "the sequence length T must be a multiple of the warp width");
 SC_STATIC_ASSERT(SC_P_RSHIFT == 9u, "P_RSHIFT is 9 (mirrors gpt2_model.py _P_RSHIFT)");
 
 #endif /* SOFTMAX_CAUSAL_PARAMS_H */

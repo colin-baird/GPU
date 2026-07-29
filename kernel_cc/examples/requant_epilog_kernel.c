@@ -2,7 +2,7 @@
  * requant_epilog_kernel.c — int32-accumulator -> int8 requant epilog for a
  * projection matmul (kernel_cc frontend), Phase 3 of
  * project-plans/precious-tumbling-melody.md. matmul_shared writes the raw int32
- * accumulator C[ROWS][N]; this stage folds the per-column int32 bias into the
+ * accumulator C[rows][N]; this stage folds the per-column int32 bias into the
  * accumulator, applies a per-column int32 multiplier M with a shared rounding
  * right shift, and saturates to int8. Bit-identical to tools/gpt2_model.py.
  *
@@ -14,8 +14,10 @@
  *
  * Elementwise, no cross-lane reduction -> NO __syncthreads() at all (trivially
  * uniform barrier count). ONE token row per warp per wave over a FIXED
- * num_waves = ceil(ROWS / num_warps) (uniform across warps/lanes); each active
- * lane owns the strided columns col = lane + 32*j (N/32 chunks). The `row < ROWS`
+ * num_waves = ceil(rows / num_warps) (uniform across warps/lanes); each active
+ * lane owns the strided columns col = lane + 32*j (N/32 chunks). Both the row
+ * count (arg5) and the column count (arg3) are RUNTIME kernel args, so one ELF
+ * per mode covers every GPT-2 shape. The `row < rows`
  * guard derives from warp_id + a uniform bound (never lane_id) so the divergence
  * pass prunes it; every value select is branchless (gpu_select on non-zero arms,
  * or sign-shift AND masks for the GELU passthrough) so runtime divergence is 0.
@@ -49,8 +51,7 @@ static inline int32_t rq_sat8(int32_t v) {
 }
 
 int kernel_main(uint32_t c_base, uint32_t y_base, uint32_t params_base,
-                uint32_t n, uint32_t shifts, uint32_t arg5) {
-    (void)arg5;
+                uint32_t n, uint32_t shifts, uint32_t rows) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
     const uint32_t num_warps = gpu_num_warps();
@@ -67,11 +68,13 @@ int kernel_main(uint32_t c_base, uint32_t y_base, uint32_t params_base,
 #endif
 
     const uint32_t chunks = n >> 5;                /* N / 32 (N % 32 == 0)     */
-    const uint32_t num_waves = (RQ_ROWS + num_warps - 1u) / num_warps;
+    /* rows <= num_warps skips the iterative DIVIDE (see layernorm_full). */
+    const uint32_t num_waves =
+        (rows <= num_warps) ? 1u : ((rows + num_warps - 1u) / num_warps);
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
         const uint32_t row = wave * num_warps + warp;   /* uniform across lanes */
-        if (row < RQ_ROWS) {
+        if (row < rows) {
             const uint32_t rbase = row * n;
             for (uint32_t j = 0u; j < chunks; ++j) {
                 const uint32_t col = lane + RQ_LANES * j;

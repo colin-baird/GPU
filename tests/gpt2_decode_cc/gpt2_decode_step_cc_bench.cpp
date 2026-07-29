@@ -78,19 +78,8 @@
 #ifndef RESID_ADD16_ELF
 #define RESID_ADD16_ELF "resid_add16_cc_kernel.elf"
 #endif
-// Single-token (t1) decode-shaped variant ELFs + the decode attention kernel.
-#ifndef LAYERNORM_FULL_T1_ELF
-#define LAYERNORM_FULL_T1_ELF "layernorm_full_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_PLAIN_T1_ELF
-#define REQUANT_PLAIN_T1_ELF "requant_epilog_plain_t1_cc_kernel.elf"
-#endif
-#ifndef REQUANT_GELU_T1_ELF
-#define REQUANT_GELU_T1_ELF "requant_epilog_gelu_t1_cc_kernel.elf"
-#endif
-#ifndef RESID_ADD16_T1_ELF
-#define RESID_ADD16_T1_ELF "resid_add16_t1_cc_kernel.elf"
-#endif
+// The decode attention kernel (the elementwise stages reuse the block-stage ELFs
+// above: their row count is a launch argument, not a build).
 #ifndef ATTENTION_DECODE_ELF
 #define ATTENTION_DECODE_ELF "attention_decode_cc_kernel.elf"
 #endif
@@ -119,17 +108,20 @@ void zero_pad_rows(FlatMemory& mem, uint32_t base, uint32_t row_bytes) {
 
 int run_step(const Options& opt) {
     using namespace gpt2_prefill;
+    // RUNTIME KV-cache depth for this run. GPT2_DECODE_T_MAX is the pinned map
+    // budget's ceiling; every stride/address below is derived from this value.
+    constexpr uint32_t kTMax = GPT2_DECODE_T_MAX;
     using namespace gpt2_decode_step;
 
     // Layout invariants: the pinned KV cache sits above the prefill scratch and
     // fits the 512 MiB map (both layouts in scope here).
-    static_assert(GPT2_KV_BASE >= kScratchEnd,
+    static_assert(GPT2_KV_BASE >= kMap.scratch_end,
                   "KV cache base overlaps the prefill scratch region");
     static_assert(static_cast<uint64_t>(GPT2_KV_BASE) + GPT2_KV_TOTAL_BYTES <= GPT2_MEM_BYTES,
                   "KV cache overruns the 512 MiB map");
     // The reused lm_head C region ([64][vocab_pad] int32) is big enough for the
     // decode step's lm_head (same [64][vocab_pad] shape).
-    static_assert(kI32_Vocab == kMPad * kVocabPad * 4u, "lm_head C region size");
+    static_assert(kMap.emb_wte - kMap.lm_c == kMPad * kVocabPad * 4u, "lm_head C region size");
 
     const std::string dir = opt.artifacts_dir;
     const std::string bin = dir + "/gpt2_artifacts.bin";
@@ -186,14 +178,14 @@ int run_step(const Options& opt) {
     if (!gpt2_decode_prefill::embed_prompt(model, config, opt, tokens, prefill)) {
         return kExitIncomplete;
     }
-    if (compare_region<int16_t>(model, kResidCur, g_h0, kT * kC, "prefill h0.resid") != 0) {
+    if (compare_region<int16_t>(model, kMap.resid_cur, g_h0, kT * kC, "prefill h0.resid") != 0) {
         std::cerr << "  prefill embedding NOT bit-exact vs h0.resid\n";
         return kExitMismatch;
     }
 
     // ---- prefill 12-layer chain (WITH K/V harvest) -------------------------
     const std::vector<LayerRT> layers = gpt2_decode_prefill::build_layers(AB);
-    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, GPT2_KV_BASE, prefill)) {
+    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, GPT2_KV_BASE, kTMax, prefill)) {
         return kExitIncomplete;
     }
 
@@ -213,24 +205,24 @@ int run_step(const Options& opt) {
     std::cout << "  prefill cycles (embed + 12 blocks + ln_f + lm_head): " << prefill.cycles << "\n";
 
     // ---- decode step: init A-staging pad rows, build model/bufs/elfs -------
-    zero_pad_rows(mem, kPostLn, kC);
-    zero_pad_rows(mem, kCtx, kC);
-    zero_pad_rows(mem, kGelu, kFF);
-    zero_pad_rows(mem, kLnf, kC);
+    zero_pad_rows(mem, kMap.post_ln, kC);
+    zero_pad_rows(mem, kMap.ctx, kC);
+    zero_pad_rows(mem, kMap.gelu, kFF);
+    zero_pad_rows(mem, kMap.lnf, kC);
 
     const DecodeModel M{
         AB, GPT2_wte_q_OFF, GPT2_wpe_q_OFF,
         GPT2_emb_M16_1, GPT2_emb_M16_2, GPT2_emb_s16,
-        kLmWt,
+        kMap.lm_wt,
         AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF, GPT2_lnf_s, GPT2_lnf_eps_ssq,
-        kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, GPT2_DECODE_T_MAX,
+        kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, kTMax,
         GPT2_KV_BASE,
     };
-    const DecodeBufs db{kEmbWte, kEmbWpe, kResidCur, kResid1, kPostLn, kQkvC, kQkv,
-                        kCtx, kProjC, kAttnOut, kFc1C, kGelu, kFc2C, kMlpOut, kLnf,
-                        kLmC, kAttnParams, kRqParams};
-    const DecodeElfs de{LAYERNORM_FULL_T1_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_T1_ELF,
-                        REQUANT_GELU_T1_ELF, RESID_ADD16_T1_ELF, ATTENTION_DECODE_ELF,
+    const DecodeBufs db{kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv,
+                        kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu, kMap.fc2_c, kMap.mlp_out, kMap.lnf,
+                        kMap.lm_c, kMap.attn_params, kMap.rq_params};
+    const DecodeElfs de{LAYERNORM_FULL_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_ELF,
+                        REQUANT_GELU_ELF, RESID_ADD16_ELF, ATTENTION_DECODE_ELF,
                         MATMUL_MT16_ELF};
 
     // ---- stage gate: compare each live row bit-exact vs the decode golden ---
@@ -278,7 +270,7 @@ int run_step(const Options& opt) {
     const int32_t* dl1 = dec_logits + 1u * kVocabTrue;
     uint32_t dl_mism = 0;
     for (uint32_t v = 0; v < kVocabTrue; ++v) {
-        const int32_t got = static_cast<int32_t>(mem.read32(kLmC + v * 4u));
+        const int32_t got = static_cast<int32_t>(mem.read32(kMap.lm_c + v * 4u));
         if (got != dl1[v]) {
             if (dl_mism < 4) {
                 std::cerr << "  decode_logits[1] mism at " << v << ": golden " << dl1[v]

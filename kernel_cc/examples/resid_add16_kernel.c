@@ -10,12 +10,13 @@
  *     out16 = sat16( acc )                     (np.clip(-32767, 32767))
  *
  * h int16 carry + int8 delta -> int16 next carry. See resid_add16_params.h for
- * the full contract, args, and the fixed [64][768] shape.
+ * the full contract, args, and the [T][768] shape (T is a RUNTIME value packed
+ * into the high half of arg5, so one ELF per width serves every row count).
  *
  * Elementwise, no cross-lane reduction -> NO __syncthreads(). ONE row per warp
- * per wave over a FIXED num_waves = ceil(64 / num_warps) (uniform); each active
- * lane owns col = lane + 32*j (24 chunks). The `row < 64` guard derives from
- * warp_id + a uniform bound (pruned); the shift s16 arrives as a kernel ARG
+ * per wave over a FIXED num_waves = ceil(rows / num_warps) (uniform); each active
+ * lane owns col = lane + 32*j (24 chunks). The `row < rows` guard derives from
+ * warp_id + a uniform bound (pruned); the shift s16 arrives in a kernel ARG
  * (a5, seeded warp-uniform) so its 64-bit variable-shift lowering prunes ->
  * runtime divergence 0.
  * ============================================================================ */
@@ -38,17 +39,24 @@ static inline int32_t ra_sat16(int32_t v) {
 }
 
 int kernel_main(uint32_t h_base, uint32_t delta_base, uint32_t out_base,
-                uint32_t m16h, uint32_t m16a, uint32_t s16) {
+                uint32_t m16h, uint32_t m16a, uint32_t s16_rows) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
     const uint32_t num_warps = gpu_num_warps();
     const int32_t mh = (int32_t)m16h;
     const int32_t ma = (int32_t)m16a;
 
-    const uint32_t num_waves = (RA_ROWS + num_warps - 1u) / num_warps;
+    /* Unpack arg5: shift in the low half, row count in the high half. Both
+     * fields are warp-uniform (a0-a5 are seeded uniform). */
+    const uint32_t s16 = s16_rows & RA_SHIFT_MASK;
+    const uint32_t rows = s16_rows >> RA_ROWS_LSB;
+
+    /* rows <= num_warps skips the iterative DIVIDE (see layernorm_full). */
+    const uint32_t num_waves =
+        (rows <= num_warps) ? 1u : ((rows + num_warps - 1u) / num_warps);
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
         const uint32_t row = wave * num_warps + warp;   /* uniform across lanes */
-        if (row < RA_ROWS) {
+        if (row < rows) {
             const uint32_t rbase = row * RA_COLS;
             for (uint32_t j = 0u; j < RA_CHUNKS; ++j) {
                 const uint32_t col = lane + RA_LANES * j;
