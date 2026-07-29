@@ -19,8 +19,9 @@
  *
  * Q comes from the step's qkv row (int8 [3*n_head*head_dim], layout
  * [Q|K|V]; head h's q at Q-block cols 64h..64h+63). K and V come from the PINNED
- * KV cache (head-major [n_head][T_MAX][head_dim] int8; see gpt2_decode_layout.h)
- * — this kernel does NOT append the new token's K/V (that is a separate step).
+ * KV cache (head-major, then TILE-MAJOR: [n_head][t_tile][d_tile][16 t][16 d]
+ * int8 under the spec §2.2 XOR row swizzle; see gpt2_decode_layout.h) — this
+ * kernel does NOT append the new token's K/V (that is a separate step).
  *
  * HEADS SWEEP WARPS IN UNIFORM WAVES. num_waves = ceil(n_head/num_warps); in
  * wave w warp `warp` owns head = w*num_warps + warp (active iff head < n_head).
@@ -44,9 +45,9 @@
  * fields are params-block words, not new args):
  *   arg0 qkv_base   int8 [3*n_head*head_dim] row  (the step's qkv row; Q used)
  *                   batched: STREAM 0's row; stream s at + s*qkv_stride
- *   arg1 k_base     int8 [n_head][T_MAX][hd]      (this layer's K cache block)
+ *   arg1 k_base     int8 tile-major KV block      (this layer's K cache block)
  *                   batched: STREAM 0's block; stream s at + s*kv_stride
- *   arg2 v_base     int8 [n_head][T_MAX][hd]      (this layer's V cache block)
+ *   arg2 v_base     int8 tile-major KV block      (this layer's V cache block)
  *                   batched: STREAM 0's block; stream s at + s*kv_stride
  *   arg3 ctx_out    int8 [n_head*head_dim] row    (this layer's ctx row, output)
  *                   batched: STREAM 0's row; stream s at + s*ctx_stride
@@ -81,6 +82,16 @@
 #define AD_LANES      32u   /* warp width                                     */
 /* Cached positions each lane owns (strided t = lane + 32*chunk). 96/32 = 3. */
 #define AD_CHUNKS     (AD_T_MAX / AD_LANES)
+
+/* ---- TILE-MAJOR KV geometry (mirrors gpt2_decode_layout.h) ---------------- */
+/* The pinned cache is [head][t_tile][d_tile][16 t][16 d] int8 under the spec
+ * §2.2 intra-tile XOR row swizzle (project-plans/firmly-braiding-finch.md P2),
+ * so a head's K/V is a dense run of 256-B TMMA tiles. These are the strides the
+ * kernel's addressing needs; the host mirror is gpt2_kv_chunk_offset(). */
+#define AD_TILE        16u                          /* TMMA tile edge          */
+#define AD_D_TILES     (AD_HEAD_DIM / AD_TILE)      /* 4 at head_dim 64        */
+#define AD_T_TILES     (AD_T_MAX / AD_TILE)         /* 6 at T_MAX 96           */
+#define AD_HEAD_STRIDE (AD_T_TILES * AD_D_TILES * 256u)  /* 6144 B per head    */
 
 /* Compile-time head count. Real GPT-2 config is 12; the synthetic-small CI
  * config is 2. One source builds both via a DEFINES override with an #ifndef
@@ -139,6 +150,12 @@
 
 AD_STATIC_ASSERT(AD_T_MAX % AD_LANES == 0u,
                  "T_MAX must be a multiple of the warp width (strided t owners)");
+AD_STATIC_ASSERT(AD_T_MAX % AD_TILE == 0u,
+                 "T_MAX must be a whole number of t-tiles (tile-major cache)");
+AD_STATIC_ASSERT(AD_HEAD_DIM % AD_TILE == 0u,
+                 "head_dim must be a whole number of d-tiles (tile-major cache)");
+AD_STATIC_ASSERT(AD_D_TILES != 0u && 8u % AD_D_TILES == 0u,
+                 "d_tiles must divide 8 (ad_kv_chunk_at folds +dt into the row XOR)");
 AD_STATIC_ASSERT(AD_HEAD_DIM == 2u * AD_LANES,
                  "head_dim must be 2*lanes (each lane owns 2 output columns)");
 AD_STATIC_ASSERT(AD_P_RSHIFT == 9u, "P_RSHIFT is 9 (mirrors _P_RSHIFT)");

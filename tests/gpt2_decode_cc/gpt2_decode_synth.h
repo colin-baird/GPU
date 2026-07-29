@@ -248,7 +248,9 @@ inline StreamTrace synth_golden_trace(const Fixture& fx, const LookupTable& sfu,
     };
 
     StreamTrace tr;
-    // KV mirror per layer: K and V, int8 [NHEAD][T_MAX][HD] (head-major, like the cache).
+    // KV mirror per layer: K and V, int8 [NHEAD][T_MAX][HD] LOGICAL row-major.
+    // (The device cache is tile-major/swizzled; this host mirror is the logical
+    // view the golden reference consumes, so it is deliberately not tiled.)
     std::vector<std::vector<int8_t>> Kmir(
         NL, std::vector<int8_t>(static_cast<size_t>(NHEAD) * T_MAX * HD, 0));
     std::vector<std::vector<int8_t>> Vmir(

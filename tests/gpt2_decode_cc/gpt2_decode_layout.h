@@ -17,18 +17,43 @@
  * static-asserts GPT2_KV_BASE >= gpt2_prefill::kScratchEnd (no overlap) where
  * both layouts are in scope.
  *
- * PINNED CACHE LAYOUT (what the Phase-2 attention kernel reads). Per layer L:
+ * PINNED CACHE LAYOUT — TILE-MAJOR (project-plans/firmly-braiding-finch.md P2).
+ * Per layer L:
  *
- *     K cache : int8 [n_head][T_MAX][head_dim]   row-major, contiguous
- *     V cache : int8 [n_head][T_MAX][head_dim]   row-major, contiguous
+ *     K cache : int8 [n_head][t_tile][d_tile][16 t][16 d]   XOR-swizzled
+ *     V cache : int8 [n_head][t_tile][d_tile][16 t][16 d]   XOR-swizzled
  *
- * K then V, each contiguous, per layer; layers are packed back-to-back. The
- * layout is HEAD-major, then TIME, then head_dim — so appending position t is
- * writing exactly one 64-byte (head_dim) row per head. A single decode step
- * therefore scatters n_head short rows into K and n_head into V per layer.
+ * K then V, each contiguous, per layer; layers are packed back-to-back; heads
+ * are still the outermost axis inside a block. WITHIN a head the cache is a
+ * dense run of 256-byte 16x16 TMMA TILES: t_tile = t >> 4 (t_tiles =
+ * ceil(t_max/16)), d_tile = d >> 4 (d_tiles = head_dim/16), tile index within
+ * the head = t_tile*d_tiles + d_tile, and each tile holds tile[t & 15][d & 15]
+ * under the spec §2.2 intra-tile XOR row swizzle (`gpt2_kv_tile_swz` below ==
+ * `gpu_tile_swz` in kernel_cc/include/gpu.h; that header is riscv-only inline
+ * asm and cannot be host-included, so the one-line identity is mirrored here
+ * for the host. Host and kernel agreement is checked BEHAVIORALLY, per element:
+ * attention_decode_cc_bench writes the device cache through
+ * gpt2_kv_elem_offset and the kernel reads it through its own tile addressing,
+ * so any drift is an immediate context mismatch).
  *
- * The real config is 12 layers x 12 heads x head_dim 64 x T_MAX 96
- * (= prompt 64 + 32 decode steps): 12 * 2 * 12 * 96 * 64 = 1,769,472 B (~1.7 MB).
+ * WHY TILE-MAJOR. A 16x64 block of [t][d] is exactly four contiguous 256-B TMMA
+ * tiles, so a tensor-form decode attention arm can stage a head's K (or V)
+ * t-tile range with ONE FLAT copy-engine descriptor. Under the old row-major
+ * [n_head][T_MAX][head_dim] layout the same stage was an L=16, stride-64
+ * CPSHAPE descriptor — the 8x line-read amplification case that made the
+ * flat-copy kernels lose under the copy engine
+ * (project-plans/swiftly-ferrying-osprey.md). One layout serves both operands:
+ * K-as-A and V-as-B want the identical [t][d] tile shape.
+ *
+ * APPEND COST is unchanged in kind: appending position t for one head writes
+ * four 16-byte chunks at stride 256 (one per d-tile), into row (t & 15) ^
+ * (tile & 7) of each — four short stores instead of one 64-byte row.
+ *
+ * The real config is 12 layers x 12 heads x head_dim 64 x T_MAX 96 (= prompt 64
+ * + 32 decode steps), i.e. 6 t-tiles x 4 d-tiles x 256 B = 6,144 B per head per
+ * block: 12 * 2 * 12 * 6144 = 1,769,472 B (~1.7 MB) — the SAME footprint as the
+ * row-major layout (the tiling is a permutation whenever t_max is a multiple of
+ * 16; a ragged t_max pads up to the tile boundary).
  * The synthetic-small config (2 layers, 2 heads, head_dim 64) mirrors the
  * prefill synth and allocates its cache from that bench's own bump arena (below
  * the 64 MB kernel-stack region), NOT at GPT2_KV_BASE.
@@ -41,13 +66,13 @@
  *
  * where GPT2_KV_STREAM_STRIDE == GPT2_KV_TOTAL_BYTES (one stream, all layers).
  * Everything inside a stream is UNCHANGED: layers packed back-to-back, K then V
- * per layer, head-major then time. So every existing offset helper composes —
- * an address is just `stream base + existing per-layer/per-head offset`, and
- * stream 0's addresses are bit-identical to the single-stream map.
+ * per layer, head-major then tile-major. So every existing offset helper
+ * composes — an address is just `stream base + existing per-layer/per-head
+ * offset`, and stream 0's addresses are bit-identical to the single-stream map.
  *
- * Append stays one 64-byte (head_dim) row per head per layer PER STREAM: a
- * batched step scatters B * n_layer * n_head short rows into K and the same
- * into V. Batching is LOCKSTEP — all B streams sit at the same position, so
+ * Append stays four 16-byte chunks per head per layer PER STREAM: a batched step
+ * scatters B * n_layer * n_head appends into K and the same into V. Batching is
+ * LOCKSTEP — all B streams sit at the same position, so
  * one t_prev/t_cur pair drives every stream and the attention kernel needs no
  * per-stream length. (Continuous/ragged batching is a non-goal; see the plan's
  * § Non-goals.) B = GPT2_DECODE_MAX_STREAMS = 16 is the design point (it fills
@@ -124,10 +149,40 @@ GPT2_STATIC_ASSERT((uint64_t)GPT2_KV_BASE + GPT2_KV_ALL_STREAMS_BYTES <= GPT2_ME
 
 /* --- index helpers (dual-language: gnu11 + gnu++17) ------------------------- */
 
+/* TMMA tile edge (spec §2.2): a tile is 16 rows x 16 columns of int8 = 256 B. */
+#define GPT2_KV_TILE 16u
+
+GPT2_STATIC_ASSERT(GPT2_DECODE_T_MAX % GPT2_KV_TILE == 0u,
+                   "the pinned T_MAX must be a whole number of t-tiles");
+GPT2_STATIC_ASSERT(GPT2_KV_HEAD_DIM % GPT2_KV_TILE == 0u,
+                   "head_dim must be a whole number of d-tiles");
+GPT2_STATIC_ASSERT(GPT2_KV_SYN_HEAD_DIM % GPT2_KV_TILE == 0u,
+                   "synthetic head_dim must be a whole number of d-tiles");
+
+/* Spec §2.2 intra-tile XOR row swizzle, applied to a byte offset RELATIVE TO A
+ * HEAD's tile run (so it is independent of where the cache is based). Bits 10:8
+ * of the offset are the tile's T key; the XOR permutes the row bits 6:4. This is
+ * the identical one-liner as `gpu_tile_swz` in kernel_cc/include/gpu.h — that
+ * header is riscv-only inline asm and cannot be host-included, so the kernel
+ * calls gpu_tile_swz and the host calls this, on the same relative offset. */
+static inline uint32_t gpt2_kv_tile_swz(uint32_t rel_off) {
+    return rel_off ^ ((rel_off >> 4) & 0x70u);
+}
+
+/* Number of 16-position t-tiles a cache depth occupies (the last tile pads). */
+static inline uint32_t gpt2_kv_t_tiles(uint32_t t_max) {
+    return (t_max + GPT2_KV_TILE - 1u) / GPT2_KV_TILE;
+}
+
+/* Bytes one head's tile run occupies inside a K (or V) block. */
+static inline uint32_t gpt2_kv_head_stride(uint32_t head_dim, uint32_t t_max) {
+    return gpt2_kv_t_tiles(t_max) * (head_dim / GPT2_KV_TILE) * 256u;
+}
+
 /* Bytes in one K (or V) block for a given geometry. */
 static inline uint32_t gpt2_kv_block_bytes(uint32_t n_head, uint32_t head_dim,
                                            uint32_t t_max) {
-    return n_head * t_max * head_dim;
+    return n_head * gpt2_kv_head_stride(head_dim, t_max);
 }
 
 /* Bytes for one layer (K block + V block) for a given geometry. */
@@ -162,12 +217,28 @@ static inline uint32_t gpt2_kv_v_base(uint32_t kv_base, uint32_t layer,
            gpt2_kv_block_bytes(n_head, head_dim, t_max);
 }
 
-/* Byte offset of the (head, t) row within a K or V block (head-major, then
- * time). Adding this to a K/V block base yields the head_dim-byte row for
- * position t of that head. */
-static inline uint32_t gpt2_kv_row_offset(uint32_t head, uint32_t t,
-                                          uint32_t head_dim, uint32_t t_max) {
-    return (head * t_max + t) * head_dim;
+/* Byte offset, within a K or V block, of the 16-byte CHUNK holding columns
+ * [16*d_tile, 16*d_tile+16) of position t for `head` — i.e. one tile row. This
+ * is the append unit: four chunks (d_tile 0..3 at head_dim 64) per position.
+ *
+ *   tile  = (t >> 4) * d_tiles + d_tile          (tile index within the head)
+ *   plain = tile * 256 + (t & 15) * 16           (row-major within the head run)
+ *   off   = head * head_stride + tile_swz(plain) (§2.2: row ^= tile & 7)
+ */
+static inline uint32_t gpt2_kv_chunk_offset(uint32_t head, uint32_t t,
+                                            uint32_t d_tile, uint32_t head_dim,
+                                            uint32_t t_max) {
+    const uint32_t d_tiles = head_dim / GPT2_KV_TILE;
+    const uint32_t tile = (t / GPT2_KV_TILE) * d_tiles + d_tile;
+    const uint32_t plain = tile * 256u + (t % GPT2_KV_TILE) * GPT2_KV_TILE;
+    return head * gpt2_kv_head_stride(head_dim, t_max) + gpt2_kv_tile_swz(plain);
+}
+
+/* Byte offset of element (head, t, d) within a K or V block. */
+static inline uint32_t gpt2_kv_elem_offset(uint32_t head, uint32_t t, uint32_t d,
+                                           uint32_t head_dim, uint32_t t_max) {
+    return gpt2_kv_chunk_offset(head, t, d / GPT2_KV_TILE, head_dim, t_max) +
+           (d % GPT2_KV_TILE);
 }
 
 /* Bytes one stream's whole cache occupies (all layers) for a given geometry --
@@ -182,7 +253,7 @@ static inline uint32_t gpt2_kv_stream_bytes(uint32_t n_layer, uint32_t n_head,
 /* Base of stream S's cache in the pinned real batch (S == 0 -> GPT2_KV_BASE) at
  * a RUNTIME cache depth `t_max`. Only the model geometry (layers, heads,
  * head_dim) is fixed here: everything below a stream base is addressed through
- * the generic gpt2_kv_{k,v}_base / gpt2_kv_row_offset helpers, because the
+ * the generic gpt2_kv_{k,v}_base / gpt2_kv_{chunk,elem}_offset helpers, because the
  * synthetic-small config has its own dims (2 layers, 2 heads) and its own
  * bump-allocated base and must share the same call sites. `t_max` must not
  * exceed GPT2_DECODE_T_MAX, the depth the pinned map budget is sized for. */

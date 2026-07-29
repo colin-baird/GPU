@@ -126,7 +126,10 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                  #   resid_add16 ELFs. REAL-ONLY (skips without weights); the Phase-3 perf snapshot
   gpt2_decode_cc/                # GPT-2 autoregressive decode (project-plans/quietly-caching-heron.md). Phase-1
                                  #   plumbing: pinned KV-cache map (gpt2_decode_layout.h: per layer K then V, int8
-                                 #   head-major [12][96][64] at 0x18000000, append = one 64-B row/head) + host
+                                 #   head-major then TILE-MAJOR [head][t_tile][d_tile][16t][16d] under the spec 2.2
+                                 #   XOR row swizzle at 0x18000000, append = four 16-B chunks at stride 256/head;
+                                 #   firmly-braiding-finch P2 -- a head's 16x64 K/V block is four CONTIGUOUS 256-B
+                                 #   TMMA tiles, i.e. one flat copy-engine descriptor) + host
                                  #   decode-loop harness. Runs the shared prefill chain with a post-qkv hook to
                                  #   harvest prompt K/V into the cache; all three benches resolve their prefill
                                  #   matmuls through the shared matmul_elfs() arm selection (gpt2_prefill_chain.h)

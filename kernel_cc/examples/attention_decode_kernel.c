@@ -13,7 +13,8 @@
  *   Phase A (scores). Lane L owns cached positions t = L, L+32, L+64 (strided;
  *     AD_CHUNKS=3 covers [0,96)). score[t] = q_h . K_h[t] — a scalar per-lane
  *     64-MAC dot (the tensor core earns nothing at 1x64.64xT_cur; the plan's
- *     chosen shape). K rows are read as u32 words (4 int8/load). The raw int32
+ *     chosen shape). K is read as u32 words (4 int8/load), four 16-byte chunks
+ *     per position — the cache is TILE-MAJOR (see below). The raw int32
  *     dot IS the score. Each score is stored to a per-warp SMEM score row, and
  *     the lane folds VALID (t < T_cur) scores into a running max seeded
  *     INT32_MIN; invalid t contribute INT32_MIN (branchless sign-shift mask).
@@ -30,6 +31,21 @@
  *     sum_t p[t]*V_h[t][d] over t in [0,T_cur). Then RECIP_NORM(den) ->
  *     (mant,eexp): raw = rshift_round(ctx_num*mant, eexp); cq = sat8(sra_round(
  *     raw*cx_m[64h+d], cx_s)); store int8 into the ctx row (cols 64h..64h+63).
+ *
+ * TILE-MAJOR KV CACHE (project-plans/firmly-braiding-finch.md P2). K and V are
+ * stored as [head][t_tile][d_tile][16 t][16 d] int8 under the spec §2.2
+ * intra-tile XOR row swizzle, so a head's cache is a dense run of 256-byte TMMA
+ * tiles that a future tensor arm can stage with ONE flat copy-engine descriptor
+ * (the old row-major layout would have forced an L=16 stride-64 descriptor —
+ * the known 8x line-read amplification case). For THIS scalar arm the change is
+ * pure ADDRESSING — the load count is identical and the extra math is
+ * shifts/adds/XORs on power-of-two tile counts — but it is not free: a swizzled
+ * row index is not affinely related to t, so it cannot be strength-reduced into
+ * a pointer bump. Both hot loops therefore hoist the per-tile part
+ * (ad_kv_tile_base / ad_kv_row_key) and leave only the per-`dt` / per-row term
+ * (ad_kv_chunk_at) inside. Measured cost of the layout on this arm: +11% cycles
+ * on attention_decode_cc_bench, +14% on the real B=16 attention class, +6% on
+ * the B=16 decode step. That is the price the tensor arm's flat staging buys.
  *
  * BARRIER DISCIPLINE. Every __syncthreads() sits on a warp-uniform path and
  * every warp executes the SAME count: two barriers per wave over a uniform
@@ -142,18 +158,51 @@ GPU_INLINE int32_t ad_ld_i8(uint32_t base, uint32_t byte) {
     return gpu_unpack_i8(gpu_load_u32(base + (byte & ~3u)), byte & 3u);
 }
 
+/* Byte address of the 16-byte CHUNK holding columns [16*dt, 16*dt+16) of cached
+ * position t, within one head's tile run based at `head_base` — the tile-major
+ * cache's addressing primitive (host mirror: gpt2_kv_chunk_offset).
+ *
+ *   tile = (t >> 4) * AD_D_TILES + dt
+ *   addr = head_base + tile*256 + (((t & 15) ^ (tile & 7)) << 4)
+ *
+ * The XOR is spec §2.2's self-keying intra-tile row swizzle — exactly
+ * gpu_tile_swz() of the plain row-major offset (bits 10:8 of that offset are the
+ * tile's T key). It is written here in the SPLIT form instead, because the two
+ * hot loops walk `dt` with `t` fixed: the t-tile base and the row key are
+ * computed once per position and only the last three ops depend on `dt`. Since
+ * AD_D_TILES divides 8 and dt < AD_D_TILES, `tile & 7` is
+ * `((t >> 4) * AD_D_TILES & 7) + dt` with no carry, so the `+ dt` folds into the
+ * row XOR. Everything is shifts/ANDs/XORs on power-of-two tile counts. */
+GPU_INLINE uint32_t ad_kv_tile_base(uint32_t head_base, uint32_t t) {
+    return head_base + (t / AD_TILE) * AD_D_TILES * 256u;
+}
+GPU_INLINE uint32_t ad_kv_row_key(uint32_t t) {
+    return (t % AD_TILE) ^ (((t / AD_TILE) * AD_D_TILES) & 7u);
+}
+GPU_INLINE uint32_t ad_kv_chunk_at(uint32_t tile_base, uint32_t row_key, uint32_t dt) {
+    return tile_base + dt * 256u + ((row_key ^ dt) * AD_TILE);
+}
+
 /* q_h . K_h[t]: 64-length int8 dot, both operands read as 16 u32 words
- * (4 int8/load). q_addr = qkv_base + 64*head (byte addr of q_h); k_addr =
- * k_base + row_offset(head,t) (byte addr of K_h[t]). */
-GPU_INLINE int32_t ad_dot_qk(uint32_t q_addr, uint32_t k_addr) {
+ * (4 int8/load). q_addr = qkv_base + 64*head (byte addr of q_h); k_head is the
+ * base of head h's tile run in the K cache. K's 64 columns are AD_D_TILES
+ * 16-byte chunks scattered at tile stride, so the word walk is per-chunk;
+ * the load count (16 q words + 16 K words) is unchanged. */
+GPU_INLINE int32_t ad_dot_qk(uint32_t q_addr, uint32_t k_head, uint32_t t) {
+    const uint32_t k_tile = ad_kv_tile_base(k_head, t);
+    const uint32_t k_key = ad_kv_row_key(t);
     int32_t acc = 0;
-    for (uint32_t w = 0u; w < AD_HEAD_DIM / 4u; ++w) {
-        const uint32_t qw = gpu_load_u32(q_addr + w * 4u);
-        const uint32_t kw = gpu_load_u32(k_addr + w * 4u);
-        acc += gpu_unpack_i8(qw, 0u) * gpu_unpack_i8(kw, 0u);
-        acc += gpu_unpack_i8(qw, 1u) * gpu_unpack_i8(kw, 1u);
-        acc += gpu_unpack_i8(qw, 2u) * gpu_unpack_i8(kw, 2u);
-        acc += gpu_unpack_i8(qw, 3u) * gpu_unpack_i8(kw, 3u);
+    for (uint32_t dt = 0u; dt < AD_D_TILES; ++dt) {
+        const uint32_t k_chunk = ad_kv_chunk_at(k_tile, k_key, dt);
+        const uint32_t q_chunk = q_addr + dt * AD_TILE;
+        for (uint32_t w = 0u; w < AD_TILE / 4u; ++w) {
+            const uint32_t qw = gpu_load_u32(q_chunk + w * 4u);
+            const uint32_t kw = gpu_load_u32(k_chunk + w * 4u);
+            acc += gpu_unpack_i8(qw, 0u) * gpu_unpack_i8(kw, 0u);
+            acc += gpu_unpack_i8(qw, 1u) * gpu_unpack_i8(kw, 1u);
+            acc += gpu_unpack_i8(qw, 2u) * gpu_unpack_i8(kw, 2u);
+            acc += gpu_unpack_i8(qw, 3u) * gpu_unpack_i8(kw, 3u);
+        }
     }
     return acc;
 }
@@ -172,10 +221,10 @@ GPU_INLINE int32_t ad_column_p(int32_t rowmax, int32_t score, int32_t valid_mask
     return p & valid_mask;
 }
 
-/* Byte offset of cached row (head, t) within a K/V block (head-major, then
- * time) — mirrors gpt2_kv_row_offset for the fixed real/synth geometry. */
-GPU_INLINE uint32_t ad_row_offset(uint32_t head, uint32_t t) {
-    return (head * AD_T_MAX + t) * AD_HEAD_DIM;
+/* Byte offset of head h's tile run within a K/V block (heads are the outermost
+ * axis) — mirrors gpt2_kv_head_stride for the fixed real/synth geometry. */
+GPU_INLINE uint32_t ad_head_offset(uint32_t head) {
+    return head * AD_HEAD_STRIDE;
 }
 
 /* ---- per-phase helpers (GPU_NOINLINE — see the note at the top) ---------- */
@@ -189,13 +238,13 @@ GPU_NOINLINE void ad_phase_scores(uint32_t qkv_base, uint32_t k_base,
     const uint32_t score_base = AD_SMEM_SCORE_OFF + warp * AD_SMEM_SCORE_PER_WARP;
     const uint32_t red_base = AD_SMEM_RED_OFF + warp * AD_SMEM_RED_PER_WARP;
     const uint32_t q_addr = qkv_base + head * AD_HEAD_DIM;
+    const uint32_t k_head = k_base + ad_head_offset(head);
 
     int32_t lane_max = (int32_t)0x80000000;
     if (active) {
         for (uint32_t c = 0u; c < AD_CHUNKS; ++c) {
             const uint32_t t = lane + AD_LANES * c;           /* t in [0,96)     */
-            const uint32_t k_addr = k_base + ad_row_offset(head, t);
-            const int32_t score = ad_dot_qk(q_addr, k_addr);
+            const int32_t score = ad_dot_qk(q_addr, k_head, t);
             gpu_shst((uint32_t)score, score_base + t * 4u, 0);
             /* valid = t < t_cur (all-ones when valid). */
             const int32_t vmask = ((int32_t)t - (int32_t)t_cur) >> 31;
@@ -262,12 +311,43 @@ GPU_NOINLINE void ad_phase_ctx(uint32_t v_base, uint32_t ctx_out,
         const uint32_t eexp = packed >> 16;
         const uint32_t d0 = lane;                 /* output columns owned        */
         const uint32_t d1 = lane + AD_LANES;
+        /* Tile-major V: the lane's two columns sit in d-tiles dt0 and dt0+2 at
+         * the SAME byte within their 16-byte chunk (d1 - d0 == 32 == 2 tiles).
+         * Adjacent lanes still own adjacent d, so the loads still coalesce
+         * within a chunk.
+         *
+         * The P.V walk is TILE-NESTED rather than a flat t loop, because in the
+         * flat form the per-position t-tile base and row key are recomputed on
+         * every iteration: measured, that is a 30-instruction inner loop against
+         * the row-major original's 18. Hoisted per t-tile, the inner step is one
+         * XOR + shift + add per column and the loop is back to 21.
+         *
+         * The last t-tile is clipped to its live rows with a BRANCHLESS min
+         * (gpu_select on values, not control flow), so the walk still visits
+         * exactly t_cur positions — no padded reads, no reliance on phase B's
+         * zeroed tail. Both loop bounds stay warp-uniform (t_cur is a uniform
+         * arg), so the divergence pass prunes them as before. */
+        const uint32_t v_head = v_base + ad_head_offset(head);
+        const uint32_t dt0 = d0 / AD_TILE;
+        const uint32_t dt1 = d1 / AD_TILE;
+        const uint32_t dbyte = d0 % AD_TILE;
         int32_t acc0 = 0, acc1 = 0;
-        for (uint32_t t = 0u; t < t_cur; ++t) {
-            const int32_t p = (int32_t)gpu_shld(p_base + t * 4u, 0);
-            const uint32_t voff = v_base + ad_row_offset(head, t);
-            acc0 += p * ad_ld_i8(voff, d0);
-            acc1 += p * ad_ld_i8(voff, d1);
+        for (uint32_t t0 = 0u; t0 < t_cur; t0 += AD_TILE) {
+            /* t0 is tile-aligned, so ad_kv_row_key(t0) is the tile's key alone
+             * and the whole row contribution is (key ^ dt ^ r) * 16. */
+            const uint32_t tile_base = ad_kv_tile_base(v_head, t0);
+            const uint32_t a0 = tile_base + dt0 * 256u;   /* row 0 of d-tile dt0 */
+            const uint32_t a1 = tile_base + dt1 * 256u;
+            const uint32_t key = ad_kv_row_key(t0);
+            const uint32_t k0 = key ^ dt0;   /* physical row = k0 ^ r, column d0 */
+            const uint32_t k1 = key ^ dt1;
+            const uint32_t rem = t_cur - t0;
+            const uint32_t rows = gpu_select(rem < AD_TILE, rem, AD_TILE);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const int32_t p = (int32_t)gpu_shld(p_base + (t0 + r) * 4u, 0);
+                acc0 += p * ad_ld_i8(a0 + (k0 ^ r) * AD_TILE, dbyte);
+                acc1 += p * ad_ld_i8(a1 + (k1 ^ r) * AD_TILE, dbyte);
+            }
         }
         const int32_t raw0 = ad_rshift_round_rt((int64_t)acc0 * (int64_t)mant, eexp);
         const int32_t raw1 = ad_rshift_round_rt((int64_t)acc1 * (int64_t)mant, eexp);

@@ -108,10 +108,10 @@ void harvest_kv(FlatMemory& mem, uint32_t qkv_base, uint32_t kv_base, uint32_t l
             const uint32_t qrow = t * QKV_N;
             const uint32_t ksrc = qkv_base + qrow + 1u * C + h * head_dim;
             const uint32_t vsrc = qkv_base + qrow + 2u * C + h * head_dim;
-            const uint32_t off = gpt2_kv_row_offset(h, t, head_dim, t_max);
             for (uint32_t di = 0; di < head_dim; ++di) {
-                mem.write8(kbase + off + di, mem.read8(ksrc + di));
-                mem.write8(vbase + off + di, mem.read8(vsrc + di));
+                const uint32_t off = gpt2_kv_elem_offset(h, t, di, head_dim, t_max);
+                mem.write8(kbase + off, mem.read8(ksrc + di));
+                mem.write8(vbase + off, mem.read8(vsrc + di));
             }
         }
     }
@@ -128,12 +128,12 @@ uint32_t verify_kv_vs_ref(FlatMemory& mem, const int8_t* ref_qkv, uint32_t kv_ba
     uint32_t mism = 0;
     for (uint32_t h = 0; h < n_head; ++h) {
         for (uint32_t t = 0; t < prompt_len; ++t) {
-            const uint32_t off = gpt2_kv_row_offset(h, t, head_dim, t_max);
             for (uint32_t di = 0; di < head_dim; ++di) {
+                const uint32_t off = gpt2_kv_elem_offset(h, t, di, head_dim, t_max);
                 const int8_t gk = ref_qkv[t * QKV_N + 1u * C + h * head_dim + di];
                 const int8_t gv = ref_qkv[t * QKV_N + 2u * C + h * head_dim + di];
-                mism += (static_cast<int8_t>(mem.read8(kbase + off + di)) != gk);
-                mism += (static_cast<int8_t>(mem.read8(vbase + off + di)) != gv);
+                mism += (static_cast<int8_t>(mem.read8(kbase + off)) != gk);
+                mism += (static_cast<int8_t>(mem.read8(vbase + off)) != gv);
             }
         }
     }
@@ -450,22 +450,26 @@ int run_synth(const Options& opt) {
         return kExitMismatch;
     }
 
-    // ---- structural check: append offsets contiguous (no overlap / no gap) ---
-    // Independent of any device state: prove the row-offset arithmetic packs
-    // positions 0..T_MAX-1 (and heads) with exactly HD bytes each, no gap/overlap.
+    // ---- structural check: the tile-major offset map is a BIJECTION ---------
+    // Independent of any device state: prove gpt2_kv_elem_offset maps the
+    // NHEAD*T_MAX*HD logical cells one-to-one ONTO [0, block_bytes) — no
+    // overlap, no gap, nothing outside the block. (Contiguity per position is
+    // no longer the invariant: a position is HD/16 chunks at tile stride, and
+    // the §2.2 swizzle permutes rows within each tile.)
     uint32_t layout_bad = 0;
-    for (uint32_t h = 0; h < NHEAD; ++h) {
-        if (gpt2_kv_row_offset(h, 0, HD, T_MAX) != h * T_MAX * HD) ++layout_bad;
-        for (uint32_t t = 1; t < T_MAX; ++t) {
-            if (gpt2_kv_row_offset(h, t, HD, T_MAX) !=
-                gpt2_kv_row_offset(h, t - 1, HD, T_MAX) + HD) {
-                ++layout_bad;
+    {
+        const uint32_t block_bytes = gpt2_kv_block_bytes(NHEAD, HD, T_MAX);
+        std::vector<uint8_t> seen(block_bytes, 0);
+        for (uint32_t h = 0; h < NHEAD; ++h) {
+            for (uint32_t t = 0; t < T_MAX; ++t) {
+                for (uint32_t d = 0; d < HD; ++d) {
+                    const uint32_t off = gpt2_kv_elem_offset(h, t, d, HD, T_MAX);
+                    if (off >= block_bytes || seen[off]) { ++layout_bad; continue; }
+                    seen[off] = 1;
+                }
             }
         }
-        if (h > 0 && gpt2_kv_row_offset(h, 0, HD, T_MAX) !=
-                         gpt2_kv_row_offset(h - 1, T_MAX - 1, HD, T_MAX) + HD) {
-            ++layout_bad;
-        }
+        for (uint32_t i = 0; i < block_bytes; ++i) layout_bad += (seen[i] == 0);
     }
 
     // ---- DECODE-LOOP SKELETON: append pseudo K/V + greedy feedback (no GPU) ---
@@ -480,10 +484,10 @@ int run_synth(const Options& opt) {
             const uint32_t kbase = gpt2_kv_k_base(kv_base, L, NHEAD, HD, T_MAX);
             const uint32_t vbase = gpt2_kv_v_base(kv_base, L, NHEAD, HD, T_MAX);
             for (uint32_t h = 0; h < NHEAD; ++h) {
-                const uint32_t off = gpt2_kv_row_offset(h, t, HD, T_MAX);
                 for (uint32_t di = 0; di < HD; ++di) {
-                    mem.write8(kbase + off + di, static_cast<uint8_t>(decode_kv_byte(L, h, t, di, 0)));
-                    mem.write8(vbase + off + di, static_cast<uint8_t>(decode_kv_byte(L, h, t, di, 1)));
+                    const uint32_t off = gpt2_kv_elem_offset(h, t, di, HD, T_MAX);
+                    mem.write8(kbase + off, static_cast<uint8_t>(decode_kv_byte(L, h, t, di, 0)));
+                    mem.write8(vbase + off, static_cast<uint8_t>(decode_kv_byte(L, h, t, di, 1)));
                 }
             }
         }
@@ -500,8 +504,8 @@ int run_synth(const Options& opt) {
         const uint32_t vbase = gpt2_kv_v_base(kv_base, L, NHEAD, HD, T_MAX);
         for (uint32_t h = 0; h < NHEAD; ++h) {
             for (uint32_t t = 0; t < T_MAX; ++t) {
-                const uint32_t off = gpt2_kv_row_offset(h, t, HD, T_MAX);
                 for (uint32_t di = 0; di < HD; ++di) {
+                    const uint32_t off = gpt2_kv_elem_offset(h, t, di, HD, T_MAX);
                     int8_t ek, ev;
                     if (t < T) {  // prompt region: harvested qkv golden columns
                         ek = g_qkv[L][t * QKV_N + 1u * C + h * HD + di];
@@ -510,8 +514,8 @@ int run_synth(const Options& opt) {
                         ek = decode_kv_byte(L, h, t, di, 0);
                         ev = decode_kv_byte(L, h, t, di, 1);
                     }
-                    cell_mism += (static_cast<int8_t>(mem.read8(kbase + off + di)) != ek);
-                    cell_mism += (static_cast<int8_t>(mem.read8(vbase + off + di)) != ev);
+                    cell_mism += (static_cast<int8_t>(mem.read8(kbase + off)) != ek);
+                    cell_mism += (static_cast<int8_t>(mem.read8(vbase + off)) != ev);
                 }
             }
         }

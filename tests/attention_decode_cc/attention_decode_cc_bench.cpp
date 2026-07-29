@@ -5,7 +5,7 @@
 // project-plans/quietly-caching-heron.md.
 //
 // SYNTHETIC-ONLY, always-run CI. Deterministic random int8 Q/K/V (Q from a
-// synthetic qkv row, K/V from a synthetic KV cache in the PINNED head-major
+// synthetic qkv row, K/V from a synthetic KV cache in the PINNED TILE-MAJOR
 // layout via gpt2_decode_layout.h helpers) + valid random score/ctx requant
 // constants. The host computes the bit-exact golden in C++ via
 // gpt2_golden::attention_decode_row_reference (single row, T_cur cached
@@ -85,6 +85,13 @@ constexpr uint8_t kFidRecipNorm = static_cast<uint8_t>(AD_SFU_FID_RECIP_NORM); /
 static_assert(AD_HEAD_DIM == GPT2_KV_HEAD_DIM, "head_dim must match KV layout");
 static_assert(AD_T_MAX == GPT2_DECODE_T_MAX, "T_MAX must match KV layout");
 static_assert(AD_N_HEAD == GPT2_KV_N_HEAD, "real ELF head count must be 12");
+static_assert(AD_TILE == GPT2_KV_TILE, "tile edge must match KV layout");
+static_assert(AD_HEAD_STRIDE == (AD_T_MAX / AD_TILE) * (AD_HEAD_DIM / AD_TILE) * 256u,
+              "AD_HEAD_STRIDE must equal gpt2_kv_head_stride(head_dim, T_MAX)");
+// The remaining tile-major agreement (which byte of a head's tile run holds
+// element (t, d)) is checked BEHAVIORALLY and per element: this bench writes the
+// device cache through gpt2_kv_elem_offset and the kernel reads it through
+// ad_kv_chunk_at, so any drift between the two shows up as a context mismatch.
 
 // Synthetic memory map (default 64 MB config; clear of the kernel .data/stacks
 // pinned to [0x03F00000, 0x04000000)). Sized for the larger (12-head) config.
@@ -240,18 +247,22 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
     // Synthetic inputs, DISTINCT PER STREAM (the stream index enters every seed)
     // so a stream-addressing mistake cannot produce a passing run.
     std::vector<std::vector<int8_t>> qkv(n_stream, std::vector<int8_t>(qkv_cols));
+    // Host mirrors are LOGICAL [n_head][T_MAX][head_dim] row-major: that is what
+    // the row reference consumes. The device image is the tile-major pinned
+    // layout, written element-wise through gpt2_kv_elem_offset below — so the
+    // bench also proves host and kernel agree on the tiling.
+    const uint32_t logical_bytes = n_head * kTMax * kHD;
     std::vector<std::vector<int8_t>> kcache(n_stream,
-                                            std::vector<int8_t>(static_cast<size_t>(block_bytes)));
+                                            std::vector<int8_t>(static_cast<size_t>(logical_bytes)));
     std::vector<std::vector<int8_t>> vcache(n_stream,
-                                            std::vector<int8_t>(static_cast<size_t>(block_bytes)));
+                                            std::vector<int8_t>(static_cast<size_t>(logical_bytes)));
     for (uint32_t s = 0; s < n_stream; ++s) {
         for (uint32_t c = 0; c < qkv_cols; ++c) {
             qkv[s][c] = gen_i8(0x51u + s * 0x9E37u, 0u, c);
         }
-        // KV cache in the pinned head-major [n_head][T_MAX][head_dim] layout.
         for (uint32_t h = 0; h < n_head; ++h) {
             for (uint32_t t = 0; t < kTMax; ++t) {
-                const uint32_t off = gpt2_kv_row_offset(h, t, kHD, kTMax);
+                const uint32_t off = (h * kTMax + t) * kHD;
                 for (uint32_t d = 0; d < kHD; ++d) {
                     kcache[s][off + d] = gen_i8(0x4Bu + s * 0x9E37u, h * kTMax + t, d);
                     vcache[s][off + d] = gen_i8(0x56u + s * 0x9E37u, h * kTMax + t, d);
@@ -270,8 +281,8 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
     for (uint32_t s = 0; s < n_stream; ++s) {
         for (uint32_t h = 0; h < n_head; ++h) {
             const int8_t* q_h = &qkv[s][h * kHD];                      // Q block, head h
-            const int8_t* k_h = &kcache[s][gpt2_kv_row_offset(h, 0, kHD, kTMax)];
-            const int8_t* v_h = &vcache[s][gpt2_kv_row_offset(h, 0, kHD, kTMax)];
+            const int8_t* k_h = &kcache[s][h * kTMax * kHD];
+            const int8_t* v_h = &vcache[s][h * kTMax * kHD];
             gpt2_golden::attention_decode_row_reference(
                 q_h, k_h, v_h, t_cur, kHD, sfu, kFidExp2Neg, kFidRecipNorm, score_m,
                 score_s, &cx_m[h * kHD], cx_s, &golden[s * ctx_cols + h * kHD]);
@@ -292,9 +303,18 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
         for (uint32_t c = 0; c < qkv_cols; ++c) {
             model.memory().write8(qkv_base + s * qkv_cols + c, static_cast<uint8_t>(qkv[s][c]));
         }
-        for (uint32_t i = 0; i < block_bytes; ++i) {
-            model.memory().write8(k_base + s * block_bytes + i, static_cast<uint8_t>(kcache[s][i]));
-            model.memory().write8(v_base + s * block_bytes + i, static_cast<uint8_t>(vcache[s][i]));
+        // Logical -> tile-major scatter (the pinned cache layout).
+        for (uint32_t h = 0; h < n_head; ++h) {
+            for (uint32_t t = 0; t < kTMax; ++t) {
+                for (uint32_t d = 0; d < kHD; ++d) {
+                    const uint32_t off = gpt2_kv_elem_offset(h, t, d, kHD, kTMax);
+                    const uint32_t src = (h * kTMax + t) * kHD + d;
+                    model.memory().write8(k_base + s * block_bytes + off,
+                                          static_cast<uint8_t>(kcache[s][src]));
+                    model.memory().write8(v_base + s * block_bytes + off,
+                                          static_cast<uint8_t>(vcache[s][src]));
+                }
+            }
         }
         for (uint32_t c = 0; c < ctx_cols; ++c) {
             model.memory().write8(ctx_base + s * ctx_cols + c, 0);

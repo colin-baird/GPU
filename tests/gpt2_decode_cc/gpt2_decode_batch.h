@@ -48,7 +48,8 @@
 // nobody reads.
 //
 // KV CACHE. Streams get contiguous copies of the single-stream per-layer map
-// (gpt2_decode_layout.h § STREAM-MAJOR EXTENSION). Bases come from the GENERIC
+// (gpt2_decode_layout.h § STREAM-MAJOR EXTENSION), which is TILE-MAJOR within a
+// head ([t_tile][d_tile][16t][16d], §2.2-swizzled). Bases come from the GENERIC
 // gpt2_kv_stream_base(...) helper driven by DecodeModel's geometry fields plus
 // layers.size(), NOT the fixed real-config wrappers — the synthetic-small config
 // has its own dims (2 layers, 2 heads) and its own bump-allocated base.
@@ -258,18 +259,28 @@ struct StreamTrace {
 // into that stream's KV cache at position `t` for one layer. The qkv row is
 // [Q(C)|K(C)|V(C)]; head h's K at cols C+64h, V at cols 2C+64h. `kv_base` is the
 // STREAM's cache base (gpt2_kv_stream_base), not the batch base.
+//
+// TILE-MAJOR APPEND (project-plans/firmly-braiding-finch.md P2): position t of
+// one head is no longer a contiguous head_dim row — it is head_dim/16 chunks of
+// 16 bytes, one per d-tile, at stride 256 within the head's tile run, each
+// landing on the §2.2-swizzled row of its tile. Same byte count, four short
+// runs instead of one.
 inline void append_kv_row(FlatMemory& mem, uint32_t qkv_row, uint32_t kv_base,
                           uint32_t layer, uint32_t t, uint32_t n_head,
                           uint32_t head_dim, uint32_t C, uint32_t t_max) {
     const uint32_t kbase = gpt2_kv_k_base(kv_base, layer, n_head, head_dim, t_max);
     const uint32_t vbase = gpt2_kv_v_base(kv_base, layer, n_head, head_dim, t_max);
+    const uint32_t d_tiles = head_dim / GPT2_KV_TILE;
     for (uint32_t h = 0; h < n_head; ++h) {
-        const uint32_t off = gpt2_kv_row_offset(h, t, head_dim, t_max);
         const uint32_t ksrc = qkv_row + 1u * C + h * head_dim;
         const uint32_t vsrc = qkv_row + 2u * C + h * head_dim;
-        for (uint32_t di = 0; di < head_dim; ++di) {
-            mem.write8(kbase + off + di, mem.read8(ksrc + di));
-            mem.write8(vbase + off + di, mem.read8(vsrc + di));
+        for (uint32_t dt = 0; dt < d_tiles; ++dt) {
+            const uint32_t off = gpt2_kv_chunk_offset(h, t, dt, head_dim, t_max);
+            const uint32_t d0 = dt * GPT2_KV_TILE;
+            for (uint32_t di = 0; di < GPT2_KV_TILE; ++di) {
+                mem.write8(kbase + off + di, mem.read8(ksrc + d0 + di));
+                mem.write8(vbase + off + di, mem.read8(vsrc + d0 + di));
+            }
         }
     }
 }

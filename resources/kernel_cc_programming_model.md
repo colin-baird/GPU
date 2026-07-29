@@ -728,6 +728,41 @@ options that would change the verdict. If your operand blob is pre-tiled,
 either stage it SIMT or re-pack it row-major first — do not reach for a
 descriptor just because the copy is "flat".
 
+**The corollary rule: if you own the layout, store it tile-major.** The
+anti-pattern above is only forced when the blob's layout is fixed by something
+else. When the producer and the consumer are both yours — a cache, a scratch
+buffer, anything a host harness fills and a kernel later stages — choose the
+layout so the descriptor is flat. Concretely, store a matrix that will be a TMMA
+operand as a dense run of 256 B tiles, `[…][row_tile][col_tile][16 r][16 c]`
+int8, with the spec §2.2 intra-tile XOR row swizzle (`gpu_tile_swz`) already
+applied to the *offset within the tile run*. Then any whole number of tiles is
+one `GPU_CP_MODE_LINEAR` descriptor with `L` as wide as you like: no
+amplification, no per-row line re-fetch, and the bytes land in SMEM ready for
+`gpu_tmma_lo`/`gpu_tmma_hi` with no address math at all.
+
+The worked example is the decode **KV cache**
+(`tests/gpt2_decode_cc/gpt2_decode_layout.h`): it holds K and V as
+`[head][t_tile][d_tile][16 t][16 d]`, so a head's `16×64` K block is four
+contiguous 256 B tiles. Stored row-major (`[head][t][d]`, 64 B rows) the same
+stage would be `{L = 16, S = 64}` — the 8× amplification case. The cost falls on the
+*producer* and on any *scalar* consumer: appending one position writes four
+16 B chunks at stride 256 instead of one 64 B row, and per-element reads become
+tile-indexed (`t_tile·d_tiles + d_tile` for the tile, `(t & 15) ^ (tile & 7)`
+for the row). That is not free — it is shifts and XORs on power-of-two tile
+counts, but a swizzled row index is *not affinely related* to `t`, so a flat
+per-element loop must recompute it every iteration instead of bumping a
+pointer. Measured on `attention_decode`'s scalar arm: +11% cycles on the unit
+bench, +14% on the real B=16 attention class. **Hoist it out of the inner
+loop**: walk the *tile* in the outer loop (compute the tile base and the row key
+once), leave only `(key ^ dt ^ r) << 4` inside, and clip the last tile's row
+count with a branchless `gpu_select` min rather than padding the walk. That
+turned a 30-instruction inner loop back into 21 against an 18-instruction
+row-major original. Two further properties make the layout cheap to adopt: the
+offset map
+is a **bijection** onto the block (assert it — that is the layout's unit test),
+and the same `[r][c]` tile shape serves an operand used as A *and* as B, so one
+layout covers both.
+
 One honest caveat on the table above: `attention_head`'s *Q* and *V* staging
 (`attn_stage_q`, `attn_stage_b_flat`) are plain strided copies, not computed
 operands — they fail only test 2, not test 1. Their source rows are
