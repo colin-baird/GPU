@@ -1,0 +1,447 @@
+# RTL Coding Standard
+
+Style conventions for all SystemVerilog under `/rtl/`. This document is the
+style-level companion to the tree contract in
+[/rtl/CLAUDE.md](/rtl/CLAUDE.md) — the contract holds the load-bearing rules
+(primitive-wrapper discipline, synthesizable subset, validation tiers, the
+bring-up ladder); this document holds the conventions that make every module
+in the tree read the same way. Where the two overlap, the contract wins.
+
+Formatting and naming philosophy deliberately track the C++ standard
+([/resources/cpp_coding_standard.md](/resources/cpp_coding_standard.md)):
+one house style, two languages. The cross-stage signaling discipline in
+[/resources/timing_discipline.md](/resources/timing_discipline.md) maps
+one-to-one onto the port conventions here — the sim's `current_*()` accessor
+is RTL's `*_q` port; the sim's `next_*()` backward control accessor is RTL's
+combinational stall/redirect wire.
+
+---
+
+## The `rtl/common/` reuse rule
+
+`rtl/common/` is the library of generic synthesizable building blocks —
+FIFOs, skid buffers, round-robin arbiters, synchronizers, pipeline delay
+lines, counters. **Reinventing one of these inline is a review-blocking
+defect**, and the rule has two halves:
+
+1. **If a common module exists, use it.** Before writing any generic
+   sequential or handshake idiom, check `rtl/common/`. A private copy of an
+   existing idiom — even a "simpler" one — is forbidden. If the existing
+   module almost fits, parameterize it; if the parameterization would
+   contort it, discuss before forking.
+2. **If it *ought* to exist, create it there first.** The test is: would an
+   unrelated unit plausibly instantiate this? A FIFO, an arbiter, a
+   two-flop synchronizer — yes: it goes in `rtl/common/` with its own
+   testbench, then the unit instantiates it. A warp-scoreboard-specific
+   structure — no: it lives with its unit in `rtl/core/`.
+
+Boundaries with the neighboring directories:
+
+- **`rtl/common/` is pure logic.** No inferred RAM, ROM, or wide multiply —
+  those live only in `rtl/prim/` (contract rule 2). A common FIFO is
+  flop-based at small depths; when a depth×width warrants block RAM (or
+  would silently infer MLABs), the FIFO takes its storage as an
+  `rtl/prim/` wrapper instance, selected by parameter.
+- **`rtl/common/` is project-agnostic.** A common module's port list speaks
+  in widths and depths, never in warps, tiles, or opcodes. Anything that
+  imports a spec concept belongs in `rtl/core/`.
+
+Common modules climb the same bring-up ladder as everything else. Their
+L2/L3 reference is their own documented contract (like `rtl/prim/`
+wrappers), not a timing-model stage — a generic FIFO has no sim counterpart;
+its directed TB and SVA properties are authored against its stated
+semantics.
+
+---
+
+## Naming
+
+| Element | Convention | Examples |
+|---------|-----------|----------|
+| Modules / files | snake_case, filename = module name (contract rule 3) | `warp_scheduler.sv`, `fifo_sync.sv` |
+| Parameters / localparams | UPPER_SNAKE_CASE | `WIDTH`, `DEPTH`, `NUM_WARPS` |
+| Signals / ports | snake_case | `line_addr`, `dest_reg` |
+| Registered signals (flop outputs) | `_q` suffix | `state_q`, `count_q`, `out_valid_q` |
+| Next-state companion of a register | `_d` suffix | `state_d`, `count_d` |
+| Active-low signals | `_n` suffix (expected: resets only) | `rst_n` |
+| Handshake / control | `_valid`, `_ready`, `_stall`, `_en` | `in_valid_q`, `out_stall`, `count_en` |
+| Enum types | snake_case + `_e`; values UPPER_SNAKE_CASE with a short prefix | `sched_state_e`, `SCHED_IDLE` |
+| Typedef'd structs | snake_case + `_t` | `dispatch_bundle_t` |
+| Packages | snake_case + `_pkg` | `gpu_core_pkg` |
+| Instances | `u_<role>` (role over module name when they differ) | `u_issue_fifo`, `u_operand_collect` |
+| Generate blocks | `g_<name>` (always labeled) | `g_lanes`, `g_bank` |
+| Clocks | `clk` (qualified only if a second domain ever appears) | `clk` |
+| Resets | `rst_n` | `rst_n` |
+
+The `_q` suffix is mandatory on **every** signal assigned in an `always_ff`
+block (outside `rtl/prim/` wrapper internals). This is the greppability
+guarantee: the tree's state elements are enumerable by suffix, and a
+registered output port carries its edge classification in its name (see
+§ Cross-module interfaces). `_d` is used when the next-state value exists as
+a distinct combinational signal (the FSM pattern); simple registers that
+compute their next value inline in the `always_ff` need no `_d` twin.
+
+---
+
+## The registered process idiom
+
+One canonical form for all state, tree-wide:
+
+```systemverilog
+always_ff @(posedge clk) begin
+    if (!rst_n) begin
+        state_q <= SCHED_IDLE;
+        count_q <= '0;
+    end else begin
+        state_q <= state_d;
+        if (count_en) begin
+            count_q <= count_q + 5'd1;
+        end
+    end
+end
+```
+
+- **`always_ff @(posedge clk)` only.** No `always @`, no negedge logic, no
+  latches.
+- **Synchronous, active-low reset (`rst_n`), reset branch first.** Reset is
+  checked inside the clocked block (`if (!rst_n)`), never in the
+  sensitivity list. Active-high or asynchronous reset is permitted only
+  where a specific primitive or interface makes it critical, with a
+  justification comment at the `always_ff` block — expect this to be rare.
+- **One `always_ff` per logical state cluster.** State that updates together
+  under one set of conditions (an FSM's registers, a stage's output
+  bundle) belongs in one block, so the shared control is written once. Do
+  not scatter one-register-per-block, and do not merge unrelated state into
+  a grab-bag block.
+- **A signal is assigned from exactly one `always_ff` block.**
+
+### No-reset state
+
+Resetting wide datapath registers costs fanout and packing on Cyclone V and
+is often unnecessary. Contract rule 5 (every state element has an explicit
+reset or a documented power-up value) is satisfied for datapath state by the
+**qualified-by-valid pattern**: the datapath register carries no reset, and
+a `// no-reset:` tag on its block names the reset-qualified control signal
+that gates every consumer.
+
+```systemverilog
+// no-reset: out_data_q is only consumed when out_valid_q (reset) is set.
+always_ff @(posedge clk) begin
+    if (in_valid_q && !out_stall) begin
+        out_data_q <= in_data_q;
+    end
+end
+```
+
+The tag is mandatory — an `always_ff` with neither a reset branch nor a
+`// no-reset:` justification is a style violation, and the justification
+must name the qualifying control signal, not just assert safety. State
+whose power-up value is architecturally meaningful (rather than
+qualified-out) belongs in an `rtl/prim/` wrapper, where power-up semantics
+are a documented artifact.
+
+### No flop macros
+
+The tree deliberately does **not** define `` `FLOP ``-style declaration
+macros. The enforcement and greppability a macro would buy are provided by
+the `_q` suffix rule and the style lint instead, keeping source text
+standard SystemVerilog: tool diagnostics (Verilator lint, Quartus synthesis
+and STA reports) point at real lines, per-register synthesis attributes and
+SVA binds stay natural, and multi-register FSM blocks stay together instead
+of fragmenting into per-signal macro instantiations. More generally,
+**preprocessor macros are forbidden in synthesizable code** — parameters
+and packages express everything the design needs. (`` `ifdef `` guards for
+tool workarounds require a comment naming the tool and version.)
+
+---
+
+## Combinational logic
+
+- **`always_comb` only** for procedural combinational logic; simple
+  single-expression signals use `assign`.
+- **Default assignments first.** Every signal an `always_comb` block drives
+  is assigned an unconditional default at the top of the block, before any
+  conditional logic. This is the latch-prevention discipline — Verilator's
+  `LATCH` warning is a hard error, but the defaults are the readable
+  guarantee.
+- **Every `case` has a `default` arm.** Correctness never relies on
+  `unique` / `priority` pragmas; they may be added as checks, never as the
+  thing preventing a latch.
+- A signal is driven from exactly one `always_comb` block or `assign`.
+- No combinational feedback, obviously; Verilator's `UNOPTFLAT` is treated
+  as a design smell to fix, not to waiver.
+
+```systemverilog
+always_comb begin
+    state_d    = state_q;      // defaults first
+    grant_oh   = '0;
+    case (state_q)
+        SCHED_IDLE:   if (req_valid_q) state_d = SCHED_ARB;
+        SCHED_ARB:    begin grant_oh = pick_oh; state_d = SCHED_IDLE; end
+        default:      state_d = SCHED_IDLE;
+    endcase
+end
+```
+
+---
+
+## Types and widths
+
+- **`logic` everywhere.** No `wire`/`reg` split, no `bit` (2-state types
+  hide X-propagation bugs the X policy is designed to surface), no `int` /
+  `integer` in synthesizable signal declarations. `int unsigned` is fine
+  for parameters, localparams, and `for`/`generate` loop variables.
+- **Explicit widths on every literal** in expressions (`5'd1`, not `1`),
+  with `'0` / `'1` for fill. Width truncation and expansion warnings are
+  errors — make every width change explicit with a part-select or cast.
+- **Signed datapaths declare signedness** (`logic signed [7:0]`) rather
+  than sprinkling `$signed()` casts. Mixing signed and unsigned operands in
+  one expression is forbidden — cast at the boundary, once, visibly. (The
+  INT8×INT8→INT32 MAC path makes this rule load-bearing: one silently
+  unsigned operand zero-extends and corrupts the accumulate.)
+- **FSM states are typed enums** (`typedef enum logic [1:0] {...}
+  sched_state_e;`), never bare localparam encodings.
+- **Shared types, widths, and encodings live in packages** (`*_pkg.sv`),
+  mirroring the sim's config parameters by name where a counterpart exists
+  (`NUM_WARPS` here is `num_warps` there). No magic numbers: any width that
+  appears twice is a parameter or package localparam. Package and import
+  mechanics are governed by § Packages, imports, and compilation units.
+- **No X literals in synthesizable code** — no `'x` default assignments,
+  no X-based don't-cares (contract rule 5: no logic may depend on X).
+
+---
+
+## Packages, imports, and compilation units
+
+The tree is consumed by deliberately many frontends — Verilator (lint,
+sim), Quartus Prime **Standard** edition (synthesis; the weakest
+SystemVerilog frontend of the set), Yosys/SymbiYosys (formal), and
+text-level tooling (the style lint, future extractors). Every rule in this
+section exists to keep one source tree legal for the *intersection* of
+those tools, with no per-tool forks.
+
+### Declarations
+
+- **Every declaration lives in a module or a package.** Nothing at
+  `$unit` / compilation-unit scope — global-scope declarations make
+  elaboration depend on file order and differ across single-unit and
+  per-file-unit tools.
+- **No `` `include `` in synthesizable code.** Shared declarations travel
+  in packages, never by textual inclusion (the companion of the macro
+  ban). `` `include `` is a testbench-only convenience.
+- **No compilation-unit directives**: no `` `default_nettype `` (it leaks
+  across file boundaries in single-unit tools, so behavior would depend
+  on compile order; Verilator's `IMPLICIT` warning is the guard against
+  undeclared nets) and no `` `timescale `` in synthesizable files
+  (simulation timescale is a harness setting, not a source property).
+
+### Packages
+
+- Filename = package name, `_pkg` suffix, one package per file — same
+  rule as modules.
+- Granularity: one root `gpu_pkg` for tree-wide widths and encodings;
+  one package per cluster for cluster-local types (`sched_pkg`,
+  `tensor_pkg`). Constants inside packages are written `localparam`
+  explicitly.
+- **Package dependencies are acyclic**, and inside a package other
+  packages are referenced **fully qualified** (`gpu_pkg::NUM_WARPS`) —
+  never wildcard-imported. A wildcard import inside a package silently
+  re-exports names into every downstream importer.
+
+### Imports
+
+Modules import packages **in the module header**, wildcard, one line:
+
+```systemverilog
+module warp_scheduler
+    import gpu_pkg::*, sched_pkg::*;
+#(
+    parameter int unsigned NUM_WARPS = gpu_pkg::NUM_WARPS
+) (
+    input  logic clk,
+    ...
+);
+```
+
+- The header position is the point: the import is scoped to the module
+  (no leakage), visible on the first lines, and — unlike a body import —
+  lets **port and parameter declarations** use package types.
+- Wildcard is acceptable *here* because the imported set is small and
+  named at the top of the file; a module imports only packages it
+  actually uses.
+- No body imports, no explicit-symbol import lists (one style, not
+  three). A one-off reference to a package a module does not import is
+  written fully qualified instead.
+
+### Port-legal types
+
+Cross-frontend compatibility is won or lost at the port list:
+
+- **No SystemVerilog interfaces or modports.** Ports are plain `logic`
+  vectors, packed structs, and enums. Interfaces are the single biggest
+  frontend liability (Quartus Standard and Yosys both handle them
+  poorly), and the timing-discipline port conventions already give the
+  grouping an interface would.
+- **Packed types only in ports** — no unpacked structs or unpacked
+  arrays as ports.
+- **No hierarchical references** (`u_top.u_x.sig`) in synthesizable
+  code. Testbenches and `bind`-attached SVA may use them.
+
+### One canonical file list
+
+Compile order (packages first, then `prim` → `common` → `core`) and tree
+membership have a **single source of truth**: a plain `.f`-style file list
+per target under `rtl/`. The Verilator command line, the Quartus project
+Tcl, and the SymbiYosys `[files]` sections are all generated from it
+**(planned generator; until it lands, keep the lists textually identical
+by hand and say so in the commit)**. Hand-maintained parallel file lists
+are how one tool's view of the design silently diverges from another's.
+
+### The subset is pinned empirically
+
+What the intersection of frontends accepts is a fact, not folklore: a
+construct all frontends accept is in the subset; one any frontend rejects
+is out, whatever the LRM says. Tier 1 therefore carries a cheap parse
+smoke through the weakest *local* frontend — `yosys -p 'read_verilog
+-sv'` over the canonical file list **(planned harness hook)** — alongside
+the Verilator lint gate, so a formal-frontend incompatibility surfaces at
+commit time, not months later when the first SymbiYosys run happens.
+Quartus Analysis & Elaboration on the remote worker remains the tier-2
+check for the synthesis frontend.
+
+---
+
+## Cross-module interfaces
+
+Module boundaries mirror the sim's stage boundaries (contract rule 4), and
+ports carry their `timing_discipline.md` classification in their names:
+
+- **REGISTERED forward** — forward data leaves a module as `*_q` ports:
+  flop outputs, stable for the full cycle, consumed by the downstream
+  module next edge. The sim's `current_*()` accessor. A registered output
+  port keeps its `_q` suffix precisely so the classification is visible in
+  the port list.
+- **COMBINATIONAL backward** — stall / ready / redirect control flows
+  backward as unregistered wires (`out_stall`, `flush_redirect`), computed
+  by the downstream module same-cycle. The sim's `next_*()` accessor. Each
+  such port carries a comment naming producer and consumer.
+- **Combinational forward data is forbidden**, exactly as in the sim: it
+  collapses pipeline depth and breaks the cycle-level A/B against the
+  timing model. Before writing any new cross-module edge, sketch both the
+  forward data wire and the backward control wire (root design principle 6).
+
+Style mechanics:
+
+- **ANSI-style port declarations**, one port per line, direction and type
+  on every port. Port order: `clk`, `rst_n`, then forward inputs, forward
+  outputs, backward control — grouped with comments.
+- **Named port and parameter connections always**; `.*` and positional
+  connections are forbidden.
+- **Valid/ready polarity follows the sim's convention**: prefer `stall`
+  (asserted = blocking) over `ready` for backward pressure, matching the
+  asserted-= -blocking polarity rule of the C++ standard. A module exposes
+  one polarity, never inverse twins.
+
+### Canonical module skeleton
+
+```systemverilog
+module example_stage #(
+    parameter int unsigned WIDTH = 32
+) (
+    input  logic             clk,
+    input  logic             rst_n,
+
+    // Upstream in (REGISTERED forward: producer's flop outputs)
+    input  logic             in_valid_q,
+    input  logic [WIDTH-1:0] in_data_q,
+
+    // Downstream out (REGISTERED forward)
+    output logic             out_valid_q,
+    output logic [WIDTH-1:0] out_data_q,
+
+    // Backward control (COMBINATIONAL: driven by downstream consumer)
+    input  logic             out_stall
+);
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            out_valid_q <= 1'b0;
+        end else if (!out_stall) begin
+            out_valid_q <= in_valid_q;
+        end
+    end
+
+    // no-reset: out_data_q is only consumed when out_valid_q (reset) is set.
+    always_ff @(posedge clk) begin
+        if (in_valid_q && !out_stall) begin
+            out_data_q <= in_data_q;
+        end
+    end
+
+endmodule
+```
+
+---
+
+## Clocking and reset distribution
+
+- **Single clock domain** (`clk`, 150 MHz target) for the SM. Any future
+  domain crossing (host interface, external memory) goes through
+  synchronizer / async-FIFO modules from `rtl/common/` — never an ad-hoc
+  two-flop inline.
+- **No gated or derived clocks.** Rate control is always a clock enable
+  into the canonical idiom's `if (en)` slot — the FPGA fabric gives the CE
+  pin for free, and gated clocks wreck STA.
+- `rst_n` is distributed as an ordinary synchronous signal; any needed
+  reset synchronizer at the top level is an `rtl/common/` module.
+
+---
+
+## Assertions and testbench boundaries
+
+- **Synthesizable sources stay clean.** SVA property files live in
+  `rtl/formal/` and attach via `bind`; testbench-only constructs (delays,
+  `initial`, string handling) stay in `rtl/tb/`. This keeps the
+  Verilator-lint and Quartus views of `rtl/core/`/`rtl/common/`/`rtl/prim/`
+  identical, with no `` `ifdef SIMULATION `` forks of the logic.
+- Immediate assertions inside synthesizable modules are not used; a
+  property worth checking is worth a named SVA in the unit's `rtl/formal/`
+  file where SymbiYosys can also reach it.
+
+---
+
+## Formatting
+
+- **Indentation: 4 spaces, no tabs** — matching the C++ standard. `begin`
+  on the same line as its statement; `end` on its own line.
+- **Line length:** aim for 100 characters, ~120 acceptable to avoid
+  awkward breaks.
+- **`begin`/`end` on every multi-line conditional body**; single-line
+  bodies may omit them only when the whole statement fits on one line.
+- **One module per file, filename = module name** (contract rule 3).
+- **Comments:** `//` only, intent over mechanics — same rules as the C++
+  standard. Every module opens with a short header comment: what it is,
+  which spec section governs it, and (for `rtl/core/`) which sim stage it
+  mirrors.
+- Blank lines separate port groups, logical sections within a block, and
+  processes.
+
+---
+
+## Enforcement
+
+- `verilator --lint-only -Wall` clean is the per-commit gate (contract
+  rule 3 / tier 1); warnings are errors, waivers (`verilator_config` /
+  inline `lint_off`) require a comment justifying each one.
+- A style lint, `tools/lint_rtl_style.py` **(planned)**, will mechanically
+  enforce the rules above that Verilator does not: the `_q` suffix on
+  `always_ff`-assigned signals, reset-branch-first or `// no-reset:` tag,
+  sync active-low reset polarity, no `always @`, no preprocessor macros in
+  synthesizable code, named-connection instantiation, and the
+  one-driving-block rule. It joins the CTest lint family
+  (`timing_naming_lint` is the precedent) and becomes part of tier 1 when
+  it lands. Until then these rules are enforced by review.
+- The multi-frontend parse smoke (`yosys -p 'read_verilog -sv'` over the
+  canonical file list, § The subset is pinned empirically) **(planned)**
+  joins tier 1 beside the Verilator gate when the file-list convention
+  lands with the first modules.

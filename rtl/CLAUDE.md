@@ -1,0 +1,218 @@
+# RTL Implementation Tree (`/rtl/`)
+
+> **Scope:** rules for all work under `/rtl/`. The root project rules (`/AGENTS.md`)
+> still apply in full — documentation sync, commit ownership, orchestration. This
+> file adds the RTL-specific contract; for files under `/rtl/` it is the more
+> specific authority. `rtl/AGENTS.md` is a symlink to this file, mirroring the
+> root convention.
+
+## Status: kickoff
+
+The RTL effort is at kickoff. Items tagged **(planned)** below do not exist yet.
+If a rule references a planned tool or script, treat it as unavailable and say so
+in your report — never improvise a substitute flow. Remove each **(planned)** tag
+in the same changeset that lands the real thing. One exception now exists: the
+remote Quartus worker is live (`/resources/quartus_synthesis_worker.md`), so
+while `tools/quartus_remote.py` is still missing, direct SSH-driven Quartus runs
+ARE permitted — but only following that doc's job-directory convention, so the
+eventual wrapper can adopt them unchanged.
+
+## What this tree is
+
+The synthesizable SystemVerilog implementation of the single-SM GPU defined by
+`/resources/gpu_architectural_spec.md`, targeting the DE-10 Nano (Cyclone V SE
+5CSEBA6, I7 speed grade) at 150 MHz.
+
+**Two authorities:**
+
+- **Verilator is the correctness authority** — lint, module testbenches, and
+  **(planned)** the shared compliance/workload gates through a runner RTL backend.
+  The local toolchain is installed in the devcontainer via the OSS CAD Suite
+  (pinned by date in `.devcontainer/Dockerfile`; currently Verilator 5.051,
+  Yosys 0.67, SymbiYosys with z3/yices/boolector/bitwuzla, plus gtkwave and
+  iverilog), on PATH at `/opt/oss-cad-suite/bin`.
+- **Quartus is the physical authority** — resource fit and static timing analysis,
+  run on the remote synthesis worker. The worker is **provisioned and reachable**:
+  a Quartus Prime Lite 24.1std VM with Cyclone V support, driven over SSH as
+  `quartus-vm` from the devcontainer — see
+  [/resources/quartus_synthesis_worker.md](/resources/quartus_synthesis_worker.md)
+  for access, the job-directory convention, and availability caveats. The geometry
+  estimates in `/resources/fpga_resource_budget.md` are hypotheses; only a fit
+  report confirms them. Nothing is physically true until a fit says so.
+
+**The C++ simulator is the golden model.** The functional model arbitrates
+architectural state; the timing model arbitrates cycle counts;
+`/resources/timing_reference_traces.md` arbitrates when sim and RTL disagree at
+the cycle level. Both sim and RTL are implementations of the spec — the spec wins,
+and a spec ambiguity surfaced by a sim-vs-RTL disagreement is flagged to the user,
+not resolved unilaterally.
+
+## Layout
+
+```
+rtl/prim/     Primitive wrapper library — the ONLY place device primitives,
+              memory-inference templates, or DSP-inference patterns may appear
+rtl/common/   Generic synthesizable building blocks (FIFOs, skid buffers,
+              arbiters, synchronizers) — pure logic only; any RAM/DSP storage
+              inside them is instantiated from rtl/prim/ wrappers. Use-or-add
+              is mandatory: see the reuse rule in
+              /resources/rtl_coding_standard.md
+rtl/core/     SM logic: pipeline stages, exec units, scheduler, memory system
+rtl/tb/       Module-level testbenches (Verilator; never synthesized)
+rtl/formal/   SVA property files + SymbiYosys configs (never synthesized)
+rtl/synth/    Quartus flow scripts (Tcl), project templates, and the standalone
+              per-primitive fit assertions
+```
+
+A per-file map of this tree lives in `/resources/rtl_arch.md` **(planned)** — the
+peer of `perf_sim_arch.md`, same update triggers.
+
+## Rules
+
+### 1. The spec is the contract
+
+RTL implements `gpu_architectural_spec.md`, not the simulator. If the simulator
+and the spec disagree, stop and flag it — do not encode simulator behavior the
+spec does not require. An intentional cycle-level deviation from the timing model
+is a user decision, never a silent landing.
+
+### 2. Primitive wrapper discipline (the load-bearing rule)
+
+No inferred or instantiated RAM, ROM, or multiplier of width ≥ 8×8 anywhere
+outside `rtl/prim/`. Every storage structure and every wide multiply goes through
+a wrapper module. Each wrapper ships **four artifacts, in the same changeset**:
+
+1. A behavioral model that Verilator simulates.
+2. A Quartus mapping — an inference template or an explicit `altsyncram`/DSP IP
+   instantiation.
+3. A standalone fit assertion in `rtl/synth/` pinning its exact M10K/DSP cost.
+4. Documented semantics — read-during-write behavior, power-up state, port
+   limits — which the behavioral model must reproduce exactly.
+
+A mismatch between artifact 1 and the real Quartus primitive semantics is the
+highest-severity bug class in this tree: it silently invalidates every downstream
+test result. Adding, resizing, or re-mapping a wrapper instantiation requires
+updating `/resources/fpga_resource_budget.md` in the same changeset — that doc is
+the resource ledger, and its estimate-risk caveats shrink as fit-confirmed numbers
+replace geometry arithmetic.
+
+### 3. Synthesizable subset, Verilator-clean
+
+Everything outside `rtl/tb/` and `rtl/formal/` must pass
+`verilator --lint-only -Wall` and Quartus Analysis & Elaboration. `always_ff` /
+`always_comb` only; no `initial` blocks in logic (power-up init lives in
+`rtl/prim/` wrappers per the reset policy); no delays; no tristates; one module
+per file, filename = module name. Style-level rules — naming, the canonical
+registered-process idiom (sync active-low reset, no flop macros), the
+`rtl/common/` reuse mandate — live in
+[/resources/rtl_coding_standard.md](/resources/rtl_coding_standard.md).
+
+### 4. Timing discipline carries over
+
+Every cross-stage signal is REGISTERED forward or COMBINATIONAL backward per
+`/resources/timing_discipline.md` — the same discipline the timing model follows.
+RTL module boundaries mirror the sim's stage boundaries so cycle-level A/B against
+the timing model stays meaningful. As the root design principles require: sketch
+both the forward data wire and the backward stall/control wire before writing any
+new cross-stage edge.
+
+### 5. Reset and init policy
+
+Every state element has an explicit reset or a documented power-up value in its
+`rtl/prim/` wrapper. No logic may depend on X. Verilator gate runs execute with
+both `--x-assign 0` and `--x-assign unique` **(planned harness flag pair)**; any
+behavioral difference between the two runs is a bug.
+
+### 6. Evaluate RTL changes on the right axes
+
+Cycle counts are *defined* to match the timing model — do not use
+`tools/bench_compare.py` to evaluate an RTL change. The RTL evaluation axes are
+gate pass/fail, resource cost, and Fmax, via the fit-report comparator
+`tools/quartus_compare.py` **(planned)**.
+
+## Unit bring-up ladder (incremental verification before end-to-end exists)
+
+The end-to-end gates (RISC-V compliance, the bit-exact GPT-2 suite) only light up
+once the full SM and the runner RTL backend exist — they are the TOP of the
+ladder, not the foundation. Until then, every unit is verified in isolation
+against the two references that already exist: the **spec** (directed TBs + SVA)
+and the **C++ timing model** (trace replay and lockstep cosim). The sim's stage
+boundaries mirror RTL module boundaries (rule 4), which is what makes the second
+reference usable at unit granularity.
+
+Every unit climbs the same five rungs. A unit is DONE when all five pass; each
+rung is mechanical, so the ladder is an agent-executable definition of done:
+
+- **L0 — lint + elaboration.** `verilator --lint-only -Wall`; Quartus Analysis &
+  Elaboration on the worker once available.
+- **L1 — spec-derived checks.** Directed TB + SVA properties written from the
+  spec and `timing_discipline.md`'s boundary contract for this unit (handshake
+  no-loss/no-dup, reset, X-discipline, arbitration). Authored adversarially
+  (test-author), never derived from observed sim behavior — L1 is the only rung
+  that can catch an error BOTH implementations share.
+- **L2 — workload trace replay.** The sim runs existing benchmarks with boundary
+  capture at this unit's edges (**planned**: timing-model boundary-trace dump,
+  schema = `timing_discipline.md`'s per-boundary inventory); the generic replay
+  harness (**planned**, lives in `rtl/tb/`) drives the captured stimulus into the
+  RTL and compares every output at every clock edge, reporting the first
+  divergence with cycle + signal. This imports the entire mature workload corpus
+  down to unit granularity with zero surrounding RTL.
+- **L3 — random lockstep cosim.** One process instantiates the Verilated unit AND
+  the corresponding C++ timing-model stage object (**planned** harness), drives
+  both with identical constrained-random legal stimulus — backpressure storms,
+  full FIFOs, simultaneous contention the workloads never produce — and compares
+  cycle by cycle.
+- **L4 — physical.** The standalone fit assertion (exact resources + Fmax in
+  isolation) on the remote worker; the unit stays `SYNTH-PENDING` until the
+  result is collected.
+
+`rtl/prim/` wrappers are the exception on L2/L3: their reference is not the
+timing model but their own documented primitive semantics (wrapper artifact 4),
+checked behaviorally in Verilator. There is no vendor-simulator tier — artifact
+4's semantics must be sourced from Intel's device handbook / primitive user
+guides, never assumed, and the L4 fit report is the only physical cross-check.
+That raises the stakes on rule 2's semantics-mismatch bug class: when handbook
+wording is ambiguous (read-during-write corners especially), flag it rather
+than pick an interpretation.
+
+**Integration repeats the ladder at cluster boundaries** — e.g., issue +
+scoreboard + operand collect as one DUT, replayed and lockstepped at the
+cluster's outer edges — with clusters growing until the full SM is the DUT. At
+that point the runner RTL backend turns on and the end-to-end gates take over as
+the standing regression.
+
+**Phase-0 prerequisite (sim-side, buildable now):** the boundary trace capture,
+the replay harness, and the lockstep cosim wrapper are C++/harness work in the
+existing sim tree, testable with existing infra, and must land BEFORE the first
+`rtl/core/` unit. Building the capture is also a forcing function: any sim
+boundary that cannot be expressed as a wire-level trace record is a boundary
+that would not have mapped to RTL — finish that boundary's
+`timing_discipline.md` refactor first.
+
+## Validation tiers
+
+- **Tier 1 — per-commit, local, minutes.** L0 across the tree, plus L1–L3 for
+  every unit (or cluster) the changeset touches. Once full-SM integration
+  exists, the fast RTL-backend gate subset (RISC-V compliance + synthetic
+  spec-edge kernels) **(planned)** joins tier 1. Hard gate: nothing lands red.
+- **Tier 2 — asynchronous, hours, remote worker.** L4 fit assertions and the
+  full-design Quartus fit + STA on the synthesis worker
+  (`/resources/quartus_synthesis_worker.md`), via `tools/quartus_remote.py`
+  **(planned — the SSH transport and worker exist today; the wrapper does not)** —
+  submit-and-poll, never block a session on it. Long Verilator runs (the
+  bit-exact GPT-2 gates, once integration reaches them) and SymbiYosys property
+  runs are also tier 2: run them when explicitly requested or nightly, not
+  per-commit.
+- A change that passed tier 1 but has not yet seen tier 2 is logged in
+  `/UNTESTED.md` with a `SYNTH-PENDING` tag; the next tier-2 result clears the
+  entry or escalates it.
+
+## Doc triggers (additions to the root trigger table)
+
+| Change type | Required doc updates |
+|-------------|---------------------|
+| New/changed RTL module with architectural behavior or interface | `gpu_architectural_spec.md` (in place, as at root) |
+| RTL file added, removed, renamed, or responsibilities changed | `/resources/rtl_arch.md` **(planned — until it exists, note the obligation in the commit message)** |
+| Wrapper in `rtl/prim/` added, resized, or re-mapped | `fpga_resource_budget.md` (estimate → fit-confirmed) |
+| Intentional cycle-level divergence from the timing model | Flag to user first; then spec, and `timing_reference_traces.md` if the reference trace was the thing that was wrong |
+| A **(planned)** tool or harness piece lands | Remove its tag here; root `AGENTS.md` Key References if it ships a new doc |
