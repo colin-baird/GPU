@@ -29,6 +29,7 @@ include(${KERNEL_CC_DIR}/cmake/AddGpuKernel.cmake)
 
 add_subdirectory(sim)
 add_subdirectory(runner)
+add_subdirectory(rtl)
 
 if(BUILD_TESTS)
     add_subdirectory(tests/matmul)

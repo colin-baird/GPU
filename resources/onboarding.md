@@ -56,6 +56,15 @@ runner/                    Entry point and backend abstraction
   src/main.cpp               CLI entry point
   src/backends/              perf_sim backend (wraps functional + timing models)
 
+rtl/                       Synthesizable SystemVerilog SM (RTL effort; rtl/CLAUDE.md is the
+                           tree contract, resources/rtl_coding_standard.md the style guide).
+                           prim/ = device-primitive wrappers, common/ = generic building
+                           blocks, core/ = SM logic, tb/ = Verilator TBs, formal/ = SVA,
+                           synth/probes/ = remote Quartus fit assertions. The tier-1 gates
+                           register as CTests (rtl_lint_*, rtl_yosys_smoke_*, rtl_tb_*), so
+                           the ordinary check target covers them; the devcontainer ships
+                           Verilator/yosys on PATH at /opt/oss-cad-suite/bin
+
 kernel_cc/                 CUDA-flavored C/C++ kernel frontend (compiles to RISC-V ELF)
   include/gpu.h              Intrinsics + CUDA aliases; runtime/ has crt0 + linker template
   cmake/AddGpuKernel.cmake   add_gpu_kernel() helper; examples/ has worked C ports

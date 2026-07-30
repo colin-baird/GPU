@@ -38,6 +38,13 @@ runner/                     Backend abstraction and gpu_sim executable
   include/runner/             Runner headers
   src/                        Main entry point and backend implementations
 
+rtl/                        Synthesizable SystemVerilog SM (rtl/CLAUDE.md is the tree contract;
+                            resources/rtl_coding_standard.md the style guide). First unit: the
+                            tensor-core systolic array datapath (core/) over the prim/ DSP
+                            multiplier wrapper and common/pipe_delay, with Verilator TBs (tb/),
+                            bound SVA (formal/), and remote Quartus fit probes (synth/probes/).
+                            Tier-1 gates run in ctest as rtl_lint_* / rtl_yosys_smoke_* / rtl_tb_*
+
 kernel_cc/                  CUDA-flavored C/C++ kernel frontend (compiles to RISC-V ELF)
   include/gpu.h               Intrinsics: identity CSRs, CUDA aliases, tensor-core/shared-mem/barrier
   runtime/                    crt0.S (arg capture + per-lane stack), gpu_kernel.ld.in (linker template)

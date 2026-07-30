@@ -63,3 +63,10 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **What changed:** matmul_fused_{plain,gelu,resid}_wspec ELFs are CI-gated only via the synthetic prefill chain (K=128) plus a scratchpad A/B harness at the real K=768 shapes (all outputs byte-identical to the default fused builds, not committed).
 - **Why untested:** matmul_shared_cc_bench has no fused-mode path — a pre-existing gap shared with the egret fused-shadow variants; a fused-capable bench mode is a test-author item.
 - **Test priority:** low (Phase 3 landed: `gpt2_prefill_cc_real` now runs the fused wspec ELFs at real K=768 by default when weights are present; the gap remains only for weightless CI checkouts)
+
+### RTL tensor_array: DSP packing REFUTED + 150 MHz at risk — resolution pending user decision
+- **Date:** 2026-07-29 (probes P1–P4 harvested same day; this replaces the two SYNTH-PENDING entries)
+- **Commit:** (this change — first RTL changeset)
+- **What changed:** `rtl/prim/prim_mult8_s.sv` + `rtl/core/tensor_array.sv` landed with fit probes. Results (recorded in `fpga_resource_budget.md` § wrapper ledger): the real array maps 256 mults → 128 DSP blocks (2/block) and **does not fit** the 112-block device (16 unplaceable); the standalone 256-mult probe DID fit 112/112 (some 3-packing exists under pressure); the unregistered-DSP MAC path misses 150 MHz by ~1 ns at N=3.
+- **Why untested:** the L4 rung cannot pass until the packing/timing resolution — (a) explicit `altera_mult_add` 9x9x3 wrapper probe, (b) fabric spill, and/or a pipelined MAC (changes RTL-truth timing constants, chained on the pending S+48 sim/spec renegotiation) — all **user decisions** per `rtl/synth/probes/README.md`. L0–L1 are green (lint, yosys smoke, oracle TB x2 x-assign modes, SVA).
+- **Test priority:** high (blocks any further tensor-path RTL)

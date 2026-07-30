@@ -101,6 +101,37 @@ into ALM-based (fabric) multipliers instead of DSP blocks. DSP is a real
 constraint at single-SM scale, not free headroom — see the caveat above; this
 86-of-112 figure is a geometry estimate, not a Quartus fit.
 
+### `rtl/prim/` wrapper ledger
+
+| Wrapper | Instances | Mapping | DSP est. | Status |
+|---------|-----------|---------|----------|--------|
+| `prim_mult8_s` (signed 8×8→16, combinational) | 256 (one per `tensor_pe`) | inference template, `multstyle = "dsp"` | ceil(256/3) = 86 assumed | **FIT-REFUTED 2026-07-29** — see below |
+
+**Probe results (Quartus Prime Lite 24.1std, 5CSEBA6U23I7, fit reports in
+`rtl/synth/probes/results/`, gitignored; numbers recorded here):**
+
+| Probe | Result | Reading |
+|-------|--------|---------|
+| P1 (3 inferred mults) | **3 DSP** (no packing), slack −0.99 ns | fitter does not pack when DSPs are abundant; unregistered-DSP + fold path misses 6.67 ns even at N=3 |
+| P2 (48) | **48 DSP**, slack −3.7 ns | same (probe fold tree deepens the path; timing numbers here are probe-polluted) |
+| P3 (256, standalone) | **fits: 112/112 DSP** (avg 2.29/block ⇒ some blocks hold 3), slack −6.3 ns | >2-per-block packing exists under resource pressure, at 100 % DSP with zero left for multiply unit/SFU |
+| P4 (`tensor_array`, the real structure) | **DOES NOT FIT**: synthesis maps 256 mults → **128 blocks (2/block)**, fitter cannot place 16 of them (112 available) | in the array's operand structure the fitter achieves only 2-per-block; the 86-block geometry estimate is refuted in context |
+
+**Open decision (user's):** the fallback ladder is (a) an explicit 3-pack
+prim wrapper (`altera_mult_add` 9×9×3 — the next probe: does the *mode*
+support three independent operand pairs, or was P3's 3-packing an artifact
+of its shared-shift-register operands?), (b) fabric spill for the residue
+(e.g. 224 mults in 112 blocks + 32 fabric multipliers ≈ 1–1.2 K ALMs — DSP
+still 100 %), or (c) array/geometry rethink. Separately, the **150 MHz
+target is at risk** on the unregistered-DSP MAC path (P1's −0.99 ns is the
+cleanest signal); fixes (DSP I/O registers, a second MAC pipeline stage)
+add a cycle to the PE hop and change the RTL-truth timing constants — a
+user decision chained on the pending S+48 renegotiation
+(`rtl/core/tensor_array.sv` DIVERGENCE note). The `tensor_array` datapath
+additionally costs ~20 K fabric FF + 256 32-bit fabric adders (P3's
+standalone ALM count for 256 mult harnesses was 1,716; no array-level ALM
+number exists until a fit succeeds) and **0 M10K** (confirmed by P1–P3).
+
 ## Headroom
 
 At ≈222 of ≈557 M10K (≈40%), roughly **three-fifths of on-chip memory is free** —

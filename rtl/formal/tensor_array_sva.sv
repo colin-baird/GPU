@@ -1,0 +1,88 @@
+// tensor_array_sva — bound-in checker for tensor_array (rtl/formal: never
+// synthesized; attached by tensor_array_bind.sv, which is added only to the
+// Verilated TB sources). The valid/idx models below are deliberately
+// independent re-implementations of the DUT's pipes, so a shared bug is
+// caught by the diverse structure rather than mirrored.
+module tensor_array_sva
+    import tensor_pkg::*;
+(
+    input logic                           clk,
+    input logic                           rst_n,
+    input logic                           stall,
+    input logic                           w_row_valid_q,
+    input logic                           a_row_valid_q,
+    input logic [3:0]                     w_cnt_q,
+    input logic [3:0]                     a_cnt_q,
+    input logic [TENSOR_ARRAY_DIM-1:0]    w_row_en,
+    input logic                           out_row_valid_q,
+    input logic [3:0]                     out_row_idx_q,
+    input logic                           out_row_last_q,
+    input logic [TENSOR_OUT_ROW_BITS-1:0] out_row_data_q
+);
+
+    localparam int LAT = 2 * TENSOR_ARRAY_DIM;
+
+    // Boundary-contract assumptions, asserted against the driver: once a
+    // 16-beat run starts, it is contiguous on accepted (non-stall) cycles.
+    a_wrun_contiguous: assert property (@(posedge clk) disable iff (!rst_n)
+        (!stall && w_cnt_q != 4'd0) |-> w_row_valid_q);
+    a_arun_contiguous: assert property (@(posedge clk) disable iff (!rst_n)
+        (!stall && a_cnt_q != 4'd0) |-> a_row_valid_q);
+
+    // An activation run starts exactly one accepted cycle after its weight
+    // run starts — and never otherwise.
+    logic w_start_d1_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            w_start_d1_q <= 1'b0;
+        end else if (!stall) begin
+            w_start_d1_q <= w_row_valid_q && (w_cnt_q == 4'd0);
+        end
+    end
+    a_a_follows_w: assert property (@(posedge clk) disable iff (!rst_n)
+        !stall |-> ((a_row_valid_q && (a_cnt_q == 4'd0)) == w_start_d1_q));
+
+    // The spec's per-row weight latch enables are one-hot-or-none.
+    p_wen_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
+        $onehot0(w_row_en));
+
+    // Independent latency model: out_row_valid_q is a_row_valid_q delayed
+    // exactly 2*DIM accepted cycles; idx rides the same delay.
+    logic [LAT-1:0] vmodel_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            vmodel_q <= '0;
+        end else if (!stall) begin
+            vmodel_q <= {vmodel_q[LAT-2:0], a_row_valid_q};
+        end
+    end
+    // no-reset: index model is only compared under the (reset) valid model.
+    logic [3:0] imodel_q [LAT];
+    always_ff @(posedge clk) begin
+        if (!stall) begin
+            imodel_q[0] <= a_cnt_q;
+            for (int i = 1; i < LAT; i++) begin
+                imodel_q[i] <= imodel_q[i - 1];
+            end
+        end
+    end
+    p_out_latency: assert property (@(posedge clk) disable iff (!rst_n)
+        out_row_valid_q == vmodel_q[LAT-1]);
+    p_out_idx: assert property (@(posedge clk) disable iff (!rst_n)
+        out_row_valid_q |-> (out_row_idx_q == imodel_q[LAT-1]));
+    p_out_last: assert property (@(posedge clk) disable iff (!rst_n)
+        out_row_valid_q |-> (out_row_last_q == (out_row_idx_q == 4'd15)));
+
+    // Freeze contract: a stalled cycle leaves every committed output
+    // unchanged (the frozen-unit discipline the orchestrator relies on).
+    p_stall_hold: assert property (@(posedge clk) disable iff (!rst_n)
+        $past(stall) |-> ($stable(out_row_valid_q) && $stable(out_row_idx_q)
+                          && $stable(out_row_last_q) && $stable(out_row_data_q)));
+
+    // No X on committed outputs when valid. Vacuous under Verilator's
+    // 2-state runtime (the x-assign 0/unique double-run is the sim-side X
+    // gate); meaningful once SymbiYosys / 4-state tools consume this file.
+    p_out_no_x: assert property (@(posedge clk) disable iff (!rst_n)
+        out_row_valid_q |-> !$isunknown({out_row_idx_q, out_row_last_q, out_row_data_q}));
+
+endmodule

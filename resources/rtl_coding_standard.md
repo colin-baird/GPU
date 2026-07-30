@@ -250,28 +250,34 @@ those tools, with no per-tool forks.
 
 ### Imports
 
-Modules import packages **in the module header**, wildcard, one line:
+**No `import` statement in synthesizable code — reference packages fully
+qualified.** (Empirically revised 2026-07-29: the yosys default frontend
+rejects *every* import form — header-position and body alike — so no
+import syntax is in the frontend-intersection subset. The original rule
+here mandated header imports; the subset check refuted it on day one.)
 
 ```systemverilog
-module warp_scheduler
-    import gpu_pkg::*, sched_pkg::*;
-#(
-    parameter int unsigned NUM_WARPS = gpu_pkg::NUM_WARPS
-) (
-    input  logic clk,
+module tensor_pe (
+    input  logic                                       clk,
+    input  logic                                       rst_n,
+    input  logic signed [tensor_pkg::TENSOR_ACT_W-1:0] act_in,
     ...
 );
+
+    // Body alias: qualify once, use the short name thereafter.
+    localparam int ACT_W = tensor_pkg::TENSOR_ACT_W;
 ```
 
-- The header position is the point: the import is scoped to the module
-  (no leakage), visible on the first lines, and — unlike a body import —
-  lets **port and parameter declarations** use package types.
-- Wildcard is acceptable *here* because the imported set is small and
-  named at the top of the file; a module imports only packages it
-  actually uses.
-- No body imports, no explicit-symbol import lists (one style, not
-  three). A one-off reference to a package a module does not import is
-  written fully qualified instead.
+- **Port and parameter declarations** use fully-qualified references
+  (`tensor_pkg::TENSOR_ACT_W`) — verified accepted by all three
+  frontends.
+- **Module bodies alias** the constants they use repeatedly via
+  `localparam` right below the port list — qualified provenance once,
+  short names everywhere else.
+- **`rtl/tb/` and `rtl/formal/` files may use `import`** — they are
+  consumed only by Verilator (and, later, the yosys `slang` plugin
+  frontend, which parses full SystemVerilog), never by the default
+  frontend or Quartus.
 
 ### Port-legal types
 
@@ -302,12 +308,21 @@ are how one tool's view of the design silently diverges from another's.
 What the intersection of frontends accepts is a fact, not folklore: a
 construct all frontends accept is in the subset; one any frontend rejects
 is out, whatever the LRM says. Tier 1 therefore carries a cheap parse
-smoke through the weakest *local* frontend — `yosys -p 'read_verilog
--sv'` over the canonical file list **(planned harness hook)** — alongside
-the Verilator lint gate, so a formal-frontend incompatibility surfaces at
+smoke through the weakest *local* frontend — `yosys -q -p 'read_verilog
+-sv …'` over each canonical file list, registered as the
+`rtl_yosys_smoke_<unit>` CTests by `rtl/CMakeLists.txt` — alongside the
+Verilator lint gate, so a formal-frontend incompatibility surfaces at
 commit time, not months later when the first SymbiYosys run happens.
 Quartus Analysis & Elaboration on the remote worker remains the tier-2
-check for the synthesis frontend.
+check for the synthesis frontend. Findings to date: statement-position
+attributes, **all import forms** (see § Imports), bare genvar for-loops
+(**Quartus Lite requires explicit `generate`/`endgenerate` regions**),
+and apostrophe casts (`N'(…)`, `signed'(…)` — use `$signed()`/`$unsigned()`
+and replication-concat sign-extension instead) are out; `pkg::name`
+references, packages, and unpacked internal arrays are in. The OSS CAD
+Suite also ships the yosys `slang` plugin (a full SystemVerilog
+frontend) — the escape hatch for `rtl/formal/` files, not a license to
+widen the synthesizable subset.
 
 ---
 
@@ -441,7 +456,7 @@ endmodule
   one-driving-block rule. It joins the CTest lint family
   (`timing_naming_lint` is the precedent) and becomes part of tier 1 when
   it lands. Until then these rules are enforced by review.
-- The multi-frontend parse smoke (`yosys -p 'read_verilog -sv'` over the
-  canonical file list, § The subset is pinned empirically) **(planned)**
-  joins tier 1 beside the Verilator gate when the file-list convention
-  lands with the first modules.
+- The multi-frontend parse smoke (`yosys -q -p 'read_verilog -sv …'` per
+  canonical file list, § The subset is pinned empirically) runs in tier 1
+  beside the Verilator gate, registered as the `rtl_yosys_smoke_<unit>`
+  CTests by `rtl/CMakeLists.txt`.

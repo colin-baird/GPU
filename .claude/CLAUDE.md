@@ -324,6 +324,23 @@ Build from the project root: `cmake -B build && cmake --build build -j8`
 1. **Parameterize everything** — warp count, pipeline depths, cache size, execution unit widths are all top-level parameters.
 2. **Decouple with FIFOs/buffers** — no single slow stage blocks the pipeline.
 3. **Uniform interfaces** — all execution units use valid-in/valid-out with warp tags.
+/rtl/                          # Synthesizable SystemVerilog implementation of the SM. Governed by
+                               #   rtl/CLAUDE.md (rtl/AGENTS.md symlinks it): primitive-wrapper discipline
+                               #   (rtl/prim/ is the only home for device primitives / RAM / DSP
+                               #   inference), Verilator-clean synthesizable subset, two-tier validation
+                               #   (per-commit Verilator gates; asynchronous Quartus fit/STA on the remote
+                               #   synthesis worker), SYNTH-PENDING logging, and the RTL doc-trigger
+                               #   additions. Style: resources/rtl_coding_standard.md. First unit landed:
+                               #   the tensor-core systolic array datapath (core/tensor_array.sv +
+                               #   tensor_pe + tensor_pkg, STANDARD column-flow dataflow — deliberate
+                               #   S+48-vs-S+33 timing divergence from the sim/spec pinned constants,
+                               #   renegotiation user-owned/pending; see the module's DIVERGENCE header)
+                               #   over the prim/prim_mult8_s DSP wrapper (3-per-block 9x9 packing under
+                               #   fit-probe verification, rtl/synth/probes/ P1-P4) and common/pipe_delay.
+                               #   Per-unit .f file lists; CMake registers rtl_lint_* / rtl_yosys_smoke_* /
+                               #   rtl_tb_* CTests (tensor_array TB runs the sim's execute_tmma_tile as
+                               #   oracle in BOTH --x-assign 0 and unique builds, with bound SVA from
+                               #   rtl/formal/)
 4. **Hide latency via warp switching** — multiple resident warps cover memory and long-latency operation delays.
 5. **FPGA-friendly** — DSP slices for multiply, BRAMs for storage, no associative matching or multi-ported structures.
 6. **Synchronous pipeline discipline.** Every cross-stage signal in the timing model is either REGISTERED forward (consumer reads producer's `current_*` next cycle, +1 cycle of pipeline depth) or COMBINATIONAL backward (producer asserts mid-cycle, consumer reads same cycle). When designing any new cross-stage edge, sketch both the forward data wire and the backward stall/control wire before writing code. If a proposed design has only a forward edge with a registered "response" or "accept" slot, you've reached for a state machine where a ready/stall wire is the canonical hardware answer. The evaluate sweep runs back-to-front so backward producers run before their consumers. See [/resources/timing_discipline.md](/resources/timing_discipline.md).

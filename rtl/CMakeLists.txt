@@ -1,0 +1,104 @@
+# RTL tier-1 gates (rtl/CLAUDE.md): Verilator lint (L0), the yosys parse
+# smoke (rtl_coding_standard.md's empirical multi-frontend subset check),
+# and Verilated unit TBs (L1). Fit/STA (L4) runs asynchronously on the
+# remote Quartus worker (rtl/synth/probes/), never here.
+
+find_program(VERILATOR_BIN verilator HINTS /opt/oss-cad-suite/bin)
+find_program(YOSYS_BIN yosys HINTS /opt/oss-cad-suite/bin)
+if(NOT VERILATOR_BIN)
+    message(WARNING "verilator not found - RTL lint and TB tests not registered")
+endif()
+if(NOT YOSYS_BIN)
+    message(WARNING "yosys not found - RTL parse-smoke tests not registered")
+endif()
+
+# Read a canonical .f file list (the single source of truth for a unit's
+# membership and compile order; paths relative to rtl/).
+function(rtl_read_filelist out_var flist_path)
+    # ENCODING UTF-8: without it, file(STRINGS) drops non-ASCII bytes and
+    # splits lines at them, turning comment tails into phantom filenames.
+    # .f comments stay ASCII-only regardless.
+    file(STRINGS ${flist_path} _lines ENCODING UTF-8)
+    set(_files "")
+    foreach(_line IN LISTS _lines)
+        string(STRIP "${_line}" _line)
+        if(_line STREQUAL "" OR _line MATCHES "^#")
+            continue()
+        endif()
+        list(APPEND _files ${CMAKE_CURRENT_SOURCE_DIR}/${_line})
+    endforeach()
+    set(${out_var} "${_files}" PARENT_SCOPE)
+endfunction()
+
+# Register the per-unit L0 gates: rtl_lint_<name> (verilator --lint-only
+# -Wall) and rtl_yosys_smoke_<name> (read_verilog -sv parse).
+function(add_rtl_unit)
+    cmake_parse_arguments(ARG "" "NAME;TOP;FLIST" "" ${ARGN})
+    rtl_read_filelist(_files ${CMAKE_CURRENT_SOURCE_DIR}/${ARG_FLIST})
+    if(VERILATOR_BIN)
+        add_test(NAME rtl_lint_${ARG_NAME}
+                 COMMAND ${VERILATOR_BIN} --lint-only -Wall
+                         --top-module ${ARG_TOP} ${_files})
+    endif()
+    if(YOSYS_BIN)
+        list(JOIN _files " " _files_sp)
+        add_test(NAME rtl_yosys_smoke_${ARG_NAME}
+                 COMMAND ${YOSYS_BIN} -q -p "read_verilog -sv ${_files_sp}")
+    endif()
+endfunction()
+
+if(BUILD_TESTS)
+    add_rtl_unit(NAME prim_mult8_s TOP prim_mult8_s FLIST prim_mult8_s.f)
+    add_rtl_unit(NAME pipe_delay TOP pipe_delay FLIST pipe_delay.f)
+    add_rtl_unit(NAME tensor_array TOP tensor_array FLIST tensor_array.f)
+    add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
+                 FLIST synth_probe_mult_pack.f)
+endif()
+
+# ---- Verilated unit TBs (L1) ----------------------------------------------
+if(BUILD_TESTS AND VERILATOR_BIN)
+    find_package(verilator HINTS /opt/oss-cad-suite/share/verilator /opt/oss-cad-suite)
+    if(NOT verilator_FOUND)
+        message(WARNING "verilator CMake package not found - RTL TBs not built")
+    else()
+        # prim_mult8_s: exhaustive 65536-product check (wrapper artifact 1
+        # vs artifact 4).
+        add_executable(tb_rtl_prim_mult8_s tb/prim_mult8_s/tb_prim_mult8_s.cpp)
+        target_link_libraries(tb_rtl_prim_mult8_s PRIVATE catch_main)
+        verilate(tb_rtl_prim_mult8_s
+                 SOURCES prim/prim_mult8_s.sv
+                 TOP_MODULE prim_mult8_s
+                 PREFIX Vprim_mult8_s
+                 VERILATOR_ARGS -Wall)
+        add_test(NAME rtl_tb_prim_mult8_s COMMAND tb_rtl_prim_mult8_s)
+
+        # pipe_delay: directed/random TB at a representative parameterization.
+        add_executable(tb_rtl_pipe_delay tb/pipe_delay/tb_pipe_delay.cpp)
+        target_link_libraries(tb_rtl_pipe_delay PRIVATE catch_main)
+        verilate(tb_rtl_pipe_delay
+                 SOURCES common/pipe_delay.sv
+                 TOP_MODULE pipe_delay
+                 PREFIX Vpipe_delay
+                 VERILATOR_ARGS -Wall -GWIDTH=8 -GDEPTH=4)
+        add_test(NAME rtl_tb_pipe_delay COMMAND tb_rtl_pipe_delay)
+
+        # tensor_array: oracle TB (gpu_sim execute_tmma_tile) + bound SVA,
+        # built twice for the rule-5 X-discipline double-run: any behavioral
+        # difference between --x-assign 0 and --x-assign unique is a bug.
+        rtl_read_filelist(TENSOR_ARRAY_FILES tensor_array.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_tensor_array_x${xmode})
+            add_executable(${_tb} tb/tensor_array/tb_tensor_array.cpp)
+            target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
+            verilate(${_tb}
+                     SOURCES ${TENSOR_ARRAY_FILES}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_array_sva.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_array_bind.sv
+                     TOP_MODULE tensor_array
+                     PREFIX Vtensor_array
+                     VERILATOR_ARGS -Wall --assert
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_tensor_array_x${xmode} COMMAND ${_tb})
+        endforeach()
+    endif()
+endif()

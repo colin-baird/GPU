@@ -66,3 +66,6 @@ dramsim3epoch.json
 /ab_comparison.log
 /build.log
 /workload_benchmarks.log
+
+# Quartus probe harvests (reports copied from the synthesis worker)
+/rtl/synth/probes/results/
