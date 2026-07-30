@@ -3,15 +3,19 @@
 // PE-to-PE across columns, partial sums hop down rows, nearest-neighbor
 // links only.
 //
-// DIVERGENCE (deliberate, user-approved 2026-07-29): this is the standard
+// TIMING (renegotiated 2026-07-30 — sim and spec now MATCH this unit; the
+// former S+48-vs-S+33 DIVERGENCE note is retired): this is the standard
 // systolic dataflow — activation-row entry to output-row commit is
-// 2*DIM = 32 cycles, and a tile completes at S + 3*DIM = S+48 (S = weight
-// stream start). The perf sim and spec §4.6.1 / Appendix B.1 still pin the
-// broadcast-style S + 2*DIM + 1 = S+33 (their arithmetic budgets zero
-// horizontal-traversal cycles); the renegotiation of spec, sim
-// compute_completion, and the reference traces is a pending user-owned pass
-// (kernel work in flight). Do NOT "fix" either side to match the other.
-// Steady-state throughput is identical in both formulations: 16-cycle tile
+// 2*DIM = 32 cycles here, and a tile completes at S + 3*DIM = S+48 (S =
+// weight stream start). The shipped machine additionally carries the
+// fit-proven 3-stage MAC pipeline (prim_mult8_s_p2 + fabric product
+// re-register), a rigid +3 feed-forward shift, so the ARCHITECTURAL numbers
+// pinned in spec §4.6.1 and modelled by the sim's
+// TensorUnit::compute_completion() are entry->commit = 35 and tile
+// completion = S+51. This module is the unpipelined baseline (LAT = 2*DIM);
+// the pipelined form lives in rtl/synth/probes/array_pipe/ pending adoption
+// into the shipped datapath.
+// Steady-state throughput is unaffected by any of it: 16-cycle tile
 // cadence, bubble-free back-to-back via the double-buffered weights.
 //
 // Boundary contract (the future tensor orchestrator drives this):

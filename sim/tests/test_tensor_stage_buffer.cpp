@@ -119,10 +119,11 @@ struct StageFixture {
 //   cycles 3..6:     grant committed -> the fill runs. Cold: no A tile is
 //                    resident, so 2 fetches for A + 2 for B = 4.
 //   cycle 7:         operands resident -> weight_start S = 7.
-//   cycle 7+33=40:   completion (S + 2*array_dim + 1, spec sec 4.6.1).
+//   cycle 7+51=58:   completion (S + array_dim + (2*array_dim +
+//                    mac_pipeline_depth), spec sec 4.6.1).
 // A model that started the stream without waiting for the fill would
-// complete at cycle 36 (S = 3); one that stalled the array mid-tile would
-// complete later than 40. Both are excluded by the exact assertion.
+// complete at cycle 54 (S = 3); one that stalled the array mid-tile would
+// complete later than 58. Both are excluded by the exact assertion.
 // ---------------------------------------------------------------------------
 TEST_CASE("TensorStageBuffer: a cold TMMA's weight stream starts only after its "
           "4-fetch fill completes",
@@ -130,7 +131,7 @@ TEST_CASE("TensorStageBuffer: a cold TMMA's weight stream starts only after its 
     StageFixture f;
     const auto completions = f.run_tmmas({{0x0000, 0x4000}});
     REQUIRE(completions.size() == 1);
-    CHECK(completions[0] == 40);
+    CHECK(completions[0] == 58);
 
     CHECK(f.stats.tensor_stage_fills == 1);
     CHECK(f.stats.tensor_stage_fetch_cycles == kColdFill);

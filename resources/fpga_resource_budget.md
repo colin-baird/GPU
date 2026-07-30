@@ -106,7 +106,7 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 | Wrapper | Instances | Mapping | DSP est. | Status |
 |---------|-----------|---------|----------|--------|
 | `prim_mult8_s` (signed 8×8→16, combinational) | 256 (one per `tensor_pe`) | inference template, `multstyle = "dsp", keep` (the `keep` is a load-bearing fusion barrier — see below) | 86–112 (fitter packs on demand) | **FIT-CONFIRMED 2026-07-30**: array fits 112/112 |
-| `prim_mult8_s_p2` (signed 8×8→16, 2-stage: operand + product registers, en-gated) | 0 shipped (256 in the `array_pipe` timing-recovery probe; adoption chained on the S+48 renegotiation) | inference template, `multstyle = "dsp"`, NO `keep` — the product register is the fusion barrier and maps into the DSP output register bank | same 86–112 (3×9×9 packing preserved with registered I/O) | **FIT-CONFIRMED 2026-07-30** via the `array_pipe` probe: 112/112 DSP, 0 M10K |
+| `prim_mult8_s_p2` (signed 8×8→16, 2-stage: operand + product registers, en-gated) | 0 shipped (256 in the `array_pipe` timing-recovery probe; adoption unblocked 2026-07-30 by the completed S+48 renegotiation) | inference template, `multstyle = "dsp"`, NO `keep` — the product register is the fusion barrier and maps into the DSP output register bank | same 86–112 (3×9×9 packing preserved with registered I/O) | **FIT-CONFIRMED 2026-07-30** via the `array_pipe` probe: 112/112 DSP, 0 M10K |
 
 **Probe results (Quartus Prime Lite 24.1std, 5CSEBA6U23I7, fit reports in
 `rtl/synth/probes/results/`, gitignored; numbers recorded here):**
@@ -164,8 +164,10 @@ the 6.667 ns SDC ⇒ ≈86 MHz at the slow corner. Two standing caveats:
   entry→commit 32 → 35; cadence/throughput unchanged — the pipeline is
   feed-forward, the 1-cycle psum row hop is untouched, verified against
   the sim oracle TB at kLat=35). Adopting it in the shipped array changes
-  the RTL-truth timing constants — chained on the pending S+48
-  renegotiation (`rtl/core/tensor_array.sv` DIVERGENCE note).
+  the RTL-truth timing constants. The S+48 renegotiation is now COMPLETE
+  (2026-07-30): spec §4.6.1 and the sim's `TensorUnit::compute_completion()`
+  pin entry→commit 35 / tile completion S+51 via the new
+  `tensor_mac_pipeline_depth` config knob, so adoption is unblocked.
 
 A second synthesis trap was caught and fixed by the same fit sequence:
 Quartus's auto shift-register replacement converted the deeper

@@ -93,5 +93,7 @@ untouched), so the constants shift rigidly: entry->commit 32 -> 35, tile
 completion S+48 -> S+51, cadence 16 and throughput unchanged. PROVEN by
 running the tensor_array oracle TB against the pipelined copy at kLat=35
 (rtl_tb_array_pipe_x0/xunique — same schedules, stall storms, randoms).
-Adoption in the shipped array is chained on the user-owned S+48/S+33
-renegotiation (tensor_array.sv DIVERGENCE note).
+The S+48/S+33 sim/spec renegotiation is COMPLETE (2026-07-30): spec sec
+4.6.1 and the sim now pin entry->commit 35 / tile completion S+51, matching
+this probe. Adoption of the pipelined PE into the shipped array is therefore
+UNBLOCKED and is the remaining RTL-side step.

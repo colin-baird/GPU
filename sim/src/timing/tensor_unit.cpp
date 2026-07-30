@@ -106,15 +106,32 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
 }
 
 // Derivation (spec sec 4.6.1's pinned timing constants, generalized to
-// array_dim_):
+// array_dim_ and mac_pipeline_depth_):
 //   TMMA:   weight stream = [S, S+array_dim-1] (array_dim cycles);
 //           activation stream = [S+1, S+array_dim] (array_dim cycles,
-//           starting 1 cycle after weight); last output row commits at
-//           (S+1)+(array_dim-1)+array_dim+1 = S + 2*array_dim + 1.
+//           starting 1 cycle after weight). Activation row i enters the west
+//           edge at S+1+i and its output row commits array_lat() cycles
+//           later, so the last row (i = array_dim-1) commits at
+//           (S + array_dim) + array_lat() = S + 3*array_dim + mac_pipe.
 //   TMEMLD/TMEMZ: single execute cycle S; completion fires at S+1.
+//
+// array_lat() is the standard column-flow systolic traversal: an activation
+// hops PE-to-PE across array_dim columns and its partial sum hops down
+// array_dim rows, one register per hop -- 2*array_dim -- plus the rigid
+// mac_pipeline_depth_ stages inside each PE's multiply path. The MAC pipe is
+// feed-forward and does not touch the psum hop, so it adds its depth ONCE,
+// not once per row (rtl/core/tensor_pe.sv, commit 92e4cb7).
+uint64_t TensorUnit::array_latency() const {
+    return 2 * array_dim_ + mac_pipeline_depth_;
+}
+
+uint64_t TensorUnit::tmma_completion_offset() const {
+    return array_dim_ + array_latency();
+}
+
 uint64_t TensorUnit::compute_completion(InstructionType type, uint64_t start) const {
     if (type == InstructionType::TMMA) {
-        return start + 2 * array_dim_ + 1;
+        return start + tmma_completion_offset();
     }
     // TMEM_LOAD / TMEM_ZERO.
     return start + 1;
@@ -127,7 +144,8 @@ uint64_t TensorUnit::compute_pipeline_earliest(InstructionType type, uint64_t no
     }
     const ScheduledEntry& last = scheduled_.current().back();
     if (last.type == InstructionType::TMMA) {
-        const uint64_t last_weight_start = last.completion_cycle - (2 * array_dim_ + 1);
+        const uint64_t last_weight_start =
+            last.completion_cycle - tmma_completion_offset();
         if (type == InstructionType::TMMA) {
             // Weight streams run back-to-back, feeding the double buffer
             // (bubble-free consecutive TMMAs).
@@ -192,10 +210,12 @@ uint32_t TensorUnit::compute_stage_slots_in_use(uint64_t now) const {
             continue;
         }
         // Streaming: weight [S, S+array_dim-1], activation [S+1, S+array_dim]
-        // out of the buffer, with completion = S + 2*array_dim + 1. The slot
-        // frees the cycle after the last activation row is consumed.
+        // out of the buffer. The slot frees the cycle after the last
+        // activation row is CONSUMED (S + array_dim) -- not when the tile
+        // completes: the in-array traversal and MAC pipeline hold no operand
+        // in the staging buffer.
         const uint64_t stream_end =
-            sched[i].completion_cycle - (array_dim_ + 1);
+            sched[i].completion_cycle - tmma_completion_offset() + array_dim_;
         if (now <= stream_end) ++used;
     }
     return used;

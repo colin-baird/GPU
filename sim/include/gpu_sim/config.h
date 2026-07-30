@@ -72,6 +72,21 @@ struct SimConfig {
     // Tensor core (weight-stationary systolic array, spec sec 2.2/4.6.1/7.1)
     // K = M = N = tensor_array_dim (fixed 16 in v1: square tiles only).
     uint32_t tensor_array_dim = 16;
+    // Extra pipeline stages inside each PE's multiply-accumulate path, beyond
+    // the single psum hop register the systolic dataflow itself requires
+    // (spec sec 4.6.1). This is a rigid feed-forward delay, NOT a per-PE
+    // compounding one: it shifts every output row commit by the same amount
+    // and leaves the tile cadence at tensor_array_dim cycles.
+    //
+    // Default 3 is the RTL's fit-proven MAC pipeline (rtl/prim/
+    // prim_mult8_s_p2.sv + the fabric product re-register): the 2-stage form
+    // missed the 150 MHz SDC by -0.243 ns on the slow corner and the third
+    // stage recovered +0.338 ns, closing all four corners at 112/112 DSPs.
+    // Setting 0 recovers the pre-RTL broadcast-style S + 2*dim + 1 arithmetic
+    // ONLY in combination with a non-standard dataflow; under the shipped
+    // standard column-flow array the floor is the 2*dim entry->commit
+    // traversal (see compute_completion()).
+    uint32_t tensor_mac_pipeline_depth = 3;
     // Tensor Memory (TMEM) row count. 32 banks (columns) x 32-bit x
     // tmem_rows; validate() rejects tmem_rows > 4096, the range spanned by
     // the 12-bit imm12 TMEM row index. Default 512 rows = 64 KB (32 banks x

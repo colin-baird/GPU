@@ -1,6 +1,6 @@
 // tensor_pe — one weight-stationary MAC processing element of the 16x16
 // systolic array (spec §2.2 / §4.6.1; unit top: tensor_array.sv, which
-// carries the timing DIVERGENCE note).
+// carries the unit-level timing note).
 //
 // PE(k,j) holds B[k][j] in two slots (the spec's double-buffered weights).
 // It consumes the west-edge activation combinationally, forwards it east one

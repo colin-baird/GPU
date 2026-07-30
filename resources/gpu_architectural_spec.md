@@ -595,15 +595,23 @@ What each of the former clauses became, and why only one survived:
 
 The performance model evaluates the rule in `analyze_stream_banks()` (a pure function shared with the functional model's issue-time check so the two cannot drift) and reports it through the `tensor_stream_*` counters.
 
-**Timing constants (pinned).** Let `a_start` be the cycle the activation stream begins (1 cycle after the weight stream begins). Activation row `i` enters the array at `a_start + i`; output row `i` commits to TMEM at `(a_start + i) + tensor_array_dim + 1`. From an idle array (`tensor_array_dim = 16`):
+**Timing constants (pinned).** Let `a_start` be the cycle the activation stream begins (1 cycle after the weight stream begins). Activation row `i` enters the array's west edge at `a_start + i`; output row `i` commits to TMEM at `(a_start + i) + L`, where the **in-array latency**
+
+```
+L = 2 * tensor_array_dim + tensor_mac_pipeline_depth
+```
+
+is the standard column-to-column systolic traversal — an activation hops PE-to-PE across `tensor_array_dim` columns while its partial sum hops down `tensor_array_dim` rows, one register per hop — plus the `tensor_mac_pipeline_depth` registers inside each PE's multiply path. The MAC pipeline is **feed-forward and does not sit in the partial-sum hop**, so it adds its depth **once** to the whole array, not once per row: latency is `+P` rigid, never `+P·dim` compounding. From an idle array (`tensor_array_dim = 16`, `tensor_mac_pipeline_depth = 3`, so `L = 35`):
 
 ```
 cycle  0–15 : weight stream (16 rows, one per cycle)
 cycle  1–16 : activation stream (16 rows, one per cycle; a_start = 1)
-cycle    33 : last output row (row 15) commits: (1 + 15) + 16 + 1 = 33
+cycle    51 : last output row (row 15) commits: (1 + 15) + 35 = 51
 ```
 
-So first-tile fill to first completion is **33 cycles** from idle. In **steady state**, back-to-back `TMMA`s complete one every `tensor_array_dim` = **16 cycles** (the weight-stream period), sustaining the full **256 MAC/cyc** (512 int-ops/cyc) array throughput.
+So first-tile fill to first completion is **51 cycles** from idle. In **steady state**, back-to-back `TMMA`s complete one every `tensor_array_dim` = **16 cycles** (the weight-stream period), sustaining the full **256 MAC/cyc** (512 int-ops/cyc) array throughput. **Latency and throughput are independent here**: `L` sets only the pipeline fill/drain cost at the ends of a run of tiles, and the double-buffered weights keep the cadence bubble-free regardless of `L`.
+
+**Provenance of the constants.** Both terms of `L` are RTL-measured, not estimated. An earlier revision of this section pinned `(a_start + i) + tensor_array_dim + 1` (= 33 from idle), which implicitly assumed a **broadcast**-style array whose activations reach every column in the same cycle — zero horizontal-traversal cost. The shipped datapath (`rtl/core/tensor_array.sv`) is the standard nearest-neighbor column-flow array, which costs the full `2 * tensor_array_dim`; and closing 150 MHz on the Cyclone V target required a **3-stage** MAC (`rtl/prim/prim_mult8_s_p2.sv` plus a fabric product re-register), the 2-stage form missing the SDC by −0.243 ns on the slow corner. `tensor_mac_pipeline_depth` is a `SimConfig` knob so a future re-timing is a config change rather than a model edit.
 
 **`TMEMLD`/`TMEMZ`: strictly ordered, no overlap (v1 simplification).** Unlike `TMMA`, `TMEMLD` and `TMEMZ` do not pipeline against neighboring FIFO entries: a `TMEMLD`/`TMEMZ` starts only after **every** prior FIFO op has fully completed — its single execute cycle may land **on** the cycle the prior op's completion fires (the same "cycle after execute == completion cycle" identity used below, applied symmetrically: a `TMEMZ` following a `TMMA` completing at cycle `C` executes at `C` and completes at `C+1`) — and the FIFO op immediately after it (of any kind) starts only once it has completed. This creates bubbles when a `TMEMLD`/`TMEMZ` is interleaved between `TMMA`s — an accepted Phase-1 simplification (see §10). Their own timing:
 - **`TMEMLD`** is a single full-bandwidth 32-word SMEM burst: 1 SMEM cycle to read, and the TMEM row write commits (completion fires) the cycle after.

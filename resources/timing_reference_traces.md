@@ -738,18 +738,29 @@ choice, not as a measurement.
 
 Let `S` be the cycle the weight stream begins (idle array — no scheduled
 entry ahead of it). §4.6.1's pinned formulas (`a_start = S+1`,
-`array_dim = 16`):
+`array_dim = 16`, in-array latency
+`L = 2·array_dim + mac_pipeline_depth = 35`):
 
 ```
 weight stream:      S    .. S+15    (16 cycles, one row/cycle)
 activation stream:   S+1 .. S+16    (16 cycles, one row/cycle; a_start = S+1)
-completion (last output row, i=15): (S+1+15) + 16 + 1 = S + 33
+completion (last output row, i=15): (S+1+15) + 35 = S + 51
 ```
 
 Setting `S = 0` reproduces the spec's own worked idle-array example verbatim
-(weight 0–15, activation 1–16, completion 33) — a sanity check that this is
+(weight 0–15, activation 1–16, completion 51) — a sanity check that this is
 just §4.6.1's identity restated symbolically, independent of how `S` itself
 is reached upstream (that's E-follow-on below).
+
+**Re-derivation note (2026-07-30).** This scenario previously read
+`completion = S + 33` from the older §4.6.1, which zeroed the horizontal
+traversal (a broadcast array) and carried no MAC pipeline. Both terms are now
+RTL-measured facts rather than modelling choices, so `L` moved 17 → 35. The
+change is a **pure additive shift on the completion cycle**: every hop of the
+concrete instantiation below, and every relative identity in E2/E3, is
+untouched. Per this document's clean-room discipline, that makes this a
+re-derivation against a changed spec, not independent evidence for the new
+constant — the constant's evidence is the RTL fit, cited in §4.6.1.
 
 **Concrete instantiation (ties `S` to a full-pipeline issue cycle).** Seven
 hops, each tied to a spec sentence; the two the prose does not pin are
@@ -808,25 +819,25 @@ X = 5        SMEM grant requested (fill pending, read ports free)  [FLAG E-a]
 S = 11       weight-stream start (both operands resident)
 11 .. 26     weight stream
 12 .. 27     activation stream (a_start = S+1)
-44           completion: S + 33
+62           completion: S + 51
 ```
 
-So `S = T + 8` and completion `= T + 41 = 44`. The staging buffer costs this
+So `S = T + 8` and completion `= T + 59 = 62`. The staging buffer costs this
 scenario exactly the cold pair's **4 fetch cycles** against the pre-buffer
-chain (`S = T + 4`, completion 40); no other term in the identity moves.
+chain (`S = T + 4`, completion 58); no other term in the identity moves.
 The completion cycle pins the composite `accept → first fetch = 2` and
 `last fetch → S = 1`, not the internal split flags E-a and E-b argue over
 (§ Group E preamble).
 
 *Corollary (not an observable of this program).* An A-reuse hit halves the
 fill to 2 fetches (§4.6.1), which would move a cold-array op's start to
-`S = 9` and its completion to 42. A single-`TMMA` program can never hit it
+`S = 9` and its completion to 60. A single-`TMMA` program can never hit it
 (nothing is resident at launch), and a second `TMMA` is governed by E2's
 back-to-back weight-stream cadence rather than by its own fill, so this is
 recorded as arithmetic, not as a claim.
 
 **Observable:** the `TMMA`'s completion cycle — the cycle `tensor_mma_count`
-increments — is **44** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
+increments — is **62** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
 single-warp launch.
 
 ### E2 — Back-to-back TMMA pair: steady-state +16 *(exact, relative)*
@@ -838,7 +849,7 @@ independent of the E1 accept/grant chain above):
 
 ```
 S₂ = S₁ + 16
-completion₂ = S₂ + 33 = (S₁ + 33) + 16 = completion₁ + 16
+completion₂ = S₂ + 51 = (S₁ + 51) + 16 = completion₁ + 16
 ```
 
 **Observable:** the second `TMMA`'s completion is exactly 16 cycles after the

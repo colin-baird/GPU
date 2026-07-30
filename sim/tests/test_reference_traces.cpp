@@ -596,7 +596,8 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     // cycles; this is a COLD start so the A tile is not resident and both
     // operands are fetched) -> operands resident, weight-stream start S = 11
     // (sec 4.6.1's start gate: the stream begins only once both operands are
-    // fully resident) -> completion = S + 2*array_dim + 1 = S+33 = 44
+    // fully resident) -> completion = S + array_dim + (2*array_dim +
+    // mac_pipeline_depth) = S+51 = 62
     // (sec 4.6.1's pinned formula, array_dim=16). FLAGGED (see the
     // reference doc's Ambiguities): the exact accept->grant->fill-start
     // hop count (two registered hops vs. one) is the one link in this
@@ -604,7 +605,7 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     auto c = tmma_completion_cycle({TMMA_LO(0, 0, 5), TWAIT(), ECALL()}, 1, 0);
     REQUIRE(c.has_value());
     CAPTURE(*c);
-    CHECK(*c == 44);
+    CHECK(*c == 62);
 }
 
 TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-3'): "

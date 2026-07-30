@@ -16,7 +16,9 @@
 // re-skew and no psum delay registers — the only architectural constant
 // that moves is tile completion, S+48 -> S+48+P (S+51 at P=3).
 // If this probe closes timing, this structure folds into tensor_pe under
-// the user-owned S+48/S+33 renegotiation (tensor_array.sv DIVERGENCE note).
+// the S+48/S+33 renegotiation, COMPLETED 2026-07-30: spec sec 4.6.1 and the
+// sim's TensorUnit::compute_completion() now pin S+51, so adoption of this
+// pipelined form into the shipped array is UNBLOCKED (not yet performed).
 module synth_probe_tensor_pe_pipe (
     input  logic                                       clk,
     input  logic                                       rst_n,

@@ -133,8 +133,9 @@ public:
     // pure observation and feeds nothing back into scheduling.
     TensorUnit(uint32_t array_dim, uint32_t fifo_depth, Stats& stats,
                uint32_t num_banks, uint32_t stage_pair_slots = 2,
-               bool stage_a_reuse = true)
-        : array_dim_(array_dim), fifo_depth_(fifo_depth), stats_(stats),
+               bool stage_a_reuse = true, uint32_t mac_pipeline_depth = 3)
+        : array_dim_(array_dim), mac_pipeline_depth_(mac_pipeline_depth),
+          fifo_depth_(fifo_depth), stats_(stats),
           num_banks_(num_banks), stage_pair_slots_(stage_pair_slots),
           stage_a_reuse_(stage_a_reuse) {
         register_state(&fifo_, &scheduled_, &filled_, &fifo_pushes_total_,
@@ -305,6 +306,13 @@ private:
     uint64_t compute_pipeline_earliest(InstructionType type, uint64_t now) const;
     // Completion cycle for an op of `type` whose start event is `start`.
     uint64_t compute_completion(InstructionType type, uint64_t start) const;
+    // In-array latency from an activation row entering the west edge to its
+    // output row committing: the 2*array_dim nearest-neighbor hops of the
+    // standard column-flow dataflow plus the rigid per-PE MAC pipeline depth.
+    uint64_t array_latency() const;
+    // TMMA completion offset from its weight-stream start S (the single
+    // constant every back-derivation of S from a completion cycle uses).
+    uint64_t tmma_completion_offset() const;
     // True if the streamer needs the scratchpad read ports at logical cycle
     // `now`. Drives the ownership request (spec sec 5.7). With the operand
     // staging buffer the window is the FILL window, not the stream window:
@@ -334,6 +342,7 @@ private:
     bool compute_stage_fill_startable(uint64_t now) const;
 
     uint32_t array_dim_;   // config (tensor_array_dim)
+    uint32_t mac_pipeline_depth_;  // config (tensor_mac_pipeline_depth)
     uint32_t fifo_depth_;  // config (tensor_fifo_depth)
     Stats& stats_;         // back-pointer
     uint32_t num_banks_;   // config (shared_mem_banks); fill width + bank model

@@ -3,7 +3,8 @@
 // fabric product re-register), for the 150 MHz timing-recovery fit probe.
 // Synthesis-only; NOT a shipped unit — if the probe closes timing, the
 // pipeline folds into tensor_pe/tensor_array under the user-owned
-// S+48/S+33 renegotiation (tensor_array.sv DIVERGENCE note), and this copy
+// S+48/S+33 renegotiation -- COMPLETED 2026-07-30, sim and spec now pin
+// S+51 (tensor_array.sv timing note) -- and this copy
 // is deleted.
 //
 // Identical to tensor_array except: the PE instance, and LAT = 2*DIM + 3
