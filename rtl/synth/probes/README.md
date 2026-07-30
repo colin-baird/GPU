@@ -35,3 +35,23 @@ geometry estimates in `/resources/fpga_resource_budget.md`
 Escalation: a P1/P2 result of 2-per-block means the 256-MAC array needs
 128 DSP blocks on a 112-block device — a user decision (explicit 3-pack
 IP wrapper, or fabric spill), not something to absorb silently.
+
+## pe_pack bisection (2026-07-30 findings)
+
+`pe_pack/synth_probe_pe_pack.sv` reproduces the tensor_pe operand
+structure flat, with `MUX_B` / `ADD_OUT` parameters
+(`quartus_sh -t setup.tcl <N> <MUX_B> <ADD_OUT>`, revision
+`pe_pack_n<N>m<M>a<A>`). Results at N=256: full structure and add-only
+FAIL exactly like the real array (fitter stops at 2-per-block); mux-only
+FITS 112/112. **The product→32-bit-add fusion is what disqualifies cells
+from the three-9x9 mode.** `MAX_BALANCING_DSP_BLOCKS` (the
+`submit_mult_pack.sh <N> [cap]` option) is a measured no-op. Map-stage
+never packs — the FITTER packs, and only just enough to fit; expect
+denser (toward 86) only when other DSP consumers add pressure.
+
+Candidate fix pending verification (job `rtl-pe-pack-n256m1a1keep`,
+SYNTH-PENDING): `(* keep *)` on the wrapper's product wire as a fusion
+barrier. Do not add the attribute to `prim_mult8_s.sv` until that
+assertion runs green. Timing (slack) is no longer asserted by any
+expected.json — the 150 MHz target is waived for now (user decision
+2026-07-30); the harvested slack number still gets recorded.

@@ -1,5 +1,9 @@
 {
-  "dsp": {"le": 112, "expect": 86},
-  "m10k": {"eq": 0},
-  "worst_setup_slack_ns": {"ge": 0}
+  "dsp": {
+    "le": 112,
+    "expect": 86
+  },
+  "m10k": {
+    "eq": 0
+  }
 }

@@ -53,6 +53,8 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME tensor_array TOP tensor_array FLIST tensor_array.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
+    add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
+                 FLIST synth_probe_pe_pack.f)
 endif()
 
 # ---- Verilated unit TBs (L1) ----------------------------------------------

@@ -117,20 +117,36 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 | P3 (256, standalone) | **fits: 112/112 DSP** (avg 2.29/block ⇒ some blocks hold 3), slack −6.3 ns | >2-per-block packing exists under resource pressure, at 100 % DSP with zero left for multiply unit/SFU |
 | P4 (`tensor_array`, the real structure) | **DOES NOT FIT**: synthesis maps 256 mults → **128 blocks (2/block)**, fitter cannot place 16 of them (112 available) | in the array's operand structure the fitter achieves only 2-per-block; the 86-block geometry estimate is refuted in context |
 
-**Open decision (user's):** the fallback ladder is (a) an explicit 3-pack
-prim wrapper (`altera_mult_add` 9×9×3 — the next probe: does the *mode*
-support three independent operand pairs, or was P3's 3-packing an artifact
-of its shared-shift-register operands?), (b) fabric spill for the residue
-(e.g. 224 mults in 112 blocks + 32 fabric multipliers ≈ 1–1.2 K ALMs — DSP
-still 100 %), or (c) array/geometry rethink. Separately, the **150 MHz
-target is at risk** on the unregistered-DSP MAC path (P1's −0.99 ns is the
-cleanest signal); fixes (DSP I/O registers, a second MAC pipeline stage)
-add a cycle to the PE hop and change the RTL-truth timing constants — a
-user decision chained on the pending S+48 renegotiation
-(`rtl/core/tensor_array.sv` DIVERGENCE note). The `tensor_array` datapath
-additionally costs ~20 K fabric FF + 256 32-bit fabric adders (P3's
-standalone ALM count for 256 mult harnesses was 1,716; no array-level ALM
-number exists until a fit succeeds) and **0 M10K** (confirmed by P1–P3).
+**Bisection (2026-07-30, `rtl/synth/probes/pe_pack/`): the 32-bit adder on
+the product is what blocks 3-packing.** The pe_pack probe reproduces the
+PE operand structure flat: full structure (mux-b + product→32-bit-add) →
+**fails exactly like the array** (fitter places 224 cells = pure 2/block,
+32 unplaceable); **mux-only → fits 112/112** (the weight-slot mux is
+innocent); **add-only → fails**. Reading: the fitter fuses `mult + add`
+cells toward the DSP's adder/accumulator structures, which disqualifies
+them from the three-9×9 mode; pure-mult cells 3-pack fine under resource
+pressure. Also established: `MAX_BALANCING_DSP_BLOCKS` is a no-op for
+these cells (identical results with the cap set), and map-stage does no
+packing at all — **the fitter is the packer**, and it packs just enough
+to fit, not maximally (so 112-under-pressure today, denser only when
+other DSP consumers exist).
+
+**Candidate fix (pending verification — SYNTH-PENDING):** a `(* keep *)`
+synthesis barrier on `prim_mult8_s`'s product wire, preventing the
+downstream add from fusing into the DSP cell. The verification job
+(`rtl-pe-pack-n256m1a1keep`) is queued but the worker VM degraded
+mid-campaign (quartus_map wedges at ~8 % CPU with no output, persisting
+across a VM reboot — host-side issue); the wrapper keeps its current
+mapping until the assertion runs green (wrapper rule: artifacts ship with
+their fit assertion). Separately, the **150 MHz target is waived for now
+(user decision 2026-07-30)** — probes no longer assert slack; the number
+is still harvested and recorded. The unregistered-DSP MAC path misses
+6.67 ns by ~1 ns at N=3 (fixes would add a PE pipeline stage and change
+the RTL-truth timing constants — chained on the pending S+48
+renegotiation, `rtl/core/tensor_array.sv` DIVERGENCE note). The
+`tensor_array` datapath additionally costs ~20 K fabric FF + 256 32-bit
+fabric adders and **0 M10K** (confirmed by P1–P3); no array-level ALM
+number exists until a fit succeeds.
 
 ## Headroom
 
