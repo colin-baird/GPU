@@ -6,6 +6,9 @@ set rev tensor_array
 project_new $rev -overwrite
 set_global_assignment -name FAMILY "Cyclone V"
 set_global_assignment -name DEVICE 5CSEBA6U23I7
+# MANDATORY on this worker: parallel compile's --ipc_mode helpers deadlock under
+# Rosetta (quartus_map hangs). See resources/quartus_synthesis_worker.md rule 1.
+set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 set_global_assignment -name TOP_LEVEL_ENTITY tensor_array
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_mult8_s.sv

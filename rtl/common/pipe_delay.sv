@@ -26,6 +26,13 @@ module pipe_delay #(
         /* verilator lint_on UNUSEDSIGNAL */
         always_comb unused_clk_en = clk ^ en;
     end else begin : g_pipe
+        // Pin the delay line to fabric FFs (fit-verified 2026-07-30):
+        // Quartus's auto shift-register replacement otherwise converts the
+        // deeper instances into altshift_taps/altsyncram RAM — inferred RAM
+        // outside rtl/prim/, a contract rule-2 violation (the tensor_array
+        // fit measured 15 M10K of it). Verilator/yosys ignore the vendor
+        // attribute.
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *)
         logic [WIDTH-1:0] stage_q [DEPTH];
         always_ff @(posedge clk) begin
             if (en) begin

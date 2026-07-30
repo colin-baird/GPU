@@ -12,6 +12,9 @@ set rev pe_pack_n${n}m${muxb}a${addout}
 project_new $rev -overwrite
 set_global_assignment -name FAMILY "Cyclone V"
 set_global_assignment -name DEVICE 5CSEBA6U23I7
+# MANDATORY on this worker: parallel compile's --ipc_mode helpers deadlock under
+# Rosetta (quartus_map hangs). See resources/quartus_synthesis_worker.md rule 1.
+set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_pe_pack
 set_global_assignment -name SYSTEMVERILOG_FILE prim_mult8_s.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_pe_pack.sv

@@ -49,9 +49,13 @@ from the three-9x9 mode.** `MAX_BALANCING_DSP_BLOCKS` (the
 never packs — the FITTER packs, and only just enough to fit; expect
 denser (toward 86) only when other DSP consumers add pressure.
 
-Candidate fix pending verification (job `rtl-pe-pack-n256m1a1keep`,
-SYNTH-PENDING): `(* keep *)` on the wrapper's product wire as a fusion
-barrier. Do not add the attribute to `prim_mult8_s.sv` until that
-assertion runs green. Timing (slack) is no longer asserted by any
-expected.json — the 150 MHz target is waived for now (user decision
-2026-07-30); the harvested slack number still gets recorded.
+RESOLVED: `(* keep *)` on the wrapper's product wire (fusion barrier)
+verified green on the full-structure probe (`expected_n256m1a1.json`:
+112/112) and shipped in `prim_mult8_s.sv`. The real `tensor_array` fit
+then passed (112 DSP / 0 M10K / 7,986 ALM / slack −4.98 ns) after a
+second fix: `pipe_delay` pins its delay lines to fabric FFs
+(`AUTO_SHIFT_REGISTER_RECOGNITION OFF`) because auto shift-register
+replacement had inferred 15 M10K of `altshift_taps` RAM — a rule-2
+violation. Timing (slack) is not asserted by any expected.json — the
+150 MHz target is waived for now (user decision 2026-07-30); the
+harvested slack number still gets recorded.

@@ -64,9 +64,9 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** matmul_shared_cc_bench has no fused-mode path — a pre-existing gap shared with the egret fused-shadow variants; a fused-capable bench mode is a test-author item.
 - **Test priority:** low (Phase 3 landed: `gpt2_prefill_cc_real` now runs the fused wspec ELFs at real K=768 by default when weights are present; the gap remains only for weightless CI checkouts)
 
-### RTL tensor_array: DSP packing REFUTED + 150 MHz at risk — resolution pending user decision
-- **Date:** 2026-07-29 (probes P1–P4 harvested same day; this replaces the two SYNTH-PENDING entries)
-- **Commit:** (this change — first RTL changeset)
-- **What changed:** `rtl/prim/prim_mult8_s.sv` + `rtl/core/tensor_array.sv` landed with fit probes. Results (recorded in `fpga_resource_budget.md` § wrapper ledger): the real array maps 256 mults → 128 DSP blocks (2/block) and **does not fit** the 112-block device (16 unplaceable); the standalone 256-mult probe DID fit 112/112 (some 3-packing exists under pressure); the unregistered-DSP MAC path misses 150 MHz by ~1 ns at N=3.
-- **Why untested:** the L4 rung cannot pass until the packing resolution. UPDATE 2026-07-30: the pe_pack bisection identified the mechanism — the product->32-bit-add fusion disqualifies cells from 3-packing (mux-only fits 112/112; add-only fails; MAX_BALANCING_DSP_BLOCKS is a no-op). Candidate fix = `(* keep *)` barrier on the wrapper's product wire; its verification job (`rtl-pe-pack-n256m1a1keep`) is SYNTH-PENDING — the worker VM degraded mid-campaign (quartus_map wedges at ~8% CPU, persists across VM reboot; host-side, needs owner attention). The wrapper keeps its current mapping until the assertion runs green. 150 MHz is waived for now (user decision 2026-07-30; slack recorded, not asserted). L0-L1 remain green.
-- **Test priority:** high (blocks any further tensor-path RTL)
+### RTL tensor_array: 150 MHz waived; DSP-headroom re-check owed when multiply unit/SFU land
+- **Date:** 2026-07-30 (packing RESOLVED — closes the 2026-07-29 refutation entry)
+- **Commit:** (this change)
+- **What changed:** L4 fit is now green: `(* keep *)` fusion barrier in `prim_mult8_s` restores 3-packability (array fits 112/112 DSP), `pipe_delay` FF-pinning removes 15 M10K of rule-2-violating inferred `altshift_taps` RAM. Final numbers in `fpga_resource_budget.md` § wrapper ledger (7,986 ALM / 19,848 FF / 0 M10K / slack −4.98 ns).
+- **Why untested:** two accepted-open items, both user-owned: (1) 150 MHz is waived (slack −4.98 ns ⇒ ≈86 MHz slow-corner; recovery = MAC pipelining, chained on the pending S+48 sim/spec renegotiation); (2) the fit is 112/112 — zero DSP headroom until the scalar multiply unit + SFU exist to pressure the fitter toward the proven 86-block floor; a combined fit must re-confirm then.
+- **Test priority:** medium (re-check at multiply-unit/SFU bring-up; timing at the renegotiation)

@@ -105,7 +105,7 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 
 | Wrapper | Instances | Mapping | DSP est. | Status |
 |---------|-----------|---------|----------|--------|
-| `prim_mult8_s` (signed 8×8→16, combinational) | 256 (one per `tensor_pe`) | inference template, `multstyle = "dsp"` | ceil(256/3) = 86 assumed | **FIT-REFUTED 2026-07-29** — see below |
+| `prim_mult8_s` (signed 8×8→16, combinational) | 256 (one per `tensor_pe`) | inference template, `multstyle = "dsp", keep` (the `keep` is a load-bearing fusion barrier — see below) | 86–112 (fitter packs on demand) | **FIT-CONFIRMED 2026-07-30**: array fits 112/112 |
 
 **Probe results (Quartus Prime Lite 24.1std, 5CSEBA6U23I7, fit reports in
 `rtl/synth/probes/results/`, gitignored; numbers recorded here):**
@@ -131,22 +131,32 @@ packing at all — **the fitter is the packer**, and it packs just enough
 to fit, not maximally (so 112-under-pressure today, denser only when
 other DSP consumers exist).
 
-**Candidate fix (pending verification — SYNTH-PENDING):** a `(* keep *)`
-synthesis barrier on `prim_mult8_s`'s product wire, preventing the
-downstream add from fusing into the DSP cell. The verification job
-(`rtl-pe-pack-n256m1a1keep`) is queued but the worker VM degraded
-mid-campaign (quartus_map wedges at ~8 % CPU with no output, persisting
-across a VM reboot — host-side issue); the wrapper keeps its current
-mapping until the assertion runs green (wrapper rule: artifacts ship with
-their fit assertion). Separately, the **150 MHz target is waived for now
-(user decision 2026-07-30)** — probes no longer assert slack; the number
-is still harvested and recorded. The unregistered-DSP MAC path misses
-6.67 ns by ~1 ns at N=3 (fixes would add a PE pipeline stage and change
-the RTL-truth timing constants — chained on the pending S+48
-renegotiation, `rtl/core/tensor_array.sv` DIVERGENCE note). The
-`tensor_array` datapath additionally costs ~20 K fabric FF + 256 32-bit
-fabric adders and **0 M10K** (confirmed by P1–P3); no array-level ALM
-number exists until a fit succeeds.
+**RESOLVED 2026-07-30 — the fix is a `(* keep *)` synthesis barrier on
+`prim_mult8_s`'s product wire**, preventing the downstream add from fusing
+into the DSP cell (verified first on the pe_pack full-structure probe:
+fits 112/112 where it previously left 32 cells unplaceable). **Final
+`tensor_array` fit (Quartus Prime Lite 24.1std, 5CSEBA6U23I7, fitter
+Successful): 112/112 DSP, 0 M10K, 7,986 ALMs, 19,848 registers** (matches
+the ~20 K FF geometry inventory), worst setup slack **−4.98 ns** against
+the 6.667 ns SDC ⇒ ≈86 MHz at the slow corner. Two standing caveats:
+
+- The fitter packs *just enough to fit* — 112/112 today means **zero DSP
+  headroom for the scalar multiply unit (~16 blocks) and SFU lanes** until
+  those exist and add pressure; the 3-pack capacity (floor 86 blocks) is
+  proven, so the expectation is the fitter compresses the array further
+  when they land — to be re-confirmed by a combined fit at that point.
+- **150 MHz is waived (user decision 2026-07-30)**: probes record slack
+  but do not assert it. Recovering timing later means DSP I/O registers /
+  a MAC pipeline stage, which changes the RTL-truth timing constants —
+  chained on the pending S+48 renegotiation
+  (`rtl/core/tensor_array.sv` DIVERGENCE note).
+
+A second synthesis trap was caught and fixed by the same fit sequence:
+Quartus's auto shift-register replacement converted the deeper
+`pipe_delay` skew/de-skew chains into `altshift_taps`/`altsyncram` RAM
+(15 M10K of inferred RAM outside `rtl/prim/` — a rule-2 violation);
+`pipe_delay` now pins its delay line to fabric FFs with an
+`altera_attribute` (`AUTO_SHIFT_REGISTER_RECOGNITION OFF`).
 
 ## Headroom
 

@@ -25,7 +25,14 @@ module prim_mult8_s (
 
     // Attribute sits on the declaration, not the assign: the yosys frontend
     // rejects statement attributes (multi-frontend subset rule).
-    (* multstyle = "dsp" *)
+    //
+    // "keep" is load-bearing (fit-verified 2026-07-30, pe_pack probe): it
+    // is a synthesis barrier that stops a downstream add from fusing into
+    // the DSP cell. A fused mult+add cell is disqualified from the Cyclone
+    // V three-9x9 packing mode and caps at 2-per-block (256 MACs -> 128
+    // blocks, unplaceable on the 112-block device); with the barrier the
+    // full PE structure packs to 112/112 like a pure multiplier.
+    (* multstyle = "dsp", keep *)
     logic signed [15:0] p_dsp;
     assign p_dsp = a * b;
     assign p = p_dsp;
