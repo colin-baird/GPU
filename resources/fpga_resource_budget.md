@@ -106,6 +106,7 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 | Wrapper | Instances | Mapping | DSP est. | Status |
 |---------|-----------|---------|----------|--------|
 | `prim_mult8_s` (signed 8×8→16, combinational) | 256 (one per `tensor_pe`) | inference template, `multstyle = "dsp", keep` (the `keep` is a load-bearing fusion barrier — see below) | 86–112 (fitter packs on demand) | **FIT-CONFIRMED 2026-07-30**: array fits 112/112 |
+| `prim_mult8_s_p2` (signed 8×8→16, 2-stage: operand + product registers, en-gated) | 0 shipped (256 in the `array_pipe` timing-recovery probe; adoption chained on the S+48 renegotiation) | inference template, `multstyle = "dsp"`, NO `keep` — the product register is the fusion barrier and maps into the DSP output register bank | same 86–112 (3×9×9 packing preserved with registered I/O) | **FIT-CONFIRMED 2026-07-30** via the `array_pipe` probe: 112/112 DSP, 0 M10K |
 
 **Probe results (Quartus Prime Lite 24.1std, 5CSEBA6U23I7, fit reports in
 `rtl/synth/probes/results/`, gitignored; numbers recorded here):**
@@ -145,11 +146,26 @@ the 6.667 ns SDC ⇒ ≈86 MHz at the slow corner. Two standing caveats:
   those exist and add pressure; the 3-pack capacity (floor 86 blocks) is
   proven, so the expectation is the fitter compresses the array further
   when they land — to be re-confirmed by a combined fit at that point.
-- **150 MHz is waived (user decision 2026-07-30)**: probes record slack
-  but do not assert it. Recovering timing later means DSP I/O registers /
-  a MAC pipeline stage, which changes the RTL-truth timing constants —
-  chained on the pending S+48 renegotiation
-  (`rtl/core/tensor_array.sv` DIVERGENCE note).
+- **150 MHz is waived (user decision 2026-07-30)** for the shipped
+  combinational-MAC array: probes record slack but do not assert it.
+  **The recovery recipe is now fit-proven** (2026-07-30, the
+  `rtl/synth/probes/array_pipe/` probe — a synthesis-only copy of the
+  array with a 3-stage MAC pipeline): DSP input registers + DSP output
+  register (`prim_mult8_s_p2`, both free inside the block) + one fabric
+  product re-register before the 32-bit add close timing at **+0.338 ns
+  worst-corner setup slack (all four corners met, hold included)** at
+  112/112 DSP / 0 M10K / 8,576 ALMs / 26,138 registers. The 2-stage
+  variant (no fabric re-register) measures −0.243 ns (≈145 MHz): the
+  DSP→LAB product route (~2.7 ns worst under 3-per-block sharing) plus
+  ~1.0 ns DSP-vs-LAB clock skew and the carry chain do not fit one cycle,
+  and fitter effort does not reliably recover it (−0.400 at HIGH
+  PERFORMANCE EFFORT). Cost of the 3-stage form: +~4.1 K registers,
+  +~1.0 K ALMs, and P=3 cycles of tile latency (completion S+48 → S+51,
+  entry→commit 32 → 35; cadence/throughput unchanged — the pipeline is
+  feed-forward, the 1-cycle psum row hop is untouched, verified against
+  the sim oracle TB at kLat=35). Adopting it in the shipped array changes
+  the RTL-truth timing constants — chained on the pending S+48
+  renegotiation (`rtl/core/tensor_array.sv` DIVERGENCE note).
 
 A second synthesis trap was caught and fixed by the same fit sequence:
 Quartus's auto shift-register replacement converted the deeper

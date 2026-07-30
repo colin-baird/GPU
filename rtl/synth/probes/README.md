@@ -16,6 +16,7 @@ guarantee. A submitted-but-unharvested (or unsubmittable) job gets a
 | P2 | N=48 | `rtl-mult-pack-n48` | `expected_n48.json`: DSP == 16 | packing holds at scale, no fabric spill |
 | P3 | N=256 | `rtl-mult-pack-n256` | `expected_n256.json`: DSP == 86 | the full array's multiplier population |
 | P4 | `tensor_array` | `rtl-tensor-array` | `tensor_array/expected.json`: DSP <= 112 (expect 86), M10K == 0, setup slack >= 0 | in-context DSP count, the ALM truth for the 256 fabric adders + ~20K FF, Fmax at 150 MHz |
+| P5 | `synth_probe_tensor_array_pipe` | `rtl-array-pipe` | `array_pipe/expected.json`: DSP <= 112, M10K == 0, setup slack >= 0 | does the 3-stage MAC pipeline (prim_mult8_s_p2 DSP in/out registers + fabric product re-register) close 150 MHz with 3x9x9 packing preserved? |
 
 ## Flow
 
@@ -65,3 +66,32 @@ replacement had inferred 15 M10K of `altshift_taps` RAM — a rule-2
 violation. Timing (slack) is not asserted by any expected.json — the
 150 MHz target is waived for now (user decision 2026-07-30); the
 harvested slack number still gets recorded.
+
+## array_pipe timing recovery (2026-07-30 findings)
+
+The tensor_array path report (report_paths.tcl) showed 100% of the worst
+5000 pairs ending at psum_q: the single-cycle slot-mux -> shared-DSP
+multiply -> 32-bit fabric add path (11.3 ns at slow -40C; -4.98 ns slack).
+`array_pipe/` is a synthesis-only copy of the real array with a pipelined
+PE, iterated against fits:
+
+- **2-stage** (prim_mult8_s_p2: DSP input + output registers): -0.243 ns
+  (~145 MHz), 112/112 DSP, 0 M10K — packing survives registered DSP I/O,
+  and the product register replaces the `keep` barrier. Residual path:
+  DSP out-reg -> ~2.7 ns route to a far-placed adder LAB (3-per-block
+  sharing scatters PE fabric) + ~1.0 ns DSP-vs-LAB clock skew + carry
+  chain. OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT" measured WORSE
+  (-0.400) — not a placement-effort problem.
+- **3-stage** (adds a 16-bit fabric product re-register before the add):
+  **+0.338 ns worst-corner setup, all four corners met incl. hold** —
+  150 MHz CLOSED. 112/112 DSP, 0 M10K, 8,576 ALM, 26,138 registers
+  (+4.1K FF vs 2-stage). New critical path is the isolation stage itself
+  (p_q -> prod_r_q, 5.13 ns + 1.03 skew), as intended.
+
+Latency: P=3 pipeline is feed-forward (the 1-cycle psum row hop is
+untouched), so the constants shift rigidly: entry->commit 32 -> 35, tile
+completion S+48 -> S+51, cadence 16 and throughput unchanged. PROVEN by
+running the tensor_array oracle TB against the pipelined copy at kLat=35
+(rtl_tb_array_pipe_x0/xunique — same schedules, stall storms, randoms).
+Adoption in the shipped array is chained on the user-owned S+48/S+33
+renegotiation (tensor_array.sv DIVERGENCE note).

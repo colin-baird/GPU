@@ -1,0 +1,5 @@
+{
+  "dsp": {"le": 112},
+  "m10k": {"eq": 0},
+  "worst_setup_slack_ns": {"ge": 0}
+}

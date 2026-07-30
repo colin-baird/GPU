@@ -14,7 +14,20 @@
 // freeze the schedule (the producer contract) and must hold all outputs.
 #include "catch.hpp"
 
-#include "Vtensor_array.h"
+// DUT selection: by default this TB drives the shipped tensor_array; the
+// CMake target for the synth/probes/array_pipe pipelined EXPERIMENT copy
+// overrides all three macros (same ports, same boundary contract, deeper
+// MAC pipe) so the identical schedules and oracle gate both.
+#ifndef TB_DUT_HEADER
+#define TB_DUT_HEADER "Vtensor_array.h"
+#endif
+#ifndef TB_DUT_CLASS
+#define TB_DUT_CLASS Vtensor_array
+#endif
+#ifndef TB_MAC_PIPE
+#define TB_MAC_PIPE 0
+#endif
+#include TB_DUT_HEADER
 #include "verilated.h"
 
 #include "gpu_sim/functional/alu.h"
@@ -29,7 +42,7 @@
 namespace {
 
 constexpr int kDim = static_cast<int>(gpu_sim::TENSOR_ARRAY_DIM); // 16
-constexpr int kLat = 2 * kDim;                                    // entry -> commit
+constexpr int kLat = 2 * kDim + TB_MAC_PIPE;                      // entry -> commit
 
 using Tile8 = std::array<std::array<int8_t, gpu_sim::TENSOR_ARRAY_DIM>,
                          gpu_sim::TENSOR_ARRAY_DIM>;
@@ -99,7 +112,7 @@ Tile8 identity_tile() {
 }
 
 struct ArrayTb {
-    Vtensor_array dut;
+    TB_DUT_CLASS dut;
     uint64_t lc = 0; // logical (accepted) cycle count since reset release
 
     ArrayTb() {
