@@ -25,9 +25,11 @@ rsync -a "${RTL_DIR}/core/tensor_pkg.sv" \
          "${RTL_DIR}/core/tensor_array.sv" \
          "${RTL_DIR}/synth/probes/tensor_array/setup.tcl" \
          "${RTL_DIR}/synth/probes/common/clocks.sdc" \
+         "${RTL_DIR}/synth/probes/common/report_paths.tcl" \
          quartus-vm:builds/${JOB}/
 echo "job ${JOB} started (rev ${REV}, timeout ${TIMEOUT}s)"
 ssh quartus-vm "cd builds/${JOB} && timeout -k 30 ${TIMEOUT} sh -c \
-    'quartus_sh -t setup.tcl && quartus_map ${REV} && quartus_fit ${REV} && quartus_sta ${REV}' \
+    'quartus_sh -t setup.tcl && quartus_map ${REV} && quartus_fit ${REV} && quartus_sta ${REV} \
+     && quartus_sta -t report_paths.tcl ${REV}' \
     > run.log 2>&1"
 echo "job ${JOB} finished (rev ${REV}) - harvest with harvest.sh"

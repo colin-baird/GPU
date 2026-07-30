@@ -26,6 +26,12 @@ ssh quartus-vm 'tail -2 builds/rtl-mult-pack-n3/run.log'   # poll
 ./harvest.sh rtl-mult-pack-n3 mult_pack_n3 mult_pack/expected_n3.json
 ```
 
+The tensor_array job also runs `common/report_paths.tcl` after the summary
+STA: `<rev>.paths_full.rpt` (top 100 worst setup paths, node-by-node) and
+`<rev>.paths_pairs.rpt` (worst path per register pair, 5000 pairs) at the
+slow −40C corner, for hot-spot analysis. Harvest them with an extra rsync —
+`harvest.sh` copies only the summary reports.
+
 `harvest.sh` copies the reports into `results/<job>/` (gitignored), deletes
 the remote `db/`, and runs `common/parse_fit.py` against the expected file
 (exit nonzero = assertion violated). Harvested numbers replace the
