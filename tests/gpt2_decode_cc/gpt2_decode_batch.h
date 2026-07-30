@@ -259,8 +259,13 @@ struct BatchElfs {
     // matmuls on TMMA in M-padded per-(head, stream) form, streaming the Kt
     // mirror for S = q.Kt. Bit-identical by construction (TMMA reassociates an
     // exact integer sum), so it is an A/B partner of the other two arms, NOT a
-    // new golden. NOT the default -- selection is P7 (and must key on T, not B:
-    // the 16x M-padding waste is batch-independent).
+    // new golden. It is THE DEFAULT since P7: the crossover sweep found none --
+    // the arm wins at every measured T_cur (1..512) and warp count (1/2/4/8) at
+    // both B = 1 and B = 16, its footprint is flat in T, and its only structural
+    // requirement (the Kt mirror) is always present. Selection keys on T, not B
+    // (the 16x M-padding waste is batch-independent); with no crossover the rule
+    // reduces to "on unless forced off" -- see use_tensor_attention() in
+    // gpt2_decode_batch_cc_bench.cpp.
     std::string attn_decode_tensor;
     bool tensor_attn = false;
     RowElfs elementwise;   // B-invariant: the row count is a launch argument

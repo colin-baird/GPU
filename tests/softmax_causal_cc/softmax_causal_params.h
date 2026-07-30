@@ -8,13 +8,15 @@
  *
  * Kernel: `softmax_causal` — the in-kernel CAUSAL softmax epilog for GPT-2
  * attention (Phase 2b of project-plans/precious-tumbling-melody.md). Consumes
- * an int32 [T][T] score matrix and emits, per row i, max-scaled int8 P (masked
+ * an int32 score matrix of `t_len` rows at row stride `t_pad_n` (BOTH runtime —
+ * see the Dims section below) and emits, per row i, max-scaled int8 P (masked
  * entries 0) and an int32 row denominator. Bit-identical to the softmax steps
  * of tools/gpt2_model.py `_attention_fixed` (masked / rowmax / delta / u / e /
- * p_q / den) at T=64. The P·V + RECIP_NORM epilog is NOT here — it belongs to
+ * p_q / den) at any t_len. The P·V + RECIP_NORM epilog is NOT here — it belongs to
  * Phase 2c's attention kernel, which will consume this P/den pair.
  *
- * The math, per row i of scores[T][T] int32, valid columns j <= i (causal):
+ * The math, per row i of scores[t_len][t_pad_n] int32, valid columns j <= i
+ * (causal; columns j >= t_len are padding and are masked by the same predicate):
  *   rowmax = max over VALID j of score[i][j]     (seed invalid with INT32_MIN)
  *   delta  = rowmax - score[i][j]                 (int32; may wrap for masked j
  *                                                  or adversarial full-range
@@ -25,7 +27,9 @@
  *   p      = valid ? clip(sra_round(e, P_RSHIFT), 0, 127) : 0 (int8, max-scaled)
  *   den    = max(sum_j p[i][j], 1)                 (int32; sums the STORED p)
  * where sra_round(v,k) = (v + (1<<(k-1))) >> k (arithmetic; k >= 1). M (score
- * requant multiplier, int32) and s (shared shift) are kernel args.
+ * requant multiplier, int32) is its own kernel arg; s is PACKED WITH t_pad_n
+ * into arg4 by SC_ARG4(s, t_pad_n) (see the Dims section), because the six crt0
+ * arg slots were already full when the runtime row stride landed.
  *
  * P_RSHIFT mirrors gpt2_model.py `_P_RSHIFT` (e Q0.16 -> int8 P: e>>9 lands in
  * [0,128] before the clip to 127). LOCKED here and static-asserted below.

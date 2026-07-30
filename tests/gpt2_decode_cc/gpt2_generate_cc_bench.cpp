@@ -315,6 +315,15 @@ int run_generate(const Options& opt, const GenArgs& ga) {
                       << lo.t_pad_m << " T_padN=" << lo.t_pad_n << "; logits row " << last_row
                       << "\n";
         }
+        // DECODE attention arm. P7 made the M-padded TMMA arm the default for the
+        // BATCHED path, but this demo runs run_decode_step (the B = 1 adapter),
+        // which is deliberately pinned to the scalar LOOPED arm to preserve its
+        // cycle-identity invariant -- so say so, rather than let a reader assume
+        // the batched path's 2.59x attention win applies here. At B = 1 decode is
+        // matmul/weight-streaming bound anyway (matmul ~84% of the step), so the
+        // tensor arm would move the step ~5%.
+        std::cout << "  decode attention arm: looped/scalar (B=1 adapter; the "
+                     "M-padded TMMA arm is the default only on the batched path)\n";
         std::cout << "  map: prefill scratch ends at " << lo.scratch_end << "; KV depth "
                   << t_max << " (" << gpt2_kv_stream_bytes(kNLayer, kNHead, kHD, t_max)
                   << " B) + score/P scratch at " << ad_scratch << "\n";

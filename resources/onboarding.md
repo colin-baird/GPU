@@ -90,7 +90,9 @@ tests/                     Workload benchmarks and ISA compliance
                               M-padded TMMA tensor arm is the DEFAULT since P7
                               (no crossover -- it wins at every T and warp count;
                               2.59x on the attention class at the real B=16
-                              shape), --no-tensor-attn forces the scalar oracle),
+                              shape; 16.67M cyc/step fixed / 22.43M DDR3-800 =
+                              143.97 / 107.00 aggregate tok/s at B=16),
+                              --no-tensor-attn forces the scalar oracle),
                               plus gpt2_generate_cc_bench: greedy completion of an ARBITRARY
                               prompt (int32 ids in, ids + cycle split out; 1..1024 prompt
                               tokens and a runtime KV depth, both bounded by the 512 MiB map

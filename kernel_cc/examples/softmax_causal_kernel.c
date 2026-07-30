@@ -2,10 +2,11 @@
  * softmax_causal_kernel.c — in-kernel CAUSAL softmax epilog for GPT-2 attention
  * (kernel_cc frontend), Phase 2b of project-plans/precious-tumbling-melody.md.
  *
- * Consumes an int32 [T][T] score matrix and emits, per row i, max-scaled int8 P
- * (masked entries zero) plus an int32 row denominator. Bit-identical to the
- * softmax steps of tools/gpt2_model.py `_attention_fixed` (masked / rowmax /
- * delta / u / e / p_q / den) at T=64. The P·V + RECIP_NORM normalization is
+ * Consumes an int32 score matrix of `t_len` rows at row stride `t_pad_n` (both
+ * RUNTIME) and emits, per row i, max-scaled int8 P (masked entries zero) plus an
+ * int32 row denominator. Bit-identical to the softmax steps of
+ * tools/gpt2_model.py `_attention_fixed` (masked / rowmax / delta / u / e / p_q /
+ * den) at any t_len. The P·V + RECIP_NORM normalization is
  * deliberately NOT here — it is Phase 2c's attention-kernel epilog, which
  * consumes this P/den pair. See softmax_causal_params.h for the full math and
  * the constant derivations.
@@ -22,10 +23,10 @@
  * K-padded P.V matmul that consumes P exact. ONE row per warp
  * per wave; warps
  * sweep the row space in a FIXED number of waves
- * (num_waves = ceil(T / num_warps), uniform across all warps and lanes) so
+ * (num_waves = ceil(t_len / num_warps), uniform across all warps and lanes) so
  * every resident warp executes the SAME number of __syncthreads() barriers —
  * BARRIER is all-resident-warp (spec sec 2.5/4.9); an unequal per-warp barrier
- * count would deadlock. The `row < T` guard derives solely from warp_id + a
+ * count would deadlock. The `row < t_len` guard derives solely from warp_id + a
  * uniform loop bound (never lane_id), so it is warp-uniform (the divergence
  * pass prunes it): the guard wraps only the per-lane WORK and the final stores,
  * NEVER a barrier. Out-of-range rows in the final wave still store their seed

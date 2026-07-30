@@ -168,20 +168,16 @@ struct BatchOptions {
     // measurement and for keeping both arms under CI.
     bool looped_attention = false;
     bool batched_attention = false;
-    // TENSOR arm (project-plans/firmly-braiding-finch.md § "P6 revision"),
-    // opt-in only -- the default arm flip is P7. Supersedes the other two when
-    // set. Its gates are the SAME real/synth gates, re-run on this arm.
+    // TENSOR arm (project-plans/firmly-braiding-finch.md § "P6 revision"). It is
+    // the DEFAULT since P7; this flag FORCES it, which keeps the
+    // gpt2_decode_batch_synth_tensor* CTests testing the arm their names claim
+    // even if the default is ever changed. Mutually exclusive with the two
+    // scalar-arm force flags and with --no-tensor-attn.
     bool tensor_attention = false;
     // The permanent oracle flag: force the SCALAR arm everywhere.
     bool no_tensor_attn = false;
 };
 
-// Resolve the attention arm for a batch size. SHAPE-AWARE DEFAULT, mirroring
-// gpt2_prefill_chain.h's wspec-matmul default: the batched kernel's win is the
-// removal of B-1 launch serializations plus the packing of the flattened
-// (head, stream) waves, so it needs B >= 2 to have anything to remove. At B = 1
-// the two arms do identical work and the looped arm runs the unmodified
-// single-stream ELF, which keeps the shipped batch-1 decode path byte-identical.
 // Resolve the TENSOR arm (project-plans/firmly-braiding-finch.md P7). The P7
 // crossover sweep found NO crossover: the M-padded TMMA form is faster than the
 // scalar arm at every measured point -- T_cur 1..512 x warp counts 1/2/4/8, at
@@ -191,8 +187,12 @@ struct BatchOptions {
 // rows and 3,712 B of SMEM per warp) and its only structural requirement is the
 // Kt mirror block, which the cache layout now always carries -- so there is no
 // validity bound left to test and the rule is simply "on unless forced off".
-// --no-tensor-attn (or either scalar-arm force flag) drops back to the oracle.
+// --no-tensor-attn (or either scalar-arm force flag) drops back to the oracle;
+// --tensor-attention FORCES the arm, so a test that names it stays a test of it
+// regardless of what the default becomes. The combinations are checked for
+// contradiction at parse time, so the order of the tests below cannot matter.
 bool use_tensor_attention(const BatchOptions& bo) {
+    if (bo.tensor_attention) return true;
     if (bo.no_tensor_attn || bo.looped_attention || bo.batched_attention) return false;
     return true;
 }
@@ -238,6 +238,15 @@ BatchOptions extract_batch_options(int& argc, char* argv[]) {
     if (bo.looped_attention && bo.batched_attention) {
         throw std::invalid_argument(
             "--looped-attention and --batched-attention are mutually exclusive arms");
+    }
+    // --tensor-attention forces the arm on and every other force flag forces it
+    // off, so any pairing of them is a contradiction rather than a precedence
+    // question. Refuse it instead of silently letting one win.
+    if (bo.tensor_attention && (bo.no_tensor_attn || bo.looped_attention ||
+                                bo.batched_attention)) {
+        throw std::invalid_argument(
+            "--tensor-attention contradicts --no-tensor-attn / --looped-attention / "
+            "--batched-attention (they force opposite arms)");
     }
     return bo;
 }

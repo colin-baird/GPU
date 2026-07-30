@@ -93,9 +93,11 @@
  *
  * The real config is 12 layers x 12 heads x head_dim 64 x T_MAX 96 (= prompt 64
  * + 32 decode steps), i.e. 6 t-tiles x 4 d-tiles x 256 B = 6,144 B per head per
- * block: 12 * 2 * 12 * 6144 = 1,769,472 B (~1.7 MB) — the SAME footprint as the
- * row-major layout (the tiling is a permutation whenever t_max is a multiple of
- * 16; a ragged t_max pads up to the tile boundary).
+ * block, and THREE blocks per layer (K, V, Kt) since the mirror landed:
+ * 12 * 3 * 12 * 6144 = 2,654,208 B (~2.5 MB) per stream, matching the figure in
+ * the Kt-mirror note above. The tiling itself is a permutation whenever t_max is
+ * a multiple of 16 (a ragged t_max pads up to the tile boundary), so K and V
+ * still occupy exactly what the row-major layout did; the +50% is the mirror.
  * The synthetic-small config (2 layers, 2 heads, head_dim 64) mirrors the
  * prefill synth and allocates its cache from that bench's own bump arena (below
  * the 64 MB kernel-stack region), NOT at GPT2_KV_BASE.

@@ -461,3 +461,135 @@ wall per warp) on the serial stage -> TMMA -> drain -> readback -> repack -> TMM
 parity** (ping-pong the 16-row S block so group g+1's TMMA overlaps group g's
 readback) — 64 TMEM rows/warp x 8 warps = exactly 512, the physical limit. Not
 attempted here.
+
+## P8 (2026-07-30) — closeout
+
+### Headline numbers
+
+| | pre-plan (cee3e6d) | now | |
+|---|---|---|---|
+| Real prefill T=64, fixed | 43,755,231 | **43,755,231** | untouched, bit-exact |
+| Prompt length ceiling | 64 | **1..1024** | map-budget bound, not a kernel shape |
+| Decode KV depth ceiling | 96 | **map-budget** (1024 at B<=4) | |
+| B=16 decode step, fixed | 23,544,075 | **16,669,697** | 1.41x |
+| B=16 aggregate tok/s, fixed | 101.94 | **143.97** | |
+| B=16 decode step, DDR3-800 | — | **22,430,085** | 107.00 tok/s |
+| Decode attention class, fixed | 11,186,828 (47.5%) | **4,312,451 (25.9%)** | 2.59x |
+
+**Quote both backends.** Fixed 143.97 vs DDR3 107.00 tok/s — the fixed/DDR3 gap
+WIDENED from 1.23x (pre-plan 105.11/85.44) to **1.35x**, exactly as the plan
+predicted: the tensor arm compresses the same K/V staging traffic into a shorter
+step. On DDR3 the matmul class rises to 59.7% and attention falls to 22.5%.
+
+`bash tests/run_workload_benchmarks.sh`: **25/25 pass**.
+`bench_compare.py --baseline cee3e6d`: **+0.0% on every covered benchmark**
+(15 of them) — a clean no-regression result for everything outside the decode/
+prefill attention paths. **Tooling gap found:** `tools/bench_compare.py` carries a
+hardcoded bench list that predates the whole GPT-2 chain, so it covers none of
+`mlp_forward_cc`, `layernorm_full_cc`, `softmax_causal_cc`, `attention_head_cc`,
+`attn_ctx_epilog_cc`, `requant_epilog_cc`, `resid_add16_cc`, `gpt2_prefill_cc`,
+`gpt2_decode_gen_cc`, `gpt2_decode_batch_cc` — i.e. none of this plan's subject
+matter. The workload sweep does cover them. Left unfixed (a scope call).
+
+### Diagonal-clipped M-band S launches: NOT IMPLEMENTED — premise false
+
+Scope decision 7 assumed this was "zero kernel change, host launch geometry
+only". It is not, and the blocker is structural:
+
+* `matmul_shared` uses its `n` argument as BOTH the N extent AND the C row pitch
+  (`c_base + (m_row*n + n_col + lane)*4`). Clipping N per M-band therefore
+  compacts the score rows instead of leaving them at the global `t_pad_n` pitch
+  that `softmax_causal` reads.
+* Running `softmax_causal` per band over a compact band buffer would fix the
+  pitch, but its causal predicate masks columns with `~((row - col) >> 31)` on
+  its OWN row index — a band starting at global row m0 needs `j <= m0 + i`, and
+  there is no row-offset argument.
+
+So clipping needs exactly one of: a separate C-pitch argument on `matmul_shared`
+(all six arg slots are already used — would need arg packing, the MM_FUSE arg3
+precedent), or a row-offset argument on `softmax_causal` (much smaller; the band
+form then works end to end). **The prize is also below the plan's estimate:** the
+S/P.V work scales as `sum_b 64 * pad128(64(b+1))` against `T*T`, which is
+**1.60x at T=512 and 1.78x at T=1024**, not ~2x — the 128-granular column pad
+costs at the head of every band. Recorded as a costed follow-on, not attempted.
+
+### Flash-attention pause point: the bar, and it is CLEARED more decisively than estimated
+
+Score-matrix DRAM traffic in the decomposed prefill arm is exact from the layout:
+per head-layer the S buffer is written once and read once (`4*t_pad_m*t_pad_n`
+bytes each) and P likewise (`1*` each) — **~10*T^2 bytes per head-layer**, i.e.
+`10*T^2*144` for 12 layers x 12 heads:
+
+| T | score traffic | at the measured ~4.9 B/cyc streaming rate |
+|---|---|---|
+| 512 | 377.5 MB | ~77M cycles |
+| 1024 | 1,509.9 MB | **~308M cycles** |
+
+The plan estimated a ~100-150M-cycle share of a ~1B-cycle T=1024 prefill. The
+arithmetic says **~308M — 2-3x the estimate, roughly 30% of the prefill**. The
+flash-attention bar is therefore cleared with room to spare, and fused two-pass
+attention becomes the single largest remaining prefill item at long context.
+**This is ANALYTIC** (exact byte counts x a measured streaming rate), not a
+counter reading; a measured number wants a per-region DRAM-traffic counter, which
+does not exist and would be a simulator change (out of scope here).
+
+### Pause points — final state
+
+1. **Fused two-pass flash-style prefill attention** — bar CLEARED (above,
+   ~308M cycles / ~30% of a T=1024 prefill). Now the top long-context item.
+2. **On-device Kt repack** — still open; pairs with 1.
+3. **Chunked tensor decode for T_pad > ~480** — RETIRED as stated. The shipped
+   arm's TMEM/SMEM footprint is flat in T (48 rows, 3,712 B per warp), so no
+   depth limit survives; the bound the item named never materialised.
+4. **Batched decode past the map budget** — open, and now tighter: the Kt mirror
+   costs +50% cache DRAM (B=16 -> T <= 288).
+5. **Lanes 16..31 idle in the tensor softmax sweeps** — VOID. It described the
+   block-diagonal form; the shipped per-(head, stream) form uses all 32 lanes
+   (lane L owns t = 32g + L).
+6. **B > 16** — open, unchanged.
+7. **Prefill per-head launch fusion** (851k/layer) — open, unchanged.
+8. **Diagonal-clipped / row-masked S near the diagonal** — costed above; needs a
+   `softmax_causal` row offset. 1.60x-1.78x on the S class, not 2x.
+9. **Tensor-core form of the decode dots** — the `widely-weaving-wren`
+   retirement was PREMISE-FALSE (see the P6 revision) and was reversed, then
+   delivered in corrected M-padded form. **Packed SIMD stands unretired** and is
+   still the strongest lever for the scalar arm, the softmax chain and the
+   elementwise stages.
+10. **Second S accumulator parity** (NEW, from P7): ping-pong the 16-row S block
+    so group g+1's TMMA overlaps group g's readback. 64 TMEM rows/warp x 8 warps
+    = exactly 512, the physical limit. Attacks the 625,918 warp-cycles of
+    `twait` on the within-unit serial chain.
+11. **B=1 decode adapter on the tensor arm** (NEW, from P7): worth ~5% of the
+    batch-1 step (decode is matmul-bound at B=1); deliberately not taken, to
+    preserve `run_decode_step`'s cycle-identity invariant.
+12. **The P.V 2-warp pin** in the decomposed prefill arm (N = hd = 64 needs
+    n_blocks <= 2) — unchanged; a narrower-N matmul build would lift it.
+
+### Consolidation review — deferred findings
+
+Four findings that stated something FALSE about shipped behaviour were fixed
+before commit (dead `--tensor-attention` flag now genuinely forces the arm plus a
+contradiction check; stale "NOT the default" comments in `gpt2_decode_batch.h`
+and the bench; `softmax_causal`'s `[T][T]` / `T=64` / `ceil(T/num_warps)` /
+`row < T` / "s is a kernel arg" contract drift; and `gpt2_decode_layout.h`'s
+`12*2*12*6144` footprint arithmetic, which predated the Kt mirror). The rest were
+accepted as deferrals:
+
+- **`AttnArm` enum consolidation** — three booleans (`looped`/`batched`/`tensor`)
+  encode one three-way choice across `BatchElfs` and `BatchOptions`; an enum
+  would delete the precedence logic and the contradiction check. Highest-leverage
+  cleanup on this list.
+- **Six-copy ELF-fallback dedup** — the `#ifndef FOO_ELF / #define` block is
+  repeated across the decode/prefill benches and headers.
+- **`fold()` `cls_div` gap** — a class divisor path that no caller exercises.
+- **Narrow-M lm_head selection drift** — `gpt2_decode_prefill.h:278` and
+  `gpt2_prefill_cc_bench.cpp:426` resolve the MT16 override independently and
+  could diverge.
+- **`tools/bench_compare.py` list coverage** — hardcoded and predating the whole
+  GPT-2 chain (see the P8 closeout).
+- **`attention_decode_cc_bench` unregistered** in `run_workload_benchmarks.sh`,
+  so the tensor arm's unit bench is not in the canonical sweep.
+- **Dead constants** — `AD_PARAM_BYTES` / `AD_PARAM_BYTES_BATCHED` and some
+  layout macros are now referenced only by their own static assertions.
+- **`--t1` alias** retained for compatibility after the row count became runtime.
+- **Misc comment drift** in the decode benches.
