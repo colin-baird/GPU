@@ -443,6 +443,11 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 // the sec 7.1 clamp (out-of-range write dropped).
                 const uint32_t effective_row =
                     (tmem_base_[warp_id] + d.tmem_row) & 0xFFFu;
+                // Publish the resolved row for the timing model (spec sec
+                // 4.6.1): the orchestrator FIFO entry carries it, and the TMEM
+                // accumulate-read schedule the TMEMRD parity issue gate
+                // projects is derived from it.
+                evt.tensor_row = effective_row;
                 for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
                     tmem_.accumulate_half(effective_row + i, d.tmma_hi, tile[i].data());
                 }
@@ -474,6 +479,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 // Base-relative row, wrapped once (spec sec 2.2).
                 const uint32_t effective_row =
                     (tmem_base_[warp_id] + d.tmem_row) & 0xFFFu;
+                evt.tensor_row = effective_row;
                 tmem_.load_row(effective_row, words);
             }
             break;
@@ -485,14 +491,24 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             // different TMEM column, written to the GPRF below via has_rd.
             // Base-relative row, wrapped once (spec sec 2.2); an out-of-range
             // row reads back zero (sec 7.1 clamp).
-            result = tmem_.read((tmem_base_[warp_id] + d.tmem_row) & 0xFFFu, lane);
+        {
+            const uint32_t effective_row =
+                (tmem_base_[warp_id] + d.tmem_row) & 0xFFFu;
+            // Warp-uniform (every lane resolves the same row); the repeated
+            // assignment across lanes writes the same value.
+            evt.tensor_row = effective_row;
+            result = tmem_.read(effective_row, lane);
             break;
+        }
 
         case InstructionType::TMEM_ZERO:
             // TMEMZ: tmem[row][*] <- 0. Warp-uniform, no operands.
             // Base-relative row, wrapped once (spec sec 2.2).
             if (lane == 0) {
-                tmem_.zero_row((tmem_base_[warp_id] + d.tmem_row) & 0xFFFu);
+                const uint32_t effective_row =
+                    (tmem_base_[warp_id] + d.tmem_row) & 0xFFFu;
+                evt.tensor_row = effective_row;
+                tmem_.zero_row(effective_row);
             }
             break;
 

@@ -55,6 +55,7 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::AT_BARRIER:        return WarpRestReason::WAIT_BARRIER;
         case SchedulerIssueOutcome::AT_TWAIT:          return WarpRestReason::WAIT_TWAIT;
         case SchedulerIssueOutcome::AT_CPWAIT:         return WarpRestReason::WAIT_CPWAIT;
+        case SchedulerIssueOutcome::TMEM_PORT_PARITY:  return WarpRestReason::WAIT_TMEM_PORT;
         case SchedulerIssueOutcome::READY_NOT_SELECTED:return WarpRestReason::WAIT_ROUND_ROBIN;
         default:                                       return WarpRestReason::NONE;
     }
@@ -202,7 +203,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                            config.shared_mem_banks,
                                            config.tensor_stage_pair_slots,
                                            config.tensor_stage_a_reuse,
-                                           config.tensor_mac_pipeline_depth);
+                                           config.tensor_mac_pipeline_depth,
+                                           config.tmem_rmw_pipeline_depth);
     copy_engine_ = std::make_unique<CopyEngine>(
         config.copy_fifo_depth, config.copy_engine_max_inflight,
         config.num_mshrs, config.cache_line_size_bytes,

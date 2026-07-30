@@ -79,6 +79,12 @@ void SimConfig::validate() const {
         // modellable machine.
         throw std::invalid_argument("tensor_mac_pipeline_depth must be <= 64");
     }
+    if (tmem_rmw_pipeline_depth > 64) {
+        // Same sanity bound, same reason: the TMEM accumulate RMW depth is a
+        // rigid feed-forward shift on the completion cycle (spec sec 4.6.1),
+        // so an absurd value is a config typo, not a modellable machine.
+        throw std::invalid_argument("tmem_rmw_pipeline_depth must be <= 64");
+    }
     if (tmem_rows < 1 || tmem_rows > 4096) {
         // 4096 is the range spanned by the 12-bit imm12 TMEM row index.
         throw std::invalid_argument("tmem_rows must be in [1, 4096]");
@@ -280,6 +286,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "lookup_table_entries") config.lookup_table_entries = num;
         else if (key == "tensor_array_dim") config.tensor_array_dim = num;
         else if (key == "tensor_mac_pipeline_depth") config.tensor_mac_pipeline_depth = num;
+        else if (key == "tmem_rmw_pipeline_depth") config.tmem_rmw_pipeline_depth = num;
         else if (key == "tmem_rows") config.tmem_rows = num;
         else if (key == "tensor_fifo_depth") config.tensor_fifo_depth = num;
         else if (key == "tensor_stage_pair_slots") config.tensor_stage_pair_slots = num;
@@ -374,6 +381,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"lookup_table_entries", &lookup_table_entries},
             {"tensor_array_dim", &tensor_array_dim},
             {"tensor_mac_pipeline_depth", &tensor_mac_pipeline_depth},
+            {"tmem_rmw_pipeline_depth", &tmem_rmw_pipeline_depth},
             {"tmem_rows", &tmem_rows},
             {"tensor_fifo_depth", &tensor_fifo_depth},
             {"tensor_stage_pair_slots", &tensor_stage_pair_slots},

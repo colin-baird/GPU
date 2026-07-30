@@ -87,6 +87,25 @@ struct SimConfig {
     // standard column-flow array the floor is the 2*dim entry->commit
     // traversal (see compute_completion()).
     uint32_t tensor_mac_pipeline_depth = 3;
+    // TMEM accumulate read-modify-write pipeline depth: the cycles between an
+    // output row EXITING the array (its old-value TMEM read address being
+    // presented) and the accumulated sum being PRESENTED at the TMEM write
+    // port (spec sec 4.6.1, 7.1). TMMA is `+=`, so the array writeback is an
+    // RMW against the row-parity TMEM slices, not a plain write.
+    //
+    // Default 3 is the RTL datapath's stage count: read address presented (c0)
+    // -> RAM q registered (c1) -> the 16 wrapping INT32 adds, sum registered
+    // (c2) -> write presented (c3). An ODD depth is what keeps the RMW's own
+    // read and write on OPPOSITE row parities every cycle, since consecutive
+    // output rows alternate parity.
+    //
+    // It is a rigid feed-forward shift, exactly like tensor_mac_pipeline_depth
+    // above: it moves every output row's write (and hence TMMA completion,
+    // which fires the cycle the op's FINAL TMEM write is presented) by the same
+    // amount and leaves the tile cadence at tensor_array_dim cycles. It also
+    // sets the accumulate-read window the scheduler's TMEMRD parity issue gate
+    // (spec sec 4.3) projects forward.
+    uint32_t tmem_rmw_pipeline_depth = 3;
     // Tensor Memory (TMEM) row count. 32 banks (columns) x 32-bit x
     // tmem_rows; validate() rejects tmem_rows > 4096, the range spanned by
     // the 12-bit imm12 TMEM row index. Default 512 rows = 64 KB (32 banks x

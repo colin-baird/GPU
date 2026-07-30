@@ -53,6 +53,10 @@ enum class SchedulerIssueOutcome {
     AT_BARRIER,
     AT_TWAIT,
     AT_CPWAIT,
+    // TMEMRD held out of issue for one cycle because the TMEM accumulate read
+    // active at its execute cycle targets the same row-parity slice (spec sec
+    // 4.3, 7.1). A structural PORT gate, not a wait on a counter.
+    TMEM_PORT_PARITY,
     READY_NOT_SELECTED,
     ISSUED
 };
@@ -218,6 +222,13 @@ public:
     // in-flight result).
     static constexpr uint32_t kDivideTravelWindow = 3;
 
+    // Cycles from a TMEMRD's ISSUE to the cycle it actually reads TMEM: the
+    // two REGISTERED forward edges issue -> operand collect -> ALU execute
+    // (spec sec 7.1 pins the TMEM read to the execute stage). The lookahead
+    // the parity issue gate projects onto the orchestrator's accumulate-read
+    // schedule.
+    static constexpr uint32_t kTmemrdExecuteLookahead = 2;
+
 private:
     bool is_scoreboard_clear(WarpId warp, const DecodedInstruction& d) const;
     static SchedulerIssueOutcome unit_busy_outcome(ExecUnit unit);
@@ -242,6 +253,16 @@ private:
     // set_tmem_hazard_tracker(). Throws std::runtime_error on a detected
     // hazard when tmemrd_hazard_fatal_ is set.
     void observe_tmem_hazard(WarpId warp, const DecodedInstruction& d, uint32_t pc);
+
+    // The TMEM row a TMEM-touching instruction of `warp` resolves to: wrap
+    // (TMEMBASE + imm12) to 12 bits ONCE (spec sec 2.2 / 7.1). Reads the base
+    // from the functional model rather than a shadow copy so the scheduler
+    // cannot drift from the base actually latched -- TMEMBASE is
+    // issue-consumed and at most one instruction issues per cycle, so the base
+    // seen during the eligibility scan is the one this instruction's execute
+    // will use. Shared by the TMEMRD parity issue gate and the observation-only
+    // hazard checker so the two cannot disagree about which row is meant.
+    uint32_t resolved_tmem_row(WarpId warp, const DecodedInstruction& d) const;
 
     uint32_t num_warps_;                 // config
     WarpState* warps_;                   // config (back-pointer)

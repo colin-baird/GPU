@@ -5,6 +5,7 @@
 #include "gpu_sim/timing/reg.h"
 #include "gpu_sim/stats.h"
 #include <cstdint>
+#include <optional>
 
 namespace gpu_sim {
 
@@ -23,14 +24,20 @@ struct TensorOp {
     InstructionType type = InstructionType::INVALID;
     uint32_t warp_id = 0;
     // Raw decoded immediate (the imm12 row literal), carried for trace/debug
-    // only -- it is never consumed behaviorally by this unit (the functional
-    // model already resolved effective_row = (tmem_base[warp] + imm12) &
-    // 0xFFF at issue, spec sec 2.2, and it is that resolved value the FIFO's
-    // TMEM writes actually target, not this field). An RTL translation of
-    // this FIFO entry must carry the ISSUE-TIME-resolved effective row, not
-    // the raw literal: resolving rows at FIFO-drain time would mis-bind a
-    // since-rebased TMEMBASE against ops still queued ahead of it.
+    // only -- it is never consumed behaviorally by this unit. The resolved
+    // row lives in effective_row below; resolving rows at FIFO-drain time
+    // would mis-bind a since-rebased TMEMBASE against ops still queued ahead
+    // of it, which is why the RESOLVED value is the one an RTL translation of
+    // this FIFO entry must carry.
     uint16_t tmem_row = 0;
+    // The issue-time-resolved TMEM row this op targets, (tmem_base[warp] +
+    // imm12) & 0xFFF (spec sec 2.2), copied from the functional model's
+    // TraceEvent capture (trace_event.h tensor_row). This is the row the
+    // FIFO's TMEM writes actually target, and for a TMMA it is the FIRST of
+    // the array_dim consecutive rows the drain accumulates into -- which is
+    // what makes the accumulate-read PARITY schedule (spec sec 4.3, 7.1)
+    // computable from committed FIFO state alone.
+    uint16_t effective_row = 0;
     bool tmma_hi = false;
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
@@ -133,8 +140,10 @@ public:
     // pure observation and feeds nothing back into scheduling.
     TensorUnit(uint32_t array_dim, uint32_t fifo_depth, Stats& stats,
                uint32_t num_banks, uint32_t stage_pair_slots = 2,
-               bool stage_a_reuse = true, uint32_t mac_pipeline_depth = 3)
+               bool stage_a_reuse = true, uint32_t mac_pipeline_depth = 3,
+               uint32_t rmw_pipeline_depth = 3)
         : array_dim_(array_dim), mac_pipeline_depth_(mac_pipeline_depth),
+          rmw_pipeline_depth_(rmw_pipeline_depth),
           fifo_depth_(fifo_depth), stats_(stats),
           num_banks_(num_banks), stage_pair_slots_(stage_pair_slots),
           stage_a_reuse_(stage_a_reuse) {
@@ -228,6 +237,25 @@ public:
     // banks (write ports are outside the grant).
     bool next_smem_acquire() const { return smem_acquire_.value(); }
 
+    // REGISTERED status read for the scheduler's TMEMRD parity issue gate
+    // (spec sec 4.3, 7.1). TMEM is banked into two row-PARITY slices, and the
+    // TMMA accumulate is a read-modify-write: for each of the array_dim output
+    // rows leaving the array (one per cycle, consecutive rows) the old-value
+    // read is issued the cycle the row exits and the accumulated write is
+    // presented rmw_pipeline_depth_ cycles later. That read owns its parity's
+    // read port for that cycle, so a TMEMRD landing on the SAME parity in the
+    // same cycle would lose the arbitration.
+    //
+    // `cycles_ahead` is how far in the future the asking stage will perform its
+    // TMEM read: the scheduler passes 2, because a TMEMRD reads TMEM in its
+    // EXECUTE stage, two REGISTERED edges after issue (issue -> operand
+    // collect -> ALU execute, spec sec 7.1). Returns true iff an accumulate
+    // read of the same row parity is active at that cycle -- i.e. the candidate
+    // must be held out of issue this cycle. Pure query over COMMITTED state
+    // (no Reg/Wire is touched), so the caller may run before this unit's
+    // evaluate() in the sweep.
+    bool current_tmemrd_port_conflict(uint32_t row_parity, uint32_t cycles_ahead) const;
+
 private:
     // One in-flight (scheduled but not yet completed) op's computed
     // absolute-logical-cycle completion time, plus its type (needed to
@@ -313,6 +341,11 @@ private:
     // TMMA completion offset from its weight-stream start S (the single
     // constant every back-derivation of S from a completion cycle uses).
     uint64_t tmma_completion_offset() const;
+    // Row parity of the TMEM accumulate read active at absolute logical cycle
+    // `t`, or nullopt if no in-flight TMMA's drain reads TMEM that cycle.
+    // Pure function of committed FIFO/schedule state -- see the window
+    // derivation in tensor_unit.cpp.
+    std::optional<uint32_t> accumulate_read_parity(uint64_t t) const;
     // True if the streamer needs the scratchpad read ports at logical cycle
     // `now`. Drives the ownership request (spec sec 5.7). With the operand
     // staging buffer the window is the FILL window, not the stream window:
@@ -343,6 +376,7 @@ private:
 
     uint32_t array_dim_;   // config (tensor_array_dim)
     uint32_t mac_pipeline_depth_;  // config (tensor_mac_pipeline_depth)
+    uint32_t rmw_pipeline_depth_;  // config (tmem_rmw_pipeline_depth)
     uint32_t fifo_depth_;  // config (tensor_fifo_depth)
     Stats& stats_;         // back-pointer
     uint32_t num_banks_;   // config (shared_mem_banks); fill width + bank model

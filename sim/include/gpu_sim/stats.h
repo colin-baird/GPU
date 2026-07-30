@@ -306,6 +306,24 @@ struct Stats {
     uint64_t tmemrd_issued_nonzero_count = 0;
     uint64_t tmemrd_hazard_violations = 0;
 
+    // TMEMRD parity issue-gate (spec sec 4.3, 7.1). Unlike the two counters
+    // above this one is NOT observation-only -- it counts a real issue
+    // deferral. TMEM is banked into two row-parity slices and the TMMA
+    // accumulate is a read-modify-write, so the drain owns one parity's read
+    // port each cycle. A TMEMRD candidate whose EXECUTE cycle (issue + 2, two
+    // REGISTERED edges) collides with a same-parity accumulate read is held
+    // out of issue for that cycle; this counts those cycles, one per gated
+    // ready candidate. Parity alternates cycle by cycle along a drain, so a
+    // candidate re-evaluated on consecutive cycles clears immediately; the
+    // general bound is the accumulate window, since round-robin selection and
+    // the parity alternation can share a period and skip a candidate on every
+    // one of its turns until the drain ends. The machine is issue-bound, so a
+    // gated cycle usually costs nothing -- another warp issues instead -- and
+    // reading this against total cycles is how that is confirmed.
+    // Counted in WarpScheduler::evaluate() (the same documented
+    // Stats-in-evaluate exception as the two counters above).
+    uint64_t tmemrd_parity_gate_cycles = 0;
+
     // Peak per-warp outstanding-tensor counter observed over the run: the
     // maximum of Scoreboard::current_outstanding_tensor(w) across every warp
     // and every non-frozen cycle. OBSERVATION ONLY, like the two checkers

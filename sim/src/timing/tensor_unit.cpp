@@ -92,6 +92,11 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
     op.type = input.decoded.type;
     op.warp_id = input.warp_id;
     op.tmem_row = input.decoded.tmem_row;
+    // The ISSUE-TIME-resolved row (spec sec 2.2), captured by the functional
+    // model. It is the row this entry's TMEM writes target, and for a TMMA the
+    // first of the array_dim consecutive accumulate rows -- the basis of the
+    // accumulate-read parity schedule below.
+    op.effective_row = static_cast<uint16_t>(input.trace.tensor_row);
     op.tmma_hi = input.decoded.tmma_hi;
     op.pc = input.pc;
     op.raw_instruction = input.decoded.raw;
@@ -106,14 +111,22 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
 }
 
 // Derivation (spec sec 4.6.1's pinned timing constants, generalized to
-// array_dim_ and mac_pipeline_depth_):
+// array_dim_, mac_pipeline_depth_ and rmw_pipeline_depth_). The UNIFORM RULE
+// is that completion fires the cycle the op's FINAL TMEM WRITE IS PRESENTED:
 //   TMMA:   weight stream = [S, S+array_dim-1] (array_dim cycles);
 //           activation stream = [S+1, S+array_dim] (array_dim cycles,
 //           starting 1 cycle after weight). Activation row i enters the west
-//           edge at S+1+i and its output row commits array_lat() cycles
-//           later, so the last row (i = array_dim-1) commits at
-//           (S + array_dim) + array_lat() = S + 3*array_dim + mac_pipe.
-//   TMEMLD/TMEMZ: single execute cycle S; completion fires at S+1.
+//           edge at S+1+i and its output row EXITS the array array_lat()
+//           cycles later, at S+1+i+array_lat(). TMMA is `+=`, so exiting the
+//           array is not the end: the row's old TMEM value is read that same
+//           cycle and the accumulated sum is presented at the TMEM write port
+//           rmw_pipeline_depth_ cycles later. The last row
+//           (i = array_dim-1) therefore writes at
+//           (S + array_dim) + array_lat() + rmw_pipeline_depth_
+//           = S + 3*array_dim + mac_pipe + rmw_pipe.
+//   TMEMLD/TMEMZ: single execute cycle S; their write is presented the next
+//           cycle, so completion fires at S+1 -- the same rule, no RMW (both
+//           OVERWRITE their row rather than accumulating into it).
 //
 // array_lat() is the standard column-flow systolic traversal: an activation
 // hops PE-to-PE across array_dim columns and its partial sum hops down
@@ -121,12 +134,85 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
 // mac_pipeline_depth_ stages inside each PE's multiply path. The MAC pipe is
 // feed-forward and does not touch the psum hop, so it adds its depth ONCE,
 // not once per row (rtl/core/tensor_pe.sv, commit 92e4cb7).
+//
+// rmw_pipeline_depth_ is likewise a rigid feed-forward shift behind the array
+// (read addr -> registered RAM q -> registered adder sum -> write presented),
+// so it too shifts every output row by the same amount and leaves the tile
+// cadence at array_dim cycles.
 uint64_t TensorUnit::array_latency() const {
     return 2 * array_dim_ + mac_pipeline_depth_;
 }
 
 uint64_t TensorUnit::tmma_completion_offset() const {
-    return array_dim_ + array_latency();
+    return array_dim_ + array_latency() + rmw_pipeline_depth_;
+}
+
+// ---------------------------------------------------------------------------
+// TMEM accumulate-read schedule (spec sec 4.3, 7.1).
+//
+// TMEM is banked into two ROW-PARITY slices (even rows / odd rows), each a
+// simple-dual-port memory. A TMMA's drain owns one parity's READ port for each
+// cycle of its accumulate window, so a TMEMRD reading the same parity that
+// cycle would lose the arbitration -- which is what the scheduler's issue gate
+// prevents.
+//
+// The window is deterministic from the op's completion cycle C. Output row i
+// exits the array at S+1+i+array_lat() and its old-value read is issued that
+// same cycle, so reads occupy
+//     [S+1+array_lat(), S+array_dim+array_lat()]
+//   = [C - (rmw_pipeline_depth_ + array_dim - 1), C - rmw_pipeline_depth_]
+// -- exactly array_dim consecutive cycles -- and the read at cycle t targets
+// row effective_row + (t - window_start). Rows are consecutive, so the parity
+// alternates cycle by cycle.
+//
+// TMMA.LO and TMMA.HI accumulate the SAME rows (the half selects COLUMNS only,
+// FunctionalModel's accumulate_half), so parity ignores tmma_hi. Back-to-back
+// TMMAs start array_dim apart, so their windows ABUT without overlapping; the
+// blocked-parity map therefore never holds one parity for more than two
+// consecutive cycles, and exactly two only at a window SEAM (one tile's last
+// accumulate row and the next tile's first landing on the same parity). How
+// long a given TMEMRD is held out of ISSUE by that map is a scheduler
+// question, not a port one -- see WarpScheduler::evaluate()'s gate.
+//
+// Only SCHEDULED entries are scanned. An entry still queued behind them cannot
+// read TMEM for at least 1 + array_lat() cycles (its own fill/stream have not
+// begun), which is far beyond the 2-cycle lookahead the issue gate uses.
+std::optional<uint32_t> TensorUnit::accumulate_read_parity(uint64_t t) const {
+    if (array_dim_ == 0) return std::nullopt;
+    const auto& sched = scheduled_.current();
+    const auto& queue = fifo_.current();
+    // scheduled_ is an index-aligned prefix of fifo_ (scheduling proceeds in
+    // strict FIFO order), so entry i of one is entry i of the other.
+    const size_t count = std::min(sched.size(), queue.size());
+    for (size_t i = 0; i < count; ++i) {
+        // TMEMLD/TMEMZ overwrite their row: no accumulate read, no RMW.
+        if (sched[i].type != InstructionType::TMMA) continue;
+        const uint64_t completion = sched[i].completion_cycle;
+        if (completion < rmw_pipeline_depth_) continue;
+        const uint64_t window_end = completion - rmw_pipeline_depth_;
+        if (window_end + 1 < array_dim_) continue;
+        const uint64_t window_start = window_end - (array_dim_ - 1);
+        if (t < window_start || t > window_end) continue;
+        const uint64_t row =
+            static_cast<uint64_t>(queue[i].effective_row) + (t - window_start);
+        return static_cast<uint32_t>(row & 1u);
+    }
+    return std::nullopt;
+}
+
+bool TensorUnit::current_tmemrd_port_conflict(uint32_t row_parity,
+                                      uint32_t cycles_ahead) const {
+    // logical_cycle_ is a Reg advanced in evaluate() and latched in commit().
+    // Every caller of this query is another stage's evaluate(), i.e. BEFORE
+    // this tick's commits, so current() still holds LAST tick's value and this
+    // tick's logical cycle is current() + 1. The `+ 1` is the one empirically
+    // sensitive constant in this predicate -- if a lockstep/integration check
+    // ever shows the gate firing one cycle early or late, this is the single
+    // place to adjust.
+    const uint64_t query_cycle =
+        logical_cycle_.current() + 1 + static_cast<uint64_t>(cycles_ahead);
+    const std::optional<uint32_t> parity = accumulate_read_parity(query_cycle);
+    return parity.has_value() && *parity == (row_parity & 1u);
 }
 
 uint64_t TensorUnit::compute_completion(InstructionType type, uint64_t start) const {

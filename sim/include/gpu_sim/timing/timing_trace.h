@@ -59,7 +59,11 @@ enum class WarpRestReason : uint8_t {
     WAIT_WRITEBACK,
     WAIT_BARRIER,
     WAIT_TWAIT,
-    WAIT_CPWAIT
+    WAIT_CPWAIT,
+    // TMEM row-parity read-port gate (spec sec 4.3, 7.1): a TMEMRD candidate
+    // held out of issue for a cycle because the TMMA accumulate read active at
+    // its execute cycle targets the same row-parity TMEM slice.
+    WAIT_TMEM_PORT
 };
 
 struct WarpTraceSnapshot {

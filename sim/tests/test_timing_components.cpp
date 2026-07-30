@@ -656,9 +656,14 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
           "at the pinned cycle",
           "[timing][tensor]") {
     // Spec §4.6.1's pinned timing constants (array_dim=16,
-    // mac_pipeline_depth=3): a TMMA's last output row commits at
-    // weight_start + array_dim + (2*array_dim + mac_pipe) = weight_start +
-    // 51. From a cold start the streamer must first acquire SMEM ownership
+    // mac_pipeline_depth=3, tmem_rmw_pipeline_depth=3): a TMMA's last output
+    // row EXITS the array at weight_start + array_dim + (2*array_dim +
+    // mac_pipe), and because TMMA is `+=` that row is then read-modify-written
+    // into TMEM -- its accumulated value is PRESENTED at the write port
+    // tmem_rmw_pipeline_depth cycles later. Completion fires the cycle the
+    // op's final TMEM write is presented, so the offset is
+    // array_dim + (2*array_dim + mac_pipe) + rmw_pipe = 54.
+    // From a cold start the streamer must first acquire SMEM ownership
     // (§5.7) -- a one-cycle REGISTERED handoff (request this cycle, committed
     // next) -- and then FILL the operand staging buffer before the weight
     // stream may begin (§4.6.1's start gate). With accept() landing before
@@ -667,7 +672,7 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
     // 128-B bank-row fetches: a 256-B tile is two such reads, and A and B are
     // fetched on SEPARATE cycles -- a cold start has no resident A tile to
     // reuse); operands are resident at cycle 6, so weight_start = 6 and
-    // completion = 6 + 51 = 57 -- i.e. the 57th evaluate()/commit() pair
+    // completion = 6 + 54 = 60 -- i.e. the 60th evaluate()/commit() pair
     // after accept().
     Stats stats;
     Scoreboard scoreboard;
@@ -687,7 +692,7 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
     tensor.accept(input, 0);
     tensor.commit();
 
-    for (uint32_t cycle = 1; cycle <= 56; ++cycle) {
+    for (uint32_t cycle = 1; cycle <= 59; ++cycle) {
         scoreboard.seed_next();
         tensor.evaluate();
         tensor.commit();
@@ -700,7 +705,7 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
         REQUIRE(scoreboard.current_outstanding_tensor(kWarp) == 1);
     }
 
-    // The 57th evaluate()/commit() observes the completion and stages the
+    // The 60th evaluate()/commit() observes the completion and stages the
     // backward counter-decrement wire; commit() applies it.
     scoreboard.seed_next();
     tensor.evaluate();
@@ -712,28 +717,31 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
     REQUIRE(stats.tensor_mma_count == 1);
 }
 
-// Binds the MAC-pipeline term of §4.6.1's in-array latency
-// L = 2*array_dim + mac_pipeline_depth, and its two structural properties:
-//   * it is a RIGID feed-forward shift -- depth P moves completion by exactly
-//     P, never by P*array_dim (the pipeline is not in the psum hop; RTL
+// Binds BOTH rigid feed-forward terms of §4.6.1's TMMA completion offset --
+// the MAC-pipeline term of the in-array latency L = 2*array_dim +
+// mac_pipeline_depth, and the tmem_rmw_pipeline_depth term of the TMEM
+// accumulate read-modify-write behind the array -- and their two shared
+// structural properties:
+//   * each is a RIGID feed-forward shift -- depth P moves completion by exactly
+//     P, never by P*array_dim (neither pipeline is in the psum hop; RTL
 //     tensor_pe.sv / commit 92e4cb7);
-//   * it does NOT touch the tile cadence -- back-to-back TMMAs still complete
+//   * neither touches the tile cadence -- back-to-back TMMAs still complete
 //     array_dim apart at any depth, because the weight double-buffering that
-//     sets the cadence is independent of the array's latency.
-// A model that folded the depth into the per-row hop, or that let latency
+//     sets the cadence is independent of both latencies.
+// A model that folded either depth into the per-row hop, or that let latency
 // leak into the steady-state spacing, fails one of these.
-TEST_CASE("TensorUnit: mac_pipeline_depth shifts TMMA completion rigidly and "
-          "leaves the tile cadence untouched",
+TEST_CASE("TensorUnit: mac_pipeline_depth and tmem_rmw_pipeline_depth shift "
+          "TMMA completion rigidly and leave the tile cadence untouched",
           "[timing][tensor]") {
     // Same cold-start chain as the pinned-cycle test above: weight_start = 6.
     constexpr uint64_t kWeightStart = 6;
     constexpr uint32_t kDim = 16;
 
-    auto first_two_completions = [](uint32_t mac_depth) {
+    auto first_two_completions = [](uint32_t mac_depth, uint32_t rmw_depth = 3) {
         Stats stats;
         TensorUnit tensor(kDim, /*fifo_depth=*/4, stats, /*num_banks=*/32,
                           /*stage_pair_slots=*/2, /*stage_a_reuse=*/true,
-                          mac_depth);
+                          mac_depth, rmw_depth);
         DispatchInput input;
         input.decoded.type = InstructionType::TMMA;
         input.warp_id = 0;
@@ -757,15 +765,16 @@ TEST_CASE("TensorUnit: mac_pipeline_depth shifts TMMA completion rigidly and "
         return completions;
     };
 
-    // Depth 0 is the pure standard-dataflow floor: S + array_dim + 2*array_dim.
+    // Depth 0 is the pure standard-dataflow floor: S + array_dim + 2*array_dim,
+    // plus the default 3-stage TMEM accumulate RMW behind the array.
     const auto d0 = first_two_completions(0);
     REQUIRE(d0.size() == 2);
-    CHECK(d0[0] == kWeightStart + 3 * kDim);  // 54
+    CHECK(d0[0] == kWeightStart + 3 * kDim + 3);  // 57
 
     // The shipped fit-proven depth: exactly +3, not +3*array_dim.
     const auto d3 = first_two_completions(3);
     REQUIRE(d3.size() == 2);
-    CHECK(d3[0] == kWeightStart + 3 * kDim + 3);  // 57
+    CHECK(d3[0] == kWeightStart + 3 * kDim + 3 + 3);  // 60
     CHECK(d3[0] - d0[0] == 3);
 
     // A deliberately large depth stays linear -- rigid, not compounding.
@@ -778,6 +787,31 @@ TEST_CASE("TensorUnit: mac_pipeline_depth shifts TMMA completion rigidly and "
     CHECK(d0[1] - d0[0] == kDim);
     CHECK(d3[1] - d3[0] == kDim);
     CHECK(d9[1] - d9[0] == kDim);
+
+    // ---- Second arm: the TMEM accumulate RMW depth -----------------------
+    // The RMW pipe sits BEHIND the array (read addr -> registered RAM q ->
+    // registered adder sum -> write presented), so it has exactly the same two
+    // structural properties as the MAC pipe: a rigid feed-forward shift on
+    // completion, and no effect at all on the tile cadence (the array's
+    // double-buffered weights keep back-to-back TMMAs bubble-free regardless
+    // of how deep the writeback path is). Fixed mac depth, varying rmw depth.
+    constexpr uint32_t kMacDepth = 3;
+    const auto r0 = first_two_completions(kMacDepth, /*rmw_depth=*/0);
+    REQUIRE(r0.size() == 2);
+    CHECK(r0[0] == kWeightStart + 3 * kDim + kMacDepth);  // 57
+
+    const auto r3 = first_two_completions(kMacDepth, /*rmw_depth=*/3);
+    REQUIRE(r3.size() == 2);
+    CHECK(r3[0] == kWeightStart + 3 * kDim + kMacDepth + 3);  // 60
+    CHECK(r3[0] - r0[0] == 3);
+
+    const auto r9 = first_two_completions(kMacDepth, /*rmw_depth=*/9);
+    REQUIRE(r9.size() == 2);
+    CHECK(r9[0] - r0[0] == 9);
+
+    CHECK(r0[1] - r0[0] == kDim);
+    CHECK(r3[1] - r3[0] == kDim);
+    CHECK(r9[1] - r9[0] == kDim);
 }
 
 // Binds claim #1 (SFU latency = 21 cycles, spec §2.3 / §4.5).

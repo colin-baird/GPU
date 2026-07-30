@@ -739,20 +739,23 @@ choice, not as a measurement.
 Let `S` be the cycle the weight stream begins (idle array — no scheduled
 entry ahead of it). §4.6.1's pinned formulas (`a_start = S+1`,
 `array_dim = 16`, in-array latency
-`L = 2·array_dim + mac_pipeline_depth = 35`):
+`L = 2·array_dim + mac_pipeline_depth = 35`, accumulate read-modify-write
+depth `R = tmem_rmw_pipeline_depth = 3`):
 
 ```
 weight stream:      S    .. S+15    (16 cycles, one row/cycle)
 activation stream:   S+1 .. S+16    (16 cycles, one row/cycle; a_start = S+1)
-completion (last output row, i=15): (S+1+15) + 35 = S + 51
+output rows exit:   S+36 .. S+51    (each presents its accumulate READ addr)
+accumulated writes: S+39 .. S+54    (R = 3 cycles behind the exit)
+completion (last output row, i=15): (S+1+15) + 35 + 3 = S + 54
 ```
 
 Setting `S = 0` reproduces the spec's own worked idle-array example verbatim
-(weight 0–15, activation 1–16, completion 51) — a sanity check that this is
+(weight 0–15, activation 1–16, completion 54) — a sanity check that this is
 just §4.6.1's identity restated symbolically, independent of how `S` itself
 is reached upstream (that's E-follow-on below).
 
-**Re-derivation note (2026-07-30).** This scenario previously read
+**Re-derivation note (2026-07-30, first pass).** This scenario previously read
 `completion = S + 33` from the older §4.6.1, which zeroed the horizontal
 traversal (a broadcast array) and carried no MAC pipeline. Both terms are now
 RTL-measured facts rather than modelling choices, so `L` moved 17 → 35. The
@@ -761,6 +764,23 @@ concrete instantiation below, and every relative identity in E2/E3, is
 untouched. Per this document's clean-room discipline, that makes this a
 re-derivation against a changed spec, not independent evidence for the new
 constant — the constant's evidence is the RTL fit, cited in §4.6.1.
+
+**Re-derivation note (2026-07-30, second pass).** The same treatment, one
+constant later. §4.6.1 now states the completion rule uniformly — *completion
+fires the cycle the op's final TMEM write is **presented*** — and `TMMA`'s
+writeback is a **read-modify-write** (it is `+=`), so a row exiting the array
+is not yet a row written: its old value is read on the exit cycle and the sum
+is presented `R = tmem_rmw_pipeline_depth = 3` cycles later, against the
+row-parity TMEM slices of §7.1. Completion therefore moved `S + 51` →
+`S + 54`, and the concrete instantiation's absolute completion `62` → **65**.
+This is again a **pure additive shift**: no hop of the chain below moves,
+`S` is unchanged, the steady-state cadence stays 16 (E2 is untouched
+numerically — a rigid feed-forward shift moves both completions equally), and
+E3's `C`-relative identity is untouched. And again it is a **re-derivation
+against a changed spec, not independent evidence**: the constant's evidence is
+the RTL accumulate datapath's stage count, cited in §4.6.1. `TMEMLD`/`TMEMZ`
+are unaffected (they overwrite, so they carry no RMW), which is why E3 needs
+no note of its own.
 
 **Concrete instantiation (ties `S` to a full-pipeline issue cycle).** Seven
 hops, each tied to a spec sentence; the two the prose does not pin are
@@ -819,25 +839,27 @@ X = 5        SMEM grant requested (fill pending, read ports free)  [FLAG E-a]
 S = 11       weight-stream start (both operands resident)
 11 .. 26     weight stream
 12 .. 27     activation stream (a_start = S+1)
-62           completion: S + 51
+47 .. 62     output rows exit the array; accumulate READ addresses presented
+50 .. 65     accumulated WRITEs presented (R = 3 behind)
+65           completion: S + 54
 ```
 
-So `S = T + 8` and completion `= T + 59 = 62`. The staging buffer costs this
+So `S = T + 8` and completion `= T + 62 = 65`. The staging buffer costs this
 scenario exactly the cold pair's **4 fetch cycles** against the pre-buffer
-chain (`S = T + 4`, completion 58); no other term in the identity moves.
+chain (`S = T + 4`); no other term in the identity moves.
 The completion cycle pins the composite `accept → first fetch = 2` and
 `last fetch → S = 1`, not the internal split flags E-a and E-b argue over
 (§ Group E preamble).
 
 *Corollary (not an observable of this program).* An A-reuse hit halves the
 fill to 2 fetches (§4.6.1), which would move a cold-array op's start to
-`S = 9` and its completion to 60. A single-`TMMA` program can never hit it
+`S = 9` and its completion to 63. A single-`TMMA` program can never hit it
 (nothing is resident at launch), and a second `TMMA` is governed by E2's
 back-to-back weight-stream cadence rather than by its own fill, so this is
 recorded as arithmetic, not as a claim.
 
 **Observable:** the `TMMA`'s completion cycle — the cycle `tensor_mma_count`
-increments — is **62** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
+increments — is **65** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
 single-warp launch.
 
 ### E2 — Back-to-back TMMA pair: steady-state +16 *(exact, relative)*
@@ -849,8 +871,14 @@ independent of the E1 accept/grant chain above):
 
 ```
 S₂ = S₁ + 16
-completion₂ = S₂ + 51 = (S₁ + 51) + 16 = completion₁ + 16
+completion₂ = S₂ + 54 = (S₁ + 54) + 16 = completion₁ + 16
 ```
+
+This identity is **invariant to the completion constant**, and deliberately
+so: `L` and the accumulate-RMW depth `R` are rigid feed-forward shifts that
+move both completions by the same amount, so the 2026-07-30 re-derivations
+(`S+33` → `S+51` → `S+54`) change nothing here. The `+54` above is written out
+only to keep the arithmetic legible.
 
 **Observable:** the second `TMMA`'s completion is exactly 16 cycles after the
 first's. Already validated by `test_tensor_orchestrator.cpp`'s "two warps'
@@ -872,18 +900,32 @@ TMMA completes @C  =>  TMEMZ executes @C, completes @C+1
 immediately after a TMMA completes exactly 1 cycle after the TMMA" — not
 re-added here.
 
-### E4 — TMEMRD: ungated, ordinary ALU offset-3 *(exact)*
+### E4 — TMEMRD: counter-ungated, ordinary ALU offset-3 *(exact)*
 
 `TMEMRD` executes on the `ALU` as an ordinary fixed-latency op — 1-cycle
 `ExecLatency`, offset 3 from P2's table, identical to any other ALU op
-(§4.7) — and it carries **no issue gate at all** (§4.3): the per-warp
+(§4.7) — and it carries **no counter-driven issue gate** (§4.3): the per-warp
 outstanding-tensor counter gates `TWAIT` and nothing else. Ordering a
 `TMEMRD` against the issuing warp's own queued TMEM writes is software's
 `TWAIT` discipline; a read of a row one of those writes still targets is
 UNPREDICTABLE (§7.1), which is a *data* contract with no timing content.
 There are therefore two derivations, and both are pinned by spec text alone.
 
-**(a) No gate — the read issues in program order.** With nothing else in the
+**Re-derivation note (2026-07-30).** §4.3 now gives `TMEMRD` one **structural**
+issue gate that did not exist when this scenario was written: TMEM is banked
+into two row-parity slices and the `TMMA` accumulate read-modify-write owns one
+parity's read port per drain cycle, so a `TMEMRD` whose row parity would
+collide at its execute cycle (issue + 2) is held out of issue for that cycle
+(§4.3, §7.1). **Both derivations below are numerically unchanged**, and the
+reason is checkable from E1's chain rather than assumed: with `T = 3` the
+`TMMA`'s accumulate-read window is `[S+36, S+51] = [47, 62]`, while (a)'s
+`TMEMRD` executes at cycle 8 and (b)'s executes past the completion entirely —
+neither is inside any accumulate window, so the gate is inert in both and the
+issue cycles stand as derived. Nothing about the gate is *evidenced* by this
+scenario; a program that does exercise it is a separate observable
+(`tmemrd_parity_gate_cycles`), not derived here.
+
+**(a) No counter gate — the read issues in program order.** With nothing else in the
 warp's way, a `TMEMRD` following a `TMMA` issues on the next scheduler cycle
 (P1's back-to-back independent-issue spacing of 1), *regardless* of the
 `TMMA`'s outstanding count:
@@ -941,10 +983,10 @@ following cycle, `C + 2`; its own unit-accept (2-operand ALU op, P2) is
 `C + 2 + 2 = C + 4`.
 
 **Concrete instantiation** (`{TMMA_LO; TWAIT; ADDI; ECALL}`, single warp,
-clean launch): `C = 62` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
+clean launch): `C = 65` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
 nor enter the tensor FIFO, so they perturb neither the preceding `TMMA`'s
 staging fill nor its array schedule). The `ADDI`'s stamped
-`issue_cycle = 66 = C+4`.
+`issue_cycle = 69 = C+4`.
 
 **Observable:** the first independent instruction after `TWAIT` has stamped
 `issue_cycle == completion + 4`. (Directly corroborates the dedicated tensor
@@ -981,7 +1023,7 @@ Three separate claims, all from §5.7/§4.6.1:
 3. **Release lands before the stream, not after it.** Because the array is
    fed from the staging buffer, ownership ends at fill end — which by E1's
    start gate is the cycle the weight stream *begins*. The whole
-   `[S, S+51]` array + drain interval therefore runs with the scratchpad read
+   `[S, S+54]` array + drain interval therefore runs with the scratchpad read
    ports free, and a queued `SHLD` waits at most one fill window rather than
    a tile period: §5.7's "`SHLD` starvation under a tensor stream is
    therefore **no longer a characteristic of the design**". Consecutive fills
@@ -991,8 +1033,8 @@ Three separate claims, all from §5.7/§4.6.1:
 **Concrete instantiation** (single `TMMA` from idle, `T = 3`): `X = A = 5`
 (E1) → grant committed `6` → fill fetches `7..10` → release `11`, the same
 cycle the weight stream starts → weight `11..26`, activation `12..27` →
-completion `62` (E1). Ownership is held for exactly **5** cycles (`6..10`),
-against a 51-cycle array latency and a 16-cycle steady-state tile period —
+completion `65` (E1). Ownership is held for exactly **5** cycles (`6..10`),
+against a 54-cycle array-plus-accumulate latency and a 16-cycle steady-state tile period —
 where the pre-buffer design held it for the whole `array_dim + 1 = 17`-cycle
 stream window.
 
@@ -1522,11 +1564,15 @@ edge accounting by one cycle** (and surfaced one test-only address-aliasing
 artifact) — see [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
 Group E's three absolute-cycle cases (E1/E4/E5) match, including the two
 flagged sub-cycle hops (the FIFO-accept/SMEM-request intra-unit timing and
-the accept→grant→fill-start two-hop reading). Their absolute numbers moved
-by the staging buffer's cold 4-cycle fill (`C` 40 → **44**) and were
-**re-derived after** that change rather than blind, so the flags are recorded
-as "consistent with the simulator" rather than resolved by it; see the
-resolution note. Highlights, with measured actuals:
+the accept→grant→fill-start two-hop reading). Their absolute numbers have moved
+three times since the original blind match — the staging buffer's cold 4-cycle
+fill (`C` 40 → 44), the RTL-measured in-array latency `L` 17 → 35 (44 → 62),
+and the accumulate read-modify-write depth behind the array (62 → **65**) —
+and each time were **re-derived after** the spec change rather than blind, so
+the flags are recorded as "consistent with the simulator" rather than resolved
+by it; see the resolution note. None of the three moved a *hop* in the chain:
+all three are additive shifts on the completion cycle alone. Highlights, with
+measured actuals:
 
 | Check | Reference | Measured | Verdict |
 |---|---|---|---|
@@ -1550,9 +1596,9 @@ resolution note. Highlights, with measured actuals:
 | C3 fully-scattered cadence (first→last line) | 31 (1 cmd/cyc) | 31 | ✅ |
 | C5 store hit: write-through, no gather wb | yes | yes | ✅ |
 | C6 5th miss stalls `MSHR_FULL`; reads | yes; 5 | yes; 5 | ✅ |
-| E1 single-TMMA completion from idle (`T=3`) | 44 | 44 | ✅ exact (re-derived post-staging-buffer — see resolution 8) |
-| E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / commit-issue offset | `C+4`; 1 | `C+4`=48; 1 | ✅ |
-| E5 first post-`TWAIT` dependent issue | `C+4` | `C+4`=48 | ✅ |
+| E1 single-TMMA completion from idle (`T=3`) | 65 | 65 | ✅ exact (re-derived post-staging-buffer, then after the `L` and accumulate-RMW constant changes — see resolution 8) |
+| E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / commit-issue offset | `C+4`; 1 | `C+4`=69; 1 | ✅ |
+| E5 first post-`TWAIT` dependent issue | `C+4` | `C+4`=69 | ✅ |
 
 Group-C structural facts and D2 are asserted by the pre-existing suite (all
 green): `test_cache` (coalesced-hit 32-slot fill, MSHR exhaustion, write-ack pin
@@ -1591,7 +1637,7 @@ counters are cited only where a scenario calls them out.
 | D2 | `fixed_writeback_preempted_cycles≥1`; `total_cycles` +1; frozen-cycle issue gap |
 | E1 | absolute `TMMA` completion cycle from idle (`tensor_mma_count` delta) |
 | E2, E3 | relative completion spacing/identity — covered by the dedicated tensor suite, not re-added here |
-| E4 | `TMEMRD` stamped `issue_cycle` ((a) `TMMA_issue+3`, ungated; (b) completion+4 behind the `TWAIT` drain); `commit_cycle - issue_cycle` (ordinary ALU offset) |
+| E4 | `TMEMRD` stamped `issue_cycle` ((a) `TMMA_issue+3`, counter-ungated; (b) completion+4 behind the `TWAIT` drain); `commit_cycle - issue_cycle` (ordinary ALU offset); `tmemrd_parity_gate_cycles == 0` in both (neither read falls inside an accumulate window, §4.3 gate inert) |
 | E5 | first post-`TWAIT` dependent op's stamped `issue_cycle` (= completion+4) |
 | E6 | SMEM grant/fill-window timing (`tensor_stream_smem_blocked_cycles`) — covered by the dedicated `test_smem_stream_arbitration.cpp` suite, not re-added here |
 
@@ -1712,8 +1758,12 @@ reference **fixed a choice**. Status after running the comparison:
    (§4.6.1) then inserted a 4-cycle cold fill ahead of the stream and moved
    ownership to the fill window (§5.7), so E1/E5/E6 were **re-derived**
    against the current spec text: fill `7..10`, `S = 11`, completion
-   **44** — which is what `RefTrace E1` asserts today, with `RefTrace E2`/`E3`
-   (doc E4/E5) chaining off the same `C` at `C+4 = 48`. That agreement is
+   **44**. Two later §4.6.1 constant changes then shifted that completion
+   again without touching a hop — `L` 17 → 35 (2026-07-30, the RTL column-flow
+   traversal plus the 3-stage MAC), then `+ tmem_rmw_pipeline_depth` (the
+   accumulate read-modify-write behind the array) — landing on **65**, which
+   is what `RefTrace E1` asserts today, with `RefTrace E2`/`E3` (doc E4/E5)
+   chaining off the same `C` at `C+4 = 69`. That agreement is
    real but was *not* obtained blind, so flags E-a and E-b are recorded as
    **consistent with the simulator**, not as independently resolved by it;
    the original blind match on the pre-buffer chain remains the stronger

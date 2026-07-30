@@ -117,6 +117,17 @@ struct TraceEvent {
     // instruction type, and unread unless decoded.type is TMMA/TMEM_LOAD.
     uint32_t tensor_a_base = 0;
     uint32_t tensor_b_base = 0;
+    // TENSOR — the ISSUE-TIME-RESOLVED TMEM row this op targets:
+    // (tmem_base[warp] + imm12) & 0xFFF, wrapped exactly once (spec sec 2.2).
+    // Captured for the same reason as the operand bases above: the functional
+    // model owns the per-warp TMEMBASE register, so it is the only place the
+    // resolution can happen without the timing model shadowing architectural
+    // state. The timing model's copy is what the orchestrator FIFO entry
+    // carries (TensorOp::effective_row) and what the TMEM accumulate-read
+    // schedule — and therefore the scheduler's TMEMRD parity issue gate (spec
+    // sec 4.3) — is derived from. Set for TMMA / TMEMLD / TMEMRD / TMEMZ;
+    // untouched (0) for every other instruction type.
+    uint32_t tensor_row = 0;
 
     // COPY — the fully resolved copy descriptor captured by the functional
     // model on the CPASYNC path, read from lane 0 (warp-uniform). Same shape

@@ -597,15 +597,18 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     // operands are fetched) -> operands resident, weight-stream start S = 11
     // (sec 4.6.1's start gate: the stream begins only once both operands are
     // fully resident) -> completion = S + array_dim + (2*array_dim +
-    // mac_pipeline_depth) = S+51 = 62
-    // (sec 4.6.1's pinned formula, array_dim=16). FLAGGED (see the
+    // mac_pipeline_depth) + tmem_rmw_pipeline_depth = S+54 = 65
+    // (sec 4.6.1's pinned formula, array_dim=16; completion fires the cycle
+    // the op's FINAL TMEM WRITE IS PRESENTED, and TMMA's `+=` writeback is a
+    // 3-stage read-modify-write against the row-parity TMEM slices behind the
+    // array). FLAGGED (see the
     // reference doc's Ambiguities): the exact accept->grant->fill-start
     // hop count (two registered hops vs. one) is the one link in this
     // chain not pinned to the cycle by spec text alone.
     auto c = tmma_completion_cycle({TMMA_LO(0, 0, 5), TWAIT(), ECALL()}, 1, 0);
     REQUIRE(c.has_value());
     CAPTURE(*c);
-    CHECK(*c == 62);
+    CHECK(*c == 65);
 }
 
 TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-3'): "
@@ -636,6 +639,12 @@ TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-3'): "
     // survived, this would be 0 and issue_cycle would sit ~30 cycles later).
     CHECK(ungated.stats.tmemrd_issued_nonzero_count == 1);
     CHECK(ungated.stats.tmemrd_hazard_violations == 0);
+    // The one STRUCTURAL gate a TMEMRD does carry (sec 4.3/7.1's row-parity
+    // TMEM read port) is inert here: this TMEMRD executes at cycle 8, and the
+    // TMMA's accumulate-read window is [completion-18, completion-3] = [47,
+    // 62]. Nothing was deferred, so the ungated issue cycle above is the
+    // unqualified one.
+    CHECK(ungated.stats.tmemrd_parity_gate_cycles == 0);
 
     // Doc E4(b) -- the SOFTWARE drain. The contract-conformant readback is
     // {TMMA; TWAIT; TMEMRD}: TWAIT releases and is issue-consumed at
@@ -656,9 +665,11 @@ TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-3'): "
     CHECK(rd->source_unit == ExecUnit::ALU);
     CHECK(rd->commit_cycle - rd->issue_cycle == 1);
     CHECK(rd->issue_cycle == *completion + 2 + 2);
-    // Drained before the read: neither checker counter fires.
+    // Drained before the read: neither checker counter fires, and the read is
+    // past the accumulate window entirely, so the parity gate is inert too.
     CHECK(r.stats.tmemrd_issued_nonzero_count == 0);
     CHECK(r.stats.tmemrd_hazard_violations == 0);
+    CHECK(r.stats.tmemrd_parity_gate_cycles == 0);
 }
 
 TEST_CASE("RefTrace E3 (Group E sec 'TWAIT consumed at issue'): TWAIT releases "

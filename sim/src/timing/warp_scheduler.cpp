@@ -124,6 +124,14 @@ bool WarpScheduler::is_scoreboard_clear(WarpId warp, const DecodedInstruction& d
     return true;
 }
 
+uint32_t WarpScheduler::resolved_tmem_row(WarpId warp,
+                                          const DecodedInstruction& d) const {
+    // Base-relative row resolution, spec sec 2.2 / 7.1: wrap (base + imm12)
+    // to 12 bits ONCE.
+    return (static_cast<uint32_t>(func_model_.tmem_base(warp)) + d.tmem_row) &
+           0xFFFu;
+}
+
 void WarpScheduler::observe_tmem_hazard(WarpId warp, const DecodedInstruction& d,
                                         uint32_t pc) {
     const bool is_tmem_write = d.type == InstructionType::TMMA ||
@@ -132,14 +140,12 @@ void WarpScheduler::observe_tmem_hazard(WarpId warp, const DecodedInstruction& d
     const bool is_tmem_read = d.type == InstructionType::TMEM_READ;
     if (!is_tmem_write && !is_tmem_read) return;
 
-    // Base-relative row resolution, spec sec 2.2 / 7.1: wrap (base + imm12)
-    // to 12 bits ONCE. Read from the functional model rather than a shadow
-    // copy so the checker cannot drift from the base TMEMBASE actually
-    // latched; this instruction's func_model_.execute() has already run at
-    // this point, and no TMEM op mutates the base, so it is the same value
-    // the architectural access used.
-    const uint32_t effective_row =
-        (static_cast<uint32_t>(func_model_.tmem_base(warp)) + d.tmem_row) & 0xFFFu;
+    // Read from the functional model rather than a shadow copy so the checker
+    // cannot drift from the base TMEMBASE actually latched; this
+    // instruction's func_model_.execute() has already run at this point, and
+    // no TMEM op mutates the base, so it is the same value the architectural
+    // access used -- and the same value the issue-time parity gate resolved.
+    const uint32_t effective_row = resolved_tmem_row(warp, d);
 
     if (is_tmem_write) {
         if (tmem_hazard_ != nullptr) {
@@ -551,6 +557,43 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = unit_busy_outcome(target);
                 continue;
             }
+        }
+
+        // TMEMRD parity issue gate (spec sec 4.3, 7.1) ----------------------
+        // TMEM is banked into two ROW-PARITY slices, and the TMMA accumulate is
+        // a read-modify-write: the orchestrator's drain owns one parity's read
+        // port on every cycle of a tile's accumulate window. A TMEMRD reads
+        // TMEM in its EXECUTE stage, two REGISTERED edges after issue (issue ->
+        // operand collect -> ALU execute), so the collision is resolved HERE,
+        // at issue, against the drain read that will be active 2 cycles from
+        // now -- the schedule is deterministic tens of cycles ahead, so no
+        // downstream stall, ALU hold, or writeback-slot change is needed and
+        // TMEMRD keeps its fixed 1-cycle execute latency.
+        //
+        // Peer of the tensor-FIFO occupancy gate above, but placed AFTER the
+        // combined issue gate so the counter below only ever counts a candidate
+        // that was OTHERWISE READY: the gate block mutates nothing on its pass
+        // path, so skipping here leaves no state behind. Like the TWAIT/CPWAIT
+        // holds (and unlike the structural unit-busy arms) it carries its own
+        // counter rather than folding into warp_stall_unit_busy -- nothing is
+        // BUSY here, a port is claimed for one cycle.
+        //
+        // Deferral bound: the blocked parity alternates every cycle, so a warp
+        // re-evaluated on consecutive cycles clears immediately. It is bounded
+        // in general by the ACCUMULATE WINDOW, not by two cycles -- round-robin
+        // selection and the parity alternation can share a period (they do at
+        // two warps), in which case a candidate is skipped on every one of its
+        // turns until the drain ends. That costs the machine ~nothing precisely
+        // because a competitor issues in each skipped slot (the machine is
+        // issue-bound), and tmemrd_parity_gate_cycles is what measures it.
+        // tensor_unit_ may be null in unit tests => never gated.
+        if (decoded.type == InstructionType::TMEM_READ &&
+            tensor_unit_ != nullptr &&
+            tensor_unit_->current_tmemrd_port_conflict(resolved_tmem_row(w, decoded) & 1u,
+                                               kTmemrdExecuteLookahead)) {
+            stats_.tmemrd_parity_gate_cycles++;
+            diagnostics_.next_mut()[w] = SchedulerIssueOutcome::TMEM_PORT_PARITY;
+            continue;
         }
 
         // Every operand gather is now a uniform single operand-collector cycle
