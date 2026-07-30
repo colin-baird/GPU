@@ -16,8 +16,16 @@
 // The kernel's head count is a COMPILE-TIME macro (AD_N_HEAD), so the bench
 // drives FOUR ELFs — the real config (12 heads) and the synthetic-small config
 // (2 heads), each in the single-stream and the AD_BATCHED arm — over a matrix of
-// T_cur values (1, 33, 65, 96; non-multiples of 32 and the real endpoints) and
-// warp counts (default 8 + adversarial 3).
+// T_cur values and warp counts (default 8 + adversarial 3).
+//
+// RUNTIME KV DEPTH (project-plans/firmly-braiding-finch.md P5). The kernel no
+// longer carries a compile-time depth: the per-head KV tile-run stride and the
+// per-warp score/P DRAM rows arrive as params words, so the T_cur sweep runs
+// 1, 33, 65, 96, 512 and 1024 — the last being the wpe context ceiling and 10.7x
+// the old SMEM-imposed 96. Each point sizes its cache for t_max = the 16-granular
+// pad of ITS OWN T_cur (which is what a real harness does, and which also varies
+// the runtime head stride from point to point instead of pinning it once), and the
+// device map is bump-allocated at run time from those sizes.
 //
 // BATCHED ARM (project-plans/widely-weaving-wren.md § Phase 2). The batched ELF
 // covers one layer x all heads x all B lockstep decode streams in ONE launch
@@ -77,46 +85,59 @@ constexpr int kExitPanic = 3;
 constexpr int kExitMismatch = 4;
 
 constexpr uint32_t kHD = AD_HEAD_DIM;    // 64
-constexpr uint32_t kTMax = AD_T_MAX;     // 96
 constexpr uint8_t kFidExp2Neg = static_cast<uint8_t>(AD_SFU_FID_EXP2NEG);      // 1
 constexpr uint8_t kFidRecipNorm = static_cast<uint8_t>(AD_SFU_FID_RECIP_NORM); // 11
 
 // The kernel's fixed geometry must match the pinned KV-cache layout helpers.
 static_assert(AD_HEAD_DIM == GPT2_KV_HEAD_DIM, "head_dim must match KV layout");
-static_assert(AD_T_MAX == GPT2_DECODE_T_MAX, "T_MAX must match KV layout");
 static_assert(AD_N_HEAD == GPT2_KV_N_HEAD, "real ELF head count must be 12");
 static_assert(AD_TILE == GPT2_KV_TILE, "tile edge must match KV layout");
-static_assert(AD_HEAD_STRIDE == (AD_T_MAX / AD_TILE) * (AD_HEAD_DIM / AD_TILE) * 256u,
-              "AD_HEAD_STRIDE must equal gpt2_kv_head_stride(head_dim, T_MAX)");
+static_assert(AD_T_CEILING == GPT2_DECODE_T_CEILING,
+              "the kernel's contracted depth ceiling must match the layout's");
 // The remaining tile-major agreement (which byte of a head's tile run holds
 // element (t, d)) is checked BEHAVIORALLY and per element: this bench writes the
 // device cache through gpt2_kv_elem_offset and the kernel reads it through
 // ad_kv_chunk_at, so any drift between the two shows up as a context mismatch.
+// The per-head tile-run STRIDE is likewise checked behaviorally: the host writes
+// at gpt2_kv_head_stride(hd, t_max) spacing and passes that same value as the
+// kernel's AD_PARAM_HEAD_STRIDE.
 
-// Synthetic memory map (default 64 MB config; clear of the kernel .data/stacks
-// pinned to [0x03F00000, 0x04000000)). Sized for the larger (12-head) config.
-constexpr uint32_t kQkvBase = 0x00100000u;    // int8 [3*n_head*64] qkv row
-constexpr uint32_t kKBase = 0x00110000u;      // int8 [n_head][T_MAX][64] K cache
-constexpr uint32_t kVBase = 0x00130000u;      // int8 [n_head][T_MAX][64] V cache
-constexpr uint32_t kCtxBase = 0x00150000u;    // int8 [n_head*64] ctx row
-constexpr uint32_t kParamsBase = 0x00151000u; // int32 params block
-constexpr uint32_t kCxmBase = 0x00152000u;    // int32 [n_head*64] ctx M
+// Batched sweep upper bound on the stream count.
+constexpr uint32_t kMaxStreams = 3u;
 
-// Batched-arm map (separate from the single-stream one above so the existing
-// rows' addresses — and therefore their cycle counts — are untouched). Every
-// region holds kMaxStreams consecutive per-stream copies; the region spacing is
-// sized for the 12-head config (block_bytes = 12*96*64 = 73,728 per stream).
-constexpr uint32_t kMaxStreams = 3u;          // batched sweep upper bound
-constexpr uint32_t kBQkvBase = 0x00200000u;   // int8 [S][3*n_head*64] qkv rows
-constexpr uint32_t kBKBase = 0x00300000u;     // int8 [S][n_head][T_MAX][64] K
-constexpr uint32_t kBVBase = 0x00500000u;     // int8 [S][n_head][T_MAX][64] V
-constexpr uint32_t kBCtxBase = 0x00700000u;   // int8 [S][n_head*64] ctx rows
-constexpr uint32_t kBParamsBase = 0x00710000u;  // int32 params block (8 words)
-constexpr uint32_t kBCxmBase = 0x00711000u;   // int32 [n_head*64] ctx M (shared)
-// Both param regions must hold the words their build reads.
-static_assert(kCxmBase - kParamsBase >= AD_PARAM_BYTES, "params region too small");
-static_assert(kBCxmBase - kBParamsBase >= AD_PARAM_BYTES_BATCHED,
-              "batched params region too small");
+// One point's device map, bump-allocated at run time because every region's size
+// depends on the point's cache depth (12 heads x 1024 positions x 64 = 786,432 B
+// per K block per stream, vs 73,728 at the old fixed 96). The default 64 MB
+// config's kernel .data/stacks are pinned to [0x03F00000, 0x04000000), so the
+// arena runs from 1 MB up to that mark. Both arms share the map; the
+// single-stream arm simply uses stream 0's regions.
+struct PointMap {
+    uint32_t qkv, k, v, ctx, params, cxm, ad_scratch, ad_row_stride, end;
+};
+
+constexpr uint32_t kArenaBase = 0x00100000u;
+constexpr uint32_t kArenaEnd = 0x03F00000u;
+
+PointMap make_point_map(uint32_t n_head, uint32_t n_stream, uint32_t t_max) {
+    uint32_t p = kArenaBase;
+    auto alloc = [&p](uint32_t bytes) {
+        const uint32_t base = p;
+        p += (bytes + 127u) & ~127u;
+        return base;
+    };
+    PointMap m{};
+    m.qkv = alloc(n_stream * 3u * n_head * kHD);
+    m.ctx = alloc(n_stream * n_head * kHD);
+    m.params = alloc(AD_PARAM_BYTES);
+    m.cxm = alloc(n_head * kHD * 4u);
+    m.ad_row_stride = gpt2_ad_row_stride(t_max);
+    m.ad_scratch = alloc(gpt2_ad_scratch_bytes(t_max, GPT2_AD_MAX_WARPS));
+    const uint32_t block = gpt2_kv_block_bytes(n_head, kHD, t_max);
+    m.k = alloc(n_stream * block);
+    m.v = alloc(n_stream * block);
+    m.end = p;
+    return m;
+}
 
 struct Config {
     const char* name;
@@ -126,12 +147,15 @@ struct Config {
 };
 
 struct Options {
-    uint64_t max_cycles = 5'000'000;
+    uint64_t max_cycles = 100'000'000;
     uint32_t memory_latency = SimConfig{}.external_memory_latency_cycles;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path;
     // Default matrix; overridable for focused runs.
-    std::vector<uint32_t> t_curs = {1u, 33u, 65u, 96u};
+    // 1/33/65 are non-multiples of the 32-wide strided-t chunk; 96 is the study
+    // schedule's depth (the old compile-time ceiling); 512 and 1024 are the
+    // runtime-depth points, 1024 being the wpe context ceiling (AD_T_CEILING).
+    std::vector<uint32_t> t_curs = {1u, 33u, 65u, 96u, 512u, 1024u};
     std::vector<uint32_t> warp_counts = {MAX_WARPS, 3u};
     // Stream counts for the batched arm (the single-stream arm is always 1).
     std::vector<uint32_t> stream_counts = {1u, 2u, 3u};
@@ -234,15 +258,25 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
     const uint32_t n_head = cfg.n_head;
     const uint32_t qkv_cols = 3u * n_head * kHD;    // [Q|K|V]; only Q is read
     const uint32_t ctx_cols = n_head * kHD;
-    const uint32_t block_bytes = gpt2_kv_block_bytes(n_head, kHD, kTMax);
-    // Stream-0 bases + per-stream strides. The single-stream arm keeps its
-    // original map (one stream, stride irrelevant).
-    const uint32_t qkv_base = cfg.batched ? kBQkvBase : kQkvBase;
-    const uint32_t k_base = cfg.batched ? kBKBase : kKBase;
-    const uint32_t v_base = cfg.batched ? kBVBase : kVBase;
-    const uint32_t ctx_base = cfg.batched ? kBCtxBase : kCtxBase;
-    const uint32_t params_base = cfg.batched ? kBParamsBase : kParamsBase;
-    const uint32_t cxm_base = cfg.batched ? kBCxmBase : kCxmBase;
+    // This point's cache depth: T_cur padded to the tile-major layout's 16-position
+    // granularity. Every stride below (and the kernel's AD_PARAM_HEAD_STRIDE) comes
+    // from it, so no two points share a geometry unless they share a depth.
+    const uint32_t t_max = ((t_cur + GPT2_KV_TILE - 1u) / GPT2_KV_TILE) * GPT2_KV_TILE;
+    const uint32_t block_bytes = gpt2_kv_block_bytes(n_head, kHD, t_max);
+    const PointMap map = make_point_map(n_head, n_stream, t_max);
+    if (map.end > kArenaEnd) {
+        std::cerr << "attention_decode[" << cfg.name << ", T=" << t_cur
+                  << "]: device map ends at " << map.end << ", past the arena\n";
+        fail_code = kExitError;
+        return false;
+    }
+    // Stream-0 bases + per-stream strides; the single-stream arm uses stream 0.
+    const uint32_t qkv_base = map.qkv;
+    const uint32_t k_base = map.k;
+    const uint32_t v_base = map.v;
+    const uint32_t ctx_base = map.ctx;
+    const uint32_t params_base = map.params;
+    const uint32_t cxm_base = map.cxm;
 
     // Synthetic inputs, DISTINCT PER STREAM (the stream index enters every seed)
     // so a stream-addressing mistake cannot produce a passing run.
@@ -251,7 +285,7 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
     // the row reference consumes. The device image is the tile-major pinned
     // layout, written element-wise through gpt2_kv_elem_offset below — so the
     // bench also proves host and kernel agree on the tiling.
-    const uint32_t logical_bytes = n_head * kTMax * kHD;
+    const uint32_t logical_bytes = n_head * t_max * kHD;
     std::vector<std::vector<int8_t>> kcache(n_stream,
                                             std::vector<int8_t>(static_cast<size_t>(logical_bytes)));
     std::vector<std::vector<int8_t>> vcache(n_stream,
@@ -261,11 +295,11 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
             qkv[s][c] = gen_i8(0x51u + s * 0x9E37u, 0u, c);
         }
         for (uint32_t h = 0; h < n_head; ++h) {
-            for (uint32_t t = 0; t < kTMax; ++t) {
-                const uint32_t off = (h * kTMax + t) * kHD;
+            for (uint32_t t = 0; t < t_max; ++t) {
+                const uint32_t off = (h * t_max + t) * kHD;
                 for (uint32_t d = 0; d < kHD; ++d) {
-                    kcache[s][off + d] = gen_i8(0x4Bu + s * 0x9E37u, h * kTMax + t, d);
-                    vcache[s][off + d] = gen_i8(0x56u + s * 0x9E37u, h * kTMax + t, d);
+                    kcache[s][off + d] = gen_i8(0x4Bu + s * 0x9E37u, h * t_max + t, d);
+                    vcache[s][off + d] = gen_i8(0x56u + s * 0x9E37u, h * t_max + t, d);
                 }
             }
         }
@@ -281,8 +315,8 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
     for (uint32_t s = 0; s < n_stream; ++s) {
         for (uint32_t h = 0; h < n_head; ++h) {
             const int8_t* q_h = &qkv[s][h * kHD];                      // Q block, head h
-            const int8_t* k_h = &kcache[s][h * kTMax * kHD];
-            const int8_t* v_h = &vcache[s][h * kTMax * kHD];
+            const int8_t* k_h = &kcache[s][h * t_max * kHD];
+            const int8_t* v_h = &vcache[s][h * t_max * kHD];
             gpt2_golden::attention_decode_row_reference(
                 q_h, k_h, v_h, t_cur, kHD, sfu, kFidExp2Neg, kFidRecipNorm, score_m,
                 score_s, &cx_m[h * kHD], cx_s, &golden[s * ctx_cols + h * kHD]);
@@ -305,10 +339,10 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
         }
         // Logical -> tile-major scatter (the pinned cache layout).
         for (uint32_t h = 0; h < n_head; ++h) {
-            for (uint32_t t = 0; t < kTMax; ++t) {
+            for (uint32_t t = 0; t < t_max; ++t) {
                 for (uint32_t d = 0; d < kHD; ++d) {
-                    const uint32_t off = gpt2_kv_elem_offset(h, t, d, kHD, kTMax);
-                    const uint32_t src = (h * kTMax + t) * kHD + d;
+                    const uint32_t off = gpt2_kv_elem_offset(h, t, d, kHD, t_max);
+                    const uint32_t src = (h * t_max + t) * kHD + d;
                     model.memory().write8(k_base + s * block_bytes + off,
                                           static_cast<uint8_t>(kcache[s][src]));
                     model.memory().write8(v_base + s * block_bytes + off,
@@ -330,6 +364,14 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
         model.memory().write32(params_base + AD_PARAM_QKV_STRIDE, qkv_cols);
         model.memory().write32(params_base + AD_PARAM_CTX_STRIDE, ctx_cols);
     }
+    // Runtime KV depth (both arms): the per-head tile-run stride at this depth and
+    // this launch's per-warp score/P DRAM rows.
+    model.memory().write32(params_base + AD_PARAM_HEAD_STRIDE,
+                           gpt2_kv_head_stride(kHD, t_max));
+    model.memory().write32(params_base + AD_PARAM_SCORE_BASE, map.ad_scratch);
+    model.memory().write32(params_base + AD_PARAM_P_BASE,
+                           map.ad_scratch + GPT2_AD_MAX_WARPS * map.ad_row_stride);
+    model.memory().write32(params_base + AD_PARAM_ROW_STRIDE, map.ad_row_stride);
     for (uint32_t c = 0; c < ctx_cols; ++c) {
         model.memory().write32(cxm_base + c * 4u, static_cast<uint32_t>(cx_m[c]));
     }
@@ -395,7 +437,8 @@ int run(const Options& options) {
     uint32_t points = 0;
 
     std::cout << "attention-decode (C kernel_cc, synthetic) verification matrix\n";
-    std::cout << "  head_dim=" << kHD << " T_MAX=" << kTMax
+    std::cout << "  head_dim=" << kHD << " T_cur ceiling=" << AD_T_CEILING
+              << " (cache depth per point = T_cur padded to " << GPT2_KV_TILE << ")"
               << " memory backend=" << options.memory_backend << "\n";
     std::cout << std::left << std::setw(11) << "  config" << std::setw(7) << "T_cur"
               << std::setw(6) << "nw" << std::setw(4) << "S" << std::setw(11) << "cycles"
@@ -407,8 +450,8 @@ int run(const Options& options) {
         const std::vector<uint32_t> streams =
             cfg.batched ? options.stream_counts : std::vector<uint32_t>{1u};
         for (uint32_t t_cur : options.t_curs) {
-            if (t_cur == 0u || t_cur > kTMax) {
-                throw std::invalid_argument("t_cur must be in [1, T_MAX]");
+            if (t_cur == 0u || t_cur > AD_T_CEILING) {
+                throw std::invalid_argument("t_cur must be in [1, AD_T_CEILING]");
             }
             for (uint32_t nw : options.warp_counts) {
                 if (nw == 0u || nw > MAX_WARPS) {

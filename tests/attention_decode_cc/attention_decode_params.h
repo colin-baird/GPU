@@ -23,6 +23,23 @@
  * int8 under the spec §2.2 XOR row swizzle; see gpt2_decode_layout.h) — this
  * kernel does NOT append the new token's K/V (that is a separate step).
  *
+ * RUNTIME KV DEPTH (project-plans/firmly-braiding-finch.md P5). Nothing here is
+ * sized by a compile-time T ceiling any more:
+ *   * the only t_max-dependent KV stride — a head's tile-run size inside a K (or
+ *     V) block — arrives as the params word AD_PARAM_HEAD_STRIDE (the host mirror
+ *     is gpt2_kv_head_stride(head_dim, t_max)); every other address term is a
+ *     function of t alone and needs no ceiling;
+ *   * the per-warp SCORE and P rows live in DRAM SCRATCH (params words
+ *     AD_PARAM_SCORE_BASE / AD_PARAM_P_BASE / AD_PARAM_ROW_STRIDE), not SMEM, so
+ *     the 32 KB scratchpad no longer bounds T. SMEM keeps ONLY the 32-word
+ *     per-warp reduction row. Score/P rows are per-WARP and read back by the SAME
+ *     warp that wrote them (never cross-warp), so the eviction needs no extra
+ *     barrier — the two existing barriers still cover exactly the reduction row;
+ *   * the strided-t chunk count is ceil(t_cur/32) computed from arg5, so the work
+ *     tracks the LIVE depth rather than a padded ceiling.
+ * t_cur therefore ranges over [1, 1024] (the wpe context extent) with the map
+ * budget — not the kernel — as the only cap.
+ *
  * HEADS SWEEP WARPS IN UNIFORM WAVES. num_waves = ceil(n_head/num_warps); in
  * wave w warp `warp` owns head = w*num_warps + warp (active iff head < n_head).
  * Every resident warp executes the SAME barrier count regardless of active head
@@ -63,12 +80,19 @@
  *   [3] cx_m_base uint32  DRAM base of this LAYER's n_head*head_dim per-column
  *                         int32 ctx M (indexed by global column 64h + d)
  *   -- words [4..7] are read ONLY by the AD_BATCHED build; the single-stream
- *      kernel's param reads are exactly [0..3] as before --
+ *      kernel skips them --
  *   [4] n_stream    uint32  live stream count B (RUNTIME: ONE batched ELF serves
  *                           every B; there are no per-B builds)
  *   [5] kv_stride   uint32  bytes between consecutive streams' KV caches
  *   [6] qkv_stride  uint32  bytes between consecutive streams' qkv rows
  *   [7] ctx_stride  uint32  bytes between consecutive streams' ctx rows
+ *   -- words [8..11] are the RUNTIME-KV-DEPTH block, read by BOTH builds --
+ *   [8]  head_stride uint32 bytes one head's tile run occupies inside a K (or V)
+ *                          block == gpt2_kv_head_stride(head_dim, t_max)
+ *   [9]  score_base  uint32 DRAM base of warp 0's int32 score row
+ *   [10] p_base      uint32 DRAM base of warp 0's int32 P row
+ *   [11] row_stride  uint32 bytes between consecutive warps' score (and P) rows;
+ *                          must be >= 4*t_cur (the host pads it to 128 B)
  * The host writes words [4..7] only when launching the batched ELF; the offsets
  * are declared unconditionally because the host harness (compiled without
  * AD_BATCHED) needs them to address the block.
@@ -78,20 +102,21 @@
 
 /* ---- Dims (fixed at compile time) ---------------------------------------- */
 #define AD_HEAD_DIM   64u   /* head_dim (== GPT2_KV_HEAD_DIM)                  */
-#define AD_T_MAX      96u   /* max cached positions (== GPT2_DECODE_T_MAX)     */
 #define AD_LANES      32u   /* warp width                                     */
-/* Cached positions each lane owns (strided t = lane + 32*chunk). 96/32 = 3. */
-#define AD_CHUNKS     (AD_T_MAX / AD_LANES)
+/* Highest cached-position count the kernel is contracted for: the wpe context
+ * extent. It is NOT a stride source (every stride is runtime) — it exists so the
+ * host can bound-check t_cur and size the score/P scratch. */
+#define AD_T_CEILING  1024u
 
 /* ---- TILE-MAJOR KV geometry (mirrors gpt2_decode_layout.h) ---------------- */
 /* The pinned cache is [head][t_tile][d_tile][16 t][16 d] int8 under the spec
  * §2.2 intra-tile XOR row swizzle (project-plans/firmly-braiding-finch.md P2),
- * so a head's K/V is a dense run of 256-B TMMA tiles. These are the strides the
- * kernel's addressing needs; the host mirror is gpt2_kv_chunk_offset(). */
+ * so a head's K/V is a dense run of 256-B TMMA tiles. Everything the addressing
+ * needs is a function of t EXCEPT the per-head tile-run size, which depends on
+ * the cache depth and therefore arrives as AD_PARAM_HEAD_STRIDE. The host mirror
+ * of the whole scheme is gpt2_kv_chunk_offset(). */
 #define AD_TILE        16u                          /* TMMA tile edge          */
 #define AD_D_TILES     (AD_HEAD_DIM / AD_TILE)      /* 4 at head_dim 64        */
-#define AD_T_TILES     (AD_T_MAX / AD_TILE)         /* 6 at T_MAX 96           */
-#define AD_HEAD_STRIDE (AD_T_TILES * AD_D_TILES * 256u)  /* 6144 B per head    */
 
 /* Compile-time head count. Real GPT-2 config is 12; the synthetic-small CI
  * config is 2. One source builds both via a DEFINES override with an #ifndef
@@ -121,23 +146,28 @@
 #define AD_PARAM_KV_STRIDE  20u
 #define AD_PARAM_QKV_STRIDE 24u
 #define AD_PARAM_CTX_STRIDE 28u
-/* Bytes each build reads out of arg4 (hosts assert their param region fits). */
-#define AD_PARAM_BYTES         16u
-#define AD_PARAM_BYTES_BATCHED 32u
+/* Runtime-KV-depth block (read by BOTH builds; see the block comment). */
+#define AD_PARAM_HEAD_STRIDE 32u
+#define AD_PARAM_SCORE_BASE  36u
+#define AD_PARAM_P_BASE      40u
+#define AD_PARAM_ROW_STRIDE  44u
+/* Bytes each build reads out of arg4 (hosts assert their param region fits).
+ * The single-stream build reads [0..3] + [8..11] and the batched build reads all
+ * twelve, so both need a region covering word 11. */
+#define AD_PARAM_BYTES         48u
+#define AD_PARAM_BYTES_BATCHED 48u
 
 /* ============================================================================
- * SMEM MAP (32,768 B budget). Three per-warp regions, indexed by warp id:
- *   scores : AD_T_MAX int32 per warp   (this warp's head's score row)
- *   p      : AD_T_MAX int32 per warp   (this warp's head's stored int8 P, as
- *                                       int32 words for the P.V accumulation)
- *   red    : 32 int32 per warp         (cross-lane max/sum reduction scratch)
- * At the default 8 warps: (96+96+32)*4 = 896 B/warp * 8 = 7,168 B <= 32 KB.
+ * SMEM MAP (32,768 B budget). ONE per-warp region, indexed by warp id:
+ *   red : 32 int32 per warp   (cross-lane max/sum reduction scratch)
+ * At the default 8 warps: 128 B/warp * 8 = 1,024 B <= 32 KB, INDEPENDENT of the
+ * cache depth. The score and P rows used to sit here too (T_MAX int32 each per
+ * warp), which is exactly what capped T at 96; they now live in DRAM scratch
+ * (AD_PARAM_SCORE_BASE / AD_PARAM_P_BASE / AD_PARAM_ROW_STRIDE) —
+ * project-plans/firmly-braiding-finch.md P5, design in
+ * project-plans/plainly-stretching-plover.md § "Decode attention, runtime T".
  * ------------------------------------------------------------------------- */
-#define AD_SMEM_SCORE_OFF      0u
-#define AD_SMEM_SCORE_PER_WARP (AD_T_MAX * 4u)                 /* 384 B         */
-#define AD_SMEM_P_OFF          (AD_SMEM_SCORE_OFF + AD_SMEM_SCORE_PER_WARP * 8u)
-#define AD_SMEM_P_PER_WARP     (AD_T_MAX * 4u)                 /* 384 B         */
-#define AD_SMEM_RED_OFF        (AD_SMEM_P_OFF + AD_SMEM_P_PER_WARP * 8u)
+#define AD_SMEM_RED_OFF        0u
 #define AD_SMEM_RED_PER_WARP   (AD_LANES * 4u)                 /* 128 B         */
 #define AD_SMEM_PEAK           (AD_SMEM_RED_OFF + AD_SMEM_RED_PER_WARP * 8u)
 
@@ -148,10 +178,6 @@
 #define AD_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
-AD_STATIC_ASSERT(AD_T_MAX % AD_LANES == 0u,
-                 "T_MAX must be a multiple of the warp width (strided t owners)");
-AD_STATIC_ASSERT(AD_T_MAX % AD_TILE == 0u,
-                 "T_MAX must be a whole number of t-tiles (tile-major cache)");
 AD_STATIC_ASSERT(AD_HEAD_DIM % AD_TILE == 0u,
                  "head_dim must be a whole number of d-tiles (tile-major cache)");
 AD_STATIC_ASSERT(AD_D_TILES != 0u && 8u % AD_D_TILES == 0u,
@@ -160,9 +186,11 @@ AD_STATIC_ASSERT(AD_HEAD_DIM == 2u * AD_LANES,
                  "head_dim must be 2*lanes (each lane owns 2 output columns)");
 AD_STATIC_ASSERT(AD_P_RSHIFT == 9u, "P_RSHIFT is 9 (mirrors _P_RSHIFT)");
 AD_STATIC_ASSERT(AD_SMEM_PEAK <= 32768u, "SMEM peak exceeds 32 KB");
-AD_STATIC_ASSERT(AD_PARAM_BYTES == AD_PARAM_CX_M_BASE + 4u,
-                 "single-stream params block is words [0..3]");
-AD_STATIC_ASSERT(AD_PARAM_BYTES_BATCHED == AD_PARAM_CTX_STRIDE + 4u,
-                 "batched params block is words [0..7]");
+AD_STATIC_ASSERT(AD_PARAM_BYTES == AD_PARAM_ROW_STRIDE + 4u,
+                 "params block runs through the runtime-KV-depth word [11]");
+AD_STATIC_ASSERT(AD_PARAM_BYTES_BATCHED == AD_PARAM_BYTES,
+                 "both builds address the same 12-word params block");
+AD_STATIC_ASSERT(AD_T_CEILING % AD_TILE == 0u,
+                 "the contracted depth ceiling must be a whole number of t-tiles");
 
 #endif /* ATTENTION_DECODE_PARAMS_H */

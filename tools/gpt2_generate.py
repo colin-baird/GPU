@@ -15,15 +15,22 @@ the cycle-accurate performance model.  Expect minutes of wall clock per token
 (~43.8M simulated cycles for the prefill, ~10.1M per decode token at 8 warps);
 `--steps` is what you tune.
 
-LIMITS inherited from the shipped kernel shapes (see the bench header):
-    prompt      1..64 tokens         (the prefill attention tile is T=64)
-    prompt+gen  <= 96 tokens         (the pinned KV cache depth)
+LIMITS (budgets, not kernel shapes, since
+project-plans/firmly-braiding-finch.md P5 made the decode side's T runtime):
+    prompt      1..1024 tokens       (the wpe position-embedding extent), and the
+                                     prefill scratch map must fit 512 MiB
+    prompt+gen  the KV cache + score/P scratch must fit above the pinned cache
+                base; the bench fails loudly with the numbers if not
+A prompt of 64 or fewer tokens is padded to the fused attention tile's 64 rows;
+a longer one prefills at its exact length on the decomposed attention arm.
 
 --verify additionally runs `gpt2_model.py gen-ref` — the Phase-0 fixed-point
 model's free-running greedy trace for the SAME prompt, computed from the
 committed artifacts — and requires the simulator's ids to match it exactly.
 That is the standing gate on the short-prompt (pad-to-64) path, which has no
-committed golden of its own.
+committed golden of its own.  --verify-logits strengthens it to EVERY step's raw
+int32 logits row (gen-ref --logits-trace-out vs the bench's --ref-logits-trace),
+which is what the long free-running gate (prompt 200 + 100 steps) runs.
 
 Exit codes: 0 ok, 1 error, 4 verify mismatch, 77 skip (no weights / no bench).
 """
@@ -32,6 +39,7 @@ import argparse
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,10 +89,21 @@ def main():
     ap.add_argument('--model-dir', default=os.path.join(_ROOT, 'models', 'gpt2'))
     ap.add_argument('--num-warps', type=int, default=8)
     ap.add_argument('--memory-backend', default='fixed', choices=('fixed', 'dramsim3'))
+    ap.add_argument('--prompt-len', type=int, default=0,
+                    help='truncate the tokenized prompt to its first L ids '
+                         '(0 = the whole prompt); the reference sees the same ids')
     ap.add_argument('--pad-id', type=int, default=50256,
-                    help='id used to pad a short prompt out to the T=64 prefill tile')
+                    help='id used to pad a prompt of <= 64 tokens out to the '
+                         'fused-attention prefill tile')
     ap.add_argument('--verify', action='store_true',
                     help="require the ids to match gpt2_model.py's fixed-point trace")
+    ap.add_argument('--verify-logits', action='store_true',
+                    help='also require every step\'s raw int32 logits row to match '
+                         '(implies --verify)')
+    ap.add_argument('--refresh-ref', action='store_true',
+                    help='ignore any cached gen-ref output and regenerate it '
+                         '(the cache lives in <model-dir>/artifacts/gen_ref_cache, '
+                         'keyed on the exact prompt ids and step count)')
     ap.add_argument('--json', action='store_true',
                     help='emit one JSON object (ids, text, cycles) instead of a report')
     args = ap.parse_args()
@@ -104,17 +123,85 @@ def main():
         print("SKIP: numpy is required by tools/gpt2_model.py")
         return EXIT_SKIP
 
+    if args.verify_logits:
+        args.verify = True
     text_args = ['--text', args.text] if args.text else ['--text-file', args.text_file]
     tmp = tempfile.mkdtemp(prefix='gpt2_generate_')
     try:
         ids_bin = os.path.join(tmp, 'prompt_ids.bin')
-        enc = _model_py(['prompt', args.model_dir] + text_args + ['--out', ids_bin])
+        # --max-len is the tokenizer subcommand's own guard rail; the LENGTH policy
+        # lives in the bench (context extent + map budget), so lift it here and let
+        # --prompt-len / the bench do the bounding.
+        enc = _model_py(['prompt', args.model_dir] + text_args +
+                        ['--out', ids_bin, '--max-len', '100000'])
         prompt_ids = _ids_line(enc, 'tokens')
+        # --prompt-len truncates BOTH sides from the same file, so the reference is
+        # computed for exactly the ids the simulator reads.
+        if args.prompt_len:
+            if args.prompt_len > len(prompt_ids):
+                sys.stderr.write(f"--prompt-len {args.prompt_len} exceeds the "
+                                 f"{len(prompt_ids)} tokenized ids\n")
+                return EXIT_ERROR
+            prompt_ids = prompt_ids[:args.prompt_len]
+            with open(ids_bin, 'wb') as f:
+                f.write(struct.pack(f'<{len(prompt_ids)}i', *prompt_ids))
+
+        # The reference runs FIRST when logits are gated: the bench needs the trace
+        # file as an input, and a bad reference should fail in seconds rather than
+        # after the (minutes-to-hours) simulated run.
+        #
+        # gen-ref re-forwards the whole sequence in numpy once per step (~77 min at
+        # prompt 200 / 100 steps), but its output is a pure function of (prompt ids,
+        # steps), so it is CACHED under <model-dir>/artifacts/gen_ref_cache keyed on
+        # exactly that pair. --refresh-ref forces regeneration.
+        ref_ids, ref_ids_bin, trace_bin = None, None, None
+        if args.verify:
+            import hashlib
+            with open(ids_bin, 'rb') as f:
+                ids_bytes = f.read()
+            key = (f"{hashlib.sha256(ids_bytes).hexdigest()[:16]}"
+                   f"_s{args.steps}")
+            cache_dir = os.path.join(args.model_dir, 'artifacts', 'gen_ref_cache')
+            c_ids = os.path.join(cache_dir, f'{key}.ids.bin')
+            c_trace = os.path.join(cache_dir, f'{key}.trace.bin')
+            hit = (not args.refresh_ref and os.path.exists(c_ids)
+                   and (not args.verify_logits or os.path.exists(c_trace)))
+            if hit:
+                with open(c_ids, 'rb') as f:
+                    d = f.read()
+                ref_ids = list(struct.unpack(f'<{len(d) // 4}i', d))
+                if args.verify_logits:
+                    ref_ids_bin, trace_bin = c_ids, c_trace
+                if not args.json:
+                    print(f"reference: cache hit ({key})", flush=True)
+            else:
+                ref_args = ['gen-ref', args.model_dir, '--ids-file', ids_bin,
+                            '--steps', str(args.steps),
+                            '--artifacts-dir',
+                            os.path.join(args.model_dir, 'artifacts')]
+                if args.verify_logits:
+                    trace_bin = os.path.join(tmp, 'ref_logits_trace.bin')
+                    ref_args += ['--logits-trace-out', trace_bin]
+                ref = _model_py(ref_args)
+                ref_ids = _ids_line(ref, 'generated')
+                if args.verify_logits:
+                    ref_ids_bin = os.path.join(tmp, 'ref_ids.bin')
+                    with open(ref_ids_bin, 'wb') as f:
+                        f.write(struct.pack(f'<{len(ref_ids)}i', *ref_ids))
+                os.makedirs(cache_dir, exist_ok=True)
+                with open(c_ids + '.part', 'wb') as f:
+                    f.write(struct.pack(f'<{len(ref_ids)}i', *ref_ids))
+                os.replace(c_ids + '.part', c_ids)
+                if args.verify_logits:
+                    shutil.copyfile(trace_bin, c_trace + '.part')
+                    os.replace(c_trace + '.part', c_trace)
 
         cmd = [bench, f'--prompt-file={ids_bin}', f'--steps={args.steps}',
                f'--pad-id={args.pad_id}', f'--num-warps={args.num_warps}',
                f'--memory-backend={args.memory_backend}',
                f'--artifacts-dir={os.path.join(args.model_dir, "artifacts")}', '--json']
+        if trace_bin:
+            cmd += [f'--ref-ids-file={ref_ids_bin}', f'--ref-logits-trace={trace_bin}']
         if not args.json:
             print(f"prompt: {len(prompt_ids)} tokens -> simulating "
                   f"{args.steps} generated token(s) at {args.num_warps} warps "
@@ -135,13 +222,10 @@ def main():
         prompt_text = _model_py(['detokenize', args.model_dir,
                                  '--ids', ' '.join(str(i) for i in prompt_ids)])
 
-        verdict = None
-        if args.verify:
-            ref = _model_py(['gen-ref', args.model_dir] + text_args +
-                            ['--steps', str(args.steps),
-                             '--artifacts-dir', os.path.join(args.model_dir, 'artifacts')])
-            ref_ids = _ids_line(ref, 'generated')
-            verdict = (ref_ids == gen_ids)
+        verdict = None if ref_ids is None else (ref_ids == gen_ids)
+        if args.verify_logits and verdict:
+            verdict = (report.get('ref_logit_mismatches', -1) == 0
+                       and report.get('ref_id_mismatches', -1) == 0)
 
         if args.json:
             report['prompt_text'] = prompt_text.rstrip('\n')
@@ -167,8 +251,10 @@ def main():
             print("  stage classes  : " + ", ".join(
                 f"{k} {100.0 * split[k] / cyc:.1f}%" for k in order))
             if verdict is not None:
+                what = 'ids + every step\'s int32 logits row' if args.verify_logits \
+                       else 'ids'
                 print(f"  vs fixed-point reference: "
-                      f"{'MATCH (bit-exact ids)' if verdict else 'MISMATCH'}")
+                      f"{'MATCH (bit-exact ' + what + ')' if verdict else 'MISMATCH'}")
         if verdict is False:
             sys.stderr.write("gpt2_generate: simulator ids differ from the "
                              "fixed-point reference trace\n")

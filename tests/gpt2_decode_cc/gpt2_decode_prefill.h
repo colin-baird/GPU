@@ -20,6 +20,17 @@
 // These routines only launch and report failure through gpt2_chain::g_failed
 // (checked via their bool return), matching the chain's existing discipline.
 //
+// ARBITRARY PROMPT LENGTH (project-plans/firmly-braiding-finch.md P5). The
+// routines are parameterized on a PrefillRT — the prompt length T plus the
+// runtime scratch map make_prefill_layout(t_pad_m_for(T), t_pad_n_for(T)) — so a
+// decode bench can prefill any length the model can position-encode, not just the
+// flagship 64. At T == 64 make_prefill_rt() reproduces gpt2_prefill::kMap field
+// for field (the layout header's own static_asserts prove it), so the four
+// 64-token decode benches are byte-identical to their pre-P5 selves. Past 64 the
+// block chain takes the DECOMPOSED attention arm (Phase 3) automatically, exactly
+// as the prefill flagship does — the fused attention_head kernel is built for
+// exactly ATTN_T rows.
+//
 // REAL-ONLY. Every address here comes from gpt2_prefill_layout.h /
 // gpt2_manifest.h / gpt2_layer_consts.h, so this header is only includable in a
 // GPT2_HAVE_MANIFEST build (the benches include it inside that guard).
@@ -80,13 +91,43 @@ using gpt2_chain::MatmulElfs;
 using gpt2_chain::Options;
 using gpt2_chain::run_block;
 
-// ---- fixed descriptors over the real prefill scratch map --------------------
-inline BlockDims block_dims() { return BlockDims{kC, kQkvN, kFF, kT, t_pad_m_for(kT), kNHead, kHD}; }
+// ---- the runtime prefill shape ---------------------------------------------
+// One prompt length plus the scratch map built for it. `lo` at T == 64 IS
+// gpt2_prefill::kMap (asserted field by field in gpt2_prefill_layout.h), so a
+// 64-token caller is unaffected by the parameterization.
+struct PrefillRT {
+    uint32_t T = kT;
+    PrefillLayout lo = kMap;
+};
 
-inline BlockBufs block_bufs() {
-    return BlockBufs{kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv, kMap.q_head, kMap.k_head,
-                     kMap.v_head, kMap.ctx_head, kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu,
-                     kMap.fc2_c, kMap.mlp_out, kMap.attn_params, kMap.rq_params};
+// Build the shape for prompt length T. Returns false (with a message) if the
+// length is outside the model's context extent or does not fit the 512 MiB map —
+// both hard budgets, never rounded.
+inline bool make_prefill_rt(uint32_t T, PrefillRT& out) {
+    if (T < 1u || T > kMaxSeqLen) {
+        std::cerr << "  prompt length " << T << " outside [1, " << kMaxSeqLen
+                  << "] (the wpe position-embedding extent)\n";
+        return false;
+    }
+    out.T = T;
+    out.lo = make_prefill_layout(t_pad_m_for(T), t_pad_n_for(T));
+    if (!layout_fits(out.lo)) {
+        std::cerr << "  prompt length " << T << " needs a " << out.lo.scratch_end
+                  << "-byte scratch map; 512 MiB is a hard budget\n";
+        return false;
+    }
+    return true;
+}
+
+// ---- descriptors over one runtime prefill shape -----------------------------
+inline BlockDims block_dims(const PrefillRT& rt) {
+    return BlockDims{kC, kQkvN, kFF, rt.T, rt.lo.t_pad_m, kNHead, kHD};
+}
+
+inline BlockBufs block_bufs(const PrefillLayout& lo) {
+    return BlockBufs{lo.resid_cur, lo.resid1, lo.post_ln, lo.qkv_c, lo.qkv, lo.q_head, lo.k_head,
+                     lo.v_head, lo.ctx_head, lo.ctx, lo.proj_c, lo.attn_out, lo.fc1_c, lo.gelu,
+                     lo.fc2_c, lo.mlp_out, lo.attn_params, lo.rq_params};
 }
 
 inline ChainElfs chain_elfs(const MatmulElfs& mm) {
@@ -98,32 +139,33 @@ inline ChainElfs chain_elfs(const MatmulElfs& mm) {
 // ---- one-time weight prep (12 layers + lm_head) -----------------------------
 // Host-side [out][in] -> [in][out] transpose into the resident weight region:
 // the HPS-DMA weight-prep analog, not simulated fabric traffic.
-inline void prep_weights(FlatMemory& mem, const std::string& bin) {
+inline void prep_weights(FlatMemory& mem, const std::string& bin,
+                         const PrefillLayout& lo) {
     for (uint32_t L = 0; L < kNLayer; ++L) {
         const auto& c = kLayer[L];
-        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, kMap.layer_qkv_wt(L), mem);
-        load_weight_transposed(bin, c.proj_wq_off, kC, kC, kMap.layer_proj_wt(L), mem);
-        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, kMap.layer_fc1_wt(L), mem);
-        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, kMap.layer_fc2_wt(L), mem);
+        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, lo.layer_qkv_wt(L), mem);
+        load_weight_transposed(bin, c.proj_wq_off, kC, kC, lo.layer_proj_wt(L), mem);
+        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, lo.layer_fc1_wt(L), mem);
+        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, lo.layer_fc2_wt(L), mem);
     }
-    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, kMap.lm_wt, mem);
+    load_weight_transposed(bin, GPT2_lm_Wq_OFF, kVocabPad, kC, lo.lm_wt, mem);
 }
 
 // ---- per-layer runtime constants from the manifest --------------------------
-inline std::vector<LayerRT> build_layers(uint32_t AB) {
+inline std::vector<LayerRT> build_layers(uint32_t AB, const PrefillLayout& lo) {
     std::vector<LayerRT> layers(kNLayer);
     for (uint32_t L = 0; L < kNLayer; ++L) {
         const auto& c = kLayer[L];
         layers[L] = LayerRT{
             AB + c.ln1_mln_off, AB + c.ln1_bq_off, c.ln1_s, c.ln1_eps_ssq,
-            kMap.layer_qkv_wt(L), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
+            lo.layer_qkv_wt(L), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
             c.score_m, c.score_s, c.ctx_s, AB + c.ctx_m_off,
-            kMap.layer_proj_wt(L), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
+            lo.layer_proj_wt(L), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
             c.resid1_m16h, c.resid1_m16a, c.resid1_s16,
             AB + c.ln2_mln_off, AB + c.ln2_bq_off, c.ln2_s, c.ln2_eps_ssq,
-            kMap.layer_fc1_wt(L), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
+            lo.layer_fc1_wt(L), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
             AB + c.gelu_m_off, c.gelu_s,
-            kMap.layer_fc2_wt(L), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
+            lo.layer_fc2_wt(L), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
             c.resid2_m16h, c.resid2_m16a, c.resid2_s16,
         };
     }
@@ -134,24 +176,25 @@ inline std::vector<LayerRT> build_layers(uint32_t AB) {
 // Host-gathers wte_q[tokens[t]] (int16) and wpe_q[t] (int8) for the whole prompt,
 // then one resid_add16 launch produces the int16 residual carry in kMap.resid_cur.
 inline bool embed_prompt(FunctionalModel& model, SimConfig& config, const Options& opt,
-                         const int32_t* tokens, Agg& agg) {
+                         const int32_t* tokens, const PrefillRT& rt, Agg& agg) {
     auto& mem = model.memory();
+    const PrefillLayout& lo = rt.lo;
     const uint32_t AB = GPT2_ARTIFACT_BASE;
-    for (uint32_t t = 0; t < kT; ++t) {
+    for (uint32_t t = 0; t < rt.T; ++t) {
         const uint32_t id = static_cast<uint32_t>(tokens[t]);
         const uint32_t wte_row = AB + GPT2_wte_q_OFF + id * kC;
         const uint32_t wpe_row = AB + GPT2_wpe_q_OFF + t * kC;
         for (uint32_t ci = 0; ci < kC; ++ci) {
             const int8_t w = static_cast<int8_t>(mem.read8(wte_row + ci));
-            mem.write16(kMap.emb_wte + (t * kC + ci) * 2u,
+            mem.write16(lo.emb_wte + (t * kC + ci) * 2u,
                         static_cast<uint16_t>(static_cast<int16_t>(w)));
-            mem.write8(kMap.emb_wpe + t * kC + ci, mem.read8(wpe_row + ci));
+            mem.write8(lo.emb_wpe + t * kC + ci, mem.read8(wpe_row + ci));
         }
     }
     return do_launch(model, config, RESID_ADD16_ELF,
-                     {kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, static_cast<uint32_t>(GPT2_emb_M16_1),
+                     {lo.emb_wte, lo.emb_wpe, lo.resid_cur, static_cast<uint32_t>(GPT2_emb_M16_1),
                       static_cast<uint32_t>(GPT2_emb_M16_2),
-                      gpt2_rows::ra_arg5(GPT2_emb_s16, kT)},
+                      gpt2_rows::ra_arg5(GPT2_emb_s16, rt.T)},
                      opt.max_cycles, Cls::Resid, agg, "prefill embedding");
 }
 
@@ -162,31 +205,43 @@ inline bool embed_prompt(FunctionalModel& model, SimConfig& config, const Option
 // `t_max` is the RUNTIME cache depth the addressing strides are built from (the
 // pinned real config's GPT2_DECODE_T_MAX is its budgeted ceiling).
 inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options& opt,
-                       const std::vector<LayerRT>& layers, uint32_t kv_base, uint32_t t_max,
-                       Agg& agg) {
+                       const std::vector<LayerRT>& layers, const PrefillRT& rt,
+                       uint32_t kv_base, uint32_t t_max, Agg& agg) {
     auto& mem = model.memory();
-    // The harvest appends prompt positions 0..kT-1 into a cache whose runtime
-    // depth is t_max, so a prompt longer than the cache would write past the
-    // stream's region. This prefill is pinned to kT (the decode benches' fixed
-    // prompt length); the check is here so an arbitrary-length caller cannot
-    // silently corrupt the KV map (arbitrary-length PREFILL harvests nothing —
-    // the prefill bench passes no hook — and lifting the cache depth is
-    // project-plans/firmly-braiding-finch.md P5).
-    if (kT > t_max) {
+    const PrefillLayout& lo = rt.lo;
+    // The harvest appends prompt positions 0..T-1 into a cache whose runtime depth
+    // is t_max, so a prompt longer than the cache would write past the stream's
+    // region. Since P5 the cache depth is a runtime value, so this admits any
+    // prompt the caller sized its cache for — it is no longer a 96 ceiling in
+    // disguise, just the bound it always stated.
+    if (rt.T > t_max) {
         std::cerr << "  prefill K/V harvest needs a KV depth >= the prompt length ("
-                  << kT << " > " << t_max << ")\n";
+                  << rt.T << " > " << t_max << ")\n";
         return false;
     }
-    const BlockDims dims = block_dims();
-    const BlockBufs bufs = block_bufs();
-    const ChainElfs elfs = chain_elfs(gpt2_chain::matmul_elfs(opt));
+    const BlockDims dims = block_dims(rt);
+    const BlockBufs bufs = block_bufs(lo);
+    const gpt2_chain::MatmulElfs mm = gpt2_chain::matmul_elfs(opt);
+    const ChainElfs elfs = chain_elfs(mm);
+    // Attention arm: the fused attention_head kernel is built for exactly ATTN_T
+    // rows, so every other length decomposes (Phase 3). Identical selection rule
+    // and identical descriptors as the prefill flagship — shared helpers.
+    const gpt2_attn::DecompBufs dec_bufs{lo.dec_kt, lo.dec_v, lo.dec_scores,
+                                         lo.dec_p, lo.dec_den, lo.dec_c2};
+    const gpt2_chain::AttnDecomp dec =
+        gpt2_chain::make_attn_decomp(rt.T, lo.t_pad_m, lo.t_pad_n, kHD, dec_bufs, mm.shared);
+    const bool decomposed = gpt2_chain::use_decomposed_attn(opt, rt.T);
+    if (decomposed && !gpt2_chain::decomposed_gate(opt, dec)) {
+        return false;
+    }
+    const gpt2_chain::AttnDecomp* dec_arm = decomposed ? &dec : nullptr;
     for (uint32_t L = 0; L < kNLayer; ++L) {
         run_block(model, config, opt, dims, bufs, elfs, layers[L], agg, [&]() {
-            for (uint32_t t = 0; t < kT; ++t) {
-                gpt2_decode_batch::append_kv_row(mem, kMap.qkv + t * kQkvN, kv_base, L, t, kNHead,
+            for (uint32_t t = 0; t < rt.T; ++t) {
+                gpt2_decode_batch::append_kv_row(mem, lo.qkv + t * kQkvN, kv_base, L, t, kNHead,
                                                  kHD, kC, t_max);
             }
-        });
+        }, dec_arm);
         if (g_failed) {
             std::cerr << "  prefill layer " << L << " failed\n";
             return false;
@@ -210,26 +265,28 @@ inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options&
 // row 0), so it starts at row 0 instead and the wanted row is read from inside
 // it — the narrow launch still applies, only the read index moves.
 inline bool run_head(FunctionalModel& model, SimConfig& config, const Options& opt,
-                     Agg& agg, uint32_t& logits_row_base, uint32_t last_row = kT - 1u) {
+                     const PrefillRT& rt, Agg& agg, uint32_t& logits_row_base,
+                     uint32_t last_row) {
+    const PrefillLayout& lo = rt.lo;
     const uint32_t AB = GPT2_ARTIFACT_BASE;
     do_launch(model, config, LAYERNORM_FULL_ELF,
-              {kMap.resid_cur, kMap.lnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
-               gpt2_rows::ln_arg4(GPT2_lnf_s, kT), GPT2_lnf_eps_ssq},
+              {lo.resid_cur, lo.lnf, AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF,
+               gpt2_rows::ln_arg4(GPT2_lnf_s, rt.T), GPT2_lnf_eps_ssq},
               opt.max_cycles, Cls::LN, agg, "prefill ln_f");
     if (g_failed) return false;
     const MatmulElfs mm = gpt2_chain::matmul_elfs(opt);
     const bool narrow_lm = opt.num_warps >= 4u;
-    const uint32_t lm_m = narrow_lm ? 16u : kT;
+    const uint32_t lm_m = narrow_lm ? 16u : kLmRows;
     const uint32_t win_start = (last_row + 1u >= lm_m) ? (last_row + 1u - lm_m) : 0u;
-    const uint32_t lm_a = kMap.lnf + win_start * kC;
+    const uint32_t lm_a = lo.lnf + win_start * kC;
     const uint32_t out_row = last_row - win_start;
     const uint32_t chain_warps = config.num_warps;
     if (narrow_lm) config.num_warps = 4u;
     do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
-              {lm_a, kMap.lm_wt, kMap.lm_c, lm_m, kVocabPad, kC},
+              {lm_a, lo.lm_wt, lo.lm_c, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, agg, "prefill lm_head");
     config.num_warps = chain_warps;
-    logits_row_base = kMap.lm_c + out_row * kVocabPad * 4u;
+    logits_row_base = lo.lm_c + out_row * kVocabPad * 4u;
     return !g_failed;
 }
 

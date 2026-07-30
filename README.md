@@ -364,11 +364,13 @@ The benches above replay the committed study prompt so they can be gated bit-exa
 python3 tools/gpt2_generate.py --text "The capital of France is" --steps 8
 ```
 
-It prints the completion plus the prefill/decode cycle split and the stage-class breakdown. `--verify` additionally recomputes the same prompt's greedy trace with the Phase-0 fixed-point model (`tools/gpt2_model.py gen-ref`) and requires the simulator's token ids to match it exactly; other flags are `--steps N`, `--num-warps`, `--memory-backend`, `--text-file`, `--json`, and `--pad-id`. Wall clock is minutes per token — the prefill is ~43.8M simulated cycles and each decode step ~10.1M.
+It prints the completion plus the prefill/decode cycle split and the stage-class breakdown. `--verify` additionally recomputes the same prompt's greedy trace with the Phase-0 fixed-point model (`tools/gpt2_model.py gen-ref`) and requires the simulator's token ids to match it exactly; `--verify-logits` strengthens that to every step's raw int32 logits row. Other flags are `--steps N`, `--prompt-len L`, `--num-warps`, `--memory-backend`, `--text-file`, `--json`, and `--pad-id`. Wall clock is minutes per token — the prefill is ~43.8M simulated cycles at 64 tokens (more at longer lengths) and each decode step ~10.1M.
 
-Because every prompt is prefilled at the fixed T=64 shape, the prefill costs the same ~43.76M cycles whatever its length (measured: 43,756,084 for the 64-token study prompt, 43,756,563 for a 5-token one) — a short prompt buys latency only in the decode steps that follow.
+A prompt of 64 or fewer tokens is prefilled at the fixed T=64 shape, so it costs the same ~43.76M cycles whatever its length (measured: 43,755,231 for the 64-token study prompt, 43,755,524 for a 5-token one) — a short prompt buys latency only in the decode steps that follow. A longer prompt prefills at its exact length on the decomposed attention arm and costs proportionally more (measured standalone: 166.4M cycles at T=200).
 
-Prompt limits here come from the shipped kernel shapes, not the driver: **1–64 prompt tokens** (this demo's prefill uses the fused `attention_head` kernel, whose resident `[T][T]` score tile is built for `ATTN_T = 64`; the prefill bench's decomposed arm above lifts that to 1024, but decode past the pinned cache is a separate step) and **prompt + generated ≤ 96 tokens** (`GPT2_DECODE_T_MAX`, the pinned KV-cache depth). A short prompt is padded out to T=64 and its logits are read from row `L-1`, which is exact rather than approximate: attention is causal and every other stage is per-row, so row `L-1` cannot depend on the padding.
+Prompt limits here are **memory budgets, not kernel shapes**: **1–1024 prompt tokens** (the `wpe` position-embedding extent — the model's own context limit) provided the prefill scratch map fits below the pinned KV-cache base, and **prompt + generated** bounded by the cache plus its score/P scratch fitting the 512 MiB map above that base (at batch 1 that is the full 1024). Every violation is a loud failure quoting the numbers rather than a silent clamp. A prompt of `L ≤ 64` is padded out to T=64 and its logits read from row `L-1`, which is exact rather than approximate: attention is causal and every other stage is per-row, so row `L-1` cannot depend on the padding.
+
+The long free-running path is a standing test, not just a demo: `ctest -R gpt2_generate_real_long` prefills a 200-token prompt and generates 100 tokens at a runtime KV depth of 304, requiring both the ids and every step's raw int32 logits row to be bit-exact against the fixed-point model. It simulates ~1.2 billion cycles, so it is by far the slowest test in the suite.
 
 The underlying bench can also be driven directly with a file of int32 token ids (`tools/gpt2_model.py prompt models/gpt2 --text "…" --out ids.bin` writes one, and the committed `study_tokens.bin` is a valid input):
 
@@ -377,7 +379,7 @@ The underlying bench can also be driven directly with a file of int32 token ids 
     --artifacts-dir=models/gpt2/artifacts
 ```
 
-Flags: `--prompt-file=`, `--prompt-len=L` (truncate the file to its first `L` ids), `--steps=N`, `--pad-id=`, `--expect-first=ID` (gate `g[0]`, used by the CTest against the study prompt's known argmax 262), `--json`. Generation is greedy argmax only.
+Flags: `--prompt-file=`, `--prompt-len=L` (truncate the file to its first `L` ids), `--steps=N`, `--pad-id=`, `--expect-first=ID` (gate `g[0]`, used by the CTest against the study prompt's known argmax 262), `--ref-ids-file=F` / `--ref-logits-trace=F` (gate the generated ids and every step's int32 logits row against `tools/gpt2_model.py gen-ref --logits-trace-out`), `--json`. Generation is greedy argmax only.
 
 ## Configuration And Tracing
 

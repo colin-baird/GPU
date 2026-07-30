@@ -70,6 +70,21 @@
  * composes — an address is just `stream base + existing per-layer/per-head
  * offset`, and stream 0's addresses are bit-identical to the single-stream map.
  *
+ * SCORE/P SCRATCH (project-plans/firmly-braiding-finch.md P5). Immediately above
+ * the batch's caches sits a small DRAM region holding `attention_decode`'s
+ * per-warp score and P rows, which used to be SMEM-resident and were the reason
+ * the cache depth was pinned at 96. It is 2 * MAX_WARPS * align128(4*t_max) bytes
+ * — 64 KB even at T = 1024 — and its base/strides reach the kernel as params
+ * words. See the § "attention_decode score/P DRAM scratch" helpers below for the
+ * layout and gpt2_kv_budget_fits() for the (streams, depth) budget table.
+ *
+ * Putting it THERE also satisfies an INVARIANT attention_decode's phase A relies
+ * on: that phase sweeps a 32-granular t ceiling against this 16-granular depth, so
+ * it harmlessly READS up to 2 KB past the last head's tile run (the scores are
+ * masked — see the PADDED-TAIL OVER-READ comment in attention_decode_kernel.c).
+ * Anything mapped above the caches absorbs that; a future layout which made the KV
+ * cache the TOPMOST region would have to pad it by 2 KB instead.
+ *
  * Append stays four 16-byte chunks per head per layer PER STREAM: a batched step
  * scatters B * n_layer * n_head appends into K and the same into V. Batching is
  * LOCKSTEP — all B streams sit at the same position, so
@@ -88,11 +103,19 @@
 /* --- decode schedule ------------------------------------------------------- */
 #define GPT2_DECODE_PROMPT   64u   /* fixed study prompt length (== GPT2_SEQ_LEN) */
 #define GPT2_DECODE_STEPS    32u   /* greedy-decode steps                         */
-/* Cache DEPTH CAPACITY: the number of positions the pinned map budget is sized
- * for. The depth an individual run uses is a RUNTIME value (`t_max`) threaded
- * through the gpt2_kv_* helpers and DecodeModel; this macro is the ceiling the
- * static map-budget asserts below are stated against. */
-#define GPT2_DECODE_T_MAX    96u   /* prompt + steps: max cached positions        */
+/* Cache depth of the COMMITTED STUDY SCHEDULE (prompt 64 + 32 steps): the value
+ * every standing 96-cap decode gate runs at, and the depth the static map-budget
+ * asserts below are stated against. It is NOT a ceiling any more — the depth an
+ * individual run uses is a RUNTIME value (`t_max`) threaded through the
+ * gpt2_kv_* helpers, DecodeModel and the attention_decode params block
+ * (project-plans/firmly-braiding-finch.md P5), and how far it may go is a
+ * BUDGET question answered by gpt2_kv_budget_fits() below, not a macro. */
+#define GPT2_DECODE_T_MAX    96u   /* prompt + steps of the study schedule        */
+/* Deepest cache any run may request: the wpe position-embedding extent, which is
+ * the model's own context limit (== gpt2_prefill::kMaxSeqLen and the kernel's
+ * AD_T_CEILING). Whether a given (streams, depth) pair fits the map is a separate
+ * question — gpt2_kv_budget_fits(). */
+#define GPT2_DECODE_T_CEILING 1024u
 
 GPT2_STATIC_ASSERT(GPT2_DECODE_T_MAX == GPT2_DECODE_PROMPT + GPT2_DECODE_STEPS,
                    "T_MAX must be prompt + steps");
@@ -102,7 +125,10 @@ GPT2_STATIC_ASSERT(GPT2_DECODE_T_MAX == GPT2_DECODE_PROMPT + GPT2_DECODE_STEPS,
 #define GPT2_KV_N_HEAD       12u
 #define GPT2_KV_HEAD_DIM     64u
 
-/* One K (or V) block for one layer: [n_head][T_MAX][head_dim] int8 bytes. */
+/* One K (or V) block for one layer at the STUDY depth: n_head * head_dim * T_MAX
+ * int8 bytes. Under the tile-major layout this is the exact footprint whenever the
+ * depth is a whole number of 16-position t-tiles, which 96 is; a ragged depth pads
+ * up, so runtime-depth callers size through gpt2_kv_block_bytes() instead. */
 #define GPT2_KV_BLOCK_BYTES  (GPT2_KV_N_HEAD * GPT2_DECODE_T_MAX * GPT2_KV_HEAD_DIM)
 /* One layer holds a K block then a V block. */
 #define GPT2_KV_LAYER_STRIDE (2u * GPT2_KV_BLOCK_BYTES)
@@ -130,14 +156,12 @@ GPT2_STATIC_ASSERT((uint64_t)GPT2_KV_BASE + GPT2_KV_TOTAL_BYTES <= GPT2_MEM_BYTE
  * in the existing single-stream map shifts. */
 #define GPT2_KV_STREAM_STRIDE   GPT2_KV_TOTAL_BYTES
 
-/* Bytes for the full B=16 design point (the extent the map must hold). */
-#define GPT2_KV_ALL_STREAMS_BYTES (GPT2_DECODE_MAX_STREAMS * GPT2_KV_STREAM_STRIDE)
-
 /* Per-stream bases stay 128-B aligned iff the stride is a 128-B multiple. */
 GPT2_STATIC_ASSERT((GPT2_KV_STREAM_STRIDE & 127u) == 0u,
                    "KV stream stride must be 128-byte aligned");
-GPT2_STATIC_ASSERT((uint64_t)GPT2_KV_BASE + GPT2_KV_ALL_STREAMS_BYTES <= GPT2_MEM_BYTES,
-                   "batched KV cache overruns the 512 MiB map");
+/* The batched extent is a RUNTIME question once the depth is runtime (a B=16 run
+ * at depth 96 fits, one at depth 1024 does not), so it is checked by
+ * gpt2_kv_budget_fits() at the call site rather than asserted here. */
 
 /* --- synthetic-small KV-cache config (mirrors the prefill synth) ------------ */
 /* Same T_MAX / head_dim; fewer layers and heads. The synth cache base is a
@@ -247,6 +271,73 @@ static inline uint32_t gpt2_kv_elem_offset(uint32_t head, uint32_t t, uint32_t d
 static inline uint32_t gpt2_kv_stream_bytes(uint32_t n_layer, uint32_t n_head,
                                             uint32_t head_dim, uint32_t t_max) {
     return n_layer * gpt2_kv_layer_stride(n_head, head_dim, t_max);
+}
+
+/* --- attention_decode score/P DRAM scratch (runtime KV depth) --------------- */
+/* project-plans/firmly-braiding-finch.md P5. `attention_decode`'s per-warp score
+ * and P rows used to be SMEM-resident, which is what capped the cache depth at
+ * 96 (2 * T_MAX int32 per warp against a 32 KB scratchpad). They now live in a
+ * DRAM scratch region laid out as
+ *
+ *     score rows : warp w at score_base + w * row_stride
+ *     P rows     : warp w at p_base     + w * row_stride,
+ *     p_base == score_base + MAX_WARPS * row_stride
+ *
+ * so the whole region is 2 * MAX_WARPS * row_stride and grows LINEARLY in the
+ * depth rather than quadratically in anything: 64 KB even at the T = 1024
+ * ceiling, i.e. negligible against the KV cache itself. The rows are strictly
+ * per-warp (a warp reads back only what it wrote), which is why the eviction
+ * needs no barrier beyond the two the kernel already has.
+ *
+ * `warps` is the RESIDENT warp count the region must serve; hosts pass the
+ * hardware maximum so one region serves every --num-warps. */
+#define GPT2_AD_MAX_WARPS 8u
+
+/* Bytes between consecutive warps' rows: 4*t_max rounded up to a 128-B line so
+ * two warps never share a cache line (and every row base stays aligned). */
+static inline uint32_t gpt2_ad_row_stride(uint32_t t_max) {
+    return (t_max * 4u + 127u) & ~127u;
+}
+
+/* Whole score+P scratch extent for `warps` resident warps at depth t_max. */
+static inline uint32_t gpt2_ad_scratch_bytes(uint32_t t_max, uint32_t warps) {
+    return 2u * warps * gpt2_ad_row_stride(t_max);
+}
+
+/* Where the scratch goes: immediately above the batch's KV caches, 128-B
+ * aligned. Derived from the same helpers the cache bases use, so a depth or
+ * stream-count change moves both together. */
+static inline uint32_t gpt2_ad_scratch_base(uint32_t kv_base, uint32_t n_stream,
+                                            uint32_t n_layer, uint32_t n_head,
+                                            uint32_t head_dim, uint32_t t_max) {
+    const uint32_t kv_end =
+        kv_base + n_stream * gpt2_kv_stream_bytes(n_layer, n_head, head_dim, t_max);
+    return (kv_end + 127u) & ~127u;
+}
+
+/* Does a (streams, depth) combination fit `mem_bytes` above `kv_base`, cache plus
+ * score/P scratch? The 512 MiB map is a HARD budget (growth to 1 GiB is a
+ * separate decision -- project-plans/firmly-braiding-finch.md pause point 4), so
+ * the batched T cap is harness POLICY expressed through this predicate rather
+ * than a compile-time ceiling in the kernel. At the pinned real geometry
+ * (12 layers x 12 heads x head_dim 64) one stream costs 294,912 B per 16-position
+ * t-tile, and the 128 MiB above GPT2_KV_BASE therefore admits:
+ *
+ *     B = 1, 2, 4 -> the full T = 1024 ceiling
+ *     B = 8       -> T <= 896
+ *     B = 16      -> T <= 448
+ *
+ * (The prompt side has its own budget: the prefill scratch must end below
+ * GPT2_KV_BASE, which holds for prompts up to ~700 tokens. See
+ * gpt2_prefill_layout.h layout_fits().) */
+static inline int gpt2_kv_budget_fits(uint32_t kv_base, uint32_t n_stream,
+                                      uint32_t n_layer, uint32_t n_head,
+                                      uint32_t head_dim, uint32_t t_max,
+                                      uint64_t mem_bytes) {
+    const uint64_t stream = gpt2_kv_stream_bytes(n_layer, n_head, head_dim, t_max);
+    const uint64_t end = (uint64_t)kv_base + (uint64_t)n_stream * stream;
+    const uint64_t aligned = (end + 127u) & ~(uint64_t)127u;
+    return aligned + gpt2_ad_scratch_bytes(t_max, GPT2_AD_MAX_WARPS) <= mem_bytes;
 }
 
 /* --- fixed-geometry convenience wrapper (real pinned config) --------------- */

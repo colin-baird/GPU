@@ -1,8 +1,11 @@
 # C (kernel_cc) attention_decode kernel: variable-T single-row decode attention
-# for ALL heads of one layer (head_dim=64, T_MAX=96) -- Phase 2 of
+# for ALL heads of one layer (head_dim=64) -- Phase 2 of
 # project-plans/quietly-caching-heron.md. Q from the step's qkv row, K/V from the
-# PINNED KV cache (gpt2_decode_layout.h). Bit-identical to the last-row slice of
-# tools/gpt2_model.py `_attention_fixed` at grown length T_cur.
+# PINNED tile-major KV cache (gpt2_decode_layout.h). Bit-identical to the last-row
+# slice of tools/gpt2_model.py `_attention_fixed` at grown length T_cur. The cache
+# DEPTH is fully runtime since project-plans/firmly-braiding-finch.md P5 (params-word
+# strides + DRAM score/P scratch), so there is no depth axis in the build matrix --
+# T_cur is swept by the bench up to the wpe context extent 1024.
 #
 # FOUR ELFs from one source, two config axes x two arms:
 #   head count  -- the real GPT-2 config (AD_N_HEAD=12, the default) and the
@@ -61,7 +64,8 @@ target_compile_definitions(attention_decode_cc_bench PRIVATE
     SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_bringup_image.bin")
 
 # Synthetic bench (default, CI): bit-exact vs the in-C++ golden across the
-# T_cur x head-count x warp-count matrix (default 8 warps + adversarial 3), for
+# T_cur x head-count x warp-count matrix (T_cur in {1,33,65,96,512,1024}, default
+# 8 warps + adversarial 3; each point sizes its own cache for pad16(T_cur)), for
 # BOTH arms -- the single-stream kernel and the batched kernel at n_stream in
 # {1,2,3}. The batched sweep deliberately includes stream counts whose flattened
 # work space (n_head*n_stream) does NOT divide the warp count: 12x3 = 36 over 8

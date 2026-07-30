@@ -427,6 +427,44 @@ inline bool use_decomposed_attn(const Options& opt, uint32_t t_len) {
     return t_len != ATTN_T || opt.decomposed_attn;
 }
 
+// The decomposed arm's two extra kernels. Benches supply the paths via
+// target_compile_definitions; the #ifndef fallbacks keep the header standalone.
+#ifndef SOFTMAX_CAUSAL_ELF
+#define SOFTMAX_CAUSAL_ELF "softmax_causal_cc_kernel.elf"
+#endif
+#ifndef ATTN_CTX_EPILOG_ELF
+#define ATTN_CTX_EPILOG_ELF "attn_ctx_epilog_cc_kernel.elf"
+#endif
+
+// Build the DECOMPOSED prefill-attention arm's descriptors
+// (project-plans/firmly-braiding-finch.md Phase 3). `mm_s` is the S matmul's
+// arm — whatever matmul_shared build the chain resolved, wspec included, since
+// N = T_padN is 128-granular. The P.V matmul is pinned to the DATA-PARALLEL
+// build because N = head_dim = 64 forces a 2-warp SM tile. Shared by the prefill
+// flagship and the decode benches' prefill (gpt2_decode_prefill.h), which needs
+// the identical arm at prompt lengths past 64.
+inline AttnDecomp make_attn_decomp(uint32_t t_len, uint32_t t_pad_m, uint32_t t_pad_n,
+                                   uint32_t hd, const gpt2_attn::DecompBufs& bufs,
+                                   const std::string& mm_s) {
+    AttnDecomp a;
+    a.dims = {t_len, t_pad_m, t_pad_n, hd};
+    a.bufs = bufs;
+    a.elfs = {mm_s, MATMUL_SHARED_ELF, SOFTMAX_CAUSAL_ELF, ATTN_CTX_EPILOG_ELF};
+    return a;
+}
+
+// The decomposed arm's S matmul inherits the caller's warp grid, so the grid's
+// SM tile must divide (T_padM, T_padN). Report + SKIP rather than mis-run.
+inline bool decomposed_gate(const Options& opt, const AttnDecomp& a) {
+    if (gpt2_attn::decomposed_warp_gate(opt.num_warps, a.dims)) {
+        return true;
+    }
+    std::cout << "SKIP: the decomposed attention arm needs a matmul_shared warp grid "
+                 "whose SM tile divides (T_padM=" << a.dims.t_pad_m << ", T_padN="
+              << a.dims.t_pad_n << "); got --num-warps=" << opt.num_warps << "\n";
+    return false;
+}
+
 inline bool g_failed = false;
 
 // Run one launch, accumulate into agg (class c), return completed && !panicked.

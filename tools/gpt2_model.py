@@ -38,7 +38,10 @@ Subcommands:
                         [--logits-out f.bin]  reference for tools/gpt2_generate.py
                                       and tools/gpt2_prefill_ref.py (--logits-out
                                       writes the PROMPT's int32 last-token logits
-                                      row, the arbitrary-length prefill gate)
+                                      row, the arbitrary-length prefill gate;
+                                      --logits-trace-out writes EVERY step's row
+                                      as [steps][vocab_true] int32, the long
+                                      free-running generation gate)
 
 Download the weights (never committed; `/models/` is gitignored):
     the bench expects models/gpt2/{model.safetensors,config.json,vocab.json,
@@ -1492,13 +1495,21 @@ def cmd_gen_ref(argv):
     if not argv or argv[0].startswith('-'):
         print("usage: gen-ref <model_dir> "
               "--text \"...\" | --text-file <path> | --ids-file <ids.bin> "
-              "[--steps N] [--artifacts-dir <dir>] [--logits-out f.bin]",
+              "[--steps N] [--artifacts-dir <dir>] [--logits-out f.bin] "
+              "[--logits-trace-out f.bin]",
               file=sys.stderr)
         sys.exit(1)
     model_dir = argv[0]
     rest = argv[1:]
     n_steps = int(_arg_value(rest, "--steps", "32"))
     logits_out = _arg_value(rest, "--logits-out")
+    # --logits-trace-out captures EVERY step's raw int32 last-row logits as one
+    # [n_steps][vocab_true] int32 array -- the per-step reference the simulator's
+    # long free-running gate is checked against (the same quantity
+    # decode_logits_i32.bin holds for the committed study prompt, generalized to an
+    # arbitrary prompt and length).  Collecting int_coll on every step costs one
+    # dict per forward and nothing else.
+    logits_trace_out = _arg_value(rest, "--logits-trace-out")
     # --ids-file takes the prompt as raw int32 ids instead of text, so a caller
     # that needs an EXACT prompt length (the arbitrary-length prefill gate;
     # tools/gpt2_prefill_ref.py) references the same ids the simulator reads.
@@ -1520,19 +1531,33 @@ def cmd_gen_ref(argv):
     # bit-exact reference for an arbitrary-length prefill run on the simulator.
     prefill_ic = {}
     steps_done = []
+    trace = []
 
     def _row(seq):
+        # int_coll is collected on EVERY step (one dict per forward, no compute
+        # cost) because the RAW INT32 row is what the greedy selection must use --
+        # see _free_running_greedy's docstring.  Returning the rescaled float row
+        # here is what made the tool's ids disagree with its own logits trace.
         first = not steps_done
         steps_done.append(1)
-        if logits_out and first:
-            return fixed_forward(stub, m, seq, int_coll=prefill_ic)[-1]
-        return fixed_forward(stub, m, seq)[-1]
+        ic = {}
+        fixed_forward(stub, m, seq, int_coll=ic)
+        if first:
+            prefill_ic.update(ic)
+        row_i32 = np.asarray(ic['logits_i32'], np.int32)
+        if logits_trace_out:
+            trace.append(row_i32[:vocab_true])
+        return row_i32
 
     gen, _rows = _free_running_greedy(_row, ids, n_steps, vocab_true)
     if logits_out:
         np.asarray(prefill_ic['logits_i32'], np.int32).tofile(logits_out)
         print(f"wrote {logits_out} "
               f"({len(prefill_ic['logits_i32'])} int32 prefill logits)")
+    if logits_trace_out:
+        np.stack(trace).astype(np.int32).tofile(logits_trace_out)
+        print(f"wrote {logits_trace_out} "
+              f"({len(trace)} steps x {vocab_true} int32 logits)")
     print(f"prompt {len(ids)}: {' '.join(str(i) for i in ids)}")
     print(f"generated {len(gen)}: {' '.join(str(i) for i in gen)}")
     print(f"text: {tok.decode(ids + gen)!r}")
@@ -2407,7 +2432,19 @@ def _free_running_greedy(forward_row_fn, prompt_ids, n_steps, vocab_true):
     """Greedy free-run: forward the current sequence, argmax the last-row logits
     over [0, vocab_true), append, repeat n_steps times.  `forward_row_fn(ids)`
     returns the last-row logits (any array whose first vocab_true entries are the
-    true-vocab logits).  Returns (generated_ids, per_step_rows)."""
+    true-vocab logits).  Returns (generated_ids, per_step_rows).
+
+    THE ROW THE CALLBACK RETURNS IS THE ROW THIS ARGMAXES, so a FIXED-point caller
+    must return the RAW INT32 row (int_coll['logits_i32']) -- the same quantity it
+    writes to its trace file and the same one the simulator argmaxes.  Returning
+    the per-column-RESCALED float row instead makes the tool's own ids inconsistent
+    with its own logits trace: the two orderings differ whenever the top two raw
+    int32 logits are within a rescaling of each other, and a 1-LSB tie is enough.
+    That is not hypothetical -- it bit at step 22 of the 200-token/100-step gate
+    (raw argmax 198 at -20437 vs rescaled pick 383 at -20438), diverging the fed
+    token and every row after it.  Float callers have no int32 row and correctly
+    pass their float row; only the fixed model has the choice, and for it the raw
+    int32 row is ground truth because it is what the hardware computes."""
     seq = list(prompt_ids)
     gen, rows = [], []
     for _ in range(n_steps):
@@ -2534,11 +2571,17 @@ def cmd_decode(argv):
     seq = list(prompt)
     for _ in range(n_steps):
         ic = {}
-        row = fixed_forward(bundle, m, seq, int_coll=ic)[-1]
-        decode_logits.append(np.asarray(ic['logits_i32'], np.int32))
+        fixed_forward(bundle, m, seq, int_coll=ic)
+        row_i32 = np.asarray(ic['logits_i32'], np.int32)
+        decode_logits.append(row_i32)
         if len(seq) == plen + 1:
             step0_ic = ic
-        nxt = int(np.argmax(row[:vocab_true]))
+        # Select on the RAW INT32 row -- the row stored just above, and the row the
+        # simulator argmaxes.  Selecting on the rescaled float row instead would
+        # make decode_tokens_i32.bin inconsistent with decode_logits_i32.bin
+        # (see _free_running_greedy's docstring); this 32-step study trace has no
+        # near-tie, so the emitted goldens are byte-identical either way.
+        nxt = int(np.argmax(row_i32[:vocab_true]))
         fixed_gen.append(nxt)
         seq.append(nxt)
     # Internal correctness anchor: step-0 (T=prompt_len) fixed logits are the

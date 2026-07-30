@@ -163,11 +163,14 @@ int run_real(const Options& opt, uint32_t steps) {
 
     // ---- weight prep (12 layers + lm_head) ---------------------------------
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
-    gpt2_decode_prefill::prep_weights(mem, bin);
+    // The study prompt is the flagship 64-token shape, so the runtime prefill
+    // shape is the default one (its map IS gpt2_prefill::kMap).
+    const gpt2_decode_prefill::PrefillRT prt{};
+    gpt2_decode_prefill::prep_weights(mem, bin, prt.lo);
 
     // ---- prefill embedding (resid_add16 gather+requant == h0.resid) --------
     Agg prefill;
-    if (!gpt2_decode_prefill::embed_prompt(model, config, opt, tokens, prefill)) {
+    if (!gpt2_decode_prefill::embed_prompt(model, config, opt, tokens, prt, prefill)) {
         return kExitIncomplete;
     }
     if (compare_region<int16_t>(model, kMap.resid_cur, g_h0, kT * kC, "prefill h0.resid") != 0) {
@@ -176,14 +179,14 @@ int run_real(const Options& opt, uint32_t steps) {
     }
 
     // ---- prefill 12-layer chain (WITH K/V harvest into the pinned cache) ----
-    const std::vector<LayerRT> layers = gpt2_decode_prefill::build_layers(AB);
-    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, GPT2_KV_BASE, kTMax, prefill)) {
+    const std::vector<LayerRT> layers = gpt2_decode_prefill::build_layers(AB, prt.lo);
+    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, prt, GPT2_KV_BASE, kTMax, prefill)) {
         return kExitIncomplete;
     }
 
     // ---- prefill ln_f + lm_head + g[0] -------------------------------------
     uint32_t logits_row = 0;
-    if (!gpt2_decode_prefill::run_head(model, config, opt, prefill, logits_row)) {
+    if (!gpt2_decode_prefill::run_head(model, config, opt, prt, prefill, logits_row, kT - 1u)) {
         return kExitIncomplete;
     }
 
@@ -220,6 +223,8 @@ int run_real(const Options& opt, uint32_t steps) {
         AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF, GPT2_lnf_s, GPT2_lnf_eps_ssq,
         kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, kTMax,
         GPT2_KV_BASE,
+        gpt2_ad_scratch_base(GPT2_KV_BASE, 1u, kNLayer, kNHead, kHD, kTMax),
+        gpt2_ad_row_stride(kTMax),
     };
     const DecodeBufs db{kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv,
                         kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu, kMap.fc2_c, kMap.mlp_out, kMap.lnf,
@@ -320,14 +325,29 @@ int run_real(const Options& opt, uint32_t steps) {
 // ============================================================================
 namespace {
 
-int run_synth(const Options& opt, uint32_t steps) {
+// `t_max` is the RUNTIME KV cache depth (project-plans/firmly-braiding-finch.md
+// P5). It defaults to the study schedule's 96, but nothing here is sized by that
+// macro any more, so passing a larger depth (with enough --steps to reach past 96)
+// is what gives the FULL synth decode CHAIN always-run coverage of the depths the
+// old SMEM-resident score/P rows could never reach. The prompt length stays T = 64
+// so the prefill keeps the fused attention_head arm (built for exactly ATTN_T rows);
+// only the cache, the wpe table and the score/P scratch grow with t_max.
+int run_synth(const Options& opt, uint32_t steps, uint32_t t_max) {
     using namespace gpt2_decode_step;
     using namespace gpt2_decode_synth;
     constexpr uint32_t T = GPT2_DECODE_PROMPT, C = 128, NHEAD = GPT2_KV_SYN_N_HEAD, HD = 64;
     constexpr uint32_t FF = 512, NL = GPT2_DECODE_SYN_N_LAYER, VOCAB = 256;
-    constexpr uint32_t QKV_N = 3u * C, T_MAX = GPT2_DECODE_T_MAX;
+    constexpr uint32_t QKV_N = 3u * C;
+    const uint32_t T_MAX = t_max;
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
 
+    // The tile-major cache needs a whole number of 16-position t-tiles, and the
+    // depth may not exceed what the kernel is contracted for.
+    if (T_MAX % GPT2_KV_TILE != 0u || T_MAX < T || T_MAX > GPT2_DECODE_T_CEILING) {
+        std::cerr << "synth: --t-max must be a multiple of " << GPT2_KV_TILE << " in ["
+                  << T << ", " << GPT2_DECODE_T_CEILING << "]\n";
+        return kExitError;
+    }
     if (steps < 2u || (T + steps - 2u) >= T_MAX) {
         std::cerr << "synth: --steps must be in [2, " << (T_MAX - T + 1u) << "]\n";
         return kExitError;
@@ -359,6 +379,9 @@ int run_synth(const Options& opt, uint32_t steps) {
     const uint32_t lnf = alloc(T * C), lmC = alloc(T * VOCAB * 4);
     const uint32_t attn_params = alloc(128), rq_params = alloc(128);
     const uint32_t kv_base = alloc(NL * gpt2_kv_layer_stride(NHEAD, HD, T_MAX));
+    // attention_decode's per-warp score/P rows (DRAM since P5; see gpt2_decode_layout.h).
+    const uint32_t ad_row_stride = gpt2_ad_row_stride(T_MAX);
+    const uint32_t ad_scratch = alloc(gpt2_ad_scratch_bytes(T_MAX, GPT2_AD_MAX_WARPS));
     if (p >= 0x03F00000u) {
         std::cerr << "synth: scratch (" << p << ") collides with kernel stacks\n";
         return kExitError;
@@ -442,6 +465,7 @@ int run_synth(const Options& opt, uint32_t steps) {
         0u, fx.wte_base, fx.wpe_base, kEmbM1, kEmbM2, kEmbS,
         fx.lm_wt, fx.lnf_mln, fx.lnf_bq, kLnS, kEps,
         C, QKV_N, FF, VOCAB, VOCAB, NHEAD, HD, T_MAX, kv_base,
+        ad_scratch, ad_row_stride,
     };
     const DecodeBufs db{emb_wte, emb_wpe, resid_cur, resid1, post_ln, qkvC, qkv,
                         ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, lnf, lmC,
@@ -470,7 +494,10 @@ int run_synth(const Options& opt, uint32_t steps) {
     std::cout << "gpt2_decode_gen (C kernel_cc, synthetic-small: " << NL << " layers, d_model="
               << C << ", " << NHEAD << " heads, d_ff=" << FF << ", vocab=" << VOCAB << ", T=" << T
               << ", steps=" << steps << ")\n";
-    std::cout << "  resident warps: " << opt.num_warps << "  backend: " << opt.memory_backend << "\n";
+    std::cout << "  resident warps: " << opt.num_warps << "  backend: " << opt.memory_backend
+              << "\n  KV depth (--t-max): " << T_MAX << "; deepest T_cur reached: "
+              << (T + steps - 1u) << (T + steps - 1u > GPT2_DECODE_T_MAX
+                                         ? "  (PAST the former depth-96 ceiling)" : "") << "\n";
     std::cout << "  device gen ids:";
     for (uint32_t k = 0; k < steps; ++k) std::cout << " " << gen_ids[k];
     std::cout << "\n  golden gen ids:";
@@ -492,23 +519,27 @@ int run_synth(const Options& opt, uint32_t steps) {
 
 }  // namespace
 
-// ---- --steps extraction (before the shared parser, which rejects unknowns) --
+// ---- --steps / --t-max extraction (before the shared parser, which rejects
+// ---- unknowns) --------------------------------------------------------------
 namespace {
-uint32_t extract_steps(int& argc, char* argv[], uint32_t dflt) {
-    uint32_t steps = dflt;
+// Pull one `--<name> N` / `--<name>=N` option out of argv, compacting the rest.
+uint32_t extract_u32(int& argc, char* argv[], const char* name, uint32_t dflt) {
+    const std::string flag = std::string("--") + name;
+    const std::string flag_eq = flag + "=";
+    uint32_t value = dflt;
     int w = 1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--steps" && i + 1 < argc) {
-            steps = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
-        } else if (a.rfind("--steps=", 0) == 0) {
-            steps = static_cast<uint32_t>(std::stoul(a.substr(8), nullptr, 0));
+        if (a == flag && i + 1 < argc) {
+            value = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (a.rfind(flag_eq, 0) == 0) {
+            value = static_cast<uint32_t>(std::stoul(a.substr(flag_eq.size()), nullptr, 0));
         } else {
             argv[w++] = argv[i];
         }
     }
     argc = w;
-    return steps;
+    return value;
 }
 }  // namespace
 
@@ -517,7 +548,11 @@ int main(int argc, char* argv[]) {
         // Default steps differ by mode; peek at --real to pick the default.
         bool real = false;
         for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--real") real = true;
-        const uint32_t steps = extract_steps(argc, argv, real ? 32u : 6u);
+        const uint32_t steps = extract_u32(argc, argv, "steps", real ? 32u : 6u);
+        // Synth-only KV cache DEPTH. Defaults to the study schedule's 96 so every
+        // pre-existing invocation is untouched; a larger value is what lets the
+        // synth chain run PAST the old SMEM-imposed ceiling (see run_synth).
+        const uint32_t t_max = extract_u32(argc, argv, "t-max", GPT2_DECODE_T_MAX);
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
         if (!wspec_warp_gate(options)) {
             return kExitSkip;
@@ -530,7 +565,7 @@ int main(int argc, char* argv[]) {
             return kExitSkip;
 #endif
         }
-        return run_synth(options, steps);
+        return run_synth(options, steps, t_max);
     } catch (const std::exception& e) {
         std::cerr << "gpt2_decode_gen_cc_bench error: " << e.what() << "\n";
         return kExitError;

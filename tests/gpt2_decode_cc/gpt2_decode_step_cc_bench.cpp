@@ -171,11 +171,14 @@ int run_step(const Options& opt) {
 
     // ---- weight prep (12 layers + lm_head, one-time HPS-DMA analog) ---------
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
-    gpt2_decode_prefill::prep_weights(mem, bin);
+    // The study prompt is the flagship 64-token shape, so the runtime prefill
+    // shape is the default one (its map IS gpt2_prefill::kMap).
+    const gpt2_decode_prefill::PrefillRT prt{};
+    gpt2_decode_prefill::prep_weights(mem, bin, prt.lo);
 
     // ---- prefill launch 0: embedding gather + requant via resid_add16 ------
     Agg prefill;
-    if (!gpt2_decode_prefill::embed_prompt(model, config, opt, tokens, prefill)) {
+    if (!gpt2_decode_prefill::embed_prompt(model, config, opt, tokens, prt, prefill)) {
         return kExitIncomplete;
     }
     if (compare_region<int16_t>(model, kMap.resid_cur, g_h0, kT * kC, "prefill h0.resid") != 0) {
@@ -184,14 +187,14 @@ int run_step(const Options& opt) {
     }
 
     // ---- prefill 12-layer chain (WITH K/V harvest) -------------------------
-    const std::vector<LayerRT> layers = gpt2_decode_prefill::build_layers(AB);
-    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, GPT2_KV_BASE, kTMax, prefill)) {
+    const std::vector<LayerRT> layers = gpt2_decode_prefill::build_layers(AB, prt.lo);
+    if (!gpt2_decode_prefill::run_blocks(model, config, opt, layers, prt, GPT2_KV_BASE, kTMax, prefill)) {
         return kExitIncomplete;
     }
 
     // ---- prefill ln_f + lm_head + argmax cross-check -----------------------
     uint32_t logits_row = 0;
-    if (!gpt2_decode_prefill::run_head(model, config, opt, prefill, logits_row)) {
+    if (!gpt2_decode_prefill::run_head(model, config, opt, prt, prefill, logits_row, kT - 1u)) {
         return kExitIncomplete;
     }
     {
@@ -217,6 +220,8 @@ int run_step(const Options& opt) {
         AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF, GPT2_lnf_s, GPT2_lnf_eps_ssq,
         kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, kTMax,
         GPT2_KV_BASE,
+        gpt2_ad_scratch_base(GPT2_KV_BASE, 1u, kNLayer, kNHead, kHD, kTMax),
+        gpt2_ad_row_stride(kTMax),
     };
     const DecodeBufs db{kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv,
                         kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu, kMap.fc2_c, kMap.mlp_out, kMap.lnf,

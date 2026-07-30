@@ -40,15 +40,11 @@ EXIT_OK, EXIT_ERROR, EXIT_MISMATCH, EXIT_SKIP = 0, 1, 4, 77
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _MODEL_PY = os.path.join(_ROOT, 'tools', 'gpt2_model.py')
 
-# A deterministic default prompt long enough for any tested length (the
-# gpt2_model.py accuracy-study paragraph, repeated).
-_DEFAULT_TEXT = (
-    "The history of science is a story of gradual discovery. For centuries, "
-    "people looked up at the stars and wondered how the world came to be. "
-    "Slowly, through careful observation and patient experiment, they began "
-    "to understand the laws that govern nature. Each new answer opened the "
-    "door to deeper questions, and the pursuit of knowledge became one of the "
-    "great adventures of the human mind. " * 8)
+# A deterministic default prompt long enough for any tested length. It is a
+# COMMITTED ASSET rather than an inline literal because the long free-running
+# generation gate (tools/gpt2_generate.py, prompt 200 + 100 steps) uses the same
+# text, and two copies of a paragraph is exactly what drifts.
+_DEFAULT_TEXT_FILE = os.path.join(_ROOT, 'tests', 'common', 'gpt2_long_prompt.txt')
 
 
 def _run(cmd, **kw):
@@ -114,9 +110,11 @@ def main():
         text_file = os.path.join(tmp, 'prompt.txt')
         if args.text_file:
             shutil.copyfile(args.text_file, text_file)
-        else:
+        elif args.text:
             with open(text_file, 'w', encoding='utf-8') as f:
-                f.write(args.text if args.text else _DEFAULT_TEXT)
+                f.write(args.text)
+        else:
+            shutil.copyfile(_DEFAULT_TEXT_FILE, text_file)
         full_bin = os.path.join(tmp, 'prompt_full.bin')
         enc = _model_py(['prompt', args.model_dir, '--text-file', text_file,
                          '--out', full_bin, '--max-len', '100000'])

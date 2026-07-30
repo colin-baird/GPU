@@ -389,18 +389,26 @@ namespace {
 
 int run_real(const Options& opt, const BatchOptions& bo) {
     using namespace gpt2_prefill;
-    // RUNTIME KV-cache depth for this run. GPT2_DECODE_T_MAX is the pinned map
-    // budget's ceiling; every stride/address below is derived from this value.
+    // RUNTIME KV-cache depth for this run. This bench runs the COMMITTED STUDY
+    // SCHEDULE (prompt 64 + 32 steps), whose depth is GPT2_DECODE_T_MAX; the depth
+    // is a runtime value everywhere below (and in the attention kernel since
+    // project-plans/firmly-braiding-finch.md P5), so this is a schedule constant,
+    // not a ceiling. The (streams, depth) BUDGET is checked at run time against
+    // gpt2_kv_budget_fits, which also covers the score/P scratch above the caches.
     constexpr uint32_t kTMax = GPT2_DECODE_T_MAX;
     namespace pf = gpt2_decode_prefill;
 
     static_assert(GPT2_KV_BASE >= kMap.scratch_end,
                   "KV cache base overlaps the prefill scratch region");
-    static_assert(static_cast<uint64_t>(GPT2_KV_BASE) + GPT2_KV_ALL_STREAMS_BYTES <= GPT2_MEM_BYTES,
-                  "batched KV cache overruns the 512 MiB map");
     static_assert(kMap.emb_wte - kMap.lm_c == kMPad * kVocabPad * 4u, "lm_head C region size");
     static_assert(kParam >= AD_PARAM_BYTES_BATCHED,
-                  "attention param region must hold the batched arm's words [4..7]");
+                  "attention param region must hold the batched arm's words [4..11]");
+    if (!gpt2_kv_budget_fits(GPT2_KV_BASE, GPT2_DECODE_MAX_STREAMS, kNLayer, kNHead, kHD,
+                             kTMax, GPT2_MEM_BYTES)) {
+        std::cerr << "batched KV cache + score/P scratch at depth " << kTMax
+                  << " overrun the " << GPT2_MEM_BYTES << "-byte map\n";
+        return kExitError;
+    }
 
     const uint32_t B = bo.batch ? bo.batch : GPT2_DECODE_MAX_STREAMS;
     const uint32_t steps = bo.steps;
@@ -489,8 +497,11 @@ int run_real(const Options& opt, const BatchOptions& bo) {
                        ATTENTION_DECODE_BATCH_ELF, batched_attn,  rows};
 
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
-    pf::prep_weights(mem, bin);
-    const std::vector<LayerRT> layers = pf::build_layers(AB);
+    // Every stream prefills the flagship 64-token shape, so one default runtime
+    // prefill shape (map == gpt2_prefill::kMap) serves them all.
+    const pf::PrefillRT prt{};
+    pf::prep_weights(mem, bin, prt.lo);
+    const std::vector<LayerRT> layers = pf::build_layers(AB, prt.lo);
 
     // ---- per-stream prefill (memoized by prompt unless --prefill-each) ------
     Agg prefill;
@@ -519,15 +530,15 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         }
         std::vector<int32_t> toks(kT);
         for (uint32_t t = 0; t < kT; ++t) toks[t] = static_cast<int32_t>(prompts[s][t]);
-        if (!pf::embed_prompt(model, config, opt, toks.data(), prefill)) return kExitIncomplete;
+        if (!pf::embed_prompt(model, config, opt, toks.data(), prt, prefill)) return kExitIncomplete;
         // The study prompt's embedding has a golden; the rotated one does not.
         if (prompts[s] == study_prompt) {
             h0_fail += (compare_region<int16_t>(model, kMap.resid_cur, g_h0, kT * kC,
                                                 "prefill h0.resid") != 0);
         }
-        if (!pf::run_blocks(model, config, opt, layers, kv_base, kTMax, prefill)) return kExitIncomplete;
+        if (!pf::run_blocks(model, config, opt, layers, prt, kv_base, kTMax, prefill)) return kExitIncomplete;
         uint32_t logits_row = 0;
-        if (!pf::run_head(model, config, opt, prefill, logits_row)) return kExitIncomplete;
+        if (!pf::run_head(model, config, opt, prt, prefill, logits_row, kT - 1u)) return kExitIncomplete;
         fed0[s] = pf::argmax_true_vocab(mem, logits_row);
         snap_of[s] = static_cast<uint32_t>(snaps.size());
         snaps.push_back(PrefillSnap{prompts[s], kv_snapshot(mem, kv_base, gpt2_kv_stream_bytes(kNLayer, kNHead, kHD, kTMax)),
@@ -562,6 +573,11 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF, GPT2_lnf_s, GPT2_lnf_eps_ssq,
         kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, kTMax,
         GPT2_KV_BASE,
+        // The score/P scratch sits above ALL streams' caches (real gate A runs the
+        // B=16 design point), so it is placed for the maximum batch, not for `B`.
+        gpt2_ad_scratch_base(GPT2_KV_BASE, GPT2_DECODE_MAX_STREAMS, kNLayer, kNHead,
+                             kHD, kTMax),
+        gpt2_ad_row_stride(kTMax),
     };
     const DecodeBufs db{kMap.emb_wte, kMap.emb_wpe, kMap.resid_cur, kMap.resid1, kMap.post_ln, kMap.qkv_c, kMap.qkv,
                         kMap.ctx, kMap.proj_c, kMap.attn_out, kMap.fc1_c, kMap.gelu, kMap.fc2_c, kMap.mlp_out, kMap.lnf,
@@ -770,6 +786,9 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     // One cache slot per stream plus one for the solo cross-check.
     const uint32_t kv_stride = NL * gpt2_kv_layer_stride(NHEAD, HD, T_MAX);
     const uint32_t kv_base = alloc((B + 1u) * kv_stride);
+    // attention_decode's per-warp score/P rows (DRAM since P5; gpt2_decode_layout.h).
+    const uint32_t ad_row_stride = gpt2_ad_row_stride(T_MAX);
+    const uint32_t ad_scratch = alloc(gpt2_ad_scratch_bytes(T_MAX, GPT2_AD_MAX_WARPS));
     if (p >= 0x03F00000u) {
         std::cerr << "synth: scratch (" << p << ") collides with kernel stacks\n";
         return kExitError;
@@ -895,6 +914,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
         0u, fx.wte_base, fx.wpe_base, kEmbM1, kEmbM2, kEmbS,
         fx.lm_wt, fx.lnf_mln, fx.lnf_bq, kLnS, kEps,
         C, QKV_N, FF, VOCAB, VOCAB, NHEAD, HD, T_MAX, kv_base,
+        ad_scratch, ad_row_stride,
     };
     const DecodeBufs db{emb_wte, emb_wpe, resid_cur, resid1, post_ln, qkvC, qkv,
                         ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, lnf, lmC,

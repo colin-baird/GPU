@@ -91,10 +91,14 @@ endfunction()
 # ELF per WIDTH serves prefill (64 rows), single-token decode (1) and batched
 # decode (B).
 # ---------------------------------------------------------------------------
+# The DECOMPOSED prefill-attention arm's two extra kernels are part of this group
+# because the decode benches' prefill takes that arm at any prompt length != 64
+# (project-plans/firmly-braiding-finch.md P5 -> gpt2_decode_prefill.h).
 set(_gpt2_chain_kernels
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
     matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel matmul_fused_resid_cc_kernel
+    softmax_causal_cc_kernel attn_ctx_epilog_cc_kernel
     ${_gpt2_mm_arm_kernels})
 set(_gpt2_chain_defs
     LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
@@ -106,6 +110,8 @@ set(_gpt2_chain_defs
     MATMUL_FUSED_PLAIN_ELF="${matmul_fused_plain_cc_kernel_ELF}"
     MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
     MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
+    SOFTMAX_CAUSAL_ELF="${softmax_causal_cc_kernel_ELF}"
+    ATTN_CTX_EPILOG_ELF="${attn_ctx_epilog_cc_kernel_ELF}"
     ${_gpt2_mm_arm_defs}
     SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
     GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
@@ -136,7 +142,9 @@ if(_gpt2_decode_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
         ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
-        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+        ${CMAKE_SOURCE_DIR}/tests/softmax_causal_cc
+        ${CMAKE_SOURCE_DIR}/tests/attn_ctx_epilog_cc)
     target_compile_definitions(gpt2_decode_cc_bench PRIVATE
         ${_gpt2_chain_defs} ${_gpt2_synth_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
@@ -181,7 +189,9 @@ if(_gpt2_step_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
         ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
-        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+        ${CMAKE_SOURCE_DIR}/tests/softmax_causal_cc
+        ${CMAKE_SOURCE_DIR}/tests/attn_ctx_epilog_cc)
     target_compile_definitions(gpt2_decode_step_cc_bench PRIVATE
         ${_gpt2_chain_defs} ${_gpt2_attn_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
@@ -240,7 +250,9 @@ if(_gpt2_dbatch_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
         ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
-        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+        ${CMAKE_SOURCE_DIR}/tests/softmax_causal_cc
+        ${CMAKE_SOURCE_DIR}/tests/attn_ctx_epilog_cc)
     target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE
         ${_gpt2_chain_defs} ${_gpt2_attn_defs} ${_gpt2_synth_defs} ${_gpt2_synth_attn_defs}
         ATTENTION_DECODE_BATCH_ELF="${attention_decode_batch_cc_kernel_ELF}"
@@ -310,7 +322,9 @@ if(_gpt2_gen_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
         ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
-        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+        ${CMAKE_SOURCE_DIR}/tests/softmax_causal_cc
+        ${CMAKE_SOURCE_DIR}/tests/attn_ctx_epilog_cc)
     target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE
         ${_gpt2_chain_defs} ${_gpt2_attn_defs} ${_gpt2_synth_defs} ${_gpt2_synth_attn_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
@@ -323,6 +337,16 @@ if(_gpt2_gen_ok)
     # prefill synth note); adversarial variant uses 2 warps.
     add_test(NAME gpt2_decode_gen_synth COMMAND gpt2_decode_gen_cc_bench)
     add_test(NAME gpt2_decode_gen_synth_w2 COMMAND gpt2_decode_gen_cc_bench --num-warps=2)
+
+    # DEEP variant (project-plans/firmly-braiding-finch.md P5): the same synth chain
+    # at a runtime KV depth of 144 with enough steps to drive T_cur to 103 -- PAST the
+    # 96 positions the old SMEM-resident score/P rows could hold. This is the only
+    # ALWAYS-RUN gate that exercises the full decode chain (not just the attention
+    # kernel) past that former ceiling, and it is what would catch a runtime-stride or
+    # score/P-scratch addressing error that only manifests deeper than the study
+    # schedule. Cheap enough for CI: ~7.2M simulated cycles.
+    add_test(NAME gpt2_decode_gen_synth_deep
+             COMMAND gpt2_decode_gen_cc_bench --steps 40 --t-max 144)
 
     # Real N-token generation: opt-in, SKIPs (exit 77) without weights or the
     # decode/ golden tree. CTest runs --steps 4 (bounds the standing regression);
@@ -355,7 +379,9 @@ if(_gpt2_generate_ok)
         ${CMAKE_SOURCE_DIR}/tests/attention_decode_cc
         ${CMAKE_SOURCE_DIR}/tests/requant_epilog_cc
         ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
-        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc)
+        ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
+        ${CMAKE_SOURCE_DIR}/tests/softmax_causal_cc
+        ${CMAKE_SOURCE_DIR}/tests/attn_ctx_epilog_cc)
     target_compile_definitions(gpt2_generate_cc_bench PRIVATE
         ${_gpt2_chain_defs} ${_gpt2_attn_defs})
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
@@ -384,4 +410,36 @@ if(_gpt2_generate_ok)
                      --steps 2 --verify --build-dir ${CMAKE_BINARY_DIR}
                      --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
     set_tests_properties(gpt2_generate_real_short PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+
+    # LONG FREE-RUNNING path (project-plans/firmly-braiding-finch.md P5): a
+    # 200-token prompt (past the fused attention tile, so the DECOMPOSED prefill
+    # arm) generating 100 tokens, i.e. a runtime KV depth of 304 -- 3.2x the depth
+    # the SMEM-resident score/P rows used to allow. Gated on BOTH the ids and
+    # EVERY step's raw int32 logits row (gen-ref --logits-trace-out), so a
+    # runtime-stride or scratch-addressing error at any depth in [200, 299] fails
+    # rather than drifting. ~1.3 billion simulated cycles (prefill 166.4M at T=200
+    # plus ~11.3-11.5M per decode step).
+    #
+    # MEASURED wall clock, both halves large: gen-ref re-forwards the whole sequence
+    # in numpy once per step, which is ~77 min at this length (not the ~37 s/step
+    # first guessed), and the simulation is a further ~70 min -- call it 2.5 h end to
+    # end. The reference also peaks around 11 GB RSS, so on a 13 GB machine nothing
+    # else memory-hungry can run beside it. The gen-ref half only runs ONCE per
+    # machine: gpt2_generate.py caches its output in
+    # models/gpt2/artifacts/gen_ref_cache keyed on (prompt ids, steps), so
+    # re-runs of this test cost the ~70 min simulation only (--refresh-ref to
+    # force regeneration). That is why the properties below are
+    # TIMEOUT 21600 (6 h, generous against slower hosts) and RUN_SERIAL: ctest -j
+    # must not co-schedule this with the other real gates, both because it would
+    # multiply their wall clock and because two of these would not fit in RAM.
+    # This is the slowest test in the suite by an order of magnitude.
+    add_test(NAME gpt2_generate_real_long
+             COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+                     python3 ${CMAKE_SOURCE_DIR}/tools/gpt2_generate.py
+                     --text-file ${CMAKE_SOURCE_DIR}/tests/common/gpt2_long_prompt.txt
+                     --prompt-len 200 --steps 100 --verify-logits
+                     --build-dir ${CMAKE_BINARY_DIR}
+                     --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
+    set_tests_properties(gpt2_generate_real_long
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 21600 RUN_SERIAL TRUE)
 endif()

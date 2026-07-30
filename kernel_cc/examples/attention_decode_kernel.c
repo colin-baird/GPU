@@ -10,20 +10,23 @@
  * See attention_decode_params.h for dims, args, the params block, and the SMEM
  * map. Summary of the pipeline, per head (heads sweep warps in uniform waves):
  *
- *   Phase A (scores). Lane L owns cached positions t = L, L+32, L+64 (strided;
- *     AD_CHUNKS=3 covers [0,96)). score[t] = q_h . K_h[t] — a scalar per-lane
- *     64-MAC dot (the tensor core earns nothing at 1x64.64xT_cur; the plan's
- *     chosen shape). K is read as u32 words (4 int8/load), four 16-byte chunks
- *     per position — the cache is TILE-MAJOR (see below). The raw int32
- *     dot IS the score. Each score is stored to a per-warp SMEM score row, and
- *     the lane folds VALID (t < T_cur) scores into a running max seeded
- *     INT32_MIN; invalid t contribute INT32_MIN (branchless sign-shift mask).
+ *   Phase A (scores). Lane L owns the strided cached positions t = L, L+32, ...
+ *     over `chunks = ceil(t_cur/32)` chunks — a RUNTIME count derived from arg5,
+ *     so the swept range tracks the LIVE depth instead of a padded ceiling.
+ *     score[t] = q_h . K_h[t] — a scalar per-lane 64-MAC dot (the tensor core
+ *     earns nothing at 1x64.64xT_cur; the plan's chosen shape). K is read as u32
+ *     words (4 int8/load), four 16-byte chunks per position — the cache is
+ *     TILE-MAJOR (see below). The raw int32 dot IS the score. Each score is
+ *     stored to this warp's DRAM score row, and the lane folds VALID
+ *     (t < T_cur) scores into a running max seeded INT32_MIN; invalid t
+ *     contribute INT32_MIN (branchless sign-shift mask).
  *   -- BARRIER 1 -- : rowmax = cross-lane max over the per-warp reduction row.
  *
  *   Phase B (softmax). Lane L re-reads its scores and, for VALID t, forms the
  *     max-scaled int8 P (delta -> u -> EXP2NEG -> sra_round(e,9) -> clip),
- *     masked to 0 for invalid t (branchless AND). P is stored to the per-warp P
- *     row and summed; the lane folds its partial sum into the reduction row.
+ *     masked to 0 for invalid t (branchless AND). P is stored to this warp's
+ *     DRAM P row and summed; the lane folds its partial sum into the reduction
+ *     row.
  *   -- BARRIER 2 -- : den = max(cross-lane sum, 1).
  *
  *   Phase C (P.V + epilog). Lane L owns output columns d0 = L, d1 = L+32
@@ -31,6 +34,36 @@
  *     sum_t p[t]*V_h[t][d] over t in [0,T_cur). Then RECIP_NORM(den) ->
  *     (mant,eexp): raw = rshift_round(ctx_num*mant, eexp); cq = sat8(sra_round(
  *     raw*cx_m[64h+d], cx_s)); store int8 into the ctx row (cols 64h..64h+63).
+ *
+ * RUNTIME KV DEPTH + DRAM SCORE/P SCRATCH (project-plans/firmly-braiding-finch.md
+ * P5; design in project-plans/plainly-stretching-plover.md § "Decode attention,
+ * runtime T"). Two things used to pin the supported depth at 96 and both are gone:
+ *
+ *   1. The per-head KV tile-run size depends on the cache depth, and it was a
+ *      compile-time macro. It now arrives as the params word
+ *      AD_PARAM_HEAD_STRIDE. Every OTHER address term (t-tile base, swizzled row
+ *      key, d-tile offset) is a function of t alone, so this one word is the
+ *      whole de-hardcoding.
+ *
+ *   2. The per-warp score and P rows were SMEM-resident (T_MAX int32 each per
+ *      warp), i.e. the 32 KB scratchpad WAS the T ceiling. They now live in DRAM
+ *      scratch: warp w's rows are score_base + w*row_stride and
+ *      p_base + w*row_stride (params words). SMEM keeps ONLY the 32-word
+ *      reduction row, whose size is depth-independent, so SMEM occupancy is a
+ *      constant 128 B/warp at any T.
+ *
+ *      The eviction needs NO new barrier. Both rows are strictly PER-WARP and
+ *      every read of them is by the warp that wrote them, so the ordering is
+ *      program order inside one warp; the two existing barriers still guard
+ *      exactly what they always guarded — the cross-lane reduction row in SMEM.
+ *      The cost is L1 traffic: 4*t_cur bytes written and read twice per
+ *      (head, stream) unit instead of scratchpad accesses. That is the price of
+ *      unbounded T, and it is measured on the existing gates rather than assumed.
+ *
+ * Neither change adds a divergence span. `chunks` and the P.V bound come from
+ * arg5 (a0-a5 seeded, warp-uniform by the pass's own rule), and the four params
+ * words feed ADDRESS arithmetic only — never a branch condition — so the
+ * divergence pass's load taint cannot reach a loop bound through them.
  *
  * TILE-MAJOR KV CACHE (project-plans/firmly-braiding-finch.md P2). K and V are
  * stored as [head][t_tile][d_tile][16 t][16 d] int8 under the spec §2.2
@@ -88,12 +121,10 @@
  *   2. STREAM-BIASED BASES. The per-(head, stream) math is byte-identical to the
  *      single-stream kernel — the caller-visible change is only that qkv/K/V/ctx
  *      bases are biased by stream*stride before the phase helpers run, with the
- *      strides arriving as params words (AD_PARAM_{KV,QKV,CTX}_STRIDE). The
- *      helpers themselves are shared, unmodified source, and the batched
- *      kernel_main is #if-guarded, so the single-stream build's .text and
- *      section layout are IDENTICAL to its pre-Phase-2 build (verified by
- *      objdump; the raw ELF hash is not a valid check — gcc embeds a random
- *      temp-object name in .strtab that differs between any two builds).
+ *      strides arriving as params words (AD_PARAM_{KV,QKV,CTX}_STRIDE). The three
+ *      phase helpers are shared, unmodified source and the batched kernel_main is
+ *      #if-guarded, so the two arms differ ONLY in the wave decomposition and the
+ *      stream bias.
  *
  * BARRIER DISCIPLINE IS UNCHANGED, and that is the deadlock-safety property.
  * num_waves = ceil(n_head*n_stream/num_warps) is warp-uniform (n_stream is a
@@ -108,12 +139,18 @@
  * DIVERGENCE-PASS COST (measured, real 12-head build). n_stream arrives as a
  * params-block LOAD, and the pass treats every load as a lane-varying taint
  * source regardless of how uniform its address looks, so the wave-loop bound is
- * tainted and its zero-trip guard + back-edge are instrumented: kernel_main goes
- * from 0 to 2 SETRPC/JOIN spans (whole kernel 12 -> 14; the three phase helpers
- * are UNCHANGED at 12, because `active` reaches them as a plain argument
- * register and their guards still prune). The branches are genuinely uniform, so
- * the runtime divergent-branch counter stays 0 — verified by
- * attention_decode_cc_bench across the T_cur x warp-count x n_stream matrix.
+ * tainted and its zero-trip guard + back-edge are instrumented: kernel_main
+ * carries 2 SETRPC/JOIN spans where the single-stream build carries 0 (whole
+ * kernel 16 vs 14 — the three phase helpers hold 14 in BOTH, because `active`
+ * reaches them as a plain argument register and their guards still prune). The
+ * branches are genuinely uniform, so the runtime divergent-branch counter stays
+ * 0 — verified by attention_decode_cc_bench across the T_cur x warp-count x
+ * n_stream matrix.
+ *
+ * The P5 runtime-depth work added NO spans to either build (verified by rebuilding
+ * both revisions and comparing the per-function distribution): `chunks` and the
+ * P.V bound come from arg5, and the four new params words feed only address
+ * arithmetic, never a branch condition.
  * ============================================================================ */
 #include "gpu.h"
 #include "attention_decode_params.h"
@@ -173,6 +210,13 @@ GPU_INLINE int32_t ad_ld_i8(uint32_t base, uint32_t byte) {
  * AD_D_TILES divides 8 and dt < AD_D_TILES, `tile & 7` is
  * `((t >> 4) * AD_D_TILES & 7) + dt` with no carry, so the `+ dt` folds into the
  * row XOR. Everything is shifts/ANDs/XORs on power-of-two tile counts. */
+/* Strided-t chunk count: lane L owns t = L, L+32, ..., so ceil(t_cur/32) chunks
+ * cover [0, t_cur). Derived from arg5, hence warp-uniform WITHOUT a params load
+ * (which the divergence pass would taint). */
+GPU_INLINE uint32_t ad_chunks(uint32_t t_cur) {
+    return (t_cur + AD_LANES - 1u) / AD_LANES;
+}
+
 GPU_INLINE uint32_t ad_kv_tile_base(uint32_t head_base, uint32_t t) {
     return head_base + (t / AD_TILE) * AD_D_TILES * 256u;
 }
@@ -221,31 +265,48 @@ GPU_INLINE int32_t ad_column_p(int32_t rowmax, int32_t score, int32_t valid_mask
     return p & valid_mask;
 }
 
-/* Byte offset of head h's tile run within a K/V block (heads are the outermost
- * axis) — mirrors gpt2_kv_head_stride for the fixed real/synth geometry. */
-GPU_INLINE uint32_t ad_head_offset(uint32_t head) {
-    return head * AD_HEAD_STRIDE;
-}
-
 /* ---- per-phase helpers (GPU_NOINLINE — see the note at the top) ---------- */
 
-/* Phase A: scores = q_h . K_h[t] into the per-warp score row; fold VALID scores
- * into a lane max, stored to the per-warp reduction row. */
-GPU_NOINLINE void ad_phase_scores(uint32_t qkv_base, uint32_t k_base,
-                                  uint32_t t_cur, uint32_t head, int active) {
+/* Phase A: scores = q_h . K_h[t] into this warp's DRAM score row; fold VALID
+ * scores into a lane max, stored to the per-warp SMEM reduction row. `q_addr` and
+ * `k_head` are the head's already-biased bases and `score_row` this warp's score
+ * row base — all resolved by the caller, which keeps the runtime head stride out
+ * of the hot helper. */
+GPU_NOINLINE void ad_phase_scores(uint32_t q_addr, uint32_t k_head, uint32_t t_cur,
+                                  uint32_t score_row, int active) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
-    const uint32_t score_base = AD_SMEM_SCORE_OFF + warp * AD_SMEM_SCORE_PER_WARP;
     const uint32_t red_base = AD_SMEM_RED_OFF + warp * AD_SMEM_RED_PER_WARP;
-    const uint32_t q_addr = qkv_base + head * AD_HEAD_DIM;
-    const uint32_t k_head = k_base + ad_head_offset(head);
+    const uint32_t chunks = ad_chunks(t_cur);
 
     int32_t lane_max = (int32_t)0x80000000;
     if (active) {
-        for (uint32_t c = 0u; c < AD_CHUNKS; ++c) {
-            const uint32_t t = lane + AD_LANES * c;           /* t in [0,96)     */
+        for (uint32_t c = 0u; c < chunks; ++c) {
+            /* PADDED-TAIL OVER-READ (benign, but an INVARIANT the host must keep).
+             * This loop sweeps t over [0, 32*chunks) = [0, 32*ceil(t_cur/32)), which
+             * is a 32-granular ceiling, while the cache is sized to a 16-granular
+             * t_max. So for up to 31 trailing t the K read below addresses PAST this
+             * head's tile run: into head h+1's tiles, or — for the last head — past
+             * the end of the K (or V) block entirely.
+             *
+             * Why it is harmless: these are READS ONLY, and every score they produce
+             * is forced to INT32_MIN by the vmask below (and to P = 0 in phase B), so
+             * no value in the result depends on the bytes read. Phase C does NOT
+             * over-read (its walk is clipped to exactly t_cur), and phase B's re-read
+             * is of this warp's own DRAM score row, which row_stride sizes exactly.
+             *
+             * What the host owes us: the mapped region must extend past the last
+             * head's tile run far enough to absorb it. The bound is small and fixed —
+             * at most 31 positions is at most 2 t-tiles, i.e. 2*AD_D_TILES*256 =
+             * 2 KB at head_dim 64. gpt2_decode_layout.h satisfies this by placing the
+             * score/P scratch immediately above the caches with megabytes of map
+             * headroom (gpt2_kv_budget_fits). A future layout that put the cache
+             * flush against an UNMAPPED boundary would fault here — so if the cache
+             * ever becomes the topmost region, either pad it by 2 KB or clip this
+             * bound to t_max. */
+            const uint32_t t = lane + AD_LANES * c;      /* t in [0, 32*chunks)  */
             const int32_t score = ad_dot_qk(q_addr, k_head, t);
-            gpu_shst((uint32_t)score, score_base + t * 4u, 0);
+            gpu_store_u32(score_row + t * 4u, (uint32_t)score);
             /* valid = t < t_cur (all-ones when valid). */
             const int32_t vmask = ((int32_t)t - (int32_t)t_cur) >> 31;
             const int32_t masked =
@@ -256,16 +317,16 @@ GPU_NOINLINE void ad_phase_scores(uint32_t qkv_base, uint32_t k_base,
     gpu_shst((uint32_t)lane_max, red_base + lane * 4u, 0);
 }
 
-/* Phase B: max-scaled int8 P into the per-warp P row; fold the per-lane P sum
- * into the per-warp reduction row. rowmax is recomputed from the reduction row
- * (still holding phase A's lane maxima). score_m/score_s arrive as ARGS. */
+/* Phase B: max-scaled int8 P into this warp's DRAM P row; fold the per-lane P sum
+ * into the per-warp SMEM reduction row. rowmax is recomputed from the reduction
+ * row (still holding phase A's lane maxima). score_m/score_s arrive as ARGS. */
 GPU_NOINLINE void ad_phase_softmax(int32_t score_m, uint32_t score_s,
-                                   uint32_t t_cur, int active) {
+                                   uint32_t t_cur, uint32_t score_row,
+                                   uint32_t p_row, int active) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
-    const uint32_t score_base = AD_SMEM_SCORE_OFF + warp * AD_SMEM_SCORE_PER_WARP;
-    const uint32_t p_base = AD_SMEM_P_OFF + warp * AD_SMEM_P_PER_WARP;
     const uint32_t red_base = AD_SMEM_RED_OFF + warp * AD_SMEM_RED_PER_WARP;
+    const uint32_t chunks = ad_chunks(t_cur);
 
     int32_t rowmax = (int32_t)0x80000000;
     for (uint32_t r = 0u; r < AD_LANES; ++r) {
@@ -274,12 +335,12 @@ GPU_NOINLINE void ad_phase_softmax(int32_t score_m, uint32_t score_s,
 
     int32_t lane_psum = 0;
     if (active) {
-        for (uint32_t c = 0u; c < AD_CHUNKS; ++c) {
+        for (uint32_t c = 0u; c < chunks; ++c) {
             const uint32_t t = lane + AD_LANES * c;
-            const int32_t score = (int32_t)gpu_shld(score_base + t * 4u, 0);
+            const int32_t score = (int32_t)gpu_load_u32(score_row + t * 4u);
             const int32_t vmask = ((int32_t)t - (int32_t)t_cur) >> 31;
             const int32_t p = ad_column_p(rowmax, score, vmask, score_m, score_s);
-            gpu_shst((uint32_t)p, p_base + t * 4u, 0);
+            gpu_store_u32(p_row + t * 4u, (uint32_t)p);
             lane_psum += p;
         }
     }
@@ -289,12 +350,11 @@ GPU_NOINLINE void ad_phase_softmax(int32_t score_m, uint32_t score_s,
 /* Phase C: ctx = P.V + RECIP_NORM/requant epilog. den is recomputed from the
  * reduction row (phase B's partial sums). Lane owns columns d0=lane, d1=lane+32.
  * cx_s arrives as an ARG. */
-GPU_NOINLINE void ad_phase_ctx(uint32_t v_base, uint32_t ctx_out,
-                               uint32_t cx_m_base, uint32_t cx_s, uint32_t t_cur,
-                               uint32_t head, int active) {
+GPU_NOINLINE void ad_phase_ctx(uint32_t v_head, uint32_t ctx_row,
+                               uint32_t cx_m_col, uint32_t cx_s, uint32_t t_cur,
+                               uint32_t p_row, int active) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
-    const uint32_t p_base = AD_SMEM_P_OFF + warp * AD_SMEM_P_PER_WARP;
     const uint32_t red_base = AD_SMEM_RED_OFF + warp * AD_SMEM_RED_PER_WARP;
 
     int32_t den = 0;
@@ -327,7 +387,6 @@ GPU_NOINLINE void ad_phase_ctx(uint32_t v_base, uint32_t ctx_out,
          * exactly t_cur positions — no padded reads, no reliance on phase B's
          * zeroed tail. Both loop bounds stay warp-uniform (t_cur is a uniform
          * arg), so the divergence pass prunes them as before. */
-        const uint32_t v_head = v_base + ad_head_offset(head);
         const uint32_t dt0 = d0 / AD_TILE;
         const uint32_t dt1 = d1 / AD_TILE;
         const uint32_t dbyte = d0 % AD_TILE;
@@ -344,19 +403,19 @@ GPU_NOINLINE void ad_phase_ctx(uint32_t v_base, uint32_t ctx_out,
             const uint32_t rem = t_cur - t0;
             const uint32_t rows = gpu_select(rem < AD_TILE, rem, AD_TILE);
             for (uint32_t r = 0u; r < rows; ++r) {
-                const int32_t p = (int32_t)gpu_shld(p_base + (t0 + r) * 4u, 0);
+                const int32_t p = (int32_t)gpu_load_u32(p_row + (t0 + r) * 4u);
                 acc0 += p * ad_ld_i8(a0 + (k0 ^ r) * AD_TILE, dbyte);
                 acc1 += p * ad_ld_i8(a1 + (k1 ^ r) * AD_TILE, dbyte);
             }
         }
         const int32_t raw0 = ad_rshift_round_rt((int64_t)acc0 * (int64_t)mant, eexp);
         const int32_t raw1 = ad_rshift_round_rt((int64_t)acc1 * (int64_t)mant, eexp);
-        const int32_t cxm0 = (int32_t)gpu_load_u32(cx_m_base + (head * AD_HEAD_DIM + d0) * 4u);
-        const int32_t cxm1 = (int32_t)gpu_load_u32(cx_m_base + (head * AD_HEAD_DIM + d1) * 4u);
+        const int32_t cxm0 = (int32_t)gpu_load_u32(cx_m_col + d0 * 4u);
+        const int32_t cxm1 = (int32_t)gpu_load_u32(cx_m_col + d1 * 4u);
         const int32_t cq0 = ad_sat8(ad_sra_round64((int64_t)raw0 * (int64_t)cxm0, cx_s));
         const int32_t cq1 = ad_sat8(ad_sra_round64((int64_t)raw1 * (int64_t)cxm1, cx_s));
-        *(volatile int8_t*)(uintptr_t)(ctx_out + head * AD_HEAD_DIM + d0) = (int8_t)cq0;
-        *(volatile int8_t*)(uintptr_t)(ctx_out + head * AD_HEAD_DIM + d1) = (int8_t)cq1;
+        *(volatile int8_t*)(uintptr_t)(ctx_row + d0) = (int8_t)cq0;
+        *(volatile int8_t*)(uintptr_t)(ctx_row + d1) = (int8_t)cq1;
     }
 }
 
@@ -379,6 +438,14 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     const uint32_t kv_stride = gpu_load_u32(params_base + AD_PARAM_KV_STRIDE);
     const uint32_t qkv_stride = gpu_load_u32(params_base + AD_PARAM_QKV_STRIDE);
     const uint32_t ctx_stride = gpu_load_u32(params_base + AD_PARAM_CTX_STRIDE);
+    /* Runtime KV depth: the per-head tile-run size and this warp's DRAM
+     * score/P rows (words [8..11]). */
+    const uint32_t head_stride = gpu_load_u32(params_base + AD_PARAM_HEAD_STRIDE);
+    const uint32_t row_stride = gpu_load_u32(params_base + AD_PARAM_ROW_STRIDE);
+    const uint32_t score_row =
+        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gpu_warp_id() * row_stride;
+    const uint32_t p_row =
+        gpu_load_u32(params_base + AD_PARAM_P_BASE) + gpu_warp_id() * row_stride;
 
     const uint32_t warp = gpu_warp_id();
     const uint32_t nw = gpu_num_warps();
@@ -391,14 +458,18 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
         /* Warp-uniform divu/remu pair, once per wave (see the header note). */
         const uint32_t stream = unit / AD_N_HEAD;
         const uint32_t head = unit - stream * AD_N_HEAD;
+        const uint32_t head_off = head * head_stride;
 
-        ad_phase_scores(qkv_base + stream * qkv_stride, k_base + stream * kv_stride,
-                        t_cur, head, active);
+        ad_phase_scores(qkv_base + stream * qkv_stride + head * AD_HEAD_DIM,
+                        k_base + stream * kv_stride + head_off, t_cur, score_row,
+                        active);
         __syncthreads();                /* BARRIER 1: lane maxima visible        */
-        ad_phase_softmax(score_m, score_s, t_cur, active);
-        __syncthreads();                /* BARRIER 2: P + partial sums visible    */
-        ad_phase_ctx(v_base + stream * kv_stride, ctx_out + stream * ctx_stride,
-                     cx_m_base, cx_s, t_cur, head, active);
+        ad_phase_softmax(score_m, score_s, t_cur, score_row, p_row, active);
+        __syncthreads();                /* BARRIER 2: partial sums visible        */
+        ad_phase_ctx(v_base + stream * kv_stride + head_off,
+                     ctx_out + stream * ctx_stride + head * AD_HEAD_DIM,
+                     cx_m_base + head * AD_HEAD_DIM * 4u, cx_s, t_cur, p_row,
+                     active);
     }
     return 0;
 }
@@ -412,6 +483,13 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     const uint32_t score_s = gpu_load_u32(params_base + AD_PARAM_SCORE_S);
     const uint32_t cx_s = gpu_load_u32(params_base + AD_PARAM_CX_S);
     const uint32_t cx_m_base = gpu_load_u32(params_base + AD_PARAM_CX_M_BASE);
+    /* Runtime KV depth (words [8..11]); see the header comment. */
+    const uint32_t head_stride = gpu_load_u32(params_base + AD_PARAM_HEAD_STRIDE);
+    const uint32_t row_stride = gpu_load_u32(params_base + AD_PARAM_ROW_STRIDE);
+    const uint32_t score_row =
+        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gpu_warp_id() * row_stride;
+    const uint32_t p_row =
+        gpu_load_u32(params_base + AD_PARAM_P_BASE) + gpu_warp_id() * row_stride;
 
     const uint32_t warp = gpu_warp_id();
     const uint32_t nw = gpu_num_warps();
@@ -420,12 +498,16 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
         const uint32_t head = wave * nw + warp;    /* uniform across lanes       */
         const int active = head < AD_N_HEAD;
+        const uint32_t head_off = head * head_stride;
 
-        ad_phase_scores(qkv_base, k_base, t_cur, head, active);
+        ad_phase_scores(qkv_base + head * AD_HEAD_DIM, k_base + head_off, t_cur,
+                        score_row, active);
         __syncthreads();                /* BARRIER 1: lane maxima visible        */
-        ad_phase_softmax(score_m, score_s, t_cur, active);
-        __syncthreads();                /* BARRIER 2: P + partial sums visible    */
-        ad_phase_ctx(v_base, ctx_out, cx_m_base, cx_s, t_cur, head, active);
+        ad_phase_softmax(score_m, score_s, t_cur, score_row, p_row, active);
+        __syncthreads();                /* BARRIER 2: partial sums visible        */
+        ad_phase_ctx(v_base + head_off, ctx_out + head * AD_HEAD_DIM,
+                     cx_m_base + head * AD_HEAD_DIM * 4u, cx_s, t_cur, p_row,
+                     active);
     }
     return 0;
 }

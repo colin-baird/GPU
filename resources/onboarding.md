@@ -87,9 +87,13 @@ tests/                     Workload benchmarks and ISA compliance
                               --batch B / --steps N / --prefill-each / --dup-prompts,
                               --looped-attention / --batched-attention A/B arms),
                               plus gpt2_generate_cc_bench: greedy completion of an ARBITRARY
-                              prompt (int32 ids in, ids + cycle split out; 1..64 prompt tokens,
-                              prompt+generated <= 96). Driven end to end, text in / text out,
-                              by tools/gpt2_generate.py
+                              prompt (int32 ids in, ids + cycle split out; 1..1024 prompt
+                              tokens and a runtime KV depth, both bounded by the 512 MiB map
+                              rather than by kernel shapes). Driven end to end, text in /
+                              text out, by tools/gpt2_generate.py; its long free-running
+                              gate (CTest gpt2_generate_real_long: prompt 200 + 100 steps,
+                              ids + every step's int32 logits row bit-exact) is the slowest
+                              test in the suite by an order of magnitude
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 
@@ -99,7 +103,8 @@ tools/                     Developer tooling (Python)
   bench_compare.py           A/B benchmark comparison and history tracking
   gpt2_generate.py           Text-in / text-out demo driver: tokenize a prompt, run
                               gpt2_generate_cc_bench on it, detokenize the completion, print
-                              the cycle split (--verify gates the ids against gpt2_model.py)
+                              the cycle split (--verify gates the ids against gpt2_model.py,
+                              --verify-logits also every step's int32 logits row)
   lint_timing_naming.py      Cross-stage accessor-naming lint (CTest: timing_naming_lint)
   render_signal_diagram.py   Architecture-poster renderer (DOT/Mermaid/draw.io/SVG/PNG)
   diagram_extract_ast.py     libclang signal-flow extractor (default --source=ast)

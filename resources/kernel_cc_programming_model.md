@@ -100,7 +100,7 @@ exactly like an assembly kernel.
 | `kernel_cc/examples/requant_epilog_kernel.c` | The int32-accumulator → int8 projection **requant epilog** (Phase 3). Reads `matmul_shared`'s raw int32 C, folds the per-column int32 bias in the accumulator domain, applies a per-column int32 M with a shared rounding shift, and saturates to int8. Two COMPILE-TIME ELFs from one source: **PLAIN** (`matmul_static` + sat8; qkv/attn-proj/fc2) and **GELU** (`REQUANT_EPILOG_GELU`: the fc1 pre-GELU-Q4.11 requant, the branchless `|x|≥16` linear passthrough via **sign-shift AND masks** vs `gpu_gelu` fid 5, then the post-GELU per-column requant — mirrors `fixed_forward`). Elementwise (no barriers); the requant shift arrives as a kernel ARG so the 64-bit variable-shift lowering prunes (runtime divergence 0). Bench `tests/requant_epilog_cc/` (both modes bit-exact; GELU golden via `sfu_evaluate` on the **gpt2** image). |
 | `kernel_cc/examples/resid_add16_kernel.c` | The int16 static residual carry add (Phase 3, V3 `static16`). `acc = sra_round(h·M16h, s16) + sra_round(delta·M16a, s16)` (two rescales shifted **separately**, summed in int32), then sat16 — bit-identical to `fixed_forward`'s `resid_add` (resid16 branch). The column tiling is compile-time and the six kernel args are exactly the ABI's six (no param block); elementwise, s16 as an ARG (divergence 0). Bench `tests/resid_add16_cc/`. Like `layernorm_full` and `requant_epilog`, the ROW COUNT is a RUNTIME launch value (packed into arg5's high half — see "Runtime row counts" below), so ONE ELF per width serves prefill, decode and every batched B. |
 | `kernel_cc/examples/gemv_scalar_kernel.c` | Pure scalar-path SIMT M=1 GEMV (decode Phase 2 prototype): raw int32 `y[1][N] = x[1][K]·W[K][N]`, no tensor core / TMEM / SMEM / barriers. Lanes own **adjacent** output columns (coalesced W line per k-row; `x[k]` a uniform broadcast); carried row pointer instead of an address multiply; `N % 32 == 0` contract makes the wave guard warp-uniform (0 SETRPC/JOIN, 39 instr). **Measured loser** for the decode projections: the one-MUL-per-MAC stream saturates the narrow 4-lane multiply unit (~70% mul-busy) and runs ~1.4–1.55× slower than `matmul_shared` padded to M=64 on every decode shape — kept as the measurement baseline for the GEMV hardware-lever record (`tests/gpt2_decode_cc/gemv_scalar_cc_bench --measure`). |
-| `kernel_cc/examples/attention_decode_kernel.c` | Variable-T single-row decode attention for ALL heads of one layer (decode Phase 2): for the one new token, per head, scalar per-lane q·K dots over `T_cur` cached keys (K/V read from the pinned head-major KV cache, `tests/gpt2_decode_cc/gpt2_decode_layout.h`), the 2b softmax chain with the `t < T_cur` validity as branchless sign-shift-AND data (no causal mask — the last row attends to every cached position), P·V with adjacent-column lane ownership (coalesced V loads), and the RECIP_NORM + per-column requant epilog. Heads sweep warps in uniform waves, 2 barriers/wave; runtime `T_cur` arg; per-phase `GPU_NOINLINE` (the attention_head lesson). Bit-exact to the last-row slice of `_attention_fixed` (`gpt2_golden::attention_decode_row_reference`); bench `tests/attention_decode_cc/` (T_cur ∈ {1,33,65,96} × real/synth head counts × warp counts; divergence 0; 598 instr). A second COMPILE-TIME arm, **`AD_BATCHED`** (`project-plans/widely-weaving-wren.md` Phase 2), covers one layer × all heads × all B lockstep decode streams in ONE launch over a **flattened `(head, stream)` work space** (see "Flatten nested work spaces" below) with the batch size and the three per-stream strides as runtime params words, so one ELF per head count serves every B. Per-`(head, stream)` math and the phase helpers are shared, unmodified source; the single-stream ELF is byte-identical to its pre-Phase-2 build. |
+| `kernel_cc/examples/attention_decode_kernel.c` | Variable-T single-row decode attention for ALL heads of one layer (decode Phase 2): for the one new token, per head, scalar per-lane q·K dots over `T_cur` cached keys (K/V read from the pinned head-major, then TILE-MAJOR XOR-swizzled KV cache, `tests/gpt2_decode_cc/gpt2_decode_layout.h`), the 2b softmax chain with the `t < T_cur` validity as branchless sign-shift-AND data (no causal mask — the last row attends to every cached position), P·V with adjacent-column lane ownership (coalesced V loads), and the RECIP_NORM + per-column requant epilog. Heads sweep warps in uniform waves, 2 barriers/wave; runtime `T_cur` arg; per-phase `GPU_NOINLINE` (the attention_head lesson). **The cache depth is fully runtime** (`project-plans/firmly-braiding-finch.md` P5): the one depth-dependent KV stride is a params word and the per-warp score/P rows live in DRAM scratch, leaving SMEM only the 32-word reduction row — see "When SMEM is the dimension's ceiling" below. Bit-exact to the last-row slice of `_attention_fixed` (`gpt2_golden::attention_decode_row_reference`); bench `tests/attention_decode_cc/` (T_cur ∈ {1,33,65,96,512,1024} × real/synth head counts × warp counts; divergence 0). A second COMPILE-TIME arm, **`AD_BATCHED`** (`project-plans/widely-weaving-wren.md` Phase 2), covers one layer × all heads × all B lockstep decode streams in ONE launch over a **flattened `(head, stream)` work space** (see "Flatten nested work spaces" below) with the batch size and the three per-stream strides as runtime params words, so one ELF per head count serves every B. Per-`(head, stream)` math and the phase helpers are shared, unmodified source, and the batched `kernel_main` is `#if`-guarded, so the two arms differ only in their wave decomposition and their stream-biased bases. |
 
 ## Programming model
 
@@ -1460,6 +1460,35 @@ Do NOT make a count runtime when it changes the *shape* of the code — a
 compile-time mode (`REQUANT_EPILOG_GELU`, `MM_FUSE`) or a per-lane chunk count
 that must unroll is a legitimate `DEFINES` variant. Only counts that appear
 solely as a loop bound and a guard qualify.
+
+### 7. When SMEM is the dimension's ceiling, evict the per-warp row to DRAM
+
+A per-warp scratch row sized by a problem dimension turns the 32 KB scratchpad
+into a hard cap on that dimension. `attention_decode` had two such rows — the
+int32 score row and the int32 P row, `T_MAX` words each per warp — and they, not
+any ISA limit, were the reason decode was pinned to 96 cached positions.
+
+The fix (`project-plans/firmly-braiding-finch.md` P5) is to move exactly those
+rows to a DRAM scratch region addressed by params words (`base + warp_id *
+row_stride`, with a companion `p_base`), keep in SMEM only what SMEM is *for* —
+the **cross-lane** reduction row, 32 words per warp, whose size is
+dimension-independent — and let the host size and place the region
+(`gpt2_ad_scratch_base` / `gpt2_ad_row_stride`, 64 KB even at T = 1024). Two
+conditions make it cheap and safe:
+
+- **Per-warp, not cross-warp.** Every read of an evicted row is by the warp that
+  wrote it, so the ordering is program order inside one warp and the eviction
+  needs **no new barrier**. If a row were read across warps you would be adding a
+  barrier plus L1 coherence reasoning, and the trade would likely stop paying.
+- **The row is small and hot.** `4 * t_cur` bytes per warp, walked twice, lands in
+  L1: measured +0.78% cycles on the unit bench at the old ceiling and +0.06% on
+  the real batch-1 decode step — against a 10.7x lift in the reachable dimension.
+
+Pair it with runtime STRIDES for the same reason: any address term that depends
+on the lifted dimension (here a head's tile run inside the KV block) becomes a
+params word too. Params words are a taint source for the divergence pass, so keep
+them in ADDRESS arithmetic only — derive loop bounds from `a0`-`a5` instead
+(`chunks = ceil(t_cur/32)` from `arg5`), and the span count does not move.
 
 ### Current measurements (DRAMSim3 DDR3-800, 8 warps)
 

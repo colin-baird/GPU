@@ -166,6 +166,12 @@ static_assert(GPT2_DECODE_MAX_STREAMS <= kMPadMt16,
               "GPT2_DECODE_MAX_STREAMS must fit the MM_MT16 A-tile row count "
               "(kMPadMt16); a larger batch needs the M=32/64 matmul builds");
 
+// The score/P scratch region is sized for GPT2_AD_MAX_WARPS rows (a dual-language
+// macro, so it cannot name the simulator's own constant); the kernel indexes it by
+// warp id, so it must cover every resident warp the machine can have.
+static_assert(GPT2_AD_MAX_WARPS >= MAX_WARPS,
+              "the attention_decode score/P scratch must hold one row per resident warp");
+
 // ---- buffers (reused prefill scratch) ---------------------------------------
 // All fields are 64-row buffers, dense row-major with pitch == the natural width
 // noted below. Rows 0..B-1 are the live per-stream activations; rows B..63 are
@@ -201,6 +207,13 @@ struct DecodeModel {
     uint32_t lnf_mln, lnf_bq, lnf_s, lnf_eps;   // ln_f constants (DRAM bases/scalars)
     uint32_t C, QKV_N, FF, vocab_pad, vocab_true, n_head, hd, t_max;
     uint32_t kv_base;           // pinned KV cache base of STREAM 0
+    // attention_decode's per-warp score/P DRAM scratch (runtime KV depth;
+    // project-plans/firmly-braiding-finch.md P5). `ad_scratch` is the region base
+    // -- warp w's score row is ad_scratch + w*ad_row_stride and its P row
+    // ad_scratch + (GPT2_AD_MAX_WARPS + w)*ad_row_stride. Sized/placed by the
+    // caller through gpt2_ad_scratch_base / gpt2_ad_row_stride so one helper pair
+    // serves the pinned real map and the synth bump arena alike.
+    uint32_t ad_scratch, ad_row_stride;
 };
 
 // ---- ELF bundles -------------------------------------------------------------
@@ -364,6 +377,23 @@ inline std::vector<uint32_t> run_decode_step_batched(
         mem.write32(b.attn_params + AD_PARAM_QKV_STRIDE, QKV_N);   // int8 qkv row pitch
         mem.write32(b.attn_params + AD_PARAM_CTX_STRIDE, C);       // int8 ctx row pitch
     }
+    // RUNTIME-KV-DEPTH words [8..11], read by BOTH attention arms: the per-head
+    // tile-run size at this depth and the per-warp score/P DRAM rows that replaced
+    // the SMEM ones (project-plans/firmly-braiding-finch.md P5). Step-invariant,
+    // so written once here. Phase A writes t up to 32*ceil(T_cur/32)-1, which is
+    // exactly what gpt2_ad_row_stride(T_cur) sizes, so a row stride below it would
+    // let one warp scribble on the next warp's row -- refuse rather than corrupt.
+    if (M.ad_row_stride < gpt2_ad_row_stride(t_cur)) {
+        throw std::invalid_argument(
+            "run_decode_step_batched: the score/P scratch row stride (" +
+            std::to_string(M.ad_row_stride) + " B) is too small for T_cur " +
+            std::to_string(t_cur));
+    }
+    mem.write32(b.attn_params + AD_PARAM_HEAD_STRIDE, gpt2_kv_head_stride(M.hd, M.t_max));
+    mem.write32(b.attn_params + AD_PARAM_SCORE_BASE, M.ad_scratch);
+    mem.write32(b.attn_params + AD_PARAM_P_BASE,
+                M.ad_scratch + GPT2_AD_MAX_WARPS * M.ad_row_stride);
+    mem.write32(b.attn_params + AD_PARAM_ROW_STRIDE, M.ad_row_stride);
 
     // ---- embedding: host-gather wte_q[fed_s] (i16) + wpe_q[t_prev] (i8) into
     // rows 0..B-1, then ONE B-row resid_add16 == h.resid. wpe is position-only,
