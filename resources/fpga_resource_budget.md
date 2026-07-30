@@ -9,8 +9,9 @@ fit the DE-10 Nano?"
 > in the [DSP budget](#dsp-budget) section below — is an **estimate from
 > block-geometry rules, not a Quartus fitter report.** The two M10K lines
 > carrying the most estimation risk are **GPRF (64)** and **L1 (32)**, both
-> port/width-driven: if either needs true-dual-port at ×16 it doubles, putting
-> the total at **~318 blocks (≈57%)**. That still fits, and changes no sizing
+> port/width-driven: if either needs true dual port (which caps at ×20, so a
+> ×32 structure must width-pair) it doubles, putting
+> the total at **~306 blocks (≈55%)**. That still fits, and changes no sizing
 > decision. The DSP estimate carries comparable risk (§ DSP budget: it assumes
 > 3 packed INT8 multipliers per variable-precision block, unverified) — **back
 > all of these numbers with a real synthesis run before quoting them anywhere
@@ -26,18 +27,20 @@ not MByte). Current per-structure estimate:
 | GPRF | 32 banks × 256 words × 32b, 2R1W (2 replicas) | 32 KB | 64 | 100% |
 | L1 data | **256** lines × 128 B, 1024-bit extract width | **32 KB** | 32 | **100%** |
 | SMEM | 32 banks × **256** words × 32b | **32 KB** | 32 | **100%** |
-| TMEM | 32 banks × **512** rows × 32b | **64 KB** | **64** | **100%** |
+| TMEM | 32 banks × **512** rows × 32b | **64 KB** | **52** (**FIT-CONFIRMED 2026-07-30**, was 64 by per-instance geometry — see the packing note under Planned physical organization) | ~98% |
 | IMEM | 2048 × 32b | 8 KB | 8 | 100% |
 | SFU table | 1040 × 32b, **one shared true-dual-port BRAM** for both lanes (spec §2.3.4: "one true-dual-port BRAM36... each +2 lanes adds one BRAM36 replica") | 4 KB | 6 | ~68% |
 | Reconvergence stack, FIFOs, MSHRs | — | ~36 Kb | ~12 | — |
 | Tensor orchestrator FIFO | 128 entries × ~50b RTL command records (op type, warp, issue-resolved TMEM row, two OC-gathered SMEM bases; the sim struct's extra ~50b are trace/debug-only fields RTL omits). `tensor_fifo_depth`, 2026-07 wait_group sizing; the old 16-deep FIFO fit in registers | ~6.4 Kb | ~2 | — |
 | Copy engine | 8 × 128 B line buffers (`copy_engine_max_inflight`, spec §4.6.2) + 16-entry command FIFO (~110b RTL descriptor records: two bases, stride, packed shape, warp; sim extras are trace-only) ≈ 8 Kb + 1.8 Kb | ~1.3 KB | ~2 | — |
-| **Total** | | | **≈222** | |
+| **Total** | | | **≈210** | |
 
-**≈222 of ≈557 M10K blocks (≈40%).**
+**≈210 of ≈557 M10K blocks (≈38%).**
 
-*(SFU table sizing: TDP caps native block width at ×16 (see below), so a
-32-bit-wide shared table needs width-paired blocks, each pair 512 words deep
+*(SFU table sizing: TDP caps native block width at ×20 — 512×20 is the widest
+true-dual-port mode; the ×32/×40 modes are SDP-only (CV-52002 Tables 2-7/2-8,
+quoted in the `prim_ram_sdp` header) — so a 32-bit-wide shared table needs
+width-paired blocks, 16 of each block's bits used per pair at 512 words deep
 (8,192 usable bits / 16 bits) → `ceil(1040/512) = 3` pairs = **6 M10K blocks**,
 ~68% filled. The alternate, non-shared reading — 2 independently-ported
 lanes, each its own private ×32 single-port copy at `ceil(1040/256) = 5`
@@ -51,8 +54,8 @@ The M10K geometry rules that made *that* migration free (and, by the same
 arithmetic, why the later **TMEM 256 → 512** does not — see below):
 
 - One M10K holds **10,240 bits raw / 8,192 usable** bits in its native **×32**
-  configuration — i.e. **256 words × 32 bits**. (Max width is ×16 in true-dual-
-  port mode.)
+  configuration — i.e. **256 words × 32 bits**. (Max width is ×20 in true-dual-
+  port mode — 512×20; the ×32/×40 modes are SDP-only.)
 - A per-bank structure occupies **at least one block per bank**, and one block
   spans **256 words** natively at ×32.
 - Before the migration, SMEM and TMEM banks each held **128 words = 4,096 bits**
@@ -86,6 +89,39 @@ unaffected. The capacity buys per-warp accumulator **double-buffering** — two
 256-row parities, so a warp's epilog can read one parity's retired rows while
 the array accumulates the next SM tile into the other (spec §7.1, §9.1).
 
+**Planned physical organization.** Those two blocks per bank are not a depth
+cascade in the RTL: TMEM is built as **2 row-parity slices per bank × 32 banks
+= 64 instances of `prim_ram_sdp` at 256×32**, splitting even from odd rows so
+the accumulate read-modify-write (which needs 1R+1W of its own, on top of
+`TMEMRD`'s read) alternates parities every drain cycle. **M10K total is
+unchanged at 64** — the slices are exactly the two blocks the depth cascade
+would have cost, differently addressed. A **4-way split (halves × parity) was
+evaluated and rejected**: 128-row slices only half-fill an M10K, so the same
+capacity would cost **128 blocks (+64)**, and the conflict-freedom it buys is
+already delivered by the issue-time parity gate. Recorded as a data-driven
+fallback should the gate counter ever show otherwise. The slices are
+instantiated with **`OUTPUT_REG=0`** — the wrapper's internal output register
+has no clock enable and would drop a datum under back-to-back reads followed
+by a writeback-stall freeze — so each read path's second stage is a unit-owned
+CE-gated fabric register instead: **+1,536 FF** (512-bit accumulate capture +
+1,024-bit TMEMRD capture), M10K count unchanged; probe `rtl-tensor-mem` (P6)
+is the fit datapoint for this form.
+
+**FIT-CONFIRMED 2026-07-30 (P6): the unit maps to 52 M10K, not 64 — the
+fitter beats the per-instance geometry by 12 blocks.** Each slice is still
+its own 256×32 SDP `altsyncram` (P5's standalone 1-block figure holds), but
+in context the fitter packs SAME-CONTROL instances into shared physical
+blocks: within one (parity, column-half) group the 16 columns have provably
+identical read/write addresses and write enables, so their 512 data bits
+pack across the ×40 block boundary at `ceil(512/40) = 13` blocks per group,
+4 groups = **52 blocks at ~98% fill**. DSP 0, 3,139 ALMs, 4,167 registers,
+worst setup slack **+0.534 ns — 150 MHz closed**. The audit line above and
+the totals use the fit number. One more mapping observation recorded in the
+`prim_ram_sdp` header: the inferred mixed-port read-during-write mode came
+out **"Old data"** (matching the behavioral template exactly), stronger than
+the DONT_CARE default the IP parameter table describes — the wrapper's
+UNDEFINED collision contract is unchanged (consumers still must not rely).
+
 ## DSP budget
 
 The 16×16 weight-stationary systolic array is the dominant DSP consumer: 256
@@ -103,10 +139,11 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 
 ### `rtl/prim/` wrapper ledger
 
-| Wrapper | Instances | Mapping | DSP est. | Status |
-|---------|-----------|---------|----------|--------|
-| `prim_mult8_s` (signed 8×8→16, combinational) | 0 shipped (retained for `rtl/synth/probes/pe_pack/`'s packing-bisection record and its own exhaustive TB; superseded in `tensor_pe` by `prim_mult8_s_p2` 2026-07-30) | inference template, `multstyle = "dsp", keep` (the `keep` is a load-bearing fusion barrier — see below) | 86–112 (fitter packs on demand) | **FIT-CONFIRMED 2026-07-30** (historical, pre-pipeline): array fit 112/112 |
-| `prim_mult8_s_p2` (signed 8×8→16, 2-stage: operand + product registers, en-gated) | 256 (one per `tensor_pe` — **shipped mainline as of 2026-07-30**) | inference template, `multstyle = "dsp"`, NO `keep` — the product register is the fusion barrier and maps into the DSP output register bank | same 86–112 (3×9×9 packing preserved with registered I/O) | **FIT-CONFIRMED 2026-07-30** via the shipped `tensor_array` fit (P4): 112/112 DSP, 0 M10K |
+| Wrapper | Instances | Mapping | DSP/M10K est. | Status |
+|---------|-----------|---------|---------------|--------|
+| `prim_mult8_s` (signed 8×8→16, combinational) | 0 shipped (retained for `rtl/synth/probes/pe_pack/`'s packing-bisection record and its own exhaustive TB; superseded in `tensor_pe` by `prim_mult8_s_p2` 2026-07-30) | inference template, `multstyle = "dsp", keep` (the `keep` is a load-bearing fusion barrier — see below) | 1 DSP multiplier / 0 M10K per instance ⇒ 86–112 blocks for 256 (fitter packs on demand) | **FIT-CONFIRMED 2026-07-30** (historical, pre-pipeline): array fit 112/112 |
+| `prim_mult8_s_p2` (signed 8×8→16, 2-stage: operand + product registers, en-gated) | 256 (one per `tensor_pe` — **shipped mainline as of 2026-07-30**) | inference template, `multstyle = "dsp"`, NO `keep` — the product register is the fusion barrier and maps into the DSP output register bank | 1 DSP multiplier / 0 M10K per instance ⇒ same 86–112 blocks for 256 (3×9×9 packing preserved with registered I/O) | **FIT-CONFIRMED 2026-07-30** via the shipped `tensor_array` fit (P4): 112/112 DSP, 0 M10K |
+| `prim_ram_sdp` (simple-dual-port RAM, 1W+1R, one clock; `OUTPUT_REG` selects a 1- or 2-cycle read) | 0 shipped yet — the storage element every banked structure above is to be built from (TMEM row-parity slices first, then SMEM/GPRF/L1/IMEM) | M10K inference template (single clocked process, registered read address, optional output register), `ramstyle = "M10K"` | 0 DSP / 1 M10K per instance (256×32 SDP, 100% fill) | **FIT-CONFIRMED 2026-07-30** via probe `rtl-ram-sdp` (P5): 1 M10K / 0 DSP / 17 ALM / 51 regs, worst setup slack **+3.55 ns** at OUTPUT_REG=1 |
 
 **Probe results (Quartus Prime Lite 24.1std, 5CSEBA6U23I7, fit reports in
 `rtl/synth/probes/results/`, gitignored; numbers recorded here):**
@@ -117,6 +154,8 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 | P2 (48) | **48 DSP**, slack −3.7 ns | same (probe fold tree deepens the path; timing numbers here are probe-polluted) |
 | P3 (256, standalone) | **fits: 112/112 DSP** (avg 2.29/block ⇒ some blocks hold 3), slack −6.3 ns | >2-per-block packing exists under resource pressure, at 100 % DSP with zero left for multiply unit/SFU |
 | P4 (`tensor_array`, the real structure, pre-`keep`-fix) | **DOES NOT FIT**: synthesis maps 256 mults → **128 blocks (2/block)**, fitter cannot place 16 of them (112 available) | in the array's operand structure the fitter achieves only 2-per-block; the 86-block geometry estimate is refuted in context |
+| P5 (`synth_probe_ram_sdp`, one `prim_ram_sdp` 256×32 `OUTPUT_REG=1`) | **1 M10K / 0 DSP**, fitter Successful, slack **+3.55 ns** (17 ALM / 51 regs) | does a 256×32 simple-dual-port array actually land in **one** M10K at 100% fill (rather than a width-paired block-pair or MLABs), and does the block's own output register close 150 MHz? This is the per-instance unit the entire M10K audit above multiplies. |
+| P6 (`tensor_mem`, the full TMEM unit: 64 slices + RMW datapath) | **52 M10K / 0 DSP**, fitter Successful, slack **+0.534 ns** (3,139 ALM / 4,167 regs) | the whole unit closes 150 MHz through the 16 fabric INT32 adders, and the fitter packs same-control slices across the ×40 block boundary — 52 blocks, BELOW the 64-block per-instance geometry (the mult-pack story in reverse: in-context packing beat the estimate). First `OUTPUT_REG=0` datapoint. |
 
 **Bisection (2026-07-30, `rtl/synth/probes/pe_pack/`): the 32-bit adder on
 the product is what blocks 3-packing.** The pe_pack probe reproduces the

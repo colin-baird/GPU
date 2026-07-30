@@ -341,17 +341,25 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
                                #   inference), Verilator-clean synthesizable subset, two-tier validation
                                #   (per-commit Verilator gates; asynchronous Quartus fit/STA on the remote
                                #   synthesis worker), SYNTH-PENDING logging, and the RTL doc-trigger
-                               #   additions. Style: resources/rtl_coding_standard.md. First unit landed:
+                               #   additions. Style: resources/rtl_coding_standard.md. Units landed:
                                #   the tensor-core systolic array datapath (core/tensor_array.sv +
-                               #   tensor_pe + tensor_pkg, STANDARD column-flow dataflow — deliberate
-                               #   S+48-vs-S+33 timing divergence from the sim/spec pinned constants,
-                               #   renegotiation user-owned/pending; see the module's DIVERGENCE header)
-                               #   over the prim/prim_mult8_s DSP wrapper (3-per-block 9x9 packing under
-                               #   fit-probe verification, rtl/synth/probes/ P1-P4) and common/pipe_delay.
-                               #   Per-unit .f file lists; CMake registers rtl_lint_* / rtl_yosys_smoke_* /
-                               #   rtl_tb_* CTests (tensor_array TB runs the sim's execute_tmma_tile as
-                               #   oracle in BOTH --x-assign 0 and unique builds, with bound SVA from
-                               #   rtl/formal/)
+                               #   tensor_pe + tensor_pkg, standard column-flow dataflow with the
+                               #   fit-proven 3-stage MAC pipeline mainline — entry->commit 35, tile
+                               #   completion S+51, 150 MHz CLOSED at 112/112 DSP) over the
+                               #   prim/prim_mult8_s_p2 DSP wrapper, and the TMEM unit
+                               #   (core/tensor_mem.sv: 2 row-parity slices x 32 columns of
+                               #   prim/prim_ram_sdp — the tree's first storage wrapper, handbook-
+                               #   sourced artifact-4 semantics, fit-confirmed 1 M10K standalone —
+                               #   with the depth-3 accumulate RMW datapath, TMEMRD lose-arbitration,
+                               #   clamp + zero sweep; completion S+54; fit-confirmed 52 M10K in
+                               #   context / 0 DSP / +0.534 ns, the fitter packing same-control
+                               #   slices below the 64-block geometry estimate). common/pipe_delay
+                               #   shared. Per-unit .f file lists; CMake registers rtl_lint_* /
+                               #   rtl_yosys_smoke_* / rtl_tb_* CTests in BOTH --x-assign 0 and
+                               #   unique builds with bound SVA from rtl/formal/ (tensor_array TB:
+                               #   execute_tmma_tile oracle; tensor_mem TB: FunctionalTensorMemory
+                               #   semantics; plus an array+TMEM cluster TB proving the S+54 wiring
+                               #   and the gate-obeying-TMEMRD-never-stalls invariant)
 /resources/
   gpu_architectural_spec.md      # Full architectural spec (the source of truth)
   RISCV_CARD.md                  # RISC-V ISA reference card

@@ -50,12 +50,16 @@ endfunction()
 if(BUILD_TESTS)
     add_rtl_unit(NAME prim_mult8_s TOP prim_mult8_s FLIST prim_mult8_s.f)
     add_rtl_unit(NAME prim_mult8_s_p2 TOP prim_mult8_s_p2 FLIST prim_mult8_s_p2.f)
+    add_rtl_unit(NAME prim_ram_sdp TOP prim_ram_sdp FLIST prim_ram_sdp.f)
     add_rtl_unit(NAME pipe_delay TOP pipe_delay FLIST pipe_delay.f)
     add_rtl_unit(NAME tensor_array TOP tensor_array FLIST tensor_array.f)
+    add_rtl_unit(NAME tensor_mem TOP tensor_mem FLIST tensor_mem.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
                  FLIST synth_probe_pe_pack.f)
+    add_rtl_unit(NAME synth_probe_ram_sdp TOP synth_probe_ram_sdp
+                 FLIST synth_probe_ram_sdp.f)
 endif()
 
 # ---- Verilated unit TBs (L1) ----------------------------------------------
@@ -87,6 +91,28 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  VERILATOR_ARGS -Wall)
         add_test(NAME rtl_tb_prim_mult8_s_p2 COMMAND tb_rtl_prim_mult8_s_p2)
 
+        # prim_ram_sdp: model-vs-documented-M10K-semantics TB, built four
+        # ways -- both OUTPUT_REG variants (the read-latency table is a
+        # parameter, so each arm needs its own build; the TB learns which
+        # one it is from TB_OUTPUT_REG) crossed with the rule-5 X-discipline
+        # double-run. The wrapper's power-up `initial` block is what makes
+        # --x-assign 0 and unique agree; the power-up test proves it.
+        foreach(oreg IN ITEMS 0 1)
+            foreach(xmode IN ITEMS 0 unique)
+                set(_tb tb_rtl_prim_ram_sdp_or${oreg}_x${xmode})
+                add_executable(${_tb} tb/prim_ram_sdp/tb_prim_ram_sdp.cpp)
+                target_link_libraries(${_tb} PRIVATE catch_main)
+                target_compile_definitions(${_tb} PRIVATE TB_OUTPUT_REG=${oreg})
+                verilate(${_tb}
+                         SOURCES prim/prim_ram_sdp.sv
+                         TOP_MODULE prim_ram_sdp
+                         PREFIX Vprim_ram_sdp
+                         VERILATOR_ARGS -Wall -GOUTPUT_REG=${oreg}
+                                        --x-assign ${xmode} --x-initial ${xmode})
+                add_test(NAME rtl_tb_prim_ram_sdp_or${oreg}_x${xmode} COMMAND ${_tb})
+            endforeach()
+        endforeach()
+
         # pipe_delay: directed/random TB at a representative parameterization.
         add_executable(tb_rtl_pipe_delay tb/pipe_delay/tb_pipe_delay.cpp)
         target_link_libraries(tb_rtl_pipe_delay PRIVATE catch_main)
@@ -114,6 +140,45 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_tensor_array_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # tensor_mem: oracle TB (gpu_sim FunctionalTensorMemory + the pinned
+        # RMW/read port timing) + bound SVA, in both X modes.
+        rtl_read_filelist(TENSOR_MEM_FILES tensor_mem.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_tensor_mem_x${xmode})
+            add_executable(${_tb} tb/tensor_mem/tb_tensor_mem.cpp)
+            target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
+            verilate(${_tb}
+                     SOURCES ${TENSOR_MEM_FILES}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_mem_sva.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_mem_bind.sv
+                     TOP_MODULE tensor_mem
+                     PREFIX Vtensor_mem
+                     VERILATOR_ARGS -Wall --assert
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_tensor_mem_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # tensor_array + tensor_mem cluster: the shipped array wired into TMEM
+        # through the TB-only harness top, checked against the sim oracle and
+        # the S+54 tile-completion constant (tmma_completion_offset()).
+        rtl_read_filelist(TENSOR_ARRAY_TMEM_FILES tensor_array_tmem.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_tensor_array_tmem_x${xmode})
+            add_executable(${_tb} tb/tensor_array_tmem/tb_tensor_array_tmem.cpp)
+            target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
+            verilate(${_tb}
+                     SOURCES ${TENSOR_ARRAY_TMEM_FILES}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_array_sva.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_array_bind.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_mem_sva.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_mem_bind.sv
+                     TOP_MODULE tb_top_tensor_array_tmem
+                     PREFIX Vtb_top_tensor_array_tmem
+                     VERILATOR_ARGS -Wall --assert
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_tensor_array_tmem_x${xmode} COMMAND ${_tb})
         endforeach()
     endif()
 endif()
