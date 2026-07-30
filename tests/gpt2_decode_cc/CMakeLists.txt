@@ -236,7 +236,8 @@ set(_gpt2_synth_attn_defs
 set(_gpt2_dbatch_needed
     ${_gpt2_chain_kernels} ${_gpt2_attn_kernels} ${_gpt2_synth_kernels}
     ${_gpt2_synth_attn_kernels}
-    attention_decode_batch_cc_kernel attention_decode_batch_synth_cc_kernel)
+    attention_decode_batch_cc_kernel attention_decode_batch_synth_cc_kernel
+    attention_decode_tensor_cc_kernel attention_decode_tensor_synth_cc_kernel)
 gpt2_require_targets(_gpt2_dbatch_ok gpt2_decode_batch_cc_bench ${_gpt2_dbatch_needed})
 
 if(_gpt2_dbatch_ok)
@@ -256,7 +257,9 @@ if(_gpt2_dbatch_ok)
     target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE
         ${_gpt2_chain_defs} ${_gpt2_attn_defs} ${_gpt2_synth_defs} ${_gpt2_synth_attn_defs}
         ATTENTION_DECODE_BATCH_ELF="${attention_decode_batch_cc_kernel_ELF}"
-        ATTENTION_DECODE_BATCH_SYNTH_ELF="${attention_decode_batch_synth_cc_kernel_ELF}")
+        ATTENTION_DECODE_BATCH_SYNTH_ELF="${attention_decode_batch_synth_cc_kernel_ELF}"
+        ATTENTION_DECODE_TENSOR_ELF="${attention_decode_tensor_cc_kernel_ELF}"
+        ATTENTION_DECODE_TENSOR_SYNTH_ELF="${attention_decode_tensor_synth_cc_kernel_ELF}")
     if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
         target_include_directories(gpt2_decode_batch_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
@@ -276,6 +279,20 @@ if(_gpt2_dbatch_ok)
     # Either way the bench's cross-arm gate runs the batch through BOTH arms.
     add_test(NAME gpt2_decode_batch_synth_looped
              COMMAND gpt2_decode_batch_cc_bench --looped-attention)
+    # TENSOR arm (project-plans/firmly-braiding-finch.md § "P6 revision"),
+    # default-off pending P7 arm selection. These force it, so the M-padded TMMA
+    # form is gated on DISTINCT-PROMPT streams -- the configuration that catches
+    # an operand shape which mixes one stream's K into another stream's scores
+    # (real gate A's 16 identical prompts cannot: identical caches make a
+    # block-diagonal product look correct). Every stream is gated against the
+    # golden AND its own batch-1 re-run, and the bench's cross-arm gate then
+    # re-runs the same batch through a scalar arm.
+    add_test(NAME gpt2_decode_batch_synth_tensor
+             COMMAND gpt2_decode_batch_cc_bench --tensor-attention)
+    add_test(NAME gpt2_decode_batch_synth_tensor_b4
+             COMMAND gpt2_decode_batch_cc_bench --batch 4 --tensor-attention)
+    add_test(NAME gpt2_decode_batch_synth_tensor_w2
+             COMMAND gpt2_decode_batch_cc_bench --num-warps=2 --tensor-attention)
 
     # PREFILL-MEMOIZATION gates. The real gates' B=16 run replicates one prompt's
     # post-prefill KV cache across streams instead of prefilling 16 times, so the
@@ -302,7 +319,17 @@ if(_gpt2_dbatch_ok)
              --batch 16 --steps 2 --artifacts-dir=${_gpt2_artifacts_dir})
     add_test(NAME gpt2_decode_batch_real_b COMMAND gpt2_decode_batch_cc_bench --real
              --batch 2 --steps 2 --artifacts-dir=${_gpt2_artifacts_dir})
+    # The SAME two real gates re-run on the forced TENSOR arm. real_b is the
+    # load-bearing one (stream 1 = the study prompt rotated by 32, so the two
+    # streams' KV caches genuinely differ); real_a is necessary but NOT
+    # sufficient for an attention-arm change, because its 16 identical prompts
+    # give 16 identical caches. See the plan's § "P6 revision".
+    add_test(NAME gpt2_decode_batch_real_a_tensor COMMAND gpt2_decode_batch_cc_bench --real
+             --batch 16 --steps 2 --tensor-attention --artifacts-dir=${_gpt2_artifacts_dir})
+    add_test(NAME gpt2_decode_batch_real_b_tensor COMMAND gpt2_decode_batch_cc_bench --real
+             --batch 2 --steps 2 --tensor-attention --artifacts-dir=${_gpt2_artifacts_dir})
     set_tests_properties(gpt2_decode_batch_real_a gpt2_decode_batch_real_b
+                         gpt2_decode_batch_real_a_tensor gpt2_decode_batch_real_b_tensor
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
 

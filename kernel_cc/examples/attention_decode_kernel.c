@@ -212,11 +212,13 @@ GPU_INLINE int32_t ad_ld_i8(uint32_t base, uint32_t byte) {
  * row XOR. Everything is shifts/ANDs/XORs on power-of-two tile counts. */
 /* Strided-t chunk count: lane L owns t = L, L+32, ..., so ceil(t_cur/32) chunks
  * cover [0, t_cur). Derived from arg5, hence warp-uniform WITHOUT a params load
- * (which the divergence pass would taint). */
+ * (which the divergence pass would taint). The TENSOR arm reuses this: its
+ * column groups are exactly these 32-position chunks. */
 GPU_INLINE uint32_t ad_chunks(uint32_t t_cur) {
     return (t_cur + AD_LANES - 1u) / AD_LANES;
 }
 
+#if !defined(AD_TENSOR)
 GPU_INLINE uint32_t ad_kv_tile_base(uint32_t head_base, uint32_t t) {
     return head_base + (t / AD_TILE) * AD_D_TILES * 256u;
 }
@@ -250,6 +252,7 @@ GPU_INLINE int32_t ad_dot_qk(uint32_t q_addr, uint32_t k_head, uint32_t t) {
     }
     return acc;
 }
+#endif  /* !AD_TENSOR — the tensor arm reads Kt through the copy engine */
 
 /* Per-column max-scaled int8 P (masked columns zero) — identical chain to
  * softmax_causal / attention_head. valid_mask is an arithmetic all-ones/zeros
@@ -267,6 +270,7 @@ GPU_INLINE int32_t ad_column_p(int32_t rowmax, int32_t score, int32_t valid_mask
 
 /* ---- per-phase helpers (GPU_NOINLINE — see the note at the top) ---------- */
 
+#if !defined(AD_TENSOR)
 /* Phase A: scores = q_h . K_h[t] into this warp's DRAM score row; fold VALID
  * scores into a lane max, stored to the per-warp SMEM reduction row. `q_addr` and
  * `k_head` are the head's already-biased bases and `score_row` this warp's score
@@ -418,10 +422,276 @@ GPU_NOINLINE void ad_phase_ctx(uint32_t v_head, uint32_t ctx_row,
         *(volatile int8_t*)(uintptr_t)(ctx_row + d1) = (int8_t)cq1;
     }
 }
+#endif  /* !AD_TENSOR */
+
+/* ==========================================================================
+ * TENSOR ARM (-DAD_TENSOR) — see attention_decode_params.h § TENSOR ARM for the
+ * shapes, the column-axis argument, the warp-private two-pass structure and the
+ * SMEM/TMEM budget. Unit of work and wave sweep are IDENTICAL to AD_BATCHED (the
+ * flattened (head, stream) space); only the two matmuls move onto TMMA.
+ * ======================================================================== */
+#if defined(AD_TENSOR)
+
+/* Per-warp TMEM base, SET ONCE from warp_id (gpu.h hardware-truth 4). The one
+ * inter-warp branch in the kernel; everything after it is base-relative literals
+ * shared by all warps. */
+GPU_NOINLINE void adt_set_base(uint32_t warp) {
+    switch (warp) {
+    case 0: gpu_set_tmem_base(0 * ADT_TMEM_PER_WARP); break;
+    case 1: gpu_set_tmem_base(1 * ADT_TMEM_PER_WARP); break;
+    case 2: gpu_set_tmem_base(2 * ADT_TMEM_PER_WARP); break;
+    case 3: gpu_set_tmem_base(3 * ADT_TMEM_PER_WARP); break;
+    case 4: gpu_set_tmem_base(4 * ADT_TMEM_PER_WARP); break;
+    case 5: gpu_set_tmem_base(5 * ADT_TMEM_PER_WARP); break;
+    case 6: gpu_set_tmem_base(6 * ADT_TMEM_PER_WARP); break;
+    default: gpu_set_tmem_base(7 * ADT_TMEM_PER_WARP); break;
+    }
+}
+
+/* Zero the 16 base-relative S rows (re-used by every column group). */
+#define ADT_TMEMZ_S() do {                                                     \
+    gpu_tmemz(0);  gpu_tmemz(1);  gpu_tmemz(2);  gpu_tmemz(3);                 \
+    gpu_tmemz(4);  gpu_tmemz(5);  gpu_tmemz(6);  gpu_tmemz(7);                 \
+    gpu_tmemz(8);  gpu_tmemz(9);  gpu_tmemz(10); gpu_tmemz(11);                \
+    gpu_tmemz(12); gpu_tmemz(13); gpu_tmemz(14); gpu_tmemz(15);                \
+} while (0)
+
+/* Zero the two 16-row ctx accumulators (once per unit; TMMA only accumulates). */
+#define ADT_TMEMZ_CTX() do {                                                   \
+    gpu_tmemz(16); gpu_tmemz(17); gpu_tmemz(18); gpu_tmemz(19);                \
+    gpu_tmemz(20); gpu_tmemz(21); gpu_tmemz(22); gpu_tmemz(23);                \
+    gpu_tmemz(24); gpu_tmemz(25); gpu_tmemz(26); gpu_tmemz(27);                \
+    gpu_tmemz(28); gpu_tmemz(29); gpu_tmemz(30); gpu_tmemz(31);                \
+    gpu_tmemz(32); gpu_tmemz(33); gpu_tmemz(34); gpu_tmemz(35);                \
+    gpu_tmemz(36); gpu_tmemz(37); gpu_tmemz(38); gpu_tmemz(39);                \
+    gpu_tmemz(40); gpu_tmemz(41); gpu_tmemz(42); gpu_tmemz(43);                \
+    gpu_tmemz(44); gpu_tmemz(45); gpu_tmemz(46); gpu_tmemz(47);                \
+} while (0)
+
+/* Stage one column group's 2-t-tile run of an ALREADY-SWIZZLED tile-major cache
+ * block into this warp's slot: ONE flat LINEAR descriptor, no amplification.
+ * `nt` is 1 on a ragged tail; the slot's upper half then holds the previous
+ * group's bytes, which is harmless — every product that reads it is multiplied
+ * by a masked-to-zero p, or lands in a t >= t_cur column that phase A masks. */
+GPU_INLINE void adt_stage_group(uint32_t block_head, uint32_t g, uint32_t nt,
+                                uint32_t slot) {
+    const uint32_t bytes = nt * AD_D_TILES * 256u;
+    gpu_cp_shape(bytes, GPU_CP_SHAPE_PACK(1u, 0u, GPU_CP_MODE_LINEAR) | bytes);
+    gpu_cp_async(block_head + g * ADT_SMEM_STAGE_PER_WARP, slot);
+    gpu_cp_wait();
+}
+
+/* Pass 1: S = q.Kt one column group at a time into the reusable 16-row S block,
+ * reading back row 0 (lane c <- t = 32g + c), folding the per-lane max over
+ * VALID t and parking every score in this warp's DRAM scratch row. */
+GPU_NOINLINE int32_t adt_pass_scores(uint32_t kt_head, uint32_t t_cur,
+                                     uint32_t score_row, uint32_t slot,
+                                     uint32_t qa, int active) {
+    const uint32_t lane = gpu_lane_id();
+    const uint32_t groups = ad_chunks(t_cur);
+    int32_t lane_max = (int32_t)0x80000000;
+    if (active) {
+        for (uint32_t g = 0u; g < groups; ++g) {
+            const uint32_t rem = t_cur - g * ADT_GROUP_T;
+            const uint32_t nt = gpu_select(rem > AD_TILE, 2u, 1u);
+            gpu_twait();                   /* WAR: prior TMMAs read this slot   */
+            adt_stage_group(kt_head, g, nt, slot);
+            ADT_TMEMZ_S();
+            /* k-tile kt is d-tile kt; LO column-tile = t-tile 2g, HI = 2g+1. */
+            gpu_tmma_lo(qa + 0u,    slot + 0u,    0);
+            gpu_tmma_hi(qa + 0u,    slot + 1024u, 0);
+            gpu_tmma_lo(qa + 256u,  slot + 256u,  0);
+            gpu_tmma_hi(qa + 256u,  slot + 1280u, 0);
+            gpu_tmma_lo(qa + 512u,  slot + 512u,  0);
+            gpu_tmma_hi(qa + 512u,  slot + 1536u, 0);
+            gpu_tmma_lo(qa + 768u,  slot + 768u,  0);
+            gpu_tmma_hi(qa + 768u,  slot + 1792u, 0);
+            gpu_twait();                   /* readback drain (gpu.h truth 3a)   */
+            const int32_t s = (int32_t)gpu_tmemrd(0);
+            const uint32_t t = g * ADT_GROUP_T + lane;
+            gpu_store_u32(score_row + t * 4u, (uint32_t)s);
+            const int32_t vmask = ((int32_t)t - (int32_t)t_cur) >> 31;
+            lane_max = ad_smax(lane_max, (s & vmask) | ((int32_t)0x80000000 & ~vmask));
+        }
+    }
+    return lane_max;
+}
+
+/* Pass 2: re-read the parked scores, form p, repack P as the ctx A-operand and
+ * issue that group's ctx TMMA. Returns this lane's partial denominator. */
+GPU_NOINLINE int32_t adt_pass_ctx(uint32_t v_head, uint32_t t_cur, int32_t rowmax,
+                                  int32_t score_m, uint32_t score_s,
+                                  uint32_t score_row, uint32_t slot, uint32_t pbase,
+                                  uint32_t red, int active) {
+    const uint32_t lane = gpu_lane_id();
+    const uint32_t groups = ad_chunks(t_cur);
+    /* Repack ownership: lane owns packed word wi of the group's 32 p bytes
+     * (8 words). Lanes 8..31 recompute lanes 0..7's word — identical address AND
+     * value, so the duplicate store stays branchless (attention_head idiom). */
+    const uint32_t wi = lane & 7u;
+    const uint32_t pdst =
+        gpu_tile_swz(pbase + (wi >> 2) * 256u + (wi & 3u) * 4u);
+    int32_t lane_den = 0;
+    if (active) {
+        for (uint32_t g = 0u; g < groups; ++g) {
+            const uint32_t rem = t_cur - g * ADT_GROUP_T;
+            const uint32_t nt = gpu_select(rem > AD_TILE, 2u, 1u);
+            /* Drains the PREVIOUS group's ctx TMMAs, which read both this slot
+             * (B) and the P tiles (A) — so it must precede the repack, not just
+             * the restage. */
+            gpu_twait();
+            const uint32_t t = g * ADT_GROUP_T + lane;
+            const int32_t score = (int32_t)gpu_load_u32(score_row + t * 4u);
+            const int32_t vmask = ((int32_t)t - (int32_t)t_cur) >> 31;
+            const int32_t p = ad_column_p(rowmax, score, vmask, score_m, score_s);
+            lane_den += p;
+            /* Cross-lane transpose into byte-packed A-tile rows, via this warp's
+             * own scratch: SIMT stores complete in program order at issue, so no
+             * barrier is needed (and none is legal — the group loop is guarded). */
+            gpu_shst((uint32_t)p, red + lane * 4u, 0);
+            gpu_shst(gpu_pack_i8x4((int8_t)gpu_shld(red + wi * 16u, 0),
+                                   (int8_t)gpu_shld(red + wi * 16u, 4),
+                                   (int8_t)gpu_shld(red + wi * 16u, 8),
+                                   (int8_t)gpu_shld(red + wi * 16u, 12)),
+                     pdst, 0);
+            adt_stage_group(v_head, g, nt, slot);
+            /* A = P tile j (t-tile 2g+j); B = V tile (2g+j, d-tile). Columns
+             * d 0..31 accumulate at row-block 16, d 32..63 at row-block 32. */
+            gpu_tmma_lo(pbase + 0u,   slot + 0u,    ADT_TMEM_CTX_LO);
+            gpu_tmma_hi(pbase + 0u,   slot + 256u,  ADT_TMEM_CTX_LO);
+            gpu_tmma_lo(pbase + 0u,   slot + 512u,  ADT_TMEM_CTX_HI);
+            gpu_tmma_hi(pbase + 0u,   slot + 768u,  ADT_TMEM_CTX_HI);
+            gpu_tmma_lo(pbase + 256u, slot + 1024u, ADT_TMEM_CTX_LO);
+            gpu_tmma_hi(pbase + 256u, slot + 1280u, ADT_TMEM_CTX_LO);
+            gpu_tmma_lo(pbase + 256u, slot + 1536u, ADT_TMEM_CTX_HI);
+            gpu_tmma_hi(pbase + 256u, slot + 1792u, ADT_TMEM_CTX_HI);
+        }
+    }
+    return lane_den;
+}
+
+/* Stage this unit's q into the A-operand's row 0 (rows 1..15 were zeroed once at
+ * kernel entry and are never touched again). 16 packed words; lane owns word
+ * lane & 15, lanes 16..31 duplicate lanes 0..15. */
+GPU_NOINLINE void adt_stage_q(uint32_t q_addr, uint32_t qa) {
+    const uint32_t lane = gpu_lane_id();
+    const uint32_t w = lane & 15u;             /* word within the 64-byte q row */
+    const uint32_t kt = w >> 2;                /* k-tile == d-tile              */
+    const uint32_t wg = w & 3u;                /* word within the tile row      */
+    gpu_shst(gpu_load_u32(q_addr + w * 4u),
+             gpu_tile_swz(qa + kt * 256u + wg * 4u), 0);
+}
+
+/* Zero a warp's whole 1 KB A-operand region: 256 words over 32 lanes. */
+GPU_NOINLINE void adt_zero_qa(uint32_t qa) {
+    const uint32_t lane = gpu_lane_id();
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        gpu_shst(0u, qa + (i * AD_LANES + lane) * 4u, 0);
+    }
+}
+
+/* Epilog: ctx row 0 of both column groups -> RECIP_NORM + per-column requant.
+ * Byte-identical math to the scalar arm's phase C, with lane <-> d as there. */
+GPU_NOINLINE void adt_phase_epilog(uint32_t ctx_row, uint32_t cx_m_col,
+                                   uint32_t cx_s, int32_t den, int active) {
+    const uint32_t lane = gpu_lane_id();
+    if (active) {
+        const uint32_t packed = gpu_recip_norm((uint32_t)den);
+        const uint32_t mant = packed & 0xFFFFu;
+        const uint32_t eexp = packed >> 16;
+        const uint32_t d0 = lane;
+        const uint32_t d1 = lane + AD_LANES;
+        const int32_t acc0 = (int32_t)gpu_tmemrd(ADT_TMEM_CTX_LO);
+        const int32_t acc1 = (int32_t)gpu_tmemrd(ADT_TMEM_CTX_HI);
+        const int32_t raw0 = ad_rshift_round_rt((int64_t)acc0 * (int64_t)mant, eexp);
+        const int32_t raw1 = ad_rshift_round_rt((int64_t)acc1 * (int64_t)mant, eexp);
+        const int32_t cxm0 = (int32_t)gpu_load_u32(cx_m_col + d0 * 4u);
+        const int32_t cxm1 = (int32_t)gpu_load_u32(cx_m_col + d1 * 4u);
+        const int32_t cq0 = ad_sat8(ad_sra_round64((int64_t)raw0 * (int64_t)cxm0, cx_s));
+        const int32_t cq1 = ad_sat8(ad_sra_round64((int64_t)raw1 * (int64_t)cxm1, cx_s));
+        *(volatile int8_t*)(uintptr_t)(ctx_row + d0) = (int8_t)cq0;
+        *(volatile int8_t*)(uintptr_t)(ctx_row + d1) = (int8_t)cq1;
+    }
+}
+
+#endif  /* AD_TENSOR */
 
 /* ---- kernel -------------------------------------------------------------- */
 
-#if defined(AD_BATCHED)
+#if defined(AD_TENSOR)
+
+int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
+                uint32_t ctx_out, uint32_t params_base, uint32_t t_cur) {
+    (void)k_base;                 /* this arm streams the Kt mirror instead     */
+    const int32_t score_m = (int32_t)gpu_load_u32(params_base + AD_PARAM_SCORE_M);
+    const uint32_t score_s = gpu_load_u32(params_base + AD_PARAM_SCORE_S);
+    const uint32_t cx_s = gpu_load_u32(params_base + AD_PARAM_CX_S);
+    const uint32_t cx_m_base = gpu_load_u32(params_base + AD_PARAM_CX_M_BASE);
+    const uint32_t n_stream = gpu_load_u32(params_base + AD_PARAM_N_STREAM);
+    const uint32_t kv_stride = gpu_load_u32(params_base + AD_PARAM_KV_STRIDE);
+    const uint32_t qkv_stride = gpu_load_u32(params_base + AD_PARAM_QKV_STRIDE);
+    const uint32_t ctx_stride = gpu_load_u32(params_base + AD_PARAM_CTX_STRIDE);
+    const uint32_t head_stride = gpu_load_u32(params_base + AD_PARAM_HEAD_STRIDE);
+    const uint32_t row_stride = gpu_load_u32(params_base + AD_PARAM_ROW_STRIDE);
+    const uint32_t kt_base = gpu_load_u32(params_base + AD_PARAM_KT_BASE);
+
+    const uint32_t warp = gpu_warp_id();
+    const uint32_t lane = gpu_lane_id();
+    const uint32_t nw = gpu_num_warps();
+    const uint32_t score_row =
+        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + warp * row_stride;
+    /* Per-warp private regions (see the SMEM map). */
+    const uint32_t slot = ADT_SMEM_STAGE_OFF + warp * ADT_SMEM_STAGE_PER_WARP;
+    const uint32_t qa = ADT_SMEM_QA_OFF + warp * ADT_SMEM_QA_PER_WARP;
+    const uint32_t pbase = ADT_SMEM_P_OFF + warp * ADT_SMEM_P_PER_WARP;
+    const uint32_t red = ADT_SMEM_RED_OFF + warp * ADT_SMEM_RED_PER_WARP;
+
+    adt_set_base(warp);
+    adt_zero_qa(qa);              /* A-operand rows 1..15 stay zero for the run  */
+
+    const uint32_t n_unit = AD_N_HEAD * n_stream;
+    const uint32_t num_waves = (n_unit + nw - 1u) / nw;
+    for (uint32_t wave = 0u; wave < num_waves; ++wave) {
+        const uint32_t unit = wave * nw + warp;
+        const int active = unit < n_unit;
+        const uint32_t stream = unit / AD_N_HEAD;
+        const uint32_t head = unit - stream * AD_N_HEAD;
+        const uint32_t head_off = head * head_stride;
+
+        if (active) {
+            adt_stage_q(qkv_base + stream * qkv_stride + head * AD_HEAD_DIM, qa);
+            ADT_TMEMZ_CTX();
+        }
+        const int32_t lane_max =
+            adt_pass_scores(kt_base + stream * kv_stride + head_off, t_cur,
+                            score_row, slot, qa, active);
+        gpu_shst((uint32_t)lane_max, red + lane * 4u, 0);
+        __syncthreads();                /* BARRIER 1: lane maxima visible        */
+        int32_t rowmax = (int32_t)0x80000000;
+        for (uint32_t c = 0u; c < AD_LANES; ++c) {
+            rowmax = ad_smax(rowmax, (int32_t)gpu_shld(red + c * 4u, 0));
+        }
+
+        const int32_t lane_den =
+            adt_pass_ctx(v_base + stream * kv_stride + head_off, t_cur, rowmax,
+                         score_m, score_s, score_row, slot, pbase, red, active);
+        gpu_shst((uint32_t)lane_den, red + lane * 4u, 0);
+        __syncthreads();                /* BARRIER 2: partial sums visible       */
+        int32_t den = 0;
+        for (uint32_t c = 0u; c < AD_LANES; ++c) {
+            den += (int32_t)gpu_shld(red + c * 4u, 0);
+        }
+        if (den < 1) {                  /* warp-uniform value, as in phase C     */
+            den = 1;
+        }
+        gpu_twait();                    /* readback drain before the ctx TMEMRDs */
+        adt_phase_epilog(ctx_out + stream * ctx_stride + head * AD_HEAD_DIM,
+                         cx_m_base + head * AD_HEAD_DIM * 4u, cx_s, den, active);
+    }
+    return 0;
+}
+
+#elif defined(AD_BATCHED)
 
 /* Batched: one launch = one layer x all heads x all n_stream lockstep streams.
  * See the BATCHED BUILD section of the header comment for the flattened work

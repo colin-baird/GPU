@@ -22,8 +22,9 @@
  *
  *     K cache : int8 [n_head][t_tile][d_tile][16 t][16 d]   XOR-swizzled
  *     V cache : int8 [n_head][t_tile][d_tile][16 t][16 d]   XOR-swizzled
+ *     Kt cache: int8 [n_head][t_tile][d_tile][16 d][16 t]   XOR-swizzled
  *
- * K then V, each contiguous, per layer; layers are packed back-to-back; heads
+ * K then V then Kt, each contiguous, per layer; layers are packed back-to-back; heads
  * are still the outermost axis inside a block. WITHIN a head the cache is a
  * dense run of 256-byte 16x16 TMMA TILES: t_tile = t >> 4 (t_tiles =
  * ceil(t_max/16)), d_tile = d >> 4 (d_tiles = head_dim/16), tile index within
@@ -42,12 +43,53 @@
  * [n_head][T_MAX][head_dim] layout the same stage was an L=16, stride-64
  * CPSHAPE descriptor — the 8x line-read amplification case that made the
  * flat-copy kernels lose under the copy engine
- * (project-plans/swiftly-ferrying-osprey.md). One layout serves both operands:
- * K-as-A and V-as-B want the identical [t][d] tile shape.
+ * (project-plans/swiftly-ferrying-osprey.md).
  *
- * APPEND COST is unchanged in kind: appending position t for one head writes
- * four 16-byte chunks at stride 256 (one per d-tile), into row (t & 15) ^
- * (tile & 7) of each — four short stores instead of one 64-byte row.
+ * THE Kt MIRROR (project-plans/firmly-braiding-finch.md § "P6 revision"). P2
+ * originally shipped ONE layout for both operands on the reasoning that "K-as-A
+ * and V-as-B want the identical [t][d] tile shape". That reasoning belonged to a
+ * tensor decode form that turned out to be block-diagonal (it computed every
+ * lockstep stream's scores against ONE stream's K — see the plan addendum). The
+ * corrected per-(head, stream) form is
+ *
+ *     S   = q . Kt    B-operand Kt[d][t]   -> output column axis is t
+ *     ctx = p . V     B-operand V[t][d]    -> output column axis is d
+ *
+ * and the output's column axis MUST be t (resp. d), because TMEMRD delivers
+ * column c to lane c: an output whose column axis is the extent-1 stream index
+ * yields one useful lane per readback and serializes the whole softmax onto
+ * lane 0 (measured at ~4,000 instructions/unit against the scalar arm's ~505 —
+ * a net LOSS). So the S matmul needs Kt[d][t], which the [t][d] cache cannot
+ * supply and TMMA cannot transpose. Hence a third block per layer holding K
+ * transposed.
+ *
+ * Kt keeps the SAME tile ORDERING as K and V ([t_tile][d_tile], so a t-tile
+ * range is a contiguous run of 256-B tiles staged by one flat copy-engine
+ * descriptor, and the §2.2 swizzle-key alignment argument carries over
+ * verbatim); only the INTRA-tile element mapping is transposed, [16 d][16 t]
+ * instead of [16 t][16 d]. That makes tile (t_tile, d_tile) exactly the
+ * B-operand tile B[k = d_local][j = t_local] the S matmul wants, with k-tile
+ * index d_tile and column-tile index t_tile.
+ *
+ * COST. Cache DRAM grows 2 blocks -> 3 (+50%): at the study geometry
+ * (12 layers x 12 heads x head_dim 64 x T_MAX 96) one stream is 2,654,208 B and
+ * a B = 16 batch is 42.5 MB, inside the 128 MiB above GPT2_KV_BASE. The scalar
+ * `attention_decode` arm does NOT read Kt — it keeps reading K[t][d] and remains
+ * the permanent bit-exactness oracle; only the AD_TENSOR arm consumes the mirror.
+ *
+ * ZERO-SIMULATED-COST CAVEAT (standing reporting obligation). Both cache writers
+ * — append_kv_row and the prefill K/V harvest — are HOST-side (FlatMemory
+ * write8), so maintaining the mirror costs ZERO simulated cycles here. On real
+ * hardware the transposed append is ~64 scattered byte-stores per
+ * (head, layer, stream) per step (~147 KB/step at B = 16), best folded into the
+ * qkv requant epilog rather than paid separately. Any quote of the tensor arm's
+ * win must state that this cost is un-modelled.
+ *
+ * APPEND COST for K and V is unchanged in kind: appending position t for one head
+ * writes four 16-byte chunks at stride 256 (one per d-tile), into row (t & 15) ^
+ * (tile & 7) of each — four short stores instead of one 64-byte row. The Kt
+ * mirror's append is the transposed shape: 64 single bytes, one per d-row, four
+ * tiles.
  *
  * The real config is 12 layers x 12 heads x head_dim 64 x T_MAX 96 (= prompt 64
  * + 32 decode steps), i.e. 6 t-tiles x 4 d-tiles x 256 B = 6,144 B per head per
@@ -130,8 +172,9 @@ GPT2_STATIC_ASSERT(GPT2_DECODE_T_MAX == GPT2_DECODE_PROMPT + GPT2_DECODE_STEPS,
  * depth is a whole number of 16-position t-tiles, which 96 is; a ragged depth pads
  * up, so runtime-depth callers size through gpt2_kv_block_bytes() instead. */
 #define GPT2_KV_BLOCK_BYTES  (GPT2_KV_N_HEAD * GPT2_DECODE_T_MAX * GPT2_KV_HEAD_DIM)
-/* One layer holds a K block then a V block. */
-#define GPT2_KV_LAYER_STRIDE (2u * GPT2_KV_BLOCK_BYTES)
+/* One layer holds a K block, a V block, then the Kt mirror block. */
+#define GPT2_KV_BLOCKS_PER_LAYER 3u
+#define GPT2_KV_LAYER_STRIDE (GPT2_KV_BLOCKS_PER_LAYER * GPT2_KV_BLOCK_BYTES)
 /* Whole cache (all layers). */
 #define GPT2_KV_TOTAL_BYTES  (GPT2_DECODE_N_LAYER * GPT2_KV_LAYER_STRIDE)
 
@@ -209,10 +252,11 @@ static inline uint32_t gpt2_kv_block_bytes(uint32_t n_head, uint32_t head_dim,
     return n_head * gpt2_kv_head_stride(head_dim, t_max);
 }
 
-/* Bytes for one layer (K block + V block) for a given geometry. */
+/* Bytes for one layer (K block + V block + Kt mirror block) for a given
+ * geometry. */
 static inline uint32_t gpt2_kv_layer_stride(uint32_t n_head, uint32_t head_dim,
                                             uint32_t t_max) {
-    return 2u * gpt2_kv_block_bytes(n_head, head_dim, t_max);
+    return GPT2_KV_BLOCKS_PER_LAYER * gpt2_kv_block_bytes(n_head, head_dim, t_max);
 }
 
 /* Base of stream S's whole cache, given the batch base and geometry. Streams are
@@ -241,6 +285,15 @@ static inline uint32_t gpt2_kv_v_base(uint32_t kv_base, uint32_t layer,
            gpt2_kv_block_bytes(n_head, head_dim, t_max);
 }
 
+/* Base of layer L's Kt mirror block (K block base + two blocks). Read ONLY by
+ * the AD_TENSOR decode-attention arm; the scalar arm uses gpt2_kv_k_base. */
+static inline uint32_t gpt2_kv_kt_base(uint32_t kv_base, uint32_t layer,
+                                       uint32_t n_head, uint32_t head_dim,
+                                       uint32_t t_max) {
+    return gpt2_kv_k_base(kv_base, layer, n_head, head_dim, t_max) +
+           2u * gpt2_kv_block_bytes(n_head, head_dim, t_max);
+}
+
 /* Byte offset, within a K or V block, of the 16-byte CHUNK holding columns
  * [16*d_tile, 16*d_tile+16) of position t for `head` — i.e. one tile row. This
  * is the append unit: four chunks (d_tile 0..3 at head_dim 64) per position.
@@ -263,6 +316,21 @@ static inline uint32_t gpt2_kv_elem_offset(uint32_t head, uint32_t t, uint32_t d
                                            uint32_t head_dim, uint32_t t_max) {
     return gpt2_kv_chunk_offset(head, t, d / GPT2_KV_TILE, head_dim, t_max) +
            (d % GPT2_KV_TILE);
+}
+
+/* Byte offset of element (head, t, d) within the Kt MIRROR block. Same tile
+ * ORDERING as K/V (tile = t_tile*d_tiles + d_tile, so a t-tile range stays a
+ * contiguous run of 256-B tiles); the intra-tile mapping is transposed, row =
+ * d & 15 and column = t & 15, which makes the tile the B-operand
+ * B[k = d_local][j = t_local] the AD_TENSOR S = q.Kt matmul streams. The §2.2
+ * row swizzle applies to the (now d-indexed) tile row exactly as before. */
+static inline uint32_t gpt2_kt_elem_offset(uint32_t head, uint32_t t, uint32_t d,
+                                           uint32_t head_dim, uint32_t t_max) {
+    const uint32_t d_tiles = head_dim / GPT2_KV_TILE;
+    const uint32_t tile = (t / GPT2_KV_TILE) * d_tiles + (d / GPT2_KV_TILE);
+    const uint32_t plain =
+        tile * 256u + (d % GPT2_KV_TILE) * GPT2_KV_TILE + (t % GPT2_KV_TILE);
+    return head * gpt2_kv_head_stride(head_dim, t_max) + gpt2_kv_tile_swz(plain);
 }
 
 /* Bytes one stream's whole cache occupies (all layers) for a given geometry --
@@ -320,12 +388,17 @@ static inline uint32_t gpt2_ad_scratch_base(uint32_t kv_base, uint32_t n_stream,
  * separate decision -- project-plans/firmly-braiding-finch.md pause point 4), so
  * the batched T cap is harness POLICY expressed through this predicate rather
  * than a compile-time ceiling in the kernel. At the pinned real geometry
- * (12 layers x 12 heads x head_dim 64) one stream costs 294,912 B per 16-position
- * t-tile, and the 128 MiB above GPT2_KV_BASE therefore admits:
+ * (12 layers x 12 heads x head_dim 64) one stream costs 442,368 B per 16-position
+ * t-tile — THREE blocks per layer since the Kt mirror landed, up from 294,912 B
+ * for two — and the 128 MiB above GPT2_KV_BASE therefore admits:
  *
  *     B = 1, 2, 4 -> the full T = 1024 ceiling
- *     B = 8       -> T <= 896
- *     B = 16      -> T <= 448
+ *     B = 8       -> T <= 592   (was 896 pre-mirror)
+ *     B = 16      -> T <= 288   (was 448 pre-mirror)
+ *
+ * The committed study schedule (B = 16, T = 96) is unaffected, and so is every
+ * standing gate. Deeper batched runs pay the mirror's 50%; if that ever binds,
+ * the mirror is the first thing to make optional (the scalar arm never reads it).
  *
  * (The prompt side has its own budget: the prefill scratch must end below
  * GPT2_KV_BASE, which holds for prompts up to ~700 tokens. See

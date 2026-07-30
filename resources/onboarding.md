@@ -85,7 +85,10 @@ tests/                     Workload benchmarks and ISA compliance
   gpt2_decode_cc/            GPT-2 autoregressive decode: batch-1 generation (gpt2_decode_gen_cc_bench)
                               and BATCHED LOCKSTEP decode of B streams (gpt2_decode_batch_cc_bench,
                               --batch B / --steps N / --prefill-each / --dup-prompts,
-                              --looped-attention / --batched-attention A/B arms),
+                              --looped-attention / --batched-attention /
+                              --tensor-attention A/B arms; the tensor arm is the
+                              M-padded TMMA form, default-off, 2.46x on the
+                              attention class at the real B=16 shape),
                               plus gpt2_generate_cc_bench: greedy completion of an ARBITRARY
                               prompt (int32 ids in, ids + cycle split out; 1..1024 prompt
                               tokens and a runtime KV depth, both bounded by the 512 MiB map

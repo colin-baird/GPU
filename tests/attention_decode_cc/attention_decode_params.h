@@ -171,6 +171,98 @@
 #define AD_SMEM_RED_PER_WARP   (AD_LANES * 4u)                 /* 128 B         */
 #define AD_SMEM_PEAK           (AD_SMEM_RED_OFF + AD_SMEM_RED_PER_WARP * 8u)
 
+/* ============================================================================
+ * TENSOR ARM (-DAD_TENSOR) — project-plans/firmly-braiding-finch.md § "P6
+ * revision (2026-07-30)". Same per-(head, stream) unit of work as the scalar
+ * arms and the same flattened wave sweep as AD_BATCHED; the two matmuls move
+ * onto TMMA in M-PADDED form:
+ *
+ *   S   = q . Kt   A = q padded to 16 rows (row 0 live), k-dim = d (4 k-tiles)
+ *                  B = Kt tile (t_tile, d_tile) = B[k=d_local][j=t_local]
+ *                  C = S[0][t]   -> output COLUMN axis is t
+ *   ctx = p . V    A = p padded to 16 rows (row 0 live), k-dim = t
+ *                  B = V tile (t_tile, d_tile) = B[k=t_local][j=d_local]
+ *                  C = ctx[0][d] -> output COLUMN axis is d
+ *
+ * 15/16 of the array's N slots are idle -- that is the honest cost of a
+ * batch-1-per-stream GEMV on a 16x16 array, and it is B-INDEPENDENT (the unit of
+ * work is (head, stream) in both arms). Per unit: 4 k-tiles x ceil(t_tiles/2)
+ * column groups x (LO+HI) = 8*ceil(t_tiles/2) TMMA for S, and the same again for
+ * ctx -- 48 TMMA at T_pad 96.
+ *
+ * WHY THE COLUMN AXIS MUST BE t (AND d). TMEMRD delivers column c to lane c. An
+ * output whose column axis were the (extent-1) stream index would yield ONE
+ * useful lane per readback and serialize the whole softmax onto lane 0 --
+ * measured at ~4,000 instructions/unit against the scalar arm's ~505, a net
+ * LOSS. With t on the column axis, one TMEMRD lands 32 cached positions across
+ * 32 lanes and the softmax keeps EXACTLY the scalar arm's strided-chunk shape
+ * (lane L owns t = 32g + L), reduction trees and all.
+ *
+ * That is why the S matmul reads the Kt MIRROR block rather than K: it needs
+ * B = Kt[d][t], TMMA has no transpose mode, and an on-device per-unit transpose
+ * costs more than the whole win. ctx needs no mirror -- V[t][d] is already the
+ * orientation the P.V product wants. See gpt2_decode_layout.h for the mirror's
+ * layout, its +50% cache cost, and the standing ZERO-SIMULATED-COST caveat on
+ * its host-side maintenance.
+ *
+ * WARP-PRIVATE, TWO-PASS OVER t. Each warp owns a whole (head, stream) unit, so
+ * every buffer below is per-warp and the footprint had to be made INDEPENDENT of
+ * T -- the M-padding wastes SMEM and TMEM by the same 16x it wastes the array,
+ * and a naive "all column groups resident" form does not fit 8 warps at any
+ * useful depth. Two devices fix it:
+ *   1. ONE reusable 16-row TMEM S block per warp, re-zeroed and re-used per
+ *      column group, instead of ceil(t_tiles/2) resident blocks. TMEM per warp
+ *      is a flat 48 rows (16 S + 32 ctx) -> 384 of 512 at 8 warps, at ANY depth.
+ *   2. TWO PASSES over t with the scores parked in the P5 DRAM SCRATCH between
+ *      them (AD_PARAM_SCORE_BASE / AD_PARAM_ROW_STRIDE, reused verbatim; the P
+ *      row is NOT used by this arm). Pass 1 computes every score and the lane
+ *      max; pass 2 re-reads them, forms p, repacks P and issues the ctx TMMA one
+ *      column group at a time -- so only TWO P tiles are ever live per warp
+ *      instead of t_tiles of them.
+ * Result: a flat 3,712 B of SMEM per warp, 29,696 B at 8 warps, independent of
+ * t_cur. The arm is therefore bounded by AD_T_CEILING alone, like the scalar one.
+ *
+ * NO NEW BARRIER DISCIPLINE. Two all-warp barriers per wave (max tree, den
+ * tree), exactly as the scalar arms, over a uniform num_waves; inactive units
+ * store the reduction seeds and cross both. The P repack reads back p words this
+ * SAME warp just stored, with no barrier between -- sound because SIMT stores
+ * complete in PROGRAM ORDER AT ISSUE (spec 5.7; the property matmul_shared's
+ * MM_SIMT_STAGE path already relies on), and the region is per-warp so no other
+ * warp can observe it.
+ *
+ * PARAMS: the AD_BATCHED block verbatim, plus one new word for the Kt base.
+ * ========================================================================== */
+/* Kt mirror block base for this layer (arg1 names K, which this arm does not
+ * read; a params word rather than an arg keeps the six-arg marshalling and the
+ * host launch shape identical across all three arms). */
+#define AD_PARAM_KT_BASE     48u
+#define AD_PARAM_BYTES_TENSOR 52u
+
+/* TMEM: 16 reusable S rows then 2 x 16 ctx rows, per warp. */
+#define ADT_TMEM_PER_WARP  48
+#define ADT_TMEM_CTX_LO    16   /* ctx columns d 0..31  (row-block base)        */
+#define ADT_TMEM_CTX_HI    32   /* ctx columns d 32..63                         */
+
+/* SMEM map (per-warp regions, sized for GPT2_AD_MAX_WARPS == 8 warps).
+ * STAGE must be 2048-ALIGNED: the copy engine lands a 2-t-tile run of the
+ * already-swizzled cache verbatim, and TMMA re-derives each tile's §2.2 key from
+ * its SMEM address, so destination tile slot i must carry the same key as source
+ * tile slot i. Staging whole EVEN-t_tile pairs makes the source key
+ * ((2g+j)*d_tiles + dt) & 7 == (j*d_tiles + dt) & 7, which the destination
+ * matches iff (slot >> 8) % 8 == 0. */
+#define ADT_SMEM_STAGE_OFF      0u
+#define ADT_SMEM_STAGE_PER_WARP 2048u   /* 2 t-tiles x 4 d-tiles x 256 B        */
+#define ADT_SMEM_QA_OFF         (ADT_SMEM_STAGE_OFF + ADT_SMEM_STAGE_PER_WARP * 8u)
+#define ADT_SMEM_QA_PER_WARP    1024u   /* 4 A-tiles; only row 0 is ever written */
+#define ADT_SMEM_P_OFF          (ADT_SMEM_QA_OFF + ADT_SMEM_QA_PER_WARP * 8u)
+#define ADT_SMEM_P_PER_WARP     512u    /* the live column group's 2 A-tiles     */
+#define ADT_SMEM_RED_OFF        (ADT_SMEM_P_OFF + ADT_SMEM_P_PER_WARP * 8u)
+#define ADT_SMEM_RED_PER_WARP   (AD_LANES * 4u)   /* max tree, den tree, p repack */
+#define ADT_SMEM_PEAK           (ADT_SMEM_RED_OFF + ADT_SMEM_RED_PER_WARP * 8u)
+
+/* Column group = 32 cached positions = 2 t-tiles (LO tile then HI tile). */
+#define ADT_GROUP_T   (2u * AD_TILE)
+
 /* ---- static assertions --------------------------------------------------- */
 #if defined(__cplusplus)
 #define AD_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
@@ -192,5 +284,21 @@ AD_STATIC_ASSERT(AD_PARAM_BYTES_BATCHED == AD_PARAM_BYTES,
                  "both builds address the same 12-word params block");
 AD_STATIC_ASSERT(AD_T_CEILING % AD_TILE == 0u,
                  "the contracted depth ceiling must be a whole number of t-tiles");
+/* ---- tensor arm ---------------------------------------------------------- */
+AD_STATIC_ASSERT(AD_PARAM_BYTES_TENSOR == AD_PARAM_KT_BASE + 4u,
+                 "the tensor params block runs through the Kt-base word [12]");
+AD_STATIC_ASSERT(ADT_SMEM_PEAK <= 32768u,
+                 "tensor-arm SMEM peak exceeds the 32 KB scratchpad");
+AD_STATIC_ASSERT(ADT_SMEM_STAGE_PER_WARP % 2048u == 0u &&
+                     ADT_SMEM_STAGE_OFF % 2048u == 0u,
+                 "every warp's staging slot must be 2048-B aligned (tile-key match)");
+AD_STATIC_ASSERT(ADT_SMEM_QA_OFF % 256u == 0u && ADT_SMEM_P_OFF % 256u == 0u,
+                 "TMMA operand tiles must be 256-B aligned");
+AD_STATIC_ASSERT(ADT_TMEM_PER_WARP * 8 <= 512,
+                 "8 warps x 48 TMEM rows must fit the 512-row tensor memory");
+AD_STATIC_ASSERT(ADT_SMEM_STAGE_PER_WARP == 2u * AD_D_TILES * 256u,
+                 "a staging slot holds exactly one 2-t-tile group");
+AD_STATIC_ASSERT(ADT_GROUP_T == 2u * AD_TILE,
+                 "a column group is the 32 positions of two adjacent t-tiles");
 
 #endif /* ATTENTION_DECODE_PARAMS_H */

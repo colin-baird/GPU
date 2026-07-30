@@ -70,6 +70,12 @@
 #ifndef ATTENTION_DECODE_BATCH_SYNTH_ELF
 #define ATTENTION_DECODE_BATCH_SYNTH_ELF "attention_decode_batch_synth_cc_kernel.elf"
 #endif
+#ifndef ATTENTION_DECODE_TENSOR_ELF
+#define ATTENTION_DECODE_TENSOR_ELF "attention_decode_tensor_cc_kernel.elf"
+#endif
+#ifndef ATTENTION_DECODE_TENSOR_SYNTH_ELF
+#define ATTENTION_DECODE_TENSOR_SYNTH_ELF "attention_decode_tensor_synth_cc_kernel.elf"
+#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_bringup_image.bin"
 #endif
@@ -102,8 +108,12 @@ static_assert(AD_T_CEILING == GPT2_DECODE_T_CEILING,
 // at gpt2_kv_head_stride(hd, t_max) spacing and passes that same value as the
 // kernel's AD_PARAM_HEAD_STRIDE.
 
-// Batched sweep upper bound on the stream count.
-constexpr uint32_t kMaxStreams = 3u;
+// Batched sweep upper bound on the stream count. The TENSOR arm is the reason
+// this reaches the full B = 16 design point: it must be gated at every batch
+// size, and — per the P6-revision finding — at batch sizes > 1 with DISTINCT
+// per-stream caches, which is the configuration that catches an operand shape
+// that silently mixes one stream's K into another stream's scores.
+constexpr uint32_t kMaxStreams = GPT2_DECODE_MAX_STREAMS;
 
 // One point's device map, bump-allocated at run time because every region's size
 // depends on the point's cache depth (12 heads x 1024 positions x 64 = 786,432 B
@@ -112,7 +122,7 @@ constexpr uint32_t kMaxStreams = 3u;
 // arena runs from 1 MB up to that mark. Both arms share the map; the
 // single-stream arm simply uses stream 0's regions.
 struct PointMap {
-    uint32_t qkv, k, v, ctx, params, cxm, ad_scratch, ad_row_stride, end;
+    uint32_t qkv, k, v, kt, ctx, params, cxm, ad_scratch, ad_row_stride, end;
 };
 
 constexpr uint32_t kArenaBase = 0x00100000u;
@@ -128,22 +138,30 @@ PointMap make_point_map(uint32_t n_head, uint32_t n_stream, uint32_t t_max) {
     PointMap m{};
     m.qkv = alloc(n_stream * 3u * n_head * kHD);
     m.ctx = alloc(n_stream * n_head * kHD);
-    m.params = alloc(AD_PARAM_BYTES);
+    m.params = alloc(AD_PARAM_BYTES_TENSOR);
     m.cxm = alloc(n_head * kHD * 4u);
     m.ad_row_stride = gpt2_ad_row_stride(t_max);
     m.ad_scratch = alloc(gpt2_ad_scratch_bytes(t_max, GPT2_AD_MAX_WARPS));
     const uint32_t block = gpt2_kv_block_bytes(n_head, kHD, t_max);
     m.k = alloc(n_stream * block);
     m.v = alloc(n_stream * block);
+    // Kt mirror: K transposed within each tile, the AD_TENSOR arm's S = q.Kt
+    // B-operand (gpt2_decode_layout.h). Allocated for every point so the two arms
+    // share one map and one seeding pass.
+    m.kt = alloc(n_stream * block);
     m.end = p;
     return m;
 }
 
+// Arm of the kernel under test. `batched` selects the multi-stream params words
+// (both the AD_BATCHED and the AD_TENSOR builds read them); `tensor` additionally
+// selects the Kt-mirror params word and lets the harness report the arm.
 struct Config {
     const char* name;
     const char* elf;
     uint32_t n_head;
-    bool batched;   // AD_BATCHED build: one launch covers all (head, stream) units
+    bool batched;
+    bool tensor = false;
 };
 
 struct Options {
@@ -155,10 +173,20 @@ struct Options {
     // 1/33/65 are non-multiples of the 32-wide strided-t chunk; 96 is the study
     // schedule's depth (the old compile-time ceiling); 512 and 1024 are the
     // runtime-depth points, 1024 being the wpe context ceiling (AD_T_CEILING).
-    std::vector<uint32_t> t_curs = {1u, 33u, 65u, 96u, 512u, 1024u};
+    // 103 is the ragged >96 point the tensor arm's t-tile padding must survive
+    // (7 t-tiles, so a 1-t-tile tail group whose HI half is entirely padded).
+    std::vector<uint32_t> t_curs = {1u, 33u, 65u, 96u, 103u, 512u, 1024u};
     std::vector<uint32_t> warp_counts = {MAX_WARPS, 3u};
     // Stream counts for the batched arm (the single-stream arm is always 1).
     std::vector<uint32_t> stream_counts = {1u, 2u, 3u};
+    // The TENSOR arm sweeps the real batch axis instead: B in {1,2,4,8,16}, the
+    // full lockstep design point. Deep-T points drop to the low counts so the
+    // matrix stays a CI-sized run (the deep points' job is the t-tile padding,
+    // not the stream axis, and the stream axis is fully covered at T <= 128).
+    std::vector<uint32_t> tensor_stream_counts = {1u, 2u, 4u, 8u, 16u};
+    std::vector<uint32_t> tensor_deep_stream_counts = {1u, 2u};
+    uint32_t tensor_deep_t = 128u;
+    bool explicit_streams = false;
 };
 
 uint32_t parse_u32(const std::string& value, const std::string& name) {
@@ -200,6 +228,9 @@ Options parse_options(int argc, char* argv[]) {
             options.warp_counts = {parse_u32(arg.substr(12), "num-warps")};
         } else if (arg.rfind("--n-stream=", 0) == 0) {
             options.stream_counts = {parse_u32(arg.substr(11), "n-stream")};
+            options.tensor_stream_counts = options.stream_counts;
+            options.tensor_deep_stream_counts = options.stream_counts;
+            options.explicit_streams = true;
         } else {
             throw std::invalid_argument("unknown argument: " + arg);
         }
@@ -347,6 +378,12 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
                                           static_cast<uint8_t>(kcache[s][src]));
                     model.memory().write8(v_base + s * block_bytes + off,
                                           static_cast<uint8_t>(vcache[s][src]));
+                    // Kt mirror, from the SAME host K byte -- so a mirror/K
+                    // disagreement shows up as a tensor-arm mismatch.
+                    model.memory().write8(
+                        map.kt + s * block_bytes +
+                            gpt2_kt_elem_offset(h, t, d, kHD, t_max),
+                        static_cast<uint8_t>(kcache[s][src]));
                 }
             }
         }
@@ -363,6 +400,11 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
         model.memory().write32(params_base + AD_PARAM_KV_STRIDE, block_bytes);
         model.memory().write32(params_base + AD_PARAM_QKV_STRIDE, qkv_cols);
         model.memory().write32(params_base + AD_PARAM_CTX_STRIDE, ctx_cols);
+    }
+    if (cfg.tensor) {
+        // The tensor arm streams the Kt mirror for S = q.Kt; arg1 (k_base) is
+        // still passed but unread, so the two arms share one launch shape.
+        model.memory().write32(params_base + AD_PARAM_KT_BASE, map.kt);
     }
     // Runtime KV depth (both arms): the per-head tile-run stride at this depth and
     // this launch's per-warp score/P DRAM rows.
@@ -429,6 +471,8 @@ int run(const Options& options) {
         {"synth-2h", ATTENTION_DECODE_SYNTH_ELF, GPT2_KV_SYN_N_HEAD, false},    // 2
         {"bat-12h", ATTENTION_DECODE_BATCH_ELF, AD_N_HEAD, true},
         {"bat-2h", ATTENTION_DECODE_BATCH_SYNTH_ELF, GPT2_KV_SYN_N_HEAD, true},
+        {"ten-12h", ATTENTION_DECODE_TENSOR_ELF, AD_N_HEAD, true, true},
+        {"ten-2h", ATTENTION_DECODE_TENSOR_SYNTH_ELF, GPT2_KV_SYN_N_HEAD, true, true},
     };
 
     uint64_t total_cycles = 0;
@@ -446,10 +490,18 @@ int run(const Options& options) {
               << "result\n";
 
     for (const Config& cfg : configs) {
-        // The single-stream arm has no stream axis; the batched arm sweeps it.
-        const std::vector<uint32_t> streams =
-            cfg.batched ? options.stream_counts : std::vector<uint32_t>{1u};
         for (uint32_t t_cur : options.t_curs) {
+            // The single-stream arm has no stream axis; the batched arm sweeps
+            // its own small set; the tensor arm sweeps the real B design point,
+            // trimmed at deep T (see Options).
+            std::vector<uint32_t> streams{1u};
+            if (cfg.tensor) {
+                streams = (t_cur > options.tensor_deep_t && !options.explicit_streams)
+                              ? options.tensor_deep_stream_counts
+                              : options.tensor_stream_counts;
+            } else if (cfg.batched) {
+                streams = options.stream_counts;
+            }
             if (t_cur == 0u || t_cur > AD_T_CEILING) {
                 throw std::invalid_argument("t_cur must be in [1, AD_T_CEILING]");
             }

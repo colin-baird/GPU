@@ -118,7 +118,8 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
     // cycle-identical to its pre-batching self.
     const gpt2_decode_batch::BatchElfs be{
         e.matmul, e.matmul_mt16, e.attn_decode, /*attn_decode_batched=*/std::string{},
-        /*batched_attn=*/false,
+        /*batched_attn=*/false, /*attn_decode_tensor=*/std::string{},
+        /*tensor_attn=*/false,
         gpt2_decode_batch::RowElfs{e.ln, e.rq_plain, e.rq_gelu, e.resid}};
     // The single stream is always index 0 under a one-element batch, so the
     // adapter simply drops it.

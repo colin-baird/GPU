@@ -40,6 +40,19 @@ add_gpu_kernel(attention_decode_batch_synth_cc_kernel
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     DEFINES AD_BATCHED=1 AD_N_HEAD=2u
     SOURCES ${_ad_examples}/attention_decode_kernel.c)
+# TENSOR arm (project-plans/firmly-braiding-finch.md § "P6 revision"): same
+# per-(head, stream) unit and same flattened wave sweep as AD_BATCHED, with both
+# matmuls on TMMA in M-padded form. Streams the Kt MIRROR block (params word
+# AD_PARAM_KT_BASE) for S = q.Kt and the native V block for ctx = p.V. B is a
+# runtime params word here too, so one ELF per head count serves every B.
+add_gpu_kernel(attention_decode_tensor_cc_kernel
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    DEFINES AD_TENSOR=1
+    SOURCES ${_ad_examples}/attention_decode_kernel.c)
+add_gpu_kernel(attention_decode_tensor_synth_cc_kernel
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
+    DEFINES AD_TENSOR=1 AD_N_HEAD=2u
+    SOURCES ${_ad_examples}/attention_decode_kernel.c)
 
 if(NOT TARGET attention_decode_cc_kernel)
     return()
@@ -50,7 +63,9 @@ add_dependencies(attention_decode_cc_bench
     attention_decode_cc_kernel
     attention_decode_synth_cc_kernel
     attention_decode_batch_cc_kernel
-    attention_decode_batch_synth_cc_kernel)
+    attention_decode_batch_synth_cc_kernel
+    attention_decode_tensor_cc_kernel
+    attention_decode_tensor_synth_cc_kernel)
 target_link_libraries(attention_decode_cc_bench PRIVATE gpu_sim_lib)
 target_include_directories(attention_decode_cc_bench PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -61,6 +76,8 @@ target_compile_definitions(attention_decode_cc_bench PRIVATE
     ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}"
     ATTENTION_DECODE_BATCH_ELF="${attention_decode_batch_cc_kernel_ELF}"
     ATTENTION_DECODE_BATCH_SYNTH_ELF="${attention_decode_batch_synth_cc_kernel_ELF}"
+    ATTENTION_DECODE_TENSOR_ELF="${attention_decode_tensor_cc_kernel_ELF}"
+    ATTENTION_DECODE_TENSOR_SYNTH_ELF="${attention_decode_tensor_synth_cc_kernel_ELF}"
     SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_bringup_image.bin")
 
 # Synthetic bench (default, CI): bit-exact vs the in-C++ golden across the

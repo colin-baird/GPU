@@ -103,6 +103,7 @@ void harvest_kv(FlatMemory& mem, uint32_t qkv_base, uint32_t kv_base, uint32_t l
                 uint32_t QKV_N, uint32_t t_max) {
     const uint32_t kbase = gpt2_kv_k_base(kv_base, layer, n_head, head_dim, t_max);
     const uint32_t vbase = gpt2_kv_v_base(kv_base, layer, n_head, head_dim, t_max);
+    const uint32_t ktbase = gpt2_kv_kt_base(kv_base, layer, n_head, head_dim, t_max);
     for (uint32_t h = 0; h < n_head; ++h) {
         for (uint32_t t = 0; t < prompt_len; ++t) {
             const uint32_t qrow = t * QKV_N;
@@ -110,8 +111,11 @@ void harvest_kv(FlatMemory& mem, uint32_t qkv_base, uint32_t kv_base, uint32_t l
             const uint32_t vsrc = qkv_base + qrow + 2u * C + h * head_dim;
             for (uint32_t di = 0; di < head_dim; ++di) {
                 const uint32_t off = gpt2_kv_elem_offset(h, t, di, head_dim, t_max);
-                mem.write8(kbase + off, mem.read8(ksrc + di));
+                const uint8_t kb = mem.read8(ksrc + di);
+                mem.write8(kbase + off, kb);
                 mem.write8(vbase + off, mem.read8(vsrc + di));
+                // Kt mirror (AD_TENSOR B-operand); see gpt2_decode_layout.h.
+                mem.write8(ktbase + gpt2_kt_elem_offset(h, t, di, head_dim, t_max), kb);
             }
         }
     }

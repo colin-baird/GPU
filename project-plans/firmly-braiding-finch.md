@@ -206,3 +206,176 @@ prefill attention beyond the decomposed T>64 arm.
   spec touch is a scope flag, not a silent edit.
 - `UNTESTED.md`: per the standing rule; expected empty — every phase gate is
   a test.
+
+---
+
+## P6 revision (2026-07-30) — the tensor decode form was block-diagonal
+
+Everything above this line is the ORIGINAL plan text, kept intact as design
+history. This section supersedes the P6 bullet and the "Tensor decode"
+structure passage, and reverses one pause-point disposition.
+
+### The finding: batched lockstep streams do not supply the M dimension
+
+`nimbly-pivoting-lyrebird`'s thesis — "at B = 16 there are 16 query rows per
+head, and the array's M dimension is exactly what lockstep batching produces
+for free" — is **false**. Both of its matmuls,
+
+```
+Sᵀ = K · Qᵀ    A = K[t][d]        B = Qᵀ[d][stream]   C = Sᵀ[t][stream]
+ctx = P · V    A = P[stream][t]   B = V[t][d]         C = ctx[stream][d]
+```
+
+carry **no stream index on the streamed operand**. `TMMA` computes
+`C[i][j] += A[i][k]·B[k][j]`, so the first product evaluates
+`Sᵀ[t][j] = Σ_d K[t][d]·q_j[d]` — all sixteen streams' scores against **one**
+stream's K. The same defect applies to `V` in the second product.
+
+Batched lockstep decode gives every stream its **own** KV cache; this is not
+ambiguous anywhere in the tree:
+
+- `gpt2_decode_layout.h` — "the cache generalizes to B CONTIGUOUS COPIES of the
+  single-stream layout: `kv_base(s) = GPT2_KV_BASE + s*GPT2_KV_STREAM_STRIDE`";
+- `gpt2_decode_batch.h` — `append_kv_row` is issued per stream, and the
+  attention launch passes `AD_PARAM_KV_STRIDE`;
+- `attention_decode_kernel.c` (AD_BATCHED) — `k_base + stream*kv_stride + head_off`;
+- `attention_decode_cc_bench.cpp` — K/V are seeded distinctly per stream.
+
+Sixteen lockstep streams are sixteen query rows against **sixteen different**
+K matrices: a batched GEMV, i.e. a block-diagonal GEMM, which a 16x16x16
+weight-stationary array cannot collapse into one GEMM. The M slot is filled for
+free only when 16 query rows share one K — prefill (already tensor-form),
+multi-query attention, or beam search. None of those is batched decode.
+
+**Corroboration inside the source plan.** lyrebird quotes K/V staging at
+~28.3 MB/step, which is `16 streams x 12 layers x 12 heads x 2 x 96 x 64` —
+i.e. it already counts per-stream caches. The matmul shape it proposes would
+stage each head's K once, not once per stream, for ~1.77 MB. The traffic figure
+and the matmul shape cannot both be right.
+
+**The replicated-prompt trap.** `gpt2_decode_batch_real_a` runs 16 IDENTICAL
+prompts (prefill is memoized and byte-replicated), so all 16 caches are
+identical and the block-diagonal form reproduces the golden exactly. **`real_a`
+alone cannot gate decode attention.** `real_b` (stream 1 = the study prompt
+rotated by 32) and the distinct-prompt synth gates are the ones that catch it,
+as is the unit bench at `n_stream >= 2`. This is now a standing rule: any
+attention-arm change must gate on `real_b` + distinct-prompt synth, with
+`real_a` necessary but not sufficient.
+
+### The corrected form is per-(head, stream), padded
+
+The only valid tensor form pads the unused dimension 16x and keeps the unit of
+work at one (head, stream) pair — the same unit the scalar arm uses:
+
+```
+S   = q · Kᵀ    A = q padded to 16 rows (row 0 live)   K-dim = d (4 k-tiles)
+                B = Kᵀ[d][t]                           N-dim = t
+                C = S[0][t]         1 live row x 16 t per col-tile
+
+ctx = p · V     A = p padded to 16 rows (row 0 live)   K-dim = t (t_tiles)
+                B = V[t][d]                            N-dim = d
+                C = ctx[0][d]       1 live row x 64 d (2 col-groups, LO+HI)
+```
+
+Per (head, stream) at `T_pad` = 96: S is `4 k-tiles x 3 col-groups x (LO+HI)` =
+**24 TMMA**; ctx is `6 k-tiles x 2 col-groups x (LO+HI)` = **24 TMMA**. 48
+TMMA/unit — the same 48 lyrebird claimed per *head*, now per *(head, stream)*.
+
+**Corrected floor:** `48 x 16 cyc x 16 streams x 12 heads x 12 layers` =
+**1,769,472 cycles/step** at B = 16, exactly 16x lyrebird's 110,592. The factor
+of 16 IS the padding waste.
+
+### Why the output's fast axis must be t (and d), not the stream
+
+The naive repair — keep `Sᵀ = K·qᵀ` and simply narrow it to one stream, so the
+output is `C[t][0]` — is a measured dead end. `TMEMRD(row)` delivers column `c`
+to lane `c`, so an output whose column axis is the (now extent-1) stream index
+yields **one useful lane per readback**. The softmax then runs serially on lane
+0: 96 `TMEMRD` + 96 executions of the per-value chain, against the scalar arm's
+3 executions with 32 lanes live.
+
+Instruction counts from the shipped `attention_decode_batch_cc_kernel.elf`
+disassembly (per (head, stream) unit, `T_cur` = 96, 3 strided-t chunks):
+
+| phase | scalar arm today | `C[t][0]` form | corrected `C[0][t]` form |
+|---|---|---|---|
+| A scores | ~1,650 | ~150 (TMMA + staging) | ~150 |
+| B softmax | ~505 (352 = rowmax tree) | **~4,000** | ~505 |
+| C P·V + epilog | ~2,630 | ~150 | ~150 |
+| **total** | **~4,785** | **~4,300 (≈1.1x)** | **~805 (≈5.9x)** |
+
+(Cross-check: `4,785 x 2,304 units` = 11.0M instructions/step against the
+measured ~11.2M-cycle attention class at IPC ~0.82 — the counts are sound.)
+
+So the output column axis must carry `t` for S and `d` for ctx. `ctx = p·V`
+already does (`B = V[t][d]`, native cache orientation). `S = q·Kᵀ` requires the
+B-operand `Kᵀ[d][t]`, which the P2 tile-major cache — deliberately built as
+`[t][d]` to serve K-as-A and V-as-B with one layout — does not supply. TMMA has
+no transpose mode, and an on-device per-unit transpose (6 KB SIMT scatter per
+(head, stream)) costs more than it saves.
+
+**Consequence: the tensor arm needs a Kᵀ operand the current layout cannot
+provide.** The costed option is a **Kᵀ mirror block** alongside K and V
+(`[d_tile][t_tile][16 d][16 t]`, same §2.2 swizzle), written by the host-side
+`append_kv_row` and the prefill K/V harvest hook. Cache DRAM grows 2 blocks ->
+3 (+50%: 28.3 MB -> 42.5 MB at B=16/T=96, inside the 128 MiB above
+`GPT2_KV_BASE`; `gpt2_kv_budget_fits` and the per-B depth table need
+re-deriving). The scalar arm is untouched — it keeps reading `K[t][d]` and
+remains the permanent oracle. **Honest caveat:** the append is host-side in this
+harness, so the transposed write (64 scattered byte-stores per head/layer/stream
+/step, ~147 KB/step) costs **zero simulated cycles**; on real hardware it is a
+small real cost, best folded into the qkv requant epilog rather than measured
+here. This is an un-modelled cost and must be stated wherever the arm's win is
+quoted.
+
+### Honest projections (report, don't promise)
+
+At B = 16, fixed backend, corrected form:
+
+| Quantity | Today (post-P5) | Projected |
+|---|---|---|
+| Attention class / step | ~11.2M cyc | ~2.5-3.5M cyc (**~3.2-4.5x**) |
+| Array floor component | — | 1,769,472 cyc |
+| Step total | ~22.8M cyc | ~14-15M cyc (**~1.4-1.5x**) |
+
+Not lyrebird's 10-16x. The residual is the padding waste (15/16 of the array's
+N slots idle) plus the 352-instruction cross-lane rowmax tree, which becomes
+~44% of the corrected form's instruction count and is the next lever (packed
+SIMD, pause point 9, or a shallower tree).
+
+### Arm-selection consequence
+
+Selection can no longer be a threshold on **B**. The padding waste is
+`15/16` regardless of batch size — the unit of work is (head, stream) in both
+arms, so the tensor arm's advantage over the scalar arm is **B-independent**.
+The crossover is a function of **T and shape**: the tensor arm's fixed
+per-unit overhead (copy-engine descriptors, `TMEMZ`, base-select switches,
+`TWAIT`/barrier schedule) is amortized over `T_pad`, so it wins above some
+`T_cur` and loses below it, at every B including B = 1. P7 must therefore sweep
+**T x warp count** and pick a T threshold, not sweep B. `--no-tensor-attn`
+remains the oracle-forcing flag.
+
+### Pause-point 9 reversal
+
+Pause point 9 recorded the "tensor-core form of the decode dots"
+(`widely-weaving-wren`) as **retired**, on the premise that "at B >= 16 the dots
+are not 1x64 anymore". That premise is false: per (head, stream) the dots are
+still exactly `1x64 · 64xT_cur`, at every B. The retirement is **REVERSED**.
+The item is re-opened and this section is its corrected form: the dots go on the
+array in M-padded shape, at 1/16 array utilization, gated on the Kᵀ mirror
+block. What genuinely remains retired is nothing — packed SIMD (also pause
+point 9) was already recorded as NOT retired and stays the strongest lever for
+the scalar arm, the rowmax tree, and the softmax chain.
+
+### Revised P6 gate order
+
+1. Kᵀ mirror block (host layout + append + harvest), scalar arm untouched;
+   existing decode gates bit-exact and cycle-neutral.
+2. Standalone `S = q·Kᵀ` stage, gated vs host-computed scores at
+   `n_stream >= 2` with **distinct per-stream caches** — the gate that catches
+   the block-diagonal bug — and measured against the scalar arm's phase A.
+3. P repack standalone vs a host-computed P (orientation is silent-wrong).
+4. ctx, epilog, end-to-end.
+5. Full matrix `T_cur x warps x B in {1,2,4,8,16}` incl. ragged and >96;
+   then `real_b` + distinct-prompt synth (mandatory) and `real_a` (necessary,
+   not sufficient); divergent branches 0.

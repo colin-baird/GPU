@@ -132,6 +132,13 @@
 #ifndef ATTENTION_DECODE_SYNTH_ELF
 #define ATTENTION_DECODE_SYNTH_ELF "attention_decode_synth_cc_kernel.elf"
 #endif
+// Tensor decode-attention arm (M-padded per-(head, stream) TMMA form).
+#ifndef ATTENTION_DECODE_TENSOR_ELF
+#define ATTENTION_DECODE_TENSOR_ELF "attention_decode_tensor_cc_kernel.elf"
+#endif
+#ifndef ATTENTION_DECODE_TENSOR_SYNTH_ELF
+#define ATTENTION_DECODE_TENSOR_SYNTH_ELF "attention_decode_tensor_synth_cc_kernel.elf"
+#endif
 #ifndef SFU_IMAGE_PATH
 #define SFU_IMAGE_PATH "sfu_gpt2_image.bin"
 #endif
@@ -247,10 +254,24 @@ struct BatchElfs {
     // Empty ELF or batched_attn == false -> the looped arm.
     std::string attn_decode_batched;
     bool batched_attn = false;
+    // TENSOR ARM (project-plans/firmly-braiding-finch.md § "P6 revision"). Same
+    // one-launch flattened (head, stream) sweep as the batched arm, with both
+    // matmuls on TMMA in M-padded per-(head, stream) form, streaming the Kt
+    // mirror for S = q.Kt. Bit-identical by construction (TMMA reassociates an
+    // exact integer sum), so it is an A/B partner of the other two arms, NOT a
+    // new golden. NOT the default -- selection is P7 (and must key on T, not B:
+    // the 16x M-padding waste is batch-independent).
+    std::string attn_decode_tensor;
+    bool tensor_attn = false;
     RowElfs elementwise;   // B-invariant: the row count is a launch argument
 
+    // True iff the tensor attention arm is both selected and available. Checked
+    // FIRST -- it supersedes the batched arm when forced.
+    bool use_tensor_attn() const { return tensor_attn && !attn_decode_tensor.empty(); }
     // True iff the batched attention arm is both selected and available.
-    bool use_batched_attn() const { return batched_attn && !attn_decode_batched.empty(); }
+    bool use_batched_attn() const {
+        return !use_tensor_attn() && batched_attn && !attn_decode_batched.empty();
+    }
 };
 
 // gate(stream, key, device_base_of_that_stream_row, element_count, element_bytes)
@@ -283,6 +304,7 @@ inline void append_kv_row(FlatMemory& mem, uint32_t qkv_row, uint32_t kv_base,
                           uint32_t head_dim, uint32_t C, uint32_t t_max) {
     const uint32_t kbase = gpt2_kv_k_base(kv_base, layer, n_head, head_dim, t_max);
     const uint32_t vbase = gpt2_kv_v_base(kv_base, layer, n_head, head_dim, t_max);
+    const uint32_t ktbase = gpt2_kv_kt_base(kv_base, layer, n_head, head_dim, t_max);
     const uint32_t d_tiles = head_dim / GPT2_KV_TILE;
     for (uint32_t h = 0; h < n_head; ++h) {
         const uint32_t ksrc = qkv_row + 1u * C + h * head_dim;
@@ -291,8 +313,15 @@ inline void append_kv_row(FlatMemory& mem, uint32_t qkv_row, uint32_t kv_base,
             const uint32_t off = gpt2_kv_chunk_offset(h, t, dt, head_dim, t_max);
             const uint32_t d0 = dt * GPT2_KV_TILE;
             for (uint32_t di = 0; di < GPT2_KV_TILE; ++di) {
-                mem.write8(kbase + off + di, mem.read8(ksrc + d0 + di));
+                const uint8_t kb = mem.read8(ksrc + d0 + di);
+                mem.write8(kbase + off + di, kb);
                 mem.write8(vbase + off + di, mem.read8(vsrc + d0 + di));
+                // Kt MIRROR: the same K byte, transposed within its tile (row =
+                // d, column = t). Scattered single bytes rather than a 16-byte
+                // run -- and HOST-side, hence zero simulated cycles; see the
+                // zero-simulated-cost caveat in gpt2_decode_layout.h.
+                mem.write8(ktbase + gpt2_kt_elem_offset(h, t, d0 + di, head_dim, t_max),
+                           kb);
             }
         }
     }
@@ -370,8 +399,9 @@ inline std::vector<uint32_t> run_decode_step_batched(
     // Batched-attention params words [4..7] are step-invariant (geometry, not
     // per-layer constants), so they are written once here rather than per layer.
     // The looped arm never reads them and they are left untouched for it.
+    const bool tensor_attn = e.use_tensor_attn();
     const bool batched_attn = e.use_batched_attn();
-    if (batched_attn) {
+    if (batched_attn || tensor_attn) {
         mem.write32(b.attn_params + AD_PARAM_N_STREAM, n_stream);
         mem.write32(b.attn_params + AD_PARAM_KV_STRIDE, kv_stream_stride);
         mem.write32(b.attn_params + AD_PARAM_QKV_STRIDE, QKV_N);   // int8 qkv row pitch
@@ -455,7 +485,18 @@ inline std::vector<uint32_t> run_decode_step_batched(
         mem.write32(b.attn_params + AD_PARAM_SCORE_S, lr.score_s);
         mem.write32(b.attn_params + AD_PARAM_CX_S, lr.ctx_s);
         mem.write32(b.attn_params + AD_PARAM_CX_M_BASE, lr.ctx_m);
-        if (batched_attn) {
+        if (tensor_attn) {
+            // Same launch shape as the batched arm; the Kt mirror base rides a
+            // params word so arg1 (K) stays where the other arms expect it.
+            const uint32_t kv0 = kv_of(0u);
+            mem.write32(b.attn_params + AD_PARAM_KT_BASE,
+                        gpt2_kv_kt_base(kv0, L, M.n_head, M.hd, M.t_max));
+            do_launch(model, config, e.attn_decode_tensor,
+                      {b.qkv, gpt2_kv_k_base(kv0, L, M.n_head, M.hd, M.t_max),
+                       gpt2_kv_v_base(kv0, L, M.n_head, M.hd, M.t_max), b.ctx, b.attn_params,
+                       t_cur},
+                      opt.max_cycles, Cls::Attention, agg, "attention_decode_tensor");
+        } else if (batched_attn) {
             const uint32_t kv0 = kv_of(0u);
             do_launch(model, config, e.attn_decode_batched,
                       {b.qkv, gpt2_kv_k_base(kv0, L, M.n_head, M.hd, M.t_max),

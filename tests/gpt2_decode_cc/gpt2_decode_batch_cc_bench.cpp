@@ -168,6 +168,10 @@ struct BatchOptions {
     // measurement and for keeping both arms under CI.
     bool looped_attention = false;
     bool batched_attention = false;
+    // TENSOR arm (project-plans/firmly-braiding-finch.md § "P6 revision"),
+    // opt-in only -- the default arm flip is P7. Supersedes the other two when
+    // set. Its gates are the SAME real/synth gates, re-run on this arm.
+    bool tensor_attention = false;
 };
 
 // Resolve the attention arm for a batch size. SHAPE-AWARE DEFAULT, mirroring
@@ -191,6 +195,8 @@ BatchOptions extract_batch_options(int& argc, char* argv[]) {
             bo.looped_attention = true;
         } else if (a == "--batched-attention") {
             bo.batched_attention = true;
+        } else if (a == "--tensor-attention") {
+            bo.tensor_attention = true;
         } else if (a == "--batch" && i + 1 < argc) {
             bo.batch = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
         } else if (a.rfind("--batch=", 0) == 0) {
@@ -401,7 +407,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     static_assert(GPT2_KV_BASE >= kMap.scratch_end,
                   "KV cache base overlaps the prefill scratch region");
     static_assert(kMap.emb_wte - kMap.lm_c == kMPad * kVocabPad * 4u, "lm_head C region size");
-    static_assert(kParam >= AD_PARAM_BYTES_BATCHED,
+    static_assert(kParam >= AD_PARAM_BYTES_TENSOR,
                   "attention param region must hold the batched arm's words [4..11]");
     if (!gpt2_kv_budget_fits(GPT2_KV_BASE, GPT2_DECODE_MAX_STREAMS, kNLayer, kNHead, kHD,
                              kTMax, GPT2_MEM_BYTES)) {
@@ -481,7 +487,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         std::cout << "gpt2_decode_batch (real weights): num_warps=" << opt.num_warps
                   << " backend=" << opt.memory_backend << " batch=" << B << " steps=" << steps
                   << (bo.prefill_each ? " prefill-each" : " prefill-memoized")
-                  << " attention=" << (use_batched_attention(bo, B) ? "batched" : "looped")
+                  << " attention=" << (bo.tensor_attention ? "tensor" : use_batched_attention(bo, B) ? "batched" : "looped")
                   << "\n";
         std::cout << "  gates: A (identical prompts vs decode golden)"
                   << (gate_b ? " + B (stream 1 = study prompt rotated by 32, stream-vs-solo)" : "")
@@ -493,8 +499,14 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     const RowElfs rows{LAYERNORM_FULL_ELF, REQUANT_PLAIN_ELF, REQUANT_GELU_ELF,
                        RESID_ADD16_ELF};
     const bool batched_attn = use_batched_attention(bo, B);
-    const BatchElfs be{MATMUL_SHARED_ELF,        MATMUL_MT16_ELF, ATTENTION_DECODE_ELF,
-                       ATTENTION_DECODE_BATCH_ELF, batched_attn,  rows};
+    const BatchElfs be{MATMUL_SHARED_ELF,
+                       MATMUL_MT16_ELF,
+                       ATTENTION_DECODE_ELF,
+                       ATTENTION_DECODE_BATCH_ELF,
+                       batched_attn,
+                       ATTENTION_DECODE_TENSOR_ELF,
+                       bo.tensor_attention,
+                       rows};
 
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
     // Every stream prefills the flagship 64-token shape, so one default runtime
@@ -750,6 +762,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                        ATTENTION_DECODE_SYNTH_ELF,
                        ATTENTION_DECODE_BATCH_SYNTH_ELF,
                        batched_attn,
+                       ATTENTION_DECODE_TENSOR_SYNTH_ELF,
+                       bo.tensor_attention,
                        rows};
 
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
@@ -781,7 +795,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                    mlp_out = alloc(T * C);
     const uint32_t lnf = alloc(T * C), lmC = alloc(T * VOCAB * 4);
     constexpr uint32_t kSynthParamBytes = 128;   // >= the batched arm's 8 words
-    static_assert(kSynthParamBytes >= AD_PARAM_BYTES_BATCHED, "attn param block too small");
+    static_assert(kSynthParamBytes >= AD_PARAM_BYTES_TENSOR, "attn param block too small");
     const uint32_t attn_params = alloc(kSynthParamBytes), rq_params = alloc(kSynthParamBytes);
     // One cache slot per stream plus one for the solo cross-check.
     const uint32_t kv_stride = NL * gpt2_kv_layer_stride(NHEAD, HD, T_MAX);
@@ -990,6 +1004,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     std::vector<uint64_t> arm_step_cycles;
     {
         BatchElfs be_alt = be;
+        be_alt.tensor_attn = false;   // the A/B partner is always a scalar arm
         be_alt.batched_attn = !be.use_batched_attn();
         for (uint32_t s = 0; s < B; ++s) {
             kv_restore(mem, gpt2_kv_stream_base(kv_base, s, NL, NHEAD, HD, T_MAX),
@@ -1014,7 +1029,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                   << ", vocab=" << VOCAB << ", T=" << T << ", batch=" << B << ", steps=" << steps
                   << ")\n";
         std::cout << "  resident warps: " << opt.num_warps << "  backend: " << opt.memory_backend
-                  << "  attention arm: " << (be.use_batched_attn() ? "batched" : "looped") << "\n";
+                  << "  attention arm: " << (be.use_tensor_attn() ? "tensor" : be.use_batched_attn() ? "batched" : "looped") << "\n";
         std::cout << "  prefills: " << real_prefills << " genuine, " << replicated
                   << " replicated ("
                   << (bo.dup_prompts ? "prompt s%2 per stream" : "distinct prompts per stream")
@@ -1035,8 +1050,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                   << "\n";
         std::cout << "  GATE pad-row: rows " << B << ".." << (kMPad - 1u)
                   << " of post_ln/ctx/gelu/ln_f -> " << pad_nonzero << " nonzero bytes\n";
-        std::cout << "  GATE arm A/B: " << (be.use_batched_attn() ? "batched" : "looped")
-                  << " vs " << (be.use_batched_attn() ? "looped" : "batched") << " attention, "
+        std::cout << "  GATE arm A/B: " << (be.use_tensor_attn() ? "tensor" : be.use_batched_attn() ? "batched" : "looped")
+                  << " vs " << (be.use_tensor_attn() || !be.use_batched_attn() ? "batched" : "looped") << " attention, "
                   << arm_diff << " differing (stream, step) pairs; other-arm step cycles "
                   << arm_total.cycles << " vs " << step_total.cycles << "\n";
         std::cout << "  GATE memo   : "

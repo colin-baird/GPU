@@ -1490,6 +1490,64 @@ params word too. Params words are a taint source for the divergence pass, so kee
 them in ADDRESS arithmetic only — derive loop bounds from `a0`-`a5` instead
 (`chunks = ceil(t_cur/32)` from `arg5`), and the span count does not move.
 
+### 8. Put the WIDE dimension on the output's column axis, and mirror the operand if you must
+
+This is the idiom behind `attention_decode`'s `AD_TENSOR` arm
+(`project-plans/firmly-braiding-finch.md` § "P6 revision"), and it is the one
+that decides whether tensorizing a **GEMV-shaped** kernel wins or loses.
+
+`TMMA` computes `C[i][j] += A[i][k] * B[k][j]`, and `TMEMRD(row)` delivers
+**column `c` to lane `c`**. Those two facts together mean the output's COLUMN
+axis is also its readback-parallelism axis. When you tensorize an operation
+whose natural M is 1 — a single query row against a cached matrix — you get to
+choose which logical axis lands in `j`, and the choice is worth ~8x:
+
+| form | output | useful lanes per `TMEMRD` | softmax cost/unit |
+|---|---|---|---|
+| `Sᵀ = K·qᵀ` | `C[t][0]` | **1** (lane 0) | ~4,000 instr |
+| `S  = q·Kᵀ` | `C[0][t]` | **32** | ~505 instr |
+
+Both do the same 24 `TMMA`. The first serializes the whole softmax onto lane 0
+and is a **net loss** against the scalar arm; the second keeps exactly the
+scalar arm's strided-chunk shape (lane `L` owns `t = 32g + L`), reduction trees
+and all, and wins ~6x on instructions. Pick the form whose output columns carry
+the dimension you have 32 of.
+
+The catch is that the winning form usually wants the **transposed** operand
+(`B = Kᵀ[d][t]`), `TMMA` has no transpose mode, and an on-device per-unit
+transpose costs more than the win (contrast the `attention_head` Kᵀ staging
+above: that one is ~2% because it transposes ONE 64x64 block for a whole
+64-row tile, not one block per output row). When the operand comes from a
+long-lived structure you control — a KV cache, a persistent activation buffer —
+**mirror it at write time instead**: store both orientations, pay the space,
+and let the writer (which is usually already scattering bytes) absorb it. Be
+honest about where that cost lands: in this harness both cache writers are
+host-side, so the mirror is free *in simulation* and is NOT free in hardware.
+
+Two rules make a mirror cheap to consume:
+
+- **Keep the tile ORDERING identical to the original** and transpose only the
+  intra-tile element mapping. `[t_tile][d_tile][16d][16t]` keeps a t-tile range
+  a contiguous run of 256-B tiles — one flat `CPASYNC`, no line amplification —
+  while `[d_tile][t_tile][...]` would have forced a strided descriptor and, worse,
+  broken the swizzle-key match below.
+- **Match the §2.2 tile key.** A copy-engine `LINEAR` copy of an
+  already-swizzled cache lands bytes verbatim, and `TMMA` re-derives each tile's
+  key from its SMEM address — so destination tile slot `i` must carry the same
+  key as source tile slot `i`. Staging whole EVEN-`t_tile` pairs makes the source
+  key `((2g+j)*d_tiles + dt) & 7 == (j*d_tiles + dt) & 7`, which the destination
+  matches iff the slot is **2048-B aligned**. Get this wrong and you get silent
+  garbage, not a fault.
+
+Finally, budget the M-padding in **SMEM and TMEM, not just the array**. A
+16-row A-tile with one live row wastes 15/16 of an operand tile too. The fix that
+made the arm fit 8 warps was structural: ONE reusable 16-row TMEM accumulator
+per warp re-zeroed per column group (flat 48 rows/warp at any depth), and TWO
+passes over the reduced dimension with the intermediate parked in the §7 DRAM
+scratch, so only the live group's operand tiles are resident (flat 3,712 B/warp,
+independent of `t_cur`). The naive "all groups resident" form does not fit 8
+warps at any useful depth.
+
 ### Current measurements (DRAMSim3 DDR3-800, 8 warps)
 
 Measured after the cooperative-K-strip redesign of both matmul kernels, the
