@@ -19,9 +19,10 @@
 //      DSP cell, but in this wrapper the product REGISTER is the fusion
 //      barrier — a keep LUT between the multiplier and p_q would instead
 //      block p_q from packing into the DSP output register bank.
-//   3. Fit assertion: rtl/synth/probes/array_pipe/ (the pipelined-array
-//      probe) pins packing (<= 112 DSP, 0 M10K) and the 150 MHz closure
-//      this wrapper exists for.
+//   3. Fit assertion: rtl/synth/probes/tensor_array/ (P4, the shipped
+//      tensor_array — this wrapper is adopted mainline as of 2026-07-30)
+//      pins packing (<= 112 DSP, 0 M10K) and the 150 MHz closure this
+//      wrapper exists for.
 //   4. Semantics: p(t) = a(t-2) * b(t-2) over cycles where en was high
 //      (en gates both stages together — the parent's global freeze).
 //      Exact two's-complement product, no rounding, no saturation.

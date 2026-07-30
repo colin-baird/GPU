@@ -105,8 +105,8 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 
 | Wrapper | Instances | Mapping | DSP est. | Status |
 |---------|-----------|---------|----------|--------|
-| `prim_mult8_s` (signed 8×8→16, combinational) | 256 (one per `tensor_pe`) | inference template, `multstyle = "dsp", keep` (the `keep` is a load-bearing fusion barrier — see below) | 86–112 (fitter packs on demand) | **FIT-CONFIRMED 2026-07-30**: array fits 112/112 |
-| `prim_mult8_s_p2` (signed 8×8→16, 2-stage: operand + product registers, en-gated) | 0 shipped (256 in the `array_pipe` timing-recovery probe; adoption unblocked 2026-07-30 by the completed S+48 renegotiation) | inference template, `multstyle = "dsp"`, NO `keep` — the product register is the fusion barrier and maps into the DSP output register bank | same 86–112 (3×9×9 packing preserved with registered I/O) | **FIT-CONFIRMED 2026-07-30** via the `array_pipe` probe: 112/112 DSP, 0 M10K |
+| `prim_mult8_s` (signed 8×8→16, combinational) | 0 shipped (retained for `rtl/synth/probes/pe_pack/`'s packing-bisection record and its own exhaustive TB; superseded in `tensor_pe` by `prim_mult8_s_p2` 2026-07-30) | inference template, `multstyle = "dsp", keep` (the `keep` is a load-bearing fusion barrier — see below) | 86–112 (fitter packs on demand) | **FIT-CONFIRMED 2026-07-30** (historical, pre-pipeline): array fit 112/112 |
+| `prim_mult8_s_p2` (signed 8×8→16, 2-stage: operand + product registers, en-gated) | 256 (one per `tensor_pe` — **shipped mainline as of 2026-07-30**) | inference template, `multstyle = "dsp"`, NO `keep` — the product register is the fusion barrier and maps into the DSP output register bank | same 86–112 (3×9×9 packing preserved with registered I/O) | **FIT-CONFIRMED 2026-07-30** via the shipped `tensor_array` fit (P4): 112/112 DSP, 0 M10K |
 
 **Probe results (Quartus Prime Lite 24.1std, 5CSEBA6U23I7, fit reports in
 `rtl/synth/probes/results/`, gitignored; numbers recorded here):**
@@ -116,7 +116,7 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 | P1 (3 inferred mults) | **3 DSP** (no packing), slack −0.99 ns | fitter does not pack when DSPs are abundant; unregistered-DSP + fold path misses 6.67 ns even at N=3 |
 | P2 (48) | **48 DSP**, slack −3.7 ns | same (probe fold tree deepens the path; timing numbers here are probe-polluted) |
 | P3 (256, standalone) | **fits: 112/112 DSP** (avg 2.29/block ⇒ some blocks hold 3), slack −6.3 ns | >2-per-block packing exists under resource pressure, at 100 % DSP with zero left for multiply unit/SFU |
-| P4 (`tensor_array`, the real structure) | **DOES NOT FIT**: synthesis maps 256 mults → **128 blocks (2/block)**, fitter cannot place 16 of them (112 available) | in the array's operand structure the fitter achieves only 2-per-block; the 86-block geometry estimate is refuted in context |
+| P4 (`tensor_array`, the real structure, pre-`keep`-fix) | **DOES NOT FIT**: synthesis maps 256 mults → **128 blocks (2/block)**, fitter cannot place 16 of them (112 available) | in the array's operand structure the fitter achieves only 2-per-block; the 86-block geometry estimate is refuted in context |
 
 **Bisection (2026-07-30, `rtl/synth/probes/pe_pack/`): the 32-bit adder on
 the product is what blocks 3-packing.** The pe_pack probe reproduces the
@@ -135,39 +135,44 @@ other DSP consumers exist).
 **RESOLVED 2026-07-30 — the fix is a `(* keep *)` synthesis barrier on
 `prim_mult8_s`'s product wire**, preventing the downstream add from fusing
 into the DSP cell (verified first on the pe_pack full-structure probe:
-fits 112/112 where it previously left 32 cells unplaceable). **Final
-`tensor_array` fit (Quartus Prime Lite 24.1std, 5CSEBA6U23I7, fitter
-Successful): 112/112 DSP, 0 M10K, 7,986 ALMs, 19,848 registers** (matches
-the ~20 K FF geometry inventory), worst setup slack **−4.98 ns** against
-the 6.667 ns SDC ⇒ ≈86 MHz at the slow corner. Two standing caveats:
+fits 112/112 where it previously left 32 cells unplaceable). That
+combinational-MAC array fit (Quartus Prime Lite 24.1std, 5CSEBA6U23I7,
+fitter Successful): 112/112 DSP, 0 M10K, 7,986 ALMs, 19,848 registers,
+worst setup slack **−4.98 ns** against the 6.667 ns SDC ⇒ ≈86 MHz at the
+slow corner — 150 MHz was waived at that point (user decision 2026-07-30).
+
+**The recovery recipe was then fit-proven and ADOPTED MAINLINE the same
+day.** DSP input registers + DSP output register (`prim_mult8_s_p2`, both
+free inside the block) + one fabric product re-register before the 32-bit
+add (`tensor_pe.sv`'s `prod_r_q`) close timing at **+0.338 ns worst-corner
+setup slack (all four corners met, hold included)**. The 2-stage variant
+(no fabric re-register) measured −0.243 ns (≈145 MHz): the DSP→LAB product
+route (~2.7 ns worst under 3-per-block sharing) plus ~1.0 ns DSP-vs-LAB
+clock skew and the carry chain do not fit one cycle, and fitter effort does
+not reliably recover it (−0.400 at HIGH PERFORMANCE EFFORT). Cost of the
+3-stage form: +~4.1 K registers, +~1.0 K ALMs, and P=3 cycles of tile
+latency (completion S+48 → S+51, entry→commit 32 → 35; cadence/throughput
+unchanged — the pipeline is feed-forward, the 1-cycle psum row hop is
+untouched, verified against the sim oracle TB at kLat=35). The S+48
+renegotiation completed 2026-07-30 (spec §4.6.1 and the sim's
+`TensorUnit::compute_completion()` pin entry→commit 35 / tile completion
+S+51 via the new `tensor_mac_pipeline_depth` config knob), which unblocked
+adoption; the 3-stage pipeline (`prim_mult8_s_p2` + `prod_r_q`) then landed
+in the shipped `rtl/core/tensor_pe.sv`/`tensor_array.sv` the same day and
+was fit-CONFIRMED directly on the shipped unit (P4, not just the
+now-retired synthesis-only probe copy): **112/112 DSP, 0 M10K, 8,576 ALMs,
+26,138 registers, worst setup slack +0.338 ns ⇒ 150 MHz CLOSED** at all
+four corners. `tensor_array/expected.json` now asserts
+`worst_setup_slack_ns >= 0`. Two standing caveats:
 
 - The fitter packs *just enough to fit* — 112/112 today means **zero DSP
   headroom for the scalar multiply unit (~16 blocks) and SFU lanes** until
   those exist and add pressure; the 3-pack capacity (floor 86 blocks) is
   proven, so the expectation is the fitter compresses the array further
   when they land — to be re-confirmed by a combined fit at that point.
-- **150 MHz is waived (user decision 2026-07-30)** for the shipped
-  combinational-MAC array: probes record slack but do not assert it.
-  **The recovery recipe is now fit-proven** (2026-07-30, the
-  `rtl/synth/probes/array_pipe/` probe — a synthesis-only copy of the
-  array with a 3-stage MAC pipeline): DSP input registers + DSP output
-  register (`prim_mult8_s_p2`, both free inside the block) + one fabric
-  product re-register before the 32-bit add close timing at **+0.338 ns
-  worst-corner setup slack (all four corners met, hold included)** at
-  112/112 DSP / 0 M10K / 8,576 ALMs / 26,138 registers. The 2-stage
-  variant (no fabric re-register) measures −0.243 ns (≈145 MHz): the
-  DSP→LAB product route (~2.7 ns worst under 3-per-block sharing) plus
-  ~1.0 ns DSP-vs-LAB clock skew and the carry chain do not fit one cycle,
-  and fitter effort does not reliably recover it (−0.400 at HIGH
-  PERFORMANCE EFFORT). Cost of the 3-stage form: +~4.1 K registers,
-  +~1.0 K ALMs, and P=3 cycles of tile latency (completion S+48 → S+51,
-  entry→commit 32 → 35; cadence/throughput unchanged — the pipeline is
-  feed-forward, the 1-cycle psum row hop is untouched, verified against
-  the sim oracle TB at kLat=35). Adopting it in the shipped array changes
-  the RTL-truth timing constants. The S+48 renegotiation is now COMPLETE
-  (2026-07-30): spec §4.6.1 and the sim's `TensorUnit::compute_completion()`
-  pin entry→commit 35 / tile completion S+51 via the new
-  `tensor_mac_pipeline_depth` config knob, so adoption is unblocked.
+- The historical combinational-MAC numbers above (7,986 ALM / 19,848
+  registers / −4.98 ns) no longer describe the shipped array; they are kept
+  as the pre-pipeline baseline for comparison.
 
 A second synthesis trap was caught and fixed by the same fit sequence:
 Quartus's auto shift-register replacement converted the deeper

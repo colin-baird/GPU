@@ -3,12 +3,26 @@
 // carries the unit-level timing note).
 //
 // PE(k,j) holds B[k][j] in two slots (the spec's double-buffered weights).
-// It consumes the west-edge activation combinationally, forwards it east one
-// hop per cycle, adds its product into the north partial sum, and forwards
-// the sum south. The tile-boundary token travels with the activation
-// wavefront; the PE toggles its read slot as the token passes (the spec's
-// "diagonal wavefront" flip), with the token's own cycle already reading the
-// new slot.
+// It consumes the west-edge activation, forwards it east one hop per cycle,
+// adds its product into the north partial sum, and forwards the sum south.
+// The tile-boundary token travels with the activation wavefront; the PE
+// toggles its read slot as the token passes (the spec's "diagonal wavefront"
+// flip), with the token's own cycle already reading the new slot.
+//
+// The multiply is a 3-stage pipeline (spec §4.6.1's `tensor_mac_pipeline_depth
+// = 3`), fit-proven 2026-07-30 (rtl/synth/probes/tensor_array/, formerly
+// array_pipe): prim_mult8_s_p2's DSP input/output registers plus a fabric
+// product re-register (prod_r_q) placed next to the adder. The 2-stage form
+// alone missed the slow-corner SDC by -0.243 ns (DSP out-reg -> ~2.7 ns route
+// to a far-placed adder LAB + ~1.0 ns DSP-vs-LAB clock skew + the 32-bit
+// carry chain, all in one cycle); the third stage splits the route+skew
+// penalty from the carry chain and closes all four corners at +0.338 ns. Per-PE
+// product latency act_in -> psum_q is 4 cycles (was 1 pre-pipeline). Row
+// alignment is automatic: every PE carries the same pipe depth, so row k+1's
+// product is ready exactly when row k's psum_q commits (both shift by the
+// same depth) — no re-skew, no psum delay registers. The only architectural
+// constant this moves is tile completion, S+48 -> S+51 (tensor_array.sv).
+//
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement in any form survives the
 // yosys default frontend (rtl_coding_standard.md § Imports, pinned
@@ -69,17 +83,34 @@ module tensor_pe (
         end
     end
 
+    // 2-stage pipelined multiply: mux -> operand regs -> mult -> product reg
+    // (prim_mult8_s_p2's DSP input/output register banks).
     logic signed [2*ACT_W-1:0] prod;
+    prim_mult8_s_p2 u_mult (
+        .clk(clk),
+        .en (tick_en),
+        .a  (act_in),
+        .b  (w_slot_q[rd_sel]),
+        .p  (prod)
+    );
+
+    // Stage 3: fabric product re-register between the DSP output register
+    // and the adder (isolates the DSP-to-LAB route + clock skew from the
+    // 32-bit carry chain — see the module header for the measured why).
+    // no-reset: datapath, qualified by the same valid pipe as the hop
+    // registers below.
+    logic signed [2*ACT_W-1:0] prod_r_q;
+    always_ff @(posedge clk) begin
+        if (tick_en) begin
+            prod_r_q <= prod;
+        end
+    end
+
     // Sign-extension via replication + $signed(): the portable spelling —
     // apostrophe size casts are not in the verified multi-frontend subset
     // (Quartus Lite is a consumer).
     logic signed [ACC_W-1:0] prod_ext;
-    assign prod_ext = $signed({{(ACC_W - 2*ACT_W){prod[2*ACT_W-1]}}, prod});
-    prim_mult8_s u_mult (
-        .a(act_in),
-        .b(w_slot_q[rd_sel]),
-        .p(prod)
-    );
+    assign prod_ext = $signed({{(ACC_W - 2*ACT_W){prod_r_q[2*ACT_W-1]}}, prod_r_q});
 
     // no-reset: hop registers are datapath qualified by the same valid pipe.
     // The add is a plain fabric adder (the prim rule covers only multiplies

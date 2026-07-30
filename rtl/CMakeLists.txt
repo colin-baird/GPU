@@ -56,8 +56,6 @@ if(BUILD_TESTS)
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
                  FLIST synth_probe_pe_pack.f)
-    add_rtl_unit(NAME synth_probe_array_pipe TOP synth_probe_tensor_array_pipe
-                 FLIST synth_probe_array_pipe.f)
 endif()
 
 # ---- Verilated unit TBs (L1) ----------------------------------------------
@@ -116,28 +114,6 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_tensor_array_x${xmode} COMMAND ${_tb})
-        endforeach()
-
-        # array_pipe probe copy: the SAME oracle TB (schedules, stalls,
-        # randoms) gates the pipelined EXPERIMENT array at its deeper
-        # latency — dataflow proof for the timing-recovery probe. No SVA
-        # (the bind files target the shipped tensor_array by name).
-        rtl_read_filelist(ARRAY_PIPE_FILES synth_probe_array_pipe.f)
-        foreach(xmode IN ITEMS 0 unique)
-            set(_tb tb_rtl_array_pipe_x${xmode})
-            add_executable(${_tb} tb/tensor_array/tb_tensor_array.cpp)
-            target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
-            target_compile_definitions(${_tb} PRIVATE
-                TB_DUT_HEADER="Vsynth_probe_tensor_array_pipe.h"
-                TB_DUT_CLASS=Vsynth_probe_tensor_array_pipe
-                TB_MAC_PIPE=3)
-            verilate(${_tb}
-                     SOURCES ${ARRAY_PIPE_FILES}
-                     TOP_MODULE synth_probe_tensor_array_pipe
-                     PREFIX Vsynth_probe_tensor_array_pipe
-                     VERILATOR_ARGS -Wall --assert
-                                    --x-assign ${xmode} --x-initial ${xmode})
-            add_test(NAME rtl_tb_array_pipe_x${xmode} COMMAND ${_tb})
         endforeach()
     endif()
 endif()

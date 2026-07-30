@@ -20,7 +20,11 @@ module tensor_array_sva
     input logic [TENSOR_OUT_ROW_BITS-1:0] out_row_data_q
 );
 
-    localparam int LAT = 2 * TENSOR_ARRAY_DIM;
+    // Independent re-implementation of tensor_array's LAT: 2*DIM hop
+    // registers + the 3-stage MAC pipeline in every tensor_pe (see
+    // tensor_pe.sv / tensor_array.sv timing notes). Deliberately not derived
+    // from the DUT's own localparam.
+    localparam int LAT = 2 * TENSOR_ARRAY_DIM + 3;
 
     // Boundary-contract assumptions, asserted against the driver: once a
     // 16-beat run starts, it is contiguous on accepted (non-stall) cycles.

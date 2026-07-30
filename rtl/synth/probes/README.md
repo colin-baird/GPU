@@ -15,8 +15,7 @@ guarantee. A submitted-but-unharvested (or unsubmittable) job gets a
 | P1 | `synth_probe_mult_pack` N=3 | `rtl-mult-pack-n3` | `expected_n3.json`: DSP == 1 | does the fitter pack 3 independent signed 8x8 mults per variable-precision DSP block (the fpga_resource_budget.md assumption)? DSP==2 means 18x18-half packing only; DSP==3 means none. |
 | P2 | N=48 | `rtl-mult-pack-n48` | `expected_n48.json`: DSP == 16 | packing holds at scale, no fabric spill |
 | P3 | N=256 | `rtl-mult-pack-n256` | `expected_n256.json`: DSP == 86 | the full array's multiplier population |
-| P4 | `tensor_array` | `rtl-tensor-array` | `tensor_array/expected.json`: DSP <= 112 (expect 86), M10K == 0, setup slack >= 0 | in-context DSP count, the ALM truth for the 256 fabric adders + ~20K FF, Fmax at 150 MHz |
-| P5 | `synth_probe_tensor_array_pipe` | `rtl-array-pipe` | `array_pipe/expected.json`: DSP <= 112, M10K == 0, setup slack >= 0 | does the 3-stage MAC pipeline (prim_mult8_s_p2 DSP in/out registers + fabric product re-register) close 150 MHz with 3x9x9 packing preserved? |
+| P4 | `tensor_array` | `rtl-tensor-array` | `tensor_array/expected.json`: DSP <= 112 (expect 86), M10K == 0, setup slack >= 0 | in-context DSP count, the ALM truth for the 256 fabric adders + ~20K FF, Fmax at 150 MHz with the 3-stage MAC pipeline (prim_mult8_s_p2 DSP in/out registers + fabric product re-register) adopted mainline |
 
 ## Flow
 
@@ -63,17 +62,21 @@ then passed (112 DSP / 0 M10K / 7,986 ALM / slack −4.98 ns) after a
 second fix: `pipe_delay` pins its delay lines to fabric FFs
 (`AUTO_SHIFT_REGISTER_RECOGNITION OFF`) because auto shift-register
 replacement had inferred 15 M10K of `altshift_taps` RAM — a rule-2
-violation. Timing (slack) is not asserted by any expected.json — the
-150 MHz target is waived for now (user decision 2026-07-30); the
-harvested slack number still gets recorded.
+violation. At that point timing (slack) was not asserted by any
+expected.json and 150 MHz was waived (user decision 2026-07-30); those
+`prim_mult8_s`/combinational-MAC numbers are now superseded — see
+"MAC pipeline timing recovery" below, whose 3-stage pipeline is adopted
+mainline and whose `tensor_array/expected.json` now asserts
+`worst_setup_slack_ns >= 0`.
 
-## array_pipe timing recovery (2026-07-30 findings)
+## MAC pipeline timing recovery (2026-07-30 findings, adopted mainline)
 
 The tensor_array path report (report_paths.tcl) showed 100% of the worst
 5000 pairs ending at psum_q: the single-cycle slot-mux -> shared-DSP
 multiply -> 32-bit fabric add path (11.3 ns at slow -40C; -4.98 ns slack).
-`array_pipe/` is a synthesis-only copy of the real array with a pipelined
-PE, iterated against fits:
+A synthesis-only copy of the real array with a pipelined PE (formerly
+`array_pipe/`, since retired — folded into the mainline P4 probe below) was
+iterated against fits:
 
 - **2-stage** (prim_mult8_s_p2: DSP input + output registers): -0.243 ns
   (~145 MHz), 112/112 DSP, 0 M10K — packing survives registered DSP I/O,
@@ -91,9 +94,11 @@ PE, iterated against fits:
 Latency: P=3 pipeline is feed-forward (the 1-cycle psum row hop is
 untouched), so the constants shift rigidly: entry->commit 32 -> 35, tile
 completion S+48 -> S+51, cadence 16 and throughput unchanged. PROVEN by
-running the tensor_array oracle TB against the pipelined copy at kLat=35
-(rtl_tb_array_pipe_x0/xunique — same schedules, stall storms, randoms).
-The S+48/S+33 sim/spec renegotiation is COMPLETE (2026-07-30): spec sec
-4.6.1 and the sim now pin entry->commit 35 / tile completion S+51, matching
-this probe. Adoption of the pipelined PE into the shipped array is therefore
-UNBLOCKED and is the remaining RTL-side step.
+running the tensor_array oracle TB against the pipelined probe copy at
+kLat=35 (same schedules, stall storms, randoms as the shipped-array TB).
+The S+48/S+33 sim/spec renegotiation completed 2026-07-30 (spec sec 4.6.1
+and the sim pin entry->commit 35 / tile completion S+51), and the 3-stage
+pipeline was then **adopted into the shipped `tensor_pe.sv`/`tensor_array.sv`
+mainline** the same day: the probe copy is retired (it is now a literal
+duplicate of the real unit) and P4 above carries the timing assertion
+going forward.

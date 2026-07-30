@@ -941,10 +941,10 @@ following cycle, `C + 2`; its own unit-accept (2-operand ALU op, P2) is
 `C + 2 + 2 = C + 4`.
 
 **Concrete instantiation** (`{TMMA_LO; TWAIT; ADDI; ECALL}`, single warp,
-clean launch): `C = 44` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
+clean launch): `C = 62` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
 nor enter the tensor FIFO, so they perturb neither the preceding `TMMA`'s
 staging fill nor its array schedule). The `ADDI`'s stamped
-`issue_cycle = 48 = C+4`.
+`issue_cycle = 66 = C+4`.
 
 **Observable:** the first independent instruction after `TWAIT` has stamped
 `issue_cycle == completion + 4`. (Directly corroborates the dedicated tensor
@@ -981,7 +981,7 @@ Three separate claims, all from §5.7/§4.6.1:
 3. **Release lands before the stream, not after it.** Because the array is
    fed from the staging buffer, ownership ends at fill end — which by E1's
    start gate is the cycle the weight stream *begins*. The whole
-   `[S, S+33]` array + drain interval therefore runs with the scratchpad read
+   `[S, S+51]` array + drain interval therefore runs with the scratchpad read
    ports free, and a queued `SHLD` waits at most one fill window rather than
    a tile period: §5.7's "`SHLD` starvation under a tensor stream is
    therefore **no longer a characteristic of the design**". Consecutive fills
@@ -991,8 +991,8 @@ Three separate claims, all from §5.7/§4.6.1:
 **Concrete instantiation** (single `TMMA` from idle, `T = 3`): `X = A = 5`
 (E1) → grant committed `6` → fill fetches `7..10` → release `11`, the same
 cycle the weight stream starts → weight `11..26`, activation `12..27` →
-completion `44` (E1). Ownership is held for exactly **5** cycles (`6..10`),
-against a 33-cycle array latency and a 16-cycle steady-state tile period —
+completion `62` (E1). Ownership is held for exactly **5** cycles (`6..10`),
+against a 51-cycle array latency and a 16-cycle steady-state tile period —
 where the pre-buffer design held it for the whole `array_dim + 1 = 17`-cycle
 stream window.
 

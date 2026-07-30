@@ -19,7 +19,7 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 quartus-vm 'quartus_sh --version' >/de
 
 ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/tensor_pkg.sv" \
-         "${RTL_DIR}/prim/prim_mult8_s.sv" \
+         "${RTL_DIR}/prim/prim_mult8_s_p2.sv" \
          "${RTL_DIR}/common/pipe_delay.sv" \
          "${RTL_DIR}/core/tensor_pe.sv" \
          "${RTL_DIR}/core/tensor_array.sv" \

@@ -3,20 +3,18 @@
 // PE-to-PE across columns, partial sums hop down rows, nearest-neighbor
 // links only.
 //
-// TIMING (renegotiated 2026-07-30 — sim and spec now MATCH this unit; the
-// former S+48-vs-S+33 DIVERGENCE note is retired): this is the standard
-// systolic dataflow — activation-row entry to output-row commit is
-// 2*DIM = 32 cycles here, and a tile completes at S + 3*DIM = S+48 (S =
-// weight stream start). The shipped machine additionally carries the
-// fit-proven 3-stage MAC pipeline (prim_mult8_s_p2 + fabric product
-// re-register), a rigid +3 feed-forward shift, so the ARCHITECTURAL numbers
-// pinned in spec §4.6.1 and modelled by the sim's
-// TensorUnit::compute_completion() are entry->commit = 35 and tile
-// completion = S+51. This module is the unpipelined baseline (LAT = 2*DIM);
-// the pipelined form lives in rtl/synth/probes/array_pipe/ pending adoption
-// into the shipped datapath.
-// Steady-state throughput is unaffected by any of it: 16-cycle tile
-// cadence, bubble-free back-to-back via the double-buffered weights.
+// TIMING (renegotiated 2026-07-30, adopted 2026-07-30 — sim and spec MATCH
+// this unit; the former S+48-vs-S+33 DIVERGENCE note is retired): the
+// standard systolic traversal costs 2*DIM = 32 cycles of hop registers, plus
+// the fit-proven 3-stage MAC pipeline in every tensor_pe (prim_mult8_s_p2 +
+// a fabric product re-register — a rigid +3 feed-forward shift, not a
+// per-row compounding one; see tensor_pe.sv). Activation-row entry to
+// output-row commit is therefore LAT = 2*DIM + 3 = 35 cycles, and a tile
+// completes at S + DIM + LAT = S+51 (S = weight stream start) — exactly the
+// architectural numbers pinned in spec §4.6.1 and modelled by the sim's
+// TensorUnit::compute_completion().
+// Steady-state throughput is unaffected: 16-cycle tile cadence, bubble-free
+// back-to-back via the double-buffered weights.
 //
 // Boundary contract (the future tensor orchestrator drives this):
 //   - Weight beats: runs of exactly DIM consecutive valid cycles, rows
@@ -61,10 +59,13 @@ module tensor_array (
     input  logic                                       stall
 );
 
-    localparam int DIM   = tensor_pkg::TENSOR_ARRAY_DIM;
-    localparam int ACT_W = tensor_pkg::TENSOR_ACT_W;
-    localparam int ACC_W = tensor_pkg::TENSOR_ACC_W;
-    localparam int LAT   = 2 * DIM;  // activation entry -> commit
+    localparam int DIM      = tensor_pkg::TENSOR_ARRAY_DIM;
+    localparam int ACT_W    = tensor_pkg::TENSOR_ACT_W;
+    localparam int ACC_W    = tensor_pkg::TENSOR_ACC_W;
+    // tensor_pe's 3-stage MAC pipeline (prim_mult8_s_p2 + fabric product
+    // re-register); see the module header timing note.
+    localparam int MAC_PIPE = 3;
+    localparam int LAT      = 2 * DIM + MAC_PIPE;  // activation entry -> commit
 
     logic tick_en;
     assign tick_en = !stall;

@@ -2,11 +2,10 @@
 //
 // Oracle: the sim functional model's execute_tmma_tile() (the golden tile
 // math). Timing reference: the RTL-truth constants of the standard
-// column-flow dataflow — activation-row entry -> output-row commit is
-// exactly 2*DIM = 32 cycles, so a tile started at S commits rows S+33..S+48.
-// NOTE the deliberate divergence recorded in tensor_array.sv: the perf
-// sim's occupancy model still pins S+33 tile completion; it is NOT the
-// reference here and nothing in this TB reads the timing model.
+// column-flow dataflow plus the 3-stage MAC pipeline (tensor_pe.sv) —
+// activation-row entry -> output-row commit is exactly 2*DIM + 3 = 35
+// cycles, so a tile started at S commits rows S+36..S+51 (spec §4.6.1,
+// sim TensorUnit::compute_completion() — both match this unit).
 //
 // Method: every test builds a logical-cycle schedule (weight beats,
 // activation beats) plus the expected per-cycle output stream, then runs it
@@ -14,20 +13,7 @@
 // freeze the schedule (the producer contract) and must hold all outputs.
 #include "catch.hpp"
 
-// DUT selection: by default this TB drives the shipped tensor_array; the
-// CMake target for the synth/probes/array_pipe pipelined EXPERIMENT copy
-// overrides all three macros (same ports, same boundary contract, deeper
-// MAC pipe) so the identical schedules and oracle gate both.
-#ifndef TB_DUT_HEADER
-#define TB_DUT_HEADER "Vtensor_array.h"
-#endif
-#ifndef TB_DUT_CLASS
-#define TB_DUT_CLASS Vtensor_array
-#endif
-#ifndef TB_MAC_PIPE
-#define TB_MAC_PIPE 0
-#endif
-#include TB_DUT_HEADER
+#include "Vtensor_array.h"
 #include "verilated.h"
 
 #include "gpu_sim/functional/alu.h"
@@ -42,7 +28,8 @@
 namespace {
 
 constexpr int kDim = static_cast<int>(gpu_sim::TENSOR_ARRAY_DIM); // 16
-constexpr int kLat = 2 * kDim + TB_MAC_PIPE;                      // entry -> commit
+constexpr int kMacPipe = 3;             // tensor_pe.sv's 3-stage MAC pipeline
+constexpr int kLat = 2 * kDim + kMacPipe;                         // entry -> commit
 
 using Tile8 = std::array<std::array<int8_t, gpu_sim::TENSOR_ARRAY_DIM>,
                          gpu_sim::TENSOR_ARRAY_DIM>;
@@ -112,7 +99,7 @@ Tile8 identity_tile() {
 }
 
 struct ArrayTb {
-    TB_DUT_CLASS dut;
+    Vtensor_array dut;
     uint64_t lc = 0; // logical (accepted) cycle count since reset release
 
     ArrayTb() {
@@ -215,12 +202,12 @@ struct ArrayTb {
 
 } // namespace
 
-TEST_CASE("TensorArray: single tile from idle commits rows at exactly entry+32",
+TEST_CASE("TensorArray: single tile from idle commits rows at exactly entry+35",
           "[rtl][tensor]") {
     std::mt19937 rng(1);
     ArrayTb tb;
     // Weight beats 0..15, activation beats 1..16 -> rows valid exactly at
-    // logical cycles 33..48 (the run() model enforces valid-low elsewhere).
+    // logical cycles 36..51 (the run() model enforces valid-low elsewhere).
     tb.run({{0, random_tile(rng), random_tile(rng)}}, 0.0, 0);
 }
 
@@ -232,7 +219,7 @@ TEST_CASE("TensorArray: back-to-back tiles sustain the 16-cycle cadence",
     for (int n = 0; n < 4; n++) {
         // Distinct tiles back-to-back: catches double-buffer slot/flip bugs
         // that identical tiles would mask. Output rows must be contiguous
-        // (valid every cycle, 33..96) — the expected map enforces both.
+        // (valid every cycle, 36..99) — the expected map enforces both.
         jobs.push_back({static_cast<uint64_t>(16 * n), random_tile(rng),
                         random_tile(rng)});
     }

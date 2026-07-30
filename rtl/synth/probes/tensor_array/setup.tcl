@@ -11,7 +11,7 @@ set_global_assignment -name DEVICE 5CSEBA6U23I7
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 set_global_assignment -name TOP_LEVEL_ENTITY tensor_array
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_pkg.sv
-set_global_assignment -name SYSTEMVERILOG_FILE prim_mult8_s.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_mult8_s_p2.sv
 set_global_assignment -name SYSTEMVERILOG_FILE pipe_delay.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_pe.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_array.sv
