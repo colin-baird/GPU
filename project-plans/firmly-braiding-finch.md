@@ -379,3 +379,85 @@ the scalar arm, the rowmax tree, and the softmax chain.
 5. Full matrix `T_cur x warps x B in {1,2,4,8,16}` incl. ragged and >96;
    then `real_b` + distinct-prompt synth (mandatory) and `real_a` (necessary,
    not sufficient); divergent branches 0.
+
+## P7 (2026-07-30) — arm selection, and the AD_WSPEC negative
+
+### There is no crossover
+
+The P6 revision predicted a T threshold. The sweep found none: the tensor arm is
+faster at **every** measured point. Scalar/tensor cycles per launch, real 12-head
+config (`attention_decode_cc_bench`, fixed backend):
+
+| nw \ T_cur | 16 | 32 | 48 | 64 | 96 | 128 | 256 | 512 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 1.66x | 1.99x | 2.38x | 2.64x | 3.10x | 3.43x | 4.20x | 4.76x |
+| 2 | 1.49x | 1.80x | 2.14x | 2.38x | 2.86x | 3.22x | 4.16x | 5.92x |
+| 4 | 1.55x | 1.83x | 2.22x | 2.48x | 2.97x | 3.38x | 4.31x | 5.00x |
+| 8 | 1.59x | 1.90x | 2.30x | 2.56x | 3.01x | 3.36x | 4.07x | 4.66x |
+
+(B = 16. The same sweep at **B = 1** lands within ~0.1x everywhere — 1.47x/2.72x/
+4.63x at T = 16/96/512, nw = 8 — confirming the M-padding waste is
+batch-independent, as the P6 revision argued.) Below the table's floor it still
+wins: at nw = 8, B = 16, T_cur = 1 the scalar arm takes 333,707 cycles against
+the tensor arm's 264,836 (**1.26x**), because the tensor arm's per-unit cost is
+dominated by fixed staging that a 1-position launch pays anyway.
+
+**Selection rule as implemented:** tensor arm ON unless forced off. Its footprint
+is flat in T (48 TMEM rows, 3,712 B SMEM per warp) and its only structural
+requirement is the Kt mirror, which the layout now always carries — so no
+validity bound survives to test against. `--no-tensor-attn` (and either
+pre-existing scalar force flag) selects the scalar oracle. This lives at the same
+resolution point as the MT16 narrow-M override.
+
+**Scoping decision (deviation, deliberate):** the flip covers the BATCHED decode
+path only. `gpt2_decode_step.h`'s B = 1 adapter stays pinned to the LOOPED arm,
+preserving its documented cycle-identity invariant. The tensor arm would win
+there too, but at B = 1 decode is matmul/weight-streaming bound (matmul 83.7% of
+the step), so the step-level gain is ~5% — not worth spending the invariant on.
+Flipping it is a separate, deliberate change.
+
+### The TMEMZ tax (found while diagnosing wspec, fixed)
+
+`TMMA` writes all 16 rows of a row-block, but M-padding means only **row 0** of
+each block is ever read — rows 1..15 are the zero-padded A rows' products. `TMEMZ`
+occupies the array, so zeroing the 15 dead rows was pure tax: **38,363 of the
+launch's 185,819 array cycles (20.6%)** at T_cur = 65. Zeroing only the live row
+(dead rows accumulate unread int32 garbage — harmless) cuts TMEMZ per unit from
+`16*groups + 32` to `groups + 2`. Measured, nw = 8, B = 16: T = 96
+380,953 -> **362,020** (-5.0%), T = 512 1,162,779 -> **1,061,762** (-8.7%),
+bit-exact, and the table above already includes it.
+
+### AD_WSPEC: reasoned negative, NOT built
+
+The stork transplant was not implemented. Four measurements say it cannot win
+here, and the last one says it cannot even be built at 8 warps:
+
+1. **The orchestrator FIFO is already saturated.** The real B = 16 launch shows
+   `fifo_full` 64,447 cycles = **17.0%** of the launch — eight ordinary warps
+   already issue tensor work faster than the array retires it. Warp
+   specialization adds issue-ahead capacity, which is not the scarce resource.
+2. **Warp parallelism is already exhausted.** Doubling 4 -> 8 warps buys only
+   **1.05x-1.13x** across the whole T range (1.11x at T = 96). Redistributing the
+   existing eight warps' work cannot buy much when adding four more buys 11%.
+   The arm is array/dependency-bound, not occupancy-bound.
+3. **The handoff granularity is wrong by two orders of magnitude.** The
+   producer/consumer boundary is one 32-position column group of ONE
+   (head, stream) unit — roughly 130 array cycles of TMMA against ~40
+   instructions of softmax, and **576 handoffs per launch** (3 groups x 192
+   units). `solely-steering-stork` amortized ONE all-warp `BARRIER` over a whole
+   64x128 SM tile.
+4. **The pipelined form does not fit TMEM.** Avoiding a ping-pong (S -> softmax
+   -> P -> ctx is a tight cycle *within* a unit) requires software-pipelining
+   across UNITS, i.e. two units resident per warp = 96 TMEM rows/warp. At 8 warps
+   that is **768 > 512 physical rows**.
+
+Recorded as a measured negative, `MM_SHADOW_EPILOG` precedent. What the wspec
+diagnostics actually bought was finding #2 above.
+
+**Remaining headroom, ranked** (real B = 16, T_cur = 65 launch, post-fix): array
+busy ~41% of the launch; the balance is `twait` (625,918 warp-cycles = ~20.7% of
+wall per warp) on the serial stage -> TMMA -> drain -> readback -> repack -> TMMA
+-> drain chain *within* a unit. The cheapest attack is a **second S accumulator
+parity** (ping-pong the 16-row S block so group g+1's TMMA overlaps group g's
+readback) — 64 TMEM rows/warp x 8 warps = exactly 512, the physical limit. Not
+attempted here.

@@ -448,25 +448,17 @@ GPU_NOINLINE void adt_set_base(uint32_t warp) {
     }
 }
 
-/* Zero the 16 base-relative S rows (re-used by every column group). */
-#define ADT_TMEMZ_S() do {                                                     \
-    gpu_tmemz(0);  gpu_tmemz(1);  gpu_tmemz(2);  gpu_tmemz(3);                 \
-    gpu_tmemz(4);  gpu_tmemz(5);  gpu_tmemz(6);  gpu_tmemz(7);                 \
-    gpu_tmemz(8);  gpu_tmemz(9);  gpu_tmemz(10); gpu_tmemz(11);                \
-    gpu_tmemz(12); gpu_tmemz(13); gpu_tmemz(14); gpu_tmemz(15);                \
-} while (0)
-
-/* Zero the two 16-row ctx accumulators (once per unit; TMMA only accumulates). */
-#define ADT_TMEMZ_CTX() do {                                                   \
-    gpu_tmemz(16); gpu_tmemz(17); gpu_tmemz(18); gpu_tmemz(19);                \
-    gpu_tmemz(20); gpu_tmemz(21); gpu_tmemz(22); gpu_tmemz(23);                \
-    gpu_tmemz(24); gpu_tmemz(25); gpu_tmemz(26); gpu_tmemz(27);                \
-    gpu_tmemz(28); gpu_tmemz(29); gpu_tmemz(30); gpu_tmemz(31);                \
-    gpu_tmemz(32); gpu_tmemz(33); gpu_tmemz(34); gpu_tmemz(35);                \
-    gpu_tmemz(36); gpu_tmemz(37); gpu_tmemz(38); gpu_tmemz(39);                \
-    gpu_tmemz(40); gpu_tmemz(41); gpu_tmemz(42); gpu_tmemz(43);                \
-    gpu_tmemz(44); gpu_tmemz(45); gpu_tmemz(46); gpu_tmemz(47);                \
-} while (0)
+/* ZERO ONLY THE LIVE ROW OF EACH ACCUMULATOR (project-plans/firmly-braiding-finch.md
+ * P7). `TMMA` writes all 16 rows of a row-block, but M-padding means only ROW 0 of
+ * each block is ever read back — rows 1..15 are the product of the A-operand's 15
+ * zero-padded rows and are discarded. `TMEMZ` is an ARRAY-OCCUPYING op, so zeroing
+ * the 15 dead rows is pure array tax: measured at T_cur=65 it was 38,363 of the
+ * launch's 185,819 array cycles (20.6%). Zeroing only the live row leaves the dead
+ * rows accumulating unread garbage across groups and units, which is harmless
+ * (int32 wrapping, never read) and cuts TMEMZ per unit from 16*groups + 32 to
+ * groups + 2 — a 16x reduction in the tax. */
+#define ADT_TMEMZ_S()   do { gpu_tmemz(0); } while (0)
+#define ADT_TMEMZ_CTX() do { gpu_tmemz(ADT_TMEM_CTX_LO); gpu_tmemz(ADT_TMEM_CTX_HI); } while (0)
 
 /* Stage one column group's 2-t-tile run of an ALREADY-SWIZZLED tile-major cache
  * block into this warp's slot: ONE flat LINEAR descriptor, no amplification.

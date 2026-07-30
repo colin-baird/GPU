@@ -293,6 +293,14 @@ if(_gpt2_dbatch_ok)
              COMMAND gpt2_decode_batch_cc_bench --batch 4 --tensor-attention)
     add_test(NAME gpt2_decode_batch_synth_tensor_w2
              COMMAND gpt2_decode_batch_cc_bench --num-warps=2 --tensor-attention)
+    # P7 made the tensor arm the DEFAULT (no crossover: it wins at every measured
+    # T and warp count). These pin the SCALAR oracle under CI via the permanent
+    # --no-tensor-attn flag, so the arm that every bit-exactness claim is checked
+    # against cannot rot.
+    add_test(NAME gpt2_decode_batch_synth_no_tensor
+             COMMAND gpt2_decode_batch_cc_bench --no-tensor-attn)
+    add_test(NAME gpt2_decode_batch_synth_no_tensor_b4
+             COMMAND gpt2_decode_batch_cc_bench --batch 4 --no-tensor-attn)
 
     # PREFILL-MEMOIZATION gates. The real gates' B=16 run replicates one prompt's
     # post-prefill KV cache across streams instead of prefilling 16 times, so the
@@ -324,12 +332,14 @@ if(_gpt2_dbatch_ok)
     # streams' KV caches genuinely differ); real_a is necessary but NOT
     # sufficient for an attention-arm change, because its 16 identical prompts
     # give 16 identical caches. See the plan's § "P6 revision".
-    add_test(NAME gpt2_decode_batch_real_a_tensor COMMAND gpt2_decode_batch_cc_bench --real
-             --batch 16 --steps 2 --tensor-attention --artifacts-dir=${_gpt2_artifacts_dir})
-    add_test(NAME gpt2_decode_batch_real_b_tensor COMMAND gpt2_decode_batch_cc_bench --real
-             --batch 2 --steps 2 --tensor-attention --artifacts-dir=${_gpt2_artifacts_dir})
+    # Since P7 the two gates above run the DEFAULT selection, which is the tensor
+    # arm. These two pin the SCALAR oracle on the same real shapes.
+    add_test(NAME gpt2_decode_batch_real_a_scalar COMMAND gpt2_decode_batch_cc_bench --real
+             --batch 16 --steps 2 --no-tensor-attn --artifacts-dir=${_gpt2_artifacts_dir})
+    add_test(NAME gpt2_decode_batch_real_b_scalar COMMAND gpt2_decode_batch_cc_bench --real
+             --batch 2 --steps 2 --no-tensor-attn --artifacts-dir=${_gpt2_artifacts_dir})
     set_tests_properties(gpt2_decode_batch_real_a gpt2_decode_batch_real_b
-                         gpt2_decode_batch_real_a_tensor gpt2_decode_batch_real_b_tensor
+                         gpt2_decode_batch_real_a_scalar gpt2_decode_batch_real_b_scalar
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
 

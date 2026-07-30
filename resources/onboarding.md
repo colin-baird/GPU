@@ -86,9 +86,11 @@ tests/                     Workload benchmarks and ISA compliance
                               and BATCHED LOCKSTEP decode of B streams (gpt2_decode_batch_cc_bench,
                               --batch B / --steps N / --prefill-each / --dup-prompts,
                               --looped-attention / --batched-attention /
-                              --tensor-attention A/B arms; the tensor arm is the
-                              M-padded TMMA form, default-off, 2.46x on the
-                              attention class at the real B=16 shape),
+                              --tensor-attention / --no-tensor-attn arms; the
+                              M-padded TMMA tensor arm is the DEFAULT since P7
+                              (no crossover -- it wins at every T and warp count;
+                              2.59x on the attention class at the real B=16
+                              shape), --no-tensor-attn forces the scalar oracle),
                               plus gpt2_generate_cc_bench: greedy completion of an ARBITRARY
                               prompt (int32 ids in, ids + cycle split out; 1..1024 prompt
                               tokens and a runtime KV depth, both bounded by the 512 MiB map

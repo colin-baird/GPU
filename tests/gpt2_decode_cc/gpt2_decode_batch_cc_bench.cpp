@@ -172,6 +172,8 @@ struct BatchOptions {
     // opt-in only -- the default arm flip is P7. Supersedes the other two when
     // set. Its gates are the SAME real/synth gates, re-run on this arm.
     bool tensor_attention = false;
+    // The permanent oracle flag: force the SCALAR arm everywhere.
+    bool no_tensor_attn = false;
 };
 
 // Resolve the attention arm for a batch size. SHAPE-AWARE DEFAULT, mirroring
@@ -180,6 +182,21 @@ struct BatchOptions {
 // (head, stream) waves, so it needs B >= 2 to have anything to remove. At B = 1
 // the two arms do identical work and the looped arm runs the unmodified
 // single-stream ELF, which keeps the shipped batch-1 decode path byte-identical.
+// Resolve the TENSOR arm (project-plans/firmly-braiding-finch.md P7). The P7
+// crossover sweep found NO crossover: the M-padded TMMA form is faster than the
+// scalar arm at every measured point -- T_cur 1..512 x warp counts 1/2/4/8, at
+// both B = 1 and B = 16 (1.26x at T = 1, 1.53x at T = 16, 2.86x at T = 96,
+// 4.26x at T = 512; ratios within ~0.1x between B = 1 and B = 16, confirming the
+// M-padding waste is batch-independent). Its footprint is flat in T (48 TMEM
+// rows and 3,712 B of SMEM per warp) and its only structural requirement is the
+// Kt mirror block, which the cache layout now always carries -- so there is no
+// validity bound left to test and the rule is simply "on unless forced off".
+// --no-tensor-attn (or either scalar-arm force flag) drops back to the oracle.
+bool use_tensor_attention(const BatchOptions& bo) {
+    if (bo.no_tensor_attn || bo.looped_attention || bo.batched_attention) return false;
+    return true;
+}
+
 bool use_batched_attention(const BatchOptions& bo, uint32_t batch) {
     if (bo.looped_attention) return false;
     if (bo.batched_attention) return true;
@@ -197,6 +214,8 @@ BatchOptions extract_batch_options(int& argc, char* argv[]) {
             bo.batched_attention = true;
         } else if (a == "--tensor-attention") {
             bo.tensor_attention = true;
+        } else if (a == "--no-tensor-attn") {
+            bo.no_tensor_attn = true;
         } else if (a == "--batch" && i + 1 < argc) {
             bo.batch = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
         } else if (a.rfind("--batch=", 0) == 0) {
@@ -487,7 +506,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
         std::cout << "gpt2_decode_batch (real weights): num_warps=" << opt.num_warps
                   << " backend=" << opt.memory_backend << " batch=" << B << " steps=" << steps
                   << (bo.prefill_each ? " prefill-each" : " prefill-memoized")
-                  << " attention=" << (bo.tensor_attention ? "tensor" : use_batched_attention(bo, B) ? "batched" : "looped")
+                  << " attention=" << (use_tensor_attention(bo) ? "tensor" : use_batched_attention(bo, B) ? "batched" : "looped")
                   << "\n";
         std::cout << "  gates: A (identical prompts vs decode golden)"
                   << (gate_b ? " + B (stream 1 = study prompt rotated by 32, stream-vs-solo)" : "")
@@ -505,7 +524,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
                        ATTENTION_DECODE_BATCH_ELF,
                        batched_attn,
                        ATTENTION_DECODE_TENSOR_ELF,
-                       bo.tensor_attention,
+                       use_tensor_attention(bo),
                        rows};
 
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
@@ -763,7 +782,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                        ATTENTION_DECODE_BATCH_SYNTH_ELF,
                        batched_attn,
                        ATTENTION_DECODE_TENSOR_SYNTH_ELF,
-                       bo.tensor_attention,
+                       use_tensor_attention(bo),
                        rows};
 
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
