@@ -56,6 +56,7 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME fifo_ram TOP fifo_ram FLIST fifo_ram.f)
     add_rtl_unit(NAME tensor_array TOP tensor_array FLIST tensor_array.f)
     add_rtl_unit(NAME tensor_mem TOP tensor_mem FLIST tensor_mem.f)
+    add_rtl_unit(NAME tensor_cmd_fe TOP tensor_cmd_fe FLIST tensor_cmd_fe.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -64,6 +65,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_ram_sdp.f)
     add_rtl_unit(NAME synth_probe_fifo_ram TOP synth_probe_fifo_ram
                  FLIST synth_probe_fifo_ram.f)
+    add_rtl_unit(NAME synth_probe_tensor_cmd_fe TOP synth_probe_tensor_cmd_fe
+                 FLIST synth_probe_tensor_cmd_fe.f)
 endif()
 
 # ---- Verilated unit TBs (L1) ----------------------------------------------
@@ -236,6 +239,109 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_tensor_mem_x${xmode} COMMAND ${_tb})
         endforeach()
+
+        # tensor_cmd_fe: the orchestrator's command front-end, checked against
+        # its port contract restated as two queues (tb/tensor_cmd_fe/) plus its
+        # bound SVA and the two sub-FIFOs' own bound checkers. Two
+        # parameterizations as separate Verilated models -- the shipped
+        # defaults, and a non-power-of-two arrival queue at the minimum
+        # in-flight depth so both capacity boundaries are reached in a handful
+        # of cycles -- crossed with the rule-5 X-discipline double-run.
+        rtl_read_filelist(TENSOR_CMD_FE_FILES tensor_cmd_fe.f)
+        set(CMDFE_SFX      d128i8 d5i4)
+        set(CMDFE_DEPTH    128    5)
+        set(CMDFE_INFLIGHT 8      4)
+        list(LENGTH CMDFE_SFX _cmdfe_n)
+        math(EXPR _cmdfe_last "${_cmdfe_n} - 1")
+        set(CMDFE_SVA
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_cmd_fe_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_cmd_fe_bind.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_ram_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_ram_bind.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_bind.sv)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_tensor_cmd_fe_x${xmode})
+            add_executable(${_tb} tb/tensor_cmd_fe/tb_tensor_cmd_fe.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe)
+            foreach(_i RANGE ${_cmdfe_last})
+                list(GET CMDFE_SFX ${_i} _sfx)
+                list(GET CMDFE_DEPTH ${_i} _depth)
+                list(GET CMDFE_INFLIGHT ${_i} _infl)
+                verilate(${_tb}
+                         SOURCES ${TENSOR_CMD_FE_FILES} ${CMDFE_SVA}
+                         TOP_MODULE tensor_cmd_fe
+                         PREFIX Vtensor_cmd_fe_${_sfx}
+                         VERILATOR_ARGS -Wall --assert
+                                        -GDEPTH=${_depth}
+                                        -GINFLIGHT_DEPTH=${_infl}
+                                        --x-assign ${xmode} --x-initial ${xmode})
+            endforeach()
+            add_test(NAME rtl_tb_tensor_cmd_fe_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # The L1 mutation gate. Each arm builds a deliberately broken copy of
+        # the unit (tb/tensor_cmd_fe/mutants/) against the SAME scenarios and
+        # requires the named one to FAIL -- without these, a suite that checked
+        # nothing would look exactly like a suite that checked everything. No
+        # SVA is bound in: the question is whether the scenario catches the
+        # defect, and a bound property aborting first would not answer it.
+        set(TENSOR_CMD_FE_MUT_FILES ${TENSOR_CMD_FE_FILES})
+        list(REMOVE_ITEM TENSOR_CMD_FE_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/core/tensor_cmd_fe.sv)
+        list(APPEND TENSOR_CMD_FE_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/mutants/tensor_cmd_fe_mut.sv)
+        set(CMDFE_MUTATIONS TMEMZ_FASTPATH COMP_IDENTITY_AT_TAKE COMP_NO_FREEZE
+                            COMP_REGISTERED SIZE_ON_TAKE)
+        set(CMDFE_MUT_SCENARIOS
+            "TensorCmdFe: completions leave in arrival order (mutant)"
+            "TensorCmdFe: completions leave in arrival order (mutant)"
+            "TensorCmdFe: a frozen cycle neither accepts nor retires (mutant)"
+            "TensorCmdFe: completions leave in arrival order (mutant)"
+            "TensorCmdFe: occupancy accessors span both queues (mutant)")
+        list(LENGTH CMDFE_MUTATIONS _cmdfe_mut_n)
+        math(EXPR _cmdfe_mut_last "${_cmdfe_mut_n} - 1")
+        foreach(_i RANGE ${_cmdfe_mut_last})
+            list(GET CMDFE_MUTATIONS ${_i} _mut)
+            list(GET CMDFE_MUT_SCENARIOS ${_i} _scenario)
+            string(TOLOWER ${_mut} _mut_lc)
+            set(_tb tb_rtl_tensor_cmd_fe_mut_${_mut_lc})
+            add_executable(${_tb} tb/tensor_cmd_fe/tb_tensor_cmd_fe_mutant.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe)
+            verilate(${_tb}
+                     SOURCES ${TENSOR_CMD_FE_MUT_FILES}
+                     TOP_MODULE tensor_cmd_fe_mut
+                     PREFIX Vtensor_cmd_fe_mut
+                     VERILATOR_ARGS -Wall -DMUT_${_mut}
+                                    -GDEPTH=128 -GINFLIGHT_DEPTH=8)
+            add_test(NAME rtl_tb_tensor_cmd_fe_mutate_${_mut_lc}
+                     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
+                             $<TARGET_FILE:${_tb}> ${_scenario})
+        endforeach()
+
+        # The mutants' baseline: the same copy with NO mutation define, which is
+        # behaviorally the unit. It must PASS the same scenarios -- otherwise a
+        # mutation arm's failure could be copy drift rather than the defect the
+        # arm exists to inject, and every expect-fail above would be vacuous.
+        add_executable(tb_rtl_tensor_cmd_fe_mut_baseline
+                       tb/tensor_cmd_fe/tb_tensor_cmd_fe_mutant.cpp)
+        target_link_libraries(tb_rtl_tensor_cmd_fe_mut_baseline PRIVATE catch_main)
+        target_include_directories(tb_rtl_tensor_cmd_fe_mut_baseline PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe)
+        verilate(tb_rtl_tensor_cmd_fe_mut_baseline
+                 SOURCES ${TENSOR_CMD_FE_MUT_FILES}
+                 TOP_MODULE tensor_cmd_fe_mut
+                 PREFIX Vtensor_cmd_fe_mut
+                 VERILATOR_ARGS -Wall -GDEPTH=128 -GINFLIGHT_DEPTH=8)
+        add_test(NAME rtl_tb_tensor_cmd_fe_mutant_baseline
+                 COMMAND tb_rtl_tensor_cmd_fe_mut_baseline)
 
         # tensor_array + tensor_mem cluster: the shipped array wired into TMEM
         # through the TB-only harness top, checked against the sim oracle and

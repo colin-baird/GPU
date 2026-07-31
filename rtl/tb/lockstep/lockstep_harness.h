@@ -32,11 +32,16 @@
 // prediction and a loud divergence instead of as a silently skipped check.
 //
 // Combinational expectations are compared on EVERY real cycle, frozen ones
-// included, because a combinational backward wire in this tree is a function of
-// the held inputs and not of `stall` (tensor_mem.sv's header states this for
-// `rd_stall`: the global freeze is deliberately not folded into it). A unit
-// that folded `stall` into a combinational output would have to declare that
-// output differently.
+// included, because a combinational backward wire in this tree is USUALLY a
+// function of the held inputs and not of `stall` (tensor_mem.sv's header states
+// this for `rd_stall`: the global freeze is deliberately not folded into it).
+// A unit whose combinational output DOES fold the freeze -- a decrement pulse
+// that must not fire on a frozen cycle (timing_discipline.md rows 16 and 22) --
+// declares that by supplying `Config::frozen_combinational`: the value its
+// combinational group carries on a frozen real cycle, compared there instead of
+// the reference's prediction for the logical cycle. Leaving it empty keeps the
+// held-inputs reading, so a unit that never thought about the question cannot
+// accidentally opt out of the check.
 #pragma once
 
 #include "lockstep_storms.h"
@@ -46,6 +51,7 @@
 #include <functional>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -87,6 +93,13 @@ public:
         // are the DUT's port names.
         std::vector<std::string> combinational_names;
         std::vector<std::string> registered_names;
+        // What the combinational group carries on a FROZEN real cycle, for a
+        // unit whose combinational outputs fold the global freeze. Empty (the
+        // default) means they do not: the reference's prediction is compared on
+        // frozen and unfrozen cycles alike. When supplied it must be one entry
+        // per combinational name; a DON'T CARE entry declines the check for
+        // that one signal.
+        Sample frozen_combinational;
         uint32_t seed = 0;
         Mutation mutation = Mutation::NONE;
     };
@@ -99,6 +112,13 @@ public:
           stalls_(&stalls), rng_(config_.seed) {
         comb_expect_.resize(config_.combinational_names.size());
         comb_got_.resize(config_.combinational_names.size());
+        if (!config_.frozen_combinational.empty() &&
+            config_.frozen_combinational.size() !=
+                config_.combinational_names.size()) {
+            throw std::invalid_argument(
+                "lockstep harness: frozen_combinational must have one entry per "
+                "declared combinational signal");
+        }
         reg_expect_.resize(config_.registered_names.size());
         prev_reg_expect_.resize(config_.registered_names.size());
         reg_got_.resize(config_.registered_names.size());
@@ -161,8 +181,15 @@ public:
             dut_.eval();
             if (!config_.combinational_names.empty()) {
                 callbacks_.sample_combinational(dut_, comb_got_);
+                // A freeze-folding combinational group carries its declared
+                // frozen value on a frozen cycle; the reference's prediction is
+                // for the logical cycle, which this one is not.
+                const Sample& comb_expect =
+                    (frozen && !config_.frozen_combinational.empty())
+                        ? config_.frozen_combinational
+                        : comb_expect_;
                 if (const auto divergence = compare(config_.combinational_names,
-                                                    comb_expect_, comb_got_)) {
+                                                    comb_expect, comb_got_)) {
                     return divergence;
                 }
             }

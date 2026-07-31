@@ -19,6 +19,7 @@ guarantee. A submitted-but-unharvested (or unsubmittable) job gets a
 | P5 | `synth_probe_ram_sdp` (one `prim_ram_sdp` 256x32, OUTPUT_REG=1) | `rtl-ram-sdp` | `ram_sdp/expected.json`: M10K == 1, DSP == 0, fitter Successful, setup slack >= 0 | **HARVESTED 2026-07-30: all assertions pass — 1 M10K / 0 DSP, slack +3.55 ns.** Does a 256x32 simple-dual-port array land in exactly ONE M10K at 100% fill -- not a width-paired block pair, not MLABs -- and does the block's own output register close 150 MHz? This is the per-instance unit the whole M10K audit in fpga_resource_budget.md multiplies (TMEM alone is 64 of them). |
 | P6 | `tensor_mem` | `rtl-tensor-mem` | `tensor_mem/expected.json`: M10K == 52, DSP == 0, setup slack >= 0 | **HARVESTED 2026-07-30: 52 M10K / 0 DSP, slack +0.534 ns — 150 MHz closed.** 52, not 64: the fitter packs same-control slices (identical addr/enables within a (parity, half) group) across the x40 block boundary, 13 blocks per 16-column group. Assertion re-pinned to the fit truth. Does the full TMEM unit (64 prim_ram_sdp slices at OUTPUT_REG=0 + the RMW datapath's 16 fabric INT32 adders + ~1.5K FF of fabric capture/pipe registers) hold the 64-block count and close 150 MHz? First storage-unit fit; also the first OUTPUT_REG=0 wrapper datapoint (P5 pins the OUTPUT_REG=1 form). |
 | P7 | `synth_probe_fifo_ram` (one `rtl/common/fifo_ram`, DEPTH 128 × WIDTH `tensor_pkg::TENSOR_CMD_W` = 48) | `rtl-fifo-ram` | `fifo_ram/expected.json`: M10K == 2, DSP == 0, fitter Successful, setup slack >= 0 | **HARVESTED 2026-07-31: all assertions pass — 2 M10K / 0 DSP, 106 ALM / 191 regs, slack +0.968 ns — 150 MHz closed.** Does the tensor orchestrator's command queue (`fpga_resource_budget.md` row "Tensor orchestrator FIFO") width-pair into exactly TWO M10K blocks — 48 b exceeds the block's widest x40 SDP mode, so one block cannot hold it, and three blocks or an MLAB spill would refute the ledger row — and does the show-ahead control path (read-ahead issue rule, bypass/skid admission mux, occupancy counters) close 150 MHz? Storage is trivial here; the control path is the risk. |
+| P8 | `synth_probe_tensor_cmd_fe` (`tensor_cmd_fe` at its default shape: DEPTH 128, INFLIGHT_DEPTH 8, 48 b records) | `rtl-tensor-cmd-fe` | `tensor_cmd_fe/expected.json`: M10K == 2, DSP == 0, fitter Successful, setup slack >= 0 | **HARVESTED 2026-07-31: all assertions pass — 2 M10K / 0 DSP, 293 ALM / 557 regs, slack +0.734 ns — 150 MHz closed; the packed-struct port (`tensor_pkg::tensor_cmd_t`) is accepted by the Quartus frontend and the in-flight `fifo_reg` stayed in flops.** Does the orchestrator's command front-end still cost exactly the command queue's two M10K blocks — i.e. did its 8-entry in-flight queue stay in flops rather than being inferred into memory (a rule-2 violation, and the `pipe_delay`/`altshift_taps` failure mode in reverse)? Does the added control path (the take handoff between the two queues, the accepted-not-completed occupancy counter, the completion capture off the in-flight head) still close 150 MHz behind fifo_ram's show-ahead logic? And does the Quartus frontend accept a packed struct (`tensor_pkg::tensor_cmd_t`) on a module port — the tree's first synthesizable use of one? |
 
 ## Flow
 
@@ -27,10 +28,12 @@ guarantee. A submitted-but-unharvested (or unsubmittable) job gets a
 ./submit_tensor_array.sh
 ./submit_ram_sdp.sh
 ./submit_fifo_ram.sh
+./submit_tensor_cmd_fe.sh
 ssh quartus-vm 'tail -2 builds/rtl-mult-pack-n3/run.log'   # poll
 ./harvest.sh rtl-mult-pack-n3 mult_pack_n3 mult_pack/expected_n3.json
 ./harvest.sh rtl-ram-sdp ram_sdp ram_sdp/expected.json
 ./harvest.sh rtl-fifo-ram fifo_ram fifo_ram/expected.json
+./harvest.sh rtl-tensor-cmd-fe tensor_cmd_fe tensor_cmd_fe/expected.json
 ```
 
 The tensor_array job also runs `common/report_paths.tcl` after the summary
