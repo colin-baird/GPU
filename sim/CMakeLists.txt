@@ -38,6 +38,7 @@ add_library(gpu_sim_lib
     src/timing/load_gather_buffer.cpp
     src/timing/memory_interface.cpp
     src/timing/panic_controller.cpp
+    src/timing/tensor_boundary_trace.cpp
     src/timing/timing_trace.cpp
     src/timing/timing_model.cpp
     src/timing/reg_stats.cpp

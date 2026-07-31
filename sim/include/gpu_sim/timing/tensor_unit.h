@@ -13,6 +13,7 @@ class WritebackArbiter;
 class Scoreboard;
 class SharedMemoryUnit;
 class TmemHazardTracker;
+class TensorBoundaryTraceWriter;
 
 // One queued TMEM-writing op (TMMA.LO/HI, TMEMLD, TMEMZ) inside the tensor
 // orchestrator's single FIFO (spec sec 4.6.1). Every field is copied from the
@@ -125,8 +126,9 @@ StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
 //   * the streamer fills it with full-width 128-B aligned bank-row reads (one
 //     word per bank -- conflict-free by construction), never the 16-B/cycle
 //     dribble the array consumes;
-//   * A and B are fetched on SEPARATE cycles, so the two operand streams can
-//     never contend for a bank with each other;
+//   * A and B are fetched on SEPARATE cycles -- the fill walks the B tile's
+//     bank rows first, then the A tile's, ascending within each phase -- so
+//     the two operand streams can never contend for a bank with each other;
 //   * a TMMA's weight stream may only BEGIN once both operands are fully
 //     resident (a start gate). The array is never stalled mid-tile, which is
 //     what preserves the fixed-cadence property a systolic array requires --
@@ -205,6 +207,17 @@ public:
     // lockstep. nullptr-tolerant for unit tests.
     void set_tmem_hazard_tracker(TmemHazardTracker* tracker) {
         tmem_hazard_ = tracker;
+    }
+    // Wire the boundary-capture trace writer (tensor_boundary_trace.h). PURE
+    // SIMULATOR INSTRUMENTATION -- no Reg/Wire, no modelled edge, no timing
+    // effect. evaluate() STAGES records into the writer and commit() flushes
+    // them, but only past the writeback-stall gate: a frozen cycle drops its
+    // staged records (its identical re-evaluation re-stages them) and records
+    // the frozen REAL cycle instead, which is what makes the capture
+    // stall-idempotent. nullptr-tolerant -- with no writer wired every hook
+    // is a null check.
+    void set_boundary_trace(TensorBoundaryTraceWriter* trace) {
+        boundary_trace_ = trace;
     }
 
     // REGISTERED accessors for the scheduler's FIFO-occupancy gate (the LDST
@@ -295,6 +308,27 @@ private:
         bool a_reused = false;
     };
 
+    // One TMEM accumulate write PRESENTED at a queried logical cycle -- the
+    // array->TMEM edge, observed for the boundary capture. Derived the same
+    // way accumulate_read_parity() derives the read side: a pure function of
+    // committed FIFO/schedule state, offset from the op's completion cycle.
+    struct TmemWriteEvent {
+        bool valid = false;
+        uint32_t row = 0;
+        bool half = false;
+        bool last = false;
+    };
+
+    // One aligned bank-row read the operand staging fill PRESENTS at a queried
+    // logical cycle -- the fill half of the streamer's SMEM read port activity,
+    // observed for the boundary capture. Derived the same way
+    // compute_tmem_write() derives the array->TMEM edge: a pure function of the
+    // fill window the FillEntry already carries plus the op's operand bases.
+    struct FillReadEvent {
+        bool valid = false;
+        uint32_t address = 0;
+    };
+
     // The activation tile currently resident in the staging buffer -- the
     // comparand for the A-reuse check. Tracks the most recent fill, which is
     // the "currently buffered A tile" in the sense the reuse rule means.
@@ -348,6 +382,10 @@ private:
     // Pure function of committed FIFO/schedule state -- see the window
     // derivation in tensor_unit.cpp.
     std::optional<uint32_t> accumulate_read_parity(uint64_t t) const;
+    // The TMEM accumulate write presented at absolute logical cycle `t`, or an
+    // invalid record if no in-flight TMMA's drain writes TMEM that cycle. The
+    // write side of the same window accumulate_read_parity() reads.
+    TmemWriteEvent compute_tmem_write(uint64_t t) const;
     // True if the streamer needs the scratchpad read ports at logical cycle
     // `now`. Drives the ownership request (spec sec 5.7). With the operand
     // staging buffer the window is the FILL window, not the stream window:
@@ -365,9 +403,23 @@ private:
     uint32_t compute_tile_fetches(uint32_t base) const;
     // Bank-row fetch cycles one TMMA's fill costs: its B tile's reads plus,
     // unless the activation tile is already resident, its A tile's. A and B
-    // are fetched on SEPARATE cycles.
+    // are fetched on SEPARATE cycles, B's rows first (spec sec 4.6.1).
     uint32_t compute_stage_fetch_cycles(uint32_t a_base, uint32_t b_base,
                                         bool a_reused) const;
+    // The bank-row read one fill entry presents at absolute logical cycle `t`,
+    // or an invalid record if that entry is not reading that cycle. `op` is the
+    // index-aligned FIFO entry the fill belongs to (it carries the bases).
+    FillReadEvent fill_read_at(const FillEntry& fill, const TensorOp& op,
+                               uint64_t t) const;
+    // The bank-row read the staging fill engine presents at absolute logical
+    // cycle `t`, or an invalid record if no fill reads that cycle. Pure query
+    // over the committed filled_/fifo_ prefixes, plus `staged_fill` -- the fill
+    // entry staged THIS cycle, if any, whose FIRST read lands on `t` and which
+    // is therefore not yet in filled_.current(). Pass nullptr when no fill
+    // started this cycle. Fills never overlap (a new one starts strictly after
+    // the previous fill's last read), so at most one record exists per cycle.
+    FillReadEvent compute_fill_read(uint64_t t,
+                                    const FillEntry* staged_fill) const;
     // Staging pair slots occupied at logical cycle `now`: every entry whose
     // fill has started and whose operand stream has not yet ended.
     uint32_t compute_stage_slots_in_use(uint64_t now) const;
@@ -477,6 +529,9 @@ private:
     // Wired via set_tmem_hazard_tracker(). Observation-only; retired from in
     // commit() next to the outstanding-tensor decrement.
     TmemHazardTracker* tmem_hazard_ = nullptr;          // back-pointer
+    // Wired via set_boundary_trace(). Observation-only; staged from
+    // evaluate() and flushed by commit() past the writeback-stall gate.
+    TensorBoundaryTraceWriter* boundary_trace_ = nullptr;  // back-pointer
 };
 
 } // namespace gpu_sim

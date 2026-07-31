@@ -64,6 +64,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** matmul_shared_cc_bench has no fused-mode path — a pre-existing gap shared with the egret fused-shadow variants; a fused-capable bench mode is a test-author item.
 - **Test priority:** low (Phase 3 landed: `gpt2_prefill_cc_real` now runs the fused wspec ELFs at real K=768 by default when weights are present; the gap remains only for weightless CI checkouts)
 
+### Tensor boundary trace: STALL stream / logical→real map has no targeted test
+- **Date:** 2026-07-30
+- **Commit:** (this change)
+- **What changed:** The `--tensor-boundary-trace` capture's `STALL` record stream (one record per writeback-stall-frozen cycle, real time base) and the stall-idempotency mechanism (a frozen cycle's staged records are dropped in `begin_cycle()` and re-staged identically on the re-evaluation), including any `ANCHOR real != logical` case.
+- **Why untested:** deferred — `sim/tests/test_tensor_boundary_trace.cpp` covers every logical-time stream against a committed golden plus schema-invariant assertions, but its fixture never produces a global writeback stall (that needs a co-scheduled load-gather vs fixed-latency writeback collision coincident with tensor activity — the `test_tensor_stall_coincidence.cpp` contention recipe — and keeping the golden's cycle numbers stable while inducing it is a separate fixture-design problem). The stream is exercised untargeted: workload dumps containing `STALL` records were byte-identical across repeated runs and `--jobs` in validation, and the stall-freeze path itself is pinned by the existing tensor stall-coincidence tests.
+- **Test priority:** medium (load-bearing for Phase 1 replay — the comparator re-injects the recorded stall pattern; the Phase 1 harness work should either add the targeted case or subsume it via its mutation-check gate)
+
 ### RTL tensor_array: DSP-headroom re-check owed when multiply unit/SFU land
 - **Date:** 2026-07-30 (150 MHz waiver RESOLVED by MAC-pipeline adoption — closes the 2026-07-30 "150 MHz waived" item)
 - **Commit:** (this change)

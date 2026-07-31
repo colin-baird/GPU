@@ -7,17 +7,21 @@ truth is always the code; cross-references are given throughout. Architectural
 motivation lives in [`gpu_architectural_spec.md`](./gpu_architectural_spec.md);
 this document is the operator- and tooling-facing manual.
 
-There are three distinct observability channels:
+There are four distinct observability channels:
 
 1. **Human-readable text trace** — a one-line-per-cycle summary of pipeline
    state on `stderr`. Enabled by `--trace` / `--trace-text`.
 2. **Structured Chrome/Perfetto trace** — a JSON file of tracks, slices, instant
    events, and counters suitable for GUI inspection and SQL queries. Enabled by
    `--trace-file=<path>`.
-3. **Performance counters** — an aggregate end-of-run summary emitted as text or
+3. **TENSOR boundary-capture trace** — a machine-oriented record file of the
+   tensor orchestrator's cross-stage boundary events, for RTL replay and
+   lockstep harnesses. Enabled by `--tensor-boundary-trace=<path>`; the
+   normative schema is §4.
+4. **Performance counters** — an aggregate end-of-run summary emitted as text or
    JSON. The `Stats` struct is always populated; `--json` switches the format.
 
-The three channels are orthogonal. Any combination can be enabled on a single
+The four channels are orthogonal. Any combination can be enabled on a single
 run; they do not interfere with one another or with normal `stdout` reporting.
 
 ---
@@ -33,10 +37,11 @@ All tracing flags are parsed by the runner. Source of truth:
 | `--trace` | text trace | Enables the per-cycle pipeline text trace on `stderr`. Boolean alias that routes through `SimConfig::apply_cli_overrides` and sets `SimConfig::trace_enabled = true`. |
 | `--trace-text` | text trace | Alias for `--trace`. |
 | `--trace-file=<path>` | structured trace | Writes a Chrome-format JSON trace to `<path>`. Consumed by `PerfSimBackend::run` into `TimingTraceOptions::output_path`, which the `TimingModel` constructor uses to instantiate a `ChromeTraceWriter`. |
+| `--tensor-boundary-trace=<path>` | boundary capture | Writes the TENSOR boundary-capture record file to `<path>` (schema: §4). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::tensor_boundary_path`, which the `TimingModel` constructor uses to instantiate a `TensorBoundaryTraceWriter` and back-point it into `TensorUnit`. Absent the flag no writer is constructed and the unit's hooks are null checks — behavior, counters, and cycle counts are bit-identical to an unflagged run. |
 | `--json` | perf counters | Switches end-of-run stats from the human-readable text format to machine-parseable JSON (written to `stdout`). |
 | `--max-cycles=<N>` | (lifecycle) | Bounds simulation; any partially written trace file is still finalized on shutdown. |
 | `--functional-only` | (lifecycle) | Skips the timing model entirely. Disables both the text trace and structured trace (neither is produced without a `TimingModel`). |
-| `--tmemrd-hazard-fatal=<true\|false>` | perf counters | Whether a detected same-warp `TMEMRD` hazard (`tmemrd_hazard_violations`, §5.3 Tensor core) aborts the run with an immediate `std::runtime_error`, or is merely counted. Sets `SimConfig::tmemrd_hazard_fatal`; also settable as `"tmemrd_hazard_fatal": false` in a JSON config. **Default ON** — hardware has no *ordering* gate on `TMEMRD` (spec §4.3: the outstanding-tensor counter gates `TWAIT` only; `TMEMRD`'s one gate is the structural row-parity read-port gate, which confers no ordering), so a pending-row read is a kernel bug that would corrupt silently on RTL, and a development simulator fails loudly. Pass `=false` (or `=0`) only to measure a violating kernel instead of stopping at the first read; the counter always counts either way. |
+| `--tmemrd-hazard-fatal=<true\|false>` | perf counters | Whether a detected same-warp `TMEMRD` hazard (`tmemrd_hazard_violations`, §6.3 Tensor core) aborts the run with an immediate `std::runtime_error`, or is merely counted. Sets `SimConfig::tmemrd_hazard_fatal`; also settable as `"tmemrd_hazard_fatal": false` in a JSON config. **Default ON** — hardware has no *ordering* gate on `TMEMRD` (spec §4.3: the outstanding-tensor counter gates `TWAIT` only; `TMEMRD`'s one gate is the structural row-parity read-port gate, which confers no ordering), so a pending-row read is a kernel bug that would corrupt silently on RTL, and a development simulator fails loudly. Pass `=false` (or `=0`) only to measure a violating kernel instead of stopping at the first read; the counter always counts either way. |
 
 The text and structured channels are independent: you can pass both, one, or
 neither. Example invocation producing all three outputs at once:
@@ -240,7 +245,7 @@ ownership **overwrites** the scheduler diagnostic, so the slice renders as
 This is generic to every scheduler-diagnosed rest reason (`WAIT_TWAIT` and the
 FIFO-full reasons share it), but it bites hardest here, because the parity gate
 is a **single-cycle** hold on a warp that is by construction mid-epilog and
-therefore busy elsewhere. Treat `tmemrd_parity_gate_cycles` (§5.3) as the
+therefore busy elsewhere. Treat `tmemrd_parity_gate_cycles` (§6.3) as the
 measurement and `wait_tmem_port` on the timeline as a secondary, lossy
 illustration of *where* it happened.
 
@@ -258,7 +263,7 @@ shadow-setting exactly like a branch (it may redirect via `JOIN_SWITCH`), so
 the warp is ineligible to issue further until the ALU resolves it, and that
 wait already renders as `WAIT_BRANCH_SHADOW` with no divergence-specific
 reason needed. Divergence observability is therefore delivered entirely
-through counters (§5.3) and per-instruction trace args (§3.4, §3.7), not
+through counters (§6.3) and per-instruction trace args (§3.4, §3.7), not
 through new timeline states.
 
 #### Slice args (warp tracks)
@@ -375,7 +380,7 @@ discrete pipeline actions. All carry a base args payload of
 | Event | Track | When emitted | Extra args |
 |-------|-------|--------------|------------|
 | `issue` | Warp track of issuing warp | Every cycle the scheduler committed an issue output | `active_lane_count` (popcount of the issued instruction's active mask); `div_outcome` (omitted when `none`) — spec §2.6. `IssueOutput` always carries the functional model's `TraceEvent`, so unlike the warp-track slices (§3.4), this event carries both args for EVERY issued instruction regardless of target unit — the single universal per-instruction site for divergence observability. |
-| `branch_redirect` | Warp track of branching warp | When the operand-collector output corresponds to a branch that mispredicted (a plain predicted-vs-actual-target check; this pre-existing firing condition is NOT divergence-aware, so it does not fire for every `DIVERGE_PUSH`/`JOIN_SWITCH` — see `branch_flushes` in §5.3 for the complete count) | `branch_target` |
+| `branch_redirect` | Warp track of branching warp | When the operand-collector output corresponds to a branch that mispredicted (a plain predicted-vs-actual-target check; this pre-existing firing condition is NOT divergence-aware, so it does not fire for every `DIVERGE_PUSH`/`JOIN_SWITCH` — see `branch_flushes` in §6.3 for the complete count) | `branch_target` |
 | `writeback` | Warp track of writing warp | Every cycle the writeback arbiter committed a result | — |
 | `panic_trigger` | Panic hardware track | Once, the cycle panic was triggered — `TimingModel::tick()` observing a functional-model fault via `is_panicked()` (EBREAK registered at issue with its r31 cause, or a divergence fault 0x3–0x6; spec §4.8) | `cycle`, `panic_warp`, `panic_pc` |
 | `cache_miss_alloc` | Cache hardware track | When a cache miss allocated an MSHR | `line_addr`, `is_store`, `merged_secondary` |
@@ -407,9 +412,156 @@ discrete pipeline actions. All carry a base args payload of
 
 ---
 
-## 4. Viewing and Querying Structured Traces
+## 4. TENSOR Boundary-Capture Trace (`--tensor-boundary-trace=<path>`)
 
-### 4.1 Perfetto
+### 4.1 What it is
+
+A deterministic, line-oriented text record of every cross-stage boundary event
+at the tensor orchestrator (`TensorUnit`), written for machine consumption by
+RTL replay and lockstep harnesses rather than for human reading. It is the
+capture half of the "timing from trace, values from oracle" split: the timing
+model moves no operand bytes, so every record below is a control/timing record
+and a replay harness supplies data from the functional oracles.
+
+The boundaries captured are exactly the `TensorUnit` rows of
+[`timing_discipline.md`](./timing_discipline.md): row 7 (the opcoll→unit
+dispatch pull, observed at the orchestrator's accept), row 21a (the SMEM
+ownership handshake), row 22 (the backward completion decrement), row 16 (the
+global writeback-stall freeze), and the array→TMEM write edge.
+
+**The instrumentation is observation-only.** The writer holds no `Reg`/`Wire`,
+sits on no modelled edge, and no timing decision reads it — the same standing
+as `TmemHazardTracker`. Records are *staged* during `TensorUnit::evaluate()`
+and flushed by `TensorUnit::commit()` only past the writeback-stall gate, which
+makes the capture **stall-idempotent**: a frozen cycle drops its staged records
+(its identical re-evaluation re-stages them) and contributes exactly one
+`STALL` record instead.
+
+### 4.2 Wiring
+
+- **Flag → options.** `PerfSimBackend::run` parses `--tensor-boundary-trace=`
+  into `TimingTraceOptions::tensor_boundary_path`
+  (`sim/include/gpu_sim/timing/timing_trace.h`), the peer of `output_path`.
+  Both live outside `SimConfig` because trace destinations are a backend/CLI
+  concern, not a machine parameter.
+- **Options → writer.** The `TimingModel` constructor instantiates a
+  `TensorBoundaryTraceWriter`
+  (`sim/include/gpu_sim/timing/tensor_boundary_trace.h`) when
+  `TimingTraceOptions::tensor_boundary_enabled()` and back-points it into
+  `TensorUnit` via `set_boundary_trace()`. With the flag absent the pointer
+  stays null and every hook is a single null test.
+- **Producer.** `TensorUnit` is the sole producer. Each record stream is hooked
+  at the one point where its event is a wire-level fact over committed state;
+  see the per-record table in §4.4.
+
+### 4.3 File format
+
+UTF-8 text, one record per line, LF-terminated. Fields are space-separated and
+positional; numeric fields are decimal integers, enum fields are symbolic
+lowercase/uppercase tokens as listed below, and boolean fields are `0`/`1`.
+The file contains no timestamps, hostnames, paths, or any other nondeterministic
+content — two runs of the same program produce byte-identical files, and the
+parallelism of the surrounding test/benchmark harness cannot perturb them.
+
+Two header lines precede all records:
+
+```
+# tensor-boundary-trace v1
+CONFIG array_dim=<n> mac_pipeline_depth=<n> rmw_pipeline_depth=<n> tensor_fifo_depth=<n> shared_mem_banks=<n> num_warps=<n>
+ANCHOR real=<r> logical=<l>
+```
+
+`CONFIG` echoes the machine geometry a replay harness needs to size its DUT.
+`ANCHOR` pins the logical↔real correspondence at instrumentation start (the
+first evaluated cycle).
+
+**Time bases.** Every record's cycle field is a **`TensorUnit` logical cycle**
+— the unit's own clock, which freezes with the unit on a writeback stall —
+**except `STALL`, which carries a real timing-model cycle**. The `STALL` stream
+*is* the logical→real map: one record per frozen real cycle, so real time is
+recovered from logical time by counting the intervening `STALL` records.
+
+**Ordering.** Records appear in chronological order of the cycle that produced
+them. Within one cycle the stream order is fixed: `STALL`, `OP_ACCEPT`,
+`SMEM_EVENT`, `TMEM_WRITE`, `TMEM_OVW`, `COMPLETION`; within one stream,
+emission order, which is itself deterministic because every producing hook
+iterates fixed-order structures only. A cycle either froze (one `STALL`, no
+logical records) or committed (logical records, no `STALL`), so the two time
+bases never appear against the same cycle. Each stream's own cycle field is
+nondecreasing over the file; across streams, compare only within a time base.
+
+### 4.4 Record schema
+
+| Record | Fields | Emitted when |
+|--------|--------|--------------|
+| `OP_ACCEPT` | `<cycle> <type> <warp> <effective_row> <tmma_hi> <a_base> <b_base>` | The orchestrator FIFO push commits — the row-7 dispatch pull at the orchestrator's accept (`TensorUnit::accept()`). |
+| `SMEM_EVENT` | `<cycle> <kind> <fill_read> <tmemld_burst> <base>` | The row-21a ownership handshake (`TensorUnit::evaluate()`, the grant block) and read-port activity inside a held grant — a per-cycle `compute_fill_read()` query for staging-fill reads, the schedule block for a `TMEMLD` burst. |
+| `TMEM_WRITE` | `<cycle> <row> <half> <last>` | One record per `TMMA` accumulate write **presented** at the TMEM write port (RMW-pipe exit). |
+| `TMEM_OVW` | `<cycle> <row>` | The single overwrite write a `TMEMLD`/`TMEMZ` presents. |
+| `COMPLETION` | `<cycle> <warp> <type>` | The row-22 backward per-warp counter decrement fires. |
+| `STALL` | `<real_cycle>` | The unit was frozen by the global writeback stall (row 16) for that real cycle. |
+
+**`type`** ∈ `TMMA`, `TMEMLD`, `TMEMZ`.
+
+**`OP_ACCEPT` field applicability.** Fields an op type does not carry are
+emitted as `0`, so a record reflects only what the orchestrator actually
+latches:
+
+| `type` | `effective_row` | `tmma_hi` | `a_base` | `b_base` |
+|--------|-----------------|-----------|----------|----------|
+| `TMMA` | first accumulate row | half select | activation SMEM base | weight SMEM base |
+| `TMEMLD` | destination row | `0` | SMEM burst base | `0` |
+| `TMEMZ` | destination row | `0` | `0` | `0` |
+
+`effective_row` is the **issue-time-resolved** row `(tmem_base[warp] + imm12) &
+0xFFF` (spec §2.2), not the raw immediate — it is the row the FIFO entry's TMEM
+writes actually target, and an RTL translation of the FIFO record must carry
+the resolved value.
+
+**`SMEM_EVENT` kinds.** `kind` ∈ `grant_request`, `acquire`, `release`, `read`.
+
+| `kind` | Meaning | `fill_read` / `tmemld_burst` / `base` |
+|--------|---------|----------------------------------------|
+| `grant_request` | The streamer's ownership request is asserted this cycle (level signal — one record per asserted cycle). | all `0` |
+| `acquire` | The grant is staged this cycle (the same edge that drives the combinational acquire wire). | all `0` |
+| `release` | The grant is dropped this cycle. | all `0` |
+| `read` | One cycle of scratchpad read-port activity inside the grant — one operand-staging fill read, or a `TMEMLD`'s burst. | exactly one of `fill_read`/`tmemld_burst` is `1`; `base` is that cycle's bank-row-aligned read address |
+
+**`fill_read` sub-stream.** An operand staging fill presents **one aligned
+bank-row read per cycle** on consecutive cycles from the fill's start, and the
+order is pinned by spec §4.6.1: the **B (weight) tile's** bank rows first,
+ascending from `floor(b_base / row_bytes) × row_bytes` (`row_bytes =
+shared_mem_banks × 4`), then the **A (activation) tile's**, ascending from
+`floor(a_base / row_bytes) × row_bytes`. Each phase runs for as many rows as
+that tile spans — always exactly 2 at the default geometry, because the
+§4.6.1 operand rule pins every base to a bank row (an unaligned tile would
+span 3, and is a fatal fault, not a longer fill). On an **A-reuse hit the A
+phase is absent
+entirely**, so a reuse fill emits the B phase alone. `base` is the aligned
+bank-row address, not the operand base. Fills never overlap each other (a new
+fill starts strictly after the previous fill's last read) and a fill may not
+start until a pending `TMEMLD`'s burst has passed, so **at most one `read`
+record exists per cycle** across both sub-streams.
+
+**`TMEM_WRITE` derivation.** A `TMMA`'s presented writes occupy the `array_dim`
+consecutive cycles ending at its completion cycle `C`, i.e. `[C - array_dim + 1,
+C]`; the write at cycle `t` targets `effective_row + (t - (C - array_dim + 1))`,
+carries `half = tmma_hi`, and sets `last = 1` at `t == C`. This is the write
+side of the same window `TensorUnit::accumulate_read_parity()` derives the read
+side of. Back-to-back `TMMA`s start `array_dim` apart, so their windows abut
+without overlapping and at most one `TMEM_WRITE` exists per cycle. `row` is
+**not** re-wrapped — the 12-bit wrap was applied once at issue (spec §7.1).
+
+**`TMEM_OVW`/`COMPLETION` alignment.** By the uniform completion rule (spec
+§4.6.1: completion fires the cycle the op's final TMEM write is presented), a
+`TMEMLD`/`TMEMZ`'s `TMEM_OVW` and its `COMPLETION` carry the same cycle, and a
+`TMMA`'s `last=1` `TMEM_WRITE` carries the same cycle as its `COMPLETION`.
+
+---
+
+## 5. Viewing and Querying Structured Traces
+
+### 5.1 Perfetto
 
 1. Run the simulator with `--trace-file=/tmp/gpu_trace.json`.
 2. Open [ui.perfetto.dev](https://ui.perfetto.dev) in a browser.
@@ -435,7 +587,7 @@ Write new queries against the tables Perfetto populates from Chrome traces:
 are named `Warp N`; counter tracks are named after the counter keys listed in
 §3.6.
 
-### 4.2 chrome://tracing (legacy)
+### 5.2 chrome://tracing (legacy)
 
 Chromium-based browsers still ship the legacy `chrome://tracing` viewer. Open
 it, click **Load**, and pick the JSON file. The same tracks are visible; there
@@ -443,15 +595,15 @@ is no SQL pane.
 
 ---
 
-## 5. Performance Counters (`Stats`)
+## 6. Performance Counters (`Stats`)
 
-### 5.1 What it is
+### 6.1 What it is
 
 An aggregate end-of-run summary of simulator-wide and per-warp metrics. The
 `Stats` struct is always populated during a timing run (instrumentation is
 mandatory, not optional). The CLI chooses only the report format.
 
-### 5.2 Wiring
+### 6.2 Wiring
 
 - **Definition:** `struct Stats` in
   [`include/gpu_sim/stats.h`](../sim/include/gpu_sim/stats.h).
@@ -465,7 +617,7 @@ mandatory, not optional). The CLI chooses only the report format.
 - **CLI:** the backend calls `report()` by default and `report_json()` when
   `--json` is passed. Output goes to `stdout`.
 
-### 5.3 Counter catalog
+### 6.3 Counter catalog
 
 Every field in `Stats` is listed below, grouped by section. The JSON report
 uses the same field names; the text report groups them under labeled headings.
@@ -529,7 +681,7 @@ from the functional model's own running high-water mark (see below).
 | Field | Meaning |
 |-------|---------|
 | `setrpc_issued` | `SETRPC` instructions issued. Arms a reconvergence PC; never itself pushes or pops the stack. |
-| `divergent_branches` | Conditional-branch resolutions the ALU classified `DIVERGE_PUSH` — a strict subset of `branch_flushes` (every `DIVERGE_PUSH` is always a flush; see §5.3 Pipeline). |
+| `divergent_branches` | Conditional-branch resolutions the ALU classified `DIVERGE_PUSH` — a strict subset of `branch_flushes` (every `DIVERGE_PUSH` is always a flush; see §6.3 Pipeline). |
 | `join_switches` | `JOIN` resolutions classified `JOIN_SWITCH` — also a strict subset of `branch_flushes`. |
 | `join_merges` | `JOIN` resolutions classified `JOIN_MERGE` — reconverged, no flush. **Counts MERGE RESOLUTIONS, not raw stack entries drained.** The functional model may collapse several same-`rpc` stack entries into a single `JOIN_MERGE` outcome within one `JOIN` execution (spec §2.6: "a loop that diverged in several iterations stacks several same-rpc entries" and drains them all in one `JOIN`), and the timing model counts that as ONE resolution — so this counter answers "how many `JOIN`s merged," never "how many stack entries were popped." (Latency is separate: the timing model *does* charge one cycle per drained entry, holding an N-entry merge N−1 extra cycles at the ALU to model the RAM-backed stack's sequential pops (spec §2.6/§4.2), but the counter still increments exactly once per `JOIN_MERGE`.) |
 | `join_nops` | `JOIN` resolutions classified `JOIN_NOP` (stack empty, or top-of-stack `rpc` didn't match this `JOIN`'s address) — no flush, no stack effect. |
@@ -651,7 +803,7 @@ counters (§4.6.1).
 | `tensor_stream_smem_blocked_cycles` | Cycles the SMEM streamer held its ownership grant (`smem_owned_` set) — the window during which `SharedMemoryUnit` `SHLD` pops are blocked (§5.7). With the operand staging buffer this is the **fill** window (one acquire cycle plus the bank-row fetches), **not** the tile stream window: expect roughly `1 + tensor_stage_fetch_cycles/tensor_stage_fills` cycles per tile against a 16-cycle steady-state period, versus ~16/16 before the buffer existed. Under the default dual-port banks the grant covers only the read ports, so `SHST` pops proceed during this window (counted by `shared_mem_stores_during_stream`); in single-port mode the window blocks both `SHLD` and `SHST`. |
 | `tensor_fifo_occupancy_histogram` | `std::array<uint64_t, 17>` indexed by FIFO occupancy (0 = empty .. 16 = full at the default `tensor_fifo_depth`). Sampled once per non-frozen cycle in `TensorUnit::commit()` — bucket = the committed FIFO size at the start of that cycle (`fifo_.current_size()`, read before that cycle's push/pop are applied), clamped into the last bucket if `tensor_fifo_depth` is configured above 16. A writeback-stall-frozen re-evaluation of `commit()` returns before reaching the sample point, so it is never double-counted. Mirrors the shape of `unique_lines_histogram`/`shared_mem_conflict_histogram`, but with a fixed 17-bucket width rather than one sized from `WARP_SIZE` (spec Appendix B.3). At the default `tensor_fifo_depth` of 128 the clamp bucket is the steady-state common case — bucket 16 reads "16 or more queued", not "full"; bucket 0 (empty = array starvation) is the diagnostically load-bearing bucket. JSON emits this as a 17-element array; the text report prints one line per non-empty bucket plus a total cycle count. |
 | `tensor_stage_fills` | Operand-staging fills **started** — one per `TMMA` (spec §4.6.1). `TMEMLD` bypasses the buffer (its 32-word burst goes straight to TMEM) and `TMEMZ` reads no SMEM, so neither contributes. Equals `tensor_mma_count` on a completed run. |
-| `tensor_stage_fetch_cycles` | Total aligned bank-row fetch cycles those fills consumed — the streamer's true SMEM read-port footprint. One fetch reads `shared_mem_banks` words (128 B, one word per bank, conflict-free by construction); a bank-row-aligned 256 B tile costs 2, a tile straddling a bank row costs 3, and A and B are fetched on **separate** cycles. So a cold fill is 4 and a reuse hit 2 at the default geometry. |
+| `tensor_stage_fetch_cycles` | Total aligned bank-row fetch cycles those fills consumed — the streamer's true SMEM read-port footprint. One fetch reads `shared_mem_banks` words (128 B, one word per bank, conflict-free by construction); a 256 B tile costs 2 (the §4.6.1 operand rule pins bases to bank rows, so the span never varies), and A and B are fetched on **separate** cycles. So a cold fill is 4 and a reuse hit 2 at the default geometry. |
 | `tensor_stage_a_reuse_hits` | `TMMA`s whose activation base equalled the A tile already resident in the staging buffer, so the A refetch was skipped — halving that fill's cost. The `MM_TMMA8` idiom pairs `TMMA.LO`/`TMMA.HI` against the same A tile, so this is the counter that shows whether that reuse actually survives the cross-warp interleaving in the orchestrator FIFO. Reads 0 when `tensor_stage_a_reuse` is configured false. |
 | `tensor_stage_a_reuse_misses` | `TMMA`s that fetched their A tile. `hits + misses == tensor_stage_fills`, and `tensor_stage_fetch_cycles` is the per-tile fetch count weighted by these two. |
 | `tensor_stage_start_stall_cycles` | Cycles on which the next op was otherwise eligible to start (pipeline ordering satisfied, grant held where needed) but its operands were not yet resident — the **start gate**'s cost (§4.6.1). Includes the first tile's cold fill. Near-zero in steady state, where the fill of tile *n+1* completes during tile *n*'s stream; a large value means the buffer is not getting far enough ahead (too few `tensor_stage_pair_slots`, or SMEM contention delaying fills). |
@@ -704,7 +856,7 @@ inertness property the engine's introduction was gated on.
 | `cpwait_stall_cycles` | Scheduler scans where a `CPWAIT imm` warp was held because its own outstanding-**copy** counter was still `> imm` (the unsigned 12-bit wait threshold; `imm = 0` is a full drain). Surfaced as `WAIT_CPWAIT`. |
 | `copy_write_port_blocked_shst_cycles` | Cycles a `SHST` at the head of `shared_mem_fifo_` was withheld because the engine owned — or was acquiring — the scratchpad write ports (§5.7). The **priority-inversion watch counter**: the engine has absolute priority on the write side, and this is the residual cost to the SIMT store path. Structurally bounded (one cycle per bank-row group, DRAM-paced), so a large value means an engine-heavy kernel is also doing heavy `SHST` staging — the case to re-examine. Counted by `SharedMemoryUnit::evaluate()`, not by the engine. Always 0 when no descriptor is in flight; loads are never counted here (under dual-port banks they pop regardless; under single-port banks the grant blocks them but this counter stays store-only). |
 
-### 5.4 Report formats
+### 6.4 Report formats
 
 - **Text (`Stats::report`)**: `=== GPU Simulator Statistics ===` with named
   sections for Global, Per-Warp, Pipeline, Warp Divergence, Execution Units,
@@ -717,10 +869,10 @@ inertness property the engine's introduction was gated on.
   consumed by the benchmark and comparison tooling
   (`tools/bench_compare.py`, `tests/run_workload_benchmarks.sh`, etc.).
 
-### 5.5 Relationship to the structured trace
+### 6.5 Relationship to the structured trace
 
 Counters emitted on the Counters track (§3.6) are **instantaneous per-cycle
-samples**. Stats counters (§5.3) are **aggregates over the whole run**. Where
+samples**. Stats counters (§6.3) are **aggregates over the whole run**. Where
 they measure the same underlying quantity, a cycle-by-cycle sum of the trace
 counter should approach the corresponding `Stats` aggregate (subject to
 definition differences — e.g. `mul_occupancy` is pipeline slots, while
@@ -731,7 +883,7 @@ counters to understand *how much* it changed across the whole run.
 
 ---
 
-## 6. Tests
+## 7. Tests
 
 Observability has dedicated coverage in
 [`sim/tests/test_integration.cpp`](../sim/tests/test_integration.cpp):
@@ -778,11 +930,13 @@ The copy engine's observability surface has its own coverage:
 
 ---
 
-## 7. Pointers to Source of Truth
+## 8. Pointers to Source of Truth
 
 | Concept | File |
 |---------|------|
 | Structured trace types, snapshot structs, Chrome writer | [`sim/include/gpu_sim/timing/timing_trace.h`](../sim/include/gpu_sim/timing/timing_trace.h), [`sim/src/timing/timing_trace.cpp`](../sim/src/timing/timing_trace.cpp) |
+| TENSOR boundary-capture writer (§4 schema implementation) | [`sim/include/gpu_sim/timing/tensor_boundary_trace.h`](../sim/include/gpu_sim/timing/tensor_boundary_trace.h), [`sim/src/timing/tensor_boundary_trace.cpp`](../sim/src/timing/tensor_boundary_trace.cpp) |
+| TENSOR boundary-capture hook sites | [`sim/src/timing/tensor_unit.cpp`](../sim/src/timing/tensor_unit.cpp) (`accept`, `evaluate`, `commit`, `compute_tmem_write`, `compute_fill_read`) |
 | Per-cycle snapshot construction, event emission, slice coalescing | [`sim/src/timing/timing_model.cpp`](../sim/src/timing/timing_model.cpp) (`build_cycle_snapshot`, `record_cycle_trace`, `current_cycle_snapshot`, `emit_cycle_events`, `update_track_slice`, `flush_track_slice`, `finalize_trace`, `trace_cycle`) |
 | Cache trace-event structs | [`sim/include/gpu_sim/timing/cache.h`](../sim/include/gpu_sim/timing/cache.h) (`CacheMissTraceEvent`, `CacheFillTraceEvent`, `CacheSecondaryDrainTraceEvent`, `CachePinStallTraceEvent`) |
 | Stats struct and reports | [`sim/include/gpu_sim/stats.h`](../sim/include/gpu_sim/stats.h), [`sim/src/stats.cpp`](../sim/src/stats.cpp) |

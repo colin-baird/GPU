@@ -56,6 +56,15 @@ add_gpu_test(test_smem_stream_arbitration test_smem_stream_arbitration.cpp)
 add_gpu_test(test_tensor_stream_banks test_tensor_stream_banks.cpp)
 add_gpu_test(test_tensor_stage_buffer test_tensor_stage_buffer.cpp)
 add_gpu_test(test_tensor_stall_coincidence test_tensor_stall_coincidence.cpp)
+
+# Golden-dump test for the TENSOR boundary-capture trace. The committed
+# snapshot lives next to the test (the SFU golden-vector precedent above); its
+# path is passed as a compile definition so the test binary can be run from any
+# working directory.
+add_gpu_test(test_tensor_boundary_trace test_tensor_boundary_trace.cpp)
+target_compile_definitions(test_tensor_boundary_trace PRIVATE
+    TENSOR_BOUNDARY_GOLDEN_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/tensor_boundary_golden.trace")
+
 add_gpu_test(test_tensor_mixed_contention test_tensor_mixed_contention.cpp)
 add_gpu_test(test_copy_engine test_copy_engine.cpp)
 add_gpu_test(test_copy_write_arbitration test_copy_write_arbitration.cpp)

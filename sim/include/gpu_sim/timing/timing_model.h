@@ -27,6 +27,7 @@
 #include "gpu_sim/timing/load_gather_buffer.h"
 #include "gpu_sim/timing/panic_controller.h"
 #include "gpu_sim/timing/tmem_hazard_tracker.h"
+#include "gpu_sim/timing/tensor_boundary_trace.h"
 #include "gpu_sim/timing/timing_trace.h"
 #include <memory>
 #include <optional>
@@ -168,6 +169,11 @@ private:
     // Panic
     std::unique_ptr<PanicController> panic_;
     std::unique_ptr<ChromeTraceWriter> structured_trace_;
+    // TENSOR boundary-capture trace sink (--tensor-boundary-trace). Owned
+    // here and back-pointed into TensorUnit, the sole producer. Constructed
+    // only when the flag is set, so an unflagged run holds a null pointer and
+    // the unit's hooks are null checks.
+    std::unique_ptr<TensorBoundaryTraceWriter> tensor_boundary_trace_;
 
     // The simulator's notion of elapsed time, not a hardware register. In a
     // real GPU there would be a clocked cycle counter; this field is the

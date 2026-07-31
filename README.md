@@ -390,6 +390,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--max-cycles=<N>`
 - `--trace` / `--trace-text`
 - `--trace-file=<path>`
+- `--tensor-boundary-trace=<path>` (TENSOR boundary-capture record file for RTL replay/lockstep harnesses)
 - `--json`
 - `--arg0=<N>` through `--arg5=<N>`
 - `--start-pc=<N>`
@@ -400,7 +401,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--shared-mem-banks=<N>` (default 32; must be a power of two and ≤ `WARP_SIZE`)
 - `--shared-mem-bram-latency-cycles=<N>` (default 1; fixed BRAM latency added on top of bank-conflict serialization)
 
-Structured trace output written via `--trace-file` is suitable for Chrome trace viewers and Perfetto. For a complete reference — track layout, slice coalescing, instant-event schema, counter track catalog, and the `Stats` performance-counter fields — see [`resources/trace_and_perf_counters.md`](resources/trace_and_perf_counters.md).
+Structured trace output written via `--trace-file` is suitable for Chrome trace viewers and Perfetto; `--tensor-boundary-trace` writes a separate machine-oriented record of the tensor orchestrator's boundary events. For a complete reference — track layout, slice coalescing, instant-event schema, counter track catalog, and the `Stats` performance-counter fields — see [`resources/trace_and_perf_counters.md`](resources/trace_and_perf_counters.md).
 
 ## Documentation
 

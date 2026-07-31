@@ -132,6 +132,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     // Parse backend-specific options from CLI
     std::string lookup_table_path;
     std::string trace_file_path;
+    std::string tensor_boundary_trace_path;
     bool json_output = false;
     uint64_t max_cycles = 0;
 
@@ -141,6 +142,8 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             lookup_table_path = arg.substr(15);
         } else if (arg.substr(0, 13) == "--trace-file=") {
             trace_file_path = arg.substr(13);
+        } else if (arg.substr(0, 24) == "--tensor-boundary-trace=") {
+            tensor_boundary_trace_path = arg.substr(24);
         } else if (arg == "--json") {
             json_output = true;
         } else if (arg.substr(0, 13) == "--max-cycles=") {
@@ -217,6 +220,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     Stats stats;
     TimingTraceOptions trace_options;
     trace_options.output_path = trace_file_path;
+    trace_options.tensor_boundary_path = tensor_boundary_trace_path;
     TimingModel timing(config, model, stats, trace_options);
     timing.run(max_cycles);
 

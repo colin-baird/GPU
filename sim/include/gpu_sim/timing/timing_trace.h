@@ -14,9 +14,17 @@
 namespace gpu_sim {
 
 struct TimingTraceOptions {
+    // Chrome/Perfetto structured trace destination (--trace-file).
     std::string output_path;
+    // TENSOR boundary-capture trace destination (--tensor-boundary-trace).
+    // An independent channel: it shares this options struct only because both
+    // are backend/CLI concerns rather than SimConfig machine parameters.
+    std::string tensor_boundary_path;
 
     bool enabled() const { return !output_path.empty(); }
+    bool tensor_boundary_enabled() const {
+        return !tensor_boundary_path.empty();
+    }
 };
 
 enum class WarpTraceState : uint8_t {

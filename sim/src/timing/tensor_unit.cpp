@@ -1,5 +1,6 @@
 #include "gpu_sim/timing/tensor_unit.h"
 #include "gpu_sim/timing/scoreboard.h"
+#include "gpu_sim/timing/tensor_boundary_trace.h"
 #include "gpu_sim/timing/shared_memory_unit.h"
 #include "gpu_sim/timing/tmem_hazard_tracker.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
@@ -106,6 +107,15 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
     op.b_base = input.trace.tensor_b_base;
     fifo_.stage_push(op);
     accepted_this_cycle_.drive(true);
+    // Boundary capture: the row-7 dispatch pull, observed at the orchestrator's
+    // accept -- the single point at which the FIFO record's fields are latched.
+    // logical_cycle_.next() is this evaluate's logical cycle (evaluate()
+    // pre-increments it before pulling from the operand collector).
+    if (boundary_trace_ != nullptr) {
+        boundary_trace_->stage_op_accept(logical_cycle_.next(), op.type,
+                                         op.warp_id, op.effective_row,
+                                         op.tmma_hi, op.a_base, op.b_base);
+    }
 }
 
 // Derivation (spec sec 4.6.1's pinned timing constants, generalized to
@@ -198,6 +208,41 @@ std::optional<uint32_t> TensorUnit::accumulate_read_parity(uint64_t t) const {
     return std::nullopt;
 }
 
+// The write side of the same window. Output row i exits the array at
+// S+1+i+array_lat() and its accumulated value is presented at the TMEM write
+// port rmw_pipeline_depth_ cycles later, so the presented writes occupy the
+// array_dim consecutive cycles ending at the op's completion cycle C:
+//     [C - (array_dim - 1), C]
+// with the write at cycle t targeting row effective_row + (t - window_start)
+// and the write at C being the op's last. Back-to-back TMMAs start array_dim
+// apart, so their write windows abut without overlapping and at most one
+// record exists per cycle.
+TensorUnit::TmemWriteEvent TensorUnit::compute_tmem_write(uint64_t t) const {
+    TmemWriteEvent out;
+    if (array_dim_ == 0) return out;
+    const auto& sched = scheduled_.current();
+    const auto& queue = fifo_.current();
+    const size_t count = std::min(sched.size(), queue.size());
+    for (size_t i = 0; i < count; ++i) {
+        // TMEMLD/TMEMZ overwrite their row in a single presented write, which
+        // lands on their completion cycle and is reported as TMEM_OVW.
+        if (sched[i].type != InstructionType::TMMA) continue;
+        const uint64_t completion = sched[i].completion_cycle;
+        if (completion + 1 < array_dim_) continue;
+        const uint64_t window_start = completion - (array_dim_ - 1);
+        if (t < window_start || t > completion) continue;
+        out.valid = true;
+        // No re-wrap across the sweep: the 12-bit wrap was applied once to
+        // (base + imm12) at issue (spec sec 2.2, 7.1).
+        out.row = static_cast<uint32_t>(
+            static_cast<uint64_t>(queue[i].effective_row) + (t - window_start));
+        out.half = queue[i].tmma_hi;
+        out.last = (t == completion);
+        return out;
+    }
+    return out;
+}
+
 bool TensorUnit::current_tmemrd_port_conflict(uint32_t row_parity,
                                       uint32_t cycles_ahead) const {
     // logical_cycle_ is a Reg advanced in evaluate() and latched in commit().
@@ -258,11 +303,13 @@ uint32_t TensorUnit::compute_tile_fetches(uint32_t base) const {
     // One fetch = one 128-B ALIGNED bank-row read = one word per bank, which
     // is conflict-free BY CONSTRUCTION (an aligned 128-B read touches each of
     // the 32 banks exactly once). A contiguous array_dim x array_dim INT8
-    // tile therefore costs however many bank rows it SPANS: exactly two for a
-    // bank-row-aligned 256-B tile (100% of bytes used), three for a tile that
-    // is 16-B aligned (contract C1) but straddles a bank-row boundary. The
-    // extra read is the only cost of such a base -- it cannot cause a
-    // conflict, because each read is still one word per bank.
+    // tile costs however many bank rows it SPANS -- and the C1 operand rule
+    // (bank-row-aligned bases, PANIC_TENSOR_OPERAND_ALIGN otherwise) makes
+    // that exactly two for the 256-B tile at the default geometry, always: a
+    // base that straddled a bank-row boundary would span three, which is
+    // precisely the variable-length fill the rule exists to exclude. The
+    // general span formula below is kept as the honest arithmetic; under C1
+    // it never returns anything but ceil(tile_bytes / row_bytes).
     const uint32_t tile_bytes = array_dim_ * array_dim_;
     const uint32_t row_bytes = num_banks_ * 4u;
     if (row_bytes == 0) return 1u;
@@ -274,9 +321,61 @@ uint32_t TensorUnit::compute_stage_fetch_cycles(uint32_t a_base, uint32_t b_base
                                                 bool a_reused) const {
     // A and B are fetched on SEPARATE cycles, never concurrently -- that
     // separation is what makes inter-stream bank contention structurally
-    // impossible. A reuse hit skips the activation tile's reads entirely.
-    return (a_reused ? 0u : compute_tile_fetches(a_base)) +
-           compute_tile_fetches(b_base);
+    // impossible. The fill runs the weight tile's bank rows first and the
+    // activation tile's second (spec sec 4.6.1), and a reuse hit skips the
+    // activation phase entirely -- so a reuse fill is the B phase alone. The
+    // summands are written in that order to match; the total is what gates
+    // timing, and it is order-free.
+    return compute_tile_fetches(b_base) +
+           (a_reused ? 0u : compute_tile_fetches(a_base));
+}
+
+TensorUnit::FillReadEvent TensorUnit::fill_read_at(const FillEntry& fill,
+                                                   const TensorOp& op,
+                                                   uint64_t t) const {
+    // Per-cycle position within a fill, recovered from state the entry already
+    // latched at fill start. The fill occupies fetch_cycles consecutive cycles
+    // ending at fill_end_cycle, so its start is
+    //     start = fill_end_cycle - (fetch_cycles - 1)
+    // and cycle `t` is read index `t - start`. The read order is pinned (spec
+    // sec 4.6.1): the B tile's compute_tile_fetches(b_base) bank rows first,
+    // ascending from B's first covering row, then the A tile's, likewise
+    // ascending. On an A-reuse hit fetch_cycles IS the B count, so the index
+    // never reaches the A phase -- the skip needs no separate case.
+    FillReadEvent out;
+    if (fill.fetch_cycles == 0) return out;  // TMEMLD/TMEMZ: no fill, no read
+    const uint32_t row_bytes = num_banks_ * 4u;
+    if (row_bytes == 0) return out;
+    const uint64_t start = fill.fill_end_cycle - (fill.fetch_cycles - 1u);
+    if (t < start || t > fill.fill_end_cycle) return out;
+    const uint32_t index = static_cast<uint32_t>(t - start);
+    const uint32_t b_reads = compute_tile_fetches(op.b_base);
+    const bool in_b_phase = index < b_reads;
+    const uint32_t tile_base = in_b_phase ? op.b_base : op.a_base;
+    const uint32_t phase_index = in_b_phase ? index : index - b_reads;
+    out.valid = true;
+    // First covering bank row of the tile, then one row per elapsed cycle.
+    out.address = (tile_base - (tile_base % row_bytes)) + phase_index * row_bytes;
+    return out;
+}
+
+TensorUnit::FillReadEvent TensorUnit::compute_fill_read(
+    uint64_t t, const FillEntry* staged_fill) const {
+    const auto& fills = filled_.current();
+    const auto& queue = fifo_.current();
+    const size_t count = std::min(fills.size(), queue.size());
+    for (size_t i = 0; i < count; ++i) {
+        const FillReadEvent event = fill_read_at(fills[i], queue[i], t);
+        if (event.valid) return event;
+    }
+    // A fill's FIRST read lands on the very cycle its entry is staged, so the
+    // committed prefix above cannot see it -- exactly the same reason
+    // evaluate()'s schedule block consults the staged entry for same-cycle
+    // operand residency.
+    if (staged_fill != nullptr && count < queue.size()) {
+        return fill_read_at(*staged_fill, queue[count], t);
+    }
+    return FillReadEvent{};
 }
 
 uint32_t TensorUnit::compute_stage_slots_in_use(uint64_t now) const {
@@ -381,6 +480,15 @@ void TensorUnit::evaluate() {
     logical_cycle_.set_next(logical_cycle_.current() + 1);
     const uint64_t now = logical_cycle_.next();
 
+    // Boundary capture (observation-only). The header's ANCHOR pins the
+    // logical-to-real correspondence at the first evaluated cycle; begin_cycle()
+    // drops anything a frozen cycle staged, so the re-evaluation below re-stages
+    // an identical set and commit() emits it exactly once.
+    if (boundary_trace_ != nullptr) {
+        boundary_trace_->begin(sim_cycle_ != nullptr ? *sim_cycle_ : 0, now);
+        boundary_trace_->begin_cycle();
+    }
+
     // REGISTERED opcoll->unit edge via the pull model.
     if (opcoll_ != nullptr) {
         const auto& dispatched = opcoll_->current_output();
@@ -422,6 +530,24 @@ void TensorUnit::evaluate() {
         smem_acquire_.drive(true);
     } else if (smem_owned_.current() && !needs_smem_now) {
         smem_owned_.set_next(false);
+    }
+
+    // Boundary capture of the row-21a ownership handshake: the request level,
+    // and the two edges that bracket ownership. All three are read straight off
+    // the wires driven immediately above.
+    if (boundary_trace_ != nullptr) {
+        if (needs_smem_now) {
+            boundary_trace_->stage_smem_event(
+                now, TensorSmemEventKind::GRANT_REQUEST, false, false, 0);
+        }
+        if (smem_acquire_.value()) {
+            boundary_trace_->stage_smem_event(now, TensorSmemEventKind::ACQUIRE,
+                                              false, false, 0);
+        }
+        if (smem_owned_.current() && !needs_smem_now) {
+            boundary_trace_->stage_smem_event(now, TensorSmemEventKind::RELEASE,
+                                              false, false, 0);
+        }
     }
 
     // ---- Operand staging buffer: start a fill, if eligible ---------------
@@ -468,6 +594,23 @@ void TensorUnit::evaluate() {
         }
     }
 
+    // ---- Boundary capture of the staging fill's addressed read ----------
+    // A pure query over committed fill state plus the entry staged just above,
+    // whose first read is this cycle. One aligned bank-row read per fill cycle,
+    // walking the B tile's rows then the A tile's (spec sec 4.6.1); fills never
+    // overlap, so at most one record exists per cycle. A TMEMLD burst cannot
+    // land on a fill cycle either -- a fill may not start until that burst has
+    // passed -- so the two `read` sub-streams never collide.
+    if (boundary_trace_ != nullptr) {
+        const FillReadEvent fill_read = compute_fill_read(now, staged_fill);
+        if (fill_read.valid) {
+            boundary_trace_->stage_smem_event(now, TensorSmemEventKind::READ,
+                                              /*fill_read=*/true,
+                                              /*tmemld_burst=*/false,
+                                              fill_read.address);
+        }
+    }
+
     // ---- Schedule the next not-yet-scheduled FIFO entry, if eligible -----
     // Scheduled entries are always a prefix of fifo_ (scheduling proceeds
     // strictly in FIFO/arrival order -- back-to-back TMMAs chain forward,
@@ -504,6 +647,16 @@ void TensorUnit::evaluate() {
             entry.completion_cycle = compute_completion(next_op.type, now);
             entry.type = next_op.type;
             scheduled_.stage_push(entry);
+            // Boundary capture: a TMEMLD's single full-bandwidth SMEM burst is
+            // its execute cycle, which is the cycle it starts -- so the read is
+            // observed here rather than inferred from a later cycle.
+            if (boundary_trace_ != nullptr &&
+                next_op.type == InstructionType::TMEM_LOAD) {
+                boundary_trace_->stage_smem_event(now, TensorSmemEventKind::READ,
+                                                  /*fill_read=*/false,
+                                                  /*tmemld_burst=*/true,
+                                                  next_op.a_base);
+            }
             // Observation only: analyze the stream this op is about to run
             // and stage the result for commit(). Nothing here influences
             // entry.completion_cycle or any scheduling decision above.
@@ -523,6 +676,18 @@ void TensorUnit::evaluate() {
         }
     }
 
+    // ---- Boundary capture of the array->TMEM write edge -----------------
+    // A pure query over committed schedule state, evaluated once per cycle.
+    // An op scheduled THIS cycle cannot contribute: its first presented write
+    // is array_lat() + rmw_pipeline_depth_ + 1 cycles away.
+    if (boundary_trace_ != nullptr) {
+        const TmemWriteEvent write = compute_tmem_write(now);
+        if (write.valid) {
+            boundary_trace_->stage_tmem_write(now, write.row, write.half,
+                                              write.last);
+        }
+    }
+
     // ---- Completion check --------------------------------------------
     // Strictly serialized through the FIFO head: at most one completion per
     // cycle (the scheduled_ front, which corresponds to fifo_'s front).
@@ -534,6 +699,15 @@ void TensorUnit::evaluate() {
         req.warp_id = done.warp_id;
         req.type = done.type;
         next_completion_.drive(req);
+        // Boundary capture: the row-22 backward decrement, plus -- for the two
+        // OVERWRITING op types -- the single TMEM write they present, which by
+        // the uniform completion rule lands on this same cycle.
+        if (boundary_trace_ != nullptr) {
+            if (done.type != InstructionType::TMMA) {
+                boundary_trace_->stage_tmem_ovw(now, done.effective_row);
+            }
+            boundary_trace_->stage_completion(now, done.warp_id, done.type);
+        }
     }
 
     // Utilization scratch flag: any work resident this cycle (start-of-cycle
@@ -550,6 +724,12 @@ void TensorUnit::commit() {
     // FIFOs, logical clock, and SMEM grant) freezes in lockstep via this
     // early return, exactly like the other five canonical units.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+        // The frozen cycle is the boundary capture's logical->real map: no
+        // logical-time record is emitted (this cycle's staged set is dropped
+        // and re-staged identically next cycle), only the frozen REAL cycle.
+        if (boundary_trace_ != nullptr) {
+            boundary_trace_->record_stall(sim_cycle_ != nullptr ? *sim_cycle_ : 0);
+        }
         return;
     }
 
@@ -662,6 +842,12 @@ void TensorUnit::commit() {
     scheduled_analysis_.reset();
     stage_fill_this_cycle_.reset();
     stage_start_stalled_.reset();
+
+    // This cycle committed, so its staged boundary records are real: flush
+    // them in the schema's fixed stream order.
+    if (boundary_trace_ != nullptr) {
+        boundary_trace_->commit_cycle();
+    }
 
     commit_all();
 }

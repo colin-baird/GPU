@@ -371,6 +371,23 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     scheduler_->set_tmem_hazard_tracker(tmem_hazard_.get());
     tensor_->set_tmem_hazard_tracker(tmem_hazard_.get());
 
+    // TENSOR boundary-capture trace (tensor_boundary_trace.h). OBSERVATION
+    // ONLY, like the hazard tracker above: not a stage, not seeded/committed,
+    // on no modelled edge. Constructed only when the flag supplied a path, so
+    // an ordinary run leaves TensorUnit's hooks looking at a null pointer.
+    if (trace_options_.tensor_boundary_enabled()) {
+        TensorBoundaryTraceConfig boundary_config;
+        boundary_config.array_dim = config.tensor_array_dim;
+        boundary_config.mac_pipeline_depth = config.tensor_mac_pipeline_depth;
+        boundary_config.rmw_pipeline_depth = config.tmem_rmw_pipeline_depth;
+        boundary_config.tensor_fifo_depth = config.tensor_fifo_depth;
+        boundary_config.shared_mem_banks = config.shared_mem_banks;
+        boundary_config.num_warps = config.num_warps;
+        tensor_boundary_trace_ = std::make_unique<TensorBoundaryTraceWriter>(
+            trace_options_.tensor_boundary_path, boundary_config);
+        tensor_->set_boundary_trace(tensor_boundary_trace_.get());
+    }
+
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(),
                                                func_model, stats_);
     // Wire the drained-query callable into the panic controller. The
