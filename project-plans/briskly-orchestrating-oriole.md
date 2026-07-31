@@ -65,9 +65,11 @@ decrement) — plus the new array→TMEM edge quasar created.
 
 ## Phase 0 — housekeeping + boundary-capture schema (sim-side only)
 
-- **Land `project-plans/partitioned-sniffing-quasar.md`.** CLAUDE.md and
-  commit `969e704` reference it but the file was never copied into the
-  repo (it lived in the session plan directory). Land it with an
+- **Land `project-plans/partitioned-sniffing-quasar.md`.**
+  `resources/project_status.md` (the prefill progression and verdict
+  register) and commit `969e704`'s message reference it by path, but the
+  file was never copied into the repo (it lived in the session plan
+  directory). Land it with an
   **as-built postscript** covering the deviations discovered during
   execution: skip-at-issue gate replacing the stall-at-execute design, the
   two-bounds correction, `OUTPUT_REG=0` + fabric capture registers, the
@@ -172,8 +174,11 @@ carries storage (3a; the rest fold into the cluster fit).
   abutting weight runs for back-to-back tiles, activation start exactly
   +1, activation streams never overlapping, `TMEMLD`/`TMEMZ` strict
   ordering with the "execute may land ON the prior completion cycle"
-  identity and its bubble timing (the gap-41 formula), and completion
-  timing handoff to 3d.
+  identity and its bubble timing (interleave gap = `3 + L_tile −
+  array_dim` = 41 cycles at the defaults, `L_tile = 54`; derivation and
+  regression pin: the 41-cycle TMEMLD-interleave test in
+  `sim/tests/test_tensor_orchestrator.cpp`), and completion timing
+  handoff to 3d.
 - **3d — drain tracker + status**: walks the in-flight TMMA's descriptor
   during its drain, supplying tensor_mem's `acc_row_q` (= effective_row +
   out_row_idx), `acc_half_q`, `acc_last_q`; asserts completion at the
