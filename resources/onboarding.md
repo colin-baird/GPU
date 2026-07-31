@@ -8,7 +8,7 @@ This guide is for a new human contributor to the FPGA GPU Accelerator project. R
 
 A from-scratch GPU simulator and architectural design targeting FPGA synthesis. The goal is a single **streaming multiprocessor (SM)** — similar in concept to an NVIDIA SM — that executes SIMT workloads using the **RISC-V RV32IM ISA** plus two custom instructions, ultimately running quantized LLM inference (INT8 weights × INT8 activations).
 
-There is no RTL (Verilog) yet. The current deliverable is a **cycle-accurate C++ performance simulator** that models the full pipeline: Fetch → Decode → Issue → Operand Collect → Execute → Writeback. (Dispatch is a "pull model" with no dedicated stage — see *How the Simulator Is Structured* below.)
+The primary deliverable is a **cycle-accurate C++ performance simulator** that models the full pipeline: Fetch → Decode → Issue → Operand Collect → Execute → Writeback. (Dispatch is a "pull model" with no dedicated stage — see *How the Simulator Is Structured* below.) A synthesizable SystemVerilog implementation is being brought up incrementally under `/rtl/` (governed by `rtl/CLAUDE.md`), with the simulator kept realigned to RTL-measured truth. For what is built, what runs end-to-end (GPT-2 124M inference, bit-exact), and the current measured numbers, see [`project_status.md`](project_status.md).
 
 ---
 
@@ -71,36 +71,13 @@ kernel_cc/                 CUDA-flavored C/C++ kernel frontend (compiles to RISC
 
 tests/                     Workload benchmarks and ISA compliance
   riscv-isa/                 Official RISC-V ISA compliance test flow
-  matmul_shared_cc/ gemv_cc/ fused_linear_activation_cc/     (C -- primary)
-  softmax_row_cc/ embedding_gather_cc/ layernorm_lite_cc/
-  matmul/ matmul_shared/ gemv/ softmax_row/                   (.S -- reference)
-  fused_linear_activation/ embedding_gather/ layernorm_lite/
-  gemv_cc/ matmul_shared_cc/   C (kernel_cc) kernel ports + A/B parity benches
-  gemv_ragged_cc/            C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
-  softmax_cc/ rmsnorm_cc/    C (kernel_cc) SFU demonstration benches (EXP2NEG + in-kernel RECIP_NORM; RSQRT)
-  mlp_forward_cc/            C (kernel_cc) end-to-end MLP-forward inference bench: gather -> linear+SiLU -> linear -> RMSNorm -> logits chained in one launch -- the first end-to-end inference benchmark
-  gpt2_prefill_cc/           Full 12-layer GPT-2 124M prefill (the flagship deliverable);
-                              runs at ANY prompt length 1..1024 (--prompt-file / --seq-len,
-                              gated vs the fixed-point model by tools/gpt2_prefill_ref.py)
-  gpt2_decode_cc/            GPT-2 autoregressive decode: batch-1 generation (gpt2_decode_gen_cc_bench)
-                              and BATCHED LOCKSTEP decode of B streams (gpt2_decode_batch_cc_bench,
-                              --batch B / --steps N / --prefill-each / --dup-prompts,
-                              --looped-attention / --batched-attention /
-                              --tensor-attention / --no-tensor-attn arms; the
-                              M-padded TMMA tensor arm is the DEFAULT since P7
-                              (no crossover -- it wins at every T and warp count;
-                              2.59x on the attention class at the real B=16
-                              shape; 16.67M cyc/step fixed / 22.43M DDR3-800 =
-                              143.97 / 107.00 aggregate tok/s at B=16),
-                              --no-tensor-attn forces the scalar oracle),
-                              plus gpt2_generate_cc_bench: greedy completion of an ARBITRARY
-                              prompt (int32 ids in, ids + cycle split out; 1..1024 prompt
-                              tokens and a runtime KV depth, both bounded by the 512 MiB map
-                              rather than by kernel shapes). Driven end to end, text in /
-                              text out, by tools/gpt2_generate.py; its long free-running
-                              gate (CTest gpt2_generate_real_long: prompt 200 + 100 steps,
-                              ids + every step's int32 logits row bit-exact) is the slowest
-                              test in the suite by an order of magnitude
+  *_cc/                      C-primary workload benches (kernel_cc is the target language; a
+                              paired non-_cc directory is the hand-written .S reference
+                              baseline). Flagships: gpt2_prefill_cc/ (12-layer GPT-2 prefill
+                              at any prompt length) and gpt2_decode_cc/ (decode, batched
+                              decode, arbitrary-prompt generation via tools/gpt2_generate.py).
+                              The full per-directory map is in README.md § Repository Layout;
+                              gates and measured numbers in resources/project_status.md
   synthetic/                 Targeted spec-edge kernels
   run_workload_benchmarks.sh   Canonical benchmark runner
 
@@ -118,6 +95,7 @@ tools/                     Developer tooling (Python)
 
 resources/                 All design and simulator documentation
   gpu_architectural_spec.md   THE source of truth for all architecture decisions
+  project_status.md           Current state: capabilities, measured numbers, caveats, verdicts
   perf_sim_arch.md            Every simulator file documented (start here for the codebase map)
   trace_and_perf_counters.md  Trace generation + Stats performance-counter reference
   cpp_coding_standard.md      Naming, formatting, ownership conventions
@@ -340,6 +318,7 @@ When you add a new source file to the simulator, also add a description entry to
 
 | Question | Where to look |
 |----------|--------------|
+| What is built and how fast is it right now? | `resources/project_status.md` |
 | What does instruction X do? | `resources/gpu_architectural_spec.md` §2 |
 | How does the pipeline work? | `resources/gpu_architectural_spec.md` §4 |
 | What does file `foo.cpp` do? | `resources/perf_sim_arch.md` |
