@@ -32,10 +32,49 @@ not MByte). Current per-structure estimate:
 | SFU table | 1040 × 32b, **one shared true-dual-port BRAM** for both lanes (spec §2.3.4: "one true-dual-port BRAM36... each +2 lanes adds one BRAM36 replica") | 4 KB | 6 | ~68% |
 | Reconvergence stack, FIFOs, MSHRs | — | ~36 Kb | ~12 | — |
 | Tensor orchestrator FIFO | 128 entries × **48 b** RTL command records — **record width pinned 2026-07-31** as `tensor_pkg::tensor_cmd_t`: op type 2 b + warp 3 b + issue-resolved TMEM row 12 b + `tmma_hi` 1 b + two SMEM byte bases 15 b each (the sim `TensorOp`'s extra fields — the raw `imm12`, pc, raw instruction, issue cycle — are trace/debug-only and RTL omits them). `tensor_fifo_depth`, 2026-07 wait_group sizing; the old 16-deep FIFO fit in registers. The command front-end (`rtl/core/tensor_cmd_fe.sv`) wraps this queue with a second, **flop-based** queue — the 8-entry in-flight queue holding taken-but-not-completed ops, an `rtl/common/fifo_reg` at 8 × 48 b ≈ 384 FF — which adds **no** M10K and no DSP; probe `rtl-tensor-cmd-fe` (P8) **FIT-CONFIRMED 2026-07-31**: M10K still 2 / 0 DSP, 293 ALM / 557 regs, slack +0.734 ns — the in-flight queue stayed in flops (memory inference would be a rule-2 violation) and the packed-struct port is Quartus-accepted | 6 Kb | **2** (48 b exceeds the M10K's widest ×40 SDP mode, so the backing store width-pairs; probe `rtl-fifo-ram` (P7) **FIT-CONFIRMED 2026-07-31**: 2 M10K / 0 DSP, slack +0.968 ns) | — |
+| Tensor operand staging buffer | 2 tile-pair slots × (256 B weight tile + 256 B activation tile) = **1 KB ≈ 8 Kb of fabric REGISTERS**, plus a two-stage read-out (registered one-hot select → 40-term AND-OR mux, two ports) and a 1,024-bit-wide write path (`rtl/core/tensor_stage.sv`, spec §4.6.1). **Deliberately not block RAM — see the verdict below.** Probe `rtl-tensor-stage` (P9) **FIT-CONFIRMED 2026-07-31** (third fit, after the read-out split and a probe-harness re-pipeline): 0 M10K / 0 DSP / 4,598 ALM / 10,191 regs (~1.1 K probe scaffolding), fitter Successful, worst setup slack **+0.067 ns** — 150 MHz closed on a THIN margin; re-check at the cluster fit | 1 KB | **0** | — |
 | Copy engine | 8 × 128 B line buffers (`copy_engine_max_inflight`, spec §4.6.2) + 16-entry command FIFO (~110b RTL descriptor records: two bases, stride, packed shape, warp; sim extras are trace-only) ≈ 8 Kb + 1.8 Kb | ~1.3 KB | ~2 | — |
 | **Total** | | | **≈210** | |
 
 **≈210 of ≈557 M10K blocks (≈38%).**
+
+### Verdict — the operand staging buffer is FLOPS, not M10K or MLAB (2026-07-31, settled; do not re-litigate)
+
+**Decision: a flop array.** ~8 Kb of fabric registers, CE-gated by the freeze
+discipline and read out through muxes. Contract rule 2 is satisfied trivially:
+no RAM, no ROM, no wide multiply, so no `rtl/prim/` wrapper is instantiated and
+none is owed.
+
+**Why the M10K form was rejected — geometry, not preference.** A fill read is a
+whole aligned bank row: `shared_mem_banks × 32 b` = **1,024 bits landing in one
+cycle** (spec §4.6.1's full-bandwidth fetch), and the fill schedule is pinned
+with no drain slack, so the write cannot be spread across extra cycles. The
+M10K's widest simple-dual-port port is **×40** (CV-52002 Tables 2-6/2-7, quoted
+in the `prim_ram_sdp` header), so a 1,024-bit write port would need ~26 blocks
+ganged **purely for width** on a structure holding 8 Kb total — and the read
+side, which must serve 128-bit tile rows on two ports at once, would need its
+own gang on top. That is roughly 5% of the device's M10K population spent to
+store 1 KB.
+
+**Why MLABs were rejected.** They would mean a new `rtl/prim/` wrapper — four
+artifacts, documented power-up and read-during-write semantics, its own fit
+assertion — for 1 KB of storage, on the tree's least-load-bearing memory.
+
+**What the flop form costs instead.** ~8 K registers plus two SLOTS·DIM read
+muxes and the 1,024-bit write fan-out. **The mux, not the storage, was the
+risk** — and P9's first pass confirmed it: 0 M10K / 0 DSP / 4,211 ALM /
+9,966 regs, fitter Successful, but **−0.341 ns**, with the unit's own worst
+path `{a,w}_swz_q → {a,w}_rd_data_q` at **−0.267 ns** (swizzle-key XOR + 32:1
+select + 128-bit mux + bypass qualification in one cycle). The pre-approved
+remedy was applied **2026-07-31**: the read-out is now two cycles — a
+registered one-hot SELECT stage (key forward mux → XOR un-permutation → 5:32
+decode → 40-bit one-hot, plus the bypass compare) feeding a flat AND-OR MUX
+stage — so the sequencer's read-index lead becomes 2 and `str_ready_next2`
+replaces `str_ready_next`. **The storage medium did not change and does not
+need to: the ×40 SDP port limit above is unmoved by any timing result.** Cost
+of the split is +82 registers. (P9's *worst* path, −0.341 ns, was the probe
+harness's own single-cycle stimulus-decode + 350-bit fold XOR, not the design;
+the harness now registers its decode and pipelines the fold.)
 
 *(SFU table sizing: TDP caps native block width at ×20 — 512×20 is the widest
 true-dual-port mode; the ×32/×40 modes are SDP-only (CV-52002 Tables 2-7/2-8,
@@ -157,6 +196,7 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 | P5 (`synth_probe_ram_sdp`, one `prim_ram_sdp` 256×32 `OUTPUT_REG=1`) | **1 M10K / 0 DSP**, fitter Successful, slack **+3.55 ns** (17 ALM / 51 regs) | does a 256×32 simple-dual-port array actually land in **one** M10K at 100% fill (rather than a width-paired block-pair or MLABs), and does the block's own output register close 150 MHz? This is the per-instance unit the entire M10K audit above multiplies. |
 | P6 (`tensor_mem`, the full TMEM unit: 64 slices + RMW datapath) | **52 M10K / 0 DSP**, fitter Successful, slack **+0.534 ns** (3,139 ALM / 4,167 regs) | the whole unit closes 150 MHz through the 16 fabric INT32 adders, and the fitter packs same-control slices across the ×40 block boundary — 52 blocks, BELOW the 64-block per-instance geometry (the mult-pack story in reverse: in-context packing beat the estimate). First `OUTPUT_REG=0` datapoint. |
 | P7 (`synth_probe_fifo_ram`, one `rtl/common/fifo_ram` at the command-queue shape: DEPTH 128 × WIDTH 48) | **HARVESTED 2026-07-31: all assertions pass — 2 M10K / 0 DSP / 106 ALM / 191 regs, slack +0.968 ns, 150 MHz closed** | does a 128×48 backing store width-pair into exactly **two** M10K blocks (48 b exceeds the ×40 SDP mode, so one block cannot hold it; three blocks or an MLAB spill would refute the audit row above), and — the more interesting question — does the show-ahead control path (read-ahead issue rule, bypass/skid admission mux, occupancy counters) close 150 MHz? The storage here is trivial; the control path is the risk. |
+| P9 (`synth_probe_tensor_stage`, `tensor_stage` at its default shape: SLOTS 2, DIM 16, BANKS 32, ADMIT_DEPTH 8) | **HARVESTED 2026-07-31 (third fit): ALL ASSERTIONS PASS — 0 M10K / 0 DSP / 4,598 ALM / 10,191 regs, fitter Successful, worst setup slack +0.067 ns — 150 MHz closed on a THIN margin (re-check at cluster fit).** First pass failed timing at −0.341 ns (TNS −1.307) from two distinct causes, both fixed: (1) the DUT's read-out at −0.267 ns (`{a,w}_swz_q → {a,w}_rd_data_q`, plus `fill_wr_is_a_q → a_rd_data_q` for the bypass qualification on the same path) → **read-out split into a registered one-hot SELECT stage and a flat AND-OR MUX stage**, +82 regs, read latency 1 → 2, sequencer lead 1 → 2; (2) the worst path was the **probe harness itself** (`ctrl_q[5]/data_q[*] → fold_q`: a single-cycle stimulus decode plus a ~350-bit fold XOR tree) → harness stimulus decode registered and the fold pipelined into four partials plus a combine. `expected.json` unchanged (M10K == 0, DSP == 0, fitter Successful, slack ≥ 0). | the **read-out path** is the question. 0 M10K / 0 DSP is the rule-2 assertion (anything else means the fitter inferred memory behind the design's back on a structure with no wrapper). The real risk is whether two independent 32:1 × 128 b muxes over an 8 Kb flop array — each with the §2.2 XOR row un-permutation ahead of its select and a read-during-write bypass off the 1,024-bit fill return folded in behind it — close 150 MHz, plus the ALM truth for the buffer and its 1,024-bit write fan-out. Wanted BEFORE the stream sequencer pins against this boundary: a miss costs a read-out pipeline stage the sequencer must absorb. (Register count includes the probe's own 1,024-bit stimulus shifter — ~1 K flops of scaffolding above the unit's ~8 K.) |
 
 **Bisection (2026-07-30, `rtl/synth/probes/pe_pack/`): the 32-bit adder on
 the product is what blocks 3-packing.** The pe_pack probe reproduces the

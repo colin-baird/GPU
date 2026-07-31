@@ -70,6 +70,8 @@ add_rtl_replay_exe(rtl_replay_tensor_mem replay_tensor_mem.cpp
                    tensor_mem.f tensor_mem Vtensor_mem)
 add_rtl_replay_exe(rtl_replay_tensor_cmd_fe replay_tensor_cmd_fe.cpp
                    tensor_cmd_fe.f tensor_cmd_fe Vtensor_cmd_fe)
+add_rtl_replay_exe(rtl_replay_tensor_stage replay_tensor_stage.cpp
+                   tensor_stage.f tensor_stage Vtensor_stage)
 
 # ---- capture fixtures + retro-fill replays --------------------------------
 #
@@ -148,5 +150,8 @@ foreach(workload matmul attention gpt2)
                         TRACE ${rtl_replay_trace_${workload}})
     add_rtl_replay_test(NAME rtl_replay_tensor_cmd_fe_${workload}
                         WORKLOAD ${workload} EXE rtl_replay_tensor_cmd_fe
+                        TRACE ${rtl_replay_trace_${workload}})
+    add_rtl_replay_test(NAME rtl_replay_tensor_stage_${workload}
+                        WORKLOAD ${workload} EXE rtl_replay_tensor_stage
                         TRACE ${rtl_replay_trace_${workload}})
 endforeach()

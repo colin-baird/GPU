@@ -79,6 +79,7 @@ set(RTL_LOCKSTEP_SCALE 1 CACHE STRING
 math(EXPR RTL_LOCKSTEP_ARRAY_ITERATIONS "200 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_MEM_ITERATIONS "1200 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_CMD_FE_ITERATIONS "300 * ${RTL_LOCKSTEP_SCALE}")
+math(EXPR RTL_LOCKSTEP_STAGE_ITERATIONS "24 * ${RTL_LOCKSTEP_SCALE}")
 
 foreach(xmode IN ITEMS 0 unique)
     add_rtl_lockstep_exe(rtl_lockstep_tensor_array_x${xmode}
@@ -105,6 +106,18 @@ foreach(xmode IN ITEMS 0 unique)
     add_test(NAME rtl_lockstep_tensor_cmd_fe_x${xmode}
              COMMAND rtl_lockstep_tensor_cmd_fe_x${xmode}
                      --iterations=${RTL_LOCKSTEP_CMD_FE_ITERATIONS})
+
+    add_rtl_lockstep_exe(rtl_lockstep_tensor_stage_x${xmode}
+                         lockstep_tensor_stage.cpp
+                         tensor_stage.f tensor_stage Vtensor_stage ${xmode})
+    # The reference is the contract model the unit's L1 suite also uses; one
+    # statement of the contract, checked from two directions.
+    target_include_directories(rtl_lockstep_tensor_stage_x${xmode} PRIVATE
+                               ${RTL_ROOT}/tb/tensor_cmd_fe
+                               ${RTL_ROOT}/tb/tensor_stage)
+    add_test(NAME rtl_lockstep_tensor_stage_x${xmode}
+             COMMAND rtl_lockstep_tensor_stage_x${xmode}
+                     --iterations=${RTL_LOCKSTEP_STAGE_ITERATIONS})
 endforeach()
 
 # The comparator's self-check. Each mutation breaks exactly one thing -- and
@@ -116,7 +129,7 @@ endforeach()
 # expect_divergence.sh is the replay half's, unchanged: it requires BOTH a
 # nonzero exit status AND a DIVERGENCE line, so a crash or an argument typo
 # cannot be mistaken for a caught mutation.
-foreach(unit tensor_array tensor_mem tensor_cmd_fe)
+foreach(unit tensor_array tensor_mem tensor_cmd_fe tensor_stage)
     foreach(mutation ref-shift ref-value dut-input-drop freeze-skew)
         add_test(NAME rtl_lockstep_${unit}_mutate_${mutation}
                  COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh

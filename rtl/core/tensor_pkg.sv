@@ -87,7 +87,15 @@ package tensor_pkg;
     localparam int TENSOR_WARP_W   = 3;     // $clog2(MAX_WARPS)
     localparam int SMEM_SIZE_WORDS = 8192;  // 32 KB, spec 5.7 default
     localparam int SMEM_ADDR_W     = 15;    // $clog2(SMEM_SIZE_WORDS * 4)
+    localparam int SMEM_BANKS      = 32;    // spec 5.7 shared_mem_banks
     localparam int TENSOR_OP_W     = 2;
+
+    // Operand staging buffer capacity (spec 4.6.1 tensor_stage_pair_slots).
+    // One slot is an activation tile plus a weight tile (2 x 256 B at the
+    // default geometry). Two slots are what keeps the steady-state cadence at
+    // TENSOR_ARRAY_DIM cycles/tile despite the start gate; one slot serializes
+    // fill behind stream and is not a supported operating point.
+    localparam int TENSOR_STAGE_PAIR_SLOTS = 2;
 
     typedef enum logic [TENSOR_OP_W-1:0] {
         TENSOR_OP_TMMA   = 2'd0,

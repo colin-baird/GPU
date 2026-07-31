@@ -1,0 +1,245 @@
+// synth_probe_tensor_stage — standalone fit-assertion top for tensor_stage at
+// its default shape: SLOTS = 2, DIM = 16, BANKS = 32, ADMIT_DEPTH = 8.
+//
+// The probe question is the READ-OUT PATH. The staging buffer is a flop array
+// by decision (no RAM, no wrapper — see the unit header's geometry rationale),
+// so the storage itself is uninteresting: ~8 Kb of registers that must land as
+// 0 M10K and 0 DSP, and anything else means the fitter inferred memory behind
+// the design's back. What is not obvious is whether the read-out closes
+// 150 MHz on this device.
+//
+// The first pass answered that: it did NOT. The single-cycle read-out missed
+// by -0.267 ns on {a,w}_swz_q -> {a,w}_rd_data_q — the swizzle-key XOR, the
+// 32:1 select, the 128-bit mux and the bypass qualification all in one cycle.
+// The unit now splits that into a registered one-hot SELECT stage and a flat
+// AND-OR MUX stage, so this probe re-asks the question of the split form: does
+// the SELECT stage (key forward mux -> XOR -> 5:32 decode -> flop, plus the
+// bypass compare against the in-flight fill) and does the MUX stage (40-term
+// one-hot AND-OR over 128 bits -> flop) each close, and what does the buffer
+// plus its 1,024-bit write fan-out cost in ALMs?
+//
+// What this probe does NOT measure: the cross-module path from the sequencer's
+// start decision into the (combinational) index port. The stimulus here comes
+// straight off flops, so the SELECT stage is measured from a register, which
+// is the unit's own truth; the sequencer-side leg is a cluster-fit question.
+//
+// Secondary questions the same fit answers: the ALM cost of ~8 Kb of buffer
+// plus its 1,024-bit-wide write path (the ledger row in
+// resources/fpga_resource_budget.md), and whether the fill address generator,
+// the slot lifetime counters and the ownership handshake add anything to the
+// critical path.
+//
+// Reading the numbers: the register count includes this probe's own 1,024-bit
+// stimulus shift register, which is ~1 K flops of scaffolding on top of the
+// unit's ~8 K of buffer. The stimulus MUST be 1,024 distinct bits — a
+// replicated or constant fill would let the fitter collapse the very read mux
+// the probe exists to measure.
+//
+// Everything is registered on both sides so nothing can be trimmed and STA
+// sees real reg->reg paths. Two harness details matter, both because the first
+// pass's WORST path (-0.341 ns) was the harness itself, not the DUT:
+//
+//   - The stimulus decode is REGISTERED. Every DUT input is a flop output, not
+//     a gate on top of one; the sole exception is str_take, which must be
+//     qualified by the DUT's own str_valid to stay interface-legal.
+//   - The output fold is PIPELINED: per-group partial XOR registers, then a
+//     second-stage combine into one output register, keeping I/O at 4 pins
+//     under VIRTUAL_PIN. A single ~350-bit XOR tree stacked on the DUT's
+//     combinational outputs was the harness's own critical path and told us
+//     nothing about the design.
+//
+// The fold's first stage is still the capture flop for the DUT's COMBINATIONAL
+// outputs (seq_take, smem_acquire, smem_rd_en/addr, the str_* view): they leave
+// the unit unregistered by design, and the probe — not the unit — provides the
+// endpoint that makes them real reg->reg paths, which is what the sequencer and
+// the SMEM banks will do.
+//
+// The requests are gated by the DUT's own legality flags — str_take by
+// str_valid — which is the structural obligation a real consumer carries.
+//
+// Synthesis-only: never simulated, never part of the SM. Probe assertions live
+// in expected.json, checked by ../common/parse_fit.py. Written to the
+// conservative multi-frontend subset (explicit widths, no apostrophe casts):
+// Quartus Lite is one of the consumers.
+module synth_probe_tensor_stage (
+    input  logic clk,
+    input  logic rst_n,
+    input  logic din,
+    output logic dout
+);
+
+    localparam int SLOTS   = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS;  // 2
+    localparam int DIM     = tensor_pkg::TENSOR_ARRAY_DIM;         // 16
+    localparam int BANKS   = tensor_pkg::SMEM_BANKS;               // 32
+    localparam int CMD_W   = tensor_pkg::TENSOR_CMD_W;             // 48
+    localparam int FILL_W  = BANKS * 32;                           // 1024
+    localparam int CHUNK_W = DIM * tensor_pkg::TENSOR_ACT_W;       // 128
+    localparam int SLOT_W  = $clog2(SLOTS);                        // 1
+    localparam int ROW_W   = $clog2(DIM);                          // 4
+    localparam int ADDR_W  = tensor_pkg::SMEM_ADDR_W;              // 15
+
+    // ---- stimulus ---------------------------------------------------------
+    // One 1,024-bit shift register supplies the fill return (all distinct
+    // bits), the command record, and the read indices; a small control shifter
+    // supplies the handshake requests.
+    logic [FILL_W-1:0] data_q;
+    logic [6:0]        ctrl_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            data_q <= '0;
+            ctrl_q <= '0;
+        end else begin
+            data_q <= {data_q[FILL_W-2:0], din};
+            ctrl_q <= {ctrl_q[5:0], data_q[FILL_W-1] ^ din};
+        end
+    end
+
+    tensor_pkg::tensor_cmd_t seq_cmd_q;
+    assign seq_cmd_q = data_q[CMD_W-1:0];
+
+    // Registered stimulus decode: every DUT input below is a flop output.
+    logic                seq_valid_q;
+    logic                inflight_full_q;
+    logic                w_rd_en;
+    logic [SLOT_W-1:0]   w_rd_slot;
+    logic [ROW_W-1:0]    w_rd_row;
+    logic                a_rd_en;
+    logic [SLOT_W-1:0]   a_rd_slot;
+    logic [ROW_W-1:0]    a_rd_row;
+    logic                smem_port_busy_q;
+    logic                stall;
+    logic                take_en_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            seq_valid_q      <= 1'b0;
+            inflight_full_q  <= 1'b0;
+            w_rd_en          <= 1'b0;
+            a_rd_en          <= 1'b0;
+            smem_port_busy_q <= 1'b0;
+            stall            <= 1'b0;
+            take_en_q        <= 1'b0;
+            w_rd_slot        <= '0;
+            a_rd_slot        <= '0;
+            w_rd_row         <= '0;
+            a_rd_row         <= '0;
+        end else begin
+            seq_valid_q      <= ctrl_q[0];
+            inflight_full_q  <= ctrl_q[1] && data_q[3];
+            w_rd_en          <= ctrl_q[2];
+            a_rd_en          <= ctrl_q[3];
+            smem_port_busy_q <= ctrl_q[4] && data_q[5];
+            stall            <= ctrl_q[5] && data_q[7];
+            take_en_q        <= ctrl_q[6];
+            w_rd_slot        <= data_q[CMD_W +: SLOT_W];
+            a_rd_slot        <= data_q[CMD_W+SLOT_W +: SLOT_W];
+            w_rd_row         <= data_q[CMD_W+2*SLOT_W +: ROW_W];
+            a_rd_row         <= data_q[CMD_W+2*SLOT_W+ROW_W +: ROW_W];
+        end
+    end
+
+    // ---- DUT --------------------------------------------------------------
+    logic                str_valid;
+    tensor_pkg::tensor_cmd_t str_cmd;
+    logic [SLOT_W-1:0]   str_w_slot;
+    logic [SLOT_W-1:0]   str_a_slot;
+    logic                str_uses_slot;
+    logic                str_ready;
+    logic                str_ready_next2;
+    logic                w_rd_valid_q;
+    logic [CHUNK_W-1:0]  w_rd_data_q;
+    logic                a_rd_valid_q;
+    logic [CHUNK_W-1:0]  a_rd_data_q;
+    logic                smem_rd_en;
+    logic [ADDR_W-1:0]   smem_rd_addr;
+    logic                burst_data_valid_q;
+    logic                smem_req;
+    logic                smem_owned_q;
+    logic                smem_acquire;
+    logic                seq_take;
+    logic                str_take;
+
+    assign str_take = take_en_q && str_valid;
+
+    tensor_stage #(
+        .SLOTS      (SLOTS),
+        .DIM        (DIM),
+        .BANKS      (BANKS),
+        .ADMIT_DEPTH(8),
+        .A_REUSE    (1)
+    ) u_stage (
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .seq_valid_q       (seq_valid_q),
+        .seq_cmd_q         (seq_cmd_q),
+        .inflight_full_q   (inflight_full_q),
+        .str_valid         (str_valid),
+        .str_cmd           (str_cmd),
+        .str_w_slot        (str_w_slot),
+        .str_a_slot        (str_a_slot),
+        .str_uses_slot     (str_uses_slot),
+        .str_ready         (str_ready),
+        .str_ready_next2   (str_ready_next2),
+        .w_rd_en           (w_rd_en),
+        .w_rd_slot         (w_rd_slot),
+        .w_rd_row          (w_rd_row),
+        .a_rd_en           (a_rd_en),
+        .a_rd_slot         (a_rd_slot),
+        .a_rd_row          (a_rd_row),
+        .w_rd_valid_q      (w_rd_valid_q),
+        .w_rd_data_q       (w_rd_data_q),
+        .a_rd_valid_q      (a_rd_valid_q),
+        .a_rd_data_q       (a_rd_data_q),
+        .smem_rd_en        (smem_rd_en),
+        .smem_rd_addr      (smem_rd_addr),
+        .smem_rd_data_q    (data_q),
+        .burst_data_valid_q(burst_data_valid_q),
+        .smem_req          (smem_req),
+        .smem_owned_q      (smem_owned_q),
+        .smem_port_busy_q  (smem_port_busy_q),
+        .seq_take          (seq_take),
+        .smem_acquire      (smem_acquire),
+        .str_take          (str_take),
+        .stall             (stall)
+    );
+
+    // ---- output capture + fold --------------------------------------------
+    // The DUT's COMBINATIONAL outputs get a per-bit CAPTURE stage: one flop
+    // per bit, wired 1:1 with ZERO logic in between. That is exactly their
+    // in-cluster consumer shape — each terminates in one register (the grant
+    // register, tensor_cmd_fe's pop path, the bank address register) — and it
+    // keeps every output register-terminated for STA without stacking the
+    // probe's own fold tree on top of the DUT's combinational cone. Folding
+    // them in the same cycle added 2-3 ALM levels of pure harness artifact,
+    // which is what the second P9 pass measured on the admission cone.
+    localparam int CTL_W = 4 + ADDR_W + 1 + CMD_W + 2*SLOT_W + 3;
+    logic [CTL_W-1:0] ctl_cap_q;
+
+    // Registered outputs and the wide data buses keep the partial-fold form:
+    // they are already flop-to-flop, so no capture stage is owed.
+    logic fold_w_q;
+    logic fold_a_q;
+    logic fold_reg_q;
+    logic fold_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ctl_cap_q  <= '0;
+            fold_w_q   <= 1'b0;
+            fold_a_q   <= 1'b0;
+            fold_reg_q <= 1'b0;
+            fold_q     <= 1'b0;
+        end else begin
+            ctl_cap_q  <= {seq_take, smem_acquire, smem_req, smem_rd_en,
+                           smem_rd_addr, str_valid, str_cmd, str_w_slot,
+                           str_a_slot, str_uses_slot, str_ready,
+                           str_ready_next2};
+            fold_w_q   <= ^w_rd_data_q;
+            fold_a_q   <= ^a_rd_data_q;
+            fold_reg_q <= ^{w_rd_valid_q, a_rd_valid_q, burst_data_valid_q,
+                            smem_owned_q};
+            fold_q     <= fold_w_q ^ fold_a_q ^ fold_reg_q ^ (^ctl_cap_q);
+        end
+    end
+    assign dout = fold_q;
+
+endmodule
