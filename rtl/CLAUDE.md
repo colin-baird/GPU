@@ -120,8 +120,9 @@ new cross-stage edge.
 
 Every state element has an explicit reset or a documented power-up value in its
 `rtl/prim/` wrapper. No logic may depend on X. Verilator gate runs execute with
-both `--x-assign 0` and `--x-assign unique` **(planned harness flag pair)**; any
-behavioral difference between the two runs is a bug.
+both `--x-assign 0` and `--x-assign unique` (each unit TB and lockstep TB is
+built and registered in both modes); any behavioral difference between the two
+runs is a bug.
 
 ### 6. Evaluate RTL changes on the right axes
 
@@ -151,17 +152,20 @@ rung is mechanical, so the ladder is an agent-executable definition of done:
   (test-author), never derived from observed sim behavior — L1 is the only rung
   that can catch an error BOTH implementations share.
 - **L2 — workload trace replay.** The sim runs existing benchmarks with boundary
-  capture at this unit's edges (**planned**: timing-model boundary-trace dump,
-  schema = `timing_discipline.md`'s per-boundary inventory); the generic replay
-  harness (**planned**, lives in `rtl/tb/`) drives the captured stimulus into the
-  RTL and compares every output at every clock edge, reporting the first
-  divergence with cycle + signal. This imports the entire mature workload corpus
-  down to unit granularity with zero surrounding RTL.
+  capture at the unit's edges (the timing-model boundary-trace dump:
+  `--tensor-boundary-trace` on `gpu_sim`, `GPU_SIM_TENSOR_BOUNDARY_TRACE` for
+  the self-contained benches; schema is normative in
+  `trace_and_perf_counters.md` §4, derived from `timing_discipline.md`'s
+  per-boundary inventory); the generic replay harness (`rtl/tb/replay/`)
+  drives the captured stimulus into the RTL and compares every output at every
+  clock edge, reporting the first divergence with cycle + signal. This imports
+  the entire mature workload corpus down to unit granularity with zero
+  surrounding RTL.
 - **L3 — random lockstep cosim.** One process instantiates the Verilated unit AND
-  the corresponding C++ timing-model stage object (**planned** harness), drives
-  both with identical constrained-random legal stimulus — backpressure storms,
-  full FIFOs, simultaneous contention the workloads never produce — and compares
-  cycle by cycle.
+  the corresponding C++ timing-model stage object (the `LockstepHarness` in
+  `rtl/tb/lockstep/`), drives both with identical constrained-random legal
+  stimulus — backpressure storms, full FIFOs, simultaneous contention the
+  workloads never produce — and compares cycle by cycle.
 - **L4 — physical.** The standalone fit assertion (exact resources + Fmax in
   isolation) on the remote worker; the unit stays `SYNTH-PENDING` until the
   result is collected.
@@ -181,13 +185,13 @@ cluster's outer edges — with clusters growing until the full SM is the DUT. At
 that point the runner RTL backend turns on and the end-to-end gates take over as
 the standing regression.
 
-**Phase-0 prerequisite (sim-side, buildable now):** the boundary trace capture,
-the replay harness, and the lockstep cosim wrapper are C++/harness work in the
-existing sim tree, testable with existing infra, and must land BEFORE the first
-`rtl/core/` unit. Building the capture is also a forcing function: any sim
-boundary that cannot be expressed as a wire-level trace record is a boundary
-that would not have mapped to RTL — finish that boundary's
-`timing_discipline.md` refactor first.
+**The harness stack (landed):** the boundary trace capture (sim-side), the
+replay harness (`rtl/tb/replay/`), and the lockstep cosim wrapper
+(`rtl/tb/lockstep/`) exist and are proven on the shipped tensor units. New
+`rtl/core/` units use them from day one. The capture remains a forcing
+function: any sim boundary that cannot be expressed as a wire-level trace
+record is a boundary that would not have mapped to RTL — finish that
+boundary's `timing_discipline.md` refactor before capturing it.
 
 ## Validation tiers
 

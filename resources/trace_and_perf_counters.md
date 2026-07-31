@@ -43,6 +43,25 @@ All tracing flags are parsed by the runner. Source of truth:
 | `--functional-only` | (lifecycle) | Skips the timing model entirely. Disables both the text trace and structured trace (neither is produced without a `TimingModel`). |
 | `--tmemrd-hazard-fatal=<true\|false>` | perf counters | Whether a detected same-warp `TMEMRD` hazard (`tmemrd_hazard_violations`, §6.3 Tensor core) aborts the run with an immediate `std::runtime_error`, or is merely counted. Sets `SimConfig::tmemrd_hazard_fatal`; also settable as `"tmemrd_hazard_fatal": false` in a JSON config. **Default ON** — hardware has no *ordering* gate on `TMEMRD` (spec §4.3: the outstanding-tensor counter gates `TWAIT` only; `TMEMRD`'s one gate is the structural row-parity read-port gate, which confers no ordering), so a pending-row read is a kernel bug that would corrupt silently on RTL, and a development simulator fails loudly. Pass `=false` (or `=0`) only to measure a violating kernel instead of stopping at the first read; the counter always counts either way. |
 
+### 1.0.1 Capture environment variables (workload benches)
+
+The workload benches under `tests/` build their own `TimingModel`s rather than
+going through the runner, so the boundary capture reaches them through the
+environment instead of a flag. Source of truth:
+[`tests/common/tensor_boundary_capture.h`](../tests/common/tensor_boundary_capture.h).
+
+| Variable | Effect |
+|----------|--------|
+| `GPU_SIM_TENSOR_BOUNDARY_TRACE=<prefix>` | Enables the boundary capture for every launch of the bench, writing `<prefix>.<n>.trace` with `n` counting launches within the process from `0`. Unset or empty means no capture and no behavioral change. The per-launch suffix is mandatory rather than cosmetic: each launch gets a fresh `TimingModel` and therefore a fresh writer, so a shared path would leave only the last launch's dump. |
+| `GPU_SIM_TENSOR_BOUNDARY_TRACE_LAUNCH=<n>` | Narrows the capture to launch index `n`. Numbering is unaffected by the selector, so the index a full capture reports is the index to pin. A bench that sweeps a verification matrix runs hundreds of launches; the selector keeps a capture fixture's output to the single launch its replay consumes. |
+
+The hook is `apply_tensor_boundary_capture(TimingTraceOptions&)`, called once
+per launch by `run_launch()`
+([`tests/common/launch_sequencer.h`](../tests/common/launch_sequencer.h)) —
+which covers every launch-sequencer bench, including the multi-launch GPT-2
+chains — and directly by `matmul_shared_cc_bench`, which constructs its
+`TimingModel` itself.
+
 The text and structured channels are independent: you can pass both, one, or
 neither. Example invocation producing all three outputs at once:
 
@@ -453,6 +472,12 @@ makes the capture **stall-idempotent**: a frozen cycle drops its staged records
 - **Producer.** `TensorUnit` is the sole producer. Each record stream is hooked
   at the one point where its event is a wire-level fact over committed state;
   see the per-record table in §4.4.
+- **Capture entry points.** `--tensor-boundary-trace=<path>` on the runner;
+  `GPU_SIM_TENSOR_BOUNDARY_TRACE` / `..._LAUNCH` in the environment for the
+  workload benches (§1.0.1).
+- **Consumers.** The RTL workload trace replays in
+  [`rtl/tb/replay/`](../rtl/tb/replay/) — ladder rung L2 of `rtl/CLAUDE.md`.
+  See §4.5 for what a replay derives from these records and what it does not.
 
 ### 4.3 File format
 
@@ -556,6 +581,67 @@ without overlapping and at most one `TMEM_WRITE` exists per cycle. `row` is
 §4.6.1: completion fires the cycle the op's final TMEM write is presented), a
 `TMEMLD`/`TMEMZ`'s `TMEM_OVW` and its `COMPLETION` carry the same cycle, and a
 `TMMA`'s `last=1` `TMEM_WRITE` carries the same cycle as its `COMPLETION`.
+
+### 4.5 What a replay derives from the capture
+
+The consumers of this schema are the RTL workload trace replays in
+[`rtl/tb/replay/`](../rtl/tb/replay/), which drive captured stimulus into the
+shipped RTL units and compare every output at every clock edge. What they read
+out of the records is the contract this schema has to keep stable; anything
+listed here that a schema change would break is a breaking change.
+
+**Op identity.** Ops start in FIFO order and completions serialize through the
+FIFO head (spec §4.6.1), so the *N*th `OP_ACCEPT` is the *N*th `COMPLETION`.
+That pairing is the only handle a replay has on which operand bases belong to
+which schedule; it is checked (type and warp must agree), not assumed. An
+`OP_ACCEPT` with no `COMPLETION` is an op still in flight when the capture
+ended and is dropped — its schedule is unobservable.
+
+**Timing, entirely from CONFIG plus a completion cycle.** No geometry constant
+is hardcoded. From a `TMMA`'s completion cycle `C`:
+
+| Quantity | Derivation |
+|----------|------------|
+| weight-stream start `S` | `C − (array_dim + 2·array_dim + mac_pipeline_depth + rmw_pipeline_depth)` |
+| weight beats | `[S, S + array_dim − 1]` |
+| activation beats | `[S + 1, S + array_dim]` |
+| array output-row commits | each `TMEM_WRITE` cycle minus `rmw_pipeline_depth` |
+| accumulate-beat entry at the TMEM port | each `TMEM_WRITE` cycle minus `rmw_pipeline_depth` |
+| overwrite entry at the TMEM port | the `TMEM_OVW` cycle minus 1 (the overwrite port is depth 1) |
+
+The two "minus `rmw_pipeline_depth`" rows are the same cycle seen from both
+sides of the array→TMEM edge, which is what lets one capture drive both units.
+
+**Values, entirely from the oracles.** The capture carries no data bytes, so a
+replay generates SMEM contents as a deterministic function of the byte address
+alone (`byte(addr) = f(seed, addr)`), reads operand tiles out of them through
+the spec §2.2 row un-permutation (`isa::tensor_tile_row_addr()`, applied at
+staging-buffer read-out per §4.6.1), and takes expected values from
+`execute_tmma_tile()` and `FunctionalTensorMemory`. Address-keyed generation is
+what makes DUT stimulus and oracle input agree without a side channel,
+including across an A-tile reuse where two `TMMA`s read the same base at
+different times.
+
+**Time base.** A replay advances in REAL cycles. It walks real time forward
+from `ANCHOR`: a real cycle named by a `STALL` record is frozen (the DUT's
+`stall` pin is asserted and no logical cycle is spent) and every other real
+cycle advances logical time by one. That is the same statement as
+`real(L) = anchor_real + (L − anchor_logical) + stalls_before(L)`, constructed
+so the two cannot disagree about which cycles the "stalls before" set contains.
+
+**What the schema does not carry, and why it does not need to.** Operand bytes
+(supplied by the generator), `TMEMRD` traffic (`TMEM_READ` never enters the
+orchestrator FIFO, so a replay drives the read port only during its
+end-of-trace readback drain), and the per-op association of `TMEM_WRITE` /
+`TMEM_OVW` records (recovered from the FIFO-order pairing above, then
+cross-checked against each op's derived window).
+
+**One boundary the schema can express but the RTL port cannot.** `TMEM_WRITE`
+`row` is deliberately not re-wrapped, so a `TMMA` based near the top of the row
+space sweeps past `0xFFF`. The RTL row ports are `TMEM_ROW_W` = 12 bits, and
+the wrap policy past the row space is not pinned by the spec, so a replay
+refuses such a record rather than truncating silently. No workload in the
+corpus produces one.
 
 ---
 
@@ -928,6 +1014,26 @@ The copy engine's observability surface has its own coverage:
   per-cycle snapshot, including the all-zero case for a binary that issues
   no `CPASYNC`.
 
+The §4 boundary capture is pinned from both ends:
+
+- [`sim/tests/test_tensor_boundary_trace.cpp`](../sim/tests/test_tensor_boundary_trace.cpp)
+  is the producer side — a fixture kernel dumped and compared byte-for-byte
+  against the committed golden
+  [`sim/tests/data/tensor_boundary_golden.trace`](../sim/tests/data/tensor_boundary_golden.trace).
+- [`rtl/tb/replay/tb_replay_selftest.cpp`](../rtl/tb/replay/tb_replay_selftest.cpp)
+  is the consumer side — the strict-parse contract (unknown record type, wrong
+  field count, malformed value, missing or reordered header, backwards cycle,
+  `SMEM_EVENT` field applicability), the §2.2 swizzle round-trip against
+  `isa::tensor_tile_row_addr()`, the logical/real time base under hand-worked
+  stall patterns, and the §4.5 schedule derivation re-checked against the same
+  committed golden.
+- The retro-fill CTests `rtl_replay_capture_*` / `rtl_replay_tensor_{array,mem}_*`
+  run the capture on three workloads and replay each against both shipped RTL
+  units. Each replay is paired with two mutation gates
+  (`--mutate=operand-bit`, `--mutate=beat-shift`) that must produce a reported
+  divergence — without them a replay that silently checked nothing would look
+  identical to one that checked everything.
+
 ---
 
 ## 8. Pointers to Source of Truth
@@ -937,6 +1043,9 @@ The copy engine's observability surface has its own coverage:
 | Structured trace types, snapshot structs, Chrome writer | [`sim/include/gpu_sim/timing/timing_trace.h`](../sim/include/gpu_sim/timing/timing_trace.h), [`sim/src/timing/timing_trace.cpp`](../sim/src/timing/timing_trace.cpp) |
 | TENSOR boundary-capture writer (§4 schema implementation) | [`sim/include/gpu_sim/timing/tensor_boundary_trace.h`](../sim/include/gpu_sim/timing/tensor_boundary_trace.h), [`sim/src/timing/tensor_boundary_trace.cpp`](../sim/src/timing/tensor_boundary_trace.cpp) |
 | TENSOR boundary-capture hook sites | [`sim/src/timing/tensor_unit.cpp`](../sim/src/timing/tensor_unit.cpp) (`accept`, `evaluate`, `commit`, `compute_tmem_write`, `compute_fill_read`) |
+| TENSOR boundary-capture destination hook (workload benches) | [`tests/common/tensor_boundary_capture.h`](../tests/common/tensor_boundary_capture.h), called from [`tests/common/launch_sequencer.h`](../tests/common/launch_sequencer.h) |
+| TENSOR boundary-capture consumers (RTL replay, §4.5) | [`rtl/tb/replay/`](../rtl/tb/replay/) — `boundary_trace.{h,cpp}` (strict parser), `replay_support.{h,cpp}` (time base, seeded operands, divergence report), `replay_schedule.{h,cpp}` (per-op derivation), `replay_tensor_array.cpp`, `replay_tensor_mem.cpp`. The random lockstep cosim in [`rtl/tb/lockstep/`](../rtl/tb/lockstep/) reads no capture, but reuses `replay_support`'s seeded operand generator and divergence report shape, so those two are a shared surface rather than a replay-private one. |
+| §2.2 intra-tile row swizzle (the single authority) | [`sim/include/gpu_sim/isa.h`](../sim/include/gpu_sim/isa.h) (`tensor_tile_row_addr`) |
 | Per-cycle snapshot construction, event emission, slice coalescing | [`sim/src/timing/timing_model.cpp`](../sim/src/timing/timing_model.cpp) (`build_cycle_snapshot`, `record_cycle_trace`, `current_cycle_snapshot`, `emit_cycle_events`, `update_track_slice`, `flush_track_slice`, `finalize_trace`, `trace_cycle`) |
 | Cache trace-event structs | [`sim/include/gpu_sim/timing/cache.h`](../sim/include/gpu_sim/timing/cache.h) (`CacheMissTraceEvent`, `CacheFillTraceEvent`, `CacheSecondaryDrainTraceEvent`, `CachePinStallTraceEvent`) |
 | Stats struct and reports | [`sim/include/gpu_sim/stats.h`](../sim/include/gpu_sim/stats.h), [`sim/src/stats.cpp`](../sim/src/stats.cpp) |

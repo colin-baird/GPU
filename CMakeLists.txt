@@ -202,6 +202,16 @@ if(BUILD_TESTS)
                          ${CMAKE_SOURCE_DIR}/tools/gpt2_model.py selftest)
     endif()
 
+    # RTL workload trace replay (ladder rung L2): the capture fixtures name the
+    # workload bench targets as their test commands, so this is added AFTER
+    # every tests/ subdirectory that provides one.
+    add_subdirectory(rtl/tb/replay)
+
+    # RTL random lockstep cosim (ladder rung L3). Added after rtl/tb/replay:
+    # it links that harness's support library rather than duplicating the
+    # seeded operand generator and the divergence report shape.
+    add_subdirectory(rtl/tb/lockstep)
+
     # `cmake --build build --target check` — the parallel test sweep. Every
     # test is one single-threaded simulator process and every number the suite
     # reports is a SIMULATED quantity (cycles, issued instructions, IPC), so

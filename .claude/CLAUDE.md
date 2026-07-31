@@ -56,7 +56,8 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
                                #   examples/ holds the PRIMARY benchmark kernels
 /tests/                        # Backend-agnostic test suites
   common/                        # Shared host-side helpers: launch sequencer, weight-tile packer,
-                                 #   elementwise row-arg helpers, single-copy GPT-2 stage goldens, SFU fixtures
+                                 #   elementwise row-arg helpers, single-copy GPT-2 stage goldens, SFU fixtures,
+                                 #   tensor boundary-capture env hook (per-launch trace dumps for RTL replay)
   riscv-isa/                     # Official RISC-V ISA compliance tests
   synthetic/                     # Targeted spec-edge kernels
   divergence_pass/  spill_interleave_pass/   # Toolchain-pass fixtures + expected snapshots

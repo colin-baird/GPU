@@ -527,7 +527,14 @@ TEST_CASE("TensorMem: randomized mixed traffic under stall storms",
     In pending_rd;
     bool rd_held = false;
     for (int tile = 0; tile < 24; tile++) {
-        const uint32_t base = (rng() % (kRows + 64)) & ~1u; // sometimes clamps
+        // 16-aligned so consecutive tiles' row ranges are identical or
+        // disjoint: a partially overlapping draw could revisit a row fewer
+        // than rmw_pipeline_depth cycles after its previous beat, which is
+        // illegal stimulus (the accumulate pipe is interlock-free because a
+        // row recurs no sooner than the 16-cycle tile cadence) and would
+        // silently lose an accumulate. Range overshoots kRows so clamped
+        // rows stay covered.
+        const uint32_t base = (rng() % (kRows + 64)) & ~15u;
         const bool half = (rng() % 2) != 0;
         auto rd_safe = [&](uint32_t row) {
             if (row >= kRows) {
