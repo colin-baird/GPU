@@ -58,6 +58,7 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME tensor_mem TOP tensor_mem FLIST tensor_mem.f)
     add_rtl_unit(NAME tensor_cmd_fe TOP tensor_cmd_fe FLIST tensor_cmd_fe.f)
     add_rtl_unit(NAME tensor_stage TOP tensor_stage FLIST tensor_stage.f)
+    add_rtl_unit(NAME tensor_seq TOP tensor_seq FLIST tensor_seq.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -461,6 +462,110 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  VERILATOR_ARGS -Wall -GSLOTS=2 -GADMIT_DEPTH=8 -GA_REUSE=1)
         add_test(NAME rtl_tb_tensor_stage_mutant_baseline
                  COMMAND tb_rtl_tensor_stage_mut_baseline)
+
+        # tensor_seq: the orchestrator's stream sequencer, checked against its
+        # contract restated as absolute-cycle schedule arithmetic
+        # (tb/tensor_seq/) plus its bound SVA. Two parameterizations as separate
+        # Verilated models -- the shipped slot count, and a wider slot pool so
+        # the index port's slot leg is more than one bit -- crossed with the
+        # rule-5 X-discipline double-run. DIM is not swept: spec 4.6.1 fixes
+        # tensor_array_dim at 16 in v1 and tensor_pkg's completion constants are
+        # derived from the package dimension, not from this module's parameter.
+        rtl_read_filelist(TENSOR_SEQ_FILES tensor_seq.f)
+        set(SEQ_SFX   s2 s4)
+        set(SEQ_SLOTS 2  4)
+        list(LENGTH SEQ_SFX _seq_n)
+        math(EXPR _seq_last "${_seq_n} - 1")
+        set(SEQ_SVA
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_seq_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_seq_bind.sv)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_tensor_seq_x${xmode})
+            add_executable(${_tb} tb/tensor_seq/tb_tensor_seq.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_seq)
+            foreach(_i RANGE ${_seq_last})
+                list(GET SEQ_SFX ${_i} _sfx)
+                list(GET SEQ_SLOTS ${_i} _slots)
+                verilate(${_tb}
+                         SOURCES ${TENSOR_SEQ_FILES} ${SEQ_SVA}
+                         TOP_MODULE tensor_seq
+                         PREFIX Vtensor_seq_${_sfx}
+                         VERILATOR_ARGS -Wall --assert
+                                        -GSLOTS=${_slots}
+                                        --x-assign ${xmode} --x-initial ${xmode})
+            endforeach()
+            add_test(NAME rtl_tb_tensor_seq_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # The L1 mutation gate, as for the other units: each arm builds a
+        # deliberately broken copy against the SAME scenarios and requires the
+        # named one to FAIL. No SVA is bound in -- the question is whether the
+        # scenario catches the defect, and a bound property aborting first would
+        # not answer it.
+        set(TENSOR_SEQ_MUT_FILES ${TENSOR_SEQ_FILES})
+        list(REMOVE_ITEM TENSOR_SEQ_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/core/tensor_seq.sv)
+        list(APPEND TENSOR_SEQ_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_seq/mutants/tensor_seq_mut.sv)
+        set(SEQ_MUTATIONS CADENCE_OFF_BY_ONE MOVE_CHAINS_ON_CAD DONE_FIXED_LEAD
+                          RUN_SHORT ACT_OFFSET_TWO TAKE_AT_COMMIT DESC_AT_TAKE
+                          TMEMLD_NO_GRANT TAKE_NO_FREEZE MOVE_COMP_DECREMENT)
+        set(SEQ_MUT_SCENARIOS
+            "TensorSeq: back-to-back tiles run at exactly the array dimension (mutant)"
+            "TensorSeq: a TMEMZ executes on the prior completion cycle (mutant)"
+            "TensorSeq: the head-visibility clamp delays the commit and not the start (mutant)"
+            "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
+            "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
+            "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
+            "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
+            "TensorSeq: a TMEMLD is never taken without the committed grant (mutant)"
+            "TensorSeq: a frozen cycle is not a cycle (mutant)"
+            "TensorSeq: consecutive moves cost one cycle each (mutant)")
+        list(LENGTH SEQ_MUTATIONS _seq_mut_n)
+        math(EXPR _seq_mut_last "${_seq_mut_n} - 1")
+        foreach(_i RANGE ${_seq_mut_last})
+            list(GET SEQ_MUTATIONS ${_i} _mut)
+            list(GET SEQ_MUT_SCENARIOS ${_i} _scenario)
+            string(TOLOWER ${_mut} _mut_lc)
+            set(_tb tb_rtl_tensor_seq_mut_${_mut_lc})
+            add_executable(${_tb} tb/tensor_seq/tb_tensor_seq_mutant.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_seq)
+            verilate(${_tb}
+                     SOURCES ${TENSOR_SEQ_MUT_FILES}
+                     TOP_MODULE tensor_seq_mut
+                     PREFIX Vtensor_seq_mut
+                     VERILATOR_ARGS -Wall -DMUT_${_mut} -GSLOTS=2)
+            add_test(NAME rtl_tb_tensor_seq_mutate_${_mut_lc}
+                     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
+                             $<TARGET_FILE:${_tb}> ${_scenario})
+        endforeach()
+
+        # The mutants' baseline: the same copy with NO mutation define, which is
+        # behaviorally the unit. It must PASS the same scenarios -- otherwise a
+        # mutation arm's failure could be copy drift rather than the defect the
+        # arm exists to inject, and every expect-fail above would be vacuous.
+        add_executable(tb_rtl_tensor_seq_mut_baseline
+                       tb/tensor_seq/tb_tensor_seq_mutant.cpp)
+        target_link_libraries(tb_rtl_tensor_seq_mut_baseline PRIVATE catch_main)
+        target_include_directories(tb_rtl_tensor_seq_mut_baseline PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_seq)
+        verilate(tb_rtl_tensor_seq_mut_baseline
+                 SOURCES ${TENSOR_SEQ_MUT_FILES}
+                 TOP_MODULE tensor_seq_mut
+                 PREFIX Vtensor_seq_mut
+                 VERILATOR_ARGS -Wall -GSLOTS=2)
+        add_test(NAME rtl_tb_tensor_seq_mutant_baseline
+                 COMMAND tb_rtl_tensor_seq_mut_baseline)
 
         # tensor_array + tensor_mem cluster: the shipped array wired into TMEM
         # through the TB-only harness top, checked against the sim oracle and

@@ -62,7 +62,7 @@ module tensor_array (
     localparam int ACC_W    = tensor_pkg::TENSOR_ACC_W;
     // tensor_pe's 3-stage MAC pipeline (prim_mult8_s_p2 + fabric product
     // re-register); see the module header timing note.
-    localparam int MAC_PIPE = 3;
+    localparam int MAC_PIPE = tensor_pkg::TENSOR_MAC_PIPE;
     localparam int LAT      = 2 * DIM + MAC_PIPE;  // activation entry -> commit
 
     logic tick_en;

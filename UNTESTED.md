@@ -71,6 +71,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** deferred — `sim/tests/test_tensor_boundary_trace.cpp` covers every logical-time stream against a committed golden plus schema-invariant assertions, but its fixture never produces a global writeback stall (that needs a co-scheduled load-gather vs fixed-latency writeback collision coincident with tensor activity — the `test_tensor_stall_coincidence.cpp` contention recipe — and keeping the golden's cycle numbers stable while inducing it is a separate fixture-design problem). The stream is exercised untargeted: workload dumps containing `STALL` records were byte-identical across repeated runs and `--jobs` in validation, and the stall-freeze path itself is pinned by the existing tensor stall-coincidence tests.
 - **Test priority:** medium (load-bearing for Phase 1 replay — the comparator re-injects the recorded stall pattern; the Phase 1 harness work should either add the targeted case or subsume it via its mutation-check gate)
 
+### RTL tensor_seq: SYNTH-PENDING at the cluster fit (no standalone probe by design)
+- **Date:** 2026-07-31
+- **Commit:** (this change)
+- **What changed:** `rtl/core/tensor_seq.sv` — the tensor orchestrator's stream sequencer (beat-run generation, start scheduling, take rules, descriptor handoff). Tier 1 fully green (L0 lint/smoke, L1 directed + SVA + 10 mutants, L2 replay against all three captures, L3 lockstep).
+- **Why untested:** the unit instantiates no storage and its only physical question is the cross-module combinational index leg into `tensor_stage`'s SELECT stage, which a standalone fit cannot measure — per the plan it folds into the `rtl-tensor-cluster` fit (oriole Phase 4). `SYNTH-PENDING` until that fit is harvested; note `tensor_stage`'s own P9 margin is thin (+0.067 ns), so the combined path is the watch item.
+- **Test priority:** high (cluster fit is a Phase 4 gate, not optional)
+
 ### RTL tensor_array: DSP-headroom re-check owed when multiply unit/SFU land
 - **Date:** 2026-07-30 (150 MHz waiver RESOLVED by MAC-pipeline adoption — closes the 2026-07-30 "150 MHz waived" item)
 - **Commit:** (this change)

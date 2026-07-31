@@ -40,6 +40,38 @@ package tensor_pkg;
     localparam int TMEM_RMW_PIPE      = 3;
 
     // ---------------------------------------------------------------------
+    // Schedule constants (spec 4.6.1's pinned timing derivation)
+    //
+    // TENSOR_MAC_PIPE is the tensor_mac_pipeline_depth knob: prim_mult8_s_p2's
+    // two stages plus tensor_pe's fabric product re-register. It is the same
+    // architectural constant rtl/core/tensor_array.sv carries as its local
+    // MAC_PIPE.
+    //
+    // TENSOR_ARRAY_LAT is spec 4.6.1's in-array latency L: an activation hops
+    // PE-to-PE across TENSOR_ARRAY_DIM columns while its partial sum hops down
+    // TENSOR_ARRAY_DIM rows, plus the feed-forward MAC pipe once (not once per
+    // row). Activation row i enters the west edge at a_start + i and exits at
+    // a_start + i + TENSOR_ARRAY_LAT.
+    //
+    // TENSOR_TMMA_LAT is the completion offset from a TMMA's weight-stream
+    // start S to the cycle its LAST accumulated row write is presented -- the
+    // uniform completion rule. Writing a_start = S + 1 and the last row
+    // i = DIM-1: (S + DIM) + L + TMEM_RMW_PIPE. 54 at the defaults.
+    //
+    // TENSOR_MOVE_LAT is the same offset for TMEMLD/TMEMZ: a single execute
+    // cycle S, the overwriting row write presented at S+1, no accumulate RMW.
+    //
+    // TENSOR_RD_LEAD is tensor_stage's read-out depth: an operand row indexed
+    // at cycle X is on the read port at X + TENSOR_RD_LEAD, so the stream
+    // sequencer drives beat B's index TENSOR_RD_LEAD cycles before B.
+    localparam int TENSOR_MAC_PIPE  = 3;
+    localparam int TENSOR_ARRAY_LAT = 2 * TENSOR_ARRAY_DIM + TENSOR_MAC_PIPE;
+    localparam int TENSOR_TMMA_LAT  = TENSOR_ARRAY_DIM + TENSOR_ARRAY_LAT
+                                    + TMEM_RMW_PIPE;
+    localparam int TENSOR_MOVE_LAT  = 1;
+    localparam int TENSOR_RD_LEAD   = 2;
+
+    // ---------------------------------------------------------------------
     // Orchestrator command record (spec 4.6.1)
     //
     // One entry of the tensor orchestrator's single command FIFO: every queued
