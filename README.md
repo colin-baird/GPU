@@ -369,7 +369,7 @@ A prompt of 64 or fewer tokens is prefilled at the fixed T=64 shape, so it costs
 
 Prompt limits here are **memory budgets, not kernel shapes**: **1–1024 prompt tokens** (the `wpe` position-embedding extent — the model's own context limit) provided the prefill scratch map fits below the pinned KV-cache base, and **prompt + generated** bounded by the cache plus its score/P scratch fitting the 512 MiB map above that base (at batch 1 that is the full 1024). Every violation is a loud failure quoting the numbers rather than a silent clamp. A prompt of `L ≤ 64` is padded out to T=64 and its logits read from row `L-1`, which is exact rather than approximate: attention is causal and every other stage is per-row, so row `L-1` cannot depend on the padding.
 
-The long free-running path is a standing test, not just a demo: `ctest -R gpt2_generate_real_long` prefills a 200-token prompt and generates 100 tokens at a runtime KV depth of 304, requiring both the ids and every step's raw int32 logits row to be bit-exact against the fixed-point model. It simulates ~1.2 billion cycles, so it is by far the slowest test in the suite.
+The long free-running path is a standing test, not just a demo: `ctest -R gpt2_generate_real_long` prefills a 200-token prompt and generates 100 tokens at a runtime KV depth of 304, requiring both the ids and every step's raw int32 logits row to be bit-exact against the fixed-point model. It simulates ~1.3 billion cycles, so it is by far the slowest test in the suite.
 
 The underlying bench can also be driven directly with a file of int32 token ids (`tools/gpt2_model.py prompt models/gpt2 --text "…" --out ids.bin` writes one, and the committed `study_tokens.bin` is a valid input):
 
