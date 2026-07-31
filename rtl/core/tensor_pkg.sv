@@ -39,5 +39,78 @@ package tensor_pkg;
     // write on opposite row parities every cycle.
     localparam int TMEM_RMW_PIPE      = 3;
 
+    // ---------------------------------------------------------------------
+    // Orchestrator command record (spec 4.6.1)
+    //
+    // One entry of the tensor orchestrator's single command FIFO: every queued
+    // TMEM-writing op from every warp, in arrival order. TENSOR_CMD_W is 48
+    // bits at the defaults, which is the "128 entries x ~50b" line the M10K
+    // audit prices (resources/fpga_resource_budget.md).
+    //
+    // Correspondence with the sim's TensorOp (timing/tensor_unit.h), field for
+    // field. RTL carries the five behavioral fields and omits the rest, which
+    // exist there for trace/debug only:
+    //     op            <- TensorOp::type       (InstructionType, narrowed to
+    //                                            the three TMEM writers)
+    //     warp          <- TensorOp::warp_id
+    //     effective_row <- TensorOp::effective_row
+    //     tmma_hi       <- TensorOp::tmma_hi
+    //     a_base        <- TensorOp::a_base     (byte address; TMMA activation
+    //                                            tile, TMEMLD burst base)
+    //     b_base        <- TensorOp::b_base     (byte address; TMMA weight tile)
+    //     -- omitted: tmem_row (the raw imm12 literal), pc, raw_instruction,
+    //        issue_cycle -- none is read behaviorally by the unit.
+    //
+    // effective_row is the ISSUE-TIME-RESOLVED row, (tmem_base[warp] + imm12)
+    // & 0xFFF (spec 2.2), never the raw literal: resolving at drain time would
+    // mis-bind a since-rebased TMEMBASE against ops still queued ahead. It is
+    // therefore <= 0xFFF and 12 bits is exact. The DRAIN's row sweep is a
+    // different quantity: a TMMA walks effective_row + i for i in
+    // 0..TENSOR_ARRAY_DIM-1, which reaches 4110 and needs 13 bits. That
+    // arithmetic and the spec 7.1 out-of-range clamp belong to the CONSUMER
+    // (the drain tracker), not to this record -- the field stays 12 bits.
+    //
+    // a_base/b_base are scratchpad BYTE addresses, so they span the whole
+    // shared-memory address space (SMEM_SIZE_WORDS x 4 = 32 KB at the
+    // defaults, spec 5.7 / the shared_mem_size_words config knob). The spec's
+    // operand rule pins both to bank-row alignment, so the low
+    // log2(shared_mem_banks x 4) bits are architecturally zero -- they are
+    // carried anyway rather than pre-shifted, because the alignment is a
+    // checked contract (PANIC_TENSOR_OPERAND_ALIGN at issue) rather than a
+    // representation.
+    //
+    // MAX_WARPS mirrors the sim's MAX_WARPS (types.h): the spec's recommended
+    // operating range is 4-8 resident warps and the hard ceiling is 8, so a
+    // warp id is 3 bits. It belongs in a tree-wide root package rather than
+    // here; move it to gpu_pkg when that package lands.
+    localparam int MAX_WARPS       = 8;
+    localparam int TENSOR_WARP_W   = 3;     // $clog2(MAX_WARPS)
+    localparam int SMEM_SIZE_WORDS = 8192;  // 32 KB, spec 5.7 default
+    localparam int SMEM_ADDR_W     = 15;    // $clog2(SMEM_SIZE_WORDS * 4)
+    localparam int TENSOR_OP_W     = 2;
+
+    typedef enum logic [TENSOR_OP_W-1:0] {
+        TENSOR_OP_TMMA   = 2'd0,
+        TENSOR_OP_TMEMLD = 2'd1,
+        TENSOR_OP_TMEMZ  = 2'd2
+    } tensor_op_e;
+
+    typedef struct packed {
+        tensor_op_e               op;             // [47:46]
+        logic [TENSOR_WARP_W-1:0] warp;           // [45:43]
+        logic [TMEM_ROW_W-1:0]    effective_row;  // [42:31]
+        logic                     tmma_hi;        // [30]
+        logic [SMEM_ADDR_W-1:0]   a_base;         // [29:15]
+        logic [SMEM_ADDR_W-1:0]   b_base;         // [14:0]
+    } tensor_cmd_t;
+
+    // Width of tensor_cmd_t, written as the field sum so it is usable in a
+    // parameter position on every frontend.
+    localparam int TENSOR_CMD_W = TENSOR_OP_W + TENSOR_WARP_W + TMEM_ROW_W
+                                + 1 + SMEM_ADDR_W + SMEM_ADDR_W;  // 48
+
+    // Depth of the command FIFO (spec 4.6.1 / SimConfig::tensor_fifo_depth).
+    localparam int TENSOR_FIFO_DEPTH = 128;
+
 endpackage
 /* verilator lint_on UNUSEDPARAM */

@@ -52,6 +52,8 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME prim_mult8_s_p2 TOP prim_mult8_s_p2 FLIST prim_mult8_s_p2.f)
     add_rtl_unit(NAME prim_ram_sdp TOP prim_ram_sdp FLIST prim_ram_sdp.f)
     add_rtl_unit(NAME pipe_delay TOP pipe_delay FLIST pipe_delay.f)
+    add_rtl_unit(NAME fifo_reg TOP fifo_reg FLIST fifo_reg.f)
+    add_rtl_unit(NAME fifo_ram TOP fifo_ram FLIST fifo_ram.f)
     add_rtl_unit(NAME tensor_array TOP tensor_array FLIST tensor_array.f)
     add_rtl_unit(NAME tensor_mem TOP tensor_mem FLIST tensor_mem.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
@@ -60,6 +62,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_pe_pack.f)
     add_rtl_unit(NAME synth_probe_ram_sdp TOP synth_probe_ram_sdp
                  FLIST synth_probe_ram_sdp.f)
+    add_rtl_unit(NAME synth_probe_fifo_ram TOP synth_probe_fifo_ram
+                 FLIST synth_probe_fifo_ram.f)
 endif()
 
 # ---- Verilated unit TBs (L1) ----------------------------------------------
@@ -122,6 +126,79 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  PREFIX Vpipe_delay
                  VERILATOR_ARGS -Wall -GWIDTH=8 -GDEPTH=4)
         add_test(NAME rtl_tb_pipe_delay COMMAND tb_rtl_pipe_delay)
+
+        # fifo_ram / fifo_reg: the two show-ahead FIFOs in rtl/common/, checked
+        # against the queue contract in their headers by one shared scenario
+        # suite (tb/fifo_common/) plus their bound SVA. Each TB carries four
+        # parameterizations as separate Verilated models -- DEPTH 4 (the
+        # minimum), 5 (non-power-of-two), 16 and 128, at WIDTH 8/32/48 (48 =
+        # tensor_pkg::TENSOR_CMD_W) -- crossed with the rule-5 X-discipline
+        # double-run.
+        set(FIFO_SFX   d4w32 d5w8 d16w48 d128w48)
+        set(FIFO_DEPTH 4     5    16     128)
+        set(FIFO_WIDTH 32    8    48     48)
+        list(LENGTH FIFO_SFX _fifo_n)
+        math(EXPR _fifo_last "${_fifo_n} - 1")
+        rtl_read_filelist(FIFO_RAM_FILES fifo_ram.f)
+        rtl_read_filelist(FIFO_REG_FILES fifo_reg.f)
+        foreach(xmode IN ITEMS 0 unique)
+            foreach(_kind IN ITEMS ram reg)
+                set(_tb tb_rtl_fifo_${_kind}_x${xmode})
+                add_executable(${_tb} tb/fifo_${_kind}/tb_fifo_${_kind}.cpp)
+                target_link_libraries(${_tb} PRIVATE catch_main)
+                target_include_directories(${_tb} PRIVATE
+                                           ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common)
+                if(_kind STREQUAL "ram")
+                    set(_srcs ${FIFO_RAM_FILES})
+                else()
+                    set(_srcs ${FIFO_REG_FILES})
+                endif()
+                list(APPEND _srcs
+                     ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_${_kind}_sva.sv
+                     ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_${_kind}_bind.sv)
+                foreach(_i RANGE ${_fifo_last})
+                    list(GET FIFO_SFX ${_i} _sfx)
+                    list(GET FIFO_DEPTH ${_i} _depth)
+                    list(GET FIFO_WIDTH ${_i} _width)
+                    verilate(${_tb}
+                             SOURCES ${_srcs}
+                             TOP_MODULE fifo_${_kind}
+                             PREFIX Vfifo_${_kind}_${_sfx}
+                             VERILATOR_ARGS -Wall --assert
+                                            -GWIDTH=${_width} -GDEPTH=${_depth}
+                                            --x-assign ${xmode} --x-initial ${xmode})
+                endforeach()
+                add_test(NAME rtl_tb_fifo_${_kind}_x${xmode} COMMAND ${_tb})
+            endforeach()
+        endforeach()
+
+        # fifo_ram vs fifo_reg: the port-compatibility claim both headers make,
+        # checked by driving one stimulus into both and comparing every output
+        # every cycle.
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_fifo_equiv_x${xmode})
+            add_executable(${_tb} tb/fifo_equiv/tb_fifo_equiv.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                                       ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common)
+            verilate(${_tb}
+                     SOURCES ${FIFO_RAM_FILES}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_ram_sva.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_ram_bind.sv
+                     TOP_MODULE fifo_ram
+                     PREFIX Vfifo_ram_eq
+                     VERILATOR_ARGS -Wall --assert -GWIDTH=48 -GDEPTH=16
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            verilate(${_tb}
+                     SOURCES ${FIFO_REG_FILES}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_sva.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_bind.sv
+                     TOP_MODULE fifo_reg
+                     PREFIX Vfifo_reg_eq
+                     VERILATOR_ARGS -Wall --assert -GWIDTH=48 -GDEPTH=16
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_fifo_equiv_x${xmode} COMMAND ${_tb})
+        endforeach()
 
         # tensor_array: oracle TB (gpu_sim execute_tmma_tile) + bound SVA,
         # built twice for the rule-5 X-discipline double-run: any behavioral
