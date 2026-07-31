@@ -25,8 +25,8 @@ struct LoadGatherBuffer {
     // The load's active mask (§2.6), latched at claim time. Completion is
     // filled_count == popcount(expected_mask), not filled_count == WARP_SIZE
     // -- a divergent load's inactive lanes never receive a fill and must not
-    // block retirement. Defaults to all-ones so a uniform load is
-    // bit-identical to the pre-divergence WARP_SIZE check.
+    // block retirement. Defaults to all-ones so a uniform load's completion
+    // check reduces to filled_count == WARP_SIZE.
     uint32_t expected_mask = 0xFFFFFFFFu;
 };
 

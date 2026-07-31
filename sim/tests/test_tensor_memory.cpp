@@ -1,8 +1,8 @@
 // Adversarial tests for FunctionalTensorMemory, the SM-global Tensor Memory
-// (TMEM) storage class that replaced the per-warp FunctionalAccumulatorFile
-// (spec sec 2.2, 2.2.1, 7.1). Storage-only: TMMA/TMEMLD/TMEMRD/TMEMZ
-// functional wiring is covered by test_functional.cpp; timing/orchestrator
-// behavior is Phase 3 scope (test_tensor_orchestrator.cpp).
+// (TMEM) storage class (spec sec 2.2, 2.2.1, 7.1). Storage-only:
+// TMMA/TMEMLD/TMEMRD/TMEMZ functional wiring is covered by
+// test_functional.cpp; timing/orchestrator behavior is covered separately by
+// test_tensor_orchestrator.cpp.
 //
 // Claim map:
 //   T1  Constructor sizes num_rows() from tmem_rows.

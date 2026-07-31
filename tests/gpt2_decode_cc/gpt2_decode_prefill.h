@@ -11,25 +11,24 @@
 // (43.76M cycles, argmax 262). Sharing it here means a change to the chain, the
 // matmul arm selection or the lm_head override lands in all three at once
 // instead of drifting. The batched bench additionally needs it PARAMETERIZED
-// over (prompt, kv_base) so it can fill one stream's cache at a time
-// (project-plans/widely-weaving-wren.md § Phase 1), which is exactly what these
-// routines take.
+// over (prompt, kv_base) so it can fill one stream's cache at a time, which is
+// exactly what these routines take.
 //
 // WHAT STAYS IN THE BENCHES. Everything gate-shaped: the h0.resid compare after
 // the embedding, the prefill-argmax / logits-row cross-checks, the reporting.
 // These routines only launch and report failure through gpt2_chain::g_failed
 // (checked via their bool return), matching the chain's existing discipline.
 //
-// ARBITRARY PROMPT LENGTH (project-plans/firmly-braiding-finch.md P5). The
-// routines are parameterized on a PrefillRT — the prompt length T plus the
-// runtime scratch map make_prefill_layout(t_pad_m_for(T), t_pad_n_for(T)) — so a
-// decode bench can prefill any length the model can position-encode, not just the
-// flagship 64. At T == 64 make_prefill_rt() reproduces gpt2_prefill::kMap field
-// for field (the layout header's own static_asserts prove it), so the four
-// 64-token decode benches are byte-identical to their pre-P5 selves. Past 64 the
-// block chain takes the DECOMPOSED attention arm (Phase 3) automatically, exactly
-// as the prefill flagship does — the fused attention_head kernel is built for
-// exactly ATTN_T rows.
+// ARBITRARY PROMPT LENGTH. The routines are parameterized on a PrefillRT — the
+// prompt length T plus the runtime scratch map
+// make_prefill_layout(t_pad_m_for(T), t_pad_n_for(T)) — so a decode bench can
+// prefill any length the model can position-encode, not just the flagship 64.
+// At T == 64 make_prefill_rt() reproduces gpt2_prefill::kMap field for field
+// (the layout header's own static_asserts prove it), so the four 64-token
+// decode benches are byte-identical to a caller that used gpt2_prefill::kMap
+// directly. Past 64 the block chain takes the DECOMPOSED attention arm
+// automatically, exactly as the prefill flagship does — the fused
+// attention_head kernel is built for exactly ATTN_T rows.
 //
 // REAL-ONLY. Every address here comes from gpt2_prefill_layout.h /
 // gpt2_manifest.h / gpt2_layer_consts.h, so this header is only includable in a
@@ -211,9 +210,8 @@ inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options&
     const PrefillLayout& lo = rt.lo;
     // The harvest appends prompt positions 0..T-1 into a cache whose runtime depth
     // is t_max, so a prompt longer than the cache would write past the stream's
-    // region. Since P5 the cache depth is a runtime value, so this admits any
-    // prompt the caller sized its cache for — it is no longer a 96 ceiling in
-    // disguise, just the bound it always stated.
+    // region. Because the cache depth is a runtime value, this admits any prompt
+    // the caller sized its cache for — it is just the bound this check states.
     if (rt.T > t_max) {
         std::cerr << "  prefill K/V harvest needs a KV depth >= the prompt length ("
                   << rt.T << " > " << t_max << ")\n";
@@ -224,7 +222,7 @@ inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options&
     const gpt2_chain::MatmulElfs mm = gpt2_chain::matmul_elfs(opt);
     const ChainElfs elfs = chain_elfs(mm);
     // Attention arm: the fused attention_head kernel is built for exactly ATTN_T
-    // rows, so every other length decomposes (Phase 3). Identical selection rule
+    // rows, so every other length decomposes. Identical selection rule
     // and identical descriptors as the prefill flagship — shared helpers.
     const gpt2_attn::DecompBufs dec_bufs{lo.dec_kt, lo.dec_v, lo.dec_scores,
                                          lo.dec_p, lo.dec_den, lo.dec_c2};

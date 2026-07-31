@@ -1,8 +1,8 @@
 // ============================================================================
 // attention_head_cc_bench.cpp — benchmark + verification harness for the C
 // (kernel_cc) `attention_head` kernel: single-head causal attention, T=64,
-// head_dim=64, DRAM-sourced int8 Q/K/V -> int8 context. Phase 2c of
-// project-plans/precious-tumbling-melody.md (the attention core; pause point #1).
+// head_dim=64, DRAM-sourced int8 Q/K/V -> int8 context (the attention core;
+// pause point #1).
 //
 // THREE MODES (each a CTest entry / CLI flag):
 //
@@ -20,7 +20,8 @@
 //     head's Q/K/V slice and the layer-0 score/ctx constants, comparing the
 //     int8 context element-exact against the head's slice of goldens/blk0_ctx.bin.
 //     ALL 12 heads bit-exact = the simulator computing real GPT-2 layer-0
-//     attention bit-identically (and real-validating Phase 2b's softmax).
+//     attention bit-identically (and real-validating the causal-softmax
+//     kernel it inlines).
 //     SKIPs (exit 77) when models/gpt2/artifacts/ is absent.
 //
 // Exit codes: 0 ok, 1 error, 2 incomplete, 3 panic, 4 verify mismatch,
@@ -257,7 +258,7 @@ DecompMismatch check_decomposed(FunctionalModel& model, const gpt2_attn::DecompD
 struct Options {
     bool real_mode = false;
     // Run the DECOMPOSED four-launch attention arm instead of the fused
-    // single-launch kernel (project-plans/firmly-braiding-finch.md Phase 3).
+    // single-launch kernel.
     // At T == 64 this is an A/B gate ONLY -- the fused arm stays production --
     // so the mode additionally verifies every intermediate (S, P+den, C2, ctx)
     // against the reference the fused kernel is itself gated against.
@@ -605,7 +606,7 @@ int run_synthetic(const Options& options) {
 }
 
 // ============================================================================
-// Real mode — layer-0 attention over all 12 heads, bit-exact vs Phase-0 golden.
+// Real mode — layer-0 attention over all 12 heads, bit-exact vs the reference golden.
 // ============================================================================
 
 uint64_t file_size_or_absent(const std::string& path) {

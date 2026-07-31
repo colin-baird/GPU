@@ -1,8 +1,7 @@
 /* ============================================================================
- * resid_add16_kernel.c — int16 static residual carry add (kernel_cc frontend),
- * Phase 3 of project-plans/precious-tumbling-melody.md. Bit-identical to the
- * `static16` branch of tools/gpt2_model.py `fixed_forward`'s `resid_add`
- * (`_resid_manifest` static16 semantics):
+ * resid_add16_kernel.c — int16 static residual carry add (kernel_cc frontend).
+ * Bit-identical to the `static16` branch of tools/gpt2_model.py
+ * `fixed_forward`'s `resid_add` (`_resid_manifest` static16 semantics):
  *
  *     acc   = sra_round( (int64)h*M16h, s16 ) + sra_round( (int64)delta*M16a,
  *             s16 )                            (two rescales shifted SEPARATELY,

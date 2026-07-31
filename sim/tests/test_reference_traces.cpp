@@ -244,7 +244,7 @@ std::vector<uint32_t> build_f1_shape() {
     };
 }
 
-// Phase 3 end-to-end skeleton: a genuinely divergent LOAD. x1 = lane_id;
+// Divergent-load skeleton: a genuinely divergent LOAD. x1 = lane_id;
 // x5 = lane_id*4 + 1024 (address, via MUL then ADDI); x2 = threshold
 // (kernel_args[1]); x4 = 4 (MUL multiplier, kernel_args[3]). Lanes >=
 // threshold fall through to the LW (the divergent memory op); lanes <
@@ -1426,14 +1426,14 @@ TEST_CASE("RefTrace F5-multi: iterative JOIN multi-merge charges one cycle per "
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3 end-to-end: the memory-path mask mirror (coalescer residual seed
+// Warp-divergence: the memory-path mask mirror (coalescer residual seed
 // §5.2, gather-buffer completion §5.2.1, and the TimingModel snapshot's
 // fully_coalesced/WRITEBACK_WAIT mirrors around build_cycle_snapshot()'s
 // ~1139/~1190 checks) reached through a REAL divergent kernel driven by
 // SETRPC/JOIN and a genuine per-lane branch, rather than a hand-built
 // DispatchInput/TraceEvent.
 // ---------------------------------------------------------------------------
-TEST_CASE("RefTrace/Phase3 end-to-end: a divergent LW retires via masked "
+TEST_CASE("RefTrace/Divergence end-to-end: a divergent LW retires via masked "
           "gather completion, and its dependent instruction is not blocked "
           "forever (divergent load never hangs, driven by a real kernel)",
           "[reftrace][divergence][coalescing][gather_buffer]") {
@@ -1442,9 +1442,9 @@ TEST_CASE("RefTrace/Phase3 end-to-end: a divergent LW retires via masked "
     r.config.kernel_args[3] = 4;   // x4 = 4 (MUL multiplier: address = lane_id*4)
     r.run(build_divergent_load_shape(), /*max_cycles=*/2000);
 
-    // Regression guard: if the gather buffer's completion check still gated
-    // on filled_count==WARP_SIZE (the pre-Phase-3 predicate) instead of
-    // popcount(expected_mask), the divergent LW -- only 16 lanes (16..31)
+    // Regression guard: if the gather buffer's completion check compared
+    // filled_count against WARP_SIZE instead of popcount(expected_mask), the
+    // divergent LW -- only 16 lanes (16..31)
     // are active for it -- would NEVER complete: its writeback would never
     // reach the arbiter, x10's scoreboard-pending bit would never clear, and
     // the dependent "ADD x13,x10,x0" could never issue (the ordinary RAW

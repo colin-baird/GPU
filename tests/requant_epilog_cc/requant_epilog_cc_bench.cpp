@@ -1,6 +1,6 @@
 // ============================================================================
 // requant_epilog_cc_bench.cpp — CI bench + verification for the C (kernel_cc)
-// `requant_epilog` kernel (Phase 3 of project-plans/precious-tumbling-melody.md).
+// `requant_epilog` kernel.
 // Synthetic, weights-free, always-run: deterministic int32 accumulators + valid
 // per-column bias/M and shifts, both COMPILE-TIME modes exercised in one binary:
 //
@@ -76,9 +76,9 @@ uint32_t mix(uint32_t h) {
 
 // Row count is a RUNTIME kernel arg (arg5), as is the column count N (arg3), so
 // ONE ELF pair (PLAIN + GELU) covers every count at every width: `--rows N`
-// simply changes the arg. --t1 is the legacy alias for `--rows 1`; B in
-// {2,4,8,16} are the batched-decode stream counts of
-// project-plans/widely-weaving-wren.md.
+// simply changes the arg. --t1 is the legacy alias for `--rows 1`; `--rows`
+// also accepts the batched-decode stream counts {2,4,8,16} used by other
+// GPT-2 decode benchmarks.
 
 struct Options {
     uint32_t num_warps = MAX_WARPS;

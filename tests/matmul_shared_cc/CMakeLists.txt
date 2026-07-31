@@ -46,11 +46,11 @@ if(TARGET matmul_shared_mt16_cc_kernel)
 endif()
 
 # MM_SIMT_STAGE variant: the pre-copy-engine cooperative load+SHST staging,
-# retained as the permanent A/B correctness oracle for the descriptor path
-# (project-plans/swiftly-ferrying-osprey.md Phase 4). Same source, same round
-# structure and SMEM map; only the staging mechanism differs, so a bit-exact
-# result from both builds directly validates the copy engine's TILE address
-# function against the kernel's hand-written staging walk.
+# retained as the permanent A/B correctness oracle for the descriptor path.
+# Same source, same round structure and SMEM map; only the staging mechanism
+# differs, so a bit-exact result from both builds directly validates the copy
+# engine's TILE address function against the kernel's hand-written staging
+# walk.
 add_gpu_kernel(matmul_shared_simt_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
@@ -70,10 +70,10 @@ endif()
 
 # MM_SHADOW_EPILOG variants: the fused/classic writeback epilog of SM tile N
 # runs in the SHADOW of tile N+1's already-enqueued TMMAs, using the warp's
-# SECOND TMEM accumulator parity (project-plans/deftly-shadowing-egret.md
-# Phase 3). Same source, same results — only the tile-boundary schedule and the
-# TMEM row map differ, so every registered shape must stay bit-exact and the
-# same-warp TMEMRD hazard checker (fatal by default) must stay silent.
+# SECOND TMEM accumulator parity. Same source, same results — only the
+# tile-boundary schedule and the TMEM row map differ, so every registered
+# shape must stay bit-exact and the same-warp TMEMRD hazard checker (fatal by
+# default) must stay silent.
 add_gpu_kernel(matmul_shared_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
@@ -130,16 +130,15 @@ if(TARGET matmul_shared_simt_shadow_cc_kernel)
         --m=64 --n=128 --k=192)
 endif()
 
-# MM_WARP_SPEC variant: the WARP-SPECIALIZED execution shape
-# (project-plans/solely-steering-stork.md Phase 1). Warp 0 steers the whole
-# 64x128 SM tile -- all copy-engine descriptors, all TMEMZ/TMMA in A-tile-major
-# order, all CPWAIT/TWAIT -- while warps 1..7 drain the PREVIOUS TMEM parity's
-# epilog inside the array's compute window, synchronized by one all-warp
-# BARRIER per SM tile. Requires num_warps == 8 (--wspec enforces the fixed
-# 64x128 tile rule: M % 64 == 0, N % 128 == 0, K % 64 == 0). This ELF is the
-# CLASSIC (raw int32) epilog; the FUSED fleet epilogs (MM_FUSE 1/2/3, where the
-# shape actually pays off) build in tests/gpt2_prefill_cc/ alongside the other
-# fused variants and are gated by gpt2_prefill_cc_synth_wspec.
+# MM_WARP_SPEC variant: the WARP-SPECIALIZED execution shape. Warp 0 steers
+# the whole 64x128 SM tile -- all copy-engine descriptors, all TMEMZ/TMMA in
+# A-tile-major order, all CPWAIT/TWAIT -- while warps 1..7 drain the PREVIOUS
+# TMEM parity's epilog inside the array's compute window, synchronized by one
+# all-warp BARRIER per SM tile. Requires num_warps == 8 (--wspec enforces the
+# fixed 64x128 tile rule: M % 64 == 0, N % 128 == 0, K % 64 == 0). This ELF is
+# the CLASSIC (raw int32) epilog; the FUSED fleet epilogs (MM_FUSE 1/2/3,
+# where the shape actually pays off) build in tests/gpt2_prefill_cc/ alongside
+# the other fused variants and are gated by gpt2_prefill_cc_synth_wspec.
 add_gpu_kernel(matmul_shared_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}

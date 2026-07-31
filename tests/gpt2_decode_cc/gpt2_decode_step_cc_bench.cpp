@@ -1,6 +1,6 @@
 // ============================================================================
 // gpt2_decode_step_cc_bench.cpp — GPT-2 autoregressive decode, ONE step end-to-
-// end on real weights, Phase 3 of project-plans/quietly-caching-heron.md.
+// end on real weights.
 //
 // REAL-ONLY (CTest gpt2_decode_step_real, SKIP 77 without weights OR without the
 // decode/ golden tree — generate it with `tools/gpt2_model.py decode --emit`).

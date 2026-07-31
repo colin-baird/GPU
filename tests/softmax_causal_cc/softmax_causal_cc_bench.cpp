@@ -1,24 +1,23 @@
 // ============================================================================
 // softmax_causal_cc_bench.cpp — benchmark + verification harness for the C
 // (kernel_cc) `softmax_causal` kernel: the in-kernel CAUSAL softmax epilog for
-// GPT-2 attention (Phase 2b of project-plans/precious-tumbling-melody.md).
+// GPT-2 attention.
 //
 // Consumes an int32 [T][T] score matrix and emits, per row i, max-scaled int8 P
 // (masked entries 0) plus an int32 row denominator. Bit-identical to the
 // softmax steps of tools/gpt2_model.py `_attention_fixed` (masked / rowmax /
 // delta / u / e / p_q / den).
 //
-// SYNTHETIC-ONLY by design. There is NO P/den golden in the Phase-0 artifact
-// set: attention P is an internal, un-checkpointed intermediate, so real
-// end-to-end validation of this epilog arrives in Phase 2c (the attention
-// kernel that consumes P·V + RECIP_NORM), cross-checked against the numpy
-// fixed-point model there. Here the host computes the bit-exact golden in C++
-// mirroring the kernel math EXACTLY — including sfu_evaluate() on the loaded SFU
-// image for EXP2NEG (the same fid-1 table the simulator runs) — over adversarial
-// score-row families the Phase-0 accuracy study worries about (attention-sink,
-// flat, full-range, short-prefix, railed). The plan's "replay captures/gpt2.npz"
-// wording is satisfied by these synthetic equivalents (noted as a deviation);
-// output P and den are verified element-exact (strict, no tolerance).
+// SYNTHETIC-ONLY by design. There is no P/den golden in the reference numpy
+// fixed-point artifact set: attention P is an internal, un-checkpointed
+// intermediate, so real end-to-end validation of this epilog happens in
+// `attention_head_kernel.c` (which inlines this softmax followed by P·V +
+// RECIP_NORM), cross-checked against the numpy fixed-point model there. Here
+// the host computes the bit-exact golden in C++ mirroring the kernel math
+// EXACTLY — including sfu_evaluate() on the loaded SFU image for EXP2NEG (the
+// same fid-1 table the simulator runs) — over adversarial score-row families
+// (attention-sink, flat, full-range, short-prefix, railed); output P and den
+// are verified element-exact (strict, no tolerance).
 //
 // Exit codes: 0 ok, 1 error, 2 incomplete, 3 panic, 4 verify mismatch.
 // ============================================================================

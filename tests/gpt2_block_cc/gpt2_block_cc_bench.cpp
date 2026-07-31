@@ -1,12 +1,11 @@
 // ============================================================================
-// gpt2_block_cc_bench.cpp — GPT-2 block-0 end-to-end, Phase 3 of
-// project-plans/precious-tumbling-melody.md. Chains ONE full transformer block
-// (real layer-0 weights) as fine-grained host launches via the launch
-// sequencer, and after EVERY stage compares the full output buffer element-exact
-// against its Phase-0 integer-domain golden.
+// gpt2_block_cc_bench.cpp — GPT-2 block-0 end-to-end. Chains ONE full
+// transformer block (real layer-0 weights) as fine-grained host launches via
+// the launch sequencer, and after EVERY stage compares the full output buffer
+// element-exact against its fixed-point-reference-model golden.
 //
 // REAL-ONLY BY DESIGN. This bench has no synthetic C++ golden: a whole-block
-// golden would just re-implement the Phase-0 fixed-point model
+// golden would just re-implement the fixed-point reference model
 // (tools/gpt2_model.py `fixed_forward`), which the .bin goldens already capture
 // bit-exactly. It therefore SKIPs (exit 77) whenever models/gpt2/artifacts/ is
 // absent. The per-stage building blocks each carry their own synthetic,
@@ -499,7 +498,7 @@ int run_real(const Options& options) {
               << std::setw(9) << mul_total << std::setw(9) << twait_total
               << std::setw(8) << barr_total << std::setw(6) << div_total << "\n";
 
-    // Pause-point-#5 evidence: the reduction/barrier + twait share.
+    // Evidence for the reduction/barrier + twait cost share.
     const double tensor_share = total_cycles ? 100.0 * static_cast<double>(tensor_total) /
                                                static_cast<double>(total_cycles) : 0.0;
     const double twait_share = total_cycles ? 100.0 * static_cast<double>(twait_total) /

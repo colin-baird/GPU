@@ -700,9 +700,7 @@ TEST_CASE("Integration: statistics are collected", "[integration]") {
     // zeroed (unprogrammed) instruction memory before ECALL's deactivation
     // is observed; the scheduler issues that INVALID op (target_unit=NONE
     // reserves no structural/writeback slot, spec §4.3) exactly once before
-    // the warp goes inactive. This is a pre-existing fetch-ahead/retirement
-    // timing characteristic, orthogonal to this changeset — not tensor-core
-    // related.
+    // the warp goes inactive.
     REQUIRE(f.stats.total_instructions_issued == 5);
     REQUIRE(f.stats.alu_stats.instructions >= 3);
 }

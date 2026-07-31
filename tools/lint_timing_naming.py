@@ -943,9 +943,9 @@ _RECOGNIZED_ANNOTATION_RE = re.compile(
     r")"
 )
 
-# Legacy annotation forms rejected as state-shape labels. These are no
-# longer valid on a field declaration under the strict-compliance
-# taxonomy; the recognized forms above replace them.
+# Annotation forms rejected as state-shape labels: under the
+# strict-compliance taxonomy, only the recognized forms above are valid
+# on a field declaration.
 _LEGACY_ANNOTATION_RE = re.compile(
     r"//\s*(?:staging|scratch|internal scheduling)\b"
 )

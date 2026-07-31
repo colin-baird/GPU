@@ -148,8 +148,8 @@ public:
     uint32_t write_ack_queue_capacity() const { return write_ack_queue_capacity_; }
 
 private:
-    // PendingChunk has been promoted to the public header scope above as
-    // DRAMSim3PendingChunk so TimingModel can hold a
+    // DRAMSim3PendingChunk is defined at public header scope above (not as a
+    // nested type here) so TimingModel can hold a
     // RegFifo<DRAMSim3PendingChunk> for the cross-stage request_fifo_.
 
     struct ReadAssembly {

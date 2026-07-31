@@ -1,4 +1,4 @@
-// Phase-3 fault-contract coverage: multi-warp same-cycle fault arbitration
+// Fault-contract coverage: multi-warp same-cycle fault arbitration
 // determinism (spec §4.8.1 "Priority" paragraph; §4.8.4 point 4
 // first-fault-wins). Written ADVERSARIALLY against the spec text.
 //
@@ -25,8 +25,9 @@
 // SELF-CHECK (would this pass with the gate removed / 0-cycle stub?). There is
 // no functional oracle for "which warp's panic latched" — the arbitration is
 // pure timing/scheduler behavior. Exactly-one-winner binds to first-fault-wins:
-// if latch_panic() were last-writer-wins (the pre-D6 defect) the reported warp
-// could flip to the higher-numbered warp, or the pc/cause could be a blend.
+// if latch_panic() were last-writer-wins instead of first-latch-wins, the
+// reported warp could flip to the higher-numbered warp, or the pc/cause
+// could be a blend.
 // The determinism assertion (identical tuple across repeated in-process runs)
 // binds to the absence of hidden nondeterminism in fault registration.
 

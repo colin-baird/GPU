@@ -66,7 +66,7 @@
  *      see AddGpuKernel.cmake), the constant folds through the forced inline and
  *      the constraint is satisfied at compile time; a non-constant argument
  *      fails to compile ("impossible constraint"), not a silent runtime bug.
- *      What the LITERAL row now names is a row RELATIVE to the issuing warp's
+ *      What the LITERAL row names is a row RELATIVE to the issuing warp's
  *      per-warp TMEM base register: every TMEM reference resolves to
  *          effective_row = (tmem_base[warp] + row_literal) & 0xFFF
  *      (spec sec 2.2). `gpu_set_tmem_base(base)` writes that register; it too
@@ -82,10 +82,9 @@
  *      near row 4095 and the clamp drops the access.
  *
  *      Because per-warp output regions need distinct TMEM rows but the row can't
- *      be computed from `gpu_warp_id()`, the SET-ONCE idiom replaces the old
- *      per-warp-switch idiom: set the base ONCE from warp_id, then write a
- *      SINGLE shared body using base-relative literals 0..31 (no per-warp
- *      code duplication):
+ *      be computed from `gpu_warp_id()`, use the SET-ONCE idiom: set the base
+ *      ONCE from warp_id, then write a SINGLE shared body using base-relative
+ *      literals 0..31 (no per-warp code duplication):
  *          switch (gpu_warp_id()) {          // set-once: the only warp branch
  *            case 0: gpu_set_tmem_base(0);   break;
  *            case 1: gpu_set_tmem_base(32);  break;

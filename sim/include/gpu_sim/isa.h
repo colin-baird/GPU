@@ -53,8 +53,8 @@ static constexpr uint32_t FUNCT3_SETRPC  = 0x5;
 static constexpr uint32_t FUNCT3_JOIN    = 0x6;
 
 // custom-1 (OP_TLOOKUP) funct3 variants (spec sec 2.3). funct3 = 0x0 is the raw
-// table read (legacy TLOOKUP: rd <- table[rs1 + imm12], byte-identical to the
-// pre-SFU-rework behavior, and function ID 0 for the SFU per-function stats).
+// table read (legacy TLOOKUP: rd <- table[rs1 + imm12], function ID 0 for the
+// SFU per-function stats).
 // funct3 = 0x1 is the unified PWL SFU: SFU rd, rs1, imm12 with imm12[3:0] the
 // function ID selecting one of 16 host-loaded descriptors; imm12[11:4] must be
 // zero (nonzero decodes as INVALID). Both route to ExecUnit::SFU. funct3
@@ -69,15 +69,15 @@ static constexpr uint32_t FUNCT3_SFU         = 0x1;
 // Effective address is a byte address (rs1 + imm), required to be 4-byte aligned.
 static constexpr uint32_t FUNCT3_SHW = 0x2;
 
-// custom-2 (OP_SHLD) funct3 = 0x3: TMEMLD rs1, imm12 (freed by deleting
-// SHLDA). tmem[imm12][c] <- smem_word(gpr[rs1] + 4*c) for c in 0..31 — a
+// custom-2 (OP_SHLD) funct3 = 0x3: TMEMLD rs1, imm12.
+// tmem[imm12][c] <- smem_word(gpr[rs1] + 4*c) for c in 0..31 — a
 // single full-bandwidth 32-word SMEM burst, overwriting TMEM row imm12.
 // Unlike SHLD, the immediate is NOT added to the address: rs1 alone is the
 // SMEM byte base, and imm12 is entirely consumed by the TMEM row index.
 // Routes to ExecUnit::TENSOR (never touches the AGU/LDST path) and rides the
 // tensor orchestrator FIFO. The corresponding custom-3 funct3 = 0x3 slot
-// (formerly SHSTA) is deleted with no replacement — there is no TMEM->SMEM
-// store path — and decodes as reserved/illegal.
+// has no replacement — there is no TMEM->SMEM store path — and decodes as
+// reserved/illegal.
 static constexpr uint32_t FUNCT3_TMEMLD = 0x3;
 
 // custom-2 (OP_SHLD) funct3 = 0x0: BARRIER, the all-warp synchronization
@@ -259,10 +259,10 @@ static constexpr uint32_t PANIC_COPY_DESC = 0xB;
 // within the two 128-B halves. Purpose: the 8 tiles of one cooperative
 // staging pass sit at consecutive 256-B slots (T = 0..7), so XOR-ing the row
 // by T spreads one matrix row's 8 within-tile destinations across all 8 bank
-// quads -- staging writes go from 8-way bank conflict to conflict-free
-// (project-plans/neatly-banking-tanager.md Phase C). For a 256-B-aligned base
-// this reduces to addr ^= (addr >> 4) & 0x70 on the unswizzled byte address
-// (the kernel-side gpu_tile_swz identity in kernel_cc/include/gpu.h).
+// quads -- staging writes go from 8-way bank conflict to conflict-free. For a
+// 256-B-aligned base this reduces to addr ^= (addr >> 4) & 0x70 on the
+// unswizzled byte address (the kernel-side gpu_tile_swz identity in
+// kernel_cc/include/gpu.h).
 inline uint32_t tensor_tile_row_addr(uint32_t base, uint32_t row) {
     const uint32_t t = (base >> 8) & 7u;
     return base + (((row & 8u) | ((row & 7u) ^ t)) << 4);

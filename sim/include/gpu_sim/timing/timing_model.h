@@ -157,12 +157,12 @@ private:
     // Writeback
     std::unique_ptr<WritebackArbiter> wb_arbiter_;
 
-    // Same-warp TMEMRD hazard checker (project-plans/deftly-shadowing-egret.md
-    // Phase 0). PURE SIMULATOR INSTRUMENTATION -- it holds no Reg/Wire, is not
-    // a pipeline stage, has no seed/evaluate/commit, and is read by no timing
-    // decision. Owned here and back-pointed into the two stages that already
-    // own the events it shadows: WarpScheduler (record at issue, check at
-    // TMEMRD issue) and TensorUnit (retire at completion).
+    // Same-warp TMEMRD hazard checker. PURE SIMULATOR INSTRUMENTATION -- it
+    // holds no Reg/Wire, is not a pipeline stage, has no seed/evaluate/commit,
+    // and is read by no timing decision. Owned here and back-pointed into the
+    // two stages that already own the events it shadows: WarpScheduler
+    // (record at issue, check at TMEMRD issue) and TensorUnit (retire at
+    // completion).
     std::unique_ptr<TmemHazardTracker> tmem_hazard_;
 
     // Panic

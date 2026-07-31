@@ -1,7 +1,6 @@
 // ============================================================================
 // launch_sequencer.h — host-side sequencer for running a list of kernel
-// launches against ONE persistent FunctionalModel/FlatMemory, per
-// project-plans/precious-tumbling-melody.md § Phase 1.
+// launches against ONE persistent FunctionalModel/FlatMemory.
 //
 // The GPT-2 prefill bring-up is host-driven multi-launch: a C++ host loop
 // re-launches kernels per layer/stage and the activations round-trip through

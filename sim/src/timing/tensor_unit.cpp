@@ -25,29 +25,27 @@ static uint32_t degree_of(const std::array<uint32_t, WARP_SIZE>& addrs,
 StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
                                         uint32_t b_base, uint32_t array_dim,
                                         uint32_t num_banks) {
-    // FILL model (spec sec 4.6.1). The array is no longer fed directly from
-    // the scratchpad -- the staging buffer is, with ALIGNED BANK-ROW reads.
-    // That collapses the old three-clause operand contract:
+    // FILL model (spec sec 4.6.1). The array is fed from a staging buffer,
+    // not directly from the scratchpad, via ALIGNED BANK-ROW reads. The
+    // activation and weight tiles are fetched on separate cycles, so the two
+    // never contend for a bank in the same cycle -- the only check that
+    // matters is intra-stream (a single fill's own bank pattern):
     //
-    //   C2 (inter-stream) is VACUOUS. The activation and weight tiles are
-    //      fetched on separate cycles, so the two can no longer contend for a
-    //      bank in the same cycle. There is nothing left to check.
-    //   C3 (intra-stream) is STRUCTURAL. An aligned `num_banks * 4`-byte read
-    //      touches each bank exactly once, so a fill is conflict-free by
-    //      construction regardless of what software staged. Asserted below,
-    //      not merely reported.
-    //   C1 survives, but its JOB changed. It no longer prevents a conflict
-    //      (impossible now); it keeps the fill FIXED-LENGTH. A bank-row
-    //      aligned tile is exactly two reads; a straddling one is three, which
-    //      would force a variable-length fill sequencer into the orchestrator.
-    //      Enforcing it instead of absorbing it is what keeps that control
-    //      path a fixed-count shifter -- and it costs software nothing, since
-    //      every kernel already stages 256-B-aligned tiles.
+    //   C1 (alignment gate). A bank-row-aligned tile costs exactly two fill
+    //      reads; a straddling one costs three, which would force a
+    //      variable-length fill sequencer into the orchestrator. Enforcing
+    //      alignment (rather than absorbing the extra read) keeps the fill
+    //      FIXED-LENGTH, so that control path stays a fixed-count shifter --
+    //      and it costs software nothing, since every kernel already stages
+    //      256-B-aligned tiles.
+    //   C3 (intra-stream), verified below rather than assumed: an aligned
+    //      `num_banks * 4`-byte read touches each bank exactly once, so a
+    //      fill is conflict-free by construction regardless of what software
+    //      staged.
     //
-    // So this is now a one-clause check. It is retained as a separate pure
-    // function (rather than folded into the fill path) because the functional
-    // model enforces the same rule at issue as PANIC_TENSOR_OPERAND_ALIGN, and
-    // the two must not drift.
+    // Retained as a separate pure function (rather than folded into the fill
+    // path) because the functional model enforces the same rule at issue as
+    // PANIC_TENSOR_OPERAND_ALIGN, and the two must not drift.
     StreamBankAnalysis out;
     const uint32_t row_bytes = num_banks * 4u;
     if (row_bytes == 0 || array_dim == 0) return out;

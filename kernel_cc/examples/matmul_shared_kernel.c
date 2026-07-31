@@ -100,10 +100,11 @@
  *        groups keep the 8-slot 2,048-B stride even though only 2*n_blocks slots
  *        are used: with R=16 the descriptor's group term (r>>4)*(L/16)*256 is
  *        identically zero, so the kernel's group stride stays its own business.
- * The TILE address function IS this kernel's old staging walk in closed form
- * (spec 2.7.2), so the destination bytes are identical to what the SIMT path
- * wrote — the swizzle, the grouping, and the degree-1 bank scatter all carry
- * over unchanged, now generated in the engine's address generator.
+ * The TILE address function is exactly the SIMT staging walk (MM_SIMT_STAGE
+ * below) in closed form (spec 2.7.2), so the destination bytes it writes are
+ * identical to the SIMT path's — the swizzle, the grouping, and the degree-1
+ * bank scatter all carry over unchanged, now generated in the engine's
+ * address generator.
  *
  * DESCRIPTOR DISTRIBUTION: ROUND-ROBIN over the resident warps (warp w takes
  * descriptors w, w+nw, ...), the same stride-num_warps cooperative partition the
@@ -124,8 +125,7 @@
  * with L = 64 instead of 128: legal (L % 16 == 0), it spans tile slots 0..3 of
  * each group (the low K-half; the high half is never read), and the engine
  * writes whole rows under its own port grant, so the tail stages at bank-
- * conflict degree 1 like everything else. The old SIMT half-line pass's
- * degree-2 limitation (project-plans/neatly-banking-tanager.md Phase C) is gone.
+ * conflict degree 1 like everything else.
  * L is the ONLY thing that differs, so A staging is a single code path.
  *
  * SIMT-STAGING TOGGLE: building with MM_SIMT_STAGE=1 restores the original
@@ -187,7 +187,7 @@
  *     ahead of the TMMAs that accumulate onto it, so it needs no wait or barrier.
  *     Parity p^1 was last READ by tile N-1's epilog, which completed before tile
  *     N's rounds began.
- *   The drain keeps its Phase-1a placement (after the epilog's per-column bias/M
+ *   The drain keeps this placement (after the epilog's per-column bias/M
  *   loads, immediately before the first TMEMRD) so those DRAM loads still ride
  *   the wait. On the FINAL tile there is no next tile to enqueue, so the walk
  *   issues a plain gpu_twait() at the call site and the wait-group threshold is
@@ -514,8 +514,7 @@ GPU_INLINE void mm_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
  * passes). KNOWN LIMITATION: a half-line pass touches only 4 tiles (T=0..3)
  * at 2 rows each, and rows r/r+1 (r even) hit the SAME 4 bank quads under the
  * XOR swizzle ((r^T) and ((r+1)^T) span one quad 4-set), so the tail stages at
- * degree 2, not the full-line path's degree 1 (pre-swizzle it was degree 4).
- * See project-plans/neatly-banking-tanager.md Phase C. */
+ * degree 2, not the full-line path's degree 1 (pre-swizzle it was degree 4). */
 GPU_INLINE void mm_stage_a_half(uint32_t a_base, uint32_t m_row, uint32_t k,
                                 uint32_t kb, uint32_t dst) {
     const uint32_t l = gpu_lane_id();
@@ -770,8 +769,7 @@ GPU_INLINE void mm_stage_round0(uint32_t a_base, uint32_t b_base,
  * an in-flight batch is still reading (S = strips = ceil(k/128), R = rounds =
  * k/64). ONE definition shared by the data-parallel walk and mm_ws_steer — a
  * macro, not an inline, so both expansions are textually identical and the
- * =0 builds' -O1 byte-identity cannot be perturbed (the egret MM_STAGE_ROUND
- * lesson). */
+ * =0 builds' -O1 byte-identity cannot be perturbed. */
 #define MM_CONTINUITY_PHASE_A(k) ((((k) + 127u) >> 7) & 1u) << 13  /* (S&1)<<13 */
 #define MM_CONTINUITY_PHASE_B(k) (((k) >> 6) & 1u) << 13           /* (R&1)<<13 */
 
@@ -989,8 +987,9 @@ GPU_NOINLINE int32_t mmf_gelu8(int32_t a, int32_t mcol, int32_t gm,
     const int32_t xclip =
         mmf_smin(mmf_smax(x411, MMF_GELU_CLIP_LO), MMF_GELU_CLIP_HI);
     const int32_t gel = (int32_t)gpu_gelu((uint32_t)xclip);
-    /* Branchless |x|>=16 passthrough via sign-shift AND masks (the 2b lesson:
-     * a zero-arm gpu_select re-branchifies). */
+    /* Branchless |x|>=16 passthrough via sign-shift AND masks (a zero-arm
+     * gpu_select re-branchifies — see kernel_cc_programming_model.md's
+     * zero-arm-select note). */
     const int32_t hi_mask = ~((x411 - MMF_GELU_BOUND) >> 31);
     const int32_t lo_mask = (x411 + (MMF_GELU_BOUND - 1)) >> 31;
     const int32_t gout = (x411 & hi_mask) | (gel & ~(hi_mask | lo_mask));
@@ -1321,7 +1320,7 @@ GPU_NOINLINE void mm_ws_issue_round(uint32_t a_cur, uint32_t b_cur,
  * every wait of every SM tile; runs no epilog. Its barrier is the LAST thing
  * in each tile iteration.
  *
- * ROLE BLENDING — MEASURED AND REJECTED (stork Phase 2). The obvious follow-on
+ * ROLE BLENDING — MEASURED AND REJECTED. The obvious follow-on
  * is to give warp 0 one sub-tile share too (8 over 8 instead of 8 over 7), so
  * the fleet's critical warp drains one sub-tile rather than two. It was built
  * (previous tile's sub-tile 7, prev coords derived from the walk, drained just
@@ -1663,8 +1662,8 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
              *     For round 0 it also orders the cross-tile / cold-prologue
              *     staging of THIS tile's round-0 operands (it is the first
              *     barrier after that staging, and the MM_STAGE_WAIT above it is
-             *     the first wait), which is why the old per-tile prologue
-             *     barrier is gone (see the CROSS-TILE PIPELINE paragraph below).
+             *     the first wait), which is why there is no separate per-tile
+             *     prologue barrier (see the CROSS-TILE PIPELINE paragraph below).
              *   - BARRIER_drain (before staging): gpu_twait_group(16) gives this
              *     warp the per-warp fact "my batch r-1 is done"; the barrier
              *     converts 8 such per-warp facts into the GLOBAL "all warps'

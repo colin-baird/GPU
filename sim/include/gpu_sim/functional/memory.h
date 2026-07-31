@@ -183,7 +183,7 @@ private:
 // global and shared paths). Word-only, 4-byte aligned access; out-of-bounds
 // reads return 0 and out-of-bounds writes are silently dropped (clamp-tolerant,
 // mirroring LookupTable -- there is no architectural fault path for the
-// scratchpad in Phase 1). The store has no kernel-arg seed: starts zeroed and
+// scratchpad). The store has no kernel-arg seed: starts zeroed and
 // is cleared on reset/init.
 class SharedMemory {
 public:

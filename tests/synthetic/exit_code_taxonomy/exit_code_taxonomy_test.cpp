@@ -1,5 +1,5 @@
-// Phase-3 fault-contract coverage: end-to-end runner exit-code taxonomy +
-// timing-path PANIC diagnostic line (defect D8; spec §4.8.4 point 7). Written
+// Fault-contract coverage: end-to-end runner exit-code taxonomy +
+// timing-path PANIC diagnostic line (spec §4.8.4 point 7). Written
 // ADVERSARIALLY against the spec text and the shared constants in
 // runner/include/runner/exit_codes.h.
 //

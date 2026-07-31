@@ -3,8 +3,7 @@
  * beta fold, int16 in / int8 out (kernel_cc frontend). The first kernel to
  * compute real GPT-2 math: bit-identical to tools/gpt2_model.py `_ln_apply`
  * (dyn=False) at the V3 parameters (n=768, in_bits=16 -> p=16, Q=28). See
- * layernorm_full_params.h for the full derivation, and
- * project-plans/precious-tumbling-melody.md Phase 2a.
+ * layernorm_full_params.h for the full derivation.
  *
  * Layout: T token rows x D=768 channels, where T is a RUNTIME value packed into
  * the high half of arg4 (layernorm_full_params.h) — one ELF per width serves the

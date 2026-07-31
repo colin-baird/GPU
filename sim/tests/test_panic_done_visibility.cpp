@@ -1,4 +1,4 @@
-// Phase-3 fault-contract coverage: DONE memory-visibility on NORMAL
+// Fault-contract coverage: DONE memory-visibility on NORMAL
 // termination (contract §4.8.4 point 6; spec §6.5 "DONE memory-visibility
 // contract"). Written ADVERSARIALLY against the spec text.
 //

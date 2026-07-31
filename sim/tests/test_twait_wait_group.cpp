@@ -2,11 +2,11 @@
 // end-to-end through the full TimingModel (real scheduler, operand collector,
 // TensorUnit -- not unit-level poking).
 //
-// What changed: TWAIT's 12-bit immediate is now an UNSIGNED wait threshold.
-// A warp at `TWAIT imm=N` is held while its own outstanding-tensor counter is
-// `> N`, and is issue-consumed the first scan the counter is `<= N`. imm=0 is
-// the unchanged full-drain case. These tests bind the NEW behavior against
-// spec sec 2.5 / 4.3 / 8.
+// TWAIT's 12-bit immediate is an UNSIGNED wait threshold. A warp at
+// `TWAIT imm=N` is held while its own outstanding-tensor counter is `> N`,
+// and is issue-consumed the first scan the counter is `<= N`. imm=0 is the
+// full-drain case. These tests bind that behavior against spec sec 2.5 / 4.3
+// / 8.
 //
 // Spec oracles:
 //   * gpu_architectural_spec.md sec 2.5 ("the issuing warp is ineligible while
@@ -64,7 +64,7 @@ uint32_t TMMA_LO(uint32_t b_base_field, uint32_t a_base, int32_t tmem_row) {
 uint32_t TMEMRD(uint32_t rd, int32_t tmem_row) {
     return i_type(tmem_row, 0, isa::FUNCT3_TMEMRD, rd, isa::OP_TENSOR);
 }
-// TWAIT with an explicit unsigned wait threshold (the new wait_group(N)).
+// TWAIT with an explicit unsigned wait threshold (wait_group(N)).
 uint32_t TWAIT(int32_t threshold) {
     return i_type(threshold, 0, isa::FUNCT3_TWAIT, 0, isa::OP_TENSOR);
 }
@@ -235,7 +235,7 @@ TEST_CASE("TwaitWaitGroup: TWAIT N with exactly N ops outstanding issues immedia
 // still genuinely outstanding when the TWAIT issued (the partial-release
 // coverage gap the implementor flagged).
 //
-// This is the assertion that separates wait_group(N) from the old drain-to-
+// This is the assertion that separates wait_group(N) from a full drain-to-
 // zero TWAIT: a full-drain implementation would release at completions[2]+1,
 // not completions[0]+1.
 // ---------------------------------------------------------------------------
@@ -288,9 +288,7 @@ TEST_CASE("TwaitWaitGroup: TWAIT N with N+1 outstanding releases on the cycle th
 // proceed. If the nonzero-imm TWAIT had wrongly pushed a phantom tensor op /
 // bumped the counter, that phantom would never complete, the counter would
 // never reach 0, and the run would hang to the cycle cap -- so `r.completed`
-// is the real assertion that TWAIT touched neither FIFO nor counter. (Before
-// the TMEMRD gate was deleted this probe rode on the TMEMRD's own drain; the
-// full-drain TWAIT is the same detector expressed in the surviving gate.) The
+// is the real assertion that TWAIT touched neither FIFO nor counter. The
 // issued-count delta against a TWAIT(5)-free control confirms the "+1 issue
 // slot, nothing more" half.
 // ---------------------------------------------------------------------------
@@ -349,12 +347,11 @@ TEST_CASE("TwaitWaitGroup: a nonzero-imm TWAIT is issue-consumed and pushes noth
 }
 
 // ---------------------------------------------------------------------------
-// CLAIM 4 (REWRITTEN for the relaxed contract): a TMEMRD following a
+// CLAIM 4: a TMEMRD following a
 // large-imm TWAIT that passed WITHOUT draining is not held by anything -- the
 // warp's TWAIT threshold is the ONLY ordering mechanism, and if software picks
 // one that leaves the target rows in flight, hardware does not save it (spec
-// sec 4.3/7.1). Previously this site asserted the opposite (the TMEMRD's own
-// drain-to-zero interlock); the gate is deleted, so the claim inverts.
+// sec 4.3/7.1).
 //
 // Structure: TWAIT 16 passes immediately (1 outstanding <= 16, zero stall
 // cycles) and the TMEMRD then issues while that TMMA is still in flight,
@@ -448,8 +445,8 @@ TEST_CASE("TwaitWaitGroup: TWAIT N observes only the issuing warp's own counter"
 // imm >= 256 (beyond the outstanding counter's range) is a harmless never-
 // stall no-op. The counter saturates at tensor_fifo_depth (<= 255, spec
 // sec 8), well below 256, so `counter > 256` can never hold. This also guards
-// against the pre-change truncation bug: the gate once cast the threshold to
-// uint8_t, which would have folded 256 -> 0 and forced a FULL DRAIN. With two
+// against a uint8_t-truncation bug: if the gate cast the threshold to
+// uint8_t, 256 would fold to 0 and force a FULL DRAIN. With two
 // ops outstanding, that truncation would charge stall cycles; the widened
 // (uint32_t) threshold must not.
 // ---------------------------------------------------------------------------

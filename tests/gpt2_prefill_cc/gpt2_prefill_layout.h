@@ -1,6 +1,6 @@
 // ============================================================================
 // gpt2_prefill_layout.h — host-side DRAM scratch map for the full 12-layer
-// GPT-2 prefill bench (project-plans/precious-tumbling-melody.md).
+// GPT-2 prefill bench.
 //
 // Host-only (C++). Two sub-regions bump-allocated ABOVE GPT2_SCRATCH_BASE (which
 // itself sits above the 164 MB artifact blob; see gpt2_layout.h), all 128-B
@@ -24,15 +24,14 @@
 //      the biggest single allocation (64 x 50304 x 4 ~= 12.9 MB) and only the
 //      LAST token's logits row is ever consumed, so the lm_head launch's M is
 //      capped at kLmRows (64) regardless of the prompt length and the buffer is
-//      sized for that cap. At t_pad_m == 64 this is bit-for-bit the old sizing;
-//      at T = 1024 it saves ~193 MB, which is what keeps arbitrary-length
-//      prefill inside the 512 MiB map.
+//      sized for that cap. At t_pad_m == 64 this equals a full t_pad_m-scaled
+//      allocation; at T = 1024 the cap saves ~193 MB, which is what keeps
+//      arbitrary-length prefill inside the 512 MiB map.
 //
 //   3. DECOMPOSED-ATTENTION scratch, sized by (t_pad_m, t_pad_n) and appended
 //      AFTER every pre-existing region so no established offset moves. The
-//      decomposed prefill-attention arm (project-plans/firmly-braiding-finch.md
-//      Phase 3) keeps the [T][T] score matrix in DRAM by design; these are the
-//      per-head buffers it round-trips through:
+//      decomposed prefill-attention arm keeps the [T][T] score matrix in DRAM
+//      by design; these are the per-head buffers it round-trips through:
 //        dec_kt     int8  [HD][t_pad_n]      host-staged K^T matmul B operand
 //        dec_v      int8  [t_pad_n][HD]      K-padded V operand (pad rows zero)
 //        dec_scores int32 [t_pad_m][t_pad_n] S = Q.K^T
@@ -41,10 +40,10 @@
 //        dec_c2     int32 [t_pad_m][HD]      C2 = P.V (the epilog's input)
 //      All are reused across heads and layers (one head in flight at a time).
 //
-// RUNTIME PARAMETERIZATION (project-plans/firmly-braiding-finch.md Phases 1+3+4).
-// The map is a RUNTIME struct built by make_prefill_layout(t_pad_m, t_pad_n)
-// rather than a fixed constexpr bump allocation, so arbitrary-length prefill can
-// re-size the activation region without touching any call site. The allocation
+// RUNTIME PARAMETERIZATION. The map is a RUNTIME struct built by
+// make_prefill_layout(t_pad_m, t_pad_n) rather than a fixed constexpr bump
+// allocation, so arbitrary-length prefill can re-size the activation region
+// without touching any call site. The allocation
 // ORDER and the alignment rules are unchanged, and the static_assert block at the
 // bottom pins every field at (t_pad_m, t_pad_n) == (64, 128) to the offsets the
 // constexpr map produced, field by field. The factory is constexpr, so those
@@ -54,7 +53,7 @@
 // contract) and the SCORE COLUMN count pads to 128 (the wspec N contract), so the
 // two are separate parameters. t_pad_n does not affect any pre-existing field.
 //
-// ARBITRARY PROMPT LENGTH (Phase 4). A caller builds the map for its own prompt
+// ARBITRARY PROMPT LENGTH. A caller builds the map for its own prompt
 // with make_prefill_layout(t_pad_m_for(T), t_pad_n_for(T)) for any
 // T in [1, kMaxSeqLen] and then calls layout_fits() — the 512 MiB map is a hard
 // budget (map growth is out of scope), so a length that does not fit must fail
@@ -273,7 +272,7 @@ static_assert(kMap.scratch_end < GPT2_MEM_BYTES,
               "gpt2 prefill scratch overruns 512 MiB");
 static_assert((kMap.resid_cur & 127u) == 0u, "activation region misaligned");
 
-// ---- arbitrary-length budget (Phase 4) --------------------------------------
+// ---- arbitrary-length budget ------------------------------------------------
 // The whole point of the runtime map: the model's own context ceiling must fit
 // the fixed 512 MiB. Checked here so a regression in any region's width is a
 // COMPILE error rather than a failed 1024-token run.

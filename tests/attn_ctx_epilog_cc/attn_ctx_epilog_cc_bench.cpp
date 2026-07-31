@@ -1,15 +1,14 @@
 // ============================================================================
 // attn_ctx_epilog_cc_bench.cpp — CI bench + verification for the C (kernel_cc)
 // `attn_ctx_epilog` kernel: the attention context epilog as a standalone
-// elementwise launch (Phase 3 of project-plans/firmly-braiding-finch.md).
-// Synthetic, weights-free, always-run.
+// elementwise launch. Synthetic, weights-free, always-run.
 //
 // The kernel is attention_head_kernel.c's phase 7b with its int32 P.V
 // accumulator C read from DRAM. So the golden is the SAME single-copy routine
 // the fused attention golden calls internally —
-// gpt2_golden::attn_ctx_epilog_row_reference (tests/common/gpt2_stage_goldens.h,
-// which attention_head_reference was refactored to call so the two cannot
-// drift). RECIP_NORM comes from sfu_evaluate() on the loaded SFU image, i.e. the
+// gpt2_golden::attn_ctx_epilog_row_reference (tests/common/gpt2_stage_goldens.h),
+// which attention_head_reference also calls, so the two cannot
+// drift. RECIP_NORM comes from sfu_evaluate() on the loaded SFU image, i.e. the
 // exact table the simulator runs.
 //
 // COVERAGE. Deterministic int32 C accumulators spanning the real P.V magnitude

@@ -1,7 +1,7 @@
 // ============================================================================
 // gpt2_decode_batch_cc_bench.cpp — GPT-2 BATCHED LOCKSTEP decode: B independent
 // token streams advanced one position per step through ONE pass of the decode
-// launch chain, Phase 1B of project-plans/widely-weaving-wren.md.
+// launch chain.
 //
 // THE LEVER. Post-MT16 every decode matmul already computes 16 A rows and
 // discards 15. Making rows 0..B-1 of the M-padded A-staging buffers real — one
@@ -14,10 +14,10 @@
 // (t_prev, t_cur) pair drives the whole batch, so `attn_params` / `rq_params`
 // stay single shared blocks (their contents are per-LAYER constants) and
 // `attention_decode` needs no per-stream length. Continuous/ragged batching is a
-// non-goal (plan § Non-goals).
+// non-goal.
 //
-// ATTENTION ARM A/B (plan § Phase 2). Two interchangeable, bit-identical arms:
-// the v1 LOOPED arm (B sequential launches of the unmodified single-stream
+// ATTENTION ARM A/B. Two interchangeable, bit-identical arms:
+// the LOOPED arm (B sequential launches of the unmodified single-stream
 // kernel) and the BATCHED arm (ONE launch of the AD_BATCHED build covering the
 // flattened n_head*n_stream (head, stream) work space). Default is shape-aware —
 // batched at B >= 2, looped at B = 1, where the arms do identical work;
@@ -41,7 +41,7 @@
 //     required to match the batched stream bit-for-bit; and (iii) WHOLE-BATCH
 //     CROSS-ARM — the identical batch re-run on the other attention arm from
 //     restored caches, required to match every stream and step. Plus the B<tile
-//     PAD-ROW gate (plan Risk #2): with B < 16 live rows, rows B..63 of the four
+//     PAD-ROW gate: with B < 16 live rows, rows B..63 of the four
 //     matmul A-staging buffers must still be all-zero after the last step. Plus,
 //     under --prefill-each, the MEMO gate: streams sharing a prompt were
 //     prefilled independently, so their KV snapshots must be byte-identical.
@@ -133,7 +133,7 @@
 // Only this bench's own ELFs are declared here. CMake target_compile_definitions
 // supply the real paths.
 //
-// Batched-attention builds (plan Phase 2).
+// Batched-attention builds.
 #ifndef ATTENTION_DECODE_BATCH_ELF
 #define ATTENTION_DECODE_BATCH_ELF "attention_decode_batch_cc_kernel.elf"
 #endif
@@ -163,13 +163,12 @@ struct BatchOptions {
     bool dup_prompts = false;    // synth: stream s gets prompt (s % 2), so two
                                  // streams share a prompt group (memo coverage)
     bool json = false;
-    // ATTENTION ARM A/B (plan § Phase 2). Neither flag => the shape-aware
+    // ATTENTION ARM A/B. Neither flag => the shape-aware
     // default in use_batched_attention(); the flags force one arm for the A/B
     // measurement and for keeping both arms under CI.
     bool looped_attention = false;
     bool batched_attention = false;
-    // TENSOR arm (project-plans/firmly-braiding-finch.md § "P6 revision"). It is
-    // the DEFAULT since P7; this flag FORCES it, which keeps the
+    // TENSOR arm. It is the DEFAULT; this flag FORCES it, which keeps the
     // gpt2_decode_batch_synth_tensor* CTests testing the arm their names claim
     // even if the default is ever changed. Mutually exclusive with the two
     // scalar-arm force flags and with --no-tensor-attn.
@@ -178,14 +177,14 @@ struct BatchOptions {
     bool no_tensor_attn = false;
 };
 
-// Resolve the TENSOR arm (project-plans/firmly-braiding-finch.md P7). The P7
-// crossover sweep found NO crossover: the M-padded TMMA form is faster than the
-// scalar arm at every measured point -- T_cur 1..512 x warp counts 1/2/4/8, at
+// Resolve the TENSOR arm. The crossover sweep found NO crossover: the
+// M-padded TMMA form is faster than the scalar arm at every measured point
+// -- T_cur 1..512 x warp counts 1/2/4/8, at
 // both B = 1 and B = 16 (1.26x at T = 1, 1.53x at T = 16, 2.86x at T = 96,
 // 4.26x at T = 512; ratios within ~0.1x between B = 1 and B = 16, confirming the
 // M-padding waste is batch-independent). Its footprint is flat in T (48 TMEM
 // rows and 3,712 B of SMEM per warp) and its only structural requirement is the
-// Kt mirror block, which the cache layout now always carries -- so there is no
+// Kt mirror block, which the cache layout always carries -- so there is no
 // validity bound left to test and the rule is simply "on unless forced off".
 // --no-tensor-attn (or either scalar-arm force flag) drops back to the oracle;
 // --tensor-attention FORCES the arm, so a test that names it stays a test of it
@@ -358,7 +357,7 @@ void zero_rows(FlatMemory& mem, uint32_t base, uint32_t row_bytes, uint32_t from
     }
 }
 
-// Count nonzero bytes in rows [from, kMPad) — the pad-row gate (plan Risk #2).
+// Count nonzero bytes in rows [from, kMPad) — the pad-row gate.
 uint64_t count_nonzero_rows(FlatMemory& mem, uint32_t base, uint32_t row_bytes, uint32_t from) {
     uint64_t bad = 0;
     for (uint32_t r = from; r < kMPad; ++r) {
@@ -369,7 +368,7 @@ uint64_t count_nonzero_rows(FlatMemory& mem, uint32_t base, uint32_t row_bytes, 
 }
 
 // ---- report ----------------------------------------------------------------
-// The measurement the plan asks for, per B: total step cycles, cycles/token and
+// The per-B performance measurement: total step cycles, cycles/token and
 // the class split. `steps` decode steps x `batch` streams = tokens produced.
 void print_perf(const char* label, uint32_t batch, uint32_t steps, uint64_t prefill_cycles,
                 const Agg& step_total, const std::vector<uint64_t>& step_cycles) {
@@ -425,10 +424,10 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     using namespace gpt2_prefill;
     // RUNTIME KV-cache depth for this run. This bench runs the COMMITTED STUDY
     // SCHEDULE (prompt 64 + 32 steps), whose depth is GPT2_DECODE_T_MAX; the depth
-    // is a runtime value everywhere below (and in the attention kernel since
-    // project-plans/firmly-braiding-finch.md P5), so this is a schedule constant,
-    // not a ceiling. The (streams, depth) BUDGET is checked at run time against
-    // gpt2_kv_budget_fits, which also covers the score/P scratch above the caches.
+    // is a runtime value everywhere below (including in the attention kernel),
+    // so this is a schedule constant, not a ceiling. The (streams, depth) BUDGET
+    // is checked at run time against gpt2_kv_budget_fits, which also covers the
+    // score/P scratch above the caches.
     constexpr uint32_t kTMax = GPT2_DECODE_T_MAX;
     namespace pf = gpt2_decode_prefill;
 
@@ -523,7 +522,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     }
 
     // The elementwise stages take their row count at launch, so ONE ELF set
-    // serves every B (project-plans/firmly-braiding-finch.md Phase 1).
+    // serves every B.
     const RowElfs rows{LAYERNORM_FULL_ELF, REQUANT_PLAIN_ELF, REQUANT_GELU_ELF,
                        RESID_ADD16_ELF};
     const bool batched_attn = use_batched_attention(bo, B);
@@ -828,7 +827,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     // One cache slot per stream plus one for the solo cross-check.
     const uint32_t kv_stride = NL * gpt2_kv_layer_stride(NHEAD, HD, T_MAX);
     const uint32_t kv_base = alloc((B + 1u) * kv_stride);
-    // attention_decode's per-warp score/P rows (DRAM since P5; gpt2_decode_layout.h).
+    // attention_decode's per-warp score/P rows (DRAM; see gpt2_decode_layout.h).
     const uint32_t ad_row_stride = gpt2_ad_row_stride(T_MAX);
     const uint32_t ad_scratch = alloc(gpt2_ad_scratch_bytes(T_MAX, GPT2_AD_MAX_WARPS));
     if (p >= 0x03F00000u) {
@@ -1025,8 +1024,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     // --- gate (iii): WHOLE-BATCH CROSS-ARM A/B. Re-run the identical batch on
     // the other attention arm from restored post-prefill caches; the two arms
     // must agree bit-for-bit on every stream and every step. This is the gate
-    // that keeps the looped arm alive as an oracle after the batched arm becomes
-    // the default (plan Phase 2: "outputs must be bit-exact by construction"). ---
+    // that keeps the looped arm alive as an oracle for the batched arm (the
+    // default), which is bit-exact by construction. ---
     uint32_t arm_diff = 0;
     Agg arm_total;
     std::vector<uint64_t> arm_step_cycles;

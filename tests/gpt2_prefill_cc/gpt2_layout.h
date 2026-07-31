@@ -1,6 +1,5 @@
 /* ============================================================================
- * gpt2_layout.h — GPT-2 prefill memory map (per
- * project-plans/precious-tumbling-melody.md § Phase 1 + § Phase 4).
+ * gpt2_layout.h — GPT-2 prefill memory map.
  *
  * Dual-language header: #define constants are language-agnostic and the two
  * inline helpers are valid in both gnu11 (the kernel_cc smoke kernels) and
@@ -8,10 +7,9 @@
  * cannot drift between the RISC-V kernels and their C++ harness.
  *
  * MEMORY MAP (512 MiB external memory for this bench; SimConfig
- * external_memory_size_bytes = GPT2_MEM_BYTES). Phase 1 sized this at 256 MiB
- * for the artifact blob + block-0 scratch; Phase 4 (the full 12-layer prefill)
- * bumps it to 512 MiB to hold, ABOVE the blob, the host-pre-transposed weight
- * matrices for all 12 layers + lm_head, plus the activation / int32-C scratch:
+ * external_memory_size_bytes = GPT2_MEM_BYTES). The map holds, ABOVE the
+ * artifact blob, the host-pre-transposed weight matrices for all 12 layers +
+ * lm_head, plus the activation / int32-C scratch:
  *
  *   [0x00000000, 0x04000000)  LEGACY 64 MB MAP — UNTOUCHED.
  *                             Kernel code (IMEM is separate), bench data
@@ -43,9 +41,9 @@
  *
  * The DE-10 Nano DDR3 model channel is 1 GiB, so 512 MiB is comfortable.
  *
- * Nothing in the simulator assumes memory ends at 64 MB (or 256 MB): the L1
- * cache and the coalescer are address-agnostic and load_data() bounds-checks
- * against memory().size(). See the Phase-1 hidden-assumption sweep in the plan.
+ * Nothing in the simulator assumes memory ends at 64 MB: the L1 cache and
+ * the coalescer are address-agnostic and load_data() bounds-checks against
+ * memory().size().
  * ============================================================================ */
 #ifndef GPT2_LAYOUT_H
 #define GPT2_LAYOUT_H
@@ -55,8 +53,8 @@
 /* --- top-level map --------------------------------------------------------- */
 
 /* Total external memory for the GPT-2 prefill bench: 512 MiB = 536,870,912 B.
- * (Phase 1 was 256 MiB; Phase 4's full 12-layer transposed-weights + lm_head
- * residency needs the extra headroom.) */
+ * (The full 12-layer transposed-weights + lm_head residency needs this
+ * headroom.) */
 #define GPT2_MEM_BYTES        (512u * 1024u * 1024u)
 
 /* First byte above the untouched legacy 64 MB map (== the linker's __stack_top,

@@ -151,8 +151,7 @@ TEST_CASE("TensorStageBuffer: a cold TMMA's weight stream starts only after its 
 //
 // For the lone tile above the grant is held on cycles 2..6 (the acquire
 // cycle plus 4 fetches) = 5 cycles, while the operand stream itself runs on
-// cycles 7..23 and the op does not complete until 40. The pre-buffer model
-// charged the whole array_dim+1 = 17-cycle stream window.
+// cycles 7..23 and the op does not complete until 40.
 // ---------------------------------------------------------------------------
 TEST_CASE("TensorStageBuffer: the grant covers the fill window, and is released "
           "while the tile is still streaming",

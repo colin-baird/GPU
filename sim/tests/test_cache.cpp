@@ -706,8 +706,9 @@ TEST_CASE("Cache: store hit racing an evicting fill retries into a miss", "[cach
     REQUIRE(f.cache.process_load(line_b * LINE_SIZE, 1, FULL_MASK, results, 2, 0, 0));
     f.tick_mem(MEM_LATENCY);
 
-    // Stage a store to line A racing B's evicting fill. Pre-change this would
-    // "hit" the doomed line and queue a write-through for it.
+    // Stage a store to line A racing B's evicting fill. Without the fill-
+    // conflict retry this would incorrectly "hit" the doomed line and queue
+    // a write-through for it.
     auto store_hits_before = f.stats.store_hits;
     auto store_misses_before = f.stats.store_misses;
     f.cache.set_next_store_cmd(line_a, 0, 3, 0, 0);
@@ -1112,8 +1113,8 @@ TEST_CASE("Cache: the outstanding-write cap refuses enqueue and throttles",
 }
 
 // ----------------------------------------------------------------------------
-// registered-mshr-write-buffer.md Part B: the write buffer is a REGISTERED,
-// single-enqueue-port FIFO mutated only at commit().
+// The write buffer is a REGISTERED, single-enqueue-port FIFO mutated only at
+// commit().
 // ----------------------------------------------------------------------------
 
 TEST_CASE("Cache: the write buffer is not fall-through", "[cache]") {

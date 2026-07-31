@@ -53,7 +53,7 @@ uint32_t encode_div(uint32_t rd, uint32_t rs1, uint32_t rs2) {
 // LUI rd, imm20 — loads imm20 into the upper 20 bits (rd = imm20 << 12). Used
 // below to set a divide DIVIDEND register to a precise value with a known
 // most-significant-bit index, since ADDI's 12-bit immediate cannot reach the
-// high bits the NEW divisor-independent divide latency formula keys off.
+// high bits the divisor-independent divide latency formula keys off.
 uint32_t encode_lui(uint32_t rd, uint32_t imm20) {
     return (imm20 << 12) | (rd << 7) | isa::OP_LUI;
 }
@@ -204,8 +204,9 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
 
     // (a) Mid-value dividend pins the actual formula (not just the clamp
     //     ceiling): ADDI x1, x0, 100 -> dividend 100, msb(100)=6 -> iters = 7.
-    //     The divisor (x2 = 0, default) is irrelevant. This case FAILS under the
-    //     OLD divisor-dependent formula and under a 0-cycle stub.
+    //     The divisor (x2 = 0, default) is irrelevant. This case would fail if
+    //     latency depended on the divisor instead of the dividend's msb, and
+    //     fails under a 0-cycle stub.
     {
         const WbObservation div_obs = run_and_capture(
             {encode_addi(1, 0, 100), encode_div(5, 1, 2), encode_ecall()},
@@ -261,7 +262,7 @@ TEST_CASE("Instruction latency: configured multiply lane count changes writeback
     // drains through the multiply front end in ceil(WARP_SIZE/lanes) groups,
     // and the last group's results complete (groups - 1) cycles after a
     // warp-wide unit's would. A warp-wide configuration (lanes == 32) has no
-    // tail — the historical fully-pipelined latency — and the default narrow
+    // tail — a fully-pipelined latency — and the default narrow
     // unit adds exactly (groups - 1).
     constexpr uint32_t kWarpWideLanes = 32;
     const WbObservation wide = run_and_capture(
@@ -749,9 +750,9 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
         in.warp_id = 0;
         in.pc = 0;
         in.trace.results.fill(0xD1D1);
-        // NEW divisor-independent formula (spec §4.6): the iteration count is
+        // Divisor-independent formula (spec §4.6): the iteration count is
         // msb(|dividend|)+1, so it must be driven by div_dividend, NOT left at
-        // the zero default (which is now a 1-iteration op, too short to survive
+        // the zero default (which is a 1-iteration op, too short to survive
         // the freeze at cycles {5,6}). Pin a 32-iteration op so the freeze lands
         // mid-countdown: signed DIV of dividend 0x80000000 -> |.| msb 31 -> 32.
         in.trace.div_dividend.fill(0x80000000u);

@@ -1,5 +1,4 @@
-# GPT-2 autoregressive decode + KV cache, Phase 1
-# (project-plans/quietly-caching-heron.md): the KV-cache memory map
+# GPT-2 autoregressive decode + KV cache: the KV-cache memory map
 # (gpt2_decode_layout.h) + host decode-loop harness. NO new kernels -- the bench
 # drives the shared prefill chain (tests/gpt2_prefill_cc/gpt2_prefill_chain.h)
 # with a post-qkv hook to harvest K/V into the cache, and reuses the block-stage
@@ -12,7 +11,7 @@
 set(_gpt2_artifacts_dir ${CMAKE_SOURCE_DIR}/models/gpt2/artifacts)
 
 # --------------------------------------------------------------------------
-# Phase 2 (A2): scalar-path M=1 GEMV kernel + projection-path measurement.
+# Scalar-path M=1 GEMV kernel + projection-path measurement.
 # gemv_scalar computes the raw int32 accumulator y[1][N]=x[1][K].W[K][N] WITHOUT
 # the tensor core (candidate path (c)); the bench also drives matmul_shared
 # M-padded-to-64 (candidate (a)) for the cycles comparison. New kernel, no new
@@ -33,7 +32,7 @@ if(TARGET gemv_scalar_cc_kernel AND TARGET matmul_shared_cc_kernel)
     add_test(NAME gemv_scalar_cc_bench COMMAND gemv_scalar_cc_bench)
     add_test(NAME gemv_scalar_cc_bench_w4 COMMAND gemv_scalar_cc_bench --num-warps=4)
     # The five-shape both-paths measurement is opt-in (--measure): run by hand /
-    # the orchestrator for the pause-point record, not a CI gate.
+    # the orchestrator to record the comparison, not a CI gate.
 endif()
 
 # Matmul execution-shape arm: the decode benches resolve their prefill-chain
@@ -87,13 +86,12 @@ endfunction()
 #   _gpt2_synth_attn_* the synth-width decode attention kernel
 #
 # The elementwise block stages carry NO row-count variants: their row counts are
-# runtime kernel values (project-plans/firmly-braiding-finch.md Phase 1), so one
-# ELF per WIDTH serves prefill (64 rows), single-token decode (1) and batched
-# decode (B).
+# runtime kernel values, so one ELF per WIDTH serves prefill (64 rows),
+# single-token decode (1) and batched decode (B).
 # ---------------------------------------------------------------------------
 # The DECOMPOSED prefill-attention arm's two extra kernels are part of this group
 # because the decode benches' prefill takes that arm at any prompt length != 64
-# (project-plans/firmly-braiding-finch.md P5 -> gpt2_decode_prefill.h).
+# (gpt2_decode_prefill.h).
 set(_gpt2_chain_kernels
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
@@ -117,9 +115,9 @@ set(_gpt2_chain_defs
     GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
 
 # Decode-only additions. The elementwise stages need NO row-count variant any
-# more (the count is a runtime kernel arg, project-plans/firmly-braiding-finch.md
-# Phase 1), so this group is just the decode attention kernel; the 64-row chain
-# group above supplies the elementwise ELFs at every row count.
+# more (the count is a runtime kernel arg), so this group is just the decode
+# attention kernel; the 64-row chain group above supplies the elementwise ELFs
+# at every row count.
 set(_gpt2_attn_kernels attention_decode_cc_kernel)
 set(_gpt2_attn_defs ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}")
 
@@ -168,7 +166,7 @@ if(_gpt2_decode_ok)
 endif()
 
 # --------------------------------------------------------------------------
-# Phase 3: ONE decode step end-to-end on real weights (gpt2_decode_step_cc_bench).
+# ONE decode step end-to-end on real weights (gpt2_decode_step_cc_bench).
 # Runs the prefill chain WITH lm_head + K/V harvest, then one decode step
 # (run_decode_step, gpt2_decode_step.h) at M=1 shapes gated bit-exact vs the
 # decode/ step-0 goldens. Real-only (SKIP 77 without weights or the decode tree).
@@ -207,25 +205,24 @@ if(_gpt2_step_ok)
 endif()
 
 # --------------------------------------------------------------------------
-# Phase 4 (THE deliverable): N-token greedy GENERATION end-to-end
-# (gpt2_decode_gen_cc_bench). Prefill -> g[0] -> loop run_decode_step to
-# generate the rest, ids + per-step logits gated. Two modes: --real (full
-# GPT-2 124M, SKIP 77 without weights/decode goldens) and the always-run
-# synthetic-small decode loop WITH embedding feedback (2 layers, d_model 128).
+# N-token greedy GENERATION end-to-end (gpt2_decode_gen_cc_bench). Prefill ->
+# g[0] -> loop run_decode_step to generate the rest, ids + per-step logits
+# gated. Two modes: --real (full GPT-2 124M, SKIP 77 without weights/decode
+# goldens) and the always-run synthetic-small decode loop WITH embedding
+# feedback (2 layers, d_model 128).
 #
 # NO extra row-count ELF combos: the elementwise row counts are runtime kernel
-# values (project-plans/firmly-braiding-finch.md Phase 1), so the synth-width
-# 64-row ELFs above serve the 1-row decode config too. Only the synth-width
-# decode attention kernel is decode-specific.
+# values, so the synth-width 64-row ELFs above serve the 1-row decode config
+# too. Only the synth-width decode attention kernel is decode-specific.
 # --------------------------------------------------------------------------
 set(_gpt2_synth_attn_kernels attention_decode_synth_cc_kernel)
 set(_gpt2_synth_attn_defs
     ATTENTION_DECODE_SYNTH_ELF="${attention_decode_synth_cc_kernel_ELF}")
 
 # --------------------------------------------------------------------------
-# Phase 1B (project-plans/widely-weaving-wren.md): the BATCHED LOCKSTEP decode
-# bench. B independent streams per step through gpt2_decode_batch.h's
-# run_decode_step_batched. Synth CI (always runs, B in {2,4}, golden +
+# The BATCHED LOCKSTEP decode bench. B independent streams per step through
+# gpt2_decode_batch.h's run_decode_step_batched. Synth CI (always runs, B in
+# {2,4}, golden +
 # stream-vs-solo + pad-row gates) and the two real gates (A: 16 identical study
 # prompts vs the decode golden; B: 2 streams, one rotated prompt, stream-vs-solo
 # with a positive control) which SKIP 77 without weights / decode goldens.
@@ -273,16 +270,16 @@ if(_gpt2_dbatch_ok)
     add_test(NAME gpt2_decode_batch_synth_b1 COMMAND gpt2_decode_batch_cc_bench --batch 1)
     add_test(NAME gpt2_decode_batch_synth_b4 COMMAND gpt2_decode_batch_cc_bench --batch 4)
     add_test(NAME gpt2_decode_batch_synth_w2 COMMAND gpt2_decode_batch_cc_bench --num-warps=2)
-    # Attention-arm A/B (project-plans/widely-weaving-wren.md Phase 2). The three
-    # entries above take the shape-aware default (batched at B >= 2); this one
-    # forces the v1 LOOPED arm so it stays exercised as the bit-exactness oracle.
+    # Attention-arm A/B. The three entries above take the shape-aware default
+    # (batched at B >= 2); this one forces the v1 LOOPED arm so it stays
+    # exercised as the bit-exactness oracle.
     # Either way the bench's cross-arm gate runs the batch through BOTH arms.
     add_test(NAME gpt2_decode_batch_synth_looped
              COMMAND gpt2_decode_batch_cc_bench --looped-attention)
-    # TENSOR arm (project-plans/firmly-braiding-finch.md § "P6 revision"),
-    # default-off pending P7 arm selection. These force it, so the M-padded TMMA
-    # form is gated on DISTINCT-PROMPT streams -- the configuration that catches
-    # an operand shape which mixes one stream's K into another stream's scores
+    # TENSOR arm, forced explicitly here (independent of the default below), so
+    # the M-padded TMMA form is gated on DISTINCT-PROMPT streams -- the
+    # configuration that catches an operand shape which mixes one stream's K
+    # into another stream's scores
     # (real gate A's 16 identical prompts cannot: identical caches make a
     # block-diagonal product look correct). Every stream is gated against the
     # golden AND its own batch-1 re-run, and the bench's cross-arm gate then
@@ -293,7 +290,7 @@ if(_gpt2_dbatch_ok)
              COMMAND gpt2_decode_batch_cc_bench --batch 4 --tensor-attention)
     add_test(NAME gpt2_decode_batch_synth_tensor_w2
              COMMAND gpt2_decode_batch_cc_bench --num-warps=2 --tensor-attention)
-    # P7 made the tensor arm the DEFAULT (no crossover: it wins at every measured
+    # The tensor arm is the default (no crossover: it wins at every measured
     # T and warp count). These pin the SCALAR oracle under CI via the permanent
     # --no-tensor-attn flag, so the arm that every bit-exactness claim is checked
     # against cannot rot.
@@ -321,8 +318,8 @@ if(_gpt2_dbatch_ok)
              COMMAND gpt2_decode_batch_cc_bench --batch 4 --steps 1 --dup-prompts)
 
     # Real gates: opt-in, SKIP (exit 77) without weights or the decode/ golden
-    # tree. CTest keeps both at --steps 2 (the standing-regression bound, plan
-    # Risk #5); longer traces and the per-B perf sweep are run by hand.
+    # tree. CTest keeps both at --steps 2 (the standing-regression bound);
+    # longer traces and the per-B perf sweep are run by hand.
     add_test(NAME gpt2_decode_batch_real_a COMMAND gpt2_decode_batch_cc_bench --real
              --batch 16 --steps 2 --artifacts-dir=${_gpt2_artifacts_dir})
     add_test(NAME gpt2_decode_batch_real_b COMMAND gpt2_decode_batch_cc_bench --real
@@ -331,8 +328,8 @@ if(_gpt2_dbatch_ok)
     # load-bearing one (stream 1 = the study prompt rotated by 32, so the two
     # streams' KV caches genuinely differ); real_a is necessary but NOT
     # sufficient for an attention-arm change, because its 16 identical prompts
-    # give 16 identical caches. See the plan's § "P6 revision".
-    # Since P7 the two gates above run the DEFAULT selection, which is the tensor
+    # give 16 identical caches.
+    # The two gates above run the DEFAULT selection, which is the tensor
     # arm. These two pin the SCALAR oracle on the same real shapes.
     add_test(NAME gpt2_decode_batch_real_a_scalar COMMAND gpt2_decode_batch_cc_bench --real
              --batch 16 --steps 2 --no-tensor-attn --artifacts-dir=${_gpt2_artifacts_dir})
@@ -375,13 +372,13 @@ if(_gpt2_gen_ok)
     add_test(NAME gpt2_decode_gen_synth COMMAND gpt2_decode_gen_cc_bench)
     add_test(NAME gpt2_decode_gen_synth_w2 COMMAND gpt2_decode_gen_cc_bench --num-warps=2)
 
-    # DEEP variant (project-plans/firmly-braiding-finch.md P5): the same synth chain
-    # at a runtime KV depth of 144 with enough steps to drive T_cur to 103 -- PAST the
-    # 96 positions the old SMEM-resident score/P rows could hold. This is the only
-    # ALWAYS-RUN gate that exercises the full decode chain (not just the attention
-    # kernel) past that former ceiling, and it is what would catch a runtime-stride or
-    # score/P-scratch addressing error that only manifests deeper than the study
-    # schedule. Cheap enough for CI: ~7.2M simulated cycles.
+    # DEEP variant: the same synth chain at a runtime KV depth of 144 with enough
+    # steps to drive T_cur to 103 -- PAST the 96 positions an SMEM-resident
+    # score/P layout could hold. This is the only ALWAYS-RUN gate that exercises
+    # the full decode chain (not just the attention kernel) past that ceiling,
+    # and it is what would catch a runtime-stride or score/P-scratch addressing
+    # error that only manifests deeper than the study schedule. Cheap enough for
+    # CI: ~7.2M simulated cycles.
     add_test(NAME gpt2_decode_gen_synth_deep
              COMMAND gpt2_decode_gen_cc_bench --steps 40 --t-max 144)
 
@@ -448,10 +445,10 @@ if(_gpt2_generate_ok)
                      --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
     set_tests_properties(gpt2_generate_real_short PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 
-    # LONG FREE-RUNNING path (project-plans/firmly-braiding-finch.md P5): a
-    # 200-token prompt (past the fused attention tile, so the DECOMPOSED prefill
-    # arm) generating 100 tokens, i.e. a runtime KV depth of 304 -- 3.2x the depth
-    # the SMEM-resident score/P rows used to allow. Gated on BOTH the ids and
+    # LONG FREE-RUNNING path: a 200-token prompt (past the fused attention tile,
+    # so the DECOMPOSED prefill arm) generating 100 tokens, i.e. a runtime KV
+    # depth of 304 -- 3.2x deeper than an SMEM-resident score/P layout could
+    # hold. Gated on BOTH the ids and
     # EVERY step's raw int32 logits row (gen-ref --logits-trace-out), so a
     # runtime-stride or scratch-addressing error at any depth in [200, 299] fails
     # rather than drifting. ~1.3 billion simulated cycles (prefill 166.4M at T=200

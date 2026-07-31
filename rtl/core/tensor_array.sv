@@ -3,16 +3,14 @@
 // PE-to-PE across columns, partial sums hop down rows, nearest-neighbor
 // links only.
 //
-// TIMING (renegotiated 2026-07-30, adopted 2026-07-30 — sim and spec MATCH
-// this unit; the former S+48-vs-S+33 DIVERGENCE note is retired): the
-// standard systolic traversal costs 2*DIM = 32 cycles of hop registers, plus
-// the fit-proven 3-stage MAC pipeline in every tensor_pe (prim_mult8_s_p2 +
-// a fabric product re-register — a rigid +3 feed-forward shift, not a
-// per-row compounding one; see tensor_pe.sv). Activation-row entry to
-// output-row commit is therefore LAT = 2*DIM + 3 = 35 cycles, and a tile
-// completes at S + DIM + LAT = S+51 (S = weight stream start) — exactly the
-// architectural numbers pinned in spec §4.6.1 and modelled by the sim's
-// TensorUnit::compute_completion().
+// TIMING: sim and spec MATCH this unit. The standard systolic traversal
+// costs 2*DIM = 32 cycles of hop registers, plus the 3-stage MAC pipeline in
+// every tensor_pe (prim_mult8_s_p2 + a fabric product re-register — a rigid
+// +3 feed-forward shift, not a per-row compounding one; see tensor_pe.sv).
+// Activation-row entry to output-row commit is therefore LAT = 2*DIM + 3 =
+// 35 cycles, and a tile completes at S + DIM + LAT = S+51 (S = weight
+// stream start) — exactly the architectural numbers pinned in spec §4.6.1
+// and modelled by the sim's TensorUnit::compute_completion().
 // Steady-state throughput is unaffected: 16-cycle tile cadence, bubble-free
 // back-to-back via the double-buffered weights.
 //

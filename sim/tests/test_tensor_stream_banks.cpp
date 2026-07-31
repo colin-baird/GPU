@@ -1,18 +1,16 @@
 // Tests for the tensor SMEM operand contract under the staging buffer
-// (spec sec 4.6.1; project-plans/neatly-banking-tanager.md Phase B).
+// (spec sec 4.6.1).
 //
-// The buffer collapsed the old three-clause contract:
+// The contract has three clauses:
 //   C2 (inter-stream) is VACUOUS   -- A and B are fetched on separate cycles,
 //                                     so they cannot contend for a bank.
 //   C3 (intra-stream) is STRUCTURAL-- an aligned bank-row read touches every
 //                                     bank exactly once, whatever software did.
-//   C1 SURVIVES with a new job     -- it no longer prevents a conflict, it
-//                                     keeps the fill FIXED-LENGTH (two reads
-//                                     per tile rather than three).
+//   C1 requires alignment          -- it keeps the fill FIXED-LENGTH (two
+//                                     reads per tile rather than three).
 //
-// So the interesting assertions are now inverted from the pre-buffer file this
-// replaces: the negative controls prove C2/C3 can no longer be provoked, and
-// the positive control is the alignment fault.
+// So the interesting assertions are the negative controls proving C2/C3 can
+// never be provoked, and the positive control is the alignment fault.
 
 #include "catch.hpp"
 #include "gpu_sim/config.h"
@@ -48,12 +46,12 @@ TEST_CASE("Operand contract: bank-row-aligned tiles are clean",
     CHECK(r.conflict_cycles == 0);
 }
 
-TEST_CASE("Operand contract: C1 now requires BANK-ROW alignment, not 16 B",
+TEST_CASE("Operand contract: C1 requires BANK-ROW alignment, not merely 16 B",
           "[tensor][banks]") {
-    // This is the clause that changed. Pre-buffer, C1 asked only for tile-row
-    // (16 B) alignment; the fill model needs a whole bank row, because a
-    // straddling tile spans three reads instead of two.
-    SECTION("16-B aligned but straddling a bank row now violates") {
+    // C1 requires bank-row alignment, not just tile-row (16 B) alignment:
+    // the fill model needs a whole bank row, because a straddling tile
+    // spans three reads instead of two.
+    SECTION("16-B aligned but straddling a bank row violates") {
         const auto r = tmma(/*a_base=*/0x0010, /*b_base=*/0x4000);
         CHECK(r.align_violation);
     }
@@ -67,11 +65,11 @@ TEST_CASE("Operand contract: C1 now requires BANK-ROW alignment, not 16 B",
     }
 }
 
-TEST_CASE("Operand contract: C2 can no longer be provoked", "[tensor][banks]") {
-    // Pre-buffer, ((a_base>>4) - (b_base>>4)) & 7 == 1 made the two concurrent
-    // streams collide on every overlapped cycle -- the condition that killed
-    // the row-interleaved layout in Phase 2. Separate fetch cycles make it
-    // unreachable. Sweep the residue that used to be fatal, plus all others.
+TEST_CASE("Operand contract: C2 cannot be provoked", "[tensor][banks]") {
+    // If A and B were fetched on the same cycle, the residue
+    // ((a_base>>4) - (b_base>>4)) & 7 == 1 would make the two concurrent
+    // streams collide on every overlapped cycle. Separate fetch cycles make
+    // it unreachable. Sweep that residue, plus all others.
     for (uint32_t d = 0; d < 8; ++d) {
         const auto r = tmma(/*a_base=*/d * kRow, /*b_base=*/0x4000);
         REQUIRE_FALSE(r.align_violation);

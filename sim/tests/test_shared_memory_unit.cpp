@@ -3,10 +3,9 @@
 // Spec oracle: resources/gpu_architectural_spec.md §5.7 (Shared Memory /
 // Scratchpad: per-SM scope, 32-bank mapping, bank-conflict serialization,
 // fixed BRAM latency, no sync), §2.4 (Shared Memory Access: encoding,
-// word-only, GPR-only, byte-addressed), and the implementation plan
-// project-plans/i-want-to-plan-vectorized-treasure.md "Bank-conflict model".
+// word-only, GPR-only, byte-addressed).
 //
-// Every expected cycle below is derived BY HAND from the spec/plan, not
+// Every expected cycle below is derived BY HAND from the spec, not
 // copied from simulator output. Each test binds to a specific timing claim
 // (see the per-section comments) and is written so it would FAIL if the
 // timing code were stubbed to 0 cycles, or the bank-conflict residual loop
@@ -140,8 +139,8 @@ std::array<uint32_t, WARP_SIZE> k_way_conflict(uint32_t k, uint32_t num_banks) {
 
 TEST_CASE("bank_conflict_degree: all-same-word broadcast collapses to 1 cycle",
           "[shared_memory]") {
-    // Plan: "Lanes reading the SAME word are merged into one access (broadcast),
-    // regardless of bank." All 32 lanes read word 7 -> only one word to service
+    // Lanes reading the SAME word are merged into one access (broadcast),
+    // regardless of bank. All 32 lanes read word 7 -> only one word to service
     // -> 1 cycle, regardless of which bank word 7 falls in.
     REQUIRE(bank_conflict_degree(all_same_word(7), 32) == 1);
     REQUIRE(bank_conflict_degree(all_same_word(0), 32) == 1);
@@ -164,7 +163,7 @@ TEST_CASE("bank_conflict_degree: stride-1 distinct words -> conflict-free 1 cycl
 
 TEST_CASE("bank_conflict_degree: stride-num_banks -> WARP_SIZE-way conflict",
           "[shared_memory]") {
-    // Plan: "all-lanes-same-bank-distinct-words access returns WARP_SIZE."
+    // An all-lanes-same-bank-distinct-words access returns WARP_SIZE.
     // With num_banks==32: every lane reads word (i*32), all in bank 0, all
     // distinct -> 32 cycles.
     REQUIRE(bank_conflict_degree(all_one_bank_distinct(32), 32) == WARP_SIZE);
@@ -242,7 +241,7 @@ TEST_CASE("bank_conflict_degree: degree is in [1, WARP_SIZE]", "[shared_memory]"
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3 warp-divergence tests: masked bank-conflict seed (spec §5.7 --
+// Warp-divergence tests: masked bank-conflict seed (spec §5.7 --
 // "an inactive lane carries a stale address and is excluded from the
 // residual set entirely -- it contributes no word to any bank and cannot
 // inflate the conflict degree"). Note: bank_conflict_degree asserts
@@ -437,7 +436,7 @@ TEST_CASE("SharedMemoryUnit: cycles_remaining / drain latency reflects the "
 
 TEST_CASE("SharedMemoryUnit: SHST occupies cycles then frees, no writeback",
           "[shared_memory][timing]") {
-    // Plan: "for a store, just occupies the cycles then releases." A SHST
+    // For a store, the unit just occupies the cycles then releases. A SHST
     // never presents a writeback even after the cycle countdown elapses.
     ShUnitFixture f;
     f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false,

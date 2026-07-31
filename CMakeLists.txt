@@ -60,34 +60,34 @@ if(BUILD_TESTS)
     # Warp-divergence demonstration workload (kernel_cc frontend; no
     # hand-written assembly counterpart): a ragged-row GEMV whose
     # bounds-guard early return genuinely diverges when `rows` is not a
-    # multiple of 32 (project-plans/gently-forking-fjord.md Phase 6).
+    # multiple of 32.
     add_subdirectory(tests/gemv_ragged_cc)
 
-    # MLP-forward inference test bench (project-plans/calmly-chaining-crane.md):
-    # the first end-to-end chain (gather -> linear+SiLU -> linear -> RMSNorm ->
-    # logits) across warps in one launch, verified bit-exact against a
-    # host-side reference chain.
+    # MLP-forward inference test bench: the first end-to-end chain (gather ->
+    # linear+SiLU -> linear -> RMSNorm -> logits) across warps in one launch,
+    # verified bit-exact against a host-side reference chain.
     add_subdirectory(tests/mlp_forward_cc)
 
-    # LayerNorm-full test bench, Phase 2a (project-plans/precious-tumbling-melody.md):
-    # mean-subtracted LayerNorm with per-channel gamma/beta fold, int16 in /
-    # int8 out -- the first kernel to compute real GPT-2 math (bit-identical to
-    # tools/gpt2_model.py `_ln_apply`). Synthetic bench (CI) + opt-in --real mode
-    # that computes layer-0 ln1 on real weights and checks it bit-exact against
-    # the Phase-0 golden.
+    # LayerNorm-full test bench: mean-subtracted LayerNorm with per-channel
+    # gamma/beta fold, int16 in / int8 out -- the first kernel to compute real
+    # GPT-2 math (bit-identical to tools/gpt2_model.py `_ln_apply`). Synthetic
+    # bench (CI) + opt-in --real mode that computes layer-0 ln1 on real
+    # weights and checks it bit-exact against the fixed-point reference
+    # model's golden.
     add_subdirectory(tests/layernorm_full_cc)
 
-    # Softmax-causal test bench, Phase 2b (project-plans/precious-tumbling-melody.md):
-    # the in-kernel CAUSAL softmax epilog for GPT-2 attention -- int32 [T][T]
-    # scores -> max-scaled int8 P (masked entries 0) + int32 row denominators,
-    # bit-identical to tools/gpt2_model.py `_attention_fixed`'s softmax steps.
-    # Synthetic-only (no P golden in the artifact set by design; real validation
-    # arrives end-to-end in Phase 2c). Runtime row-max + sum SMEM+BARRIER trees.
+    # Softmax-causal test bench: the in-kernel CAUSAL softmax epilog for
+    # GPT-2 attention -- int32 [T][T] scores -> max-scaled int8 P (masked
+    # entries 0) + int32 row denominators, bit-identical to
+    # tools/gpt2_model.py `_attention_fixed`'s softmax steps. Synthetic-only
+    # (no P golden in the artifact set by design; real validation arrives
+    # end-to-end in attention_head_cc). Runtime row-max + sum SMEM+BARRIER
+    # trees.
     add_subdirectory(tests/softmax_causal_cc)
 
-    # Attention context epilog, Phase 3 of project-plans/firmly-braiding-finch.md:
-    # attention_head's phase 7b (per-row RECIP_NORM + per-column requant) as a
-    # standalone elementwise launch reading its int32 P.V accumulator from DRAM.
+    # Attention context epilog: attention_head's phase 7b (per-row
+    # RECIP_NORM + per-column requant) as a standalone elementwise launch
+    # reading its int32 P.V accumulator from DRAM.
     # The ONE new kernel of the DECOMPOSED prefill-attention path, which lifts
     # the fixed T=64 prompt ceiling by keeping the [T][T] score matrix in DRAM
     # and expressing the two matmuls as ordinary matmul_shared launches.
@@ -96,60 +96,58 @@ if(BUILD_TESTS)
     # attention_head_cc / gpt2_prefill_cc, which link its ELF.
     add_subdirectory(tests/attn_ctx_epilog_cc)
 
-    # Attention-head test bench, Phase 2c (project-plans/precious-tumbling-melody.md):
-    # single-head causal attention (T=64, head_dim=64) -- int8 Q/K/V from DRAM ->
-    # int8 context, chaining the computed-operand K-transpose staging, Q.K^T,
-    # inline 2b softmax, P.V, and the RECIP_NORM + per-column requant epilog in
-    # one launch. Bit-identical to tools/gpt2_model.py `_attention_fixed` (one
-    # head). Synthetic bench (CI) + the pause-point-#1 K-transpose measurement +
-    # opt-in --real mode (all 12 layer-0 heads bit-exact vs the Phase-0 golden).
+    # Attention-head test bench: single-head causal attention (T=64,
+    # head_dim=64) -- int8 Q/K/V from DRAM -> int8 context, chaining the
+    # computed-operand K-transpose staging, Q.K^T, inline causal-softmax,
+    # P.V, and the RECIP_NORM + per-column requant epilog in one launch.
+    # Bit-identical to tools/gpt2_model.py `_attention_fixed` (one head).
+    # Synthetic bench (CI) + a K-transpose repack measurement + opt-in
+    # --real mode (all 12 layer-0 heads bit-exact vs the fixed-point
+    # reference model's golden).
     add_subdirectory(tests/attention_head_cc)
 
-    # GPT-2 block building blocks, Phase 3 (project-plans/precious-tumbling-melody.md):
-    # the two new elementwise epilog kernels the block chain needs, each with a
-    # synthetic weights-free CI bench bit-exact vs a C++ golden. requant_epilog
-    # is the int32->int8 projection requant (PLAIN + GELU modes); resid_add16 is
-    # the int16 static residual carry add.
+    # GPT-2 block building blocks: the two new elementwise epilog kernels the
+    # block chain needs, each with a synthetic weights-free CI bench
+    # bit-exact vs a C++ golden. requant_epilog is the int32->int8 projection
+    # requant (PLAIN + GELU modes); resid_add16 is the int16 static residual
+    # carry add.
     add_subdirectory(tests/requant_epilog_cc)
     add_subdirectory(tests/resid_add16_cc)
 
-    # GPT-2 prefill, Phase 1 + Phase 4 (project-plans/precious-tumbling-melody.md):
-    # the multi-launch plumbing (a 512 MiB memory map, the host-side launch
-    # sequencer, artifact-blob loading) AND the flagship deliverable -- the full
-    # 12-layer prefill producing next-token logits bit-exact to the Phase-0 model
-    # (gpt2_prefill_cc_bench), plus a synthetic-small always-run CI regression.
-    # Added AFTER the block-stage kernel subdirs (layernorm_full / attention_head /
-    # matmul_shared / requant_epilog / resid_add16) since it reuses their ELFs.
+    # GPT-2 prefill: the multi-launch plumbing (a 512 MiB memory map, the
+    # host-side launch sequencer, artifact-blob loading) and the full
+    # 12-layer prefill producing next-token logits bit-exact to the
+    # fixed-point reference model (gpt2_prefill_cc_bench), plus a
+    # synthetic-small always-run CI regression. Added AFTER the block-stage
+    # kernel subdirs (layernorm_full / attention_head / matmul_shared /
+    # requant_epilog / resid_add16) since it reuses their ELFs.
     add_subdirectory(tests/gpt2_prefill_cc)
 
-    # GPT-2 block-0 end-to-end, Phase 3: one full transformer block (real layer-0
+    # GPT-2 block-0 end-to-end: one full transformer block (real layer-0
     # weights) chained as 20+ fine-grained host launches via the launch
-    # sequencer, every stage bit-exact vs its Phase-0 golden. Reuses the
-    # layernorm_full / attention_head / matmul_shared / requant_epilog /
-    # resid_add16 ELFs (subdirs above), so it is added after them. Real-only
-    # (SKIPs without models/gpt2/artifacts/).
+    # sequencer, every stage bit-exact vs its fixed-point reference model's
+    # golden. Reuses the layernorm_full / attention_head / matmul_shared /
+    # requant_epilog / resid_add16 ELFs (subdirs above), so it is added
+    # after them. Real-only (SKIPs without models/gpt2/artifacts/).
     add_subdirectory(tests/gpt2_block_cc)
 
-    # GPT-2 decode-shaped kernels, Phase 2
-    # (project-plans/quietly-caching-heron.md): variable-T single-row decode
-    # attention for all heads of one layer. Consumes the pinned KV-cache layout
+    # GPT-2 decode-shaped kernels: variable-T single-row decode attention for
+    # all heads of one layer. Consumes the pinned KV-cache layout
     # (tests/gpt2_decode_cc/gpt2_decode_layout.h) as an INCLUDE path only (headers
     # need no target ordering), so it is added BEFORE gpt2_decode_cc — whose
-    # Phase-3 decode-step bench links the attention_decode_cc_kernel ELF.
+    # decode-step bench links the attention_decode_cc_kernel ELF.
     add_subdirectory(tests/attention_decode_cc)
 
-    # GPT-2 autoregressive decode + KV cache, Phases 1 + 3
-    # (project-plans/quietly-caching-heron.md): the KV-cache memory map
-    # (gpt2_decode_layout.h) + host decode harness. The Phase-1 kvinit bench
+    # GPT-2 autoregressive decode + KV cache: the KV-cache memory map
+    # (gpt2_decode_layout.h) + host decode harness. The kvinit bench
     # drives the shared prefill chain (tests/gpt2_prefill_cc/gpt2_prefill_chain.h)
-    # with a post-qkv K/V-harvest hook; the Phase-3 decode-step bench runs one
+    # with a post-qkv K/V-harvest hook; the decode-step bench runs one
     # full decode step end-to-end (run_decode_step, gpt2_decode_step.h) reusing
     # the block-stage, t1 single-token, and attention_decode ELFs. Added AFTER
     # gpt2_prefill_cc / attention_decode_cc / the kernel subdirs it reuses.
     add_subdirectory(tests/gpt2_decode_cc)
 
-    # Cross-stage accessor naming lint. Phase 6 of the
-    # naming-and-access-discipline refactor: enforcement mode (any
+    # Cross-stage accessor naming lint, enforcement mode (any
     # finding fails the test). Use `tools/lint_timing_naming.py
     # --report-only` locally to inspect findings without failing.
     find_package(Python3 COMPONENTS Interpreter)
@@ -159,6 +157,14 @@ if(BUILD_TESTS)
                          ${CMAKE_SOURCE_DIR}/tools/lint_timing_naming.py
                          --compile-db ${CMAKE_BINARY_DIR}/compile_commands.json
                          --sim-root ${CMAKE_SOURCE_DIR}/sim)
+        # No plan-document references in source files: comments must be
+        # timeless (rationale stated in place or in the spec, never a pointer
+        # into project-plans/). Use `tools/lint_no_plan_refs.py --report-only`
+        # locally to inspect findings without failing.
+        add_test(NAME no_plan_refs_lint
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/lint_no_plan_refs.py
+                         --repo-root ${CMAKE_SOURCE_DIR})
         add_test(NAME signal_diagram_ast_snapshot
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tests/test_signal_diagram.py)
@@ -187,7 +193,7 @@ if(BUILD_TESTS)
         add_test(NAME tensor_layout_check
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tools/tensor_layout_check.py)
-        # GPT-2 Phase-0 fixed-point model self-test: tiny synthetic config
+        # GPT-2 fixed-point reference model self-test: tiny synthetic config
         # (no weights) exercising the V1-V4 quantize+forward paths, every
         # chk* guard, determinism, and a float-vs-quant sanity bound. Fast,
         # CI-able; the real-weights `quant`/`emit` paths need models/gpt2/.

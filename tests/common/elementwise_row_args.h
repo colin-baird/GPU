@@ -1,7 +1,6 @@
 // ============================================================================
 // elementwise_row_args.h — packed-arg helpers for the RUNTIME row counts of the
-// GPT-2 elementwise block kernels (project-plans/firmly-braiding-finch.md
-// Phase 1).
+// GPT-2 elementwise block kernels.
 //
 // layernorm_full, requant_epilog and resid_add16 take their row/token COUNT at
 // launch instead of baking it in with a DEFINES rebuild, so ONE ELF per width

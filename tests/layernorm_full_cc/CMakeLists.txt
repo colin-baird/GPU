@@ -1,7 +1,7 @@
 # C (kernel_cc) layernorm_full kernel: mean-subtracted LayerNorm with
-# per-channel gamma/beta fold, int16 in / int8 out -- Phase 2a of
-# project-plans/precious-tumbling-melody.md and the FIRST kernel to compute real
-# GPT-2 math (bit-identical to tools/gpt2_model.py `_ln_apply`, dyn=False).
+# per-channel gamma/beta fold, int16 in / int8 out -- the FIRST kernel to
+# compute real GPT-2 math (bit-identical to tools/gpt2_model.py `_ln_apply`,
+# dyn=False).
 #
 # INCLUDES: layernorm_full_params.h is a shared dims/shift/FID header included by
 # both the kernel and the bench (layernorm_full_cc_bench.cpp), so they cannot
@@ -9,10 +9,10 @@
 # Skips gracefully if no RISC-V cross-compiler / python3.
 #
 # ONE ELF PER WIDTH. The token-row count is a RUNTIME kernel value (packed into
-# the high half of arg4; see layernorm_full_params.h), so the single-token decode
-# build and the batched-decode B-row builds that used to be separate LN_TOKENS
-# DEFINES variants are gone — this one ELF serves every row count. The
-# fixed-wave structure keeps the barrier count uniform at any row count
+# the high half of arg4; see layernorm_full_params.h), so this one ELF serves
+# both the single-token decode case and the batched-decode B-row cases via
+# runtime args -- every row count is covered. The fixed-wave structure keeps
+# the barrier count uniform at any row count
 # (num_waves = ceil(rows/num_warps); every resident warp crosses both barriers of
 # every wave, only warps owning a live token do work). The bench exercises the
 # row counts through --rows N.
@@ -53,8 +53,8 @@ add_test(NAME layernorm_full_cc_bench_w3 COMMAND layernorm_full_cc_bench --num-w
 # Single-token (1-row) decode row count: only warp 0 owns the row, but ALL warps
 # cross both barriers (num_waves = 1) — the barrier-uniformity check at T=1.
 add_test(NAME layernorm_full_cc_bench_t1 COMMAND layernorm_full_cc_bench --t1)
-# Batched-decode B-row counts (widely-weaving-wren Phase 0B): the same ELF must
-# be bit-exact vs the same golden at B rows.
+# Batched-decode B-row counts: the same ELF must be bit-exact vs the same
+# golden at B rows.
 foreach(_b 2 4 8 16)
     add_test(NAME layernorm_full_cc_bench_b${_b} COMMAND layernorm_full_cc_bench --rows ${_b})
 endforeach()
@@ -65,7 +65,8 @@ endforeach()
 add_test(NAME layernorm_full_cc_bench_b16_w3
          COMMAND layernorm_full_cc_bench --rows 16 --num-warps=3)
 
-# Real mode: layer-0 ln1 on real GPT-2 weights, bit-exact vs the Phase-0 golden.
+# Real mode: layer-0 ln1 on real GPT-2 weights, bit-exact vs the fixed-point
+# reference model's golden.
 # SKIPs (exit 77) when models/gpt2/artifacts/ is absent.
 add_test(NAME layernorm_full_cc_real COMMAND layernorm_full_cc_bench --real
          --artifacts-dir=${_gpt2_artifacts_dir})

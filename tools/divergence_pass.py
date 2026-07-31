@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Warp-divergence instrumentation pass over RISC-V gcc `-S` output.
 
-This is Phase 4 of the warp-divergence plan
-(`project-plans/gently-forking-fjord.md`). It is a textual, stdlib-only
-pass over the assembly gcc emits for kernel_cc kernels (gcc 13.2,
-`-march=rv32im_zicsr -mabi=ilp32`, the `AddGpuKernel.cmake` flag set plus
-`-fno-jump-tables -fno-optimize-sibling-calls`). It inserts the explicit
+It is a textual, stdlib-only pass over the assembly gcc emits for kernel_cc
+kernels (gcc 13.2, `-march=rv32im_zicsr -mabi=ilp32`, the
+`AddGpuKernel.cmake` flag set plus `-fno-jump-tables
+-fno-optimize-sibling-calls`). It inserts the explicit
 reconvergence instructions the hardware divergence stack consumes:
 
     SETRPC L   ->  .insn b 0x0b, 0x5, x0, x0, L    (B-type, funct3 0x5)
@@ -14,7 +13,7 @@ reconvergence instructions the hardware divergence stack consumes:
 emitted as raw `.insn` lines exactly like every tensor op, so the stock
 assembler recomputes all fixups and offsets (no assembler support needed).
 
-Algorithm (per the plan's "instrumentation pass" section):
+Algorithm:
 
   1. Parse the `.s` into functions. A function body runs from its entry
      label to its `.size` directive. Everything else (data, directives,
@@ -132,7 +131,7 @@ Algorithm (per the plan's "instrumentation pass" section):
      any call reachable from inside a divergent region (between a SETRPC
      and its JOIN), since callee nesting adds unknown runtime stack depth.
 
-Limitations a later auditor / the Phase-1/2 simulator agent should
+Limitations a later auditor / the functional/timing-model maintainer should
 scrutinize:
 
   * Mutually-exclusive branches sharing an IPDOM. gcc's `switch(warp)`
@@ -160,8 +159,8 @@ scrutinize:
     labels, so this does not arise today.
 
 Both are called out here so the seam is visible; this pass deliberately
-implements the plan's "instrument every conditional branch" contract and
-leaves runtime stack semantics to the model.
+instruments every conditional branch and leaves runtime stack semantics to
+the model.
 """
 
 from __future__ import annotations
@@ -172,7 +171,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# ── Locked encodings (see the plan's "LOCKED ENCODINGS") ───────────────
+# ── Locked encodings ────────────────────────────────────────────────────
 # SETRPC: B-type in OP_TENSOR (0x0b), funct3 0x5, rs1=rs2=x0, the B-imm is
 # the assembler-computed pc-relative byte offset to the reconvergence
 # label. JOIN: I-type in OP_TENSOR, funct3 0x6, no operands.
@@ -217,10 +216,9 @@ RETURN_ADDRESS_REGS = frozenset({"ra", "x1"})
 # relaxation, INVERTING the funct3 (0x5 SETRPC -> 0x4, which decodes as
 # `TWAIT 0` in this ISA) and appending a `j` to the far target. The result
 # assembles cleanly and mis-executes -- the armed region is skipped outright.
-# Measured 2026-07-26 on the MM_SHADOW_EPILOG + MM_SIMT_STAGE matmul build
-# (project-plans/deftly-shadowing-egret.md Phase 3), whose whole-walk region
-# crossed 4 KiB. Keep the estimate conservative; a false build failure is a
-# clear message, a missed one is a silent miscompile.
+# Confirmed on the MM_SHADOW_EPILOG + MM_SIMT_STAGE matmul build, whose
+# whole-walk region crosses 4 KiB. Keep the estimate conservative; a false
+# build failure is a clear message, a missed one is a silent miscompile.
 BYTES_PER_INSTRUCTION = 4
 B_IMM_MAX_BYTES = 4094
 
@@ -297,7 +295,7 @@ def _instruction_words(text: str) -> int:
     only `call` appears multi-word today): the 3-operand store pseudo
     `sw rs2, sym, rt` is not recognised, and data directives (.zero/.word/
     .string) would count as 0 if they ever appeared inside .text.
-    TODO(egret-P5): extend if either form ever shows up in a span check."""
+    TODO: extend if either form ever shows up in a span check."""
     s = text.strip()
     if not _is_instruction_line(s):
         return 0

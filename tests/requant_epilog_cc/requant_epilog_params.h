@@ -4,8 +4,7 @@
  * macros only so this header compiles unmodified under both -std=gnu11
  * (kernel_cc/AddGpuKernel.cmake) and -std=c++17 (the benches) — one place so the
  * two sides cannot drift (mirrors layernorm_full_params.h /
- * attention_head_params.h). Phase 3 of
- * project-plans/precious-tumbling-melody.md.
+ * attention_head_params.h).
  *
  * Kernel: `requant_epilog` — the int32-accumulator -> int8 requant epilog for a
  * projection matmul (matmul_shared writes raw int32 C; this stage adds the

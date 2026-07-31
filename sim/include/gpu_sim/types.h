@@ -79,7 +79,7 @@ enum class InstructionType : uint8_t {
 
 // Control-flow outcome of an instruction with respect to the per-warp active
 // mask and divergence stack (spec sec 2.6). Carried on TraceEvent so the timing
-// model (Phase 2) can drive the same push/redirect/merge the functional model
+// model can drive the same push/redirect/merge the functional model
 // resolved at execute time. NONE for every non-control instruction, for
 // unconditional JAL/JALR (their redirect rides the existing branch_taken /
 // branch_target fields, unchanged), and for SETRPC (which only arms the pending

@@ -1,7 +1,6 @@
-# C (kernel_cc) GPT-2 block-0 end-to-end bench, Phase 3 of
-# project-plans/precious-tumbling-melody.md: one full transformer block (real
-# layer-0 weights) chained as fine-grained host launches via the launch
-# sequencer, every stage bit-exact vs its Phase-0 golden.
+# C (kernel_cc) GPT-2 block-0 end-to-end bench: one full transformer block
+# (real layer-0 weights) chained as fine-grained host launches via the launch
+# sequencer, every stage bit-exact vs the fixed-point reference model's golden.
 #
 # REUSES the ELFs built by other subdirs (added earlier in the root CMakeLists):
 # layernorm_full_cc_kernel, attention_head_cc_kernel, matmul_shared_cc_kernel,
@@ -51,9 +50,9 @@ if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
     target_compile_definitions(gpt2_block_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
 endif()
 
-# Real-only bench: all 13 stages bit-exact vs the Phase-0 goldens. SKIPs (exit
-# 77) when models/gpt2/artifacts/ is absent (NOT in the workload script -- it
-# needs weights).
+# Real-only bench: all 13 stages bit-exact vs the fixed-point reference
+# model's goldens. SKIPs (exit 77) when models/gpt2/artifacts/ is absent (NOT
+# in the workload script -- it needs weights).
 add_test(NAME gpt2_block_cc_real COMMAND gpt2_block_cc_bench
          --artifacts-dir=${_gpt2_artifacts_dir})
 set_tests_properties(gpt2_block_cc_real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)

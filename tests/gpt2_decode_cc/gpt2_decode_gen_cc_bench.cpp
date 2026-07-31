@@ -1,15 +1,14 @@
 // ============================================================================
 // gpt2_decode_gen_cc_bench.cpp — GPT-2 autoregressive N-token GREEDY GENERATION
-// end-to-end on the simulator, Phase 4 (THE deliverable) of
-// project-plans/quietly-caching-heron.md.
+// end-to-end on the simulator.
 //
 // Runs the full prefill chain (WITH lm_head + per-layer K/V harvest), takes the
 // prefill argmax as g[0], then LOOPS the shared run_decode_step routine
 // (gpt2_decode_step.h) to autoregressively generate the remaining tokens: decode
 // step k (k=1..N-1) feeds g[k-1] at t_prev = 64+k-1 / T_cur = 64+k and returns
-// g[k]. The generated id sequence g[0..N-1] must reproduce the Phase-0 fixed
-// free-running greedy trace exactly, with every step's int32 logits row
-// bit-exact.
+// g[k]. The generated id sequence g[0..N-1] must reproduce the offline-generated
+// fixed-point free-running greedy trace exactly, with every step's int32 logits
+// row bit-exact.
 //
 // TWO MODES (mirroring gpt2_prefill_cc_bench / gpt2_decode_cc_bench):
 //
@@ -325,13 +324,13 @@ int run_real(const Options& opt, uint32_t steps) {
 // ============================================================================
 namespace {
 
-// `t_max` is the RUNTIME KV cache depth (project-plans/firmly-braiding-finch.md
-// P5). It defaults to the study schedule's 96, but nothing here is sized by that
-// macro any more, so passing a larger depth (with enough --steps to reach past 96)
-// is what gives the FULL synth decode CHAIN always-run coverage of the depths the
-// old SMEM-resident score/P rows could never reach. The prompt length stays T = 64
-// so the prefill keeps the fused attention_head arm (built for exactly ATTN_T rows);
-// only the cache, the wpe table and the score/P scratch grow with t_max.
+// `t_max` is the RUNTIME KV cache depth. It defaults to the study schedule's
+// 96, but the per-warp score/P rows live in DRAM scratch sized by t_max (not a
+// fixed SMEM budget), so passing a larger depth (with enough --steps to reach
+// past 96) gives the FULL synth decode CHAIN always-run coverage of those
+// deeper depths. The prompt length stays T = 64 so the prefill keeps the fused
+// attention_head arm (built for exactly ATTN_T rows); only the cache, the wpe
+// table and the score/P scratch grow with t_max.
 int run_synth(const Options& opt, uint32_t steps, uint32_t t_max) {
     using namespace gpt2_decode_step;
     using namespace gpt2_decode_synth;
@@ -379,7 +378,7 @@ int run_synth(const Options& opt, uint32_t steps, uint32_t t_max) {
     const uint32_t lnf = alloc(T * C), lmC = alloc(T * VOCAB * 4);
     const uint32_t attn_params = alloc(128), rq_params = alloc(128);
     const uint32_t kv_base = alloc(NL * gpt2_kv_layer_stride(NHEAD, HD, T_MAX));
-    // attention_decode's per-warp score/P rows (DRAM since P5; see gpt2_decode_layout.h).
+    // attention_decode's per-warp score/P rows (DRAM; see gpt2_decode_layout.h).
     const uint32_t ad_row_stride = gpt2_ad_row_stride(T_MAX);
     const uint32_t ad_scratch = alloc(gpt2_ad_scratch_bytes(T_MAX, GPT2_AD_MAX_WARPS));
     if (p >= 0x03F00000u) {
@@ -549,9 +548,9 @@ int main(int argc, char* argv[]) {
         bool real = false;
         for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--real") real = true;
         const uint32_t steps = extract_u32(argc, argv, "steps", real ? 32u : 6u);
-        // Synth-only KV cache DEPTH. Defaults to the study schedule's 96 so every
-        // pre-existing invocation is untouched; a larger value is what lets the
-        // synth chain run PAST the old SMEM-imposed ceiling (see run_synth).
+        // Synth-only KV cache DEPTH. Defaults to the study schedule's 96; a
+        // larger value lets the synth chain exercise depths beyond what a fixed
+        // SMEM score/P budget would allow (see run_synth).
         const uint32_t t_max = extract_u32(argc, argv, "t-max", GPT2_DECODE_T_MAX);
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
         if (!wspec_warp_gate(options)) {

@@ -1,10 +1,8 @@
 // ============================================================================
 // gpt2_prefill_chain.h — the shared GPT-2 prefill launch-chain infrastructure,
 // factored out of gpt2_prefill_cc_bench.cpp so BOTH the prefill bench and the
-// decode bench (tests/gpt2_decode_cc/, project-plans/quietly-caching-heron.md
-// Phase 1) drive the identical 13-stage transformer-block chain against one
-// persistent FunctionalModel. Behavior-preserving extraction: the prefill bench
-// composes exactly the same routines it defined inline before.
+// decode bench (tests/gpt2_decode_cc/) drive the identical 13-stage
+// transformer-block chain against one persistent FunctionalModel.
 //
 // What lives here (mode-agnostic): option parsing, file helpers, cycle-class
 // accounting (Agg / Cls), the per-layer runtime-constant / buffer / ELF
@@ -73,14 +71,13 @@ struct Options {
     // Run the chain's matmul stages on the MM_SHADOW_EPILOG builds: the fused
     // writeback epilog of SM tile N executes while the array streams tile
     // N+1's already-enqueued TMMAs, out of the warp's second TMEM accumulator
-    // parity (project-plans/deftly-shadowing-egret.md). Results must be
-    // bit-identical to the default builds; only the schedule differs.
+    // parity. Results must be bit-identical to the default builds; only the
+    // schedule differs.
     bool shadow_matmul = false;
     // Run the chain's matmul stages on the MM_WARP_SPEC builds: warp 0 steers
     // the whole 64x128 SM tile (all descriptors, all TMEMZ/TMMA, all waits)
     // while warps 1..7 run the fused writeback epilog of the PREVIOUS TMEM
-    // parity inside the array's compute window
-    // (project-plans/solely-steering-stork.md). Results must be bit-identical
+    // parity inside the array's compute window. Results must be bit-identical
     // to the default builds; only the schedule and the TMEM map differ.
     // MM_WARP_SPEC is a fixed 1-steering + 7-fleet shape, so it is valid only
     // at num_warps == 8 (the caller SKIPs otherwise).
@@ -88,8 +85,8 @@ struct Options {
     // Explicit opt-out for real mode's shape-aware default (see the
     // resolve step at the end of parse_options).
     bool no_wspec_matmul = false;
-    // Force the DECOMPOSED prefill-attention arm at T == 64
-    // (project-plans/firmly-braiding-finch.md Phase 3). The arm is SHAPE-aware:
+    // Force the DECOMPOSED prefill-attention arm at T == 64. The arm is
+    // SHAPE-aware:
     // T == 64 keeps the fused single-launch `attention_head` (production, and
     // the strongest bit-exact oracle) and T > 64 takes the decomposed path, so
     // this flag exists only to run the A/B gate at the oracle's shape. It must
@@ -149,14 +146,13 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
         throw std::invalid_argument(
             "--shadow-matmul and --wspec-matmul are mutually exclusive execution shapes");
     }
-    // SHAPE-AWARE DEFAULT (project-plans/solely-steering-stork.md Phase 3):
-    // real mode's M=64/K=768 projections measured -13.7%/layer under the
-    // warp-specialized fused matmuls (real prefill 48.115M -> 43.756M,
-    // bit-exact), so --real at 8 warps defaults to wspec; the synthetic
-    // chain's K=128 shapes sit BELOW the measured window boundary (+4.0%)
-    // and keep the data-parallel ELFs. --no-wspec-matmul restores the
-    // pre-stork real-mode chain (the A/B arm); --wspec-matmul still opts
-    // the synth chain in for its CI gate.
+    // SHAPE-AWARE DEFAULT: real mode's M=64/K=768 projections measured
+    // -13.7%/layer under the warp-specialized fused matmuls (real prefill
+    // 48.115M -> 43.756M, bit-exact), so --real at 8 warps defaults to wspec;
+    // the synthetic chain's K=128 shapes sit BELOW the measured window
+    // boundary (+4.0%) and keep the data-parallel ELFs. --no-wspec-matmul
+    // restores the data-parallel real-mode chain (the A/B arm); --wspec-matmul
+    // still opts the synth chain in for its CI gate.
     if (o.real_mode && o.num_warps == 8u && !o.no_wspec_matmul &&
         !o.shadow_matmul) {
         o.wspec_matmul = true;
@@ -354,9 +350,9 @@ inline void print_class_split(const Agg& a) {
 // ---- packed-arg row counts for the elementwise stages -----------------------
 // The three elementwise block kernels take their ROW COUNT at run time, so one
 // ELF per width serves prefill (T rows), single-token decode (1) and batched
-// decode (B) — project-plans/firmly-braiding-finch.md Phase 1. The pack helpers
-// live in tests/common/elementwise_row_args.h (shared with the block bench);
-// re-exported here so every chain consumer names them the same way.
+// decode (B). The pack helpers live in tests/common/elementwise_row_args.h
+// (shared with the block bench); re-exported here so every chain consumer
+// names them the same way.
 using gpt2_rows::ln_arg4;
 using gpt2_rows::ra_arg5;
 
@@ -385,10 +381,10 @@ struct BlockBufs {
 // that count padded up to the matmul_shared SM-tile M contract, which is what
 // every matmul launch in the block uses as its M. They are equal at the flagship
 // T = 64 (and at every 64-multiple), so the padded rows only exist for
-// arbitrary-length prompts (project-plans/firmly-braiding-finch.md Phase 4).
-// Padded rows are computed but never consumed: the elementwise stages stop at T,
-// so a padded row's content is whatever the previous stage left there — exact by
-// construction, because no real row's value depends on any other row.
+// arbitrary-length prompts. Padded rows are computed but never consumed: the
+// elementwise stages stop at T, so a padded row's content is whatever the
+// previous stage left there — exact by construction, because no real row's
+// value depends on any other row.
 struct BlockDims { uint32_t C, QKV_N, FF, T, t_pad_m, n_head, hd; };
 struct ChainElfs {
     std::string ln, attn, matmul, rq_plain, rq_gelu, resid;
@@ -409,8 +405,7 @@ using QkvHook = std::function<void()>;
 
 // The DECOMPOSED prefill-attention arm's descriptors (gpt2_attn_decomposed.h).
 // run_block takes a POINTER to one: null selects the fused single-launch
-// `attention_head` arm, which is what T == 64 production uses and which stays
-// byte-for-byte the same launch sequence it was before this arm existed.
+// `attention_head` arm, which is what T == 64 production uses.
 struct AttnDecomp {
     gpt2_attn::DecompDims dims;
     gpt2_attn::DecompBufs bufs;
@@ -436,13 +431,13 @@ inline bool use_decomposed_attn(const Options& opt, uint32_t t_len) {
 #define ATTN_CTX_EPILOG_ELF "attn_ctx_epilog_cc_kernel.elf"
 #endif
 
-// Build the DECOMPOSED prefill-attention arm's descriptors
-// (project-plans/firmly-braiding-finch.md Phase 3). `mm_s` is the S matmul's
-// arm — whatever matmul_shared build the chain resolved, wspec included, since
-// N = T_padN is 128-granular. The P.V matmul is pinned to the DATA-PARALLEL
-// build because N = head_dim = 64 forces a 2-warp SM tile. Shared by the prefill
-// flagship and the decode benches' prefill (gpt2_decode_prefill.h), which needs
-// the identical arm at prompt lengths past 64.
+// Build the DECOMPOSED prefill-attention arm's descriptors. `mm_s` is the S
+// matmul's arm — whatever matmul_shared build the chain resolved, wspec
+// included, since N = T_padN is 128-granular. The P.V matmul is pinned to the
+// DATA-PARALLEL build because N = head_dim = 64 forces a 2-warp SM tile.
+// Shared by the prefill flagship and the decode benches' prefill
+// (gpt2_decode_prefill.h), which needs the identical arm at prompt lengths
+// past 64.
 inline AttnDecomp make_attn_decomp(uint32_t t_len, uint32_t t_pad_m, uint32_t t_pad_n,
                                    uint32_t hd, const gpt2_attn::DecompBufs& bufs,
                                    const std::string& mm_s) {
@@ -475,11 +470,11 @@ inline bool do_launch(FunctionalModel& model, SimConfig& config, const std::stri
     const LaunchResult lr = run_launch(model, config, step);
     agg.add(lr, c);
     if (std::getenv("GPT2_STAGE_CYCLES") != nullptr) {
-        // The tensor-side counters are what the warp-specialization work is
-        // judged on (project-plans/solely-steering-stork.md): tile = the array
-        // floor, twait = warp time parked on the completion gate, a_reuse =
-        // the streamer's single-entry activation-buffer hit rate, fifo_full =
-        // issue blocked by orchestrator-FIFO occupancy.
+        // The tensor-side counters most useful for judging warp-specialization
+        // work: tile = the array floor, twait = warp time parked on the
+        // completion gate, a_reuse = the streamer's single-entry
+        // activation-buffer hit rate, fifo_full = issue blocked by
+        // orchestrator-FIFO occupancy.
         const uint64_t hits = lr.stats.tensor_stage_a_reuse_hits;
         const uint64_t fills = hits + lr.stats.tensor_stage_a_reuse_misses;
         std::cerr << "    [stage] " << stage << ": " << lr.cycles << " cyc, "

@@ -367,7 +367,7 @@ private:
     // like ldst_iteration_latency_, but derivable at construction (no unit
     // back-pointer needed). 1 when the unit is warp-wide (lanes == 32), which
     // arms a countdown that expires before the next cycle's gate — i.e. no
-    // effective input gate, the historical fully-pipelined behavior.
+    // effective input gate, matching a fully-pipelined unit.
     uint32_t multiply_iteration_latency_ = 1;  // config
 
     // SFU issue-spacing / busy-occupancy countdown value,
@@ -375,8 +375,7 @@ private:
     // multiply_iteration_latency_, derivable at construction. The SFU's single
     // busy slot holds one op for its whole per-warp occupancy, so consecutive
     // SFU issues must be spaced by this many cycles (the same single-slot shape
-    // as MULTIPLY / LDST addr-gen). Replaces the pre-rework compile-time
-    // kUnitIterationLatency[TLOOKUP] constant. 21 at the default 2 lanes.
+    // as MULTIPLY / LDST addr-gen). 21 at the default 2 lanes.
     uint32_t sfu_iteration_latency_ = 1;  // config
 
     // Writeback-slot bitmap — the binding fixed-latency writeback schedule. A

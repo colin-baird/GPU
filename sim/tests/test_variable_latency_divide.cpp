@@ -1,5 +1,4 @@
-// Adversarial tests for the variable-latency divide change
-// (branch feature/variable-latency-divide).
+// Adversarial tests for variable-latency divide.
 //
 // Spec oracle: resources/gpu_architectural_spec.md §4.6 (divide row + early-out
 // derivation), §4.7 (3-tier writeback arbitration, generalized stall,
@@ -36,9 +35,9 @@ namespace {
 // Build a DispatchInput for a DIVIDE op directly (no decoder dependency for
 // the operands). `op` selects signed/unsigned via decoded.muldiv_op; the
 // per-lane operand is filled into trace.div_dividend. The divisor argument is
-// retained ONLY for test readability/derivation comments — the new early-out
-// formula is DIVISOR-INDEPENDENT, TraceEvent.div_divisor has been removed, and
-// the timing count never inspects it. All 32 lanes get the same dividend unless
+// retained ONLY for test readability/derivation comments — the early-out
+// formula is DIVISOR-INDEPENDENT, TraceEvent has no div_divisor field, and
+// the timing count never inspects the divisor. All 32 lanes get the same dividend unless
 // a caller overrides specific lanes.
 DispatchInput make_div_input(MulDivOp op, uint32_t dividend,
                              [[maybe_unused]] uint32_t divisor,
@@ -102,7 +101,7 @@ uint32_t iters_for(MulDivOp op, uint32_t dividend, uint32_t divisor) {
 
 // ---------------------------------------------------------------------------
 // T1 — variable divide latency = clamp(max over lanes of iters(lane), 1, 32).
-//   NEW leading-zero-skip FSM formula (spec §4.6, divisor-INDEPENDENT):
+//   The leading-zero-skip FSM formula (spec §4.6, divisor-INDEPENDENT):
 //     iters(lane) = msb(|dividend|) + 1     (number of significant dividend bits)
 //     dividend == 0 -> 1                     (msb_index(0)==0, so 0+1==1)
 //   Signed DIV/REM use the dividend MAGNITUDE; unsigned DIVU/REMU use the raw
@@ -111,9 +110,9 @@ uint32_t iters_for(MulDivOp op, uint32_t dividend, uint32_t divisor) {
 
 TEST_CASE("DivideUnit: div-by-zero is NOT special-cased, takes dividend-driven count",
           "[divide][timing]") {
-    // NEW spec §4.6: "Division by zero is not special-cased in the latency
-    // model — the FSM iterates over the dividend regardless." The OLD formula
-    // forced 32 for any div-by-zero; that is GONE.
+    // Spec §4.6: "Division by zero is not special-cased in the latency
+    // model — the FSM iterates over the dividend regardless." A formula that
+    // forced 32 cycles for any div-by-zero would be wrong here:
     //   5 / 0   : msb(5) = msb(0b101) = 2 -> 2+1 = 3   (NOT 32)
     REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/5, /*dvr=*/0) == 3);
     //   1000000 / 0 : msb(1000000) = 19 (2^19=524288 <= 1000000 < 2^20) -> 20
@@ -134,9 +133,9 @@ TEST_CASE("DivideUnit: dividend==0 takes exactly 1 iteration", "[divide][timing]
 
 TEST_CASE("DivideUnit: 3/7 takes 2 iterations (divisor magnitude is ignored)",
           "[divide][timing]") {
-    // OLD formula returned 1 here ("|dividend| < |divisor|" early-out). NEW
-    // divisor-independent formula: msb(3) = msb(0b11) = 1 -> 1+1 = 2. The fact
-    // that |dividend| < |divisor| no longer matters at all.
+    // A formula with an early-out on "|dividend| < |divisor|" would return 1
+    // here. The actual divisor-independent formula: msb(3) = msb(0b11) = 1 ->
+    // 1+1 = 2. Whether |dividend| < |divisor| does not matter at all.
     REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/3, /*dvr=*/7) == 2);
     Stats stats;
     DivideUnit div(stats);
@@ -145,12 +144,12 @@ TEST_CASE("DivideUnit: 3/7 takes 2 iterations (divisor magnitude is ignored)",
 
 TEST_CASE("DivideUnit: iteration count is divisor-INDEPENDENT (adversarial)",
           "[divide][timing]") {
-    // Pins the central NEW behavior: two divides with the SAME dividend but
-    // very different divisors MUST yield the SAME iteration count. A regression
-    // to the OLD formula (which subtracted msb(|divisor|)) would diverge here:
-    //   OLD 1000/2  : msb(1000)=9, msb(2)=1   -> 9-1+1 = 9
-    //   OLD 1000/999: msb(1000)=9, msb(999)=9 -> 9-9+1 = 1
-    // NEW: both depend only on the dividend.
+    // Pins the divisor-independence invariant: two divides with the SAME
+    // dividend but very different divisors MUST yield the SAME iteration
+    // count. A formula that subtracted msb(|divisor|) would diverge here:
+    //   1000/2  : msb(1000)=9, msb(2)=1   -> 9-1+1 = 9
+    //   1000/999: msb(1000)=9, msb(999)=9 -> 9-9+1 = 1
+    // The actual formula depends only on the dividend.
     //   msb(1000) = 9 (2^9=512 <= 1000 < 2^10=1024) -> 9+1 = 10
     const uint32_t a = iters_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/2);
     const uint32_t b = iters_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/999);
@@ -173,7 +172,7 @@ TEST_CASE("DivideUnit: wide unsigned dividend forces exactly 32 iterations", "[d
 
 TEST_CASE("DivideUnit: signed 10/2 takes 4 iterations", "[divide][timing]") {
     // Spec §4.6: signed DIV uses the dividend magnitude. |10| = 0b1010 -> msb=3
-    // -> 3+1 = 4. (OLD divisor-dependent formula gave 3.) Divisor 2 ignored.
+    // -> 3+1 = 4. (A divisor-dependent formula would give 3.) Divisor 2 ignored.
     REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/10, /*dvr=*/2) == 4);
     Stats stats;
     DivideUnit div(stats);
@@ -181,8 +180,8 @@ TEST_CASE("DivideUnit: signed 10/2 takes 4 iterations", "[divide][timing]") {
 }
 
 TEST_CASE("DivideUnit: signed 100/3 takes 7 iterations", "[divide][timing]") {
-    // |100| = 0b1100100 -> msb=6 -> 6+1 = 7. (OLD formula gave 6.) Divisor 3
-    // ignored.
+    // |100| = 0b1100100 -> msb=6 -> 6+1 = 7. (A divisor-dependent formula
+    // would give 6.) Divisor 3 ignored.
     REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/100, /*dvr=*/3) == 7);
     Stats stats;
     DivideUnit div(stats);
@@ -201,7 +200,7 @@ TEST_CASE("DivideUnit: signed INT_MIN magnitude uses msb 31 (32 iterations)", "[
 
 TEST_CASE("DivideUnit: unsigned vs signed interpretation differs on a sign-bit dividend",
           "[divide][timing]") {
-    // The divisor no longer matters; what distinguishes DIV from DIVU is how the
+    // The divisor does not matter; what distinguishes DIV from DIVU is how the
     // DIVIDEND is interpreted. Use dividend 0xC0000000:
     //   DIVU (raw): msb(0xC0000000) = 31 -> 31+1 = 32.
     //   DIV (signed magnitude): 0xC0000000 == -(2^30), |.| = 0x40000000 = 2^30
@@ -212,7 +211,7 @@ TEST_CASE("DivideUnit: unsigned vs signed interpretation differs on a sign-bit d
 
 TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divide][timing]") {
     // Spec §4.6: "The per-warp latency is the max iteration count across the 32
-    // lanes." NEW divisor-independent per-lane counts:
+    // lanes." Divisor-independent per-lane counts:
     //   lane 0   = 100        -> msb=6  -> 7
     //   lane 1   = 0x80000000 -> msb=31 -> 32  (the max)
     //   lanes 2+ = 10         -> msb=3  -> 4
@@ -239,7 +238,7 @@ TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divid
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3 warp-divergence test: compute_iterations skips INACTIVE lanes
+// Warp-divergence: compute_iterations skips INACTIVE lanes
 // (spec §4.6/§3 -- "Only ACTIVE lanes participate in the max-iterations
 // reduction -- an inactive lane's dividend is stale and must not lengthen
 // the operation").
@@ -309,9 +308,9 @@ TEST_CASE("DivideUnit: short divide does NOT report a result before its cycle", 
 }
 
 // ---------------------------------------------------------------------------
-// T2 / T4 — decoupled writeback lattice (plan): Load > {reserved fixed
-// writeback, due divide} > opportunistic divide drain. The divide NO LONGER
-// preempts a fixed unit — it buffers early-finished results in its completion
+// T2 / T4 — decoupled writeback lattice: Load > {reserved fixed
+// writeback, due divide} > opportunistic divide drain. The divide does not
+// preempt a fixed unit — it buffers early-finished results in its completion
 // FIFO and drains opportunistically into idle cycles or at its reserved slot.
 // These use the real DivideUnit (for its completion FIFO + logical clock) and
 // a real fixed unit, against QueuedWritebackSource stand-ins for the gather
@@ -345,10 +344,10 @@ void advance_until_due(DivideUnit& div) {
 
 TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
           "[divide][timing][arbiter]") {
-    // New lattice (plan §4.3): a divide finishing alongside a fixed retire does
-    // NOT assert the writeback stall — the fixed unit's reserved slot wins and
-    // the divide waits in its completion FIFO. (Contrast the old branch, where
-    // the divide preempted the fixed unit and froze the pipeline.)
+    // A divide finishing alongside a fixed retire does NOT assert the
+    // writeback stall — the fixed unit's reserved slot wins and the divide
+    // waits in its completion FIFO. (An implementation where the divide
+    // preempts the fixed unit would freeze the pipeline.)
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -423,7 +422,7 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
 
 TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered divide",
           "[divide][timing][arbiter]") {
-    // New lattice tier 4: when no load and no due fixed/divide writeback wants
+    // Lattice tier 4: when no load and no due fixed/divide writeback wants
     // the port, a buffered (not-yet-due) divide front drains early — the
     // opportunistic early-drain that preserves the early-exit latency win.
     Stats stats;
@@ -466,8 +465,8 @@ TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered di
 
 TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stall)",
           "[divide][timing][arbiter]") {
-    // New lattice tier 1: a load preempting a DUE reserved-slot writeback (a
-    // due divide counts as a reserved fixed writeback now) is the SINGLE
+    // Lattice tier 1: a load preempting a DUE reserved-slot writeback (a
+    // due divide counts as a reserved fixed writeback) is the SINGLE
     // remaining writeback-stall source. The due divide holds and drains the
     // next cycle, retiring exactly once.
     Stats stats;
@@ -546,7 +545,7 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
 
 TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitmap",
           "[divide][timing]") {
-    // New spec §4.7 offset table: "Divide — kDivideLatency + 2 — reserved
+    // Spec §4.7 offset table: "Divide — kDivideLatency + 2 — reserved
     // worst-case slot." So compute_issue_to_writeback_offset(DIVIDE) ==
     // kDivideLatency + 2 (= 34), and the bitmap length is the max over
     // ALU/MUL/TLOOKUP AND DIVIDE — the divide's 34 dominates.

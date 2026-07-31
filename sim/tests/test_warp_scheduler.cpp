@@ -201,9 +201,9 @@ TEST_CASE("WarpScheduler: TMEMRD issues at a nonzero outstanding-tensor counter 
     // read of a still-pending row is UNPREDICTABLE, §7.1).
     //
     // Not vacuous: the counter is deliberately left at 1 for the whole test,
-    // so the deleted gate would have held this issue forever. The paired
-    // TWAIT case below (same fixture shape, same nonzero counter) is the
-    // control proving the counter itself is live and readable here.
+    // so a TMEMRD gate keyed on the counter would hold this issue forever.
+    // The paired TWAIT case below (same fixture shape, same nonzero counter)
+    // is the control proving the counter itself is live and readable here.
     SchedulerFixture f(1);
 
     f.scoreboard.seed_next();
@@ -232,8 +232,8 @@ TEST_CASE("WarpScheduler: TMEMRD issues at a nonzero outstanding-tensor counter 
 
 TEST_CASE("WarpScheduler: TMEMRD still honors the ordinary GPRF WAW gate",
           "[scheduler][scoreboard][tensor]") {
-    // Negative-space companion to the case above: deleting the TMEMRD counter
-    // gate must not have deleted its ORDINARY scoreboard checks. TMEMRD marks
+    // Negative-space companion to the case above: TMEMRD has no counter gate,
+    // but it still runs its ORDINARY scoreboard checks. TMEMRD marks
     // its GPRF rd pending like any ALU-path op (spec §8), so a TMEMRD whose rd
     // already has an in-flight write is held on WAW exactly like an ADDI.
     SchedulerFixture f(1);

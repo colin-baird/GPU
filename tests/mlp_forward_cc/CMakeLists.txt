@@ -1,7 +1,7 @@
 # C (kernel_cc) mlp_forward kernel: the project's first end-to-end quantized
 # LLM inference chain (embedding gather -> linear+SiLU -> linear -> RMSNorm ->
-# logits), per project-plans/calmly-chaining-crane.md. No hand-written .S twin
-# -- C-primary policy, and this bench is itself the composition test.
+# logits). No hand-written .S twin -- C-primary policy, and this bench is
+# itself the composition test.
 # INCLUDES: mlp_forward_params.h is a shared dims/shifts/layout header included
 # by both this kernel and the bench (mlp_forward_cc_bench.cpp), so they cannot
 # drift; add this directory to the kernel's include path.

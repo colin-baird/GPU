@@ -20,7 +20,7 @@ _start:
     li   x10, 1000000       # dividend
     li   x11, 3             # divisor
     div  x10, x10, x11      # 19-iter DIV (variable-latency); in-flight at EBREAK
-    # Phase 10B: the issue/execute forward edges are now REGISTERED, so the
+    # The issue/execute forward edges are REGISTERED, so the
     # DIV spends one cycle each in the scheduler->opcoll and opcoll->divide
     # transit registers before it occupies the iterative divide unit. These
     # ALU NOPs (addi x0,x0,0) give the DIV time to reach the divide unit

@@ -1,26 +1,23 @@
-// Adversarial tests for the DECOUPLED DIVIDE WRITEBACK mechanism on branch
-// feature/variable-latency-divide: the divide unit's completion FIFO,
-// reserved-slot deadline, opportunistic / reserved drain, and the load-proof
-// depth bound.
+// Adversarial tests for the decoupled divide writeback mechanism: the divide
+// unit's completion FIFO, reserved-slot deadline, opportunistic / reserved
+// drain, and the load-proof depth bound.
 //
 // Spec oracle: resources/gpu_architectural_spec.md §4.6 (decoupled
 // compute/writeback, completion FIFO, depth-bound), §4.7 (writeback
 // arbitration lattice, the single load-over-due stall), §4.3 (compute-only
-// busy gate, divide bitmap reservation). Plan: project-plans/
-// patient-draining-quotient.md §3 (depth-bound proof), §11 (test plan), §12
-// R1/R5 (seed pin + degenerate k=32).
+// busy gate, divide bitmap reservation).
 //
 // These complement (do NOT duplicate) test_variable_latency_divide.cpp and
 // test_divide_structural_hazard.cpp, which already cover the iteration-count
 // formula, the no-preempt-of-fixed case, a single opportunistic drain, a
 // single load-over-due stall, and the offset/bitmap helpers. The cases here
 // target the mechanism corners those files leave open:
-//   - reserved-slot drain cycle pinned EXACTLY (claim 1 / R1 seed pin / claim 11)
-//   - completion-FIFO depth bound under a saturated port (claim 8)
-//   - exactly-once writeback over a divide stream (claim 9)
-//   - FIFO drain ordering, front-first (claim 10)
+//   - reserved-slot drain cycle pinned EXACTLY, including the k=32
+//     degenerate case
+//   - completion-FIFO depth bound under a saturated port
+//   - exactly-once writeback over a divide stream
+//   - FIFO drain ordering, front-first
 //   - the 3-way arbitration edges and counter increment-timing precision
-//     (claims 4, 12)
 //
 // ANTI-ORACLE NOTE. The functional model pre-populates register results, so a
 // test that only reads a destination register proves nothing about timing.
@@ -150,16 +147,16 @@ struct DivArb {
 }  // namespace
 
 // ===========================================================================
-// Claim 11 / R1 seed pin + claim 1 (reserved-slot guarantee, latency upper
-// bound). A worst-case k=32 divide drains EXACTLY at its reserved slot with NO
-// opportunistic window; a k=1 divide on a SATURATED port also drains at the
-// reserved slot. These two endpoints pin the deadline (slots_until_due ==
-// kDivideLatency - k) so a +-1 seed error fails the test.
+// Reserved-slot guarantee, latency upper bound. A worst-case k=32 divide
+// drains EXACTLY at its reserved slot with NO opportunistic window; a k=1
+// divide on a SATURATED port also drains at the reserved slot. These two
+// endpoints pin the deadline (slots_until_due == kDivideLatency - k) so a
+// +-1 seed error fails the test.
 // ===========================================================================
 
 TEST_CASE("DivideUnit: worst-case k=32 has no opportunistic window, drains reserved",
           "[divide][timing][seedpin]") {
-    // §12 R5 degenerate case. dvd=0x80000000 -> msb 31 -> k=32. The result is
+    // The degenerate case: dvd=0x80000000 -> msb 31 -> k=32. The result is
     // pushed only at cycle 32 (committed), so the arbiter first sees it at
     // cycle 33 — already at-or-past its deadline (31) -> DUE immediately ->
     // RESERVED drain at cycle 33. There is NO cycle on which the FIFO is
@@ -201,7 +198,7 @@ TEST_CASE("DivideUnit: worst-case k=32 has no opportunistic window, drains reser
 
 TEST_CASE("DivideUnit: k=1 on a saturated port drains at the reserved slot, cycle-exact",
           "[divide][timing][seedpin]") {
-    // R1 seed pin (cycle-exact). dvd=0 -> k=1. The result is pushed at cycle 1
+    // Seed pin, cycle-exact. dvd=0 -> k=1. The result is pushed at cycle 1
     // (FIFO non-empty from cycle 2) but its deadline is 31, so it stays BUFFERED
     // and NOT-due until logical_cycle_.current() reaches 31 — i.e. it first
     // reports current_writeback_due() at the TOP of cycle 32.
@@ -249,13 +246,13 @@ TEST_CASE("DivideUnit: k=1 on a saturated port drains at the reserved slot, cycl
 
 TEST_CASE("DivideUnit: a divide is never written back before it is due when the port stays busy",
           "[divide][timing][seedpin]") {
-    // Claim 1 upper bound, negative space. Keep the port saturated FOREVER: the
+    // Upper-bound negative space. Keep the port saturated FOREVER: the
     // due divide is preempted by the load every cycle, never drains, and the
     // stall asserts on every due cycle. Asserts the divide is NEVER consumed
     // (the reserved slot is an upper bound on WHEN it MAY drain, not a deadline
     // that forces a drain through a busy port). This is the contrast point: a
     // load always wins, so the divide can be held arbitrarily — but it is held,
-    // not dropped (claim 9 is the exactly-once half).
+    // not dropped (the exactly-once guarantee is tested separately below).
     //
     // FAILS if the load-over-due stall were removed (the divide would steal a
     // saturated cycle); FAILS if divide were 0-cycle (it would have drained
@@ -291,21 +288,25 @@ TEST_CASE("DivideUnit: a divide is never written back before it is due when the 
 }
 
 // ===========================================================================
-// Claim 8 — completion-FIFO depth bound (headline, §3). Stream back-to-back
-// 1-iteration divides into the single compute slot with the writeback port
-// SATURATED so nothing drains. The high-water mark must stay <= 34 AND match
-// the proof's tighter "<= 31 distinct in-flight issue cycles" bound, the FIFO
-// never reports full, and accept is NEVER refused on FIFO occupancy.
+// Completion-FIFO depth bound (headline). Stream back-to-back 1-iteration
+// divides into the single compute slot with the writeback port SATURATED so
+// nothing drains. An entry is buffered only while its issue cycle falls
+// within a 31-cycle window before its reserved slot, so the high-water mark
+// must stay <= 34 AND match the tighter "<= 31 distinct in-flight issue
+// cycles" bound; the FIFO never reports full, and accept is NEVER refused on
+// FIFO occupancy.
 // ===========================================================================
 
 TEST_CASE("DivideUnit: completion FIFO depth stays within the load-proof bound",
           "[divide][timing][fifobound]") {
     // k=1 divides accepted as fast as the single compute slot frees (one per
     // cycle, since k=1 means busy for exactly one cycle), port saturated so no
-    // drain. The proof (§3) bounds buffered entries at <= 31 distinct issue
-    // cycles; the FIFO is sized 34 and the assert(!full()) on push documents
-    // it. We accept 40 divides — far more than 34 — and confirm the occupancy
-    // never exceeds 31, never hits the 34 depth, and accept() is never gated.
+    // drain. An entry is buffered only while its issue cycle falls within a
+    // 31-cycle window before its reserved slot, so at most 31 distinct issue
+    // cycles can be buffered; the FIFO is sized 34 and the assert(!full()) on
+    // push documents it. We accept 40 divides — far more than 34 — and confirm
+    // the occupancy never exceeds 31, never hits the 34 depth, and accept() is
+    // never gated.
     //
     // FAILS if divide were 0-cycle (results would be available and the
     // saturated port could not hold them, but more pointedly the FIFO model
@@ -345,9 +346,9 @@ TEST_CASE("DivideUnit: completion FIFO depth stays within the load-proof bound",
 }
 
 // ===========================================================================
-// Claim 9 — exactly-once writeback. Over a divide stream with an idle port,
-// every accepted divide drains exactly once; each destination's scoreboard
-// pending clears exactly once (no double-writeback, no dropped result).
+// Exactly-once writeback. Over a divide stream with an idle port, every
+// accepted divide drains exactly once; each destination's scoreboard pending
+// clears exactly once (no double-writeback, no dropped result).
 // ===========================================================================
 
 TEST_CASE("DivideUnit: every buffered divide drains exactly once",
@@ -368,7 +369,7 @@ TEST_CASE("DivideUnit: every buffered divide drains exactly once",
     int divide_drains = 0;
     std::array<int, 4> clears_seen{};
 
-    // Phase 1: feed the 4 divides into the single compute slot, idle port. The
+    // Step 1: feed the 4 divides into the single compute slot, idle port. The
     // unit accepts one when free; each k=1 divide buffers and then drains.
     size_t next = 0;
     for (uint32_t c = 1; c <= 60; ++c) {
@@ -412,8 +413,8 @@ TEST_CASE("DivideUnit: every buffered divide drains exactly once",
 }
 
 // ===========================================================================
-// Claim 10 — drain ordering (FIFO / issue order). With two buffered divides,
-// the earlier-issued (FIFO front) drains first into an opportunistic slot.
+// Drain ordering (FIFO / issue order). With two buffered divides, the
+// earlier-issued (FIFO front) drains first into an opportunistic slot.
 // ===========================================================================
 
 TEST_CASE("DivideUnit: buffered divides drain in issue order (front first)",
@@ -465,9 +466,9 @@ TEST_CASE("DivideUnit: buffered divides drain in issue order (front first)",
 }
 
 // ===========================================================================
-// Claim 4 — arbitration lattice 3-way and pairwise edges that the existing
-// suite does not force. Each forces EXACTLY the contending sources in one cycle
-// and asserts the winner AND the loser's absence.
+// Arbitration-lattice 3-way and pairwise edges that the existing suite does
+// not force. Each forces EXACTLY the contending sources in one cycle and
+// asserts the winner AND the loser's absence.
 // ===========================================================================
 
 TEST_CASE("WritebackArbiter: due divide drains when neither load nor fixed contend (tier 3)",
@@ -573,12 +574,12 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
     // Tier 2 edge with a real fixed unit: an ALU result (a reserved fixed
     // writeback) and a NON-due buffered divide present the same cycle. The ALU
     // wins, the divide stays buffered, and NO stall asserts (a not-due divide is
-    // never a loser). This pins the headline negative-space property (claim 5):
-    // a divide finishing alongside a fixed retire does not preempt.
+    // never a loser). This pins the headline negative-space property: a
+    // divide finishing alongside a fixed retire does not preempt.
     //
     // FAILS if a buffered (not-due) divide were ever treated as a contender that
-    // forces a stall (the old branch's preempting behavior) -> the stall would
-    // assert and this REQUIRE_FALSE would fail loudly.
+    // forces a stall -> the stall would assert and this REQUIRE_FALSE would
+    // fail loudly.
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -634,12 +635,11 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
 }
 
 // ===========================================================================
-// Claim 12 — counter increment-timing precision. A non-writing divide (rd==x0)
-// drains but touches NO scoreboard; assert the drain counters still classify it
-// correctly and the FIFO high-water mark tracks a true peak. The removed
-// counter divide_writeback_preempted_cycles must not be referenceable (compile-
-// time guarantee, checked by a grep in the report — here we assert the SURVIVING
-// counters fire only on their precise event).
+// Counter increment-timing precision. A non-writing divide (rd==x0) drains
+// but touches NO scoreboard; assert the drain counters still classify it
+// correctly and the FIFO high-water mark tracks a true peak. Only the
+// opportunistic/reserved drain counters classify a divide writeback; assert
+// each fires only on its precise event.
 // ===========================================================================
 
 TEST_CASE("DivideUnit: opportunistic-vs-reserved counters fire on exactly their event",

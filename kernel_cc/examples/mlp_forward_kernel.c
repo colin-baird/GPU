@@ -1,8 +1,8 @@
 /* ============================================================================
  * mlp_forward_kernel.c — end-to-end quantized MLP forward pass (kernel_cc
- * frontend), per project-plans/calmly-chaining-crane.md: embedding gather ->
- * linear+SiLU -> linear -> RMSNorm -> logits, one kernel launch, chained
- * across warps through SMEM-resident A-tile-major activations.
+ * frontend): embedding gather -> linear+SiLU -> linear -> RMSNorm -> logits,
+ * one kernel launch, chained across warps through SMEM-resident A-tile-major
+ * activations.
  *
  * Args: arg0=emb_table, arg1=token_ids, arg2=weights_base, arg3=logits_out,
  * arg4/arg5 unused (kept as kernel_main parameters because crt0 always
@@ -65,17 +65,17 @@
  * hardware-truth 3, the LO/HI + TWAIT idiom already used by
  * fused_linear_activation_kernel.c's fla_body).
  *
- * ALL THREE STAGING SITES STAY SIMT — DELIBERATE (project-plans/
- * swiftly-ferrying-osprey.md Phase 5). The Phase-A embedding gather is indexed
- * through token_ids (a data-dependent gather, an explicit copy-engine
- * non-goal); the requant-pack scatter/repack is a cross-lane transpose of TMEM
- * readback with no global source at all; and the per-k-tile B copy, though
- * flat, reads an ALREADY pre-tiled blob (tests/common/weight_tile_packer.h),
- * which forces the descriptor to {R=32, L=16, S=16, TILE} -- rows sharing a
- * source line (8x the DRAM reads) and 16-B rows each costing a full port-owned
- * SMEM write cycle. The converted build measured 24,440 -> 24,109 cycles
+ * ALL THREE STAGING SITES STAY SIMT — DELIBERATE. The Phase-A embedding
+ * gather is indexed through token_ids (a data-dependent gather, an explicit
+ * copy-engine non-goal); the requant-pack scatter/repack is a cross-lane
+ * transpose of TMEM readback with no global source at all; and the per-k-tile
+ * B copy, though flat, reads an ALREADY pre-tiled blob
+ * (tests/common/weight_tile_packer.h), which forces the descriptor to
+ * {R=32, L=16, S=16, TILE} -- rows sharing a source line (8x the DRAM reads)
+ * and 16-B rows each costing a full port-owned SMEM write cycle. Routing this
+ * copy through the copy-engine path instead measures 24,440 -> 24,109 cycles
  * (neutral, this kernel is ALU/epilog-bound) but 881 -> 2,750 external reads,
- * and was reverted with its two siblings. See the "when to use which path" rule
+ * so it is not worth the DRAM traffic. See the "when to use which path" rule
  * in resources/kernel_cc_programming_model.md.
  * ============================================================================ */
 #include "gpu.h"

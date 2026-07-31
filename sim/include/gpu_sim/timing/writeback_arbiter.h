@@ -65,7 +65,7 @@ public:
     // at the top of every evaluate(), asserted-blocking polarity. It is true
     // for the remainder of the cycle when a load takes the GPRF port while a
     // DUE writeback (a ready fixed unit OR a divide whose reserved slot is
-    // this cycle) must hold. (A divide no longer preempts a fixed unit — it
+    // this cycle) must hold. (A divide does not preempt a fixed unit — it
     // buffers in its completion FIFO instead — so a merely-buffered, not-due
     // divide front is not a loser.) This is the ONLY writeback-stall source
     // now that the accumulator port is gone (TMMA/TMEMLD/TMEMZ never present

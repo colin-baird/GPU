@@ -1,5 +1,5 @@
-// Phase-3 fault-contract coverage: forced drain-timeout (defect D9; spec
-// §4.8.1 step 5 "Drain-timeout observability"; §4.8.4 point 7). Written
+// Fault-contract coverage: forced drain-timeout (spec §4.8.1 step 5
+// "Drain-timeout observability"; §4.8.4 point 7). Written
 // ADVERSARIALLY against the spec text — the boundary cycle is DERIVED from the
 // FSM the spec describes (MAX_DRAIN_CYCLES = 32), never pasted from a run.
 //
@@ -16,8 +16,8 @@
 // leave the drain step is the MAX_DRAIN_CYCLES escape hatch. If the escape
 // hatch were removed the FSM would never reach `done` (the loop would run to
 // its bound with is_done() false) — the positive assertions fail. If the
-// timeout/clean distinction were stubbed out (drain_timed_out always false, as
-// the pre-D9 code did), the drain_timed_out()/stat assertions fail. Neither is
+// timeout/clean distinction were stubbed out (drain_timed_out always false),
+// the drain_timed_out()/stat assertions fail. Neither is
 // oracle-carried: there is no functional oracle for a controller FSM.
 
 #include "catch.hpp"

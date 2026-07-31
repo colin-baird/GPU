@@ -208,8 +208,8 @@ void LoadGatherBufferFile::commit() {
         // Completion is filled_count == popcount(expected_mask) (§2.6), not
         // filled_count == WARP_SIZE: a divergent load's inactive lanes never
         // receive a fill, so gating on WARP_SIZE would hang the warp forever.
-        // A uniform load has expected_mask == 0xFFFFFFFFu, so popcount == 32
-        // and this is bit-identical to the pre-divergence check.
+        // A uniform load has expected_mask == 0xFFFFFFFFu, so popcount == 32,
+        // equivalent to gating directly on WARP_SIZE.
         if (!(buf.busy &&
               buf.filled_count == static_cast<uint32_t>(__builtin_popcount(buf.expected_mask)))) {
             continue;

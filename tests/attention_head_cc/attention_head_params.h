@@ -7,8 +7,7 @@
  * layernorm_full_params.h).
  *
  * Kernel: `attention_head` — single-head causal attention, T=64, head_dim=64,
- * DRAM-sourced int8 Q/K/V -> int8 context, Phase 2c of
- * project-plans/precious-tumbling-melody.md. Bit-identical to the ONE-head
+ * DRAM-sourced int8 Q/K/V -> int8 context. Bit-identical to the ONE-head
  * slice of tools/gpt2_model.py `_attention_fixed` (scores = Q.K^T, causal
  * softmax with max-scaled int8 P, den = sum of stored P, P.V, RECIP_NORM
  * normalization, per-column ctx requant).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Tensor operand SMEM layout checker (project-plans/neatly-banking-tanager.md).
+"""Tensor operand SMEM layout checker.
 
-Validates the SHIPPING `matmul_shared` operand layout -- the Phase-C grouped
+Validates the SHIPPING `matmul_shared` operand layout -- grouped tile
 regions plus the spec sec 2.2 intra-tile XOR row swizzle -- against the two
 obligations, and self-validates against the PRE-SWIZZLE layout as a negative
 control so model drift cannot go unnoticed:
@@ -9,10 +9,10 @@ control so model drift cannot go unnoticed:
   STAGING   every cooperative `SHST` pass's 32 lane-words hit distinct banks
             (bank-conflict degree 1). A PERFORMANCE property -- the hardware
             CAN serialize a conflicting store on the write ports.
-            Phase-C claim checked here: full-line A passes and B passes are
-            degree 1; the ragged K%128==64 half-line tail is degree 2 (its
-            64-B passes touch only 4 tiles at 2 rows, whose swizzled chunks
-            share 4 quads -- the documented, accepted limitation).
+            Checked here: full-line A passes and B passes are degree 1; the
+            ragged K%128==64 half-line tail is degree 2 (its 64-B passes
+            touch only 4 tiles at 2 rows, whose swizzled chunks share 4
+            quads -- the documented, accepted limitation).
 
   FILL      every TMMA operand fill is C1-aligned (bank-row alignment, the one
             surviving clause of the sec 4.6.1 operand contract) and each of its
@@ -21,16 +21,17 @@ control so model drift cannot go unnoticed:
             tile's two 128-B halves, so the tile stays contiguous and the fill
             reads are unchanged. Also asserts the swizzle is a bijection.
 
-HISTORY. The Phase-2 version of this tool proved the then-proposed
-row-interleaved layout infeasible: under the pre-Phase-A direct streamer,
-degree-1 staging (8 tiles on 8 distinct quads) and the C2 inter-stream clause
-(A tile off every paired B tile's quad) were direct negations -- exactly 1/8 of
-TMMA pairs collided for every packing (exhaustive search, 32 configurations).
-Phase A's operand staging buffer dissolved C2 (A and B are fetched on separate
-cycles), which is what made the Phase-C swizzle affordable: standalone it would
-have cost 37.5% C2 violations. The Phase-2 finding is recorded in the plan; the
-old C2/C3 stream model is intentionally gone from this tool because the
-contract it modelled no longer exists (spec sec 4.6.1).
+A row-interleaved layout was proved infeasible under a direct-streaming
+design (no staging buffer, A/B fed straight from the scratchpad): degree-1
+staging (8 tiles on 8 distinct quads) and the C2 inter-stream clause (A tile
+off every paired B tile's quad) are direct negations there, so exactly 1/8
+of TMMA pairs collide for every packing (exhaustive search, 32
+configurations). The shipping design's operand staging buffer removes that
+C2 constraint entirely (A and B are fetched on separate cycles) -- which is
+what makes the XOR row swizzle affordable (without a staging buffer the
+swizzle would cost 37.5% C2 violations). This tool does not model the
+C2/C3 stream constraints because that contract does not exist for the
+shipping streamer (spec sec 4.6.1).
 
 Bank arithmetic mirrors the simulator exactly: word = addr >> 2, bank =
 word & (banks - 1), degree = max distinct words landing on any one bank
@@ -133,11 +134,11 @@ class Layout:
 
 
 class PreSwizzleLayout(Layout):
-    """The pre-Phase-C layout (NEGATIVE CONTROL). Plain row-major tiles;
+    """The row-major layout (NEGATIVE CONTROL). Plain row-major tiles;
     A: parity 8192 | band 4096 | K-half 2048 | mrg 1024 | kt4 256
     B: parity 8192 | strip 2048 | kt 512 | half 256
     Every tile is 256-B aligned, so all tiles share one bank quad per row:
-    measured (Phase 0) and modelled staging degree is 8."""
+    measured and modelled staging degree is 8."""
 
     name = "pre-swizzle contiguous (negative control)"
     swizzled = False
@@ -151,7 +152,7 @@ class PreSwizzleLayout(Layout):
 
 
 class ShippingLayout(Layout):
-    """The SHIPPING Phase-C layout: grouped regions + XOR row swizzle.
+    """The SHIPPING layout: grouped regions + XOR row swizzle.
     A: parity 8192 | band 4096 | mrg 2048 | kt 256   (kt = h*4 + kt4, 0..7)
     B: parity 8192 | kt-group 2048 | (nb*2+half) 256
     The 8 tiles of one full-line pass form one contiguous 2048-B group, so
@@ -219,9 +220,9 @@ def main():
     rc = 0
 
     # --- Negative control: the pre-swizzle layout ------------------------
-    # Known by Phase-0 measurement: full-line staging at degree 8, fills
-    # clean. If the model does not reproduce BOTH, it is wrong and nothing
-    # below it means anything.
+    # Measured directly: full-line staging at degree 8, fills clean. If the
+    # model does not reproduce BOTH, it is wrong and nothing below it means
+    # anything.
     pre = PreSwizzleLayout()
     print(f"=== {pre.name} ===")
     full, tail, b_hot, b_narrow = staging_histograms(pre)

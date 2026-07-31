@@ -10,18 +10,19 @@
 // flip), with the token's own cycle already reading the new slot.
 //
 // The multiply is a 3-stage pipeline (spec §4.6.1's `tensor_mac_pipeline_depth
-// = 3`), fit-proven 2026-07-30 (rtl/synth/probes/tensor_array/, formerly
-// array_pipe): prim_mult8_s_p2's DSP input/output registers plus a fabric
-// product re-register (prod_r_q) placed next to the adder. The 2-stage form
-// alone missed the slow-corner SDC by -0.243 ns (DSP out-reg -> ~2.7 ns route
-// to a far-placed adder LAB + ~1.0 ns DSP-vs-LAB clock skew + the 32-bit
-// carry chain, all in one cycle); the third stage splits the route+skew
-// penalty from the carry chain and closes all four corners at +0.338 ns. Per-PE
-// product latency act_in -> psum_q is 4 cycles (was 1 pre-pipeline). Row
-// alignment is automatic: every PE carries the same pipe depth, so row k+1's
-// product is ready exactly when row k's psum_q commits (both shift by the
-// same depth) — no re-skew, no psum delay registers. The only architectural
-// constant this moves is tile completion, S+48 -> S+51 (tensor_array.sv).
+// = 3`; fit assertion in rtl/synth/probes/tensor_array/): prim_mult8_s_p2's
+// DSP input/output registers plus a fabric product re-register (prod_r_q)
+// placed next to the adder. A 2-stage form alone misses the slow-corner SDC
+// by -0.243 ns (DSP out-reg -> ~2.7 ns route to a far-placed adder LAB +
+// ~1.0 ns DSP-vs-LAB clock skew + the 32-bit carry chain, all in one cycle);
+// the third stage splits the route+skew penalty from the carry chain and
+// closes all four corners at +0.338 ns. Per-PE product latency act_in ->
+// psum_q is 4 cycles (1 cycle for the unpipelined multiply-add plus 3 pipe
+// stages). Row alignment is automatic: every PE carries the same pipe
+// depth, so row k+1's product is ready exactly when row k's psum_q commits
+// (both shift by the same depth) — no re-skew, no psum delay registers.
+// Relative to a 2-stage multiply, the extra stage moves tile completion
+// from S+48 to S+51 (tensor_array.sv).
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement in any form survives the

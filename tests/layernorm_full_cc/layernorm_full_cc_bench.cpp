@@ -1,9 +1,8 @@
 // ============================================================================
 // layernorm_full_cc_bench.cpp — benchmark + verification harness for the C
 // (kernel_cc) `layernorm_full` kernel: mean-subtracted LayerNorm with
-// per-channel gamma/beta fold, int16 in / int8 out (Phase 2a of
-// project-plans/precious-tumbling-melody.md). The first kernel to compute real
-// GPT-2 math on the simulator.
+// per-channel gamma/beta fold, int16 in / int8 out. The first kernel to
+// compute real GPT-2 math on the simulator.
 //
 // Two modes:
 //
@@ -24,8 +23,8 @@
 //     launch through tests/common/launch_sequencer.h, and compares the output
 //     BIT-EXACT against goldens/blk0_post_ln1.bin (int8 [64,768]). Passing =
 //     the simulator computing real GPT-2 layer-0 LayerNorm bit-identically to
-//     the Phase-0 reference model. SKIPs (exit 77) when models/gpt2/artifacts/
-//     is absent.
+//     the fixed-point reference model (tools/gpt2_model.py). SKIPs (exit 77)
+//     when models/gpt2/artifacts/ is absent.
 //
 // Exit codes: 0 ok, 1 error, 2 incomplete, 3 panic, 4 verify mismatch,
 // 77 skip (real mode without artifacts).
@@ -105,9 +104,8 @@ constexpr uint32_t kSynEpsSsq = 40u;          // SSQ epsilon
 // Row count (token count) is a RUNTIME kernel value packed into the high half of
 // arg4 (layernorm_full_params.h), so ONE ELF covers every count: `--rows N`
 // simply changes the packed word. --t1 is the legacy alias for `--rows 1`;
-// B in {2,4,8,16} are the batched-decode stream counts of
-// project-plans/widely-weaving-wren.md. Synthetic mode only — real mode always
-// runs the full 64-token layer-0 row set.
+// B in {2,4,8,16} are the batched-decode stream counts. Synthetic mode
+// only — real mode always runs the full 64-token layer-0 row set.
 uint32_t ln_pack_arg4(uint32_t shift_s, uint32_t rows) {
     if (shift_s > LN_SHIFT_MASK || rows > LN_MAX_ROWS) {
         throw std::invalid_argument("layernorm_full: shift/rows out of packed-arg range");
@@ -223,7 +221,8 @@ int16_t gen_x(uint32_t row, uint32_t col) {
     }
     if (row == 0u) {
         // Sink-token-like outlier row: large-magnitude, sign-alternating —
-        // mirrors the Phase-0 position-0 attention-sink channel blow-up.
+        // mirrors tools/gpt2_model.py's position-0 attention-sink channel
+        // blow-up.
         const int32_t big = 20000 + static_cast<int32_t>(h % 12768u);  // [20000, 32767]
         v = (col & 1u) ? big : -big;
     }
@@ -435,7 +434,8 @@ int run_synthetic(const Options& options) {
 }
 
 // ============================================================================
-// Real mode — layer-0 ln1 on real GPT-2 weights, bit-exact vs Phase-0 golden.
+// Real mode — layer-0 ln1 on real GPT-2 weights, bit-exact vs the
+// reference-model golden.
 // ============================================================================
 
 int run_real(const Options& options) {

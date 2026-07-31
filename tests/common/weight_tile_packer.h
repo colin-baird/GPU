@@ -2,18 +2,15 @@
 
 // weight_tile_packer.h -- host-side weight^T tile packer shared by every
 // bench that stages TMMA weight operands from a plain row-major INT8 matrix.
-// Factored out of tests/fused_linear_activation{,_cc}: both benches carried a
-// bit-identical load_weight_tiles for out_features=num_warps*32, in_features
-// =128 (fused_linear_activation_bench.cpp / fused_linear_activation_cc_bench.cpp
-// used to define it locally); mlp_forward_cc needed a third, differently-
-// shaped copy, so this generalizes to arbitrary (in_features, out_features)
-// and is the one place all three benches call.
+// Generalizes fused_linear_activation's out_features=num_warps*32,
+// in_features=128 packing to arbitrary (in_features, out_features), so
+// fused_linear_activation_bench.cpp, fused_linear_activation_cc_bench.cpp, and
+// mlp_forward_cc_bench.cpp (a third, differently-shaped case) all call this
+// one routine instead of each carrying its own copy.
 //
 // pack_int8x4 below is likewise the single shared copy of the INT8x4 ->
-// little-endian-word pack: fused_linear_activation_bench.cpp,
-// fused_linear_activation_cc_bench.cpp, and mlp_forward_cc_bench.cpp each used
-// to carry a byte-identical local definition (for packing their own input
-// vectors/embedding tables); this header is now the one place all three call.
+// little-endian-word pack, used by all three benches to pack their own input
+// vectors/embedding tables.
 //
 // Tile scheme (matches gemv_kernel.c / fused_linear_activation_kernel.c's
 // B_lo/B_hi addressing, and tests/mlp_forward_cc/mlp_forward_params.h's

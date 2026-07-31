@@ -1,7 +1,5 @@
 // ============================================================================
-// gpt2_attn_decomposed.h — the DECOMPOSED single-head prefill-attention path,
-// Phase 3 of project-plans/firmly-braiding-finch.md (design:
-// project-plans/plainly-stretching-plover.md § "Prefill attention, decomposed").
+// gpt2_attn_decomposed.h — the DECOMPOSED single-head prefill-attention path.
 //
 // WHY. The fused `attention_head` kernel holds the whole int32 [T][T] score
 // matrix in SMEM (16 KB at T=64, 4 MB at T=1024) and its TMEM map consumes

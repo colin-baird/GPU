@@ -1,11 +1,11 @@
-// Phase-1 fault-registration & termination contract tests (spec §4.8.1,
+// Fault-registration & termination contract tests (spec §4.8.1,
 // §4.8.4; timing_reference_traces.md Group G). These are written ADVERSARIALLY
 // against the spec/contract text — every expected value is derived from a spec
 // section or a reference-trace primitive (P1/P4/B2/B4/G1), never pasted from a
 // sim run.
 //
-// The Phase-1 change under test: EBREAK registration moved from decode to
-// ISSUE. EBREAK enrolls in the instruction buffer like any op and the panic is
+// EBREAK registers at ISSUE, not decode. EBREAK enrolls in the instruction
+// buffer like any op and the panic is
 // latched inside FunctionalModel::execute() at issue, behind the branch-shadow
 // issue gate (§4.3). A speculatively-fetched wrong-path EBREAK is squashed by
 // the redirect flush before it can ever issue (contract §4.8.4 point 2). The
@@ -43,10 +43,10 @@ struct Run {
 // ===========================================================================
 // Test 1 — Wrong-path EBREAK in a multi-cycle CONDITIONAL branch shadow.
 //
-// The historical D1 bug (precious-tumbling-melody Phase 1): a speculatively
-// fetched EBREAK on the wrong path of an unresolved branch fired a spurious
-// whole-SM panic. Reproduced at 1–6 warps, masked at 7–8 — so all eight counts
-// are exercised here.
+// Guards against a spurious whole-SM panic: if a speculatively fetched
+// EBREAK on the wrong path of an unresolved branch were allowed to register,
+// it would fire a spurious panic. That failure mode reproduces at 1–6 warps
+// and is masked at 7–8 — so all eight counts are exercised here.
 //
 // Construction (per B2, a forward conditional branch is predicted NOT-taken):
 //   0x00 BEQ x1,x1,0x0c  # x1==x1 always -> TAKEN; forward -> MISPREDICT (B2)
@@ -65,7 +65,7 @@ struct Run {
 // wrong-path position, and must leave no trace (contract §4.8.4 point 2).
 //
 // Self-check (adversarial): this test FAILS the moment EBREAK registration is
-// moved back upstream of the shadow gate (the D1 defect) — the wrong-path
+// moved back upstream of the shadow gate — the wrong-path
 // EBREAK would latch a panic. It is NOT oracle-carried: the functional model
 // never executes the wrong-path EBREAK precisely because the timing scheduler
 // never issues it, so a broken gate produces a real spurious panic here.
@@ -223,7 +223,7 @@ TEST_CASE("Panic: committed-path EBREAK panics with correct diagnostics",
 }
 
 // ===========================================================================
-// Test 4 — No architectural commit after fault registration (D2 / contract
+// Test 4 — No architectural commit after fault registration (contract
 // §4.8.4 point 3a: "no instruction issues (= functionally executes) after the
 // cycle in which the fault is registered").
 //
@@ -341,7 +341,7 @@ TEST_CASE("Panic: no architectural commit after fault registration (boundary win
 }
 
 // ===========================================================================
-// Test 5 — First-latch-wins (D6 / contract §4.8.4 point 4).
+// Test 5 — First-latch-wins (contract §4.8.4 point 4).
 TEST_CASE("Panic: latch_panic is first-latch-wins (unit level)",
           "[panic][fault_registration][first_wins]") {
     SimConfig config;
@@ -421,7 +421,7 @@ TEST_CASE("Panic: earlier divergence fault wins over a later EBREAK (first-latch
 //   0x0c ADDI x9,x0,1     # wrong-path filler
 //   0x10 EBREAK           # LEGIT (JALR target, committed path), pc 0x10, cause 0x77
 //
-// If the wrong-path EBREAK at 0x08 erroneously registered (the D1 defect), then
+// If the wrong-path EBREAK at 0x08 erroneously registered, then
 // by first-latch-wins the panic pc would be 0x08 and the legit EBREAK at 0x10
 // could never overwrite it. Asserting pc == 0x10 (and cause 0x77) therefore
 // directly catches the regression.

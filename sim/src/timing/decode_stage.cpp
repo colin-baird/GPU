@@ -54,7 +54,7 @@ void DecodeStage::evaluate() {
     const auto& fetch_out = fetch_.current_output();
     if (!fetch_out) return;
 
-    // Combinational redirect mask: fetch no longer clears its committed output
+    // Combinational redirect mask: fetch does not clear its committed output
     // mid-cycle when a redirect arrives (Q does not change between clock
     // edges). The doomed value still sits in fetch.current_output() this cycle;
     // skip it here. The synthesis encoding is "consumer ANDs its read of the

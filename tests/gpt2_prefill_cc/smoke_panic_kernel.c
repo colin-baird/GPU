@@ -1,5 +1,5 @@
 /* ============================================================================
- * smoke_panic_kernel.c — Phase-1 plumbing fixture: an unconditional, warp-
+ * smoke_panic_kernel.c — plumbing fixture: an unconditional, warp-
  * uniform gpu_panic() at the kernel entry point. Used only by the bench's
  * negative sub-test to confirm the launch sequencer detects and reports a
  * panicked launch (LaunchResult::panicked) and stops the sequence.
@@ -7,8 +7,8 @@
  * An unconditional gpu_panic() at the ENTRY of kernel_main: the fault is on the
  * committed (non-speculative) path and registers at ISSUE (spec §4.8), so the
  * panic fires deterministically at every warp count. (A gpu_panic() in a
- * ret-shadow position is now equally safe — the wrong-path EBREAK defect it
- * used to trip is fixed; the consumer kernel exercises that placement.)
+ * ret-shadow position is equally safe under ISSUE-time fault registration;
+ * the consumer kernel exercises that placement.)
  * ============================================================================ */
 #include "gpu.h"
 

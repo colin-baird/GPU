@@ -10,12 +10,12 @@
 
 using namespace gpu_sim;
 
-// Regression for the FIX-1 hang: a partial-mask ECALL panics functionally
-// (cause 0x3) but was never observed by the TIMING model, so the offending
-// warp was never retired and TimingModel::run() spun forever. TimingModel::tick()
-// now observes FunctionalModel::is_panicked() and drives the panic FSM, so the
-// run drains and halts within a bounded cycle count with the cause preserved.
-TEST_CASE("Panic: partial-mask ECALL in a TIMING run terminates (FIX-1 hang regression)",
+// Regression: a partial-mask ECALL panics functionally (cause 0x3); the
+// timing model must observe FunctionalModel::is_panicked() and drive the
+// panic FSM, or the offending warp is never retired and TimingModel::run()
+// spins forever. The run must drain and halt within a bounded cycle count
+// with the cause preserved.
+TEST_CASE("Panic: partial-mask ECALL in a TIMING run terminates (does not hang)",
           "[panic][divergence]") {
     SimConfig config;
     config.num_warps = 1;

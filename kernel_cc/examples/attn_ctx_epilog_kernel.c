@@ -1,7 +1,6 @@
 /* ============================================================================
  * attn_ctx_epilog_kernel.c — the attention context epilog as a STANDALONE
- * elementwise launch (kernel_cc frontend), Phase 3 of
- * project-plans/firmly-braiding-finch.md. This is attention_head_kernel.c's
+ * elementwise launch (kernel_cc frontend). This is attention_head_kernel.c's
  * phase 7b with its int32 P.V accumulator C read from DRAM instead of SMEM: the
  * ONE new kernel the DECOMPOSED prefill-attention path needs, so that the
  * [T][T] score matrix and the P.V accumulator can live in DRAM and the two

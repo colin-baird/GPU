@@ -1,21 +1,21 @@
-// Phase-2 fault-registration & termination contract tests (spec §4.8.3 cause
+// Fault-registration & termination contract tests (spec §4.8.3 cause
 // table incl. 0x7/0x8; §4.8.4 contract points 3b, 5, 8; §5.4/§5.1 flat-memory
 // bounds note). Written ADVERSARIALLY against the spec/contract text — every
 // expected value (cause code, faulting PC, suppressed-write invariant) is
 // derived from a spec section, not pasted from a sim run.
 //
-// Phase-2 changes under test (§5 of project-plans/soundly-trapping-shadow.md):
-//   D3  OOB global load/store latches cause 0x7 at issue, ALL active lanes'
+// Behavior under test:
+//   OOB global load/store latches cause 0x7 at issue, ALL active lanes'
 //       addresses checked BEFORE any lane commits (no partial store, no rd
-//       write); the process no longer aborts via std::out_of_range.
-//   D3  Runaway committed-path fetch latches cause 0x8; the SPECULATIVE timing
+//       write) rather than raising std::out_of_range.
+//   Runaway committed-path fetch latches cause 0x8; the SPECULATIVE timing
 //       fetch tolerates OOB via read_relaxed() (returns 0x0/INVALID, no fault).
-//   D4  INVALID on a LIVE warp at issue runs execute() and latches 0x2 in
-//       timing mode (backend parity closed). Fetch-ahead INVALID padding past a
+//   INVALID on a LIVE warp at issue runs execute() and latches 0x2 in
+//       timing mode (backend parity). Fetch-ahead INVALID padding past a
 //       terminating ECALL is off the committed path and retired silently.
-//   D5  Functional-only backend checks is_panicked() after EACH execute(); no
+//   Functional-only backend checks is_panicked() after EACH execute(); no
 //       other warp executes post-fault; the faulting warp's PC is frozen.
-//   D7  JALR non-uniform (0x4) latches with the link-register writes suppressed.
+//   JALR non-uniform (0x4) latches with the link-register writes suppressed.
 //
 // SELF-CHECK on oracle-carrying: none of these are value-eventually-appears
 // tests. Every OOB/JALR test binds to a NEGATIVE-SPACE invariant — memory or a
@@ -83,10 +83,10 @@ uint32_t next_pc(const TraceEvent& evt, uint32_t pc) {
     return pc + 4;
 }
 
-// Mirror of the POST-Phase-2 run_functional_only stepping loop: per-cycle sweep
+// Mirror of the run_functional_only stepping loop: per-cycle sweep
 // over active warps, execute one instruction each, and check is_panicked()
 // AFTER EACH execute() so no other warp executes after a fault and the faulting
-// warp's PC is not advanced (D5). Returns (halts?, warp, pc, cause).
+// warp's PC is not advanced. Returns (halts?, warp, pc, cause).
 FaultOutcome run_functional_only(const SimConfig& config,
                                  const std::vector<uint32_t>& words,
                                  uint64_t max_cycles = 5000) {
@@ -468,8 +468,8 @@ TEST_CASE("Panic: INVALID padding after a terminating ECALL does not panic (comm
 }
 
 // ===========================================================================
-// Test 7 — JALR own-write suppression (cause 0x4, contract §4.8.4 point 3b /
-// defect D7: "the JALR uniformity check is hoisted above the lane sweep so a
+// Test 7 — JALR own-write suppression (cause 0x4, contract §4.8.4 point 3b:
+// "the JALR uniformity check is hoisted above the lane sweep so a
 // non-uniform indirect jump latches with zero link-register writes").
 //
 //   0x00 CSRRS x1,lane_id   # per-lane target -> non-uniform
@@ -478,7 +478,7 @@ TEST_CASE("Panic: INVALID padding after a terminating ECALL does not panic (comm
 //   0x0c ECALL
 // The uniformity check must fire BEFORE the lane sweep writes pc+4 to x10, so
 // x10 keeps its pre-JALR value 0x55 in every active lane. If the check were
-// post-sweep (the D7 defect), x10 would hold pc+4 = 0x0c. Asserting x10 == 0x55
+// post-sweep, x10 would hold pc+4 = 0x0c. Asserting x10 == 0x55
 // across all 32 lanes binds to the own-write-suppression clause.
 TEST_CASE("Panic: non-uniform JALR latches cause 0x4 with the link register unwritten",
           "[panic][fault_registration][jalr]") {
@@ -608,7 +608,7 @@ TEST_CASE("Panic: functional-only and timing backends agree on (halts,warp,pc,ca
 }
 
 // ===========================================================================
-// Test 9 — Functional-only precision (defect D5 / contract §4.8.4 point 5):
+// Test 9 — Functional-only precision (contract §4.8.4 point 5):
 // under the mirrored per-instruction-checked stepping loop, once warp 0 faults
 // no OTHER warp executes its would-have-been-next instruction, and the faulting
 // warp's PC is frozen at the fault PC.
@@ -626,8 +626,8 @@ TEST_CASE("Panic: functional-only and timing backends agree on (halts,warp,pc,ca
 // per-instruction is_panicked() check returns immediately after warp 0's fault,
 // so warp 1 never runs 0x08 that cycle or after: x20/x21/x22 stay 0. The
 // faulting warp's PC (panic_pc) is frozen at 0x18. If the loop instead checked
-// only after the whole warp sweep (the D5 defect), warp 1 would commit x20=111.
-TEST_CASE("Panic: functional-only freezes other warps and the faulting PC after a fault (D5)",
+// only after the whole warp sweep, warp 1 would commit x20=111.
+TEST_CASE("Panic: functional-only freezes other warps and the faulting PC after a fault",
           "[panic][fault_registration][functional][precision]") {
     SimConfig config = base_config(2);
     std::vector<uint32_t> prog = {
@@ -653,7 +653,7 @@ TEST_CASE("Panic: functional-only freezes other warps and the faulting PC after 
             if (!model.is_warp_active(w)) continue;
             any_active = true;
             TraceEvent evt = model.execute(w, pcs[w]);
-            if (model.is_panicked()) {  // check after EACH execute (D5 fix)
+            if (model.is_panicked()) {  // check after EACH execute
                 halted = true;
                 break;                   // do NOT advance pcs[w]; do NOT run other warps
             }

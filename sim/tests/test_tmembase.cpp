@@ -8,16 +8,6 @@
 // the sec 7.1 clamp). It is immediate-only, issue-consumed (no execution unit,
 // no writeback slot, no unit-busy countdown, no park, no scan-time gate), warp-
 // scoped (full-mask-required), and applied in program order with no hazard.
-//
-// Claim map (deliverable 9 of project-plans/boldly-rebasing-heron.md):
-//   Decode        -> "TMEMBASE decode ..." (also in test_decoder.cpp)
-//   Program-order  -> "TMEMBASE: program-order visibility ..." (timing claim 4)
-//   All four ops   -> "TMEMBASE: base applies to TMMA/TMEMLD/TMEMRD/TMEMZ"
-//   Per-warp       -> "TMEMBASE: per-warp bases do not cross-talk"
-//   Wrap+clamp     -> "TMEMBASE: wrap-once-then-clamp ..."
-//   Partial mask   -> "TMEMBASE: partial active mask panics (cause 0x3)"
-//   Reset/launch   -> "TMEMBASE: reset()/launch clears the base"
-//   Issue-consumed -> "WarpScheduler: TMEMBASE ..." (timing claims 1,2,3)
 
 #include "catch.hpp"
 
@@ -110,7 +100,7 @@ uint32_t lane_range_mask(uint32_t lo, uint32_t hi) {
 }  // namespace
 
 // ===========================================================================
-// Program-order visibility (timing claim 4 / spec sec 2.2, 2.5): a TMEM op
+// Program-order visibility (spec sec 2.2, 2.5): a TMEM op
 // issued BEFORE a TMEMBASE uses the OLD base; every TMEM op issued AFTER uses
 // the new one -- there is no window and no hazard. The canonical sequence:
 // TMMA(row=0) writes row 0; TMEMBASE(64); TMEMRD(row=0) must read row 64 (not
@@ -551,7 +541,7 @@ TEST_CASE("TMEMBASE: reset()/launch clears the base", "[functional][tensor][tmem
 
 // ===========================================================================
 // Timing: TMEMBASE is issue-consumed with no park, no gate, no rest reason
-// (timing claims 1, 2, 3 / spec sec 2.5). A minimal scheduler fixture mirroring
+// (spec sec 2.5). A minimal scheduler fixture mirroring
 // test_warp_scheduler.cpp's SchedulerFixture.
 // ===========================================================================
 namespace {
@@ -599,7 +589,7 @@ struct SchedulerFixture {
 
 TEST_CASE("WarpScheduler: TMEMBASE is issue-consumed -- no dispatch, no park, ISSUED",
           "[scheduler][tensor][tmembase]") {
-    // Claims 1 & 3: TMEMBASE occupies the single issue slot (counts in
+    // TMEMBASE occupies the single issue slot (counts in
     // total_instructions_issued) but engages no execution unit (no opcoll
     // output), reserves no writeback slot / arms no unit_busy_ (no unit-busy
     // stall counters move), does NOT park the warp (no barrier arrived bit),
@@ -623,8 +613,8 @@ TEST_CASE("WarpScheduler: TMEMBASE is issue-consumed -- no dispatch, no park, IS
 
 TEST_CASE("WarpScheduler: TMEMBASE does not park the warp -- the next op issues immediately",
           "[scheduler][tensor][tmembase]") {
-    // Claim 2 (no park): unlike BARRIER, the warp remains issue-eligible the
-    // very next cycle. TMEMBASE then ADDI: cycle 0 consumes TMEMBASE (no
+    // Unlike BARRIER, TMEMBASE does not park the warp: it remains issue-eligible
+    // the very next cycle. TMEMBASE then ADDI: cycle 0 consumes TMEMBASE (no
     // output), cycle 1 dispatches the ADDI. If TMEMBASE parked the warp, the
     // ADDI would never issue.
     SchedulerFixture f(1);
@@ -643,7 +633,7 @@ TEST_CASE("WarpScheduler: TMEMBASE does not park the warp -- the next op issues 
 
 TEST_CASE("WarpScheduler: TMEMBASE has no scan-time gate -- issues with tensor ops outstanding",
           "[scheduler][tensor][tmembase]") {
-    // Claim 2 (no gate): unlike TWAIT, TMEMBASE is NOT held while the warp's
+    // Unlike TWAIT, TMEMBASE is NOT held while the warp's
     // outstanding-tensor counter is nonzero (there is nothing to wait on).
     // Force a nonzero counter, then TMEMBASE must still issue this cycle.
     //
@@ -668,7 +658,7 @@ TEST_CASE("WarpScheduler: TMEMBASE has no scan-time gate -- issues with tensor o
 
 TEST_CASE("WarpScheduler: back-to-back TMEMBASE issue one per cycle (arms no unit_busy_)",
           "[scheduler][tensor][tmembase]") {
-    // Claim 1 (arms no unit_busy_ countdown, reserves no writeback slot): a
+    // TMEMBASE arms no unit_busy_ countdown and reserves no writeback slot: a
     // stream of TMEMBASEs must issue at 1/cycle with no self-inflicted
     // structural stall. If TMEMBASE armed a unit-busy countdown on its SYSTEM
     // routing, or reserved a writeback slot, the second issue would stall.

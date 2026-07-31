@@ -1,6 +1,5 @@
-# C (kernel_cc) ragged-row GEMV -- the warp-divergence demonstration workload
-# (project-plans/gently-forking-fjord.md Phase 6). Compiles
-# kernel_cc/examples/gemv_ragged_kernel.c (through the divergence
+# C (kernel_cc) ragged-row GEMV -- the warp-divergence demonstration workload.
+# Compiles kernel_cc/examples/gemv_ragged_kernel.c (through the divergence
 # instrumentation pass, AddGpuKernel.cmake) to a RISC-V ELF and runs it
 # through the same harness style as gemv_cc, asserting both output
 # correctness and the warp-divergence observability counters. Skips

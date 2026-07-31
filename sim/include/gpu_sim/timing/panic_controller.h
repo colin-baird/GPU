@@ -18,7 +18,7 @@ public:
     // and latched at issue -- a uniform-only op under a partial mask, a
     // non-uniform JALR, a reconvergence-stack overflow, a divergent branch with
     // no armed SETRPC (spec sec 2.6 / 4.8.3), or an EBREAK (r31-lane-0 cause).
-    // Every fault now registers inside FunctionalModel::execute() at issue
+    // Every fault registers inside FunctionalModel::execute() at issue
     // (spec §4.8, contract §1), so the cause is already latched by
     // FunctionalModel::latch_panic before this call; the FSM starts the drain
     // directly at step 2, preserving the latched cause for host diagnostics.

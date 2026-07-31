@@ -1167,7 +1167,7 @@ TEST_CASE("MemoryInterface: fixed latency responses preserve submission order", 
     mem_responses.commit();  // apply the staged pop
     REQUIRE_FALSE(mem_if.next_has_response());
 
-    // Writes complete on the separate write-ack channel (Plan 2).
+    // Writes complete on the separate write-ack channel.
     REQUIRE(mem_if.current_has_write_ack());
     auto second = mem_if.current_write_ack_front();
     mem_if.stage_write_ack_pop();
@@ -1840,14 +1840,11 @@ TEST_CASE("Depth-1 buffer starves immediately after one issue under fetch stall"
     REQUIRE(stats.warp_stall_buffer_empty[0] == 1);
 }
 
-// NOTE: The former "DecodeStage: EBREAK deferred while a pending instruction is
-// stalled on a full buffer" test was removed. Under the fault-registration
-// contract (spec §4.8, contract §1) EBREAK carries no decode-stage role: it is
-// enrolled into the instruction buffer like any instruction and registers a
-// fault only at ISSUE, behind the scheduler's branch-shadow gate. The
-// decode-backpressure EBREAK-deferral machinery it exercised no longer exists.
-// The generic pending/backpressure behavior it also touched is covered by the
-// "DecodeStage: redirect drops carried-forward pending decode" and buffer-full
-// backpressure tests above; wrong-path / issue-time EBREAK panic coverage
-// belongs to the panic test suite.
+// NOTE: under the fault-registration contract (spec §4.8, contract §1) EBREAK
+// carries no decode-stage role: it is enrolled into the instruction buffer
+// like any instruction and registers a fault only at ISSUE, behind the
+// scheduler's branch-shadow gate. Generic pending/backpressure behavior is
+// covered by the "DecodeStage: redirect drops carried-forward pending decode"
+// and buffer-full backpressure tests above; wrong-path / issue-time EBREAK
+// panic coverage belongs to the panic test suite.
 

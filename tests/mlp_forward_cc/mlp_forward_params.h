@@ -3,10 +3,9 @@
  * mlp_forward_cc bench (host, C++) and kernel (kernel_cc, C). Plain macros
  * only (no enums/templates) so this header compiles unmodified under both
  * -std=gnu11 (kernel_cc/AddGpuKernel.cmake) and -std=c++17 (the bench) --
- * kept in one place so the two sides cannot drift (project-plans/
- * calmly-chaining-crane.md, design decision 5).
+ * kept in one place so the two sides cannot drift.
  *
- * Model (v1, fixed at compile time; see the plan for the full derivation):
+ * Model (v1, fixed at compile time):
  *   gather:  X[16x64]   = emb_table[token_ids[0..15]]             (INT8)
  *   L1:      H[16x256]  = requant8(SiLU(X . W1[64x256]))          (TMMA + SFU)
  *   L2:      Y[16x64]   = requant8(H . W2[256x64])                (TMMA)
@@ -32,8 +31,7 @@
  * kernel body exactly (mlp_forward_kernel.c).
  *
  * Derivation (measured against mlp_forward_cc_bench.cpp's build_case(), the
- * deterministic [-4,4] generators, and the real SFU image -- see the
- * implementation history for the exact numbers):
+ * deterministic [-4,4] generators, and the real SFU image):
  *
  *   MLP_L1_PRE_SFU_SHIFT = 3
  *     L1's INT32 accumulator (K=64, |x|,|w1|<=4) measures in [-216, 436]
@@ -77,7 +75,7 @@
  *   W1 (K=64,  M=256): 256*64  = 16384 B (16 KB)
  *   W2 (K=256, M=64):  64*256  = 16384 B (16 KB)
  *   W3 (K=64,  M=64):  64*64   = 4096 B  (4 KB)
- * total 36864 B (36 KB), matching the plan's "~36 KB INT8" budget line. */
+ * total 36864 B (36 KB). */
 #define MLP_W1_OFF        0x00000000u
 #define MLP_W1_BYTES      16384u
 #define MLP_W2_OFF        (MLP_W1_OFF + MLP_W1_BYTES)   /* 0x4000 */

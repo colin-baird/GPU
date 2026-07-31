@@ -1,5 +1,5 @@
 // Structural-hazard (issue-gate) and travel-window tests for the
-// decoupled-writeback divide change (T5 in the change description).
+// decoupled-writeback divide design.
 //
 // Spec oracle: gpu_architectural_spec.md §4.3 ("DIVIDE has a data-dependent
 // compute latency ... the scheduler gates DIV COMPUTE issue on
@@ -107,7 +107,7 @@ struct SchedFixture {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// T5 — travel window. With divide_unit_ unwired (busy term = false), only the
+// Travel window. With divide_unit_ unwired (busy term = false), only the
 // kDivideTravelWindow countdown gates a second DIV. Probe the exact release
 // cycle so an off-by-one constant (2 or 4) would be visible.
 // ---------------------------------------------------------------------------
@@ -154,7 +154,7 @@ TEST_CASE("WarpScheduler: second DIV blocked for exactly the travel window",
 }
 
 // ---------------------------------------------------------------------------
-// T5 — steady-state busy gate. A wired DivideUnit reporting current_busy()
+// Steady-state busy gate. A wired DivideUnit reporting current_busy()
 // blocks a new DIV regardless of the (expired) travel window.
 // ---------------------------------------------------------------------------
 
@@ -192,9 +192,9 @@ TEST_CASE("WarpScheduler: DIV blocked while the wired divide unit is busy",
 }
 
 // ---------------------------------------------------------------------------
-// T5 — compute-only busy. With the decoupled-writeback design a divide whose
-// result sits BUFFERED in the completion FIFO (compute already drained) is NO
-// LONGER current_busy() — the FIFO is bounded and never blocks a new accept,
+// Compute-only busy. With the decoupled-writeback design a divide whose
+// result sits BUFFERED in the completion FIFO (compute already drained) is NOT
+// current_busy() — the FIFO is bounded and never blocks a new accept,
 // so a second DIV may enter the freed compute slot while the first's result
 // waits for its reserved writeback slot. The compute slot is protected by the
 // compute-busy term ONLY (asserted while iterating); writeback contention is

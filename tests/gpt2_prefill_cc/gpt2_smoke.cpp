@@ -1,8 +1,6 @@
 // ============================================================================
-// gpt2_phase1_smoke.cpp — Phase-1 host bench for the GPT-2 prefill plan
-// (project-plans/precious-tumbling-melody.md § Phase 1). NO new simulator
-// behavior: this exercises the plumbing later phases build on — a 512 MiB
-// external-memory map, host-driven sequential kernel launches over one
+// gpt2_smoke.cpp — host bench exercising the GPT-2 prefill plumbing: a
+// 512 MiB external-memory map, host-driven sequential kernel launches over one
 // persistent FunctionalModel/FlatMemory (tests/common/launch_sequencer.h), and
 // artifact-blob loading via load_data().
 //
@@ -389,7 +387,7 @@ int main(int argc, char* argv[]) {
         }
         return do_artifact_load(options);
     } catch (const std::exception& e) {
-        std::cerr << "gpt2_phase1_smoke error: " << e.what() << "\n";
+        std::cerr << "gpt2_smoke error: " << e.what() << "\n";
         return kExitError;
     }
 }

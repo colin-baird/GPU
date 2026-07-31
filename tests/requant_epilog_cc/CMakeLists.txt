@@ -1,8 +1,8 @@
 # C (kernel_cc) requant_epilog kernel: int32-accumulator -> int8 requant epilog
-# for a projection matmul -- Phase 3 of project-plans/precious-tumbling-melody.md.
-# Two COMPILE-TIME modes built as two ELFs (PLAIN + GELU); the GELU build is a
-# thin wrapper that flips REQUANT_EPILOG_GELU and #includes the shared kernel
-# body (mirrors the attention_head ablation wrappers).
+# for a projection matmul. Two COMPILE-TIME modes built as two ELFs (PLAIN +
+# GELU); the GELU build is a thin wrapper that flips REQUANT_EPILOG_GELU and
+# #includes the shared kernel body (mirrors the attention_head ablation
+# wrappers).
 #
 # INCLUDES: requant_epilog_params.h (this dir) is shared by the kernel and the
 # bench so they cannot drift; the kernel also needs the examples dir for the
@@ -47,8 +47,8 @@ add_test(NAME requant_epilog_cc_bench COMMAND requant_epilog_cc_bench)
 add_test(NAME requant_epilog_cc_bench_w3 COMMAND requant_epilog_cc_bench --num-warps=3)
 # Single-token (1-row) decode row count, both modes bit-exact vs the same golden.
 add_test(NAME requant_epilog_cc_bench_t1 COMMAND requant_epilog_cc_bench --t1)
-# Batched-decode B-row counts (widely-weaving-wren Phase 0B): the same ELF pair
-# must be bit-exact vs the same golden at B rows, both modes.
+# Batched-decode B-row counts: the same ELF pair must be bit-exact vs the same
+# golden at B rows, both modes.
 foreach(_b 2 4 8 16)
     add_test(NAME requant_epilog_cc_bench_b${_b} COMMAND requant_epilog_cc_bench --rows ${_b})
 endforeach()

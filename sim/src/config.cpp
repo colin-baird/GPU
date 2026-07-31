@@ -173,9 +173,10 @@ void SimConfig::validate() const {
     // drains a write the same cycle (spec sec 5.6). Each submit pushes
     // `chunks_per_line` entries; if there isn't space the backend silently
     // rejects the request (cache call sites are void-return) and the cache
-    // hangs waiting for a fill or write-ack that never comes -- and omitting
-    // the engine's term would stall cache WRITES in a way that did not
-    // previously exist.
+    // hangs waiting for a fill or write-ack that never comes -- so the
+    // write_buffer_depth term is required: omitting it would starve WRITE
+    // submissions in a way the num_mshrs/copy_engine_max_inflight terms alone
+    // do not cover.
     if (memory_backend == "dramsim3") {
         const uint32_t chunks_per_line =
             cache_line_size_bytes / dramsim3_bytes_per_burst;
@@ -363,8 +364,9 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         // check and the assignment can never drift apart. Unknown keys are
         // not ours to validate: backends parse their own flags
         // (--trace-file=..., --lookup-table=..., --max-cycles=... in
-        // perf_sim_backend), and hijacking them here used to throw
-        // std::invalid_argument on any non-numeric value.
+        // perf_sim_backend), and matching them against this table would
+        // incorrectly throw std::invalid_argument on any non-numeric value
+        // those flags carry.
         const std::pair<const char*, uint32_t*> numeric_fields[] = {
             {"num_warps", &num_warps},
             {"instruction_mem_size_bytes", &instruction_mem_size_bytes},

@@ -1,7 +1,6 @@
 # C (kernel_cc) attn_ctx_epilog kernel: the attention context epilog as a
 # standalone elementwise launch (per-row RECIP_NORM + per-column requant reading
-# the int32 P.V accumulator from DRAM) -- Phase 3 of
-# project-plans/firmly-braiding-finch.md. It is the ONE new kernel of the
+# the int32 P.V accumulator from DRAM). It is the ONE new kernel of the
 # decomposed prefill-attention path; the other three stages are existing
 # matmul_shared / softmax_causal launches.
 #

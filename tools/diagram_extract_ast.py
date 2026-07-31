@@ -125,8 +125,8 @@ STANDALONE_MODULES: set[str] = {
 
 # Fields in `TimingModel` that must resolve through `_build_field_type_map`.
 # Missing entries are a strong signal that libclang produced a partial AST
-# (the historical failure mode was missing compiler resource headers, which
-# left only direct fields visible and hid every `std::unique_ptr<T>` member).
+# (a known failure mode is missing compiler resource headers, which leaves
+# only direct fields visible and hides every `std::unique_ptr<T>` member).
 REQUIRED_TIMING_MODEL_FIELDS: dict[str, str] = {
     "fetch_":          "FetchStage",
     "decode_":         "DecodeStage",
@@ -1011,9 +1011,10 @@ def _classify_edge(src: str, dst: str, callee: str, is_const: bool) -> str:
          COMBINATIONAL carve-outs that name-based inference can't
          distinguish from REGISTERED reads).
       2. Callee name starts with `next_` → COMBINATIONAL.
-      3. Default → REGISTERED. Includes const-accessor reads (which
-         used to be tagged READY/STALL) — back-pressure semantics are
-         expressed by cluster topology, not by classification.
+      3. Default → REGISTERED. Includes const-accessor reads — back-pressure
+         semantics are expressed by cluster topology, not by
+         classification, so accessor reads carry no separate READY/STALL
+         tag.
     """
     callee = callee or ""
     override = (EDGE_CLASSIFICATION_OVERRIDES.get((src, dst, callee))

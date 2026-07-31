@@ -90,6 +90,7 @@ tools/                     Developer tooling (Python)
                               the cycle split (--verify gates the ids against gpt2_model.py,
                               --verify-logits also every step's int32 logits row)
   lint_timing_naming.py      Cross-stage accessor-naming lint (CTest: timing_naming_lint)
+  lint_no_plan_refs.py       No plan-doc references in source comments (CTest: no_plan_refs_lint)
   render_signal_diagram.py   Architecture-poster renderer (DOT/Mermaid/draw.io/SVG/PNG)
   diagram_extract_ast.py     libclang signal-flow extractor (default --source=ast)
 
@@ -243,7 +244,7 @@ ctest --test-dir build --output-on-failure   # serial
 
 The `check` target runs the suite concurrently (CPU count, capped at 8). Every test is a single-threaded simulator process reporting simulated cycles, so parallelism changes wall time only — the full suite including the real-weights GPT-2 benches drops from ~9 minutes to under 3. Bare `ctest` stays serial (CTest has no configure-time default); export `CTEST_PARALLEL_LEVEL=8` to parallelize direct invocations.
 
-Tests live in `sim/tests/`. Each `test_*.cpp` covers a specific subsystem (cache, decoder, scoreboard, branch predictor, timing components, etc.). Top-level CTest also runs Python tooling checks for timing discipline: `timing_naming_lint` and `signal_diagram_ast_snapshot`.
+Tests live in `sim/tests/`. Each `test_*.cpp` covers a specific subsystem (cache, decoder, scoreboard, branch predictor, timing components, etc.). Top-level CTest also runs Python tooling checks: `timing_naming_lint` and `signal_diagram_ast_snapshot` for timing discipline, and `no_plan_refs_lint` (source comments must not reference `project-plans/` documents — state rationale in place or cite the spec).
 
 The tensor core's behavioral reference lives across six dedicated files — `test_tensor_memory.cpp` (TMEM read/write/overwrite/accumulate semantics), `test_tensor_orchestrator.cpp` (FIFO ordering, tile timing, back-to-back double-buffering), `test_tensor_backpressure.cpp` (tensor-FIFO occupancy gating at issue), `test_twait_interlock.cpp` (the `TWAIT` gate and the counter-ungated-`TMEMRD` readback contract), `test_tmem_hazard_tracker.cpp` (the same-warp TMEMRD hazard checker), and `test_smem_stream_arbitration.cpp` (the SMEM-streamer ownership handshake and stream-end release) — plus Group E of `test_reference_traces.cpp`, which cross-checks the orchestrator's cycle-by-cycle timing against the hand-derived traces in `resources/timing_reference_traces.md`.
 

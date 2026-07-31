@@ -13,9 +13,8 @@
  * per case (inter-warp divergence is allowed; the body itself stays
  * warp-uniform). See resources/kernel_cc_programming_model.md.
  *
- * STAGING STAYS SIMT — DELIBERATE, MEASURED (project-plans/
- * swiftly-ferrying-osprey.md Phase 5). Neither staging site below converts to a
- * copy-engine descriptor (spec 2.7):
+ * STAGING STAYS SIMT — DELIBERATE, MEASURED. Neither staging site below
+ * converts to a copy-engine descriptor (spec 2.7):
  *   - The A tile is a COMPUTED operand: a 16-B broadcast into row 0 of an
  *     otherwise ZERO tile, and the engine copies bytes, it cannot write
  *     constants.

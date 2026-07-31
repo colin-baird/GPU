@@ -1,8 +1,7 @@
 /* ============================================================================
  * resid_add16_params.h — shared dims/constants for the resid_add16 kernel
  * (kernel_cc, C) and its bench (host, C++). Plain macros only so it compiles
- * unmodified under -std=gnu11 and -std=c++17 (one place, no drift). Phase 3 of
- * project-plans/precious-tumbling-melody.md.
+ * unmodified under -std=gnu11 and -std=c++17 (one place, no drift).
  *
  * Kernel: `resid_add16` — the int16 static residual carry add (V3 `static16`
  * recipe). Bit-identical to the resid16 branch of tools/gpt2_model.py
@@ -49,12 +48,13 @@
 /* ---- Dims (the column tiling is compile-time; the row count is arg5) ------- */
 #define RA_LANES  32u    /* warp width                                          */
 /* RA_COLS / RA_CHUNKS default to GPT-2 d_model=768 but are #ifndef-overridable
- * via add_gpu_kernel DEFINES so the Phase-4 synthetic prefill (d_model=128,
- * RA_CHUNKS=4) can build a re-dimensioned variant ELF from this same source.
- * The default build is byte-for-byte unchanged; the RA_LANES*RA_CHUNKS==RA_COLS
- * assert below still pins the tiling. The embedding gather+requant (Phase 4
- * launch 0) also reuses this kernel: wte-row int16 carry + wpe-row int8 delta
- * with the emb.M16_1 / emb.M16_2 / emb.s16 constants -> the h0.resid int16. */
+ * via add_gpu_kernel DEFINES so the synthetic-small gpt2_prefill_cc config
+ * (d_model=128, RA_CHUNKS=4) can build a re-dimensioned variant ELF from this
+ * same source. The default build is byte-for-byte unchanged; the
+ * RA_LANES*RA_CHUNKS==RA_COLS assert below still pins the tiling. The
+ * embedding gather+requant (gpt2_prefill_cc's launch 0) also reuses this
+ * kernel: wte-row int16 carry + wpe-row int8 delta with the emb.M16_1 /
+ * emb.M16_2 / emb.s16 constants -> the h0.resid int16. */
 #ifndef RA_COLS
 #define RA_COLS   768u   /* d_model                                             */
 #endif

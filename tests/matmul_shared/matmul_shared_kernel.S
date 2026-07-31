@@ -8,13 +8,11 @@
     # [w*16, w*16+16) striding by num_warps*16 (TMEM rows are per-warp
     # immediates, so output ownership stays per-warp), but all warps walk
     # (n, k) in LOCKSTEP and share ONE B staging buffer, staged cooperatively
-    # once per K-strip round instead of once per warp. This is the DRAM-traffic
-    # fix for the previous per-warp restaging design, which fetched B
-    # num_warps times over and staged A in 16-byte row fragments (1/8th of a
-    # cache line per line fetched):
+    # once per K-strip round instead of once per warp. This keeps DRAM
+    # traffic down:
     #
-    #   * B is fetched from global memory ONCE per M-pass (was: once per warp)
-    #     -- an 8x B-traffic reduction at 8 warps.
+    #   * B is fetched from global memory ONCE per M-pass -- an 8x
+    #     B-traffic reduction versus fetching it once per warp at 8 warps.
     #   * A is staged in 64-element K-strips: each 32-lane LW covers two full
     #     64 B row segments (2 cache-line requests, half a line each) instead
     #     of eight 16 B fragments spread over eight lines.
@@ -56,8 +54,7 @@
     #     the parity whose readers -- round r-1's TMMAs -- were drained by
     #     round r's own TWAIT+BARRIER, so the overlap adds no new hazard. The
     #     private A strip needs only the warp's own TWAIT, and a warp's TMMAs
-    #     reading its own just-staged tiles rely on same-warp issue order,
-    #     exactly as the pre-cooperative design did.
+    #     reading its own just-staged tiles rely on same-warp issue order.
     #
     #   * The EPILOG TWAIT is a separate obligation from the restaging one:
     #     reading a TMEM row one of the issuing warp's own not-yet-retired

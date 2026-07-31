@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """GPT-2 124M model: numpy-only weight loader, BPE tokenizer, float reference.
 
-Phase 0 of the GPT-2 prefill plan (`precious-tumbling-melody`).  This is the
-offline reference the later fixed-point/quantized study is validated against,
-so it must reproduce the real float model closely:
+This is the offline reference the fixed-point/quantized study is validated
+against, so it must reproduce the real float model closely:
 
     * pure-numpy `model.safetensors` reader (JSON header + raw F32 tensors,
       memory-mapped so the 550 MB blob is never copied eagerly),
@@ -59,7 +58,7 @@ import numpy as np
 # gelu_tanh is GPT-2's NewGELU (tanh approx) — the exact function the model
 # computes; import it so the reference and the SFU image cannot drift.  The
 # datapath classes are the bit-exact SFU evaluators the hardware kernels run;
-# the fixed-point port (WP2) drives its nonlinearities exclusively through
+# the fixed-point port drives its nonlinearities exclusively through
 # them (never re-deriving a PWL table), instantiated with the gpt2-image
 # parameters from sfu_tablegen.emit_image's "gpt2" preset.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -136,7 +135,7 @@ class _Block:
 class Gpt2Weights:
     """Semantic view over the safetensors dict, dims read from config.json.
 
-    Public fields (consumed by WP2's fixed-point port):
+    Public fields (consumed by the fixed-point port):
         n_layer, n_head, n_embd, n_ctx, vocab_size   (ints from config)
         head_dim                                       (n_embd // n_head)
         wte  [vocab_size, n_embd]      token embedding
@@ -458,7 +457,7 @@ def gpt2_forward(bundle, token_ids, collector=None):
 
 
 # ===========================================================================
-# WP2 — kernel-faithful fixed-point GPT-2 forward + quantization recipe
+# Kernel-faithful fixed-point GPT-2 forward + quantization recipe
 # ===========================================================================
 #
 # Every op below is implementable on the target machine (RV32IM + tensor core
@@ -622,8 +621,8 @@ _LOG2 = Log2U32()                                            # fid 8  LOG2
 
 # ---------------------------------------------------------------------------
 # QuantManifest — the one serializable bag of scale/shift/(M,s)/bias-i32/W_q
-# constants.  Flat string keys, numpy arrays or python scalars (WP3 emits this
-# to a C header), keyed by stage: h{L}.<stage>.<field>.
+# constants.  Flat string keys, numpy arrays or python scalars (emitted to a
+# C header), keyed by stage: h{L}.<stage>.<field>.
 # ---------------------------------------------------------------------------
 
 
@@ -718,7 +717,7 @@ def build_manifest(bundle, scales, acc=None, cfg=None):
     code forks).  cfg keys:
         resid: 'dyn8' (V1/V2 per-token dynamic int8 residual)
              | 'static16' (V3/V4 int16 scalar-side static residual carry)
-             | 'static8'  (the WP2 baseline).
+             | 'static8'  (the baseline recipe).
         dyn_ln:   per-token dynamic LN outputs (V1/V2/V4).
         alpha:    SmoothQuant exponent for LN-output gamma-fold smoothing
                   (V2/V3/V4); None disables.  Smoothing implies sep_lm.
@@ -1028,7 +1027,7 @@ def _attention_fixed(m, pf, q_q, k_q, v_q, hh, hd, health=None):
     """Per-head causal attention.  Scores = int8 Q.K^T (fold 1/sqrt(hd)),
     in-int row max, EXP2NEG fid 1 -> e Q0.16, P = max-scaled int8 (e>>9),
     denominator = int32 sum of the stored P, RECIP_NORM fid 11 in the P.V
-    epilog (the max-scaled-P + RECIP_NORM idiom, warmly-saturating-otter)."""
+    epilog (the max-scaled-P + RECIP_NORM idiom)."""
     t_len = q_q.shape[0]
     sc_m, sc_s = m[pf + 'score.M'], m[pf + 'score.s']
     cx_m, cx_s = m[pf + 'ctx.M'], m[pf + 'ctx.s']   # cx_m per-column [C]
@@ -1677,8 +1676,8 @@ def cmd_check(argv):
                     f"NLL natural {nll_nat:.3f} nats/tok vs shuffled "
                     f"{nll_shuf:.3f} (natural < 60% = {0.6 * nll_shuf:.3f})"))
 
-    # G4 known continuation.  DEVIATION from the WP1 spec, which expected the
-    # pangram to greedily complete to " dog": for the real GPT-2 *124M* weights
+    # G4 known continuation.  Contrary to the naive expectation that the
+    # pangram greedily completes to " dog": for the real GPT-2 *124M* weights
     # the greedy top-1 is "," and " dog" ranks 5th — verified robust across
     # fp32/fp64 and both the tanh (gelu_new) and exact-erf GELU, so this is the
     # model's genuine behavior, not a numerical artifact (a broken forward
@@ -1727,8 +1726,9 @@ STUDY_TEXT = (
     "season of Darkness, it was the spring of hope, it was the winter of "
     "despair, we had everything before us, we had nothing before us.")
 
-# Calibration corpus: WP1's _PARAGRAPH plus diverse snippets (dialogue,
-# numbers/punctuation-heavy, code-like).  MUST NOT include the study prompt.
+# Calibration corpus: the study paragraph (_PARAGRAPH) plus diverse snippets
+# (dialogue, numbers/punctuation-heavy, code-like).  MUST NOT include the
+# study prompt.
 _CALIB_DIALOGUE = (
     '"Where are you going?" she asked, tilting her head. "I really don\'t '
     'know," he replied, laughing. "Perhaps to the sea, perhaps nowhere at '
@@ -2126,13 +2126,13 @@ def cmd_selftest(argv):
 
 # --- Artifact emission (`emit`) + round-trip gate (`verify-artifacts`) -------
 #
-# The locked Phase-0 recipe is V3 (int16 static residual carry + SmoothQuant
+# The locked recipe is V3 (int16 static residual carry + SmoothQuant
 # fold + own per-output-channel lm_head).  Emission packs every runtime
 # constant into ONE binary with a C header of #defines and a JSON index, plus
 # the integer-domain goldens (bit-exact kernel comparison targets).
 
 _V3_CFG = dict(resid='static16', dyn_ln=False, alpha=0.7, col_fold=True,
-               sep_lm=True)          # locked recipe (alpha from the WP2b sweep)
+               sep_lm=True)          # locked recipe (alpha chosen by sweep)
 _ALIGN = 64                          # blob record alignment (bytes)
 
 
@@ -2268,8 +2268,8 @@ def _gen_c_header(index, tokens_len):
 # forward order.  Each is a stage boundary the host-driven multi-launch kernels
 # round-trip through DRAM; per-head attention P is intentionally OMITTED -- it
 # is an intra-attention temporary (not a launch boundary), the ctx int8 golden
-# already pins the P.V result, and Phases 2b/2c validate P against their own
-# small C++ goldens per the plan's convention.
+# already pins the P.V result, and the softmax_causal_cc / attention_head_cc
+# benches validate P against their own small C++ goldens.
 def _golden_names(m):
     names = ['h0.resid']
     for lyr in range(int(m['n_layer'])):
@@ -2414,10 +2414,10 @@ def cmd_verify_artifacts(argv):
 
 
 # ---------------------------------------------------------------------------
-# Autoregressive greedy decode (`decode`) -- Phase 0 of quietly-caching-heron
+# Autoregressive greedy decode (`decode`)
 # ---------------------------------------------------------------------------
 #
-# The correctness argument (plan doc): in the V3 integer math, KV-cached
+# The correctness argument: in the V3 integer math, KV-cached
 # incremental decode and a full re-forward at the grown length are exactly
 # equal on the last row (matmul rows independent, softmax row t depends only on
 # score row t, LN/residual/requant per-token, all scales static).  So the golden
@@ -2509,7 +2509,7 @@ def _write_decode_artifacts(dec_dir, m, prompt_ids, fixed_gen, decode_logits,
     _emit('decode_logits', 'decode_logits_i32.bin', logits)
     # step-0 (T=prompt_len+1) per-stage last-row goldens.  h0.resid IS included:
     # its last row is the fed-back token's embedding output — the gate for the
-    # decode chain's launch-0 (resid_add16 embedding) stage in Phase 3.
+    # decode chain's launch-0 (resid_add16 embedding) stage.
     for name in (_golden_names(m) if step0_ic else []):
         arr = step0_ic[name]
         row = arr if name == 'logits_i32' else np.asarray(arr)[-1]
@@ -2552,7 +2552,7 @@ def cmd_decode(argv):
     bundle = Gpt2Weights(model_dir)
     art_dir = os.path.join(model_dir, 'artifacts')
     # Manifest comes straight from the committed blob (the exact constants the
-    # kernels carry) -- no re-calibration, no recipe change (plan discipline).
+    # kernels carry) -- no re-calibration, no recipe change.
     m, study_ids, expected = _load_artifacts(art_dir)
     prompt = list(int(x) for x in study_ids)
     vocab_true = int(m['vocab_size'])

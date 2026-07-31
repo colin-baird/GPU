@@ -57,15 +57,15 @@ struct TensorOp {
 // SMEM streamer bank model -- OBSERVATION-ONLY CENSUS of the historical
 // C1-C3 operand contract.
 //
-// Phase B of project-plans/neatly-banking-tanager.md collapsed the
-// architectural contract to the single C1 bank-row-alignment rule (enforced
-// at issue as PANIC_TENSOR_OPERAND_ALIGN, spec sec 4.6.1): under the operand
-// staging buffer (below) the array is fed from the buffer, the buffer is
-// filled with full-width 128-B bank-row reads fetching A and B on SEPARATE
-// cycles, so C2 (inter-stream contention) is structurally impossible and C3
-// is automatic for the aligned fill. This model deliberately KEEPS computing
-// the pre-staging-buffer stream window's C1/C2/C3 census so the tensor_stream_*
-// counters stay comparable with the Phase-0 baseline; only C1 is architecture.
+// Under the operand staging buffer (below), the architectural contract is
+// the single C1 bank-row-alignment rule (enforced at issue as
+// PANIC_TENSOR_OPERAND_ALIGN, spec sec 4.6.1): the array is fed from the
+// buffer, the buffer is filled with full-width 128-B bank-row reads fetching
+// A and B on SEPARATE cycles, so C2 (inter-stream contention) is structurally
+// impossible and C3 is automatic for the aligned fill. This model
+// deliberately KEEPS computing the pre-staging-buffer stream window's
+// C1/C2/C3 census so the tensor_stream_* counters stay comparable over time;
+// only C1 is architecture.
 //
 // The orchestrator's streamer reads one tile row (array_dim bytes) per cycle
 // per stream: the weight stream over relative cycles [0, array_dim), the
@@ -96,9 +96,11 @@ struct StreamBankAnalysis {
     // one bank, broadcast-merged, exactly as for SHLD/SHST.
     uint32_t worst_degree = 1;
     // Sum of (degree - 1) over the modelled cycles: the serialization the
-    // banks would impose if the streamer could stall. It cannot (see the
-    // plan's "Why a fault, not a stall"), so this is a diagnostic magnitude,
-    // never a timing input.
+    // banks would impose if the streamer could stall. It cannot -- a
+    // weight-stationary systolic array on a fixed cadence has no backpressure
+    // path once a tile's stream starts, so a bank conflict must be an
+    // issue-time fault rather than a stall -- so this is a diagnostic
+    // magnitude, never a timing input.
     uint64_t conflict_cycles = 0;
 
     bool any_violation() const {

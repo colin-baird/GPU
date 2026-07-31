@@ -298,8 +298,8 @@ TEST_CASE("CopyMemoryPath: a copy line behind a deferred cache fill is "
 // bounds its read-response queue by it. Both are sized
 // num_mshrs + copy_engine_max_inflight, so a copy-range id is a live slot.
 //
-// The falsifier is the pre-Phase-3 sizing (num_mshrs alone): submit_read()
-// throws std::out_of_range on the first engine request, so this test would
+// The falsifier is sizing by num_mshrs alone: submit_read() throws
+// std::out_of_range on the first copy-range request, so this test would
 // abort rather than complete a descriptor.
 // ---------------------------------------------------------------------------
 TEST_CASE("CopyMemoryPath: DRAMSim3 accepts copy-range response ids",

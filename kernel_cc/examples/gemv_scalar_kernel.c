@@ -1,7 +1,6 @@
 /* ============================================================================
  * gemv_scalar_kernel.c — pure scalar-path SIMT GEMV for the M=1 (batch-1 decode)
- * projection shapes, kernel_cc frontend. Phase 2 of
- * project-plans/quietly-caching-heron.md, candidate path (c).
+ * projection shapes, kernel_cc frontend.
  *
  * Computes the raw int32 accumulator y[1][N] = x[1][K] . W[K][N], all operands
  * INT8, INT32 accumulate, WITHOUT the tensor core. The requant to int8 stays a

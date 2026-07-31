@@ -7,13 +7,10 @@
 // of int32 token ids instead of the committed 64-token study prompt, so there
 // is NO golden to gate against and the bench reports instead of verifying.
 // (tools/gpt2_generate.py drives it end to end: text -> BPE ids -> this bench
-// -> ids -> text, with an optional cross-check against the Phase-0 fixed-point
+// -> ids -> text, with an optional cross-check against the fixed-point
 // model in tools/gpt2_model.py.)
 //
-// PROMPT LENGTH. Any length the model can position-encode is accepted
-// (project-plans/firmly-braiding-finch.md P5 lifted the decode side's fixed
-// T = 64 / depth 96; the demo's own documented limits are P8's item, so what is
-// stated here is what the code now does):
+// PROMPT LENGTH. Any length the model can position-encode is accepted:
 //   * L <= 64 is PADDED to 64 with `--pad-id` and the logits are read from row
 //     L-1, which keeps the strongest configuration — the fused single-launch
 //     attention_head kernel, built for exactly ATTN_T rows. The padding is exact,
@@ -22,7 +19,7 @@
 //     The padded rows' K/V land in the cache at positions L..63, where decode step
 //     k overwrites position L+k-1 before any attention reads it (attention at step
 //     k covers positions < T_cur = L+k).
-//   * L > 64 prefills at T = L exactly, on the DECOMPOSED attention arm (Phase 3).
+//   * L > 64 prefills at T = L exactly, on the DECOMPOSED attention arm.
 //     No padding, so no pad-id argument applies.
 //
 // The KV cache depth is sized at RUNTIME for this run: t_max = the 16-granular pad
@@ -315,7 +312,7 @@ int run_generate(const Options& opt, const GenArgs& ga) {
                       << lo.t_pad_m << " T_padN=" << lo.t_pad_n << "; logits row " << last_row
                       << "\n";
         }
-        // DECODE attention arm. P7 made the M-padded TMMA arm the default for the
+        // DECODE attention arm. The M-padded TMMA arm is the default for the
         // BATCHED path, but this demo runs run_decode_step (the B = 1 adapter),
         // which is deliberately pinned to the scalar LOOPED arm to preserve its
         // cycle-identity invariant -- so say so, rather than let a reader assume

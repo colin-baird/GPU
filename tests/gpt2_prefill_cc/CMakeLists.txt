@@ -1,7 +1,7 @@
-# GPT-2 prefill, Phase 1 (project-plans/precious-tumbling-melody.md): the
-# multi-launch plumbing later phases build on -- a 256 MiB memory map, a
-# host-side launch sequencer (tests/common/launch_sequencer.h), and artifact
-# loading. NO new simulator behavior; this is bench-side infrastructure.
+# GPT-2 prefill: the multi-launch plumbing the rest of this bench builds on --
+# a 256 MiB memory map, a host-side launch sequencer
+# (tests/common/launch_sequencer.h), and artifact loading. NO new simulator
+# behavior; this is bench-side infrastructure.
 #
 # Two smoke KERNELS local to this dir (plumbing fixtures, deliberately NOT in
 # kernel_cc/examples/): a producer that writes a per-(warp,lane) pattern and a
@@ -23,13 +23,13 @@ if(NOT TARGET gpt2_smoke_producer OR NOT TARGET gpt2_smoke_consumer
     return()
 endif()
 
-add_executable(gpt2_phase1_smoke gpt2_phase1_smoke.cpp)
-add_dependencies(gpt2_phase1_smoke gpt2_smoke_producer gpt2_smoke_consumer gpt2_smoke_panic)
-target_link_libraries(gpt2_phase1_smoke PRIVATE gpu_sim_lib)
-target_include_directories(gpt2_phase1_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_executable(gpt2_smoke gpt2_smoke.cpp)
+add_dependencies(gpt2_smoke gpt2_smoke_producer gpt2_smoke_consumer gpt2_smoke_panic)
+target_link_libraries(gpt2_smoke PRIVATE gpu_sim_lib)
+target_include_directories(gpt2_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 set(_gpt2_artifacts_dir ${CMAKE_SOURCE_DIR}/models/gpt2/artifacts)
-target_compile_definitions(gpt2_phase1_smoke PRIVATE
+target_compile_definitions(gpt2_smoke PRIVATE
     SMOKE_PRODUCER_ELF="${gpt2_smoke_producer_ELF}"
     SMOKE_CONSUMER_ELF="${gpt2_smoke_consumer_ELF}"
     SMOKE_PANIC_ELF="${gpt2_smoke_panic_ELF}"
@@ -39,31 +39,31 @@ target_compile_definitions(gpt2_phase1_smoke PRIVATE
 # its byte offsets to the artifact-load spot-checks; otherwise the bench falls
 # back to a coarse start/end check and the artifact test SKIPs at runtime.
 if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
-    target_include_directories(gpt2_phase1_smoke PRIVATE ${_gpt2_artifacts_dir})
-    target_compile_definitions(gpt2_phase1_smoke PRIVATE GPT2_HAVE_MANIFEST=1)
+    target_include_directories(gpt2_smoke PRIVATE ${_gpt2_artifacts_dir})
+    target_compile_definitions(gpt2_smoke PRIVATE GPT2_HAVE_MANIFEST=1)
 endif()
 
 # gpt2_launch_smoke: always runs, no weights. Two entries mirror the mlp bench's
 # adversarial num_warps=3 partitioning (odd warp count crosses the barrier and
 # the producer/consumer hand-off with a non-power-of-two resident set).
-add_test(NAME gpt2_launch_smoke COMMAND gpt2_phase1_smoke --mode=launch)
-add_test(NAME gpt2_launch_smoke_w3 COMMAND gpt2_phase1_smoke --mode=launch --num-warps=3)
+add_test(NAME gpt2_launch_smoke COMMAND gpt2_smoke --mode=launch)
+add_test(NAME gpt2_launch_smoke_w3 COMMAND gpt2_smoke --mode=launch --num-warps=3)
 
 # gpt2_artifact_load: opt-in. Loads the 164 MB blob and verifies it against the
 # file + manifest; SKIPs (exit 77) when models/gpt2/artifacts/ is absent.
-add_test(NAME gpt2_artifact_load COMMAND gpt2_phase1_smoke --mode=artifact
+add_test(NAME gpt2_artifact_load COMMAND gpt2_smoke --mode=artifact
          --artifacts-dir=${_gpt2_artifacts_dir})
 set_tests_properties(gpt2_artifact_load PROPERTIES SKIP_RETURN_CODE 77)
 
 # ============================================================================
-# Phase 4: gpt2_prefill_cc_bench — the full 12-layer prefill deliverable, plus a
+# gpt2_prefill_cc_bench — the full 12-layer prefill bench, plus a
 # synthetic-small (2 layers, d_model=128) always-run CI regression.
 # ============================================================================
 
 # Re-dimensioned variant ELFs for the synthetic-small config (d_model=128,
 # d_ff=512). Same kernel SOURCES as the 768-wide production ELFs; the params
 # headers #ifndef-guard LN_DMODEL/LN_CHUNKS and RA_COLS/RA_CHUNKS so a DEFINES
-# override re-tiles them. NOT new kernels (this phase is host orchestration) —
+# override re-tiles them. NOT new kernels (this is host orchestration) —
 # alternate-dimension builds of existing kernels for the small CI config.
 add_gpu_kernel(layernorm_full_synth_cc_kernel
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
@@ -95,10 +95,10 @@ add_gpu_kernel(matmul_fused_resid_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
 
 # MM_SHADOW_EPILOG builds of the same three fused variants: the requant/GELU/
 # residual epilog of SM tile N runs while the array streams tile N+1's
-# already-enqueued TMMAs, out of the warp's second TMEM accumulator parity
-# (project-plans/deftly-shadowing-egret.md Phase 3). Selected by the bench's
-# --shadow-matmul; results are bit-identical by contract, so the synth chain
-# gate below is a direct A/B on the whole fused chain.
+# already-enqueued TMMAs, out of the warp's second TMEM accumulator parity.
+# Selected by the bench's --shadow-matmul; results are bit-identical by
+# contract, so the synth chain gate below is a direct A/B on the whole fused
+# chain.
 add_gpu_kernel(matmul_fused_plain_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
@@ -114,10 +114,10 @@ add_gpu_kernel(matmul_fused_resid_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLE
 
 # MM_WARP_SPEC builds of the same three fused variants: warp 0 steers the whole
 # 64x128 SM tile while warps 1..7 run the requant / GELU / residual epilog of
-# the PREVIOUS TMEM parity inside the array's compute window
-# (project-plans/solely-steering-stork.md Phase 2). Selected by the bench's
-# --wspec-matmul (num_warps == 8 only); results are bit-identical by contract,
-# so the synth chain gate below is a direct A/B on the whole fused chain.
+# the PREVIOUS TMEM parity inside the array's compute window. Selected by the
+# bench's --wspec-matmul (num_warps == 8 only); results are bit-identical by
+# contract, so the synth chain gate below is a direct A/B on the whole fused
+# chain.
 add_gpu_kernel(matmul_fused_plain_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
@@ -145,10 +145,9 @@ set(_gpt2_prefill_needed
     matmul_fused_resid_shadow_cc_kernel matmul_shared_wspec_cc_kernel
     matmul_fused_plain_wspec_cc_kernel matmul_fused_gelu_wspec_cc_kernel
     matmul_fused_resid_wspec_cc_kernel
-    # The DECOMPOSED prefill-attention arm's two extra kernels
-    # (project-plans/firmly-braiding-finch.md Phase 3): the S matmul and the
-    # P.V matmul reuse matmul_shared, so only the softmax and the new context
-    # epilog are additions.
+    # The DECOMPOSED prefill-attention arm's two extra kernels: the S matmul
+    # and the P.V matmul reuse matmul_shared, so only the softmax and the new
+    # context epilog are additions.
     softmax_causal_cc_kernel attn_ctx_epilog_cc_kernel)
 set(_gpt2_prefill_ok TRUE)
 foreach(_t ${_gpt2_prefill_needed})
@@ -229,25 +228,25 @@ if(_gpt2_prefill_ok)
              --wspec-matmul --num-warps=2)
     set_tests_properties(gpt2_prefill_cc_synth_wspec_w2 PROPERTIES SKIP_RETURN_CODE 77)
 
-    # Same synthetic chain forced through the DECOMPOSED attention arm
-    # (project-plans/firmly-braiding-finch.md Phase 3): four DRAM-staged
-    # launches per head instead of the fused single launch. At T == 64 the
-    # decomposed path is NOT production -- the shape-aware arm select keeps the
-    # fused kernel -- so this is purely the always-run A/B gate that the
-    # decomposed chain the T > 64 work will use is bit-exact end to end.
+    # Same synthetic chain forced through the DECOMPOSED attention arm: four
+    # DRAM-staged launches per head instead of the fused single launch. At
+    # T == 64 the decomposed path is NOT production -- the shape-aware arm
+    # select keeps the fused kernel -- so this is purely the always-run A/B
+    # gate that the decomposed chain the T > 64 work will use is bit-exact end
+    # to end.
     add_test(NAME gpt2_prefill_cc_synth_decomposed
              COMMAND gpt2_prefill_cc_bench --decomposed-attn)
     add_test(NAME gpt2_prefill_cc_synth_decomposed_w2
              COMMAND gpt2_prefill_cc_bench --decomposed-attn --num-warps=2)
 
-    # ARBITRARY-LENGTH synthetic prefill (project-plans/firmly-braiding-finch.md
-    # Phase 4): the same 2-layer chain at T=160, i.e. T_padM 192 (64-granular
-    # matmul M) and T_padN 256 (128-granular score columns). This is the
-    # always-run CI gate on every padded path at once -- padded matmul rows,
-    # runtime elementwise row counts, the decomposed attention arm at a non-64
-    # length, and the causal masking of padded score columns -- all against the
-    # same C++ stage goldens the T=64 chain uses. The w4 entry re-tiles the warp
-    # grid (m_bands 1 -> 32-row M tiles) over the same shape.
+    # ARBITRARY-LENGTH synthetic prefill: the same 2-layer chain at T=160,
+    # i.e. T_padM 192 (64-granular matmul M) and T_padN 256 (128-granular
+    # score columns). This is the always-run CI gate on every padded path at
+    # once -- padded matmul rows, runtime elementwise row counts, the
+    # decomposed attention arm at a non-64 length, and the causal masking of
+    # padded score columns -- all against the same C++ stage goldens the T=64
+    # chain uses. The w4 entry re-tiles the warp grid (m_bands 1 -> 32-row M
+    # tiles) over the same shape.
     add_test(NAME gpt2_prefill_cc_synth_t160 COMMAND gpt2_prefill_cc_bench --seq-len=160)
     add_test(NAME gpt2_prefill_cc_synth_t160_w4 COMMAND gpt2_prefill_cc_bench
              --seq-len=160 --num-warps=4)
@@ -270,13 +269,13 @@ if(_gpt2_prefill_ok)
     set_tests_properties(gpt2_prefill_cc_real_decomposed
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200)
 
-    # ARBITRARY-LENGTH REAL prefill (project-plans/firmly-braiding-finch.md
-    # Phase 4). The committed per-stage goldens exist only for the 64-token study
-    # prompt, so these lengths are gated against the Phase-0 fixed-point model
-    # instead: tools/gpt2_prefill_ref.py tokenizes a prompt, truncates it to an
-    # exact length, gets `gpt2_model.py gen-ref`'s int32 last-token logits row +
-    # argmax for those very ids, and requires the simulator to reproduce both
-    # bit-exactly. Opt-in (numpy + weights + a built bench; SKIP 77 otherwise).
+    # ARBITRARY-LENGTH REAL prefill. The committed per-stage goldens exist only
+    # for the 64-token study prompt, so these lengths are gated against the
+    # fixed-point reference model's golden instead: tools/gpt2_prefill_ref.py
+    # tokenizes a prompt, truncates it to an exact length, gets
+    # `gpt2_model.py gen-ref`'s int32 last-token logits row + argmax for those
+    # very ids, and requires the simulator to reproduce both bit-exactly.
+    # Opt-in (numpy + weights + a built bench; SKIP 77 otherwise).
     #   t200 — a NON-multiple of 64 and of 128: T_padM 256, T_padN 256.
     #   t288 — beyond 256 with a T_padN that differs from T_padM (320 vs 384).
     add_test(NAME gpt2_prefill_real_ref_t200

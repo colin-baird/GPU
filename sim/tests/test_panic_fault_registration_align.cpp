@@ -1,9 +1,9 @@
-// Phase-4b fault-registration tests: MISALIGNED ACCESS, cause 0x9
+// Fault-registration tests: MISALIGNED ACCESS, cause 0x9
 // (PANIC_MISALIGNED). Written ADVERSARIALLY against the spec text — every
 // expected value (cause code, faulting PC, own-write-suppression invariant) is
 // derived from a spec section, not pasted from a sim run.
 //
-// Spec sources (all just re-read against the JUST-UPDATED spec):
+// Spec sources:
 //   §2.1     natural-alignment requirement for loads/stores (LW/SW 4B,
 //            LH/LHU/SH 2B, LB/LBU/SB always aligned) and 4-byte-aligned taken
 //            control-flow targets; per-lane lane-order-OUTER, alignment-before-
@@ -18,7 +18,7 @@
 //            so a misaligned lane latches 0x9 ahead of an out-of-bounds 0x7;
 //            the JAL/JALR target check is hoisted above the lane sweep so the
 //            link write is suppressed; a not-taken branch never faults.
-//   §5.4     the functional model no longer reads/writes flat memory at an
+//   §5.4     the functional model does not read or write flat memory at an
 //            unaligned address (own-write suppression).
 //   §5.7     scratchpad word-masked, clamp-tolerant, NO alignment fault.
 //
@@ -54,10 +54,11 @@ namespace {
 // The shared header intentionally omits sub-word memory ops, the shift/logical
 // immediates, LUI, and the shared-memory mnemonics (see its scope note). They
 // are thin wrappers over the shared positional encoders (i_type / s_type /
-// u_type), added here as file-local helpers per the phase-4b task brief.
+// u_type), added here as file-local helpers.
 
-// LUI: pre-shifted 20-bit-field variant (matches the phase-2 test's local form;
-// LUI(rd,0x4000) => 0x4000 << 12 == 0x4000000).
+// LUI: pre-shifted 20-bit-field variant (matches the local form in
+// test_panic_fault_registration_bounds.cpp; LUI(rd,0x4000) => 0x4000 << 12 ==
+// 0x4000000).
 uint32_t u_type(uint32_t imm20, uint32_t rd, uint32_t op) {
     return (imm20 << 12) | (rd << 7) | op;
 }
@@ -112,7 +113,7 @@ void load(FunctionalModel& m, const std::vector<uint32_t>& words) {
 }
 
 // ---- fault outcome + backend runners (parity harness, contract §3.5/§4.8.4
-// point 5) — same helper pattern as test_panic_fault_registration_phase2.cpp.
+// point 5) — same helper pattern as test_panic_fault_registration_bounds.cpp.
 struct FaultOutcome {
     bool panicked = false;
     uint32_t warp = 0;
@@ -131,7 +132,7 @@ uint32_t next_pc(const TraceEvent& evt, uint32_t pc) {
     return pc + 4;
 }
 
-// Mirror of the post-Phase-2 run_functional_only stepping loop: per-cycle sweep
+// Mirror of the run_functional_only stepping loop: per-cycle sweep
 // over active warps, execute one instruction each, check is_panicked() AFTER
 // EACH execute(). Returns (halts?, warp, pc, cause).
 FaultOutcome run_functional_only(const SimConfig& config,

@@ -15,8 +15,7 @@ the cycle-accurate performance model.  Expect minutes of wall clock per token
 (~43.8M simulated cycles for the prefill, ~10.1M per decode token at 8 warps);
 `--steps` is what you tune.
 
-LIMITS (budgets, not kernel shapes, since
-project-plans/firmly-braiding-finch.md P5 made the decode side's T runtime):
+LIMITS (budgets, not kernel shapes -- the decode side's T is runtime):
     prompt      1..1024 tokens       (the wpe position-embedding extent), and the
                                      prefill scratch map must fit 512 MiB
     prompt+gen  the KV cache + score/P scratch must fit above the pinned cache
@@ -24,9 +23,10 @@ project-plans/firmly-braiding-finch.md P5 made the decode side's T runtime):
 A prompt of 64 or fewer tokens is padded to the fused attention tile's 64 rows;
 a longer one prefills at its exact length on the decomposed attention arm.
 
---verify additionally runs `gpt2_model.py gen-ref` — the Phase-0 fixed-point
-model's free-running greedy trace for the SAME prompt, computed from the
-committed artifacts — and requires the simulator's ids to match it exactly.
+--verify additionally runs `gpt2_model.py gen-ref` — the fixed-point
+reference model's free-running greedy trace for the SAME prompt, computed
+from the committed artifacts — and requires the simulator's ids to match it
+exactly.
 That is the standing gate on the short-prompt (pad-to-64) path, which has no
 committed golden of its own.  --verify-logits strengthens it to EVERY step's raw
 int32 logits row (gen-ref --logits-trace-out vs the bench's --ref-logits-trace),

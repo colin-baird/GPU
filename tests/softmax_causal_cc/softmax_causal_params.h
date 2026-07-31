@@ -3,17 +3,17 @@
  * bench (host, C++) and kernel (kernel_cc, C). Plain macros only (no
  * enums/templates) so this header compiles unmodified under both -std=gnu11
  * (kernel_cc/AddGpuKernel.cmake) and -std=c++17 (the bench) — kept in one place
- * so the two sides cannot drift (mirrors layernorm_full_params.h /
- * calmly-chaining-crane.md design decision 5).
+ * so the two sides cannot drift (mirrors layernorm_full_params.h).
  *
  * Kernel: `softmax_causal` — the in-kernel CAUSAL softmax epilog for GPT-2
- * attention (Phase 2b of project-plans/precious-tumbling-melody.md). Consumes
- * an int32 score matrix of `t_len` rows at row stride `t_pad_n` (BOTH runtime —
- * see the Dims section below) and emits, per row i, max-scaled int8 P (masked
- * entries 0) and an int32 row denominator. Bit-identical to the softmax steps
- * of tools/gpt2_model.py `_attention_fixed` (masked / rowmax / delta / u / e /
- * p_q / den) at any t_len. The P·V + RECIP_NORM epilog is NOT here — it belongs to
- * Phase 2c's attention kernel, which will consume this P/den pair.
+ * attention. Consumes an int32 score matrix of `t_len` rows at row stride
+ * `t_pad_n` (BOTH runtime — see the Dims section below) and emits, per row i,
+ * max-scaled int8 P (masked entries 0) and an int32 row denominator.
+ * Bit-identical to the softmax steps of tools/gpt2_model.py `_attention_fixed`
+ * (masked / rowmax / delta / u / e / p_q / den) at any t_len. The P·V +
+ * RECIP_NORM epilog is NOT here: in the decomposed prefill-attention path
+ * (gpt2_attn_decomposed.h) P feeds the following P·V `matmul_shared` launch
+ * and den feeds `attn_ctx_epilog_kernel.c`.
  *
  * The math, per row i of scores[t_len][t_pad_n] int32, valid columns j <= i
  * (causal; columns j >= t_len are padding and are masked by the same predicate):
@@ -39,15 +39,13 @@
 
 /* ---- Dims ------------------------------------------------------------------
  * TWO runtime dimensions, because the decomposed prefill-attention path
- * (project-plans/firmly-braiding-finch.md Phase 3) stores the score matrix with
- * a PADDED column stride:
+ * stores the score matrix with a PADDED column stride:
  *
  *   t_len   (arg5)          the real sequence length: the number of score ROWS
  *                           processed AND the causal length. ANY value >= 1 --
  *                           the row space is walked in ceil(t_len/num_warps)
  *                           waves behind a warp-uniform `row < t_len` guard, so
- *                           an arbitrary prompt length needs no row padding
- *                           (project-plans/firmly-braiding-finch.md Phase 4).
+ *                           an arbitrary prompt length needs no row padding.
  *   t_pad_n (arg4 high bits) the score / P ROW STRIDE in elements (T_padN, the
  *                           128-granular padded column count the S matmul
  *                           produces). % SC_LANES == 0, >= t_len.

@@ -9,10 +9,8 @@
  * Kernel: `attn_ctx_epilog` — the attention context epilog as a STANDALONE
  * elementwise launch, i.e. attention_head_kernel.c's phase 7b reading its int32
  * P.V accumulator C from DRAM instead of SMEM. It is the one new kernel of the
- * DECOMPOSED prefill-attention path (project-plans/firmly-braiding-finch.md
- * Phase 3 / plainly-stretching-plover.md § "Prefill attention, decomposed"),
- * where the [T][T] score matrix lives in DRAM and the two matmuls are ordinary
- * `matmul_shared` launches:
+ * DECOMPOSED prefill-attention path, where the [T][T] score matrix lives in
+ * DRAM and the two matmuls are ordinary `matmul_shared` launches:
  *
  *     S  = Q.K^T        matmul_shared   M=T_padM N=T_padN K=HD   -> int32 DRAM
  *     P,den = softmax   softmax_causal  runtime T, row stride T_padN

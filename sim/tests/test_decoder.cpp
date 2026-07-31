@@ -347,9 +347,8 @@ TEST_CASE("Decoder: TWAIT nonzero imm decodes as an unsigned wait_group threshol
 
 TEST_CASE("Decoder: custom-0 (OP_TENSOR) reserved funct3 0x7 is invalid",
           "[decoder][tensor]") {
-    // funct3 0x5/0x6 used to be reserved too but now decode SETRPC/JOIN (spec
-    // sec 2.6) -- see the dedicated SETRPC/JOIN decode tests below. Only 0x7
-    // remains reserved/illegal.
+    // funct3 0x5/0x6 decode SETRPC/JOIN (spec sec 2.6) -- see the dedicated
+    // SETRPC/JOIN decode tests below. Only 0x7 remains reserved/illegal.
     REQUIRE(Decoder::decode(i_type(0, 1, 0x7, 2, isa::OP_TENSOR)).type
             == InstructionType::INVALID);
 }
@@ -578,8 +577,7 @@ TEST_CASE("Decoder: CPWAIT threshold is zero-extended, never sign-extended",
 TEST_CASE("Decoder: custom-2 undefined funct3 is invalid", "[decoder][barrier]") {
     // funct3 0x0 (BARRIER), 0x1 (TMEMBASE), 0x2 (SHLD), 0x3 (TMEMLD), 0x4
     // (CPASYNC), 0x5 (CPSHAPE), and 0x6 (CPWAIT) are defined on custom-2. Only
-    // funct3 0x7 remains reserved and decodes as INVALID -- the copy-engine ops
-    // consumed 0x4-0x6, which this suite previously asserted were reserved.
+    // funct3 0x7 remains reserved and decodes as INVALID.
     REQUIRE(Decoder::decode(i_type(0, 0, 0x7, 0, isa::OP_SHLD)).type
             == InstructionType::INVALID);
     // Guard against a silent regression the other way: the three claimed slots

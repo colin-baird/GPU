@@ -28,9 +28,10 @@ struct SimConfig {
     // Physical multiply lanes (spec sec 4.4). Narrower than the warp: a warp
     // drains through in ceil(WARP_SIZE / num_multiply_lanes) groups, which
     // sets both the consecutive-MUL issue spacing and the lane-drain tail of
-    // the writeback offset. Must divide WARP_SIZE. Default 4 — post-tensor-
-    // core-pivot scalar MUL traffic no longer justifies a warp-wide bank of
-    // 32x32 multipliers (~the DSP budget of the whole systolic array).
+    // the writeback offset. Must divide WARP_SIZE. Default 4 — scalar MUL
+    // traffic does not justify a warp-wide bank of 32x32 multipliers (~the
+    // DSP budget of the whole systolic array); the tensor core carries the
+    // GEMM-heavy math.
     uint32_t num_multiply_lanes = 4;
 
     // Warp divergence (spec sec 2.6). Per-warp reconvergence-stack depth: the
@@ -82,7 +83,7 @@ struct SimConfig {
     // prim_mult8_s_p2.sv + the fabric product re-register): the 2-stage form
     // missed the 150 MHz SDC by -0.243 ns on the slow corner and the third
     // stage recovered +0.338 ns, closing all four corners at 112/112 DSPs.
-    // Setting 0 recovers the pre-RTL broadcast-style S + 2*dim + 1 arithmetic
+    // Setting 0 recovers the broadcast-style S + 2*dim + 1 arithmetic
     // ONLY in combination with a non-standard dataflow; under the shipped
     // standard column-flow array the floor is the 2*dim entry->commit
     // traversal (see compute_completion()).
@@ -120,9 +121,9 @@ struct SimConfig {
     // (from every warp) inside the tensor orchestrator. Default 128: the
     // wait_group double-buffered matmul keeps up to two 16-op batches per warp
     // in flight (8 warps x 32 = 256 nominal, but the array drains one batch
-    // while the next queues, and the 2026-07 depth sweep found 128 optimal —
-    // deeper adds no occupancy and 16, the old 2 x MAX_WARPS default, throttles
-    // issue and idles the array ~26k cycles/prefill). validate() caps at 255
+    // while the next queues, and sweeping this depth found 128 optimal —
+    // deeper adds no occupancy, and a depth of 16 throttles issue and idles
+    // the array ~26k cycles/prefill). validate() caps at 255
     // (per-warp outstanding-tensor counters are 8-bit).
     uint32_t tensor_fifo_depth = 128;
     // SMEM -> array operand staging buffer (spec sec 4.6.1). Capacity in
@@ -148,8 +149,8 @@ struct SimConfig {
     uint32_t copy_fifo_depth = 16;
     // Concurrent 128-B global line reads the copy engine may have
     // outstanding, one line buffer each (spec sec 4.6.2). Deliberately above
-    // num_mshrs (default 4) -- staging concurrency is no longer capped by the
-    // cache's miss parallelism. It is also the WIDTH of the engine's
+    // num_mshrs (default 4) -- staging concurrency is deliberately decoupled
+    // from the cache's miss parallelism. It is also the WIDTH of the engine's
     // response-id range [num_mshrs, num_mshrs + copy_engine_max_inflight)
     // (spec sec 5.3.4) and a term in the DRAMSim3 request-FIFO capacity bound
     // (spec sec 5.6). validate() enforces >= 1.
@@ -174,8 +175,8 @@ struct SimConfig {
     // (default -- FPGA BRAMs provide 1R1W natively), the tensor streamer's
     // ownership grant covers only the banks' READ ports: SHST drains on the
     // independent write ports concurrently with an active stream, while SHLD
-    // still waits. False models a single shared read/write port per bank
-    // (the original exclusive arbitration, kept for A/B comparison).
+    // still waits. False models a single shared read/write port per bank,
+    // kept for A/B comparison.
     bool shared_mem_dual_port = true;
 
     // External memory

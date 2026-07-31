@@ -1,7 +1,6 @@
 /* ============================================================================
- * smoke_consumer_kernel.c — Phase-1 multi-launch plumbing fixture (NOT a
- * benchmark kernel; lives with the bench, not in kernel_cc/examples/), per
- * project-plans/precious-tumbling-melody.md § Phase 1.
+ * smoke_consumer_kernel.c — multi-launch plumbing fixture (NOT a
+ * benchmark kernel; lives with the bench, not in kernel_cc/examples/).
  *
  * A DIFFERENT ELF from the producer, run as the second step of the launch
  * sequence against the SAME persistent FlatMemory. Each lane reads back the
@@ -23,9 +22,9 @@
  * block after kernel_main's `ret`, so on a well-formed launch it sits in the
  * ret's branch shadow and is fetched speculatively — but fault registration is
  * at ISSUE, behind the branch-shadow gate, so the redirect flush discards it
- * with no spurious panic at any warp count. (A prior kernel-side workaround
- * banned this placement while a wrong-path EBREAK latched a spurious panic at
- * 1–6 warps; that defect is fixed, so the natural gpu_panic() gate is restored.)
+ * with no spurious panic at any warp count. (Without ISSUE-time fault
+ * registration, a wrong-path EBREAK in this placement would latch a spurious
+ * panic at 1–6 warps.)
  *
  * Args: arg0 = producer_base, arg1 = seed, arg2 = consumer_base. arg3..arg5
  * unused. Control flow is warp-uniform except the guarded per-warp flag write.

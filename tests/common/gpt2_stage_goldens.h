@@ -1,17 +1,16 @@
 // ============================================================================
 // gpt2_stage_goldens.h — ONE copy of the bit-exact C++ stage-golden math for
-// the GPT-2 kernel_cc benches (Phase 2/3/4 of
-// project-plans/precious-tumbling-melody.md).
+// the GPT-2 kernel_cc benches.
 //
-// Each function mirrors a Phase-0 fixed-point routine in tools/gpt2_model.py
-// AND the corresponding kernel_cc kernel EXACTLY (element-for-element, integer
-// domain). They were originally duplicated in the four per-stage unit benches
-// (layernorm_full_cc, attention_head_cc, requant_epilog_cc, resid_add16_cc);
-// this header collapses them to a single definition those benches now consume,
-// and the Phase-4 synthetic-small end-to-end prefill composes them into a whole
-// C++ golden. SFU-dependent stages (LN's RSQRT, attention's EXP2NEG/RECIP_NORM,
-// GELU) call sfu_evaluate() on the loaded SFU image so the golden is
-// bit-identical to the hardware PWL datapath by construction.
+// Each function mirrors the fixed-point reference routine in
+// tools/gpt2_model.py AND the corresponding kernel_cc kernel EXACTLY
+// (element-for-element, integer domain). This header is the single
+// definition shared by the four per-stage unit benches (layernorm_full_cc,
+// attention_head_cc, requant_epilog_cc, resid_add16_cc), and the
+// synthetic-small end-to-end prefill composes them into a whole C++ golden.
+// SFU-dependent stages (LN's RSQRT, attention's EXP2NEG/RECIP_NORM, GELU)
+// call sfu_evaluate() on the loaded SFU image so the golden is bit-identical
+// to the hardware PWL datapath by construction.
 //
 // Header-only, C++17. All names live in namespace gpt2_golden.
 // ============================================================================
@@ -196,9 +195,8 @@ inline void attn_ctx_epilog_row_reference(const int32_t* c_row, int32_t den,
 }
 
 // Optional capture of the single-head attention intermediates, for the
-// decomposed-vs-fused per-stage A/B gate (project-plans/firmly-braiding-finch.md
-// Phase 3). Sizes: score/p are [t_len][t_len], den is [t_len], c2 (the raw P.V
-// int32 accumulator) is [t_len][hd].
+// decomposed-vs-fused per-stage A/B gate. Sizes: score/p are [t_len][t_len],
+// den is [t_len], c2 (the raw P.V int32 accumulator) is [t_len][hd].
 struct AttentionHeadTrace {
     std::vector<int32_t> score;
     std::vector<int8_t> p;
@@ -286,12 +284,12 @@ inline void attention_head_reference(const int8_t* q, const int8_t* k,
 }
 
 // ============================================================================
-// Decode-step single-row causal attention (project-plans/quietly-caching-heron.md
-// § Phase 2). The autoregressive decode step computes attention for ONE new
-// query row against T_cur cached keys/values, per head. This is exactly the
-// LAST row (query index i = T_cur - 1) of a full forward at grown length T_cur:
-// that query attends to every cached position 0..T_cur-1, all causal-valid, so
-// NO causal mask is applied (unlike attention_head_reference's [T][T] grid).
+// Decode-step single-row causal attention. The autoregressive decode step
+// computes attention for ONE new query row against T_cur cached keys/values,
+// per head. This is exactly the LAST row (query index i = T_cur - 1) of a
+// full forward at grown length T_cur: that query attends to every cached
+// position 0..T_cur-1, all causal-valid, so NO causal mask is applied
+// (unlike attention_head_reference's [T][T] grid).
 //
 // It reuses the SAME integer primitives as attention_head_reference above
 // (sra_round64 / smax / smin / rshift_round_rt / sat8 and the kAttn* constants)

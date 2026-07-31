@@ -250,8 +250,8 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # commit-phase boundary. The panic is armed by the top-of-tick
     # FunctionalModel::is_panicked() observation (spec §4.8) — every fault,
     # including EBREAK (issue-consumed by the scheduler), registers inside
-    # FunctionalModel::execute() at issue, so there is no decode-stage
-    # ebreak side-channel anymore.
+    # FunctionalModel::execute() at issue; there is no decode-stage ebreak
+    # side-channel.
     13: [
         ("PanicController", "WarpScheduler",        "REGISTERED", "flush"),
         ("PanicController", "OperandCollector",     "REGISTERED", "flush"),
@@ -323,8 +323,8 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     19: [
         ("FetchStage", "TimingModel", "COMBINATIONAL", "instr_buffer flush"),
     ],
-    # Row 23: TimingModel-owned panic issue-inhibit Wire (defect D2 /
-    # spec §4.8). TimingModel's top-of-tick panic observation drives
+    # Row 23: TimingModel-owned panic issue-inhibit Wire (spec §4.8).
+    # TimingModel's top-of-tick panic observation drives
     # `panic_issue_inhibit_` when it observes FunctionalModel::is_panicked();
     # WarpScheduler::evaluate reads the wire via the nullptr-tolerant
     # back-pointer and issues nothing that cycle, closing the boundary-cycle

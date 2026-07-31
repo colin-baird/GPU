@@ -1,7 +1,6 @@
 # C (kernel_cc) attention_head kernel: single-head causal attention (T=64,
-# head_dim=64), int8 Q/K/V from DRAM -> int8 context -- Phase 2c of
-# project-plans/precious-tumbling-melody.md (the attention core; pause point #1).
-# Bit-identical to tools/gpt2_model.py `_attention_fixed` (one head).
+# head_dim=64), int8 Q/K/V from DRAM -> int8 context. Bit-identical to
+# tools/gpt2_model.py `_attention_fixed` (one head).
 #
 # INCLUDES: attention_head_params.h is a shared dims/constants/SMEM-map header
 # included by the kernel AND the bench, so they cannot drift; add this directory
@@ -31,9 +30,9 @@ add_dependencies(attention_head_cc_bench
     attention_head_cc_kernel
     attention_head_stageonly_cc_kernel
     attention_head_notranspose_cc_kernel
-    # --decomposed A/B arm (project-plans/firmly-braiding-finch.md Phase 3):
-    # the same S / softmax / P.V / ctx-epilog launch chain the prefill chain
-    # takes at T > 64, driven here at the T=64 oracle shape.
+    # --decomposed A/B arm: the same S / softmax / P.V / ctx-epilog launch
+    # chain the prefill chain takes at T > 64, driven here at the T=64 oracle
+    # shape.
     matmul_shared_cc_kernel
     softmax_causal_cc_kernel
     attn_ctx_epilog_cc_kernel)
@@ -62,22 +61,21 @@ if(EXISTS ${_gpt2_artifacts_dir}/gpt2_manifest.h)
 endif()
 
 # Synthetic bench (default, CI): bit-exact vs the in-C++ golden + the
-# pause-point-#1 K-transpose measurement (full / staging-only / no-transpose).
+# K-transpose cost measurement (full / staging-only / no-transpose).
 add_test(NAME attention_head_cc_bench COMMAND attention_head_cc_bench)
 # Adversarial num_warps=3: 64 rows/super-tiles over 3 warps is an uneven
 # per-warp distribution that exercises the guarded-wave / owned-super-tile
 # barrier discipline (every warp still executes an identical barrier count).
 add_test(NAME attention_head_cc_bench_w3 COMMAND attention_head_cc_bench --num-warps=3)
 
-# Real mode: all 12 layer-0 heads bit-exact vs the Phase-0 golden. SKIPs
-# (exit 77) when models/gpt2/artifacts/ is absent.
+# Real mode: all 12 layer-0 heads bit-exact vs the fixed-point reference
+# model's golden. SKIPs (exit 77) when models/gpt2/artifacts/ is absent.
 add_test(NAME attention_head_cc_real COMMAND attention_head_cc_bench --real
          --artifacts-dir=${_gpt2_artifacts_dir})
 set_tests_properties(attention_head_cc_real PROPERTIES SKIP_RETURN_CODE 77)
 
-# DECOMPOSED-vs-FUSED A/B at the T=64 oracle shape
-# (project-plans/firmly-braiding-finch.md Phase 3). The decomposed arm is what
-# T > 64 prefill will run; at T == 64 it exists only to be gated, PER STAGE
+# DECOMPOSED-vs-FUSED A/B at the T=64 oracle shape. The decomposed arm is what
+# T > 64 prefill runs; at T == 64 it exists only to be gated, PER STAGE
 # (S / P + padding / den / C2 / ctx), against the reference the fused kernel is
 # itself gated against. Always-run synthetic CI + the real 12-head variant.
 add_test(NAME attention_head_cc_decomposed COMMAND attention_head_cc_bench --decomposed)

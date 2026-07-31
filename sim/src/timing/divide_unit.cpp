@@ -128,7 +128,7 @@ void DivideUnit::evaluate() {
                 assert(completion_fifo_.current_size() + completion_fifo_.pushes_staged()
                            < kCompletionFifoDepth &&
                        "divide completion FIFO overflow — bound is load-proof "
-                       "(see plan §3)");
+                       "(see spec §4.6, Completion-FIFO depth bound)");
                 CompletedDivide done;
                 done.result = pending_result_.next();
                 done.deadline = pending_deadline_.next();  // fixed at accept (k-independent)
@@ -140,7 +140,7 @@ void DivideUnit::evaluate() {
 }
 
 void DivideUnit::commit() {
-    // Gated-hold on the global writeback stall. DIVIDE is NO LONGER a
+    // Gated-hold on the global writeback stall. DIVIDE is not a
     // preempting source: it only retires as a winner in the arbiter's
     // due-drain / opportunistic-drain tiers, neither of which asserts a stall
     // (no loser), and it is the LOSER (holds) when a load preempts a due

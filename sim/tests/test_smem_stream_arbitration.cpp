@@ -148,9 +148,9 @@ RunResult run_and_record(SimConfig& config, FunctionalModel& model, Stats& stats
 // Claim: with the SMEM->array operand staging buffer (spec sec 4.6.1) the
 // streamer's read-port ownership window is the FILL window, not the stream
 // window -- so an SHLD queued during a long back-to-back TMMA run is NOT
-// starved. This is the direct inverse of the pre-buffer behavior, where the
-// streamer held the read ports for essentially the whole 16-cycle tile
-// period and a queued SHLD waited out the entire run.
+// starved. This is the direct inverse of a direct-streaming model (no staging
+// buffer), where the streamer would hold the read ports for essentially the
+// whole 16-cycle tile period and a queued SHLD would wait out the entire run.
 //
 // Warp 0 runs a chain of 8 back-to-back TMMAs (~8*16 = 128 cycles of
 // streaming); warp 1 issues a single SHLD from a known pre-staged word
@@ -211,7 +211,7 @@ TEST_CASE("SmemStreamArbitration: an SHLD queued during a long back-to-back TMMA
     // holds the read ports while a fill runs, so the worst the SHLD can wait
     // is one grant handoff plus one cold (4-fetch) fill window. A bound of
     // array_dim = 16 is comfortably above that and far below the ~128-cycle
-    // stream run the pre-buffer model made it wait.
+    // stream run a direct-streaming model would charge.
     REQUIRE(rContended.shld_retire_cycle >= rBaseline.shld_retire_cycle);
     REQUIRE(rContended.shld_retire_cycle - rBaseline.shld_retire_cycle < 16);
 
@@ -292,7 +292,7 @@ TEST_CASE("SmemStreamArbitration: a bank-conflict-heavy SHLD delays a following 
 // This is the sharpest falsifier of "SMEM held through the stream": for a
 // single tile the whole ownership window is one grant handoff plus a cold
 // 4-fetch fill = 5 cycles, versus the array_dim+1 = 17-cycle stream window
-// the pre-buffer model charged.
+// a direct-streaming model would charge.
 // ---------------------------------------------------------------------------
 TEST_CASE("SmemStreamArbitration: SMEM releases at fill end -- one tile's grant "
           "window is the fill window, not the stream window",
@@ -316,7 +316,7 @@ TEST_CASE("SmemStreamArbitration: SMEM releases at fill end -- one tile's grant 
     // 4 bank-row fetches for a cold tile pair (a 256-B tile is two 128-B
     // aligned reads; A and B are fetched on separate cycles and no A tile is
     // resident yet) = 5. Well under the array_dim+1 = 17-cycle stream window
-    // the pre-buffer model charged.
+    // a direct-streaming model would charge.
     REQUIRE(r.final_tensor_stream_smem_blocked_cycles == 5);
 }
 
@@ -396,7 +396,7 @@ TEST_CASE("SmemStreamArbitration: the grant window tracks staging fetches, and "
 // Same program in both runs -- only the config knob differs.
 //
 // The staging buffer shrinks the grant window to the fill window, so a
-// SINGLE store is no longer reliably inside it; warp 1 therefore issues a
+// SINGLE store is not reliably inside it; warp 1 therefore issues a
 // run of stores against warp 0's back-to-back TMMA chain so at least one
 // pop lands in a fill window. The single-port side of the claim is
 // STRUCTURAL (the counter can only ever be 0 there) and needs no such luck.

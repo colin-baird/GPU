@@ -1,8 +1,8 @@
 # C (kernel_cc) softmax_causal kernel: the in-kernel CAUSAL softmax epilog for
-# GPT-2 attention -- Phase 2b of project-plans/precious-tumbling-melody.md.
-# int32 [T][T] scores -> max-scaled int8 P (masked entries 0) + int32 row
-# denominators, bit-identical to tools/gpt2_model.py `_attention_fixed`'s
-# softmax steps. The P.V + RECIP_NORM normalization belongs to Phase 2c.
+# GPT-2 attention. int32 [T][T] scores -> max-scaled int8 P (masked entries 0)
+# + int32 row denominators, bit-identical to tools/gpt2_model.py
+# `_attention_fixed`'s softmax steps. The P.V + RECIP_NORM normalization is
+# done downstream, in attention_head_kernel.c's epilog.
 #
 # INCLUDES: softmax_causal_params.h is a shared dims/constants header included by
 # both the kernel and the bench (softmax_causal_cc_bench.cpp), so they cannot

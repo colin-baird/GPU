@@ -203,7 +203,7 @@ void WarpScheduler::evaluate() {
     // Writeback-stall freeze guard. The arbiter (sequenced first in the
     // evaluate sweep) asserts next_writeback_stall() when a load takes the
     // GPRF writeback port while a due fixed/divide writeback must hold (§4.7 —
-    // the only writeback-stall source now that the accumulator port is gone).
+    // the only writeback-stall source).
     // On a stalled cycle the scheduler early-returns: it issues nothing,
     // advances no issue bookkeeping (bitmap_head_, the writeback reservation,
     // unit_busy_, the LDST/tensor in-flight counters), and its commit() is
@@ -596,7 +596,7 @@ void WarpScheduler::evaluate() {
             continue;
         }
 
-        // Every operand gather is now a uniform single operand-collector cycle
+        // Every operand gather is a uniform single operand-collector cycle
         // (TMMA reads its weight base through the rd-field mux on the existing
         // two-source gather path, spec sec 4.4 -- no third GPRF port), so the
         // scheduler issues at most one op per cycle through the single-slot
@@ -703,8 +703,8 @@ void WarpScheduler::evaluate() {
         // the ECALL deactivation-latency window, from zeroed instruction
         // memory) is off the committed path: the functional model already
         // marked the warp inactive at the ECALL's issue, so we skip execute()
-        // and retire the padding silently, exactly as before. Only an INVALID
-        // reached in real program flow on a live warp raises cause 0x2.
+        // and retire the padding silently. Only an INVALID reached in real
+        // program flow on a live warp raises cause 0x2.
         if (func_model_.is_warp_active(selected_warp)) {
             func_model_.execute(selected_warp, selected_entry.pc);
         }

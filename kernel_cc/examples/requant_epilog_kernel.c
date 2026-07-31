@@ -1,7 +1,6 @@
 /* ============================================================================
  * requant_epilog_kernel.c — int32-accumulator -> int8 requant epilog for a
- * projection matmul (kernel_cc frontend), Phase 3 of
- * project-plans/precious-tumbling-melody.md. matmul_shared writes the raw int32
+ * projection matmul (kernel_cc frontend). matmul_shared writes the raw int32
  * accumulator C[rows][N]; this stage folds the per-column int32 bias into the
  * accumulator, applies a per-column int32 multiplier M with a shared rounding
  * right shift, and saturates to int8. Bit-identical to tools/gpt2_model.py.

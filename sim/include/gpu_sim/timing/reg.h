@@ -179,9 +179,9 @@ public:
 
     // current_mut() does not exist on this type and will not be added.
     // A register's Q output does not change between clock edges, so a
-    // mid-cycle write to the committed slot has no synthesis analog. The
-    // five patterns that previously needed an escape hatch are each
-    // replaced by a hardware-faithful encoding:
+    // mid-cycle write to the committed slot has no synthesis analog. Each
+    // of the following five patterns instead gets a hardware-faithful
+    // encoding:
     //   (1) Redirect-flush -> combinational gate at the consumer (mask its
     //       read of Q against the same redirect Wire).
     //   (2) Post-commit consumed-mark -> stage both the push and the
@@ -303,11 +303,8 @@ private:
 //
 // Use for: memoryless-consumer command slots where the producer's silence
 // must mean "no command next cycle" — cache load_cmd_/store_cmd_, memory
-// backend read_request_/write_request_, gather-buffer claim_request_. These
-// previously used Reg<T> with an explicit current_mut().valid=false clear by
-// the consumer and a tail-of-commit set_next(T{}) clear by the same consumer
-// to keep the slot from re-latching; PulseReg encodes the same default-to-T{}
-// semantics in the type and removes the need for either workaround.
+// backend read_request_/write_request_, gather-buffer claim_request_.
+// PulseReg encodes the default-to-T{} semantics directly in the type.
 //
 // In hardware terms: a register whose D input has a multiplexer with a "no
 // driver" default of T{} — the seed and commit resets model the multiplexer;

@@ -1,9 +1,8 @@
-// Benchmark harness for the mlp_forward_cc kernel: the project's first
-// end-to-end quantized-LLM inference chain (embedding gather -> linear+SiLU
-// -> linear -> RMSNorm -> logits) in one kernel launch, per
-// project-plans/calmly-chaining-crane.md. Builds a bit-exact host reference
-// for the full chain and verifies MLP_FORWARD_KERNEL_ELF's logits output
-// against it. Modeled closely on
+// Benchmark harness for the mlp_forward_cc kernel: an end-to-end
+// quantized-LLM inference chain (embedding gather -> linear+SiLU -> linear
+// -> RMSNorm -> logits) in one kernel launch. Builds a bit-exact host
+// reference for the full chain and verifies MLP_FORWARD_KERNEL_ELF's logits
+// output against it. Modeled closely on
 // tests/fused_linear_activation_cc/fused_linear_activation_cc_bench.cpp (same
 // Options/arg parsing/--json/backends/timeout-snapshot/summary shape).
 #include "gpu_sim/config.h"
@@ -488,9 +487,9 @@ int main(int argc, char* argv[]) {
     try {
         const Options options = parse_options(argc, argv);
 
-        // SMEM budget check (design decision 1 in the plan): the kernel's
-        // fixed map (X/H/Y-N/B-staging/repack-scratch) must fit the
-        // scratchpad regardless of --num-warps.
+        // SMEM budget check: the kernel's fixed map
+        // (X/H/Y-N/B-staging/repack-scratch) must fit the scratchpad
+        // regardless of --num-warps.
         if (MLP_SMEM_TOTAL_BYTES > SimConfig{}.shared_mem_size_words * 4u) {
             throw std::runtime_error("mlp_forward SMEM map (" +
                                      std::to_string(MLP_SMEM_TOTAL_BYTES) +

@@ -1,12 +1,9 @@
-// Adversarial tests for the WritebackArbiter's NEW dual-LDST-source pick
-// (post shared-memory landing).
+// Adversarial tests for the WritebackArbiter's dual-LDST-source pick.
 //
 // Spec oracle: resources/gpu_architectural_spec.md §4.7 (3-tier writeback
-// arbitration, generalized stall) and the implementation plan
-// project-plans/i-want-to-plan-vectorized-treasure.md "Highest-risk areas:
-// Writeback arbiter two-LDST-source handling".
+// arbitration, generalized stall).
 //
-// New invariant: at most ONE LDST source retires per cycle. When more than one
+// Invariant: at most ONE LDST source retires per cycle. When more than one
 // LDST source presents a result the SAME cycle, a deterministic single-winner
 // pick (registration order) takes the first; the loser HOLDS its result
 // (consume_result() is a pure read for both LDST sources, so re-presenting
@@ -15,7 +12,7 @@
 // single remaining case: a load preempting a DUE reserved-slot writeback
 // (a fixed-latency unit OR a due divide).
 //
-// These tests bind to that invariant. Each would FAIL on the OLD last-wins
+// These tests bind to that invariant. Each would FAIL on a last-wins
 // scan or on an impl that asserts the writeback stall for LDST-vs-LDST.
 
 #include "catch.hpp"

@@ -1,8 +1,7 @@
 // ============================================================================
 // attention_decode_cc_bench.cpp — benchmark + verification harness for the C
 // (kernel_cc) `attention_decode` kernel: variable-T single-row decode attention
-// for ALL heads of one layer. Phase 2 of
-// project-plans/quietly-caching-heron.md.
+// for ALL heads of one layer.
 //
 // SYNTHETIC-ONLY, always-run CI. Deterministic random int8 Q/K/V (Q from a
 // synthetic qkv row, K/V from a synthetic KV cache in the PINNED TILE-MAJOR
@@ -18,19 +17,18 @@
 // (2 heads), each in the single-stream and the AD_BATCHED arm — over a matrix of
 // T_cur values and warp counts (default 8 + adversarial 3).
 //
-// RUNTIME KV DEPTH (project-plans/firmly-braiding-finch.md P5). The kernel no
-// longer carries a compile-time depth: the per-head KV tile-run stride and the
-// per-warp score/P DRAM rows arrive as params words, so the T_cur sweep runs
-// 1, 33, 65, 96, 512 and 1024 — the last being the wpe context ceiling and 10.7x
-// the old SMEM-imposed 96. Each point sizes its cache for t_max = the 16-granular
-// pad of ITS OWN T_cur (which is what a real harness does, and which also varies
-// the runtime head stride from point to point instead of pinning it once), and the
+// RUNTIME KV DEPTH. The per-head KV tile-run stride and the per-warp score/P
+// DRAM rows arrive as params words (not compile-time constants), so the T_cur
+// sweep runs 1, 33, 65, 96, 512 and 1024 — the last being the wpe context
+// ceiling. Each point sizes its cache for t_max = the 16-granular pad of ITS
+// OWN T_cur (which is what a real harness does, and which also varies the
+// runtime head stride from point to point instead of pinning it once), and the
 // device map is bump-allocated at run time from those sizes.
 //
-// BATCHED ARM (project-plans/widely-weaving-wren.md § Phase 2). The batched ELF
-// covers one layer x all heads x all B lockstep decode streams in ONE launch
-// over a FLATTENED (head, stream) work space; B is a runtime params word, so the
-// bench sweeps n_stream in {1,2,3} against the SAME ELF. Each stream gets its own
+// BATCHED ARM. The batched ELF covers one layer x all heads x all B lockstep
+// decode streams in ONE launch over a FLATTENED (head, stream) work space; B
+// is a runtime params word, so the bench sweeps n_stream in {1,2,3} against
+// the SAME ELF. Each stream gets its own
 // deterministic Q/K/V (the stream index enters the seed) and its own golden ctx
 // row, so a stream-addressing mistake cannot pass. n_stream = 3 is deliberately
 // a count whose flattened work space does not divide the warp count (12x3 = 36
@@ -110,17 +108,17 @@ static_assert(AD_T_CEILING == GPT2_DECODE_T_CEILING,
 
 // Batched sweep upper bound on the stream count. The TENSOR arm is the reason
 // this reaches the full B = 16 design point: it must be gated at every batch
-// size, and — per the P6-revision finding — at batch sizes > 1 with DISTINCT
-// per-stream caches, which is the configuration that catches an operand shape
-// that silently mixes one stream's K into another stream's scores.
+// size, and at batch sizes > 1 with DISTINCT per-stream caches, which is the
+// configuration that catches an operand shape that silently mixes one
+// stream's K into another stream's scores.
 constexpr uint32_t kMaxStreams = GPT2_DECODE_MAX_STREAMS;
 
 // One point's device map, bump-allocated at run time because every region's size
 // depends on the point's cache depth (12 heads x 1024 positions x 64 = 786,432 B
-// per K block per stream, vs 73,728 at the old fixed 96). The default 64 MB
-// config's kernel .data/stacks are pinned to [0x03F00000, 0x04000000), so the
-// arena runs from 1 MB up to that mark. Both arms share the map; the
-// single-stream arm simply uses stream 0's regions.
+// per K block per stream). The default 64 MB config's kernel .data/stacks are
+// pinned to [0x03F00000, 0x04000000), so the arena runs from 1 MB up to that
+// mark. Both arms share the map; the single-stream arm simply uses stream 0's
+// regions.
 struct PointMap {
     uint32_t qkv, k, v, kt, ctx, params, cxm, ad_scratch, ad_row_stride, end;
 };
@@ -170,9 +168,11 @@ struct Options {
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path;
     // Default matrix; overridable for focused runs.
-    // 1/33/65 are non-multiples of the 32-wide strided-t chunk; 96 is the study
-    // schedule's depth (the old compile-time ceiling); 512 and 1024 are the
-    // runtime-depth points, 1024 being the wpe context ceiling (AD_T_CEILING).
+    // 1/33/65 are non-multiples of the 32-wide strided-t chunk; 96 is the
+    // study-schedule depth (GPT2_DECODE_T_MAX), a boundary regression point;
+    // 512 and 1024 are deep points exercising the runtime-depth path, 1024
+    // being the wpe
+    // context ceiling (AD_T_CEILING).
     // 103 is the ragged >96 point the tensor arm's t-tile padding must survive
     // (7 t-tiles, so a 1-t-tile tail group whose HI half is entirely padded).
     std::vector<uint32_t> t_curs = {1u, 33u, 65u, 96u, 103u, 512u, 1024u};

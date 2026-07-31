@@ -1,21 +1,20 @@
 # C (kernel_cc) attention_decode kernel: variable-T single-row decode attention
-# for ALL heads of one layer (head_dim=64) -- Phase 2 of
-# project-plans/quietly-caching-heron.md. Q from the step's qkv row, K/V from the
-# PINNED tile-major KV cache (gpt2_decode_layout.h). Bit-identical to the last-row
-# slice of tools/gpt2_model.py `_attention_fixed` at grown length T_cur. The cache
-# DEPTH is fully runtime since project-plans/firmly-braiding-finch.md P5 (params-word
-# strides + DRAM score/P scratch), so there is no depth axis in the build matrix --
-# T_cur is swept by the bench up to the wpe context extent 1024.
+# for ALL heads of one layer (head_dim=64). Q from the step's qkv row, K/V from
+# the PINNED tile-major KV cache (gpt2_decode_layout.h). Bit-identical to the
+# last-row slice of tools/gpt2_model.py `_attention_fixed` at grown length
+# T_cur. The cache DEPTH is fully runtime (params-word strides + DRAM score/P
+# scratch), so there is no depth axis in the build matrix -- T_cur is swept by
+# the bench up to the wpe context extent 1024.
 #
 # FOUR ELFs from one source, two config axes x two arms:
 #   head count  -- the real GPT-2 config (AD_N_HEAD=12, the default) and the
 #                  synthetic-small CI config (AD_N_HEAD=2 via a DEFINES override
 #                  of the #ifndef-guarded head-count macro);
-#   arm         -- the single-stream default and the AD_BATCHED build (one launch
-#                  = one layer x all heads x all B lockstep decode streams over a
-#                  FLATTENED (head, stream) work space;
-#                  project-plans/widely-weaving-wren.md Phase 2). B is a RUNTIME
-#                  params word, so ONE batched ELF per head count serves every B.
+#   arm         -- the single-stream default and the AD_BATCHED build (one
+#                  launch = one layer x all heads x all B lockstep decode
+#                  streams over a FLATTENED (head, stream) work space). B is a
+#                  RUNTIME params word, so ONE batched ELF per head count
+#                  serves every B.
 # All four share attention_decode_params.h.
 #
 # INCLUDES: attention_decode_params.h (this dir) is shared by kernel + bench;
@@ -40,11 +39,11 @@ add_gpu_kernel(attention_decode_batch_synth_cc_kernel
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     DEFINES AD_BATCHED=1 AD_N_HEAD=2u
     SOURCES ${_ad_examples}/attention_decode_kernel.c)
-# TENSOR arm (project-plans/firmly-braiding-finch.md § "P6 revision"): same
-# per-(head, stream) unit and same flattened wave sweep as AD_BATCHED, with both
-# matmuls on TMMA in M-padded form. Streams the Kt MIRROR block (params word
-# AD_PARAM_KT_BASE) for S = q.Kt and the native V block for ctx = p.V. B is a
-# runtime params word here too, so one ELF per head count serves every B.
+# TENSOR arm: same per-(head, stream) unit and same flattened wave sweep as
+# AD_BATCHED, with both matmuls on TMMA in M-padded form. Streams the Kt
+# MIRROR block (params word AD_PARAM_KT_BASE) for S = q.Kt and the native V
+# block for ctx = p.V. B is a runtime params word here too, so one ELF per
+# head count serves every B.
 add_gpu_kernel(attention_decode_tensor_cc_kernel
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     DEFINES AD_TENSOR=1

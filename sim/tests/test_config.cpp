@@ -175,7 +175,8 @@ TEST_CASE("SimConfig::apply_cli_overrides ignores backend-owned flags",
     // Backend-parsed flags (--trace-file, --lookup-table, --max-cycles in
     // perf_sim_backend) share argv with the config parser. Unknown keys with
     // non-numeric values must be skipped, not hijacked into the numeric
-    // parser (which used to throw std::invalid_argument on --trace-file).
+    // parser -- forcing a value like --trace-file's through it would throw
+    // std::invalid_argument.
     Argv av({
         "prog",
         "--trace-file=/tmp/out.json",
@@ -240,9 +241,9 @@ TEST_CASE("SimConfig::validate rejects num_sfu_lanes that does not divide WARP_S
 TEST_CASE("SimConfig: divergence_stack_depth is parsed from JSON, not just "
           "the CLI",
           "[config]") {
-    // Regression: the key was accepted (and validated) via
-    // apply_cli_overrides but missing from from_json's key table, so a JSON
-    // config setting it was silently ignored.
+    // Guards against divergence_stack_depth being parsed by
+    // apply_cli_overrides but absent from from_json's key table, which would
+    // silently ignore a JSON config that sets it.
     const std::string path = write_temp_json(R"({
         "divergence_stack_depth": 7,
         "num_warps": 2

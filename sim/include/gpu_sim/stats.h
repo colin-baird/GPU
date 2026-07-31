@@ -374,8 +374,8 @@ struct Stats {
     // the port. The due writeback is either a fixed-latency unit (ALU/MUL/
     // SFU) or a divide whose reserved slot is this cycle (a due divide
     // counts as a reserved fixed writeback now). This is the ONLY remaining
-    // writeback-stall source — a divide finishing alongside a fixed retire no
-    // longer preempts (it buffers in its completion FIFO instead).
+    // writeback-stall source — a divide finishing alongside a fixed retire
+    // does not preempt; it buffers in its completion FIFO instead.
     uint64_t fixed_writeback_preempted_cycles = 0;
     // Divides that drained from the completion FIFO into an otherwise-idle
     // writeback cycle BEFORE their reserved slot (the early-exit latency win).

@@ -1,11 +1,11 @@
 #pragma once
 
 // Shared RV32IM (+ custom-extension) instruction encoders for the simulator
-// unit tests. These were previously copy-pasted, verbatim and bit-for-bit
-// identical, across ~two dozen test translation units; this header is the
-// single source of truth. All helpers are `inline` free functions in namespace
-// `gpu_sim`, so every test TU that already does `using namespace gpu_sim;`
-// picks them up unqualified with no per-file using-directive.
+// unit tests: the single source of truth, avoiding bit-for-bit duplicate
+// definitions across ~two dozen test translation units. All helpers are
+// `inline` free functions in namespace `gpu_sim`, so every test TU that
+// already does `using namespace gpu_sim;` picks them up unqualified with no
+// per-file using-directive.
 //
 // Scope note: only encoders that are genuinely identical everywhere they
 // appear live here. `u_type` / `LUI` are deliberately NOT here — two divergent

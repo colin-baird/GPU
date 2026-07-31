@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SFU accuracy model and table generator (plan: warmly-saturating-otter).
+"""SFU accuracy model and table generator.
 
 Bit-exact Python model of the proposed piecewise-linear (PWL) SFU datapath:
 

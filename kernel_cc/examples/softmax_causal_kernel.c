@@ -1,13 +1,13 @@
 /* ============================================================================
  * softmax_causal_kernel.c — in-kernel CAUSAL softmax epilog for GPT-2 attention
- * (kernel_cc frontend), Phase 2b of project-plans/precious-tumbling-melody.md.
+ * (kernel_cc frontend).
  *
  * Consumes an int32 score matrix of `t_len` rows at row stride `t_pad_n` (both
  * RUNTIME) and emits, per row i, max-scaled int8 P (masked entries zero) plus an
  * int32 row denominator. Bit-identical to the softmax steps of
  * tools/gpt2_model.py `_attention_fixed` (masked / rowmax / delta / u / e / p_q /
  * den) at any t_len. The P·V + RECIP_NORM normalization is
- * deliberately NOT here — it is Phase 2c's attention-kernel epilog, which
+ * deliberately NOT here — it is a separate attention-kernel epilog that
  * consumes this P/den pair. See softmax_causal_params.h for the full math and
  * the constant derivations.
  *
@@ -15,10 +15,10 @@
  * the high bits of arg4 — see softmax_causal_params.h), so one ELF covers every
  * shape whose row count and row stride are multiples of the warp width. The row
  * stride is separate from the row count because the decomposed prefill-attention
- * path (project-plans/firmly-braiding-finch.md Phase 3) pads the score matrix's
- * COLUMN dimension to 128 for the wspec S matmul while the causal length stays
- * the real T. Padded columns j >= t_len satisfy j > i for every processed row i,
- * so the existing causal predicate masks them with no extra code: they seed
+ * path pads the score matrix's COLUMN dimension to 128 for the wspec S matmul
+ * while the causal length stays the real T. Padded columns j >= t_len satisfy
+ * j > i for every processed row i, so the existing causal predicate masks them
+ * with no extra code: they seed
  * INT32_MIN into the max tree and store p = 0 — which is exactly what makes the
  * K-padded P.V matmul that consumes P exact. ONE row per warp
  * per wave; warps

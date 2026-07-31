@@ -3,8 +3,7 @@
  * bench (host, C++) and kernel (kernel_cc, C). Plain macros only (no
  * enums/templates) so this header compiles unmodified under both -std=gnu11
  * (kernel_cc/AddGpuKernel.cmake) and -std=c++17 (the bench) — kept in one place
- * so the two sides cannot drift (mirrors mlp_forward_params.h /
- * calmly-chaining-crane.md design decision 5).
+ * so the two sides cannot drift (mirrors mlp_forward_params.h).
  *
  * Kernel: `layernorm_full` — mean-subtracted LayerNorm with per-channel gamma/
  * beta fold, int16 in / int8 out. Reproduces tools/gpt2_model.py `_ln_apply`
@@ -51,8 +50,8 @@
 
 /* ---- Dims (fixed at compile time) ---------------------------------------- */
 /* LN_DMODEL / LN_CHUNKS default to GPT-2 d_model=768 but are #ifndef-overridable
- * via add_gpu_kernel DEFINES so a smaller CI config (e.g. the Phase-4 synthetic
- * prefill at d_model=128, LN_CHUNKS=4) can build a re-dimensioned variant ELF
+ * via add_gpu_kernel DEFINES so a smaller CI config (e.g. a synthetic prefill
+ * config at d_model=128, LN_CHUNKS=4) can build a re-dimensioned variant ELF
  * from this same source. The default build is byte-for-byte unchanged; the
  * LN_LANES*LN_CHUNKS==LN_DMODEL assert below still pins the tiling. */
 #ifndef LN_DMODEL

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Spill-interleave pass over RISC-V gcc `-S` output (kernel_cc kernels).
 
-See `project-plans/spill-interleave-pass.md` for the full design. This is a
-textual, stdlib-only pass over the assembly gcc emits for kernel_cc kernels
-(gcc 13.2, `-march=rv32im_zicsr -mabi=ilp32`, the `AddGpuKernel.cmake` flag
-set plus `-fno-jump-tables -fno-optimize-sibling-calls`). It runs BETWEEN the
-compile and the divergence pass:
+This is a textual, stdlib-only pass over the assembly gcc emits for kernel_cc
+kernels (gcc 13.2, `-march=rv32im_zicsr -mabi=ilp32`, the `AddGpuKernel.cmake`
+flag set plus `-fno-jump-tables -fno-optimize-sibling-calls`). It runs BETWEEN
+the compile and the divergence pass:
 
     compile -S  ->  spill_interleave_pass.py  ->  divergence_pass.py  ->  as/ld
 

@@ -1396,8 +1396,8 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     }
     // TENSOR has no result_entry()/writeback-buffer analog -- it is
     // off-arbiter and never presents a WRITEBACK_WAIT snapshot (spec sec
-    // 4.6.1, 4.7). Its own busy/stream state is not yet surfaced on a
-    // dedicated hardware trace track (full trace polish is a later phase).
+    // 4.6.1, 4.7). Its own busy/stream state is not surfaced on a dedicated
+    // hardware trace track.
     if (const auto* wb = div_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);

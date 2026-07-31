@@ -1,10 +1,9 @@
 // ============================================================================
 // gpt2_decode_batch.h — the BATCHED LOCKSTEP decode-step launch routine for the
-// GPT-2 autoregressive-decode benches (project-plans/widely-weaving-wren.md
-// § Phase 1). run_decode_step_batched() advances B independent token streams by
-// one position each, in one pass of the same fine-grained host launch chain the
-// single-stream routine drives (gpt2_decode_step.h, which now DELEGATES here at
-// B=1 so the two cannot drift).
+// GPT-2 autoregressive-decode benches. run_decode_step_batched() advances B
+// independent token streams by one position each, in one pass of the same
+// fine-grained host launch chain the single-stream routine drives
+// (gpt2_decode_step.h, which DELEGATES here at B=1 so the two cannot drift).
 //
 // WHY THIS EXISTS. Post-MT16 every decode matmul already computes 16 A rows and
 // discards 15: the five per-step matmul launches (four projections + lm_head)
@@ -18,12 +17,12 @@
 // position: one t_prev / t_cur pair drives the whole batch. Consequences the
 // implementation relies on:
 //   * `attn_params` / `rq_params` stay SINGLE SHARED blocks — their contents are
-//     per-LAYER constants, identical across streams under lockstep. (This is the
-//     one place continuous/ragged batching would break, hence its non-goal
-//     status in the plan's § Non-goals.)
+//     per-LAYER constants, identical across streams under lockstep. (This is
+//     the one place continuous/ragged batching would break, which is why
+//     continuous/ragged batching is out of scope.)
 //   * `attention_decode` takes one T_cur for every stream, so neither attention
-//     arm needs a per-stream length. The v1 LOOPED arm is B sequential launches,
-//     one per stream, of the unmodified single-stream kernel; the Phase-2
+//     arm needs a per-stream length. The LOOPED arm is B sequential launches,
+//     one per stream, of the unmodified single-stream kernel; the
 //     BATCHED arm is ONE launch of the AD_BATCHED build covering the flattened
 //     (head, stream) work space. See BatchElfs for the A/B selection.
 //
@@ -214,9 +213,9 @@ struct DecodeModel {
     uint32_t lnf_mln, lnf_bq, lnf_s, lnf_eps;   // ln_f constants (DRAM bases/scalars)
     uint32_t C, QKV_N, FF, vocab_pad, vocab_true, n_head, hd, t_max;
     uint32_t kv_base;           // pinned KV cache base of STREAM 0
-    // attention_decode's per-warp score/P DRAM scratch (runtime KV depth;
-    // project-plans/firmly-braiding-finch.md P5). `ad_scratch` is the region base
-    // -- warp w's score row is ad_scratch + w*ad_row_stride and its P row
+    // attention_decode's per-warp score/P DRAM scratch (runtime KV depth).
+    // `ad_scratch` is the region base -- warp w's score row is
+    // ad_scratch + w*ad_row_stride and its P row
     // ad_scratch + (GPT2_AD_MAX_WARPS + w)*ad_row_stride. Sized/placed by the
     // caller through gpt2_ad_scratch_base / gpt2_ad_row_stride so one helper pair
     // serves the pinned real map and the synth bump arena alike.
@@ -224,9 +223,9 @@ struct DecodeModel {
 };
 
 // ---- ELF bundles -------------------------------------------------------------
-// The four elementwise kernel builds. Their ROW COUNT is a runtime launch value
-// (project-plans/firmly-braiding-finch.md Phase 1), so one set covers every B —
-// only the WIDTH still picks a build. requant needs no width variant either: its
+// The four elementwise kernel builds. Their ROW COUNT is a runtime launch
+// value, so one set covers every B — only the WIDTH still picks a build.
+// requant needs no width variant either: its
 // column count is a runtime kernel arg, so the real-width ELFs serve the
 // synthetic width too.
 struct RowElfs {
@@ -245,8 +244,8 @@ struct BatchElfs {
     std::string matmul_mt16;  // MM_MT16 narrow-M build (4-warp launches, M padded
                               // to 16). Empty -> classic `matmul` path.
     std::string attn_decode;  // attention_decode (all heads, one layer, one stream)
-    // ATTENTION ARM (project-plans/widely-weaving-wren.md § Phase 2). The looped
-    // arm above issues B sequential per-stream launches; the AD_BATCHED build
+    // ATTENTION ARM. The looped arm above issues B sequential per-stream
+    // launches; the AD_BATCHED build
     // covers all heads x all streams in ONE launch over a flattened (head,
     // stream) work space. Outputs are bit-identical by construction — the
     // per-(head, stream) math is the same source — so the two are an A/B pair,
@@ -254,13 +253,13 @@ struct BatchElfs {
     // Empty ELF or batched_attn == false -> the looped arm.
     std::string attn_decode_batched;
     bool batched_attn = false;
-    // TENSOR ARM (project-plans/firmly-braiding-finch.md § "P6 revision"). Same
-    // one-launch flattened (head, stream) sweep as the batched arm, with both
-    // matmuls on TMMA in M-padded per-(head, stream) form, streaming the Kt
-    // mirror for S = q.Kt. Bit-identical by construction (TMMA reassociates an
-    // exact integer sum), so it is an A/B partner of the other two arms, NOT a
-    // new golden. It is THE DEFAULT since P7: the crossover sweep found none --
-    // the arm wins at every measured T_cur (1..512) and warp count (1/2/4/8) at
+    // TENSOR ARM. Same one-launch flattened (head, stream) sweep as the
+    // batched arm, with both matmuls on TMMA in M-padded per-(head, stream)
+    // form, streaming the Kt mirror for S = q.Kt. Bit-identical by
+    // construction (TMMA reassociates an exact integer sum), so it is an A/B
+    // partner of the other two arms, NOT a new golden. It is THE DEFAULT: the
+    // crossover sweep found none -- the arm wins at every measured T_cur
+    // (1..512) and warp count (1/2/4/8) at
     // both B = 1 and B = 16, its footprint is flat in T, and its only structural
     // requirement (the Kt mirror) is always present. Selection keys on T, not B
     // (the 16x M-padding waste is batch-independent); with no crossover the rule
@@ -299,11 +298,10 @@ struct StreamTrace {
 // [Q(C)|K(C)|V(C)]; head h's K at cols C+64h, V at cols 2C+64h. `kv_base` is the
 // STREAM's cache base (gpt2_kv_stream_base), not the batch base.
 //
-// TILE-MAJOR APPEND (project-plans/firmly-braiding-finch.md P2): position t of
-// one head is no longer a contiguous head_dim row — it is head_dim/16 chunks of
-// 16 bytes, one per d-tile, at stride 256 within the head's tile run, each
-// landing on the §2.2-swizzled row of its tile. Same byte count, four short
-// runs instead of one.
+// TILE-MAJOR APPEND: position t of one head is not a contiguous head_dim row
+// — it is head_dim/16 chunks of 16 bytes, one per d-tile, at stride 256
+// within the head's tile run, each landing on the §2.2-swizzled row of its
+// tile. Same byte count, four short runs instead of one.
 inline void append_kv_row(FlatMemory& mem, uint32_t qkv_row, uint32_t kv_base,
                           uint32_t layer, uint32_t t, uint32_t n_head,
                           uint32_t head_dim, uint32_t C, uint32_t t_max) {
@@ -413,11 +411,12 @@ inline std::vector<uint32_t> run_decode_step_batched(
         mem.write32(b.attn_params + AD_PARAM_CTX_STRIDE, C);       // int8 ctx row pitch
     }
     // RUNTIME-KV-DEPTH words [8..11], read by BOTH attention arms: the per-head
-    // tile-run size at this depth and the per-warp score/P DRAM rows that replaced
-    // the SMEM ones (project-plans/firmly-braiding-finch.md P5). Step-invariant,
-    // so written once here. Phase A writes t up to 32*ceil(T_cur/32)-1, which is
-    // exactly what gpt2_ad_row_stride(T_cur) sizes, so a row stride below it would
-    // let one warp scribble on the next warp's row -- refuse rather than corrupt.
+    // tile-run size at this depth and the per-warp score/P DRAM scratch rows
+    // (sized for runtime T_cur; SMEM holds only the fixed 32-word reduction
+    // rows). Step-invariant, so written once here. Phase A writes t up to
+    // 32*ceil(T_cur/32)-1, which is exactly what gpt2_ad_row_stride(T_cur)
+    // sizes, so a row stride below it would let one warp scribble on the next
+    // warp's row -- refuse rather than corrupt.
     if (M.ad_row_stride < gpt2_ad_row_stride(t_cur)) {
         throw std::invalid_argument(
             "run_decode_step_batched: the score/P scratch row stride (" +

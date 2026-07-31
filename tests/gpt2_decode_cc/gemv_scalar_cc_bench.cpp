@@ -1,6 +1,6 @@
 // ============================================================================
 // gemv_scalar_cc_bench.cpp — CI bench + projection-path measurement for the
-// M=1 (batch-1 decode) GEMV, Phase 2 of project-plans/quietly-caching-heron.md.
+// M=1 (batch-1 decode) GEMV.
 //
 // TWO MODES:
 //
@@ -10,7 +10,7 @@
 //     int32 matmul golden (written here, NOT tests/common/gpt2_stage_goldens.h).
 //     Asserts runtime divergence == 0 and reports the kernel instruction count.
 //
-//   MEASURE (--measure): the plan's Phase-2 projection-path decision data. For
+//   MEASURE (--measure): the projection-path decision data. For
 //     each of decode's five projection shapes at M=1 (qkv 768x2304, proj
 //     768x768, fc1 768x3072, fc2 3072x768, lm_head 768x50304) it runs BOTH
 //     candidate paths at 8 warps / fixed backend and prints a cycles table:

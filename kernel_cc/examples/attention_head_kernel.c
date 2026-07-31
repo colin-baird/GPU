@@ -1,15 +1,14 @@
 /* ============================================================================
- * attention_head_kernel.c — single-head causal attention (kernel_cc frontend),
- * Phase 2c of project-plans/precious-tumbling-melody.md. T=64, head_dim=64,
- * int8 Q/K/V read from DRAM, int8 context written to DRAM. Bit-identical to the
- * one-head slice of tools/gpt2_model.py `_attention_fixed`.
+ * attention_head_kernel.c — single-head causal attention (kernel_cc frontend).
+ * T=64, head_dim=64, int8 Q/K/V read from DRAM, int8 context written to DRAM.
+ * Bit-identical to the one-head slice of tools/gpt2_model.py `_attention_fixed`.
  *
  * See attention_head_params.h for the full pipeline, args, SMEM/TMEM budget,
- * and the K-transpose bank-conflict note (pause point #1). Summary:
+ * and the K-transpose bank-conflict note. Summary:
  *
  *   1. stage Q  -> SMEM A-tile layout                (plain strided word copy)
  *   2. stage K  -> SMEM B-tile layout WITH TRANSPOSE (B = K^T; per-lane
- *      computed-address SHST scatter — pause point #1); ATTN_NO_TRANSPOSE
+ *      computed-address SHST scatter); ATTN_NO_TRANSPOSE
  *      stages it V-style (no transpose) for the ablation measurement.
  *   3. stage V  -> SMEM B-tile layout                (plain strided word copy)
  *   -- BARRIER --   [ATTN_STAGE_ONLY exits here]
@@ -225,13 +224,15 @@ GPU_INLINE void attn_stage_b_flat(uint32_t src_base, uint32_t smem_off,
 }
 
 #if !ATTN_NO_TRANSPOSE
-/* Stage K into B-tile layout WITH TRANSPOSE (B = K^T): pause point #1.
+/* Stage K into B-tile layout WITH TRANSPOSE (B = K^T).
  * tile(band,kt,half)[k_local][j_local] = K[band*32+half*16+j_local][kt*16+k_local].
  * Per-lane computed-address SHST scatter: lane -> (k_local=lane&15, j-half=
  * lane>>4) writes 2 transposed words; each word gathers 4 keys (stride-64 B in
  * K) at one dim column, so it is 4 byte-loads + pack. Consecutive tile rows
  * (k_local) are 16 B apart in the destination -> stride-16-B scatter (bank
- * conflicts; see attention_head_params.h). */
+ * conflicts; see attention_head_params.h). Measured premium over a
+ * non-transposed stage is ~1.8% of the full kernel and is entirely read-side
+ * (the extra byte-loads), not a hardware bottleneck at this T/head_dim. */
 GPU_INLINE void attn_stage_k_transpose(uint32_t k_base, uint32_t warp,
                                        uint32_t lane, uint32_t nw) {
     const uint32_t k_local = lane & 15u;

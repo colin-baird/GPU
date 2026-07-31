@@ -100,9 +100,9 @@ TEST_CASE("LoadGatherBuffer: a completed load to x0 is dropped without a writeba
 
     // commit() sees the buffer complete (filled_count == 32) AND dest_reg == 0,
     // so it drops the buffer in this same commit: the slot frees, nothing is
-    // presented to the writeback arbiter, and the drop is counted. (On the
-    // pre-change code this buffer would raise current_has_result() and occupy a
-    // writeback-port cycle.)
+    // presented to the writeback arbiter, and the drop is counted. (Without
+    // this check the buffer would incorrectly raise current_has_result() and
+    // occupy a writeback-port cycle.)
     file.commit();
     REQUIRE_FALSE(file.current_has_result());  // arbiter never sees it
     REQUIRE_FALSE(file.buffer(0).busy);        // slot freed (dropped)
@@ -483,12 +483,12 @@ TEST_CASE("LoadGatherBuffer: FILL wins port over same-cycle HIT", "[gather_buffe
 }
 
 // ===========================================================================
-// Phase 3 warp-divergence tests: gather completion under a partial active
+// Warp-divergence tests: gather completion under a partial active
 // mask (spec §5.2.1 -- "completion is filled_count == popcount(expected_mask),
 // not filled_count == 32 ... a divergent load's inactive lanes are never
 // claimed a slot ... and so correctly never block completion"). This is the
-// "divergent load never hangs" regression: pre-Phase-3 code compared
-// filled_count against WARP_SIZE unconditionally, so a load claimed under a
+// "divergent load never hangs" regression: if completion were compared
+// against WARP_SIZE instead of popcount(expected_mask), a load claimed under a
 // partial mask (whose inactive lanes never receive a fill) would stay
 // incomplete forever.
 // ===========================================================================
@@ -525,9 +525,9 @@ TEST_CASE("LoadGatherBuffer: a load claimed under a partial mask retires at "
 
     REQUIRE(file.buffer(0).expected_mask == mask);
     // The regression: filled_count == popcount(mask) == 8, NOT 32, so
-    // completion must fire now. A revert to the pre-fix filled_count==
-    // WARP_SIZE check would leave current_has_result() false forever, since
-    // no more lanes will ever be written for this load.
+    // completion must fire now. A filled_count == WARP_SIZE check would leave
+    // current_has_result() false forever, since no more lanes will ever be
+    // written for this load.
     REQUIRE(file.buffer(0).filled_count == 8);
     REQUIRE(file.current_has_result());
 

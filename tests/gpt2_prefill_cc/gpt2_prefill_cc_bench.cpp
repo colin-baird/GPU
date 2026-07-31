@@ -1,8 +1,7 @@
 // ============================================================================
-// gpt2_prefill_cc_bench.cpp — GPT-2 124M full prefill, Phase 4 (the deliverable)
-// of project-plans/precious-tumbling-melody.md. Chains all 12 transformer
-// blocks + ln_f + lm_head as fine-grained host launches via the launch
-// sequencer, generalizing the Phase-3 gpt2_block chain over a runtime layer
+// gpt2_prefill_cc_bench.cpp — GPT-2 124M full prefill. Chains all 12
+// transformer blocks + ln_f + lm_head as fine-grained host launches via the
+// launch sequencer, generalizing the gpt2_block chain over a runtime layer
 // loop (per-layer constants from the h0..h11 manifest macros via
 // gpt2_layer_consts.h).
 //
@@ -16,14 +15,13 @@
 //     the float model's top-1). Per-layer gating vs the blkL goldens; per-layer
 //     cycle table + stage-class breakdown + tokens/s at 150 MHz.
 //
-//     ARBITRARY PROMPT LENGTH (--prompt-file=<ids.bin>;
-//     project-plans/firmly-braiding-finch.md Phase 4): any prompt of
+//     ARBITRARY PROMPT LENGTH (--prompt-file=<ids.bin>): any prompt of
 //     T in [1, kMaxSeqLen=1024] ids runs the same chain. T pads to a 64-granular
 //     T_padM for the matmul M contract and (in the decomposed attention arm) to a
 //     128-granular T_padN for the score columns; the runtime PrefillLayout is
 //     sized from those and checked against the fixed 512 MiB map. The committed
 //     per-stage goldens exist only for the 64-token study prompt, so an arbitrary
-//     prompt is gated against the Phase-0 fixed-point model instead:
+//     prompt is gated against the fixed-point reference model instead:
 //     --ref-logits=<file> (int32[vocab_true] last-token logits row, written by
 //     `tools/gpt2_model.py gen-ref --logits-out`) and --expect-first=<id> (the
 //     reference's argmax). tools/gpt2_prefill_ref.py drives the whole gate.
@@ -176,7 +174,8 @@ PrefillArgs extract_prefill_args(int& argc, char* argv[]) {
 namespace {
 
 // ============================================================================
-// REAL MODE — full 12-layer GPT-2 124M prefill, bit-exact to the Phase-0 model.
+// REAL MODE — full 12-layer GPT-2 124M prefill, bit-exact to the fixed-point
+// reference model.
 // ============================================================================
 int run_real(const Options& opt, const PrefillArgs& ga) {
     using namespace gpt2_prefill;
@@ -415,9 +414,10 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
     // 4-warp override is deliberate: at 8 warps MT16 is a 2x4 grid (M=32), and
     // post-copy-engine this stage is ARRAY-bound on padded rows (~235 of 256
     // MACs/cyc), so halving padded M nearly halves the stage (measured
-    // 5,263,981 -> 2,666,322 cycles standalone at this shape). The old
-    // "M=16 gains ~nothing" verdict (keenly-fusing-swift finding #2) predates
-    // the engine, when B-staging at ~4.9 B/cyc was the wall.
+    // 5,263,981 -> 2,666,322 cycles standalone at this shape). This gain
+    // depends on the stage being array-bound: without the copy engine,
+    // B-staging at ~4.9 B/cyc would be the wall and a narrower M would gain
+    // ~nothing.
     // The launch covers a WINDOW of ln_f rows ending at the last real token, so
     // its M is independent of the prompt length: 16 rows on the narrow-M build,
     // else kLmRows (64). Every window row is a real token row when T >= lm_m; for

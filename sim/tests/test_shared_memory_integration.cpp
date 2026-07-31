@@ -1,7 +1,6 @@
-// Integration kernels for shared memory (scratchpad) — the four "full
-// TimingModel, assembled into instruction memory" tests called out in
-// project-plans/i-want-to-plan-vectorized-treasure.md "Verification:
-// Integration kernels".
+// Integration kernels for shared memory (scratchpad): four tests that
+// assemble kernels into instruction memory and run the full TimingModel
+// end-to-end.
 //
 // Spec oracles:
 //   * gpu_architectural_spec.md §2.4 (Shared Memory Access: encoding, word-only,
@@ -269,8 +268,8 @@ TEST_CASE("Shared memory integration: cross-warp visibility (per-SM scope)",
 // ---------------------------------------------------------------------------
 // Test 3: conflict latency end-to-end.
 //
-// Spec claim (§5.7 + plan "Bank-conflict model"): the unit serializes a
-// warp's word accesses at `max distinct words per bank` cycles, so a 32-way
+// Spec claim (§5.7): the unit serializes a warp's word accesses at
+// `max distinct words per bank` cycles, so a 32-way
 // conflict pays (WARP_SIZE - 1) extra cycles per access vs the conflict-free
 // baseline.
 //

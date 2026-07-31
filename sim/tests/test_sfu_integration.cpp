@@ -1,4 +1,4 @@
-// Full-pipeline integration tests for the SFU rework (spec sec 2.3), phase E.
+// Full-pipeline integration tests for the SFU rework (spec sec 2.3).
 //
 // test_sfu.cpp exercises sfu_evaluate()/the decoder in isolation; test_sfu_
 // timing.cpp exercises SfuUnit with hand-built DispatchInput, bypassing

@@ -3,7 +3,7 @@
 // Covers spec §5.3.1 (Same-line merging, Secondary MSHR wake path, Line
 // pinning), §5.3.2 (write-buffer cross-ref), and §5.4 (RAW correctness).
 //
-// These tests target the post-fix implementation where `complete_fill` defers
+// These tests target the implementation where `complete_fill` defers
 // when the target set is pinned with a different tag.
 
 #include "catch.hpp"
@@ -139,7 +139,7 @@ TEST_CASE("MSHR merging: load secondary behind store-miss primary serializes (RA
     REQUIRE(f.cache.current_last_fill_event().valid);
     REQUIRE(f.cache.current_last_fill_event().is_store == true);
     REQUIRE(f.cache.current_last_fill_event().chain_length_at_fill == 2);
-    // registered-mshr-write-buffer: the primary's MSHR free lands in
+    // The primary's MSHR free lands in
     // next_entries_, so within the fill cycle drain_secondary_chain_head
     // still sees the primary valid in current_entries_ and treats the
     // secondary as non-head. The secondary therefore drains the FOLLOWING
@@ -201,7 +201,7 @@ TEST_CASE("MSHR merging: FIFO chain store-load-store drains in program order",
     // Store primary pushes one wb entry.
     REQUIRE(f.cache.write_buffer_size() == wb_before + 1);
 
-    // Cycle N+1: registered-mshr-write-buffer — drain_secondary_chain_head
+    // Cycle N+1: drain_secondary_chain_head
     // treats B as the chain head only once the primary A's free is committed,
     // so the load secondary B drains the cycle AFTER the primary fill.
     f.cache.evaluate();
@@ -226,7 +226,7 @@ TEST_CASE("MSHR merging: FIFO chain store-load-store drains in program order",
     REQUIRE(f.cache.active_mshr_count() == 0);
     f.gather_file.commit();
 
-    // Plan 2 (write-ack pinning): store A's fill and store C's drain each
+    // Write-ack pinning: store A's fill and store C's drain each
     // queued a write-through for line 0, so set 0 stays write-ack-pinned
     // even after the chain pin clears. Drain those write-throughs and let
     // their write acks be consumed so the pin fully releases.
@@ -360,7 +360,7 @@ TEST_CASE("MSHR merging: different-tag miss into pinned set stalls LINE_PINNED",
 
 // ----------------------------------------------------------------------------
 // Case 5: In-flight primary fill vs. pinned line on same set.
-//         Post-fix regression test (complete_fill must DEFER).
+//         Regression test: complete_fill must DEFER.
 // ----------------------------------------------------------------------------
 TEST_CASE("MSHR merging: store-fill defers when target set pinned by other line",
           "[cache][mshr][merging][pinning][regression]") {
@@ -827,7 +827,7 @@ TEST_CASE("MSHR merging: same-warp RAW load timing respects primary fill latency
     REQUIRE(f.cache.current_last_fill_event().is_store);
     REQUIRE(f.cache.current_last_fill_event().chain_length_at_fill == 2);
 
-    // registered-mshr-write-buffer: the store primary's MSHR free lands in
+    // The store primary's MSHR free lands in
     // next_entries_, so the load secondary is treated as the chain head and
     // drains only the FOLLOWING cycle, once the free is committed.
     f.cache.evaluate();
@@ -1020,7 +1020,7 @@ TEST_CASE("MSHR merging: secondary-store drain WB-full stall unblocks via natura
     REQUIRE(f.cache.active_mshr_count() == 1);
     auto drains_before = f.stats.secondary_drain_cycles;
     f.gather_file.commit();
-    // Registered tag array: the pin installed by complete_fill this cycle
+    // The pin installed by complete_fill this cycle
     // is observable via pinned_line_count() (a current_tags_ reader) only
     // after commit() — end_cycle() flips next_tags_ → current_tags_.
     REQUIRE(f.cache.pinned_line_count() == 1);
@@ -1055,7 +1055,7 @@ TEST_CASE("MSHR merging: secondary-store drain WB-full stall unblocks via natura
     f.mem_if.commit();
     f.gather_file.commit();
     f.commit_mem_fifos();
-    // registered-mshr-write-buffer: the pop is applied now, so the freed slot
+    // The pop is applied now, so the freed slot
     // is observable.
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH - 1);     // one freed
 
@@ -1069,13 +1069,13 @@ TEST_CASE("MSHR merging: secondary-store drain WB-full stall unblocks via natura
     // completion -- we just assert it's within depth.
     REQUIRE(f.cache.write_buffer_size() <= WB_DEPTH);
     f.end_cycle();
-    // Registered tag array: drain_secondary_chain_head clears the pin into
+    // drain_secondary_chain_head clears the pin into
     // next_tags_; pinned_line_count() (current_tags_) sees it after commit.
     REQUIRE(f.cache.pinned_line_count() == 0); // pin cleared
 }
 
 // ----------------------------------------------------------------------------
-// Case 14: registered-mshr-write-buffer Part A — direct MSHRFile tests.
+// Case 14: Direct MSHRFile tests.
 //          The MSHR file is double-buffered: allocate/free mutate
 //          next_entries_, readers scan current_entries_, commit() flips.
 // ----------------------------------------------------------------------------

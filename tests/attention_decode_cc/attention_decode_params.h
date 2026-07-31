@@ -7,8 +7,8 @@
  * attention_head_params.h / softmax_causal_params.h).
  *
  * Kernel: `attention_decode` — variable-T single-row decode attention for ALL
- * heads of ONE layer (project-plans/quietly-caching-heron.md § Phase 2). For the
- * single new token (one query row) it computes, per head h:
+ * heads of ONE layer. For the single new token (one query row) it computes,
+ * per head h:
  *   scores[t] = q_h . K_h[t]   for t in [0, T_cur)   (scalar per-lane MACs)
  *   1-row variable-length softmax (max-scaled int8 P + int32 den; NO causal
  *   mask — every cached position is valid for the last row; the t < T_cur
@@ -23,15 +23,14 @@
  * int8 under the spec §2.2 XOR row swizzle; see gpt2_decode_layout.h) — this
  * kernel does NOT append the new token's K/V (that is a separate step).
  *
- * RUNTIME KV DEPTH (project-plans/firmly-braiding-finch.md P5). Nothing here is
- * sized by a compile-time T ceiling any more:
+ * RUNTIME KV DEPTH. Nothing here is sized by a compile-time T ceiling:
  *   * the only t_max-dependent KV stride — a head's tile-run size inside a K (or
  *     V) block — arrives as the params word AD_PARAM_HEAD_STRIDE (the host mirror
  *     is gpt2_kv_head_stride(head_dim, t_max)); every other address term is a
  *     function of t alone and needs no ceiling;
  *   * the per-warp SCORE and P rows live in DRAM SCRATCH (params words
  *     AD_PARAM_SCORE_BASE / AD_PARAM_P_BASE / AD_PARAM_ROW_STRIDE), not SMEM, so
- *     the 32 KB scratchpad no longer bounds T. SMEM keeps ONLY the 32-word
+ *     the 32 KB scratchpad does not bound T. SMEM keeps ONLY the 32-word
  *     per-warp reduction row. Score/P rows are per-WARP and read back by the SAME
  *     warp that wrote them (never cross-warp), so the eviction needs no extra
  *     barrier — the two existing barriers still cover exactly the reduction row;
@@ -46,9 +45,9 @@
  * (inactive slots store reduction seeds and cross every barrier — the 2a/2b
  * discipline). Two all-warp barriers per wave (rowmax tree, then den tree).
  *
- * BATCHED BUILD (-DAD_BATCHED, project-plans/widely-weaving-wren.md § Phase 2).
- * One launch covers all heads of ONE layer for ALL B lockstep decode streams.
- * The work space is FLATTENED, not nested: it is the n_head * n_stream set of
+ * BATCHED BUILD (-DAD_BATCHED). One launch covers all heads of ONE layer for
+ * ALL B lockstep decode streams. The work space is FLATTENED, not nested: it
+ * is the n_head * n_stream set of
  * (head, stream) units, swept over warps by the SAME uniform-wave rule
  * (num_waves = ceil(n_head*n_stream/num_warps); warp `warp` in wave w owns
  * unit = w*num_warps + warp). Flattening — rather than an outer stream loop
@@ -70,8 +69,8 @@
  *                   batched: STREAM 0's row; stream s at + s*ctx_stride
  *   arg4 params     int32 block (see AD_PARAM_* below)
  *   arg5 t_cur      uint32  number of cached positions (RUNTIME, warp-uniform).
- *                   Lockstep: ONE t_cur for every stream (ragged T_cur is a
- *                   plan non-goal).
+ *                   Lockstep: ONE t_cur for every stream (ragged T_cur is out
+ *                   of scope).
  *
  * PARAMS BLOCK (arg4 -> DRAM int32 words, uniform; read once):
  *   [0] score_m   int32   score requant multiplier M
@@ -110,8 +109,8 @@
 
 /* ---- TILE-MAJOR KV geometry (mirrors gpt2_decode_layout.h) ---------------- */
 /* The pinned cache is [head][t_tile][d_tile][16 t][16 d] int8 under the spec
- * §2.2 intra-tile XOR row swizzle (project-plans/firmly-braiding-finch.md P2),
- * so a head's K/V is a dense run of 256-B TMMA tiles. Everything the addressing
+ * §2.2 intra-tile XOR row swizzle, so a head's K/V is a dense run of 256-B
+ * TMMA tiles. Everything the addressing
  * needs is a function of t EXCEPT the per-head tile-run size, which depends on
  * the cache depth and therefore arrives as AD_PARAM_HEAD_STRIDE. The host mirror
  * of the whole scheme is gpt2_kv_chunk_offset(). */
@@ -120,7 +119,7 @@
 
 /* Compile-time head count. Real GPT-2 config is 12; the synthetic-small CI
  * config is 2. One source builds both via a DEFINES override with an #ifndef
- * guard (Phase-4 synthetic-variant precedent). */
+ * guard. */
 #ifndef AD_N_HEAD
 #define AD_N_HEAD     12u
 #endif
@@ -161,21 +160,19 @@
  * SMEM MAP (32,768 B budget). ONE per-warp region, indexed by warp id:
  *   red : 32 int32 per warp   (cross-lane max/sum reduction scratch)
  * At the default 8 warps: 128 B/warp * 8 = 1,024 B <= 32 KB, INDEPENDENT of the
- * cache depth. The score and P rows used to sit here too (T_MAX int32 each per
- * warp), which is exactly what capped T at 96; they now live in DRAM scratch
- * (AD_PARAM_SCORE_BASE / AD_PARAM_P_BASE / AD_PARAM_ROW_STRIDE) —
- * project-plans/firmly-braiding-finch.md P5, design in
- * project-plans/plainly-stretching-plover.md § "Decode attention, runtime T".
+ * cache depth. The score and P rows live in DRAM SCRATCH
+ * (AD_PARAM_SCORE_BASE / AD_PARAM_P_BASE / AD_PARAM_ROW_STRIDE), not SMEM;
+ * keeping them out of SMEM is what keeps this map's footprint independent of
+ * T (T_MAX-sized SMEM rows here would cap T at 96).
  * ------------------------------------------------------------------------- */
 #define AD_SMEM_RED_OFF        0u
 #define AD_SMEM_RED_PER_WARP   (AD_LANES * 4u)                 /* 128 B         */
 #define AD_SMEM_PEAK           (AD_SMEM_RED_OFF + AD_SMEM_RED_PER_WARP * 8u)
 
 /* ============================================================================
- * TENSOR ARM (-DAD_TENSOR) — project-plans/firmly-braiding-finch.md § "P6
- * revision (2026-07-30)". Same per-(head, stream) unit of work as the scalar
- * arms and the same flattened wave sweep as AD_BATCHED; the two matmuls move
- * onto TMMA in M-PADDED form:
+ * TENSOR ARM (-DAD_TENSOR). Same per-(head, stream) unit of work as the
+ * scalar arms and the same flattened wave sweep as AD_BATCHED; the two
+ * matmuls move onto TMMA in M-PADDED form:
  *
  *   S   = q . Kt   A = q padded to 16 rows (row 0 live), k-dim = d (4 k-tiles)
  *                  B = Kt tile (t_tile, d_tile) = B[k=d_local][j=t_local]
@@ -213,10 +210,11 @@
  *   1. ONE reusable 16-row TMEM S block per warp, re-zeroed and re-used per
  *      column group, instead of ceil(t_tiles/2) resident blocks. TMEM per warp
  *      is a flat 48 rows (16 S + 32 ctx) -> 384 of 512 at 8 warps, at ANY depth.
- *   2. TWO PASSES over t with the scores parked in the P5 DRAM SCRATCH between
- *      them (AD_PARAM_SCORE_BASE / AD_PARAM_ROW_STRIDE, reused verbatim; the P
- *      row is NOT used by this arm). Pass 1 computes every score and the lane
- *      max; pass 2 re-reads them, forms p, repacks P and issues the ctx TMMA one
+ *   2. TWO PASSES over t with the scores parked in the runtime-KV-depth DRAM
+ *      SCRATCH between them (AD_PARAM_SCORE_BASE / AD_PARAM_ROW_STRIDE, reused
+ *      verbatim; the P row is NOT used by this arm). Pass 1 computes every
+ *      score and the lane max; pass 2 re-reads them, forms p, repacks P and
+ *      issues the ctx TMMA one
  *      column group at a time -- so only TWO P tiles are ever live per warp
  *      instead of t_tiles of them.
  * Result: a flat 3,712 B of SMEM per warp, 29,696 B at 8 warps, independent of

@@ -114,14 +114,13 @@ uint64_t count_cycles_with_reason(const RunResult& r, uint32_t warp, WarpRestRea
 // instruction currently stuck at issue.
 //
 // This is the PC-based instrument used throughout this file to pin down
-// EXACTLY which instruction a stall gate is blocking, replacing an earlier
-// (broken) attempt to count OPERAND_COLLECT+TENSOR trace-snapshot events:
-// with the uniform single-cycle operand-collector gather (spec sec 4.3/4.4),
-// an accepted op produces its output in the SAME evaluate() that accepts it,
+// EXACTLY which instruction a stall gate is blocking. Counting
+// OPERAND_COLLECT+TENSOR trace-snapshot events would not work: with the
+// uniform single-cycle operand-collector gather (spec sec 4.3/4.4), an
+// accepted op produces its output in the SAME evaluate() that accepts it,
 // so the collector's busy_ flag never carries a committed-true value across
 // a tick boundary -- OPERAND_COLLECT literally never appears in a
-// post-commit snapshot, confirmed by cycle-by-cycle trace dumps while
-// developing this file. The per-warp architectural pc_ has no such gap: it
+// post-commit snapshot. The per-warp architectural pc_ has no such gap: it
 // only advances on a genuinely successful issue, so reading it while the
 // warp sits at a named rest_reason reliably identifies the blocked
 // instruction by address.

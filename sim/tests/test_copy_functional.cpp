@@ -2,7 +2,6 @@
 // surface: CPASYNC / CPSHAPE / CPWAIT (custom-2 funct3 0x4/0x5/0x6), the
 // per-warp copy shape register, the LINEAR and TILE destination address
 // functions, and the PANIC_COPY_DESC (0xB) descriptor-legality contract.
-// Written against project-plans/swiftly-ferrying-osprey.md § The ISA surface.
 //
 // Scope: FunctionalModel::execute() ONLY. The timing-model copy engine is
 // tested separately (test_copy_engine.cpp and peers), so nothing here runs a
@@ -76,8 +75,8 @@ void fill_global(FlatMemory& mem, uint32_t base, uint32_t bytes) {
     for (uint32_t i = 0; i < bytes; ++i) mem.write8(base + i, pattern(base + i));
 }
 
-// The TILE destination address, recomputed here from the plan's closed form
-// rather than by calling isa::copy_tile_dest_addr() -- the point of the TILE
+// The TILE destination address, recomputed here as an independent closed
+// form rather than by calling isa::copy_tile_dest_addr() -- the point of the TILE
 // tests is that the model's walk matches an INDEPENDENT statement of the
 // layout (plain row-major grouped address, then the self-keyed XOR swizzle).
 uint32_t ref_tile_dest(uint32_t dest_base, uint32_t row_bytes, uint32_t r,
@@ -279,7 +278,7 @@ TEST_CASE("CopyEngine ISA: CPSHAPE is snapshotted at CPASYNC, not applied "
           "[functional][copy]") {
     // Order: CPSHAPE A, CPASYNC, CPSHAPE B, (second) CPASYNC. The first copy
     // must have used shape A even though B was written before the test looks --
-    // a descriptor already issued is immutable (plan § CPASYNC).
+    // a descriptor already issued is immutable.
     auto config = make_config();
     const uint32_t kGsrc = 0x3000, kD1 = 0x200, kD2 = 0x600;
     config.kernel_args[0] = 8;                                        // x1 = S_A
@@ -574,7 +573,7 @@ TEST_CASE("CopyEngine ISA: CPWAIT is an architectural no-op",
 }
 
 // ===========================================================================
-// Descriptor capture for the (Phase-3) timing model
+// Descriptor capture for the timing model
 // ===========================================================================
 
 TEST_CASE("CopyEngine ISA: CPASYNC publishes the resolved descriptor on the "

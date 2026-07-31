@@ -1,6 +1,6 @@
 // ============================================================================
 // gpt2_layer_consts.h — runtime-indexable per-layer GPT-2 constants for the
-// Phase-4 full-prefill bench (project-plans/precious-tumbling-melody.md).
+// full-prefill bench.
 //
 // The generated gpt2_manifest.h exposes every layer's constants as LITERAL
 // preprocessor macros named GPT2_h0_*, GPT2_h1_*, ... GPT2_h11_* (there is no
@@ -11,8 +11,8 @@
 // Host-only (C++). Requires gpt2_manifest.h to have been included first.
 // Offsets are BYTE offsets into the artifact blob (add GPT2_ARTIFACT_BASE for a
 // DRAM address); the M/score/resid multipliers are int32 (all < 2^31 by the
-// make_ms construction). Fields mirror exactly the layer-0 macros the Phase-3
-// gpt2_block bench wired up by hand.
+// make_ms construction). Fields mirror exactly the layer-0 macros the gpt2_block
+// bench wires up by hand.
 // ============================================================================
 #ifndef GPT2_LAYER_CONSTS_H
 #define GPT2_LAYER_CONSTS_H

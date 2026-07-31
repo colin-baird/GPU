@@ -1,9 +1,9 @@
 // ============================================================================
 // gpt2_decode_step.h — the reusable ONE-decode-step launch routine for the
-// GPT-2 autoregressive-decode bench (project-plans/quietly-caching-heron.md
-// § Phase 3). run_decode_step() chains one autoregressive decode step (grow
-// T_cur-1 -> T_cur for a single fed token) as fine-grained host launches at
-// M=1 shapes, mirroring the prefill run_block() but:
+// GPT-2 autoregressive-decode bench. run_decode_step() chains one
+// autoregressive decode step (grow T_cur-1 -> T_cur for a single fed token)
+// as fine-grained host launches at M=1 shapes, mirroring the prefill
+// run_block() but:
 //
 //   * elementwise stages are the ordinary block-stage kernels launched with a
 //     row count of 1 (the count is a runtime launch argument, not a build),
@@ -19,9 +19,8 @@
 //     appended positions < t_prev already (prefill harvest) and this routine
 //     appends the fed token's K/V at t_prev right after the qkv requant.
 //
-// BATCHED DELEGATION (project-plans/widely-weaving-wren.md § Phase 1). The chain
-// above is exactly the B = 1 case of the batched lockstep routine, so this
-// header no longer implements it: run_decode_step() DELEGATES to
+// BATCHED DELEGATION. The chain above is exactly the B = 1 case of the batched
+// lockstep routine, so run_decode_step() DELEGATES to
 // gpt2_decode_batch::run_decode_step_batched() with a one-element batch, a
 // the same elementwise ELF set (launched at 1 row), and an adapter that drops the
 // (always 0) stream index from the gate. Single-stream and batched decode
@@ -31,10 +30,10 @@
 // cycle-identical proof of the reduction.
 //
 // The shared pieces — DecodeBufs / DecodeModel / append_kv_row / kMPad — live in
-// gpt2_decode_batch.h and are re-exported into this namespace below for the
-// `gpt2_decode_step::` callers that already name them, so the move is invisible.
+// gpt2_decode_batch.h and are re-exported into this namespace below so
+// `gpt2_decode_step::` callers can keep naming them unqualified.
 //
-// PHASE-4 LOOPABILITY. run_decode_step is a pure function of (fed_token, t_prev,
+// LOOPABILITY. run_decode_step is a pure function of (fed_token, t_prev,
 // t_cur) over a fixed buffer/weight/cache set. Its side effects are exactly:
 //   (1) overwrites the decode scratch/staging buffers (all row-0 live),
 //   (2) appends the fed token's K/V at cache position t_prev for all layers,
@@ -47,8 +46,9 @@
 //
 // The optional `gate` callback fires after every stage with a golden key (e.g.
 // "blk3.qkv", "h0.resid", "ln_f", "logits_i32"), the device base of the live
-// row, its element count, and element size in bytes — the Phase-3 bench uses it
-// to compare against the decode/goldens tree; Phase-4 can pass a no-op / sampler.
+// row, its element count, and element size in bytes — gpt2_decode_step_cc_bench
+// uses it to compare against the decode/goldens tree; a generation loop can
+// pass a no-op / sampler.
 //
 // Header-only, C++17. Names live in namespace gpt2_decode_step. Requires the
 // prefill chain (gpt2_prefill_chain.h) for do_launch/LayerRT/Agg/Cls.

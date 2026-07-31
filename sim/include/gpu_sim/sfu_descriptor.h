@@ -90,8 +90,7 @@ constexpr uint32_t kAuxShift  = 29;  constexpr uint32_t kAuxMask  = 0x3;
 // The Q0.15 representation of 1.0, used as the COMPL complement constant
 // (1 - y). SIGMOID (Q0.15 output) is the only COMPL function in the locked
 // image set, so the complement "one" is a fixed format constant rather than a
-// descriptor field. See the plan's locked per-function table and the golden
-// model's SigmoidFamily(sym='compl').
+// descriptor field. See the golden model's SigmoidFamily(sym='compl').
 constexpr uint32_t kComplOneQ15 = 1u << 15;
 
 // Fixed intra-segment fraction width for the CLZ-normalized families

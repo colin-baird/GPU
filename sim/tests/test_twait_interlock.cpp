@@ -24,12 +24,12 @@
 // Multi-warp programs in this file that place one warp's short block
 // immediately before another warp's TENSOR-issuing block insert a padding
 // run of harmless ADDIs between them. Fetch runs ahead of issue
-// (instruction_buffer_depth slots) and was observed, while developing
-// test_tensor_orchestrator.cpp, to still ISSUE a couple of instructions
-// fetched past an already-issued ECALL before deactivation fully takes
-// hold -- with no gap, a warp whose own block sits directly before another
-// warp's live TMMA/TMEMLD/TMEMZ words can spuriously execute a few of them.
-// The padding absorbs that overrun onto harmless no-ops instead.
+// (instruction_buffer_depth slots), so a warp can still ISSUE a couple of
+// instructions fetched past its own already-issued ECALL before
+// deactivation fully takes hold -- with no gap, a warp whose own block sits
+// directly before another warp's live TMMA/TMEMLD/TMEMZ words can
+// spuriously execute a few of them. The padding absorbs that overrun onto
+// harmless no-ops instead.
 
 #include "catch.hpp"
 #include "gpu_sim/config.h"
@@ -258,11 +258,11 @@ bool blocked_at_pc(const RunResult& r, uint32_t warp, WarpRestReason reason, uin
 // same-warp write returns the committed value (spec sec 7.1: read-during-
 // write of a different row is defined).
 //
-// Program shape is the Phase-3 accumulator-parity idiom in miniature: drain
+// Program shape is the accumulator-parity idiom in miniature: drain
 // row 5, launch a second TMMA into the disjoint rows 40..55, then read row 5
 // while that second tile is in flight.
 //
-// Not oracle-carried on the timing side: the deleted gate would have held the
+// Not oracle-carried on the timing side: a gate on TMEMRD would have held the
 // TMEMRD at WAIT_SCOREBOARD until the second TMMA completed, which the
 // negative-space assertion on its PC rules out, and tmemrd_issued_nonzero_count
 // == 1 positively witnesses that the read really did issue at a nonzero count.
@@ -367,8 +367,8 @@ TEST_CASE("TwaitInterlock: TMEMRD of a row a same-warp TMMA still has pending tr
 // once the OLDEST has retired -- so reading that first tile's row is safe
 // while the other two are still in flight.
 //
-// This is the discipline Phase 3's shadowed epilog is built on, and it is the
-// case the checker must NOT flag: violations stay 0 while
+// This is the discipline the shadowed epilog (spec sec 9.1) is built on,
+// and it is the case the checker must NOT flag: violations stay 0 while
 // tmemrd_issued_nonzero_count is positive (the read genuinely happened with
 // tensor ops outstanding, not after an accidental full drain).
 // ---------------------------------------------------------------------------
@@ -556,8 +556,8 @@ TEST_CASE("TwaitInterlock: TWAIT+BARRIER idiom safely hands a TMEM row from "
 // "TMMA.LO field mux". This test binds the MISSING half: that the WARP
 // SCHEDULER actually gates issue on the rd-field register.
 //
-// Instrument (a genuine WAIT_SCOREBOARD gate, unlike TMEMRD's deleted one):
-// the specific
+// Instrument (a genuine WAIT_SCOREBOARD gate, unlike TMEMRD, which has no
+// issue gate of its own): the specific
 // instruction blocked at issue is identified by WAIT_SCOREBOARD carrying the
 // TMMA's own PC, plus an issue-cycle delta against a control program whose
 // long-latency producer writes an UNRELATED register. The delta must equal

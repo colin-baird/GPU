@@ -1,10 +1,9 @@
 // ============================================================================
-// gpt2_decode_cc_bench.cpp — GPT-2 autoregressive-decode KV-cache harness,
-// Phase 1 of project-plans/quietly-caching-heron.md. NO new GPU kernels: this
-// phase lands the KV-cache memory map (gpt2_decode_layout.h), the prefill-chain
-// reuse (drives the shared gpt2_prefill_chain.h run_block with the post-qkv
-// hook), and the host decode-loop bookkeeping skeleton. Phases 2-3 add the
-// decode-shaped kernels and wire GPU launches into the step loop.
+// gpt2_decode_cc_bench.cpp — GPT-2 autoregressive-decode KV-cache harness.
+// NO new GPU kernels: this bench exercises the KV-cache memory map
+// (gpt2_decode_layout.h), the prefill-chain reuse (drives the shared
+// gpt2_prefill_chain.h run_block with the post-qkv hook), and the host
+// decode-loop bookkeeping skeleton.
 //
 // TWO MODES (mirroring gpt2_prefill_cc_bench):
 //
@@ -26,7 +25,7 @@
 //     the end that every cache cell (prompt + appended) matches its expected
 //     value, the append offsets are contiguous (no overlap / no gap), and the
 //     fed-back id sequence equals an independent host recomputation. No GPU
-//     launches inside the step loop in this phase.
+//     launches inside the step loop.
 //
 // Exit codes: 0 ok, 1 error, 2 incomplete, 3 panic, 4 verify mismatch, 77 skip.
 // ============================================================================
@@ -458,7 +457,7 @@ int run_synth(const Options& opt) {
     // Independent of any device state: prove gpt2_kv_elem_offset maps the
     // NHEAD*T_MAX*HD logical cells one-to-one ONTO [0, block_bytes) — no
     // overlap, no gap, nothing outside the block. (Contiguity per position is
-    // no longer the invariant: a position is HD/16 chunks at tile stride, and
+    // not the invariant: a position is HD/16 chunks at tile stride, and
     // the §2.2 swizzle permutes rows within each tile.)
     uint32_t layout_bad = 0;
     {

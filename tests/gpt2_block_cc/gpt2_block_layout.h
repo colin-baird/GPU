@@ -1,6 +1,6 @@
 // ============================================================================
 // gpt2_block_layout.h — block-local DRAM scratch map for the gpt2_block_cc
-// end-to-end bench (Phase 3 of project-plans/precious-tumbling-melody.md).
+// end-to-end bench.
 //
 // Host-only (C++): the kernels receive raw base pointers as launch args, so this
 // header just names the scratch regions the bench bump-allocates ABOVE

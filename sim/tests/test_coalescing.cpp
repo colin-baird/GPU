@@ -219,7 +219,7 @@ TEST_CASE("Coalescing: scattered addresses issue 32 single-lane cache requests",
     }
     REQUIRE(f.stats.load_misses == WARP_SIZE);
     REQUIRE(f.gather_file.current_busy(0));
-    // Claim 7 consistency: the pre-counted total_line_requests (recorded at
+    // Consistency check: the pre-counted total_line_requests (recorded at
     // pull) must equal the actual number of distinct-line requests the cache
     // consumed — every scattered lane is its own line miss.
     REQUIRE(f.stats.total_line_requests == f.stats.load_misses);
@@ -301,18 +301,18 @@ TEST_CASE("Coalescing: scattered store issues 32 line requests without gather bu
     REQUIRE_FALSE(f.gather_file.current_has_result());
     REQUIRE(f.stats.store_misses == WARP_SIZE);
     // 32 distinct lines → bucket[31] (32 lines), total_line_requests == 32,
-    // and (claim 7 consistency) that equals the number of store-line misses.
+    // and (consistency check) that equals the number of store-line misses.
     REQUIRE(f.stats.unique_lines_histogram[WARP_SIZE - 1] == 1);
     REQUIRE(f.stats.total_line_requests == WARP_SIZE);
     REQUIRE(f.stats.total_line_requests == f.stats.store_misses);
 }
 
 // ===========================================================================
-// New adversarial timing tests for leader-election (minimum-line-request)
-// coalescing. Each binds to a numbered timing claim from the changeset.
+// Leader-election (minimum-line-request) coalescing: adversarial timing
+// tests for grouping, drain order, and back-pressure.
 // ===========================================================================
 
-// Claim 3 + Claim 4: leader-election grouping, drain order, and per-request
+// Leader-election grouping, drain order, and per-request
 // match mask. Even lanes alias line 0, odd lanes alias line 1. Leader is the
 // lowest residual lane, so line 0 (leader lane 0, even mask 0x55555555) drains
 // first, then line 1 (leader lane 1, odd mask 0xAAAAAAAA). We read the MSHR
@@ -376,9 +376,8 @@ TEST_CASE("Coalescing: even/odd interleave drains line 0 then line 1 with split 
     REQUIRE(mask_line1 == 0xAAAAAAAAu); // odd lanes
 }
 
-// Claim 4 (mask = 0xFFFFFFFF) + Claim 9 subsumption anchor: a fully-coalesced
-// load issues exactly one request carrying the full 32-lane mask, occupying
-// the coalescer for one cycle.
+// A fully-coalesced load issues exactly one request carrying the full
+// 32-lane mask (mask = 0xFFFFFFFF), occupying the coalescer for one cycle.
 TEST_CASE("Coalescing: fully-coalesced load carries full-lane mask on one MSHR",
           "[coalescing]") {
     CoalFixture f;
@@ -409,8 +408,8 @@ TEST_CASE("Coalescing: fully-coalesced load carries full-lane mask on one MSHR",
     REQUIRE(found_mask == 0xFFFFFFFFu);
 }
 
-// Claim 9 subsumption anchor: a scattered lane that grouped no peers carries
-// exactly one bit in its mask. We use a 2-line split where line 1 has a single
+// A scattered lane that grouped no peers carries exactly one bit in its
+// mask. We use a 2-line split where line 1 has a single
 // lane (lane 31), and confirm that line-1 MSHR's mask is a single bit.
 TEST_CASE("Coalescing: a lone scattered lane carries a single-bit mask",
           "[coalescing]") {
@@ -443,7 +442,7 @@ TEST_CASE("Coalescing: a lone scattered lane carries a single-bit mask",
     REQUIRE(mask_line1 == (1u << (WARP_SIZE - 1))); // lone lane 31
 }
 
-// Claim 2: one request per cycle, advance only on cache ready. With a single
+// One request per cycle, advance only on cache ready. With a single
 // MSHR, a 2-line scattered load can issue its first line request (allocates
 // the lone MSHR) but the second line request is rejected MSHR_FULL — the cache
 // never asserts next_cmd_ready, so the residual mask must NOT advance and the
@@ -504,7 +503,7 @@ TEST_CASE("Coalescing: residual mask freezes while the cache rejects (MSHR_FULL 
     REQUIRE(f.coal.residual_mask() == 0u);
 }
 
-// Claim 6: stores leader-elect identically to loads — one store transaction
+// Stores leader-elect identically to loads — one store transaction
 // per unique line — and the FIFO entry is held until the final line request is
 // accepted. A 2-line store must issue exactly 2 store-line misses (no gather
 // buffer use, no scoreboard clear) and the coalescer must stay busy holding the
@@ -533,7 +532,7 @@ TEST_CASE("Coalescing: two-line store issues two store transactions, holds the F
          ++step) {
         f.tick();
     }
-    // Exactly two store-line misses (claim 7 consistency vs. total_line_requests).
+    // Exactly two store-line misses (consistent with total_line_requests).
     REQUIRE(f.stats.store_misses == 2);
     REQUIRE(f.stats.total_line_requests == 2);
     REQUIRE(f.stats.total_line_requests == f.stats.store_misses);
@@ -542,11 +541,10 @@ TEST_CASE("Coalescing: two-line store issues two store transactions, holds the F
     REQUIRE_FALSE(f.gather_file.current_has_result());
 }
 
-// Claim 8 (single-access half): a single multi-lane access that aliases one
-// missing line allocates EXACTLY ONE MSHR — leader election groups the lanes
-// into one masked request, so there is no intra-access primary+secondary. This
-// is the semantic change from the old all-or-nothing model (where a partial
-// alias would have fanned out to many requests / MSHRs).
+// A single multi-lane access that aliases one missing line allocates
+// EXACTLY ONE MSHR — leader election groups the lanes into one masked
+// request, so there is no intra-access primary+secondary; without leader
+// election, a partial alias would fan out into many requests / MSHRs.
 //
 // Here lanes 0..15 alias line 0 and lanes 16..31 alias line 0 as well (a single
 // fully-coalesced line) but we deliberately keep only 16 distinct word offsets
@@ -574,8 +572,8 @@ TEST_CASE("Coalescing: a multi-lane same-line access allocates exactly one MSHR"
     REQUIRE(f.stats.total_line_requests == 1);
 }
 
-// Claim 8 (cross-access half — C4a): same-line secondary merging is exercised
-// across DISTINCT accesses. Two warps each issue a fully-coalesced load to the
+// Same-line secondary merging is exercised across DISTINCT accesses
+// (timing_reference_traces.md C4a). Two warps each issue a fully-coalesced load to the
 // same missing line while the first is outstanding → 1 primary + 1 secondary,
 // exactly ONE external read, and mshr_merged_loads == 1.
 //
@@ -626,7 +624,7 @@ TEST_CASE("Coalescing: two distinct same-line load accesses merge into one exter
     REQUIRE(f.stats.total_line_requests == 2);
 }
 
-// Claim 5: multi-line gather assembly + scoreboard-clear-via-writeback timing.
+// Multi-line gather assembly + scoreboard-clear-via-writeback timing.
 // A 2-line load fills its gather buffer incrementally — one line's lanes per
 // accepted request/fill — and the single writeback fires ONLY when all 32 slots
 // are valid (filled_count == 32). We assert the buffer stays busy with
@@ -672,7 +670,7 @@ TEST_CASE("Coalescing: two-line load assembles gather buffer incrementally, "
     REQUIRE(wb.dest_reg == 9);
 }
 
-// Claim 1: coalescer occupancy == unique-line count. With warmed (resident)
+// Coalescer occupancy == unique-line count. With warmed (resident)
 // lines every line request is a HIT that the cache accepts immediately, so the
 // coalescer occupies exactly N cycles for N unique lines. We warm two lines,
 // then issue a 2-line load and count the cycles the coalescer is busy. The
@@ -738,9 +736,9 @@ TEST_CASE("Coalescing: occupancy equals unique-line count for an all-hit two-lin
 }
 
 // ===========================================================================
-// Phase 3 warp-divergence tests: masked residual seed (spec §5.2 -- "a lane
-// that is inactive at issue carries a stale address ... and must generate no
-// line request or MSHR allocation"). Each test binds to that clause.
+// Warp-divergence: masked residual seed (spec §5.2 -- "a lane that is
+// inactive at issue carries a stale address ... and must generate no line
+// request or MSHR allocation"). Each test binds to that clause.
 // ===========================================================================
 
 // Even lanes (active, mask 0x55555555) alias line 0; odd lanes (INACTIVE)

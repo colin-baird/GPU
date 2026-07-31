@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Gate an ARBITRARY-LENGTH GPT-2 prefill run on the simulator against the
-Phase-0 fixed-point reference.
+fixed-point reference.
 
     python3 tools/gpt2_prefill_ref.py --text-file prompt.txt --prompt-len 200
 
@@ -16,11 +16,10 @@ Chains three pieces that already exist:
        --expect-first                 gated BIT-EXACT against (2)
 
 The committed per-stage goldens cover only the 64-token study prompt, so this
-is the standing gate for every other length (project-plans/firmly-braiding-
-finch.md Phase 4).  The prompt pads internally to a 64-granular T_padM (matmul
-M) and a 128-granular T_padN (score columns); padding is exact because
-attention is causal and every other stage is per-row, and the logits are read
-at row L-1.
+is the standing gate for every other length.  The prompt pads internally to a
+64-granular T_padM (matmul M) and a 128-granular T_padN (score columns);
+padding is exact because attention is causal and every other stage is
+per-row, and the logits are read at row L-1.
 
 LIMITS: 1 <= prompt <= 1024 ids (the wpe position-embedding extent), and the
 length must fit the fixed 512 MiB memory map (the bench fails loudly if not).

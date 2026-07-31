@@ -1,7 +1,6 @@
 /* ============================================================================
  * attention_decode_kernel.c — variable-T single-row decode attention for ALL
- * heads of ONE layer (kernel_cc frontend), Phase 2 of
- * project-plans/quietly-caching-heron.md. For the single new decode token (one
+ * heads of ONE layer (kernel_cc frontend). For the single new decode token (one
  * query row) it computes, per head, causal attention against T_cur cached
  * keys/values and writes the int8 context row. Bit-identical to the last-row
  * slice of tools/gpt2_model.py `_attention_fixed` at grown length T_cur (golden
@@ -14,7 +13,7 @@
  *     over `chunks = ceil(t_cur/32)` chunks — a RUNTIME count derived from arg5,
  *     so the swept range tracks the LIVE depth instead of a padded ceiling.
  *     score[t] = q_h . K_h[t] — a scalar per-lane 64-MAC dot (the tensor core
- *     earns nothing at 1x64.64xT_cur; the plan's chosen shape). K is read as u32
+ *     earns nothing at this 1x64.64xT_cur shape). K is read as u32
  *     words (4 int8/load), four 16-byte chunks per position — the cache is
  *     TILE-MAJOR (see below). The raw int32 dot IS the score. Each score is
  *     stored to this warp's DRAM score row, and the lane folds VALID
@@ -35,42 +34,40 @@
  *     (mant,eexp): raw = rshift_round(ctx_num*mant, eexp); cq = sat8(sra_round(
  *     raw*cx_m[64h+d], cx_s)); store int8 into the ctx row (cols 64h..64h+63).
  *
- * RUNTIME KV DEPTH + DRAM SCORE/P SCRATCH (project-plans/firmly-braiding-finch.md
- * P5; design in project-plans/plainly-stretching-plover.md § "Decode attention,
- * runtime T"). Two things used to pin the supported depth at 96 and both are gone:
+ * RUNTIME KV DEPTH + DRAM SCORE/P SCRATCH. The supported cache depth is not
+ * pinned to a fixed T:
  *
- *   1. The per-head KV tile-run size depends on the cache depth, and it was a
- *      compile-time macro. It now arrives as the params word
- *      AD_PARAM_HEAD_STRIDE. Every OTHER address term (t-tile base, swizzled row
- *      key, d-tile offset) is a function of t alone, so this one word is the
- *      whole de-hardcoding.
+ *   1. The per-head KV tile-run size depends on the cache depth and arrives as
+ *      the params word AD_PARAM_HEAD_STRIDE. Every OTHER address term (t-tile
+ *      base, swizzled row key, d-tile offset) is a function of t alone, so this
+ *      one word is the whole depth parameterization.
  *
- *   2. The per-warp score and P rows were SMEM-resident (T_MAX int32 each per
- *      warp), i.e. the 32 KB scratchpad WAS the T ceiling. They now live in DRAM
- *      scratch: warp w's rows are score_base + w*row_stride and
- *      p_base + w*row_stride (params words). SMEM keeps ONLY the 32-word
- *      reduction row, whose size is depth-independent, so SMEM occupancy is a
- *      constant 128 B/warp at any T.
+ *   2. The per-warp score and P rows live in DRAM scratch, not SMEM: warp w's
+ *      rows are score_base + w*row_stride and p_base + w*row_stride (params
+ *      words). SMEM keeps ONLY the 32-word reduction row, whose size is
+ *      depth-independent, so SMEM occupancy is a constant 128 B/warp at any T —
+ *      a SMEM-resident score/P row (T_MAX int32 each per warp) would instead
+ *      make the 32 KB scratchpad the T ceiling.
  *
- *      The eviction needs NO new barrier. Both rows are strictly PER-WARP and
- *      every read of them is by the warp that wrote them, so the ordering is
- *      program order inside one warp; the two existing barriers still guard
- *      exactly what they always guarded — the cross-lane reduction row in SMEM.
- *      The cost is L1 traffic: 4*t_cur bytes written and read twice per
- *      (head, stream) unit instead of scratchpad accesses. That is the price of
- *      unbounded T, and it is measured on the existing gates rather than assumed.
+ *      This placement needs NO barrier beyond the two below. Both rows are
+ *      strictly PER-WARP and every read of them is by the warp that wrote them,
+ *      so the ordering is program order inside one warp; the two barriers guard
+ *      only the cross-lane reduction row in SMEM. The cost is L1 traffic:
+ *      4*t_cur bytes written and read twice per (head, stream) unit instead of
+ *      scratchpad accesses — the price of unbounded T, measured on the existing
+ *      gates rather than assumed.
  *
- * Neither change adds a divergence span. `chunks` and the P.V bound come from
+ * Neither piece adds a divergence span. `chunks` and the P.V bound come from
  * arg5 (a0-a5 seeded, warp-uniform by the pass's own rule), and the four params
  * words feed ADDRESS arithmetic only — never a branch condition — so the
  * divergence pass's load taint cannot reach a loop bound through them.
  *
- * TILE-MAJOR KV CACHE (project-plans/firmly-braiding-finch.md P2). K and V are
- * stored as [head][t_tile][d_tile][16 t][16 d] int8 under the spec §2.2
- * intra-tile XOR row swizzle, so a head's cache is a dense run of 256-byte TMMA
- * tiles that a future tensor arm can stage with ONE flat copy-engine descriptor
- * (the old row-major layout would have forced an L=16 stride-64 descriptor —
- * the known 8x line-read amplification case). For THIS scalar arm the change is
+ * TILE-MAJOR KV CACHE. K and V are stored as
+ * [head][t_tile][d_tile][16 t][16 d] int8 under the spec §2.2 intra-tile XOR
+ * row swizzle, so a head's cache is a dense run of 256-byte TMMA tiles that a
+ * future tensor arm can stage with ONE flat copy-engine descriptor
+ * (a row-major layout would force an L=16 stride-64 descriptor — the known 8x
+ * line-read amplification case). For THIS scalar arm the change is
  * pure ADDRESSING — the load count is identical and the extra math is
  * shifts/adds/XORs on power-of-two tile counts — but it is not free: a swizzled
  * row index is not affinely related to t, so it cannot be strength-reduced into
@@ -96,9 +93,9 @@
  * 64-bit variable-shift lowering's internal branches (a0-a5 seed warp-uniform).
  *
  * ---------------------------------------------------------------------------
- * BATCHED BUILD (-DAD_BATCHED) — project-plans/widely-weaving-wren.md Phase 2.
- * One launch = one layer x ALL heads x ALL B lockstep decode streams, replacing
- * the v1 harness's B sequential per-stream launches. Everything above still
+ * BATCHED BUILD (-DAD_BATCHED). One launch = one layer x ALL heads x ALL B
+ * lockstep decode streams, where the non-batched build takes B sequential
+ * per-stream launches. Everything above still
  * holds per (head, stream); the two differences are:
  *
  *   1. FLATTENED WORK SPACE (not a nested outer stream loop). The unit of work
@@ -115,8 +112,7 @@
  *      12 heads over 8 warps is 2 waves at 75% occupancy, and an outer stream
  *      loop would repeat that waste B times; 12*16 = 192 units over 8 warps is
  *      24 FULLY PACKED waves. The packing win rides on top of the launch-
- *      serialization win, which is why the flattened form was chosen over the
- *      plan's originally-sketched nested loop.
+ *      serialization win.
  *
  *   2. STREAM-BIASED BASES. The per-(head, stream) math is byte-identical to the
  *      single-stream kernel — the caller-visible change is only that qkv/K/V/ctx
@@ -147,7 +143,7 @@
  * 0 — verified by attention_decode_cc_bench across the T_cur x warp-count x
  * n_stream matrix.
  *
- * The P5 runtime-depth work added NO spans to either build (verified by rebuilding
+ * The runtime-depth work added NO spans to either build (verified by rebuilding
  * both revisions and comparing the per-function distribution): `chunks` and the
  * P.V bound come from arg5, and the four new params words feed only address
  * arithmetic, never a branch condition.
@@ -383,7 +379,7 @@ GPU_NOINLINE void ad_phase_ctx(uint32_t v_head, uint32_t ctx_row,
          * The P.V walk is TILE-NESTED rather than a flat t loop, because in the
          * flat form the per-position t-tile base and row key are recomputed on
          * every iteration: measured, that is a 30-instruction inner loop against
-         * the row-major original's 18. Hoisted per t-tile, the inner step is one
+         * a row-major layout's 18. Hoisted per t-tile, the inner step is one
          * XOR + shift + add per column and the loop is back to 21.
          *
          * The last t-tile is clipped to its live rows with a BRANCHLESS min
@@ -448,8 +444,8 @@ GPU_NOINLINE void adt_set_base(uint32_t warp) {
     }
 }
 
-/* ZERO ONLY THE LIVE ROW OF EACH ACCUMULATOR (project-plans/firmly-braiding-finch.md
- * P7). `TMMA` writes all 16 rows of a row-block, but M-padding means only ROW 0 of
+/* ZERO ONLY THE LIVE ROW OF EACH ACCUMULATOR. `TMMA` writes all 16 rows of a
+ * row-block, but M-padding means only ROW 0 of
  * each block is ever read back — rows 1..15 are the product of the A-operand's 15
  * zero-padded rows and are discarded. `TMEMZ` is an ARRAY-OCCUPYING op, so zeroing
  * the 15 dead rows is pure array tax: measured at T_cur=65 it was 38,363 of the

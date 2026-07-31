@@ -1,13 +1,13 @@
 // Benchmark/correctness harness for gemv_ragged_kernel.c -- the warp-divergence
-// demonstration workload (project-plans/gently-forking-fjord.md Phase 6). Unlike
-// gemv_cc_bench.cpp (tensor-core, `rows` always a multiple of 32), this kernel
-// assigns one row per LANE (`blockIdx.x*32 + threadIdx.x`) via a plain lw/sw dot
-// product and early-returns lanes whose row index is out of range -- the classic
-// CUDA bounds-guard idiom the pre-divergence kernel_cc uniformity contract
-// forbade. With `rows` not a multiple of 32, the guard branch genuinely diverges
-// in the last warp, so this bench doubles as the counter-assertion vehicle for
-// the warp-divergence observability stats (Stats::divergent_branches et al.,
-// UNTESTED.md "Warp-divergence observability counters (phase 5)").
+// demonstration workload. Unlike gemv_cc_bench.cpp (tensor-core, `rows`
+// always a multiple of 32), this kernel assigns one row per LANE
+// (`blockIdx.x*32 + threadIdx.x`) via a plain lw/sw dot product and
+// early-returns lanes whose row index is out of range -- the classic CUDA
+// bounds-guard idiom the kernel_cc uniformity contract forbids without
+// lane-varying-control-flow support. With `rows` not a multiple of 32, the
+// guard branch genuinely diverges in the last warp, so this bench doubles
+// as the counter-assertion vehicle for the warp-divergence observability
+// stats (Stats::divergent_branches et al.).
 //
 // Two scenarios run back to back in one binary:
 //   - RAGGED (rows=100, 4 warps => 128 lanes): the last warp splits 4 active /

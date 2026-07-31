@@ -1,7 +1,6 @@
 /* ============================================================================
- * smoke_producer_kernel.c — Phase-1 multi-launch plumbing fixture (NOT a
- * benchmark kernel; lives with the bench, not in kernel_cc/examples/), per
- * project-plans/precious-tumbling-melody.md § Phase 1.
+ * smoke_producer_kernel.c — multi-launch plumbing fixture (NOT a
+ * benchmark kernel; lives with the bench, not in kernel_cc/examples/).
  *
  * Every lane of every resident warp writes a distinctive pattern word derived
  * from (arg0 base, warp id, lane id, arg1 seed) to global memory in the scratch

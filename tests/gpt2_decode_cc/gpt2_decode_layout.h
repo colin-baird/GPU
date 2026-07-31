@@ -1,10 +1,10 @@
 /* ============================================================================
  * gpt2_decode_layout.h — KV-cache memory map for the GPT-2 autoregressive
- * decode bench (project-plans/quietly-caching-heron.md § Phase 1).
+ * decode bench.
  *
  * Dual-language header (like gpt2_layout.h): #define constants are
  * language-agnostic and the inline index helpers are valid in both gnu11 (the
- * Phase-2 decode kernels that will consume this pinned cache) and gnu++17 (the
+ * RISC-V decode kernels that consume this pinned cache) and gnu++17 (the
  * host decode harness), so the cache map cannot drift between the RISC-V kernels
  * and their C++ driver.
  *
@@ -17,8 +17,7 @@
  * static-asserts GPT2_KV_BASE >= gpt2_prefill::kScratchEnd (no overlap) where
  * both layouts are in scope.
  *
- * PINNED CACHE LAYOUT — TILE-MAJOR (project-plans/firmly-braiding-finch.md P2).
- * Per layer L:
+ * PINNED CACHE LAYOUT — TILE-MAJOR. Per layer L:
  *
  *     K cache : int8 [n_head][t_tile][d_tile][16 t][16 d]   XOR-swizzled
  *     V cache : int8 [n_head][t_tile][d_tile][16 t][16 d]   XOR-swizzled
@@ -39,18 +38,12 @@
  *
  * WHY TILE-MAJOR. A 16x64 block of [t][d] is exactly four contiguous 256-B TMMA
  * tiles, so a tensor-form decode attention arm can stage a head's K (or V)
- * t-tile range with ONE FLAT copy-engine descriptor. Under the old row-major
- * [n_head][T_MAX][head_dim] layout the same stage was an L=16, stride-64
- * CPSHAPE descriptor — the 8x line-read amplification case that made the
- * flat-copy kernels lose under the copy engine
- * (project-plans/swiftly-ferrying-osprey.md).
+ * t-tile range with ONE FLAT copy-engine descriptor. Under a row-major
+ * [n_head][T_MAX][head_dim] layout the same stage is an L=16, stride-64
+ * CPSHAPE descriptor — the 8x line-read amplification case that makes
+ * flat-copy kernels lose against the copy engine.
  *
- * THE Kt MIRROR (project-plans/firmly-braiding-finch.md § "P6 revision"). P2
- * originally shipped ONE layout for both operands on the reasoning that "K-as-A
- * and V-as-B want the identical [t][d] tile shape". That reasoning belonged to a
- * tensor decode form that turned out to be block-diagonal (it computed every
- * lockstep stream's scores against ONE stream's K — see the plan addendum). The
- * corrected per-(head, stream) form is
+ * THE Kt MIRROR. The per-(head, stream) tensor decode form is
  *
  *     S   = q . Kt    B-operand Kt[d][t]   -> output column axis is t
  *     ctx = p . V     B-operand V[t][d]    -> output column axis is d
@@ -93,7 +86,7 @@
  *
  * The real config is 12 layers x 12 heads x head_dim 64 x T_MAX 96 (= prompt 64
  * + 32 decode steps), i.e. 6 t-tiles x 4 d-tiles x 256 B = 6,144 B per head per
- * block, and THREE blocks per layer (K, V, Kt) since the mirror landed:
+ * block, and THREE blocks per layer (K, V, Kt):
  * 12 * 3 * 12 * 6144 = 2,654,208 B (~2.5 MB) per stream, matching the figure in
  * the Kt-mirror note above. The tiling itself is a permutation whenever t_max is
  * a multiple of 16 (a ragged t_max pads up to the tile boundary), so K and V
@@ -102,7 +95,7 @@
  * prefill synth and allocates its cache from that bench's own bump arena (below
  * the 64 MB kernel-stack region), NOT at GPT2_KV_BASE.
  *
- * STREAM-MAJOR EXTENSION (batched decode; project-plans/widely-weaving-wren.md).
+ * STREAM-MAJOR EXTENSION (batched decode).
  * Batched lockstep decode runs B independent token streams per step. The cache
  * generalizes to B CONTIGUOUS COPIES of the single-stream layout above:
  *
@@ -114,13 +107,14 @@
  * composes — an address is just `stream base + existing per-layer/per-head
  * offset`, and stream 0's addresses are bit-identical to the single-stream map.
  *
- * SCORE/P SCRATCH (project-plans/firmly-braiding-finch.md P5). Immediately above
- * the batch's caches sits a small DRAM region holding `attention_decode`'s
- * per-warp score and P rows, which used to be SMEM-resident and were the reason
- * the cache depth was pinned at 96. It is 2 * MAX_WARPS * align128(4*t_max) bytes
- * — 64 KB even at T = 1024 — and its base/strides reach the kernel as params
- * words. See the § "attention_decode score/P DRAM scratch" helpers below for the
- * layout and gpt2_kv_budget_fits() for the (streams, depth) budget table.
+ * SCORE/P SCRATCH. Immediately above the batch's caches sits a small DRAM
+ * region holding `attention_decode`'s per-warp score and P rows (DRAM rather
+ * than SMEM is what lets the cache depth be a runtime value instead of capped
+ * by a fixed scratchpad budget — see below). It is
+ * 2 * MAX_WARPS * align128(4*t_max) bytes — 64 KB even at T = 1024 — and its
+ * base/strides reach the kernel as params words. See the §
+ * "attention_decode score/P DRAM scratch" helpers below for the layout and
+ * gpt2_kv_budget_fits() for the (streams, depth) budget table.
  *
  * Putting it THERE also satisfies an INVARIANT attention_decode's phase A relies
  * on: that phase sweeps a 32-granular t ceiling against this 16-granular depth, so
@@ -133,8 +127,8 @@
  * scatters B * n_layer * n_head appends into K and the same into V. Batching is
  * LOCKSTEP — all B streams sit at the same position, so
  * one t_prev/t_cur pair drives every stream and the attention kernel needs no
- * per-stream length. (Continuous/ragged batching is a non-goal; see the plan's
- * § Non-goals.) B = GPT2_DECODE_MAX_STREAMS = 16 is the design point (it fills
+ * per-stream length. (Continuous/ragged batching is a non-goal.)
+ * B = GPT2_DECODE_MAX_STREAMS = 16 is the design point (it fills
  * the MT16 narrow-M matmul tile exactly); B > 16 is out of scope.
  * ============================================================================ */
 #ifndef GPT2_DECODE_LAYOUT_H
@@ -149,11 +143,11 @@
 #define GPT2_DECODE_STEPS    32u   /* greedy-decode steps                         */
 /* Cache depth of the COMMITTED STUDY SCHEDULE (prompt 64 + 32 steps): the value
  * every standing 96-cap decode gate runs at, and the depth the static map-budget
- * asserts below are stated against. It is NOT a ceiling any more — the depth an
+ * asserts below are stated against. It is not a hard ceiling — the depth an
  * individual run uses is a RUNTIME value (`t_max`) threaded through the
- * gpt2_kv_* helpers, DecodeModel and the attention_decode params block
- * (project-plans/firmly-braiding-finch.md P5), and how far it may go is a
- * BUDGET question answered by gpt2_kv_budget_fits() below, not a macro. */
+ * gpt2_kv_* helpers, DecodeModel and the attention_decode params block, and
+ * how far it may go is a BUDGET question answered by gpt2_kv_budget_fits()
+ * below, not a macro. */
 #define GPT2_DECODE_T_MAX    96u   /* prompt + steps of the study schedule        */
 /* Deepest cache any run may request: the wpe position-embedding extent, which is
  * the model's own context limit (== gpt2_prefill::kMaxSeqLen and the kernel's
@@ -193,7 +187,7 @@ GPT2_STATIC_ASSERT((uint64_t)GPT2_KV_BASE + GPT2_KV_TOTAL_BYTES <= GPT2_MEM_BYTE
 /* Design point B: 16 streams, which fills the MM_MT16 narrow-M matmul tile
  * exactly (16 A rows computed, 16 useful). B is a RUNTIME harness parameter in
  * [1, GPT2_DECODE_MAX_STREAMS]; B > 16 would need the M=32/64 matmul builds and
- * is out of scope (project-plans/widely-weaving-wren.md § Non-goals). */
+ * is out of scope. */
 #define GPT2_DECODE_MAX_STREAMS 16u
 
 /* Distance between consecutive streams' caches == one stream's whole footprint
@@ -344,10 +338,12 @@ static inline uint32_t gpt2_kv_stream_bytes(uint32_t n_layer, uint32_t n_head,
 }
 
 /* --- attention_decode score/P DRAM scratch (runtime KV depth) --------------- */
-/* project-plans/firmly-braiding-finch.md P5. `attention_decode`'s per-warp score
- * and P rows used to be SMEM-resident, which is what capped the cache depth at
- * 96 (2 * T_MAX int32 per warp against a 32 KB scratchpad). They now live in a
- * DRAM scratch region laid out as
+/* `attention_decode`'s per-warp score and P rows live in a DRAM scratch
+ * region rather than SMEM: the rows cost 2 * T_MAX int32 per warp, which
+ * grows linearly with t_max and would compete with the rest of the kernel's
+ * SMEM budget (weight tiles, staging buffers) against the 32 KB scratchpad
+ * at deeper T; DRAM is what lets t_max be a runtime value up to
+ * GPT2_DECODE_T_CEILING. The region is laid out as
  *
  *     score rows : warp w at score_base + w * row_stride
  *     P rows     : warp w at p_base     + w * row_stride,
@@ -387,16 +383,15 @@ static inline uint32_t gpt2_ad_scratch_base(uint32_t kv_base, uint32_t n_stream,
 
 /* Does a (streams, depth) combination fit `mem_bytes` above `kv_base`, cache plus
  * score/P scratch? The 512 MiB map is a HARD budget (growth to 1 GiB is a
- * separate decision -- project-plans/firmly-braiding-finch.md pause point 4), so
- * the batched T cap is harness POLICY expressed through this predicate rather
- * than a compile-time ceiling in the kernel. At the pinned real geometry
- * (12 layers x 12 heads x head_dim 64) one stream costs 442,368 B per 16-position
- * t-tile — THREE blocks per layer since the Kt mirror landed, up from 294,912 B
- * for two — and the 128 MiB above GPT2_KV_BASE therefore admits:
+ * separate decision), so the batched T cap is harness POLICY expressed through
+ * this predicate rather than a compile-time ceiling in the kernel. At the
+ * pinned real geometry (12 layers x 12 heads x head_dim 64) one stream costs
+ * 442,368 B per 16-position t-tile — THREE blocks per layer (K, V, Kt) versus
+ * 294,912 B for two — and the 128 MiB above GPT2_KV_BASE therefore admits:
  *
  *     B = 1, 2, 4 -> the full T = 1024 ceiling
- *     B = 8       -> T <= 592   (was 896 pre-mirror)
- *     B = 16      -> T <= 288   (was 448 pre-mirror)
+ *     B = 8       -> T <= 592   (896 without the Kt mirror)
+ *     B = 16      -> T <= 288   (448 without the Kt mirror)
  *
  * The committed study schedule (B = 16, T = 96) is unaffected, and so is every
  * standing gate. Deeper batched runs pay the mirror's 50%; if that ever binds,

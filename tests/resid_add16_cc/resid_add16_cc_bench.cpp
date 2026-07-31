@@ -1,6 +1,6 @@
 // ============================================================================
 // resid_add16_cc_bench.cpp — CI bench + verification for the C (kernel_cc)
-// `resid_add16` kernel (Phase 3 of project-plans/precious-tumbling-melody.md).
+// `resid_add16` kernel.
 // Synthetic, weights-free, always-run: deterministic int16 carry + int8 delta,
 // valid (M16h, M16a, s16) constants, verified element-exact against a C++
 // golden mirroring the `static16` branch of tools/gpt2_model.py `fixed_forward`
@@ -56,8 +56,7 @@ uint32_t mix(uint32_t h) {
 // Row count is a RUNTIME kernel value packed into the high half of arg5
 // (resid_add16_params.h), so ONE ELF covers every count: `--rows N` simply
 // changes the packed word. --t1 is the legacy alias for `--rows 1`; B in
-// {2,4,8,16} are the batched-decode stream counts of
-// project-plans/widely-weaving-wren.md.
+// {2,4,8,16} are the batched-decode stream counts.
 uint32_t ra_pack_arg5(uint32_t s16, uint32_t rows) {
     if (s16 > RA_SHIFT_MASK || rows > RA_MAX_ROWS) {
         throw std::invalid_argument("resid_add16: shift/rows out of packed-arg range");

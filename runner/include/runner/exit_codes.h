@@ -3,10 +3,10 @@
 namespace gpu_sim {
 
 // Runner process exit-code taxonomy (spec §4.8.4 point 7). Distinct codes let
-// host automation tell four outcomes apart that all previously collapsed to a
-// single `return 1`: a clean completion, a whole-SM panic, a timeout/hang, and
-// a load/config error. Defined once here and shared by every runner exit path
-// (main.cpp, the perf_sim backend's functional and timing paths).
+// host automation tell four outcomes apart: a clean completion, a whole-SM
+// panic, a timeout/hang, and a load/config error. Defined once here and
+// shared by every runner exit path (main.cpp, the perf_sim backend's
+// functional and timing paths).
 //
 // Value 1 is deliberately left unused: an uncaught-exception `return 1` or a
 // crash then stays distinguishable from every deliberate outcome below. `!= 0`

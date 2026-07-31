@@ -204,15 +204,15 @@ TEST_CASE("DRAMSim3Memory: 8 reads with distinct mshr_ids each return once",
 TEST_CASE("DRAMSim3Memory: two concurrent reads of one line both complete "
           "(waiter-list merge)",
           "[dramsim3_memory]") {
-    // Regression for the copy-engine-era deadlock: with a single-id
-    // chunk->requester map, the second in-flight read of a chunk overwrote
-    // the first waiter's entry, so one requester's assembly never completed
-    // and its warp parked forever (reachable from matmul_shared's ragged-K
-    // tail at K=64 under dramsim3: two 64-B descriptor rows in one line).
-    // The map now holds a waiter list and duplicate in-flight reads merge
-    // memory-side: one DRAM transaction, every waiter satisfied when it
-    // completes. Ids straddle the cache/copy-engine ranges deliberately
-    // (num_mshrs = 4 here, so 2 is a cache id and 6 an engine id).
+    // Regression: a single-id chunk->requester map would let the second
+    // in-flight read of a chunk overwrite the first waiter's entry, so one
+    // requester's assembly never completes and its warp parks forever
+    // (reachable from matmul_shared's ragged-K tail at K=64 under dramsim3:
+    // two 64-B descriptor rows in one line). The map instead holds a waiter
+    // list, so duplicate in-flight reads merge memory-side: one DRAM
+    // transaction, every waiter satisfied when it completes. Ids straddle
+    // the cache/copy-engine ranges deliberately (num_mshrs = 4 here, so 2 is
+    // a cache id and 6 an engine id).
     Stats stats;
     SimConfig cfg = make_dramsim3_config(4, "sameline");
     MemFixture f(cfg, stats);
@@ -385,8 +385,8 @@ TEST_CASE("DRAMSim3Memory: idle goes true after drain; reset clears state",
     CHECK_FALSE(mem.is_idle());
     f.tick();
     pump_until_drained(f);
-    // Writes complete on the separate write-ack channel (Plan 2); is_idle()
-    // stays false until the ack is drained.
+    // Writes complete on the separate write-ack channel; is_idle() stays
+    // false until the ack is drained.
     CHECK(mem.current_has_write_ack());
     while (mem.current_has_write_ack()) { (void)pop_write_ack(f); f.commit_cross_stage(); }
     CHECK(mem.is_idle());
@@ -895,21 +895,21 @@ TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
     // Spec sec 5.6: the synthetic write ack releases
     // dramsim3_write_commit_latency_tck DRAM cycles after the write is
     // ISSUED to DRAM -- counted from the line's last chunk being accepted by
-    // AddTransaction, not from submit_write. Before this anchoring, the
-    // timer started when chunks entered the request FIFO; with a FIFO
-    // backlog deeper than the commit latency, every ack released on the
-    // submit-anchored schedule while its chunks were still queued -- the
-    // ack (and the cache's write-through pin release) preceded the write
-    // reaching DRAM.
+    // AddTransaction, not from submit_write. If the timer instead started
+    // when chunks entered the request FIFO, a FIFO backlog deeper than the
+    // commit latency would release every ack on a submit-anchored schedule
+    // while its chunks were still queued -- the ack (and the cache's
+    // write-through pin release) would precede the write reaching DRAM.
     //
     // Construct the backlog deterministically by making the DRAM clock 4x
     // SLOWER than the fabric clock (ticks_per_fabric = 0.25 -> at most one
     // chunk issues every 4 fabric cycles) and submitting 6 lines' worth of
     // chunks (24) up front. Issuance alone then needs >= 24 DRAM ticks
     // (~96 fabric cycles); the last write's ack cannot release before
-    // ~(24 + 30) ticks (~216 fabric cycles). The old submit-anchored timer
-    // released ALL 6 acks at ~30 ticks (~120-130 fabric cycles), so the
-    // lower bound below fails on the old behavior with a wide margin.
+    // ~(24 + 30) ticks (~216 fabric cycles). A submit-anchored timer would
+    // instead release all 6 acks at ~30 ticks (~120-130 fabric cycles),
+    // well under the lower bound below -- catching the regression with a
+    // wide margin.
     Stats stats;
     SimConfig cfg = make_dramsim3_config(4, "ackissuance");
     cfg.fpga_clock_mhz = 400.0;
@@ -951,8 +951,8 @@ TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
     // Issuance-anchored lower bound: 24 chunks at <= 1 chunk / 4 fabric
     // cycles, then a 30-DRAM-tick (~120-fabric-cycle) commit window for the
     // last line. DRAM-side refresh/bank stalls only push this later, so
-    // the bound is safe; the old submit-anchored release (~130 fabric
-    // cycles) sits far below it.
+    // the bound is safe; a submit-anchored release (~130 fabric cycles)
+    // would sit far below it.
     CHECK(last_ack_cycle >= 160);
 
     CHECK(mem.in_flight_count() == 0);

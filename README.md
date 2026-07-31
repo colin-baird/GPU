@@ -90,7 +90,8 @@ tools/                      Developer tooling (Python)
   spill_interleave_pass.py    Spill-interleave assembly pass (off(sp) spills -> tp-relative interleaved arena)
   bench_compare.py            A/B benchmark comparison and history tracking
   lint_timing_naming.py       Cross-stage accessor-naming lint
-  gpt2_model.py               GPT-2 124M Phase-0 tool (numpy-only): float reference + fixed-point quant study + artifact/golden emitter
+  lint_no_plan_refs.py        No plan-doc references in source comments
+  gpt2_model.py               GPT-2 124M fixed-point reference tool (numpy-only): float reference + fixed-point quant study + artifact/golden emitter
 
 resources/                  Design and simulator documentation
 ```
