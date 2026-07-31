@@ -1029,12 +1029,12 @@ Confirmed by these kernels:
 
 ## Provenance / source documents
 
-- `project-plans/timing-bug-hunt-findings.md` — operational ledger from Phase 0–9 of the
-  timing-bug-hunt plan (`project-plans/lively-conjuring-neumann.md`). Contains 20
+- `project-plans/archived/timing-bug-hunt-findings.md` — operational ledger from Phase 0–9 of the
+  timing-bug-hunt plan (`project-plans/archived/lively-conjuring-neumann.md`). Contains 20
   numbered F-NN findings, audit row verdicts, Phase 6 synthetic-kernel results, and a
   detailed session log. Session-log content is preserved here only as the cross-cutting
   themes section; the per-day commentary is left in the original ledger if you want it.
-- `project-plans/spec-vs-sim-audit.md` — read-only spec-vs-impl audit run in two passes
+- `project-plans/archived/spec-vs-sim-audit.md` — read-only spec-vs-impl audit run in two passes
   (date 2026-04-28). Pass 1 surfaced 4 critical / ~22 moderate / ~17 minor; Pass 2
   added 3 critical / ~25 moderate / ~20 minor. Original triage tables remain in the
   source file; this consolidation reproduces the items themselves under unified priority

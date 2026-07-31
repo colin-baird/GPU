@@ -1,7 +1,7 @@
 # Timing Bug Hunt — Progress
 
-> Plan: `/workspace/project-plans/lively-conjuring-neumann.md`
-> Findings: `/workspace/project-plans/timing-bug-hunt-findings.md`
+> Plan: `/workspace/project-plans/archived/lively-conjuring-neumann.md`
+> Findings: `/workspace/project-plans/archived/timing-bug-hunt-findings.md`
 
 ## Calibration
 

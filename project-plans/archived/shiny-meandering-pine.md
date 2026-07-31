@@ -253,7 +253,7 @@ green. A delta runs the triage procedure below.
   (2) every `Reg<`/`RegFifo<`/`Wire<` member must appear in a
   `register_state(` call; (3) any other plain member must carry a
   `// config` or `// sim-instrumentation` / `// scratch` annotation.
-  Also emit `project-plans/reg-fidelity-audit.md`: a checklist of every
+  Also emit `project-plans/archived/reg-fidelity-audit.md`: a checklist of every
   cross-stage / latch-point `Reg::next()` read, grouped by stage, each to
   be classified in the separate follow-up task as a legitimate
   intra-stage staged read or a genuine same-cycle hazard to convert to
@@ -325,7 +325,7 @@ deltas:
 ## Critical files
 
 **Create:** `sim/include/gpu_sim/timing/reg.h`; `sim/tests/test_reg.cpp`
-(+ `sim/tests/CMakeLists.txt`); `project-plans/reg-fidelity-audit.md`
+(+ `sim/tests/CMakeLists.txt`); `project-plans/archived/reg-fidelity-audit.md`
 (final phase — the follow-up-task checklist).
 
 **Modify (highest-impact):** `tools/lint_timing_naming.py` (final phase);

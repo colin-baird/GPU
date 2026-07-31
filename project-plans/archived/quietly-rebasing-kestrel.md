@@ -206,7 +206,7 @@ Surfaces mirror `TWAIT`'s (`sim/src/decoder.cpp:298`, `warp_scheduler.cpp:257,47
     - `resources/kernel_cc_programming_model.md` — hardware-truth 4 and the tiling idiom.
     - `README.md` — the ISA summary lists the tensor instruction set.
     - `UNTESTED.md` — any behavior landed without targeted coverage.
-    - `project-plans/brightly-tiling-heron.md` — amend Phase 2 to drop the IMEM prerequisite
+    - `project-plans/archived/brightly-tiling-heron.md` — amend Phase 2 to drop the IMEM prerequisite
       and its +8 M10K, once this lands.
 
 ---

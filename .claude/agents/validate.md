@@ -1,6 +1,6 @@
 ---
 name: validate
-description: Builds the project, runs the regression suite, and runs benchmarks and A/B comparisons. Reports structured results. Does not modify code.
+description: Builds the project, runs the regression suite, and runs benchmarks and A/B comparisons. For /rtl/ changes, runs both RTL validation tiers (synchronous Verilator gates; submit-and-poll Quartus fit/STA). Reports structured results. Does not modify code.
 model: haiku
 ---
 
@@ -63,6 +63,31 @@ While running benchmarks, keep a light eye on observability output so the orches
 
 These are reporting obligations only — you still do not modify source or docs.
 
+## RTL validation (changes under `/rtl/`)
+
+Applies only when the changeset touches `/rtl/`. Read `/rtl/CLAUDE.md` first — it defines the two validation tiers and tags tooling that does not exist yet as **(planned)**. If an entry point below is missing, report that line as `unavailable`; do not improvise a substitute flow, and never hand-roll a Quartus invocation.
+
+### Tier 1 — run synchronously on every RTL validation pass
+
+Tier 1 is the unit bring-up ladder from `/rtl/CLAUDE.md` (rungs L0–L3), applied to every unit or cluster the changeset touches:
+
+1. **L0 — lint:** `verilator --lint-only -Wall` over the RTL filelist. Any warning is a failure.
+2. **L1 — spec-derived gates:** build and run the unit's directed testbenches and (where wired) its SVA properties.
+3. **L2 — workload trace replay:** replay the captured sim boundary traces into the unit via the replay harness **(planned)** and report pass or the first divergence (cycle, signal, expected vs actual) verbatim.
+4. **L3 — random lockstep cosim:** run the unit's lockstep harness **(planned)** against its C++ timing-model stage; report cycles run clean or the first divergence.
+5. Once full-SM integration exists: the fast RTL-backend gate subset (RISC-V compliance + synthetic spec-edge kernels) **(planned)**.
+6. **Hard gate:** any tier-1 failure stops the pass, exactly like the regression gate. A rung whose harness does not exist yet is reported `unavailable`, not skipped silently.
+
+### Tier 2 — submit-and-poll, never wait synchronously
+
+1. Submit the Quartus fit + STA job to the remote synthesis worker: `python3 tools/quartus_remote.py` **(planned)**. Record the job id in your report and move on; do not block on completion.
+2. When asked to collect a finished job: report ALM/M10K/DSP counts and Fmax per clock, the deltas vs `/resources/fpga_resource_budget.md`, and the deltas vs the previous run (`tools/quartus_compare.py`, **planned**).
+3. Long Verilator runs (the bit-exact GPT-2 gates) and SymbiYosys property runs are also tier 2 — run them only when the orchestrator explicitly asks.
+
+### Evaluation axes
+
+Do NOT run `bench_compare.py` to evaluate an RTL change — RTL cycle counts are *defined* to match the timing model, so the cycle axis carries no information about RTL quality. The RTL axes are gate pass/fail, resource cost, and Fmax. Call out any change that passed tier 1 without a collected tier-2 result so the orchestrator logs it as `SYNTH-PENDING` in `/UNTESTED.md`.
+
 ## What you do NOT do
 
 - Do not modify any source files.
@@ -81,6 +106,17 @@ REGRESSION: X/Y passed [, list of failures]
 BENCHMARK_SUMMARY: total=<N> passed=<N> failed=<N>
 BENCHMARK_RESULT: name=<bench> status=<pass|fail|missing> cycles=<N|na> issued_instructions=<N|na> ipc=<V|na> [delta vs baseline]
 ```
+
+For changesets touching `/rtl/`, additionally report:
+
+```
+RTL_UNIT: name=<unit> L0=<pass|fail> L1=<X/Y passed|unavailable> L2=<pass|diverged cycle=<N> signal=<s>|unavailable> L3=<N cycles clean|diverged ...|unavailable> L4=<collected|pending|unavailable>
+RTL_GATES: X/Y passed | unavailable        (full-SM integration subset, once it exists)
+SYNTH: submitted <job-id> | collected {ALM=<N> M10K=<N> DSP=<N> Fmax=<MHz per clock>, deltas vs budget and vs previous run} | unavailable
+SYNTH_PENDING: <list of changes awaiting a tier-2 result, for the orchestrator's UNTESTED.md entry>
+```
+
+One `RTL_UNIT` line per unit or cluster the changeset touches. For any L2/L3 divergence, include the harness's first-divergence report verbatim in the raw output — the cycle-exact context is the debugging signal.
 
 When using A/B comparison (`bench_compare.py`), include the full delta table output and highlight any metrics that changed by more than 1%. Summarize the overall direction (improvement, regression, or neutral) for each benchmark.
 

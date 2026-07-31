@@ -2,7 +2,7 @@
 
 ## Context
 
-The `reg.h` migration (plan: [`project-plans/shiny-meandering-pine.md`](shiny-meandering-pine.md)) wrapped every state-holding member of the timing model in `Reg<T>` / `RegFifo<T>` / `Wire<T>`. The migration was designed **byte-identical**: every read site was faithfully translated to observe the exact value it observed before the wrap — committed reads use `current()`, staged / mid-evaluate reads use `next()` / `next_mut()`. No behavior was changed and no fidelity bug was repaired or introduced.
+The `reg.h` migration (plan: [`project-plans/archived/shiny-meandering-pine.md`](shiny-meandering-pine.md)) wrapped every state-holding member of the timing model in `Reg<T>` / `RegFifo<T>` / `Wire<T>`. The migration was designed **byte-identical**: every read site was faithfully translated to observe the exact value it observed before the wrap — committed reads use `current()`, staged / mid-evaluate reads use `next()` / `next_mut()`. No behavior was changed and no fidelity bug was repaired or introduced.
 
 That is the prerequisite for this audit. With the migration landed, every same-cycle staged read in the timing model is now visible as a `.next()` call site, and a `grep` is enough to enumerate them. The audit's job is to look at each `.next()` read and decide:
 

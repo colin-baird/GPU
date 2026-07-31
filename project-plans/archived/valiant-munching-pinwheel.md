@@ -3,7 +3,7 @@
 ## Context
 
 A 2026-05-20 audit of the close-the-Reg-family migration
-([`project-plans/sparkling-dazzling-starfish.md`](sparkling-dazzling-starfish.md))
+([`project-plans/archived/sparkling-dazzling-starfish.md`](sparkling-dazzling-starfish.md))
 surfaced eight residual issues — four clear violations of the discipline
 documented in `resources/timing_discipline.md`, and four borderline /
 judgment-call items. Each one slipped past the Phase 7 strict-compliance
@@ -517,7 +517,7 @@ The fix preserves the OR composition: `busy_.value()` is the Wire-backed term (t
 - `sim/include/gpu_sim/timing/writeback_arbiter.h` — new `Wire<bool> busy_`; updated `next_busy()` declaration comment to spell out the Wire + committed-state composition.
 - `sim/src/timing/writeback_arbiter.cpp` — `evaluate()` resets `busy_` at top and `drive(true)` at end when a winner is picked; `reset()` also resets it. `next_busy()` body now reads `busy_.value()` first, then falls through to the source check loop.
 - `resources/timing_discipline.md` row 14 — re-classified `next_busy()` as Wire-backed COMBINATIONAL backward (Phase 10 supersedes the Phase-4 rename description). Wire-reset convention table's Top-of-evaluate row gains `WritebackArbiter::busy_` as a fourth listed wire.
-- `project-plans/valiant-munching-pinwheel.md` — this entry.
+- `project-plans/archived/valiant-munching-pinwheel.md` — this entry.
 
 **Latitude policy invocation: implementation iteration.** First-pass attempt drove the Wire AND removed the `current_has_result()` loop, on the (incorrect) assumption that the two predicate terms were redundant. The build was clean; ctest surfaced the regression at `test_instruction_latency`. Triaged in two minutes (the post-commit / sweep-position-#1 asymmetry above); fix preserves the OR composition. Per the latitude policy, this is exactly the "regression breaks → fix or revert" mode, not test-author around it.
 
@@ -546,7 +546,7 @@ The ALU reads it via `wb_arbiter_->current_was_stalled_last_cycle()` as the dedu
 - `resources/perf_sim_arch.md` — ALUUnit section rewritten: removed the Phase-1 prose about `branch_resolved_`'s empty-seed exploit; added Phase-11 prose about the REGISTERED dedup signal. Constructor `register_state(...)` arg list updated.
 - `resources/gpu_architectural_spec.md` — `branch_resolved_` reference in § Branch / mispredict timing replaced with a description of the consumer-side dedup via the arbiter's stall-history signal.
 - `tools/diagram_extract_md.py` — added row-17 override for the new `WritebackArbiter → ALUUnit REGISTERED` edge so the markdown-extracted diagram matches the AST extractor.
-- `project-plans/valiant-munching-pinwheel.md` — this entry.
+- `project-plans/archived/valiant-munching-pinwheel.md` — this entry.
 
 **Test exposure.** No new tests authored (regression-as-contract). The writeback-contention case at `test_instruction_latency.cpp:286` exercises the exact stall-resolve-side-effect path; it passes byte-identically. Branch tests in `test_branch.cpp` and `test_panic.cpp` exercise the redirect-flush path; all pass. Signal-diagram snapshot test caught the new edge as expected (AST extractor surfaces it automatically); markdown extractor updated to match.
 

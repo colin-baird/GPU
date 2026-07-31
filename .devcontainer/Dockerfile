@@ -32,8 +32,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # and the timing-naming lint's cross-module-read analysis pass. The explicit
 # CLANG_RESOURCE_DIR avoids partial ASTs when libclang cannot find builtin
 # compiler headers.
+# openssh-client/rsync: drive Quartus synthesis on the Parallels VM as a remote
+# build server (see .devcontainer/post-create.sh for the ~/.ssh setup).
 RUN apt-get update && apt-get install -y --no-install-recommends \
   build-essential \
+  openssh-client \
+  rsync \
   clang-18 \
   cmake \
   ninja-build \
@@ -46,6 +50,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ENV LIBCLANG_LIBRARY_PATH=/usr/lib/llvm-18/lib
 ENV CLANG_RESOURCE_DIR=/usr/lib/llvm-18/lib/clang/18
+
+# --- RTL toolchain: OSS CAD Suite (Verilator, Yosys, SymbiYosys, SMT solvers) ---
+# rtl/CLAUDE.md tier 1 runs locally: Verilator is the correctness authority
+# (lint gates, module testbenches, later the runner RTL backend); yosys + sby +
+# the bundled solvers (z3/yices/boolector/bitwuzla) run the rtl/formal/ SVA
+# properties. One coherent toolchain from the YosysHQ nightly build — noble's
+# apt yosys (0.33) is years stale and sby is not packaged at all. Pinned by
+# release date; bumping it changes every tool version, so bump deliberately
+# and re-run the RTL tier-1 gates. locales: verilator's perl wrapper warns on
+# every invocation when LANG=en_US.UTF-8 names an ungenerated locale.
+ARG OSS_CAD_SUITE_DATE=2026-07-29
+RUN apt-get update && apt-get install -y --no-install-recommends locales && \
+  locale-gen en_US.UTF-8 && \
+  apt-get clean && rm -rf /var/lib/apt/lists/* && \
+  arch=$(dpkg --print-architecture) && \
+  case "$arch" in arm64) suite_arch=linux-arm64 ;; amd64) suite_arch=linux-x64 ;; \
+    *) echo "no oss-cad-suite build for $arch" && exit 1 ;; esac && \
+  curl -fsSL -o /tmp/oss-cad-suite.tgz \
+    "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_SUITE_DATE}/oss-cad-suite-${suite_arch}-$(echo "$OSS_CAD_SUITE_DATE" | tr -d -).tgz" && \
+  tar -xzf /tmp/oss-cad-suite.tgz -C /opt && \
+  rm /tmp/oss-cad-suite.tgz
+ENV PATH=/opt/oss-cad-suite/bin:$PATH
 
 # --- User setup (from base template) ---
 RUN existing_user=$(getent passwd $USER_UID | cut -d: -f1) && \

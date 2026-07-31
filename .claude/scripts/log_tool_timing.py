@@ -17,12 +17,15 @@ Exits 0 unconditionally and writes nothing to stdout/stderr so the hook
 stays invisible to the model.
 """
 import json
-import os
 import sys
 import time
 from pathlib import Path
 
-PROJECT_DIR = os.environ.get("CLAUDE_PROJECT_DIR") or str(Path(__file__).resolve().parents[2])
+# Anchor on the script's own location (<root>/.claude/scripts/), not
+# CLAUDE_PROJECT_DIR: when Claude Code is launched from a subdirectory of the
+# repo, CLAUDE_PROJECT_DIR points at that subdirectory, which would scatter
+# logs into e.g. rtl/.claude/logs/.
+PROJECT_DIR = str(Path(__file__).resolve().parents[2])
 LOG_FILE = Path(PROJECT_DIR) / ".claude" / "logs" / "tool_timing.jsonl"
 
 

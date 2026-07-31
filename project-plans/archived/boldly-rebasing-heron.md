@@ -25,7 +25,7 @@
   sweep of the 32-set L1. (The session's first diagnosis — A half-line re-fetch — was a
   confounded isolation: nw=8→4 halves A passes and warp count together. Recorded in
   `evenly-lining-egret.md`.)
-- **Stage 3 as written below is superseded** by `project-plans/evenly-lining-egret.md`:
+- **Stage 3 as written below is superseded** by `project-plans/archived/evenly-lining-egret.md`:
   first eliminate the arena reloads (recompute lane-swizzle invariants from CSRs — the
   fix-loop's hoist-to-memory was a pessimization at a ~100% miss rate), then full-line A
   staging (`w_A→1`) at the existing 32 KB SMEM. Predicted after both: DRAM ≈ 2.8 MB,

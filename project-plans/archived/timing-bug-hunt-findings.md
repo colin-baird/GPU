@@ -1,7 +1,7 @@
 # Timing Bug Hunt — Findings Ledger
 
-> Plan: `/workspace/project-plans/lively-conjuring-neumann.md`
-> Progress: `/workspace/project-plans/timing-bug-hunt-progress.md`
+> Plan: `/workspace/project-plans/archived/lively-conjuring-neumann.md`
+> Progress: `/workspace/project-plans/archived/timing-bug-hunt-progress.md`
 
 ## Finding schema
 

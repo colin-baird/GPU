@@ -219,7 +219,7 @@ Note: `ALUUnit::branch_resolved_` is the documented exception (deliberate non-re
 - Update `resources/timing_discipline.md`: add `PulseReg<T>`; describe the durable-state-as-register and combinational-state-as-Wire principles as the explicit rule.
 - Update `resources/cpp_coding_standard.md` § Cross-stage accessor naming and the timing-state-shape rules.
 - Update `sim/include/gpu_sim/timing/reg.h` header comment block (the "every state-holding member is exactly one of" list) to reflect the four-kinds taxonomy.
-- Delete `project-plans/reg-fidelity-audit.md` once its successor (this plan) is complete — or update it to reflect what the audit no longer needs to cover.
+- Delete `project-plans/archived/reg-fidelity-audit.md` once its successor (this plan) is complete — or update it to reflect what the audit no longer needs to cover.
 
 **Validation:** build + ctest + bench. Critically, the lint must catch every violation; spot-check by intentionally introducing a plain `bool foo_;` to a timing header and confirming the lint flags it before reverting.
 
@@ -267,7 +267,7 @@ embedding_gather:         49002
 layernorm_lite:            9933
 ```
 
-Captured via `bash ./tests/run_workload_benchmarks.sh --build-dir build` on a clean Release build (DRAMSim3 backend not enabled in this build). All 6 benchmarks passed. Working-tree dirty only by `project-plans/goofy-humming-dream.md` (this file).
+Captured via `bash ./tests/run_workload_benchmarks.sh --build-dir build` on a clean Release build (DRAMSim3 backend not enabled in this build). All 6 benchmarks passed. Working-tree dirty only by `project-plans/archived/goofy-humming-dream.md` (this file).
 
 ### Phase 0
 
@@ -537,14 +537,14 @@ Per `CLAUDE.md` trigger table:
 - **`resources/cpp_coding_standard.md`** — REQUIRED. Update the timing-state-shape rules. Every non-const, non-instrumentation member of a timing class must be `Reg`/`RegFifo`/`PulseReg`/`Wire`. The `// scratch` annotation is replaced by `Wire<T>`.
 - **`resources/perf_sim_arch.md`** — REQUIRED. New primitive `PulseReg<T>` in `reg.h`; per-stage type changes where the audit re-shapes members.
 - **`AGENTS.md` / `CLAUDE.md`** — verify; likely no edit (this phasing doc is not a permanent reference artifact). If kept after completion, add it to Key References; otherwise delete after Phase 8.
-- **`project-plans/reg-fidelity-audit.md`** — supersede or delete. The fidelity-audit task was explicitly separate from the byte-identical migration; this refactor does the part the audit pointed at (eliminating same-cycle-write-to-committed-state). After Phase 8, the audit checklist is either obsolete or reduces to whatever `.next()` reads remain (none of which should now be cross-class).
+- **`project-plans/archived/reg-fidelity-audit.md`** — supersede or delete. The fidelity-audit task was explicitly separate from the byte-identical migration; this refactor does the part the audit pointed at (eliminating same-cycle-write-to-committed-state). After Phase 8, the audit checklist is either obsolete or reduces to whatever `.next()` reads remain (none of which should now be cross-class).
 - **`UNTESTED.md`** — no entry; the refactor preserves existing behavior (modulo documented per-phase deltas), so the existing regression suite is the contract.
 - **`tools/lint_timing_naming.py`** docstring + `tests/test_signal_diagram.py` doc comment — update to mention the strengthened taxonomy and `PulseReg<T>`.
 
 ## Critical files
 
 **Create:**
-- `project-plans/goofy-humming-dream.md` (this file).
+- `project-plans/archived/goofy-humming-dream.md` (this file).
 
 **Modify (largest scope):**
 - `sim/include/gpu_sim/timing/reg.h` — add `PulseReg<T>`; delete `current_mut()` from `Reg<T>` (Phase 8); rewrite header comment block.
@@ -562,7 +562,7 @@ Per `CLAUDE.md` trigger table:
 - `sim/tests/test_warp_scheduler.cpp` — Phase 1 (verify seed_all calls).
 
 **Documentation (per Doc Sync above):**
-- `resources/timing_discipline.md`, `resources/cpp_coding_standard.md`, `resources/perf_sim_arch.md`, `project-plans/reg-fidelity-audit.md`.
+- `resources/timing_discipline.md`, `resources/cpp_coding_standard.md`, `resources/perf_sim_arch.md`, `project-plans/archived/reg-fidelity-audit.md`.
 
 ## Verification
 

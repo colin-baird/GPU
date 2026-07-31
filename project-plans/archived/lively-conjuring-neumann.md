@@ -13,7 +13,7 @@ User has selected the **aggressive + read-only instrumentation** scope tier. All
 
 ## Outputs
 
-- **Findings ledger:** `/workspace/project-plans/timing-bug-hunt-findings.md` (appendable, single file, schema below).
+- **Findings ledger:** `/workspace/project-plans/archived/timing-bug-hunt-findings.md` (appendable, single file, schema below).
 - **Raw data dump:** `/workspace/traces/bughunt/{stats,trace}/<config>/<bench>.json`.
 - **Read-only instrumentation diffs:** committed only after user review; staged in a working branch `bughunt/observability`.
 - **Synthetic kernels (Phase 6):** added under `/workspace/tests/synthetic/<kernel>_bench/` mirroring existing benchmark layout.
@@ -55,7 +55,7 @@ The 5h rolling usage window cannot be queried mid-session, so the hunt is struct
 
 ### Progress tracker
 
-`/workspace/project-plans/timing-bug-hunt-progress.md` is the single source of resume state. Schema:
+`/workspace/project-plans/archived/timing-bug-hunt-progress.md` is the single source of resume state. Schema:
 
 ```
 # Timing Bug Hunt — Progress
@@ -143,7 +143,7 @@ Recommended routine:
 - **Cron**: daily at 04:00 user-local time (least likely to overlap with interactive use; ensures the 5h window has fully decayed).
 - **Effort**: high by default; bump to xhigh manually before sessions that will run Phase 4/5/7.
 - **Prompt**:
-  > Resume the timing bug hunt at `/workspace/project-plans/lively-conjuring-neumann.md`. Read `timing-bug-hunt-progress.md`, execute the next atom under `## Next`, update progress, and stop after 90 min wall OR 5 atoms (or whatever calibration sets). Do not re-do completed atoms. Do not create new atoms or change the plan. End with a session-log entry in the findings ledger.
+  > Resume the timing bug hunt at `/workspace/project-plans/archived/lively-conjuring-neumann.md`. Read `timing-bug-hunt-progress.md`, execute the next atom under `## Next`, update progress, and stop after 90 min wall OR 5 atoms (or whatever calibration sets). Do not re-do completed atoms. Do not create new atoms or change the plan. End with a session-log entry in the findings ledger.
 
 User can also launch interactive sessions any time; the same protocol applies. If weekly cap is depleted partway, finished atoms persist and Phase 9 can run cheaply at the start of the next week.
 
@@ -383,7 +383,7 @@ To validate this plan executed correctly:
 
 1. **Build clean:** `cmake --build /workspace/build -j8` succeeds.
 2. **Phase 1 dataset complete:** `find /workspace/traces/bughunt -name '*.json' | wc -l` ≥ 96 (8 configs × 6 benches × 2 [stats+trace]). Lower count = missing tuples; investigate.
-3. **Findings ledger populated:** `/workspace/project-plans/timing-bug-hunt-findings.md` exists with at least one finding per phase that ran (excluding "all clean" outcomes, which are still recorded as `## Phase N: clean`).
+3. **Findings ledger populated:** `/workspace/project-plans/archived/timing-bug-hunt-findings.md` exists with at least one finding per phase that ran (excluding "all clean" outcomes, which are still recorded as `## Phase N: clean`).
 4. **All phase logs present:** each phase's `## Phase N session log` block recorded with start time, end time, files inspected, sub-agent IDs (if used).
 5. **Tests still pass:** `ctest --test-dir /workspace/build` green (regression protection if Phase 8 instrumentation landed).
 6. **Spec & docs untouched:** `git diff main -- resources/gpu_architectural_spec.md` empty (the hunt does not modify spec; clarifications are findings only).

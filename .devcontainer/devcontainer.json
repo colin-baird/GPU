@@ -27,7 +27,7 @@
     }
   },
   "remoteUser": "dev",
-  "initializeCommand": "mkdir -p ${localEnv:HOME}/.claude-state/gpu-sim/projects ${localEnv:HOME}/.claude-state/gpu-sim/sessions ${localEnv:HOME}/.claude-state/gpu-sim/shell-snapshots ${localEnv:HOME}/.claude-state/gpu-sim/file-history ${localEnv:HOME}/.claude-state/gpu-sim/tasks ${localEnv:HOME}/.claude-state/gpu-sim/backups && { cp -n ${localEnv:HOME}/.claude/settings.json ${localEnv:HOME}/.claude-state/gpu-sim/settings.json 2>/dev/null || true; } && { [ -s ${localEnv:HOME}/.claude-state/gpu-sim/settings.json ] || echo '{}' > ${localEnv:HOME}/.claude-state/gpu-sim/settings.json; } && touch ${localEnv:HOME}/.claude-state/gpu-sim/history.jsonl && { [ -s ${localEnv:HOME}/.claude-state/gpu-sim/.claude.json ] || echo '{}' > ${localEnv:HOME}/.claude-state/gpu-sim/.claude.json; } && { [ -f ${localEnv:HOME}/.claude/.credentials.json ] || echo '{}' > ${localEnv:HOME}/.claude/.credentials.json; }",
+  "initializeCommand": "mkdir -p ${localEnv:HOME}/.claude-state/gpu-sim/projects ${localEnv:HOME}/.claude-state/gpu-sim/sessions ${localEnv:HOME}/.claude-state/gpu-sim/shell-snapshots ${localEnv:HOME}/.claude-state/gpu-sim/file-history ${localEnv:HOME}/.claude-state/gpu-sim/tasks ${localEnv:HOME}/.claude-state/gpu-sim/backups && { cp -n ${localEnv:HOME}/.claude/settings.json ${localEnv:HOME}/.claude-state/gpu-sim/settings.json 2>/dev/null || true; } && { [ -s ${localEnv:HOME}/.claude-state/gpu-sim/settings.json ] || echo '{}' > ${localEnv:HOME}/.claude-state/gpu-sim/settings.json; } && touch ${localEnv:HOME}/.claude-state/gpu-sim/history.jsonl && { [ -s ${localEnv:HOME}/.claude-state/gpu-sim/.claude.json ] || echo '{}' > ${localEnv:HOME}/.claude-state/gpu-sim/.claude.json; } && { [ -f ${localEnv:HOME}/.claude/.credentials.json ] || echo '{}' > ${localEnv:HOME}/.claude/.credentials.json; } && mkdir -p ${localEnv:HOME}/.claude-state/gpu-sim/ssh && chmod 700 ${localEnv:HOME}/.claude-state/gpu-sim/ssh && { [ -f ${localEnv:HOME}/.claude-state/gpu-sim/ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N '' -C gpu-sim-devcontainer -f ${localEnv:HOME}/.claude-state/gpu-sim/ssh/id_ed25519; } && { ssh-keyscan -t ed25519 -T 5 ubuntu-linux-2404.local > ${localEnv:HOME}/.claude-state/gpu-sim/ssh/known_hosts 2>/dev/null || touch ${localEnv:HOME}/.claude-state/gpu-sim/ssh/known_hosts; }",
   "mounts": [
     "source=gpu-sim-bashhistory-${devcontainerId},target=/commandhistory,type=volume",
     "source=${localEnv:HOME}/.claude-state/gpu-sim/projects,target=/home/dev/.claude/projects,type=bind",
@@ -40,7 +40,8 @@
     "source=${localEnv:HOME}/.claude-state/gpu-sim/history.jsonl,target=/home/dev/.claude/history.jsonl,type=bind",
     "source=${localEnv:HOME}/.claude-state/gpu-sim/.claude.json,target=/home/dev/.claude/.claude.json,type=bind",
     "source=${localEnv:HOME}/.claude/statusline-command.sh,target=/home/dev/.claude/statusline-command.sh,type=bind,readonly",
-    "source=${localEnv:HOME}/.claude/.credentials.json,target=/home/dev/.claude/.credentials.json,type=bind"
+    "source=${localEnv:HOME}/.claude/.credentials.json,target=/home/dev/.claude/.credentials.json,type=bind",
+    "source=${localEnv:HOME}/.claude-state/gpu-sim/ssh,target=/home/dev/.ssh-host,type=bind,readonly"
   ],
   "containerEnv": {
     "CLAUDE_CONFIG_DIR": "/home/dev/.claude"

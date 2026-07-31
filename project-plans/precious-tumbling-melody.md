@@ -4,7 +4,7 @@
 
 The project has reached its first end-to-end inference bench (`tests/mlp_forward_cc/`:
 gather → linear+SiLU → linear → RMSNorm → logits in one launch). The natural next step —
-explicitly deferred as "phase 2" in `project-plans/calmly-chaining-crane.md` — is a real
+explicitly deferred as "phase 2" in `project-plans/archived/calmly-chaining-crane.md` — is a real
 transformer: **GPT-2 124M with real weights**, producing next-token logits that agree with
 the actual float model.
 
@@ -32,7 +32,7 @@ the actual float model.
 | **Validated `gpt2` SFU image preset** (GELU-tanh, TANH, EXP2NEG, RECIP, RSQRT, LOG2, RECIP_NORM) + real GPT-2 activation captures (`captures/gpt2.npz`) | `tools/sfu_tablegen.py`, `tools/sfu_capture.py` |
 | Weight tile packer (B-operand transposed 256-B tiles) | `tests/common/weight_tile_packer.h` |
 | Raw-blob loader into external memory | `load_data()` in `sim/src/elf_loader.cpp` |
-| Accuracy groundwork: "store attention P max-scaled, not normalized"; RECIP_NORM for real softmax rows | `project-plans/warmly-saturating-otter-accuracy.md` |
+| Accuracy groundwork: "store attention P max-scaled, not normalized"; RECIP_NORM for real softmax rows | `project-plans/archived/warmly-saturating-otter-accuracy.md` |
 
 **New builds:** true LayerNorm (mean subtraction + per-channel γ/β), in-kernel softmax with
 runtime max + causal mask, attention (runtime-computed Kᵀ/V operand staging — the

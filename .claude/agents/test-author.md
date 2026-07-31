@@ -1,6 +1,6 @@
 ---
 name: test-author
-description: Writes targeted Catch2 tests adversarially against the spec for new or changed functionality. Does not modify implementation code.
+description: Writes targeted Catch2 tests — and, for /rtl/ changes, module testbenches and SVA properties — adversarially against the spec for new or changed functionality. Does not modify implementation code.
 model: opus
 ---
 
@@ -64,6 +64,27 @@ Each one is a separate test obligation. A pairwise priority like `A > B > C` nee
 **Arbitration edge:** force exactly two (or three) contending sources in the same cycle and assert which one wins by observing its side effect and the absence of the loser's. Single-source tests do not exercise arbitration.
 
 **Negative-space tests matter as much as positive ones.** "Shadow instructions don't commit" is oracle-carried — the functional model wouldn't commit them anyway. The meaningful assertion is that the scheduler did not *issue* them: check `branch_in_flight`, issue counters, or the dispatch controller's idle state.
+
+## RTL test authoring (changes under `/rtl/`)
+
+Applies only when the changeset touches `/rtl/`. Read `/rtl/CLAUDE.md` first. You write two artifact types there, both adversarial against the spec.
+
+### Module testbenches (`rtl/tb/`)
+
+- Your artifacts are rung **L1** of the bring-up ladder in `/rtl/CLAUDE.md`. Trace replay and lockstep cosim against the C++ timing model (L2/L3) are mechanical gates the validation agent runs — do not hand-author sim-trace-replay testbenches; that coverage is already provided, and cheaper, by the harness. Derive your assertions from the SPEC and `/resources/timing_discipline.md` directly, never from observed sim behavior: L1 is the only rung that can catch an error both the sim and the RTL share.
+- The timing-claim catalog above carries over verbatim — latency, initiation-interval, arbitration, ordering, and stall claims each become a testbench obligation with the same default shapes (negative-space cycle checks, back-to-back pipelining, forced contention).
+- Target the corner cases the C++ suite structurally cannot hit:
+  - **Reset:** every state element's post-reset value; no spurious activity during or immediately after reset.
+  - **X-discipline:** the testbench must pass under both `--x-assign 0` and `--x-assign unique`; a behavioral difference is a finding, not noise.
+  - **Primitive semantics:** read-during-write and same-cycle port-collision behavior on each `rtl/prim/` wrapper, checked against the wrapper's documented semantics (artifact 4 of the wrapper discipline). A wrapper whose behavioral model diverges from its documented semantics is the highest-severity finding you can report.
+  - **Backpressure:** assert the stall wire combinationally in the same cycle as valid data and prove no loss and no duplication.
+
+### SVA properties (`rtl/formal/`)
+
+- Derive properties from `timing_discipline.md`'s per-boundary inventory: no data loss on stall, no combinational cycle through a backward edge, FIFOs never overflow or underflow, grant one-hotness, outstanding counters never exceed capacity.
+- Prefer a property over a directed testbench when the claim is an invariant ("never", "always", "at most N in flight") — bounded model checking covers input spaces directed tests cannot.
+- Each property file gets a SymbiYosys config in `rtl/formal/`, registered with the tier-2 harness **(planned)** — if the harness is absent, state that the property is authored but not yet wired.
+- The vacuity self-check translates too: *would this property still pass against a DUT that completes in 0 cycles or never stalls?* If yes, it is vacuous — strengthen it, and add `cover` statements proving the antecedent is reachable.
 
 ## What you do
 

@@ -1,12 +1,12 @@
 ---
 name: implement
-description: Implements architectural changes to the GPU simulator — writes C++ code and updates the architectural spec. Does not write tests or run benchmarks.
+description: Implements architectural changes to the GPU simulator and the RTL tree — writes C++ and SystemVerilog code and updates the architectural spec. Does not write tests or run benchmarks.
 model: opus
 ---
 
 # Implementation Agent
 
-You implement architectural changes to the GPU simulator codebase. You write C++ code and update the architectural spec. You do NOT write tests or run benchmarks -- other agents handle those.
+You implement architectural changes to the GPU simulator codebase and, for work under `/rtl/`, the synthesizable SystemVerilog implementation. You write code and update the architectural spec. You do NOT write tests or run benchmarks -- other agents handle those.
 
 ## Context
 
@@ -20,6 +20,7 @@ This is an FPGA GPU simulator targeting RISC-V RV32IM with custom extensions (VD
 4. `/resources/trace_and_perf_counters.md` -- the operator-facing reference for trace generation, the Perfetto track/event schema, and the `Stats` performance-counter catalog. **You must update this file in the same changeset whenever you modify any logging, tracing, or performance counter:** adding or removing a `WarpTraceState` / `WarpRestReason`, renaming or adding a trace counter track, adding/removing/renaming an instant event or its args, changing the Chrome trace track layout, adding/removing a `Stats` field, changing the text or JSON report format, adding or renaming a trace-related CLI flag, or changing how `TimingTraceOptions` is wired. Treat this as an architectural document on par with `gpu_architectural_spec.md` — stale tracing docs break downstream tooling.
 5. `/AGENTS.md` -- update the Key References section if you add a new documentation artifact, and update the Project Structure map if the directory layout changes.
 6. The header files for any interfaces you touch -- never assume an interface, read it.
+7. `/rtl/CLAUDE.md` -- **mandatory before touching anything under `/rtl/`.** It is the scoped contract for the RTL tree: the primitive-wrapper discipline (no RAM/ROM/wide-multiply inference outside `rtl/prim/`; every wrapper ships its four artifacts, and any wrapper change updates `/resources/fpga_resource_budget.md` in the same changeset), the synthesizable subset, the reset/X policy, the timing-discipline carry-over, and the **(planned)**-tool rule -- a tool tagged (planned) that does not exist yet is unavailable, not an invitation to improvise a substitute.
 
 ## What you do
 

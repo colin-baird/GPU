@@ -14,7 +14,7 @@ The fix is the standard synchronous-pipeline discipline:
 
 This is a deliberate fidelity gain; per-benchmark cycle counts will regress and the regressions are documented as expected.
 
-**Scope:** this plan covers the issue/execute path, branch resolution, the evaluate sweep reversal, the combinational-backward redirect conversion, and the discipline-wide tooling and documentation tightening. The memory subsystem (LdSt FIFO, Coalescing→Cache, Coalescing.claim→Gather, Gather→WritebackArbiter, cache↔mem_if carve-out) is covered separately by `/workspace/project-plans/phase-10-memory-discipline.md`.
+**Scope:** this plan covers the issue/execute path, branch resolution, the evaluate sweep reversal, the combinational-backward redirect conversion, and the discipline-wide tooling and documentation tightening. The memory subsystem (LdSt FIFO, Coalescing→Cache, Coalescing.claim→Gather, Gather→WritebackArbiter, cache↔mem_if carve-out) is covered separately by `/workspace/project-plans/archived/phase-10-memory-discipline.md`.
 
 ## Sequencing
 
@@ -37,7 +37,7 @@ Shared files with the memory plan (memory plan's edits already landed; this plan
 
 The refactor is sequenced so each phase builds successfully and runs the full regression suite. Phases 10A, 10B.0.5, and 10D are byte-identical to the post-memory baseline; every other phase has a deliberate per-benchmark cycle delta captured by `python3 tools/bench_compare.py --baseline <phase-start-ref>`.
 
-*Note on phase numbering: there is no Phase 10C. The letter is intentionally unused — phases here run 10A, 10B (with substeps), 10D, 10E, 10F, 10G. The memory subsystem work is numbered separately as the M-series in `/workspace/project-plans/phase-10-memory-discipline.md`.*
+*Note on phase numbering: there is no Phase 10C. The letter is intentionally unused — phases here run 10A, 10B (with substeps), 10D, 10E, 10F, 10G. The memory subsystem work is numbered separately as the M-series in `/workspace/project-plans/archived/phase-10-memory-discipline.md`.*
 
 **Per-phase test-repair discipline.** Every phase that renames a public accessor or shifts cycle counts repairs its own affected tests *inside the same atomic commit*. The per-phase verification gate ("`cmake --build` succeeds", "`ctest` passes") is real — test repair is **not** deferred to a later phase. Three categories:
 

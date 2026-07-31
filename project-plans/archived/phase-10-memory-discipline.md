@@ -2,7 +2,7 @@
 
 ## Context
 
-The simulator's cross-stage signaling refactor (the broader Phase 10) eliminates COMBINATIONAL forward data edges throughout the timing model: every forward data edge becomes REGISTERED, only backward control may be combinational, and the evaluate sweep reverses to back-to-front. This plan covers the **memory subsystem half of that refactor** as an independently executable workstream. The issue/execute path, branch resolution, sweep reversal, and combinational-backward redirect are owned by `/workspace/project-plans/phase-10-pipeline-discipline.md`.
+The simulator's cross-stage signaling refactor (the broader Phase 10) eliminates COMBINATIONAL forward data edges throughout the timing model: every forward data edge becomes REGISTERED, only backward control may be combinational, and the evaluate sweep reverses to back-to-front. This plan covers the **memory subsystem half of that refactor** as an independently executable workstream. The issue/execute path, branch resolution, sweep reversal, and combinational-backward redirect are owned by `/workspace/project-plans/archived/phase-10-pipeline-discipline.md`.
 
 The memory subsystem audit found three forward-data violations that need conversion (LdSt→Coalescing FIFO, Coalescing→Cache process_load/store, Coalescing→Gather claim), one writeback-arbiter source (Gather→WritebackArbiter result-ready predicate) that aligns with the issue-execute plan's 10B.1 pattern, and one cache↔mem_if boundary that stays as a documented trusted-subsystem carve-out. Cache internals (tags, MSHRs, write_buffer) and the gather-buffer write-port arbitration are correct as-is and remain direct mutations — both are documented internal carve-outs (per discipline doc rows 10 and 11).
 
