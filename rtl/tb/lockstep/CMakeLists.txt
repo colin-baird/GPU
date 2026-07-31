@@ -81,6 +81,7 @@ math(EXPR RTL_LOCKSTEP_MEM_ITERATIONS "1200 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_CMD_FE_ITERATIONS "300 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_STAGE_ITERATIONS "24 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_SEQ_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
+math(EXPR RTL_LOCKSTEP_DRAIN_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
 
 foreach(xmode IN ITEMS 0 unique)
     add_rtl_lockstep_exe(rtl_lockstep_tensor_array_x${xmode}
@@ -131,6 +132,19 @@ foreach(xmode IN ITEMS 0 unique)
     add_test(NAME rtl_lockstep_tensor_seq_x${xmode}
              COMMAND rtl_lockstep_tensor_seq_x${xmode}
                      --iterations=${RTL_LOCKSTEP_SEQ_ITERATIONS})
+
+    add_rtl_lockstep_exe(rtl_lockstep_tensor_drain_x${xmode}
+                         lockstep_tensor_drain.cpp
+                         tensor_drain.f tensor_drain Vtensor_drain ${xmode})
+    # Two references: the absolute-cycle contract model the unit's L1 suite also
+    # uses, and -- for the spec 4.3 status alone -- a port of the sim's own
+    # accumulate_read_parity() predicate, so the signal the scheduler consults is
+    # compared against the derivation the scheduler's own model uses.
+    target_include_directories(rtl_lockstep_tensor_drain_x${xmode} PRIVATE
+                               ${RTL_ROOT}/tb/tensor_drain)
+    add_test(NAME rtl_lockstep_tensor_drain_x${xmode}
+             COMMAND rtl_lockstep_tensor_drain_x${xmode}
+                     --iterations=${RTL_LOCKSTEP_DRAIN_ITERATIONS})
 endforeach()
 
 # The comparator's self-check. Each mutation breaks exactly one thing -- and
@@ -142,7 +156,8 @@ endforeach()
 # expect_divergence.sh is the replay half's, unchanged: it requires BOTH a
 # nonzero exit status AND a DIVERGENCE line, so a crash or an argument typo
 # cannot be mistaken for a caught mutation.
-foreach(unit tensor_array tensor_mem tensor_cmd_fe tensor_stage tensor_seq)
+foreach(unit tensor_array tensor_mem tensor_cmd_fe tensor_stage tensor_seq
+             tensor_drain)
     foreach(mutation ref-shift ref-value dut-input-drop freeze-skew)
         add_test(NAME rtl_lockstep_${unit}_mutate_${mutation}
                  COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh

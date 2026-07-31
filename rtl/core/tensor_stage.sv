@@ -260,7 +260,11 @@
 // taken, so smem_rd_en is driven by at most one of them on any cycle. The
 // burst's returned bank row is not consumed here — burst_data_valid_q
 // qualifies smem_rd_data_q for the cluster to route to TMEM, one cycle after
-// the burst cycle, which is exactly when TMEMLD's row write is presented.
+// the burst cycle. The drain tracker drives tensor_mem's depth-1 ovw port on
+// that same cycle, so the row write is PRESENTED one cycle later still — the
+// move write-present runs one cycle behind the timing model's, a documented
+// physical-constraint divergence (see tensor_drain.sv's header): the model
+// moves no data, so it never met the return-register cycle.
 //
 // ---------------------------------------------------------------------
 // FREEZE. `stall` is the COMBINATIONAL backward global writeback-stall freeze

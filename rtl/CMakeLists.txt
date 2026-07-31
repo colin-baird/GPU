@@ -59,6 +59,7 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME tensor_cmd_fe TOP tensor_cmd_fe FLIST tensor_cmd_fe.f)
     add_rtl_unit(NAME tensor_stage TOP tensor_stage FLIST tensor_stage.f)
     add_rtl_unit(NAME tensor_seq TOP tensor_seq FLIST tensor_seq.f)
+    add_rtl_unit(NAME tensor_drain TOP tensor_drain FLIST tensor_drain.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -566,6 +567,113 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  VERILATOR_ARGS -Wall -GSLOTS=2)
         add_test(NAME rtl_tb_tensor_seq_mutant_baseline
                  COMMAND tb_rtl_tensor_seq_mut_baseline)
+
+        # tensor_drain: the orchestrator's drain tracker, checked against its
+        # contract restated as an absolute-cycle event map (tb/tensor_drain/)
+        # plus its bound SVA and the descriptor queue's own checker. Two
+        # parameterizations as separate Verilated models -- the shipped
+        # descriptor depth, and the header's stated bound at the shipped
+        # geometry so the queue runs at its documented capacity -- crossed with
+        # the rule-5 X-discipline double-run. DIM is not swept: spec 4.6.1 fixes
+        # tensor_array_dim at 16 in v1 and tensor_pkg's latency constants are
+        # derived from the package dimension, not from this module's parameter.
+        rtl_read_filelist(TENSOR_DRAIN_FILES tensor_drain.f)
+        set(DRAIN_SFX   d8 d4)
+        set(DRAIN_DEPTH 8  4)
+        list(LENGTH DRAIN_SFX _drain_n)
+        math(EXPR _drain_last "${_drain_n} - 1")
+        set(DRAIN_SVA
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_drain_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_drain_bind.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_bind.sv)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_tensor_drain_x${xmode})
+            add_executable(${_tb} tb/tensor_drain/tb_tensor_drain.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_drain)
+            foreach(_i RANGE ${_drain_last})
+                list(GET DRAIN_SFX ${_i} _sfx)
+                list(GET DRAIN_DEPTH ${_i} _depth)
+                verilate(${_tb}
+                         SOURCES ${TENSOR_DRAIN_FILES} ${DRAIN_SVA}
+                         TOP_MODULE tensor_drain
+                         PREFIX Vtensor_drain_${_sfx}
+                         VERILATOR_ARGS -Wall --assert
+                                        -GDESC_DEPTH=${_depth}
+                                        --x-assign ${xmode} --x-initial ${xmode})
+            endforeach()
+            add_test(NAME rtl_tb_tensor_drain_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # The L1 mutation gate, as for the other units: each arm builds a
+        # deliberately broken copy against the SAME scenarios and requires the
+        # named one to FAIL. No SVA is bound in -- the question is whether the
+        # scenario catches the defect, and a bound property aborting first would
+        # not answer it.
+        set(TENSOR_DRAIN_MUT_FILES ${TENSOR_DRAIN_FILES})
+        list(REMOVE_ITEM TENSOR_DRAIN_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/core/tensor_drain.sv)
+        list(APPEND TENSOR_DRAIN_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_drain/mutants/tensor_drain_mut.sv)
+        set(DRAIN_MUTATIONS WALK_OFF_BY_ONE ROW_NO_INCREMENT LAST_ON_WRONG_BEAT
+                            SWEEP_12BIT MOVE_DONE_AT_C DONE_TMMA_LATE DONE_EARLY
+                            PARITY_LOOKAHEAD_ONE PARITY_LOOKAHEAD_THREE
+                            PARITY_FROM_FOLD NO_BYPASS WALK_NO_FREEZE)
+        set(DRAIN_MUT_SCENARIOS
+            "TensorDrain: a tile's accumulate walk lands one row per cycle (mutant)"
+            "TensorDrain: a tile's accumulate walk lands one row per cycle (mutant)"
+            "TensorDrain: a tile's accumulate walk lands one row per cycle (mutant)"
+            "TensorDrain: a folded sweep never aliases onto a live row (mutant)"
+            "TensorDrain: a TMEMZ drives the overwrite port on its completion cycle (mutant)"
+            "TensorDrain: completions are serialized in arrival order (mutant)"
+            "TensorDrain: a tile's accumulate walk lands one row per cycle (mutant)"
+            "TensorDrain: a tile's accumulate walk lands one row per cycle (mutant)"
+            "TensorDrain: a tile's accumulate walk lands one row per cycle (mutant)"
+            "TensorDrain: the parity status is clamp-blind (mutant)"
+            "TensorDrain: a zero-lead move is served off its own descriptor (mutant)"
+            "TensorDrain: a frozen cycle is not a cycle (mutant)")
+        list(LENGTH DRAIN_MUTATIONS _drain_mut_n)
+        math(EXPR _drain_mut_last "${_drain_mut_n} - 1")
+        foreach(_i RANGE ${_drain_mut_last})
+            list(GET DRAIN_MUTATIONS ${_i} _mut)
+            list(GET DRAIN_MUT_SCENARIOS ${_i} _scenario)
+            string(TOLOWER ${_mut} _mut_lc)
+            set(_tb tb_rtl_tensor_drain_mut_${_mut_lc})
+            add_executable(${_tb} tb/tensor_drain/tb_tensor_drain_mutant.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_drain)
+            verilate(${_tb}
+                     SOURCES ${TENSOR_DRAIN_MUT_FILES}
+                     TOP_MODULE tensor_drain_mut
+                     PREFIX Vtensor_drain_mut
+                     VERILATOR_ARGS -Wall -DMUT_${_mut} -GDESC_DEPTH=8)
+            add_test(NAME rtl_tb_tensor_drain_mutate_${_mut_lc}
+                     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
+                             $<TARGET_FILE:${_tb}> ${_scenario})
+        endforeach()
+
+        # The mutants' baseline: the same copy with NO mutation define, which is
+        # behaviorally the unit. It must PASS the same scenarios -- otherwise a
+        # mutation arm's failure could be copy drift rather than the defect the
+        # arm exists to inject, and every expect-fail above would be vacuous.
+        add_executable(tb_rtl_tensor_drain_mut_baseline
+                       tb/tensor_drain/tb_tensor_drain_mutant.cpp)
+        target_link_libraries(tb_rtl_tensor_drain_mut_baseline PRIVATE catch_main)
+        target_include_directories(tb_rtl_tensor_drain_mut_baseline PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_drain)
+        verilate(tb_rtl_tensor_drain_mut_baseline
+                 SOURCES ${TENSOR_DRAIN_MUT_FILES}
+                 TOP_MODULE tensor_drain_mut
+                 PREFIX Vtensor_drain_mut
+                 VERILATOR_ARGS -Wall -GDESC_DEPTH=8)
+        add_test(NAME rtl_tb_tensor_drain_mutant_baseline
+                 COMMAND tb_rtl_tensor_drain_mut_baseline)
 
         # tensor_array + tensor_mem cluster: the shipped array wired into TMEM
         # through the TB-only harness top, checked against the sim oracle and

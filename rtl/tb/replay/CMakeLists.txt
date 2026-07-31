@@ -74,6 +74,8 @@ add_rtl_replay_exe(rtl_replay_tensor_stage replay_tensor_stage.cpp
                    tensor_stage.f tensor_stage Vtensor_stage)
 add_rtl_replay_exe(rtl_replay_tensor_seq replay_tensor_seq.cpp
                    tensor_seq.f tensor_seq Vtensor_seq)
+add_rtl_replay_exe(rtl_replay_tensor_drain replay_tensor_drain.cpp
+                   tensor_drain.f tensor_drain Vtensor_drain)
 
 # ---- capture fixtures + retro-fill replays --------------------------------
 #
@@ -159,4 +161,21 @@ foreach(workload matmul attention gpt2)
     add_rtl_replay_test(NAME rtl_replay_tensor_seq_${workload}
                         WORKLOAD ${workload} EXE rtl_replay_tensor_seq
                         TRACE ${rtl_replay_trace_${workload}})
+    add_rtl_replay_test(NAME rtl_replay_tensor_drain_${workload}
+                        WORKLOAD ${workload} EXE rtl_replay_tensor_drain
+                        TRACE ${rtl_replay_trace_${workload}})
+    # The drain tracker's own gate, on top of the two shared perturbations: the
+    # documented move write-present shim REMOVED, i.e. the timing model's
+    # completion cycle expected instead of the RTL's. It must fail, which is what
+    # keeps the divergence in tensor_drain.sv's header a pinned quantity rather
+    # than a drifting one.
+    if(rtl_replay_trace_${workload})
+        add_test(NAME rtl_replay_tensor_drain_${workload}_mutate_no-move-shift
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expect_divergence.sh
+                         $<TARGET_FILE:rtl_replay_tensor_drain>
+                         --trace=${rtl_replay_trace_${workload}}
+                         --mutate=no-move-shift)
+        set_tests_properties(rtl_replay_tensor_drain_${workload}_mutate_no-move-shift
+            PROPERTIES FIXTURES_REQUIRED rtl_replay_trace_${workload})
+    endif()
 endforeach()
