@@ -15,6 +15,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### RTL smem_bank_array + smem_conflict_drain: no L4 fit yet
+- **Date:** 2026-08-01
+- **Commit:** (this change)
+- **What changed:** The first two SMEM cluster units land in `rtl/core/`: `smem_pkg` (scratchpad geometry + the SIMT FIFO record), `smem_bank_array` (32 × `prim_ram_sdp` 32b×256 `OUTPUT_REG=0` — the spec §5.7 banked scratchpad storage), and `smem_conflict_drain` (the combinational one-step bank-conflict election mirroring `bank_conflict_degree()`).
+- **Why untested:** **SYNTH-PENDING** — tier 1 is fully green (L0 lint/smoke both frontends; L1 directed TBs 100k+ assertions, bound SVA, 4/4 mutation arms caught with green baseline; drain cell equivalence-checked against a C++ mirror of the sim's `bank_conflict_degree()` over 12k randomized drains). No Quartus fit exists: the 32-M10K / 0-DSP cost and 150 MHz closure of `smem_bank_array`, and the election blob's timing (32-bank priority pick + 30 b word compares in one cycle), are geometry arguments until the standalone SMEM fit probe runs. The probe is part of the SMEM cluster bring-up's physical rung; this entry clears when it is harvested.
+- **Test priority:** high (the fit probe is the gate for the SMEM unit that composes these)
+
 ### BARRIER × writeback-stall-freeze interaction
 - **Date:** 2026-05-31
 - **Commit:** (this change)

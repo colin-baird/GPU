@@ -28,7 +28,7 @@ rtl/CMakeLists.txt     Tier-1 gate registration: L0 lint/parse-smoke + L1 Verila
 rtl/*.f                Canonical per-top file lists (membership + compile order)
 rtl/prim/              Primitive wrappers -- the ONLY place RAM/ROM/wide-multiply inference appears
 rtl/common/            Generic synthesizable blocks (pure logic; storage via rtl/prim/ wrappers)
-rtl/core/              SM logic -- currently the tensor cluster
+rtl/core/              SM logic -- the tensor cluster, plus the SMEM scratchpad units
 rtl/formal/            SVA property files + their bind files (never synthesized)
 rtl/tb/                Verilator testbenches and the two harness libraries (never synthesized)
 rtl/synth/             Quartus flow scripts, probe tops, fit assertions, harvested reports
@@ -57,6 +57,7 @@ source sets.
 | `pipe_delay.f`, `fifo_reg.f`, `fifo_ram.f` | the three common blocks | `fifo_ram.f` pulls in `prim_ram_sdp` |
 | `tensor_array.f`, `tensor_mem.f`, `tensor_cmd_fe.f`, `tensor_stage.f`, `tensor_seq.f`, `tensor_drain.f` | the six tensor units | each is its own transitive set |
 | `tensor_core_cluster.f` | `tensor_core_cluster` | the union of the six, deduped, in dependency order |
+| `smem_bank_array.f`, `smem_conflict_drain.f` | the two SMEM units | `smem_bank_array.f` pulls in `prim_ram_sdp`; both carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
 | `synth_probe_*.f` (7) | the probe tops | the design's list verbatim plus the probe top appended |
 
 ### CMake integration
@@ -72,7 +73,7 @@ test commands, and the lockstep half links the replay half's support library.
   tails into phantom filenames.
 - **`add_rtl_unit(NAME n TOP t FLIST f)`** -- registers the two L0 gates for one top:
   `rtl_lint_<n>` (`verilator --lint-only -Wall`) and `rtl_yosys_smoke_<n>`
-  (`yosys read_verilog -sv`, the empirical multi-frontend subset check). Registered for all 13
+  (`yosys read_verilog -sv`, the empirical multi-frontend subset check). Registered for all 15
   design tops and all 7 probe tops.
 
 L1 testbenches are built with Verilator's `verilate()`. Three patterns recur:
@@ -220,18 +221,25 @@ non-empty and the invariant bounds `ram_cnt_q` at `DEPTH-1`, so the pointers can
 
 ---
 
-## `rtl/core/` -- SM logic (the tensor cluster)
+## `rtl/core/` -- SM logic
 
-Seven modules plus a package. The composition is: `tensor_cmd_fe` queues and retires commands ->
+Two groups so far: the **tensor cluster** (seven modules plus a package) and the **SMEM scratchpad**
+(two modules plus a package, spec §5.7), the latter still being built bottom-up -- storage and the
+bank-conflict election cell exist; the unit that owns the drain FSM, the grants and the writeback
+does not yet.
+
+The tensor composition is: `tensor_cmd_fe` queues and retires commands ->
 `tensor_stage` admits them, fills operand slots from SMEM and serves the array's read ports ->
 `tensor_seq` decides start cycles and drives the beat runs -> `tensor_array` computes ->
 `tensor_drain` addresses the writes and serializes completions -> `tensor_mem` stores.
 `tensor_core_cluster` wires all six (plus `tensor_pe` inside the array) and is the SM-facing node.
 
-All seven fully qualify package references in their port lists and alias them via `localparam` in the
-body: **no import statement in any form survives the yosys default frontend**
-(`rtl_coding_standard.md` § Imports). All seven CE-gate every register on `tick_en = !stall`, the
-COMBINATIONAL backward global writeback-stall freeze (spec §4.7).
+Every module here fully qualifies package references in its port list and aliases them via
+`localparam` in the body: **no import statement in any form survives the yosys default frontend**
+(`rtl_coding_standard.md` § Imports). All seven tensor modules CE-gate every register on
+`tick_en = !stall`, the COMBINATIONAL backward global writeback-stall freeze (spec §4.7); the two
+scratchpad modules hold no state at all, so freeze safety there is a producer-side obligation stated
+in their headers.
 
 ### `core/tensor_pkg.sv`
 
@@ -590,6 +598,77 @@ dispatch in, FIFO occupancy out (§4.3 gate), SMEM port + ownership (§5.7 / row
 - Sim mirror: the whole of `TensorUnit` plus `FunctionalTensorMemory`.
 - **Fit:** P10 (`rtl-tensor-cluster`) **not yet submitted** -- `SYNTH-PENDING`.
 
+### `core/smem_pkg.sv`
+
+Constants package for the shared-memory scratchpad (spec §5.7). Geometry (`SIZE_WORDS` 8192,
+`ADDR_W` 15, `BANKS` 32, `BANK_DEPTH` 256 = one M10K, `BANK_ROW_W` 8, `BANK_SEL_W` 5,
+`BANK_ROW_BITS` 1024, `WORD_IDX_W` 30, `OOB_BYTES` 32768), the SIMT-path widths (`LANES` 32,
+`LANE_W`/`WARP_W`/`DEST_W`, `FIFO_DEPTH` 4 = `shared_mem_fifo_depth`), and `smem_fifo_entry_t` --
+one complete warp instruction for the decoupling FIFO (`warp`, `dest`, `is_load`, `active_mask`, and
+all `LANES` lane addresses and store words), mapped field-for-field onto the sim's `AddrGenFIFOEntry`
+plus its `TraceEvent`.
+
+- **The package layer is a forest, not a graph.** `SIZE_WORDS`/`ADDR_W`/`BANKS` also exist in
+  `tensor_pkg` (the frozen streamer port list speaks in them) and are **restated** here rather than
+  referenced, because the yosys default frontend rejects a qualified `other_pkg::NAME` **inside a
+  package body** while accepting the identical reference inside a module. Both copies are the spec
+  §5.7 defaults; the merge point is the future tree-wide root package that also absorbs `MAX_WARPS`,
+  and the composition top that instantiates tensor and scratchpad units together is where a
+  mechanical equality check belongs. Same empirical-subset rule as the import ban
+  (`rtl_coding_standard.md` § Packages).
+- **Lane addresses are carried full width** (32 b) rather than pre-decoded to a bank row: the
+  bank-conflict election is defined on the full word index, so an out-of-range lane still contributes
+  its word to its bank and to the cycle count. Range handling and low-bit masking are use-time rules
+  (spec §5.7's clamp-tolerant no-fault path), not representation.
+- A file-wide `UNUSEDPARAM` waiver covers the fact that each top lints against a different subset of
+  the constants (`tensor_pkg` carries the same waiver).
+
+### `core/smem_bank_array.sv`
+
+The scratchpad's storage (spec §5.7): 32 independent `prim_ram_sdp` banks, 256 x 32 b each, at
+`OUTPUT_REG = 0`. **Pure structure** -- no logic, no state, no reset port -- so contract rule 2's
+storage sits in one auditable spot. Address-agnostic by design: it takes a per-bank row index and a
+per-bank enable, never a byte address, because the word/bank decode and the range check belong to the
+requester. Ports are flat vectors (bank *b* owns `[b*W +: W]`), the subset forbidding unpacked ports.
+
+- **Read contract / hold semantics** (header sections of those names): a read accepted at an edge
+  presents its word one cycle later; a cycle with `rd_en` low updates nothing, so `rd_data_q` holds
+  indefinitely. That hold **is** the freeze mechanism -- the module has no `stall` port, and gating
+  `rd_en`/`wr_en` on the tick enable is the producer's obligation.
+- **Read-during-write is UNDEFINED**, inherited verbatim from the wrapper's documented semantics.
+  Nothing is owed: spec §5.7 grants no ordering guarantee between a store and a concurrent read.
+- **`OUTPUT_REG` must stay 0** for two independent reasons the header states: the frozen, fit-confirmed
+  tensor streamer edge is a 1-cycle read with no slack for a second stage, and `prim_ram_sdp`'s
+  internal read pipeline has no clock enable, so at `OUTPUT_REG = 1` a consumer living in logical time
+  under a freeze would lose a datum (`tensor_mem`'s slices are at 0 for the same reason).
+- Sim mirror: none at unit granularity -- its reference is the wrapper's documented semantics
+  (power-up zeros, 1-cycle read, hold-on-`ren`-low), the `rtl/prim/` exception to the L2/L3 rungs.
+- **Fit:** not yet submitted -- `SYNTH-PENDING`. Geometry says 32 M10K / 0 DSP.
+
+### `core/smem_conflict_drain.sv`
+
+One step of the bank-conflict election (spec §5.7), purely combinational: given the residual lane
+mask and every lane's word index it names the lanes retiring this cycle (`serve`) and the per-bank
+routing that retires them (`bank_sel`, `bank_word`, `bank_row`, `bank_lane`). The consumer holds the
+state -- it registers `residual <= residual & ~serve` once per cycle -- so one instance drains one
+step per clock.
+
+- **The step** (header section of that name): each bank takes the **lowest-indexed** residual lane
+  mapping to it, then every residual lane whose word equals a leader's word retires with that leader
+  (broadcast merge). Because the bank index is a *field of* the word, a full-word compare subsumes
+  the sim's same-bank compare; lowest-index leader selection cannot change the step count but matches
+  the sim so the per-step masks agree, not merely their totals.
+- **Cycle equality** (header section of that name): iterating the residual empties it in exactly
+  max-over-banks(distinct merged words per bank) steps -- the definition of the bank-conflict degree
+  that spec §5.7's occupancy `shared_mem_bram_latency_cycles + bank_conflict_degree` charges.
+- **Out-of-range lanes participate** in the election unchecked, which is what keeps the step count
+  bit-exact against the sim; suppressing the access is the consumer's job. Inactive lanes are
+  excluded by never entering `residual`.
+- Sim mirror: `bank_conflict_degree()` (`sim/src/timing/shared_memory_unit.cpp`) -- the single source
+  of truth for the count; one evaluation of this module is one iteration of its residual loop.
+- **Fit:** not yet submitted -- `SYNTH-PENDING`. The 32-way election, the 30-bit word compares and the
+  routing all land in one cycle; it is the scratchpad's timing-risk blob.
+
 ---
 
 ## `rtl/formal/` -- SVA properties and their binds
@@ -610,6 +689,7 @@ synthesis file list.
 | `tensor_stage_sva` / `_bind` | the whole SMEM-facing behavior re-derived from the admit stream alone; **`p_fill_read_addr`** -- the pinned fill read order |
 | `tensor_seq_sva` / `_bind` | invariants rather than equalities: run shape, take-once, and the **grant obligation** (a TMEMLD is never taken without the committed grant -- `tensor_stage` carries the mirror as an assumption) |
 | `tensor_drain_sva` / `_bind` | run shape and abutment, the **fold never aliases onto a live row**, and the two-logical-cycle lead of the §4.3 status |
+| `smem_conflict_drain_sva` / `_bind` | the only **clockless** pair in the tree -- the unit is a pure combinational function, so every obligation is an *immediate* assertion rather than a concurrent property, and the bind carries no clock. Leader election is re-derived by a **descending overwriting sweep** (the structural opposite of the unit's ascending first-write-wins form); the load-bearing clauses are `p_progress` (a non-empty residual always retires someone -- without it a broken election hangs rather than answers wrongly) and `p_one_word_per_bank` / `p_merge_complete`, the two halves of the broadcast-merge rule |
 
 Naming convention: `a_*` are **assumptions** on the driver (the legality preconditions the unit
 headers declare unguarded), `p_*` are the unit's **obligations**, `c_*` are reachability **covers**
@@ -632,7 +712,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | File | Purpose |
 |------|---------|
 | `tb/fifo_common/fifo_tb_common.h` | The shared scenario suite for both FIFOs, templated on the Verilated model class so one suite runs against either -- itself part of the contract under test. The reference is the contract restated as a plain queue (no skid, no bus, no register file); the two 1-cycle latency clauses are encoded in the order of operations in `step()`, so **the model IS the latency check**. Every cycle also checks that no registered output moved before the edge, and the harness *refuses* to drive an illegal push/pop. |
-| `tb/tensor_cmd_fe/expect_tb_failure.sh` | The mutation gate's assertion wrapper: requires both a nonzero exit AND a Catch2 assertion report. A filter matching no test is itself a failure. Reused by all four mutation-gated units. |
+| `tb/tensor_cmd_fe/expect_tb_failure.sh` | The mutation gate's assertion wrapper: requires both a nonzero exit AND a Catch2 assertion report. A filter matching no test is itself a failure. Reused by every mutation-gated unit. |
 | `tb/mutant_drift_guard.py` | The mutation gate's *staleness* wrapper: collapses a `mutants/*_mut.sv` copy's `ifdef MUT_*` constructs to their `else` arms, normalizes the module name, and diffs against `core/<unit>.sv`. Refuses any conditional it cannot collapse -- a construct the guard cannot read is a construct that could hide drift. Registered as `rtl_mutant_drift_<unit>`, one per mutation-gated unit. |
 
 ### Per-unit TB directories
@@ -651,13 +731,15 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/tensor_stage/` | `tensor_stage_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_stage_mut.sv` | the contract restated as a fill engine, a slot ledger, an admit queue and a swizzled read-out; two scenarios go further and pin an **explicit** expected sequence written from the spec text and `isa.h` |
 | `tb/tensor_seq/` | `tensor_seq_model.h`, `tb_..._common.h`, `tb_..._echo.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_seq_mut.sv` | the contract restated in **absolute cycle numbers** rather than the unit's two countdowns. `tb_tensor_seq_echo.h` stands in for `tensor_stage`'s read-out, answering the DUT's own index port with a slot/row-keyed pattern. |
 | `tb/tensor_drain/` | `tensor_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_drain_mut.sv` | the contract restated as an **absolute-cycle event map** built the moment a descriptor is seen |
+| `tb/smem_bank_array/` | `tb_smem_bank_array.cpp` | the `prim_ram_sdp` contract carried up through the port flattening: power-up zeros over all 8192 words, the 1-cycle read checked in **both** directions (nothing at the port before the edge, the row there after exactly one), sustained one-read-per-cycle throughput alongside a full-rate write stream, the `rd_en`-low hold across writes to the very row held, and bank/row independence under one-hot enables and per-bank row ports. Same-row RDW is **deliberately not valued** -- only that the write landed |
+| `tb/smem_conflict_drain/` | `smem_conflict_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/smem_conflict_drain_mut.sv` | spec §5.7 restated **twice over**: the operational residual-mask loop (which also yields the per-step serve masks and routing a count cannot check) and the declarative degree (max distinct words per bank), which share no code. The TB links the simulator and gates both against `gpu_sim::bank_conflict_degree()` as a third, independent count. `smem_conflict_drain_model.h` is deliberately free of Verilator and gpu_sim so the shared-memory unit's own TB can reuse it |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
-behavior**; the mutants' shared discipline is stated identically in all four `*_mut.sv` headers (one
+behavior**; the mutants' shared discipline is stated identically in every `*_mut.sv` header (one
 clause broken per mutation, a module name that differs from the real unit's, never in a synthesis or
 lint file list, and a body that is character-for-character the unit's outside the mutation points --
 the claim `rtl_mutant_drift_<unit>` enforces). Mutation counts: `tensor_cmd_fe` 5, `tensor_stage` 13,
-`tensor_seq` 14, `tensor_drain` 12.
+`tensor_seq` 14, `tensor_drain` 12, `smem_conflict_drain` 4.
 
 **A known L1 gap in the mutation set:** `tensor_seq`'s `start_gap` output has no L1 observer -- the
 seq TB neither samples it nor models it -- and `tensor_stage`'s emulated sequencer asserts its

@@ -243,10 +243,19 @@ those tools, with no per-tool forks.
   one package per cluster for cluster-local types (`sched_pkg`,
   `tensor_pkg`). Constants inside packages are written `localparam`
   explicitly.
-- **Package dependencies are acyclic**, and inside a package other
-  packages are referenced **fully qualified** (`gpu_pkg::NUM_WARPS`) —
-  never wildcard-imported. A wildcard import inside a package silently
-  re-exports names into every downstream importer.
+- **The package layer is a forest, not a graph: a package may not
+  reference another package at all.** (Empirically revised 2026-08-01: the
+  yosys default frontend rejects a qualified `other_pkg::NAME` inside a
+  *package body* — "Identifier `\other_pkg::NAME' is implicitly declared
+  outside of a module" — while accepting the identical reference inside a
+  *module* body or port list. Wildcard import, the only other way to write
+  it, is out of the subset entirely and would silently re-export names
+  besides.) A constant two packages both need is therefore either hoisted
+  into one package both consumers reference, or restated in each with a
+  header note naming the other home, the shared source of truth in the
+  spec, and the merge point. Restatement is a drift risk taken
+  deliberately, never a default: prefer hoisting, and put a mechanical
+  equality check in a module that sees both packages.
 
 ### Imports
 
@@ -318,8 +327,10 @@ check for the synthesis frontend. Findings to date: statement-position
 attributes, **all import forms** (see § Imports), bare genvar for-loops
 (**Quartus Lite requires explicit `generate`/`endgenerate` regions**),
 and apostrophe casts (`N'(…)`, `signed'(…)` — use `$signed()`/`$unsigned()`
-and replication-concat sign-extension instead) are out; `pkg::name`
-references, packages, and unpacked internal arrays are in. The OSS CAD
+and replication-concat sign-extension instead) are out, as is a
+**package-to-package reference** (`pkg::name` inside another package's body
+— see § Packages); `pkg::name` references from a module, packages, packed
+structs with vector fields, and unpacked internal arrays are in. The OSS CAD
 Suite also ships the yosys `slang` plugin (a full SystemVerilog
 frontend) — the escape hatch for `rtl/formal/` files, not a license to
 widen the synthesizable subset.
