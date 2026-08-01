@@ -10,10 +10,12 @@ namespace gpu_sim {
 
 // Number of bank-cycles a warp's ACTIVE-lane word accesses require under a
 // 32-bank scratchpad: the maximum (over banks) of the count of distinct word
-// indices that map to that bank. Lanes reading the SAME word are merged into
-// one access (broadcast), regardless of bank; lanes whose bank is already
-// claimed this cycle but whose word differs stay residual into the next
-// cycle. Inactive lanes (cleared in `active_mask`, §2.6) carry stale
+// indices that map to that bank. For every served bank, residual lanes reading
+// the SAME word as that bank's leader merge into the leader's access
+// (broadcast); lanes whose bank is already claimed this cycle but whose word
+// differs stay residual into the next cycle. The bank index is a field of the
+// word, so same-word implies same-bank and the merge is never cross-bank.
+// Inactive lanes (cleared in `active_mask`, §2.6) carry stale
 // addresses and are excluded entirely -- they contribute no word and cannot
 // inflate the conflict degree. This is the single source of truth for the
 // bank-conflict-driven serialization cost -- shared by the SharedMemoryUnit

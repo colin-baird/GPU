@@ -56,11 +56,12 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
                 serviced |= (1u << i);
             }
         }
-        // Second pass: merge same-word lanes in any served bank (broadcast),
-        // regardless of which bank the lane lives in. Spec wording: "Lanes
-        // reading the same word are merged into one access (broadcast),
-        // regardless of bank." A lane whose word matches ANY served bank's
-        // word this cycle is served.
+        // Second pass: broadcast merge. Spec wording (§5.7): for every served
+        // bank, every other residual lane that reads the SAME word as that
+        // bank's leader is merged into the leader's access. The bank index is
+        // a field OF the word, so two lanes with the same word are necessarily
+        // in the same bank -- comparing a lane's word against its OWN bank's
+        // leader is the whole rule, and no cross-bank comparison exists.
         for (uint32_t i = 0; i < WARP_SIZE; ++i) {
             if (!(remaining & (1u << i))) continue;
             if (serviced & (1u << i)) continue;

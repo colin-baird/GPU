@@ -66,6 +66,7 @@ if(BUILD_TESTS)
                  FLIST smem_bank_array.f)
     add_rtl_unit(NAME smem_conflict_drain TOP smem_conflict_drain
                  FLIST smem_conflict_drain.f)
+    add_rtl_unit(NAME smem_unit TOP smem_unit FLIST smem_unit.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -94,7 +95,7 @@ if(BUILD_TESTS)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         foreach(_unit IN ITEMS tensor_cmd_fe tensor_stage tensor_seq tensor_drain
-                               smem_conflict_drain)
+                               smem_conflict_drain smem_unit)
             add_test(NAME rtl_mutant_drift_${_unit}
                      COMMAND ${Python3_EXECUTABLE}
                              ${CMAKE_CURRENT_SOURCE_DIR}/tb/mutant_drift_guard.py
@@ -823,6 +824,112 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS})
         add_test(NAME rtl_tb_smem_conflict_drain_mutant_baseline
                  COMMAND tb_rtl_smem_conflict_drain_mut_baseline)
+
+        # smem_unit: the SM-facing scratchpad, checked against spec §5.7's
+        # occupancy restated as a countdown over a mirror scratchpad
+        # (tb/smem_unit/) plus its bound SVA and the decoupling FIFO's own
+        # checker, with the timing model's bank_conflict_degree() linked in as
+        # an independent statement of the degree the occupancy is charged on.
+        # The drain cell's reference model is reused verbatim from
+        # tb/smem_conflict_drain/, which is what it was written to be free of
+        # Verilator and gpu_sim for. Both X modes (rule 5); the writeback
+        # payload is sampled only under wb_valid_q, the module's documented
+        # qualification convention, so the two modes agree by contract rather
+        # than by accident.
+        rtl_read_filelist(SMEM_UNIT_FILES smem_unit.f)
+        set(SMEM_UNIT_SVA
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/smem_unit_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/smem_unit_bind.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/smem_conflict_drain_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/smem_conflict_drain_bind.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_bind.sv)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_smem_unit_x${xmode})
+            add_executable(${_tb} tb/smem_unit/tb_smem_unit.cpp)
+            target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_conflict_drain
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_unit)
+            verilate(${_tb}
+                     SOURCES ${SMEM_UNIT_FILES} ${SMEM_UNIT_SVA}
+                     TOP_MODULE smem_unit
+                     PREFIX Vsmem_unit
+                     VERILATOR_ARGS -Wall --assert
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_smem_unit_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # The L1 mutation gate, as for the other units: each arm builds a
+        # deliberately broken copy against the SAME scenarios and requires the
+        # named one to FAIL. No SVA is bound in -- the question is whether the
+        # scenario catches the defect, and a bound property aborting first would
+        # not answer it.
+        set(SMEM_UNIT_MUT_FILES ${SMEM_UNIT_FILES})
+        list(REMOVE_ITEM SMEM_UNIT_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/core/smem_unit.sv)
+        list(APPEND SMEM_UNIT_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_unit/mutants/smem_unit_mut.sv)
+        set(SMEM_UNIT_MUTATIONS POP_GATE_NO_STRM_ACQUIRE POP_GATE_NO_ENG_ACQUIRE
+                                STRM_BUSY_DROPS_HELD PORT_BUSY_REGISTERED
+                                DRAIN_DONE_EARLY
+                                X0_PRESENTS_WB OOB_NO_CLAMP
+                                WB_CLEARS_WITHOUT_TAKE QUIESCENT_IGNORES_DRAIN
+                                RESIDUAL_ALL_ONES STORE_DATA_LOWEST_LANE)
+        set(SMEM_UNIT_MUT_SCENARIOS
+            "SmemUnit: a same-cycle acquire wins the pop race (mutant)"
+            "SmemUnit: a same-cycle acquire wins the pop race (mutant)"
+            "SmemUnit: a drained result is held until the arbiter takes it (mutant)"
+            "SmemUnit: a SHLD result first reads high at t+d+2 (mutant)"
+            "SmemUnit: a SHST occupies the unit for 1 + d cycles (mutant)"
+            "SmemUnit: an x0 SHLD completes with no writeback (mutant)"
+            "SmemUnit: out-of-range lanes read zero and drop their stores (mutant)"
+            "SmemUnit: a drained result is held until the arbiter takes it (mutant)"
+            "SmemUnit: the store path quiescent window is exact (mutant)"
+            "SmemUnit: broadcast lanes share a word and inactive lanes read zero (mutant)"
+            "SmemUnit: the highest merged lane wins a duplicate-word SHST (mutant)")
+        list(LENGTH SMEM_UNIT_MUTATIONS _smem_unit_mut_n)
+        math(EXPR _smem_unit_mut_last "${_smem_unit_mut_n} - 1")
+        foreach(_i RANGE ${_smem_unit_mut_last})
+            list(GET SMEM_UNIT_MUTATIONS ${_i} _mut)
+            list(GET SMEM_UNIT_MUT_SCENARIOS ${_i} _scenario)
+            string(TOLOWER ${_mut} _mut_lc)
+            set(_tb tb_rtl_smem_unit_mut_${_mut_lc})
+            add_executable(${_tb} tb/smem_unit/tb_smem_unit_mutant.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_conflict_drain
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_unit)
+            verilate(${_tb}
+                     SOURCES ${SMEM_UNIT_MUT_FILES}
+                     TOP_MODULE smem_unit_mut
+                     PREFIX Vsmem_unit_mut
+                     VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_${_mut})
+            add_test(NAME rtl_tb_smem_unit_mutate_${_mut_lc}
+                     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
+                             $<TARGET_FILE:${_tb}> ${_scenario})
+        endforeach()
+
+        # The mutants' baseline: the same copy with NO mutation define, which is
+        # behaviorally the unit. It must PASS the same scenarios -- otherwise a
+        # mutation arm's failure could be copy drift rather than the defect the
+        # arm exists to inject, and every expect-fail above would be vacuous.
+        add_executable(tb_rtl_smem_unit_mut_baseline
+                       tb/smem_unit/tb_smem_unit_mutant.cpp)
+        target_link_libraries(tb_rtl_smem_unit_mut_baseline PRIVATE catch_main)
+        target_include_directories(tb_rtl_smem_unit_mut_baseline PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_conflict_drain
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_unit)
+        verilate(tb_rtl_smem_unit_mut_baseline
+                 SOURCES ${SMEM_UNIT_MUT_FILES}
+                 TOP_MODULE smem_unit_mut
+                 PREFIX Vsmem_unit_mut
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS})
+        add_test(NAME rtl_tb_smem_unit_mutant_baseline
+                 COMMAND tb_rtl_smem_unit_mut_baseline)
 
     endif()
 endif()
