@@ -203,7 +203,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                            config.shared_mem_banks,
                                            config.tensor_stage_pair_slots,
                                            config.tensor_mac_pipeline_depth,
-                                           config.tmem_rmw_pipeline_depth);
+                                           config.tmem_rmw_pipeline_depth,
+                                           config.tensor_array_input_stage_depth,
+                                           config.tensor_stage_readout_depth);
     copy_engine_ = std::make_unique<CopyEngine>(
         config.copy_fifo_depth, config.copy_engine_max_inflight,
         config.num_mshrs, config.cache_line_size_bytes,

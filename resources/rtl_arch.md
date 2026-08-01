@@ -92,6 +92,16 @@ L1 testbenches are built with Verilator's `verilate()`. Three patterns recur:
   a caught mutation). A **mutant baseline** CTest builds the same copy with no define and must PASS,
   so a mutation arm's failure cannot be copy drift. No SVA is bound into mutant builds: a bound
   property aborting first would not answer whether the scenario catches the defect.
+- **Mutant drift guards.** Every arm above rests on the copy being the unit outside its `MUT_`
+  points, and the baseline only checks that where the scenarios happen to look.
+  `rtl_mutant_drift_<unit>` checks it mechanically: `tb/mutant_drift_guard.py` collapses each
+  mutation construct to its `else` arm, rewrites the module name, and diffs the result against
+  `core/<unit>.sv` **character for character** (prologues excluded -- the unit's design header and
+  the copy's mutation catalogue are the one place they may differ). A campaign that edits a unit
+  without regenerating its copy goes red here instead of leaving arms that still fail, for the wrong
+  reason. Mutant builds carry `-Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM` on the command line rather than
+  pragmas in the copy, for the same reason: a deleted clause leaves its readers unread, and an
+  in-file waiver would break the character-for-character claim.
 
 ### CTest name conventions
 
@@ -100,6 +110,7 @@ L1 testbenches are built with Verilator's `verilate()`. Three patterns recur:
 | `rtl_lint_<top>` / `rtl_yosys_smoke_<top>` | L0 | Verilator lint, yosys parse smoke |
 | `rtl_tb_<unit>_x{0,unique}` | L1 | directed TB + bound SVA |
 | `rtl_tb_<unit>_mutate_<mut>` / `rtl_tb_<unit>_mutant_baseline` | L1 | mutation gate + its baseline |
+| `rtl_mutant_drift_<unit>` | L1 | the mutant copy is still the unit outside its `MUT_` points |
 | `rtl_replay_selftest` | L2 | harness self-check (schema, swizzle, time base) |
 | `rtl_replay_capture_<workload>` | L2 | fixture: runs a bench with boundary capture on |
 | `rtl_replay_<unit>_<workload>[_mutate_<mut>]` | L2 | workload trace replay + its mutation gates |
@@ -534,9 +545,11 @@ addressing and valids.
   S+1, and a TMEMZ at residual lead `r = 0` first reaches the drain side one cycle after it would have
   had to drive. The rule is made **uniform** for both classes and every lead, which is what keeps it
   safe -- write presentations stay as separated as the sequencer made them, and the machine's cycle
-  count is unchanged because the next op chains on the sequencer's start schedule. The header names
-  the two routes that would close it and why neither is taken here. This divergence is a **pinned
-  quantity**: `--mutate=no-move-shift` gates at L2 and L3 require its removal to fail.
+  count is unchanged because the next op chains on the sequencer's start schedule (the chain point,
+  `S + 1`, distinct from the completion event at `S + 2` — the spec §4.6.1 states both). The header
+  names the two routes that would close the write-present offset and why neither is taken. The timing
+  model carries the same two quantities (`kMoveChainOffset` / `kMoveCompletionOffset`), so this is
+  aligned behavior, not a divergence; the unit mutation gates cover both constants.
 - **One queue, one cursor** (header section of that name): a single in-order descriptor FIFO, no tags
   and no second read port, with the `r = 0` move bypassed straight off the descriptor because it
   completes before a registered head could present it.
@@ -620,6 +633,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 |------|---------|
 | `tb/fifo_common/fifo_tb_common.h` | The shared scenario suite for both FIFOs, templated on the Verilated model class so one suite runs against either -- itself part of the contract under test. The reference is the contract restated as a plain queue (no skid, no bus, no register file); the two 1-cycle latency clauses are encoded in the order of operations in `step()`, so **the model IS the latency check**. Every cycle also checks that no registered output moved before the edge, and the harness *refuses* to drive an illegal push/pop. |
 | `tb/tensor_cmd_fe/expect_tb_failure.sh` | The mutation gate's assertion wrapper: requires both a nonzero exit AND a Catch2 assertion report. A filter matching no test is itself a failure. Reused by all four mutation-gated units. |
+| `tb/mutant_drift_guard.py` | The mutation gate's *staleness* wrapper: collapses a `mutants/*_mut.sv` copy's `ifdef MUT_*` constructs to their `else` arms, normalizes the module name, and diffs against `core/<unit>.sv`. Refuses any conditional it cannot collapse -- a construct the guard cannot read is a construct that could hide drift. Registered as `rtl_mutant_drift_<unit>`, one per mutation-gated unit. |
 
 ### Per-unit TB directories
 
@@ -635,14 +649,23 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/tensor_mem/` | `tb_tensor_mem.cpp` | oracle `FunctionalTensorMemory` for architectural state; the pinned RMW/read-port schedule for timing; stalls injected transparently |
 | `tb/tensor_cmd_fe/` | `tensor_cmd_fe_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_cmd_fe_mut.sv` | the contract restated as **two queues** |
 | `tb/tensor_stage/` | `tensor_stage_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_stage_mut.sv` | the contract restated as a fill engine, a slot ledger, an admit queue and a swizzled read-out; two scenarios go further and pin an **explicit** expected sequence written from the spec text and `isa.h` |
-| `tb/tensor_seq/` | `tensor_seq_model.h`, `tb_..._common.h`, `tb_..._echo.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_seq_mut.sv` | the contract restated in **absolute cycle numbers** rather than the unit's two countdowns. `tb_tensor_seq_echo.h` stands in for `tensor_stage`'s read-out, answering the DUT's own index port with a slot/row-keyed pattern. **Pinned at the old two-cycle depth**, along with `tb/tensor_stage/` and both `mutants/` copies, pending the single verification-realignment pass logged in `/UNTESTED.md` |
+| `tb/tensor_seq/` | `tensor_seq_model.h`, `tb_..._common.h`, `tb_..._echo.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_seq_mut.sv` | the contract restated in **absolute cycle numbers** rather than the unit's two countdowns. `tb_tensor_seq_echo.h` stands in for `tensor_stage`'s read-out, answering the DUT's own index port with a slot/row-keyed pattern. |
 | `tb/tensor_drain/` | `tensor_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_drain_mut.sv` | the contract restated as an **absolute-cycle event map** built the moment a descriptor is seen |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
 behavior**; the mutants' shared discipline is stated identically in all four `*_mut.sv` headers (one
 clause broken per mutation, a module name that differs from the real unit's, never in a synthesis or
-lint file list). Mutation counts: `tensor_cmd_fe` 5, `tensor_stage` 11, `tensor_seq` 10,
-`tensor_drain` 12.
+lint file list, and a body that is character-for-character the unit's outside the mutation points --
+the claim `rtl_mutant_drift_<unit>` enforces). Mutation counts: `tensor_cmd_fe` 5, `tensor_stage` 13,
+`tensor_seq` 14, `tensor_drain` 12.
+
+**A known L1 gap in the mutation set:** `tensor_seq`'s `start_gap` output has no L1 observer -- the
+seq TB neither samples it nor models it -- and `tensor_stage`'s emulated sequencer asserts its
+`start_gap` input for the single take cycle only, never for the multi-cycle commit lead with a TMEMLD
+behind it. So the *dropped-qualifier* direction of the START-CURSOR GAP composition defect is not
+mutation-covered; `MUT_REQ_START_GAP_INVERTED` pins the term's presence and its polarity, which is as
+far as the present scenarios reach. The clause itself is exercised at L2/L3, by the cluster replay
+and by the lockstep against the sim's own `TensorUnit`.
 
 ### `tb/replay/` -- workload trace replay (L2)
 
@@ -668,9 +691,9 @@ with cycle and signal.
 freezes the single-kernel captures barely produce). Each is a CTest `FIXTURES_SETUP` supplying
 `GPU_SIM_TENSOR_BOUNDARY_TRACE` / `..._LAUNCH`.
 
-**Mutation gates**: `operand-bit` and `beat-shift` on every replay; plus `no-move-shift` on
-`tensor_drain` and `tensor_cluster`, which removes the documented move write-present shim and must
-fail -- that gate is what keeps the +1 divergence a pinned quantity.
+**Mutation gates**: `operand-bit` and `beat-shift` on every replay. (The timing model now carries the
+RTL-true move timing itself, so the replay harness holds no shim to mutate; move-timing defects are
+the unit mutation gates' jurisdiction.)
 
 **A known corpus gap, stated by the harnesses themselves:** the three captures contain no `TMEMLD` --
 every `TMEM_OVW` in them is a `TMEMZ` -- so the cluster's overwrite-data mux on its TMEMLD leg is
@@ -701,7 +724,6 @@ Assumption policing stays L1's job.
 | `..._tmemld_payload` | the overwrite mux's TMEMLD leg -- the one architectural path the captured corpus cannot reach |
 | `..._tmemld_after_blocked_move` | the minimal directed repro of the TMEMLD ownership-request shape, registered on its own so the case has a one-line identity rather than surfacing as a random arm's first divergence |
 | `..._rd_stall_control` | a **positive** control (exit 0 on success) for the "gate-obeying TMEMRD traffic never sees `rd_stall`" invariant: `--invert-tmemrd-gate` presents only colliding candidates and the run fails unless `rd_stall` actually fires. Without it, a DUT tying the wire low would satisfy the invariant unconditionally |
-| `..._mutate_no-move-shift` | the move-shim gate at the cluster's own boundary, where the shim is visible on the completion port |
 
 Comparator self-checks (`ref-shift`, `ref-value`, `dut-input-drop`, `freeze-skew`) run for every unit
 and for the cluster. The cluster's are scoped to one named scenario (`mixed/dense-stall`) because

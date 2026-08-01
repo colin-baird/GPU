@@ -2,10 +2,12 @@
 //
 // Oracle: the sim functional model's execute_tmma_tile() (the golden tile
 // math). Timing reference: the RTL-truth constants of the standard
-// column-flow dataflow plus the 3-stage MAC pipeline (tensor_pe.sv) —
-// activation-row entry -> output-row commit is exactly 2*DIM + 3 = 35
-// cycles, so a tile started at S commits rows S+36..S+51 (spec §4.6.1,
-// sim TensorUnit::compute_completion() — both match this unit).
+// column-flow dataflow — the 2*DIM nearest-neighbor hops, the 3-stage MAC
+// pipeline in every PE (tensor_pe.sv), and the beat-bus input register at the
+// array's own edge (tensor_array.sv) — so activation-row entry at the PORT to
+// output-row commit is exactly 2*DIM + 3 + 1 = 36 cycles, and a tile whose
+// weight stream starts at S (activation row i presented at S+1+i) commits rows
+// S+37..S+52 (spec §4.6.1).
 //
 // Method: every test builds a logical-cycle schedule (weight beats,
 // activation beats) plus the expected per-cycle output stream, then runs it
@@ -29,7 +31,8 @@ namespace {
 
 constexpr int kDim = static_cast<int>(gpu_sim::TENSOR_ARRAY_DIM); // 16
 constexpr int kMacPipe = 3;             // tensor_pe.sv's 3-stage MAC pipeline
-constexpr int kLat = 2 * kDim + kMacPipe;                         // entry -> commit
+constexpr int kInStage = 1;             // the beat-bus input register at the edge
+constexpr int kLat = 2 * kDim + kMacPipe + kInStage;   // port entry -> commit
 
 using Tile8 = std::array<std::array<int8_t, gpu_sim::TENSOR_ARRAY_DIM>,
                          gpu_sim::TENSOR_ARRAY_DIM>;
@@ -229,12 +232,12 @@ struct ArrayTb {
 
 } // namespace
 
-TEST_CASE("TensorArray: single tile from idle commits rows at exactly entry+35",
+TEST_CASE("TensorArray: single tile from idle commits rows at exactly entry+36",
           "[rtl][tensor]") {
     std::mt19937 rng(1);
     ArrayTb tb;
     // Weight beats 0..15, activation beats 1..16 -> rows valid exactly at
-    // logical cycles 36..51 (the run() model enforces valid-low elsewhere).
+    // logical cycles 37..52 (the run() model enforces valid-low elsewhere).
     tb.run({{0, random_tile(rng), random_tile(rng)}}, 0.0, 0);
 }
 
@@ -246,7 +249,7 @@ TEST_CASE("TensorArray: back-to-back tiles sustain the 16-cycle cadence",
     for (int n = 0; n < 4; n++) {
         // Distinct tiles back-to-back: catches double-buffer slot/flip bugs
         // that identical tiles would mask. Output rows must be contiguous
-        // (valid every cycle, 36..99) — the expected map enforces both.
+        // (valid every cycle, 37..100) — the expected map enforces both.
         jobs.push_back({static_cast<uint64_t>(16 * n), random_tile(rng),
                         random_tile(rng)});
     }

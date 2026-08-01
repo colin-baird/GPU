@@ -144,20 +144,12 @@ int main(int argc, char** argv) {
             beat.a_row = op.a_tile[i];
         }
         // The array commits an output row rmw_pipeline_depth cycles before the
-        // capture's write-present record for that row -- plus divergence D3.
-        //
-        // D3 (tensor_array.sv, "THE BEAT-BUS INPUT REGISTER"): the array carries
-        // one flop stage on each operand bus at its own edge, so a row presented
-        // at the port exits kArrayInStage cycles later than the timing model
-        // that produced this capture says. The shim is FLAT here, and that is a
-        // property of this replay rather than of D3: the beats are driven at the
-        // capture's own cycles, so nothing downstream of the array feeds back
-        // into when the next tile starts. At cluster scope the same term is NOT
-        // flat -- ops chain there, and the offset accumulates along the chain
-        // (replay_schedule.h states the rule and the measured corpus behaviour).
+        // capture's write-present record for that row: the row exits the array,
+        // its old value's TMEM read is presented on that same cycle, and the
+        // accumulated write lands R cycles later.
         for (size_t k = 0; k < op.writes.size(); k++) {
-            RowOut& row = expected[op.writes[k].cycle -
-                                   config.rmw_pipeline_depth + kArrayInStage];
+            RowOut& row =
+                expected[op.writes[k].cycle - config.rmw_pipeline_depth];
             row.idx = static_cast<int>(k);
             row.last = op.writes[k].last;
             row.data = op.product[k];

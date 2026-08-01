@@ -29,16 +29,18 @@
 //     tensor_stage's, and the trace has no field for it. It is rebuilt from the
 //     rules in tensor_stage.sv's ADMIT VIEW section: an op reaches the arrival
 //     head one cycle after its OP_ACCEPT; a TMMA is admitted on the cycle its
-//     fill starts (which the fill-read stream names outright); a move is
-//     admitted as soon as it is startable, i.e. once no fill is in progress and
-//     no TMEMLD burst is still owed; and the admitted head advances one cycle
-//     after each take. This matters, and is not a formality — see the residual
-//     lead below.
-//   * RESIDENCY. `str_ready_next3` is `str_ready` two cycles early, which
-//     tensor_stage asserts from a fill's PENULTIMATE read. The fill groups are
-//     recovered from the SMEM_EVENT fill-read stream by matching each TMMA's
-//     own bank-row addresses, so the residency schedule is the capture's rather
-//     than an assumption.
+//     fill is DECIDED, which is one cycle before the first read the fill-read
+//     stream names outright; a move is admitted as soon as it is startable,
+//     i.e. once the fill in progress is on its last read and no TMEMLD burst is
+//     still owed; and the admitted head advances one cycle after each take.
+//     This matters, and is not a formality — see the residual lead below.
+//   * RESIDENCY. A fill decided at F reads on F+1 .. F+FILL_READS and its slot
+//     is resident at F+FILL_READS+1, so `str_ready_next3` — which is
+//     `str_ready` TENSOR_RD_LEAD cycles early, clamped at the fill's first read
+//     — rises at F + 1 + max(FILL_READS - TENSOR_RD_LEAD, 0). The fill groups
+//     are recovered from the SMEM_EVENT fill-read stream by matching each
+//     TMMA's own bank-row addresses, so the residency schedule is the capture's
+//     rather than an assumption.
 //   * Operand BYTES: the timing model moves none, and this unit only forwards
 //     them. They come from an index-keyed generator, so the rows driven in and
 //     the rows the pass-through check expects agree by construction.
@@ -95,7 +97,13 @@ constexpr uint32_t ADDR_LIMIT = 1u << 15;
 constexpr unsigned DIM = gpu_sim::TENSOR_ARRAY_DIM;
 // tensor_pkg::TENSOR_RD_LEAD -- tensor_stage's read-out depth, and therefore
 // the lead the sequencer drives its index port with.
-constexpr uint64_t RD_LEAD = 2;
+constexpr uint64_t RD_LEAD = 3;
+// A move's two offsets from its single execute cycle S (spec 4.6.1's move
+// timing): the SEQUENCER's completion -- the cycle desc_done_q pulses and the
+// next op chains on -- is S+1, while the row write tensor_mem PRESENTS, and the
+// cycle the capture's COMPLETION record names, is S+2.
+constexpr uint64_t MOVE_CHAIN = 1;
+constexpr uint64_t MOVE_COMPLETION = 2;
 
 // The geometry the DUT is BUILT at (rtl/tb/replay/CMakeLists.txt builds it at
 // the shipped defaults), taken from the sim's config defaults so the two cannot
@@ -264,18 +272,19 @@ int main(int argc, char** argv) {
         entry.hi = op.tmma_hi;
         entry.accept = accept.cycle;
         // A TMMA's start is its weight-stream start; a move's is its single
-        // execute cycle, one before the row write the uniform completion rule
-        // puts its completion on.
-        //
-        // These are the CLUSTER's cycles, not the capture's, because this unit
-        // is the one that owns the chaining: spec section 4.6.1's ordering rules
-        // live here, and divergence D3 (tensor_array.sv) lengthens the tile
-        // latency those rules chain on. replay_schedule.h propagates the capture
-        // through that term along each op's own chain -- flat for a
-        // cadence-chained tile run, accumulating across a completion-chained
-        // one -- which is what this unit's start decision must reproduce.
-        entry.start = op.rtl_start;
-        entry.completion = op.rtl_completion_cycle;
+        // execute cycle, MOVE_COMPLETION before the row write the uniform
+        // completion rule puts its completion on. `completion` is what THIS
+        // unit publishes -- a TMMA's is the drain's and a move's is its own
+        // desc_done_q cycle, S + MOVE_CHAIN. Both are the capture's own cycles:
+        // the ordering rules this unit owns are spec section 4.6.1's, and the
+        // tile latency they chain on is the same one the capture was produced
+        // under.
+        entry.start = op.type == TraceOpType::TMMA
+                          ? op.weight_start
+                          : op.completion_cycle - MOVE_COMPLETION;
+        entry.completion = op.type == TraceOpType::TMMA
+                               ? op.completion_cycle
+                               : entry.start + MOVE_CHAIN;
         entry.packed = pack_cmd(op_code(op.type), op.warp, op.effective_row,
                                 op.tmma_hi, op.a_base, op.b_base);
         driven.push_back(entry);
@@ -366,10 +375,18 @@ int main(int argc, char** argv) {
                 }
             }
             read_index += len;
-            // A TMMA is admitted on the cycle its fill starts, and
-            // str_ready_next3 asserts from the fill's PENULTIMATE read.
-            driven[i].admit = fill_start;
-            driven[i].ready2 = fill_start + len - 2;
+            // A TMMA is admitted on the cycle its fill is DECIDED, one cycle
+            // before its first read; str_ready_next3 asserts from read index
+            // max(len - RD_LEAD, 0), which is the clamped lookahead.
+            if (fill_start == 0) {
+                std::cerr << "replay_tensor_seq: TMMA " << i
+                          << "'s fill reads from cycle 0, so its decide cycle "
+                             "precedes the trace\n";
+                return 2;
+            }
+            const uint64_t lead_index = len > RD_LEAD ? len - RD_LEAD : 0;
+            driven[i].admit = fill_start - 1;
+            driven[i].ready2 = fill_start + lead_index;
             if (driven[i].ready2 > driven[i].start - RD_LEAD) {
                 std::cerr << "replay_tensor_seq: TMMA " << i
                           << " is recorded as starting at " << driven[i].start
@@ -390,12 +407,11 @@ int main(int argc, char** argv) {
     {
         for (size_t i = 0; i < driven.size(); i++) {
             if (driven[i].type != TraceOpType::TMMA) continue;
-            // The fill occupies [admit, admit+len-1] and blocks admits on every
-            // cycle after its first.
+            // The fill reads on [admit+1, admit+len] and the engine accepts a
+            // new decision on the cycle it presents its LAST read, so the
+            // cycles it blocks an admit on are [admit+1, admit+len-1].
             const unsigned per_tile = (DIM * DIM) / row_bytes;
-            const unsigned len =
-                static_cast<unsigned>(driven[i].ready2 - driven[i].admit) + 2;
-            (void)per_tile;
+            const unsigned len = 2 * per_tile;
             for (unsigned k = 1; k < len; k++) {
                 fill_busy.insert(driven[i].admit + k);
             }
@@ -432,7 +448,7 @@ int main(int argc, char** argv) {
     // Computed analytically from the reconstructed head visibility and the
     // capture's own start cycles, so it is available even when the run below
     // stops at a divergence.
-    std::array<uint64_t, 3> residual_census{};  // index = r, for r in 0..RD_LEAD
+    std::array<uint64_t, RD_LEAD + 1> residual_census{};  // index = r
     std::vector<size_t> arrival_bound;          // TMEMZ ops with r < RD_LEAD
     // The corner's PRECONDITION, counted separately: an arrival-bound TMEMZ is
     // only visible downstream when the op behind it is a TMMA, and only
@@ -539,11 +555,11 @@ int main(int argc, char** argv) {
     const uint64_t real_end = real_timebase.real_end_for(last_logical);
 
     const auto census_line = [&]() {
-        std::cout << "CENSUS tensor_seq trace=" << options.trace_path
-                  << " tmemz_residual_lead_2=" << residual_census[2]
-                  << " tmemz_residual_lead_1=" << residual_census[1]
-                  << " tmemz_residual_lead_0=" << residual_census[0]
-                  << " arrival_bound_tmemz=" << arrival_bound.size()
+        std::cout << "CENSUS tensor_seq trace=" << options.trace_path;
+        for (size_t r = residual_census.size(); r-- > 0;) {
+            std::cout << " tmemz_residual_lead_" << r << "=" << residual_census[r];
+        }
+        std::cout << " arrival_bound_tmemz=" << arrival_bound.size()
                   << " tmma_behind_arrival_bound=" << tmma_behind_arrival_bound
                   << " clamp_would_delay_that_tmma=" << clamp_would_bind << "\n";
     };

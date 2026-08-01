@@ -57,10 +57,13 @@
 // TMMA behind it chains on the START GATE instead, because its fill may not
 // overlap the TMEMLD's burst. That fill is decided at C+1 at the earliest, its
 // first read lands at C+2, and its lookahead asserts from read index
-// FILL_READS - TENSOR_RD_LEAD = 1 — so the second TMMA starts at
-// C + 3 + TENSOR_RD_LEAD and completes TENSOR_TMMA_LAT later instead of at
-// C + DIM: a gap of
-// 3 + TENSOR_RD_LEAD + TENSOR_TMMA_LAT - DIM = 45 cycles at the defaults.
+// LEAD_IDX = max(FILL_READS - TENSOR_RD_LEAD, 0) — so the second TMMA starts
+// at C + 2 + LEAD_IDX + TENSOR_RD_LEAD and completes TENSOR_TMMA_LAT later
+// instead of at C + DIM: a gap of
+// 2 + LEAD_IDX + TENSOR_RD_LEAD + TENSOR_TMMA_LAT - DIM
+// = 2 + 1 + 3 + 55 - 16 = 45 cycles at the defaults. (The LEAD_IDX term is
+// what tracks a geometry change; folding it into a literal only reads as
+// general while LEAD_IDX = 1.)
 //
 // The gap grows one-for-one with each term it chains on, because the two arms
 // chain on different references (cadence vs. completion). The timing model's

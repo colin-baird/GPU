@@ -11,6 +11,40 @@
 
 namespace gpu_sim {
 
+// A move (TMEMLD/TMEMZ) has TWO offsets from its single execute cycle S, and
+// they are different numbers (spec sec 4.6.1's move timing). Conflating them
+// is the one modelling error this pair exists to prevent.
+//
+//   S     the execute cycle. A TMEMLD presents its full-bandwidth burst
+//         address at the scratchpad here; a TMEMZ presents nothing.
+//   S+1   the scratchpad's REGISTERED return delivers the burst's bank row --
+//         the earliest cycle the data the write carries exists at all. This is
+//         the cycle the TMEM overwrite port is DRIVEN, for both classes
+//         uniformly. It is also the CHAIN POINT: the schedule the sequencer
+//         hands the next op.
+//   S+2   the overwrite port is itself depth 1, so the row write is PRESENTED
+//         here, and by the uniform completion rule the op COMPLETES here --
+//         the FIFO retire, the backward per-warp counter decrement, and hence
+//         the TWAIT release.
+//
+// WHY THE NEXT OP CHAINS ON S+1 AND NOT ON THE COMPLETION. The successor's
+// order bound is a property of the START SCHEDULE, not of the write path: the
+// sequencer knows a move's execute cycle and releases the next op the cycle
+// after it, while the drain's write presentation trails one further cycle
+// behind. Making the successor wait for the presentation would charge it a
+// cycle of a pipeline it does not share.
+//
+// That it is SAFE to release the successor early is the write-port separation
+// argument. A move's write is presented at S+2; the next op's earliest
+// conflicting write is either another move's (start >= S+1, so present at
+// >= S+3 -- one clear cycle later, because both classes take the same
+// uniform offset and therefore stay exactly as separated as the sequencer made
+// them) or a TMMA's first accumulate write, tens of cycles out. So no two
+// presented writes can collide, and completions still retire in arrival order
+// at most one per cycle.
+constexpr uint64_t kMoveChainOffset = 1;
+constexpr uint64_t kMoveCompletionOffset = 2;
+
 // Bank-conflict degree of one set of concurrently-presented word addresses.
 // Thin adapter onto the scratchpad's bank_conflict_degree() so the streamer
 // and the SharedMemoryUnit cannot drift in their bank arithmetic (spec sec
@@ -119,36 +153,48 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
 }
 
 // Derivation (spec sec 4.6.1's pinned timing constants, generalized to
-// array_dim_, mac_pipeline_depth_ and rmw_pipeline_depth_). The UNIFORM RULE
-// is that completion fires the cycle the op's FINAL TMEM WRITE IS PRESENTED:
+// array_dim_, mac_pipeline_depth_, array_input_stage_depth_ and
+// rmw_pipeline_depth_). The UNIFORM RULE is that completion fires the cycle
+// the op's FINAL TMEM WRITE IS PRESENTED:
 //   TMMA:   weight stream = [S, S+array_dim-1] (array_dim cycles);
 //           activation stream = [S+1, S+array_dim] (array_dim cycles,
-//           starting 1 cycle after weight). Activation row i enters the west
-//           edge at S+1+i and its output row EXITS the array array_lat()
-//           cycles later, at S+1+i+array_lat(). TMMA is `+=`, so exiting the
-//           array is not the end: the row's old TMEM value is read that same
-//           cycle and the accumulated sum is presented at the TMEM write port
-//           rmw_pipeline_depth_ cycles later. The last row
+//           starting 1 cycle after weight). Activation row i is PRESENTED at
+//           the array's port at S+1+i and its output row EXITS the array
+//           array_lat() cycles later, at S+1+i+array_lat(). TMMA is `+=`, so
+//           exiting the array is not the end: the row's old TMEM value is read
+//           that same cycle and the accumulated sum is presented at the TMEM
+//           write port rmw_pipeline_depth_ cycles later. The last row
 //           (i = array_dim-1) therefore writes at
 //           (S + array_dim) + array_lat() + rmw_pipeline_depth_
-//           = S + 3*array_dim + mac_pipe + rmw_pipe.
-//   TMEMLD/TMEMZ: single execute cycle S; their write is presented the next
-//           cycle, so completion fires at S+1 -- the same rule, no RMW (both
-//           OVERWRITE their row rather than accumulating into it).
+//           = S + 3*array_dim + mac_pipe + in_stage + rmw_pipe
+//           = S + 55 at the defaults.
+//   TMEMLD/TMEMZ: single execute cycle S, completion at S +
+//           kMoveCompletionOffset -- the same rule, no RMW (both OVERWRITE
+//           their row rather than accumulating into it). The op BEHIND a move
+//           chains on S + kMoveChainOffset instead; see both constants'
+//           derivation above.
 //
-// array_lat() is the standard column-flow systolic traversal: an activation
-// hops PE-to-PE across array_dim columns and its partial sum hops down
-// array_dim rows, one register per hop -- 2*array_dim -- plus the rigid
-// mac_pipeline_depth_ stages inside each PE's multiply path. The MAC pipe is
-// feed-forward and does not touch the psum hop, so it adds its depth ONCE,
-// not once per row (rtl/core/tensor_pe.sv, commit 92e4cb7).
+// array_lat() is measured at the array's PORT and has three independent terms:
+//   * array_input_stage_depth_ -- the register stage on each operand beat bus
+//     at the array's edge, so the hop from the staging buffer's read-out flops
+//     terminates there and the array_dim-wide operand broadcast runs inside
+//     the array's own placement domain. Both buses take the same stage, so the
+//     activation stream's +1 offset from the weight stream is untouched.
+//   * 2*array_dim -- the standard column-flow systolic traversal: an
+//     activation hops PE-to-PE across array_dim columns and its partial sum
+//     hops down array_dim rows, one register per hop.
+//   * mac_pipeline_depth_ -- the rigid stages inside each PE's multiply path.
+//     The MAC pipe is feed-forward and does not touch the psum hop, so it adds
+//     its depth ONCE, not once per row (rtl/core/tensor_pe.sv).
 //
 // rmw_pipeline_depth_ is likewise a rigid feed-forward shift behind the array
 // (read addr -> registered RAM q -> registered adder sum -> write presented),
 // so it too shifts every output row by the same amount and leaves the tile
-// cadence at array_dim cycles.
+// cadence at array_dim cycles. Every one of these terms is additive on
+// COMPLETION alone: none of them moves a beat run, the tile cadence, or the
+// read-out lead.
 uint64_t TensorUnit::array_latency() const {
-    return 2 * array_dim_ + mac_pipeline_depth_;
+    return array_input_stage_depth_ + 2 * array_dim_ + mac_pipeline_depth_;
 }
 
 uint64_t TensorUnit::tmma_completion_offset() const {
@@ -263,7 +309,7 @@ uint64_t TensorUnit::compute_completion(InstructionType type, uint64_t start) co
         return start + tmma_completion_offset();
     }
     // TMEM_LOAD / TMEM_ZERO.
-    return start + 1;
+    return start + kMoveCompletionOffset;
 }
 
 uint64_t TensorUnit::compute_pipeline_earliest(InstructionType type, uint64_t now) const {
@@ -281,16 +327,23 @@ uint64_t TensorUnit::compute_pipeline_earliest(InstructionType type, uint64_t no
             earliest = std::max(earliest, last_weight_start + array_dim_);
         } else {
             // TMEMLD/TMEMZ following a TMMA: strictly ordered, must wait for
-            // the TMMA's FULL completion (not just its own stream window).
+            // the TMMA's FULL completion (not just its own stream window). A
+            // TMMA's chain point IS its completion -- the last accumulate
+            // write it presents -- so no chain/completion split arises on this
+            // arm; only a MOVE has two distinct offsets.
             earliest = std::max(earliest, last.completion_cycle);
         }
     } else {
         // Last scheduled was TMEMLD/TMEMZ: strictly ordered -- ANY next op
-        // (TMMA or TMEMLD/TMEMZ) starts the cycle after that op's
-        // SMEM/execute cycle, i.e. at its completion cycle (completion
-        // fires the cycle after execute, so "cycle after execute" ==
-        // completion_cycle).
-        earliest = std::max(earliest, last.completion_cycle);
+        // (TMMA or TMEMLD/TMEMZ) starts no earlier than that move's CHAIN
+        // POINT, which is its execute cycle + kMoveChainOffset and NOT its
+        // completion cycle (see those two constants). Recover the move's
+        // execute cycle from the completion the entry carries, then apply the
+        // chain offset -- the schedule is derived from the start, the write
+        // presentation trails it.
+        const uint64_t move_start =
+            last.completion_cycle - kMoveCompletionOffset;
+        earliest = std::max(earliest, move_start + kMoveChainOffset);
     }
     return earliest;
 }
@@ -332,8 +385,9 @@ TensorUnit::FillReadEvent TensorUnit::fill_read_at(const FillEntry& fill,
                                                    const TensorOp& op,
                                                    uint64_t t) const {
     // Per-cycle position within a fill, recovered from state the entry already
-    // latched at fill start. The fill occupies fetch_cycles consecutive cycles
-    // ending at fill_end_cycle, so its start is
+    // latched when the fill was decided. The fill's READS occupy fetch_cycles
+    // consecutive cycles ending at fill_end_cycle -- one cycle behind the
+    // decision, per the decide/act split -- so the first read is at
     //     start = fill_end_cycle - (fetch_cycles - 1)
     // and cycle `t` is read index `t - start`. The read order is pinned (spec
     // sec 4.6.1): the B tile's compute_tile_fetches(b_base) bank rows first,
@@ -356,8 +410,7 @@ TensorUnit::FillReadEvent TensorUnit::fill_read_at(const FillEntry& fill,
     return out;
 }
 
-TensorUnit::FillReadEvent TensorUnit::compute_fill_read(
-    uint64_t t, const FillEntry* staged_fill) const {
+TensorUnit::FillReadEvent TensorUnit::compute_fill_read(uint64_t t) const {
     const auto& fills = filled_.current();
     const auto& queue = fifo_.current();
     const size_t count = std::min(fills.size(), queue.size());
@@ -365,18 +418,14 @@ TensorUnit::FillReadEvent TensorUnit::compute_fill_read(
         const FillReadEvent event = fill_read_at(fills[i], queue[i], t);
         if (event.valid) return event;
     }
-    // A fill's FIRST read lands on the very cycle its entry is staged, so the
-    // committed prefix above cannot see it -- exactly the same reason
-    // evaluate()'s schedule block consults the staged entry for same-cycle
-    // operand residency.
-    if (staged_fill != nullptr && count < queue.size()) {
-        return fill_read_at(*staged_fill, queue[count], t);
-    }
+    // No staged-entry arm is needed: a fill decided this cycle presents its
+    // first read NEXT cycle, by which time its entry is committed into
+    // filled_. The decide cycle itself drives no scratchpad address at all.
     return FillReadEvent{};
 }
 
 uint32_t TensorUnit::compute_stage_slots_in_use(uint64_t now) const {
-    // A pair slot is held from the cycle its fill starts until its operand
+    // A pair slot is held from the cycle its fill is DECIDED until its operand
     // stream ends. filled_ / scheduled_ / fifo_ are index-aligned prefixes,
     // so entry i of filled_ is entry i of scheduled_ once it has started.
     const auto& fills = filled_.current();
@@ -405,28 +454,34 @@ bool TensorUnit::compute_stage_fill_startable(uint64_t now) const {
     const size_t filled_count = filled_.current_size();
     if (filled_count >= fifo_.current_size()) return false;  // nothing to fill
 
-    // The fill engine reads one bank row per cycle: a new fill starts only
-    // after the previous one's last read. filled_.back() is always the most
-    // recently started fill (fills proceed in FIFO order).
+    // The fill engine reads one bank row per cycle, and the decision leads the
+    // reads by one (the decide/act split, spec sec 4.6.1): the next fill may
+    // be DECIDED on the cycle the fill in progress presents its LAST read, so
+    // that its own first read lands the cycle after that one. Back-to-back
+    // fills therefore keep their one-cycle read spacing.
+    // filled_.back() is always the most recently decided fill (fills proceed
+    // in FIFO order).
     if (!filled_.current_empty() &&
-        now <= filled_.current().back().fill_end_cycle) {
+        now < filled_.current().back().fill_end_cycle) {
         return false;
     }
 
     // Never let a fill overlap a TMEMLD's burst: it is a full-bandwidth
     // 32-word read on the same ports, and the fill engine has no way to
-    // arbitrate against it. A TMEMLD's burst cycle is only known once it is
-    // scheduled (it is completion - 1), so an unscheduled TMEMLD ahead of us
-    // blocks outright and a scheduled one blocks until its burst cycle has
-    // passed. TMEMLD/TMEMZ are strictly ordered (spec sec 4.6.1) so at most
-    // one such entry is ever pending; TMEMZ touches no SMEM and never blocks.
+    // arbitrate against it. A TMEMLD's burst rides its EXECUTE cycle, which is
+    // only known once it is scheduled (it is completion - kMoveCompletionOffset),
+    // so an unscheduled TMEMLD ahead of us blocks outright and a scheduled one
+    // blocks through its burst cycle -- leaving the cycle after the burst free
+    // to decide a fill, whose first read is then a further cycle clear of it.
+    // TMEMLD/TMEMZ are strictly ordered (spec sec 4.6.1) so at most one such
+    // entry is ever pending; TMEMZ touches no SMEM and never blocks.
     const auto& queue = fifo_.current();
     const auto& sched = scheduled_.current();
     const size_t scheduled_count = sched.size();
     for (size_t i = 0; i < filled_count; ++i) {
         if (queue[i].type != InstructionType::TMEM_LOAD) continue;
         if (i >= scheduled_count) return false;
-        if (now < sched[i].completion_cycle) return false;
+        if (now + kMoveCompletionOffset <= sched[i].completion_cycle) return false;
     }
 
     const TensorOp& op = queue[filled_count];
@@ -434,31 +489,69 @@ bool TensorUnit::compute_stage_fill_startable(uint64_t now) const {
     return compute_stage_slots_in_use(now) < stage_pair_slots_;
 }
 
+// The residency lookahead (spec sec 4.6.1). The buffer's array-facing read
+// ports are stage_readout_depth_ deep, so the sequencer must drive an operand
+// beat's index that many cycles before the beat: the start gate is not "the
+// operands are resident", it is "the operands WILL be resident by the time the
+// first indexed row reaches the array".
+//
+// A fill decided at F reads on F+1 .. F+fetch_cycles and is fully resident at
+// F+fetch_cycles+1, so a lookahead of stage_readout_depth_ wants to announce
+// residency from read index fetch_cycles - stage_readout_depth_, and the start
+// follows stage_readout_depth_ cycles after that read:
+//
+//     S = (F + 1 + max(fetch_cycles - readout, 0)) + readout
+//       = F + 1 + max(fetch_cycles, readout)
+//
+// The index CLAMPS AT 0 rather than reaching -1, which would name the DECIDE
+// cycle F itself and carry the admission decision into the start decision --
+// the exact path the decide/act split exists to cut. A fill shorter than the
+// read-out depth is therefore announced from its first read and a
+// residency-bound start pays readout - fetch_cycles cycles for it. At the
+// shipped geometry fetch_cycles = 4 exceeds readout = 3, so the clamp is
+// inactive and no start pays that cycle; it is the guard for a geometry where
+// it would not be.
+uint64_t TensorUnit::compute_stage_fill_ready(uint64_t decide,
+                                              uint32_t fetch_cycles) const {
+    return decide + 1 +
+           std::max<uint64_t>(fetch_cycles, stage_readout_depth_);
+}
+
 uint32_t TensorUnit::current_stage_slots() const {
     return compute_stage_slots_in_use(logical_cycle_.current());
 }
 
 bool TensorUnit::compute_needs_smem_request(uint64_t now) const {
+    // The three clauses below tile the whole decide-through-last-read window
+    // with no hole, which is what makes the grant safe to read under: the
+    // decide cycle is covered by clause (c) -- it is the very condition that
+    // authorized the fill -- and every read cycle by clause (b). The release
+    // therefore lands the cycle after the last read, never inside a fill.
+    //
     // (a) A TMEMLD burst: its single full-bandwidth 32-word SMEM read is its
-    //     execute cycle (= completion - 1), and it bypasses the staging
-    //     buffer entirely.
+    //     execute cycle (= completion - kMoveCompletionOffset), and it
+    //     bypasses the staging buffer entirely. The request is held through
+    //     and including that burst cycle.
     for (const auto& entry : scheduled_.current()) {
         if (entry.type != InstructionType::TMEM_LOAD) continue;
-        if (now < entry.completion_cycle) return true;
+        if (now + kMoveCompletionOffset <= entry.completion_cycle) return true;
     }
     const size_t scheduled_count = scheduled_.current_size();
     if (scheduled_count < fifo_.current_size() &&
         fifo_.current()[scheduled_count].type == InstructionType::TMEM_LOAD) {
         return true;
     }
-    // (b) A staging fill in progress this cycle.
+    // (b) A staging fill whose reads are in progress this cycle -- from the
+    //     cycle after its decision through its last read.
     if (!filled_.current_empty() &&
         now <= filled_.current().back().fill_end_cycle) {
         return true;
     }
-    // (c) A staging fill that could start this cycle but for the grant. The
-    //     grant is a REGISTERED Reg, so the request has to lead the fill by
-    //     one cycle.
+    // (c) A staging fill that could be DECIDED this cycle but for the grant.
+    //     The grant is a REGISTERED Reg, so the request has to lead the
+    //     decision by one cycle -- and this same clause then covers the
+    //     decision cycle itself, since the fill entry is only staged (not yet
+    //     committed) while this predicate is evaluated.
     if (compute_stage_fill_startable(now)) {
         const TensorOp& next_fill = fifo_.current()[filled_.current_size()];
         if (uses_stage_buffer(next_fill.type)) return true;
@@ -547,12 +640,16 @@ void TensorUnit::evaluate() {
         }
     }
 
-    // ---- Operand staging buffer: start a fill, if eligible ---------------
-    // The fill for FIFO entry i starts up to `stage_pair_slots_` entries
+    // ---- Operand staging buffer: DECIDE a fill, if eligible ---------------
+    // The fill for FIFO entry i is decided up to `stage_pair_slots_` entries
     // ahead of the entry currently streaming -- that prefetch distance is the
     // double buffering that keeps the steady-state cadence at array_dim
     // cycles/tile despite the start gate. A TMMA's fill additionally needs
     // the SMEM read-port grant COMMITTED (a REGISTERED read, spec sec 5.7).
+    //
+    // DECIDE HERE, ACT NEXT CYCLE (spec sec 4.6.1). This cycle claims the
+    // slot, admits the op and latches the fill descriptor; it drives no
+    // scratchpad address. The reads occupy the following fetch_cycles cycles.
     //
     // `staged_fill` is a plain local, not a member: it exists only to let a
     // ZERO-COST fill entry (TMEMLD/TMEMZ, which do not use the buffer) be
@@ -573,8 +670,9 @@ void TensorUnit::evaluate() {
             const uint32_t fetch_cycles =
                 compute_stage_fetch_cycles(fill_op.a_base, fill_op.b_base);
             staged_fill_storage.fetch_cycles = fetch_cycles;
-            staged_fill_storage.fill_end_cycle = now + fetch_cycles - 1;
-            staged_fill_storage.ready_cycle = now + fetch_cycles;
+            staged_fill_storage.fill_end_cycle = now + fetch_cycles;
+            staged_fill_storage.ready_cycle =
+                compute_stage_fill_ready(now, fetch_cycles);
             staged_fill_storage.occupies_slot = true;
             filled_.stage_push(staged_fill_storage);
             staged_fill = &staged_fill_storage;
@@ -586,14 +684,15 @@ void TensorUnit::evaluate() {
     }
 
     // ---- Boundary capture of the staging fill's addressed read ----------
-    // A pure query over committed fill state plus the entry staged just above,
-    // whose first read is this cycle. One aligned bank-row read per fill cycle,
-    // walking the B tile's rows then the A tile's (spec sec 4.6.1); fills never
-    // overlap, so at most one record exists per cycle. A TMEMLD burst cannot
-    // land on a fill cycle either -- a fill may not start until that burst has
-    // passed -- so the two `read` sub-streams never collide.
+    // A pure query over committed fill state: the entry staged just above
+    // presents its first read NEXT cycle, not this one. One aligned bank-row
+    // read per fill cycle, walking the B tile's rows then the A tile's (spec
+    // sec 4.6.1); fills never overlap, so at most one record exists per cycle.
+    // A TMEMLD burst cannot land on a fill cycle either -- a fill may not be
+    // decided until that burst has passed, which puts its first read a further
+    // cycle clear -- so the two `read` sub-streams never collide.
     if (boundary_trace_ != nullptr) {
-        const FillReadEvent fill_read = compute_fill_read(now, staged_fill);
+        const FillReadEvent fill_read = compute_fill_read(now);
         if (fill_read.valid) {
             boundary_trace_->stage_smem_event(now, TensorSmemEventKind::READ,
                                               /*fill_read=*/true,

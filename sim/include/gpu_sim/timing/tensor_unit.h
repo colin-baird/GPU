@@ -147,9 +147,13 @@ public:
     TensorUnit(uint32_t array_dim, uint32_t fifo_depth, Stats& stats,
                uint32_t num_banks, uint32_t stage_pair_slots = 2,
                uint32_t mac_pipeline_depth = 3,
-               uint32_t rmw_pipeline_depth = 3)
+               uint32_t rmw_pipeline_depth = 3,
+               uint32_t array_input_stage_depth = 1,
+               uint32_t stage_readout_depth = 3)
         : array_dim_(array_dim), mac_pipeline_depth_(mac_pipeline_depth),
+          array_input_stage_depth_(array_input_stage_depth),
           rmw_pipeline_depth_(rmw_pipeline_depth),
+          stage_readout_depth_(stage_readout_depth),
           fifo_depth_(fifo_depth), stats_(stats),
           num_banks_(num_banks), stage_pair_slots_(stage_pair_slots) {
         register_state(&fifo_, &scheduled_, &filled_, &fifo_pushes_total_,
@@ -285,15 +289,21 @@ private:
     };
 
     // One FIFO entry's operand-staging state (spec sec 4.6.1). Pushed the
-    // cycle its fill STARTS -- so filled_ is a prefix of fifo_ that extends
-    // AHEAD of scheduled_, which is exactly the prefetch distance the double
-    // buffer buys. Popped in lockstep with fifo_/scheduled_ at completion, so
-    // index i of all three refers to the same op.
+    // cycle the fill is DECIDED -- so filled_ is a prefix of fifo_ that
+    // extends AHEAD of scheduled_, which is exactly the prefetch distance the
+    // double buffer buys. Popped in lockstep with fifo_/scheduled_ at
+    // completion, so index i of all three refers to the same op.
+    //
+    // The decision and the reads it authorizes are one cycle apart (spec sec
+    // 4.6.1's decide/act split): the entry is pushed at the DECIDE cycle k and
+    // its bank-row reads occupy k+1 .. k+fetch_cycles.
     struct FillEntry {
         // Earliest absolute logical cycle the op may START. For a TMMA this
-        // is one past the last bank-row fetch (operands fully resident). For
-        // TMEMLD/TMEMZ, which do not use the staging buffer, it is 0 (no
-        // constraint) -- their own ordering rules gate them instead.
+        // is one past the last bank-row fetch (operands fully resident), or
+        // later still if the residency lookahead clamps (a fill shorter than
+        // the read-out depth). For TMEMLD/TMEMZ, which do not use the staging
+        // buffer, it is 0 (no constraint) -- their own ordering rules gate
+        // them instead.
         uint64_t ready_cycle = 0;
         // Last bank-row fetch cycle of this fill; 0 for a non-fetching entry.
         // The logical clock starts at 1 (evaluate() pre-increments), so 0 is
@@ -360,9 +370,9 @@ private:
     uint64_t compute_pipeline_earliest(InstructionType type, uint64_t now) const;
     // Completion cycle for an op of `type` whose start event is `start`.
     uint64_t compute_completion(InstructionType type, uint64_t start) const;
-    // In-array latency from an activation row entering the west edge to its
-    // output row committing: the 2*array_dim nearest-neighbor hops of the
-    // standard column-flow dataflow plus the rigid per-PE MAC pipeline depth.
+    // In-array latency measured at the array's PORT: the beat-bus input stage,
+    // then the 2*array_dim nearest-neighbor hops of the standard column-flow
+    // dataflow, plus the rigid per-PE MAC pipeline depth.
     uint64_t array_latency() const;
     // TMMA completion offset from its weight-stream start S (the single
     // constant every back-derivation of S from a completion cycle uses).
@@ -402,24 +412,29 @@ private:
                                uint64_t t) const;
     // The bank-row read the staging fill engine presents at absolute logical
     // cycle `t`, or an invalid record if no fill reads that cycle. Pure query
-    // over the committed filled_/fifo_ prefixes, plus `staged_fill` -- the fill
-    // entry staged THIS cycle, if any, whose FIRST read lands on `t` and which
-    // is therefore not yet in filled_.current(). Pass nullptr when no fill
-    // started this cycle. Fills never overlap (a new one starts strictly after
-    // the previous fill's last read), so at most one record exists per cycle.
-    FillReadEvent compute_fill_read(uint64_t t,
-                                    const FillEntry* staged_fill) const;
+    // over the COMMITTED filled_/fifo_ prefixes alone: under the decide/act
+    // split a fill's first read lands the cycle AFTER its entry is staged, by
+    // which time the entry is committed. Fills never overlap (a new one is
+    // decided no earlier than the previous fill's last read cycle, so its own
+    // first read is strictly after it), so at most one record exists per cycle.
+    FillReadEvent compute_fill_read(uint64_t t) const;
     // Staging pair slots occupied at logical cycle `now`: every entry whose
     // fill has started and whose operand stream has not yet ended.
     uint32_t compute_stage_slots_in_use(uint64_t now) const;
-    // True if the next not-yet-filled FIFO entry may have its fill entry
-    // pushed at `now`, ignoring the SMEM grant (which the caller applies for
-    // fetching entries only, so the grant request can be derived from this).
+    // True if the next not-yet-filled FIFO entry may have its fill DECIDED at
+    // `now`, ignoring the SMEM grant (which the caller applies for fetching
+    // entries only, so the grant request can be derived from this).
     bool compute_stage_fill_startable(uint64_t now) const;
+    // Earliest absolute logical cycle a TMMA whose fill is decided at `decide`
+    // may start its weight stream: the residency lookahead's own arithmetic.
+    uint64_t compute_stage_fill_ready(uint64_t decide,
+                                      uint32_t fetch_cycles) const;
 
     uint32_t array_dim_;   // config (tensor_array_dim)
     uint32_t mac_pipeline_depth_;  // config (tensor_mac_pipeline_depth)
+    uint32_t array_input_stage_depth_;  // config (tensor_array_input_stage_depth)
     uint32_t rmw_pipeline_depth_;  // config (tmem_rmw_pipeline_depth)
+    uint32_t stage_readout_depth_;  // config (tensor_stage_readout_depth)
     uint32_t fifo_depth_;  // config (tensor_fifo_depth)
     Stats& stats_;         // back-pointer
     uint32_t num_banks_;   // config (shared_mem_banks); fill width + bank model

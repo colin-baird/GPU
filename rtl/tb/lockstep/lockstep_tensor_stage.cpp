@@ -101,12 +101,18 @@ Op op_of(ArrivalKind kind) {
 // ---------------------------------------------------------------------------
 // The stream sequencer, emulated.
 //
-// It decides off str_ready_next3 — the two-cycle lookahead the registered
+// It decides off str_ready_next3 — the rd_lead-cycle lookahead the three-stage
 // read-out obliges it to lead on — and the tile's weight stream then begins at
-// S = C + 2, with weight beat r indexed at S+r-2 and activation beat i at
-// S+i-1. `str_take` is asserted at S. Weight streams of consecutive TMMAs run
+// S = C + rd_lead, with weight beat r indexed at S+r-rd_lead and activation
+// beat i at S+i-rd_lead+1. `str_take` is asserted at S, which is where the unit
+// loads that slot's stream countdown. Weight streams of consecutive TMMAs run
 // back to back (spec section 4.6.1), which is what makes the pair-slot pressure
 // real rather than nominal.
+//
+// It also emulates `start_gap`: every take here IS its op's start cycle, so the
+// window is the single take cycle — and a TMEMLD is deliberately excluded, as
+// the real sequencer excludes it (its burst drives the scratchpad port under the
+// grant on that very cycle, so the request must stay asserted).
 //
 // It reads the reference's prediction of str_*, not the DUT's output: a real
 // sequencer sees those wires during the cycle it must drive the index (which is
@@ -129,13 +135,14 @@ public:
             if (legal) {
                 armed_ = true;
                 uses_slot_ = view.str_uses_slot;
+                op_ = view.str_cmd.op;
                 if (uses_slot_) {
                     w_slot_ = view.str_w_slot;
                     a_slot_ = view.str_a_slot;
                     w_left_ = p_.dim;
                     a_delay_ = 1;
                     a_left_ = p_.dim;
-                    take_in_ = 2;
+                    take_in_ = p_.rd_lead;
                     cadence_ = p_.dim;
                 } else {
                     // No buffer read, so no lead: an overwrite op is taken on
@@ -146,6 +153,7 @@ public:
             }
         }
         in.str_take = armed_ && take_in_ == 0;
+        in.start_gap = in.str_take && op_ != Op::TMEMLD;
         if (w_left_ > 0) {
             in.w_rd_en = true;
             in.w_rd_slot = w_slot_;
@@ -185,6 +193,7 @@ private:
     double take_density_;
     bool armed_ = false;
     bool uses_slot_ = false;
+    Op op_ = Op::TMMA;
     unsigned take_in_ = 0;
     unsigned cadence_ = 0;
     unsigned w_slot_ = 0;
@@ -413,6 +422,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         dut.a_rd_row = static_cast<uint8_t>(in.a_rd_row);
         dut.smem_port_busy_q = in.smem_port_busy ? 1 : 0;
         dut.str_take = in.str_take ? 1 : 0;
+        dut.start_gap = in.start_gap ? 1 : 0;
         for (unsigned w = 0; w < p.banks; w++) {
             uint32_t word = 0;
             for (unsigned b = 0; b < 4; b++) {

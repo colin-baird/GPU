@@ -21,11 +21,17 @@
 //     smem_req, seq_take, smem_acquire) is sampled and compared, because that
 //     phase IS the cycle it is presented during.
 //
-// THE READ-OUT IS TWO CYCLES. An index driven during cycle X is answered on the
-// port during cycle X+2 — the offset the stream sequencer's C-2 lead exists
-// for. The harness samples the flops AFTER an edge, so what it holds once cycle
-// X+1 has been driven is the port's value during X+2: a scenario that drives
-// index i on its i-th driven cycle reads row i-1 back after that cycle.
+// THE READ-OUT IS THREE CYCLES. An index driven during cycle X is answered on
+// the port during cycle X + rd_lead — the offset the stream sequencer's
+// S - rd_lead index lead exists for. The harness samples the flops AFTER an
+// edge, so what it holds once cycle X + rd_lead - 1 has been driven is the
+// port's value during X + rd_lead: a scenario that drives index i on its i-th
+// driven cycle reads row i - (rd_lead - 1) back after that cycle.
+//
+// THE FILL DECISION IS PIPELINED. An op is ADMITTED (seq_take) on one cycle and
+// its fill presents its FIRST scratchpad read on the next, so a decide cycle
+// carries a take and no read at all. Every read address from then on comes from
+// the descriptor the decide cycle captured.
 //
 // THE SCRATCHPAD MODEL. A seeded byte-addressed memory plus one freeze-aware
 // read-data register: an address presented on cycle k is answered on k+1, and a
@@ -112,6 +118,7 @@ inline Row expected_tile_row(uint32_t seed, uint32_t base, unsigned row,
 // ---------------------------------------------------------------------------
 struct Stim {
     bool take = false;         // str_take
+    bool start_gap = false;    // the sequencer's commit-lead window
     bool port_busy = false;    // smem_port_busy_q
     bool w_rd = false;
     unsigned w_slot = 0;
@@ -183,6 +190,7 @@ class Tb {
         dut_.a_rd_row = 0;
         dut_.smem_port_busy_q = 0;
         dut_.str_take = 0;
+        dut_.start_gap = 0;
         dut_.stall = 0;
         for (unsigned w = 0; w < p_.banks; w++) dut_.smem_rd_data_q[w] = 0;
         dut_.clk = 0;
@@ -216,6 +224,7 @@ class Tb {
         in.a_rd_row = stim.a_row;
         in.smem_port_busy = stim.port_busy;
         in.str_take = stim.take;
+        in.start_gap = stim.start_gap;
         in.smem_rd_data = pending_row_;
 
         const Comb want = model_.comb(in, stall);
@@ -260,9 +269,10 @@ class Tb {
         dut_.eval();
 
         // Bookkeeping the scenarios read back, taken from the reference's
-        // prediction (which the compare above has just proved equal). A fill
-        // starts on the cycle a TMMA is admitted; a burst fires on the cycle an
-        // admitted TMEMLD is taken.
+        // prediction (which the compare above has just proved equal). A fill is
+        // DECIDED on the cycle a TMMA is admitted and presents its first read
+        // the cycle after; a burst fires on the cycle an admitted TMEMLD is
+        // taken.
         const bool fill_start =
             want.seq_take && in.seq_valid && in.seq_cmd.op == Op::TMMA;
         if (fill_start) {
@@ -368,6 +378,7 @@ class Tb {
         dut_.a_rd_row = static_cast<uint8_t>(in.a_rd_row);
         dut_.smem_port_busy_q = in.smem_port_busy ? 1 : 0;
         dut_.str_take = in.str_take ? 1 : 0;
+        dut_.start_gap = in.start_gap ? 1 : 0;
         dut_.stall = stall ? 1 : 0;
         for (unsigned w = 0; w < p_.banks; w++) {
             uint32_t word = 0;
@@ -553,10 +564,11 @@ void scenario_reset(const Params& p) {
 // Spec section 4.6.1's PINNED FILL READ ORDER, as an explicit per-cycle address
 // sequence: the weight tile's bank rows ascending from
 // floor(b_base / row_bytes) * row_bytes, then the activation tile's on the same
-// rule, one aligned read per cycle on consecutive cycles from the fill's start.
-// The expectation below is written from that sentence, not from the model.
+// rule, one aligned read per cycle on consecutive cycles from the cycle AFTER
+// the fill's decision. The expectation below is written from that sentence, not
+// from the model.
 template <class Dut>
-void scenario_fill_read_order_cold(const Params& p) {
+void scenario_fill_read_order(const Params& p) {
     Tb<Dut> tb(p, 0xF111C01Du);
     const uint32_t a_base = 0x0500u;  // key 5
     const uint32_t b_base = 0x0200u;  // key 2
@@ -570,10 +582,18 @@ void scenario_fill_read_order_cold(const Params& p) {
     REQUIRE_FALSE(tb.trace().back().take);
     REQUIRE_FALSE(tb.trace().back().rd_en);
 
+    // The DECIDE cycle: the op is admitted and the descriptor captured, and the
+    // scratchpad address port stays idle — the decide/act split puts the first
+    // read on the next cycle.
+    const Comb decide = tb.cycle(Stim{}, false, "fill decide");
+    REQUIRE(decide.seq_take);
+    REQUIRE_FALSE(decide.smem_rd_en);
+    const uint64_t decide_cycle = tb.cycles() - 1;
+
     std::vector<unsigned> got;
     std::vector<uint64_t> read_cycles;
     for (int i = 0; i < 8; i++) {
-        const Comb c = tb.cycle(Stim{}, false, "cold fill");
+        const Comb c = tb.cycle(Stim{}, false, "fill");
         if (c.smem_rd_en) {
             got.push_back(c.smem_rd_addr);
             read_cycles.push_back(tb.cycles() - 1);
@@ -590,20 +610,26 @@ void scenario_fill_read_order_cold(const Params& p) {
     INFO("fill read addresses must be spec section 4.6.1's pinned B-then-A "
          "ascending walk");
     REQUIRE(got == want);
-    // One read per fill cycle, on CONSECUTIVE cycles: a gap would be a fill the
-    // address generator spread out, which the fixed-count walk forbids.
+    // One read per fill cycle, on CONSECUTIVE cycles from decide + 1: a gap
+    // would be a fill the address generator spread out, which the fixed-count
+    // walk forbids, and a read on the decide cycle would put the admission cone
+    // back on the address port.
     REQUIRE(read_cycles.size() == want.size());
+    REQUIRE(read_cycles.front() == decide_cycle + 1);
     for (size_t i = 1; i < read_cycles.size(); i++) {
         REQUIRE(read_cycles[i] == read_cycles[i - 1] + 1);
     }
 }
 
-// The START GATE. str_ready asserts EXACTLY at fill_start + fetch_cycles, and
-// str_ready_next3 leads it by exactly two cycles, which is the lead the
-// two-cycle read-out obliges the sequencer to take. The negative space is the
-// point: every intermediate cycle is checked. The second arm re-runs the claim
-// on a fill BEHIND another fill, where the same activation base was just
-// fetched — which costs a full refetch like any other fill.
+// The START GATE. A fill decided at F presents its reads at F+1..F+fill_reads
+// and its slot is resident from F + fill_reads + 1, so str_ready asserts
+// EXACTLY there; str_ready_next3 leads it by exactly rd_lead cycles, which is
+// the lead the three-cycle read-out obliges the sequencer to take, and CLAMPS
+// at the fill's first read rather than reaching back to the decide cycle. The
+// negative space is the point: every intermediate cycle is checked. The second
+// arm re-runs the claim on a fill BEHIND another fill, where the same
+// activation base was just fetched — which costs a full refetch like any other
+// fill.
 template <class Dut>
 void scenario_start_gate(const Params& p) {
     for (int arm = 0; arm < 2; arm++) {
@@ -618,8 +644,10 @@ void scenario_start_gate(const Params& p) {
             guard++;
         }
         REQUIRE(guard < 16);
-        uint64_t start = tb.cycles() - 1;
-        const unsigned len = 2u * p.fetch_per_tile();
+        // The DECIDE cycle: `take` fires here and the first read lands at
+        // decide + 1.
+        uint64_t decide = tb.cycles() - 1;
+        const unsigned len = p.fill_reads();
 
         if (second_fill_arm) {
             // Hand the first op to the sequencer before the second one
@@ -640,43 +668,49 @@ void scenario_start_gate(const Params& p) {
                 guard++;
             }
             REQUIRE(guard < 64);
-            start = tb.cycles() - 1;
+            decide = tb.cycles() - 1;
         }
 
         // Run past the fill so the whole window, including the cycle the gate
         // opens on, is on the trace before any of it is asserted over.
-        for (unsigned k = 0; k < len; k++) {
+        for (unsigned k = 0; k <= len + 1; k++) {
             tb.cycle(Stim{}, false, "fill window");
         }
-        REQUIRE(tb.trace().size() > start + len);
+        REQUIRE(tb.trace().size() > decide + len + 1);
 
-        // NEGATIVE SPACE: from the fill's start cycle the slot may not be
-        // reported ready on ANY intermediate cycle, and the one-cycle lookahead
-        // must assert on exactly one of them — the last read.
-        for (unsigned k = 0; k < len; k++) {
-            const Trace& t = tb.trace()[static_cast<size_t>(start + k)];
-            INFO("fill start " << start << " length " << len << ", offset " << k);
+        // NEGATIVE SPACE: from the fill's decide cycle the slot may not be
+        // reported ready on ANY intermediate cycle, and the lookahead must
+        // assert on exactly the cycles from which residency is within rd_lead —
+        // clamped at the fill's FIRST read, which is offset 1.
+        const uint64_t resident = len + 1;
+        for (unsigned k = 0; k < resident; k++) {
+            const Trace& t = tb.trace()[static_cast<size_t>(decide + k)];
+            INFO("fill decided at " << decide << ", length " << len
+                 << ", offset " << k);
             REQUIRE(t.str_valid);
             REQUIRE_FALSE(t.str_ready);
-            // The lookahead is the last TWO fill cycles and no earlier one:
-            // asserting sooner would hand the sequencer a start it cannot
+            // Asserting sooner would hand the sequencer a start it cannot
             // honor, and later would cost the array a beat.
-            REQUIRE(t.str_ready_next3 == (k + 2 >= len));
+            const bool want_lookahead =
+                k >= 1u && k + p.rd_lead >= resident;
+            REQUIRE(t.str_ready_next3 == want_lookahead);
         }
-        const Trace& ready = tb.trace()[static_cast<size_t>(start + len)];
-        INFO("the start gate asserts at fill_start + fetch_cycles = "
-             << (start + len));
+        const Trace& ready = tb.trace()[static_cast<size_t>(decide + resident)];
+        INFO("the start gate asserts at decide + fill_reads + 1 = "
+             << (decide + resident));
         REQUIRE(ready.str_valid);
         REQUIRE(ready.str_ready);
         REQUIRE(ready.str_ready_next3);
     }
 }
 
-// The section 2.2 UN-PERMUTATION at read-out, across every key. The reference
-// tile is read through the sim's own tensor_tile_row_addr(), the single
-// authority for the permutation, so this checks the DUT against the sim's
-// helper rather than against the model's restatement of it — and it checks that
-// restatement too.
+// The section 2.2 UN-PERMUTATION, across every key. The buffer is normalized on
+// the FILL WRITE path, so what a read port returns is a plain logical row; this
+// scenario is what says the normalization actually happened. The reference tile
+// is read through the sim's own tensor_tile_row_addr(), the single authority
+// for the permutation, so this checks the DUT against the sim's helper rather
+// than against the model's restatement of it — and it checks that restatement
+// too.
 template <class Dut>
 void scenario_unpermutation(const Params& p) {
     // The model's chunk-index form of the permutation must agree with the sim's
@@ -706,9 +740,10 @@ void scenario_unpermutation(const Params& p) {
         const unsigned slot_a = 0;
 
         // Every logical row, out of both ports, one index per cycle — and the
-        // row it addressed lands two cycles later, which the harness holds one
-        // driven cycle after that index.
-        for (unsigned i = 0; i <= p.dim; i++) {
+        // row it addressed lands rd_lead cycles later, which the harness holds
+        // rd_lead - 1 driven cycles after that index.
+        const unsigned skew = p.rd_lead - 1u;
+        for (unsigned i = 0; i < p.dim + skew; i++) {
             Stim stim;
             if (i < p.dim) {
                 stim.w_rd = true;
@@ -719,8 +754,8 @@ void scenario_unpermutation(const Params& p) {
                 stim.a_row = i;
             }
             tb.cycle(stim, false, "read-out");
-            if (i < 1) continue;
-            const unsigned r = i - 1;
+            if (i < skew) continue;
+            const unsigned r = i - skew;
             const Row want_w = tb.tile_row(b_base, r);
             const Row want_a = tb.tile_row(a_base, r);
             INFO("key " << key << " logical row " << r << " want "
@@ -767,16 +802,16 @@ void scenario_read_out_tightest_lead(const Params& p) {
     const unsigned second_slot = 1u % p.slots;
 
     // The sequencer starts the weight run on the cycle str_ready_next3 first
-    // asserts — S-2 for a tile starting at S. `elapsed` counts cycles since the
-    // run began; index `elapsed` goes in on that cycle and the row it addresses
-    // is on the port two cycles later, which the harness holds once the
-    // following cycle has been driven — so row r is read back at
-    // elapsed = r + 2.
+    // asserts — S - rd_lead for a tile starting at S. `elapsed` counts cycles
+    // since the run began; index `elapsed` goes in on that cycle and the row it
+    // addresses is on the port rd_lead cycles later, which the harness holds
+    // once the following cycle has been driven — so row r is read back at
+    // elapsed = r + rd_lead.
     unsigned elapsed = 0;
     uint64_t start_cycle = 0;
     bool running = false;
     guard = 0;
-    while (elapsed <= p.dim && guard < 64) {
+    while (elapsed <= p.dim + p.rd_lead - 2u && guard < 64) {
         Stim stim;
         if (!running) {
             const Comb pk = tb.peek();
@@ -794,8 +829,8 @@ void scenario_read_out_tightest_lead(const Params& p) {
         tb.cycle(stim, false, "bypassed weight run");
         if (running) {
             elapsed++;
-            if (elapsed >= 2u) {
-                const unsigned r = elapsed - 2u;
+            if (elapsed >= p.rd_lead) {
+                const unsigned r = elapsed - p.rd_lead;
                 const Row want = tb.tile_row(b1, r);
                 INFO("weight row " << r << " of the second tile, run started at "
                      << start_cycle << ", want " << row_str(want, p.dim)
@@ -808,7 +843,7 @@ void scenario_read_out_tightest_lead(const Params& p) {
         guard++;
     }
     REQUIRE(guard < 64);
-    REQUIRE(elapsed == p.dim + 1u);
+    REQUIRE(elapsed == p.dim + p.rd_lead - 1u);
 }
 
 // TMEMLD NON-OVERLAP (spec section 4.6.1): an admitted TMEMLD blocks every fill
@@ -854,11 +889,15 @@ void scenario_tmemld_non_overlap(const Params& p) {
     // The returned bank row is qualified for the cluster one cycle later.
     REQUIRE(tb.burst_data_valid());
 
-    // And the blocked fill starts the cycle AFTER the burst, not on it.
-    const Comb after = tb.cycle(Stim{}, false, "post-burst fill");
+    // And the blocked fill is DECIDED the cycle after the burst, not on it —
+    // presenting its own first read one cycle later still.
+    const Comb after = tb.cycle(Stim{}, false, "post-burst decide");
     REQUIRE(after.seq_take);
-    REQUIRE(after.smem_rd_en);
+    REQUIRE_FALSE(after.smem_rd_en);
     REQUIRE_FALSE(tb.burst_data_valid());
+    const Comb first_read = tb.cycle(Stim{}, false, "post-burst fill");
+    REQUIRE(first_read.smem_rd_en);
+    REQUIRE_FALSE(first_read.seq_take);
 }
 
 // The row-21(a) ownership handshake: the request level's three clauses, the
@@ -899,11 +938,21 @@ void scenario_row21a(const Params& p) {
     REQUIRE(acq.smem_acquire);
     REQUIRE_FALSE(acq.seq_take);
     REQUIRE(tb.owned());
+    // The cycle the grant is COMMITTED, which is also the fill's decide cycle.
     const uint64_t grant_cycle = tb.cycles();
+
+    // The DECIDE cycle: clause (c) still holds the request up (the fill has not
+    // started), the op is admitted, and no read is presented yet.
+    const Comb decide = tb.cycle(Stim{}, false, "fill decide under grant");
+    REQUIRE(decide.seq_take);
+    REQUIRE_FALSE(decide.smem_rd_en);
+    REQUIRE(decide.smem_req);
+    REQUIRE_FALSE(decide.smem_acquire);
+    REQUIRE(tb.owned());
 
     // Clause (b): the grant is held for the whole fill and for no longer, and
     // the acquire wire is asserted on the staging cycle alone.
-    const unsigned len = 2u * p.fetch_per_tile();
+    const unsigned len = p.fill_reads();
     for (unsigned k = 0; k < len; k++) {
         const Comb c = tb.cycle(Stim{}, false, "fill under grant");
         REQUIRE(c.smem_rd_en);
@@ -911,7 +960,7 @@ void scenario_row21a(const Params& p) {
         REQUIRE_FALSE(c.smem_acquire);
         REQUIRE(tb.owned());
     }
-    REQUIRE(tb.cycles() == grant_cycle + len);
+    REQUIRE(tb.cycles() == grant_cycle + len + 1);
     // Nothing left to fetch: the request drops and the grant is RELEASED
     // between fills rather than held across the tile period.
     const Comb rel = tb.cycle(Stim{}, false, "release");
@@ -999,13 +1048,19 @@ void scenario_taken_when(const Params& p) {
 // ---------------------------------------------------------------------------
 // The stream sequencer the unit is built for, emulated.
 //
-// It decides at cycle C off str_ready_next3 — the two-cycle lookahead — and the
-// tile's weight stream then begins at S = C + 2. The read-out is two cycles, so
-// weight beat r is indexed at S+r-2 (beat 0 at C, the same cycle as the
-// decision, which is exactly why the unit leaves the index port combinational)
-// and activation beat i at S+i-1. `str_take` is asserted at S. Weight streams
-// of consecutive TMMAs run back to back (spec section 4.6.1), which is what
-// makes the pair-slot pressure real.
+// It decides at cycle C off str_ready_next3 — the rd_lead-cycle lookahead — and
+// the tile's weight stream then begins at S = C + rd_lead. The read-out is
+// rd_lead cycles deep, so weight beat r is indexed at S+r-rd_lead (beat 0 at C,
+// the same cycle as the decision, which is exactly why the unit leaves the index
+// port combinational) and activation beat i at S+i-rd_lead+1. `str_take` is
+// asserted at S. Weight streams of consecutive TMMAs run back to back (spec
+// section 4.6.1), which is what makes the pair-slot pressure real.
+//
+// It also emulates `start_gap`, the sequencer's report that an op it has taken
+// has not yet started: every take here IS its op's start cycle, so the window is
+// the single take cycle — and a TMEMLD is deliberately excluded, exactly as the
+// real sequencer excludes it (its burst drives the port under the grant on that
+// very cycle).
 //
 // The decision reads the contract model's prediction of str_*, not the DUT's
 // output: a sequencer sees those wires during the cycle it must drive the
@@ -1030,13 +1085,14 @@ class StreamDriver {
                 if (legal) {
                     take_armed_ = true;
                     uses_slot_ = c.str_uses_slot;
+                    op_ = c.str_cmd.op;
                     if (uses_slot_) {
                         w_slot_ = c.str_w_slot;
                         a_slot_ = c.str_a_slot;
                         w_left_ = p_.dim;
                         a_delay_ = 1;
                         a_left_ = p_.dim;
-                        take_in_ = 2;
+                        take_in_ = p_.rd_lead;
                         cadence_ = p_.dim;
                     } else {
                         // No buffer read, so no lead: an overwrite op is taken
@@ -1050,6 +1106,7 @@ class StreamDriver {
 
         Stim stim;
         stim.take = take_armed_ && take_in_ == 0;
+        stim.start_gap = stim.take && op_ != Op::TMEMLD;
         if (w_left_ > 0) {
             stim.w_rd = true;
             stim.w_slot = w_slot_;
@@ -1091,6 +1148,7 @@ class StreamDriver {
     Params p_;
     bool take_armed_ = false;
     bool uses_slot_ = false;
+    Op op_ = Op::TMMA;
     unsigned take_in_ = 0;
     unsigned cadence_ = 0;
     unsigned w_slot_ = 0;
@@ -1220,7 +1278,7 @@ void scenario_freeze_data_return(const Params& p) {
     // Every one of the fill's data-return cycles is frozen, twice over: the
     // capture must stay pending (and the scratchpad must hold its answer) and
     // land on the first unfrozen cycle.
-    const unsigned len = 2u * p.fetch_per_tile();
+    const unsigned len = p.fill_reads();
     for (unsigned k = 0; k < len; k++) {
         tb.cycle(Stim{}, true, "frozen data return");
         tb.cycle(Stim{}, true, "frozen data return");
@@ -1238,7 +1296,8 @@ void scenario_freeze_data_return(const Params& p) {
 
     // The whole tile back out: a capture the freeze dropped shows up here as a
     // wrong row, not as a stall.
-    for (unsigned i = 0; i <= p.dim; i++) {
+    const unsigned skew = p.rd_lead - 1u;
+    for (unsigned i = 0; i < p.dim + skew; i++) {
         Stim stim;
         if (i < p.dim) {
             stim.w_rd = true;
@@ -1246,9 +1305,9 @@ void scenario_freeze_data_return(const Params& p) {
             stim.w_row = i;
         }
         tb.cycle(stim, false, "post-freeze read-out");
-        if (i < 1) continue;
-        const Row want = tb.tile_row(b_base, i - 1);
-        INFO("weight row " << (i - 1) << " after a frozen data return");
+        if (i < skew) continue;
+        const Row want = tb.tile_row(b_base, i - skew);
+        INFO("weight row " << (i - skew) << " after a frozen data return");
         REQUIRE(tb.w_rd_valid());
         REQUIRE(std::equal(want.begin(), want.begin() + p.dim,
                            tb.w_rd_data().begin()));

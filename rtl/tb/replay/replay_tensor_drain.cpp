@@ -21,32 +21,15 @@
 // the whole captured corpus -- not "the unit produced a legal schedule" but "the
 // unit produced THIS schedule".
 //
-// THE TWO BOUNDARY OFFSETS, AND WHY THEY ARE NOT THE SAME KIND OF THING.
-//
-//   * kAccWritePipe (= TMEM_RMW_PIPE). The capture records the cycle a TMEM
-//     write is PRESENTED. This unit does not present writes -- it drives
-//     tensor_mem's accumulate port, whose c0 is the old-value READ, and the
-//     accumulated write is presented R cycles later (spec 4.6.1's RMW pipe,
-//     tensor_mem.sv's port contract). Observing the drive R cycles before the
-//     captured write is a change of OBSERVATION POINT across a documented
-//     pipeline, not a disagreement about timing.
-//
-//   * kMoveWritePresentShift (= 1). This one IS a disagreement, and it is
-//     deliberate. tensor_drain.sv's header records it under "THE MOVE WRITE
-//     PATH, AND A PHYSICAL-CONSTRAINT DIVERGENCE (+1 CYCLE)": tensor_mem's
-//     overwrite port is depth 1, so a write present at C would have to be driven
-//     at C - 1, and neither move class can be -- a TMEMLD's burst return only
-//     lands at C, and a TMEMZ with a zero residual commit lead is first heard of
-//     at C. The RTL therefore drives the overwrite port on the sequencer's
-//     completion cycle C, the write presents at C + 1, and head_done_q fires at
-//     C + 1 with it, where the timing model puts both at C. The shim below is
-//     that one cycle, written out loudly rather than folded into an expectation:
-//     the presented write is expected at `record.cycle + kMoveWritePresentShift`
-//     and the observable DRIVE one cycle before that, and a move's completion at
-//     `record.cycle + kMoveWritePresentShift`. Setting the shim to zero
-//     (--mutate=no-move-shift) restores the timing model's cycle and MUST fail,
-//     which is what pins the divergence as a known quantity rather than letting
-//     it drift.
+// THE ONE BOUNDARY OFFSET. kAccWritePipe (= TMEM_RMW_PIPE): the capture records
+// the cycle a TMEM write is PRESENTED. This unit does not present writes -- it
+// drives tensor_mem's accumulate port, whose c0 is the old-value READ, and the
+// accumulated write is presented R cycles later (spec 4.6.1's RMW pipe,
+// tensor_mem.sv's port contract). Observing the drive R cycles before the
+// captured write is a change of OBSERVATION POINT across a documented pipeline,
+// not a disagreement about timing. Every other cycle below is the capture's own,
+// verbatim -- the overwrite drive included, which sits one cycle before the
+// captured write present because tensor_mem's overwrite port is depth 1.
 //
 // WHAT THE CAPTURE DOES NOT RECORD, AND HOW IT IS RECONSTRUCTED. A move's
 // RESIDUAL COMMIT LEAD -- how far its descriptor rides ahead of its completion
@@ -69,7 +52,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
 #include <map>
 #include <set>
@@ -89,33 +71,28 @@ constexpr unsigned DIM = gpu_sim::TENSOR_ARRAY_DIM;
 // point across a documented pipeline, not a timing disagreement.
 constexpr uint64_t kAccWritePipe = 3;
 
-// tensor_pkg::TENSOR_ARRAY_LAT - 1: how long a tile's descriptor occupies the
-// unit's queue entry, from publication to the cycle its walk is armed (the
-// module header's DESC_DEPTH sizing note). Used only to check that the
-// descriptor stream this replay builds is one the single cursor can serve.
-// Carries kArrayInStage with the latency it is derived from.
-constexpr uint64_t kTileQueueHold = 34 + kArrayInStage;
+// tensor_pkg::TENSOR_ARRAY_LAT: how long a tile's descriptor occupies the
+// unit's queue entry, from publication at P to the cycle its walk is armed at
+// P + L (the module header's DESC_DEPTH sizing note). Used only to check that
+// the descriptor stream this replay builds is one the single cursor can serve.
+constexpr uint64_t kTileQueueHold = 36;
 
 // Spec 4.3's issue-to-execute distance: the status published during T describes
 // the accumulate read of T + 2.
 constexpr uint64_t kParityLookahead = 2;
 
-// tensor_pkg::TENSOR_RD_LEAD -- the ceiling on a TMEMZ's residual commit lead.
-constexpr uint64_t kMaxResidual = 2;
-
-// ===========================================================================
-// THE DOCUMENTED DIVERGENCE, AS AN EXPLICIT SHIM.
-//
-// tensor_drain.sv's header, "THE MOVE WRITE PATH, AND A PHYSICAL-CONSTRAINT
-// DIVERGENCE (+1 CYCLE)": a move's TMEM write is PRESENTED at C + 1 and its
-// completion fires there, where the timing model that produced this capture puts
-// both at C. Every TMEM_OVW and every move COMPLETION record is therefore
-// compared one cycle later than the capture states it. This is a deliberate,
-// bounded, architecturally visible deviation -- it is written here as its own
-// named constant so that removing it is a one-line experiment (and a registered
-// mutation gate) rather than an archaeology exercise.
-// ===========================================================================
-uint64_t g_move_write_present_shift = 1;
+// tensor_pkg::TENSOR_RD_LEAD -- the ceiling on a TMEMZ's residual commit lead,
+// and the term a TMMA's descriptor cycle P = S - (RD_LEAD - 1) is stated in.
+constexpr uint64_t kRdLead = 3;
+// A move's two offsets from its single execute cycle S (spec 4.6.1's move
+// timing, tensor_drain.sv's "THE MOVE WRITE PATH"): the sequencer's completion
+// -- the cycle the overwrite port is DRIVEN and desc_done_q pulses -- is S+1,
+// and tensor_mem's depth-1 overwrite port PRESENTS the row write at S+2, which
+// is the cycle the capture's COMPLETION record names.
+constexpr uint64_t kMoveChain = 1;
+constexpr uint64_t kMoveCompletion = 2;
+constexpr uint64_t kMaxResidual = kRdLead;
+constexpr uint64_t kTileDescLead = kRdLead - 1;
 
 uint32_t op_code(TraceOpType type) {
     switch (type) {
@@ -145,7 +122,7 @@ struct Driven {
 // chosen residual lead from pushing a move's descriptor past its successor's.
 uint64_t earliest_desc(const Driven& op) {
     switch (op.type) {
-        case TraceOpType::TMMA:   return op.start - 1;
+        case TraceOpType::TMMA:   return op.start - kTileDescLead;
         case TraceOpType::TMEMLD: return op.completion;
         default:                  return op.completion - kMaxResidual;
     }
@@ -171,40 +148,23 @@ struct Expect {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
-    // --mutate=no-move-shift is this replay's own gate and is not one of the
-    // shared perturbations, so it is stripped before the common parser sees it.
-    bool drop_move_shift = false;
-    std::vector<char*> forwarded;
-    forwarded.reserve(static_cast<size_t>(argc));
-    for (int i = 0; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--mutate=no-move-shift") == 0) {
-            drop_move_shift = true;
-            continue;
-        }
-        forwarded.push_back(argv[i]);
-    }
-
     ReplayOptions options;
     BoundaryTrace trace;
     std::vector<ReplayOp> ops;
     try {
         options = parse_replay_options(
-            static_cast<int>(forwarded.size()), forwarded.data(),
+            argc, argv,
             "replay_tensor_drain: rebuilds a captured TENSOR workload trace's "
             "descriptor stream, drives it into rtl/core/tensor_drain.sv, and "
             "requires the unit's accumulate drive, overwrite drive, completion "
             "stream and spec 4.3 parity status to reproduce the capture's own "
-            "TMEM write and completion cycles exactly. Adds "
-            "--mutate=no-move-shift, which removes the documented move "
-            "write-present shim and must fail.");
+            "TMEM write and completion cycles exactly.");
         trace = parse_boundary_trace(options.trace_path);
         ops = build_replay_ops(trace, options.seed, options.max_records);
     } catch (const std::exception& error) {
         std::cerr << "replay_tensor_drain: " << error.what() << "\n";
         return 2;
     }
-
-    if (drop_move_shift) g_move_write_present_shift = 0;
 
     if (ops.empty()) {
         std::cerr << "replay_tensor_drain: this trace slice resolves no "
@@ -233,17 +193,22 @@ int main(int argc, char** argv) {
         entry.row = op.effective_row;
         entry.hi = op.tmma_hi;
         // A TMMA's start is its weight-stream start; a move's is its single
-        // execute cycle, one before the row write the timing model's uniform
-        // completion rule puts its completion on.
-        entry.start = op.type == TraceOpType::TMMA ? op.weight_start
-                                                   : op.completion_cycle - 1;
-        entry.completion = op.completion_cycle;
+        // execute cycle, kMoveCompletion before the row write the uniform
+        // completion rule puts its completion on. `completion` here is the
+        // SEQUENCER's -- the cycle desc_done_q pulses and the overwrite port is
+        // driven -- which is one cycle before the capture's record.
+        entry.start = op.type == TraceOpType::TMMA
+                          ? op.weight_start
+                          : op.completion_cycle - kMoveCompletion;
+        entry.completion = op.type == TraceOpType::TMMA
+                               ? op.completion_cycle
+                               : entry.start + kMoveChain;
         driven.push_back(entry);
     }
 
     // ---- the descriptor stream, per tensor_seq's handoff rules --------------
     //
-    //   TMMA    P = S - 1
+    //   TMMA    P = S - (TENSOR_RD_LEAD - 1)
     //   TMEMLD  P = S + 1 = C          (always the zero-lead bypass path)
     //   TMEMZ   P = C - r, r in [0, TENSOR_RD_LEAD]
     //
@@ -251,8 +216,13 @@ int main(int argc, char** argv) {
     // that both the queued path and the bypass path are exercised, and a choice
     // is only taken when it keeps the stream strictly increasing and leaves the
     // successor's descriptor room.
-    std::array<unsigned, 3> preference{2u, 1u, 0u};
-    uint64_t residual_census[3] = {0, 0, 0};
+    // The legal residual leads, largest first, rotated per op so that both the
+    // queued path and the zero-lead bypass path are exercised.
+    std::array<unsigned, kMaxResidual + 1> preference{};
+    for (size_t k = 0; k < preference.size(); ++k) {
+        preference[k] = static_cast<unsigned>(kMaxResidual - k);
+    }
+    uint64_t residual_census[kMaxResidual + 1] = {};
     uint64_t bypass_moves = 0;
     {
         bool have_prev = false;
@@ -260,12 +230,13 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < driven.size(); ++i) {
             Driven& op = driven[i];
             if (op.type == TraceOpType::TMMA) {
-                if (op.start == 0) {
-                    std::cerr << "replay_tensor_drain: a tile starts at cycle 0, "
-                                 "so its descriptor precedes the trace\n";
+                if (op.start < kTileDescLead) {
+                    std::cerr << "replay_tensor_drain: a tile starts before its "
+                                 "own descriptor lead, so its descriptor "
+                                 "precedes the trace\n";
                     return 2;
                 }
-                op.desc = op.start - 1;
+                op.desc = op.start - kTileDescLead;
                 op.residual = 0;
                 op.consumed = op.desc + kTileQueueHold;
             } else if (op.type == TraceOpType::TMEMLD) {
@@ -277,7 +248,7 @@ int main(int argc, char** argv) {
                 const bool have_next = i + 1 < driven.size();
                 const uint64_t next_floor =
                     have_next ? earliest_desc(driven[i + 1]) : ~0ull;
-                unsigned chosen = 2;
+                unsigned chosen = static_cast<unsigned>(kMaxResidual);
                 bool found = false;
                 for (unsigned k = 0; k < preference.size(); ++k) {
                     const unsigned r = preference[(i + k) % preference.size()];
@@ -357,15 +328,7 @@ int main(int argc, char** argv) {
                                      "could have been presented\n";
                         return 2;
                     }
-                    // ... plus divergence D3 (tensor_array.sv, "THE BEAT-BUS
-                    // INPUT REGISTER"): the drain's walk is pinned to the
-                    // array's exit schedule, so one more cycle of in-array
-                    // latency moves every accumulate drive with it. FLAT here,
-                    // because this replay drives the descriptor stream at the
-                    // capture's own cycles -- nothing chains. The cluster-scope
-                    // rule is different (replay_schedule.h).
-                    const uint64_t drive =
-                        write.cycle - kAccWritePipe + kArrayInStage;
+                    const uint64_t drive = write.cycle - kAccWritePipe;
                     Expect::Beat beat;
                     beat.row = write.row;
                     beat.half = write.half;
@@ -377,19 +340,13 @@ int main(int argc, char** argv) {
                     }
                     ++write_index;
                 }
-                // A tile's completion fires with its last presented write, so
-                // it carries D3 and nothing else -- the move shim is the
-                // overwrite path's alone.
-                expect.done.insert(op.completion_cycle + kArrayInStage);
+                // A tile's completion fires with its last presented write.
+                expect.done.insert(op.completion_cycle);
             } else {
                 const TmemOvwRecord& record = trace.tmem_ovws[ovw_index++];
-                // THE SHIM. The write presents at the capture's cycle plus the
-                // documented +1; the DRIVE this unit owns is one cycle before
-                // the presented write, through tensor_mem's depth-1 overwrite
-                // port.
-                const uint64_t presented =
-                    record.cycle + g_move_write_present_shift;
-                const uint64_t drive = presented - 1;
+                // The DRIVE this unit owns is one cycle before the presented
+                // write, through tensor_mem's depth-1 overwrite port.
+                const uint64_t drive = record.cycle - 1;
                 Expect::Write write;
                 write.row = record.row;
                 write.zero = op.type == TraceOpType::TMEMZ;
@@ -399,7 +356,7 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 // ... and the completion fires with the presented write.
-                expect.done.insert(record.cycle + g_move_write_present_shift);
+                expect.done.insert(record.cycle);
             }
         }
         (void)write_index;
@@ -418,9 +375,7 @@ int main(int argc, char** argv) {
     // ---- the mutation gate --------------------------------------------------
     //
     // Applied to the DRIVE side only, after the expectations are fixed, so a
-    // correct DUT must report a divergence. (--mutate=no-move-shift is the
-    // exception by design: it perturbs the EXPECTATION, because what it tests is
-    // that the documented divergence is real.)
+    // correct DUT must report a divergence.
     if (options.mutation == Mutation::OPERAND_BIT) {
         // One bit of the first op's driven row. It reaches either the
         // accumulate drive or the overwrite drive, both of which are compared.
@@ -472,16 +427,13 @@ int main(int argc, char** argv) {
     last_logical += 8;
     const uint64_t real_end = real_timebase.real_end_for(last_logical);
 
-    const auto shim_line = [&]() {
-        std::cout << "SHIM tensor_drain move_write_present_shift="
-                  << g_move_write_present_shift
-                  << " (tensor_drain.sv header: a move's TMEM write is presented"
-                     " at C+1 and its completion fires there, where the timing"
-                     " model puts both at C)"
-                  << " tmemz_residual_lead_2=" << residual_census[2]
-                  << " tmemz_residual_lead_1=" << residual_census[1]
-                  << " tmemz_residual_lead_0=" << residual_census[0]
-                  << " bypass_moves=" << bypass_moves << "\n";
+    const auto residual_line = [&]() {
+        std::cout << "RESIDUAL tensor_drain";
+        for (size_t r = kMaxResidual + 1; r-- > 0;) {
+            std::cout << " tmemz_residual_lead_" << r << "="
+                      << residual_census[r];
+        }
+        std::cout << " bypass_moves=" << bypass_moves << "\n";
     };
 
     Vtensor_drain dut;
@@ -557,7 +509,7 @@ int main(int argc, char** argv) {
             (acc_valid && (acc_row != held_acc_row || acc_half != held_acc_half ||
                            acc_last != held_acc_last)) ||
             (status && parity != held_parity)) {
-            shim_line();
+            residual_line();
             return report_divergence(
                 {real, logical, "a registered output moved before the edge",
                  "held", "changed"});
@@ -569,7 +521,7 @@ int main(int argc, char** argv) {
             if ((dut.acc_valid_q != 0) != held_acc_valid ||
                 (dut.head_done_q != 0) != held_done ||
                 (dut.drain_parity_valid_q != 0) != held_status) {
-                shim_line();
+                residual_line();
                 return report_divergence(
                     {real, logical, "a frozen cycle moved a registered output",
                      "held", "changed"});
@@ -582,7 +534,7 @@ int main(int argc, char** argv) {
             const auto want = expect.acc.find(logical);
             const bool want_beat = want != expect.acc.end();
             if (acc_valid != want_beat) {
-                shim_line();
+                residual_line();
                 return report_divergence({real, logical, "acc_valid_q",
                                           want_beat ? "1" : "0",
                                           acc_valid ? "1" : "0"});
@@ -590,7 +542,7 @@ int main(int argc, char** argv) {
             if (want_beat) {
                 if (acc_row != want->second.row || acc_half != want->second.half ||
                     acc_last != want->second.last) {
-                    shim_line();
+                    residual_line();
                     return report_divergence(
                         {real, logical, "accumulate drive (row/half/last)",
                          std::to_string(want->second.row) + "/" +
@@ -609,7 +561,7 @@ int main(int argc, char** argv) {
             const auto want = expect.ovw.find(logical);
             const bool want_write = want != expect.ovw.end();
             if (ovw_valid != want_write) {
-                shim_line();
+                residual_line();
                 return report_divergence({real, logical, "ovw_valid_q",
                                           want_write ? "1" : "0",
                                           ovw_valid ? "1" : "0"});
@@ -617,7 +569,7 @@ int main(int argc, char** argv) {
             if (want_write) {
                 if (ovw_row != want->second.row ||
                     ovw_zero != want->second.zero) {
-                    shim_line();
+                    residual_line();
                     return report_divergence(
                         {real, logical, "overwrite drive (row/zero)",
                          std::to_string(want->second.row) + "/" +
@@ -633,7 +585,7 @@ int main(int argc, char** argv) {
         {
             const bool want_done = expect.done.count(logical) != 0;
             if (done != want_done) {
-                shim_line();
+                residual_line();
                 return report_divergence({real, logical, "head_done_q",
                                           want_done ? "1" : "0",
                                           done ? "1" : "0"});
@@ -646,14 +598,14 @@ int main(int argc, char** argv) {
             const auto want = expect_parity.find(logical);
             const bool want_status = want != expect_parity.end();
             if (status != want_status) {
-                shim_line();
+                residual_line();
                 return report_divergence({real, logical, "drain_parity_valid_q",
                                           want_status ? "1" : "0",
                                           status ? "1" : "0"});
             }
             if (want_status) {
                 if (parity != want->second) {
-                    shim_line();
+                    residual_line();
                     return report_divergence(
                         {real, logical, "drain_parity_q",
                          want->second ? "1" : "0", parity ? "1" : "0"});
@@ -674,7 +626,7 @@ int main(int argc, char** argv) {
         logical++;
     }
 
-    shim_line();
+    residual_line();
 
     // A run that ended early would otherwise report a clean pass over a prefix.
     if (beats != expect.acc.size() || writes != expect.ovw.size() ||

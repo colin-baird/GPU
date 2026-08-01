@@ -290,9 +290,9 @@ TEST_CASE("SmemStreamArbitration: a bank-conflict-heavy SHLD delays a following 
 // completion fires.
 //
 // This is the sharpest falsifier of "SMEM held through the stream": for a
-// single tile the whole ownership window is one grant handoff plus a cold
-// 4-fetch fill = 5 cycles, versus the array_dim+1 = 17-cycle stream window
-// a direct-streaming model would charge.
+// single tile the whole ownership window is one grant handoff, the fill's
+// decide cycle and its 4 reads = 6 cycles, versus the array_dim+1 = 17-cycle
+// stream window a direct-streaming model would charge.
 // ---------------------------------------------------------------------------
 TEST_CASE("SmemStreamArbitration: SMEM releases at fill end -- one tile's grant "
           "window is the fill window, not the stream window",
@@ -312,12 +312,13 @@ TEST_CASE("SmemStreamArbitration: SMEM releases at fill end -- one tile's grant 
     // The load-bearing claim.
     REQUIRE(r.shld_retire_cycle < r.tmma_completion_cycle);
 
-    // Exact window: 1 cycle to stage the grant (the REGISTERED acquire) plus
-    // 4 bank-row fetches for the tile pair (a 256-B tile is two 128-B aligned
-    // reads, and A and B are fetched on separate cycles) = 5. Well under the
-    // array_dim+1 = 17-cycle stream window a direct-streaming model would
-    // charge.
-    REQUIRE(r.final_tensor_stream_smem_blocked_cycles == 5);
+    // Exact window: 1 cycle to stage the grant (the REGISTERED acquire), 1
+    // cycle to DECIDE the fill (the decide/act split -- the decision claims
+    // the slot but drives no address), then 4 bank-row reads for the tile pair
+    // (a 256-B tile is two 128-B aligned reads, and A and B are fetched on
+    // separate cycles) = 6. Well under the array_dim+1 = 17-cycle stream
+    // window a direct-streaming model would charge.
+    REQUIRE(r.final_tensor_stream_smem_blocked_cycles == 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -344,20 +345,23 @@ TEST_CASE("SmemStreamArbitration: the grant window tracks staging fetches, and "
                               f.stats);
     };
 
-    // One tile: grant handoff (1) + fill (2 reads for A + 2 for B) = 5.
+    // One tile: grant handoff (1) + fill decision (1) + reads (2 for A + 2
+    // for B) = 6.
     auto [one_tile, one_stats] =
         run_prog({TMMA_LO(0, 0, 0), TWAIT(), ECALL()});
-    CHECK(one_tile == 5);
+    CHECK(one_tile == 6);
     CHECK(one_stats.tensor_stage_fills == 1);
     CHECK(one_stats.tensor_stage_fetch_cycles == 4);
 
     // Two tiles sharing the SAME activation tile (both a_base = x0 = 0): the
-    // second fill refetches A anyway, so it costs 4 fetches, and it runs
-    // back-to-back with the first (the grant is never released between them
-    // because the second fill is startable the cycle the first ends).
+    // second fill refetches A anyway, so it costs 4 fetches, and its reads run
+    // back-to-back with the first's (the grant is never released between them,
+    // because the second fill is decided on the very cycle the first presents
+    // its last read). The pair therefore costs one decide cycle, not two:
+    // 6 + 4 = 10.
     auto [two_repeat, repeat_stats] =
         run_prog({TMMA_LO(0, 0, 0), TMMA_LO(0, 0, 1), TWAIT(), ECALL()});
-    CHECK(two_repeat == 9);
+    CHECK(two_repeat == 10);
     CHECK(repeat_stats.tensor_stage_fills == 2);
     CHECK(repeat_stats.tensor_stage_fetch_cycles == 8);
 

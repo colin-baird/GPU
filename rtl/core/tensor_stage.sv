@@ -275,6 +275,16 @@
 // count — slot_busy_q, allocated round-robin on w_alloc_q — is
 // compute_stage_slots_in_use() exactly.
 //
+// KNOWN LIMIT AT SLOTS > 2: the startability gate reads the COUNT
+// (slots_in_use < SLOTS) while the fill lands at the POINTER (w_alloc_q).
+// At SLOTS = 2, strict in-order claim/release makes the free slot and the
+// pointer coincide; at deeper geometries an uneven claim/release pattern can
+// leave the pointer naming a still-busy slot while the count shows room.
+// Growing SLOTS requires replacing the pointer with a free-slot scan (or
+// proving the coincidence at the new depth). The timing model shares the
+// same structure, so a violation would corrupt both identically — this is
+// exactly the class of shared error only a directed L1 check can catch.
+//
 // The weight store and the activation store of a slot are allocated TOGETHER,
 // off that one pointer: every fill fetches both tiles, so there is nothing for
 // a second pointer to track. str_a_slot is kept as a distinct port because the

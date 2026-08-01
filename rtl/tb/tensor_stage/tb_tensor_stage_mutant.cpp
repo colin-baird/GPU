@@ -31,9 +31,9 @@ TEST_CASE("TensorStage: reset leaves the streamer idle and unowned (mutant)",
           "[rtl][tensor][stage]") {
     scenario_reset<Vtensor_stage_mut>(defaults());
 }
-TEST_CASE("TensorStage: a cold fill walks B then A ascending (mutant)",
+TEST_CASE("TensorStage: a fill walks B then A ascending (mutant)",
           "[rtl][tensor][stage]") {
-    scenario_fill_read_order_cold<Vtensor_stage_mut>(defaults());
+    scenario_fill_read_order<Vtensor_stage_mut>(defaults());
 }
 TEST_CASE("TensorStage: the start gate opens at fill start plus fetch cycles "
           "(mutant)", "[rtl][tensor][stage]") {

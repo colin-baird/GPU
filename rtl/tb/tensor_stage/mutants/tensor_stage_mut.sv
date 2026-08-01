@@ -9,11 +9,20 @@
 // CTest naming the scenario that must catch it. Without them, a suite that
 // checked nothing would look exactly like a suite that checked everything.
 //
-// Outside the mutation points the body follows the unit's, and with no define
-// set it is behaviorally the unit — so a mutation arm differs from the real
-// thing in one place only, and the scenario that fails names the clause that
-// broke rather than "something about this file is different". The no-define
-// build is registered as its own CTest for exactly that reason.
+// Outside the mutation points the body is the unit's, CHARACTER FOR CHARACTER,
+// and with no define set it is behaviorally the unit — so a mutation arm
+// differs from the real thing in one place only, and the scenario that fails
+// names the clause that broke rather than "something about this file is
+// different". The no-define build is registered as its own CTest for exactly
+// that reason, and rtl/tb/mutant_drift_guard.py checks the character-for-
+// character claim mechanically: it collapses every `ifdef MUT_* construct to
+// its `else arm and diffs the result against the unit, so a campaign that
+// edits the unit without regenerating this copy goes red instead of leaving
+// vacuous gates behind.
+//
+// Each mutation is written as `ifdef MUT_NAME / <broken> / `else / <original,
+// verbatim> / `endif, or as an `ifdef with no `else where it only ADDS code.
+// The guard refuses any other shape.
 //
 //   MUT_FILL_A_FIRST     The pinned fill read order inverted: the activation
 //                        tile's bank rows are fetched before the weight tile's.
@@ -25,36 +34,71 @@
 //                        same phase order, same SET of addresses — a checker
 //                        that counted reads, or collected them without order,
 //                        would pass.
-//   MUT_SWIZZLE_IDENTITY The read-out un-permutation reduced to the key-0
-//                        identity, which is CORRECT for a tile whose section
-//                        2.2 key is 0 — so a test that placed all its tiles at
-//                        one base would pass. Only sweeping the key catches it.
+//   MUT_FIRST_READ_ON_DECIDE
+//                        The decide/act split undone on the address port: the
+//                        fill's first read is presented on the DECIDE cycle,
+//                        off a descriptor that has not been captured yet. This
+//                        is the shape of an implementer who added the staging
+//                        flop but left the read enable on the decision, and it
+//                        puts the whole admission cone back on the scratchpad
+//                        address port.
+//   MUT_DECIDE_ON_IDLE   The split's ADMISSION clause reverted to the
+//                        pre-split test: a fill may only be decided while the
+//                        engine is wholly idle, instead of on the cycle the
+//                        fill in progress presents its LAST read. Every fill is
+//                        still the right length and lands at the right slot;
+//                        back-to-back fills simply gain a cycle, which is
+//                        exactly the cycle the split was designed not to cost.
+//   MUT_SWIZZLE_IDENTITY The fill-write un-permutation reduced to the key-0
+//                        identity, which is CORRECT for a tile whose §2.2 key
+//                        is 0 — so a test that placed all its tiles at one base
+//                        would pass. Only sweeping the key catches it.
+//   MUT_KEY_NOT_STAGED   The §2.2 key read off the fill read in progress
+//                        instead of the copy that travels with the landing bank
+//                        row. The two agree within a phase and disagree at the
+//                        B-to-A boundary, so exactly one group of eight logical
+//                        rows is keyed with the other tile's key — and only when
+//                        the two operands' keys differ.
 //   MUT_READY_EARLY      The start gate opens one cycle before the fill's last
 //                        read retires, so the array would be handed a tile row
 //                        that is not in the buffer yet. The functional oracle
 //                        upstream would still hand the array the right values,
 //                        which is why the negative-space cycle check on
-//                        str_ready — not a data comparison — is what catches
-//                        it.
+//                        str_ready — not a data comparison — is what catches it.
 //   MUT_LOOKAHEAD_ONE    str_ready_next3 narrowed to a ONE-cycle lookahead (the
-//                        shape a single-cycle read-out would need). A sequencer
-//                        leading on it would index beat 0 one cycle late and
+//                        shape a single-stage read-out would need). A sequencer
+//                        leading on it would index beat 0 two cycles late and
 //                        miss the pinned ready_cycle.
 //   MUT_FILL_DURING_BURST
 //                        The TMEMLD non-overlap rule dropped: a staging fill
 //                        may start while a TMEMLD's burst is still owed, which
-//                        would put two full-bandwidth readers on the same
-//                        ports with nothing arbitrating between them.
+//                        would put two full-bandwidth readers on the same ports
+//                        with nothing arbitrating between them.
 //   MUT_NO_HEAD_BYPASS   The admit queue's head bypass removed, so an op
 //                        admitted into an empty queue is presented one cycle
 //                        late. It costs a TMEMZ its accept+2 path and nothing
-//                        else, so only a check that pins the presentation to
-//                        the admit cycle sees it.
+//                        else, so only a check that pins the presentation to the
+//                        admit cycle sees it.
 //   MUT_ACQUIRE_NO_FREEZE
 //                        The combinational acquire wire no longer folds the
-//                        global freeze, so a frozen cycle claims the
-//                        scratchpad read ports out from under a
-//                        SharedMemoryUnit that is itself frozen.
+//                        global freeze, so a frozen cycle claims the scratchpad
+//                        read ports out from under a SharedMemoryUnit that is
+//                        itself frozen.
+//   MUT_REQ_START_GAP_INVERTED
+//                        The start-cursor qualification on the ownership
+//                        request's TMEMLD clause inverted, so the port is
+//                        requested only DURING the sequencer's commit lead and
+//                        never outside it. The clause is present and reads the
+//                        right wire; only its sense is wrong, which is the
+//                        defect a newly added qualifier is most likely to carry.
+//   MUT_SELECT_ON_PORT_WIRES
+//                        The INDEX CAPTURE stage skipped: the select decode
+//                        takes the port wires live instead of the registers that
+//                        captured them, so every beat returns the row belonging
+//                        to the NEXT index. This is the two-stage read-out's
+//                        decode wired into a three-stage enable chain — the
+//                        exact residue a half-finished deepening leaves.
+
 module tensor_stage_mut #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2.
     parameter int unsigned SLOTS       = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
@@ -77,8 +121,8 @@ module tensor_stage_mut #(
     // Admitted-op view out (show-ahead over registered sources: the admit
     // queue's head, or an op admitted into an empty queue this cycle). The
     // oldest admitted, not-yet-started op — the stream sequencer's start
-    // candidate. str_ready is the start gate; str_ready_next3 is it TWO cycles
-    // early, for the read-index lead the two-cycle read-out requires.
+    // candidate. str_ready is the start gate; str_ready_next3 is it THREE
+    // cycles early, for the read-index lead the three-cycle read-out requires.
     output logic                                    str_valid,
     output tensor_pkg::tensor_cmd_t                 str_cmd,
     output logic [$clog2(SLOTS)-1:0]                str_w_slot,
@@ -89,8 +133,8 @@ module tensor_stage_mut #(
 
     // Array-facing read-out address in (COMBINATIONAL forward: the
     // synchronous-RAM read-port shape, prim_ram_sdp's ren/raddr — the port
-    // registers them into its SELECT stage at the end of this cycle. See the
-    // header for why this one edge is not registered upstream).
+    // captures them into its INDEX CAPTURE registers at the end of this cycle
+    // and nothing else reads these wires. See the header's read-out section).
     input  logic                                    w_rd_en,
     input  logic [$clog2(SLOTS)-1:0]                w_rd_slot,
     input  logic [$clog2(DIM)-1:0]                  w_rd_row,
@@ -98,8 +142,8 @@ module tensor_stage_mut #(
     input  logic [$clog2(SLOTS)-1:0]                a_rd_slot,
     input  logic [$clog2(DIM)-1:0]                  a_rd_row,
 
-    // Array-facing read-out data out (REGISTERED forward, TWO-cycle read
-    // latency): the 128-bit LOGICAL tile row, §2.2 row swizzle undone.
+    // Array-facing read-out data out (REGISTERED forward, TENSOR_RD_LEAD-cycle
+    // read latency): the 128-bit LOGICAL tile row, §2.2 row swizzle undone.
     output logic                                    w_rd_valid_q,
     output logic [DIM*tensor_pkg::TENSOR_ACT_W-1:0] w_rd_data_q,
     output logic                                    a_rd_valid_q,
@@ -145,6 +189,12 @@ module tensor_stage_mut #(
     // (SVA assumption a_tmemld_take_owns_port).
     input  logic                                    str_take,
 
+    // Backward control in (COMBINATIONAL: producer = the stream sequencer,
+    // consumer = this unit's SMEM request condition). High while an op the
+    // sequencer has taken has not yet reached its start cycle — see the START
+    // CURSOR note in the SMEM SIDE section below.
+    input  logic                                    start_gap,
+
     // Backward control in (COMBINATIONAL: producer = the global
     // writeback-stall freeze, consumer = every register in this unit).
     input  logic                                    stall
@@ -165,6 +215,8 @@ module tensor_stage_mut #(
     localparam int CH_PER_FILL = ROW_BYTES / DIM;         // 8 tile rows/fetch
     localparam int SUB_W       = $clog2(CH_PER_FILL);     // 3
     localparam int FETCH_PER_TILE = (DIM * DIM) / ROW_BYTES;  // 2
+    // Every fill fetches both tiles, so its length is a compile-time constant.
+    localparam int FILL_READS  = 2 * FETCH_PER_TILE;      // 4
     localparam int HALF_W      = $clog2(FETCH_PER_TILE);  // 1
     localparam int IDX_W       = HALF_W + 1;              // 2: fill read index
     localparam int SWZ_W       = 3;                       // §2.2 key width
@@ -176,16 +228,32 @@ module tensor_stage_mut #(
     // Sized constants are formed through an int localparam and a part-select:
     // a bare `(SLOTS - 1)` is a 32-bit expression and truncating it silently is
     // exactly the width sloppiness the lint gate exists to catch.
-    localparam int SLOT_LAST_I = SLOTS - 1;
-    localparam int IDX_LAST_F_I = 2 * FETCH_PER_TILE - 1;
+    localparam int SLOT_LAST_I  = SLOTS - 1;
+    localparam int IDX_LAST_I   = FILL_READS - 1;
     localparam int STRM_LAST_I  = DIM - 1;
+
+    // The lookahead index: the fill read from which the slot is resident within
+    // RD_LEAD cycles. A fill is resident at DECIDE + FILL_READS + 1 and its read
+    // index k runs at DECIDE + 1 + k, so the condition is
+    // k >= FILL_READS - RD_LEAD. It CLAMPS AT 0 rather than reaching further
+    // back: index -1 names the DECIDE cycle, and asserting there would put the
+    // admission cone back inside the sequencer's start decision (the header's
+    // THE LOOKAHEAD BOTTOMS OUT AT THE FILL'S FIRST READ).
+    localparam int RD_LEAD      = tensor_pkg::TENSOR_RD_LEAD;
+`ifdef MUT_LOOKAHEAD_ONE
+    localparam int LEAD_IDX_I   = FILL_READS - 1;
+`else
+    localparam int LEAD_IDX_I   = (FILL_READS > RD_LEAD)
+                                ? (FILL_READS - RD_LEAD) : 0;
+`endif
 
     localparam logic [SLOT_W-1:0] SLOT_ONE  = {{(SLOT_W-1){1'b0}}, 1'b1};
     localparam logic [SLOT_W-1:0] SLOT_LAST = SLOT_LAST_I[SLOT_W-1:0];
     localparam logic [CNT_W-1:0]  CNT_ONE   = {{(CNT_W-1){1'b0}}, 1'b1};
     localparam logic [CNT_W-1:0]  CNT_SLOTS = SLOTS[CNT_W-1:0];
     localparam logic [IDX_W-1:0]  IDX_ONE   = {{(IDX_W-1){1'b0}}, 1'b1};
-    localparam logic [IDX_W-1:0]  IDX_LAST_FULL  = IDX_LAST_F_I[IDX_W-1:0];
+    localparam logic [IDX_W-1:0]  IDX_LAST  = IDX_LAST_I[IDX_W-1:0];
+    localparam logic [IDX_W-1:0]  LEAD_IDX  = LEAD_IDX_I[IDX_W-1:0];
     localparam logic [STRM_W-1:0] STRM_ONE  = {{(STRM_W-1){1'b0}}, 1'b1};
     localparam logic [STRM_W-1:0] STRM_LAST = STRM_LAST_I[STRM_W-1:0];
 
@@ -194,8 +262,9 @@ module tensor_stage_mut #(
 
     // ---- storage -----------------------------------------------------------
     // SLOTS x 2 tiles x DIM rows x CHUNK_W bits of fabric registers (8 Kb at
-    // the defaults). Indexed by PHYSICAL chunk, i.e. the order the tile sits in
-    // scratchpad; the §2.2 swizzle is undone at read-out, off the fill path.
+    // the defaults).
+    // Indexed by LOGICAL tile row: the §2.2 swizzle is undone by the fill
+    // write crossbar, so the read side needs no key.
     logic [CHUNK_W-1:0] wbuf_q [SLOTS][DIM];
     logic [CHUNK_W-1:0] abuf_q [SLOTS][DIM];
 
@@ -216,8 +285,8 @@ module tensor_stage_mut #(
     logic [SLOTS-1:0]  slot_ready_q;      // operands resident (the start gate)
     logic [SLOTS-1:0]  slot_streaming_q;
     logic [STRM_W-1:0] stream_cnt_q [SLOTS];
-    logic [SWZ_W-1:0]  w_swz_q [SLOTS];
-    logic [SWZ_W-1:0]  a_swz_q [SLOTS];
+    // One round-robin pointer for the whole tile PAIR: the weight store and the
+    // activation store of a slot are always filled together.
     logic [SLOT_W-1:0] w_alloc_q;
 
     logic [CNT_W-1:0] slots_in_use;
@@ -241,36 +310,56 @@ module tensor_stage_mut #(
     logic               aq_full_q;
 
     tensor_pkg::tensor_cmd_t aq_cmd;
-    logic [SLOT_W-1:0]       aq_w_slot;
+    logic [SLOT_W-1:0]       aq_slot;
     logic                    aq_uses_slot;
     assign aq_cmd       = aq_head_data_q[CMD_W-1:0];
-    assign aq_w_slot    = aq_head_data_q[CMD_W +: SLOT_W];
+    assign aq_slot      = aq_head_data_q[CMD_W +: SLOT_W];
     assign aq_uses_slot = aq_head_data_q[CMD_W+SLOT_W];
 
     // ---- fill state --------------------------------------------------------
-    logic              fill_active_q;   // fill cycles after the first
+    logic              fill_go_q;       // decided last cycle: the first read
+    logic              fill_active_q;   // fill cycles after the first read
     logic [IDX_W-1:0]  fill_cnt_q;
-    logic [SLOT_W-1:0] fill_wslot_q;
+    logic [SLOT_W-1:0] fill_slot_q;
     logic [ADDR_W-1:0] fill_a_base_q;
     logic [ADDR_W-1:0] fill_b_base_q;
     logic              tmemld_pending_q;
 
+    // The fill engine's position, driven in the address generator section
+    // below: whether it presents a read this cycle, and whether that read is
+    // the fill's last. Declared here because the startability test reads them.
+    logic fill_run;
+    logic fill_last;
+
+    // The engine will present no already-decided read NEXT cycle: it is idle,
+    // or the fill it is running is on its last read this cycle. Deciding here
+    // lands the next fill's first read on the cycle after that last read, which
+    // is the same one-cycle spacing the undivided engine produced — and lands
+    // the DECISION on the very cycle the undivided engine would have taken the
+    // op, so nothing upstream of the split moves.
+    logic fill_free;
+`ifdef MUT_DECIDE_ON_IDLE
+    assign fill_free = !fill_run;
+`else
+    assign fill_free = !fill_run || fill_last;
+`endif
+
     // Startability, mirroring compute_stage_fill_startable(): an op waiting at
-    // the arrival head, the previous fill's last read retired, no TMEMLD burst
+    // the arrival head, the previous fill's last read retiring, no TMEMLD burst
     // still owed on the same read ports, and — for an op that uses the buffer
     // — a free pair slot. The two capacity terms are RTL-only and never fire
     // in a correctly sized cluster (see the header's ADMIT_DEPTH note).
     logic fill_startable;
+`ifdef MUT_FILL_DURING_BURST
     assign fill_startable = seq_valid_q
-                         && !fill_active_q
-`ifndef MUT_FILL_DURING_BURST
-                         && !tmemld_pending_q
-`else
-                         // Sink for the register this arm stops consuming, so
-                         // the mutant fails lint for no reason but its defect.
-                         && (tmemld_pending_q | 1'b1)
-`endif
+                         && fill_free
                          && !aq_full_q
+`else
+    assign fill_startable = seq_valid_q
+                         && fill_free
+                         && !tmemld_pending_q
+                         && !aq_full_q
+`endif
                          && !inflight_full_q
                          && (!is_tmma || (slots_in_use < CNT_SLOTS));
 
@@ -300,7 +389,9 @@ module tensor_stage_mut #(
 
     assign str_valid     = aq_head_valid_q || admit_bypass;
     assign str_cmd       = aq_head_valid_q ? aq_cmd       : seq_cmd_q;
-    assign str_w_slot    = aq_head_valid_q ? aq_w_slot    : w_alloc_q;
+    assign str_w_slot    = aq_head_valid_q ? aq_slot      : w_alloc_q;
+    // The pair slot addresses both stores; the port stays distinct because the
+    // two read ports are independently addressed by the sequencer.
     assign str_a_slot    = str_w_slot;
     assign str_uses_slot = aq_head_valid_q ? aq_uses_slot : is_tmma;
     assign str_ready     = !str_uses_slot || slot_ready_q[str_w_slot];
@@ -333,17 +424,17 @@ module tensor_stage_mut #(
     );
 
     // ---- fill address generator -------------------------------------------
-    logic fill_start;
-    logic fill_run;
-    assign fill_start = admit_fire && is_tmma;
-    assign fill_run   = fill_start || fill_active_q;
+    // Every leg here is a fill REGISTER. The decision cycle captured the whole
+    // descriptor, so the first read — which is fill_go_q's cycle, read index 0,
+    // the weight tile's low bank row — needs nothing from the arrival head or
+    // from the admission cone.
+    logic fill_decide;
+    assign fill_decide = admit_fire && is_tmma;
+    assign fill_run    = fill_go_q || fill_active_q;
 
     logic [IDX_W-1:0]  fill_idx;
-    logic [IDX_W-1:0]  fill_last_idx;
-    logic              fill_last;
-    assign fill_idx       = fill_start ? '0 : fill_cnt_q;
-    assign fill_last_idx  = IDX_LAST_FULL;
-    assign fill_last      = fill_run && (fill_idx == fill_last_idx);
+    assign fill_idx      = fill_go_q ? '0 : fill_cnt_q;
+    assign fill_last     = fill_run && (fill_idx == IDX_LAST);
 
     // Phase and half fall straight out of the read index: FETCH_PER_TILE is a
     // power of two, so index bit HALF_W selects the phase (0 = B, 1 = A) and
@@ -361,13 +452,6 @@ module tensor_stage_mut #(
     assign fill_half = fill_idx[HALF_W-1:0];
 `endif
 
-    logic [SLOT_W-1:0] fill_wslot_cur;
-    logic [ADDR_W-1:0] fill_a_base_cur;
-    logic [ADDR_W-1:0] fill_b_base_cur;
-    assign fill_wslot_cur  = fill_start ? w_alloc_q       : fill_wslot_q;
-    assign fill_a_base_cur = fill_start ? seq_cmd_q.a_base : fill_a_base_q;
-    assign fill_b_base_cur = fill_start ? seq_cmd_q.b_base : fill_b_base_q;
-
     // The first covering bank row of the tile, then one row per elapsed cycle.
     // Masking the low ROW_SH bits is the honest arithmetic; the operand rule
     // makes every base already a multiple of ROW_BYTES.
@@ -378,7 +462,7 @@ module tensor_stage_mut #(
     /* verilator lint_on UNUSEDSIGNAL */
     logic [ROWSEL_W-1:0] fill_row_sel;
     logic [ADDR_W-1:0]   fill_addr;
-    assign fill_tile_base = fill_is_a ? fill_a_base_cur : fill_b_base_cur;
+    assign fill_tile_base = fill_is_a ? fill_a_base_q : fill_b_base_q;
     assign fill_row_sel   = fill_tile_base[ADDR_W-1:ROW_SH]
                           + {{(ROWSEL_W-HALF_W){1'b0}}, fill_half};
     assign fill_addr      = {fill_row_sel, {ROW_SH{1'b0}}};
@@ -390,22 +474,37 @@ module tensor_stage_mut #(
 
     // A fill and a burst are structurally exclusive (see the header), so no
     // arbitration exists here — only a mux.
+`ifdef MUT_FIRST_READ_ON_DECIDE
+    assign smem_rd_en   = tick_en && (fill_decide || fill_run || burst_fire);
+`else
     assign smem_rd_en   = tick_en && (fill_run || burst_fire);
+`endif
     assign smem_rd_addr = fill_run ? fill_addr : str_cmd.a_base;
 
     // ---- ownership request / grant (spec §5.7) -----------------------------
     // (a) a TMEMLD that is next to start, through and including its burst
-    //     cycle; (b) a fill in progress; (c) a fill that could start this
-    //     cycle but for the grant.
+    //     cycle; (b) a fill staged or in progress; (c) a fill that could be
+    //     decided this cycle but for the grant.
     logic                   nxt_valid;
     tensor_pkg::tensor_op_e nxt_op;
     assign nxt_valid = aq_head_valid_q || seq_valid_q;
     assign nxt_op    = aq_head_valid_q ? aq_cmd.op : seq_cmd_q.op;
 
+    // Clause (a) is qualified by start_gap so that "next to start" means the
+    // sequencer's START cursor, not this unit's admit head — the two differ by
+    // the commit lead (see the START CURSOR note in the header). Clauses (b)
+    // and (c) read fill state, which has no lead, and are unqualified. Clause
+    // (b) reads fill_run rather than fill_active_q so that it covers the staged
+    // cycle — the fill's first read — which clause (c) no longer reaches.
     logic needs_smem;
-    assign needs_smem = (nxt_valid &&
+`ifdef MUT_REQ_START_GAP_INVERTED
+    assign needs_smem = (nxt_valid && start_gap &&
                          (nxt_op == tensor_pkg::TENSOR_OP_TMEMLD))
-                     || fill_active_q
+`else
+    assign needs_smem = (nxt_valid && !start_gap &&
+                         (nxt_op == tensor_pkg::TENSOR_OP_TMEMLD))
+`endif
+                     || fill_run
                      || (fill_startable && is_tmma);
     assign smem_req = needs_smem;
 
@@ -432,14 +531,18 @@ module tensor_stage_mut #(
     end
 
     // ---- fill sequencing ---------------------------------------------------
+    // fill_go_q is the decide/act flop: a decision made this cycle presents its
+    // first read the next one, and the run counter picks up from there.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+            fill_go_q        <= 1'b0;
             fill_active_q    <= 1'b0;
             fill_cnt_q       <= '0;
             tmemld_pending_q <= 1'b0;
         end else if (tick_en) begin
-            if (fill_start) begin
-                fill_active_q <= (fill_last_idx != '0);
+            fill_go_q <= fill_decide;
+            if (fill_go_q) begin
+                fill_active_q <= (IDX_LAST != '0);
                 fill_cnt_q    <= IDX_ONE;
             end else if (fill_active_q) begin
                 fill_cnt_q <= fill_cnt_q + IDX_ONE;
@@ -458,12 +561,15 @@ module tensor_stage_mut #(
         end
     end
 
-    // no-reset: the fill descriptor is only consumed while fill_active_q
-    // (reset) is set, or on the fill's first cycle, where every field is taken
-    // from seq_cmd_q instead.
+    // The whole fill descriptor, captured on the DECISION cycle: it is the only
+    // source the address generator and the write pipeline have from the first
+    // read onward, which is what keeps the admission cone out of both.
+    //
+    // no-reset: the descriptor is only consumed while fill_go_q or
+    // fill_active_q (both reset) is set.
     always_ff @(posedge clk) begin
-        if (tick_en && fill_start) begin
-            fill_wslot_q  <= w_alloc_q;
+        if (tick_en && fill_decide) begin
+            fill_slot_q   <= w_alloc_q;
             fill_a_base_q <= seq_cmd_q.a_base;
             fill_b_base_q <= seq_cmd_q.b_base;
         end
@@ -477,6 +583,20 @@ module tensor_stage_mut #(
     logic              fill_wr_is_a_q;
     logic [HALF_W-1:0] fill_wr_half_q;
 
+    // One physical copy of the §2.2 key per crossbar output chunk. The key
+    // selects all CH_PER_FILL 128-bit chunk muxes at once, so a single register
+    // would drive CH_PER_FILL*CHUNK_W LUT select inputs and the fitter will not
+    // duplicate a register it can share; the attribute keeps the copies apart
+    // so each drives one mux. There is no other copy: the key has no consumer
+    // on the read side at all.
+    (* altera_attribute = "-name DONT_MERGE_REGISTER ON" *)
+    logic [SWZ_W-1:0]  fill_wr_key_x_q [CH_PER_FILL];
+
+    logic [SWZ_W-1:0]  fill_wr_key_d;
+    assign fill_wr_key_d = fill_is_a
+                         ? fill_a_base_q[SWZ_SH+SWZ_W-1:SWZ_SH]
+                         : fill_b_base_q[SWZ_SH+SWZ_W-1:SWZ_SH];
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fill_wr_valid_q <= 1'b0;
@@ -486,14 +606,50 @@ module tensor_stage_mut #(
     end
 
     // no-reset: the write descriptor is only consumed while fill_wr_valid_q
-    // (reset) is set.
+    // (reset) is set. The §2.2 key travels with it, so by the data-return cycle
+    // it is a register — nothing on the write path reaches back into
+    // tensor_cmd_fe.
     always_ff @(posedge clk) begin
         if (tick_en && fill_run) begin
-            fill_wr_slot_q <= fill_wslot_cur;
+            fill_wr_slot_q <= fill_slot_q;
             fill_wr_is_a_q <= fill_is_a;
             fill_wr_half_q <= fill_half;
+            for (int unsigned i = 0; i < CH_PER_FILL; i++) begin
+                fill_wr_key_x_q[i] <= fill_wr_key_d;
+            end
         end
     end
+
+    // ---- fill write crossbar: §2.2 normalization -------------------------
+    // The landing bank row is permuted into LOGICAL row order before it is
+    // stored, so the buffer is logical-indexed and the read side needs no key.
+    //
+    // This is only possible because swz(r) = (r & 8) | ((r & 7) ^ T) PRESERVES
+    // BIT 3: one physical bank row's CH_PER_FILL chunks are exactly one
+    // aligned group of CH_PER_FILL logical rows, internally permuted and never
+    // spilling into the other group. So the normalization is a
+    // key-controlled permutation WITHIN the landing row — no cross-row
+    // movement, no second write port, no change to the fill's address walk.
+    //
+    // Logical row (group, k) lives at physical sub-chunk k ^ T of its group,
+    // and the permutation is an involution, so one XOR-indexed select does it.
+    // Each output chunk indexes its OWN copy of the key (see the capture block)
+    // so the select fanout is one mux per register.
+    logic [CHUNK_W-1:0] xbar_chunk [CH_PER_FILL];
+    genvar gx;
+    generate
+    for (gx = 0; gx < CH_PER_FILL; gx++) begin : g_xbar
+        localparam int             XI   = gx;
+        localparam logic [SUB_W-1:0] XIDX = XI[SUB_W-1:0];
+`ifdef MUT_SWIZZLE_IDENTITY
+        assign xbar_chunk[gx] = fill_chunk[XIDX];
+`elsif MUT_KEY_NOT_STAGED
+        assign xbar_chunk[gx] = fill_chunk[XIDX ^ fill_wr_key_d];
+`else
+        assign xbar_chunk[gx] = fill_chunk[XIDX ^ fill_wr_key_x_q[gx]];
+`endif
+    end
+    endgenerate
 
     genvar gs;
     genvar gc;
@@ -501,20 +657,6 @@ module tensor_stage_mut #(
     for (gs = 0; gs < SLOTS_I; gs++) begin : g_slot
         localparam int                SI   = gs;
         localparam logic [SLOT_W-1:0] SIDX = SI[SLOT_W-1:0];
-
-        // no-reset: w_swz_q[gs] / a_swz_q[gs] are only consumed through a read
-        // port aimed at a slot the fill scheduler has loaded, which cannot
-        // happen before the fill that writes them.
-        always_ff @(posedge clk) begin
-            if (tick_en && fill_start && (w_alloc_q == SIDX)) begin
-                w_swz_q[gs] <= seq_cmd_q.b_base[SWZ_SH+SWZ_W-1:SWZ_SH];
-            end
-        end
-        always_ff @(posedge clk) begin
-            if (tick_en && fill_start && (w_alloc_q == SIDX)) begin
-                a_swz_q[gs] <= seq_cmd_q.a_base[SWZ_SH+SWZ_W-1:SWZ_SH];
-            end
-        end
 
         for (gc = 0; gc < DIM_I; gc++) begin : g_chunk
             localparam int                CI    = gc;
@@ -531,25 +673,30 @@ module tensor_stage_mut #(
                           && (fill_wr_slot_q == SIDX)
                           && (fill_wr_half_q == CHALF_V);
 
+            // gc is the LOGICAL row: CHALF is its group (== the physical bank
+            // row's group, since the swizzle preserves bit 3) and CSUB its
+            // index within that group, taken off the normalizing crossbar.
+            //
             // no-reset: a tile row is only read out of a slot whose fill has
             // written it, which slot_ready_q (reset) gates.
             always_ff @(posedge clk) begin
                 if (tick_en && w_wr_en) begin
-                    wbuf_q[gs][gc] <= fill_chunk[CSUB];
+                    wbuf_q[gs][gc] <= xbar_chunk[CSUB];
                 end
             end
             always_ff @(posedge clk) begin
                 if (tick_en && a_wr_en) begin
-                    abuf_q[gs][gc] <= fill_chunk[CSUB];
+                    abuf_q[gs][gc] <= xbar_chunk[CSUB];
                 end
             end
         end
     end
     endgenerate
 
-    // ---- slot lifetime, allocation, A residency ---------------------------
-    // A slot is held from the cycle its fill starts until its operand stream
-    // ends at S + DIM (the weight run is [S, S+DIM-1] and the activation run
+    // ---- slot lifetime and allocation --------------------------------------
+    // A slot is claimed on the cycle its fill is DECIDED and held until its
+    // operand stream ends at S + DIM (the weight run is [S, S+DIM-1] and the
+    // activation run
     // [S+1, S+DIM]; the in-array traversal holds no operand here). The stream
     // countdown is loaded on the sequencer's take, which IS S.
     //
@@ -574,21 +721,21 @@ module tensor_stage_mut #(
                     end
                 end
             end
-            if (fill_start) begin
+            if (fill_decide) begin
                 slot_busy_q[w_alloc_q]  <= 1'b1;
                 slot_ready_q[w_alloc_q] <= 1'b0;
                 w_alloc_q <= (w_alloc_q == SLOT_LAST) ? '0
                                                       : (w_alloc_q + SLOT_ONE);
             end
             // The last fill read retires this cycle, so the operands are
-            // resident from the next one — the sim's ready_cycle exactly.
+            // resident from the next one.
 `ifdef MUT_READY_EARLY
-            if (fill_run && ((fill_idx + IDX_ONE) == fill_last_idx)) begin
-                slot_ready_q[fill_wslot_cur] <= 1'b1;
+            if (fill_run && (fill_idx == (IDX_LAST - IDX_ONE))) begin
+                slot_ready_q[fill_slot_q] <= 1'b1;
             end
 `else
             if (fill_last) begin
-                slot_ready_q[fill_wslot_cur] <= 1'b1;
+                slot_ready_q[fill_slot_q] <= 1'b1;
             end
 `endif
             if (str_take_fire && str_uses_slot) begin
@@ -598,120 +745,147 @@ module tensor_stage_mut #(
         end
     end
 
-    // str_ready TWO cycles early: the fill on its PENULTIMATE read this cycle
-    // makes its slot resident two cycles hence. The two-cycle read-out obliges
-    // the stream sequencer to drive the weight index two cycles ahead of the
-    // array beat, so this — not str_ready — is what its start decision leads
-    // on. (fill_last is ORed in for the degenerate single-read fill, where the
-    // penultimate index would underflow.)
-    logic [IDX_W-1:0] fill_penult_idx;
-    assign fill_penult_idx = fill_last_idx - IDX_ONE;
-`ifdef MUT_LOOKAHEAD_ONE
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic [IDX_W-1:0] mut_unused_penult;
-    assign mut_unused_penult = fill_penult_idx;
-    /* verilator lint_on UNUSEDSIGNAL */
-    assign str_ready_next3 = str_ready
-                          || (str_uses_slot && fill_last &&
-                              (fill_wslot_cur == str_w_slot));
-`else
+    // str_ready THREE cycles early: from LEAD_IDX onward the fill makes its slot
+    // resident within RD_LEAD cycles. The three-cycle read-out obliges the
+    // stream sequencer to drive the weight index three cycles ahead of the array
+    // beat, so this — not str_ready — is what its start decision leads on. The
+    // index is a compile-time constant of the fixed fill length, clamped at 0 so
+    // a fill shorter than the lead would be announced from its very first read
+    // and never from the decide cycle.
     assign str_ready_next3 = str_ready
                           || (str_uses_slot && fill_run &&
-                              (fill_wslot_cur == str_w_slot) &&
-                              (fill_last || (fill_idx >= fill_penult_idx)));
-`endif
+                              (fill_slot_q == str_w_slot) &&
+                              (fill_idx >= LEAD_IDX));
 
-    // ---- array-facing read-out: SELECT stage (cycle X) ---------------------
-    // The §2.2 un-permutation, applied here and nowhere on the fill path:
-    // logical tile row r of the tile at `base` occupies physical chunk
-    //     (r & 8) | ((r & 7) ^ T),   T = (base >> 8) & 7
-    // — isa.h's tensor_tile_row_addr(), which is the single authority.
+    // ---- read-out window guard (elaboration time) --------------------------
+    // The read-out has NO read-during-write forwarding path, and this block is
+    // what makes that safe to rely on: it re-derives the window arithmetic from
+    // the elaborated parameters and fails the build if any operand beat would
+    // be muxed on a cycle its row is still on the SMEM return bus.
     //
-    // The key is latched per slot at fill start, i.e. at the END of cycle F, so
-    // the W port forwards it straight off seq_cmd_q on a fill-start cycle aimed
-    // at the slot being allocated. The A port never indexes earlier than S-1
-    // and needs no forward (see the header).
-    logic [SWZ_W-1:0] w_key;
-    logic [SWZ_W-1:0] a_key;
-    assign w_key = (fill_start && (w_alloc_q == w_rd_slot))
-                 ? seq_cmd_q.b_base[SWZ_SH+SWZ_W-1:SWZ_SH]
-                 : w_swz_q[w_rd_slot];
-    assign a_key = a_swz_q[a_rd_slot];
+    // Measuring everything from a fill's DECIDE cycle F: read g is presented at
+    // F+1+g, its row is on smem_rd_data_q during F+2+g, and it is in the flop
+    // array from F+3+g (GRD_FLOP_LAG). The earliest start is
+    // S = F + 1 + LEAD_IDX + RD_LEAD, weight beat r muxes at S+r-1 and
+    // activation beat i at S+i, and group h of a tile is first muxed by its
+    // lowest row, r = h*CH_PER_FILL. A group's margin therefore grows by
+    // CH_PER_FILL-1 per h, so h = 0 is the worst case in both phases and two
+    // scalar checks cover the whole table:
+    //
+    //   B lo   read at F+1, muxed at S-1   margin S - 1 - GRD_FLOP_LAG
+    //   A lo   read at F+1+FETCH_PER_TILE, muxed at S
+    //                                      margin S - (GRD_FLOP_LAG +
+    //                                                  FETCH_PER_TILE)
+    //
+    // A negative minimum means some beat needs the bypass. Both are >= 0 at the
+    // shipped geometry and the A-low margin is exactly 0 — which is why this is
+    // a guard and not a comment. Note it is the fill LENGTH that carries the
+    // margin: with the lookahead clamp inactive, S = F + FILL_READS + 1 and the
+    // A-low margin reduces to FETCH_PER_TILE - 2.
+    localparam int GRD_FLOP_LAG = 3;
+    localparam int GRD_S        = 1 + LEAD_IDX_I + RD_LEAD;
 
-    logic [ROW_W-1:0] w_sel;
-    logic [ROW_W-1:0] a_sel;
-`ifdef MUT_SWIZZLE_IDENTITY
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic [SWZ_W-1:0] mut_unused_key;
-    assign mut_unused_key = w_key ^ a_key;
-    /* verilator lint_on UNUSEDSIGNAL */
-    assign w_sel = w_rd_row;
-    assign a_sel = a_rd_row;
-`else
-    assign w_sel = {w_rd_row[ROW_W-1], w_rd_row[SWZ_W-1:0] ^ w_key};
-    assign a_sel = {a_rd_row[ROW_W-1], a_rd_row[SWZ_W-1:0] ^ a_key};
-`endif
+    localparam int GRD_M_B     = GRD_S - 1 - GRD_FLOP_LAG;
+    localparam int GRD_M_A     = GRD_S - (GRD_FLOP_LAG + FETCH_PER_TILE);
 
-    // Read-during-write forwarding, qualified HERE so the MUX cycle carries no
-    // compare. The fill read presented this cycle is the bank row that will be
-    // on smem_rd_data_q during the mux cycle, so the hit test runs against the
-    // in-flight fill descriptor, not the registered one. Without this a weight
-    // row indexed on its own fill's start cycle would miss its beat by one
-    // cycle (see the header's timing table).
-    logic [SLOT_W-1:0] fill_tgt_slot;
-    assign fill_tgt_slot = fill_wslot_cur;
+    localparam int GRD_MARGIN  = (GRD_M_B < GRD_M_A) ? GRD_M_B : GRD_M_A;
 
-    logic w_byp;
-    logic a_byp;
-    assign w_byp = fill_run && !fill_is_a
-                && (fill_tgt_slot == w_rd_slot)
-                && (fill_half == w_sel[ROW_W-1:SUB_W]);
-    assign a_byp = fill_run &&  fill_is_a
-                && (fill_tgt_slot == a_rd_slot)
-                && (fill_half == a_sel[ROW_W-1:SUB_W]);
+    // The static assert is an instance of a module that does not exist, so a
+    // violated guard fails elaboration with the assertion's NAME as the tool
+    // diagnostic. The idiom is chosen empirically, the way the whole
+    // synthesizable subset is (rtl_coding_standard.md § The subset is pinned
+    // empirically): an elaboration $error is rejected as a SYNTAX error by
+    // Quartus even when the guard holds, and every silent-arithmetic trick
+    // (negative width, zero replication, division by zero) is accepted by at
+    // least one frontend. A missing module is legal in all three when the
+    // branch is not taken and fatal in both AUTHORITIES when it is — Verilator
+    // MODMISSING, Quartus error 12006. The yosys smoke is a read_verilog PARSE
+    // and does not resolve instances, so it is inert here, which is within its
+    // stated role.
+    generate
+    if (GRD_MARGIN < 0) begin : g_rdw_guard
+        tensor_stage_read_out_window_requires_bypass u_static_assert ();
+    end
+    endgenerate
 
-    // One-hot over {slot, physical chunk} for the buffer, and over the
-    // incoming bank row's chunks for the bypass. Exactly one bit across the
-    // two vectors is ever set, which is what makes the MUX cycle a flat AND-OR
-    // with no decode in it.
-    logic [SLOTS*DIM-1:0]     w_rd_sel_q;
-    logic [SLOTS*DIM-1:0]     a_rd_sel_q;
-    logic [CH_PER_FILL-1:0]   w_rd_byp_q;
-    logic [CH_PER_FILL-1:0]   a_rd_byp_q;
-    logic                     w_rd_en1_q;
-    logic                     a_rd_en1_q;
+    // ---- array-facing read-out: INDEX CAPTURE stage (cycle X) --------------
+    // The port's own address registers. w_rd_* / a_rd_* arrive combinationally
+    // — the synchronous-RAM ren/raddr shape — and are consumed by NOTHING ELSE
+    // in this unit, so the cross-module leg out of tensor_seq's beat counters
+    // and slot mux ends in a flop and the SELECT cone below starts from
+    // registers on both of its sides. That is the whole point of the third
+    // read-out stage; see the header.
+    logic              w_rd_en0_q;
+    logic              a_rd_en0_q;
+    logic [SLOT_W-1:0] w_rd_slot_q;
+    logic [ROW_W-1:0]  w_rd_row_q;
+    logic [SLOT_W-1:0] a_rd_slot_q;
+    logic [ROW_W-1:0]  a_rd_row_q;
 
-    logic [SLOTS*DIM-1:0]   w_sel_oh;
-    logic [SLOTS*DIM-1:0]   a_sel_oh;
-    logic [CH_PER_FILL-1:0] w_byp_oh;
-    logic [CH_PER_FILL-1:0] a_byp_oh;
-    always_comb begin
-        w_sel_oh = '0;
-        a_sel_oh = '0;
-        w_byp_oh = '0;
-        a_byp_oh = '0;
-        if (w_byp) begin
-            w_byp_oh[w_sel[SUB_W-1:0]] = 1'b1;
-        end else begin
-            w_sel_oh[{w_rd_slot, w_sel}] = 1'b1;
+    // no-reset: the captured index is only consumed while the matching
+    // *_rd_en0_q (reset, below) is set, and that bit is set only by the cycle
+    // that loaded it.
+    always_ff @(posedge clk) begin
+        if (tick_en && w_rd_en) begin
+            w_rd_slot_q <= w_rd_slot;
+            w_rd_row_q  <= w_rd_row;
         end
-        if (a_byp) begin
-            a_byp_oh[a_sel[SUB_W-1:0]] = 1'b1;
-        end else begin
-            a_sel_oh[{a_rd_slot, a_sel}] = 1'b1;
+    end
+    always_ff @(posedge clk) begin
+        if (tick_en && a_rd_en) begin
+            a_rd_slot_q <= a_rd_slot;
+            a_rd_row_q  <= a_rd_row;
         end
     end
 
+    // ---- array-facing read-out: SELECT stage (cycle X+1) -------------------
+    // Pure index decode off the captured address, and NOTHING ELSE. The buffer
+    // holds tile rows in LOGICAL order (the §2.2 un-permutation happens on the
+    // fill write path, above), so this stage carries no key, no XOR, no
+    // forwarding compare and no dependence on anything outside its own two
+    // registers. That is the whole cone that terminates in w_rd_sel_q, and
+    // keeping it this thin is the point of both the capture stage ahead of it
+    // and the empty read-during-write window proved in the header.
+    logic [SLOTS*DIM-1:0]   w_rd_sel_q;
+    logic [SLOTS*DIM-1:0]   a_rd_sel_q;
+    logic                   w_rd_en1_q;
+    logic                   a_rd_en1_q;
+
+    logic [SLOTS*DIM-1:0]   w_sel_oh;
+    logic [SLOTS*DIM-1:0]   a_sel_oh;
+`ifdef MUT_SELECT_ON_PORT_WIRES
+    always_comb begin
+        w_sel_oh = '0;
+        a_sel_oh = '0;
+        w_sel_oh[{w_rd_slot, w_rd_row}] = 1'b1;
+        a_sel_oh[{a_rd_slot, a_rd_row}] = 1'b1;
+    end
+`else
+    always_comb begin
+        w_sel_oh = '0;
+        a_sel_oh = '0;
+        w_sel_oh[{w_rd_slot_q, w_rd_row_q}] = 1'b1;
+        a_sel_oh[{a_rd_slot_q, a_rd_row_q}] = 1'b1;
+    end
+`endif
+
+    // The read-out's three enable stages: *_rd_en0_q qualifies the captured
+    // index during SELECT, *_rd_en1_q qualifies the select vectors during MUX,
+    // and *_rd_valid_q qualifies the data on the port.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+            w_rd_en0_q         <= 1'b0;
+            a_rd_en0_q         <= 1'b0;
             w_rd_en1_q         <= 1'b0;
             a_rd_en1_q         <= 1'b0;
             w_rd_valid_q       <= 1'b0;
             a_rd_valid_q       <= 1'b0;
             burst_data_valid_q <= 1'b0;
         end else if (tick_en) begin
-            w_rd_en1_q         <= w_rd_en;
-            a_rd_en1_q         <= a_rd_en;
+            w_rd_en0_q         <= w_rd_en;
+            a_rd_en0_q         <= a_rd_en;
+            w_rd_en1_q         <= w_rd_en0_q;
+            a_rd_en1_q         <= a_rd_en0_q;
             w_rd_valid_q       <= w_rd_en1_q;
             a_rd_valid_q       <= a_rd_en1_q;
             burst_data_valid_q <= burst_fire;
@@ -722,21 +896,22 @@ module tensor_stage_mut #(
     // *_rd_en1_q (reset) is set, and that bit is set only by the cycle that
     // loaded them.
     always_ff @(posedge clk) begin
-        if (tick_en && w_rd_en) begin
+        if (tick_en && w_rd_en0_q) begin
             w_rd_sel_q <= w_sel_oh;
-            w_rd_byp_q <= w_byp_oh;
         end
     end
     always_ff @(posedge clk) begin
-        if (tick_en && a_rd_en) begin
+        if (tick_en && a_rd_en0_q) begin
             a_rd_sel_q <= a_sel_oh;
-            a_rd_byp_q <= a_byp_oh;
         end
     end
 
-    // ---- array-facing read-out: MUX stage (cycle X+1) ----------------------
-    // Flat one-hot AND-OR straight off the select flops: no decode, no
-    // compare, no XOR on this path.
+    // ---- array-facing read-out: MUX stage (cycle X+2) ----------------------
+    // Flat one-hot AND-OR straight off the select flops and the buffer, with
+    // nothing folded in beside it: the SMEM return bus is not a source here,
+    // because no operand beat is ever muxed on the cycle its row is still on
+    // that bus (the header's window table). The §2.2 key does not appear on the
+    // read side at all — it is spent entirely on the fill write crossbar.
     logic [CHUNK_W-1:0] w_rd_mux;
     logic [CHUNK_W-1:0] a_rd_mux;
     always_comb begin
@@ -749,10 +924,6 @@ module tensor_stage_mut #(
                 a_rd_mux = a_rd_mux |
                     ({CHUNK_W{a_rd_sel_q[s*DIM_I + c]}} & abuf_q[s][c]);
             end
-        end
-        for (int unsigned j = 0; j < CH_PER_FILL; j++) begin
-            w_rd_mux = w_rd_mux | ({CHUNK_W{w_rd_byp_q[j]}} & fill_chunk[j]);
-            a_rd_mux = a_rd_mux | ({CHUNK_W{a_rd_byp_q[j]}} & fill_chunk[j]);
         end
     end
 

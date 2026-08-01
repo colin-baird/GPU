@@ -656,24 +656,25 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
           "at the pinned cycle",
           "[timing][tensor]") {
     // Spec §4.6.1's pinned timing constants (array_dim=16,
-    // mac_pipeline_depth=3, tmem_rmw_pipeline_depth=3): a TMMA's last output
-    // row EXITS the array at weight_start + array_dim + (2*array_dim +
-    // mac_pipe), and because TMMA is `+=` that row is then read-modify-written
-    // into TMEM -- its accumulated value is PRESENTED at the write port
+    // mac_pipeline_depth=3, array_input_stage_depth=1,
+    // tmem_rmw_pipeline_depth=3): a TMMA's last output row EXITS the array at
+    // weight_start + array_dim + (input_stage + 2*array_dim + mac_pipe), and
+    // because TMMA is `+=` that row is then read-modify-written into TMEM --
+    // its accumulated value is PRESENTED at the write port
     // tmem_rmw_pipeline_depth cycles later. Completion fires the cycle the
     // op's final TMEM write is presented, so the offset is
-    // array_dim + (2*array_dim + mac_pipe) + rmw_pipe = 54.
+    // array_dim + (input_stage + 2*array_dim + mac_pipe) + rmw_pipe = 55.
     // From a cold start the streamer must first acquire SMEM ownership
     // (§5.7) -- a one-cycle REGISTERED handoff (request this cycle, committed
     // next) -- and then FILL the operand staging buffer before the weight
     // stream may begin (§4.6.1's start gate). With accept() landing before
     // any evaluate() (logical cycle 0), ownership is requested on logical
-    // cycle 1 and committed for cycle 2; the fill runs on cycles 2..5 (four
-    // 128-B bank-row fetches: a 256-B tile is two such reads, and A and B are
-    // fetched on SEPARATE cycles -- a cold start has no resident A tile to
-    // reuse); operands are resident at cycle 6, so weight_start = 6 and
-    // completion = 6 + 54 = 60 -- i.e. the 60th evaluate()/commit() pair
-    // after accept().
+    // cycle 1 and committed for cycle 2; the fill is DECIDED on cycle 2 and
+    // its four 128-B bank-row reads run on cycles 3..6 (a 256-B tile is two
+    // such reads, and A and B are fetched on SEPARATE cycles -- a cold start
+    // has no resident A tile to reuse); operands are resident at cycle 7, so
+    // weight_start = 7 and completion = 7 + 55 = 62 -- i.e. the 62nd
+    // evaluate()/commit() pair after accept().
     Stats stats;
     Scoreboard scoreboard;
     TensorUnit tensor(/*array_dim=*/16, /*fifo_depth=*/4, stats,
@@ -692,7 +693,7 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
     tensor.accept(input, 0);
     tensor.commit();
 
-    for (uint32_t cycle = 1; cycle <= 59; ++cycle) {
+    for (uint32_t cycle = 1; cycle <= 61; ++cycle) {
         scoreboard.seed_next();
         tensor.evaluate();
         tensor.commit();
@@ -705,7 +706,7 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
         REQUIRE(scoreboard.current_outstanding_tensor(kWarp) == 1);
     }
 
-    // The 60th evaluate()/commit() observes the completion and stages the
+    // The 62nd evaluate()/commit() observes the completion and stages the
     // backward counter-decrement wire; commit() applies it.
     scoreboard.seed_next();
     tensor.evaluate();
@@ -717,11 +718,11 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
     REQUIRE(stats.tensor_mma_count == 1);
 }
 
-// Binds BOTH rigid feed-forward terms of §4.6.1's TMMA completion offset --
-// the MAC-pipeline term of the in-array latency L = 2*array_dim +
-// mac_pipeline_depth, and the tmem_rmw_pipeline_depth term of the TMEM
-// accumulate read-modify-write behind the array -- and their two shared
-// structural properties:
+// Binds BOTH sweepable rigid feed-forward terms of §4.6.1's TMMA completion
+// offset -- the MAC-pipeline term of the in-array latency L =
+// array_input_stage_depth + 2*array_dim + mac_pipeline_depth, and the
+// tmem_rmw_pipeline_depth term of the TMEM accumulate read-modify-write behind
+// the array -- and their two shared structural properties:
 //   * each is a RIGID feed-forward shift -- depth P moves completion by exactly
 //     P, never by P*array_dim (neither pipeline is in the psum hop; RTL
 //     tensor_pe.sv / commit 92e4cb7);
@@ -733,9 +734,13 @@ TEST_CASE("TensorUnit: TMMA completion decrements the outstanding-tensor counter
 TEST_CASE("TensorUnit: mac_pipeline_depth and tmem_rmw_pipeline_depth shift "
           "TMMA completion rigidly and leave the tile cadence untouched",
           "[timing][tensor]") {
-    // Same cold-start chain as the pinned-cycle test above: weight_start = 6.
-    constexpr uint64_t kWeightStart = 6;
+    // Same cold-start chain as the pinned-cycle test above: weight_start = 7.
+    constexpr uint64_t kWeightStart = 7;
     constexpr uint32_t kDim = 16;
+    // The array's beat-bus input stage, at its default: a third rigid
+    // feed-forward term, additive on completion exactly like the two swept
+    // below.
+    constexpr uint32_t kInStage = 1;
 
     auto first_two_completions = [](uint32_t mac_depth, uint32_t rmw_depth = 3) {
         Stats stats;
@@ -765,15 +770,16 @@ TEST_CASE("TensorUnit: mac_pipeline_depth and tmem_rmw_pipeline_depth shift "
     };
 
     // Depth 0 is the pure standard-dataflow floor: S + array_dim + 2*array_dim,
-    // plus the default 3-stage TMEM accumulate RMW behind the array.
+    // plus the array's input stage and the default 3-stage TMEM accumulate RMW
+    // behind the array.
     const auto d0 = first_two_completions(0);
     REQUIRE(d0.size() == 2);
-    CHECK(d0[0] == kWeightStart + 3 * kDim + 3);  // 57
+    CHECK(d0[0] == kWeightStart + 3 * kDim + kInStage + 3);  // 59
 
     // The shipped fit-proven depth: exactly +3, not +3*array_dim.
     const auto d3 = first_two_completions(3);
     REQUIRE(d3.size() == 2);
-    CHECK(d3[0] == kWeightStart + 3 * kDim + 3 + 3);  // 60
+    CHECK(d3[0] == kWeightStart + 3 * kDim + kInStage + 3 + 3);  // 62
     CHECK(d3[0] - d0[0] == 3);
 
     // A deliberately large depth stays linear -- rigid, not compounding.
@@ -797,11 +803,11 @@ TEST_CASE("TensorUnit: mac_pipeline_depth and tmem_rmw_pipeline_depth shift "
     constexpr uint32_t kMacDepth = 3;
     const auto r0 = first_two_completions(kMacDepth, /*rmw_depth=*/0);
     REQUIRE(r0.size() == 2);
-    CHECK(r0[0] == kWeightStart + 3 * kDim + kMacDepth);  // 57
+    CHECK(r0[0] == kWeightStart + 3 * kDim + kInStage + kMacDepth);  // 59
 
     const auto r3 = first_two_completions(kMacDepth, /*rmw_depth=*/3);
     REQUIRE(r3.size() == 2);
-    CHECK(r3[0] == kWeightStart + 3 * kDim + kMacDepth + 3);  // 60
+    CHECK(r3[0] == kWeightStart + 3 * kDim + kInStage + kMacDepth + 3);  // 62
     CHECK(r3[0] - r0[0] == 3);
 
     const auto r9 = first_two_completions(kMacDepth, /*rmw_depth=*/9);

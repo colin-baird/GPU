@@ -2,7 +2,7 @@
 
 > **What this document is.** The current-state synthesis of the project: shipped capabilities, flagship measured numbers, bottleneck rankings, standing caveats, and the register of verdicts (measured negatives, superseded findings, retired mechanisms). It is **rewritten in place** whenever a plan closes out or a flagship number moves — it describes *now*, never a history. Design history and the full argument behind every verdict live in the plan docs under `/project-plans/` (`archived/` once closed) and in git; architecture truth lives in [`gpu_architectural_spec.md`](gpu_architectural_spec.md).
 >
-> **As of:** 2026-08-01, the oriole RTL timing campaign (commits `4895969`, `414cd43`) plus the A-operand reuse removal.
+> **As of:** 2026-08-01, the oriole RTL timing campaign, the A-operand reuse removal, and the full RTL-truth realignment pass (sim, spec, harnesses, and mutation gates all aligned to the pipelined microarchitecture; D1 is the sole remaining registered divergence, latent).
 
 ## Shipped Capabilities
 
@@ -18,19 +18,19 @@ All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. 
 
 | Workload | Fixed | DDR3 | Notes |
 |---|---|---|---|
-| Real prefill, T=64 (flagship) | **43,681,312 cyc** (~683k/token, ~220 tok/s) | 46.4M (~207 tok/s)¹ | argmax 262 (` the`) |
+| Real prefill, T=64 (flagship) | **43,633,462 cyc** (~682k/token, ~220 tok/s) | 46.4M (~207 tok/s)¹ | argmax 262 (` the`) |
 | Real prefill, T=200 / T=288 | 166.4M / 230.3M² | — | decomposed attention arm |
 | Decode, batch-1 | ~10.31M cyc/token (~14.5 tok/s) | ~15.1M (~10.0 tok/s) | at the ~124 MB/token weight-streaming wall |
-| Decode step, B=16 (tensor attention, default) | **16,840,601 cyc** (~142.5 aggregate tok/s) | 22.43M (107.00 tok/s)¹ | vs 23.54M pre-tensor-arm (1.40×) |
+| Decode step, B=16 (tensor attention, default) | **16,853,595 cyc** (~142.4 aggregate tok/s) | 22.43M (107.00 tok/s)¹ | vs 23.54M pre-tensor-arm (1.40×) |
 | Attention class within the B=16 step | ~4.46M cyc (derived; ~26% of step) | — | was 11.19M scalar (2.51×; 2.59× pre-realignment) |
 | Long-run generation gate | ~1.32B cyc total | — | 200-token prompt + 100 steps, KV depth 304 |
 
-¹ DDR3 figures predate the two RTL-truth realignments and have not been re-measured: prefill was measured at *solely-steering-stork*, batch-1 at *quietly-caching-heron*, the B=16 step at finch P8. The realignments moved the fixed numbers < ±0.25% on prefill but ~+1.0% on the B=16 step. Always quote fixed and DDR3 together — the gap is real (1.35× on the B=16 step at finch P8) and widens as compute shrinks.
+¹ DDR3 figures predate the RTL-truth realignments (latest: the full oriole pass) and have not been re-measured: prefill was measured at *solely-steering-stork*, batch-1 at *quietly-caching-heron*, the B=16 step at finch P8. The realignments moved the fixed numbers < ±0.25% on prefill but ~+1.0% on the B=16 step. Always quote fixed and DDR3 together — the gap is real (1.35× on the B=16 step at finch P8) and widens as compute shrinks.
 ² Measured at finch P4, before the realignments.
 
-**Prefill T=64 progression** (each step = one closed plan): 58.8M → 54.3M (fused epilogs + M32 lm_head, *keenly-fusing-swift*) → 50.7M (copy engine, *swiftly-ferrying-osprey*) → 48.1M (4-warp `MM_MT16` lm_head, M pads to 16) → 43.76M (warp-specialized matmuls, *solely-steering-stork*; re-pinned unchanged at 43,755,231 by *firmly-braiding-finch*) → 43,780,355 (array latency S+33→S+51 realignment, +0.057%) → **43,681,312** (TMEM RMW S+51→S+54 + `TMEMRD` parity issue gate, *partitioned-sniffing-quasar* — net −0.23%: the gate hands issue slots to other warps on an issue-bound machine).
+**Prefill T=64 progression** (each step = one closed plan): 58.8M → 54.3M (fused epilogs + M32 lm_head, *keenly-fusing-swift*) → 50.7M (copy engine, *swiftly-ferrying-osprey*) → 48.1M (4-warp `MM_MT16` lm_head, M pads to 16) → 43.76M (warp-specialized matmuls, *solely-steering-stork*; re-pinned unchanged at 43,755,231 by *firmly-braiding-finch*) → 43,780,355 (array latency S+33→S+51 realignment, +0.057%) → 43,681,312 (TMEM RMW S+51→S+54 + `TMEMRD` parity issue gate, *partitioned-sniffing-quasar* — net −0.23%) → **43,633,462** (the full RTL-truth realignment: fill decide/act, `RD_LEAD` 3, array input stage, move chain-point S+1 / completion S+2 — net −0.11%: the chain-anchored move rule recovers more than the added pipeline stages cost).
 
-**Decode progression:** batch-1 33.63M → 10.11M cyc/token (`MM_MT16` narrow-M projections, ~3.7× per shape) → ~10.31M after the runtime-depth SMEM eviction (finch P5, +1.0% per commit `911529c` — removes the depth-96 ceiling). Batched B=16: 23.54M → 16.67M cyc/step (tensor decode attention default, finch P6/P7) → 16.84M after the two realignments. Batched depth caps with the Kᵀ mirror: B ≤ 4 → T=1024, B=8 → T ≤ 592, B=16 → T ≤ 288.
+**Decode progression:** batch-1 33.63M → 10.11M cyc/token (`MM_MT16` narrow-M projections, ~3.7× per shape) → ~10.31M after the runtime-depth SMEM eviction (finch P5, +1.0% per commit `911529c` — removes the depth-96 ceiling). Batched B=16: 23.54M → 16.67M cyc/step (tensor decode attention default, finch P6/P7) → 16.84M after the first two realignments → **16.85M** after the full RTL-truth realignment (+0.077% — the move-completion +1 in TWAIT tails, nearly cancelled by the chain-anchored recovery). Batched depth caps with the Kᵀ mirror: B ≤ 4 → T=1024, B=8 → T ≤ 592, B=16 → T ≤ 288.
 
 ## Bottleneck Rankings and Next Levers
 
@@ -46,6 +46,7 @@ All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. 
 
 ## Standing Caveats and Watch Items
 
+- **`tensor_stage` slot allocation is pointer-based and safe only at `SLOTS = 2`.** The fill-start gate reads the slot *count* while the fill lands at the round-robin *pointer*; strict in-order claim/release makes them coincide at depth 2, but a deeper geometry can point at a busy slot while the count shows room. Sim and RTL share the structure (a violation would corrupt both identically). Growing `SLOTS` requires a free-slot scan — noted in the `tensor_stage.sv` header.
 - **The Kᵀ mirror is host-maintained.** The tensor decode-attention arm streams the KV cache's transposed Kᵀ mirror block, which the *host* cache writers maintain at zero simulated cost. On real hardware that is ~147 KB/step of scattered transposed byte-stores, best folded into the qkv requant epilog. **Un-modelled — must be quoted alongside the tensor-arm win.** It also costs +50% KV-cache DRAM (the source of the batched depth caps above).
 - **`real_a` alone is not a valid gate for attention-arm changes.** `gpt2_decode_batch_real_a` runs 16 identical prompts → 16 identical caches, under which even a block-diagonal (wrong) attention shape reproduces the golden. `real_b` and the distinct-prompt synth gates are the discriminating ones.
 - **TMEMRD parity: two different bounds, do not conflate.** The *port* conflict is bounded at 2 consecutive same-parity cycles. The *issue deferral* is **not** — round-robin shares a period-2 rhythm with the parity alternation, so a gated `TMEMRD` can be skipped every turn until the drain window ends; it is bounded by the remaining accumulate window (≤ `array_dim` per in-flight `TMMA` drain), and costs the machine almost nothing (measured: 8 skipped turns → +3 machine cycles). Never write "at most 2 cycles" about the deferral. `tmemrd_parity_gate_cycles` is the counter; sustained growth there is the trigger to reopen 4-way banking.
@@ -70,7 +71,7 @@ One line per standing verdict; the full argument is in the owning plan doc.
 | Block-diagonal batched decode attention (`Sᵀ = K·Qᵀ`, streams as columns) | **Refuted** | firmly-braiding-finch P6 | Lockstep streams have independent KV caches; the shared-K form computes garbage that identical-prompt gates can't see. Corrected form: per-(head, stream), M-padded, with `t`/`d` (never the stream index) on the output column axis. |
 | Tensor-dots retirement ("at B ≥ 16 the dots aren't 1×64") | **Reversed** | firmly-braiding-finch P6 revision (restated P8) | Per (head, stream) they are 1×64 at every B; the tensor decode arm is built and default. |
 | A-operand reuse in the SMEM streamer (skip the A refetch when a `TMMA`'s `a_base` equals the last fill's) | **Retired** | briskly-orchestrating-oriole | Removed from spec, sim and RTL. It matched on ADDRESS while caching CONTENT with no invalidation of any kind — not on SMEM writes, barriers or launch boundaries — so correctness rested on an unwritten software convention; the sim could not exhibit a violation (its functional model reads true SMEM at issue, making reuse timing-only there) and the harness stack was structurally blind (harness SMEM content is a pure function of address). Measured cost of removal (A/B on the tensor-heavy micro benches, DRAMSim3): on `matmul_shared_cc` at a 67% former hit rate, `tensor_stage_fetch_cycles` +51% and `tensor_stream_smem_blocked_cycles` +690 — and **total cycles identical to the digit** (20,234), with IPC, every scheduler counter and the FIFO occupancy histogram unchanged; the extra port traffic is fully absorbed by warp latency tolerance. All other benches flat. The wspec GPT-2 shapes (87.5% structural former hit rate) are untested post-removal and their A/B verdicts carry a "due a re-measure" tag. Any future reuse is **explicit weight-side** reuse in the weight-stationary array — an ISA-visible contract, not an implicit address-matched cache. |
-| Spec `S+33` tile completion | **Falsified → S+54** | quasar (via RTL bring-up) | Column-flow traversal (2·array_dim) + 3-stage MAC pipeline + depth-3 TMEM RMW; one uniform rule: completion fires when the op's final TMEM write is presented. |
+| Spec `S+33` tile completion | **Falsified → S+55** | quasar (via RTL bring-up), then oriole | Column-flow traversal (2·array_dim) + 3-stage MAC pipeline + depth-3 TMEM RMW gave S+54; the cluster timing campaign's beat-bus input register (D3) added the last cycle. One uniform rule throughout: completion fires when the op's final TMEM write is presented — which is also what puts a TMEMZ/TMEMLD at S+2 rather than S+1. |
 | 4-way (halves × parity) TMEM banking | **Rejected** | partitioned-sniffing-quasar | Half-fills M10Ks into 128 blocks (2×); with the issue gate the residual benefit is ~zero. Reopen trigger: `tmemrd_parity_gate_cycles`. |
 | Diagonal-clipped M-band S launches | **Recorded, not built** | firmly-braiding-finch P8 | Not "host geometry only" — needs a C-row-pitch or row-offset kernel argument; prize 1.60× (T=512) to 1.78× (T=1024) on the S class. |
 | K-transpose repack as a hardware bottleneck | **Refuted** | precious-tumbling-melody 2c | ~2% of the fused attention kernel at T=64/d=64. |
@@ -105,29 +106,39 @@ timing-loop convergence, not per fix):
 | # | Divergence | Status |
 |---|---|---|
 | D1 | Arrival-bound TMEMZ start +1..+2 (lead passes to a resident trailing TMMA) | accepted-latent: corpus census 1,181 candidates / 0 manifestations |
-| D2 | Move (TMEMZ/TMEMLD) write-present & completion +1 — the data physically cannot exist at spec's S+1 | accepted, shimmed (`kMoveWritePresentShift=1`), mutation-pinned (`no-move-shift` gates); closure = sim `MOVE_LAT`→2 |
-| D3 | Array beat-bus input register: TMMA S+54 → S+55, chain-accumulating | accepted; fit-verified kill of the beat-bus family |
-| D4 | Fill decide/act split: every fill SMEM read +1; admission/take/cadence unchanged; one self-cancelling runs-ahead corner on grant re-acquisition | accepted; fit-verified kill of the −1.63 admission cone |
-| D5 | Read-out depth 3 (`RD_LEAD` 2→3): commit S−3, descriptor P S−2 with drain offsets compensated (TMEM events keep absolute cycles); reuse-behind-own-fill starts +1 *(moot — reuse removed)* | accepted; fit-verified kill of the index round trip |
+| D2 | Move (TMEMZ/TMEMLD) write-present & completion +1 — the data physically cannot exist at spec's S+1 | **ADOPTED into the sim** as a two-constant split matching `tensor_seq`/`tensor_drain`: chain point `kMoveChainOffset = 1` (what the next op's order bound reads), completion `kMoveCompletionOffset = 2` (write presented, FIFO retire, `TWAIT` release). Spec §4.6.1 states both derivations. |
+| D3 | Array beat-bus input register: TMMA S+54 → S+55, chain-accumulating | **ADOPTED into the sim** (`tensor_array_input_stage_depth` knob, default 1) |
+| D4 | Fill decide/act split: every fill SMEM read +1; admission/take/cadence unchanged; one self-cancelling runs-ahead corner on grant re-acquisition | **ADOPTED into the sim**; the runs-ahead corner is no longer a divergence — the sim's grant window now spans the decide cycle too |
+| D5 | Read-out depth 3 (`RD_LEAD` 2→3): commit S−3, descriptor P S−2 with drain offsets compensated (TMEM events keep absolute cycles) | **ADOPTED into the sim** (`tensor_stage_readout_depth` knob, default 3) — visible only through the residency lookahead's clamp, inactive at the 4-read fill |
 
-**The deferred realignment pass** (single pass, owns): sim constants (`MOVE_LAT`, array in-stage,
-fill +1, `RD_LEAD` 3) and trace re-capture; spec timing text; retarget of the directed TBs, SVA,
-lockstep references and replay expectations now runtime-red (list in `UNTESTED.md`); mutant-copy
-regeneration (stale full-copies); retirement of the replay chain-propagation shims.
+**Realignment pass status.** The **sim half is done**: the four adoptions above, the pinned
+expectations across the Catch2 tensor suite, a regenerated
+`sim/tests/data/tensor_boundary_golden.trace`, and the timing text in `gpu_architectural_spec.md`
+§4.6.1/§5.7 and `timing_reference_traces.md` Group E. The **RTL half** still owns: retarget of the
+directed TBs, SVA, lockstep references and replay expectations now runtime-red (list in
+`UNTESTED.md`); mutant-copy regeneration (stale full-copies); retirement of the replay
+chain-propagation shims and the `kMoveWritePresentShift` / D3 comparison shims.
 
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:
 MLAB staging buffers (kills the read AND-OR muxes, needs a wrapper) and RAM-backed de-skew
 (measured 15 M10K when Quartus once did it uninvited).
 
-Simulator realignment history (current sim state): `array_latency() = 2·array_dim +
-tensor_mac_pipeline_depth` (knob, default 3) and `tmem_rmw_pipeline_depth` (3 — odd is
-load-bearing) give `tmma_completion_offset()` = **S+54** — i.e. the sim models the pre-D3 array.
-Cadence is untouched at 16 cyc/tile — the +21-cycle latency shift is paid once per *drained run*
-(+0.057% for S+33→S+51; the S+51→S+54 step plus the parity issue gate then netted −0.23%) and
-visible only in short-drained-run decode attention (~+3.4% on that class). The warp scheduler's
-structural `TMEMRD` parity issue gate (outcome `TMEM_PORT_PARITY`, counter
-`tmemrd_parity_gate_cycles`) keeps `TMEMRD` a fixed 1-cycle execute op.
+Simulator realignment history (current sim state): `array_latency() =
+tensor_array_input_stage_depth + 2·array_dim + tensor_mac_pipeline_depth` (knobs, defaults 1 and 3)
+and `tmem_rmw_pipeline_depth` (3 — odd is load-bearing) give `tmma_completion_offset()` = **S+55**,
+the RTL-true tile latency; a TMEMZ/TMEMLD completes at **S+2** but hands the next op a chain point
+of **S+1** (the two are distinct: the successor chains on the start schedule, the write presentation
+trails it — `kMoveChainOffset` vs `kMoveCompletionOffset`); a fill is decided at cycle *k* and
+reads on *k+1..k+4*, so a cold tile's start gate opens at decide+5 and the SMEM grant window is 6
+cycles. Cadence is untouched at 16 cyc/tile — the latency shift is paid once per *drained run*
+(+0.057% for S+33→S+51; the S+51→S+54 step plus the parity issue gate then netted −0.23%) and is
+visible only in short-drained-run decode attention. The sharpest workload-visible consequence is
+the move-interposed bubble: a TMEMLD between two TMMAs now costs 45 cycles against back-to-back,
+up from 43 (the residency gate dominates there, so the chain/completion split does not reach it);
+consecutive moves execute and complete on consecutive cycles rather than every other cycle. The warp scheduler's structural `TMEMRD` parity issue gate (outcome
+`TMEM_PORT_PARITY`, counter `tmemrd_parity_gate_cycles`) keeps `TMEMRD` a fixed 1-cycle execute
+op.
 
 Open: everything else in the SM (scalar datapath, scheduler, LD/ST, SFU, SMEM, copy engine) is
 sim-only; the DSP-headroom re-check is owed at scalar-multiply/SFU bring-up; the stall-distribution

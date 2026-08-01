@@ -50,9 +50,9 @@ Params params_of(unsigned slots, unsigned admit_depth) {
               "[rtl][tensor][stage]") {                                       \
         scenario_reset<MODEL>(params_of(S, D));                               \
     }                                                                         \
-    TEST_CASE("TensorStage: a cold fill walks B then A ascending " TAG,       \
+    TEST_CASE("TensorStage: a fill walks B then A ascending " TAG,       \
               "[rtl][tensor][stage]") {                                       \
-        scenario_fill_read_order_cold<MODEL>(params_of(S, D));                \
+        scenario_fill_read_order<MODEL>(params_of(S, D));                \
     }                                                                         \
     TEST_CASE("TensorStage: the start gate opens at fill start plus fetch "   \
               "cycles " TAG, "[rtl][tensor][stage]") {                        \

@@ -57,12 +57,12 @@
 // to fire at least once and FAILS if it never does — without that arm, a DUT
 // that tied rd_stall low would pass the invariant unconditionally.
 //
-// THE MOVE COMPLETION SHIM (+1). tensor_drain.sv's header, "THE MOVE WRITE
-// PATH, AND A PHYSICAL-CONSTRAINT DIVERGENCE (+1 CYCLE)": a TMEMLD's or TMEMZ's
-// TMEM write is presented at C+1 and its completion fires there, where the
-// timing model puts both at C. The reference's completion stream is shifted by
-// that one named constant, and --mutate=no-move-shift sets it to zero, which
-// MUST fail. TMMA completions carry no shim at all.
+// NO SHIM ANYWHERE. The reference's completion stream is compared cycle for
+// cycle, unshifted, for every op class. A move's TMEM row write is presented at
+// C+1 and its completion fires there — tensor_mem's overwrite port is depth 1
+// and the drive lands on the sequencer's completion cycle (tensor_drain.sv,
+// "THE MOVE WRITE PATH") — and that is the cycle the timing model produces too,
+// so there is nothing to carry on top.
 //
 // THE SMEM SIDE IS A STUB, IDENTICAL FOR BOTH SIDES. The scratchpad returns the
 // address-keyed seeded bytes the L2 replays use, so the tile the array
@@ -78,51 +78,37 @@
 // statements about ABSOLUTE cycle counts, and a lockstep against the sim cannot
 // pin them: if both sides were wrong the same way the comparison would still
 // pass. They are therefore also measured at the cluster's edges from nothing
-// but the spec's constants — the S+54 completion offset, the DIM-cycle
-// steady-state cadence, the two move-interleave bubbles, and a move's own
-// completion offset — in probe_schedule_invariants() below.
+// but the spec's constants — the S+55 completion offset, the DIM-cycle
+// steady-state cadence, the two move-interleave bubbles (40 and 45), and a
+// move's own S+2 completion offset — in probe_schedule_invariants() below.
 //
 // ---------------------------------------------------------------------
-// A DIVERGENCE THIS ROUND EXPOSES, AND WHY THE CHECK STAYS
+// THE COMPOSITION CORNER THE `tmemld-after-blocked-move` SCENARIO NAMES
 //
-// The `tmemld-after-blocked-move` scenario is RED, and so are the random arms
-// that reach the same shape. It is a real cycle-level disagreement between the
-// cluster and the timing model on the SMEM ownership request for a queued
-// TMEMLD, and it is left asserted rather than shimmed: the spec arbitrates a
-// sim-versus-RTL disagreement, and neither side may be quietly bent to the
-// other.
-//
-// THE SHAPE. A TMEMLD sitting immediately behind a move whose own start is
-// blocked (a TMEMZ waiting on the TMMA ahead of it). Directed repro — TMMA,
-// TMEMZ, TMEMLD dispatched on cycles 1, 2, 3, no freezes:
-//
-//   cycle  cluster                          TensorUnit
-//   -----  -------------------------------  ------------------------------
-//   3..6   fill reads, S = 7                same
-//   60     smem_req / smem_acquire          idle
-//   61     TMMA completes; TMEMZ starts     TMMA completes; TMEMZ starts;
-//                                           smem_req asserted here
-//   62     TMEMLD burst read (start)        grant committed
-//   63     TMEMZ completion (C+1 shim)      TMEMLD starts
-//   64     TMEMLD completion                TMEMLD completion (model cycle;
-//                                           C+1 shim would put it at 65)
+// A TMEMLD sitting immediately behind a move whose own start is blocked (a
+// TMEMZ waiting on the TMMA ahead of it) is the one shape at which the
+// sequencer's commit lead and the streamer's request lookahead could disagree
+// about what "next to start" means, and it is reachable only where the two are
+// composed — which is this node.
 //
 // THE MECHANISM. tensor_seq commits a move up to TENSOR_RD_LEAD cycles before
 // its start ("COMMIT LEAD FOLLOWS PHYSICAL BINDING"), which pops it from
-// tensor_stage's admit queue early, so tensor_stage's `nxt_op` — the admit
-// queue head, the "TMEMLD next to start" term of `needs_smem` — names the
-// TMEMLD before the move behind it has actually started. The sim's
+// tensor_stage's admit queue early, so tensor_stage's admit-queue head names
+// the TMEMLD before the move ahead of it has actually started. The sim's
 // `compute_needs_smem_request()` keys the same term on `fifo_[scheduled_count]`,
 // the START cursor, which advances exactly at the start cycle. The grant is
-// REGISTERED, so one cycle of lead on the request becomes one cycle of lead on
-// ownership and one cycle of lead on the TMEMLD's burst.
+// REGISTERED, so one cycle of lead on the request would become one cycle of
+// lead on ownership and one cycle of lead on the TMEMLD's burst — the cluster
+// running ahead of the timing model.
 //
-// WHY NO EARLIER RUNG CAUGHT IT. The captured workload corpus contains no
-// TMEMLD at all (every TMEM_OVW in the three shipped captures is a TMEMZ), so
-// no L2 replay drives this path; and tensor_stage's own L3 compares against a
-// contract model of tensor_stage, which has no schedule cursor to disagree
-// with. It is reachable only where the sequencer's commit lead and the
-// streamer's request lookahead are composed — which is this node.
+// `start_gap` (tensor_seq -> tensor_stage) is what closes it: it is high on
+// [take, S] INCLUSIVE, so through a led commit's whole window the streamer's
+// TMEMLD clause is suppressed and the request keys on the START cursor exactly
+// as the model does. The scenario stays registered under its own name because
+// the wire's absence is not otherwise observable: no L2 replay drives this path
+// (every TMEM_OVW in the three shipped captures is a TMEMZ), and tensor_stage's
+// own L3 compares against a contract model with no schedule cursor to disagree
+// with.
 #include "Vtensor_core_cluster.h"
 #include "verilated.h"
 
@@ -170,28 +156,28 @@ constexpr uint32_t FIFO_DEPTH = 128;
 constexpr uint32_t SMEM_BYTES = 32u * 1024u;
 constexpr unsigned MAC_PIPE = 3;
 constexpr unsigned RMW_PIPE = 3;
-// Divergence D3 (tensor_array.sv, "THE BEAT-BUS INPUT REGISTER"): one flop
-// stage on each operand bus at the array's edge. The cluster's in-array latency
-// carries it; the timing model's does not, so the two constants are kept
-// separate and named rather than one being written as the other plus a fudge.
+// The beat-bus input register at the array's own edge (tensor_array.sv, "THE
+// BEAT-BUS INPUT REGISTER"): a term of the in-array latency measured at the
+// PORT, not a correction on top of one.
 constexpr uint64_t ARRAY_IN_STAGE = 1;
-constexpr uint64_t MODEL_ARRAY_LAT = 2ull * DIM + MAC_PIPE;      // 35
-constexpr uint64_t ARRAY_LAT = MODEL_ARRAY_LAT + ARRAY_IN_STAGE; // 36
-constexpr uint64_t MODEL_TMMA_LAT = DIM + MODEL_ARRAY_LAT + RMW_PIPE;  // 54
-constexpr uint64_t TMMA_LAT = DIM + ARRAY_LAT + RMW_PIPE;        // 55
+constexpr uint64_t ARRAY_LAT = 2ull * DIM + MAC_PIPE + ARRAY_IN_STAGE;  // 36
+constexpr uint64_t TMMA_LAT = DIM + ARRAY_LAT + RMW_PIPE;              // 55
 constexpr uint64_t MOVE_LAT = 1;
-constexpr uint64_t RD_LEAD = 2;
+// tensor_stage's read-out depth, and the lead the sequencer therefore commits
+// a TMMA and a TMEMZ with.
+constexpr uint64_t RD_LEAD = 3;
+// Every fill fetches both tiles: 2 * (tile bytes / bank-row bytes) aligned
+// bank-row reads, always.
+constexpr uint64_t FILL_READS = 2ull * (TILE_BYTES / ROW_BYTES);        // 4
+// tensor_mem's overwrite port is depth 1: a row driven at X is PRESENTED at
+// X+1, and the drive lands on the sequencer's completion cycle C, so a move's
+// row write -- and its completion pulse with it -- is at C + 1 = S + 2
+// (tensor_drain.sv, "THE MOVE WRITE PATH").
+constexpr uint64_t OVW_PORT_DEPTH = 1;
+constexpr uint64_t MOVE_COMPLETION_OFFSET = MOVE_LAT + OVW_PORT_DEPTH;
 constexpr uint64_t PARITY_LOOKAHEAD = 2;
 constexpr int RD_LATENCY = 2;
 constexpr uint64_t PUSHES_MODULUS = 1ull << 9;
-
-// ===========================================================================
-// THE DOCUMENTED DIVERGENCE, AS AN EXPLICIT SHIM (tensor_drain.sv's header).
-// A move's TMEM write is PRESENTED at C+1 and its completion fires there, where
-// the timing model puts both at C. Written out as its own named constant so
-// that removing it is a one-line experiment and a registered mutation gate.
-// ===========================================================================
-uint64_t g_move_completion_shift = 1;
 
 enum class OpKind { TMMA, TMEMLD, TMEMZ };
 
@@ -621,11 +607,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
             // Completions are serialized through the FIFO head in arrival
             // order, so the Nth completion is the Nth accepted op.
             const size_t index = static_cast<size_t>(sim.completed() - 1);
-            const uint64_t rtl_cycle =
-                ops[index].kind == OpKind::TMMA
-                    ? cycle
-                    : cycle + g_move_completion_shift;
-            rtl_comp[rtl_cycle] = index;
+            rtl_comp[cycle] = index;
             apply_to_oracle(oracle, ops[index]);
         }
 
@@ -991,12 +973,10 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
         }
     }
 
-    // ---- a move's own completion offset, and the +1 shim -------------------
+    // ---- a move's own completion offset ------------------------------------
     // A lone TMEMLD. Its burst read is its start cycle S -- the only scratchpad
-    // access in the run -- and its TMEM row write is presented at S + MOVE_LAT
-    // + the documented shim, with the completion firing there. This is the one
-    // place the shim is measured against a cycle the cluster itself exposes
-    // rather than against a captured schedule.
+    // access in the run -- and its TMEM row write is presented at
+    // S + MOVE_LAT + OVW_PORT_DEPTH, with the completion firing there.
     {
         const std::vector<Op> ops{
             make_move(OpKind::TMEMLD, 3, 0x11, 0x0200, 1, seed)};
@@ -1014,9 +994,9 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
                         std::to_string(run.completions.size()));
         }
         report.move_offset = run.completions[0].first - run.read_cycles[0];
-        if (report.move_offset != MOVE_LAT + g_move_completion_shift) {
+        if (report.move_offset != MOVE_COMPLETION_OFFSET) {
             return fail("TMEMLD completion offset from its burst cycle",
-                        std::to_string(MOVE_LAT + g_move_completion_shift),
+                        std::to_string(MOVE_COMPLETION_OFFSET),
                         std::to_string(report.move_offset));
         }
     }
@@ -1025,13 +1005,24 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
     // Three arms over one base schedule: two TMMAs sharing an activation tile,
     // with nothing / a TMEMZ / a TMEMLD interposed. A move breaks the cadence
     // chain -- the second tile chains on the move's COMPLETION instead of on
-    // the previous weight start -- and pays the whole tile latency again:
-    //     TMEMZ  : TMMA_LAT + MOVE_LAT - DIM        = 39
-    //     TMEMLD : the same plus RD_LEAD            = 41
-    // The TMEMLD costs the extra RD_LEAD because its burst may not overlap the
-    // fill behind it, so the second tile's operands land where the fill's own
-    // read-out lead puts them rather than at the ordering bound. 41 is the sim's
-    // own regression pin (sim/tests/test_tensor_orchestrator.cpp).
+    // the previous weight start -- and pays the whole tile latency again.
+    //
+    // TMEMZ. It starts at the first tile's C and completes at C + MOVE_LAT, and
+    // the tile behind it is ORDER-bound there (a TMEMZ blocks no fill, so its
+    // operands have been resident for tens of cycles). The last completion
+    // therefore moves from S0 + DIM + TMMA_LAT to C + MOVE_LAT + TMMA_LAT:
+    //     TMMA_LAT + MOVE_LAT - DIM = 55 + 1 - 16 = 40.
+    //
+    // TMEMLD. It starts at the first tile's C too, but its burst may not overlap
+    // a fill, so the tile behind it cannot even DECIDE its fill until the burst
+    // cycle has passed: F = C + 1. That fill is resident at F + FILL_READS + 1,
+    // and a residency-bound start lands exactly there. So the last completion
+    // moves to C + 1 + FILL_READS + 1 + TMMA_LAT:
+    //     TMMA_LAT + FILL_READS + 2 - DIM = 55 + 4 + 2 - 16 = 45.
+    // Equivalently, and this is the form the sequencer's header derives it in,
+    // the lookahead asserts from read index max(FILL_READS - RD_LEAD, 0) and the
+    // start is RD_LEAD after that -- the same cycle whenever the clamp is
+    // inactive.
     {
         const auto arm = [&](std::optional<OpKind> interposed) -> uint64_t {
             std::vector<Op> ops{make_tmma(0, 0x20, 0x0000, 0x1000, 1, seed)};
@@ -1053,14 +1044,19 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
         }
         report.tmemz_bubble = with_tmemz - base;
         report.tmemld_bubble = with_tmemld - base;
-        if (report.tmemz_bubble != TMMA_LAT + MOVE_LAT - DIM) {
-            return fail("TMEMZ interleave bubble",
-                        std::to_string(TMMA_LAT + MOVE_LAT - DIM),
+        const uint64_t want_tmemz = TMMA_LAT + MOVE_LAT - DIM;
+        // The residency-bound start of the tile behind the burst, expressed
+        // through the lookahead clamp so it holds at any fill length.
+        const uint64_t lead_index =
+            FILL_READS > RD_LEAD ? FILL_READS - RD_LEAD : 0;
+        const uint64_t want_tmemld =
+            TMMA_LAT + 1 + lead_index + RD_LEAD + 1 - DIM;
+        if (report.tmemz_bubble != want_tmemz) {
+            return fail("TMEMZ interleave bubble", std::to_string(want_tmemz),
                         std::to_string(report.tmemz_bubble));
         }
-        if (report.tmemld_bubble != TMMA_LAT + MOVE_LAT - DIM + RD_LEAD) {
-            return fail("TMEMLD interleave bubble",
-                        std::to_string(TMMA_LAT + MOVE_LAT - DIM + RD_LEAD),
+        if (report.tmemld_bubble != want_tmemld) {
+            return fail("TMEMLD interleave bubble", std::to_string(want_tmemld),
                         std::to_string(report.tmemld_bubble));
         }
     }
@@ -1138,17 +1134,12 @@ int main(int argc, char** argv) {
     // Three arguments of this executable's own, stripped before the shared
     // parser sees them.
     bool invert_gate = false;
-    bool drop_move_shift = false;
     std::string only_scenario;
     std::vector<char*> forwarded;
     forwarded.reserve(static_cast<size_t>(argc));
     for (int i = 0; i < argc; ++i) {
         if (std::strcmp(argv[i], "--invert-tmemrd-gate") == 0) {
             invert_gate = true;
-            continue;
-        }
-        if (std::strcmp(argv[i], "--mutate=no-move-shift") == 0) {
-            drop_move_shift = true;
             continue;
         }
         if (std::strncmp(argv[i], "--scenario=", 11) == 0) {
@@ -1167,16 +1158,13 @@ int main(int argc, char** argv) {
             "own TensorUnit object, comparing every declared output every "
             "cycle, and measures the cluster's schedule constants at its edges. "
             "Adds --invert-tmemrd-gate (the violating control for the "
-            "never-loses-rd_stall invariant) and --mutate=no-move-shift (the "
-            "documented move completion shim removed), both of which must "
-            "fail, and --scenario=<name>, which runs one named scenario "
-            "instead of the whole sweep.");
+            "never-loses-rd_stall invariant, which must fail) and "
+            "--scenario=<name>, which runs one named scenario instead of the "
+            "whole sweep.");
     } catch (const std::exception& error) {
         std::cerr << "lockstep_tensor_cluster: " << error.what() << "\n";
         return 2;
     }
-
-    if (drop_move_shift) g_move_completion_shift = 0;
 
     // ---- the directed schedule probes ---------------------------------------
     const ProbeReport probes = probe_schedule_invariants(options.seed);
@@ -1187,7 +1175,6 @@ int main(int argc, char** argv) {
     std::cout << "PROBE tensor_cluster tmma_completion_offset="
               << probes.tmma_offset << " cadence=" << probes.cadence
               << " move_completion_offset=" << probes.move_offset
-              << " (shim=" << g_move_completion_shift << ")"
               << " tmemz_interleave_bubble=" << probes.tmemz_bubble
               << " tmemld_interleave_bubble=" << probes.tmemld_bubble << "\n";
 

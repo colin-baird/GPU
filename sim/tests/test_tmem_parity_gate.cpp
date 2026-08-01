@@ -44,15 +44,18 @@ namespace {
 
 constexpr uint32_t kDim = 16;
 constexpr uint32_t kRmw = 3;
+constexpr uint32_t kMac = 3;
+constexpr uint32_t kInStage = 1;
 
 // Cold-start chain for a standalone TensorUnit whose first accept() lands
 // before any evaluate() (logical cycle 0): ownership requested on cycle 1 and
-// committed for cycle 2, the 4-fetch fill runs on cycles 2..5, operands are
-// resident at cycle 6 -> weight_start S1 = 6 (see test_timing_components.cpp's
-// pinned-cycle case). A second TMMA against the SAME A tile chains
-// bubble-free at S2 = S1 + array_dim.
-constexpr uint64_t kWeightStart1 = 6;
-constexpr uint64_t kCompletion1 = kWeightStart1 + kDim + (2 * kDim + 3) + kRmw;
+// committed for cycle 2, the fill is DECIDED on cycle 2 and its 4 reads run on
+// cycles 3..6, operands are resident at cycle 7 -> weight_start S1 = 7 (see
+// test_timing_components.cpp's pinned-cycle case). A second TMMA against the
+// SAME A tile chains bubble-free at S2 = S1 + array_dim.
+constexpr uint64_t kWeightStart1 = 7;
+constexpr uint64_t kCompletion1 =
+    kWeightStart1 + kDim + (kInStage + 2 * kDim + kMac) + kRmw;
 constexpr uint64_t kCompletion2 = kCompletion1 + kDim;
 // Accumulate-read window = [C - (rmw + array_dim - 1), C - rmw].
 constexpr uint64_t kWindow1Start = kCompletion1 - (kRmw + kDim - 1);
@@ -320,7 +323,7 @@ TEST_CASE("TmemParityGate: a TMEMRD inside a live accumulate window is deferred 
           "[integration][tensor][tmem]") {
     uint32_t gated_cases = 0;
 
-    // The window's execute-cycle span in this program is [54, 69]; the sweep
+    // The window's execute-cycle span in this program is [56, 71]; the sweep
     // brackets it generously so a shift in the surrounding chain cannot make
     // the test vacuous without tripping the gated_cases guard below.
     for (uint32_t pad = 30; pad <= 66; ++pad) {

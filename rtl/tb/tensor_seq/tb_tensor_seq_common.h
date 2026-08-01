@@ -7,11 +7,11 @@
 // tensor_seq_model.h — the contract restated in ABSOLUTE cycle numbers rather
 // than in the unit's two countdowns — and, on top of that, the schedule
 // scenarios pin an EXPLICIT expected cycle set computed here from spec section
-// 4.6.1's arithmetic alone: the DIM-cycle back-to-back cadence, the S+54 tile
+// 4.6.1's arithmetic alone: the DIM-cycle back-to-back cadence, the S+55 tile
 // completion, the strict move ordering with its "execute may land ON the prior
-// completion cycle" identity, and the S-2 / S-1 index leads tensor_stage's
-// two-cycle read-out obliges. Nothing here is derived from the DUT's observed
-// behavior or from the C++ timing model's internals.
+// completion cycle" identity, and the S-RD_LEAD / S-RD_LEAD+1 index leads
+// tensor_stage's three-stage read-out obliges. Nothing here is derived from the
+// DUT's observed behavior or from the C++ timing model's internals.
 //
 // THE EXPECTATIONS ARE WHOLE-TRACE SETS, NOT SPOT CHECKS. A scenario states the
 // complete cycle set on which each pulse may fire and the helper compares the
@@ -459,9 +459,18 @@ class Tb {
 // unit that fired every cycle.
 // ---------------------------------------------------------------------------
 
-// The index cycles spec section 4.6.1's schedule and tensor_stage's two-cycle
-// read-out put a tile's beat runs on: weight beat r of a tile starting at S is
-// indexed at S + r - RD_LEAD, activation beat i at S + i - RD_LEAD + 1.
+// The index cycles spec section 4.6.1's schedule and tensor_stage's
+// RD_LEAD-deep read-out put a tile's beat runs on: weight beat r of a tile
+// starting at S is indexed at S + r - RD_LEAD, activation beat i at
+// S + i - RD_LEAD + 1.
+
+// A TMMA's DESCRIPTOR cycle P: its commit leads S by RD_LEAD and the descriptor
+// pulses one cycle after the commit, so P = S - (RD_LEAD - 1) (tensor_seq.sv's
+// DESCRIPTOR HANDOFF).
+inline uint64_t tmma_desc(const Params& p, uint64_t start) {
+    return start - (p.rd_lead - 1);
+}
+
 struct IndexExpect {
     std::map<uint64_t, std::pair<unsigned, unsigned>> w;  // cycle -> (row, slot)
     std::map<uint64_t, std::pair<unsigned, unsigned>> a;
@@ -620,7 +629,7 @@ void scenario_reset(const Params& p) {
 //   take    = S
 //   W index [commit, commit+DIM-1] rows 0..DIM-1
 //   A index [commit+1, commit+DIM] rows 0..DIM-1
-//   desc    = commit + 1 = S - 1
+//   desc    = commit + 1 = S - (RD_LEAD - 1)
 // and NOTHING happens on any cycle before `ready2`, which is the negative space
 // the start gate lives in: a unit that ignored it would index a tile that is
 // not in the buffer yet.
@@ -691,9 +700,9 @@ void scenario_back_to_back_cadence(const Params& p) {
     expect.add_tile(p, s2, 0, 0);
     check_index_runs(tb, expect);
     check_takes(tb, {s0, s1, s2});
-    check_descriptors(tb, {{s0 - 1, 0, 0, 0x20, false},
-                           {s1 - 1, 0, 1, 0x30, true},
-                           {s2 - 1, 0, 2, 0x40, false}});
+    check_descriptors(tb, {{tmma_desc(p, s0), 0, 0, 0x20, false},
+                           {tmma_desc(p, s1), 0, 1, 0x30, true},
+                           {tmma_desc(p, s2), 0, 2, 0x40, false}});
     check_dones(tb, {});
     REQUIRE(tb.coverage().back_to_back >= 2);
 }
@@ -722,7 +731,7 @@ void scenario_tmemz_after_tmma(const Params& p) {
     // A move's take IS its commit, which for a TMEMZ waiting at the head is
     // RD_LEAD cycles before its start.
     check_takes(tb, {s0, commit_z});
-    check_descriptors(tb, {{s0 - 1, 0, 0, 0x20, false},
+    check_descriptors(tb, {{tmma_desc(p, s0), 0, 0, 0x20, false},
                            {commit_z + 1, static_cast<unsigned>(Op::TMEMZ), 3,
                             0x77, false}});
     check_dones(tb, {c_z});
@@ -748,7 +757,7 @@ void scenario_tmemld_after_tmma(const Params& p) {
     const uint64_t c_ld = s_ld + p.move_lat;
 
     check_takes(tb, {s0, s_ld});
-    check_descriptors(tb, {{s0 - 1, 0, 0, 0x20, false},
+    check_descriptors(tb, {{tmma_desc(p, s0), 0, 0, 0x20, false},
                            {s_ld + 1, static_cast<unsigned>(Op::TMEMLD), 4,
                             0x88, false}});
     check_dones(tb, {c_ld});
@@ -806,7 +815,7 @@ void scenario_move_to_move(const Params& p) {
     // clamps to zero -- the commit moves, the start does not.
     check_takes(tb, {s_tile, s0 - p.rd_lead, s1, s2});
     check_descriptors(
-        tb, {{s_tile - 1, 0, 0, 0x20, false},
+        tb, {{tmma_desc(p, s_tile), 0, 0, 0x20, false},
              {s0 - p.rd_lead + 1, static_cast<unsigned>(Op::TMEMZ), 0, 0x10,
               false},
              {s1 + 1, static_cast<unsigned>(Op::TMEMLD), 1, 0x11, false},
@@ -836,7 +845,7 @@ void scenario_residual_lead_clamp(const Params& p) {
         // whatever the residual is.
         REQUIRE(tb.started().back().start_cycle == c0);
         REQUIRE(tb.started().back().residual_lead == r);
-        check_descriptors(tb, {{s0 - 1, 0, 0, 0x20, false},
+        check_descriptors(tb, {{tmma_desc(p, s0), 0, 0, 0x20, false},
                                {commit_z + 1, static_cast<unsigned>(Op::TMEMZ),
                                 5, 0x66, false}});
         // Wherever the descriptor rides, the completion is still C = S + 1.
@@ -865,7 +874,8 @@ void scenario_empty_pipeline_move(const Params& p) {
 // THE r = 1 COLLISION the module header proves, constructed. A TMEMZ clamped to
 // a residual lead of one completes on the very cycle the TMMA behind it -- a
 // tile whose operands are already resident, and which became the head one cycle
-// after the TMEMZ's take -- publishes its own descriptor at S-1. Both wires
+// after the TMEMZ's take -- publishes its own descriptor at S - (RD_LEAD - 1).
+// Both wires
 // assert in that one cycle, which is exactly why desc_done_q is a wire of its
 // own rather than a flag on the descriptor pulse: tying them together would
 // have to hold the descriptor back to C and put two descriptors on one cycle.
@@ -890,7 +900,7 @@ void scenario_done_desc_collision(const Params& p) {
     const uint64_t s_t = commit_t + p.rd_lead;
 
     check_takes(tb, {s0, commit_z, s_t});
-    check_descriptors(tb, {{s0 - 1, 0, 0, 0x20, false},
+    check_descriptors(tb, {{tmma_desc(p, s0), 0, 0, 0x20, false},
                            {commit_z + 1, static_cast<unsigned>(Op::TMEMZ), 5,
                             0x66, false},
                            {commit_t + 1, 0, 7, 0x50, false}});
@@ -946,11 +956,13 @@ inline uint64_t ready2_resident(const Params& p, uint64_t) {
     return 1;  // prefetched while the first tile streams
 }
 inline uint64_t ready2_after_burst(const Params& p, uint64_t c0) {
-    // The fill starts the cycle after the TMEMLD's burst (spec section 4.6.1's
-    // non-overlap rule); this arm pins str_ready_next3 -- residency two cycles
-    // early -- to the fill's first cycle.
-    (void)p;
-    return c0 + 1;
+    // The TMEMLD's burst rides its own start cycle c0 and blocks every fill
+    // DECISION through it (spec section 4.6.1's non-overlap rule), so the fill
+    // behind it is decided at c0+1 and presents its reads on
+    // c0+2 .. c0+1+fill_reads. str_ready_next3 -- the start gate rd_lead cycles
+    // early, clamped at the fill's first read -- therefore rises at
+    // c0 + 2 + lead_index.
+    return c0 + 2 + p.lead_index();
 }
 
 template <class Dut>
@@ -967,23 +979,24 @@ void scenario_move_interleave_bubble(const Params& p) {
     const uint64_t s0 = 1 + p.rd_lead;
     REQUIRE(back_to_back == s0 + p.dim + p.tmma_lat);
 
-    // A TMEMZ costs L_tile + MOVE_LAT - DIM = 39 at the defaults: the second
+    // A TMEMZ costs L_tile + MOVE_LAT - DIM = 40 at the defaults: the second
     // tile chains on the move's COMPLETION instead of on the cadence, and pays
     // the whole tile latency again. The gap grows one-for-one with L_tile,
     // because the two arms chain on different references.
     INFO("TMEMZ interleave bubble");
     REQUIRE(with_tmemz - back_to_back == p.tmma_lat + p.move_lat - p.dim);
 
-    // A TMEMLD costs RD_LEAD more: its burst may not overlap the fill behind
-    // it, so the second tile's operands land where the fill's own read-out lead
-    // puts them rather than at the order bound. 41 at the defaults -- the sim's
-    // regression pin in sim/tests/test_tensor_orchestrator.cpp.
+    // A TMEMLD costs more still: its burst may not overlap the fill behind it,
+    // so the second tile is RESIDENCY-bound rather than order-bound -- its
+    // operands land where the fill's own decide/read/lookahead walk puts them.
+    // The fill is decided at C+1, so the lookahead rises at C+2+lead_index and
+    // the start is rd_lead after that. 45 at the defaults.
     INFO("TMEMLD interleave bubble");
     REQUIRE(with_tmemld - back_to_back ==
-            p.tmma_lat + p.move_lat - p.dim + p.rd_lead);
-    if (p.dim == 16 && p.tmma_lat == 54 && p.rd_lead == 2) {
-        REQUIRE(with_tmemz - back_to_back == 39);
-        REQUIRE(with_tmemld - back_to_back == 41);
+            p.tmma_lat + 2 + p.lead_index() + p.rd_lead - p.dim);
+    if (p.dim == 16 && p.tmma_lat == 55 && p.rd_lead == 3 && p.fill_reads == 4) {
+        REQUIRE(with_tmemz - back_to_back == 40);
+        REQUIRE(with_tmemld - back_to_back == 45);
     }
 }
 
@@ -1039,7 +1052,7 @@ void scenario_freeze_walk_move(const Params& p) {
 
         const uint64_t commit_z = c0 - p.rd_lead;
         check_takes(tb, {s0, commit_z});
-        check_descriptors(tb, {{s0 - 1, 0, 0, 0x20, false},
+        check_descriptors(tb, {{tmma_desc(p, s0), 0, 0, 0x20, false},
                                {commit_z + 1, static_cast<unsigned>(Op::TMEMZ),
                                 1, 0x21, false}});
         check_dones(tb, {c0 + p.move_lat});

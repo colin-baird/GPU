@@ -9,13 +9,21 @@
 // so it is an independent statement of spec section 4.6.1 rather than a
 // transcription of the implementation.
 //
-// THE LOAD-BEARING PROPERTY is p_fill_read_addr: on every cycle of a fill, the
-// address on the bus is the one spec section 4.6.1's PINNED READ ORDER names —
-// the weight tile's bank rows ascending, then the activation tile's, one per
-// cycle, every fill, both phases. Fill length, fill cadence and start-gate
-// timing are all consequences of the same shadow, so a unit that got the order
-// right and the length wrong (or vice versa) fails a different property of the
-// same family rather than slipping between them.
+// THE LOAD-BEARING PROPERTY is p_fill_read_addr: on every READ cycle of a fill,
+// the address on the bus is the one spec section 4.6.1's PINNED READ ORDER
+// names — the weight tile's bank rows ascending, then the activation tile's,
+// one per cycle, every fill, both phases. Fill length, fill cadence and
+// start-gate timing are all consequences of the same shadow, so a unit that got
+// the order right and the length wrong (or vice versa) fails a different
+// property of the same family rather than slipping between them.
+//
+// THE SHADOW CARRIES THE DECIDE/ACT SPLIT. An op is ADMITTED at cycle F and the
+// fill it decided presents its FIRST read at F+1, so the shadow has a staging
+// flop of its own: `sh_go_q`. The decide cycle itself must present no read at
+// all, which is p_no_stray_read stated over a shadow that is low there. The
+// slot is resident at F + FILL_LEN + 1, so the residency countdown is loaded
+// with FILL_LEN at the end of F and the gate opens one cycle later than a fill
+// with no split would have opened it.
 //
 // a_* are ASSUMPTIONS on the drivers (the interface legality the unit's header
 // declares undefined and deliberately leaves unguarded); p_* are the unit's
@@ -72,7 +80,13 @@ module tensor_stage_sva #(
     localparam int FETCH_PER_TILE = (DIM * DIM) / ROW_BYTES;
     // Every fill fetches both tiles, so its length is a constant.
     localparam int FILL_LEN  = 2 * FETCH_PER_TILE;
-    localparam int CNT_W     = $clog2(FILL_LEN + 1);
+    localparam int CNT_W     = $clog2(FILL_LEN + 2);
+    localparam int RD_LEAD   = tensor_pkg::TENSOR_RD_LEAD;
+    // The lookahead's own bound: it asserts from the fill read index
+    // FILL_LEN - RD_LEAD, clamped at 0, so in countdown terms it asserts once
+    // the residency countdown is at or below min(RD_LEAD, FILL_LEN).
+    localparam int LOOK_LEFT = (FILL_LEN > RD_LEAD) ? RD_LEAD : FILL_LEN;
+    localparam logic [31:0] LOOK_LEFT_W = LOOK_LEFT[31:0];
     localparam logic [31:0] FILL_LEN_W = FILL_LEN[31:0];
 
     localparam logic [31:0] SLOTS_W = SLOTS[31:0];
@@ -86,16 +100,22 @@ module tensor_stage_sva #(
     assign is_tmma_arr   = seq_cmd_q.op == tensor_pkg::TENSOR_OP_TMMA;
     assign is_tmemld_arr = seq_cmd_q.op == tensor_pkg::TENSOR_OP_TMEMLD;
 
-    // A TMMA is admitted on the cycle its fill STARTS, so the admit pulse and
-    // the arriving command are the whole fill descriptor.
-    logic fill_start_now;
-    assign fill_start_now = seq_take && is_tmma_arr;
+    // A TMMA is admitted on the cycle its fill is DECIDED, so the admit pulse
+    // and the arriving command are the whole fill descriptor. The reads it
+    // schedules begin the cycle after.
+    logic fill_decide_now;
+    assign fill_decide_now = seq_take && is_tmma_arr;
 
     logic burst_now;
     assign burst_now = str_take && !stall && str_valid &&
                        (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMLD);
 
     // ---- the shadow fill engine --------------------------------------------
+    // sh_go_q is the decide/act flop: a decision made this cycle presents its
+    // first read the next one. The descriptor registers are loaded on the
+    // decision, so every read address below comes from flops alone — the same
+    // separation the unit's split exists to create.
+    logic              sh_go_q;
     logic              sh_active_q;
     logic [31:0]       sh_idx_q;
     logic [ADDR_W-1:0] sh_a_base_q;
@@ -108,10 +128,10 @@ module tensor_stage_sva #(
     logic [31:0] sh_idx;
     logic [ADDR_W-1:0] sh_a_base;
     logic [ADDR_W-1:0] sh_b_base;
-    assign sh_run    = fill_start_now || sh_active_q;
-    assign sh_idx    = fill_start_now ? 32'd0 : sh_idx_q;
-    assign sh_a_base = fill_start_now ? seq_cmd_q.a_base : sh_a_base_q;
-    assign sh_b_base = fill_start_now ? seq_cmd_q.b_base : sh_b_base_q;
+    assign sh_run    = sh_go_q || sh_active_q;
+    assign sh_idx    = sh_go_q ? 32'd0 : sh_idx_q;
+    assign sh_a_base = sh_a_base_q;
+    assign sh_b_base = sh_b_base_q;
 
     // UNUSEDSIGNAL waivers: the phase index is carried at 32 bits and used at
     // the address width, and the tile base's low ROW_SH bits are the
@@ -131,31 +151,39 @@ module tensor_stage_sva #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+            sh_go_q          <= 1'b0;
             sh_active_q      <= 1'b0;
             sh_idx_q         <= 32'd0;
             sh_w_alloc_q     <= '0;
         end else if (tick) begin
-            if (fill_start_now) begin
-                sh_active_q  <= FILL_LEN_W != 32'd1;
-                sh_idx_q     <= 32'd1;
-                sh_a_base_q  <= seq_cmd_q.a_base;
-                sh_b_base_q  <= seq_cmd_q.b_base;
-                sh_w_alloc_q <= (({{(32-SLOT_W){1'b0}}, sh_w_alloc_q} + 32'd1) >=
-                                 SLOTS_W)
-                                ? '0 : (sh_w_alloc_q + 1'b1);
+            sh_go_q <= fill_decide_now;
+            if (sh_go_q) begin
+                sh_active_q <= FILL_LEN_W != 32'd1;
+                sh_idx_q    <= 32'd1;
             end else if (sh_active_q) begin
                 sh_idx_q <= sh_idx_q + 32'd1;
                 if ((sh_idx_q + 32'd1) >= FILL_LEN_W) begin
                     sh_active_q <= 1'b0;
                 end
             end
+            if (fill_decide_now) begin
+                sh_a_base_q    <= seq_cmd_q.a_base;
+                sh_b_base_q    <= seq_cmd_q.b_base;
+                sh_w_alloc_q   <= (({{(32-SLOT_W){1'b0}}, sh_w_alloc_q} + 32'd1) >=
+                                   SLOTS_W)
+                                  ? '0 : (sh_w_alloc_q + 1'b1);
+            end
         end
     end
 
     // ---- the shadow residency countdown ------------------------------------
-    // Cycles still owed on slot s's fill. The start gate must be shut for every
-    // one of them and open on the cycle after the last, and the two-cycle
-    // lookahead must lead it by exactly two.
+    // Cycles still owed before slot s is resident. A fill decided at F presents
+    // its last read at F + FILL_LEN and its slot is resident from
+    // F + FILL_LEN + 1, so the countdown is loaded with FILL_LEN at the end of
+    // F and reaches zero exactly there. The start gate must be shut for every
+    // one of those cycles and open on the first cycle it is zero, and the
+    // lookahead must lead it by exactly RD_LEAD, clamped at the fill's first
+    // read.
     logic              sh_filling_q [SLOTS];
     logic [CNT_W-1:0]  sh_left_q [SLOTS];
 
@@ -171,26 +199,26 @@ module tensor_stage_sva #(
                     sh_left_q[i] <= sh_left_q[i] - 1'b1;
                 end
             end
-            if (fill_start_now) begin
-                // The slot becomes resident FILL_LEN cycles after THIS one, so
-                // the register — read from the next cycle on — carries one
-                // less, and the fill-start cycle itself is served by the
+            if (fill_decide_now) begin
+                // The slot becomes resident FILL_LEN + 1 cycles after THIS one,
+                // so the register — read from the next cycle on — carries
+                // FILL_LEN, and the decide cycle itself is served by the
                 // combinational override below.
                 sh_filling_q[sh_w_alloc_q] <= 1'b1;
-                sh_left_q[sh_w_alloc_q]    <= FILL_LEN_W[CNT_W-1:0] - 1'b1;
+                sh_left_q[sh_w_alloc_q]    <= FILL_LEN_W[CNT_W-1:0];
             end
         end
     end
 
     // The gate's view of the slot the admitted op is waiting on, with the
-    // fill-start cycle folded in: on that cycle the countdown has not been
-    // written yet.
+    // decide cycle folded in: on that cycle the countdown has not been written
+    // yet, and the fill has not even presented its first read.
     logic        sh_gate_known;
     logic [31:0] sh_gate_left;
     always_comb begin
-        if (fill_start_now && (str_w_slot == sh_w_alloc_q)) begin
+        if (fill_decide_now && (str_w_slot == sh_w_alloc_q)) begin
             sh_gate_known = 1'b1;
-            sh_gate_left  = FILL_LEN_W;
+            sh_gate_left  = FILL_LEN_W + 32'd1;
         end else begin
             sh_gate_known = sh_filling_q[str_w_slot];
             sh_gate_left  = {{(32-CNT_W){1'b0}}, sh_left_q[str_w_slot]};
@@ -198,23 +226,19 @@ module tensor_stage_sva #(
     end
 
     // ---- the read-out latency shadow ---------------------------------------
-    logic sh_w_en1_q;
-    logic sh_w_en2_q;
-    logic sh_a_en1_q;
-    logic sh_a_en2_q;
-    logic sh_burst_q;
+    // Three stages: INDEX CAPTURE, SELECT, MUX. An index driven at X puts its
+    // row on the port during X + RD_LEAD.
+    logic [RD_LEAD-1:0] sh_w_en_q;
+    logic [RD_LEAD-1:0] sh_a_en_q;
+    logic               sh_burst_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            sh_w_en1_q <= 1'b0;
-            sh_w_en2_q <= 1'b0;
-            sh_a_en1_q <= 1'b0;
-            sh_a_en2_q <= 1'b0;
+            sh_w_en_q  <= '0;
+            sh_a_en_q  <= '0;
             sh_burst_q <= 1'b0;
         end else if (tick) begin
-            sh_w_en1_q <= w_rd_en;
-            sh_w_en2_q <= sh_w_en1_q;
-            sh_a_en1_q <= a_rd_en;
-            sh_a_en2_q <= sh_a_en1_q;
+            sh_w_en_q  <= {sh_w_en_q[RD_LEAD-2:0], w_rd_en};
+            sh_a_en_q  <= {sh_a_en_q[RD_LEAD-2:0], a_rd_en};
             sh_burst_q <= burst_now;
         end
     end
@@ -272,11 +296,13 @@ module tensor_stage_sva #(
     p_gate_open_when_resident: assert property (@(posedge clk) disable iff (!rst_n)
         (str_valid && str_uses_slot && sh_gate_known &&
          (sh_gate_left == 32'd0)) |-> str_ready);
-    // The lookahead leads the gate by exactly two cycles — no sooner (the
-    // sequencer could not honor it) and no later (the array would lose a beat).
-    p_lookahead_leads_by_two: assert property (@(posedge clk) disable iff (!rst_n)
+    // The lookahead leads the gate by exactly RD_LEAD cycles — no sooner (the
+    // sequencer could not honor it) and no later (the array would lose a beat)
+    // — with the clamp at the fill's first read, which is what keeps the
+    // admission cone out of the sequencer's start decision.
+    p_lookahead_leads_by_rd_lead: assert property (@(posedge clk) disable iff (!rst_n)
         (str_valid && str_uses_slot && sh_gate_known) |->
-            (str_ready_next3 == (sh_gate_left <= 32'd2)));
+            (str_ready_next3 == (sh_gate_left <= LOOK_LEFT_W)));
     // An op that uses no slot has no start gate at all.
     p_no_slot_no_gate: assert property (@(posedge clk) disable iff (!rst_n)
         (str_valid && !str_uses_slot) |-> (str_ready && str_ready_next3));
@@ -305,11 +331,11 @@ module tensor_stage_sva #(
     // A fill in progress must keep the request asserted, or the grant it is
     // reading under could be released beneath it.
     p_request_while_filling: assert property (@(posedge clk) disable iff (!rst_n)
-        sh_active_q |-> smem_req);
+        sh_run |-> smem_req);
     // A TMMA is admitted only with the grant COMMITTED (the header's taken-when
     // rule); TMEMLD and TMEMZ are admitted without it.
     p_tmma_admit_needs_grant: assert property (@(posedge clk) disable iff (!rst_n)
-        fill_start_now |-> smem_owned_q);
+        fill_decide_now |-> smem_owned_q);
 
     // ---- the admit stream ---------------------------------------------------
     a_no_take_while_inflight_full: assert property (@(posedge clk) disable iff (!rst_n)
@@ -321,9 +347,9 @@ module tensor_stage_sva #(
 
     // ---- read-out latency ---------------------------------------------------
     p_w_rd_latency: assert property (@(posedge clk) disable iff (!rst_n)
-        w_rd_valid_q == sh_w_en2_q);
+        w_rd_valid_q == sh_w_en_q[RD_LEAD-1]);
     p_a_rd_latency: assert property (@(posedge clk) disable iff (!rst_n)
-        a_rd_valid_q == sh_a_en2_q);
+        a_rd_valid_q == sh_a_en_q[RD_LEAD-1]);
     p_burst_data_valid: assert property (@(posedge clk) disable iff (!rst_n)
         burst_data_valid_q == sh_burst_q);
 
@@ -346,9 +372,11 @@ module tensor_stage_sva #(
                                    str_ready_next3}));
 
     // ---- reachability covers -------------------------------------------------
-    c_fill: cover property (@(posedge clk) disable iff (!rst_n) fill_start_now);
+    c_fill: cover property (@(posedge clk) disable iff (!rst_n) fill_decide_now);
+    // Back-to-back fills: the next decision lands on the cycle the fill in
+    // progress presents its LAST read, so the two overlap by exactly one cycle.
     c_back_to_back_fills: cover property (@(posedge clk) disable iff (!rst_n)
-        fill_start_now && $past(sh_run));
+        fill_decide_now && sh_run);
     c_burst: cover property (@(posedge clk) disable iff (!rst_n) burst_now);
     // The grant genuinely contended for, rather than always free.
     c_request_denied: cover property (@(posedge clk) disable iff (!rst_n)

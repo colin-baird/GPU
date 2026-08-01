@@ -3,15 +3,15 @@
 // land on, the overwrite drive a move makes, the serialized completion stream,
 // and the spec section 4.3 two-cycles-ahead drain-read parity status.
 //
-// WRITTEN FROM THE CONTRACT, NOT THE RTL. The unit carries its schedule in a
-// 34-deep lead shift register, a 13-bit sweep counter and two carry registers;
+// WRITTEN FROM THE CONTRACT, NOT THE RTL. The unit carries its schedule in an
+// L-deep lead shift register, a 13-bit sweep counter and two carry registers;
 // this model carries the same schedule as a MAP FROM CYCLE NUMBER TO EVENT,
 // built the moment a descriptor is seen, out of the offsets the module header
 // and spec section 4.6.1 state:
 //
 //   op      descriptor P   accumulate drive          write presented   done
 //   ------  -------------  ------------------------  ----------------  ------
-//   TMMA    S - 1          row i at P + 2 + i + L    drive + R         last
+//   TMMA    S - 2          row i at P + 3 + i + L    drive + R         last
 //                          (i = 0..DIM-1, sweep row                    drive
 //                           = effective_row + i)                       + R
 //   TMEMZ   S - r + 1      none                      C + 1             = the
@@ -74,18 +74,26 @@ inline const char* op_name(Op op) {
 
 inline bool is_move(Op op) { return op != Op::TMMA; }
 
+// tensor_pkg::TENSOR_RD_LEAD. It belongs to tensor_seq -- it is what fixes
+// where a TMMA's and a TMEMZ's descriptor ride relative to their start cycles
+// -- and appears here because both the descriptor cycle P = S - (RD_LEAD - 1)
+// and the schedule builder below are stated in terms of it.
+constexpr unsigned kRdLead = 3;
+
 struct Params {
     // Systolic array dimension (spec 4.6.1 tensor_array_dim), fixed at 16 in
     // v1: the accumulate run length and the back-to-back tile cadence.
     unsigned dim = 16;
-    // tensor_pkg::TENSOR_ARRAY_LAT -- L, the in-array latency.
-    unsigned array_lat = 35;
+    // tensor_pkg::TENSOR_ARRAY_LAT -- L, the in-array latency measured at the
+    // array's PORT: 2*DIM hops + the 3-stage MAC pipe + the beat-bus input
+    // register.
+    unsigned array_lat = 36;
     // tensor_pkg::TMEM_RMW_PIPE -- R, the accumulate read-modify-write depth.
     unsigned rmw = 3;
     // tensor_pkg::TENSOR_TMMA_LAT -- the completion offset from a tile's start
     // cycle S. Carried separately from the drive offsets above precisely so the
     // two derivations can be cross-checked rather than sharing an arithmetic.
-    unsigned tmma_lat = 54;
+    unsigned tmma_lat = 55;
     // Spec 4.3's issue-to-execute distance: a TMEMRD reads TMEM two REGISTERED
     // forward edges after issue, so the scheduler needs the parity of the
     // accumulate read TWO cycles from now.
@@ -303,11 +311,17 @@ class Model {
     };
 
     void schedule_tmma(uint64_t p, uint32_t eff, bool hi, size_t arrival) {
-        // THE DRIVE SCHEDULE. The array exits output row i at P + 2 + i + L and
-        // the old value's read address is presented on that exit cycle, which is
-        // exactly the cycle tensor_mem's accumulate port must be driven.
+        // THE DRIVE SCHEDULE. The array exits output row i at
+        // P + (1 + parity_lookahead) + i + L and the old value's read address
+        // is presented on that exit cycle, which is exactly the cycle
+        // tensor_mem's accumulate port must be driven. The constant offset is
+        // the lead pipe's own arm-to-walk cycle plus the two lookahead
+        // registers that carry the walk to the port -- and with a TMMA's
+        // P = S - (RD_LEAD - 1) it reduces to the RD_LEAD-invariant identity
+        // "row i is read at S + 1 + i + L".
+        const uint64_t drive_offset = 1 + p_.parity_lookahead;
         for (unsigned i = 0; i < p_.dim; ++i) {
-            const uint64_t cycle = p + 2 + i + p_.array_lat;
+            const uint64_t cycle = p + drive_offset + i + p_.array_lat;
             AccEvent event;
             event.sweep_row = eff + i;  // spec 2.2: the sweep is NOT re-wrapped
             event.half = hi;
@@ -322,13 +336,14 @@ class Model {
         }
 
         // THE COMPLETION, from the drive schedule: R cycles after the last beat.
-        const uint64_t last_beat = p + 2 + (p_.dim - 1) + p_.array_lat;
+        const uint64_t last_beat =
+            p + drive_offset + (p_.dim - 1) + p_.array_lat;
         add_done(last_beat + p_.rmw, arrival);
 
         // THE SIM-MIRROR READ WINDOW, derived the other way round: from the op's
-        // start cycle S = P + 1 and the pinned completion offset. Two
+        // start cycle S = P + RD_LEAD - 1 and the pinned completion offset. Two
         // derivations of one window, required to agree.
-        const uint64_t completion = p + 1 + p_.tmma_lat;
+        const uint64_t completion = p + (kRdLead - 1) + p_.tmma_lat;
         if (completion != last_beat + p_.rmw) {
             throw ModelError(
                 "the drive schedule and TENSOR_TMMA_LAT disagree about a tile's "
@@ -351,8 +366,9 @@ class Model {
         }
 
         // The queue entry a TMMA occupies: from its descriptor cycle to the
-        // cycle its walk is armed (module header's DESC_DEPTH sizing note).
-        occupy(p, p + p_.array_lat - 1);
+        // cycle its walk is armed at P + L (module header's DESC_DEPTH sizing
+        // note).
+        occupy(p, p + p_.array_lat);
     }
 
     void add_done(uint64_t cycle, size_t arrival) {
@@ -405,7 +421,7 @@ class Model {
 //
 // tensor_seq's contract (its module header's DESCRIPTOR HANDOFF section) fixes
 // where each class's descriptor rides relative to its start cycle S:
-//     TMMA    P = S - 1
+//     TMMA    P = S - (TENSOR_RD_LEAD - 1)
 //     TMEMLD  P = S + 1 = C
 //     TMEMZ   P = S - r + 1, r the residual commit lead in [0, TENSOR_RD_LEAD]
 // and spec section 4.6.1's pipeline order fixes S itself: a TMMA after a TMMA
@@ -465,11 +481,6 @@ inline std::map<uint64_t, DescPulse> descriptor_stream(
     return stream;
 }
 
-// tensor_pkg::TENSOR_RD_LEAD. It belongs to tensor_seq — it is what fixes where
-// a TMEMZ's descriptor rides relative to its start — and appears here only
-// because the scheduler below emits tensor_seq's descriptor stream.
-constexpr unsigned kRdLead = 2;
-
 // ---------------------------------------------------------------------------
 // The schedule builder
 //
@@ -506,12 +517,18 @@ class Schedule {
             entry.start = start;
             entry.completion =
                 op == Op::TMMA ? start + p_.tmma_lat : start + 1;
-            // tensor_seq's DESCRIPTOR HANDOFF: P = S - 1 for a TMMA, P = C for
-            // a TMEMLD, P = C - r for a TMEMZ.
+            // tensor_seq's DESCRIPTOR HANDOFF: P = S - (RD_LEAD - 1) for a
+            // TMMA, P = C for a TMEMLD, P = C - r for a TMEMZ.
             unsigned residual = 0;
             uint64_t desc = 0;
             if (op == Op::TMMA) {
-                desc = entry.start - 1;
+                if (entry.start < kRdLead - 1) {
+                    throw ModelError(
+                        "a tile starts before its own descriptor lead -- a TMMA "
+                        "publishes at P = S - (RD_LEAD - 1), so the schedule's "
+                        "first start cannot precede that");
+                }
+                desc = entry.start - (kRdLead - 1);
             } else if (op == Op::TMEMLD) {
                 desc = entry.completion;
             } else {
@@ -559,7 +576,7 @@ class Schedule {
     // armed, a move's when its overwrite is driven (module header, ONE QUEUE,
     // ONE CURSOR).
     uint64_t consume_cycle(const ScheduledOp& op) const {
-        return op.op == Op::TMMA ? op.desc + p_.array_lat - 1 : op.completion;
+        return op.op == Op::TMMA ? op.desc + p_.array_lat : op.completion;
     }
 
     // The single cursor serves both consumption points because they are already

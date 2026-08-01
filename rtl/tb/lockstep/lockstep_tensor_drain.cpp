@@ -162,11 +162,13 @@ std::vector<ScheduledOp> generate_schedule(const Scenario& scenario,
                                            const Params& p, uint32_t seed) {
     std::mt19937 rng(seed);
     std::uniform_int_distribution<unsigned> pct(0, 99);
-    // The first op starts at cycle 1, so its descriptor rides logical cycle 0
-    // and the unit holds live state from the very first cycle. An idle prologue
-    // would make the harness's FREEZE_SKEW mutation land where an extra tick is
-    // genuinely a no-op, and the gate would report nothing.
-    tensor_drain_tb::Schedule schedule(p, /*first_start=*/1);
+    // The first op starts as early as a TMMA's descriptor lead allows -- at
+    // S = RD_LEAD - 1, so its descriptor rides logical cycle 0 and the unit
+    // holds live state from the very first cycle. An idle prologue would make
+    // the harness's FREEZE_SKEW mutation land where an extra tick is genuinely
+    // a no-op, and the gate would report nothing.
+    tensor_drain_tb::Schedule schedule(
+        p, /*first_start=*/tensor_drain_tb::kRdLead - 1);
     for (size_t i = 0; i < scenario.ops; i++) {
         const unsigned band = pct(rng);
         uint32_t row = 0;

@@ -23,6 +23,14 @@ namespace rtl_replay {
 // Machine geometry from the CONFIG header line. Every derived constant a
 // replay needs (weight-stream start offsets, RMW alignment, bank-row width)
 // comes from here -- the harness hardcodes no geometry.
+// The beat-bus input register at the systolic array's own edge
+// (tensor_pkg::TENSOR_ARRAY_IN_STAGE): one flop stage on each operand bus, so
+// an activation row presented AT THE PORT exits one cycle later than the bare
+// hop-plus-MAC arithmetic would say. It is a term of the in-array latency, not
+// a correction applied on top of one. A capture may state it explicitly on the
+// CONFIG line; when it does not, this is the value the schema pins.
+constexpr uint32_t kTensorArrayInStage = 1;
+
 struct TraceConfig {
     uint32_t array_dim = 0;
     uint32_t mac_pipeline_depth = 0;
@@ -30,14 +38,22 @@ struct TraceConfig {
     uint32_t tensor_fifo_depth = 0;
     uint32_t shared_mem_banks = 0;
     uint32_t num_warps = 0;
+    uint32_t array_in_stage = kTensorArrayInStage;
+
+    // In-array latency L, measured at the array's PORT: the 2*array_dim
+    // nearest-neighbor hops, the per-PE MAC pipeline, and the beat-bus input
+    // register. Mirrors TensorUnit::array_latency().
+    uint64_t array_latency() const {
+        return 2 * static_cast<uint64_t>(array_dim) + mac_pipeline_depth +
+               array_in_stage;
+    }
 
     // Cycles from a TMMA's weight-stream start S to its completion cycle C:
-    // the array_dim weight beats, the 2*array_dim nearest-neighbor hops, the
-    // per-PE MAC pipeline, and the TMEM read-modify-write pipe. Mirrors
-    // TensorUnit::tmma_completion_offset().
+    // the array_dim weight beats, the in-array latency, and the TMEM
+    // read-modify-write pipe. Mirrors TensorUnit::tmma_completion_offset().
     uint64_t tmma_completion_offset() const {
-        return static_cast<uint64_t>(array_dim) + 2 * array_dim +
-               mac_pipeline_depth + rmw_pipeline_depth;
+        return static_cast<uint64_t>(array_dim) + array_latency() +
+               rmw_pipeline_depth;
     }
 
     // Bytes one full-width aligned scratchpad bank-row read covers (spec

@@ -193,17 +193,6 @@ add_test(NAME rtl_lockstep_tensor_cluster_rd_stall_control
          COMMAND rtl_lockstep_tensor_cluster_x0 --iterations=2
                  --scenario=tmma-storm/no-stall --invert-tmemrd-gate)
 
-# The cluster's own mutation gate, on top of the four shared perturbations: the
-# documented move completion shim REMOVED, i.e. the timing model's completion
-# cycle expected instead of the cluster's. It must fail, which is what keeps the
-# divergence in tensor_drain.sv's header a pinned quantity rather than a
-# drifting one.
-add_test(NAME rtl_lockstep_tensor_cluster_mutate_no-move-shift
-         COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh
-                 $<TARGET_FILE:rtl_lockstep_tensor_cluster_x0>
-                 --iterations=1 --scenario=${RTL_LOCKSTEP_CLUSTER_GATE_SCENARIO}
-                 --mutate=no-move-shift)
-
 # The comparator's self-check. Each mutation breaks exactly one thing -- and
 # never both sides the same way -- so a harness that is actually comparing must
 # report a divergence. Without these, a comparator that checked nothing would

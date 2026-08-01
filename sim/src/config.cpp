@@ -79,6 +79,18 @@ void SimConfig::validate() const {
         // modellable machine.
         throw std::invalid_argument("tensor_mac_pipeline_depth must be <= 64");
     }
+    if (tensor_array_input_stage_depth > 64) {
+        // Same sanity bound, same reason: the array's beat-bus input stage is
+        // a rigid feed-forward shift on the completion cycle (spec sec 4.6.1).
+        throw std::invalid_argument(
+            "tensor_array_input_stage_depth must be <= 64");
+    }
+    if (tensor_stage_readout_depth < 1 || tensor_stage_readout_depth > 64) {
+        // A read-out of depth 0 would be a combinational buffer read, which no
+        // synchronous read port can be; 64 is the same typo bound as above.
+        throw std::invalid_argument(
+            "tensor_stage_readout_depth must be in [1, 64]");
+    }
     if (tmem_rmw_pipeline_depth > 64) {
         // Same sanity bound, same reason: the TMEM accumulate RMW depth is a
         // rigid feed-forward shift on the completion cycle (spec sec 4.6.1),
@@ -286,6 +298,8 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "lookup_table_entries") config.lookup_table_entries = num;
         else if (key == "tensor_array_dim") config.tensor_array_dim = num;
         else if (key == "tensor_mac_pipeline_depth") config.tensor_mac_pipeline_depth = num;
+        else if (key == "tensor_array_input_stage_depth") config.tensor_array_input_stage_depth = num;
+        else if (key == "tensor_stage_readout_depth") config.tensor_stage_readout_depth = num;
         else if (key == "tmem_rmw_pipeline_depth") config.tmem_rmw_pipeline_depth = num;
         else if (key == "tmem_rows") config.tmem_rows = num;
         else if (key == "tensor_fifo_depth") config.tensor_fifo_depth = num;
@@ -381,6 +395,8 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"lookup_table_entries", &lookup_table_entries},
             {"tensor_array_dim", &tensor_array_dim},
             {"tensor_mac_pipeline_depth", &tensor_mac_pipeline_depth},
+            {"tensor_array_input_stage_depth", &tensor_array_input_stage_depth},
+            {"tensor_stage_readout_depth", &tensor_stage_readout_depth},
             {"tmem_rmw_pipeline_depth", &tmem_rmw_pipeline_depth},
             {"tmem_rows", &tmem_rows},
             {"tensor_fifo_depth", &tensor_fifo_depth},

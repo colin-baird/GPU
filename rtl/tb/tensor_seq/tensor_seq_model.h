@@ -30,8 +30,8 @@
 // the op became the head later than that, which is the clamp the module header
 // calls out: it delays the COMMIT, never the START.
 //
-// THE INDEX/DATA TABLE (module header; tensor_stage's two-cycle read-out is
-// what obliges it). For a TMMA committed at X, i.e. starting at S = X+RD_LEAD:
+// THE INDEX/DATA TABLE (module header; tensor_stage's RD_LEAD-cycle read-out
+// is what obliges it). For a TMMA committed at X, i.e. starting at S = X+RD_LEAD:
 //   W index cycles [X, X+DIM-1] carrying rows 0..DIM-1  -> beats [S, S+DIM-1]
 //   A index cycles [X+1, X+DIM]  carrying rows 0..DIM-1 -> beats [S+1, S+DIM]
 // so the activation run is the weight run delayed by exactly one, and two
@@ -72,14 +72,28 @@ struct Params {
     // Systolic array dimension (spec 4.6.1 tensor_array_dim), fixed at 16 in
     // v1: it is the beat-run length and the back-to-back TMMA cadence.
     unsigned dim = 16;
-    // tensor_stage's read-out depth, tensor_pkg::TENSOR_RD_LEAD.
-    unsigned rd_lead = 2;
+    // tensor_stage's read-out depth, tensor_pkg::TENSOR_RD_LEAD: an index
+    // driven at X is captured at X, selected at X+1, muxed at X+2 and on the
+    // port during X+3.
+    unsigned rd_lead = 3;
     // tensor_pkg::TENSOR_TMMA_LAT / TENSOR_MOVE_LAT -- completion offsets from
     // the op's start cycle. These are PACKAGE constants, derived from
     // tensor_pkg's own TENSOR_ARRAY_DIM rather than from the module's DIM
-    // parameter, so they do not move when `dim` above does.
-    unsigned tmma_lat = 54;
+    // parameter, so they do not move when `dim` above does. TMMA_LAT is
+    // DIM + TENSOR_ARRAY_LAT + TMEM_RMW_PIPE = 16 + 36 + 3.
+    unsigned tmma_lat = 55;
     unsigned move_lat = 1;
+    // tensor_stage's fixed fill length: every fill fetches both tiles, so it is
+    // 2 * (tile bytes / bank-row bytes) aligned bank-row reads, always. Not a
+    // port of this unit -- it appears here because the residency a scenario
+    // declares for a tile behind a TMEMLD burst is derived from it.
+    unsigned fill_reads = 4;
+
+    // The fill read index from which the slot is resident within rd_lead
+    // cycles, clamped at the fill's first read (tensor_stage's lookahead).
+    unsigned lead_index() const {
+        return fill_reads > rd_lead ? fill_reads - rd_lead : 0u;
+    }
 };
 
 // What the harness presents to the unit for one cycle.
@@ -426,7 +440,7 @@ class Model {
                    << in.str_w_slot << "/" << in.str_a_slot;
                 throw ModelError(os.str());
             }
-            if (view_ready_next2_ && !in.str_ready_next3) {
+            if (view_ready_next_ && !in.str_ready_next3) {
                 throw ModelError(
                     "str_ready_next3 retracted while its op waited at the head "
                     "-- residency does not un-happen");
@@ -439,7 +453,7 @@ class Model {
         view_cmd_ = in.str_cmd;
         view_w_slot_ = in.str_w_slot;
         view_a_slot_ = in.str_a_slot;
-        view_ready_next2_ = in.str_ready_next3;
+        view_ready_next_ = in.str_ready_next3;
         view_taken_ = taken;
     }
 
@@ -472,7 +486,7 @@ class Model {
     Cmd view_cmd_;
     unsigned view_w_slot_ = 0;
     unsigned view_a_slot_ = 0;
-    bool view_ready_next2_ = false;
+    bool view_ready_next_ = false;
     bool view_taken_ = false;
 };
 

@@ -67,6 +67,14 @@ constexpr uint32_t WARP_MAX = 8;
 constexpr uint32_t ROW_LIMIT = 1u << 12;
 constexpr uint32_t ADDR_LIMIT = 1u << 15;
 constexpr unsigned DIM = gpu_sim::TENSOR_ARRAY_DIM;
+// tensor_pkg::TENSOR_RD_LEAD -- the read-out depth: an index driven at cycle X
+// puts its 128-bit logical tile row on the port during X + RD_LEAD.
+constexpr uint64_t RD_LEAD = 3;
+// A move's row write is PRESENTED two cycles after its single execute cycle S
+// (spec 4.6.1's move timing): S+1 drives tensor_mem's depth-1 overwrite port
+// and S+2 presents the write, which is the cycle the capture's COMPLETION
+// record names.
+constexpr uint64_t MOVE_COMPLETION = 2;
 
 // The geometry the DUT is BUILT at (rtl/tb/replay/CMakeLists.txt builds it at
 // the shipped defaults), taken from the sim's config defaults so the two
@@ -283,10 +291,12 @@ int main(int argc, char** argv) {
         Driven entry;
         entry.available = accept.cycle + 1;
         // A TMMA's start is its weight-stream start; an overwrite op's is its
-        // single execute cycle, one before the row write the uniform completion
-        // rule puts its completion on.
-        entry.start = op.type == TraceOpType::TMMA ? op.weight_start
-                                                   : op.completion_cycle - 1;
+        // single execute cycle, MOVE_COMPLETION before the row write the uniform
+        // completion rule puts its completion on (S+1 drives tensor_mem's
+        // overwrite port, S+2 presents the write).
+        entry.start = op.type == TraceOpType::TMMA
+                          ? op.weight_start
+                          : op.completion_cycle - MOVE_COMPLETION;
         entry.packed = pack_cmd(op_code(op.type), op.warp, op.effective_row,
                                 op.tmma_hi, op.a_base, op.b_base);
         entry.type = op.type;
@@ -383,15 +393,17 @@ int main(int argc, char** argv) {
 
     // ---- the read-out index schedule ---------------------------------------
     //
-    // The two-cycle read-out obliges the sequencer to lead: weight beat r of a
-    // tile starting at S is indexed at S+r-2 and activation beat i at S+i-1.
+    // The RD_LEAD-deep read-out obliges the sequencer to lead: weight beat r of
+    // a tile starting at S is indexed at S+r-RD_LEAD and activation beat i at
+    // S+i-RD_LEAD+1.
     std::map<uint64_t, IndexDrive> index_at;
     for (size_t i = 0; i < driven.size(); i++) {
         if (driven[i].type != TraceOpType::TMMA) continue;
         const uint64_t S = driven[i].start;
-        if (S < trace.anchor_logical + 2) continue;  // its lead precedes the anchor
+        // Its lead precedes the anchor.
+        if (S < trace.anchor_logical + RD_LEAD) continue;
         for (unsigned r = 0; r < DIM; r++) {
-            IndexDrive& slot = index_at[S + r - 2];
+            IndexDrive& slot = index_at[S + r - RD_LEAD];
             if (slot.w_en) {
                 std::cerr << "replay_tensor_stage: two weight runs want the "
                              "same index cycle -- the capture's starts are "
@@ -403,7 +415,7 @@ int main(int argc, char** argv) {
             slot.w_op = i;
         }
         for (unsigned k = 0; k < DIM; k++) {
-            IndexDrive& slot = index_at[S + k - 1];
+            IndexDrive& slot = index_at[S + k - RD_LEAD + 1];
             if (slot.a_en) {
                 std::cerr << "replay_tensor_stage: two activation runs want the "
                              "same index cycle\n";
@@ -612,9 +624,9 @@ int main(int argc, char** argv) {
         }
 
         // ---- the read-out, against the operand oracle ---------------------
-        // A row indexed at X is on the port during X+2, i.e. held here once
-        // cycle X+1 has been driven.
-        const auto indexed = index_at.find(logical - 1);
+        // A row indexed at X is on the port during X + RD_LEAD, i.e. held here
+        // once cycle X + RD_LEAD - 1 has been driven.
+        const auto indexed = index_at.find(logical - (RD_LEAD - 1));
         if (indexed != index_at.end()) {
             if (indexed->second.w_en) {
                 if (!now.w_valid) {

@@ -8,7 +8,7 @@
 // rather than as the unit's lead pipe and sweep counter — and, on top of that,
 // the schedule scenarios pin an EXPLICIT expected cycle set computed here from
 // the module header's drive table and spec section 4.6.1's arithmetic alone:
-// the accumulate beat at S + 36 + i, the S + 54 tile completion, the 16-cycle
+// the accumulate beat at S + 37 + i, the S + 55 tile completion, the 16-cycle
 // back-to-back cadence, the move write driven on the sequencer's completion
 // cycle, and the two-cycles-ahead parity status of spec section 4.3. Nothing
 // here is derived from the DUT's observed behavior or from the C++ timing
@@ -346,7 +346,9 @@ class Tb {
 
 // The accumulate drive spec section 4.6.1's schedule puts a tile's output rows
 // on: output row i of a tile whose descriptor rides P is driven at
-// P + 2 + i + TENSOR_ARRAY_LAT carrying the TRUE sweep row effective_row + i.
+// P + 1 + parity_lookahead + i + TENSOR_ARRAY_LAT carrying the TRUE sweep row
+// effective_row + i -- the lead pipe's arm-to-walk cycle plus the two lookahead
+// registers that carry the walk to the port.
 struct AccExpect {
     struct Beat {
         uint32_t sweep = 0;
@@ -357,7 +359,8 @@ struct AccExpect {
 
     void add_tile(const Params& p, uint64_t desc, uint32_t row, bool hi) {
         for (unsigned i = 0; i < p.dim; i++) {
-            const uint64_t cycle = desc + 2 + i + p.array_lat;
+            const uint64_t cycle =
+                desc + 1 + p.parity_lookahead + i + p.array_lat;
             if (beats.count(cycle) != 0) {
                 FAIL("two accumulate runs want cycle "
                      << cycle << " -- consecutive runs abut, they never overlap");
@@ -476,7 +479,9 @@ void check_parity_two_ahead(const Tb<Dut>& tb) {
 inline std::vector<ScheduledOp> random_schedule(const Params& p, uint32_t seed,
                                                 unsigned ops) {
     Rng rng(seed);
-    Schedule schedule(p, /*first_start=*/1 + rng.below(8));
+    // The first start is kept at or past the TMMA descriptor lead so a
+    // leading tile's P = S - (RD_LEAD - 1) stays non-negative.
+    Schedule schedule(p, /*first_start=*/kRdLead + rng.below(8));
     for (unsigned i = 0; i < ops; i++) {
         const unsigned pick = rng.below(100);
         const unsigned band = rng.below(100);
@@ -518,9 +523,10 @@ void scenario_reset(const Params& p) {
 }
 
 // THE DRAIN WALK, as an explicit cycle set. One TMMA whose descriptor rides
-// P = S - 1: the accumulate drive for row i lands at exactly S + 36 + i
-// carrying effective_row + i, `last` fires on i = DIM-1 and nowhere else, the
-// completion is at S + 54, and the parity status leads the drive by two.
+// P = S - (RD_LEAD - 1): the accumulate drive for row i lands at exactly
+// S + 37 + i carrying effective_row + i, `last` fires on i = DIM-1 and nowhere
+// else, the completion is at S + 55, and the parity status leads the drive by
+// two.
 // Everything outside those windows is asserted EMPTY over the whole run, which
 // is the negative space a "the beat eventually arrived" check would miss.
 template <class Dut>
@@ -848,8 +854,8 @@ void scenario_parity_seam(const Params& p) {
     // The seam, named: the status cycle of the first tile's last read and of
     // the second tile's first read are adjacent and carry the same parity.
     const uint64_t seam =
-        schedule.ops()[0].desc + 2 + (p.dim - 1) + p.array_lat -
-        p.parity_lookahead;
+        schedule.ops()[0].desc + 1 + p.parity_lookahead + (p.dim - 1) +
+        p.array_lat - p.parity_lookahead;
     const std::vector<Obs>& trace = tb.trace();
     REQUIRE(trace.at(seam).parity_valid);
     REQUIRE(trace.at(seam + 1).parity_valid);

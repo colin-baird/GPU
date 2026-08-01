@@ -54,10 +54,12 @@ using rtl_replay::Tile32;
 using rtl_replay::Tile8;
 
 constexpr int DIM = static_cast<int>(gpu_sim::TENSOR_ARRAY_DIM);
-// tensor_pe.sv's 3-stage MAC pipeline; LAT is activation-row entry to
-// output-row commit (tensor_array.sv's header).
+// tensor_pe.sv's 3-stage MAC pipeline and the beat-bus input register at the
+// array's own edge; LAT is activation-row entry AT THE PORT to output-row
+// commit (tensor_array.sv's header).
 constexpr int MAC_PIPE = 3;
-constexpr int LAT = 2 * DIM + MAC_PIPE;
+constexpr int IN_STAGE = 1;
+constexpr int LAT = 2 * DIM + MAC_PIPE + IN_STAGE;
 
 using Row8 = std::array<int8_t, gpu_sim::TENSOR_ARRAY_DIM>;
 

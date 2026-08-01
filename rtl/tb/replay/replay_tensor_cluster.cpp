@@ -42,49 +42,12 @@
 //     status cycles as `write.cycle - R - 2` is a change of observation point
 //     across a documented pipeline, not a timing claim of its own.
 //
-//   * kMoveCompletionShift (= 1). This one IS a disagreement, and it is
-//     deliberate: tensor_drain.sv's header records it under "THE MOVE WRITE
-//     PATH, AND A PHYSICAL-CONSTRAINT DIVERGENCE (+1 CYCLE)". tensor_mem's
-//     overwrite port is depth 1, so a write present at C would have to be
-//     driven at C-1, and neither move class can be — a TMEMLD's burst return
-//     only lands at C, and a TMEMZ with a zero residual commit lead is first
-//     heard of at C. The cluster therefore presents a move's row write at C+1
-//     and fires its completion there, where the timing model that produced this
-//     capture puts both at C. The shim below is that one cycle, carried as its
-//     own named constant exactly as replay_tensor_drain carries it, so that
-//     removing it (--mutate=no-move-shift) is a one-line experiment and a
-//     registered mutation gate rather than an archaeology exercise.
-//
-//     The shim moves the COMPLETION PULSE and nothing else. A move's successor
-//     chains on the sequencer's completion, not on the drain's retirement, so
-//     D2 shifts no start cycle and no accumulate window.
-//
-//   * kArrayInStage (= 1), divergence D3 (tensor_array.sv, "THE BEAT-BUS INPUT
-//     REGISTER"). One flop stage on each operand bus at the array's edge, so a
-//     tile completes at S+55 where the model puts it at S+54. Unlike D2 this
-//     one is NOT a constant offset against the capture, and the difference
-//     matters: the orchestrator's ops CHAIN, so a completion-chained op inherits
-//     its predecessor's whole accumulated offset and a tile adds another term on
-//     top, while a cadence-chained tile run inherits nothing. replay_schedule.h
-//     carries the propagation and the measured corpus behaviour; every
-//     expectation here that derives from a completion — the completion port, and
-//     the §4.3 parity status through each tile's accumulate window — is taken
-//     from op.rtl_completion_cycle rather than from the capture's own cycle.
-//
-// WHAT D3 COSTS THIS REPLAY, STATED PLAINLY. The SCRATCHPAD side is still
-// compared against the capture's own cycles, and on a capture whose ops chain it
-// no longer matches: a staging fill is slot-limited behind a tile stream, so a
-// shifted tile start drags the fill behind it. That offset is not computable
-// from the capture — recovering it would mean re-implementing tensor_stage's
-// slot scheduler in the harness, which would leave the harness agreeing with
-// itself rather than with the DUT. The read ADDRESS sequence is untouched by D3
-// (measured: identical, read for read, on every shipped capture), so what is
-// lost is the cycle claim alone, and only on the fill path. The exact-cycle
-// scratchpad claim still stands at unit scope in replay_tensor_stage, which
-// drives its own start cycles and is therefore D3-blind. Restoring it here needs
-// the corpus re-captured from a model carrying the input stage — a sim change,
-// deliberately not made here (rtl/CLAUDE.md rule 1: an intentional cycle-level
-// deviation is a user decision).
+// Every other cycle below is the capture's own, verbatim: a move's TMEM row
+// write presents at C+1 and its completion fires there because tensor_mem's
+// overwrite port is depth 1 and the drive lands on the sequencer's completion
+// cycle (tensor_drain.sv, "THE MOVE WRITE PATH"), which is what the capture
+// records — so the completion port is compared against the recorded cycle and
+// nothing is carried on top of it.
 //
 // WHAT THE CAPTURE DOES NOT RECORD, AND HOW IT IS RECONSTRUCTED.
 //   * `smem_port_busy_q` is a SharedMemoryUnit output; the trace has no field
@@ -157,20 +120,6 @@ constexpr int kRdLatency = 2;
 // The §4.3 occupancy counter's width: tensor_cmd_fe's pushes_q is
 // $clog2(DEPTH+1)+1 bits and free-running, so it WRAPS.
 constexpr uint64_t kPushesModulus = 1ull << 9;
-
-// ===========================================================================
-// THE DOCUMENTED DIVERGENCE, AS AN EXPLICIT SHIM.
-//
-// tensor_drain.sv's header, "THE MOVE WRITE PATH, AND A PHYSICAL-CONSTRAINT
-// DIVERGENCE (+1 CYCLE)": a move's TMEM write is PRESENTED at C + 1 and its
-// completion fires there, where the timing model that produced this capture
-// puts both at C. Every move COMPLETION record is therefore compared one cycle
-// later than the capture states it. Setting the shim to zero
-// (--mutate=no-move-shift) restores the timing model's cycle and MUST fail,
-// which is what pins the divergence as a known quantity rather than letting it
-// drift.
-// ===========================================================================
-uint64_t g_move_completion_shift = 1;
 
 uint32_t op_code(TraceOpType type) {
     switch (type) {
@@ -307,41 +256,24 @@ struct Dut {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
-    // --mutate=no-move-shift is this replay's own gate and is not one of the
-    // shared perturbations, so it is stripped before the common parser sees it.
-    bool drop_move_shift = false;
-    std::vector<char*> forwarded;
-    forwarded.reserve(static_cast<size_t>(argc));
-    for (int i = 0; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--mutate=no-move-shift") == 0) {
-            drop_move_shift = true;
-            continue;
-        }
-        forwarded.push_back(argv[i]);
-    }
-
     ReplayOptions options;
     BoundaryTrace trace;
     std::vector<ReplayOp> ops;
     try {
         options = parse_replay_options(
-            static_cast<int>(forwarded.size()), forwarded.data(),
+            argc, argv,
             "replay_tensor_cluster: dispatches a captured TENSOR workload "
             "trace's op stream into rtl/core/tensor_core_cluster.sv at the "
             "cluster's outer edges, serves its scratchpad reads from the seeded "
             "operand generator, and requires its whole SMEM stream, its "
             "completion stream, its spec 4.3 parity status and its final TMEM "
-            "image to reproduce the capture and the functional oracle exactly. "
-            "Adds --mutate=no-move-shift, which removes the documented move "
-            "completion shim and must fail.");
+            "image to reproduce the capture and the functional oracle exactly.");
         trace = parse_boundary_trace(options.trace_path);
         ops = build_replay_ops(trace, options.seed, options.max_records);
     } catch (const std::exception& error) {
         std::cerr << "replay_tensor_cluster: " << error.what() << "\n";
         return 2;
     }
-
-    if (drop_move_shift) g_move_completion_shift = 0;
 
     if (options.max_records != 0) {
         std::cerr << "replay_tensor_cluster: --max-records cannot be honored at "
@@ -470,25 +402,17 @@ int main(int argc, char** argv) {
         if (!held && expect_acquire.count(cycle) == 0) port_busy.insert(cycle);
     }
 
-    // ---- the completion stream, through both divergences --------------------
+    // ---- the completion stream ----------------------------------------------
     //
-    // D3 first: op.rtl_completion_cycle is the capture's own completion walked
-    // through the input-stage term along this op's chain (replay_schedule.h).
-    // D2 second, and only for a move: its completion PULSE fires one cycle
-    // after the sequencer's completion, because tensor_mem's overwrite port is
-    // depth 1. The two are applied separately and counted separately so that
-    // neither can absorb a drift in the other.
+    // The capture's own cycle, for every class. A TMMA retires when its last
+    // accumulate write is presented and a move when its overwrite write is;
+    // both are exactly what the COMPLETION records name.
     std::map<uint64_t, ExpectComp> expect_comp;
-    uint64_t shifted_completions = 0;
-    uint64_t max_rtl_shift = 0;
+    uint64_t move_completions = 0;
     for (size_t i = 0; i < ops.size(); i++) {
         const ReplayOp& op = ops[i];
-        const uint64_t cycle =
-            op.type == TraceOpType::TMMA
-                ? op.rtl_completion_cycle
-                : op.rtl_completion_cycle + g_move_completion_shift;
-        if (op.type != TraceOpType::TMMA) ++shifted_completions;
-        max_rtl_shift = std::max(max_rtl_shift, op.rtl_shift);
+        const uint64_t cycle = op.completion_cycle;
+        if (op.type != TraceOpType::TMMA) ++move_completions;
         ExpectComp expect;
         expect.warp = op.warp;
         expect.op = op_code(op.type);
@@ -509,16 +433,13 @@ int main(int argc, char** argv) {
     // refuses any that are not), so the row's own low bit is the true sweep
     // parity here.
     //
-    // The window is taken from the CLUSTER's completion cycle, not the
-    // capture's: a tile's DIM presented writes end on its completion, so a tile
-    // whose completion D3 moved moves its whole accumulate window -- and its
-    // whole parity-status run -- with it. The rows are the capture's untouched;
-    // D3 shifts cycles, never addresses.
+    // The window is the capture's: a tile's DIM presented writes end on its
+    // completion cycle.
     std::map<uint64_t, bool> expect_parity;
     for (const ReplayOp& op : ops) {
         if (op.type != TraceOpType::TMMA) continue;
         for (uint64_t k = 0; k < DIM; k++) {
-            const uint64_t write = op.rtl_completion_cycle - (DIM - 1) + k;
+            const uint64_t write = op.completion_cycle - (DIM - 1) + k;
             const uint32_t row = op.effective_row + static_cast<uint32_t>(k);
             if (write < kAccWritePipe + kParityLookahead) continue;
             const uint64_t status = write - kAccWritePipe - kParityLookahead;
@@ -586,9 +507,7 @@ int main(int argc, char** argv) {
     // ---- the mutation gates --------------------------------------------------
     //
     // Both are applied to the DRIVE side only, after the expectations are fixed,
-    // so a correct DUT must report a divergence. (--mutate=no-move-shift is the
-    // exception by design: it perturbs the EXPECTATION, because what it tests is
-    // that the documented divergence is real.)
+    // so a correct DUT must report a divergence.
     //
     // OPERAND_BIT corrupts the SCRATCHPAD BYTES one weight tile is served,
     // leaving every address and every cycle alone. Nothing but the final TMEM
@@ -662,37 +581,9 @@ int main(int argc, char** argv) {
                             trace.stalls);
     const uint64_t real_end = timebase.real_end_for(last_logical);
 
-    // A scratchpad-side divergence on a capture whose ops chain has one likely
-    // cause and it is not the cluster: the staging fill is slot-limited behind a
-    // tile stream, so a tile whose START D3 moved moves the fill behind it too.
-    // The completion side is propagated exactly (replay_schedule.h) but the fill
-    // side cannot be, short of re-implementing tensor_stage's slot scheduler
-    // inside this harness -- which would leave the harness agreeing with itself.
-    // Saying so at the point of failure keeps the finding from being re-derived.
-    const auto smem_drift_note = [&]() {
-        if (max_rtl_shift == 0) return;
-        std::cout << "NOTE tensor_cluster the scratchpad stream diverged on a "
-                     "capture whose propagated D3 offset reaches "
-                  << max_rtl_shift
-                  << " cycles. The read ADDRESS sequence is unaffected by D3 -- "
-                     "only the cycles are -- so this is the fill schedule "
-                     "following a shifted tile start, not a wrong address. "
-                     "Restoring an exact cycle comparison here needs the capture "
-                     "re-taken from a model carrying tensor_array.sv's input "
-                     "stage; it is not a shim this harness can compute.\n";
-    };
-
-    const auto shim_line = [&]() {
-        std::cout << "SHIM tensor_cluster move_completion_shift="
-                  << g_move_completion_shift
-                  << " (tensor_drain.sv header: a move's TMEM write is presented"
-                     " at C+1 and its completion fires there, where the timing"
-                     " model puts both at C) shifted_completions="
-                  << shifted_completions
-                  << " array_in_stage=" << kArrayInStage
-                  << " (tensor_array.sv D3: propagated per op along the"
-                     " ordering chain, never added flat)"
-                  << " max_propagated_d3_shift=" << max_rtl_shift
+    const auto census_line = [&]() {
+        std::cout << "CENSUS tensor_cluster move_completions="
+                  << move_completions
                   << " reconstructed_port_busy_cycles=" << port_busy.size()
                   << "\n";
     };
@@ -743,7 +634,7 @@ int main(int argc, char** argv) {
         // dispatch port is REGISTERED forward and `stall` is COMBINATIONAL
         // backward.
         if (!dut.sample_reg().matches(held)) {
-            shim_line();
+            census_line();
             return report_divergence(
                 {real, logical, "registered output (moved before the edge)",
                  "held", "changed"});
@@ -753,8 +644,7 @@ int main(int argc, char** argv) {
             // ---- the scratchpad side, record for record ---------------------
             const bool want_req = expect_request.count(logical) != 0;
             if (comb.req != want_req) {
-                smem_drift_note();
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "smem_req",
                                           want_req ? "1" : "0",
                                           comb.req ? "1" : "0"});
@@ -762,8 +652,7 @@ int main(int argc, char** argv) {
             if (want_req) requests_seen++;
             const bool want_acq = expect_acquire.count(logical) != 0;
             if (comb.acquire != want_acq) {
-                smem_drift_note();
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "smem_acquire",
                                           want_acq ? "1" : "0",
                                           comb.acquire ? "1" : "0"});
@@ -772,8 +661,7 @@ int main(int argc, char** argv) {
             if (expect_release.count(logical) != 0) releases_seen++;
             const auto owned = owned_at.find(logical);
             if (owned != owned_at.end() && held.owned != owned->second) {
-                smem_drift_note();
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "smem_owned_q",
                                           owned->second ? "1" : "0",
                                           held.owned ? "1" : "0"});
@@ -781,16 +669,14 @@ int main(int argc, char** argv) {
             const auto read = expect_read.find(logical);
             const bool want_read = read != expect_read.end();
             if (comb.rd_en != want_read) {
-                smem_drift_note();
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "smem_rd_en",
                                           want_read ? "1" : "0",
                                           comb.rd_en ? "1" : "0"});
             }
             if (want_read) {
                 if (comb.rd_addr != read->second) {
-                    smem_drift_note();
-                    shim_line();
+                    census_line();
                     return report_divergence({real, logical, "smem_rd_addr",
                                               hex(read->second),
                                               hex(comb.rd_addr)});
@@ -802,7 +688,7 @@ int main(int argc, char** argv) {
             const auto want_comp = expect_comp.find(logical);
             const bool want_completion = want_comp != expect_comp.end();
             if (comb.comp_valid != want_completion) {
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "comp_valid",
                                           want_completion ? "1" : "0",
                                           comb.comp_valid ? "1" : "0"});
@@ -810,7 +696,7 @@ int main(int argc, char** argv) {
             if (want_completion) {
                 if (comb.comp_warp != want_comp->second.warp ||
                     comb.comp_op != want_comp->second.op) {
-                    shim_line();
+                    census_line();
                     return report_divergence(
                         {real, logical, "completion (warp/op)",
                          std::to_string(want_comp->second.warp) + "/" +
@@ -825,14 +711,14 @@ int main(int argc, char** argv) {
             const auto want_parity = expect_parity.find(logical);
             const bool want_status = want_parity != expect_parity.end();
             if (held.parity_valid != want_status) {
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "drain_parity_valid_q",
                                           want_status ? "1" : "0",
                                           held.parity_valid ? "1" : "0"});
             }
             if (want_status) {
                 if (held.parity != want_parity->second) {
-                    shim_line();
+                    census_line();
                     return report_divergence({real, logical, "drain_parity_q",
                                               want_parity->second ? "1" : "0",
                                               held.parity ? "1" : "0"});
@@ -849,20 +735,20 @@ int main(int argc, char** argv) {
             // stream is the proof the gate held.
             const uint32_t depth = trace.config.tensor_fifo_depth;
             if (held.full != (held.size == depth)) {
-                shim_line();
+                census_line();
                 return report_divergence(
                     {real, logical, "full_q (must track size_q == depth)",
                      held.size == depth ? "1" : "0", held.full ? "1" : "0"});
             }
             if (held.full && dispatch_now) {
-                shim_line();
+                census_line();
                 return report_divergence(
                     {real, logical, "disp_valid_q while full_q", "0", "1"});
             }
             const uint32_t want_pushes =
                 static_cast<uint32_t>(accepts_committed % kPushesModulus);
             if (held.pushes != want_pushes) {
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "pushes_q",
                                           std::to_string(want_pushes),
                                           std::to_string(held.pushes)});
@@ -870,7 +756,7 @@ int main(int argc, char** argv) {
             const uint32_t want_size =
                 static_cast<uint32_t>(accepts_committed - retires_committed);
             if (held.size != want_size) {
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "size_q",
                                           std::to_string(want_size),
                                           std::to_string(held.size)});
@@ -879,11 +765,11 @@ int main(int argc, char** argv) {
             // No TMEMRD is presented until the readback drain, so the port
             // arbiter has nothing to deny.
             if (comb.rd_stall) {
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "rd_stall", "0", "1"});
             }
             if (dut.core.zero_busy_q != 0) {
-                shim_line();
+                census_line();
                 return report_divergence({real, logical, "zero_busy_q", "0", "1"});
             }
         }
@@ -894,7 +780,7 @@ int main(int argc, char** argv) {
 
         if (freeze) {
             if (!now.matches(held)) {
-                shim_line();
+                census_line();
                 return report_divergence(
                     {real, logical,
                      "registered outputs (frozen cycle must hold)", "held",
@@ -928,7 +814,7 @@ int main(int argc, char** argv) {
         acquires_seen != expect_acquire.size() ||
         completions_seen != expect_comp.size() ||
         status_cycles != expect_parity.size()) {
-        shim_line();
+        census_line();
         return report_divergence(
             {real, logical,
              "event counts (reads/acquires/completions/status cycles)",
@@ -941,13 +827,13 @@ int main(int argc, char** argv) {
                  std::to_string(status_cycles)});
     }
     if (accepts_committed != driven.size()) {
-        shim_line();
+        census_line();
         return report_divergence({real, logical, "ops dispatched",
                                   std::to_string(driven.size()),
                                   std::to_string(accepts_committed)});
     }
     if (bursts_seen != expect_burst_read.size()) {
-        shim_line();
+        census_line();
         return report_divergence({real, logical, "TMEMLD burst read count",
                                   std::to_string(expect_burst_read.size()),
                                   std::to_string(bursts_seen)});
@@ -979,7 +865,7 @@ int main(int argc, char** argv) {
         dut.core.clk = 0;
         dut.core.eval();
         if (dut.core.rd_stall != 0) {
-            shim_line();
+            census_line();
             return report_divergence({real, logical, "rd_stall (quiesced drain)",
                                       "0", "1"});
         }
@@ -998,7 +884,7 @@ int main(int argc, char** argv) {
             logical++;
         }
         if (dut.core.rd_data_valid_q == 0) {
-            shim_line();
+            census_line();
             return report_divergence(
                 {real, logical,
                  "rd_data_valid_q (row " + std::to_string(row) + ")", "1", "0"});
@@ -1007,14 +893,14 @@ int main(int argc, char** argv) {
         for (int c = 0; c < COLS; c++) got[c] = dut.core.rd_data_q[c];
         const Row32 want = reference.read_row(row);
         if (got != want) {
-            shim_line();
+            census_line();
             return report_divergence(
                 {real, logical, "tmem row " + std::to_string(row),
                  hex_row(want), hex_row(got)});
         }
     }
 
-    shim_line();
+    census_line();
     std::cout << "REPLAY tensor_cluster PASS trace=" << options.trace_path
               << " ops=" << driven.size() << " smem_reads=" << reads_seen
               << " (bursts=" << bursts_seen << ") requests=" << requests_seen

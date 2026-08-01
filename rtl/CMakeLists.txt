@@ -78,6 +78,30 @@ if(BUILD_TESTS)
                  FLIST synth_probe_tensor_cluster.f)
 endif()
 
+# ---- Mutant-copy drift guards ---------------------------------------------
+# Every mutation gate below rests on the claim that its deliberately broken
+# copy IS the unit outside its `ifdef MUT_* points. The mutant baseline CTest
+# only checks that claim where the scenarios happen to look; this checks it
+# mechanically, by collapsing every mutation construct to its `else arm and
+# diffing the result against rtl/core/<unit>.sv character for character. A
+# campaign that edits a unit without regenerating its copy goes red here
+# instead of leaving arms that still fail, but for the wrong reason.
+if(BUILD_TESTS)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        foreach(_unit IN ITEMS tensor_cmd_fe tensor_stage tensor_seq tensor_drain)
+            add_test(NAME rtl_mutant_drift_${_unit}
+                     COMMAND ${Python3_EXECUTABLE}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/tb/mutant_drift_guard.py
+                             --unit ${_unit}
+                             --core ${CMAKE_CURRENT_SOURCE_DIR}/core/${_unit}.sv
+                             --mutant ${CMAKE_CURRENT_SOURCE_DIR}/tb/${_unit}/mutants/${_unit}_mut.sv)
+        endforeach()
+    else()
+        message(WARNING "python3 not found - mutant drift guards not registered")
+    endif()
+endif()
+
 # ---- Verilated unit TBs (L1) ----------------------------------------------
 if(BUILD_TESTS AND VERILATOR_BIN)
     find_package(verilator HINTS /opt/oss-cad-suite/share/verilator /opt/oss-cad-suite)
@@ -298,6 +322,13 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # nothing would look exactly like a suite that checked everything. No
         # SVA is bound in: the question is whether the scenario catches the
         # defect, and a bound property aborting first would not answer it.
+        #
+        # RTL_MUT_WAIVERS: an arm that deletes a clause leaves whatever that
+        # clause read behind, so UNUSEDSIGNAL / UNUSEDPARAM are properties of
+        # the injection rather than defects in the copy. They are waived on the
+        # command line rather than with pragmas in the copy, which is what lets
+        # the copy stay character-for-character the unit (rtl_mutant_drift_*).
+        set(RTL_MUT_WAIVERS -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM)
         set(TENSOR_CMD_FE_MUT_FILES ${TENSOR_CMD_FE_FILES})
         list(REMOVE_ITEM TENSOR_CMD_FE_MUT_FILES
              ${CMAKE_CURRENT_SOURCE_DIR}/core/tensor_cmd_fe.sv)
@@ -327,7 +358,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      SOURCES ${TENSOR_CMD_FE_MUT_FILES}
                      TOP_MODULE tensor_cmd_fe_mut
                      PREFIX Vtensor_cmd_fe_mut
-                     VERILATOR_ARGS -Wall -DMUT_${_mut}
+                     VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_${_mut}
                                     -GDEPTH=128 -GINFLIGHT_DEPTH=8)
             add_test(NAME rtl_tb_tensor_cmd_fe_mutate_${_mut_lc}
                      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
@@ -348,7 +379,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  SOURCES ${TENSOR_CMD_FE_MUT_FILES}
                  TOP_MODULE tensor_cmd_fe_mut
                  PREFIX Vtensor_cmd_fe_mut
-                 VERILATOR_ARGS -Wall -GDEPTH=128 -GINFLIGHT_DEPTH=8)
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -GDEPTH=128 -GINFLIGHT_DEPTH=8)
         add_test(NAME rtl_tb_tensor_cmd_fe_mutant_baseline
                  COMMAND tb_rtl_tensor_cmd_fe_mut_baseline)
 
@@ -406,18 +437,26 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         list(APPEND TENSOR_STAGE_MUT_FILES
              ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_stage/mutants/tensor_stage_mut.sv)
         set(STAGE_MUTATIONS FILL_A_FIRST FILL_DESCENDING
-                            SWIZZLE_IDENTITY READY_EARLY
-                            LOOKAHEAD_ONE FILL_DURING_BURST
-                            NO_HEAD_BYPASS ACQUIRE_NO_FREEZE)
+                            FIRST_READ_ON_DECIDE DECIDE_ON_IDLE
+                            SWIZZLE_IDENTITY KEY_NOT_STAGED
+                            READY_EARLY LOOKAHEAD_ONE
+                            FILL_DURING_BURST NO_HEAD_BYPASS
+                            ACQUIRE_NO_FREEZE REQ_START_GAP_INVERTED
+                            SELECT_ON_PORT_WIRES)
         set(STAGE_MUT_SCENARIOS
-            "TensorStage: a cold fill walks B then A ascending (mutant)"
-            "TensorStage: a cold fill walks B then A ascending (mutant)"
+            "TensorStage: a fill walks B then A ascending (mutant)"
+            "TensorStage: a fill walks B then A ascending (mutant)"
+            "TensorStage: a fill walks B then A ascending (mutant)"
+            "TensorStage: mixed traffic under backpressure and freezes (mutant)"
+            "TensorStage: read-out undoes the intra-tile row swizzle (mutant)"
             "TensorStage: read-out undoes the intra-tile row swizzle (mutant)"
             "TensorStage: the start gate opens at fill start plus fetch cycles (mutant)"
             "TensorStage: the start gate opens at fill start plus fetch cycles (mutant)"
             "TensorStage: a TMEMLD burst never overlaps a fill (mutant)"
             "TensorStage: each op class is taken when its contract says (mutant)"
-            "TensorStage: the read-port grant is held for a fill and released between (mutant)")
+            "TensorStage: the read-port grant is held for a fill and released between (mutant)"
+            "TensorStage: each op class is taken when its contract says (mutant)"
+            "TensorStage: the read-out serves a run begun at the tightest lead (mutant)")
         list(LENGTH STAGE_MUTATIONS _stage_mut_n)
         math(EXPR _stage_mut_last "${_stage_mut_n} - 1")
         foreach(_i RANGE ${_stage_mut_last})
@@ -435,7 +474,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      SOURCES ${TENSOR_STAGE_MUT_FILES}
                      TOP_MODULE tensor_stage_mut
                      PREFIX Vtensor_stage_mut
-                     VERILATOR_ARGS -Wall -DMUT_${_mut}
+                     VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_${_mut}
                                     -GSLOTS=2 -GADMIT_DEPTH=8)
             add_test(NAME rtl_tb_tensor_stage_mutate_${_mut_lc}
                      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
@@ -458,7 +497,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  SOURCES ${TENSOR_STAGE_MUT_FILES}
                  TOP_MODULE tensor_stage_mut
                  PREFIX Vtensor_stage_mut
-                 VERILATOR_ARGS -Wall -GSLOTS=2 -GADMIT_DEPTH=8)
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -GSLOTS=2 -GADMIT_DEPTH=8)
         add_test(NAME rtl_tb_tensor_stage_mutant_baseline
                  COMMAND tb_rtl_tensor_stage_mut_baseline)
 
@@ -510,19 +549,25 @@ if(BUILD_TESTS AND VERILATOR_BIN)
              ${CMAKE_CURRENT_SOURCE_DIR}/core/tensor_seq.sv)
         list(APPEND TENSOR_SEQ_MUT_FILES
              ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_seq/mutants/tensor_seq_mut.sv)
-        set(SEQ_MUTATIONS CADENCE_OFF_BY_ONE MOVE_CHAINS_ON_CAD DONE_FIXED_LEAD
+        set(SEQ_MUTATIONS COMMIT_LEAD_TWO CADENCE_OFF_BY_ONE
+                          MOVE_CHAINS_ON_CAD MOVE_GATE_TIGHT DONE_FIXED_LEAD
                           RUN_SHORT ACT_OFFSET_TWO TAKE_AT_COMMIT DESC_AT_TAKE
-                          TMEMLD_NO_GRANT TAKE_NO_FREEZE MOVE_COMP_DECREMENT)
+                          DESC_ON_COMMIT_CYCLE TMEMLD_NO_GRANT TAKE_NO_FREEZE
+                          MOVE_COMP_DECREMENT MOVE_CHAIN_AT_S2)
         set(SEQ_MUT_SCENARIOS
+            "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
             "TensorSeq: back-to-back tiles run at exactly the array dimension (mutant)"
             "TensorSeq: a TMEMZ executes on the prior completion cycle (mutant)"
             "TensorSeq: the head-visibility clamp delays the commit and not the start (mutant)"
+            "TensorSeq: the head-visibility clamp delays the commit and not the start (mutant)"
+            "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
             "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
             "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
             "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
             "TensorSeq: a tile's beat runs and take hang off its commit (mutant)"
             "TensorSeq: a TMEMLD is never taken without the committed grant (mutant)"
             "TensorSeq: a frozen cycle is not a cycle (mutant)"
+            "TensorSeq: consecutive moves cost one cycle each (mutant)"
             "TensorSeq: consecutive moves cost one cycle each (mutant)")
         list(LENGTH SEQ_MUTATIONS _seq_mut_n)
         math(EXPR _seq_mut_last "${_seq_mut_n} - 1")
@@ -541,7 +586,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      SOURCES ${TENSOR_SEQ_MUT_FILES}
                      TOP_MODULE tensor_seq_mut
                      PREFIX Vtensor_seq_mut
-                     VERILATOR_ARGS -Wall -DMUT_${_mut} -GSLOTS=2)
+                     VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_${_mut} -GSLOTS=2)
             add_test(NAME rtl_tb_tensor_seq_mutate_${_mut_lc}
                      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
                              $<TARGET_FILE:${_tb}> ${_scenario})
@@ -562,7 +607,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  SOURCES ${TENSOR_SEQ_MUT_FILES}
                  TOP_MODULE tensor_seq_mut
                  PREFIX Vtensor_seq_mut
-                 VERILATOR_ARGS -Wall -GSLOTS=2)
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -GSLOTS=2)
         add_test(NAME rtl_tb_tensor_seq_mutant_baseline
                  COMMAND tb_rtl_tensor_seq_mut_baseline)
 
@@ -649,7 +694,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      SOURCES ${TENSOR_DRAIN_MUT_FILES}
                      TOP_MODULE tensor_drain_mut
                      PREFIX Vtensor_drain_mut
-                     VERILATOR_ARGS -Wall -DMUT_${_mut} -GDESC_DEPTH=8)
+                     VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_${_mut} -GDESC_DEPTH=8)
             add_test(NAME rtl_tb_tensor_drain_mutate_${_mut_lc}
                      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
                              $<TARGET_FILE:${_tb}> ${_scenario})
@@ -669,7 +714,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  SOURCES ${TENSOR_DRAIN_MUT_FILES}
                  TOP_MODULE tensor_drain_mut
                  PREFIX Vtensor_drain_mut
-                 VERILATOR_ARGS -Wall -GDESC_DEPTH=8)
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -GDESC_DEPTH=8)
         add_test(NAME rtl_tb_tensor_drain_mutant_baseline
                  COMMAND tb_rtl_tensor_drain_mut_baseline)
 

@@ -88,6 +88,34 @@ struct SimConfig {
     // standard column-flow array the floor is the 2*dim entry->commit
     // traversal (see compute_completion()).
     uint32_t tensor_mac_pipeline_depth = 3;
+    // Register stages on the array's operand BEAT BUSES, at the array's own
+    // edge, between the operand staging buffer's read-out and the PE grid
+    // (spec sec 4.6.1). Like tensor_mac_pipeline_depth it is a rigid
+    // feed-forward shift: it delays every output row by the same amount and
+    // leaves the tile cadence at tensor_array_dim cycles.
+    //
+    // Default 1 is the shipped array's input stage. It exists so the
+    // cross-module hop from the staging buffer's read-out flops terminates at
+    // the array's edge flop and the tensor_array_dim-wide operand broadcast
+    // runs entirely inside the array's own placement domain; taken
+    // combinationally the hop misses the SDC once the cluster's placement
+    // pulls the two endpoints apart. Both buses take the same stage, so the
+    // activation stream's +1 offset from the weight stream is untouched.
+    uint32_t tensor_array_input_stage_depth = 1;
+    // Read-out depth of the operand staging buffer's array-facing ports (spec
+    // sec 4.6.1): a tile row indexed at cycle X is on the read port at
+    // X + tensor_stage_readout_depth, so the streamer drives an operand beat's
+    // index that many cycles before the beat. Default 3 = the shipped buffer's
+    // INDEX CAPTURE -> SELECT -> MUX stages, which is what lets the index port
+    // register the sequencer's address on arrival instead of feeding a
+    // cross-module combinational leg into the select decode.
+    //
+    // The beat cycles themselves are pinned to the tile's start, not to the
+    // index, so a deeper read-out moves only the index earlier and costs no
+    // cycle -- except at a geometry where a fill is SHORTER than the read-out
+    // depth, where the residency lookahead clamps at the fill's first read and
+    // a residency-bound start pays the difference (compute_stage_fill_ready()).
+    uint32_t tensor_stage_readout_depth = 3;
     // TMEM accumulate read-modify-write pipeline depth: the cycles between an
     // output row EXITING the array (its old-value TMEM read address being
     // presented) and the accumulated sum being PRESENTED at the TMEM write

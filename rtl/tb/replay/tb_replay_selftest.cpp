@@ -248,7 +248,9 @@ TEST_CASE("ReplayTraceParser: the committed golden dump parses",
     REQUIRE(trace.config.mac_pipeline_depth == 3);
     REQUIRE(trace.config.rmw_pipeline_depth == 3);
     REQUIRE(trace.config.shared_mem_banks == 32);
-    REQUIRE(trace.config.tmma_completion_offset() == 54);
+    REQUIRE(trace.config.array_in_stage == kTensorArrayInStage);
+    REQUIRE(trace.config.array_latency() == 36);
+    REQUIRE(trace.config.tmma_completion_offset() == 55);
     REQUIRE(trace.config.row_bytes() == 128);
     REQUIRE(trace.anchor_real == 1);
     REQUIRE(trace.anchor_logical == 1);
@@ -278,8 +280,7 @@ TEST_CASE("ReplayTraceParser: the golden dump resolves into a legal schedule",
         REQUIRE(op.writes.back().cycle == op.completion_cycle);
         REQUIRE(op.writes.back().last);
         REQUIRE(op.writes.front().cycle ==
-                op.weight_start + 1 + 2 * trace.config.array_dim +
-                    trace.config.mac_pipeline_depth +
+                op.weight_start + 1 + trace.config.array_latency() +
                     trace.config.rmw_pipeline_depth);
     }
 }

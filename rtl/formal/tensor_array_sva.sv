@@ -3,6 +3,16 @@
 // Verilated TB sources). The valid/idx models below are deliberately
 // independent re-implementations of the DUT's pipes, so a shared bug is
 // caught by the diverse structure rather than mirrored.
+//
+// EVERYTHING IS STATED AT THE PORT. The checker keeps its own beat counters,
+// derived from w_row_valid_q / a_row_valid_q alone, rather than reading the
+// unit's w_cnt_q / a_cnt_q. Those counters sit BEHIND the beat-bus input
+// register (tensor_array.sv, "THE BEAT-BUS INPUT REGISTER"), so a property
+// anchored on them states a contract one cycle inside the module — which is
+// neither the boundary contract the producer owes nor the latency the
+// consumer sees. The shadow counters below restate the same run structure at
+// the edge the contract is written for, and they are independent of the DUT's
+// sequencing for the same reason the latency model is.
 module tensor_array_sva
     import tensor_pkg::*;
 (
@@ -11,8 +21,6 @@ module tensor_array_sva
     input logic                                 stall,
     input logic                                 w_row_valid_q,
     input logic                                 a_row_valid_q,
-    input logic [3:0]                           w_cnt_q,
-    input logic [3:0]                           a_cnt_q,
     input logic [TENSOR_ARRAY_DIM-1:0]          w_row_en,
     input logic                                 out_row_valid_q,
     input logic [3:0]                           out_row_idx_q,
@@ -20,18 +28,39 @@ module tensor_array_sva
     input logic [TENSOR_ARRAY_OUT_ROW_BITS-1:0] out_row_data_q
 );
 
-    // Independent re-implementation of tensor_array's LAT: 2*DIM hop
-    // registers + the 3-stage MAC pipeline in every tensor_pe (see
+    // Independent re-implementation of tensor_array's LAT, measured at the
+    // PORT: 2*DIM hop registers, the 3-stage MAC pipeline in every tensor_pe,
+    // and the one beat-bus input register at the module edge (see
     // tensor_pe.sv / tensor_array.sv timing notes). Deliberately not derived
     // from the DUT's own localparam.
-    localparam int LAT = 2 * TENSOR_ARRAY_DIM + 3;
+    localparam int LAT = 2 * TENSOR_ARRAY_DIM + 3 + 1;
+
+    // ---- shadow beat counters, taken off the port valids -------------------
+    // Position within a run: it advances on every accepted beat cycle and
+    // wraps at the run's last row, so a run of the wrong LENGTH shows up as a
+    // counter that is non-zero on a cycle with no beat.
+    logic [3:0] sh_w_cnt_q;
+    logic [3:0] sh_a_cnt_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_w_cnt_q <= 4'd0;
+            sh_a_cnt_q <= 4'd0;
+        end else if (!stall) begin
+            if (w_row_valid_q) begin
+                sh_w_cnt_q <= sh_w_cnt_q + 4'd1;
+            end
+            if (a_row_valid_q) begin
+                sh_a_cnt_q <= sh_a_cnt_q + 4'd1;
+            end
+        end
+    end
 
     // Boundary-contract assumptions, asserted against the driver: once a
     // 16-beat run starts, it is contiguous on accepted (non-stall) cycles.
     a_wrun_contiguous: assert property (@(posedge clk) disable iff (!rst_n)
-        (!stall && w_cnt_q != 4'd0) |-> w_row_valid_q);
+        (!stall && sh_w_cnt_q != 4'd0) |-> w_row_valid_q);
     a_arun_contiguous: assert property (@(posedge clk) disable iff (!rst_n)
-        (!stall && a_cnt_q != 4'd0) |-> a_row_valid_q);
+        (!stall && sh_a_cnt_q != 4'd0) |-> a_row_valid_q);
 
     // An activation run starts exactly one accepted cycle after its weight
     // run starts — and never otherwise.
@@ -40,18 +69,18 @@ module tensor_array_sva
         if (!rst_n) begin
             w_start_d1_q <= 1'b0;
         end else if (!stall) begin
-            w_start_d1_q <= w_row_valid_q && (w_cnt_q == 4'd0);
+            w_start_d1_q <= w_row_valid_q && (sh_w_cnt_q == 4'd0);
         end
     end
     a_a_follows_w: assert property (@(posedge clk) disable iff (!rst_n)
-        !stall |-> ((a_row_valid_q && (a_cnt_q == 4'd0)) == w_start_d1_q));
+        !stall |-> ((a_row_valid_q && (sh_a_cnt_q == 4'd0)) == w_start_d1_q));
 
     // The spec's per-row weight latch enables are one-hot-or-none.
     p_wen_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
         $onehot0(w_row_en));
 
-    // Independent latency model: out_row_valid_q is a_row_valid_q delayed
-    // exactly 2*DIM accepted cycles; idx rides the same delay.
+    // Independent latency model: out_row_valid_q is the PORT's a_row_valid_q
+    // delayed exactly LAT accepted cycles; idx rides the same delay.
     logic [LAT-1:0] vmodel_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -64,7 +93,7 @@ module tensor_array_sva
     logic [3:0] imodel_q [LAT];
     always_ff @(posedge clk) begin
         if (!stall) begin
-            imodel_q[0] <= a_cnt_q;
+            imodel_q[0] <= sh_a_cnt_q;
             for (int i = 1; i < LAT; i++) begin
                 imodel_q[i] <= imodel_q[i - 1];
             end

@@ -590,25 +590,28 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     // sec 4.4) -> SMEM ownership grant condition (SharedMemoryUnit
     // committed-busy false AND an op needs SMEM) true @A (SharedMemoryUnit
     // idle from launch) -> grant COMMITTED @A+2=7 (sec 5.7: REGISTERED grant,
-    // staged @6, readable @7) -> the operand staging buffer's fill runs on
-    // cycles 7..10: 4 bank-row fetches (sec 4.6.1 -- a 256-B tile is two
-    // 128-B aligned bank-row reads, and A and B are fetched on SEPARATE
-    // cycles; this is a COLD start so the A tile is not resident and both
-    // operands are fetched) -> operands resident, weight-stream start S = 11
+    // staged @6, readable @7) -> the operand staging buffer's fill is DECIDED
+    // @7 (sec 4.6.1's decide/act split: the decision claims the slot and
+    // latches the fill descriptor, driving no scratchpad address) -> its 4
+    // bank-row reads run on cycles 8..11 (a 256-B tile is two 128-B aligned
+    // bank-row reads, and A and B are fetched on SEPARATE cycles; this is a
+    // COLD start so the A tile is not resident and both operands are fetched)
+    // -> operands resident, weight-stream start S = 12
     // (sec 4.6.1's start gate: the stream begins only once both operands are
-    // fully resident) -> completion = S + array_dim + (2*array_dim +
-    // mac_pipeline_depth) + tmem_rmw_pipeline_depth = S+54 = 65
+    // fully resident) -> completion = S + array_dim +
+    // (array_input_stage_depth + 2*array_dim + mac_pipeline_depth)
+    // + tmem_rmw_pipeline_depth = S+55 = 67
     // (sec 4.6.1's pinned formula, array_dim=16; completion fires the cycle
     // the op's FINAL TMEM WRITE IS PRESENTED, and TMMA's `+=` writeback is a
     // 3-stage read-modify-write against the row-parity TMEM slices behind the
     // array). FLAGGED (see the
-    // reference doc's Ambiguities): the exact accept->grant->fill-start
+    // reference doc's Ambiguities): the exact accept->grant->fill-decide
     // hop count (two registered hops vs. one) is the one link in this
     // chain not pinned to the cycle by spec text alone.
     auto c = tmma_completion_cycle({TMMA_LO(0, 0, 5), TWAIT(), ECALL()}, 1, 0);
     REQUIRE(c.has_value());
     CAPTURE(*c);
-    CHECK(*c == 65);
+    CHECK(*c == 67);
 }
 
 TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-3'): "

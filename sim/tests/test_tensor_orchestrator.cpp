@@ -11,12 +11,14 @@
 //   * gpu_architectural_spec.md sec 4.6.1 (Tensor Orchestrator
 //     Microarchitecture -- the pinned timing constants: weight_start,
 //     a_start = weight_start+1, completion = weight_start + array_dim +
-//     (2*array_dim + mac_pipeline_depth) + tmem_rmw_pipeline_depth =
-//     weight_start + 54 for array_dim=16, mac_pipeline_depth=3,
+//     (array_input_stage_depth + 2*array_dim + mac_pipeline_depth) +
+//     tmem_rmw_pipeline_depth = weight_start + 55 for array_dim=16,
+//     mac_pipeline_depth=3, array_input_stage_depth=1,
 //     tmem_rmw_pipeline_depth=3 (completion fires the cycle the op's final
-//     TMEM write is presented); steady-state back-to-back
-//     spacing = array_dim = 16 cycles; TMEMLD/TMEMZ strictly ordered, no
-//     overlap with neighboring FIFO entries).
+//     TMEM write is presented); a TMEMLD/TMEMZ completes at start + 2;
+//     steady-state back-to-back spacing = array_dim = 16 cycles;
+//     TMEMLD/TMEMZ strictly ordered, no overlap with neighboring FIFO
+//     entries).
 //   * gpu_architectural_spec.md sec 8 (Scoreboard: outstanding-tensor counter
 //     incremented at issue, decremented by the orchestrator's backward
 //     completion wire; same-cycle inc+dec composes).
@@ -336,22 +338,19 @@ TEST_CASE("TensorOrchestrator: TMMA counter increments at issue, decrements exac
 //
 // Careful re-derivation from the spec text (do not trust the offset without
 // re-deriving it -- see the reasoning below):
-//   * TMEMZ is 1 cycle to execute; "its TMEM row write commits (completion
-//     fires) the cycle after" -> completion_cycle = execute_cycle + 1.
-//   * The spec's ONLY explicit cycle-exact cross-type-ordering statement is
-//     for the opposite case (TMMA following TMEMLD/TMEMZ): "starts its
-//     weight stream the cycle after that op's SMEM/execute cycle (i.e.,
-//     immediately once it is known to have completed)". Since completion
-//     fires the cycle after execute, "the cycle after execute" and "the
-//     op's completion cycle" are the SAME cycle number -- i.e. the next
-//     FIFO entry's start numerically equals the prior entry's
-//     completion_cycle, not completion_cycle+1.
+//   * A move's TMEM row write is PRESENTED two cycles after its execute
+//     cycle -- the scratchpad's registered return delivers the burst a cycle
+//     after the address, and the TMEM overwrite port is itself depth 1 -- and
+//     by the uniform completion rule completion fires there:
+//     completion_cycle = execute_cycle + 2. TMEMZ carries no data but takes
+//     the same offset: a uniform rule is what keeps a move's write off its
+//     neighbours' cycles.
 //   * The general ordering rule ("a TMEMLD/TMEMZ starts only after every
 //     prior FIFO op has fully completed") is symmetric in the prior op's
-//     type, and every other latency in this spec is minimal-bubble (no
-//     gratuitous extra cycle) -- so by the same identity, TMEMZ-after-TMMA
-//     starts AT the TMMA's completion_cycle, not one cycle later.
-//   => TMEMZ.completion_cycle = TMMA.completion_cycle + 1.
+//     type, and every latency in this spec is minimal-bubble (no gratuitous
+//     extra cycle), so TMEMZ-after-TMMA executes AT the TMMA's
+//     completion_cycle -- the earliest cycle the rule permits.
+//   => TMEMZ.completion_cycle = TMMA.completion_cycle + 2.
 //
 // This is measured as a DELTA BETWEEN TWO RUNS rather than within one run:
 // run A is "TMMA;TWAIT;ECALL" (TWAIT release == the TMMA's own completion,
@@ -362,8 +361,8 @@ TEST_CASE("TensorOrchestrator: TMMA counter increments at issue, decrements exac
 // only what runs AFTER the TMMA differs, so R2-R1 isolates TMEMZ's
 // contribution cleanly.
 // ---------------------------------------------------------------------------
-TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 1 "
-          "cycle after the TMMA (strict ordering, no overlap)",
+TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 2 "
+          "cycles after the TMMA (strict ordering, no overlap)",
           "[integration][tensor]") {
     TensorFixture fA(1);
     fA.load_program({
@@ -388,7 +387,7 @@ TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 
     auto r2 = twait_release_cycle(rB, 0);
     REQUIRE(r2.has_value());
 
-    REQUIRE(*r2 - *r1 == 1);
+    REQUIRE(*r2 - *r1 == 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -396,49 +395,48 @@ TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 
 // the second TMMA is pushed out relative to the pure back-to-back
 // (bubble-free) case (spec sec 4.6.1).
 //
-// Derivation (array_dim = 16, S1 = first TMMA's weight_start):
+// Derivation (array_dim = 16, C1 = first TMMA's completion cycle):
 //   * Back-to-back (no interleaved op): the second TMMA's operands are
 //     prefetched into the staging buffer while the first tile streams, so
 //     the start gate is already satisfied and its weight_start =
 //     S1 + array_dim (bubble-free double-buffered chaining) -> its
-//     completion = S1 + 16 + 54 = TMMA1.completion + 16.
-//   * With a TMEMLD interleaved: by the identity established in the TMEMZ
-//     test above, TMEMLD starts AT TMMA1.completion, and (like TMEMZ)
-//     completes 1 cycle later, i.e. at TMMA1.completion + 1. A staging fill
-//     may not overlap a TMEMLD's burst (spec §4.6.1: the burst is a
-//     full-bandwidth read on the same ports and the fill engine cannot
-//     arbitrate against it), so the second TMMA's fill is held until the
-//     burst cycle has passed -- i.e. it starts at TMEMLD.completion =
-//     TMMA1.completion + 1 -- and takes 4 bank-row fetches: every fill
-//     fetches both operand tiles, so sharing an activation base with the
-//     first TMMA (both use a_base = x0 = 0) buys nothing. Operands are
-//     resident at TMMA1.completion + 5, which is also its weight_start (the
-//     pipeline-ordering bound, TMEMLD.completion, is earlier), and it
-//     completes L_tile = 54 cycles later: TMMA1.completion + 59.
+//     completion = C1 + 16.
+//   * With a TMEMLD interleaved: by the ordering rule established in the
+//     TMEMZ test above, TMEMLD executes AT C1 -- that cycle is its burst --
+//     and completes at C1 + 2. A staging fill may not overlap a TMEMLD's
+//     burst (spec §4.6.1: the burst is a full-bandwidth read on the same
+//     ports and the fill engine cannot arbitrate against it), so the second
+//     TMMA's fill may first be DECIDED the cycle after that burst, at C1 + 1.
+//     Its four bank-row reads then run on C1+2 .. C1+5 -- every fill fetches
+//     both operand tiles, so sharing an activation base with the first TMMA
+//     (both use a_base = x0 = 0) buys nothing -- and the residency lookahead
+//     puts the earliest start one cycle past the last read, at C1 + 6. That
+//     dominates the pipeline-ordering bound (TMEMLD.completion = C1 + 2), so
+//     weight_start = C1 + 6 and completion = C1 + 6 + 55 = C1 + 61.
 //   => the bubble case's second-TMMA completion is
-//      (TMMA1.completion + 59) - (TMMA1.completion + 16) = 43 cycles later
-//      than the back-to-back case.
+//      (C1 + 61) - (C1 + 16) = 45 cycles later than the back-to-back case.
 //
 // NOTE the gap is NOT invariant to the tile-completion latency
-// L_tile = array_dim + (2*array_dim + mac_pipeline_depth)
-//        + tmem_rmw_pipeline_depth = 54, even though
+// L_tile = array_dim + (array_input_stage_depth + 2*array_dim +
+//          mac_pipeline_depth) + tmem_rmw_pipeline_depth = 55, even though
 // L_tile is a pure additive shift on any SINGLE TMMA. The two arms scale
 // differently: the back-to-back arm's second tile is chained to the first
 // tile's weight_start (the cadence, which is latency-independent), whereas
 // the bubble arm's is chained to the first tile's COMPLETION -- sec 4.6.1's
 // strict-ordering rule makes the TMEMLD wait for the full drain -- and then
 // pays L_tile again itself. So the gap is
-// 1 + fill_fetch_cycles + L_tile - array_dim and grows one-for-one with
-// L_tile.
+// 2 + fill_fetch_cycles + L_tile - array_dim and grows one-for-one with
+// L_tile, with the fill terms tracking the decide/act split and the fill
+// length.
 //
 // This is the sharpest workload-visible consequence of the S+33 -> S+51 ->
-// S+54 realignments: interleaving a TMEMLD/TMEMZ between TMMAs is
+// S+54 -> S+55 realignments: interleaving a TMEMLD/TMEMZ between TMMAs is
 // proportionally more expensive at every step, which is why short per-unit
 // TMMA runs that end in a drain (the batched decode attention arm) absorb a
 // larger relative cost than prefill's long bubble-free runs.
 // ---------------------------------------------------------------------------
 TEST_CASE("TensorOrchestrator: a TMEMLD between two TMMAs delays the second TMMA's "
-          "completion by 43 cycles versus back-to-back",
+          "completion by 45 cycles versus back-to-back",
           "[integration][tensor]") {
     TensorFixture fC(1);  // back-to-back baseline
     fC.load_program({
@@ -467,7 +465,7 @@ TEST_CASE("TensorOrchestrator: a TMEMLD between two TMMAs delays the second TMMA
     REQUIRE(releaseD.has_value());
     REQUIRE(tmma_completion_cycles(rD).size() == 2);
 
-    REQUIRE(*releaseD - *releaseC == 43);
+    REQUIRE(*releaseD - *releaseC == 45);
 }
 
 // ---------------------------------------------------------------------------

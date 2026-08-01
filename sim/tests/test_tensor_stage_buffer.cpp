@@ -15,6 +15,11 @@
 //     BEGIN once both operands are fully resident. The array is never
 //     stalled mid-tile -- a systolic array on a fixed cadence has no
 //     backpressure path.
+//   * Decide at k, act at k+1. Claiming the slot and latching the fill
+//     descriptor is one cycle; driving the scratchpad address port is the
+//     next. The reads therefore run on k+1..k+4 and the ownership request has
+//     to span the decision as well as the reads. Admission timing itself does
+//     not move, so back-to-back fills keep their one-cycle read spacing.
 //   * Capacity ~1 KB = 2 tile-pair slots: one pair streaming, one filling.
 //     That double buffering is what keeps steady state at array_dim = 16
 //     cycles/tile despite the start gate.
@@ -115,16 +120,19 @@ struct StageFixture {
 //   cycle 2:         the op is visible in the committed FIFO; the streamer
 //                    requests SMEM ownership and STAGES the grant
 //                    (REGISTERED -- readable from cycle 3).
-//   cycles 3..6:     grant committed -> the fill runs: 2 fetches for A plus
-//                    2 for B = 4.
-//   cycle 7:         operands resident -> weight_start S = 7.
-//   cycle 7+54=61:   completion (S + array_dim + (2*array_dim +
+//   cycle 3:         grant committed -> the fill is DECIDED: the slot is
+//                    claimed and the descriptor latched, but no scratchpad
+//                    address is driven (the decide/act split, spec sec 4.6.1).
+//   cycles 4..7:     the fill's reads: 2 bank rows for A plus 2 for B = 4,
+//                    one per cycle, from the cycle after the decision.
+//   cycle 8:         operands resident -> weight_start S = 8.
+//   cycle 8+55=63:   completion (S + array_dim + (input_stage + 2*array_dim +
 //                    mac_pipeline_depth) + tmem_rmw_pipeline_depth, spec sec
 //                    4.6.1 -- completion fires the cycle the final TMEM
 //                    accumulate write is presented).
 // A model that started the stream without waiting for the fill would
-// complete at cycle 57 (S = 3); one that stalled the array mid-tile would
-// complete later than 61. Both are excluded by the exact assertion.
+// complete at cycle 58 (S = 3); one that stalled the array mid-tile would
+// complete later than 63. Both are excluded by the exact assertion.
 // ---------------------------------------------------------------------------
 TEST_CASE("TensorStageBuffer: a TMMA's weight stream starts only after its "
           "4-fetch fill completes",
@@ -132,23 +140,26 @@ TEST_CASE("TensorStageBuffer: a TMMA's weight stream starts only after its "
     StageFixture f;
     const auto completions = f.run_tmmas({{0x0000, 0x4000}});
     REQUIRE(completions.size() == 1);
-    CHECK(completions[0] == 61);
+    CHECK(completions[0] == 63);
 
     CHECK(f.stats.tensor_stage_fills == 1);
     CHECK(f.stats.tensor_stage_fetch_cycles == kFill);
-    // The gate actually held the op back: cycles 2..6 are all "eligible to
-    // start but operands not resident" (the grant-acquire cycle plus the 4
-    // fill cycles).
-    CHECK(f.stats.tensor_stage_start_stall_cycles == 1 + kFill);
+    // The gate actually held the op back: cycles 2..7 are all "eligible to
+    // start but operands not resident" (the grant-acquire cycle, the decide
+    // cycle, and the 4 read cycles).
+    CHECK(f.stats.tensor_stage_start_stall_cycles == 2 + kFill);
 }
 
 // ---------------------------------------------------------------------------
 // Claim: the streamer's SMEM read-port ownership window is the FILL window,
 // not the stream window (spec sec 4.6.1 / 5.7).
 //
-// For the lone tile above the grant is held on cycles 2..6 (the acquire
-// cycle plus 4 fetches) = 5 cycles, while the operand stream itself runs on
-// cycles 7..23 and the op does not complete until 40.
+// For the lone tile above the grant is held on cycles 2..7 (the acquire
+// cycle, the decide cycle and 4 read cycles) = 6 cycles, while the operand
+// stream itself runs on cycles 8..24 and the op does not complete until 63.
+// The window spans the decision as well as the reads it authorizes: the
+// request level has to tile the whole decide-through-last-read span with no
+// hole, or the grant would be released inside a fill.
 // ---------------------------------------------------------------------------
 TEST_CASE("TensorStageBuffer: the grant covers the fill window, and is released "
           "while the tile is still streaming",
@@ -161,20 +172,22 @@ TEST_CASE("TensorStageBuffer: the grant covers the fill window, and is released 
     CHECK_FALSE(f.tensor.current_smem_owned());
     f.tick();                                       // cycle 2: grant acquired
     CHECK(f.tensor.current_smem_owned());
-    for (uint32_t i = 0; i < kFill; ++i) {          // cycles 3..6: filling
+    f.tick();                                       // cycle 3: fill decided
+    CHECK(f.tensor.current_smem_owned());
+    for (uint32_t i = 0; i < kFill; ++i) {          // cycles 4..7: reading
         f.tick();
         CHECK(f.tensor.current_smem_owned());
     }
-    f.tick();                                       // cycle 7: stream starts
+    f.tick();                                       // cycle 8: stream starts
     CHECK_FALSE(f.tensor.current_smem_owned());
-    CHECK(f.stats.tensor_stream_smem_blocked_cycles == 1 + kFill);
+    CHECK(f.stats.tensor_stream_smem_blocked_cycles == 2 + kFill);
 
-    // Still owns nothing while the tile streams (cycles 8..23) and drains.
+    // Still owns nothing while the tile streams (cycles 9..24) and drains.
     for (uint32_t i = 0; i < 20; ++i) {
         f.tick();
         CHECK_FALSE(f.tensor.current_smem_owned());
     }
-    CHECK(f.stats.tensor_stream_smem_blocked_cycles == 1 + kFill);
+    CHECK(f.stats.tensor_stream_smem_blocked_cycles == 2 + kFill);
     // ... and the op is genuinely still in flight, so this is not "the grant
     // was released because the work finished".
     CHECK(f.tensor.current_busy());
@@ -246,7 +259,7 @@ TEST_CASE("TensorStageBuffer: steady-state cadence stays at array_dim cycles/til
         }
         // Every fill landed inside a previous tile's stream, so no start was
         // ever gated after the first tile's.
-        CHECK(f.stats.tensor_stage_start_stall_cycles == 1 + kFill);
+        CHECK(f.stats.tensor_stage_start_stall_cycles == 2 + kFill);
     }
 
     SECTION("single-slot (no double buffering) -- cadence degrades") {
@@ -257,7 +270,7 @@ TEST_CASE("TensorStageBuffer: steady-state cadence stays at array_dim cycles/til
             CAPTURE(i, completions[i - 1], completions[i]);
             CHECK(completions[i] - completions[i - 1] > kDim);
         }
-        CHECK(f.stats.tensor_stage_start_stall_cycles > 1 + kFill);
+        CHECK(f.stats.tensor_stage_start_stall_cycles > 2 + kFill);
     }
 }
 

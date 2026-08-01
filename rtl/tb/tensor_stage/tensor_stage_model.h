@@ -1,5 +1,5 @@
 // tensor_stage_model — the tensor_stage port contract restated as a fill
-// engine, a slot ledger, an admit queue and a swizzled read-out.
+// engine, a slot ledger, an admit queue and a logical-indexed read-out.
 //
 // Written from rtl/core/tensor_stage.sv's HEADER, spec sections 4.6.1 / 5.7,
 // timing_discipline.md row 21(a), and the sim's cycle-accounting functions
@@ -21,6 +21,24 @@
 //     (smem_owned_q, the two read-out data ports and their valids, and
 //     burst_data_valid_q).
 //
+// THE FILL DECISION IS PIPELINED: DECIDE AT k, ACT AT k+1. Admitting an op and
+// presenting its first scratchpad read are one cycle apart. The decision cycle
+// captures the whole fill descriptor (slot and both operand bases); every read
+// address from then on is a function of that descriptor and the read index
+// alone, and nothing on a read cycle reaches back into the arriving command.
+// The engine accepts the next decision on the cycle the fill in progress
+// presents its LAST read, so back-to-back fills keep one-cycle read spacing.
+//
+// THE FILL READ ORDER AND LENGTH ARE THE MODEL'S SHAPE, NOT RULES IT CHECKS. A
+// fill is a fixed-count walk of exactly 2 * fetch_per_tile aligned bank-row
+// reads, EVERY fill: fetch_per_tile rows of the weight tile ascending from
+// floor(b_base / row_bytes) * row_bytes, then fetch_per_tile rows of the
+// activation tile on the same rule. There is no residency compare and no
+// shortened fill — an incoming TMMA whose activation base equals the previous
+// one's refetches it like any other. A DUT that walked A first, walked
+// descending, dropped a phase or skipped a refetch presents a different address
+// on the first cycle it diverges.
+//
 // FREEZE. `stall` is the global writeback-stall freeze. Every register holds,
 // and the three outgoing pulses (seq_take, smem_rd_en, smem_acquire) are
 // suppressed; the request LEVEL smem_req is a pure function of committed state
@@ -28,16 +46,22 @@
 // request condition is recomputed on every evaluate while only the grant
 // register is gated.
 //
-// THE FILL READ ORDER IS THE MODEL'S SHAPE, NOT A RULE IT CHECKS. A fill is a
-// fixed-count walk: FETCH_PER_TILE bank rows of the weight tile ascending from
-// floor(b_base / row_bytes) * row_bytes, then FETCH_PER_TILE rows of the
-// activation tile on the same rule, every fill. A DUT that walked A first,
-// walked descending, or dropped a phase presents a different address on the
-// first cycle it diverges.
+// SECTION 2.2 NORMALIZATION IS ON THE WRITE PATH. The buffer holds tile rows in
+// LOGICAL order: the landing bank row is permuted on its way into the store, so
+// the read side is a plain row-indexed lookup carrying no key. The permutation
+// preserves bit 3, so one bank row's chunks are exactly one aligned group of
+// chunks_per_fetch logical rows, permuted among themselves.
+//
+// THE READ-OUT IS THREE STAGES AND HAS NO READ-DURING-WRITE BYPASS. An index
+// driven during cycle X is captured at X, decoded at X+1, muxed at X+2 and on
+// the port during X + rd_lead. The buffer flops are the only source the mux
+// has; the scratchpad return bus is not wired into it, which is safe because no
+// operand beat is ever muxed on a cycle its row is still on that bus (the
+// unit's read-out window table).
 //
 // INTERFACE LEGALITY. Straddling operand bases (spec section 4.6.1's operand
 // rule C1), a take with no admitted view, a TMEMLD take without a committed
-// grant, and a read aimed at a non-resident slot are undefined by the
+// grant, and a read aimed at a slot no fill has claimed are undefined by the
 // contract. The predicates below name each one so a harness can refuse to
 // drive it rather than tolerate it.
 #ifndef RTL_TB_TENSOR_STAGE_TENSOR_STAGE_MODEL_H_
@@ -72,6 +96,9 @@ struct Params {
     unsigned dim = 16;         // spec 4.6.1 tensor_array_dim
     unsigned banks = 32;       // spec 5.7 shared_mem_banks
     unsigned admit_depth = 8;  // admitted-but-not-started capacity
+    // tensor_pkg::TENSOR_RD_LEAD -- the read-out depth: INDEX CAPTURE, SELECT,
+    // MUX, so a row indexed at X is on the port during X + rd_lead.
+    unsigned rd_lead = 3;
 
     unsigned row_bytes() const { return banks * 4u; }
     unsigned tile_bytes() const { return dim * dim; }
@@ -79,43 +106,46 @@ struct Params {
     unsigned chunks_per_fetch() const { return row_bytes() / dim; }
     // The fixed fill length per tile under the operand rule.
     unsigned fetch_per_tile() const { return tile_bytes() / row_bytes(); }
+    // Every fill fetches BOTH tiles, so the whole fill length is a constant.
+    unsigned fill_reads() const { return 2u * fetch_per_tile(); }
+    // The fill read index from which the slot is resident within rd_lead
+    // cycles: a fill decided at F is resident at F + fill_reads + 1 and its
+    // read index k runs at F + 1 + k, so the condition is
+    // k >= fill_reads - rd_lead. It CLAMPS AT 0 rather than reaching back to
+    // the decide cycle, which would carry the admission cone into the
+    // sequencer's start decision.
+    unsigned lead_index() const {
+        return fill_reads() > rd_lead ? fill_reads() - rd_lead : 0u;
+    }
 };
 
 // The spec section 2.2 intra-tile XOR row swizzle key of a tile at `base`, and
 // the un-permutation isa.h's tensor_tile_row_addr() defines: logical row r of
 // that tile occupies physical chunk (r & 8) | ((r & 7) ^ T). Restated here on
-// the CHUNK INDEX rather than on the byte address, which is the form the
-// read-out mux needs; tb_tensor_stage_common.h proves the two agree against
+// the CHUNK INDEX rather than on the byte address, which is the form the fill
+// write crossbar needs; tb_tensor_stage_common.h proves the two agree against
 // the sim's own helper across every key.
 inline unsigned swizzle_key(unsigned base) { return (base >> 8) & 7u; }
 inline unsigned swizzle_chunk(unsigned row, unsigned key) {
     return (row & 8u) | ((row & 7u) ^ key);
 }
 
-// Bank rows a tile at `base` spans — compute_tile_fetches(), the honest span
-// arithmetic. Under the operand rule it never returns anything but
-// fetch_per_tile(); a harness uses straddles() to refuse to drive one.
-inline unsigned tile_fetches(const Params& p, unsigned base) {
-    const unsigned offset = base % p.row_bytes();
-    return (offset + p.tile_bytes() + p.row_bytes() - 1u) / p.row_bytes();
-}
+// Spec section 4.6.1's operand rule C1 pins every TMMA operand base and every
+// TMEMLD burst base to a bank-row multiple, which is what makes a fill a
+// fixed-count walk. A base that straddles one is a fatal fault at issue
+// (PANIC_TENSOR_OPERAND_ALIGN), never a longer fill, so a harness refuses to
+// drive it rather than absorbing it.
 inline bool straddles(const Params& p, unsigned base) {
     return (base % p.row_bytes()) != 0u;
-}
-
-// compute_stage_fetch_cycles(): B's rows then A's, every fill.
-inline unsigned fetch_cycles(const Params& p, unsigned a_base, unsigned b_base) {
-    return tile_fetches(p, b_base) + tile_fetches(p, a_base);
 }
 
 // The address a fill presents on its read index `k` — fill_read_at(), stated
 // as the pinned order rather than recovered from a cycle count.
 inline unsigned fill_read_address(const Params& p, unsigned a_base,
                                   unsigned b_base, unsigned k) {
-    const unsigned b_reads = tile_fetches(p, b_base);
-    const bool in_b = k < b_reads;
+    const bool in_b = k < p.fetch_per_tile();
     const unsigned tile_base = in_b ? b_base : a_base;
-    const unsigned phase_index = in_b ? k : (k - b_reads);
+    const unsigned phase_index = in_b ? k : (k - p.fetch_per_tile());
     return (tile_base - (tile_base % p.row_bytes())) +
            phase_index * p.row_bytes();
 }
@@ -130,7 +160,8 @@ struct Inputs {
     bool inflight_full = false;
 
     // The read-out index port is COMBINATIONAL in (the synchronous-RAM
-    // ren/raddr shape): presented during cycle X, data on the port at X+2.
+    // ren/raddr shape): presented during cycle X, captured at X, data on the
+    // port at X + rd_lead.
     bool w_rd_en = false;
     unsigned w_rd_slot = 0;
     unsigned w_rd_row = 0;
@@ -142,6 +173,11 @@ struct Inputs {
     bool smem_port_busy = false;
 
     bool str_take = false;
+    // The stream sequencer's report that an op it has TAKEN has not yet
+    // reached its start cycle. It qualifies the TMEMLD clause of the request
+    // level so that "next to start" means the START cursor rather than the
+    // admit head (tensor_seq.sv's THE START-CURSOR GAP).
+    bool start_gap = false;
 };
 
 // Presented DURING a cycle.
@@ -151,11 +187,11 @@ struct Comb {
     unsigned str_w_slot = 0;
     unsigned str_a_slot = 0;
     bool str_uses_slot = false;
-    // str_ready / str_ready_next are qualified by str_valid: the admitted view
+    // str_ready / str_ready_next3 are qualified by str_valid: the admitted view
     // is what they describe, and nothing says what they carry without one.
     bool str_ready = false;
-    // str_ready TWO cycles early — the lead the two-cycle read-out obliges the
-    // stream sequencer to take.
+    // str_ready rd_lead cycles early — the lead the three-cycle read-out
+    // obliges the stream sequencer to take.
     bool str_ready_next3 = false;
 
     bool smem_rd_en = false;
@@ -171,7 +207,7 @@ struct Comb {
         if (str_valid) {
             os << ":" << str_cmd.str() << " w" << str_w_slot << "/a"
                << str_a_slot << (str_uses_slot ? " slot" : " noslot")
-               << " rdy=" << str_ready << " rdyn2=" << str_ready_next3;
+               << " rdy=" << str_ready << " rdyn=" << str_ready_next3;
         }
         os << " rd=" << smem_rd_en;
         if (smem_rd_en) os << "@0x" << std::hex << smem_rd_addr << std::dec;
@@ -186,7 +222,7 @@ struct RegOut {
     bool smem_owned = false;
     bool w_rd_valid = false;
     Row w_rd_data{};
-    bool w_rd_data_known = false;  // the addressed chunk had been filled
+    bool w_rd_data_known = false;  // the addressed row had been filled
     bool a_rd_valid = false;
     Row a_rd_data{};
     bool a_rd_data_known = false;
@@ -239,16 +275,14 @@ class Model {
         slot_busy_.assign(p_.slots, false);
         slot_ready_.assign(p_.slots, false);
         slot_streaming_.assign(p_.slots, false);
+        slot_claimed_.assign(p_.slots, false);
         stream_cnt_.assign(p_.slots, 0);
-        w_swz_.assign(p_.slots, 0);
-        a_swz_.assign(p_.slots, 0);
-        w_swz_known_.assign(p_.slots, false);
-        a_swz_known_.assign(p_.slots, false);
         w_alloc_ = 0;
         admit_.clear();
+        fill_go_ = false;
         fill_active_ = false;
         fill_cnt_ = 0;
-        fill_wslot_ = 0;
+        fill_slot_ = 0;
         fill_a_base_ = 0;
         fill_b_base_ = 0;
         tmemld_pending_ = false;
@@ -256,6 +290,9 @@ class Model {
         wr_slot_ = 0;
         wr_is_a_ = false;
         wr_half_ = 0;
+        wr_key_ = 0;
+        w_cap_valid_ = false;
+        a_cap_valid_ = false;
         w_sel_valid_ = false;
         a_sel_valid_ = false;
         smem_owned_ = false;
@@ -275,12 +312,21 @@ class Model {
 
         const bool is_tmma = in.seq_cmd.op == Op::TMMA;
 
+        // The fill engine's position. A run cycle's address comes from the
+        // REGISTERED descriptor alone; the decide cycle presents no read.
+        const bool fill_run = fill_go_ || fill_active_;
+        const unsigned idx = fill_go_ ? 0u : fill_cnt_;
+        const bool fill_last = fill_run && idx == p_.fill_reads() - 1u;
+        // The engine will present no already-decided read NEXT cycle: it is
+        // idle, or the fill it is running is on its last read this cycle.
+        const bool fill_free = !fill_run || fill_last;
+
         // compute_stage_fill_startable(): an op waiting at the arrival head,
-        // the previous fill's last read retired, no TMEMLD burst still owed on
+        // the previous fill's last read retiring, no TMEMLD burst still owed on
         // the same read ports, and — for an op that uses the buffer — a free
         // pair slot. The two capacity terms are the RTL's own and never fire in
         // a correctly sized cluster.
-        const bool startable = in.seq_valid && !fill_active_ && !tmemld_pending_ &&
+        const bool startable = in.seq_valid && fill_free && !tmemld_pending_ &&
                                admit_.size() < p_.admit_depth && !in.inflight_full &&
                                (!is_tmma || slots_in_use() < p_.slots);
         // TAKEN-WHEN: a TMMA needs the read-port grant COMMITTED; TMEMLD and
@@ -307,46 +353,34 @@ class Model {
         c.str_a_slot = c.str_w_slot;
         c.str_ready = !c.str_uses_slot || slot_ready_[c.str_w_slot];
 
-        // The fill address generator: index 0 on the start cycle, then one
-        // aligned bank row per elapsed cycle in the pinned order.
-        const bool fill_start = admit_fire && is_tmma;
-        const bool fill_run = fill_start || fill_active_;
-        const unsigned idx = fill_start ? 0u : fill_cnt_;
-        const unsigned a_base_cur = fill_start ? in.seq_cmd.a_base : fill_a_base_;
-        const unsigned b_base_cur = fill_start ? in.seq_cmd.b_base : fill_b_base_;
-        const unsigned last_idx = fetch_cycles(p_, a_base_cur, b_base_cur) - 1u;
-        const bool fill_last = fill_run && idx == last_idx;
-        const unsigned wslot_cur = fill_start ? w_alloc_ : fill_wslot_;
-
-        // str_ready TWO cycles early: a fill on its PENULTIMATE read this cycle
-        // makes its slot resident two cycles hence. The two-cycle read-out
-        // obliges the sequencer to drive the weight index two cycles ahead of
-        // the array beat, so this — not str_ready — is what its start decision
-        // reads. (fill_last is ORed in for the degenerate single-read fill,
-        // where the penultimate index would underflow.)
-        const unsigned penult_idx = last_idx == 0 ? 0u : last_idx - 1u;
+        // str_ready rd_lead cycles early: from the lookahead index onward the
+        // fill makes its slot resident within rd_lead cycles. The three-cycle
+        // read-out obliges the sequencer to drive the weight index three cycles
+        // ahead of the array beat, so this — not str_ready — is what its start
+        // decision reads.
         c.str_ready_next3 =
             c.str_ready || (c.str_uses_slot && fill_run &&
-                            wslot_cur == c.str_w_slot &&
-                            (fill_last || idx >= penult_idx));
+                            fill_slot_ == c.str_w_slot &&
+                            idx >= p_.lead_index());
 
         // A TMEMLD's single full-bandwidth burst. Structurally exclusive with a
-        // fill (an admitted TMEMLD blocks every fill start until its burst is
-        // taken), so the address port is a mux and not an arbiter.
+        // fill (an admitted TMEMLD blocks every fill decision until its burst
+        // is taken), so the address port is a mux and not an arbiter.
         const bool burst_fire =
             in.str_take && tick && c.str_valid && c.str_cmd.op == Op::TMEMLD;
         c.smem_rd_en = tick && (fill_run || burst_fire);
         c.smem_rd_addr =
-            fill_run ? fill_read_address(p_, a_base_cur, b_base_cur, idx)
+            fill_run ? fill_read_address(p_, fill_a_base_, fill_b_base_, idx)
                      : c.str_cmd.a_base;
 
-        // compute_needs_smem_request(): (a) a TMEMLD next to start, through and
-        // including its burst cycle; (b) a fill in progress; (c) a fill that
-        // could start this cycle but for the grant.
+        // compute_needs_smem_request(): (a) a TMEMLD next to start BY THE START
+        // CURSOR, through and including its burst cycle; (b) a fill staged or
+        // in progress; (c) a fill that could be decided this cycle but for the
+        // grant.
         const bool nxt_valid = !admit_.empty() || in.seq_valid;
         const Op nxt_op = !admit_.empty() ? admit_.front().cmd.op : in.seq_cmd.op;
-        c.smem_req = (nxt_valid && nxt_op == Op::TMEMLD) || fill_active_ ||
-                     (startable && is_tmma);
+        c.smem_req = (nxt_valid && !in.start_gap && nxt_op == Op::TMEMLD) ||
+                     fill_run || (startable && is_tmma);
         // The grant is REGISTERED and asserted only once the committed
         // read-port-busy status is clear; the acquire wire is COMBINATIONAL
         // backward, asserted on the staging cycle alone.
@@ -375,99 +409,57 @@ class Model {
         // this slot and not the next one.
         const unsigned alloc_w = w_alloc_;
 
-        const bool fill_start = admit_fire && is_tmma;
-        const bool fill_run = fill_start || fill_active_;
-        const unsigned idx = fill_start ? 0u : fill_cnt_;
-        const unsigned a_base_cur = fill_start ? in.seq_cmd.a_base : fill_a_base_;
-        const unsigned b_base_cur = fill_start ? in.seq_cmd.b_base : fill_b_base_;
-        const unsigned last_idx = fetch_cycles(p_, a_base_cur, b_base_cur) - 1u;
-        const bool fill_last = fill_run && idx == last_idx;
-        const bool fill_is_a = idx >= tile_fetches(p_, b_base_cur);
-        const unsigned fill_half = fill_is_a
-                                       ? idx - tile_fetches(p_, b_base_cur)
-                                       : idx;
-        const unsigned wslot_cur = fill_start ? alloc_w : fill_wslot_;
+        const bool fill_decide = admit_fire && is_tmma;
+        const bool fill_run = fill_go_ || fill_active_;
+        const unsigned idx = fill_go_ ? 0u : fill_cnt_;
+        const bool fill_last = fill_run && idx == p_.fill_reads() - 1u;
+        const bool fill_is_a = idx >= p_.fetch_per_tile();
+        const unsigned fill_half =
+            fill_is_a ? idx - p_.fetch_per_tile() : idx;
         const bool burst_fire =
             take_fire && c.str_valid && c.str_cmd.op == Op::TMEMLD;
 
-        // ---- the fill write pipeline: the bank row addressed on cycle k
-        // arrives during k+1, so its destination travels one cycle behind the
-        // address generator, and the read-out forwards it in the same cycle.
-        const bool wr_valid = wr_valid_;
-        const unsigned wr_slot = wr_slot_;
-        const bool wr_is_a = wr_is_a_;
-        const unsigned wr_half = wr_half_;
-
-        // ---- read-out: MUX stage, then SELECT stage ------------------------
-        // The port is a synchronous RAM read with one extra stage. Cycle X
-        // takes the index, forwards the section 2.2 key, applies the XOR
-        // un-permutation and qualifies the read-during-write bypass against the
-        // fill read presented on that same cycle; cycle X+1 muxes; the row is
-        // on the port at X+2. The MUX below therefore runs on the PREVIOUS
-        // cycle's select, against the buffer as it stands BEFORE this cycle's
-        // fill write and against the bank row that just came back.
+        // ---- read-out: MUX stage -------------------------------------------
+        // The port is a synchronous RAM read two stages deeper than the
+        // prim_ram_sdp shape. This cycle muxes what was SELECTED at the end of
+        // the previous one, over the buffer AS IT STANDS NOW — before this
+        // cycle's fill write lands, and with no path from the scratchpad return
+        // bus, because there is no read-during-write bypass.
         RegOut next = out_;
         next.burst_data_valid = burst_fire;
         next.w_rd_valid = w_sel_valid_;
         next.a_rd_valid = a_sel_valid_;
         if (w_sel_valid_) {
-            if (w_sel_byp_) {
-                next.w_rd_data = chunk_of(in.smem_rd_data, w_sel_sub_);
-                next.w_rd_data_known = true;
-            } else {
-                next.w_rd_data = wbuf_[w_sel_slot_][w_sel_chunk_];
-                next.w_rd_data_known =
-                    wbuf_known_[w_sel_slot_][w_sel_chunk_];
-            }
+            next.w_rd_data = wbuf_[w_sel_slot_][w_sel_row_];
+            next.w_rd_data_known = wbuf_known_[w_sel_slot_][w_sel_row_];
         }
         if (a_sel_valid_) {
-            if (a_sel_byp_) {
-                next.a_rd_data = chunk_of(in.smem_rd_data, a_sel_sub_);
-                next.a_rd_data_known = true;
-            } else {
-                next.a_rd_data = abuf_[a_sel_slot_][a_sel_chunk_];
-                next.a_rd_data_known =
-                    abuf_known_[a_sel_slot_][a_sel_chunk_];
-            }
+            next.a_rd_data = abuf_[a_sel_slot_][a_sel_row_];
+            next.a_rd_data_known = abuf_known_[a_sel_slot_][a_sel_row_];
         }
 
-        // SELECT, for the mux one cycle from now. The weight key is forwarded
-        // straight off the arriving command on a fill-start cycle aimed at the
-        // slot being allocated: the per-slot key is only written at the END of
-        // that cycle.
-        const unsigned fill_tgt_slot = wslot_cur;
-        const unsigned w_key = (fill_start && alloc_w == in.w_rd_slot)
-                                   ? swizzle_key(in.seq_cmd.b_base)
-                                   : w_swz_[in.w_rd_slot];
-        const unsigned a_key = a_swz_[in.a_rd_slot];
-        const unsigned w_sel = swizzle_chunk(in.w_rd_row, w_key);
-        const unsigned a_sel = swizzle_chunk(in.a_rd_row, a_key);
-        const bool w_byp = fill_run && !fill_is_a &&
-                           fill_tgt_slot == in.w_rd_slot &&
-                           fill_half == w_sel / p_.chunks_per_fetch();
-        const bool a_byp = fill_run && fill_is_a &&
-                           fill_tgt_slot == in.a_rd_slot &&
-                           fill_half == a_sel / p_.chunks_per_fetch();
-        const bool w_sel_valid_next = in.w_rd_en;
-        const bool a_sel_valid_next = in.a_rd_en;
-
-        // ---- the buffer write itself ---------------------------------------
-        if (wr_valid) {
-            const unsigned first = wr_half * p_.chunks_per_fetch();
+        // ---- the fill write, with the section 2.2 normalization -------------
+        // The bank row addressed on cycle k arrives during k+1, so its
+        // destination and its swizzle key travel one cycle behind the address
+        // generator. Logical row (group, sub) of the landing group takes
+        // physical chunk sub ^ key, which is the whole permutation: it preserves
+        // bit 3, so no chunk crosses into the other group.
+        if (wr_valid_) {
+            const unsigned first = wr_half_ * p_.chunks_per_fetch();
             for (unsigned sub = 0; sub < p_.chunks_per_fetch(); sub++) {
-                const Row chunk = chunk_of(in.smem_rd_data, sub);
-                if (wr_is_a) {
-                    abuf_[wr_slot][first + sub] = chunk;
-                    abuf_known_[wr_slot][first + sub] = true;
+                const Row chunk = chunk_of(in.smem_rd_data, sub ^ wr_key_);
+                if (wr_is_a_) {
+                    abuf_[wr_slot_][first + sub] = chunk;
+                    abuf_known_[wr_slot_][first + sub] = true;
                 } else {
-                    wbuf_[wr_slot][first + sub] = chunk;
-                    wbuf_known_[wr_slot][first + sub] = true;
+                    wbuf_[wr_slot_][first + sub] = chunk;
+                    wbuf_known_[wr_slot_][first + sub] = true;
                 }
             }
         }
 
         // ---- slot lifetime -------------------------------------------------
-        // A slot is held from the cycle its fill starts until its operand
+        // A slot is held from the cycle its fill is DECIDED until its operand
         // stream ends at S + DIM; the countdown is loaded on the take, which
         // IS S.
         for (unsigned s = 0; s < p_.slots; s++) {
@@ -480,40 +472,56 @@ class Model {
                 stream_cnt_[s]--;
             }
         }
-        if (fill_start) {
+        if (fill_decide) {
             slot_busy_[alloc_w] = true;
             slot_ready_[alloc_w] = false;
-            w_swz_[alloc_w] = swizzle_key(in.seq_cmd.b_base);
-            w_swz_known_[alloc_w] = true;
-            // The slot's weight tile is about to be replaced, so nothing about
+            slot_claimed_[alloc_w] = true;
+            // The slot's tile pair is about to be replaced, so nothing about
             // its old contents is predictable until this fill's writes land.
-            for (unsigned c2 = 0; c2 < p_.dim; c2++) wbuf_known_[alloc_w][c2] = false;
-            a_swz_[alloc_w] = swizzle_key(in.seq_cmd.a_base);
-            a_swz_known_[alloc_w] = true;
-            for (unsigned c2 = 0; c2 < p_.dim; c2++)
-                abuf_known_[alloc_w][c2] = false;
+            for (unsigned r = 0; r < p_.dim; r++) {
+                wbuf_known_[alloc_w][r] = false;
+                abuf_known_[alloc_w][r] = false;
+            }
             w_alloc_ = (alloc_w + 1u) % p_.slots;
         }
         // The last fill read retires this cycle, so the operands are resident
         // from the next one — the sim's ready_cycle exactly.
         if (fill_last) {
-            slot_ready_[wslot_cur] = true;
+            slot_ready_[fill_slot_] = true;
         }
         if (take_fire && c.str_uses_slot) {
             slot_streaming_[c.str_w_slot] = true;
             stream_cnt_[c.str_w_slot] = p_.dim - 1u;
         }
 
-        // ---- fill sequencing ------------------------------------------------
-        if (fill_start) {
-            fill_active_ = last_idx != 0;
+        // ---- fill write descriptor for the NEXT cycle ------------------------
+        // Read off THIS cycle's run position, before the sequencing below moves
+        // it. The key is the landing tile's, so by the data-return cycle it is a
+        // register and nothing on the write path reaches back into the command
+        // stream.
+        const bool wr_valid_next = fill_run;
+        const unsigned wr_slot_next = fill_slot_;
+        const bool wr_is_a_next = fill_is_a;
+        const unsigned wr_half_next = fill_half;
+        const unsigned wr_key_next =
+            swizzle_key(fill_is_a ? fill_a_base_ : fill_b_base_);
+
+        // ---- fill sequencing -------------------------------------------------
+        // fill_go_ is the decide/act flop: a decision made this cycle presents
+        // its first read the next one, and the run counter picks up from there.
+        const bool fill_go_next = fill_decide;
+        if (fill_go_) {
+            fill_active_ = p_.fill_reads() != 1u;
             fill_cnt_ = 1;
-            fill_wslot_ = alloc_w;
-            fill_a_base_ = in.seq_cmd.a_base;
-            fill_b_base_ = in.seq_cmd.b_base;
         } else if (fill_active_) {
             fill_cnt_++;
             if (fill_last) fill_active_ = false;
+        }
+        fill_go_ = fill_go_next;
+        if (fill_decide) {
+            fill_slot_ = alloc_w;
+            fill_a_base_ = in.seq_cmd.a_base;
+            fill_b_base_ = in.seq_cmd.b_base;
         }
         // At most one TMEMLD is ever outstanding: admitting one blocks every
         // subsequent admit until its burst is taken.
@@ -523,12 +531,12 @@ class Model {
             tmemld_pending_ = false;
         }
 
-        // ---- fill write descriptor for the NEXT cycle -----------------------
-        wr_valid_ = fill_run;
-        if (fill_run) {
-            wr_slot_ = wslot_cur;
-            wr_is_a_ = fill_is_a;
-            wr_half_ = fill_half;
+        wr_valid_ = wr_valid_next;
+        if (wr_valid_next) {
+            wr_slot_ = wr_slot_next;
+            wr_is_a_ = wr_is_a_next;
+            wr_half_ = wr_half_next;
+            wr_key_ = wr_key_next;
         }
 
         // ---- admit queue -----------------------------------------------------
@@ -543,21 +551,29 @@ class Model {
             admit_.push_back(e);
         }
 
-        // ---- read-out SELECT registers ----------------------------------------
-        if (w_sel_valid_next) {
-            w_sel_slot_ = in.w_rd_slot;
-            w_sel_chunk_ = w_sel;
-            w_sel_byp_ = w_byp;
-            w_sel_sub_ = w_sel % p_.chunks_per_fetch();
+        // ---- read-out SELECT and INDEX CAPTURE registers ---------------------
+        // SELECT takes what CAPTURE holds; CAPTURE takes the port. Read in that
+        // order, so one cycle's index cannot skip a stage.
+        w_sel_valid_ = w_cap_valid_;
+        if (w_cap_valid_) {
+            w_sel_slot_ = w_cap_slot_;
+            w_sel_row_ = w_cap_row_;
         }
-        if (a_sel_valid_next) {
-            a_sel_slot_ = in.a_rd_slot;
-            a_sel_chunk_ = a_sel;
-            a_sel_byp_ = a_byp;
-            a_sel_sub_ = a_sel % p_.chunks_per_fetch();
+        a_sel_valid_ = a_cap_valid_;
+        if (a_cap_valid_) {
+            a_sel_slot_ = a_cap_slot_;
+            a_sel_row_ = a_cap_row_;
         }
-        w_sel_valid_ = w_sel_valid_next;
-        a_sel_valid_ = a_sel_valid_next;
+        w_cap_valid_ = in.w_rd_en;
+        if (in.w_rd_en) {
+            w_cap_slot_ = in.w_rd_slot;
+            w_cap_row_ = in.w_rd_row;
+        }
+        a_cap_valid_ = in.a_rd_en;
+        if (in.a_rd_en) {
+            a_cap_slot_ = in.a_rd_slot;
+            a_cap_row_ = in.a_rd_row;
+        }
 
         // ---- ownership grant --------------------------------------------------
         if (!smem_owned_ && c.smem_req && !in.smem_port_busy) {
@@ -574,7 +590,9 @@ class Model {
     // ---- introspection a scenario or a coverage check needs ----------------
     bool slot_ready(unsigned s) const { return slot_ready_[s]; }
     bool slot_busy(unsigned s) const { return slot_busy_[s]; }
-    bool fill_active() const { return fill_active_; }
+    // A fill is RUNNING when it is presenting reads, which starts the cycle
+    // after its decision.
+    bool fill_running() const { return fill_go_ || fill_active_; }
     bool tmemld_pending() const { return tmemld_pending_; }
     bool owns_port() const { return smem_owned_; }
     unsigned admit_size() const { return static_cast<unsigned>(admit_.size()); }
@@ -591,16 +609,15 @@ class Model {
     bool may_take_tmemld(const Comb& c) const {
         return c.str_valid && (c.str_cmd.op != Op::TMEMLD || smem_owned_);
     }
-    // A read port is DEFINED when the addressed slot's section 2.2 key is
-    // known — either latched by an earlier fill start, or forwarded off the
-    // command arriving this cycle.
+    // A read port is DEFINED when some fill has CLAIMED the addressed slot: the
+    // read side carries no key, so what a read needs is a slot the buffer has
+    // been given a tile pair for — either by an earlier fill decision or by the
+    // one being made this cycle.
     bool w_read_defined(const Inputs& in) const {
-        if (w_swz_known_[in.w_rd_slot]) return true;
-        const Comb c = comb(in, /*stall=*/false);
-        return c.seq_take && in.seq_cmd.op == Op::TMMA && w_alloc_ == in.w_rd_slot;
+        return slot_claimed(in, in.w_rd_slot);
     }
     bool a_read_defined(const Inputs& in) const {
-        return a_swz_known_[in.a_rd_slot];
+        return slot_claimed(in, in.a_rd_slot);
     }
 
  private:
@@ -609,6 +626,12 @@ class Model {
         unsigned slot = 0;
         bool uses_slot = false;
     };
+
+    bool slot_claimed(const Inputs& in, unsigned slot) const {
+        if (slot_claimed_[slot]) return true;
+        const Comb c = comb(in, /*stall=*/false);
+        return c.seq_take && in.seq_cmd.op == Op::TMMA && w_alloc_ == slot;
+    }
 
     Row chunk_of(const BankRow& row, unsigned sub) const {
         Row out{};
@@ -621,18 +644,18 @@ class Model {
     std::vector<bool> slot_busy_;
     std::vector<bool> slot_ready_;
     std::vector<bool> slot_streaming_;
+    // Set the first time a fill claims the slot; never cleared. It is the
+    // read-port legality predicate, not architectural state.
+    std::vector<bool> slot_claimed_;
     std::vector<unsigned> stream_cnt_;
-    std::vector<unsigned> w_swz_;
-    std::vector<unsigned> a_swz_;
-    std::vector<bool> w_swz_known_;
-    std::vector<bool> a_swz_known_;
     unsigned w_alloc_ = 0;
 
     std::deque<Entry> admit_;
 
+    bool fill_go_ = false;
     bool fill_active_ = false;
     unsigned fill_cnt_ = 0;
-    unsigned fill_wslot_ = 0;
+    unsigned fill_slot_ = 0;
     unsigned fill_a_base_ = 0;
     unsigned fill_b_base_ = 0;
     bool tmemld_pending_ = false;
@@ -641,18 +664,22 @@ class Model {
     unsigned wr_slot_ = 0;
     bool wr_is_a_ = false;
     unsigned wr_half_ = 0;
+    unsigned wr_key_ = 0;
 
-    // The read-out SELECT stage, one set per specialized port.
+    // The read-out's INDEX CAPTURE and SELECT stages, one set per specialized
+    // port.
+    bool w_cap_valid_ = false;
+    unsigned w_cap_slot_ = 0;
+    unsigned w_cap_row_ = 0;
+    bool a_cap_valid_ = false;
+    unsigned a_cap_slot_ = 0;
+    unsigned a_cap_row_ = 0;
     bool w_sel_valid_ = false;
     unsigned w_sel_slot_ = 0;
-    unsigned w_sel_chunk_ = 0;
-    bool w_sel_byp_ = false;
-    unsigned w_sel_sub_ = 0;
+    unsigned w_sel_row_ = 0;
     bool a_sel_valid_ = false;
     unsigned a_sel_slot_ = 0;
-    unsigned a_sel_chunk_ = 0;
-    bool a_sel_byp_ = false;
-    unsigned a_sel_sub_ = 0;
+    unsigned a_sel_row_ = 0;
 
     bool smem_owned_ = false;
 

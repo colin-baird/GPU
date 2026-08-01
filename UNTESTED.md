@@ -71,6 +71,65 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** deferred — `sim/tests/test_tensor_boundary_trace.cpp` covers every logical-time stream against a committed golden plus schema-invariant assertions, but its fixture never produces a global writeback stall (that needs a co-scheduled load-gather vs fixed-latency writeback collision coincident with tensor activity — the `test_tensor_stall_coincidence.cpp` contention recipe — and keeping the golden's cycle numbers stable while inducing it is a separate fixture-design problem). The stream is exercised untargeted: workload dumps containing `STALL` records were byte-identical across repeated runs and `--jobs` in validation, and the stall-freeze path itself is pinned by the existing tensor stall-coincidence tests.
 - **Test priority:** medium (load-bearing for Phase 1 replay — the comparator re-injects the recorded stall pattern; the Phase 1 harness work should either add the targeted case or subsume it via its mutation-check gate)
 
+### Tensor realignment pass: mutant copies regenerated — realignment complete
+- **Date:** 2026-08-01
+- **Commit:** (this change)
+- **What changed:** The timing model adopted the four RTL-true schedule terms the cluster timing campaign produced (divergences D2–D5, `resources/project_status.md` § RTL Bring-Up Status): a move's write-present and completion at `S+2` (`kMoveCompletionOffset`) split from the `S+1` chain point the next op's order bound reads (`kMoveChainOffset`, matching `tensor_seq`'s `comp_cnt_q` hold on a move commit), the array's beat-bus input register (`tensor_array_input_stage_depth`, so `tmma_completion_offset()` = S+55), the fill decide/act split (reads at decide+1..decide+4, the SMEM grant window extended to span the decide cycle), and the 3-deep staging read-out (`tensor_stage_readout_depth`, mirrored as the residency lookahead's clamp). Spec §4.6.1/§5.7, `timing_reference_traces.md` Group E, `perf_sim_arch.md` and `trace_and_perf_counters.md` are updated in the same changeset, and `sim/tests/data/tensor_boundary_golden.trace` is regenerated.
+  **RTL-harness half (2026-08-01).** Every harness layer is re-derived from the
+  shipped RTL's module headers and the spec, and **every compensation shim is
+  deleted**: `propagate_rtl_schedule()` and `kArrayInStage` (replay_schedule),
+  the drain replay's `g_move_write_present_shift`, the cluster replay's and
+  cluster lockstep's `g_move_completion_shift`, and the six
+  `--mutate=no-move-shift` CTest arms that mutated them. Replay timing now comes
+  from the capture verbatim. The layers retargeted: the four C++ contract models
+  (`tensor_stage_model.h` rewritten for the decide/act fill, the write-side §2.2
+  normalization and the 3-stage keyless read-out; `tensor_seq_model.h`
+  `rd_lead` 3 / `tmma_lat` 55; `tensor_drain_model.h` `array_lat` 36,
+  `tmma_lat` 55, `P = S-(RD_LEAD-1)`, drive at `P+1+lookahead+i+L`), their
+  scenario suites, `tb_tensor_array.cpp` (`kLat` 36), the bound SVA
+  (`tensor_stage_sva` fill shadow now staged through `sh_go_q` with the
+  residency countdown loaded at `FILL_LEN` and a 3-deep read-out shadow;
+  `tensor_array_sva` re-anchored on the PORT valids with `LAT` 36), the seven
+  replays, and the seven locksteps.
+- **Why untested:** the SIM half is fully covered — every pinned expectation in `test_tensor_orchestrator.cpp`, `test_timing_components.cpp`, `test_smem_stream_arbitration.cpp`, `test_tensor_stage_buffer.cpp`, `test_tmem_parity_gate.cpp`, `test_reference_traces.cpp` and `test_tensor_boundary_trace.cpp` was re-derived and the whole non-RTL suite is green, including every GPT-2 bit-exact gate. The RTL half was covered next (213 green / 3 red at that point), leaving the **mutant copies** under `rtl/tb/*/mutants/` as the last stale layer.
+
+  **Update 2026-08-01 — mutant half resolved; this entry's untested claim is
+  discharged.** All four copies are regenerated from the current
+  `rtl/core/<unit>.sv` and the mutation sets re-chosen against the shipped
+  microarchitecture: `tensor_cmd_fe` 5 arms (unchanged — the unit did not move),
+  `tensor_stage` 13 (was 8), `tensor_seq` 14 (was 10), `tensor_drain` 12
+  (unchanged in count, re-derived onto `LEAD_D = ARRAY_LAT`). Added arms cover
+  the campaign's new load-bearing clauses: the fill decide/act split on both its
+  address-port and its admission side, the write-side §2.2 key staging, the
+  INDEX CAPTURE register, the ownership request's start-cursor qualifier, the
+  three-cycle commit lead, the move commit gate, the descriptor cycle
+  `P = commit + 1`, and the move chain point `S + 1` (the D2 resolution). Every
+  arm is verified: each named scenario FAILS through `expect_tb_failure.sh` and
+  all four mutant baselines PASS. The whole `^rtl_` sweep is **229/229 green**
+  (was 216 with 3 red), L0 40/40, both `--x-assign` modes identical.
+
+  A new mechanical gate, `rtl_mutant_drift_<unit>` (`rtl/tb/mutant_drift_guard.py`),
+  now makes staleness self-reporting: it collapses each copy's `ifdef MUT_*`
+  constructs to their `else` arms and diffs the result against the unit
+  character for character, so the next campaign that edits a unit without
+  regenerating its copy goes red instead of leaving vacuous gates. Proven by
+  deliberate break — a one-line comment added to `rtl/core/tensor_drain.sv`
+  turns the gate red with a diff naming the line; reverted.
+
+  **Coverage hole reported, not covered:** `tensor_seq`'s `start_gap` output has
+  no L1 observer at all (the seq TB neither samples nor models it), and
+  `tensor_stage`'s emulated sequencer asserts its `start_gap` input for the
+  single take cycle only, never for a multi-cycle commit lead with a TMEMLD
+  behind it. A mutation that DROPS the `!start_gap` qualifier from the ownership
+  request's TMEMLD clause therefore passes every stage scenario, so no such arm
+  is registered; `MUT_REQ_START_GAP_INVERTED` pins the term's presence and
+  polarity instead. Closing it needs a seq-side observer for `start_gap` and a
+  stage-side driver that holds it across a lead — scenario-suite work, for the
+  test-author round rather than the mutant round.
+- **Test priority:** resolved for the mutant half; the residual `start_gap` L1
+  scenario gap above is medium (covered at L2/L3 by the cluster replay and the
+  lockstep against the sim's own `TensorUnit`)
+
 ### RTL tensor_seq: cluster fit harvested; verification realignment deferred
 
 **Update 2026-07-31:** the `rtl-tensor-cluster` fit is harvested — the index leg was the dominant family at −0.924 ns and the INDEX CAPTURE stage (`TENSOR_RD_LEAD` 3) eliminated it; the cluster is gated at 133 MHz (150 MHz residual = the global stall broadcast). The physical question this entry deferred is answered; what remains is the realignment-pass work shared with the entries below.
@@ -94,6 +153,8 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** two open items. **(a) SYNTH-PENDING:** the removal deletes an address comparator, three residency registers and a round-robin pointer from `tensor_stage`, so the harvested P10 cluster fit's resource equalities and −0.661 ns slack are stale until the next `rtl-tensor-cluster` fit confirms them (`fpga_resource_budget.md`'s P10 row carries the same flag). **(b) RTL directed coverage deferred:** three L1 mutation arms and two directed scenarios were deleted outright because the behavior they discriminated no longer exists. `REUSE_FETCHES_A` mutated the skip itself. `NO_KEY_FORWARD` and `NO_BYPASS` mutated the read-during-write forwarding path and its §2.2 key forward, whose ONLY observable window was a reuse fill's beat-0 index cycle — with every fill four reads long, no operand beat is ever muxed while its row is still on the SMEM return bus, so both mutants now pass the scenario and their expect-fail arms would report red for a defect that has become unobservable by construction (the shipped unit has carried no bypass since the read-out went three-deep). The surviving scenario was renamed `scenario_read_out_tightest_lead` — it still pins that a weight run begun on the first `str_ready_next3` cycle returns every row, which is the claim that outlives the bypass. The remaining RTL harnesses were only carried through mechanically — they are part of the standing red set awaiting the single realignment pass, so no RTL test currently asserts the always-refetch behavior. Sim-side coverage IS in place: `sim/tests/test_tensor_stage_buffer.cpp` pins `fetch_cycles == 4 × fills` including a repeated-`a_base` pair, `test_smem_stream_arbitration.cpp` pins the grant window equal for repeated and distinct bases, and the `test_tensor_boundary_trace.cpp` golden records both back-to-back same-`a_base` fills at their full four reads.
 - **Test priority:** high (the cluster refit is the gate; the RTL directed case lands with the realignment pass)
 
+  **Update 2026-08-01 — clause (b) resolved.** The realignment pass re-derived the always-refetch behavior into the RTL harnesses: `tensor_stage_model.h`'s fill length is the compile-time `fill_reads()` with no residency compare, `scenario_fill_read_order` (renamed from `..._cold`, which was meaningless once reuse went) pins the four-read B-then-A walk from `decide + 1`, and `scenario_start_gate`'s second arm re-runs the whole gate window on a fill whose activation base repeats the previous one's. The read-out has no bypass and the model carries none.
+
 ### RTL tensor_stage: fill decide/act pipeline + §2.2 key replication — fit confirmed; realignment deferred
 
 **Update 2026-07-31:** clause (a) is resolved — the refit shows the `head_data_q -> w_rd_sel_q` admission family GONE (was −1.63 ns) and the key-broadcast family reduced −0.99 → −0.28 ns; final cluster fit −0.661 ns at 150 MHz / gated 133 MHz. Clause (b) remains.
@@ -102,6 +163,8 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **What changed:** `rtl/core/tensor_stage.sv` — two timing-closure changes aimed at the two violating families of the cluster fit. (1) The fill decision is split from its action: the whole admission cone resolves at cycle k into `fill_go_q` plus the fill descriptor, and the first scratchpad read, its address and the read-out bypass compare all happen at k+1 off registers alone. Admission timing (`seq_take`, the admit push, the `str_*` view, the TMEMLD block, back-to-back fill spacing) is unchanged; every fill read, `slot_ready_q`, the readiness lookahead and any residency-bound tile start move by exactly one cycle. (2) The §2.2 crossbar key is replicated one copy per crossbar output chunk under a Quartus `DONT_MERGE_REGISTER` attribute, with the original kept for the read-side bypass XOR.
 - **Why untested:** two open items. **(a) SYNTH-PENDING:** the whole point of the change is slack in the `rtl-tensor-cluster` fit, and nothing is physically true until that fit says so — the cluster refit must confirm the `head_data_q -> w_rd_sel_q` family and the `fill_wr_key_q -> wbuf_q/abuf_q` family both clear, and that the +24 replicated key registers cost nothing that matters. **(b) Verification realignment deferred:** the directed TBs (`rtl_tb_tensor_stage*`), the bound SVA's fill shadow (`p_fill_read_addr` and its family, which model the fill read as landing on the admit cycle), the L2 replays (`rtl_replay_tensor_{stage,seq,cluster}`, whose expectations come from the timing model's own fill cycles) and the lockstep cosim all pin the undivided fill timing and are red on the one-cycle offset alone. Retargeting them — and deciding how the harnesses carry the term — is a single realignment pass held until the fit result is in, so the tree does not pay for a shim it may not keep. Interim evidence that the red set is a shift and not a break: all 22 directed-TB failures carry one identical signature (on the fill's decide cycle the expected `rd=1@<b_base>` is absent while `take`, `req`, the `str_*` view, the slot allocation and the ready flags are bit-identical), and a boundary observation of two back-to-back TMMAs shows both admits on their original cycles, all six fill reads at decide+1 in the pinned order with the correct addresses, `str_ready` at decide+fetch+1, and the grant released one cycle after the last read.
 - **Test priority:** high (the cluster fit is the gate this change exists for; the realignment pass follows it)
+
+  **Update 2026-08-01 — clause (b) resolved.** The decide/act split is now the harnesses' own shape: `tensor_stage_model.h` carries `fill_go_`, the SVA fill shadow carries `sh_go_q` (so `p_fill_read_addr` and `p_no_stray_read` state that the decide cycle drives NO address), the residency countdown loads `FILL_LEN` at the decide cycle, and the stage/seq/cluster replays reconstruct a TMMA's admit cycle as `first fill read - 1`.
 
 ### RTL tensor orchestrator: registered index leg / `TENSOR_RD_LEAD` 3 — fit confirmed; realignment deferred
 
@@ -112,6 +175,8 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** two open items. **(a) SYNTH-PENDING:** the change exists to clear the P10 cluster fit's violating family (`tensor_seq` counters -> `tensor_stage.w_rd_sel_q`/`w_rd_byp_q`, −1.128 ns at 150 MHz / −0.337 ns at 133 MHz). Nothing is physically true until a refit says so; the refit must confirm that family clears and that the deeper read-out did not move the worst path elsewhere. Quartus Analysis & Elaboration on `tensor_stage` at the new shape passes on the worker (0 errors), so L0 is green on the physical frontend too; the FIT is what remains. **(b) Verification realignment deferred:** the directed TBs, bound SVA, L2 replays and lockstep cosim all hardcode a two-cycle read-out (the C++ models carry their own `RD_LEAD = 2`; the SVA bind files named `str_ready_next2`), so those targets are red — the port rename has since been carried through the harnesses, binds and mutant copies, so they build and fail at runtime on their stale cycle arithmetic rather than breaking the build. All 40 L0 gates plus `no_plan_refs_lint` pass. The two `mutants/*_mut.sv` copies carry the renamed port but are otherwise **stale copies of the pre-change logic**, and since they read `tensor_pkg::TENSOR_RD_LEAD` their baselines are red too — their result no longer speaks for the shipped units either way. This all joins the same single realignment pass already deferred for the fill decide/act split. Interim evidence that the red set is a shift and not a break, taken from an out-of-tree build that aliases the port name back: `rtl_tb_tensor_seq_x0` fails 26 of 32 cases with ONE signature (`obs.str_take == want.str_take`, the DUT take one cycle later than the harness's `RD_LEAD = 2` arithmetic wants) and no SVA firing, no X, no hang; `rtl_tb_tensor_stage_x0` fails 22 of 26 — the SAME 22 with the SAME pre-existing decide/act signature, i.e. this change adds no new stage failure (the readiness change is masked, since every scenario aborts at the earlier decide-cycle mismatch). A cluster boundary probe over three TMMAs, a TMEMZ at residual lead 3, a TMEMZ at residual lead 0 and a TMEMLD confirms every hand-derived cycle: W beat 0 at S, A beat 0 at S+1, the 16-cycle back-to-back cadence, descriptors at S-2, accumulate reads at S+1+i+L, completions at S+55, the TMEMLD burst still bound to its own S, and 48/48 weight beats plus 48/48 activation beats byte-exact against the §2.2-swizzled golden — including both exact-zero-margin cases, the cold A-lo beat and the reuse B-lo beat that WAS the bypass at read-out depth 2.
 - **Test priority:** high (the cluster refit is the gate this change exists for; the realignment pass follows it)
 
+  **Update 2026-08-01 — clause (b) resolved for everything but the mutants.** `RD_LEAD = 3` is carried by every harness layer (`tensor_seq_tb::Params::rd_lead`, `tensor_drain_tb::kRdLead`, the replays' own `RD_LEAD`, the SVA's `tensor_pkg::TENSOR_RD_LEAD`), the descriptor cycle is stated as `P = S - (RD_LEAD - 1)` everywhere it appears, and the drain's drive offset is stated as `1 + parity_lookahead` so the `S + 1 + i + L` accumulate identity is RD_LEAD-invariant by construction. The two `mutants/*_mut.sv` copies are still stale and their baselines still red.
+
 ### RTL tensor_array: 20-bit in-array partial sum — fit confirmed; realignment deferred
 
 **Update 2026-07-31:** clause (a) is resolved — the cluster refit measured 36,027 regs / 15,559 ALM (−3,600 / −1,237 vs the pre-narrowing fit) at unchanged 54 M10K / 112 DSP. Clause (b) remains.
@@ -120,5 +185,18 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **What changed:** the array's partial-sum datapath narrows from 32 to `TENSOR_ARRAY_PSUM_W = 2*ACT_W + clog2(DIM) = 20` bits, sign-extended to INT32 at the array exit. `rtl/core/tensor_pkg.sv` adds `TENSOR_ARRAY_PSUM_W` / `TENSOR_ARRAY_OUT_ROW_BITS` (320) with the bound derivation; `tensor_pe.sv` narrows the psum ports and the accumulate adder (the product stays 16 bits and is sign-extended into it); `tensor_array.sv` narrows the north injection, the 256 PE psum columns, the de-skew triangle, the output capture and `out_row_data_q`; `tensor_core_cluster.sv` sign-extends each of the 16 lanes to INT32 as pure wiring at the array -> `tensor_mem` edge. `tensor_mem` and the INT32 TMEM contract are untouched. The narrowing is bit-exact: the array emits the raw tile, so every psum is bounded by `DIM * 16384 = 2^18`.
 - **Why untested:** two open items. **(a) SYNTH-PENDING:** the expected ~4.7 K fewer registers, ~1.5 K fewer carry-chain ALMs and the slack the shorter carry chain should return are geometry arithmetic (`fpga_resource_budget.md`); only the owed `rtl-tensor-cluster` / P4 refit makes them physically true. DSP and M10K are predicted unchanged, so `tensor_array/expected.json` stands as written. **(b) Verification realignment deferred:** the array's harnesses read the output row as 16 INT32 words and the bound SVA declared `out_row_data_q` at 512 bits. The width has since been carried through — the SVA takes `TENSOR_ARRAY_OUT_ROW_BITS`, and the three array harnesses unpack 20-bit lanes and sign-extend (the shared `rtl_replay::unpack_array_out_row()`, duplicated locally in the standalone unit TB) — so the whole tree builds again and the three `rtl_replay_tensor_array_*` scenarios are green, confirming the values end to end. This joins the same single realignment pass already deferred above.
 
-  **Final red set** (whole `^rtl_` sweep, 190 green / 36 red, no build or link failure, no crash, no `--x-assign 0` vs `unique` behavioural difference, L0 40/40 plus `no_plan_refs_lint`): `rtl_tb_tensor_array_x0`, `rtl_tb_tensor_array_xunique`, `rtl_tb_tensor_stage_x0`, `rtl_tb_tensor_stage_xunique`, `rtl_tb_tensor_seq_x0`, `rtl_tb_tensor_seq_xunique`, `rtl_tb_tensor_seq_mutant_baseline`, `rtl_tb_tensor_drain_x0`, `rtl_tb_tensor_drain_xunique`, `rtl_tb_tensor_drain_mutate_walk_off_by_one`, `rtl_tb_tensor_drain_mutant_baseline`, `rtl_replay_tensor_stage_matmul`, `rtl_replay_tensor_seq_matmul`, `rtl_replay_tensor_drain_matmul`, `rtl_replay_tensor_cluster_matmul`, `rtl_replay_tensor_stage_attention`, `rtl_replay_tensor_seq_attention`, `rtl_replay_tensor_drain_attention`, `rtl_replay_tensor_cluster_attention`, `rtl_replay_tensor_stage_gpt2`, `rtl_replay_tensor_seq_gpt2`, `rtl_replay_tensor_drain_gpt2`, `rtl_replay_tensor_cluster_gpt2`, `rtl_lockstep_tensor_array_x0`, `rtl_lockstep_tensor_array_xunique`, `rtl_lockstep_tensor_stage_x0`, `rtl_lockstep_tensor_stage_xunique`, `rtl_lockstep_tensor_seq_x0`, `rtl_lockstep_tensor_seq_xunique`, `rtl_lockstep_tensor_drain_x0`, `rtl_lockstep_tensor_drain_xunique`, `rtl_lockstep_tensor_cluster_x0`, `rtl_lockstep_tensor_cluster_xunique`, `rtl_lockstep_tensor_cluster_tmemld_payload`, `rtl_lockstep_tensor_cluster_tmemld_after_blocked_move`, `rtl_lockstep_tensor_cluster_rd_stall_control`. Interim evidence that the values are unchanged: a standalone Verilator probe drives whole tiles through the array, sign-extends the 20-bit lanes and compares all 256 outputs against the sim oracle `execute_tmma_tile()` — four random tile pairs, the all-(−128)·(−128) corner (every lane +262,144, the value signed 19 bits cannot hold), the all-(−128)·(+127) corner (every lane −260,096) and an alternating-extreme tile that puts both saturating ends in adjacent packed lanes — all bit-exact, 0 mismatches.
+  **The realignment pass's red set is empty** as of the mutant-regeneration
+  round: the whole `^rtl_` sweep is 229/229 green (the three stale mutant
+  baselines that were its last red entries are regenerated — see the tensor
+  realignment entry above), no build or link failure, no crash, no
+  `--x-assign 0` vs `unique` behavioural difference, L0 40/40. Interim evidence that the
+  array's values are unchanged by the 20-bit narrowing: a standalone Verilator
+  probe drives whole tiles through the array, sign-extends the 20-bit lanes and
+  compares all 256 outputs against the sim oracle `execute_tmma_tile()` — four
+  random tile pairs, the all-(−128)·(−128) corner (every lane +262,144, the value
+  signed 19 bits cannot hold), the all-(−128)·(+127) corner (every lane −260,096)
+  and an alternating-extreme tile that puts both saturating ends in adjacent
+  packed lanes — all bit-exact, 0 mismatches. The three
+  `rtl_replay_tensor_array_*` scenarios and both `rtl_lockstep_tensor_array_*`
+  arms now confirm the same end to end over the workload corpus.
 - **Test priority:** high (the cluster refit is the gate; the harness realignment follows it)
