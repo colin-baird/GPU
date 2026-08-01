@@ -219,7 +219,11 @@ module tensor_smem_cluster #(
     // the only thing standing between a one-sided edit and a silently mismatched
     // streamer port.
     //
-    // The check is exact on the three restated constants. The bank ROW WIDTH is
+    // The check is exact on all four restated constants — the three scratchpad
+    // geometry knobs plus the warp-id width (smem_pkg::WARP_W vs
+    // tensor_pkg::TENSOR_WARP_W, whose drift would leave the two halves'
+    // warp-tagged ports at different widths with no other elaboration error,
+    // since no warp signal crosses the pair here). The bank ROW WIDTH is
     // covered transitively: tensor_pkg spells it SMEM_BANKS * 32 and smem_pkg
     // spells it BANKS * WORD_W with WORD_W = 32, so equal BANKS gives equal
     // rows, and the port connections below would fail on width regardless.
@@ -237,7 +241,8 @@ module tensor_smem_cluster #(
     localparam int GEO_MISMATCH =
           ((smem_pkg::SIZE_WORDS == tensor_pkg::SMEM_SIZE_WORDS) ? 0 : 1)
         + ((smem_pkg::ADDR_W     == tensor_pkg::SMEM_ADDR_W)     ? 0 : 1)
-        + ((smem_pkg::BANKS      == tensor_pkg::SMEM_BANKS)      ? 0 : 1);
+        + ((smem_pkg::BANKS      == tensor_pkg::SMEM_BANKS)      ? 0 : 1)
+        + ((smem_pkg::WARP_W     == tensor_pkg::TENSOR_WARP_W)   ? 0 : 1);
 
     generate
     if (GEO_MISMATCH != 0) begin : g_geo_guard

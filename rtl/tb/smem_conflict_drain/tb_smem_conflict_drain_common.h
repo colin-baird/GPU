@@ -59,10 +59,19 @@ struct Coverage {
     uint64_t multi_bank_steps = 0;   // a step using more than one bank
 };
 
-// Cheap deterministic PRNG so the TB has no <random> version dependence.
+// Cheap deterministic PRNG so the TB has no <random> version dependence. The
+// bare LCG state is finalized through an xorshift-multiply before it is
+// returned: an LCG's low bits have a period as short as 2, so a caller taking
+// `value & 1` or `value % 8` off the raw state gets a fixed cycle rather than
+// a choice -- and a regime generator that picks its bank count that way stops
+// exercising half of them.
 inline uint32_t next_rand(uint32_t& state) {
     state = state * 1664525u + 1013904223u;
-    return state;
+    uint32_t x = state;
+    x ^= x >> 16;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    return x;
 }
 
 inline std::string hex(uint32_t value) {

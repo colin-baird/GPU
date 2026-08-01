@@ -1191,7 +1191,10 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
 // An access of EXACTLY degree `d`: d active lanes carrying d distinct words
 // that all map to one bank, so the bank must serve them one per step. Lanes
 // beyond d are inactive, which §2.6 excludes from the residual entirely.
-Access degree_access(bool is_load, uint32_t d, uint32_t dest, uint32_t bank,
+// Parameter order matches tb_smem_unit_common.h's degree_access
+// (is_load, d, bank, dest, seed) so a call site moved between the two files
+// cannot silently transpose the bank and destination.
+Access degree_access(bool is_load, uint32_t d, uint32_t bank, uint32_t dest,
                      uint32_t seed) {
     Access a;
     a.is_load = is_load;
@@ -1236,9 +1239,9 @@ struct ProbeMeasurement {
 ProbeMeasurement probe_arm(const ProbeArm& arm, uint32_t seed) {
     ProbeMeasurement out;
 
-    const Access first = degree_access(arm.is_load, arm.degree, arm.dest, 3,
+    const Access first = degree_access(arm.is_load, arm.degree, 3, arm.dest,
                                        seed);
-    const Access second = degree_access(false, 1, 0, 7, seed);
+    const Access second = degree_access(false, 1, 7, 0, seed);
 
     SmemDut dut;
     dut.rst_n = 0;

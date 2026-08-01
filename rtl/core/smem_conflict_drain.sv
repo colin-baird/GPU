@@ -51,12 +51,15 @@
 // consumer's job, done from the routing this cell hands it. Likewise inactive
 // lanes (§2.6): they are excluded by never entering `residual`.
 //
-// The consumer decodes `bank_sel` into bank enables, `bank_row` into the bank
-// array's row port, and `bank_lane` into the capture / store-data crossbar.
-// `bank_word` is the elected leader's full word, offered so the consumer can
-// range-check the elected word without re-muxing 32 words by leader index;
-// `bank_row` is its in-range row field, offered so the address port needs no
-// re-slicing. Both are pure wiring off the same elected register.
+// The consumer decodes `bank_sel` into bank enables and `bank_row` into the
+// bank array's row port. `bank_word` is the elected leader's full word,
+// offered so the consumer can range-check the elected word without re-muxing
+// 32 words by leader index; `bank_row` is its in-range row field, offered so
+// the address port needs no re-slicing. Both are pure wiring off the same
+// elected register. `bank_lane` names the leader lane — informational: the
+// capture crossbar routes by each served lane's OWN bank field, and the
+// store-data winner is the highest-indexed merged lane (the functional
+// model's ascending apply order), so neither datapath steers by the leader.
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement survives the yosys default

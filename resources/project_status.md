@@ -140,7 +140,9 @@ sim at every degree 1–32.
 
 Scope notes standing from the SMEM bring-up: the single-port fallback
 (`shared_mem_dual_port=false`) is **out of RTL scope** (no parameter, no logic — sim-only, as the
-spec's A/B knob); **SIMT-face L2 replay is deferred to LD/ST bring-up** (the boundary trace
+spec's A/B knob); `shared_mem_bram_latency_cycles` is likewise sim-only as a knob — the RTL
+realizes the default of 1 **structurally** (the drain's capture stage is that cycle; a different
+latency is another pipeline stage, not a parameter); **SIMT-face L2 replay is deferred to LD/ST bring-up** (the boundary trace
 carries no SHLD/SHST stream and no producer RTL exists — the face is covered by L1 directed + L3
 lockstep until then); the duplicate-word SHST winner (highest-index merged lane, from the
 functional model's ascending lane sweep) is sim-defined behavior the spec does not state — a

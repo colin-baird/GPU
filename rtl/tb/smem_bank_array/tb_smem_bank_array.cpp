@@ -88,9 +88,16 @@ void set_field(uint32_t* words, int index, int width, uint32_t value) {
     }
 }
 
+// The bare LCG state is finalized through an xorshift-multiply before it is
+// returned: an LCG's low bits have a period as short as 2, so a caller taking
+// a small modulus off the raw state gets a fixed cycle rather than a choice.
 uint32_t next_rand(uint32_t& state) {
     state = state * 1664525u + 1013904223u;
-    return state;
+    uint32_t x = state;
+    x ^= x >> 16;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    return x;
 }
 
 struct BankTb {

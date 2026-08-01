@@ -961,7 +961,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                              ${CMAKE_CURRENT_SOURCE_DIR}/tb/replay/tensor_smem_cluster_probe.vlt
                      TOP_MODULE tensor_smem_cluster
                      PREFIX Vtensor_smem_cluster
-                     VERILATOR_ARGS -Wall
+                     VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_tensor_smem_cluster_x${xmode} COMMAND ${_tb})
         endforeach()
