@@ -974,9 +974,15 @@ finding and the MAC-pipeline timing recovery in full; it is the normative accoun
 
 ### Flow
 
-`./submit_<probe>.sh` runs one job on the worker (foreground SSH plus a remote timeout, per the worker
-doc's rule 2 -- never nohup-and-poll; make it asynchronous *locally* by backgrounding the script).
-Poll with `ssh quartus-vm 'tail -2 builds/<job>/run.log'`. `./harvest.sh <job> <rev> <expected.json>`
+`./submit_<probe>.sh` runs one job on the worker (pty-holding SSH plus a remote timeout under a
+per-job flock, per the worker doc's rule 2 -- never nohup-and-poll; make it asynchronous *locally*
+by backgrounding the script). The shared launch mechanics live in `submit_common.sh`
+(`probe_check_worker` / `probe_refuse_if_locked` / `probe_launch`): a submission against a job dir
+whose flow is still running is refused (exit 3) before any file transfer, and a dead local holder
+reaps the remote flow via the pty hangup instead of orphaning it. Distinct job dirs run
+concurrently (each flow is single-core per rule 1). `./worker_status.sh` lists every lock-held job
+with its current stage, read-only. Poll with it or
+`ssh quartus-vm 'tail -2 builds/<job>/run.log'`. `./harvest.sh <job> <rev> <expected.json>`
 rsyncs the four summary/full reports plus `run.log` into `results/<job>/` (gitignored), deletes the
 remote `db/`, and runs `parse_fit.py` against the expected file. Harvested numbers replace the
 geometry estimates in `fpga_resource_budget.md` in the same change that records them. The

@@ -102,11 +102,12 @@ Put the assignment in the **`setup.tcl`**, not in a hand-patched `.qsf`.
 a hand-edit is silently discarded on the next sweep. All three probe setups
 (`rtl/synth/probes/{tensor_array,mult_pack,pe_pack}/setup.tcl`) carry it.
 
-### Rule 2 — foreground `ssh` + remote `timeout`, never `nohup … &`
+### Rule 2 — pty-holding `ssh` + remote `timeout` under a per-job lock, never `nohup … &`
 
 ```sh
-# GOOD: ssh holds the job; timeout kills the whole remote process group
-ssh quartus-vm "cd builds/${JOB} && timeout -k 30 3600 sh -c '…'"
+# GOOD: the pattern probes/submit_common.sh::probe_launch implements
+ssh -tt quartus-vm "cd builds/${JOB} && flock -n -E 73 .flow.lock -c \
+    'timeout -k 30 3600 sh -c \"…\" > run.log 2>&1'"
 
 # BAD: orphans the flow on the VM if it wedges, and the poller can never kill it
 ssh quartus-vm "cd builds/${JOB} && nohup sh -c '…' > run.log 2>&1 &"
@@ -119,8 +120,32 @@ the foreground form, `timeout -k 30 <secs>` signals the command's whole process
 group, so a timed-out attempt cleans itself up. Pick the timeout from the
 expected fit: 3600 s for probes, longer for full-design fits. To keep the
 session non-blocking, run that single `ssh` as a **local** background task and
-poll `run.log` via a second short-lived `ssh` — the local task, not the VM, is
-what makes the job asynchronous.
+poll via `probes/worker_status.sh` (or `tail` the job's `run.log` over a second
+short-lived `ssh`) — the local task, not the VM, is what makes the job
+asynchronous.
+
+Two hardenings, both from an observed collision (2026-08-01):
+
+- **The holder `ssh` must allocate a pty (`-tt`).** Without one, sshd delivers
+  no hangup on disconnect, so a dead local holder does NOT reap the remote
+  flow — it orphans it (reparented to init, still running), which is exactly
+  the state this rule exists to prevent. A subsequent "retry" then launches a
+  second flow into the same project directory; two flows interleaving writes
+  in one `db/` invalidate both results.
+- **The flow runs under `flock` on `builds/<job>/.flow.lock`** (with
+  `-E 73` so lock-busy is distinguishable from a failing flow), which turns
+  that same-dir double launch into an immediate refusal. The lock is held by
+  the flow's process and releases on any exit — no cleanup, no stale-lock
+  state. `run.log` is truncated only after acquisition, so a refused attempt
+  cannot clobber a live flow's log.
+
+**Parallel jobs are supported and encouraged across *distinct* job dirs**:
+every flow is single-core (rule 1), so concurrent probes each take one of the
+VM's cores plus their memory footprint. The unit probes are small (~1–2 GB
+peak); run several at once freely. The full-cluster fits peak higher — check
+free memory before stacking more than one of those. The thing that is never
+allowed is two flows in ONE job dir, and the lock now enforces it.
+`probes/worker_status.sh` lists every lock-held job with its current stage.
 
 A minimal project `.tcl` is just:
 
