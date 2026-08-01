@@ -54,11 +54,12 @@ function(rtl_replay_read_filelist out_var flist_path)
 endfunction()
 
 function(add_rtl_replay_exe name source flist top prefix)
+    cmake_parse_arguments(ARG "" "" "EXTRA_SOURCES" ${ARGN})
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE rtl_replay_support)
     rtl_replay_read_filelist(_files ${RTL_ROOT}/${flist})
     verilate(${name}
-             SOURCES ${_files}
+             SOURCES ${_files} ${ARG_EXTRA_SOURCES}
              TOP_MODULE ${top}
              PREFIX ${prefix}
              VERILATOR_ARGS -Wall)
@@ -82,6 +83,18 @@ add_rtl_replay_exe(rtl_replay_tensor_drain replay_tensor_drain.cpp
 add_rtl_replay_exe(rtl_replay_tensor_cluster replay_tensor_cluster.cpp
                    tensor_core_cluster.f tensor_core_cluster
                    Vtensor_core_cluster)
+# The composed node: the same corpus again, with the scratchpad-side streamer
+# signals closed INSIDE the DUT. The operand bytes now come out of real banks
+# the harness preloaded, and the capture's busy-delayed grant acquisitions are
+# reproduced through the real SIMT push edge. The .vlt makes the three
+# handshake-only signals of the closed edge readable in this build alone —
+# nothing under rtl/core/ changes (see the file's own header).
+add_rtl_replay_exe(rtl_replay_tensor_smem_cluster
+                   replay_tensor_smem_cluster.cpp
+                   tensor_smem_cluster.f tensor_smem_cluster
+                   Vtensor_smem_cluster
+                   EXTRA_SOURCES
+                   ${CMAKE_CURRENT_SOURCE_DIR}/tensor_smem_cluster_probe.vlt)
 
 # ---- capture fixtures + retro-fill replays --------------------------------
 #
@@ -172,5 +185,8 @@ foreach(workload matmul attention gpt2)
                         TRACE ${rtl_replay_trace_${workload}})
     add_rtl_replay_test(NAME rtl_replay_tensor_cluster_${workload}
                         WORKLOAD ${workload} EXE rtl_replay_tensor_cluster
+                        TRACE ${rtl_replay_trace_${workload}})
+    add_rtl_replay_test(NAME rtl_replay_tensor_smem_cluster_${workload}
+                        WORKLOAD ${workload} EXE rtl_replay_tensor_smem_cluster
                         TRACE ${rtl_replay_trace_${workload}})
 endforeach()

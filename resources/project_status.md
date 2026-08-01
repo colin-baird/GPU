@@ -122,6 +122,31 @@ replay expectations, with captures consumed verbatim and all comparison shims
 mechanical gate `rtl_mutant_drift_<unit>` (`rtl/tb/mutant_drift_guard.py`) pinning mutant copies
 against future drift.
 
+**The SMEM scratchpad cluster is landed through L0–L3** (2026-08-01): `smem_pkg` +
+`smem_bank_array` (32 × `prim_ram_sdp` 32b×256 `OUTPUT_REG=0` — the §5.7 banked store),
+`smem_conflict_drain` (the combinational one-step residual election, equivalence-gated against the
+sim's `bank_conflict_degree()`), `smem_unit` (SIMT FIFO + drain FSM + both port-grant gates +
+loser-holds writeback + `store_path_quiescent_q`; deliberately **no stall port** — the §5.7
+freeze exemption made structural), and `tensor_smem_cluster` (tensor cluster + real banks, the
+streamer handshake closed internally with an elaboration-time package-geometry guard). Ladder
+state: L1 directed TBs + SVA + mutation gates (4 + 11 arms, all caught); L2 = the composed
+cluster replaying the full existing tensor boundary corpus with the scratchpad REAL — banks
+preloaded through the engine write edge, read correctness carried by the byte-exact TMEM image,
+and the attention fixture's 8 busy-delayed acquisitions reproduced through the real SIMT load
+path; L3 = lockstep vs the sim's `SharedMemoryUnit` with real `TensorUnit`/`CopyEngine` grant
+partners, zero divergences over 1.06 M logical cycles/arm. The `^rtl_` sweep stands at
+**278/278**. Zero new divergence-register entries — the drain schedule is cycle-identical to the
+sim at every degree 1–32.
+
+Scope notes standing from the SMEM bring-up: the single-port fallback
+(`shared_mem_dual_port=false`) is **out of RTL scope** (no parameter, no logic — sim-only, as the
+spec's A/B knob); **SIMT-face L2 replay is deferred to LD/ST bring-up** (the boundary trace
+carries no SHLD/SHST stream and no producer RTL exists — the face is covered by L1 directed + L3
+lockstep until then); the duplicate-word SHST winner (highest-index merged lane, from the
+functional model's ascending lane sweep) is sim-defined behavior the spec does not state — a
+§5.7 clarification is owed. L4 (fit probes for `smem_bank_array`/`smem_unit` at 150 MHz and the
+composed `tensor_smem_cluster` at the 133 MHz gate) is SYNTH-PENDING.
+
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:
 MLAB staging buffers (kills the read AND-OR muxes, needs a wrapper) and RAM-backed de-skew
@@ -143,9 +168,10 @@ consecutive moves execute and complete on consecutive cycles rather than every o
 `TMEM_PORT_PARITY`, counter `tmemrd_parity_gate_cycles`) keeps `TMEMRD` a fixed 1-cycle execute
 op.
 
-Open: everything else in the SM (scalar datapath, scheduler, LD/ST, SFU, SMEM, copy engine) is
-sim-only; the DSP-headroom re-check is owed at scalar-multiply/SFU bring-up; the stall-distribution
-decision and the 150 MHz cluster campaign re-open at full-SM floorplanning.
+Open: everything else in the SM (scalar datapath, scheduler, LD/ST, SFU, copy engine) is
+sim-only — the scratchpad's SIMT push, engine write, and writeback edges are TB-driven until
+those units land; the DSP-headroom re-check is owed at scalar-multiply/SFU bring-up; the
+stall-distribution decision and the 150 MHz cluster campaign re-open at full-SM floorplanning.
 
 ## Key Real-Weights Gates
 

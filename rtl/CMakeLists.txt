@@ -67,6 +67,8 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME smem_conflict_drain TOP smem_conflict_drain
                  FLIST smem_conflict_drain.f)
     add_rtl_unit(NAME smem_unit TOP smem_unit FLIST smem_unit.f)
+    add_rtl_unit(NAME tensor_smem_cluster TOP tensor_smem_cluster
+                 FLIST tensor_smem_cluster.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -930,6 +932,39 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS})
         add_test(NAME rtl_tb_smem_unit_mutant_baseline
                  COMMAND tb_rtl_smem_unit_mut_baseline)
+
+        # tensor_smem_cluster: the composition of the tensor cluster and the
+        # real scratchpad. The suite (tb/tensor_smem_cluster/) carries ONLY
+        # claims that are false of either half alone -- the read-port grant
+        # excluding a SIMT load, a busy port deferring the acquisition by
+        # exactly its own window, operands arriving out of real banks, and the
+        # two bank ports running concurrently -- because both halves are
+        # already fully gated on their own. Both X modes (rule 5).
+        #
+        # replay_support.cpp is compiled in rather than linked from
+        # rtl_replay_support: that target is defined in a subdirectory the root
+        # adds after this one, and the suite needs only its seeded operand
+        # generator. The .vlt makes the three handshake-only signals of the
+        # closed streamer edge readable in this build alone -- nothing under
+        # rtl/core/ changes (see the file's own header).
+        rtl_read_filelist(TENSOR_SMEM_CLUSTER_FILES tensor_smem_cluster.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_tensor_smem_cluster_x${xmode})
+            add_executable(${_tb}
+                           tb/tensor_smem_cluster/tb_tensor_smem_cluster.cpp
+                           tb/replay/replay_support.cpp)
+            target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/replay)
+            verilate(${_tb}
+                     SOURCES ${TENSOR_SMEM_CLUSTER_FILES}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/tb/replay/tensor_smem_cluster_probe.vlt
+                     TOP_MODULE tensor_smem_cluster
+                     PREFIX Vtensor_smem_cluster
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_tensor_smem_cluster_x${xmode} COMMAND ${_tb})
+        endforeach()
 
     endif()
 endif()

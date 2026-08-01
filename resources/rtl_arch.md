@@ -59,6 +59,7 @@ source sets.
 | `tensor_core_cluster.f` | `tensor_core_cluster` | the union of the six, deduped, in dependency order |
 | `smem_bank_array.f`, `smem_conflict_drain.f` | the two SMEM leaf units | `smem_bank_array.f` pulls in `prim_ram_sdp`; both carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
 | `smem_unit.f` | `smem_unit` | the union of the two leaves plus `common/fifo_reg` |
+| `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
 | `synth_probe_*.f` (7) | the probe tops | the design's list verbatim plus the probe top appended |
 
 ### CMake integration
@@ -74,7 +75,7 @@ test commands, and the lockstep half links the replay half's support library.
   tails into phantom filenames.
 - **`add_rtl_unit(NAME n TOP t FLIST f)`** -- registers the two L0 gates for one top:
   `rtl_lint_<n>` (`verilator --lint-only -Wall`) and `rtl_yosys_smoke_<n>`
-  (`yosys read_verilog -sv`, the empirical multi-frontend subset check). Registered for all 16
+  (`yosys read_verilog -sv`, the empirical multi-frontend subset check). Registered for all 17
   design tops and all 7 probe tops.
 
 L1 testbenches are built with Verilator's `verilate()`. Three patterns recur:
@@ -224,23 +225,26 @@ non-empty and the invariant bounds `ram_cnt_q` at `DEPTH-1`, so the pointers can
 
 ## `rtl/core/` -- SM logic
 
-Two groups so far: the **tensor cluster** (seven modules plus a package) and the **SMEM scratchpad**
-(two modules plus a package, spec §5.7), the latter still being built bottom-up -- storage and the
-bank-conflict election cell exist; the unit that owns the drain FSM, the grants and the writeback
-does not yet.
+Two groups so far -- the **tensor cluster** (seven modules plus a package) and the **SMEM scratchpad**
+(three modules plus a package, spec §5.7) -- plus `tensor_smem_cluster`, the composition top that
+joins them at the §5.7 read port.
 
 The tensor composition is: `tensor_cmd_fe` queues and retires commands ->
 `tensor_stage` admits them, fills operand slots from SMEM and serves the array's read ports ->
 `tensor_seq` decides start cycles and drives the beat runs -> `tensor_array` computes ->
 `tensor_drain` addresses the writes and serializes completions -> `tensor_mem` stores.
 `tensor_core_cluster` wires all six (plus `tensor_pe` inside the array) and is the SM-facing node.
+The scratchpad composition is `smem_bank_array` (storage) and `smem_conflict_drain` (one election
+step) under `smem_unit`, which owns the decoupling FIFO, the drain state, the grants and the
+writeback.
 
 Every module here fully qualifies package references in its port list and aliases them via
 `localparam` in the body: **no import statement in any form survives the yosys default frontend**
 (`rtl_coding_standard.md` § Imports). All seven tensor modules CE-gate every register on
-`tick_en = !stall`, the COMBINATIONAL backward global writeback-stall freeze (spec §4.7); the two
-scratchpad modules hold no state at all, so freeze safety there is a producer-side obligation stated
-in their headers.
+`tick_en = !stall`, the COMBINATIONAL backward global writeback-stall freeze (spec §4.7); the
+scratchpad modules take no `stall` at all -- the two leaves hold no state, and `smem_unit` is
+structurally exempt from the freeze (spec §4.7 / §5.7) -- so freeze safety there is a producer-side
+obligation stated in their headers.
 
 ### `core/tensor_pkg.sv`
 
@@ -717,6 +721,49 @@ edges: the SIMT push, the writeback, the tensor streamer's read port (the exact 
   `shared_mem_fifo_` it pops -- `timing_discipline.md` rows 20, 21(a) and 25.
 - **Fit:** not yet submitted -- `SYNTH-PENDING`. Geometry says 32 M10K (the bank array) / 0 DSP.
 
+### `core/tensor_smem_cluster.sv`
+
+The tensor cluster wired to the real scratchpad: one `tensor_core_cluster`, one `smem_unit`, the six
+scratchpad-side streamer signals closed between them, and every other edge of both units re-exported
+unchanged and unrenamed. **The node contains no logic at all** -- not a mux, not a register -- only
+the elaboration-time geometry guard, which produces no hardware. It is the first integration DUT in
+the tree's cluster ladder.
+
+- **What the composition pins** (header section of that name): spec §5.7 / `timing_discipline.md`
+  row 21(a), previously stub-facing on both halves. `smem_rd_en`/`smem_rd_addr` ->
+  `strm_rd_en`/`strm_rd_addr`, `strm_rd_data_q` -> `smem_rd_data_q`, `smem_owned_q` ->
+  `strm_owned_q`, `strm_port_busy_q` -> `smem_port_busy_q`, `smem_acquire` -> `strm_acquire`.
+  Because the requester holds the grant and the scratchpad holds only the busy predicate, the pairing
+  is complete: what was an SVA assumption on each side is now a wire. The header also argues that **no
+  combinational loop crosses the pair** -- both backward signals are zero-logic functions of
+  `smem_unit`'s committed registers.
+- **`smem_req` has no consumer** and is re-exported as a cluster output. §5.7's protocol is
+  grant-and-busy, so the scratchpad never sees the request level; it is carried out because it is the
+  observable the grant-window properties are written on.
+- **The elaboration-time geometry guard.** `SIZE_WORDS`/`ADDR_W`/`BANKS` are restated in both
+  `tensor_pkg` and `smem_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`), and this is
+  the first module that legally sees both, so it is where the promised equality is checked
+  mechanically. Same **deliberately-undeclared-module** idiom as `tensor_stage`'s read-out window
+  guard, for the same empirical reasons: the guard name is the tool diagnostic
+  (`tensor_smem_cluster_scratchpad_geometry_differs_between_packages`), Verilator `MODMISSING` /
+  Quartus 12006. Inert under the yosys parse smoke, which does not resolve instances.
+- **Freeze asymmetry.** `stall` reaches only the tensor half; `smem_unit` is structurally exempt
+  (spec §4.7) and the node does not synthesize a freeze for it. Safety on the streamer edge is the
+  producer's obligation and is already met -- `tensor_stage` gates `smem_rd_en`/`smem_acquire` on
+  `!stall`, and `smem_bank_array` holds its registered read data with the enable low.
+- **TB-driven edges** (header section `WHAT REMAINS TB-DRIVEN`): the SIMT push, the writeback take,
+  the engine write, and `store_path_quiescent_q`. `smem_unit`'s input contracts carry up unguarded;
+  the streamer's two clauses of that list are *discharged* here rather than assumed.
+- Sim mirror: `TensorUnit` + `FunctionalTensorMemory` + `SharedMemoryUnit` and the cross-stage
+  `shared_mem_fifo_`.
+- **Ladder:** L0 (`rtl_lint_tensor_smem_cluster`, `rtl_yosys_smoke_tensor_smem_cluster`), L1
+  (`tb/tensor_smem_cluster/`, both X modes) and L2 (`tb/replay/replay_tensor_smem_cluster.cpp` over
+  all three captures, with both mutation gates) are green. **No L3 for the composition** -- the two
+  halves each have their own lockstep against the sim object that mirrors them, and a composed
+  lockstep would need a fixture wiring `TensorUnit` to `SharedMemoryUnit` on the sim side.
+- **Fit:** no probe of its own yet -- `SYNTH-PENDING`. Cost is exactly the sum of its two children
+  (P10's cluster plus the scratchpad's 32 M10K); the node adds nothing.
+
 ---
 
 ## `rtl/formal/` -- SVA properties and their binds
@@ -782,6 +829,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/tensor_drain/` | `tensor_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_drain_mut.sv` | the contract restated as an **absolute-cycle event map** built the moment a descriptor is seen |
 | `tb/smem_bank_array/` | `tb_smem_bank_array.cpp` | the `prim_ram_sdp` contract carried up through the port flattening: power-up zeros over all 8192 words, the 1-cycle read checked in **both** directions (nothing at the port before the edge, the row there after exactly one), sustained one-read-per-cycle throughput alongside a full-rate write stream, the `rd_en`-low hold across writes to the very row held, and bank/row independence under one-hot enables and per-bank row ports. Same-row RDW is **deliberately not valued** -- only that the write landed |
 | `tb/smem_unit/` | `tb_smem_unit_common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/smem_unit_mut.sv` | spec §5.7's occupancy restated as a **countdown** (`shared_mem_bram_latency_cycles + d`, decremented once per cycle -- the shape `SharedMemoryUnit::evaluate()` uses) over a **mirror scratchpad**, structurally unlike the unit's residual mask and capture stage. Every output is compared against it every cycle; the directed scenarios add absolute cycle arithmetic on top, and a degree sweep walks d = 1..32 in both directions. `smem_conflict_drain_model.h` is reused verbatim as the degree oracle and gated against `gpu_sim::bank_conflict_degree()`. Read-during-write is **never valued** -- the model carries per-bank / per-lane KNOWN flags and the harness skips the comparison wherever the undefined corner was reached, counting it for reachability instead. The harness also refuses to drive an illegal stimulus (push while full, take while invalid, acquire against a busy port, write outside the grant, zero active mask) |
+| `tb/tensor_smem_cluster/` | `tb_tensor_smem_cluster.cpp` | the **composition**, not either half -- every scenario is a claim that is false of one unit alone. The read-port grant excluding a SIMT load (each side asserted one direction of it at unit scope; only here are both wires present, and a standing per-cycle invariant requires a held grant and an in-flight load never to coexist); a busy port deferring the acquisition by **exactly** its own window; operands arriving out of real banks (a tile checked against `execute_tmma_tile` / `FunctionalTensorMemory` through the replay generator, a TMEMLD burst against `generated_tmemld_row`); and the two bank ports running concurrently -- a SHST drain and an engine row write each landing inside a held stream grant without disturbing the fill. The delay measurements are **differential**: the same op runs once against a free scratchpad and once behind a hand-placed busy window, and both the acquisition and the completion must move by the window's length -- so no absolute-cycle model is needed and a composition that ignored the busy predicate fails with a delta of zero. RDW is avoided **by construction** (every concurrent write targets a bank row the fill does not read) rather than valued |
 | `tb/smem_conflict_drain/` | `smem_conflict_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/smem_conflict_drain_mut.sv` | spec §5.7 restated **twice over**: the operational residual-mask loop (which also yields the per-step serve masks and routing a count cannot check) and the declarative degree (max distinct words per bank), which share no code. The TB links the simulator and gates both against `gpu_sim::bank_conflict_degree()` as a third, independent count. `smem_conflict_drain_model.h` is deliberately free of Verilator and gpu_sim so the shared-memory unit's own TB can reuse it |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
@@ -813,8 +861,10 @@ with cycle and signal.
 | `tb_replay_selftest.cpp` | Directed checks of the harness itself, ahead of any workload replay: the swizzle against `isa::tensor_tile_row_addr()`, the schema against the committed golden dump and deliberately malformed variants, the time base against hand-worked stall patterns. |
 | `replay_tensor_{array,mem,cmd_fe,stage,seq,drain}.cpp` | One replay per unit; each header states exactly which boundary signals are **driven** and which are **observed**, and where each number comes from. |
 | `replay_tensor_cluster.cpp` | The same corpus driven at the cluster's **outer edges only** -- every internal handoff the six unit rounds supplied as stimulus is now the cluster's own. |
+| `replay_tensor_smem_cluster.cpp` | The same corpus again at the **composed** node, where the streamer edge is closed inside the DUT. Three things change. (1) **The harness no longer synthesizes the scratchpad**: it preloads all 256 bank rows with the seeded pattern through the copy-engine write edge and the read stream is then checked *through the data* -- a fill that read the wrong row, or a cycle early, reaches the array with different bytes and the final TMEM image stops matching the oracle. (2) **`smem_port_busy_q` is produced, not driven**: the capture's busy-delayed acquisitions are reproduced by real SIMT loads whose spec §5.7 occupancy is placed to cover the recorded delay exactly and end on the cycle before the recorded acquire. (3) **The freeze asymmetry becomes observable** -- the tensor half freezes on the capture's STALL stream while the injected accesses run on real cycles straight through, so every scratchpad-side expectation is stated in real cycles. Fixtures with no recorded delay get *probe* accesses placed in spans the capture records no read-port activity in, each straddling a frozen cycle, so the SIMT edge is never dead. |
+| `tensor_smem_cluster_probe.vlt` | Verilator config making three handshake-only signals of the closed streamer edge (`smem_acquire`, `smem_owned_q`, `smem_port_busy_q`) readable **in the harness build alone** -- no edit to `rtl/core/`, nothing changed in the synthesized design. Needed because those three have no data-path shadow, so a replay that could not see them would stop checking the capture's ACQUIRE/RELEASE records at exactly the node where the handshake first becomes real. `smem_rd_en`/`smem_rd_addr` are deliberately **not** probed: the read stream *does* have a data-path shadow, and a whitebox probe there would replace an end-to-end check with a weaker one. Shared with the composed L1 suite. |
 | `expect_divergence.sh` | The mutation gate's wrapper: requires both a nonzero exit AND a `DIVERGENCE` line. |
-| `CMakeLists.txt` | Builds `rtl_replay_support`, the seven replay executables, the three capture fixtures, and the replay + mutation tests. |
+| `CMakeLists.txt` | Builds `rtl_replay_support`, the eight replay executables, the three capture fixtures, and the replay + mutation tests. |
 
 **Capture fixtures** (each pinned to a single launch, which is what keeps tier 1 in seconds):
 `matmul` (`matmul_shared_cc_bench`, launch 0 -- the densest back-to-back TMMA cadence), `attention`

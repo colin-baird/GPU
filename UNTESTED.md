@@ -15,12 +15,12 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
-### RTL smem_bank_array + smem_conflict_drain: no L4 fit yet
+### RTL SMEM cluster (smem_bank_array / smem_conflict_drain / smem_unit / tensor_smem_cluster): no L4 fit yet
 - **Date:** 2026-08-01
 - **Commit:** (this change)
-- **What changed:** The first two SMEM cluster units land in `rtl/core/`: `smem_pkg` (scratchpad geometry + the SIMT FIFO record), `smem_bank_array` (32 × `prim_ram_sdp` 32b×256 `OUTPUT_REG=0` — the spec §5.7 banked scratchpad storage), and `smem_conflict_drain` (the combinational one-step bank-conflict election mirroring `bank_conflict_degree()`).
-- **Why untested:** **SYNTH-PENDING** — tier 1 is fully green (L0 lint/smoke both frontends; L1 directed TBs 100k+ assertions, bound SVA, 4/4 mutation arms caught with green baseline; drain cell equivalence-checked against a C++ mirror of the sim's `bank_conflict_degree()` over 12k randomized drains). No Quartus fit exists: the 32-M10K / 0-DSP cost and 150 MHz closure of `smem_bank_array`, and the election blob's timing (32-bank priority pick + 30 b word compares in one cycle), are geometry arguments until the standalone SMEM fit probe runs. The probe is part of the SMEM cluster bring-up's physical rung; this entry clears when it is harvested.
-- **Test priority:** high (the fit probe is the gate for the SMEM unit that composes these)
+- **What changed:** The SMEM cluster lands in `rtl/core/`: `smem_pkg` (scratchpad geometry + the SIMT FIFO record), `smem_bank_array` (32 × `prim_ram_sdp` 32b×256 `OUTPUT_REG=0` — the spec §5.7 banked scratchpad storage), `smem_conflict_drain` (the combinational one-step bank-conflict election mirroring `bank_conflict_degree()`), `smem_unit` (SIMT FIFO + drain FSM + port grants + loser-holds writeback), and `tensor_smem_cluster` (tensor cluster + real banks, streamer handshake closed internally).
+- **Why untested:** **SYNTH-PENDING** — tier 1 is fully green through L3 (L0 lint/smoke both frontends; L1 directed TBs + bound SVA + 4/11 mutation-arm suites all caught with green baselines; L2 composed replay of the full tensor boundary corpus with real banks; L3 lockstep vs the sim's `SharedMemoryUnit`, zero divergences). No Quartus fit exists: the 32-M10K / 0-DSP cost and 150 MHz closure of the bank array, the election blob's timing (32-bank priority pick + 30 b word compares + capture routing in one cycle), the ~11.5 K FF adders, and the composed cluster's 133 MHz gate (expected 86 M10K / 112 DSP) are geometry arguments until the SMEM fit probes run and are harvested. This entry clears when both probes are collected.
+- **Test priority:** high (the fit probes are the physical gate for the whole SMEM bring-up; the election-blob timing is the named risk)
 
 ### BARRIER × writeback-stall-freeze interaction
 - **Date:** 2026-05-31

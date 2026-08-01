@@ -1,0 +1,21 @@
+// Observation probes for replay_tensor_smem_cluster.
+//
+// tensor_smem_cluster closes the six §5.7 streamer signals INSIDE the node, so
+// four of the five members of the capture's SMEM_EVENT stream have no pin at
+// the composed boundary. Three of them are handshake-only — they have no shadow
+// anywhere in the data path, so a replay that could not see them would have to
+// stop checking the capture's ACQUIRE / RELEASE records at exactly the node
+// where the handshake first becomes real. These three are therefore made
+// readable, in the harness's build only, through a Verilator configuration file
+// rather than an edit to the RTL: nothing under rtl/core/ changes, and the
+// synthesized design is untouched.
+//
+// smem_rd_en / smem_rd_addr are deliberately NOT probed. The read stream DOES
+// have a data-path shadow — the bytes the banks return are the bytes the array
+// multiplies — so it is checked where the composition makes it checkable, in
+// the final TMEM image against the functional oracle, and a whitebox probe
+// would replace an end-to-end check with a weaker one.
+`verilator_config
+public_flat_rd -module "tensor_smem_cluster" -var "smem_acquire"
+public_flat_rd -module "tensor_smem_cluster" -var "smem_owned_q"
+public_flat_rd -module "tensor_smem_cluster" -var "smem_port_busy_q"
