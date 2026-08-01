@@ -8,14 +8,19 @@ set -euo pipefail
 
 ssh -o BatchMode=yes -o ConnectTimeout=10 quartus-vm '
     # stage_of <jobdir>: name of the quartus_* stage running in that dir.
+    # Match on comm (exact stage name, held even under Rosetta) rather than
+    # the full cmdline: the flock/bash/timeout/sh wrappers all carry the flow
+    # string in THEIR cmdlines and would shadow the real stage.
     stage_of() {
-        local dir=$1 pid cwd
-        for pid in $(pgrep -f "quartus_(sh|map|fit|sta)" 2>/dev/null); do
-            cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
-            if [ "$cwd" = "$HOME/$dir" ] || [ "$cwd" = "$dir" ]; then
-                ps -o comm= -p "$pid" 2>/dev/null | head -1
-                return
-            fi
+        local dir=$1 stage pid cwd
+        for stage in quartus_sh quartus_map quartus_fit quartus_sta; do
+            for pid in $(pgrep -x "$stage" 2>/dev/null); do
+                cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
+                if [ "$cwd" = "$HOME/$dir" ] || [ "$cwd" = "$dir" ]; then
+                    echo "$stage"
+                    return
+                fi
+            done
         done
         echo "starting"
     }

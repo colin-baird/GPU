@@ -46,19 +46,29 @@ probe_refuse_if_locked() {
     fi
 }
 
-# probe_launch <job> <rev> <timeout-secs>
+# probe_launch <job> <rev> <timeout-secs> [--no-paths] [setup-args...]
 # Blocks for the whole flow by design; run the submit script itself as a
 # local background task to make the job asynchronous.
+#   --no-paths    skip the trailing report_paths.tcl pass (probes that neither
+#                 ship nor need the path reports: ram_sdp, mult_pack)
+#   setup-args    forwarded to `quartus_sh -t setup.tcl` (mult_pack's N/cap);
+#                 must be shell-safe tokens (alphanumeric), they cross an ssh
+#                 quoting boundary verbatim
 probe_launch() {
     local job=$1 rev=$2 timeout_s=$3
+    shift 3
+    local paths=" && quartus_sta -t report_paths.tcl ${rev}"
+    if [ "${1:-}" = "--no-paths" ]; then paths=""; shift; fi
+    local setup_args=${*:+ $*}
     echo "job ${job} started (rev ${rev}, timeout ${timeout_s}s)"
     # Quoting layers: the outer double quotes are expanded locally (job, rev,
-    # timeout); flock -c gets one single-quoted command whose embedded sh -c
-    # body is double-quoted. No local variable appears inside the remote body.
+    # timeout, setup args); flock -c gets one single-quoted command whose
+    # embedded sh -c body is double-quoted. No remote-side expansion occurs in
+    # the flow body.
     # -E 73 makes lock-busy unambiguous: a failing flow exits with quartus's
     # own status (or timeout's 124), never 73.
     ssh -tt -o BatchMode=yes quartus-vm \
-        "cd builds/${job} && flock -n -E 73 .flow.lock -c 'timeout -k 30 ${timeout_s} sh -c \"quartus_sh -t setup.tcl && quartus_map ${rev} && quartus_fit ${rev} && quartus_sta ${rev} && quartus_sta -t report_paths.tcl ${rev}\" > run.log 2>&1'" \
+        "cd builds/${job} && flock -n -E 73 .flow.lock -c 'timeout -k 30 ${timeout_s} sh -c \"quartus_sh -t setup.tcl${setup_args} && quartus_map ${rev} && quartus_fit ${rev} && quartus_sta ${rev}${paths}\" > run.log 2>&1'" \
         || { rc=$?; if [ "${rc}" -eq 73 ]; then
                  echo "job ${job} REFUSED: a flow already holds builds/${job}/.flow.lock (see ./worker_status.sh)"; exit 3;
              else

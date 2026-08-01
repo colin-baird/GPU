@@ -5,9 +5,11 @@
 # tensor cluster (256 PEs over 112 DSP blocks + 54 M10K + the orchestrator),
 # and the tensor_array fit alone runs for well over an hour on this worker.
 # This script BLOCKS for the whole flow by design (resources/
-# quartus_synthesis_worker.md rule 2: foreground ssh + remote timeout, never
-# nohup-and-poll). Make it asynchronous LOCALLY -- run it as a background Bash
-# task -- and poll with:
+# quartus_synthesis_worker.md rule 2, via submit_common.sh: pty-holding ssh +
+# remote timeout under a per-job flock -- a second submission against this job
+# while it runs is refused, never a silent same-dir collision). Make it
+# asynchronous LOCALLY -- run it as a background Bash task -- and poll with
+# ./worker_status.sh or:
 #   ssh quartus-vm 'tail -2 builds/rtl-tensor-cluster/run.log'
 # Job dir: quartus-vm:~/builds/rtl-tensor-cluster/. Source set is hand-synced to
 # rtl/synth_probe_tensor_cluster.f. Harvest with:
@@ -18,8 +20,10 @@ JOB=rtl-tensor-cluster
 REV=tensor_cluster
 TIMEOUT=${1:-10800}
 
-ssh -o BatchMode=yes -o ConnectTimeout=10 quartus-vm 'quartus_sh --version' >/dev/null \
-    || { echo "worker unavailable - log SYNTH-PENDING and move on"; exit 2; }
+. "$(dirname "$0")/submit_common.sh"
+
+probe_check_worker
+probe_refuse_if_locked "${JOB}"
 
 ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/tensor_pkg.sv" \
@@ -41,9 +45,4 @@ rsync -a "${RTL_DIR}/core/tensor_pkg.sv" \
          "${RTL_DIR}/synth/probes/tensor_cluster/clocks.sdc" \
          "${RTL_DIR}/synth/probes/common/report_paths.tcl" \
          quartus-vm:builds/${JOB}/
-echo "job ${JOB} started (rev ${REV}, timeout ${TIMEOUT}s)"
-ssh quartus-vm "cd builds/${JOB} && timeout -k 30 ${TIMEOUT} sh -c \
-    'quartus_sh -t setup.tcl && quartus_map ${REV} && quartus_fit ${REV} && quartus_sta ${REV} \
-     && quartus_sta -t report_paths.tcl ${REV}' \
-    > run.log 2>&1"
-echo "job ${JOB} finished (rev ${REV}) - harvest with harvest.sh"
+probe_launch "${JOB}" "${REV}" "${TIMEOUT}"
