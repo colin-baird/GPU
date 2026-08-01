@@ -83,6 +83,7 @@ math(EXPR RTL_LOCKSTEP_STAGE_ITERATIONS "24 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_SEQ_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_DRAIN_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_CLUSTER_ITERATIONS "20 * ${RTL_LOCKSTEP_SCALE}")
+math(EXPR RTL_LOCKSTEP_SMEM_UNIT_ITERATIONS "60 * ${RTL_LOCKSTEP_SCALE}")
 # The scenario the cluster's mutation gates run: one arm with tiles, both move
 # classes, clamped rows, freezes and TMEMRD traffic all live at once.
 set(RTL_LOCKSTEP_CLUSTER_GATE_SCENARIO "mixed/dense-stall")
@@ -161,6 +162,17 @@ foreach(xmode IN ITEMS 0 unique)
     add_test(NAME rtl_lockstep_tensor_cluster_x${xmode}
              COMMAND rtl_lockstep_tensor_cluster_x${xmode}
                      --iterations=${RTL_LOCKSTEP_CLUSTER_ITERATIONS})
+
+    # The scratchpad. Its reference is the sim's own SharedMemoryUnit object,
+    # and its two grant partners are the sim's real TensorUnit and CopyEngine --
+    # the units that OWN the requester half of the §5.7 handshakes, so the one
+    # grant stream both sides see is produced rather than agreed.
+    add_rtl_lockstep_exe(rtl_lockstep_smem_unit_x${xmode}
+                         lockstep_smem_unit.cpp
+                         smem_unit.f smem_unit Vsmem_unit ${xmode})
+    add_test(NAME rtl_lockstep_smem_unit_x${xmode}
+             COMMAND rtl_lockstep_smem_unit_x${xmode}
+                     --iterations=${RTL_LOCKSTEP_SMEM_UNIT_ITERATIONS})
 endforeach()
 
 # The cluster's overwrite-data mux on its TMEMLD leg -- the one architectural
@@ -224,5 +236,24 @@ foreach(mutation ref-shift ref-value dut-input-drop freeze-skew)
                      $<TARGET_FILE:rtl_lockstep_tensor_cluster_x0>
                      --iterations=1
                      --scenario=${RTL_LOCKSTEP_CLUSTER_GATE_SCENARIO}
+                     --mutate=${mutation})
+endforeach()
+
+# The scratchpad's mutation gates, scoped to its all-axes-live scenario for the
+# same reason the cluster's are: expect_divergence.sh cannot tell one DIVERGENCE
+# line from another, so a gate whose run also contained a scenario that diverged
+# on its own would report a catch it did not make.
+#
+# freeze-skew is absent by construction, not by omission: smem_unit has NO
+# `stall` port (its header's exemption section), so the sweep never freezes a
+# cycle and there is no freeze to skew. The executable rejects the flag rather
+# than passing a gate it did not run.
+set(RTL_LOCKSTEP_SMEM_GATE_SCENARIO "mixed/all-live")
+foreach(mutation ref-shift ref-value dut-input-drop)
+    add_test(NAME rtl_lockstep_smem_unit_mutate_${mutation}
+             COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh
+                     $<TARGET_FILE:rtl_lockstep_smem_unit_x0>
+                     --iterations=1
+                     --scenario=${RTL_LOCKSTEP_SMEM_GATE_SCENARIO}
                      --mutate=${mutation})
 endforeach()
