@@ -66,13 +66,10 @@
 // general while LEAD_IDX = 1.)
 //
 // The gap grows one-for-one with each term it chains on, because the two arms
-// chain on different references (cadence vs. completion). The timing model's
-// same gap is 43, and both cycles of the difference are registered
-// divergences: one from the tile latency (D3, tensor_array.sv) and one from
-// the fill decide/act split (tensor_stage.sv). The third read-out stage costs
-// nothing here — its lookahead clamp only binds on a fill shorter than
-// TENSOR_RD_LEAD, and every fill is FILL_READS = 4 reads.
-// The model's 41 is pinned by the interleave test in
+// chain on different references (cadence vs. completion). The third read-out
+// stage costs nothing here — its lookahead clamp only binds on a fill shorter
+// than TENSOR_RD_LEAD, and every fill is FILL_READS = 4 reads. The timing
+// model computes the same 45 and pins it in the interleave test in
 // sim/tests/test_tensor_orchestrator.cpp; this arm shifts with the terms it
 // chains on, which is the property that test exists to hold.
 //
@@ -113,7 +110,8 @@
 // tens of cycles before the completion it chains on) and clamps to 0 when the
 // op only just became the head, which is the tightest schedule the
 // architecture produces: a TMEMZ accepted at A reaches the head at A+1,
-// commits there with r = 0, and writes its row at A+2. S is max(order bound,
+// commits there with r = 0, drives its row write at A+2 and has it presented
+// at A+3. S is max(order bound,
 // head-visible) either way — the clamp delays the commit, never the start.
 //
 // Since the admitted head advances the cycle AFTER a take, an op's commit can

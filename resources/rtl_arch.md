@@ -305,8 +305,8 @@ nearest-neighbor links only, an output de-skew triangle, and a reset-qualified v
   (+262,144 and -260,096).
 - **Timing:** entry-to-commit `LAT = 2*DIM + MAC_PIPE + IN_STAGE = 36` (the beat-bus input
   register is the `IN_STAGE` term); a tile started at S makes its last row exit at **S+52** and its
-  TMEM completion at **S+55**. The sim models the pre-input-stage schedule (S+51/S+54) — the offset
-  is a registered divergence pending the realignment pass. Steady-state cadence is 16 cycles, bubble-free
+  TMEM completion at **S+55**. The sim models the same schedule (`tensor_array_input_stage_depth`
+  mirrors the `IN_STAGE` term). Steady-state cadence is 16 cycles, bubble-free
   back-to-back via the double-buffered weights.
 - **Freeze:** `out_row_valid_q` is HELD high across a stall (not gated), which is why an unfrozen
   consumer would accumulate the same row twice -- `tensor_mem`'s header states the matching
@@ -342,7 +342,7 @@ accumulate read-modify-write datapath behind the array, the overwrite port for `
   moves (the unit's own capture flop IS §4.6.1's "RAM q registered" stage), physically one register
   moves from the M10K output bank into fabric.
 - Sim mirror: `FunctionalTensorMemory` for architectural state and clamp rules;
-  `TensorUnit::tmma_completion_offset()` for the S+54 write presentation.
+  `TensorUnit::tmma_completion_offset()` for the S+55 write presentation.
 - **Fit:** P6 (`rtl-tensor-mem`) HARVESTED 2026-07-30 -- **52** M10K / 0 DSP, +0.534 ns. 52 rather
   than 64 because the fitter packs same-control slices across the x40 block boundary; the assertion
   is re-pinned to that fit truth and the mechanism is recorded in the budget ledger.
@@ -645,7 +645,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/pipe_delay/` | `tb_pipe_delay.cpp` | the documented contract at WIDTH=8/DEPTH=4; `DEPTH=0` is exercised in-system by the array's skew instances |
 | `tb/fifo_ram/`, `tb/fifo_reg/` | `tb_fifo_{ram,reg}.cpp` | the same `fifo_common` scenarios, instantiated per module |
 | `tb/fifo_equiv/` | `tb_fifo_equiv.cpp` | the **interchangeability claim** checked directly: one stimulus, both DUTs, every registered output compared every cycle -- the one property neither unit TB can establish alone |
-| `tb/tensor_array/` | `tb_tensor_array.cpp` | oracle `execute_tmma_tile()` for values; the RTL-truth constants (entry->commit 35, tile S+51) for timing; per-cycle expected output streams with random stall injection |
+| `tb/tensor_array/` | `tb_tensor_array.cpp` | oracle `execute_tmma_tile()` for values; the RTL-truth constants (entry->commit 36, last row S+52) for timing; per-cycle expected output streams with random stall injection |
 | `tb/tensor_mem/` | `tb_tensor_mem.cpp` | oracle `FunctionalTensorMemory` for architectural state; the pinned RMW/read-port schedule for timing; stalls injected transparently |
 | `tb/tensor_cmd_fe/` | `tensor_cmd_fe_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_cmd_fe_mut.sv` | the contract restated as **two queues** |
 | `tb/tensor_stage/` | `tensor_stage_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_stage_mut.sv` | the contract restated as a fill engine, a slot ledger, an admit queue and a swizzled read-out; two scenarios go further and pin an **explicit** expected sequence written from the spec text and `isa.h` |

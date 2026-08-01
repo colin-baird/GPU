@@ -556,7 +556,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- the overwrite drive, at the capture's cycle plus the shim ------
+        // ---- the overwrite drive, at the capture's cycle --------------------
         {
             const auto want = expect.ovw.find(logical);
             const bool want_write = want != expect.ovw.end();

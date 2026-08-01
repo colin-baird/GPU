@@ -76,7 +76,8 @@ package tensor_pkg;
     // the cross-module hop from the operand staging buffer terminates there
     // and the DIM-wide broadcast runs entirely inside the array's own
     // placement domain. It is a placement/timing term, not an architectural
-    // one -- see the D3 divergence note in tensor_array.sv.
+    // one -- see the beat-bus input register note in tensor_array.sv. The
+    // timing model carries the same stage (tensor_array_input_stage_depth).
     //
     // TENSOR_ARRAY_LAT is spec 4.6.1's in-array latency L, measured at the
     // array's PORT: the input stage, then an activation hops PE-to-PE across
@@ -88,11 +89,14 @@ package tensor_pkg;
     // TENSOR_TMMA_LAT is the completion offset from a TMMA's weight-stream
     // start S to the cycle its LAST accumulated row write is presented -- the
     // uniform completion rule. Writing a_start = S + 1 and the last row
-    // i = DIM-1: (S + DIM) + L + TMEM_RMW_PIPE. 55 at the defaults -- one
-    // above the timing model's 54, which is divergence D3 (tensor_array.sv).
+    // i = DIM-1: (S + DIM) + L + TMEM_RMW_PIPE. 55 at the defaults; the
+    // timing model's tmma_completion_offset() computes the same cycle.
     //
-    // TENSOR_MOVE_LAT is the same offset for TMEMLD/TMEMZ: a single execute
-    // cycle S, the overwriting row write presented at S+1, no accumulate RMW.
+    // TENSOR_MOVE_LAT is the sequencer's completion-count offset for
+    // TMEMLD/TMEMZ: a single execute cycle S, counted complete at S+1 -- the
+    // CHAIN POINT the next op's order bound reads. The overwriting row write
+    // is presented -- and the op retires -- one cycle later at S+2
+    // (tensor_drain.sv's header); no accumulate RMW.
     //
     // TENSOR_RD_LEAD is tensor_stage's read-out depth: an operand row indexed
     // at cycle X is on the read port at X + TENSOR_RD_LEAD, so the stream

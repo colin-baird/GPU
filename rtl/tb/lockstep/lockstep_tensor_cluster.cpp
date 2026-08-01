@@ -252,9 +252,10 @@ void resolve_values(Op& op, uint32_t seed) {
 
 // Applies one op's architectural effect to the functional TMEM oracle, in the
 // order the cluster presents it: a TMMA's DIM rows ascending, a move's single
-// row. Drains never overlap and the move shim re-orders nothing (a TMMA ahead
-// of a move presented its last write at C-1 and one behind it presents its
-// first S+39 later, tensor_drain.sv's header), so op order IS write order.
+// row. Drains never overlap and writes never re-order (a TMMA ahead of a move
+// presents its last write at the move's S and one behind it presents its first
+// 40 cycles after its own start, tensor_drain.sv's header), so op order IS
+// write order.
 void apply_to_oracle(gpu_sim::FunctionalTensorMemory& tmem, const Op& op) {
     if (op.kind == OpKind::TMMA) {
         for (unsigned k = 0; k < DIM; k++) {

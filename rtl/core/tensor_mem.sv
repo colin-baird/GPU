@@ -8,10 +8,9 @@
 // array_dim + array_latency() + tmem_rmw_pipeline_depth). The array
 // (rtl/core/tensor_array.sv) commits a tile's last output row at S+52; this
 // unit presents that row's TMEM write — and fires the op's completion —
-// TMEM_RMW_PIPE cycles later at S+55. The model puts that at S+54: the
-// one-cycle difference is the array's beat-bus input register, divergence
-// D3 (tensor_array.sv). This unit contributes no part of it — its own term,
-// TMEM_RMW_PIPE, is what the cross-check against the sim pins.
+// TMEM_RMW_PIPE cycles later at S+55, the same cycle the model computes.
+// This unit's own term, TMEM_RMW_PIPE, is what the cross-check against the
+// sim pins.
 //
 // ---------------------------------------------------------------------
 // Row-parity banking (spec §7.1)

@@ -453,11 +453,12 @@ int main(int argc, char** argv) {
 
     // ---- the functional oracle for the final TMEM image ---------------------
     //
-    // Fed in the timing model's own presented-write order. The move shim moves
-    // a move's write one cycle later but cannot re-order anything: a TMMA ahead
-    // of a move presented its last accumulate write at C-1 and a TMMA behind one
-    // presents its first S+39 later (tensor_drain.sv's header), so the shifted
-    // write still lands strictly between the same neighbours.
+    // Fed in the timing model's own presented-write order. That order equals op
+    // order: drains never overlap (consecutive TMMA write windows abut), and a
+    // move's single write at S+2 lands strictly between its neighbours' — the
+    // TMMA ahead of it presents its last accumulate write at the move's S, and
+    // a TMMA behind it presents its first write 40 cycles after its own start
+    // (tensor_drain.sv's header).
     gpu_sim::FunctionalTensorMemory reference(TMEM_ROWS);
     std::set<uint32_t> touched_rows;
     {
@@ -684,7 +685,7 @@ int main(int argc, char** argv) {
                 reads_seen++;
             }
 
-            // ---- the completion port, at the capture's cycle plus the shim --
+            // ---- the completion port, at the capture's cycle ----------------
             const auto want_comp = expect_comp.find(logical);
             const bool want_completion = want_comp != expect_comp.end();
             if (comb.comp_valid != want_completion) {

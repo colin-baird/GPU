@@ -100,11 +100,13 @@
 //     queue as well.
 //   - `seq_take` while `!seq_valid_q`, or while `inflight_full_q`, is ILLEGAL.
 //   - `head_done_q` while `!head_valid_q` is ILLEGAL. The earliest an op can be
-//     retired is the cycle it reaches the in-flight head, which is also the
-//     tightest schedule the architecture produces: a TMEMZ accepted at cycle A
-//     shows at the arrival head during A+1, is taken at A+1, reaches the
-//     in-flight head during A+2, and presents its single TMEM write at A+2 —
-//     so `head_done_q` at A+2 is legal and nothing legal is earlier.
+//     retired is the cycle it reaches the in-flight head: a TMEMZ accepted at
+//     cycle A shows at the arrival head during A+1, is taken at A+1, and
+//     reaches the in-flight head during A+2 — so `head_done_q` at A+2 is legal
+//     and nothing legal is earlier. The tightest schedule the architecture
+//     produces trails that bound by one cycle: the idle TMEMZ presents its
+//     single TMEM write — and so retires — at A+3 (take at S = A+1, the write
+//     presented at S+2 per tensor_drain.sv's header).
 //
 // ---------------------------------------------------------------------
 // FREEZE. `stall` is the COMBINATIONAL backward global writeback-stall freeze
@@ -125,7 +127,7 @@
 // counter from C+1 — cycle-identical to the timing model for every op class
 // (timing_discipline.md row 22: the decrement is staged during the completion
 // cycle and observed by the scheduler the next cycle), including the tightest
-// case above, where C = accept+2 and no earlier presentation exists to give.
+// case above, where C = accept+3.
 // This is the sim's next_release_ / next_drain_ backward-wire shape: a
 // transient asserted this cycle out of registered state, never a flop of its
 // own.

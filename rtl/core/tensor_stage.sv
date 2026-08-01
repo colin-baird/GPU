@@ -315,10 +315,10 @@
 // and its start-gate status. The queue is an rtl/common/fifo_reg with ONE
 // addition: a head bypass, so an op admitted into an empty queue is presented
 // the SAME cycle rather than the next. That is not cosmetic. A TMEMZ accepted
-// at cycle A reaches the arrival head at A+1, is admitted at A+1, and its
-// single TMEM write is presented at A+2 — the tightest schedule the
-// architecture produces (and the one tensor_cmd_fe's header pins) — so admit
-// and start must be able to land on the same cycle. Both bypass sources are
+// at cycle A reaches the arrival head at A+1 and must be admitted AND taken
+// at A+1 (S = A+1, its single TMEM write presented at S+2 = A+3) — the
+// tightest schedule the architecture produces, and the one tensor_cmd_fe's
+// header pins — so admit and start must be able to land on the same cycle. Both bypass sources are
 // flop outputs; the mux is a first-word-fall-through admission path, not
 // combinational forward data.
 //

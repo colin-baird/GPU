@@ -38,40 +38,35 @@
 // it can hold, and no tile value is representable in INT32 but not here.
 //
 // ---------------------------------------------------------------------
-// THE BEAT-BUS INPUT REGISTER, AND A PHYSICAL-CONSTRAINT DIVERGENCE (+1)
+// THE BEAT-BUS INPUT REGISTER (THE IN_STAGE TERM OF TENSOR_ARRAY_LAT)
 //
-// **Divergence D3 from the timing model, deliberate and flagged: every TMMA
-// completes at S+55 here, where the model (and spec §4.6.1's arithmetic over
-// its own terms) puts it at S+54.** The peer of tensor_drain's D2, and for
-// the same class of reason: a placement fact the model has no way to hold.
+// One register stage on each beat bus at this module's edge. It is the
+// TENSOR_ARRAY_IN_STAGE term of TENSOR_ARRAY_LAT, so every TMMA completes at
+// S+55; the timing model carries the same stage
+// (tensor_array_input_stage_depth, default 1) and computes the same cycle.
 //
-// The cause is a boundary, not a design choice inside either unit. The
-// operand beats arrive from tensor_stage's read-out flops — fabric registers
-// placed with an 8 Kb buffer — and fan out DIM-wide to PEs that the fitter
-// pins to the DSP columns. Standalone, that same register-to-PE hop closes
-// with margin (probe P4: +0.338 ns); in the cluster the two endpoints are
-// pulled apart by everything else competing for placement, and the hop was
-// measured at -1.497 ns (probe P10). Quartus Lite offers no floorplan
-// control, so the fix has to be structural: one register stage on each beat
-// bus AT THIS MODULE'S EDGE. The cross-module hop then terminates at the
-// array's own edge flop, and the DIM-wide broadcast runs entirely inside the
-// array's placement domain — which is exactly the topology P4 measured.
+// The stage exists for a placement reason, not a logical one. The operand
+// beats arrive from tensor_stage's read-out flops — fabric registers placed
+// with an 8 Kb buffer — and fan out DIM-wide to PEs that the fitter pins to
+// the DSP columns. Standalone, that register-to-PE hop closes with margin
+// (probe P4: +0.338 ns); in the cluster the two endpoints are pulled apart
+// by everything else competing for placement, and the hop was measured at
+// -1.497 ns (probe P10). Quartus Lite offers no floorplan control, so the
+// remedy is structural: with the edge flop here, the cross-module hop
+// terminates at the array's own boundary and the DIM-wide broadcast runs
+// entirely inside the array's placement domain — exactly the topology P4
+// measures.
 //
-// WHY IT IS SAFE. The shift is UNIFORM and SCHEDULE-SHAPE-PRESERVING. Both
-// buses take the same one stage, so their +1 relative offset is untouched and
-// the array's boundary contract below is unchanged when read at the port.
-// Everything that chains on a COMPLETION moves by exactly one cycle together
-// (a move after a TMMA, a TMMA after a move, the TMEMZ/TMEMLD interleave
-// bubbles); everything that chains on the CADENCE does not move at all (the
-// DIM-cycle back-to-back tile rate, both beat-run lengths, the read-out lead,
-// the descriptor cycle's offset from S). No two events swap order and no
-// window narrows, because the only quantity that changed is one additive term
-// shared by every TMMA.
-//
-// The model is NOT changed to match: the timing model has no notion of
-// placement, so encoding a placement remedy in it would be encoding a fiction.
-// The spec arbitrates and the user decides; until then the sim-facing
-// comparisons carry a D3 shim, exactly as they carry D2's.
+// The term composes cleanly because it is UNIFORM and SCHEDULE-SHAPE-
+// PRESERVING. Both buses take the same one stage, so their +1 relative
+// offset is untouched and the array's boundary contract below is unchanged
+// when read at the port. Everything that chains on a COMPLETION carries the
+// term exactly once (a move after a TMMA, a TMMA after a move, the
+// TMEMZ/TMEMLD interleave bubbles); everything that chains on the CADENCE
+// never sees it (the DIM-cycle back-to-back tile rate, both beat-run
+// lengths, the read-out lead, the descriptor cycle's offset from S). It is
+// one additive term shared by every TMMA, so no two events swap order and no
+// window narrows.
 //
 // Boundary contract (the tensor orchestrator drives this; unchanged by the
 // input stage, because it is stated at the PORT):
@@ -138,10 +133,11 @@ module tensor_array (
     assign tick_en = !stall;
 
     // ---- beat-bus input registers -----------------------------------------
-    // The array's edge register on both operand buses (see the header's D3
-    // note). Everything below reads the REGISTERED beats, so the DIM-wide
-    // weight-enable decode and the skew triangle are driven from flops that
-    // the fitter places with the array rather than from the staging buffer's.
+    // The array's edge register on both operand buses (see the header's
+    // input-register note). Everything below reads the REGISTERED beats, so
+    // the DIM-wide weight-enable decode and the skew triangle are driven from
+    // flops that the fitter places with the array rather than from the
+    // staging buffer's.
     logic                                   w_in_valid_q;
     logic [tensor_pkg::TENSOR_ROW_BITS-1:0] w_in_data_q;
     logic                                   a_in_valid_q;

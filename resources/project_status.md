@@ -111,13 +111,16 @@ timing-loop convergence, not per fix):
 | D4 | Fill decide/act split: every fill SMEM read +1; admission/take/cadence unchanged; one self-cancelling runs-ahead corner on grant re-acquisition | **ADOPTED into the sim**; the runs-ahead corner is no longer a divergence — the sim's grant window now spans the decide cycle too |
 | D5 | Read-out depth 3 (`RD_LEAD` 2→3): commit S−3, descriptor P S−2 with drain offsets compensated (TMEM events keep absolute cycles) | **ADOPTED into the sim** (`tensor_stage_readout_depth` knob, default 3) — visible only through the residency lookahead's clamp, inactive at the 4-read fill |
 
-**Realignment pass status.** The **sim half is done**: the four adoptions above, the pinned
+**Realignment pass status: complete.** The **sim half**: the four adoptions above, the pinned
 expectations across the Catch2 tensor suite, a regenerated
 `sim/tests/data/tensor_boundary_golden.trace`, and the timing text in `gpu_architectural_spec.md`
-§4.6.1/§5.7 and `timing_reference_traces.md` Group E. The **RTL half** still owns: retarget of the
-directed TBs, SVA, lockstep references and replay expectations now runtime-red (list in
-`UNTESTED.md`); mutant-copy regeneration (stale full-copies); retirement of the replay
-chain-propagation shims and the `kMoveWritePresentShift` / D3 comparison shims.
+§4.6.1/§5.7 and `timing_reference_traces.md` Group E. The **RTL half** (closed 2026-08-01): every
+harness layer retargeted to the RTL-true schedule — directed TBs, SVA, lockstep references and
+replay expectations, with captures consumed verbatim and all comparison shims
+(`kMoveWritePresentShift`, the D3 arms, the replay chain-propagation offsets) deleted; the
+`mutants/*_mut.sv` copies regenerated; the whole `^rtl_` sweep green at **229/229**, with the new
+mechanical gate `rtl_mutant_drift_<unit>` (`rtl/tb/mutant_drift_guard.py`) pinning mutant copies
+against future drift.
 
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:
