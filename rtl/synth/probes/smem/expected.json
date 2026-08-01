@@ -1,0 +1,17 @@
+{
+  "m10k": {
+    "eq": 32
+  },
+  "dsp": {
+    "eq": 0
+  },
+  "fitter_status": {
+    "eq": "Successful"
+  },
+  "worst_setup_slack_ns": {
+    "ge": 0
+  },
+  "registers": {
+    "expect": "~13.7K informational: smem_unit's ~11.5K FF (8,356 of 4 x 2,089 b decoupling FIFO + ~3,085 of pending/gather state + counters) plus ~2.2K of probe scaffolding. A count near 5K would mean the FIFO left the flops for block RAM (rule 2), which the m10k assertion also catches"
+  }
+}

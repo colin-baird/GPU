@@ -83,6 +83,11 @@ if(BUILD_TESTS)
                  FLIST synth_probe_tensor_stage.f)
     add_rtl_unit(NAME synth_probe_tensor_cluster TOP synth_probe_tensor_cluster
                  FLIST synth_probe_tensor_cluster.f)
+    add_rtl_unit(NAME synth_probe_smem TOP synth_probe_smem
+                 FLIST synth_probe_smem.f)
+    add_rtl_unit(NAME synth_probe_tensor_smem_cluster
+                 TOP synth_probe_tensor_smem_cluster
+                 FLIST synth_probe_tensor_smem_cluster.f)
 endif()
 
 # ---- Mutant-copy drift guards ---------------------------------------------

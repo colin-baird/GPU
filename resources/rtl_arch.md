@@ -60,7 +60,7 @@ source sets.
 | `smem_bank_array.f`, `smem_conflict_drain.f` | the two SMEM leaf units | `smem_bank_array.f` pulls in `prim_ram_sdp`; both carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
 | `smem_unit.f` | `smem_unit` | the union of the two leaves plus `common/fifo_reg` |
 | `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
-| `synth_probe_*.f` (7) | the probe tops | the design's list verbatim plus the probe top appended |
+| `synth_probe_*.f` (9) | the probe tops | the design's list verbatim plus the probe top appended |
 
 ### CMake integration
 
@@ -76,7 +76,7 @@ test commands, and the lockstep half links the replay half's support library.
 - **`add_rtl_unit(NAME n TOP t FLIST f)`** -- registers the two L0 gates for one top:
   `rtl_lint_<n>` (`verilator --lint-only -Wall`) and `rtl_yosys_smoke_<n>`
   (`yosys read_verilog -sv`, the empirical multi-frontend subset check). Registered for all 17
-  design tops and all 7 probe tops.
+  design tops and all 9 probe tops.
 
 L1 testbenches are built with Verilator's `verilate()`. Three patterns recur:
 
@@ -648,7 +648,9 @@ requester. Ports are flat vectors (bank *b* owns `[b*W +: W]`), the subset forbi
   under a freeze would lose a datum (`tensor_mem`'s slices are at 0 for the same reason).
 - Sim mirror: none at unit granularity -- its reference is the wrapper's documented semantics
   (power-up zeros, 1-cycle read, hold-on-`ren`-low), the `rtl/prim/` exception to the L2/L3 rungs.
-- **Fit:** not yet submitted -- `SYNTH-PENDING`. Geometry says 32 M10K / 0 DSP.
+- **Fit:** no standalone probe -- P11 (`rtl-smem`) pins it transitively, and its `m10k == 32`
+  equality is exactly this module's claim: one block per bank at 100% fill, no width-pairing and no
+  same-control packing across banks. Submitted, unharvested -- `SYNTH-PENDING`.
 
 ### `core/smem_conflict_drain.sv`
 
@@ -671,8 +673,9 @@ step per clock.
   excluded by never entering `residual`.
 - Sim mirror: `bank_conflict_degree()` (`sim/src/timing/shared_memory_unit.cpp`) -- the single source
   of truth for the count; one evaluation of this module is one iteration of its residual loop.
-- **Fit:** not yet submitted -- `SYNTH-PENDING`. The 32-way election, the 30-bit word compares and the
-  routing all land in one cycle; it is the scratchpad's timing-risk blob.
+- **Fit:** no standalone probe -- P11 (`rtl-smem`) pins it transitively, and its slack assertion is
+  mostly about this cell: the 32-way election, the 30-bit word compares and the routing all land in
+  one cycle; it is the scratchpad's timing-risk blob. Submitted, unharvested -- `SYNTH-PENDING`.
 
 ### `core/smem_unit.sv`
 
@@ -719,7 +722,9 @@ edges: the SIMT push, the writeback, the tensor streamer's read port (the exact 
   the barrier release belongs to the future scheduler.
 - Sim mirror: `SharedMemoryUnit` (`sim/.../timing/shared_memory_unit.{h,cpp}`) plus the cross-stage
   `shared_mem_fifo_` it pops -- `timing_discipline.md` rows 20, 21(a) and 25.
-- **Fit:** not yet submitted -- `SYNTH-PENDING`. Geometry says 32 M10K (the bank array) / 0 DSP.
+- **Fit:** P11 (`synth_probe_smem` -- `rtl-smem`) **submitted, unharvested** -- `SYNTH-PENDING`.
+  Asserts 32 M10K (the bank array, one block per bank) / 0 DSP / setup slack >= 0; a count above 32
+  would mean the 4 x 2,089 b decoupling FIFO was inferred into block RAM (rule 2).
 
 ### `core/tensor_smem_cluster.sv`
 
@@ -761,8 +766,12 @@ the tree's cluster ladder.
   all three captures, with both mutation gates) are green. **No L3 for the composition** -- the two
   halves each have their own lockstep against the sim object that mirrors them, and a composed
   lockstep would need a fixture wiring `TensorUnit` to `SharedMemoryUnit` on the sim side.
-- **Fit:** no probe of its own yet -- `SYNTH-PENDING`. Cost is exactly the sum of its two children
-  (P10's cluster plus the scratchpad's 32 M10K); the node adds nothing.
+- **Fit:** P12 (`synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster`) **submitted,
+  unharvested** -- `SYNTH-PENDING`. Cost is exactly the sum of its two children (P10's 54 M10K /
+  112 DSP plus the scratchpad's 32 M10K), pinned as equalities because the node adds nothing; gated
+  at 133 MHz under the 150 MHz overconstraint, the P10 mechanism carried over. It is the first fit
+  in which the §5.7 streamer edge is a real cross-module route rather than a top-level pin on both
+  halves.
 
 ---
 
@@ -936,7 +945,10 @@ laptop VM with no availability guarantee; a submitted-but-unharvested or unsubmi
 
 Each probe directory holds a `setup.tcl` (Quartus project: Cyclone V `5CSEBA6U23I7`,
 `NUM_PARALLEL_PROCESSORS 1` -- mandatory on this worker -- the file list, `clocks.sdc`, and
-`VIRTUAL_PIN` on every non-clock port) and one or more `expected.json` assertion files. Probes whose
+`VIRTUAL_PIN` on every non-clock port) and one or more `expected.json` assertion files. The two
+cluster probes ship a **local** `clocks.sdc` instead of `common/`'s -- same 6.667 ns period, but the
+file carries the overconstrain-versus-gate rationale and lets the cluster constraint move
+independently of the per-unit probes. Probes whose
 DUT is not a synthesizable top on its own also carry a `synth_probe_*.sv` wrapper; `tensor_array` and
 `tensor_mem` are fit **directly as their own top**. Probe wrappers register everything on both sides
 so nothing can be trimmed and STA sees real reg->reg paths -- serial shift registers in, an XOR fold
@@ -952,6 +964,8 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P8 | `synth_probe_tensor_cmd_fe` -- `rtl-tensor-cmd-fe` | harvested 2026-07-31: 2 M10K / 0 DSP, 293 ALM / 557 regs, **+0.734 ns**; packed struct on a port accepted |
 | P9 | `synth_probe_tensor_stage` -- `rtl-tensor-stage` | harvested 2026-07-31 (third fit): 0 M10K / 0 DSP, 4,598 ALM / 10,191 regs, **+0.067 ns -- thin**, re-check at cluster |
 | P10 | `synth_probe_tensor_cluster` -- `rtl-tensor-cluster` | **not yet submitted (`SYNTH-PENDING`)**. Resources pinned as equalities (54 M10K = 52 + 2, 112 DSP) because every part has been fit alone -- any other number means storage was inferred behind the design's back. **Timing is the question**: the sequencer -> stage combinational index leg, measured for the first time, and P9's thin margin under cluster placement pressure |
+| P11 | `synth_probe_smem` -- `rtl-smem` | **submitted, unharvested (`SYNTH-PENDING`)**. `smem/expected.json`: M10K == 32, DSP == 0, fitter Successful, setup slack >= 0. Does the 32-bank scratchpad land in exactly one M10K per bank at 100% fill? *Fewer* would mean the fitter packed same-control slices (the TMEM 64 -> 52 mechanism), which the banks' independent addresses and enables should forbid; *more* means the 4 x 2,089 b decoupling FIFO left the flops for block RAM (a rule-2 violation, and ~53 blocks of it). **Timing question**: the drain cell, which the budget names the scratchpad's timing-risk blob -- the election loop (`residual_q` -> serve -> `residual_q`), the 32-bank store-data crossbar, and the 32-lane result gather. Informational `registers` expect ~13.7 K |
+| P12 | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | **submitted, unharvested (`SYNTH-PENDING`)**. Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 1,024-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces
 the PE operand structure flat with `MUX_B`/`ADD_OUT` knobs, and is what identified product->add fusion
@@ -970,7 +984,8 @@ geometry estimates in `fpga_resource_budget.md` in the same change that records 
 because `harvest.sh` copies only the summaries.
 
 Submit scripts exist for `mult_pack` (which also takes an optional DSP-balancing cap), `ram_sdp`,
-`fifo_ram`, `tensor_array`, `tensor_mem`, `tensor_cmd_fe`, `tensor_stage`, and `tensor_cluster`. Each
+`fifo_ram`, `tensor_array`, `tensor_mem`, `tensor_cmd_fe`, `tensor_stage`, `tensor_cluster`, `smem`,
+and `tensor_smem_cluster`. Each
 checks worker reachability first and exits 2 with a "log SYNTH-PENDING and move on" message if the VM
 is unavailable. Source sets are hand-synced to the matching `.f` file until a generator lands.
 
