@@ -1,14 +1,17 @@
 # Clock constraint for the tensor_core_cluster probe. This file, not
 # ../common/clocks.sdc, is what the cluster job ships (the submit script rsyncs
-# it under the same flat name), so the cluster's gate can move independently of
-# the per-unit probes, which always hold the shared 150 MHz constraint.
+# it under the same flat name), so the cluster's constraint can move
+# independently of the per-unit probes.
 #
-# The cluster is GATED AT 133 MHz (7.5 ns) — a two-tier timing policy: units
-# close 150 MHz standalone (the shallow-cone design discipline); the composed
-# cluster's integration gate is 133 MHz for bring-up. The measured 150 MHz
-# residual is the global `stall` CE broadcast (~36k loads, combinational by the
-# freeze contract) plus two sub-0.3 ns fanout tails; the stall distribution is
-# an SM-level design question deferred to full-SM floorplanning, where the
-# 150 MHz campaign resumes. Decision and fit history:
+# CONSTRAINED AT 150 MHz, GATED AT 133 MHz. The constraint is deliberately
+# tighter than the gate (overconstrain methodology): this fitter converges
+# just-short of whatever period it is asked for, so relaxing the constraint to
+# the gate surrenders more than the relaxation — measured directly on this
+# netlist: constrained at 6.667 ns it achieves 7.33 ns (passes the 7.5 ns gate
+# with margin); constrained at 7.5 ns it achieves only ~7.79 ns (fails its own
+# target). The 133 MHz gate is therefore encoded in expected.json as a slack
+# floor (worst_setup_slack_ns >= -0.833, i.e. achieved period <= 7.5 ns), not
+# by relaxing this clock. The 150 MHz campaign itself (slack >= 0 here) re-opens
+# at full-SM floorplanning on the global stall broadcast; decision trail in
 # resources/fpga_resource_budget.md (P10 row) and resources/project_status.md.
-create_clock -name clk -period 7.5 [get_ports clk]
+create_clock -name clk -period 6.667 [get_ports clk]

@@ -9,6 +9,7 @@
     "eq": "Successful"
   },
   "worst_setup_slack_ns": {
-    "ge": 0
+    "ge": -0.833,
+    "expect": "133 MHz integration gate under the 150 MHz overconstraint: slack >= -(7.5 - 6.667). Full 150 MHz closure (>= 0) re-opens at full-SM floorplanning; see clocks.sdc"
   }
 }
