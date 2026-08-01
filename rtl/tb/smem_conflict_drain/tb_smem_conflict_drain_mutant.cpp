@@ -78,6 +78,12 @@ TEST_CASE("SmemConflictDrain: out-of-range lanes participate at full word "
     scenario_out_of_range_lanes(dut);
 }
 
+TEST_CASE("SmemConflictDrain: bank_oob is the elected leader's range verdict "
+          "(mutant)", "[rtl][smem][drain]") {
+    Vsmem_conflict_drain_mut dut;
+    scenario_bank_oob_is_the_leaders_bit(dut);
+}
+
 TEST_CASE("SmemConflictDrain: randomized accesses match the reference drain "
           "(mutant)", "[rtl][smem][drain]") {
     Vsmem_conflict_drain_mut dut;

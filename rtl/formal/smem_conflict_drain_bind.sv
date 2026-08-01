@@ -4,9 +4,9 @@
 bind smem_conflict_drain smem_conflict_drain_sva u_smem_conflict_drain_sva (
     .residual (residual),
     .lane_word(lane_word),
+    .lane_oob (lane_oob),
     .serve    (serve),
     .bank_sel (bank_sel),
-    .bank_word(bank_word),
     .bank_row (bank_row),
-    .bank_lane(bank_lane)
+    .bank_oob (bank_oob)
 );

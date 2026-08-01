@@ -96,6 +96,12 @@ TEST_CASE("SmemConflictDrain: out-of-range lanes participate at full word width"
     scenario_out_of_range_lanes(dut);
 }
 
+TEST_CASE("SmemConflictDrain: bank_oob is the elected leader's range verdict",
+          "[rtl][smem][drain]") {
+    Vsmem_conflict_drain dut;
+    scenario_bank_oob_is_the_leaders_bit(dut);
+}
+
 TEST_CASE("SmemConflictDrain: randomized accesses match the reference drain",
           "[rtl][smem][drain]") {
     Vsmem_conflict_drain dut;
@@ -108,6 +114,11 @@ TEST_CASE("SmemConflictDrain: randomized accesses match the reference drain",
     REQUIRE(cov.deferrals > 0u);
     REQUIRE(cov.multi_bank_steps > 0u);
     REQUIRE(cov.out_of_range_words > 0u);
+    // ...including the routing of the range verdict itself: a sweep that only
+    // ever elected in-range words would leave bank_oob stuck at zero and check
+    // nothing about it.
+    REQUIRE(cov.oob_bank_steps > 0u);
+    REQUIRE(cov.mixed_oob_steps > 0u);
 }
 
 // The mirror-vs-simulator gate. smem_conflict_drain_model.h restates spec

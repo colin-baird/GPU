@@ -57,10 +57,14 @@
 //                        writeback and holds the port until someone takes it,
 //                        instead of completing the access silently.
 //   MUT_OOB_NO_CLAMP     spec §5.7's clamp-tolerant no-fault path removed at
-//                        both ends: an out-of-range lane's bank access is no
-//                        longer suppressed (its store lands on the word it
-//                        aliases) and its result slot is no longer forced to
-//                        zero (it reads that aliased word back).
+//                        both ends: the drain cell's per-bank range verdict is
+//                        dropped from the bank-enable terms, so an out-of-range
+//                        lane's bank access is no longer suppressed (its store
+//                        lands on the word it aliases), and the capture stage
+//                        stops forcing its result slot to zero (it reads that
+//                        aliased word back). Both halves carry the same define
+//                        because either alone leaves the other end of the path
+//                        still masking, and the clause is one rule.
 //   MUT_WB_CLEARS_WITHOUT_TAKE
 //                        The loser-holds mechanic deleted: the result buffer
 //                        clears after one cycle whether or not the arbiter took
@@ -77,11 +81,14 @@
 //                        addresses are serviced: they inflate the conflict
 //                        degree and their result slots stop reading zero.
 //   MUT_STORE_DATA_LOWEST_LANE
-//                        The store-data crossbar sweeps descending, so the
-//                        LOWEST-indexed merged lane's data survives. Every
-//                        merged lane addresses the same location, so the step
-//                        count, the routing and the timing are all unchanged —
-//                        only the value stored differs.
+//                        The crossbar's store-direction select — the hi_lane
+//                        priority encode — sweeps descending, so each bank is
+//                        steered to the LOWEST-indexed merged lane rather than
+//                        the highest. Every merged lane addresses the same
+//                        location, so the step count, the routing and the
+//                        timing are all unchanged — only the value stored
+//                        differs, and only against a functional model that
+//                        applies a warp's stores in ascending lane order.
 module smem_unit_mut (
     input  logic                                              clk,
     input  logic                                              rst_n,
@@ -274,27 +281,19 @@ module smem_unit_mut (
     // =====================================================================
     // Drain step (one smem_conflict_drain evaluation per cycle)
     // =====================================================================
-    logic [LANES-1:0]          serve;
-    logic [BANKS-1:0]          bank_sel;
-    logic [BANKS*ROW_W-1:0]    drain_row;
-
-    // UNUSEDSIGNAL waivers: bank_word is consumed only for its out-of-range
-    // field (drain_row already carries the row), and bank_lane names the
-    // leader lane, which no consumer here needs — the store-data winner is the
-    // HIGHEST-indexed merged lane, not the leader.
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic [BANKS*WIDX_W-1:0]                 drain_word;
-    logic [BANKS*smem_pkg::LANE_W-1:0]       drain_lane;
-    /* verilator lint_on UNUSEDSIGNAL */
+    logic [LANES-1:0]       serve;
+    logic [BANKS-1:0]       bank_sel;
+    logic [BANKS*ROW_W-1:0] drain_row;
+    logic [BANKS-1:0]       drain_oob;
 
     smem_conflict_drain u_drain (
         .residual (residual_q),
         .lane_word(pend_word_q),
+        .lane_oob (lane_oob),
         .serve    (serve),
         .bank_sel (bank_sel),
-        .bank_word(drain_word),
         .bank_row (drain_row),
-        .bank_lane(drain_lane)
+        .bank_oob (drain_oob)
     );
 
     // An election runs on every cycle the residual is non-empty. residual_q is
@@ -305,47 +304,23 @@ module smem_unit_mut (
 
     // A bank's elected word may be out of range; the bank access is suppressed
     // while the lane still retires (spec §5.7's no-fault path). Every lane
-    // merged onto that bank shares the elected word, so the test is per-bank.
-    logic [BANKS-1:0] bank_in_range;
-    generate
-    for (gb = 0; gb < BANKS; gb++) begin : g_bank_range
-`ifdef MUT_OOB_NO_CLAMP
-        assign bank_in_range[gb] = 1'b1;
-`else
-        assign bank_in_range[gb] =
-            (drain_word[gb*WIDX_W + WORD_IN_W +: WORD_OOB_W] == '0);
-`endif
-    end
-    endgenerate
-
+    // merged onto that bank shares the elected word, so the verdict is
+    // per-bank, and the drain cell answers it directly off the same one-hot
+    // that picks the row — no elected word crosses the boundary to be
+    // re-checked here.
     logic [BANKS-1:0] drain_rd_en;
     logic [BANKS-1:0] drain_wr_en;
+`ifdef MUT_OOB_NO_CLAMP
     assign drain_rd_en = (elect_active &&  pend_is_load_q)
-                       ? (bank_sel & bank_in_range) : '0;
+                       ? bank_sel : '0;
     assign drain_wr_en = (elect_active && !pend_is_load_q)
-                       ? (bank_sel & bank_in_range) : '0;
-
-    // Store-data crossbar. Every lane retiring on a bank this step reads the
-    // same word, so they all address the same location and only their data
-    // differs: the functional model applies a warp's stores in ASCENDING lane
-    // order, so the last write standing is the HIGHEST-indexed merged lane's.
-    // The ascending sweep below leaves exactly that lane's data in place.
-    logic [BANKS*WORD_W-1:0] drain_wr_data;
-    always_comb begin
-        for (int b = 0; b < BANKS; b++) begin
-            drain_wr_data[b*WORD_W +: WORD_W] = '0;
-`ifdef MUT_STORE_DATA_LOWEST_LANE
-            for (int i = LANES - 1; i >= 0; i--) begin
+                       ? bank_sel : '0;
 `else
-            for (int i = 0; i < LANES; i++) begin
+    assign drain_rd_en = (elect_active &&  pend_is_load_q)
+                       ? (bank_sel & ~drain_oob) : '0;
+    assign drain_wr_en = (elect_active && !pend_is_load_q)
+                       ? (bank_sel & ~drain_oob) : '0;
 `endif
-                if (serve[i] && (lane_bank[i] == b[SEL_W-1:0])) begin
-                    drain_wr_data[b*WORD_W +: WORD_W] =
-                        pend_st_q[i*WORD_W +: WORD_W];
-                end
-            end
-        end
-    end
 
     // =====================================================================
     // Bank array and its two port muxes
@@ -361,6 +336,72 @@ module smem_unit_mut (
     logic [ROW_W-1:0] eng_row;
     assign strm_row = strm_rd_addr[ROW_LSB +: ROW_W];
     assign eng_row  = eng_wr_addr[ROW_LSB +: ROW_W];
+
+    // =====================================================================
+    // The shared lane/bank crossbar (see ONE CROSSBAR, TWO DIRECTIONS above)
+    // =====================================================================
+    // Load direction, live on capture cycles: input k is bank k's registered
+    // word, select k is lane k's own bank field, output k is lane k's result
+    // slot. Store direction, live on election cycles: input k is lane k's store
+    // data, select b is hi_lane[b], output b is bank b's write data.
+    //
+    // hi_lane[b] is the HIGHEST-indexed lane retiring on bank b this step.
+    // Every lane retiring on a bank shares the elected word, so they all
+    // address one location and only their data differs: the functional model
+    // applies a warp's stores in ASCENDING lane order, so the last write
+    // standing is the highest-indexed merged lane's. The ascending sweep below
+    // names exactly that lane — a priority encode over 1-bit terms, not a data
+    // mux. A bank with no retiring lane keeps hi_lane 0 and is never enabled
+    // (drain_wr_en masks on bank_sel), so its crossbar output is unread.
+    logic [SEL_W-1:0] hi_lane [BANKS];
+    always_comb begin
+        for (int b = 0; b < BANKS; b++) begin
+            hi_lane[b] = '0;
+`ifdef MUT_STORE_DATA_LOWEST_LANE
+            for (int i = LANES - 1; i >= 0; i--) begin
+`else
+            for (int i = 0; i < LANES; i++) begin
+`endif
+                if (serve[i] && (lane_bank[i] == b[SEL_W-1:0])) begin
+                    hi_lane[b] = i[SEL_W-1:0];
+                end
+            end
+        end
+    end
+
+    // The crossbar is square, so a lane id and a bank id must be the same
+    // thing. Static assert idiom: an instance of a module that does not exist,
+    // so a violated guard fails elaboration under the assertion's NAME
+    // (Verilator MODMISSING, Quartus error 12006) and costs nothing when it
+    // holds.
+    generate
+    if (LANES != BANKS) begin : g_xbar_guard
+        smem_unit_lanes_and_banks_must_be_equal u_static_assert ();
+    end
+    endgenerate
+
+    logic [WORD_W-1:0] xbar_in  [BANKS];
+    logic [SEL_W-1:0]  xbar_sel [BANKS];
+    logic [WORD_W-1:0] xbar_out [BANKS];
+
+    generate
+    for (gb = 0; gb < BANKS; gb++) begin : g_xbar
+        assign xbar_in [gb] = pend_is_load_q
+                            ? bank_rd_data_q[gb*WORD_W +: WORD_W]
+                            : pend_st_q     [gb*WORD_W +: WORD_W];
+        assign xbar_sel[gb] = pend_is_load_q ? lane_bank[gb] : hi_lane[gb];
+        assign xbar_out[gb] = xbar_in[xbar_sel[gb]];
+    end
+    endgenerate
+
+    // Store direction's landing point. Read only under drain_wr_en, which is
+    // low for the whole of a load.
+    logic [BANKS*WORD_W-1:0] drain_wr_data;
+    generate
+    for (gb = 0; gb < BANKS; gb++) begin : g_wr_data
+        assign drain_wr_data[gb*WORD_W +: WORD_W] = xbar_out[gb];
+    end
+    endgenerate
 
     // 2:1 selects, not arbiters: the two sources of each port are exclusive by
     // protocol (see the header). A streamer read spans all banks at one row.
@@ -384,14 +425,6 @@ module smem_unit_mut (
     // The frozen 1-cycle streamer contract: the bank array's registered output
     // IS the port, with nothing in between.
     assign strm_rd_data_q = bank_rd_data_q;
-
-    // Per-bank view for the capture crossbar's variable index.
-    logic [WORD_W-1:0] bank_rd_word [BANKS];
-    generate
-    for (gb = 0; gb < BANKS; gb++) begin : g_bank_word
-        assign bank_rd_word[gb] = bank_rd_data_q[gb*WORD_W +: WORD_W];
-    end
-    endgenerate
 
     // =====================================================================
     // Capture stage — one cycle behind each election, and the access's
@@ -511,11 +544,10 @@ module smem_unit_mut (
             for (int i = 0; i < LANES; i++) begin
                 if (cap_serve_q[i]) begin
 `ifdef MUT_OOB_NO_CLAMP
-                    res_data_q[i*WORD_W +: WORD_W] <=
-                        bank_rd_word[lane_bank[i]];
+                    res_data_q[i*WORD_W +: WORD_W] <= xbar_out[i];
 `else
                     res_data_q[i*WORD_W +: WORD_W] <=
-                        lane_oob[i] ? '0 : bank_rd_word[lane_bank[i]];
+                        lane_oob[i] ? '0 : xbar_out[i];
 `endif
                 end
             end

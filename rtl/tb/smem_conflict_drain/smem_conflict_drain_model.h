@@ -66,11 +66,37 @@ inline bool lane_set(uint32_t mask, int lane) {
     return ((mask >> lane) & 1u) != 0u;
 }
 
+// The consumer's range rule, as a lane mask. The scratchpad's address geometry
+// belongs to the consumer (smem_unit derives this from the word bits above its
+// in-range field), so the election cell takes the verdict as an input rather
+// than recomputing it — and this is the derivation the cell's driver owes it.
+inline uint32_t lane_oob_mask(const LaneWords& lane_word) {
+    uint32_t oob = 0;
+    for (int i = 0; i < kLanes; i++) {
+        if (!word_in_range(lane_word[i] & kWordMask)) oob |= 1u << i;
+    }
+    return oob;
+}
+
 // One step of the election: who retires, and the per-bank routing that
 // retires them.
+//
+// bank_word and bank_lane are the ELECTION's own quantities — the word a bank
+// serves this step and the lane that spoke for it. The cell does not publish
+// either (naming a word by an elected index is the muxing shape its routing
+// exists to avoid), so they are the model's internal statement of the rule:
+// bank_row and bank_oob are read off bank_word, and the served set is read off
+// both. A consumer that needs the elected word reconstructs it from the served
+// lanes, which is what the TB does when it cross-checks the ports.
+//
+// bank_oob is the RANGE VERDICT of the word a bank serves. The election itself
+// is blind to range (an out-of-range lane elects and merges like any other, so
+// the step count stays bit-exact); this is purely the per-bank delivery of the
+// bit the consumer needs to suppress the bank access.
 struct Step {
     uint32_t serve = 0;
     uint32_t bank_sel = 0;
+    uint32_t bank_oob = 0;
     std::array<uint32_t, kBanks> bank_word{};
     std::array<uint32_t, kBanks> bank_row{};
     std::array<uint32_t, kBanks> bank_lane{};
@@ -91,6 +117,7 @@ inline Step elect(uint32_t residual, const LaneWords& lane_word) {
         step.bank_word[bank] = word;
         step.bank_row[bank] = row_of(word);
         step.bank_lane[bank] = static_cast<uint32_t>(i);
+        if (!word_in_range(word)) step.bank_oob |= 1u << bank;
         step.serve |= 1u << i;
     }
     for (int i = 0; i < kLanes; i++) {

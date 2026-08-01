@@ -655,27 +655,41 @@ requester. Ports are flat vectors (bank *b* owns `[b*W +: W]`), the subset forbi
 ### `core/smem_conflict_drain.sv`
 
 One step of the bank-conflict election (spec §5.7), purely combinational: given the residual lane
-mask and every lane's word index it names the lanes retiring this cycle (`serve`) and the per-bank
-routing that retires them (`bank_sel`, `bank_word`, `bank_row`, `bank_lane`). The consumer holds the
-state -- it registers `residual <= residual & ~serve` once per cycle -- so one instance drains one
-step per clock.
+mask, every lane's word index and every lane's out-of-range bit, it names the lanes retiring this
+cycle (`serve`) and the per-bank routing that retires them (`bank_sel`, `bank_row`, `bank_oob`). The
+consumer holds the state -- it registers `residual <= residual & ~serve` once per cycle -- so one
+instance drains one step per clock.
 
-- **The step** (header section of that name): each bank takes the **lowest-indexed** residual lane
-  mapping to it, then every residual lane whose word equals a leader's word retires with that leader
-  (broadcast merge). Because the bank index is a *field of* the word, a full-word compare subsumes
-  the sim's same-bank compare; lowest-index leader selection cannot change the step count but matches
-  the sim so the per-step masks agree, not merely their totals.
+- **The step, as a relation over lane pairs** (header section of that name). The lane words are
+  constant for the whole access, so the relations between lanes are constant too: the cell builds two
+  strictly lower-triangular 1-bit matrices -- `sb[i][j]` (same bank, a 5-bit compare) and `eq[i][j]`
+  (same word, written as `sb` AND the 25 bits above the bank field, which makes "equal words are
+  necessarily in the same bank" structural) -- and everything downstream is 1-bit logic.
+  `leader[i]` = residual with no lower-indexed residual lane in its bank; `serve[i]` = leader, or
+  residual with some **lower-indexed** leader carrying its word. Looking only downward is complete
+  because a merged lane's leader is the lowest-indexed residual lane of its bank and an equal word
+  forces an equal bank. Lowest-index leadership is a property of the formula, not of a sweep order,
+  and it is what the sim picks -- so the per-step masks agree, not merely their totals.
+- **No word is ever muxed by an elected index.** Selecting a bank's elected word and re-comparing
+  every lane against it is the same election, and it is what made this cell 24,276 ALUT in the failed
+  P11 fit (30-bit 34:1 muxes at ~660 LEs each). The `eq` matrix's 496 comparators are the only
+  word-width logic left; `bank_sel`, `bank_row` (8 bits) and `bank_oob` (1 bit) are AND-ORs over the
+  per-bank one-hot leader vector.
+- **`bank_oob` replaces the old `bank_word` output**, and `lane_oob` comes in from the consumer. The
+  range rule belongs to `smem_unit`, which owns the scratchpad's address geometry; this cell only
+  routes the bit onto the leader's bank, so no 30-bit word crosses the boundary to be re-checked.
+  `bank_lane` is gone with no replacement -- it never had a consumer.
 - **Cycle equality** (header section of that name): iterating the residual empties it in exactly
   max-over-banks(distinct merged words per bank) steps -- the definition of the bank-conflict degree
   that spec §5.7's occupancy `shared_mem_bram_latency_cycles + bank_conflict_degree` charges.
 - **Out-of-range lanes participate** in the election unchecked, which is what keeps the step count
-  bit-exact against the sim; suppressing the access is the consumer's job. Inactive lanes are
-  excluded by never entering `residual`.
+  bit-exact against the sim; suppressing the access is the consumer's job, done from `bank_oob`.
+  Inactive lanes are excluded by never entering `residual`.
 - Sim mirror: `bank_conflict_degree()` (`sim/src/timing/shared_memory_unit.cpp`) -- the single source
   of truth for the count; one evaluation of this module is one iteration of its residual loop.
-- **Fit:** no standalone probe -- P11 (`rtl-smem`) pins it transitively, and its slack assertion is
-  mostly about this cell: the 32-way election, the 30-bit word compares and the routing all land in
-  one cycle; it is the scratchpad's timing-risk blob. Submitted, unharvested -- `SYNTH-PENDING`.
+- **Fit:** no standalone probe -- P11 (`rtl-smem`) pins it transitively. The first P11 fit **failed
+  on area** (42,701 / 41,910 ALM) and named this cell as half the cause, which is what motivated the
+  pairwise reformulation; a refit is owed. `SYNTH-PENDING`.
 
 ### `core/smem_unit.sv`
 
@@ -703,6 +717,16 @@ edges: the SIMT push, the writeback, the tensor streamer's read port (the exact 
   returned words are routed into per-lane result slots. Broadcast lanes read their own bank (same
   word implies same bank), an out-of-range lane's slot is forced to zero, and the pop clears all 32
   slots so an inactive lane reads zero -- what the functional model puts in `trace.results`.
+- **One crossbar, two directions** (header section of that name). Loads route 32 bank words out to
+  32 lanes; stores route 32 lane words in to 32 banks. Both are the same 32-output 32:1 32-bit
+  permutation network, so the unit builds **one**, with `pend_is_load_q` as the direction select --
+  input, select and output all switch together. The two uses cannot overlap in time because
+  `pend_is_load_q` changes only on a pop edge and `fifo_pop` requires `!busy_q`, which covers the
+  whole window from the pop to the last capture: a store's last election is at `t+d` and the
+  successor's first capture no earlier than `t+d+4`. Two separate networks (load capture + store
+  scatter) were ~27 K of the failed P11 fit's ALUTs; one is ~11 K. A `LANES == BANKS` elaboration
+  guard (the missing-module static-assert idiom, as in `tensor_smem_cluster`) is what holds the
+  sharing legal.
 - **Ownership is held by the requesters, not here.** The unit exposes the two committed port-busy
   predicates (`strm_port_busy_q` = an in-flight load *including a drained result still held for the
   arbiter*; `eng_wr_port_busy_q` = a store mid-drain) and consumes each requester's committed grant
@@ -714,17 +738,22 @@ edges: the SIMT push, the writeback, the tensor streamer's read port (the exact 
   without changing any legal behavior, so the requirement is an input contract, not logic.
 - **Duplicate-word `SHST` winner:** the highest-indexed merged lane. The spec is silent; the
   functional model applies a warp's stores in ascending lane order
-  (`functional_model.cpp`'s lane sweep), so the last lane standing wins, and the store-data crossbar's
-  ascending sweep reproduces exactly that.
+  (`functional_model.cpp`'s lane sweep), so the last lane standing wins. `hi_lane[b]` -- an ascending
+  sweep over **1-bit** terms, a priority encode rather than a data mux -- names that lane, and it is
+  the crossbar's store-direction select.
 - **`store_path_quiescent_q`** is the §5.7 BARRIER-release visibility obligation the sim cannot model
   (its functional model applies stores at issue). Deliberately conservative -- any queued entry counts
   as not-quiescent, because the in-order FIFO can hide stores behind a blocked load head. The AND into
   the barrier release belongs to the future scheduler.
 - Sim mirror: `SharedMemoryUnit` (`sim/.../timing/shared_memory_unit.{h,cpp}`) plus the cross-stage
   `shared_mem_fifo_` it pops -- `timing_discipline.md` rows 20, 21(a) and 25.
-- **Fit:** P11 (`synth_probe_smem` -- `rtl-smem`) **submitted, unharvested** -- `SYNTH-PENDING`.
-  Asserts 32 M10K (the bank array, one block per bank) / 0 DSP / setup slack >= 0; a count above 32
-  would mean the 4 x 2,089 b decoupling FIFO was inferred into block RAM (rule 2).
+- **Fit:** P11 (`synth_probe_smem` -- `rtl-smem`) **FAILED ON AREA 2026-08-01** at 42,701 / 41,910
+  ALM (102%) -- the storage was free (32 M10K, 0 DSP, rule 2 held) and the SIMT datapath is what did
+  not fit: 24,276 ALUT in the drain cell's word muxes and ~27.4 K in the unit's two crossbars. Both
+  were reformulated (the two bullets above); the redesigned estimate is ~20 K ALUT, unconfirmed.
+  Refit owed -- `SYNTH-PENDING`. The probe asserts 32 M10K (the bank array, one block per bank) /
+  0 DSP / setup slack >= 0; a count above 32 would mean the 4 x 2,089 b decoupling FIFO was inferred
+  into block RAM (rule 2). See `fpga_resource_budget.md` for the full P11 reading.
 
 ### `core/tensor_smem_cluster.sv`
 
