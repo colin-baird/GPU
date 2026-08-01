@@ -133,7 +133,7 @@ struct Trace {
     bool take = false;
     bool str_valid = false;
     bool str_ready = false;
-    bool str_ready_next2 = false;
+    bool str_ready_next3 = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -284,7 +284,7 @@ class Tb {
         record.take = want.seq_take;
         record.str_valid = want.str_valid;
         record.str_ready = want.str_valid && want.str_ready;
-        record.str_ready_next2 = want.str_valid && want.str_ready_next2;
+        record.str_ready_next3 = want.str_valid && want.str_ready_next3;
         trace_.push_back(record);
 
         // Standing invariants, checked on every driven cycle of every scenario
@@ -390,7 +390,7 @@ class Tb {
         c.str_a_slot = static_cast<unsigned>(dut_.str_a_slot);
         c.str_uses_slot = dut_.str_uses_slot != 0;
         c.str_ready = dut_.str_ready != 0;
-        c.str_ready_next2 = dut_.str_ready_next2 != 0;
+        c.str_ready_next3 = dut_.str_ready_next3 != 0;
         c.smem_rd_en = dut_.smem_rd_en != 0;
         c.smem_rd_addr = static_cast<unsigned>(dut_.smem_rd_addr);
         c.smem_req = dut_.smem_req != 0;
@@ -465,7 +465,7 @@ class Tb {
               want.str_w_slot == got.str_w_slot &&
               (!want.str_uses_slot || want.str_a_slot == got.str_a_slot) &&
               want.str_ready == got.str_ready &&
-              want.str_ready_next2 == got.str_ready_next2));
+              want.str_ready_next3 == got.str_ready_next3));
         if (!same) {
             FAIL("presented-output mismatch at " << tag << " cycle " << cycles_
                  << " (SLOTS=" << p_.slots << " ADMIT=" << p_.admit_depth
@@ -647,7 +647,7 @@ void scenario_fill_read_order_reuse(const Params& p) {
 }
 
 // The START GATE. str_ready asserts EXACTLY at fill_start + fetch_cycles — 4
-// cold, 2 on a reuse hit — and str_ready_next2 leads it by exactly two cycles,
+// cold, 2 on a reuse hit — and str_ready_next3 leads it by exactly two cycles,
 // which is the lead the two-cycle read-out obliges the sequencer to take.
 // The negative space is the point: every intermediate cycle is checked.
 template <class Dut>
@@ -708,14 +708,14 @@ void scenario_start_gate(const Params& p) {
             // The lookahead is the last TWO fill cycles and no earlier one:
             // asserting sooner would hand the sequencer a start it cannot
             // honor, and later would cost the array a beat.
-            REQUIRE(t.str_ready_next2 == (k + 2 >= len));
+            REQUIRE(t.str_ready_next3 == (k + 2 >= len));
         }
         const Trace& ready = tb.trace()[static_cast<size_t>(start + len)];
         INFO("the start gate asserts at fill_start + fetch_cycles = "
              << (start + len));
         REQUIRE(ready.str_valid);
         REQUIRE(ready.str_ready);
-        REQUIRE(ready.str_ready_next2);
+        REQUIRE(ready.str_ready_next3);
     }
 }
 
@@ -812,7 +812,7 @@ void scenario_rdw_bypass(const Params& p) {
 
     const unsigned second_slot = 1u % p.slots;
 
-    // The sequencer starts the weight run on the cycle str_ready_next2 first
+    // The sequencer starts the weight run on the cycle str_ready_next3 first
     // asserts — S-2 for a tile starting at S. On a REUSE fill that cycle is the
     // fill's own start: the row is still on smem_rd_data_q and the per-slot
     // swizzle key has not been written, so the forward and the bypass are both
@@ -828,7 +828,7 @@ void scenario_rdw_bypass(const Params& p) {
         Stim stim;
         if (!running) {
             const Comb pk = tb.peek();
-            if (pk.str_valid && pk.str_uses_slot && pk.str_ready_next2) {
+            if (pk.str_valid && pk.str_uses_slot && pk.str_ready_next3) {
                 running = true;
                 start_cycle = tb.cycles();
                 REQUIRE(pk.str_w_slot == second_slot);
@@ -1054,7 +1054,7 @@ void scenario_taken_when(const Params& p) {
 // ---------------------------------------------------------------------------
 // The stream sequencer the unit is built for, emulated.
 //
-// It decides at cycle C off str_ready_next2 — the two-cycle lookahead — and the
+// It decides at cycle C off str_ready_next3 — the two-cycle lookahead — and the
 // tile's weight stream then begins at S = C + 2. The read-out is two cycles, so
 // weight beat r is indexed at S+r-2 (beat 0 at C, the same cycle as the
 // decision, which is exactly why the unit leaves the index port combinational)
@@ -1079,7 +1079,7 @@ class StreamDriver {
         // The start decision lands on this cycle, alongside beat 0's index.
         if (!stall && !force_no_take && cadence_ == 0 && !take_armed_) {
             const Comb c = tb_->peek();
-            if (c.str_valid && c.str_ready_next2) {
+            if (c.str_valid && c.str_ready_next3) {
                 const bool legal =
                     c.str_cmd.op != Op::TMEMLD || tb_->owned();
                 if (legal) {
@@ -1273,7 +1273,7 @@ void scenario_freeze_twin(const Params& p, uint32_t seed, unsigned ops) {
                 std::ostringstream os;
                 os << t.rd_en << ':' << t.rd_addr << ':' << t.req << ':'
                    << t.take << ':' << t.str_valid << ':' << t.str_ready << ':'
-                   << t.str_ready_next2 << ':' << t.owned;
+                   << t.str_ready_next3 << ':' << t.owned;
                 logical[arm].push_back(os.str());
                 seen++;
             }

@@ -99,6 +99,32 @@ std::array<uint32_t, gpu_sim::TMEM_BANKS> generated_tmemld_row(uint32_t seed,
     return words;
 }
 
+// ---- tensor_array output-row unpacking ------------------------------------
+
+std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM>
+unpack_array_out_row(const uint32_t* words) {
+    std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM> lanes{};
+    for (int lane = 0; lane < static_cast<int>(gpu_sim::TENSOR_ARRAY_DIM);
+         ++lane) {
+        const int lo = lane * TENSOR_ARRAY_PSUM_W;
+        const int word = lo / 32;
+        const int offset = lo % 32;
+        uint32_t raw = words[word] >> offset;
+        if (offset + TENSOR_ARRAY_PSUM_W > 32) {
+            // The lane straddles a word boundary; offset > 0 there, so the
+            // complementary shift is never a shift by the word width.
+            raw |= words[word + 1] << (32 - offset);
+        }
+        raw &= (1u << TENSOR_ARRAY_PSUM_W) - 1u;
+        int32_t value = static_cast<int32_t>(raw);
+        if ((raw & (1u << (TENSOR_ARRAY_PSUM_W - 1))) != 0) {
+            value -= 1 << TENSOR_ARRAY_PSUM_W;
+        }
+        lanes[lane] = value;
+    }
+    return lanes;
+}
+
 // ---- divergence reporting -------------------------------------------------
 
 int report_divergence(const Divergence& divergence) {

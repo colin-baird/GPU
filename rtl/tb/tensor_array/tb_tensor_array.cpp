@@ -57,8 +57,35 @@ struct SampledOut {
     uint8_t valid = 0;
     uint8_t idx = 0;
     uint8_t last = 0;
-    std::array<uint32_t, gpu_sim::TENSOR_ARRAY_DIM> data{};
+    std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM> data{};
 };
+
+// The array's in-grid datapath is TENSOR_ARRAY_PSUM_W = 2*TENSOR_ACT_W +
+// $clog2(TENSOR_ARRAY_DIM) = 20 signed bits (tensor_pkg.sv), so out_row_data_q
+// packs kDim lanes of 20 bits rather than one INT32 word per lane;
+// tensor_core_cluster.sv sign-extends each lane to INT32 as pure wiring at the
+// array -> tensor_mem edge. This TB watches the array alone, so it reproduces
+// that sign-extension to read the INT32 value the oracle computes. The
+// narrowing is bit-exact: a raw tile dot product is bounded by kDim * 16384.
+constexpr int kPsumW = 20;
+
+int32_t unpack_out_lane(const uint32_t* words, int lane) {
+    const int lo = lane * kPsumW;
+    const int word = lo / 32;
+    const int offset = lo % 32;
+    uint32_t raw = words[word] >> offset;
+    if (offset + kPsumW > 32) {
+        // The lane straddles a word boundary; offset > 0 there, so the
+        // complementary shift is never a shift by the word width.
+        raw |= words[word + 1] << (32 - offset);
+    }
+    raw &= (1u << kPsumW) - 1u;
+    int32_t value = static_cast<int32_t>(raw);
+    if ((raw & (1u << (kPsumW - 1))) != 0) {
+        value -= 1 << kPsumW;
+    }
+    return value;
+}
 
 void pack_row(const std::array<int8_t, gpu_sim::TENSOR_ARRAY_DIM>& row,
               VlWide<4>& port) {
@@ -131,7 +158,7 @@ struct ArrayTb {
         s.idx = dut.out_row_idx_q;
         s.last = dut.out_row_last_q;
         for (int j = 0; j < kDim; j++) {
-            s.data[j] = dut.out_row_data_q[j];
+            s.data[j] = unpack_out_lane(&dut.out_row_data_q[0], j);
         }
         return s;
     }
@@ -191,7 +218,7 @@ struct ArrayTb {
                     REQUIRE(static_cast<bool>(now.last) == (exp.idx == kDim - 1));
                     for (int j = 0; j < kDim; j++) {
                         INFO("column " << j);
-                        REQUIRE(static_cast<int32_t>(now.data[j]) == exp.data[j]);
+                        REQUIRE(now.data[j] == exp.data[j]);
                     }
                 }
             }

@@ -10,7 +10,7 @@
 - **ISA, fully modeled.** RV32IM + tensor core (`TMMA.LO/HI`, `TMEMRD`, `TMEMZ`, `TMEMLD`, `TMEMBASE`, `TWAIT`), SFU/`TLOOKUP` piecewise-linear special functions, shared-memory scratchpad (`SHLD`/`SHST`) + all-warp `BARRIER`, warp divergence (`SETRPC`/`JOIN` + the automatic instrumentation pass), and the asynchronous global→SMEM copy engine (`CPSHAPE`/`CPASYNC`/`CPWAIT`).
 - **kernel_cc frontend.** All benchmark kernels are CUDA-flavored C compiled via `add_gpu_kernel()`, with the spill-interleave and divergence assembly passes run automatically. Hand-written `.S` kernels survive only as A/B parity references.
 - **End-to-end GPT-2 124M inference, bit-exact.** Real-weights prefill at **any prompt length T ∈ [1, 1024]** (fused single-launch attention at T=64, decomposed four-launch arm elsewhere); autoregressive greedy decode through a pinned, tile-major KV cache at **runtime depth up to 1024**; **batched lockstep decode** of up to 16 independent streams; tensor-core decode attention (`AD_TENSOR`) as the batched-path default. Every configuration is gated bit-exact against the Phase-0 fixed-point model (`tools/gpt2_model.py`), including a 200-token-prompt + 100-step free-running generation gate.
-- **RTL bring-up begun.** The tensor-core systolic array and TMEM are landed in `/rtl/`, timing-closed at 150 MHz on the Cyclone V target, with the simulator realigned to RTL-true latencies (see § RTL Bring-Up Status).
+- **RTL tensor cluster landed.** The full tensor orchestrator — command front-end, operand stager, stream sequencer, drain tracker, systolic array, TMEM, composed as `tensor_core_cluster` — is landed in `/rtl/` through the L0–L4 ladder, gated at 133 MHz on the Cyclone V target (150 MHz campaign open on the global-stall broadcast; five registered cycle-level divergences await one sim-realignment pass — see § RTL Bring-Up Status).
 
 ## Flagship Measured Numbers
 
@@ -77,14 +77,60 @@ One line per standing verdict; the full argument is in the owning plan doc.
 
 ## RTL Bring-Up Status
 
-| Unit | State | Fit (Cyclone V SE 5CSEBA6, Quartus 24.1std) |
+**The full tensor cluster is landed**: six units (`tensor_cmd_fe`, `tensor_stage`, `tensor_seq`,
+`tensor_drain`, `tensor_array`+`tensor_pe`, `tensor_mem`) plus the `tensor_core_cluster` hierarchy
+node, each brought up the L0–L4 ladder (directed TB + SVA, workload trace replay, random lockstep
+cosim vs the sim's own `TensorUnit`, Quartus fit). Per-file detail: `resources/rtl_arch.md`.
+
+| Probe | State | Fit (Cyclone V SE 5CSEBA6, Quartus 24.1std, slow-corner worst) |
 |---|---|---|
-| `core/tensor_array.sv` (+ `tensor_pe`, `tensor_pkg`) | Mainline: column-flow systolic array with the 3-stage MAC pipeline (`prim/prim_mult8_s_p2` + fabric re-register); entry→commit 35 | **150 MHz closed**: 112/112 DSP, 0 M10K, 8,576 ALMs, 26,138 regs, worst-corner setup slack +0.338 ns, all four corners met incl. hold (`expected.json` asserts ≥ 0) |
-| `core/tensor_mem.sv` | 2 row-parity SDP slices × 32 columns over `prim/prim_ram_sdp`; depth-3 accumulate RMW; `TMEMRD` loses arbitration (defense-in-depth behind the sim's issue gate) | 52 M10K / 0 DSP / +0.534 ns worst corner (standalone unit probe; fitter packs same-control slices below the 64-block geometry estimate) |
+| `tensor_array` (P4) | 20-bit psum datapath (|raw tile| ≤ 2¹⁸, INT32 at exit — bit-exact), 3-stage MAC, beat-bus input stage | 112/112 DSP, 0 M10K; +0.384 ns pre-psum standalone (150 MHz closed); post-psum measured in-cluster only |
+| `tensor_mem` (P6) | Row-parity slices, depth-3 RMW | 52 M10K, +0.534 ns |
+| `fifo_ram` (P7) / `tensor_cmd_fe` (P8) | show-ahead FIFOs / two-queue front-end | 2 M10K, +0.968 / +0.734 ns |
+| `tensor_stage` (P9) | fill decide/act pipeline, write-side §2.2 crossbar (replicated key), 3-stage read-out, **no** read-during-write bypass (elaboration-guarded empty window) | 0 M10K, +0.067 ns (pre-D4 shape; re-measured in-cluster) |
+| **`tensor_core_cluster` (P10)** | all six composed; ovw mux is the node's only logic | **gated 133 MHz (7.5 ns)**. 150 MHz campaign: −1.855 → −1.128 → **−0.661** across three netlist rounds; 15,559 ALM / 36,027 regs / 54 M10K / 112 DSP; standard-effort fit, clean route |
 
-Simulator realignment to RTL truth: `array_latency() = 2·array_dim + tensor_mac_pipeline_depth` (knob, default 3) and `tmem_rmw_pipeline_depth` (3 — odd is load-bearing: it puts the RMW's read and write on opposite parity slices) give `tmma_completion_offset()` = **S+54**. Cadence is untouched at 16 cyc/tile — the +21-cycle latency shift is paid once per *drained run*, so it is nearly free at prefill shapes (+0.057% for the S+33→S+51 step; the S+51→S+54 step plus the parity issue gate then netted −0.23%) and visible only in short-drained-run decode attention (~+3.4% compounded on that class). The warp scheduler's structural `TMEMRD` parity issue gate (outcome `TMEM_PORT_PARITY`, counter `tmemrd_parity_gate_cycles`) resolves the remaining port contention at issue, keeping `TMEMRD` a fixed 1-cycle execute op.
+**The 150 MHz residual is the global `stall` CE broadcast** (−0.606: one combinational net into
+~36k enable pins — the physical cost of the §4.7 freeze discipline) plus two sub-0.3 ns fanout
+tails (write-crossbar key replicas, ovw-mux select). Verdict: **stall distribution is an SM-level
+design question**, deferred to full-SM floorplanning where the 150 MHz campaign resumes; the
+non-stall netlist sits at ≈144 MHz. Two-tier policy: unit probes keep the 150 MHz constraint
+(shallow-cone discipline); the cluster gate is 133 MHz.
 
-Open: everything else in the SM (scalar datapath, scheduler, LD/ST, SFU, SMEM, copy engine) is sim-only; the DSP-headroom re-check is owed at scalar-multiply/SFU bring-up.
+**Divergence register — RTL vs timing model** (accepted under the standing pipelining policy: the
+sim assumed more work per cycle than the fabric delivers at 150 MHz; realignment happens ONCE, at
+timing-loop convergence, not per fix):
+
+| # | Divergence | Status |
+|---|---|---|
+| D1 | Arrival-bound TMEMZ start +1..+2 (lead passes to a resident trailing TMMA) | accepted-latent: corpus census 1,181 candidates / 0 manifestations |
+| D2 | Move (TMEMZ/TMEMLD) write-present & completion +1 — the data physically cannot exist at spec's S+1 | accepted, shimmed (`kMoveWritePresentShift=1`), mutation-pinned (`no-move-shift` gates); closure = sim `MOVE_LAT`→2 |
+| D3 | Array beat-bus input register: TMMA S+54 → S+55, chain-accumulating | accepted; fit-verified kill of the beat-bus family |
+| D4 | Fill decide/act split: every fill SMEM read +1; admission/take/cadence unchanged; one self-cancelling runs-ahead corner on grant re-acquisition | accepted; fit-verified kill of the −1.63 admission cone |
+| D5 | Read-out depth 3 (`RD_LEAD` 2→3): commit S−3, descriptor P S−2 with drain offsets compensated (TMEM events keep absolute cycles); reuse-behind-own-fill starts +1 | accepted; fit-verified kill of the index round trip |
+
+**The deferred realignment pass** (single pass, owns): sim constants (`MOVE_LAT`, array in-stage,
+fill +1, `RD_LEAD` 3) and trace re-capture; spec timing text; retarget of the directed TBs, SVA,
+lockstep references and replay expectations now runtime-red (list in `UNTESTED.md`); mutant-copy
+regeneration (stale full-copies); retirement of the replay chain-propagation shims.
+
+Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
+the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:
+MLAB staging buffers (kills the read AND-OR muxes, needs a wrapper) and RAM-backed de-skew
+(measured 15 M10K when Quartus once did it uninvited).
+
+Simulator realignment history (current sim state): `array_latency() = 2·array_dim +
+tensor_mac_pipeline_depth` (knob, default 3) and `tmem_rmw_pipeline_depth` (3 — odd is
+load-bearing) give `tmma_completion_offset()` = **S+54** — i.e. the sim models the pre-D3 array.
+Cadence is untouched at 16 cyc/tile — the +21-cycle latency shift is paid once per *drained run*
+(+0.057% for S+33→S+51; the S+51→S+54 step plus the parity issue gate then netted −0.23%) and
+visible only in short-drained-run decode attention (~+3.4% on that class). The warp scheduler's
+structural `TMEMRD` parity issue gate (outcome `TMEM_PORT_PARITY`, counter
+`tmemrd_parity_gate_cycles`) keeps `TMEMRD` a fixed 1-cycle execute op.
+
+Open: everything else in the SM (scalar datapath, scheduler, LD/ST, SFU, SMEM, copy engine) is
+sim-only; the DSP-headroom re-check is owed at scalar-multiply/SFU bring-up; the stall-distribution
+decision and the 150 MHz cluster campaign re-open at full-SM floorplanning.
 
 ## Key Real-Weights Gates
 

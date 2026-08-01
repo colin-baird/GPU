@@ -144,9 +144,20 @@ int main(int argc, char** argv) {
             beat.a_row = op.a_tile[i];
         }
         // The array commits an output row rmw_pipeline_depth cycles before the
-        // capture's write-present record for that row.
+        // capture's write-present record for that row -- plus divergence D3.
+        //
+        // D3 (tensor_array.sv, "THE BEAT-BUS INPUT REGISTER"): the array carries
+        // one flop stage on each operand bus at its own edge, so a row presented
+        // at the port exits kArrayInStage cycles later than the timing model
+        // that produced this capture says. The shim is FLAT here, and that is a
+        // property of this replay rather than of D3: the beats are driven at the
+        // capture's own cycles, so nothing downstream of the array feeds back
+        // into when the next tile starts. At cluster scope the same term is NOT
+        // flat -- ops chain there, and the offset accumulates along the chain
+        // (replay_schedule.h states the rule and the measured corpus behaviour).
         for (size_t k = 0; k < op.writes.size(); k++) {
-            RowOut& row = expected[op.writes[k].cycle - config.rmw_pipeline_depth];
+            RowOut& row = expected[op.writes[k].cycle -
+                                   config.rmw_pipeline_depth + kArrayInStage];
             row.idx = static_cast<int>(k);
             row.last = op.writes[k].last;
             row.data = op.product[k];
@@ -199,7 +210,7 @@ int main(int argc, char** argv) {
     uint8_t held_valid = 0;
     uint8_t held_idx = 0;
     uint8_t held_last = 0;
-    std::array<uint32_t, gpu_sim::TENSOR_ARRAY_DIM> held_data{};
+    std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM> held_data{};
 
     for (uint64_t real = trace.anchor_real; real < real_end; real++) {
         const bool freeze = timebase.frozen(real);
@@ -222,10 +233,8 @@ int main(int argc, char** argv) {
         const uint8_t now_valid = dut.out_row_valid_q;
         const uint8_t now_idx = dut.out_row_idx_q;
         const uint8_t now_last = dut.out_row_last_q;
-        std::array<uint32_t, gpu_sim::TENSOR_ARRAY_DIM> now_data{};
-        for (int j = 0; j < DIM; j++) {
-            now_data[j] = dut.out_row_data_q[j];
-        }
+        const std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM> now_data =
+            unpack_array_out_row(&dut.out_row_data_q[0]);
 
         if (freeze) {
             // A frozen cycle must hold every committed output.
@@ -264,18 +273,14 @@ int main(int argc, char** argv) {
                      want->second.last ? "1" : "0",
                      now_last != 0 ? "1" : "0"});
             }
-            std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM> got{};
             for (int j = 0; j < DIM; j++) {
-                got[j] = static_cast<int32_t>(now_data[j]);
-            }
-            for (int j = 0; j < DIM; j++) {
-                if (got[j] != want->second.data[j]) {
+                if (now_data[j] != want->second.data[j]) {
                     // The whole row is reported, not just the failing lane: a
                     // one-lane difference and a whole-row difference are
                     // different bugs, and the report should say which it is.
                     return report_divergence(
                         {real, logical, "out_row_data_q[" + std::to_string(j) + "]",
-                         hex_row(want->second.data), hex_row(got)});
+                         hex_row(want->second.data), hex_row(now_data)});
                 }
             }
         }

@@ -93,7 +93,8 @@ constexpr uint64_t kAccWritePipe = 3;
 // unit's queue entry, from publication to the cycle its walk is armed (the
 // module header's DESC_DEPTH sizing note). Used only to check that the
 // descriptor stream this replay builds is one the single cursor can serve.
-constexpr uint64_t kTileQueueHold = 34;
+// Carries kArrayInStage with the latency it is derived from.
+constexpr uint64_t kTileQueueHold = 34 + kArrayInStage;
 
 // Spec 4.3's issue-to-execute distance: the status published during T describes
 // the accumulate read of T + 2.
@@ -356,7 +357,15 @@ int main(int argc, char** argv) {
                                      "could have been presented\n";
                         return 2;
                     }
-                    const uint64_t drive = write.cycle - kAccWritePipe;
+                    // ... plus divergence D3 (tensor_array.sv, "THE BEAT-BUS
+                    // INPUT REGISTER"): the drain's walk is pinned to the
+                    // array's exit schedule, so one more cycle of in-array
+                    // latency moves every accumulate drive with it. FLAT here,
+                    // because this replay drives the descriptor stream at the
+                    // capture's own cycles -- nothing chains. The cluster-scope
+                    // rule is different (replay_schedule.h).
+                    const uint64_t drive =
+                        write.cycle - kAccWritePipe + kArrayInStage;
                     Expect::Beat beat;
                     beat.row = write.row;
                     beat.half = write.half;
@@ -368,9 +377,10 @@ int main(int argc, char** argv) {
                     }
                     ++write_index;
                 }
-                // A tile's completion is the capture's cycle exactly: no shim
-                // applies to the accumulate path.
-                expect.done.insert(op.completion_cycle);
+                // A tile's completion fires with its last presented write, so
+                // it carries D3 and nothing else -- the move shim is the
+                // overwrite path's alone.
+                expect.done.insert(op.completion_cycle + kArrayInStage);
             } else {
                 const TmemOvwRecord& record = trace.tmem_ovws[ovw_index++];
                 // THE SHIM. The write presents at the capture's cycle plus the

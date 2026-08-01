@@ -13,7 +13,7 @@
 // 4.6.1. Here that is not a rule the model checks but the shape of the model:
 // there is one in-flight queue, `done` pops its front, and the completion port
 // carries that front's identity. Any DUT that retires a younger op first
-// mismatches on comp_warp_q / comp_op_q at that cycle.
+// mismatches on comp_warp / comp_op at that cycle.
 //
 // TWO OUTPUT GROUPS. The queue views and the occupancy accessors are REGISTERED
 // forward: `step()` produces what they carry during the NEXT cycle. The

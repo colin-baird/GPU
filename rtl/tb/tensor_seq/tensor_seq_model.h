@@ -88,7 +88,7 @@ struct Inputs {
     Cmd str_cmd;
     unsigned str_w_slot = 0;
     unsigned str_a_slot = 0;
-    bool str_ready_next2 = false;
+    bool str_ready_next3 = false;
     bool smem_owned = false;
     // tensor_stage's read-out returns, RD_LEAD cycles behind the index.
     bool w_rd_valid = false;
@@ -376,7 +376,7 @@ class Model {
  private:
     bool go_tmma(const Inputs& in) const {
         if (!in.str_valid || in.str_cmd.op != Op::TMMA) return false;
-        if (!in.str_ready_next2) return false;
+        if (!in.str_ready_next3) return false;
         // The lead a TMMA earns: it may commit up to RD_LEAD cycles before its
         // order bound, because its first weight index is driven there.
         if (now_ + p_.rd_lead < earliest_start(Op::TMMA)) return false;
@@ -426,9 +426,9 @@ class Model {
                    << in.str_w_slot << "/" << in.str_a_slot;
                 throw ModelError(os.str());
             }
-            if (view_ready_next2_ && !in.str_ready_next2) {
+            if (view_ready_next2_ && !in.str_ready_next3) {
                 throw ModelError(
-                    "str_ready_next2 retracted while its op waited at the head "
+                    "str_ready_next3 retracted while its op waited at the head "
                     "-- residency does not un-happen");
             }
         }
@@ -439,7 +439,7 @@ class Model {
         view_cmd_ = in.str_cmd;
         view_w_slot_ = in.str_w_slot;
         view_a_slot_ = in.str_a_slot;
-        view_ready_next2_ = in.str_ready_next2;
+        view_ready_next2_ = in.str_ready_next3;
         view_taken_ = taken;
     }
 

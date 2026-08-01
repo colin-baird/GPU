@@ -6,18 +6,18 @@
 module tensor_array_sva
     import tensor_pkg::*;
 (
-    input logic                           clk,
-    input logic                           rst_n,
-    input logic                           stall,
-    input logic                           w_row_valid_q,
-    input logic                           a_row_valid_q,
-    input logic [3:0]                     w_cnt_q,
-    input logic [3:0]                     a_cnt_q,
-    input logic [TENSOR_ARRAY_DIM-1:0]    w_row_en,
-    input logic                           out_row_valid_q,
-    input logic [3:0]                     out_row_idx_q,
-    input logic                           out_row_last_q,
-    input logic [TENSOR_OUT_ROW_BITS-1:0] out_row_data_q
+    input logic                                 clk,
+    input logic                                 rst_n,
+    input logic                                 stall,
+    input logic                                 w_row_valid_q,
+    input logic                                 a_row_valid_q,
+    input logic [3:0]                           w_cnt_q,
+    input logic [3:0]                           a_cnt_q,
+    input logic [TENSOR_ARRAY_DIM-1:0]          w_row_en,
+    input logic                                 out_row_valid_q,
+    input logic [3:0]                           out_row_idx_q,
+    input logic                                 out_row_last_q,
+    input logic [TENSOR_ARRAY_OUT_ROW_BITS-1:0] out_row_data_q
 );
 
     // Independent re-implementation of tensor_array's LAT: 2*DIM hop

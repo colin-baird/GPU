@@ -1,7 +1,7 @@
 // replay_tensor_seq — L2 workload trace replay for rtl/core/tensor_seq.sv.
 //
 // DUT boundary driven:   the ADMITTED-OP VIEW (str_valid / str_cmd / the two
-//                        slot legs / str_ready_next2) reconstructed from the
+//                        slot legs / str_ready_next3) reconstructed from the
 //                        capture's OP_ACCEPT and SMEM_EVENT streams per
 //                        tensor_stage's own admit and start-gate rules, the
 //                        scratchpad grant from the capture's ownership stream,
@@ -34,7 +34,7 @@
 //     no TMEMLD burst is still owed; and the admitted head advances one cycle
 //     after each take. This matters, and is not a formality — see the residual
 //     lead below.
-//   * RESIDENCY. `str_ready_next2` is `str_ready` two cycles early, which
+//   * RESIDENCY. `str_ready_next3` is `str_ready` two cycles early, which
 //     tensor_stage asserts from a fill's PENULTIMATE read. The fill groups are
 //     recovered from the SMEM_EVENT fill-read stream by matching each TMMA's
 //     own bank-row addresses, so the residency schedule is the capture's rather
@@ -151,7 +151,7 @@ struct Driven {
 
     // Reconstructed from tensor_stage's admit rules.
     uint64_t admit = 0;       // earliest cycle it can be the admitted head
-    uint64_t ready2 = 0;      // TMMA only: str_ready_next2 rises here
+    uint64_t ready2 = 0;      // TMMA only: str_ready_next3 rises here
     unsigned w_slot = 0;
     unsigned a_slot = 0;
 
@@ -180,7 +180,7 @@ struct Dut {
         core.str_cmd = cmd;
         core.str_w_slot = static_cast<uint8_t>(w_slot);
         core.str_a_slot = static_cast<uint8_t>(a_slot);
-        core.str_ready_next2 = ready2 ? 1 : 0;
+        core.str_ready_next3 = ready2 ? 1 : 0;
     }
 
     void drive_return(const EchoSlot& slot, uint32_t seed) {
@@ -267,9 +267,16 @@ int main(int argc, char** argv) {
         // A TMMA's start is its weight-stream start; a move's is its single
         // execute cycle, one before the row write the uniform completion rule
         // puts its completion on.
-        entry.start = op.type == TraceOpType::TMMA ? op.weight_start
-                                                   : op.completion_cycle - 1;
-        entry.completion = op.completion_cycle;
+        //
+        // These are the CLUSTER's cycles, not the capture's, because this unit
+        // is the one that owns the chaining: spec section 4.6.1's ordering rules
+        // live here, and divergence D3 (tensor_array.sv) lengthens the tile
+        // latency those rules chain on. replay_schedule.h propagates the capture
+        // through that term along each op's own chain -- flat for a
+        // cadence-chained tile run, accumulating across a completion-chained
+        // one -- which is what this unit's start decision must reproduce.
+        entry.start = op.rtl_start;
+        entry.completion = op.rtl_completion_cycle;
         entry.packed = pack_cmd(op_code(op.type), op.warp, op.effective_row,
                                 op.tmma_hi, op.a_base, op.b_base);
         driven.push_back(entry);
@@ -374,7 +381,7 @@ int main(int argc, char** argv) {
             }
             read_index += len;
             // A TMMA is admitted on the cycle its fill starts, and
-            // str_ready_next2 asserts from the fill's PENULTIMATE read.
+            // str_ready_next3 asserts from the fill's PENULTIMATE read.
             driven[i].admit = fill_start;
             driven[i].ready2 = fill_start + len - 2;
             if (driven[i].ready2 > driven[i].start - RD_LEAD) {

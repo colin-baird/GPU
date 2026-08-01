@@ -29,7 +29,7 @@
 //
 //   op      P            accumulate READ cycle       write PRESENTED   done
 //   ------  -----------  --------------------------  ----------------  ------
-//   TMMA    S - 1        row i at P + 2 + i + L      read + R          last
+//   TMMA    S - 2        row i at P + 3 + i + L      read + R          last
 //                        (i = 0..DIM-1, row =                          write
 //                         effective_row + i)                           + 0
 //   TMEMZ   S - r + 1    none (overwrite, no RMW)    C + 1 = S + 2     = the
@@ -41,8 +41,17 @@
 // accumulate port must be driven, since that port's c0 IS the read. The last
 // row's write therefore presents at (S + DIM) + L + R = S + TENSOR_TMMA_LAT,
 // the uniform completion rule's cycle, and the acc drive run
-// [P+2+L, P+2+DIM-1+L] is bit-for-bit the sim's accumulate window
+// [P+3+L, P+3+DIM-1+L] is bit-for-bit the sim's accumulate window
 // [C - (R + DIM - 1), C - R].
+//
+// P AND THE TMMA OFFSET MOVE TOGETHER. A TMMA's P is its commit + 1 and its
+// commit leads S by TENSOR_RD_LEAD, so P = S - (TENSOR_RD_LEAD - 1): a deeper
+// staging read-out publishes the descriptor earlier relative to S, and the
+// TMMA offset here (TENSOR_RD_LEAD, expressed as the LEAD_D lead-pipe depth
+// plus the two lookahead registers) grows by the same amount. That is what
+// keeps every TMEM-facing event on the absolute cycle the array puts its data
+// there — the read-out depth is invisible downstream of this table. The move
+// rows key on desc_done_q, which rides C directly, so they do not move at all.
 //
 // Runs never overlap and never gap: back-to-back TMMAs commit DIM apart, so
 // their descriptors are DIM apart and so are their runs, abutting exactly the
@@ -129,7 +138,7 @@
 // presentations stay as separated as the sequencer made them, no move write
 // can land on a neighbour's cycle, and no move write can collide with an
 // accumulate write (a TMMA behind a move presents its first accumulate write
-// S+39 later; a TMMA ahead of one presented its last at C-1). Nothing here
+// S+40 later; a TMMA ahead of one presented its last at C-1). Nothing here
 // re-orders and nothing overlaps — the cost is one cycle of completion
 // latency per move, and the machine's cycle count is unchanged, because the
 // sequencer's start schedule is what the next op chains on.
@@ -145,10 +154,10 @@
 // Descriptors enter a single in-order queue and leave it at their consumption
 // point — a TMMA's when its walk starts, a move's when its write is driven.
 // One cursor serves both because those points are already in descriptor order
-// and never coincide: a move ahead of a TMMA is consumed by P_tmma + 1 at the
-// latest, and one behind it no earlier than P_tmma + 55, while the TMMA's own
-// walk starts at P_tmma + L - 1. The queue is therefore an ordinary FIFO with
-// no tags and no second read port.
+// and never coincide: a move ahead of a TMMA is consumed by P_tmma + 2 at the
+// latest, and one behind it no earlier than P_tmma + TENSOR_TMMA_LAT, while
+// the TMMA's own walk starts at P_tmma + L. The queue is therefore an ordinary
+// FIFO with no tags and no second read port.
 //
 // The one exception is the r = 0 move above, which completes on its own
 // descriptor cycle — before a registered FIFO head could present it. It is
@@ -164,8 +173,8 @@
 //     descriptor per cycle, in start order, with desc_done_q pulsing during a
 //     move's completion cycle and never for a TMMA.
 //   - DESC_DEPTH must cover the descriptors between publication and
-//     consumption. A TMMA occupies an entry for TENSOR_ARRAY_LAT - 1 cycles
-//     and TMMAs are at least DIM apart, so at most ceil((L-1)/DIM) = 3 of them
+//     consumption. A TMMA occupies an entry for TENSOR_ARRAY_LAT cycles
+//     and TMMAs are at least DIM apart, so at most ceil(L/DIM) = 3 of them
 //     coexist; a move occupies its entry for at most the residual lead, and
 //     only ever alongside the TMMA immediately behind it. Four is the bound at
 //     the shipped geometry and the default 8 is doubled margin.
@@ -256,10 +265,11 @@ module tensor_drain #(
     // wants on the overwrite port.
     localparam int DESC_W = ROW_W + 2;
 
-    // Lead pipe depth: a TMMA's first accumulate read is at P + 2 + L, its
-    // lookahead beat two cycles earlier at P + L, and the register that loads
-    // the walk is armed the cycle before that.
-    localparam int LEAD_D = ARRAY_LAT - 1;
+    // Lead pipe depth: a TMMA's first accumulate read is at P + 3 + L, its
+    // lookahead beat two cycles earlier at P + 1 + L, and the register that
+    // loads the walk is armed the cycle before that, at P + L. A descriptor
+    // pulses at P, so the arm is the shift register's ARRAY_LAT-th stage.
+    localparam int LEAD_D = ARRAY_LAT;
     // Completion arm depth: the last beat's write is presented R cycles after
     // the beat, and head_done_q is a register, so the arm leads it by one.
     localparam int DONE_D = RMW - 1;

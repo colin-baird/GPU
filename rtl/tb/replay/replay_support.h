@@ -96,6 +96,23 @@ std::array<uint32_t, gpu_sim::TMEM_BANKS> generated_tmemld_row(uint32_t seed,
                                                                uint32_t base);
 
 // ---------------------------------------------------------------------------
+// tensor_array output-row unpacking
+//
+// The array's in-grid datapath is TENSOR_ARRAY_PSUM_W = 2*TENSOR_ACT_W +
+// $clog2(TENSOR_ARRAY_DIM) = 20 signed bits (tensor_pkg.sv), so
+// `out_row_data_q` packs TENSOR_ARRAY_DIM lanes of 20 bits, NOT one INT32 word
+// per lane. tensor_core_cluster.sv sign-extends each lane to INT32 as pure
+// wiring at the array -> tensor_mem edge; a harness watching the array in
+// isolation must reproduce that to see the INT32 value the oracle computes.
+// The narrowing is bit-exact by construction (a raw tile dot product is bounded
+// by DIM * 16384 = 2^18), so this is a shape adaptation, never a value change.
+constexpr int TENSOR_ARRAY_PSUM_W = 20;
+
+// The whole packed row, lane by lane, from the Verilated wide port's words.
+std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM>
+unpack_array_out_row(const uint32_t* words);
+
+// ---------------------------------------------------------------------------
 // First-divergence reporting
 //
 // One machine-greppable line on stdout, then stop. Reporting every divergence

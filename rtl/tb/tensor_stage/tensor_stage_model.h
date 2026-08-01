@@ -159,7 +159,7 @@ struct Comb {
     bool str_ready = false;
     // str_ready TWO cycles early — the lead the two-cycle read-out obliges the
     // stream sequencer to take.
-    bool str_ready_next2 = false;
+    bool str_ready_next3 = false;
 
     bool smem_rd_en = false;
     unsigned smem_rd_addr = 0;
@@ -174,7 +174,7 @@ struct Comb {
         if (str_valid) {
             os << ":" << str_cmd.str() << " w" << str_w_slot << "/a"
                << str_a_slot << (str_uses_slot ? " slot" : " noslot")
-               << " rdy=" << str_ready << " rdyn2=" << str_ready_next2;
+               << " rdy=" << str_ready << " rdyn2=" << str_ready_next3;
         }
         os << " rd=" << smem_rd_en;
         if (smem_rd_en) os << "@0x" << std::hex << smem_rd_addr << std::dec;
@@ -337,7 +337,7 @@ class Model {
         // reads. (fill_last is ORed in for the degenerate single-read fill,
         // where the penultimate index would underflow.)
         const unsigned penult_idx = last_idx == 0 ? 0u : last_idx - 1u;
-        c.str_ready_next2 =
+        c.str_ready_next3 =
             c.str_ready || (c.str_uses_slot && fill_run &&
                             wslot_cur == c.str_w_slot &&
                             (fill_last || idx >= penult_idx));

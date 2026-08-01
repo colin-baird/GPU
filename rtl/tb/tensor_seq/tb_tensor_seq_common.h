@@ -105,7 +105,7 @@ struct Queued {
     // harness never presents it before the previous op's take either, so this
     // is the head-visibility knob the residual-lead scenarios turn.
     uint64_t visible_at = 0;
-    // Logical cycle from which str_ready_next2 is asserted for it. Ignored for
+    // Logical cycle from which str_ready_next3 is asserted for it. Ignored for
     // moves, which read no staging slot and are unbound by the start gate.
     uint64_t ready2_at = 0;
 };
@@ -167,7 +167,7 @@ class Tb {
         dut_.str_cmd = 0;
         dut_.str_w_slot = 0;
         dut_.str_a_slot = 0;
-        dut_.str_ready_next2 = 0;
+        dut_.str_ready_next3 = 0;
         dut_.smem_owned_q = 0;
         drive_return(false, Row{}, false, Row{});
         dut_.clk = 0;
@@ -199,7 +199,7 @@ class Tb {
             in.str_cmd = q.cmd;
             in.str_w_slot = q.w_slot;
             in.str_a_slot = q.a_slot;
-            in.str_ready_next2 =
+            in.str_ready_next3 =
                 q.cmd.op == Op::TMMA ? (logical_ >= q.ready2_at) : true;
         }
         in.smem_owned = owned;
@@ -215,7 +215,7 @@ class Tb {
         fifo_tb::assign_port(dut_.str_cmd, in.str_cmd.packed());
         dut_.str_w_slot = static_cast<uint8_t>(in.str_w_slot);
         dut_.str_a_slot = static_cast<uint8_t>(in.str_a_slot);
-        dut_.str_ready_next2 = in.str_ready_next2 ? 1 : 0;
+        dut_.str_ready_next3 = in.str_ready_next3 ? 1 : 0;
         dut_.smem_owned_q = in.smem_owned ? 1 : 0;
         drive_return(in.w_rd_valid, in.w_rd_data, in.a_rd_valid, in.a_rd_data);
         dut_.stall = stall ? 1 : 0;
@@ -947,7 +947,7 @@ inline uint64_t ready2_resident(const Params& p, uint64_t) {
 }
 inline uint64_t ready2_after_burst(const Params& p, uint64_t c0) {
     // The fill starts the cycle after the TMEMLD's burst (spec section 4.6.1's
-    // non-overlap rule) and is a reuse fill, so str_ready_next2 -- which is
+    // non-overlap rule) and is a reuse fill, so str_ready_next3 -- which is
     // residency two cycles early -- asserts on the fill's first cycle.
     (void)p;
     return c0 + 1;

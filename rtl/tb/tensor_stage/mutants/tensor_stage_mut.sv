@@ -46,7 +46,7 @@
 //                        which is why the negative-space cycle check on
 //                        str_ready — not a data comparison — is what catches
 //                        it.
-//   MUT_LOOKAHEAD_ONE    str_ready_next2 narrowed to a ONE-cycle lookahead (the
+//   MUT_LOOKAHEAD_ONE    str_ready_next3 narrowed to a ONE-cycle lookahead (the
 //                        shape a single-cycle read-out would need). A sequencer
 //                        leading on it would index beat 0 one cycle late and
 //                        miss the pinned ready_cycle on every reuse fill.
@@ -93,7 +93,7 @@ module tensor_stage_mut #(
     // Admitted-op view out (show-ahead over registered sources: the admit
     // queue's head, or an op admitted into an empty queue this cycle). The
     // oldest admitted, not-yet-started op — the stream sequencer's start
-    // candidate. str_ready is the start gate; str_ready_next2 is it TWO cycles
+    // candidate. str_ready is the start gate; str_ready_next3 is it TWO cycles
     // early, for the read-index lead the two-cycle read-out requires.
     output logic                                    str_valid,
     output tensor_pkg::tensor_cmd_t                 str_cmd,
@@ -101,7 +101,7 @@ module tensor_stage_mut #(
     output logic [$clog2(SLOTS)-1:0]                str_a_slot,
     output logic                                    str_uses_slot,
     output logic                                    str_ready,
-    output logic                                    str_ready_next2,
+    output logic                                    str_ready_next3,
 
     // Array-facing read-out address in (COMBINATIONAL forward: the
     // synchronous-RAM read-port shape, prim_ram_sdp's ren/raddr — the port
@@ -678,11 +678,11 @@ module tensor_stage_mut #(
     logic [IDX_W-1:0] mut_unused_penult;
     assign mut_unused_penult = fill_penult_idx;
     /* verilator lint_on UNUSEDSIGNAL */
-    assign str_ready_next2 = str_ready
+    assign str_ready_next3 = str_ready
                           || (str_uses_slot && fill_last &&
                               (fill_wslot_cur == str_w_slot));
 `else
-    assign str_ready_next2 = str_ready
+    assign str_ready_next3 = str_ready
                           || (str_uses_slot && fill_run &&
                               (fill_wslot_cur == str_w_slot) &&
                               (fill_last || (fill_idx >= fill_penult_idx)));

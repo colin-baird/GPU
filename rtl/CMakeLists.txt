@@ -60,6 +60,8 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME tensor_stage TOP tensor_stage FLIST tensor_stage.f)
     add_rtl_unit(NAME tensor_seq TOP tensor_seq FLIST tensor_seq.f)
     add_rtl_unit(NAME tensor_drain TOP tensor_drain FLIST tensor_drain.f)
+    add_rtl_unit(NAME tensor_core_cluster TOP tensor_core_cluster
+                 FLIST tensor_core_cluster.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -72,6 +74,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_tensor_cmd_fe.f)
     add_rtl_unit(NAME synth_probe_tensor_stage TOP synth_probe_tensor_stage
                  FLIST synth_probe_tensor_stage.f)
+    add_rtl_unit(NAME synth_probe_tensor_cluster TOP synth_probe_tensor_cluster
+                 FLIST synth_probe_tensor_cluster.f)
 endif()
 
 # ---- Verilated unit TBs (L1) ----------------------------------------------
@@ -675,25 +679,5 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         add_test(NAME rtl_tb_tensor_drain_mutant_baseline
                  COMMAND tb_rtl_tensor_drain_mut_baseline)
 
-        # tensor_array + tensor_mem cluster: the shipped array wired into TMEM
-        # through the TB-only harness top, checked against the sim oracle and
-        # the S+54 tile-completion constant (tmma_completion_offset()).
-        rtl_read_filelist(TENSOR_ARRAY_TMEM_FILES tensor_array_tmem.f)
-        foreach(xmode IN ITEMS 0 unique)
-            set(_tb tb_rtl_tensor_array_tmem_x${xmode})
-            add_executable(${_tb} tb/tensor_array_tmem/tb_tensor_array_tmem.cpp)
-            target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
-            verilate(${_tb}
-                     SOURCES ${TENSOR_ARRAY_TMEM_FILES}
-                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_array_sva.sv
-                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_array_bind.sv
-                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_mem_sva.sv
-                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_mem_bind.sv
-                     TOP_MODULE tb_top_tensor_array_tmem
-                     PREFIX Vtb_top_tensor_array_tmem
-                     VERILATOR_ARGS -Wall --assert
-                                    --x-assign ${xmode} --x-initial ${xmode})
-            add_test(NAME rtl_tb_tensor_array_tmem_x${xmode} COMMAND ${_tb})
-        endforeach()
     endif()
 endif()

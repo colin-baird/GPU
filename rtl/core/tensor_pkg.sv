@@ -13,9 +13,33 @@ package tensor_pkg;
 
     localparam int TENSOR_ARRAY_DIM    = 16;
     localparam int TENSOR_ACT_W        = 8;   // INT8 operands
-    localparam int TENSOR_ACC_W        = 32;  // INT32 partial sums
+    localparam int TENSOR_ACC_W        = 32;  // INT32 TMEM accumulators
     localparam int TENSOR_ROW_BITS     = TENSOR_ARRAY_DIM * TENSOR_ACT_W;  // 128
     localparam int TENSOR_OUT_ROW_BITS = TENSOR_ARRAY_DIM * TENSOR_ACC_W;  // 512
+
+    // In-array partial-sum width, and why it is narrower than TENSOR_ACC_W.
+    //
+    // The array emits the RAW tile product C = A*B; the cross-tile `+=` is
+    // TMEM's read-modify-write, downstream (spec 2.2 / 7.1). So every value
+    // riding the PE grid — intermediate or final — is a dot product of at most
+    // TENSOR_ARRAY_DIM signed INT8 products. A product spans [-16256, +16384],
+    // giving |sum| <= DIM * 16384 = 262144 = 2^18, reached exactly by an
+    // all-(-128)x(-128) column. Signed 19 bits misses that corner by one count
+    // (+262143 is its maximum); signed 20 bits holds +/-2^19 with room to
+    // spare, and every k <= DIM-term partial obeys the same bound, so there is
+    // no transient-overflow case either.
+    //
+    // Structurally: a signed INT8 product fits in 2*TENSOR_ACT_W bits, and
+    // summing TENSOR_ARRAY_DIM of them costs $clog2(TENSOR_ARRAY_DIM) more —
+    // 16 + 4 = 20 at the default geometry, rescaling with it.
+    //
+    // TENSOR_ACC_W is untouched: TMEM accumulates in wrapping INT32, and the
+    // array's exit sign-extends to it (tensor_core_cluster.sv). The narrowing
+    // is therefore bit-exact — no representable tile value is lost.
+    localparam int TENSOR_ARRAY_PSUM_W = 2 * TENSOR_ACT_W
+                                       + $clog2(TENSOR_ARRAY_DIM);  // 20
+    localparam int TENSOR_ARRAY_OUT_ROW_BITS =
+        TENSOR_ARRAY_DIM * TENSOR_ARRAY_PSUM_W;  // 320
 
     // Tensor Memory geometry (spec 7.1). The 32 columns are what the sim and
     // the spec call TMEM "banks" (gpu_sim TMEM_BANKS == TMEM_COLS); one row is
@@ -47,29 +71,43 @@ package tensor_pkg;
     // architectural constant rtl/core/tensor_array.sv carries as its local
     // MAC_PIPE.
     //
-    // TENSOR_ARRAY_LAT is spec 4.6.1's in-array latency L: an activation hops
-    // PE-to-PE across TENSOR_ARRAY_DIM columns while its partial sum hops down
+    // TENSOR_ARRAY_IN_STAGE is the array's BEAT-BUS INPUT REGISTER: one flop
+    // stage on each of the weight and activation buses at the array's edge, so
+    // the cross-module hop from the operand staging buffer terminates there
+    // and the DIM-wide broadcast runs entirely inside the array's own
+    // placement domain. It is a placement/timing term, not an architectural
+    // one -- see the D3 divergence note in tensor_array.sv.
+    //
+    // TENSOR_ARRAY_LAT is spec 4.6.1's in-array latency L, measured at the
+    // array's PORT: the input stage, then an activation hops PE-to-PE across
+    // TENSOR_ARRAY_DIM columns while its partial sum hops down
     // TENSOR_ARRAY_DIM rows, plus the feed-forward MAC pipe once (not once per
-    // row). Activation row i enters the west edge at a_start + i and exits at
-    // a_start + i + TENSOR_ARRAY_LAT.
+    // row). Activation row i is PRESENTED at the port at a_start + i and exits
+    // at a_start + i + TENSOR_ARRAY_LAT.
     //
     // TENSOR_TMMA_LAT is the completion offset from a TMMA's weight-stream
     // start S to the cycle its LAST accumulated row write is presented -- the
     // uniform completion rule. Writing a_start = S + 1 and the last row
-    // i = DIM-1: (S + DIM) + L + TMEM_RMW_PIPE. 54 at the defaults.
+    // i = DIM-1: (S + DIM) + L + TMEM_RMW_PIPE. 55 at the defaults -- one
+    // above the timing model's 54, which is divergence D3 (tensor_array.sv).
     //
     // TENSOR_MOVE_LAT is the same offset for TMEMLD/TMEMZ: a single execute
     // cycle S, the overwriting row write presented at S+1, no accumulate RMW.
     //
     // TENSOR_RD_LEAD is tensor_stage's read-out depth: an operand row indexed
     // at cycle X is on the read port at X + TENSOR_RD_LEAD, so the stream
-    // sequencer drives beat B's index TENSOR_RD_LEAD cycles before B.
-    localparam int TENSOR_MAC_PIPE  = 3;
-    localparam int TENSOR_ARRAY_LAT = 2 * TENSOR_ARRAY_DIM + TENSOR_MAC_PIPE;
+    // sequencer drives beat B's index TENSOR_RD_LEAD cycles before B. Three
+    // stages -- INDEX CAPTURE, SELECT, MUX -- which is what lets the index
+    // port register the sequencer's address on arrival instead of feeding a
+    // cross-module combinational leg straight into the select decode.
+    localparam int TENSOR_MAC_PIPE      = 3;
+    localparam int TENSOR_ARRAY_IN_STAGE = 1;
+    localparam int TENSOR_ARRAY_LAT = 2 * TENSOR_ARRAY_DIM + TENSOR_MAC_PIPE
+                                    + TENSOR_ARRAY_IN_STAGE;
     localparam int TENSOR_TMMA_LAT  = TENSOR_ARRAY_DIM + TENSOR_ARRAY_LAT
                                     + TMEM_RMW_PIPE;
     localparam int TENSOR_MOVE_LAT  = 1;
-    localparam int TENSOR_RD_LEAD   = 2;
+    localparam int TENSOR_RD_LEAD   = 3;
 
     // ---------------------------------------------------------------------
     // Orchestrator command record (spec 4.6.1)

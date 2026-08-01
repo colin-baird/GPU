@@ -57,8 +57,9 @@
 // INFLIGHT_DEPTH bounds the taken-but-not-completed population. At the default
 // geometry that is the staging buffer's fill prefetch (tensor_stage_pair_slots
 // = 2 pairs) plus the ops between a weight-stream start and its completion
-// (ceil(54 / 16) = 4 at the 16-cycle steady-state cadence and the S+54
-// completion of §4.6.1) — six, so the default 8 carries margin. The exact bound
+// (floor(TENSOR_TMMA_LAT / 16) + 1 = 4 — the starts that fit the half-open
+// window [S, S + TENSOR_TMMA_LAT) at the 16-cycle steady-state cadence) —
+// six, so the default 8 carries margin. The exact bound
 // is a property of the sequencer and the staging buffer; this parameter is the
 // place it gets pinned once those units set it.
 //

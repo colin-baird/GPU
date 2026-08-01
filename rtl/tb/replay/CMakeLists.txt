@@ -76,6 +76,12 @@ add_rtl_replay_exe(rtl_replay_tensor_seq replay_tensor_seq.cpp
                    tensor_seq.f tensor_seq Vtensor_seq)
 add_rtl_replay_exe(rtl_replay_tensor_drain replay_tensor_drain.cpp
                    tensor_drain.f tensor_drain Vtensor_drain)
+# The cluster: the same corpus driven at the hierarchy node's OUTER edges, with
+# every internal handoff the six rounds above supplied as stimulus now the
+# cluster's own.
+add_rtl_replay_exe(rtl_replay_tensor_cluster replay_tensor_cluster.cpp
+                   tensor_core_cluster.f tensor_core_cluster
+                   Vtensor_core_cluster)
 
 # ---- capture fixtures + retro-fill replays --------------------------------
 #
@@ -164,18 +170,25 @@ foreach(workload matmul attention gpt2)
     add_rtl_replay_test(NAME rtl_replay_tensor_drain_${workload}
                         WORKLOAD ${workload} EXE rtl_replay_tensor_drain
                         TRACE ${rtl_replay_trace_${workload}})
+    add_rtl_replay_test(NAME rtl_replay_tensor_cluster_${workload}
+                        WORKLOAD ${workload} EXE rtl_replay_tensor_cluster
+                        TRACE ${rtl_replay_trace_${workload}})
     # The drain tracker's own gate, on top of the two shared perturbations: the
     # documented move write-present shim REMOVED, i.e. the timing model's
     # completion cycle expected instead of the RTL's. It must fail, which is what
     # keeps the divergence in tensor_drain.sv's header a pinned quantity rather
-    # than a drifting one.
+    # than a drifting one. The cluster carries the same gate at its own
+    # boundary, where the shim is visible on the completion PORT rather than on
+    # the overwrite drive.
     if(rtl_replay_trace_${workload})
-        add_test(NAME rtl_replay_tensor_drain_${workload}_mutate_no-move-shift
-                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expect_divergence.sh
-                         $<TARGET_FILE:rtl_replay_tensor_drain>
-                         --trace=${rtl_replay_trace_${workload}}
-                         --mutate=no-move-shift)
-        set_tests_properties(rtl_replay_tensor_drain_${workload}_mutate_no-move-shift
-            PROPERTIES FIXTURES_REQUIRED rtl_replay_trace_${workload})
+        foreach(exe rtl_replay_tensor_drain rtl_replay_tensor_cluster)
+            add_test(NAME ${exe}_${workload}_mutate_no-move-shift
+                     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expect_divergence.sh
+                             $<TARGET_FILE:${exe}>
+                             --trace=${rtl_replay_trace_${workload}}
+                             --mutate=no-move-shift)
+            set_tests_properties(${exe}_${workload}_mutate_no-move-shift
+                PROPERTIES FIXTURES_REQUIRED rtl_replay_trace_${workload})
+        endforeach()
     endif()
 endforeach()

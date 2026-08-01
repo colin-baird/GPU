@@ -83,7 +83,7 @@ module tensor_seq_mut #(
     /* verilator lint_on UNUSEDSIGNAL */
     input  logic [$clog2(SLOTS)-1:0]                str_w_slot,
     input  logic [$clog2(SLOTS)-1:0]                str_a_slot,
-    input  logic                                    str_ready_next2,
+    input  logic                                    str_ready_next3,
 
     // UNUSEDSIGNAL waiver: the grant-obligation mutation is precisely the
     // deletion of this port's only reader.
@@ -175,7 +175,7 @@ module tensor_seq_mut #(
 
     logic tmma_go;
     logic move_go;
-    assign tmma_go = cand_tmma && str_ready_next2 && tmma_order_ok
+    assign tmma_go = cand_tmma && str_ready_next3 && tmma_order_ok
                   && !tmma_pend_q;
 `ifdef MUT_MOVE_CHAINS_ON_CAD
     assign move_go = cand_tmemz  ? (cad_cnt_q <= CAD_LEAD)

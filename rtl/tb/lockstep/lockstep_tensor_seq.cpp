@@ -234,7 +234,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
             in.str_a_slot = arrival.a_slot;
             // Residency never retracts once declared, and a move reads no
             // staging slot at all.
-            in.str_ready_next2 = arrival.cmd.op != Op::TMMA || logical >= ready_at;
+            in.str_ready_next3 = arrival.cmd.op != Op::TMMA || logical >= ready_at;
         }
         in.smem_owned = owned;
         echo.present(in);
@@ -253,7 +253,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         dut.str_cmd = in.str_cmd.packed();
         dut.str_w_slot = static_cast<uint8_t>(in.str_w_slot);
         dut.str_a_slot = static_cast<uint8_t>(in.str_a_slot);
-        dut.str_ready_next2 = in.str_ready_next2 ? 1 : 0;
+        dut.str_ready_next3 = in.str_ready_next3 ? 1 : 0;
         dut.smem_owned_q = in.smem_owned ? 1 : 0;
         dut.w_rd_valid_q = in.w_rd_valid ? 1 : 0;
         dut.a_rd_valid_q = in.a_rd_valid ? 1 : 0;

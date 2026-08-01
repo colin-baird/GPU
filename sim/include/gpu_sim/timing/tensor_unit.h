@@ -55,8 +55,10 @@ struct TensorOp {
 };
 
 // ---------------------------------------------------------------------------
-// SMEM streamer bank model -- OBSERVATION-ONLY CENSUS of the historical
-// C1-C3 operand contract.
+// SMEM streamer bank model -- OBSERVATION-ONLY CENSUS of the C1-C3 operand
+// clauses (C1 is the one architecturally enforced contract; C2/C3 are
+// structurally discharged by the staging buffer, spec sec 4.6.1, and are
+// counted here purely as a diagnostic).
 //
 // Under the operand staging buffer (below), the architectural contract is
 // the single C1 bank-row-alignment rule (enforced at issue as
@@ -74,8 +76,8 @@ struct TensorOp {
 // 4.6.1). With the scratchpad's `bank = (byte_addr >> 2) & (banks - 1)` map
 // (spec sec 5.7) each such row read presents array_dim/4 words to the banks.
 //
-// The three census clauses this reports on (historical contract; C1-only
-// in architecture, see above):
+// The three census clauses this reports on (C1 is the enforced contract;
+// C2/C3 are diagnostics, see above):
 //   C1  both operand bases are tile-row aligned;
 //   C2  the weight and activation streams never contend for a bank in the
 //       same cycle (inter-stream);

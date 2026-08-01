@@ -82,6 +82,10 @@ math(EXPR RTL_LOCKSTEP_CMD_FE_ITERATIONS "300 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_STAGE_ITERATIONS "24 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_SEQ_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_DRAIN_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
+math(EXPR RTL_LOCKSTEP_CLUSTER_ITERATIONS "20 * ${RTL_LOCKSTEP_SCALE}")
+# The scenario the cluster's mutation gates run: one arm with tiles, both move
+# classes, clamped rows, freezes and TMEMRD traffic all live at once.
+set(RTL_LOCKSTEP_CLUSTER_GATE_SCENARIO "mixed/dense-stall")
 
 foreach(xmode IN ITEMS 0 unique)
     add_rtl_lockstep_exe(rtl_lockstep_tensor_array_x${xmode}
@@ -145,7 +149,60 @@ foreach(xmode IN ITEMS 0 unique)
     add_test(NAME rtl_lockstep_tensor_drain_x${xmode}
              COMMAND rtl_lockstep_tensor_drain_x${xmode}
                      --iterations=${RTL_LOCKSTEP_DRAIN_ITERATIONS})
+
+    # The cluster. Its reference is not a contract model but the sim's own
+    # TensorUnit object, stepped one logical cycle at a time -- the only rung at
+    # which that object has a counterpart, because it mirrors the whole
+    # orchestrator plus the array plus TMEM.
+    add_rtl_lockstep_exe(rtl_lockstep_tensor_cluster_x${xmode}
+                         lockstep_tensor_cluster.cpp
+                         tensor_core_cluster.f tensor_core_cluster
+                         Vtensor_core_cluster ${xmode})
+    add_test(NAME rtl_lockstep_tensor_cluster_x${xmode}
+             COMMAND rtl_lockstep_tensor_cluster_x${xmode}
+                     --iterations=${RTL_LOCKSTEP_CLUSTER_ITERATIONS})
 endforeach()
+
+# The cluster's overwrite-data mux on its TMEMLD leg -- the one architectural
+# path the captured workload corpus cannot reach, because every TMEM_OVW in it
+# is a TMEMZ. Registered separately so the coverage it adds is visible rather
+# than buried in the sweep.
+add_test(NAME rtl_lockstep_tensor_cluster_tmemld_payload
+         COMMAND rtl_lockstep_tensor_cluster_x0 --iterations=4
+                 --scenario=tmemld-payload/no-stall)
+
+# The minimal directed repro of the TMEMLD ownership-request divergence the
+# cluster round exposes (lockstep_tensor_cluster.cpp's header states its
+# cycle-by-cycle shape). Registered on its own so the finding has a one-line
+# identity instead of surfacing only as a random arm's first divergence.
+add_test(NAME rtl_lockstep_tensor_cluster_tmemld_after_blocked_move
+         COMMAND rtl_lockstep_tensor_cluster_x0 --iterations=1
+                 --scenario=tmemld-after-blocked-move)
+
+# The violating control for the standing "gate-obeying TMEMRD traffic never
+# sees rd_stall" invariant: the modelled §4.3 gate INVERTED, so only colliding
+# candidates reach the port. The run fails unless rd_stall actually fires --
+# without it, a DUT that tied the wire low would satisfy the invariant
+# unconditionally. It is a positive test (exit 0 on success), not a mutation
+# gate, because what it asserts is that the denial path is reachable.
+#
+# Scoped to the tile-only arm for the same reason the mutation gates below are:
+# a control that ran an arm which diverges on its own would report a status it
+# did not earn.
+add_test(NAME rtl_lockstep_tensor_cluster_rd_stall_control
+         COMMAND rtl_lockstep_tensor_cluster_x0 --iterations=2
+                 --scenario=tmma-storm/no-stall --invert-tmemrd-gate)
+
+# The cluster's own mutation gate, on top of the four shared perturbations: the
+# documented move completion shim REMOVED, i.e. the timing model's completion
+# cycle expected instead of the cluster's. It must fail, which is what keeps the
+# divergence in tensor_drain.sv's header a pinned quantity rather than a
+# drifting one.
+add_test(NAME rtl_lockstep_tensor_cluster_mutate_no-move-shift
+         COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh
+                 $<TARGET_FILE:rtl_lockstep_tensor_cluster_x0>
+                 --iterations=1 --scenario=${RTL_LOCKSTEP_CLUSTER_GATE_SCENARIO}
+                 --mutate=no-move-shift)
 
 # The comparator's self-check. Each mutation breaks exactly one thing -- and
 # never both sides the same way -- so a harness that is actually comparing must
@@ -164,4 +221,19 @@ foreach(unit tensor_array tensor_mem tensor_cmd_fe tensor_stage tensor_seq
                          $<TARGET_FILE:rtl_lockstep_${unit}_x0>
                          --iterations=1 --mutate=${mutation})
     endforeach()
+endforeach()
+
+# The cluster's mutation gates are scoped to one named scenario rather than run
+# over the whole sweep. A gate whose run also contains an arm that diverges on
+# its own would report a caught mutation it did not catch -- expect_divergence.sh
+# cannot tell one DIVERGENCE line from another. The chosen arm carries tiles,
+# both move classes, clamped rows, freezes and TMEMRD traffic, so every
+# perturbation the harness can apply is observable inside it.
+foreach(mutation ref-shift ref-value dut-input-drop freeze-skew)
+    add_test(NAME rtl_lockstep_tensor_cluster_mutate_${mutation}
+             COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh
+                     $<TARGET_FILE:rtl_lockstep_tensor_cluster_x0>
+                     --iterations=1
+                     --scenario=${RTL_LOCKSTEP_CLUSTER_GATE_SCENARIO}
+                     --mutate=${mutation})
 endforeach()

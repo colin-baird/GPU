@@ -46,7 +46,7 @@ module tensor_seq_sva #(
     input tensor_pkg::tensor_cmd_t                 str_cmd,
     input logic [$clog2(SLOTS)-1:0]                str_w_slot,
     input logic [$clog2(SLOTS)-1:0]                str_a_slot,
-    input logic                                    str_ready_next2,
+    input logic                                    str_ready_next3,
     input logic                                    smem_owned_q,
 
     input logic                                    w_rd_valid_q,
@@ -256,14 +256,14 @@ module tensor_seq_sva #(
     // Residency does not un-happen: once tensor_stage says the head's operands
     // land in two cycles, they land.
     a_ready_monotonic: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && str_valid && str_ready_next2 && !str_take) |=>
-            str_ready_next2 || stall || !str_valid);
+        (tick && str_valid && str_ready_next3 && !str_take) |=>
+            str_ready_next3 || stall || !str_valid);
 
     // The read-out returns are qualified data, not free-running wires: the
     // consumer of w_row_valid_q / a_row_valid_q is the array, which counts
     // beats.
     a_no_x_view: assert property (@(posedge clk) disable iff (!rst_n)
-        !$isunknown({str_valid, str_ready_next2, smem_owned_q, w_rd_valid_q,
+        !$isunknown({str_valid, str_ready_next3, smem_owned_q, w_rd_valid_q,
                      a_rd_valid_q, stall}));
     a_no_x_cmd: assert property (@(posedge clk) disable iff (!rst_n)
         str_valid |-> !$isunknown(str_cmd));
@@ -325,7 +325,7 @@ module tensor_seq_sva #(
     // A run starts only for an admitted TMMA whose operands the start gate says
     // are resident -- never speculatively, and never for a move.
     p_run_needs_gate: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && w_run_start) |-> (is_tmma && str_ready_next2));
+        (tick && w_run_start) |-> (is_tmma && str_ready_next3));
 
     // The slot legs hold still for the length of a run: a run reads one tile,
     // and the slot it reads is fixed at the commit.

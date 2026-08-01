@@ -57,6 +57,13 @@
 // The requests are gated by the DUT's own legality flags — str_take by
 // str_valid — which is the structural obligation a real consumer carries.
 //
+// start_gap is driven from the stimulus rather than tied off. Tying it low
+// would leave `!start_gap` constant-true and let the fitter collapse the
+// SMEM request condition's qualified TMEMLD term back to its unqualified
+// form, dropping the very gate the cluster composition depends on out of
+// the measured cone. In the cluster it comes from tensor_seq's flops, so a
+// flop output is the faithful shape.
+//
 // Synthesis-only: never simulated, never part of the SM. Probe assertions live
 // in expected.json, checked by ../common/parse_fit.py. Written to the
 // conservative multi-frontend subset (explicit widths, no apostrophe casts):
@@ -83,14 +90,14 @@ module synth_probe_tensor_stage (
     // bits), the command record, and the read indices; a small control shifter
     // supplies the handshake requests.
     logic [FILL_W-1:0] data_q;
-    logic [6:0]        ctrl_q;
+    logic [7:0]        ctrl_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             data_q <= '0;
             ctrl_q <= '0;
         end else begin
             data_q <= {data_q[FILL_W-2:0], din};
-            ctrl_q <= {ctrl_q[5:0], data_q[FILL_W-1] ^ din};
+            ctrl_q <= {ctrl_q[6:0], data_q[FILL_W-1] ^ din};
         end
     end
 
@@ -109,6 +116,7 @@ module synth_probe_tensor_stage (
     logic                smem_port_busy_q;
     logic                stall;
     logic                take_en_q;
+    logic                start_gap;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -119,6 +127,7 @@ module synth_probe_tensor_stage (
             smem_port_busy_q <= 1'b0;
             stall            <= 1'b0;
             take_en_q        <= 1'b0;
+            start_gap        <= 1'b0;
             w_rd_slot        <= '0;
             a_rd_slot        <= '0;
             w_rd_row         <= '0;
@@ -131,6 +140,7 @@ module synth_probe_tensor_stage (
             smem_port_busy_q <= ctrl_q[4] && data_q[5];
             stall            <= ctrl_q[5] && data_q[7];
             take_en_q        <= ctrl_q[6];
+            start_gap        <= ctrl_q[7] && data_q[13];
             w_rd_slot        <= data_q[CMD_W +: SLOT_W];
             a_rd_slot        <= data_q[CMD_W+SLOT_W +: SLOT_W];
             w_rd_row         <= data_q[CMD_W+2*SLOT_W +: ROW_W];
@@ -145,7 +155,7 @@ module synth_probe_tensor_stage (
     logic [SLOT_W-1:0]   str_a_slot;
     logic                str_uses_slot;
     logic                str_ready;
-    logic                str_ready_next2;
+    logic                str_ready_next3;
     logic                w_rd_valid_q;
     logic [CHUNK_W-1:0]  w_rd_data_q;
     logic                a_rd_valid_q;
@@ -179,7 +189,7 @@ module synth_probe_tensor_stage (
         .str_a_slot        (str_a_slot),
         .str_uses_slot     (str_uses_slot),
         .str_ready         (str_ready),
-        .str_ready_next2   (str_ready_next2),
+        .str_ready_next3   (str_ready_next3),
         .w_rd_en           (w_rd_en),
         .w_rd_slot         (w_rd_slot),
         .w_rd_row          (w_rd_row),
@@ -200,6 +210,7 @@ module synth_probe_tensor_stage (
         .seq_take          (seq_take),
         .smem_acquire      (smem_acquire),
         .str_take          (str_take),
+        .start_gap         (start_gap),
         .stall             (stall)
     );
 
@@ -232,7 +243,7 @@ module synth_probe_tensor_stage (
             ctl_cap_q  <= {seq_take, smem_acquire, smem_req, smem_rd_en,
                            smem_rd_addr, str_valid, str_cmd, str_w_slot,
                            str_a_slot, str_uses_slot, str_ready,
-                           str_ready_next2};
+                           str_ready_next3};
             fold_w_q   <= ^w_rd_data_q;
             fold_a_q   <= ^a_rd_data_q;
             fold_reg_q <= ^{w_rd_valid_q, a_rd_valid_q, burst_data_valid_q,

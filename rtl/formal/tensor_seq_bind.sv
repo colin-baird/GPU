@@ -12,7 +12,7 @@ bind tensor_seq tensor_seq_sva #(
     .str_cmd        (str_cmd),
     .str_w_slot     (str_w_slot),
     .str_a_slot     (str_a_slot),
-    .str_ready_next2(str_ready_next2),
+    .str_ready_next3(str_ready_next3),
     .smem_owned_q   (smem_owned_q),
     .w_rd_valid_q   (w_rd_valid_q),
     .a_rd_valid_q   (a_rd_valid_q),

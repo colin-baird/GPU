@@ -32,7 +32,8 @@ not MByte). Current per-structure estimate:
 | SFU table | 1040 × 32b, **one shared true-dual-port BRAM** for both lanes (spec §2.3.4: "one true-dual-port BRAM36... each +2 lanes adds one BRAM36 replica") | 4 KB | 6 | ~68% |
 | Reconvergence stack, FIFOs, MSHRs | — | ~36 Kb | ~12 | — |
 | Tensor orchestrator FIFO | 128 entries × **48 b** RTL command records — **record width pinned 2026-07-31** as `tensor_pkg::tensor_cmd_t`: op type 2 b + warp 3 b + issue-resolved TMEM row 12 b + `tmma_hi` 1 b + two SMEM byte bases 15 b each (the sim `TensorOp`'s extra fields — the raw `imm12`, pc, raw instruction, issue cycle — are trace/debug-only and RTL omits them). `tensor_fifo_depth`, 2026-07 wait_group sizing; the old 16-deep FIFO fit in registers. The command front-end (`rtl/core/tensor_cmd_fe.sv`) wraps this queue with a second, **flop-based** queue — the 8-entry in-flight queue holding taken-but-not-completed ops, an `rtl/common/fifo_reg` at 8 × 48 b ≈ 384 FF — which adds **no** M10K and no DSP; probe `rtl-tensor-cmd-fe` (P8) **FIT-CONFIRMED 2026-07-31**: M10K still 2 / 0 DSP, 293 ALM / 557 regs, slack +0.734 ns — the in-flight queue stayed in flops (memory inference would be a rule-2 violation) and the packed-struct port is Quartus-accepted | 6 Kb | **2** (48 b exceeds the M10K's widest ×40 SDP mode, so the backing store width-pairs; probe `rtl-fifo-ram` (P7) **FIT-CONFIRMED 2026-07-31**: 2 M10K / 0 DSP, slack +0.968 ns) | — |
-| Tensor operand staging buffer | 2 tile-pair slots × (256 B weight tile + 256 B activation tile) = **1 KB ≈ 8 Kb of fabric REGISTERS**, plus a two-stage read-out (registered one-hot select → 40-term AND-OR mux, two ports) and a 1,024-bit-wide write path (`rtl/core/tensor_stage.sv`, spec §4.6.1). **Deliberately not block RAM — see the verdict below.** Probe `rtl-tensor-stage` (P9) **FIT-CONFIRMED 2026-07-31** (third fit, after the read-out split and a probe-harness re-pipeline): 0 M10K / 0 DSP / 4,598 ALM / 10,191 regs (~1.1 K probe scaffolding), fitter Successful, worst setup slack **+0.067 ns** — 150 MHz closed on a THIN margin; re-check at the cluster fit | 1 KB | **0** | — |
+| Tensor operand staging buffer | 2 tile-pair slots × (256 B weight tile + 256 B activation tile) = **1 KB ≈ 8 Kb of fabric REGISTERS**, plus a three-stage read-out (index capture → registered one-hot select → 40-term AND-OR mux, two ports) and a 1,024-bit-wide write path (`rtl/core/tensor_stage.sv`, spec §4.6.1). **Deliberately not block RAM — see the verdict below.** Probe `rtl-tensor-stage` (P9) **FIT-CONFIRMED 2026-07-31** (third fit, after the read-out split and a probe-harness re-pipeline): 0 M10K / 0 DSP / 4,598 ALM / 10,191 regs (~1.1 K probe scaffolding), fitter Successful, worst setup slack **+0.067 ns** — 150 MHz closed on a THIN margin; re-check at the cluster fit | 1 KB | **0** | — |
+| **Tensor cluster (`rtl/core/tensor_core_cluster.sv`) — FIT-CONFIRMED 2026-07-31** | The hierarchy node wiring `tensor_cmd_fe` + `tensor_stage` + `tensor_seq` + `tensor_drain` + `tensor_array` + `tensor_mem` into one synthesizable block (spec §4.6.1/§7.1/§4.3/§5.7). It adds **no storage of its own** — its only logic is a 1,024-bit 2:1 overwrite-payload mux — so its cost is the sum of the rows above plus the DSP budget's array row: **54 M10K** (52 TMEM + 2 command queue) and **112 DSP**. FF population, likewise summed from the harvested per-unit fits: ~21.7 K (`tensor_array`: the harvested 26,138, plus the ~260 FF beat-bus input register stage added 2026-07-31 — see the D3 note below — minus the ~4.7 K the 20-bit partial-sum narrowing removes) + ~4.2 K (`tensor_mem`) + ~0.6 K (`tensor_cmd_fe`) + ~9.1 K (`tensor_stage`, net of its probe's ~1.1 K of scaffolding) + the flop-only `tensor_seq`/`tensor_drain` counters and descriptor queue ≈ **35 K registers**; ALMs ≈ 7.1 K (8,576 less the ~1.5 K of carry chain the narrowing removes) + 3.1 K + 0.3 K + 4.6 K ≈ **15 K**. `tensor_cmd_fe`'s `INFLIGHT_DEPTH` is pinned at **16** here (up from the unit default 8) — 8 admit + 4 started-but-not-completed + 4 margin — which grows its in-flight `fifo_reg` from ~384 to ~768 FF and still adds no M10K. Probe `rtl-tensor-cluster` **FIT-CONFIRMED 2026-07-31** (seventh fit of the timing campaign): 54 M10K / 112 DSP exactly as pinned (rule 2 holds at cluster scale), **15,559 ALM / 36,027 registers** — both ~4% below the sum-of-parts estimates. **Timing: gated at 133 MHz (7.5 ns, two-tier policy — see the probe row below);** the 150 MHz residual is −0.661 ns, dominated by the global `stall` CE broadcast, an SM-level question deferred to full-SM floorplanning. | — | **54** — ***not additive to the total below***: these are the TMEM and orchestrator-FIFO rows above, re-totalled at the cluster boundary. The node itself adds zero blocks | — |
 | Copy engine | 8 × 128 B line buffers (`copy_engine_max_inflight`, spec §4.6.2) + 16-entry command FIFO (~110b RTL descriptor records: two bases, stride, packed shape, warp; sim extras are trace-only) ≈ 8 Kb + 1.8 Kb | ~1.3 KB | ~2 | — |
 | **Total** | | | **≈210** | |
 
@@ -66,13 +67,34 @@ risk** — and P9's first pass confirmed it: 0 M10K / 0 DSP / 4,211 ALM /
 9,966 regs, fitter Successful, but **−0.341 ns**, with the unit's own worst
 path `{a,w}_swz_q → {a,w}_rd_data_q` at **−0.267 ns** (swizzle-key XOR + 32:1
 select + 128-bit mux + bypass qualification in one cycle). The pre-approved
-remedy was applied **2026-07-31**: the read-out is now two cycles — a
-registered one-hot SELECT stage (key forward mux → XOR un-permutation → 5:32
-decode → 40-bit one-hot, plus the bypass compare) feeding a flat AND-OR MUX
-stage — so the sequencer's read-index lead becomes 2 and `str_ready_next2`
-replaces `str_ready_next`. **The storage medium did not change and does not
-need to: the ×40 SDP port limit above is unmoved by any timing result.** Cost
-of the split is +82 registers. (P9's *worst* path, −0.341 ns, was the probe
+remedy was applied **2026-07-31**: the read-out is a registered one-hot SELECT
+stage (5:32 decode → 40-bit one-hot) feeding a flat AND-OR MUX stage. The §2.2 un-permutation then moved to the fill WRITE path, so
+no key and no XOR remain on the read side at all.
+
+The P10 cluster fit found the remaining violating family entirely in the
+CROSS-MODULE leg feeding that SELECT stage (`tensor_seq`'s counters →
+`tensor_stage.w_rd_sel_q` / `w_rd_byp_q`), so a third stage was added: an
+**INDEX CAPTURE** register on the port's own enable/slot/row, ahead of SELECT.
+The read-out is therefore three cycles, `TENSOR_RD_LEAD` is 3, and the
+sequencer's lookahead is `str_ready_next3`.
+
+The third stage also **removed** the read-during-write bypass rather than
+deepening it. The deeper read-out moves the index earlier while the MUX cycle
+stays pinned to the array beat, and the lookahead that must cover the extra
+depth cannot reach past a fill's first read — so a reuse fill's start slides one
+cycle later, off the one cycle its first weight row was still on the SMEM return
+bus. That beat was the only window the bypass ever served. Deleting it takes 8 ×
+128-bit AND-OR terms and a 3-bit key XOR off the `w_rd_sel_q`/`w_rd_byp_q`
+endpoint the P10 fit was failing on, and the §2.2 key now has no read-side
+consumer at all. Two of the resulting margins are exactly 0, so the window
+arithmetic is re-derived from the elaborated parameters and enforced by an
+elaboration-time guard in `tensor_stage.sv`.
+
+**The storage medium did not change and does not need to: the ×40 SDP port limit
+above is unmoved by any timing result.** Net register cost of the two splits is
++82 for SELECT/MUX, +12 for INDEX CAPTURE (2 ports × {1 enable + 1 slot bit + 4
+row bits}), −11 returned by the bypass deletion (2 × {1 hit + 3 sub-index bits}
+plus the 3-bit read-side key copy) at the shipped shape. (P9's *worst* path, −0.341 ns, was the probe
 harness's own single-cycle stimulus-decode + 350-bit fold XOR, not the design;
 the harness now registers its decode and pipelines the fold.)
 
@@ -161,6 +183,49 @@ out **"Old data"** (matching the behavioral template exactly), stronger than
 the DONT_CARE default the IP parameter table describes — the wrapper's
 UNDEFINED collision contract is unchanged (consumers still must not rely).
 
+
+### Beat-bus input register stage (2026-07-31, adopted mainline; D3)
+
+The cluster fit (P10) measured the cross-module beat hop
+`tensor_stage.w_rd_data_q -> tensor_pe.w_slot_q` at **-1.497 ns**: the staging
+buffer's fabric FFs and the DSP-column-pinned PEs are pulled apart by cluster
+placement pressure, and Quartus Lite offers no floorplan control. The same
+reg->PE hop closes standalone (P4, +0.338 ns), so the remedy is structural —
+**one register stage on each beat bus at `tensor_array`'s own edge**
+(`TENSOR_ARRAY_IN_STAGE = 1`, ~2 x 129 = ~260 FF). The cross-module hop then
+terminates at the array's edge flop and the DIM-wide broadcast runs inside the
+array's placement domain — the exact topology P4 measured.
+
+Cost: ~260 FF and **+1 cycle of array latency** (`TENSOR_ARRAY_LAT` 35 -> 36,
+`TENSOR_TMMA_LAT` 54 -> 55). The timing model is NOT changed to match, so this
+is standing **divergence D3**, the peer of `tensor_drain`'s D2: uniform across
+every TMMA and schedule-shape-preserving (the DIM-cycle cadence and both beat-run
+lengths are untouched; only completion-chained quantities move, so the
+TMEMZ/TMEMLD interleave bubbles go 39/41 -> 40/42). Full argument in
+`rtl/core/tensor_array.sv`. **P4's fit predates this and a re-fit is owed.**
+
+### In-array partial-sum narrowing, 32 → 20 bits (2026-07-31, adopted mainline)
+
+`tensor_array` emits the **raw** tile product (the cross-tile `+=` is TMEM's
+RMW), so every partial sum on the PE grid is a dot product of at most `DIM`
+signed INT8 products: `|sum| ≤ 16 × 16,384 = 2^18`, reached exactly by an
+all-(−128)·(−128) column. `TENSOR_ARRAY_PSUM_W = 2·ACT_W + clog2(DIM) = 20`
+covers it (signed 19 misses by one count), so the psum ports, all 256 PE psum
+registers, the de-skew triangle and the output row capture are 20 bits wide and
+`out_row_data_q` is 320 bits. The widening to the spec's INT32 is a per-lane
+sign-extension wired in `tensor_core_cluster` — no register, no arithmetic —
+and the narrowing is **bit-exact**, verified against `execute_tmma_tile()` at
+both extremes (+262,144 and −260,096).
+
+Expected savings (geometry arithmetic, **not** a fit): 12 bits × (256 PE psum
+registers + 120 de-skew stages + 16 output lanes) ≈ **−4.7 K registers** off the
+array's 26,138, and 12 fewer adder bits per PE ≈ **−1.5 K ALMs** of carry chain
+(2 adder bits per ALM) off its 8,576, with **no change to DSP or M10K** — the
+multiply is untouched at 16 bits, so `tensor_array/expected.json`'s DSP ≤ 112 /
+M10K == 0 assertions stand as written. Shortening the carry chain also relieves
+the exact path `prod_r_q` was added to protect, so the +0.338 ns margin should
+grow. **SYNTH-PENDING: folded into the owed re-fit above.**
+
 ## DSP budget
 
 The 16×16 weight-stationary systolic array is the dominant DSP consumer: 256
@@ -192,11 +257,12 @@ constraint at single-SM scale, not free headroom — see the caveat above; this
 | P1 (3 inferred mults) | **3 DSP** (no packing), slack −0.99 ns | fitter does not pack when DSPs are abundant; unregistered-DSP + fold path misses 6.67 ns even at N=3 |
 | P2 (48) | **48 DSP**, slack −3.7 ns | same (probe fold tree deepens the path; timing numbers here are probe-polluted) |
 | P3 (256, standalone) | **fits: 112/112 DSP** (avg 2.29/block ⇒ some blocks hold 3), slack −6.3 ns | >2-per-block packing exists under resource pressure, at 100 % DSP with zero left for multiply unit/SFU |
-| P4 (`tensor_array`, the real structure, pre-`keep`-fix) | **DOES NOT FIT**: synthesis maps 256 mults → **128 blocks (2/block)**, fitter cannot place 16 of them (112 available) | in the array's operand structure the fitter achieves only 2-per-block; the 86-block geometry estimate is refuted in context |
+| P4 (`tensor_array`, the real structure, pre-`keep`-fix; **also pre-input-register — re-fit owed**) | **DOES NOT FIT**: synthesis maps 256 mults → **128 blocks (2/block)**, fitter cannot place 16 of them (112 available) | in the array's operand structure the fitter achieves only 2-per-block; the 86-block geometry estimate is refuted in context |
 | P5 (`synth_probe_ram_sdp`, one `prim_ram_sdp` 256×32 `OUTPUT_REG=1`) | **1 M10K / 0 DSP**, fitter Successful, slack **+3.55 ns** (17 ALM / 51 regs) | does a 256×32 simple-dual-port array actually land in **one** M10K at 100% fill (rather than a width-paired block-pair or MLABs), and does the block's own output register close 150 MHz? This is the per-instance unit the entire M10K audit above multiplies. |
 | P6 (`tensor_mem`, the full TMEM unit: 64 slices + RMW datapath) | **52 M10K / 0 DSP**, fitter Successful, slack **+0.534 ns** (3,139 ALM / 4,167 regs) | the whole unit closes 150 MHz through the 16 fabric INT32 adders, and the fitter packs same-control slices across the ×40 block boundary — 52 blocks, BELOW the 64-block per-instance geometry (the mult-pack story in reverse: in-context packing beat the estimate). First `OUTPUT_REG=0` datapoint. |
 | P7 (`synth_probe_fifo_ram`, one `rtl/common/fifo_ram` at the command-queue shape: DEPTH 128 × WIDTH 48) | **HARVESTED 2026-07-31: all assertions pass — 2 M10K / 0 DSP / 106 ALM / 191 regs, slack +0.968 ns, 150 MHz closed** | does a 128×48 backing store width-pair into exactly **two** M10K blocks (48 b exceeds the ×40 SDP mode, so one block cannot hold it; three blocks or an MLAB spill would refute the audit row above), and — the more interesting question — does the show-ahead control path (read-ahead issue rule, bypass/skid admission mux, occupancy counters) close 150 MHz? The storage here is trivial; the control path is the risk. |
-| P9 (`synth_probe_tensor_stage`, `tensor_stage` at its default shape: SLOTS 2, DIM 16, BANKS 32, ADMIT_DEPTH 8) | **HARVESTED 2026-07-31 (third fit): ALL ASSERTIONS PASS — 0 M10K / 0 DSP / 4,598 ALM / 10,191 regs, fitter Successful, worst setup slack +0.067 ns — 150 MHz closed on a THIN margin (re-check at cluster fit).** First pass failed timing at −0.341 ns (TNS −1.307) from two distinct causes, both fixed: (1) the DUT's read-out at −0.267 ns (`{a,w}_swz_q → {a,w}_rd_data_q`, plus `fill_wr_is_a_q → a_rd_data_q` for the bypass qualification on the same path) → **read-out split into a registered one-hot SELECT stage and a flat AND-OR MUX stage**, +82 regs, read latency 1 → 2, sequencer lead 1 → 2; (2) the worst path was the **probe harness itself** (`ctrl_q[5]/data_q[*] → fold_q`: a single-cycle stimulus decode plus a ~350-bit fold XOR tree) → harness stimulus decode registered and the fold pipelined into four partials plus a combine. `expected.json` unchanged (M10K == 0, DSP == 0, fitter Successful, slack ≥ 0). | the **read-out path** is the question. 0 M10K / 0 DSP is the rule-2 assertion (anything else means the fitter inferred memory behind the design's back on a structure with no wrapper). The real risk is whether two independent 32:1 × 128 b muxes over an 8 Kb flop array — each with the §2.2 XOR row un-permutation ahead of its select and a read-during-write bypass off the 1,024-bit fill return folded in behind it — close 150 MHz, plus the ALM truth for the buffer and its 1,024-bit write fan-out. Wanted BEFORE the stream sequencer pins against this boundary: a miss costs a read-out pipeline stage the sequencer must absorb. (Register count includes the probe's own 1,024-bit stimulus shifter — ~1 K flops of scaffolding above the unit's ~8 K.) |
+| P10 (`synth_probe_tensor_cluster`, `tensor_core_cluster` at its default shape: CMD_DEPTH 128, SLOTS 2, ADMIT_DEPTH 8, INFLIGHT_DEPTH 16) | **HARVESTED 2026-07-31 — GATED 133 MHz.** Campaign at 150 MHz across seven fits: −1.855 (auto-fit; a fourth attempt aborted in routing congestion, fixed by `STANDARD FIT` + aggressive routability, both now in `setup.tcl`) → −1.128 (standard effort) → **−0.661** with the fill decide/act split, the INDEX CAPTURE stage, the bypass deletion and the 20-bit psum narrowing — every microarchitectural path family eliminated; resources exactly 54 M10K / 112 DSP / 15,559 ALM / 36,027 regs, clean route. **What remains at 150 MHz is the global `stall` CE broadcast** (−0.606, ~36k enable loads on one combinational net — the §4.7 freeze contract's physical cost; the probe drives it from a flop, so the real SM's arbiter cone makes this a floor, not an artifact) plus two sub-0.3 ns fanout tails (write-crossbar key replicas −0.279, ovw-mux select −0.217). Non-stall ceiling ≈144 MHz; as-fit ceiling ≈136 MHz. **Decision 2026-07-31: the cluster is gated at 133 MHz** (`probes/tensor_cluster/clocks.sdc`, 7.5 ns) while unit probes keep 150 — the stall-distribution design question and the 150 campaign re-open at full-SM floorplanning. Asserts M10K == 54, DSP == 112, fitter Successful, worst setup slack ≥ 0 at the 133 MHz gate | resources are the easy half — 52 (P6) + 2 (P7/P8) M10K and 112 DSP (P4), pinned as equalities so that any *other* number means the fitter inferred storage behind the design's back somewhere in the orchestrator (rule 2: the staging buffer, the three `fifo_reg` queues and every counter must stay in flops). **Timing is the question, and two paths only exist once the six units share a placement:** (1) the **sequencer→stage index leg** — `tensor_stage`'s read-out port takes its address combinationally by design, so the real path is `tensor_seq`'s beat counters and slot mux across the module boundary; the first P10 fit found EVERY violating family there, terminating in `w_rd_sel_q`/`w_rd_byp_q` (−1.128 ns at 150 MHz, −0.337 ns at 133 MHz), and the remedy applied is the **INDEX CAPTURE stage** above, which makes that leg a port hop into a flop and gives the (now bypass-free) decode cone a cycle of its own. **A refit is what says whether it worked** — this is the watch item for the next P10 harvest; (2) **`tensor_stage`'s +0.067 ns margin under cluster placement pressure** — the fitter is now also placing 256 PEs across 112 DSP blocks (whose three-per-block sharing scatters PE fabric) and 54 M10K, so the buffer's two 32:1 × 128 b read muxes no longer get their pick of the fabric. A regression there is a placement result, not a logic one. |
+| P9 (`synth_probe_tensor_stage`, `tensor_stage` at its default shape: SLOTS 2, DIM 16, BANKS 32, ADMIT_DEPTH 8) | **HARVESTED 2026-07-31 (third fit): ALL ASSERTIONS PASS — 0 M10K / 0 DSP / 4,598 ALM / 10,191 regs, fitter Successful, worst setup slack +0.067 ns — 150 MHz closed on a THIN margin (re-check at cluster fit).** First pass failed timing at −0.341 ns (TNS −1.307) from two distinct causes, both fixed: (1) the DUT's read-out at −0.267 ns (`{a,w}_swz_q → {a,w}_rd_data_q`, plus `fill_wr_is_a_q → a_rd_data_q` for the bypass qualification on the same path) → **read-out split into a registered one-hot SELECT stage and a flat AND-OR MUX stage**, +82 regs, read latency 1 → 2, sequencer lead 1 → 2; (2) the worst path was the **probe harness itself** (`ctrl_q[5]/data_q[*] → fold_q`: a single-cycle stimulus decode plus a ~350-bit fold XOR tree) → harness stimulus decode registered and the fold pipelined into four partials plus a combine. `expected.json` unchanged (M10K == 0, DSP == 0, fitter Successful, slack ≥ 0). | the **read-out path** is the question. 0 M10K / 0 DSP is the rule-2 assertion (anything else means the fitter inferred memory behind the design's back on a structure with no wrapper). The real risk is whether two independent 32:1 × 128 b muxes over an 8 Kb flop array — each with the §2.2 XOR row un-permutation ahead of its select and a read-during-write bypass off the 1,024-bit fill return folded in behind it (both since removed from the read path — see the verdict above) — close 150 MHz, plus the ALM truth for the buffer and its 1,024-bit write fan-out. Wanted BEFORE the stream sequencer pins against this boundary: a miss costs a read-out pipeline stage the sequencer must absorb. (Register count includes the probe's own 1,024-bit stimulus shifter — ~1 K flops of scaffolding above the unit's ~8 K.) |
 
 **Bisection (2026-07-30, `rtl/synth/probes/pe_pack/`): the 32-bit adder on
 the product is what blocks 3-packing.** The pe_pack probe reproduces the
@@ -223,7 +289,7 @@ slow corner — 150 MHz was waived at that point (user decision 2026-07-30).
 
 **The recovery recipe was then fit-proven and ADOPTED MAINLINE the same
 day.** DSP input registers + DSP output register (`prim_mult8_s_p2`, both
-free inside the block) + one fabric product re-register before the 32-bit
+free inside the block) + one fabric product re-register before the psum
 add (`tensor_pe.sv`'s `prod_r_q`) close timing at **+0.338 ns worst-corner
 setup slack (all four corners met, hold included)**. The 2-stage variant
 (no fabric re-register) measured −0.243 ns (≈145 MHz): the DSP→LAB product

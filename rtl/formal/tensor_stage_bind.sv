@@ -20,7 +20,7 @@ bind tensor_stage tensor_stage_sva #(
     .str_a_slot        (str_a_slot),
     .str_uses_slot     (str_uses_slot),
     .str_ready         (str_ready),
-    .str_ready_next2   (str_ready_next2),
+    .str_ready_next3   (str_ready_next3),
     .w_rd_en           (w_rd_en),
     .w_rd_slot         (w_rd_slot),
     .w_rd_row          (w_rd_row),

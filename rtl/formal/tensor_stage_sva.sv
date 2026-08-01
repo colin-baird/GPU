@@ -41,7 +41,7 @@ module tensor_stage_sva #(
     input logic [$clog2(SLOTS)-1:0]                str_a_slot,
     input logic                                    str_uses_slot,
     input logic                                    str_ready,
-    input logic                                    str_ready_next2,
+    input logic                                    str_ready_next3,
 
     input logic                                    w_rd_en,
     input logic [$clog2(SLOTS)-1:0]                w_rd_slot,
@@ -295,13 +295,13 @@ module tensor_stage_sva #(
     // sequencer could not honor it) and no later (the array would lose a beat).
     p_lookahead_leads_by_two: assert property (@(posedge clk) disable iff (!rst_n)
         (str_valid && str_uses_slot && sh_gate_known) |->
-            (str_ready_next2 == (sh_gate_left <= 32'd2)));
+            (str_ready_next3 == (sh_gate_left <= 32'd2)));
     // An op that uses no slot has no start gate at all.
     p_no_slot_no_gate: assert property (@(posedge clk) disable iff (!rst_n)
-        (str_valid && !str_uses_slot) |-> (str_ready && str_ready_next2));
+        (str_valid && !str_uses_slot) |-> (str_ready && str_ready_next3));
     // The lookahead is a weakening of the gate, never a contradiction of it.
     p_lookahead_implied: assert property (@(posedge clk) disable iff (!rst_n)
-        (str_valid && str_ready) |-> str_ready_next2);
+        (str_valid && str_ready) |-> str_ready_next3);
 
     // ---- the row-21(a) ownership handshake ---------------------------------
     // The acquire wire is asserted on the staging cycle alone, only with a live
@@ -362,7 +362,7 @@ module tensor_stage_sva #(
         smem_rd_en |-> !$isunknown(smem_rd_addr));
     p_view_no_x: assert property (@(posedge clk) disable iff (!rst_n)
         str_valid |-> !$isunknown({str_cmd, str_w_slot, str_uses_slot, str_ready,
-                                   str_ready_next2}));
+                                   str_ready_next3}));
 
     // ---- reachability covers -------------------------------------------------
     c_cold_fill: cover property (@(posedge clk) disable iff (!rst_n)

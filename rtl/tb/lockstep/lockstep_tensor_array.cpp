@@ -332,7 +332,9 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         got[0] = SignalValue::flag(dut.out_row_valid_q != 0);
         got[1] = SignalValue::scalar(dut.out_row_idx_q);
         got[2] = SignalValue::flag(dut.out_row_last_q != 0);
-        got[3] = SignalValue::words32(&dut.out_row_data_q[0], DIM);
+        const std::array<int32_t, gpu_sim::TENSOR_ARRAY_DIM> row =
+            rtl_replay::unpack_array_out_row(&dut.out_row_data_q[0]);
+        got[3] = SignalValue::words32(row.data(), DIM);
     };
     callbacks.active = [](const ArrayInputs& in) {
         return in.w_valid || in.a_valid;

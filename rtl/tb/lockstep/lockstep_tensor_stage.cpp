@@ -102,7 +102,7 @@ Op op_of(ArrivalKind kind) {
 // ---------------------------------------------------------------------------
 // The stream sequencer, emulated.
 //
-// It decides off str_ready_next2 — the two-cycle lookahead the registered
+// It decides off str_ready_next3 — the two-cycle lookahead the registered
 // read-out obliges it to lead on — and the tile's weight stream then begins at
 // S = C + 2, with weight beat r indexed at S+r-2 and activation beat i at
 // S+i-1. `str_take` is asserted at S. Weight streams of consecutive TMMAs run
@@ -124,7 +124,7 @@ public:
     // present this cycle.
     void drive(Inputs& in, const Comb& view, bool owns_port, std::mt19937& rng) {
         std::uniform_real_distribution<double> unif(0.0, 1.0);
-        if (!armed_ && cadence_ == 0 && view.str_valid && view.str_ready_next2 &&
+        if (!armed_ && cadence_ == 0 && view.str_valid && view.str_ready_next3 &&
             unif(rng) < take_density_) {
             const bool legal = view.str_cmd.op != Op::TMEMLD || owns_port;
             if (legal) {
@@ -295,7 +295,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     Harness::Config config;
     config.combinational_names = {
         "str_valid",   "str_cmd",  "str_w_slot", "str_a_slot", "str_uses_slot",
-        "str_ready",   "str_ready_next2",        "smem_rd_en", "smem_rd_addr",
+        "str_ready",   "str_ready_next3",        "smem_rd_en", "smem_rd_addr",
         "smem_req",    "seq_take", "smem_acquire"};
     // Three of the twelve fold the global freeze — the outgoing pulses. The
     // show-ahead view and the request LEVEL deliberately do NOT (the request is
@@ -442,7 +442,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
                               : SignalValue::dont_care();
         comb[5] = c.str_valid ? SignalValue::flag(c.str_ready)
                               : SignalValue::dont_care();
-        comb[6] = c.str_valid ? SignalValue::flag(c.str_ready_next2)
+        comb[6] = c.str_valid ? SignalValue::flag(c.str_ready_next3)
                               : SignalValue::dont_care();
         comb[7] = SignalValue::flag(c.smem_rd_en);
         comb[8] = c.smem_rd_en ? SignalValue::scalar(c.smem_rd_addr)
@@ -493,7 +493,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
                            : SignalValue::dont_care();
         got[5] = str_valid ? SignalValue::flag(dut.str_ready != 0)
                            : SignalValue::dont_care();
-        got[6] = str_valid ? SignalValue::flag(dut.str_ready_next2 != 0)
+        got[6] = str_valid ? SignalValue::flag(dut.str_ready_next3 != 0)
                            : SignalValue::dont_care();
         const bool rd_en = dut.smem_rd_en != 0;
         got[7] = SignalValue::flag(rd_en);

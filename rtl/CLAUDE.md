@@ -64,8 +64,8 @@ rtl/synth/    Quartus flow scripts (Tcl), project templates, and the standalone
               per-primitive fit assertions
 ```
 
-A per-file map of this tree lives in `/resources/rtl_arch.md` **(planned)** — the
-peer of `perf_sim_arch.md`, same update triggers.
+A per-file map of this tree lives in [/resources/rtl_arch.md](/resources/rtl_arch.md) —
+the peer of `perf_sim_arch.md`, same update triggers.
 
 ## Rules
 
@@ -216,7 +216,7 @@ boundary's `timing_discipline.md` refactor before capturing it.
 | Change type | Required doc updates |
 |-------------|---------------------|
 | New/changed RTL module with architectural behavior or interface | `gpu_architectural_spec.md` (in place, as at root) |
-| RTL file added, removed, renamed, or responsibilities changed | `/resources/rtl_arch.md` **(planned — until it exists, note the obligation in the commit message)** |
+| RTL file added, removed, renamed, or responsibilities changed | `/resources/rtl_arch.md` |
 | Wrapper in `rtl/prim/` added, resized, or re-mapped | `fpga_resource_budget.md` (estimate → fit-confirmed) |
 | Intentional cycle-level divergence from the timing model | Flag to user first; then spec, and `timing_reference_traces.md` if the reference trace was the thing that was wrong |
 | A **(planned)** tool or harness piece lands | Remove its tag here; root `AGENTS.md` Key References if it ships a new doc |
