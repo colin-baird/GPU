@@ -19,9 +19,8 @@
 // `compute_needs_smem_request()` — over real workloads. Equality here is
 // therefore the sim-mirror claim proved at the wire level over the whole
 // captured corpus: the same request level on the same cycles, the same grant
-// edges, and the same aligned bank-row address on every fill cycle, including
-// the reuse hits the workloads actually produce. Nothing about the order or the
-// length of a fill is inferred; it is compared.
+// edges, and the same aligned bank-row address on every fill cycle. Nothing
+// about the order or the length of a fill is inferred; it is compared.
 //
 // WHAT THE CAPTURE DOES NOT RECORD, AND HOW IT IS RECONSTRUCTED.
 //   * `smem_port_busy_q` is a SharedMemoryUnit input the trace has no field
@@ -76,7 +75,6 @@ struct SimConfigDefaults {
     static unsigned pair_slots() {
         return gpu_sim::SimConfig{}.tensor_stage_pair_slots;
     }
-    static bool a_reuse() { return gpu_sim::SimConfig{}.tensor_stage_a_reuse; }
 };
 
 uint32_t op_code(TraceOpType type) {
@@ -365,36 +363,21 @@ int main(int argc, char** argv) {
 
     // ---- slot allocation, derived rather than sampled -----------------------
     //
-    // The unit allocates the pair slot round-robin on every fill and the
-    // activation store on its OWN round-robin, which advances only on a fill
-    // that actually fetches A (never on a reuse hit) — the header's rule, and
-    // the whole reason a reuse hit costs the B phase alone. Deriving it here
-    // rather than sampling str_w_slot makes it an EXPECTATION: the tile-row
-    // oracle below reads the slot this says, so a unit that allocated
-    // differently returns another op's tile, and the take-cycle cross-check
-    // catches it directly.
+    // The unit allocates ONE pair slot round-robin on every fill; both stores
+    // of that slot are written by the same fill. Deriving it here rather than
+    // sampling str_w_slot makes it an EXPECTATION: the tile-row oracle below
+    // reads the slot this says, so a unit that allocated differently returns
+    // another op's tile, and the take-cycle cross-check catches it directly.
     const unsigned slots = SimConfigDefaults::pair_slots();
     std::vector<unsigned> w_slot_of(driven.size(), 0);
     std::vector<unsigned> a_slot_of(driven.size(), 0);
     {
-        unsigned w_alloc = 0;
-        unsigned a_alloc = 0;
-        unsigned a_resident_slot = 0;
-        uint32_t a_resident_base = 0;
-        bool a_resident_valid = false;
+        unsigned alloc = 0;
         for (size_t i = 0; i < driven.size(); i++) {
             if (driven[i].type != TraceOpType::TMMA) continue;
-            const bool reuse = SimConfigDefaults::a_reuse() && a_resident_valid &&
-                               a_resident_base == driven[i].a_base;
-            w_slot_of[i] = w_alloc;
-            a_slot_of[i] = reuse ? a_resident_slot : a_alloc;
-            w_alloc = (w_alloc + 1u) % slots;
-            if (!reuse) {
-                a_resident_slot = a_alloc;
-                a_alloc = (a_alloc + 1u) % slots;
-            }
-            a_resident_base = driven[i].a_base;
-            a_resident_valid = true;
+            w_slot_of[i] = alloc;
+            a_slot_of[i] = alloc;
+            alloc = (alloc + 1u) % slots;
         }
     }
 

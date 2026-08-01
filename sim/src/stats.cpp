@@ -177,9 +177,7 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         }
     }
     out << "Stage fills:               " << tensor_stage_fills
-        << " (fetch cyc. " << tensor_stage_fetch_cycles
-        << ", A-reuse hit " << tensor_stage_a_reuse_hits
-        << " / miss " << tensor_stage_a_reuse_misses << ")\n";
+        << " (fetch cyc. " << tensor_stage_fetch_cycles << ")\n";
     out << "Stage start-stall cycles:  " << tensor_stage_start_stall_cycles << "\n";
     out << "Stream contract violations:" << tensor_stream_contract_violations
         << " (align " << tensor_stream_align_violations
@@ -359,10 +357,6 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "],\n";
     out << "  \"tensor_stage_fills\": " << tensor_stage_fills << ",\n";
     out << "  \"tensor_stage_fetch_cycles\": " << tensor_stage_fetch_cycles << ",\n";
-    out << "  \"tensor_stage_a_reuse_hits\": "
-        << tensor_stage_a_reuse_hits << ",\n";
-    out << "  \"tensor_stage_a_reuse_misses\": "
-        << tensor_stage_a_reuse_misses << ",\n";
     out << "  \"tensor_stage_start_stall_cycles\": "
         << tensor_stage_start_stall_cycles << ",\n";
     out << "  \"tensor_stream_align_violations\": "

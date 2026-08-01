@@ -1130,10 +1130,11 @@ OFF.** On real GPT-2 prefill the shadowed form cuts `twait_stall_cycles` 17%
 the matmul stages; on the standalone production shapes (`64×2304×768`,
 `64×3072×768`) `twait` falls 45–47% while totals rise 1.3–1.8%. The cause is
 measurable: keeping a second tile resident deepens orchestrator-FIFO occupancy,
-which interleaves the warps' TMMA issue more finely and drops the streamer's
-single-entry **A-tile reuse** from ~58% to ~35%, lengthening `tensor_tile_cycles`
-on a path that is already ~97% array-bound. Use the idiom when the epilog is
-long *and* the array has slack; do not assume it is free.
+which interleaves the warps' TMMA issue more finely and lengthens
+`tensor_tile_cycles` on a path that is already ~97% array-bound. Use the idiom
+when the epilog is long *and* the array has slack; do not assume it is free.
+(These numbers predate the removal of the streamer's activation-refetch skip;
+the A/B is due a re-measure.)
 
 ### 2c. Warp specialization: one steering warp, an epilog fleet
 
@@ -1188,15 +1189,15 @@ built, and the scheduler's FIFO occupancy gate paces its issue for free.
 warps interleaving in the shared orchestrator FIFO, no warp can control what
 lands adjacent to its own ops. One issuer can: this kernel reorders its `TMMA`
 stream **A-tile-major** — for each activation tile, all four N-blocks back to
-back — so the streamer's single-entry A-tile buffer (spec §4.6.1) hits on 7 of
-every 8 ops. Measured `tensor_stage_a_reuse_hits/(hits+misses)`: 57.9% → 87.5%,
-with `tensor_stage_fetch_cycles` down 21%. Watch `Stats::tensor_outstanding_peak`
-when you do this — one warp carrying a whole tile's ops sits at the
-`tensor_fifo_depth` cap continuously.
+back. The hardware gives no fill-length reward for it (every staging fill
+fetches both operand tiles, spec §4.6.1), so treat it as a regularity choice
+for the issuer's own address and staging stream, not a cache-hit lever. Watch
+`Stats::tensor_outstanding_peak` when you do this — one warp carrying a whole
+tile's ops sits at the `tensor_fifo_depth` cap continuously.
 
 **Measured (2026-07-26), classic `int32` epilog, `MM_FUSE=0`.** Structurally
-everything moves the right way (A-reuse 57.9→87.5%, `twait_stall_cycles` −90%,
-issued instructions −49%, `tensor_fifo_full_stall_cycles` −83%), but total
+everything moves the right way (`twait_stall_cycles` −90%, issued instructions
+−49%, `tensor_fifo_full_stall_cycles` −83%), but total
 cycles rise **2.2–7.6%** at the default 17-cycle memory latency: an unfused
 epilog is so short that the data-parallel form already runs ~97% array-bound,
 so there is no epilog window to recover and the new per-tile serialization

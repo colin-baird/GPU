@@ -1,21 +1,19 @@
 // tensor_stage — the tensor orchestrator's operand staging buffer and SMEM
 // streamer (spec §4.6.1, §5.7). It owns the tile-pair slots, the fill
 // scheduler and its address generator, the SMEM read-port ownership request,
-// the A-operand reuse compare, the TMEMLD burst bypass, the start gate, and
-// the array-facing read-out, with the §2.2 intra-tile XOR row swizzle undone
-// on the fill write path so the buffer is logical-indexed.
+// the TMEMLD burst bypass, the start gate, and the array-facing read-out, with
+// the §2.2 intra-tile XOR row swizzle undone on the fill write path so the
+// buffer is logical-indexed.
 //
 // Sim mirror: TensorUnit (sim/src/timing/tensor_unit.cpp). Field for field —
 //   compute_stage_fill_startable()  -> fill_startable
-//   compute_stage_fetch_cycles()    -> fill_last_idx + 1 (FETCH_PER_TILE per
-//                                      tile; the A phase skipped on reuse)
+//   compute_stage_fetch_cycles()    -> FILL_READS (both tiles, every fill)
 //   compute_tile_fetches()          -> FETCH_PER_TILE (fixed by the operand
 //                                      rule; see "Fixed-length fill" below)
 //   fill_read_at()                  -> fill_addr, the per-cycle bank-row read
 //   compute_stage_slots_in_use()    -> slots_in_use / slot_busy_q
 //   compute_needs_smem_request()    -> needs_smem / smem_req
 //   FillEntry::ready_cycle          -> slot_ready_q
-//   buffered_a_                     -> a_res_valid_q / a_res_base_q
 //   tensor_tile_row_addr() (isa.h)  -> xbar_chunk, the fill-write crossbar
 //
 // The mirror is exact in structure and offset by one cycle in the fill: the
@@ -49,19 +47,17 @@
 //
 // Deciding that a fill starts — is there an op at the arrival head, is the
 // previous fill retired, is a slot free, is a TMEMLD burst still owed, is the
-// read-port grant committed, does the activation tile hit the reuse compare,
-// which slot does it land in — is a wide cone rooted in tensor_cmd_fe's head
-// flops. ACTING on that decision drives the scratchpad address port and loads
-// the read-out select. Both in one cycle does
+// read-port grant committed, which slot does it land in — is a wide cone
+// rooted in tensor_cmd_fe's head flops. ACTING on that decision drives the
+// scratchpad address port and loads the read-out select. Both in one cycle does
 // not fit 6.667 ns under cluster placement: the decision cone plus the
 // sequencer's candidate mux into the SELECT flops was the dominant violating
 // family of the cluster fit. So the two are split by a flop.
 //
 //   cycle k    (DECIDE)  admit the op — seq_take, the admit-queue push, the
 //                        TMEMLD block, the slot claim, the round-robin
-//                        advance, the A-residency capture, and the whole fill
-//                        descriptor (slots, reuse flag, both bases) — and set
-//                        fill_go_q. No scratchpad read.
+//                        advance, and the whole fill descriptor (slot, both
+//                        bases) — and set fill_go_q. No scratchpad read.
 //   cycle k+1  (ACT)     the fill's FIRST read. Its address comes from the
 //                        registered descriptor alone (a first read is always
 //                        the weight tile's low bank row), and so does the
@@ -90,17 +86,23 @@
 // TMEMLD burst base to a bank-row multiple, so a 256 B tile is ALWAYS exactly
 // FETCH_PER_TILE = 2 aligned bank-row reads — the whole point of keeping C1 is
 // that the fill length never varies and the address generator is a fixed-count
-// walk. A fill therefore presents exactly one aligned bank-row read per cycle,
-// on consecutive cycles from the cycle after its decision, in the pinned order:
+// walk. EVERY fill fetches BOTH tiles: exactly FILL_READS = 2*FETCH_PER_TILE
+// aligned bank-row reads, one per cycle, on consecutive cycles from the cycle
+// after its decision, in the pinned order:
 //
 //   phase B — the weight tile's bank rows, ascending from
 //             floor(b_base / ROW_BYTES) * ROW_BYTES
 //   phase A — the activation tile's bank rows, ascending, same rule
 //
-// On an A-reuse hit the A phase is skipped ENTIRELY: a reuse fill *is* the B
-// phase alone and ends when B's last row retires. The read presented on fill
-// cycle k is thus fully determined by k, the two bases and the reuse flag —
-// exactly what fill_read_at() computes in the timing model.
+// The read presented on fill cycle k is thus fully determined by k and the two
+// bases — exactly what fill_read_at() computes in the timing model. There is no
+// residency compare and no shortened fill: an incoming TMMA whose activation
+// base equals the previous one's refetches it like any other. Skipping that
+// refetch would mean caching CONTENT under an ADDRESS match, which nothing in
+// the machine invalidates — not an SMEM write, not a barrier, not a launch
+// boundary — so its correctness would rest on a software convention the
+// hardware cannot check. Reuse worth having is weight-side reuse in the
+// (weight-stationary) array, expressed as an ISA-visible contract.
 //
 // ---------------------------------------------------------------------
 // THE SMEM READ PIPELINE, AND WHY THE READ-OUT MARGINS HOLD
@@ -119,7 +121,7 @@
 //   cycle k+2  : the bank row is readable out of the flop array
 //
 // slot_ready_q — the start gate — asserts the cycle after the fill's last read,
-// which the decide/act split places at DECIDE + fetch_cycles + 1. The array
+// which the decide/act split places at DECIDE + FILL_READS + 1. The array
 // consumes rows in the SAME order the fill fetched them and at 1 row/cycle,
 // while a fill delivers CH_PER_FILL = 8 rows per cycle, so consumption can
 // never overtake the fill.
@@ -134,41 +136,34 @@
 // row) is read at F+g+1, is on smem_rd_data_q ALONE during F+g+2, and is in the
 // flop array from F+g+3. The earliest start S is what the lookahead permits:
 // str_ready_next3 first asserts on the fill read whose index is
-// fill_last_idx - (TENSOR_RD_LEAD - 1), clamped at 0, and S is TENSOR_RD_LEAD
-// cycles after that.
+// FILL_READS - TENSOR_RD_LEAD, clamped at 0, and S is TENSOR_RD_LEAD cycles
+// after that — so S = F + FILL_READS + 1 whenever the clamp is inactive.
 //
-//   cold fill (n = 4; lookahead from F+2, so S = F+5)
+//   fill (FILL_READS = 4; lookahead from F+2, so S = F+5)
 //     B lo  bus F+2  flops F+3  first mux S-1  = F+4   flops (margin 1)
 //     B hi  bus F+3  flops F+4  first mux S+7  = F+12  flops
 //     A lo  bus F+4  flops F+5  first mux S    = F+5   flops (margin 0, exact)
 //     A hi  bus F+5  flops F+6  first mux S+8  = F+13  flops
-//   reuse fill (n = 2; lookahead from F+1, so S = F+4)
-//     B lo  bus F+2  flops F+3  first mux S-1  = F+3   flops (margin 0, exact)
-//     B hi  bus F+3  flops F+4  first mux S+7  = F+11  flops
-//     (A is resident from the previous fill)
 //
 // EVERY WINDOW IS A FLOP READ, so THERE IS NO READ-DURING-WRITE BYPASS. The
 // buffer is the only source the read-out muxes; the SMEM return bus is not
 // wired into it.
 //
-// The reason is the read-out depth, and the two families show it from opposite
-// sides. A MUX cycle is pinned to the array beat, so making the read-out deeper
-// moves the INDEX earlier and leaves the MUX where it was; the lookahead that
-// must cover the extra depth, though, cannot reach back past the fill's first
-// read, so a reuse fill's start is pushed one cycle LATER instead. The fill
-// walk stays put while the beats that read it move away from it — in the full
-// fill by holding still (A lo, margin 0) and in the reuse fill by sliding one
-// cycle out of the bus-only cycle it used to land on (B lo, margin 0). At
-// read-out depth 2 that reuse B-lo beat WAS the bypass, and it was the only
-// window that ever reached it.
+// A MUX cycle is pinned to the array beat, so making the read-out deeper moves
+// the INDEX earlier and leaves the MUX where it was — the fill walk and the
+// beats that read it hold their relative positions, and the A-low beat is the
+// one that sits flush against its own fill read (margin 0). It is the fill's
+// LENGTH, not the read-out depth, that sets these margins: A lo is read
+// FETCH_PER_TILE cycles before the fill ends and muxed at S, so its margin is
+// FETCH_PER_TILE - 2.
 //
-// Two margins being exactly 0 is why this is not left as a comment: the
-// arithmetic above is re-derived from the elaborated parameters and enforced by
-// an elaboration-time guard (see the read-out window guard, below), which fails
-// the build rather than silently reading a stale flop if any of FETCH_PER_TILE,
-// CH_PER_FILL, the fill walk or TENSOR_RD_LEAD ever moves a beat back onto the
-// bus-only cycle. Restoring forwarding is then a deliberate act with a
-// diagnostic pointing at it, not an omission discovered in silicon.
+// A margin of exactly 0 is why this is not left as a comment: the arithmetic
+// above is re-derived from the elaborated parameters and enforced by an
+// elaboration-time guard (see the read-out window guard, below), which fails
+// the build rather than silently reading a stale flop if FETCH_PER_TILE, the
+// fill walk or TENSOR_RD_LEAD ever moves a beat back onto the bus-only cycle.
+// Restoring forwarding is then a deliberate act with a diagnostic pointing at
+// it, not an omission discovered in silicon.
 //
 // ---------------------------------------------------------------------
 // THE READ-OUT IS THREE STAGES, AND THE INDEX PORT REGISTERS ON ARRIVAL
@@ -214,20 +209,17 @@
 // pipeline-earliest term the sequencer ANDs with it is a countdown it already
 // knows arbitrarily far ahead, so the lookahead is complete.
 //
-// THE LOOKAHEAD BOTTOMS OUT AT THE FILL'S FIRST READ, and that bound — not the
-// read-out depth — is what fixes a reuse fill's start. A fill of n reads is
-// resident at F+n+1, so a lookahead of TENSOR_RD_LEAD wants to assert at
-// F+n+1-TENSOR_RD_LEAD, i.e. from read index n-TENSOR_RD_LEAD. For a REUSE
-// fill (n = 2) that index is negative: the cycle it names is the DECIDE cycle
-// F, and asserting there would carry the admission cone into the sequencer's
-// start decision and back into the SELECT flops — the exact path the decide/act
-// split exists to cut. So the index clamps at 0, the lookahead asserts from the
-// fill's first read F+1, and a reuse-bound tile starts at F+4 rather than the
-// F+3 its residency alone would allow. That one cycle is the cost of the
-// registered index leg and it falls only on a start that is BOTH residency-
-// bound and behind its own reuse fill; order-bound starts — the steady-state
-// DIM-cycle cadence — are untouched, because the sequencer's countdowns lead by
-// the same amount they are read early by.
+// THE LOOKAHEAD BOTTOMS OUT AT THE FILL'S FIRST READ. A fill of FILL_READS
+// reads is resident at F+FILL_READS+1, so a lookahead of TENSOR_RD_LEAD wants
+// to assert at F+FILL_READS+1-TENSOR_RD_LEAD, i.e. from read index
+// FILL_READS-TENSOR_RD_LEAD. Index -1 would name the DECIDE cycle F, and
+// asserting there would carry the admission cone into the sequencer's start
+// decision and back into the SELECT flops — the exact path the decide/act split
+// exists to cut. So the index CLAMPS AT 0: a fill shorter than the lead is
+// announced from its first read F+1 and never from F, at the cost of one cycle
+// on a residency-bound start. At the shipped geometry FILL_READS = 4 exceeds
+// TENSOR_RD_LEAD = 3, so the clamp is inactive and no start pays that cycle;
+// the clamp is the guard for a geometry where it would not be.
 //
 // The two read ports are specialized — the W port reads weight tiles only and
 // the A port activation tiles only — because that is all the sequencer needs
@@ -275,31 +267,19 @@
 // split. No copy is kept for the read side, which reads no key at all.
 //
 // ---------------------------------------------------------------------
-// SLOTS, AND WHY THE ACTIVATION STORE IS ALLOCATED SEPARATELY
+// SLOTS
 //
 // Capacity accounting is the spec's: SLOTS tile-PAIR slots, one claimed on the
 // cycle its fill is decided and held until its operand stream ends (S + DIM),
 // and a fill for a TMMA may not be decided while all of them are held. That
-// count — slot_busy_q,
-// allocated round-robin on the weight (pair) pointer — is compute_stage_slots_
-// in_use() exactly.
+// count — slot_busy_q, allocated round-robin on w_alloc_q — is
+// compute_stage_slots_in_use() exactly.
 //
-// Inside the array the activation store is allocated on its OWN round-robin
-// pointer, which advances only on a fill that actually fetches A (never on a
-// reuse hit). This is what makes an A-reuse hit cost the B phase alone with no
-// data movement: the reusing op simply reads the activation store the previous
-// fill wrote. The alternative — copying 2 Kb from one slot to the next — would
-// need a second 1,024-bit write source on every activation half.
-//
-// It is safe without any extra interlock, which the pair-slot rule already
-// buys. Number the fills that fetch A (the "cold" fills) in order. Activation
-// store `a` written by cold fill C1 is next written by C2, the SLOTS-th cold
-// fill after it. Its readers are C1 and every reuse op up to (not including)
-// the next cold fill C1', so its last reader is the TMMA immediately before
-// C1'. Counting in TMMAs, index(C2) >= index(C1') + SLOTS - 1, hence
-// index(C2) - SLOTS >= index(C1') - 1 = index(last reader); and the pair-slot
-// rule says C2's fill cannot start until TMMA index(C2) - SLOTS has finished
-// streaming. C2 therefore writes strictly after the last reader's last read.
+// The weight store and the activation store of a slot are allocated TOGETHER,
+// off that one pointer: every fill fetches both tiles, so there is nothing for
+// a second pointer to track. str_a_slot is kept as a distinct port because the
+// two read ports are independently addressed (see the read-out section); its
+// value is the pair slot.
 //
 // ---------------------------------------------------------------------
 // THE ADMIT VIEW (upstream tensor_cmd_fe, downstream stream sequencer)
@@ -334,12 +314,12 @@
 //
 // ADMIT_DEPTH sizing. The timing model's filled_ prefix is unbounded, so a
 // queue that is too shallow would delay a fill the model runs early. It cannot
-// change any start cycle once ADMIT_DEPTH >= 2*FETCH_PER_TILE + 2: when the
-// queue is full and its head starts at T, the op admitted in its place decides
-// its fill at T+1, reads from T+2 and is resident at T+2+2*FETCH_PER_TILE,
-// while the ADMIT_DEPTH-1 ops still ahead of it occupy that many distinct start
-// cycles, so it cannot start before T+ADMIT_DEPTH anyway. The default 8 carries
-// margin over the required 6.
+// change any start cycle once ADMIT_DEPTH >= FILL_READS + 2: when the queue is
+// full and its head starts at T, the op admitted in its place decides its fill
+// at T+1, reads from T+2 and is resident at T+2+FILL_READS, while the
+// ADMIT_DEPTH-1 ops still ahead of it occupy that many distinct start cycles,
+// so it cannot start before T+ADMIT_DEPTH anyway. The default 8 carries margin
+// over the required 6.
 //
 // tensor_cmd_fe's INFLIGHT_DEPTH bounds taken-but-not-completed ops and must
 // therefore be at least ADMIT_DEPTH plus the started-but-not-completed
@@ -362,7 +342,8 @@
 // and including its burst cycle), a fill staged or in progress, or a fill that
 // could be decided this cycle but for the grant. The grant is held for the few
 // cycles of a fill or a burst and released between; the FILL window, not the
-// tile period, is the ownership window.
+// tile period, is the ownership window — FILL_READS = 4 read-port cycles per
+// tile out of the steady state's DIM = 16.
 //
 // The three clauses tile the whole decide-through-last-read window with no
 // hole, which is what makes the grant safe to read under: the decide cycle is
@@ -448,10 +429,7 @@ module tensor_stage #(
     // Scratchpad banks: spec §5.7's shared_mem_banks.
     parameter int unsigned BANKS       = tensor_pkg::SMEM_BANKS,
     // Admitted-but-not-started capacity (see the header's sizing note).
-    parameter int unsigned ADMIT_DEPTH = 8,
-    // A-operand reuse: spec §4.6.1's tensor_stage_a_reuse. 0 disables the
-    // compare, so every fill fetches both tiles.
-    parameter int unsigned A_REUSE     = 1
+    parameter int unsigned ADMIT_DEPTH = 8
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
@@ -559,46 +537,41 @@ module tensor_stage #(
     localparam int CH_PER_FILL = ROW_BYTES / DIM;         // 8 tile rows/fetch
     localparam int SUB_W       = $clog2(CH_PER_FILL);     // 3
     localparam int FETCH_PER_TILE = (DIM * DIM) / ROW_BYTES;  // 2
+    // Every fill fetches both tiles, so its length is a compile-time constant.
+    localparam int FILL_READS  = 2 * FETCH_PER_TILE;      // 4
     localparam int HALF_W      = $clog2(FETCH_PER_TILE);  // 1
     localparam int IDX_W       = HALF_W + 1;              // 2: fill read index
     localparam int SWZ_W       = 3;                       // §2.2 key width
     localparam int SWZ_SH      = 8;                       // T = (base >> 8) & 7
     localparam int CNT_W       = $clog2(SLOTS + 1);
     localparam int STRM_W      = $clog2(DIM);
-    localparam int ENTRY_W     = CMD_W + 2 * SLOT_W + 1;
+    localparam int ENTRY_W     = CMD_W + SLOT_W + 1;
 
     // Sized constants are formed through an int localparam and a part-select:
     // a bare `(SLOTS - 1)` is a 32-bit expression and truncating it silently is
     // exactly the width sloppiness the lint gate exists to catch.
-    localparam int SLOT_LAST_I = SLOTS - 1;
-    localparam int IDX_LAST_R_I = FETCH_PER_TILE - 1;
-    localparam int IDX_LAST_F_I = 2 * FETCH_PER_TILE - 1;
+    localparam int SLOT_LAST_I  = SLOTS - 1;
+    localparam int IDX_LAST_I   = FILL_READS - 1;
     localparam int STRM_LAST_I  = DIM - 1;
 
     // The lookahead index: the fill read from which the slot is resident within
-    // RD_LEAD cycles. A fill of n reads is resident at DECIDE + n + 1 and its
-    // read index k runs at DECIDE + 1 + k, so the condition is
-    // k >= n - RD_LEAD = fill_last_idx - (RD_LEAD - 1). It CLAMPS AT 0 rather
-    // than reaching further back: index -1 names the DECIDE cycle, and
-    // asserting there would put the admission cone back inside the sequencer's
-    // start decision (the header's THE LOOKAHEAD BOTTOMS OUT AT THE FILL'S
-    // FIRST READ). The clamp also subsumes the degenerate single-read fill.
+    // RD_LEAD cycles. A fill is resident at DECIDE + FILL_READS + 1 and its read
+    // index k runs at DECIDE + 1 + k, so the condition is
+    // k >= FILL_READS - RD_LEAD. It CLAMPS AT 0 rather than reaching further
+    // back: index -1 names the DECIDE cycle, and asserting there would put the
+    // admission cone back inside the sequencer's start decision (the header's
+    // THE LOOKAHEAD BOTTOMS OUT AT THE FILL'S FIRST READ).
     localparam int RD_LEAD      = tensor_pkg::TENSOR_RD_LEAD;
-    localparam int LEAD_BACK_I  = RD_LEAD - 1;
-    localparam int LEAD_IDX_R_I = (IDX_LAST_R_I > LEAD_BACK_I)
-                                ? (IDX_LAST_R_I - LEAD_BACK_I) : 0;
-    localparam int LEAD_IDX_F_I = (IDX_LAST_F_I > LEAD_BACK_I)
-                                ? (IDX_LAST_F_I - LEAD_BACK_I) : 0;
+    localparam int LEAD_IDX_I   = (FILL_READS > RD_LEAD)
+                                ? (FILL_READS - RD_LEAD) : 0;
 
     localparam logic [SLOT_W-1:0] SLOT_ONE  = {{(SLOT_W-1){1'b0}}, 1'b1};
     localparam logic [SLOT_W-1:0] SLOT_LAST = SLOT_LAST_I[SLOT_W-1:0];
     localparam logic [CNT_W-1:0]  CNT_ONE   = {{(CNT_W-1){1'b0}}, 1'b1};
     localparam logic [CNT_W-1:0]  CNT_SLOTS = SLOTS[CNT_W-1:0];
     localparam logic [IDX_W-1:0]  IDX_ONE   = {{(IDX_W-1){1'b0}}, 1'b1};
-    localparam logic [IDX_W-1:0]  IDX_LAST_REUSE = IDX_LAST_R_I[IDX_W-1:0];
-    localparam logic [IDX_W-1:0]  IDX_LAST_FULL  = IDX_LAST_F_I[IDX_W-1:0];
-    localparam logic [IDX_W-1:0]  LEAD_IDX_REUSE = LEAD_IDX_R_I[IDX_W-1:0];
-    localparam logic [IDX_W-1:0]  LEAD_IDX_FULL  = LEAD_IDX_F_I[IDX_W-1:0];
+    localparam logic [IDX_W-1:0]  IDX_LAST  = IDX_LAST_I[IDX_W-1:0];
+    localparam logic [IDX_W-1:0]  LEAD_IDX  = LEAD_IDX_I[IDX_W-1:0];
     localparam logic [STRM_W-1:0] STRM_ONE  = {{(STRM_W-1){1'b0}}, 1'b1};
     localparam logic [STRM_W-1:0] STRM_LAST = STRM_LAST_I[STRM_W-1:0];
 
@@ -630,8 +603,9 @@ module tensor_stage #(
     logic [SLOTS-1:0]  slot_ready_q;      // operands resident (the start gate)
     logic [SLOTS-1:0]  slot_streaming_q;
     logic [STRM_W-1:0] stream_cnt_q [SLOTS];
+    // One round-robin pointer for the whole tile PAIR: the weight store and the
+    // activation store of a slot are always filled together.
     logic [SLOT_W-1:0] w_alloc_q;
-    logic [SLOT_W-1:0] a_alloc_q;
 
     logic [CNT_W-1:0] slots_in_use;
     always_comb begin
@@ -643,22 +617,10 @@ module tensor_stage #(
         end
     end
 
-    // ---- resident activation tile (the A-reuse compare) --------------------
-    logic              a_res_valid_q;
-    logic [ADDR_W-1:0] a_res_base_q;
-    logic [SLOT_W-1:0] a_res_slot_q;
-
     logic is_tmma;
     logic is_tmemld;
     assign is_tmma   = (seq_cmd_q.op == tensor_pkg::TENSOR_OP_TMMA);
     assign is_tmemld = (seq_cmd_q.op == tensor_pkg::TENSOR_OP_TMEMLD);
-
-    logic a_hit;
-    assign a_hit = (A_REUSE != 0) && a_res_valid_q &&
-                   (a_res_base_q == seq_cmd_q.a_base);
-
-    logic [SLOT_W-1:0] new_a_slot;
-    assign new_a_slot = a_hit ? a_res_slot_q : a_alloc_q;
 
     // ---- admit queue -------------------------------------------------------
     logic               aq_head_valid_q;
@@ -666,21 +628,17 @@ module tensor_stage #(
     logic               aq_full_q;
 
     tensor_pkg::tensor_cmd_t aq_cmd;
-    logic [SLOT_W-1:0]       aq_w_slot;
-    logic [SLOT_W-1:0]       aq_a_slot;
+    logic [SLOT_W-1:0]       aq_slot;
     logic                    aq_uses_slot;
     assign aq_cmd       = aq_head_data_q[CMD_W-1:0];
-    assign aq_w_slot    = aq_head_data_q[CMD_W +: SLOT_W];
-    assign aq_a_slot    = aq_head_data_q[CMD_W+SLOT_W +: SLOT_W];
-    assign aq_uses_slot = aq_head_data_q[CMD_W+2*SLOT_W];
+    assign aq_slot      = aq_head_data_q[CMD_W +: SLOT_W];
+    assign aq_uses_slot = aq_head_data_q[CMD_W+SLOT_W];
 
     // ---- fill state --------------------------------------------------------
     logic              fill_go_q;       // decided last cycle: the first read
     logic              fill_active_q;   // fill cycles after the first read
     logic [IDX_W-1:0]  fill_cnt_q;
-    logic [SLOT_W-1:0] fill_wslot_q;
-    logic [SLOT_W-1:0] fill_aslot_q;
-    logic              fill_reuse_q;
+    logic [SLOT_W-1:0] fill_slot_q;
     logic [ADDR_W-1:0] fill_a_base_q;
     logic [ADDR_W-1:0] fill_b_base_q;
     logic              tmemld_pending_q;
@@ -735,13 +693,15 @@ module tensor_stage #(
 
     assign str_valid     = aq_head_valid_q || admit_bypass;
     assign str_cmd       = aq_head_valid_q ? aq_cmd       : seq_cmd_q;
-    assign str_w_slot    = aq_head_valid_q ? aq_w_slot    : w_alloc_q;
-    assign str_a_slot    = aq_head_valid_q ? aq_a_slot    : new_a_slot;
+    assign str_w_slot    = aq_head_valid_q ? aq_slot      : w_alloc_q;
+    // The pair slot addresses both stores; the port stays distinct because the
+    // two read ports are independently addressed by the sequencer.
+    assign str_a_slot    = str_w_slot;
     assign str_uses_slot = aq_head_valid_q ? aq_uses_slot : is_tmma;
     assign str_ready     = !str_uses_slot || slot_ready_q[str_w_slot];
 
     logic [ENTRY_W-1:0] aq_push_data;
-    assign aq_push_data = {is_tmma, new_a_slot, w_alloc_q, seq_cmd_q};
+    assign aq_push_data = {is_tmma, w_alloc_q, seq_cmd_q};
 
     // The queue's own occupancy outputs are unused: admission is gated on
     // full_q, and nothing downstream counts admitted ops.
@@ -777,10 +737,8 @@ module tensor_stage #(
     assign fill_run    = fill_go_q || fill_active_q;
 
     logic [IDX_W-1:0]  fill_idx;
-    logic [IDX_W-1:0]  fill_last_idx;
     assign fill_idx      = fill_go_q ? '0 : fill_cnt_q;
-    assign fill_last_idx = fill_reuse_q ? IDX_LAST_REUSE : IDX_LAST_FULL;
-    assign fill_last     = fill_run && (fill_idx == fill_last_idx);
+    assign fill_last     = fill_run && (fill_idx == IDX_LAST);
 
     // Phase and half fall straight out of the read index: FETCH_PER_TILE is a
     // power of two, so index bit HALF_W selects the phase (0 = B, 1 = A) and
@@ -867,7 +825,7 @@ module tensor_stage #(
         end else if (tick_en) begin
             fill_go_q <= fill_decide;
             if (fill_go_q) begin
-                fill_active_q <= (fill_last_idx != '0);
+                fill_active_q <= (IDX_LAST != '0);
                 fill_cnt_q    <= IDX_ONE;
             end else if (fill_active_q) begin
                 fill_cnt_q <= fill_cnt_q + IDX_ONE;
@@ -894,9 +852,7 @@ module tensor_stage #(
     // fill_active_q (both reset) is set.
     always_ff @(posedge clk) begin
         if (tick_en && fill_decide) begin
-            fill_wslot_q  <= w_alloc_q;
-            fill_aslot_q  <= new_a_slot;
-            fill_reuse_q  <= a_hit;
+            fill_slot_q   <= w_alloc_q;
             fill_a_base_q <= seq_cmd_q.a_base;
             fill_b_base_q <= seq_cmd_q.b_base;
         end
@@ -938,7 +894,7 @@ module tensor_stage #(
     // tensor_cmd_fe.
     always_ff @(posedge clk) begin
         if (tick_en && fill_run) begin
-            fill_wr_slot_q <= fill_is_a ? fill_aslot_q : fill_wslot_q;
+            fill_wr_slot_q <= fill_slot_q;
             fill_wr_is_a_q <= fill_is_a;
             fill_wr_half_q <= fill_half;
             for (int unsigned i = 0; i < CH_PER_FILL; i++) begin
@@ -1014,7 +970,7 @@ module tensor_stage #(
     end
     endgenerate
 
-    // ---- slot lifetime, allocation, A residency ---------------------------
+    // ---- slot lifetime and allocation --------------------------------------
     // A slot is claimed on the cycle its fill is DECIDED and held until its
     // operand stream ends at S + DIM (the weight run is [S, S+DIM-1] and the
     // activation run
@@ -1030,8 +986,6 @@ module tensor_stage #(
             slot_ready_q     <= '0;
             slot_streaming_q <= '0;
             w_alloc_q        <= '0;
-            a_alloc_q        <= '0;
-            a_res_valid_q    <= 1'b0;
         end else if (tick_en) begin
             for (int unsigned i = 0; i < SLOTS_I; i++) begin
                 if (slot_streaming_q[i]) begin
@@ -1049,16 +1003,11 @@ module tensor_stage #(
                 slot_ready_q[w_alloc_q] <= 1'b0;
                 w_alloc_q <= (w_alloc_q == SLOT_LAST) ? '0
                                                       : (w_alloc_q + SLOT_ONE);
-                if (!a_hit) begin
-                    a_alloc_q <= (a_alloc_q == SLOT_LAST) ? '0
-                                                          : (a_alloc_q + SLOT_ONE);
-                end
-                a_res_valid_q <= 1'b1;
             end
             // The last fill read retires this cycle, so the operands are
             // resident from the next one.
             if (fill_last) begin
-                slot_ready_q[fill_wslot_q] <= 1'b1;
+                slot_ready_q[fill_slot_q] <= 1'b1;
             end
             if (str_take_fire && str_uses_slot) begin
                 slot_streaming_q[str_w_slot] <= 1'b1;
@@ -1067,28 +1016,17 @@ module tensor_stage #(
         end
     end
 
-    // no-reset: a_res_base_q / a_res_slot_q are only consumed while
-    // a_res_valid_q (reset) is set.
-    always_ff @(posedge clk) begin
-        if (tick_en && fill_decide) begin
-            a_res_base_q <= seq_cmd_q.a_base;
-            a_res_slot_q <= new_a_slot;
-        end
-    end
-
-    // str_ready THREE cycles early: from fill_lead_idx onward the fill makes
-    // its slot resident within RD_LEAD cycles. The three-cycle read-out obliges
-    // the stream sequencer to drive the weight index three cycles ahead of the
-    // array beat, so this — not str_ready — is what its start decision leads
-    // on. The index is a compile-time constant of the fill's length (see
-    // LEAD_IDX_*), clamped at 0 so a fill shorter than the lead is announced
-    // from its very first read and never from the decide cycle.
-    logic [IDX_W-1:0] fill_lead_idx;
-    assign fill_lead_idx = fill_reuse_q ? LEAD_IDX_REUSE : LEAD_IDX_FULL;
+    // str_ready THREE cycles early: from LEAD_IDX onward the fill makes its slot
+    // resident within RD_LEAD cycles. The three-cycle read-out obliges the
+    // stream sequencer to drive the weight index three cycles ahead of the array
+    // beat, so this — not str_ready — is what its start decision leads on. The
+    // index is a compile-time constant of the fixed fill length, clamped at 0 so
+    // a fill shorter than the lead would be announced from its very first read
+    // and never from the decide cycle.
     assign str_ready_next3 = str_ready
                           || (str_uses_slot && fill_run &&
-                              (fill_wslot_q == str_w_slot) &&
-                              (fill_idx >= fill_lead_idx));
+                              (fill_slot_q == str_w_slot) &&
+                              (fill_idx >= LEAD_IDX));
 
     // ---- read-out window guard (elaboration time) --------------------------
     // The read-out has NO read-during-write forwarding path, and this block is
@@ -1099,38 +1037,29 @@ module tensor_stage #(
     // Measuring everything from a fill's DECIDE cycle F: read g is presented at
     // F+1+g, its row is on smem_rd_data_q during F+2+g, and it is in the flop
     // array from F+3+g (GRD_FLOP_LAG). The earliest start is
-    // S = F + 1 + lead_idx + RD_LEAD, weight beat r muxes at S+r-1 and
+    // S = F + 1 + LEAD_IDX + RD_LEAD, weight beat r muxes at S+r-1 and
     // activation beat i at S+i, and group h of a tile is first muxed by its
     // lowest row, r = h*CH_PER_FILL. A group's margin therefore grows by
-    // CH_PER_FILL-1 per h, so h = 0 is the worst case in every family and four
+    // CH_PER_FILL-1 per h, so h = 0 is the worst case in both phases and two
     // scalar checks cover the whole table:
     //
-    //   full fill,  B lo   S_full  - 1 - 3
-    //   full fill,  A lo   S_full      - (3 + FETCH_PER_TILE)
-    //   reuse fill, B lo   S_reuse - 1 - 3
-    //   reuse fill, A lo   the A tile comes from the PREVIOUS full fill, whose
-    //                      A phase landed at F_prev+3+FETCH_PER_TILE while this
-    //                      fill cannot be decided before F_prev+2*FETCH_PER_TILE
+    //   B lo   read at F+1, muxed at S-1   margin S - 1 - GRD_FLOP_LAG
+    //   A lo   read at F+1+FETCH_PER_TILE, muxed at S
+    //                                      margin S - (GRD_FLOP_LAG +
+    //                                                  FETCH_PER_TILE)
     //
-    // A negative minimum means some beat needs the bypass. All four are >= 0 at
-    // the shipped geometry, two of them exactly 0 — which is why this is a
-    // guard and not a comment.
+    // A negative minimum means some beat needs the bypass. Both are >= 0 at the
+    // shipped geometry and the A-low margin is exactly 0 — which is why this is
+    // a guard and not a comment. Note it is the fill LENGTH that carries the
+    // margin: with the lookahead clamp inactive, S = F + FILL_READS + 1 and the
+    // A-low margin reduces to FETCH_PER_TILE - 2.
     localparam int GRD_FLOP_LAG = 3;
-    localparam int GRD_S_FULL   = 1 + LEAD_IDX_F_I + RD_LEAD;
-    localparam int GRD_S_REUSE  = 1 + LEAD_IDX_R_I + RD_LEAD;
+    localparam int GRD_S        = 1 + LEAD_IDX_I + RD_LEAD;
 
-    localparam int GRD_M_FULL_B  = GRD_S_FULL - 1 - GRD_FLOP_LAG;
-    localparam int GRD_M_FULL_A  = GRD_S_FULL - (GRD_FLOP_LAG + FETCH_PER_TILE);
-    localparam int GRD_M_REUSE_B = GRD_S_REUSE - 1 - GRD_FLOP_LAG;
-    localparam int GRD_M_REUSE_A = (2 * FETCH_PER_TILE + GRD_S_REUSE)
-                                 - (GRD_FLOP_LAG + FETCH_PER_TILE);
+    localparam int GRD_M_B     = GRD_S - 1 - GRD_FLOP_LAG;
+    localparam int GRD_M_A     = GRD_S - (GRD_FLOP_LAG + FETCH_PER_TILE);
 
-    localparam int GRD_M_FULL  = (GRD_M_FULL_B  < GRD_M_FULL_A)
-                               ?  GRD_M_FULL_B  :  GRD_M_FULL_A;
-    localparam int GRD_M_REUSE = (GRD_M_REUSE_B < GRD_M_REUSE_A)
-                               ?  GRD_M_REUSE_B :  GRD_M_REUSE_A;
-    localparam int GRD_MARGIN  = (GRD_M_FULL < GRD_M_REUSE)
-                               ?  GRD_M_FULL :  GRD_M_REUSE;
+    localparam int GRD_MARGIN  = (GRD_M_B < GRD_M_A) ? GRD_M_B : GRD_M_A;
 
     // The static assert is an instance of a module that does not exist, so a
     // violated guard fails elaboration with the assertion's NAME as the tool

@@ -810,11 +810,11 @@ flagged.
    scratchpad: the streamer fills the buffer with "aligned bank-row reads" of
    `shared_mem_banks × 4` = 128 B, "a contiguous 256 B tile at a bank-row-aligned
    base is exactly **2** such reads", and "A and B are fetched on **separate
-   cycles**, never concurrently". This is a cold start — no activation tile is
-   resident, so the A-reuse rule does not fire — giving a **4-cycle fill**.
+   cycles**, never concurrently". Every fill fetches both tiles, giving a
+   **4-cycle fill**.
    Placing the first fetch on the cycle after the grant commits: fetches at
-   `7, 8, 9, 10`. **FLAGGED (E-b)** — §5.7's "one acquire cycle plus 2–4 fetch
-   cycles per tile" pins the window's width (5 for a cold pair) but not
+   `7, 8, 9, 10`. **FLAGGED (E-b)** — §5.7's "one acquire cycle plus the fetch
+   cycles per tile" pins the window's width (5 for a tile pair) but not
    whether the counted acquire cycle is `X` (fetches `6..9`) or `X+1`
    (fetches `7..10`); this reference takes the two-hop reading, the same hop
    count the pre-buffer revision of this scenario used for grant → stream
@@ -845,18 +845,17 @@ S = 11       weight-stream start (both operands resident)
 ```
 
 So `S = T + 8` and completion `= T + 62 = 65`. The staging buffer costs this
-scenario exactly the cold pair's **4 fetch cycles** against the pre-buffer
+scenario exactly the tile pair's **4 fetch cycles** against the pre-buffer
 chain (`S = T + 4`); no other term in the identity moves.
 The completion cycle pins the composite `accept → first fetch = 2` and
 `last fetch → S = 1`, not the internal split flags E-a and E-b argue over
 (§ Group E preamble).
 
-*Corollary (not an observable of this program).* An A-reuse hit halves the
-fill to 2 fetches (§4.6.1), which would move a cold-array op's start to
-`S = 9` and its completion to 63. A single-`TMMA` program can never hit it
-(nothing is resident at launch), and a second `TMMA` is governed by E2's
-back-to-back weight-stream cadence rather than by its own fill, so this is
-recorded as arithmetic, not as a claim.
+*Corollary (not an observable of this program).* The fill length is a
+constant of the geometry, so this offset does not vary with the operand bases:
+a second `TMMA` sharing the first's activation base costs the same 4 fetches
+(§4.6.1), and its start is governed by E2's back-to-back weight-stream cadence
+rather than by its own fill.
 
 **Observable:** the `TMMA`'s completion cycle — the cycle `tensor_mma_count`
 increments — is **65** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
@@ -1043,7 +1042,7 @@ independently measures `tensor_stream_smem_blocked_cycles == 5` for one tile
 ("SMEM releases at fill end — one tile's grant window is the fill window,
 not the stream window"), and that file's own comment decomposes the 5 exactly
 as this derivation does: "1 cycle to stage the grant (the REGISTERED acquire)
-plus 4 bank-row fetches for a cold tile pair". The agreement corroborates the
+plus 4 bank-row fetches for the tile pair". The agreement corroborates the
 fetch count and the release rule but says nothing about flag E-b, which
 shifts the window without changing its width — the absolute placement is
 pinned only by E1's completion cycle. The same file's fetch-accounting case
@@ -1755,7 +1754,7 @@ reference **fixed a choice**. Status after running the comparison:
    after the grant commits", since deleted), and the derived completion was
    **40**, which `sim/tests/test_reference_traces.cpp`'s `RefTrace E1`
    measured exactly, blind and with no adjustment. The staging buffer
-   (§4.6.1) then inserted a 4-cycle cold fill ahead of the stream and moved
+   (§4.6.1) then inserted a 4-cycle fill ahead of the stream and moved
    ownership to the fill window (§5.7), so E1/E5/E6 were **re-derived**
    against the current spec text: fill `7..10`, `S = 11`, completion
    **44**. Two later §4.6.1 constant changes then shifted that completion

@@ -313,27 +313,27 @@ TEST_CASE("SmemStreamArbitration: SMEM releases at fill end -- one tile's grant 
     REQUIRE(r.shld_retire_cycle < r.tmma_completion_cycle);
 
     // Exact window: 1 cycle to stage the grant (the REGISTERED acquire) plus
-    // 4 bank-row fetches for a cold tile pair (a 256-B tile is two 128-B
-    // aligned reads; A and B are fetched on separate cycles and no A tile is
-    // resident yet) = 5. Well under the array_dim+1 = 17-cycle stream window
-    // a direct-streaming model would charge.
+    // 4 bank-row fetches for the tile pair (a 256-B tile is two 128-B aligned
+    // reads, and A and B are fetched on separate cycles) = 5. Well under the
+    // array_dim+1 = 17-cycle stream window a direct-streaming model would
+    // charge.
     REQUIRE(r.final_tensor_stream_smem_blocked_cycles == 5);
 }
 
 // ---------------------------------------------------------------------------
 // Claim: tensor_stream_smem_blocked_cycles (spec sec 5.7/trace_and_perf_
-// counters.md: "cycles the streamer holds its SMEM ownership grant") now
-// tracks the number of BANK-ROW FETCHES the staging buffer performed, not
-// the number of streamed cycles -- and the A-operand reuse rule (spec sec
-// 4.6.1) makes a second tile against the SAME activation base cost half as
-// many fetches as one against a different base.
+// counters.md: "cycles the streamer holds its SMEM ownership grant") tracks
+// the number of BANK-ROW FETCHES the staging buffer performed, not the number
+// of streamed cycles -- and a second tile against the SAME activation base
+// costs exactly what one against a different base costs, because every fill
+// refetches both tiles (spec sec 4.6.1).
 //
 // All three programs use b_base = x0 = 0; the variants differ only in the
-// activation base register, which is x0 (=0) for the reuse case and a
+// activation base register, which is x0 (=0) for the repeated case and a
 // register preloaded with a distinct 256-B-aligned tile base otherwise.
 // ---------------------------------------------------------------------------
 TEST_CASE("SmemStreamArbitration: the grant window tracks staging fetches, and "
-          "A-operand reuse halves the second tile's fill",
+          "a repeated activation base costs a full refetch",
           "[integration][tensor][smem]") {
     auto run_prog = [](const std::vector<uint32_t>& prog) {
         TensorFixture f(1);
@@ -344,29 +344,24 @@ TEST_CASE("SmemStreamArbitration: the grant window tracks staging fetches, and "
                               f.stats);
     };
 
-    // One tile: grant handoff (1) + cold fill (2 reads for A + 2 for B) = 5.
+    // One tile: grant handoff (1) + fill (2 reads for A + 2 for B) = 5.
     auto [one_tile, one_stats] =
         run_prog({TMMA_LO(0, 0, 0), TWAIT(), ECALL()});
     CHECK(one_tile == 5);
     CHECK(one_stats.tensor_stage_fills == 1);
     CHECK(one_stats.tensor_stage_fetch_cycles == 4);
-    CHECK(one_stats.tensor_stage_a_reuse_hits == 0);
-    CHECK(one_stats.tensor_stage_a_reuse_misses == 1);
 
     // Two tiles sharing the SAME activation tile (both a_base = x0 = 0): the
-    // second fill skips the A refetch, so it costs 2 fetches, not 4, and it
-    // runs back-to-back with the first (the grant is never released between
-    // them because the second fill is startable the cycle the first ends).
-    auto [two_reuse, reuse_stats] =
+    // second fill refetches A anyway, so it costs 4 fetches, and it runs
+    // back-to-back with the first (the grant is never released between them
+    // because the second fill is startable the cycle the first ends).
+    auto [two_repeat, repeat_stats] =
         run_prog({TMMA_LO(0, 0, 0), TMMA_LO(0, 0, 1), TWAIT(), ECALL()});
-    CHECK(two_reuse == 7);
-    CHECK(reuse_stats.tensor_stage_fills == 2);
-    CHECK(reuse_stats.tensor_stage_fetch_cycles == 6);
-    CHECK(reuse_stats.tensor_stage_a_reuse_hits == 1);
-    CHECK(reuse_stats.tensor_stage_a_reuse_misses == 1);
+    CHECK(two_repeat == 9);
+    CHECK(repeat_stats.tensor_stage_fills == 2);
+    CHECK(repeat_stats.tensor_stage_fetch_cycles == 8);
 
-    // Two tiles with DISTINCT activation tiles: the second fill is a reuse
-    // miss and costs the full 4 fetches.
+    // Two tiles with DISTINCT activation tiles cost the same.
     auto [two_distinct, distinct_stats] = run_prog({
         ADDI(5, 0, 1024),           // x5 = a distinct 256-B-aligned tile base
         TMMA_LO(0, 0, 0),           // a_base = x0 = 0
@@ -376,15 +371,13 @@ TEST_CASE("SmemStreamArbitration: the grant window tracks staging fetches, and "
     });
     CHECK(distinct_stats.tensor_stage_fills == 2);
     CHECK(distinct_stats.tensor_stage_fetch_cycles == 8);
-    CHECK(distinct_stats.tensor_stage_a_reuse_hits == 0);
-    CHECK(distinct_stats.tensor_stage_a_reuse_misses == 2);
-    // Strictly more read-port ownership than the reuse case -- the direct
-    // observable consequence of the reuse rule.
-    CHECK(two_distinct > two_reuse);
+    // The load-bearing equality: read-port ownership does not depend on
+    // whether the activation base repeated.
+    CHECK(two_distinct == two_repeat);
 
     // In every case the grant window stays far below the streams' own
     // occupancy (n tiles stream for n*array_dim cycles).
-    CHECK(two_reuse < 2 * 16);
+    CHECK(two_repeat < 2 * 16);
     CHECK(two_distinct < 2 * 16);
 }
 

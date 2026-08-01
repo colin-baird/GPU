@@ -472,17 +472,17 @@ inline bool do_launch(FunctionalModel& model, SimConfig& config, const std::stri
     if (std::getenv("GPT2_STAGE_CYCLES") != nullptr) {
         // The tensor-side counters most useful for judging warp-specialization
         // work: tile = the array floor, twait = warp time parked on the
-        // completion gate, a_reuse = the streamer's single-entry
-        // activation-buffer hit rate, fifo_full = issue blocked by
+        // completion gate, fills = staging fills started and the bank-row
+        // fetch cycles they cost, fifo_full = issue blocked by
         // orchestrator-FIFO occupancy.
-        const uint64_t hits = lr.stats.tensor_stage_a_reuse_hits;
-        const uint64_t fills = hits + lr.stats.tensor_stage_a_reuse_misses;
         std::cerr << "    [stage] " << stage << ": " << lr.cycles << " cyc, "
                   << lr.stats.total_instructions_issued << " issued, tile "
                   << lr.stats.tensor_tile_cycles << ", mul_busy "
                   << lr.stats.mul_stats.busy_cycles << ", sfu_busy "
                   << lr.stats.sfu_stats.busy_cycles << ", twait "
-                  << lr.stats.twait_stall_cycles << ", a_reuse " << hits << "/" << fills
+                  << lr.stats.twait_stall_cycles << ", fills "
+                  << lr.stats.tensor_stage_fills << "/"
+                  << lr.stats.tensor_stage_fetch_cycles
                   << ", fifo_full " << lr.stats.tensor_fifo_full_stall_cycles
                   << ", peak " << lr.stats.tensor_outstanding_peak << "\n";
     }

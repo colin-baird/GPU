@@ -308,7 +308,7 @@ class SimCluster {
 public:
     explicit SimCluster()
         : unit_(DIM, FIFO_DEPTH, stats_, BANKS, /*stage_pair_slots=*/2,
-                /*stage_a_reuse=*/true, MAC_PIPE, RMW_PIPE) {}
+                MAC_PIPE, RMW_PIPE) {}
 
     // Committed queue occupancy, read at the phase a dispatcher reads it: the
     // §4.3 occupancy gate's own view.
@@ -381,7 +381,8 @@ struct Scenario {
     unsigned tmemld_pct = 0;
     unsigned tmemz_pct = 0;
     unsigned max_gap = 0;
-    unsigned a_reuse_pct = 0;
+    // Share of TMMAs whose activation base repeats the previous one's.
+    unsigned repeat_a_pct = 0;
     // Share of ops based past TMEM_ROWS, where spec §7.1 drops the write, the
     // read returns zero and the op still completes.
     unsigned clamp_pct = 0;
@@ -462,7 +463,7 @@ std::vector<Op> generate_ops(const Scenario& scenario, uint32_t seed) {
                                    0, max_row)(rng);
         };
         op.b_base = pick_base();
-        if (have_a_base && pct(rng) < scenario.a_reuse_pct) {
+        if (have_a_base && pct(rng) < scenario.repeat_a_pct) {
             op.a_base = last_a_base;
         } else {
             op.a_base = pick_base();
@@ -1076,7 +1077,7 @@ std::vector<Scenario> build_scenarios(size_t ops) {
     std::vector<Scenario> scenarios;
     const auto add = [&](const char* name, const StallStormConfig& stalls,
                          uint32_t warps, unsigned tmemld, unsigned tmemz,
-                         unsigned gap, unsigned reuse, unsigned clamp,
+                         unsigned gap, unsigned repeat_a, unsigned clamp,
                          unsigned tmemrd, const char* directed = "") {
         Scenario scenario;
         scenario.name = name;
@@ -1086,7 +1087,7 @@ std::vector<Scenario> build_scenarios(size_t ops) {
         scenario.tmemld_pct = tmemld;
         scenario.tmemz_pct = tmemz;
         scenario.max_gap = gap;
-        scenario.a_reuse_pct = reuse;
+        scenario.repeat_a_pct = repeat_a;
         scenario.clamp_pct = clamp;
         scenario.tmemrd_pct = tmemrd;
         scenario.directed = directed;

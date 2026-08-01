@@ -63,12 +63,11 @@ using fifo_tb::seed_from_env;
 using fifo_tb::soak_scale;
 
 // What a soak sweep must have REACHED for its pass to mean anything. A sweep
-// that never ran a fill, never hit the reuse compare and never froze burned
-// cycles without visiting the corners it exists for.
+// that never ran a fill, never read and never froze burned cycles without
+// visiting the corners it exists for.
 struct Coverage {
     uint64_t reads = 0;
     uint64_t fills = 0;
-    uint64_t reuse = 0;
     uint64_t frozen = 0;
     uint64_t takes = 0;
 };
@@ -80,8 +79,8 @@ struct Coverage {
 // byte(addr) = f(seed, addr). Address-keyed rather than sequence-keyed is the
 // load-bearing property: two consumers of the same address — the bytes driven
 // into the DUT and the tile a scenario computes its expectation from — agree
-// with no coordination, and an A tile reused across two TMMAs is the same tile
-// both times.
+// with no coordination, and the same A base fetched by two TMMAs yields the
+// same tile both times.
 inline uint8_t smem_byte(uint32_t seed, uint32_t address) {
     uint32_t h = address * 0x9E3779B9u + seed;
     h ^= h >> 15;
@@ -151,7 +150,6 @@ class Tb {
     const std::vector<Trace>& trace() const { return trace_; }
     uint64_t reads() const { return reads_; }
     uint64_t fill_starts() const { return fill_starts_; }
-    uint64_t reuse_fills() const { return reuse_fills_; }
     uint64_t frozen() const { return frozen_; }
 
     // The arrival head the unit sees (tensor_cmd_fe's show-ahead view): the
@@ -199,7 +197,6 @@ class Tb {
         trace_.clear();
         reads_ = 0;
         fill_starts_ = 0;
-        reuse_fills_ = 0;
         frozen_ = 0;
         last_reg_ = sample_registered();
         check_registered("reset release");
@@ -270,7 +267,6 @@ class Tb {
             want.seq_take && in.seq_valid && in.seq_cmd.op == Op::TMMA;
         if (fill_start) {
             fill_starts_++;
-            if (model_.a_reuse_hit(in)) reuse_fills_++;
         }
         if (want.smem_rd_en) reads_++;
 
@@ -444,7 +440,7 @@ class Tb {
         if (!registered_matches(last_reg_, want)) {
             FAIL("registered output mismatch at " << tag << " cycle " << cycles_
                  << " (SLOTS=" << p_.slots << " ADMIT=" << p_.admit_depth
-                 << " REUSE=" << p_.a_reuse << "): expected " << want.str()
+                << "): expected " << want.str()
                  << " w=" << row_str(want.w_rd_data, p_.dim) << " a="
                  << row_str(want.a_rd_data, p_.dim) << ", got " << last_reg_.str()
                  << " w=" << row_str(last_reg_.w_rd_data, p_.dim) << " a="
@@ -469,7 +465,7 @@ class Tb {
         if (!same) {
             FAIL("presented-output mismatch at " << tag << " cycle " << cycles_
                  << " (SLOTS=" << p_.slots << " ADMIT=" << p_.admit_depth
-                 << " REUSE=" << p_.a_reuse << "): expected " << want.str()
+                << "): expected " << want.str()
                  << " got " << got.str());
         }
     }
@@ -491,7 +487,6 @@ class Tb {
     uint64_t cycles_ = 0;
     uint64_t reads_ = 0;
     uint64_t fill_starts_ = 0;
-    uint64_t reuse_fills_ = 0;
     uint64_t frozen_ = 0;
     std::vector<Trace> trace_;
 };
@@ -603,57 +598,16 @@ void scenario_fill_read_order_cold(const Params& p) {
     }
 }
 
-// The same claim for an A-operand REUSE hit: the fill IS the B phase alone and
-// ends when B's last row retires — the A phase is absent entirely, not deferred.
-template <class Dut>
-void scenario_fill_read_order_reuse(const Params& p) {
-    Tb<Dut> tb(p, 0xF111BEEFu);
-    const uint32_t a_base = 0x0700u;
-    const uint32_t b0 = 0x0100u;
-    const uint32_t b1 = 0x0300u;
-    tb.enqueue(tmma(0, a_base, b0));
-    tb.enqueue(tmma(1, a_base, b1));  // same activation tile: the reuse hit
-
-    std::vector<unsigned> got;
-    for (int i = 0; i < 16; i++) {
-        const Comb c = tb.cycle(Stim{}, false, "reuse fill");
-        if (c.smem_rd_en) got.push_back(c.smem_rd_addr);
-    }
-
-    const unsigned rb = p.row_bytes();
-    std::vector<unsigned> want = {
-        (b0 / rb) * rb, (b0 / rb) * rb + rb,
-        (a_base / rb) * rb, (a_base / rb) * rb + rb,
-    };
-    if (p.a_reuse != 0) {
-        // The second fill is the B phase alone.
-        want.push_back((b1 / rb) * rb);
-        want.push_back((b1 / rb) * rb + rb);
-    } else {
-        // With the compare disabled every fill fetches both tiles, which is what
-        // the knob is documented to mean.
-        want.push_back((b1 / rb) * rb);
-        want.push_back((b1 / rb) * rb + rb);
-        want.push_back((a_base / rb) * rb);
-        want.push_back((a_base / rb) * rb + rb);
-    }
-    INFO("a reuse fill is the B phase alone (spec section 4.6.1)");
-    REQUIRE(got == want);
-    if (p.a_reuse != 0) {
-        REQUIRE(tb.reuse_fills() == 1u);
-    } else {
-        REQUIRE(tb.reuse_fills() == 0u);
-    }
-}
-
-// The START GATE. str_ready asserts EXACTLY at fill_start + fetch_cycles — 4
-// cold, 2 on a reuse hit — and str_ready_next3 leads it by exactly two cycles,
-// which is the lead the two-cycle read-out obliges the sequencer to take.
-// The negative space is the point: every intermediate cycle is checked.
+// The START GATE. str_ready asserts EXACTLY at fill_start + fetch_cycles, and
+// str_ready_next3 leads it by exactly two cycles, which is the lead the
+// two-cycle read-out obliges the sequencer to take. The negative space is the
+// point: every intermediate cycle is checked. The second arm re-runs the claim
+// on a fill BEHIND another fill, where the same activation base was just
+// fetched — which costs a full refetch like any other fill.
 template <class Dut>
 void scenario_start_gate(const Params& p) {
     for (int arm = 0; arm < 2; arm++) {
-        const bool reuse_arm = arm == 1;
+        const bool second_fill_arm = arm == 1;
         Tb<Dut> tb(p, 0x57A47E00u + static_cast<uint32_t>(arm));
         const uint32_t a_base = 0x0900u;
         tb.enqueue(tmma(0, a_base, 0x0400u));
@@ -665,10 +619,10 @@ void scenario_start_gate(const Params& p) {
         }
         REQUIRE(guard < 16);
         uint64_t start = tb.cycles() - 1;
-        unsigned len = 2u * p.fetch_per_tile();
+        const unsigned len = 2u * p.fetch_per_tile();
 
-        if (reuse_arm) {
-            // Hand the first op to the sequencer before the reusing one
+        if (second_fill_arm) {
+            // Hand the first op to the sequencer before the second one
             // arrives, so the admit queue is empty when it is admitted and the
             // str_* view describes IT rather than an older head.
             while (!(tb.trace().back().str_valid && tb.trace().back().str_ready) &&
@@ -682,12 +636,11 @@ void scenario_start_gate(const Params& p) {
             tb.cycle(take, false, "hand off");
             tb.enqueue(tmma(1, a_base, 0x0600u));
             while ((!tb.trace().back().take) && guard < 64) {
-                tb.cycle(Stim{}, false, "await reuse fill start");
+                tb.cycle(Stim{}, false, "await second fill start");
                 guard++;
             }
             REQUIRE(guard < 64);
             start = tb.cycles() - 1;
-            len = p.a_reuse != 0 ? p.fetch_per_tile() : 2u * p.fetch_per_tile();
         }
 
         // Run past the fill so the whole window, including the cycle the gate
@@ -784,12 +737,13 @@ void scenario_unpermutation(const Params& p) {
     }
 }
 
-// The READ-DURING-WRITE BYPASS, at the tightest case the unit's header names: a
-// reuse fill's first weight row is needed at F+1, the very cycle the bank row
-// carrying it lands on smem_rd_data_q and one cycle before it is in the flop
-// array. Deleting the bypass loses that beat.
+// THE READ-OUT AT THE TIGHTEST LEAD the start gate permits: a weight run begun
+// on the very cycle str_ready_next3 first asserts must still return every row
+// of the tile, which is what says the residency window and the read-out depth
+// agree. There is no forwarding path to fall back on -- the buffer flops are
+// the only source -- so a row indexed before it has landed returns stale data.
 template <class Dut>
-void scenario_rdw_bypass(const Params& p) {
+void scenario_read_out_tightest_lead(const Params& p) {
     Tb<Dut> tb(p, 0xB4BA5500u);
     const uint32_t a_base = 0x0A00u;
     const uint32_t b0 = 0x0100u;
@@ -813,13 +767,11 @@ void scenario_rdw_bypass(const Params& p) {
     const unsigned second_slot = 1u % p.slots;
 
     // The sequencer starts the weight run on the cycle str_ready_next3 first
-    // asserts — S-2 for a tile starting at S. On a REUSE fill that cycle is the
-    // fill's own start: the row is still on smem_rd_data_q and the per-slot
-    // swizzle key has not been written, so the forward and the bypass are both
-    // load-bearing on that one index. `elapsed` counts cycles since the run
-    // began; index `elapsed` goes in on that cycle and the row it addresses is
-    // on the port two cycles later, which the harness holds once the following
-    // cycle has been driven — so row r is read back at elapsed = r + 2.
+    // asserts — S-2 for a tile starting at S. `elapsed` counts cycles since the
+    // run began; index `elapsed` goes in on that cycle and the row it addresses
+    // is on the port two cycles later, which the harness holds once the
+    // following cycle has been driven — so row r is read back at
+    // elapsed = r + 2.
     unsigned elapsed = 0;
     uint64_t start_cycle = 0;
     bool running = false;
@@ -857,13 +809,6 @@ void scenario_rdw_bypass(const Params& p) {
     }
     REQUIRE(guard < 64);
     REQUIRE(elapsed == p.dim + 1u);
-    // On the reuse arm the run must have begun on the fill's own start cycle:
-    // if it began later the zero-margin case was never exercised and the
-    // bypass was not the thing under test.
-    if (p.a_reuse != 0) {
-        REQUIRE(tb.trace()[static_cast<size_t>(start_cycle)].rd_en);
-        REQUIRE(tb.trace()[static_cast<size_t>(start_cycle)].take);
-    }
 }
 
 // TMEMLD NON-OVERLAP (spec section 4.6.1): an admitted TMEMLD blocks every fill
@@ -1157,44 +1102,12 @@ class StreamDriver {
     uint64_t streams_ = 0;
 };
 
-// The header's A-STORE ROUND-ROBIN safety claim, tried rather than trusted: a
-// reuse hit serves the resident activation store while a new weight tile fills
-// over it, and the next cold fill that lands on that store must not overwrite
-// it before its last reader's last read. The sequence is engineered to reach
-// exactly that: one cold fill, one reuse hit, then cold fills that walk the
-// activation pointer all the way back around.
-template <class Dut>
-void scenario_a_store_round_robin(const Params& p) {
-    Tb<Dut> tb(p, 0xA570CCEEu);
-    const uint32_t a_shared = 0x0D00u;
-    tb.enqueue(tmma(0, a_shared, 0x0100u));   // cold: writes activation store 0
-    tb.enqueue(tmma(1, a_shared, 0x0300u));   // reuse: reads activation store 0
-    for (unsigned i = 0; i < p.slots + 1u; i++) {
-        // Cold fills that walk the activation pointer around and back onto
-        // store 0, each as early as the pair-slot rule lets it start.
-        tb.enqueue(tmma(2 + i, 0x1000u + i * 0x100u, 0x0500u + i * 0x100u));
-    }
-
-    StreamDriver<Dut> driver(tb, p);
-    unsigned guard = 0;
-    while ((tb.arrivals_pending() || !driver.idle()) && guard < 4000) {
-        driver.step(false, false, "a-store round robin");
-        guard++;
-    }
-    REQUIRE(guard < 4000);
-    // Every activation beat of every op was compared against the reference on
-    // the cycle it was presented; reaching here with the streams run is the
-    // claim holding. The counts keep the scenario from passing vacuously.
-    REQUIRE(driver.streams() == p.slots + 3u);
-    if (p.a_reuse != 0) REQUIRE(tb.reuse_fills() >= 1u);
-}
-
 // A long mixed run under the emulated sequencer, with take-side backpressure
 // and freeze bursts. Every cycle is compared; what this adds over the directed
 // scenarios is the interleaving they cannot enumerate.
 template <class Dut>
 void scenario_soak(const Params& p, uint32_t seed, unsigned ops,
-                   unsigned stall_pct, unsigned hold_pct, unsigned reuse_pct,
+                   unsigned stall_pct, unsigned hold_pct, unsigned repeat_a_pct,
                    unsigned tmemld_pct, unsigned tmemz_pct, Coverage* cov) {
     Tb<Dut> tb(p, seed ^ 0x50A4u);
     Rng rng(seed);
@@ -1206,8 +1119,8 @@ void scenario_soak(const Params& p, uint32_t seed, unsigned ops,
         } else if (roll < tmemld_pct + tmemz_pct) {
             tb.enqueue(tmemz(i));
         } else {
-            const bool reuse = (rng.next() % 100u) < reuse_pct;
-            if (!reuse) last_a = 0x2000u + (rng.next() % 24u) * 0x100u;
+            const bool repeat_a = (rng.next() % 100u) < repeat_a_pct;
+            if (!repeat_a) last_a = 0x2000u + (rng.next() % 24u) * 0x100u;
             tb.enqueue(tmma(i, last_a, 0x0100u + (rng.next() % 24u) * 0x100u));
         }
     }
@@ -1225,7 +1138,6 @@ void scenario_soak(const Params& p, uint32_t seed, unsigned ops,
     if (cov != nullptr) {
         cov->reads += tb.reads();
         cov->fills += tb.fill_starts();
-        cov->reuse += tb.reuse_fills();
         cov->frozen += tb.frozen();
         cov->takes += driver.takes();
     }

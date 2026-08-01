@@ -141,7 +141,11 @@ def cmake_build(source_dir, build_dir):
         run(["cmake", "-S", str(source_dir), "-B", str(build_dir),
              "-DCMAKE_BUILD_TYPE=Release"], cwd=str(source_dir))
     print(f"  Building {build_dir} ...")
-    run(["cmake", "--build", str(build_dir), "-j"], cwd=str(source_dir))
+    # Bounded parallelism: a bare "-j" under the Makefiles generator means
+    # UNLIMITED make jobs, which fork-bombs the compiler on this project's
+    # size and OOM-kills memory-capped environments (observed: the whole
+    # devcontainer VM). Eight matches the project's canonical build.
+    run(["cmake", "--build", str(build_dir), "-j8"], cwd=str(source_dir))
 
 
 # ---------------------------------------------------------------------------

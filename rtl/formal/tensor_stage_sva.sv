@@ -5,28 +5,27 @@
 // The checker re-derives the streamer's whole SMEM-facing behavior from the
 // ADMIT STREAM alone — `seq_take` plus the command it took — and compares it to
 // what the unit puts on the scratchpad address port and on its start gate. It
-// reads no internal state, keeps its own residency shadow, and knows nothing
-// about how the unit stores a tile, so it is an independent statement of spec
-// section 4.6.1 rather than a transcription of the implementation.
+// reads no internal state and knows nothing about how the unit stores a tile,
+// so it is an independent statement of spec section 4.6.1 rather than a
+// transcription of the implementation.
 //
 // THE LOAD-BEARING PROPERTY is p_fill_read_addr: on every cycle of a fill, the
 // address on the bus is the one spec section 4.6.1's PINNED READ ORDER names —
 // the weight tile's bank rows ascending, then the activation tile's, one per
-// cycle, with the activation phase absent entirely on a reuse hit. Fill length,
-// fill cadence and start-gate timing are all consequences of the same shadow,
-// so a unit that got the order right and the length wrong (or vice versa) fails
-// a different property of the same family rather than slipping between them.
+// cycle, every fill, both phases. Fill length, fill cadence and start-gate
+// timing are all consequences of the same shadow, so a unit that got the order
+// right and the length wrong (or vice versa) fails a different property of the
+// same family rather than slipping between them.
 //
 // a_* are ASSUMPTIONS on the drivers (the interface legality the unit's header
 // declares undefined and deliberately leaves unguarded); p_* are the unit's
-// obligations; c_* are reachability covers, including ones that prove the
-// zero-margin cases are actually reached by the stimulus that ran.
+// obligations; c_* are reachability covers proving the stimulus that ran
+// actually visited the corners the properties are aimed at.
 module tensor_stage_sva #(
     parameter int unsigned SLOTS       = 2,
     parameter int unsigned DIM         = 16,
     parameter int unsigned BANKS       = 32,
-    parameter int unsigned ADMIT_DEPTH = 8,
-    parameter int unsigned A_REUSE     = 1
+    parameter int unsigned ADMIT_DEPTH = 8
 ) (
     input logic                                    clk,
     input logic                                    rst_n,
@@ -71,8 +70,10 @@ module tensor_stage_sva #(
     localparam int ROW_BYTES = BANKS * 4;
     localparam int ROW_SH    = $clog2(ROW_BYTES);
     localparam int FETCH_PER_TILE = (DIM * DIM) / ROW_BYTES;
-    localparam int FULL_LEN  = 2 * FETCH_PER_TILE;
-    localparam int CNT_W     = $clog2(FULL_LEN + 1);
+    // Every fill fetches both tiles, so its length is a constant.
+    localparam int FILL_LEN  = 2 * FETCH_PER_TILE;
+    localparam int CNT_W     = $clog2(FILL_LEN + 1);
+    localparam logic [31:0] FILL_LEN_W = FILL_LEN[31:0];
 
     localparam logic [31:0] SLOTS_W = SLOTS[31:0];
 
@@ -97,33 +98,18 @@ module tensor_stage_sva #(
     // ---- the shadow fill engine --------------------------------------------
     logic              sh_active_q;
     logic [31:0]       sh_idx_q;
-    logic [31:0]       sh_len_q;
     logic [ADDR_W-1:0] sh_a_base_q;
     logic [ADDR_W-1:0] sh_b_base_q;
-
-    // The A-operand residency the reuse compare reads: updated on every fill
-    // start, which is the only thing that can change it.
-    logic              sh_a_res_valid_q;
-    logic [ADDR_W-1:0] sh_a_res_base_q;
     logic [SLOT_W-1:0] sh_w_alloc_q;
-
-    logic sh_reuse_now;
-    assign sh_reuse_now = (A_REUSE != 0) && sh_a_res_valid_q &&
-                          (sh_a_res_base_q == seq_cmd_q.a_base);
-
-    logic [31:0] sh_len_now;
-    assign sh_len_now = sh_reuse_now ? FETCH_PER_TILE[31:0] : FULL_LEN[31:0];
 
     // This cycle's position in a fill, and the address the pinned order puts on
     // the bus for it.
     logic        sh_run;
     logic [31:0] sh_idx;
-    logic [31:0] sh_len;
     logic [ADDR_W-1:0] sh_a_base;
     logic [ADDR_W-1:0] sh_b_base;
     assign sh_run    = fill_start_now || sh_active_q;
     assign sh_idx    = fill_start_now ? 32'd0 : sh_idx_q;
-    assign sh_len    = fill_start_now ? sh_len_now : sh_len_q;
     assign sh_a_base = fill_start_now ? seq_cmd_q.a_base : sh_a_base_q;
     assign sh_b_base = fill_start_now ? seq_cmd_q.b_base : sh_b_base_q;
 
@@ -147,23 +133,19 @@ module tensor_stage_sva #(
         if (!rst_n) begin
             sh_active_q      <= 1'b0;
             sh_idx_q         <= 32'd0;
-            sh_a_res_valid_q <= 1'b0;
             sh_w_alloc_q     <= '0;
         end else if (tick) begin
             if (fill_start_now) begin
-                sh_active_q  <= sh_len_now != 32'd1;
+                sh_active_q  <= FILL_LEN_W != 32'd1;
                 sh_idx_q     <= 32'd1;
-                sh_len_q     <= sh_len_now;
                 sh_a_base_q  <= seq_cmd_q.a_base;
                 sh_b_base_q  <= seq_cmd_q.b_base;
                 sh_w_alloc_q <= (({{(32-SLOT_W){1'b0}}, sh_w_alloc_q} + 32'd1) >=
                                  SLOTS_W)
                                 ? '0 : (sh_w_alloc_q + 1'b1);
-                sh_a_res_valid_q <= 1'b1;
-                sh_a_res_base_q  <= seq_cmd_q.a_base;
             end else if (sh_active_q) begin
                 sh_idx_q <= sh_idx_q + 32'd1;
-                if ((sh_idx_q + 32'd1) >= sh_len_q) begin
+                if ((sh_idx_q + 32'd1) >= FILL_LEN_W) begin
                     sh_active_q <= 1'b0;
                 end
             end
@@ -190,26 +172,25 @@ module tensor_stage_sva #(
                 end
             end
             if (fill_start_now) begin
-                // The slot becomes resident sh_len_now cycles after THIS one,
-                // so the register — read from the next cycle on — carries one
+                // The slot becomes resident FILL_LEN cycles after THIS one, so
+                // the register — read from the next cycle on — carries one
                 // less, and the fill-start cycle itself is served by the
                 // combinational override below.
                 sh_filling_q[sh_w_alloc_q] <= 1'b1;
-                sh_left_q[sh_w_alloc_q]    <= sh_len_now[CNT_W-1:0] - 1'b1;
+                sh_left_q[sh_w_alloc_q]    <= FILL_LEN_W[CNT_W-1:0] - 1'b1;
             end
         end
     end
 
     // The gate's view of the slot the admitted op is waiting on, with the
     // fill-start cycle folded in: on that cycle the countdown has not been
-    // written yet, and it is precisely the cycle the reuse fill's whole
-    // lookahead lives on.
+    // written yet.
     logic        sh_gate_known;
     logic [31:0] sh_gate_left;
     always_comb begin
         if (fill_start_now && (str_w_slot == sh_w_alloc_q)) begin
             sh_gate_known = 1'b1;
-            sh_gate_left  = sh_len_now;
+            sh_gate_left  = FILL_LEN_W;
         end else begin
             sh_gate_known = sh_filling_q[str_w_slot];
             sh_gate_left  = {{(32-CNT_W){1'b0}}, sh_left_q[str_w_slot]};
@@ -281,7 +262,7 @@ module tensor_stage_sva #(
         smem_rd_en |-> smem_owned_q);
     // A fill occupies CONSECUTIVE cycles: once started it may not pause.
     p_fill_consecutive: assert property (@(posedge clk) disable iff (!rst_n)
-        (sh_run && !stall && (sh_idx + 32'd1 < sh_len)) |=>
+        (sh_run && !stall && (sh_idx + 32'd1 < FILL_LEN_W)) |=>
             (stall || sh_run));
 
     // ---- the start gate -----------------------------------------------------
@@ -365,17 +346,10 @@ module tensor_stage_sva #(
                                    str_ready_next3}));
 
     // ---- reachability covers -------------------------------------------------
-    c_cold_fill: cover property (@(posedge clk) disable iff (!rst_n)
-        fill_start_now && !sh_reuse_now);
-    c_reuse_fill: cover property (@(posedge clk) disable iff (!rst_n)
-        fill_start_now && sh_reuse_now);
+    c_fill: cover property (@(posedge clk) disable iff (!rst_n) fill_start_now);
     c_back_to_back_fills: cover property (@(posedge clk) disable iff (!rst_n)
         fill_start_now && $past(sh_run));
     c_burst: cover property (@(posedge clk) disable iff (!rst_n) burst_now);
-    // The zero-margin case the read-out bypass exists for: a weight index
-    // presented on a reuse fill's own start cycle.
-    c_index_on_fill_start: cover property (@(posedge clk) disable iff (!rst_n)
-        fill_start_now && sh_reuse_now && w_rd_en && (w_rd_slot == sh_w_alloc_q));
     // The grant genuinely contended for, rather than always free.
     c_request_denied: cover property (@(posedge clk) disable iff (!rst_n)
         smem_req && !smem_owned_q && smem_port_busy_q);
@@ -391,7 +365,7 @@ module tensor_stage_sva #(
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_sva;
     assign unused_sva = is_tmemld_arr | (|{str_a_slot, a_rd_slot, a_rd_row,
-                                           w_rd_row}) |
+                                           w_rd_slot, w_rd_row}) |
                         (|seq_cmd_q) | (ADMIT_DEPTH != 0);
     /* verilator lint_on UNUSEDSIGNAL */
 

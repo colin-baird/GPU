@@ -368,21 +368,22 @@ per-warp outstanding-tensor decrement (spec §8). Holds no datapath.
 ### `core/tensor_stage.sv`
 
 The operand staging buffer and SMEM streamer (spec §4.6.1, §5.7): the tile-pair slots, the fill
-scheduler and its address generator, the SMEM read-port ownership request, the A-operand reuse
-compare, the `TMEMLD` burst bypass, the start gate, and the array-facing read-out. The largest unit in
-the tree.
+scheduler and its address generator, the SMEM read-port ownership request, the `TMEMLD` burst bypass,
+the start gate, and the array-facing read-out. The largest unit in the tree.
 
 - **Storage is a flop array, not block RAM** -- rule 2 is satisfied trivially. The geometry decides
   it: a fill read is a whole aligned 1,024-bit bank row in one cycle, which would need ~26 M10K ganged
   purely for width on a structure holding 8 Kb; MLABs would mean a new wrapper with four artifacts for
   1 KB. The verdict and the rejected alternatives are recorded in `fpga_resource_budget.md`.
 - **Fixed-length fill, pinned read order** (header section of that name). The §4.6.1 C1 operand
-  alignment rule makes a 256 B tile always exactly `FETCH_PER_TILE = 2` aligned bank-row reads, one
-  per cycle, in the order *phase B ascending, then phase A ascending* -- with the A phase skipped
-  **entirely** on a reuse hit.
+  alignment rule makes a 256 B tile always exactly `FETCH_PER_TILE = 2` aligned bank-row reads, so a
+  fill is always `FILL_READS = 4` reads, one per cycle, in the order *phase B ascending, then phase A
+  ascending*. There is **no residency compare and no shortened fill**: a `TMMA` whose `a_base`
+  repeats the previous one's refetches it, because skipping would cache tile content behind an
+  address match nothing invalidates.
 - **The fill DECISION is pipelined: decide at k, act at k+1** (header section
   `THE FILL DECISION IS PIPELINED`). The admission cone -- arrival head, previous fill, slot
-  availability, TMEMLD block, grant, reuse compare, slot choice -- resolves at k and is captured into
+  availability, TMEMLD block, grant, slot choice -- resolves at k and is captured into
   `fill_go_q` plus the fill descriptor; the first scratchpad read, its address, and the read-out
   select decode all happen at k+1 off registers alone. The split is a timing requirement, not a
   model refinement: the decision cone plus the sequencer's candidate mux into the SELECT flops was the
@@ -406,20 +407,19 @@ the tree.
   extra depth costs the sequencer one more cycle of lead and moves nothing the array or `tensor_mem`
   sees.
 - **The lookahead bottoms out at the fill's first read.** `str_ready_next3` asserts from fill read
-  index `fill_last_idx - (TENSOR_RD_LEAD - 1)`, **clamped at 0** -- index -1 names the DECIDE cycle,
-  and asserting there would put the admission cone back inside the sequencer's start decision. The
-  clamp binds only for a REUSE fill (2 reads), whose residency-bound start therefore lands one cycle
-  after its residency rather than on it; order-bound starts are untouched. It also subsumes the
-  degenerate single-read fill the old `fill_last ||` term covered.
+  index `FILL_READS - TENSOR_RD_LEAD`, **clamped at 0** -- index -1 would name the DECIDE cycle, and
+  asserting there would put the admission cone back inside the sequencer's start decision. At the
+  shipped geometry `FILL_READS = 4 > TENSOR_RD_LEAD = 3`, so the clamp is inactive and no start pays
+  a cycle for it; it is the guard for a geometry with a shorter fill.
 - **There is NO read-during-write bypass**, and an elaboration-time guard enforces that (header
   section `THE SMEM READ PIPELINE, AND WHY THE READ-OUT MARGINS HOLD`, plus the
   `read-out window guard` block). A MUX cycle is pinned to the array beat, so the deeper read-out
-  moves only the index; the lookahead that must cover the extra depth cannot reach past a fill's
-  first read, so a reuse fill's start slides one cycle later instead -- off the single bus-only cycle
-  its first weight row used to be muxed on, which was the bypass's only window. Every first-MUX cycle
-  now lands on or after the row's flop-array cycle, **two of them exactly**, so the window arithmetic
-  is re-derived from the elaborated parameters (`GRD_*` localparams: four scalar checks, since a
-  group's margin grows by `CH_PER_FILL - 1` per group) and a negative minimum fails elaboration.
+  moves only the index, and the fill walk holds its position relative to the beats that read it.
+  Every first-MUX cycle lands on or after the row's flop-array cycle, the A-low beat **exactly** on
+  it, so the window arithmetic is re-derived from the elaborated parameters (`GRD_*` localparams: two
+  scalar checks, since a group's margin grows by `CH_PER_FILL - 1` per group) and a negative minimum
+  fails elaboration. The binding margin is the fill's LENGTH, not the read-out depth: the A-low beat's
+  margin reduces to `FETCH_PER_TILE - 2`.
   The static assert is an **instance of a deliberately undeclared module** whose name is the
   diagnostic -- chosen empirically, like the rest of the subset: an elaboration `$error` is a hard
   syntax error in Quartus even when the guard holds, and every silent-arithmetic trick (negative
@@ -435,10 +435,9 @@ the tree.
   for the permutation. It lives on the write side because read-side normalization would force a
   same-cycle path out of `tensor_cmd_fe`'s head flops into the select flops -- the path the cluster fit
   failed on.
-- **Slots, and the separately allocated activation store** (header section of that name). Pair slots
-  are counted the spec's way; inside, the activation store has its own round-robin pointer that
-  advances only on a fill that actually fetches A, which is what makes a reuse hit cost the B phase
-  alone with no data movement. The header proves it needs no extra interlock.
+- **Slots** (header section of that name). Pair slots are counted the spec's way, on a single
+  round-robin pointer: every fill writes both stores of its slot, so `str_a_slot` is the pair slot
+  and stays a distinct port only because the two read ports are independently addressed.
 - **The admit view** (header section of that name) states taken-when per op class (a TMMA on the
   cycle its fill is DECIDED, one before that fill's first read; a TMEMLD as soon as it is startable,
   after which it blocks every fill until its burst cycle passes; a TMEMZ as soon as it is startable,
@@ -453,7 +452,7 @@ the tree.
 - Sim mirror: `TensorUnit`'s staging functions, field for field --
   `compute_stage_fill_startable`, `compute_stage_fetch_cycles`, `compute_tile_fetches`,
   `fill_read_at`, `compute_stage_slots_in_use`, `compute_needs_smem_request`,
-  `FillEntry::ready_cycle`, `buffered_a_` -- exact in structure and offset by one cycle in the fill
+  `FillEntry::ready_cycle` -- exact in structure and offset by one cycle in the fill
   (see the decide/act bullet). The directed TBs, the SVA fill shadow and the L2 replays still pin the
   undivided timing and are red on that offset alone; retargeting them is a single realignment pass
   held until the cluster refit confirms the split buys the slack.

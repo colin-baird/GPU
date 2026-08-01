@@ -317,17 +317,15 @@ uint32_t TensorUnit::compute_tile_fetches(uint32_t base) const {
     return (offset + tile_bytes + row_bytes - 1u) / row_bytes;
 }
 
-uint32_t TensorUnit::compute_stage_fetch_cycles(uint32_t a_base, uint32_t b_base,
-                                                bool a_reused) const {
+uint32_t TensorUnit::compute_stage_fetch_cycles(uint32_t a_base,
+                                                uint32_t b_base) const {
     // A and B are fetched on SEPARATE cycles, never concurrently -- that
     // separation is what makes inter-stream bank contention structurally
     // impossible. The fill runs the weight tile's bank rows first and the
-    // activation tile's second (spec sec 4.6.1), and a reuse hit skips the
-    // activation phase entirely -- so a reuse fill is the B phase alone. The
-    // summands are written in that order to match; the total is what gates
-    // timing, and it is order-free.
-    return compute_tile_fetches(b_base) +
-           (a_reused ? 0u : compute_tile_fetches(a_base));
+    // activation tile's second (spec sec 4.6.1), every fill. The summands are
+    // written in that order to match; the total is what gates timing, and it is
+    // order-free.
+    return compute_tile_fetches(b_base) + compute_tile_fetches(a_base);
 }
 
 TensorUnit::FillReadEvent TensorUnit::fill_read_at(const FillEntry& fill,
@@ -340,8 +338,7 @@ TensorUnit::FillReadEvent TensorUnit::fill_read_at(const FillEntry& fill,
     // and cycle `t` is read index `t - start`. The read order is pinned (spec
     // sec 4.6.1): the B tile's compute_tile_fetches(b_base) bank rows first,
     // ascending from B's first covering row, then the A tile's, likewise
-    // ascending. On an A-reuse hit fetch_cycles IS the B count, so the index
-    // never reaches the A phase -- the skip needs no separate case.
+    // ascending.
     FillReadEvent out;
     if (fill.fetch_cycles == 0) return out;  // TMEMLD/TMEMZ: no fill, no read
     const uint32_t row_bytes = num_banks_ * 4u;
@@ -573,23 +570,17 @@ void TensorUnit::evaluate() {
             filled_.stage_push(staged_fill_storage);
             staged_fill = &staged_fill_storage;
         } else if (smem_owned_.current()) {
-            const BufferedTile& resident = buffered_a_.current();
-            const bool a_reused = stage_a_reuse_ && resident.valid &&
-                                  resident.base == fill_op.a_base;
-            const uint32_t fetch_cycles = compute_stage_fetch_cycles(
-                fill_op.a_base, fill_op.b_base, a_reused);
+            const uint32_t fetch_cycles =
+                compute_stage_fetch_cycles(fill_op.a_base, fill_op.b_base);
             staged_fill_storage.fetch_cycles = fetch_cycles;
             staged_fill_storage.fill_end_cycle = now + fetch_cycles - 1;
             staged_fill_storage.ready_cycle = now + fetch_cycles;
             staged_fill_storage.occupies_slot = true;
-            staged_fill_storage.a_reused = a_reused;
             filled_.stage_push(staged_fill_storage);
             staged_fill = &staged_fill_storage;
-            buffered_a_.set_next(BufferedTile{true, fill_op.a_base});
             FillRecord rec;
             rec.valid = true;
             rec.fetch_cycles = fetch_cycles;
-            rec.a_reused = a_reused;
             stage_fill_this_cycle_.drive(rec);
         }
     }
@@ -791,11 +782,6 @@ void TensorUnit::commit() {
         const FillRecord& rec = stage_fill_this_cycle_.value();
         stats_.tensor_stage_fills++;
         stats_.tensor_stage_fetch_cycles += rec.fetch_cycles;
-        if (rec.a_reused) {
-            stats_.tensor_stage_a_reuse_hits++;
-        } else {
-            stats_.tensor_stage_a_reuse_misses++;
-        }
     }
     if (stage_start_stalled_.value()) {
         stats_.tensor_stage_start_stall_cycles++;

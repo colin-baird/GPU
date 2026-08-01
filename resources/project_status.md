@@ -2,7 +2,7 @@
 
 > **What this document is.** The current-state synthesis of the project: shipped capabilities, flagship measured numbers, bottleneck rankings, standing caveats, and the register of verdicts (measured negatives, superseded findings, retired mechanisms). It is **rewritten in place** whenever a plan closes out or a flagship number moves — it describes *now*, never a history. Design history and the full argument behind every verdict live in the plan docs under `/project-plans/` (`archived/` once closed) and in git; architecture truth lives in [`gpu_architectural_spec.md`](gpu_architectural_spec.md).
 >
-> **As of:** 2026-07-30, commits `969e704` (TMEM RMW sim realignment) and `23d6052` (tensor_mem RTL).
+> **As of:** 2026-08-01, the oriole RTL timing campaign (commits `4895969`, `414cd43`) plus the A-operand reuse removal.
 
 ## Shipped Capabilities
 
@@ -69,6 +69,7 @@ One line per standing verdict; the full argument is in the owning plan doc.
 | Row-masked TMMA below M=16 | **Superseded** | widely-weaving-wren | Lockstep batching divides the M-padding waste by B, so the sub-M=16 form buys nothing. |
 | Block-diagonal batched decode attention (`Sᵀ = K·Qᵀ`, streams as columns) | **Refuted** | firmly-braiding-finch P6 | Lockstep streams have independent KV caches; the shared-K form computes garbage that identical-prompt gates can't see. Corrected form: per-(head, stream), M-padded, with `t`/`d` (never the stream index) on the output column axis. |
 | Tensor-dots retirement ("at B ≥ 16 the dots aren't 1×64") | **Reversed** | firmly-braiding-finch P6 revision (restated P8) | Per (head, stream) they are 1×64 at every B; the tensor decode arm is built and default. |
+| A-operand reuse in the SMEM streamer (skip the A refetch when a `TMMA`'s `a_base` equals the last fill's) | **Retired** | briskly-orchestrating-oriole | Removed from spec, sim and RTL. It matched on ADDRESS while caching CONTENT with no invalidation of any kind — not on SMEM writes, barriers or launch boundaries — so correctness rested on an unwritten software convention; the sim could not exhibit a violation (its functional model reads true SMEM at issue, making reuse timing-only there) and the harness stack was structurally blind (harness SMEM content is a pure function of address). Measured cost of removal (A/B on the tensor-heavy micro benches, DRAMSim3): on `matmul_shared_cc` at a 67% former hit rate, `tensor_stage_fetch_cycles` +51% and `tensor_stream_smem_blocked_cycles` +690 — and **total cycles identical to the digit** (20,234), with IPC, every scheduler counter and the FIFO occupancy histogram unchanged; the extra port traffic is fully absorbed by warp latency tolerance. All other benches flat. The wspec GPT-2 shapes (87.5% structural former hit rate) are untested post-removal and their A/B verdicts carry a "due a re-measure" tag. Any future reuse is **explicit weight-side** reuse in the weight-stationary array — an ISA-visible contract, not an implicit address-matched cache. |
 | Spec `S+33` tile completion | **Falsified → S+54** | quasar (via RTL bring-up) | Column-flow traversal (2·array_dim) + 3-stage MAC pipeline + depth-3 TMEM RMW; one uniform rule: completion fires when the op's final TMEM write is presented. |
 | 4-way (halves × parity) TMEM banking | **Rejected** | partitioned-sniffing-quasar | Half-fills M10Ks into 128 blocks (2×); with the issue gate the residual benefit is ~zero. Reopen trigger: `tmemrd_parity_gate_cycles`. |
 | Diagonal-clipped M-band S launches | **Recorded, not built** | firmly-braiding-finch P8 | Not "host geometry only" — needs a C-row-pitch or row-offset kernel argument; prize 1.60× (T=512) to 1.78× (T=1024) on the S class. |
@@ -107,7 +108,7 @@ timing-loop convergence, not per fix):
 | D2 | Move (TMEMZ/TMEMLD) write-present & completion +1 — the data physically cannot exist at spec's S+1 | accepted, shimmed (`kMoveWritePresentShift=1`), mutation-pinned (`no-move-shift` gates); closure = sim `MOVE_LAT`→2 |
 | D3 | Array beat-bus input register: TMMA S+54 → S+55, chain-accumulating | accepted; fit-verified kill of the beat-bus family |
 | D4 | Fill decide/act split: every fill SMEM read +1; admission/take/cadence unchanged; one self-cancelling runs-ahead corner on grant re-acquisition | accepted; fit-verified kill of the −1.63 admission cone |
-| D5 | Read-out depth 3 (`RD_LEAD` 2→3): commit S−3, descriptor P S−2 with drain offsets compensated (TMEM events keep absolute cycles); reuse-behind-own-fill starts +1 | accepted; fit-verified kill of the index round trip |
+| D5 | Read-out depth 3 (`RD_LEAD` 2→3): commit S−3, descriptor P S−2 with drain offsets compensated (TMEM events keep absolute cycles); reuse-behind-own-fill starts +1 *(moot — reuse removed)* | accepted; fit-verified kill of the index round trip |
 
 **The deferred realignment pass** (single pass, owns): sim constants (`MOVE_LAT`, array in-stage,
 fill +1, `RD_LEAD` 3) and trace re-capture; spec timing text; retarget of the directed TBs, SVA,

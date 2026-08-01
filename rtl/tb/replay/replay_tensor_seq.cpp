@@ -101,7 +101,6 @@ constexpr uint64_t RD_LEAD = 2;
 // the shipped defaults), taken from the sim's config defaults so the two cannot
 // drift silently.
 unsigned pair_slots() { return gpu_sim::SimConfig{}.tensor_stage_pair_slots; }
-bool a_reuse_on() { return gpu_sim::SimConfig{}.tensor_stage_a_reuse; }
 
 uint32_t op_code(TraceOpType type) {
     switch (type) {
@@ -327,35 +326,22 @@ int main(int argc, char** argv) {
     // cycle on consecutive cycles from the start, so a fill's reads are
     // identified by MATCHING each TMMA's own bank rows rather than by grouping
     // consecutive cycles: two fills can abut, and grouping would merge them.
-    // The reuse flag comes from the same A-residency rule tensor_stage applies,
-    // and the walk cross-checks every address against spec section 4.6.1's
-    // pinned order.
+    // The walk cross-checks every address against spec section 4.6.1's pinned
+    // order.
     const unsigned slots = pair_slots();
     {
         size_t read_index = 0;
-        unsigned w_alloc = 0;
-        unsigned a_alloc = 0;
-        unsigned a_resident_slot = 0;
-        uint32_t a_resident_base = 0;
-        bool a_resident_valid = false;
+        unsigned alloc = 0;
         for (size_t i = 0; i < driven.size(); i++) {
             if (driven[i].type != TraceOpType::TMMA) continue;
             const uint32_t a_base = ops[i].a_base;
             const uint32_t b_base = ops[i].b_base;
-            const bool reuse = a_reuse_on() && a_resident_valid &&
-                               a_resident_base == a_base;
-            driven[i].w_slot = w_alloc;
-            driven[i].a_slot = reuse ? a_resident_slot : a_alloc;
-            w_alloc = (w_alloc + 1u) % slots;
-            if (!reuse) {
-                a_resident_slot = a_alloc;
-                a_alloc = (a_alloc + 1u) % slots;
-            }
-            a_resident_base = a_base;
-            a_resident_valid = true;
+            driven[i].w_slot = alloc;
+            driven[i].a_slot = alloc;
+            alloc = (alloc + 1u) % slots;
 
             const unsigned per_tile = (DIM * DIM) / row_bytes;
-            const unsigned len = reuse ? per_tile : 2 * per_tile;
+            const unsigned len = 2 * per_tile;
             if (read_index + len > fill_reads.size()) {
                 std::cerr << "replay_tensor_seq: the capture's fill-read stream "
                              "ends inside TMMA " << i

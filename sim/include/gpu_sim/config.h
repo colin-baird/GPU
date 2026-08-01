@@ -135,12 +135,6 @@ struct SimConfig {
     // serializes fill behind stream (an A/B knob, not a supported operating
     // point); validate() rejects 0.
     uint32_t tensor_stage_pair_slots = 2;
-    // Skip the activation-tile refetch when an incoming TMMA's a_base equals
-    // the tile already resident in the staging buffer (spec sec 4.6.1). The
-    // MM_TMMA8 idiom issues TMMA.LO/TMMA.HI against the SAME A tile, so this
-    // halves activation fetch traffic on the hit. Set false to measure the
-    // reuse win (tensor_stage_a_reuse_hits then reads 0).
-    bool tensor_stage_a_reuse = true;
     // Depth of the copy engine's single command FIFO, holding every enqueued-
     // but-incomplete CPASYNC descriptor from every warp (spec sec 4.6.2).
     // validate() enforces [1, 255]: the FIFO-occupancy issue gate is the only

@@ -560,10 +560,10 @@ shared_mem_banks × 4`), then the **A (activation) tile's**, ascending from
 `floor(a_base / row_bytes) × row_bytes`. Each phase runs for as many rows as
 that tile spans — always exactly 2 at the default geometry, because the
 §4.6.1 operand rule pins every base to a bank row (an unaligned tile would
-span 3, and is a fatal fault, not a longer fill). On an **A-reuse hit the A
-phase is absent
-entirely**, so a reuse fill emits the B phase alone. `base` is the aligned
-bank-row address, not the operand base. Fills never overlap each other (a new
+span 3, and is a fatal fault, not a longer fill). **Both phases run on every
+fill** — the staging buffer holds no residency state, so a `TMMA` whose
+activation base repeats the previous one's emits the same four reads as any
+other. `base` is the aligned bank-row address, not the operand base. Fills never overlap each other (a new
 fill starts strictly after the previous fill's last read) and a fill may not
 start until a pending `TMEMLD`'s burst has passed, so **at most one `read`
 record exists per cycle** across both sub-streams.
@@ -619,8 +619,7 @@ the spec §2.2 row un-permutation (`isa::tensor_tile_row_addr()`, applied at
 staging-buffer read-out per §4.6.1), and takes expected values from
 `execute_tmma_tile()` and `FunctionalTensorMemory`. Address-keyed generation is
 what makes DUT stimulus and oracle input agree without a side channel,
-including across an A-tile reuse where two `TMMA`s read the same base at
-different times.
+including where two `TMMA`s read the same base at different times.
 
 **Time base.** A replay advances in REAL cycles. It walks real time forward
 from `ANCHOR`: a real cycle named by a `STALL` record is frozen (the DUT's
@@ -889,10 +888,8 @@ counters (§4.6.1).
 | `tensor_stream_smem_blocked_cycles` | Cycles the SMEM streamer held its ownership grant (`smem_owned_` set) — the window during which `SharedMemoryUnit` `SHLD` pops are blocked (§5.7). With the operand staging buffer this is the **fill** window (one acquire cycle plus the bank-row fetches), **not** the tile stream window: expect roughly `1 + tensor_stage_fetch_cycles/tensor_stage_fills` cycles per tile against a 16-cycle steady-state period, versus ~16/16 before the buffer existed. Under the default dual-port banks the grant covers only the read ports, so `SHST` pops proceed during this window (counted by `shared_mem_stores_during_stream`); in single-port mode the window blocks both `SHLD` and `SHST`. |
 | `tensor_fifo_occupancy_histogram` | `std::array<uint64_t, 17>` indexed by FIFO occupancy (0 = empty .. 16 = full at the default `tensor_fifo_depth`). Sampled once per non-frozen cycle in `TensorUnit::commit()` — bucket = the committed FIFO size at the start of that cycle (`fifo_.current_size()`, read before that cycle's push/pop are applied), clamped into the last bucket if `tensor_fifo_depth` is configured above 16. A writeback-stall-frozen re-evaluation of `commit()` returns before reaching the sample point, so it is never double-counted. Mirrors the shape of `unique_lines_histogram`/`shared_mem_conflict_histogram`, but with a fixed 17-bucket width rather than one sized from `WARP_SIZE` (spec Appendix B.3). At the default `tensor_fifo_depth` of 128 the clamp bucket is the steady-state common case — bucket 16 reads "16 or more queued", not "full"; bucket 0 (empty = array starvation) is the diagnostically load-bearing bucket. JSON emits this as a 17-element array; the text report prints one line per non-empty bucket plus a total cycle count. |
 | `tensor_stage_fills` | Operand-staging fills **started** — one per `TMMA` (spec §4.6.1). `TMEMLD` bypasses the buffer (its 32-word burst goes straight to TMEM) and `TMEMZ` reads no SMEM, so neither contributes. Equals `tensor_mma_count` on a completed run. |
-| `tensor_stage_fetch_cycles` | Total aligned bank-row fetch cycles those fills consumed — the streamer's true SMEM read-port footprint. One fetch reads `shared_mem_banks` words (128 B, one word per bank, conflict-free by construction); a 256 B tile costs 2 (the §4.6.1 operand rule pins bases to bank rows, so the span never varies), and A and B are fetched on **separate** cycles. So a cold fill is 4 and a reuse hit 2 at the default geometry. |
-| `tensor_stage_a_reuse_hits` | `TMMA`s whose activation base equalled the A tile already resident in the staging buffer, so the A refetch was skipped — halving that fill's cost. The `MM_TMMA8` idiom pairs `TMMA.LO`/`TMMA.HI` against the same A tile, so this is the counter that shows whether that reuse actually survives the cross-warp interleaving in the orchestrator FIFO. Reads 0 when `tensor_stage_a_reuse` is configured false. |
-| `tensor_stage_a_reuse_misses` | `TMMA`s that fetched their A tile. `hits + misses == tensor_stage_fills`, and `tensor_stage_fetch_cycles` is the per-tile fetch count weighted by these two. |
-| `tensor_stage_start_stall_cycles` | Cycles on which the next op was otherwise eligible to start (pipeline ordering satisfied, grant held where needed) but its operands were not yet resident — the **start gate**'s cost (§4.6.1). Includes the first tile's cold fill. Near-zero in steady state, where the fill of tile *n+1* completes during tile *n*'s stream; a large value means the buffer is not getting far enough ahead (too few `tensor_stage_pair_slots`, or SMEM contention delaying fills). |
+| `tensor_stage_fetch_cycles` | Total aligned bank-row fetch cycles those fills consumed — the streamer's true SMEM read-port footprint. One fetch reads `shared_mem_banks` words (128 B, one word per bank, conflict-free by construction); a 256 B tile costs 2 (the §4.6.1 operand rule pins bases to bank rows, so the span never varies), and A and B are fetched on **separate** cycles. Every fill fetches both tiles, so this is exactly `4 × tensor_stage_fills` at the default geometry. |
+| `tensor_stage_start_stall_cycles` | Cycles on which the next op was otherwise eligible to start (pipeline ordering satisfied, grant held where needed) but its operands were not yet resident — the **start gate**'s cost (§4.6.1). Includes the first tile's fill, which nothing precedes it to hide behind. Near-zero in steady state, where the fill of tile *n+1* completes during tile *n*'s stream; a large value means the buffer is not getting far enough ahead (too few `tensor_stage_pair_slots`, or SMEM contention delaying fills). |
 | `tensor_stream_align_violations` | Ops (one per `TMMA`/`TMEMLD`) whose operand base broke contract clause **C1** — not tile-row (16 B) aligned for `TMMA`, not word aligned for `TMEMLD` (spec §4.6.1). |
 | `tensor_stream_interstream_violations` | Ops whose weight and activation streams contended for a bank in the same cycle — clause **C2**. Under the contiguous tile layout this happens exactly when `((a_base >> 4) − (b_base >> 4)) & 7 == 1` and the two tiles do not overlap (streams reading the *same* word broadcast-merge into one access and do not conflict). |
 | `tensor_stream_intrastream_violations` | Ops where one stream's own words in a single cycle collided — clause **C3**. Structurally impossible for a contiguous aligned tile row (4 consecutive words = 4 distinct banks); it becomes load-bearing only once tile rows are stored non-contiguously. |

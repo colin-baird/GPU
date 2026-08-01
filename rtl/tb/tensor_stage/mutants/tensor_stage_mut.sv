@@ -25,20 +25,10 @@
 //                        same phase order, same SET of addresses — a checker
 //                        that counted reads, or collected them without order,
 //                        would pass.
-//   MUT_REUSE_FETCHES_A  An A-operand reuse hit still runs the activation
-//                        phase. The DATA is right (it refetches the same tile),
-//                        so nothing about the read-out can see it; only the
-//                        fill's length, its address stream, and the cycle the
-//                        start gate opens on can.
 //   MUT_SWIZZLE_IDENTITY The read-out un-permutation reduced to the key-0
 //                        identity, which is CORRECT for a tile whose section
 //                        2.2 key is 0 — so a test that placed all its tiles at
 //                        one base would pass. Only sweeping the key catches it.
-//   MUT_NO_KEY_FORWARD   The swizzle-key forward on a fill-start cycle removed.
-//                        It matters for exactly one index in the whole
-//                        schedule: a reuse fill's weight beat 0, which is
-//                        indexed on the fill's own start cycle, before the
-//                        per-slot key register has been written.
 //   MUT_READY_EARLY      The start gate opens one cycle before the fill's last
 //                        read retires, so the array would be handed a tile row
 //                        that is not in the buffer yet. The functional oracle
@@ -49,10 +39,7 @@
 //   MUT_LOOKAHEAD_ONE    str_ready_next3 narrowed to a ONE-cycle lookahead (the
 //                        shape a single-cycle read-out would need). A sequencer
 //                        leading on it would index beat 0 one cycle late and
-//                        miss the pinned ready_cycle on every reuse fill.
-//   MUT_NO_BYPASS        The read-during-write forwarding path deleted. Only
-//                        the reuse fill's first weight row has zero margin
-//                        against it, so it is invisible on a cold fill.
+//                        miss the pinned ready_cycle.
 //   MUT_FILL_DURING_BURST
 //                        The TMEMLD non-overlap rule dropped: a staging fill
 //                        may start while a TMEMLD's burst is still owed, which
@@ -76,10 +63,7 @@ module tensor_stage_mut #(
     // Scratchpad banks: spec §5.7's shared_mem_banks.
     parameter int unsigned BANKS       = tensor_pkg::SMEM_BANKS,
     // Admitted-but-not-started capacity (see the header's sizing note).
-    parameter int unsigned ADMIT_DEPTH = 8,
-    // A-operand reuse: spec §4.6.1's tensor_stage_a_reuse. 0 disables the
-    // compare, so every fill fetches both tiles.
-    parameter int unsigned A_REUSE     = 1
+    parameter int unsigned ADMIT_DEPTH = 8
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
@@ -187,13 +171,12 @@ module tensor_stage_mut #(
     localparam int SWZ_SH      = 8;                       // T = (base >> 8) & 7
     localparam int CNT_W       = $clog2(SLOTS + 1);
     localparam int STRM_W      = $clog2(DIM);
-    localparam int ENTRY_W     = CMD_W + 2 * SLOT_W + 1;
+    localparam int ENTRY_W     = CMD_W + SLOT_W + 1;
 
     // Sized constants are formed through an int localparam and a part-select:
     // a bare `(SLOTS - 1)` is a 32-bit expression and truncating it silently is
     // exactly the width sloppiness the lint gate exists to catch.
     localparam int SLOT_LAST_I = SLOTS - 1;
-    localparam int IDX_LAST_R_I = FETCH_PER_TILE - 1;
     localparam int IDX_LAST_F_I = 2 * FETCH_PER_TILE - 1;
     localparam int STRM_LAST_I  = DIM - 1;
 
@@ -202,7 +185,6 @@ module tensor_stage_mut #(
     localparam logic [CNT_W-1:0]  CNT_ONE   = {{(CNT_W-1){1'b0}}, 1'b1};
     localparam logic [CNT_W-1:0]  CNT_SLOTS = SLOTS[CNT_W-1:0];
     localparam logic [IDX_W-1:0]  IDX_ONE   = {{(IDX_W-1){1'b0}}, 1'b1};
-    localparam logic [IDX_W-1:0]  IDX_LAST_REUSE = IDX_LAST_R_I[IDX_W-1:0];
     localparam logic [IDX_W-1:0]  IDX_LAST_FULL  = IDX_LAST_F_I[IDX_W-1:0];
     localparam logic [STRM_W-1:0] STRM_ONE  = {{(STRM_W-1){1'b0}}, 1'b1};
     localparam logic [STRM_W-1:0] STRM_LAST = STRM_LAST_I[STRM_W-1:0];
@@ -237,7 +219,6 @@ module tensor_stage_mut #(
     logic [SWZ_W-1:0]  w_swz_q [SLOTS];
     logic [SWZ_W-1:0]  a_swz_q [SLOTS];
     logic [SLOT_W-1:0] w_alloc_q;
-    logic [SLOT_W-1:0] a_alloc_q;
 
     logic [CNT_W-1:0] slots_in_use;
     always_comb begin
@@ -249,22 +230,10 @@ module tensor_stage_mut #(
         end
     end
 
-    // ---- resident activation tile (the A-reuse compare) --------------------
-    logic              a_res_valid_q;
-    logic [ADDR_W-1:0] a_res_base_q;
-    logic [SLOT_W-1:0] a_res_slot_q;
-
     logic is_tmma;
     logic is_tmemld;
     assign is_tmma   = (seq_cmd_q.op == tensor_pkg::TENSOR_OP_TMMA);
     assign is_tmemld = (seq_cmd_q.op == tensor_pkg::TENSOR_OP_TMEMLD);
-
-    logic a_hit;
-    assign a_hit = (A_REUSE != 0) && a_res_valid_q &&
-                   (a_res_base_q == seq_cmd_q.a_base);
-
-    logic [SLOT_W-1:0] new_a_slot;
-    assign new_a_slot = a_hit ? a_res_slot_q : a_alloc_q;
 
     // ---- admit queue -------------------------------------------------------
     logic               aq_head_valid_q;
@@ -273,19 +242,15 @@ module tensor_stage_mut #(
 
     tensor_pkg::tensor_cmd_t aq_cmd;
     logic [SLOT_W-1:0]       aq_w_slot;
-    logic [SLOT_W-1:0]       aq_a_slot;
     logic                    aq_uses_slot;
     assign aq_cmd       = aq_head_data_q[CMD_W-1:0];
     assign aq_w_slot    = aq_head_data_q[CMD_W +: SLOT_W];
-    assign aq_a_slot    = aq_head_data_q[CMD_W+SLOT_W +: SLOT_W];
-    assign aq_uses_slot = aq_head_data_q[CMD_W+2*SLOT_W];
+    assign aq_uses_slot = aq_head_data_q[CMD_W+SLOT_W];
 
     // ---- fill state --------------------------------------------------------
     logic              fill_active_q;   // fill cycles after the first
     logic [IDX_W-1:0]  fill_cnt_q;
     logic [SLOT_W-1:0] fill_wslot_q;
-    logic [SLOT_W-1:0] fill_aslot_q;
-    logic              fill_reuse_q;
     logic [ADDR_W-1:0] fill_a_base_q;
     logic [ADDR_W-1:0] fill_b_base_q;
     logic              tmemld_pending_q;
@@ -336,12 +301,12 @@ module tensor_stage_mut #(
     assign str_valid     = aq_head_valid_q || admit_bypass;
     assign str_cmd       = aq_head_valid_q ? aq_cmd       : seq_cmd_q;
     assign str_w_slot    = aq_head_valid_q ? aq_w_slot    : w_alloc_q;
-    assign str_a_slot    = aq_head_valid_q ? aq_a_slot    : new_a_slot;
+    assign str_a_slot    = str_w_slot;
     assign str_uses_slot = aq_head_valid_q ? aq_uses_slot : is_tmma;
     assign str_ready     = !str_uses_slot || slot_ready_q[str_w_slot];
 
     logic [ENTRY_W-1:0] aq_push_data;
-    assign aq_push_data = {is_tmma, new_a_slot, w_alloc_q, seq_cmd_q};
+    assign aq_push_data = {is_tmma, w_alloc_q, seq_cmd_q};
 
     // The queue's own occupancy outputs are unused: admission is gated on
     // full_q, and nothing downstream counts admitted ops.
@@ -374,22 +339,10 @@ module tensor_stage_mut #(
     assign fill_run   = fill_start || fill_active_q;
 
     logic [IDX_W-1:0]  fill_idx;
-    logic              fill_reuse_cur;
     logic [IDX_W-1:0]  fill_last_idx;
     logic              fill_last;
     assign fill_idx       = fill_start ? '0 : fill_cnt_q;
-    assign fill_reuse_cur = fill_start ? a_hit : fill_reuse_q;
-`ifdef MUT_REUSE_FETCHES_A
-    // Sinks for the two things this arm stops consuming; without them the
-    // mutant would fail lint for a reason unrelated to the defect it injects.
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic mut_unused_reuse;
-    assign mut_unused_reuse = fill_reuse_cur | (IDX_LAST_REUSE == '0);
-    /* verilator lint_on UNUSEDSIGNAL */
     assign fill_last_idx  = IDX_LAST_FULL;
-`else
-    assign fill_last_idx  = fill_reuse_cur ? IDX_LAST_REUSE : IDX_LAST_FULL;
-`endif
     assign fill_last      = fill_run && (fill_idx == fill_last_idx);
 
     // Phase and half fall straight out of the read index: FETCH_PER_TILE is a
@@ -409,11 +362,9 @@ module tensor_stage_mut #(
 `endif
 
     logic [SLOT_W-1:0] fill_wslot_cur;
-    logic [SLOT_W-1:0] fill_aslot_cur;
     logic [ADDR_W-1:0] fill_a_base_cur;
     logic [ADDR_W-1:0] fill_b_base_cur;
     assign fill_wslot_cur  = fill_start ? w_alloc_q       : fill_wslot_q;
-    assign fill_aslot_cur  = fill_start ? new_a_slot      : fill_aslot_q;
     assign fill_a_base_cur = fill_start ? seq_cmd_q.a_base : fill_a_base_q;
     assign fill_b_base_cur = fill_start ? seq_cmd_q.b_base : fill_b_base_q;
 
@@ -513,8 +464,6 @@ module tensor_stage_mut #(
     always_ff @(posedge clk) begin
         if (tick_en && fill_start) begin
             fill_wslot_q  <= w_alloc_q;
-            fill_aslot_q  <= new_a_slot;
-            fill_reuse_q  <= a_hit;
             fill_a_base_q <= seq_cmd_q.a_base;
             fill_b_base_q <= seq_cmd_q.b_base;
         end
@@ -540,7 +489,7 @@ module tensor_stage_mut #(
     // (reset) is set.
     always_ff @(posedge clk) begin
         if (tick_en && fill_run) begin
-            fill_wr_slot_q <= fill_is_a ? fill_aslot_cur : fill_wslot_cur;
+            fill_wr_slot_q <= fill_wslot_cur;
             fill_wr_is_a_q <= fill_is_a;
             fill_wr_half_q <= fill_half;
         end
@@ -562,7 +511,7 @@ module tensor_stage_mut #(
             end
         end
         always_ff @(posedge clk) begin
-            if (tick_en && fill_start && !a_hit && (a_alloc_q == SIDX)) begin
+            if (tick_en && fill_start && (w_alloc_q == SIDX)) begin
                 a_swz_q[gs] <= seq_cmd_q.a_base[SWZ_SH+SWZ_W-1:SWZ_SH];
             end
         end
@@ -613,8 +562,6 @@ module tensor_stage_mut #(
             slot_ready_q     <= '0;
             slot_streaming_q <= '0;
             w_alloc_q        <= '0;
-            a_alloc_q        <= '0;
-            a_res_valid_q    <= 1'b0;
         end else if (tick_en) begin
             for (int unsigned i = 0; i < SLOTS_I; i++) begin
                 if (slot_streaming_q[i]) begin
@@ -632,11 +579,6 @@ module tensor_stage_mut #(
                 slot_ready_q[w_alloc_q] <= 1'b0;
                 w_alloc_q <= (w_alloc_q == SLOT_LAST) ? '0
                                                       : (w_alloc_q + SLOT_ONE);
-                if (!a_hit) begin
-                    a_alloc_q <= (a_alloc_q == SLOT_LAST) ? '0
-                                                          : (a_alloc_q + SLOT_ONE);
-                end
-                a_res_valid_q <= 1'b1;
             end
             // The last fill read retires this cycle, so the operands are
             // resident from the next one — the sim's ready_cycle exactly.
@@ -653,15 +595,6 @@ module tensor_stage_mut #(
                 slot_streaming_q[str_w_slot] <= 1'b1;
                 stream_cnt_q[str_w_slot]     <= STRM_LAST;
             end
-        end
-    end
-
-    // no-reset: a_res_base_q / a_res_slot_q are only consumed while
-    // a_res_valid_q (reset) is set.
-    always_ff @(posedge clk) begin
-        if (tick_en && fill_start) begin
-            a_res_base_q <= seq_cmd_q.a_base;
-            a_res_slot_q <= new_a_slot;
         end
     end
 
@@ -694,20 +627,15 @@ module tensor_stage_mut #(
     //     (r & 8) | ((r & 7) ^ T),   T = (base >> 8) & 7
     // — isa.h's tensor_tile_row_addr(), which is the single authority.
     //
-    // The key is latched per slot at fill start, i.e. at the END of cycle F —
-    // which is the reuse fill's beat-0 index cycle, so the W port forwards it
-    // straight off seq_cmd_q on a fill-start cycle aimed at the slot being
-    // allocated. The A port never indexes earlier than S-1 and needs no
-    // forward (see the header).
+    // The key is latched per slot at fill start, i.e. at the END of cycle F, so
+    // the W port forwards it straight off seq_cmd_q on a fill-start cycle aimed
+    // at the slot being allocated. The A port never indexes earlier than S-1
+    // and needs no forward (see the header).
     logic [SWZ_W-1:0] w_key;
     logic [SWZ_W-1:0] a_key;
-`ifdef MUT_NO_KEY_FORWARD
-    assign w_key = w_swz_q[w_rd_slot];
-`else
     assign w_key = (fill_start && (w_alloc_q == w_rd_slot))
                  ? seq_cmd_q.b_base[SWZ_SH+SWZ_W-1:SWZ_SH]
                  : w_swz_q[w_rd_slot];
-`endif
     assign a_key = a_swz_q[a_rd_slot];
 
     logic [ROW_W-1:0] w_sel;
@@ -727,29 +655,20 @@ module tensor_stage_mut #(
     // Read-during-write forwarding, qualified HERE so the MUX cycle carries no
     // compare. The fill read presented this cycle is the bank row that will be
     // on smem_rd_data_q during the mux cycle, so the hit test runs against the
-    // in-flight fill descriptor, not the registered one. Without this a reuse
-    // fill's first weight row would miss its beat by one cycle (see the
-    // header's timing table).
+    // in-flight fill descriptor, not the registered one. Without this a weight
+    // row indexed on its own fill's start cycle would miss its beat by one
+    // cycle (see the header's timing table).
     logic [SLOT_W-1:0] fill_tgt_slot;
-    assign fill_tgt_slot = fill_is_a ? fill_aslot_cur : fill_wslot_cur;
+    assign fill_tgt_slot = fill_wslot_cur;
 
     logic w_byp;
     logic a_byp;
-`ifdef MUT_NO_BYPASS
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic [SLOT_W-1:0] mut_unused_tgt;
-    assign mut_unused_tgt = fill_tgt_slot;
-    /* verilator lint_on UNUSEDSIGNAL */
-    assign w_byp = 1'b0;
-    assign a_byp = 1'b0;
-`else
     assign w_byp = fill_run && !fill_is_a
                 && (fill_tgt_slot == w_rd_slot)
                 && (fill_half == w_sel[ROW_W-1:SUB_W]);
     assign a_byp = fill_run &&  fill_is_a
                 && (fill_tgt_slot == a_rd_slot)
                 && (fill_half == a_sel[ROW_W-1:SUB_W]);
-`endif
 
     // One-hot over {slot, physical chunk} for the buffer, and over the
     // incoming bank row's chunks for the bypass. Exactly one bit across the

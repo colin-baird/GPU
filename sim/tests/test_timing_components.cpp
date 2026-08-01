@@ -740,15 +740,14 @@ TEST_CASE("TensorUnit: mac_pipeline_depth and tmem_rmw_pipeline_depth shift "
     auto first_two_completions = [](uint32_t mac_depth, uint32_t rmw_depth = 3) {
         Stats stats;
         TensorUnit tensor(kDim, /*fifo_depth=*/4, stats, /*num_banks=*/32,
-                          /*stage_pair_slots=*/2, /*stage_a_reuse=*/true,
-                          mac_depth, rmw_depth);
+                          /*stage_pair_slots=*/2, mac_depth, rmw_depth);
         DispatchInput input;
         input.decoded.type = InstructionType::TMMA;
         input.warp_id = 0;
         tensor.accept(input, 0);
         tensor.commit();
-        // A second TMMA against the SAME A tile, so its fill is the 2-fetch
-        // reuse case and the start gate cannot mask the cadence.
+        // A second TMMA, whose own 4-fetch fill is hidden behind the first
+        // tile's stream, so the start gate cannot mask the cadence.
         tensor.accept(input, 0);
         tensor.commit();
 

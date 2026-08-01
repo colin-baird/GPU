@@ -18,8 +18,8 @@
 //   * Capacity ~1 KB = 2 tile-pair slots: one pair streaming, one filling.
 //     That double buffering is what keeps steady state at array_dim = 16
 //     cycles/tile despite the start gate.
-//   * A-operand reuse. When an incoming TMMA's a_base equals the buffered
-//     activation tile, the A refetch is skipped (2 fetches instead of 4).
+//   * Every fill fetches BOTH tiles. There is no residency compare: a TMMA
+//     whose a_base repeats the previous one's refetches it like any other.
 //
 // Driven at the unit level (TensorUnit alone, no SharedMemoryUnit wired, so
 // the ownership handshake always sees the scratchpad read ports free) --
@@ -45,10 +45,9 @@ constexpr uint32_t kBanks = 32;  // shared_mem_banks
 
 // Derived constants, spelled out rather than hard-coded so the derivation is
 // visible: a tile is kDim*kDim = 256 B; a bank-row fetch is kBanks*4 = 128 B;
-// so a tile is 2 fetches, a cold (A + B) fill is 4 and a reuse-hit fill is 2.
+// so a tile is 2 fetches and an (A + B) fill is 4, every fill.
 constexpr uint32_t kFetchesPerTile = (kDim * kDim) / (kBanks * 4);
-constexpr uint32_t kColdFill = 2 * kFetchesPerTile;   // 4
-constexpr uint32_t kReuseFill = kFetchesPerTile;      // 2
+constexpr uint32_t kFill = 2 * kFetchesPerTile;   // 4
 
 // One TensorUnit driven directly, one logical cycle per tick(). accept() is
 // called from inside the tick (mirroring the production pull-from-opcoll,
@@ -58,8 +57,8 @@ struct StageFixture {
     TensorUnit tensor;
     uint64_t cycle = 0;  // logical cycles elapsed (== TensorUnit's own clock)
 
-    explicit StageFixture(uint32_t pair_slots = 2, bool a_reuse = true)
-        : tensor(kDim, /*fifo_depth=*/64, stats, kBanks, pair_slots, a_reuse) {}
+    explicit StageFixture(uint32_t pair_slots = 2)
+        : tensor(kDim, /*fifo_depth=*/64, stats, kBanks, pair_slots) {}
 
     static DispatchInput make_op(InstructionType type, uint32_t a_base,
                                  uint32_t b_base) {
@@ -111,13 +110,13 @@ struct StageFixture {
 // Claim: the weight stream may not begin until BOTH operands are resident --
 // the start gate (spec sec 4.6.1).
 //
-// Closed-form derivation for a lone cold TMMA accepted on logical cycle 1
+// Closed-form derivation for a lone TMMA accepted on logical cycle 1
 // (accept() stages the FIFO push, which commits at the end of that cycle):
 //   cycle 2:         the op is visible in the committed FIFO; the streamer
 //                    requests SMEM ownership and STAGES the grant
 //                    (REGISTERED -- readable from cycle 3).
-//   cycles 3..6:     grant committed -> the fill runs. Cold: no A tile is
-//                    resident, so 2 fetches for A + 2 for B = 4.
+//   cycles 3..6:     grant committed -> the fill runs: 2 fetches for A plus
+//                    2 for B = 4.
 //   cycle 7:         operands resident -> weight_start S = 7.
 //   cycle 7+54=61:   completion (S + array_dim + (2*array_dim +
 //                    mac_pipeline_depth) + tmem_rmw_pipeline_depth, spec sec
@@ -127,7 +126,7 @@ struct StageFixture {
 // complete at cycle 57 (S = 3); one that stalled the array mid-tile would
 // complete later than 61. Both are excluded by the exact assertion.
 // ---------------------------------------------------------------------------
-TEST_CASE("TensorStageBuffer: a cold TMMA's weight stream starts only after its "
+TEST_CASE("TensorStageBuffer: a TMMA's weight stream starts only after its "
           "4-fetch fill completes",
           "[tensor][stage]") {
     StageFixture f;
@@ -136,13 +135,11 @@ TEST_CASE("TensorStageBuffer: a cold TMMA's weight stream starts only after its 
     CHECK(completions[0] == 61);
 
     CHECK(f.stats.tensor_stage_fills == 1);
-    CHECK(f.stats.tensor_stage_fetch_cycles == kColdFill);
-    CHECK(f.stats.tensor_stage_a_reuse_hits == 0);
-    CHECK(f.stats.tensor_stage_a_reuse_misses == 1);
+    CHECK(f.stats.tensor_stage_fetch_cycles == kFill);
     // The gate actually held the op back: cycles 2..6 are all "eligible to
     // start but operands not resident" (the grant-acquire cycle plus the 4
     // fill cycles).
-    CHECK(f.stats.tensor_stage_start_stall_cycles == 1 + kColdFill);
+    CHECK(f.stats.tensor_stage_start_stall_cycles == 1 + kFill);
 }
 
 // ---------------------------------------------------------------------------
@@ -164,20 +161,20 @@ TEST_CASE("TensorStageBuffer: the grant covers the fill window, and is released 
     CHECK_FALSE(f.tensor.current_smem_owned());
     f.tick();                                       // cycle 2: grant acquired
     CHECK(f.tensor.current_smem_owned());
-    for (uint32_t i = 0; i < kColdFill; ++i) {      // cycles 3..6: filling
+    for (uint32_t i = 0; i < kFill; ++i) {          // cycles 3..6: filling
         f.tick();
         CHECK(f.tensor.current_smem_owned());
     }
     f.tick();                                       // cycle 7: stream starts
     CHECK_FALSE(f.tensor.current_smem_owned());
-    CHECK(f.stats.tensor_stream_smem_blocked_cycles == 1 + kColdFill);
+    CHECK(f.stats.tensor_stream_smem_blocked_cycles == 1 + kFill);
 
     // Still owns nothing while the tile streams (cycles 8..23) and drains.
     for (uint32_t i = 0; i < 20; ++i) {
         f.tick();
         CHECK_FALSE(f.tensor.current_smem_owned());
     }
-    CHECK(f.stats.tensor_stream_smem_blocked_cycles == 1 + kColdFill);
+    CHECK(f.stats.tensor_stream_smem_blocked_cycles == 1 + kFill);
     // ... and the op is genuinely still in flight, so this is not "the grant
     // was released because the work finished".
     CHECK(f.tensor.current_busy());
@@ -185,51 +182,37 @@ TEST_CASE("TensorStageBuffer: the grant covers the fill window, and is released 
 }
 
 // ---------------------------------------------------------------------------
-// Claim: A-operand reuse (spec sec 4.6.1). A TMMA whose a_base matches the
-// activation tile already in the buffer skips the A refetch, halving that
-// fill's read-port cost; a distinct a_base pays the full cold fill. Turning
-// tensor_stage_a_reuse off must reproduce the miss cost exactly -- which is
-// what proves the hit is a real skip rather than a mis-labelled counter.
+// Claim: EVERY fill fetches both tiles (spec sec 4.6.1). The staging buffer
+// holds no residency state, so a TMMA whose a_base repeats the previous one's
+// costs exactly what a TMMA against a fresh activation tile costs. This is the
+// safety property stated as a cost: an address-matched skip would be caching
+// tile CONTENT behind an ADDRESS compare that nothing in the machine
+// invalidates -- not an SMEM write, not a barrier, not a launch boundary.
 // ---------------------------------------------------------------------------
-TEST_CASE("TensorStageBuffer: A-operand reuse skips the activation refetch",
+TEST_CASE("TensorStageBuffer: a repeated activation base still pays the full fill",
           "[tensor][stage]") {
-    SECTION("hit -- the MM_TMMA8 LO/HI pairing, same A tile, different B") {
+    SECTION("the MM_TMMA8 LO/HI pairing -- same A tile, different B") {
         StageFixture f;
         f.run_tmmas({{0x0000, 0x4000}, {0x0000, 0x4100}});
         CHECK(f.stats.tensor_stage_fills == 2);
-        CHECK(f.stats.tensor_stage_a_reuse_hits == 1);
-        CHECK(f.stats.tensor_stage_a_reuse_misses == 1);
-        CHECK(f.stats.tensor_stage_fetch_cycles == kColdFill + kReuseFill);
+        CHECK(f.stats.tensor_stage_fetch_cycles == 2 * kFill);
     }
-    SECTION("miss -- a different A tile pays the full fill") {
+    SECTION("distinct A tiles cost exactly the same") {
         StageFixture f;
         f.run_tmmas({{0x0000, 0x4000}, {0x0200, 0x4100}});
         CHECK(f.stats.tensor_stage_fills == 2);
-        CHECK(f.stats.tensor_stage_a_reuse_hits == 0);
-        CHECK(f.stats.tensor_stage_a_reuse_misses == 2);
-        CHECK(f.stats.tensor_stage_fetch_cycles == 2 * kColdFill);
+        CHECK(f.stats.tensor_stage_fetch_cycles == 2 * kFill);
     }
-    SECTION("reuse disabled -- the hit case degrades to the miss cost") {
-        StageFixture f(/*pair_slots=*/2, /*a_reuse=*/false);
-        f.run_tmmas({{0x0000, 0x4000}, {0x0000, 0x4100}});
-        CHECK(f.stats.tensor_stage_a_reuse_hits == 0);
-        CHECK(f.stats.tensor_stage_a_reuse_misses == 2);
-        CHECK(f.stats.tensor_stage_fetch_cycles == 2 * kColdFill);
-    }
-    SECTION("hits + misses partition the fills, and fetch cycles agree") {
+    SECTION("fetch cycles are kFill per fill over a mixed stream") {
         StageFixture f;
         f.run_tmmas({{0x0000, 0x4000},
                      {0x0000, 0x4100},
                      {0x0200, 0x4200},
                      {0x0200, 0x4300},
                      {0x0400, 0x4400}});
-        CHECK(f.stats.tensor_stage_a_reuse_hits +
-                  f.stats.tensor_stage_a_reuse_misses ==
-              f.stats.tensor_stage_fills);
+        CHECK(f.stats.tensor_stage_fills == 5);
         CHECK(f.stats.tensor_stage_fetch_cycles ==
-              kColdFill * f.stats.tensor_stage_a_reuse_misses +
-                  kReuseFill * f.stats.tensor_stage_a_reuse_hits);
-        CHECK(f.stats.tensor_stage_a_reuse_hits == 2);
+              kFill * f.stats.tensor_stage_fills);
     }
 }
 
@@ -262,8 +245,8 @@ TEST_CASE("TensorStageBuffer: steady-state cadence stays at array_dim cycles/til
             CHECK(completions[i] - completions[i - 1] == kDim);
         }
         // Every fill landed inside a previous tile's stream, so no start was
-        // ever gated after the first (cold) tile's.
-        CHECK(f.stats.tensor_stage_start_stall_cycles == 1 + kColdFill);
+        // ever gated after the first tile's.
+        CHECK(f.stats.tensor_stage_start_stall_cycles == 1 + kFill);
     }
 
     SECTION("single-slot (no double buffering) -- cadence degrades") {
@@ -274,7 +257,7 @@ TEST_CASE("TensorStageBuffer: steady-state cadence stays at array_dim cycles/til
             CAPTURE(i, completions[i - 1], completions[i]);
             CHECK(completions[i] - completions[i - 1] > kDim);
         }
-        CHECK(f.stats.tensor_stage_start_stall_cycles > 1 + kColdFill);
+        CHECK(f.stats.tensor_stage_start_stall_cycles > 1 + kFill);
     }
 }
 

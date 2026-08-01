@@ -922,8 +922,8 @@ void scenario_done_desc_collision(const Params& p) {
 // which is tensor_stage's business and differs between the two arms: a TMEMZ
 // touches no scratchpad, so the fill behind it runs during the first tile and
 // the tile is long resident; a TMEMLD's burst may not overlap a fill, so the
-// fill is held until the burst cycle has passed and a REUSE fill (2 reads)
-// makes the operands land two cycles later.
+// fill is held until the burst cycle has passed and its operands land only
+// after it.
 template <class Dut>
 uint64_t run_interleave_arm(const Params& p, Op interposed,
                             uint64_t (*ready2_of)(const Params&, uint64_t)) {
@@ -947,8 +947,8 @@ inline uint64_t ready2_resident(const Params& p, uint64_t) {
 }
 inline uint64_t ready2_after_burst(const Params& p, uint64_t c0) {
     // The fill starts the cycle after the TMEMLD's burst (spec section 4.6.1's
-    // non-overlap rule) and is a reuse fill, so str_ready_next3 -- which is
-    // residency two cycles early -- asserts on the fill's first cycle.
+    // non-overlap rule); this arm pins str_ready_next3 -- residency two cycles
+    // early -- to the fill's first cycle.
     (void)p;
     return c0 + 1;
 }

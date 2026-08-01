@@ -175,8 +175,7 @@ module synth_probe_tensor_stage (
         .SLOTS      (SLOTS),
         .DIM        (DIM),
         .BANKS      (BANKS),
-        .ADMIT_DEPTH(8),
-        .A_REUSE    (1)
+        .ADMIT_DEPTH(8)
     ) u_stage (
         .clk               (clk),
         .rst_n             (rst_n),

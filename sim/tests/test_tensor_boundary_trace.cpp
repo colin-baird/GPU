@@ -108,7 +108,6 @@ SimConfig make_fixture_config() {
     config.tmem_rmw_pipeline_depth = kRmwPipelineDepth;
     config.tensor_fifo_depth = kTensorFifoDepth;
     config.tensor_stage_pair_slots = 2;
-    config.tensor_stage_a_reuse = true;
     config.tmem_rows = 512;
     config.shared_mem_banks = kSharedMemBanks;
     config.shared_mem_size_words = 8192;
@@ -127,7 +126,7 @@ SimConfig make_fixture_config() {
 //   x10 = 256, x11 = 512, x12 = 768
 //   TMEMBASE 64
 //   TMMA.LO b=x11 a=x10 imm=4    -> row 68, half 0, full 4-read fill
-//   TMMA.HI b=x12 a=x10 imm=4    -> row 68, half 1, A-reuse (B-only fill)
+//   TMMA.HI b=x12 a=x10 imm=4    -> row 68, half 1, same a_base, full fill
 //   TMEMZ imm=100                -> row 164, one overwrite write
 //   TMEMLD x10 imm=101           -> row 165, one full-bandwidth SMEM burst
 //   TWAIT; ECALL
@@ -370,17 +369,17 @@ std::vector<uint32_t> tile_rows(uint32_t base) {
 std::vector<ExpectedOp> expected_ops() {
     std::vector<ExpectedOp> ops;
 
-    // Warp 0's TMMA.LO: no resident A tile yet, so both phases run -- B's
-    // rows first, then A's.
+    // Warp 0's TMMA.LO: both phases run -- B's rows first, then A's.
     ExpectedOp lo{"TMMA", 0, kWarp0TmemBase + 4, false, kW0ABase, kW0BBaseLo, {}};
     for (uint32_t r : tile_rows(kW0BBaseLo)) lo.fill_reads.push_back(r);
     for (uint32_t r : tile_rows(kW0ABase)) lo.fill_reads.push_back(r);
     ops.push_back(lo);
 
-    // Warp 0's TMMA.HI: same activation base, so the A-reuse hit drops the A
-    // phase entirely and the fill is the B phase alone.
+    // Warp 0's TMMA.HI: the SAME activation base as the LO above, and it
+    // refetches it anyway -- the buffer holds no residency state.
     ExpectedOp hi{"TMMA", 0, kWarp0TmemBase + 4, true, kW0ABase, kW0BBaseHi, {}};
     for (uint32_t r : tile_rows(kW0BBaseHi)) hi.fill_reads.push_back(r);
+    for (uint32_t r : tile_rows(kW0ABase)) hi.fill_reads.push_back(r);
     ops.push_back(hi);
 
     // TMEMZ carries neither SMEM base and no half select; no staging fill.
@@ -391,8 +390,7 @@ std::vector<ExpectedOp> expected_ops() {
     ops.push_back(
         ExpectedOp{"TMEMLD", 0, kWarp0TmemBase + 101, false, kW0ABase, 0, {}});
 
-    // Warp 1's TMMA: its own TMEM base is 0, and its activation tile is not
-    // the resident one, so both fill phases run again.
+    // Warp 1's TMMA: its own TMEM base is 0; both fill phases run as always.
     ExpectedOp w1{"TMMA", 1, 9, false, kW1ABase, kW1BBase, {}};
     for (uint32_t r : tile_rows(kW1BBase)) w1.fill_reads.push_back(r);
     for (uint32_t r : tile_rows(kW1ABase)) w1.fill_reads.push_back(r);
@@ -556,7 +554,7 @@ TEST_CASE("TensorBoundaryTrace: OP_ACCEPT carries resolved rows and per-type fie
     }
 
     // The pair sharing an activation base differs only in the half select --
-    // the property the A-reuse fill below depends on.
+    // the shape the repeated-base fill check below reads.
     REQUIRE(accepts[0].fields[6] != accepts[1].fields[6]);
     REQUIRE(accepts[0].fields[4] == "0");
     REQUIRE(accepts[1].fields[4] == "1");
@@ -691,19 +689,18 @@ TEST_CASE("TensorBoundaryTrace: TMEM_OVW accompanies each overwriting op's compl
 // ---------------------------------------------------------------------------
 // The `read` sub-stream. The schema pins the fill's address walk exactly: one
 // aligned bank-row read per cycle on consecutive cycles, the B (weight) tile's
-// rows first and ascending, then the A (activation) tile's, and on an A-reuse
-// hit the A phase is absent entirely. Fills never overlap each other, a fill
-// may not start until a pending TMEMLD burst has passed, and a TMEMLD's burst
-// is a single read -- so at most one `read` record exists per cycle across
-// both sub-streams.
+// rows first and ascending, then the A (activation) tile's -- both phases, on
+// every fill. Fills never overlap each other, a fill may not start until a
+// pending TMEMLD burst has passed, and a TMEMLD's burst is a single read -- so
+// at most one `read` record exists per cycle across both sub-streams.
 //
 // The expected address sequence is computed from the fixture's operand bases
 // and the spec's ordering rule, so a fill that walked A-then-B, emitted
-// unaligned operand bases instead of bank-row addresses, or refetched the
-// reused activation tile all fail.
+// unaligned operand bases instead of bank-row addresses, or dropped a phase on
+// a repeated activation base all fail.
 // ---------------------------------------------------------------------------
-TEST_CASE("TensorBoundaryTrace: fill reads walk B then A rows ascending, with the "
-          "A phase absent on a reuse hit",
+TEST_CASE("TensorBoundaryTrace: fill reads walk B then A rows ascending on every "
+          "fill",
           "[tensor][trace]") {
     const std::string path = "/tmp/gpu_sim_tensor_boundary_fill.trace";
     const ParsedTrace t = parse_trace(run_fixture(path));
@@ -748,11 +745,11 @@ TEST_CASE("TensorBoundaryTrace: fill reads walk B then A rows ascending, with th
     }
     REQUIRE(consumed == fills.size());
 
-    // The reuse fill really is shorter than the full one: same activation
-    // base, half the reads.
-    REQUIRE(expected[0].fill_reads.size() == 4);
-    REQUIRE(expected[1].fill_reads.size() == 2);
+    // The safety property, made visible: two ops sharing an activation base
+    // present the SAME number of reads as two that do not.
     REQUIRE(expected[0].a_base == expected[1].a_base);
+    REQUIRE(expected[0].fill_reads.size() == 4);
+    REQUIRE(expected[1].fill_reads.size() == 4);
 
     // The TMEMLD burst: one read, at the burst's SMEM base, and it does not
     // share its cycle with any fill read (guaranteed by the one-read-per-cycle

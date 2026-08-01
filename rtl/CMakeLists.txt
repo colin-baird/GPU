@@ -357,14 +357,13 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # slot ledger, an admit queue and a swizzled read-out
         # (tb/tensor_stage/) plus its bound SVA and the admit queue's own
         # checker. Two parameterizations as separate Verilated models -- the
-        # shipped defaults, and a wider slot pool with the reuse compare off at
-        # the MINIMUM admit depth the header's sizing note permits -- crossed
+        # shipped defaults, and a wider slot pool at the MINIMUM admit depth
+        # the header's sizing note permits -- crossed
         # with the rule-5 X-discipline double-run.
         rtl_read_filelist(TENSOR_STAGE_FILES tensor_stage.f)
-        set(STAGE_SFX   s2a8r1 s4a5r0)
-        set(STAGE_SLOTS 2      4)
-        set(STAGE_ADMIT 8      5)
-        set(STAGE_REUSE 1      0)
+        set(STAGE_SFX   s2a8 s4a5)
+        set(STAGE_SLOTS 2    4)
+        set(STAGE_ADMIT 8    5)
         list(LENGTH STAGE_SFX _stage_n)
         math(EXPR _stage_last "${_stage_n} - 1")
         set(STAGE_SVA
@@ -384,7 +383,6 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                 list(GET STAGE_SFX ${_i} _sfx)
                 list(GET STAGE_SLOTS ${_i} _slots)
                 list(GET STAGE_ADMIT ${_i} _admit)
-                list(GET STAGE_REUSE ${_i} _reuse)
                 verilate(${_tb}
                          SOURCES ${TENSOR_STAGE_FILES} ${STAGE_SVA}
                          TOP_MODULE tensor_stage
@@ -392,7 +390,6 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                          VERILATOR_ARGS -Wall --assert
                                         -GSLOTS=${_slots}
                                         -GADMIT_DEPTH=${_admit}
-                                        -GA_REUSE=${_reuse}
                                         --x-assign ${xmode} --x-initial ${xmode})
             endforeach()
             add_test(NAME rtl_tb_tensor_stage_x${xmode} COMMAND ${_tb})
@@ -408,19 +405,16 @@ if(BUILD_TESTS AND VERILATOR_BIN)
              ${CMAKE_CURRENT_SOURCE_DIR}/core/tensor_stage.sv)
         list(APPEND TENSOR_STAGE_MUT_FILES
              ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_stage/mutants/tensor_stage_mut.sv)
-        set(STAGE_MUTATIONS FILL_A_FIRST FILL_DESCENDING REUSE_FETCHES_A
-                            SWIZZLE_IDENTITY NO_KEY_FORWARD READY_EARLY
-                            LOOKAHEAD_ONE NO_BYPASS FILL_DURING_BURST
+        set(STAGE_MUTATIONS FILL_A_FIRST FILL_DESCENDING
+                            SWIZZLE_IDENTITY READY_EARLY
+                            LOOKAHEAD_ONE FILL_DURING_BURST
                             NO_HEAD_BYPASS ACQUIRE_NO_FREEZE)
         set(STAGE_MUT_SCENARIOS
             "TensorStage: a cold fill walks B then A ascending (mutant)"
             "TensorStage: a cold fill walks B then A ascending (mutant)"
-            "TensorStage: a reuse fill is the B phase alone (mutant)"
             "TensorStage: read-out undoes the intra-tile row swizzle (mutant)"
-            "TensorStage: a landing bank row is forwarded to the read-out (mutant)"
             "TensorStage: the start gate opens at fill start plus fetch cycles (mutant)"
             "TensorStage: the start gate opens at fill start plus fetch cycles (mutant)"
-            "TensorStage: a landing bank row is forwarded to the read-out (mutant)"
             "TensorStage: a TMEMLD burst never overlaps a fill (mutant)"
             "TensorStage: each op class is taken when its contract says (mutant)"
             "TensorStage: the read-port grant is held for a fill and released between (mutant)")
@@ -442,7 +436,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      TOP_MODULE tensor_stage_mut
                      PREFIX Vtensor_stage_mut
                      VERILATOR_ARGS -Wall -DMUT_${_mut}
-                                    -GSLOTS=2 -GADMIT_DEPTH=8 -GA_REUSE=1)
+                                    -GSLOTS=2 -GADMIT_DEPTH=8)
             add_test(NAME rtl_tb_tensor_stage_mutate_${_mut_lc}
                      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
                              $<TARGET_FILE:${_tb}> ${_scenario})
@@ -464,7 +458,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  SOURCES ${TENSOR_STAGE_MUT_FILES}
                  TOP_MODULE tensor_stage_mut
                  PREFIX Vtensor_stage_mut
-                 VERILATOR_ARGS -Wall -GSLOTS=2 -GADMIT_DEPTH=8 -GA_REUSE=1)
+                 VERILATOR_ARGS -Wall -GSLOTS=2 -GADMIT_DEPTH=8)
         add_test(NAME rtl_tb_tensor_stage_mutant_baseline
                  COMMAND tb_rtl_tensor_stage_mut_baseline)
 

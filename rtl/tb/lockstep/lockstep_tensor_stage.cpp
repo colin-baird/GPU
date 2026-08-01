@@ -25,8 +25,9 @@
 // frozen by the same global wire it is).
 //
 // What this pins that tb_tensor_stage.cpp does not:
-//   * OP MIXES the directed scenarios do not reach: reuse-heavy and reuse-free
-//     TMMA runs interleaved with TMEMLD bursts and TMEMZ, at spacings that
+//   * OP MIXES the directed scenarios do not reach: TMMA runs with repeated
+//     and with all-distinct activation bases, interleaved with TMEMLD bursts
+//     and TMEMZ, at spacings that
 //     drive the pair slots to full and back, all interleaved at random.
 //   * TAKE-SIDE BACKPRESSURE: str_take withheld for long stretches, so admitted
 //     ops pile up in the admit queue while fills stall on slot capacity.
@@ -71,13 +72,11 @@ using tensor_stage_tb::Row;
 // Mirrors the built DUT's parameters (rtl/CMakeLists.txt).
 constexpr unsigned SLOTS = 2;
 constexpr unsigned ADMIT_DEPTH = 8;
-constexpr unsigned A_REUSE = 1;
 
 Params defaults() {
     Params p;
     p.slots = SLOTS;
     p.admit_depth = ADMIT_DEPTH;
-    p.a_reuse = A_REUSE;
     return p;
 }
 
@@ -204,8 +203,8 @@ struct Scenario {
     StallStormConfig stalls;
     bool freezes = false;
     // Share of TMMAs whose activation base repeats the previous one's — the
-    // MM_TMMA8 idiom the A-operand reuse compare exists for (spec 4.6.1).
-    double reuse_share = 0.0;
+    // MM_TMMA8 idiom's shape, which costs a full refetch like any other fill.
+    double repeat_a_share = 0.0;
     // Per-cycle probability the sequencer takes an op it is allowed to take.
     double take_density = 0.9;
     // Read-port contention: probability a cycle asserts smem_port_busy_q, and
@@ -227,7 +226,6 @@ struct ScenarioResult {
     uint64_t comparisons = 0;
     uint64_t frozen = 0;
     uint64_t fills = 0;
-    uint64_t reuse_fills = 0;
     uint64_t bursts = 0;
     uint64_t reads = 0;
     uint64_t busy_denials = 0;
@@ -253,9 +251,9 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         seed ^ 0x5EA1C0DEu);
     std::vector<Arrival> arrivals = storm.generate(scenario.ops);
 
-    // A-operand reuse is a property of the OP STREAM, not of the spacing, so it
-    // is applied here rather than pushed into the storm: with probability
-    // reuse_share a TMMA repeats the previous TMMA's activation base.
+    // A repeated activation base is a property of the OP STREAM, not of the
+    // spacing, so it is applied here rather than pushed into the storm: with
+    // probability repeat_a_share a TMMA repeats the previous TMMA's base.
     {
         std::mt19937 rng(seed ^ 0xA1105EEDu);
         std::uniform_real_distribution<double> unif(0.0, 1.0);
@@ -263,7 +261,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         bool have_last = false;
         for (Arrival& arrival : arrivals) {
             if (arrival.kind != ArrivalKind::TMMA) continue;
-            if (have_last && unif(rng) < scenario.reuse_share) {
+            if (have_last && unif(rng) < scenario.repeat_a_share) {
                 arrival.a_base = last_a;
             }
             last_a = arrival.a_base;
@@ -386,7 +384,6 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         if (view.smem_rd_en) ++result.reads;
         if (view.seq_take && in.seq_valid && in.seq_cmd.op == Op::TMMA) {
             ++result.fills;
-            if (reference.a_reuse_hit(in)) ++result.reuse_fills;
         }
         if (in.str_take && view.str_valid && view.str_cmd.op == Op::TMEMLD) {
             ++result.bursts;
@@ -577,7 +574,7 @@ std::vector<Scenario> build_scenarios(size_t ops) {
     std::vector<Scenario> scenarios;
     const auto add = [&](const char* name, const ArrivalStormConfig& arrivals,
                          const StallStormConfig& stalls, bool freezes,
-                         double reuse_share, double take_density,
+                         double repeat_a_share, double take_density,
                          double busy_density, unsigned busy_hold,
                          double inflight_full_density) {
         Scenario scenario;
@@ -585,7 +582,7 @@ std::vector<Scenario> build_scenarios(size_t ops) {
         scenario.arrivals = arrivals;
         scenario.stalls = stalls;
         scenario.freezes = freezes;
-        scenario.reuse_share = reuse_share;
+        scenario.repeat_a_share = repeat_a_share;
         scenario.take_density = take_density;
         scenario.busy_density = busy_density;
         scenario.busy_hold = busy_hold;
@@ -597,13 +594,12 @@ std::vector<Scenario> build_scenarios(size_t ops) {
     // The mutation gate runs one iteration, so the first scenario is the one
     // with everything live at once: every perturbation the harness can apply is
     // observable inside it.
-    add("reuse-heavy/dense-stall/contended", dense_tmma, dense, true, 0.7, 0.9,
-        0.15, 4, 0.10);
-    add("reuse-heavy/no-stall", dense_tmma, no_stall, false, 0.7, 0.95, 0.0, 1,
-        0.0);
-    // Reuse-free: every fill is the full four-read cold walk, so the fill
-    // engine never takes the short path and slot pressure is at its highest.
-    add("reuse-free/sparse-stall", dense_tmma, sparse, true, 0.0, 0.95, 0.05, 2,
+    add("repeat-a-heavy/dense-stall/contended", dense_tmma, dense, true, 0.7,
+        0.9, 0.15, 4, 0.10);
+    add("repeat-a-heavy/no-stall", dense_tmma, no_stall, false, 0.7, 0.95, 0.0,
+        1, 0.0);
+    // All-distinct bases, so every fill walks a fresh pair of tiles.
+    add("distinct-a/sparse-stall", dense_tmma, sparse, true, 0.0, 0.95, 0.05, 2,
         0.0);
     // Take-side backpressure: the sequencer starts far fewer tiles than the
     // arrivals offer, so admitted ops pile up and fills stall on slot capacity.
@@ -657,7 +653,6 @@ int main(int argc, char** argv) {
             totals.comparisons += result.comparisons;
             totals.frozen += result.frozen;
             totals.fills += result.fills;
-            totals.reuse_fills += result.reuse_fills;
             totals.bursts += result.bursts;
             totals.reads += result.reads;
             totals.busy_denials += result.busy_denials;
@@ -680,17 +675,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // The vacuity self-check: a sweep that never ran a reuse fill, never burst,
-    // never filled the pair slots and never had the read port denied proved
-    // nothing about the corners it exists to reach, however many cycles it
-    // burned.
+    // The vacuity self-check: a sweep that never ran a fill, never burst, never
+    // filled the pair slots and never had the read port denied proved nothing
+    // about the corners it exists to reach, however many cycles it burned.
     if (options.mutation == Mutation::NONE) {
-        if (totals.fills == 0 || totals.reuse_fills == 0 || totals.bursts == 0 ||
+        if (totals.fills == 0 || totals.bursts == 0 ||
             totals.slots_full == 0 || totals.busy_denials == 0 ||
             totals.inflight_blocks == 0 || totals.frozen == 0) {
             std::cerr << "lockstep_tensor_stage: the sweep never reached a fill ("
-                      << totals.fills << "), a reuse fill (" << totals.reuse_fills
-                      << "), a TMEMLD burst (" << totals.bursts
+                      << totals.fills << "), a TMEMLD burst (" << totals.bursts
                       << "), full pair slots (" << totals.slots_full
                       << "), a denied grant (" << totals.busy_denials
                       << "), an admit blocked by the in-flight gate ("
@@ -707,7 +700,6 @@ int main(int argc, char** argv) {
               << " real_cycles=" << totals.real
               << " frozen_cycles=" << totals.frozen
               << " fills=" << totals.fills
-              << " reuse_fills=" << totals.reuse_fills
               << " bursts=" << totals.bursts << " reads=" << totals.reads
               << " takes=" << totals.takes
               << " slots_full_cycles=" << totals.slots_full

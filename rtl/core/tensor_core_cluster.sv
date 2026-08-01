@@ -224,9 +224,7 @@ module tensor_core_cluster #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2.
     parameter int unsigned SLOTS       = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
     // Admitted-but-not-started capacity (tensor_stage's sizing note).
-    parameter int unsigned ADMIT_DEPTH = 8,
-    // A-operand reuse: spec §4.6.1's tensor_stage_a_reuse.
-    parameter int unsigned A_REUSE     = 1
+    parameter int unsigned ADMIT_DEPTH = 8
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
@@ -411,8 +409,7 @@ module tensor_core_cluster #(
         .SLOTS      (SLOTS),
         .DIM        (DIM),
         .BANKS      (BANKS),
-        .ADMIT_DEPTH(ADMIT_DEPTH),
-        .A_REUSE    (A_REUSE)
+        .ADMIT_DEPTH(ADMIT_DEPTH)
     ) u_stage (
         .clk               (clk),
         .rst_n             (rst_n),

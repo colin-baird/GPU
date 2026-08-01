@@ -22,7 +22,6 @@ Params defaults() {
     Params p;
     p.slots = 2;
     p.admit_depth = 8;
-    p.a_reuse = 1;
     return p;
 }
 
@@ -36,10 +35,6 @@ TEST_CASE("TensorStage: a cold fill walks B then A ascending (mutant)",
           "[rtl][tensor][stage]") {
     scenario_fill_read_order_cold<Vtensor_stage_mut>(defaults());
 }
-TEST_CASE("TensorStage: a reuse fill is the B phase alone (mutant)",
-          "[rtl][tensor][stage]") {
-    scenario_fill_read_order_reuse<Vtensor_stage_mut>(defaults());
-}
 TEST_CASE("TensorStage: the start gate opens at fill start plus fetch cycles "
           "(mutant)", "[rtl][tensor][stage]") {
     scenario_start_gate<Vtensor_stage_mut>(defaults());
@@ -48,9 +43,9 @@ TEST_CASE("TensorStage: read-out undoes the intra-tile row swizzle (mutant)",
           "[rtl][tensor][stage]") {
     scenario_unpermutation<Vtensor_stage_mut>(defaults());
 }
-TEST_CASE("TensorStage: a landing bank row is forwarded to the read-out "
+TEST_CASE("TensorStage: the read-out serves a run begun at the tightest lead "
           "(mutant)", "[rtl][tensor][stage]") {
-    scenario_rdw_bypass<Vtensor_stage_mut>(defaults());
+    scenario_read_out_tightest_lead<Vtensor_stage_mut>(defaults());
 }
 TEST_CASE("TensorStage: a TMEMLD burst never overlaps a fill (mutant)",
           "[rtl][tensor][stage]") {
@@ -63,10 +58,6 @@ TEST_CASE("TensorStage: the read-port grant is held for a fill and released "
 TEST_CASE("TensorStage: each op class is taken when its contract says (mutant)",
           "[rtl][tensor][stage]") {
     scenario_taken_when<Vtensor_stage_mut>(defaults());
-}
-TEST_CASE("TensorStage: a reuse hit serves the resident activation tile "
-          "(mutant)", "[rtl][tensor][stage]") {
-    scenario_a_store_round_robin<Vtensor_stage_mut>(defaults());
 }
 TEST_CASE("TensorStage: a frozen data return keeps its capture pending "
           "(mutant)", "[rtl][tensor][stage]") {

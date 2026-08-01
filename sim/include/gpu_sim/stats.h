@@ -241,18 +241,15 @@ struct Stats {
     // tensor_stage_fetch_cycles is the total 128-B bank-row fetch cycles
     // those fills consumed -- the streamer's true SMEM read-port footprint,
     // which under the buffer is the ownership window rather than the whole
-    // tile period. tensor_stage_a_reuse_hits counts TMMAs whose activation
-    // tile was already resident (a_base == the buffered A tile) so the A
-    // refetch was skipped, halving that fill's cost; _misses counts the rest.
-    // hits + misses == tensor_stage_fills. tensor_stage_start_stall_cycles
-    // counts cycles on which the next op was otherwise eligible to start
-    // (pipeline ordering satisfied) but its operands were not yet resident --
-    // the start gate's cost. It is 0 in steady state, where the fill of tile
-    // n+1 completes during tile n's stream.
+    // tile period. Every fill fetches both tiles, so tensor_stage_fetch_cycles
+    // is exactly 2 x compute_tile_fetches() per fill.
+    // tensor_stage_start_stall_cycles counts cycles on which the next op was
+    // otherwise eligible to start (pipeline ordering satisfied) but its
+    // operands were not yet resident -- the start gate's cost. It is 0 in
+    // steady state, where the fill of tile n+1 completes during tile n's
+    // stream.
     uint64_t tensor_stage_fills = 0;
     uint64_t tensor_stage_fetch_cycles = 0;
-    uint64_t tensor_stage_a_reuse_hits = 0;
-    uint64_t tensor_stage_a_reuse_misses = 0;
     uint64_t tensor_stage_start_stall_cycles = 0;
 
     // SMEM streamer bank model (spec sec 4.6.1 operand contract C1-C3).

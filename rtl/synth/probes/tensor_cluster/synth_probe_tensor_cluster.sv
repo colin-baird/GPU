@@ -1,6 +1,6 @@
 // synth_probe_tensor_cluster — standalone fit-assertion top for
 // tensor_core_cluster at its default shape: CMD_DEPTH 128, SLOTS 2,
-// ADMIT_DEPTH 8, A_REUSE 1 (DIM 16 / BANKS 32 from tensor_pkg).
+// ADMIT_DEPTH 8 (DIM 16 / BANKS 32 from tensor_pkg).
 //
 // RESOURCES are the easy half and are pinned as equalities, because every part
 // has already been fit alone: 112 DSP (the array's 256 MACs, three-per-block
@@ -15,12 +15,11 @@
 //
 //   1. THE SEQUENCER -> STAGE INDEX LEG, measured here for the first time.
 //      tensor_stage's read-out port takes its address COMBINATIONALLY (its
-//      header's "THE INDEX PORT IS COMBINATIONAL" section: a registered port
-//      would put a reuse fill's beat 0 one cycle past the sim-pinned
-//      ready_cycle). So the real path is tensor_seq's beat counters and slot
-//      mux -> across the module boundary -> tensor_stage's SELECT stage
-//      (key forward mux, §2.2 XOR, 5:32 decode, bypass compare) -> flop. P9
-//      measured that SELECT stage from a register inside a lone tensor_stage;
+//      header's read-out section: the port's registers sit inside it, so the
+//      address arrives unregistered). So the real path is tensor_seq's beat
+//      counters and slot mux -> across the module boundary -> tensor_stage's
+//      INDEX CAPTURE flops, which is where that leg now terminates. P9
+//      measured the SELECT decode from a register inside a lone tensor_stage;
 //      nothing has ever measured the leg that drives it. Both units were
 //      designed to keep it thin — tensor_seq's index legs are counter-direct
 //      with at most one 2:1 mux, by explicit design decision — and this fit is
@@ -176,8 +175,7 @@ module synth_probe_tensor_cluster (
     tensor_core_cluster #(
         .CMD_DEPTH  (CMD_DEPTH),
         .SLOTS      (SLOTS),
-        .ADMIT_DEPTH(8),
-        .A_REUSE    (1)
+        .ADMIT_DEPTH(8)
     ) u_cluster (
         .clk                 (clk),
         .rst_n               (rst_n),

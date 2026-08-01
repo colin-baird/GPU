@@ -56,16 +56,19 @@
 // is a move, so it chains on comp_cnt_q and starts at the first TMMA's C; the
 // TMMA behind it chains on the START GATE instead, because its fill may not
 // overlap the TMEMLD's burst. That fill is decided at C+1 at the earliest, its
-// first read lands at C+2, and a reuse fill's lookahead bottoms out on that
-// first read — so the second TMMA starts at C + 2 + TENSOR_RD_LEAD and
-// completes TENSOR_TMMA_LAT later instead of at C + DIM: a gap of
-// 2 + TENSOR_RD_LEAD + TENSOR_TMMA_LAT - DIM = 44 cycles at the defaults.
+// first read lands at C+2, and its lookahead asserts from read index
+// FILL_READS - TENSOR_RD_LEAD = 1 — so the second TMMA starts at
+// C + 3 + TENSOR_RD_LEAD and completes TENSOR_TMMA_LAT later instead of at
+// C + DIM: a gap of
+// 3 + TENSOR_RD_LEAD + TENSOR_TMMA_LAT - DIM = 45 cycles at the defaults.
 //
 // The gap grows one-for-one with each term it chains on, because the two arms
 // chain on different references (cadence vs. completion). The timing model's
-// same gap is 41, and every cycle of the difference is a registered
-// divergence: one from the tile latency (D3, tensor_array.sv), one from the
-// fill decide/act split (tensor_stage.sv), one from the third read-out stage.
+// same gap is 43, and both cycles of the difference are registered
+// divergences: one from the tile latency (D3, tensor_array.sv) and one from
+// the fill decide/act split (tensor_stage.sv). The third read-out stage costs
+// nothing here — its lookahead clamp only binds on a fill shorter than
+// TENSOR_RD_LEAD, and every fill is FILL_READS = 4 reads.
 // The model's 41 is pinned by the interleave test in
 // sim/tests/test_tensor_orchestrator.cpp; this arm shifts with the terms it
 // chains on, which is the property that test exists to hold.

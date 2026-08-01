@@ -30,10 +30,10 @@
 //
 // THE FILL READ ORDER IS THE MODEL'S SHAPE, NOT A RULE IT CHECKS. A fill is a
 // fixed-count walk: FETCH_PER_TILE bank rows of the weight tile ascending from
-// floor(b_base / row_bytes) * row_bytes, then — unless the activation tile is
-// the resident one — FETCH_PER_TILE rows of the activation tile on the same
-// rule. A DUT that walked A first, walked descending, or refetched A on a
-// reuse hit presents a different address on the first cycle it diverges.
+// floor(b_base / row_bytes) * row_bytes, then FETCH_PER_TILE rows of the
+// activation tile on the same rule, every fill. A DUT that walked A first,
+// walked descending, or dropped a phase presents a different address on the
+// first cycle it diverges.
 //
 // INTERFACE LEGALITY. Straddling operand bases (spec section 4.6.1's operand
 // rule C1), a take with no admitted view, a TMEMLD take without a committed
@@ -72,7 +72,6 @@ struct Params {
     unsigned dim = 16;         // spec 4.6.1 tensor_array_dim
     unsigned banks = 32;       // spec 5.7 shared_mem_banks
     unsigned admit_depth = 8;  // admitted-but-not-started capacity
-    unsigned a_reuse = 1;      // spec 4.6.1 tensor_stage_a_reuse
 
     unsigned row_bytes() const { return banks * 4u; }
     unsigned tile_bytes() const { return dim * dim; }
@@ -104,11 +103,9 @@ inline bool straddles(const Params& p, unsigned base) {
     return (base % p.row_bytes()) != 0u;
 }
 
-// compute_stage_fetch_cycles(): B's rows, plus A's unless A is reused.
-inline unsigned fetch_cycles(const Params& p, unsigned a_base, unsigned b_base,
-                             bool a_reused) {
-    return tile_fetches(p, b_base) +
-           (a_reused ? 0u : tile_fetches(p, a_base));
+// compute_stage_fetch_cycles(): B's rows then A's, every fill.
+inline unsigned fetch_cycles(const Params& p, unsigned a_base, unsigned b_base) {
+    return tile_fetches(p, b_base) + tile_fetches(p, a_base);
 }
 
 // The address a fill presents on its read index `k` — fill_read_at(), stated
@@ -248,16 +245,10 @@ class Model {
         w_swz_known_.assign(p_.slots, false);
         a_swz_known_.assign(p_.slots, false);
         w_alloc_ = 0;
-        a_alloc_ = 0;
-        a_res_valid_ = false;
-        a_res_base_ = 0;
-        a_res_slot_ = 0;
         admit_.clear();
         fill_active_ = false;
         fill_cnt_ = 0;
         fill_wslot_ = 0;
-        fill_aslot_ = 0;
-        fill_reuse_ = false;
         fill_a_base_ = 0;
         fill_b_base_ = 0;
         tmemld_pending_ = false;
@@ -283,7 +274,6 @@ class Model {
         Comb c;
 
         const bool is_tmma = in.seq_cmd.op == Op::TMMA;
-        const bool a_hit = a_reuse_hit(in);
 
         // compute_stage_fill_startable(): an op waiting at the arrival head,
         // the previous fill's last read retired, no TMEMLD burst still owed on
@@ -306,15 +296,15 @@ class Model {
         c.str_valid = !admit_.empty() || bypass;
         if (!admit_.empty()) {
             c.str_cmd = admit_.front().cmd;
-            c.str_w_slot = admit_.front().w_slot;
-            c.str_a_slot = admit_.front().a_slot;
+            c.str_w_slot = admit_.front().slot;
             c.str_uses_slot = admit_.front().uses_slot;
         } else {
             c.str_cmd = in.seq_cmd;
             c.str_w_slot = w_alloc_;
-            c.str_a_slot = a_hit ? a_res_slot_ : a_alloc_;
             c.str_uses_slot = is_tmma;
         }
+        // One pair slot addresses both stores.
+        c.str_a_slot = c.str_w_slot;
         c.str_ready = !c.str_uses_slot || slot_ready_[c.str_w_slot];
 
         // The fill address generator: index 0 on the start cycle, then one
@@ -322,11 +312,9 @@ class Model {
         const bool fill_start = admit_fire && is_tmma;
         const bool fill_run = fill_start || fill_active_;
         const unsigned idx = fill_start ? 0u : fill_cnt_;
-        const bool reuse_cur = fill_start ? a_hit : fill_reuse_;
         const unsigned a_base_cur = fill_start ? in.seq_cmd.a_base : fill_a_base_;
         const unsigned b_base_cur = fill_start ? in.seq_cmd.b_base : fill_b_base_;
-        const unsigned last_idx =
-            fetch_cycles(p_, a_base_cur, b_base_cur, reuse_cur) - 1u;
+        const unsigned last_idx = fetch_cycles(p_, a_base_cur, b_base_cur) - 1u;
         const bool fill_last = fill_run && idx == last_idx;
         const unsigned wslot_cur = fill_start ? w_alloc_ : fill_wslot_;
 
@@ -375,7 +363,6 @@ class Model {
 
         const bool is_tmma = in.seq_cmd.op == Op::TMMA;
         const bool is_tmemld = in.seq_cmd.op == Op::TMEMLD;
-        const bool a_hit = a_reuse_hit(in);
         const bool admit_fire = c.seq_take;
         const bool bypass = admit_fire && admit_.empty();
         const bool take_fire = in.str_take;
@@ -383,27 +370,23 @@ class Model {
         const bool pop = take_fire && !admit_.empty();
 
         // The allocation the op being admitted this cycle receives: the
-        // pre-advance round-robin pointers. Captured before anything below
-        // moves them, because both the admit-queue entry and the fill
-        // descriptor carry this pair and not the next one.
+        // pre-advance round-robin pointer. Captured before anything below moves
+        // it, because both the admit-queue entry and the fill descriptor carry
+        // this slot and not the next one.
         const unsigned alloc_w = w_alloc_;
-        const unsigned alloc_a = a_hit ? a_res_slot_ : a_alloc_;
 
         const bool fill_start = admit_fire && is_tmma;
         const bool fill_run = fill_start || fill_active_;
         const unsigned idx = fill_start ? 0u : fill_cnt_;
-        const bool reuse_cur = fill_start ? a_hit : fill_reuse_;
         const unsigned a_base_cur = fill_start ? in.seq_cmd.a_base : fill_a_base_;
         const unsigned b_base_cur = fill_start ? in.seq_cmd.b_base : fill_b_base_;
-        const unsigned last_idx =
-            fetch_cycles(p_, a_base_cur, b_base_cur, reuse_cur) - 1u;
+        const unsigned last_idx = fetch_cycles(p_, a_base_cur, b_base_cur) - 1u;
         const bool fill_last = fill_run && idx == last_idx;
         const bool fill_is_a = idx >= tile_fetches(p_, b_base_cur);
         const unsigned fill_half = fill_is_a
                                        ? idx - tile_fetches(p_, b_base_cur)
                                        : idx;
         const unsigned wslot_cur = fill_start ? alloc_w : fill_wslot_;
-        const unsigned aslot_cur = fill_start ? alloc_a : fill_aslot_;
         const bool burst_fire =
             take_fire && c.str_valid && c.str_cmd.op == Op::TMEMLD;
 
@@ -451,8 +434,8 @@ class Model {
         // SELECT, for the mux one cycle from now. The weight key is forwarded
         // straight off the arriving command on a fill-start cycle aimed at the
         // slot being allocated: the per-slot key is only written at the END of
-        // that cycle, which is exactly a reuse fill's beat-0 index cycle.
-        const unsigned fill_tgt_slot = fill_is_a ? aslot_cur : wslot_cur;
+        // that cycle.
+        const unsigned fill_tgt_slot = wslot_cur;
         const unsigned w_key = (fill_start && alloc_w == in.w_rd_slot)
                                    ? swizzle_key(in.seq_cmd.b_base)
                                    : w_swz_[in.w_rd_slot];
@@ -505,20 +488,11 @@ class Model {
             // The slot's weight tile is about to be replaced, so nothing about
             // its old contents is predictable until this fill's writes land.
             for (unsigned c2 = 0; c2 < p_.dim; c2++) wbuf_known_[alloc_w][c2] = false;
-            if (!a_hit) {
-                a_swz_[alloc_a] = swizzle_key(in.seq_cmd.a_base);
-                a_swz_known_[alloc_a] = true;
-                for (unsigned c2 = 0; c2 < p_.dim; c2++)
-                    abuf_known_[alloc_a][c2] = false;
-            }
+            a_swz_[alloc_w] = swizzle_key(in.seq_cmd.a_base);
+            a_swz_known_[alloc_w] = true;
+            for (unsigned c2 = 0; c2 < p_.dim; c2++)
+                abuf_known_[alloc_w][c2] = false;
             w_alloc_ = (alloc_w + 1u) % p_.slots;
-            // The activation store advances on a fill that actually fetches A,
-            // never on a reuse hit: the reusing op reads the store the previous
-            // fill wrote, which is what makes a reuse cost the B phase alone.
-            if (!a_hit) a_alloc_ = (alloc_a + 1u) % p_.slots;
-            a_res_valid_ = true;
-            a_res_base_ = in.seq_cmd.a_base;
-            a_res_slot_ = alloc_a;
         }
         // The last fill read retires this cycle, so the operands are resident
         // from the next one — the sim's ready_cycle exactly.
@@ -535,8 +509,6 @@ class Model {
             fill_active_ = last_idx != 0;
             fill_cnt_ = 1;
             fill_wslot_ = alloc_w;
-            fill_aslot_ = alloc_a;
-            fill_reuse_ = a_hit;
             fill_a_base_ = in.seq_cmd.a_base;
             fill_b_base_ = in.seq_cmd.b_base;
         } else if (fill_active_) {
@@ -554,7 +526,7 @@ class Model {
         // ---- fill write descriptor for the NEXT cycle -----------------------
         wr_valid_ = fill_run;
         if (fill_run) {
-            wr_slot_ = fill_is_a ? aslot_cur : wslot_cur;
+            wr_slot_ = wslot_cur;
             wr_is_a_ = fill_is_a;
             wr_half_ = fill_half;
         }
@@ -563,11 +535,10 @@ class Model {
         if (pop) admit_.pop_front();
         if (push) {
             // The entry carries the allocation made for the op admitted this
-            // cycle — the pre-advance pointer pair — never the head's.
+            // cycle — the pre-advance pointer — never the head's.
             Entry e;
             e.cmd = in.seq_cmd;
-            e.w_slot = alloc_w;
-            e.a_slot = alloc_a;
+            e.slot = alloc_w;
             e.uses_slot = is_tmma;
             admit_.push_back(e);
         }
@@ -608,20 +579,11 @@ class Model {
     bool owns_port() const { return smem_owned_; }
     unsigned admit_size() const { return static_cast<unsigned>(admit_.size()); }
     unsigned w_alloc() const { return w_alloc_; }
-    unsigned a_alloc() const { return a_alloc_; }
-    bool a_resident_valid() const { return a_res_valid_; }
-    unsigned a_resident_base() const { return a_res_base_; }
 
     unsigned slots_in_use() const {
         unsigned n = 0;
         for (unsigned s = 0; s < p_.slots; s++) n += slot_busy_[s] ? 1u : 0u;
         return n;
-    }
-
-    // Would this cycle's inputs admit the arrival head? A harness uses it to
-    // predict fill starts without reaching into the DUT.
-    bool a_reuse_hit(const Inputs& in) const {
-        return p_.a_reuse != 0 && a_res_valid_ && a_res_base_ == in.seq_cmd.a_base;
     }
 
     // ---- the preconditions the contract leaves undefined --------------------
@@ -631,7 +593,7 @@ class Model {
     }
     // A read port is DEFINED when the addressed slot's section 2.2 key is
     // known — either latched by an earlier fill start, or forwarded off the
-    // command arriving this cycle, which is the reuse fill's beat-0 case.
+    // command arriving this cycle.
     bool w_read_defined(const Inputs& in) const {
         if (w_swz_known_[in.w_rd_slot]) return true;
         const Comb c = comb(in, /*stall=*/false);
@@ -644,8 +606,7 @@ class Model {
  private:
     struct Entry {
         Cmd cmd;
-        unsigned w_slot = 0;
-        unsigned a_slot = 0;
+        unsigned slot = 0;
         bool uses_slot = false;
     };
 
@@ -666,19 +627,12 @@ class Model {
     std::vector<bool> w_swz_known_;
     std::vector<bool> a_swz_known_;
     unsigned w_alloc_ = 0;
-    unsigned a_alloc_ = 0;
-
-    bool a_res_valid_ = false;
-    unsigned a_res_base_ = 0;
-    unsigned a_res_slot_ = 0;
 
     std::deque<Entry> admit_;
 
     bool fill_active_ = false;
     unsigned fill_cnt_ = 0;
     unsigned fill_wslot_ = 0;
-    unsigned fill_aslot_ = 0;
-    bool fill_reuse_ = false;
     unsigned fill_a_base_ = 0;
     unsigned fill_b_base_ = 0;
     bool tmemld_pending_ = false;

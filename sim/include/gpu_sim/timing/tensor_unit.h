@@ -45,10 +45,10 @@ struct TensorOp {
     uint64_t issue_cycle = 0;
     // SMEM operand bases, copied from the functional model's TraceEvent
     // capture (trace_event.h tensor_a_base/tensor_b_base). Consumed by the
-    // operand staging buffer (fetch count per tile, and the A-reuse compare)
-    // and by the streamer bank model below. They do NOT affect the array's
-    // own cadence or completion formula (spec sec 4.6.1) -- only how long the
-    // fill that precedes the stream takes. TMMA sets both (activation,
+    // operand staging buffer (fetch count per tile) and by the streamer bank
+    // model below. They do NOT affect the array's own cadence or completion
+    // formula (spec sec 4.6.1) -- only which addresses the fill that precedes
+    // the stream reads. TMMA sets both (activation,
     // weight); TMEMLD sets a_base only; TMEMZ neither.
     uint32_t a_base = 0;
     uint32_t b_base = 0;
@@ -137,7 +137,7 @@ StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
 //     a slow fill delays a tile START, it never interrupts a tile.
 // The buffer therefore collapses the streamer's SMEM read-port ownership
 // window from the whole 16-cycle tile period down to the fill window
-// (4 cycles at the default geometry, 2 on an A-tile reuse hit).
+// (4 cycles at the default geometry, every tile).
 class TensorUnit : public ExecutionUnit, public RegisteredStage {
 public:
     // `num_banks` is the scratchpad bank count (SimConfig::shared_mem_banks,
@@ -146,15 +146,14 @@ public:
     // pure observation and feeds nothing back into scheduling.
     TensorUnit(uint32_t array_dim, uint32_t fifo_depth, Stats& stats,
                uint32_t num_banks, uint32_t stage_pair_slots = 2,
-               bool stage_a_reuse = true, uint32_t mac_pipeline_depth = 3,
+               uint32_t mac_pipeline_depth = 3,
                uint32_t rmw_pipeline_depth = 3)
         : array_dim_(array_dim), mac_pipeline_depth_(mac_pipeline_depth),
           rmw_pipeline_depth_(rmw_pipeline_depth),
           fifo_depth_(fifo_depth), stats_(stats),
-          num_banks_(num_banks), stage_pair_slots_(stage_pair_slots),
-          stage_a_reuse_(stage_a_reuse) {
+          num_banks_(num_banks), stage_pair_slots_(stage_pair_slots) {
         register_state(&fifo_, &scheduled_, &filled_, &fifo_pushes_total_,
-                       &logical_cycle_, &smem_owned_, &buffered_a_);
+                       &logical_cycle_, &smem_owned_);
     }
 
     // Pipeline-drain query (panic-drain / pipeline_drained()): any queued or
@@ -305,9 +304,6 @@ private:
         // True iff the entry holds a staging pair slot (TMMA only). The slot
         // is held from fill start until the operand stream ends.
         bool occupies_slot = false;
-        // True iff the A refetch was skipped because the activation tile was
-        // already resident.
-        bool a_reused = false;
     };
 
     // One TMEM accumulate write PRESENTED at a queried logical cycle -- the
@@ -329,14 +325,6 @@ private:
     struct FillReadEvent {
         bool valid = false;
         uint32_t address = 0;
-    };
-
-    // The activation tile currently resident in the staging buffer -- the
-    // comparand for the A-reuse check. Tracks the most recent fill, which is
-    // the "currently buffered A tile" in the sense the reuse rule means.
-    struct BufferedTile {
-        bool valid = false;
-        uint32_t base = 0;
     };
 
     // REGISTERED completion-decrement request. commit() applies it: pops
@@ -403,11 +391,10 @@ private:
     // Aligned bank-row reads one tile based at `base` spans -- 2 for a
     // bank-row-aligned 256-B tile at the default geometry.
     uint32_t compute_tile_fetches(uint32_t base) const;
-    // Bank-row fetch cycles one TMMA's fill costs: its B tile's reads plus,
-    // unless the activation tile is already resident, its A tile's. A and B
-    // are fetched on SEPARATE cycles, B's rows first (spec sec 4.6.1).
-    uint32_t compute_stage_fetch_cycles(uint32_t a_base, uint32_t b_base,
-                                        bool a_reused) const;
+    // Bank-row fetch cycles one TMMA's fill costs: its B tile's reads plus its
+    // A tile's, every fill. A and B are fetched on SEPARATE cycles, B's rows
+    // first (spec sec 4.6.1).
+    uint32_t compute_stage_fetch_cycles(uint32_t a_base, uint32_t b_base) const;
     // The bank-row read one fill entry presents at absolute logical cycle `t`,
     // or an invalid record if that entry is not reading that cycle. `op` is the
     // index-aligned FIFO entry the fill belongs to (it carries the bases).
@@ -437,7 +424,6 @@ private:
     Stats& stats_;         // back-pointer
     uint32_t num_banks_;   // config (shared_mem_banks); fill width + bank model
     uint32_t stage_pair_slots_;  // config (tensor_stage_pair_slots)
-    bool stage_a_reuse_;         // config (tensor_stage_a_reuse)
 
     // The orchestrator FIFO: every queued TMEM-writing op from every warp,
     // in arrival order. Entirely owned by this unit (unlike the cross-stage
@@ -465,10 +451,6 @@ private:
     // to release -- the same double-buffered Reg shape as every other
     // cross-stage grant.
     Reg<bool> smem_owned_;
-    // The activation tile resident in the staging buffer (spec sec 4.6.1
-    // A-operand reuse). Updated at every fill; a fill that reuses it leaves
-    // it unchanged.
-    Reg<BufferedTile> buffered_a_;
 
     // Per-cycle scratch flags / requests, consumed and reset at commit().
     Wire<bool> accepted_this_cycle_;
@@ -482,7 +464,6 @@ private:
     struct FillRecord {
         bool valid = false;
         uint32_t fetch_cycles = 0;
-        bool a_reused = false;
     };
     Wire<FillRecord> stage_fill_this_cycle_;
     // The next op to start was otherwise eligible but its operands were not

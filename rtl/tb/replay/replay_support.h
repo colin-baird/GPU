@@ -79,7 +79,7 @@ private:
 // byte(addr) = f(seed, addr): a fixed cheap deterministic hash of the SMEM
 // BYTE ADDRESS. Address-keyed rather than sequence-keyed is the load-bearing
 // property -- two consumers reading the same address (the DUT stimulus and the
-// oracle input, or an A tile reused across two TMMAs) get the same byte with
+// oracle input, or two TMMAs fetching the same A base) get the same byte with
 // no coordination.
 uint8_t generated_byte(uint32_t seed, uint32_t address);
 
