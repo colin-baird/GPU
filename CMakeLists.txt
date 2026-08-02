@@ -221,6 +221,12 @@ if(BUILD_TESTS)
     # to the raw core count. Bare `ctest` stays serial (CTest has no
     # configure-time default); export CTEST_PARALLEL_LEVEL to change that for
     # direct invocations.
+    #
+    # Tests labeled real_long (the multi-minute Python-validated inference
+    # sweeps: gpt2_generate_real_long, gpt2_prefill_real_ref_t200/t288) are
+    # excluded from `check` — they multiply the sweep's wall clock by an order
+    # of magnitude and one of them is RUN_SERIAL. `check-long` runs only that
+    # label set; run both targets for full coverage.
     include(ProcessorCount)
     ProcessorCount(GPU_HOST_CPUS)
     if(GPU_HOST_CPUS EQUAL 0)
@@ -234,7 +240,15 @@ if(BUILD_TESTS)
     add_custom_target(check
                       COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
                               -j ${GPU_TEST_PARALLEL_LEVEL}
+                              -LE real_long
                       WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-                      COMMENT "Running ctest -j${GPU_TEST_PARALLEL_LEVEL}"
+                      COMMENT "Running ctest -j${GPU_TEST_PARALLEL_LEVEL} -LE real_long"
+                      USES_TERMINAL)
+    add_custom_target(check-long
+                      COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
+                              -j ${GPU_TEST_PARALLEL_LEVEL}
+                              -L real_long
+                      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+                      COMMENT "Running ctest -j${GPU_TEST_PARALLEL_LEVEL} -L real_long"
                       USES_TERMINAL)
 endif()

@@ -466,7 +466,10 @@ if(_gpt2_generate_ok)
     # TIMEOUT 21600 (6 h, generous against slower hosts) and RUN_SERIAL: ctest -j
     # must not co-schedule this with the other real gates, both because it would
     # multiply their wall clock and because two of these would not fit in RAM.
-    # This is the slowest test in the suite by an order of magnitude.
+    # This is the slowest test in the suite by an order of magnitude, so it
+    # carries the real_long label: the default `check` sweep excludes it
+    # (-LE real_long); run it via the `check-long` target or
+    # `ctest -L real_long` when the deep-KV logits gate is actually needed.
     add_test(NAME gpt2_generate_real_long
              COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
                      python3 ${CMAKE_SOURCE_DIR}/tools/gpt2_generate.py
@@ -475,5 +478,6 @@ if(_gpt2_generate_ok)
                      --build-dir ${CMAKE_BINARY_DIR}
                      --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
     set_tests_properties(gpt2_generate_real_long
-                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 21600 RUN_SERIAL TRUE)
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 21600 RUN_SERIAL TRUE
+                                    LABELS real_long)
 endif()

@@ -238,11 +238,12 @@ specific check trigger.
 ### Unit tests
 
 ```bash
-cmake --build build --target check     # ctest -j (parallel — the fast path)
-ctest --test-dir build --output-on-failure   # serial
+cmake --build build --target check       # ctest -j -LE real_long (the standing regression)
+cmake --build build --target check-long  # ctest -j -L real_long (the excluded long sweeps)
+ctest --test-dir build --output-on-failure   # serial, everything
 ```
 
-The `check` target runs the suite concurrently (CPU count, capped at 8). Every test is a single-threaded simulator process reporting simulated cycles, so parallelism changes wall time only — the full suite including the real-weights GPT-2 benches drops from ~9 minutes to under 3. Bare `ctest` stays serial (CTest has no configure-time default); export `CTEST_PARALLEL_LEVEL=8` to parallelize direct invocations.
+The `check` target runs the suite concurrently (CPU count, capped at 8) and excludes the `real_long` label — the multi-minute Python-validated inference sweeps (`gpt2_generate_real_long`, `gpt2_prefill_real_ref_t200`/`_t288`). Run those with `check-long` or `ctest -L real_long` when that coverage is needed; the two targets together are the full suite. Every test is a single-threaded simulator process reporting simulated cycles, so parallelism changes wall time only. Bare `ctest` stays serial (CTest has no configure-time default); export `CTEST_PARALLEL_LEVEL=8` to parallelize direct invocations.
 
 Tests live in `sim/tests/`. Each `test_*.cpp` covers a specific subsystem (cache, decoder, scoreboard, branch predictor, timing components, etc.). Top-level CTest also runs Python tooling checks: `timing_naming_lint` and `signal_diagram_ast_snapshot` for timing discipline, and `no_plan_refs_lint` (source comments must not reference `project-plans/` documents — state rationale in place or cite the spec).
 

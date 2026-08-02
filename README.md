@@ -219,16 +219,21 @@ for the full programming model, the residual uniformity contract, and performanc
 From the repository root:
 
 ```bash
-cmake --build build --target check     # ctest -j (parallel — the fast path)
-ctest --test-dir build --output-on-failure   # serial
+cmake --build build --target check       # ctest -j -LE real_long (the standing regression)
+cmake --build build --target check-long  # ctest -j -L real_long (the excluded long sweeps)
+ctest --test-dir build --output-on-failure   # serial, everything
 ```
 
-The `check` target runs the whole suite concurrently (CPU count, capped at 8).
-Every test is one single-threaded simulator process reporting simulated cycle
-counts, so parallelism costs nothing in fidelity; it takes the full suite —
-including the long real-weights GPT-2 benches — from ~9 minutes to under 3.
-Bare `ctest` stays serial because CTest has no configure-time default; export
-`CTEST_PARALLEL_LEVEL=8` if you want direct invocations parallel too.
+The `check` target runs the suite concurrently (CPU count, capped at 8) and
+excludes the `real_long` label — the multi-minute Python-validated inference
+sweeps (`gpt2_generate_real_long`, `gpt2_prefill_real_ref_t200`/`_t288`) that
+would otherwise dominate the sweep's wall clock by an order of magnitude. Run
+those via `check-long` (or `ctest -L real_long`) when that coverage is needed;
+the two targets together are the full suite. Every test is one single-threaded
+simulator process reporting simulated cycle counts, so parallelism costs
+nothing in fidelity. Bare `ctest` stays serial because CTest has no
+configure-time default; export `CTEST_PARALLEL_LEVEL=8` if you want direct
+invocations parallel too.
 
 Top-level CTest also runs Python timing-discipline checks, including the
 accessor lint and the AST signal-diagram snapshot.
@@ -374,7 +379,7 @@ A prompt of 64 or fewer tokens is prefilled at the fixed T=64 shape, so it costs
 
 Prompt limits here are **memory budgets, not kernel shapes**: **1–1024 prompt tokens** (the `wpe` position-embedding extent — the model's own context limit) provided the prefill scratch map fits below the pinned KV-cache base, and **prompt + generated** bounded by the cache plus its score/P scratch fitting the 512 MiB map above that base (at batch 1 that is the full 1024). Every violation is a loud failure quoting the numbers rather than a silent clamp. A prompt of `L ≤ 64` is padded out to T=64 and its logits read from row `L-1`, which is exact rather than approximate: attention is causal and every other stage is per-row, so row `L-1` cannot depend on the padding.
 
-The long free-running path is a standing test, not just a demo: `ctest -R gpt2_generate_real_long` prefills a 200-token prompt and generates 100 tokens at a runtime KV depth of 304, requiring both the ids and every step's raw int32 logits row to be bit-exact against the fixed-point model. It simulates ~1.3 billion cycles, so it is by far the slowest test in the suite.
+The long free-running path is a registered test, not just a demo: `ctest -R gpt2_generate_real_long` prefills a 200-token prompt and generates 100 tokens at a runtime KV depth of 304, requiring both the ids and every step's raw int32 logits row to be bit-exact against the fixed-point model. It simulates ~1.3 billion cycles — by far the slowest test in the suite — so it carries the `real_long` label: the default `check` sweep excludes it, and it runs via the `check-long` target (or `ctest -L real_long`) on demand.
 
 The underlying bench can also be driven directly with a file of int32 token ids (`tools/gpt2_model.py prompt models/gpt2 --text "…" --out ids.bin` writes one, and the committed `study_tokens.bin` is a valid input):
 
