@@ -15,13 +15,21 @@
 
 namespace gpu_sim {
 
-// Environment seed for SimConfig::shared_mem_fixed_mapping: true iff
-// GPU_SIM_SMEM_FIXED_MAPPING is set to a value other than "0". It is read from
-// the field's default initializer, so every SimConfig built anywhere in the
-// tree -- including the ones the self-contained multi-launch benches construct
-// themselves -- picks the override up with no per-bench wiring. Unset
-// environment => false, i.e. no behavioral change.
+// Environment seed for SimConfig::shared_mem_fixed_mapping: true (the
+// architectural default, spec sec 5.7) unless GPU_SIM_SMEM_FIXED_MAPPING is
+// set to "0" -- the legacy bank-parallel conflict-degree charge, retained for
+// A/B comparison. Read from the field's default initializer, so every
+// SimConfig built anywhere in the tree -- including the ones the
+// self-contained multi-launch benches construct themselves -- picks the
+// override up with no per-bench wiring.
 bool smem_fixed_mapping_env_default();
+
+// Environment seed for SimConfig::shared_mem_banks: the spec sec 5.7 default
+// (16) unless GPU_SIM_SHARED_MEM_BANKS names another power of two in
+// [1, WARP_SIZE]. Same default-initializer mechanism as the flag above. The
+// RTL replay capture fixtures pin 32 to match the shipped 32-bank RTL
+// scratchpad until the RTL narrowing lands.
+uint32_t smem_banks_env_default();
 
 struct SimConfig {
     // Warp configuration
@@ -195,10 +203,14 @@ struct SimConfig {
     // Depth of the SECOND cross-stage decoupling FIFO between the AGU and the
     // SharedMemoryUnit (mirrors addr_gen_fifo_depth for the global path).
     uint32_t shared_mem_fifo_depth = 4;
-    // Bank count; must be a power of two and <= WARP_SIZE. Bank conflicts
-    // serialize a warp's 32 word accesses to (max distinct words per bank)
-    // cycles (broadcast-aware: same-word lanes merge).
-    uint32_t shared_mem_banks = 32;
+    // Bank count; must be a power of two and <= WARP_SIZE. The default 16
+    // serves a warp in WARP_SIZE / banks = 2 lane phases (low half first,
+    // spec sec 5.7): a butterfly-routable access costs one bank cycle per
+    // phase, anything else drains word-serially. Under the legacy
+    // conflict-degree charge (shared_mem_fixed_mapping = false) conflicts
+    // serialize to (max distinct words per bank) cycles instead
+    // (broadcast-aware: same-word lanes merge).
+    uint32_t shared_mem_banks = smem_banks_env_default();
     // Fixed per-warp BRAM latency added on top of the bank-conflict count.
     uint32_t shared_mem_bram_latency_cycles = 1;
     // Simple-dual-port (1R1W) scratchpad banks (spec sec 5.7). When true
@@ -208,16 +220,18 @@ struct SimConfig {
     // still waits. False models a single shared read/write port per bank,
     // kept for A/B comparison.
     bool shared_mem_dual_port = true;
-    // Experimental A/B knob for the fixed bank->slot scratchpad datapath: one
-    // shared row address per bank per cycle plus a butterfly routing network,
-    // so an access the network can route in one shot costs a single bank
-    // cycle and anything else is served word-serially at one distinct word
-    // per cycle (smem_fixed_mapping_fast_path() / smem_distinct_word_count(),
-    // shared_memory_unit.h). False -- the default -- charges the
-    // bank-conflict degree. The split is counted either way
-    // (shared_mem_fixed_fast_accesses and peers), so only the charge changes.
-    // Seeded from GPU_SIM_SMEM_FIXED_MAPPING; a field assignment made after
-    // construction takes precedence over the environment.
+    // The fixed bank->slot scratchpad datapath charge (spec sec 5.7, the
+    // architectural model): one shared row address per bank per phase plus a
+    // butterfly routing network, so an access the network can route costs
+    // WARP_SIZE / shared_mem_banks bank cycles (one per lane phase; 2 at the
+    // 16-bank default) and anything else is served word-serially at one
+    // distinct word per cycle (smem_fixed_mapping_fast_path() /
+    // smem_distinct_word_count(), shared_memory_unit.h). False charges the
+    // legacy bank-conflict degree instead, retained for A/B comparison. The
+    // fast/slow split is counted either way (shared_mem_fixed_fast_accesses
+    // and peers), so only the charge changes. Seeded from
+    // GPU_SIM_SMEM_FIXED_MAPPING; a field assignment made after construction
+    // takes precedence over the environment.
     bool shared_mem_fixed_mapping = smem_fixed_mapping_env_default();
 
     // External memory

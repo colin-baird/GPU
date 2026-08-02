@@ -14,7 +14,7 @@
 
 ## Flagship Measured Numbers
 
-All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. "Fixed" = fixed-latency backend; "DDR3" = DRAMSim3 DE-10 Nano DDR3-800. These figures are recorded in plan docs and commit bodies — no CTest pins a cycle count, so this table (not CI) is the drift-sensitive record.
+All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. "Fixed" = fixed-latency backend; "DDR3" = DRAMSim3 DE-10 Nano DDR3-800. These figures are recorded in plan docs and commit bodies — no CTest pins a cycle count, so this table (not CI) is the drift-sensitive record. **All GPT-2 rows carry footnote ³ — measured before the phased 16-bank SMEM default and due a re-measure.**
 
 | Workload | Fixed | DDR3 | Notes |
 |---|---|---|---|
@@ -27,6 +27,8 @@ All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. 
 
 ¹ DDR3 figures predate the RTL-truth realignments (latest: the full oriole pass) and have not been re-measured: prefill was measured at *solely-steering-stork*, batch-1 at *quietly-caching-heron*, the B=16 step at finch P8. The realignments moved the fixed numbers < ±0.25% on prefill but ~+1.0% on the B=16 step. Always quote fixed and DDR3 together — the gap is real (1.35× on the B=16 step at finch P8) and widens as compute shrinks.
 ² Measured at finch P4, before the realignments.
+
+³ **Every GPT-2 figure above predates the phased 16-bank SMEM default (2026-08-02: spec §5.7 rewrite; `shared_mem_banks` 32 → 16, `shared_mem_fixed_mapping` default-on) and is due a re-measure.** The micro-suite A/B against the pre-change tree bounds the expected movement: tensor-bound benches 0 … +1.9% (`matmul_shared_cc` +0.70% — the 8-read fill still fits the 16-cycle tile shadow, `tensor_tile_cycles` flat), reduction benches +8.4 / +9.6% (`softmax_cc` / `rmsnorm_cc` — every access stays fast-path; the cost is the two-phase BROADCAST delivery, 2 cycles where the 32-bank butterfly delivered in 1; a dedicated broadcast fan-out in the narrowed RTL is the recorded recovery lever), stride-1/row-aligned benches 0.00%. The `.S` matmul references moved **+43.7%** — *not* a narrowing cost: their half-line SIMT staging pass was already word-serial under the fixed datapath at 32 banks (`shared_mem_fixed_slow_accesses` = 640 in the baseline counters), and the charge flip surfaced what the legacy degree model had been hiding; the C kernels stage via the copy engine and are unaffected. The `.S`-vs-C parity-canary role is correspondingly weakened for SMEM-staging comparisons.
 
 **Prefill T=64 progression** (each step = one closed plan): 58.8M → 54.3M (fused epilogs + M32 lm_head, *keenly-fusing-swift*) → 50.7M (copy engine, *swiftly-ferrying-osprey*) → 48.1M (4-warp `MM_MT16` lm_head, M pads to 16) → 43.76M (warp-specialized matmuls, *solely-steering-stork*; re-pinned unchanged at 43,755,231 by *firmly-braiding-finch*) → 43,780,355 (array latency S+33→S+51 realignment, +0.057%) → 43,681,312 (TMEM RMW S+51→S+54 + `TMEMRD` parity issue gate, *partitioned-sniffing-quasar* — net −0.23%) → **43,633,462** (the full RTL-truth realignment: fill decide/act, `RD_LEAD` 3, array input stage, move chain-point S+1 / completion S+2 — net −0.11%: the chain-anchored move rule recovers more than the added pipeline stages cost).
 
@@ -149,8 +151,15 @@ across both `ENG_WRITE_CLIENT` values and both `--x-assign` modes; directed smok
 new modules gated against the sim's predicate/count helpers by random sweep; the prior
 L1–L3 collateral for the retired datapath is deleted, and the full ladder is rebuilt against
 fit-confirmed RTL) — the agreed prototype-first sequencing: fit gate first, then the §5.7
-rewrite, sim realignment and ladder rebuild. **Spec §5.7 still states the degree-based
-serialization; the divergence is deliberate and tracked in `UNTESTED.md`.**
+rewrite, sim realignment and ladder rebuild. **Update 2026-08-02: the §5.7 rewrite has landed
+ahead of the fit gate, at the NARROWED geometry** — the spec now specifies the phased fixed
+bank→slot service at a **16-bank default** (2 lane phases, low first) and the sim's
+fixed-mapping charge is default-on with the idealized phased costs (fast = 2 phase cycles,
+slow = distinct words; tensor fill and `TMEMLD` burst geometry-derived); this 32-bank
+prototype's round-5 pipeline terms (two-cycle election, delivery ranks, the read cut, the
+admission +1) remain registered divergences the narrowed rebuild re-derives — tracked in
+`UNTESTED.md`. The replay capture fixtures pin `GPU_SIM_SHARED_MEM_BANKS=32` so tier 1 stays
+same-geometry.
 
 Scope notes standing from the SMEM bring-up: the single-port fallback
 (`shared_mem_dual_port=false`) is **out of RTL scope** (no parameter, no logic — sim-only, as the
@@ -158,8 +167,9 @@ spec's A/B knob); `shared_mem_bram_latency_cycles` is likewise sim-only as a kno
 realizes the default of 1 **structurally** (the capture stage is that cycle; a different
 latency is another pipeline stage, not a parameter); **SIMT-face L2 replay is deferred to LD/ST bring-up** (the boundary trace
 carries no SHLD/SHST stream and no producer RTL exists); the duplicate-word SHST winner
-(highest-index merged lane, from the functional model's ascending lane sweep) is sim-defined
-behavior the spec does not state — the §5.7 clarification lands with the post-fit rewrite.
+(highest-index merged lane, from the functional model's ascending lane sweep) is now **spec
+text** (§5.7, landed 2026-08-02 with the phased-model rewrite, which also derives the
+low-phase-first service order from it).
 
 **L4 verdict — the single-cycle SIMT scatter datapath is FIT-REFUTED on the 5CSEBA6.** P11 ran
 twice: the full-width form measured 42,701/41,910 ALM (102%, unplaceable — 24.3 K ALUTs of

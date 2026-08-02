@@ -271,13 +271,17 @@ TEST_CASE("SmemStreamArbitration: a bank-conflict-heavy SHLD delays a following 
         return r.tmma_completion_cycle;
     };
 
-    // Stride 4B: lane L -> word L -> bank L (all distinct banks) -> degree 1.
+    // Stride 4B: lane L -> word L -> bank L & 15, both phases bijective and
+    // row-uniform (phase 0 reads row 0, phase 1 row 1) -> fast, 2 service
+    // cycles.
     uint64_t free_completion = run_case(4);
-    // Stride 128B: lane L -> word L*32 -> bank (L*32)&31 = 0 for every lane
-    // (all 32 lanes collide on bank 0 with distinct words) -> degree 32.
+    // Stride 128B: lane L -> word L*32 -> bank 0 for every lane with 32
+    // distinct words. Routable (every bank bit force-able) but the rows
+    // differ within each phase, so the load takes the word-serial drain: 32
+    // service cycles. Extra occupancy = 32 - 2 = 30.
     uint64_t heavy_completion = run_case(128);
 
-    REQUIRE(heavy_completion - free_completion == 31);
+    REQUIRE(heavy_completion - free_completion == 30);
 }
 
 // ---------------------------------------------------------------------------
@@ -314,11 +318,12 @@ TEST_CASE("SmemStreamArbitration: SMEM releases at fill end -- one tile's grant 
 
     // Exact window: 1 cycle to stage the grant (the REGISTERED acquire), 1
     // cycle to DECIDE the fill (the decide/act split -- the decision claims
-    // the slot but drives no address), then 4 bank-row reads for the tile pair
-    // (a 256-B tile is two 128-B aligned reads, and A and B are fetched on
-    // separate cycles) = 6. Well under the array_dim+1 = 17-cycle stream
-    // window a direct-streaming model would charge.
-    REQUIRE(r.final_tensor_stream_smem_blocked_cycles == 6);
+    // the slot but drives no address), then 8 bank-row reads for the tile pair
+    // (a 256-B tile is four 64-B aligned reads at the default 16-bank
+    // geometry, and A and B are fetched on separate cycles) = 10. Well under
+    // the array_dim+1 = 17-cycle stream window a direct-streaming model would
+    // charge.
+    REQUIRE(r.final_tensor_stream_smem_blocked_cycles == 10);
 }
 
 // ---------------------------------------------------------------------------
@@ -345,25 +350,25 @@ TEST_CASE("SmemStreamArbitration: the grant window tracks staging fetches, and "
                               f.stats);
     };
 
-    // One tile: grant handoff (1) + fill decision (1) + reads (2 for A + 2
-    // for B) = 6.
+    // One tile: grant handoff (1) + fill decision (1) + reads (4 for A + 4
+    // for B at the default 16-bank geometry) = 10.
     auto [one_tile, one_stats] =
         run_prog({TMMA_LO(0, 0, 0), TWAIT(), ECALL()});
-    CHECK(one_tile == 6);
+    CHECK(one_tile == 10);
     CHECK(one_stats.tensor_stage_fills == 1);
-    CHECK(one_stats.tensor_stage_fetch_cycles == 4);
+    CHECK(one_stats.tensor_stage_fetch_cycles == 8);
 
     // Two tiles sharing the SAME activation tile (both a_base = x0 = 0): the
-    // second fill refetches A anyway, so it costs 4 fetches, and its reads run
+    // second fill refetches A anyway, so it costs 8 fetches, and its reads run
     // back-to-back with the first's (the grant is never released between them,
     // because the second fill is decided on the very cycle the first presents
     // its last read). The pair therefore costs one decide cycle, not two:
-    // 6 + 4 = 10.
+    // 10 + 8 = 18.
     auto [two_repeat, repeat_stats] =
         run_prog({TMMA_LO(0, 0, 0), TMMA_LO(0, 0, 1), TWAIT(), ECALL()});
-    CHECK(two_repeat == 10);
+    CHECK(two_repeat == 18);
     CHECK(repeat_stats.tensor_stage_fills == 2);
-    CHECK(repeat_stats.tensor_stage_fetch_cycles == 8);
+    CHECK(repeat_stats.tensor_stage_fetch_cycles == 16);
 
     // Two tiles with DISTINCT activation tiles cost the same.
     auto [two_distinct, distinct_stats] = run_prog({
@@ -374,7 +379,7 @@ TEST_CASE("SmemStreamArbitration: the grant window tracks staging fetches, and "
         ECALL(),
     });
     CHECK(distinct_stats.tensor_stage_fills == 2);
-    CHECK(distinct_stats.tensor_stage_fetch_cycles == 8);
+    CHECK(distinct_stats.tensor_stage_fetch_cycles == 16);
     // The load-bearing equality: read-port ownership does not depend on
     // whether the activation base repeated.
     CHECK(two_distinct == two_repeat);

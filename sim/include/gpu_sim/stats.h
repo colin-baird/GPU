@@ -235,9 +235,10 @@ struct Stats {
     // (shared_memory_unit.h) irrespective of config.shared_mem_fixed_mapping:
     // the predicates are pure, so a run charging the bank-conflict degree
     // still reports what the fixed-mapping datapath would cost.
-    // ..._fast_accesses counts accesses that datapath serves in one bank
-    // cycle (a butterfly-routable lane->bank mapping; loads additionally in
-    // one bank row, stores additionally at conflict degree 1);
+    // ..._fast_accesses counts accesses that datapath serves in
+    // WARP_SIZE / banks bank cycles, one per lane phase (a butterfly-routable
+    // lane->bank mapping; loads additionally per-phase row-uniform, stores
+    // additionally all-XOR bijective or per-phase row-uniform);
     // ..._slow_accesses counts the rest, which it serves word-serially, and
     // ..._slow_cycles sums their distinct-word counts -- the bank-cycle total
     // the slow path costs.

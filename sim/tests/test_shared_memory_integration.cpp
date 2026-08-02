@@ -295,7 +295,12 @@ TEST_CASE("Shared memory integration: cross-warp visibility (per-SM scope)",
 // ---------------------------------------------------------------------------
 TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
           "vs conflict-free", "[integration][shared_memory][timing]") {
-    constexpr uint32_t kNumAccesses = 4;  // back-to-back SHLDs
+    // Enough back-to-back SHLDs that the conflict arm's serial drains
+    // dominate the kernel's own instruction stream: with only a handful of
+    // accesses, the ~33-cycle drains overlap the preamble/scoreboard chain
+    // that bounds the conflict-free arm, and the measured delta collapses to
+    // the last drain's tail rather than the per-access difference.
+    constexpr uint32_t kNumAccesses = 16;  // dest regs x10..x25
     constexpr int32_t kStrideFree = 4;     // bytes: lane L -> word L -> bank L
     constexpr int32_t kStrideConflict = 128; // bytes: lane L -> word L*32 -> bank 0
 
@@ -303,7 +308,9 @@ TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
     // distinct, observable per-lane values. The chunk covers both stride
     // patterns: lanes 0..31 read words 0..31 (free) or 0,32,64,...,31*32
     // (conflict).
-    constexpr uint32_t kMaxWord = 32 * 32;  // covers stride-32-words across 32 lanes
+    // Covers the conflict arm's largest address: lane 31 of access 15 reads
+    // word 32*31 + 32*15 = 1472.
+    constexpr uint32_t kMaxWord = 2048;
 
     auto run_kernel = [&](int32_t stride_bytes) -> std::pair<uint64_t, Stats> {
         ShmemFixture f;
@@ -325,28 +332,24 @@ TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
         // case the inter-access offset must be a multiple of 128 to keep the
         // 32-way conflict on bank 0 across all kNumAccesses warp-accesses.
         const int32_t inter_access_bytes = stride_bytes * static_cast<int32_t>(WARP_SIZE);
-        // For stride 4 (free): inter_access = 128 bytes (next conflict-free
-        // group of 32 contiguous words). For stride 128 (conflict): inter_access
-        // = 4096 bytes — but that overflows imm12 (range -2048..+2047). To
-        // stay inside imm12 we use a smaller batch (kNumAccesses=4) and keep
-        // every inter-access offset within bounds. With stride_bytes=128 and
-        // kNumAccesses=4, the inter-access groups are at offsets 0/4/8/12,
-        // which all live within the same bank-0 row — but each access then
-        // hits the SAME 32 words, which means the second access broadcasts
-        // off the per-lane address from the FIRST access' word. That would
-        // give degree 1 for all but the first access. To keep the conflict
-        // pattern, we instead vary the per-access imm by a single word
-        // (4 bytes) so each access shifts the bank by 1 — still degree 32
-        // because the per-lane stride dominates.
+        // The inter-access offset must be a BANK-ROW multiple (128 B covers
+        // both the 16-bank default's 64 B rows and a 32-bank run's 128 B
+        // rows): the free arm's accesses then stay bank-row-aligned
+        // stride-1 groups — inside the per-bit XOR family, fast-path at
+        // every geometry — while the conflict arm's stay all-on-one-bank
+        // (word = L*32 + 32i keeps bank = 0 for every lane and access). A
+        // WORD-granular offset (i*4) would silently break the free arm's
+        // baseline: stride-1 at a non-row-aligned base is NOT in the XOR
+        // family (the +i carries through the bank field), so all but access
+        // 0 would take the word-serial drain in BOTH arms and the measured
+        // delta would collapse to one access's worth. imm12 bound: the
+        // largest offset is (kNumAccesses-1)*128 = 1920 < 2047.
         //
-        // Concrete plan (works for both stride values):
-        //   for i in 0..kNumAccesses-1: SHLD x10+i, x1, i*4
-        // For stride 4 (free):     lane L access i: word = L + i, bank = (L+i)&31. degree 1.
-        // For stride 128 (conflict): lane L access i: word = L*32 + (i>>2) when i%4==0
-        //   — but i*4 / 4 = i, so word = L*32 + i; bank = i&31. All 32 lanes
-        //   share the same bank = i&31 with distinct words. degree = 32.
-        // Both patterns hold; using a per-access offset of i*4 (one word)
-        // gives the right conflict structure with imm12 well within bounds.
+        //   for i in 0..kNumAccesses-1: SHLD x10+i, x1, i*128
+        // Free (stride 4):      lane L access i: word = L + 32i — aligned
+        //   stride-1 group, fast path (2 service cycles at 16 banks).
+        // Conflict (stride 128): lane L access i: word = 32L + 32i — every
+        //   lane on bank 0 with 32 distinct words; word-serial, 32 cycles.
 
         std::vector<uint32_t> prog;
         // Preamble: x1 += lane_id * stride_bytes
@@ -355,7 +358,7 @@ TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
 
         for (uint32_t i = 0; i < kNumAccesses; ++i) {
             const uint32_t rd = 10 + i;  // distinct dest registers
-            prog.push_back(SHLD(rd, 1, static_cast<int32_t>(i * 4)));
+            prog.push_back(SHLD(rd, 1, static_cast<int32_t>(i * 128)));
         }
         prog.push_back(ECALL());
 
@@ -382,10 +385,13 @@ TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
     REQUIRE(stats_free.shared_mem_stores == 0);
     REQUIRE(stats_conflict.shared_mem_stores == 0);
 
-    // Conflict-free: every SHLD has degree 1 → histogram[0] increments
-    // kNumAccesses times; the (degree-1) extra-cycle counter stays zero.
-    REQUIRE(stats_free.shared_mem_conflict_histogram[0] == kNumAccesses);
-    REQUIRE(stats_free.shared_mem_bank_conflicts == 0);
+    // Stride-1 at the default 16-bank geometry: whole-warp degree 2 (each
+    // bank hosts lanes L and L+16 with distinct words) → histogram[1]
+    // increments kNumAccesses times and the (degree-1) counter adds 1 per
+    // access. This is the phased service, not a slowdown — the access is
+    // fast-path at 2 service cycles.
+    REQUIRE(stats_free.shared_mem_conflict_histogram[1] == kNumAccesses);
+    REQUIRE(stats_free.shared_mem_bank_conflicts == kNumAccesses);
 
     // 32-way conflict: every SHLD has degree 32 → histogram[31] increments
     // kNumAccesses times; the (degree-1) counter accumulates
@@ -394,12 +400,13 @@ TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
     REQUIRE(stats_conflict.shared_mem_bank_conflicts ==
             static_cast<uint64_t>(WARP_SIZE - 1) * kNumAccesses);
 
-    // Hand-derived timing claim: per-access cost differs by exactly
-    // (WARP_SIZE - 1) = 31 cycles (degree 32 vs degree 1; bram_latency
-    // cancels). Across kNumAccesses serialized warp-accesses, the expected
-    // cycle-count delta is `31 * kNumAccesses`. The kernels share their
-    // entire pipeline-fill / drain envelope, so the delta is the only
-    // moving piece.
+    // Hand-derived timing claim: per-access cost differs by exactly 30
+    // cycles at the default 16-bank geometry — the all-same-bank load is
+    // word-serial (32 distinct words) while the stride-1 load is fast at
+    // WARP_SIZE/banks = 2 service cycles; bram_latency cancels. Across
+    // kNumAccesses serialized warp-accesses, the expected cycle-count delta
+    // is `30 * kNumAccesses`. The kernels share their entire pipeline-fill /
+    // drain envelope, so the delta is the only moving piece.
     //
     // We allow a small wobble band to absorb writeback-arbiter contention
     // (the SharedMemoryUnit shares the LDST writeback port with the global
@@ -408,9 +415,9 @@ TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
     // The band is tight enough to fail loudly on a degree-stubbed regression
     // (which would give delta ~= 0).
     const uint64_t cycle_delta = cycles_conflict - cycles_free;
-    const uint64_t expected_delta = static_cast<uint64_t>(WARP_SIZE - 1) * kNumAccesses;
-    // Tolerance: ±25% (=> ±31 cycles for the 124-cycle nominal delta) — plenty
-    // to absorb constant-offset wobble but well below the 124-cycle nominal,
+    const uint64_t expected_delta = static_cast<uint64_t>(WARP_SIZE - 2) * kNumAccesses;
+    // Tolerance: ±25% (=> ±30 cycles for the 120-cycle nominal delta) — plenty
+    // to absorb constant-offset wobble but well below the 120-cycle nominal,
     // so a stubbed-to-zero conflict drain (delta ~= 0) fails the lower bound.
     const uint64_t lower = (expected_delta * 3) / 4;
     const uint64_t upper = (expected_delta * 5) / 4;
@@ -503,11 +510,12 @@ TEST_CASE("Shared memory integration: mixed global + shared LD/ST coexist",
     REQUIRE((f.stats.cache_hits + f.stats.cache_misses) >= 1);
     REQUIRE(f.stats.external_memory_writes >= 1);
 
-    // The SHLD/SHST are stride-1-word (lane L -> word L -> bank L), so the
-    // shared accesses are conflict-free: degree 1 histogram bucket should
-    // hold both warp-accesses; the conflict counter is zero.
-    REQUIRE(f.stats.shared_mem_conflict_histogram[0] == 2);
-    REQUIRE(f.stats.shared_mem_bank_conflicts == 0);
+    // The SHLD/SHST are stride-1-word (lane L -> word L -> bank L & 15 at
+    // the default 16-bank geometry): whole-warp degree 2, the two-phase
+    // fast-path service. Both warp-accesses land in the degree-2 bucket and
+    // the (degree-1) counter adds one cycle per access.
+    REQUIRE(f.stats.shared_mem_conflict_histogram[1] == 2);
+    REQUIRE(f.stats.shared_mem_bank_conflicts == 2);
 
     // The global LD is coalesced (stride 4 bytes, all 32 lanes in one
     // 128-byte cache line) — the single-line bucket must register an access.

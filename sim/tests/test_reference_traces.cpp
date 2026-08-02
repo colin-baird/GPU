@@ -72,6 +72,11 @@ struct PipeRun {
         config.start_pc = 0;
         config.instruction_buffer_depth = 3;          // spec default
         config.external_memory_latency_cycles = 17;   // spec default
+        // The reference traces are hand-derived at the 32-bank scratchpad
+        // geometry (timing_reference_traces.md states this explicitly); pin
+        // it so the traces stay valid independent of the architectural
+        // default.
+        config.shared_mem_banks = 32;
         // multiply_pipeline_stages default 3; DIVIDE/TLOOKUP latencies compile-time.
     }
 
@@ -129,6 +134,11 @@ std::optional<uint64_t> tmma_completion_cycle(const std::vector<uint32_t>& prog,
     config.num_warps = num_warps;
     config.start_pc = 0;
     config.instruction_buffer_depth = 3;
+    // The Group E reference traces are hand-derived at the 32-bank geometry
+    // (timing_reference_traces.md states the derivation geometry explicitly);
+    // pin it so the traces stay valid independent of the architectural
+    // default.
+    config.shared_mem_banks = 32;
     FunctionalModel model(config);
     for (size_t i = 0; i < prog.size(); ++i)
         model.instruction_memory().write(static_cast<uint32_t>(i), prog[i]);

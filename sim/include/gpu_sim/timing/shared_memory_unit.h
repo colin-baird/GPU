@@ -8,8 +8,9 @@
 
 namespace gpu_sim {
 
-// Number of bank-cycles a warp's ACTIVE-lane word accesses require under a
-// 32-bank scratchpad: the maximum (over banks) of the count of distinct word
+// Number of bank-cycles a warp's ACTIVE-lane word accesses require under an
+// idealized bank-parallel drain (the legacy charge model, spec sec 5.7): the
+// maximum (over banks) of the count of distinct word
 // indices that map to that bank. For every served bank, residual lanes reading
 // the SAME word as that bank's leader merge into the leader's access
 // (broadcast); lanes whose bank is already claimed this cycle but whose word
@@ -34,26 +35,32 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
                               uint32_t active_mask = 0xFFFFFFFFu);
 
 // Classifies a warp's ACTIVE-lane word accesses by the lane->bank routing
-// shape a single-cycle service would require of the scratchpad datapath
-// (Stats::SmemAccessPattern). Peer of bank_conflict_degree() -- same inputs,
-// same active-lane exclusion -- and the single source of truth for the
-// shared_mem_pattern_loads / shared_mem_pattern_stores histograms.
-// Precedence: degree >= 2 -> CONFLICTED; one distinct word -> BROADCAST;
-// differing bank rows -> MULTI_ROW; then within a single shared bank row:
-// duplicate words -> SEG_BROADCAST, bank(l) == l ^ s for one constant s ->
-// IDENTITY (s == 0) or XOR_PERM, anything else -> ROW_PERM.
+// shape the phased scratchpad datapath would require (spec sec 5.7: lanes
+// [p*banks, (p+1)*banks) are served on service cycle p, low phase first, so
+// every clause is evaluated PER PHASE; num_banks == WARP_SIZE degenerates to
+// one phase and the whole-warp reading). Peer of bank_conflict_degree() --
+// same inputs, same active-lane exclusion -- and the single source of truth
+// for the shared_mem_pattern_loads / shared_mem_pattern_stores histograms.
+// Precedence: two same-phase lanes on one bank with different words ->
+// CONFLICTED; one distinct word -> BROADCAST; some phase spans multiple bank
+// rows -> MULTI_ROW; then with every phase row-uniform: same-phase duplicate
+// words -> SEG_BROADCAST, bank(l) == (l ^ s) & (banks-1) for one constant s
+// -> IDENTITY (s == 0) or XOR_PERM, anything else -> ROW_PERM.
 Stats::SmemAccessPattern smem_access_pattern(
     const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
     uint32_t active_mask = 0xFFFFFFFFu);
 
-// True iff a warp's ACTIVE-lane word accesses are servable in a SINGLE cycle
-// by a fixed bank->slot scratchpad datapath: the banks share one row address
-// per cycle and lanes reach them through a butterfly routing network whose
-// per-bit control is either a constant XOR or a force-to-constant. Peer of
-// bank_conflict_degree() -- same inputs, same active-lane exclusion, same
-// assertions -- and the predicate behind the fixed-mapping charge
-// (SharedMemoryUnit's `fixed_mapping` mode) and the
-// shared_mem_fixed_fast_accesses / shared_mem_fixed_slow_accesses counters.
+// True iff a warp's ACTIVE-lane word accesses are servable in
+// WARP_SIZE / num_banks bank cycles -- one per lane phase, low phase first
+// (spec sec 5.7) -- by the fixed bank->slot scratchpad datapath: each service
+// cycle the banks share one row address and one phase's lanes reach them
+// through a butterfly routing network whose per-bit control is either a
+// constant XOR or a force-to-constant, with the SAME controls on every phase
+// (one detector verdict per access). Peer of bank_conflict_degree() -- same
+// inputs, same active-lane exclusion, same assertions -- and the predicate
+// behind the fixed-mapping charge (SharedMemoryUnit's `fixed_mapping` mode)
+// and the shared_mem_fixed_fast_accesses / shared_mem_fixed_slow_accesses
+// counters.
 //
 // Routability test. Write bank(l) = word(l) & (num_banks - 1) and
 // t(l) = bank(l) ^ (l & (num_banks - 1)) -- the butterfly control the lane
@@ -63,21 +70,25 @@ Stats::SmemAccessPattern smem_access_pattern(
 // constant). The mapping is routable iff every bit k in
 // [0, log2(num_banks)) is realizable.
 //
-// Direction. A LOAD also requires all active lanes to lie in ONE bank row --
-// the read side drives a single shared row address to every bank. Row
-// uniformity plus routability already implies conflict degree 1, so loads
-// need no separate degree check. A STORE is fast iff the mapping is all-XOR
-// bijective (t(l) agrees on every bit -- no force stages, so every active
-// lane lands in its own bank and rows are free, carried per lane by the
-// write network) OR row-uniform (the load condition). Both arms give degree
-// 1 by construction. A force-bit mapping whose rows differ per lane takes
-// the word-serial path even when its conflict degree is 1: accepting it
-// would require a collision-group row compare in the detector -- several
-// times the logic and depth of the disagreement folds that decide every
-// other clause -- for a shape no measured workload produces.
+// Direction. A LOAD also requires each PHASE's active lanes to lie in one
+// bank row -- the read side drives a single shared row address per service
+// cycle, and different phases may name different rows. Per-phase row
+// uniformity plus routability makes every phase conflict-free, so loads need
+// no separate degree check. A STORE is fast iff the mapping is all-XOR
+// bijective (t(l) agrees on every bit -- two lanes then share a bank iff
+// their indices are congruent mod num_banks, i.e. iff they are in different
+// phases, so no phase double-books a bank and rows are free, carried per
+// lane by the write network) OR per-phase row-uniform (the load condition).
+// Both arms make every phase conflict-free by construction. A force-bit
+// mapping whose rows differ within a phase takes the word-serial path even
+// when conflict-free: accepting it would require a collision-group row
+// compare in the detector -- several times the logic and depth of the
+// disagreement folds that decide every other clause -- for a shape no
+// measured workload produces.
 //
-// Accesses this predicate rejects fall to the word-serial slow path, costed
-// by smem_distinct_word_count().
+// num_banks == WARP_SIZE is one phase and the whole-warp reading. Accesses
+// this predicate rejects fall to the word-serial slow path, costed by
+// smem_distinct_word_count().
 bool smem_fixed_mapping_fast_path(
     const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
     uint32_t active_mask, bool is_load);
@@ -113,18 +124,21 @@ public:
     // ports concurrently with an active stream. Defaulted so existing call
     // sites model the default (dual-port) hardware.
     //
-    // `fixed_mapping` selects the fixed bank->slot datapath model (config
-    // shared_mem_fixed_mapping): an access whose lane->bank mapping the
-    // butterfly network can route in one shot
-    // (smem_fixed_mapping_fast_path()) costs one bank cycle, and anything
-    // else is served word-serially at one distinct word per cycle
-    // (smem_distinct_word_count()). False -- the default -- charges the
-    // bank-conflict degree instead. The two predicates are pure and are
-    // counted either way, so a run with the flag clear still reports the
-    // fast/slow split.
+    // `fixed_mapping` selects the fixed bank->slot datapath charge (config
+    // shared_mem_fixed_mapping, the architectural default): an access whose
+    // lane->bank mapping the butterfly network can route
+    // (smem_fixed_mapping_fast_path()) costs WARP_SIZE / num_banks bank
+    // cycles -- one per lane phase, low phase first -- and anything else is
+    // served word-serially at one distinct word per cycle
+    // (smem_distinct_word_count()). False charges the legacy bank-conflict
+    // degree instead, retained for A/B comparison. The two predicates are
+    // pure and are counted either way, so a run with the flag clear still
+    // reports the fast/slow split. The parameter default mirrors the config
+    // default so unit tests constructing the unit directly get the
+    // architectural model.
     SharedMemoryUnit(uint32_t num_banks, uint32_t bram_latency_cycles,
                      Stats& stats, bool dual_port = true,
-                     bool fixed_mapping = false);
+                     bool fixed_mapping = true);
 
     bool current_busy() const override { return busy_.current(); }
 

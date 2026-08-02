@@ -402,19 +402,23 @@ TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 
 //     S1 + array_dim (bubble-free double-buffered chaining) -> its
 //     completion = C1 + 16.
 //   * With a TMEMLD interleaved: by the ordering rule established in the
-//     TMEMZ test above, TMEMLD executes AT C1 -- that cycle is its burst --
-//     and completes at C1 + 2. A staging fill may not overlap a TMEMLD's
-//     burst (spec §4.6.1: the burst is a full-bandwidth read on the same
-//     ports and the fill engine cannot arbitrate against it), so the second
-//     TMMA's fill may first be DECIDED the cycle after that burst, at C1 + 1.
-//     Its four bank-row reads then run on C1+2 .. C1+5 -- every fill fetches
-//     both operand tiles, so sharing an activation base with the first TMMA
-//     (both use a_base = x0 = 0) buys nothing -- and the residency lookahead
-//     puts the earliest start one cycle past the last read, at C1 + 6. That
-//     dominates the pipeline-ordering bound (TMEMLD.completion = C1 + 2), so
-//     weight_start = C1 + 6 and completion = C1 + 6 + 55 = C1 + 61.
-//   => the bubble case's second-TMMA completion is
-//      (C1 + 61) - (C1 + 16) = 45 cycles later than the back-to-back case.
+//     TMEMZ test above, TMEMLD executes AT C1, its burst of
+//     B = 128 / (shared_mem_banks * 4) bank-row reads (2 at the default
+//     16-bank geometry) runs on C1 .. C1+B-1, and it completes at C1+B+1. A
+//     staging fill may not overlap a TMEMLD's burst (spec §4.6.1: the burst
+//     reads the same ports and the fill engine cannot arbitrate against
+//     it), so the second TMMA's fill may first be DECIDED the cycle after
+//     the burst's last read, at C1 + B. Its F = 2 * (256 / (banks * 4))
+//     bank-row reads (8 at the default) then run on C1+B+1 .. C1+B+F --
+//     every fill fetches both operand tiles, so sharing an activation base
+//     with the first TMMA (both use a_base = x0 = 0) buys nothing -- and
+//     the residency lookahead puts the earliest start one cycle past the
+//     last read, at C1 + B + F + 1. That dominates the pipeline-ordering
+//     bound (TMEMLD.completion = C1 + B + 1), so weight_start = C1 + B + F
+//     + 1 and completion = C1 + B + F + 56.
+//   => the bubble case's second-TMMA completion is B + F + 40 cycles later
+//      than the back-to-back case: 50 at the default 16-bank geometry
+//      (2 + 8 + 40); the 32-bank derivation gives 45 (1 + 4 + 40).
 //
 // NOTE the gap is NOT invariant to the tile-completion latency
 // L_tile = array_dim + (array_input_stage_depth + 2*array_dim +
@@ -436,7 +440,7 @@ TEST_CASE("TensorOrchestrator: TMEMZ immediately after a TMMA completes exactly 
 // larger relative cost than prefill's long bubble-free runs.
 // ---------------------------------------------------------------------------
 TEST_CASE("TensorOrchestrator: a TMEMLD between two TMMAs delays the second TMMA's "
-          "completion by 45 cycles versus back-to-back",
+          "completion by 50 cycles versus back-to-back",
           "[integration][tensor]") {
     TensorFixture fC(1);  // back-to-back baseline
     fC.load_program({
@@ -465,7 +469,7 @@ TEST_CASE("TensorOrchestrator: a TMEMLD between two TMMAs delays the second TMMA
     REQUIRE(releaseD.has_value());
     REQUIRE(tmma_completion_cycles(rD).size() == 2);
 
-    REQUIRE(*releaseD - *releaseC == 45);
+    REQUIRE(*releaseD - *releaseC == 50);
 }
 
 // ---------------------------------------------------------------------------
@@ -535,4 +539,244 @@ TEST_CASE("TensorOrchestrator: a warp's counter is independent of another warp's
     REQUIRE(*release0 == completions.front() + 1);
     REQUIRE(*release1 == completions.back() + 1);
     REQUIRE(*release0 < *release1);
+}
+
+// ---------------------------------------------------------------------------
+// TMEMLD burst geometry (spec §2.2.1 + §4.6.1 move-timing bullets).
+//
+// A TMEMLD is a 32-word (128-byte) SMEM read issued as B = 128 / (banks * 4)
+// aligned bank-row reads, one per cycle over S .. S+B-1. The last row's
+// registered return lands at S+B (the CHAIN POINT the sequencer hands the
+// next FIFO op) and the TMEM row write is presented -- completion fires -- at
+// S+B+1. So B = 1 at 32 banks (completion S+2), B = 2 at the 16-bank
+// architectural default (completion S+3), B = 4 at 8 banks (completion S+5).
+// TMEMZ reads no SMEM at all and completes at S+2 at EVERY geometry.
+//
+// The probe throughout is twait_release_cycle(): TWAIT imm=0 releases the
+// cycle after the warp's last tensor op completes, so a delta between two
+// runs of the same program at two bank counts is a direct readout of the
+// burst length. Every expectation below is a hand-derived difference, not a
+// recorded absolute -- the absolute release cycle folds in fetch/issue/
+// operand-collect latency that these claims say nothing about.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// TMEMLD's SMEM burst base must be bank-row aligned (§4.6.1's operand rule,
+// PANIC_TENSOR_OPERAND_ALIGN otherwise). Address 0 satisfies it at every
+// geometry, so every program below uses rs1 = x0.
+constexpr uint32_t kTmemldBase = 0;
+
+// Run a single-warp program with the scratchpad narrowed to `banks` banks and
+// return the cycle its TWAIT releases -- i.e. one past the last cycle the
+// warp is observed at WAIT_TWAIT (see twait_release_cycle above).
+uint64_t release_at_banks(uint32_t banks, const std::vector<uint32_t>& prog) {
+    TensorFixture f(1);
+    f.config.shared_mem_banks = banks;
+    f.model = FunctionalModel(f.config);
+    f.load_program(prog);
+    RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
+    REQUIRE(r.completed);
+    auto release = twait_release_cycle(r, 0);
+    REQUIRE(release.has_value());
+    return *release;
+}
+
+// The two TMMA completion cycles of a two-TMMA program, at `banks` banks.
+std::vector<uint64_t> tmma_completions_at_banks(uint32_t banks,
+                                                const std::vector<uint32_t>& prog) {
+    TensorFixture f(1);
+    f.config.shared_mem_banks = banks;
+    f.model = FunctionalModel(f.config);
+    f.load_program(prog);
+    RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
+    REQUIRE(r.completed);
+    return tmma_completion_cycles(r);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Claim: a TMEMLD's completion is S + B + 1, so narrowing the scratchpad
+// lengthens the burst and pushes the completion out one cycle per extra bank
+// row (spec §2.2.1: "128 / (shared_mem_banks x 4) aligned bank-row reads, one
+// per cycle"; §4.6.1: "the TMEM row write is presented (completion fires) at
+// S+B+1 -- S+3 at the default, degenerating to the single-read S+2 shape when
+// banks = 32").
+//
+// The TMEMLD's start S is bank-count independent (it waits only on the
+// scratchpad read-port grant, a one-cycle registered acquire), so the whole
+// delta is burst length: 32 -> 16 banks costs +1, 32 -> 8 banks costs +3.
+// A burst hard-coded to one read -- the pre-phased shape -- makes all three
+// releases equal, which this test rejects.
+// ---------------------------------------------------------------------------
+TEST_CASE("TensorOrchestrator: a TMEMLD's completion tracks its burst length",
+          "[integration][tensor][timing]") {
+    const std::vector<uint32_t> prog = {
+        TMEMLD(kTmemldBase, 5),
+        TWAIT(),
+        ECALL(),
+    };
+    const uint64_t r32 = release_at_banks(32, prog);
+    const uint64_t r16 = release_at_banks(16, prog);
+    const uint64_t r8 = release_at_banks(8, prog);
+
+    REQUIRE(r16 - r32 == 1);  // B: 1 -> 2
+    REQUIRE(r8 - r32 == 3);   // B: 1 -> 4
+}
+
+// ---------------------------------------------------------------------------
+// Claim: TMEMZ completes at S+2 at ANY geometry -- it reads no SMEM, so the
+// non-SMEM move must not inherit the burst (spec §2.2.1: "TMEMZ zeros an
+// entire TMEM row... in one op"; §4.6.1's move derivation gives B = 1 for a
+// TMEMZ by construction).
+//
+// Adversarial against the obvious refactor error of applying
+// tmemld_burst_cycles() to every move: that would make the 8-bank release
+// three cycles later than the 32-bank one, exactly as the TMEMLD test above
+// requires it to be for a TMEMLD.
+// ---------------------------------------------------------------------------
+TEST_CASE("TensorOrchestrator: TMEMZ completion is bank-count invariant",
+          "[integration][tensor][timing]") {
+    const std::vector<uint32_t> prog = {
+        TMEMZ(5),
+        TWAIT(),
+        ECALL(),
+    };
+    const uint64_t r32 = release_at_banks(32, prog);
+    REQUIRE(release_at_banks(16, prog) == r32);
+    REQUIRE(release_at_banks(8, prog) == r32);
+}
+
+// ---------------------------------------------------------------------------
+// Claim: the FIFO op after a TMEMLD starts no earlier than the move's CHAIN
+// POINT -- the cycle after its last SMEM cycle, S+B, which is completion - 1
+// (spec §4.6.1: "for both classes, completion - 1").
+//
+// Probe: append a TMEMZ behind the TMEMLD. The TMEMZ starts at S+B and
+// presents its own row write at S+B+2, exactly one cycle after the TMEMLD's
+// S+B+1 -- so the TWAIT release moves out by exactly 1, at every geometry.
+// The three wrong answers are all distinguishable:
+//   * chaining on the COMPLETION (S+B+1) would give +2;
+//   * chaining on the last burst CYCLE (S+B-1) would give 0;
+//   * chaining on the execute cycle S would let the TMEMZ complete first and
+//     give 0 as well.
+// ---------------------------------------------------------------------------
+TEST_CASE("TensorOrchestrator: the op behind a TMEMLD chains on completion - 1",
+          "[integration][tensor][timing]") {
+    const std::vector<uint32_t> alone = {
+        TMEMLD(kTmemldBase, 5),
+        TWAIT(),
+        ECALL(),
+    };
+    const std::vector<uint32_t> chained = {
+        TMEMLD(kTmemldBase, 5),
+        TMEMZ(6),
+        TWAIT(),
+        ECALL(),
+    };
+    for (uint32_t banks : {32u, 16u, 8u}) {
+        SECTION(std::string("banks=") + std::to_string(banks)) {
+            REQUIRE(release_at_banks(banks, chained) -
+                        release_at_banks(banks, alone) ==
+                    1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim: "consecutive TMEMLDs space by their burst length" (spec §4.6.1).
+//
+// The second TMEMLD starts at the first's chain point S+B and completes at
+// (S+B) + B + 1 = first completion + B. The delta against the single-TMEMLD
+// program is therefore B itself: 1 at 32 banks, 2 at the 16-bank default, 4
+// at 8 banks. This is the sharpest readout of the burst length in the file --
+// it reads B twice (once in the chain point, once in the second move's own
+// completion offset) and would collapse to a constant 1 under any
+// geometry-independent burst.
+// ---------------------------------------------------------------------------
+TEST_CASE("TensorOrchestrator: consecutive TMEMLDs space by the burst length",
+          "[integration][tensor][timing]") {
+    const std::vector<uint32_t> one = {
+        TMEMLD(kTmemldBase, 5),
+        TWAIT(),
+        ECALL(),
+    };
+    const std::vector<uint32_t> two = {
+        TMEMLD(kTmemldBase, 5),
+        TMEMLD(kTmemldBase, 6),
+        TWAIT(),
+        ECALL(),
+    };
+    struct Case { uint32_t banks; uint64_t burst; };
+    const std::array<Case, 3> cases = {Case{32, 1}, Case{16, 2}, Case{8, 4}};
+    for (const auto& c : cases) {
+        SECTION(std::string("banks=") + std::to_string(c.banks)) {
+            REQUIRE(release_at_banks(c.banks, two) -
+                        release_at_banks(c.banks, one) ==
+                    c.burst);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim: a staging fill may not be DECIDED until the cycle AFTER the TMEMLD
+// burst's last read (spec §4.6.1: "a fill for an op queued behind a TMEMLD
+// may first be DECIDED the cycle after the burst's last cycle -- which puts
+// its own first read a further cycle clear of it").
+//
+// Derivation, with C1 the first TMMA's completion, B the burst length and
+// F = 2 * ceil(256 / (banks * 4)) the fill's bank-row read count (both
+// operand tiles, §4.6.1's fixed-length fill):
+//   * the TMEMLD executes at C1 (a move's execute cycle may land ON a prior
+//     TMMA's completion, §4.6.1's strict-ordering rule), so its last burst
+//     read is C1 + B - 1;
+//   * the second TMMA's fill is first decidable at C1 + B, reads over
+//     C1+B+1 .. C1+B+F, and the residency lookahead puts its weight start at
+//     C1 + B + 1 + max(F, stage_readout_depth) = C1 + B + 1 + F (F >= 3 at
+//     every geometry here), so its completion is C1 + B + F + 1 + 55;
+//   * the bubble-free baseline (TMMA, TMMA) chains the second tile on the
+//     first tile's weight START, completing at C1 + array_dim = C1 + 16.
+//   => gap = B + F + 40: 1+4+40 = 45 at 32 banks, 2+8+40 = 50 at the 16-bank
+//      default, 4+16+40 = 60 at 8 banks.
+//
+// Both terms that carry the claim are geometry-scaled, so a fill decision
+// that ignored the burst (decide at C1 instead of C1+B) would read B cycles
+// low at every geometry.
+// ---------------------------------------------------------------------------
+TEST_CASE("TensorOrchestrator: a staging fill behind a TMEMLD is decided after "
+          "the burst's last read",
+          "[integration][tensor][timing]") {
+    const std::vector<uint32_t> back_to_back = {
+        TMMA_LO(0, 0, 5),
+        TMMA_LO(0, 0, 6),
+        TWAIT(),
+        ECALL(),
+    };
+    const std::vector<uint32_t> interleaved = {
+        TMMA_LO(0, 0, 5),
+        TMEMLD(kTmemldBase, 7),
+        TMMA_LO(0, 0, 6),
+        TWAIT(),
+        ECALL(),
+    };
+    struct Case { uint32_t banks; uint64_t gap; };  // gap = B + F + 40
+    const std::array<Case, 3> cases = {Case{32, 45}, Case{16, 50}, Case{8, 60}};
+    for (const auto& c : cases) {
+        SECTION(std::string("banks=") + std::to_string(c.banks)) {
+            const auto base = tmma_completions_at_banks(c.banks, back_to_back);
+            const auto bubble = tmma_completions_at_banks(c.banks, interleaved);
+            REQUIRE(base.size() == 2);
+            REQUIRE(bubble.size() == 2);
+            // Baseline second tile chains on the first tile's weight start:
+            // exactly array_dim = 16 cycles after the first completion.
+            REQUIRE(base[1] - base[0] == 16);
+            // The FIRST tile is untouched by what is queued behind it, so the
+            // whole cost lands on the second tile -- which is what makes the
+            // difference below attributable to the fill-decision gate.
+            REQUIRE(bubble[0] == base[0]);
+            REQUIRE(bubble[1] - bubble[0] == c.gap + 16);
+            REQUIRE(bubble[1] - base[1] == c.gap);
+        }
+    }
 }

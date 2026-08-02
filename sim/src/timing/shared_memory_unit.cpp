@@ -88,42 +88,65 @@ Stats::SmemAccessPattern smem_access_pattern(
            "smem_access_pattern: num_banks must be a nonzero power of two");
     assert(active_mask != 0 &&
            "smem_access_pattern: active_mask must be non-zero");
-    if (bank_conflict_degree(addresses, num_banks, active_mask) > 1) {
-        return P::CONFLICTED;
-    }
     const uint32_t bank_mask = num_banks - 1;
     const uint32_t row_shift = static_cast<uint32_t>(__builtin_ctz(num_banks));
+    // Lane phase: the datapath serves lanes [p*banks, (p+1)*banks) on service
+    // cycle p (spec sec 5.7, low phase first). Every classification below is
+    // PER PHASE -- the phased service makes an intra-phase collision the only
+    // kind that costs extra cycles, while lanes in different phases can share
+    // a bank freely (they are served on different cycles by construction).
+    // With num_banks == WARP_SIZE there is one phase and every clause
+    // degenerates to the whole-warp reading.
 
-    // Single degree-1 sweep over the active lanes: every bank holds at most
-    // one distinct word, so a re-touched bank is necessarily a broadcast
-    // duplicate. Fold the per-lane facts -- one shared word, one shared bank
-    // row, one constant XOR key bank(l) == (l ^ s) & bank_mask -- as flags.
-    uint32_t banks_seen = 0;
-    bool first = true;
-    uint32_t first_word = 0, first_row = 0, first_key = 0;
-    bool single_word = true, single_row = true, single_key = true;
+    // CONFLICTED iff some phase has two lanes on one bank with different
+    // words -- the shape no phase of the fixed datapath can serve and the
+    // conflict-degree drain must iterate on. bank_word is indexed
+    // phase*banks + bank; that product is the lane index space, so
+    // WARP_SIZE entries always suffice.
+    std::array<uint32_t, WARP_SIZE> bank_word{};
+    std::array<bool, WARP_SIZE> bank_claimed{};
+    // Per-phase row fold for the MULTI_ROW / SEG_BROADCAST split below.
+    std::array<uint32_t, WARP_SIZE> phase_row{};
+    std::array<bool, WARP_SIZE> phase_seen{};
+    bool intra_phase_conflict = false;
+    bool phase_row_uniform = true;
     bool duplicate_words = false;
+    bool first = true;
+    uint32_t first_word = 0, first_key = 0;
+    bool single_word = true, single_key = true;
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
         if (!(active_mask & (1u << i))) continue;
         const uint32_t word = addresses[i] >> 2;
         const uint32_t bank = word & bank_mask;
         const uint32_t row = word >> row_shift;
+        const uint32_t phase = i >> row_shift;
         const uint32_t key = bank ^ (i & bank_mask);
+        const uint32_t slot = phase * num_banks + bank;
+        if (bank_claimed[slot]) {
+            if (bank_word[slot] != word) intra_phase_conflict = true;
+            duplicate_words |= (bank_word[slot] == word);
+        } else {
+            bank_claimed[slot] = true;
+            bank_word[slot] = word;
+        }
+        if (phase_seen[phase]) {
+            phase_row_uniform &= (row == phase_row[phase]);
+        } else {
+            phase_seen[phase] = true;
+            phase_row[phase] = row;
+        }
         if (first) {
             first = false;
             first_word = word;
-            first_row = row;
             first_key = key;
         } else {
             single_word &= (word == first_word);
-            single_row &= (row == first_row);
             single_key &= (key == first_key);
         }
-        duplicate_words |= ((banks_seen >> bank) & 1u) != 0;
-        banks_seen |= (1u << bank);
     }
+    if (intra_phase_conflict) return P::CONFLICTED;
     if (single_word) return P::BROADCAST;
-    if (!single_row) return P::MULTI_ROW;
+    if (!phase_row_uniform) return P::MULTI_ROW;
     if (duplicate_words) return P::SEG_BROADCAST;
     if (single_key) return first_key == 0 ? P::IDENTITY : P::XOR_PERM;
     return P::ROW_PERM;
@@ -143,26 +166,43 @@ bool smem_fixed_mapping_fast_path(
     // butterfly control t(l) that varies across lanes cannot come from a
     // shared XOR control bit; a bit of bank(l) that varies cannot be forced
     // to a constant. Accumulating both disagreement masks lets the per-bit
-    // family test collapse to "no bit disagrees on BOTH".
+    // family test collapse to "no bit disagrees on BOTH". The controls are
+    // SHARED across the access's lane phases (one detector verdict per
+    // access), so both folds run over every active lane; only the row fold
+    // below is per phase.
     bool first = true;
-    uint32_t first_t = 0, first_bank = 0, first_row = 0;
+    uint32_t first_t = 0, first_bank = 0;
     uint32_t t_disagree = 0, bank_disagree = 0;
-    bool single_row = true;
+    // Per-phase row fold: the datapath serves lanes [p*banks, (p+1)*banks)
+    // on service cycle p, and the read side drives ONE shared row address to
+    // every bank per cycle -- so row uniformity is required within each
+    // phase, not across the warp. A phase's row may differ freely from its
+    // neighbor's; the service simply drives a different shared row on that
+    // phase's cycle. num_banks == WARP_SIZE degenerates to the whole-warp
+    // single-row reading.
+    std::array<uint32_t, WARP_SIZE> phase_row{};
+    std::array<bool, WARP_SIZE> phase_seen{};
+    bool phase_row_uniform = true;
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
         if (!(active_mask & (1u << i))) continue;
         const uint32_t word = addresses[i] >> 2;
         const uint32_t bank = word & bank_mask;
         const uint32_t row = word >> row_shift;
+        const uint32_t phase = i >> row_shift;
         const uint32_t t = bank ^ (i & bank_mask);
         if (first) {
             first = false;
             first_t = t;
             first_bank = bank;
-            first_row = row;
         } else {
             t_disagree |= (t ^ first_t);
             bank_disagree |= (bank ^ first_bank);
-            single_row &= (row == first_row);
+        }
+        if (phase_seen[phase]) {
+            phase_row_uniform &= (row == phase_row[phase]);
+        } else {
+            phase_seen[phase] = true;
+            phase_row[phase] = row;
         }
     }
     // Bit k is realizable iff the lanes agree on t's bit k (XOR mode) or on
@@ -170,15 +210,18 @@ bool smem_fixed_mapping_fast_path(
     // [0, log2(num_banks)) is realizable.
     const bool routable = ((t_disagree & bank_disagree) & bank_mask) == 0;
     if (!routable) return false;
-    // Loads read one shared bank row (which, with routability, already gives
-    // degree 1). A store is fast iff the mapping is all-XOR bijective (t
-    // agrees on every bit, so no bank hosts two lanes and rows are free) or
-    // row-uniform (the load condition). Both arms give degree 1 by
-    // construction; a force-bit mapping with per-lane rows -- degree 1 or not
-    // -- takes the word-serial path, so the detector never needs a
-    // collision-group row compare.
-    if (is_load) return single_row;
-    return ((t_disagree & bank_mask) == 0) || single_row;
+    // Loads read one shared bank row per phase (which, with routability,
+    // already gives every phase a conflict-free service cycle). A store is
+    // fast iff the mapping is all-XOR bijective (t agrees on every bit, so
+    // within each phase no bank hosts two lanes -- two lanes share a bank
+    // iff their lane indices are congruent mod num_banks, i.e. iff they are
+    // in different phases -- and rows are free, carried per lane by the
+    // write network) or per-phase row-uniform (the load condition). Both
+    // arms make every phase conflict-free by construction; a force-bit
+    // mapping whose rows differ within a phase takes the word-serial path,
+    // so the detector never needs a collision-group row compare.
+    if (is_load) return phase_row_uniform;
+    return ((t_disagree & bank_mask) == 0) || phase_row_uniform;
 }
 
 uint32_t smem_distinct_word_count(
@@ -391,11 +434,14 @@ void SharedMemoryUnit::evaluate() {
     busy_.set_next(true);
     const uint32_t degree =
         bank_conflict_degree(front.trace.mem_addresses, num_banks_, front.trace.active_mask);
-    // Fixed bank->slot datapath model (config shared_mem_fixed_mapping): a
-    // butterfly-routable access is served in one bank cycle, anything else
-    // word-serially at one distinct word per cycle. Both predicates are pure
-    // and evaluated on every pop so the counters below report the split
-    // regardless of which charge is in force.
+    // Fixed bank->slot datapath model (config shared_mem_fixed_mapping, the
+    // architectural default): a butterfly-routable access is served in one
+    // bank cycle per lane phase -- WARP_SIZE / num_banks cycles, low phase
+    // first -- and anything else word-serially at one distinct word per
+    // cycle. Both predicates are pure and evaluated on every pop so the
+    // counters below report the split regardless of which charge is in
+    // force.
+    const uint32_t service_phases = WARP_SIZE / num_banks_;
     const bool fixed_fast = smem_fixed_mapping_fast_path(
         front.trace.mem_addresses, num_banks_, front.trace.active_mask,
         front.trace.is_shared_load);
@@ -405,7 +451,8 @@ void SharedMemoryUnit::evaluate() {
                                               num_banks_,
                                               front.trace.active_mask);
     const uint32_t occupancy =
-        fixed_mapping_ ? (fixed_fast ? 1u : fixed_slow_cycles) : degree;
+        fixed_mapping_ ? (fixed_fast ? service_phases : fixed_slow_cycles)
+                       : degree;
     cycles_remaining_.set_next(bram_latency_cycles_ + occupancy);
 
     // Per-op stats (recorded once at pop). The histogram index is degree - 1

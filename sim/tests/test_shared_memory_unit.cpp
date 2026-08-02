@@ -520,8 +520,9 @@ struct ShUnitFixture {
     SharedMemoryUnit unit;
 
     ShUnitFixture(uint32_t banks = kDefaultBanks,
-                  uint32_t bram_lat = kDefaultBramLatency)
-        : unit(banks, bram_lat, stats) {
+                  uint32_t bram_lat = kDefaultBramLatency,
+                  bool fixed_mapping = true)
+        : unit(banks, bram_lat, stats, /*dual_port=*/true, fixed_mapping) {
         unit.set_shared_mem_fifo(&fifo);
         // ldst_ stays null - direct FIFO path.
         // The unit holds no writeback-arbiter back-pointer (it is exempt from
@@ -578,16 +579,19 @@ TEST_CASE("SharedMemoryUnit: SHLD occupancy = bram_latency + degree (degree 1)",
 
 TEST_CASE("SharedMemoryUnit: SHLD occupancy = bram_latency + degree, varied degrees",
           "[shared_memory][timing]") {
-    // Claim 1: every (k,bram_latency) combination must produce the same number
-    // of evaluate/commit cycles. The result must NOT surface earlier
-    // (negative-space assertion).
+    // Claim 1, LEGACY conflict-degree charge (shared_mem_fixed_mapping =
+    // false, the A/B comparison model): every (k,bram_latency) combination
+    // must produce the same number of evaluate/commit cycles. The result must
+    // NOT surface earlier (negative-space assertion). Under the default
+    // fixed-mapping charge a multi-bank conflict pattern would instead drain
+    // word-serially at its distinct-word count.
     struct Case { uint32_t degree; uint32_t bram_lat; };
     std::array<Case, 6> cases = {Case{1, 1}, Case{2, 1}, Case{4, 1},
                                   Case{8, 1}, Case{16, 1}, Case{32, 1}};
 
     for (const auto& c : cases) {
         SECTION(std::string("degree=") + std::to_string(c.degree)) {
-            ShUnitFixture f(kDefaultBanks, c.bram_lat);
+            ShUnitFixture f(kDefaultBanks, c.bram_lat, /*fixed_mapping=*/false);
             auto addrs = (c.degree == 1) ? stride1_words()
                                           : k_way_conflict(c.degree, kDefaultBanks);
             f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
@@ -1237,4 +1241,413 @@ TEST_CASE("SharedMemoryUnit: wins the port over a due fixed writeback (gather "
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 7);
     REQUIRE_FALSE(scoreboard.current_pending(0, 7));
     REQUIRE_FALSE(fixed_stub.current_has_result());  // consumed this cycle
+}
+
+// ---------------------------------------------------------------------------
+// Phased fixed bank->slot service (spec §5.7 "Phased fixed bank→slot service").
+//
+// A warp is served in `WARP_SIZE / shared_mem_banks` lane phases, low phase
+// first; service cycle p carries lanes [p*banks, (p+1)*banks). Every clause of
+// the fast-path detector that involves a ROW is therefore a PER-PHASE fold,
+// while the butterfly controls (the per-bit XOR/force family test) are SHARED
+// across the phases -- one detector verdict per access. The sections below
+// pin each half of that split at the 16-bank architectural default, where the
+// two are actually distinguishable (at 32 banks there is one phase and every
+// per-phase clause degenerates to the whole-warp reading, which is why the
+// 32-bank cases above cannot see the difference).
+//
+// Address vocabulary used below, all at 16 banks (bank = word & 15,
+// row = word >> 4, phase = lane >> 4):
+//   * "contiguous 128 B": word(l) = 16*R + l. Phase 0 is row R, phase 1 is
+//     row R+1; t(l) = bank(l) ^ (l & 15) = 0 for every lane (all-XOR
+//     bijective). Fast in BOTH directions.
+//   * "column": word(l) = 32*l. Every lane lands in bank 0 and every lane
+//     names a different row, so the rows differ WITHIN each phase. Routable
+//     (bank is forced to the constant 0) but word-serial.
+//   * "forced-bit pair map": word(l) = 16*(l&1) + (l&7). Bank bit 3 is forced
+//     to 0, so lanes l and l+8 share a bank inside one phase -- they share a
+//     word too, so no phase double-books a bank, but the rows still differ
+//     within the phase. Whole-warp conflict degree 1, yet word-serial.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// word(l) = 16*R + l at 16 banks: contiguous 128 bytes, one bank row per
+// lane phase. Written generically so the same vector can be read at 8 / 16 /
+// 32 banks (it is stride1_words(base_word), named for what §5.7 calls it).
+std::array<uint32_t, WARP_SIZE> contiguous_words(uint32_t base_word) {
+    return stride1_words(base_word);
+}
+
+// word(l) = stride * l: every lane in bank 0 when `stride` is a multiple of
+// the bank count, with every lane naming a different row.
+std::array<uint32_t, WARP_SIZE> column_words(uint32_t stride) {
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) a[l] = (stride * l) << 2;
+    return a;
+}
+
+// word(l) = 16*(l&1) + (l&7): routable through a forced bank bit 3, rows
+// alternating within each phase, and every intra-phase bank collision pair
+// sharing its word (so the whole-warp conflict degree is 1).
+std::array<uint32_t, WARP_SIZE> forced_bit_pair_words() {
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l)
+        a[l] = (16u * (l & 1u) + (l & 7u)) << 2;
+    return a;
+}
+
+// word(l) = 16*(l&1) + (l&15): an identity bank map (t(l) == 0) whose rows
+// alternate within each phase. Bijective, so fast as a store; not per-phase
+// row-uniform, so word-serial as a load.
+std::array<uint32_t, WARP_SIZE> alternating_row_identity_words() {
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l)
+        a[l] = (16u * (l & 1u) + (l & 15u)) << 2;
+    return a;
+}
+
+// Drive a fixture through the pop and then all the way to the completion
+// cycle, asserting the result NEVER surfaces early. Returns nothing; the
+// caller has already checked the armed occupancy.
+void require_drains_in(ShUnitFixture& f, uint32_t total_cycles) {
+    // Tick 1 (already run by the caller) armed cycles_remaining = total_cycles.
+    // `total_cycles` further ticks drain it to 0; the result buffer is
+    // populated on the tick that reaches 0 and on no earlier tick.
+    for (uint32_t i = 0; i < total_cycles - 1; ++i) {
+        REQUIRE_FALSE(f.unit.current_has_result());
+        f.tick();
+    }
+    REQUIRE_FALSE(f.unit.current_has_result());
+    f.tick();
+    REQUIRE(f.unit.current_cycles_remaining() == 0);
+    REQUIRE(f.unit.current_has_result());
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Claim: a butterfly-routable access occupies bram_latency + WARP_SIZE/banks
+// cycles -- ONE bank cycle per lane phase (spec §5.7 fast-path bullet, "A
+// fast access occupies the unit for WARP_SIZE / banks service cycles").
+//
+// The same contiguous vector is fast at every geometry, so the charge is a
+// pure readout of the phase count: 32 banks -> 1+1 = 2, 16 banks -> 1+2 = 3,
+// 8 banks -> 1+4 = 5. A fast path stubbed to a single service cycle
+// (occupancy 2 everywhere) fails the 16- and 8-bank sections; a fast path
+// stubbed to 0 cycles fails all three.
+// ---------------------------------------------------------------------------
+TEST_CASE("SharedMemoryUnit: phased fast charge = bram_latency + WARP_SIZE/banks",
+          "[shared_memory][timing]") {
+    struct Case { uint32_t banks; uint32_t service_cycles; };
+    const std::array<Case, 3> cases = {Case{32, 1}, Case{16, 2}, Case{8, 4}};
+    for (const auto& c : cases) {
+        SECTION(std::string("banks=") + std::to_string(c.banks)) {
+            const auto addrs = contiguous_words(0);
+            // Precondition: the vector really is on the fast path at this
+            // geometry, in both directions -- otherwise the occupancy below
+            // would be measuring the word-serial drain instead.
+            REQUIRE(smem_fixed_mapping_fast_path(addrs, c.banks, 0xFFFFFFFFu, true));
+            REQUIRE(smem_fixed_mapping_fast_path(addrs, c.banks, 0xFFFFFFFFu, false));
+
+            const uint32_t expected = kDefaultBramLatency + c.service_cycles;
+
+            ShUnitFixture fl(c.banks, kDefaultBramLatency, /*fixed_mapping=*/true);
+            fl.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
+            fl.tick();
+            REQUIRE(fl.unit.busy());
+            REQUIRE(fl.unit.current_cycles_remaining() == expected);
+            require_drains_in(fl, expected);
+
+            // A store on the same vector is charged the identical phase count
+            // (the bijective arm), and frees busy_ without a writeback.
+            ShUnitFixture fs(c.banks, kDefaultBramLatency, /*fixed_mapping=*/true);
+            fs.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+            fs.tick();
+            REQUIRE(fs.unit.current_cycles_remaining() == expected);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim: the load fast-path row fold is PER PHASE, not per warp (spec §5.7:
+// "A load is fast iff routable and EACH PHASE's lanes lie in one bank row...
+// different phases may name different rows").
+//
+// The discriminator is one address vector read at two geometries. Words
+// 16..47 straddle a bank-row boundary. At 16 banks that boundary falls
+// exactly on the phase boundary (phase 0 = row 1, phase 1 = row 2), so each
+// phase is row-uniform and the load is FAST. At 32 banks the same words are a
+// single phase spanning two rows, so the load is SLOW. A whole-warp row fold
+// -- the pre-phased reading -- would call the 16-bank case slow too.
+// ---------------------------------------------------------------------------
+TEST_CASE("smem_fixed_mapping_fast_path: a 16-bank load's row fold is per phase, "
+          "not per warp",
+          "[shared_memory]") {
+    const auto addrs = contiguous_words(16);  // words 16..47
+    // 16 banks: rows 1 and 2, one per phase -> fast as a load.
+    REQUIRE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, true));
+    // 32 banks: one phase spanning rows 0 and 1 -> the read side cannot drive
+    // two shared row addresses in one service cycle.
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 32, 0xFFFFFFFFu, true));
+    // 8 banks: four phases, rows 2,3,4,5 -- still one row per phase.
+    REQUIRE(smem_fixed_mapping_fast_path(addrs, 8, 0xFFFFFFFFu, true));
+
+    // The butterfly controls, by contrast, are SHARED across phases: the same
+    // vector is routable at every geometry (t(l) is constant warp-wide), which
+    // is what lets one detector verdict cover both service cycles.
+    for (uint32_t banks : {8u, 16u, 32u}) {
+        REQUIRE(smem_fixed_mapping_fast_path(addrs, banks, 0xFFFFFFFFu, false));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim: a routable load whose rows differ WITHIN a phase drains word-serially
+// at one distinct word per cycle (spec §5.7 word-serial bullet: "an access
+// outside the family, OR a fast-load shape with a non-uniform phase row").
+//
+// word(l) = 32*l at 16 banks: bank(l) = 0 for every lane, so the mapping IS
+// routable (every bank bit is forced to a constant) -- routability alone must
+// not buy the fast path. Each phase holds 16 lanes on bank 0 naming 16
+// different rows.
+// ---------------------------------------------------------------------------
+TEST_CASE("smem_fixed_mapping_fast_path: 16-bank rows differing within a phase "
+          "are word-serial despite being routable",
+          "[shared_memory]") {
+    const auto addrs = column_words(32);
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, true));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, false));
+    REQUIRE(smem_distinct_word_count(addrs, 16) == WARP_SIZE);
+
+    // Occupancy is the distinct-word count, not the phase count: 1 + 32 = 33.
+    ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
+    f.tick();
+    REQUIRE(f.unit.current_cycles_remaining() == kDefaultBramLatency + WARP_SIZE);
+    require_drains_in(f, kDefaultBramLatency + WARP_SIZE);
+}
+
+// ---------------------------------------------------------------------------
+// Claim (store, bijective arm): at 16 banks a stride-1 32-lane store is FAST
+// -- "two lanes then share a bank iff their indices are congruent mod banks,
+// i.e. iff they sit in different phases, so no phase double-books a bank"
+// (spec §5.7). Cross-phase bank sharing is not a conflict.
+//
+// This is the sharpest separation between the phased service model and the
+// legacy bank-parallel one: the whole-warp conflict degree of this access is
+// 2 (each of the 16 banks holds two distinct words), so a fast-path detector
+// gated on "degree == 1" -- or on any whole-warp bank-occupancy count --
+// rejects it. The phased detector accepts it and charges 2 service cycles.
+// ---------------------------------------------------------------------------
+TEST_CASE("smem_fixed_mapping_fast_path: 16-bank stride-1 store is bijective "
+          "across phases, not conflicted",
+          "[shared_memory][timing]") {
+    const auto addrs = contiguous_words(0);
+    // Whole-warp view: banks are double-booked.
+    REQUIRE(bank_conflict_degree(addrs, 16) == 2);
+    // Phased view: every phase is conflict-free by construction.
+    REQUIRE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, false));
+    REQUIRE(smem_access_pattern(addrs, 16) == Stats::SmemAccessPattern::IDENTITY);
+
+    ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    f.tick();
+    // 1 + 2 phases. A degree-driven charge would read 1 + 2 as well, so the
+    // discriminating assertion is the predicate above plus the word-serial
+    // contrast case below (which a degree-driven charge would price at 2).
+    REQUIRE(f.unit.current_cycles_remaining() == kDefaultBramLatency + 2);
+}
+
+// ---------------------------------------------------------------------------
+// Claim (store, row arm): a force-mapping store whose rows differ within a
+// phase is word-serial. Spec §5.7 gives a store exactly two fast arms --
+// all-XOR bijective, or per-phase row-uniform -- and this vector is neither,
+// even though it is routable AND has whole-warp conflict degree 1.
+//
+// This is the 16-bank analogue of the 32-bank "force-bit multi-row store is
+// slow" case above, and it is the one that separates the fixed-mapping charge
+// from the legacy charge numerically: legacy prices it at 1 + degree(1) = 2,
+// the phased datapath at 1 + distinct_words(8) = 9.
+// ---------------------------------------------------------------------------
+TEST_CASE("smem_fixed_mapping_fast_path: 16-bank forced-bit store with an "
+          "intra-phase row break is word-serial",
+          "[shared_memory][timing]") {
+    const auto addrs = forced_bit_pair_words();
+    REQUIRE(bank_conflict_degree(addrs, 16) == 1);
+    REQUIRE(smem_distinct_word_count(addrs, 16) == 8);
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, false));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, true));
+    REQUIRE(smem_access_pattern(addrs, 16) == Stats::SmemAccessPattern::MULTI_ROW);
+
+    ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    f.tick();
+    REQUIRE(f.unit.current_cycles_remaining() == kDefaultBramLatency + 8);
+}
+
+// ---------------------------------------------------------------------------
+// Claim: the load/store asymmetry survives the phase split. An identity bank
+// map whose rows alternate within a phase is bijective (t(l) == 0 warp-wide),
+// so the write network carries the per-lane rows and the STORE is fast; the
+// read side drives one shared row per service cycle, so the LOAD is
+// word-serial (spec §5.7, both fast-path arms).
+// ---------------------------------------------------------------------------
+TEST_CASE("smem_fixed_mapping_fast_path: 16-bank alternating-row identity is "
+          "fast as a store, word-serial as a load",
+          "[shared_memory][timing]") {
+    const auto addrs = alternating_row_identity_words();
+    REQUIRE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, false));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, true));
+    REQUIRE(smem_distinct_word_count(addrs, 16) == 16);
+
+    ShUnitFixture fs(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    fs.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    fs.tick();
+    REQUIRE(fs.unit.current_cycles_remaining() == kDefaultBramLatency + 2);
+
+    ShUnitFixture fl(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    fl.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
+    fl.tick();
+    REQUIRE(fl.unit.current_cycles_remaining() == kDefaultBramLatency + 16);
+    require_drains_in(fl, kDefaultBramLatency + 16);
+}
+
+// ---------------------------------------------------------------------------
+// Claim: CONFLICTED is an INTRA-PHASE property. Two lanes on one bank with
+// different words cost extra cycles only when the phased service would have
+// to serve them on the same cycle (spec §5.7: the phased service "makes an
+// intra-phase collision the only kind that costs extra cycles").
+//
+// The two halves use the SAME word pair {0, 16} on the SAME bank (0) and
+// differ only in which lanes hold them:
+//   * lanes 0 and 1 -> both in phase 0 -> CONFLICTED, off the fast path.
+//   * lanes 0 and 16 -> one per phase -> IDENTITY, on the fast path.
+// A classifier or detector that folded banks warp-wide would call both
+// CONFLICTED; one that ignored banks entirely would call both IDENTITY.
+// ---------------------------------------------------------------------------
+TEST_CASE("smem_access_pattern: a bank collision counts only within a phase",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    std::array<uint32_t, WARP_SIZE> same_phase{};
+    same_phase[0] = 0u << 2;
+    same_phase[1] = 16u << 2;
+    REQUIRE(smem_access_pattern(same_phase, 16, 0x00000003u) == P::CONFLICTED);
+    REQUIRE_FALSE(
+        smem_fixed_mapping_fast_path(same_phase, 16, 0x00000003u, true));
+
+    std::array<uint32_t, WARP_SIZE> split_phase{};
+    split_phase[0] = 0u << 2;
+    split_phase[16] = 16u << 2;
+    REQUIRE(smem_access_pattern(split_phase, 16, 0x00010001u) == P::IDENTITY);
+    REQUIRE(smem_fixed_mapping_fast_path(split_phase, 16, 0x00010001u, true));
+
+    // Full-warp form of the same split: one perturbed lane inside phase 0
+    // turns a fast contiguous load into a word-serial CONFLICTED access.
+    auto perturbed = contiguous_words(64);   // words 64..95, rows 4 and 5
+    perturbed[1] = 144u << 2;                // bank 0, row 9 -- collides with lane 0
+    REQUIRE(smem_access_pattern(perturbed, 16) == P::CONFLICTED);
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(perturbed, 16, 0xFFFFFFFFu, true));
+    REQUIRE(smem_distinct_word_count(perturbed, 16) == WARP_SIZE);
+
+    ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, perturbed));
+    f.tick();
+    REQUIRE(f.unit.current_cycles_remaining() == kDefaultBramLatency + WARP_SIZE);
+}
+
+// ---------------------------------------------------------------------------
+// Claim: every smem_access_pattern class is reachable at 16 banks with the
+// per-phase buckets in force, and the class precedence (CONFLICTED >
+// BROADCAST > MULTI_ROW > SEG_BROADCAST > IDENTITY/XOR_PERM > ROW_PERM) is
+// the phased one (spec §5.7 + the shared_mem_pattern_* counter table in
+// trace_and_perf_counters.md).
+//
+// The load-bearing case is IDENTITY: at 16 banks the whole-warp bank degree
+// of a stride-1 access is 2, so a classifier that had not been re-based on
+// phases would bucket the dominant workload idiom as CONFLICTED.
+// ---------------------------------------------------------------------------
+TEST_CASE("smem_access_pattern: per-phase buckets at 16 banks",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    constexpr uint32_t kBanks = 16;
+    constexpr uint32_t kRow = 4;
+    std::array<uint32_t, WARP_SIZE> identity{}, xorperm{}, bcast{}, seg{},
+        rowperm{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) {
+        const uint32_t phase = l >> 4;
+        const uint32_t sub = l & 15u;
+        identity[l] = ((kRow + phase) * 16u + sub) << 2;
+        xorperm[l] = ((kRow + phase) * 16u + (sub ^ 5u)) << 2;
+        bcast[l] = 77u << 2;
+        seg[l] = ((kRow + phase) * 16u + (sub & ~3u)) << 2;
+        rowperm[l] = ((kRow + phase) * 16u + ((sub + 1u) & 15u)) << 2;
+    }
+
+    // Stride-1: whole-warp degree 2, but every phase is conflict-free.
+    REQUIRE(bank_conflict_degree(identity, kBanks) == 2);
+    REQUIRE(smem_access_pattern(identity, kBanks) == P::IDENTITY);
+    // Constant nonzero butterfly key.
+    REQUIRE(smem_access_pattern(xorperm, kBanks) == P::XOR_PERM);
+    // One distinct word warp-wide outranks every shape test.
+    REQUIRE(smem_access_pattern(bcast, kBanks) == P::BROADCAST);
+    // Per-phase row-uniform with same-phase duplicate words.
+    REQUIRE(smem_access_pattern(seg, kBanks) == P::SEG_BROADCAST);
+    // Same-row-per-phase bijection outside the XOR/force family.
+    REQUIRE(smem_access_pattern(rowperm, kBanks) == P::ROW_PERM);
+    // A phase spanning two rows with no intra-phase bank collision.
+    REQUIRE(smem_access_pattern(alternating_row_identity_words(), kBanks) ==
+            P::MULTI_ROW);
+
+    // Cost split that goes with the classes: the four in-family shapes are
+    // fast (2 service cycles) and ROW_PERM is not routable at all.
+    for (const auto* v : {&identity, &xorperm, &bcast, &seg}) {
+        REQUIRE(smem_fixed_mapping_fast_path(*v, kBanks, 0xFFFFFFFFu, true));
+        REQUIRE(smem_fixed_mapping_fast_path(*v, kBanks, 0xFFFFFFFFu, false));
+    }
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(rowperm, kBanks, 0xFFFFFFFFu, true));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(rowperm, kBanks, 0xFFFFFFFFu, false));
+}
+
+// ---------------------------------------------------------------------------
+// Claim: shared_mem_fixed_mapping = false restores the legacy bank-parallel
+// conflict-degree charge at 16 banks too (spec §5.7 "Legacy conflict-degree
+// charge... retained for A/B comparison"), and the two charges genuinely
+// disagree there.
+//
+// The forced-bit pair vector is the separator: degree 1 (legacy prices it at
+// bram_latency + 1) versus 8 distinct words (the datapath prices it at
+// bram_latency + 8). A single shared charge path would return the same number
+// for both fixtures.
+// ---------------------------------------------------------------------------
+TEST_CASE("SharedMemoryUnit: the legacy degree charge and the phased charge "
+          "disagree at 16 banks",
+          "[shared_memory][timing]") {
+    const auto addrs = forced_bit_pair_words();
+
+    ShUnitFixture legacy(16, kDefaultBramLatency, /*fixed_mapping=*/false);
+    legacy.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    legacy.tick();
+    REQUIRE(legacy.unit.current_cycles_remaining() == kDefaultBramLatency + 1);
+
+    ShUnitFixture phased(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    phased.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    phased.tick();
+    REQUIRE(phased.unit.current_cycles_remaining() == kDefaultBramLatency + 8);
+
+    // Both fixtures record the same prospective split regardless of which
+    // charge is in force (spec §5.7: the three helpers are the single source
+    // of truth for the charge AND the counters).
+    REQUIRE(legacy.stats.shared_mem_fixed_slow_accesses == 1);
+    REQUIRE(legacy.stats.shared_mem_fixed_slow_cycles == 8);
+    REQUIRE(phased.stats.shared_mem_fixed_slow_accesses == 1);
+    REQUIRE(phased.stats.shared_mem_fixed_slow_cycles == 8);
+
+    // ...and the contiguous vector is counted on the FAST side at 16 banks in
+    // both modes, where the legacy charge (degree 2) and the phased charge
+    // (2 service cycles) happen to coincide.
+    ShUnitFixture fast(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    fast.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, contiguous_words(0)));
+    fast.tick();
+    REQUIRE(fast.stats.shared_mem_fixed_fast_accesses == 1);
+    REQUIRE(fast.stats.shared_mem_fixed_slow_accesses == 0);
 }

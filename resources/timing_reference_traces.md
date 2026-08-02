@@ -829,11 +829,14 @@ flagged.
    this scenario used for grant → stream start.
 6. **Fill reads (§4.6.1, operand staging buffer).** The array is *not* fed from
    the scratchpad: the streamer fills the buffer with "aligned bank-row reads"
-   of `shared_mem_banks × 4` = 128 B, "a contiguous 256 B tile at a
-   bank-row-aligned base is exactly **2** such reads", and "A and B are fetched
-   on **separate cycles**, never concurrently". Every fill fetches both tiles,
-   giving a **4-cycle fill**, presented "on consecutive cycles from the cycle
-   after its decision": reads at `8, 9, 10, 11`.
+   of `shared_mem_banks × 4` bytes — this trace is derived at
+   `shared_mem_banks = 32` (the shipped RTL geometry; the architectural
+   default is 16), so 128 B rows and a 256 B tile at
+   `256 / (shared_mem_banks × 4)` = **2** reads per operand — and "A and B are
+   fetched on **separate cycles**, never concurrently". Every fill fetches
+   both tiles, giving a **4-cycle fill** at this geometry (8 at the 16-bank
+   default), presented "on consecutive cycles from the cycle after its
+   decision": reads at `8, 9, 10, 11`.
 7. **Stream start — the start gate (§4.6.1).** "A `TMMA`'s weight stream may
    only **begin** once **both** of its operands are fully resident in the
    buffer", and §4.6.1's lookahead identity places that at

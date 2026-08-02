@@ -2,6 +2,7 @@
 #include "gpu_sim/config.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <unistd.h>
@@ -252,4 +253,157 @@ TEST_CASE("SimConfig: divergence_stack_depth is parsed from JSON, not just "
     CHECK(c.divergence_stack_depth == 7u);
     CHECK(c.num_warps == 2u);
     std::remove(path.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// Environment seeds for the scratchpad geometry / charge model (spec §5.7).
+//
+// Both seeds are read from SimConfig's DEFAULT MEMBER INITIALIZERS, so they
+// are evaluated once per SimConfig construction -- which is what lets the
+// self-contained benches pick an override up with no per-bench wiring, and
+// also what makes them testable by constructing a SimConfig under a given
+// environment. Every case below sets the variable, constructs, and restores
+// the previous value, so the tests are order-independent.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Set an environment variable for the duration of a scope and restore the
+// previous value (or its absence) on exit.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const char* prev = ::getenv(name);
+        if (prev != nullptr) {
+            had_previous_ = true;
+            previous_ = prev;
+        }
+        if (value == nullptr) {
+            ::unsetenv(name);
+        } else {
+            ::setenv(name, value, /*overwrite=*/1);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_previous_) {
+            ::setenv(name_, previous_.c_str(), /*overwrite=*/1);
+        } else {
+            ::unsetenv(name_);
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    const char* name_;
+    bool had_previous_ = false;
+    std::string previous_;
+};
+
+constexpr const char* kBanksEnv = "GPU_SIM_SHARED_MEM_BANKS";
+constexpr const char* kFixedMappingEnv = "GPU_SIM_SMEM_FIXED_MAPPING";
+
+}  // namespace
+
+TEST_CASE("smem_banks_env_default: unset seeds the spec §5.7 default of 16",
+          "[config][shared_memory]") {
+    ScopedEnv guard(kBanksEnv, nullptr);
+    CHECK(smem_banks_env_default() == 16u);
+    // The seed is what SimConfig's default member initializer reads, so a
+    // freshly constructed config carries it.
+    SimConfig c;
+    CHECK(c.shared_mem_banks == 16u);
+}
+
+TEST_CASE("smem_banks_env_default: honors a legal power-of-two override",
+          "[config][shared_memory]") {
+    // 32 is the value the RTL replay capture fixtures pin to keep their
+    // traces aligned with the 32-bank RTL scratchpad.
+    {
+        ScopedEnv guard(kBanksEnv, "32");
+        CHECK(smem_banks_env_default() == 32u);
+        SimConfig c;
+        CHECK(c.shared_mem_banks == 32u);
+        CHECK_NOTHROW(c.validate());
+    }
+    for (const char* v : {"1", "2", "4", "8", "16"}) {
+        ScopedEnv guard(kBanksEnv, v);
+        SimConfig c;
+        CHECK(c.shared_mem_banks == static_cast<uint32_t>(std::atoi(v)));
+        CHECK_NOTHROW(c.validate());
+    }
+}
+
+TEST_CASE("smem_banks_env_default: unparsable, zero, and out-of-range values "
+          "fall back to 16",
+          "[config][shared_memory]") {
+    // §5.7 bounds the bank count at "power-of-two, <= WARP_SIZE", so 64 is
+    // out of range on a 32-lane warp; 0 would divide by zero in the phase
+    // count; trailing junk means the operator mistyped the value and must not
+    // be silently truncated to its numeric prefix.
+    for (const char* v : {"", "abc", "0", "64", "16x", " 16", "-8", "1e3"}) {
+        ScopedEnv guard(kBanksEnv, v);
+        INFO("GPU_SIM_SHARED_MEM_BANKS=\"" << v << "\"");
+        CHECK(smem_banks_env_default() == 16u);
+    }
+}
+
+TEST_CASE("smem_banks_env_default: a non-power-of-two seed never reaches a "
+          "validated SimConfig",
+          "[config][shared_memory]") {
+    // §5.7 requires a power-of-two bank count -- the phase count
+    // WARP_SIZE/banks and the bank mask banks-1 are both meaningless
+    // otherwise. Whether the seed itself rejects the value or validate()
+    // does, no live SimConfig may carry a non-power-of-two.
+    for (const char* v : {"3", "5", "12", "24"}) {
+        ScopedEnv guard(kBanksEnv, v);
+        INFO("GPU_SIM_SHARED_MEM_BANKS=\"" << v << "\"");
+        SimConfig c;
+        const uint32_t banks = c.shared_mem_banks;
+        const bool power_of_two = banks != 0 && (banks & (banks - 1)) == 0;
+        if (power_of_two) {
+            CHECK(banks == 16u);
+        } else {
+            CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+        }
+    }
+}
+
+TEST_CASE("smem_fixed_mapping_env_default: the phased datapath charge is the "
+          "default and only \"0\" disables it",
+          "[config][shared_memory]") {
+    {
+        ScopedEnv guard(kFixedMappingEnv, nullptr);
+        CHECK(smem_fixed_mapping_env_default());
+        SimConfig c;
+        CHECK(c.shared_mem_fixed_mapping);
+    }
+    {
+        ScopedEnv guard(kFixedMappingEnv, "0");
+        CHECK_FALSE(smem_fixed_mapping_env_default());
+        SimConfig c;
+        CHECK_FALSE(c.shared_mem_fixed_mapping);
+    }
+    // Every other value -- including an empty string and near-misses of "0"
+    // -- leaves the architectural default in force. The flag is an opt-OUT of
+    // the spec model, so anything that is not exactly the documented opt-out
+    // token must keep it on rather than guess.
+    for (const char* v : {"", "1", "true", "00", "0 ", " 0", "no", "false"}) {
+        ScopedEnv guard(kFixedMappingEnv, v);
+        INFO("GPU_SIM_SMEM_FIXED_MAPPING=\"" << v << "\"");
+        CHECK(smem_fixed_mapping_env_default());
+    }
+}
+
+TEST_CASE("scratchpad env seeds are independent of one another",
+          "[config][shared_memory]") {
+    // Adversarial against a shared parse helper: narrowing the banks must not
+    // disturb the charge model, and disabling the charge model must not
+    // disturb the geometry.
+    ScopedEnv banks(kBanksEnv, "8");
+    ScopedEnv fixed(kFixedMappingEnv, "0");
+    SimConfig c;
+    CHECK(c.shared_mem_banks == 8u);
+    CHECK_FALSE(c.shared_mem_fixed_mapping);
+    CHECK_NOTHROW(c.validate());
 }

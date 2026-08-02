@@ -11,38 +11,55 @@
 
 namespace gpu_sim {
 
-// A move (TMEMLD/TMEMZ) has TWO offsets from its single execute cycle S, and
-// they are different numbers (spec sec 4.6.1's move timing). Conflating them
-// is the one modelling error this pair exists to prevent.
+// A move (TMEMLD/TMEMZ) has TWO offsets from its execute cycle S, and they
+// are different numbers (spec sec 4.6.1's move timing). Conflating them is
+// the one modelling error this pair exists to prevent. Writing
+// B = tmemld_burst_cycles() = 128 bytes / bank-row bytes (the number of
+// aligned bank-row reads a 32-word burst spans; 1 at 32 banks, 2 at the
+// 16-bank default) and B = 1 for a TMEMZ, which reads no SMEM:
 //
-//   S     the execute cycle. A TMEMLD presents its full-bandwidth burst
-//         address at the scratchpad here; a TMEMZ presents nothing.
-//   S+1   the scratchpad's REGISTERED return delivers the burst's bank row --
-//         the earliest cycle the data the write carries exists at all. This is
-//         the cycle the TMEM overwrite port is DRIVEN, for both classes
-//         uniformly. It is also the CHAIN POINT: the schedule the sequencer
-//         hands the next op.
-//   S+2   the overwrite port is itself depth 1, so the row write is PRESENTED
-//         here, and by the uniform completion rule the op COMPLETES here --
-//         the FIFO retire, the backward per-warp counter decrement, and hence
-//         the TWAIT release.
+//   S .. S+B-1  the execute/burst window. A TMEMLD presents one aligned
+//         bank-row read address per cycle; a TMEMZ presents nothing (B = 1,
+//         a single execute cycle).
+//   S+B   the scratchpad's REGISTERED return delivers the burst's LAST bank
+//         row -- the earliest cycle the full row's data exists at all. This
+//         is the cycle the TMEM overwrite port is DRIVEN, for both classes
+//         uniformly (a multi-row burst's earlier returns wait in the
+//         assembly register the overwrite port fronts). It is also the CHAIN
+//         POINT: the schedule the sequencer hands the next op.
+//   S+B+1 the overwrite port is itself depth 1, so the row write is
+//         PRESENTED here, and by the uniform completion rule the op
+//         COMPLETES here -- the FIFO retire, the backward per-warp counter
+//         decrement, and hence the TWAIT release.
 //
-// WHY THE NEXT OP CHAINS ON S+1 AND NOT ON THE COMPLETION. The successor's
-// order bound is a property of the START SCHEDULE, not of the write path: the
-// sequencer knows a move's execute cycle and releases the next op the cycle
-// after it, while the drain's write presentation trails one further cycle
-// behind. Making the successor wait for the presentation would charge it a
-// cycle of a pipeline it does not share.
+// Two identities every consumer below leans on, valid for BOTH classes at
+// ANY burst length: the chain point is completion - 1, and the burst's last
+// SMEM cycle is completion - 2 (for a TMEMZ, "last burst cycle" degenerates
+// to the execute cycle itself, which touches no SMEM but bounds the same
+// windows). The burst-window predicates are therefore written against the
+// completion the schedule already carries, and never need the type.
 //
-// That it is SAFE to release the successor early is the write-port separation
-// argument. A move's write is presented at S+2; the next op's earliest
-// conflicting write is either another move's (start >= S+1, so present at
-// >= S+3 -- one clear cycle later, because both classes take the same
-// uniform offset and therefore stay exactly as separated as the sequencer made
-// them) or a TMMA's first accumulate write, tens of cycles out. So no two
-// presented writes can collide, and completions still retire in arrival order
-// at most one per cycle.
-constexpr uint64_t kMoveChainOffset = 1;
+// WHY THE NEXT OP CHAINS ON S+B AND NOT ON THE COMPLETION. The successor's
+// order bound is a property of the START SCHEDULE, not of the write path:
+// the sequencer knows a move's last burst cycle and releases the next op the
+// cycle after it, while the drain's write presentation trails one further
+// cycle behind. Making the successor wait for the presentation would charge
+// it a cycle of a pipeline it does not share.
+//
+// That it is SAFE to release the successor early is the write-port
+// separation argument. A move's write is presented at S+B+1; the next op's
+// earliest conflicting write is either another move's (start >= S+B, so
+// present at >= S+B+2 -- one clear cycle later, because both classes place
+// the presentation one cycle past their own chain point and therefore stay
+// exactly as separated as the sequencer made them) or a TMMA's first
+// accumulate write, tens of cycles out. So no two presented writes can
+// collide, and completions still retire in arrival order at most one per
+// cycle.
+//
+// The constant below is the B = 1 completion offset: it applies to TMEMZ
+// always; compute_completion() applies the burst-generalized S + B + 1 for
+// TMEMLD. The chain point needs no constant of its own -- every consumer
+// reads it as completion - 1, the identity above.
 constexpr uint64_t kMoveCompletionOffset = 2;
 
 // Bank-conflict degree of one set of concurrently-presented word addresses.
@@ -66,8 +83,9 @@ StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
     // never contend for a bank in the same cycle -- the only check that
     // matters is intra-stream (a single fill's own bank pattern):
     //
-    //   C1 (alignment gate). A bank-row-aligned tile costs exactly two fill
-    //      reads; a straddling one costs three, which would force a
+    //   C1 (alignment gate). A bank-row-aligned tile costs exactly
+    //      tile_bytes / row_bytes fill reads (4 at the default geometry); a
+    //      straddling one costs one more, which would force a
     //      variable-length fill sequencer into the orchestrator. Enforcing
     //      alignment (rather than absorbing the extra read) keeps the fill
     //      FIXED-LENGTH, so that control path stays a fixed-count shifter --
@@ -168,11 +186,11 @@ void TensorUnit::accept(const DispatchInput& input, uint64_t cycle) {
 //           (S + array_dim) + array_lat() + rmw_pipeline_depth_
 //           = S + 3*array_dim + mac_pipe + in_stage + rmw_pipe
 //           = S + 55 at the defaults.
-//   TMEMLD/TMEMZ: single execute cycle S, completion at S +
-//           kMoveCompletionOffset -- the same rule, no RMW (both OVERWRITE
-//           their row rather than accumulating into it). The op BEHIND a move
-//           chains on S + kMoveChainOffset instead; see both constants'
-//           derivation above.
+//   TMEMLD/TMEMZ: execute at S, completion at S + B + 1 (B = burst length;
+//           1 for TMEMZ, giving the kMoveCompletionOffset shape) -- the same
+//           rule, no RMW (both OVERWRITE their row rather than accumulating
+//           into it). The op BEHIND a move chains on completion - 1 instead;
+//           see the file-header derivation.
 //
 // array_lat() is measured at the array's PORT and has three independent terms:
 //   * array_input_stage_depth_ -- the register stage on each operand beat bus
@@ -308,8 +326,22 @@ uint64_t TensorUnit::compute_completion(InstructionType type, uint64_t start) co
     if (type == InstructionType::TMMA) {
         return start + tmma_completion_offset();
     }
-    // TMEM_LOAD / TMEM_ZERO.
+    if (type == InstructionType::TMEM_LOAD) {
+        // Burst window S .. S+B-1, registered return of the last row at S+B,
+        // write presented (completion) at S+B+1 -- the file-header move
+        // derivation. B == 1 recovers kMoveCompletionOffset.
+        return start + tmemld_burst_cycles() + 1;
+    }
+    // TMEM_ZERO: single execute cycle, write presented at S+2.
     return start + kMoveCompletionOffset;
+}
+
+uint32_t TensorUnit::tmemld_burst_cycles() const {
+    // A TMEMLD reads 32 words = 128 bytes as aligned bank-row reads of
+    // num_banks words each (spec sec 2.2.1): one cycle per row the burst
+    // spans. num_banks is a power of two <= WARP_SIZE, so the division is
+    // exact -- 1 at 32 banks, 2 at the 16-bank default.
+    return (WARP_SIZE * 4u) / (num_banks_ * 4u);
 }
 
 uint64_t TensorUnit::compute_pipeline_earliest(InstructionType type, uint64_t now) const {
@@ -336,14 +368,12 @@ uint64_t TensorUnit::compute_pipeline_earliest(InstructionType type, uint64_t no
     } else {
         // Last scheduled was TMEMLD/TMEMZ: strictly ordered -- ANY next op
         // (TMMA or TMEMLD/TMEMZ) starts no earlier than that move's CHAIN
-        // POINT, which is its execute cycle + kMoveChainOffset and NOT its
-        // completion cycle (see those two constants). Recover the move's
-        // execute cycle from the completion the entry carries, then apply the
-        // chain offset -- the schedule is derived from the start, the write
-        // presentation trails it.
-        const uint64_t move_start =
-            last.completion_cycle - kMoveCompletionOffset;
-        earliest = std::max(earliest, move_start + kMoveChainOffset);
+        // POINT, which for both move classes at any burst length is
+        // completion - 1 (the file-header identities: TMEMZ chains at
+        // (C - 2) + 1; a B-cycle TMEMLD burst at (C - B - 1) + B). The
+        // schedule is derived from the start; the write presentation trails
+        // it by one cycle.
+        earliest = std::max(earliest, last.completion_cycle - 1);
     }
     return earliest;
 }
@@ -353,14 +383,15 @@ uint64_t TensorUnit::compute_pipeline_earliest(InstructionType type, uint64_t no
 // ---------------------------------------------------------------------------
 
 uint32_t TensorUnit::compute_tile_fetches(uint32_t base) const {
-    // One fetch = one 128-B ALIGNED bank-row read = one word per bank, which
-    // is conflict-free BY CONSTRUCTION (an aligned 128-B read touches each of
-    // the 32 banks exactly once). A contiguous array_dim x array_dim INT8
-    // tile costs however many bank rows it SPANS -- and the C1 operand rule
-    // (bank-row-aligned bases, PANIC_TENSOR_OPERAND_ALIGN otherwise) makes
-    // that exactly two for the 256-B tile at the default geometry, always: a
-    // base that straddled a bank-row boundary would span three, which is
-    // precisely the variable-length fill the rule exists to exclude. The
+    // One fetch = one ALIGNED bank-row read (num_banks words, one per
+    // bank), which is conflict-free BY CONSTRUCTION: an aligned bank-row
+    // read touches each bank exactly once. A contiguous array_dim x
+    // array_dim INT8 tile costs however many bank rows it SPANS -- and the
+    // C1 operand rule (bank-row-aligned bases, PANIC_TENSOR_OPERAND_ALIGN
+    // otherwise) makes that exactly tile_bytes / row_bytes (4 at the
+    // default 16-bank geometry), always: a base that straddled a bank-row
+    // boundary would span one more, which is precisely the variable-length
+    // fill the rule exists to exclude. The
     // general span formula below is kept as the honest arithmetic; under C1
     // it never returns anything but ceil(tile_bytes / row_bytes).
     const uint32_t tile_bytes = array_dim_ * array_dim_;
@@ -466,13 +497,14 @@ bool TensorUnit::compute_stage_fill_startable(uint64_t now) const {
         return false;
     }
 
-    // Never let a fill overlap a TMEMLD's burst: it is a full-bandwidth
-    // 32-word read on the same ports, and the fill engine has no way to
-    // arbitrate against it. A TMEMLD's burst rides its EXECUTE cycle, which is
-    // only known once it is scheduled (it is completion - kMoveCompletionOffset),
-    // so an unscheduled TMEMLD ahead of us blocks outright and a scheduled one
-    // blocks through its burst cycle -- leaving the cycle after the burst free
-    // to decide a fill, whose first read is then a further cycle clear of it.
+    // Never let a fill overlap a TMEMLD's burst: it is a 32-word read on the
+    // same ports, one aligned bank-row per cycle, and the fill engine has no
+    // way to arbitrate against it. A TMEMLD's burst window is only known
+    // once it is scheduled (its last burst cycle is completion - 2, the
+    // file-header identity, at any burst length), so an unscheduled TMEMLD
+    // ahead of us blocks outright and a scheduled one blocks through its
+    // last burst cycle -- leaving the cycle after the burst free to decide a
+    // fill, whose first read is then a further cycle clear of it.
     // TMEMLD/TMEMZ are strictly ordered (spec sec 4.6.1) so at most one such
     // entry is ever pending; TMEMZ touches no SMEM and never blocks.
     const auto& queue = fifo_.current();
@@ -481,7 +513,7 @@ bool TensorUnit::compute_stage_fill_startable(uint64_t now) const {
     for (size_t i = 0; i < filled_count; ++i) {
         if (queue[i].type != InstructionType::TMEM_LOAD) continue;
         if (i >= scheduled_count) return false;
-        if (now + kMoveCompletionOffset <= sched[i].completion_cycle) return false;
+        if (now + 2 <= sched[i].completion_cycle) return false;
     }
 
     const TensorOp& op = queue[filled_count];
@@ -508,7 +540,7 @@ bool TensorUnit::compute_stage_fill_startable(uint64_t now) const {
 // the exact path the decide/act split exists to cut. A fill shorter than the
 // read-out depth is therefore announced from its first read and a
 // residency-bound start pays readout - fetch_cycles cycles for it. At the
-// shipped geometry fetch_cycles = 4 exceeds readout = 3, so the clamp is
+// default geometry fetch_cycles = 8 exceeds readout = 3, so the clamp is
 // inactive and no start pays that cycle; it is the guard for a geometry where
 // it would not be.
 uint64_t TensorUnit::compute_stage_fill_ready(uint64_t decide,
@@ -528,13 +560,14 @@ bool TensorUnit::compute_needs_smem_request(uint64_t now) const {
     // authorized the fill -- and every read cycle by clause (b). The release
     // therefore lands the cycle after the last read, never inside a fill.
     //
-    // (a) A TMEMLD burst: its single full-bandwidth 32-word SMEM read is its
-    //     execute cycle (= completion - kMoveCompletionOffset), and it
-    //     bypasses the staging buffer entirely. The request is held through
-    //     and including that burst cycle.
+    // (a) A TMEMLD burst: its 32-word SMEM read runs one aligned bank-row
+    //     per cycle over its burst window, whose last cycle is
+    //     completion - 2 (the file-header identity, at any burst length),
+    //     and it bypasses the staging buffer entirely. The request is held
+    //     through and including that last burst cycle.
     for (const auto& entry : scheduled_.current()) {
         if (entry.type != InstructionType::TMEM_LOAD) continue;
-        if (now + kMoveCompletionOffset <= entry.completion_cycle) return true;
+        if (now + 2 <= entry.completion_cycle) return true;
     }
     const size_t scheduled_count = scheduled_.current_size();
     if (scheduled_count < fifo_.current_size() &&
@@ -699,6 +732,31 @@ void TensorUnit::evaluate() {
                                               /*tmemld_burst=*/false,
                                               fill_read.address);
         }
+        // A multi-row TMEMLD burst's reads past the first: cycle k of the
+        // window reads one bank-row further along, at a_base + k*row_bytes.
+        // The k = 0 read is emitted at schedule time below (the start cycle
+        // IS the schedule cycle), so this query covers strictly-later burst
+        // cycles only; at the 32-bank geometry the burst is one cycle and
+        // this emits nothing. Fills cannot overlap a burst (the startable
+        // guard blocks through its last cycle), so the READ sub-streams
+        // still never collide.
+        const uint32_t burst = tmemld_burst_cycles();
+        if (burst > 1) {
+            const auto& sched_q = scheduled_.current();
+            const auto& ops_q = fifo_.current();
+            for (size_t i = 0; i < sched_q.size() && i < ops_q.size(); ++i) {
+                if (sched_q[i].type != InstructionType::TMEM_LOAD) continue;
+                const uint64_t start =
+                    sched_q[i].completion_cycle - burst - 1;
+                if (now > start && now < start + burst) {
+                    const uint32_t k = static_cast<uint32_t>(now - start);
+                    boundary_trace_->stage_smem_event(
+                        now, TensorSmemEventKind::READ,
+                        /*fill_read=*/false, /*tmemld_burst=*/true,
+                        ops_q[i].a_base + k * num_banks_ * 4u);
+                }
+            }
+        }
     }
 
     // ---- Schedule the next not-yet-scheduled FIFO entry, if eligible -----
@@ -737,9 +795,10 @@ void TensorUnit::evaluate() {
             entry.completion_cycle = compute_completion(next_op.type, now);
             entry.type = next_op.type;
             scheduled_.stage_push(entry);
-            // Boundary capture: a TMEMLD's single full-bandwidth SMEM burst is
-            // its execute cycle, which is the cycle it starts -- so the read is
-            // observed here rather than inferred from a later cycle.
+            // Boundary capture: a TMEMLD's burst begins on its execute
+            // cycle, which is the cycle it starts -- burst cycle 0's read is
+            // observed here; cycles 1..B-1 are emitted by the
+            // scheduled-entry query in the capture block above.
             if (boundary_trace_ != nullptr &&
                 next_op.type == InstructionType::TMEM_LOAD) {
                 boundary_trace_->stage_smem_event(now, TensorSmemEventKind::READ,

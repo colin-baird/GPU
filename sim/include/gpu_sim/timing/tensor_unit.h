@@ -63,7 +63,7 @@ struct TensorOp {
 // Under the operand staging buffer (below), the architectural contract is
 // the single C1 bank-row-alignment rule (enforced at issue as
 // PANIC_TENSOR_OPERAND_ALIGN, spec sec 4.6.1): the array is fed from the
-// buffer, the buffer is filled with full-width 128-B bank-row reads fetching
+// buffer, the buffer is filled with full-width aligned bank-row reads fetching
 // A and B on SEPARATE cycles, so C2 (inter-stream contention) is structurally
 // impossible and C3 is automatic for the aligned fill. This model
 // deliberately KEEPS computing the pre-staging-buffer stream window's
@@ -125,7 +125,7 @@ StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
 //
 // Between the scratchpad and the array sits the SM-global OPERAND STAGING
 // BUFFER (spec sec 4.6.1). It decouples the two in three ways:
-//   * the streamer fills it with full-width 128-B aligned bank-row reads (one
+//   * the streamer fills it with full-width aligned bank-row reads (one
 //     word per bank -- conflict-free by construction), never the 16-B/cycle
 //     dribble the array consumes;
 //   * A and B are fetched on SEPARATE cycles -- the fill walks the B tile's
@@ -137,7 +137,7 @@ StreamBankAnalysis analyze_stream_banks(InstructionType type, uint32_t a_base,
 //     a slow fill delays a tile START, it never interrupts a tile.
 // The buffer therefore collapses the streamer's SMEM read-port ownership
 // window from the whole 16-cycle tile period down to the fill window
-// (4 cycles at the default geometry, every tile).
+// (8 cycles at the default geometry, every tile).
 class TensorUnit : public ExecutionUnit, public RegisteredStage {
 public:
     // `num_banks` is the scratchpad bank count (SimConfig::shared_mem_banks,
@@ -370,6 +370,10 @@ private:
     uint64_t compute_pipeline_earliest(InstructionType type, uint64_t now) const;
     // Completion cycle for an op of `type` whose start event is `start`.
     uint64_t compute_completion(InstructionType type, uint64_t start) const;
+    // Aligned bank-row reads a TMEMLD's 32-word burst spans: one cycle per
+    // row, 128 B / (num_banks * 4 B) -- 1 at 32 banks, 2 at the 16-bank
+    // default (spec sec 2.2.1; the move-offset derivation in tensor_unit.cpp).
+    uint32_t tmemld_burst_cycles() const;
     // In-array latency measured at the array's PORT: the beat-bus input stage,
     // then the 2*array_dim nearest-neighbor hops of the standard column-flow
     // dataflow, plus the rigid per-PE MAC pipeline depth.

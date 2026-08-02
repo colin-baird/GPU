@@ -13,11 +13,32 @@ static bool is_power_of_two(uint32_t n) {
 }
 
 bool smem_fixed_mapping_env_default() {
-    // Set to anything but "0" (or the empty string) to enable; the
-    // permissive reading keeps GPU_SIM_SMEM_FIXED_MAPPING=1 and
-    // GPU_SIM_SMEM_FIXED_MAPPING=true equivalent.
+    // The fixed bank->slot datapath model is the architectural default (spec
+    // sec 5.7); set GPU_SIM_SMEM_FIXED_MAPPING=0 to fall back to the legacy
+    // bank-parallel conflict-degree charge for A/B comparison. Any other
+    // non-empty value (1, true, ...) is the default, enabled.
     const char* value = std::getenv("GPU_SIM_SMEM_FIXED_MAPPING");
-    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    if (value == nullptr || value[0] == '\0') return true;
+    return std::strcmp(value, "0") != 0;
+}
+
+uint32_t smem_banks_env_default() {
+    // Environment seed for SimConfig::shared_mem_banks, read from the field's
+    // default initializer so every SimConfig built anywhere in the tree --
+    // including the ones the self-contained multi-launch benches construct
+    // themselves -- picks the override up with no per-bench wiring. The RTL
+    // replay capture fixtures pin GPU_SIM_SHARED_MEM_BANKS=32 to keep their
+    // traces aligned with the shipped 32-bank RTL scratchpad until the RTL
+    // narrowing lands. Unset or unparsable => the architectural default.
+    const char* value = std::getenv("GPU_SIM_SHARED_MEM_BANKS");
+    if (value == nullptr || value[0] == '\0') return 16;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed == 0 || parsed > WARP_SIZE ||
+        (parsed & (parsed - 1)) != 0) {
+        return 16;
+    }
+    return static_cast<uint32_t>(parsed);
 }
 
 void SimConfig::validate() const {
