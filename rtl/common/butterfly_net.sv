@@ -46,28 +46,38 @@
 // not.
 //
 // ---------------------------------------------------------------------
-// PIPELINE CUTS (PIPE_MASK)
+// PIPELINE CUTS (INPUT_REG and PIPE_MASK)
 //
 // A 32-position network's stage chain plus the interconnect that spans its
 // position columns is more than one 150 MHz period at the widths the
 // scratchpad's write side uses, so the stage chain is CUTTABLE. Bit k of
 // PIPE_MASK places a register row AFTER stage k, splitting the chain into
 // segments: each segment applies its own stages combinationally and hands off
-// to the next through flops. Total latency is $countones(PIPE_MASK) cycles,
-// and PIPE_MASK = 0 (the default) is the pure combinational network.
+// to the next through flops.
+//
+// INPUT_REG places one more row BEFORE stage 0. It is the same construct at
+// position "before the first stage" — the cut whose downstream segment is the
+// whole chain — and it exists because the segment a caller feeds the network
+// from is often the loaded one: the mux ranks that select what enters the
+// network then own a period of their own, and stage 0 moves into the middle
+// segment with the stages that follow it.
+//
+// Total latency is INPUT_REG + $countones(PIPE_MASK) cycles, and the default
+// (INPUT_REG = 0, PIPE_MASK = 0) is the pure combinational network.
 //
 // A cut registers the FULL payload together with the per-stage controls the
 // remaining stages have not consumed yet, so a control change TRAVELS WITH ITS
 // PAYLOAD: back-to-back vectors under different controls each come out routed
-// by their own. Nothing else changes — the stage order, the merge steering and
+// by their own. At the input rank the not-yet-consumed controls are ALL of
+// them. Nothing else changes — the stage order, the merge steering and
 // therefore the winner semantics above are properties of the stage chain, and
 // where the chain is cut does not touch them.
 //
 // The cut rows carry NO reset, which is the tree's no-reset payload-register
 // idiom: a routed payload is qualified by the valid bit it carries (MERGE = 1)
 // or by the consumer's own enables (MERGE = 0), never by the register's
-// power-up value. `clk` is therefore the only added port, and at PIPE_MASK = 0
-// nothing reads it.
+// power-up value. `clk` is therefore the only added port, and at INPUT_REG = 0
+// with PIPE_MASK = 0 nothing reads it.
 module butterfly_net #(
     // Payload bits per position.
     parameter int unsigned WIDTH     = 32,
@@ -77,11 +87,15 @@ module butterfly_net #(
     parameter bit          MERGE     = 1'b0,
     // Index of the payload's valid bit. Read only when MERGE.
     parameter int unsigned VALID_BIT = 0,
-    // Bit k set = a register row AFTER stage k. Latency = $countones(PIPE_MASK).
+    // 1 = a register row BEFORE stage 0, capturing the payload and every
+    // per-stage control. Adds one cycle to the latency below.
+    parameter bit          INPUT_REG = 1'b0,
+    // Bit k set = a register row AFTER stage k.
+    // Latency = INPUT_REG + $countones(PIPE_MASK).
     parameter int unsigned PIPE_MASK = 0
 ) (
-    // Clock. UNUSEDSIGNAL waiver: only the PIPE_MASK register rows read it, and
-    // the default PIPE_MASK = 0 build has none.
+    // Clock. UNUSEDSIGNAL waiver: only the input rank and the PIPE_MASK
+    // register rows read it, and the default build has neither.
     /* verilator lint_off UNUSEDSIGNAL */
     input  logic                           clk,
     /* verilator lint_on UNUSEDSIGNAL */
@@ -95,8 +109,9 @@ module butterfly_net #(
     input  logic [STAGES-1:0]              ctrl_mode,
     input  logic [STAGES-1:0]              ctrl_value,
 
-    // Payload out (same packing as in_data; COMBINATIONAL forward at
-    // PIPE_MASK = 0, else REGISTERED $countones(PIPE_MASK) cycles behind).
+    // Payload out (same packing as in_data; COMBINATIONAL forward when the
+    // network carries no rows, else REGISTERED INPUT_REG +
+    // $countones(PIPE_MASK) cycles behind).
     output logic [(1 << STAGES)*WIDTH-1:0] out_data
 );
 
@@ -125,10 +140,32 @@ module butterfly_net #(
     logic [STAGES-1:0] cmode  [STAGES+1];
     logic [STAGES-1:0] cvalue [STAGES+1];
 
-    assign node[0]   = in_data;
-    assign cmode[0]  = ctrl_mode;
-    assign cvalue[0] = ctrl_value;
-    assign out_data  = node[STAGES];
+    assign out_data = node[STAGES];
+
+    // The optional INPUT rank: the cut at position "before stage 0", so the
+    // controls it carries alongside the payload are the full set — no stage
+    // has consumed any of them yet. Same no-reset idiom as the stage cuts.
+    generate
+    if (INPUT_REG) begin : g_in_reg
+        logic [POS*WIDTH-1:0] in_q;
+        logic [STAGES-1:0]    in_cmode_q;
+        logic [STAGES-1:0]    in_cvalue_q;
+
+        always_ff @(posedge clk) begin
+            in_q        <= in_data;
+            in_cmode_q  <= ctrl_mode;
+            in_cvalue_q <= ctrl_value;
+        end
+
+        assign node[0]   = in_q;
+        assign cmode[0]  = in_cmode_q;
+        assign cvalue[0] = in_cvalue_q;
+    end else begin : g_in_flow
+        assign node[0]   = in_data;
+        assign cmode[0]  = ctrl_mode;
+        assign cvalue[0] = ctrl_value;
+    end
+    endgenerate
 
     // genvars declared outside the loop headers: Quartus Lite rejects the
     // inline form (multi-frontend subset rule).

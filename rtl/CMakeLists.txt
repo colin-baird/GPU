@@ -793,8 +793,10 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                                     --x-assign ${xmode} --x-initial ${xmode}
                                     -GWIDTH=42 -GSTAGES=4 -GMERGE=1
                                     -GVALID_BIT=41)
-            # Both forms WITH the scratchpad's pipeline cuts, so each
+            # Both forms WITH the scratchpad's pipeline rows, so each
             # equivalence scenario has both sides of its claim in one binary.
+            # The write form's rows are an INPUT rank plus one cut after
+            # stage 2; the read form's is a single cut after stage 1.
             verilate(${_tb}
                      SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/common/butterfly_net.sv
                      TOP_MODULE butterfly_net
@@ -802,7 +804,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode}
                                     -GWIDTH=42 -GSTAGES=4 -GMERGE=1
-                                    -GVALID_BIT=41 -GPIPE_MASK=5)
+                                    -GVALID_BIT=41 -GINPUT_REG=1 -GPIPE_MASK=4)
             verilate(${_tb}
                      SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/common/butterfly_net.sv
                      TOP_MODULE butterfly_net

@@ -254,10 +254,12 @@
 //
 // BOTH NETWORKS ARE PIPELINED. Routing 16 records of 42 bits across 16 bank
 // columns and into the bank write ports is more than one 150 MHz period of
-// logic and interconnect, so the write instance carries two register rows
-// (butterfly_net's PIPE_MASK, cut after stages 0 and 2 of 4: the first keeps
-// the phase mux plus one stage in the input segment, the last keeps the bank
-// fan-out with one stage); the read side's routed hops from the 16 bank columns
+// logic and interconnect, so the write instance carries two register rows: one
+// at the network INPUT (butterfly_net's INPUT_REG) and one after stage 2 of 4
+// (its PIPE_MASK). That splits the path into an input segment carrying the
+// phase mux and the engine select alone, a middle segment carrying stages 0-2,
+// and a last segment carrying stage 3 plus the fan-out across the bank columns;
+// the read side's routed hops from the 16 bank columns
 // into the result slots is more than one period as well, so the read instance
 // carries one (cut after stage 1 — its front segment starts at the bank output
 // registers with no input logic, so the extra stage belongs on the side ending
@@ -474,11 +476,14 @@ module smem_unit #(
     localparam int ROW_LSB    = ADDR_W - ROW_W;            // 6
 
     // ---- the two networks' pipeline cuts ------------------------------------
-    // Bit k places a register row AFTER butterfly stage k, and the latency each
-    // network adds is the population count of its mask — so every schedule
-    // constant below DERIVES from these two, and moving a cut cannot silently
+    // INPUT_REG places a register row BEFORE butterfly stage 0 and bit k of the
+    // mask places one AFTER stage k, so the latency each network adds is the
+    // input rank plus the population count of its mask — every schedule
+    // constant below DERIVES from these four, and moving a cut cannot silently
     // desynchronize the ranks that track it.
-    localparam int unsigned WNET_PIPE_MASK = 32'b0101;
+    localparam bit          WNET_INPUT_REG = 1'b1;
+    localparam int unsigned WNET_PIPE_MASK = 32'b0100;
+    localparam bit          RNET_INPUT_REG = 1'b0;
     localparam int unsigned RNET_PIPE_MASK = 32'b0010;
 
     // Population count as a constant function: $countones is rejected by the
@@ -491,8 +496,10 @@ module smem_unit #(
         end
     endfunction
 
-    localparam int WNET_LAT = int'(f_mask_ones(WNET_PIPE_MASK));  // 2
-    localparam int RNET_LAT = int'(f_mask_ones(RNET_PIPE_MASK));  // 1
+    localparam int WNET_LAT =
+        int'(WNET_INPUT_REG) + int'(f_mask_ones(WNET_PIPE_MASK));  // 2
+    localparam int RNET_LAT =
+        int'(RNET_INPUT_REG) + int'(f_mask_ones(RNET_PIPE_MASK));  // 1
 
     // The sidecar's two mirror pointers wrap on their own width, so the queue
     // depth must be a power of two for a mirror to track the FIFO's slot
@@ -511,6 +518,10 @@ module smem_unit #(
     //     count.
     //   - The read cut's alignment rank (cap2_*_q) is ONE rank, so the read
     //     network must add exactly one cycle.
+    //   - A presented store record lands on the bank write ports TWO cycles
+    //     later — the engine write client's stated contract and the width the
+    //     store-landing shadow is built at — so the write network's flight must
+    //     be exactly two whichever cut positions realize it.
     genvar gl;
     genvar gb;
     genvar gp;
@@ -524,6 +535,9 @@ module smem_unit #(
     end
     if (RNET_LAT != 1) begin : g_rnet_guard
         smem_unit_read_net_must_have_exactly_one_cut u_static_assert ();
+    end
+    if (WNET_LAT != 2) begin : g_wnet_guard
+        smem_unit_write_net_must_have_two_cycles_of_flight u_static_assert ();
     end
     if (FIFO_D != (1 << SC_PTR_W)) begin : g_depth_guard
         smem_unit_fifo_depth_must_be_a_power_of_two u_static_assert ();
@@ -1109,11 +1123,14 @@ module smem_unit #(
     assign rnet_mode  = fast ? pend_ctrl_q.mode  : {STAGES{1'b1}};
     assign rnet_value = fast ? pend_ctrl_q.value : cap_bank_q;
 
-    // ONE PIPE_MASK register row: the routed hops from the bank columns into
-    // the result slots are more than one period. The cut sits after stage 1
-    // rather than at the midpoint because the front segment starts at the bank
-    // output registers with no input logic at all, so the extra stage belongs
-    // on the segment that ends in the result-slot gather enables. The controls
+    // ONE register row, and no INPUT rank: the routed hops from the bank
+    // columns into the result slots are more than one period, but the front
+    // segment starts at the bank output registers with NO input logic at all,
+    // so there is nothing for an input rank to shorten and the extra stage
+    // belongs on the segment that ends in the result-slot gather enables — the
+    // cut sits after stage 1 rather than at the midpoint for that reason. This
+    // is the write side's mirror image: there the record build owns the input
+    // segment, here the input segment is empty. The controls
     // travel with their payload, so each captured step is routed by the bank
     // IT elected however many steps are in flight behind it. The routed word
     // lands one cycle after the bank presented it, and cap2_*_q below is the
@@ -1123,6 +1140,7 @@ module smem_unit #(
         .STAGES   (STAGES),
         .MERGE    (1'b0),
         .VALID_BIT(0),
+        .INPUT_REG(RNET_INPUT_REG),
         .PIPE_MASK(RNET_PIPE_MASK)
     ) u_read_net (
         .clk       (clk),
@@ -1143,11 +1161,13 @@ module smem_unit #(
     // elected bank, exact at position width because
     // ((w & (BANKS-1)) ^ bank) == ((w ^ bank) & (BANKS-1)).
     //
-    // THE PHASE MUX IS THE INPUT RANK. Position s carries lane p*BANKS + s for
-    // the phase p currently selected: pop_phase_q on a fast store, the winner's
-    // own phase on a slow one (the winner may sit in either half — see the
-    // winner tree above). It is one AND-OR rank ahead of the engine's 2:1
-    // select and therefore inside the segment the network's first cut bounds.
+    // THE PHASE MUX IS THE INPUT SEGMENT. Position s carries lane p*BANKS + s
+    // for the phase p currently selected: pop_phase_q on a fast store, the
+    // winner's own phase on a slow one (the winner may sit in either half — see
+    // the winner tree above). It is one AND-OR rank ahead of the engine's 2:1
+    // select, and the two of them are ALL the network's input segment carries:
+    // the segment runs pending flops -> phase mux -> engine mux -> the input
+    // register rank, with stage 0 on the far side of it.
     //
     // ONLY THE WINNER'S RECORD IS VALID ON THE SLOW PATH. All-XOR is a
     // permutation, so every served lane would otherwise reach some bank with a
@@ -1159,8 +1179,8 @@ module smem_unit #(
     //
     // A RECORD'S VALID BIT IS A PER-POSITION TERM, NOT A FOLD. The fast arm
     // reads the pop-registered direction-and-fast bit, the one-hot phase strobe
-    // and the selected lane's OWN residual bit, so the cone entering the
-    // network's first segment is flops plus the lane's range verdict.
+    // and the selected lane's OWN residual bit, so the cone ending at the
+    // network's input rank is flops plus the lane's range verdict.
     logic                    fast_store_issue;
     logic                    slow_store_issue;
     logic [BANKS*WREC_W-1:0] simt_wrec;
@@ -1211,24 +1231,30 @@ module smem_unit #(
     // The engine's 2:1 input mux (ENG_WRITE_CLIENT = 1). Exclusivity with a
     // draining SHST is the grant protocol's, so this is a select and not an
     // arbiter — the same argument as the bank port muxes. It sits AHEAD of the
-    // network's first register row, so an engine row rides the same pipe a
-    // SIMT record does.
+    // network's input register rank, so an engine row rides the same pipe a
+    // SIMT record does and lands two cycles after it is presented.
     assign wnet_in    = eng_client ? eng_cl_rec : simt_wrec;
     assign wnet_mode  = eng_client ? eng_cl_mode
                                    : (fast ? pend_ctrl_q.mode : {STAGES{1'b0}});
     assign wnet_value = eng_client ? eng_cl_value
                                    : (fast ? pend_ctrl_q.value : dlv2_wxor_q);
 
-    // Two register rows, after stages 0 and 2: the phase mux plus the engine
-    // select plus stage 0, then stages 1-2, then stage 3 and the fan-out route
-    // across the bank columns. The controls travel with their payload, so the
-    // presenting cycle stays the access's own service cycle whatever is
-    // presented behind it.
+    // Two register rows, at the INPUT and after stage 2 — three segments, each
+    // carrying one of the three things this path is made of: the record build
+    // (the phase mux and the engine select) alone, then stages 0-2, then
+    // stage 3 and the fan-out route across the bank columns. The record build
+    // gets a segment of its own because it reads pend_word_q / pend_st_q, whose
+    // 32-lane fan-in and placement spread are what the mux ranks inherit; the
+    // three mux stages behind the input rank are local column hops by
+    // comparison. The controls travel with their payload, so the presenting
+    // cycle stays the access's own service cycle whatever is presented behind
+    // it.
     butterfly_net #(
         .WIDTH    (WREC_W),
         .STAGES   (STAGES),
         .MERGE    (1'b1),
         .VALID_BIT(WREC_VALID),
+        .INPUT_REG(WNET_INPUT_REG),
         .PIPE_MASK(WNET_PIPE_MASK)
     ) u_write_net (
         .clk       (clk),
@@ -1330,7 +1356,7 @@ module smem_unit #(
     // last landing, and its own earliest bank access is a cycle later still, so
     // it never overtakes a landing already in the pipe.
     //
-    // Its width DERIVES from the write network's cut count, and its input
+    // Its width DERIVES from the write network's flight time, and its input
     // pulses on EVERY presenting cycle — each of a fast store's phases and each
     // slow rank 2 — so the shadow covers the last phase's landing without
     // knowing how many phases there were.

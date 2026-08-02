@@ -25,14 +25,21 @@
 // merging form), because the semantics differ by parameter and a suite that
 // checked one would say nothing about the other.
 //
-// TWO MORE instances are those same two forms at the PIPE_MASK the scratchpad
-// runs them at — the write side's two cuts, the read side's one — and their
-// whole claim is EQUIVALENCE: a cut network must deliver, $countones(PIPE_MASK)
-// cycles later, exactly what the uncut one delivers combinationally for the
-// same inputs, including when the controls change between back-to-back vectors,
-// which is the travel-with-payload property the cuts rest on. Both are checked,
-// because the two forms differ in merge semantics and in cut count and a claim
-// about one says nothing about the other.
+// TWO MORE instances are those same two forms at the register rows the
+// scratchpad runs them at — the write side's INPUT rank plus one cut after
+// stage 2, the read side's single cut after stage 1 — and their whole claim is
+// EQUIVALENCE: a pipelined network must deliver, INPUT_REG +
+// $countones(PIPE_MASK) cycles later, exactly what the combinational one
+// delivers for the same inputs, including when the controls change between
+// back-to-back vectors, which is the travel-with-payload property the rows rest
+// on. Both are checked, because the two forms differ in merge semantics and in
+// row count and a claim about one says nothing about the other.
+//
+// The write form is where INPUT_REG is exercised: one input rank and ONE cut,
+// at a total latency of 2. That pins the input rank as a rank — a network that
+// ignored INPUT_REG would deliver a cycle early, one that spent two would
+// deliver a cycle late — and the vector-by-vector comparison pins that it
+// changes nothing else.
 #include "catch.hpp"
 
 #include "Vbutterfly_net_read.h"
@@ -147,9 +154,10 @@ Rec expected_merge(const std::array<Rec, kPos>& in, int p, uint32_t mode,
 }
 
 // ---------------------------------------------------------------------------
-// The piped write instance (PIPE_MASK = 0b0101: cuts after stages 0 and 2)
+// The piped write instance (INPUT_REG = 1 plus PIPE_MASK = 0b0100: an input
+// rank and one cut after stage 2)
 // ---------------------------------------------------------------------------
-constexpr int kPipeLatency = 2;            // $countones(PIPE_MASK)
+constexpr int kPipeLatency = 2;    // INPUT_REG + $countones(PIPE_MASK)
 
 class PipedWrite {
 public:
@@ -158,8 +166,8 @@ public:
     PipedWrite() {
         dut.clk = 0;
         drive(std::array<Rec, kPos>{}, 0u, 0u);
-        // The cut rows carry no reset by design, so the pipe is flushed with
-        // known vectors rather than reset into a known state.
+        // The register rows carry no reset by design, so the pipe is flushed
+        // with known vectors rather than reset into a known state.
         for (int i = 0; i < kPipeLatency + 1; i++) tick();
     }
 
@@ -200,7 +208,7 @@ public:
 // ---------------------------------------------------------------------------
 // The piped read instance (PIPE_MASK = 0b0010: one cut, after stage 1)
 // ---------------------------------------------------------------------------
-constexpr int kReadPipeLatency = 1;        // $countones(PIPE_MASK)
+constexpr int kReadPipeLatency = 1;    // INPUT_REG(0) + $countones(PIPE_MASK)
 
 class PipedRead {
 public:
@@ -392,20 +400,23 @@ TEST_CASE("ButterflyNet: a group with no valid source delivers no valid record",
 }
 
 // ===========================================================================
-// PIPE_MASK: the same routing, two cycles later, controls travelling along
+// The register rows: the same routing, two cycles later, controls travelling
+// along
 // ===========================================================================
-TEST_CASE("ButterflyNet: a cut network matches the uncut one at its latency",
+TEST_CASE("ButterflyNet: a pipelined network matches the combinational one "
+          "at its latency",
           "[rtl][butterfly]") {
     smem_tb::SmemTbRng rng(0x5EEDB017u);
     PipedWrite piped;
 
     // Random record vectors under random controls, one per cycle, each read
-    // back kPipeLatency cycles later and compared against the UNCUT instance's
-    // combinational answer for that same vector. The vectors are driven back
-    // to back with the controls changing every cycle, so at any instant three
-    // different control settings are live inside the pipe at once: an output
-    // that matched its own input's controls could not have read them off the
-    // input port.
+    // back kPipeLatency cycles later and compared against the COMBINATIONAL
+    // instance's answer for that same vector. The vectors are driven back to
+    // back with the controls changing every cycle, so at any instant three
+    // different control settings are live inside the pipe at once — one of them
+    // held in the INPUT rank, which carries the full control set because no
+    // stage has consumed any of it yet: an output that matched its own input's
+    // controls could not have read them off the input port.
     constexpr int kVectors = 24;
     std::array<std::array<Rec, kPos>, kVectors> vectors{};
     std::array<uint32_t, kVectors> modes{};
@@ -467,9 +478,12 @@ TEST_CASE("ButterflyNet: a cut DUPLICATING network matches the uncut one",
     // The read form's claim is the same as the write form's and needs its own
     // vectors: a duplicating stage collapses two destinations onto one SOURCE
     // rather than merging two sources onto one destination, so nothing about
-    // the merge equivalence carries over. Back-to-back random vectors with the
-    // controls changing every cycle, each compared one cycle later against the
-    // uncut instance's combinational answer for that same vector.
+    // the merge equivalence carries over. It also carries NO input rank, which
+    // is the other half of the parameter's claim — a network built at
+    // INPUT_REG = 0 must still deliver at its cut count alone. Back-to-back
+    // random vectors with the controls changing every cycle, each compared one
+    // cycle later against the uncut instance's combinational answer for that
+    // same vector.
     constexpr int kVectors = 24;
     std::array<std::array<uint32_t, kPos>, kVectors> vectors{};
     std::array<uint32_t, kVectors> modes{};

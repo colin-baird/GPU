@@ -199,26 +199,31 @@ metadata pipes, and for `tensor_mem`'s RMW metadata taps.
 ### `common/butterfly_net.sv`
 
 A `STAGES`-stage 2:1 routing network over `2**STAGES` positions, parameterized on payload `WIDTH`,
-`MERGE`, `VALID_BIT` and `PIPE_MASK`. Project-agnostic -- it speaks in positions and controls only.
+`MERGE`, `VALID_BIT`, `INPUT_REG` and `PIPE_MASK`. Project-agnostic -- it speaks in positions and
+controls only.
 Stage *k* touches position bit *k* alone under a 2-bit `{mode, value}` control: XOR (a permutation,
 `out[p] = in[p ^ (v<<k)]`), or force -- which at `MERGE = 0` duplicates the forced half onto both,
 and at `MERGE = 1` collapses the pair onto the receiving half, taking the HI source when its
 `VALID_BIT` is set and the LO source otherwise.
 
-- **`PIPE_MASK` cuts the stage chain.** Bit *k* set places a register row AFTER stage *k*, splitting
-  the chain into segments that each apply their own stages combinationally and hand off through
-  flops. **Latency = `$countones(PIPE_MASK)` cycles**; `PIPE_MASK = 0` (the default) is the pure
+- **`INPUT_REG` and `PIPE_MASK` cut the stage chain.** `PIPE_MASK` bit *k* set places a register row
+  AFTER stage *k*; `INPUT_REG` places one BEFORE stage 0 -- the same construct at the position whose
+  downstream segment is the whole chain, for the common case where the mux ranks a caller feeds the
+  network from are the loaded segment. Together they split the chain into segments that each apply
+  their own stages combinationally and hand off through flops. **Latency = `INPUT_REG +
+  $countones(PIPE_MASK)` cycles**; the default (`INPUT_REG = 0`, `PIPE_MASK = 0`) is the pure
   combinational network and the only build in which `clk` has no reader (it carries an
-  `UNUSEDSIGNAL` waiver naming that). A cut registers the full payload TOGETHER WITH the per-stage
-  controls the remaining stages have not consumed yet, so **a control change travels with its
-  payload** -- back-to-back vectors under different controls each emerge routed by their own, which
-  is what lets a client keep presenting on its own service cycle. Cuts change nothing about stage
-  order, merge steering or therefore the winner rule below: those are properties of the chain, not
-  of where it is cut. The cut rows carry no reset (the tree's no-reset payload-register idiom: a
-  routed payload is qualified by its own valid bit under `MERGE = 1`, by the consumer's enables
-  otherwise). `smem_unit` runs its write instance at `PIPE_MASK = 4'b0101` (latency 2) and its read
-  instance at `PIPE_MASK = 4'b0010` (latency 1), over its `NET_STAGES` = 4-stage / 16-position
-  scratchpad instances.
+  `UNUSEDSIGNAL` waiver naming that). Every row registers the full payload TOGETHER WITH the
+  per-stage controls the remaining stages have not consumed yet -- at the input rank that is ALL of
+  them -- so **a control change travels with its payload**: back-to-back vectors under different
+  controls each emerge routed by their own, which is what lets a client keep presenting on its own
+  service cycle. Rows change nothing about stage order, merge steering or therefore the winner rule
+  below: those are properties of the chain, not of where it is cut. The rows carry no reset (the
+  tree's no-reset payload-register idiom: a routed payload is qualified by its own valid bit under
+  `MERGE = 1`, by the consumer's enables otherwise). `smem_unit` runs its write instance at
+  `INPUT_REG = 1` + `PIPE_MASK = 4'b0100` (latency 2) and its read instance at `INPUT_REG = 0` +
+  `PIPE_MASK = 4'b0010` (latency 1), over its `NET_STAGES` = 4-stage / 16-position scratchpad
+  instances.
 - **Stage order is low bit first, high bit last, and it is load-bearing.** Merge stages prefer their
   HI source, so the LAST stage applied is the most significant discriminator: a chain of forced
   stages therefore delivers the **highest-indexed valid source**, which is spec §5.7's
@@ -953,14 +958,23 @@ copy engine's write port.
   cycle the sim's `current_has_result()` first reads true, derived in the header from the sim's `Reg`
   semantics rather than restated. The **1-cycle BRAM latency is structural**: the capture stage *is*
   that cycle, so a different latency needs another stage, not a parameter.
-- **BOTH networks are PIPELINED.** The write instance runs at `butterfly_net`'s
-  `PIPE_MASK = 4'b0101` -- cuts after stages 0 and 2 of the network's `NET_STAGES` = 4, so three
-  segments (the phase mux plus the engine's 2:1 select plus stage 0 | stages 1-2 | stage 3 and the
-  fan-out route across the 16 bank columns) and a latency of 2. The read instance runs at
-  `PIPE_MASK = 4'b0010`, one cut after stage 1, latency 1: the routed hops from the 16 bank columns
-  into the result slots does not make the period either. The controls travel with their payload, so a
-  client keeps presenting on its own service cycle and each captured step is routed by the bank IT
-  elected.
+- **BOTH networks are PIPELINED.** The write instance runs at `butterfly_net`'s `INPUT_REG = 1` plus
+  `PIPE_MASK = 4'b0100` -- an input rank ahead of stage 0 and one cut after stage 2 of the network's
+  `NET_STAGES` = 4, so three segments (the record build: the phase mux plus the engine's 2:1 select |
+  stages 0-2 | stage 3 and the fan-out route across the 16 bank columns) and a latency of 2. The
+  record build owns a segment because it reads `pend_word_q` / `pend_st_q`, whose 32-lane fan-in and
+  placement spread the mux ranks inherit; the three stages behind the input rank are local column
+  hops by comparison. The read instance runs at `INPUT_REG = 0` + `PIPE_MASK = 4'b0010`, one cut
+  after stage 1, latency 1: the routed hops from the 16 bank columns into the result slots does not
+  make the period either, but its input segment starts at the bank output registers with no logic in
+  it, so there is nothing for an input rank to shorten -- the write side's mirror image. The controls
+  travel with their payload, so a client keeps presenting on its own service cycle and each captured
+  step is routed by the bank IT elected.
+  - Both latencies are DERIVED (`WNET_LAT` = `WNET_INPUT_REG + f_mask_ones(WNET_PIPE_MASK)`, and the
+    read side likewise), and guarded: elaboration static-asserts `RNET_LAT == 1` (the `cap2_*_q`
+    alignment rank is one rank) and `WNET_LAT == 2` (the engine client's stated landing contract and
+    the store-landing shadow's width). Where the rows SIT is a timing choice; how many there are is a
+    schedule commitment.
   - *Write side, unchanged schedule*: a store's records LAND on the bank ports two cycles after the
     service cycle that presented them, after the occupancy has ended. Successor ordering survives by
     construction (a successor cannot pop before `t+n+2` and its own first bank access is later
@@ -1236,7 +1250,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/tensor_seq/` | `tensor_seq_model.h`, `tb_..._common.h`, `tb_..._echo.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_seq_mut.sv` | the contract restated in **absolute cycle numbers** rather than the unit's two countdowns. `tb_tensor_seq_echo.h` stands in for `tensor_stage`'s read-out, answering the DUT's own index port with a slot/row-keyed pattern. |
 | `tb/tensor_drain/` | `tensor_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_drain_mut.sv` | the contract restated as an **absolute-cycle event map** built the moment a descriptor is seen |
 | `tb/smem_bank_array/` | `tb_smem_bank_array.cpp` | the `prim_ram_sdp` contract carried up through the port flattening: power-up zeros over all 8192 words, the 1-cycle read checked in **both** directions (nothing at the port before the edge, the row there after exactly one), sustained one-read-per-cycle throughput alongside a full-rate write stream, the `rd_en`-low hold across writes to the very row held, and bank/row independence under one-hot enables and per-bank row ports. Same-row RDW is **deliberately not valued** -- only that the write landed |
-| `tb/butterfly_net/` | `tb_butterfly_net.cpp` | the module's stage semantics restated as arithmetic over positions -- XOR permutation, forced duplication, and the merge winner as a set operation (the group of a destination, its highest-indexed VALID member). Both parameterizations are Verilated into the one binary (32 b duplicating, 42 b merging, `STAGES` = `smem_pkg::NET_STAGES` = 4), because the semantics differ by parameter, plus BOTH of them again at the `PIPE_MASK` the scratchpad runs them at (write `4'b0101`, read `4'b0010`) -- two scenarios of pure equivalence: random vectors driven back to back under changing controls must each emerge, `$countones(PIPE_MASK)` cycles later, byte-identical to the uncut instance's combinational answer for that same vector, which is the travel-with-payload claim (an adjacent pair differing ONLY in controls is the vector that separates it from a network reading its control port at the far end; the read arm makes that pair a pair of all-FORCED broadcasts, the scratchpad's exact hazard of delivering a successor's elected bank to a predecessor's lanes). Both are checked because a claim about the merging form says nothing about the duplicating one. The load-bearing vector is the **two-forced-bit** case with valid sources at forced-bit patterns 01 and 10: hi-first steering under a high-bit-first stage order would deliver the 01 side, so that one vector separates the shipped convention from its mirror image |
+| `tb/butterfly_net/` | `tb_butterfly_net.cpp` | the module's stage semantics restated as arithmetic over positions -- XOR permutation, forced duplication, and the merge winner as a set operation (the group of a destination, its highest-indexed VALID member). Both parameterizations are Verilated into the one binary (32 b duplicating, 42 b merging, `STAGES` = `smem_pkg::NET_STAGES` = 4), because the semantics differ by parameter, plus BOTH of them again at the register rows the scratchpad runs them at (write `INPUT_REG = 1` + `PIPE_MASK = 4'b0100`, read `INPUT_REG = 0` + `PIPE_MASK = 4'b0010`) -- two scenarios of pure equivalence: random vectors driven back to back under changing controls must each emerge, `INPUT_REG + $countones(PIPE_MASK)` cycles later, byte-identical to the combinational instance's answer for that same vector, which is the travel-with-payload claim. The write arm is where `INPUT_REG` is pinned: one input rank and ONE cut, total latency 2 -- a network that ignored the parameter would deliver a cycle early and one that spent two would deliver a cycle late, and the vector-by-vector compare pins that it changes nothing else; the read arm is the `INPUT_REG = 0` half of the same claim (an adjacent pair differing ONLY in controls is the vector that separates it from a network reading its control port at the far end; the read arm makes that pair a pair of all-FORCED broadcasts, the scratchpad's exact hazard of delivering a successor's elected bank to a predecessor's lanes). Both are checked because a claim about the merging form says nothing about the duplicating one. The load-bearing vector is the **two-forced-bit** case with valid sources at forced-bit patterns 01 and 10: hi-first steering under a high-bit-first stage order would deliver the 01 side, so that one vector separates the shipped convention from its mirror image |
 | `tb/smem_route_detect/` | `tb_smem_route_detect.cpp` | two independent references. `gpu_sim::smem_fixed_mapping_fast_path()` is linked in and asked the same question about the same addresses -- they must agree bit for bit, because the sim charges the occupancy the RTL then takes -- and the named idiom vectors (identity, XOR swizzle, broadcast, segmented broadcast, rotation, per-phase row split, within-phase row straddle, force-bit multi-row, partial mask) state what the answer OUGHT to be from the pattern alone, so a shared mistake is still visible. Two scenarios are the LANE PHASES rule itself: phases naming DIFFERENT rows are still fast (the split falls exactly on the phase boundary, so each phase is row-uniform on its own), while rows differing WITHIN one phase are load-slow (that phase alone is non-uniform) -- the vector pair that separates the per-phase row rule from a whole-access one. Every fast verdict is additionally **replayed through the network rule**: a detector that answered "fast" with wrong controls would pass a verdict-only test and corrupt every access. Because the DUT emits FOLDS rather than a verdict, the TB's `detect()` restates the consumer's arm-cycle combine once (mirroring `smem_unit`'s `arm_*` equations) and every check downstream of it reads the verdict exactly as before |
 | `tb/smem_serial_drain/` | `tb_smem_serial_drain.cpp` | the object under test is an **iteration** -- seed the residual, apply `residual &= ~serve`, count -- gated against `gpu_sim::smem_distinct_word_count()`. One election is TWO evaluations, the harness standing in for the consumer's `lw_word_q`: read `leader_word` out of the gather half, drive it back in on `lw_word`. Each election's own contract is checked at every step: serve a non-empty subset of the residual, the leader the lowest residual lane, serve exactly the residual lanes carrying the leader's word, and the routing fields that word's low bits. One scenario drives a leader word the gather half did NOT produce, which is what separates a genuinely registered boundary from a serve half that re-derives its own leader. The duplicate-word winner is not this cell's and is not checked here -- `tb/smem_unit/`'s slow-store scenario pins it where it is elected |
 | `tb/smem_unit/` | `tb_smem_unit.cpp` | **SMOKE only** (see `core/smem_unit.sv`'s ladder note): one vector per path -- a fast row load, a fast bijective two-row store, a force-bit multi-row slow store, a slow broadcast load, an x0 drop, a routed engine client write, and a **cross-phase duplicate store** (the higher lane phase's write overwrites the lower's, pinning the LANE PHASES ordering commitment against the network's own within-phase winner rule) -- each checked on values against a mirror applying the functional rule (ascending lane order, out-of-range lanes dropped, inactive lanes zero) AND on the schedule, `busy` across `t+1 .. t+n+1` with the result first readable at `t+n+2`, `n` stated by the scenario through the four service-count helpers rather than read from the DUT |

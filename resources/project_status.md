@@ -140,7 +140,8 @@ path: a `pop_phase_q` one-hot shift register issues the low 16 lanes first then 
 through the shared networks — the §5.7 service order that makes the highest-merged-lane store
 winner hold across phases, recorded in the header as an ordering commitment; occupancy
 `bram_latency + n` with fast store `n = 2`, fast load `n = 3`, slow store `n = 2W + 2`, slow
-load `n = 2W + 3`; both butterflies carry `PIPE_MASK` register rows — write 2, read 1, the read
+load `n = 2W + 3`; both butterflies carry register rows — write 2 (an `INPUT_REG` rank ahead of
+stage 0 plus one `PIPE_MASK` cut after stage 2), read 1 (a cut after stage 1), the read
 cut being the +1 every load pays; a head is poppable at push+2, the sidecar's admission +1;
 SIMT FIFO + both port-grant gates + loser-holds writeback + `store_path_quiescent_q` + the
 no-stall freeze exemption all carried over; copy-engine write path behind `ENG_WRITE_CLIENT` —
@@ -220,8 +221,22 @@ poppable at push+2, `tb_smem_unit`'s expectations are untouched, and the only ad
 those 35 flops. **Round 2 harvested 2026-08-02: slack −1.416 → −0.721 ns** at 9,291 ALM /
 16,097 regs / 32 M10K — the detector family is gone from the violators; the residual is the
 former second tier, essentially unmoved: `pend_word_q` → phase mux → write-net stage 0 →
-cut 0 at −0.706 (routing-dominated), plus probe-scaffolding stragglers near −0.6. The
-round-3 response is a user decision. P12 stays on hold behind the gate; the P9 streamer
+cut 0 at −0.706 (routing-dominated), plus probe-scaffolding stragglers near −0.6.
+**Round-3 response (user-approved, shipped 2026-08-02, re-probe pending): move the write
+network's first row from AFTER stage 0 to the network INPUT.** `butterfly_net` gains an
+`INPUT_REG` bit parameter — a register rank ahead of stage 0 capturing the payload and the
+complete control set (at that position no stage has consumed any of it, so it is the cuts'
+own travel-with-payload discipline at the position "before stage 0"), with latency becoming
+`INPUT_REG + $countones(PIPE_MASK)`; `smem_unit` runs its write instance at `INPUT_REG = 1` +
+`PIPE_MASK = 4'b0100`, its read instance unchanged at `INPUT_REG = 0` + `4'b0010`. The
+residual segment becomes pending flops → phase mux → engine mux → a register, and stage 0
+joins stages 1–2 in the middle segment — the shape the campaign has repeatedly closed. **The
+swap is SCHEDULE-INVARIANT and flop-neutral**: `WNET_LAT` is still 2 (now
+`WNET_INPUT_REG + f_mask_ones(WNET_PIPE_MASK)`, elaboration-guarded at 2), so the
+store-landing shadow, capture timing, the four service counts, `store_path_quiescent_q` and
+the engine client's "a presented row lands on the bank ports two cycles later" contract are
+all unchanged and `tb_smem_unit` passes untouched; an input rank registers the unrouted
+payload at the same width as the cut it replaces. P12 stays on hold behind the gate; the P9 streamer
 re-fit is harvested green (+0.339 ns); the P10 re-fit failed its 133 MHz gate on a
 PE-placement pathology (−2.375; a zero-logic-level PE→PE hop paying 7.8 ns of interconnect)
 and a quiet solo re-fit is testing the placement-variance hypothesis.
@@ -278,6 +293,7 @@ tests find bugs, and what fraction of bugs do they find that nothing else did?
 |---|---|---|---|---|
 | 2026-08-02 | smem_* + tensor streamer | TB/harness update pass for the 16-bank narrowing (mechanical re-derivation of all smoke/directed/replay/lockstep expectations at the new geometry; one sanctioned smoke case added: cross-phase duplicate-store winner in the high phase, guarding the winner-tree `SEL_W`→`LANE_W` widening) | 266/268 `rtl_` green on completion | 1 RTL bug: the narrowed streamer's SMEM grant released early vs the sim on mixed move+TMMA streams (**gate: L3 lockstep**, `rtl_lockstep_tensor_cluster` — nothing else caught it: all directed TBs, SVA and all 76 replays were green over the same code). Also 2 harness-contract gaps fixed (driver could fire a take mid-burst; the stage model lacked the §2.2 group remap) — harness bugs, not RTL. Root cause of the RTL bug: `tensor_stage`'s TMEMLD non-overlap block armed off the admit-queue PUSH, which a head-bypassed admit suppresses — the follow-on fill decided one cycle early, observable only at burst > 1. Instructive corollary: the L1 contract model (`tensor_stage_model.h`) carried the IDENTICAL push-keyed arm, so the directed suite was structurally blind to it — a shared-error class only an independent reference (the L3 lockstep against the sim, or L1 authored from the spec per the ladder's design) can catch. Model + mutant copy fixed in the same changeset |
 | 2026-08-02 | smem_unit (32-bank endpoint) | — (not an authoring pass; logged as a gate-caught bug) | — | 1 RTL bug: the verdict sidecar's unpacked `sc_ctrl_q[4]` array was inferred into a block RAM, violating rule 2 and defeating the sidecar (**gate: Quartus fit**, P13 round-5 report — no simulation tier can see it). Fixed structurally in the narrowed build (flat packed vector + decoded-enable writes) |
+| 2026-08-02 | butterfly_net / smem_unit | TB update pass for the P14 round-3 input-rank swap: `tb_butterfly_net`'s piped write variant re-parameterized to the shipped shape (`INPUT_REG = 1` + `PIPE_MASK = 4'b0100`), so the standing equivalence scenario now pins `INPUT_REG` as exactly one rank that changes nothing else; `tb_smem_unit` deliberately NOT touched — the swap is schedule-invariant, so any expectation change there would have been a design violation | 268/268 `rtl_` green, `tb_smem_unit.cpp` unmodified | **none** |
 
 ## Key Real-Weights Gates
 
