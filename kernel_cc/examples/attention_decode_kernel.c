@@ -19,14 +19,14 @@
  *     stored to this warp's DRAM score row, and the lane folds VALID
  *     (t < T_cur) scores into a running max seeded INT32_MIN; invalid t
  *     contribute INT32_MIN (branchless sign-shift mask).
- *   rowmax = cross-lane max (5-step XOR butterfly over the per-warp region).
+ *   -- BARRIER 1 -- : rowmax = cross-lane max over the per-warp reduction row.
  *
  *   Phase B (softmax). Lane L re-reads its scores and, for VALID t, forms the
  *     max-scaled int8 P (delta -> u -> EXP2NEG -> sra_round(e,9) -> clip),
  *     masked to 0 for invalid t (branchless AND). P is stored to this warp's
  *     DRAM P row and summed; the lane folds its partial sum into the reduction
  *     row.
- *   den = max(cross-lane sum, 1), the same butterfly.
+ *   -- BARRIER 2 -- : den = max(cross-lane sum, 1).
  *
  *   Phase C (P.V + epilog). Lane L owns output columns d0 = L, d1 = L+32
  *     (adjacent lanes own adjacent d so V loads coalesce). ctx_num[d] =
@@ -49,11 +49,10 @@
  *      a SMEM-resident score/P row (T_MAX int32 each per warp) would instead
  *      make the 32 KB scratchpad the T ceiling.
  *
- *      This placement needs no barrier at all. Both rows are
+ *      This placement needs NO barrier beyond the two below. Both rows are
  *      strictly PER-WARP and every read of them is by the warp that wrote them,
- *      so the ordering is program order inside one warp; the reduction row is
- *      per-warp too, so nothing here needs a cross-warp barrier. The cost is
- *      L1 traffic:
+ *      so the ordering is program order inside one warp; the two barriers guard
+ *      only the cross-lane reduction row in SMEM. The cost is L1 traffic:
  *      4*t_cur bytes written and read twice per (head, stream) unit instead of
  *      scratchpad accesses — the price of unbounded T, measured on the existing
  *      gates rather than assumed.
@@ -78,14 +77,13 @@
  * on attention_decode_cc_bench, +14% on the real B=16 attention class, +6% on
  * the B=16 decode step. That is the price the tensor arm's flat staging buys.
  *
- * CROSS-WARP SYNC. The kernel needs none: every SMEM region it touches (the
- * reduction row) and every DRAM scratch row is strictly per-warp, and the
- * cross-lane reductions are butterflies within one warp, whose 32 lanes issue in
- * lockstep through the in-order scratchpad FIFO. The head-ownership guard
- * (`active = head < n_head`) is warp-uniform (derived from warp_id + a uniform
- * loop bound), so the divergence pass prunes it; it wraps only per-lane WORK.
- * Inactive warps reduce the seeds (INT32_MIN for the max, 0 for the sum). The
- * t < T_cur validity is per-lane DATA, kept branchless with
+ * BARRIER DISCIPLINE. Every __syncthreads() sits on a warp-uniform path and
+ * every warp executes the SAME count: two barriers per wave over a uniform
+ * num_waves. The head-ownership guard (`active = head < n_head`) is warp-uniform
+ * (derived from warp_id + a uniform loop bound), so the divergence pass prunes
+ * it; it wraps only per-lane WORK, never a barrier. Inactive warps store the
+ * reduction seeds (INT32_MIN for the max tree, 0 for the sum tree) and cross
+ * both barriers. The t < T_cur validity is per-lane DATA, kept branchless with
  * sign-shift AND masks (2b idiom) so it never becomes real divergence. The P.V
  * t-loop bound is T_cur (a warp-uniform kernel arg) so it prunes too.
  *
@@ -124,12 +122,12 @@
  *      #if-guarded, so the two arms differ ONLY in the wave decomposition and the
  *      stream bias.
  *
- * The batched arm adds no cross-warp sync either.
+ * BARRIER DISCIPLINE IS UNCHANGED, and that is the deadlock-safety property.
  * num_waves = ceil(n_head*n_stream/num_warps) is warp-uniform (n_stream is a
- * uniform params word);
+ * uniform params word), so every warp executes the same two barriers per wave;
  * `active = unit < n_head*n_stream` is warp-uniform (warp_id + uniform bound) and
- * wraps only per-lane WORK. Inactive units still reduce the seeds
- * (INT32_MIN for the max, 0 for the sum). An
+ * wraps only per-lane WORK. Inactive units still store the reduction seeds
+ * (INT32_MIN for the max tree, 0 for the sum tree) and cross both barriers. An
  * inactive unit's decomposed stream index may exceed n_stream, so its biased
  * bases are meaningless — harmless, because every load and store that would use
  * them sits inside the `active` guard.
@@ -214,43 +212,6 @@ GPU_INLINE int32_t ad_ld_i8(uint32_t base, uint32_t byte) {
  * column groups are exactly these 32-position chunks. */
 GPU_INLINE uint32_t ad_chunks(uint32_t t_cur) {
     return (t_cur + AD_LANES - 1u) / AD_LANES;
-}
-
-/* Butterfly cross-lane reductions over a per-warp 32-word scratchpad region:
- * 5 XOR exchange steps instead of a 32-word serial sweep, every lane ending
- * with the full result. The 32 lanes issue in lockstep through the in-order
- * scratchpad FIFO, so a step's stores are visible to the next step's loads
- * without a barrier; partner slot lane^s is a distinct bank per lane, so every
- * exchange is conflict-free (degree 1). The _resident forms start from the
- * value the region already holds for this lane, for the phase-split callers
- * that publish their partial before the reducing phase runs. */
-GPU_INLINE int32_t ad_warp_max(int32_t v, uint32_t red_base, uint32_t lane) {
-    const uint32_t slot_a = red_base + lane * 4u;
-    gpu_shst((uint32_t)v, slot_a, 0);
-    for (uint32_t s = 1u; s < AD_LANES; s <<= 1) {
-        v = ad_smax(v, (int32_t)gpu_shld(red_base + (lane ^ s) * 4u, 0));
-        if (s != (AD_LANES >> 1)) {
-            gpu_shst((uint32_t)v, slot_a, 0);
-        }
-    }
-    return v;
-}
-GPU_INLINE int32_t ad_warp_sum(int32_t v, uint32_t red_base, uint32_t lane) {
-    const uint32_t slot_a = red_base + lane * 4u;
-    gpu_shst((uint32_t)v, slot_a, 0);
-    for (uint32_t s = 1u; s < AD_LANES; s <<= 1) {
-        v += (int32_t)gpu_shld(red_base + (lane ^ s) * 4u, 0);
-        if (s != (AD_LANES >> 1)) {
-            gpu_shst((uint32_t)v, slot_a, 0);
-        }
-    }
-    return v;
-}
-GPU_INLINE int32_t ad_warp_max_resident(uint32_t red_base, uint32_t lane) {
-    return ad_warp_max((int32_t)gpu_shld(red_base + lane * 4u, 0), red_base, lane);
-}
-GPU_INLINE int32_t ad_warp_sum_resident(uint32_t red_base, uint32_t lane) {
-    return ad_warp_sum((int32_t)gpu_shld(red_base + lane * 4u, 0), red_base, lane);
 }
 
 #if !defined(AD_TENSOR)
@@ -367,7 +328,10 @@ GPU_NOINLINE void ad_phase_softmax(int32_t score_m, uint32_t score_s,
     const uint32_t red_base = AD_SMEM_RED_OFF + warp * AD_SMEM_RED_PER_WARP;
     const uint32_t chunks = ad_chunks(t_cur);
 
-    const int32_t rowmax = ad_warp_max_resident(red_base, lane);
+    int32_t rowmax = (int32_t)0x80000000;
+    for (uint32_t r = 0u; r < AD_LANES; ++r) {
+        rowmax = ad_smax(rowmax, (int32_t)gpu_shld(red_base + r * 4u, 0));
+    }
 
     int32_t lane_psum = 0;
     if (active) {
@@ -393,7 +357,10 @@ GPU_NOINLINE void ad_phase_ctx(uint32_t v_head, uint32_t ctx_row,
     const uint32_t lane = gpu_lane_id();
     const uint32_t red_base = AD_SMEM_RED_OFF + warp * AD_SMEM_RED_PER_WARP;
 
-    int32_t den = ad_warp_sum_resident(red_base, lane);
+    int32_t den = 0;
+    for (uint32_t r = 0u; r < AD_LANES; ++r) {
+        den += (int32_t)gpu_shld(red_base + r * 4u, 0);
+    }
     if (den < 1) {
         den = 1;
     }
@@ -686,12 +653,22 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
         const int32_t lane_max =
             adt_pass_scores(kt_base + stream * kv_stride + head_off, t_cur,
                             score_row, slot, qa, active);
-        const int32_t rowmax = ad_warp_max(lane_max, red, lane);
+        gpu_shst((uint32_t)lane_max, red + lane * 4u, 0);
+        __syncthreads();                /* BARRIER 1: lane maxima visible        */
+        int32_t rowmax = (int32_t)0x80000000;
+        for (uint32_t c = 0u; c < AD_LANES; ++c) {
+            rowmax = ad_smax(rowmax, (int32_t)gpu_shld(red + c * 4u, 0));
+        }
 
         const int32_t lane_den =
             adt_pass_ctx(v_base + stream * kv_stride + head_off, t_cur, rowmax,
                          score_m, score_s, score_row, slot, pbase, red, active);
-        int32_t den = ad_warp_sum(lane_den, red, lane);
+        gpu_shst((uint32_t)lane_den, red + lane * 4u, 0);
+        __syncthreads();                /* BARRIER 2: partial sums visible       */
+        int32_t den = 0;
+        for (uint32_t c = 0u; c < AD_LANES; ++c) {
+            den += (int32_t)gpu_shld(red + c * 4u, 0);
+        }
         if (den < 1) {                  /* warp-uniform value, as in phase C     */
             den = 1;
         }
@@ -706,7 +683,7 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
 
 /* Batched: one launch = one layer x all heads x all n_stream lockstep streams.
  * See the BATCHED BUILD section of the header comment for the flattened work
- * space and the uniformity argument. */
+ * space, the uniformity argument and the barrier discipline. */
 int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
                 uint32_t ctx_out, uint32_t params_base, uint32_t t_cur) {
     /* Uniform params (read once; all lanes read the same words). Words [4..7]
@@ -744,7 +721,9 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
         ad_phase_scores(qkv_base + stream * qkv_stride + head * AD_HEAD_DIM,
                         k_base + stream * kv_stride + head_off, t_cur, score_row,
                         active);
+        __syncthreads();                /* BARRIER 1: lane maxima visible        */
         ad_phase_softmax(score_m, score_s, t_cur, score_row, p_row, active);
+        __syncthreads();                /* BARRIER 2: partial sums visible        */
         ad_phase_ctx(v_base + stream * kv_stride + head_off,
                      ctx_out + stream * ctx_stride + head * AD_HEAD_DIM,
                      cx_m_base + head * AD_HEAD_DIM * 4u, cx_s, t_cur, p_row,
@@ -781,7 +760,9 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
 
         ad_phase_scores(qkv_base + head * AD_HEAD_DIM, k_base + head_off, t_cur,
                         score_row, active);
+        __syncthreads();                /* BARRIER 1: lane maxima visible        */
         ad_phase_softmax(score_m, score_s, t_cur, score_row, p_row, active);
+        __syncthreads();                /* BARRIER 2: partial sums visible        */
         ad_phase_ctx(v_base + head_off, ctx_out + head * AD_HEAD_DIM,
                      cx_m_base + head * AD_HEAD_DIM * 4u, cx_s, t_cur, p_row,
                      active);
