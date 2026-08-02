@@ -72,9 +72,10 @@
 // The reproduction is a SHLD whose §5.7 occupancy is placed so that its busy
 // window covers exactly the recorded delay and ends on the cycle before the
 // recorded acquire. Spec §5.7 makes that constructible for a window of any
-// length: a load pops at t, is busy across t+1 .. t+d+1, presents its result at
-// t+d+2, and HOLDS the port until the arbiter takes it — so with d = 1 the
-// window's end is chosen by withholding wb_take and its start by choosing t.
+// length: a load pops at t, is busy across t+1 .. t+n+1, presents its result at
+// t+n+2, and HOLDS the port until the arbiter takes it — so with the shortest
+// occupancy (a single-lane FAST load) the window's end is chosen by withholding
+// wb_take and its start by choosing t.
 // The pop itself cannot collide with the streamer: the load's head does not pop
 // while the grant is held or being acquired, and once it has popped the port
 // reads busy, so the streamer cannot acquire underneath it. The two exclusions
@@ -166,6 +167,21 @@ constexpr int SMEM_ENG_REC_WORDS = 41;
 //   st_data [1023:0] | lane_addr [2047:1024] | active_mask [2079:2048]
 //   is_load [2080] | dest [2085:2081] | warp [2088:2086]
 constexpr int SMEM_ENTRY_WORDS = 66;
+
+// A LOAD's service-cycle count, spec §5.7's occupancy as smem_unit realizes
+// it: a fast load issues its one bank read at t+1 and its routed word reaches
+// the result slots a cycle behind the bank (the read network's pipeline cut);
+// a slow one spends two cycles per election, then the two delivery ranks, then
+// that same cut. Stated once here so no site below hand-solves it. A store is
+// one cycle shorter either way, and nothing injected here is a store.
+uint64_t load_service_cycles(uint32_t distinct_words) {
+    return (distinct_words == 1u)
+               ? 2u
+               : (2u * static_cast<uint64_t>(distinct_words) + 3u);
+}
+
+// The offset from a load's pop to the cycle its result first presents.
+const uint64_t SMEM_WB_OFFSET = load_service_cycles(1u) + 2u;
 
 // The flat-vector convention on a wide port: element `index` owns bits
 // [index*width +: width], and Verilator hands anything wider than 64 bits over
@@ -268,7 +284,7 @@ struct SimtAccess {
     uint32_t active_mask = 1;
     std::array<uint32_t, SMEM_LANES> lane_addr{};
 
-    // Derived: busy across pop+1 .. pop+1+d, then either freed (x0) or held
+    // Derived: busy across pop+1 .. pop+n+1, then either freed (x0) or held
     // until the take.
     uint64_t busy_first_real = 0;
     uint64_t busy_last_real = 0;
@@ -751,10 +767,15 @@ int main(int argc, char** argv) {
 
     // An access of exactly W distinct words: W active lanes carrying W
     // distinct words that all map to one bank — word-serial for W >= 2 (W
-    // elections plus the two registered delivery ranks), the one-service-cycle
-    // fast path at W == 1 (a single active lane routes bijectively). Lanes
-    // beyond W are inactive, which spec §2.6 excludes from the residual
-    // entirely and whose result slots the pop clears to zero.
+    // two-cycle elections plus the two registered delivery ranks), the fast
+    // path at W == 1 (a single active lane routes bijectively). Lanes beyond W
+    // are inactive, which spec §2.6 excludes from the residual entirely and
+    // whose result slots the pop clears to zero.
+    //
+    // Every injected access is a LOAD, so this is the load half of §5.7's
+    // occupancy throughout: the read network's pipeline cut puts the routed
+    // words one cycle behind the bank that presented them, which is the +1 a
+    // store does not carry.
     const auto build_access = [&](uint64_t pop_real, uint32_t distinct_words,
                                   uint32_t dest, uint32_t bank, uint32_t warp,
                                   uint64_t hold_cycles, const char* purpose) {
@@ -775,14 +796,13 @@ int main(int argc, char** argv) {
             access.want_data[static_cast<size_t>(i)] =
                 ((access.active_mask >> i) & 1u) != 0u ? scratch_word(word) : 0u;
         }
-        // spec §5.7's schedule shape with n = (fast ? 1 : W + 2) service
-        // cycles: a pop at t is busy across t+1 .. t+n+1 (the occupancy of
-        // shared_mem_bram_latency_cycles + n), a dest != 0 SHLD first presents
-        // its result at t+n+2 and HOLDS the port until the take, and an x0
-        // SHLD frees it at the end of the occupancy with no writeback.
+        // spec §5.7's schedule shape: a pop at t is busy across t+1 .. t+n+1
+        // (the occupancy of shared_mem_bram_latency_cycles + n), a dest != 0
+        // SHLD first presents its result at t+n+2 and HOLDS the port until the
+        // take, and an x0 SHLD frees it at the end of the occupancy with no
+        // writeback.
         access.busy_first_real = pop_real + 1;
-        const uint64_t n =
-            (distinct_words == 1u) ? 1u : (distinct_words + 2u);
+        const uint64_t n = load_service_cycles(distinct_words);
         access.wb_first_real = pop_real + n + 2;
         if (dest != 0) {
             access.take_real = access.wb_first_real + hold_cycles;
@@ -816,17 +836,18 @@ int main(int argc, char** argv) {
 
             const uint64_t cover_first = timebase.real_of(first_logical);
             const uint64_t cover_last = timebase.real_of(last_logical);
-            // d = 1: the shortest occupancy, so the pop can sit as late as
+            // W = 1: the shortest occupancy, so the pop can sit as late as
             // possible and the window's length is carried entirely by the hold.
-            // busy runs pop+1 .. take, and the result is presentable at pop+3.
-            if (cover_last < 3 || cover_first < 1) {
+            // busy runs pop+1 .. take, and the result is presentable at
+            // pop + SMEM_WB_OFFSET.
+            if (cover_last < SMEM_WB_OFFSET || cover_first < 1) {
                 std::cerr << "replay_tensor_smem_cluster: a recorded busy "
                              "window starts too close to the trace anchor to "
                              "be reproduced\n";
                 return 2;
             }
             const uint64_t pop_real =
-                std::min(cover_first - 1, cover_last - 3);
+                std::min(cover_first - 1, cover_last - SMEM_WB_OFFSET);
             // The pop may not land inside the previous grant, and the injected
             // access's first bank read (pop+1) may not land on or before the
             // cycle the streamer captures that grant's last row (its release).
@@ -844,7 +865,8 @@ int main(int argc, char** argv) {
             }
             SimtAccess access = build_access(
                 pop_real, 1u, 9u, static_cast<uint32_t>(window_accesses % 32u),
-                2u, cover_last - (pop_real + 3), "delayed-acquire window");
+                2u, cover_last - (pop_real + SMEM_WB_OFFSET),
+                "delayed-acquire window");
             if (access.busy_first_real > cover_first ||
                 access.busy_last_real != cover_last) {
                 std::cerr << "replay_tensor_smem_cluster: the reconstructed "
@@ -867,15 +889,25 @@ int main(int argc, char** argv) {
             uint32_t dest;
             uint64_t hold;
         };
-        const std::array<Probe, 3> probes = {Probe{32u, 0u, 0u},
+        // SHORTEST FIRST. A probe must straddle a frozen cycle, so it competes
+        // for the freeze-rich part of the capture rather than for its length
+        // alone; taking the cheap ones first means a short or sparsely stalled
+        // fixture keeps the fast-path and small-drain probes and drops only the
+        // 32-word one, which the longer fixtures still carry.
+        const std::array<Probe, 3> probes = {Probe{1u, 17u, 0u},
                                              Probe{4u, 11u, 3u},
-                                             Probe{1u, 17u, 0u}};
+                                             Probe{32u, 0u, 0u}};
         const uint64_t last_event =
             event_cycles.empty() ? trace.anchor_logical : *event_cycles.rbegin();
         uint64_t search = trace.anchor_logical + 1;
         for (size_t p = 0; p < probes.size(); p++) {
-            const uint64_t span = probes[p].distinct_words + probes[p].hold + 16;
-            bool placed = false;
+            const uint64_t span =
+                load_service_cycles(probes[p].distinct_words) +
+                probes[p].hold + 16;
+            // A probe that finds no quiet span long enough is skipped rather
+            // than abandoning the list: `search` does not advance, so whatever
+            // follows starts where this one did and cannot overlap anything
+            // already placed.
             for (uint64_t start = search; start + span <= last_event; start++) {
                 const auto first = event_cycles.lower_bound(start);
                 if (first != event_cycles.end() && *first <= start + span) {
@@ -913,10 +945,8 @@ int main(int argc, char** argv) {
                 schedule.add(access);
                 probe_accesses++;
                 search = start + span + 8;
-                placed = true;
                 break;
             }
-            if (!placed) break;
         }
     }
 
@@ -1026,9 +1056,9 @@ int main(int argc, char** argv) {
         dut.tick();
         dut.core.fifo_push = 0;
         for (int i = 0; i < SMEM_ENTRY_WORDS; i++) dut.core.fifo_entry[i] = 0;
-        // pop at +1, one service cycle, so the result first reads high at
-        // pop + 3.
-        for (int i = 0; i < 4; i++) dut.tick();
+        // pop at +1, a fast load's two service cycles, so the result first
+        // reads high at pop + SMEM_WB_OFFSET and holds there until the take.
+        for (uint64_t i = 0; i < SMEM_WB_OFFSET; i++) dut.tick();
         if (dut.core.wb_valid_q == 0) {
             census_line();
             return report_divergence(

@@ -3,18 +3,25 @@
 //
 // The cell is combinational and its consumer supplies the state, so the object
 // under test is an ITERATION: seed the residual with the active mask, apply
-// `residual &= ~serve` once per step, and count. Two references:
+// `residual &= ~serve` once per election, and count. Two references:
 //
 //   * The timing model's smem_distinct_word_count() is linked in as the
-//     independent statement of how many steps that iteration must take. It is
-//     what the sim charges, so a divergence is a cycle-count divergence.
-//   * Each step's own contract, checked at every step rather than at the end:
-//     serve is a subset of the residual and never empty, the leader is the
+//     independent statement of how many elections that iteration must take. It
+//     is what the sim charges, so a divergence is a cycle-count divergence.
+//   * Each election's own contract, checked at every step rather than at the
+//     end: serve is a subset of the residual and never empty, the leader is the
 //     LOWEST residual lane, serve is exactly the residual lanes carrying the
 //     leader's word (the broadcast merge), and the routing fields are the
-//     leader's. The duplicate-word store winner is NOT this cell's: it is
-//     elected a cycle later, off the registered serve mask, by the consumer
-//     that owns the drain state.
+//     leader word's low bits. The duplicate-word store winner is NOT this
+//     cell's: it is elected a rank later, off the registered serve mask, by the
+//     consumer that owns the drain state.
+//
+// THE REGISTER BETWEEN THE HALVES IS THE CONSUMER'S, and the harness stands in
+// for it: one election is TWO evaluations, the first reading `leader_word` out
+// of the gather half and the second driving it back in on `lw_word` — which is
+// exactly `smem_unit`'s `lw_word_q`. A scenario below drives a leader word the
+// gather half did NOT produce, which is what separates a genuinely registered
+// boundary from a serve half that quietly re-derives its own leader.
 #include "catch.hpp"
 
 #include "Vsmem_serial_drain.h"
@@ -38,6 +45,7 @@ constexpr uint32_t kSizeWords = 8192;      // shared_mem_size_words
 
 struct Step {
     uint32_t serve = 0;
+    uint32_t leader_word = 0;
     uint32_t leader_bank = 0;
     uint32_t leader_row = 0;
     bool leader_oob = false;
@@ -56,19 +64,32 @@ public:
         dut_.lane_oob = oob_;
     }
 
+    // One whole election: the gather half, then the serve half against the
+    // gathered word fed back through the consumer's register.
     Step step(uint32_t residual) {
         dut_.residual = residual;
+        dut_.lw_word = 0;
         dut_.eval();
         Step s;
-        s.serve = dut_.serve;
-        s.leader_bank = dut_.leader_bank;
-        s.leader_row = dut_.leader_row;
+        s.leader_word = dut_.leader_word;
+        s.leader_bank = s.leader_word & (kBanks - 1u);
+        s.leader_row = (s.leader_word >> 5) & 0xFFu;
         s.leader_oob = dut_.leader_oob != 0;
+        s.serve = serve_against(residual, s.leader_word);
         return s;
     }
 
-    // Runs the whole drain, checking every step's contract, and returns the
-    // number of steps it took.
+    // The serve half alone, against whatever word the consumer's register
+    // holds — the boundary made drivable.
+    uint32_t serve_against(uint32_t residual, uint32_t lw_word) {
+        dut_.residual = residual;
+        dut_.lw_word = lw_word;
+        dut_.eval();
+        return dut_.serve;
+    }
+
+    // Runs the whole drain, checking every election's contract, and returns the
+    // number of elections it took.
     uint32_t run(uint32_t active_mask) {
         uint32_t residual = active_mask;
         uint32_t steps = 0;
@@ -168,6 +189,33 @@ TEST_CASE("SmemSerialDrain: a fully broadcast access drains in one step",
     REQUIRE(drain.run(0xFFFFFFFFu) == 1u);
     const Step s = drain.step(0xFFFFFFFFu);
     REQUIRE(s.serve == 0xFFFFFFFFu);
+}
+
+TEST_CASE("SmemSerialDrain: the serve half answers the word it is GIVEN",
+          "[rtl][smem][drain]") {
+    // Lanes 0..15 carry word A, lanes 16..31 word B. The gather half elects A
+    // (lane 0 leads), but the serve half is driven with B — the word the
+    // consumer's register would hold on a later election. A serve half that
+    // re-derived its own leader would answer A's lanes and fail here, which is
+    // what makes the registered boundary a checked contract rather than a
+    // comment.
+    std::array<uint32_t, kLanes> words{};
+    const uint32_t word_a = 10u * 32u + 4u;
+    const uint32_t word_b = 200u * 32u + 4u;
+    for (int i = 0; i < kLanes; i++) {
+        words[static_cast<size_t>(i)] = (i < 16) ? word_a : word_b;
+    }
+    Drain drain(words);
+
+    const Step gathered = drain.step(0xFFFFFFFFu);
+    REQUIRE(gathered.leader_word == word_a);
+    REQUIRE(gathered.serve == 0x0000FFFFu);
+    REQUIRE(drain.serve_against(0xFFFFFFFFu, word_b) == 0xFFFF0000u);
+
+    // ...and the residual still narrows what the given word can retire: a lane
+    // already served cannot come back.
+    REQUIRE(drain.serve_against(0x00FF0000u, word_b) == 0x00FF0000u);
+    REQUIRE(drain.serve_against(0x00FF0000u, word_a) == 0u);
 }
 
 TEST_CASE("SmemSerialDrain: inactive lanes never enter the drain",

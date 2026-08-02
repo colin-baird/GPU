@@ -54,36 +54,61 @@
 // bank-access path. A fast access occupies ONE bank cycle.
 //
 // A SLOW access runs the same datapath serially: smem_serial_drain elects one
-// DISTINCT WORD per cycle, the read butterfly runs in duplicate mode so every
+// DISTINCT WORD at a time, the read butterfly runs in duplicate mode so every
 // same-word lane captures the one bank word, and the write butterfly runs in
-// XOR mode to route the winning lane onto the elected bank. The election cone
-// is far too deep to reach the banks in its own cycle at 150 MHz, so it is
-// followed by TWO registered DELIVERY RANKS before anything touches a bank:
+// XOR mode to route the winning lane onto the elected bank.
 //
-//   rank 1  the election itself: the served lanes, the elected bank (index
+// AN ELECTION TAKES TWO CYCLES, and then TWO REGISTERED DELIVERY RANKS before
+// anything touches a bank:
+//
+//   E1      GATHER. The leader (lowest residual lane) and its 30-bit word,
+//           registered as lw_word_q / lw_oob_q. The drain cell's gather and
+//           serve cones cannot share one period, so the leader word is
+//           registered between them.
+//   E2      SERVE. The lanes carrying the REGISTERED leader word, the residual
+//           update they leave behind, and the load of delivery rank 1. E1 for
+//           the next word runs the cycle AFTER E2, because it reads the updated
+//           residual: elections cost exactly two cycles each and do not
+//           overlap.
+//   rank 1  the election, registered: the served lanes, the elected bank (index
 //           and one-hot decode), its row, its range verdict, and the residual
-//           the election leaves behind.
+//           the election left behind.
 //   rank 2  the folds that do not fit beside the election — the duplicate-word
 //           store WINNER over the served mask (as the winner ^ bank routing
 //           value and the winner's one-hot) and the last-step verdict — plus a
-//           pass-through of rank 1. Rank 2 IS the bank-access cycle.
+//           pass-through of rank 1. Rank 2 IS the bank-access cycle, so rank 2
+//           cycles fall two apart, one per election.
 //
-// Elections themselves still run back to back, one distinct word per cycle:
-// the residual update is the only loop and it closes on its own. A slow
-// access's occupancy is therefore its distinct-word count W plus the two
-// delivery cycles its last election needs to reach the banks.
+// ---------------------------------------------------------------------
+// LOADS AND STORES NO LONGER SHARE AN OCCUPANCY
 //
-// So n = fast ? 1 : W + 2, on top of shared_mem_bram_latency_cycles. The +2
-// applies to loads and stores alike, so fast/slow is the only schedule fork.
+// The read capture — 32 bank columns of registered read data, routed across
+// the read butterfly into the result slots — does not make the period either,
+// so the READ NETWORK CARRIES ONE PIPELINE CUT. Every load's captured word
+// therefore lands one cycle later than the bank presented it, and every load
+// costs ONE MORE CYCLE than the store that presented on the same schedule. A
+// store's capture stage is its BRAM-latency cycle and nothing follows it; a
+// load's is followed by the cut's alignment rank.
+//
+// So, on top of shared_mem_bram_latency_cycles:
+//
+//   fast store   n = 1            one presentation, at t+1
+//   fast load    n = 2            one bank read at t+1, routed word at t+3
+//   slow store   n = 2*W + 2      W elections at 2 cycles each, then 2 ranks
+//   slow load    n = 2*W + 3      the same, plus the read network's cut
+//
+// FOUR service counts, not two: fast/slow and load/store are both schedule
+// forks now, and W is the distinct-word count the drain realizes.
 //
 // ---------------------------------------------------------------------
 // THE SCHEDULE (single in-flight)
 //
 // The sim fixes WHERE in an occupancy each observable edge lands, and every
-// edge below sits exactly where its accessors put it. The slow path's SERVICE
-// COUNT is the one deliberate departure: the sim charges W where the two
-// delivery ranks make this unit take W + 2, a registered divergence the sim's
-// realignment folds back into one charge model.
+// edge below sits exactly where its accessors put it. The SERVICE COUNTS are
+// the deliberate departure: the sim charges 1 for any fast access and W for a
+// slow one, where this unit takes the four counts above. The two-cycle
+// election, the two delivery ranks and the read network's cut are each a
+// registered divergence the sim's realignment folds back into one charge model.
 //
 // Let t be the cycle a pop fires and n the access's service-cycle count above.
 // The spec charges an occupancy of shared_mem_bram_latency_cycles + n; the
@@ -96,21 +121,24 @@
 //            what leaves the same-cycle acquisition race for the two acquire
 //            wires to close (see OWNERSHIP below).
 //   t+1..t+n the service window. A FAST access issues its one bank access in
-//            t+1 and is done serving. A SLOW access runs its elections in
-//            t+1..t+W (residual_q <= residual_q & ~serve empties in exactly W
-//            steps); each election reaches delivery rank 1 one cycle later, in
-//            t+2..t+W+1, and rank 2 — where its bank access issues — one cycle
-//            after that, in t+3..t+W+2. The last rank-2 cycle IS cycle t+n,
-//            which is what makes n = W + 2 the service count.
+//            t+1 and is done serving. A SLOW access runs election k's E1 in
+//            t+2k-1 and its E2 in t+2k (residual_q <= residual_q & ~serve
+//            empties in exactly W elections, so the last E2 is t+2W); each
+//            election reaches delivery rank 1 one cycle after its E2, in
+//            t+2k+1, and rank 2 — where its bank access issues — one cycle
+//            after that, in t+2k+2, ending at t+2W+2.
 //   ..t+n+1  capture, one cycle behind each bank access (t+2 for a fast
-//            access, t+4..t+n+1 for a slow one): the banks present the step's
-//            words on rd_data_q, and each retired lane's word is routed
-//            through the read butterfly into its result slot. A SHST has no
-//            capture work; the stage is its BRAM-latency cycle all the same,
-//            which is what keeps the store and load occupancies identical.
-//   t+n+1    the last capture. busy_q clears here for a SHST or an x0-destined
-//            SHLD; for a SHLD with dest != 0 wb_valid_q sets here instead and
-//            busy_q is held.
+//            access, t+2k+3 for slow election k): the banks present the step's
+//            words on rd_data_q and a SHLD's routed word enters the read
+//            network. A SHST is DONE at that cycle — it is the store's
+//            BRAM-latency cycle and its last one is t+n+1 with n = 1 or
+//            2W + 2. A SHLD needs ONE MORE: the read network's cut puts the
+//            routed word at its output the following cycle, which is where the
+//            retired lanes' result slots are written, so a load's last cycle is
+//            t+n+1 with n = 2 or 2W + 3.
+//   t+n+1    the last capture (for a load, the last routed word). busy_q clears
+//            here for a SHST or an x0-destined SHLD; for a SHLD with dest != 0
+//            wb_valid_q sets here instead and busy_q is held.
 //   t+n+2    first cycle wb_valid_q reads high — exactly where the sim's
 //            current_has_result() first reads true, and also the earliest a
 //            SHST's or x0 SHLD's successor may pop. Derivation from the sim's
@@ -168,13 +196,16 @@
 // separate election, no 32:1 data mux. The two conventions are one decision;
 // see that module's header.
 //
-// THE WRITE NETWORK IS PIPELINED, AND ITS LANDINGS ARE PIPE-HIDDEN. Routing 32
-// records of 41 bits across 32 bank columns and into the bank write ports is
-// more than one 150 MHz period of logic and interconnect, so the write
-// instance carries two register rows (butterfly_net's PIPE_MASK, cut after
-// stages 0 and 2). Its controls travel with their payload, so back-to-back
-// records under different controls each land routed by their own — which is
-// what lets the presentation cycle stay the access's own service cycle.
+// BOTH NETWORKS ARE PIPELINED. Routing 32 records of 41 bits across 32 bank
+// columns and into the bank write ports is more than one 150 MHz period of
+// logic and interconnect, so the write instance carries two register rows
+// (butterfly_net's PIPE_MASK, cut after stages 0 and 2); the read side's five
+// routed hops from the 32 bank columns into the result slots is more than one
+// period as well, so the read instance carries one (cut after stage 2). Their
+// controls travel with their payload, so back-to-back records under different
+// controls each land routed by their own — which is what lets the presentation
+// cycle stay the access's own service cycle, and what lets the read side steer
+// each captured step by the bank that step elected.
 //
 // Nothing about the SCHEDULE changes: the records a store PRESENTS at its bank
 // access cycle LAND on the bank ports two cycles later, after the occupancy has
@@ -185,9 +216,11 @@
 // statement about the bank ports rather than about the occupancy: it carries
 // the wr_pipe_q shadow declared below.
 //
-// The read network is NOT cut: one shared row address into the banks and one
-// 32-bit duplicate route back out of them meets the period, and cutting it
-// would move the capture stage the BRAM latency structurally is.
+// The read network's cut does NOT move the capture stage the BRAM latency
+// structurally is: that stage is still the cycle the banks present their words,
+// and the cut adds an ALIGNMENT RANK behind it (cap2_*_q) that names the same
+// lanes one cycle later, where the routed words actually arrive. The cost is
+// the +1 on every load in the service counts above.
 //
 // The banks are simple-dual-port, so the two grants are independent: a SHST
 // drains on the write ports through a stream, a SHLD drains on the read ports
@@ -504,6 +537,14 @@ module smem_unit #(
     smem_pkg::smem_route_ctrl_t pend_ctrl_q;
     logic [LANES-1:0]           residual_q;
 
+    // The head verdict's direction-selected fast bit, ANDed with the direction
+    // and registered AT THE POP. Nothing on a bank port or a network input may
+    // read the residual's 32-input OR fold: a fast access issues in exactly one
+    // cycle, and these two bits plus just_popped_q name it out of flops alone.
+    logic pend_fast_load_q;
+    logic pend_fast_store_q;
+    logic just_popped_q;
+
     // Per-lane range verdict of the pending entry, stable for the whole access.
     logic [LANES-1:0] lane_oob;
 
@@ -517,42 +558,71 @@ module smem_unit #(
     // =====================================================================
     // Service step
     // =====================================================================
-    // A service cycle runs whenever the residual is non-empty — that is exactly
-    // the window t+1 .. t+n, so it needs no busy_q qualifier.
+    // The residual is non-empty across exactly the window an access is still
+    // serving, so it needs no busy_q qualifier. It sequences the ELECTIONS;
+    // nothing that reaches a bank port or a network input reads this fold.
     logic service_active;
     logic fast;
     assign service_active = (residual_q != '0);
     assign fast           = pend_ctrl_q.fast;
 
-    logic [LANES-1:0] drain_serve;
-    logic [SEL_W-1:0] drain_bank;
-    logic [ROW_W-1:0] drain_row;
-    logic             drain_oob;
+    // The single service cycle of a FAST access, out of flops alone: the cycle
+    // after its pop.
+    logic fast_service;
+    assign fast_service = just_popped_q && fast;
+
+    // ---- the TWO-CYCLE election ---------------------------------------------
+    // The drain cell's gather and serve cones cannot share one period, so the
+    // leader word is registered between them: E1 gathers and registers, E2
+    // serves against the registered word and updates the residual. E1 for the
+    // next word cannot run until E2 has updated the residual, so elections run
+    // at exactly two cycles each with no overlap.
+    logic              lw_valid_q;
+    logic [WIDX_W-1:0] lw_word_q;
+    logic              lw_oob_q;
+
+    logic slow_active;
+    logic elect_gather;
+    logic elect_serve;
+    assign slow_active  = service_active && !fast;
+    assign elect_gather = slow_active && !lw_valid_q;
+    assign elect_serve  = lw_valid_q;
+
+    logic [WIDX_W-1:0] gather_word;
+    logic              gather_oob;
+    logic [LANES-1:0]  drain_serve;
 
     smem_serial_drain u_drain (
         .residual   (residual_q),
         .lane_word  (pend_word_q),
         .lane_oob   (lane_oob),
-        .serve      (drain_serve),
-        .leader_bank(drain_bank),
-        .leader_row (drain_row),
-        .leader_oob (drain_oob)
+        .leader_word(gather_word),
+        .leader_oob (gather_oob),
+        .lw_word    (lw_word_q),
+        .serve      (drain_serve)
     );
 
-    // A fast access retires its whole residual in one cycle; a slow one retires
-    // the elected word's lanes. The residual update and the last-step verdict
-    // read this one mask.
-    logic [LANES-1:0] serve;
-    assign serve = fast ? residual_q : drain_serve;
+    // The elected word's routing, sliced off the REGISTERED leader word: a word
+    // index's low bits ARE its bank and its row, which is why the drain cell
+    // hands back the word alone.
+    logic [SEL_W-1:0] lw_bank;
+    logic [ROW_W-1:0] lw_row;
+    assign lw_bank = lw_word_q[SEL_W-1:0];
+    assign lw_row  = lw_word_q[SEL_W +: ROW_W];
+
+    logic [BANKS-1:0] lw_bank_oh;
+    always_comb begin
+        lw_bank_oh          = '0;
+        lw_bank_oh[lw_bank] = 1'b1;
+    end
 
     // ---- the slow path's DELIVERY RANKS -------------------------------------
-    // The election cone — priority encode, leader-word select, 32 serve
-    // compares — must never reach the banks in its own cycle, and neither may
-    // anything folded on top of it. RANK 1 registers the election; RANK 2
-    // registers the folds that read the election's own result, and rank 2 is
-    // the cycle the banks are touched. So the bank cone is
+    // Neither election half may reach the banks in its own cycle, and neither
+    // may anything folded on top of one. RANK 1 registers the election's
+    // result at the E2 edge; RANK 2 registers the folds that read rank 1, and
+    // rank 2 is the cycle the banks are touched. So the bank cone is
     // registers -> write network -> banks, the same shape as the fast store's,
-    // and the election cone ends at rank 1's flops.
+    // and the serve cone ends at rank 1's flops.
     //
     // The fast path never runs an election and keeps its single service cycle.
     logic             dlv_valid_q;
@@ -577,13 +647,6 @@ module smem_unit #(
     // makes its record the only valid one entering the network.
     logic [SEL_W-1:0] dlv2_wxor_q;
     logic [LANES-1:0] dlv2_win_oh_q;
-
-    // The elected bank, one-hot — computed in the election cycle.
-    logic [BANKS-1:0] drain_bank_oh;
-    always_comb begin
-        drain_bank_oh             = '0;
-        drain_bank_oh[drain_bank] = 1'b1;
-    end
 
     // ---- the duplicate-word store winner, as a balanced tree ----------------
     // The highest-indexed served lane. Every lane served in a step addresses
@@ -638,11 +701,6 @@ module smem_unit #(
         dlv_win_oh[dlv_winner] = 1'b1;
     end
 
-    // An election runs on every slow service cycle; rank 1 is valid the cycle
-    // after each one and rank 2 the cycle after that.
-    logic elect_active;
-    assign elect_active = service_active && !fast;
-
     // =====================================================================
     // Bank array and its two port muxes
     // =====================================================================
@@ -663,12 +721,16 @@ module smem_unit #(
     // RANK 2, off registers two cycles clear of the election; an out-of-range
     // word enables nothing. The two issue windows cannot overlap — a fast
     // access never arms the delivery ranks.
+    //
+    // EVERY TERM ON THIS ENABLE IS A FLOP. The fast arm reads the pop-registered
+    // direction-and-fast bit and the one-cycle just_popped_q qualifier, never
+    // the residual fold; the slow arm reads rank 2 alone.
     logic             fast_load_issue;
     logic             slow_load_issue;
     logic [BANKS-1:0] simt_rd_en;
     logic [ROW_W-1:0] simt_rd_row;
 
-    assign fast_load_issue = service_active && fast && pend_is_load_q;
+    assign fast_load_issue = pend_fast_load_q && just_popped_q;
     assign slow_load_issue = dlv2_valid_q && pend_is_load_q;
     assign simt_rd_en =
         fast_load_issue ? {BANKS{!pend_ctrl_q.shared_oob}}
@@ -682,7 +744,7 @@ module smem_unit #(
     assign bank_rd_row = strm_rd_en ? strm_row      : simt_rd_row;
 
     // ---- the read network --------------------------------------------------
-    // Live on capture cycles, one behind each service cycle. A fast load uses
+    // Fed on capture cycles, one behind each bank access. A fast load uses
     // the access's own controls, which deliver bank(l)'s word to lane l; a slow
     // load forces every stage, which broadcasts the elected bank's word to all
     // 32 lanes — the free merge that retires every same-word lane at once.
@@ -694,14 +756,18 @@ module smem_unit #(
     assign rnet_mode  = fast ? pend_ctrl_q.mode  : {STAGES{1'b1}};
     assign rnet_value = fast ? pend_ctrl_q.value : cap_bank_q;
 
-    // PIPE_MASK 0 (the default): the capture path — one bank row out, one
-    // duplicate route, one result-slot write — meets the period uncut, and a
-    // cut here would move the capture stage that IS the BRAM-latency cycle.
+    // ONE PIPE_MASK register row, after stage 2: five routed hops from the 32
+    // bank columns into the result slots is more than one period. The controls
+    // travel with their payload, so each captured step is routed by the bank
+    // IT elected however many steps are in flight behind it. The routed word
+    // lands one cycle after the bank presented it, and cap2_*_q below is the
+    // matching alignment rank.
     butterfly_net #(
         .WIDTH    (WORD_W),
         .STAGES   (STAGES),
         .MERGE    (1'b0),
-        .VALID_BIT(0)
+        .VALID_BIT(0),
+        .PIPE_MASK(32'b00100)
     ) u_read_net (
         .clk       (clk),
         .in_data   (bank_rd_data_q),
@@ -726,6 +792,11 @@ module smem_unit #(
     // is what keeps a 32-column-spanning per-bank narrowing term off the bank
     // write-enable path — and what lets the network be pipelined at all, since
     // such a term would have to be delayed to match it.
+    //
+    // A RECORD'S VALID BIT IS A PER-LANE TERM, NOT A FOLD. The fast arm reads
+    // the pop-registered direction-and-fast bit, the one-cycle just_popped_q
+    // qualifier and the lane's OWN residual bit, so the cone entering the
+    // network's first segment is flops plus the lane's range verdict.
     logic                    fast_store_issue;
     logic                    slow_store_issue;
     logic [LANES*WREC_W-1:0] simt_wrec;
@@ -735,7 +806,7 @@ module smem_unit #(
     logic [BANKS*WREC_W-1:0] wnet_out;
     logic                    eng_client;
 
-    assign fast_store_issue = service_active && fast && !pend_is_load_q;
+    assign fast_store_issue = pend_fast_store_q && just_popped_q;
     assign slow_store_issue = dlv2_valid_q && !pend_is_load_q;
     assign eng_client       = ENG_WRITE_CLIENT && eng_cl_en;
 
@@ -832,17 +903,27 @@ module smem_unit #(
     assign strm_rd_data_q = bank_rd_data_q;
 
     // =====================================================================
-    // Capture stage — one cycle behind each service cycle, and the access's
-    // BRAM-latency cycle
+    // Capture stage — one cycle behind each bank access, and the access's
+    // BRAM-latency cycle — plus the read network's ALIGNMENT RANK
     // =====================================================================
+    // A store is finished at the capture stage: it presented its records and
+    // the cycle behind that is the BRAM latency spec §5.7 charges. A LOAD is
+    // not: its words are still inside the read network's cut on that cycle, so
+    // the bookkeeping naming the lanes to write follows them through it. That
+    // one rank IS the fork between the two occupancies.
     logic             cap_valid_q;
     logic             cap_last_q;
     logic [LANES-1:0] cap_serve_q;
 
-    // The whole access is done once the capture of the LAST service cycle
-    // lands.
+    logic             cap2_valid_q;
+    logic             cap2_last_q;
+    logic [LANES-1:0] cap2_serve_q;
+
+    // The whole access is done once its last step's work lands: for a store the
+    // capture stage, for a load the routed words a cycle behind it.
     logic drain_done;
-    assign drain_done = cap_valid_q && cap_last_q;
+    assign drain_done = pend_is_load_q ? (cap2_valid_q && cap2_last_q)
+                                       : (cap_valid_q  && cap_last_q);
 
     // A SHLD to x0 completes the access and presents no writeback (the sim's
     // loads_dropped_x0 path); it frees the port exactly where a SHST does.
@@ -892,6 +973,11 @@ module smem_unit #(
             cap_last_q     <= 1'b0;
             cap_serve_q    <= '0;
             cap_bank_q     <= '0;
+            cap2_valid_q   <= 1'b0;
+            cap2_last_q    <= 1'b0;
+            cap2_serve_q   <= '0;
+            lw_valid_q     <= 1'b0;
+            just_popped_q  <= 1'b0;
             wr_pipe_q      <= '0;
             wb_valid_q     <= 1'b0;
         end else begin
@@ -904,25 +990,40 @@ module smem_unit #(
                 busy_q <= 1'b0;
             end
 
-            // Residual mask: seeded from the active mask, one service cycle's
-            // worth retired per cycle.
+            // The pop-cycle qualifier: high for exactly the cycle after a pop,
+            // which is a fast access's whole service window.
+            just_popped_q <= fifo_pop;
+
+            // Residual mask: seeded from the active mask, retired whole by a
+            // fast access's single cycle and one elected word at a time by a
+            // slow one's serve half.
             if (fifo_pop) begin
                 residual_q <= head_entry.active_mask;
-            end else if (service_active) begin
-                residual_q <= residual_q & ~serve;
+            end else if (fast_service) begin
+                residual_q <= '0;
+            end else if (elect_serve) begin
+                residual_q <= residual_q & ~drain_serve;
             end
 
-            // Delivery rank 1: the election, registered. The one-hot bank
-            // decode and the residual this step leaves behind are pre-shaped
-            // here, each off a cone that closes on its own.
-            dlv_valid_q <= elect_active;
-            if (elect_active) begin
-                dlv_serve_q   <= serve;
-                dlv_bank_q    <= drain_bank;
-                dlv_bank_oh_q <= drain_bank_oh;
-                dlv_row_q     <= drain_row;
-                dlv_oob_q     <= drain_oob;
-                dlv_rem_q     <= residual_q & ~serve;
+            // The election's two halves. E1 gathers while no leader is held;
+            // E2 serves against the held one and hands it on. The next E1
+            // cannot run until E2 has updated the residual, which is what makes
+            // an election exactly two cycles. A pop cannot interrupt one: it
+            // requires !busy_q, and the residual is empty by then.
+            lw_valid_q <= elect_gather;
+
+            // Delivery rank 1: the election's result, registered at the E2
+            // edge. The one-hot bank decode and the residual this step leaves
+            // behind are pre-shaped here, each off a cone that closes on its
+            // own.
+            dlv_valid_q <= elect_serve;
+            if (elect_serve) begin
+                dlv_serve_q   <= drain_serve;
+                dlv_bank_q    <= lw_bank;
+                dlv_bank_oh_q <= lw_bank_oh;
+                dlv_row_q     <= lw_row;
+                dlv_oob_q     <= lw_oob_q;
+                dlv_rem_q     <= residual_q & ~drain_serve;
             end
 
             // Delivery rank 2: the folds that read rank 1's own result — the
@@ -946,8 +1047,8 @@ module smem_unit #(
             // from delivery rank 2. cap_bank_q carries the elected bank
             // forward, because the read network's broadcast runs a cycle
             // after the read it steers.
-            cap_valid_q <= (service_active && fast) || dlv2_valid_q;
-            if (service_active && fast) begin
+            cap_valid_q <= fast_service || dlv2_valid_q;
+            if (fast_service) begin
                 cap_last_q  <= 1'b1;
                 cap_serve_q <= residual_q;
                 cap_bank_q  <= '0;
@@ -955,6 +1056,16 @@ module smem_unit #(
                 cap_last_q  <= dlv2_last_q;
                 cap_serve_q <= dlv2_serve_q;
                 cap_bank_q  <= dlv2_bank_q;
+            end
+
+            // The read network's alignment rank: the same bookkeeping one
+            // cycle on, where the cut delivers the routed words. cap_bank_q
+            // has no counterpart here — it steered the route at the network's
+            // INPUT and travels through the cut with its payload.
+            cap2_valid_q <= cap_valid_q;
+            if (cap_valid_q) begin
+                cap2_last_q  <= cap_last_q;
+                cap2_serve_q <= cap_serve_q;
             end
 
             // The store landing shadow: one bit per cycle of the write
@@ -972,21 +1083,34 @@ module smem_unit #(
     end
 
     // no-reset: the pending entry is consumed only under busy_q / residual_q /
-    // cap_valid_q, all of which reset.
+    // cap_valid_q, all of which reset, and the two pop-registered issue bits
+    // only under just_popped_q (reset).
     always_ff @(posedge clk) begin
         if (fifo_pop) begin
-            pend_is_load_q <= head_entry.is_load;
-            pend_warp_q    <= head_entry.warp;
-            pend_dest_q    <= head_entry.dest;
-            pend_word_q    <= head_lane_word;
-            pend_st_q      <= head_entry.st_data;
-            pend_ctrl_q    <= head_ctrl;
+            pend_is_load_q    <= head_entry.is_load;
+            pend_warp_q       <= head_entry.warp;
+            pend_dest_q       <= head_entry.dest;
+            pend_word_q       <= head_lane_word;
+            pend_st_q         <= head_entry.st_data;
+            pend_ctrl_q       <= head_ctrl;
+            pend_fast_load_q  <= head_ctrl.fast &&  head_entry.is_load;
+            pend_fast_store_q <= head_ctrl.fast && !head_entry.is_load;
         end
     end
 
-    // Result gather. Each captured step writes only the lanes it retired, so
-    // the 32 slots fill across the access and are complete at the last capture.
-    // An out-of-range lane's bank was never read; its slot is forced to zero
+    // The election's GATHER rank. no-reset: the gathered leader is consumed
+    // only under lw_valid_q (reset), which is what makes a cycle an E2.
+    always_ff @(posedge clk) begin
+        if (elect_gather) begin
+            lw_word_q <= gather_word;
+            lw_oob_q  <= gather_oob;
+        end
+    end
+
+    // Result gather, at the read network's OUTPUT rank. Each captured step
+    // writes only the lanes it retired, so the 32 slots fill across the access
+    // and are complete once the last step's routed words arrive. An
+    // out-of-range lane's bank was never read; its slot is forced to zero
     // (spec §5.7's out-of-range read returns 0).
     //
     // The pop clears all 32 slots so an INACTIVE lane (§2.6) reads zero rather
@@ -1001,9 +1125,9 @@ module smem_unit #(
     always_ff @(posedge clk) begin
         if (fifo_pop) begin
             res_data_q <= '0;
-        end else if (cap_valid_q && pend_is_load_q) begin
+        end else if (cap2_valid_q && pend_is_load_q) begin
             for (int i = 0; i < LANES; i++) begin
-                if (cap_serve_q[i]) begin
+                if (cap2_serve_q[i]) begin
                     res_data_q[i*WORD_W +: WORD_W] <=
                         lane_oob[i] ? '0 : rnet_out[i*WORD_W +: WORD_W];
                 end

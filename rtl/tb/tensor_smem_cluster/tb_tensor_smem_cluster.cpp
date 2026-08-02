@@ -89,9 +89,25 @@ constexpr uint32_t kTmemRows = 512;
 constexpr unsigned kDim = gpu_sim::TENSOR_ARRAY_DIM;
 
 // spec §5.7's shared_mem_bram_latency_cycles: an access occupies the unit for
-// 1 + n cycles, n being 1 for a routable access and its distinct-word count
-// otherwise.
-constexpr int kBramLatency = 1;
+// 1 + n cycles.
+constexpr int64_t kBramLatency = 1;
+
+// The service-cycle counts a scratchpad access takes, as smem_unit realizes
+// spec §5.7's occupancy. Load and store differ: the read network carries a
+// pipeline cut, so a load's routed words land one cycle behind the bank that
+// presented them. An election costs two cycles, then two delivery ranks.
+// Written once here so no scenario hand-solves one.
+constexpr int64_t kFastLoadCycles = 2;
+constexpr int64_t slow_load_cycles(int64_t distinct_words) {
+    return 2 * distinct_words + 3;
+}
+// The busy window an x0 access of n service cycles produces: it pops at t and
+// the port reads busy across the whole occupancy, t+1 .. t+n+kBramLatency.
+constexpr int64_t busy_window(int64_t n) { return n + kBramLatency; }
+// A dest != 0 load instead holds the port until the take, and the earliest
+// take is the cycle its result first presents, one past the occupancy. That is
+// its shortest window; a longer one comes free by withholding.
+constexpr int64_t held_min_window(int64_t n) { return busy_window(n) + 1; }
 
 // The flat-vector convention: element `index` owns bits [index*width +: width]
 // of the port, and Verilator hands anything wider than 64 bits over as an
@@ -177,11 +193,12 @@ Access row_access(bool is_load, uint32_t row, uint32_t dest, bool store_seed) {
     return a;
 }
 
-// An access of EXACTLY d service cycles: d active lanes carrying d distinct
+// An access of EXACTLY d distinct words: d active lanes carrying d distinct
 // words that all map to one bank. The mapping is routable (every lane shares a
-// bank, so every bit forces) but not row-uniform, so it takes the word-serial
-// path and retires one distinct word per cycle. Lanes beyond d are inactive,
-// which spec §2.6 excludes from the residual entirely.
+// bank, so every bit forces) but not row-uniform, so for d >= 2 it takes the
+// word-serial path and retires one distinct word per election; d == 1 is a
+// single lane, which routes bijectively and takes the fast path. Lanes beyond d
+// are inactive, which spec §2.6 excludes from the residual entirely.
 Access degree_access(bool is_load, uint32_t d, uint32_t bank, uint32_t dest) {
     Access a;
     a.is_load = is_load;
@@ -682,10 +699,27 @@ namespace {
 // arbiter (which holds the port past the drain until the take).
 void delayed_acquisition_case(bool held, int64_t window) {
     const Tmma tmma;
-    REQUIRE(window >= 3);   // the shortest window a withheld result can carry
-    // The x0 arm carries the window with a word-serial drain: W = window - 3
-    // must be >= 2 or the access would take the fast path instead.
-    REQUIRE((held || window >= 5));
+
+    // Which windows each arm can carry.
+    //
+    // The HELD arm withholds a fast load's result from the arbiter, so it
+    // carries any window from the one its own occupancy already produces
+    // upward — the hold is free-running.
+    //
+    // The x0 arm has no hold: its window IS its drain, so only the windows the
+    // slow-load formula produces are representable, and they step by two
+    // because each election takes two cycles. The distinct-word count is
+    // recovered from the window here and checked back against the formula, so
+    // the schedule lives in exactly one place.
+    uint32_t words = 1;
+    if (held) {
+        REQUIRE(window >= held_min_window(kFastLoadCycles));
+    } else {
+        REQUIRE(window >= busy_window(slow_load_cycles(2)));
+        words = static_cast<uint32_t>(
+            (window - busy_window(slow_load_cycles(0))) / 2);
+        REQUIRE(busy_window(slow_load_cycles(words)) == window);
+    }
 
     // The free run fixes the two OFFSETS the delayed run measures its delta
     // from: how long after the dispatch the fill asks for the port, and how
@@ -709,26 +743,23 @@ void delayed_acquisition_case(bool held, int64_t window) {
     bring_up(c);
 
     // The whole schedule, laid out before anything is driven. spec §5.7's
-    // schedule shape with n = (fast ? 1 : W + 2) service cycles: a pop at t is
-    // busy across t+1 .. t+n+1; a dest != 0 SHLD presents its result at t+n+2
-    // and HOLDS the port until the take; an x0 SHLD frees it at the end of
-    // the occupancy. Popping at request-1 puts the busy window's first cycle
-    // exactly on the request cycle either way, and the window's LENGTH is then
-    // carried by the drain (x0: W = window - 3 distinct words, so n + 1 ==
-    // window) or by withholding the result (dest != 0).
+    // schedule shape: a pop at t is busy across t+1 .. t+n+1; a dest != 0 SHLD
+    // presents its result at t+n+2 and HOLDS the port until the take; an x0
+    // SHLD frees it at the end of the occupancy. Popping at request-1 puts the
+    // busy window's first cycle exactly on the request cycle either way, and
+    // the window's LENGTH is then carried by the drain (x0, `words` distinct
+    // words) or by withholding the result (dest != 0).
     const int64_t dispatch_cycle = c.cycle + 8;
     const int64_t request = dispatch_cycle + req_offset;
     const int64_t last_busy = request + window - 1;
     const int64_t pop = request - 1;
     const int64_t push_cycle = pop - 1;
-    const Access access =
-        held ? degree_access(true, 1u, 12u, 9u)
-             : degree_access(true, static_cast<uint32_t>(window - 3), 12u, 0u);
+    const Access access = degree_access(true, words, 12u, held ? 9u : 0u);
     const int64_t take_cycle = held ? last_busy : -1;
     if (held) {
-        // The result is first presentable at t+d+2 and is withheld from there
+        // The result is first presentable at t+n+2 and is withheld from there
         // to the take, which is what carries a window longer than the drain.
-        REQUIRE(pop + kBramLatency + 1 + 1 <= take_cycle);
+        REQUIRE(pop + held_min_window(kFastLoadCycles) <= take_cycle);
     }
     REQUIRE(push_cycle > c.cycle);
 
@@ -797,14 +828,18 @@ void delayed_acquisition_case(bool held, int64_t window) {
 
 TEST_CASE("TensorSmemCluster: an in-flight SHLD defers the acquisition",
           "[rtl][tensor_smem_cluster]") {
-    delayed_acquisition_case(false, 5);
-    delayed_acquisition_case(false, 9);
+    // The two windows a word-serial drain can produce here: its shortest (two
+    // distinct words, the fewest that leave the fast path) and a longer one.
+    // Both are derived from the schedule rather than written as constants,
+    // because a slow load's occupancy steps by two.
+    delayed_acquisition_case(false, busy_window(slow_load_cycles(2)));
+    delayed_acquisition_case(false, busy_window(slow_load_cycles(5)));
 }
 
 TEST_CASE("TensorSmemCluster: a withheld SHLD result defers the acquisition",
           "[rtl][tensor_smem_cluster]") {
-    delayed_acquisition_case(true, 4);
-    delayed_acquisition_case(true, 11);
+    delayed_acquisition_case(true, held_min_window(kFastLoadCycles));
+    delayed_acquisition_case(true, held_min_window(kFastLoadCycles) + 7);
 }
 
 // ===========================================================================

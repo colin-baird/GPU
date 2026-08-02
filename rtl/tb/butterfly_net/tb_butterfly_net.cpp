@@ -25,14 +25,18 @@
 // merging form), because the semantics differ by parameter and a suite that
 // checked one would say nothing about the other.
 //
-// A THIRD instance is the write form with PIPE_MASK cuts, and its whole claim
-// is EQUIVALENCE: the cut network must deliver, two cycles later, exactly what
-// the uncut one delivers combinationally for the same inputs — including when
-// the controls change between back-to-back vectors, which is the
-// travel-with-payload property the cuts rest on.
+// TWO MORE instances are those same two forms at the PIPE_MASK the scratchpad
+// runs them at — the write side's two cuts, the read side's one — and their
+// whole claim is EQUIVALENCE: a cut network must deliver, $countones(PIPE_MASK)
+// cycles later, exactly what the uncut one delivers combinationally for the
+// same inputs, including when the controls change between back-to-back vectors,
+// which is the travel-with-payload property the cuts rest on. Both are checked,
+// because the two forms differ in merge semantics and in cut count and a claim
+// about one says nothing about the other.
 #include "catch.hpp"
 
 #include "Vbutterfly_net_read.h"
+#include "Vbutterfly_net_read_p.h"
 #include "Vbutterfly_net_write.h"
 #include "Vbutterfly_net_write_p.h"
 #include "verilated.h"
@@ -185,6 +189,49 @@ public:
             r.data = get_field(&dut.out_data[0], base, 32);
             r.row = get_field(&dut.out_data[0], base + kRecRowLsb, 8);
             r.valid = get_field(&dut.out_data[0], base + kRecValidBit, 1) != 0u;
+        }
+        return got;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// The piped read instance (PIPE_MASK = 0b00100: one cut, after stage 2)
+// ---------------------------------------------------------------------------
+constexpr int kReadPipeLatency = 1;        // $countones(PIPE_MASK)
+
+class PipedRead {
+public:
+    Vbutterfly_net_read_p dut;
+
+    PipedRead() {
+        dut.clk = 0;
+        drive(std::array<uint32_t, kPos>{}, 0u, 0u);
+        // The cut row carries no reset by design, so the pipe is flushed with
+        // known vectors rather than reset into a known state.
+        for (int i = 0; i < kReadPipeLatency + 1; i++) tick();
+    }
+
+    void drive(const std::array<uint32_t, kPos>& in, uint32_t mode,
+               uint32_t value) {
+        for (int p = 0; p < kPos; p++) {
+            set_field(&dut.in_data[0], p * 32, 32, in[static_cast<size_t>(p)]);
+        }
+        dut.ctrl_mode = static_cast<uint8_t>(mode);
+        dut.ctrl_value = static_cast<uint8_t>(value);
+        dut.eval();
+    }
+
+    void tick() {
+        dut.clk = 1;
+        dut.eval();
+        dut.clk = 0;
+        dut.eval();
+    }
+
+    std::array<uint32_t, kPos> out() {
+        std::array<uint32_t, kPos> got{};
+        for (int p = 0; p < kPos; p++) {
+            got[static_cast<size_t>(p)] = get_field(&dut.out_data[0], p * 32, 32);
         }
         return got;
     }
@@ -396,6 +443,66 @@ TEST_CASE("ButterflyNet: a cut network matches the uncut one at its latency",
             const auto want = route_write(vectors[static_cast<size_t>(landed)],
                                           modes[static_cast<size_t>(landed)],
                                           values[static_cast<size_t>(landed)]);
+            for (int p = 0; p < kPos; p++) {
+                INFO("vector " << landed
+                     << " mode " << modes[static_cast<size_t>(landed)]
+                     << " value " << values[static_cast<size_t>(landed)]
+                     << " position " << p);
+                REQUIRE(got[static_cast<size_t>(p)] ==
+                        want[static_cast<size_t>(p)]);
+            }
+        }
+        piped.tick();
+    }
+}
+
+TEST_CASE("ButterflyNet: a cut DUPLICATING network matches the uncut one",
+          "[rtl][butterfly]") {
+    smem_tb::SmemTbRng rng(0x5EEDD09Eu);
+    PipedRead piped;
+
+    // The read form's claim is the same as the write form's and needs its own
+    // vectors: a duplicating stage collapses two destinations onto one SOURCE
+    // rather than merging two sources onto one destination, so nothing about
+    // the merge equivalence carries over. Back-to-back random vectors with the
+    // controls changing every cycle, each compared one cycle later against the
+    // uncut instance's combinational answer for that same vector.
+    constexpr int kVectors = 24;
+    std::array<std::array<uint32_t, kPos>, kVectors> vectors{};
+    std::array<uint32_t, kVectors> modes{};
+    std::array<uint32_t, kVectors> values{};
+
+    for (int v = 0; v < kVectors; v++) {
+        for (int p = 0; p < kPos; p++) {
+            vectors[static_cast<size_t>(v)][static_cast<size_t>(p)] = rng();
+        }
+        modes[static_cast<size_t>(v)] = rng() & 0x1Fu;
+        values[static_cast<size_t>(v)] = rng() & 0x1Fu;
+    }
+    // Two adjacent vectors that differ ONLY in their controls, and the
+    // all-forced broadcast the slow load path actually runs: a network reading
+    // its control port at the far end would deliver the successor's elected
+    // bank to the predecessor's lanes, which is the scratchpad's exact hazard.
+    vectors[5] = vectors[4];
+    modes[5] = 0x1Fu;
+    values[5] = (values[4] ^ 0x1Fu) & 0x1Fu;
+    modes[4] = 0x1Fu;
+
+    for (int c = 0; c < kVectors + kReadPipeLatency; c++) {
+        if (c < kVectors) {
+            piped.drive(vectors[static_cast<size_t>(c)],
+                        modes[static_cast<size_t>(c)],
+                        values[static_cast<size_t>(c)]);
+        } else {
+            piped.drive(std::array<uint32_t, kPos>{}, 0u, 0u);
+        }
+
+        const int landed = c - kReadPipeLatency;
+        if (landed >= 0) {
+            const auto got = piped.out();
+            const auto want = route_read(vectors[static_cast<size_t>(landed)],
+                                         modes[static_cast<size_t>(landed)],
+                                         values[static_cast<size_t>(landed)]);
             for (int p = 0; p < kPos; p++) {
                 INFO("vector " << landed
                      << " mode " << modes[static_cast<size_t>(landed)]

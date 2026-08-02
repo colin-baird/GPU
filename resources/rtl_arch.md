@@ -214,7 +214,7 @@ and at `MERGE = 1` collapses the pair onto the receiving half, taking the HI sou
   of where it is cut. The cut rows carry no reset (the tree's no-reset payload-register idiom: a
   routed payload is qualified by its own valid bit under `MERGE = 1`, by the consumer's enables
   otherwise). `smem_unit` runs its write instance at `PIPE_MASK = 5'b00101` (latency 2) and its read
-  instance uncut.
+  instance at `PIPE_MASK = 5'b00100` (latency 1).
 - **Stage order is low bit first, high bit last, and it is load-bearing.** Merge stages prefer their
   HI source, so the LAST stage applied is the most significant discriminator: a chain of forced
   stages therefore delivers the **highest-indexed valid source**, which is spec §5.7's
@@ -736,32 +736,48 @@ to the real AGU stage when one exists.
 
 ### `core/smem_serial_drain.sv`
 
-One step of the word-serial drain (spec §5.7), purely combinational: given the residual lane mask,
-every lane's word index and every lane's out-of-range bit, it names the ONE distinct word this cycle
-serves (`leader_bank`, `leader_row`, `leader_oob`) and the lanes it retires (`serve`). The consumer
-holds the state -- it registers `residual <= residual & ~serve` once per cycle -- so an access drains
-in exactly its distinct-word count of cycles.
+One election of the word-serial drain (spec §5.7) as **two combinational halves**, with every
+register -- including the one BETWEEN the halves -- owned by the consumer:
 
-- **The step is a leader election over WORDS, not banks.** The leader is the lowest-indexed residual
-  lane (a priority encode over the mask alone); its 30-bit word is selected by AND-ORing the word
-  columns against the leader one-hot (30 one-bit reductions, never a 30-bit 32:1 mux); `serve` is
-  every residual lane carrying that word -- the broadcast merge, free on a load because the read
-  network runs in duplicate mode.
+| Half | Reads | Produces |
+|---|---|---|
+| **GATHER** (E1) | `residual`, `lane_word`, `lane_oob` | `leader_word` (30 b), `leader_oob` |
+| **SERVE** (E2) | `residual`, `lane_word`, `lw_word` (the consumer's REGISTERED `leader_word`) | `serve` |
+
+The consumer registers `residual <= residual & ~serve` on the serve half's edge, so an access drains
+in exactly its distinct-word count of ELECTIONS -- two cycles each.
+
+- **The two halves may not share a clock period, and that is the whole reason for the split.** The
+  gather half is a priority select over 32 lanes plus a 30-bit AND-OR gather; the serve half is 32
+  30-bit equality compares feeding the residual update, which closes its own loop. Chained they are
+  ~11 ns at the 150 MHz target (the P13b round-3 fit's worst family, `residual_q`/`pend_word_q` ->
+  `residual_q` at ~10.7 ns). `smem_unit`'s `lw_word_q` / `lw_oob_q`, qualified by `lw_valid_q`, are
+  the flops in between; wiring `leader_word` straight into `lw_word` rebuilds the cone the split
+  exists to break, so **the boundary is a contract, not an option**.
+- **The election is over WORDS, not banks.** The leader is the lowest-indexed residual lane (a
+  priority encode over the mask alone); its 30-bit word is selected by AND-ORing the word columns
+  against the leader one-hot (30 one-bit reductions, never a 30-bit 32:1 mux); `serve` is every
+  residual lane carrying that word -- the broadcast merge, free on a load because the read network
+  runs in duplicate mode.
+- **No separate routing outputs.** A word index's low bits ARE its bank and its row, so the consumer
+  slices the REGISTERED `lw_word_q` (bank `[4:0]`, row `[12:5]`) rather than the cell producing them
+  twice.
 - **The duplicate-word store winner is NOT elected here.** Folding a highest-index encode on top of
-  this cell's own cone does not make the period, so the consumer elects it a cycle later off the
+  the serve half's cone does not make the period, so the consumer elects it a rank later off the
   REGISTERED serve mask (`smem_unit`'s delivery rank 2). This cell's job ends at naming the step.
-- **There is deliberately no per-bank parallel service.** One distinct word per cycle is what makes
-  the slow path the fast datapath run serially: one shared read row, one bank enabled, one write
-  record routed. Serving several banks at once would need per-bank rows and per-bank selects back --
-  the structure this datapath exists without.
-- **Out-of-range lanes participate** unchecked, which is what keeps the step count bit-exact against
-  the sim; suppressing the access is the consumer's job, done from `leader_oob`. Inactive lanes are
-  excluded by never entering `residual`.
+- **There is deliberately no per-bank parallel service.** One distinct word per election is what
+  makes the slow path the fast datapath run serially: one shared read row, one bank enabled, one
+  write record routed. Serving several banks at once would need per-bank rows and per-bank selects
+  back -- the structure this datapath exists without.
+- **Out-of-range lanes participate** unchecked, which is what keeps the election count bit-exact
+  against the sim; suppressing the access is the consumer's job, done from `leader_oob`. Inactive
+  lanes are excluded by never entering `residual`.
 - Sim mirror: `smem_distinct_word_count()` (`sim/src/timing/shared_memory_unit.cpp`) -- the single
-  source of truth for the count; one evaluation of this module is one iteration of its lowest-holder
+  source of truth for the count; one election (both halves) is one iteration of its lowest-holder
   rule.
-- **Fit:** no standalone probe -- P13 pins it transitively; `residual_q -> serve -> residual_q` is
-  the loop that must close in one cycle.
+- **Fit:** no standalone probe -- P13 pins it transitively. The loop that must close is now
+  `residual_q -> lw_word_q` (gather) and `lw_word_q -> serve -> residual_q` (serve), each in its own
+  cycle.
 
 ### `core/smem_unit.sv`
 
@@ -780,44 +796,69 @@ copy engine's write port.
   `stall = 0`. The header names the hazard the exemption prevents -- a stall gate over the unit's own
   state while the FIFO commit stays ungated silently loses an entry -- so the exemption is not
   "fixed" by a later reader.
-- **Fast and slow are one schedule with a different step count.** `n = fast ? 1 : W + 2`, `fast`
-  being the queued verdict's direction-selected bit and `W` the distinct-word count the drain
-  realizes. The two paths share the residual mask: a fast access serves its whole residual in one
-  cycle (`serve = residual_q`), a slow one serves the drain's elected word (`serve = drain_serve`),
-  and the residual update reads that one mask.
-- **The slow path passes through TWO registered delivery ranks before it touches the banks.**
-  Rank 1 (`dlv_*_q`) registers the election -- served lanes, elected bank (index and one-hot
-  decode), row, range verdict, and `dlv_rem_q`, the residual the step leaves behind, taken off the
-  residual update's own cone. Rank 2 (`dlv2_*_q`) holds the folds that read rank 1's result: the
+- **FOUR service counts: fast/slow and load/store are both schedule forks.**
+
+  | | store | load |
+  |---|---|---|
+  | fast | `n = 1` | `n = 2` |
+  | slow | `n = 2W + 2` | `n = 2W + 3` |
+
+  `fast` is the queued verdict's direction-selected bit and `W` the distinct-word count the drain
+  realizes. The load column is one cycle longer because the read network carries a pipeline cut
+  (below); the slow row is `2W` rather than `W` because an election takes two cycles. The claim that
+  store and load occupancies are identical is **retired**. The two paths still share the residual
+  mask: a fast access retires its whole residual in its single cycle, a slow one retires the elected
+  word's lanes at each serve half.
+- **An election takes TWO cycles, then TWO registered delivery ranks before anything touches a
+  bank.** `smem_serial_drain`'s gather and serve halves cannot share a period, so **E1** gathers the
+  leader word into `lw_word_q` / `lw_oob_q` (valid flag `lw_valid_q`) and **E2** serves against that
+  registered word, updates the residual and loads rank 1. E1 for the next word runs the cycle AFTER
+  E2 because it reads the updated residual, so elections cost exactly two cycles each and do not
+  overlap. Rank 1 (`dlv_*_q`) holds the election's result -- served lanes, elected bank (index and
+  one-hot decode, both sliced/decoded from `lw_word_q`), row, range verdict, and `dlv_rem_q`, the
+  residual the step leaves behind. Rank 2 (`dlv2_*_q`) holds the folds that read rank 1: the
   duplicate-word store WINNER over the served mask (as `dlv2_wxor_q = winner ^ bank` and
   `dlv2_win_oh_q`) and the last-step verdict `dlv_rem_q == 0`, plus a pass-through of the rest.
   **Rank 2 IS the bank-access cycle**, so the bank cone is registers → write network → banks, the
-  fast store's shape, and the election cone ends at rank 1's flops. Elections still run back to
-  back (the residual loop is election-only), which makes the two ranks the `+ 2` in the slow step
-  count; it applies to loads and stores alike so fast/slow stays the only schedule fork. The fast
-  path never runs an election and feeds the capture stage directly from its single service cycle.
+  fast store's shape, and rank-2 cycles fall two apart, one per election. The fast path never runs
+  an election and feeds the capture stage directly from its single service cycle.
+- **The two issue bits are POP-REGISTERED, so no bank port or network input reads the residual
+  fold.** `pend_fast_load_q` / `pend_fast_store_q` are the head verdict's direction-selected fast bit
+  ANDed with the direction, latched at the pop; `just_popped_q` is a 1-bit "this is the cycle after
+  a pop" qualifier. A fast load's `bank_rd_en` is then
+  `{32{pend_fast_load_q && just_popped_q && !shared_oob}}` and a fast store's per-lane record valid
+  is `pend_fast_store_q && just_popped_q && residual_q[l] && !lane_oob[l]` -- flops plus the lane's
+  own bits. `|residual_q` survives only as the ELECTION sequencer.
 - **The winner is a balanced log-depth tree, and the shape is load-bearing.** A linear 32-iteration
   sweep over the served mask does not make the period; the shipped fold is 5 levels of
   `{any, index}` pairs each preferring its HIGH child, evaluated off rank 1's registered serve mask
   a full cycle clear of the election that produced it.
 - **The schedule** (header section of that name), for a pop at `t`: the service window `t+1 ..
-  t+n` (fast: one bank access at `t+1`; slow: elections `t+1 .. t+W`, rank 1 `t+2 .. t+W+1`, rank 2
-  = bank access `t+3 .. t+n`), capture one cycle behind each bank access ending at `t+n+1`,
-  `busy_q` high across `t+1 .. t+n+1` (= `shared_mem_bram_latency_cycles + n`), and `wb_valid_q`
-  first readable at `t+n+2` -- the cycle the sim's `current_has_result()` first reads true, derived
-  in the header from the sim's `Reg` semantics rather than restated. The **1-cycle BRAM latency is
-  structural**: the capture stage *is* that cycle, so a different latency needs another stage, not
-  a parameter.
-- **The write network is PIPELINED and its landings are pipe-hidden.** The write instance runs at
-  `butterfly_net`'s `PIPE_MASK = 5'b00101` -- cuts after stages 0 and 2, so three segments
-  (input cone + stage 0 | stages 1-2 | stages 3-4 and the fan-out route across the 32 bank
-  columns) and a latency of 2. The controls travel with their payload, so a client keeps presenting
-  on its own service cycle. The SCHEDULE is unchanged: a store's records LAND on the bank ports two
-  cycles after the service cycle that presented them, after the occupancy has ended. Successor
-  ordering survives by construction (a successor cannot pop before `t+n+2` and its own first bank
-  access is later still); the quiescence contract does not, and carries a shadow (below). The read
-  instance stays uncut -- one shared row in, one duplicate route out meets the period, and a cut
-  there would move the capture stage that structurally IS the BRAM-latency cycle.
+  t+n` (fast: one bank access at `t+1`; slow election *k*: E1 `t+2k-1`, E2 `t+2k`, rank 1 `t+2k+1`,
+  rank 2 = bank access `t+2k+2`, the last at `t+2W+2`), capture one cycle behind each bank access,
+  a load's routed words one cycle behind THAT, `busy_q` high across `t+1 .. t+n+1`
+  (= `shared_mem_bram_latency_cycles + n`), and `wb_valid_q` first readable at `t+n+2` -- the cycle
+  the sim's `current_has_result()` first reads true, derived in the header from the sim's `Reg`
+  semantics rather than restated. The **1-cycle BRAM latency is structural**: the capture stage *is*
+  that cycle, so a different latency needs another stage, not a parameter.
+- **BOTH networks are PIPELINED.** The write instance runs at `butterfly_net`'s
+  `PIPE_MASK = 5'b00101` -- cuts after stages 0 and 2, so three segments (input cone + stage 0 |
+  stages 1-2 | stages 3-4 and the fan-out route across the 32 bank columns) and a latency of 2. The
+  read instance runs at `PIPE_MASK = 5'b00100`, one cut after stage 2, latency 1: five routed hops
+  from the 32 bank columns into the result slots does not make the period either. The controls
+  travel with their payload, so a client keeps presenting on its own service cycle and each captured
+  step is routed by the bank IT elected.
+  - *Write side, unchanged schedule*: a store's records LAND on the bank ports two cycles after the
+    service cycle that presented them, after the occupancy has ended. Successor ordering survives by
+    construction (a successor cannot pop before `t+n+2` and its own first bank access is later
+    still); the quiescence contract does not, and carries a shadow (below).
+  - *Read side, +1 on every load*: the cut does NOT move the capture stage that structurally IS the
+    BRAM-latency cycle. It adds an ALIGNMENT RANK behind it -- `cap2_valid_q` / `cap2_last_q` /
+    `cap2_serve_q`, the same bookkeeping one cycle on, where the routed words actually arrive and
+    `res_data_q` is written. `cap_bank_q` has no counterpart there: it steered the route at the
+    network's INPUT and travels through the cut with its payload. That one rank is the whole of the
+    load-vs-store occupancy fork, and it is a **registered divergence from the timing model** (see
+    `UNTESTED.md` and `project_status.md`).
 - **`store_path_quiescent_q` carries `wr_pipe_q`**, a 2-deep shift register set on every cycle SIMT
   store records are presented to the write network. Quiescence is a claim about the BANK PORTS and
   the occupancy stops short of them, so the predicate is `no queued entry && no draining store &&
@@ -888,11 +929,12 @@ copy engine's write port.
   redesign placed at 27.1 K ALM (65%) but was UNROUTABLE. The storage was free in both
   (32 M10K, 0 DSP, rule 2 held). This datapath is the successor; P13a (`ENG_WRITE_CLIENT = 0`) and
   P13b (`= 1`) are its GO/NO-GO gate, and `synth_probe_smem` forwards the parameter so one probe top
-  serves both. Two P13b rounds are harvested: both **place and route cleanly** (the P11 failure mode
-  is gone) and `m10k == 32` holds, but **timing has not closed** -- latest 12,295 ALM / 13,919 regs
-  at **−6.76 ns**, the failing families running through the write butterfly to the bank write ports
-  and through the election's winner/last folds. The write network's `PIPE_MASK` cuts and delivery
-  rank 2 above are the response, and the next re-probe is the standing gate. `SYNTH-PENDING`. See
+  serves both. Three P13b rounds are harvested: every one **places and routes cleanly** (the P11
+  failure mode is gone) and `m10k == 32` holds, but **timing has not closed** -- latest 12,058 ALM /
+  16,782 regs at **−4.68 ns**, with the write network's own segments now closing and the residual
+  failures in the election serve loop, the read capture and the issue-enable source cones. The
+  two-cycle election, the read network's cut and the pop-registered issue bits above are the
+  response, and the next re-probe is the standing gate. `SYNTH-PENDING`. See
   `fpga_resource_budget.md` for the resource ledger and `rtl/synth/probes/README.md` for the
   round-by-round record.
 
@@ -1014,10 +1056,10 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/tensor_seq/` | `tensor_seq_model.h`, `tb_..._common.h`, `tb_..._echo.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_seq_mut.sv` | the contract restated in **absolute cycle numbers** rather than the unit's two countdowns. `tb_tensor_seq_echo.h` stands in for `tensor_stage`'s read-out, answering the DUT's own index port with a slot/row-keyed pattern. |
 | `tb/tensor_drain/` | `tensor_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_drain_mut.sv` | the contract restated as an **absolute-cycle event map** built the moment a descriptor is seen |
 | `tb/smem_bank_array/` | `tb_smem_bank_array.cpp` | the `prim_ram_sdp` contract carried up through the port flattening: power-up zeros over all 8192 words, the 1-cycle read checked in **both** directions (nothing at the port before the edge, the row there after exactly one), sustained one-read-per-cycle throughput alongside a full-rate write stream, the `rd_en`-low hold across writes to the very row held, and bank/row independence under one-hot enables and per-bank row ports. Same-row RDW is **deliberately not valued** -- only that the write landed |
-| `tb/butterfly_net/` | `tb_butterfly_net.cpp` | the module's stage semantics restated as arithmetic over positions -- XOR permutation, forced duplication, and the merge winner as a set operation (the group of a destination, its highest-indexed VALID member). Both parameterizations are Verilated into the one binary (32 b duplicating, 41 b merging), because the semantics differ by parameter, plus a THIRD instance -- the write form at the scratchpad's `PIPE_MASK` -- whose scenario is pure equivalence: random record vectors driven back to back under changing controls must each emerge, `$countones(PIPE_MASK)` cycles later, byte-identical to the uncut instance's combinational answer for that same vector, which is the travel-with-payload claim (an adjacent pair differing ONLY in controls is the vector that separates it from a network reading its control port at the far end). The load-bearing vector is the **two-forced-bit** case with valid sources at forced-bit patterns 01 and 10: hi-first steering under a high-bit-first stage order would deliver the 01 side, so that one vector separates the shipped convention from its mirror image |
+| `tb/butterfly_net/` | `tb_butterfly_net.cpp` | the module's stage semantics restated as arithmetic over positions -- XOR permutation, forced duplication, and the merge winner as a set operation (the group of a destination, its highest-indexed VALID member). Both parameterizations are Verilated into the one binary (32 b duplicating, 41 b merging), because the semantics differ by parameter, plus BOTH of them again at the `PIPE_MASK` the scratchpad runs them at (write `5'b00101`, read `5'b00100`) -- two scenarios of pure equivalence: random vectors driven back to back under changing controls must each emerge, `$countones(PIPE_MASK)` cycles later, byte-identical to the uncut instance's combinational answer for that same vector, which is the travel-with-payload claim (an adjacent pair differing ONLY in controls is the vector that separates it from a network reading its control port at the far end; the read arm makes that pair a pair of all-FORCED broadcasts, the scratchpad's exact hazard of delivering a successor's elected bank to a predecessor's lanes). Both are checked because a claim about the merging form says nothing about the duplicating one. The load-bearing vector is the **two-forced-bit** case with valid sources at forced-bit patterns 01 and 10: hi-first steering under a high-bit-first stage order would deliver the 01 side, so that one vector separates the shipped convention from its mirror image |
 | `tb/smem_route_detect/` | `tb_smem_route_detect.cpp` | two independent references. `gpu_sim::smem_fixed_mapping_fast_path()` is linked in and asked the same question about the same addresses -- they must agree bit for bit, because the sim charges the occupancy the RTL then takes -- and the named idiom vectors (identity, XOR swizzle, broadcast, segmented broadcast, rotation, row straddle, force-bit multi-row, partial mask) state what the answer OUGHT to be from the pattern alone, so a shared mistake is still visible. Every fast verdict is additionally **replayed through the network rule**: a detector that answered "fast" with wrong controls would pass a verdict-only test and corrupt every access |
-| `tb/smem_serial_drain/` | `tb_smem_serial_drain.cpp` | the object under test is an **iteration** -- seed the residual, apply `residual &= ~serve`, count -- gated against `gpu_sim::smem_distinct_word_count()`. Each step's own contract is checked at every step: serve a non-empty subset of the residual, the leader the lowest residual lane, serve exactly the residual lanes carrying the leader's word, and the routing fields the leader's. The duplicate-word winner is not this cell's and is not checked here -- `tb/smem_unit/`'s slow-store scenario pins it where it is elected |
-| `tb/smem_unit/` | `tb_smem_unit.cpp` | **SMOKE only** (see `core/smem_unit.sv`'s ladder note): one vector per path -- a fast row load, a fast bijective two-row store, a force-bit multi-row slow store, a slow broadcast load, an x0 drop, and a routed engine client write -- each checked on values against a mirror applying the functional rule (ascending lane order, out-of-range lanes dropped, inactive lanes zero) AND on the schedule, `busy` across `t+1 .. t+n+1` with the result first readable at `t+n+2`, `n` stated by the scenario rather than read from the DUT |
+| `tb/smem_serial_drain/` | `tb_smem_serial_drain.cpp` | the object under test is an **iteration** -- seed the residual, apply `residual &= ~serve`, count -- gated against `gpu_sim::smem_distinct_word_count()`. One election is TWO evaluations, the harness standing in for the consumer's `lw_word_q`: read `leader_word` out of the gather half, drive it back in on `lw_word`. Each election's own contract is checked at every step: serve a non-empty subset of the residual, the leader the lowest residual lane, serve exactly the residual lanes carrying the leader's word, and the routing fields that word's low bits. One scenario drives a leader word the gather half did NOT produce, which is what separates a genuinely registered boundary from a serve half that re-derives its own leader. The duplicate-word winner is not this cell's and is not checked here -- `tb/smem_unit/`'s slow-store scenario pins it where it is elected |
+| `tb/smem_unit/` | `tb_smem_unit.cpp` | **SMOKE only** (see `core/smem_unit.sv`'s ladder note): one vector per path -- a fast row load, a fast bijective two-row store, a force-bit multi-row slow store, a slow broadcast load, an x0 drop, and a routed engine client write -- each checked on values against a mirror applying the functional rule (ascending lane order, out-of-range lanes dropped, inactive lanes zero) AND on the schedule, `busy` across `t+1 .. t+n+1` with the result first readable at `t+n+2`, `n` stated by the scenario through the four service-count helpers rather than read from the DUT |
 | `tb/tensor_smem_cluster/` | `tb_tensor_smem_cluster.cpp` | the **composition**, not either half -- every scenario is a claim that is false of one unit alone. The read-port grant excluding a SIMT load (each side asserted one direction of it at unit scope; only here are both wires present, and a standing per-cycle invariant requires a held grant and an in-flight load never to coexist); a busy port deferring the acquisition by **exactly** its own window; operands arriving out of real banks (a tile checked against `execute_tmma_tile` / `FunctionalTensorMemory` through the replay generator, a TMEMLD burst against `generated_tmemld_row`); and the two bank ports running concurrently -- a SHST drain and an engine row write each landing inside a held stream grant without disturbing the fill. The delay measurements are **differential**: the same op runs once against a free scratchpad and once behind a hand-placed busy window, and both the acquisition and the completion must move by the window's length -- so no absolute-cycle model is needed and a composition that ignored the busy predicate fails with a delta of zero. RDW is avoided **by construction** (every concurrent write targets a bank row the fill does not read) rather than valued |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
@@ -1050,7 +1092,7 @@ with cycle and signal.
 | `tb_replay_selftest.cpp` | Directed checks of the harness itself, ahead of any workload replay: the swizzle against `isa::tensor_tile_row_addr()`, the schema against the committed golden dump and deliberately malformed variants, the time base against hand-worked stall patterns. |
 | `replay_tensor_{array,mem,cmd_fe,stage,seq,drain}.cpp` | One replay per unit; each header states exactly which boundary signals are **driven** and which are **observed**, and where each number comes from. |
 | `replay_tensor_cluster.cpp` | The same corpus driven at the cluster's **outer edges only** -- every internal handoff the six unit rounds supplied as stimulus is now the cluster's own. |
-| `replay_tensor_smem_cluster.cpp` | The same corpus again at the **composed** node, where the streamer edge is closed inside the DUT. Three things change. (1) **The harness no longer synthesizes the scratchpad**: it preloads all 256 bank rows with the seeded pattern through the copy-engine write-network client edge (identity-routed records) and the read stream is then checked *through the data* -- a fill that read the wrong row, or a cycle early, reaches the array with different bytes and the final TMEM image stops matching the oracle. (2) **`smem_port_busy_q` is produced, not driven**: the capture's busy-delayed acquisitions are reproduced by real SIMT loads whose spec §5.7 occupancy is placed to cover the recorded delay exactly and end on the cycle before the recorded acquire. (3) **The freeze asymmetry becomes observable** -- the tensor half freezes on the capture's STALL stream while the injected accesses run on real cycles straight through, so every scratchpad-side expectation is stated in real cycles. Fixtures with no recorded delay get *probe* accesses placed in spans the capture records no read-port activity in, each straddling a frozen cycle, so the SIMT edge is never dead. |
+| `replay_tensor_smem_cluster.cpp` | The same corpus again at the **composed** node, where the streamer edge is closed inside the DUT. Three things change. (1) **The harness no longer synthesizes the scratchpad**: it preloads all 256 bank rows with the seeded pattern through the copy-engine write-network client edge (identity-routed records) and the read stream is then checked *through the data* -- a fill that read the wrong row, or a cycle early, reaches the array with different bytes and the final TMEM image stops matching the oracle. (2) **`smem_port_busy_q` is produced, not driven**: the capture's busy-delayed acquisitions are reproduced by real SIMT loads whose spec §5.7 occupancy is placed to cover the recorded delay exactly and end on the cycle before the recorded acquire. (3) **The freeze asymmetry becomes observable** -- the tensor half freezes on the capture's STALL stream while the injected accesses run on real cycles straight through, so every scratchpad-side expectation is stated in real cycles. Fixtures with no recorded delay get *probe* accesses placed in spans the capture records no read-port activity in, each straddling a frozen cycle, so the SIMT edge is never dead; the probe list is walked SHORTEST-span first, because a probe competes for the freeze-rich part of a capture rather than for its length alone, and a probe that finds no room is skipped rather than abandoning the list (the 32-word probe does not fit the matmul fixture, which carries the other two). |
 | `tensor_smem_cluster_probe.vlt` | Verilator config making three handshake-only signals of the closed streamer edge (`smem_acquire`, `smem_owned_q`, `smem_port_busy_q`) readable **in the harness build alone** -- no edit to `rtl/core/`, nothing changed in the synthesized design. Needed because those three have no data-path shadow, so a replay that could not see them would stop checking the capture's ACQUIRE/RELEASE records at exactly the node where the handshake first becomes real. `smem_rd_en`/`smem_rd_addr` are deliberately **not** probed: the read stream *does* have a data-path shadow, and a whitebox probe there would replace an end-to-end check with a weaker one. Shared with the composed L1 suite. |
 | `expect_divergence.sh` | The mutation gate's wrapper: requires both a nonzero exit AND a `DIVERGENCE` line. |
 | `CMakeLists.txt` | Builds `rtl_replay_support`, the eight replay executables, the three capture fixtures, and the replay + mutation tests. |

@@ -12,9 +12,12 @@
 //     the port-busy predicate reads high across t+1 .. t+n+1, a SHLD with
 //     dest != 0 first presents wb_valid_q at t+n+2 and HOLDS it until the take,
 //     and a SHST or an x0-destined SHLD frees the port at t+n+1 with no
-//     writeback ever. n is 1 for a fast access and the distinct-word count
-//     plus the two registered delivery ranks for a slow one — the cycle checks
-//     below are written against THAT, never against a conflict degree.
+//     writeback ever. n has FOUR values, because load and store occupancies
+//     differ: 1 for a fast store, 2 for a fast load (the read network's
+//     pipeline cut), 2W + 2 for a slow store and 2W + 3 for a slow load, W
+//     being the distinct-word count and each election taking two cycles. The
+//     cycle checks below are written against THAT, never against a conflict
+//     degree.
 //   * THE TWO SERVICE PATHS ON VALUES. A fast multi-row bijective store lands
 //     each lane's word in its own bank at its own row (the write network
 //     carries the row per record); a slow store drains one distinct word per
@@ -73,13 +76,23 @@ struct Access {
     std::array<uint32_t, kLanes> word{};      // WORD indices, not bytes
     std::array<uint32_t, kLanes> st_data{};
 
-    // The number of service cycles this access takes: 1 when the routing
-    // detector calls it fast, else its distinct-word count plus the two
-    // registered delivery ranks. Stated by the scenario that builds the
-    // access, so the schedule check is against an expectation and not against
-    // the DUT's own verdict.
+    // The number of service cycles this access takes, per the four counts in
+    // the header. Stated by the scenario that builds the access, so the
+    // schedule check is against an expectation and not against the DUT's own
+    // verdict.
     uint32_t service_cycles = 1;
 };
+
+// The four service-cycle counts, spec §5.7's occupancy as smem_unit realizes
+// it. Written once here so no scenario hand-solves one.
+constexpr uint32_t kFastStoreCycles = 1;
+constexpr uint32_t kFastLoadCycles = 2;
+constexpr uint32_t slow_store_cycles(uint32_t distinct_words) {
+    return 2 * distinct_words + 2;
+}
+constexpr uint32_t slow_load_cycles(uint32_t distinct_words) {
+    return 2 * distinct_words + 3;
+}
 
 // smem_fifo_entry_t is a packed struct, so its FIRST member occupies the most
 // significant bits. Laid out from the least significant end that is:
@@ -330,7 +343,7 @@ Access row_load(uint32_t row, uint32_t dest) {
     Access a;
     a.is_load = true;
     a.dest = dest;
-    a.service_cycles = 1;
+    a.service_cycles = kFastLoadCycles;
     for (int i = 0; i < kLanes; i++) {
         a.word[static_cast<size_t>(i)] = row * 32u + static_cast<uint32_t>(i);
     }
@@ -372,7 +385,7 @@ TEST_CASE("SmemUnit: post-reset idle", "[rtl][smem][unit]") {
 // ===========================================================================
 // The fast path
 // ===========================================================================
-TEST_CASE("SmemUnit: a fast load presents its row at pop + 3",
+TEST_CASE("SmemUnit: a fast load presents its row at pop + 4",
           "[rtl][smem][unit]") {
     Unit u;
     Mirror mirror;
@@ -387,8 +400,9 @@ TEST_CASE("SmemUnit: a fast load presents its row at pop + 3",
     }
     u.engine_write(row, data, 0u, 0u);
 
-    // The stride-1 read of that row is fast, so its whole occupancy is one
-    // service cycle: the result first reads high at pop + 1 + 1 + 1.
+    // The stride-1 read of that row is fast, so it issues its one bank read at
+    // pop + 1; the read network's cut puts the routed row at its output a cycle
+    // behind the bank, so the result first reads high at pop + 1 + 2 + 1.
     const Access load = row_load(row, 6u);
     const auto got = u.run(load);
     check_lanes(got, mirror.expect_load(load), "fast row load");
@@ -407,7 +421,7 @@ TEST_CASE("SmemUnit: a fast bijective store spans two rows in one cycle",
     store.is_load = false;
     store.dest = 0;
     store.warp = 2;
-    store.service_cycles = 1;
+    store.service_cycles = kFastStoreCycles;
     const uint32_t base = 40u * 32u;
     for (int i = 0; i < kLanes; i++) {
         store.word[static_cast<size_t>(i)] =
@@ -457,13 +471,13 @@ TEST_CASE("SmemUnit: a force-bit multi-row store drains word-serially",
     // forced and lanes l and l + 16 collide on one word; the row alternates
     // with lane bit 0, so the access is routable but NOT row-uniform. The
     // store fast path is deliberately narrowed to bijective-or-row-uniform, so
-    // this takes the word-serial path: 16 distinct words, 16 elections plus
-    // the two registered delivery ranks = W + 2 = 18 service cycles.
+    // this takes the word-serial path: 16 distinct words at two cycles per
+    // election, plus the two registered delivery ranks.
     Access store;
     store.is_load = false;
     store.dest = 0;
     store.warp = 5;
-    store.service_cycles = 18;
+    store.service_cycles = slow_store_cycles(16u);
     const uint32_t base = 100u * 32u;
     for (int i = 0; i < kLanes; i++) {
         const uint32_t l = static_cast<uint32_t>(i);
@@ -498,9 +512,9 @@ TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
     Mirror mirror;
 
     // Two words in one bank, each read by half the warp: unroutable as one
-    // cycle (the rows differ), so two elections plus the two delivery ranks =
-    // W + 2 = 4 service cycles, and each election's broadcast must reach every
-    // lane carrying that word.
+    // cycle (the rows differ), so two elections at two cycles each, the two
+    // delivery ranks and the read network's cut — and each election's
+    // broadcast must reach every lane carrying that word.
     const uint32_t word_a = 60u * 32u + 9u;
     const uint32_t word_b = 61u * 32u + 9u;
     std::array<uint32_t, kBanks> seed{};
@@ -515,7 +529,7 @@ TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
     Access load;
     load.is_load = true;
     load.dest = 11;
-    load.service_cycles = 4;
+    load.service_cycles = slow_load_cycles(2u);
     for (int i = 0; i < kLanes; i++) {
         load.word[static_cast<size_t>(i)] = (i < 16) ? word_a : word_b;
     }

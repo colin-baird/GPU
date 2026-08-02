@@ -128,10 +128,13 @@ side now ONE shared row address + per-bank enables), `smem_route_detect` (the pe
 routability detector at the FIFO input; verdict bits ride the queued record), a read butterfly
 and a 41-bit-record write butterfly (`rtl/common/butterfly_net`, merge stages valid-steered,
 low-bit-first stage order = the §5.7 highest-merged-lane store winner), `smem_serial_drain` (the
-word-serial slow path: one distinct word per cycle with broadcast merge), and `smem_unit`
-(occupancy `bram_latency + (fast ? 1 : distinct_word_count + 2)` — the slow path's election
-passes through two registered delivery ranks before it touches the banks, and the write butterfly
-carries two `PIPE_MASK` register rows of its own; SIMT FIFO + both port-grant gates
+word-serial slow path: one distinct word per TWO-CYCLE election with broadcast merge, split into
+a gather half and a serve half with the leader word registered between them), and `smem_unit`
+(occupancy `bram_latency + n` with **four** service counts, load and store no longer identical —
+fast store `n = 1`, fast load `n = 2`, slow store `n = 2W + 2`, slow load `n = 2W + 3`: an
+election costs two cycles, its result passes through two registered delivery ranks before it
+touches the banks, and BOTH butterflies carry `PIPE_MASK` register rows — write 2, read 1, the
+read cut being the +1 every load pays; SIMT FIFO + both port-grant gates
 + loser-holds writeback + `store_path_quiescent_q` + the no-stall freeze exemption all carried
 over; copy-engine write path behind `ENG_WRITE_CLIENT` — 1 = client of the shared write network,
 the preferred form, 0 = dedicated bank-order ports). The frozen fast predicate is the sim's
@@ -171,19 +174,31 @@ scatters (`project-plans/surely-routing-swallow.md`) — is prototyped above. **
 cleanly** at 12,097 ALM (P13b, shared write network — 659 ALM cheaper, the confirmed form) /
 12,756 (P13a), M10K == 32 exact; **timing failed round 1** (−16.3 ns, all reported failing pairs
 in the slow-path election-to-bank cone), and the registered delivery stage was the fix. **Round 2
-(P13b): 12,295 ALM / 13,919 regs / 32 M10K, slack −6.76 ns** — the election cone is off the bank
-path and the word-serial serve loop closes, leaving two families: the write butterfly through to
-the bank write ports (~13.4 ns, ~9 LUT levels plus ~7 ns of interconnect across the 32 bank
-columns) and the election's own winner/last folds (−5.97 / −5.85). The round-3 response is
-shipped — two `PIPE_MASK` register rows inside the write butterfly and a second delivery rank
-carrying a balanced-tree winner and the last verdict (+2 slow service cycles in total, a
-registered small-divergence entry pending the post-GO sim realignment) — and **the round-3 P13b
+(P13b): 12,295 ALM / 13,919 regs, slack −6.76 ns** — the election cone came off the bank path;
+the response was two `PIPE_MASK` rows in the write butterfly and a second delivery rank carrying
+a balanced-tree winner and the last verdict. **Round 3 (P13b): 12,058 ALM / 16,782 regs / 32
+M10K, slack −4.68 ns** — the write butterfly's own segments now CLOSE, and all three remaining
+failing families are SOURCE cones: the election serve loop (`residual_q`/`pend_word_q` →
+`residual_q`, ~10.7 ns), the read capture (`bank_rd_data_q` → `res_data_q`, ~10 ns of five routed
+mux hops off the 32 M10K columns), and the issue-enable fans (`residual_q` → bank read port /
+write-net cut registers, ~9.7–9.9 ns, dominated by the 32-input `|residual_q` fold). The round-4
+response is shipped, one per family — the two-cycle election, ONE `PIPE_MASK` row in the read
+butterfly with a capture alignment rank, and pop-registered issue bits — and **the round-4 P13b
 re-probe is the standing gate**. P12 (composed-cluster fit) stays on hold behind it.
+
+**The read-network cut costs +1 cycle on every scratchpad LOAD, and that is an accepted
+divergence pending realignment.** It is the term that makes load and store occupancies differ for
+the first time. Sim-projected cost (sim experiment, not hardware): GPT-2 prefill **+5.26%**,
+softmax **+8.4%**. It joins the two-cycle election and the delivery ranks as registered
+small-divergence entries the post-GO sim realignment folds into one charge model.
 
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:
-MLAB staging buffers (kills the read AND-OR muxes, needs a wrapper) and RAM-backed de-skew
-(measured 15 M10K when Quartus once did it uninvited).
+MLAB staging buffers (kills the read AND-OR muxes, needs a wrapper), RAM-backed de-skew
+(measured 15 M10K when Quartus once did it uninvited), and — for the scratchpad's accepted load
++1 rather than for area — **back-to-back pops**: a second in-flight scratchpad access so a
+successor's service overlaps its predecessor's capture tail, which reduces the read cut's cost to
+the latency-only term instead of a full extra cycle of occupancy per load.
 
 Simulator realignment history (current sim state): `array_latency() =
 tensor_array_input_stage_depth + 2·array_dim + tensor_mac_pipeline_depth` (knobs, defaults 1 and 3)
