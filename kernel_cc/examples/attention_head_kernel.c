@@ -18,8 +18,8 @@
  *   5a. copy scores TMEM -> SMEM (owning warp, literal rows) ; BARRIER
  *   5b. per-row causal softmax (rowmax / EXP2NEG / max-scaled int8 P into SMEM
  *       A-tile ; den = sum of stored P into SMEM). One row per warp per wave,
- *       cross-lane max/sum trees over per-warp SMEM+BARRIER (softmax_causal
- *       idiom). ; BARRIER
+ *       cross-lane max/sum as 5-step XOR butterflies over a per-warp SMEM
+ *       region (attn_warp_max / attn_warp_sum). ; BARRIER
  *   6. ctx = P.V via TMMA -> TMEM rows 128..255      (same ownership)
  *   -- twait; BARRIER --
  *   7a. copy ctx TMEM -> SMEM (owning warp, literal rows) ; BARRIER
@@ -28,8 +28,8 @@
  *
  * BARRIER DISCIPLINE. Every __syncthreads() sits on a warp-uniform path and
  * every warp executes the SAME count (staging/phase barriers are unconditional;
- * softmax runs a uniform num_waves with 2 barriers/wave; the per-super-tile
- * ownership guards (s%nw==w, warp-uniform) and the per-wave row guards
+ * softmax's wave loop needs none — its cross-lane reductions are per-warp; the
+ * per-super-tile ownership guards (s%nw==w, warp-uniform) and the per-wave row guards
  * (row<T, warp-uniform) wrap only WORK, never a barrier). TMMA/TMEMZ/TWAIT are
  * issued only inside warp-uniform regions (full active mask, gpu.h truth 6);
  * TMEMRD is the one maskable op but is used here on full-warp paths too.
@@ -77,6 +77,35 @@ GPU_INLINE int32_t attn_smax(int32_t a, int32_t b) {
 }
 GPU_INLINE int32_t attn_smin(int32_t a, int32_t b) {
     return (int32_t)gpu_select((uint32_t)(a < b), (uint32_t)a, (uint32_t)b);
+}
+
+/* Butterfly cross-lane reductions over a per-warp 32-word scratchpad region:
+ * 5 XOR exchange steps instead of a 32-word serial sweep, every lane ending
+ * with the full result. The 32 lanes issue in lockstep through the in-order
+ * scratchpad FIFO, so a step's stores are visible to the next step's loads
+ * without a barrier; partner slot lane^s is a distinct bank per lane, so every
+ * exchange is conflict-free (degree 1). */
+GPU_INLINE int32_t attn_warp_max(int32_t v, uint32_t red_base, uint32_t lane) {
+    const uint32_t slot = red_base + lane * 4u;
+    gpu_shst((uint32_t)v, slot, 0);
+    for (uint32_t s = 1u; s < ATTN_LANES; s <<= 1) {
+        v = attn_smax(v, (int32_t)gpu_shld(red_base + (lane ^ s) * 4u, 0));
+        if (s != (ATTN_LANES >> 1)) {
+            gpu_shst((uint32_t)v, slot, 0);
+        }
+    }
+    return v;
+}
+GPU_INLINE int32_t attn_warp_sum(int32_t v, uint32_t red_base, uint32_t lane) {
+    const uint32_t slot = red_base + lane * 4u;
+    gpu_shst((uint32_t)v, slot, 0);
+    for (uint32_t s = 1u; s < ATTN_LANES; s <<= 1) {
+        v += (int32_t)gpu_shld(red_base + (lane ^ s) * 4u, 0);
+        if (s != (ATTN_LANES >> 1)) {
+            gpu_shst((uint32_t)v, slot, 0);
+        }
+    }
+    return v;
 }
 
 /* Saturating clamp to [-127,127], BRANCHLESS (matches _attention_fixed's
@@ -337,12 +366,11 @@ GPU_NOINLINE void attn_phase_softmax(int32_t score_m, uint32_t score_s) {
                 lane_max = attn_smax(lane_max, masked);
             }
         }
-        gpu_shst((uint32_t)lane_max, red_base + lane * 4u, 0);
-        __syncthreads();
-        int32_t rowmax = (int32_t)0x80000000;
-        for (uint32_t c = 0u; c < ATTN_LANES; ++c) {
-            rowmax = attn_smax(rowmax, (int32_t)gpu_shld(red_base + c * 4u, 0));
-        }
+        const int32_t rowmax = attn_warp_max(lane_max, red_base, lane);
+#ifdef ATTN_DOUBLE_REDUCTION_PROBE
+        { int32_t d = attn_warp_max(lane_max, red_base, lane);
+          __asm__ volatile("" :: "r"(d)); }
+#endif
 
         /* P pass + reduction 2: den = sum of stored p. Each lane stores its 2
          * columns' p (as words) into the per-warp repack scratch. */
@@ -358,12 +386,11 @@ GPU_NOINLINE void attn_phase_softmax(int32_t score_m, uint32_t score_s) {
                 lane_psum += p;
             }
         }
-        gpu_shst((uint32_t)lane_psum, red_base + lane * 4u, 0);
-        __syncthreads();
-        int32_t den = 0;
-        for (uint32_t c = 0u; c < ATTN_LANES; ++c) {
-            den += (int32_t)gpu_shld(red_base + c * 4u, 0);
-        }
+        int32_t den = attn_warp_sum(lane_psum, red_base, lane);
+#ifdef ATTN_DOUBLE_REDUCTION_PROBE
+        { int32_t d = attn_warp_sum(lane_psum, red_base, lane);
+          __asm__ volatile("" :: "r"(d)); }
+#endif
         if (den < 1) {
             den = 1;
         }

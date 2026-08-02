@@ -146,8 +146,21 @@ latency is another pipeline stage, not a parameter); **SIMT-face L2 replay is de
 carries no SHLD/SHST stream and no producer RTL exists — the face is covered by L1 directed + L3
 lockstep until then); the duplicate-word SHST winner (highest-index merged lane, from the
 functional model's ascending lane sweep) is sim-defined behavior the spec does not state — a
-§5.7 clarification is owed. L4 (fit probes for `smem_bank_array`/`smem_unit` at 150 MHz and the
-composed `tensor_smem_cluster` at the 133 MHz gate) is SYNTH-PENDING.
+§5.7 clarification is owed.
+
+**L4 verdict — the single-cycle SIMT scatter datapath is FIT-REFUTED on the 5CSEBA6.** P11 ran
+twice: the full-width form measured 42,701/41,910 ALM (102%, unplaceable — 24.3 K ALUTs of
+30-bit leader-word muxes in the drain cell alone, ~27 K in the two 32×32×32 b crossbars); a
+semantics-identical relation-matrix + single-shared-crossbar redesign (adopted, 282/282 green)
+halved that to 27,104 ALM (65%), which PLACES with all 32 M10K but is UNROUTABLE at placement
+effort 2 with aggressive routability (peak regional interconnect 78%). Reports:
+`rtl/synth/probes/results/rtl-smem-fail-{fullwidth,xbar-redesign}/`. Even a routed fit would be
+non-viable at SM level (tensor 15.6 K + scatter datapath 27 K + the unbuilt SIMT side vs 41.9 K
+ALM). What places cleanly: the banks, the grants/FIFO/schedule FSM, and everything the tensor
+fill / engine row-write paths use — the refuted element is exactly the arbitrary single-cycle
+lane↔bank permutation. Successor direction under discussion: fixed bank→slot mapping for
+full-width accesses + multicycle SIMT scatters; P12 (composed-cluster fit) is on hold behind
+that decision.
 
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:

@@ -10,6 +10,12 @@ set_global_assignment -name DEVICE 5CSEBA6U23I7
 # Rosetta (quartus_map hangs). See resources/quartus_synthesis_worker.md rule 1.
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_smem
+# The crossbar + one-hot election networks concentrate interconnect demand:
+# minimum-effort Auto Fit places this design at 65% ALM but fails ROUTING
+# (188026). Full fitter effort with aggressive routability optimization is the
+# same remedy the composed-cluster probe needs, for the same reason.
+set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
+set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
 set_global_assignment -name SYSTEMVERILOG_FILE smem_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_reg.sv
