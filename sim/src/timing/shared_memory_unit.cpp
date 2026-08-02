@@ -171,10 +171,14 @@ bool smem_fixed_mapping_fast_path(
     const bool routable = ((t_disagree & bank_disagree) & bank_mask) == 0;
     if (!routable) return false;
     // Loads read one shared bank row (which, with routability, already gives
-    // degree 1); stores may span rows but must not put two distinct words in
-    // one bank.
+    // degree 1). A store is fast iff the mapping is all-XOR bijective (t
+    // agrees on every bit, so no bank hosts two lanes and rows are free) or
+    // row-uniform (the load condition). Both arms give degree 1 by
+    // construction; a force-bit mapping with per-lane rows -- degree 1 or not
+    // -- takes the word-serial path, so the detector never needs a
+    // collision-group row compare.
     if (is_load) return single_row;
-    return bank_conflict_degree(addresses, num_banks, active_mask) == 1;
+    return ((t_disagree & bank_mask) == 0) || single_row;
 }
 
 uint32_t smem_distinct_word_count(

@@ -332,8 +332,8 @@ TEST_CASE("smem_access_pattern: inactive lanes' stale addresses are excluded",
 // predicate gates the fixed bank->slot charge (config
 // shared_mem_fixed_mapping); each acceptance below is a hand-built vector in
 // the per-bit XOR/force family, each rejection an adversarial near-miss, and
-// the load/store asymmetry (loads row-uniform, stores row-free but degree-1)
-// is pinned by the same vector queried both ways.
+// the load/store asymmetry (loads row-uniform, stores bijective-or-row-
+// uniform) is pinned by the same vector queried both ways.
 // ---------------------------------------------------------------------------
 
 TEST_CASE("smem_fixed_mapping_fast_path: family patterns are fast",
@@ -363,6 +363,22 @@ TEST_CASE("smem_fixed_mapping_fast_path: load/store row asymmetry",
     std::array<uint32_t, WARP_SIZE> a{};
     for (uint32_t l = 0; l < WARP_SIZE; ++l) a[l] = ((l & 1u) * 32u + l) << 2;
     REQUIRE(smem_fixed_mapping_fast_path(a, 32, 0xFFFFFFFFu, false));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(a, 32, 0xFFFFFFFFu, true));
+}
+
+TEST_CASE("smem_fixed_mapping_fast_path: force-bit multi-row store is slow",
+          "[shared_memory]") {
+    // Degree 1 alone does not make a store fast. Bank bit 4 forced to 0
+    // (lanes l and l+16 collide) with each collision pair sharing its word,
+    // and rows differing across pairs: routable, conflict degree 1 -- but
+    // neither bijective (t disagrees on bit 4) nor row-uniform, so the store
+    // takes the word-serial path. Accepting it would need a collision-group
+    // row compare in the detector; the predicate deliberately excludes it.
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l)
+        a[l] = ((l & 1u) * 32u + (l & 15u)) << 2;
+    REQUIRE(bank_conflict_degree(a, 32) == 1);
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(a, 32, 0xFFFFFFFFu, false));
     REQUIRE_FALSE(smem_fixed_mapping_fast_path(a, 32, 0xFFFFFFFFu, true));
 }
 

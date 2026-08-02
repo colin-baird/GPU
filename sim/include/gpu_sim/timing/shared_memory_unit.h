@@ -66,10 +66,15 @@ Stats::SmemAccessPattern smem_access_pattern(
 // Direction. A LOAD also requires all active lanes to lie in ONE bank row --
 // the read side drives a single shared row address to every bank. Row
 // uniformity plus routability already implies conflict degree 1, so loads
-// need no separate degree check. A STORE may span bank rows, because the
-// write network carries each lane's row bits alongside its data, but it
-// requires bank_conflict_degree() == 1 -- that is what rejects two distinct
-// words landing in the same bank.
+// need no separate degree check. A STORE is fast iff the mapping is all-XOR
+// bijective (t(l) agrees on every bit -- no force stages, so every active
+// lane lands in its own bank and rows are free, carried per lane by the
+// write network) OR row-uniform (the load condition). Both arms give degree
+// 1 by construction. A force-bit mapping whose rows differ per lane takes
+// the word-serial path even when its conflict degree is 1: accepting it
+// would require a collision-group row compare in the detector -- several
+// times the logic and depth of the disagreement folds that decide every
+// other clause -- for a shape no measured workload produces.
 //
 // Accesses this predicate rejects fall to the word-serial slow path, costed
 // by smem_distinct_word_count().
