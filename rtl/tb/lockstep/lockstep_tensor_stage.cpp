@@ -69,9 +69,10 @@ using tensor_stage_tb::Params;
 using tensor_stage_tb::RegOut;
 using tensor_stage_tb::Row;
 
-// Mirrors the built DUT's parameters (rtl/CMakeLists.txt).
+// Mirrors the built DUT's parameters (rtl/tb/lockstep/CMakeLists.txt builds the
+// unit at its own defaults, so these are tensor_stage.sv's).
 constexpr unsigned SLOTS = 2;
-constexpr unsigned ADMIT_DEPTH = 8;
+constexpr unsigned ADMIT_DEPTH = 12;
 
 Params defaults() {
     Params p;
@@ -146,9 +147,14 @@ public:
                     cadence_ = p_.dim;
                 } else {
                     // No buffer read, so no lead: an overwrite op is taken on
-                    // the cycle it is decided.
+                    // the cycle it is decided. The next start may land on this
+                    // move's CHAIN POINT and no sooner -- the cycle after its
+                    // last SMEM cycle, which for a TMEMLD is the last beat of
+                    // its burst. Taking sooner would restart the burst engine
+                    // mid-burst, which the real sequencer's order countdown
+                    // makes unreachable.
                     take_in_ = 0;
-                    cadence_ = 1;
+                    cadence_ = op_ == Op::TMEMLD ? p_.burst_beats() : 1u;
                 }
             }
         }

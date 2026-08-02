@@ -94,8 +94,9 @@ using BankRow = std::array<uint8_t, kMaxBankRowBytes>;
 struct Params {
     unsigned slots = 2;        // spec 4.6.1 tensor_stage_pair_slots
     unsigned dim = 16;         // spec 4.6.1 tensor_array_dim
-    unsigned banks = 32;       // spec 5.7 shared_mem_banks
-    unsigned admit_depth = 8;  // admitted-but-not-started capacity
+    unsigned banks = 16;       // spec 5.7 shared_mem_banks
+    unsigned tmem_cols = 32;   // spec 2.2.1 TMEM_COLS, one row's INT32 words
+    unsigned admit_depth = 12;  // admitted-but-not-started capacity
     // tensor_pkg::TENSOR_RD_LEAD -- the read-out depth: INDEX CAPTURE, SELECT,
     // MUX, so a row indexed at X is on the port during X + rd_lead.
     unsigned rd_lead = 3;
@@ -116,6 +117,22 @@ struct Params {
     // sequencer's start decision.
     unsigned lead_index() const {
         return fill_reads() > rd_lead ? fill_reads() - rd_lead : 0u;
+    }
+    // A TMEMLD's burst length (spec 2.2.1): one TMEM row is tmem_cols INT32
+    // words and one bank-row read delivers `banks` of them, so the move is this
+    // many reads on consecutive cycles. The sim's tmemld_burst_cycles().
+    unsigned burst_beats() const {
+        return (tmem_cols + banks - 1u) / banks;
+    }
+    // The §2.2 key's split at the bank-row boundary: the low bits permute
+    // WITHIN the landing row, the high bits REMAP which logical group that row
+    // carries. The high slice is empty where a bank row spans the whole
+    // 8-row swizzle group, which is where the remap vanishes.
+    unsigned sub_key_mask() const { return chunks_per_fetch() - 1u; }
+    unsigned group_key_shift() const {
+        unsigned shift = 0;
+        while ((1u << shift) < chunks_per_fetch()) shift++;
+        return shift;
     }
 };
 
@@ -286,6 +303,9 @@ class Model {
         fill_a_base_ = 0;
         fill_b_base_ = 0;
         tmemld_pending_ = false;
+        burst_run_ = false;
+        burst_idx_ = 0;
+        burst_row_base_ = 0;
         wr_valid_ = false;
         wr_slot_ = 0;
         wr_is_a_ = false;
@@ -363,15 +383,20 @@ class Model {
                             fill_slot_ == c.str_w_slot &&
                             idx >= p_.lead_index());
 
-        // A TMEMLD's single full-bandwidth burst. Structurally exclusive with a
-        // fill (an admitted TMEMLD blocks every fill decision until its burst
-        // is taken), so the address port is a mux and not an arbiter.
+        // A TMEMLD's full-bandwidth burst: burst_beats() aligned bank-row reads
+        // at consecutive addresses, on consecutive cycles from the take. Beat 0
+        // rides the take cycle off the admitted head; beats 1.. walk the
+        // registered row base. Structurally exclusive with a fill (an admitted
+        // TMEMLD blocks every fill decision until its burst's LAST read), so
+        // the address port is a mux and not an arbiter.
         const bool burst_fire =
             in.str_take && tick && c.str_valid && c.str_cmd.op == Op::TMEMLD;
-        c.smem_rd_en = tick && (fill_run || burst_fire);
+        const bool burst_read = burst_fire || burst_run_;
+        c.smem_rd_en = tick && (fill_run || burst_read);
         c.smem_rd_addr =
-            fill_run ? fill_read_address(p_, fill_a_base_, fill_b_base_, idx)
-                     : c.str_cmd.a_base;
+            fill_run    ? fill_read_address(p_, fill_a_base_, fill_b_base_, idx)
+          : burst_run_  ? (burst_row_base_ + burst_idx_ * p_.row_bytes())
+                        : c.str_cmd.a_base;
 
         // compute_needs_smem_request(): (a) a TMEMLD next to start BY THE START
         // CURSOR, through and including its burst cycle; (b) a fill staged or
@@ -379,8 +404,12 @@ class Model {
         // grant.
         const bool nxt_valid = !admit_.empty() || in.seq_valid;
         const Op nxt_op = !admit_.empty() ? admit_.front().cmd.op : in.seq_cmd.op;
+        // Clause (b) — the remaining beats of a burst already running — is what
+        // carries the request past the take: the admitted head advances on the
+        // take cycle, so from the burst's SECOND beat the TMEMLD clause no
+        // longer names it.
         c.smem_req = (nxt_valid && !in.start_gap && nxt_op == Op::TMEMLD) ||
-                     fill_run || (startable && is_tmma);
+                     burst_run_ || fill_run || (startable && is_tmma);
         // The grant is REGISTERED and asserted only once the committed
         // read-port-busy status is clear; the acquire wire is COMBINATIONAL
         // backward, asserted on the staging cycle alone.
@@ -418,6 +447,13 @@ class Model {
             fill_is_a ? idx - p_.fetch_per_tile() : idx;
         const bool burst_fire =
             take_fire && c.str_valid && c.str_cmd.op == Op::TMEMLD;
+        // The burst's LAST read: the cycle after it, the whole TMEM row exists
+        // (the earlier beats sit in the streamer's assembly register and the
+        // last one is live on the return bus), which is what
+        // burst_data_valid_q marks.
+        const bool burst_last_read =
+            burst_run_ ? (burst_idx_ + 1u == p_.burst_beats())
+                       : (burst_fire && p_.burst_beats() == 1u);
 
         // ---- read-out: MUX stage -------------------------------------------
         // The port is a synchronous RAM read two stages deeper than the
@@ -426,7 +462,7 @@ class Model {
         // cycle's fill write lands, and with no path from the scratchpad return
         // bus, because there is no read-during-write bypass.
         RegOut next = out_;
-        next.burst_data_valid = burst_fire;
+        next.burst_data_valid = burst_last_read;
         next.w_rd_valid = w_sel_valid_;
         next.a_rd_valid = a_sel_valid_;
         if (w_sel_valid_) {
@@ -441,13 +477,22 @@ class Model {
         // ---- the fill write, with the section 2.2 normalization -------------
         // The bank row addressed on cycle k arrives during k+1, so its
         // destination and its swizzle key travel one cycle behind the address
-        // generator. Logical row (group, sub) of the landing group takes
-        // physical chunk sub ^ key, which is the whole permutation: it preserves
-        // bit 3, so no chunk crosses into the other group.
+        // generator. The permutation acts independently on the two halves of
+        // the logical row index at the chunks_per_fetch boundary, so it never
+        // moves a chunk across a bank row: it only relabels which GROUP a
+        // landing row carries and permutes the chunks WITHIN it.
         if (wr_valid_) {
-            const unsigned first = wr_half_ * p_.chunks_per_fetch();
+            // The landing bank row wr_half_ carries logical GROUP
+            // wr_half_ ^ key[high], and within it logical sub `sub` sits at
+            // physical sub-chunk `sub ^ key[low]`. Together those are exactly
+            // isa.h's tensor_tile_row_addr(), split at the bank-row boundary —
+            // see swizzle_chunk() above, which the suite proves them against.
+            const unsigned group =
+                wr_half_ ^ (wr_key_ >> p_.group_key_shift());
+            const unsigned first = group * p_.chunks_per_fetch();
             for (unsigned sub = 0; sub < p_.chunks_per_fetch(); sub++) {
-                const Row chunk = chunk_of(in.smem_rd_data, sub ^ wr_key_);
+                const Row chunk =
+                    chunk_of(in.smem_rd_data, sub ^ (wr_key_ & p_.sub_key_mask()));
                 if (wr_is_a_) {
                     abuf_[wr_slot_][first + sub] = chunk;
                     abuf_known_[wr_slot_][first + sub] = true;
@@ -523,12 +568,27 @@ class Model {
             fill_a_base_ = in.seq_cmd.a_base;
             fill_b_base_ = in.seq_cmd.b_base;
         }
-        // At most one TMEMLD is ever outstanding: admitting one blocks every
-        // subsequent admit until its burst is taken.
-        if (push && is_tmemld) {
-            tmemld_pending_ = true;
-        } else if (burst_fire) {
+        // At most one TMEMLD is ever outstanding: ADMITTING one (bypassed or
+        // queued -- a bypassed take still owes its whole burst) blocks every
+        // subsequent admit until its burst's LAST read is presented, which is
+        // what keeps a fill from overlapping any beat of it. The clear takes
+        // priority: at burst_beats() == 1 a bypassed admit and the last read
+        // coincide, and the block must end at S + 1.
+        if (burst_last_read) {
             tmemld_pending_ = false;
+        } else if (admit_fire && is_tmemld) {
+            tmemld_pending_ = true;
+        }
+
+        // ---- the burst beat counter ------------------------------------------
+        if (burst_fire) {
+            burst_run_ = p_.burst_beats() > 1u;
+            burst_idx_ = 1;
+            burst_row_base_ =
+                c.str_cmd.a_base - (c.str_cmd.a_base % p_.row_bytes());
+        } else if (burst_run_) {
+            if (burst_idx_ + 1u == p_.burst_beats()) burst_run_ = false;
+            burst_idx_++;
         }
 
         wr_valid_ = wr_valid_next;
@@ -594,6 +654,8 @@ class Model {
     // after its decision.
     bool fill_running() const { return fill_go_ || fill_active_; }
     bool tmemld_pending() const { return tmemld_pending_; }
+    // A burst is RUNNING while it still owes beats after the take cycle.
+    bool burst_running() const { return burst_run_; }
     bool owns_port() const { return smem_owned_; }
     unsigned admit_size() const { return static_cast<unsigned>(admit_.size()); }
     unsigned w_alloc() const { return w_alloc_; }
@@ -651,6 +713,10 @@ class Model {
     unsigned w_alloc_ = 0;
 
     std::deque<Entry> admit_;
+
+    bool burst_run_ = false;
+    unsigned burst_idx_ = 0;
+    unsigned burst_row_base_ = 0;
 
     bool fill_go_ = false;
     bool fill_active_ = false;

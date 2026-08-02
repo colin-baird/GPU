@@ -12,19 +12,19 @@
 // Built in both --x-assign 0 and --x-assign unique (contract rule 5), each
 // build carrying two parameterizations as separate Verilated models:
 //
-//   SLOTS=2 ADMIT_DEPTH=8   the shipped defaults (spec 4.6.1's
+//   SLOTS=2 ADMIT_DEPTH=12  the shipped defaults (spec 4.6.1's
 //                           tensor_stage_pair_slots)
-//   SLOTS=4 ADMIT_DEPTH=5   a wider slot pool at the MINIMUM admit depth the
-//                           header's sizing note permits (2*FETCH_PER_TILE + 1),
-//                           so both the round-robin wrap and the queue boundary
+//   SLOTS=4 ADMIT_DEPTH=10  a wider slot pool at the MINIMUM admit depth the
+//                           header's sizing note permits (FILL_READS + 2), so
+//                           both the round-robin wrap and the queue boundary
 //                           are reached
 //
 // rtl/formal/tensor_stage_sva.sv is bound in, so every cycle driven below is
 // also checked against a fill engine re-derived from the admit stream alone.
 #include "tb_tensor_stage_common.h"
 
-#include "Vtensor_stage_s2a8.h"
-#include "Vtensor_stage_s4a5.h"
+#include "Vtensor_stage_s2a12.h"
+#include "Vtensor_stage_s4a10.h"
 
 namespace {
 
@@ -116,5 +116,5 @@ Params params_of(unsigned slots, unsigned admit_depth) {
         }                                                                     \
     }
 
-TENSOR_STAGE_SUITE("(slots 2, admit 8)", Vtensor_stage_s2a8, 2, 8)
-TENSOR_STAGE_SUITE("(slots 4, admit 5)", Vtensor_stage_s4a5, 4, 5)
+TENSOR_STAGE_SUITE("(slots 2, admit 12)", Vtensor_stage_s2a12, 2, 12)
+TENSOR_STAGE_SUITE("(slots 4, admit 10)", Vtensor_stage_s4a10, 4, 10)

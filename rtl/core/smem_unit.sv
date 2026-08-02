@@ -47,12 +47,38 @@
 // FAST AND SLOW, AND WHAT SETS THE OCCUPANCY
 //
 // An access is FAST when its lane->bank mapping lies in the per-bit XOR/force
-// family the butterflies realize — and, for a load, when its active lanes lie
-// in one bank row, because the read side drives a single shared row address.
-// smem_route_detect decides that once, at the FIFO's input, and the verdict
-// waits in a small SIDECAR register bank until the head is popped; the
-// detector's cone therefore never sits in the bank-access path. A fast access
-// occupies ONE bank cycle.
+// family the butterflies realize — and, for a load, when each LANE PHASE's
+// active lanes lie in one bank row, because the read side drives a single
+// shared row address per service cycle. smem_route_detect decides that once, at
+// the FIFO's input, and the verdict waits in a small SIDECAR register bank
+// until the head is popped; the detector's cone therefore never sits in the
+// bank-access path. A fast access occupies ONE bank cycle PER LANE PHASE.
+//
+// ---------------------------------------------------------------------
+// LANE PHASES (spec §5.7)
+//
+// The datapath is BANKS wide and a warp is LANES wide, so a warp access is
+// served in PHASES = LANES / BANKS consecutive service cycles: cycle p carries
+// lanes [p*BANKS, (p+1)*BANKS) through the networks, at network position
+// l & (BANKS-1), LOW PHASE FIRST. pop_phase_q — a one-hot shift register
+// launched by the pop — is the whole sequencer; every phase-dependent select
+// below is an AND-OR against it, so nothing on a bank port or a network input
+// reads anything but flops.
+//
+// ORDERING COMMITMENT: LOW PHASE FIRST. Two active lanes storing to the same
+// word merge, and the surviving datum must be the HIGHEST-indexed lane's (the
+// functional model applies a warp's stores in ascending lane order). Within a
+// phase that is the write network's merge, which prefers its HI source; ACROSS
+// phases it is the phase order alone — the later phase's write lands last and
+// overwrites. Any repipelining that reordered or overlapped phase landings
+// would silently change the architectural result of a cross-phase duplicate
+// store, so the order is a commitment, not an implementation convenience.
+//
+// Only PHASES == 2 (and the degenerate PHASES == 1, where every phase term
+// folds away and the schedule collapses to a single service cycle) are
+// validated shapes; the sequencer is written generally over PHASES so the
+// degenerate configuration remains elaborable. There is no standing build
+// target for it -- it is lint-checked ad hoc when the sequencer changes.
 //
 // A SLOW access runs the same datapath serially: smem_serial_drain elects one
 // DISTINCT WORD at a time, the read butterfly runs in duplicate mode so every
@@ -76,14 +102,15 @@
 //           the election left behind.
 //   rank 2  the folds that do not fit beside the election — the duplicate-word
 //           store WINNER over the served mask (as the winner ^ bank routing
-//           value and the winner's one-hot) and the last-step verdict — plus a
-//           pass-through of rank 1. Rank 2 IS the bank-access cycle, so rank 2
-//           cycles fall two apart, one per election.
+//           value plus the winner's network-position and lane-phase one-hots)
+//           and the last-step verdict — plus a pass-through of rank 1. Rank 2
+//           IS the bank-access cycle, so rank 2 cycles fall two apart, one per
+//           election.
 //
 // ---------------------------------------------------------------------
 // LOADS AND STORES NO LONGER SHARE AN OCCUPANCY
 //
-// The read capture — 32 bank columns of registered read data, routed across
+// The read capture — 16 bank columns of registered read data, routed across
 // the read butterfly into the result slots — does not make the period either,
 // so the READ NETWORK CARRIES ONE PIPELINE CUT. Every load's captured word
 // therefore lands one cycle later than the bank presented it, and every load
@@ -93,13 +120,14 @@
 //
 // So, on top of shared_mem_bram_latency_cycles:
 //
-//   fast store   n = 1            one presentation, at t+1
-//   fast load    n = 2            one bank read at t+1, routed word at t+3
+//   fast store   n = PHASES       one presentation per phase, at t+1..t+PHASES
+//   fast load    n = PHASES + 1   PHASES bank reads, then the read cut
 //   slow store   n = 2*W + 2      W elections at 2 cycles each, then 2 ranks
 //   slow load    n = 2*W + 3      the same, plus the read network's cut
 //
 // FOUR service counts, not two: fast/slow and load/store are both schedule
-// forks now, and W is the distinct-word count the drain realizes.
+// forks, W is the distinct-word count the drain realizes, and at the default
+// geometry PHASES is 2 — so the four counts are 2, 3, 2W+2 and 2W+3.
 //
 // ---------------------------------------------------------------------
 // THE SCHEDULE (single in-flight)
@@ -114,10 +142,19 @@
 //
 // The sim fixes WHERE in an occupancy each observable edge lands, and every
 // edge below sits exactly where its accessors put it. The SERVICE COUNTS are
-// the deliberate departure: the sim charges 1 for any fast access and W for a
-// slow one, where this unit takes the four counts above. The two-cycle
-// election, the two delivery ranks and the read network's cut are each a
-// registered divergence the sim's realignment folds back into one charge model.
+// where the two differ, and only partly: the sim charges PHASES for any fast
+// access and W for a slow one (sim n = fast ? PHASES : W), where this unit
+// takes the four counts above.
+//
+//   access      this unit   divergence vs the sim
+//   ----------  ----------  ---------------------------------------------
+//   fast store  PHASES      none — converges exactly
+//   fast load   PHASES + 1  +1            the read network's cut
+//   slow store  2*W + 2     +(W + 2)      two-cycle election, two ranks
+//   slow load   2*W + 3     +(W + 3)      the same, plus the read cut
+//
+// Each divergence is a registered pipeline rank the sim's realignment folds
+// back into one charge model.
 //
 // Let t be the cycle a pop fires and n the access's service-cycle count above.
 // The spec charges an occupancy of shared_mem_bram_latency_cycles + n; the
@@ -130,22 +167,23 @@
 //            residual_q <= active_mask. busy_q is still LOW during t — which is
 //            what leaves the same-cycle acquisition race for the two acquire
 //            wires to close (see OWNERSHIP below).
-//   t+1..t+n the service window. A FAST access issues its one bank access in
-//            t+1 and is done serving. A SLOW access runs election k's E1 in
-//            t+2k-1 and its E2 in t+2k (residual_q <= residual_q & ~serve
-//            empties in exactly W elections, so the last E2 is t+2W); each
-//            election reaches delivery rank 1 one cycle after its E2, in
-//            t+2k+1, and rank 2 — where its bank access issues — one cycle
-//            after that, in t+2k+2, ending at t+2W+2.
-//   ..t+n+1  capture, one cycle behind each bank access (t+2 for a fast
-//            access, t+2k+3 for slow election k): the banks present the step's
-//            words on rd_data_q and a SHLD's routed word enters the read
-//            network. A SHST is DONE at that cycle — it is the store's
-//            BRAM-latency cycle and its last one is t+n+1 with n = 1 or
+//   t+1..t+n the service window. A FAST access issues phase p's bank access in
+//            t+1+p, so its last is t+PHASES and it is done serving there. A
+//            SLOW access runs election k's E1 in t+2k-1 and its E2 in t+2k
+//            (residual_q <= residual_q & ~serve empties in exactly W
+//            elections, so the last E2 is t+2W); each election reaches
+//            delivery rank 1 one cycle after its E2, in t+2k+1, and rank 2 —
+//            where its bank access issues — one cycle after that, in t+2k+2,
+//            ending at t+2W+2.
+//   ..t+n+1  capture, one cycle behind each bank access (t+2+p for a fast
+//            access's phase p, t+2k+3 for slow election k): the banks present
+//            the step's words on rd_data_q and a SHLD's routed word enters the
+//            read network. A SHST is DONE at that cycle — it is the store's
+//            BRAM-latency cycle and its last one is t+n+1 with n = PHASES or
 //            2W + 2. A SHLD needs ONE MORE: the read network's cut puts the
 //            routed word at its output the following cycle, which is where the
 //            retired lanes' result slots are written, so a load's last cycle is
-//            t+n+1 with n = 2 or 2W + 3.
+//            t+n+1 with n = PHASES + 1 or 2W + 3.
 //   t+n+1    the last capture (for a load, the last routed word). busy_q clears
 //            here for a SHST or an x0-destined SHLD; for a SHLD with dest != 0
 //            wb_valid_q sets here instead and busy_q is held.
@@ -188,34 +226,44 @@
 // ---------------------------------------------------------------------
 // TWO NETWORKS, ONE DIRECTION EACH
 //
-// The read network routes 32 bank words out to 32 lanes (32 b of payload); the
-// write network routes 32 lane records in to 32 banks (a record is a store
-// word, its bank row and a valid bit). They are separate instances rather than
-// one shared bidirectional network because their payloads differ in width and
-// in merge semantics — the write side must collapse duplicate lanes onto one
-// bank and pick a winner, the read side must duplicate one bank word onto many
-// lanes. Only one of them is ever live for a SIMT access: the direction is
-// fixed for the access's whole occupancy by pend_is_load_q.
+// Both networks are BANKS positions wide, which is one LANE PHASE's worth of
+// lanes: the read network routes 16 bank words out to the phase's 16 lanes
+// (32 b of payload), the write network routes the phase's 16 lane records in to
+// 16 banks (a record is a store word, its bank row and a valid bit). One 2:1
+// mux rank ahead of each network input selects the phase pop_phase_q names.
+// They are separate instances rather than one shared bidirectional network
+// because their payloads differ in width and in merge semantics — the write
+// side must collapse duplicate lanes onto one bank and pick a winner, the read
+// side must duplicate one bank word onto many lanes. Only one of them is ever
+// live for a SIMT access: the direction is fixed for the access's whole
+// occupancy by pend_is_load_q.
 //
-// THE DUPLICATE-STORE WINNER IS THE NETWORK'S. Every lane merged onto a bank
-// shares the elected word, so they all address one location and only their data
-// differs: the functional model applies a warp's stores in ASCENDING lane
-// order, so the last write standing is the highest-indexed merged lane's — the
-// golden-model behavior this datapath reproduces. butterfly_net's merge stages pick their HI source first, and its
-// stages run low position bit first, which delivers exactly that lane — no
-// separate election, no 32:1 data mux. The two conventions are one decision;
-// see that module's header.
+// THE INTRA-PHASE DUPLICATE-STORE WINNER IS THE NETWORK'S. Every lane merged
+// onto a bank shares the elected word, so they all address one location and
+// only their data differs: the functional model applies a warp's stores in
+// ASCENDING lane order, so the last write standing is the highest-indexed
+// merged lane's — the golden-model behavior this datapath reproduces.
+// butterfly_net's merge stages pick their HI source first, and its stages run
+// low position bit first, which delivers exactly that lane — no separate
+// election, no wide data mux. The two conventions are one decision; see that
+// module's header. A CROSS-phase duplicate is outside the network entirely: the
+// two lanes are presented on different cycles and both write, so the winner is
+// the phase order's (see the ORDERING COMMITMENT above).
 //
-// BOTH NETWORKS ARE PIPELINED. Routing 32 records of 41 bits across 32 bank
+// BOTH NETWORKS ARE PIPELINED. Routing 16 records of 42 bits across 16 bank
 // columns and into the bank write ports is more than one 150 MHz period of
 // logic and interconnect, so the write instance carries two register rows
-// (butterfly_net's PIPE_MASK, cut after stages 0 and 2); the read side's five
-// routed hops from the 32 bank columns into the result slots is more than one
-// period as well, so the read instance carries one (cut after stage 2). Their
-// controls travel with their payload, so back-to-back records under different
-// controls each land routed by their own — which is what lets the presentation
-// cycle stay the access's own service cycle, and what lets the read side steer
-// each captured step by the bank that step elected.
+// (butterfly_net's PIPE_MASK, cut after stages 0 and 2 of 4: the first keeps
+// the phase mux plus one stage in the input segment, the last keeps the bank
+// fan-out with one stage); the read side's routed hops from the 16 bank columns
+// into the result slots is more than one period as well, so the read instance
+// carries one (cut after stage 1 — its front segment starts at the bank output
+// registers with no input logic, so the extra stage belongs on the side ending
+// in the result-slot gather enables). Their controls travel with their payload,
+// so back-to-back records under different controls each land routed by their
+// own — which is what lets the presentation cycle stay the access's own service
+// cycle, what lets consecutive phases carry different rows, and what lets the
+// read side steer each captured step by the bank that step elected.
 //
 // Nothing about the SCHEDULE changes: the records a store PRESENTS at its bank
 // access cycle LAND on the bank ports two cycles later, after the occupancy has
@@ -397,28 +445,52 @@ module smem_unit #(
 );
 
     localparam int LANES      = smem_pkg::LANES;           // 32
-    localparam int BANKS      = smem_pkg::BANKS;           // 32
+    localparam int BANKS      = smem_pkg::BANKS;           // 16
+    localparam int PHASES     = smem_pkg::PHASES;          // 2
     localparam int WORD_W     = smem_pkg::WORD_W;          // 32
     localparam int WIDX_W     = smem_pkg::WORD_IDX_W;      // 30
-    localparam int ROW_W      = smem_pkg::BANK_ROW_W;      // 8
-    localparam int SEL_W      = smem_pkg::BANK_SEL_W;      // 5
+    localparam int ROW_W      = smem_pkg::BANK_ROW_W;      // 9
+    localparam int SEL_W      = smem_pkg::BANK_SEL_W;      // 4
+    localparam int LANE_W     = smem_pkg::LANE_W;          // 5
     localparam int ADDR_W     = smem_pkg::ADDR_W;          // 15
     localparam int WARP_W     = smem_pkg::WARP_W;          // 3
     localparam int DEST_W     = smem_pkg::DEST_W;          // 5
     localparam int ENTRY_W    = smem_pkg::FIFO_ENTRY_W;    // 2089
     localparam int FIFO_D     = smem_pkg::FIFO_DEPTH;      // 4
-    localparam int STAGES     = smem_pkg::NET_STAGES;      // 5
-    localparam int WREC_W     = smem_pkg::WREC_W;          // 41
+    localparam int STAGES     = smem_pkg::NET_STAGES;      // 4
+    localparam int CTRL_W     = smem_pkg::ROUTE_CTRL_W;    // 29
+    localparam int WREC_W     = smem_pkg::WREC_W;          // 42
     localparam int WREC_ROW   = smem_pkg::WREC_ROW_LSB;    // 32
     localparam int WREC_DATA  = smem_pkg::WREC_DATA_LSB;   // 0
-    localparam int WREC_VALID = smem_pkg::WREC_VALID_BIT;  // 40
+    localparam int WREC_VALID = smem_pkg::WREC_VALID_BIT;  // 41
 
     // Word-index split at the scratchpad boundary (one home: smem_pkg, next
     // to OOB_BYTES).
     localparam int WORD_IN_W  = smem_pkg::WORD_IN_W;       // 13
     localparam int WORD_OOB_W = smem_pkg::WORD_OOB_W;      // 17
     // Bank-row field of a scratchpad byte address: addr[ADDR_W-1 -: ROW_W].
-    localparam int ROW_LSB    = ADDR_W - ROW_W;            // 7
+    localparam int ROW_LSB    = ADDR_W - ROW_W;            // 6
+
+    // ---- the two networks' pipeline cuts ------------------------------------
+    // Bit k places a register row AFTER butterfly stage k, and the latency each
+    // network adds is the population count of its mask — so every schedule
+    // constant below DERIVES from these two, and moving a cut cannot silently
+    // desynchronize the ranks that track it.
+    localparam int unsigned WNET_PIPE_MASK = 32'b0101;
+    localparam int unsigned RNET_PIPE_MASK = 32'b0010;
+
+    // Population count as a constant function: $countones is rejected by the
+    // Quartus synthesis frontend even in constant context, and an elaboration
+    // constant must be legal on both authorities.
+    function automatic int unsigned f_mask_ones(input logic [31:0] mask);
+        f_mask_ones = 0;
+        for (int i = 0; i < 32; i++) begin
+            f_mask_ones += {31'b0, mask[i]};
+        end
+    endfunction
+
+    localparam int WNET_LAT = int'(f_mask_ones(WNET_PIPE_MASK));  // 2
+    localparam int RNET_LAT = int'(f_mask_ones(RNET_PIPE_MASK));  // 1
 
     // The sidecar's two mirror pointers wrap on their own width, so the queue
     // depth must be a power of two for a mirror to track the FIFO's slot
@@ -428,16 +500,28 @@ module smem_unit #(
     localparam logic [SC_PTR_W-1:0] SC_PTR_ONE =
         {{(SC_PTR_W-1){1'b0}}, 1'b1};
 
-    // Both networks are square, so a lane id and a bank id must be the same
-    // thing. Static assert idiom: an instance of a module that does not exist,
-    // so a violated guard fails elaboration under the assertion's NAME
-    // (Verilator MODMISSING, Quartus error 12006) and costs nothing when it
-    // holds.
+    // Static assert idiom: an instance of a module that does not exist, so a
+    // violated guard fails elaboration under the assertion's NAME (Verilator
+    // MODMISSING, Quartus error 12006) and costs nothing when it holds.
+    //   - The phase sequencer partitions the lanes into equal BANKS-wide
+    //     phases, so BANKS must divide LANES.
+    //   - The networks are 2**STAGES positions wide, which must be the bank
+    //     count.
+    //   - The read cut's alignment rank (cap2_*_q) is ONE rank, so the read
+    //     network must add exactly one cycle.
     genvar gl;
     genvar gb;
+    genvar gp;
+    genvar gs;
     generate
-    if (LANES != BANKS) begin : g_net_guard
-        smem_unit_lanes_and_banks_must_be_equal u_static_assert ();
+    if ((LANES % BANKS) != 0) begin : g_phase_guard
+        smem_unit_lanes_must_be_a_multiple_of_banks u_static_assert ();
+    end
+    if (BANKS != (1 << SEL_W)) begin : g_net_guard
+        smem_unit_banks_must_be_a_power_of_two u_static_assert ();
+    end
+    if (RNET_LAT != 1) begin : g_rnet_guard
+        smem_unit_read_net_must_have_exactly_one_cut u_static_assert ();
     end
     if (FIFO_D != (1 << SC_PTR_W)) begin : g_depth_guard
         smem_unit_fifo_depth_must_be_a_power_of_two u_static_assert ();
@@ -552,15 +636,35 @@ module smem_unit #(
     // and the slot is announced the edge after, which keeps the pop gate a
     // reader of settled state and never of the edge the folds are landing on.
     // That single admission cycle is what the locality above costs.
-    smem_pkg::smem_route_ctrl_t sc_ctrl_q [FIFO_D];
-    logic [FIFO_D-1:0]          sc_ready_q;
-    logic [SC_PTR_W-1:0]        sc_wr_ptr_q;
-    logic [SC_PTR_W-1:0]        sc_rd_ptr_q;
-    logic                       sc_arm_q;
-    logic [SC_PTR_W-1:0]        sc_arm_slot_q;
+    //
+    // THE SLOTS ARE ONE FLAT VECTOR, NOT AN UNPACKED ARRAY, and the shape is
+    // load-bearing rather than stylistic: an unpacked array written at a
+    // VARIABLE index is the memory-inference pattern, and Quartus takes it —
+    // 4 x 29 b of routing controls become a block RAM, which is both a rule-2
+    // violation and a read port this datapath cannot use. Written as a packed
+    // vector with a decoded write enable per slot, the same storage is 116
+    // flops with a 4:1 read mux, which is what it has to be.
+    logic [FIFO_D*CTRL_W-1:0] sc_ctrl_q;
+    logic [FIFO_D-1:0]        sc_ready_q;
+    logic [SC_PTR_W-1:0]      sc_wr_ptr_q;
+    logic [SC_PTR_W-1:0]      sc_rd_ptr_q;
+    logic                     sc_arm_q;
+    logic [SC_PTR_W-1:0]      sc_arm_slot_q;
 
+    logic [CTRL_W-1:0]          head_ctrl_bits;
     smem_pkg::smem_route_ctrl_t head_ctrl;
-    assign head_ctrl = sc_ctrl_q[sc_rd_ptr_q];
+    assign head_ctrl = head_ctrl_bits;
+
+    // The explicit read mux: slot 0 is the default arm, every other slot one
+    // equality against the read pointer.
+    always_comb begin
+        head_ctrl_bits = sc_ctrl_q[0 +: CTRL_W];
+        for (int s = 1; s < FIFO_D; s++) begin
+            if (sc_rd_ptr_q == s[SC_PTR_W-1:0]) begin
+                head_ctrl_bits = sc_ctrl_q[s*CTRL_W +: CTRL_W];
+            end
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -588,12 +692,23 @@ module smem_unit #(
         end
     end
 
-    // no-reset: sc_ctrl_q[s] is consumed only while sc_ready_q[s] (reset) is
-    // set, and sc_arm_slot_q only under sc_arm_q (reset).
+    // The per-slot decoded write. no-reset: slot s is consumed only while
+    // sc_ready_q[s] (reset) is set.
+    generate
+    for (gs = 0; gs < FIFO_D; gs++) begin : g_sc_slot
+        localparam int unsigned SLOT = gs;
+        always_ff @(posedge clk) begin
+            if (fifo_push && (sc_wr_ptr_q == SLOT[SC_PTR_W-1:0])) begin
+                sc_ctrl_q[gs*CTRL_W +: CTRL_W] <= push_ctrl;
+            end
+        end
+    end
+    endgenerate
+
+    // no-reset: sc_arm_slot_q is read only under sc_arm_q (reset).
     always_ff @(posedge clk) begin
         if (fifo_push) begin
-            sc_ctrl_q[sc_wr_ptr_q] <= push_ctrl;
-            sc_arm_slot_q          <= sc_wr_ptr_q;
+            sc_arm_slot_q <= sc_wr_ptr_q;
         end
     end
 
@@ -634,11 +749,50 @@ module smem_unit #(
 
     // The head verdict's direction-selected fast bit, ANDed with the direction
     // and registered AT THE POP. Nothing on a bank port or a network input may
-    // read the residual's 32-input OR fold: a fast access issues in exactly one
-    // cycle, and these two bits plus just_popped_q name it out of flops alone.
+    // read the residual's 32-input OR fold: a fast access issues in exactly
+    // PHASES consecutive cycles, and these two bits plus pop_phase_q name them
+    // out of flops alone.
     logic pend_fast_load_q;
     logic pend_fast_store_q;
+
+    // ---- the LANE-PHASE sequencer ------------------------------------------
+    // A one-hot shift register launched by the pop: bit p is high exactly p+1
+    // cycles after a pop, which is phase p's service cycle. It shifts on EVERY
+    // pop, fast or slow, and every consumer qualifies it with a pop-registered
+    // fast bit, so the stray upper pulses during a slow access's first election
+    // are dead. No access can alias another's: one pop per occupancy and the
+    // minimum occupancy exceeds PHASES.
+    logic [PHASES-1:0] pop_phase_q;
+    logic [PHASES-1:0] pop_phase_d;
+
+    generate
+    if (PHASES == 1) begin : g_phase_single
+        assign pop_phase_d = fifo_pop;
+    end else begin : g_phase_shift
+        assign pop_phase_d = {pop_phase_q[PHASES-2:0], fifo_pop};
+    end
+    endgenerate
+
+    // The pop-registered qualifier — an alias of phase 0's strobe: a
+    // zero-logic bit-select of a committed register, which is what the
+    // result bank's clear reads.
     logic just_popped_q;
+    assign just_popped_q = pop_phase_q[0];
+
+    // Any service cycle of a fast access, and the LAST one — a 2-flop OR and a
+    // bit-select respectively.
+    logic fast_any_issue;
+    logic fast_last_phase;
+    assign fast_any_issue  = (pop_phase_q != '0);
+    assign fast_last_phase = pop_phase_q[PHASES-1];
+
+    // One phase's lane slice as a 32-bit mask: the lanes phase p presents.
+    logic [LANES-1:0] phase_lane_mask;
+    always_comb begin
+        for (int p = 0; p < PHASES; p++) begin
+            phase_lane_mask[p*BANKS +: BANKS] = {BANKS{pop_phase_q[p]}};
+        end
+    end
 
     // Per-lane range verdict of the pending entry, stable for the whole access.
     logic [LANES-1:0] lane_oob;
@@ -661,10 +815,10 @@ module smem_unit #(
     assign service_active = (residual_q != '0);
     assign fast           = pend_ctrl_q.fast;
 
-    // The single service cycle of a FAST access, out of flops alone: the cycle
+    // Any service cycle of a FAST access, out of flops alone: the PHASES cycles
     // after its pop.
     logic fast_service;
-    assign fast_service = just_popped_q && fast;
+    assign fast_service = fast && fast_any_issue;
 
     // ---- the TWO-CYCLE election ---------------------------------------------
     // The drain cell's gather and serve cones cannot share one period, so the
@@ -719,7 +873,11 @@ module smem_unit #(
     // registers -> write network -> banks, the same shape as the fast store's,
     // and the serve cone ends at rank 1's flops.
     //
-    // The fast path never runs an election and keeps its single service cycle.
+    // The fast path never runs an election and keeps its per-phase service
+    // cycles. A slow election is PHASE-AGNOSTIC by construction: it serves one
+    // DISTINCT WORD, and the lanes holding that word may straddle the phase
+    // boundary — all of them retire in the one slow cycle, which is exactly the
+    // sim's word-serial model.
     logic             dlv_valid_q;
     logic [LANES-1:0] dlv_serve_q;
     logic [SEL_W-1:0] dlv_bank_q;
@@ -737,31 +895,38 @@ module smem_unit #(
     logic [BANKS-1:0] dlv2_bank_oh_q;
     logic [ROW_W-1:0] dlv2_row_q;
     logic             dlv2_oob_q;
-    // The write side's two views of the duplicate-word winner: the all-XOR
-    // routing value that lands it on the elected bank, and the one-hot that
-    // makes its record the only valid one entering the network.
-    logic [SEL_W-1:0] dlv2_wxor_q;
-    logic [LANES-1:0] dlv2_win_oh_q;
+    // The write side's three views of the duplicate-word winner: the all-XOR
+    // routing value that lands it on the elected bank, the NETWORK POSITION
+    // one-hot that makes its record the only valid one entering the network,
+    // and the PHASE one-hot that tells the record build which lane to read the
+    // winner's data and row from.
+    logic [SEL_W-1:0]  dlv2_wxor_q;
+    logic [BANKS-1:0]  dlv2_win_pos_oh_q;
+    logic [PHASES-1:0] dlv2_win_ph_oh_q;
 
     // ---- the duplicate-word store winner, as a balanced tree ----------------
     // The highest-indexed served lane. Every lane served in a step addresses
     // the same location and only their data differs, and the functional model
     // applies a warp's stores in ASCENDING lane order, so the last write
-    // standing is the highest-indexed served lane.
+    // standing is the highest-indexed served lane. The tree spans ALL 32 lanes,
+    // not one phase's 16: a slow election is phase-agnostic, so the winner may
+    // sit in either half and its INDEX IS A LANE INDEX — LANE_W wide, not
+    // SEL_W. Narrowing it to the bank-select width would fold lanes 16..31 onto
+    // 0..15 and elect the wrong lane's data.
     //
     // The shape is load-bearing, not incidental: a linear 32-iteration sweep
     // over the mask does not make the period. This is a log-depth fold —
-    // 5 levels of {any, index} pairs, each level preferring its HIGH child —
-    // and it runs off rank 1's registered serve mask, a full cycle away from
+    // LANE_W levels of {any, index} pairs, each level preferring its HIGH child
+    // — and it runs off rank 1's registered serve mask, a full cycle away from
     // the election that produced it.
     localparam int WIN_NODES = 2*LANES - 1;
-    logic [WIN_NODES-2:0]       win_any;    // the root's `any` has no reader
-    logic [WIN_NODES*SEL_W-1:0] win_idx;
+    logic [WIN_NODES-2:0]        win_any;   // the root's `any` has no reader
+    logic [WIN_NODES*LANE_W-1:0] win_idx;
 
     genvar gv;
     genvar gn;
     generate
-    for (gv = 0; gv <= SEL_W; gv++) begin : g_win
+    for (gv = 0; gv <= LANE_W; gv++) begin : g_win
         // Level gv holds LANES >> gv nodes; the levels pack ascending into one
         // flat vector, so level gv starts at 2*LANES - (LANES >> (gv-1)).
         localparam int NODES = LANES >> gv;
@@ -772,13 +937,13 @@ module smem_unit #(
             if (gv == 0) begin : g_leaf
                 localparam int unsigned LEAF = gn;
                 assign win_any[BASE+gn] = dlv_serve_q[gn];
-                assign win_idx[(BASE+gn)*SEL_W +: SEL_W] = LEAF[SEL_W-1:0];
+                assign win_idx[(BASE+gn)*LANE_W +: LANE_W] = LEAF[LANE_W-1:0];
             end else begin : g_fold
-                assign win_idx[(BASE+gn)*SEL_W +: SEL_W] =
+                assign win_idx[(BASE+gn)*LANE_W +: LANE_W] =
                     win_any[PREV + 2*gn + 1]
-                        ? win_idx[(PREV + 2*gn + 1)*SEL_W +: SEL_W]
-                        : win_idx[(PREV + 2*gn)*SEL_W +: SEL_W];
-                if (gv < SEL_W) begin : g_any
+                        ? win_idx[(PREV + 2*gn + 1)*LANE_W +: LANE_W]
+                        : win_idx[(PREV + 2*gn)*LANE_W +: LANE_W];
+                if (gv < LANE_W) begin : g_any
                     assign win_any[BASE+gn] = win_any[PREV + 2*gn + 1] |
                                               win_any[PREV + 2*gn];
                 end
@@ -787,14 +952,34 @@ module smem_unit #(
     end
     endgenerate
 
-    logic [SEL_W-1:0] dlv_winner;
-    logic [LANES-1:0] dlv_win_oh;
-    assign dlv_winner = win_idx[(WIN_NODES-1)*SEL_W +: SEL_W];
+    logic [LANE_W-1:0] dlv_winner;
+    logic [LANES-1:0]  dlv_win_oh;
+    assign dlv_winner = win_idx[(WIN_NODES-1)*LANE_W +: LANE_W];
 
     always_comb begin
         dlv_win_oh             = '0;
         dlv_win_oh[dlv_winner] = 1'b1;
     end
+
+    // The winner's lane one-hot, split into the two coordinates the datapath
+    // actually uses. Both folds are exact because dlv_win_oh is one-hot: the
+    // position is the winner's lane modulo BANKS, the phase its lane divided by
+    // BANKS, and no other bit can contribute a one.
+    logic [BANKS-1:0]  dlv_win_pos_oh;
+    logic [PHASES-1:0] dlv_win_ph_oh;
+
+    generate
+    for (gb = 0; gb < BANKS; gb++) begin : g_win_pos
+        logic [PHASES-1:0] pos_col;
+        for (gp = 0; gp < PHASES; gp++) begin : g_win_pos_ph
+            assign pos_col[gp] = dlv_win_oh[gp*BANKS + gb];
+        end
+        assign dlv_win_pos_oh[gb] = |pos_col;
+    end
+    for (gp = 0; gp < PHASES; gp++) begin : g_win_ph
+        assign dlv_win_ph_oh[gp] = |dlv_win_oh[gp*BANKS +: BANKS];
+    end
+    endgenerate
 
     // =====================================================================
     // Bank array and its two port muxes
@@ -810,28 +995,45 @@ module smem_unit #(
     assign strm_row = strm_rd_addr[ROW_LSB +: ROW_W];
 
     // ---- read side ---------------------------------------------------------
-    // One shared row and a set of enables: a fast load reads its one row on
-    // every bank (the row-uniformity its fast verdict required) in its single
-    // service cycle; a slow load reads the elected bank alone in delivery
-    // RANK 2, off registers two cycles clear of the election; an out-of-range
-    // word enables nothing. The two issue windows cannot overlap — a fast
-    // access never arms the delivery ranks.
+    // One shared row and a set of enables: a fast load reads THE PHASE'S row on
+    // every bank (the per-phase row-uniformity its fast verdict required) on
+    // each of its service cycles, so consecutive phases may name different
+    // rows; a slow load reads the elected bank alone in delivery RANK 2, off
+    // registers two cycles clear of the election; an out-of-range word enables
+    // nothing. The two issue windows cannot overlap — a fast access never arms
+    // the delivery ranks.
     //
     // EVERY TERM ON THIS ENABLE IS A FLOP. The fast arm reads the pop-registered
-    // direction-and-fast bit and the one-cycle just_popped_q qualifier, never
-    // the residual fold; the slow arm reads rank 2 alone.
+    // direction-and-fast bit, the sidecar-registered per-phase row/range fields
+    // and the one-hot phase strobe — an AND-OR over registers, never the
+    // residual fold; the slow arm reads rank 2 alone.
     logic             fast_load_issue;
     logic             slow_load_issue;
     logic [BANKS-1:0] simt_rd_en;
     logic [ROW_W-1:0] simt_rd_row;
 
-    assign fast_load_issue = pend_fast_load_q && just_popped_q;
+    // The phase's row and range verdict, selected AND-OR style against the
+    // one-hot phase strobe. Off a fast access's service window the selection is
+    // don't-care: no enable is asserted and no capture strobe follows.
+    logic [ROW_W-1:0] fast_rd_row;
+    logic             fast_rd_oob;
+    always_comb begin
+        fast_rd_row = '0;
+        fast_rd_oob = 1'b0;
+        for (int p = 0; p < PHASES; p++) begin
+            fast_rd_row |= {ROW_W{pop_phase_q[p]}} &
+                           pend_ctrl_q.shared_row[p*ROW_W +: ROW_W];
+            fast_rd_oob |= pop_phase_q[p] & pend_ctrl_q.shared_oob[p];
+        end
+    end
+
+    assign fast_load_issue = pend_fast_load_q && fast_any_issue;
     assign slow_load_issue = dlv2_valid_q && pend_is_load_q;
     assign simt_rd_en =
-        fast_load_issue ? {BANKS{!pend_ctrl_q.shared_oob}}
+        fast_load_issue ? {BANKS{!fast_rd_oob}}
       : slow_load_issue ? (dlv2_bank_oh_q & {BANKS{!dlv2_oob_q}})
                         : '0;
-    assign simt_rd_row  = fast ? pend_ctrl_q.shared_row : dlv2_row_q;
+    assign simt_rd_row  = fast ? fast_rd_row : dlv2_row_q;
 
     // 2:1 selects, not arbiters: the two sources of each port are exclusive by
     // protocol (see the header). A streamer read spans all banks at one row.
@@ -840,9 +1042,11 @@ module smem_unit #(
 
     // ---- the read network --------------------------------------------------
     // Fed on capture cycles, one behind each bank access. A fast load uses
-    // the access's own controls, which deliver bank(l)'s word to lane l; a slow
-    // load forces every stage, which broadcasts the elected bank's word to all
-    // 32 lanes — the free merge that retires every same-word lane at once.
+    // the access's own controls, which deliver the word of the bank a phase's
+    // lane l addresses to network position l & (BANKS-1); a slow load forces
+    // every stage, which broadcasts the elected bank's word to every position —
+    // the free merge that retires every same-word lane at once, whichever phase
+    // it sits in.
     logic [STAGES-1:0]       rnet_mode;
     logic [STAGES-1:0]       rnet_value;
     logic [BANKS*WORD_W-1:0] rnet_out;
@@ -851,8 +1055,11 @@ module smem_unit #(
     assign rnet_mode  = fast ? pend_ctrl_q.mode  : {STAGES{1'b1}};
     assign rnet_value = fast ? pend_ctrl_q.value : cap_bank_q;
 
-    // ONE PIPE_MASK register row, after stage 2: five routed hops from the 32
-    // bank columns into the result slots is more than one period. The controls
+    // ONE PIPE_MASK register row: the routed hops from the bank columns into
+    // the result slots are more than one period. The cut sits after stage 1
+    // rather than at the midpoint because the front segment starts at the bank
+    // output registers with no input logic at all, so the extra stage belongs
+    // on the segment that ends in the result-slot gather enables. The controls
     // travel with their payload, so each captured step is routed by the bank
     // IT elected however many steps are in flight behind it. The routed word
     // lands one cycle after the bank presented it, and cap2_*_q below is the
@@ -862,7 +1069,7 @@ module smem_unit #(
         .STAGES   (STAGES),
         .MERGE    (1'b0),
         .VALID_BIT(0),
-        .PIPE_MASK(32'b00100)
+        .PIPE_MASK(RNET_PIPE_MASK)
     ) u_read_net (
         .clk       (clk),
         .in_data   (bank_rd_data_q),
@@ -872,48 +1079,78 @@ module smem_unit #(
     );
 
     // ---- the write network -------------------------------------------------
-    // Per-lane records: the lane's store word, the row it targets, and a valid
-    // bit that is what drops an inactive, unserved or out-of-range lane. A
-    // fast store uses the access's own controls (rows differ per lane and
-    // each bank takes its record's row) in its single service cycle; a slow
-    // store presents in delivery RANK 2, all-XOR with the registered value
-    // winner ^ elected bank — the s = l ^ b routing that lands the winning
-    // lane's record on the elected bank.
+    // One record per NETWORK POSITION: the store word of the lane presented at
+    // that position, the row it targets, and a valid bit that is what drops an
+    // inactive, unserved or out-of-range lane. A fast store uses the access's
+    // own controls (rows differ per lane and each bank takes its record's row)
+    // on each of its per-phase service cycles; a slow store presents once, in
+    // delivery RANK 2, all-XOR with the registered value winner ^ elected
+    // bank — the s = l ^ b routing that lands the winning lane's record on the
+    // elected bank, exact at position width because
+    // ((w & (BANKS-1)) ^ bank) == ((w ^ bank) & (BANKS-1)).
+    //
+    // THE PHASE MUX IS THE INPUT RANK. Position s carries lane p*BANKS + s for
+    // the phase p currently selected: pop_phase_q on a fast store, the winner's
+    // own phase on a slow one (the winner may sit in either half — see the
+    // winner tree above). It is one AND-OR rank ahead of the engine's 2:1
+    // select and therefore inside the segment the network's first cut bounds.
     //
     // ONLY THE WINNER'S RECORD IS VALID ON THE SLOW PATH. All-XOR is a
     // permutation, so every served lane would otherwise reach some bank with a
     // live record and every one of those banks would write. Presenting the
     // winner alone makes the delivered valid bit the whole write enable, which
-    // is what keeps a 32-column-spanning per-bank narrowing term off the bank
+    // is what keeps a column-spanning per-bank narrowing term off the bank
     // write-enable path — and what lets the network be pipelined at all, since
     // such a term would have to be delayed to match it.
     //
-    // A RECORD'S VALID BIT IS A PER-LANE TERM, NOT A FOLD. The fast arm reads
-    // the pop-registered direction-and-fast bit, the one-cycle just_popped_q
-    // qualifier and the lane's OWN residual bit, so the cone entering the
+    // A RECORD'S VALID BIT IS A PER-POSITION TERM, NOT A FOLD. The fast arm
+    // reads the pop-registered direction-and-fast bit, the one-hot phase strobe
+    // and the selected lane's OWN residual bit, so the cone entering the
     // network's first segment is flops plus the lane's range verdict.
     logic                    fast_store_issue;
     logic                    slow_store_issue;
-    logic [LANES*WREC_W-1:0] simt_wrec;
+    logic [BANKS*WREC_W-1:0] simt_wrec;
     logic [STAGES-1:0]       wnet_mode;
     logic [STAGES-1:0]       wnet_value;
-    logic [LANES*WREC_W-1:0] wnet_in;
+    logic [BANKS*WREC_W-1:0] wnet_in;
     logic [BANKS*WREC_W-1:0] wnet_out;
     logic                    eng_client;
 
-    assign fast_store_issue = pend_fast_store_q && just_popped_q;
+    assign fast_store_issue = pend_fast_store_q && fast_any_issue;
     assign slow_store_issue = dlv2_valid_q && !pend_is_load_q;
     assign eng_client       = ENG_WRITE_CLIENT && eng_cl_en;
 
+    // Which phase's lanes the records are built from, one-hot.
+    logic [PHASES-1:0] wrec_ph_oh;
+    assign wrec_ph_oh = fast ? pop_phase_q : dlv2_win_ph_oh_q;
+
     generate
-    for (gl = 0; gl < LANES; gl++) begin : g_wrec
-        assign simt_wrec[gl*WREC_W + WREC_DATA +: WORD_W] =
-            pend_st_q[gl*WORD_W +: WORD_W];
-        assign simt_wrec[gl*WREC_W + WREC_ROW +: ROW_W] =
-            pend_word_q[gl*WIDX_W + SEL_W +: ROW_W];
-        assign simt_wrec[gl*WREC_W + WREC_VALID] =
-            ((fast_store_issue && residual_q[gl]) ||
-             (slow_store_issue && dlv2_win_oh_q[gl])) && !lane_oob[gl];
+    for (gb = 0; gb < BANKS; gb++) begin : g_wrec
+        logic [WORD_W-1:0] sel_data;
+        logic [ROW_W-1:0]  sel_row;
+        logic              sel_res;
+        logic              sel_oob;
+
+        always_comb begin
+            sel_data = '0;
+            sel_row  = '0;
+            sel_res  = 1'b0;
+            sel_oob  = 1'b0;
+            for (int p = 0; p < PHASES; p++) begin
+                sel_data |= {WORD_W{wrec_ph_oh[p]}} &
+                            pend_st_q[(p*BANKS + gb)*WORD_W +: WORD_W];
+                sel_row  |= {ROW_W{wrec_ph_oh[p]}} &
+                            pend_word_q[(p*BANKS + gb)*WIDX_W + SEL_W +: ROW_W];
+                sel_res  |= wrec_ph_oh[p] & residual_q[p*BANKS + gb];
+                sel_oob  |= wrec_ph_oh[p] & lane_oob[p*BANKS + gb];
+            end
+        end
+
+        assign simt_wrec[gb*WREC_W + WREC_DATA +: WORD_W] = sel_data;
+        assign simt_wrec[gb*WREC_W + WREC_ROW  +: ROW_W]  = sel_row;
+        assign simt_wrec[gb*WREC_W + WREC_VALID] =
+            ((fast_store_issue && sel_res) ||
+             (slow_store_issue && dlv2_win_pos_oh_q[gb])) && !sel_oob;
     end
     endgenerate
 
@@ -928,16 +1165,17 @@ module smem_unit #(
     assign wnet_value = eng_client ? eng_cl_value
                                    : (fast ? pend_ctrl_q.value : dlv2_wxor_q);
 
-    // Two register rows, after stages 0 and 2: the input cone plus stage 0,
-    // then stages 1-2, then stages 3-4 and the fan-out route across the 32 bank
-    // columns. The controls travel with their payload, so the presenting cycle
-    // stays the access's own service cycle whatever is presented behind it.
+    // Two register rows, after stages 0 and 2: the phase mux plus the engine
+    // select plus stage 0, then stages 1-2, then stage 3 and the fan-out route
+    // across the bank columns. The controls travel with their payload, so the
+    // presenting cycle stays the access's own service cycle whatever is
+    // presented behind it.
     butterfly_net #(
         .WIDTH    (WREC_W),
         .STAGES   (STAGES),
         .MERGE    (1'b1),
         .VALID_BIT(WREC_VALID),
-        .PIPE_MASK(32'b00101)
+        .PIPE_MASK(WNET_PIPE_MASK)
     ) u_write_net (
         .clk       (clk),
         .in_data   (wnet_in),
@@ -1037,8 +1275,13 @@ module smem_unit #(
     // safe by construction: a successor cannot pop before the cycle after the
     // last landing, and its own earliest bank access is a cycle later still, so
     // it never overtakes a landing already in the pipe.
-    logic       simt_store_present;
-    logic [1:0] wr_pipe_q;
+    //
+    // Its width DERIVES from the write network's cut count, and its input
+    // pulses on EVERY presenting cycle — each of a fast store's phases and each
+    // slow rank 2 — so the shadow covers the last phase's landing without
+    // knowing how many phases there were.
+    logic                simt_store_present;
+    logic [WNET_LAT-1:0] wr_pipe_q;
     assign simt_store_present = fast_store_issue || slow_store_issue;
 
     // =====================================================================
@@ -1062,8 +1305,9 @@ module smem_unit #(
             dlv2_bank_oh_q <= '0;
             dlv2_row_q     <= '0;
             dlv2_oob_q     <= 1'b0;
-            dlv2_wxor_q    <= '0;
-            dlv2_win_oh_q  <= '0;
+            dlv2_wxor_q       <= '0;
+            dlv2_win_pos_oh_q <= '0;
+            dlv2_win_ph_oh_q  <= '0;
             cap_valid_q    <= 1'b0;
             cap_last_q     <= 1'b0;
             cap_serve_q    <= '0;
@@ -1072,7 +1316,7 @@ module smem_unit #(
             cap2_last_q    <= 1'b0;
             cap2_serve_q   <= '0;
             lw_valid_q     <= 1'b0;
-            just_popped_q  <= 1'b0;
+            pop_phase_q    <= '0;
             wr_pipe_q      <= '0;
             wb_valid_q     <= 1'b0;
         end else begin
@@ -1085,16 +1329,20 @@ module smem_unit #(
                 busy_q <= 1'b0;
             end
 
-            // The pop-cycle qualifier: high for exactly the cycle after a pop,
-            // which is a fast access's whole service window.
-            just_popped_q <= fifo_pop;
+            // The lane-phase sequencer: one-hot, launched by the pop, bit p
+            // high on phase p's service cycle. It shifts on every pop, so a
+            // slow access pulses it too — dead, because every consumer ANDs a
+            // pop-registered fast bit into it.
+            pop_phase_q <= pop_phase_d;
 
-            // Residual mask: seeded from the active mask, retired whole by a
-            // fast access's single cycle and one elected word at a time by a
-            // slow one's serve half.
+            // Residual mask: seeded from the active mask, retired whole at a
+            // fast access's LAST phase and one elected word at a time by a slow
+            // one's serve half. Holding it across the phases is what lets each
+            // phase's records read their own 16-lane slice of it; the other
+            // half's held bits are never read on that cycle.
             if (fifo_pop) begin
                 residual_q <= head_entry.active_mask;
-            end else if (fast_service) begin
+            end else if (fast && fast_last_phase) begin
                 residual_q <= '0;
             end else if (elect_serve) begin
                 residual_q <= residual_q & ~drain_serve;
@@ -1133,19 +1381,23 @@ module smem_unit #(
                 dlv2_bank_oh_q <= dlv_bank_oh_q;
                 dlv2_row_q     <= dlv_row_q;
                 dlv2_oob_q     <= dlv_oob_q;
-                dlv2_wxor_q    <= dlv_winner ^ dlv_bank_q;
-                dlv2_win_oh_q  <= dlv_win_oh;
+                // The winner's lane index truncated to the position width:
+                // (w & (BANKS-1)) ^ bank == (w ^ bank) & (BANKS-1), so the
+                // truncation is exact and the phase rides separately.
+                dlv2_wxor_q       <= dlv_winner[SEL_W-1:0] ^ dlv_bank_q;
+                dlv2_win_pos_oh_q <= dlv_win_pos_oh;
+                dlv2_win_ph_oh_q  <= dlv_win_ph_oh;
             end
 
             // Capture stage — one cycle behind each bank access. A fast
-            // access feeds it straight from its service cycle; a slow access
-            // from delivery rank 2. cap_bank_q carries the elected bank
-            // forward, because the read network's broadcast runs a cycle
-            // after the read it steers.
+            // access feeds it once per phase, naming only THAT phase's retired
+            // lanes; a slow access feeds it from delivery rank 2. cap_bank_q
+            // carries the elected bank forward, because the read network's
+            // broadcast runs a cycle after the read it steers.
             cap_valid_q <= fast_service || dlv2_valid_q;
             if (fast_service) begin
-                cap_last_q  <= 1'b1;
-                cap_serve_q <= residual_q;
+                cap_last_q  <= fast_last_phase;
+                cap_serve_q <= residual_q & phase_lane_mask;
                 cap_bank_q  <= '0;
             end else if (dlv2_valid_q) begin
                 cap_last_q  <= dlv2_last_q;
@@ -1165,7 +1417,7 @@ module smem_unit #(
 
             // The store landing shadow: one bit per cycle of the write
             // network's flight time.
-            wr_pipe_q <= {wr_pipe_q[0], simt_store_present};
+            wr_pipe_q <= {wr_pipe_q[WNET_LAT-2:0], simt_store_present};
 
             // Writeback buffer valid. drain_done cannot coincide with a take of
             // the same access's result — the take is strictly later.
@@ -1208,6 +1460,14 @@ module smem_unit #(
     // out-of-range lane's bank was never read; its slot is forced to zero
     // (spec §5.7's out-of-range read returns 0).
     //
+    // LANE i READS NETWORK POSITION i & (BANKS-1), whichever path served it. On
+    // a fast load that is the identity the routing was built on: the phase
+    // presenting lane i puts its word at position i & (BANKS-1), and the two
+    // phases strobe DISJOINT halves of cap2_serve_q on consecutive cycles, so
+    // the two writes never clash. On a slow load the network is all-FORCE and
+    // every position carries the one elected word, so the same index is right
+    // for a served lane in either half.
+    //
     // An access clears all 32 slots so an INACTIVE lane (§2.6) reads zero rather
     // than the previous access's value: inactive lanes never enter the residual
     // and are therefore never captured, and zero is what the functional model
@@ -1234,7 +1494,8 @@ module smem_unit #(
             for (int i = 0; i < LANES; i++) begin
                 if (cap2_serve_q[i]) begin
                     res_data_q[i*WORD_W +: WORD_W] <=
-                        lane_oob[i] ? '0 : rnet_out[i*WORD_W +: WORD_W];
+                        lane_oob[i] ? '0
+                                    : rnet_out[(i % BANKS)*WORD_W +: WORD_W];
                 end
             end
         end

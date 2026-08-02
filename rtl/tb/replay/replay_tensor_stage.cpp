@@ -250,6 +250,25 @@ int main(int argc, char** argv) {
                      "fit the built DUT\n";
         return 2;
     }
+    // The fill length the capture's geometry implies, spelled the way the sim
+    // does (compute_stage_fetch_cycles): a 256 B tile is
+    // ceil(tile_bytes / row_bytes) aligned bank-row reads under spec §4.6.1's
+    // operand rule, and every fill fetches BOTH tiles. It is the natural unit
+    // for the trailing window below -- an op's own SMEM traffic cannot outlast
+    // one fill plus a burst -- so the slack tracks the geometry instead of
+    // being a constant that happened to be generous at one bank count.
+    const uint32_t tile_bytes =
+        trace.config.array_dim * trace.config.array_dim;
+    const uint32_t fill_reads =
+        2u * ((tile_bytes + row_bytes - 1u) / row_bytes);
+    // A TMEMLD's burst is one whole TMEM row, TMEM_BANKS INT32 words, at
+    // `banks` words per aligned bank-row read (the sim's tmemld_burst_cycles).
+    const uint32_t burst_beats =
+        (static_cast<uint32_t>(gpu_sim::TMEM_BANKS) + banks - 1u) / banks;
+    // Everything an already-driven op can still put on the scratchpad port
+    // after the last op STARTS: at most one fill's worth of reads, plus a
+    // TMEMLD burst and the release behind it, with a few cycles of slack.
+    const uint64_t trailing_window = fill_reads + burst_beats + 8u;
 
     // ---- stimulus ----------------------------------------------------------
     //
@@ -320,7 +339,7 @@ int main(int argc, char** argv) {
     uint64_t smem_records = 0;
     for (const SmemEventRecord& record : trace.smem_events) {
         // Records past the slice this run replays describe ops it never drove.
-        if (record.cycle > last_op_start + 4 * row_bytes) continue;
+        if (record.cycle > last_op_start + trailing_window) continue;
         switch (record.kind) {
             case SmemEventKind::GRANT_REQUEST:
                 expect_request.insert(record.cycle);
@@ -354,7 +373,7 @@ int main(int argc, char** argv) {
     {
         bool owned = false;
         uint64_t cycle = trace.anchor_logical;
-        const uint64_t end = last_op_start + 4 * row_bytes + 8;
+        const uint64_t end = last_op_start + trailing_window + 8;
         for (; cycle <= end; cycle++) {
             owned_at[cycle] = owned;
             if (expect_acquire.count(cycle) != 0) owned = true;

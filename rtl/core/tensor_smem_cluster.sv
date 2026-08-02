@@ -108,8 +108,10 @@ module tensor_smem_cluster #(
     parameter int unsigned CMD_DEPTH   = tensor_pkg::TENSOR_FIFO_DEPTH,
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2.
     parameter int unsigned SLOTS       = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
-    // Admitted-but-not-started capacity (tensor_stage's sizing note).
-    parameter int unsigned ADMIT_DEPTH = 8
+    // Admitted-but-not-started capacity (tensor_stage's sizing note: it may not
+    // change a start cycle once it is at least FILL_READS + 2, which is 10 at
+    // the shipped geometry). Same default as tensor_core_cluster's.
+    parameter int unsigned ADMIT_DEPTH = 12
 ) (
     input  logic                                      clk,
     input  logic                                      rst_n,

@@ -148,8 +148,14 @@ using rtl_replay::Tile8;
 // sim's (gpu_sim types.h / SimConfig defaults), which is what lets a single
 // stimulus drive both sides.
 constexpr unsigned DIM = gpu_sim::TENSOR_ARRAY_DIM;              // 16
-constexpr unsigned BANKS = gpu_sim::TMEM_BANKS;                  // 32
-constexpr uint32_t ROW_BYTES = BANKS * 4u;                       // 128
+// The scratchpad's bank count and TMEM's column count are DIFFERENT numbers,
+// and only TMEM's is gpu_sim::TMEM_BANKS. A bank row is SMEM_BANKS words
+// (tensor_pkg::SMEM_BANKS, the sim's SimConfig::shared_mem_banks default); a
+// TMEM row is TMEM_COLS INT32 accumulators, which is what makes a TMEMLD
+// burst TMEM_COLS / SMEM_BANKS bank rows rather than one.
+constexpr unsigned SMEM_BANKS = 16;
+constexpr unsigned TMEM_COLS = gpu_sim::TMEM_BANKS;              // 32
+constexpr uint32_t ROW_BYTES = SMEM_BANKS * 4u;                  // 64
 constexpr uint32_t TILE_BYTES = DIM * DIM;                       // 256
 constexpr uint32_t TMEM_ROWS = 512;
 constexpr uint32_t FIFO_DEPTH = 128;
@@ -168,13 +174,22 @@ constexpr uint64_t MOVE_LAT = 1;
 constexpr uint64_t RD_LEAD = 3;
 // Every fill fetches both tiles: 2 * (tile bytes / bank-row bytes) aligned
 // bank-row reads, always.
-constexpr uint64_t FILL_READS = 2ull * (TILE_BYTES / ROW_BYTES);        // 4
+constexpr uint64_t FILL_READS = 2ull * (TILE_BYTES / ROW_BYTES);        // 8
+// A TMEMLD's burst: one TMEM row is TMEM_COLS INT32 words and one bank-row read
+// delivers SMEM_BANKS of them (spec §2.2.1), so the move reads this many
+// aligned bank rows on consecutive cycles from its start.
+constexpr uint64_t BURST_BEATS = TMEM_COLS / SMEM_BANKS;                // 2
 // tensor_mem's overwrite port is depth 1: a row driven at X is PRESENTED at
-// X+1, and the drive lands on the sequencer's completion cycle C, so a move's
-// row write -- and its completion pulse with it -- is at C + 1 = S + 2
-// (tensor_drain.sv, "THE MOVE WRITE PATH").
+// X+1, and the drive lands on the move's chain point, so the row write -- and
+// the completion pulse with it -- trails the chain point by one cycle for
+// both move classes (tensor_drain.sv, "THE MOVE WRITE PATH").
 constexpr uint64_t OVW_PORT_DEPTH = 1;
+// A move's CHAIN POINT is S + MOVE_LAT for a TMEMZ, which reads no scratchpad,
+// and S + BURST_BEATS for a TMEMLD, whose SMEM window is its whole burst; the
+// overwrite write -- and the completion pulse with it -- lands one cycle later
+// in both cases.
 constexpr uint64_t MOVE_COMPLETION_OFFSET = MOVE_LAT + OVW_PORT_DEPTH;
+constexpr uint64_t TMEMLD_COMPLETION_OFFSET = BURST_BEATS + OVW_PORT_DEPTH;
 constexpr uint64_t PARITY_LOOKAHEAD = 2;
 constexpr int RD_LATENCY = 2;
 constexpr uint64_t PUSHES_MODULUS = 1ull << 9;
@@ -208,12 +223,16 @@ uint64_t pack_cmd(uint32_t op, uint32_t warp, uint32_t row, bool hi,
            static_cast<uint64_t>(b_base & 0x7FFFu);
 }
 
+// A TMEM row (TMEM_COLS accumulators) and one scratchpad bank row
+// (SMEM_BANKS words) are different shapes; keeping them as distinct types is
+// what keeps the burst arithmetic honest.
 using Row32 = std::array<uint32_t, gpu_sim::TMEM_BANKS>;
+using SmemRow = std::array<uint32_t, SMEM_BANKS>;
 
 std::string hex_row(const Row32& row) {
     std::ostringstream out;
     out << std::hex;
-    for (unsigned c = 0; c < BANKS; c++) {
+    for (unsigned c = 0; c < TMEM_COLS; c++) {
         out << (c == 0 ? "" : ",") << row[c];
     }
     return out.str();
@@ -274,9 +293,9 @@ void apply_to_oracle(gpu_sim::FunctionalTensorMemory& tmem, const Op& op) {
 // same addresses, so the two agree by construction rather than by a side
 // channel.
 // ---------------------------------------------------------------------------
-Row32 smem_row(uint32_t seed, uint32_t address) {
-    Row32 row{};
-    for (unsigned w = 0; w < BANKS; w++) {
+SmemRow smem_row(uint32_t seed, uint32_t address) {
+    SmemRow row{};
+    for (unsigned w = 0; w < SMEM_BANKS; w++) {
         uint32_t word = 0;
         for (unsigned b = 0; b < 4; b++) {
             word |= static_cast<uint32_t>(
@@ -294,7 +313,7 @@ Row32 smem_row(uint32_t seed, uint32_t address) {
 class SimCluster {
 public:
     explicit SimCluster()
-        : unit_(DIM, FIFO_DEPTH, stats_, BANKS, /*stage_pair_slots=*/2,
+        : unit_(DIM, FIFO_DEPTH, stats_, SMEM_BANKS, /*stage_pair_slots=*/2,
                 MAC_PIPE, RMW_PIPE) {}
 
     // Committed queue occupancy, read at the phase a dispatcher reads it: the
@@ -347,7 +366,7 @@ struct Inputs {
     uint64_t disp_cmd = 0;
     bool rd_valid = false;
     uint32_t rd_row = 0;
-    Row32 smem_data{};
+    SmemRow smem_data{};
 };
 
 void drive_cluster(Vtensor_core_cluster& dut, const Inputs& in) {
@@ -357,7 +376,7 @@ void drive_cluster(Vtensor_core_cluster& dut, const Inputs& in) {
     dut.rd_row_q = static_cast<uint16_t>(in.rd_row & 0xFFFu);
     dut.zero_start = 0;
     dut.smem_port_busy_q = 0;
-    for (unsigned w = 0; w < BANKS; w++) dut.smem_rd_data_q[w] = in.smem_data[w];
+    for (unsigned w = 0; w < SMEM_BANKS; w++) dut.smem_rd_data_q[w] = in.smem_data[w];
 }
 
 struct Scenario {
@@ -800,7 +819,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
             return result;
         }
         Row32 got{};
-        for (unsigned c = 0; c < BANKS; c++) got[c] = dut.rd_data_q[c];
+        for (unsigned c = 0; c < TMEM_COLS; c++) got[c] = dut.rd_data_q[c];
         const Row32 want = oracle.read_row(row);
         if (got != want) {
             result.divergence =
@@ -975,29 +994,41 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
     }
 
     // ---- a move's own completion offset ------------------------------------
-    // A lone TMEMLD. Its burst read is its start cycle S -- the only scratchpad
-    // access in the run -- and its TMEM row write is presented at
-    // S + MOVE_LAT + OVW_PORT_DEPTH, with the completion firing there.
+    // A lone TMEMLD. Its burst is BURST_BEATS reads at consecutive bank rows
+    // from its start cycle S -- the only scratchpad accesses in the run -- and
+    // its TMEM row write is presented at S + BURST_BEATS + OVW_PORT_DEPTH, with
+    // the completion firing there.
     {
         const std::vector<Op> ops{
             make_move(OpKind::TMEMLD, 3, 0x11, 0x0200, 1, seed)};
         const ProbeResult run = probe(ops, 4 * TMMA_LAT, seed);
-        if (run.read_cycles.size() != 1) {
-            return fail("lone TMEMLD scratchpad reads (one burst)", "1",
+        if (run.read_cycles.size() != BURST_BEATS) {
+            return fail("lone TMEMLD scratchpad reads (one burst)",
+                        std::to_string(BURST_BEATS),
                         std::to_string(run.read_cycles.size()));
         }
-        if (run.read_addrs[0] != 0x0200) {
-            return fail("TMEMLD burst address", "0x200",
-                        std::to_string(run.read_addrs[0]));
+        for (uint64_t k = 0; k < BURST_BEATS; k++) {
+            const uint32_t want = 0x0200u + static_cast<uint32_t>(k) *
+                                                static_cast<uint32_t>(ROW_BYTES);
+            if (run.read_addrs[static_cast<size_t>(k)] != want) {
+                return fail("TMEMLD burst address", std::to_string(want),
+                            std::to_string(
+                                run.read_addrs[static_cast<size_t>(k)]));
+            }
+            if (run.read_cycles[static_cast<size_t>(k)] !=
+                run.read_cycles[0] + k) {
+                return fail("TMEMLD burst beat spacing", "consecutive cycles",
+                            "a gap");
+            }
         }
         if (run.completions.size() != 1) {
             return fail("lone TMEMLD completions", "1",
                         std::to_string(run.completions.size()));
         }
         report.move_offset = run.completions[0].first - run.read_cycles[0];
-        if (report.move_offset != MOVE_COMPLETION_OFFSET) {
-            return fail("TMEMLD completion offset from its burst cycle",
-                        std::to_string(MOVE_COMPLETION_OFFSET),
+        if (report.move_offset != TMEMLD_COMPLETION_OFFSET) {
+            return fail("TMEMLD completion offset from its first burst cycle",
+                        std::to_string(TMEMLD_COMPLETION_OFFSET),
                         std::to_string(report.move_offset));
         }
     }
@@ -1014,12 +1045,14 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
     // therefore moves from S0 + DIM + TMMA_LAT to C + MOVE_LAT + TMMA_LAT:
     //     TMMA_LAT + MOVE_LAT - DIM = 55 + 1 - 16 = 40.
     //
-    // TMEMLD. It starts at the first tile's C too, but its burst may not overlap
-    // a fill, so the tile behind it cannot even DECIDE its fill until the burst
-    // cycle has passed: F = C + 1. That fill is resident at F + FILL_READS + 1,
-    // and a residency-bound start lands exactly there. So the last completion
-    // moves to C + 1 + FILL_READS + 1 + TMMA_LAT:
-    //     TMMA_LAT + FILL_READS + 2 - DIM = 55 + 4 + 2 - 16 = 45.
+    // TMEMLD. It starts at the first tile's C too, but no beat of its burst may
+    // overlap a fill, so the tile behind it cannot even DECIDE its fill until
+    // the burst's LAST read has passed: F = C + BURST_BEATS. That fill is
+    // resident at F + FILL_READS + 1, and a residency-bound start lands exactly
+    // there. So the last completion moves to
+    // C + BURST_BEATS + FILL_READS + 1 + TMMA_LAT:
+    //     TMMA_LAT + BURST_BEATS + FILL_READS + 1 - DIM
+    //     = 55 + 2 + 8 + 1 - 16 = 50.
     // Equivalently, and this is the form the sequencer's header derives it in,
     // the lookahead asserts from read index max(FILL_READS - RD_LEAD, 0) and the
     // start is RD_LEAD after that -- the same cycle whenever the clamp is
@@ -1051,7 +1084,7 @@ ProbeReport probe_schedule_invariants(uint32_t seed) {
         const uint64_t lead_index =
             FILL_READS > RD_LEAD ? FILL_READS - RD_LEAD : 0;
         const uint64_t want_tmemld =
-            TMMA_LAT + 1 + lead_index + RD_LEAD + 1 - DIM;
+            TMMA_LAT + BURST_BEATS + lead_index + RD_LEAD + 1 - DIM;
         if (report.tmemz_bubble != want_tmemz) {
             return fail("TMEMZ interleave bubble", std::to_string(want_tmemz),
                         std::to_string(report.tmemz_bubble));

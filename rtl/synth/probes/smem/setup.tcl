@@ -1,7 +1,9 @@
-# Quartus project setup for the smem_unit scratchpad fit probes (P13a/P13b).
+# Quartus project setup for the smem_unit scratchpad fit probes (P14a/P14b —
+# the 16-bank phased scratchpad; the retired 32-bank campaign's reports live
+# under results/rtl-smem-p13*).
 # Usage (on the worker, inside the job dir): quartus_sh -t setup.tcl <a|b>
-#   a: ENG_WRITE_CLIENT = 0 (dedicated engine write ports), rev smem_p13a
-#   b: ENG_WRITE_CLIENT = 1 (engine as a write-network client), rev smem_p13b
+#   a: ENG_WRITE_CLIENT = 0 (dedicated engine write ports), rev smem_n16a
+#   b: ENG_WRITE_CLIENT = 1 (engine as a write-network client), rev smem_n16b
 # Sources are rsync'd flat into the job dir; the file set is hand-synced to
 # rtl/synth_probe_smem.f (packages first) until the generator lands.
 set variant [lindex $quartus(args) 0]
@@ -13,7 +15,7 @@ if {$variant eq "a"} {
     puts "ERROR: pass the probe variant (quartus_sh -t setup.tcl a|b)"
     exit 1
 }
-set rev smem_p13$variant
+set rev smem_n16$variant
 project_new $rev -overwrite
 set_global_assignment -name FAMILY "Cyclone V"
 set_global_assignment -name DEVICE 5CSEBA6U23I7

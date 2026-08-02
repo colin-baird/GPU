@@ -1,22 +1,23 @@
 // smem_route_detect — the scratchpad's routability detector (spec §5.7). Purely
 // combinational: given a warp access's active mask and its 32 lane word
 // indices, it decides whether the lane->bank mapping is realizable by the
-// butterfly networks in ONE bank cycle, and emits the network controls that
-// realize it.
+// butterfly networks in ONE bank cycle PER LANE PHASE, and emits the network
+// controls that realize it.
 //
 // Sim mirror: smem_fixed_mapping_fast_path() (sim
 // timing/shared_memory_unit.cpp) is the single source of truth for the
 // VERDICT this module must reproduce bit for bit — same full 30-bit word
-// indices, same active-lane-only folds. The sim computes the verdict to charge
-// an occupancy; this module also produces the routing that earns it.
+// indices, same active-lane-only folds, same per-phase row rule. The sim
+// computes the verdict to charge an occupancy; this module also produces the
+// routing that earns it.
 //
 // ---------------------------------------------------------------------
 // THE FAMILY, PER BIT
 //
 // The networks realize one control pair per bank-index bit k: either XOR with
-// a shared constant, or force to a shared constant. Writing t(l) = bank(l) ^ l
-// for the XOR control a lane would need, bit k is realizable iff, over the
-// ACTIVE lanes,
+// a shared constant, or force to a shared constant. Writing
+// t(l) = bank(l) ^ (l & (BANKS-1)) for the XOR control a lane would need, bit
+// k is realizable iff, over the ACTIVE lanes,
 //
 //   all lanes agree on t(l)[k]      (an XOR stage carries them all), OR
 //   all lanes agree on bank(l)[k]   (a force stage carries them all).
@@ -26,6 +27,11 @@
 // has it set AND some active lane has it clear — the two-sided OR below, which
 // costs two 32-input reductions per bit and no pairwise compare at all.
 //
+// THESE FOLDS RUN OVER EVERY ACTIVE LANE, NOT PER PHASE. The controls are
+// shared across the access's phases (spec §5.7: one detector verdict per
+// access, applied on every service cycle), so a bit disagreeing across a phase
+// boundary is just as unrealizable as one disagreeing inside a phase.
+//
 // XOR IS PREFERRED WHEN BOTH FAMILIES WOULD WORK: mode[k] is set only where t
 // disagrees. The choice is canonical rather than free — it is what makes a
 // bijective mapping route with no force stages, and therefore what makes the
@@ -34,25 +40,29 @@
 // ---------------------------------------------------------------------
 // THE TWO DIRECTIONS ARE NOT SYMMETRIC
 //
-// LOADS additionally need ONE shared row: the read side drives a single row
-// address broadcast to all banks, so every active lane must lie in the same
-// bank row. The comparison is on the FULL 25 bits above the bank field, the
+// LOADS additionally need ONE shared row PER PHASE: the read side drives a
+// single row address broadcast to all banks on each service cycle, so every
+// active lane of a phase must lie in the same bank row — and a phase's row may
+// differ freely from its neighbour's, because the next cycle drives the next
+// phase's. The comparison is on the FULL bits above the bank field, the
 // out-of-scratchpad bits included, so an access straddling the scratchpad's
-// end is not mistaken for a row-uniform one. Row uniformity plus routability
-// gives bank-conflict degree 1 for free.
+// end is not mistaken for a row-uniform one. Per-phase row uniformity plus
+// routability gives every phase bank-conflict degree 1 for free.
 //
 // STORES carry a row per lane in the write network's record, so rows are free
 // when the mapping is bijective. A store is fast iff
 //
-//   t agrees on EVERY bit (all-XOR, hence bijective: no bank hosts two lanes,
-//                          and each takes its own record's row), OR
-//   the load condition (routable and row-uniform: colliding lanes share the
-//                       one row, and the merge picks the winner).
+//   t agrees on EVERY bit (all-XOR, hence bijective WITHIN a phase: two lanes
+//                          share a bank iff their indices are congruent mod
+//                          BANKS, i.e. iff they sit in different phases, and
+//                          each takes its own record's row), OR
+//   the load condition (routable and per-phase row-uniform: colliding lanes
+//                       share the one row, and the merge picks the winner).
 //
-// Both arms are degree 1 by construction. A force-bit mapping with per-lane
-// rows takes the word-serial path whether or not its degree happens to be 1 —
-// the narrowing that removes the collision-group row compare from this cone
-// entirely.
+// Both arms are degree 1 per phase by construction. A force-bit mapping with
+// per-lane rows takes the word-serial path whether or not its degree happens
+// to be 1 — the narrowing that removes the collision-group row compare from
+// this cone entirely.
 //
 // ---------------------------------------------------------------------
 // THE CONTROL VALUES ARE AND-ORs, NOT MUXES. Where a fast verdict holds, the
@@ -61,8 +71,15 @@
 // reduction per bit, with no leader selection and no 32:1 mux. Where the
 // verdict does not hold the values are don't-care, which is what makes that
 // legal: the consumer takes the word-serial path and never applies them.
-// shared_row and shared_oob follow the same rule against the row-uniformity
-// fold.
+// shared_row and shared_oob follow the same rule against each phase's own
+// row-uniformity fold, over that phase's active lanes alone.
+//
+// AN EMPTY PHASE IS VACUOUSLY UNIFORM, matching the sim's per-phase fold,
+// which simply never seeds a phase no active lane occupies: its disagreement
+// mask is zero, and its shared_row / shared_oob read zero. The consumer still
+// spends the phase's service cycle on it — a harmless row-0 broadcast read
+// with no capture strobes, or a store cycle presenting no valid record — so
+// the occupancy stays PHASES cycles whatever the mask looks like.
 //
 // Inactive lanes (§2.6) are excluded from every fold, so a partial mask never
 // sees a stale lane's address. An access with a zero mask is an unguarded
@@ -84,11 +101,13 @@ module smem_route_detect (
 );
 
     localparam int LANES  = smem_pkg::LANES;         // 32
+    localparam int BANKS  = smem_pkg::BANKS;         // 16
+    localparam int PHASES = smem_pkg::PHASES;        // 2
     localparam int WIDX_W = smem_pkg::WORD_IDX_W;    // 30
-    localparam int SEL_W  = smem_pkg::BANK_SEL_W;    // 5
-    localparam int ROW_W  = smem_pkg::BANK_ROW_W;    // 8
+    localparam int SEL_W  = smem_pkg::BANK_SEL_W;    // 4
+    localparam int ROW_W  = smem_pkg::BANK_ROW_W;    // 9
     // The word above its bank field: row bits plus the out-of-scratchpad bits.
-    localparam int HI_W   = WIDX_W - SEL_W;          // 25
+    localparam int HI_W   = WIDX_W - SEL_W;          // 26
     // Word-index split at the scratchpad boundary (one home: smem_pkg, next
     // to OOB_BYTES).
     localparam int WORD_IN_W  = smem_pkg::WORD_IN_W;   // 13
@@ -102,16 +121,25 @@ module smem_route_detect (
     logic [LANES-1:0] hi_col   [HI_W];
     logic [LANES-1:0] lane_oob;
 
+    // The active mask, narrowed to one phase: lane l belongs to phase
+    // l / BANKS, a hardwired partition of the lane index. Every per-phase fold
+    // below is the shared fold with this in place of `active`, so a phase's
+    // verdict never sees another phase's lanes.
+    logic [LANES-1:0] active_ph [PHASES];
+
     // genvars declared outside the loop headers: Quartus Lite rejects the
     // inline form (multi-frontend subset rule).
     genvar gl;
     genvar gk;
+    genvar gp;
     generate
     for (gk = 0; gk < SEL_W; gk++) begin : g_bank_bit
         for (gl = 0; gl < LANES; gl++) begin : g_bank_lane
             // Bit gk of this lane's own index, a hardwired constant: t(l)'s
             // bit is the bank bit with that constant XORed in, so the "XOR
-            // control the lane would need" costs an inverter at most.
+            // control the lane would need" costs an inverter at most. Only
+            // bits below SEL_W are read, which is exactly the sim's
+            // t = bank ^ (l & bank_mask).
             localparam int LANE_ID_BIT = (gl >> gk) & 1;
             assign bank_col[gk][gl] = lane_word[gl*WIDX_W + gk];
             assign t_col[gk][gl]    = (LANE_ID_BIT != 0)
@@ -128,34 +156,51 @@ module smem_route_detect (
         assign lane_oob[gl] =
             (lane_word[gl*WIDX_W + WORD_IN_W +: WORD_OOB_W] != '0);
     end
+    for (gp = 0; gp < PHASES; gp++) begin : g_active_ph
+        for (gl = 0; gl < LANES; gl++) begin : g_active_lane
+            assign active_ph[gp][gl] = ((gl / BANKS) == gp) ? active[gl] : 1'b0;
+        end
+    end
     endgenerate
 
     // ---- the per-bit disagreement folds -------------------------------------
+    // t / bank are shared-control questions and fold over the whole mask; the
+    // row question is per phase and folds over that phase's lanes alone.
     logic [SEL_W-1:0] t_dis;
     logic [SEL_W-1:0] bank_dis;
-    logic [HI_W-1:0]  hi_dis;
+    logic [HI_W-1:0]  hi_dis [PHASES];
 
     generate
-    for (gk = 0; gk < SEL_W; gk++) begin : g_dis5
+    for (gk = 0; gk < SEL_W; gk++) begin : g_dis_sel
         assign t_dis[gk]    = (|(active & t_col[gk]))
                            && (|(active & ~t_col[gk]));
         assign bank_dis[gk] = (|(active & bank_col[gk]))
                            && (|(active & ~bank_col[gk]));
     end
-    for (gk = 0; gk < HI_W; gk++) begin : g_dis25
-        assign hi_dis[gk] = (|(active & hi_col[gk]))
-                         && (|(active & ~hi_col[gk]));
+    for (gp = 0; gp < PHASES; gp++) begin : g_dis_phase
+        for (gk = 0; gk < HI_W; gk++) begin : g_dis_hi
+            assign hi_dis[gp][gk] = (|(active_ph[gp] & hi_col[gk]))
+                                 && (|(active_ph[gp] & ~hi_col[gk]));
+        end
     end
     endgenerate
 
     logic routable;
-    logic hi_uniform;
-    assign routable   = ((t_dis & bank_dis) == '0);
-    assign hi_uniform = (hi_dis == '0);
+    logic phase_row_uniform;
+    assign routable = ((t_dis & bank_dis) == '0);
+
+    // A JOINT condition over all phases: every phase must be uniform for the
+    // read side to serve the access one shared row at a time.
+    always_comb begin
+        phase_row_uniform = 1'b1;
+        for (int p = 0; p < PHASES; p++) begin
+            phase_row_uniform &= (hi_dis[p] == '0);
+        end
+    end
 
     // ---- the verdict --------------------------------------------------------
-    assign verdict.fast_load  = routable && hi_uniform;
-    assign verdict.fast_store = (t_dis == '0) || (routable && hi_uniform);
+    assign verdict.fast_load  = routable && phase_row_uniform;
+    assign verdict.fast_store = (t_dis == '0) || (routable && phase_row_uniform);
 
     generate
     for (gk = 0; gk < SEL_W; gk++) begin : g_ctrl
@@ -163,11 +208,13 @@ module smem_route_detect (
         assign verdict.value[gk] = t_dis[gk] ? (|(active & bank_col[gk]))
                                              : (|(active & t_col[gk]));
     end
-    for (gk = 0; gk < ROW_W; gk++) begin : g_shared_row
-        assign verdict.shared_row[gk] = |(active & hi_col[gk]);
+    for (gp = 0; gp < PHASES; gp++) begin : g_shared
+        for (gk = 0; gk < ROW_W; gk++) begin : g_shared_row
+            assign verdict.shared_row[gp*ROW_W + gk] =
+                |(active_ph[gp] & hi_col[gk]);
+        end
+        assign verdict.shared_oob[gp] = |(active_ph[gp] & lane_oob);
     end
     endgenerate
-
-    assign verdict.shared_oob = |(active & lane_oob);
 
 endmodule

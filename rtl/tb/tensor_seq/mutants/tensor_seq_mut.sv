@@ -198,6 +198,12 @@ module tensor_seq_mut #(
 `endif
     localparam int L_TMMA  = tensor_pkg::TENSOR_TMMA_LAT;
 
+    // A TMEMLD's SMEM window is its whole burst, so its chain point sits
+    // LD_LAG cycles past a TMEMZ's: C = S + BURST against S + TENSOR_MOVE_LAT.
+    // Every TMEMLD-specific term below is that one constant.
+    localparam int BURST   = tensor_pkg::TENSOR_TMEMLD_BURST;
+    localparam int LD_LAG  = BURST - tensor_pkg::TENSOR_MOVE_LAT;
+
     // Both countdowns are loaded on a TMMA commit at cycle X, from which
     // S = X + RD_LEAD, and they are read from X + 1 onward. The cadence bound
     // S + DIM is then DIM + RD_LEAD - 1 cycles away and the completion bound
@@ -227,6 +233,7 @@ module tensor_seq_mut #(
     localparam logic [COMP_W-1:0] COMP_ONE  = {{(COMP_W-1){1'b0}}, 1'b1};
     localparam logic [COMP_W-1:0] COMP_LOAD = COMP_LOAD_I[COMP_W-1:0];
     localparam logic [COMP_W-1:0] COMP_LEAD = RD_LEAD[COMP_W-1:0];
+    localparam logic [COMP_W-1:0] COMP_LDLAG = LD_LAG[COMP_W-1:0];
     localparam logic [ROW_W-1:0]  ROW_ONE   = {{(ROW_W-1){1'b0}}, 1'b1};
     localparam logic [ROW_W-1:0]  ROW_LAST  = ROW_LAST_I[ROW_W-1:0];
 
@@ -320,20 +327,30 @@ module tensor_seq_mut #(
                 cad_cnt_q   <= CAD_LOAD;
                 comp_cnt_q  <= COMP_LOAD;
             end else if (move_commit) begin
-                // S = now + r and C = S + TENSOR_MOVE_LAT, where r is this
-                // cycle's comp_cnt_q — so the new bound is one cycle past the
-                // old one and the countdown simply HOLDS, then resumes its
-                // ordinary decrement. At r = 0 (the clamped commit) that is
-                // C = now + 1, the successor unblocked immediately.
+                // S = now + r, where r is this cycle's comp_cnt_q, and the new
+                // bound is this move's CHAIN POINT: S + TENSOR_MOVE_LAT for a
+                // TMEMZ — one cycle past the old bound, so the countdown simply
+                // HOLDS and then resumes its ordinary decrement — and
+                // LD_LAG cycles beyond that for a TMEMLD, whose SMEM window is
+                // its whole burst. A TMEMLD commits only at r = 0, so the sum
+                // below is exactly LD_LAG for it and cannot overflow.
+`ifdef MUT_MOVE_COMP_DECREMENT
                 prev_tmma_q <= 1'b0;
                 cad_cnt_q   <= '0;
-`ifdef MUT_MOVE_COMP_DECREMENT
                 if (comp_cnt_q != '0) begin
                     comp_cnt_q <= comp_cnt_q - COMP_ONE;
                 end
 `elsif MUT_MOVE_CHAIN_AT_S2
+                prev_tmma_q <= 1'b0;
+                cad_cnt_q   <= '0;
                 comp_cnt_q <= comp_cnt_q + COMP_ONE;
+`else
+                prev_tmma_q <= 1'b0;
+                cad_cnt_q   <= '0;
 `endif
+                if (cand_tmemld) begin
+                    comp_cnt_q <= comp_cnt_q + COMP_LDLAG;
+                end
             end else begin
                 if (cad_cnt_q != '0) begin
                     cad_cnt_q <= cad_cnt_q - CAD_ONE;
@@ -363,9 +380,11 @@ module tensor_seq_mut #(
     logic [ROW_W-1:0]  w_beat_q;
     logic [SLOT_W-1:0] w_slot_q;
 
-    logic              a_start_q;
 `ifdef MUT_ACT_OFFSET_TWO
+    logic              a_start_q;
     logic              a_start_d2_q;
+`else
+    logic              a_start_q;
 `endif
     logic              a_run_q;
     logic [ROW_W-1:0]  a_beat_q;
@@ -375,16 +394,20 @@ module tensor_seq_mut #(
         if (!rst_n) begin
             w_run_q   <= 1'b0;
             w_beat_q  <= '0;
-            a_start_q <= 1'b0;
 `ifdef MUT_ACT_OFFSET_TWO
+            a_start_q <= 1'b0;
             a_start_d2_q <= 1'b0;
+`else
+            a_start_q <= 1'b0;
 `endif
             a_run_q   <= 1'b0;
             a_beat_q  <= '0;
         end else if (tick_en) begin
-            a_start_q <= tmma_commit;
 `ifdef MUT_ACT_OFFSET_TWO
+            a_start_q <= tmma_commit;
             a_start_d2_q <= a_start_q;
+`else
+            a_start_q <= tmma_commit;
 `endif
 
             if (tmma_commit) begin
@@ -453,13 +476,16 @@ module tensor_seq_mut #(
     assign desc_push = tmma_commit || move_commit;
 `endif
 
-    // Completion arming for the move classes. A move committed at X with
-    // residual lead r completes at X + r + 1, so its ARM cycle — the cycle
-    // whose edge sets desc_done_q — is X + r. r = 0 arms combinationally off
-    // the commit; r >= 1 rides a shift register RD_LEAD deep, entered at bit
-    // r-1 so it reaches bit 0 exactly r cycles later. Overlapping moves are
-    // safe: two arms would mean two equal completion cycles, and completions
-    // are strictly ordered.
+    // Chain-point arming for the move classes. A TMEMZ committed at X with
+    // residual lead r reaches its chain point at X + r + 1, so its ARM cycle —
+    // the cycle whose edge sets desc_done_q — is X + r. r = 0 arms
+    // combinationally off the commit; r >= 1 rides a shift register RD_LEAD
+    // deep, entered at bit r-1 so it reaches bit 0 exactly r cycles later.
+    // Overlapping moves are safe: two arms would mean two equal chain points,
+    // and the schedule is strictly ordered.
+    //
+    // Only a TMEMZ can inject here: the injection compares against a NON-ZERO
+    // comp_cnt_q, and a TMEMLD commits only at zero.
     logic [RD_LEAD-1:0] done_pipe_q;
     logic [RD_LEAD-1:0] done_inject;
 
@@ -476,11 +502,43 @@ module tensor_seq_mut #(
     end
     endgenerate
 
+    // A TMEMLD arms LD_LAG cycles later than a TMEMZ would, because its chain
+    // point waits on the LAST beat of its burst. That delay rides a chain of
+    // its OWN rather than done_pipe_q, which is also the start-cursor gap
+    // (below) and must stay clear of the burst window — a gap asserted there
+    // would suppress the streamer's request mid-burst.
+    logic ld_commit;
+    logic ld_arm;
+    assign ld_commit = move_commit && cand_tmemld;
+
+    generate
+    if (LD_LAG > 0) begin : g_ld_lag
+        logic [LD_LAG-1:0] ld_lag_q;
+        always_ff @(posedge clk) begin
+            if (!rst_n) begin
+                ld_lag_q <= '0;
+            end else if (tick_en) begin
+                ld_lag_q[0] <= ld_commit;
+                for (int unsigned i = 1; i < LD_LAG; i++) begin
+                    ld_lag_q[i] <= ld_lag_q[i-1];
+                end
+            end
+        end
+        assign ld_arm = ld_lag_q[LD_LAG-1];
+    end else begin : g_ld_now
+        // A single-read burst reaches its chain point the cycle after the take,
+        // exactly as a TMEMZ with r = 0 does.
+        assign ld_arm = ld_commit;
+    end
+    endgenerate
+
     logic done_arm;
 `ifdef MUT_DONE_FIXED_LEAD
-    assign done_arm = done_pipe_q[0];
+    assign done_arm = done_pipe_q[0] || ld_arm;
 `else
-    assign done_arm = (move_commit && (comp_cnt_q == '0)) || done_pipe_q[0];
+    assign done_arm = (move_commit && !cand_tmemld && (comp_cnt_q == '0))
+                   || done_pipe_q[0]
+                   || ld_arm;
 `endif
 
     // ---- the start-cursor gap ---------------------------------------------
@@ -500,7 +558,8 @@ module tensor_seq_mut #(
     //            to position 0 by X + r = S, so `|done_pipe_q` covers
     //            [X+1, S] and the commit term covers X itself.
     //   TMEMLD — DELIBERATELY EXCLUDED. It commits only at comp_cnt_q == 0, so
-    //            it takes at its own S and injects nothing into done_pipe_q.
+    //            it takes at its own S and injects nothing into done_pipe_q;
+    //            its burst lag rides ld_lag_q, which this term does not read.
     //            Excluding it is not an optimization: on a TMEMLD's own S the
     //            model's next-by-start-cursor pointer still names the TMEMLD
     //            ITSELF, so the request must stay ASSERTED there — that is the

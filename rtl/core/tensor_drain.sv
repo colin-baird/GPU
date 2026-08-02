@@ -33,7 +33,12 @@
 //                        (i = 0..DIM-1, row =                          write
 //                         effective_row + i)                           + 0
 //   TMEMZ   S - r + 1    none (overwrite, no RMW)    C + 1 = S + 2     = the
-//   TMEMLD  S + 1 = C    none                        C + 1 = S + 2      write
+//   TMEMLD  S + 1        none                        C + 1 = S + B + 1  write
+//
+// where B is the TMEMLD's burst length (spec §2.2.1, 2 at the default
+// geometry): its chain point C = S + B is the cycle the streamer has the whole
+// row — its assembly register plus the beat live on the return bus — and
+// desc_done_q rides that cycle for both move classes.
 //
 // The TMMA line is the array's own exit schedule: activation row i enters at
 // S+1+i and leaves L cycles later, and its old value's read address is
@@ -107,46 +112,35 @@
 // clamp-blind predicate both the spec and the sim reason about.
 //
 // ---------------------------------------------------------------------
-// THE MOVE WRITE PATH, AND A PHYSICAL-CONSTRAINT DIVERGENCE (+1 CYCLE)
+// THE MOVE WRITE PATH
 //
-// **Divergence from spec §4.6.1 / the timing model, deliberate and flagged:
-// TMEMLD's and TMEMZ's TMEM write is presented at S+2, and their completion
-// fires there, where the spec's `start + 1` puts both at S+1.**
+// tensor_mem's overwrite port is depth 1 — a row driven at X is PRESENTED at
+// X+1 — and the drive lands on the sequencer's CHAIN POINT C, so a move's row
+// write, and the completion pulse with it, is presented at C+1. That is the
+// schedule spec §4.6.1 states and the timing model computes, for both move
+// classes:
 //
-// It is a property of the boundary, not of this unit's design. tensor_mem's
-// overwrite port is depth 1 — a row driven at X is PRESENTED at X+1 — so a
-// write present at C = S+1 must be driven at S. Neither move class can be:
+//   TMEMZ   C = S + 1,     write presented at S + 2
+//   TMEMLD  C = S + B,     write presented at S + B + 1
 //
-//   - TMEMLD: its burst address is presented at S and the scratchpad's
-//     registered return only lands at S+1 (tensor_stage's burst_data_valid_q).
-//     The data does not exist at S. Irreducible: no port depth fixes it.
-//   - TMEMZ: it carries no data, but its descriptor cycle is P = S - r + 1,
-//     and the residual lead r is 0 whenever the op only just became the
-//     sequencer's admitted head — the tightest schedule the architecture
-//     produces, and the ordinary case for a move issued into an idle
-//     orchestrator. At r = 0, P = C = S + 1: the drain side FIRST HEARS of the
-//     op one cycle after the cycle it would have had to drive. Recovering the
-//     r >= 1 cases exactly would mean re-deriving the sequencer's start
-//     schedule here (S = max(P-1, prev_C)) — the same arithmetic in two
-//     places, which is precisely what the descriptor contract exists to avoid,
-//     and it would still leave r = 0 short.
+// The chain point is where the DATA EXISTS, which is what makes C the earliest
+// cycle the port can be driven. A TMEMZ carries no data at all, but its
+// descriptor cycle is P = S - r + 1 and the residual lead r is 0 whenever the
+// op only just became the sequencer's admitted head — the tightest schedule the
+// architecture produces, and the ordinary case for a move issued into an idle
+// orchestrator — so at r = 0 the drain side first hears of the op at P = C, the
+// very cycle it drives. A TMEMLD's first burst address is presented at S and
+// the scratchpad's registered return of the LAST beat lands at S + B
+// (tensor_stage's burst_data_valid_q), which is its C.
 //
-// So the rule is uniform for both classes and every residual lead: the
-// overwrite port is driven on the sequencer's completion cycle C, the write
-// presents at C+1, and head_done_q fires at C+1 with it. Uniformity is what
-// keeps it safe. Every move shifts by exactly one cycle, so their write
-// presentations stay as separated as the sequencer made them, no move write
-// can land on a neighbour's cycle, and no move write can collide with an
-// accumulate write (a TMMA behind a move presents its first accumulate write
-// S+40 later; a TMMA ahead of one presented its last at C-1). Nothing here
-// re-orders and nothing overlaps — the cost is one cycle of completion
-// latency per move, and the machine's cycle count is unchanged, because the
-// sequencer's start schedule is what the next op chains on.
-//
-// Two routes would close it, both outside this unit: making tensor_mem's
-// overwrite port depth 0 (write presented on the driven cycle) recovers TMEMZ
-// exactly and leaves TMEMLD at S+2; publishing the move's start cycle on the
-// descriptor would recover TMEMZ for r >= 1 only. Neither is taken here.
+// THE RULE IS UNIFORM across both classes and every residual lead: drive on C,
+// present at C+1, fire head_done_q with the write. Uniformity is what keeps the
+// separation argument airtight — every move's write sits the same distance from
+// its own chain point, so their presentations stay as separated as the
+// sequencer made them, no move write can land on a neighbour's cycle, and no
+// move write can collide with an accumulate write (a TMMA behind a move
+// presents its first accumulate write S+40 later; a TMMA ahead of one presented
+// its last at C-1). Nothing here re-orders and nothing overlaps.
 //
 // ---------------------------------------------------------------------
 // ONE QUEUE, ONE CURSOR

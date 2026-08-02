@@ -13,11 +13,12 @@
 //     dest != 0 first presents wb_valid_q at t+n+2 and HOLDS it until the take,
 //     and a SHST or an x0-destined SHLD frees the port at t+n+1 with no
 //     writeback ever. n has FOUR values, because load and store occupancies
-//     differ: 1 for a fast store, 2 for a fast load (the read network's
-//     pipeline cut), 2W + 2 for a slow store and 2W + 3 for a slow load, W
-//     being the distinct-word count and each election taking two cycles. The
-//     cycle checks below are written against THAT, never against a conflict
-//     degree.
+//     differ: PHASES for a fast store (one service cycle per LANE PHASE),
+//     PHASES + 1 for a fast load (the read network's pipeline cut), 2W + 2 for
+//     a slow store and 2W + 3 for a slow load, W being the distinct-word count
+//     and each election taking two cycles. At the 16-bank geometry PHASES is 2,
+//     so the four counts are 2, 3, 2W + 2 and 2W + 3. The cycle checks below
+//     are written against THAT, never against a conflict degree.
 //   * THE FIFO'S ADMISSION DISTANCE, which is the schedule's only push-relative
 //     rule: a head is poppable at push + 2, never at push + 1. The entry is
 //     head-visible a cycle earlier than that, so the extra cycle is the verdict
@@ -27,6 +28,11 @@
 //     carries the row per record); a slow store drains one distinct word per
 //     cycle and merges same-word lanes onto the HIGHEST-indexed lane's data,
 //     the functional model's duplicate-store winner.
+//   * THE WINNER OVER A CROSS-PHASE DUPLICATE. A slow election is
+//     phase-agnostic — the lanes holding one word may straddle the phase
+//     boundary — so the winner index is a LANE index, not a network position.
+//     A tree narrowed to the position width would fold lanes 16..31 onto 0..15
+//     and elect the wrong lane's data.
 //   * THE ENGINE'S WRITE-NETWORK CLIENT EDGE at the default parameter: engine
 //     records enter the same network the SIMT store uses, so a routed engine
 //     row must land exactly where its controls say.
@@ -53,11 +59,16 @@ using smem_tb::set_field;
 
 // Geometry, restated from spec §5.7 / smem_pkg.sv rather than read from the DUT.
 constexpr int kLanes = 32;
-constexpr int kBanks = 32;
+constexpr int kBanks = 16;                 // smem_pkg::BANKS
+constexpr int kPhases = kLanes / kBanks;   // smem_pkg::PHASES
+constexpr uint32_t kBanksU = static_cast<uint32_t>(kBanks);
 constexpr int kEntryWords = 66;            // ceil(2089 / 32)
-constexpr int kRecW = 41;                  // {valid, row[7:0], data[31:0]}
+constexpr int kRecW = 42;                  // {valid, row[8:0], data[31:0]}
 constexpr int kRecRowLsb = 32;
-constexpr int kRecValidBit = 40;
+constexpr int kRecRowW = 9;                // smem_pkg::BANK_ROW_W
+constexpr int kRecValidBit = 41;
+// One engine presentation is BANKS records: 16 x 42 b = 672 b = 21 words.
+constexpr int kEngRecWords = 21;
 constexpr uint32_t kSizeWords = 8192;      // shared_mem_size_words
 constexpr int kBramLatency = 1;            // shared_mem_bram_latency_cycles
 
@@ -96,8 +107,8 @@ constexpr int64_t kPushToPop = 2;
 
 // The four service-cycle counts, spec §5.7's occupancy as smem_unit realizes
 // it. Written once here so no scenario hand-solves one.
-constexpr uint32_t kFastStoreCycles = 1;
-constexpr uint32_t kFastLoadCycles = 2;
+constexpr uint32_t kFastStoreCycles = kPhases;
+constexpr uint32_t kFastLoadCycles = kPhases + 1;
 constexpr uint32_t slow_store_cycles(uint32_t distinct_words) {
     return 2 * distinct_words + 2;
 }
@@ -191,7 +202,7 @@ public:
         dut.strm_owned_q = 0;
         dut.strm_acquire = 0;
         dut.eng_cl_en = 0;
-        for (int i = 0; i < 41; i++) dut.eng_cl_rec[i] = 0;
+        for (int i = 0; i < kEngRecWords; i++) dut.eng_cl_rec[i] = 0;
         dut.eng_cl_mode = 0;
         dut.eng_cl_value = 0;
         dut.eng_wr_en = 0;
@@ -343,7 +354,7 @@ public:
             const int base = s * kRecW;
             set_field(&dut.eng_cl_rec[0], base, 32,
                       data[static_cast<size_t>(s)]);
-            set_field(&dut.eng_cl_rec[0], base + kRecRowLsb, 8, row);
+            set_field(&dut.eng_cl_rec[0], base + kRecRowLsb, kRecRowW, row);
             set_field(&dut.eng_cl_rec[0], base + kRecValidBit, 1, 1u);
         }
         step();
@@ -354,15 +365,17 @@ public:
     }
 };
 
-// A stride-1 load of one bank row: lane l reads word row*32 + l. Identity
-// mapping, one row — the fast path's commonest shape.
+// A stride-1 load starting at bank row `row`: lane l reads word row*BANKS + l.
+// The warp is wider than the datapath, so the access covers bank rows `row` and
+// `row + 1` — one per LANE PHASE — and the identity mapping plus that
+// phase-aligned split is the fast path's commonest shape.
 Access row_load(uint32_t row, uint32_t dest) {
     Access a;
     a.is_load = true;
     a.dest = dest;
     a.service_cycles = kFastLoadCycles;
     for (int i = 0; i < kLanes; i++) {
-        a.word[static_cast<size_t>(i)] = row * 32u + static_cast<uint32_t>(i);
+        a.word[static_cast<size_t>(i)] = row * kBanksU + static_cast<uint32_t>(i);
     }
     return a;
 }
@@ -378,9 +391,12 @@ void check_lanes(const std::array<uint32_t, kLanes>& got,
     }
 }
 
-// A fast bijective store: word = base + 16 + l maps lane l to bank (16 + l) & 31,
-// the all-XOR family, so the 32 words are routed in one cycle even though they
-// span two bank rows.
+// A fast bijective store, taking the BIJECTIVE arm and only that arm: lane l
+// stores to bank l & (BANKS-1) — all-XOR, so no two lanes of a phase share a
+// bank — while the row alternates with lane bit 0, so NEITHER phase is
+// row-uniform. Each phase therefore lands 16 words across two bank rows in its
+// one service cycle, which only the per-record row delivery makes possible.
+// The four bank rows it writes are base_row .. base_row + 3.
 Access xor_store(uint32_t base_row, uint32_t tag) {
     Access a;
     a.is_load = false;
@@ -388,16 +404,19 @@ Access xor_store(uint32_t base_row, uint32_t tag) {
     a.warp = 2;
     a.service_cycles = kFastStoreCycles;
     for (int i = 0; i < kLanes; i++) {
-        a.word[static_cast<size_t>(i)] =
-            base_row * 32u + 16u + static_cast<uint32_t>(i);
-        a.st_data[static_cast<size_t>(i)] = tag | static_cast<uint32_t>(i);
+        const uint32_t l = static_cast<uint32_t>(i);
+        const uint32_t row = base_row + 2u * (l / kBanksU) + (l & 1u);
+        a.word[static_cast<size_t>(i)] = row * kBanksU + (l & (kBanksU - 1u));
+        a.st_data[static_cast<size_t>(i)] = tag | l;
     }
     return a;
 }
 
-// A slow store: bank = l & 15 forces bank bit 4, so lanes l and l + 16 collide
-// on one word, and the row alternates with lane bit 0, so the access is neither
-// bijective nor row-uniform. 16 distinct words, word-serially drained.
+// A slow store: bank = (l & (BANKS-1)) & ~1 forces bank bit 0, so lanes l and
+// l + BANKS collide on one word, and the row alternates with lane bit 0, so the
+// access is neither bijective nor row-uniform in any phase. 16 distinct words,
+// word-serially drained, and EVERY duplicate pair straddles the phase boundary.
+// It writes bank rows base_row and base_row + 1.
 Access collide_store(uint32_t base_row, uint32_t tag) {
     Access a;
     a.is_load = false;
@@ -406,8 +425,9 @@ Access collide_store(uint32_t base_row, uint32_t tag) {
     a.service_cycles = slow_store_cycles(16u);
     for (int i = 0; i < kLanes; i++) {
         const uint32_t l = static_cast<uint32_t>(i);
+        const uint32_t row = base_row + (l & 1u);
         a.word[static_cast<size_t>(i)] =
-            base_row * 32u + (l & 1u) * 32u + (l & 15u);
+            row * kBanksU + ((l & (kBanksU - 1u)) & ~1u);
         a.st_data[static_cast<size_t>(i)] = tag | l;
     }
     return a;
@@ -437,7 +457,7 @@ TEST_CASE("SmemUnit: post-reset idle", "[rtl][smem][unit]") {
 // ===========================================================================
 // The fast path
 // ===========================================================================
-TEST_CASE("SmemUnit: a fast load presents its row at pop + 4",
+TEST_CASE("SmemUnit: a fast load presents its rows at pop + 5",
           "[rtl][smem][unit]") {
     Unit u;
     Mirror mirror;
@@ -447,14 +467,16 @@ TEST_CASE("SmemUnit: a fast load presents its row at pop + 4",
     std::array<uint32_t, kBanks> data{};
     for (int b = 0; b < kBanks; b++) {
         data[static_cast<size_t>(b)] = 0xB0000000u | static_cast<uint32_t>(b);
-        mirror.write_word(row * 32u + static_cast<uint32_t>(b),
+        mirror.write_word(row * kBanksU + static_cast<uint32_t>(b),
                           data[static_cast<size_t>(b)]);
     }
     u.engine_write(row, data, 0u, 0u);
 
-    // The stride-1 read of that row is fast, so it issues its one bank read at
-    // pop + 1; the read network's cut puts the routed row at its output a cycle
-    // behind the bank, so the result first reads high at pop + 1 + 2 + 1.
+    // The stride-1 read is fast, so it issues one bank read per LANE PHASE at
+    // pop + 1 and pop + 2; the read network's cut puts each routed row at its
+    // output a cycle behind its bank, so the result first reads high at
+    // pop + 1 + 3 + 1. Phase 1 reads bank row 13, which the engine never wrote,
+    // so its lanes read zero -- exactly what the mirror says.
     const Access load = row_load(row, 6u);
     const auto got = u.run(load);
     check_lanes(got, mirror.expect_load(load), "fast row load");
@@ -465,15 +487,15 @@ TEST_CASE("SmemUnit: a fast bijective store spans two rows in one cycle",
     Unit u;
     Mirror mirror;
 
-    // The all-XOR mapping lane l -> bank (16 + l) & 31 is bijective and fast —
-    // even though the 32 words span TWO bank rows, which only the per-record
-    // row delivery makes possible.
+    // The all-XOR mapping lane l -> bank l & (BANKS-1) is bijective and fast,
+    // and each phase's 16 words span TWO bank rows in its one service cycle —
+    // which only the per-record row delivery makes possible.
     const Access store = xor_store(40u, 0x5A000000u);
     u.run(store);
     mirror.apply_store(store);
 
-    // Both rows read back through fast loads.
-    for (uint32_t row : {40u, 41u}) {
+    // All four rows read back through fast loads, two bank rows per access.
+    for (uint32_t row : {40u, 42u}) {
         const Access load = row_load(row, 4u);
         const auto got = u.run(load);
         check_lanes(got, mirror.expect_load(load),
@@ -510,28 +532,78 @@ TEST_CASE("SmemUnit: a force-bit multi-row store drains word-serially",
     // The store fast path is deliberately narrowed to bijective-or-row-uniform,
     // and this access is neither, so it takes the word-serial path: 16 distinct
     // words at two cycles per election, plus the two registered delivery ranks.
-    const uint32_t base = 100u * 32u;
     const Access store = collide_store(100u, 0xC0000000u);
     u.run(store);
     mirror.apply_store(store);
 
-    // Lanes l and l + 16 share a word, so the HIGHEST-indexed of the pair is
-    // the write left standing (the functional model's duplicate-store winner). Stated
-    // absolutely here, not only through the mirror.
-    for (uint32_t l = 0; l < 16u; l++) {
-        const uint32_t word = base + (l & 1u) * 32u + l;
-        SU_CHECK(mirror.expect_load(row_load(word / 32u, 1u))[word % 32u] ==
-                     (0xC0000000u | (l + 16u)),
+    // Lanes l and l + BANKS share a word, so the HIGHEST-indexed of the pair is
+    // the write left standing (the functional model's duplicate-store winner).
+    // Stated absolutely here, not only through the mirror.
+    for (uint32_t l = 0; l < kBanksU; l++) {
+        const uint32_t word =
+            (100u + (l & 1u)) * kBanksU + (l & ~1u);
+        SU_CHECK(mirror.expect_load(row_load(word / kBanksU, 1u))
+                     [word % kBanksU] == (0xC0000000u | (l + kBanksU)),
                  "the high lane of the merged pair did not win at word "
                      << word);
     }
 
-    for (uint32_t row : {100u, 101u}) {
-        const Access load = row_load(row, 7u);
-        const auto got = u.run(load);
-        check_lanes(got, mirror.expect_load(load),
-                    "read-back of row " + std::to_string(row));
+    // One access covers both bank rows the store wrote.
+    const Access load = row_load(100u, 7u);
+    const auto got = u.run(load);
+    check_lanes(got, mirror.expect_load(load), "read-back of rows 100-101");
+}
+
+TEST_CASE("SmemUnit: a cross-phase duplicate store elects the higher lane",
+          "[rtl][smem][unit]") {
+    Unit u;
+    Mirror mirror;
+
+    // A slow store whose duplicate pair STRADDLES the lane phases. Three lanes
+    // are active — 2 and 3 in phase 0, 19 in phase 1 — all addressing bank 2,
+    // with lanes 3 and 19 on the same word. Bank bit 0 is forced (t disagrees)
+    // and phase 0 spans two rows, so the access is neither bijective nor
+    // row-uniform: it drains word-serially in two elections.
+    //
+    //   election 1  leader lane 2,  serves {2}
+    //   election 2  leader lane 3,  serves {3, 19}
+    //
+    // The second election's winner is elected over the FULL lane index, not
+    // over a network position: a tree narrowed to the bank-select width would
+    // fold lane 19 onto position 3 and elect lane 3's datum. Lane 19's is what
+    // must land, because the functional model applies a warp's stores in
+    // ascending lane order.
+    const uint32_t base_row = 200u;
+    Access store;
+    store.is_load = false;
+    store.dest = 0;
+    store.warp = 6;
+    store.active_mask = (1u << 2) | (1u << 3) | (1u << 19);
+    store.service_cycles = slow_store_cycles(2u);
+    for (int i = 0; i < kLanes; i++) {
+        const uint32_t l = static_cast<uint32_t>(i);
+        const uint32_t row = base_row + (l & 1u);
+        store.word[static_cast<size_t>(i)] =
+            row * kBanksU + ((l & (kBanksU - 1u)) & ~1u);
+        store.st_data[static_cast<size_t>(i)] = 0xD0000000u | l;
     }
+    u.run(store);
+    mirror.apply_store(store);
+
+    // The merged word, stated absolutely: the phase-1 lane's datum, not the
+    // phase-0 lane's.
+    const uint32_t merged_word = (base_row + 1u) * kBanksU + 2u;
+    SU_CHECK(mirror.expect_load(row_load(merged_word / kBanksU, 1u))
+                 [merged_word % kBanksU] == 0xD0000013u,
+             "the mirror does not expect the phase-1 lane to win");
+
+    const Access load = row_load(base_row, 8u);
+    const auto got = u.run(load);
+    check_lanes(got, mirror.expect_load(load), "cross-phase duplicate store");
+    SU_CHECK(got[static_cast<size_t>(kBanks + 2)] == 0xD0000013u,
+             "the merged word does not carry lane 19's datum: read-back lane "
+                 << (kBanks + 2) << " holds "
+                 << got[static_cast<size_t>(kBanks + 2)]);
 }
 
 TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
@@ -539,12 +611,14 @@ TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
     Unit u;
     Mirror mirror;
 
-    // Two words in one bank, each read by half the warp: unroutable as one
-    // cycle (the rows differ), so two elections at two cycles each, the two
-    // delivery ranks and the read network's cut — and each election's
-    // broadcast must reach every lane carrying that word.
-    const uint32_t word_a = 60u * 32u + 9u;
-    const uint32_t word_b = 61u * 32u + 9u;
+    // Two words in one bank, on different rows, read by INTERLEAVED lanes so
+    // both rows fall inside each lane phase: no service cycle's single shared
+    // row can serve either phase, so the access is word-serial — two elections
+    // at two cycles each, the two delivery ranks and the read network's cut —
+    // and each election's broadcast must reach every lane carrying that word,
+    // in BOTH phases.
+    const uint32_t word_a = 60u * kBanksU + 9u;
+    const uint32_t word_b = 61u * kBanksU + 9u;
     std::array<uint32_t, kBanks> seed{};
     for (int b = 0; b < kBanks; b++) seed[static_cast<size_t>(b)] = 0u;
     seed[9] = 0xAAAA0009u;
@@ -559,7 +633,7 @@ TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
     load.dest = 11;
     load.service_cycles = slow_load_cycles(2u);
     for (int i = 0; i < kLanes; i++) {
-        load.word[static_cast<size_t>(i)] = (i < 16) ? word_a : word_b;
+        load.word[static_cast<size_t>(i)] = ((i & 1) == 0) ? word_a : word_b;
     }
     const auto got = u.run(load);
     check_lanes(got, mirror.expect_load(load), "slow broadcast load");
@@ -577,7 +651,7 @@ TEST_CASE("SmemUnit: a head pops at push + 2 and not at push + 1",
     std::array<uint32_t, kBanks> data{};
     for (int b = 0; b < kBanks; b++) {
         data[static_cast<size_t>(b)] = 0xA0000000u | static_cast<uint32_t>(b);
-        mirror.write_word(row * 32u + static_cast<uint32_t>(b),
+        mirror.write_word(row * kBanksU + static_cast<uint32_t>(b),
                           data[static_cast<size_t>(b)]);
     }
     u.engine_write(row, data, 0u, 0u);
@@ -673,7 +747,7 @@ void back_to_back_case(bool fast_first) {
 
     mirror.apply_store(first);
     mirror.apply_store(second);
-    for (uint32_t row : {40u, 41u, 100u, 101u}) {
+    for (uint32_t row : {40u, 42u, 100u}) {
         const Access load = row_load(row, 7u);
         const auto got = u.run(load);
         check_lanes(got, mirror.expect_load(load),
@@ -708,7 +782,7 @@ TEST_CASE("SmemUnit: a routed engine write lands where its controls say",
             0xE0000000u | static_cast<uint32_t>(s);
         const uint32_t bank =
             smem_tb::smem_routed_bank(static_cast<uint32_t>(s), 0u, value);
-        mirror.write_word(row * 32u + bank, data[static_cast<size_t>(s)]);
+        mirror.write_word(row * kBanksU + bank, data[static_cast<size_t>(s)]);
     }
     u.engine_write(row, data, 0u, value);
 

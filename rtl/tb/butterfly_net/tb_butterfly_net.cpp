@@ -1,5 +1,5 @@
 // tb_butterfly_net — smoke coverage for rtl/common/butterfly_net.sv, the
-// 5-stage 2:1 routing network the scratchpad's two datapaths are built from.
+// 4-stage 2:1 routing network the scratchpad's two datapaths are built from.
 //
 // The reference is the module's stated stage semantics, restated here as
 // arithmetic over positions rather than as a second netlist:
@@ -21,7 +21,7 @@
 // under either.
 //
 // Both parameterizations of the module are instantiated in this one binary
-// (the read network's 32-bit duplicating form and the write network's 41-bit
+// (the read network's 32-bit duplicating form and the write network's 42-bit
 // merging form), because the semantics differ by parameter and a suite that
 // checked one would say nothing about the other.
 //
@@ -51,11 +51,14 @@ namespace {
 using smem_tb::get_field;
 using smem_tb::set_field;
 
-constexpr int kPos = 32;
-constexpr int kStages = 5;
-constexpr int kRecW = 41;          // {valid, row[7:0], data[31:0]}
+constexpr int kPos = 16;           // smem_pkg::BANKS
+constexpr int kStages = 4;         // smem_pkg::NET_STAGES
+constexpr int kRecW = 42;          // {valid, row[8:0], data[31:0]}
 constexpr int kRecRowLsb = 32;
-constexpr int kRecValidBit = 40;
+constexpr int kRecRowW = 9;        // smem_pkg::BANK_ROW_W
+constexpr int kRecValidBit = 41;
+constexpr uint32_t kCtrlMask = (1u << kStages) - 1u;
+constexpr uint32_t kPosU = static_cast<uint32_t>(kPos);
 
 // One write-network record, in the packing smem_pkg declares.
 struct Rec {
@@ -101,7 +104,7 @@ std::array<Rec, kPos> route_write(const std::array<Rec, kPos>& in,
         const Rec& r = in[static_cast<size_t>(p)];
         const int base = p * kRecW;
         set_field(&dut.in_data[0], base, 32, r.data);
-        set_field(&dut.in_data[0], base + kRecRowLsb, 8, r.row);
+        set_field(&dut.in_data[0], base + kRecRowLsb, kRecRowW, r.row);
         set_field(&dut.in_data[0], base + kRecValidBit, 1, r.valid ? 1u : 0u);
     }
     dut.ctrl_mode = static_cast<uint8_t>(mode);
@@ -112,7 +115,7 @@ std::array<Rec, kPos> route_write(const std::array<Rec, kPos>& in,
         const int base = p * kRecW;
         Rec& r = out[static_cast<size_t>(p)];
         r.data = get_field(&dut.out_data[0], base, 32);
-        r.row = get_field(&dut.out_data[0], base + kRecRowLsb, 8);
+        r.row = get_field(&dut.out_data[0], base + kRecRowLsb, kRecRowW);
         r.valid = get_field(&dut.out_data[0], base + kRecValidBit, 1) != 0u;
     }
     return out;
@@ -144,7 +147,7 @@ Rec expected_merge(const std::array<Rec, kPos>& in, int p, uint32_t mode,
 }
 
 // ---------------------------------------------------------------------------
-// The piped write instance (PIPE_MASK = 0b00101: cuts after stages 0 and 2)
+// The piped write instance (PIPE_MASK = 0b0101: cuts after stages 0 and 2)
 // ---------------------------------------------------------------------------
 constexpr int kPipeLatency = 2;            // $countones(PIPE_MASK)
 
@@ -166,7 +169,7 @@ public:
             const Rec& r = in[static_cast<size_t>(p)];
             const int base = p * kRecW;
             set_field(&dut.in_data[0], base, 32, r.data);
-            set_field(&dut.in_data[0], base + kRecRowLsb, 8, r.row);
+            set_field(&dut.in_data[0], base + kRecRowLsb, kRecRowW, r.row);
             set_field(&dut.in_data[0], base + kRecValidBit, 1, r.valid ? 1u : 0u);
         }
         dut.ctrl_mode = static_cast<uint8_t>(mode);
@@ -187,7 +190,7 @@ public:
             const int base = p * kRecW;
             Rec& r = got[static_cast<size_t>(p)];
             r.data = get_field(&dut.out_data[0], base, 32);
-            r.row = get_field(&dut.out_data[0], base + kRecRowLsb, 8);
+            r.row = get_field(&dut.out_data[0], base + kRecRowLsb, kRecRowW);
             r.valid = get_field(&dut.out_data[0], base + kRecValidBit, 1) != 0u;
         }
         return got;
@@ -195,7 +198,7 @@ public:
 };
 
 // ---------------------------------------------------------------------------
-// The piped read instance (PIPE_MASK = 0b00100: one cut, after stage 2)
+// The piped read instance (PIPE_MASK = 0b0010: one cut, after stage 1)
 // ---------------------------------------------------------------------------
 constexpr int kReadPipeLatency = 1;        // $countones(PIPE_MASK)
 
@@ -240,7 +243,7 @@ public:
 Rec rec(int p) {
     Rec r;
     r.valid = true;
-    r.row = static_cast<uint32_t>(0x10 + p) & 0xFFu;
+    r.row = static_cast<uint32_t>(0x10 + p) & ((1u << kRecRowW) - 1u);
     r.data = 0xD0000000u | static_cast<uint32_t>(p);
     return r;
 }
@@ -256,7 +259,7 @@ TEST_CASE("ButterflyNet: an all-XOR network permutes by the value vector",
     for (int p = 0; p < kPos; p++) {
         in[static_cast<size_t>(p)] = 0xA0000000u | static_cast<uint32_t>(p);
     }
-    for (uint32_t v = 0; v < 32u; v++) {
+    for (uint32_t v = 0; v < kPosU; v++) {
         const auto out = route_read(in, 0u, v);
         for (int p = 0; p < kPos; p++) {
             const int src = p ^ static_cast<int>(v);
@@ -279,8 +282,8 @@ TEST_CASE("ButterflyNet: an all-forced network broadcasts one source",
     for (int p = 0; p < kPos; p++) {
         in[static_cast<size_t>(p)] = 0xB0000000u | static_cast<uint32_t>(p);
     }
-    for (uint32_t v = 0; v < 32u; v++) {
-        const auto out = route_read(in, 0x1Fu, v);
+    for (uint32_t v = 0; v < kPosU; v++) {
+        const auto out = route_read(in, kCtrlMask, v);
         for (int p = 0; p < kPos; p++) {
             INFO("value " << v << " position " << p);
             REQUIRE(out[static_cast<size_t>(p)] ==
@@ -295,8 +298,8 @@ TEST_CASE("ButterflyNet: mixed stages force their own bit and XOR the rest",
     for (int p = 0; p < kPos; p++) {
         in[static_cast<size_t>(p)] = 0xC0000000u | static_cast<uint32_t>(p);
     }
-    for (uint32_t mode = 0; mode < 32u; mode++) {
-        for (uint32_t value = 0; value < 32u; value++) {
+    for (uint32_t mode = 0; mode < kPosU; mode++) {
+        for (uint32_t value = 0; value < kPosU; value++) {
             const auto out = route_read(in, mode, value);
             for (int p = 0; p < kPos; p++) {
                 const int src = static_cast<int>(smem_tb::smem_routed_bank(
@@ -314,18 +317,18 @@ TEST_CASE("ButterflyNet: mixed stages force their own bit and XOR the rest",
 // ===========================================================================
 TEST_CASE("ButterflyNet: a merging network delivers the highest valid source",
           "[rtl][butterfly]") {
-    // Every source valid, every stage forced: one destination group of 32, and
-    // position 31 must win it.
+    // Every source valid, every stage forced: one destination group of kPos,
+    // and the top position must win it.
     std::array<Rec, kPos> in{};
     for (int p = 0; p < kPos; p++) in[static_cast<size_t>(p)] = rec(p);
-    for (uint32_t v = 0; v < 32u; v++) {
-        const auto out = route_write(in, 0x1Fu, v);
+    for (uint32_t v = 0; v < kPosU; v++) {
+        const auto out = route_write(in, kCtrlMask, v);
         for (int p = 0; p < kPos; p++) {
-            const Rec want = expected_merge(in, p, 0x1Fu, v);
+            const Rec want = expected_merge(in, p, kCtrlMask, v);
             INFO("value " << v << " position " << p);
             REQUIRE(out[static_cast<size_t>(p)] == want);
         }
-        REQUIRE(out[static_cast<size_t>(v)] == rec(31));
+        REQUIRE(out[static_cast<size_t>(v)] == rec(kPos - 1));
     }
 }
 
@@ -369,7 +372,7 @@ TEST_CASE("ButterflyNet: two forced bits pick the high-bit side, not the low",
 TEST_CASE("ButterflyNet: a group with no valid source delivers no valid record",
           "[rtl][butterfly]") {
     std::array<Rec, kPos> in{};              // every record invalid
-    const auto out = route_write(in, 0x1Fu, 3u);
+    const auto out = route_write(in, kCtrlMask, 3u);
     for (int p = 0; p < kPos; p++) {
         INFO("position " << p);
         REQUIRE(!out[static_cast<size_t>(p)].valid);
@@ -413,18 +416,18 @@ TEST_CASE("ButterflyNet: a cut network matches the uncut one at its latency",
             const uint32_t r = rng();
             Rec& slot = vectors[static_cast<size_t>(v)][static_cast<size_t>(p)];
             slot.valid = (r & 1u) != 0u;
-            slot.row = (r >> 8) & 0xFFu;
+            slot.row = (r >> 8) & ((1u << kRecRowW) - 1u);
             slot.data = rng();
         }
-        modes[static_cast<size_t>(v)] = rng() & 0x1Fu;
-        values[static_cast<size_t>(v)] = rng() & 0x1Fu;
+        modes[static_cast<size_t>(v)] = rng() & kCtrlMask;
+        values[static_cast<size_t>(v)] = rng() & kCtrlMask;
     }
     // Two adjacent vectors that differ ONLY in their controls: the pair that
     // separates travel-with-payload from a network that steers whatever is on
     // its control port when the payload arrives at the far end.
     vectors[5] = vectors[4];
-    modes[5] = modes[4] ^ 0x1Fu;
-    values[5] = values[4] ^ 0x1Fu;
+    modes[5] = modes[4] ^ kCtrlMask;
+    values[5] = values[4] ^ kCtrlMask;
 
     // The hardware convention, restated: a vector PRESENTED during cycle c is
     // on the output during cycle c + kPipeLatency.
@@ -476,17 +479,17 @@ TEST_CASE("ButterflyNet: a cut DUPLICATING network matches the uncut one",
         for (int p = 0; p < kPos; p++) {
             vectors[static_cast<size_t>(v)][static_cast<size_t>(p)] = rng();
         }
-        modes[static_cast<size_t>(v)] = rng() & 0x1Fu;
-        values[static_cast<size_t>(v)] = rng() & 0x1Fu;
+        modes[static_cast<size_t>(v)] = rng() & kCtrlMask;
+        values[static_cast<size_t>(v)] = rng() & kCtrlMask;
     }
     // Two adjacent vectors that differ ONLY in their controls, and the
     // all-forced broadcast the slow load path actually runs: a network reading
     // its control port at the far end would deliver the successor's elected
     // bank to the predecessor's lanes, which is the scratchpad's exact hazard.
     vectors[5] = vectors[4];
-    modes[5] = 0x1Fu;
-    values[5] = (values[4] ^ 0x1Fu) & 0x1Fu;
-    modes[4] = 0x1Fu;
+    modes[5] = kCtrlMask;
+    values[5] = (values[4] ^ kCtrlMask) & kCtrlMask;
+    modes[4] = kCtrlMask;
 
     for (int c = 0; c < kVectors + kReadPipeLatency; c++) {
         if (c < kVectors) {
@@ -526,8 +529,8 @@ TEST_CASE("ButterflyNet: the merging network matches the winner rule "
     for (int p = 0; p < kPos; p++) {
         if ((p % 3) != 0) in[static_cast<size_t>(p)] = rec(p);
     }
-    for (uint32_t mode = 0; mode < 32u; mode++) {
-        for (uint32_t value = 0; value < 32u; value++) {
+    for (uint32_t mode = 0; mode < kPosU; mode++) {
+        for (uint32_t value = 0; value < kPosU; value++) {
             const auto out = route_write(in, mode, value);
             for (int p = 0; p < kPos; p++) {
                 const Rec want = expected_merge(in, p, mode, value);

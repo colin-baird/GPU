@@ -28,11 +28,12 @@
 //                                  buffer; bubble-free back-to-back tiles)
 //         TMEMLD/TMEMZ after TMMA  S >= prev_C
 //         anything after a move    S >= prev_C
-//       where prev_C is the previous op's completion cycle. The move rules
-//       are §4.6.1's strict ordering, with the "execute may land ON the
-//       prior completion cycle" identity: a move's own completion is
-//       execute+1, so "the cycle after the prior execute" and "the prior
-//       completion cycle" are the same cycle number.
+//       where prev_C is the previous op's CHAIN POINT (§4.6.1): a TMMA's
+//       completion, and for a move the cycle after its last SMEM cycle —
+//       S + 1 for a TMEMZ, S + BURST for a TMEMLD, which is one cycle ahead
+//       of that move's own completion in both cases. The move rules are
+//       §4.6.1's strict ordering, with the "execute may land ON the prior
+//       completion cycle" identity for a TMMA predecessor.
 //
 //   (b) THE START GATE — a TMMA's weight run may only BEGIN once both of its
 //       operands are resident in the staging buffer (never a mid-run stall;
@@ -45,9 +46,12 @@
 // prev_C — and (b) is tensor_stage's str_ready_next3, which is its residency
 // flag TENSOR_RD_LEAD cycles early.
 //
-// COMPLETION offsets are the schedule's other half and are pure constants of
-// the class (tensor_pkg): C = S + TENSOR_TMMA_LAT for a TMMA (55 at the
-// defaults), C = S + TENSOR_MOVE_LAT for a move.
+// The SCHEDULE offsets are the other half and are pure constants of the class
+// (tensor_pkg): a TMMA's completion — which is also its chain point — is
+// C = S + TENSOR_TMMA_LAT (55 at the defaults); a move's CHAIN POINT is
+// C = S + TENSOR_MOVE_LAT for a TMEMZ and C = S + BURST for a TMEMLD, whose
+// SMEM window is its whole burst, and the op itself retires one cycle later
+// still, when the drain presents the overwrite write (§4.6.1's move box).
 //
 // WHY A MOVE BETWEEN TWO TMMAS COSTS A BUBBLE. Nothing here special-cases it;
 // it falls out of which countdown gates which candidate. Back-to-back TMMAs
@@ -55,21 +59,22 @@
 // second tile completes DIM cycles after the first. Interpose a TMEMLD: it
 // is a move, so it chains on comp_cnt_q and starts at the first TMMA's C; the
 // TMMA behind it chains on the START GATE instead, because its fill may not
-// overlap the TMEMLD's burst. That fill is decided at C+1 at the earliest, its
-// first read lands at C+2, and its lookahead asserts from read index
+// overlap the TMEMLD's burst. That fill is decided at C + BURST at the
+// earliest — the cycle after the burst's last read — its first read lands at
+// C + BURST + 1, and its lookahead asserts from read index
 // LEAD_IDX = max(FILL_READS - TENSOR_RD_LEAD, 0) — so the second TMMA starts
-// at C + 2 + LEAD_IDX + TENSOR_RD_LEAD and completes TENSOR_TMMA_LAT later
-// instead of at C + DIM: a gap of
-// 2 + LEAD_IDX + TENSOR_RD_LEAD + TENSOR_TMMA_LAT - DIM
-// = 2 + 1 + 3 + 55 - 16 = 45 cycles at the defaults. (The LEAD_IDX term is
-// what tracks a geometry change; folding it into a literal only reads as
-// general while LEAD_IDX = 1.)
+// at C + BURST + 1 + LEAD_IDX + TENSOR_RD_LEAD and completes TENSOR_TMMA_LAT
+// later instead of at C + DIM: a gap of
+// BURST + 1 + LEAD_IDX + TENSOR_RD_LEAD + TENSOR_TMMA_LAT - DIM
+// = 2 + 1 + 5 + 3 + 55 - 16 = 50 cycles at the defaults. (The BURST and
+// LEAD_IDX terms are what track a geometry change; folding them into a literal
+// only reads as general at one geometry.)
 //
 // The gap grows one-for-one with each term it chains on, because the two arms
 // chain on different references (cadence vs. completion). The third read-out
 // stage costs nothing here — its lookahead clamp only binds on a fill shorter
-// than TENSOR_RD_LEAD, and every fill is FILL_READS = 4 reads. The timing
-// model computes the same 45 and pins it in the interleave test in
+// than TENSOR_RD_LEAD, and every fill is FILL_READS = 8 reads. The timing
+// model computes the same 50 and pins it in the interleave test in
 // sim/tests/test_tensor_orchestrator.cpp; this arm shifts with the terms it
 // chains on, which is the property that test exists to hold.
 //
@@ -88,9 +93,10 @@
 //            queue pop and nothing else. So it takes the same lead a TMMA
 //            does, clamped by how early it becomes the admitted head:
 //            commit = max(head-visible, S - TENSOR_RD_LEAD).
-//   TMEMLD — binds the scratchpad read port: its single full-bandwidth burst
-//            IS presented on the take cycle, under the committed grant. It
-//            therefore commits AT its S and cannot lead at all.
+//   TMEMLD — binds the scratchpad read port: the first read of its
+//            full-bandwidth burst IS presented on the take cycle, under the
+//            committed grant, and the streamer walks the remaining beats from
+//            there. It therefore commits AT its S and cannot lead at all.
 //
 // `str_take` fires on the commit cycle for both moves and at S for a TMMA,
 // where tensor_stage loads its slot stream countdown; the TMMA's take is the
@@ -217,7 +223,7 @@
 // commit rules above that is
 //
 //     TMMA          P = S - 2            (so C = P + 2 + TENSOR_TMMA_LAT)
-//     TMEMLD        P = S + 1 = C        (so C = P)
+//     TMEMLD        P = S + 1            (so C = P + BURST - 1)
 //     TMEMZ         P = S - r + 1        (so C = P + r), r the residual lead
 //
 // A TMMA's P is commit + 1 and its commit leads S by TENSOR_RD_LEAD, so P
@@ -235,12 +241,14 @@
 // published, because publishing one would put the same arithmetic in two
 // places.
 //
-// desc_done_q is the one piece of completion the drain tracker cannot
-// generate: a move's C is only one cycle after its start, and a TMEMLD's
-// start is only decided ON its start cycle, so no downstream register can be
-// set in time. desc_done_q is that register — a REGISTERED pulse asserted
-// during a move's completion cycle C, for both move classes. A TMMA's
-// completion is the drain tracker's, which sees its descriptor
+// desc_done_q is the one piece of the schedule the drain tracker cannot
+// generate: a move's C is a couple of cycles at most after its start, and a
+// TMEMLD's start is only decided ON its start cycle, so no downstream register
+// can be set in time. desc_done_q is that register — a REGISTERED pulse
+// asserted during a move's CHAIN POINT C, for both move classes, which is the
+// cycle the drain drives the overwrite port (the write presents, and the op
+// retires, one cycle later). A TMMA's completion is the drain tracker's, which
+// sees its descriptor
 // TENSOR_TMMA_LAT + 1 cycles ahead of it. The two never coincide: a move
 // after a TMMA starts at the TMMA's C, and a TMMA after a move completes
 // TENSOR_TMMA_LAT cycles after the move's, so the head_done_q the drain
@@ -370,6 +378,12 @@ module tensor_seq #(
     localparam int RD_LEAD = tensor_pkg::TENSOR_RD_LEAD;
     localparam int L_TMMA  = tensor_pkg::TENSOR_TMMA_LAT;
 
+    // A TMEMLD's SMEM window is its whole burst, so its chain point sits
+    // LD_LAG cycles past a TMEMZ's: C = S + BURST against S + TENSOR_MOVE_LAT.
+    // Every TMEMLD-specific term below is that one constant.
+    localparam int BURST   = tensor_pkg::TENSOR_TMEMLD_BURST;
+    localparam int LD_LAG  = BURST - tensor_pkg::TENSOR_MOVE_LAT;
+
     // Both countdowns are loaded on a TMMA commit at cycle X, from which
     // S = X + RD_LEAD, and they are read from X + 1 onward. The cadence bound
     // S + DIM is then DIM + RD_LEAD - 1 cycles away and the completion bound
@@ -391,6 +405,7 @@ module tensor_seq #(
     localparam logic [COMP_W-1:0] COMP_ONE  = {{(COMP_W-1){1'b0}}, 1'b1};
     localparam logic [COMP_W-1:0] COMP_LOAD = COMP_LOAD_I[COMP_W-1:0];
     localparam logic [COMP_W-1:0] COMP_LEAD = RD_LEAD[COMP_W-1:0];
+    localparam logic [COMP_W-1:0] COMP_LDLAG = LD_LAG[COMP_W-1:0];
     localparam logic [ROW_W-1:0]  ROW_ONE   = {{(ROW_W-1){1'b0}}, 1'b1};
     localparam logic [ROW_W-1:0]  ROW_LAST  = ROW_LAST_I[ROW_W-1:0];
 
@@ -464,13 +479,18 @@ module tensor_seq #(
                 cad_cnt_q   <= CAD_LOAD;
                 comp_cnt_q  <= COMP_LOAD;
             end else if (move_commit) begin
-                // S = now + r and C = S + TENSOR_MOVE_LAT, where r is this
-                // cycle's comp_cnt_q — so the new bound is one cycle past the
-                // old one and the countdown simply HOLDS, then resumes its
-                // ordinary decrement. At r = 0 (the clamped commit) that is
-                // C = now + 1, the successor unblocked immediately.
+                // S = now + r, where r is this cycle's comp_cnt_q, and the new
+                // bound is this move's CHAIN POINT: S + TENSOR_MOVE_LAT for a
+                // TMEMZ — one cycle past the old bound, so the countdown simply
+                // HOLDS and then resumes its ordinary decrement — and
+                // LD_LAG cycles beyond that for a TMEMLD, whose SMEM window is
+                // its whole burst. A TMEMLD commits only at r = 0, so the sum
+                // below is exactly LD_LAG for it and cannot overflow.
                 prev_tmma_q <= 1'b0;
                 cad_cnt_q   <= '0;
+                if (cand_tmemld) begin
+                    comp_cnt_q <= comp_cnt_q + COMP_LDLAG;
+                end
             end else begin
                 if (cad_cnt_q != '0) begin
                     cad_cnt_q <= cad_cnt_q - CAD_ONE;
@@ -569,13 +589,16 @@ module tensor_seq #(
     logic desc_push;
     assign desc_push = tmma_commit || move_commit;
 
-    // Completion arming for the move classes. A move committed at X with
-    // residual lead r completes at X + r + 1, so its ARM cycle — the cycle
-    // whose edge sets desc_done_q — is X + r. r = 0 arms combinationally off
-    // the commit; r >= 1 rides a shift register RD_LEAD deep, entered at bit
-    // r-1 so it reaches bit 0 exactly r cycles later. Overlapping moves are
-    // safe: two arms would mean two equal completion cycles, and completions
-    // are strictly ordered.
+    // Chain-point arming for the move classes. A TMEMZ committed at X with
+    // residual lead r reaches its chain point at X + r + 1, so its ARM cycle —
+    // the cycle whose edge sets desc_done_q — is X + r. r = 0 arms
+    // combinationally off the commit; r >= 1 rides a shift register RD_LEAD
+    // deep, entered at bit r-1 so it reaches bit 0 exactly r cycles later.
+    // Overlapping moves are safe: two arms would mean two equal chain points,
+    // and the schedule is strictly ordered.
+    //
+    // Only a TMEMZ can inject here: the injection compares against a NON-ZERO
+    // comp_cnt_q, and a TMEMLD commits only at zero.
     logic [RD_LEAD-1:0] done_pipe_q;
     logic [RD_LEAD-1:0] done_inject;
 
@@ -588,8 +611,40 @@ module tensor_seq #(
     end
     endgenerate
 
+    // A TMEMLD arms LD_LAG cycles later than a TMEMZ would, because its chain
+    // point waits on the LAST beat of its burst. That delay rides a chain of
+    // its OWN rather than done_pipe_q, which is also the start-cursor gap
+    // (below) and must stay clear of the burst window — a gap asserted there
+    // would suppress the streamer's request mid-burst.
+    logic ld_commit;
+    logic ld_arm;
+    assign ld_commit = move_commit && cand_tmemld;
+
+    generate
+    if (LD_LAG > 0) begin : g_ld_lag
+        logic [LD_LAG-1:0] ld_lag_q;
+        always_ff @(posedge clk) begin
+            if (!rst_n) begin
+                ld_lag_q <= '0;
+            end else if (tick_en) begin
+                ld_lag_q[0] <= ld_commit;
+                for (int unsigned i = 1; i < LD_LAG; i++) begin
+                    ld_lag_q[i] <= ld_lag_q[i-1];
+                end
+            end
+        end
+        assign ld_arm = ld_lag_q[LD_LAG-1];
+    end else begin : g_ld_now
+        // A single-read burst reaches its chain point the cycle after the take,
+        // exactly as a TMEMZ with r = 0 does.
+        assign ld_arm = ld_commit;
+    end
+    endgenerate
+
     logic done_arm;
-    assign done_arm = (move_commit && (comp_cnt_q == '0)) || done_pipe_q[0];
+    assign done_arm = (move_commit && !cand_tmemld && (comp_cnt_q == '0))
+                   || done_pipe_q[0]
+                   || ld_arm;
 
     // ---- the start-cursor gap ---------------------------------------------
     // done_pipe_q is already the residual-lead countdown, so the gap needs no
@@ -608,7 +663,8 @@ module tensor_seq #(
     //            to position 0 by X + r = S, so `|done_pipe_q` covers
     //            [X+1, S] and the commit term covers X itself.
     //   TMEMLD — DELIBERATELY EXCLUDED. It commits only at comp_cnt_q == 0, so
-    //            it takes at its own S and injects nothing into done_pipe_q.
+    //            it takes at its own S and injects nothing into done_pipe_q;
+    //            its burst lag rides ld_lag_q, which this term does not read.
     //            Excluding it is not an optimization: on a TMEMLD's own S the
     //            model's next-by-start-cursor pointer still names the TMEMLD
     //            ITSELF, so the request must stay ASSERTED there — that is the

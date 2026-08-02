@@ -1,5 +1,5 @@
 // tb_smem_bank_array — L1 verification of the scratchpad's storage (spec
-// §5.7): 32 independent simple-dual-port banks, 256 x 32 b each, one
+// §5.7): 16 independent simple-dual-port banks, 512 x 32 b each, one
 // prim_ram_sdp wrapper per bank.
 //
 // The module is pure structure, so what is verifiable at its boundary is
@@ -54,11 +54,14 @@
 namespace {
 
 // Geometry, restated from spec §5.7 / smem_pkg.sv rather than read from the
-// DUT: 8192 words over 32 banks is 256 rows of 32 bits per bank.
-constexpr int kBanks = 32;
-constexpr int kRows = 256;
-constexpr int kRowW = 8;
+// DUT: 8192 words over 16 banks is 512 rows of 32 bits per bank.
+constexpr int kBanks = 16;
+constexpr int kRows = 512;
+constexpr int kRowW = 9;
 constexpr int kWordW = 32;
+// Every bank enabled: the shape both wide ports take when a whole aligned bank
+// row moves at once.
+constexpr uint32_t kAllBanks = (1u << kBanks) - 1u;
 
 using Row = std::array<uint32_t, kBanks>;
 using Model = std::array<std::array<uint32_t, kRows>, kBanks>;
@@ -128,7 +131,7 @@ struct BankTb {
     }
 
     void set_rd_row(uint32_t row) {
-        dut.rd_row = static_cast<uint8_t>(row);
+        dut.rd_row = static_cast<uint16_t>(row);
     }
     void set_wr_row(int bank, uint32_t row) {
         set_field(&dut.wr_row[0], bank, kRowW, row);
@@ -146,7 +149,7 @@ struct BankTb {
     }
 
     // Present the shared row index and accept the read on the enabled banks.
-    void read_row(uint32_t row, uint32_t bank_mask = 0xFFFFFFFFu) {
+    void read_row(uint32_t row, uint32_t bank_mask = kAllBanks) {
         idle();
         dut.rd_en = bank_mask;
         set_rd_row(row);
@@ -157,7 +160,7 @@ struct BankTb {
     // Write one aligned bank row: every bank, the same row index. The
     // copy-engine / streamer shape (spec §4.6.1 / §4.6.2).
     void write_row(uint32_t row, const Row& data,
-                   uint32_t bank_mask = 0xFFFFFFFFu) {
+                   uint32_t bank_mask = kAllBanks) {
         idle();
         dut.wr_en = bank_mask;
         for (int b = 0; b < kBanks; b++) {
@@ -228,7 +231,7 @@ TEST_CASE("SmemBankArray: an accepted read presents after exactly one edge",
     // nothing may move. A zero-cycle (combinational) read would show row 200
     // here, and this is the only place that distinguishes it.
     tb.idle();
-    tb.dut.rd_en = 0xFFFFFFFFu;
+    tb.dut.rd_en = kAllBanks;
     tb.set_rd_row(200);
     tb.dut.eval();
     REQUIRE(tb.rd_row_data() == first);
@@ -269,7 +272,7 @@ TEST_CASE("SmemBankArray: rd_data_q holds while rd_en is low",
     for (int i = 0; i < 40; i++) {
         tb.idle();
         tb.set_rd_row(next_rand(rng) % kRows);
-        tb.dut.wr_en = 0xFFFFFFFFu;
+        tb.dut.wr_en = kAllBanks;
         for (int b = 0; b < kBanks; b++) {
             // Alternate between the very row being held and some other row,
             // never row 6 -- that row is the tail check below, and a write to
@@ -347,7 +350,7 @@ TEST_CASE("SmemBankArray: per-bank write enables mask lane-precisely",
         uint32_t mask;
         switch (trial) {
             case 0: mask = 0x00000000u; break;   // no bank may change
-            case 1: mask = 0xFFFFFFFFu; break;
+            case 1: mask = kAllBanks; break;
             case 2: mask = 0x00000001u; break;
             case 3: mask = 0x80000000u; break;
             case 4: mask = 0xAAAAAAAAu; break;
@@ -381,7 +384,7 @@ TEST_CASE("SmemBankArray: the read side shares one row, the write side does not"
     BankTb tb;
     const Model model = seed_all(tb, 0x13579BDFu);
 
-    // The read shape: one row for all 32 banks, the enables choosing which
+    // The read shape: one row for all 16 banks, the enables choosing which
     // answer. A bank whose enable is low must HOLD its previous word rather
     // than return the shared row's, which is what makes the enables a real
     // selection and not decoration.
@@ -394,7 +397,7 @@ TEST_CASE("SmemBankArray: the read side shares one row, the write side does not"
                                          : (next_rand(rng) % kRows);
         uint32_t mask;
         switch (trial) {
-            case 0: mask = 0xFFFFFFFFu; break;
+            case 0: mask = kAllBanks; break;
             case 1: mask = 0x00000001u; break;
             case 2: mask = 0x80000000u; break;
             case 3: mask = 0xAAAAAAAAu; break;
@@ -418,7 +421,7 @@ TEST_CASE("SmemBankArray: the read side shares one row, the write side does not"
     for (int trial = 0; trial < 64; trial++) {
         std::array<uint32_t, kBanks> rows{};
         tb.idle();
-        tb.dut.wr_en = 0xFFFFFFFFu;
+        tb.dut.wr_en = kAllBanks;
         for (int b = 0; b < kBanks; b++) {
             rows[b] = next_rand(rng) % kRows;
             const uint32_t value = next_rand(rng);
@@ -454,7 +457,7 @@ TEST_CASE("SmemBankArray: reads sustain one row per cycle back to back",
     tb.idle();
     for (size_t i = 0; i <= rows.size(); i++) {
         if (i < rows.size()) {
-            tb.dut.rd_en = 0xFFFFFFFFu;
+            tb.dut.rd_en = kAllBanks;
             tb.set_rd_row(rows[i]);
         } else {
             tb.dut.rd_en = 0;
@@ -480,8 +483,8 @@ TEST_CASE("SmemBankArray: reads sustain one row per cycle back to back",
         const uint32_t rd = static_cast<uint32_t>((i + kRows - 1) % kRows);
         const uint32_t wr = static_cast<uint32_t>(i);
         Row value{};
-        tb.dut.rd_en = 0xFFFFFFFFu;
-        tb.dut.wr_en = 0xFFFFFFFFu;
+        tb.dut.rd_en = kAllBanks;
+        tb.dut.wr_en = kAllBanks;
         tb.set_rd_row(rd);
         for (int b = 0; b < kBanks; b++) {
             value[b] = next_rand(rng);
@@ -512,8 +515,8 @@ TEST_CASE("SmemBankArray: a same-row read and write leaves the write landed",
     for (int b = 0; b < kBanks; b++) value[b] = next_rand(rng);
 
     tb.idle();
-    tb.dut.rd_en = 0xFFFFFFFFu;
-    tb.dut.wr_en = 0xFFFFFFFFu;
+    tb.dut.rd_en = kAllBanks;
+    tb.dut.wr_en = kAllBanks;
     tb.set_rd_row(collide_row);
     for (int b = 0; b < kBanks; b++) {
         tb.set_wr_row(b, (b == 9) ? collide_row : 200u);

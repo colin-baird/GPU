@@ -1,6 +1,7 @@
 // smem_bank_array — the scratchpad's storage (spec §5.7): smem_pkg::BANKS
-// independent simple-dual-port banks, BANK_DEPTH x WORD_W each, one
-// prim_ram_sdp wrapper per bank. It is PURE STRUCTURE — no logic, no state of
+// independent simple-dual-port banks, BANK_DEPTH x WORD_W each (16 x 512 x
+// 32 b at the default geometry), one prim_ram_sdp wrapper per bank. It is
+// PURE STRUCTURE — no logic, no state of
 // its own, no reset — so contract rule 2's storage lives in one auditable
 // spot and every addressing, arbitration and clamp decision stays with the
 // units above it.
@@ -13,11 +14,12 @@
 //
 // THE READ SIDE TAKES ONE SHARED ROW, the write side a row per bank. That
 // asymmetry is the datapath's, not this module's: every reader presents one
-// row — the tensor streamer reads a whole bank row, a fast SIMT load is
-// row-uniform by its own fast-path condition, and a slow load enables the one
-// bank the word-serial step elected — while a fast SIMT store spans rows,
-// each bank taking its row from the record the write network delivered to it
-// (spec §5.7).
+// row per cycle — the tensor streamer reads a whole bank row, a fast SIMT load
+// is row-uniform WITHIN THE LANE PHASE it is serving by its own fast-path
+// condition (a later phase simply presents a different row), and a slow load
+// enables the one bank the word-serial step elected — while a fast SIMT store
+// spans rows, each bank taking its row from the record the write network
+// delivered to it (spec §5.7).
 //
 // PORT FLATTENING. Ports are flat vectors rather than unpacked arrays (the
 // synthesizable subset forbids unpacked ports): bank b owns bits
@@ -68,6 +70,13 @@
 // why this module has no rst_n port and why its two Verilator X modes agree. A
 // parent needing defined contents at any other point writes them.
 //
+// DEPTH CASCADING. A bank is BANK_DEPTH x WORD_W = 512 x 32 b, and the M10K's
+// widest simple-dual-port mode at depth 512 is x20 ([H] Table 2-6), so Quartus
+// builds each bank from TWO blocks with the row's high bit selecting between
+// them. That costs one mux level on rd_data_q's cone and nothing else: the
+// read is still accepted at one edge and answered at the next, and the hold
+// semantics above are the wrapper's, unchanged.
+//
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement survives the yosys default
 // frontend (rtl_coding_standard.md § Imports).
@@ -92,9 +101,9 @@ module smem_bank_array (
     input  logic [smem_pkg::BANKS*smem_pkg::WORD_W-1:0]      wr_data
 );
 
-    localparam int BANKS  = smem_pkg::BANKS;       // 32
-    localparam int DEPTH  = smem_pkg::BANK_DEPTH;  // 256
-    localparam int ROW_W  = smem_pkg::BANK_ROW_W;  // 8
+    localparam int BANKS  = smem_pkg::BANKS;       // 16
+    localparam int DEPTH  = smem_pkg::BANK_DEPTH;  // 512
+    localparam int ROW_W  = smem_pkg::BANK_ROW_W;  // 9
     localparam int WORD_W = smem_pkg::WORD_W;      // 32
 
     // genvar declared outside the loop header: Quartus Lite rejects the inline

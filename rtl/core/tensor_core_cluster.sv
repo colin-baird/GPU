@@ -170,42 +170,49 @@
 // ---------------------------------------------------------------------
 // THE OVERWRITE-DATA MUX (the node's only logic)
 //
-// tensor_mem's overwrite port needs a full 1,024-bit row; tensor_drain
-// supplies only the addressing and a payload SELECTOR, because the two payload
-// sources sit on opposite sides of it. The node closes that:
+// tensor_mem's overwrite port needs a full TMEM row; tensor_drain supplies only
+// the addressing and a payload SELECTOR, because the two payload sources sit on
+// opposite sides of it. The node closes that:
 //
 //   TMEMZ   -> the all-zero row (ovw_zero_q).
-//   TMEMLD  -> the scratchpad bank row the streamer has on its return bus this
-//              cycle (smem_rd_data_q, qualified by burst_data_valid_q).
+//   TMEMLD  -> the assembled burst: tensor_stage's held earlier beats
+//              (burst_hold_q) below the beat the streamer has live on its
+//              return bus this cycle (smem_rd_data_q, qualified by
+//              burst_data_valid_q).
 //
-// ALIGNMENT, against the D2 divergence in tensor_drain's header. Write S for
-// the TMEMLD's start cycle:
+// ALIGNMENT. Write S for the TMEMLD's start cycle and B for its burst length
+// (spec §2.2.1: one TMEM row is B = TMEM_FULL_ROW_BITS / (BANKS*32) bank rows,
+// 2 at the default geometry):
 //
-//   S    tensor_seq commits the TMEMLD (it "commits AT its S and cannot lead
-//        at all" — COMMIT LEAD FOLLOWS PHYSICAL BINDING), so str_take fires at
-//        S; tensor_stage's burst_fire is high and drives smem_rd_en /
-//        smem_rd_addr with the burst base under the committed grant.
-//   S+1  the banks present the addressed row on smem_rd_data_q (the one cycle
-//        of registered RAM read that tensor_stage's "THE SMEM READ PIPELINE"
-//        section pins), and tensor_stage's burst_data_valid_q — a register
-//        loaded from burst_fire — is high, marking exactly that row.
-//   S+1  is also C, the sequencer's completion cycle for a move
-//        (TENSOR_MOVE_LAT = 1), so tensor_seq's desc_done_q pulses and
-//        tensor_drain wires ovw_valid_q straight off it.
-//   S+2  tensor_mem presents the write, one cycle after the drive (its depth-1
-//        overwrite port) — the +1 move divergence tensor_drain documents.
+//   S..S+B-1  tensor_seq commits the TMEMLD at S (it "commits AT its S and
+//             cannot lead at all" — COMMIT LEAD FOLLOWS PHYSICAL BINDING), so
+//             str_take fires there and tensor_stage's burst FSM drives
+//             smem_rd_en / smem_rd_addr with the burst's B consecutive bank
+//             rows under the committed grant.
+//   S+1..S+B-1 each EARLIER beat's row reaches smem_rd_data_q one cycle after
+//             its own read (the registered RAM read that tensor_stage's "THE
+//             SMEM READ PIPELINE" section pins) and is captured into
+//             tensor_stage's assembly register, burst_hold_q.
+//   S+B       the LAST beat's row is on smem_rd_data_q and
+//             burst_data_valid_q — a register loaded from that beat's read —
+//             is high, so the whole TMEM row exists this cycle: the held beats
+//             plus the live one. It is also C, the sequencer's chain point for
+//             a TMEMLD, so tensor_seq's desc_done_q pulses and tensor_drain
+//             wires ovw_valid_q straight off it.
+//   S+B+1     tensor_mem presents the write, one cycle after the drive (its
+//             depth-1 overwrite port) — spec §4.6.1's move completion.
 //
 // So ovw_valid_q and burst_data_valid_q are high on the SAME cycle, and the
-// row on the bus then IS this TMEMLD's burst return. The coincidence survives
-// the freeze because both are gated by the same tick_en: burst_fire is
+// row the mux composes then IS this TMEMLD's burst. The coincidence survives
+// the freeze because both are gated by the same tick_en: the burst FSM is
 // !stall-gated in tensor_stage, desc_done_q is a !stall-enabled register in
 // tensor_seq, and smem_rd_data_q holds across a freeze because the banks take
 // the same global wire.
 //
 // burst_data_valid_q cannot be high on a TMEMZ's drive cycle either, so the
 // two selector terms never contend: moves are strictly ordered (§4.6.1), so a
-// TMEMZ behind a TMEMLD started at S1 starts no earlier than C1 = S1+1 and
-// drives at S2+1 >= S1+2, a cycle after the burst return.
+// TMEMZ behind a TMEMLD started at S1 starts no earlier than C1 = S1+B and
+// drives at S2+1 >= S1+B+1, a cycle after the burst's last return.
 //
 // ---------------------------------------------------------------------
 // FREEZE. `stall` is the single COMBINATIONAL backward global writeback-stall
@@ -224,7 +231,7 @@ module tensor_core_cluster #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2.
     parameter int unsigned SLOTS       = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
     // Admitted-but-not-started capacity (tensor_stage's sizing note).
-    parameter int unsigned ADMIT_DEPTH = 8
+    parameter int unsigned ADMIT_DEPTH = 12
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
@@ -317,28 +324,40 @@ module tensor_core_cluster #(
     localparam int ROW_W   = $clog2(DIM);
     localparam int CHUNK_W = DIM * tensor_pkg::TENSOR_ACT_W;
 
+    // TMEMLD burst geometry (spec §2.2.1), shared by the streamer's assembly
+    // register and the overwrite mux that fronts it: one TMEM row is
+    // BURST_BEATS bank rows, of which every beat but the last is held.
+    // HOLD_W mirrors tensor_stage's port width, one bank row at BURST_BEATS
+    // == 1 where nothing is held and a zero-width signal is not expressible.
+    localparam int FILL_W      = BANKS * 32;
+    localparam int FULL_W      = tensor_pkg::TMEM_FULL_ROW_BITS;
+    localparam int BURST_BEATS = FULL_W / FILL_W;
+    localparam int HOLD_W      = (BURST_BEATS > 1) ? (FULL_W - FILL_W)
+                                                   : FILL_W;
+
     // ---- taken-but-not-completed sizing ------------------------------------
     // tensor_cmd_fe's INFLIGHT_DEPTH bounds the ops that have been taken off
     // the arrival queue and have not yet completed. That population is the sum
     // of two independent occupancies, and this node is where both are known:
     //
     //   ADMIT_DEPTH        ops tensor_stage has admitted and not yet started
-    //                      (its admit queue, 8 by default).
+    //                      (its admit queue, 12 by default).
     //   INFLIGHT_STARTED   ops started and not yet completed. A TMMA is in
     //                      flight for the half-open window [S, S +
     //                      TENSOR_TMMA_LAT) and starts land every DIM cycles,
     //                      so the number of starts that window can hold is
     //                      floor(TENSOR_TMMA_LAT / DIM) + 1 = 4 at the default
     //                      geometry (starts at t, t-16, t-32, t-48; the one at
-    //                      t-64 completed at t-9). Moves complete the cycle
-    //                      after they start and never add to the peak.
+    //                      t-64 completed at t-9). Moves complete within a
+    //                      few cycles of their start (TMEMZ at S+2, TMEMLD at
+    //                      S+BURST+1) and never add to the peak.
     //
-    // The bound is therefore 8 + 4 = 12, which is ABOVE tensor_cmd_fe's own
+    // The bound is therefore 12 + 4 = 16, which is ABOVE tensor_cmd_fe's own
     // default of 8 — the unit's header says the exact bound "is a property of
     // the sequencer and the staging buffer; this parameter is the place it
     // gets pinned once those units set it", and this is that place.
     //
-    // Pinned at bound + 4 = 16. The margin is not decoration: inflight_full_q
+    // Pinned at bound + 4 = 20. The margin is not decoration: inflight_full_q
     // is honored by tensor_stage as an admit gate, so a depth that BOUND would
     // delay a fill the timing model runs early and the cluster's cycle counts
     // would drift from the sim's silently, with no interface violation to
@@ -404,6 +423,7 @@ module tensor_core_cluster #(
     logic                    a_rd_valid_q;
     logic [CHUNK_W-1:0]      a_rd_data_q;
     logic                    burst_data_valid_q;
+    logic [HOLD_W-1:0]       burst_hold_q;
 
     tensor_stage #(
         .SLOTS      (SLOTS),
@@ -443,6 +463,7 @@ module tensor_core_cluster #(
         .smem_rd_addr      (smem_rd_addr),
         .smem_rd_data_q    (smem_rd_data_q),
         .burst_data_valid_q(burst_data_valid_q),
+        .burst_hold_q      (burst_hold_q),
         .smem_req          (smem_req),
         .smem_owned_q      (smem_owned_q),
         .smem_port_busy_q  (smem_port_busy_q),
@@ -583,18 +604,29 @@ module tensor_core_cluster #(
     end
 
     // ---- overwrite payload mux (the node's only logic) ---------------------
-    // TMEMZ presents the all-zero row; TMEMLD presents the bank row the
-    // streamer has on its return bus this cycle. The two selector terms are
-    // never both live — see the alignment argument in the header, which also
-    // proves burst_data_valid_q is high on precisely the cycle tensor_drain
-    // drives the port for a TMEMLD.
+    // TMEMZ presents the all-zero row; TMEMLD presents its assembled burst.
+    // The two selector terms are never both live — see the alignment argument
+    // in the header, which also proves burst_data_valid_q is high on precisely
+    // the cycle tensor_drain drives the port for a TMEMLD.
     //
-    // A scratchpad bank row and a TMEM row are the same 1,024 bits by spec
-    // (§5.7's 32 banks x 32 b and §7.1's 32 columns x INT32), which is what
-    // makes TMEMLD a straight row move with no packing on this path.
-    logic [tensor_pkg::TMEM_FULL_ROW_BITS-1:0] ovw_data;
-    assign ovw_data = (!ovw_zero_q && burst_data_valid_q) ? smem_rd_data_q
-                                                          : '0;
+    // A TMEM row is §7.1's TMEM_COLS INT32 accumulators and a scratchpad bank
+    // row is §5.7's BANKS x 32 b, so a burst is BURST_BEATS bank rows read at
+    // ASCENDING addresses and beat k carries TMEM columns
+    // k*BANKS .. k*BANKS+BANKS-1. The composition below is that order: the
+    // beats tensor_stage held in its assembly register, then the live one on
+    // top. No packing beyond the concatenation — the bytes are already in TMEM
+    // column order within a bank row.
+    logic [FULL_W-1:0] burst_row;
+    always_comb begin
+        burst_row = '0;
+        for (int unsigned b = 0; b + 1 < BURST_BEATS; b++) begin
+            burst_row[b*FILL_W +: FILL_W] = burst_hold_q[b*FILL_W +: FILL_W];
+        end
+        burst_row[(BURST_BEATS-1)*FILL_W +: FILL_W] = smem_rd_data_q;
+    end
+
+    logic [FULL_W-1:0] ovw_data;
+    assign ovw_data = (!ovw_zero_q && burst_data_valid_q) ? burst_row : '0;
 
     // ---- tensor memory -----------------------------------------------------
     tensor_mem u_tmem (

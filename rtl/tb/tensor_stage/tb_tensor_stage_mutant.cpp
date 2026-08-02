@@ -21,7 +21,7 @@ using namespace tensor_stage_tb;
 Params defaults() {
     Params p;
     p.slots = 2;
-    p.admit_depth = 8;
+    p.admit_depth = 12;
     return p;
 }
 

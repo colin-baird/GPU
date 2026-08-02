@@ -46,9 +46,10 @@ inline void set_field(uint32_t* words, int lo, int width, uint32_t value) {
 
 // The network rule: for an XOR-mode bit the destination bit is the source
 // position's bit XOR the control value; for a forced bit it is the forced
-// constant. `stages` defaults to the scratchpad's 5 bank-index bits.
+// constant. `stages` defaults to the scratchpad's 4 bank-index bits
+// (smem_pkg::NET_STAGES == BANK_SEL_W at 16 banks).
 inline uint32_t smem_routed_bank(uint32_t pos, uint32_t mode, uint32_t value,
-                                 int stages = 5) {
+                                 int stages = 4) {
     uint32_t bank = 0;
     for (int k = 0; k < stages; k++) {
         const uint32_t vbit = (value >> k) & 1u;

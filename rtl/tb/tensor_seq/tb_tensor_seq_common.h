@@ -740,10 +740,10 @@ void scenario_tmemz_after_tmma(const Params& p) {
     REQUIRE(tb.started().back().residual_lead == p.rd_lead);
 }
 
-// A TMEMLD after a TMMA. It binds the scratchpad read port -- its single
-// full-bandwidth burst IS presented on the take cycle -- so it commits AT its
-// start and cannot lead at all: take = S = C_prev, descriptor at S+1 = its own
-// completion.
+// A TMEMLD after a TMMA. It binds the scratchpad read port -- the first read of
+// its full-bandwidth burst IS presented on the take cycle -- so it commits AT
+// its start and cannot lead at all: take = S = C_prev, descriptor at S+1, and
+// its CHAIN POINT at S + BURST_BEATS, where the whole TMEM row exists.
 template <class Dut>
 void scenario_tmemld_after_tmma(const Params& p) {
     Tb<Dut> tb(p, 0x7E56u);
@@ -754,7 +754,7 @@ void scenario_tmemld_after_tmma(const Params& p) {
     const uint64_t s0 = 1 + p.rd_lead;
     const uint64_t c0 = s0 + p.tmma_lat;
     const uint64_t s_ld = c0;
-    const uint64_t c_ld = s_ld + p.move_lat;
+    const uint64_t c_ld = s_ld + p.burst_beats;
 
     check_takes(tb, {s0, s_ld});
     check_descriptors(tb, {{tmma_desc(p, s0), 0, 0, 0x20, false},
@@ -780,7 +780,7 @@ void scenario_tmemld_grant_gate(const Params& p) {
     check_takes(tb, {grant_at});
     check_descriptors(tb, {{grant_at + 1, static_cast<unsigned>(Op::TMEMLD), 1,
                             0x55, false}});
-    check_dones(tb, {grant_at + p.move_lat});
+    check_dones(tb, {grant_at + p.burst_beats});
     REQUIRE(tb.coverage().grant_denied >= grant_at - 1);
 }
 
@@ -808,19 +808,24 @@ void scenario_move_to_move(const Params& p) {
 
     const uint64_t s0 = c_tile;                // the TMEMZ executes on C
     const uint64_t s1 = s0 + p.move_lat;       // the TMEMLD on the TMEMZ's C
-    const uint64_t s2 = s1 + p.move_lat;       // and the last TMEMZ on its C
+    // ...and the last TMEMZ on the TMEMLD's chain point, which its whole burst
+    // sets rather than move_lat.
+    const uint64_t s2 = s1 + p.burst_beats;
     // The first TMEMZ has been waiting at the head, so it commits RD_LEAD early.
     // The TMEMLD commits at its start. The last TMEMZ only becomes the head the
-    // cycle after the TMEMLD's take, which is its own start cycle, so its lead
-    // clamps to zero -- the commit moves, the start does not.
-    check_takes(tb, {s_tile, s0 - p.rd_lead, s1, s2});
+    // cycle after the TMEMLD's take, so its lead clamps to whatever the burst
+    // leaves between that cycle and its own start -- the commit moves, the
+    // start does not.
+    const uint64_t r2 = p.burst_beats - 1 < p.rd_lead
+                            ? p.burst_beats - 1 : p.rd_lead;
+    check_takes(tb, {s_tile, s0 - p.rd_lead, s1, s2 - r2});
     check_descriptors(
         tb, {{tmma_desc(p, s_tile), 0, 0, 0x20, false},
              {s0 - p.rd_lead + 1, static_cast<unsigned>(Op::TMEMZ), 0, 0x10,
               false},
              {s1 + 1, static_cast<unsigned>(Op::TMEMLD), 1, 0x11, false},
-             {s2 + 1, static_cast<unsigned>(Op::TMEMZ), 2, 0x12, false}});
-    check_dones(tb, {s0 + p.move_lat, s1 + p.move_lat, s2 + p.move_lat});
+             {s2 - r2 + 1, static_cast<unsigned>(Op::TMEMZ), 2, 0x12, false}});
+    check_dones(tb, {s0 + p.move_lat, s1 + p.burst_beats, s2 + p.move_lat});
 }
 
 // The head-visibility clamp: a TMEMZ that only just became the head commits
@@ -956,13 +961,14 @@ inline uint64_t ready2_resident(const Params& p, uint64_t) {
     return 1;  // prefetched while the first tile streams
 }
 inline uint64_t ready2_after_burst(const Params& p, uint64_t c0) {
-    // The TMEMLD's burst rides its own start cycle c0 and blocks every fill
-    // DECISION through it (spec section 4.6.1's non-overlap rule), so the fill
-    // behind it is decided at c0+1 and presents its reads on
-    // c0+2 .. c0+1+fill_reads. str_ready_next3 -- the start gate rd_lead cycles
-    // early, clamped at the fill's first read -- therefore rises at
-    // c0 + 2 + lead_index.
-    return c0 + 2 + p.lead_index();
+    // The TMEMLD's burst runs from its own start cycle c0 through
+    // c0 + burst_beats - 1 and blocks every fill DECISION through its LAST read
+    // (spec section 4.6.1's non-overlap rule), so the fill behind it is decided
+    // at c0 + burst_beats and presents its reads on
+    // c0 + burst_beats + 1 .. c0 + burst_beats + fill_reads. str_ready_next3 --
+    // the start gate rd_lead cycles early, clamped at the fill's first read --
+    // therefore rises at c0 + burst_beats + 1 + lead_index.
+    return c0 + p.burst_beats + 1 + p.lead_index();
 }
 
 template <class Dut>
@@ -986,17 +992,20 @@ void scenario_move_interleave_bubble(const Params& p) {
     INFO("TMEMZ interleave bubble");
     REQUIRE(with_tmemz - back_to_back == p.tmma_lat + p.move_lat - p.dim);
 
-    // A TMEMLD costs more still: its burst may not overlap the fill behind it,
-    // so the second tile is RESIDENCY-bound rather than order-bound -- its
-    // operands land where the fill's own decide/read/lookahead walk puts them.
-    // The fill is decided at C+1, so the lookahead rises at C+2+lead_index and
-    // the start is rd_lead after that. 45 at the defaults.
+    // A TMEMLD costs more still: no beat of its burst may overlap the fill
+    // behind it, so the second tile is RESIDENCY-bound rather than order-bound
+    // -- its operands land where the fill's own decide/read/lookahead walk puts
+    // them. The fill is decided at C + BURST, so the lookahead rises at
+    // C + BURST + 1 + lead_index and the start is rd_lead after that. 50 at the
+    // defaults.
     INFO("TMEMLD interleave bubble");
     REQUIRE(with_tmemld - back_to_back ==
-            p.tmma_lat + 2 + p.lead_index() + p.rd_lead - p.dim);
-    if (p.dim == 16 && p.tmma_lat == 55 && p.rd_lead == 3 && p.fill_reads == 4) {
+            p.tmma_lat + p.burst_beats + 1 + p.lead_index() + p.rd_lead -
+                p.dim);
+    if (p.dim == 16 && p.tmma_lat == 55 && p.rd_lead == 3 &&
+        p.fill_reads == 8 && p.burst_beats == 2) {
         REQUIRE(with_tmemz - back_to_back == 40);
-        REQUIRE(with_tmemld - back_to_back == 45);
+        REQUIRE(with_tmemld - back_to_back == 50);
     }
 }
 

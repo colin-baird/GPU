@@ -151,17 +151,22 @@ constexpr int COLS = static_cast<int>(gpu_sim::TMEM_BANKS);
 constexpr unsigned DIM = gpu_sim::TENSOR_ARRAY_DIM;
 
 // smem_pkg's scratchpad geometry (spec §5.7), restated rather than read from
-// the DUT: 8192 words over 32 banks is 256 bank rows of 128 bytes.
+// the DUT: 8192 words over 16 banks is 512 bank rows of 64 bytes. The SIMT
+// datapath is BANKS wide and a warp is LANES wide, so a warp access is served
+// in SMEM_PHASES cycles.
 constexpr int SMEM_LANES = 32;
-constexpr int SMEM_BANKS = 32;
-constexpr uint32_t SMEM_ROWS = 256;
-constexpr uint32_t SMEM_ROW_BYTES = 128;
-// The write network's per-lane record: {valid, row[7:0], data[31:0]}, 41 bits,
-// 32 of them per engine presentation (1312 bits = 41 Verilated words).
-constexpr int SMEM_REC_W = 41;
+constexpr int SMEM_BANKS = 16;
+constexpr int SMEM_PHASES = SMEM_LANES / SMEM_BANKS;
+constexpr uint32_t SMEM_ROWS = 512;
+constexpr uint32_t SMEM_ROW_BYTES = 64;
+// The write network's per-position record: {valid, row[8:0], data[31:0]},
+// 42 bits, BANKS of them per engine presentation (672 bits = 21 Verilated
+// words).
+constexpr int SMEM_REC_W = 42;
 constexpr int SMEM_REC_ROW_LSB = 32;
-constexpr int SMEM_REC_VALID_BIT = 40;
-constexpr int SMEM_ENG_REC_WORDS = 41;
+constexpr int SMEM_REC_ROW_W = 9;
+constexpr int SMEM_REC_VALID_BIT = 41;
+constexpr int SMEM_ENG_REC_WORDS = 21;
 // smem_fifo_entry_t is 2089 bits = 66 Verilated words. Packed-struct layout,
 // first member in the most significant bits:
 //   st_data [1023:0] | lane_addr [2047:1024] | active_mask [2079:2048]
@@ -169,14 +174,15 @@ constexpr int SMEM_ENG_REC_WORDS = 41;
 constexpr int SMEM_ENTRY_WORDS = 66;
 
 // A LOAD's service-cycle count, spec §5.7's occupancy as smem_unit realizes
-// it: a fast load issues its one bank read at t+1 and its routed word reaches
-// the result slots a cycle behind the bank (the read network's pipeline cut);
-// a slow one spends two cycles per election, then the two delivery ranks, then
-// that same cut. Stated once here so no site below hand-solves it. A store is
-// one cycle shorter either way, and nothing injected here is a store.
+// it: a FAST load issues one bank read per LANE PHASE and its routed words
+// reach the result slots a cycle behind the bank that presented them (the read
+// network's pipeline cut); a SLOW one spends two cycles per election, then the
+// two delivery ranks, then that same cut. Stated once here so no site below
+// hand-solves it. A store is one cycle shorter either way, and nothing injected
+// here is a store.
 uint64_t load_service_cycles(uint32_t distinct_words) {
     return (distinct_words == 1u)
-               ? 2u
+               ? (SMEM_PHASES + 1u)
                : (2u * static_cast<uint64_t>(distinct_words) + 3u);
 }
 
@@ -1039,8 +1045,8 @@ int main(int argc, char** argv) {
             smem_set_field(&dut.core.eng_cl_rec[0], base, 32,
                            scratch_word(row * SMEM_BANKS +
                                         static_cast<uint32_t>(b)));
-            smem_set_field(&dut.core.eng_cl_rec[0], base + SMEM_REC_ROW_LSB, 8,
-                           row);
+            smem_set_field(&dut.core.eng_cl_rec[0], base + SMEM_REC_ROW_LSB,
+                           SMEM_REC_ROW_W, row);
             smem_set_field(&dut.core.eng_cl_rec[0],
                            base + SMEM_REC_VALID_BIT, 1, 1u);
         }
@@ -1052,10 +1058,14 @@ int main(int argc, char** argv) {
     dut.tick();
 
     // The preload read back through the SIMT load path before anything else
-    // runs: a stride-1 access spans all 32 banks at one row, so one step
-    // retires every lane and the whole row is checked at once. Without this a
-    // preload that silently wrote the wrong rows would show up much later as an
-    // operand mismatch with no way to tell the two apart.
+    // runs: a stride-1 access spans BANKS banks at one row per LANE PHASE, so
+    // one service cycle per phase retires every lane and two whole bank rows
+    // are checked at once. A word past the end of the scratchpad reads zero
+    // (spec §5.7's no-fault out-of-range read), which is what the last row's
+    // upper phase sees. Without this a preload that silently wrote the wrong
+    // rows would show up much later as an operand mismatch with no way to tell
+    // the two apart.
+    constexpr uint32_t SMEM_SIZE_WORDS = SMEM_ROWS * SMEM_BANKS;
     for (uint32_t row : {0u, 137u, SMEM_ROWS - 1}) {
         SimtAccess check;
         check.active_mask = 0xFFFFFFFFu;
@@ -1064,7 +1074,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < SMEM_LANES; i++) {
             const uint32_t word = row * SMEM_BANKS + static_cast<uint32_t>(i);
             check.lane_addr[static_cast<size_t>(i)] = word << 2;
-            check.want_data[static_cast<size_t>(i)] = scratch_word(word);
+            check.want_data[static_cast<size_t>(i)] =
+                word < SMEM_SIZE_WORDS ? scratch_word(word) : 0u;
         }
         dut.core.fifo_push = 1;
         dut.drive_entry(check);

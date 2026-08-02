@@ -12,6 +12,6 @@
     "ge": 0
   },
   "registers": {
-    "expect": "~13.8K informational: smem_unit's ~11.6K FF (8,436 of 4 x 2,109 b decoupling FIFO + ~3,150 of pending entry, residual/capture state and result gather) plus ~2.2K of probe scaffolding. A count near 5K would mean the FIFO left the flops for block RAM (rule 2), which the m10k assertion also catches. The m10k equality doubles as the shared-read-row packing question: FEWER than 32 is a budget-row finding (the TMEM 64->52 mechanism), surfaced as a loud assertion failure on purpose"
+    "expect": "~15.9K informational: smem_unit's ~13.7K FF (8,356 of 4 x 2,089 b decoupling FIFO + 116 of verdict sidecar + ~5.2K of pending entry, residual/capture state, network cut rows and result gather) plus ~2.2K of probe scaffolding. A count near 5K would mean the FIFO left the flops for block RAM (rule 2). The m10k equality is 16 banks x 2 depth-cascaded blocks (512x32 exceeds one M10K's x32 depth): MORE than 32 means a fabric structure (the FIFO or the sidecar) was inferred into block RAM -- a rule 2 violation; FEWER than 32 means the fitter cross-block-packed the depth cascade -- a budget-row finding. Both surface as loud assertion failures on purpose"
   }
 }

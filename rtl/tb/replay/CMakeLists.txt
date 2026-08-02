@@ -118,15 +118,10 @@ function(add_rtl_replay_capture)
     set(_prefix ${RTL_REPLAY_TRACE_DIR}/${ARG_NAME})
     add_test(NAME rtl_replay_capture_${ARG_NAME}
              COMMAND ${ARG_BENCH} ${ARG_ARGS})
-    # GPU_SIM_SHARED_MEM_BANKS pins the capture to the 32-bank geometry the
-    # shipped RTL scratchpad and tensor units implement: the sim's
-    # architectural default is 16 banks (spec sec 5.7), and a 16-bank trace
-    # would be rejected by the replay executables' geometry check. Remove the
-    # pin in the changeset that narrows the RTL to 16 banks.
     set_tests_properties(rtl_replay_capture_${ARG_NAME} PROPERTIES
         FIXTURES_SETUP rtl_replay_trace_${ARG_NAME}
         ENVIRONMENT
-            "GPU_SIM_TENSOR_BOUNDARY_TRACE=${_prefix};GPU_SIM_TENSOR_BOUNDARY_TRACE_LAUNCH=${ARG_LAUNCH};GPU_SIM_SHARED_MEM_BANKS=32")
+            "GPU_SIM_TENSOR_BOUNDARY_TRACE=${_prefix};GPU_SIM_TENSOR_BOUNDARY_TRACE_LAUNCH=${ARG_LAUNCH}")
     set(rtl_replay_trace_${ARG_NAME}
         ${_prefix}.${ARG_LAUNCH}.trace PARENT_SCOPE)
 endfunction()

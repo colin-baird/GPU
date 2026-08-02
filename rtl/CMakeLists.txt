@@ -413,12 +413,12 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # (tb/tensor_stage/) plus its bound SVA and the admit queue's own
         # checker. Two parameterizations as separate Verilated models -- the
         # shipped defaults, and a wider slot pool at the MINIMUM admit depth
-        # the header's sizing note permits -- crossed
+        # the header's sizing note permits (FILL_READS + 2) -- crossed
         # with the rule-5 X-discipline double-run.
         rtl_read_filelist(TENSOR_STAGE_FILES tensor_stage.f)
-        set(STAGE_SFX   s2a8 s4a5)
-        set(STAGE_SLOTS 2    4)
-        set(STAGE_ADMIT 8    5)
+        set(STAGE_SFX   s2a12 s4a10)
+        set(STAGE_SLOTS 2     4)
+        set(STAGE_ADMIT 12    10)
         list(LENGTH STAGE_SFX _stage_n)
         math(EXPR _stage_last "${_stage_n} - 1")
         set(STAGE_SVA
@@ -499,7 +499,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      TOP_MODULE tensor_stage_mut
                      PREFIX Vtensor_stage_mut
                      VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_${_mut}
-                                    -GSLOTS=2 -GADMIT_DEPTH=8)
+                                    -GSLOTS=2 -GADMIT_DEPTH=12)
             add_test(NAME rtl_tb_tensor_stage_mutate_${_mut_lc}
                      COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
                              $<TARGET_FILE:${_tb}> ${_scenario})
@@ -521,7 +521,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  SOURCES ${TENSOR_STAGE_MUT_FILES}
                  TOP_MODULE tensor_stage_mut
                  PREFIX Vtensor_stage_mut
-                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -GSLOTS=2 -GADMIT_DEPTH=8)
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -GSLOTS=2 -GADMIT_DEPTH=12)
         add_test(NAME rtl_tb_tensor_stage_mutant_baseline
                  COMMAND tb_rtl_tensor_stage_mut_baseline)
 
@@ -784,15 +784,15 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      PREFIX Vbutterfly_net_read
                      VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode}
-                                    -GWIDTH=32 -GSTAGES=5 -GMERGE=0)
+                                    -GWIDTH=32 -GSTAGES=4 -GMERGE=0)
             verilate(${_tb}
                      SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/common/butterfly_net.sv
                      TOP_MODULE butterfly_net
                      PREFIX Vbutterfly_net_write
                      VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode}
-                                    -GWIDTH=41 -GSTAGES=5 -GMERGE=1
-                                    -GVALID_BIT=40)
+                                    -GWIDTH=42 -GSTAGES=4 -GMERGE=1
+                                    -GVALID_BIT=41)
             # Both forms WITH the scratchpad's pipeline cuts, so each
             # equivalence scenario has both sides of its claim in one binary.
             verilate(${_tb}
@@ -801,16 +801,16 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      PREFIX Vbutterfly_net_write_p
                      VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode}
-                                    -GWIDTH=41 -GSTAGES=5 -GMERGE=1
-                                    -GVALID_BIT=40 -GPIPE_MASK=5)
+                                    -GWIDTH=42 -GSTAGES=4 -GMERGE=1
+                                    -GVALID_BIT=41 -GPIPE_MASK=5)
             verilate(${_tb}
                      SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/common/butterfly_net.sv
                      TOP_MODULE butterfly_net
                      PREFIX Vbutterfly_net_read_p
                      VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode}
-                                    -GWIDTH=32 -GSTAGES=5 -GMERGE=0
-                                    -GPIPE_MASK=4)
+                                    -GWIDTH=32 -GSTAGES=4 -GMERGE=0
+                                    -GPIPE_MASK=2)
             add_test(NAME rtl_tb_butterfly_net_x${xmode} COMMAND ${_tb})
         endforeach()
 

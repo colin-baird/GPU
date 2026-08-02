@@ -1,9 +1,9 @@
 // synth_probe_smem — standalone fit-assertion top for smem_unit at its default
-// shape (spec §5.7: 32 banks x 256 words x 32 b, a 4-entry SIMT decoupling
-// FIFO of 2,089-bit records plus their routing verdict). The DUT transitively
-// pins smem_bank_array (the 32 prim_ram_sdp wrappers), smem_route_detect, the
-// two butterfly_net instances and smem_serial_drain, so this one fit covers
-// the whole scratchpad tree.
+// shape (spec §5.7: 16 banks x 512 words x 32 b served in two lane phases, a
+// 4-entry SIMT decoupling FIFO of 2,089-bit records plus their routing
+// verdict). The DUT transitively pins smem_bank_array (the 16 prim_ram_sdp
+// wrappers), smem_route_detect, the two butterfly_net instances and
+// smem_serial_drain, so this one fit covers the whole scratchpad tree.
 //
 // ENG_WRITE_CLIENT selects which engine write path is measured: 1 (default)
 // shares the write network with the copy engine, 0 gives the engine dedicated
@@ -12,38 +12,42 @@
 //
 // RESOURCES ARE THE FIRST QUESTION, and unusually so for a unit probe: this is
 // the tree's second storage unit and the first whose bank count the budget
-// ledger still carries as a geometry estimate. 32 M10K is the claim — one block
-// per bank at 100% fill (256 x 32 b is prim_ram_sdp's pinned configuration,
-// P5). Two ways it could come back wrong, and they mean opposite things:
+// ledger still carries as a geometry estimate. 32 M10K is the claim — 16 banks
+// of 512 x 32 b, each depth-cascaded across TWO blocks because the M10K's
+// widest simple-dual-port mode at depth 512 is x20. Two ways it could come back
+// wrong, and they mean opposite things:
 //
 //   - FEWER than 32 is an OPEN QUESTION rather than a failure, and the reason
-//     it is open is the read side: all 32 banks now share ONE row address and
+//     it is open is the read side: all 16 banks share ONE row address and
 //     differ only in their enables, which is exactly the same-control shape
 //     that let the fitter pack TMEM from 64 blocks into 52 (P6). If it packs
 //     here the count drops and the budget ledger's SMEM row changes; the write
 //     ports still carry a row per bank, which is what may keep it from
 //     applying at all. Either answer is a finding.
-//   - MORE than 32 is a rule-2 violation. The one structure that could produce
-//     it is the SIMT decoupling FIFO: 4 x 2,089 b, deliberately an
-//     rtl/common/fifo_reg (flops) rather than a fifo_ram, because 4 entries in
-//     block RAM would burn ~53 M10K at ~1.5% occupancy. If the fitter infers
-//     memory for it anyway, the count lands near 85 rather than 32 and the
-//     ledger's SMEM row is wrong by a factor of nearly three.
+//   - MORE than 32 is a rule-2 violation, and there are now two structures
+//     that could produce it. The SIMT decoupling FIFO is 4 x 2,089 b,
+//     deliberately an rtl/common/fifo_reg (flops) rather than a fifo_ram,
+//     because 4 entries in block RAM would burn ~53 M10K at ~1.5% occupancy;
+//     if the fitter infers memory for it anyway the count lands near 85. The
+//     verdict SIDECAR is the smaller one, 4 x 29 b, and it is written as a flat
+//     packed vector with a decoded enable per slot precisely because the
+//     unpacked-array form with a variable write index is the inference pattern.
 //
 // TIMING IS THE SECOND QUESTION, and three candidate paths carry it:
 //
 //   1. THE DETECTOR CONE. smem_route_detect folds 32 lanes x 30 word bits into
-//      a fast verdict and 10 control bits. It sits at the FIFO's INPUT, so it
-//      is a push-to-flop path and never in the bank-access path — but it is
-//      the widest reduction in the unit.
+//      a fast verdict, 8 control bits and a row + range verdict PER LANE PHASE.
+//      It sits at the FIFO's INPUT, so it is a push-to-flop path and never in
+//      the bank-access path — but it is the widest reduction in the unit.
 //   2. THE WORD-SERIAL STEP. smem_serial_drain broadcasts the leader's 30-bit
 //      word to 32 comparators and folds the result back into the residual:
 //      residual_q -> serve -> residual_q is the loop that must close in one
 //      cycle, and the write network's select values hang off the same step.
-//   3. THE TWO BUTTERFLIES' SELECT FAN-OUT. Ten control bits reach 32 x 5
-//      2:1 muxes on the read side and 32 x 5 on the (41-bit) write side. The
-//      levels are few; the fan-out is what to watch, and it is the named
-//      suspect the P11 routing failure makes worth watching.
+//   3. THE TWO BUTTERFLIES' SELECT FAN-OUT, now with the lane-phase mux rank
+//      ahead of each. Eight control bits reach 16 x 4 2:1 muxes on the read
+//      side and 16 x 4 on the (42-bit) write side. The levels are few; the
+//      fan-out is what to watch, and it is the named suspect the P11 routing
+//      failure makes worth watching.
 //
 // A miss on any of them costs a pipeline stage inside an occupancy the spec
 // fixes at shared_mem_bram_latency_cycles + n, which is a spec renegotiation
@@ -94,10 +98,11 @@
 //     writeback arbiter's tag registers) — and it keeps every output
 //     register-terminated for STA without stacking a fold tree on the DUT's
 //     combinational cone.
-//   - THE OUTPUT FOLD IS PIPELINED, and each 1,024-bit bus is folded in EIGHT
-//     128-bit partials rather than one tree: a single 1,024-input XOR is ~10
-//     LUT levels of pure harness artifact, which is exactly the failure mode
-//     that cost P9 two fits.
+//   - THE OUTPUT FOLD IS PIPELINED, and every wide bus is folded in 128-bit
+//     partials rather than one tree — EIGHT for the 1,024-bit writeback bus,
+//     FOUR for the 512-bit bank row: a single 1,024-input XOR is ~10 LUT levels
+//     of pure harness artifact, which is exactly the failure mode that cost P9
+//     two fits.
 //
 // Synthesis-only: never simulated, never part of the SM. Probe assertions live
 // in expected.json, checked by ../common/parse_fit.py. Written to the
@@ -115,25 +120,27 @@ module synth_probe_smem #(
 );
 
     localparam int LANES    = smem_pkg::LANES;                    // 32
-    localparam int BANKS    = smem_pkg::BANKS;                    // 32
+    localparam int BANKS    = smem_pkg::BANKS;                    // 16
     localparam int WORD_W   = smem_pkg::WORD_W;                   // 32
     localparam int ADDR_W   = smem_pkg::ADDR_W;                   // 15
     localparam int WARP_W   = smem_pkg::WARP_W;                   // 3
     localparam int DEST_W   = smem_pkg::DEST_W;                   // 5
-    localparam int ROW_BITS = smem_pkg::BANK_ROW_BITS;            // 1024
+    localparam int ROW_BITS = smem_pkg::BANK_ROW_BITS;            // 512
     localparam int FIFO_W   = smem_pkg::FIFO_ENTRY_W;             // 2089
     localparam int SIZE_W   = $clog2(smem_pkg::FIFO_DEPTH + 1);   // 3
-    localparam int SEL_W    = smem_pkg::BANK_SEL_W;               // 5
-    localparam int WREC_W   = smem_pkg::WREC_W;                   // 41
-    localparam int CL_REC_W = BANKS * WREC_W;                     // 1312
+    localparam int SEL_W    = smem_pkg::BANK_SEL_W;               // 4
+    localparam int WREC_W   = smem_pkg::WREC_W;                   // 42
+    localparam int CL_REC_W = BANKS * WREC_W;                     // 672
 
     // Bit position of active_mask inside smem_fifo_entry_t: the two
     // LANES x WORD_W payload fields (lane_addr, st_data) sit below it.
     localparam int MASK_LSB = 2 * LANES * WORD_W;                 // 2048
 
-    // Number of 128-bit partial folds over each 1,024-bit bus.
-    localparam int RD_PARTS  = 8;
-    localparam int RD_PART_W = ROW_BITS / RD_PARTS;               // 128
+    // Partial folds of 128 bits each: the writeback bus is one word per lane,
+    // the bank-row bus one word per bank.
+    localparam int PART_W    = 128;
+    localparam int WB_PARTS  = (LANES * WORD_W) / PART_W;         // 8
+    localparam int RD_PARTS  = ROW_BITS / PART_W;                 // 4
 
     // ---- stimulus ---------------------------------------------------------
     // One FIFO-record-wide shift register supplies the whole decoupling FIFO
@@ -303,9 +310,9 @@ module synth_probe_smem #(
     localparam int CTL_W = 1 + 1 + 1 + WARP_W + DEST_W;
     logic [CTL_W-1:0] ctl_cap_q;
 
-    // Stage 1b: partial folds over the registered outputs. Each 1,024-bit bus
-    // is split RD_PARTS ways so no fold exceeds ~3 LUT levels.
-    logic [RD_PARTS-1:0] fold_wb_q;
+    // Stage 1b: partial folds over the registered outputs. Each wide bus is
+    // split into PART_W-bit partials so no fold exceeds ~3 LUT levels.
+    logic [WB_PARTS-1:0] fold_wb_q;
     logic [RD_PARTS-1:0] fold_rd_q;
     logic                fold_reg_q;
 
@@ -322,9 +329,11 @@ module synth_probe_smem #(
         end else begin
             ctl_cap_q  <= {strm_port_busy_q, eng_wr_port_busy_q,
                            store_path_quiescent_q, wb_warp_q, wb_dest_q};
+            for (int unsigned k = 0; k < WB_PARTS; k++) begin
+                fold_wb_q[k] <= ^wb_data_q[k*PART_W +: PART_W];
+            end
             for (int unsigned k = 0; k < RD_PARTS; k++) begin
-                fold_wb_q[k] <= ^wb_data_q[k*RD_PART_W +: RD_PART_W];
-                fold_rd_q[k] <= ^strm_rd_data_q[k*RD_PART_W +: RD_PART_W];
+                fold_rd_q[k] <= ^strm_rd_data_q[k*PART_W +: PART_W];
             end
             fold_reg_q <= ^{fifo_full_q, fifo_size_q, wb_valid_q};
             fold_q     <= (^fold_wb_q) ^ (^fold_rd_q) ^ fold_reg_q

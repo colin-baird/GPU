@@ -1,5 +1,5 @@
 // synth_probe_tensor_stage — standalone fit-assertion top for tensor_stage at
-// its default shape: SLOTS = 2, DIM = 16, BANKS = 32, ADMIT_DEPTH = 8.
+// its default shape: SLOTS = 2, DIM = 16, BANKS = 16, ADMIT_DEPTH = 12.
 //
 // The probe question is the READ-OUT PATH. The staging buffer is a flop array
 // by decision (no RAM, no wrapper — see the unit header's geometry rationale),
@@ -16,7 +16,7 @@
 // the SELECT stage (key forward mux -> XOR -> 5:32 decode -> flop, plus the
 // bypass compare against the in-flight fill) and does the MUX stage (40-term
 // one-hot AND-OR over 128 bits -> flop) each close, and what does the buffer
-// plus its 1,024-bit write fan-out cost in ALMs?
+// plus its 512-bit write fan-out cost in ALMs?
 //
 // What this probe does NOT measure: the cross-module path from the sequencer's
 // start decision into the (combinational) index port. The stimulus here comes
@@ -24,14 +24,14 @@
 // is the unit's own truth; the sequencer-side leg is a cluster-fit question.
 //
 // Secondary questions the same fit answers: the ALM cost of ~8 Kb of buffer
-// plus its 1,024-bit-wide write path (the ledger row in
+// plus its 512-bit-wide write path (the ledger row in
 // resources/fpga_resource_budget.md), and whether the fill address generator,
 // the slot lifetime counters and the ownership handshake add anything to the
 // critical path.
 //
-// Reading the numbers: the register count includes this probe's own 1,024-bit
-// stimulus shift register, which is ~1 K flops of scaffolding on top of the
-// unit's ~8 K of buffer. The stimulus MUST be 1,024 distinct bits — a
+// Reading the numbers: the register count includes this probe's own 512-bit
+// stimulus shift register, which is ~0.5 K flops of scaffolding on top of the
+// unit's ~8 K of buffer. The stimulus MUST be 512 distinct bits — a
 // replicated or constant fill would let the fitter collapse the very read mux
 // the probe exists to measure.
 //
@@ -77,16 +77,23 @@ module synth_probe_tensor_stage (
 
     localparam int SLOTS   = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS;  // 2
     localparam int DIM     = tensor_pkg::TENSOR_ARRAY_DIM;         // 16
-    localparam int BANKS   = tensor_pkg::SMEM_BANKS;               // 32
+    localparam int BANKS   = tensor_pkg::SMEM_BANKS;               // 16
     localparam int CMD_W   = tensor_pkg::TENSOR_CMD_W;             // 48
-    localparam int FILL_W  = BANKS * 32;                           // 1024
+    localparam int FILL_W  = BANKS * 32;                           // 512
     localparam int CHUNK_W = DIM * tensor_pkg::TENSOR_ACT_W;       // 128
     localparam int SLOT_W  = $clog2(SLOTS);                        // 1
     localparam int ROW_W   = $clog2(DIM);                          // 4
     localparam int ADDR_W  = tensor_pkg::SMEM_ADDR_W;              // 15
+    localparam int FULL_W  = tensor_pkg::TMEM_FULL_ROW_BITS;       // 1024
+    // The TMEMLD assembly register: every burst beat but the last, mirroring
+    // the unit's port width.
+    localparam int HOLD_W  = (FULL_W > FILL_W) ? (FULL_W - FILL_W) : FILL_W;
+    // Number of 128-bit partial folds over it: a wide XOR tree in one stage is
+    // harness critical path, even off a registered output.
+    localparam int HOLD_PARTS = HOLD_W / CHUNK_W;                  // 4
 
     // ---- stimulus ---------------------------------------------------------
-    // One 1,024-bit shift register supplies the fill return (all distinct
+    // One 512-bit shift register supplies the fill return (all distinct
     // bits), the command record, and the read indices; a small control shifter
     // supplies the handshake requests.
     logic [FILL_W-1:0] data_q;
@@ -163,6 +170,7 @@ module synth_probe_tensor_stage (
     logic                smem_rd_en;
     logic [ADDR_W-1:0]   smem_rd_addr;
     logic                burst_data_valid_q;
+    logic [HOLD_W-1:0]   burst_hold_q;
     logic                smem_req;
     logic                smem_owned_q;
     logic                smem_acquire;
@@ -175,7 +183,7 @@ module synth_probe_tensor_stage (
         .SLOTS      (SLOTS),
         .DIM        (DIM),
         .BANKS      (BANKS),
-        .ADMIT_DEPTH(8)
+        .ADMIT_DEPTH(12)
     ) u_stage (
         .clk               (clk),
         .rst_n             (rst_n),
@@ -203,6 +211,7 @@ module synth_probe_tensor_stage (
         .smem_rd_addr      (smem_rd_addr),
         .smem_rd_data_q    (data_q),
         .burst_data_valid_q(burst_data_valid_q),
+        .burst_hold_q      (burst_hold_q),
         .smem_req          (smem_req),
         .smem_owned_q      (smem_owned_q),
         .smem_port_busy_q  (smem_port_busy_q),
@@ -227,17 +236,19 @@ module synth_probe_tensor_stage (
 
     // Registered outputs and the wide data buses keep the partial-fold form:
     // they are already flop-to-flop, so no capture stage is owed.
-    logic fold_w_q;
-    logic fold_a_q;
-    logic fold_reg_q;
-    logic fold_q;
+    logic                  fold_w_q;
+    logic                  fold_a_q;
+    logic                  fold_reg_q;
+    logic [HOLD_PARTS-1:0] fold_hold_q;
+    logic                  fold_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            ctl_cap_q  <= '0;
-            fold_w_q   <= 1'b0;
-            fold_a_q   <= 1'b0;
-            fold_reg_q <= 1'b0;
-            fold_q     <= 1'b0;
+            ctl_cap_q   <= '0;
+            fold_w_q    <= 1'b0;
+            fold_a_q    <= 1'b0;
+            fold_reg_q  <= 1'b0;
+            fold_hold_q <= '0;
+            fold_q      <= 1'b0;
         end else begin
             ctl_cap_q  <= {seq_take, smem_acquire, smem_req, smem_rd_en,
                            smem_rd_addr, str_valid, str_cmd, str_w_slot,
@@ -247,7 +258,11 @@ module synth_probe_tensor_stage (
             fold_a_q   <= ^a_rd_data_q;
             fold_reg_q <= ^{w_rd_valid_q, a_rd_valid_q, burst_data_valid_q,
                             smem_owned_q};
-            fold_q     <= fold_w_q ^ fold_a_q ^ fold_reg_q ^ (^ctl_cap_q);
+            for (int unsigned k = 0; k < HOLD_PARTS; k++) begin
+                fold_hold_q[k] <= ^burst_hold_q[k*CHUNK_W +: CHUNK_W];
+            end
+            fold_q     <= fold_w_q ^ fold_a_q ^ fold_reg_q ^ (^ctl_cap_q)
+                        ^ (^fold_hold_q);
         end
     end
     assign dout = fold_q;

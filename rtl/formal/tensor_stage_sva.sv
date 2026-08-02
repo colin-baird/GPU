@@ -17,6 +17,10 @@
 // the order right and the length wrong (or vice versa) fails a different
 // property of the same family rather than slipping between them.
 //
+// THE BURST SHADOW is the same idea on the move path: a TMEMLD reads BURST
+// aligned bank rows on consecutive cycles from its take, and the row exists one
+// cycle after the LAST of them.
+//
 // THE SHADOW CARRIES THE DECIDE/ACT SPLIT. An op is ADMITTED at cycle F and the
 // fill it decided presents its FIRST read at F+1, so the shadow has a staging
 // flop of its own: `sh_go_q`. The decide cycle itself must present no read at
@@ -32,8 +36,8 @@
 module tensor_stage_sva #(
     parameter int unsigned SLOTS       = 2,
     parameter int unsigned DIM         = 16,
-    parameter int unsigned BANKS       = 32,
-    parameter int unsigned ADMIT_DEPTH = 8
+    parameter int unsigned BANKS       = 16,
+    parameter int unsigned ADMIT_DEPTH = 12
 ) (
     input logic                                    clk,
     input logic                                    rst_n,
@@ -109,6 +113,52 @@ module tensor_stage_sva #(
     logic burst_now;
     assign burst_now = str_take && !stall && str_valid &&
                        (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMLD);
+
+    // ---- the shadow TMEMLD burst -------------------------------------------
+    // A move reads BURST aligned bank rows on consecutive cycles from the take
+    // (spec section 2.2.1): beat 0 rides burst_now off the admitted head, and
+    // the remaining beats walk the row base the take captured. The shadow keeps
+    // its own base and beat index so the address of every beat, not just the
+    // first, is a statement about the admit stream alone.
+    localparam int BURST = tensor_pkg::TENSOR_TMEMLD_BURST;
+    localparam logic [31:0] BURST_W = BURST[31:0];
+
+    logic              sh_burst_run_q;
+    logic [31:0]       sh_burst_idx_q;
+    logic [ADDR_W-1:0] sh_burst_base_q;
+
+    logic        sh_burst_read;
+    logic        sh_burst_last;
+    logic [31:0] sh_burst_idx;
+    assign sh_burst_read = burst_now || sh_burst_run_q;
+    assign sh_burst_idx  = burst_now ? 32'd0 : sh_burst_idx_q;
+    assign sh_burst_last = sh_burst_read && ((sh_burst_idx + 32'd1) >= BURST_W);
+
+    logic [ADDR_W-1:0] sh_burst_addr;
+    assign sh_burst_addr =
+        burst_now ? str_cmd.a_base
+                  : (sh_burst_base_q +
+                     (sh_burst_idx_q[ADDR_W-1:0] << ROW_SH));
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_burst_run_q  <= 1'b0;
+            sh_burst_idx_q  <= 32'd0;
+            sh_burst_base_q <= '0;
+        end else if (tick) begin
+            if (burst_now) begin
+                sh_burst_run_q  <= BURST_W != 32'd1;
+                sh_burst_idx_q  <= 32'd1;
+                sh_burst_base_q <= {str_cmd.a_base[ADDR_W-1:ROW_SH],
+                                    {ROW_SH{1'b0}}};
+            end else if (sh_burst_run_q) begin
+                sh_burst_idx_q <= sh_burst_idx_q + 32'd1;
+                if ((sh_burst_idx_q + 32'd1) >= BURST_W) begin
+                    sh_burst_run_q <= 1'b0;
+                end
+            end
+        end
+    end
 
     // ---- the shadow fill engine --------------------------------------------
     // sh_go_q is the decide/act flop: a decision made this cycle presents its
@@ -230,6 +280,10 @@ module tensor_stage_sva #(
     // row on the port during X + RD_LEAD.
     logic [RD_LEAD-1:0] sh_w_en_q;
     logic [RD_LEAD-1:0] sh_a_en_q;
+    // burst_data_valid_q marks the cycle the WHOLE TMEM row exists: the beats
+    // before the last are in the streamer's assembly register and the last one
+    // is live on the return bus, so the pulse rides one cycle behind the LAST
+    // beat's read.
     logic               sh_burst_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -239,7 +293,7 @@ module tensor_stage_sva #(
         end else if (tick) begin
             sh_w_en_q  <= {sh_w_en_q[RD_LEAD-2:0], w_rd_en};
             sh_a_en_q  <= {sh_a_en_q[RD_LEAD-2:0], a_rd_en};
-            sh_burst_q <= burst_now;
+            sh_burst_q <= sh_burst_last;
         end
     end
 
@@ -269,9 +323,9 @@ module tensor_stage_sva #(
     // ...and nothing else ever drives the address port. A fill read and a burst
     // are the only two sources, and the burst's address is its own base.
     p_no_stray_read: assert property (@(posedge clk) disable iff (!rst_n)
-        smem_rd_en |-> (sh_run || burst_now));
+        smem_rd_en |-> (sh_run || sh_burst_read));
     p_burst_addr: assert property (@(posedge clk) disable iff (!rst_n)
-        (burst_now && !sh_run) |-> (smem_rd_addr == str_cmd.a_base));
+        (sh_burst_read && !sh_run) |-> (smem_rd_addr == sh_burst_addr));
     // Every read is a WHOLE aligned bank row, which is what makes it
     // conflict-free by construction (spec section 4.6.1).
     p_read_aligned: assert property (@(posedge clk) disable iff (!rst_n)
@@ -279,7 +333,7 @@ module tensor_stage_sva #(
     // The fill and the burst are STRUCTURALLY exclusive: there is no arbiter
     // between them, so they may never both want the port.
     p_fill_burst_exclusive: assert property (@(posedge clk) disable iff (!rst_n)
-        !(sh_run && burst_now));
+        !(sh_run && sh_burst_read));
     // No read outside a held grant (spec section 5.7's absolute-priority
     // ownership).
     p_no_read_without_grant: assert property (@(posedge clk) disable iff (!rst_n)

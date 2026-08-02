@@ -124,42 +124,38 @@ replay expectations, with captures consumed verbatim and all comparison shims
 mechanical gate `rtl_mutant_drift_<unit>` (`rtl/tb/mutant_drift_guard.py`) pinning mutant copies
 against future drift.
 
-**The SMEM scratchpad cluster is the fixed-mapping successor datapath, at prototype scope**
-(2026-08-01): `smem_pkg` + `smem_bank_array` (32 × `prim_ram_sdp` 32b×256 `OUTPUT_REG=0`, read
-side now ONE shared row address + per-bank enables), `smem_route_detect` (the per-bit XOR/force
-routability detector at the FIFO input; its verdict is registered into a 4-slot SIDECAR beside
-the detector's own folds rather than widening the queue record, and each slot's ready bit gates
-the pop), a read butterfly
-and a 41-bit-record write butterfly (`rtl/common/butterfly_net`, merge stages valid-steered,
-low-bit-first stage order = the §5.7 highest-merged-lane store winner), `smem_serial_drain` (the
-word-serial slow path: one distinct word per TWO-CYCLE election with broadcast merge, split into
-a gather half and a serve half with the leader word registered between them), and `smem_unit`
-(occupancy `bram_latency + n` with **four** service counts, load and store no longer identical —
-fast store `n = 1`, fast load `n = 2`, slow store `n = 2W + 2`, slow load `n = 2W + 3`: an
-election costs two cycles, its result passes through two registered delivery ranks before it
-touches the banks, and BOTH butterflies carry `PIPE_MASK` register rows — write 2, read 1, the
-read cut being the +1 every load pays; a head is poppable at push+2, the sidecar's admission +1;
-SIMT FIFO + both port-grant gates
-+ loser-holds writeback + `store_path_quiescent_q` + the no-stall freeze exemption all carried
-over; copy-engine write path behind `ENG_WRITE_CLIENT` — 1 = client of the shared write network,
-the preferred form, 0 = dedicated bank-order ports). The frozen fast predicate is the sim's
-`smem_fixed_mapping_fast_path()`: routable per-bit family, loads row-uniform, stores
-bijective-or-row-uniform (the faithful degree-1 store check is deliberately excluded — its
-collision-group row compare synthesized ~5× the detector's logic at twice the depth for a shape
-worth ≤0.1% on the GPT-2 chains). Verification is deliberately **L0 + smoke only** (lint clean
-across both `ENG_WRITE_CLIENT` values and both `--x-assign` modes; directed smokes for the three
-new modules gated against the sim's predicate/count helpers by random sweep; the prior
-L1–L3 collateral for the retired datapath is deleted, and the full ladder is rebuilt against
-fit-confirmed RTL) — the agreed prototype-first sequencing: fit gate first, then the §5.7
-rewrite, sim realignment and ladder rebuild. **Update 2026-08-02: the §5.7 rewrite has landed
-ahead of the fit gate, at the NARROWED geometry** — the spec now specifies the phased fixed
-bank→slot service at a **16-bank default** (2 lane phases, low first) and the sim's
-fixed-mapping charge is default-on with the idealized phased costs (fast = 2 phase cycles,
-slow = distinct words; tensor fill and `TMEMLD` burst geometry-derived); this 32-bank
-prototype's round-5 pipeline terms (two-cycle election, delivery ranks, the read cut, the
-admission +1) remain registered divergences the narrowed rebuild re-derives — tracked in
-`UNTESTED.md`. The replay capture fixtures pin `GPU_SIM_SHARED_MEM_BANKS=32` so tier 1 stays
-same-geometry.
+**The SMEM scratchpad cluster implements the architectural 16-bank phased datapath**
+(narrowed 2026-08-02 from the 32-bank prototype, retaining its pipeline structure): `smem_pkg` +
+`smem_bank_array` (16 × `prim_ram_sdp` 32b×512 `OUTPUT_REG=0` — two depth-cascaded M10K per
+bank, read side ONE shared row address + per-bank enables), `smem_route_detect` (the per-bit
+XOR/force routability detector at the FIFO input, folding t/bank disagreement over all 32 lanes
+— one verdict per access, controls shared across phases — with PER-PHASE row/OOB folds; its
+29-bit verdict is registered into a 4-slot SIDECAR beside the folds, now a flat packed vector
+with per-slot decoded-enable writes and a case read mux so nothing is left for RAM inference to
+match, and each slot's ready bit gates the pop), a 16-position read butterfly and a
+42-bit-record write butterfly (`rtl/common/butterfly_net` at 4 stages, merge stages
+valid-steered, low-bit-first stage order), `smem_serial_drain` (word-serial slow path, one
+distinct word per TWO-CYCLE election with broadcast merge), and `smem_unit` (the phased fast
+path: a `pop_phase_q` one-hot shift register issues the low 16 lanes first then the high 16
+through the shared networks — the §5.7 service order that makes the highest-merged-lane store
+winner hold across phases, recorded in the header as an ordering commitment; occupancy
+`bram_latency + n` with fast store `n = 2`, fast load `n = 3`, slow store `n = 2W + 2`, slow
+load `n = 2W + 3`; both butterflies carry `PIPE_MASK` register rows — write 2, read 1, the read
+cut being the +1 every load pays; a head is poppable at push+2, the sidecar's admission +1;
+SIMT FIFO + both port-grant gates + loser-holds writeback + `store_path_quiescent_q` + the
+no-stall freeze exemption all carried over; copy-engine write path behind `ENG_WRITE_CLIENT` —
+1 = client of the shared write network, the preferred form, 0 = dedicated bank-order ports).
+The fast predicate is the sim's `smem_fixed_mapping_fast_path()` verbatim: routable per-bit
+family shared across phases, loads per-phase row-uniform, stores bijective-or-per-phase-row-
+uniform (the degree-1 store check remains deliberately excluded — its collision-group row
+compare synthesized ~5× the detector's logic at twice the depth for a shape worth ≤0.1% on the
+GPT-2 chains). The tensor streamer narrowed in the same changeset: 512-b fill port, 8-read
+fills (B rows then A) inside the 16-cycle tile shadow, a 10-cycle grant window, a 2-beat
+`TMEMLD` burst assembled through a 512-b hold register, `ADMIT_DEPTH` 12. Verification remains
+**L0 + smoke** under the open settle-first window (lint clean across both `ENG_WRITE_CLIENT`
+values and both `--x-assign` modes; directed smokes gated against the sim's predicate/count
+helpers; replay fixtures now capture at the architectural 16-bank default — the 32-bank pin is
+removed); the full ladder rebuild waits on the P14 fit gate and sim realignment.
 
 Scope notes standing from the SMEM bring-up: the single-port fallback
 (`shared_mem_dual_port=false`) is **out of RTL scope** (no parameter, no logic — sim-only, as the
@@ -182,40 +178,36 @@ non-viable at SM level (tensor 15.6 K + scatter datapath 27 K + the unbuilt SIMT
 ALM). What places cleanly: the banks, the grants/FIFO/schedule FSM, and everything the tensor
 fill / engine row-write paths use — the refuted element is exactly the arbitrary single-cycle
 lane↔bank permutation. The successor — fixed bank→slot mapping with word-serial slow-path
-scatters (`project-plans/surely-routing-swallow.md`) — is prototyped above. **P13 round 1
-(2026-08-02): the routability question is ANSWERED — both engine-write variants place and route
-cleanly** at 12,097 ALM (P13b, shared write network — 659 ALM cheaper, the confirmed form) /
-12,756 (P13a), M10K == 32 exact; **timing failed round 1** (−16.3 ns, all reported failing pairs
-in the slow-path election-to-bank cone), and the registered delivery stage was the fix. **Round 2
-(P13b): 12,295 ALM / 13,919 regs, slack −6.76 ns** — the election cone came off the bank path;
-the response was two `PIPE_MASK` rows in the write butterfly and a second delivery rank carrying
-a balanced-tree winner and the last verdict. **Round 3 (P13b): 12,058 ALM / 16,782 regs / 32
-M10K, slack −4.68 ns** — the write butterfly's own segments now CLOSE, and all three remaining
-failing families are SOURCE cones: the election serve loop (`residual_q`/`pend_word_q` →
-`residual_q`, ~10.7 ns), the read capture (`bank_rd_data_q` → `res_data_q`, ~10 ns of five routed
-mux hops off the 32 M10K columns), and the issue-enable fans (`residual_q` → bank read port /
-write-net cut registers, ~9.7–9.9 ns, dominated by the 32-input `|residual_q` fold). The round-4
-response was one per family — the two-cycle election, ONE `PIPE_MASK` row in the read butterfly
-with a capture alignment rank, and pop-registered issue bits. **Round 4 (P13b): 11,947 ALM /
-17,768 regs / 32 M10K, slack −1.634 ns** — a 3 ns recovery with resources flat (111 ALM *down*
-against ≈+1.1 K registers), and the failure shape collapsed from three source-cone families to
-one structural item plus sub-nanosecond stragglers: the worst family (~8.1 ns) is the DETECTOR
-VERDICT CONE — active-mask / lane-address bits → the disagreement folds → the verdict field of
-the FIFO record's registers — with the second tier at −0.78..−0.92 in high-fanout pop-cone terms
-into the 1,024 `res_data_q` registers and routing-dominated slices at the network cuts. The
-round-5 response is shipped — the **verdict sidecar** (bare FIFO record, verdict registered into
-a 4 × 20 b bank beside the folds, net ≈+11 FF, costing one cycle of FIFO admission) and clearing
-`res_data_q` on the pop-registered `just_popped_q` — and **the round-5 P13b re-probe is the
-standing gate**. P12 (composed-cluster fit) stays on hold behind it.
+scatters (`project-plans/surely-routing-swallow.md`) — is prototyped above. **The 32-bank P13 timing-closure campaign is RETIRED (2026-08-02), five rounds, endpoint
+recorded.** Round 1 answered the routability question — both engine-write variants place and
+route cleanly (P13b, the shared write network, 659 ALM cheaper than P13a's dedicated ports) —
+and rounds 2–5 were successive structural responses to the failing-path families: the
+registered delivery stage (−16.3 → −6.76 ns), two write-butterfly `PIPE_MASK` rows + a second
+delivery rank (→ −4.68), the two-cycle election + the read-butterfly row + pop-registered
+issue bits (→ −1.634), and the verdict sidecar + `res_data_q` clear-on-pop. The **round-5
+endpoint** (results under `rtl/synth/probes/results/rtl-smem-p13b/`): **11,888 ALM / 17,755
+regs / 0 DSP / slack −1.114 ns — and 33 M10K**: Quartus inferred the sidecar's unpacked
+`sc_ctrl_q[4]` array (variable-index write) into a block RAM, failing `m10k == 32` and
+defeating the sidecar's purpose — the detector cone terminated at RAM data-in registers
+instead of placeable flops, and the round's worst families ran through it. The campaign's
+datapath is superseded by the 16-bank phased geometry, so the endpoint stands as the recorded
+32-bank verdict rather than being iterated further; its two durable lessons ship in the
+narrowed build (the flattened sidecar, and the retained pipeline structure whose cones all
+halve in width). **P14a/P14b — the same probe at the narrowed geometry, jobs
+`rtl-smem-n16{a,b}` — are the standing GO/NO-GO gate** (150 MHz slack ≥ 0, m10k == 32 as 16
+two-block depth cascades, and the ALM delta vs 11,888 as the narrowing's primary measure).
+P12 (composed-cluster fit) stays on hold behind it, together with the P9/P10 streamer re-fits
+the narrowing owes.
 
-**The read-network cut costs +1 cycle on every scratchpad LOAD, and that is an accepted
-divergence pending realignment.** It is the term that makes load and store occupancies differ for
-the first time. Sim-projected cost (sim experiment, not hardware): GPT-2 prefill **+5.26%**,
-softmax **+8.4%**. It joins the two-cycle election and the delivery ranks as registered
-small-divergence entries the post-GO sim realignment folds into one charge model. The list now
-also carries the **FIFO-admission +1** — the verdict sidecar's ready bit makes a head poppable at
-push+2 rather than push+1, the sole observable the sidecar moves and one that may vanish rather
-than be absorbed, since the detector is drawn to migrate into the AGEN stage at LD/ST bring-up.
+**Registered scratchpad divergences vs the sim's idealized phased charge (sim n = fast ? 2 :
+W), re-derived at the narrowed geometry.** The fast STORE now converges exactly (RTL n = 2 =
+the sim's two phase cycles — the divergence the narrowing dissolved). What remains: the
+read-network cut's **+1 on every load** (fast load n = 3; sim-projected at 32 banks: GPT-2
+prefill +5.26%, softmax +8.4% — re-projection owed at realignment), the slow path's
+**two-cycle election + two delivery ranks** (slow store 2W+2, slow load 2W+3 vs the sim's W),
+and the **FIFO-admission +1** (head poppable at push+2 — the sidecar's ready bit; the entry
+most likely to vanish outright, since the detector is drawn to migrate into the AGEN stage at
+LD/ST bring-up). The post-P14 sim realignment folds the survivors into one charge model.
 
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:
@@ -228,15 +220,17 @@ the latency-only term instead of a full extra cycle of occupancy per load.
 Simulator realignment history (current sim state): `array_latency() =
 tensor_array_input_stage_depth + 2·array_dim + tensor_mac_pipeline_depth` (knobs, defaults 1 and 3)
 and `tmem_rmw_pipeline_depth` (3 — odd is load-bearing) give `tmma_completion_offset()` = **S+55**,
-the RTL-true tile latency; a TMEMZ/TMEMLD completes at **S+2** but hands the next op a chain point
-of **S+1** (the two are distinct: the successor chains on the start schedule, the write presentation
-trails it — `kMoveChainOffset` vs `kMoveCompletionOffset`); a fill is decided at cycle *k* and
-reads on *k+1..k+4*, so a cold tile's start gate opens at decide+5 and the SMEM grant window is 6
-cycles. Cadence is untouched at 16 cyc/tile — the latency shift is paid once per *drained run*
+the RTL-true tile latency; a TMEMZ completes at **S+2** with chain point **S+1**, and a TMEMLD's
+burst of B = `128/(shared_mem_banks*4)` reads (**2** at the 16-bank default) completes at
+**S+B+1** with chain point **S+B** — the chain point is completion−1 for both move classes (the
+successor chains on the start schedule, the write presentation trails it); a fill is decided at
+cycle *k* and reads on *k+1..k+8* (8 = one 64-B bank row per cycle over both 256-B tiles), so a
+cold tile's start gate opens at decide+9 and the SMEM grant window is 10 cycles of the 16-cycle
+tile shadow. Cadence is untouched at 16 cyc/tile — the latency shift is paid once per *drained run*
 (+0.057% for S+33→S+51; the S+51→S+54 step plus the parity issue gate then netted −0.23%) and is
 visible only in short-drained-run decode attention. The sharpest workload-visible consequence is
-the move-interposed bubble: a TMEMLD between two TMMAs now costs 45 cycles against back-to-back,
-up from 43 (the residency gate dominates there, so the chain/completion split does not reach it);
+the move-interposed bubble: a TMEMLD between two TMMAs costs **50** cycles against back-to-back
+at the 16-bank geometry (B + F + 40 = 2 + 8 + 40, pinned in `test_tensor_orchestrator`);
 consecutive moves execute and complete on consecutive cycles rather than every other cycle. The warp scheduler's structural `TMEMRD` parity issue gate (outcome
 `TMEM_PORT_PARITY`, counter `tmemrd_parity_gate_cycles`) keeps `TMEMRD` a fixed 1-cycle execute
 op.
@@ -255,7 +249,8 @@ tests find bugs, and what fraction of bugs do they find that nothing else did?
 
 | Date | Unit | Event | Detail | Bugs found (gate that caught each) |
 |---|---|---|---|---|
-| — | — | — | (no entries yet — policy adopted 2026-08-02; the first entries land with the SMEM ladder rebuild after the P13 fit gate) | — |
+| 2026-08-02 | smem_* + tensor streamer | TB/harness update pass for the 16-bank narrowing (mechanical re-derivation of all smoke/directed/replay/lockstep expectations at the new geometry; one sanctioned smoke case added: cross-phase duplicate-store winner in the high phase, guarding the winner-tree `SEL_W`→`LANE_W` widening) | 266/268 `rtl_` green on completion | 1 RTL bug: the narrowed streamer's SMEM grant released early vs the sim on mixed move+TMMA streams (**gate: L3 lockstep**, `rtl_lockstep_tensor_cluster` — nothing else caught it: all directed TBs, SVA and all 76 replays were green over the same code). Also 2 harness-contract gaps fixed (driver could fire a take mid-burst; the stage model lacked the §2.2 group remap) — harness bugs, not RTL. Root cause of the RTL bug: `tensor_stage`'s TMEMLD non-overlap block armed off the admit-queue PUSH, which a head-bypassed admit suppresses — the follow-on fill decided one cycle early, observable only at burst > 1. Instructive corollary: the L1 contract model (`tensor_stage_model.h`) carried the IDENTICAL push-keyed arm, so the directed suite was structurally blind to it — a shared-error class only an independent reference (the L3 lockstep against the sim, or L1 authored from the spec per the ladder's design) can catch. Model + mutant copy fixed in the same changeset |
+| 2026-08-02 | smem_unit (32-bank endpoint) | — (not an authoring pass; logged as a gate-caught bug) | — | 1 RTL bug: the verdict sidecar's unpacked `sc_ctrl_q[4]` array was inferred into a block RAM, violating rule 2 and defeating the sidecar (**gate: Quartus fit**, P13 round-5 report — no simulation tier can see it). Fixed structurally in the narrowed build (flat packed vector + decoded-enable writes) |
 
 ## Key Real-Weights Gates
 

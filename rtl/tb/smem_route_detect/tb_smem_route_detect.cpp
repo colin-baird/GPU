@@ -9,9 +9,9 @@
 //     the RTL then takes, so a divergence is a cycle-count divergence.
 //   * The named idiom vectors below state what the answer OUGHT to be from the
 //     access pattern alone (identity, XOR-swizzle, broadcast, segmented
-//     broadcast, rotation, row straddle, force-bit multi-row), so a shared
-//     mistake in the two implementations is still visible where the idiom's
-//     verdict is obvious.
+//     broadcast, rotation, per-phase row split, within-phase row straddle,
+//     force-bit multi-row), so a shared mistake in the two implementations is
+//     still visible where the idiom's verdict is obvious.
 //
 // WHAT THE CONTROLS ARE CHECKED AGAINST. A verdict is only useful if the mode
 // and value bits it emits actually route the mapping, so every fast vector is
@@ -37,17 +37,26 @@ namespace {
 using smem_tb::set_field;
 
 constexpr int kLanes = 32;
-constexpr int kBanks = 32;
+constexpr int kBanks = 16;                 // smem_pkg::BANKS
+constexpr int kPhases = kLanes / kBanks;   // smem_pkg::PHASES
+constexpr int kStages = 4;                 // smem_pkg::NET_STAGES
+constexpr int kRowW = 9;                   // smem_pkg::BANK_ROW_W
 constexpr int kWidxW = 30;
+constexpr uint32_t kBankMask = kBanks - 1u;
+constexpr uint32_t kRowMask = (1u << kRowW) - 1u;
+constexpr uint32_t kCtrlMask = (1u << kStages) - 1u;
 constexpr uint32_t kSizeWords = 8192;      // shared_mem_size_words
 
+// The row and range verdicts are PER LANE PHASE: the read side drives one
+// shared row address per service cycle, so uniformity is required within a
+// phase and a phase may name a different row from its neighbour (spec §5.7).
 struct Verdict {
     bool fast_load = false;
     bool fast_store = false;
     uint32_t mode = 0;
     uint32_t value = 0;
-    uint32_t shared_row = 0;
-    bool shared_oob = false;
+    std::array<uint32_t, kPhases> shared_row{};
+    std::array<bool, kPhases> shared_oob{};
 };
 
 // One access: 32 lane WORD indices plus the active mask.
@@ -74,15 +83,24 @@ Verdict detect(const Access& access) {
     dut.eval();
     Verdict v;
     // smem_route_verdict_t is a packed struct, so its FIRST member occupies
-    // the most significant bits: fast_load[20], fast_store[19], mode[18:14],
-    // value[13:9], shared_row[8:1], shared_oob[0].
+    // the most significant bits: fast_load[29], fast_store[28], mode[27:24],
+    // value[23:20], shared_row[19:2] (phase p at [2 + p*9 +: 9]),
+    // shared_oob[1:0].
+    constexpr int kOobLsb = 0;
+    constexpr int kRowLsb = kOobLsb + kPhases;
+    constexpr int kValueLsb = kRowLsb + kPhases * kRowW;
+    constexpr int kModeLsb = kValueLsb + kStages;
     const uint32_t raw = dut.verdict;
-    v.shared_oob = (raw & 1u) != 0u;
-    v.shared_row = (raw >> 1) & 0xFFu;
-    v.value = (raw >> 9) & 0x1Fu;
-    v.mode = (raw >> 14) & 0x1Fu;
-    v.fast_store = ((raw >> 19) & 1u) != 0u;
-    v.fast_load = ((raw >> 20) & 1u) != 0u;
+    for (int p = 0; p < kPhases; p++) {
+        v.shared_oob[static_cast<size_t>(p)] =
+            ((raw >> (kOobLsb + p)) & 1u) != 0u;
+        v.shared_row[static_cast<size_t>(p)] =
+            (raw >> (kRowLsb + p * kRowW)) & kRowMask;
+    }
+    v.value = (raw >> kValueLsb) & kCtrlMask;
+    v.mode = (raw >> kModeLsb) & kCtrlMask;
+    v.fast_store = ((raw >> (kModeLsb + kStages)) & 1u) != 0u;
+    v.fast_load = ((raw >> (kModeLsb + kStages + 1)) & 1u) != 0u;
     return v;
 }
 
@@ -92,15 +110,18 @@ void check_fast_controls(const Access& access, const Verdict& v,
     for (int i = 0; i < kLanes; i++) {
         if (((access.active_mask >> i) & 1u) == 0u) continue;
         const uint32_t word = access.word[static_cast<size_t>(i)];
-        const uint32_t bank = word & (kBanks - 1u);
+        const uint32_t bank = word & kBankMask;
+        // Lane i rides NETWORK POSITION i & (BANKS-1) on its own phase's
+        // service cycle, and the controls are shared across the phases.
+        const uint32_t pos = static_cast<uint32_t>(i) & kBankMask;
+        const size_t phase = static_cast<size_t>(i) / kBanks;
         INFO("lane " << i);
-        REQUIRE(smem_tb::smem_routed_bank(static_cast<uint32_t>(i), v.mode,
-                                          v.value) == bank);
+        REQUIRE(smem_tb::smem_routed_bank(pos, v.mode, v.value) == bank);
         if (is_load) {
-            // The load path reads ONE row on every bank, so the shared row and
-            // the range verdict must be this lane's too.
-            REQUIRE(v.shared_row == ((word >> 5) & 0xFFu));
-            REQUIRE(v.shared_oob == (word >= kSizeWords));
+            // The load path reads ONE row on every bank per service cycle, so
+            // this lane's phase must carry this lane's row and range verdict.
+            REQUIRE(v.shared_row[phase] == ((word >> kStages) & kRowMask));
+            REQUIRE(v.shared_oob[phase] == (word >= kSizeWords));
         }
     }
 }
@@ -169,40 +190,62 @@ TEST_CASE("SmemRouteDetect: identity, XOR-swizzle and broadcast are fast",
 
 TEST_CASE("SmemRouteDetect: a rotation is not in the family",
           "[rtl][smem][detect]") {
-    // lane l -> bank (l + 1) % 32. Adding is not XORing: t(l) = bank ^ l
-    // disagrees on the carry bits, and so does bank, so the mapping is
-    // unroutable in both directions.
+    // lane l -> bank (l + 1) & (BANKS-1). Adding is not XORing:
+    // t(l) = bank ^ (l & (BANKS-1)) disagrees on the carry bits, and so does
+    // bank, so the mapping is unroutable in both directions.
     expect("rotate by one",
            make([](uint32_t l) { return 64u * 32u + ((l + 1u) & 31u); }), false,
            false);
 }
 
-TEST_CASE("SmemRouteDetect: a straddling row is load-slow and store-fast",
+TEST_CASE("SmemRouteDetect: phases naming different rows are still fast",
           "[rtl][smem][detect]") {
-    // word = 16 + l. The mapping lane l -> bank (16 + l) & 31 is exactly the
-    // XOR by 16 (adding 16 to a 5-bit value never carries past bit 4), so it
-    // is all-XOR bijective; what splits the access is that words 16..47 span
-    // TWO bank rows. A load needs one shared row and is therefore slow, while
-    // the store's bijective arm carries a row per lane and is fast.
+    // word = 16 + l: stride-1 across the warp, which spans TWO bank rows —
+    // but the split falls exactly on the phase boundary, so each phase is
+    // row-uniform on its own. The read side drives row 1 on phase 0's service
+    // cycle and row 2 on phase 1's, and the access is fast in BOTH directions.
+    // This is the shape that separates the per-phase row rule from a
+    // whole-warp one, which would call it load-slow.
     const Access a = make([](uint32_t l) { return 16u + l; });
+    const Verdict v = detect(a);
+    check_against_sim(a, v);
+    REQUIRE(v.fast_load);
+    REQUIRE(v.fast_store);
+    REQUIRE(v.mode == 0u);          // all-XOR: no bit forces
+    REQUIRE(v.shared_row[0] == 1u);
+    REQUIRE(v.shared_row[1] == 2u);
+    check_fast_controls(a, v, true);
+    check_fast_controls(a, v, false);
+}
+
+TEST_CASE("SmemRouteDetect: rows differing WITHIN a phase are load-slow",
+          "[rtl][smem][detect]") {
+    // bank = l & (BANKS-1) — all-XOR bijective, so the store's bijective arm
+    // carries a row per lane and is fast — while the row alternates with lane
+    // bit 0, so neither phase is row-uniform. The one shared row address a
+    // service cycle drives cannot serve both, so the load is word-serial.
+    const Access a =
+        make([](uint32_t l) { return 16u * (l & 1u) + (l & kBankMask); });
     const Verdict v = detect(a);
     check_against_sim(a, v);
     REQUIRE(!v.fast_load);
     REQUIRE(v.fast_store);
-    REQUIRE(v.mode == 0u);          // all-XOR: no bit forces
+    REQUIRE(v.mode == 0u);
     check_fast_controls(a, v, false);
 }
 
 TEST_CASE("SmemRouteDetect: a force-bit multi-row store is slow",
           "[rtl][smem][detect]") {
-    // word = (l & 1) * 32 + (l & 15): bank = word & 31 collapses lanes onto
-    // 16 banks (bit 4 of the bank is always 0, a forced bit) while the ROW
-    // alternates with lane bit 0. Its conflict degree is 1, but the store fast
-    // path is deliberately narrowed to bijective-or-row-uniform, so this takes
-    // the word-serial path — the narrowing that keeps a collision-group row
-    // compare out of the detector.
-    const Access a =
-        make([](uint32_t l) { return ((l & 1u) * 32u) + (l & 15u); });
+    // bank = (l & (BANKS-1)) & ~1: bank bit 0 is always 0, a FORCED bit, so
+    // lanes 2k and 2k+1 of one phase collide on a bank — while the ROW
+    // alternates with lane bit 0, so the colliding pair does not even share a
+    // row. The store fast path is deliberately narrowed to
+    // bijective-or-row-uniform, so this takes the word-serial path in both
+    // directions — the narrowing that keeps a collision-group row compare out
+    // of the detector.
+    const Access a = make([](uint32_t l) {
+        return 16u * (l & 1u) + ((l & kBankMask) & ~1u);
+    });
     const Verdict v = detect(a);
     check_against_sim(a, v);
     REQUIRE(!v.fast_load);
@@ -243,7 +286,8 @@ TEST_CASE("SmemRouteDetect: the range verdict rides the shared row",
     const Verdict v = detect(a);
     check_against_sim(a, v);
     REQUIRE(v.fast_load);
-    REQUIRE(v.shared_oob);
+    REQUIRE(v.shared_oob[0]);
+    REQUIRE(v.shared_oob[1]);
 
     // In range, and the same shape: the verdict must not fire on an address
     // that merely has high row bits.
@@ -251,8 +295,12 @@ TEST_CASE("SmemRouteDetect: the range verdict rides the shared row",
     const Verdict vb = detect(b);
     check_against_sim(b, vb);
     REQUIRE(vb.fast_load);
-    REQUIRE(!vb.shared_oob);
-    REQUIRE(vb.shared_row == (((kSizeWords - 32u + 5u) >> 5) & 0xFFu));
+    REQUIRE(!vb.shared_oob[0]);
+    REQUIRE(!vb.shared_oob[1]);
+    for (int p = 0; p < kPhases; p++) {
+        REQUIRE(vb.shared_row[static_cast<size_t>(p)] ==
+                (((kSizeWords - 32u + 5u) >> kStages) & kRowMask));
+    }
 }
 
 TEST_CASE("SmemRouteDetect: agrees with the timing model over a sweep",
@@ -265,15 +313,15 @@ TEST_CASE("SmemRouteDetect: agrees with the timing model over a sweep",
     for (int trial = 0; trial < 4000; trial++) {
         Access a;
         a.active_mask = (trial % 4 == 0) ? (rnd() | 1u) : 0xFFFFFFFFu;
-        const uint32_t base_row = rnd() % 256u;
-        const uint32_t xor_v = rnd() & 31u;
-        const uint32_t force_mask = rnd() & 31u;
-        const uint32_t force_v = rnd() & 31u;
-        const int kind = static_cast<int>(rnd() % 5u);
+        const uint32_t base_row = rnd() % 512u;
+        const uint32_t xor_v = rnd() & kCtrlMask;
+        const uint32_t force_mask = rnd() & kCtrlMask;
+        const uint32_t force_v = rnd() & kCtrlMask;
+        const int kind = static_cast<int>(rnd() % 6u);
         for (int i = 0; i < kLanes; i++) {
             const uint32_t l = static_cast<uint32_t>(i);
             uint32_t bank = 0;
-            for (int k = 0; k < 5; k++) {
+            for (int k = 0; k < kStages; k++) {
                 const uint32_t bit = ((force_mask >> k) & 1u) != 0u
                                          ? ((force_v >> k) & 1u)
                                          : (((l >> k) & 1u) ^
@@ -285,10 +333,15 @@ TEST_CASE("SmemRouteDetect: agrees with the timing model over a sweep",
                 case 0: break;                              // row-uniform
                 case 1: row = base_row + (l & 1u); break;   // two rows
                 case 2: row = base_row + l; break;          // a row per lane
-                case 3: bank = (l + 1u) & 31u; break;       // a rotation
+                case 3: bank = (l + 1u) & kBankMask; break; // a rotation
+                // A row per PHASE: uniform inside each service cycle and
+                // different across them -- the shape the per-phase rule
+                // accepts and a whole-warp rule would reject.
+                case 4: row = base_row + (l / kBanks); break;
                 default: row = base_row + (rnd() % 3u); break;
             }
-            a.word[static_cast<size_t>(i)] = ((row & 0x1FFFFFFu) << 5) | bank;
+            a.word[static_cast<size_t>(i)] =
+                ((row & 0x3FFFFFFu) << kStages) | bank;
         }
         const Verdict v = detect(a);
         INFO("trial " << trial);

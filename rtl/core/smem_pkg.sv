@@ -10,7 +10,7 @@
 // ("implicitly declared outside of a module"), while accepting the identical
 // reference inside a module — so the tree's package layer must be a forest,
 // not a graph (rtl_coding_standard.md § Packages). Both copies are the spec
-// §5.7 defaults (8192 words / 32 banks / 32 KB), the config knobs
+// §5.7 defaults (8192 words / 16 banks / 32 KB), the config knobs
 // shared_mem_size_words and shared_mem_banks; a change to one is a change to
 // both, and the merge point is the tree-wide root package that will also
 // absorb MAX_WARPS (tensor_pkg's own note). The composition top that
@@ -26,10 +26,20 @@
 //
 // Word index = byte_addr >> 2; bank = word & (BANKS - 1); the bank's row is
 // the word index above the bank field, word[BANK_ROW_W+BANK_SEL_W-1 :
-// BANK_SEL_W]. With BANKS = 32 consecutive words fall in consecutive banks, so
-// a stride-1 warp access hits all 32 banks exactly once. One bank is therefore
-// BANK_DEPTH = SIZE_WORDS / BANKS words deep — 256 x 32 b, exactly one M10K at
-// 100% fill (prim_ram_sdp's pinned configuration).
+// BANK_SEL_W]. Consecutive words fall in consecutive banks, so a stride-1
+// warp access touches each of the BANKS banks exactly PHASES times — once per
+// LANE PHASE. One bank is BANK_DEPTH = SIZE_WORDS / BANKS words deep —
+// 512 x 32 b, which Quartus depth-cascades into two M10K blocks (the block's
+// widest simple-dual-port mode at depth 512 is x20, so a 32-bit word spans a
+// pair; prim_ram_sdp carries the mapping).
+//
+// LANE PHASES. The SIMT datapath is BANKS wide, not LANES wide: a warp access
+// is served in PHASES = LANES / BANKS service cycles, cycle p carrying lanes
+// [p*BANKS, (p+1)*BANKS) through the networks, LOW PHASE FIRST. The phase
+// order is an architectural commitment (spec §5.7's duplicate-store winner
+// rule): a cross-phase duplicate store is written by both phases, and the
+// higher phase landing last is what extends "highest-indexed lane wins" past
+// the width of one phase.
 //
 // ---------------------------------------------------------------------
 // The SIMT decoupling FIFO record (spec §5.7's second AGU FIFO)
@@ -67,8 +77,17 @@
 // per-stage controls are a 2-bit {mode, value} pair per bank-index bit. The
 // verdict below is what a detector computes from the 32 lane word indices
 // ONCE, at the FIFO input, and what then waits BESIDE the queue until its
-// entry is popped: the fast-path decision plus the 10 control bits and the
-// shared row a fast access needs. It never sits in the bank-access path.
+// entry is popped: the fast-path decision plus the control bits and the
+// per-phase shared row a fast access needs. It never sits in the bank-access
+// path.
+//
+// THE CONTROLS ARE SHARED ACROSS PHASES, THE ROWS ARE PER PHASE. Spec §5.7
+// fixes the mapping family once for the whole access — one detector verdict,
+// one {mode, value} pair per bank-index bit, applied on every phase's service
+// cycle — while row uniformity is only required WITHIN a phase, because the
+// read side drives one shared row address per service cycle and may drive a
+// different one on the next. shared_row therefore holds PHASES rows, phase p
+// at [p*BANK_ROW_W +: BANK_ROW_W], and shared_oob one range verdict per phase.
 //
 // smem_route_verdict_t is the detector's raw answer, carrying BOTH direction
 // verdicts because the detector does not read the access's direction;
@@ -77,12 +96,13 @@
 // verdict does not widen the record, because a fold with one period to spend
 // needs a placeable endpoint far more than it needs a shared one.
 //
-// The write network's payload is one record per lane: the lane's store word,
-// the bank row it targets, and a valid bit. Carrying the row alongside the
-// data is what lets a fast store span several rows — each bank takes its
-// write-port row from the record delivered to it, so the network IS the
-// per-bank row delivery. The valid bit is the network's merge key (it must be
-// the record's TOP bit, WREC_VALID_BIT, which butterfly_net is told).
+// The write network's payload is one record per NETWORK POSITION: the store
+// word of the lane that phase presents at the position, the bank row it
+// targets, and a valid bit. Carrying the row alongside the data is what lets a
+// fast store span several rows — each bank takes its write-port row from the
+// record delivered to it, so the network IS the per-bank row delivery. The
+// valid bit is the network's merge key (it must be the record's TOP bit,
+// WREC_VALID_BIT, which butterfly_net is told).
 //
 // UNUSEDPARAM waiver: this package serves several tops, each using a different
 // subset of its constants, so Verilator's per-top unused-parameter check fires
@@ -94,16 +114,16 @@ package smem_pkg;
     // ---- scratchpad geometry (spec §5.7; == tensor_pkg's copies) -----------
     localparam int SIZE_WORDS = 8192;  // 32 KB, shared_mem_size_words
     localparam int ADDR_W     = 15;    // $clog2(SIZE_WORDS * 4)
-    localparam int BANKS      = 32;    // shared_mem_banks
+    localparam int BANKS      = 16;    // shared_mem_banks
 
     // ---- bank geometry ------------------------------------------------------
     localparam int WORD_W       = 32;
-    localparam int BANK_DEPTH   = SIZE_WORDS / BANKS;      // 256 words = 1 M10K
-    localparam int BANK_ROW_W   = $clog2(BANK_DEPTH);      // 8
-    localparam int BANK_SEL_W   = $clog2(BANKS);           // 5: word[4:0]
+    localparam int BANK_DEPTH   = SIZE_WORDS / BANKS;      // 512 words
+    localparam int BANK_ROW_W   = $clog2(BANK_DEPTH);      // 9
+    localparam int BANK_SEL_W   = $clog2(BANKS);           // 4: word[3:0]
     // One aligned bank row, the width of both the streamer's read port and the
     // copy engine's write port (spec §4.6.1 / §4.6.2).
-    localparam int BANK_ROW_BITS = BANKS * WORD_W;         // 1024
+    localparam int BANK_ROW_BITS = BANKS * WORD_W;         // 512
 
     // Word index width: a 32-bit byte address minus the two masked low bits.
     // Routing decisions compare words at this full width -- see the header.
@@ -121,6 +141,12 @@ package smem_pkg;
     // ---- SIMT path ----------------------------------------------------------
     localparam int LANES  = 32;             // WARP_SIZE (spec §2.6)
     localparam int LANE_W = $clog2(LANES);  // 5
+    // Lane phases: the datapath is BANKS wide, so a warp access is served in
+    // this many cycles, low phase first (spec §5.7). PHASE_W is the width of a
+    // phase index; the datapath itself carries phases one-hot, so nothing is
+    // forced to encode one.
+    localparam int PHASES  = LANES / BANKS;   // 2
+    localparam int PHASE_W = $clog2(PHASES);  // 1
     // $clog2(MAX_WARPS): the spec's hard ceiling is 8 resident warps. Same
     // constant as tensor_pkg::TENSOR_WARP_W, restated for the reason in the
     // header — it belongs in the future tree-wide root package.
@@ -146,38 +172,40 @@ package smem_pkg;
 
     // ---- fixed bank->slot routing (spec §5.7) -------------------------------
     // One network stage per bank-index bit.
-    localparam int NET_STAGES = BANK_SEL_W;                // 5
+    localparam int NET_STAGES = BANK_SEL_W;                // 4
 
-    // The write network's per-lane record, packed low to high: the store word,
-    // the bank row, then the valid bit on top.
+    // The write network's per-position record, packed low to high: the store
+    // word, the bank row, then the valid bit on top.
     localparam int WREC_DATA_LSB  = 0;
     localparam int WREC_ROW_LSB   = WORD_W;                       // 32
-    localparam int WREC_VALID_BIT = WORD_W + BANK_ROW_W;          // 40
-    localparam int WREC_W         = WORD_W + BANK_ROW_W + 1;      // 41
+    localparam int WREC_VALID_BIT = WORD_W + BANK_ROW_W;          // 41
+    localparam int WREC_W         = WORD_W + BANK_ROW_W + 1;      // 42
 
     // The detector's raw answer. mode[k] selects the stage-k control family
-    // (0 = XOR, 1 = force-to-constant) and value[k] is that family's operand;
-    // shared_row / shared_oob describe the one row a ROW-UNIFORM access reads.
-    // They are meaningful for every fast load and for a fast store's
-    // row-uniform arm; a fast store's bijective arm carries per-lane rows in
-    // the write records instead and never reads either field.
+    // (0 = XOR, 1 = force-to-constant) and value[k] is that family's operand,
+    // both SHARED across the access's phases; shared_row / shared_oob describe
+    // the one row EACH PHASE of a row-uniform access reads, phase p at
+    // [p*BANK_ROW_W +: BANK_ROW_W] and shared_oob[p]. They are meaningful for
+    // every fast load and for a fast store's row-uniform arm; a fast store's
+    // bijective arm carries per-lane rows in the write records instead and
+    // never reads either field.
     typedef struct packed {
-        logic                    fast_load;
-        logic                    fast_store;
-        logic [BANK_SEL_W-1:0]   mode;
-        logic [BANK_SEL_W-1:0]   value;
-        logic [BANK_ROW_W-1:0]   shared_row;
-        logic                    shared_oob;
+        logic                          fast_load;
+        logic                          fast_store;
+        logic [BANK_SEL_W-1:0]         mode;
+        logic [BANK_SEL_W-1:0]         value;
+        logic [PHASES*BANK_ROW_W-1:0]  shared_row;
+        logic [PHASES-1:0]             shared_oob;
     } smem_route_verdict_t;
 
     // The queued form: the same controls with the access's direction already
     // applied to the two fast bits.
     typedef struct packed {
-        logic                    fast;
-        logic [BANK_SEL_W-1:0]   mode;
-        logic [BANK_SEL_W-1:0]   value;
-        logic [BANK_ROW_W-1:0]   shared_row;
-        logic                    shared_oob;
+        logic                          fast;
+        logic [BANK_SEL_W-1:0]         mode;
+        logic [BANK_SEL_W-1:0]         value;
+        logic [PHASES*BANK_ROW_W-1:0]  shared_row;
+        logic [PHASES-1:0]             shared_oob;
     } smem_route_ctrl_t;
 
     // Width of smem_route_ctrl_t, the same field-sum form as FIFO_ENTRY_W. One
@@ -185,7 +213,7 @@ package smem_pkg;
     // FIFO record, it lives beside the queue in the scratchpad's verdict
     // sidecar, so a slot holds a bare FIFO_ENTRY_W entry.
     localparam int ROUTE_CTRL_W = 1 + BANK_SEL_W + BANK_SEL_W
-                                + BANK_ROW_W + 1;              // 20
+                                + PHASES * BANK_ROW_W + PHASES;   // 29
 
 endpackage
 /* verilator lint_on UNUSEDPARAM */

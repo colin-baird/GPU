@@ -39,7 +39,10 @@ namespace {
 using smem_tb::set_field;
 
 constexpr int kLanes = 32;
-constexpr int kBanks = 32;
+constexpr int kBanks = 16;                 // smem_pkg::BANKS
+constexpr int kSelW = 4;                   // smem_pkg::BANK_SEL_W
+constexpr uint32_t kBanksU = static_cast<uint32_t>(kBanks);
+constexpr uint32_t kRowMask = (1u << 9) - 1u;   // smem_pkg::BANK_ROW_W
 constexpr int kWidxW = 30;
 constexpr uint32_t kSizeWords = 8192;      // shared_mem_size_words
 
@@ -73,7 +76,7 @@ public:
         Step s;
         s.leader_word = dut_.leader_word;
         s.leader_bank = s.leader_word & (kBanks - 1u);
-        s.leader_row = (s.leader_word >> 5) & 0xFFu;
+        s.leader_row = (s.leader_word >> kSelW) & kRowMask;
         s.leader_oob = dut_.leader_oob != 0;
         s.serve = serve_against(residual, s.leader_word);
         return s;
@@ -107,7 +110,7 @@ public:
             REQUIRE(leader >= 0);
             const uint32_t word = words_[static_cast<size_t>(leader)];
             REQUIRE(s.leader_bank == (word & (kBanks - 1u)));
-            REQUIRE(s.leader_row == ((word >> 5) & 0xFFu));
+            REQUIRE(s.leader_row == ((word >> kSelW) & kRowMask));
             REQUIRE(s.leader_oob == (word >= kSizeWords));
 
             // Broadcast merge: exactly the residual lanes carrying that word.
@@ -159,10 +162,13 @@ TEST_CASE("SmemSerialDrain: a mixed access drains in its distinct-word count",
     for (int i = 0; i < kLanes; i++) {
         uint32_t w = 0;
         switch (i % 4) {
-            case 0: w = 10u * 32u + 5u; break;
-            case 1: w = 11u * 32u + 5u; break;
-            case 2: w = 12u * 32u + 9u; break;
-            default: w = (i == 3) ? (13u * 32u + 30u) : (12u * 32u + 9u); break;
+            case 0: w = 10u * kBanksU + 5u; break;
+            case 1: w = 11u * kBanksU + 5u; break;
+            case 2: w = 12u * kBanksU + 9u; break;
+            default:
+                w = (i == 3) ? (13u * kBanksU + 14u)
+                             : (12u * kBanksU + 9u);
+                break;
         }
         words[static_cast<size_t>(i)] = w;
     }
@@ -200,8 +206,8 @@ TEST_CASE("SmemSerialDrain: the serve half answers the word it is GIVEN",
     // what makes the registered boundary a checked contract rather than a
     // comment.
     std::array<uint32_t, kLanes> words{};
-    const uint32_t word_a = 10u * 32u + 4u;
-    const uint32_t word_b = 200u * 32u + 4u;
+    const uint32_t word_a = 10u * kBanksU + 4u;
+    const uint32_t word_b = 200u * kBanksU + 4u;
     for (int i = 0; i < kLanes; i++) {
         words[static_cast<size_t>(i)] = (i < 16) ? word_a : word_b;
     }
@@ -224,7 +230,7 @@ TEST_CASE("SmemSerialDrain: inactive lanes never enter the drain",
     // take four steps, not thirty-two.
     std::array<uint32_t, kLanes> words{};
     for (int i = 0; i < kLanes; i++) {
-        words[static_cast<size_t>(i)] = static_cast<uint32_t>(i) * 32u + 3u;
+        words[static_cast<size_t>(i)] = static_cast<uint32_t>(i) * kBanksU + 3u;
     }
     Drain drain(words);
     const uint32_t mask = (1u << 2) | (1u << 9) | (1u << 17) | (1u << 31);
@@ -241,7 +247,7 @@ TEST_CASE("SmemSerialDrain: an out-of-range leader is flagged, not skipped",
     std::array<uint32_t, kLanes> words{};
     for (int i = 0; i < kLanes; i++) {
         words[static_cast<size_t>(i)] =
-            (i < 16) ? (kSizeWords + 41u) : (50u * 32u + 6u);
+            (i < 16) ? (kSizeWords + 41u) : (50u * kBanksU + 6u);
     }
     Drain drain(words);
     REQUIRE(drain.run(0xFFFFFFFFu) == 2u);
@@ -268,17 +274,17 @@ TEST_CASE("SmemSerialDrain: the step count matches the model over a sweep",
         for (int i = 0; i < kLanes; i++) {
             switch (trial % 4) {
                 case 0:   // a handful of distinct words, heavily merged
-                    words[static_cast<size_t>(i)] = (rnd() % spread) * 32u + 3u;
+                    words[static_cast<size_t>(i)] = (rnd() % spread) * kBanksU + 3u;
                     break;
                 case 1:   // one bank, many rows: the classic conflict
-                    words[static_cast<size_t>(i)] = (rnd() % 64u) * 32u + 11u;
+                    words[static_cast<size_t>(i)] = (rnd() % 64u) * kBanksU + 11u;
                     break;
                 case 2:   // scattered, some out of range
                     words[static_cast<size_t>(i)] = rnd() % (kSizeWords * 2u);
                     break;
                 default:  // stride-1, occasionally perturbed
                     words[static_cast<size_t>(i)] =
-                        20u * 32u + static_cast<uint32_t>(i) +
+                        20u * kBanksU + static_cast<uint32_t>(i) +
                         ((rnd() % 8u) == 0u ? 64u : 0u);
                     break;
             }

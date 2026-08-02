@@ -56,9 +56,9 @@
 //   MUT_KEY_NOT_STAGED   The §2.2 key read off the fill read in progress
 //                        instead of the copy that travels with the landing bank
 //                        row. The two agree within a phase and disagree at the
-//                        B-to-A boundary, so exactly one group of eight logical
-//                        rows is keyed with the other tile's key — and only when
-//                        the two operands' keys differ.
+//                        B-to-A boundary, so exactly one landing bank row's
+//                        worth of logical rows is keyed with the other tile's
+//                        key — and only when the two operands' keys differ.
 //   MUT_READY_EARLY      The start gate opens one cycle before the fill's last
 //                        read retires, so the array would be handed a tile row
 //                        that is not in the buffer yet. The functional oracle
@@ -107,7 +107,7 @@ module tensor_stage_mut #(
     // Scratchpad banks: spec §5.7's shared_mem_banks.
     parameter int unsigned BANKS       = tensor_pkg::SMEM_BANKS,
     // Admitted-but-not-started capacity (see the header's sizing note).
-    parameter int unsigned ADMIT_DEPTH = 8
+    parameter int unsigned ADMIT_DEPTH = 12
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
@@ -151,16 +151,29 @@ module tensor_stage_mut #(
 
     // Scratchpad read port out (address/enable combinational out of registered
     // fill state — the RAM address-port shape; the banks register them). One
-    // aligned bank row per cycle, in the pinned fill order, or a TMEMLD's
-    // single full-bandwidth burst.
+    // aligned bank row per cycle, in the pinned fill order, or the consecutive
+    // bank rows of a TMEMLD's full-bandwidth burst.
     output logic                                    smem_rd_en,
     output logic [tensor_pkg::SMEM_ADDR_W-1:0]      smem_rd_addr,
 
     // Scratchpad read data in (REGISTERED forward: the addressed bank row, one
     // cycle after its address). burst_data_valid_q qualifies it as a TMEMLD
-    // burst row for the cluster to route to TMEM; a fill row is consumed here.
+    // burst's LAST row for the cluster to route to TMEM; a fill row is consumed
+    // here.
     input  logic [BANKS*32-1:0]                     smem_rd_data_q,
     output logic                                    burst_data_valid_q,
+
+    // TMEMLD assembly register out (REGISTERED forward: the burst beats that
+    // returned BEFORE the last one, in TMEM column order — bits
+    // [k*BANKS*32 +: BANKS*32] are beat k. Valid on the burst_data_valid_q
+    // cycle, where the cluster's overwrite mux composes them with the live
+    // last beat into one TMEM row. Its width is the burst minus its last beat;
+    // at a geometry whose burst is a single read there is nothing to hold, and
+    // the port degenerates to one unused bank row because a zero-width port is
+    // not expressible).
+    output logic [((tensor_pkg::TMEM_FULL_ROW_BITS > BANKS*32)
+                   ? (tensor_pkg::TMEM_FULL_ROW_BITS - BANKS*32)
+                   : (BANKS*32)) - 1:0]            burst_hold_q,
 
     // Scratchpad ownership handshake (spec §5.7, timing_discipline.md row
     // 21(a)). smem_req is the request level; smem_owned_q is the REGISTERED
@@ -209,21 +222,39 @@ module tensor_stage_mut #(
     localparam int SLOT_W      = $clog2(SLOTS);
     localparam int ROW_W       = $clog2(DIM);
     localparam int CHUNK_W     = DIM * ACT_W;             // 128: one tile row
-    localparam int ROW_BYTES   = BANKS * 4;               // 128
-    localparam int ROW_SH      = $clog2(ROW_BYTES);       // 7
-    localparam int ROWSEL_W    = ADDR_W - ROW_SH;         // 8
-    localparam int CH_PER_FILL = ROW_BYTES / DIM;         // 8 tile rows/fetch
-    localparam int SUB_W       = $clog2(CH_PER_FILL);     // 3
-    localparam int FETCH_PER_TILE = (DIM * DIM) / ROW_BYTES;  // 2
+    localparam int FILL_W      = BANKS * 32;              // 512: one bank row
+    localparam int ROW_BYTES   = BANKS * 4;               // 64
+    localparam int ROW_SH      = $clog2(ROW_BYTES);       // 6
+    localparam int ROWSEL_W    = ADDR_W - ROW_SH;         // 9
+    localparam int CH_PER_FILL = ROW_BYTES / DIM;         // 4 tile rows/fetch
+    localparam int SUB_W       = $clog2(CH_PER_FILL);     // 2
+    localparam int FETCH_PER_TILE = (DIM * DIM) / ROW_BYTES;  // 4
     // Every fill fetches both tiles, so its length is a compile-time constant.
-    localparam int FILL_READS  = 2 * FETCH_PER_TILE;      // 4
-    localparam int HALF_W      = $clog2(FETCH_PER_TILE);  // 1
-    localparam int IDX_W       = HALF_W + 1;              // 2: fill read index
+    localparam int FILL_READS  = 2 * FETCH_PER_TILE;      // 8
+    localparam int HALF_W      = $clog2(FETCH_PER_TILE);  // 2
+    localparam int IDX_W       = HALF_W + 1;              // 3: fill read index
     localparam int SWZ_W       = 3;                       // §2.2 key width
     localparam int SWZ_SH      = 8;                       // T = (base >> 8) & 7
+    // The §2.2 key's GROUP REMAP slice: the key bits above the within-row XOR,
+    // which relabel the logical group a landing bank row carries (empty, hence
+    // no remap, at a geometry whose bank row spans the whole swizzle group).
+    localparam int GRP_W       = SWZ_W - SUB_W;           // 1
     localparam int CNT_W       = $clog2(SLOTS + 1);
     localparam int STRM_W      = $clog2(DIM);
     localparam int ENTRY_W     = CMD_W + SLOT_W + 1;
+
+    // TMEMLD burst geometry (spec §2.2.1): one TMEM row is BURST_BEATS bank
+    // rows, read on consecutive cycles from the take, of which HOLD_BEATS wait
+    // in the assembly register — every beat but the last, which the cluster's
+    // overwrite mux takes live off the return bus. Both the register and the
+    // beat counter fall back to one bank row / one bit at BURST_BEATS == 1,
+    // where nothing is held and a zero-width declaration is not expressible.
+    // Derived from this instance's own BANKS so a parameter override stays
+    // self-consistent; tensor_pkg::TENSOR_TMEMLD_BURST is the same quantity at
+    // the package default, for the units that carry no BANKS parameter.
+    localparam int BURST_BEATS = tensor_pkg::TMEM_FULL_ROW_BITS / FILL_W;  // 2
+    localparam int BCNT_W      = (BURST_BEATS > 1) ? $clog2(BURST_BEATS) : 1;
+    localparam int HOLD_BEATS  = BURST_BEATS - 1;         // 1
 
     // Sized constants are formed through an int localparam and a part-select:
     // a bare `(SLOTS - 1)` is a 32-bit expression and truncating it silently is
@@ -231,6 +262,7 @@ module tensor_stage_mut #(
     localparam int SLOT_LAST_I  = SLOTS - 1;
     localparam int IDX_LAST_I   = FILL_READS - 1;
     localparam int STRM_LAST_I  = DIM - 1;
+    localparam int BCNT_LAST_I  = BURST_BEATS - 1;
 
     // The lookahead index: the fill read from which the slot is resident within
     // RD_LEAD cycles. A fill is resident at DECIDE + FILL_READS + 1 and its read
@@ -256,6 +288,8 @@ module tensor_stage_mut #(
     localparam logic [IDX_W-1:0]  LEAD_IDX  = LEAD_IDX_I[IDX_W-1:0];
     localparam logic [STRM_W-1:0] STRM_ONE  = {{(STRM_W-1){1'b0}}, 1'b1};
     localparam logic [STRM_W-1:0] STRM_LAST = STRM_LAST_I[STRM_W-1:0];
+    localparam logic [BCNT_W-1:0] BCNT_ONE  = {{(BCNT_W-1){1'b0}}, 1'b1};
+    localparam logic [BCNT_W-1:0] BCNT_LAST = BCNT_LAST_I[BCNT_W-1:0];
 
     logic tick_en;
     assign tick_en = !stall;
@@ -468,23 +502,134 @@ module tensor_stage_mut #(
     assign fill_addr      = {fill_row_sel, {ROW_SH{1'b0}}};
 
     // ---- TMEMLD burst ------------------------------------------------------
+    // BURST_BEATS aligned bank-row reads on consecutive cycles from the take:
+    // beat 0's address is the admitted head's own base (the take cycle is the
+    // only cycle it is legal to read), and beats 1..BURST_BEATS-1 walk one bank
+    // row per cycle off the registered row base. A second burst can never
+    // overlap one in progress — moves are strictly ordered and a TMEMLD commits
+    // only at its order bound, which is this burst's chain point at the
+    // earliest.
     logic burst_fire;
     assign burst_fire = str_take_fire && str_valid &&
                         (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMLD);
 
+    logic                burst_run_q;   // beats 1..BURST_BEATS-1
+    logic [BCNT_W-1:0]   burst_idx_q;   // which beat burst_run_q presents
+    logic [ROWSEL_W-1:0] burst_row_base_q;
+
+    logic [BCNT_W-1:0] burst_beat;
+    assign burst_beat = burst_run_q ? burst_idx_q : '0;
+
+    logic burst_read;
+    logic burst_last_read;
+    assign burst_read      = burst_fire || burst_run_q;
+    assign burst_last_read = burst_run_q ? (burst_idx_q == BCNT_LAST)
+                                         : (burst_fire && (BURST_BEATS == 1));
+
+    logic [ROWSEL_W-1:0] burst_row_sel;
+    logic [ADDR_W-1:0]   burst_addr;
+    assign burst_row_sel = burst_row_base_q
+                         + {{(ROWSEL_W-BCNT_W){1'b0}}, burst_idx_q};
+    assign burst_addr    = {burst_row_sel, {ROW_SH{1'b0}}};
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            burst_run_q <= 1'b0;
+            burst_idx_q <= '0;
+        end else if (tick_en) begin
+            if (burst_fire) begin
+                burst_run_q <= (BURST_BEATS > 1);
+                burst_idx_q <= BCNT_ONE;
+            end else if (burst_run_q) begin
+                burst_idx_q <= burst_idx_q + BCNT_ONE;
+                if (burst_idx_q == BCNT_LAST) begin
+                    burst_run_q <= 1'b0;
+                end
+            end
+        end
+    end
+
+    // no-reset: the row base is only consumed while burst_run_q (reset) is set,
+    // and the take that sets it loads it in the same cycle.
+    always_ff @(posedge clk) begin
+        if (tick_en && burst_fire) begin
+            burst_row_base_q <= str_cmd.a_base[ADDR_W-1:ROW_SH];
+        end
+    end
+
     // A fill and a burst are structurally exclusive (see the header), so no
     // arbitration exists here — only a mux.
 `ifdef MUT_FIRST_READ_ON_DECIDE
-    assign smem_rd_en   = tick_en && (fill_decide || fill_run || burst_fire);
+    assign smem_rd_en   = tick_en && (fill_decide || fill_run || burst_read);
 `else
-    assign smem_rd_en   = tick_en && (fill_run || burst_fire);
+    assign smem_rd_en   = tick_en && (fill_run || burst_read);
 `endif
-    assign smem_rd_addr = fill_run ? fill_addr : str_cmd.a_base;
+    assign smem_rd_addr = fill_run     ? fill_addr
+                        : burst_run_q  ? burst_addr
+                                       : str_cmd.a_base;
+
+    // ---- TMEMLD assembly register ------------------------------------------
+    // The row addressed on cycle k is on smem_rd_data_q during k+1, so every
+    // beat but the last is captured here one cycle behind its own read. The
+    // LAST beat is deliberately not captured: the cluster's overwrite mux
+    // fronts this register and takes that beat live off the bus on the
+    // burst_data_valid_q cycle, which is what keeps the move's write on the
+    // spec's S+B+1 instead of a cycle behind it.
+    //
+    // Each held beat gets its own write enable rather than one variable
+    // part-select write: the slot set is a compile-time constant of the burst
+    // length, and an indexed write would name slots the register does not have
+    // whenever HOLD_BEATS is not a power of two.
+    genvar gb;
+    generate
+    if (HOLD_BEATS > 0) begin : g_burst_hold
+        logic              burst_hold_en_q;   // a non-final beat is on the bus
+        logic [BCNT_W-1:0] burst_hold_idx_q;  // which beat that is
+
+        logic burst_read_early;
+        assign burst_read_early = burst_read && !burst_last_read;
+
+        always_ff @(posedge clk) begin
+            if (!rst_n) begin
+                burst_hold_en_q <= 1'b0;
+            end else if (tick_en) begin
+                burst_hold_en_q <= burst_read_early;
+            end
+        end
+
+        // no-reset: the beat index is only consumed while burst_hold_en_q
+        // (reset) is set, and the read that raises it loads the index in the
+        // same cycle.
+        always_ff @(posedge clk) begin
+            if (tick_en && burst_read_early) begin
+                burst_hold_idx_q <= burst_beat;
+            end
+        end
+
+        // no-reset: a held beat is only read on the burst_data_valid_q cycle,
+        // which only the burst that wrote it can raise.
+        for (gb = 0; gb < HOLD_BEATS; gb++) begin : g_beat
+            localparam int                BI   = gb;
+            localparam logic [BCNT_W-1:0] BIDX = BI[BCNT_W-1:0];
+            always_ff @(posedge clk) begin
+                if (tick_en && burst_hold_en_q &&
+                    (burst_hold_idx_q == BIDX)) begin
+                    burst_hold_q[gb*FILL_W +: FILL_W] <= smem_rd_data_q;
+                end
+            end
+        end
+    end else begin : g_burst_hold_none
+        // A single-read burst holds nothing; the port is a tie-off the
+        // cluster's mux never selects.
+        assign burst_hold_q = '0;
+    end
+    endgenerate
 
     // ---- ownership request / grant (spec §5.7) -----------------------------
-    // (a) a TMEMLD that is next to start, through and including its burst
-    //     cycle; (b) a fill staged or in progress; (c) a fill that could be
-    //     decided this cycle but for the grant.
+    // (a) a TMEMLD that is next to start, through and including its FIRST burst
+    //     cycle; (b) the remaining beats of a burst already running; (c) a fill
+    //     staged or in progress; (d) a fill that could be decided this cycle
+    //     but for the grant.
     logic                   nxt_valid;
     tensor_pkg::tensor_op_e nxt_op;
     assign nxt_valid = aq_head_valid_q || seq_valid_q;
@@ -492,10 +637,13 @@ module tensor_stage_mut #(
 
     // Clause (a) is qualified by start_gap so that "next to start" means the
     // sequencer's START cursor, not this unit's admit head — the two differ by
-    // the commit lead (see the START CURSOR note in the header). Clauses (b)
-    // and (c) read fill state, which has no lead, and are unqualified. Clause
-    // (b) reads fill_run rather than fill_active_q so that it covers the staged
-    // cycle — the fill's first read — which clause (c) no longer reaches.
+    // the commit lead (see the START CURSOR note in the header). Clauses (c)
+    // and (d) read fill state, which has no lead, and are unqualified. Clause
+    // (c) reads fill_run rather than fill_active_q so that it covers the staged
+    // cycle — the fill's first read — which clause (d) no longer reaches.
+    // Clause (b) is what carries the request past the take: the admitted head
+    // advances on the take cycle, so from the burst's SECOND beat clause (a)
+    // no longer names the TMEMLD and the running burst has to speak for itself.
     logic needs_smem;
 `ifdef MUT_REQ_START_GAP_INVERTED
     assign needs_smem = (nxt_valid && start_gap &&
@@ -504,6 +652,7 @@ module tensor_stage_mut #(
     assign needs_smem = (nxt_valid && !start_gap &&
                          (nxt_op == tensor_pkg::TENSOR_OP_TMEMLD))
 `endif
+                     || burst_run_q
                      || fill_run
                      || (fill_startable && is_tmma);
     assign smem_req = needs_smem;
@@ -551,12 +700,28 @@ module tensor_stage_mut #(
                 end
             end
             // At most one TMEMLD is ever outstanding here: admitting one blocks
-            // every subsequent admit until its burst is taken, so the set and
-            // clear arms below cannot both fire in one cycle.
-            if (aq_push && is_tmemld) begin
-                tmemld_pending_q <= 1'b1;
-            end else if (burst_fire) begin
+            // every subsequent admit until its burst's LAST read is presented.
+            // Clearing on that last read — not on the take — is what keeps a
+            // fill from overlapping any beat of the burst: the next fill is
+            // first decidable the cycle after it (spec §4.6.1).
+            //
+            // The set arm keys on admit_fire, NOT on the admit queue's push:
+            // a TMEMLD admitted into an empty queue rides the head bypass and
+            // is taken the same cycle, which suppresses aq_push while still
+            // owing the whole burst. Keying on the push would leave the block
+            // unarmed for exactly that op and let the fill behind it decide on
+            // the burst's last-read cycle.
+            //
+            // The clear takes priority so a burst that is one read long — a
+            // geometry whose bank row already carries a whole TMEM row —
+            // presents its only read on the take cycle and arms nothing: set
+            // and clear coincide there, and the block must end at S + 1. No
+            // other coincidence exists, because a second TMEMLD cannot be
+            // admitted while the block is up.
+            if (burst_last_read) begin
                 tmemld_pending_q <= 1'b0;
+            end else if (admit_fire && is_tmemld) begin
+                tmemld_pending_q <= 1'b1;
             end
         end
     end
@@ -587,8 +752,9 @@ module tensor_stage_mut #(
     // selects all CH_PER_FILL 128-bit chunk muxes at once, so a single register
     // would drive CH_PER_FILL*CHUNK_W LUT select inputs and the fitter will not
     // duplicate a register it can share; the attribute keeps the copies apart
-    // so each drives one mux. There is no other copy: the key has no consumer
-    // on the read side at all.
+    // so each drives one mux. The write enables read the same copies for the
+    // group remap, one copy per logical group position. There is no other
+    // copy: the key has no consumer on the read side at all.
     (* altera_attribute = "-name DONT_MERGE_REGISTER ON" *)
     logic [SWZ_W-1:0]  fill_wr_key_x_q [CH_PER_FILL];
 
@@ -624,29 +790,38 @@ module tensor_stage_mut #(
     // The landing bank row is permuted into LOGICAL row order before it is
     // stored, so the buffer is logical-indexed and the read side needs no key.
     //
-    // This is only possible because swz(r) = (r & 8) | ((r & 7) ^ T) PRESERVES
-    // BIT 3: one physical bank row's CH_PER_FILL chunks are exactly one
-    // aligned group of CH_PER_FILL logical rows, internally permuted and never
-    // spilling into the other group. So the normalization is a
-    // key-controlled permutation WITHIN the landing row — no cross-row
-    // movement, no second write port, no change to the fill's address walk.
+    // This is only possible because swz(r) = (r & 8) | ((r & 7) ^ T) ACTS
+    // SEPARATELY ON THE TWO HALVES OF THE ROW INDEX at the CH_PER_FILL
+    // boundary: writing a logical row as (g, k) — group g = r / CH_PER_FILL,
+    // position k = r % CH_PER_FILL —
     //
-    // Logical row (group, k) lives at physical sub-chunk k ^ T of its group,
-    // and the permutation is an involution, so one XOR-indexed select does it.
-    // Each output chunk indexes its OWN copy of the key (see the capture block)
-    // so the select fanout is one mux per register.
+    //     g sits in physical bank row  g ^ key[SWZ_W-1:SUB_W]
+    //     k sits at sub-chunk          k ^ key[SUB_W-1:0]
+    //
+    // so one physical bank row still carries exactly one aligned group of
+    // CH_PER_FILL logical rows, internally permuted and never spilling into
+    // another group. The normalization is therefore a key-controlled
+    // permutation WITHIN the landing row — no cross-row movement, no second
+    // write port, no change to the fill's address walk — and the GROUP REMAP
+    // is spent entirely on the write enables below.
+    //
+    // The within-row permutation is an involution, so one XOR-indexed select
+    // does it. Each output chunk indexes its OWN copy of the key (see the
+    // capture block) so the select fanout is one mux per register.
     logic [CHUNK_W-1:0] xbar_chunk [CH_PER_FILL];
     genvar gx;
     generate
     for (gx = 0; gx < CH_PER_FILL; gx++) begin : g_xbar
-        localparam int             XI   = gx;
+        localparam int               XI   = gx;
         localparam logic [SUB_W-1:0] XIDX = XI[SUB_W-1:0];
 `ifdef MUT_SWIZZLE_IDENTITY
         assign xbar_chunk[gx] = fill_chunk[XIDX];
 `elsif MUT_KEY_NOT_STAGED
-        assign xbar_chunk[gx] = fill_chunk[XIDX ^ fill_wr_key_d];
+        assign xbar_chunk[gx] =
+            fill_chunk[XIDX ^ fill_wr_key_d[SUB_W-1:0]];
 `else
-        assign xbar_chunk[gx] = fill_chunk[XIDX ^ fill_wr_key_x_q[gx]];
+        assign xbar_chunk[gx] =
+            fill_chunk[XIDX ^ fill_wr_key_x_q[gx][SUB_W-1:0]];
 `endif
     end
     endgenerate
@@ -664,18 +839,30 @@ module tensor_stage_mut #(
             localparam int                CSUB  = CI % CH_PER_FILL;
             localparam logic [HALF_W-1:0] CHALF_V = CHALF[HALF_W-1:0];
 
+            // The landing bank row fill_wr_half_q carries logical group
+            // fill_wr_half_q ^ key[SWZ_W-1:SUB_W] (the group remap above), so
+            // the compare is against the REMAPPED group. The key slice is
+            // narrower than the group index by exactly the bit the swizzle
+            // preserves, hence the zero extension; it is read from the copy
+            // this chunk's data already indexes, which spreads the comparators
+            // across the replicas instead of stacking them on one.
+            logic [HALF_W-1:0] wr_group;
+            assign wr_group = fill_wr_half_q
+                            ^ {{(HALF_W-GRP_W){1'b0}},
+                               fill_wr_key_x_q[CSUB][SWZ_W-1:SUB_W]};
+
             logic w_wr_en;
             logic a_wr_en;
             assign w_wr_en = fill_wr_valid_q && !fill_wr_is_a_q
                           && (fill_wr_slot_q == SIDX)
-                          && (fill_wr_half_q == CHALF_V);
+                          && (wr_group == CHALF_V);
             assign a_wr_en = fill_wr_valid_q &&  fill_wr_is_a_q
                           && (fill_wr_slot_q == SIDX)
-                          && (fill_wr_half_q == CHALF_V);
+                          && (wr_group == CHALF_V);
 
-            // gc is the LOGICAL row: CHALF is its group (== the physical bank
-            // row's group, since the swizzle preserves bit 3) and CSUB its
-            // index within that group, taken off the normalizing crossbar.
+            // gc is the LOGICAL row: CHALF is its group — matched against the
+            // landing row's remapped group above — and CSUB its position
+            // within that group, taken off the normalizing crossbar.
             //
             // no-reset: a tile row is only read out of a slot whose fill has
             // written it, which slot_ready_q (reset) gates.
@@ -767,26 +954,37 @@ module tensor_stage_mut #(
     // F+1+g, its row is on smem_rd_data_q during F+2+g, and it is in the flop
     // array from F+3+g (GRD_FLOP_LAG). The earliest start is
     // S = F + 1 + LEAD_IDX + RD_LEAD, weight beat r muxes at S+r-1 and
-    // activation beat i at S+i, and group h of a tile is first muxed by its
-    // lowest row, r = h*CH_PER_FILL. A group's margin therefore grows by
+    // activation beat i at S+i, and logical group h of a tile is first muxed by
+    // its lowest row, r = h*CH_PER_FILL. A group's margin therefore grows by
     // CH_PER_FILL-1 per h, so h = 0 is the worst case in both phases and two
-    // scalar checks cover the whole table:
+    // scalar checks cover the whole table.
     //
-    //   B lo   read at F+1, muxed at S-1   margin S - 1 - GRD_FLOP_LAG
-    //   A lo   read at F+1+FETCH_PER_TILE, muxed at S
+    // The one term that is not a fill-walk offset is GRD_SWZ: the §2.2 group
+    // remap puts logical group h on the fill read carrying physical bank row
+    // h ^ key[SWZ_W-1:SUB_W], which for h = 0 is up to 2^GRP_W - 1 reads LATER
+    // than the walk's own index. The guard takes that worst case, so it holds
+    // for every operand base rather than for the unpermuted one.
+    //
+    //   B g0   read at F+1+GRD_SWZ, muxed at S-1
+    //                                      margin S - 1 - GRD_FLOP_LAG
+    //                                             - GRD_SWZ
+    //   A g0   read at F+1+FETCH_PER_TILE+GRD_SWZ, muxed at S
     //                                      margin S - (GRD_FLOP_LAG +
-    //                                                  FETCH_PER_TILE)
+    //                                                  FETCH_PER_TILE +
+    //                                                  GRD_SWZ)
     //
     // A negative minimum means some beat needs the bypass. Both are >= 0 at the
-    // shipped geometry and the A-low margin is exactly 0 — which is why this is
+    // shipped geometry and the A group-0 margin is 1 — thin enough that this is
     // a guard and not a comment. Note it is the fill LENGTH that carries the
     // margin: with the lookahead clamp inactive, S = F + FILL_READS + 1 and the
-    // A-low margin reduces to FETCH_PER_TILE - 2.
+    // A group-0 margin reduces to FETCH_PER_TILE - 2 - GRD_SWZ.
     localparam int GRD_FLOP_LAG = 3;
     localparam int GRD_S        = 1 + LEAD_IDX_I + RD_LEAD;
+    localparam int GRD_SWZ      = (1 << GRP_W) - 1;
 
-    localparam int GRD_M_B     = GRD_S - 1 - GRD_FLOP_LAG;
-    localparam int GRD_M_A     = GRD_S - (GRD_FLOP_LAG + FETCH_PER_TILE);
+    localparam int GRD_M_B     = GRD_S - 1 - GRD_FLOP_LAG - GRD_SWZ;
+    localparam int GRD_M_A     = GRD_S - (GRD_FLOP_LAG + FETCH_PER_TILE
+                                          + GRD_SWZ);
 
     localparam int GRD_MARGIN  = (GRD_M_B < GRD_M_A) ? GRD_M_B : GRD_M_A;
 
@@ -888,7 +1086,11 @@ module tensor_stage_mut #(
             a_rd_en1_q         <= a_rd_en0_q;
             w_rd_valid_q       <= w_rd_en1_q;
             a_rd_valid_q       <= a_rd_en1_q;
-            burst_data_valid_q <= burst_fire;
+            // The burst's LAST bank row is on the return bus the cycle after
+            // its read; every earlier beat is already in the assembly register
+            // by then, so this one pulse marks the cycle the whole TMEM row
+            // exists.
+            burst_data_valid_q <= burst_last_read;
         end
     end
 

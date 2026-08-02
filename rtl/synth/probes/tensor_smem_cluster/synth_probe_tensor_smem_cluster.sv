@@ -1,6 +1,6 @@
 // synth_probe_tensor_smem_cluster — standalone fit-assertion top for
 // tensor_smem_cluster at its default shape: CMD_DEPTH 128, SLOTS 2,
-// ADMIT_DEPTH 8 (DIM 16 / BANKS 32 from the packages), wrapping one
+// ADMIT_DEPTH 12 (DIM 16 / BANKS 16 from the packages), wrapping one
 // tensor_core_cluster and one smem_unit with the §5.7 streamer edge closed
 // between them.
 //
@@ -8,8 +8,9 @@
 // has already been fit alone: 112 DSP (the array's 256 MACs, three-per-block
 // packed, P4) and 86 M10K = 54 on the tensor side (52 for tensor_mem's
 // row-parity slices, P6, plus 2 for the command queue's fifo_ram backing
-// store, P7/P8) + 32 for the scratchpad's banks (one per bank at 100% fill,
-// P11). Anything else means the fitter inferred storage behind the design's
+// store, P7/P8) + 32 for the scratchpad's banks (two depth-cascaded blocks
+// per 32b x 512 bank, P5's smem configuration / P14). Anything else means the
+// fitter inferred storage behind the design's
 // back — the tensor half's staging buffer, admit / in-flight / descriptor
 // fifo_regs and counters, and the scratchpad's 4 x 2,089 b decoupling FIFO,
 // all of which must stay in flops (rule 2). The composition node itself adds
@@ -270,7 +271,7 @@ module synth_probe_tensor_smem_cluster (
     tensor_smem_cluster #(
         .CMD_DEPTH  (CMD_DEPTH),
         .SLOTS      (SLOTS),
-        .ADMIT_DEPTH(8)
+        .ADMIT_DEPTH(12)
     ) u_cluster (
         .clk                   (clk),
         .rst_n                 (rst_n),

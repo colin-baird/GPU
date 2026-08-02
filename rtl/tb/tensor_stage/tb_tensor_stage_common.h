@@ -344,7 +344,7 @@ class Tb {
         return model_.comb(in, /*stall=*/false);
     }
 
-    // The 128 bytes of the aligned bank row at `address`.
+    // The row_bytes() bytes of the aligned bank row at `address`.
     BankRow bank_row(uint32_t address) const {
         BankRow row{};
         for (unsigned i = 0; i < p_.row_bytes(); i++) {
@@ -592,7 +592,7 @@ void scenario_fill_read_order(const Params& p) {
 
     std::vector<unsigned> got;
     std::vector<uint64_t> read_cycles;
-    for (int i = 0; i < 8; i++) {
+    for (unsigned i = 0; i < p.fill_reads() + 4u; i++) {
         const Comb c = tb.cycle(Stim{}, false, "fill");
         if (c.smem_rd_en) {
             got.push_back(c.smem_rd_addr);
@@ -600,13 +600,15 @@ void scenario_fill_read_order(const Params& p) {
         }
     }
 
+    // Phase B's covering bank rows ascending, then phase A's on the same rule.
     const unsigned rb = p.row_bytes();
-    const std::vector<unsigned> want = {
-        (b_base / rb) * rb,          // phase B, first covering row
-        (b_base / rb) * rb + rb,     // phase B, ascending
-        (a_base / rb) * rb,          // phase A, first covering row
-        (a_base / rb) * rb + rb,     // phase A, ascending
-    };
+    std::vector<unsigned> want;
+    for (unsigned k = 0; k < p.fetch_per_tile(); k++) {
+        want.push_back((b_base / rb) * rb + k * rb);
+    }
+    for (unsigned k = 0; k < p.fetch_per_tile(); k++) {
+        want.push_back((a_base / rb) * rb + k * rb);
+    }
     INFO("fill read addresses must be spec section 4.6.1's pinned B-then-A "
          "ascending walk");
     REQUIRE(got == want);
@@ -847,8 +849,10 @@ void scenario_read_out_tightest_lead(const Params& p) {
 }
 
 // TMEMLD NON-OVERLAP (spec section 4.6.1): an admitted TMEMLD blocks every fill
-// start through its burst cycle, the burst is a SINGLE full-bandwidth read at
-// the burst base, and burst_data_valid_q qualifies the return one cycle later.
+// start through its burst's LAST read, the burst is burst_beats() full-bandwidth
+// reads at consecutive bank rows from the take, and burst_data_valid_q qualifies
+// the whole TMEM row one cycle after that last read -- the earlier beats waiting
+// in the streamer's assembly register, the last one live on the return bus.
 template <class Dut>
 void scenario_tmemld_non_overlap(const Params& p) {
     Tb<Dut> tb(p, 0x7E11D000u);
@@ -877,17 +881,24 @@ void scenario_tmemld_non_overlap(const Params& p) {
     }
     REQUIRE(tb.owned());  // clause (a) requested it and it was granted
 
-    // The burst: exactly one read, at the burst base, on the take cycle.
+    // The burst: burst_beats() reads at consecutive bank rows, one per cycle
+    // from the take.
     Stim take;
     take.take = true;
-    const Comb burst = tb.cycle(take, false, "burst");
-    REQUIRE(burst.smem_rd_en);
-    REQUIRE(burst.smem_rd_addr == burst_base);
-    REQUIRE_FALSE(burst.seq_take);  // no fill may start on the burst cycle
-    const uint64_t burst_cycle = tb.cycles() - 1;
+    uint64_t burst_cycle = 0;
+    for (unsigned k = 0; k < p.burst_beats(); k++) {
+        const Comb beat =
+            tb.cycle(k == 0u ? take : Stim{}, false, "burst");
+        INFO("burst beat " << k);
+        REQUIRE(beat.smem_rd_en);
+        REQUIRE(beat.smem_rd_addr == burst_base + k * p.row_bytes());
+        // No fill may start on ANY beat of the burst.
+        REQUIRE_FALSE(beat.seq_take);
+        if (k == 0u) burst_cycle = tb.cycles() - 1;
+        // The whole TMEM row exists only once the LAST beat has returned.
+        REQUIRE(tb.burst_data_valid() == (k + 1u == p.burst_beats()));
+    }
     REQUIRE(burst_cycle > admit_cycle);
-    // The returned bank row is qualified for the cluster one cycle later.
-    REQUIRE(tb.burst_data_valid());
 
     // And the blocked fill is DECIDED the cycle after the burst, not on it —
     // presenting its own first read one cycle later still.
@@ -1096,9 +1107,15 @@ class StreamDriver {
                         cadence_ = p_.dim;
                     } else {
                         // No buffer read, so no lead: an overwrite op is taken
-                        // on the cycle it is decided.
+                        // on the cycle it is decided. The next start may land on
+                        // this move's CHAIN POINT and no sooner — the cycle
+                        // after its last SMEM cycle, which for a TMEMLD is the
+                        // last beat of its burst. Taking sooner would restart
+                        // the burst engine mid-burst, which the real sequencer's
+                        // order countdown makes unreachable.
                         take_in_ = 0;
-                        cadence_ = 1;
+                        cadence_ =
+                            op_ == Op::TMEMLD ? p_.burst_beats() : 1u;
                     }
                 }
             }

@@ -1,6 +1,6 @@
 // synth_probe_tensor_cluster — standalone fit-assertion top for
 // tensor_core_cluster at its default shape: CMD_DEPTH 128, SLOTS 2,
-// ADMIT_DEPTH 8 (DIM 16 / BANKS 32 from tensor_pkg).
+// ADMIT_DEPTH 12 (DIM 16 / BANKS 16 from tensor_pkg).
 //
 // RESOURCES are the easy half and are pinned as equalities, because every part
 // has already been fit alone: 112 DSP (the array's 256 MACs, three-per-block
@@ -40,7 +40,8 @@
 // this lands), whether tensor_drain's 13-bit sweep + two-cycle lookahead and
 // tensor_cmd_fe's two-queue handoff add anything to the critical path, and
 // whether the node's own 1,024-bit overwrite mux matters (it should not — one
-// gate on the select of a 1,024-bit 2:1).
+// gate on the select of a 1,024-bit 2:1, whose low half now comes from the
+// streamer's assembly register instead of straight off the return bus).
 //
 // HARNESS SHAPE — the P9 lesson, applied from the start: no fold logic on a
 // measured path.
@@ -58,10 +59,11 @@
 //     than a constant — frozen cycles must actually occur, or the fitter folds
 //     the CE cone away and the measurement covers a circuit the SM will not
 //     build.
-//   - The stimulus MUST be 1,024 distinct bits. smem_rd_data_q is both the
-//     staging buffer's fill write and the TMEMLD overwrite payload; a
-//     replicated or constant fill would let the fitter collapse the very read
-//     mux and write fan-out this probe exists to measure.
+//   - The stimulus MUST be 512 distinct bits — one whole scratchpad bank row.
+//     smem_rd_data_q is both the staging buffer's fill write and the last beat
+//     of the TMEMLD overwrite payload; a replicated or constant fill would let
+//     the fitter collapse the very read mux and write fan-out this probe
+//     exists to measure.
 //   - The DUT's COMBINATIONAL outputs get a per-bit CAPTURE stage: one flop
 //     per bit, wired 1:1 with ZERO logic in between. That is their in-cluster
 //     consumer shape — each terminates in one register (the scoreboard's
@@ -86,9 +88,9 @@ module synth_probe_tensor_cluster (
 
     localparam int CMD_DEPTH = tensor_pkg::TENSOR_FIFO_DEPTH;         // 128
     localparam int SLOTS     = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS;   // 2
-    localparam int BANKS     = tensor_pkg::SMEM_BANKS;                // 32
+    localparam int BANKS     = tensor_pkg::SMEM_BANKS;                // 16
     localparam int CMD_W     = tensor_pkg::TENSOR_CMD_W;              // 48
-    localparam int FILL_W    = BANKS * 32;                            // 1024
+    localparam int FILL_W    = BANKS * 32;                            // 512
     localparam int ROW_W     = tensor_pkg::TMEM_ROW_W;                // 12
     localparam int FULL_W    = tensor_pkg::TMEM_FULL_ROW_BITS;        // 1024
     localparam int ADDR_W    = tensor_pkg::SMEM_ADDR_W;               // 15
@@ -101,7 +103,7 @@ module synth_probe_tensor_cluster (
     localparam int RD_PART_W = FULL_W / RD_PARTS;                     // 128
 
     // ---- stimulus ---------------------------------------------------------
-    // One 1,024-bit shift register supplies the scratchpad return (all
+    // One 512-bit shift register supplies the scratchpad return (all
     // distinct bits), the command record and the TMEMRD row; a small control
     // shifter supplies the request levels.
     logic [FILL_W-1:0] data_q;
@@ -175,7 +177,7 @@ module synth_probe_tensor_cluster (
     tensor_core_cluster #(
         .CMD_DEPTH  (CMD_DEPTH),
         .SLOTS      (SLOTS),
-        .ADMIT_DEPTH(8)
+        .ADMIT_DEPTH(12)
     ) u_cluster (
         .clk                 (clk),
         .rst_n               (rst_n),

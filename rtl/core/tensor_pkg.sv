@@ -92,11 +92,13 @@ package tensor_pkg;
     // i = DIM-1: (S + DIM) + L + TMEM_RMW_PIPE. 55 at the defaults; the
     // timing model's tmma_completion_offset() computes the same cycle.
     //
-    // TENSOR_MOVE_LAT is the sequencer's completion-count offset for
-    // TMEMLD/TMEMZ: a single execute cycle S, counted complete at S+1 -- the
-    // CHAIN POINT the next op's order bound reads. The overwriting row write
-    // is presented -- and the op retires -- one cycle later at S+2
-    // (tensor_drain.sv's header); no accumulate RMW.
+    // TENSOR_MOVE_LAT is the sequencer's chain-point offset for a move whose
+    // SMEM window is a single cycle -- a TMEMZ, which reads no scratchpad at
+    // all: execute cycle S, chain point S+1, the bound the next op's order
+    // countdown reads. The overwriting row write is presented -- and the op
+    // retires -- one cycle later at S+2; no accumulate RMW. A TMEMLD's window
+    // is its whole burst, so it chains at S + TENSOR_TMEMLD_BURST and retires
+    // one cycle after that (spec 4.6.1's move timing box).
     //
     // TENSOR_RD_LEAD is tensor_stage's read-out depth: an operand row indexed
     // at cycle X is on the read port at X + TENSOR_RD_LEAD, so the stream
@@ -161,8 +163,18 @@ package tensor_pkg;
     localparam int TENSOR_WARP_W   = 3;     // $clog2(MAX_WARPS)
     localparam int SMEM_SIZE_WORDS = 8192;  // 32 KB, spec 5.7 default
     localparam int SMEM_ADDR_W     = 15;    // $clog2(SMEM_SIZE_WORDS * 4)
-    localparam int SMEM_BANKS      = 32;    // spec 5.7 shared_mem_banks
+    localparam int SMEM_BANKS      = 16;    // spec 5.7 shared_mem_banks
     localparam int TENSOR_OP_W     = 2;
+
+    // A TMEMLD's burst length B (spec 2.2.1 / 4.6.1): the op moves one whole
+    // TMEM row -- 32 words -- and the scratchpad delivers SMEM_BANKS words per
+    // aligned bank-row read, so the burst is TMEM_FULL_ROW_BITS / (SMEM_BANKS x
+    // 32) reads on consecutive cycles, 2 at the 16-bank default. Mirrors the
+    // sim's tmemld_burst_cycles(). A burst of B > 1 assembles its earlier
+    // returns in tensor_stage's assembly register and presents the whole row on
+    // the last return; B = 1 degenerates to the straight-through single read.
+    localparam int TENSOR_TMEMLD_BURST =
+        TMEM_FULL_ROW_BITS / (SMEM_BANKS * 32);
 
     // Operand staging buffer capacity (spec 4.6.1 tensor_stage_pair_slots).
     // One slot is an activation tile plus a weight tile (2 x 256 B at the

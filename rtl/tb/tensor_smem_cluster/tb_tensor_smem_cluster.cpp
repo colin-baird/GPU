@@ -77,13 +77,17 @@ using rtl_replay::generated_tmemld_row;
 // Geometry, restated from spec §4.6.1 / §5.7 rather than read from the DUT
 // ---------------------------------------------------------------------------
 constexpr int kLanes = 32;
-constexpr int kBanks = 32;
-constexpr uint32_t kRows = 256;            // shared_mem_size_words / banks
-constexpr uint32_t kRowBytes = 128;        // one bank row
+constexpr int kBanks = 16;                 // smem_pkg::BANKS
+constexpr int kPhases = kLanes / kBanks;   // smem_pkg::PHASES
+constexpr uint32_t kRows = 512;            // shared_mem_size_words / banks
+constexpr uint32_t kRowBytes = 64;         // one bank row
 constexpr int kEntryWords = 66;            // ceil(2089 / 32)
-constexpr int kRecW = 41;                  // {valid, row[7:0], data[31:0]}
+constexpr int kRecW = 42;                  // {valid, row[8:0], data[31:0]}
 constexpr int kRecRowLsb = 32;
-constexpr int kRecValidBit = 40;
+constexpr int kRecRowW = 9;                // smem_pkg::BANK_ROW_W
+constexpr int kRecValidBit = 41;
+// One engine presentation is BANKS records: 16 x 42 b = 672 b = 21 words.
+constexpr int kEngRecWords = 21;
 constexpr int kTmemCols = 32;
 constexpr uint32_t kTmemRows = 512;
 constexpr unsigned kDim = gpu_sim::TENSOR_ARRAY_DIM;
@@ -95,9 +99,10 @@ constexpr int64_t kBramLatency = 1;
 // The service-cycle counts a scratchpad access takes, as smem_unit realizes
 // spec §5.7's occupancy. Load and store differ: the read network carries a
 // pipeline cut, so a load's routed words land one cycle behind the bank that
-// presented them. An election costs two cycles, then two delivery ranks.
-// Written once here so no scenario hand-solves one.
-constexpr int64_t kFastLoadCycles = 2;
+// presented them. A fast access spends one service cycle per LANE PHASE, an
+// election costs two cycles, then two delivery ranks. Written once here so no
+// scenario hand-solves one.
+constexpr int64_t kFastLoadCycles = kPhases + 1;
 constexpr int64_t slow_load_cycles(int64_t distinct_words) {
     return 2 * distinct_words + 3;
 }
@@ -181,9 +186,10 @@ struct Access {
     std::array<uint32_t, kLanes> st_data{};
 };
 
-// A conflict-free stride-1 access: consecutive words fall in consecutive
-// banks, so all 32 lanes retire in one step and the access spans exactly one
-// bank row (spec §5.7's word/bank mapping).
+// A conflict-free stride-1 access starting at bank row `row`: consecutive words
+// fall in consecutive banks (spec §5.7's word/bank mapping), so each LANE PHASE
+// retires in one service cycle and the access spans bank rows `row` and
+// `row + 1` — one per phase.
 Access row_access(bool is_load, uint32_t row, uint32_t dest, bool store_seed) {
     Access a;
     a.is_load = is_load;
@@ -323,7 +329,7 @@ public:
         for (int i = 0; i < kEntryWords; i++) dut.fifo_entry[i] = 0;
         dut.wb_take = 0;
         dut.eng_cl_en = 0;
-        for (int i = 0; i < 41; i++) dut.eng_cl_rec[i] = 0;
+        for (int i = 0; i < kEngRecWords; i++) dut.eng_cl_rec[i] = 0;
         dut.eng_cl_mode = 0;
         dut.eng_cl_value = 0;
         dut.eng_owned_q = 0;
@@ -386,7 +392,7 @@ public:
             const int base = b * kRecW;
             set_field(&dut.eng_cl_rec[0], base, 32,
                       word_of(row * kBanks + static_cast<uint32_t>(b)));
-            set_field(&dut.eng_cl_rec[0], base + kRecRowLsb, 8, row);
+            set_field(&dut.eng_cl_rec[0], base + kRecRowLsb, kRecRowW, row);
             set_field(&dut.eng_cl_rec[0], base + kRecValidBit, 1, 1u);
         }
         step();
@@ -424,9 +430,9 @@ public:
         return got;
     }
 
-    // Reads one scratchpad bank row back through the SIMT load path: a
-    // stride-1 access spans all 32 banks at one row, so one drain step retires
-    // every lane.
+    // Reads two consecutive scratchpad bank rows back through the SIMT load
+    // path: a stride-1 access spans all BANKS banks at one row per LANE PHASE,
+    // so one service cycle per phase retires every lane.
     std::array<uint32_t, kLanes> read_smem_row(uint32_t row) {
         push(row_access(true, row, 6u, false));
         run_until([&]() { return wb_valid(); }, 64, "the readback result");
@@ -466,18 +472,26 @@ struct Tmma {
     uint32_t warp = 4;
     uint32_t row = 100;
     bool hi = false;
-    uint32_t a_base = 8 * kRowBytes;    // bank rows 8, 9
-    uint32_t b_base = 20 * kRowBytes;   // bank rows 20, 21
+    uint32_t a_base = 8 * kRowBytes;    // bank rows 8..11
+    uint32_t b_base = 20 * kRowBytes;   // bank rows 20..23
 
     uint64_t cmd() const {
         return pack_cmd(0u, warp, row, hi, a_base, b_base);
     }
 
     // The bank rows its staging fill reads: spec §4.6.1 pins every operand
-    // base to a bank row and a 16x16 INT8 tile spans exactly two of them.
+    // base to a bank row, and a 16x16 INT8 tile is 256 B, so it spans
+    // 256 / kRowBytes of them — the B tile first, then the A tile.
     std::vector<uint32_t> fill_rows() const {
-        return {b_base / kRowBytes, b_base / kRowBytes + 1,
-                a_base / kRowBytes, a_base / kRowBytes + 1};
+        constexpr uint32_t kPerTile = 256u / kRowBytes;
+        std::vector<uint32_t> rows;
+        for (uint32_t i = 0; i < kPerTile; i++) {
+            rows.push_back(b_base / kRowBytes + i);
+        }
+        for (uint32_t i = 0; i < kPerTile; i++) {
+            rows.push_back(a_base / kRowBytes + i);
+        }
+        return rows;
     }
 
     // The TMEM image after this tile accumulates into an all-zero memory.
@@ -855,7 +869,7 @@ TEST_CASE("TensorSmemCluster: a withheld SHLD result defers the acquisition",
 
 // A SHST's pop gate is the ENGINE's grant, not the streamer's, so a store
 // drains on the WRITE ports straight through a held stream grant. The store
-// targets a bank row the fill does not read, so no bank sees a read and a write
+// targets bank rows the fill does not read, so no bank sees a read and a write
 // at the same row in one cycle -- the read-during-write corner spec §5.7 leaves
 // undefined is avoided by construction rather than valued.
 TEST_CASE("TensorSmemCluster: a SHST drains inside a held stream grant",
@@ -863,9 +877,12 @@ TEST_CASE("TensorSmemCluster: a SHST drains inside a held stream grant",
     Cluster c;
     bring_up(c);
     const Tmma tmma;
+    // A stride-1 store spans store_row and store_row + 1 -- both must miss the
+    // fill.
     const uint32_t store_row = 200;
     for (uint32_t row : tmma.fill_rows()) {
         REQUIRE(row != store_row);
+        REQUIRE(row != store_row + 1u);
     }
 
     c.dispatch(tmma.cmd());
@@ -907,9 +924,12 @@ TEST_CASE("TensorSmemCluster: an engine row write lands inside a fill window",
     Cluster c;
     bring_up(c);
     const Tmma tmma;
+    // The read-back spans engine_row and engine_row + 1 -- both must miss the
+    // fill.
     const uint32_t engine_row = 210;
     for (uint32_t row : tmma.fill_rows()) {
         REQUIRE(row != engine_row);
+        REQUIRE(row != engine_row + 1u);
     }
 
     c.dispatch(tmma.cmd());
@@ -932,12 +952,17 @@ TEST_CASE("TensorSmemCluster: an engine row write lands inside a fill window",
     c.idle(8);
 
     check_tile_image(c, tmma);
+    // The engine's unit of work is ONE aligned bank row, which is one LANE
+    // PHASE's worth of the read-back: lanes below BANKS carry the written row,
+    // and the phase above it still carries the preloaded pattern -- a write
+    // that spilled past its own row would show up there.
     const std::array<uint32_t, kLanes> back = c.read_smem_row(engine_row);
     for (int i = 0; i < kLanes; i++) {
+        const uint32_t word = engine_row * kBanks + static_cast<uint32_t>(i);
         const uint32_t want =
-            (engine_row * kBanks + static_cast<uint32_t>(i)) ^ 0xDEADBEEFu;
+            (i < kBanks) ? (word ^ 0xDEADBEEFu) : scratch_word(word);
         TSC_CHECK(back[static_cast<size_t>(i)] == want,
-                  "the concurrent engine write's bank " << i
+                  "the concurrent engine write's lane " << i
                   << " did not land");
     }
 }

@@ -14,10 +14,12 @@
 // THE SCHEDULE, in the form this model applies it (spec section 4.6.1; the
 // module header's THE SCHEDULE section is the same statement at the wire):
 //
-//   commit at cycle X starts an op at S and completes it at C, where
+//   commit at cycle X starts an op at S and reaches its CHAIN POINT at C -- the
+//   bound the next op's order countdown reads, which for a TMMA is its
+//   completion and for a move is the cycle after its last SMEM cycle:
 //     TMMA    S = X + RD_LEAD          C = S + TMMA_LAT
 //     TMEMZ   S = X + r                C = S + MOVE_LAT,  r = clamp(prev_C - X)
-//     TMEMLD  S = X                    C = S + MOVE_LAT
+//     TMEMLD  S = X                    C = S + BURST_BEATS
 //   and X is the FIRST cycle at which the op's own gate and its order bound
 //   both allow it:
 //     TMMA after TMMA           S >= prev_S + DIM   AND operands resident
@@ -83,11 +85,15 @@ struct Params {
     // DIM + TENSOR_ARRAY_LAT + TMEM_RMW_PIPE = 16 + 36 + 3.
     unsigned tmma_lat = 55;
     unsigned move_lat = 1;
+    // tensor_pkg::TENSOR_TMEMLD_BURST -- a TMEMLD's SMEM window is its whole
+    // burst, so its chain point is BURST_BEATS past its start rather than
+    // move_lat. A TMEMZ reads no scratchpad and keeps move_lat.
+    unsigned burst_beats = 2;
     // tensor_stage's fixed fill length: every fill fetches both tiles, so it is
     // 2 * (tile bytes / bank-row bytes) aligned bank-row reads, always. Not a
     // port of this unit -- it appears here because the residency a scenario
     // declares for a tile behind a TMEMLD burst is derived from it.
-    unsigned fill_reads = 4;
+    unsigned fill_reads = 8;
 
     // The fill read index from which the slot is resident within rd_lead
     // cycles, clamped at the fill's first read (tensor_stage's lookahead).
@@ -240,10 +246,10 @@ class Model {
             c.completion = c.start_cycle + p_.tmma_lat;
         } else if (c.move_commit) {
             c.residual_lead = residual_lead();
-            c.start_cycle = in.str_cmd.op == Op::TMEMLD
-                                ? now_
-                                : now_ + c.residual_lead;
-            c.completion = c.start_cycle + p_.move_lat;
+            const bool is_tmemld = in.str_cmd.op == Op::TMEMLD;
+            c.start_cycle = is_tmemld ? now_ : now_ + c.residual_lead;
+            c.completion =
+                c.start_cycle + (is_tmemld ? p_.burst_beats : p_.move_lat);
         }
         return c;
     }
