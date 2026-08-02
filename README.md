@@ -224,16 +224,16 @@ cmake --build build --target check-long  # ctest -j -L real_long (the excluded l
 ctest --test-dir build --output-on-failure   # serial, everything
 ```
 
-The `check` target runs the suite concurrently (CPU count, capped at 8) and
-excludes the `real_long` label — the multi-minute Python-validated inference
-sweeps (`gpt2_generate_real_long`, `gpt2_prefill_real_ref_t200`/`_t288`) that
-would otherwise dominate the sweep's wall clock by an order of magnitude. Run
-those via `check-long` (or `ctest -L real_long`) when that coverage is needed;
-the two targets together are the full suite. Every test is one single-threaded
-simulator process reporting simulated cycle counts, so parallelism costs
-nothing in fidelity. Bare `ctest` stays serial because CTest has no
-configure-time default; export `CTEST_PARALLEL_LEVEL=8` if you want direct
-invocations parallel too.
+The `check` target is the regression gate: it runs the suite concurrently
+(CPU count, capped at 8) and excludes the `real_long` label — the multi-minute
+Python-validated inference sweeps (`gpt2_generate_real_long`,
+`gpt2_prefill_real_ref_t200`/`_t288`) that would otherwise dominate the
+sweep's wall clock by an order of magnitude. Those sweeps are not part of the
+gate; `check-long` (or `ctest -L real_long`) runs them on explicit request
+only. Every test is one single-threaded simulator process reporting simulated
+cycle counts, so parallelism costs nothing in fidelity. Bare `ctest` stays
+serial because CTest has no configure-time default; export
+`CTEST_PARALLEL_LEVEL=8` if you want direct invocations parallel too.
 
 Top-level CTest also runs Python timing-discipline checks, including the
 accessor lint and the AST signal-diagram snapshot.
