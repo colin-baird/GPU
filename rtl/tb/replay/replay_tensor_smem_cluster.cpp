@@ -202,8 +202,8 @@ constexpr uint64_t kPushesModulus = 1ull << 9;
 
 // spec §5.7's shared_mem_bram_latency_cycles. An access whose active lanes
 // carry W >= 2 distinct words in one bank is word-serial and occupies the
-// unit for 1 + W + 1 cycles (the registered delivery stage); a single active
-// lane routes bijectively and takes the one-service-cycle fast path.
+// unit for 1 + W + 2 cycles (the two registered delivery ranks); a single
+// active lane routes bijectively and takes the one-service-cycle fast path.
 constexpr uint64_t kBramLatency = 1;
 
 uint32_t op_code(TraceOpType type) {
@@ -751,7 +751,7 @@ int main(int argc, char** argv) {
 
     // An access of exactly W distinct words: W active lanes carrying W
     // distinct words that all map to one bank — word-serial for W >= 2 (W
-    // elections plus one registered delivery cycle), the one-service-cycle
+    // elections plus the two registered delivery ranks), the one-service-cycle
     // fast path at W == 1 (a single active lane routes bijectively). Lanes
     // beyond W are inactive, which spec §2.6 excludes from the residual
     // entirely and whose result slots the pop clears to zero.
@@ -775,14 +775,14 @@ int main(int argc, char** argv) {
             access.want_data[static_cast<size_t>(i)] =
                 ((access.active_mask >> i) & 1u) != 0u ? scratch_word(word) : 0u;
         }
-        // spec §5.7's schedule shape with n = (fast ? 1 : W + 1) service
+        // spec §5.7's schedule shape with n = (fast ? 1 : W + 2) service
         // cycles: a pop at t is busy across t+1 .. t+n+1 (the occupancy of
         // shared_mem_bram_latency_cycles + n), a dest != 0 SHLD first presents
         // its result at t+n+2 and HOLDS the port until the take, and an x0
         // SHLD frees it at the end of the occupancy with no writeback.
         access.busy_first_real = pop_real + 1;
         const uint64_t n =
-            (distinct_words == 1u) ? 1u : (distinct_words + 1u);
+            (distinct_words == 1u) ? 1u : (distinct_words + 2u);
         access.wb_first_real = pop_real + n + 2;
         if (dest != 0) {
             access.take_real = access.wb_first_real + hold_cycles;

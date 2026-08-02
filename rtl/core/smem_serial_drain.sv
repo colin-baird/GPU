@@ -27,13 +27,12 @@
 //      leader word. A load's read butterfly runs in duplicate mode, so all of
 //      them capture the one bank word for free; a store's merge collapses them
 //      onto one write.
-//   4. WINNER. The highest-indexed served lane, for a store. Every served lane
-//      addresses the same location and only their data differs: the functional
-//      model applies a warp's stores in ASCENDING lane order, so the last
-//      write standing is the highest-indexed merged lane's — the golden-model
-//      behavior this datapath reproduces. The
-//      ascending sweep below names exactly that lane — a priority encode over
-//      1-bit terms, not a data mux.
+//
+// THE DUPLICATE-WORD STORE WINNER IS NOT ELECTED HERE. Every served lane
+// addresses one location and only their data differs, so a store needs the
+// highest-indexed served lane — but electing it on top of this cell's own cone
+// is more than one 150 MHz period, so the consumer elects it a cycle later,
+// off the REGISTERED serve mask. This cell's job ends at naming the step.
 //
 // There is deliberately NO per-bank parallel service. Serving one distinct
 // word per cycle is what makes the slow path the fast datapath run serially:
@@ -76,9 +75,7 @@ module smem_serial_drain (
     // non-empty; all outputs read zero on an empty residual.
     output logic [smem_pkg::BANK_SEL_W-1:0]                 leader_bank,
     output logic [smem_pkg::BANK_ROW_W-1:0]                 leader_row,
-    output logic                                            leader_oob,
-    // The store winner: the highest-indexed served lane.
-    output logic [smem_pkg::BANK_SEL_W-1:0]                 winner
+    output logic                                            leader_oob
 );
 
     localparam int LANES  = smem_pkg::LANES;         // 32
@@ -126,15 +123,5 @@ module smem_serial_drain (
                         && (lane_word[gi*WIDX_W +: WIDX_W] == leader_word);
     end
     endgenerate
-
-    // ---- store winner -------------------------------------------------------
-    always_comb begin
-        winner = '0;
-        for (int i = 0; i < LANES; i++) begin
-            if (serve[i]) begin
-                winner = i[SEL_W-1:0];
-            end
-        end
-    end
 
 endmodule

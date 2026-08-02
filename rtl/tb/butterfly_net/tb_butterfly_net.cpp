@@ -24,10 +24,17 @@
 // (the read network's 32-bit duplicating form and the write network's 41-bit
 // merging form), because the semantics differ by parameter and a suite that
 // checked one would say nothing about the other.
+//
+// A THIRD instance is the write form with PIPE_MASK cuts, and its whole claim
+// is EQUIVALENCE: the cut network must deliver, two cycles later, exactly what
+// the uncut one delivers combinationally for the same inputs — including when
+// the controls change between back-to-back vectors, which is the
+// travel-with-payload property the cuts rest on.
 #include "catch.hpp"
 
 #include "Vbutterfly_net_read.h"
 #include "Vbutterfly_net_write.h"
+#include "Vbutterfly_net_write_p.h"
 #include "verilated.h"
 
 #include "smem_tb_common.h"
@@ -131,6 +138,57 @@ Rec expected_merge(const std::array<Rec, kPos>& in, int p, uint32_t mode,
     }
     return winner;
 }
+
+// ---------------------------------------------------------------------------
+// The piped write instance (PIPE_MASK = 0b00101: cuts after stages 0 and 2)
+// ---------------------------------------------------------------------------
+constexpr int kPipeLatency = 2;            // $countones(PIPE_MASK)
+
+class PipedWrite {
+public:
+    Vbutterfly_net_write_p dut;
+
+    PipedWrite() {
+        dut.clk = 0;
+        drive(std::array<Rec, kPos>{}, 0u, 0u);
+        // The cut rows carry no reset by design, so the pipe is flushed with
+        // known vectors rather than reset into a known state.
+        for (int i = 0; i < kPipeLatency + 1; i++) tick();
+    }
+
+    // Presents one vector and its controls for the cycle about to be clocked.
+    void drive(const std::array<Rec, kPos>& in, uint32_t mode, uint32_t value) {
+        for (int p = 0; p < kPos; p++) {
+            const Rec& r = in[static_cast<size_t>(p)];
+            const int base = p * kRecW;
+            set_field(&dut.in_data[0], base, 32, r.data);
+            set_field(&dut.in_data[0], base + kRecRowLsb, 8, r.row);
+            set_field(&dut.in_data[0], base + kRecValidBit, 1, r.valid ? 1u : 0u);
+        }
+        dut.ctrl_mode = static_cast<uint8_t>(mode);
+        dut.ctrl_value = static_cast<uint8_t>(value);
+        dut.eval();
+    }
+
+    void tick() {
+        dut.clk = 1;
+        dut.eval();
+        dut.clk = 0;
+        dut.eval();
+    }
+
+    std::array<Rec, kPos> out() {
+        std::array<Rec, kPos> got{};
+        for (int p = 0; p < kPos; p++) {
+            const int base = p * kRecW;
+            Rec& r = got[static_cast<size_t>(p)];
+            r.data = get_field(&dut.out_data[0], base, 32);
+            r.row = get_field(&dut.out_data[0], base + kRecRowLsb, 8);
+            r.valid = get_field(&dut.out_data[0], base + kRecValidBit, 1) != 0u;
+        }
+        return got;
+    }
+};
 
 Rec rec(int p) {
     Rec r;
@@ -280,6 +338,74 @@ TEST_CASE("ButterflyNet: a group with no valid source delivers no valid record",
         INFO("position " << p);
         REQUIRE(out_one[static_cast<size_t>(p)].valid == want_valid);
         if (want_valid) REQUIRE(out_one[static_cast<size_t>(p)] == rec(7));
+    }
+}
+
+// ===========================================================================
+// PIPE_MASK: the same routing, two cycles later, controls travelling along
+// ===========================================================================
+TEST_CASE("ButterflyNet: a cut network matches the uncut one at its latency",
+          "[rtl][butterfly]") {
+    smem_tb::SmemTbRng rng(0x5EEDB017u);
+    PipedWrite piped;
+
+    // Random record vectors under random controls, one per cycle, each read
+    // back kPipeLatency cycles later and compared against the UNCUT instance's
+    // combinational answer for that same vector. The vectors are driven back
+    // to back with the controls changing every cycle, so at any instant three
+    // different control settings are live inside the pipe at once: an output
+    // that matched its own input's controls could not have read them off the
+    // input port.
+    constexpr int kVectors = 24;
+    std::array<std::array<Rec, kPos>, kVectors> vectors{};
+    std::array<uint32_t, kVectors> modes{};
+    std::array<uint32_t, kVectors> values{};
+
+    for (int v = 0; v < kVectors; v++) {
+        for (int p = 0; p < kPos; p++) {
+            const uint32_t r = rng();
+            Rec& slot = vectors[static_cast<size_t>(v)][static_cast<size_t>(p)];
+            slot.valid = (r & 1u) != 0u;
+            slot.row = (r >> 8) & 0xFFu;
+            slot.data = rng();
+        }
+        modes[static_cast<size_t>(v)] = rng() & 0x1Fu;
+        values[static_cast<size_t>(v)] = rng() & 0x1Fu;
+    }
+    // Two adjacent vectors that differ ONLY in their controls: the pair that
+    // separates travel-with-payload from a network that steers whatever is on
+    // its control port when the payload arrives at the far end.
+    vectors[5] = vectors[4];
+    modes[5] = modes[4] ^ 0x1Fu;
+    values[5] = values[4] ^ 0x1Fu;
+
+    // The hardware convention, restated: a vector PRESENTED during cycle c is
+    // on the output during cycle c + kPipeLatency.
+    for (int c = 0; c < kVectors + kPipeLatency; c++) {
+        if (c < kVectors) {
+            piped.drive(vectors[static_cast<size_t>(c)],
+                        modes[static_cast<size_t>(c)],
+                        values[static_cast<size_t>(c)]);
+        } else {
+            piped.drive(std::array<Rec, kPos>{}, 0u, 0u);
+        }
+
+        const int landed = c - kPipeLatency;
+        if (landed >= 0) {
+            const auto got = piped.out();
+            const auto want = route_write(vectors[static_cast<size_t>(landed)],
+                                          modes[static_cast<size_t>(landed)],
+                                          values[static_cast<size_t>(landed)]);
+            for (int p = 0; p < kPos; p++) {
+                INFO("vector " << landed
+                     << " mode " << modes[static_cast<size_t>(landed)]
+                     << " value " << values[static_cast<size_t>(landed)]
+                     << " position " << p);
+                REQUIRE(got[static_cast<size_t>(p)] ==
+                        want[static_cast<size_t>(p)]);
+            }
+        }
+        piped.tick();
     }
 }
 

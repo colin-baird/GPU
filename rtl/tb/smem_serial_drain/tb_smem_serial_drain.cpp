@@ -11,9 +11,10 @@
 //   * Each step's own contract, checked at every step rather than at the end:
 //     serve is a subset of the residual and never empty, the leader is the
 //     LOWEST residual lane, serve is exactly the residual lanes carrying the
-//     leader's word (the broadcast merge), the routing fields are the leader's,
-//     and the winner is the HIGHEST served lane — the duplicate-store rule
-//     the functional model defines.
+//     leader's word (the broadcast merge), and the routing fields are the
+//     leader's. The duplicate-word store winner is NOT this cell's: it is
+//     elected a cycle later, off the registered serve mask, by the consumer
+//     that owns the drain state.
 #include "catch.hpp"
 
 #include "Vsmem_serial_drain.h"
@@ -40,7 +41,6 @@ struct Step {
     uint32_t leader_bank = 0;
     uint32_t leader_row = 0;
     bool leader_oob = false;
-    uint32_t winner = 0;
 };
 
 class Drain {
@@ -64,7 +64,6 @@ public:
         s.leader_bank = dut_.leader_bank;
         s.leader_row = dut_.leader_row;
         s.leader_oob = dut_.leader_oob != 0;
-        s.winner = dut_.winner;
         return s;
     }
 
@@ -99,13 +98,6 @@ public:
                 }
             }
             REQUIRE(s.serve == want_serve);
-
-            // The store winner is the highest served lane.
-            int highest = -1;
-            for (int i = 0; i < kLanes; i++) {
-                if (((want_serve >> i) & 1u) != 0u) highest = i;
-            }
-            REQUIRE(s.winner == static_cast<uint32_t>(highest));
 
             residual &= ~s.serve;
             steps++;
@@ -163,7 +155,6 @@ TEST_CASE("SmemSerialDrain: a mixed access drains in its distinct-word count",
     // against the model.
     const Step first = drain.step(0xFFFFFFFFu);
     REQUIRE(first.serve == 0x11111111u);
-    REQUIRE(first.winner == 28u);
     REQUIRE(first.leader_bank == 5u);
     REQUIRE(first.leader_row == 10u);
     REQUIRE(!first.leader_oob);
@@ -177,7 +168,6 @@ TEST_CASE("SmemSerialDrain: a fully broadcast access drains in one step",
     REQUIRE(drain.run(0xFFFFFFFFu) == 1u);
     const Step s = drain.step(0xFFFFFFFFu);
     REQUIRE(s.serve == 0xFFFFFFFFu);
-    REQUIRE(s.winner == 31u);
 }
 
 TEST_CASE("SmemSerialDrain: inactive lanes never enter the drain",
@@ -212,7 +202,6 @@ TEST_CASE("SmemSerialDrain: an out-of-range leader is flagged, not skipped",
     const Step first = drain.step(0xFFFFFFFFu);
     REQUIRE(first.leader_oob);
     REQUIRE(first.serve == 0x0000FFFFu);
-    REQUIRE(first.winner == 15u);
 
     // ...and the in-range remainder is an ordinary step.
     const Step second = drain.step(0xFFFF0000u);
@@ -220,7 +209,6 @@ TEST_CASE("SmemSerialDrain: an out-of-range leader is flagged, not skipped",
     REQUIRE(second.serve == 0xFFFF0000u);
     REQUIRE(second.leader_bank == 6u);
     REQUIRE(second.leader_row == 50u);
-    REQUIRE(second.winner == 31u);
 }
 
 TEST_CASE("SmemSerialDrain: the step count matches the model over a sweep",

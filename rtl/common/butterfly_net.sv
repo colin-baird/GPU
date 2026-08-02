@@ -1,8 +1,8 @@
 // butterfly_net — a STAGES-stage 2:1 routing network over 2**STAGES payload
-// positions. Pure combinational logic, no storage, no project vocabulary: it
-// speaks in positions, payload width and per-stage controls only, which is
-// what puts it in rtl/common/ (rtl_coding_standard.md § The rtl/common/ reuse
-// rule).
+// positions. No storage of its own beyond the optional pipeline cuts described
+// below, and no project vocabulary: it speaks in positions, payload width and
+// per-stage controls only, which is what puts it in rtl/common/
+// (rtl_coding_standard.md § The rtl/common/ reuse rule).
 //
 // Stage k touches ONLY position bit k, under a 2-bit control {mode, value}:
 //
@@ -44,6 +44,30 @@
 // outside this network by construction. Deciding whether a mapping lies in the
 // realizable family is the caller's job, and so is what to do when it does
 // not.
+//
+// ---------------------------------------------------------------------
+// PIPELINE CUTS (PIPE_MASK)
+//
+// A 32-position network's stage chain plus the interconnect that spans its
+// position columns is more than one 150 MHz period at the widths the
+// scratchpad's write side uses, so the stage chain is CUTTABLE. Bit k of
+// PIPE_MASK places a register row AFTER stage k, splitting the chain into
+// segments: each segment applies its own stages combinationally and hands off
+// to the next through flops. Total latency is $countones(PIPE_MASK) cycles,
+// and PIPE_MASK = 0 (the default) is the pure combinational network.
+//
+// A cut registers the FULL payload together with the per-stage controls the
+// remaining stages have not consumed yet, so a control change TRAVELS WITH ITS
+// PAYLOAD: back-to-back vectors under different controls each come out routed
+// by their own. Nothing else changes — the stage order, the merge steering and
+// therefore the winner semantics above are properties of the stage chain, and
+// where the chain is cut does not touch them.
+//
+// The cut rows carry NO reset, which is the tree's no-reset payload-register
+// idiom: a routed payload is qualified by the valid bit it carries (MERGE = 1)
+// or by the consumer's own enables (MERGE = 0), never by the register's
+// power-up value. `clk` is therefore the only added port, and at PIPE_MASK = 0
+// nothing reads it.
 module butterfly_net #(
     // Payload bits per position.
     parameter int unsigned WIDTH     = 32,
@@ -52,17 +76,27 @@ module butterfly_net #(
     // 0: a forced stage duplicates. 1: a forced stage merges on VALID_BIT.
     parameter bit          MERGE     = 1'b0,
     // Index of the payload's valid bit. Read only when MERGE.
-    parameter int unsigned VALID_BIT = 0
+    parameter int unsigned VALID_BIT = 0,
+    // Bit k set = a register row AFTER stage k. Latency = $countones(PIPE_MASK).
+    parameter int unsigned PIPE_MASK = 0
 ) (
+    // Clock. UNUSEDSIGNAL waiver: only the PIPE_MASK register rows read it, and
+    // the default PIPE_MASK = 0 build has none.
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  logic                           clk,
+    /* verilator lint_on UNUSEDSIGNAL */
+
     // Payload in (COMBINATIONAL forward: position p at [p*WIDTH +: WIDTH]).
     input  logic [(1 << STAGES)*WIDTH-1:0] in_data,
 
     // Per-stage controls (COMBINATIONAL forward: bit k belongs to stage k,
-    // which is position bit k — see the stage-order note above).
+    // which is position bit k — see the stage-order note above). A cut carries
+    // the not-yet-consumed bits alongside the payload they steer.
     input  logic [STAGES-1:0]              ctrl_mode,
     input  logic [STAGES-1:0]              ctrl_value,
 
-    // Payload out (COMBINATIONAL forward, same packing as in_data).
+    // Payload out (same packing as in_data; COMBINATIONAL forward at
+    // PIPE_MASK = 0, else REGISTERED $countones(PIPE_MASK) cycles behind).
     output logic [(1 << STAGES)*WIDTH-1:0] out_data
 );
 
@@ -81,9 +115,20 @@ module butterfly_net #(
     endgenerate
 
     // node[k] is the vector entering stage k; node[STAGES] is the result.
+    // sout[k] is stage k's own combinational result, before k's optional cut.
     logic [POS*WIDTH-1:0] node [STAGES+1];
-    assign node[0]  = in_data;
-    assign out_data = node[STAGES];
+    logic [POS*WIDTH-1:0] sout [STAGES];
+
+    // The controls AS THEY ARRIVE at stage k. Identical to the input ports
+    // until a cut re-times them; from there they are the registered copy that
+    // travelled with the payload.
+    logic [STAGES-1:0] cmode  [STAGES+1];
+    logic [STAGES-1:0] cvalue [STAGES+1];
+
+    assign node[0]   = in_data;
+    assign cmode[0]  = ctrl_mode;
+    assign cvalue[0] = ctrl_value;
+    assign out_data  = node[STAGES];
 
     // genvars declared outside the loop headers: Quartus Lite rejects the
     // inline form (multi-frontend subset rule).
@@ -99,11 +144,11 @@ module butterfly_net #(
             localparam int POS_BIT = (gp >> gs) & 1;
 
             if (MERGE == 1'b0) begin : g_dup
-                assign node[gs+1][gp*WIDTH +: WIDTH] =
-                    ctrl_mode[gs]
-                        ? (ctrl_value[gs] ? node[gs][HI_P*WIDTH +: WIDTH]
+                assign sout[gs][gp*WIDTH +: WIDTH] =
+                    cmode[gs][gs]
+                        ? (cvalue[gs][gs] ? node[gs][HI_P*WIDTH +: WIDTH]
                                           : node[gs][LO_P*WIDTH +: WIDTH])
-                        : (ctrl_value[gs] ? node[gs][PART_P*WIDTH +: WIDTH]
+                        : (cvalue[gs][gs] ? node[gs][PART_P*WIDTH +: WIDTH]
                                           : node[gs][gp*WIDTH +: WIDTH]);
             end else begin : g_merge
                 // This position receives the collapsed pair iff its own index
@@ -112,13 +157,13 @@ module butterfly_net #(
                 logic             hi_valid;
                 logic [WIDTH-1:0] merged;
 
-                assign recv = (POS_BIT != 0) ? ctrl_value[gs] : !ctrl_value[gs];
+                assign recv = (POS_BIT != 0) ? cvalue[gs][gs] : !cvalue[gs][gs];
                 assign hi_valid = node[gs][HI_P*WIDTH + VALID_BIT];
 
                 always_comb begin
                     merged = node[gs][gp*WIDTH +: WIDTH];   // default first
-                    if (!ctrl_mode[gs]) begin
-                        merged = ctrl_value[gs]
+                    if (!cmode[gs][gs]) begin
+                        merged = cvalue[gs][gs]
                                      ? node[gs][PART_P*WIDTH +: WIDTH]
                                      : node[gs][gp*WIDTH +: WIDTH];
                     end else if (recv) begin
@@ -130,8 +175,34 @@ module butterfly_net #(
                     end
                 end
 
-                assign node[gs+1][gp*WIDTH +: WIDTH] = merged;
+                assign sout[gs][gp*WIDTH +: WIDTH] = merged;
             end
+        end
+
+        // The optional cut after this stage. Payload and the controls the
+        // remaining stages still owe travel together, so a downstream stage
+        // always steers the vector it was issued with.
+        if (((PIPE_MASK >> gs) & 32'd1) != 32'd0) begin : g_cut
+            logic [POS*WIDTH-1:0] pipe_q;
+            logic [STAGES-1:0]    cmode_q;
+            logic [STAGES-1:0]    cvalue_q;
+
+            // no-reset: the routed payload is qualified downstream by the
+            // valid bit it carries (MERGE = 1) or by the consumer's own
+            // enables (MERGE = 0), never by a power-up value.
+            always_ff @(posedge clk) begin
+                pipe_q   <= sout[gs];
+                cmode_q  <= cmode[gs];
+                cvalue_q <= cvalue[gs];
+            end
+
+            assign node[gs+1]   = pipe_q;
+            assign cmode[gs+1]  = cmode_q;
+            assign cvalue[gs+1] = cvalue_q;
+        end else begin : g_flow
+            assign node[gs+1]   = sout[gs];
+            assign cmode[gs+1]  = cmode[gs];
+            assign cvalue[gs+1] = cvalue[gs];
         end
     end
     endgenerate

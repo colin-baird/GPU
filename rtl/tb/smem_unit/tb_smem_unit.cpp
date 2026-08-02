@@ -13,9 +13,8 @@
 //     dest != 0 first presents wb_valid_q at t+n+2 and HOLDS it until the take,
 //     and a SHST or an x0-destined SHLD frees the port at t+n+1 with no
 //     writeback ever. n is 1 for a fast access and the distinct-word count
-//     plus one registered delivery cycle for
-//     a slow one — the cycle checks below are written against THAT, never
-//     against a conflict degree.
+//     plus the two registered delivery ranks for a slow one — the cycle checks
+//     below are written against THAT, never against a conflict degree.
 //   * THE TWO SERVICE PATHS ON VALUES. A fast multi-row bijective store lands
 //     each lane's word in its own bank at its own row (the write network
 //     carries the row per record); a slow store drains one distinct word per
@@ -75,10 +74,10 @@ struct Access {
     std::array<uint32_t, kLanes> st_data{};
 
     // The number of service cycles this access takes: 1 when the routing
-    // detector calls it fast, else its distinct-word count plus the one
-    // registered delivery cycle. Stated by the
-    // scenario that builds the access, so the schedule check is against an
-    // expectation and not against the DUT's own verdict.
+    // detector calls it fast, else its distinct-word count plus the two
+    // registered delivery ranks. Stated by the scenario that builds the
+    // access, so the schedule check is against an expectation and not against
+    // the DUT's own verdict.
     uint32_t service_cycles = 1;
 };
 
@@ -287,6 +286,10 @@ public:
                      "warp id");
             take();
         }
+        // A store's records LAND on the bank ports two cycles after the
+        // service cycle that presented them — inside the write network's pipe,
+        // which the occupancy does not cover. These two idle cycles are that
+        // flight time, so a read-back issued after this call sees the row.
         idle(2);
         return out;
     }
@@ -314,6 +317,9 @@ public:
             set_field(&dut.eng_cl_rec[0], base + kRecValidBit, 1, 1u);
         }
         step();
+        // The engine's row rides the same pipelined write network a SIMT store
+        // does, so it lands two cycles after this presentation. These two idle
+        // cycles are that flight time.
         idle(2);
     }
 };
@@ -452,12 +458,12 @@ TEST_CASE("SmemUnit: a force-bit multi-row store drains word-serially",
     // with lane bit 0, so the access is routable but NOT row-uniform. The
     // store fast path is deliberately narrowed to bijective-or-row-uniform, so
     // this takes the word-serial path: 16 distinct words, 16 elections plus
-    // the one registered delivery cycle = 17 service cycles.
+    // the two registered delivery ranks = W + 2 = 18 service cycles.
     Access store;
     store.is_load = false;
     store.dest = 0;
     store.warp = 5;
-    store.service_cycles = 17;
+    store.service_cycles = 18;
     const uint32_t base = 100u * 32u;
     for (int i = 0; i < kLanes; i++) {
         const uint32_t l = static_cast<uint32_t>(i);
@@ -492,8 +498,9 @@ TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
     Mirror mirror;
 
     // Two words in one bank, each read by half the warp: unroutable as one
-    // cycle (the rows differ), so two service cycles, and each cycle's
-    // broadcast must reach every lane carrying that word.
+    // cycle (the rows differ), so two elections plus the two delivery ranks =
+    // W + 2 = 4 service cycles, and each election's broadcast must reach every
+    // lane carrying that word.
     const uint32_t word_a = 60u * 32u + 9u;
     const uint32_t word_b = 61u * 32u + 9u;
     std::array<uint32_t, kBanks> seed{};
@@ -508,7 +515,7 @@ TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
     Access load;
     load.is_load = true;
     load.dest = 11;
-    load.service_cycles = 3;
+    load.service_cycles = 4;
     for (int i = 0; i < kLanes; i++) {
         load.word[static_cast<size_t>(i)] = (i < 16) ? word_a : word_b;
     }

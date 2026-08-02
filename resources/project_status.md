@@ -129,8 +129,9 @@ routability detector at the FIFO input; verdict bits ride the queued record), a 
 and a 41-bit-record write butterfly (`rtl/common/butterfly_net`, merge stages valid-steered,
 low-bit-first stage order = the §5.7 highest-merged-lane store winner), `smem_serial_drain` (the
 word-serial slow path: one distinct word per cycle with broadcast merge), and `smem_unit`
-(occupancy `bram_latency + (fast ? 1 : distinct_word_count + 1)` — the slow path's election is
-registered before it touches the banks, the delivery stage; SIMT FIFO + both port-grant gates
+(occupancy `bram_latency + (fast ? 1 : distinct_word_count + 2)` — the slow path's election
+passes through two registered delivery ranks before it touches the banks, and the write butterfly
+carries two `PIPE_MASK` register rows of its own; SIMT FIFO + both port-grant gates
 + loser-holds writeback + `store_path_quiescent_q` + the no-stall freeze exemption all carried
 over; copy-engine write path behind `ENG_WRITE_CLIENT` — 1 = client of the shared write network,
 the preferred form, 0 = dedicated bank-order ports). The frozen fast predicate is the sim's
@@ -169,9 +170,15 @@ scatters (`project-plans/surely-routing-swallow.md`) — is prototyped above. **
 (2026-08-02): the routability question is ANSWERED — both engine-write variants place and route
 cleanly** at 12,097 ALM (P13b, shared write network — 659 ALM cheaper, the confirmed form) /
 12,756 (P13a), M10K == 32 exact; **timing failed round 1** (−16.3 ns, all reported failing pairs
-in the slow-path election-to-bank cone), the registered delivery stage (+1 slow service cycle, a
-registered small-divergence entry pending the post-GO sim realignment) is the adopted fix, and
-the P13b re-probe is the standing gate. P12 (composed-cluster fit) stays on hold behind it.
+in the slow-path election-to-bank cone), and the registered delivery stage was the fix. **Round 2
+(P13b): 12,295 ALM / 13,919 regs / 32 M10K, slack −6.76 ns** — the election cone is off the bank
+path and the word-serial serve loop closes, leaving two families: the write butterfly through to
+the bank write ports (~13.4 ns, ~9 LUT levels plus ~7 ns of interconnect across the 32 bank
+columns) and the election's own winner/last folds (−5.97 / −5.85). The round-3 response is
+shipped — two `PIPE_MASK` register rows inside the write butterfly and a second delivery rank
+carrying a balanced-tree winner and the last verdict (+2 slow service cycles in total, a
+registered small-divergence entry pending the post-GO sim realignment) — and **the round-3 P13b
+re-probe is the standing gate**. P12 (composed-cluster fit) stays on hold behind it.
 
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:

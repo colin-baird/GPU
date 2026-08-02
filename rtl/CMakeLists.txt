@@ -793,6 +793,16 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                                     --x-assign ${xmode} --x-initial ${xmode}
                                     -GWIDTH=41 -GSTAGES=5 -GMERGE=1
                                     -GVALID_BIT=40)
+            # The write form WITH the scratchpad's pipeline cuts, so the
+            # equivalence scenario has both sides of its claim in one binary.
+            verilate(${_tb}
+                     SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/common/butterfly_net.sv
+                     TOP_MODULE butterfly_net
+                     PREFIX Vbutterfly_net_write_p
+                     VERILATOR_ARGS -Wall --assert
+                                    --x-assign ${xmode} --x-initial ${xmode}
+                                    -GWIDTH=41 -GSTAGES=5 -GMERGE=1
+                                    -GVALID_BIT=40 -GPIPE_MASK=5)
             add_test(NAME rtl_tb_butterfly_net_x${xmode} COMMAND ${_tb})
         endforeach()
 
