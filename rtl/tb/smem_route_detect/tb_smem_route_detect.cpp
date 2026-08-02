@@ -19,6 +19,11 @@
 // active lane — rather than compared against a second copy of the detector's
 // own folds. A detector that answered "fast" with wrong controls would pass a
 // verdict-only test and corrupt every access.
+//
+// THE DUT EMITS THE FOLDS, NOT THE VERDICT. The final combine belongs to the
+// consumer's next cycle (smem_unit's sidecar arm), so combine() below restates
+// it once — mirroring smem_unit's arm-cycle equations — and everything after
+// that point tests the verdict exactly as before.
 #include "catch.hpp"
 
 #include "Vsmem_route_detect.h"
@@ -82,25 +87,41 @@ Verdict detect(const Access& access) {
     dut.active = access.active_mask;
     dut.eval();
     Verdict v;
-    // smem_route_verdict_t is a packed struct, so its FIRST member occupies
-    // the most significant bits: fast_load[29], fast_store[28], mode[27:24],
-    // value[23:20], shared_row[19:2] (phase p at [2 + p*9 +: 9]),
-    // shared_oob[1:0].
+    // smem_route_partial_t is a packed struct, so its FIRST member occupies
+    // the most significant bits: t_dis[33:30], bank_dis[29:26],
+    // row_nonuni[25:24], value[23:20], shared_row[19:2] (phase p at
+    // [2 + p*9 +: 9]), shared_oob[1:0].
     constexpr int kOobLsb = 0;
     constexpr int kRowLsb = kOobLsb + kPhases;
     constexpr int kValueLsb = kRowLsb + kPhases * kRowW;
-    constexpr int kModeLsb = kValueLsb + kStages;
-    const uint32_t raw = dut.verdict;
+    constexpr int kRowNonUniLsb = kValueLsb + kStages;
+    constexpr int kBankDisLsb = kRowNonUniLsb + kPhases;
+    constexpr int kTDisLsb = kBankDisLsb + kStages;
+    const uint64_t raw = dut.partial;
     for (int p = 0; p < kPhases; p++) {
         v.shared_oob[static_cast<size_t>(p)] =
             ((raw >> (kOobLsb + p)) & 1u) != 0u;
         v.shared_row[static_cast<size_t>(p)] =
-            (raw >> (kRowLsb + p * kRowW)) & kRowMask;
+            static_cast<uint32_t>(raw >> (kRowLsb + p * kRowW)) & kRowMask;
     }
-    v.value = (raw >> kValueLsb) & kCtrlMask;
-    v.mode = (raw >> kModeLsb) & kCtrlMask;
-    v.fast_store = ((raw >> (kModeLsb + kStages)) & 1u) != 0u;
-    v.fast_load = ((raw >> (kModeLsb + kStages + 1)) & 1u) != 0u;
+    v.value = static_cast<uint32_t>(raw >> kValueLsb) & kCtrlMask;
+
+    // The consumer's arm-cycle combine, restated once (smem_unit.sv's
+    // arm_routable / arm_row_uniform / arm_fast_load / arm_fast_store and its
+    // mode == t_dis). The DUT hands back the folds; the verdict every check
+    // below reads is what a cycle of AND/OR makes of them.
+    const uint32_t t_dis =
+        static_cast<uint32_t>(raw >> kTDisLsb) & kCtrlMask;
+    const uint32_t bank_dis =
+        static_cast<uint32_t>(raw >> kBankDisLsb) & kCtrlMask;
+    const uint32_t row_nonuni =
+        static_cast<uint32_t>(raw >> kRowNonUniLsb) &
+        ((1u << kPhases) - 1u);
+    const bool routable = (t_dis & bank_dis) == 0u;
+    const bool row_uniform = row_nonuni == 0u;
+    v.mode = t_dis;
+    v.fast_load = routable && row_uniform;
+    v.fast_store = (t_dis == 0u) || v.fast_load;
     return v;
 }
 

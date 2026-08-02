@@ -36,9 +36,13 @@
 // TIMING IS THE SECOND QUESTION, and three candidate paths carry it:
 //
 //   1. THE DETECTOR CONE. smem_route_detect folds 32 lanes x 30 word bits into
-//      a fast verdict, 8 control bits and a row + range verdict PER LANE PHASE.
-//      It sits at the FIFO's INPUT, so it is a push-to-flop path and never in
-//      the bank-access path — but it is the widest reduction in the unit.
+//      per-bit disagreement masks, 4 control values and a row + range verdict
+//      PER LANE PHASE. It sits at the FIFO's INPUT, so it is a push-to-flop
+//      path and never in the bank-access path — but it is the widest reduction
+//      in the unit, which is why it terminates in its own intermediate rank
+//      beside the detector rather than in the sidecar slots: the verdict is
+//      combined out of the folds on the sidecar's ARM cycle, one cycle later,
+//      and the admission distance is unchanged at push + 2.
 //   2. THE WORD-SERIAL STEP. smem_serial_drain broadcasts the leader's 30-bit
 //      word to 32 comparators and folds the result back into the residual:
 //      residual_q -> serve -> residual_q is the loop that must close in one

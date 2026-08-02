@@ -1,12 +1,25 @@
 // smem_route_detect — the scratchpad's routability detector (spec §5.7). Purely
 // combinational: given a warp access's active mask and its 32 lane word
-// indices, it decides whether the lane->bank mapping is realizable by the
-// butterfly networks in ONE bank cycle PER LANE PHASE, and emits the network
-// controls that realize it.
+// indices, it folds the evidence that decides whether the lane->bank mapping is
+// realizable by the butterfly networks in ONE bank cycle PER LANE PHASE, and
+// emits the network controls that realize it.
+//
+// IT EMITS THE FOLDS, NOT THE VERDICT. Everything below costs a reduction over
+// 32 lanes, and one period is all the whole cone gets; the final combine is a
+// handful of AND/OR terms and costs almost nothing. Splitting them puts the
+// expensive part alone in the push cycle, terminating in a rank of flops the
+// fitter can place beside these reductions, and leaves the cheap part to the
+// consumer's next cycle. The consumer (smem_unit's ARM cycle) applies:
+//
+//   routable   = ((t_dis & bank_dis) == 0)
+//   row_unif   = (row_nonuni == 0)
+//   fast_load  = routable && row_unif
+//   fast_store = (t_dis == 0) || (routable && row_unif)
+//   mode       = t_dis
 //
 // Sim mirror: smem_fixed_mapping_fast_path() (sim
 // timing/shared_memory_unit.cpp) is the single source of truth for the
-// VERDICT this module must reproduce bit for bit — same full 30-bit word
+// VERDICT that combine must reproduce bit for bit — same full 30-bit word
 // indices, same active-lane-only folds, same per-phase row rule. The sim
 // computes the verdict to charge an occupancy; this module also produces the
 // routing that earns it.
@@ -23,19 +36,21 @@
 //   all lanes agree on bank(l)[k]   (a force stage carries them all).
 //
 // A mapping is ROUTABLE iff every bit is realizable, i.e. no bit disagrees on
-// BOTH. Each disagreement is one fold: bit k disagrees iff some active lane
-// has it set AND some active lane has it clear — the two-sided OR below, which
-// costs two 32-input reductions per bit and no pairwise compare at all.
+// BOTH — the t_dis & bank_dis term of the consumer's combine. Each disagreement
+// is one fold: bit k disagrees iff some active lane has it set AND some active
+// lane has it clear — the two-sided OR below, which costs two 32-input
+// reductions per bit and no pairwise compare at all.
 //
 // THESE FOLDS RUN OVER EVERY ACTIVE LANE, NOT PER PHASE. The controls are
 // shared across the access's phases (spec §5.7: one detector verdict per
 // access, applied on every service cycle), so a bit disagreeing across a phase
 // boundary is just as unrealizable as one disagreeing inside a phase.
 //
-// XOR IS PREFERRED WHEN BOTH FAMILIES WOULD WORK: mode[k] is set only where t
-// disagrees. The choice is canonical rather than free — it is what makes a
-// bijective mapping route with no force stages, and therefore what makes the
-// store predicate below a statement about mode bits.
+// XOR IS PREFERRED WHEN BOTH FAMILIES WOULD WORK: the stage-k mode is set only
+// where t disagrees, which is why t_dis IS the mode field and the record needs
+// no second copy of it. The choice is canonical rather than free — it is what
+// makes a bijective mapping route with no force stages, and therefore what
+// makes the store predicate below a statement about mode bits.
 //
 // ---------------------------------------------------------------------
 // THE TWO DIRECTIONS ARE NOT SYMMETRIC
@@ -48,6 +63,11 @@
 // out-of-scratchpad bits included, so an access straddling the scratchpad's
 // end is not mistaken for a row-uniform one. Per-phase row uniformity plus
 // routability gives every phase bank-conflict degree 1 for free.
+//
+// row_nonuni[p] is that per-phase fold, already OR-reduced here: the 26 wide
+// two-sided reductions and the OR that collapses them are all one expense, so
+// they stay on this side of the rank and the consumer receives one bit per
+// phase.
 //
 // STORES carry a row per lane in the write network's record, so rows are free
 // when the mapping is bijective. A store is fast iff
@@ -96,8 +116,10 @@ module smem_route_detect (
     input  logic [smem_pkg::LANES-1:0]                      active,
     input  logic [smem_pkg::LANES*smem_pkg::WORD_IDX_W-1:0] lane_word,
 
-    // The verdict and the network controls that realize it (COMBINATIONAL).
-    output smem_pkg::smem_route_verdict_t                   verdict
+    // The folds the verdict is combined from, plus the network controls that
+    // realize it (COMBINATIONAL). The consumer registers this whole record at
+    // the push edge and combines it the cycle after.
+    output smem_pkg::smem_route_partial_t                   partial
 );
 
     localparam int LANES  = smem_pkg::LANES;         // 32
@@ -185,35 +207,26 @@ module smem_route_detect (
     end
     endgenerate
 
-    logic routable;
-    logic phase_row_uniform;
-    assign routable = ((t_dis & bank_dis) == '0);
-
-    // A JOINT condition over all phases: every phase must be uniform for the
-    // read side to serve the access one shared row at a time.
-    always_comb begin
-        phase_row_uniform = 1'b1;
-        for (int p = 0; p < PHASES; p++) begin
-            phase_row_uniform &= (hi_dis[p] == '0);
-        end
-    end
-
-    // ---- the verdict --------------------------------------------------------
-    assign verdict.fast_load  = routable && phase_row_uniform;
-    assign verdict.fast_store = (t_dis == '0) || (routable && phase_row_uniform);
+    // ---- the record ---------------------------------------------------------
+    // The two shared-control disagreement masks travel raw: the consumer's
+    // routability term is one AND plus one NOR over SEL_W bits, which is not
+    // worth a rank of its own. Each phase's row question IS collapsed here,
+    // because its input is HI_W wide.
+    assign partial.t_dis    = t_dis;
+    assign partial.bank_dis = bank_dis;
 
     generate
     for (gk = 0; gk < SEL_W; gk++) begin : g_ctrl
-        assign verdict.mode[gk]  = t_dis[gk];
-        assign verdict.value[gk] = t_dis[gk] ? (|(active & bank_col[gk]))
+        assign partial.value[gk] = t_dis[gk] ? (|(active & bank_col[gk]))
                                              : (|(active & t_col[gk]));
     end
     for (gp = 0; gp < PHASES; gp++) begin : g_shared
+        assign partial.row_nonuni[gp] = (hi_dis[gp] != '0);
         for (gk = 0; gk < ROW_W; gk++) begin : g_shared_row
-            assign verdict.shared_row[gp*ROW_W + gk] =
+            assign partial.shared_row[gp*ROW_W + gk] =
                 |(active_ph[gp] & hi_col[gk]);
         end
-        assign verdict.shared_oob[gp] = |(active_ph[gp] & lane_oob);
+        assign partial.shared_oob[gp] = |(active_ph[gp] & lane_oob);
     end
     endgenerate
 

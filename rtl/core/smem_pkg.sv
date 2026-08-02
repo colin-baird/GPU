@@ -89,12 +89,24 @@
 // different one on the next. shared_row therefore holds PHASES rows, phase p
 // at [p*BANK_ROW_W +: BANK_ROW_W], and shared_oob one range verdict per phase.
 //
-// smem_route_verdict_t is the detector's raw answer, carrying BOTH direction
-// verdicts because the detector does not read the access's direction;
-// smem_route_ctrl_t is the sidecar's form, with the direction already applied
-// to select one of them. A queue slot itself holds the BARE entry — the
-// verdict does not widen the record, because a fold with one period to spend
-// needs a placeable endpoint far more than it needs a shared one.
+// THE DETECTOR EMITS ITS FOLDS, NOT THE VERDICT THEY IMPLY.
+// smem_route_partial_t is the detector's raw answer: the per-bit disagreement
+// masks, the per-phase row-uniformity flags, and the control values — every
+// term that costs a 32-lane reduction. The handful of AND/OR gates that turn
+// them into a direction-selected fast bit is the CONSUMER's, one cycle later,
+// so the wide folds terminate in a rank of flops sitting beside the detector
+// instead of having to reach the sidecar's slot registers inside the same
+// period. Both direction verdicts are derivable from the record because the
+// detector does not read the access's direction. smem_route_ctrl_t is the
+// sidecar's form, with the combine done and the direction already applied.
+//
+// The record carries no `mode` field: mode == t_dis by construction (XOR is
+// preferred wherever both families work), so the consumer's combine reads the
+// disagreement mask it already has rather than a second copy of it.
+//
+// A queue slot itself holds the BARE entry — neither record widens it, because
+// a fold with one period to spend needs a placeable endpoint far more than it
+// needs a shared one.
 //
 // The write network's payload is one record per NETWORK POSITION: the store
 // word of the lane that phase presents at the position, the bank row it
@@ -181,25 +193,46 @@ package smem_pkg;
     localparam int WREC_VALID_BIT = WORD_W + BANK_ROW_W;          // 41
     localparam int WREC_W         = WORD_W + BANK_ROW_W + 1;      // 42
 
-    // The detector's raw answer. mode[k] selects the stage-k control family
-    // (0 = XOR, 1 = force-to-constant) and value[k] is that family's operand,
-    // both SHARED across the access's phases; shared_row / shared_oob describe
-    // the one row EACH PHASE of a row-uniform access reads, phase p at
-    // [p*BANK_ROW_W +: BANK_ROW_W] and shared_oob[p]. They are meaningful for
-    // every fast load and for a fast store's row-uniform arm; a fast store's
-    // bijective arm carries per-lane rows in the write records instead and
-    // never reads either field.
+    // The detector's raw answer: the FOLDS, one cycle ahead of the verdict.
+    //   t_dis[k]      bit k of the XOR control t(l) = bank(l) ^ (l & mask)
+    //                 disagrees over the active lanes. It is ALSO the stage-k
+    //                 control family (0 = XOR, 1 = force-to-constant), so the
+    //                 consumer's mode field is this mask verbatim.
+    //   bank_dis[k]   bit k of bank(l) disagrees over the active lanes.
+    //   row_nonuni[p] phase p's active lanes do NOT share one bank row
+    //                 (the OR-reduction of that phase's 26-bit two-sided fold,
+    //                 which is why it lives on the detector's side of the
+    //                 rank).
+    //   value[k]      the stage-k control's operand, SHARED across the phases.
+    //   shared_row / shared_oob describe the one row EACH PHASE of a
+    //                 row-uniform access reads, phase p at
+    //                 [p*BANK_ROW_W +: BANK_ROW_W] and shared_oob[p]. They are
+    //                 meaningful for every fast load and for a fast store's
+    //                 row-uniform arm; a fast store's bijective arm carries
+    //                 per-lane rows in the write records instead and never
+    //                 reads either field.
+    // The verdict the consumer combines out of them:
+    //   routable   = ((t_dis & bank_dis) == 0)
+    //   row_unif   = (row_nonuni == 0)
+    //   fast_load  = routable && row_unif
+    //   fast_store = (t_dis == 0) || (routable && row_unif)
     typedef struct packed {
-        logic                          fast_load;
-        logic                          fast_store;
-        logic [BANK_SEL_W-1:0]         mode;
+        logic [BANK_SEL_W-1:0]         t_dis;
+        logic [BANK_SEL_W-1:0]         bank_dis;
+        logic [PHASES-1:0]             row_nonuni;
         logic [BANK_SEL_W-1:0]         value;
         logic [PHASES*BANK_ROW_W-1:0]  shared_row;
         logic [PHASES-1:0]             shared_oob;
-    } smem_route_verdict_t;
+    } smem_route_partial_t;
 
-    // The queued form: the same controls with the access's direction already
-    // applied to the two fast bits.
+    // Width of smem_route_partial_t, the same field-sum form as FIFO_ENTRY_W:
+    // what one push-edge rank of detector intermediates costs in flops.
+    localparam int ROUTE_PARTIAL_W = BANK_SEL_W + BANK_SEL_W + PHASES
+                                   + BANK_SEL_W + PHASES * BANK_ROW_W
+                                   + PHASES;                          // 34
+
+    // The queued form: the combined verdict with the access's direction already
+    // applied to the fast bit, plus the controls it travels with.
     typedef struct packed {
         logic                          fast;
         logic [BANK_SEL_W-1:0]         mode;

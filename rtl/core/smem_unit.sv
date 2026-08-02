@@ -49,10 +49,12 @@
 // An access is FAST when its lane->bank mapping lies in the per-bit XOR/force
 // family the butterflies realize — and, for a load, when each LANE PHASE's
 // active lanes lie in one bank row, because the read side drives a single
-// shared row address per service cycle. smem_route_detect decides that once, at
-// the FIFO's input, and the verdict waits in a small SIDECAR register bank
-// until the head is popped; the detector's cone therefore never sits in the
-// bank-access path. A fast access occupies ONE bank cycle PER LANE PHASE.
+// shared row address per service cycle. smem_route_detect folds the evidence
+// for that once, at the FIFO's input; the verdict is combined out of the folds
+// one cycle later and waits in a small SIDECAR register bank until the head is
+// popped. The detector's cone therefore never sits in the bank-access path,
+// and it does not have to reach the sidecar's slots inside the push period
+// either. A fast access occupies ONE bank cycle PER LANE PHASE.
 //
 // ---------------------------------------------------------------------
 // LANE PHASES (spec §5.7)
@@ -135,10 +137,10 @@
 // FIFO ADMISSION, ahead of everything below: an entry pushed at cycle p is
 // POPPABLE AT p+2 at the earliest. The entry itself is head-visible at p+1
 // (fifo_reg's registered head), but the pop also gates on the sidecar slot
-// holding its verdict, and that slot is announced ready one cycle behind the
-// verdict it holds. The whole schedule below is stated relative to the POP and
-// is untouched by this; the admission distance is the only observable the
-// sidecar moves.
+// holding its verdict, and p+1 is the ARM CYCLE on which that verdict is
+// combined out of the detector's registered folds and written into the slot.
+// The whole schedule below is stated relative to the POP and is untouched by
+// this; the admission distance is the only observable the sidecar moves.
 //
 // The sim fixes WHERE in an occupancy each observable edge lands, and every
 // edge below sits exactly where its accessors put it. The SERVICE COUNTS are
@@ -538,9 +540,12 @@ module smem_unit #(
     // ITS ENDPOINT IS THE WHOLE POINT. The detector's disagreement folds read
     // 32 lane addresses and an active mask, and one period is all they get, so
     // where they LAND decides whether the path closes: the fold cone ends at
-    // twenty flops sitting beside it (the sidecar below), not at a field of the
+    // the INTERMEDIATE rank below — ROUTE_PARTIAL_W flops the fitter can place
+    // against the reductions that drive them — and not at a field of the
     // 4 x 2,089 b queue array, whose slots are spread across the unit and sit
-    // behind the queue's own shift muxes.
+    // behind the queue's own shift muxes. The few gates that turn the folds
+    // into a verdict then run on the SIDECAR'S ARM CYCLE, in the slack the
+    // admission distance already contained.
     logic [LANES*WIDX_W-1:0] push_lane_word;
 
     generate
@@ -550,25 +555,13 @@ module smem_unit #(
     end
     endgenerate
 
-    smem_pkg::smem_route_verdict_t push_verdict;
+    smem_pkg::smem_route_partial_t push_partial;
 
     smem_route_detect u_detect (
         .active   (fifo_entry.active_mask),
         .lane_word(push_lane_word),
-        .verdict  (push_verdict)
+        .partial  (push_partial)
     );
-
-    // The queued form: the entry's direction picks which of the detector's two
-    // fast bits the drain will read.
-    smem_pkg::smem_route_ctrl_t push_ctrl;
-    always_comb begin
-        push_ctrl.fast       = fifo_entry.is_load ? push_verdict.fast_load
-                                                  : push_verdict.fast_store;
-        push_ctrl.mode       = push_verdict.mode;
-        push_ctrl.value      = push_verdict.value;
-        push_ctrl.shared_row = push_verdict.shared_row;
-        push_ctrl.shared_oob = push_verdict.shared_oob;
-    end
 
     // =====================================================================
     // SIMT decoupling FIFO (spec §5.7's second AGU FIFO)
@@ -616,10 +609,34 @@ module smem_unit #(
     // =====================================================================
     // The verdict SIDECAR
     // =====================================================================
-    // One smem_route_ctrl_t per queue slot, written at the push edge straight
-    // off the detector's folds — a small bank of flops the fitter can place
-    // beside the logic that drives them, which is what the detector's cone
-    // needs and what the wide queue array could not give it.
+    // One smem_route_ctrl_t per queue slot, written on the ARM cycle — one
+    // cycle after the push, from the detector's committed folds — into a small
+    // bank of flops the fitter can place beside the queue's read mux, which is
+    // what the wide queue array could not give it.
+    //
+    // THE DETECTOR'S CONE AND THE VERDICT ARE ON OPPOSITE SIDES OF A RANK.
+    // det_part_q captures smem_route_detect's reductions at the PUSH edge,
+    // right where they are computed; the verdict combine and the slot write
+    // both happen on the ARM cycle that follows. The combine is four gate
+    // levels at most — an AND plus a NOR over SEL_W bits, a NOR over PHASES
+    // bits, and the direction select — so the arm cycle carries almost nothing
+    // and the push cycle carries only the 32-lane folds.
+    //
+    // THE ENTRY'S DIRECTION RIDES THE DET RANK (det_is_load_q) rather than
+    // being re-read from the queue: fifo_reg exposes its HEAD alone, and the
+    // slot being armed is not in general the head, so the pushed entry's
+    // is_load bit has no other reader-visible source on the arm cycle.
+    //
+    // BACK-TO-BACK PUSHES CANNOT CROSS. The det rank is written on push and
+    // read only on the arm cycle, and sc_arm_q is exactly fifo_push delayed
+    // one cycle, so the read is always one cycle behind the write that fed it.
+    // Push A at t commits its folds at the t edge; the arm cycle t+1 combines
+    // the values committed at t. A push B on that same cycle t+1 commits ITS
+    // folds at the t+1 edge — after A's combine has been sampled into A's
+    // slot — and is combined in turn at t+2 under sc_arm_slot_q, which was
+    // loaded with B's own write pointer at the t+1 edge. One entry per arm
+    // cycle, one arm cycle per push, and no push can overwrite intermediates
+    // still owed a combine.
     //
     // THE MIRROR POINTERS. The sidecar is addressed by its own pair of
     // counters rather than by shifting alongside the queue: sc_wr_ptr_q
@@ -631,11 +648,12 @@ module smem_unit #(
     // sc_wr_ptr_q = sc_rd_ptr_q + size, which is an occupied slot only at
     // size == FIFO_D — where the push is illegal anyway.
     //
-    // THE READY BIT trails its verdict by one cycle, so a slot is poppable at
-    // push + 2 rather than push + 1: the verdict is captured at the push edge
-    // and the slot is announced the edge after, which keeps the pop gate a
-    // reader of settled state and never of the edge the folds are landing on.
-    // That single admission cycle is what the locality above costs.
+    // THE READY BIT IS SET BY THE SLOT WRITE, at the arm cycle's edge, so a
+    // slot is poppable at push + 2 rather than push + 1 — the same admission
+    // distance the trailing-ready arrangement had, now spent on the detector
+    // split instead of on announcing a verdict that was already standing. The
+    // pop gate still reads settled state and never the edge a fold is landing
+    // on, and nothing downstream of the pop moves.
     //
     // THE SLOTS ARE ONE FLAT VECTOR, NOT AN UNPACKED ARRAY, and the shape is
     // load-bearing rather than stylistic: an unpacked array written at a
@@ -643,13 +661,45 @@ module smem_unit #(
     // 4 x 29 b of routing controls become a block RAM, which is both a rule-2
     // violation and a read port this datapath cannot use. Written as a packed
     // vector with a decoded write enable per slot, the same storage is 116
-    // flops with a 4:1 read mux, which is what it has to be.
+    // flops with a 4:1 read mux, which is what it has to be. The det rank adds
+    // ROUTE_PARTIAL_W + 1 = 35 flops beside the detector, the whole cost of
+    // the split.
     logic [FIFO_D*CTRL_W-1:0] sc_ctrl_q;
     logic [FIFO_D-1:0]        sc_ready_q;
     logic [SC_PTR_W-1:0]      sc_wr_ptr_q;
     logic [SC_PTR_W-1:0]      sc_rd_ptr_q;
     logic                     sc_arm_q;
     logic [SC_PTR_W-1:0]      sc_arm_slot_q;
+
+    // The detector's committed intermediates and the armed entry's direction.
+    smem_pkg::smem_route_partial_t det_part_q;
+    logic                          det_is_load_q;
+
+    // The arm cycle's combine: the verdict, and the queued form of the
+    // controls. Every term reads det_part_q alone.
+    logic arm_routable;
+    logic arm_row_uniform;
+    logic arm_fast_load;
+    logic arm_fast_store;
+
+    assign arm_routable    = ((det_part_q.t_dis & det_part_q.bank_dis) == '0);
+    assign arm_row_uniform = (det_part_q.row_nonuni == '0);
+    assign arm_fast_load   = arm_routable && arm_row_uniform;
+    // A store's bijective arm: all-XOR, so no bit forces and colliding lanes
+    // can only be cross-phase. Otherwise the load condition.
+    assign arm_fast_store  = (det_part_q.t_dis == '0) || arm_fast_load;
+
+    // The queued form: the entry's direction picks which verdict the drain
+    // will read, and mode is the t disagreement mask verbatim (XOR is
+    // preferred wherever both control families would work).
+    smem_pkg::smem_route_ctrl_t arm_ctrl;
+    always_comb begin
+        arm_ctrl.fast       = det_is_load_q ? arm_fast_load : arm_fast_store;
+        arm_ctrl.mode       = det_part_q.t_dis;
+        arm_ctrl.value      = det_part_q.value;
+        arm_ctrl.shared_row = det_part_q.shared_row;
+        arm_ctrl.shared_oob = det_part_q.shared_oob;
+    end
 
     logic [CTRL_W-1:0]          head_ctrl_bits;
     smem_pkg::smem_route_ctrl_t head_ctrl;
@@ -692,22 +742,26 @@ module smem_unit #(
         end
     end
 
-    // The per-slot decoded write. no-reset: slot s is consumed only while
-    // sc_ready_q[s] (reset) is set.
+    // The per-slot decoded write, on the ARM cycle and under the arm slot —
+    // the same edge that sets the slot's ready bit above. no-reset: slot s is
+    // consumed only while sc_ready_q[s] (reset) is set.
     generate
     for (gs = 0; gs < FIFO_D; gs++) begin : g_sc_slot
         localparam int unsigned SLOT = gs;
         always_ff @(posedge clk) begin
-            if (fifo_push && (sc_wr_ptr_q == SLOT[SC_PTR_W-1:0])) begin
-                sc_ctrl_q[gs*CTRL_W +: CTRL_W] <= push_ctrl;
+            if (sc_arm_q && (sc_arm_slot_q == SLOT[SC_PTR_W-1:0])) begin
+                sc_ctrl_q[gs*CTRL_W +: CTRL_W] <= arm_ctrl;
             end
         end
     end
     endgenerate
 
-    // no-reset: sc_arm_slot_q is read only under sc_arm_q (reset).
+    // The detector rank and the slot it is destined for, both written on the
+    // push edge. no-reset: each is read only under sc_arm_q (reset).
     always_ff @(posedge clk) begin
         if (fifo_push) begin
+            det_part_q    <= push_partial;
+            det_is_load_q <= fifo_entry.is_load;
             sc_arm_slot_q <= sc_wr_ptr_q;
         end
     end

@@ -206,9 +206,19 @@ times 0.6 ns better, so P14b remains the gate form and the a-variant question is
 harder than before. The dominant failing family (1,660 reported pairs, worst −1.416) is the
 **detector verdict cone** — push-entry lane addresses → the 32-lane disagreement + per-phase
 row folds → the sidecar slots' `fast` bits, ~7.4 ns asked of the push cycle; the second tier
-(−0.744) is the `pend_word_q` → phase-mux → write-net stage-0 → cut-0 segment. The
-structural response is a user decision (campaign precedent). P12 stays on hold behind the
-gate; the P9 streamer re-fit is harvested green (+0.339 ns) and P10 is in flight.
+(−0.744) is the `pend_word_q` → phase-mux → write-net stage-0 → cut-0 segment.
+**Round-2 response (user-approved, shipped): split the detector across the sidecar's arm
+cycle.** `smem_route_detect` now emits its FOLDS (`smem_route_partial_t`, 34 b — the two
+per-bit disagreement masks, the per-phase row-uniformity flags, the control values and the
+per-phase shared row/OOB) rather than the verdict they imply; `smem_unit` registers them at
+the push edge into `det_part_q`, a rank of 35 flops the fitter places against the reductions
+themselves, and does the combine (`routable`/`row_unif`/`fast_load`/`fast_store`, plus the
+direction select) on the ARM cycle, writing the slot and setting its ready bit at that same
+edge. **The cost is zero on the schedule**: the sidecar's ready bit already trailed by one
+cycle, so the split spends slack the admission distance contained — the head is still
+poppable at push+2, `tb_smem_unit`'s expectations are untouched, and the only added state is
+those 35 flops. P14 round 2 is the re-probe. P12 stays on hold behind the gate; the P9
+streamer re-fit is harvested green (+0.339 ns) and P10 is in flight.
 
 **Registered scratchpad divergences vs the sim's idealized phased charge (sim n = fast ? 2 :
 W), re-derived at the narrowed geometry.** The fast STORE now converges exactly (RTL n = 2 =

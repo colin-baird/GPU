@@ -693,18 +693,25 @@ plus its `TraceEvent` -- and the fixed-mapping routing types.
   PHASE FIRST -- an architectural commitment (the duplicate-store winner rule extends past one phase's
   width because the higher phase lands last). `PHASE_W` is only the width of a phase INDEX; the
   datapath itself carries phases one-hot, so nothing is forced to encode one.
-- **The routing record.** `smem_route_verdict_t` (`NET_STAGES` = `BANK_SEL_W` = 4-bit `mode`/`value`
-  plus `PHASES` copies of `shared_row`/`shared_oob`) is the detector's raw answer: `fast_load`,
-  `fast_store`, the network `mode` and `value` -- SHARED across the access's phases, because spec §5.7
-  fixes the lane->bank mapping family once for the whole access -- and the PER-PHASE `shared_row` /
-  `shared_oob` a row-uniform access reads (`shared_row` holds `PHASES` rows, phase *p* at
-  `[p*BANK_ROW_W +: BANK_ROW_W]`), because row uniformity is only required WITHIN a phase: the read
-  side drives one shared row per service cycle and may drive a different one on the next.
-  `smem_route_ctrl_t` (`ROUTE_CTRL_W` = 29 b) is the queued form, with the access's direction already
-  applied to the two fast bits. **The verdict does NOT widen the FIFO record**: a queue slot is a bare
-  `FIFO_ENTRY_W` = 2,089 b entry and the controls travel beside the queue in `smem_unit`'s verdict
-  sidecar, so there is no `FIFO_REC_W`. The EXTERNAL push port is an `smem_fifo_entry_t` either
-  way -- the verdict is computed inside the scratchpad, at the queue's input.
+- **The routing record, in two forms one cycle apart.** `smem_route_partial_t`
+  (`ROUTE_PARTIAL_W` = 34 b) is the detector's raw answer, and it carries the FOLDS rather than the
+  verdict they imply: the per-bit disagreement masks `t_dis` / `bank_dis` (`NET_STAGES` =
+  `BANK_SEL_W` = 4 b each), the per-phase `row_nonuni` flags, the 4-bit control `value` -- SHARED
+  across the access's phases, because spec §5.7 fixes the lane->bank mapping family once for the whole
+  access -- and the PER-PHASE `shared_row` / `shared_oob` a row-uniform access reads (`shared_row`
+  holds `PHASES` rows, phase *p* at `[p*BANK_ROW_W +: BANK_ROW_W]`), because row uniformity is only
+  required WITHIN a phase: the read side drives one shared row per service cycle and may drive a
+  different one on the next. There is no `mode` field, because `mode == t_dis` by construction (XOR is
+  preferred wherever both control families work). `smem_route_ctrl_t` (`ROUTE_CTRL_W` = 29 b) is the
+  queued form, one cycle later: the combined `fast` bit with the access's direction already applied,
+  plus the controls. The combine is `routable = ((t_dis & bank_dis) == 0)`,
+  `row_unif = (row_nonuni == 0)`, `fast_load = routable && row_unif`,
+  `fast_store = (t_dis == 0) || (routable && row_unif)` -- a few gate levels, deliberately on the
+  consumer's side of a register rank so the 32-lane reductions own the push period alone.
+  **Neither record widens the FIFO record**: a queue slot is a bare `FIFO_ENTRY_W` = 2,089 b entry and
+  the controls travel beside the queue in `smem_unit`'s verdict sidecar, so there is no `FIFO_REC_W`.
+  The EXTERNAL push port is an `smem_fifo_entry_t` either way -- the verdict is computed inside the
+  scratchpad, at the queue's input.
 - **The write network's record**, `{valid, row[8:0], data[31:0]}` = `WREC_W` 42 b with
   `WREC_VALID_BIT` on top (`butterfly_net`'s merge key). Carrying the row alongside the data is what
   lets a fast store span several bank rows: each bank takes its write-port row from the record
@@ -764,11 +771,19 @@ requester. Ports are flat vectors (bank *b* owns `[b*W +: W]`), the subset forbi
 ### `core/smem_route_detect.sv`
 
 The fixed-mapping routability detector (spec §5.7), purely combinational: given a warp access's
-active mask and its 32 lane word indices, it decides whether the lane->bank mapping is realizable by
-the butterfly networks in ONE bank cycle PER LANE PHASE, and emits the controls that realize it
-(`smem_route_verdict_t`). It is instantiated at the decoupling FIFO's INPUT, so its cone is a
-push-to-flop path and never sits in the bank-access path; it is a separate module so it can migrate
-to the real AGU stage when one exists.
+active mask and its 32 lane word indices, it folds the evidence that decides whether the lane->bank
+mapping is realizable by the butterfly networks in ONE bank cycle PER LANE PHASE, and emits the
+controls that realize it (`smem_route_partial_t`). It is instantiated at the decoupling FIFO's INPUT,
+so its cone is a push-to-flop path and never sits in the bank-access path; it is a separate module so
+it can migrate to the real AGU stage when one exists.
+
+- **It emits the FOLDS, not the verdict.** Everything here costs a reduction over 32 lanes, and the
+  whole cone gets one period; the final combine is a handful of AND/OR terms. Splitting them at a
+  register rank leaves the push cycle carrying only the reductions -- terminating in flops the fitter
+  can place against them -- and hands the cheap part to `smem_unit`'s sidecar ARM cycle (the combine
+  equations are stated once under `smem_pkg` above). Each phase's row question IS collapsed on this
+  side (`row_nonuni[p] = |hi_dis[p]`), because its input is the 26-bit two-sided fold; the two 4-bit
+  shared-control masks travel raw, because ANDing and NORing four bits is not worth a rank.
 
 - **The family, per bit.** Writing `t(l) = bank(l) ^ l` for the XOR control a lane would need, bit
   *k* is realizable iff, over the ACTIVE lanes, every `t(l)` agrees on bit *k* (an XOR stage carries
@@ -798,11 +813,12 @@ to the real AGU stage when one exists.
   (no active lane in it) is vacuously uniform, matching the sim's per-phase fold, and the consumer
   still spends that phase's service cycle on it.
 - Sim mirror: `smem_fixed_mapping_fast_path()` (`sim/src/timing/shared_memory_unit.cpp`) -- the
-  single source of truth for the verdict, which must agree bit for bit because the sim charges the
-  occupancy the RTL then takes.
-- **Fit:** no standalone probe -- P14 pins it transitively. The detector cone is one of the named
-  timing suspects there (P13's round-4/5 residual, at the predecessor 32-bank geometry, was its
-  verdict cone into the FIFO input).
+  single source of truth for the verdict the combine produces, which must agree bit for bit because
+  the sim charges the occupancy the RTL then takes.
+- **Fit:** no standalone probe -- P14 pins it transitively. The detector cone is the named timing
+  suspect there: it was P13's round-4/5 residual at the predecessor 32-bank geometry, and P14 round 1
+  came back with it as the dominant failing family (1,660 pairs, worst −1.416 ns, ~7.4 ns asked of the
+  push cycle). The fold/verdict split is the round-2 response, and P14 round 2 is the re-probe.
 
 ### `core/smem_serial_drain.sv`
 
@@ -962,13 +978,28 @@ copy engine's write port.
   store && wr_pipe_q == 0`. `busy_q` is deliberately NOT extended to cover the flight time;
   `eng_wr_port_busy_q` is likewise unchanged, the engine self-serializing by grant.
 - **The verdict waits in a SIDECAR, never in the bank-access path and never in the queue record.**
-  `smem_route_detect` sits on the push side; `smem_unit` applies the entry's direction to the
-  detector's two fast bits and registers the result into a 4-slot bank of `smem_route_ctrl_t`
-  (`sc_ctrl_q`) at the push edge. **The endpoint is the point**: the detector's 32-lane disagreement
-  folds get one period, and they now land on twenty-nine flops per slot (116 total across the 4-deep
-  sidecar) the fitter can place beside them instead of on a field of the 4 x 2,089 b queue array,
-  whose slots are spread across the unit and sit behind the queue's shift muxes. The controls are
-  then constants for the access's whole occupancy.
+  `smem_route_detect` sits on the push side; `smem_unit` registers its folds at the push edge, then on
+  the ARM cycle combines the verdict, applies the entry's direction to it and writes the resulting
+  `smem_route_ctrl_t` into a 4-slot bank (`sc_ctrl_q`). **The endpoint is the point**: the detector's
+  32-lane disagreement folds get one period, and they now land on `det_part_q` -- `ROUTE_PARTIAL_W`
+  = 34 flops plus the armed entry's `is_load` bit, placeable directly against the reductions that
+  drive them -- instead of on a field of the 4 x 2,089 b queue array, whose slots are spread across
+  the unit and sit behind the queue's shift muxes. The controls are then constants for the access's
+  whole occupancy.
+  - *The verdict combine is on the ARM cycle, and it is nearly free.* `arm_routable`,
+    `arm_row_uniform`, `arm_fast_load`, `arm_fast_store` read `det_part_q` alone; the arm cycle
+    carries them plus the direction select and the slot's decoded write enable. The split is the P14
+    round-2 response to the round-1 dominant failing family (the fold cone terminating in the sidecar
+    slots' `fast` bits, ~7.4 ns on the push cycle) and it spends slack the admission distance already
+    contained -- **the schedule does not move**.
+  - *The entry's direction rides the det rank* (`det_is_load_q`) rather than being re-read from the
+    queue: `fifo_reg` exposes its head alone and the slot being armed is not in general the head.
+  - *Back-to-back pushes cannot cross.* The det rank is written on `fifo_push` and read only on the
+    arm cycle, and `sc_arm_q` is `fifo_push` delayed one cycle, so the read is always exactly one
+    cycle behind the write that fed it. A push at *t*+1 commits its own folds at the *t*+1 edge --
+    after the *t* push's combine has been sampled into its slot -- and is combined at *t*+2 under an
+    `sc_arm_slot_q` loaded with its own write pointer. One entry per arm cycle, one arm cycle per
+    push.
   - *The sidecar is one FLAT PACKED VECTOR, not an unpacked array indexed by a variable, and that
     shape is load-bearing.* An unpacked array written at a variable index is exactly the
     memory-inference pattern, and Quartus takes it: at the predecessor 32-bank geometry's round 5 fit
@@ -984,9 +1015,10 @@ copy engine's write port.
     name the same slot on both sides and the mirrors cannot drift (`fifo_pushes_q`'s low bits are
     `sc_wr_ptr_q`, available as a cross-check). An elaboration guard holds `FIFO_DEPTH` to a power
     of two, which is what makes a free-running counter a mirror.
-  - *The ready gate costs the schedule's one push-relative cycle.* `sc_ready_q[s]` is set the edge
-    AFTER the verdict lands and cleared by the pop that consumes the slot, and `fifo_pop` gains
-    `&& sc_ready_q[sc_rd_ptr_q]`. So **a head is poppable at push + 2, never at push + 1** -- the
+  - *The ready gate costs the schedule's one push-relative cycle.* `sc_ready_q[s]` is set by the arm
+    cycle's slot write itself (same edge, same enable) and cleared by the pop that consumes the slot,
+    and `fifo_pop` gains `&& sc_ready_q[sc_rd_ptr_q]`. So **a head is poppable at push + 2, never at
+    push + 1** -- unchanged by the detector split, which reuses that cycle rather than adding one; the
     FIFO-admission `+1`, a registered divergence from the timing model (see `UNTESTED.md` and
     `project_status.md`). Everything downstream of the pop is unchanged. Quiescence needs no sidecar
     term: `fifo_reg` registers head validity at the push edge, one cycle ahead of the ready bit, so
@@ -1205,7 +1237,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/tensor_drain/` | `tensor_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_drain_mut.sv` | the contract restated as an **absolute-cycle event map** built the moment a descriptor is seen |
 | `tb/smem_bank_array/` | `tb_smem_bank_array.cpp` | the `prim_ram_sdp` contract carried up through the port flattening: power-up zeros over all 8192 words, the 1-cycle read checked in **both** directions (nothing at the port before the edge, the row there after exactly one), sustained one-read-per-cycle throughput alongside a full-rate write stream, the `rd_en`-low hold across writes to the very row held, and bank/row independence under one-hot enables and per-bank row ports. Same-row RDW is **deliberately not valued** -- only that the write landed |
 | `tb/butterfly_net/` | `tb_butterfly_net.cpp` | the module's stage semantics restated as arithmetic over positions -- XOR permutation, forced duplication, and the merge winner as a set operation (the group of a destination, its highest-indexed VALID member). Both parameterizations are Verilated into the one binary (32 b duplicating, 42 b merging, `STAGES` = `smem_pkg::NET_STAGES` = 4), because the semantics differ by parameter, plus BOTH of them again at the `PIPE_MASK` the scratchpad runs them at (write `4'b0101`, read `4'b0010`) -- two scenarios of pure equivalence: random vectors driven back to back under changing controls must each emerge, `$countones(PIPE_MASK)` cycles later, byte-identical to the uncut instance's combinational answer for that same vector, which is the travel-with-payload claim (an adjacent pair differing ONLY in controls is the vector that separates it from a network reading its control port at the far end; the read arm makes that pair a pair of all-FORCED broadcasts, the scratchpad's exact hazard of delivering a successor's elected bank to a predecessor's lanes). Both are checked because a claim about the merging form says nothing about the duplicating one. The load-bearing vector is the **two-forced-bit** case with valid sources at forced-bit patterns 01 and 10: hi-first steering under a high-bit-first stage order would deliver the 01 side, so that one vector separates the shipped convention from its mirror image |
-| `tb/smem_route_detect/` | `tb_smem_route_detect.cpp` | two independent references. `gpu_sim::smem_fixed_mapping_fast_path()` is linked in and asked the same question about the same addresses -- they must agree bit for bit, because the sim charges the occupancy the RTL then takes -- and the named idiom vectors (identity, XOR swizzle, broadcast, segmented broadcast, rotation, per-phase row split, within-phase row straddle, force-bit multi-row, partial mask) state what the answer OUGHT to be from the pattern alone, so a shared mistake is still visible. Two scenarios are the LANE PHASES rule itself: phases naming DIFFERENT rows are still fast (the split falls exactly on the phase boundary, so each phase is row-uniform on its own), while rows differing WITHIN one phase are load-slow (that phase alone is non-uniform) -- the vector pair that separates the per-phase row rule from a whole-access one. Every fast verdict is additionally **replayed through the network rule**: a detector that answered "fast" with wrong controls would pass a verdict-only test and corrupt every access |
+| `tb/smem_route_detect/` | `tb_smem_route_detect.cpp` | two independent references. `gpu_sim::smem_fixed_mapping_fast_path()` is linked in and asked the same question about the same addresses -- they must agree bit for bit, because the sim charges the occupancy the RTL then takes -- and the named idiom vectors (identity, XOR swizzle, broadcast, segmented broadcast, rotation, per-phase row split, within-phase row straddle, force-bit multi-row, partial mask) state what the answer OUGHT to be from the pattern alone, so a shared mistake is still visible. Two scenarios are the LANE PHASES rule itself: phases naming DIFFERENT rows are still fast (the split falls exactly on the phase boundary, so each phase is row-uniform on its own), while rows differing WITHIN one phase are load-slow (that phase alone is non-uniform) -- the vector pair that separates the per-phase row rule from a whole-access one. Every fast verdict is additionally **replayed through the network rule**: a detector that answered "fast" with wrong controls would pass a verdict-only test and corrupt every access. Because the DUT emits FOLDS rather than a verdict, the TB's `detect()` restates the consumer's arm-cycle combine once (mirroring `smem_unit`'s `arm_*` equations) and every check downstream of it reads the verdict exactly as before |
 | `tb/smem_serial_drain/` | `tb_smem_serial_drain.cpp` | the object under test is an **iteration** -- seed the residual, apply `residual &= ~serve`, count -- gated against `gpu_sim::smem_distinct_word_count()`. One election is TWO evaluations, the harness standing in for the consumer's `lw_word_q`: read `leader_word` out of the gather half, drive it back in on `lw_word`. Each election's own contract is checked at every step: serve a non-empty subset of the residual, the leader the lowest residual lane, serve exactly the residual lanes carrying the leader's word, and the routing fields that word's low bits. One scenario drives a leader word the gather half did NOT produce, which is what separates a genuinely registered boundary from a serve half that re-derives its own leader. The duplicate-word winner is not this cell's and is not checked here -- `tb/smem_unit/`'s slow-store scenario pins it where it is elected |
 | `tb/smem_unit/` | `tb_smem_unit.cpp` | **SMOKE only** (see `core/smem_unit.sv`'s ladder note): one vector per path -- a fast row load, a fast bijective two-row store, a force-bit multi-row slow store, a slow broadcast load, an x0 drop, a routed engine client write, and a **cross-phase duplicate store** (the higher lane phase's write overwrites the lower's, pinning the LANE PHASES ordering commitment against the network's own within-phase winner rule) -- each checked on values against a mirror applying the functional rule (ascending lane order, out-of-range lanes dropped, inactive lanes zero) AND on the schedule, `busy` across `t+1 .. t+n+1` with the result first readable at `t+n+2`, `n` stated by the scenario through the four service-count helpers rather than read from the DUT |
 | `tb/tensor_smem_cluster/` | `tb_tensor_smem_cluster.cpp` | the **composition**, not either half -- every scenario is a claim that is false of one unit alone. The read-port grant excluding a SIMT load (each side asserted one direction of it at unit scope; only here are both wires present, and a standing per-cycle invariant requires a held grant and an in-flight load never to coexist); a busy port deferring the acquisition by **exactly** its own window; operands arriving out of real banks (a tile checked against `execute_tmma_tile` / `FunctionalTensorMemory` through the replay generator, a TMEMLD burst against `generated_tmemld_row`); and the two bank ports running concurrently -- a SHST drain and an engine row write each landing inside a held stream grant without disturbing the fill. The delay measurements are **differential**: the same op runs once against a free scratchpad and once behind a hand-placed busy window, and both the acquisition and the completion must move by the window's length -- so no absolute-cycle model is needed and a composition that ignored the busy predicate fails with a delta of zero. RDW is avoided **by construction** (every concurrent write targets a bank row the fill does not read) rather than valued |
