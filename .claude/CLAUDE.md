@@ -42,7 +42,7 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
 - **Quartus Synthesis Worker:** [/resources/quartus_synthesis_worker.md](/resources/quartus_synthesis_worker.md) — the remote Quartus VM (Prime Lite 24.1std, Cyclone V, SSH alias `quartus-vm` from the devcontainer) that runs fit/STA jobs for the RTL effort: provisioning chain, liveness check, job-directory convention, availability caveats
 - **Untested Changes Log:** [/UNTESTED.md](/UNTESTED.md) — tracker for changes that passed regression but lack targeted test coverage
 - **Onboarding Guide:** [/resources/onboarding.md](/resources/onboarding.md) — introduction to the project, codebase map, build/test/run instructions, and workflow overview for new contributors
-- **Refactor Workflow:** [/resources/refactor_workflow.md](/resources/refactor_workflow.md) — phased checklist for behavior-preserving multi-step refactors (regression-as-contract, consolidation review, no test-authoring round). Distinct from `multi-agent-workflow`, which is shaped for feature additions.
+- **Refactor Workflow:** [/resources/refactor_workflow.md](/resources/refactor_workflow.md) — phased checklist for behavior-preserving multi-step refactors (regression-as-contract, consolidation review, no test-authoring round).
 - **kernel_cc Programming Model:** [/resources/kernel_cc_programming_model.md](/resources/kernel_cc_programming_model.md) — how to write kernels in CUDA-flavored C/C++ (the `kernel_cc` frontend): the `gpu.h` intrinsics, lane-varying control flow and the residual uniformity contract (indirect jumps, full-warp ops, stack depth/span limits), the tensor-core/TMEM/shared-memory model, the per-lane-stack ABI, `add_gpu_kernel()`, and the latency-hiding / register-pressure / divergence performance levers.
 - **RTL Tree Contract:** [/rtl/CLAUDE.md](/rtl/CLAUDE.md) — the scoped rules for the RTL implementation effort (`rtl/AGENTS.md` is a symlink to it): Verilator as correctness authority / Quartus as physical authority, primitive-wrapper discipline, synthesizable-subset and reset/X policy, the two validation tiers (per-commit Verilator vs. asynchronous remote Quartus fit/STA), and the RTL additions to the doc trigger table. Loaded automatically when working under `/rtl/`.
 
@@ -105,20 +105,27 @@ Agent prompts live in `.claude/agents/`. Each agent has a focused responsibility
 | **Implementation** | [`.claude/agents/implement.md`](.claude/agents/implement.md) | Writes code and updates the architectural spec. Does not test or benchmark. |
 | **Validation** | [`.claude/agents/validate.md`](.claude/agents/validate.md) | Builds, runs regression suite, runs benchmarks, runs A/B benchmark comparisons. For `/rtl/` changes, runs both RTL validation tiers (synchronous Verilator gates; submit-and-poll Quartus fit/STA). Reports structured results. Does not modify code. |
 | **Test Authoring** | [`.claude/agents/test-author.md`](.claude/agents/test-author.md) | Writes targeted Catch2 tests — and, for `/rtl/` changes, module testbenches and SVA properties — adversarially against the spec. Does not modify implementation code. |
-| **Consolidation Review** | [`.claude/agents/consolidation-reviewer.md`](.claude/agents/consolidation-reviewer.md) | Reads recent diffs over a git range and reports duplication, dead code, and accumulated cruft. Does not modify code. Used before final commits in both workflows. |
+| **Consolidation Review** | [`.claude/agents/consolidation-reviewer.md`](.claude/agents/consolidation-reviewer.md) | Reads recent diffs over a git range and reports duplication, dead code, and accumulated cruft. Does not modify code. Used before final commits of large or multi-iteration changes. |
 | **Documentation Auditor** | [`.claude/agents/doc-auditor.md`](.claude/agents/doc-auditor.md) | Audits one doc section against the current code and reports severity-tagged misalignments. Read-only — returns findings, writes nothing. Dispatched by the `doc-alignment-audit` skill. |
 
 ## Orchestration Model
 
-**Default: single-agent.** Handle user requests directly in the main conversation. Do not dispatch sub-agents unless the user explicitly asks for the multi-agent workflow (e.g., "use the multi-agent workflow", "run this through the orchestrator", "use implement/validate/test-author").
+**Default: single-agent.** Handle user requests directly in the main conversation. Dispatch sub-agents when the task genuinely benefits from them — parallel or well-partitioned implementation, independent validation, adversarial test authoring, wide read-only audits — and shape the staffing to fit the task. There is no fixed dispatch sequence: which agents to use, in what order, at what parallelism, and with which models is a per-task judgment. The agent definitions above are the standing toolbox; their responsibility boundaries (who may modify code, who only reports) always hold.
 
-When the user invokes the multi-agent workflow, follow the `multi-agent-workflow` skill (`.claude/skills/multi-agent-workflow/SKILL.md`). It defines the implementation → validation → test-author sequence, the regression hard gate, the adversarial fix loop, decision criteria, and commit integration rules.
+Staffing heuristics that have worked here: cheaper models for well-specified mechanical implementation; mechanical gates (build, regression, lint) rather than model judgment for verification wherever a gate exists; the strongest model reserved for adversarial review of risks no gate can catch.
 
-For **behavior-preserving multi-phase refactors** (regression-as-contract, no new behavior to test-author against), follow the lighter checklist in [`/resources/refactor_workflow.md`](/resources/refactor_workflow.md) instead. It skips the test-author / fix-loop machinery and makes consolidation review a first-class phase.
+Whatever the staffing, these decision rules are non-negotiable:
 
-For **auditing documentation alignment** — checking the docs against the current code, either comprehensively or scoped to what changed since a git ref — follow the `doc-alignment-audit` skill (`.claude/skills/doc-alignment-audit/SKILL.md`). Like the multi-agent workflow it dispatches sub-agents (read-only `doc-auditor` instances), so invoke it only when the user asks to audit / validate / check doc alignment or to re-check docs after a code update. It reports findings into `audit_findings/`; it does not edit docs — resolutions are a separate, user-approved pass under the Documentation Sync rules.
+- **Regression hard gate.** All regressions must pass before benchmarking, before the next phase, and before any commit. A red gate means fix or revert — never proceed past it.
+- **Escalate rather than loop.** If a fix would require changing the architectural spec, redesigning an interface, or the root cause is still ambiguous after two fix attempts, escalate to the user with the failing evidence and a diagnosis — do not attempt a third fix autonomously.
+- **Consolidation review before large commits.** Before the final commit of any change that accumulated across 2+ fix iterations, ships ≥ 200 lines of net diff, or touches ≥ 5 files, dispatch the consolidation-reviewer over the change's full diff range (override its model upward for ≥ 500-line or multi-iteration work — that pass is the last chance to catch subtle semantic-equivalence issues).
+- **Enumerate timing claims when dispatching test-author.** For changes that make or modify timing claims (latencies, throughput/pipelining, arbitration priorities, ordering rules, stall/eligibility gates, counter increment timing), list each claim — with its spec section and the file/function holding the logic — in the dispatch prompt. A missing entry usually means a missing test. If the change makes no timing claims, say so explicitly.
 
-The rules below (documentation verification, commit ownership, doc sync) apply in **both** single-agent and multi-agent modes.
+For **behavior-preserving multi-phase refactors** (regression-as-contract, no new behavior to test-author against), follow the checklist in [`/resources/refactor_workflow.md`](/resources/refactor_workflow.md). It skips test-authoring and makes consolidation review a first-class phase.
+
+For **auditing documentation alignment** — checking the docs against the current code, either comprehensively or scoped to what changed since a git ref — follow the `doc-alignment-audit` skill (`.claude/skills/doc-alignment-audit/SKILL.md`). It dispatches read-only `doc-auditor` sub-agents, so invoke it only when the user asks to audit / validate / check doc alignment or to re-check docs after a code update. It reports findings into `audit_findings/`; it does not edit docs — resolutions are a separate, user-approved pass under the Documentation Sync rules.
+
+The rules below (documentation verification, commit ownership, doc sync) apply regardless of staffing — direct work and sub-agent work alike.
 
 ### Orchestrator Responsibilities (always apply)
 
@@ -135,7 +142,7 @@ If a sub-agent reports that no spec update was needed, verify this against the t
 **AGENTS.md ownership:**
 The orchestrator owns `AGENTS.md`. Update it when:
 - An agent's responsibilities or constraints change.
-- A new workflow phase or decision rule is added.
+- A standing decision rule or gate is added or changed.
 - A new documentation artifact is added to the project (add it to Key References).
 - The project directory structure changes (update the Project Structure map).
 
@@ -145,7 +152,7 @@ The orchestrator owns `AGENTS.md`. Update it when:
 
 **Documentation must always reflect the current state of the codebase. A stale document is a bug.**
 
-This rule applies in every context — multi-agent workflow, direct implementation, and any ad-hoc change regardless of scope. If code changes, the relevant documents change in the same commit.
+This rule applies in every context — sub-agent staffing, direct implementation, and any ad-hoc change regardless of scope. If code changes, the relevant documents change in the same commit.
 
 Each kind of content has exactly one home: architecture → `gpu_architectural_spec.md`; current performance numbers, verdicts, and caveats → `resources/project_status.md` (rewritten in place, never appended); design history → the plan docs in `/project-plans/`; operating instructions → this file. Project narrative must not accrete into `AGENTS.md` or `README.md`.
 
@@ -182,9 +189,9 @@ Each kind of content has exactly one home: architecture → `gpu_architectural_s
 | Change kept without targeted tests | Add entry to `UNTESTED.md` |
 | Targeted tests committed for a logged change | Remove entry from `UNTESTED.md` |
 
-### Direct implementation (no multi-agent workflow)
+### Direct implementation (no sub-agents)
 
-When making changes directly (outside the multi-agent workflow) — bug fixes, config changes, doc corrections, tooling changes, refactors — the same documentation obligations apply. The orchestrator is solely responsible for all updates since there is no implementation sub-agent.
+When making changes directly — bug fixes, config changes, doc corrections, tooling changes, refactors — the same documentation obligations apply. The orchestrator is solely responsible for all updates since there is no implementation sub-agent.
 
 **Before starting any direct change:**
 - Read the relevant spec sections and source files first, and base changes on what they say.

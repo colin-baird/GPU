@@ -6,12 +6,11 @@ signaling discipline documented in
 [`/resources/timing_discipline.md`](timing_discipline.md) is the kind of
 state this workflow is shaped to preserve.
 
-This is distinct from the
-[`multi-agent-workflow`](/.claude/skills/multi-agent-workflow/SKILL.md) skill,
-which is shaped for adding architectural features (implement → validate →
-test-author with an adversarial fix loop). For refactors that shape is wrong:
-there is no new behavior to test-author against — the existing regression suite
-*is* the contract.
+This is distinct from feature work (new architectural behavior, staffed per
+the Orchestration Model in `CLAUDE.md`, with adversarial test-authoring
+against the new behavior). For refactors that shape is wrong: there is no new
+behavior to test-author against — the existing regression suite *is* the
+contract.
 
 ## When to use
 
@@ -26,9 +25,10 @@ Use this workflow when **all** of the following are true:
 Do NOT use this workflow when:
 
 - The change introduces new architectural behavior or changes a spec claim →
-  use [`multi-agent-workflow`](/.claude/skills/multi-agent-workflow/SKILL.md).
-- A measurable performance delta is the goal → use `multi-agent-workflow`; its
-  benchmark-comparison gate is what you want.
+  that is feature work: staff it per the Orchestration Model in `CLAUDE.md`,
+  with test-authoring against the new behavior.
+- A measurable performance delta is the goal → the gate you want is an A/B
+  benchmark comparison (`tools/bench_compare.py`), not byte-equivalence.
 - The change ships in a single commit and fits in one agent's context → just
   do it directly. Neither workflow is needed.
 
@@ -101,7 +101,7 @@ that change file responsibilities or remove abstractions, `perf_sim_arch.md`
 is the most commonly affected. The phasing doc and `timing_discipline.md`
 (if applicable) should also be updated to reflect what landed.
 
-## What's different from multi-agent-workflow
+## What's different from feature work
 
 - **No test-authoring round.** Regression is the contract; the existing tests
   are the adversary.

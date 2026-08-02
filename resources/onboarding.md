@@ -274,9 +274,9 @@ Benchmarks default to the **DRAMSim3** backend (DE-10 Nano DDR3-800). Pass `--fi
 
 ---
 
-## The Agent Workflow (How Changes Are Made)
+## The Change Discipline (How Changes Land)
 
-The project uses a structured change workflow documented in `AGENTS.md`:
+Every change follows the same discipline, documented in `AGENTS.md` (how the work is staffed — directly or via sub-agents — is chosen per task):
 
 1. **Implement** — write code + update `gpu_architectural_spec.md` in the same commit.
 2. **Validate** — run regressions (all must pass) then run benchmarks.
