@@ -13,7 +13,7 @@
 // ---------------------------------------------------------------------
 // WHAT THIS COMPOSITION PINS
 //
-// The §5.7 read-port handshake, previously stub-facing on both halves. Six
+// The §5.7 read-port handshake, closed here between the two real units. Six
 // signals, all of them contracts already stated in the two units' headers; the
 // node names them and connects them, and adds nothing:
 //
@@ -69,7 +69,7 @@
 //
 //   SIMT push       fifo_push / fifo_entry, with fifo_full_q / fifo_size_q back
 //   writeback       wb_valid_q / wb_warp_q / wb_dest_q / wb_data_q + wb_take
-//   engine write    eng_wr_* + eng_owned_q / eng_acquire, eng_wr_port_busy_q back
+//   engine write    eng_cl_* + eng_owned_q / eng_acquire, eng_wr_port_busy_q back
 //
 // plus store_path_quiescent_q, the §5.7 BARRIER-release visibility output whose
 // AND into the release belongs to the scheduler. On the tensor side the dispatch
@@ -80,7 +80,7 @@
 // (each an SVA assumption on this node's driver):
 //   - fifo_entry.active_mask is NON-ZERO (spec §2.6).
 //   - fifo_push while fifo_full_q, and wb_take while !wb_valid_q, are illegal.
-//   - eng_acquire only when !eng_wr_port_busy_q; eng_wr_en only under the
+//   - eng_acquire only when !eng_wr_port_busy_q; eng_cl_en only under the
 //     engine's committed grant.
 // The streamer's two clauses of that list — strm_acquire only against a free
 // port, strm_rd_en only under the grant — are DISCHARGED here rather than
@@ -193,12 +193,16 @@ module tensor_smem_cluster #(
     // stalled one; illegal while !wb_valid_q.
     input  logic                                      wb_take,
 
-    // Copy-engine write edge (spec §5.7, timing_discipline.md row 25). Driving
-    // eng_wr_en outside the engine's committed grant is ILLEGAL.
-    input  logic                                      eng_wr_en,
-    input  logic [smem_pkg::ADDR_W-1:0]               eng_wr_addr,
-    input  logic [smem_pkg::BANKS-1:0]                eng_wr_mask,
-    input  logic [smem_pkg::BANK_ROW_BITS-1:0]        eng_wr_data,
+    // Copy-engine write edge (spec §5.7, timing_discipline.md row 25), in the
+    // scratchpad's write-network CLIENT shape: eng_cl_rec is in source-slot
+    // order, slot s at [s*WREC_W +: WREC_W], each record {valid, row, data} as
+    // smem_pkg packs it, and eng_cl_mode / eng_cl_value are the network's
+    // per-stage controls. Driving eng_cl_en outside the engine's committed
+    // grant is ILLEGAL.
+    input  logic                                      eng_cl_en,
+    input  logic [smem_pkg::BANKS*smem_pkg::WREC_W-1:0] eng_cl_rec,
+    input  logic [smem_pkg::BANK_SEL_W-1:0]           eng_cl_mode,
+    input  logic [smem_pkg::BANK_SEL_W-1:0]           eng_cl_value,
     input  logic                                      eng_owned_q,
     input  logic                                      eng_acquire,
     output logic                                      eng_wr_port_busy_q,
@@ -293,7 +297,12 @@ module tensor_smem_cluster #(
         .stall               (stall)
     );
 
-    smem_unit u_smem (
+    smem_unit #(
+        // The write-network client shape for the engine edge (spec §5.7 /
+        // §4.6.2): the engine's records ride the same network a SIMT store
+        // does, so every bank write in the scratchpad is a delivered record.
+        .ENG_WRITE_CLIENT(1'b1)
+    ) u_smem (
         .clk                   (clk),
         .rst_n                 (rst_n),
         .fifo_push             (fifo_push),
@@ -311,10 +320,16 @@ module tensor_smem_cluster #(
         .strm_owned_q          (smem_owned_q),
         .strm_acquire          (smem_acquire),
         .strm_port_busy_q      (smem_port_busy_q),
-        .eng_wr_en             (eng_wr_en),
-        .eng_wr_addr           (eng_wr_addr),
-        .eng_wr_mask           (eng_wr_mask),
-        .eng_wr_data           (eng_wr_data),
+        .eng_cl_en             (eng_cl_en),
+        .eng_cl_rec            (eng_cl_rec),
+        .eng_cl_mode           (eng_cl_mode),
+        .eng_cl_value          (eng_cl_value),
+        // The dedicated engine port group is unused in the client shape this
+        // node instantiates (smem_unit's ENG_WRITE_CLIENT default).
+        .eng_wr_en             (1'b0),
+        .eng_wr_addr           ({smem_pkg::ADDR_W{1'b0}}),
+        .eng_wr_mask           ({smem_pkg::BANKS{1'b0}}),
+        .eng_wr_data           ({smem_pkg::BANK_ROW_BITS{1'b0}}),
         .eng_owned_q           (eng_owned_q),
         .eng_acquire           (eng_acquire),
         .eng_wr_port_busy_q    (eng_wr_port_busy_q),

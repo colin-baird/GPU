@@ -1,0 +1,306 @@
+// tb_butterfly_net — smoke coverage for rtl/common/butterfly_net.sv, the
+// 5-stage 2:1 routing network the scratchpad's two datapaths are built from.
+//
+// The reference is the module's stated stage semantics, restated here as
+// arithmetic over positions rather than as a second netlist:
+//
+//   XOR(v)              out[p] = in[p ^ (v << k)]
+//   FORCE(v), MERGE=0   out[p] = in[(p & ~(1<<k)) | (v << k)]
+//   FORCE(v), MERGE=1   the receiving half (p's bit k == v) takes the HI
+//                       source if valid, else the LO source; the other half
+//                       emits valid = 0.
+//
+// THE STAGE-ORDER CASE IS THE POINT OF THIS SUITE. Merge stages prefer their
+// HI source and the stages run LOW position bit first, and those two
+// conventions together are what makes a chain of forced stages deliver the
+// HIGHEST-INDEXED valid source — the duplicate-store winner the functional model defines.
+// The two-forced-bit vector below has its valid sources at forced-bit patterns
+// 01 and 10 with everything else equal: hi-first steering under a HIGH-bit-first
+// stage order would deliver the 01-side source, so that one vector separates
+// the shipped convention from its mirror image. Everything else here would pass
+// under either.
+//
+// Both parameterizations of the module are instantiated in this one binary
+// (the read network's 32-bit duplicating form and the write network's 41-bit
+// merging form), because the semantics differ by parameter and a suite that
+// checked one would say nothing about the other.
+#include "catch.hpp"
+
+#include "Vbutterfly_net_read.h"
+#include "Vbutterfly_net_write.h"
+#include "verilated.h"
+
+#include "smem_tb_common.h"
+
+#include <array>
+#include <cstdint>
+
+namespace {
+
+using smem_tb::get_field;
+using smem_tb::set_field;
+
+constexpr int kPos = 32;
+constexpr int kStages = 5;
+constexpr int kRecW = 41;          // {valid, row[7:0], data[31:0]}
+constexpr int kRecRowLsb = 32;
+constexpr int kRecValidBit = 40;
+
+// One write-network record, in the packing smem_pkg declares.
+struct Rec {
+    bool valid = false;
+    uint32_t row = 0;
+    uint32_t data = 0;
+
+    bool operator==(const Rec& other) const {
+        // An invalid record's payload is explicitly don't-care, so only the
+        // valid bit is compared there.
+        if (valid != other.valid) return false;
+        if (!valid) return true;
+        return row == other.row && data == other.data;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// The read (duplicating) instance
+// ---------------------------------------------------------------------------
+std::array<uint32_t, kPos> route_read(const std::array<uint32_t, kPos>& in,
+                                      uint32_t mode, uint32_t value) {
+    Vbutterfly_net_read dut;
+    for (int p = 0; p < kPos; p++) {
+        set_field(&dut.in_data[0], p * 32, 32, in[static_cast<size_t>(p)]);
+    }
+    dut.ctrl_mode = static_cast<uint8_t>(mode);
+    dut.ctrl_value = static_cast<uint8_t>(value);
+    dut.eval();
+    std::array<uint32_t, kPos> out{};
+    for (int p = 0; p < kPos; p++) {
+        out[static_cast<size_t>(p)] = get_field(&dut.out_data[0], p * 32, 32);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// The write (merging) instance
+// ---------------------------------------------------------------------------
+std::array<Rec, kPos> route_write(const std::array<Rec, kPos>& in,
+                                  uint32_t mode, uint32_t value) {
+    Vbutterfly_net_write dut;
+    for (int p = 0; p < kPos; p++) {
+        const Rec& r = in[static_cast<size_t>(p)];
+        const int base = p * kRecW;
+        set_field(&dut.in_data[0], base, 32, r.data);
+        set_field(&dut.in_data[0], base + kRecRowLsb, 8, r.row);
+        set_field(&dut.in_data[0], base + kRecValidBit, 1, r.valid ? 1u : 0u);
+    }
+    dut.ctrl_mode = static_cast<uint8_t>(mode);
+    dut.ctrl_value = static_cast<uint8_t>(value);
+    dut.eval();
+    std::array<Rec, kPos> out{};
+    for (int p = 0; p < kPos; p++) {
+        const int base = p * kRecW;
+        Rec& r = out[static_cast<size_t>(p)];
+        r.data = get_field(&dut.out_data[0], base, 32);
+        r.row = get_field(&dut.out_data[0], base + kRecRowLsb, 8);
+        r.valid = get_field(&dut.out_data[0], base + kRecValidBit, 1) != 0u;
+    }
+    return out;
+}
+
+// The merge rule as a set operation: output position p draws from every source
+// that agrees with p on the XOR-mode bits (a forced bit leaves its source bit
+// free), and the winner is the highest-indexed VALID member of that set.
+Rec expected_merge(const std::array<Rec, kPos>& in, int p, uint32_t mode,
+                   uint32_t value) {
+    Rec winner;
+    for (int s = 0; s < kPos; s++) {
+        bool member = true;
+        for (int k = 0; k < kStages; k++) {
+            const int pbit = (p >> k) & 1;
+            const int sbit = (s >> k) & 1;
+            const int vbit = static_cast<int>((value >> k) & 1u);
+            if (((mode >> k) & 1u) != 0u) {
+                if (pbit != vbit) member = false;    // p is not a receiver
+            } else if (sbit != (pbit ^ vbit)) {
+                member = false;
+            }
+        }
+        if (member && in[static_cast<size_t>(s)].valid) {
+            winner = in[static_cast<size_t>(s)];     // ascending: last wins
+        }
+    }
+    return winner;
+}
+
+Rec rec(int p) {
+    Rec r;
+    r.valid = true;
+    r.row = static_cast<uint32_t>(0x10 + p) & 0xFFu;
+    r.data = 0xD0000000u | static_cast<uint32_t>(p);
+    return r;
+}
+
+}  // namespace
+
+// ===========================================================================
+// XOR mode: a permutation, out[p] = in[p ^ V]
+// ===========================================================================
+TEST_CASE("ButterflyNet: an all-XOR network permutes by the value vector",
+          "[rtl][butterfly]") {
+    std::array<uint32_t, kPos> in{};
+    for (int p = 0; p < kPos; p++) {
+        in[static_cast<size_t>(p)] = 0xA0000000u | static_cast<uint32_t>(p);
+    }
+    for (uint32_t v = 0; v < 32u; v++) {
+        const auto out = route_read(in, 0u, v);
+        for (int p = 0; p < kPos; p++) {
+            const int src = p ^ static_cast<int>(v);
+            INFO("value " << v << " position " << p);
+            REQUIRE(out[static_cast<size_t>(p)] ==
+                    in[static_cast<size_t>(src)]);
+            REQUIRE(src == static_cast<int>(
+                               smem_tb::smem_routed_bank(static_cast<uint32_t>(p),
+                                                          0u, v, kStages)));
+        }
+    }
+}
+
+// ===========================================================================
+// Force mode, MERGE = 0: duplication
+// ===========================================================================
+TEST_CASE("ButterflyNet: an all-forced network broadcasts one source",
+          "[rtl][butterfly]") {
+    std::array<uint32_t, kPos> in{};
+    for (int p = 0; p < kPos; p++) {
+        in[static_cast<size_t>(p)] = 0xB0000000u | static_cast<uint32_t>(p);
+    }
+    for (uint32_t v = 0; v < 32u; v++) {
+        const auto out = route_read(in, 0x1Fu, v);
+        for (int p = 0; p < kPos; p++) {
+            INFO("value " << v << " position " << p);
+            REQUIRE(out[static_cast<size_t>(p)] ==
+                    in[static_cast<size_t>(v)]);
+        }
+    }
+}
+
+TEST_CASE("ButterflyNet: mixed stages force their own bit and XOR the rest",
+          "[rtl][butterfly]") {
+    std::array<uint32_t, kPos> in{};
+    for (int p = 0; p < kPos; p++) {
+        in[static_cast<size_t>(p)] = 0xC0000000u | static_cast<uint32_t>(p);
+    }
+    for (uint32_t mode = 0; mode < 32u; mode++) {
+        for (uint32_t value = 0; value < 32u; value++) {
+            const auto out = route_read(in, mode, value);
+            for (int p = 0; p < kPos; p++) {
+                const int src = static_cast<int>(smem_tb::smem_routed_bank(
+                    static_cast<uint32_t>(p), mode, value, kStages));
+                INFO("mode " << mode << " value " << value << " position " << p);
+                REQUIRE(out[static_cast<size_t>(p)] ==
+                        in[static_cast<size_t>(src)]);
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Force mode, MERGE = 1: the winner rule and the stage order that carries it
+// ===========================================================================
+TEST_CASE("ButterflyNet: a merging network delivers the highest valid source",
+          "[rtl][butterfly]") {
+    // Every source valid, every stage forced: one destination group of 32, and
+    // position 31 must win it.
+    std::array<Rec, kPos> in{};
+    for (int p = 0; p < kPos; p++) in[static_cast<size_t>(p)] = rec(p);
+    for (uint32_t v = 0; v < 32u; v++) {
+        const auto out = route_write(in, 0x1Fu, v);
+        for (int p = 0; p < kPos; p++) {
+            const Rec want = expected_merge(in, p, 0x1Fu, v);
+            INFO("value " << v << " position " << p);
+            REQUIRE(out[static_cast<size_t>(p)] == want);
+        }
+        REQUIRE(out[static_cast<size_t>(v)] == rec(31));
+    }
+}
+
+TEST_CASE("ButterflyNet: two forced bits pick the high-bit side, not the low",
+          "[rtl][butterfly]") {
+    // Forced bits 0 and 3, everything else XOR with value 0, so the merge
+    // group of destination 0 is {0, 1, 8, 9}. Exactly two of them are valid,
+    // at forced-bit patterns 01 (source 1) and 10 (source 8).
+    //
+    // The winner must be source 8: the merge prefers its HI input and the
+    // stages run low bit first, so the LAST forced stage — bit 3 — decides.
+    // A hi-first pick under a high-bit-first stage order would deliver source
+    // 1, and this vector is the one that tells them apart.
+    const uint32_t mode = (1u << 0) | (1u << 3);
+    std::array<Rec, kPos> in{};
+    in[1] = rec(1);
+    in[8] = rec(8);
+    const auto out = route_write(in, mode, 0u);
+    REQUIRE(out[0] == rec(8));
+    // The forced bits also say WHERE the group lands: only positions with
+    // bit 0 and bit 3 clear receive at all, and every other position of the
+    // group emits an invalid record rather than a stale payload.
+    REQUIRE(!out[1].valid);
+    REQUIRE(!out[8].valid);
+    REQUIRE(!out[9].valid);
+    for (int p = 0; p < kPos; p++) {
+        const Rec want = expected_merge(in, p, mode, 0u);
+        INFO("position " << p);
+        REQUIRE(out[static_cast<size_t>(p)] == want);
+    }
+
+    // The same group with only the LOW-side source valid: validity, not
+    // position, is what steers when the high side has nothing to give.
+    std::array<Rec, kPos> low_only{};
+    low_only[1] = rec(1);
+    const auto out_low = route_write(low_only, mode, 0u);
+    REQUIRE(out_low[0] == rec(1));
+    REQUIRE(!out_low[9].valid);
+}
+
+TEST_CASE("ButterflyNet: a group with no valid source delivers no valid record",
+          "[rtl][butterfly]") {
+    std::array<Rec, kPos> in{};              // every record invalid
+    const auto out = route_write(in, 0x1Fu, 3u);
+    for (int p = 0; p < kPos; p++) {
+        INFO("position " << p);
+        REQUIRE(!out[static_cast<size_t>(p)].valid);
+    }
+
+    // And with a single valid source in an otherwise empty network: exactly
+    // the destinations of its group become valid, and no others.
+    std::array<Rec, kPos> one{};
+    one[7] = rec(7);
+    const auto out_one = route_write(one, 0u, 5u);   // all-XOR: a permutation
+    for (int p = 0; p < kPos; p++) {
+        const bool want_valid = (p == (7 ^ 5));
+        INFO("position " << p);
+        REQUIRE(out_one[static_cast<size_t>(p)].valid == want_valid);
+        if (want_valid) REQUIRE(out_one[static_cast<size_t>(p)] == rec(7));
+    }
+}
+
+TEST_CASE("ButterflyNet: the merging network matches the winner rule "
+          "over mixed controls",
+          "[rtl][butterfly]") {
+    // A sweep over every (mode, value) with a partial validity pattern: the
+    // shape a fast store takes when inactive and out-of-range lanes have had
+    // their records invalidated.
+    std::array<Rec, kPos> in{};
+    for (int p = 0; p < kPos; p++) {
+        if ((p % 3) != 0) in[static_cast<size_t>(p)] = rec(p);
+    }
+    for (uint32_t mode = 0; mode < 32u; mode++) {
+        for (uint32_t value = 0; value < 32u; value++) {
+            const auto out = route_write(in, mode, value);
+            for (int p = 0; p < kPos; p++) {
+                const Rec want = expected_merge(in, p, mode, value);
+                INFO("mode " << mode << " value " << value << " position " << p);
+                REQUIRE(out[static_cast<size_t>(p)] == want);
+            }
+        }
+    }
+}

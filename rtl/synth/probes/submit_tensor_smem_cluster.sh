@@ -32,6 +32,7 @@ rsync -a "${RTL_DIR}/core/tensor_pkg.sv" \
          "${RTL_DIR}/prim/prim_ram_sdp.sv" \
          "${RTL_DIR}/common/pipe_delay.sv" \
          "${RTL_DIR}/common/fifo_reg.sv" \
+         "${RTL_DIR}/common/butterfly_net.sv" \
          "${RTL_DIR}/common/fifo_ram.sv" \
          "${RTL_DIR}/core/tensor_pe.sv" \
          "${RTL_DIR}/core/tensor_array.sv" \
@@ -42,7 +43,8 @@ rsync -a "${RTL_DIR}/core/tensor_pkg.sv" \
          "${RTL_DIR}/core/tensor_drain.sv" \
          "${RTL_DIR}/core/tensor_core_cluster.sv" \
          "${RTL_DIR}/core/smem_bank_array.sv" \
-         "${RTL_DIR}/core/smem_conflict_drain.sv" \
+         "${RTL_DIR}/core/smem_route_detect.sv" \
+         "${RTL_DIR}/core/smem_serial_drain.sv" \
          "${RTL_DIR}/core/smem_unit.sv" \
          "${RTL_DIR}/core/tensor_smem_cluster.sv" \
          "${RTL_DIR}/synth/probes/tensor_smem_cluster/synth_probe_tensor_smem_cluster.sv" \

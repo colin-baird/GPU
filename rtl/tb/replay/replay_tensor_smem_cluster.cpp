@@ -155,12 +155,34 @@ constexpr int SMEM_LANES = 32;
 constexpr int SMEM_BANKS = 32;
 constexpr uint32_t SMEM_ROWS = 256;
 constexpr uint32_t SMEM_ROW_BYTES = 128;
-constexpr int SMEM_ROW_LSB = 7;
+// The write network's per-lane record: {valid, row[7:0], data[31:0]}, 41 bits,
+// 32 of them per engine presentation (1312 bits = 41 Verilated words).
+constexpr int SMEM_REC_W = 41;
+constexpr int SMEM_REC_ROW_LSB = 32;
+constexpr int SMEM_REC_VALID_BIT = 40;
+constexpr int SMEM_ENG_REC_WORDS = 41;
 // smem_fifo_entry_t is 2089 bits = 66 Verilated words. Packed-struct layout,
 // first member in the most significant bits:
 //   st_data [1023:0] | lane_addr [2047:1024] | active_mask [2079:2048]
 //   is_load [2080] | dest [2085:2081] | warp [2088:2086]
 constexpr int SMEM_ENTRY_WORDS = 66;
+
+// The flat-vector convention on a wide port: element `index` owns bits
+// [index*width +: width], and Verilator hands anything wider than 64 bits over
+// as an array of 32-bit words.
+void smem_set_field(uint32_t* words, int lo, int width, uint32_t value) {
+    const uint32_t mask = width >= 32 ? 0xFFFFFFFFu : ((1u << width) - 1u);
+    value &= mask;
+    const int word = lo / 32;
+    const int offset = lo % 32;
+    words[word] = (words[word] & ~(mask << offset)) | (value << offset);
+    if (offset + width > 32) {
+        const int carried = offset + width - 32;
+        const uint32_t hi_mask = (1u << carried) - 1u;
+        words[word + 1] =
+            (words[word + 1] & ~hi_mask) | ((value >> (32 - offset)) & hi_mask);
+    }
+}
 
 // tensor_pkg::TMEM_RMW_PIPE. The capture records a PRESENTED write; the
 // accumulate read whose parity the §4.3 status publishes is R cycles earlier.
@@ -178,8 +200,9 @@ constexpr int kRdLatency = 2;
 // $clog2(DEPTH+1)+1 bits and free-running, so it WRAPS.
 constexpr uint64_t kPushesModulus = 1ull << 9;
 
-// spec §5.7's shared_mem_bram_latency_cycles: an access of degree d occupies
-// the unit for 1 + d cycles.
+// spec §5.7's shared_mem_bram_latency_cycles. An access whose active lanes
+// carry W distinct words in one bank is word-serial and occupies the unit for
+// 1 + W cycles.
 constexpr uint64_t kBramLatency = 1;
 
 uint32_t op_code(TraceOpType type) {
@@ -238,7 +261,7 @@ struct ExpectComp {
 struct SimtAccess {
     uint64_t push_real = 0;   // fifo_push asserted
     uint64_t pop_real = 0;    // == push_real + 1: fifo_reg's head is REGISTERED
-    uint32_t degree = 1;
+    uint32_t distinct_words = 1;
     uint32_t warp = 0;
     uint32_t dest = 0;        // 0 = x0: completes with no writeback
     uint32_t active_mask = 1;
@@ -355,10 +378,10 @@ struct Dut {
         core.fifo_push = 0;
         for (int i = 0; i < SMEM_ENTRY_WORDS; i++) core.fifo_entry[i] = 0;
         core.wb_take = 0;
-        core.eng_wr_en = 0;
-        core.eng_wr_addr = 0;
-        core.eng_wr_mask = 0;
-        for (int b = 0; b < SMEM_BANKS; b++) core.eng_wr_data[b] = 0;
+        core.eng_cl_en = 0;
+        for (int i = 0; i < SMEM_ENG_REC_WORDS; i++) core.eng_cl_rec[i] = 0;
+        core.eng_cl_mode = 0;
+        core.eng_cl_value = 0;
         core.eng_owned_q = 0;
         core.eng_acquire = 0;
     }
@@ -725,22 +748,25 @@ int main(int argc, char** argv) {
     ReplayTimeBase timebase(trace.anchor_real, trace.anchor_logical,
                             trace.stalls);
 
-    // An access of exactly degree d: d active lanes carrying d distinct words
-    // that all map to one bank, so that bank must serve them one per step.
-    // Lanes beyond d are inactive, which spec §2.6 excludes from the residual
+    // An access of exactly W distinct words: W active lanes carrying W
+    // distinct words that all map to one bank — word-serial for W >= 2, the
+    // one-service-cycle fast path at W == 1 (a single active lane routes
+    // bijectively), so the occupancy is W service cycles either way. Lanes
+    // beyond W are inactive, which spec §2.6 excludes from the residual
     // entirely and whose result slots the pop clears to zero.
-    const auto build_access = [&](uint64_t pop_real, uint32_t degree,
+    const auto build_access = [&](uint64_t pop_real, uint32_t distinct_words,
                                   uint32_t dest, uint32_t bank, uint32_t warp,
                                   uint64_t hold_cycles, const char* purpose) {
         SimtAccess access;
         access.purpose = purpose;
         access.pop_real = pop_real;
         access.push_real = pop_real - 1;
-        access.degree = degree;
+        access.distinct_words = distinct_words;
         access.dest = dest;
         access.warp = warp;
-        access.active_mask =
-            (degree >= 32u) ? 0xFFFFFFFFu : ((1u << degree) - 1u);
+        access.active_mask = (distinct_words >= 32u)
+                                 ? 0xFFFFFFFFu
+                                 : ((1u << distinct_words) - 1u);
         for (int i = 0; i < SMEM_LANES; i++) {
             const uint32_t row = static_cast<uint32_t>(i) % SMEM_ROWS;
             const uint32_t word = row * SMEM_BANKS + bank;
@@ -748,17 +774,18 @@ int main(int argc, char** argv) {
             access.want_data[static_cast<size_t>(i)] =
                 ((access.active_mask >> i) & 1u) != 0u ? scratch_word(word) : 0u;
         }
-        // spec §5.7, restated: a pop at t is busy across t+1 .. t+d+1 (the
-        // occupancy of shared_mem_bram_latency_cycles + d), a dest != 0 SHLD
-        // first presents its result at t+d+2 and HOLDS the port until the take,
-        // and an x0 SHLD frees it at the end of the occupancy with no writeback.
+        // spec §5.7's schedule shape with n = W service cycles: a pop at t is
+        // busy across t+1 .. t+n+1 (the occupancy of
+        // shared_mem_bram_latency_cycles + n), a dest != 0 SHLD first presents
+        // its result at t+n+2 and HOLDS the port until the take, and an x0
+        // SHLD frees it at the end of the occupancy with no writeback.
         access.busy_first_real = pop_real + 1;
-        access.wb_first_real = pop_real + degree + 2;
+        access.wb_first_real = pop_real + distinct_words + 2;
         if (dest != 0) {
             access.take_real = access.wb_first_real + hold_cycles;
             access.busy_last_real = access.take_real;
         } else {
-            access.busy_last_real = pop_real + degree + kBramLatency;
+            access.busy_last_real = pop_real + distinct_words + kBramLatency;
         }
         return access;
     };
@@ -833,7 +860,7 @@ int main(int argc, char** argv) {
     //     delayed acquisition.
     {
         struct Probe {
-            uint32_t degree;
+            uint32_t distinct_words;
             uint32_t dest;
             uint64_t hold;
         };
@@ -844,7 +871,7 @@ int main(int argc, char** argv) {
             event_cycles.empty() ? trace.anchor_logical : *event_cycles.rbegin();
         uint64_t search = trace.anchor_logical + 1;
         for (size_t p = 0; p < probes.size(); p++) {
-            const uint64_t span = probes[p].degree + probes[p].hold + 16;
+            const uint64_t span = probes[p].distinct_words + probes[p].hold + 16;
             bool placed = false;
             for (uint64_t start = search; start + span <= last_event; start++) {
                 const auto first = event_cycles.lower_bound(start);
@@ -860,7 +887,7 @@ int main(int argc, char** argv) {
                 // overwrite the registered read bus underneath it.
                 const uint64_t pop_real = timebase.real_of(start + 4);
                 SimtAccess access =
-                    build_access(pop_real, probes[p].degree, probes[p].dest,
+                    build_access(pop_real, probes[p].distinct_words, probes[p].dest,
                                  static_cast<uint32_t>(7u + 3u * p), 5u,
                                  probes[p].hold, "quiet-span probe");
                 // A probe earns its place only if the tensor half freezes
@@ -953,20 +980,27 @@ int main(int argc, char** argv) {
     dut.tick();
     dut.core.eng_acquire = 0;
     dut.core.eng_owned_q = 1;
-    dut.core.eng_wr_en = 1;
-    dut.core.eng_wr_mask = 0xFFFFFFFFu;
+    dut.core.eng_cl_en = 1;
+    // Identity routing: all-XOR with a zero value vector, so source slot b
+    // lands in bank b.
+    dut.core.eng_cl_mode = 0;
+    dut.core.eng_cl_value = 0;
     for (uint32_t row = 0; row < SMEM_ROWS; row++) {
-        dut.core.eng_wr_addr = static_cast<uint16_t>(row << SMEM_ROW_LSB);
         for (int b = 0; b < SMEM_BANKS; b++) {
-            dut.core.eng_wr_data[b] =
-                scratch_word(row * SMEM_BANKS + static_cast<uint32_t>(b));
+            const int base = b * SMEM_REC_W;
+            smem_set_field(&dut.core.eng_cl_rec[0], base, 32,
+                           scratch_word(row * SMEM_BANKS +
+                                        static_cast<uint32_t>(b)));
+            smem_set_field(&dut.core.eng_cl_rec[0], base + SMEM_REC_ROW_LSB, 8,
+                           row);
+            smem_set_field(&dut.core.eng_cl_rec[0],
+                           base + SMEM_REC_VALID_BIT, 1, 1u);
         }
         dut.tick();
     }
-    dut.core.eng_wr_en = 0;
+    dut.core.eng_cl_en = 0;
     dut.core.eng_owned_q = 0;
-    dut.core.eng_wr_mask = 0;
-    for (int b = 0; b < SMEM_BANKS; b++) dut.core.eng_wr_data[b] = 0;
+    for (int i = 0; i < SMEM_ENG_REC_WORDS; i++) dut.core.eng_cl_rec[i] = 0;
     dut.tick();
 
     // The preload read back through the SIMT load path before anything else
@@ -989,7 +1023,8 @@ int main(int argc, char** argv) {
         dut.tick();
         dut.core.fifo_push = 0;
         for (int i = 0; i < SMEM_ENTRY_WORDS; i++) dut.core.fifo_entry[i] = 0;
-        // pop at +1, degree 1, so the result first reads high at pop + 3.
+        // pop at +1, one service cycle, so the result first reads high at
+        // pop + 3.
         for (int i = 0; i < 4; i++) dut.tick();
         if (dut.core.wb_valid_q == 0) {
             census_line();

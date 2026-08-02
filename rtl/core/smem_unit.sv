@@ -1,9 +1,10 @@
 // smem_unit — the SM-facing shared-memory scratchpad (spec §5.7). It owns the
 // storage (one smem_bank_array), the SIMT decoupling FIFO (one rtl/common
-// fifo_reg), the bank-conflict drain that turns one queued warp access into a
-// sequence of bank cycles (one smem_conflict_drain step cell plus the state it
-// iterates), and the two port-grant gates that hand the banks to the tensor
-// streamer and the copy engine.
+// fifo_reg), the routability detector and the two butterfly networks that
+// route one queued warp access to the banks, the word-serial drain that
+// serializes an access the networks cannot route in one cycle, and the two
+// port-grant gates that hand the banks to the tensor streamer and the copy
+// engine.
 //
 // Sim mirror: SharedMemoryUnit (sim timing/shared_memory_unit.{h,cpp}) together
 // with the cross-stage shared_mem_fifo_ it pops from —
@@ -34,20 +35,39 @@
 //
 // Freeze safety is a PRODUCER-side obligation on all three input edges, not a
 // gate here: the AGU gates fifo_push, the streamer gates strm_rd_en /
-// strm_acquire, and the copy engine gates eng_wr_en / eng_acquire, each on its
-// own tick enable. A stall gate here would be a silent-entry-loss bug of the
-// exact shape the sim's commit() comment names: the FIFO's commit is ungated,
-// so a stall-gated consumer withdraws its own state update while the pop it
-// staged still applies to the queue — the entry vanishes with no diagnostic.
-// That asymmetry is the whole hazard; the exemption is not to be "fixed" by
-// adding a stall port.
+// strm_acquire, and the copy engine gates its write enable / eng_acquire, each
+// on its own tick enable. A stall gate here would be a silent-entry-loss bug of
+// the exact shape the sim's commit() comment names: the FIFO's commit is
+// ungated, so a stall-gated consumer withdraws its own state update while the
+// pop it staged still applies to the queue — the entry vanishes with no
+// diagnostic. That asymmetry is the whole hazard; the exemption is not to be
+// "fixed" by adding a stall port.
+//
+// ---------------------------------------------------------------------
+// FAST AND SLOW, AND WHAT SETS THE OCCUPANCY
+//
+// An access is FAST when its lane->bank mapping lies in the per-bit XOR/force
+// family the butterflies realize — and, for a load, when its active lanes lie
+// in one bank row, because the read side drives a single shared row address.
+// smem_route_detect decides that once, at the FIFO's input, and the verdict
+// rides the queued record; the detector's cone therefore never sits in the
+// bank-access path. A fast access occupies ONE bank cycle.
+//
+// A SLOW access runs the same datapath serially: smem_serial_drain elects one
+// DISTINCT WORD per cycle, the read butterfly runs in duplicate mode so every
+// same-word lane captures the one bank word, and the write butterfly runs in
+// XOR mode to route the winning lane onto the elected bank. Its occupancy is
+// its distinct-word count W.
+//
+// So n = fast ? 1 : W, which is what the spec charges on top of
+// shared_mem_bram_latency_cycles.
 //
 // ---------------------------------------------------------------------
 // THE SCHEDULE (single in-flight; cycle-for-cycle equal to the sim)
 //
-// Let t be the cycle a pop fires and d the access's bank-conflict degree. The
-// spec charges an occupancy of shared_mem_bram_latency_cycles + d; the default
-// of 1 is STRUCTURAL here — the capture stage below IS that cycle, so a
+// Let t be the cycle a pop fires and n the access's service-cycle count above.
+// The spec charges an occupancy of shared_mem_bram_latency_cycles + n; the
+// default of 1 is STRUCTURAL here — the capture stage below IS that cycle, so a
 // different BRAM latency needs another pipeline stage, not a parameter.
 //
 //   t        pop fires: fifo_head_valid_q && !busy_q && the head's grant gate
@@ -55,30 +75,28 @@
 //            residual_q <= active_mask. busy_q is still LOW during t — which is
 //            what leaves the same-cycle acquisition race for the two acquire
 //            wires to close (see OWNERSHIP below).
-//   t+1..t+d one election per cycle: smem_conflict_drain reads residual_q and
-//            the latched lane words, names the lanes retiring this step, and
-//            drives the selected banks' read (SHLD) or write (SHST) ports.
-//            residual_q <= residual_q & ~serve empties it in exactly d steps —
-//            the cell's cycle-equality guarantee, which is the definition of
-//            spec §5.7's degree.
-//   t+2..t+d+1 capture, one cycle behind each election: the banks present the
-//            step's words on rd_data_q, and each retired lane's word is routed
-//            into its result slot. A SHST has no capture work; the stage is its
-//            BRAM-latency cycle all the same, which is what makes the store and
-//            load occupancies identical.
-//   t+d+1    the last capture. busy_q clears here for a SHST or an x0-destined
+//   t+1..t+n one service cycle each: a fast access serves its whole residual in
+//            the first of them; a slow access serves one elected word per
+//            cycle. residual_q <= residual_q & ~serve empties it in exactly n
+//            steps, which is the definition of the occupancy above.
+//   t+2..t+n+1 capture, one cycle behind each service cycle: the banks present
+//            the step's words on rd_data_q, and each retired lane's word is
+//            routed through the read butterfly into its result slot. A SHST has
+//            no capture work; the stage is its BRAM-latency cycle all the same,
+//            which is what makes the store and load occupancies identical.
+//   t+n+1    the last capture. busy_q clears here for a SHST or an x0-destined
 //            SHLD; for a SHLD with dest != 0 wb_valid_q sets here instead and
 //            busy_q is held.
-//   t+d+2    first cycle wb_valid_q reads high — exactly where the sim's
+//   t+n+2    first cycle wb_valid_q reads high — exactly where the sim's
 //            current_has_result() first reads true, and also the earliest a
 //            SHST's or x0 SHLD's successor may pop. Derivation from the sim's
 //            Reg semantics: the pop is staged at t through the ungated
 //            cross-stage FIFO commit, so busy_ and the countdown (armed at
-//            1 + d) are committed from t+1; the countdown is decremented once
-//            per evaluate from t+1 onward, so the evaluate at t+1+d is the one
+//            1 + n) are committed from t+1; the countdown is decremented once
+//            per evaluate from t+1 onward, so the evaluate at t+1+n is the one
 //            that reaches zero, and it populates the result buffer in that
 //            same evaluate. Both commit on that edge, hence both are first
-//            READ at t+d+2.
+//            READ at t+n+2.
 //
 // A SHLD with dest != 0 holds busy_q (and therefore strm_port_busy_q) until the
 // cycle wb_take fires; the successor pops the cycle after that.
@@ -106,22 +124,25 @@
 // holds back everything queued behind it, both ways.
 //
 // ---------------------------------------------------------------------
-// ONE CROSSBAR, TWO DIRECTIONS
+// TWO NETWORKS, ONE DIRECTION EACH
 //
-// A load routes 32 bank words out to 32 lanes; a store routes 32 lane words in
-// to 32 banks. Both are the same 32-output 32:1 32-bit permutation network, and
-// only ONE of them is ever live: the unit holds a single in-flight access, so
-// the direction is fixed for the access's whole occupancy by pend_is_load_q.
-// Two networks would therefore be two copies of the same silicon with one of
-// them idle in every cycle, which is why there is one.
+// The read network routes 32 bank words out to 32 lanes (32 b of payload); the
+// write network routes 32 lane records in to 32 banks (a record is a store
+// word, its bank row and a valid bit). They are separate instances rather than
+// one shared bidirectional network because their payloads differ in width and
+// in merge semantics — the write side must collapse duplicate lanes onto one
+// bank and pick a winner, the read side must duplicate one bank word onto many
+// lanes. Only one of them is ever live for a SIMT access: the direction is
+// fixed for the access's whole occupancy by pend_is_load_q.
 //
-// WHY THE TWO USES CANNOT OVERLAP IN TIME. pend_is_load_q changes only on a pop
-// edge, and fifo_pop requires !busy_q. busy_q covers the whole window from the
-// pop that latched the access through its last capture, so no successor can pop
-// — let alone reach an election or a capture — while this access still needs
-// the crossbar. Concretely: a store's last election is at t+d, busy_q clears at
-// t+d+1, the successor pops no earlier than t+d+2 and captures no earlier than
-// t+d+4. The two uses are separated by idle cycles, not merely ordered.
+// THE DUPLICATE-STORE WINNER IS THE NETWORK'S. Every lane merged onto a bank
+// shares the elected word, so they all address one location and only their data
+// differs: the functional model applies a warp's stores in ASCENDING lane
+// order, so the last write standing is the highest-indexed merged lane's — the
+// golden-model behavior this datapath reproduces. butterfly_net's merge stages pick their HI source first, and its
+// stages run low position bit first, which delivers exactly that lane — no
+// separate election, no 32:1 data mux. The two conventions are one decision;
+// see that module's header.
 //
 // The banks are simple-dual-port, so the two grants are independent: a SHST
 // drains on the write ports through a stream, a SHLD drains on the read ports
@@ -134,7 +155,7 @@
 // not by priority logic:
 //   - Read: the streamer acquires only when !strm_port_busy_q, and a load pops
 //     only when the grant is neither held nor being acquired — so a streamer
-//     read cycle and a SHLD drain step cannot coexist. A SHST drain during a
+//     read cycle and a SHLD service cycle cannot coexist. A SHST during a
 //     stream is real and concurrent, but it touches only the write ports, which
 //     is also what lets the streamer's frozen fill rely on rd_data_q holding
 //     across a stall: nothing this unit does inside a stream window disturbs it.
@@ -142,22 +163,24 @@
 //     and a store pops only outside the engine's grant window.
 // Both are SVA obligations rather than hardware.
 //
-// eng_wr_en is NOT re-gated on eng_owned_q here. Spec §5.7 has the engine write
-// only under its committed grant, and the engine's edge arrives already gated;
-// re-gating would add a term to the write-enable path without changing any
-// legal behavior. The requirement is an input contract for the driver's SVA
-// assumption, not logic.
+// The engine's write enable is NOT re-gated on eng_owned_q here. Spec §5.7 has
+// the engine write only under its committed grant, and the engine's edge
+// arrives already gated; re-gating would add a term to the write-enable path
+// without changing any legal behavior. The requirement is an input contract for
+// the driver's SVA assumption, not logic.
 //
 // ---------------------------------------------------------------------
 // RANGE, MASKING AND THE NO-FAULT PATH (spec §5.7)
 //
 // SIMT lane addresses are full 32-bit byte addresses, so out-of-range is real
-// on that path: an out-of-range lane ELECTS AND MERGES normally (which is what
-// keeps d bit-exact against the sim, whose degree helper is defined on full
-// word indices), but its bank access is suppressed — a load lane's result is
-// forced to zero, a store lane is dropped. Low-two-bit masking is inherent: a
-// lane's word index is its address bits [31:2], so a misaligned address maps to
-// its containing word with no fault, exactly as the spec's carve-out requires.
+// on that path: an out-of-range lane still participates in the routability
+// verdict and in the distinct-word count (which is what keeps n bit-exact
+// against the sim, whose helpers are defined on full word indices), but its
+// bank access is suppressed — a load lane's result is forced to zero, a store
+// lane is dropped by clearing its record's valid bit. Low-two-bit masking is
+// inherent: a lane's word index is its address bits [31:2], so a misaligned
+// address maps to its containing word with no fault, exactly as the spec's
+// carve-out requires.
 //
 // The streamer and engine address ports are ADDR_W wide, which spans the
 // scratchpad exactly (2^15 bytes = SIZE_WORDS * 4). Out-of-range is therefore
@@ -167,19 +190,31 @@
 // INPUT CONTRACTS, unguarded (each an SVA assumption on the driver):
 //   - fifo_entry.active_mask is NON-ZERO (spec §2.6, which the functional model
 //     guarantees for any executing instruction). A zero mask would leave the
-//     residual empty, so no election would ever run and the occupancy would
-//     never end — the same non-termination the sim asserts against.
+//     residual empty, so no service cycle would ever run and the occupancy
+//     would never end — the same non-termination the sim asserts against.
 //   - fifo_push while fifo_full_q, and wb_take while !wb_valid_q, are illegal.
 //   - strm_acquire is asserted only when !strm_port_busy_q; eng_acquire only
 //     when !eng_wr_port_busy_q; strm_rd_en only under the streamer's grant and
-//     eng_wr_en only under the engine's grant. The two enable clauses are what
-//     makes the port-mux exclusivity argument above sound: an enable outside
-//     its grant window would silently preempt an in-flight drain step.
+//     the engine's write enable only under the engine's grant. The two enable
+//     clauses are what makes the port-mux exclusivity argument above sound: an
+//     enable outside its grant window would silently preempt an in-flight
+//     service cycle.
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement survives the yosys default
 // frontend (rtl_coding_standard.md § Imports).
-module smem_unit (
+module smem_unit #(
+    // How the copy engine reaches the bank write ports (spec §5.7 / §4.6.2).
+    //   1: it is a CLIENT of the write network — it presents per-source-slot
+    //      records and its own network controls, which enter through a 2:1
+    //      input mux, and every bank write in the unit is then a delivered
+    //      record. Its TILE rows are in-family by descriptor legality.
+    //   0: it drives the bank write ports directly through a 2:1 port mux and
+    //      the write network stays SIMT-only.
+    // Exclusivity with a draining SHST is the grant protocol's either way — an
+    // input contract, not an arbiter.
+    parameter bit ENG_WRITE_CLIENT = 1'b1
+) (
     input  logic                                              clk,
     input  logic                                              rst_n,
 
@@ -227,17 +262,34 @@ module smem_unit (
     output logic                                              strm_port_busy_q,
 
     // ---- copy-engine write edge (spec §5.7, row 25) -----------------------
-    // eng_wr_addr is the byte base of one bank-row group; eng_wr_mask carries
-    // the per-word valids and eng_wr_data the words, bank b at [b*32 +: 32].
-    // Driving these outside the engine's committed grant is ILLEGAL (see the
-    // header) — an input contract, not a gate.
-    input  logic                                              eng_wr_en,
-    // UNUSEDSIGNAL waiver: see strm_rd_addr above — a bank-row-group base.
+    // BOTH port groups are declared whatever ENG_WRITE_CLIENT says; the
+    // parameter selects which one is wired, and the other's UNUSEDSIGNAL
+    // waiver names it. Driving either outside the engine's committed grant is
+    // ILLEGAL (see the header) — an input contract, not a gate.
+    //
+    // Client group (ENG_WRITE_CLIENT = 1): eng_cl_rec is in SOURCE-SLOT order,
+    // slot s at [s*WREC_W +: WREC_W], each record {valid, row, data} as
+    // smem_pkg packs it; eng_cl_mode / eng_cl_value are the write network's
+    // per-stage controls, from the engine's walker state. No waiver: every
+    // signal in this group is referenced in both parameter builds (the client
+    // select folds to a constant when the dedicated form is built).
+    input  logic                                              eng_cl_en,
+    input  logic [smem_pkg::BANKS*smem_pkg::WREC_W-1:0]       eng_cl_rec,
+    input  logic [smem_pkg::BANK_SEL_W-1:0]                   eng_cl_mode,
+    input  logic [smem_pkg::BANK_SEL_W-1:0]                   eng_cl_value,
+    // Dedicated group (ENG_WRITE_CLIENT = 0): eng_wr_addr is the byte base of
+    // one bank-row group; eng_wr_mask carries the per-word valids and
+    // eng_wr_data the words, bank b at [b*32 +: 32].
+    // UNUSEDSIGNAL waiver, this group only: the client build leaves all four
+    // unread (its generate arm is not elaborated), and the dedicated build
+    // still discards eng_wr_addr's low ROW_LSB bits (the within-row offset the
+    // row decode drops, as on strm_rd_addr).
     /* verilator lint_off UNUSEDSIGNAL */
+    input  logic                                              eng_wr_en,
     input  logic [smem_pkg::ADDR_W-1:0]                       eng_wr_addr,
-    /* verilator lint_on UNUSEDSIGNAL */
     input  logic [smem_pkg::BANKS-1:0]                        eng_wr_mask,
     input  logic [smem_pkg::BANK_ROW_BITS-1:0]                eng_wr_data,
+    /* verilator lint_on UNUSEDSIGNAL */
     input  logic                                              eng_owned_q,
     input  logic                                              eng_acquire,
     output logic                                              eng_wr_port_busy_q,
@@ -260,21 +312,76 @@ module smem_unit (
     localparam int ADDR_W     = smem_pkg::ADDR_W;          // 15
     localparam int WARP_W     = smem_pkg::WARP_W;          // 3
     localparam int DEST_W     = smem_pkg::DEST_W;          // 5
-    localparam int FIFO_W     = smem_pkg::FIFO_ENTRY_W;    // 2089
+    localparam int ENTRY_W    = smem_pkg::FIFO_ENTRY_W;    // 2089
+    localparam int CTRL_W     = smem_pkg::ROUTE_CTRL_W;    // 20
+    localparam int FIFO_W     = smem_pkg::FIFO_REC_W;      // 2109
     localparam int FIFO_D     = smem_pkg::FIFO_DEPTH;      // 4
+    localparam int STAGES     = smem_pkg::NET_STAGES;      // 5
+    localparam int WREC_W     = smem_pkg::WREC_W;          // 41
+    localparam int WREC_ROW   = smem_pkg::WREC_ROW_LSB;    // 32
+    localparam int WREC_DATA  = smem_pkg::WREC_DATA_LSB;   // 0
+    localparam int WREC_VALID = smem_pkg::WREC_VALID_BIT;  // 40
 
-    // Word-index split at the scratchpad boundary: a word is in range iff its
-    // bits above WORD_IN_W are all zero (addr < OOB_BYTES).
-    localparam int WORD_IN_W  = ADDR_W - 2;                // 13
-    localparam int WORD_OOB_W = WIDX_W - WORD_IN_W;        // 17
+    // Word-index split at the scratchpad boundary (one home: smem_pkg, next
+    // to OOB_BYTES).
+    localparam int WORD_IN_W  = smem_pkg::WORD_IN_W;       // 13
+    localparam int WORD_OOB_W = smem_pkg::WORD_OOB_W;      // 17
     // Bank-row field of a scratchpad byte address: addr[ADDR_W-1 -: ROW_W].
     localparam int ROW_LSB    = ADDR_W - ROW_W;            // 7
+
+    // Both networks are square, so a lane id and a bank id must be the same
+    // thing. Static assert idiom: an instance of a module that does not exist,
+    // so a violated guard fails elaboration under the assertion's NAME
+    // (Verilator MODMISSING, Quartus error 12006) and costs nothing when it
+    // holds.
+    genvar gl;
+    genvar gb;
+    generate
+    if (LANES != BANKS) begin : g_net_guard
+        smem_unit_lanes_and_banks_must_be_equal u_static_assert ();
+    end
+    endgenerate
+
+    // =====================================================================
+    // The routability detector, at the queue's INPUT
+    // =====================================================================
+    // The verdict is computed once per access and rides the queued record, so
+    // nothing in the bank-access path waits on this cone. It lives in its own
+    // module so it can migrate to the real AGU stage when one exists.
+    logic [LANES*WIDX_W-1:0] push_lane_word;
+
+    generate
+    for (gl = 0; gl < LANES; gl++) begin : g_push_word
+        assign push_lane_word[gl*WIDX_W +: WIDX_W] =
+            fifo_entry.lane_addr[gl*WORD_W + 2 +: WIDX_W];
+    end
+    endgenerate
+
+    smem_pkg::smem_route_verdict_t push_verdict;
+
+    smem_route_detect u_detect (
+        .active   (fifo_entry.active_mask),
+        .lane_word(push_lane_word),
+        .verdict  (push_verdict)
+    );
+
+    // The queued form: the entry's direction picks which of the detector's two
+    // fast bits the drain will read.
+    smem_pkg::smem_route_ctrl_t push_ctrl;
+    always_comb begin
+        push_ctrl.fast       = fifo_entry.is_load ? push_verdict.fast_load
+                                                  : push_verdict.fast_store;
+        push_ctrl.mode       = push_verdict.mode;
+        push_ctrl.value      = push_verdict.value;
+        push_ctrl.shared_row = push_verdict.shared_row;
+        push_ctrl.shared_oob = push_verdict.shared_oob;
+    end
 
     // =====================================================================
     // SIMT decoupling FIFO (spec §5.7's second AGU FIFO)
     // =====================================================================
-    logic             fifo_pop;
-    logic             fifo_head_valid_q;
+    logic              fifo_pop;
+    logic              fifo_head_valid_q;
     logic [FIFO_W-1:0] fifo_head_data_q;
     logic [FIFO_W-1:0] fifo_push_data;
 
@@ -285,7 +392,7 @@ module smem_unit (
     logic [$clog2(FIFO_D+1):0] fifo_pushes_q;
     /* verilator lint_on UNUSEDSIGNAL */
 
-    assign fifo_push_data = fifo_entry;
+    assign fifo_push_data = {push_ctrl, fifo_entry};
 
     fifo_reg #(
         .WIDTH(FIFO_W),
@@ -311,16 +418,14 @@ module smem_unit (
     /* verilator lint_off UNUSEDSIGNAL */
     smem_pkg::smem_fifo_entry_t head_entry;
     /* verilator lint_on UNUSEDSIGNAL */
-    assign head_entry = fifo_head_data_q;
+    smem_pkg::smem_route_ctrl_t head_ctrl;
+    assign head_entry = fifo_head_data_q[ENTRY_W-1:0];
+    assign head_ctrl  = fifo_head_data_q[FIFO_W-1 -: CTRL_W];
 
     // Lane word indices of the head entry: addr[31:2], the masking made
     // structural.
     logic [LANES*WIDX_W-1:0] head_lane_word;
 
-    // genvars declared outside the loop headers: Quartus Lite rejects the
-    // inline form (multi-frontend subset rule).
-    genvar gl;
-    genvar gb;
     generate
     for (gl = 0; gl < LANES; gl++) begin : g_head_word
         assign head_lane_word[gl*WIDX_W +: WIDX_W] =
@@ -341,147 +446,211 @@ module smem_unit (
     // =====================================================================
     // Pending access (the single in-flight entry)
     // =====================================================================
-    logic                    pend_is_load_q;
-    logic [WARP_W-1:0]       pend_warp_q;
-    logic [DEST_W-1:0]       pend_dest_q;
-    logic [LANES*WIDX_W-1:0] pend_word_q;
-    logic [LANES*WORD_W-1:0] pend_st_q;
-    logic [LANES-1:0]        residual_q;
+    logic                       pend_is_load_q;
+    logic [WARP_W-1:0]          pend_warp_q;
+    logic [DEST_W-1:0]          pend_dest_q;
+    logic [LANES*WIDX_W-1:0]    pend_word_q;
+    logic [LANES*WORD_W-1:0]    pend_st_q;
+    smem_pkg::smem_route_ctrl_t pend_ctrl_q;
+    logic [LANES-1:0]           residual_q;
 
-    // Per-lane views of the pending entry, stable for the whole access.
-    logic [SEL_W-1:0] lane_bank [LANES];
+    // Per-lane range verdict of the pending entry, stable for the whole access.
     logic [LANES-1:0] lane_oob;
 
     generate
     for (gl = 0; gl < LANES; gl++) begin : g_lane_view
-        assign lane_bank[gl] = pend_word_q[gl*WIDX_W +: SEL_W];
-        assign lane_oob[gl]  =
+        assign lane_oob[gl] =
             (pend_word_q[gl*WIDX_W + WORD_IN_W +: WORD_OOB_W] != '0);
     end
     endgenerate
 
     // =====================================================================
-    // Drain step (one smem_conflict_drain evaluation per cycle)
+    // Service step
     // =====================================================================
-    logic [LANES-1:0]       serve;
-    logic [BANKS-1:0]       bank_sel;
-    logic [BANKS*ROW_W-1:0] drain_row;
-    logic [BANKS-1:0]       drain_oob;
+    // A service cycle runs whenever the residual is non-empty — that is exactly
+    // the window t+1 .. t+n, so it needs no busy_q qualifier.
+    logic service_active;
+    logic fast;
+    assign service_active = (residual_q != '0);
+    assign fast           = pend_ctrl_q.fast;
 
-    smem_conflict_drain u_drain (
-        .residual (residual_q),
-        .lane_word(pend_word_q),
-        .lane_oob (lane_oob),
-        .serve    (serve),
-        .bank_sel (bank_sel),
-        .bank_row (drain_row),
-        .bank_oob (drain_oob)
+    logic [LANES-1:0] drain_serve;
+    logic [SEL_W-1:0] drain_bank;
+    logic [ROW_W-1:0] drain_row;
+    logic             drain_oob;
+    logic [SEL_W-1:0] drain_winner;
+
+    smem_serial_drain u_drain (
+        .residual   (residual_q),
+        .lane_word  (pend_word_q),
+        .lane_oob   (lane_oob),
+        .serve      (drain_serve),
+        .leader_bank(drain_bank),
+        .leader_row (drain_row),
+        .leader_oob (drain_oob),
+        .winner     (drain_winner)
     );
 
-    // An election runs on every cycle the residual is non-empty. residual_q is
-    // non-zero only between the pop edge and the last step, so this needs no
-    // busy_q qualifier: it is exactly the drain window t+1 .. t+d.
-    logic elect_active;
-    assign elect_active = (residual_q != '0);
+    // A fast access retires its whole residual in one cycle; a slow one retires
+    // the elected word's lanes. Everything downstream — the capture mask, the
+    // residual update, the last-step verdict — reads this one mask, which is
+    // what makes the two paths one schedule.
+    logic [LANES-1:0] serve;
+    assign serve = fast ? residual_q : drain_serve;
 
-    // A bank's elected word may be out of range; the bank access is suppressed
-    // while the lane still retires (spec §5.7's no-fault path). Every lane
-    // merged onto that bank shares the elected word, so the verdict is
-    // per-bank, and the drain cell answers it directly off the same one-hot
-    // that picks the row — no elected word crosses the boundary to be
-    // re-checked here.
-    logic [BANKS-1:0] drain_rd_en;
-    logic [BANKS-1:0] drain_wr_en;
-    assign drain_rd_en = (elect_active &&  pend_is_load_q)
-                       ? (bank_sel & ~drain_oob) : '0;
-    assign drain_wr_en = (elect_active && !pend_is_load_q)
-                       ? (bank_sel & ~drain_oob) : '0;
+    // The elected bank, one-hot. Read only on the slow path.
+    logic [BANKS-1:0] drain_bank_oh;
+    always_comb begin
+        drain_bank_oh             = '0;
+        drain_bank_oh[drain_bank] = 1'b1;
+    end
 
     // =====================================================================
     // Bank array and its two port muxes
     // =====================================================================
     logic [BANKS-1:0]        bank_rd_en;
-    logic [BANKS*ROW_W-1:0]  bank_rd_row;
+    logic [ROW_W-1:0]        bank_rd_row;
     logic [BANKS*WORD_W-1:0] bank_rd_data_q;
     logic [BANKS-1:0]        bank_wr_en;
     logic [BANKS*ROW_W-1:0]  bank_wr_row;
     logic [BANKS*WORD_W-1:0] bank_wr_data;
 
     logic [ROW_W-1:0] strm_row;
-    logic [ROW_W-1:0] eng_row;
     assign strm_row = strm_rd_addr[ROW_LSB +: ROW_W];
-    assign eng_row  = eng_wr_addr[ROW_LSB +: ROW_W];
 
-    // =====================================================================
-    // The shared lane/bank crossbar (see ONE CROSSBAR, TWO DIRECTIONS above)
-    // =====================================================================
-    // Load direction, live on capture cycles: input k is bank k's registered
-    // word, select k is lane k's own bank field, output k is lane k's result
-    // slot. Store direction, live on election cycles: input k is lane k's store
-    // data, select b is hi_lane[b], output b is bank b's write data.
-    //
-    // hi_lane[b] is the HIGHEST-indexed lane retiring on bank b this step.
-    // Every lane retiring on a bank shares the elected word, so they all
-    // address one location and only their data differs: the functional model
-    // applies a warp's stores in ASCENDING lane order, so the last write
-    // standing is the highest-indexed merged lane's. The ascending sweep below
-    // names exactly that lane — a priority encode over 1-bit terms, not a data
-    // mux. A bank with no retiring lane keeps hi_lane 0 and is never enabled
-    // (drain_wr_en masks on bank_sel), so its crossbar output is unread.
-    logic [SEL_W-1:0] hi_lane [BANKS];
-    always_comb begin
-        for (int b = 0; b < BANKS; b++) begin
-            hi_lane[b] = '0;
-            for (int i = 0; i < LANES; i++) begin
-                if (serve[i] && (lane_bank[i] == b[SEL_W-1:0])) begin
-                    hi_lane[b] = i[SEL_W-1:0];
-                end
-            end
-        end
-    end
+    // ---- read side ---------------------------------------------------------
+    // One shared row and a set of enables: a fast load reads its one row on
+    // every bank (the row-uniformity its fast verdict required), a slow load
+    // reads the elected bank alone, and an out-of-range word enables nothing.
+    logic             load_service;
+    logic [BANKS-1:0] simt_rd_en;
+    logic [ROW_W-1:0] simt_rd_row;
 
-    // The crossbar is square, so a lane id and a bank id must be the same
-    // thing. Static assert idiom: an instance of a module that does not exist,
-    // so a violated guard fails elaboration under the assertion's NAME
-    // (Verilator MODMISSING, Quartus error 12006) and costs nothing when it
-    // holds.
-    generate
-    if (LANES != BANKS) begin : g_xbar_guard
-        smem_unit_lanes_and_banks_must_be_equal u_static_assert ();
-    end
-    endgenerate
-
-    logic [WORD_W-1:0] xbar_in  [BANKS];
-    logic [SEL_W-1:0]  xbar_sel [BANKS];
-    logic [WORD_W-1:0] xbar_out [BANKS];
-
-    generate
-    for (gb = 0; gb < BANKS; gb++) begin : g_xbar
-        assign xbar_in [gb] = pend_is_load_q
-                            ? bank_rd_data_q[gb*WORD_W +: WORD_W]
-                            : pend_st_q     [gb*WORD_W +: WORD_W];
-        assign xbar_sel[gb] = pend_is_load_q ? lane_bank[gb] : hi_lane[gb];
-        assign xbar_out[gb] = xbar_in[xbar_sel[gb]];
-    end
-    endgenerate
-
-    // Store direction's landing point. Read only under drain_wr_en, which is
-    // low for the whole of a load.
-    logic [BANKS*WORD_W-1:0] drain_wr_data;
-    generate
-    for (gb = 0; gb < BANKS; gb++) begin : g_wr_data
-        assign drain_wr_data[gb*WORD_W +: WORD_W] = xbar_out[gb];
-    end
-    endgenerate
+    assign load_service = service_active && pend_is_load_q;
+    assign simt_rd_en   = !load_service
+                        ? '0
+                        : (fast ? {BANKS{!pend_ctrl_q.shared_oob}}
+                                : (drain_bank_oh & {BANKS{!drain_oob}}));
+    assign simt_rd_row  = fast ? pend_ctrl_q.shared_row : drain_row;
 
     // 2:1 selects, not arbiters: the two sources of each port are exclusive by
     // protocol (see the header). A streamer read spans all banks at one row.
-    assign bank_rd_en  = strm_rd_en ? {BANKS{1'b1}}     : drain_rd_en;
-    assign bank_rd_row = strm_rd_en ? {BANKS{strm_row}} : drain_row;
+    assign bank_rd_en  = strm_rd_en ? {BANKS{1'b1}} : simt_rd_en;
+    assign bank_rd_row = strm_rd_en ? strm_row      : simt_rd_row;
 
-    assign bank_wr_en   = eng_wr_en ? eng_wr_mask       : drain_wr_en;
-    assign bank_wr_row  = eng_wr_en ? {BANKS{eng_row}}  : drain_row;
-    assign bank_wr_data = eng_wr_en ? eng_wr_data       : drain_wr_data;
+    // ---- the read network --------------------------------------------------
+    // Live on capture cycles, one behind each service cycle. A fast load uses
+    // the access's own controls, which deliver bank(l)'s word to lane l; a slow
+    // load forces every stage, which broadcasts the elected bank's word to all
+    // 32 lanes — the free merge that retires every same-word lane at once.
+    logic [STAGES-1:0]       rnet_mode;
+    logic [STAGES-1:0]       rnet_value;
+    logic [BANKS*WORD_W-1:0] rnet_out;
+    logic [SEL_W-1:0]        cap_bank_q;
+
+    assign rnet_mode  = fast ? pend_ctrl_q.mode  : {STAGES{1'b1}};
+    assign rnet_value = fast ? pend_ctrl_q.value : cap_bank_q;
+
+    butterfly_net #(
+        .WIDTH    (WORD_W),
+        .STAGES   (STAGES),
+        .MERGE    (1'b0),
+        .VALID_BIT(0)
+    ) u_read_net (
+        .in_data   (bank_rd_data_q),
+        .ctrl_mode (rnet_mode),
+        .ctrl_value(rnet_value),
+        .out_data  (rnet_out)
+    );
+
+    // ---- the write network -------------------------------------------------
+    // Per-lane records: the lane's store word, the row it targets, and a valid
+    // bit that is what drops an inactive, unserved or out-of-range lane. A fast
+    // store uses the access's own controls (rows differ per lane and each bank
+    // takes its record's row); a slow store runs all-XOR with value
+    // winner ^ elected bank, which is the s = l ^ b routing that lands the
+    // winning lane's record on the elected bank.
+    logic                    store_service;
+    logic [LANES*WREC_W-1:0] simt_wrec;
+    logic [STAGES-1:0]       wnet_mode;
+    logic [STAGES-1:0]       wnet_value;
+    logic [LANES*WREC_W-1:0] wnet_in;
+    logic [BANKS*WREC_W-1:0] wnet_out;
+    logic                    eng_client;
+
+    assign store_service = service_active && !pend_is_load_q;
+    assign eng_client    = ENG_WRITE_CLIENT && eng_cl_en;
+
+    generate
+    for (gl = 0; gl < LANES; gl++) begin : g_wrec
+        assign simt_wrec[gl*WREC_W + WREC_DATA +: WORD_W] =
+            pend_st_q[gl*WORD_W +: WORD_W];
+        assign simt_wrec[gl*WREC_W + WREC_ROW +: ROW_W] =
+            pend_word_q[gl*WIDX_W + SEL_W +: ROW_W];
+        assign simt_wrec[gl*WREC_W + WREC_VALID] =
+            store_service && serve[gl] && !lane_oob[gl];
+    end
+    endgenerate
+
+    // The engine's 2:1 input mux (ENG_WRITE_CLIENT = 1). Exclusivity with a
+    // draining SHST is the grant protocol's, so this is a select and not an
+    // arbiter — the same argument as the bank port muxes.
+    assign wnet_in    = eng_client ? eng_cl_rec : simt_wrec;
+    assign wnet_mode  = eng_client ? eng_cl_mode
+                                   : (fast ? pend_ctrl_q.mode : {STAGES{1'b0}});
+    assign wnet_value = eng_client ? eng_cl_value
+                                   : (fast ? pend_ctrl_q.value
+                                           : (drain_winner ^ drain_bank));
+
+    butterfly_net #(
+        .WIDTH    (WREC_W),
+        .STAGES   (STAGES),
+        .MERGE    (1'b1),
+        .VALID_BIT(WREC_VALID)
+    ) u_write_net (
+        .in_data   (wnet_in),
+        .ctrl_mode (wnet_mode),
+        .ctrl_value(wnet_value),
+        .out_data  (wnet_out)
+    );
+
+    // What the network delivered, per bank. The row and the data are the
+    // record's; the enable is its valid bit, narrowed on the slow path to the
+    // one elected bank (all-XOR routes every OTHER bank a record too, and those
+    // must not write).
+    logic [BANKS-1:0]        net_wr_en;
+    logic [BANKS*ROW_W-1:0]  net_wr_row;
+    logic [BANKS*WORD_W-1:0] net_wr_data;
+
+    generate
+    for (gb = 0; gb < BANKS; gb++) begin : g_net_wr
+        assign net_wr_row[gb*ROW_W +: ROW_W] =
+            wnet_out[gb*WREC_W + WREC_ROW +: ROW_W];
+        assign net_wr_data[gb*WORD_W +: WORD_W] =
+            wnet_out[gb*WREC_W + WREC_DATA +: WORD_W];
+        assign net_wr_en[gb] =
+            wnet_out[gb*WREC_W + WREC_VALID]
+            && (eng_client || fast || (drain_bank_oh[gb] && !drain_oob));
+    end
+    endgenerate
+
+    generate
+    if (ENG_WRITE_CLIENT) begin : g_eng_client
+        // Every bank write is a delivered record, engine and SIMT alike.
+        assign bank_wr_en   = net_wr_en;
+        assign bank_wr_row  = net_wr_row;
+        assign bank_wr_data = net_wr_data;
+    end else begin : g_eng_dedicated
+        // The engine drives the bank write ports directly; the write network
+        // stays SIMT-only. Its address names a bank-row group, so one row goes
+        // to every bank it enables.
+        logic [ROW_W-1:0] eng_row;
+        assign eng_row      = eng_wr_addr[ROW_LSB +: ROW_W];
+        assign bank_wr_en   = eng_wr_en ? eng_wr_mask      : net_wr_en;
+        assign bank_wr_row  = eng_wr_en ? {BANKS{eng_row}} : net_wr_row;
+        assign bank_wr_data = eng_wr_en ? eng_wr_data      : net_wr_data;
+    end
+    endgenerate
 
     smem_bank_array u_banks (
         .clk      (clk),
@@ -498,14 +667,15 @@ module smem_unit (
     assign strm_rd_data_q = bank_rd_data_q;
 
     // =====================================================================
-    // Capture stage — one cycle behind each election, and the access's
+    // Capture stage — one cycle behind each service cycle, and the access's
     // BRAM-latency cycle
     // =====================================================================
     logic             cap_valid_q;
     logic             cap_last_q;
     logic [LANES-1:0] cap_serve_q;
 
-    // The whole access is done once the capture of the LAST election lands.
+    // The whole access is done once the capture of the LAST service cycle
+    // lands.
     logic drain_done;
     assign drain_done = cap_valid_q && cap_last_q;
 
@@ -524,6 +694,7 @@ module smem_unit (
             cap_valid_q <= 1'b0;
             cap_last_q  <= 1'b0;
             cap_serve_q <= '0;
+            cap_bank_q  <= '0;
             wb_valid_q  <= 1'b0;
         end else begin
             // Occupancy. fifo_pop implies !busy_q, so the arms cannot race.
@@ -535,19 +706,22 @@ module smem_unit (
                 busy_q <= 1'b0;
             end
 
-            // Residual mask: seeded from the active mask, one election's worth
-            // retired per cycle.
+            // Residual mask: seeded from the active mask, one service cycle's
+            // worth retired per cycle.
             if (fifo_pop) begin
                 residual_q <= head_entry.active_mask;
-            end else if (elect_active) begin
+            end else if (service_active) begin
                 residual_q <= residual_q & ~serve;
             end
 
-            // Capture stage.
-            cap_valid_q <= elect_active;
-            if (elect_active) begin
+            // Capture stage. cap_bank_q carries the slow path's elected bank
+            // forward, because the read network's broadcast runs a cycle after
+            // the election that chose it.
+            cap_valid_q <= service_active;
+            if (service_active) begin
                 cap_last_q  <= ((residual_q & ~serve) == '0);
                 cap_serve_q <= serve;
+                cap_bank_q  <= drain_bank;
             end
 
             // Writeback buffer valid. drain_done cannot coincide with a take of
@@ -569,6 +743,7 @@ module smem_unit (
             pend_dest_q    <= head_entry.dest;
             pend_word_q    <= head_lane_word;
             pend_st_q      <= head_entry.st_data;
+            pend_ctrl_q    <= head_ctrl;
         end
     end
 
@@ -593,7 +768,7 @@ module smem_unit (
             for (int i = 0; i < LANES; i++) begin
                 if (cap_serve_q[i]) begin
                     res_data_q[i*WORD_W +: WORD_W] <=
-                        lane_oob[i] ? '0 : xbar_out[i];
+                        lane_oob[i] ? '0 : rnet_out[i*WORD_W +: WORD_W];
                 end
             end
         end

@@ -54,11 +54,11 @@ source sets.
 | File list | Top | Notes |
 |-----------|-----|-------|
 | `prim_mult8_s.f`, `prim_mult8_s_p2.f`, `prim_ram_sdp.f` | the three wrappers | standalone |
-| `pipe_delay.f`, `fifo_reg.f`, `fifo_ram.f` | the three common blocks | `fifo_ram.f` pulls in `prim_ram_sdp` |
+| `pipe_delay.f`, `fifo_reg.f`, `fifo_ram.f`, `butterfly_net.f` | the four common blocks | `fifo_ram.f` pulls in `prim_ram_sdp`; `butterfly_net.f` is a single file, package-free |
 | `tensor_array.f`, `tensor_mem.f`, `tensor_cmd_fe.f`, `tensor_stage.f`, `tensor_seq.f`, `tensor_drain.f` | the six tensor units | each is its own transitive set |
 | `tensor_core_cluster.f` | `tensor_core_cluster` | the union of the six, deduped, in dependency order |
-| `smem_bank_array.f`, `smem_conflict_drain.f` | the two SMEM leaf units | `smem_bank_array.f` pulls in `prim_ram_sdp`; both carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
-| `smem_unit.f` | `smem_unit` | the union of the two leaves plus `common/fifo_reg` |
+| `smem_bank_array.f`, `smem_route_detect.f`, `smem_serial_drain.f` | the three SMEM leaf units | `smem_bank_array.f` pulls in `prim_ram_sdp`; all three carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
+| `smem_unit.f` | `smem_unit` | the union of the three leaves plus `common/fifo_reg` and `common/butterfly_net` |
 | `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
 | `synth_probe_*.f` (9) | the probe tops | the design's list verbatim plus the probe top appended |
 
@@ -193,6 +193,26 @@ deeper instances into `altshift_taps`/`altsyncram` RAM -- inferred RAM outside `
 violation the `tensor_array` fit measured as 15 M10K. Used for the array's skew/de-skew triangles and
 metadata pipes, and for `tensor_mem`'s RMW metadata taps.
 
+### `common/butterfly_net.sv`
+
+A `STAGES`-stage 2:1 routing network over `2**STAGES` positions, parameterized on payload `WIDTH`,
+`MERGE` and `VALID_BIT`. Pure combinational, no storage, and project-agnostic -- it speaks in
+positions and controls only. Stage *k* touches position bit *k* alone under a 2-bit
+`{mode, value}` control: XOR (a permutation, `out[p] = in[p ^ (v<<k)]`), or force -- which at
+`MERGE = 0` duplicates the forced half onto both, and at `MERGE = 1` collapses the pair onto the
+receiving half, taking the HI source when its `VALID_BIT` is set and the LO source otherwise.
+
+- **Stage order is low bit first, high bit last, and it is load-bearing.** Merge stages prefer their
+  HI source, so the LAST stage applied is the most significant discriminator: a chain of forced
+  stages therefore delivers the **highest-indexed valid source**, which is spec §5.7's
+  duplicate-store winner. A hi-first pick under a high-bit-first order would select a different
+  position -- the two conventions are one decision, and the module header says so.
+- Deciding whether a mapping lies in the realizable family is the CALLER's job (`smem_route_detect`
+  does it for the scratchpad); this module only routes.
+- An elaboration guard rejects `VALID_BIT >= WIDTH` (the missing-module static-assert idiom).
+- **Fit:** no standalone probe -- P13 pins both scratchpad instances transitively (32 b read
+  duplicating, 41 b write merging).
+
 ### `common/fifo_reg.sv` and `common/fifo_ram.sv`
 
 Two synchronous FIFOs with a **show-ahead (first-word-fall-through) REGISTERED head**. They publish
@@ -226,7 +246,7 @@ non-empty and the invariant bounds `ram_cnt_q` at `DEPTH-1`, so the pointers can
 ## `rtl/core/` -- SM logic
 
 Two groups so far -- the **tensor cluster** (seven modules plus a package) and the **SMEM scratchpad**
-(three modules plus a package, spec §5.7) -- plus `tensor_smem_cluster`, the composition top that
+(four modules plus a package, spec §5.7) -- plus `tensor_smem_cluster`, the composition top that
 joins them at the §5.7 read port.
 
 The tensor composition is: `tensor_cmd_fe` queues and retires commands ->
@@ -234,9 +254,10 @@ The tensor composition is: `tensor_cmd_fe` queues and retires commands ->
 `tensor_seq` decides start cycles and drives the beat runs -> `tensor_array` computes ->
 `tensor_drain` addresses the writes and serializes completions -> `tensor_mem` stores.
 `tensor_core_cluster` wires all six (plus `tensor_pe` inside the array) and is the SM-facing node.
-The scratchpad composition is `smem_bank_array` (storage) and `smem_conflict_drain` (one election
-step) under `smem_unit`, which owns the decoupling FIFO, the drain state, the grants and the
-writeback.
+The scratchpad composition is `smem_bank_array` (storage), `smem_route_detect` (the fixed-mapping
+routability verdict) and `smem_serial_drain` (one word-serial step) under `smem_unit`, which owns the
+decoupling FIFO, the two `common/butterfly_net` routing networks, the service state, the grants and
+the writeback.
 
 Every module here fully qualifies package references in its port list and aliases them via
 `localparam` in the body: **no import statement in any form survives the yosys default frontend**
@@ -608,10 +629,22 @@ dispatch in, FIFO occupancy out (§4.3 gate), SMEM port + ownership (§5.7 / row
 Constants package for the shared-memory scratchpad (spec §5.7). Geometry (`SIZE_WORDS` 8192,
 `ADDR_W` 15, `BANKS` 32, `BANK_DEPTH` 256 = one M10K, `BANK_ROW_W` 8, `BANK_SEL_W` 5,
 `BANK_ROW_BITS` 1024, `WORD_IDX_W` 30, `OOB_BYTES` 32768), the SIMT-path widths (`LANES` 32,
-`LANE_W`/`WARP_W`/`DEST_W`, `FIFO_DEPTH` 4 = `shared_mem_fifo_depth`), and `smem_fifo_entry_t` --
+`LANE_W`/`WARP_W`/`DEST_W`, `FIFO_DEPTH` 4 = `shared_mem_fifo_depth`), `smem_fifo_entry_t` --
 one complete warp instruction for the decoupling FIFO (`warp`, `dest`, `is_load`, `active_mask`, and
 all `LANES` lane addresses and store words), mapped field-for-field onto the sim's `AddrGenFIFOEntry`
-plus its `TraceEvent`.
+plus its `TraceEvent` -- and the fixed-mapping routing types.
+
+- **The routing record.** `smem_route_verdict_t` (21 b) is the detector's raw answer:
+  `fast_load`, `fast_store`, the `NET_STAGES`-wide network `mode` and `value`, and the
+  `shared_row` / `shared_oob` a row-uniform access reads. `smem_route_ctrl_t` (20 b,
+  `ROUTE_CTRL_W`) is the queued form, with the access's direction already applied to the two fast
+  bits; one FIFO slot is `FIFO_REC_W = ROUTE_CTRL_W + FIFO_ENTRY_W` = 2,109 b. The EXTERNAL push
+  port stays an `smem_fifo_entry_t` -- the verdict is computed inside the scratchpad, at the queue's
+  input, so the widened record is private to it.
+- **The write network's record**, `{valid, row[7:0], data[31:0]}` = `WREC_W` 41 b with
+  `WREC_VALID_BIT` on top (`butterfly_net`'s merge key). Carrying the row alongside the data is what
+  lets a fast store span several bank rows: each bank takes its write-port row from the record
+  delivered to it.
 
 - **The package layer is a forest, not a graph.** `SIZE_WORDS`/`ADDR_W`/`BANKS` also exist in
   `tensor_pkg` (the frozen streamer port list speaks in them) and are **restated** here rather than
@@ -621,10 +654,10 @@ plus its `TraceEvent`.
   and the composition top that instantiates tensor and scratchpad units together is where a
   mechanical equality check belongs. Same empirical-subset rule as the import ban
   (`rtl_coding_standard.md` § Packages).
-- **Lane addresses are carried full width** (32 b) rather than pre-decoded to a bank row: the
-  bank-conflict election is defined on the full word index, so an out-of-range lane still contributes
-  its word to its bank and to the cycle count. Range handling and low-bit masking are use-time rules
-  (spec §5.7's clamp-tolerant no-fault path), not representation.
+- **Lane addresses are carried full width** (32 b) rather than pre-decoded to a bank row: both
+  routing decisions are defined on the full word index, so an out-of-range lane still contributes its
+  word to the routability verdict and to the distinct-word count. Range handling and low-bit masking
+  are use-time rules (spec §5.7's clamp-tolerant no-fault path), not representation.
 - A file-wide `UNUSEDPARAM` waiver covers the fact that each top lints against a different subset of
   the constants (`tensor_pkg` carries the same waiver).
 
@@ -632,9 +665,14 @@ plus its `TraceEvent`.
 
 The scratchpad's storage (spec §5.7): 32 independent `prim_ram_sdp` banks, 256 x 32 b each, at
 `OUTPUT_REG = 0`. **Pure structure** -- no logic, no state, no reset port -- so contract rule 2's
-storage sits in one auditable spot. Address-agnostic by design: it takes a per-bank row index and a
-per-bank enable, never a byte address, because the word/bank decode and the range check belong to the
+storage sits in one auditable spot. Address-agnostic by design: it takes row indices and per-bank
+enables, never a byte address, because the word/bank decode and the range check belong to the
 requester. Ports are flat vectors (bank *b* owns `[b*W +: W]`), the subset forbidding unpacked ports.
+
+- **The read side takes ONE shared row, the write side a row per bank.** The asymmetry is the
+  datapath's: every reader presents one row (the streamer reads a whole bank row, a fast SIMT load is
+  row-uniform by its fast-path condition, a slow load enables the single elected bank), while a fast
+  SIMT store spans rows and each bank takes its row from the record the write network delivered.
 
 - **Read contract / hold semantics** (header sections of those names): a read accepted at an edge
   presents its word one cycle later; a cycle with `rd_en` low updates nothing, so `rd_data_q` holds
@@ -652,108 +690,154 @@ requester. Ports are flat vectors (bank *b* owns `[b*W +: W]`), the subset forbi
   equality is exactly this module's claim: one block per bank at 100% fill, no width-pairing and no
   same-control packing across banks. Submitted, unharvested -- `SYNTH-PENDING`.
 
-### `core/smem_conflict_drain.sv`
+### `core/smem_route_detect.sv`
 
-One step of the bank-conflict election (spec §5.7), purely combinational: given the residual lane
-mask, every lane's word index and every lane's out-of-range bit, it names the lanes retiring this
-cycle (`serve`) and the per-bank routing that retires them (`bank_sel`, `bank_row`, `bank_oob`). The
-consumer holds the state -- it registers `residual <= residual & ~serve` once per cycle -- so one
-instance drains one step per clock.
+The fixed-mapping routability detector (spec §5.7), purely combinational: given a warp access's
+active mask and its 32 lane word indices, it decides whether the lane->bank mapping is realizable by
+the butterfly networks in ONE bank cycle, and emits the controls that realize it
+(`smem_route_verdict_t`). It is instantiated at the decoupling FIFO's INPUT, so its cone is a
+push-to-flop path and never sits in the bank-access path; it is a separate module so it can migrate
+to the real AGU stage when one exists.
 
-- **The step, as a relation over lane pairs** (header section of that name). The lane words are
-  constant for the whole access, so the relations between lanes are constant too: the cell builds two
-  strictly lower-triangular 1-bit matrices -- `sb[i][j]` (same bank, a 5-bit compare) and `eq[i][j]`
-  (same word, written as `sb` AND the 25 bits above the bank field, which makes "equal words are
-  necessarily in the same bank" structural) -- and everything downstream is 1-bit logic.
-  `leader[i]` = residual with no lower-indexed residual lane in its bank; `serve[i]` = leader, or
-  residual with some **lower-indexed** leader carrying its word. Looking only downward is complete
-  because a merged lane's leader is the lowest-indexed residual lane of its bank and an equal word
-  forces an equal bank. Lowest-index leadership is a property of the formula, not of a sweep order,
-  and it is what the sim picks -- so the per-step masks agree, not merely their totals.
-- **No word is ever muxed by an elected index.** Selecting a bank's elected word and re-comparing
-  every lane against it is the same election, and it is what made this cell 24,276 ALUT in the failed
-  P11 fit (30-bit 34:1 muxes at ~660 LEs each). The `eq` matrix's 496 comparators are the only
-  word-width logic left; `bank_sel`, `bank_row` (8 bits) and `bank_oob` (1 bit) are AND-ORs over the
-  per-bank one-hot leader vector.
-- **`bank_oob` replaces the old `bank_word` output**, and `lane_oob` comes in from the consumer. The
-  range rule belongs to `smem_unit`, which owns the scratchpad's address geometry; this cell only
-  routes the bit onto the leader's bank, so no 30-bit word crosses the boundary to be re-checked.
-  `bank_lane` is gone with no replacement -- it never had a consumer.
-- **Cycle equality** (header section of that name): iterating the residual empties it in exactly
-  max-over-banks(distinct merged words per bank) steps -- the definition of the bank-conflict degree
-  that spec §5.7's occupancy `shared_mem_bram_latency_cycles + bank_conflict_degree` charges.
-- **Out-of-range lanes participate** in the election unchecked, which is what keeps the step count
-  bit-exact against the sim; suppressing the access is the consumer's job, done from `bank_oob`.
-  Inactive lanes are excluded by never entering `residual`.
-- Sim mirror: `bank_conflict_degree()` (`sim/src/timing/shared_memory_unit.cpp`) -- the single source
-  of truth for the count; one evaluation of this module is one iteration of its residual loop.
-- **Fit:** no standalone probe -- P11 (`rtl-smem`) pins it transitively. The first P11 fit **failed
-  on area** (42,701 / 41,910 ALM) and named this cell as half the cause, which is what motivated the
-  pairwise reformulation; a refit is owed. `SYNTH-PENDING`.
+- **The family, per bit.** Writing `t(l) = bank(l) ^ l` for the XOR control a lane would need, bit
+  *k* is realizable iff, over the ACTIVE lanes, every `t(l)` agrees on bit *k* (an XOR stage carries
+  them all) or every `bank(l)` does (a force stage). Routable = no bit disagrees on BOTH. Each
+  disagreement is a two-sided OR over the lane column -- two 32-input reductions per bit, no pairwise
+  compare anywhere. **XOR is preferred where both families work** (`mode[k]` is set only where `t`
+  disagrees), which is what makes a bijective mapping route with no force stages.
+- **The two directions are not symmetric.** A LOAD also needs one shared bank row, compared over the
+  FULL 25 bits above the bank field (the out-of-scratchpad bits included, so an access straddling the
+  scratchpad's end is not mistaken for row-uniform). A STORE is fast iff the mapping is all-XOR
+  bijective (rows free, carried per lane by the write network) OR row-uniform. Both arms are degree 1
+  by construction; a force-bit mapping with per-lane rows takes the word-serial path whether or not
+  its degree is 1 -- the narrowing that keeps a collision-group row compare out of this cone.
+- **The control values are AND-ORs, not muxes.** Where a fast verdict holds the active lanes agree on
+  whichever field the control comes from, so "the agreed value" is "1 iff some active lane has the
+  bit set" -- one reduction per bit, no leader selection. Where the verdict does not hold the values
+  are don't-care, which is what makes that legal.
+- Sim mirror: `smem_fixed_mapping_fast_path()` (`sim/src/timing/shared_memory_unit.cpp`) -- the
+  single source of truth for the verdict, which must agree bit for bit because the sim charges the
+  occupancy the RTL then takes.
+- **Fit:** no standalone probe -- P13 pins it transitively. The detector cone is one of the three
+  named timing suspects there.
+
+### `core/smem_serial_drain.sv`
+
+One step of the word-serial drain (spec §5.7), purely combinational: given the residual lane mask,
+every lane's word index and every lane's out-of-range bit, it names the ONE distinct word this cycle
+serves (`leader_bank`, `leader_row`, `leader_oob`), the lanes it retires (`serve`) and the store
+winner among them (`winner`). The consumer holds the state -- it registers
+`residual <= residual & ~serve` once per cycle -- so an access drains in exactly its distinct-word
+count of cycles.
+
+- **The step is a leader election over WORDS, not banks.** The leader is the lowest-indexed residual
+  lane (a priority encode over the mask alone); its 30-bit word is selected by AND-ORing the word
+  columns against the leader one-hot (30 one-bit reductions, never a 30-bit 32:1 mux); `serve` is
+  every residual lane carrying that word -- the broadcast merge, free on a load because the read
+  network runs in duplicate mode; `winner` is the highest-indexed served lane, spec §5.7's
+  duplicate-store winner (the functional model's ascending lane sweep).
+- **There is deliberately no per-bank parallel service.** One distinct word per cycle is what makes
+  the slow path the fast datapath run serially: one shared read row, one bank enabled, one write
+  record routed. Serving several banks at once would need per-bank rows and per-bank selects back --
+  the structure this datapath exists without.
+- **Out-of-range lanes participate** unchecked, which is what keeps the step count bit-exact against
+  the sim; suppressing the access is the consumer's job, done from `leader_oob`. Inactive lanes are
+  excluded by never entering `residual`.
+- Sim mirror: `smem_distinct_word_count()` (`sim/src/timing/shared_memory_unit.cpp`) -- the single
+  source of truth for the count; one evaluation of this module is one iteration of its lowest-holder
+  rule.
+- **Fit:** no standalone probe -- P13 pins it transitively; `residual_q -> serve -> residual_q` is
+  the loop that must close in one cycle.
 
 ### `core/smem_unit.sv`
 
 The SM-facing scratchpad (spec §5.7). It owns the storage (one `smem_bank_array`), the SIMT
-decoupling FIFO (one `rtl/common/fifo_reg` at 4 x 2,089 b), the drain that turns one queued warp
-access into a sequence of bank cycles (one `smem_conflict_drain` step cell plus the residual/capture
-state that iterates it), the two port-grant pop gates, and the loser-holds writeback buffer. Four
-edges: the SIMT push, the writeback, the tensor streamer's read port (the exact flip of
-`tensor_stage`'s frozen scratchpad group), and the copy engine's write port.
+decoupling FIFO (one `rtl/common/fifo_reg` at 4 x 2,109 b), the routability detector at that queue's
+input, the two `common/butterfly_net` instances that route one queued access to the banks, the
+word-serial drain that serializes an access the networks cannot route in one cycle, the two
+port-grant pop gates, and the loser-holds writeback buffer. Four edges: the SIMT push, the writeback,
+the tensor streamer's read port (the exact flip of `tensor_stage`'s frozen scratchpad group), and the
+copy engine's write port.
 
 - **The only unit in the tree with no `stall` port.** Spec §5.7's exemption from the global
-  writeback-stall freeze (§4.7; `timing_discipline.md` rows 16 and 20) is structural here: the drain,
-  the FIFO pops and the x0-drop accounting advance every cycle, freeze safety is a producer-side
-  obligation on all three input edges, and the internal `fifo_reg` is tied `stall = 0`. The header
-  names the hazard the exemption prevents -- a stall gate over the unit's own state while the FIFO
-  commit stays ungated silently loses an entry -- so the exemption is not "fixed" by a later reader.
-- **The schedule** (header section of that name), for a pop at `t` and degree `d`: elections at
-  `t+1 .. t+d`, capture one cycle behind each at `t+2 .. t+d+1`, `busy_q` high across
-  `t+1 .. t+d+1` (= `shared_mem_bram_latency_cycles + d`), and `wb_valid_q` first readable at
-  `t+d+2` -- the cycle the sim's `current_has_result()` first reads true, derived in the header from
-  the sim's `Reg` semantics rather than restated. The **1-cycle BRAM latency is structural**: the
-  capture stage *is* that cycle, so a different latency needs another stage, not a parameter.
-- **The capture stage is where RTL does work the sim does not.** The sim's degree helper computes a
-  count and moves no data; here each election's per-bank routing is registered for one cycle and the
-  returned words are routed into per-lane result slots. Broadcast lanes read their own bank (same
-  word implies same bank), an out-of-range lane's slot is forced to zero, and the pop clears all 32
-  slots so an inactive lane reads zero -- what the functional model puts in `trace.results`.
-- **One crossbar, two directions** (header section of that name). Loads route 32 bank words out to
-  32 lanes; stores route 32 lane words in to 32 banks. Both are the same 32-output 32:1 32-bit
-  permutation network, so the unit builds **one**, with `pend_is_load_q` as the direction select --
-  input, select and output all switch together. The two uses cannot overlap in time because
-  `pend_is_load_q` changes only on a pop edge and `fifo_pop` requires `!busy_q`, which covers the
-  whole window from the pop to the last capture: a store's last election is at `t+d` and the
-  successor's first capture no earlier than `t+d+4`. Two separate networks (load capture + store
-  scatter) were ~27 K of the failed P11 fit's ALUTs; one is ~11 K. A `LANES == BANKS` elaboration
-  guard (the missing-module static-assert idiom, as in `tensor_smem_cluster`) is what holds the
-  sharing legal.
+  writeback-stall freeze (§4.7; `timing_discipline.md` rows 16 and 20) is structural here: the
+  service path, the FIFO pops and the x0-drop accounting advance every cycle, freeze safety is a
+  producer-side obligation on all three input edges, and the internal `fifo_reg` is tied
+  `stall = 0`. The header names the hazard the exemption prevents -- a stall gate over the unit's own
+  state while the FIFO commit stays ungated silently loses an entry -- so the exemption is not
+  "fixed" by a later reader.
+- **Fast and slow are one schedule with a different step count.** `n = fast ? 1 : W`, `fast` being
+  the queued verdict's direction-selected bit and `W` the distinct-word count the drain realizes. The
+  two paths share the residual mask: a fast access serves its whole residual in one cycle
+  (`serve = residual_q`), a slow one serves the drain's elected word (`serve = drain_serve`), and
+  everything downstream -- the capture mask, the residual update, the last-step verdict -- reads that
+  one mask.
+- **The schedule** (header section of that name), for a pop at `t`: service cycles at `t+1 .. t+n`,
+  capture one cycle behind each at `t+2 .. t+n+1`, `busy_q` high across `t+1 .. t+n+1` (=
+  `shared_mem_bram_latency_cycles + n`), and `wb_valid_q` first readable at `t+n+2` -- the cycle the
+  sim's `current_has_result()` first reads true, derived in the header from the sim's `Reg` semantics
+  rather than restated. The **1-cycle BRAM latency is structural**: the capture stage *is* that
+  cycle, so a different latency needs another stage, not a parameter.
+- **The verdict rides the queued record, never the bank-access path.** `smem_route_detect` sits on
+  the push side; `smem_unit` applies the entry's direction to the detector's two fast bits and pushes
+  `{ctrl, entry}` into the FIFO. The controls are then constants for the access's whole occupancy.
+- **The read side is one shared row plus enables.** A fast load reads its verdict row on every bank
+  and un-permutes through the read network with the access's own controls (which deliver `bank(l)`'s
+  word to lane *l*); a slow load enables the elected bank alone and runs the network in **duplicate**
+  mode from the registered `cap_bank_q`, broadcasting that bank's word to all 32 lanes -- the free
+  merge that retires every same-word lane at once. An out-of-range word enables nothing and the
+  lane's slot is forced to zero; the pop clears all 32 slots, so an inactive lane reads zero, which
+  is what the functional model puts in `trace.results`.
+- **The write side is one record per lane.** `{valid, row, data}`, with `valid` clearing an inactive,
+  unserved or out-of-range lane -- that clearing IS the store drop, and no separate suppression
+  exists. A fast store uses the access's own controls, so rows differ per lane and each bank takes
+  its record's row; a slow store runs all-XOR with `value = winner ^ elected bank`, the `s = l ^ b`
+  routing that lands the winning lane's record on the elected bank, with the enable narrowed to that
+  bank (all-XOR routes every other bank a record too, and those must not write).
+- **The duplicate-word `SHST` winner is the network's.** The spec is silent; the functional model
+  applies a warp's stores in ascending lane order, so the last lane standing wins.
+  `butterfly_net`'s merge stages pick their HI source and run low position bit first, which delivers
+  exactly that lane -- no separate election, no 32:1 data mux. See that module's stage-order note.
+- **Two networks, one direction each**, rather than one shared bidirectional network: the payloads
+  differ in width (32 b vs 41 b) and in merge semantics (the write side collapses duplicates and
+  picks a winner, the read side duplicates one word onto many lanes). Only one is live for a SIMT
+  access -- `pend_is_load_q` is fixed for its whole occupancy. A `LANES == BANKS` elaboration guard
+  (the missing-module static-assert idiom, as in `tensor_smem_cluster`) holds the square-network
+  assumption.
+- **`ENG_WRITE_CLIENT` (default 1) selects the copy engine's write path.** At 1 the engine is a
+  CLIENT of the write network: it presents per-source-slot records and its own controls, which enter
+  through a 2:1 input mux, and every bank write in the unit is then a delivered record -- one
+  delivery structure for fast, slow and engine writes alike. At 0 it drives the bank write ports
+  directly through the existing 2:1 port mux and the network stays SIMT-only. BOTH port groups are
+  declared whatever the parameter says; the unused one carries an `UNUSEDSIGNAL` waiver naming the
+  parameter. Exclusivity with a draining `SHST` is the grant protocol's either way -- an input
+  contract, not an arbiter.
 - **Ownership is held by the requesters, not here.** The unit exposes the two committed port-busy
   predicates (`strm_port_busy_q` = an in-flight load *including a drained result still held for the
-  arbiter*; `eng_wr_port_busy_q` = a store mid-drain) and consumes each requester's committed grant
+  arbiter*; `eng_wr_port_busy_q` = a store mid-service) and consumes each requester's committed grant
   ORed with its COMBINATIONAL acquire wire, which is what closes the one-cycle acquisition race. Both
   bank port muxes are 2:1 selects on the external enable -- their two sources are exclusive **by
   protocol**, an SVA obligation rather than priority logic.
-- **`eng_wr_en` is not re-gated on `eng_owned_q`.** The engine writes only under its committed grant
-  (spec §5.7) and its edge arrives already gated; re-gating would add a term to the write-enable path
-  without changing any legal behavior, so the requirement is an input contract, not logic.
-- **Duplicate-word `SHST` winner:** the highest-indexed merged lane. The spec is silent; the
-  functional model applies a warp's stores in ascending lane order
-  (`functional_model.cpp`'s lane sweep), so the last lane standing wins. `hi_lane[b]` -- an ascending
-  sweep over **1-bit** terms, a priority encode rather than a data mux -- names that lane, and it is
-  the crossbar's store-direction select.
+- **The engine's write enable is not re-gated on `eng_owned_q`.** The engine writes only under its
+  committed grant (spec §5.7) and its edge arrives already gated; re-gating would add a term to the
+  write-enable path without changing any legal behavior, so the requirement is an input contract, not
+  logic.
 - **`store_path_quiescent_q`** is the §5.7 BARRIER-release visibility obligation the sim cannot model
   (its functional model applies stores at issue). Deliberately conservative -- any queued entry counts
   as not-quiescent, because the in-order FIFO can hide stores behind a blocked load head. The AND into
   the barrier release belongs to the future scheduler.
 - Sim mirror: `SharedMemoryUnit` (`sim/.../timing/shared_memory_unit.{h,cpp}`) plus the cross-stage
   `shared_mem_fifo_` it pops -- `timing_discipline.md` rows 20, 21(a) and 25.
-- **Fit:** P11 (`synth_probe_smem` -- `rtl-smem`) **FAILED ON AREA 2026-08-01** at 42,701 / 41,910
-  ALM (102%) -- the storage was free (32 M10K, 0 DSP, rule 2 held) and the SIMT datapath is what did
-  not fit: 24,276 ALUT in the drain cell's word muxes and ~27.4 K in the unit's two crossbars. Both
-  were reformulated (the two bullets above); the redesigned estimate is ~20 K ALUT, unconfirmed.
-  Refit owed -- `SYNTH-PENDING`. The probe asserts 32 M10K (the bank array, one block per bank) /
-  0 DSP / setup slack >= 0; a count above 32 would mean the 4 x 2,089 b decoupling FIFO was inferred
-  into block RAM (rule 2). See `fpga_resource_budget.md` for the full P11 reading.
+- **Ladder: L0 + SMOKE ONLY.** The datapath is a prototype pending its fit result, so `tb/smem_unit/`
+  carries one vector per path and the schedule, and the adversarial rungs -- SVA, mutation gates,
+  lockstep, SIMT-face replay -- are rebuilt against the fit-confirmed shape. Logged in `UNTESTED.md`.
+- **Fit:** P11 (`synth_probe_smem` -- `rtl-smem`) **FAILED 2026-08-01** on the predecessor datapath:
+  the full-width single-cycle scatter measured 42,701 / 41,910 ALM (102%) and the relation-matrix
+  redesign placed at 27.1 K ALM (65%) but was UNROUTABLE. The storage was free in both
+  (32 M10K, 0 DSP, rule 2 held). This datapath is the successor; P13a (`ENG_WRITE_CLIENT = 0`) and
+  P13b (`= 1`) are its GO/NO-GO gate, and `synth_probe_smem` forwards the parameter so one probe top
+  serves both. `SYNTH-PENDING`. See `fpga_resource_budget.md` for the estimate and the open
+  `m10k == 32` question the shared read address raises.
 
 ### `core/tensor_smem_cluster.sv`
 
@@ -788,6 +872,10 @@ the tree's cluster ladder.
 - **TB-driven edges** (header section `WHAT REMAINS TB-DRIVEN`): the SIMT push, the writeback take,
   the engine write, and `store_path_quiescent_q`. `smem_unit`'s input contracts carry up unguarded;
   the streamer's two clauses of that list are *discharged* here rather than assumed.
+- **The engine edge is the write-network CLIENT shape** (`eng_cl_en` / `eng_cl_rec` /
+  `eng_cl_mode` / `eng_cl_value`): the node instantiates `smem_unit` with `ENG_WRITE_CLIENT = 1` and
+  re-exports that group, tying the dedicated group off. `eng_owned_q` / `eng_acquire` /
+  `eng_wr_port_busy_q` are unchanged.
 - Sim mirror: `TensorUnit` + `FunctionalTensorMemory` + `SharedMemoryUnit` and the cross-stage
   `shared_mem_fifo_`.
 - **Ladder:** L0 (`rtl_lint_tensor_smem_cluster`, `rtl_yosys_smoke_tensor_smem_cluster`), L1
@@ -822,12 +910,14 @@ synthesis file list.
 | `tensor_stage_sva` / `_bind` | the whole SMEM-facing behavior re-derived from the admit stream alone; **`p_fill_read_addr`** -- the pinned fill read order |
 | `tensor_seq_sva` / `_bind` | invariants rather than equalities: run shape, take-once, and the **grant obligation** (a TMEMLD is never taken without the committed grant -- `tensor_stage` carries the mirror as an assumption) |
 | `tensor_drain_sva` / `_bind` | run shape and abutment, the **fold never aliases onto a live row**, and the two-logical-cycle lead of the §4.3 status |
-| `smem_unit_sva` / `_bind` | the only pair that reaches **internal** signals (`busy_q`, `residual_q`, `fifo_pop`, `drain_rd_en`/`drain_wr_en`, `pend_word_q`) -- deliberately, because two of its obligations are about structure the boundary does not expose: **port-mux exclusivity** (the header's "exclusive by protocol, not by priority logic" claim, stated both on the internal enables and at the port boundary) and the drain's **termination** (`p_residual_monotone` / `p_residual_strict` plus a 34-cycle occupancy bound -- without them a broken election hangs rather than answers wrongly). Also no-loss/no-dup as a pop <-> access bijection, loser-holds stability, and the no-fault path re-derived **per lane** by an unsigned compare against `SIZE_WORDS` where the unit tests the field split |
-| `smem_conflict_drain_sva` / `_bind` | the only **clockless** pair in the tree -- the unit is a pure combinational function, so every obligation is an *immediate* assertion rather than a concurrent property, and the bind carries no clock. Leader election is re-derived by a **descending overwriting sweep** (the structural opposite of the unit's ascending first-write-wins form); the load-bearing clauses are `p_progress` (a non-empty residual always retires someone -- without it a broken election hangs rather than answers wrongly) and `p_one_word_per_bank` / `p_merge_complete`, the two halves of the broadcast-merge rule |
 
 Naming convention: `a_*` are **assumptions** on the driver (the legality preconditions the unit
 headers declare unguarded), `p_*` are the unit's **obligations**, `c_*` are reachability **covers**
 (meaningful under a formal engine; Verilator collects them only under `--coverage`).
+
+The scratchpad contributes **no pair at present**: its predecessor's two files were retired with the
+datapath they described, and the successor's properties are authored against the fit-confirmed shape
+(see `core/smem_unit.sv`'s ladder note and `UNTESTED.md`).
 
 **Status: bound under Verilator, not formally proven.** These properties run as runtime checks inside
 the L1 TB builds (`--assert`). No SymbiYosys run has been executed; property runs are a tier-2
@@ -846,6 +936,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | File | Purpose |
 |------|---------|
 | `tb/fifo_common/fifo_tb_common.h` | The shared scenario suite for both FIFOs, templated on the Verilated model class so one suite runs against either -- itself part of the contract under test. The reference is the contract restated as a plain queue (no skid, no bus, no register file); the two 1-cycle latency clauses are encoded in the order of operations in `step()`, so **the model IS the latency check**. Every cycle also checks that no registered output moved before the edge, and the harness *refuses* to drive an illegal push/pop. |
+| `tb/smem_common/smem_tb_common.h` | The shared helpers for the scratchpad TB family (`butterfly_net`, `smem_route_detect`, `smem_serial_drain`, `smem_unit`): the flat-vector `get_field`/`set_field` port convention, `smem_routed_bank()` restating the butterfly control encoding once (source/lane position, per-stage `{mode, value}` controls, in over 5 stages by default), and `SmemTbRng`, the deterministic LCG-plus-xorshift-multiply PRNG the random sweeps share (per-suite seeds, so the sweeps still explore different corners). |
 | `tb/tensor_cmd_fe/expect_tb_failure.sh` | The mutation gate's assertion wrapper: requires both a nonzero exit AND a Catch2 assertion report. A filter matching no test is itself a failure. Reused by every mutation-gated unit. |
 | `tb/mutant_drift_guard.py` | The mutation gate's *staleness* wrapper: collapses a `mutants/*_mut.sv` copy's `ifdef MUT_*` constructs to their `else` arms, normalizes the module name, and diffs against `core/<unit>.sv`. Refuses any conditional it cannot collapse -- a construct the guard cannot read is a construct that could hide drift. Registered as `rtl_mutant_drift_<unit>`, one per mutation-gated unit. |
 
@@ -866,16 +957,19 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/tensor_seq/` | `tensor_seq_model.h`, `tb_..._common.h`, `tb_..._echo.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_seq_mut.sv` | the contract restated in **absolute cycle numbers** rather than the unit's two countdowns. `tb_tensor_seq_echo.h` stands in for `tensor_stage`'s read-out, answering the DUT's own index port with a slot/row-keyed pattern. |
 | `tb/tensor_drain/` | `tensor_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/tensor_drain_mut.sv` | the contract restated as an **absolute-cycle event map** built the moment a descriptor is seen |
 | `tb/smem_bank_array/` | `tb_smem_bank_array.cpp` | the `prim_ram_sdp` contract carried up through the port flattening: power-up zeros over all 8192 words, the 1-cycle read checked in **both** directions (nothing at the port before the edge, the row there after exactly one), sustained one-read-per-cycle throughput alongside a full-rate write stream, the `rd_en`-low hold across writes to the very row held, and bank/row independence under one-hot enables and per-bank row ports. Same-row RDW is **deliberately not valued** -- only that the write landed |
-| `tb/smem_unit/` | `tb_smem_unit_common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/smem_unit_mut.sv` | spec §5.7's occupancy restated as a **countdown** (`shared_mem_bram_latency_cycles + d`, decremented once per cycle -- the shape `SharedMemoryUnit::evaluate()` uses) over a **mirror scratchpad**, structurally unlike the unit's residual mask and capture stage. Every output is compared against it every cycle; the directed scenarios add absolute cycle arithmetic on top, and a degree sweep walks d = 1..32 in both directions. `smem_conflict_drain_model.h` is reused verbatim as the degree oracle and gated against `gpu_sim::bank_conflict_degree()`. Read-during-write is **never valued** -- the model carries per-bank / per-lane KNOWN flags and the harness skips the comparison wherever the undefined corner was reached, counting it for reachability instead. The harness also refuses to drive an illegal stimulus (push while full, take while invalid, acquire against a busy port, write outside the grant, zero active mask) |
+| `tb/butterfly_net/` | `tb_butterfly_net.cpp` | the module's stage semantics restated as arithmetic over positions -- XOR permutation, forced duplication, and the merge winner as a set operation (the group of a destination, its highest-indexed VALID member). Both parameterizations are Verilated into the one binary (32 b duplicating, 41 b merging), because the semantics differ by parameter. The load-bearing vector is the **two-forced-bit** case with valid sources at forced-bit patterns 01 and 10: hi-first steering under a high-bit-first stage order would deliver the 01 side, so that one vector separates the shipped convention from its mirror image |
+| `tb/smem_route_detect/` | `tb_smem_route_detect.cpp` | two independent references. `gpu_sim::smem_fixed_mapping_fast_path()` is linked in and asked the same question about the same addresses -- they must agree bit for bit, because the sim charges the occupancy the RTL then takes -- and the named idiom vectors (identity, XOR swizzle, broadcast, segmented broadcast, rotation, row straddle, force-bit multi-row, partial mask) state what the answer OUGHT to be from the pattern alone, so a shared mistake is still visible. Every fast verdict is additionally **replayed through the network rule**: a detector that answered "fast" with wrong controls would pass a verdict-only test and corrupt every access |
+| `tb/smem_serial_drain/` | `tb_smem_serial_drain.cpp` | the object under test is an **iteration** -- seed the residual, apply `residual &= ~serve`, count -- gated against `gpu_sim::smem_distinct_word_count()`. Each step's own contract is checked at every step: serve a non-empty subset of the residual, the leader the lowest residual lane, serve exactly the residual lanes carrying the leader's word, the routing fields the leader's, and the winner the highest served lane |
+| `tb/smem_unit/` | `tb_smem_unit.cpp` | **SMOKE only** (see `core/smem_unit.sv`'s ladder note): one vector per path -- a fast row load, a fast bijective two-row store, a force-bit multi-row slow store, a slow broadcast load, an x0 drop, and a routed engine client write -- each checked on values against a mirror applying the functional rule (ascending lane order, out-of-range lanes dropped, inactive lanes zero) AND on the schedule, `busy` across `t+1 .. t+n+1` with the result first readable at `t+n+2`, `n` stated by the scenario rather than read from the DUT |
 | `tb/tensor_smem_cluster/` | `tb_tensor_smem_cluster.cpp` | the **composition**, not either half -- every scenario is a claim that is false of one unit alone. The read-port grant excluding a SIMT load (each side asserted one direction of it at unit scope; only here are both wires present, and a standing per-cycle invariant requires a held grant and an in-flight load never to coexist); a busy port deferring the acquisition by **exactly** its own window; operands arriving out of real banks (a tile checked against `execute_tmma_tile` / `FunctionalTensorMemory` through the replay generator, a TMEMLD burst against `generated_tmemld_row`); and the two bank ports running concurrently -- a SHST drain and an engine row write each landing inside a held stream grant without disturbing the fill. The delay measurements are **differential**: the same op runs once against a free scratchpad and once behind a hand-placed busy window, and both the acquisition and the completion must move by the window's length -- so no absolute-cycle model is needed and a composition that ignored the busy predicate fails with a delta of zero. RDW is avoided **by construction** (every concurrent write targets a bank row the fill does not read) rather than valued |
-| `tb/smem_conflict_drain/` | `smem_conflict_drain_model.h`, `tb_..._common.h`, `tb_....cpp`, `tb_..._mutant.cpp`, `mutants/smem_conflict_drain_mut.sv` | spec §5.7 restated **twice over**: the operational residual-mask loop (which also yields the per-step serve masks and routing a count cannot check) and the declarative degree (max distinct words per bank), which share no code. The TB links the simulator and gates both against `gpu_sim::bank_conflict_degree()` as a third, independent count. `smem_conflict_drain_model.h` is deliberately free of Verilator and gpu_sim so the shared-memory unit's own TB can reuse it |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
 behavior**; the mutants' shared discipline is stated identically in every `*_mut.sv` header (one
 clause broken per mutation, a module name that differs from the real unit's, never in a synthesis or
 lint file list, and a body that is character-for-character the unit's outside the mutation points --
 the claim `rtl_mutant_drift_<unit>` enforces). Mutation counts: `tensor_cmd_fe` 5, `tensor_stage` 13,
-`tensor_seq` 14, `tensor_drain` 12, `smem_conflict_drain` 4, `smem_unit` 11.
+`tensor_seq` 14, `tensor_drain` 12. The scratchpad units carry no mutation set at present -- their
+smoke suites are the prototype-phase gate, and the mutation arms return with the ladder rebuild.
 
 **A known L1 gap in the mutation set:** `tensor_seq`'s `start_gap` output has no L1 observer -- the
 seq TB neither samples it nor models it -- and `tensor_stage`'s emulated sequencer asserts its
@@ -899,7 +993,7 @@ with cycle and signal.
 | `tb_replay_selftest.cpp` | Directed checks of the harness itself, ahead of any workload replay: the swizzle against `isa::tensor_tile_row_addr()`, the schema against the committed golden dump and deliberately malformed variants, the time base against hand-worked stall patterns. |
 | `replay_tensor_{array,mem,cmd_fe,stage,seq,drain}.cpp` | One replay per unit; each header states exactly which boundary signals are **driven** and which are **observed**, and where each number comes from. |
 | `replay_tensor_cluster.cpp` | The same corpus driven at the cluster's **outer edges only** -- every internal handoff the six unit rounds supplied as stimulus is now the cluster's own. |
-| `replay_tensor_smem_cluster.cpp` | The same corpus again at the **composed** node, where the streamer edge is closed inside the DUT. Three things change. (1) **The harness no longer synthesizes the scratchpad**: it preloads all 256 bank rows with the seeded pattern through the copy-engine write edge and the read stream is then checked *through the data* -- a fill that read the wrong row, or a cycle early, reaches the array with different bytes and the final TMEM image stops matching the oracle. (2) **`smem_port_busy_q` is produced, not driven**: the capture's busy-delayed acquisitions are reproduced by real SIMT loads whose spec §5.7 occupancy is placed to cover the recorded delay exactly and end on the cycle before the recorded acquire. (3) **The freeze asymmetry becomes observable** -- the tensor half freezes on the capture's STALL stream while the injected accesses run on real cycles straight through, so every scratchpad-side expectation is stated in real cycles. Fixtures with no recorded delay get *probe* accesses placed in spans the capture records no read-port activity in, each straddling a frozen cycle, so the SIMT edge is never dead. |
+| `replay_tensor_smem_cluster.cpp` | The same corpus again at the **composed** node, where the streamer edge is closed inside the DUT. Three things change. (1) **The harness no longer synthesizes the scratchpad**: it preloads all 256 bank rows with the seeded pattern through the copy-engine write-network client edge (identity-routed records) and the read stream is then checked *through the data* -- a fill that read the wrong row, or a cycle early, reaches the array with different bytes and the final TMEM image stops matching the oracle. (2) **`smem_port_busy_q` is produced, not driven**: the capture's busy-delayed acquisitions are reproduced by real SIMT loads whose spec §5.7 occupancy is placed to cover the recorded delay exactly and end on the cycle before the recorded acquire. (3) **The freeze asymmetry becomes observable** -- the tensor half freezes on the capture's STALL stream while the injected accesses run on real cycles straight through, so every scratchpad-side expectation is stated in real cycles. Fixtures with no recorded delay get *probe* accesses placed in spans the capture records no read-port activity in, each straddling a frozen cycle, so the SIMT edge is never dead. |
 | `tensor_smem_cluster_probe.vlt` | Verilator config making three handshake-only signals of the closed streamer edge (`smem_acquire`, `smem_owned_q`, `smem_port_busy_q`) readable **in the harness build alone** -- no edit to `rtl/core/`, nothing changed in the synthesized design. Needed because those three have no data-path shadow, so a replay that could not see them would stop checking the capture's ACQUIRE/RELEASE records at exactly the node where the handshake first becomes real. `smem_rd_en`/`smem_rd_addr` are deliberately **not** probed: the read stream *does* have a data-path shadow, and a whitebox probe there would replace an end-to-end check with a weaker one. Shared with the composed L1 suite. |
 | `expect_divergence.sh` | The mutation gate's wrapper: requires both a nonzero exit AND a `DIVERGENCE` line. |
 | `CMakeLists.txt` | Builds `rtl_replay_support`, the eight replay executables, the three capture fixtures, and the replay + mutation tests. |
@@ -931,8 +1025,10 @@ stimulus, and compares every declared output every cycle.
 | `lockstep_storms.h` / `.cpp` | The constrained-random generators. **Each storm owns a piece of legality** and re-checks what it emitted before handing it over. Every storm is seeded and consumes only its own engine, so seed + iteration count names a run exactly. The stall storm's separate "schedule-event" density knob is what turns *schedule jitter x stall coincidence* from a hope into a guarantee. |
 | `lockstep_tensor_{array,mem,cmd_fe,stage,seq,drain}.cpp` | One per unit. Each reuses the same contract model its L1 suite uses -- one statement of the contract, checked from two directions -- except `tensor_array` (a cycle-stepped state machine restating the boundary contract) and `tensor_mem` (`FunctionalTensorMemory` wrapped in a presented-write timing model). `tensor_drain` carries a **second** reference for the §4.3 status alone: a port of the sim's own `accumulate_read_parity()` predicate. |
 | `lockstep_tensor_cluster.cpp` | The reference is **the sim's `TensorUnit` object itself**, stepped one logical cycle at a time -- only possible at cluster scope, because no sub-unit boundary has a counterpart in it. Adds directed schedule probes that measure four absolute-cycle invariants from the spec's constants alone (a lockstep against the sim cannot pin them: both sides could be wrong the same way). |
-| `lockstep_smem_unit.cpp` | The reference is **the sim's `SharedMemoryUnit` object itself**, and its two grant partners are the sim's **real `TensorUnit` and `CopyEngine`** (with a `FixedLatencyMemory` behind the engine), wired as the sim's own arbitration fixture wires them. Those back-pointers are what the unit's two pop gates READ, and a null one never blocks -- so invented grant trains would drive a blocking DUT against a non-blocking reference; producing them from the units that own the requester half is also what makes the one-cycle acquire race reachable. Three unit-specific consequences: the stall storm **never freezes** (smem_unit has no `stall` port, and the harness's frozen-cycle rule -- every registered output must hold -- is the exact negation of the exemption under test), so one real cycle is one logical cycle and a **producer-freeze window** (no push / enable / arrival; `wb_take` still legal) stands in for a global stall; the DUT is wrapped in a small adapter carrying an unconnected `stall` field; and the data axis is compared against a **mirror scratchpad** with per-lane / per-bank KNOWN masks, since the timing model moves no bytes and read-during-write is undefined. Adds 18 directed occupancy probe arms measuring `bram_latency + d`, `wb_valid_q` first visible at `t+d+2`, and the successor's pop, against spec §5.7's constants with the sim's own countdown confirming each. |
-| `CMakeLists.txt` | Builds `rtl_lockstep_support` and one executable per (unit, x-mode). Tier-1 iteration counts are per-unit (a 256-PE grid, a 64-slice RAM and a 32-bank scratchpad differ by orders of magnitude in per-iteration cost) and all scale by the `RTL_LOCKSTEP_SCALE` cache variable, so a nightly sweep cranks the same binaries. |
+| `CMakeLists.txt` | Builds `rtl_lockstep_support` and one executable per (unit, x-mode). Tier-1 iteration counts are per-unit (a 256-PE grid and a 64-slice RAM differ by orders of magnitude in per-iteration cost) and all scale by the `RTL_LOCKSTEP_SCALE` cache variable, so a nightly sweep cranks the same binaries. |
+
+The scratchpad has **no lockstep round at present**: its datapath is being rebuilt against a
+fit-confirmed shape, and its L3 rung is rebuilt with it (`core/smem_unit.sv`'s ladder note).
 
 Bound SVA is deliberately **absent** from lockstep builds: the mutation gate drives the DUT
 off-contract on purpose, and a bound assumption would abort instead of letting the comparator report.
@@ -949,10 +1045,7 @@ Assumption policing stays L1's job.
 Comparator self-checks (`ref-shift`, `ref-value`, `dut-input-drop`, `freeze-skew`) run for every unit
 and for the cluster. The cluster's are scoped to one named scenario (`mixed/dense-stall`) because
 `expect_divergence.sh` cannot tell one `DIVERGENCE` line from another -- a gate whose run also
-contained an independently diverging arm would report a catch it did not earn. `smem_unit`'s are
-scoped the same way (`mixed/all-live`) and run **three** arms, not four: `freeze-skew` is absent by
-construction rather than by omission, since a unit with no `stall` port never has a frozen cycle to
-skew, and the executable rejects the flag rather than passing a gate it did not run.
+contained an independently diverging arm would report a catch it did not earn.
 
 ---
 
@@ -993,7 +1086,8 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P8 | `synth_probe_tensor_cmd_fe` -- `rtl-tensor-cmd-fe` | harvested 2026-07-31: 2 M10K / 0 DSP, 293 ALM / 557 regs, **+0.734 ns**; packed struct on a port accepted |
 | P9 | `synth_probe_tensor_stage` -- `rtl-tensor-stage` | harvested 2026-07-31 (third fit): 0 M10K / 0 DSP, 4,598 ALM / 10,191 regs, **+0.067 ns -- thin**, re-check at cluster |
 | P10 | `synth_probe_tensor_cluster` -- `rtl-tensor-cluster` | **not yet submitted (`SYNTH-PENDING`)**. Resources pinned as equalities (54 M10K = 52 + 2, 112 DSP) because every part has been fit alone -- any other number means storage was inferred behind the design's back. **Timing is the question**: the sequencer -> stage combinational index leg, measured for the first time, and P9's thin margin under cluster placement pressure |
-| P11 | `synth_probe_smem` -- `rtl-smem` | **submitted, unharvested (`SYNTH-PENDING`)**. `smem/expected.json`: M10K == 32, DSP == 0, fitter Successful, setup slack >= 0. Does the 32-bank scratchpad land in exactly one M10K per bank at 100% fill? *Fewer* would mean the fitter packed same-control slices (the TMEM 64 -> 52 mechanism), which the banks' independent addresses and enables should forbid; *more* means the 4 x 2,089 b decoupling FIFO left the flops for block RAM (a rule-2 violation, and ~53 blocks of it). **Timing question**: the drain cell, which the budget names the scratchpad's timing-risk blob -- the election loop (`residual_q` -> serve -> `residual_q`), the 32-bank store-data crossbar, and the 32-lane result gather. Informational `registers` expect ~13.7 K |
+| P11 | `synth_probe_smem` -- `rtl-smem` | **FAILED, and the datapath it measured is retired.** The full-width single-cycle scatter came back at 42,701 / 41,910 ALM (102%, unplaceable) and the relation-matrix redesign placed at 27.1 K ALM (65%) but was UNROUTABLE at placement effort 2. Storage was free in both (32 M10K, 0 DSP). Its successor is the fixed-mapping datapath, gated by P13 |
+| P13a / P13b | `synth_probe_smem` -- one run per `ENG_WRITE_CLIENT` value | **not yet submitted.** The successor scratchpad's GO/NO-GO gate; the probe top forwards the parameter, so P13a is `-GENG_WRITE_CLIENT=0` (dedicated engine write ports) and P13b `=1` (the engine as a write-network client), and the delta prices the consolidation. `smem/expected.json`: DSP == 0, fitter Successful, setup slack >= 0, ALM against the ~6-8 K estimate; **`m10k == 32` must be re-argued** -- the read side now shares one row address across all 32 banks, which is the same-control shape that packed TMEM from 64 blocks to 52, so a count BELOW 32 is a finding and a budget change rather than a failure. A count ABOVE 32 is still a rule-2 violation (the 4 x 2,109 b decoupling FIFO inferred into block RAM). **Timing questions**: the detector cone at the FIFO input, the `residual_q -> serve -> residual_q` step loop, and the two butterflies' select fan-out -- the last being P11's failure mode |
 | P12 | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | **submitted, unharvested (`SYNTH-PENDING`)**. Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 1,024-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces

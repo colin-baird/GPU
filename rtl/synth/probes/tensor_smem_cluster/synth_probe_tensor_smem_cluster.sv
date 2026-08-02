@@ -53,9 +53,9 @@
 //
 // Secondary questions the same fit answers: the ALM total for the composed
 // node (the budget ledger's row is a sum-of-parts prediction until this
-// lands), and whether smem_unit's own three candidate paths — the election
-// loop, the store-data crossbar, the result gather (see the P11 probe's
-// header) — survive placement next to the array.
+// lands), and whether smem_unit's own three candidate paths — the detector
+// cone, the word-serial step loop, the two butterflies' select fan-out (see
+// the scratchpad probe's header) — survive placement next to the array.
 //
 // ---------------------------------------------------------------------
 // HARNESS SHAPE — P10's, extended over the scratchpad's three TB-driven edges.
@@ -64,7 +64,7 @@
 //     The exceptions are single flop-to-flop gates, each the structural
 //     obligation a real driver carries: disp_valid_q qualified by the DUT's
 //     own full_q (§4.3's occupancy gate), fifo_push by fifo_full_q, wb_take by
-//     wb_valid_q, eng_acquire by eng_wr_port_busy_q and eng_wr_en by the
+//     wb_valid_q, eng_acquire by eng_wr_port_busy_q and eng_cl_en by the
 //     harness's own grant register (driving it outside the grant window would
 //     silently preempt an in-flight SIMT store drain).
 //   - `stall` ESPECIALLY is a flop output, and this is not a formality. It is
@@ -80,10 +80,10 @@
 //     be all distinct bits or the read mux would collapse. Here it comes out
 //     of the real banks, which the harness keeps loaded through the
 //     copy-engine write edge from the same shift register — so the
-//     distinctness requirement moves to eng_wr_data, and the fill path is
-//     measured through the M10K rather than around it.
+//     distinctness requirement moves to the engine's write-network records,
+//     and the fill path is measured through the M10K rather than around it.
 //   - The SIMT entry's 2,089 bits are likewise all distinct: the lane
-//     addresses ARE the bank-conflict election. active_mask is forced non-zero
+//     addresses ARE the routing decision. active_mask is forced non-zero
 //     by ORing lane 0's bit — one gate on one bit, discharging the §2.6 input
 //     contract the scratchpad carries unguarded.
 //   - The DUT's COMBINATIONAL outputs get a per-bit CAPTURE stage: one flop
@@ -121,12 +121,13 @@ module synth_probe_tensor_smem_cluster (
     localparam int LANES     = smem_pkg::LANES;                      // 32
     localparam int BANKS     = smem_pkg::BANKS;                      // 32
     localparam int WORD_W    = smem_pkg::WORD_W;                     // 32
-    localparam int ADDR_W    = smem_pkg::ADDR_W;                     // 15
     localparam int WARP_W    = smem_pkg::WARP_W;                     // 3
     localparam int DEST_W    = smem_pkg::DEST_W;                     // 5
-    localparam int ROW_BITS  = smem_pkg::BANK_ROW_BITS;              // 1024
     localparam int FIFO_W    = smem_pkg::FIFO_ENTRY_W;               // 2089
     localparam int FSIZE_W   = $clog2(smem_pkg::FIFO_DEPTH + 1);     // 3
+    localparam int SEL_W     = smem_pkg::BANK_SEL_W;                 // 5
+    localparam int WREC_W    = smem_pkg::WREC_W;                     // 41
+    localparam int CL_REC_W  = BANKS * WREC_W;                       // 1312
 
     // Bit position of active_mask inside smem_fifo_entry_t: the two
     // LANES x WORD_W payload fields (lane_addr, st_data) sit below it.
@@ -178,8 +179,9 @@ module synth_probe_tensor_smem_cluster (
     logic               eng_wr_req_q;
     logic               eng_acq_req_q;
     logic               eng_rel_q;
-    logic [ADDR_W-1:0]  eng_addr_q;
-    logic [BANKS-1:0]   eng_mask_q;
+    logic [CL_REC_W-1:0] eng_rec_q;
+    logic [SEL_W-1:0]    eng_mode_q;
+    logic [SEL_W-1:0]    eng_value_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -193,8 +195,9 @@ module synth_probe_tensor_smem_cluster (
             eng_acq_req_q <= 1'b0;
             eng_rel_q     <= 1'b0;
             rd_row_q      <= '0;
-            eng_addr_q    <= '0;
-            eng_mask_q    <= '0;
+            eng_rec_q     <= '0;
+            eng_mode_q    <= '0;
+            eng_value_q   <= '0;
         end else begin
             disp_req_q    <= ctrl_q[0];
             rd_valid_q    <= ctrl_q[1] && data_q[3];
@@ -209,8 +212,9 @@ module synth_probe_tensor_smem_cluster (
             eng_acq_req_q <= ctrl_q[7] && data_q[13];
             eng_rel_q     <= ctrl_q[7] && data_q[17] && data_q[19];
             rd_row_q      <= data_q[CMD_W +: TROW_W];
-            eng_addr_q    <= data_q[ROW_BITS +: ADDR_W];
-            eng_mask_q    <= data_q[ROW_BITS+ADDR_W +: BANKS];
+            eng_rec_q     <= data_q[CL_REC_W-1:0];
+            eng_mode_q    <= data_q[CL_REC_W +: SEL_W];
+            eng_value_q   <= data_q[CL_REC_W+SEL_W +: SEL_W];
         end
     end
 
@@ -237,7 +241,7 @@ module synth_probe_tensor_smem_cluster (
     logic [DEST_W-1:0]       wb_dest_q;
     logic [LANES*WORD_W-1:0] wb_data_q;
     logic                    wb_take;
-    logic                    eng_wr_en;
+    logic                    eng_cl_en;
     logic                    eng_owned_q;
     logic                    eng_acquire;
     logic                    eng_wr_port_busy_q;
@@ -248,7 +252,7 @@ module synth_probe_tensor_smem_cluster (
     assign fifo_push    = push_req_q   && !fifo_full_q;
     assign wb_take      = wb_take_en_q && wb_valid_q;
     assign eng_acquire  = eng_acq_req_q && !eng_wr_port_busy_q;
-    assign eng_wr_en    = eng_wr_req_q  && eng_owned_q;
+    assign eng_cl_en    = eng_wr_req_q  && eng_owned_q;
 
     // The copy engine's grant register — the requester side of §5.7's write
     // handshake, which lives outside the scratchpad. The streamer's twin is
@@ -298,10 +302,10 @@ module synth_probe_tensor_smem_cluster (
         .wb_dest_q             (wb_dest_q),
         .wb_data_q             (wb_data_q),
         .wb_take               (wb_take),
-        .eng_wr_en             (eng_wr_en),
-        .eng_wr_addr           (eng_addr_q),
-        .eng_wr_mask           (eng_mask_q),
-        .eng_wr_data           (data_q[ROW_BITS-1:0]),
+        .eng_cl_en             (eng_cl_en),
+        .eng_cl_rec            (eng_rec_q),
+        .eng_cl_mode           (eng_mode_q),
+        .eng_cl_value          (eng_value_q),
         .eng_owned_q           (eng_owned_q),
         .eng_acquire           (eng_acquire),
         .eng_wr_port_busy_q    (eng_wr_port_busy_q),

@@ -27,8 +27,10 @@ ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/smem_pkg.sv" \
          "${RTL_DIR}/prim/prim_ram_sdp.sv" \
          "${RTL_DIR}/common/fifo_reg.sv" \
+         "${RTL_DIR}/common/butterfly_net.sv" \
          "${RTL_DIR}/core/smem_bank_array.sv" \
-         "${RTL_DIR}/core/smem_conflict_drain.sv" \
+         "${RTL_DIR}/core/smem_route_detect.sv" \
+         "${RTL_DIR}/core/smem_serial_drain.sv" \
          "${RTL_DIR}/core/smem_unit.sv" \
          "${RTL_DIR}/synth/probes/smem/synth_probe_smem.sv" \
          "${RTL_DIR}/synth/probes/smem/setup.tcl" \

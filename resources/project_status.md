@@ -122,31 +122,36 @@ replay expectations, with captures consumed verbatim and all comparison shims
 mechanical gate `rtl_mutant_drift_<unit>` (`rtl/tb/mutant_drift_guard.py`) pinning mutant copies
 against future drift.
 
-**The SMEM scratchpad cluster is landed through L0–L3** (2026-08-01): `smem_pkg` +
-`smem_bank_array` (32 × `prim_ram_sdp` 32b×256 `OUTPUT_REG=0` — the §5.7 banked store),
-`smem_conflict_drain` (the combinational one-step residual election, equivalence-gated against the
-sim's `bank_conflict_degree()`), `smem_unit` (SIMT FIFO + drain FSM + both port-grant gates +
-loser-holds writeback + `store_path_quiescent_q`; deliberately **no stall port** — the §5.7
-freeze exemption made structural), and `tensor_smem_cluster` (tensor cluster + real banks, the
-streamer handshake closed internally with an elaboration-time package-geometry guard). Ladder
-state: L1 directed TBs + SVA + mutation gates (4 + 11 arms, all caught); L2 = the composed
-cluster replaying the full existing tensor boundary corpus with the scratchpad REAL — banks
-preloaded through the engine write edge, read correctness carried by the byte-exact TMEM image,
-and the attention fixture's 8 busy-delayed acquisitions reproduced through the real SIMT load
-path; L3 = lockstep vs the sim's `SharedMemoryUnit` with real `TensorUnit`/`CopyEngine` grant
-partners, zero divergences over 1.06 M logical cycles/arm. The `^rtl_` sweep stands at
-**278/278**. Zero new divergence-register entries — the drain schedule is cycle-identical to the
-sim at every degree 1–32.
+**The SMEM scratchpad cluster is the fixed-mapping successor datapath, at prototype scope**
+(2026-08-01): `smem_pkg` + `smem_bank_array` (32 × `prim_ram_sdp` 32b×256 `OUTPUT_REG=0`, read
+side now ONE shared row address + per-bank enables), `smem_route_detect` (the per-bit XOR/force
+routability detector at the FIFO input; verdict bits ride the queued record), a read butterfly
+and a 41-bit-record write butterfly (`rtl/common/butterfly_net`, merge stages valid-steered,
+low-bit-first stage order = the §5.7 highest-merged-lane store winner), `smem_serial_drain` (the
+word-serial slow path: one distinct word per cycle with broadcast merge), and `smem_unit`
+(occupancy `bram_latency + (fast ? 1 : distinct_word_count)`; SIMT FIFO + both port-grant gates
++ loser-holds writeback + `store_path_quiescent_q` + the no-stall freeze exemption all carried
+over; copy-engine write path behind `ENG_WRITE_CLIENT` — 1 = client of the shared write network,
+the preferred form, 0 = dedicated bank-order ports). The frozen fast predicate is the sim's
+`smem_fixed_mapping_fast_path()`: routable per-bit family, loads row-uniform, stores
+bijective-or-row-uniform (the faithful degree-1 store check is deliberately excluded — its
+collision-group row compare synthesized ~5× the detector's logic at twice the depth for a shape
+worth ≤0.1% on the GPT-2 chains). Verification is deliberately **L0 + smoke only** (lint clean
+across both `ENG_WRITE_CLIENT` values and both `--x-assign` modes; directed smokes for the three
+new modules gated against the sim's predicate/count helpers by random sweep; the prior
+L1–L3 collateral for the retired datapath is deleted, and the full ladder is rebuilt against
+fit-confirmed RTL) — the agreed prototype-first sequencing: fit gate first, then the §5.7
+rewrite, sim realignment and ladder rebuild. **Spec §5.7 still states the degree-based
+serialization; the divergence is deliberate and tracked in `UNTESTED.md`.**
 
 Scope notes standing from the SMEM bring-up: the single-port fallback
 (`shared_mem_dual_port=false`) is **out of RTL scope** (no parameter, no logic — sim-only, as the
 spec's A/B knob); `shared_mem_bram_latency_cycles` is likewise sim-only as a knob — the RTL
-realizes the default of 1 **structurally** (the drain's capture stage is that cycle; a different
+realizes the default of 1 **structurally** (the capture stage is that cycle; a different
 latency is another pipeline stage, not a parameter); **SIMT-face L2 replay is deferred to LD/ST bring-up** (the boundary trace
-carries no SHLD/SHST stream and no producer RTL exists — the face is covered by L1 directed + L3
-lockstep until then); the duplicate-word SHST winner (highest-index merged lane, from the
-functional model's ascending lane sweep) is sim-defined behavior the spec does not state — a
-§5.7 clarification is owed.
+carries no SHLD/SHST stream and no producer RTL exists); the duplicate-word SHST winner
+(highest-index merged lane, from the functional model's ascending lane sweep) is sim-defined
+behavior the spec does not state — the §5.7 clarification lands with the post-fit rewrite.
 
 **L4 verdict — the single-cycle SIMT scatter datapath is FIT-REFUTED on the 5CSEBA6.** P11 ran
 twice: the full-width form measured 42,701/41,910 ALM (102%, unplaceable — 24.3 K ALUTs of
@@ -158,9 +163,9 @@ effort 2 with aggressive routability (peak regional interconnect 78%). Reports:
 non-viable at SM level (tensor 15.6 K + scatter datapath 27 K + the unbuilt SIMT side vs 41.9 K
 ALM). What places cleanly: the banks, the grants/FIFO/schedule FSM, and everything the tensor
 fill / engine row-write paths use — the refuted element is exactly the arbitrary single-cycle
-lane↔bank permutation. Successor direction under discussion: fixed bank→slot mapping for
-full-width accesses + multicycle SIMT scatters; P12 (composed-cluster fit) is on hold behind
-that decision.
+lane↔bank permutation. The successor — fixed bank→slot mapping with word-serial slow-path
+scatters (`project-plans/surely-routing-swallow.md`) — is prototyped above and awaits its P13
+fit gate; P12 (composed-cluster fit) stays on hold behind it.
 
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:

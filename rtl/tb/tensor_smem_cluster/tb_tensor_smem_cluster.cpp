@@ -28,7 +28,7 @@
 //     about a driver that did not exist yet.
 //
 // THE REFERENCE IS THE SPEC AND THE FUNCTIONAL ORACLE, never the RTL: cycle
-// relationships are derived from spec §5.7's occupancy (1 + d, the result first
+// relationships are derived from spec §5.7's occupancy (1 + n, the result first
 // readable one cycle past it, the port held until the take) and §4.6.1's grant
 // rules, and every value is checked against gpu_sim's own execute_tmma_tile /
 // FunctionalTensorMemory through the address-keyed generator the L2 replays
@@ -80,15 +80,35 @@ constexpr int kLanes = 32;
 constexpr int kBanks = 32;
 constexpr uint32_t kRows = 256;            // shared_mem_size_words / banks
 constexpr uint32_t kRowBytes = 128;        // one bank row
-constexpr int kRowLsb = 7;                 // byte address bits [14:7]
 constexpr int kEntryWords = 66;            // ceil(2089 / 32)
+constexpr int kRecW = 41;                  // {valid, row[7:0], data[31:0]}
+constexpr int kRecRowLsb = 32;
+constexpr int kRecValidBit = 40;
 constexpr int kTmemCols = 32;
 constexpr uint32_t kTmemRows = 512;
 constexpr unsigned kDim = gpu_sim::TENSOR_ARRAY_DIM;
 
-// spec §5.7's shared_mem_bram_latency_cycles: an access of degree d occupies
-// the unit for 1 + d cycles.
+// spec §5.7's shared_mem_bram_latency_cycles: an access occupies the unit for
+// 1 + n cycles, n being 1 for a routable access and its distinct-word count
+// otherwise.
 constexpr int kBramLatency = 1;
+
+// The flat-vector convention: element `index` owns bits [index*width +: width]
+// of the port, and Verilator hands anything wider than 64 bits over as an
+// array of 32-bit words.
+void set_field(uint32_t* words, int lo, int width, uint32_t value) {
+    const uint32_t mask = width >= 32 ? 0xFFFFFFFFu : ((1u << width) - 1u);
+    value &= mask;
+    const int word = lo / 32;
+    const int offset = lo % 32;
+    words[word] = (words[word] & ~(mask << offset)) | (value << offset);
+    if (offset + width > 32) {
+        const int carried = offset + width - 32;
+        const uint32_t hi_mask = (1u << carried) - 1u;
+        words[word + 1] =
+            (words[word + 1] & ~hi_mask) | ((value >> (32 - offset)) & hi_mask);
+    }
+}
 
 // tensor_mem's TMEMRD grant-to-data depth (spec §7.1).
 constexpr int kRdLatency = 2;
@@ -157,9 +177,11 @@ Access row_access(bool is_load, uint32_t row, uint32_t dest, bool store_seed) {
     return a;
 }
 
-// An access of EXACTLY degree d: d active lanes carrying d distinct words that
-// all map to one bank, so that bank must serve them one per step. Lanes beyond
-// d are inactive, which spec §2.6 excludes from the residual entirely.
+// An access of EXACTLY d service cycles: d active lanes carrying d distinct
+// words that all map to one bank. The mapping is routable (every lane shares a
+// bank, so every bit forces) but not row-uniform, so it takes the word-serial
+// path and retires one distinct word per cycle. Lanes beyond d are inactive,
+// which spec §2.6 excludes from the residual entirely.
 Access degree_access(bool is_load, uint32_t d, uint32_t bank, uint32_t dest) {
     Access a;
     a.is_load = is_load;
@@ -277,10 +299,10 @@ public:
         dut.fifo_push = 0;
         for (int i = 0; i < kEntryWords; i++) dut.fifo_entry[i] = 0;
         dut.wb_take = 0;
-        dut.eng_wr_en = 0;
-        dut.eng_wr_addr = 0;
-        dut.eng_wr_mask = 0;
-        for (int b = 0; b < kBanks; b++) dut.eng_wr_data[b] = 0;
+        dut.eng_cl_en = 0;
+        for (int i = 0; i < 41; i++) dut.eng_cl_rec[i] = 0;
+        dut.eng_cl_mode = 0;
+        dut.eng_cl_value = 0;
         dut.eng_owned_q = 0;
         dut.eng_acquire = 0;
     }
@@ -326,16 +348,23 @@ public:
         idle(1);
     }
 
-    // One engine row write under a committed grant the caller already holds.
+    // One engine row write under a committed grant the caller already holds,
+    // through the scratchpad's write-network client edge: one record per
+    // source slot, identity-routed (all-XOR with a zero value vector), so slot
+    // b lands in bank b.
     template <typename Fn>
     void write_row(uint32_t row, Fn word_of) {
         idle_inputs();
         dut.eng_owned_q = 1;
-        dut.eng_wr_en = 1;
-        dut.eng_wr_mask = 0xFFFFFFFFu;
-        dut.eng_wr_addr = static_cast<uint16_t>(row << kRowLsb);
+        dut.eng_cl_en = 1;
+        dut.eng_cl_mode = 0;
+        dut.eng_cl_value = 0;
         for (int b = 0; b < kBanks; b++) {
-            dut.eng_wr_data[b] = word_of(row * kBanks + static_cast<uint32_t>(b));
+            const int base = b * kRecW;
+            set_field(&dut.eng_cl_rec[0], base, 32,
+                      word_of(row * kBanks + static_cast<uint32_t>(b)));
+            set_field(&dut.eng_cl_rec[0], base + kRecRowLsb, 8, row);
+            set_field(&dut.eng_cl_rec[0], base + kRecValidBit, 1, 1u);
         }
         step();
     }

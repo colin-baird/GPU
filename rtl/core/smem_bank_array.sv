@@ -5,16 +5,24 @@
 // spot and every addressing, arbitration and clamp decision stays with the
 // units above it.
 //
-// The module is address-agnostic on purpose: it takes a per-bank row index and
-// a per-bank enable, never a byte address. The word/bank decode
+// The module is address-agnostic on purpose: it takes a row index and a
+// per-bank enable, never a byte address. The word/bank decode
 // (bank = (byte_addr >> 2) & (BANKS-1), row = the word bits above the bank
 // field) belongs to the requester, which is also the only place that can know
 // whether an address is in range.
 //
+// THE READ SIDE TAKES ONE SHARED ROW, the write side a row per bank. That
+// asymmetry is the datapath's, not this module's: every reader presents one
+// row — the tensor streamer reads a whole bank row, a fast SIMT load is
+// row-uniform by its own fast-path condition, and a slow load enables the one
+// bank the word-serial step elected — while a fast SIMT store spans rows,
+// each bank taking its row from the record the write network delivered to it
+// (spec §5.7).
+//
 // PORT FLATTENING. Ports are flat vectors rather than unpacked arrays (the
 // synthesizable subset forbids unpacked ports): bank b owns bits
-// [b*W +: W] of each vector, for W = BANK_ROW_W on the row ports and WORD_W on
-// the data ports.
+// [b*W +: W] of each vector, for W = BANK_ROW_W on the write row port and
+// WORD_W on the data ports.
 //
 // ---------------------------------------------------------------------
 // READ CONTRACT (prim_ram_sdp at OUTPUT_REG = 0)
@@ -68,15 +76,17 @@ module smem_bank_array (
 
     // Read ports in (COMBINATIONAL forward: the synchronous-RAM address-port
     // shape — the banks capture enable and row at the end of this cycle and
-    // nothing else reads these wires).
+    // nothing else reads these wires). One row, broadcast to every enabled
+    // bank; the enables select which banks answer.
     input  logic [smem_pkg::BANKS-1:0]                       rd_en,
-    input  logic [smem_pkg::BANKS*smem_pkg::BANK_ROW_W-1:0]  rd_row,
+    input  logic [smem_pkg::BANK_ROW_W-1:0]                  rd_row,
 
     // Read data out (REGISTERED forward: the addressed word per bank, one
     // cycle after its accepted read; holds while rd_en is low).
     output logic [smem_pkg::BANKS*smem_pkg::WORD_W-1:0]      rd_data_q,
 
-    // Write ports in (COMBINATIONAL forward: same address-port shape).
+    // Write ports in (COMBINATIONAL forward: same address-port shape, with a
+    // row PER BANK — see the header's read/write asymmetry note).
     input  logic [smem_pkg::BANKS-1:0]                       wr_en,
     input  logic [smem_pkg::BANKS*smem_pkg::BANK_ROW_W-1:0]  wr_row,
     input  logic [smem_pkg::BANKS*smem_pkg::WORD_W-1:0]      wr_data
@@ -102,7 +112,7 @@ module smem_bank_array (
             .waddr  (wr_row[gb*ROW_W +: ROW_W]),
             .wdata  (wr_data[gb*WORD_W +: WORD_W]),
             .ren    (rd_en[gb]),
-            .raddr  (rd_row[gb*ROW_W +: ROW_W]),
+            .raddr  (rd_row),
             .rdata_q(rd_data_q[gb*WORD_W +: WORD_W])
         );
     end

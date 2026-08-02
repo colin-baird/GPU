@@ -1,8 +1,14 @@
 // synth_probe_smem — standalone fit-assertion top for smem_unit at its default
 // shape (spec §5.7: 32 banks x 256 words x 32 b, a 4-entry SIMT decoupling
-// FIFO of 2,089-bit records). The DUT transitively pins smem_bank_array (the
-// 32 prim_ram_sdp wrappers) and smem_conflict_drain (the election cell), so
-// this one fit covers the whole scratchpad tree.
+// FIFO of 2,089-bit records plus their routing verdict). The DUT transitively
+// pins smem_bank_array (the 32 prim_ram_sdp wrappers), smem_route_detect, the
+// two butterfly_net instances and smem_serial_drain, so this one fit covers
+// the whole scratchpad tree.
+//
+// ENG_WRITE_CLIENT selects which engine write path is measured: 1 (default)
+// shares the write network with the copy engine, 0 gives the engine dedicated
+// bank write ports. The delta between the two runs is what prices the
+// consolidation.
 //
 // RESOURCES ARE THE FIRST QUESTION, and unusually so for a unit probe: this is
 // the tree's second storage unit and the first whose bank count the budget
@@ -10,12 +16,13 @@
 // per bank at 100% fill (256 x 32 b is prim_ram_sdp's pinned configuration,
 // P5). Two ways it could come back wrong, and they mean opposite things:
 //
-//   - FEWER than 32 would mean the fitter packed same-control slices across a
-//     block boundary, the mechanism that took TMEM from 64 to 52 (P6). It
-//     should NOT apply here: the banks carry independent addresses AND
-//     independent enables by construction — that independence is the whole
-//     point of a banked scratchpad — so a reduction would mean the addressing
-//     is less independent than the design believes.
+//   - FEWER than 32 is an OPEN QUESTION rather than a failure, and the reason
+//     it is open is the read side: all 32 banks now share ONE row address and
+//     differ only in their enables, which is exactly the same-control shape
+//     that let the fitter pack TMEM from 64 blocks into 52 (P6). If it packs
+//     here the count drops and the budget ledger's SMEM row changes; the write
+//     ports still carry a row per bank, which is what may keep it from
+//     applying at all. Either answer is a finding.
 //   - MORE than 32 is a rule-2 violation. The one structure that could produce
 //     it is the SIMT decoupling FIFO: 4 x 2,089 b, deliberately an
 //     rtl/common/fifo_reg (flops) rather than a fifo_ram, because 4 entries in
@@ -23,33 +30,30 @@
 //     memory for it anyway, the count lands near 85 rather than 32 and the
 //     ledger's SMEM row is wrong by a factor of nearly three.
 //
-// TIMING IS THE SECOND QUESTION, and the budget names the suspect: the drain
-// cell is the scratchpad's timing-risk blob. Three candidate paths, all inside
-// one election-to-election cycle:
+// TIMING IS THE SECOND QUESTION, and three candidate paths carry it:
 //
-//   1. THE ELECTION. smem_conflict_drain reads a 32-lane residual and 32
-//      30-bit word indices and produces, per bank, a serve mask and an elected
-//      row — an all-pairs word comparison feeding a per-bank leader selection.
-//      residual_q -> serve -> residual_q is the loop that must close.
-//   2. THE STORE-DATA CROSSBAR. 32 banks, each an ascending 32:1 sweep over
-//      the 32 lanes' 32-bit store words, qualified by serve and a bank-index
-//      compare. It is what implements "the highest merged lane wins", and it
-//      sits between the election's combinational output and the bank write
-//      port in the same cycle.
-//   3. THE RESULT GATHER. 32 lanes, each selecting one of 32 bank words with
-//      a variable index (lane_bank) and an out-of-range force-to-zero, written
-//      under the captured serve mask. This one is a cycle behind the election
-//      and starts at the bank array's registered output, so it is the least
-//      likely of the three — but it is the widest.
+//   1. THE DETECTOR CONE. smem_route_detect folds 32 lanes x 30 word bits into
+//      a fast verdict and 10 control bits. It sits at the FIFO's INPUT, so it
+//      is a push-to-flop path and never in the bank-access path — but it is
+//      the widest reduction in the unit.
+//   2. THE WORD-SERIAL STEP. smem_serial_drain broadcasts the leader's 30-bit
+//      word to 32 comparators and folds the result back into the residual:
+//      residual_q -> serve -> residual_q is the loop that must close in one
+//      cycle, and the write network's select values hang off the same step.
+//   3. THE TWO BUTTERFLIES' SELECT FAN-OUT. Ten control bits reach 32 x 5
+//      2:1 muxes on the read side and 32 x 5 on the (41-bit) write side. The
+//      levels are few; the fan-out is what to watch, and it is the named
+//      suspect the P11 routing failure makes worth watching.
 //
 // A miss on any of them costs a pipeline stage inside an occupancy the spec
-// fixes at shared_mem_bram_latency_cycles + d, which is a spec renegotiation
+// fixes at shared_mem_bram_latency_cycles + n, which is a spec renegotiation
 // rather than a local fix — so the answer is wanted before anything pins
 // against this unit's schedule.
 //
 // Secondary: the ALM total. The ledger predicts a ~5.7 K ALM FLOOR from
-// register count alone (~11.5 K FF at ~2 registers per ALM) before any of the
-// election or crossbar logic, and nothing has measured what the logic adds.
+// register count alone (~11.6 K FF, dominated by the 4 x 2,109 b decoupling
+// FIFO at ~2 registers per ALM) before the detector, the two butterflies and
+// the drain step, and nothing has measured what that logic adds.
 //
 // ---------------------------------------------------------------------
 // HARNESS SHAPE — the P9/P10 lessons, applied from the start.
@@ -76,9 +80,9 @@
 //     drain away; tying either low would remove the acquire race the pop gate
 //     exists to resolve.
 //   - THE STIMULUS MUST BE 2,089 DISTINCT BITS. The lane addresses ARE the
-//     election: a replicated or constant entry would collapse the all-pairs
-//     comparison, the store crossbar and the result gather all at once —
-//     every structure this probe exists to measure.
+//     routing decision: a replicated or constant entry would collapse the
+//     detector's folds, the word-serial step and both networks' payloads at
+//     once — every structure this probe exists to measure.
 //   - active_mask IS FORCED NON-ZERO by ORing lane 0's bit to 1 — one gate on
 //     one bit of the entry. The mask being non-zero is an unguarded input
 //     contract (§2.6): a zero mask leaves the residual empty, so no election
@@ -99,7 +103,11 @@
 // in expected.json, checked by ../common/parse_fit.py. Written to the
 // conservative multi-frontend subset (explicit widths, no apostrophe casts):
 // Quartus Lite is one of the consumers.
-module synth_probe_smem (
+module synth_probe_smem #(
+    // Forwarded to the DUT: 1 shares the write network with the copy engine,
+    // 0 gives the engine dedicated bank write ports.
+    parameter bit ENG_WRITE_CLIENT = 1'b1
+) (
     input  logic clk,
     input  logic rst_n,
     input  logic din,
@@ -115,6 +123,9 @@ module synth_probe_smem (
     localparam int ROW_BITS = smem_pkg::BANK_ROW_BITS;            // 1024
     localparam int FIFO_W   = smem_pkg::FIFO_ENTRY_W;             // 2089
     localparam int SIZE_W   = $clog2(smem_pkg::FIFO_DEPTH + 1);   // 3
+    localparam int SEL_W    = smem_pkg::BANK_SEL_W;               // 5
+    localparam int WREC_W   = smem_pkg::WREC_W;                   // 41
+    localparam int CL_REC_W = BANKS * WREC_W;                     // 1312
 
     // Bit position of active_mask inside smem_fifo_entry_t: the two
     // LANES x WORD_W payload fields (lane_addr, st_data) sit below it.
@@ -161,9 +172,12 @@ module synth_probe_smem (
     logic              eng_wr_req_q;
     logic              eng_acq_req_q;
     logic              eng_rel_q;
-    logic [ADDR_W-1:0] strm_addr_q;
-    logic [ADDR_W-1:0] eng_addr_q;
-    logic [BANKS-1:0]  eng_mask_q;
+    logic [ADDR_W-1:0]   strm_addr_q;
+    logic [ADDR_W-1:0]   eng_addr_q;
+    logic [BANKS-1:0]    eng_mask_q;
+    logic [CL_REC_W-1:0] eng_rec_q;
+    logic [SEL_W-1:0]    eng_mode_q;
+    logic [SEL_W-1:0]    eng_value_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -178,6 +192,9 @@ module synth_probe_smem (
             strm_addr_q    <= '0;
             eng_addr_q     <= '0;
             eng_mask_q     <= '0;
+            eng_rec_q      <= '0;
+            eng_mode_q     <= '0;
+            eng_value_q    <= '0;
         end else begin
             push_req_q     <= ctrl_q[0];
             wb_take_en_q   <= ctrl_q[1];
@@ -190,6 +207,9 @@ module synth_probe_smem (
             strm_addr_q    <= data_q[ROW_BITS +: ADDR_W];
             eng_addr_q     <= data_q[ROW_BITS+ADDR_W +: ADDR_W];
             eng_mask_q     <= data_q[ROW_BITS+2*ADDR_W +: BANKS];
+            eng_rec_q      <= data_q[CL_REC_W-1:0];
+            eng_mode_q     <= data_q[CL_REC_W +: SEL_W];
+            eng_value_q    <= data_q[CL_REC_W+SEL_W +: SEL_W];
         end
     end
 
@@ -208,6 +228,7 @@ module synth_probe_smem (
     logic                    strm_acquire;
     logic                    strm_port_busy_q;
     logic                    eng_wr_en;
+    logic                    eng_cl_en;
     logic                    eng_owned_q;
     logic                    eng_acquire;
     logic                    eng_wr_port_busy_q;
@@ -220,6 +241,7 @@ module synth_probe_smem (
     assign eng_acquire  = eng_acq_req_q  && !eng_wr_port_busy_q;
     assign strm_rd_en   = strm_rd_req_q && strm_owned_q;
     assign eng_wr_en    = eng_wr_req_q  && eng_owned_q;
+    assign eng_cl_en    = eng_wr_en;
 
     // The requester-side grant registers §5.7 puts on this side of each edge.
     always_ff @(posedge clk) begin
@@ -240,7 +262,9 @@ module synth_probe_smem (
         end
     end
 
-    smem_unit u_smem (
+    smem_unit #(
+        .ENG_WRITE_CLIENT(ENG_WRITE_CLIENT)
+    ) u_smem (
         .clk                   (clk),
         .rst_n                 (rst_n),
         .fifo_push             (fifo_push),
@@ -258,6 +282,10 @@ module synth_probe_smem (
         .strm_owned_q          (strm_owned_q),
         .strm_acquire          (strm_acquire),
         .strm_port_busy_q      (strm_port_busy_q),
+        .eng_cl_en             (eng_cl_en),
+        .eng_cl_rec            (eng_rec_q),
+        .eng_cl_mode           (eng_mode_q),
+        .eng_cl_value          (eng_value_q),
         .eng_wr_en             (eng_wr_en),
         .eng_wr_addr           (eng_addr_q),
         .eng_wr_mask           (eng_mask_q),

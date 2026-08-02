@@ -48,16 +48,39 @@
 //        trace/debug-only and are not read behaviorally.
 //
 // LANE ADDRESSES ARE CARRIED FULL WIDTH, all 32 bits, rather than pre-decoded
-// to a bank row. The bank-conflict election is defined on the full word index
-// (bank_conflict_degree(), sim timing/shared_memory_unit.cpp), so an
-// out-of-range lane still contributes its word to its bank and to the
-// resulting cycle count; narrowing the address to the in-range field would
-// alias distinct out-of-range words together and change the drain's length.
+// to a bank row. Both routing decisions are defined on the full word index
+// (smem_fixed_mapping_fast_path() and smem_distinct_word_count(), sim
+// timing/shared_memory_unit.cpp), so an out-of-range lane still contributes
+// its word to the routability verdict and to the distinct-word count that
+// sets a slow access's length; narrowing the address to the in-range field
+// would alias distinct out-of-range words together and change both.
 // Range and low-bit handling are USE-time rules, not representation: an
 // address >= OOB_BYTES performs no bank access (a load lane returns 0, a store
 // lane is dropped, spec §5.7's clamp-tolerant no-fault path), and the low two
 // bits are masked, which is what makes a misaligned SHLD/SHST map to its
 // containing word instead of faulting.
+//
+// ---------------------------------------------------------------------
+// THE FIXED BANK->SLOT ROUTING RECORD (spec §5.7)
+//
+// The scratchpad routes lanes to banks through two butterfly networks whose
+// per-stage controls are a 2-bit {mode, value} pair per bank-index bit. The
+// verdict below is what a detector computes from the 32 lane word indices
+// ONCE, at the FIFO input, and what then rides the queued record: the
+// fast-path decision plus the 10 control bits and the shared row a fast
+// access needs. It never sits in the bank-access path.
+//
+// smem_route_verdict_t is the detector's raw answer, carrying BOTH direction
+// verdicts because the detector does not read the access's direction;
+// smem_route_ctrl_t is what the queue carries, with the direction already
+// applied to select one of them.
+//
+// The write network's payload is one record per lane: the lane's store word,
+// the bank row it targets, and a valid bit. Carrying the row alongside the
+// data is what lets a fast store span several rows — each bank takes its
+// write-port row from the record delivered to it, so the network IS the
+// per-bank row delivery. The valid bit is the network's merge key (it must be
+// the record's TOP bit, WREC_VALID_BIT, which butterfly_net is told).
 //
 // UNUSEDPARAM waiver: this package serves several tops, each using a different
 // subset of its constants, so Verilator's per-top unused-parameter check fires
@@ -81,12 +104,17 @@ package smem_pkg;
     localparam int BANK_ROW_BITS = BANKS * WORD_W;         // 1024
 
     // Word index width: a 32-bit byte address minus the two masked low bits.
-    // The election compares words at this full width -- see the header.
+    // Routing decisions compare words at this full width -- see the header.
     localparam int WORD_IDX_W = WORD_W - 2;                // 30
 
     // First byte address outside the scratchpad. An access is in range iff
     // addr < OOB_BYTES, i.e. iff addr[WORD_W-1:ADDR_W] is zero.
     localparam int OOB_BYTES = SIZE_WORDS * 4;             // 32768
+    // The same rule as a word-index split: a word is in range iff its bits at
+    // and above WORD_IN_W are all zero. Every range check in the tree slices
+    // by these two, so the rule has one home.
+    localparam int WORD_IN_W  = ADDR_W - 2;                // 13
+    localparam int WORD_OOB_W = WORD_IDX_W - WORD_IN_W;    // 17
 
     // ---- SIMT path ----------------------------------------------------------
     localparam int LANES  = 32;             // WARP_SIZE (spec §2.6)
@@ -113,6 +141,51 @@ package smem_pkg;
     // a parameter position on every frontend.
     localparam int FIFO_ENTRY_W = WARP_W + DEST_W + 1 + LANES
                                 + LANES * WORD_W + LANES * WORD_W;  // 2089
+
+    // ---- fixed bank->slot routing (spec §5.7) -------------------------------
+    // One network stage per bank-index bit.
+    localparam int NET_STAGES = BANK_SEL_W;                // 5
+
+    // The write network's per-lane record, packed low to high: the store word,
+    // the bank row, then the valid bit on top.
+    localparam int WREC_DATA_LSB  = 0;
+    localparam int WREC_ROW_LSB   = WORD_W;                       // 32
+    localparam int WREC_VALID_BIT = WORD_W + BANK_ROW_W;          // 40
+    localparam int WREC_W         = WORD_W + BANK_ROW_W + 1;      // 41
+
+    // The detector's raw answer. mode[k] selects the stage-k control family
+    // (0 = XOR, 1 = force-to-constant) and value[k] is that family's operand;
+    // shared_row / shared_oob describe the one row a ROW-UNIFORM access reads.
+    // They are meaningful for every fast load and for a fast store's
+    // row-uniform arm; a fast store's bijective arm carries per-lane rows in
+    // the write records instead and never reads either field.
+    typedef struct packed {
+        logic                    fast_load;
+        logic                    fast_store;
+        logic [BANK_SEL_W-1:0]   mode;
+        logic [BANK_SEL_W-1:0]   value;
+        logic [BANK_ROW_W-1:0]   shared_row;
+        logic                    shared_oob;
+    } smem_route_verdict_t;
+
+    // The queued form: the same controls with the access's direction already
+    // applied to the two fast bits.
+    typedef struct packed {
+        logic                    fast;
+        logic [BANK_SEL_W-1:0]   mode;
+        logic [BANK_SEL_W-1:0]   value;
+        logic [BANK_ROW_W-1:0]   shared_row;
+        logic                    shared_oob;
+    } smem_route_ctrl_t;
+
+    localparam int ROUTE_CTRL_W = 1 + BANK_SEL_W + BANK_SEL_W
+                                + BANK_ROW_W + 1;              // 20
+
+    // What one FIFO slot holds: the routing controls above the entry. The
+    // EXTERNAL push port is still an smem_fifo_entry_t — the verdict is
+    // computed inside the scratchpad, at the queue's input, so the widened
+    // record is private to it.
+    localparam int FIFO_REC_W = ROUTE_CTRL_W + FIFO_ENTRY_W;   // 2109
 
 endpackage
 /* verilator lint_on UNUSEDPARAM */

@@ -1,214 +1,542 @@
-// tb_smem_unit — L1 verification of the SM-facing shared-memory scratchpad
-// (spec §5.7): the decoupling FIFO, the bank-conflict drain, the two port-grant
-// gates, the loser-holds writeback buffer, and the storage underneath them.
+// tb_smem_unit — SMOKE coverage for rtl/core/smem_unit.sv, the SM-facing
+// scratchpad (spec §5.7). The unit's fixed-mapping datapath is a prototype
+// pending its fit result, so this suite is deliberately narrow: one vector per
+// path, checked on values AND on the schedule. The adversarial ladder — SVA,
+// mutation gates, lockstep against the timing model, replay — is rebuilt
+// against the fit-confirmed shape.
 //
-// The reference is spec §5.7 plus the timing model's own schedule, restated in
-// tb_smem_unit_common.h as an OCCUPANCY COUNTDOWN over a mirror scratchpad —
-// structurally unlike the RTL's residual mask and capture stage, so a shared
-// off-by-one cannot be mirrored by the thing checking it. Every output is
-// compared against that model on every cycle; the directed scenarios add
-// absolute cycle arithmetic on top, which is what would catch the model itself
-// being wrong.
+// WHAT IS PINNED HERE.
 //
-// Built twice for the rule-5 X-discipline double-run. The writeback warp / dest
-// / data lines are sampled ONLY under wb_valid_q — the module's documented
-// qualification convention — because reading them unqualified would manufacture
-// a difference between --x-assign 0 and --x-assign unique that the unit never
-// promised to avoid.
+//   * THE SCHEDULE, as spec §5.7's occupancy plus the sim's placement of each
+//     observable edge inside it. For a pop at t and a service-cycle count n:
+//     the port-busy predicate reads high across t+1 .. t+n+1, a SHLD with
+//     dest != 0 first presents wb_valid_q at t+n+2 and HOLDS it until the take,
+//     and a SHST or an x0-destined SHLD frees the port at t+n+1 with no
+//     writeback ever. n is 1 for a fast access and the distinct-word count for
+//     a slow one — the cycle checks below are written against THAT, never
+//     against a conflict degree.
+//   * THE TWO SERVICE PATHS ON VALUES. A fast multi-row bijective store lands
+//     each lane's word in its own bank at its own row (the write network
+//     carries the row per record); a slow store drains one distinct word per
+//     cycle and merges same-word lanes onto the HIGHEST-indexed lane's data,
+//     the functional model's duplicate-store winner.
+//   * THE ENGINE'S WRITE-NETWORK CLIENT EDGE at the default parameter: engine
+//     records enter the same network the SIMT store uses, so a routed engine
+//     row must land exactly where its controls say.
+//
+// THE REFERENCE IS THE FUNCTIONAL RULE, not the RTL: the mirror below applies
+// a store in ASCENDING lane order (last write standing), drops out-of-range
+// lanes, and returns zero for an inactive or out-of-range load lane — which is
+// what the functional model does.
 #include "catch.hpp"
-
-#include "tb_smem_unit_common.h"
 
 #include "Vsmem_unit.h"
 #include "verilated.h"
 
-#include "gpu_sim/timing/shared_memory_unit.h"
-#include "gpu_sim/types.h"
+#include "smem_tb_common.h"
 
 #include <array>
 #include <cstdint>
-#include <memory>
+#include <map>
+#include <string>
 
 namespace {
 
-using namespace smem_unit_tb;
+using smem_tb::set_field;
+
+// Geometry, restated from spec §5.7 / smem_pkg.sv rather than read from the DUT.
+constexpr int kLanes = 32;
+constexpr int kBanks = 32;
+constexpr int kEntryWords = 66;            // ceil(2089 / 32)
+constexpr int kRecW = 41;                  // {valid, row[7:0], data[31:0]}
+constexpr int kRecRowLsb = 32;
+constexpr int kRecValidBit = 40;
+constexpr uint32_t kSizeWords = 8192;      // shared_mem_size_words
+constexpr int kBramLatency = 1;            // shared_mem_bram_latency_cycles
+
+// A Catch2 failure that costs nothing on the passing path.
+#define SU_CHECK(cond, msg)            \
+    do {                               \
+        if (!(cond)) {                 \
+            FAIL(msg);                 \
+        }                              \
+    } while (0)
+
+// ---------------------------------------------------------------------------
+// One queued warp access (one smem_fifo_entry_t)
+// ---------------------------------------------------------------------------
+struct Access {
+    bool is_load = true;
+    uint32_t warp = 3;
+    uint32_t dest = 1;
+    uint32_t active_mask = 0xFFFFFFFFu;
+    std::array<uint32_t, kLanes> word{};      // WORD indices, not bytes
+    std::array<uint32_t, kLanes> st_data{};
+
+    // The number of service cycles this access takes: 1 when the routing
+    // detector calls it fast, else its distinct-word count. Stated by the
+    // scenario that builds the access, so the schedule check is against an
+    // expectation and not against the DUT's own verdict.
+    uint32_t service_cycles = 1;
+};
+
+// smem_fifo_entry_t is a packed struct, so its FIRST member occupies the most
+// significant bits. Laid out from the least significant end that is:
+//   st_data     [1023:0]     lane i at word i
+//   lane_addr   [2047:1024]  lane i at word 32 + i
+//   active_mask [2079:2048]  word 64
+//   is_load     [2080]       word 65 bit 0
+//   dest        [2085:2081]  word 65 bits 5:1
+//   warp        [2088:2086]  word 65 bits 8:6
+void pack_entry(const Access& a, uint32_t* w) {
+    for (int i = 0; i < kEntryWords; i++) w[i] = 0;
+    for (int i = 0; i < kLanes; i++) {
+        w[i] = a.st_data[static_cast<size_t>(i)];
+        w[kLanes + i] = a.word[static_cast<size_t>(i)] << 2;
+    }
+    w[64] = a.active_mask;
+    w[65] = (a.is_load ? 1u : 0u) | ((a.dest & 0x1Fu) << 1) |
+            ((a.warp & 0x7u) << 6);
+}
+
+// ---------------------------------------------------------------------------
+// The scratchpad mirror: the functional rule, stated once
+// ---------------------------------------------------------------------------
+class Mirror {
+public:
+    void apply_store(const Access& a) {
+        // Ascending lane order, so the highest-indexed lane of a duplicated
+        // word is the write left standing.
+        for (int i = 0; i < kLanes; i++) {
+            if (((a.active_mask >> i) & 1u) == 0u) continue;
+            const uint32_t word = a.word[static_cast<size_t>(i)];
+            if (word >= kSizeWords) continue;      // dropped, no fault
+            mem_[word] = a.st_data[static_cast<size_t>(i)];
+        }
+    }
+
+    void write_word(uint32_t word, uint32_t value) { mem_[word] = value; }
+
+    std::array<uint32_t, kLanes> expect_load(const Access& a) const {
+        std::array<uint32_t, kLanes> out{};
+        for (int i = 0; i < kLanes; i++) {
+            if (((a.active_mask >> i) & 1u) == 0u) continue;   // reads zero
+            const uint32_t word = a.word[static_cast<size_t>(i)];
+            if (word >= kSizeWords) continue;                  // reads zero
+            const auto it = mem_.find(word);
+            out[static_cast<size_t>(i)] = (it == mem_.end()) ? 0u : it->second;
+        }
+        return out;
+    }
+
+private:
+    std::map<uint32_t, uint32_t> mem_;
+};
+
+// ---------------------------------------------------------------------------
+// The harness
+// ---------------------------------------------------------------------------
+class Unit {
+public:
+    Vsmem_unit dut;
+    int64_t cycle = 0;
+
+    Unit() {
+        idle_inputs();
+        dut.rst_n = 0;
+        dut.clk = 0;
+        dut.eval();
+        for (int i = 0; i < 4; i++) {
+            dut.clk = 0;
+            dut.eval();
+            dut.clk = 1;
+            dut.eval();
+        }
+        dut.rst_n = 1;
+        dut.eval();
+        cycle = 0;
+    }
+
+    void idle_inputs() {
+        dut.fifo_push = 0;
+        for (int i = 0; i < kEntryWords; i++) dut.fifo_entry[i] = 0;
+        dut.wb_take = 0;
+        dut.strm_rd_en = 0;
+        dut.strm_rd_addr = 0;
+        dut.strm_owned_q = 0;
+        dut.strm_acquire = 0;
+        dut.eng_cl_en = 0;
+        for (int i = 0; i < 41; i++) dut.eng_cl_rec[i] = 0;
+        dut.eng_cl_mode = 0;
+        dut.eng_cl_value = 0;
+        dut.eng_wr_en = 0;
+        dut.eng_wr_addr = 0;
+        dut.eng_wr_mask = 0;
+        for (int i = 0; i < kBanks; i++) dut.eng_wr_data[i] = 0;
+        dut.eng_owned_q = 0;
+        dut.eng_acquire = 0;
+    }
+
+    // ---- observation, valid at the low clock phase -------------------------
+    bool load_busy() const { return dut.strm_port_busy_q != 0; }
+    bool store_busy() const { return dut.eng_wr_port_busy_q != 0; }
+    bool busy() const { return load_busy() || store_busy(); }
+    bool wb_valid() const { return dut.wb_valid_q != 0; }
+    bool quiescent() const { return dut.store_path_quiescent_q != 0; }
+    uint32_t wb_lane(int lane) const {
+        return static_cast<uint32_t>(dut.wb_data_q[lane]);
+    }
+
+    void present() {
+        dut.clk = 0;
+        dut.eval();
+    }
+    void advance() {
+        dut.clk = 1;
+        dut.eval();
+        cycle++;
+    }
+    void step() {
+        present();
+        advance();
+    }
+    void idle(int cycles) {
+        for (int i = 0; i < cycles; i++) {
+            idle_inputs();
+            step();
+        }
+    }
+
+    // Pushes one access. The FIFO head is registered, so the pop fires on the
+    // NEXT cycle: the returned value is that pop cycle t.
+    int64_t push(const Access& a) {
+        idle_inputs();
+        dut.fifo_push = 1;
+        pack_entry(a, &dut.fifo_entry[0]);
+        present();
+        SU_CHECK(dut.fifo_full_q == 0, "pushed into a full SIMT queue");
+        advance();
+        return cycle;
+    }
+
+    // Runs the access's whole occupancy from its pop cycle, checking the
+    // schedule on every cycle. Leaves the harness on the cycle a load result
+    // first reads high (or, for a store / x0 load, the first idle cycle).
+    void run_occupancy(const Access& a, int64_t pop_cycle) {
+        const int64_t n = static_cast<int64_t>(a.service_cycles);
+        const bool wants_wb = a.is_load && a.dest != 0;
+        SU_CHECK(cycle == pop_cycle, "the harness clock left the pop cycle");
+        for (int64_t t = pop_cycle; t <= pop_cycle + kBramLatency + n; t++) {
+            idle_inputs();
+            present();
+            if (t == pop_cycle) {
+                // The pop is still being staged: busy is committed at this
+                // edge, so it reads low for the whole of t.
+                SU_CHECK(!busy(), "cycle " << t << ": the port read busy on "
+                                  "the pop cycle itself");
+            } else {
+                SU_CHECK(a.is_load ? load_busy() : store_busy(),
+                         "cycle " << t << ": the port was not busy inside the "
+                         "occupancy (pop " << pop_cycle << ", n " << n << ")");
+                SU_CHECK(!wb_valid(),
+                         "cycle " << t << ": a result was presented before "
+                         << (pop_cycle + kBramLatency + n + 1));
+            }
+            advance();
+        }
+        // t + n + 2, where the sim's current_has_result() first reads true.
+        idle_inputs();
+        present();
+        if (wants_wb) {
+            SU_CHECK(wb_valid(), "cycle " << cycle << ": the result did not "
+                     "present at pop + " << (kBramLatency + n + 1));
+            SU_CHECK(load_busy(), "cycle " << cycle << ": a held result must "
+                     "keep the read port busy");
+        } else {
+            SU_CHECK(!wb_valid(), "cycle " << cycle << ": a store or x0 load "
+                     "presented a writeback");
+            SU_CHECK(!busy(), "cycle " << cycle << ": the port stayed busy past "
+                     "the occupancy");
+        }
+    }
+
+    // Consumes a presented result. Must be called on a cycle wb_valid_q is
+    // high, with the harness at the low phase.
+    void take() {
+        SU_CHECK(wb_valid(), "took a writeback that was not presented");
+        dut.wb_take = 1;
+        dut.eval();
+        advance();
+        idle_inputs();
+    }
+
+    // Runs one access end to end and returns a load's 32 result words.
+    std::array<uint32_t, kLanes> run(const Access& a) {
+        const int64_t pop = push(a);
+        run_occupancy(a, pop);
+        std::array<uint32_t, kLanes> out{};
+        if (a.is_load && a.dest != 0) {
+            for (int i = 0; i < kLanes; i++) {
+                out[static_cast<size_t>(i)] = wb_lane(i);
+            }
+            SU_CHECK(dut.wb_dest_q == a.dest, "the writeback carried the wrong "
+                     "destination register");
+            SU_CHECK(dut.wb_warp_q == a.warp, "the writeback carried the wrong "
+                     "warp id");
+            take();
+        }
+        idle(2);
+        return out;
+    }
+
+    // One engine write through the write-network client edge: records in
+    // SOURCE-SLOT order, plus the controls that route them to banks.
+    void engine_write(uint32_t row, const std::array<uint32_t, kBanks>& data,
+                      uint32_t mode, uint32_t value) {
+        idle_inputs();
+        dut.eng_acquire = 1;
+        present();
+        SU_CHECK(!store_busy(), "acquired a busy write port");
+        advance();
+
+        idle_inputs();
+        dut.eng_owned_q = 1;
+        dut.eng_cl_en = 1;
+        dut.eng_cl_mode = static_cast<uint8_t>(mode);
+        dut.eng_cl_value = static_cast<uint8_t>(value);
+        for (int s = 0; s < kBanks; s++) {
+            const int base = s * kRecW;
+            set_field(&dut.eng_cl_rec[0], base, 32,
+                      data[static_cast<size_t>(s)]);
+            set_field(&dut.eng_cl_rec[0], base + kRecRowLsb, 8, row);
+            set_field(&dut.eng_cl_rec[0], base + kRecValidBit, 1, 1u);
+        }
+        step();
+        idle(2);
+    }
+};
+
+// A stride-1 load of one bank row: lane l reads word row*32 + l. Identity
+// mapping, one row — the fast path's commonest shape.
+Access row_load(uint32_t row, uint32_t dest) {
+    Access a;
+    a.is_load = true;
+    a.dest = dest;
+    a.service_cycles = 1;
+    for (int i = 0; i < kLanes; i++) {
+        a.word[static_cast<size_t>(i)] = row * 32u + static_cast<uint32_t>(i);
+    }
+    return a;
+}
+
+void check_lanes(const std::array<uint32_t, kLanes>& got,
+                 const std::array<uint32_t, kLanes>& want,
+                 const std::string& what) {
+    for (int i = 0; i < kLanes; i++) {
+        SU_CHECK(got[static_cast<size_t>(i)] == want[static_cast<size_t>(i)],
+                 what << ": lane " << i << " read "
+                      << got[static_cast<size_t>(i)] << ", not "
+                      << want[static_cast<size_t>(i)]);
+    }
+}
 
 }  // namespace
 
-TEST_CASE("SmemUnit: reset leaves every edge idle", "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_reset_idle(*dut);
-}
-
-TEST_CASE("SmemUnit: a SHST occupies the unit for 1 + d cycles",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_store_occupancy(*dut);
-}
-
-TEST_CASE("SmemUnit: a SHLD result first reads high at t+d+2",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_load_schedule(*dut);
-}
-
-TEST_CASE("SmemUnit: the occupancy is 1 + d at every degree",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_degree_sweep(*dut);
-}
-
-TEST_CASE("SmemUnit: a successor pops on the first free cycle",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_successor_spacing(*dut);
-}
-
-TEST_CASE("SmemUnit: a held grant blocks its head and everything behind it",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_pop_gates(*dut);
-}
-
-TEST_CASE("SmemUnit: a same-cycle acquire wins the pop race",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_acquire_race(*dut);
-}
-
-TEST_CASE("SmemUnit: the port predicates are committed state",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_committed_outputs(*dut);
-}
-
-TEST_CASE("SmemUnit: a drained result is held until the arbiter takes it",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_loser_holds(*dut);
-}
-
-TEST_CASE("SmemUnit: an x0 SHLD completes with no writeback",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_x0_load(*dut);
-}
-
-TEST_CASE("SmemUnit: out-of-range lanes read zero and drop their stores",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_out_of_range(*dut);
-}
-
-TEST_CASE("SmemUnit: the highest merged lane wins a duplicate-word SHST",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_duplicate_word_store(*dut);
-}
-
-TEST_CASE("SmemUnit: the stream read port is a one-cycle passthrough",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_streamer_passthrough(*dut);
-}
-
-TEST_CASE("SmemUnit: an engine row write is mask-selective and concurrent",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_engine_write(*dut);
-}
-
-TEST_CASE("SmemUnit: broadcast lanes share a word and inactive lanes read zero",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_broadcast_and_inactive(*dut);
-}
-
-TEST_CASE("SmemUnit: the store path quiescent window is exact",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_quiescent_windows(*dut);
-}
-
-TEST_CASE("SmemUnit: a write racing a read of the same row still lands",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_rdw_write_lands(*dut);
-}
-
-TEST_CASE("SmemUnit: a misaligned lane maps to its containing word",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_misaligned(*dut);
-}
-
-TEST_CASE("SmemUnit: the drain advances with every producer silent",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_freeze_exemption(*dut);
-}
-
-TEST_CASE("SmemUnit: the decoupling FIFO neither loses nor reorders",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    scenario_fifo_capacity(*dut);
-}
-
-TEST_CASE("SmemUnit: randomized traffic on all four edges",
-          "[rtl][smem][unit]") {
-    auto dut = std::make_unique<Vsmem_unit>();
-    Coverage cov;
-    scenario_soak(*dut, 0x51E31A77u, 2200, &cov);
-
-    // Reachability: the soak is worthless if it never produced the corners the
-    // directed cases target.
-    REQUIRE(cov.accesses >= 2200u);
-    REQUIRE(cov.loads > 400u);
-    REQUIRE(cov.stores > 400u);
-    REQUIRE(cov.x0_loads > 0u);
-    REQUIRE(cov.broadcasts > 0u);
-    REQUIRE(cov.conflicts > 0u);
-    REQUIRE(cov.worst_case > 0u);
-    REQUIRE(cov.oob_lanes > 0u);
-    REQUIRE(cov.misaligned_lanes > 0u);
-    REQUIRE(cov.wb_holds > 0u);
-    REQUIRE(cov.strm_reads > 0u);
-    REQUIRE(cov.eng_writes > 0u);
-    REQUIRE(cov.store_during_stream > 0u);
-    REQUIRE(cov.load_during_eng_write > 0u);
-    REQUIRE(cov.blocked_load_pops > 0u);
-    REQUIRE(cov.blocked_store_pops > 0u);
-    REQUIRE(cov.acquire_races > 0u);
-    REQUIRE(cov.fifo_full_cycles > 0u);
-    REQUIRE(cov.rdw_corners > 0u);
-}
-
-// The mirror-vs-simulator gate. smem_conflict_drain_model.h restates spec §5.7
-// from the spec; gpu_sim::bank_conflict_degree() is the timing model's own
-// implementation of the same sentence and the count the RTL's occupancy is
-// required to reproduce cycle for cycle. Nothing above would notice if the two
-// had drifted apart, so they are compared directly, on the address
-// distributions the soak actually generates -- misalignment and out-of-range
-// words included.
-TEST_CASE("SmemUnit: the occupancy model charges the timing model's degree",
-          "[rtl][smem][unit]") {
-    uint32_t rng = 0x0CC1BA1Du;
-    for (int trial = 0; trial < 20000; trial++) {
-        const Access a = random_access(rng);
-        std::array<uint32_t, gpu_sim::WARP_SIZE> byte_addr{};
-        for (int i = 0; i < kLanes; i++) {
-            byte_addr[static_cast<size_t>(i)] = a.addr[static_cast<size_t>(i)];
-        }
-        const uint32_t oracle =
-            gpu_sim::bank_conflict_degree(byte_addr, kBanks, a.active_mask);
-        const uint32_t mine = Model::degree_of(a);
-        if (oracle != mine) {
-            FAIL("trial " << trial << " mask " << hex(a.active_mask)
-                 << ": gpu_sim charged " << oracle << ", the TB model " << mine);
-        }
-        // ...and the occupancy the TB walks is spec §5.7's formula on that
-        // degree, not an independent constant.
-        REQUIRE(kBramLatency + static_cast<int>(oracle) ==
-                kBramLatency + static_cast<int>(mine));
+// ===========================================================================
+// Reset
+// ===========================================================================
+TEST_CASE("SmemUnit: post-reset idle", "[rtl][smem][unit]") {
+    Unit u;
+    for (int i = 0; i < 8; i++) {
+        u.idle_inputs();
+        u.present();
+        SU_CHECK(u.dut.fifo_full_q == 0, "reset: fifo_full_q set");
+        SU_CHECK(u.dut.fifo_size_q == 0, "reset: fifo_size_q non-zero");
+        SU_CHECK(!u.wb_valid(), "reset: wb_valid_q set");
+        SU_CHECK(!u.load_busy(), "reset: strm_port_busy_q set");
+        SU_CHECK(!u.store_busy(), "reset: eng_wr_port_busy_q set");
+        SU_CHECK(u.quiescent(), "reset: store_path_quiescent_q clear");
+        u.advance();
     }
+    REQUIRE(u.cycle == 8);
+}
+
+// ===========================================================================
+// The fast path
+// ===========================================================================
+TEST_CASE("SmemUnit: a fast load presents its row at pop + 3",
+          "[rtl][smem][unit]") {
+    Unit u;
+    Mirror mirror;
+
+    // Seed one bank row through the engine's client edge, identity-routed.
+    const uint32_t row = 12;
+    std::array<uint32_t, kBanks> data{};
+    for (int b = 0; b < kBanks; b++) {
+        data[static_cast<size_t>(b)] = 0xB0000000u | static_cast<uint32_t>(b);
+        mirror.write_word(row * 32u + static_cast<uint32_t>(b),
+                          data[static_cast<size_t>(b)]);
+    }
+    u.engine_write(row, data, 0u, 0u);
+
+    // The stride-1 read of that row is fast, so its whole occupancy is one
+    // service cycle: the result first reads high at pop + 1 + 1 + 1.
+    const Access load = row_load(row, 6u);
+    const auto got = u.run(load);
+    check_lanes(got, mirror.expect_load(load), "fast row load");
+}
+
+TEST_CASE("SmemUnit: a fast bijective store spans two rows in one cycle",
+          "[rtl][smem][unit]") {
+    Unit u;
+    Mirror mirror;
+
+    // word = base + 16 + l. The mapping lane l -> bank (16 + l) & 31 is the
+    // XOR by 16, so the store is all-XOR bijective and fast — even though the
+    // 32 words span TWO bank rows, which only the per-record row delivery
+    // makes possible.
+    Access store;
+    store.is_load = false;
+    store.dest = 0;
+    store.warp = 2;
+    store.service_cycles = 1;
+    const uint32_t base = 40u * 32u;
+    for (int i = 0; i < kLanes; i++) {
+        store.word[static_cast<size_t>(i)] =
+            base + 16u + static_cast<uint32_t>(i);
+        store.st_data[static_cast<size_t>(i)] =
+            0x5A000000u | static_cast<uint32_t>(i);
+    }
+    u.run(store);
+    mirror.apply_store(store);
+
+    // Both rows read back through fast loads.
+    for (uint32_t row : {40u, 41u}) {
+        const Access load = row_load(row, 4u);
+        const auto got = u.run(load);
+        check_lanes(got, mirror.expect_load(load),
+                    "read-back of row " + std::to_string(row));
+    }
+}
+
+TEST_CASE("SmemUnit: an x0 load completes with no writeback",
+          "[rtl][smem][unit]") {
+    Unit u;
+    // dest == 0: the access runs its full occupancy and frees the port at
+    // pop + 1 + n with no writeback ever presented (the sim's
+    // loads_dropped_x0 path). run_occupancy checks exactly that.
+    const Access load = row_load(30u, 0u);
+    u.run(load);
+
+    // ...and the unit is immediately available: a successor's result arrives
+    // on its own schedule, which would be impossible if the dropped load had
+    // held the port.
+    const Access next = row_load(30u, 9u);
+    const auto got = u.run(next);
+    Mirror mirror;
+    check_lanes(got, mirror.expect_load(next), "successor of an x0 load");
+}
+
+// ===========================================================================
+// The slow path
+// ===========================================================================
+TEST_CASE("SmemUnit: a force-bit multi-row store drains word-serially",
+          "[rtl][smem][unit]") {
+    Unit u;
+    Mirror mirror;
+
+    // word = base + (l & 1) * 32 + (l & 15). Bank = l & 15, so bank bit 4 is
+    // forced and lanes l and l + 16 collide on one word; the row alternates
+    // with lane bit 0, so the access is routable but NOT row-uniform. The
+    // store fast path is deliberately narrowed to bijective-or-row-uniform, so
+    // this takes the word-serial path: 16 distinct words, 16 service cycles.
+    Access store;
+    store.is_load = false;
+    store.dest = 0;
+    store.warp = 5;
+    store.service_cycles = 16;
+    const uint32_t base = 100u * 32u;
+    for (int i = 0; i < kLanes; i++) {
+        const uint32_t l = static_cast<uint32_t>(i);
+        store.word[static_cast<size_t>(i)] = base + (l & 1u) * 32u + (l & 15u);
+        store.st_data[static_cast<size_t>(i)] = 0xC0000000u | l;
+    }
+    u.run(store);
+    mirror.apply_store(store);
+
+    // Lanes l and l + 16 share a word, so the HIGHEST-indexed of the pair is
+    // the write left standing (the functional model's duplicate-store winner). Stated
+    // absolutely here, not only through the mirror.
+    for (uint32_t l = 0; l < 16u; l++) {
+        const uint32_t word = base + (l & 1u) * 32u + l;
+        SU_CHECK(mirror.expect_load(row_load(word / 32u, 1u))[word % 32u] ==
+                     (0xC0000000u | (l + 16u)),
+                 "the high lane of the merged pair did not win at word "
+                     << word);
+    }
+
+    for (uint32_t row : {100u, 101u}) {
+        const Access load = row_load(row, 7u);
+        const auto got = u.run(load);
+        check_lanes(got, mirror.expect_load(load),
+                    "read-back of row " + std::to_string(row));
+    }
+}
+
+TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
+          "[rtl][smem][unit]") {
+    Unit u;
+    Mirror mirror;
+
+    // Two words in one bank, each read by half the warp: unroutable as one
+    // cycle (the rows differ), so two service cycles, and each cycle's
+    // broadcast must reach every lane carrying that word.
+    const uint32_t word_a = 60u * 32u + 9u;
+    const uint32_t word_b = 61u * 32u + 9u;
+    std::array<uint32_t, kBanks> seed{};
+    for (int b = 0; b < kBanks; b++) seed[static_cast<size_t>(b)] = 0u;
+    seed[9] = 0xAAAA0009u;
+    u.engine_write(60u, seed, 0u, 0u);
+    mirror.write_word(word_a, seed[9]);
+    seed[9] = 0xBBBB0009u;
+    u.engine_write(61u, seed, 0u, 0u);
+    mirror.write_word(word_b, seed[9]);
+
+    Access load;
+    load.is_load = true;
+    load.dest = 11;
+    load.service_cycles = 2;
+    for (int i = 0; i < kLanes; i++) {
+        load.word[static_cast<size_t>(i)] = (i < 16) ? word_a : word_b;
+    }
+    const auto got = u.run(load);
+    check_lanes(got, mirror.expect_load(load), "slow broadcast load");
+}
+
+// ===========================================================================
+// The engine's write-network client edge
+// ===========================================================================
+TEST_CASE("SmemUnit: a routed engine write lands where its controls say",
+          "[rtl][smem][unit]") {
+    Unit u;
+    Mirror mirror;
+
+    // All-XOR by 3: source slot s lands in bank s ^ 3. Nothing else in the
+    // unit knows the engine's routing, so a network that ignored the client's
+    // controls would land the identity and fail here.
+    const uint32_t row = 77;
+    const uint32_t value = 3;
+    std::array<uint32_t, kBanks> data{};
+    for (int s = 0; s < kBanks; s++) {
+        data[static_cast<size_t>(s)] =
+            0xE0000000u | static_cast<uint32_t>(s);
+        const uint32_t bank =
+            smem_tb::smem_routed_bank(static_cast<uint32_t>(s), 0u, value);
+        mirror.write_word(row * 32u + bank, data[static_cast<size_t>(s)]);
+    }
+    u.engine_write(row, data, 0u, value);
+
+    const Access load = row_load(row, 12u);
+    const auto got = u.run(load);
+    check_lanes(got, mirror.expect_load(load), "routed engine row");
 }

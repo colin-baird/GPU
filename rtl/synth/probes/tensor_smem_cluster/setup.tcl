@@ -24,6 +24,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE prim_mult8_s_p2.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE pipe_delay.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_reg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE butterfly_net.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_ram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_pe.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_array.sv
@@ -34,7 +35,8 @@ set_global_assignment -name SYSTEMVERILOG_FILE tensor_seq.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_drain.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_core_cluster.sv
 set_global_assignment -name SYSTEMVERILOG_FILE smem_bank_array.sv
-set_global_assignment -name SYSTEMVERILOG_FILE smem_conflict_drain.sv
+set_global_assignment -name SYSTEMVERILOG_FILE smem_route_detect.sv
+set_global_assignment -name SYSTEMVERILOG_FILE smem_serial_drain.sv
 set_global_assignment -name SYSTEMVERILOG_FILE smem_unit.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_smem_cluster.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_tensor_smem_cluster.sv

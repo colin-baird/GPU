@@ -10,17 +10,19 @@ set_global_assignment -name DEVICE 5CSEBA6U23I7
 # Rosetta (quartus_map hangs). See resources/quartus_synthesis_worker.md rule 1.
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_smem
-# The crossbar + one-hot election networks concentrate interconnect demand:
-# minimum-effort Auto Fit places this design at 65% ALM but fails ROUTING
-# (188026). Full fitter effort with aggressive routability optimization is the
-# same remedy the composed-cluster probe needs, for the same reason.
+# Routing, not placement, is this unit's known failure mode (peak regional
+# interconnect is the number the probe register watches), so the fit runs at
+# full fitter effort with aggressive routability optimization — the same
+# remedy the composed-cluster probe needs, for the same reason.
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
 set_global_assignment -name SYSTEMVERILOG_FILE smem_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_reg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE butterfly_net.sv
 set_global_assignment -name SYSTEMVERILOG_FILE smem_bank_array.sv
-set_global_assignment -name SYSTEMVERILOG_FILE smem_conflict_drain.sv
+set_global_assignment -name SYSTEMVERILOG_FILE smem_route_detect.sv
+set_global_assignment -name SYSTEMVERILOG_FILE smem_serial_drain.sv
 set_global_assignment -name SYSTEMVERILOG_FILE smem_unit.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_smem.sv
 set_global_assignment -name SDC_FILE clocks.sdc
