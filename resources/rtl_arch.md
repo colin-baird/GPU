@@ -766,34 +766,45 @@ copy engine's write port.
   `stall = 0`. The header names the hazard the exemption prevents -- a stall gate over the unit's own
   state while the FIFO commit stays ungated silently loses an entry -- so the exemption is not
   "fixed" by a later reader.
-- **Fast and slow are one schedule with a different step count.** `n = fast ? 1 : W`, `fast` being
-  the queued verdict's direction-selected bit and `W` the distinct-word count the drain realizes. The
-  two paths share the residual mask: a fast access serves its whole residual in one cycle
-  (`serve = residual_q`), a slow one serves the drain's elected word (`serve = drain_serve`), and
-  everything downstream -- the capture mask, the residual update, the last-step verdict -- reads that
-  one mask.
-- **The schedule** (header section of that name), for a pop at `t`: service cycles at `t+1 .. t+n`,
-  capture one cycle behind each at `t+2 .. t+n+1`, `busy_q` high across `t+1 .. t+n+1` (=
-  `shared_mem_bram_latency_cycles + n`), and `wb_valid_q` first readable at `t+n+2` -- the cycle the
-  sim's `current_has_result()` first reads true, derived in the header from the sim's `Reg` semantics
-  rather than restated. The **1-cycle BRAM latency is structural**: the capture stage *is* that
-  cycle, so a different latency needs another stage, not a parameter.
+- **Fast and slow are one schedule with a different step count.** `n = fast ? 1 : W + 1`, `fast`
+  being the queued verdict's direction-selected bit and `W` the distinct-word count the drain
+  realizes. The two paths share the residual mask: a fast access serves its whole residual in one
+  cycle (`serve = residual_q`), a slow one serves the drain's elected word (`serve = drain_serve`),
+  and the residual update and last-step verdict read that one mask.
+- **The slow path's election is REGISTERED before it touches the banks** (the delivery stage,
+  `dlv_*_q`): the election cone -- priority encode, leader-word select, 32 serve compares, winner
+  sweep -- never reaches a bank port in its own cycle. Elections still run back to back (the
+  residual loop is election-only), each one's bank access issuing one cycle later off flops with
+  the one-hot bank decode and the `winner ^ bank` XOR value pre-shaped at election time, so the
+  delivery cone is the fast store's shape: registers → write network → banks. The registered stage
+  is the `+ 1` in the slow step count, and it applies to loads and stores alike so fast/slow stays
+  the only schedule fork. The fast path never runs an election and feeds the capture stage
+  directly from its single service cycle.
+- **The schedule** (header section of that name), for a pop at `t`: the service window `t+1 ..
+  t+n` (fast: one bank access at `t+1`; slow: elections `t+1 .. t+W`, deliveries `t+2 .. t+n`),
+  capture one cycle behind each bank access ending at `t+n+1`, `busy_q` high across `t+1 .. t+n+1`
+  (= `shared_mem_bram_latency_cycles + n`), and `wb_valid_q` first readable at `t+n+2` -- the cycle
+  the sim's `current_has_result()` first reads true, derived in the header from the sim's `Reg`
+  semantics rather than restated. The **1-cycle BRAM latency is structural**: the capture stage
+  *is* that cycle, so a different latency needs another stage, not a parameter.
 - **The verdict rides the queued record, never the bank-access path.** `smem_route_detect` sits on
   the push side; `smem_unit` applies the entry's direction to the detector's two fast bits and pushes
   `{ctrl, entry}` into the FIFO. The controls are then constants for the access's whole occupancy.
 - **The read side is one shared row plus enables.** A fast load reads its verdict row on every bank
   and un-permutes through the read network with the access's own controls (which deliver `bank(l)`'s
-  word to lane *l*); a slow load enables the elected bank alone and runs the network in **duplicate**
-  mode from the registered `cap_bank_q`, broadcasting that bank's word to all 32 lanes -- the free
-  merge that retires every same-word lane at once. An out-of-range word enables nothing and the
+  word to lane *l*); a slow load enables the delivery stage's registered elected bank alone and
+  runs the network in **duplicate** mode from the capture stage's `cap_bank_q` (one further behind,
+  matching the read data), broadcasting that bank's word to all 32 lanes -- the free merge that
+  retires every same-word lane at once. An out-of-range word enables nothing and the
   lane's slot is forced to zero; the pop clears all 32 slots, so an inactive lane reads zero, which
   is what the functional model puts in `trace.results`.
 - **The write side is one record per lane.** `{valid, row, data}`, with `valid` clearing an inactive,
   unserved or out-of-range lane -- that clearing IS the store drop, and no separate suppression
   exists. A fast store uses the access's own controls, so rows differ per lane and each bank takes
-  its record's row; a slow store runs all-XOR with `value = winner ^ elected bank`, the `s = l ^ b`
-  routing that lands the winning lane's record on the elected bank, with the enable narrowed to that
-  bank (all-XOR routes every other bank a record too, and those must not write).
+  its record's row; a slow store runs all-XOR in its delivery cycle with the registered
+  `value = winner ^ elected bank`, the `s = l ^ b` routing that lands the winning lane's record on
+  the elected bank, with the enable narrowed to that bank (all-XOR routes every other bank a record
+  too, and those must not write).
 - **The duplicate-word `SHST` winner is the network's.** The spec is silent; the functional model
   applies a warp's stores in ascending lane order, so the last lane standing wins.
   `butterfly_net`'s merge stages pick their HI source and run low position bit first, which delivers

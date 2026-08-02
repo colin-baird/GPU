@@ -683,6 +683,9 @@ namespace {
 void delayed_acquisition_case(bool held, int64_t window) {
     const Tmma tmma;
     REQUIRE(window >= 3);   // the shortest window a withheld result can carry
+    // The x0 arm carries the window with a word-serial drain: W = window - 2
+    // must be >= 2 or the access would take the fast path instead.
+    REQUIRE((held || window >= 4));
 
     // The free run fixes the two OFFSETS the delayed run measures its delta
     // from: how long after the dispatch the fill asks for the port, and how
@@ -705,12 +708,14 @@ void delayed_acquisition_case(bool held, int64_t window) {
     Cluster c;
     bring_up(c);
 
-    // The whole schedule, laid out before anything is driven. spec §5.7: a pop
-    // at t is busy across t+1 .. t+d+1; a dest != 0 SHLD presents its result at
-    // t+d+2 and HOLDS the port until the take; an x0 SHLD frees it at the end
-    // of the occupancy. Popping at request-1 puts the busy window's first cycle
+    // The whole schedule, laid out before anything is driven. spec §5.7's
+    // schedule shape with n = (fast ? 1 : W + 1) service cycles: a pop at t is
+    // busy across t+1 .. t+n+1; a dest != 0 SHLD presents its result at t+n+2
+    // and HOLDS the port until the take; an x0 SHLD frees it at the end of
+    // the occupancy. Popping at request-1 puts the busy window's first cycle
     // exactly on the request cycle either way, and the window's LENGTH is then
-    // carried by the drain (x0) or by withholding the result (dest != 0).
+    // carried by the drain (x0: W = window - 2 distinct words, so n + 1 ==
+    // window) or by withholding the result (dest != 0).
     const int64_t dispatch_cycle = c.cycle + 8;
     const int64_t request = dispatch_cycle + req_offset;
     const int64_t last_busy = request + window - 1;
@@ -718,7 +723,7 @@ void delayed_acquisition_case(bool held, int64_t window) {
     const int64_t push_cycle = pop - 1;
     const Access access =
         held ? degree_access(true, 1u, 12u, 9u)
-             : degree_access(true, static_cast<uint32_t>(window - 1), 12u, 0u);
+             : degree_access(true, static_cast<uint32_t>(window - 2), 12u, 0u);
     const int64_t take_cycle = held ? last_busy : -1;
     if (held) {
         // The result is first presentable at t+d+2 and is withheld from there

@@ -56,11 +56,16 @@
 // A SLOW access runs the same datapath serially: smem_serial_drain elects one
 // DISTINCT WORD per cycle, the read butterfly runs in duplicate mode so every
 // same-word lane captures the one bank word, and the write butterfly runs in
-// XOR mode to route the winning lane onto the elected bank. Its occupancy is
-// its distinct-word count W.
+// XOR mode to route the winning lane onto the elected bank. The election cone
+// is too deep to reach the banks in its own cycle at 150 MHz, so its outputs
+// are REGISTERED and the bank access runs one cycle later (the DELIVERY
+// stage); elections themselves still run back to back, one distinct word per
+// cycle. A slow access's occupancy is therefore its distinct-word count W
+// plus the one delivery cycle its last election needs to land.
 //
-// So n = fast ? 1 : W, which is what the spec charges on top of
-// shared_mem_bram_latency_cycles.
+// So n = fast ? 1 : W + 1, on top of shared_mem_bram_latency_cycles. The +1
+// applies to loads and stores alike — a store's last write is accepted one
+// cycle before its occupancy ends — so fast/slow is the only schedule fork.
 //
 // ---------------------------------------------------------------------
 // THE SCHEDULE (single in-flight; cycle-for-cycle equal to the sim)
@@ -75,15 +80,18 @@
 //            residual_q <= active_mask. busy_q is still LOW during t — which is
 //            what leaves the same-cycle acquisition race for the two acquire
 //            wires to close (see OWNERSHIP below).
-//   t+1..t+n one service cycle each: a fast access serves its whole residual in
-//            the first of them; a slow access serves one elected word per
-//            cycle. residual_q <= residual_q & ~serve empties it in exactly n
-//            steps, which is the definition of the occupancy above.
-//   t+2..t+n+1 capture, one cycle behind each service cycle: the banks present
-//            the step's words on rd_data_q, and each retired lane's word is
-//            routed through the read butterfly into its result slot. A SHST has
-//            no capture work; the stage is its BRAM-latency cycle all the same,
-//            which is what makes the store and load occupancies identical.
+//   t+1..t+n the service window. A FAST access issues its one bank access in
+//            t+1 and is done serving. A SLOW access runs its elections in
+//            t+1..t+W (residual_q <= residual_q & ~serve empties in exactly W
+//            steps) and each election's bank access issues one cycle later,
+//            off the delivery registers, in t+2..t+W+1 — the last delivery IS
+//            cycle t+n, which is what makes n = W + 1 the service count.
+//   ..t+n+1  capture, one cycle behind each bank access (t+2 for a fast
+//            access, t+3..t+n+1 for a slow one): the banks present the step's
+//            words on rd_data_q, and each retired lane's word is routed
+//            through the read butterfly into its result slot. A SHST has no
+//            capture work; the stage is its BRAM-latency cycle all the same,
+//            which is what keeps the store and load occupancies identical.
 //   t+n+1    the last capture. busy_q clears here for a SHST or an x0-destined
 //            SHLD; for a SHLD with dest != 0 wb_valid_q sets here instead and
 //            busy_q is held.
@@ -492,18 +500,43 @@ module smem_unit #(
     );
 
     // A fast access retires its whole residual in one cycle; a slow one retires
-    // the elected word's lanes. Everything downstream — the capture mask, the
-    // residual update, the last-step verdict — reads this one mask, which is
-    // what makes the two paths one schedule.
+    // the elected word's lanes. The residual update and the last-step verdict
+    // read this one mask.
     logic [LANES-1:0] serve;
     assign serve = fast ? residual_q : drain_serve;
 
-    // The elected bank, one-hot. Read only on the slow path.
+    // ---- the slow path's DELIVERY stage -------------------------------------
+    // The election cone — priority encode, leader-word select, 32 serve
+    // compares, the winner sweep — must never reach the banks in its own
+    // cycle: its outputs are registered here and the bank access runs one
+    // cycle later, off flops. Elections still run back to back (the residual
+    // update above is the only loop), so a slow access's occupancy is its
+    // distinct-word count plus this one delivery cycle; the fast path never
+    // runs an election and keeps its single service cycle. Everything the
+    // delivery cycle needs is pre-shaped in the election cycle — the one-hot
+    // bank decode and the winner ^ bank XOR value are computed here and
+    // registered, so the delivery cone is registers -> write network -> banks,
+    // the same shape as the fast store's.
+    logic             dlv_valid_q;
+    logic             dlv_last_q;
+    logic [LANES-1:0] dlv_serve_q;
+    logic [SEL_W-1:0] dlv_bank_q;
+    logic [BANKS-1:0] dlv_bank_oh_q;
+    logic [ROW_W-1:0] dlv_row_q;
+    logic             dlv_oob_q;
+    logic [SEL_W-1:0] dlv_wxor_q;
+
+    // The elected bank, one-hot — computed in the election cycle.
     logic [BANKS-1:0] drain_bank_oh;
     always_comb begin
         drain_bank_oh             = '0;
         drain_bank_oh[drain_bank] = 1'b1;
     end
+
+    // An election runs on every slow service cycle; the delivery stage is
+    // valid the cycle after each one.
+    logic elect_active;
+    assign elect_active = service_active && !fast;
 
     // =====================================================================
     // Bank array and its two port muxes
@@ -520,18 +553,23 @@ module smem_unit #(
 
     // ---- read side ---------------------------------------------------------
     // One shared row and a set of enables: a fast load reads its one row on
-    // every bank (the row-uniformity its fast verdict required), a slow load
-    // reads the elected bank alone, and an out-of-range word enables nothing.
-    logic             load_service;
+    // every bank (the row-uniformity its fast verdict required) in its single
+    // service cycle; a slow load reads the elected bank alone in the DELIVERY
+    // cycle, off the registered election; an out-of-range word enables
+    // nothing. The two issue windows cannot overlap — a fast access never
+    // arms the delivery stage.
+    logic             fast_load_issue;
+    logic             slow_load_issue;
     logic [BANKS-1:0] simt_rd_en;
     logic [ROW_W-1:0] simt_rd_row;
 
-    assign load_service = service_active && pend_is_load_q;
-    assign simt_rd_en   = !load_service
-                        ? '0
-                        : (fast ? {BANKS{!pend_ctrl_q.shared_oob}}
-                                : (drain_bank_oh & {BANKS{!drain_oob}}));
-    assign simt_rd_row  = fast ? pend_ctrl_q.shared_row : drain_row;
+    assign fast_load_issue = service_active && fast && pend_is_load_q;
+    assign slow_load_issue = dlv_valid_q && pend_is_load_q;
+    assign simt_rd_en =
+        fast_load_issue ? {BANKS{!pend_ctrl_q.shared_oob}}
+      : slow_load_issue ? (dlv_bank_oh_q & {BANKS{!dlv_oob_q}})
+                        : '0;
+    assign simt_rd_row  = fast ? pend_ctrl_q.shared_row : dlv_row_q;
 
     // 2:1 selects, not arbiters: the two sources of each port are exclusive by
     // protocol (see the header). A streamer read spans all banks at one row.
@@ -565,12 +603,14 @@ module smem_unit #(
 
     // ---- the write network -------------------------------------------------
     // Per-lane records: the lane's store word, the row it targets, and a valid
-    // bit that is what drops an inactive, unserved or out-of-range lane. A fast
-    // store uses the access's own controls (rows differ per lane and each bank
-    // takes its record's row); a slow store runs all-XOR with value
-    // winner ^ elected bank, which is the s = l ^ b routing that lands the
-    // winning lane's record on the elected bank.
-    logic                    store_service;
+    // bit that is what drops an inactive, unserved or out-of-range lane. A
+    // fast store uses the access's own controls (rows differ per lane and
+    // each bank takes its record's row) in its single service cycle; a slow
+    // store runs in the DELIVERY cycle, all-XOR with the registered value
+    // winner ^ elected bank — the s = l ^ b routing that lands the winning
+    // lane's record on the elected bank, off flops.
+    logic                    fast_store_issue;
+    logic                    slow_store_issue;
     logic [LANES*WREC_W-1:0] simt_wrec;
     logic [STAGES-1:0]       wnet_mode;
     logic [STAGES-1:0]       wnet_value;
@@ -578,8 +618,9 @@ module smem_unit #(
     logic [BANKS*WREC_W-1:0] wnet_out;
     logic                    eng_client;
 
-    assign store_service = service_active && !pend_is_load_q;
-    assign eng_client    = ENG_WRITE_CLIENT && eng_cl_en;
+    assign fast_store_issue = service_active && fast && !pend_is_load_q;
+    assign slow_store_issue = dlv_valid_q && !pend_is_load_q;
+    assign eng_client       = ENG_WRITE_CLIENT && eng_cl_en;
 
     generate
     for (gl = 0; gl < LANES; gl++) begin : g_wrec
@@ -588,7 +629,8 @@ module smem_unit #(
         assign simt_wrec[gl*WREC_W + WREC_ROW +: ROW_W] =
             pend_word_q[gl*WIDX_W + SEL_W +: ROW_W];
         assign simt_wrec[gl*WREC_W + WREC_VALID] =
-            store_service && serve[gl] && !lane_oob[gl];
+            ((fast_store_issue && residual_q[gl]) ||
+             (slow_store_issue && dlv_serve_q[gl])) && !lane_oob[gl];
     end
     endgenerate
 
@@ -599,8 +641,7 @@ module smem_unit #(
     assign wnet_mode  = eng_client ? eng_cl_mode
                                    : (fast ? pend_ctrl_q.mode : {STAGES{1'b0}});
     assign wnet_value = eng_client ? eng_cl_value
-                                   : (fast ? pend_ctrl_q.value
-                                           : (drain_winner ^ drain_bank));
+                                   : (fast ? pend_ctrl_q.value : dlv_wxor_q);
 
     butterfly_net #(
         .WIDTH    (WREC_W),
@@ -630,7 +671,7 @@ module smem_unit #(
             wnet_out[gb*WREC_W + WREC_DATA +: WORD_W];
         assign net_wr_en[gb] =
             wnet_out[gb*WREC_W + WREC_VALID]
-            && (eng_client || fast || (drain_bank_oh[gb] && !drain_oob));
+            && (eng_client || fast || (dlv_bank_oh_q[gb] && !dlv_oob_q));
     end
     endgenerate
 
@@ -689,13 +730,21 @@ module smem_unit #(
     // =====================================================================
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            busy_q      <= 1'b0;
-            residual_q  <= '0;
-            cap_valid_q <= 1'b0;
-            cap_last_q  <= 1'b0;
-            cap_serve_q <= '0;
-            cap_bank_q  <= '0;
-            wb_valid_q  <= 1'b0;
+            busy_q        <= 1'b0;
+            residual_q    <= '0;
+            dlv_valid_q   <= 1'b0;
+            dlv_last_q    <= 1'b0;
+            dlv_serve_q   <= '0;
+            dlv_bank_q    <= '0;
+            dlv_bank_oh_q <= '0;
+            dlv_row_q     <= '0;
+            dlv_oob_q     <= 1'b0;
+            dlv_wxor_q    <= '0;
+            cap_valid_q   <= 1'b0;
+            cap_last_q    <= 1'b0;
+            cap_serve_q   <= '0;
+            cap_bank_q    <= '0;
+            wb_valid_q    <= 1'b0;
         end else begin
             // Occupancy. fifo_pop implies !busy_q, so the arms cannot race.
             if (fifo_pop) begin
@@ -714,14 +763,34 @@ module smem_unit #(
                 residual_q <= residual_q & ~serve;
             end
 
-            // Capture stage. cap_bank_q carries the slow path's elected bank
-            // forward, because the read network's broadcast runs a cycle after
-            // the election that chose it.
-            cap_valid_q <= service_active;
-            if (service_active) begin
-                cap_last_q  <= ((residual_q & ~serve) == '0);
-                cap_serve_q <= serve;
-                cap_bank_q  <= drain_bank;
+            // Delivery stage: the registered election, applied to the banks
+            // one cycle after it ran. The one-hot decode and the winner XOR
+            // are pre-shaped here so the delivery cone starts at flops.
+            dlv_valid_q <= elect_active;
+            if (elect_active) begin
+                dlv_last_q    <= ((residual_q & ~serve) == '0);
+                dlv_serve_q   <= serve;
+                dlv_bank_q    <= drain_bank;
+                dlv_bank_oh_q <= drain_bank_oh;
+                dlv_row_q     <= drain_row;
+                dlv_oob_q     <= drain_oob;
+                dlv_wxor_q    <= drain_winner ^ drain_bank;
+            end
+
+            // Capture stage — one cycle behind each bank access. A fast
+            // access feeds it straight from its service cycle; a slow access
+            // from its delivery cycle. cap_bank_q carries the elected bank
+            // forward, because the read network's broadcast runs a cycle
+            // after the read it steers.
+            cap_valid_q <= (service_active && fast) || dlv_valid_q;
+            if (service_active && fast) begin
+                cap_last_q  <= 1'b1;
+                cap_serve_q <= residual_q;
+                cap_bank_q  <= '0;
+            end else if (dlv_valid_q) begin
+                cap_last_q  <= dlv_last_q;
+                cap_serve_q <= dlv_serve_q;
+                cap_bank_q  <= dlv_bank_q;
             end
 
             // Writeback buffer valid. drain_done cannot coincide with a take of

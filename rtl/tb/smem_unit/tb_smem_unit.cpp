@@ -12,7 +12,8 @@
 //     the port-busy predicate reads high across t+1 .. t+n+1, a SHLD with
 //     dest != 0 first presents wb_valid_q at t+n+2 and HOLDS it until the take,
 //     and a SHST or an x0-destined SHLD frees the port at t+n+1 with no
-//     writeback ever. n is 1 for a fast access and the distinct-word count for
+//     writeback ever. n is 1 for a fast access and the distinct-word count
+//     plus one registered delivery cycle for
 //     a slow one — the cycle checks below are written against THAT, never
 //     against a conflict degree.
 //   * THE TWO SERVICE PATHS ON VALUES. A fast multi-row bijective store lands
@@ -74,7 +75,8 @@ struct Access {
     std::array<uint32_t, kLanes> st_data{};
 
     // The number of service cycles this access takes: 1 when the routing
-    // detector calls it fast, else its distinct-word count. Stated by the
+    // detector calls it fast, else its distinct-word count plus the one
+    // registered delivery cycle. Stated by the
     // scenario that builds the access, so the schedule check is against an
     // expectation and not against the DUT's own verdict.
     uint32_t service_cycles = 1;
@@ -449,12 +451,13 @@ TEST_CASE("SmemUnit: a force-bit multi-row store drains word-serially",
     // forced and lanes l and l + 16 collide on one word; the row alternates
     // with lane bit 0, so the access is routable but NOT row-uniform. The
     // store fast path is deliberately narrowed to bijective-or-row-uniform, so
-    // this takes the word-serial path: 16 distinct words, 16 service cycles.
+    // this takes the word-serial path: 16 distinct words, 16 elections plus
+    // the one registered delivery cycle = 17 service cycles.
     Access store;
     store.is_load = false;
     store.dest = 0;
     store.warp = 5;
-    store.service_cycles = 16;
+    store.service_cycles = 17;
     const uint32_t base = 100u * 32u;
     for (int i = 0; i < kLanes; i++) {
         const uint32_t l = static_cast<uint32_t>(i);
@@ -505,7 +508,7 @@ TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
     Access load;
     load.is_load = true;
     load.dest = 11;
-    load.service_cycles = 2;
+    load.service_cycles = 3;
     for (int i = 0; i < kLanes; i++) {
         load.word[static_cast<size_t>(i)] = (i < 16) ? word_a : word_b;
     }
