@@ -217,8 +217,14 @@ direction select) on the ARM cycle, writing the slot and setting its ready bit a
 edge. **The cost is zero on the schedule**: the sidecar's ready bit already trailed by one
 cycle, so the split spends slack the admission distance contained — the head is still
 poppable at push+2, `tb_smem_unit`'s expectations are untouched, and the only added state is
-those 35 flops. P14 round 2 is the re-probe. P12 stays on hold behind the gate; the P9
-streamer re-fit is harvested green (+0.339 ns) and P10 is in flight.
+those 35 flops. **Round 2 harvested 2026-08-02: slack −1.416 → −0.721 ns** at 9,291 ALM /
+16,097 regs / 32 M10K — the detector family is gone from the violators; the residual is the
+former second tier, essentially unmoved: `pend_word_q` → phase mux → write-net stage 0 →
+cut 0 at −0.706 (routing-dominated), plus probe-scaffolding stragglers near −0.6. The
+round-3 response is a user decision. P12 stays on hold behind the gate; the P9 streamer
+re-fit is harvested green (+0.339 ns); the P10 re-fit failed its 133 MHz gate on a
+PE-placement pathology (−2.375; a zero-logic-level PE→PE hop paying 7.8 ns of interconnect)
+and a quiet solo re-fit is testing the placement-variance hypothesis.
 
 **Registered scratchpad divergences vs the sim's idealized phased charge (sim n = fast ? 2 :
 W), re-derived at the narrowed geometry.** The fast STORE now converges exactly (RTL n = 2 =
