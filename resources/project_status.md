@@ -238,8 +238,14 @@ the engine client's "a presented row lands on the bank ports two cycles later" c
 all unchanged and `tb_smem_unit` passes untouched; an input rank registers the unrouted
 payload at the same width as the cut it replaces. P12 stays on hold behind the gate; the P9 streamer
 re-fit is harvested green (+0.339 ns); the P10 re-fit failed its 133 MHz gate on a
-PE-placement pathology (−2.375; a zero-logic-level PE→PE hop paying 7.8 ns of interconnect)
-and a quiet solo re-fit is testing the placement-variance hypothesis.
+PE-placement pathology (−2.375; a zero-logic-level PE→PE hop paying 7.8 ns of interconnect).
+**User decision 2026-08-02: P10 timing is DEFERRED to integration-phase fit-effort work** —
+fit effort and settings will be revisited as more units compose, and the acceptance bar for
+now is that the logic paths are reasonable, which they are (the violators are interconnect
+and fan-out families; the worst logic-bearing path is the §2.2 key replicas at −0.695 and
+shallow). Resources and the −545 ALM delta stand as harvested; no further P10 rounds now,
+and P12's timing floor inherits the same stance (its 86 M10K / 112 DSP composition
+assertions remain the hard part when it runs).
 
 **Registered scratchpad divergences vs the sim's idealized phased charge (sim n = fast ? 2 :
 W), re-derived at the narrowed geometry.** The fast STORE now converges exactly (RTL n = 2 =
