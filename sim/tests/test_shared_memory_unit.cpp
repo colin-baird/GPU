@@ -15,6 +15,10 @@
 //   * `bank_conflict_degree` purity: all-same-word -> 1; stride-1 distinct ->
 //     1; stride-num_banks -> WARP_SIZE; k-way conflict for k in {2,4,8,16,32};
 //     mixed broadcast + conflict (broadcast merge BEFORE bank-residual count).
+//   * `smem_access_pattern` classification: one hand-built vector per class
+//     (IDENTITY / XOR_PERM / BROADCAST / SEG_BROADCAST / ROW_PERM /
+//     MULTI_ROW / CONFLICTED), class-precedence order, and active-mask
+//     exclusion of stale inactive-lane addresses.
 //   * `SharedMemoryUnit` occupancy = bram_latency + degree for degree in
 //     {1,2,4,8,16,32}; result NOT visible before the last cycle.
 //   * Stats: shared_mem_loads / shared_mem_stores / shared_mem_bank_conflicts
@@ -211,6 +215,111 @@ TEST_CASE("bank_conflict_degree: broadcast merge happens BEFORE bank residual co
     b.fill(5u << 2);
     b[7] = (5u + 32u) << 2;
     REQUIRE(bank_conflict_degree(b, 32) == 2);
+}
+
+// ---------------------------------------------------------------------------
+// smem_access_pattern classification tests. The classifier is observation
+// only (it feeds the shared_mem_pattern_loads/_stores histograms), but its
+// classes are the vocabulary of the scratchpad datapath-cost analysis, so
+// each class is pinned by a hand-built address vector and each boundary
+// between classes by an adversarial near-miss.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("smem_access_pattern: aligned stride-1 -> IDENTITY", "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    // word(l) = R*32 + l for any row R: one shared bank row, bank l serves
+    // lane l. The dominant workload idiom (base + lane*4 at an aligned base).
+    for (uint32_t row : {0u, 1u, 57u}) {
+        std::array<uint32_t, WARP_SIZE> a{};
+        for (uint32_t l = 0; l < WARP_SIZE; ++l) a[l] = (row * 32u + l) << 2;
+        REQUIRE(smem_access_pattern(a, 32) == P::IDENTITY);
+    }
+}
+
+TEST_CASE("smem_access_pattern: constant-XOR lane mapping -> XOR_PERM",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    // word(l) = R*32 + (l ^ s): the butterfly-reduction idiom (s = power of
+    // two) and the single-span tile-swizzle idiom (s = quad-granular key).
+    for (uint32_t s : {1u, 2u, 4u, 8u, 16u, 12u, 28u}) {
+        std::array<uint32_t, WARP_SIZE> a{};
+        for (uint32_t l = 0; l < WARP_SIZE; ++l) a[l] = (96u + (l ^ s)) << 2;
+        REQUIRE(smem_access_pattern(a, 32) == P::XOR_PERM);
+    }
+}
+
+TEST_CASE("smem_access_pattern: one distinct word -> BROADCAST, whatever the mask",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    std::array<uint32_t, WARP_SIZE> a{};
+    a.fill(77u << 2);
+    REQUIRE(smem_access_pattern(a, 32) == P::BROADCAST);
+    // A single active lane accesses a single word: BROADCAST by precedence,
+    // not IDENTITY -- there is no routing to do (the uniform scalar-store
+    // idiom under divergence).
+    std::array<uint32_t, WARP_SIZE> b{};
+    b[3] = (64u + 3u) << 2;
+    REQUIRE(smem_access_pattern(b, 32, 1u << 3) == P::BROADCAST);
+}
+
+TEST_CASE("smem_access_pattern: same-row duplicate words -> SEG_BROADCAST",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    // Lane groups of 4 share a word; 8 distinct words, all in one bank row,
+    // distinct banks (degree 1). Not XOR-mappable (duplicates), not a
+    // broadcast (more than one word).
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) a[l] = (32u + (l >> 2) * 4u) << 2;
+    REQUIRE(bank_conflict_degree(a, 32) == 1);
+    REQUIRE(smem_access_pattern(a, 32) == P::SEG_BROADCAST);
+}
+
+TEST_CASE("smem_access_pattern: same-row non-XOR permutation -> ROW_PERM",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    // Rotation by 1 is a bijection onto the banks (degree 1) but not a
+    // constant-XOR mapping: adversarial against a classifier that only
+    // checks lane 0's key. word(l) = R*32 + ((l + 1) & 31).
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) a[l] = (64u + ((l + 1u) & 31u)) << 2;
+    REQUIRE(bank_conflict_degree(a, 32) == 1);
+    REQUIRE(smem_access_pattern(a, 32) == P::ROW_PERM);
+}
+
+TEST_CASE("smem_access_pattern: row-straddling stride-1 -> MULTI_ROW",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    // word(l) = 16 + l: still one word per bank (degree 1), but lanes 0..15
+    // sit in bank row 0 and lanes 16..31 in bank row 1 -- a single shared
+    // row address cannot serve it. Adversarial against classifying by
+    // degree + bank-coverage alone.
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) a[l] = (16u + l) << 2;
+    REQUIRE(bank_conflict_degree(a, 32) == 1);
+    REQUIRE(smem_access_pattern(a, 32) == P::MULTI_ROW);
+}
+
+TEST_CASE("smem_access_pattern: degree >= 2 -> CONFLICTED, before any shape test",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    // The mlp repack idiom: 2-way bank conflict. Precedence: CONFLICTED wins
+    // even though the addresses have other structure.
+    REQUIRE(smem_access_pattern(k_way_conflict(2, 32), 32) == P::CONFLICTED);
+    REQUIRE(smem_access_pattern(all_one_bank_distinct(32), 32) == P::CONFLICTED);
+}
+
+TEST_CASE("smem_access_pattern: inactive lanes' stale addresses are excluded",
+          "[shared_memory]") {
+    using P = Stats::SmemAccessPattern;
+    // Active lanes 0..15 are aligned stride-1 (identity); inactive lanes
+    // 16..31 carry stale addresses that would classify as CONFLICTED if
+    // counted (all in bank 0, distinct rows). Mirrors bank_conflict_degree's
+    // active-mask contract (spec sec 2.6).
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < 16; ++l) a[l] = l << 2;
+    for (uint32_t l = 16; l < WARP_SIZE; ++l) a[l] = (l * 32u) << 2;
+    REQUIRE(smem_access_pattern(a, 32, 0x0000FFFFu) == P::IDENTITY);
+    REQUIRE(smem_access_pattern(a, 32) == P::CONFLICTED);
 }
 
 TEST_CASE("bank_conflict_degree: bank index uses (byte_addr >> 2) & (num_banks-1)",

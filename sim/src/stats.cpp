@@ -160,6 +160,21 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
                 << shared_mem_conflict_histogram[n] << "\n";
         }
     }
+    {
+        static const char* const kPatternNames[kNumSmemPatterns] = {
+            "identity", "xor-perm", "broadcast", "seg-broadcast",
+            "row-perm", "multi-row", "conflicted"};
+        out << "Access-pattern hist (loads/stores):\n";
+        for (size_t n = 0; n < kNumSmemPatterns; ++n) {
+            if (shared_mem_pattern_loads[n] == 0 &&
+                shared_mem_pattern_stores[n] == 0) {
+                continue;
+            }
+            out << "  " << std::setw(13) << kPatternNames[n] << ": "
+                << shared_mem_pattern_loads[n] << " / "
+                << shared_mem_pattern_stores[n] << "\n";
+        }
+    }
     out << "\n";
 
     out << "--- Tensor Core ---\n";
@@ -341,6 +356,18 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     for (uint32_t n = 0; n < WARP_SIZE; ++n) {
         if (n > 0) out << ", ";
         out << shared_mem_conflict_histogram[n];
+    }
+    out << "],\n";
+    out << "  \"shared_mem_pattern_loads\": [";
+    for (size_t n = 0; n < kNumSmemPatterns; ++n) {
+        if (n > 0) out << ", ";
+        out << shared_mem_pattern_loads[n];
+    }
+    out << "],\n";
+    out << "  \"shared_mem_pattern_stores\": [";
+    for (size_t n = 0; n < kNumSmemPatterns; ++n) {
+        if (n > 0) out << ", ";
+        out << shared_mem_pattern_stores[n];
     }
     out << "],\n";
 

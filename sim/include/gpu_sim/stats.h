@@ -201,6 +201,29 @@ struct Stats {
     // coalesced/broadcast (degree 1), index 31 = worst-case 32-way conflict.
     // Mirrors the shape of unique_lines_histogram.
     std::array<uint64_t, WARP_SIZE> shared_mem_conflict_histogram{};
+    // Lane->bank routing shape of a SHLD/SHST access -- the scratchpad
+    // datapath capability a single-cycle service of the access would require.
+    // Computed over ACTIVE lanes only by smem_access_pattern()
+    // (shared_memory_unit.h), the peer of bank_conflict_degree(); indexes
+    // shared_mem_pattern_loads / shared_mem_pattern_stores below. Ordered
+    // from cheapest routing to most general.
+    enum class SmemAccessPattern : uint8_t {
+        IDENTITY = 0,   // one shared bank row, bank(l) == l -- fixed mapping
+        XOR_PERM,       // one shared bank row, bank(l) == l ^ s, constant s
+        BROADCAST,      // all active lanes access one single word
+        SEG_BROADCAST,  // one shared bank row, degree 1, duplicate words
+        ROW_PERM,       // one shared bank row, non-XOR lane<->bank permutation
+        MULTI_ROW,      // degree 1 but banks addressed at differing rows
+        CONFLICTED,     // bank_conflict_degree >= 2 (multicycle regardless)
+        COUNT
+    };
+    static constexpr size_t kNumSmemPatterns =
+        static_cast<size_t>(SmemAccessPattern::COUNT);
+    // Access-pattern histograms, one entry per SmemAccessPattern, split by
+    // direction because loads exercise the read-routing datapath and stores
+    // the write-routing datapath.
+    std::array<uint64_t, kNumSmemPatterns> shared_mem_pattern_loads{};
+    std::array<uint64_t, kNumSmemPatterns> shared_mem_pattern_stores{};
     // SHST accesses that started draining (popped from shared_mem_fifo_)
     // while the tensor streamer held its SMEM read-port grant -- the direct
     // observability signal for the dual-port write-port overlap (spec sec

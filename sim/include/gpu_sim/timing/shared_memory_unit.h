@@ -33,6 +33,19 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
                               uint32_t num_banks,
                               uint32_t active_mask = 0xFFFFFFFFu);
 
+// Classifies a warp's ACTIVE-lane word accesses by the lane->bank routing
+// shape a single-cycle service would require of the scratchpad datapath
+// (Stats::SmemAccessPattern). Peer of bank_conflict_degree() -- same inputs,
+// same active-lane exclusion -- and the single source of truth for the
+// shared_mem_pattern_loads / shared_mem_pattern_stores histograms.
+// Precedence: degree >= 2 -> CONFLICTED; one distinct word -> BROADCAST;
+// differing bank rows -> MULTI_ROW; then within a single shared bank row:
+// duplicate words -> SEG_BROADCAST, bank(l) == l ^ s for one constant s ->
+// IDENTITY (s == 0) or XOR_PERM, anything else -> ROW_PERM.
+Stats::SmemAccessPattern smem_access_pattern(
+    const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
+    uint32_t active_mask = 0xFFFFFFFFu);
+
 // Per-SM scratchpad backend. Pops one AddrGenFIFOEntry from the cross-stage
 // shared_mem_fifo_ at a time, runs the bank-parallel residual-mask drain
 // (cycles = max distinct words per bank, broadcast-aware) plus a fixed BRAM

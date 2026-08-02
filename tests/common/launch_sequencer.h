@@ -34,6 +34,8 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -94,6 +96,23 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
         }
     }
     result.panicked = model.is_panicked();
+
+    // Optional per-launch SMEM access-pattern dump (stderr, machine-parsable):
+    // set GPU_SIM_SMEM_PATTERN_DUMP=1 to emit one line per launch with the
+    // Stats::SmemAccessPattern histograms, for aggregation across a
+    // multi-launch chain whose harness does not otherwise print Stats.
+    if (const char* dump = std::getenv("GPU_SIM_SMEM_PATTERN_DUMP");
+        dump != nullptr && dump[0] == '1') {
+        std::fprintf(stderr, "SMEM_PATTERN %s loads", step.elf_path.c_str());
+        for (uint64_t c : result.stats.shared_mem_pattern_loads) {
+            std::fprintf(stderr, " %llu", static_cast<unsigned long long>(c));
+        }
+        std::fprintf(stderr, " stores");
+        for (uint64_t c : result.stats.shared_mem_pattern_stores) {
+            std::fprintf(stderr, " %llu", static_cast<unsigned long long>(c));
+        }
+        std::fprintf(stderr, "\n");
+    }
     return result;
 }
 

@@ -80,6 +80,55 @@ uint32_t bank_conflict_degree(const std::array<uint32_t, WARP_SIZE>& addresses,
     return cycles;
 }
 
+Stats::SmemAccessPattern smem_access_pattern(
+    const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
+    uint32_t active_mask) {
+    using P = Stats::SmemAccessPattern;
+    assert(num_banks > 0 && (num_banks & (num_banks - 1)) == 0 &&
+           "smem_access_pattern: num_banks must be a nonzero power of two");
+    assert(active_mask != 0 &&
+           "smem_access_pattern: active_mask must be non-zero");
+    if (bank_conflict_degree(addresses, num_banks, active_mask) > 1) {
+        return P::CONFLICTED;
+    }
+    const uint32_t bank_mask = num_banks - 1;
+    const uint32_t row_shift = static_cast<uint32_t>(__builtin_ctz(num_banks));
+
+    // Single degree-1 sweep over the active lanes: every bank holds at most
+    // one distinct word, so a re-touched bank is necessarily a broadcast
+    // duplicate. Fold the per-lane facts -- one shared word, one shared bank
+    // row, one constant XOR key bank(l) == (l ^ s) & bank_mask -- as flags.
+    uint32_t banks_seen = 0;
+    bool first = true;
+    uint32_t first_word = 0, first_row = 0, first_key = 0;
+    bool single_word = true, single_row = true, single_key = true;
+    bool duplicate_words = false;
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        if (!(active_mask & (1u << i))) continue;
+        const uint32_t word = addresses[i] >> 2;
+        const uint32_t bank = word & bank_mask;
+        const uint32_t row = word >> row_shift;
+        const uint32_t key = bank ^ (i & bank_mask);
+        if (first) {
+            first = false;
+            first_word = word;
+            first_row = row;
+            first_key = key;
+        } else {
+            single_word &= (word == first_word);
+            single_row &= (row == first_row);
+            single_key &= (key == first_key);
+        }
+        duplicate_words |= ((banks_seen >> bank) & 1u) != 0;
+        banks_seen |= (1u << bank);
+    }
+    if (single_word) return P::BROADCAST;
+    if (!single_row) return P::MULTI_ROW;
+    if (duplicate_words) return P::SEG_BROADCAST;
+    if (single_key) return first_key == 0 ? P::IDENTITY : P::XOR_PERM;
+    return P::ROW_PERM;
+}
+
 SharedMemoryUnit::SharedMemoryUnit(uint32_t num_banks,
                                    uint32_t bram_latency_cycles,
                                    Stats& stats, bool dual_port)
@@ -280,6 +329,12 @@ void SharedMemoryUnit::evaluate() {
            "bank_conflict_degree must be in [1, popcount(active_mask)]");
     stats_.shared_mem_bank_conflicts += (degree - 1);
     stats_.shared_mem_conflict_histogram[degree - 1]++;
+    const Stats::SmemAccessPattern pattern = smem_access_pattern(
+        front.trace.mem_addresses, num_banks_, front.trace.active_mask);
+    auto& pattern_hist = front.trace.is_shared_load
+                             ? stats_.shared_mem_pattern_loads
+                             : stats_.shared_mem_pattern_stores;
+    pattern_hist[static_cast<size_t>(pattern)]++;
 }
 
 void SharedMemoryUnit::commit() {
