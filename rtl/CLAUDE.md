@@ -193,6 +193,42 @@ function: any sim boundary that cannot be expressed as a wire-level trace
 record is a boundary that would not have mapped to RTL — finish that
 boundary's `timing_discipline.md` refactor before capturing it.
 
+## Test-authoring timing: settle the microarchitecture first
+
+A unit under active microarchitectural iteration — timing-closure rounds, fit
+probes, datapath reshapes — is in its **exploration window**. Authoring
+structure-coupled verification collateral (directed L1 scenario suites, SVA,
+mutation arms, lockstep models) against a shape still expected to change pays
+the full authoring cost once per round for one unit's worth of coverage, so
+during the window:
+
+- **Mechanical gates still bind.** L0 everywhere, a smoke TB per new module,
+  and whatever existing L2 replay / L3 lockstep collateral survives the reshape
+  cheaply keeps running. Tier 1 remains a hard gate — the window relaxes
+  *authoring*, never verification.
+- **Substantial test authoring is deferred.** No new directed L1 suites, SVA
+  properties, mutation arms, or lockstep models for the unit until it settles.
+- **The window is tracked.** The unit carries an `UNTESTED.md` entry (alongside
+  any `SYNTH-PENDING` tag) for as long as it is open — a unit cannot quietly
+  reach DONE with its ladder rungs deferred.
+
+The window **closes** when the unit's microarchitecture is **settled**: timing
+closed at its gate constraint, the L4 fit verdict harvested, and the one-time
+sim realignment done — the same convergence event the standing small-divergence
+policy keys on. At that point the full ladder rebuild (L1 + mutation gates,
+recaptured L2, L3 lockstep) is the next work item, and the root dispatch rules
+apply in full — in particular the timing-claims enumeration, written once
+against the final shape. Deferred is not diluted.
+
+**Bug-yield logging (required).** Every test authoring or update pass appends
+one entry to the RTL Test-Yield Log in `resources/project_status.md`: date,
+unit, scope of the pass, and each bug it surfaced — or explicitly **"none"**.
+Zero-yield entries are mandatory; a bugs-only log cannot show that the effort
+isn't paying off. Independently, when any RTL bug is found by any means, record
+which gate caught it (authored L1/SVA, replay, lockstep, mutation gate, Quartus,
+review). The log exists to answer two questions: do authored tests find bugs,
+and what fraction of bugs do they find that nothing else did.
+
 ## Validation tiers
 
 - **Tier 1 — per-commit, local, minutes.** L0 across the tree, plus L1–L3 for
@@ -219,4 +255,5 @@ boundary's `timing_discipline.md` refactor before capturing it.
 | RTL file added, removed, renamed, or responsibilities changed | `/resources/rtl_arch.md` |
 | Wrapper in `rtl/prim/` added, resized, or re-mapped | `fpga_resource_budget.md` (estimate → fit-confirmed) |
 | Intentional cycle-level divergence from the timing model | Flag to user first; then spec, and `timing_reference_traces.md` if the reference trace was the thing that was wrong |
+| Test authoring/update pass on an RTL unit, or an RTL bug found by any gate | Append to the RTL Test-Yield Log in `resources/project_status.md` (zero-yield entries included; every bug names the gate that caught it) |
 | A **(planned)** tool or harness piece lands | Remove its tag here; root `AGENTS.md` Key References if it ships a new doc |

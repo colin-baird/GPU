@@ -236,6 +236,17 @@ sim-only — the scratchpad's SIMT push, engine write, and writeback edges are T
 those units land; the DSP-headroom re-check is owed at scalar-multiply/SFU bring-up; the
 stall-distribution decision and the 150 MHz cluster campaign re-open at full-SM floorplanning.
 
+## RTL Test-Yield Log
+
+Evidence base for the settle-first test-authoring policy (`rtl/CLAUDE.md` § Test-authoring
+timing). One row per test authoring/update pass — **zero-yield passes are logged too** — plus one
+row per RTL bug found by any gate, naming the gate that caught it. The log answers: do authored
+tests find bugs, and what fraction of bugs do they find that nothing else did?
+
+| Date | Unit | Event | Detail | Bugs found (gate that caught each) |
+|---|---|---|---|---|
+| — | — | — | (no entries yet — policy adopted 2026-08-02; the first entries land with the SMEM ladder rebuild after the P13 fit gate) | — |
+
 ## Key Real-Weights Gates
 
 Opt-in (skip without `models/gpt2/artifacts/`). Most have always-on synth counterparts in CI (`gpt2_prefill_cc_synth*`, `gpt2_decode_batch_synth*`, and `gpt2_decode_gen_synth` for the decode-step machinery); `gpt2_decode_step_cc_bench` and `gpt2_generate_cc_bench` are real-only, and the t200/t288 reference gates have no synth counterpart.
