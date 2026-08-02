@@ -12,6 +12,6 @@
     "ge": 0
   },
   "registers": {
-    "expect": "~13.7K informational: smem_unit's ~11.5K FF (8,356 of 4 x 2,089 b decoupling FIFO + ~3,085 of pending/gather state + counters) plus ~2.2K of probe scaffolding. A count near 5K would mean the FIFO left the flops for block RAM (rule 2), which the m10k assertion also catches"
+    "expect": "~13.8K informational: smem_unit's ~11.6K FF (8,436 of 4 x 2,109 b decoupling FIFO + ~3,150 of pending entry, residual/capture state and result gather) plus ~2.2K of probe scaffolding. A count near 5K would mean the FIFO left the flops for block RAM (rule 2), which the m10k assertion also catches. The m10k equality doubles as the shared-read-row packing question: FEWER than 32 is a budget-row finding (the TMEM 64->52 mechanism), surfaced as a loud assertion failure on purpose"
   }
 }

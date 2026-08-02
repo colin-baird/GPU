@@ -1,8 +1,19 @@
-# Quartus project setup for the smem_unit scratchpad fit probe.
-# Usage (on the worker, inside the job dir): quartus_sh -t setup.tcl
+# Quartus project setup for the smem_unit scratchpad fit probes (P13a/P13b).
+# Usage (on the worker, inside the job dir): quartus_sh -t setup.tcl <a|b>
+#   a: ENG_WRITE_CLIENT = 0 (dedicated engine write ports), rev smem_p13a
+#   b: ENG_WRITE_CLIENT = 1 (engine as a write-network client), rev smem_p13b
 # Sources are rsync'd flat into the job dir; the file set is hand-synced to
 # rtl/synth_probe_smem.f (packages first) until the generator lands.
-set rev smem
+set variant [lindex $quartus(args) 0]
+if {$variant eq "a"} {
+    set eng_client 0
+} elseif {$variant eq "b"} {
+    set eng_client 1
+} else {
+    puts "ERROR: pass the probe variant (quartus_sh -t setup.tcl a|b)"
+    exit 1
+}
+set rev smem_p13$variant
 project_new $rev -overwrite
 set_global_assignment -name FAMILY "Cyclone V"
 set_global_assignment -name DEVICE 5CSEBA6U23I7
@@ -26,6 +37,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE smem_serial_drain.sv
 set_global_assignment -name SYSTEMVERILOG_FILE smem_unit.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_smem.sv
 set_global_assignment -name SDC_FILE clocks.sdc
+set_parameter -name ENG_WRITE_CLIENT $eng_client
 # All data/control ports virtual; clk stays a real pin for the clock network.
 foreach p {rst_n din dout} {
     set_instance_assignment -name VIRTUAL_PIN ON -to $p
