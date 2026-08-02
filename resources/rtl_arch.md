@@ -651,9 +651,10 @@ plus its `TraceEvent` -- and the fixed-mapping routing types.
   `fast_load`, `fast_store`, the `NET_STAGES`-wide network `mode` and `value`, and the
   `shared_row` / `shared_oob` a row-uniform access reads. `smem_route_ctrl_t` (20 b,
   `ROUTE_CTRL_W`) is the queued form, with the access's direction already applied to the two fast
-  bits; one FIFO slot is `FIFO_REC_W = ROUTE_CTRL_W + FIFO_ENTRY_W` = 2,109 b. The EXTERNAL push
-  port stays an `smem_fifo_entry_t` -- the verdict is computed inside the scratchpad, at the queue's
-  input, so the widened record is private to it.
+  bits. **The verdict does NOT widen the FIFO record**: a queue slot is a bare
+  `FIFO_ENTRY_W` = 2,089 b entry and the controls travel beside the queue in `smem_unit`'s verdict
+  sidecar, so there is no `FIFO_REC_W`. The EXTERNAL push port is an `smem_fifo_entry_t` either
+  way -- the verdict is computed inside the scratchpad, at the queue's input.
 - **The write network's record**, `{valid, row[7:0], data[31:0]}` = `WREC_W` 41 b with
   `WREC_VALID_BIT` on top (`butterfly_net`'s merge key). Carrying the row alongside the data is what
   lets a fast store span several bank rows: each bank takes its write-port row from the record
@@ -782,9 +783,10 @@ in exactly its distinct-word count of ELECTIONS -- two cycles each.
 ### `core/smem_unit.sv`
 
 The SM-facing scratchpad (spec §5.7). It owns the storage (one `smem_bank_array`), the SIMT
-decoupling FIFO (one `rtl/common/fifo_reg` at 4 x 2,109 b), the routability detector at that queue's
-input, the two `common/butterfly_net` instances that route one queued access to the banks, the
-word-serial drain that serializes an access the networks cannot route in one cycle, the two
+decoupling FIFO (one `rtl/common/fifo_reg` at 4 x 2,089 b), the routability detector at that queue's
+input with its verdict sidecar, the two `common/butterfly_net` instances that route one queued
+access to the banks, the word-serial drain that serializes an access the networks cannot route in
+one cycle, the two
 port-grant pop gates, and the loser-holds writeback buffer. Four edges: the SIMT push, the writeback,
 the tensor streamer's read port (the exact flip of `tensor_stage`'s frozen scratchpad group), and the
 copy engine's write port.
@@ -864,17 +866,39 @@ copy engine's write port.
   the occupancy stops short of them, so the predicate is `no queued entry && no draining store &&
   wr_pipe_q == 0`. `busy_q` is deliberately NOT extended to cover the flight time; `eng_wr_port_busy_q`
   is likewise unchanged, the engine self-serializing by grant.
-- **The verdict rides the queued record, never the bank-access path.** `smem_route_detect` sits on
-  the push side; `smem_unit` applies the entry's direction to the detector's two fast bits and pushes
-  `{ctrl, entry}` into the FIFO. The controls are then constants for the access's whole occupancy.
+- **The verdict waits in a SIDECAR, never in the bank-access path and never in the queue record.**
+  `smem_route_detect` sits on the push side; `smem_unit` applies the entry's direction to the
+  detector's two fast bits and registers the result into a 4-slot bank of `smem_route_ctrl_t`
+  (`sc_ctrl_q`) at the push edge. **The endpoint is the point**: the detector's 32-lane disagreement
+  folds get one period, and they now land on twenty flops the fitter can place beside them instead
+  of on a field of the 4 x 2,089 b queue array, whose slots are spread across the unit and sit
+  behind the queue's shift muxes. The controls are then constants for the access's whole occupancy.
+  - *Mirror pointers, not a shift.* `sc_wr_ptr_q` advances on every push and `sc_rd_ptr_q` on every
+    pop; `head_ctrl` is `sc_ctrl_q[sc_rd_ptr_q]`. The invariant is `fifo_reg`'s: the queue is
+    strictly in-order and a pop never moves its write side, so the *k*-th push and the *k*-th pop
+    name the same slot on both sides and the mirrors cannot drift (`fifo_pushes_q`'s low bits are
+    `sc_wr_ptr_q`, available as a cross-check). An elaboration guard holds `FIFO_DEPTH` to a power
+    of two, which is what makes a free-running counter a mirror.
+  - *The ready gate costs the schedule's one push-relative cycle.* `sc_ready_q[s]` is set the edge
+    AFTER the verdict lands and cleared by the pop that consumes the slot, and `fifo_pop` gains
+    `&& sc_ready_q[sc_rd_ptr_q]`. So **a head is poppable at push + 2, never at push + 1** -- the
+    FIFO-admission `+1`, a registered divergence from the timing model (see `UNTESTED.md` and
+    `project_status.md`). Everything downstream of the pop is unchanged. Quiescence needs no sidecar
+    term: `fifo_reg` registers head validity at the push edge, one cycle ahead of the ready bit, so
+    a staged entry is already covered by the conservative queue term.
+- **`res_data_q`'s enables read only registers.** The 1,024-register result bank is cleared on
+  `just_popped_q` rather than on `fifo_pop`, keeping the pop cone's fan-in (grant gate, sidecar
+  ready bit, busy predicate) off 1,024 register enables. Landing the clear a cycle late is safe at
+  both ends: the earliest capture write is `t+3` (a fast load's `cap2` rank), and the previous
+  access's result left through `wb_data_q` at its take, strictly before the pop that follows it.
 - **The read side is one shared row plus enables.** A fast load reads its verdict row on every bank
   and un-permutes through the read network with the access's own controls (which deliver `bank(l)`'s
   word to lane *l*); a slow load enables delivery rank 2's registered elected bank alone and
   runs the network in **duplicate** mode from the capture stage's `cap_bank_q` (one further behind,
   matching the read data), broadcasting that bank's word to all 32 lanes -- the free merge that
   retires every same-word lane at once. An out-of-range word enables nothing and the
-  lane's slot is forced to zero; the pop clears all 32 slots, so an inactive lane reads zero, which
-  is what the functional model puts in `trace.results`.
+  lane's slot is forced to zero; each access clears all 32 slots (on `just_popped_q`, above), so an
+  inactive lane reads zero, which is what the functional model puts in `trace.results`.
 - **The write side is one record per lane.** `{valid, row, data}`, with `valid` clearing an inactive,
   unserved or out-of-range lane -- that clearing IS the store drop, and no separate suppression
   exists. A fast store uses the access's own controls, so rows differ per lane and each bank takes
@@ -922,19 +946,21 @@ copy engine's write port.
 - Sim mirror: `SharedMemoryUnit` (`sim/.../timing/shared_memory_unit.{h,cpp}`) plus the cross-stage
   `shared_mem_fifo_` it pops -- `timing_discipline.md` rows 20, 21(a) and 25.
 - **Ladder: L0 + SMOKE ONLY.** The datapath is a prototype pending its fit result, so `tb/smem_unit/`
-  carries one vector per path and the schedule, and the adversarial rungs -- SVA, mutation gates,
+  carries one vector per path, the schedule, and the FIFO-admission distance (a directed check that
+  the pop fires at push + 2 and not at push + 1, plus back-to-back pushes of opposite verdicts each
+  popping with their own sidecar slot's controls); the adversarial rungs -- SVA, mutation gates,
   lockstep, SIMT-face replay -- are rebuilt against the fit-confirmed shape. Logged in `UNTESTED.md`.
 - **Fit:** P11 (`synth_probe_smem` -- `rtl-smem`) **FAILED 2026-08-01** on the predecessor datapath:
   the full-width single-cycle scatter measured 42,701 / 41,910 ALM (102%) and the relation-matrix
   redesign placed at 27.1 K ALM (65%) but was UNROUTABLE. The storage was free in both
   (32 M10K, 0 DSP, rule 2 held). This datapath is the successor; P13a (`ENG_WRITE_CLIENT = 0`) and
   P13b (`= 1`) are its GO/NO-GO gate, and `synth_probe_smem` forwards the parameter so one probe top
-  serves both. Three P13b rounds are harvested: every one **places and routes cleanly** (the P11
-  failure mode is gone) and `m10k == 32` holds, but **timing has not closed** -- latest 12,058 ALM /
-  16,782 regs at **−4.68 ns**, with the write network's own segments now closing and the residual
-  failures in the election serve loop, the read capture and the issue-enable source cones. The
-  two-cycle election, the read network's cut and the pop-registered issue bits above are the
-  response, and the next re-probe is the standing gate. `SYNTH-PENDING`. See
+  serves both. Four P13b rounds are harvested: every one **places and routes cleanly** (the P11
+  failure mode is gone) and `m10k == 32` holds, but **timing has not closed** -- latest 11,947 ALM /
+  17,768 regs at **−1.634 ns**, the worst family being the detector's verdict cone into the FIFO
+  record's verdict field and the second tier a mix of high-fanout pop-cone terms into `res_data_q`
+  and routing-dominated slices at the network cuts. The verdict sidecar and the `just_popped_q`
+  clear above are the response, and the next re-probe is the standing gate. `SYNTH-PENDING`. See
   `fpga_resource_budget.md` for the resource ledger and `rtl/synth/probes/README.md` for the
   round-by-round record.
 
@@ -1186,7 +1212,7 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P9 | `synth_probe_tensor_stage` -- `rtl-tensor-stage` | harvested 2026-07-31 (third fit): 0 M10K / 0 DSP, 4,598 ALM / 10,191 regs, **+0.067 ns -- thin**, re-check at cluster |
 | P10 | `synth_probe_tensor_cluster` -- `rtl-tensor-cluster` | **not yet submitted (`SYNTH-PENDING`)**. Resources pinned as equalities (54 M10K = 52 + 2, 112 DSP) because every part has been fit alone -- any other number means storage was inferred behind the design's back. **Timing is the question**: the sequencer -> stage combinational index leg, measured for the first time, and P9's thin margin under cluster placement pressure |
 | P11 | `synth_probe_smem` -- `rtl-smem` | **FAILED, and the datapath it measured is retired.** The full-width single-cycle scatter came back at 42,701 / 41,910 ALM (102%, unplaceable) and the relation-matrix redesign placed at 27.1 K ALM (65%) but was UNROUTABLE at placement effort 2. Storage was free in both (32 M10K, 0 DSP). Its successor is the fixed-mapping datapath, gated by P13 |
-| P13a / P13b | `synth_probe_smem` -- one run per `ENG_WRITE_CLIENT` value | **not yet submitted.** The successor scratchpad's GO/NO-GO gate; the probe top forwards the parameter, so P13a is `-GENG_WRITE_CLIENT=0` (dedicated engine write ports) and P13b `=1` (the engine as a write-network client), and the delta prices the consolidation. `smem/expected.json`: DSP == 0, fitter Successful, setup slack >= 0, ALM against the ~6-8 K estimate; **`m10k == 32` must be re-argued** -- the read side now shares one row address across all 32 banks, which is the same-control shape that packed TMEM from 64 blocks to 52, so a count BELOW 32 is a finding and a budget change rather than a failure. A count ABOVE 32 is still a rule-2 violation (the 4 x 2,109 b decoupling FIFO inferred into block RAM). **Timing questions**: the detector cone at the FIFO input, the `residual_q -> serve -> residual_q` step loop, and the two butterflies' select fan-out -- the last being P11's failure mode |
+| P13a / P13b | `synth_probe_smem` -- one run per `ENG_WRITE_CLIENT` value | **four rounds harvested, resources/routing PASS, timing still open; round 5 pending (`SYNTH-PENDING`).** Latest (P13b, round 4): 11,947 ALM / 17,768 regs / 32 M10K / 0 DSP, slack **−1.634 ns**, placed and routed cleanly. The successor scratchpad's GO/NO-GO gate; the probe top forwards the parameter, so P13a is `-GENG_WRITE_CLIENT=0` (dedicated engine write ports) and P13b `=1` (the engine as a write-network client), and the delta priced the consolidation at 659 ALM in the client's favor. `smem/expected.json`: DSP == 0, fitter Successful, setup slack >= 0, ALM against the ~6-8 K estimate; **`m10k == 32` had to be re-argued and has held every round** -- the read side shares one row address across all 32 banks, which is the same-control shape that packed TMEM from 64 blocks to 52, so a count BELOW 32 would be a finding and a budget change rather than a failure. A count ABOVE 32 is still a rule-2 violation (the 4 x 2,089 b decoupling FIFO inferred into block RAM). **The standing timing question is the round-4 residual**: the detector's verdict cone at the FIFO input (round 5's verdict sidecar is the response) and the pop-cone fan-in into `res_data_q` -- see the round-by-round record in `rtl/synth/probes/README.md` |
 | P12 | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | **submitted, unharvested (`SYNTH-PENDING`)**. Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 1,024-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces

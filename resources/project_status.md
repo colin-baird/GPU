@@ -125,7 +125,9 @@ against future drift.
 **The SMEM scratchpad cluster is the fixed-mapping successor datapath, at prototype scope**
 (2026-08-01): `smem_pkg` + `smem_bank_array` (32 × `prim_ram_sdp` 32b×256 `OUTPUT_REG=0`, read
 side now ONE shared row address + per-bank enables), `smem_route_detect` (the per-bit XOR/force
-routability detector at the FIFO input; verdict bits ride the queued record), a read butterfly
+routability detector at the FIFO input; its verdict is registered into a 4-slot SIDECAR beside
+the detector's own folds rather than widening the queue record, and each slot's ready bit gates
+the pop), a read butterfly
 and a 41-bit-record write butterfly (`rtl/common/butterfly_net`, merge stages valid-steered,
 low-bit-first stage order = the §5.7 highest-merged-lane store winner), `smem_serial_drain` (the
 word-serial slow path: one distinct word per TWO-CYCLE election with broadcast merge, split into
@@ -134,7 +136,8 @@ a gather half and a serve half with the leader word registered between them), an
 fast store `n = 1`, fast load `n = 2`, slow store `n = 2W + 2`, slow load `n = 2W + 3`: an
 election costs two cycles, its result passes through two registered delivery ranks before it
 touches the banks, and BOTH butterflies carry `PIPE_MASK` register rows — write 2, read 1, the
-read cut being the +1 every load pays; SIMT FIFO + both port-grant gates
+read cut being the +1 every load pays; a head is poppable at push+2, the sidecar's admission +1;
+SIMT FIFO + both port-grant gates
 + loser-holds writeback + `store_path_quiescent_q` + the no-stall freeze exemption all carried
 over; copy-engine write path behind `ENG_WRITE_CLIENT` — 1 = client of the shared write network,
 the preferred form, 0 = dedicated bank-order ports). The frozen fast predicate is the sim's
@@ -182,15 +185,27 @@ failing families are SOURCE cones: the election serve loop (`residual_q`/`pend_w
 `residual_q`, ~10.7 ns), the read capture (`bank_rd_data_q` → `res_data_q`, ~10 ns of five routed
 mux hops off the 32 M10K columns), and the issue-enable fans (`residual_q` → bank read port /
 write-net cut registers, ~9.7–9.9 ns, dominated by the 32-input `|residual_q` fold). The round-4
-response is shipped, one per family — the two-cycle election, ONE `PIPE_MASK` row in the read
-butterfly with a capture alignment rank, and pop-registered issue bits — and **the round-4 P13b
-re-probe is the standing gate**. P12 (composed-cluster fit) stays on hold behind it.
+response was one per family — the two-cycle election, ONE `PIPE_MASK` row in the read butterfly
+with a capture alignment rank, and pop-registered issue bits. **Round 4 (P13b): 11,947 ALM /
+17,768 regs / 32 M10K, slack −1.634 ns** — a 3 ns recovery with resources flat (111 ALM *down*
+against ≈+1.1 K registers), and the failure shape collapsed from three source-cone families to
+one structural item plus sub-nanosecond stragglers: the worst family (~8.1 ns) is the DETECTOR
+VERDICT CONE — active-mask / lane-address bits → the disagreement folds → the verdict field of
+the FIFO record's registers — with the second tier at −0.78..−0.92 in high-fanout pop-cone terms
+into the 1,024 `res_data_q` registers and routing-dominated slices at the network cuts. The
+round-5 response is shipped — the **verdict sidecar** (bare FIFO record, verdict registered into
+a 4 × 20 b bank beside the folds, net ≈+11 FF, costing one cycle of FIFO admission) and clearing
+`res_data_q` on the pop-registered `just_popped_q` — and **the round-5 P13b re-probe is the
+standing gate**. P12 (composed-cluster fit) stays on hold behind it.
 
 **The read-network cut costs +1 cycle on every scratchpad LOAD, and that is an accepted
 divergence pending realignment.** It is the term that makes load and store occupancies differ for
 the first time. Sim-projected cost (sim experiment, not hardware): GPT-2 prefill **+5.26%**,
 softmax **+8.4%**. It joins the two-cycle election and the delivery ranks as registered
-small-divergence entries the post-GO sim realignment folds into one charge model.
+small-divergence entries the post-GO sim realignment folds into one charge model. The list now
+also carries the **FIFO-admission +1** — the verdict sidecar's ready bit makes a head poppable at
+push+2 rather than push+1, the sole observable the sidecar moves and one that may vanish rather
+than be absorbed, since the detector is drawn to migrate into the AGEN stage at LD/ST bring-up.
 
 Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
 the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:

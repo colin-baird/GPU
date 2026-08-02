@@ -183,6 +183,13 @@ uint64_t load_service_cycles(uint32_t distinct_words) {
 // The offset from a load's pop to the cycle its result first presents.
 const uint64_t SMEM_WB_OFFSET = load_service_cycles(1u) + 2u;
 
+// The scratchpad's FIFO admission distance: an entry pushed at p is poppable at
+// p + 2 and no earlier. The head is visible at p+1 (fifo_reg's registered head)
+// and the routing verdict's sidecar slot is announced ready the cycle after
+// that. Everything else in the schedule is stated relative to the POP and does
+// not move with it.
+constexpr uint64_t SMEM_PUSH_TO_POP = 2;
+
 // The flat-vector convention on a wide port: element `index` owns bits
 // [index*width +: width], and Verilator hands anything wider than 64 bits over
 // as an array of 32-bit words.
@@ -277,7 +284,7 @@ struct ExpectComp {
 // ---------------------------------------------------------------------------
 struct SimtAccess {
     uint64_t push_real = 0;   // fifo_push asserted
-    uint64_t pop_real = 0;    // == push_real + 1: fifo_reg's head is REGISTERED
+    uint64_t pop_real = 0;    // == push_real + SMEM_PUSH_TO_POP
     uint32_t distinct_words = 1;
     uint32_t warp = 0;
     uint32_t dest = 0;        // 0 = x0: completes with no writeback
@@ -782,7 +789,7 @@ int main(int argc, char** argv) {
         SimtAccess access;
         access.purpose = purpose;
         access.pop_real = pop_real;
-        access.push_real = pop_real - 1;
+        access.push_real = pop_real - SMEM_PUSH_TO_POP;
         access.distinct_words = distinct_words;
         access.dest = dest;
         access.warp = warp;
@@ -848,6 +855,14 @@ int main(int argc, char** argv) {
             }
             const uint64_t pop_real =
                 std::min(cover_first - 1, cover_last - SMEM_WB_OFFSET);
+            // The push sits SMEM_PUSH_TO_POP cycles ahead of the pop, so a pop
+            // that close to the anchor has nowhere to be pushed from.
+            if (pop_real < SMEM_PUSH_TO_POP) {
+                std::cerr << "replay_tensor_smem_cluster: a recorded busy "
+                             "window starts too close to the trace anchor to "
+                             "be reproduced\n";
+                return 2;
+            }
             // The pop may not land inside the previous grant, and the injected
             // access's first bank read (pop+1) may not land on or before the
             // cycle the streamer captures that grant's last row (its release).
@@ -1056,9 +1071,13 @@ int main(int argc, char** argv) {
         dut.tick();
         dut.core.fifo_push = 0;
         for (int i = 0; i < SMEM_ENTRY_WORDS; i++) dut.core.fifo_entry[i] = 0;
-        // pop at +1, a fast load's two service cycles, so the result first
-        // reads high at pop + SMEM_WB_OFFSET and holds there until the take.
-        for (uint64_t i = 0; i < SMEM_WB_OFFSET; i++) dut.tick();
+        // The push edge above has already been ticked, so what remains is the
+        // rest of the admission distance plus a fast load's own offset: the
+        // result first reads high at pop + SMEM_WB_OFFSET and holds there
+        // until the take.
+        for (uint64_t i = 0; i < SMEM_PUSH_TO_POP + SMEM_WB_OFFSET - 1; i++) {
+            dut.tick();
+        }
         if (dut.core.wb_valid_q == 0) {
             census_line();
             return report_divergence(

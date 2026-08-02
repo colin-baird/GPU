@@ -66,14 +66,16 @@
 // The scratchpad routes lanes to banks through two butterfly networks whose
 // per-stage controls are a 2-bit {mode, value} pair per bank-index bit. The
 // verdict below is what a detector computes from the 32 lane word indices
-// ONCE, at the FIFO input, and what then rides the queued record: the
-// fast-path decision plus the 10 control bits and the shared row a fast
-// access needs. It never sits in the bank-access path.
+// ONCE, at the FIFO input, and what then waits BESIDE the queue until its
+// entry is popped: the fast-path decision plus the 10 control bits and the
+// shared row a fast access needs. It never sits in the bank-access path.
 //
 // smem_route_verdict_t is the detector's raw answer, carrying BOTH direction
 // verdicts because the detector does not read the access's direction;
-// smem_route_ctrl_t is what the queue carries, with the direction already
-// applied to select one of them.
+// smem_route_ctrl_t is the sidecar's form, with the direction already applied
+// to select one of them. A queue slot itself holds the BARE entry — the
+// verdict does not widen the record, because a fold with one period to spend
+// needs a placeable endpoint far more than it needs a shared one.
 //
 // The write network's payload is one record per lane: the lane's store word,
 // the bank row it targets, and a valid bit. Carrying the row alongside the
@@ -178,14 +180,12 @@ package smem_pkg;
         logic                    shared_oob;
     } smem_route_ctrl_t;
 
+    // Width of smem_route_ctrl_t, the same field-sum form as FIFO_ENTRY_W. One
+    // queue slot's worth of routing controls: the verdict does NOT widen the
+    // FIFO record, it lives beside the queue in the scratchpad's verdict
+    // sidecar, so a slot holds a bare FIFO_ENTRY_W entry.
     localparam int ROUTE_CTRL_W = 1 + BANK_SEL_W + BANK_SEL_W
                                 + BANK_ROW_W + 1;              // 20
-
-    // What one FIFO slot holds: the routing controls above the entry. The
-    // EXTERNAL push port is still an smem_fifo_entry_t — the verdict is
-    // computed inside the scratchpad, at the queue's input, so the widened
-    // record is private to it.
-    localparam int FIFO_REC_W = ROUTE_CTRL_W + FIFO_ENTRY_W;   // 2109
 
 endpackage
 /* verilator lint_on UNUSEDPARAM */

@@ -18,6 +18,10 @@
 //     being the distinct-word count and each election taking two cycles. The
 //     cycle checks below are written against THAT, never against a conflict
 //     degree.
+//   * THE FIFO'S ADMISSION DISTANCE, which is the schedule's only push-relative
+//     rule: a head is poppable at push + 2, never at push + 1. The entry is
+//     head-visible a cycle earlier than that, so the extra cycle is the verdict
+//     sidecar's ready gate and nothing else.
 //   * THE TWO SERVICE PATHS ON VALUES. A fast multi-row bijective store lands
 //     each lane's word in its own bank at its own row (the write network
 //     carries the row per record); a slow store drains one distinct word per
@@ -82,6 +86,13 @@ struct Access {
     // verdict.
     uint32_t service_cycles = 1;
 };
+
+// The FIFO's admission distance: an entry pushed at p is poppable at p + 2 and
+// no earlier. The head itself is visible at p+1 (fifo_reg's registered head),
+// and the routing verdict's sidecar slot is announced ready one cycle behind
+// the verdict it holds, which is the second cycle. Written once here so no
+// scenario hand-solves it.
+constexpr int64_t kPushToPop = 2;
 
 // The four service-cycle counts, spec §5.7's occupancy as smem_unit realizes
 // it. Written once here so no scenario hand-solves one.
@@ -221,8 +232,10 @@ public:
         }
     }
 
-    // Pushes one access. The FIFO head is registered, so the pop fires on the
-    // NEXT cycle: the returned value is that pop cycle t.
+    // Pushes one access and runs the FIFO's admission distance out. An entry
+    // pushed at p is poppable at p + kPushToPop and no earlier: the head is
+    // registered (visible at p+1) and its verdict's sidecar slot is announced
+    // ready the cycle after that. The returned value is that pop cycle t.
     int64_t push(const Access& a) {
         idle_inputs();
         dut.fifo_push = 1;
@@ -230,6 +243,10 @@ public:
         present();
         SU_CHECK(dut.fifo_full_q == 0, "pushed into a full SIMT queue");
         advance();
+        for (int64_t i = 1; i < kPushToPop; i++) {
+            idle_inputs();
+            step();
+        }
         return cycle;
     }
 
@@ -361,6 +378,41 @@ void check_lanes(const std::array<uint32_t, kLanes>& got,
     }
 }
 
+// A fast bijective store: word = base + 16 + l maps lane l to bank (16 + l) & 31,
+// the all-XOR family, so the 32 words are routed in one cycle even though they
+// span two bank rows.
+Access xor_store(uint32_t base_row, uint32_t tag) {
+    Access a;
+    a.is_load = false;
+    a.dest = 0;
+    a.warp = 2;
+    a.service_cycles = kFastStoreCycles;
+    for (int i = 0; i < kLanes; i++) {
+        a.word[static_cast<size_t>(i)] =
+            base_row * 32u + 16u + static_cast<uint32_t>(i);
+        a.st_data[static_cast<size_t>(i)] = tag | static_cast<uint32_t>(i);
+    }
+    return a;
+}
+
+// A slow store: bank = l & 15 forces bank bit 4, so lanes l and l + 16 collide
+// on one word, and the row alternates with lane bit 0, so the access is neither
+// bijective nor row-uniform. 16 distinct words, word-serially drained.
+Access collide_store(uint32_t base_row, uint32_t tag) {
+    Access a;
+    a.is_load = false;
+    a.dest = 0;
+    a.warp = 5;
+    a.service_cycles = slow_store_cycles(16u);
+    for (int i = 0; i < kLanes; i++) {
+        const uint32_t l = static_cast<uint32_t>(i);
+        a.word[static_cast<size_t>(i)] =
+            base_row * 32u + (l & 1u) * 32u + (l & 15u);
+        a.st_data[static_cast<size_t>(i)] = tag | l;
+    }
+    return a;
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -413,22 +465,10 @@ TEST_CASE("SmemUnit: a fast bijective store spans two rows in one cycle",
     Unit u;
     Mirror mirror;
 
-    // word = base + 16 + l. The mapping lane l -> bank (16 + l) & 31 is the
-    // XOR by 16, so the store is all-XOR bijective and fast — even though the
-    // 32 words span TWO bank rows, which only the per-record row delivery
-    // makes possible.
-    Access store;
-    store.is_load = false;
-    store.dest = 0;
-    store.warp = 2;
-    store.service_cycles = kFastStoreCycles;
-    const uint32_t base = 40u * 32u;
-    for (int i = 0; i < kLanes; i++) {
-        store.word[static_cast<size_t>(i)] =
-            base + 16u + static_cast<uint32_t>(i);
-        store.st_data[static_cast<size_t>(i)] =
-            0x5A000000u | static_cast<uint32_t>(i);
-    }
+    // The all-XOR mapping lane l -> bank (16 + l) & 31 is bijective and fast —
+    // even though the 32 words span TWO bank rows, which only the per-record
+    // row delivery makes possible.
+    const Access store = xor_store(40u, 0x5A000000u);
     u.run(store);
     mirror.apply_store(store);
 
@@ -467,23 +507,11 @@ TEST_CASE("SmemUnit: a force-bit multi-row store drains word-serially",
     Unit u;
     Mirror mirror;
 
-    // word = base + (l & 1) * 32 + (l & 15). Bank = l & 15, so bank bit 4 is
-    // forced and lanes l and l + 16 collide on one word; the row alternates
-    // with lane bit 0, so the access is routable but NOT row-uniform. The
-    // store fast path is deliberately narrowed to bijective-or-row-uniform, so
-    // this takes the word-serial path: 16 distinct words at two cycles per
-    // election, plus the two registered delivery ranks.
-    Access store;
-    store.is_load = false;
-    store.dest = 0;
-    store.warp = 5;
-    store.service_cycles = slow_store_cycles(16u);
+    // The store fast path is deliberately narrowed to bijective-or-row-uniform,
+    // and this access is neither, so it takes the word-serial path: 16 distinct
+    // words at two cycles per election, plus the two registered delivery ranks.
     const uint32_t base = 100u * 32u;
-    for (int i = 0; i < kLanes; i++) {
-        const uint32_t l = static_cast<uint32_t>(i);
-        store.word[static_cast<size_t>(i)] = base + (l & 1u) * 32u + (l & 15u);
-        store.st_data[static_cast<size_t>(i)] = 0xC0000000u | l;
-    }
+    const Access store = collide_store(100u, 0xC0000000u);
     u.run(store);
     mirror.apply_store(store);
 
@@ -535,6 +563,130 @@ TEST_CASE("SmemUnit: a slow load broadcasts one bank word per cycle",
     }
     const auto got = u.run(load);
     check_lanes(got, mirror.expect_load(load), "slow broadcast load");
+}
+
+// ===========================================================================
+// FIFO admission: the verdict sidecar's ready gate
+// ===========================================================================
+TEST_CASE("SmemUnit: a head pops at push + 2 and not at push + 1",
+          "[rtl][smem][unit]") {
+    Unit u;
+    Mirror mirror;
+
+    const uint32_t row = 3;
+    std::array<uint32_t, kBanks> data{};
+    for (int b = 0; b < kBanks; b++) {
+        data[static_cast<size_t>(b)] = 0xA0000000u | static_cast<uint32_t>(b);
+        mirror.write_word(row * 32u + static_cast<uint32_t>(b),
+                          data[static_cast<size_t>(b)]);
+    }
+    u.engine_write(row, data, 0u, 0u);
+
+    // Nothing else can hold this access up: the queue is empty, the unit is
+    // idle, and neither grant is held or being acquired. The only thing between
+    // the push and the pop is the admission distance itself.
+    const Access load = row_load(row, 5u);
+
+    u.idle_inputs();
+    u.dut.fifo_push = 1;
+    pack_entry(load, &u.dut.fifo_entry[0]);
+    u.present();
+    SU_CHECK(u.dut.fifo_size_q == 0, "the queue was not empty at the push");
+    SU_CHECK(!u.busy(), "the unit was not idle at the push");
+    u.advance();
+    const int64_t p = u.cycle - 1;
+
+    // p+1: the entry is head-visible, and that alone is not enough.
+    u.idle_inputs();
+    u.present();
+    SU_CHECK(u.dut.fifo_size_q == 1, "the pushed entry did not reach the queue");
+    SU_CHECK(!u.busy(), "an occupancy started while the entry was queued");
+    u.advance();
+
+    // p+2 is the pop cycle: the entry is still queued during it (the pop
+    // commits at its edge) and the port is still idle. Both readings would be
+    // the OPPOSITE if the head had popped at p+1, which is the check.
+    u.idle_inputs();
+    u.present();
+    SU_CHECK(u.dut.fifo_size_q == 1,
+             "the head popped at push + 1: the queue emptied a cycle early");
+    SU_CHECK(!u.busy(),
+             "the head popped at push + 1: the occupancy started a cycle "
+             "early");
+
+    // ...and from there the access runs its ordinary occupancy, which pins the
+    // pop at p+2 rather than later.
+    u.run_occupancy(load, p + kPushToPop);
+    std::array<uint32_t, kLanes> got{};
+    for (int i = 0; i < kLanes; i++) got[static_cast<size_t>(i)] = u.wb_lane(i);
+    check_lanes(got, mirror.expect_load(load), "admission-gated load");
+}
+
+// Two accesses of OPPOSITE verdicts, pushed on consecutive cycles: each must
+// pop with its own sidecar slot's controls. A sidecar that mismatched slot to
+// entry would give the second access the first's verdict, which changes both
+// its occupancy length and where its words land.
+namespace {
+
+void back_to_back_case(bool fast_first) {
+    Unit u;
+    Mirror mirror;
+
+    const Access first = fast_first ? xor_store(40u, 0x5A000000u)
+                                    : collide_store(100u, 0xC0000000u);
+    const Access second = fast_first ? collide_store(100u, 0xC0000000u)
+                                     : xor_store(40u, 0x5A000000u);
+
+    u.idle_inputs();
+    u.dut.fifo_push = 1;
+    pack_entry(first, &u.dut.fifo_entry[0]);
+    u.present();
+    SU_CHECK(u.dut.fifo_full_q == 0, "pushed into a full SIMT queue");
+    u.advance();
+    const int64_t p = u.cycle - 1;
+
+    u.idle_inputs();
+    u.dut.fifo_push = 1;
+    pack_entry(second, &u.dut.fifo_entry[0]);
+    u.present();
+    SU_CHECK(u.dut.fifo_full_q == 0, "pushed into a full SIMT queue");
+    u.advance();
+
+    const int64_t pop_first = p + kPushToPop;
+    u.idle_inputs();
+    u.present();
+    SU_CHECK(u.cycle == pop_first, "the harness clock left the first pop cycle");
+    SU_CHECK(u.dut.fifo_size_q == 2, "both entries did not queue");
+    u.run_occupancy(first, pop_first);
+
+    // A successor pops on the first cycle the port reads free, which is where
+    // run_occupancy leaves the harness. Its own admission distance elapsed long
+    // ago, so nothing else moves it.
+    const int64_t pop_second =
+        pop_first + kBramLatency + static_cast<int64_t>(first.service_cycles) + 1;
+    SU_CHECK(u.cycle == pop_second,
+             "the successor's pop cycle is " << u.cycle << ", not "
+                                             << pop_second);
+    SU_CHECK(u.dut.fifo_size_q == 1, "the successor left the queue early");
+    u.run_occupancy(second, pop_second);
+    u.idle(2);      // the write network's flight time
+
+    mirror.apply_store(first);
+    mirror.apply_store(second);
+    for (uint32_t row : {40u, 41u, 100u, 101u}) {
+        const Access load = row_load(row, 7u);
+        const auto got = u.run(load);
+        check_lanes(got, mirror.expect_load(load),
+                    "read-back of row " + std::to_string(row));
+    }
+}
+
+}  // namespace
+
+TEST_CASE("SmemUnit: back-to-back pushes each pop with their own verdict",
+          "[rtl][smem][unit]") {
+    back_to_back_case(true);
+    back_to_back_case(false);
 }
 
 // ===========================================================================

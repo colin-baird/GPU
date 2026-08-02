@@ -101,6 +101,12 @@ constexpr int64_t kFastLoadCycles = 2;
 constexpr int64_t slow_load_cycles(int64_t distinct_words) {
     return 2 * distinct_words + 3;
 }
+// The scratchpad's FIFO admission distance: an entry pushed at p is poppable at
+// p + 2 and no earlier. The head is visible at p+1 (fifo_reg's registered head)
+// and its routing verdict's sidecar slot is announced ready the cycle after
+// that. Nothing pop-relative below moves with it.
+constexpr int64_t kPushToPop = 2;
+
 // The busy window an x0 access of n service cycles produces: it pops at t and
 // the port reads busy across the whole occupancy, t+1 .. t+n+kBramLatency.
 constexpr int64_t busy_window(int64_t n) { return n + kBramLatency; }
@@ -636,9 +642,10 @@ TEST_CASE("TensorSmemCluster: a SHLD queued inside a fill waits for the release"
     c.dispatch(tmma.cmd());
     c.run_until([&]() { return c.owned(); }, 200, "the committed grant");
 
-    // Queued while the streamer holds the read ports. The FIFO head is
-    // REGISTERED, so it is visible from the next cycle and would pop
-    // immediately were the grant not in the way.
+    // Queued while the streamer holds the read ports. Admission takes two
+    // cycles (registered head, then the verdict sidecar's ready bit), and the
+    // grant outlives that by far, so what holds this entry back is the grant
+    // and nothing else.
     const uint32_t probe_row = 200;   // outside tmma.fill_rows()
     c.push(row_access(true, probe_row, 8u, false));
 
@@ -753,7 +760,7 @@ void delayed_acquisition_case(bool held, int64_t window) {
     const int64_t request = dispatch_cycle + req_offset;
     const int64_t last_busy = request + window - 1;
     const int64_t pop = request - 1;
-    const int64_t push_cycle = pop - 1;
+    const int64_t push_cycle = pop - kPushToPop;
     const Access access = degree_access(true, words, 12u, held ? 9u : 0u);
     const int64_t take_cycle = held ? last_busy : -1;
     if (held) {

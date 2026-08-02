@@ -51,7 +51,7 @@
 // against this unit's schedule.
 //
 // Secondary: the ALM total. The ledger predicts a ~5.7 K ALM FLOOR from
-// register count alone (~11.6 K FF, dominated by the 4 x 2,109 b decoupling
+// register count alone (~11.6 K FF, dominated by the 4 x 2,089 b decoupling
 // FIFO at ~2 registers per ALM) before the detector, the two butterflies and
 // the drain step, and nothing has measured what that logic adds.
 //

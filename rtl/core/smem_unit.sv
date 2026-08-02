@@ -50,8 +50,9 @@
 // family the butterflies realize — and, for a load, when its active lanes lie
 // in one bank row, because the read side drives a single shared row address.
 // smem_route_detect decides that once, at the FIFO's input, and the verdict
-// rides the queued record; the detector's cone therefore never sits in the
-// bank-access path. A fast access occupies ONE bank cycle.
+// waits in a small SIDECAR register bank until the head is popped; the
+// detector's cone therefore never sits in the bank-access path. A fast access
+// occupies ONE bank cycle.
 //
 // A SLOW access runs the same datapath serially: smem_serial_drain elects one
 // DISTINCT WORD at a time, the read butterfly runs in duplicate mode so every
@@ -103,6 +104,14 @@
 // ---------------------------------------------------------------------
 // THE SCHEDULE (single in-flight)
 //
+// FIFO ADMISSION, ahead of everything below: an entry pushed at cycle p is
+// POPPABLE AT p+2 at the earliest. The entry itself is head-visible at p+1
+// (fifo_reg's registered head), but the pop also gates on the sidecar slot
+// holding its verdict, and that slot is announced ready one cycle behind the
+// verdict it holds. The whole schedule below is stated relative to the POP and
+// is untouched by this; the admission distance is the only observable the
+// sidecar moves.
+//
 // The sim fixes WHERE in an occupancy each observable edge lands, and every
 // edge below sits exactly where its accessors put it. The SERVICE COUNTS are
 // the deliberate departure: the sim charges 1 for any fast access and W for a
@@ -115,8 +124,9 @@
 // default of 1 is STRUCTURAL here — the capture stage below IS that cycle, so a
 // different BRAM latency needs another pipeline stage, not a parameter.
 //
-//   t        pop fires: fifo_head_valid_q && !busy_q && the head's grant gate
-//            passes. The FIFO pop and the pending latch happen at this edge;
+//   t        pop fires: fifo_head_valid_q && the head's sidecar slot is ready
+//            && !busy_q && the head's grant gate passes. The FIFO pop and the
+//            pending latch happen at this edge;
 //            residual_q <= active_mask. busy_q is still LOW during t — which is
 //            what leaves the same-cycle acquisition race for the two acquire
 //            wires to close (see OWNERSHIP below).
@@ -396,8 +406,6 @@ module smem_unit #(
     localparam int WARP_W     = smem_pkg::WARP_W;          // 3
     localparam int DEST_W     = smem_pkg::DEST_W;          // 5
     localparam int ENTRY_W    = smem_pkg::FIFO_ENTRY_W;    // 2089
-    localparam int CTRL_W     = smem_pkg::ROUTE_CTRL_W;    // 20
-    localparam int FIFO_W     = smem_pkg::FIFO_REC_W;      // 2109
     localparam int FIFO_D     = smem_pkg::FIFO_DEPTH;      // 4
     localparam int STAGES     = smem_pkg::NET_STAGES;      // 5
     localparam int WREC_W     = smem_pkg::WREC_W;          // 41
@@ -412,6 +420,14 @@ module smem_unit #(
     // Bank-row field of a scratchpad byte address: addr[ADDR_W-1 -: ROW_W].
     localparam int ROW_LSB    = ADDR_W - ROW_W;            // 7
 
+    // The sidecar's two mirror pointers wrap on their own width, so the queue
+    // depth must be a power of two for a mirror to track the FIFO's slot
+    // identities.
+    localparam int SC_PTR_W = $clog2(FIFO_D);              // 2
+
+    localparam logic [SC_PTR_W-1:0] SC_PTR_ONE =
+        {{(SC_PTR_W-1){1'b0}}, 1'b1};
+
     // Both networks are square, so a lane id and a bank id must be the same
     // thing. Static assert idiom: an instance of a module that does not exist,
     // so a violated guard fails elaboration under the assertion's NAME
@@ -423,14 +439,24 @@ module smem_unit #(
     if (LANES != BANKS) begin : g_net_guard
         smem_unit_lanes_and_banks_must_be_equal u_static_assert ();
     end
+    if (FIFO_D != (1 << SC_PTR_W)) begin : g_depth_guard
+        smem_unit_fifo_depth_must_be_a_power_of_two u_static_assert ();
+    end
     endgenerate
 
     // =====================================================================
     // The routability detector, at the queue's INPUT
     // =====================================================================
-    // The verdict is computed once per access and rides the queued record, so
-    // nothing in the bank-access path waits on this cone. It lives in its own
-    // module so it can migrate to the real AGU stage when one exists.
+    // The verdict is computed once per access, at the push, so nothing in the
+    // bank-access path waits on this cone. It lives in its own module so it can
+    // migrate to the real AGU stage when one exists.
+    //
+    // ITS ENDPOINT IS THE WHOLE POINT. The detector's disagreement folds read
+    // 32 lane addresses and an active mask, and one period is all they get, so
+    // where they LAND decides whether the path closes: the fold cone ends at
+    // twenty flops sitting beside it (the sidecar below), not at a field of the
+    // 4 x 2,089 b queue array, whose slots are spread across the unit and sit
+    // behind the queue's own shift muxes.
     logic [LANES*WIDX_W-1:0] push_lane_word;
 
     generate
@@ -463,28 +489,28 @@ module smem_unit #(
     // =====================================================================
     // SIMT decoupling FIFO (spec §5.7's second AGU FIFO)
     // =====================================================================
-    logic              fifo_pop;
-    logic              fifo_head_valid_q;
-    logic [FIFO_W-1:0] fifo_head_data_q;
-    logic [FIFO_W-1:0] fifo_push_data;
+    // The queue carries the BARE entry: the verdict travels beside it, in the
+    // sidecar below, so the detector's cone never has to reach these slots.
+    logic               fifo_pop;
+    logic               fifo_head_valid_q;
+    logic [ENTRY_W-1:0] fifo_head_data_q;
 
     // UNUSEDSIGNAL waiver: fifo_reg's free-running push counter serves
     // producers that compute in-flight totals; this unit gates on size_q and
-    // full_q alone.
+    // full_q alone. Its low SC_PTR_W bits are also the sidecar's write pointer,
+    // which is a cross-check on that mirror rather than a second copy of it.
     /* verilator lint_off UNUSEDSIGNAL */
     logic [$clog2(FIFO_D+1):0] fifo_pushes_q;
     /* verilator lint_on UNUSEDSIGNAL */
 
-    assign fifo_push_data = {push_ctrl, fifo_entry};
-
     fifo_reg #(
-        .WIDTH(FIFO_W),
+        .WIDTH(ENTRY_W),
         .DEPTH(FIFO_D)
     ) u_simt_fifo (
         .clk         (clk),
         .rst_n       (rst_n),
         .push        (fifo_push),
-        .push_data   (fifo_push_data),
+        .push_data   (fifo_entry),
         .head_valid_q(fifo_head_valid_q),
         .head_data_q (fifo_head_data_q),
         .full_q      (fifo_full_q),
@@ -501,9 +527,75 @@ module smem_unit #(
     /* verilator lint_off UNUSEDSIGNAL */
     smem_pkg::smem_fifo_entry_t head_entry;
     /* verilator lint_on UNUSEDSIGNAL */
+    assign head_entry = fifo_head_data_q;
+
+    // =====================================================================
+    // The verdict SIDECAR
+    // =====================================================================
+    // One smem_route_ctrl_t per queue slot, written at the push edge straight
+    // off the detector's folds — a small bank of flops the fitter can place
+    // beside the logic that drives them, which is what the detector's cone
+    // needs and what the wide queue array could not give it.
+    //
+    // THE MIRROR POINTERS. The sidecar is addressed by its own pair of
+    // counters rather than by shifting alongside the queue: sc_wr_ptr_q
+    // advances on every push, sc_rd_ptr_q on every pop. The invariant that
+    // makes that sound is fifo_reg's: the queue is strictly in-order and a pop
+    // never moves its write side, so the k-th push and the k-th pop name the
+    // same slot on both sides and the mirrors cannot drift. (fifo_pushes_q's
+    // low bits are sc_wr_ptr_q, available as a cross-check.) A push targets
+    // sc_wr_ptr_q = sc_rd_ptr_q + size, which is an occupied slot only at
+    // size == FIFO_D — where the push is illegal anyway.
+    //
+    // THE READY BIT trails its verdict by one cycle, so a slot is poppable at
+    // push + 2 rather than push + 1: the verdict is captured at the push edge
+    // and the slot is announced the edge after, which keeps the pop gate a
+    // reader of settled state and never of the edge the folds are landing on.
+    // That single admission cycle is what the locality above costs.
+    smem_pkg::smem_route_ctrl_t sc_ctrl_q [FIFO_D];
+    logic [FIFO_D-1:0]          sc_ready_q;
+    logic [SC_PTR_W-1:0]        sc_wr_ptr_q;
+    logic [SC_PTR_W-1:0]        sc_rd_ptr_q;
+    logic                       sc_arm_q;
+    logic [SC_PTR_W-1:0]        sc_arm_slot_q;
+
     smem_pkg::smem_route_ctrl_t head_ctrl;
-    assign head_entry = fifo_head_data_q[ENTRY_W-1:0];
-    assign head_ctrl  = fifo_head_data_q[FIFO_W-1 -: CTRL_W];
+    assign head_ctrl = sc_ctrl_q[sc_rd_ptr_q];
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sc_ready_q  <= '0;
+            sc_wr_ptr_q <= '0;
+            sc_rd_ptr_q <= '0;
+            sc_arm_q    <= 1'b0;
+        end else begin
+            sc_arm_q <= fifo_push;
+            if (fifo_push) begin
+                sc_wr_ptr_q <= sc_wr_ptr_q + SC_PTR_ONE;
+            end
+            if (fifo_pop) begin
+                sc_rd_ptr_q <= sc_rd_ptr_q + SC_PTR_ONE;
+            end
+            // The set and the clear cannot name one slot: a slot is cleared
+            // only by the pop that consumes it, and a pop requires the slot to
+            // be ready already, which the slot being armed is not.
+            if (sc_arm_q) begin
+                sc_ready_q[sc_arm_slot_q] <= 1'b1;
+            end
+            if (fifo_pop) begin
+                sc_ready_q[sc_rd_ptr_q] <= 1'b0;
+            end
+        end
+    end
+
+    // no-reset: sc_ctrl_q[s] is consumed only while sc_ready_q[s] (reset) is
+    // set, and sc_arm_slot_q only under sc_arm_q (reset).
+    always_ff @(posedge clk) begin
+        if (fifo_push) begin
+            sc_ctrl_q[sc_wr_ptr_q] <= push_ctrl;
+            sc_arm_slot_q          <= sc_wr_ptr_q;
+        end
+    end
 
     // Lane word indices of the head entry: addr[31:2], the masking made
     // structural.
@@ -524,7 +616,10 @@ module smem_unit #(
 
     assign pop_allowed = head_entry.is_load ? !(strm_owned_q || strm_acquire)
                                             : !(eng_owned_q  || eng_acquire);
-    assign fifo_pop    = fifo_head_valid_q && !busy_q && pop_allowed;
+    // The sidecar term is the admission gate: the head's controls must have
+    // been standing for a cycle before the pop that loads them.
+    assign fifo_pop    = fifo_head_valid_q && sc_ready_q[sc_rd_ptr_q] &&
+                         !busy_q && pop_allowed;
 
     // =====================================================================
     // Pending access (the single in-flight entry)
@@ -1113,17 +1208,27 @@ module smem_unit #(
     // out-of-range lane's bank was never read; its slot is forced to zero
     // (spec §5.7's out-of-range read returns 0).
     //
-    // The pop clears all 32 slots so an INACTIVE lane (§2.6) reads zero rather
+    // An access clears all 32 slots so an INACTIVE lane (§2.6) reads zero rather
     // than the previous access's value: inactive lanes never enter the residual
     // and are therefore never captured, and zero is what the functional model
-    // puts in their result slots. A pop cannot clobber a held result — it
-    // requires !busy_q, and a held result keeps busy_q set.
+    // puts in their result slots.
+    //
+    // THE CLEAR IS TIMED OFF just_popped_q, NOT off the pop. This bank is 1,024
+    // registers, and its enable is not a place to spend the pop cone's fan-in
+    // (the head's grant gate, the sidecar's ready bit, the busy predicate); the
+    // pop-registered qualifier names the same access one cycle later. Landing
+    // the clear a cycle late is safe at both ends: the earliest capture write is
+    // at t+3 (a fast load's cap2 rank), and the previous access's result left
+    // through wb_data_q at its take, which is strictly before the pop that
+    // follows it. Every term of this bank's write condition is therefore a
+    // register — the pop-registered clear, and the cap2 rank plus the pending
+    // direction for the capture arm.
     //
     // no-reset: res_data_q leaves the unit as wb_data_q, qualified by
     // wb_valid_q (reset).
     logic [LANES*WORD_W-1:0] res_data_q;
     always_ff @(posedge clk) begin
-        if (fifo_pop) begin
+        if (just_popped_q) begin
             res_data_q <= '0;
         end else if (cap2_valid_q && pend_is_load_q) begin
             for (int i = 0; i < LANES; i++) begin
@@ -1142,6 +1247,10 @@ module smem_unit #(
     // current_*() accessors are: zero-logic functions of committed registers,
     // stable for the whole cycle, with no combinational path from any input.
     // Registering them would insert a cycle the sim does not have.
+    // Quiescence needs no sidecar term: an entry whose verdict has not been
+    // announced yet is still HEAD-VALID, because fifo_reg registers head
+    // validity at the push edge, one cycle ahead of the ready bit. The staged
+    // cycle is therefore already covered by the conservative queue term.
     assign strm_port_busy_q       = busy_q &&  pend_is_load_q;
     assign eng_wr_port_busy_q     = busy_q && !pend_is_load_q;
     assign store_path_quiescent_q = !fifo_head_valid_q &&
