@@ -196,8 +196,19 @@ narrowed build (the flattened sidecar, and the retained pipeline structure whose
 halve in width). **P14a/P14b — the same probe at the narrowed geometry, jobs
 `rtl-smem-n16{a,b}` — are the standing GO/NO-GO gate** (150 MHz slack ≥ 0, m10k == 32 as 16
 two-block depth cascades, and the ALM delta vs 11,888 as the narrowing's primary measure).
-P12 (composed-cluster fit) stays on hold behind it, together with the P9/P10 streamer re-fits
-the narrowing owes.
+**Round 1 (2026-08-02): area and resources PASS, timing FAILS.** P14b **9,316 ALM — a 2,572
+(−21.6%) drop from the 32-bank endpoint, the narrowing's primary goal delivered** — 15,991
+regs, 32 M10K exact (the flattened sidecar stayed in fabric flops; the bank-pair depth
+cascade is separately fit-confirmed at 2 M10K by the ram_sdp smem configuration), 0 DSP,
+fitter Successful, slack **−1.416 ns**. P14a 9,330 ALM / −2.001 ns — the dedicated-port
+variant's old 659-ALM penalty is now a 14-ALM advantage FOR the shared network, which also
+times 0.6 ns better, so P14b remains the gate form and the a-variant question is settled
+harder than before. The dominant failing family (1,660 reported pairs, worst −1.416) is the
+**detector verdict cone** — push-entry lane addresses → the 32-lane disagreement + per-phase
+row folds → the sidecar slots' `fast` bits, ~7.4 ns asked of the push cycle; the second tier
+(−0.744) is the `pend_word_q` → phase-mux → write-net stage-0 → cut-0 segment. The
+structural response is a user decision (campaign precedent). P12 stays on hold behind the
+gate; the P9 streamer re-fit is harvested green (+0.339 ns) and P10 is in flight.
 
 **Registered scratchpad divergences vs the sim's idealized phased charge (sim n = fast ? 2 :
 W), re-derived at the narrowed geometry.** The fast STORE now converges exactly (RTL n = 2 =
