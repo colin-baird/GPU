@@ -230,6 +230,20 @@ struct Stats {
     // 5.7, shared_mem_dual_port). Always 0 in single-port mode, where the
     // grant blocks the whole pop path.
     uint64_t shared_mem_stores_during_stream = 0;
+    // Fixed bank->slot datapath split, computed on every FIFO pop by
+    // smem_fixed_mapping_fast_path() / smem_distinct_word_count()
+    // (shared_memory_unit.h) irrespective of config.shared_mem_fixed_mapping:
+    // the predicates are pure, so a run charging the bank-conflict degree
+    // still reports what the fixed-mapping datapath would cost.
+    // ..._fast_accesses counts accesses that datapath serves in one bank
+    // cycle (a butterfly-routable lane->bank mapping; loads additionally in
+    // one bank row, stores additionally at conflict degree 1);
+    // ..._slow_accesses counts the rest, which it serves word-serially, and
+    // ..._slow_cycles sums their distinct-word counts -- the bank-cycle total
+    // the slow path costs.
+    uint64_t shared_mem_fixed_fast_accesses = 0;
+    uint64_t shared_mem_fixed_slow_accesses = 0;
+    uint64_t shared_mem_fixed_slow_cycles = 0;
 
     // Tensor core (weight-stationary systolic array orchestrator, spec sec
     // 4.6.1). tensor_mma_count is the number of TMMA ops completed (each one

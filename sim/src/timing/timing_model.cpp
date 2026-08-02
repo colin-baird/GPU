@@ -217,7 +217,7 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                        config.shared_mem_fifo_depth, stats);
     shared_mem_unit_ = std::make_unique<SharedMemoryUnit>(
         config.shared_mem_banks, config.shared_mem_bram_latency_cycles, stats,
-        config.shared_mem_dual_port);
+        config.shared_mem_dual_port, config.shared_mem_fixed_mapping);
 
     if (config.memory_backend == "dramsim3") {
 #ifdef GPU_SIM_USE_DRAMSIM3

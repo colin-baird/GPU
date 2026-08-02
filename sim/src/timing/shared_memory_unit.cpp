@@ -129,12 +129,90 @@ Stats::SmemAccessPattern smem_access_pattern(
     return P::ROW_PERM;
 }
 
+bool smem_fixed_mapping_fast_path(
+    const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
+    uint32_t active_mask, bool is_load) {
+    assert(num_banks > 0 && (num_banks & (num_banks - 1)) == 0 &&
+           "smem_fixed_mapping_fast_path: num_banks must be a nonzero power of two");
+    assert(active_mask != 0 &&
+           "smem_fixed_mapping_fast_path: active_mask must be non-zero");
+    const uint32_t bank_mask = num_banks - 1;
+    const uint32_t row_shift = static_cast<uint32_t>(__builtin_ctz(num_banks));
+
+    // Fold the per-lane facts against the first active lane. A bit of the
+    // butterfly control t(l) that varies across lanes cannot come from a
+    // shared XOR control bit; a bit of bank(l) that varies cannot be forced
+    // to a constant. Accumulating both disagreement masks lets the per-bit
+    // family test collapse to "no bit disagrees on BOTH".
+    bool first = true;
+    uint32_t first_t = 0, first_bank = 0, first_row = 0;
+    uint32_t t_disagree = 0, bank_disagree = 0;
+    bool single_row = true;
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        if (!(active_mask & (1u << i))) continue;
+        const uint32_t word = addresses[i] >> 2;
+        const uint32_t bank = word & bank_mask;
+        const uint32_t row = word >> row_shift;
+        const uint32_t t = bank ^ (i & bank_mask);
+        if (first) {
+            first = false;
+            first_t = t;
+            first_bank = bank;
+            first_row = row;
+        } else {
+            t_disagree |= (t ^ first_t);
+            bank_disagree |= (bank ^ first_bank);
+            single_row &= (row == first_row);
+        }
+    }
+    // Bit k is realizable iff the lanes agree on t's bit k (XOR mode) or on
+    // bank's bit k (force mode); the mapping is routable iff every bit in
+    // [0, log2(num_banks)) is realizable.
+    const bool routable = ((t_disagree & bank_disagree) & bank_mask) == 0;
+    if (!routable) return false;
+    // Loads read one shared bank row (which, with routability, already gives
+    // degree 1); stores may span rows but must not put two distinct words in
+    // one bank.
+    if (is_load) return single_row;
+    return bank_conflict_degree(addresses, num_banks, active_mask) == 1;
+}
+
+uint32_t smem_distinct_word_count(
+    const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
+    uint32_t active_mask) {
+    assert(num_banks > 0 && (num_banks & (num_banks - 1)) == 0 &&
+           "smem_distinct_word_count: num_banks must be a nonzero power of two");
+    assert(active_mask != 0 &&
+           "smem_distinct_word_count: active_mask must be non-zero");
+    // A lane counts iff no LOWER active lane reads the same word -- the
+    // lowest holder of a word is its representative, so each distinct word is
+    // counted exactly once. A quadratic scan over 32 lanes is cheaper than
+    // any set structure at this size.
+    uint32_t distinct = 0;
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        if (!(active_mask & (1u << i))) continue;
+        const uint32_t word = addresses[i] >> 2;
+        bool is_first_holder = true;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (!(active_mask & (1u << j))) continue;
+            if ((addresses[j] >> 2) == word) {
+                is_first_holder = false;
+                break;
+            }
+        }
+        if (is_first_holder) ++distinct;
+    }
+    return distinct;
+}
+
 SharedMemoryUnit::SharedMemoryUnit(uint32_t num_banks,
                                    uint32_t bram_latency_cycles,
-                                   Stats& stats, bool dual_port)
+                                   Stats& stats, bool dual_port,
+                                   bool fixed_mapping)
     : num_banks_(num_banks),
       bram_latency_cycles_(bram_latency_cycles),
       dual_port_(dual_port),
+      fixed_mapping_(fixed_mapping),
       stats_(stats) {
     register_state(&busy_, &cycles_remaining_, &pending_entry_,
                    &result_buffer_);
@@ -157,7 +235,9 @@ void SharedMemoryUnit::evaluate() {
     //         arbiter consumes it (visible next cycle via current_has_result).
     //       - for a SHST, free busy_ immediately.
     //  3. Otherwise (idle), pop one entry from shared_mem_fifo_ and arm
-    //     cycles_remaining_ = bram_latency + bank_conflict_degree.
+    //     cycles_remaining_ = bram_latency + bank_conflict_degree (or, under
+    //     fixed_mapping_, + the fixed bank->slot charge: 1 for a
+    //     butterfly-routable access, else its distinct-word count).
 
     // If a load result is in flight and the arbiter has just consumed it
     // (next_release_ driven in this same tick), keep busy_ as-is here --
@@ -307,7 +387,22 @@ void SharedMemoryUnit::evaluate() {
     busy_.set_next(true);
     const uint32_t degree =
         bank_conflict_degree(front.trace.mem_addresses, num_banks_, front.trace.active_mask);
-    cycles_remaining_.set_next(bram_latency_cycles_ + degree);
+    // Fixed bank->slot datapath model (config shared_mem_fixed_mapping): a
+    // butterfly-routable access is served in one bank cycle, anything else
+    // word-serially at one distinct word per cycle. Both predicates are pure
+    // and evaluated on every pop so the counters below report the split
+    // regardless of which charge is in force.
+    const bool fixed_fast = smem_fixed_mapping_fast_path(
+        front.trace.mem_addresses, num_banks_, front.trace.active_mask,
+        front.trace.is_shared_load);
+    const uint32_t fixed_slow_cycles =
+        fixed_fast ? 0
+                   : smem_distinct_word_count(front.trace.mem_addresses,
+                                              num_banks_,
+                                              front.trace.active_mask);
+    const uint32_t occupancy =
+        fixed_mapping_ ? (fixed_fast ? 1u : fixed_slow_cycles) : degree;
+    cycles_remaining_.set_next(bram_latency_cycles_ + occupancy);
 
     // Per-op stats (recorded once at pop). The histogram index is degree - 1
     // (index 0 -> degree 1 conflict-free; index 31 -> 32-way conflict),
@@ -335,6 +430,15 @@ void SharedMemoryUnit::evaluate() {
                              ? stats_.shared_mem_pattern_loads
                              : stats_.shared_mem_pattern_stores;
     pattern_hist[static_cast<size_t>(pattern)]++;
+    // Fixed bank->slot split, recorded unconditionally: with the flag clear
+    // these are the prospective cost of the datapath, alongside the charge
+    // actually applied above.
+    if (fixed_fast) {
+        stats_.shared_mem_fixed_fast_accesses++;
+    } else {
+        stats_.shared_mem_fixed_slow_accesses++;
+        stats_.shared_mem_fixed_slow_cycles += fixed_slow_cycles;
+    }
 }
 
 void SharedMemoryUnit::commit() {

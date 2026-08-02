@@ -150,6 +150,9 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Shared mem stores:         " << shared_mem_stores << "\n";
     out << "Stores during stream:      " << shared_mem_stores_during_stream << "\n";
     out << "Bank conflict extra cycles:" << shared_mem_bank_conflicts << "\n";
+    out << "Fixed-map fast accesses:   " << shared_mem_fixed_fast_accesses << "\n";
+    out << "Fixed-map slow accesses:   " << shared_mem_fixed_slow_accesses << "\n";
+    out << "Fixed-map slow cycles:     " << shared_mem_fixed_slow_cycles << "\n";
     {
         uint64_t total_accesses_hist = 0;
         for (uint64_t c : shared_mem_conflict_histogram) total_accesses_hist += c;
@@ -370,6 +373,12 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         out << shared_mem_pattern_stores[n];
     }
     out << "],\n";
+    out << "  \"shared_mem_fixed_fast_accesses\": "
+        << shared_mem_fixed_fast_accesses << ",\n";
+    out << "  \"shared_mem_fixed_slow_accesses\": "
+        << shared_mem_fixed_slow_accesses << ",\n";
+    out << "  \"shared_mem_fixed_slow_cycles\": "
+        << shared_mem_fixed_slow_cycles << ",\n";
 
     // Tensor core
     out << "  \"tensor_mma_count\": " << tensor_mma_count << ",\n";

@@ -2,6 +2,7 @@
 #include <fstream>
 #include <sstream>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 
 
@@ -9,6 +10,14 @@ namespace gpu_sim {
 
 static bool is_power_of_two(uint32_t n) {
     return n > 0 && (n & (n - 1)) == 0;
+}
+
+bool smem_fixed_mapping_env_default() {
+    // Set to anything but "0" (or the empty string) to enable; the
+    // permissive reading keeps GPU_SIM_SMEM_FIXED_MAPPING=1 and
+    // GPU_SIM_SMEM_FIXED_MAPPING=true equivalent.
+    const char* value = std::getenv("GPU_SIM_SMEM_FIXED_MAPPING");
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
 void SimConfig::validate() const {

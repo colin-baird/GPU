@@ -46,6 +46,46 @@ Stats::SmemAccessPattern smem_access_pattern(
     const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
     uint32_t active_mask = 0xFFFFFFFFu);
 
+// True iff a warp's ACTIVE-lane word accesses are servable in a SINGLE cycle
+// by a fixed bank->slot scratchpad datapath: the banks share one row address
+// per cycle and lanes reach them through a butterfly routing network whose
+// per-bit control is either a constant XOR or a force-to-constant. Peer of
+// bank_conflict_degree() -- same inputs, same active-lane exclusion, same
+// assertions -- and the predicate behind the fixed-mapping charge
+// (SharedMemoryUnit's `fixed_mapping` mode) and the
+// shared_mem_fixed_fast_accesses / shared_mem_fixed_slow_accesses counters.
+//
+// Routability test. Write bank(l) = word(l) & (num_banks - 1) and
+// t(l) = bank(l) ^ (l & (num_banks - 1)) -- the butterfly control the lane
+// would need. Bit k of the network is realizable iff, over the active lanes,
+// either every t(l) agrees on bit k (XOR stage k passes one shared control
+// bit) or every bank(l) agrees on bit k (stage k forces that bit to a
+// constant). The mapping is routable iff every bit k in
+// [0, log2(num_banks)) is realizable.
+//
+// Direction. A LOAD also requires all active lanes to lie in ONE bank row --
+// the read side drives a single shared row address to every bank. Row
+// uniformity plus routability already implies conflict degree 1, so loads
+// need no separate degree check. A STORE may span bank rows, because the
+// write network carries each lane's row bits alongside its data, but it
+// requires bank_conflict_degree() == 1 -- that is what rejects two distinct
+// words landing in the same bank.
+//
+// Accesses this predicate rejects fall to the word-serial slow path, costed
+// by smem_distinct_word_count().
+bool smem_fixed_mapping_fast_path(
+    const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
+    uint32_t active_mask, bool is_load);
+
+// Number of DISTINCT word indices (byte_addr >> 2) among a warp's ACTIVE
+// lanes -- the cycle cost of the fixed bank->slot datapath's word-serial slow
+// path, which serves one distinct word per cycle and merges same-word lanes
+// by broadcast. Peer of bank_conflict_degree(): same active-lane exclusion
+// and assertions. Ranges over [1, popcount(active_mask)].
+uint32_t smem_distinct_word_count(
+    const std::array<uint32_t, WARP_SIZE>& addresses, uint32_t num_banks,
+    uint32_t active_mask = 0xFFFFFFFFu);
+
 // Per-SM scratchpad backend. Pops one AddrGenFIFOEntry from the cross-stage
 // shared_mem_fifo_ at a time, runs the bank-parallel residual-mask drain
 // (cycles = max distinct words per bank, broadcast-aware) plus a fixed BRAM
@@ -67,8 +107,19 @@ public:
     // only the READ ports, so a SHST at the FIFO head drains on the write
     // ports concurrently with an active stream. Defaulted so existing call
     // sites model the default (dual-port) hardware.
+    //
+    // `fixed_mapping` selects the fixed bank->slot datapath model (config
+    // shared_mem_fixed_mapping): an access whose lane->bank mapping the
+    // butterfly network can route in one shot
+    // (smem_fixed_mapping_fast_path()) costs one bank cycle, and anything
+    // else is served word-serially at one distinct word per cycle
+    // (smem_distinct_word_count()). False -- the default -- charges the
+    // bank-conflict degree instead. The two predicates are pure and are
+    // counted either way, so a run with the flag clear still reports the
+    // fast/slow split.
     SharedMemoryUnit(uint32_t num_banks, uint32_t bram_latency_cycles,
-                     Stats& stats, bool dual_port = true);
+                     Stats& stats, bool dual_port = true,
+                     bool fixed_mapping = false);
 
     bool current_busy() const override { return busy_.current(); }
 
@@ -182,12 +233,14 @@ private:
     uint32_t num_banks_;            // config
     uint32_t bram_latency_cycles_;  // config
     bool dual_port_;                // config (shared_mem_dual_port)
+    bool fixed_mapping_;            // config (shared_mem_fixed_mapping)
     Stats& stats_;                  // back-pointer
 
     // Iterative carry-forward state. busy_ is true between pop and the cycle
     // result_buffer_.valid is consumed (loads) or cycles_remaining_ elapses
     // (stores). cycles_remaining_ holds the remaining drain cycles
-    // (bram_latency + bank_conflict_degree). pending_entry_ records the
+    // (bram_latency + bank_conflict_degree; bram_latency + the fixed
+    // bank->slot charge under fixed_mapping_). pending_entry_ records the
     // warp/decoded/trace metadata; result_buffer_ is populated for loads
     // when cycles_remaining_ reaches 0.
     Reg<bool> busy_;

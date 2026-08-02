@@ -15,6 +15,14 @@
 
 namespace gpu_sim {
 
+// Environment seed for SimConfig::shared_mem_fixed_mapping: true iff
+// GPU_SIM_SMEM_FIXED_MAPPING is set to a value other than "0". It is read from
+// the field's default initializer, so every SimConfig built anywhere in the
+// tree -- including the ones the self-contained multi-launch benches construct
+// themselves -- picks the override up with no per-bench wiring. Unset
+// environment => false, i.e. no behavioral change.
+bool smem_fixed_mapping_env_default();
+
 struct SimConfig {
     // Warp configuration
     uint32_t num_warps = 4;
@@ -200,6 +208,17 @@ struct SimConfig {
     // still waits. False models a single shared read/write port per bank,
     // kept for A/B comparison.
     bool shared_mem_dual_port = true;
+    // Experimental A/B knob for the fixed bank->slot scratchpad datapath: one
+    // shared row address per bank per cycle plus a butterfly routing network,
+    // so an access the network can route in one shot costs a single bank
+    // cycle and anything else is served word-serially at one distinct word
+    // per cycle (smem_fixed_mapping_fast_path() / smem_distinct_word_count(),
+    // shared_memory_unit.h). False -- the default -- charges the
+    // bank-conflict degree. The split is counted either way
+    // (shared_mem_fixed_fast_accesses and peers), so only the charge changes.
+    // Seeded from GPU_SIM_SMEM_FIXED_MAPPING; a field assignment made after
+    // construction takes precedence over the environment.
+    bool shared_mem_fixed_mapping = smem_fixed_mapping_env_default();
 
     // External memory
     // Default chosen to match the weighted-mean DRAMSim3 read latency across

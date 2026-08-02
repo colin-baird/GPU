@@ -19,6 +19,11 @@
 //     (IDENTITY / XOR_PERM / BROADCAST / SEG_BROADCAST / ROW_PERM /
 //     MULTI_ROW / CONFLICTED), class-precedence order, and active-mask
 //     exclusion of stale inactive-lane addresses.
+//   * `smem_fixed_mapping_fast_path` / `smem_distinct_word_count`: family
+//     acceptance (identity / XOR / broadcast / forced-bit segment), the
+//     load/store row asymmetry, out-of-family rejection (rotation,
+//     row-straddling stride-1, degree-2), active-mask exclusion, and the
+//     word-serial cost (broadcast merge, group merge, divergent mask).
 //   * `SharedMemoryUnit` occupancy = bram_latency + degree for degree in
 //     {1,2,4,8,16,32}; result NOT visible before the last cycle.
 //   * Stats: shared_mem_loads / shared_mem_stores / shared_mem_bank_conflicts
@@ -320,6 +325,105 @@ TEST_CASE("smem_access_pattern: inactive lanes' stale addresses are excluded",
     for (uint32_t l = 16; l < WARP_SIZE; ++l) a[l] = (l * 32u) << 2;
     REQUIRE(smem_access_pattern(a, 32, 0x0000FFFFu) == P::IDENTITY);
     REQUIRE(smem_access_pattern(a, 32) == P::CONFLICTED);
+}
+
+// ---------------------------------------------------------------------------
+// smem_fixed_mapping_fast_path / smem_distinct_word_count tests. The
+// predicate gates the fixed bank->slot charge (config
+// shared_mem_fixed_mapping); each acceptance below is a hand-built vector in
+// the per-bit XOR/force family, each rejection an adversarial near-miss, and
+// the load/store asymmetry (loads row-uniform, stores row-free but degree-1)
+// is pinned by the same vector queried both ways.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("smem_fixed_mapping_fast_path: family patterns are fast",
+          "[shared_memory]") {
+    // Identity, XOR, broadcast, and in-family segment broadcast -- one
+    // shared bank row each -- are fast in both directions.
+    std::array<uint32_t, WARP_SIZE> identity{}, xorperm{}, bcast{}, seg{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) {
+        identity[l] = (64u + l) << 2;
+        xorperm[l] = (64u + (l ^ 5u)) << 2;
+        bcast[l] = 77u << 2;
+        seg[l] = (32u + (l & ~3u)) << 2;  // bank bits 1:0 forced, 4:2 pass
+    }
+    for (bool is_load : {true, false}) {
+        REQUIRE(smem_fixed_mapping_fast_path(identity, 32, 0xFFFFFFFFu, is_load));
+        REQUIRE(smem_fixed_mapping_fast_path(xorperm, 32, 0xFFFFFFFFu, is_load));
+        REQUIRE(smem_fixed_mapping_fast_path(bcast, 32, 0xFFFFFFFFu, is_load));
+        REQUIRE(smem_fixed_mapping_fast_path(seg, 32, 0xFFFFFFFFu, is_load));
+    }
+}
+
+TEST_CASE("smem_fixed_mapping_fast_path: load/store row asymmetry",
+          "[shared_memory]") {
+    // Identity bank mapping with rows differing per lane: the write network
+    // carries per-lane row bits, the read side drives ONE shared row -- so
+    // the same access is fast as a store and slow as a load.
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) a[l] = ((l & 1u) * 32u + l) << 2;
+    REQUIRE(smem_fixed_mapping_fast_path(a, 32, 0xFFFFFFFFu, false));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(a, 32, 0xFFFFFFFFu, true));
+}
+
+TEST_CASE("smem_fixed_mapping_fast_path: out-of-family patterns are slow",
+          "[shared_memory]") {
+    // Rotation by 1: a same-row bijection, but bank(l) = (l+1) & 31 is
+    // neither a constant XOR of l nor bit-forced -- bit 0 disagrees on both
+    // t and bank across lanes. Slow in both directions.
+    std::array<uint32_t, WARP_SIZE> rot{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) rot[l] = (64u + ((l + 1u) & 31u)) << 2;
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(rot, 32, 0xFFFFFFFFu, true));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(rot, 32, 0xFFFFFFFFu, false));
+    // Row-straddling stride-1 at a single-bit offset (word = 16 + l) is NOT
+    // a rotation: 16 + l carries nowhere below bit 4, so bank(l) = l ^ 16 --
+    // in-family. The row straddle makes it slow as a LOAD (one shared row)
+    // but fast as a STORE (the write network carries per-lane rows).
+    std::array<uint32_t, WARP_SIZE> straddle{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) straddle[l] = (16u + l) << 2;
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(straddle, 32, 0xFFFFFFFFu, true));
+    REQUIRE(smem_fixed_mapping_fast_path(straddle, 32, 0xFFFFFFFFu, false));
+    // A carry-producing offset (word = 8 + l) IS a genuine rotation on the
+    // bank index (l = 7 -> bank 15 = 7 ^ 8, but l = 8 -> bank 16 != 8 ^ 8):
+    // out-of-family, slow in both directions.
+    std::array<uint32_t, WARP_SIZE> rot8{};
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) rot8[l] = (8u + l) << 2;
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(rot8, 32, 0xFFFFFFFFu, true));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(rot8, 32, 0xFFFFFFFFu, false));
+    // Two distinct words in one bank (degree 2): in-family bank bits cannot
+    // save it -- a store needs degree 1, a load needs one row.
+    std::array<uint32_t, WARP_SIZE> conflict{};
+    conflict.fill(5u << 2);
+    conflict[7] = (5u + 32u) << 2;
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(conflict, 32, 0xFFFFFFFFu, true));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(conflict, 32, 0xFFFFFFFFu, false));
+}
+
+TEST_CASE("smem_fixed_mapping_fast_path: inactive lanes are excluded",
+          "[shared_memory]") {
+    // Active lanes 0..15 identity in one row; inactive lanes carry stale
+    // out-of-family addresses. Fast under the mask, slow with all lanes.
+    std::array<uint32_t, WARP_SIZE> a{};
+    for (uint32_t l = 0; l < 16; ++l) a[l] = l << 2;
+    for (uint32_t l = 16; l < WARP_SIZE; ++l) a[l] = (l * 32u) << 2;
+    REQUIRE(smem_fixed_mapping_fast_path(a, 32, 0x0000FFFFu, true));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(a, 32, 0xFFFFFFFFu, true));
+}
+
+TEST_CASE("smem_distinct_word_count: broadcast merge sets the serial cost",
+          "[shared_memory]") {
+    // All-same-word -> 1; stride-1 -> 32; 4-lane groups sharing words -> 8;
+    // a divergent access counts only its active lanes.
+    std::array<uint32_t, WARP_SIZE> bcast{}, stride1{}, groups{};
+    bcast.fill(9u << 2);
+    for (uint32_t l = 0; l < WARP_SIZE; ++l) {
+        stride1[l] = l << 2;
+        groups[l] = (32u + (l & ~3u)) << 2;
+    }
+    REQUIRE(smem_distinct_word_count(bcast, 32) == 1);
+    REQUIRE(smem_distinct_word_count(stride1, 32) == WARP_SIZE);
+    REQUIRE(smem_distinct_word_count(groups, 32) == 8);
+    REQUIRE(smem_distinct_word_count(stride1, 32, 0x000000FFu) == 8);
 }
 
 TEST_CASE("bank_conflict_degree: bank index uses (byte_addr >> 2) & (num_banks-1)",
