@@ -845,6 +845,42 @@ line per non-zero function. JSON keys: `sfu_busy_cycles`, `sfu_instructions`,
 | `sfu_instructions` | Total SFU ops accepted (`== sum(sfu_func_instructions)`). |
 | `sfu_func_instructions[fid]` | Ops accepted for function ID `fid` (0 = raw TLOOKUP). |
 
+#### Instruction mix (issue slots)
+
+The issue-time mix histograms, binned in `WarpScheduler::count_issue_mix()` on
+every path that increments `total_instructions_issued` — so
+`sum(issued_by_type) == total_instructions_issued` by construction. Counted at
+**issue**, not retire: a squashed wrong-path instruction never issued and is
+absent, while an issue-consumed op (`BARRIER`/`TWAIT`/`CPWAIT`/`TMEMBASE`,
+which never reach an execution unit) is present. The three sub-histograms
+further split the bins whose opcode identity drives ISA work; their `none`
+slots stay zero for well-formed instructions.
+
+| Field | Meaning |
+|-------|---------|
+| `issued_by_type[t]` | Issue slots consumed by `InstructionType` `t` (32 bins, `ALU_R` … `INVALID`). |
+| `issued_alu_r_ops[op]` | `ALU_R` issues by `AluOp` (11 bins, `add` … `none`). |
+| `issued_alu_i_ops[op]` | `ALU_I` issues by `AluOp`, same indexing. |
+| `issued_mem_ops[op]` | `LOAD` + `STORE` issues by `MemOp` (9 bins, `lb` … `none`). |
+| `issued_muldiv_ops[op]` | `MUL` + `DIV` issues by `MulDivOp` (9 bins, `mul` … `none`). |
+
+Text report: an `--- Instruction Mix (issue slots) ---` section listing every
+non-zero bin with its share of `total_instructions_issued`, the type histogram
+first and then one block per non-empty sub-histogram. JSON keys
+`issued_by_type`, `issued_alu_r_ops`, `issued_alu_i_ops`, `issued_mem_ops`,
+`issued_muldiv_ops` are **objects** keyed by op name (zero bins omitted), not
+the positional arrays used elsewhere.
+
+For the self-contained multi-launch benches, setting `GPU_SIM_MIX_DUMP=1` makes
+`run_launch()` (`tests/common/launch_sequencer.h`) emit one machine-parsable
+stderr line per launch — `MIX <elf-path> cycles= issued= tile_cycles= idle=
+frontend= backend=` followed by the non-zero histogram bins as `t<i>=`, `r<i>=`,
+`i<i>=`, `m<i>=`, `d<i>=` (type / ALU_R / ALU_I / mem / mul-div, index into the
+corresponding enum). Pairing the mix with `tensor_tile_cycles` and the
+scheduler idle split on the same line is what separates an array-bound launch
+from an issue-bound one. Unset environment ⇒ no output and no behavioral
+change, the same convention as `GPU_SIM_SMEM_PATTERN_DUMP` above.
+
 #### Memory system
 
 | Field | Meaning |

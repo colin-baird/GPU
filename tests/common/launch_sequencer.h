@@ -113,6 +113,42 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
         }
         std::fprintf(stderr, "\n");
     }
+
+    // Optional per-launch instruction-mix dump (stderr, machine-parsable): set
+    // GPU_SIM_MIX_DUMP=1 to emit one line per launch carrying the issue-time
+    // mix histograms, so a multi-launch chain can be attributed per kernel
+    // without the harness printing full Stats. Zero bins are omitted; the
+    // printed type bins sum to `issued`.
+    if (const char* dump = std::getenv("GPU_SIM_MIX_DUMP");
+        dump != nullptr && dump[0] == '1') {
+        const Stats& s = result.stats;
+        std::fprintf(stderr,
+                     "MIX %s cycles=%llu issued=%llu tile_cycles=%llu "
+                     "idle=%llu frontend=%llu backend=%llu",
+                     step.elf_path.c_str(),
+                     static_cast<unsigned long long>(result.cycles),
+                     static_cast<unsigned long long>(
+                         s.total_instructions_issued),
+                     static_cast<unsigned long long>(s.tensor_tile_cycles),
+                     static_cast<unsigned long long>(s.scheduler_idle_cycles),
+                     static_cast<unsigned long long>(
+                         s.scheduler_frontend_stall_cycles),
+                     static_cast<unsigned long long>(
+                         s.scheduler_stall_backend_cycles));
+        auto emit = [](const char* tag, const uint64_t* bins, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                if (bins[i] == 0) continue;
+                std::fprintf(stderr, " %s%zu=%llu", tag, i,
+                             static_cast<unsigned long long>(bins[i]));
+            }
+        };
+        emit("t", s.issued_by_type.data(), Stats::kNumInstructionTypes);
+        emit("r", s.issued_alu_r_ops.data(), Stats::kNumAluOps);
+        emit("i", s.issued_alu_i_ops.data(), Stats::kNumAluOps);
+        emit("m", s.issued_mem_ops.data(), Stats::kNumMemOps);
+        emit("d", s.issued_muldiv_ops.data(), Stats::kNumMulDivOps);
+        std::fprintf(stderr, "\n");
+    }
     return result;
 }
 

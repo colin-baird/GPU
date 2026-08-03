@@ -15,6 +15,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Issue-time instruction-mix counters (`issued_by_type` and the three sub-histograms)
+- **Date:** 2026-08-02
+- **Commit:** (this change)
+- **What changed:** `Stats` gains `issued_by_type` (32 bins) plus `issued_alu_r_ops` / `issued_alu_i_ops` / `issued_mem_ops` / `issued_muldiv_ops`, binned by `WarpScheduler::count_issue_mix()` on every path that increments `total_instructions_issued` (the shared `issue_consumed()` tail, which now takes the decoded instruction, and the dispatched-issue path). Reporting in `Stats::report()` and the JSON emitter; `GPU_SIM_MIX_DUMP=1` adds a per-launch stderr dump in `run_launch()`.
+- **Why untested:** deferred. Observation-only — no `Reg`, no issue decision, no timing path is touched, and the existing scheduler suite already pins `total_instructions_issued` on every issue-consumed arm. The obvious targeted test is the invariant `sum(issued_by_type) == total_instructions_issued` across a mixed-opcode program, plus one case per issue-consumed arm (BARRIER / TWAIT / CPWAIT / TMEMBASE / INVALID / EBREAK) confirming its bin advances.
+- **Test priority:** medium
+
 ### RTL `line_port_net` (the L1 lane<->line network): L0 + SMOKE, fit pending (P15)
 - **Date:** 2026-08-02
 - **Commit:** (this change)

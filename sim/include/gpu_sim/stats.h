@@ -19,6 +19,28 @@ struct Stats {
     // false on a normal drain-then-halt and on any non-panicking run.
     bool panic_drain_timeout = false;
 
+    // Issue-time instruction mix. Every instruction that consumes the
+    // scheduler's single issue slot is counted in exactly one bin of
+    // issued_by_type, so sum(issued_by_type) == total_instructions_issued.
+    // The three sub-histograms further split the bins whose opcode identity
+    // matters for ISA work: ALU_R/ALU_I by AluOp (issued_alu_r_ops /
+    // issued_alu_i_ops), LOAD/STORE by MemOp, MUL/DIV by MulDivOp. Each
+    // sub-histogram's NONE slot stays zero for well-formed instructions.
+    // Counted at issue, not at retire: a squashed wrong-path instruction is
+    // never issued, and an issue-consumed op (BARRIER/TWAIT/CPWAIT/TMEMBASE)
+    // counts even though it never reaches an execution unit.
+    static constexpr size_t kNumInstructionTypes =
+        static_cast<size_t>(InstructionType::INVALID) + 1;
+    static constexpr size_t kNumAluOps = static_cast<size_t>(AluOp::NONE) + 1;
+    static constexpr size_t kNumMemOps = static_cast<size_t>(MemOp::NONE) + 1;
+    static constexpr size_t kNumMulDivOps =
+        static_cast<size_t>(MulDivOp::NONE) + 1;
+    std::array<uint64_t, kNumInstructionTypes> issued_by_type{};
+    std::array<uint64_t, kNumAluOps> issued_alu_r_ops{};
+    std::array<uint64_t, kNumAluOps> issued_alu_i_ops{};
+    std::array<uint64_t, kNumMemOps> issued_mem_ops{};
+    std::array<uint64_t, kNumMulDivOps> issued_muldiv_ops{};
+
     // Per-warp
     std::array<uint64_t, MAX_WARPS> warp_instructions{};
     std::array<uint64_t, MAX_WARPS> warp_cycles_active{};

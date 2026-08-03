@@ -1,7 +1,40 @@
 #include "gpu_sim/stats.h"
 #include <iomanip>
+#include <sstream>
 
 namespace gpu_sim {
+
+namespace {
+
+// Display names for the issue-time mix histograms, in enum order. Each table
+// covers its enum through the trailing sentinel (INVALID / NONE) so the array
+// bound is the matching Stats::kNum* constant.
+const char* const kInstructionTypeNames[] = {
+    "ALU_R", "ALU_I", "LUI", "AUIPC", "LOAD", "STORE", "BRANCH", "JAL", "JALR",
+    "MUL", "DIV", "TMMA", "TLOOKUP", "SFU", "SHLD", "SHST", "TMEMLD", "TMEMRD",
+    "TMEMZ", "TWAIT", "SETRPC", "JOIN", "ECALL", "EBREAK", "CSR", "FENCE",
+    "BARRIER", "TMEMBASE", "CPASYNC", "CPSHAPE", "CPWAIT", "INVALID"};
+static_assert(sizeof(kInstructionTypeNames) / sizeof(kInstructionTypeNames[0])
+                  == Stats::kNumInstructionTypes,
+              "instruction-type name table out of step with InstructionType");
+
+const char* const kAluOpNames[] = {"add", "sub", "xor", "or",  "and",
+                                   "sll", "srl", "sra", "slt", "sltu", "none"};
+static_assert(sizeof(kAluOpNames) / sizeof(kAluOpNames[0]) == Stats::kNumAluOps,
+              "ALU-op name table out of step with AluOp");
+
+const char* const kMemOpNames[] = {"lb", "lh", "lw", "lbu", "lhu",
+                                   "sb", "sh", "sw", "none"};
+static_assert(sizeof(kMemOpNames) / sizeof(kMemOpNames[0]) == Stats::kNumMemOps,
+              "mem-op name table out of step with MemOp");
+
+const char* const kMulDivOpNames[] = {"mul",  "mulh", "mulhsu", "mulhu", "div",
+                                      "divu", "rem",  "remu",   "none"};
+static_assert(sizeof(kMulDivOpNames) / sizeof(kMulDivOpNames[0])
+                  == Stats::kNumMulDivOps,
+              "mul/div-op name table out of step with MulDivOp");
+
+} // namespace
 
 void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "=== GPU Simulator Statistics ===\n\n";
@@ -95,6 +128,45 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
             << sfu_stats.func_instructions[f] << "\n";
     }
     out << "\n";
+
+    {
+        out << "--- Instruction Mix (issue slots) ---\n";
+        auto pct = [&](uint64_t n) {
+            std::ostringstream s;
+            if (total_instructions_issued > 0) {
+                s << " (" << std::fixed << std::setprecision(2)
+                  << (100.0 * static_cast<double>(n) /
+                      static_cast<double>(total_instructions_issued))
+                  << "%)";
+            }
+            return s.str();
+        };
+        for (size_t t = 0; t < kNumInstructionTypes; ++t) {
+            if (issued_by_type[t] == 0) continue;
+            out << "  " << std::setw(12) << std::left
+                << kInstructionTypeNames[t] << std::right << std::setw(12)
+                << issued_by_type[t] << pct(issued_by_type[t]) << "\n";
+        }
+        auto print_hist = [&](const char* label, const uint64_t* bins,
+                              const char* const* names, size_t count) {
+            bool any = false;
+            for (size_t i = 0; i < count; ++i) any |= bins[i] != 0;
+            if (!any) return;
+            out << "  " << label << ":\n";
+            for (size_t i = 0; i < count; ++i) {
+                if (bins[i] == 0) continue;
+                out << "    " << std::setw(10) << std::left << names[i]
+                    << std::right << std::setw(12) << bins[i]
+                    << pct(bins[i]) << "\n";
+            }
+        };
+        print_hist("ALU_R ops", issued_alu_r_ops.data(), kAluOpNames, kNumAluOps);
+        print_hist("ALU_I ops", issued_alu_i_ops.data(), kAluOpNames, kNumAluOps);
+        print_hist("mem ops", issued_mem_ops.data(), kMemOpNames, kNumMemOps);
+        print_hist("mul/div ops", issued_muldiv_ops.data(), kMulDivOpNames,
+                   kNumMulDivOps);
+        out << "\n";
+    }
 
     out << "--- Memory System ---\n";
     uint64_t total_accesses = cache_hits + cache_misses;
@@ -369,6 +441,30 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         out << shared_mem_conflict_histogram[n];
     }
     out << "],\n";
+    {
+        auto emit_hist = [&](const char* key, const uint64_t* bins,
+                             const char* const* names, size_t count) {
+            out << "  \"" << key << "\": {";
+            bool first = true;
+            for (size_t i = 0; i < count; ++i) {
+                if (bins[i] == 0) continue;
+                if (!first) out << ", ";
+                first = false;
+                out << "\"" << names[i] << "\": " << bins[i];
+            }
+            out << "},\n";
+        };
+        emit_hist("issued_by_type", issued_by_type.data(),
+                  kInstructionTypeNames, kNumInstructionTypes);
+        emit_hist("issued_alu_r_ops", issued_alu_r_ops.data(), kAluOpNames,
+                  kNumAluOps);
+        emit_hist("issued_alu_i_ops", issued_alu_i_ops.data(), kAluOpNames,
+                  kNumAluOps);
+        emit_hist("issued_mem_ops", issued_mem_ops.data(), kMemOpNames,
+                  kNumMemOps);
+        emit_hist("issued_muldiv_ops", issued_muldiv_ops.data(),
+                  kMulDivOpNames, kNumMulDivOps);
+    }
     out << "  \"shared_mem_pattern_loads\": [";
     for (size_t n = 0; n < kNumSmemPatterns; ++n) {
         if (n > 0) out << ", ";

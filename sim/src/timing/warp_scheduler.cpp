@@ -36,11 +36,35 @@ SchedulerIssueOutcome WarpScheduler::unit_busy_outcome(ExecUnit unit) {
     return SchedulerIssueOutcome::UNIT_BUSY_ALU;
 }
 
-void WarpScheduler::issue_consumed(WarpId warp, SchedulerIssueOutcome outcome) {
+void WarpScheduler::count_issue_mix(const DecodedInstruction& d) {
+    stats_.issued_by_type[static_cast<size_t>(d.type)]++;
+    switch (d.type) {
+        case InstructionType::ALU_R:
+            stats_.issued_alu_r_ops[static_cast<size_t>(d.alu_op)]++;
+            break;
+        case InstructionType::ALU_I:
+            stats_.issued_alu_i_ops[static_cast<size_t>(d.alu_op)]++;
+            break;
+        case InstructionType::LOAD:
+        case InstructionType::STORE:
+            stats_.issued_mem_ops[static_cast<size_t>(d.mem_op)]++;
+            break;
+        case InstructionType::MUL:
+        case InstructionType::DIV:
+            stats_.issued_muldiv_ops[static_cast<size_t>(d.muldiv_op)]++;
+            break;
+        default:
+            break;
+    }
+}
+
+void WarpScheduler::issue_consumed(WarpId warp, const DecodedInstruction& d,
+                                   SchedulerIssueOutcome outcome) {
     warps_[warp].instr_buffer.stage_pop();
     diagnostics_.next_mut()[warp] = outcome;
     stats_.total_instructions_issued++;
     stats_.warp_instructions[warp]++;
+    count_issue_mix(d);
 }
 
 WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
@@ -634,7 +658,8 @@ void WarpScheduler::evaluate() {
         // round-robin fairness is preserved without an early return.
         func_model_.execute(selected_warp, selected_entry.pc);
         barrier_arrived_.next_mut()[selected_warp] = true;
-        issue_consumed(selected_warp, SchedulerIssueOutcome::AT_BARRIER);
+        issue_consumed(selected_warp, selected_entry.decoded,
+                       SchedulerIssueOutcome::AT_BARRIER);
         stats_.barrier_arrivals++;
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::TWAIT) {
@@ -648,7 +673,7 @@ void WarpScheduler::evaluate() {
         // completes (a functional no-op, spec sec 2.5) and issue continues
         // normally next cycle.
         func_model_.execute(selected_warp, selected_entry.pc);
-        issue_consumed(selected_warp);
+        issue_consumed(selected_warp, selected_entry.decoded);
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::COPY_WAIT) {
         // ---- CPWAIT (copy-engine wait_group) --------------------------------
@@ -660,7 +685,7 @@ void WarpScheduler::evaluate() {
         // CPWAIT simply completes (a functional no-op) and issue continues
         // normally next cycle.
         func_model_.execute(selected_warp, selected_entry.pc);
-        issue_consumed(selected_warp);
+        issue_consumed(selected_warp, selected_entry.decoded);
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::TMEMBASE) {
         // ---- TMEMBASE (per-warp TMEM base register write) -------------------
@@ -677,7 +702,7 @@ void WarpScheduler::evaluate() {
         // continues normally next cycle. The base write and PC advance both
         // happen inside execute().
         func_model_.execute(selected_warp, selected_entry.pc);
-        issue_consumed(selected_warp);
+        issue_consumed(selected_warp, selected_entry.decoded);
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::INVALID) {
         // ---- INVALID (illegal / unrecognized opcode) ------------------------
@@ -708,7 +733,7 @@ void WarpScheduler::evaluate() {
         if (func_model_.is_warp_active(selected_warp)) {
             func_model_.execute(selected_warp, selected_entry.pc);
         }
-        issue_consumed(selected_warp);
+        issue_consumed(selected_warp, selected_entry.decoded);
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::EBREAK) {
         // ---- EBREAK (fatal panic) -------------------------------------------
@@ -727,7 +752,7 @@ void WarpScheduler::evaluate() {
         // TimingModel::tick() picks up the latched cause next tick and drives
         // the panic FSM (drain + halt).
         func_model_.execute(selected_warp, selected_entry.pc);
-        issue_consumed(selected_warp);
+        issue_consumed(selected_warp, selected_entry.decoded);
     } else if (has_selected_entry) {
         IssueOutput out;
         out.decoded = selected_entry.decoded;
@@ -861,6 +886,7 @@ void WarpScheduler::evaluate() {
         diagnostics_.next_mut()[selected_warp] = SchedulerIssueOutcome::ISSUED;
         stats_.total_instructions_issued++;
         stats_.warp_instructions[selected_warp]++;
+        count_issue_mix(d);
         // SETRPC never reaches the ALU's divergence-outcome resolve code
         // (spec sec 2.6: it carries DivergenceOutcome::NONE and arms its
         // reconvergence PC entirely in the functional model at execute), so

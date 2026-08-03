@@ -241,8 +241,13 @@ private:
     // from evaluate(), which early-returns on a stalled cycle, so the Stats
     // increments here are safe outside commit() (the documented scheduler
     // exception to the Stats-in-commit rule).
-    void issue_consumed(WarpId warp,
+    void issue_consumed(WarpId warp, const DecodedInstruction& d,
                         SchedulerIssueOutcome outcome = SchedulerIssueOutcome::ISSUED);
+
+    // Bin one issuing instruction into the issue-time mix histograms. Called
+    // from every path that increments total_instructions_issued, so the two
+    // stay in step by construction.
+    void count_issue_mix(const DecodedInstruction& d);
     uint32_t issue_to_writeback_offset(ExecUnit unit) const;
     size_t bitmap_slot(uint32_t offset) const;
 
