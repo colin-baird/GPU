@@ -91,14 +91,22 @@
 //
 // THE DETECTOR EMITS ITS FOLDS, NOT THE VERDICT THEY IMPLY.
 // smem_route_partial_t is the detector's raw answer: the per-bit disagreement
-// masks, the per-phase row-uniformity flags, and the control values — every
-// term that costs a 32-lane reduction. The handful of AND/OR gates that turn
-// them into a direction-selected fast bit is the CONSUMER's, one cycle later,
+// masks — the shared-control ones and the per-phase row ones — and the control
+// values, every term that costs a 32-lane reduction. The AND/OR gates that turn
+// them into a direction-selected fast bit are the CONSUMER's, one cycle later,
 // so the wide folds terminate in a rank of flops sitting beside the detector
 // instead of having to reach the sidecar's slot registers inside the same
 // period. Both direction verdicts are derivable from the record because the
 // detector does not read the access's direction. smem_route_ctrl_t is the
 // sidecar's form, with the combine done and the direction already applied.
+//
+// THE ROW FOLDS TRAVEL RAW, ONE BIT PER WORD_HI_W BIT PER PHASE, rather than
+// pre-collapsed to a flag per phase. The split is taken at the natural joint:
+// the 32-lane two-sided reduction that answers "does bit k of the high word
+// disagree inside phase p" is the expense, and it stays on the detector's side
+// of the rank; the WORD_HI_W-input OR that collapses a phase's vector to a
+// uniformity bit is a couple of gate levels and joins the consumer's combine.
+// The record pays PHASES*WORD_HI_W flops instead of PHASES for it.
 //
 // The record carries no `mode` field: mode == t_dis by construction (XOR is
 // preferred wherever both families work), so the consumer's combine reads the
@@ -140,6 +148,12 @@ package smem_pkg;
     // Word index width: a 32-bit byte address minus the two masked low bits.
     // Routing decisions compare words at this full width -- see the header.
     localparam int WORD_IDX_W = WORD_W - 2;                // 30
+
+    // The part of a word index ABOVE its bank field: the bank row bits plus the
+    // out-of-scratchpad bits. Every row-uniformity fold compares at this width,
+    // so an access straddling the scratchpad's end is never mistaken for a
+    // row-uniform one.
+    localparam int WORD_HI_W = WORD_IDX_W - BANK_SEL_W;    // 26
 
     // First byte address outside the scratchpad. An access is in range iff
     // addr < OOB_BYTES, i.e. iff addr[WORD_W-1:ADDR_W] is zero.
@@ -199,10 +213,11 @@ package smem_pkg;
     //                 control family (0 = XOR, 1 = force-to-constant), so the
     //                 consumer's mode field is this mask verbatim.
     //   bank_dis[k]   bit k of bank(l) disagrees over the active lanes.
-    //   row_nonuni[p] phase p's active lanes do NOT share one bank row
-    //                 (the OR-reduction of that phase's 26-bit two-sided fold,
-    //                 which is why it lives on the detector's side of the
-    //                 rank).
+    //   hi_dis        phase p's RAW row fold at [p*WORD_HI_W +: WORD_HI_W]:
+    //                 bit k is set iff bit k of the word above the bank field
+    //                 disagrees over that phase's active lanes. Phase p's
+    //                 active lanes share one bank row iff its vector is zero,
+    //                 an OR the consumer takes.
     //   value[k]      the stage-k control's operand, SHARED across the phases.
     //   shared_row / shared_oob describe the one row EACH PHASE of a
     //                 row-uniform access reads, phase p at
@@ -213,13 +228,13 @@ package smem_pkg;
     //                 reads either field.
     // The verdict the consumer combines out of them:
     //   routable   = ((t_dis & bank_dis) == 0)
-    //   row_unif   = (row_nonuni == 0)
+    //   row_unif   = (hi_dis == 0)
     //   fast_load  = routable && row_unif
     //   fast_store = (t_dis == 0) || (routable && row_unif)
     typedef struct packed {
         logic [BANK_SEL_W-1:0]         t_dis;
         logic [BANK_SEL_W-1:0]         bank_dis;
-        logic [PHASES-1:0]             row_nonuni;
+        logic [PHASES*WORD_HI_W-1:0]   hi_dis;
         logic [BANK_SEL_W-1:0]         value;
         logic [PHASES*BANK_ROW_W-1:0]  shared_row;
         logic [PHASES-1:0]             shared_oob;
@@ -227,9 +242,9 @@ package smem_pkg;
 
     // Width of smem_route_partial_t, the same field-sum form as FIFO_ENTRY_W:
     // what one push-edge rank of detector intermediates costs in flops.
-    localparam int ROUTE_PARTIAL_W = BANK_SEL_W + BANK_SEL_W + PHASES
-                                   + BANK_SEL_W + PHASES * BANK_ROW_W
-                                   + PHASES;                          // 34
+    localparam int ROUTE_PARTIAL_W = BANK_SEL_W + BANK_SEL_W
+                                   + PHASES * WORD_HI_W + BANK_SEL_W
+                                   + PHASES * BANK_ROW_W + PHASES;    // 84
 
     // The queued form: the combined verdict with the access's direction already
     // applied to the fast bit, plus the controls it travels with.

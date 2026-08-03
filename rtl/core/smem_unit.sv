@@ -594,9 +594,22 @@ module smem_unit #(
     logic [$clog2(FIFO_D+1):0] fifo_pushes_q;
     /* verilator lint_on UNUSEDSIGNAL */
 
+    // FIFO_EN_REPL: the entry-enable replication this queue asks for
+    // (fifo_reg's physical-only knob, behaviorally invisible at any value).
+    // The arithmetic that picks it: a slot is ENTRY_W = 2,089 bits, so a single
+    // ins_oh bit selects push data against the shift source at 2,089 LUT
+    // inputs, and a single pop decision enables the shift on the three
+    // non-tail slots' 6,267 flops. Four bands cut both to ~522 bits of load
+    // each — the step that brings the net into the range the fitter routes
+    // locally — for four copies of a CNT_W decrement and a FIFO_D-wide one-hot
+    // shift, a few ALMs. Eight bands would halve it again at twice the replica
+    // count, which the sub-nanosecond size of this family does not ask for.
+    localparam int FIFO_EN_REPL = 4;
+
     fifo_reg #(
-        .WIDTH(ENTRY_W),
-        .DEPTH(FIFO_D)
+        .WIDTH  (ENTRY_W),
+        .DEPTH  (FIFO_D),
+        .EN_REPL(FIFO_EN_REPL)
     ) u_simt_fifo (
         .clk         (clk),
         .rst_n       (rst_n),
@@ -631,10 +644,11 @@ module smem_unit #(
     // THE DETECTOR'S CONE AND THE VERDICT ARE ON OPPOSITE SIDES OF A RANK.
     // det_part_q captures smem_route_detect's reductions at the PUSH edge,
     // right where they are computed; the verdict combine and the slot write
-    // both happen on the ARM cycle that follows. The combine is four gate
-    // levels at most — an AND plus a NOR over SEL_W bits, a NOR over PHASES
-    // bits, and the direction select — so the arm cycle carries almost nothing
-    // and the push cycle carries only the 32-lane folds.
+    // both happen on the ARM cycle that follows. The combine is a handful of
+    // gate levels — an AND plus a NOR over SEL_W bits, a NOR over the
+    // PHASES x WORD_HI_W raw row folds, and the direction select — so the arm
+    // cycle carries almost nothing and the push cycle carries only the 32-lane
+    // reductions.
     //
     // THE ENTRY'S DIRECTION RIDES THE DET RANK (det_is_load_q) rather than
     // being re-read from the queue: fifo_reg exposes its HEAD alone, and the
@@ -676,7 +690,7 @@ module smem_unit #(
     // violation and a read port this datapath cannot use. Written as a packed
     // vector with a decoded write enable per slot, the same storage is 116
     // flops with a 4:1 read mux, which is what it has to be. The det rank adds
-    // ROUTE_PARTIAL_W + 1 = 35 flops beside the detector, the whole cost of
+    // ROUTE_PARTIAL_W + 1 = 85 flops beside the detector, the whole cost of
     // the split.
     logic [FIFO_D*CTRL_W-1:0] sc_ctrl_q;
     logic [FIFO_D-1:0]        sc_ready_q;
@@ -697,7 +711,11 @@ module smem_unit #(
     logic arm_fast_store;
 
     assign arm_routable    = ((det_part_q.t_dis & det_part_q.bank_dis) == '0);
-    assign arm_row_uniform = (det_part_q.row_nonuni == '0);
+    // The per-phase row folds arrive RAW, one bit per high-word bit per phase:
+    // collapsing them is a PHASES x WORD_HI_W OR tree, two gate levels, and it
+    // belongs on this side of the rank rather than on the detector's 32-lane
+    // reductions.
+    assign arm_row_uniform = (det_part_q.hi_dis == '0);
     assign arm_fast_load   = arm_routable && arm_row_uniform;
     // A store's bijective arm: all-XOR, so no bit forces and colliding lanes
     // can only be cross-phase. Otherwise the load condition.

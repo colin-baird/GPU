@@ -238,9 +238,12 @@ and at `MERGE = 1` collapses the pair onto the receiving half, taking the HI sou
 ### `common/fifo_reg.sv` and `common/fifo_ram.sv`
 
 Two synchronous FIFOs with a **show-ahead (first-word-fall-through) REGISTERED head**. They publish
-the **identical parameter list, port list and semantics**, so a queue is re-pointed from one to the
-other by changing the module name alone; any change to the contract must land in both files. Pick
-`fifo_reg` when `DEPTH x WIDTH` fits comfortably in flops, `fifo_ram` when it warrants a block RAM.
+the **identical port list and semantics** and share the `WIDTH` / `DEPTH` parameters, so a queue is
+re-pointed from one to the other by changing the module name alone; any change to the contract must
+land in both files. `fifo_reg` accepts ONE further parameter, `EN_REPL`, which is a physical tuning
+knob with no behavioral effect at any legal value (below) and therefore has no `fifo_ram`
+counterpart: a queue that overrides it drops the override when it re-points. Pick `fifo_reg` when
+`DEPTH x WIDTH` fits comfortably in flops, `fifo_ram` when it warrants a block RAM.
 
 The shared contract is stated in both headers under **`The show-ahead contract`** and
 **`INTERFACE LEGALITY`**. Its clauses: the head is a flop output with no combinational path from
@@ -262,6 +265,24 @@ arithmetic (exact, because the difference is bounded by `DEPTH`). Every register
 
 Same-address read-during-write never occurs in `fifo_ram`: a read is issued only when the RAM is
 non-empty and the invariant bounds `ram_cnt_q` at `DEPTH-1`, so the pointers cannot coincide.
+
+**`fifo_reg`'s `EN_REPL`: the entry-enable fan-out knob (physical only, `1 <= EN_REPL <= WIDTH`,
+elaboration-guarded).** The pop decision and the insertion one-hot steer EVERY entry flop --
+`ins_oh[i]` selects `push_data` against the shift source at all `WIDTH` bits of slot *i*, and
+`pop_fire` enables the shift on every non-tail slot -- so at a wide `WIDTH` that is one net into
+thousands of loads, which shows up in STA as a routing tail with almost no logic depth in it (the
+shape a replicated driver fixes and a pipeline cut cannot). `EN_REPL` splits the entry array into
+that many equal-as-possible BANDS of bits, band *b* owning
+`[b*WIDTH/EN_REPL, (b+1)*WIDTH/EN_REPL)`, and gives each band its own copy of the whole enable cone
+(`push_fire_x`, `pop_fire_x`, the insertion index, `ins_oh_x`) derived from the identical inputs and
+held apart by a **`(* keep = 1 *)`** attribute -- the net-level counterpart of the
+`DONT_MERGE_REGISTER` attribute `tensor_stage`'s `fill_wr_key_x_q` replicas use, and what stops
+synthesis from common-subexpressioning the copies back into one net. Every band is bit-for-bit the
+same logic on the same cycle, so `EN_REPL` is invisible to the contract, to `fifo_reg_sva`, and to
+every TB. **Default 1 is the single net the module has always had**: band 0's copies are also what
+the occupancy counters read. `smem_unit`'s SIMT decoupling FIFO is the only instance that overrides
+it (`FIFO_EN_REPL` = 4, from the fan-out arithmetic recorded there); every other instance elaborates
+at the default and is untouched.
 
 ---
 
@@ -699,9 +720,11 @@ plus its `TraceEvent` -- and the fixed-mapping routing types.
   width because the higher phase lands last). `PHASE_W` is only the width of a phase INDEX; the
   datapath itself carries phases one-hot, so nothing is forced to encode one.
 - **The routing record, in two forms one cycle apart.** `smem_route_partial_t`
-  (`ROUTE_PARTIAL_W` = 34 b) is the detector's raw answer, and it carries the FOLDS rather than the
+  (`ROUTE_PARTIAL_W` = 84 b) is the detector's raw answer, and it carries the FOLDS rather than the
   verdict they imply: the per-bit disagreement masks `t_dis` / `bank_dis` (`NET_STAGES` =
-  `BANK_SEL_W` = 4 b each), the per-phase `row_nonuni` flags, the 4-bit control `value` -- SHARED
+  `BANK_SEL_W` = 4 b each), the per-phase RAW row folds `hi_dis` (`PHASES * WORD_HI_W` = 2 x 26 b,
+  phase *p* at `[p*WORD_HI_W +: WORD_HI_W]`; bit *k* set iff bit *k* of the word above the bank field
+  disagrees over that phase's active lanes), the 4-bit control `value` -- SHARED
   across the access's phases, because spec §5.7 fixes the lane->bank mapping family once for the whole
   access -- and the PER-PHASE `shared_row` / `shared_oob` a row-uniform access reads (`shared_row`
   holds `PHASES` rows, phase *p* at `[p*BANK_ROW_W +: BANK_ROW_W]`), because row uniformity is only
@@ -710,9 +733,13 @@ plus its `TraceEvent` -- and the fixed-mapping routing types.
   preferred wherever both control families work). `smem_route_ctrl_t` (`ROUTE_CTRL_W` = 29 b) is the
   queued form, one cycle later: the combined `fast` bit with the access's direction already applied,
   plus the controls. The combine is `routable = ((t_dis & bank_dis) == 0)`,
-  `row_unif = (row_nonuni == 0)`, `fast_load = routable && row_unif`,
+  `row_unif = (hi_dis == 0)`, `fast_load = routable && row_unif`,
   `fast_store = (t_dis == 0) || (routable && row_unif)` -- a few gate levels, deliberately on the
-  consumer's side of a register rank so the 32-lane reductions own the push period alone.
+  consumer's side of a register rank so the 32-lane reductions own the push period alone. **The row
+  fold travels raw** rather than pre-collapsed to a flag per phase: the split is taken at the natural
+  joint, with the 32-lane two-sided reduction per high-word bit on the detector's side of the rank
+  and the `WORD_HI_W`-input OR that collapses a phase's vector on the consumer's, at a cost of
+  `PHASES * WORD_HI_W` record flops instead of `PHASES`.
   **Neither record widens the FIFO record**: a queue slot is a bare `FIFO_ENTRY_W` = 2,089 b entry and
   the controls travel beside the queue in `smem_unit`'s verdict sidecar, so there is no `FIFO_REC_W`.
   The EXTERNAL push port is an `smem_fifo_entry_t` either way -- the verdict is computed inside the
@@ -786,9 +813,10 @@ it can migrate to the real AGU stage when one exists.
   whole cone gets one period; the final combine is a handful of AND/OR terms. Splitting them at a
   register rank leaves the push cycle carrying only the reductions -- terminating in flops the fitter
   can place against them -- and hands the cheap part to `smem_unit`'s sidecar ARM cycle (the combine
-  equations are stated once under `smem_pkg` above). Each phase's row question IS collapsed on this
-  side (`row_nonuni[p] = |hi_dis[p]`), because its input is the 26-bit two-sided fold; the two 4-bit
-  shared-control masks travel raw, because ANDing and NORing four bits is not worth a rank.
+  equations are stated once under `smem_pkg` above). EVERY disagreement mask travels raw, the
+  per-phase row folds `hi_dis` included: what costs a period is the 32-lane two-sided reduction per
+  bit, not the OR that collapses a phase's `WORD_HI_W` bits into a uniformity flag or the AND/NOR
+  over the two 4-bit shared-control masks, and neither is worth a rank of its own.
 
 - **The family, per bit.** Writing `t(l) = bank(l) ^ l` for the XOR control a lane would need, bit
   *k* is realizable iff, over the ACTIVE lanes, every `t(l)` agrees on bit *k* (an XOR stage carries
@@ -823,7 +851,10 @@ it can migrate to the real AGU stage when one exists.
 - **Fit:** no standalone probe -- P14 pins it transitively. The detector cone is the named timing
   suspect there: it was P13's round-4/5 residual at the predecessor 32-bank geometry, and P14 round 1
   came back with it as the dominant failing family (1,660 pairs, worst −1.416 ns, ~7.4 ns asked of the
-  push cycle). The fold/verdict split is the round-2 response, and P14 round 2 is the re-probe.
+  push cycle). The fold/verdict split is the round-2 response (slack −1.416 → −0.721 ns, the family
+  gone from the violators); round 3 cleared the write-path family and left the per-phase row fold
+  into `det_part_q` as the worst remaining cone at −0.749 ns, which the round-4 **row-fold split**
+  above answers by moving the `WORD_HI_W` OR-reduction across the rank. P14 round 4 is the re-probe.
 
 ### `core/smem_serial_drain.sv`
 
@@ -875,7 +906,7 @@ in exactly its distinct-word count of ELECTIONS -- two cycles each.
 ### `core/smem_unit.sv`
 
 The SM-facing scratchpad (spec §5.7). It owns the storage (one `smem_bank_array`), the SIMT
-decoupling FIFO (one `rtl/common/fifo_reg` at 4 x 2,089 b), the routability detector at that queue's
+decoupling FIFO (one `rtl/common/fifo_reg` at 4 x 2,089 b, `EN_REPL` = 4), the routability detector at that queue's
 input with its verdict sidecar, the two `common/butterfly_net` instances that route one queued
 access to the banks, the word-serial drain that serializes an access the networks cannot route in
 one cycle, the two
@@ -996,16 +1027,19 @@ copy engine's write port.
   the ARM cycle combines the verdict, applies the entry's direction to it and writes the resulting
   `smem_route_ctrl_t` into a 4-slot bank (`sc_ctrl_q`). **The endpoint is the point**: the detector's
   32-lane disagreement folds get one period, and they now land on `det_part_q` -- `ROUTE_PARTIAL_W`
-  = 34 flops plus the armed entry's `is_load` bit, placeable directly against the reductions that
+  = 84 flops plus the armed entry's `is_load` bit, placeable directly against the reductions that
   drive them -- instead of on a field of the 4 x 2,089 b queue array, whose slots are spread across
   the unit and sit behind the queue's shift muxes. The controls are then constants for the access's
   whole occupancy.
   - *The verdict combine is on the ARM cycle, and it is nearly free.* `arm_routable`,
     `arm_row_uniform`, `arm_fast_load`, `arm_fast_store` read `det_part_q` alone; the arm cycle
-    carries them plus the direction select and the slot's decoded write enable. The split is the P14
-    round-2 response to the round-1 dominant failing family (the fold cone terminating in the sidecar
-    slots' `fast` bits, ~7.4 ns on the push cycle) and it spends slack the admission distance already
-    contained -- **the schedule does not move**.
+    carries them plus the direction select and the slot's decoded write enable. `arm_row_uniform` is
+    the `PHASES x WORD_HI_W` OR-reduction of the RAW row folds -- the round-4 split, which moved that
+    reduction off the detector's side of the rank at a cost of +50 record flops (34 b -> 84 b). The
+    split is the P14 round-2 response to the round-1 dominant failing family (the fold cone
+    terminating in the sidecar slots' `fast` bits, ~7.4 ns on the push cycle), extended in round 4 to
+    the row fold that was the round-3 residual (−0.749 ns), and it spends slack the admission
+    distance already contained -- **the schedule does not move**: admission stays push + 2.
   - *The entry's direction rides the det rank* (`det_is_load_q`) rather than being re-read from the
     queue: `fifo_reg` exposes its head alone and the slot being armed is not in general the head.
   - *Back-to-back pushes cannot cross.* The det rank is written on `fifo_push` and read only on the
@@ -1043,6 +1077,16 @@ copy engine's write port.
   Landing the clear a cycle late is safe at both ends: the earliest capture write is `t+3` (a fast
   load's `cap2` rank), and the previous access's result left through `wb_data_q` at its take,
   strictly before the pop that follows it.
+- **The queue's own enables are REPLICATED four ways** (`FIFO_EN_REPL` = 4, passed to `fifo_reg`'s
+  `EN_REPL`). Same problem class as the clause above, inside the FIFO rather than around it: a slot
+  is `FIFO_ENTRY_W` = 2,089 b, so one `ins_oh` bit selects push data against the shift source at
+  2,089 LUT inputs and one pop decision enables the shift on the three non-tail slots' 6,267 flops --
+  the routing tails P14 round 3 reported at −0.59..−0.51 ns with essentially no logic depth in them.
+  Four bands cut both to ~522 bits of load each, for four copies of a `CNT_W` decrement and a
+  `FIFO_DEPTH`-wide one-hot shift. Eight would halve it again at twice the replica count, which a
+  sub-nanosecond family does not ask for; `EN_REPL` is a parameter, so a re-probe can move it. The
+  replication is functionally invisible (`fifo_reg` § `EN_REPL`), so `tb_smem_unit` and the FIFO's
+  own TB/SVA collateral are unchanged by it.
 - **The read side is one shared row plus enables.** A fast load reads THE PENDING PHASE's verdict row
   on every bank and un-permutes through the read network with the access's own controls (which
   deliver `bank(l)`'s word to lane *l*), so consecutive phases may name different rows; a slow load

@@ -222,7 +222,7 @@ those 35 flops. **Round 2 harvested 2026-08-02: slack −1.416 → −0.721 ns**
 16,097 regs / 32 M10K — the detector family is gone from the violators; the residual is the
 former second tier, essentially unmoved: `pend_word_q` → phase mux → write-net stage 0 →
 cut 0 at −0.706 (routing-dominated), plus probe-scaffolding stragglers near −0.6.
-**Round-3 response (user-approved, shipped 2026-08-02, re-probe pending): move the write
+**Round-3 response (user-approved, shipped and harvested 2026-08-02): move the write
 network's first row from AFTER stage 0 to the network INPUT.** `butterfly_net` gains an
 `INPUT_REG` bit parameter — a register rank ahead of stage 0 capturing the payload and the
 complete control set (at that position no stage has consumed any of it, so it is the cuts'
@@ -236,7 +236,29 @@ swap is SCHEDULE-INVARIANT and flop-neutral**: `WNET_LAT` is still 2 (now
 store-landing shadow, capture timing, the four service counts, `store_path_quiescent_q` and
 the engine client's "a presented row lands on the bank ports two cycles later" contract are
 all unchanged and `tb_smem_unit` passes untouched; an input rank registers the unrouted
-payload at the same width as the cut it replaces. P12 stays on hold behind the gate; the P9 streamer
+payload at the same width as the cut it replaces. **Round 3 harvested 2026-08-02: the
+write-path family is CLEARED; slack −0.831** at 9,034 ALM / 16,074 regs / 32 M10K / 0 DSP.
+What is left are two unrelated sub-nanosecond families — the detector's per-phase row fold
+into `det_part_q.row_nonuni` (−0.749, the last real logic cone) and routing tails INSIDE the
+4 × 2,089 b decoupling FIFO (−0.59..−0.51: a head control bit through the pop gate into the
+entry-flop shift enables, wide-structure placement with essentially no logic depth).
+**Round-4 response (user-approved, shipped 2026-08-02, re-probe pending): two independent
+microsurgeries, both schedule-invariant.** (1) **The row-fold split**, extending round 2's
+pattern to its own residual: `smem_route_partial_t` drops the pre-OR-reduced `row_nonuni`
+flags for the RAW per-phase hi-disagreement vectors `hi_dis` (`PHASES × WORD_HI_W` = 2 × 26
+b), so `ROUTE_PARTIAL_W` grows 34 → 84 b and `det_part_q` by **+50 flops**, while the
+26-input OR per phase moves OUT of the push cycle into the arm cycle's combine
+(`arm_row_uniform = (det_part_q.hi_dis == 0)`). The expensive part — the 32-lane two-sided
+reduction per high-word bit — stays where it is computed; only the cheap collapse crosses
+the rank. (2) **Entry-enable replication in the decoupling FIFO**: `rtl/common/fifo_reg`
+gains `EN_REPL` (default 1 = the single net it has always had), which splits the entry array
+into that many bands of bits and gives each band its own `keep`-held copy of the whole enable
+cone (`push_fire_x` / `pop_fire_x` / `ins_oh_x`) derived from identical inputs — the net-level
+counterpart of the `DONT_MERGE_REGISTER` register replicas in `tensor_stage`. `smem_unit`
+instantiates its queue at `EN_REPL = 4`, cutting the per-net entry-enable load from ~2,089
+to ~522; storage, schedule and contract are untouched, `fifo_reg`'s SVA and TBs pass
+**unmodified**, and every other `fifo_reg` instance elaborates at the default and is
+unchanged. Neither fix moves admission off push+2. P12 stays on hold behind the gate; the P9 streamer
 re-fit is harvested green (+0.339 ns); the P10 re-fit failed its 133 MHz gate on a
 PE-placement pathology (−2.375; a zero-logic-level PE→PE hop paying 7.8 ns of interconnect).
 **User decision 2026-08-02: P10 timing is DEFERRED to integration-phase fit-effort work** —
@@ -300,6 +322,7 @@ tests find bugs, and what fraction of bugs do they find that nothing else did?
 | 2026-08-02 | smem_* + tensor streamer | TB/harness update pass for the 16-bank narrowing (mechanical re-derivation of all smoke/directed/replay/lockstep expectations at the new geometry; one sanctioned smoke case added: cross-phase duplicate-store winner in the high phase, guarding the winner-tree `SEL_W`→`LANE_W` widening) | 266/268 `rtl_` green on completion | 1 RTL bug: the narrowed streamer's SMEM grant released early vs the sim on mixed move+TMMA streams (**gate: L3 lockstep**, `rtl_lockstep_tensor_cluster` — nothing else caught it: all directed TBs, SVA and all 76 replays were green over the same code). Also 2 harness-contract gaps fixed (driver could fire a take mid-burst; the stage model lacked the §2.2 group remap) — harness bugs, not RTL. Root cause of the RTL bug: `tensor_stage`'s TMEMLD non-overlap block armed off the admit-queue PUSH, which a head-bypassed admit suppresses — the follow-on fill decided one cycle early, observable only at burst > 1. Instructive corollary: the L1 contract model (`tensor_stage_model.h`) carried the IDENTICAL push-keyed arm, so the directed suite was structurally blind to it — a shared-error class only an independent reference (the L3 lockstep against the sim, or L1 authored from the spec per the ladder's design) can catch. Model + mutant copy fixed in the same changeset |
 | 2026-08-02 | smem_unit (32-bank endpoint) | — (not an authoring pass; logged as a gate-caught bug) | — | 1 RTL bug: the verdict sidecar's unpacked `sc_ctrl_q[4]` array was inferred into a block RAM, violating rule 2 and defeating the sidecar (**gate: Quartus fit**, P13 round-5 report — no simulation tier can see it). Fixed structurally in the narrowed build (flat packed vector + decoded-enable writes) |
 | 2026-08-02 | butterfly_net / smem_unit | TB update pass for the P14 round-3 input-rank swap: `tb_butterfly_net`'s piped write variant re-parameterized to the shipped shape (`INPUT_REG = 1` + `PIPE_MASK = 4'b0100`), so the standing equivalence scenario now pins `INPUT_REG` as exactly one rank that changes nothing else; `tb_smem_unit` deliberately NOT touched — the swap is schedule-invariant, so any expectation change there would have been a design violation | 268/268 `rtl_` green, `tb_smem_unit.cpp` unmodified | **none** |
+| 2026-08-02 | smem_route_detect / fifo_reg | TB update pass for the P14 round-4 row-fold split: `tb_smem_route_detect`'s field extraction re-derived at the widened `smem_route_partial_t` (84 b, so the port is a multi-word value read through `smem_tb::get_field`) and its restated consumer combine gained the per-phase OR-reduce that moved across the rank — **vectors and every expected verdict unchanged**, which is the split's invisibility gate. The FIFO enable replication was authored with NO test change at all: `fifo_reg`'s TBs, the `fifo_equiv` cross-check and `fifo_reg_sva` all passed unmodified at `EN_REPL` 1 and 4, and `tb_smem_unit` was likewise untouched | 268/268 `rtl_` green; `tb_smem_unit.cpp`, `tb_fifo_reg.cpp`, `fifo_reg_sva.sv` unmodified | **none** |
 
 ## Key Real-Weights Gates
 

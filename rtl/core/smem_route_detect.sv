@@ -12,7 +12,7 @@
 // consumer's next cycle. The consumer (smem_unit's ARM cycle) applies:
 //
 //   routable   = ((t_dis & bank_dis) == 0)
-//   row_unif   = (row_nonuni == 0)
+//   row_unif   = (hi_dis == 0)
 //   fast_load  = routable && row_unif
 //   fast_store = (t_dis == 0) || (routable && row_unif)
 //   mode       = t_dis
@@ -64,10 +64,11 @@
 // end is not mistaken for a row-uniform one. Per-phase row uniformity plus
 // routability gives every phase bank-conflict degree 1 for free.
 //
-// row_nonuni[p] is that per-phase fold, already OR-reduced here: the 26 wide
-// two-sided reductions and the OR that collapses them are all one expense, so
-// they stay on this side of the rank and the consumer receives one bit per
-// phase.
+// hi_dis[p] is that per-phase fold, and it travels RAW. The expense is the
+// HI_W two-sided 32-lane reductions, which stay on this side of the rank; the
+// HI_W-input OR that collapses a phase's vector into a uniformity bit is two
+// gate levels and belongs with the rest of the consumer's combine, so the
+// consumer receives a vector per phase and reduces it itself.
 //
 // STORES carry a row per lane in the write network's record, so rows are free
 // when the mapping is bijective. A store is fast iff
@@ -129,7 +130,7 @@ module smem_route_detect (
     localparam int SEL_W  = smem_pkg::BANK_SEL_W;    // 4
     localparam int ROW_W  = smem_pkg::BANK_ROW_W;    // 9
     // The word above its bank field: row bits plus the out-of-scratchpad bits.
-    localparam int HI_W   = WIDX_W - SEL_W;          // 26
+    localparam int HI_W   = smem_pkg::WORD_HI_W;     // 26
     // Word-index split at the scratchpad boundary (one home: smem_pkg, next
     // to OOB_BYTES).
     localparam int WORD_IN_W  = smem_pkg::WORD_IN_W;   // 13
@@ -190,7 +191,6 @@ module smem_route_detect (
     // row question is per phase and folds over that phase's lanes alone.
     logic [SEL_W-1:0] t_dis;
     logic [SEL_W-1:0] bank_dis;
-    logic [HI_W-1:0]  hi_dis [PHASES];
 
     generate
     for (gk = 0; gk < SEL_W; gk++) begin : g_dis_sel
@@ -201,17 +201,18 @@ module smem_route_detect (
     end
     for (gp = 0; gp < PHASES; gp++) begin : g_dis_phase
         for (gk = 0; gk < HI_W; gk++) begin : g_dis_hi
-            assign hi_dis[gp][gk] = (|(active_ph[gp] & hi_col[gk]))
-                                 && (|(active_ph[gp] & ~hi_col[gk]));
+            assign partial.hi_dis[gp*HI_W + gk] =
+                (|(active_ph[gp] & hi_col[gk]))
+             && (|(active_ph[gp] & ~hi_col[gk]));
         end
     end
     endgenerate
 
     // ---- the record ---------------------------------------------------------
-    // The two shared-control disagreement masks travel raw: the consumer's
-    // routability term is one AND plus one NOR over SEL_W bits, which is not
-    // worth a rank of its own. Each phase's row question IS collapsed here,
-    // because its input is HI_W wide.
+    // Every disagreement mask travels raw. The consumer's routability term is
+    // one AND plus one NOR over SEL_W bits and its row term one NOR over each
+    // phase's HI_W bits — gate levels, not reductions over 32 lanes, and none
+    // of them worth a rank of its own.
     assign partial.t_dis    = t_dis;
     assign partial.bank_dis = bank_dis;
 
@@ -221,7 +222,6 @@ module smem_route_detect (
                                              : (|(active & t_col[gk]));
     end
     for (gp = 0; gp < PHASES; gp++) begin : g_shared
-        assign partial.row_nonuni[gp] = (hi_dis[gp] != '0);
         for (gk = 0; gk < ROW_W; gk++) begin : g_shared_row
             assign partial.shared_row[gp*ROW_W + gk] =
                 |(active_ph[gp] & hi_col[gk]);

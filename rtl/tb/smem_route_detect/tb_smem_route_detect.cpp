@@ -39,6 +39,7 @@
 
 namespace {
 
+using smem_tb::get_field;
 using smem_tb::set_field;
 
 constexpr int kLanes = 32;
@@ -47,6 +48,7 @@ constexpr int kPhases = kLanes / kBanks;   // smem_pkg::PHASES
 constexpr int kStages = 4;                 // smem_pkg::NET_STAGES
 constexpr int kRowW = 9;                   // smem_pkg::BANK_ROW_W
 constexpr int kWidxW = 30;
+constexpr int kHiW = 26;                   // smem_pkg::WORD_HI_W
 constexpr uint32_t kBankMask = kBanks - 1u;
 constexpr uint32_t kRowMask = (1u << kRowW) - 1u;
 constexpr uint32_t kCtrlMask = (1u << kStages) - 1u;
@@ -88,37 +90,39 @@ Verdict detect(const Access& access) {
     dut.eval();
     Verdict v;
     // smem_route_partial_t is a packed struct, so its FIRST member occupies
-    // the most significant bits: t_dis[33:30], bank_dis[29:26],
-    // row_nonuni[25:24], value[23:20], shared_row[19:2] (phase p at
-    // [2 + p*9 +: 9]), shared_oob[1:0].
+    // the most significant bits: t_dis[83:80], bank_dis[79:76],
+    // hi_dis[75:24] (phase p at [24 + p*26 +: 26]), value[23:20],
+    // shared_row[19:2] (phase p at [2 + p*9 +: 9]), shared_oob[1:0].
     constexpr int kOobLsb = 0;
     constexpr int kRowLsb = kOobLsb + kPhases;
     constexpr int kValueLsb = kRowLsb + kPhases * kRowW;
-    constexpr int kRowNonUniLsb = kValueLsb + kStages;
-    constexpr int kBankDisLsb = kRowNonUniLsb + kPhases;
+    constexpr int kHiDisLsb = kValueLsb + kStages;
+    constexpr int kBankDisLsb = kHiDisLsb + kPhases * kHiW;
     constexpr int kTDisLsb = kBankDisLsb + kStages;
-    const uint64_t raw = dut.partial;
+    const uint32_t* raw = &dut.partial[0];
     for (int p = 0; p < kPhases; p++) {
         v.shared_oob[static_cast<size_t>(p)] =
-            ((raw >> (kOobLsb + p)) & 1u) != 0u;
+            get_field(raw, kOobLsb + p, 1) != 0u;
         v.shared_row[static_cast<size_t>(p)] =
-            static_cast<uint32_t>(raw >> (kRowLsb + p * kRowW)) & kRowMask;
+            get_field(raw, kRowLsb + p * kRowW, kRowW) & kRowMask;
     }
-    v.value = static_cast<uint32_t>(raw >> kValueLsb) & kCtrlMask;
+    v.value = get_field(raw, kValueLsb, kStages) & kCtrlMask;
 
     // The consumer's arm-cycle combine, restated once (smem_unit.sv's
     // arm_routable / arm_row_uniform / arm_fast_load / arm_fast_store and its
     // mode == t_dis). The DUT hands back the folds; the verdict every check
-    // below reads is what a cycle of AND/OR makes of them.
-    const uint32_t t_dis =
-        static_cast<uint32_t>(raw >> kTDisLsb) & kCtrlMask;
-    const uint32_t bank_dis =
-        static_cast<uint32_t>(raw >> kBankDisLsb) & kCtrlMask;
-    const uint32_t row_nonuni =
-        static_cast<uint32_t>(raw >> kRowNonUniLsb) &
-        ((1u << kPhases) - 1u);
+    // below reads is what a cycle of AND/OR makes of them — including the
+    // OR-reduction of each phase's RAW row fold, which lives on the consumer's
+    // side of the rank.
+    const uint32_t t_dis = get_field(raw, kTDisLsb, kStages) & kCtrlMask;
+    const uint32_t bank_dis = get_field(raw, kBankDisLsb, kStages) & kCtrlMask;
+    bool row_uniform = true;
+    for (int p = 0; p < kPhases; p++) {
+        if (get_field(raw, kHiDisLsb + p * kHiW, kHiW) != 0u) {
+            row_uniform = false;
+        }
+    }
     const bool routable = (t_dis & bank_dis) == 0u;
-    const bool row_uniform = row_nonuni == 0u;
     v.mode = t_dis;
     v.fast_load = routable && row_uniform;
     v.fast_store = (t_dis == 0u) || v.fast_load;
