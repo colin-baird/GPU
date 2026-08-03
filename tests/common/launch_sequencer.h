@@ -124,7 +124,9 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
         const Stats& s = result.stats;
         std::fprintf(stderr,
                      "MIX %s cycles=%llu issued=%llu tile_cycles=%llu "
-                     "idle=%llu frontend=%llu backend=%llu",
+                     "idle=%llu frontend=%llu backend=%llu "
+                     "ext_rd=%llu ext_wr=%llu rd_lat=%llu rd_lat_n=%llu "
+                     "miss=%llu hit=%llu mshr_stall=%llu copy_wait=%llu",
                      step.elf_path.c_str(),
                      static_cast<unsigned long long>(result.cycles),
                      static_cast<unsigned long long>(
@@ -134,7 +136,17 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                      static_cast<unsigned long long>(
                          s.scheduler_frontend_stall_cycles),
                      static_cast<unsigned long long>(
-                         s.scheduler_stall_backend_cycles));
+                         s.scheduler_stall_backend_cycles),
+                     static_cast<unsigned long long>(s.external_memory_reads),
+                     static_cast<unsigned long long>(s.external_memory_writes),
+                     static_cast<unsigned long long>(
+                         s.external_read_latency_total),
+                     static_cast<unsigned long long>(
+                         s.external_read_latency_count),
+                     static_cast<unsigned long long>(s.cache_misses),
+                     static_cast<unsigned long long>(s.cache_hits),
+                     static_cast<unsigned long long>(s.mshr_stall_cycles),
+                     static_cast<unsigned long long>(s.copy_mem_wait_cycles));
         auto emit = [](const char* tag, const uint64_t* bins, size_t count) {
             for (size_t i = 0; i < count; ++i) {
                 if (bins[i] == 0) continue;

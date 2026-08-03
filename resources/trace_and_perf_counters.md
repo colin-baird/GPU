@@ -874,11 +874,17 @@ the positional arrays used elsewhere.
 For the self-contained multi-launch benches, setting `GPU_SIM_MIX_DUMP=1` makes
 `run_launch()` (`tests/common/launch_sequencer.h`) emit one machine-parsable
 stderr line per launch — `MIX <elf-path> cycles= issued= tile_cycles= idle=
-frontend= backend=` followed by the non-zero histogram bins as `t<i>=`, `r<i>=`,
+frontend= backend= ext_rd= ext_wr= rd_lat= rd_lat_n= miss= hit= mshr_stall=
+copy_wait=` followed by the non-zero histogram bins as `t<i>=`, `r<i>=`,
 `i<i>=`, `m<i>=`, `d<i>=` (type / ALU_R / ALU_I / mem / mul-div, index into the
 corresponding enum). Pairing the mix with `tensor_tile_cycles` and the
 scheduler idle split on the same line is what separates an array-bound launch
-from an issue-bound one. Unset environment ⇒ no output and no behavioral
+from an issue-bound one; the traffic fields do the same for memory. External
+reads and writes are both **full `cache_line_size_bytes` (128 B) lines** at
+this interface, so bytes moved is `(ext_rd + ext_wr) × 128` — and
+`ext_rd / cycles × (rd_lat / rd_lat_n)` is the average number of line reads in
+flight, the Little's-law reading that tells a DRAM-peak limit apart from a
+memory-level-parallelism one. Unset environment ⇒ no output and no behavioral
 change, the same convention as `GPU_SIM_SMEM_PATTERN_DUMP` above.
 
 #### Memory system
