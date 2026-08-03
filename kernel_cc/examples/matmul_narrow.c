@@ -30,8 +30,12 @@
  * N % 128 == 0, K % 64 == 0, and its C bytes are bit-identical to the
  * data-parallel MM_MT16 build's for every such shape.
  *
- * SMEM MAP — 40,960 B (10,240 scratchpad words; the launch sites raise
- * SimConfig::shared_mem_size_words for this shape). Two regions:
+ * SMEM MAP — 40,960 B. This shape needs a 10,240-word scratchpad, which is a
+ * MACHINE parameter, not a per-launch one: SimConfig::shared_mem_size_words is
+ * read once when the FunctionalModel allocates the scratchpad, so a host that
+ * raised it around the launch would change nothing and this kernel's writes
+ * above 32 KB would be silently dropped (the scratchpad is clamp-tolerant,
+ * spec 5.7). Hosts set it on the config that builds the model. Two regions:
  *   - A region [0, 16,384): TWO 8,192-B parities, the MT16 layout unchanged.
  *     The SM tile is a single 16-row M-row-group (m_bands = 1), so a parity
  *     holds one 16-row x 128-K super-strip staged as ONE {R=16, L=128, S=k}
