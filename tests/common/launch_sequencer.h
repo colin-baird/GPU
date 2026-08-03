@@ -122,11 +122,21 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
     if (const char* dump = std::getenv("GPU_SIM_MIX_DUMP");
         dump != nullptr && dump[0] == '1') {
         const Stats& s = result.stats;
+        uint64_t sum_warp_stall_scoreboard = 0, sum_warp_stall_unit_busy = 0;
+        uint64_t sum_warp_buffer_empty = 0, sum_warp_stall_barrier = 0;
+        for (uint32_t w = 0; w < config.num_warps; ++w) {
+            sum_warp_stall_scoreboard += s.warp_stall_scoreboard[w];
+            sum_warp_stall_unit_busy += s.warp_stall_unit_busy[w];
+            sum_warp_buffer_empty += s.warp_stall_buffer_empty[w];
+            sum_warp_stall_barrier += s.warp_stall_barrier[w];
+        }
         std::fprintf(stderr,
                      "MIX %s cycles=%llu issued=%llu tile_cycles=%llu "
                      "idle=%llu frontend=%llu backend=%llu "
                      "ext_rd=%llu ext_wr=%llu rd_lat=%llu rd_lat_n=%llu "
-                     "miss=%llu hit=%llu mshr_stall=%llu copy_wait=%llu",
+                     "miss=%llu hit=%llu mshr_stall=%llu copy_wait=%llu "
+                     "stage_stall=%llu stage_fetch=%llu twait=%llu cpwait=%llu "
+                     "tfifo=%llu sb=%llu ub=%llu be=%llu bar=%llu",
                      step.elf_path.c_str(),
                      static_cast<unsigned long long>(result.cycles),
                      static_cast<unsigned long long>(
@@ -146,7 +156,19 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                      static_cast<unsigned long long>(s.cache_misses),
                      static_cast<unsigned long long>(s.cache_hits),
                      static_cast<unsigned long long>(s.mshr_stall_cycles),
-                     static_cast<unsigned long long>(s.copy_mem_wait_cycles));
+                     static_cast<unsigned long long>(s.copy_mem_wait_cycles),
+                     static_cast<unsigned long long>(
+                         s.tensor_stage_start_stall_cycles),
+                     static_cast<unsigned long long>(
+                         s.tensor_stage_fetch_cycles),
+                     static_cast<unsigned long long>(s.twait_stall_cycles),
+                     static_cast<unsigned long long>(s.cpwait_stall_cycles),
+                     static_cast<unsigned long long>(
+                         s.tensor_fifo_full_stall_cycles),
+                     static_cast<unsigned long long>(sum_warp_stall_scoreboard),
+                     static_cast<unsigned long long>(sum_warp_stall_unit_busy),
+                     static_cast<unsigned long long>(sum_warp_buffer_empty),
+                     static_cast<unsigned long long>(sum_warp_stall_barrier));
         auto emit = [](const char* tag, const uint64_t* bins, size_t count) {
             for (size_t i = 0; i < count; ++i) {
                 if (bins[i] == 0) continue;
