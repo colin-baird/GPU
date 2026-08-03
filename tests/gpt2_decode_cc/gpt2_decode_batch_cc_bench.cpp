@@ -504,6 +504,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     config.external_memory_size_bytes = GPT2_MEM_BYTES;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.fpga_clock_mhz = opt.fpga_clock_mhz;
     config.validate();
     FunctionalModel model(config);
     load_data(model, bin, AB);
@@ -799,6 +800,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     config.num_warps = opt.num_warps;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.fpga_clock_mhz = opt.fpga_clock_mhz;
     config.validate();
     FunctionalModel model(config);
     load_lookup_table(model, SFU_IMAGE_PATH);

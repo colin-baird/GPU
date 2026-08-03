@@ -158,6 +158,7 @@ int run_step(const Options& opt) {
     config.external_memory_size_bytes = GPT2_MEM_BYTES;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.fpga_clock_mhz = opt.fpga_clock_mhz;
     config.validate();
     FunctionalModel model(config);
     load_data(model, bin, AB);
@@ -305,9 +306,10 @@ int run_step(const Options& opt) {
                   << std::setprecision(1) << std::setw(6) << pct << "%\n";
     }
     const uint64_t proj32 = prefill.cycles + static_cast<uint64_t>(step.cycles) * GPT2_DECODE_STEPS;
-    const double tok_per_s = kFabricMHz * 1e6 / static_cast<double>(step.cycles);
+    const double tok_per_s = opt.fpga_clock_mhz * 1e6 / static_cast<double>(step.cycles);
     std::cout << "  cycles/decode-token: " << step.cycles << "  (~" << std::fixed
-              << std::setprecision(1) << tok_per_s << " decode-tok/s @ " << kFabricMHz << " MHz)\n";
+              << std::setprecision(1) << tok_per_s << " decode-tok/s @ " << opt.fpga_clock_mhz
+              << " MHz)\n";
     std::cout << "  projected prefill + " << GPT2_DECODE_STEPS << " decode steps: " << proj32
               << " cycles\n";
 

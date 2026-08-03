@@ -405,6 +405,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--start-pc=<N>`
 - `--memory-backend=<fixed|dramsim3>` (default `fixed` for the runner; benchmarks default to `dramsim3`)
 - `--dramsim3-config-path=<file.ini>` (required when `--memory-backend=dramsim3`)
+- `--fpga-clock-mhz=<MHz>` (default 150; GPT-2 prefill/decode-step benches only). Sets the DRAM:fabric tick ratio for the `dramsim3` backend and the clock the bench's tokens/s line is computed at. Compute-side cycle counts are clock-invariant, so lowering it shortens memory latency *measured in fabric cycles* without changing the work — the knob for asking what a slower, more closeable fabric clock would buy. It has no effect under the `fixed` backend, whose `external_memory_latency_cycles` is a fabric-cycle constant.
 - `--shared-mem-size-words=<N>` (default 8192 = 32 KB; size of the per-SM scratchpad)
 - `--shared-mem-fifo-depth=<N>` (default 4; depth of the second decoupling FIFO between the AGU and `SharedMemoryUnit`)
 - `--shared-mem-banks=<N>` (default 32; must be a power of two and ≤ `WARP_SIZE`)

@@ -251,6 +251,7 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
     config.external_memory_size_bytes = GPT2_MEM_BYTES;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.fpga_clock_mhz = opt.fpga_clock_mhz;
     config.validate();
     FunctionalModel model(config);
     load_data(model, bin, AB);
@@ -503,14 +504,14 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
     }
 
     const double cyc_per_tok = static_cast<double>(total.cycles) / static_cast<double>(T);
-    const double tok_per_s = kFabricMHz * 1e6 / cyc_per_tok;
+    const double tok_per_s = opt.fpga_clock_mhz * 1e6 / cyc_per_tok;
     std::cout << "\nPERF SUMMARY (" << opt.num_warps << " warps, " << opt.memory_backend
               << " backend)\n";
     std::cout << "  total cycles: " << total.cycles << "\n";
     std::cout << "  tensor tile-cycles: " << total.tensor_tile << "  twait: " << total.twait
               << "  barriers: " << total.barriers << "  runtime divergence: " << total.divergent << "\n";
     std::cout << "  cycles/token: " << std::fixed << std::setprecision(1) << cyc_per_tok << "\n";
-    std::cout << "  tokens/s @ " << kFabricMHz << " MHz fabric clock (tools/roofline_matmul.py): "
+    std::cout << "  tokens/s @ " << opt.fpga_clock_mhz << " MHz fabric clock: "
               << std::setprecision(1) << tok_per_s << "\n";
 
     // ---- verdict -----------------------------------------------------------
@@ -633,6 +634,7 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
     config.num_warps = opt.num_warps;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.fpga_clock_mhz = opt.fpga_clock_mhz;
     config.validate();
     FunctionalModel model(config);
     load_lookup_table(model, SFU_IMAGE_PATH);

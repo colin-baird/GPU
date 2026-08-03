@@ -84,6 +84,15 @@ Prefill is compute-dense — it demands under a third of the DDR3 ceiling, which
 
 The other decode kernels run at 0.5–1.0 lines in flight and are latency-bound, not bandwidth-bound.
 
+**Dropping the fabric clock to 100 MHz does not pay for itself — verdict, measured.** A slower fabric shortens DRAM latency *measured in cycles* (47.3 → 30.5, tracking the 100/150 ratio) and raises the per-cycle bandwidth ceiling (21.3 → 32 B/cyc), and the counters confirm the mechanism works: `matmul_shared_mt16`'s array occupancy recovers 63.4% → **78.4%** and its cycles fall 13,570,567 → 10,980,095 (−19.1%). But the cycle saving is far short of what the longer cycle costs. Break-even requires cycles to fall by `1 − 100/150 = 33.3%`:
+
+| Workload (DDR3) | 150 MHz | 100 MHz | cycles | wall clock |
+|---|---|---|---|---|
+| Prefill T=64 | 47,005,545 cyc / 313.4 ms | 45,410,557 cyc / 454.1 ms | **−3.4%** | **+44.9%** |
+| Decode step, B=1 | 15,505,874 cyc / 103.4 ms | 12,774,680 cyc / 127.8 ms | **−17.6%** | **+23.6%** |
+
+Prefill is compute-bound and barely moves; decode recovers half its memory penalty and still loses. The bound is stronger than the table: at 100 MHz even a **perfect** memory system — taking the fixed-latency backend's 10,577,624-cycle step as an optimistic floor — gives 105.8 ms/token, still worse than the 103.4 ms the 150 MHz machine achieves today against real DDR3. So there is **no memory-side argument for a lower fabric clock**; the clock is a timing-closure decision and its throughput cost is close to linear. Reproduce with `--fpga-clock-mhz` on the prefill / decode-step benches (README § CLI flags).
+
 **Write traffic is line-granular.** The write-through L1 emits a full 128 B line per drained write-buffer entry, so the elementwise kernels — which write INT8/INT16 rows — spend 32–42% of their external traffic on writes (`layernorm_full` 41.7%, `resid_add16` 31.6%) against a 5.7% write share in the weight-streaming matmul. Unquantified as amplification: no counter records bytes actually stored, so this is the write-side traffic, not a measured waste factor.
 
 ## Standing Caveats and Watch Items

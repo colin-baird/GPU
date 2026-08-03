@@ -55,7 +55,8 @@ constexpr int kExitPanic = 3;
 constexpr int kExitMismatch = 4;
 constexpr int kExitSkip = 77;
 
-constexpr double kFabricMHz = 150.0;  // DE-10 fabric clock (tools/roofline_matmul.py)
+constexpr double kFabricMHz = 150.0;  // DE-10 fabric clock default (tools/roofline_matmul.py);
+                                      // --fpga-clock-mhz overrides it per run
 
 // LN fixed-point layout (recipe-locked: n>=128, in_bits=16 -> p=16, Q=28).
 constexpr uint32_t kLnP = 16;
@@ -96,6 +97,12 @@ struct Options {
     uint64_t max_cycles = 200'000'000;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path;
+    // Fabric clock in MHz. Only the DRAMSim3 backend reads it — it sets the
+    // DRAM:fabric tick ratio, so a lower fabric clock buys shorter memory
+    // latency measured in fabric cycles and a larger per-cycle bandwidth
+    // ceiling, at the cost of wall-clock time per cycle. Compute-side cycle
+    // counts are clock-invariant.
+    double fpga_clock_mhz = 150.0;
     std::string artifacts_dir;
 };
 
@@ -109,7 +116,7 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
                       << " [--real] [--num-warps=N] [--max-cycles=N]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n"
                       << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul] [--no-wspec-matmul]\n"
-                      << "         [--decomposed-attn]\n";
+                      << "         [--decomposed-attn] [--fpga-clock-mhz=<MHz>]\n";
             std::exit(0);
         } else if (arg == "--real") {
             o.real_mode = true;
@@ -127,6 +134,8 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             o.max_cycles = std::stoull(arg.substr(13), nullptr, 0);
         } else if (arg.rfind("--memory-backend=", 0) == 0) {
             o.memory_backend = arg.substr(17);
+        } else if (arg.rfind("--fpga-clock-mhz=", 0) == 0) {
+            o.fpga_clock_mhz = std::stod(arg.substr(17));
         } else if (arg.rfind("--dramsim3-config-path=", 0) == 0) {
             o.dramsim3_config_path = arg.substr(23);
         } else if (arg.rfind("--artifacts-dir=", 0) == 0) {
