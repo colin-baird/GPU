@@ -9,7 +9,8 @@
     "eq": "Successful"
   },
   "worst_setup_slack_ns": {
-    "ge": 0
+    "ge": -1.2,
+    "expect": "user decision 2026-08-02: the scratchpad gates at a slack FLOOR under the 150 MHz overconstraint (achieved period <= 7.867 ns, ~127 MHz), not slack >= 0. The P14 campaign cleared every targeted logic cone (rounds 2-4: detector split, write-net input rank, row-fold split + FIFO enable replication) and the residual worst-slack sits in the fitter's placement-noise band (untouched families swing 0.4+ ns between fits, measured band -0.7..-1.14). Final 150 MHz closure re-opens at full-SM floorplanning/integration alongside the tensor cluster's deferred stall-broadcast work"
   },
   "registers": {
     "expect": "~15.9K informational: smem_unit's ~13.7K FF (8,356 of 4 x 2,089 b decoupling FIFO + 116 of verdict sidecar + ~5.2K of pending entry, residual/capture state, network cut rows and result gather) plus ~2.2K of probe scaffolding. A count near 5K would mean the FIFO left the flops for block RAM (rule 2). The m10k equality is 16 banks x 2 depth-cascaded blocks (512x32 exceeds one M10K's x32 depth): MORE than 32 means a fabric structure (the FIFO or the sidecar) was inferred into block RAM -- a rule 2 violation; FEWER than 32 means the fitter cross-block-packed the depth cascade -- a budget-row finding. Both surface as loud assertion failures on purpose"

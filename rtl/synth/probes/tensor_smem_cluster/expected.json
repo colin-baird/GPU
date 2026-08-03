@@ -9,7 +9,6 @@
     "eq": "Successful"
   },
   "worst_setup_slack_ns": {
-    "ge": -0.833,
-    "expect": "133 MHz integration gate under the 150 MHz overconstraint: slack >= -(7.5 - 6.667). Full 150 MHz closure (>= 0) re-opens at full-SM floorplanning; see clocks.sdc"
+    "expect": "informational only (user decision 2026-08-02): cluster-composition timing is deferred to integration-phase fit-effort work -- P10's violators are placement/fan-out families (zero-logic-level PE hops, stall CE broadcast) and P14 gates at its own floor. The hard assertions here are the composition resources: 86 M10K = 54 + 32 and 112 DSP"
   }
 }
