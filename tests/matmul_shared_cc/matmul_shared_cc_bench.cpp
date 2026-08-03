@@ -93,6 +93,12 @@ struct Options {
     bool json_output = false;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path = "";
+    // Concurrent 128-B global line reads the copy engine (the operand-tile
+    // fetcher) may have outstanding. 0 = leave the SimConfig default. The
+    // DRAMSim3 request FIFO is re-sized to match, since its validated minimum
+    // is (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
+    // chunks_per_line.
+    uint32_t copy_engine_inflight = 0;
     std::string trace_file_path = "";
     std::string kernel_elf = MATMUL_SHARED_CC_KERNEL_ELF;
     bool mt16 = false;  // --mt16: kernel built with MM_MT16 (16-row sub-tiles)
@@ -117,7 +123,7 @@ void print_usage(const char* argv0) {
               << " [--num-warps=<1-" << MAX_WARPS << ">] [--memory-latency=<cycles>] [--max-cycles=<N>]\n"
               << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file.ini>]\n"
               << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n"
-              << "         [--mt16] [--wspec]\n";
+              << "         [--mt16] [--wspec] [--copy-engine-inflight=<N>]\n";
     std::cerr << "Defaults: --num-warps=" << MAX_WARPS
               << " --memory-latency=" << SimConfig{}.external_memory_latency_cycles << " --max-cycles=5000000 --memory-backend=fixed\n";
     std::cerr << "Constraints: num_warps in {1,2,3,4,8}; M % (32*m_bands) == 0, "
@@ -171,6 +177,11 @@ Options parse_options(int argc, char* argv[]) {
         }
         if (arg.rfind("--memory-backend=", 0) == 0) {
             options.memory_backend = arg.substr(17);
+            continue;
+        }
+        if (arg.rfind("--copy-engine-inflight=", 0) == 0) {
+            options.copy_engine_inflight =
+                static_cast<uint32_t>(std::stoul(arg.substr(23), nullptr, 0));
             continue;
         }
         if (arg.rfind("--dramsim3-config-path=", 0) == 0) {
@@ -478,6 +489,14 @@ int main(int argc, char* argv[]) {
         config.external_memory_latency_cycles = options.memory_latency;
         config.memory_backend = options.memory_backend;
         config.dramsim3_config_path = options.dramsim3_config_path;
+        if (options.copy_engine_inflight != 0) {
+            config.copy_engine_max_inflight = options.copy_engine_inflight;
+            const uint32_t chunks_per_line =
+                config.cache_line_size_bytes / config.dramsim3_bytes_per_burst;
+            config.dramsim3_request_fifo_depth =
+                (config.num_mshrs + config.copy_engine_max_inflight +
+                 config.write_buffer_depth) * chunks_per_line;
+        }
         config.kernel_args[0] = options.shape.a_base;
         config.kernel_args[1] = options.shape.b_base;
         config.kernel_args[2] = options.shape.c_base;

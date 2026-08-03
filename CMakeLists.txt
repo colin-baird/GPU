@@ -45,6 +45,7 @@ if(BUILD_TESTS)
     # hand-written assembly kernel of the same name.
     add_subdirectory(tests/gemv_cc)
     add_subdirectory(tests/matmul_shared_cc)
+    add_subdirectory(tests/copy_bw_cc)
     add_subdirectory(tests/fused_linear_activation_cc)
     add_subdirectory(tests/softmax_row_cc)
     add_subdirectory(tests/embedding_gather_cc)

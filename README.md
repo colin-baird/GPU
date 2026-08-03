@@ -66,6 +66,8 @@ tests/                      Benchmarks and ISA test flows
   gemv_cc/                    C (kernel_cc) port of gemv + A/B parity bench
   gemv_ragged_cc/             C (kernel_cc) ragged-row gemv: warp-divergence demonstration bench
   matmul_shared_cc/           C (kernel_cc) port of matmul_shared + A/B parity bench
+  copy_bw_cc/                 Copy-engine bandwidth probe: streams global->SMEM with no
+                              consumer, so achieved read bandwidth is supply-limited
   fused_linear_activation/    Fused linear + activation benchmark
   softmax_row/                Softmax-row benchmark (.S reference)
   softmax_row_cc/             C (kernel_cc) softmax-row port -- primary
