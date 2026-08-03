@@ -7,9 +7,9 @@
 //
 //   * elementwise stages are the ordinary block-stage kernels launched with a
 //     row count of 1 (the count is a runtime launch argument, not a build),
-//   * the four projections + lm_head run the MM_MT16 narrow-M matmul_shared
-//     build as 4-warp launches (rationale and the classic-M=64 fallback are
-//     stated once at gpt2_decode_batch.h's kMPad / kMPadMt16, which is where
+//   * the four projections + lm_head run the NARROW-M matmul build as 4-warp
+//     launches (rationale and the classic-M=64 fallback are
+//     stated once at gpt2_decode_batch.h's kMPad / kMPadNarrow, which is where
 //     the selection is implemented). The live activation is row 0 of the
 //     64-row A-staging buffers (rows 1..63 zeroed once at init, see the
 //     bench), and only C row 0 is consumed by the following 1-row requant /
@@ -25,7 +25,7 @@
 // the same elementwise ELF set (launched at 1 row), and an adapter that drops the
 // (always 0) stream index from the gate. Single-stream and batched decode
 // therefore cannot drift — a change to the launch order, the KV addressing or
-// the MT16 override lands in both at once, and the standing real decode gates
+// the narrow-M override lands in both at once, and the standing real decode gates
 // (gpt2_decode_step_real / gpt2_decode_gen_real) are bit-exact AND
 // cycle-identical proof of the reduction.
 //
@@ -95,7 +95,7 @@ struct DecodeElfs {
     std::string rq_gelu;    // requant_epilog_gelu
     std::string resid;      // resid_add16 (also drives the embedding add)
     std::string attn_decode;
-    std::string matmul_mt16;
+    std::string matmul_narrow;
 };
 
 // gate(key, device_base_of_row0, element_count, element_bytes)
@@ -117,7 +117,7 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
     // amortize, and keeping the unmodified kernel here is what makes this routine
     // cycle-identical to its pre-batching self.
     const gpt2_decode_batch::BatchElfs be{
-        e.matmul, e.matmul_mt16, e.attn_decode, /*attn_decode_batched=*/std::string{},
+        e.matmul, e.matmul_narrow, e.attn_decode, /*attn_decode_batched=*/std::string{},
         /*batched_attn=*/false, /*attn_decode_tensor=*/std::string{},
         /*tensor_attn=*/false,
         gpt2_decode_batch::RowElfs{e.ln, e.rq_plain, e.rq_gelu, e.resid}};

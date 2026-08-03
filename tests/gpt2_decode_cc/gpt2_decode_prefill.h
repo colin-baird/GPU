@@ -250,7 +250,7 @@ inline bool run_blocks(FunctionalModel& model, SimConfig& config, const Options&
 
 // ---- ln_f + lm_head --------------------------------------------------------
 // NARROW-M lm_head (the flagship prefill bench's override): only ONE token's
-// logits row is consumed, so at nw >= 4 the MM_MT16 build runs as a 4-warp
+// logits row is consumed, so at nw >= 4 the narrow-M build runs as a 4-warp
 // launch over the 16 ln_f rows ENDING at that token (M pads to 16, not 64).
 // Sets `logits_row_base` to the DRAM base of that consumed int32 logits row.
 //
@@ -280,7 +280,7 @@ inline bool run_head(FunctionalModel& model, SimConfig& config, const Options& o
     const uint32_t out_row = last_row - win_start;
     const uint32_t chain_warps = config.num_warps;
     if (narrow_lm) config.num_warps = 4u;
-    do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
+    do_launch(model, config, narrow_lm ? mm.narrow : mm.shared,
               {lm_a, lo.lm_wt, lo.lm_c, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, agg, "prefill lm_head");
     config.num_warps = chain_warps;

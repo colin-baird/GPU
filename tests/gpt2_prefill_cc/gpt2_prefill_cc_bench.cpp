@@ -410,10 +410,12 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
 
     // lm_head: raw int32 logits (sep_lm; NO requant). Only the LAST token's
     // logits row is consumed, so when the warp grid supports it (nw >= 4) run
-    // the MM_MT16 narrow-M build (16-row sub-tiles) as a 4-WARP launch (a 1x4
-    // warp grid) over the last 16 ln_f rows: M pads to 16 instead of 64. The
-    // 4-warp override is deliberate: at 8 warps MT16 is a 2x4 grid (M=32), and
-    // post-copy-engine this stage is ARRAY-bound on padded rows (~235 of 256
+    // the narrow-M build (16-row SM tile) as a 4-WARP launch over the last 16
+    // ln_f rows: M pads to 16 instead of 64. Both narrow-M builds want exactly
+    // that grid — the warp-specialized default is a fixed 1 steering + 3 fleet
+    // shape, and the data-parallel MM_MT16 oracle is a 1x4 output grid there
+    // (at 8 warps it would be a 2x4 grid, M=32). Post-copy-engine this stage is
+    // ARRAY-bound on padded rows (~235 of 256
     // MACs/cyc), so halving padded M nearly halves the stage (measured
     // 5,263,981 -> 2,666,322 cycles standalone at this shape). This gain
     // depends on the stage being array-bound: without the copy engine,
@@ -430,7 +432,7 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
     const uint32_t lm_a = lo.lnf + lm_row0 * kC;
     const uint32_t chain_warps = config.num_warps;
     if (narrow_lm) config.num_warps = 4u;
-    do_launch(model, config, narrow_lm ? mm.mt16 : mm.shared,
+    do_launch(model, config, narrow_lm ? mm.narrow : mm.shared,
               {lm_a, lo.lm_wt, lo.lm_c, lm_m, kVocabPad, kC},
               opt.max_cycles, Cls::Matmul, lm_agg, "lm_head");
     config.num_warps = chain_warps;

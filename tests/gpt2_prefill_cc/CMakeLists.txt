@@ -140,6 +140,7 @@ set(_gpt2_prefill_needed
     resid_add16_cc_kernel layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
     matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel
     matmul_fused_resid_cc_kernel matmul_shared_mt16_cc_kernel
+    matmul_narrow_cc_kernel
     matmul_shared_shadow_cc_kernel matmul_shared_mt16_shadow_cc_kernel
     matmul_fused_plain_shadow_cc_kernel matmul_fused_gelu_shadow_cc_kernel
     matmul_fused_resid_shadow_cc_kernel matmul_shared_wspec_cc_kernel
@@ -182,6 +183,7 @@ if(_gpt2_prefill_ok)
         MATMUL_FUSED_GELU_ELF="${matmul_fused_gelu_cc_kernel_ELF}"
         MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
         MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
+        MATMUL_NARROW_ELF="${matmul_narrow_cc_kernel_ELF}"
         MATMUL_SHARED_SHADOW_ELF="${matmul_shared_shadow_cc_kernel_ELF}"
         MATMUL_MT16_SHADOW_ELF="${matmul_shared_mt16_shadow_cc_kernel_ELF}"
         MATMUL_FUSED_PLAIN_SHADOW_ELF="${matmul_fused_plain_shadow_cc_kernel_ELF}"

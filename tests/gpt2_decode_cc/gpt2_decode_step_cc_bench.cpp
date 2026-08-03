@@ -229,7 +229,7 @@ int run_step(const Options& opt) {
                         kMap.lm_c, kMap.attn_params, kMap.rq_params};
     const DecodeElfs de{LAYERNORM_FULL_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_ELF,
                         REQUANT_GELU_ELF, RESID_ADD16_ELF, ATTENTION_DECODE_ELF,
-                        MATMUL_MT16_ELF};
+                        gpt2_chain::matmul_elfs(opt).narrow};
 
     // ---- stage gate: compare each live row bit-exact vs the decode golden ---
     uint32_t gate_count = 0, gate_fail = 0, gate_mism = 0;

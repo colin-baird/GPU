@@ -83,8 +83,12 @@ struct Options {
     // MM_WARP_SPEC is a fixed 1-steering + 7-fleet shape, so it is valid only
     // at num_warps == 8 (the caller SKIPs otherwise).
     bool wspec_matmul = false;
-    // Explicit opt-out for real mode's shape-aware default (see the
-    // resolve step at the end of parse_options).
+    // The DATA-PARALLEL MATMUL ORACLE flag. It reverts BOTH warp-specialized
+    // slots to their data-parallel builds: the 64x128 chain matmuls back to the
+    // data-parallel ELFs (the opt-out for real mode's shape-aware default, see
+    // the resolve step at the end of parse_options) AND the narrow-M slot back
+    // to the data-parallel MM_MT16 build. The two arms are bit-identical by
+    // contract, so this flag only ever changes the schedule.
     bool no_wspec_matmul = false;
     // Force the DECOMPOSED prefill-attention arm at T == 64. The arm is
     // SHAPE-aware:
@@ -116,7 +120,10 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
                       << " [--real] [--num-warps=N] [--max-cycles=N]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n"
                       << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul] [--no-wspec-matmul]\n"
-                      << "         [--decomposed-attn] [--fpga-clock-mhz=<MHz>]\n";
+                      << "         [--decomposed-attn] [--fpga-clock-mhz=<MHz>]\n"
+                      << "  --no-wspec-matmul: the data-parallel matmul oracle — reverts every\n"
+                      << "    warp-specialized matmul slot (the chain matmuls AND the narrow-M\n"
+                      << "    lm_head/decode slot) to its bit-identical data-parallel build.\n";
             std::exit(0);
         } else if (arg == "--real") {
             o.real_mode = true;
@@ -177,8 +184,10 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
 // contract) execution shapes: the data-parallel default, the MM_SHADOW_EPILOG
 // ablation arm (--shadow-matmul), and the MM_WARP_SPEC steering-warp/
 // epilog-fleet arm (--wspec-matmul; the real-mode 8-warp default, see
-// parse_options). matmul_elfs() resolves Options to one consistent ELF set so
-// every chain consumer (the prefill flagship AND the decode harness's prefill
+// parse_options). The NARROW-M slot is its own axis on top of those: the
+// warp-specialized 16x128 build by default, the data-parallel MM_MT16 build
+// under --no-wspec-matmul. matmul_elfs() resolves Options to one consistent ELF
+// set so every chain consumer (the prefill flagship AND the decode harness's prefill
 // portion) runs the same best-available arm. Benches define the *_ELF macros
 // via target_compile_definitions; the #ifndef fallbacks keep this header
 // standalone-compilable.
@@ -196,6 +205,9 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
 #endif
 #ifndef MATMUL_MT16_ELF
 #define MATMUL_MT16_ELF "matmul_shared_mt16_cc_kernel.elf"
+#endif
+#ifndef MATMUL_NARROW_ELF
+#define MATMUL_NARROW_ELF "matmul_narrow_cc_kernel.elf"
 #endif
 #ifndef MATMUL_SHARED_SHADOW_ELF
 #define MATMUL_SHARED_SHADOW_ELF "matmul_shared_shadow_cc_kernel.elf"
@@ -226,30 +238,47 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
 #endif
 
 // The four matmul ELFs the chain launches, default / MM_SHADOW_EPILOG /
-// MM_WARP_SPEC.
+// MM_WARP_SPEC. `narrow` is the NARROW-M slot (M padded to 16: the decode-step
+// projections and the last-token lm_head), which its callers always launch on a
+// 4-warp grid; every other field is a 64-row SM-tile build launched on the
+// caller's own warp grid.
 struct MatmulElfs {
     const char* shared;
-    const char* mt16;
+    const char* narrow;
     const char* fused_plain;
     const char* fused_gelu;
     const char* fused_resid;
 };
 inline MatmulElfs matmul_elfs(const Options& opt) {
     if (opt.shadow_matmul) {
+        // The shadow ablation has no narrow-M counterpart — MM_SHADOW_EPILOG is
+        // an axis of the data-parallel loop only — so this arm's narrow-M slot
+        // is the MM_MT16 shadow build.
         return {MATMUL_SHARED_SHADOW_ELF, MATMUL_MT16_SHADOW_ELF,
                 MATMUL_FUSED_PLAIN_SHADOW_ELF, MATMUL_FUSED_GELU_SHADOW_ELF,
                 MATMUL_FUSED_RESID_SHADOW_ELF};
     }
+    // NARROW-M SLOT. The warp-specialized 16x128 build (matmul_narrow.c: 1
+    // steering + 3 fleet warps) is the DRAMSim3 default; it needs exactly 4
+    // resident warps, which is what its callers launch it with whenever the
+    // chain's own grid has at least 4 (below that the slot is unreachable —
+    // the callers fall back to the 64-row build). The selection is
+    // BACKEND-AWARE because the two builds' merits invert with memory
+    // latency: the wspec form exists to keep the copy engine's descriptor
+    // queue full across DRAM-latency-scale fetch times, and pays a per-round
+    // array drain for it, so under the fixed-latency backend — where the
+    // fetch is never the constraint — the data-parallel MM_MT16 build is the
+    // faster one and stays the default there. --no-wspec-matmul selects the
+    // bit-identical data-parallel oracle on every backend.
+    const char* narrow =
+        (!opt.no_wspec_matmul && opt.num_warps >= 4u &&
+         opt.memory_backend == "dramsim3") ? MATMUL_NARROW_ELF : MATMUL_MT16_ELF;
     if (opt.wspec_matmul) {
-        // The narrow-M lm_head slot keeps the DEFAULT MM_MT16 build: real mode
-        // runs it as a 4-warp M=16 launch, and MM_WARP_SPEC is a fixed 8-warp
-        // shape with a 64-row SM tile, so the two are mutually exclusive by
-        // construction (the kernel enforces it with a static #error).
-        return {MATMUL_SHARED_WSPEC_ELF, MATMUL_MT16_ELF,
+        return {MATMUL_SHARED_WSPEC_ELF, narrow,
                 MATMUL_FUSED_PLAIN_WSPEC_ELF, MATMUL_FUSED_GELU_WSPEC_ELF,
                 MATMUL_FUSED_RESID_WSPEC_ELF};
     }
-    return {MATMUL_SHARED_ELF, MATMUL_MT16_ELF, MATMUL_FUSED_PLAIN_ELF,
+    return {MATMUL_SHARED_ELF, narrow, MATMUL_FUSED_PLAIN_ELF,
             MATMUL_FUSED_GELU_ELF, MATMUL_FUSED_RESID_ELF};
 }
 

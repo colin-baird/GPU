@@ -230,7 +230,7 @@ int run_real(const Options& opt, uint32_t steps) {
                         kMap.lm_c, kMap.attn_params, kMap.rq_params};
     const DecodeElfs de{LAYERNORM_FULL_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_ELF,
                         REQUANT_GELU_ELF, RESID_ADD16_ELF, ATTENTION_DECODE_ELF,
-                        MATMUL_MT16_ELF};
+                        gpt2_chain::matmul_elfs(opt).narrow};
 
     // ---- generation loop ---------------------------------------------------
     std::vector<uint32_t> gen_ids;
@@ -471,7 +471,7 @@ int run_synth(const Options& opt, uint32_t steps, uint32_t t_max) {
                         attn_params, rq_params};
     const DecodeElfs de{LAYERNORM_FULL_SYNTH_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_ELF,
                         REQUANT_GELU_ELF, RESID_ADD16_SYNTH_ELF, ATTENTION_DECODE_SYNTH_ELF,
-                        MATMUL_MT16_ELF};
+                        gpt2_chain::matmul_elfs(opt).narrow};
     Agg gen_total;
     for (uint32_t k = 1; k < steps; ++k) {
         const uint32_t fed = gen_ids[k - 1u];

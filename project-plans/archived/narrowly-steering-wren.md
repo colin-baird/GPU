@@ -196,3 +196,29 @@ copy wait, per the steady-state loop at the top of this doc.
 - Multi-warp interleaving against the L1 miss stream was never characterized
   in the 17.1 B/cyc supply figure; if Phase 3 lands short of 8.82 M with
   bin 0 at ~5%, suspect that figure before suspecting the loop.
+
+## Outcome (closeout 2026-08-03)
+
+All four phases shipped (`557317e`, `839fe73`, `160e075`, plus the flip
+commit). Bit-exact throughout; every regression gate green at every phase.
+
+- Phase 1: byte-identical 16/16 ELF split; the `MM_WARP_SPEC=0` cross-diff
+  retired with the gate as its terminal use.
+- Phase 2: structure alone bought −3.5…−6.4% on the decode shapes (DDR3).
+- Phase 3: the staging hoist killed the wait-side mechanism (`cpwait` 15.2M →
+  7K warp-stalls; 90,081 → 19 on the qkv micro-bench) but bought only a
+  further −2.7…−3.5%.
+- Phase 4: DRAMSim3-only default (fixed backend keeps dp-MT16 — narrow is
+  −36% there; the merits invert with memory latency). Decode step DDR3
+  15.51M → 14.34M (−7.5%); matmul class 13.57M → 12.41M (−8.6%); B=16 step
+  −5.1%.
+
+**The 8.82M target was refuted, not missed:** with descriptors always queued,
+`copy_inflight_histogram` bin 0 fell only 41% → 37% — the engine idles on the
+round period, not on queue emptiness. Per round: fetch ≈ 546 < array ≈ 569
+cycles (the 19.54 > 17.1 premise does not hold per-round in this shape), plus
+a ~270-cycle steering-warp serial window exposed by the parked fleet. The
+revised residual ranking (steering serial window; `tensor_stream_smem_blocked`
+~38% of the run, backend-invariant, never previously on the suspect list; a
+third B parity, blocked on scratchpad) lives in
+`resources/project_status.md`, which is the current-state authority.

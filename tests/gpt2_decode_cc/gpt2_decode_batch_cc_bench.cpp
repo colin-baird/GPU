@@ -528,7 +528,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
                        RESID_ADD16_ELF};
     const bool batched_attn = use_batched_attention(bo, B);
     const BatchElfs be{MATMUL_SHARED_ELF,
-                       MATMUL_MT16_ELF,
+                       gpt2_chain::matmul_elfs(opt).narrow,
                        ATTENTION_DECODE_ELF,
                        ATTENTION_DECODE_BATCH_ELF,
                        batched_attn,
@@ -786,7 +786,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
                        RESID_ADD16_SYNTH_ELF};
     const bool batched_attn = use_batched_attention(bo, B);
     const BatchElfs be{MATMUL_SHARED_ELF,
-                       MATMUL_MT16_ELF,
+                       gpt2_chain::matmul_elfs(opt).narrow,
                        ATTENTION_DECODE_SYNTH_ELF,
                        ATTENTION_DECODE_BATCH_SYNTH_ELF,
                        batched_attn,

@@ -376,7 +376,7 @@ int run_generate(const Options& opt, const GenArgs& ga) {
                         lo.lm_c, lo.attn_params, lo.rq_params};
     const DecodeElfs de{LAYERNORM_FULL_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_ELF,
                         REQUANT_GELU_ELF, RESID_ADD16_ELF, ATTENTION_DECODE_ELF,
-                        MATMUL_MT16_ELF};
+                        gpt2_chain::matmul_elfs(opt).narrow};
 
     // ---- generation loop ----------------------------------------------------
     // Per-step int32 logits rows are gated as they are produced (the buffer is

@@ -38,11 +38,12 @@ endif()
 # Matmul execution-shape arm: the decode benches resolve their prefill-chain
 # matmul ELFs through gpt2_prefill_chain.h matmul_elfs(), which can select the
 # MM_WARP_SPEC arm (the real-mode 8-warp default) or the MM_SHADOW_EPILOG
-# ablation arm, plus the MM_MT16 narrow-M build for the decode step and the
-# prefill lm_head override. Shared kernel-target + compile-definition lists so
-# every chain-running bench carries the full arm set.
+# ablation arm, plus the narrow-M slot for the decode step and the prefill
+# lm_head override -- the warp-specialized matmul_narrow build by default, the
+# data-parallel MM_MT16 build under --no-wspec-matmul. Shared kernel-target +
+# compile-definition lists so every chain-running bench carries the full arm set.
 set(_gpt2_mm_arm_kernels
-    matmul_shared_mt16_cc_kernel
+    matmul_shared_mt16_cc_kernel matmul_narrow_cc_kernel
     matmul_shared_wspec_cc_kernel matmul_fused_plain_wspec_cc_kernel
     matmul_fused_gelu_wspec_cc_kernel matmul_fused_resid_wspec_cc_kernel
     matmul_shared_shadow_cc_kernel matmul_fused_plain_shadow_cc_kernel
@@ -50,6 +51,7 @@ set(_gpt2_mm_arm_kernels
     matmul_shared_mt16_shadow_cc_kernel)
 set(_gpt2_mm_arm_defs
     MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
+    MATMUL_NARROW_ELF="${matmul_narrow_cc_kernel_ELF}"
     MATMUL_SHARED_WSPEC_ELF="${matmul_shared_wspec_cc_kernel_ELF}"
     MATMUL_FUSED_PLAIN_WSPEC_ELF="${matmul_fused_plain_wspec_cc_kernel_ELF}"
     MATMUL_FUSED_GELU_WSPEC_ELF="${matmul_fused_gelu_wspec_cc_kernel_ELF}"

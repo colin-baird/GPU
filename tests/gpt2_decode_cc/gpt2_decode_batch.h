@@ -5,8 +5,8 @@
 // fine-grained host launch chain the single-stream routine drives
 // (gpt2_decode_step.h, which DELEGATES here at B=1 so the two cannot drift).
 //
-// WHY THIS EXISTS. Post-MT16 every decode matmul already computes 16 A rows and
-// discards 15: the five per-step matmul launches (four projections + lm_head)
+// WHY THIS EXISTS. On the narrow-M matmul path every decode matmul already
+// computes 16 A rows and discards 15: the five per-step matmul launches (four projections + lm_head)
 // cost the same cycles and stream the same ~124 MB of weights for B=1 as for
 // B=16. Making rows 0..B-1 of the existing M-padded A-staging buffers real —
 // one stream's activation per row — buys B tokens per step for the matmul cost
@@ -39,7 +39,7 @@
 // new allocation, no new region, no pitch table.
 //
 // PAD-ROW INVARIANT. The matmul A-staging buffers are M-padded (64 rows for the
-// classic build, of which the MT16 build reads 16). Rows B..63 are zeroed ONCE
+// classic build, of which the narrow-M build reads 16). Rows B..63 are zeroed ONCE
 // at init by the caller and the elementwise kernels never touch them — their
 // fixed-wave loops guard `row < rows` with the launch-supplied rows == B. Pad rows are
 // therefore a CYCLE concern, not a correctness one: each matmul output row is
@@ -156,21 +156,22 @@ using gpt2_chain::LayerRT;
 using gpt2_chain::Options;
 
 // Matmul A-padding. The A/C staging buffers stay 64 rows (== GPT-2 prefill T;
-// classic matmul_shared tiles M over that fixed grid). The MT16 launch path pads
-// M to 16 instead — same buffers, rows 0..15 read, rows 0..B-1 live — cutting
-// the padded-row array time ~3.7x per shape (all decode N are % 128, the MT16
-// 1x4-grid N_t; all K are % 64).
+// classic matmul_shared tiles M over that fixed grid). The narrow-M launch path
+// pads M to 16 instead — same buffers, rows 0..15 read, rows 0..B-1 live —
+// cutting the padded-row array time ~3.7x per shape (all decode N are % 128,
+// the narrow-M 128-column tile; all K are % 64). Both narrow-M builds share
+// that 16x128 tile geometry, so ONE padding constant serves them.
 constexpr uint32_t kMPad = 64u;
-constexpr uint32_t kMPadMt16 = 16u;
+constexpr uint32_t kMPadNarrow = 16u;
 
-// B = 16 is the batched-decode design point precisely BECAUSE it fills the MT16
-// narrow-M tile exactly: the tile computes kMPadMt16 rows regardless, so streams
-// beyond that row count would need the wider M=32/64 builds and stop being free.
-// The two constants live in different headers (the stream cap is dual-language,
-// the tile row count is host C++), so couple them here.
-static_assert(GPT2_DECODE_MAX_STREAMS <= kMPadMt16,
-              "GPT2_DECODE_MAX_STREAMS must fit the MM_MT16 A-tile row count "
-              "(kMPadMt16); a larger batch needs the M=32/64 matmul builds");
+// B = 16 is the batched-decode design point precisely BECAUSE it fills the
+// narrow-M tile exactly: the tile computes kMPadNarrow rows regardless, so
+// streams beyond that row count would need the wider M=32/64 builds and stop
+// being free. The two constants live in different headers (the stream cap is
+// dual-language, the tile row count is host C++), so couple them here.
+static_assert(GPT2_DECODE_MAX_STREAMS <= kMPadNarrow,
+              "GPT2_DECODE_MAX_STREAMS must fit the narrow-M A-tile row count "
+              "(kMPadNarrow); a larger batch needs the M=32/64 matmul builds");
 
 // The score/P scratch region is sized for GPT2_AD_MAX_WARPS rows (a dual-language
 // macro, so it cannot name the simulator's own constant); the kernel indexes it by
@@ -240,9 +241,11 @@ struct RowElfs {
 // BUILD-TIME choice (one ELF per count), so an unbuilt B is a harness
 // configuration error, never a silent fallback to a differently-shaped kernel.
 struct BatchElfs {
-    std::string matmul;       // matmul_shared (classic, M padded to 64; fallback)
-    std::string matmul_mt16;  // MM_MT16 narrow-M build (4-warp launches, M padded
-                              // to 16). Empty -> classic `matmul` path.
+    std::string matmul;         // matmul_shared (classic, M padded to 64; fallback)
+    std::string matmul_narrow;  // the NARROW-M build the caller resolved
+                                // (gpt2_prefill_chain.h matmul_elfs().narrow):
+                                // 4-warp launches, M padded to 16. Empty ->
+                                // classic `matmul` path.
     std::string attn_decode;  // attention_decode (all heads, one layer, one stream)
     // ATTENTION ARM. The looped arm above issues B sequential per-stream
     // launches; the AD_BATCHED build
@@ -383,17 +386,20 @@ inline std::vector<uint32_t> run_decode_step_batched(
         mem.write32(b.rq_params + RQ_PARAM_GELU_M, gm);
     };
 
-    // Projection/lm_head launcher: the MT16 narrow-M build as a 4-warp launch
-    // (M pads to 16) when available and the warp grid supports it; classic M=64
-    // otherwise. INVARIANT IN B — this is the launch batching leaves untouched,
-    // and the reason batching is free for the matmul class.
-    const bool mt16 = !e.matmul_mt16.empty() && opt.num_warps >= 4u;
-    const std::string& mm_elf = mt16 ? e.matmul_mt16 : e.matmul;
-    const uint32_t m_pad = mt16 ? kMPadMt16 : kMPad;
+    // Projection/lm_head launcher: the narrow-M build as a 4-warp launch (M pads
+    // to 16) when available and the warp grid supports it; classic M=64
+    // otherwise. The 4-warp override serves both narrow-M builds: the
+    // warp-specialized default needs exactly 4 (1 steering + 3 fleet), and the
+    // data-parallel MM_MT16 oracle tiles as a 1x4 output grid there. INVARIANT
+    // IN B — this is the launch batching leaves untouched, and the reason
+    // batching is free for the matmul class.
+    const bool narrow = !e.matmul_narrow.empty() && opt.num_warps >= 4u;
+    const std::string& mm_elf = narrow ? e.matmul_narrow : e.matmul;
+    const uint32_t m_pad = narrow ? kMPadNarrow : kMPad;
     auto do_matmul = [&](uint32_t a, uint32_t w, uint32_t c_buf, uint32_t n, uint32_t k,
                          const char* stage) {
         const uint32_t chain_warps = config.num_warps;
-        if (mt16) config.num_warps = 4u;
+        if (narrow) config.num_warps = 4u;
         do_launch(model, config, mm_elf, {a, w, c_buf, m_pad, n, k},
                   opt.max_cycles, Cls::Matmul, agg, stage);
         config.num_warps = chain_warps;
