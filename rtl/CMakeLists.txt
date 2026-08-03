@@ -79,6 +79,13 @@ if(BUILD_TESTS)
                  VFLAGS -GENG_WRITE_CLIENT=0)
     add_rtl_unit(NAME tensor_smem_cluster TOP tensor_smem_cluster
                  FLIST tensor_smem_cluster.f)
+    add_rtl_unit(NAME line_port_net TOP line_port_net FLIST line_port_net.f)
+    # The one-beat degenerate form (BEAT_LANES = LANES) is the sim's regression
+    # anchor config and takes a different elaboration path -- a single-entry
+    # beat one-hot and a zero-width replication in its increment constant -- so
+    # it must stay lint-clean on its own.
+    add_rtl_unit(NAME line_port_net_one_beat TOP line_port_net
+                 FLIST line_port_net.f VFLAGS -GBEAT_LANES=32)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -100,6 +107,8 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_tensor_smem_cluster
                  TOP synth_probe_tensor_smem_cluster
                  FLIST synth_probe_tensor_smem_cluster.f)
+    add_rtl_unit(NAME synth_probe_line_port TOP synth_probe_line_port
+                 FLIST synth_probe_line_port.f)
 endif()
 
 # ---- Mutant-copy drift guards ---------------------------------------------
@@ -910,6 +919,30 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall --assert
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_tensor_smem_cluster_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # line_port_net: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the unit is in its exploration window
+        # pending the P15 fit, so this is the mechanical smoke gate rather
+        # than a directed L1 suite: a randomized sweep of gather/scatter
+        # operations against a self-contained C++ reference model (never the
+        # DUT), plus the timing shape the module header states explicitly
+        # (grant, BEATS + 1 latency, one-operation-per-BEATS throughput,
+        # busy refusal). The adversarial ladder -- SVA, mutation gates,
+        # lockstep against the sim's line-port model -- is authored once the
+        # unit's shape settles. Both X modes (rule 5).
+        rtl_read_filelist(LINE_PORT_NET_FILES line_port_net.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_line_port_net_x${xmode})
+            add_executable(${_tb} tb/line_port_net/tb_line_port_net.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            verilate(${_tb}
+                     SOURCES ${LINE_PORT_NET_FILES}
+                     TOP_MODULE line_port_net
+                     PREFIX Vline_port_net
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_line_port_net_x${xmode} COMMAND ${_tb})
         endforeach()
 
     endif()

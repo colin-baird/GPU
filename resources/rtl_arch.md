@@ -60,7 +60,8 @@ source sets.
 | `smem_bank_array.f`, `smem_route_detect.f`, `smem_serial_drain.f` | the three SMEM leaf units | `smem_bank_array.f` pulls in `prim_ram_sdp`; all three carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
 | `smem_unit.f` | `smem_unit` | the union of the three leaves plus `common/fifo_reg` and `common/butterfly_net` |
 | `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
-| `synth_probe_*.f` (9) | the probe tops | the design's list verbatim plus the probe top appended |
+| `line_port_net.f` | `line_port_net` | one file, package-free -- the unit has no submodules, no package and no `rtl/prim/` wrapper |
+| `synth_probe_*.f` (10) | the probe tops | the design's list verbatim plus the probe top appended |
 
 ### CMake integration
 
@@ -75,8 +76,9 @@ test commands, and the lockstep half links the replay half's support library.
   tails into phantom filenames.
 - **`add_rtl_unit(NAME n TOP t FLIST f)`** -- registers the two L0 gates for one top:
   `rtl_lint_<n>` (`verilator --lint-only -Wall`) and `rtl_yosys_smoke_<n>`
-  (`yosys read_verilog -sv`, the empirical multi-frontend subset check). Registered for all 17
-  design tops and all 9 probe tops.
+  (`yosys read_verilog -sv`, the empirical multi-frontend subset check). Registered for every
+  design top and every probe top (plus a parameter-override lint variant where one shape alone
+  does not cover a top's elaboration paths).
 
 L1 testbenches are built with Verilator's `verilate()`. Three patterns recur:
 
@@ -290,7 +292,8 @@ at the default and is untouched.
 
 Two groups so far -- the **tensor cluster** (seven modules plus a package) and the **SMEM scratchpad**
 (four modules plus a package, spec §5.7) -- plus `tensor_smem_cluster`, the composition top that
-joins them at the §5.7 read port.
+joins them at the §5.7 read port, and `line_port_net`, a standalone L1 datapath built ahead of its
+cache for pricing.
 
 The tensor composition is: `tensor_cmd_fe` queues and retires commands ->
 `tensor_stage` admits them, fills operand slots from SMEM and serves the array's read ports ->
@@ -1227,6 +1230,97 @@ the tree's cluster ladder.
   mechanism carried over. It is the first fit in which the §5.7 streamer edge is a real cross-module
   route rather than a top-level pin on both halves. `SYNTH-PENDING`.
 
+### `core/line_port_net.sv`
+
+The L1's shared, beat-serialized lane<->line network (spec §5.2.1 *Write port*, §5.3 *Read hit*,
+§5.3.1 *Port model*). **Standalone** -- no L1, LSU or coalescer exists in RTL yet; this is the
+datapath the future cache instantiates, built now so a fit can price it before the architecture is
+adopted. No submodules, no package, no `rtl/prim/` wrapper: one file is the whole unit.
+
+One resource carries both directions of every crossing between a warp's 32 lanes and a 128-byte line:
+**GATHER** (line -> lane: hit extraction, fill extraction, secondary drain) and **SCATTER**
+(lane -> line: the store-side compose).
+
+| Contract point | Value |
+|---|---|
+| Occupancy | exactly `BEATS = LANES / BEAT_LANES` beats per granted operation, **unconditional** -- a one-lane drain costs what a 32-lane extraction costs. No early exit, no population-dependent control |
+| Beat -> lane map | beat `g` serves the hardwired lane slice `g*BEAT_LANES .. g*BEAT_LANES+BEAT_LANES-1` |
+| Beat pipeline | **two stages**: SELECT (a `BEATS`:1 mux over the operand record, landing in the narrow beat-group rank) and FABRIC (the gather/scatter routing, launched from that rank). SELECT runs one beat AHEAD of FABRIC, and beat 0 costs it nothing -- beat 0's group is the constant LOW slice of the command, taken straight off the wires at grant |
+| Grant | `cmd_stall` (COMBINATIONAL backward) is low when idle **or** on the final FABRIC beat's own cycle, so back-to-back operations sustain one per `BEATS` cycles with no bubble. **The line register is the binding structure**: it is live from the grant edge through the final fabric beat, exactly `BEATS` cycles, so the regrant point and the line reload are the same edge by construction |
+| Result | `out_valid_q` pulses `BEATS + 1` cycles after the grant cycle; `out_data_q` carries per-lane words (gather) or the composed line (scatter), `out_be_q` the composed byte enables |
+| Winner rule (scatter) | per **BYTE**, the highest-indexed lane. Beats run in ascending lane order into the shared line register, so the rule holds across the whole warp -- the order the functional model applies a warp's stores in |
+
+- **What is shared and what is per-direction** is the design's central question, because P11 priced an
+  arbitrary 32-lane x 32-word crossbar at ~11 K ALUT *per direction*. Single-copy: the **line
+  register** (the assembly point -- extraction source and compose target are the same physical
+  register, loaded in full at every grant), the **result rank** (a gather's per-lane words and a
+  scatter's composed line are the same 1,024 bits), the **operand record**, the **sequencer**, the
+  **select stage and its beat-group rank** (one mux and one 333-flop register serve both directions;
+  the operation's direction, size and signedness travel in the rank beside the lane group they
+  describe), and the **word decode** (8 one-hot 5-to-32 decoders). Per-direction: the
+  gather read fabric (8 x 32-way one-hot AND-OR + byte rotate + sign/zero extend) and the scatter
+  write fabric (128 byte-wide 8-way priority selects + byte placement + enable generation). The two
+  fabrics are **deliberately not merged**: folding them onto a shared crosspoint array replaces two
+  select trees of different radix (32:1 read, 8:1 write) with 256 two-input muxes of 32 b feeding two
+  OR trees -- strictly more logic. The gather side is nonetheless written as a one-hot AND-OR rather
+  than a binary mux tree precisely so it can share the decode.
+- **Sub-word handling lives here**, not in a lane-side load/store unit: §5.2.1 puts the per-lane byte
+  offset on the line request, and beat serialization makes the rotate/extend population `BEAT_LANES`
+  rather than `LANES` -- 8 copies instead of 32. Access **size and signedness are
+  operation-uniform** (one warp instruction, one opcode) and so are single ports, which keeps the
+  extend to one narrow mux per beat lane. Per-lane offsets are 7 bits (byte within the line); every
+  access lies inside one line by §5.1, so no cross-line path exists.
+- **`butterfly_net` is not reusable here.** It routes `2**STAGES` positions under GLOBAL per-stage
+  controls, so its family is XOR permutations and broadcast/merge collapses over a square position
+  set; this network needs per-lane arbitrary selects over a rectangular 8 x 32 mapping. Nothing else
+  in `rtl/common/` covers that shape, and a module that did would be this one minus its line register
+  and sequencer -- nothing an unrelated unit would instantiate.
+- **Timing divergence from the sim, registered not absorbed:** the command is captured into the
+  unit's own rank at grant, so the result lands `BEATS + 1` cycles after the grant where the
+  timing model applies at `BEATS`. **Throughput matches; latency is one cycle longer.** The extra
+  rank exists because the command carries a full line, 32 lane words and 32 byte offsets --
+  routing all three into a 32:1 select fabric in the producer's own cycle would put the producer's
+  address path and this fabric in one period. The divergence stayed at **+1** through the P15
+  round-2 pipeline split: a naive rank inserted in series would have cost a second cycle *and*
+  forced the line register to live `BEATS + 1` cycles (a second line-wide register, or a bubble),
+  while running SELECT one beat ahead and taking beat 0 off the command wires costs neither.
+  Realignment (or removal of the rank) is owed at the unit's convergence, per the standing
+  small-divergence policy.
+- Sim mirror: the `line_port_beat_lanes` datapath in `L1Cache` (`sim/src/timing/cache.cpp` --
+  `line_port_free()`, `grant_line_port_gather()`, `grant_line_port_scatter()`,
+  `advance_line_port()`). The sim is the cycle authority for occupancy and grant priority; this unit
+  owns the routing the sim does not model (the sim carries lane masks only -- byte offsets are, per
+  §5.2, an RTL detail).
+- **Ladder: L0 + SMOKE.** L0 (`rtl_lint_line_port_net`, `rtl_lint_line_port_net_one_beat`,
+  `rtl_yosys_smoke_line_port_net`) plus the mechanical smoke gate `rtl/CLAUDE.md` § Test-authoring
+  timing requires per new module: `tb/line_port_net/` (both X modes), a randomized sweep of
+  gather/scatter operations against a self-contained C++ reference model (never the DUT) checking
+  values AND the timing shape the header states explicitly (grant, `BEATS + 1` latency,
+  one-operation-per-`BEATS` throughput, busy refusal), plus directed cases for the per-BYTE
+  highest-lane-wins conflict rule (same-beat and cross-beat) and inactive-lane independence. The
+  unit is still in its **exploration window** -- it exists to be priced, and its shape is expected
+  to move on the fit result -- so the directed L1 suite, SVA, mutation gates and L3 lockstep are
+  deferred per that rule, with an `UNTESTED.md` entry open for as long as the window is. The
+  one-beat lint variant covers the degenerate `BEAT_LANES = LANES` elaboration path (single-entry
+  beat one-hot, zero-width replication in the increment constant), which is the sim's regression
+  anchor config.
+- **Fit:** P15 (`synth_probe_line_port` -- `rtl-line-port`). `line_port/expected.json` asserts
+  `m10k == 0`, `dsp == 0`, fitter Successful -- ALM, registers and slack are harvest **measurements**,
+  not gates. **Round 1 harvested 2026-08-02: resources PASS, timing FAILS** -- 0 M10K / 0 DSP,
+  9,553 ALM / 5,034 regs, fitter Successful, slack **-6.18 ns** (TNS -14,958). The entire worst
+  family launched from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns:
+  the `BEATS`:1 select over the wide operand record was in series with the decode, the routing and
+  the byte shaping -- the cone `expected.json` had pre-registered as candidate (3).
+  **Round 2 shipped and harvested 2026-08-02:** the select stage gets its own cycle behind the
+  beat-group rank, at **zero latency and zero throughput cost** (see the divergence note above);
+  measured **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP, slack -6.18 -> -4.68 ns**. The rank cost its
+  register floor exactly and the beat-counter family cleared; the worst family is now the gather
+  read cone (`bg_off_q` -> decode -> AND-OR -> rotate -> extend -> `out_data_q`, ~10.6 ns as-built).
+  The campaign is **paused pending the adoption decision**: the remaining remedies interact with the
+  open store-side choice (compose-in-fabric as built vs compose-in-array via M10K byte enables) --
+  see `rtl/synth/probes/README.md` P15 and the UNTESTED entry.
+  `SYNTH-PENDING`.
+
 ---
 
 ## `rtl/formal/` -- SVA properties and their binds
@@ -1299,6 +1393,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/smem_serial_drain/` | `tb_smem_serial_drain.cpp` | the object under test is an **iteration** -- seed the residual, apply `residual &= ~serve`, count -- gated against `gpu_sim::smem_distinct_word_count()`. One election is TWO evaluations, the harness standing in for the consumer's `lw_word_q`: read `leader_word` out of the gather half, drive it back in on `lw_word`. Each election's own contract is checked at every step: serve a non-empty subset of the residual, the leader the lowest residual lane, serve exactly the residual lanes carrying the leader's word, and the routing fields that word's low bits. One scenario drives a leader word the gather half did NOT produce, which is what separates a genuinely registered boundary from a serve half that re-derives its own leader. The duplicate-word winner is not this cell's and is not checked here -- `tb/smem_unit/`'s slow-store scenario pins it where it is elected |
 | `tb/smem_unit/` | `tb_smem_unit.cpp` | **SMOKE only** (see `core/smem_unit.sv`'s ladder note): one vector per path -- a fast row load, a fast bijective two-row store, a force-bit multi-row slow store, a slow broadcast load, an x0 drop, a routed engine client write, and a **cross-phase duplicate store** (the higher lane phase's write overwrites the lower's, pinning the LANE PHASES ordering commitment against the network's own within-phase winner rule) -- each checked on values against a mirror applying the functional rule (ascending lane order, out-of-range lanes dropped, inactive lanes zero) AND on the schedule, `busy` across `t+1 .. t+n+1` with the result first readable at `t+n+2`, `n` stated by the scenario through the four service-count helpers rather than read from the DUT |
 | `tb/tensor_smem_cluster/` | `tb_tensor_smem_cluster.cpp` | the **composition**, not either half -- every scenario is a claim that is false of one unit alone. The read-port grant excluding a SIMT load (each side asserted one direction of it at unit scope; only here are both wires present, and a standing per-cycle invariant requires a held grant and an in-flight load never to coexist); a busy port deferring the acquisition by **exactly** its own window; operands arriving out of real banks (a tile checked against `execute_tmma_tile` / `FunctionalTensorMemory` through the replay generator, a TMEMLD burst against `generated_tmemld_row`); and the two bank ports running concurrently -- a SHST drain and an engine row write each landing inside a held stream grant without disturbing the fill. The delay measurements are **differential**: the same op runs once against a free scratchpad and once behind a hand-placed busy window, and both the acquisition and the completion must move by the window's length -- so no absolute-cycle model is needed and a composition that ignored the busy predicate fails with a delta of zero. RDW is avoided **by construction** (every concurrent write targets a bank row the fill does not read) rather than valued |
+| `tb/line_port_net/` | `tb_line_port_net.cpp` | **SMOKE only** (the unit's exploration window, `core/line_port_net.sv`'s ladder note): a self-contained C++ reference model -- gather rotates the addressed byte down to bit 0 and size/sign extends it, scatter applies active lanes onto the presented line in ASCENDING order so the header's per-BYTE highest-lane-wins rule falls out of the iteration order -- checked over a ~400-operation randomized sweep (200 gather, 200 scatter) plus directed cases for two lanes landing different bytes of one word, a same-beat conflict and a cross-beat conflict (both pinning the higher lane's byte absolutely, not only through the reference), and two inactive-lane independence cases (a poisoned inactive scatter lane must not touch its target word; an inactive gather lane's offset must not perturb an active lane's value, checked by re-running the identical op with only that lane's offset moved). The timing shape is checked on every scenario via `run_and_check` (negative-space: no result on any of the `BEATS - 1` cycles before `grant + BEATS + 1`; a regrant is legal on the final beat's own cycle) plus three dedicated cases: the full `cmd_stall` shape including the one-cycle result pulse, a grant presented while busy (not the final beat) is refused AND leaves the eventual result uncorrupted, and a five-op back-to-back chain that forces the `BEATS`-cycle-throughput overlap (each op's result is checked while its successor's successor is already mid-occupancy, which a harness that serialized accept -> latency -> consume -> accept could never reach) |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
 behavior**; the mutants' shared discipline is stated identically in every `*_mut.sv` header (one
@@ -1427,6 +1522,7 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P13a / P13b (**RETIRED at round 5 -- the 32-bank scratchpad is superseded by the 16-bank phased geometry; P14 is the live campaign**) | `synth_probe_smem` -- one run per `ENG_WRITE_CLIENT` value | **Five rounds ran against the 32-bank fixed-mapping datapath.** Rounds 2-4 placed and routed cleanly with `m10k == 32` holding -- round 4 (P13b): 11,947 ALM / 17,768 regs / 0 DSP, slack **−1.634 ns**. **Round 5 (the campaign endpoint, 2026-08-02)** closed the round-4 residual (the detector's verdict cone into the FIFO record's verdict field) with a verdict sidecar, but the sidecar's unpacked `sc_ctrl_q[4]` array was itself inferred into a block RAM -- 33 M10K, failing `m10k == 32`, at 11,888 ALM / 17,755 regs / 0 DSP / **−1.114 ns**. That finding -- an unpacked array at a variable index is the memory-inference pattern -- is why the shipped scratchpad's sidecar is a flat packed vector with per-slot decoded-enable writes instead (`core/smem_unit.sv`). See the round-by-round record in `rtl/synth/probes/README.md` and the closing verdict in `project_status.md` § RTL Bring-Up |
 | P14a / P14b | `synth_probe_smem` at the 16-bank phased `smem_unit` -- one run per `ENG_WRITE_CLIENT` value, same GO/NO-GO structure as P13 | `rtl-smem-n16{a,b}`. `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), DSP == 0, fitter Successful, setup slack >= 0. **THE GO/NO-GO GATE for the narrowed scratchpad -- submitted, unharvested (`SYNTH-PENDING`).** Questions: does the halved network width close 150 MHz with the retained pipeline structure (the 32-bank shape ended at −1.114 ns); does the flattened sidecar stay in fabric flops (the P13 endpoint failed exactly there); does the depth-cascaded bank pair hold `m10k == 32`; the ALM delta against the 32-bank endpoint's 11,888 |
 | P12 (**STALE -- RE-FIT OWED** at the 16-bank geometry, after P14 and the P9/P10 re-fits land) | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad, unchanged in total by the narrowing), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 512-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path. `SYNTH-PENDING` |
+| P15 | `synth_probe_line_port` (`line_port_net` at `BEAT_LANES = 8`) -- `rtl-line-port` | `line_port/expected.json`: M10K == 0, DSP == 0, fitter Successful. **ROUND 1 HARVESTED 2026-08-02: resources PASS, timing FAILS.** 0 M10K / 0 DSP (rule 2 held), 9,553 ALM / 5,034 regs, fitter Successful, slack **-6.18 ns** / TNS -14,958. The ~3-6 K ALM prediction was wrong -- but the P11 comparison still favours the design (9.6 K for BOTH directions plus all state, against ~11 K ALUT for ONE direction of a full 32-wide crossbar). The worst family launched entirely from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns: the `BEATS`:1 select over the wide operand record in series with the decode, the routing and the byte shaping. **ROUND 2 SHIPPED 2026-08-02, RE-PROBE PENDING:** the pre-registered remedy -- a narrow beat-group rank (333 flops) splits that cone into a SELECT stage and a FABRIC stage. It is **latency- and throughput-invariant**, because beat 0's lane group is the constant low slice of the command and SELECT runs one beat ahead of FABRIC. Expected new worst: the gather read cone (rank -> decode -> AND-OR -> rotate -> extend -> result rank, ~9 levels); watch also the select mux's ~1,300-cell fan-out, whose one-hot is a dedicated launch register for exactly that reason |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces
 the PE operand structure flat with `MUX_B`/`ADD_OUT` knobs, and is what identified product->add fusion
@@ -1452,7 +1548,7 @@ because `harvest.sh` copies only the summaries.
 
 Submit scripts exist for `mult_pack` (which also takes an optional DSP-balancing cap), `ram_sdp`,
 `fifo_ram`, `tensor_array`, `tensor_mem`, `tensor_cmd_fe`, `tensor_stage`, `tensor_cluster`, `smem`,
-and `tensor_smem_cluster`. Each
+`tensor_smem_cluster`, and `line_port`. Each
 checks worker reachability first and exits 2 with a "log SYNTH-PENDING and move on" message if the VM
 is unavailable. Source sets are hand-synced to the matching `.f` file until a generator lands.
 
