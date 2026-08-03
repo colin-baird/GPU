@@ -15,7 +15,7 @@
 // -- no host-side transposition or tiling is needed, since the kernel stages
 // arbitrary 16x16 sub-tiles directly out of a row-major source with copy-engine
 // 2D-strided TILE descriptors (see mm_stage_a_auto/mm_stage_b in
-// matmul_shared_kernel.c; MM_SIMT_STAGE=1 builds the pre-engine SIMT stager,
+// matmul_legacy.c; MM_SIMT_STAGE=1 builds the pre-engine SIMT stager,
 // which writes byte-identical scratchpad contents).
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
@@ -38,7 +38,7 @@ using namespace gpu_sim;
 
 namespace {
 
-// Tensor-core geometry constants; must match matmul_shared_kernel.c. The warps
+// Tensor-core geometry constants; must match matmul_legacy.c. The warps
 // form an n_blocks x m_bands grid (n_blocks = min(num_warps,4), m_bands =
 // num_warps/n_blocks), each warp computing a 32(M)x32(N) sub-tile and reducing
 // K in K_s=64 strips. The SM output tile is (32*m_bands) x (32*n_blocks).
@@ -46,7 +46,7 @@ constexpr uint32_t kSubTile = 32;       // per-warp sub-tile edge (M and N)
 constexpr uint32_t kKStrip = 64;        // cooperative K-strip round (4 k-tiles)
 constexpr uint32_t kMaxNBlocks = 4;     // n_blocks = min(num_warps, 4)
 constexpr uint32_t kABaseDefault = 0x00002000;
-// SMEM layout (matmul_shared_kernel.c): two decoupled, independently ping-ponged
+// SMEM layout (mm_common.h): two decoupled, independently ping-ponged
 // regions at fixed offsets -- A [0,16384) = 2 parities x 8192-B super-strips
 // (64 M-rows x 128 K-cols) and B [16384,32768) = 2 parities x 8192 B (n_blocks B
 // strips of 2,048 B each). The fixed 2*8192 (A) + 2*8192 (B) = 32 KB layout

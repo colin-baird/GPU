@@ -81,15 +81,15 @@ add_gpu_kernel(resid_add16_synth_cc_kernel
 # the int32-C DRAM round trip and hiding the elementwise work in the matmul's
 # idle issue slots. Same -O1 / spill rationale as matmul_shared_cc_kernel.
 add_gpu_kernel(matmul_fused_plain_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
     DEFINES MM_FUSE=1)
 add_gpu_kernel(matmul_fused_gelu_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
     DEFINES MM_FUSE=2)
 add_gpu_kernel(matmul_fused_resid_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
     DEFINES MM_FUSE=3)
 
@@ -100,15 +100,15 @@ add_gpu_kernel(matmul_fused_resid_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
 # contract, so the synth chain gate below is a direct A/B on the whole fused
 # chain.
 add_gpu_kernel(matmul_fused_plain_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
     DEFINES MM_FUSE=1 MM_SHADOW_EPILOG=1)
 add_gpu_kernel(matmul_fused_gelu_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
     DEFINES MM_FUSE=2 MM_SHADOW_EPILOG=1)
 add_gpu_kernel(matmul_fused_resid_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
     DEFINES MM_FUSE=3 MM_SHADOW_EPILOG=1)
 
@@ -119,17 +119,17 @@ add_gpu_kernel(matmul_fused_resid_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLE
 # contract, so the synth chain gate below is a direct A/B on the whole fused
 # chain.
 add_gpu_kernel(matmul_fused_plain_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_gemm.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
-    DEFINES MM_FUSE=1 MM_WARP_SPEC=1)
+    DEFINES MM_FUSE=1)
 add_gpu_kernel(matmul_fused_gelu_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_gemm.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
-    DEFINES MM_FUSE=2 MM_WARP_SPEC=1)
+    DEFINES MM_FUSE=2)
 add_gpu_kernel(matmul_fused_resid_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_gemm.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
-    DEFINES MM_FUSE=3 MM_WARP_SPEC=1)
+    DEFINES MM_FUSE=3)
 
 # The bench reuses the same six block-stage ELFs as gpt2_block_cc, plus the two
 # synth variants above. It builds only when every required kernel target exists

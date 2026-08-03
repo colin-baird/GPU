@@ -50,7 +50,7 @@ ROW_BYTES = DIM       # one tile row = 16 B
 BANK_ROW = BANKS * 4  # 128 B: streamer fill read width / C1 alignment
 
 # matmul_shared geometry at the primary shape (num_warps=8 => n_blocks=4,
-# m_bands=2), per the header of kernel_cc/examples/matmul_shared_kernel.c.
+# m_bands=2), per the header of kernel_cc/examples/mm_common.h.
 N_BANDS = 2           # m_bands
 N_MRG = 2             # M-row-groups per band
 N_NB = 4              # n_blocks (B strips)

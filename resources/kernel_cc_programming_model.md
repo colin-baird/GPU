@@ -87,7 +87,7 @@ exactly like an assembly kernel.
 | `kernel_cc/runtime/gpu_kernel.ld.in` | Linker-script template; `@IMEM_BYTES@` is substituted by CMake from `GPU_INSTR_MEM_BYTES`. |
 | `kernel_cc/cmake/AddGpuKernel.cmake` | `add_gpu_kernel()` — compiles C/C++ → ELF with the runtime and the configured linker script. |
 | `kernel_cc/examples/gemv_kernel.c` | Worked port of `tests/gemv/gemv_kernel.S` (tensor-core GEMV; N=1 against the 16-row tile, an accepted v1 inefficiency). |
-| `kernel_cc/examples/matmul_shared_kernel.c` | Cooperative tensor-core matmul, the recommended 64×128 SM tile (2×4 warp grid, 32×32 sub-tiles, cooperative double-buffered A+B staging; register-bound example). The `.S` kernels are older-geometry A/B references. |
+| `kernel_cc/examples/matmul_legacy.c`, `matmul_gemm.c`, `mm_common.h` | Cooperative tensor-core matmul, the recommended 64×128 SM tile (2×4 warp grid, 32×32 sub-tiles, cooperative double-buffered A+B staging; register-bound example). The `.S` kernels are older-geometry A/B references. |
 | `kernel_cc/examples/fused_linear_activation_kernel.c` | Tensor-core linear layer + bit-exact SFU SiLU epilog (port of `fused_linear_activation_kernel.S`). |
 | `kernel_cc/examples/softmax_row_kernel.c` | SFU EXP2NEG softmax row (port of `softmax_row_kernel.S`, bit-exact). |
 | `kernel_cc/examples/embedding_gather_kernel.c` | Per-lane gather-copy (port of `embedding_gather_kernel.S`). |
@@ -310,7 +310,7 @@ consecutive 256 B tile slots get distinct `T`, so a cooperative staging pass
 writing one matrix row across 8 consecutive tiles lands on 8 distinct bank
 quads — staging `SHST`s go from 8-way bank conflict to conflict-free, provided
 your layout puts the 8 tiles of one pass in one contiguous 2,048 B group (the
-`matmul_shared_kernel.c` A/B region grouping is the worked example). A tile
+`mm_common.h` A/B region grouping is the worked example). A tile
 whose base has `T = 0` (e.g. `warp*2048`) gets the identity permutation, so
 purely per-warp-private single tiles need no code change. `gpu_tmemld` bursts
 and non-tile SMEM data are unaffected.
@@ -345,7 +345,7 @@ software's job, in two distinct places:
    provably retires the rows being read). A `gpu_tmemrd` of a row targeted by
    one of the issuing warp's own not-yet-retired `TMMA`/`TMEMLD`/`TMEMZ` ops
    returns an **UNPREDICTABLE** value. One drain covers the whole sequence —
-   not one per row (see the 32-row epilog in `matmul_shared_kernel.c`, which
+   not one per row (see the 32-row epilog in `mm_common.h`, which
    drains once before the first row). Note the shape of the trap: a k-round
    loop closed by `gpu_twait_group(BATCH)` leaves `BATCH` TMMAs in flight when
    it exits, so *the epilog needs its own drain* even though the loop waits
@@ -354,7 +354,7 @@ software's job, in two distinct places:
    might still be streaming from needs an explicit `gpu_twait()` first — the
    standard idiom is: issue the LO/HI pair, then `gpu_twait()` at the *top* of
    the next iteration, immediately before that iteration's restaging
-   `gpu_shst`s (see `gemv_kernel.c`'s and `matmul_shared_kernel.c`'s inner
+   `gpu_shst`s (see `gemv_kernel.c`'s and `mm_common.h`'s inner
    loops).
 
 Nothing in hardware backs (1) up — `TMEMRD` has no issue gate (spec §4.3), so a
@@ -424,7 +424,7 @@ not guaranteed at any optimization level and reliably fails to compile in
 practice. Manually unroll instead — a flat sequence of `row+<literal>`
 expressions is an ordinary compile-time constant once `row` itself is inlined
 to a literal, with no unrolling required (see `MM_TMEMZ_ALL32`/
-`MM_EPILOG_ALL32` in `matmul_shared_kernel.c` for the pattern).
+`MM_EPILOG_ALL32` in `mm_common.h` for the pattern).
 
 **LO/HI super-tile pairing.** Under a **full active mask**, a lone 16x16
 tile's `gpu_tmemrd` would leave lanes 16-31 with another tile's data (no
@@ -448,7 +448,7 @@ keep the LO/HI pairing for ordinary full-mask code, where it beats two
 masked half-stores.
 
 **Recommended matmul SM tile: 64×128, cooperatively staged.**
-`matmul_shared_kernel.c` is the worked reference. It tiles an `M_t × N_t =
+`matmul_legacy.c` is the worked reference. It tiles an `M_t × N_t =
 64 × 128` SM output tile (`K_s = 64` K-strips) chosen to maximize arithmetic
 intensity against the 256-row TMEM: `AI_eff = M_t·N_t / (M_t·w_A + N_t·w_B) =
 8192/192 = 42.7` MAC/DRAM-byte (DRAM line-waste `w_A = 1` via full-line A
@@ -625,7 +625,7 @@ landed, so a released `gpu_cp_wait()` means "the data is in the scratchpad."
   `gpu_twait_group()` does for the tensor FIFO.
 
 **Converting a cooperative SIMT stager: the three rules.**
-`kernel_cc/examples/matmul_shared_kernel.c` is the worked example — its whole
+`kernel_cc/examples/mm_common.h` is the worked example — its whole
 staging layer is descriptors, with the old routines kept behind
 `MM_SIMT_STAGE=1` as an A/B oracle. Three things generalize:
 
@@ -1085,7 +1085,7 @@ streaming.
 TMEM is 512 rows (spec §7.1) — twice the accumulator area the recommended
 64×128 matmul tile needs — so a warp can own **two** output regions and
 alternate them per output tile: read tile *N*'s results out of parity `p` while
-the array is already accumulating tile *N+1* into `p^1`. `matmul_shared_kernel.c`
+the array is already accumulating tile *N+1* into `p^1`. `matmul_legacy.c`
 implements this behind `MM_SHADOW_EPILOG=1`; the three mechanics generalize.
 
 **Address the second parity with a negative row literal, not a second code
@@ -1142,7 +1142,7 @@ The idiom above is bounded by a warp's own program order — a `gpu_tmemrd` can
 never be reordered ahead of the warp's own pending writes, so the overlap only
 ever hides *its* epilog behind *its* next batch. The way past that is to stop
 writing one program for all warps and split them by **role**.
-`matmul_shared_kernel.c` implements this behind `MM_WARP_SPEC=1` (spec §9.1):
+`matmul_gemm.c` implements this (spec §9.1):
 warp 0 owns the entire SM tile — all `gpu_cp_async` descriptors, all
 `gpu_tmemz`/`gpu_tmma_*`, all `gpu_cp_wait`/`gpu_twait` — and warps 1..7 issue
 no tensor op at all, draining the *other* TMEM parity's writeback while the
@@ -1361,7 +1361,7 @@ fusing the GPT-2 epilogs into `matmul_shared` —
   4-lane multiply unit (8-cycle occupancy per warp op) that doubles the MUL
   pressure of every fixed-point rescale. When a 64-bit product matters, get
   the high word explicitly (inline-asm `mulh`, as `mmf_mulh32` in
-  `matmul_shared_kernel.c`, or a signed*unsigned form the compiler folds, as
+  `mm_common.h`, or a signed*unsigned form the compiler folds, as
   `layernorm_full_kernel.c`'s `(int64_t)c * (uint32_t)r`) and check the `.s`.
 - **Runtime-shift lowering.** A 64-bit `>> k` with runtime `k` emits `k>=32`
   branches; inside a NOINLINE helper the divergence pass cannot prove them

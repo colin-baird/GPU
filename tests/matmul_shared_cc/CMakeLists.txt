@@ -1,5 +1,5 @@
 # C (kernel_cc) port of the matmul_shared kernel. Compiles
-# kernel_cc/examples/matmul_shared_kernel.c to a RISC-V ELF and runs it through
+# kernel_cc/examples/matmul_legacy.c to a RISC-V ELF and runs it through
 # the same harness as the assembly matmul_shared, so the two can be A/B
 # compared. Skips gracefully if no RISC-V cross-compiler.
 # -O1: this kernel is register-bound (per-warp switch arms carrying the whole
@@ -13,7 +13,7 @@
 # -O2 and the spill count after any change: allocation at this register
 # pressure is fragile.
 add_gpu_kernel(matmul_shared_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c)
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c)
 
 if(NOT TARGET matmul_shared_cc_kernel)
     return()
@@ -31,7 +31,7 @@ add_test(NAME matmul_shared_cc_bench COMMAND matmul_shared_cc_bench)
 # halving the padded tensor work. Same source, DEFINES-selected; hot staging
 # paths require num_warps >= 4 (bench --mt16 enforces the relaxed M rule).
 add_gpu_kernel(matmul_shared_mt16_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     DEFINES MM_MT16=1)
 if(TARGET matmul_shared_mt16_cc_kernel)
@@ -52,7 +52,7 @@ endif()
 # engine's TILE address function against the kernel's hand-written staging
 # walk.
 add_gpu_kernel(matmul_shared_simt_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     DEFINES MM_SIMT_STAGE=1)
 if(TARGET matmul_shared_simt_cc_kernel)
@@ -75,7 +75,7 @@ endif()
 # shape must stay bit-exact and the same-warp TMEMRD hazard checker (fatal by
 # default) must stay silent.
 add_gpu_kernel(matmul_shared_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     DEFINES MM_SHADOW_EPILOG=1)
 if(TARGET matmul_shared_shadow_cc_kernel)
@@ -99,7 +99,7 @@ endif()
 # MM_MT16 + MM_SHADOW_EPILOG: the 16-row sub-tile's parity is +/-16 rows, so
 # the warp region is 32 rows and slot 15 lands at rows 240..255.
 add_gpu_kernel(matmul_shared_mt16_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     DEFINES MM_MT16=1 MM_SHADOW_EPILOG=1)
 if(TARGET matmul_shared_mt16_shadow_cc_kernel)
@@ -116,7 +116,7 @@ endif()
 # restructure only moves TMEM/TWAIT work, so it must compose with the SIMT
 # staging oracle exactly as it does with the copy-engine path.
 add_gpu_kernel(matmul_shared_simt_shadow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
     DEFINES MM_SIMT_STAGE=1 MM_SHADOW_EPILOG=1)
 if(TARGET matmul_shared_simt_shadow_cc_kernel)
@@ -140,9 +140,8 @@ endif()
 # where the shape actually pays off) build in tests/gpt2_prefill_cc/ alongside
 # the other fused variants and are gated by gpt2_prefill_cc_synth_wspec.
 add_gpu_kernel(matmul_shared_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
-    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_shared_kernel.c
-    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-    DEFINES MM_WARP_SPEC=1)
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_gemm.c
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 if(TARGET matmul_shared_wspec_cc_kernel)
     add_dependencies(matmul_shared_cc_bench matmul_shared_wspec_cc_kernel)
     # Default shape (2 SM tiles down M), the suite's workload shape (8 SM tiles

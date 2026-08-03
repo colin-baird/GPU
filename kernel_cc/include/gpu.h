@@ -77,7 +77,7 @@
  *      A NEGATIVE literal is legal and exact: the encoded imm12 is the raw
  *      12-bit field, so `row = -k` resolves to `(base - k) & 0xFFF`. That is
  *      how a kernel names a SECOND per-warp region below its base without
- *      duplicating the body for both regions (matmul_shared_kernel.c's
+ *      duplicating the body for both regions (matmul_legacy.c's
  *      MM_SHADOW_EPILOG parity idiom). Keep `base - k >= 0` or the wrap lands
  *      near row 4095 and the clamp drops the access.
  *

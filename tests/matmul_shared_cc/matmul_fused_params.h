@@ -1,6 +1,7 @@
 /* ============================================================================
  * matmul_fused_params.h — shared param-block layout/constants for the FUSED-
- * EPILOG builds of matmul_shared_kernel.c (kernel_cc, C) and their host
+ * EPILOG builds of the kernel_cc matmul kernels (matmul_legacy.c /
+ * matmul_gemm.c) and their host
  * drivers (C++). Plain macros only so this header compiles unmodified under
  * both -std=gnu11 (kernel_cc/AddGpuKernel.cmake) and -std=c++17 (the benches)
  * — one place so the two sides cannot drift (mirrors requant_epilog_params.h).

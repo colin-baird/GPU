@@ -106,7 +106,7 @@ GPU_INLINE void copy_tile256(uint32_t dst, uint32_t src, uint32_t lane4) {
 /* Zero this warp's 16 TMEM output rows (base-relative literals 0..15) ahead
  * of a band's TMMA accumulation -- gpu_tmemz takes one row per call (unlike
  * TMMA, which sweeps all 16 rows from a single literal), so all 16 must be
- * unrolled explicitly (the matmul_shared_kernel.c MM_TMEMZ_ALL32 idiom,
+ * unrolled explicitly (the mm_common.h MM_TMEMZ_ALL32 idiom,
  * narrowed to 16 rows). */
 #define MLP_TMEMZ16() do {                                                    \
     gpu_tmemz(0);  gpu_tmemz(1);  gpu_tmemz(2);  gpu_tmemz(3);                 \
