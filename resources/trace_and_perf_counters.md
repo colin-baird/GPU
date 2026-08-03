@@ -885,7 +885,8 @@ reads and writes are both **full `cache_line_size_bytes` (128 B) lines** at
 this interface, so bytes moved is `(ext_rd + ext_wr) × 128` — and
 `ext_rd / cycles × (rd_lat / rd_lat_n)` is the average number of line reads in
 flight, the Little's-law reading that tells a DRAM-peak limit apart from a
-memory-level-parallelism one. `sb`/`ub`/`be`/`bar` are the per-warp
+memory-level-parallelism one. `copy_busy` is `copy_engine_busy_cycles` and the `cih<N>=` fields are the
+`copy_inflight_histogram` bins (zero bins omitted). `sb`/`ub`/`be`/`bar` are the per-warp
 `warp_stall_scoreboard` / `warp_stall_unit_busy` / `warp_stall_buffer_empty` /
 `warp_stall_barrier` arrays **summed over warps** — those are incremented once
 per *active* warp per cycle in a first-match-wins gate scan (a retired warp is
@@ -1013,6 +1014,7 @@ inertness property the engine's introduction was gated on.
 | `copy_rows_written` | Descriptor rows fully written to the scratchpad under the write-port grant. A row costs `ceil(row_bytes / (4 · shared_mem_banks))` port-owned cycles (one per conflict-free bank-row group), so this counts *rows*, not cycles. Sums to `Σ rows` over all completed descriptors. |
 | `copy_line_reads` | Covering global line reads the row walker issued onto the shared transport: `ceil((offset_in_line + L) / cache_line_size_bytes)` per row, where `offset_in_line = (G + r·S) mod cache_line_size_bytes`. An **unaligned** source base costs an extra read per row — the direct diagnostic for a descriptor whose `G`/`S` are not line-friendly. |
 | `copy_engine_busy_cycles` | Cycles the command FIFO held work (or a descriptor was accepted this cycle) — the engine's occupancy/utilization measure, the peer of `tensor_tile_cycles`. Gated on a this-cycle scratch flag so a writeback-stall-frozen cycle is not double-counted. |
+| `copy_inflight_histogram[N]` | Cycles on which exactly `N` of the engine's line buffers held an unreturned external read, sampled at `commit()` after the cycle's claims and releases (33 bins; occupancy ≥ 32 saturates into the last). **Index 0 is the burstiness reading**: aggregate bandwidth cannot tell a fetcher that sustains a moderate rate from one alternating between saturated and idle, and the two want opposite fixes. A steady engine is unimodal near its budget; a bimodal 0-and-budget split means the consumer, not memory, is setting the rate. |
 | `copy_mem_wait_cycles` | Busy cycles on which **no row was written while at least one line read was outstanding** — the memory-latency exposure the in-flight budget exists to hide. Raising `copy_engine_max_inflight` should shrink this with the row/line/descriptor totals unchanged; if it does not, the bottleneck is the write port or the request slot, not memory concurrency. |
 | `copy_fifo_full_stall_cycles` | Scheduler scans where a `CPASYNC` could not issue because the copy engine's command FIFO was full by in-flight occupancy accounting (`copy_issued_total_` minus committed FIFO pushes; §4.3). Surfaced to warp tracks as `WAIT_COPY_FIFO_FULL`. The exact clone of `tensor_fifo_full_stall_cycles`. |
 | `cpwait_stall_cycles` | Scheduler scans where a `CPWAIT imm` warp was held because its own outstanding-**copy** counter was still `> imm` (the unsigned 12-bit wait threshold; `imm = 0` is a full drain). Surfaced as `WAIT_CPWAIT`. |

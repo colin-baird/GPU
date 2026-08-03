@@ -1,8 +1,8 @@
 /* ============================================================================
  * copy_bw_kernel.c — pure copy-engine (operand tile fetcher) bandwidth probe.
  *
- * Streams global memory into the scratchpad through the async copy engine and
- * does nothing else: no tensor-array work, no SIMT loads, no epilog. The only
+ * Warp 0 streams global memory into the scratchpad through the async copy
+ * engine and does nothing else: no tensor-array work, no epilog. The only
  * consumer of the fetched bytes is the scratchpad itself, so the achieved read
  * bandwidth is bounded by the engine's outstanding-read budget
  * (`copy_engine_max_inflight`) and the external memory, never by a downstream
@@ -11,23 +11,26 @@
  * paces the fetcher, and the bandwidth observed there says more about the array
  * than about memory.
  *
- * Warp 0 alone issues the descriptors. A single warp can hold the engine
- * saturated because `gpu_cp_async` is asynchronous and the wait is a
- * wait_group, so the issuing warp only blocks when it is further ahead than
- * IN_FLIGHT_TARGET descriptors — every other resident warp would only add
- * scratchpad write-port contention that has nothing to do with the question.
+ * A single warp can hold the engine saturated because `gpu_cp_async` is
+ * asynchronous and the wait is a wait_group, so the issuing warp only blocks
+ * when it runs further than IN_FLIGHT_TARGET descriptors ahead.
+ *
+ * Warps 1.. optionally generate write-through store traffic (`store_words`),
+ * which answers a separate question: whether concurrent stores depress the
+ * achievable read bandwidth — through DRAM bus turnaround and shared
+ * request-path occupancy — by more than their share of the bytes.
  *
  * Kernel arguments (x1..x6):
  *   a0 = global source base (byte address, 4-aligned)
  *   a1 = SMEM destination base (byte address, 256-aligned for TILE mode)
- *   a2 = number of descriptors to issue
- *   a3 = rows per descriptor (R)
- *   a4 = bytes per row (L, multiple of 16)
- *   a5 = global row stride in bytes (S)
+ *   a2 = number of descriptors warp 0 issues
+ *   a3 = packed copy shape (GPU_CP_SHAPE_PACK(rows, row_bytes, mode))
+ *   a4 = global row stride in bytes (S)
+ *   a5 = store iterations per lane on warps 1.. (0 = no store traffic)
  *
- * Each descriptor's source advances by R*S so the stream walks forward through
- * memory and never re-reads a line; the destination cycles over SMEM_SLOTS
- * scratchpad slots, which is legal because nothing reads the data back.
+ * Each descriptor's source advances by rows*stride so the stream walks forward
+ * and never re-reads a line; the destination cycles over SMEM_SLOTS scratchpad
+ * slots, which is legal because nothing reads the data back.
  * ==========================================================================*/
 #include "gpu.h"
 
@@ -41,12 +44,35 @@
 #define SMEM_SLOTS 16u
 #define SMEM_SLOT_BYTES 2048u
 
+/* Global region the store-traffic warps write into, clear of the streamed
+ * source region so writes never alias the reads under test. */
+#define STORE_REGION_BASE 0x2000000u
+#define STORE_REGION_SPAN 0x0100000u
+
 void kernel_main(uint32_t gsrc_base, uint32_t sdst_base, uint32_t n_desc,
-                 uint32_t rows, uint32_t row_bytes, uint32_t stride) {
-    if (gpu_warp_id() != 0u) return;
+                 uint32_t shape_packed, uint32_t stride, uint32_t store_words) {
+    const uint32_t warp = gpu_warp_id();
 
-    gpu_cp_shape(stride, GPU_CP_SHAPE_PACK(rows, row_bytes, GPU_CP_MODE_TILE));
+    if (warp != 0u) {
+        /* Each lane walks its own 128-B-spaced addresses so every store dirties
+         * a distinct line and the write-through L1 retires a full line to DRAM
+         * per store -- the traffic shape a real requant epilog produces. */
+        if (store_words == 0u) return;
+        const uint32_t base =
+            STORE_REGION_BASE + warp * STORE_REGION_SPAN + (gpu_lane_id() << 7);
+        uint32_t off = 0u;
+        for (uint32_t i = 0u; i < store_words; ++i) {
+            *(volatile uint32_t*)(base + off) = i;
+            off += 4096u;
+            off = (off >= STORE_REGION_SPAN) ? 0u : off;
+        }
+        return;
+    }
 
+    gpu_cp_shape(stride, shape_packed);
+
+    /* rows lives in bits [27:16] of the packed shape word. */
+    const uint32_t rows = (shape_packed >> 16) & 0xFFFu;
     const uint32_t src_step = rows * stride;
     uint32_t gsrc = gsrc_base;
     uint32_t slot = 0u;

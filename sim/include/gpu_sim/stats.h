@@ -441,6 +441,17 @@ struct Stats {
     uint64_t copy_rows_written = 0;
     uint64_t copy_line_reads = 0;
     uint64_t copy_engine_busy_cycles = 0;
+    // Copy-engine outstanding-line-read occupancy histogram. Index N counts
+    // cycles on which exactly N of the engine's line buffers held an
+    // unreturned external read; index 0 therefore counts every cycle the
+    // engine had nothing in flight. Sized for the largest budget worth
+    // sweeping — an occupancy at or above kCopyInflightHistBins - 1 saturates
+    // into the last bin. This is the burstiness instrument: aggregate
+    // bandwidth cannot distinguish an engine that sustains a moderate rate
+    // from one that alternates between saturated and idle, and the two want
+    // opposite fixes.
+    static constexpr size_t kCopyInflightHistBins = 33;
+    std::array<uint64_t, kCopyInflightHistBins> copy_inflight_histogram{};
     uint64_t copy_mem_wait_cycles = 0;
     uint64_t copy_write_port_blocked_shst_cycles = 0;
 

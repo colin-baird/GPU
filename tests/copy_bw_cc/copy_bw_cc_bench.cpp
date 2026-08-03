@@ -36,6 +36,7 @@ struct Options {
     uint32_t rows = 16;         // R: rows per descriptor
     uint32_t row_bytes = 128;   // L: bytes per row (TILE mode needs L % 16 == 0)
     uint32_t stride = 128;      // S: global row stride
+    uint32_t store_words = 0;   // per-lane stores on warps 1.. (0 = none)
     uint32_t num_warps = 8;
     uint32_t copy_engine_inflight = 0;   // 0 = SimConfig default
     uint32_t num_mshrs = 0;              // 0 = SimConfig default
@@ -61,6 +62,7 @@ Options parse_options(int argc, char* argv[]) {
                 << "Usage: " << argv[0]
                 << " [--descriptors=N] [--rows=R] [--row-bytes=L] [--stride=S]\n"
                    "         [--num-warps=N] [--copy-engine-inflight=N] [--num-mshrs=N]\n"
+                   "         [--store-words=N]   (per-lane stores on warps 1.., 0 = none)\n"
                    "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<f.ini>]\n"
                    "         [--fpga-clock-mhz=<MHz>] [--max-cycles=N] [--json]\n";
             std::exit(0);
@@ -72,6 +74,8 @@ Options parse_options(int argc, char* argv[]) {
             o.row_bytes = static_cast<uint32_t>(std::stoul(val(12)));
         } else if (arg.rfind("--stride=", 0) == 0) {
             o.stride = static_cast<uint32_t>(std::stoul(val(9)));
+        } else if (arg.rfind("--store-words=", 0) == 0) {
+            o.store_words = static_cast<uint32_t>(std::stoul(val(14)));
         } else if (arg.rfind("--num-warps=", 0) == 0) {
             o.num_warps = static_cast<uint32_t>(std::stoul(val(12)));
         } else if (arg.rfind("--copy-engine-inflight=", 0) == 0) {
@@ -121,9 +125,13 @@ int main(int argc, char* argv[]) {
         config.kernel_args[0] = kGlobalSrcBase;
         config.kernel_args[1] = kSmemDstBase;
         config.kernel_args[2] = o.descriptors;
-        config.kernel_args[3] = o.rows;
-        config.kernel_args[4] = o.row_bytes;
-        config.kernel_args[5] = o.stride;
+        // Pack {rows, row_bytes, TILE} exactly as GPU_CP_SHAPE_PACK does, so
+        // the sixth argument slot is free for the store-traffic knob.
+        constexpr uint32_t kModeTile = 1u;
+        config.kernel_args[3] = (kModeTile << 28) | ((o.rows & 0xFFFu) << 16) |
+                                (o.row_bytes & 0xFFFFu);
+        config.kernel_args[4] = o.stride;
+        config.kernel_args[5] = o.store_words;
         config.validate();
 
         FunctionalModel model(config);
@@ -173,6 +181,9 @@ int main(int argc, char* argv[]) {
                       << "  \"cycles\": " << cycles << ",\n"
                       << "  \"external_memory_reads\": "
                       << stats.external_memory_reads << ",\n"
+                      << "  \"external_memory_writes\": "
+                      << stats.external_memory_writes << ",\n"
+                      << "  \"store_words\": " << o.store_words << ",\n"
                       << "  \"copy_line_reads\": " << stats.copy_line_reads << ",\n"
                       << "  \"copy_descriptors_completed\": "
                       << stats.copy_descriptors_completed << ",\n"
@@ -186,7 +197,15 @@ int main(int argc, char* argv[]) {
                       << "  \"lines_in_flight\": " << in_flight << ",\n"
                       << "  \"read_bytes_per_cycle\": " << bytes_per_cycle << ",\n"
                       << "  \"read_gbps\": " << gbps << ",\n"
-                      << "  \"requested_bytes\": " << requested_bytes << "\n"
+                      << "  \"requested_bytes\": " << requested_bytes << ",\n"
+                      << "  \"copy_engine_busy_cycles\": "
+                      << stats.copy_engine_busy_cycles << ",\n"
+                      << "  \"copy_inflight_histogram\": [";
+            for (size_t b = 0; b < Stats::kCopyInflightHistBins; ++b) {
+                if (b > 0) std::cout << ", ";
+                std::cout << stats.copy_inflight_histogram[b];
+            }
+            std::cout << "]\n"
                       << "}\n";
         } else {
             std::cout << "copy-engine bandwidth probe (no consumer)\n"
@@ -207,6 +226,8 @@ int main(int argc, char* argv[]) {
                       << "  mean read latency: " << std::setprecision(1) << mean_lat
                       << " cycles   lines in flight: " << std::setprecision(2)
                       << in_flight << "\n"
+                      << "  external line writes: " << stats.external_memory_writes
+                      << "\n"
                       << "  READ BANDWIDTH: " << std::setprecision(2)
                       << bytes_per_cycle << " B/cycle = " << gbps << " GB/s\n";
         }

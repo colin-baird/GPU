@@ -136,7 +136,7 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                      "ext_rd=%llu ext_wr=%llu rd_lat=%llu rd_lat_n=%llu "
                      "miss=%llu hit=%llu mshr_stall=%llu copy_wait=%llu "
                      "stage_stall=%llu stage_fetch=%llu twait=%llu cpwait=%llu "
-                     "tfifo=%llu sb=%llu ub=%llu be=%llu bar=%llu",
+                     "tfifo=%llu sb=%llu ub=%llu be=%llu bar=%llu copy_busy=%llu",
                      step.elf_path.c_str(),
                      static_cast<unsigned long long>(result.cycles),
                      static_cast<unsigned long long>(
@@ -168,7 +168,17 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                      static_cast<unsigned long long>(sum_warp_stall_scoreboard),
                      static_cast<unsigned long long>(sum_warp_stall_unit_busy),
                      static_cast<unsigned long long>(sum_warp_buffer_empty),
-                     static_cast<unsigned long long>(sum_warp_stall_barrier));
+                     static_cast<unsigned long long>(sum_warp_stall_barrier),
+                     static_cast<unsigned long long>(s.copy_engine_busy_cycles));
+        // Copy-engine outstanding-read occupancy histogram: cih<N>=<cycles>.
+        // Bin 0 is cycles with nothing in flight, so it is the direct read on
+        // whether the fetcher runs steadily or in bursts.
+        for (size_t b = 0; b < Stats::kCopyInflightHistBins; ++b) {
+            if (s.copy_inflight_histogram[b] == 0) continue;
+            std::fprintf(stderr, " cih%zu=%llu", b,
+                         static_cast<unsigned long long>(
+                             s.copy_inflight_histogram[b]));
+        }
         auto emit = [](const char* tag, const uint64_t* bins, size_t count) {
             for (size_t i = 0; i < count; ++i) {
                 if (bins[i] == 0) continue;

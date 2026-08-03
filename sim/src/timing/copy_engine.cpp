@@ -1,4 +1,6 @@
 #include "gpu_sim/timing/copy_engine.h"
+
+#include <algorithm>
 #include "gpu_sim/isa.h"
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/shared_memory_unit.h"
@@ -285,6 +287,14 @@ void CopyEngine::commit() {
     }
     next_completion_.reset();
 
+    {
+        // Sampled at commit, after the cycle's slot claims and releases have
+        // been folded in, so the bin is the occupancy the cycle actually ran
+        // with.
+        const size_t occ = std::min<size_t>(inflight_lines_.current(),
+                                            Stats::kCopyInflightHistBins - 1);
+        stats_.copy_inflight_histogram[occ]++;
+    }
     if (engine_busy_this_cycle_.value()) stats_.copy_engine_busy_cycles++;
     if (mem_wait_this_cycle_.value()) stats_.copy_mem_wait_cycles++;
     if (row_written_this_cycle_.value()) stats_.copy_rows_written++;
