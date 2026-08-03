@@ -109,28 +109,66 @@
  *     warp's staging landed", BARRIER_drain promoted each warp's TWAIT to
  *     "every warp's batch retired". With ONE issuer both facts are already
  *     per-warp facts.
- *       RAW (staging -> consumption). The steering warp's own gpu_cp_wait()
- *       ahead of the round's TMMAs is the entire story (spec 2.7/5.7): it
- *       proves the descriptors THIS warp enqueued for round r have landed in
- *       the scratchpad, and this warp is the only enqueuer and the only
- *       consumer. At round 0 that same wait covers the cross-tile (or cold
- *       prologue) staging of the tile's round-0 operands.
- *       WAR (consumption -> restaging). The round loop issues round r's
- *       MM_NW_ROUND_OPS TMMAs and then waits for the outstanding-tensor counter
- *       to fall to that threshold, which by per-warp FIFO retirement order
- *       (spec 4.6.1) can only happen once EVERY op older than round r's batch
- *       has retired — i.e. rounds <= r-1 have stopped reading the SMEM parities
- *       the staging below overwrites. Round 0 is the one round whose batch is
- *       LARGER than the threshold (it carries the tile's 64 TMEMZ too), so
- *       there it proves something weaker — which is fine, because round 0
- *       overwrites no parity this tile has read: the continuity phase points
- *       its staging at the parities the PREVIOUS SM tile used, and that tile
- *       ended on a full gpu_twait().
+ *       WAR (consumption -> restaging) IS THE ROUND'S FIRST ACT. Round r opens
+ *       on a FULL gpu_twait(), which retires batch r-1 and with it every older
+ *       reader of the SMEM parities the enqueue below overwrites: B flips per
+ *       round, so staging r+1 lands in the parity batch r-1 read, and A flips
+ *       per two rounds, so a super-strip enqueue lands in the parity batches
+ *       r-1 and r-2 read. A THRESHOLD twait_group CANNOT SUBSTITUTE AT THIS
+ *       POINT. Batch r has not been issued yet when the wait executes, so batch
+ *       r-1 is the NEWEST outstanding batch and any nonzero threshold is
+ *       satisfied while r-1 is still streaming operands out of exactly the
+ *       parity the enqueue is about to overwrite — a silent wrong answer, not a
+ *       stall. Zero is the only sufficient threshold, and it is cheap: TWAIT 0
+ *       idles the WARP, and by the argument in ROUND-LOOP STAGING DEPTH below
+ *       the array has normally drained the backlog before the warp arrives.
+ *       RAW (staging -> consumption) IS THE ROUND'S LAST WAIT. Round r+1's
+ *       descriptors are enqueued BEFORE the wait for round r's, so the wait is
+ *       a THRESHOLD one: gpu_cp_wait_group(D), with D the literal descriptor
+ *       count JUST enqueued, releases once at most D copies remain outstanding,
+ *       and per-warp in-order descriptor completion (spec 5.7) makes those D
+ *       exactly the ones just enqueued — so everything older, round r's staging
+ *       included, has landed in the scratchpad. This warp is the only enqueuer
+ *       and the only consumer, so no BARRIER_vis promotion is needed. D is a
+ *       compile-time literal per round flavor (B-only round 4; B + A-super-strip
+ *       round 5; the last round's cross-tile round-0 stage 5), which is what the
+ *       intrinsic's "i" constraint requires; the final tile's last round stages
+ *       nothing and uses the full gpu_cp_wait().
  *
- * ROUND-LOOP STAGING DEPTH. The steering warp waits for round r's operands
- * (gpu_cp_wait, a full drain) BEFORE issuing round r's TMMAs, and enqueues
- * round r+1's descriptors AFTER the round's twait_group. So exactly one round
- * of staging is in flight at a time.
+ * ROUND-LOOP STAGING DEPTH — TWO ROUNDS IN FLIGHT. The steering warp enqueues
+ * round r+1's descriptors BEFORE waiting for round r's, so the copy engine
+ * already holds the next round's work at the moment it finishes the current
+ * round's and its descriptor queue never empties. The round is
+ *
+ *     gpu_twait()  ->  enqueue r+1  ->  gpu_cp_wait_group(D)  ->  issue batch r
+ *
+ * and the engine sees a handoff at the TOP of every round instead of a refill
+ * after the array has already consumed what was fetched. This is the maximum
+ * depth two SMEM parities admit: staging r+2 would target the parity batch r is
+ * reading, so more depth needs a third parity, which does not fit the 32 KB map.
+ *   THE PER-ROUND ARRAY DRAIN IS THE RESIDUAL, NOT A COST. Fetch time per round
+ *   exceeds array time per round at this narrow M, so the array must idle that
+ *   margin somewhere whatever the loop shape is. In steady state batch r-1
+ *   retires BEFORE staging r lands, so the opening gpu_twait() releases early
+ *   and the bubble is that fetch/array margin plus this warp's short serial
+ *   window (the enqueue), not an added serialization.
+ *   PEELS. Round 0 opens against an empty array — the tile boundary below ends
+ *   on a full drain — so its twait is free, and the round-0 operands its
+ *   cp_wait_group covers were staged by the previous tile's cross-tile step, or
+ *   for tile 0 by the cold prologue. The LAST round has no r+1 to stage, and the
+ *   cross-tile stage of the NEXT tile's round-0 operands takes that slot,
+ *   unchanged in role; on the final tile there is nothing to stage and the wait
+ *   degenerates to the full gpu_cp_wait(). K = 64 (R = 1) is all peel — its one
+ *   round is a last round — and K = 128 (R = 2) is round 0 plus a last round
+ *   with no interior round between them.
+ *   CROSS-TILE WAR IS TRIVIAL AT THIS ENQUEUE POINT. The cross-tile stage sits
+ *   after the last round's full twait and BEFORE the last round's batch is
+ *   issued, so at the moment those descriptors are enqueued this warp — the only
+ *   tensor issuer in the shape — has NOTHING in flight, and no parity can be
+ *   under an in-flight read. The continuity phase is still what keeps the
+ *   written parities distinct from the ones the last round's batch is about to
+ *   read: B flips per round and A per two, so advancing the phase by (R&1) and
+ *   (S&1) sends the next tile's round 0 to the opposite parity of each pair.
  *
  * OUTSTANDING-COUNTER BUDGET. Concentrating a whole SM tile on one warp puts 32
  * TMMAs per round plus 64 TMEMZ per tile on a single outstanding-tensor
@@ -140,12 +178,20 @@
  * completion, so the total in-flight count — which with a single issuer IS this
  * warp's counter — is hard-capped at tensor_fifo_depth (128 by default, and
  * SimConfig::validate() enforces <= 255). A tile's whole 64-row zeroing is
- * issued as one burst ahead of the round-0 CPWAIT rather than split into lazy
- * bands: TMEMZ reads no SMEM, so it needs no staged operand, and 64 ops is a
- * quarter of the 64x128 shape's per-tile zeroing — small enough that the
- * FIFO-occupancy gate is not the binding cost here, while putting array work in
- * front of the wait covers the tile-boundary window in which the fleet's C-store
- * burst contends with the copy engine for the memory transport.
+ * issued as ONE BURST rather than split into lazy bands: 64 ops is a quarter of
+ * the 64x128 shape's per-tile zeroing, small enough that the FIFO-occupancy gate
+ * is not the binding cost here.
+ *   WHERE THE BURST SITS IN ROUND 0, and why. TMEMZ reads no SMEM, so it has no
+ *   staging dependence and is free to sit anywhere in the round; program order
+ *   plus the orchestrator's per-warp in-order retirement (spec 4.6.1) is the
+ *   whole ordering story against the accumulation that follows. What it must NOT
+ *   do is sit between the round's opening twait and the descriptor enqueue: 64
+ *   serial issue slots there would delay the engine handoff that this loop shape
+ *   exists to make early, idling the fetcher exactly where it is the bottleneck.
+ *   It therefore sits AFTER the round-0 gpu_cp_wait_group, immediately ahead of
+ *   batch 0 — where it costs nothing, because round 0's twait leaves the array
+ *   EMPTY, so the burst fills a real array bubble instead of displacing TMMA
+ *   work.
  *
  * ROLE BLENDING IS NOT DONE HERE. Giving the steering warp a share of the drain
  * (4 sub-tiles over 4 warps instead of 4 over 3) was measured and REJECTED in
@@ -155,8 +201,8 @@
  * critical warp (warp 1) drains two sub-tiles and warp 0 drains none.
  *
  * REGISTER DISCIPLINE. Built at -O1 with REQUIRE_SPILL_INTERLEAVE (see the
- * register-discipline note in mm_common.h). The hot round loop — CPWAIT, the 32
- * TMMAs, TWAIT, the staging calls — is spill-free; the walk's cold tile-boundary
+ * register-discipline note in mm_common.h). The hot round loop — TWAIT, the
+ * staging calls, CPWAIT, the 32 TMMAs — is spill-free; the walk's cold tile-boundary
  * path reloads a handful of walk-invariant values from the interleave arena,
  * each a single coalesced line for the whole warp.
  * ============================================================================ */
@@ -182,10 +228,6 @@
 /* Fleet warps (all but the steering warp). 4 sub-tiles over 3 warps by the
  * stride-3 partition, so warp 1 drains two and warps 2..3 one each. */
 #define MM_NW_FLEET_WARPS 3u
-/* TMMAs one round issues for the whole SM tile: 4 k-tiles x 4 N-blocks x
- * LO/HI. It is EXACTLY the round loop's gpu_twait_group threshold — see the WAR
- * argument in the file header. Tie any change to MM_NW_ATILE. */
-#define MM_NW_ROUND_OPS 32
 
 /* Steering-warp A staging: the ONE TILE descriptor of an A super-strip. The SM
  * tile is a single 16-row M-row-group, so the cooperative mm_stage_a_auto's
@@ -287,55 +329,43 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
              * within it (0..63). */
             mm_set_tmem_base_q(qpar);
             for (uint32_t kb = 0u; kb < k; kb += 64u) {
-                /* The tile's zeroing is hoisted AHEAD of the CPWAIT below:
-                 * TMEMZ reads no SMEM, so it needs no staged operand, and the
-                 * orchestrator retires a warp's TMEM writes in issue order
-                 * (spec 4.6.1), so program order alone orders it ahead of the
-                 * accumulation — neither a wait nor a barrier is needed. */
-                if (kb == 0u) { mm_nw_zero_tile(); }
-                /* My round-kb descriptors have landed. With a single issuer
-                 * this per-warp fact IS the global fact — no BARRIER_vis. */
-                gpu_cp_wait();
-                /* A parity base ^ super-strip, plus the K-half within it; B
-                 * parity base ^ round. Both recomputed from kb and the tile's
-                 * continuity phase, so the loop carries no ping-pong state. */
-                const uint32_t a_cur =
-                    (a_off ^ ((kb & 128u) << 6)) + ((kb & 64u) << 4);
-                const uint32_t b_cur =
-                    16384u + (b_off ^ ((kb & 64u) << 7));
-                mm_nw_issue_round(a_cur, b_cur);
-                /* Round kb's MM_NW_ROUND_OPS TMMAs are queued; the counter
-                 * falling to that threshold proves every OLDER op retired, i.e.
-                 * rounds <= kb-64 have stopped reading the SMEM parities the
-                 * staging below overwrites. That is the whole WAR argument,
-                 * per-warp: no BARRIER_drain, because there is no other
-                 * reader. */
-                gpu_twait_group(MM_NW_ROUND_OPS);
+                /* Batch kb-64 has retired, so nothing is left reading the SMEM
+                 * parities the enqueue below overwrites. Only the FULL drain
+                 * proves that here — batch kb is not issued until the bottom of
+                 * this body, so kb-64 is the NEWEST outstanding batch and every
+                 * nonzero threshold leaves it in flight. At kb == 0 the tile
+                 * boundary below already drained, so this is free. */
+                gpu_twait();
                 if (kb + 64u < k) {
-                    /* NOT the last round: stage THIS tile's next round. B every
-                     * round into the other B parity; A on even rounds into the
-                     * other A parity (full line, or the L=64 ragged tail). */
+                    /* NOT the last round: stage THIS tile's next round while the
+                     * engine is still fetching this round's, so its descriptor
+                     * queue never empties. B every round into the other B
+                     * parity; A on even rounds into the other A parity (full
+                     * line, or the L=64 ragged tail). */
                     mm_stage_b_single(b_base, n_col, n, kb + 64u,
                                       16384u + ((b_off & 8192u) ^
                                                 (((kb + 64u) & 64u) << 7)));
-                    if ((kb & 64u) == 0u) {
-                        const uint32_t s = kb + 128u;
-                        if (s < k) {
-                            mm_nw_stage_a(a_base, m_row, k, s,
-                                          (a_off & 8192u) ^ ((s & 128u) << 6));
-                        }
+                    if ((kb & 64u) == 0u && kb + 128u < k) {
+                        mm_nw_stage_a(a_base, m_row, k, kb + 128u,
+                                      (a_off & 8192u) ^
+                                          (((kb + 128u) & 128u) << 6));
+                        /* 4 B + 1 A descriptors just enqueued; leaving exactly
+                         * those outstanding proves round kb's staging landed. */
+                        gpu_cp_wait_group(5);
+                    } else {
+                        gpu_cp_wait_group(4);  /* 4 B descriptors */
                     }
                 } else {
-                    /* Last round: cross-tile stage the NEXT tile's round-0
-                     * operands into the continuity parities, so they ride the
-                     * full drain and the barrier below as free copy latency.
-                     * The parities written here were last read at round <= R-2
-                     * (A at round 2S-3, B at round R-2), which the twait_group
-                     * above has retired; the in-flight final batch reads the
-                     * OTHER parity of each pair. K=64 (S=R=1) degenerates
-                     * correctly: every round is a last round and the parities
-                     * written were last read by the PREVIOUS SM tile, which
-                     * ended on the full gpu_twait below. */
+                    /* Last round: the cross-tile stage of the NEXT tile's
+                     * round-0 operands takes the r+1 slot, so those copies ride
+                     * this round's array time and the barrier below as free
+                     * latency. WAR is trivial at this point — the twait above
+                     * drained, and this round's batch is not issued yet, so this
+                     * warp has NOTHING in flight. The continuity phase is what
+                     * keeps the written parities off the ones the batch below is
+                     * about to read. K=64 (S=R=1) degenerates correctly: its one
+                     * round is a last round, and the parities written were last
+                     * read by the PREVIOUS SM tile. */
                     uint32_t n_col_next = n_col + MM_NW_TILE_N;
                     uint32_t m_row_next = m_row;
                     if (n_col_next >= n) {
@@ -347,8 +377,27 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
                                            n_col_next, n, k,
                                            (a_off & 8192u) ^ a_ph,
                                            16384u + ((b_off & 8192u) ^ b_ph));
+                        gpu_cp_wait_group(5);  /* 1 A + 4 B descriptors */
+                    } else {
+                        /* Final tile: nothing left to stage, so the threshold
+                         * that proves this round's operands landed is zero. */
+                        gpu_cp_wait();
                     }
                 }
+                /* The tile's zeroing sits HERE — after the enqueue, so it cannot
+                 * delay the engine handoff, and ahead of the accumulation, which
+                 * program order plus in-order retirement (spec 4.6.1) is enough
+                 * to order. Round 0's twait left the array empty, so the burst
+                 * fills a bubble. */
+                if (kb == 0u) { mm_nw_zero_tile(); }
+                /* A parity base ^ super-strip, plus the K-half within it; B
+                 * parity base ^ round. Both recomputed from kb and the tile's
+                 * continuity phase, so the loop carries no ping-pong state. */
+                const uint32_t a_cur =
+                    (a_off ^ ((kb & 128u) << 6)) + ((kb & 64u) << 4);
+                const uint32_t b_cur =
+                    16384u + (b_off ^ ((kb & 64u) << 7));
+                mm_nw_issue_round(a_cur, b_cur);
             }
             /* RAW: nothing for the next tile is enqueued yet (its parity is
              * still being read by the fleet), so the only threshold that proves
