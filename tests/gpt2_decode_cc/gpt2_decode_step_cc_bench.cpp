@@ -154,6 +154,7 @@ int run_step(const Options& opt) {
     const uint32_t expect_next = static_cast<uint32_t>(dec_tokens[kT + 1u]); // 614
 
     SimConfig config;
+    gpt2_chain::set_chain_scratchpad(config);
     config.num_warps = opt.num_warps;
     config.external_memory_size_bytes = GPT2_MEM_BYTES;
     config.memory_backend = opt.memory_backend;

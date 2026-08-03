@@ -398,6 +398,10 @@ inline std::vector<uint32_t> run_decode_step_batched(
     const uint32_t m_pad = narrow ? kMPadNarrow : kMPad;
     auto do_matmul = [&](uint32_t a, uint32_t w, uint32_t c_buf, uint32_t n, uint32_t k,
                          const char* stage) {
+        // The narrow shape also needs a 40 KB scratchpad for its three B
+        // parities, but that is a machine parameter fixed at model
+        // construction, not a per-launch one — gpt2_chain::set_chain_scratchpad
+        // sets it on the config that built the model.
         const uint32_t chain_warps = config.num_warps;
         if (narrow) config.num_warps = 4u;
         do_launch(model, config, mm_elf, {a, w, c_buf, m_pad, n, k},

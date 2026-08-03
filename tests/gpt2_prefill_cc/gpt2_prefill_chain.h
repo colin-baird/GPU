@@ -209,6 +209,21 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
 #ifndef MATMUL_NARROW_ELF
 #define MATMUL_NARROW_ELF "matmul_narrow_cc_kernel.elf"
 #endif
+
+// Scratchpad every chain bench configures: 10,240 words = 40 KB. The widest map
+// any chain kernel asks for is the NARROW-M slot's — matmul_narrow.c stages B
+// over THREE 8 KB parities so its round loop can hold two rounds of staging in
+// flight while a batch is still draining, giving 2x8192 A + 3x8192 B = 40 KB.
+// Unlike the 4-warp override beside it, this is NOT a per-launch quantity: the
+// scratchpad is a machine parameter that FunctionalModel allocates once at
+// construction, so raising it around a launch would have no effect and the
+// engine's out-of-range writes would be silently dropped (the scratchpad is
+// clamp-tolerant, spec 5.7). It must be set on the config that builds the
+// model. Every other kernel simply never addresses the top 8 KB.
+inline constexpr uint32_t kSmemWordsChain = 10240u;
+inline void set_chain_scratchpad(SimConfig& config) {
+    config.shared_mem_size_words = kSmemWordsChain;
+}
 #ifndef MATMUL_SHARED_SHADOW_ELF
 #define MATMUL_SHARED_SHADOW_ELF "matmul_shared_shadow_cc_kernel.elf"
 #endif

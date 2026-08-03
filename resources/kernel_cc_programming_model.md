@@ -87,7 +87,7 @@ exactly like an assembly kernel.
 | `kernel_cc/runtime/gpu_kernel.ld.in` | Linker-script template; `@IMEM_BYTES@` is substituted by CMake from `GPU_INSTR_MEM_BYTES`. |
 | `kernel_cc/cmake/AddGpuKernel.cmake` | `add_gpu_kernel()` — compiles C/C++ → ELF with the runtime and the configured linker script. |
 | `kernel_cc/examples/gemv_kernel.c` | Worked port of `tests/gemv/gemv_kernel.S` (tensor-core GEMV; N=1 against the 16-row tile, an accepted v1 inefficiency). |
-| `kernel_cc/examples/matmul_legacy.c`, `matmul_gemm.c`, `matmul_narrow.c`, `mm_common.h` | Tensor-core matmul in three execution shapes over one shared SMEM map / staging / epilog layer (`mm_common.h`): the barriered data-parallel oracle at the recommended 64×128 SM tile (`matmul_legacy.c`; 2×4 warp grid, 32×32 sub-tiles, cooperative double-buffered A+B staging; register-bound example), the warp-specialized 64×128 shape at 8 warps (`matmul_gemm.c`), and the warp-specialized narrow-M 16×128 shape at 4 warps (`matmul_narrow.c`), which is what the GPT-2 decode-step projections and the last-token lm_head launch by default under the DRAMSim3 backend (under the fixed-latency backend the chain keeps the data-parallel `MM_MT16` build of `matmul_legacy.c`, which is faster when fetch latency is not the constraint and doubles as the bit-identical oracle, selected everywhere with `--no-wspec-matmul`). The `.S` kernels are older-geometry A/B references. |
+| `kernel_cc/examples/matmul_legacy.c`, `matmul_gemm.c`, `matmul_narrow.c`, `mm_common.h` | Tensor-core matmul in three execution shapes over one shared staging / epilog layer (`mm_common.h`): the barriered data-parallel oracle at the recommended 64×128 SM tile (`matmul_legacy.c`; 2×4 warp grid, 32×32 sub-tiles, cooperative double-buffered A+B staging; register-bound example), the warp-specialized 64×128 shape at 8 warps (`matmul_gemm.c`), and the warp-specialized narrow-M 16×128 shape at 4 warps (`matmul_narrow.c`), which is what the GPT-2 decode-step projections and the last-token lm_head launch by default under the DRAMSim3 backend (under the fixed-latency backend the chain keeps the data-parallel `MM_MT16` build of `matmul_legacy.c`, which is faster when fetch latency is not the constraint and doubles as the bit-identical oracle, selected everywhere with `--no-wspec-matmul`). The `.S` kernels are older-geometry A/B references. |
 | `kernel_cc/examples/fused_linear_activation_kernel.c` | Tensor-core linear layer + bit-exact SFU SiLU epilog (port of `fused_linear_activation_kernel.S`). |
 | `kernel_cc/examples/softmax_row_kernel.c` | SFU EXP2NEG softmax row (port of `softmax_row_kernel.S`, bit-exact). |
 | `kernel_cc/examples/embedding_gather_kernel.c` | Per-lane gather-copy (port of `embedding_gather_kernel.S`). |
@@ -1149,6 +1149,22 @@ no tensor op at all, draining the *other* TMEM parity's writeback while the
 array runs. `matmul_narrow.c` is the same split at a narrow-M 16×128 SM tile:
 warp 0 steers, warps 1..3 drain 4 sub-tiles of 16×32. Four things generalize to
 any warp-specialized kernel.
+
+`matmul_narrow.c` also carries a **non-default scratchpad requirement**: its A
+region is the usual 2 × 8,192-B parities but its B region is **three** 8,192-B
+parities at 16,384 / 24,576 / 32,768, a 40 KB map, so every launch site raises
+`SimConfig::shared_mem_size_words` to **10,240** for the duration of that launch
+(alongside the 4-warp override) and restores it afterwards. The third parity is
+what buys the round loop its full overlap: with two parities the staging enqueued
+while round *r* runs targets the parity round *r* is *reading*, so the enqueue
+cannot precede round *r*'s retirement while engine continuity needs it to — a
+contradiction that forces a full array drain every round. A third parity moves
+that write onto the parity round *r−1* read, and "round *r−1* has retired" is
+provable by a threshold `gpu_twait_group` placed **after** round *r*'s batch is
+issued, so the staging build and the 32-`TMMA` issue window run inside the
+previous batch's drain. A kernel that needs a scratchpad larger than the default
+must state the requirement in its header and have every launch site set it — the
+scratchpad is a `SimConfig` parameter, not a fixed architectural size.
 
 **Make the barrier count identical in both role bodies, and say so in a
 comment.** `__syncthreads()` releases only when every *resident* warp arrives
