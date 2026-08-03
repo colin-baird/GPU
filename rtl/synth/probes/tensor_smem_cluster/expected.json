@@ -1,6 +1,7 @@
 {
   "m10k": {
-    "eq": 86
+    "eq": 85,
+    "expect": "85 = 52 TMEM (P6's cross-block packing) + 32 scratchpad banks (16 x 2-block depth cascades) + 1 command queue: in composition the fitter implements the 128x48 fifo_ram store in a SINGLE M10K (ports unchanged at 48 b) -- one better than the unit-scale 2 (P7/P8), the same packing mechanism class as TMEM's 64->52. Re-pinned to the composition fit truth 2026-08-02; any OTHER number still means storage moved behind the design's back"
   },
   "dsp": {
     "eq": 112

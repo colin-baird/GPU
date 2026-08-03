@@ -258,16 +258,23 @@ counterpart of the `DONT_MERGE_REGISTER` register replicas in `tensor_stage`. `s
 instantiates its queue at `EN_REPL = 4`, cutting the per-net entry-enable load from ~2,089
 to ~522; storage, schedule and contract are untouched, `fifo_reg`'s SVA and TBs pass
 **unmodified**, and every other `fifo_reg` instance elaborates at the default and is
-unchanged. Neither fix moves admission off push+2. P12 stays on hold behind the gate; the P9 streamer
-re-fit is harvested green (+0.339 ns); the P10 re-fit failed its 133 MHz gate on a
-PE-placement pathology (−2.375; a zero-logic-level PE→PE hop paying 7.8 ns of interconnect).
-**User decision 2026-08-02: P10 timing is DEFERRED to integration-phase fit-effort work** —
-fit effort and settings will be revisited as more units compose, and the acceptance bar for
-now is that the logic paths are reasonable, which they are (the violators are interconnect
-and fan-out families; the worst logic-bearing path is the §2.2 key replicas at −0.695 and
-shallow). Resources and the −545 ALM delta stand as harvested; no further P10 rounds now,
-and P12's timing floor inherits the same stance (its 86 M10K / 112 DSP composition
-assertions remain the hard part when it runs).
+unchanged. Neither fix moves admission off push+2. **Round 4 harvested: both target families cleared;
+−1.137 at 8,936 ALM (−24.8% vs the 32-bank endpoint) — the worst family (the untouched E1
+gather) swung 0.4+ ns on unchanged logic, placing the campaign inside the fitter's noise
+band. GATE CLOSED at round 4 (user decision 2026-08-02): the scratchpad gates at a slack
+floor of −1.2 under the 150 MHz overconstraint (~127 MHz achieved), the cluster's two-tier
+shape — the round-4 result passes all assertions, the P14 fit verdict is HARVESTED, and
+final 150 MHz closure re-opens at full-SM floorplanning.** The companion fits: P9 green
+(+0.339 ns); P10 resources exact at 15,052 ALM (−545) with timing **deferred to
+integration-phase fit-effort work by user decision** (the violators are interconnect and
+fan-out families — a zero-logic-level PE→PE hop paying 7.8 ns of interconnect, the stall CE
+broadcast — with the worst logic-bearing path the §2.2 key replicas at −0.695, shallow);
+**P12 harvested 2026-08-02: 85 M10K / 112 DSP exact, 23,226 ALM composed (762 below the
+standalone sum), fitter Successful, timing informational (−2.834) per the same deferral.
+The 85 is a packing finding, re-pinned: composition lands the 128×48 command queue in ONE
+M10K (ports unchanged) — the TMEM 64→52 mechanism class. The narrowed-geometry fit campaign
+is COMPLETE**; the settle-first window's remaining condition is the one-time sim
+realignment, after which the full ladder rebuild is the next work item.
 
 **Registered scratchpad divergences vs the sim's idealized phased charge (sim n = fast ? 2 :
 W), re-derived at the narrowed geometry.** The fast STORE now converges exactly (RTL n = 2 =
