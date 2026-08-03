@@ -29,11 +29,45 @@ struct PendingCacheFill {
     MemoryResponse response{};
 };
 
+// Structural reasons a cache command cannot make progress. Ordering rule
+// (used by next_cmd_stall_reason()): report the deepest resource first —
+// MSHR_FULL > WRITE_BUFFER_FULL > LINE_PINNED > PORT_BUSY > NONE. The first
+// three are multi-cycle exhaustion of a queue or a residency lock and are
+// what an operator needs to see; PORT_BUSY is the transient
+// at-most-`WARP_SIZE / line_port_beat_lanes`-cycle occupancy of the
+// lane<->line network and is reported only when nothing deeper is blocking.
 enum class CacheStallReason : uint8_t {
     NONE,
     MSHR_FULL,
     WRITE_BUFFER_FULL,
-    LINE_PINNED
+    LINE_PINNED,
+    PORT_BUSY
+};
+
+// Which way data crosses the lane/line boundary on the shared network.
+enum class LinePortDirection : uint8_t {
+    // line -> lane: hit extraction, fill extraction, secondary-load drain.
+    GATHER,
+    // lane -> line: store compose on a hit, on a write-allocate fill, and on
+    // a secondary-store drain.
+    SCATTER
+};
+
+// The operation the lane<->line network is serving, latched at grant and
+// applied at its final beat. Only carried when an operation spans more than
+// one cycle; a single-beat grant applies straight from the caller's operands
+// and never latches a record.
+struct LinePortOperation {
+    bool valid = false;
+    LinePortDirection direction = LinePortDirection::GATHER;
+    // GATHER payload: the target warp's gather buffer and the lane values.
+    uint32_t warp_id = 0;
+    uint32_t lane_mask = 0;
+    std::array<uint32_t, WARP_SIZE> values{};
+    LoadGatherBufferFile::GatherWriteSource source =
+        LoadGatherBufferFile::GatherWriteSource::HIT;
+    // SCATTER payload: the composed line pushed into the write buffer.
+    uint32_t line_addr = 0;
 };
 
 struct CacheMissTraceEvent {
@@ -101,10 +135,14 @@ struct StoreCommand {
 
 class L1Cache : public RegisteredStage {
 public:
+    // `line_port_beat_lanes` is the width of the shared lane<->line network
+    // (SimConfig::line_port_beat_lanes, spec §5.3.1 *Port model*); it must
+    // divide WARP_SIZE. The default WARP_SIZE gives one beat per operation.
     L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
             uint32_t write_buffer_depth, uint32_t max_outstanding_writes,
             ExternalMemoryInterface& mem_if,
-            LoadGatherBufferFile& gather_file, Stats& stats);
+            LoadGatherBufferFile& gather_file, Stats& stats,
+            uint32_t line_port_beat_lanes = WARP_SIZE);
 
     // Direct synchronous API. Used by tests and called internally by
     // L1Cache::evaluate to process the REGISTERED current load/store cmd
@@ -139,9 +177,10 @@ public:
 
     // Generic resource-exhaustion accessor for trace classification only.
     // Returns the structural reason the LDST FIFO head warp is waiting on
-    // the cache (MSHR_FULL / WRITE_BUFFER_FULL / LINE_PINNED) regardless
-    // of any specific in-flight cmd. NONE when no resources are exhausted.
-    // Order: MSHR_FULL > WRITE_BUFFER_FULL > LINE_PINNED > NONE.
+    // the cache (MSHR_FULL / WRITE_BUFFER_FULL / LINE_PINNED / PORT_BUSY)
+    // regardless of any specific in-flight cmd. NONE when no resources are
+    // exhausted. Order: MSHR_FULL > WRITE_BUFFER_FULL > LINE_PINNED >
+    // PORT_BUSY > NONE (see the CacheStallReason ordering rule above).
     CacheStallReason next_cmd_stall_reason() const;
 
     // Handle one pending memory response (MSHR fill) per cycle. Load fills
@@ -210,6 +249,37 @@ private:
     // outstanding_writes_at_cap()) before invoking it, and must perform any
     // tag install / MSHR free / pin clear only on a true return.
     bool queue_write_through(uint32_t line_addr);
+
+    // ── Shared lane<->line network (spec §5.3.1 *Port model*) ──────────────
+    // One beat-serialized resource shared by both directions. An operation
+    // holds it for `line_port_beats_per_op_` consecutive cycles regardless of
+    // how many lanes its mask selects, and the architectural application —
+    // the gather-buffer write for a GATHER, the write-buffer enqueue for a
+    // SCATTER — lands on the final beat, keeping §5.2.1's
+    // atomic-at-extraction-completion contract.
+    //
+    // True when the network can accept a new operation: it owes no beats
+    // from an earlier grant (committed countdown) and no operation has
+    // already been granted this cycle (staged countdown). At one beat per
+    // operation the staged countdown is never armed and this is a constant
+    // true — every grant site then behaves as a plain single-cycle port whose
+    // only arbitration is the per-direction claim inside try_write() /
+    // queue_write_through().
+    bool line_port_free() const;
+    // Grant the network to a line->lane extraction. Returns the gather-buffer
+    // write's own result when the final beat is this cycle, true otherwise
+    // (a multi-beat grant cannot fail: no other operation can reach an apply
+    // port while the network is occupied). Callers must have confirmed
+    // line_port_free().
+    bool grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
+                                const std::array<uint32_t, WARP_SIZE>& values,
+                                LoadGatherBufferFile::GatherWriteSource source);
+    // Grant the network to a lane->line compose. Same contract as the gather
+    // form; the caller must have confirmed write-buffer admission first.
+    bool grant_line_port_scatter(uint32_t line_addr);
+    // Serve this cycle's beat of an in-flight operation, applying it when
+    // this cycle is its final beat. Runs ahead of every grant site.
+    void advance_line_port();
 
     uint32_t cache_size_;        // config
     uint32_t line_size_;         // config
@@ -301,6 +371,24 @@ private:
     // tick. COMBINATIONAL same-tick scratch wrapped as Wire<bool>; default
     // false; drive(true) on accepted cmd.
     Wire<bool> next_cmd_ready_;
+
+    // REGISTERED occupancy countdown for the shared lane<->line network:
+    // beats the in-flight operation still owes AFTER the current cycle. Zero
+    // in the committed slot means the network is idle at the start of the
+    // cycle; zero in the staged slot means no operation granted this cycle is
+    // still holding it past the cycle boundary. A grant writes
+    // `line_port_beats_per_op_ - 1`; each subsequent cycle decrements, and
+    // the decrement that reaches zero is the final beat. Regrant is legal the
+    // cycle after a final beat, so a stream of same-shape operations sustains
+    // exactly one per `line_port_beats_per_op_` cycles with no bubble.
+    Reg<uint8_t> line_port_beats_left_;
+    // REGISTERED in-flight operation record, latched at a multi-beat grant
+    // and consumed at that operation's final beat. A single-beat grant
+    // applies in place and leaves this slot untouched.
+    Reg<LinePortOperation> line_port_op_;
+    // Beats one lane<->line operation occupies the network:
+    // WARP_SIZE / SimConfig::line_port_beat_lanes, asserted to divide evenly.
+    uint32_t line_port_beats_per_op_;  // config
 };
 
 } // namespace gpu_sim

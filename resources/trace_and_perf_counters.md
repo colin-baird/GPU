@@ -248,6 +248,7 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_ROUND_ROBIN` | Scheduler reported `READY_NOT_SELECTED` — warp was eligible but lost the round-robin arbitration. |
 | `WAIT_L1_MSHR` | The cache reported `CacheStallReason::MSHR_FULL` while this warp was in the coalescer. |
 | `WAIT_L1_WRITE_BUFFER` | Cache reported `WRITE_BUFFER_FULL`, or a store fill is blocked by the write buffer. |
+| `WAIT_L1_LINE_PORT` | Cache reported `CacheStallReason::PORT_BUSY` — the shared lane↔line network (spec §5.3.1 *Port model*) is still serving an earlier extraction or compose, so no command can cross the lane/line boundary this cycle. Rendered as the slice name `wait_l1_line_port`. Never observed at the default `line_port_beat_lanes = 32` (one beat per operation, so the network is never busy at a cycle boundary); quantified by `line_port_wait_cmd_cycles`. |
 | `WAIT_MEMORY_RESPONSE` | Warp is in `MEMORY_WAIT` (see above); set automatically on MSHR-populated slices. |
 | `WAIT_WRITEBACK` | Warp is in `WRITEBACK_WAIT` (result parked, arbiter has not yet consumed). |
 | `WAIT_BARRIER` | Scheduler reported `AT_BARRIER` — warp has arrived at a `BARRIER` and is parked until every resident warp arrives. Rendered as the slice name `wait_barrier`; the warp's timeline state is `AT_BARRIER`. |
@@ -346,7 +347,7 @@ Slices on the hardware tracks describe per-block occupancy. Each has a track-spe
 | Divide | `busy` | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` |
 | SFU | `busy` | `cycle`, `warp`, `cycles_remaining`, `writeback_warp` |
 | LD/ST | `busy` when address-gen has a pending entry | `cycle`, `warp`, `cycles_remaining` |
-| Coalescer | `lanes_remaining=<n>` — lanes of the active warp not yet serviced | `cycle`, `warp`, `residual_mask` (uint, bitmask of unserviced lanes), `lanes_remaining` (uint, popcount of the mask), `stall_reason` (optional: `mshr_full` or `write_buffer_full`) |
+| Coalescer | `lanes_remaining=<n>` — lanes of the active warp not yet serviced | `cycle`, `warp`, `residual_mask` (uint, bitmask of unserviced lanes), `lanes_remaining` (uint, popcount of the mask), `stall_reason` (optional: `mshr_full`, `write_buffer_full`, or `line_port_busy`) |
 | Cache | `active` whenever any MSHR or write-buffer entry exists or a fill is pending | `cycle`, `active_mshrs`, `secondary_mshrs`, `pinned_lines`, `write_buffer_depth`, `pending_fill_mshr` (optional) |
 | Writeback | `commit` if arbiter committed, `pending` if ≥1 source ready but not committed, empty otherwise | `cycle`, `warp`, `dest_reg` (on commit) or `cycle`, `ready_sources` (on pending) |
 | Panic | `panic_drain` while active | `cycle`, `panic_warp`, `step` |
@@ -403,7 +404,7 @@ discrete pipeline actions. All carry a base args payload of
 | `writeback` | Warp track of writing warp | Every cycle the writeback arbiter committed a result | — |
 | `panic_trigger` | Panic hardware track | Once, the cycle panic was triggered — `TimingModel::tick()` observing a functional-model fault via `is_panicked()` (EBREAK registered at issue with its r31 cause, or a divergence fault 0x3–0x6; spec §4.8) | `cycle`, `panic_warp`, `panic_pc` |
 | `cache_miss_alloc` | Cache hardware track | When a cache miss allocated an MSHR | `line_addr`, `is_store`, `merged_secondary` |
-| `memory_response_complete` | Cache hardware track | When an MSHR fill completed | `line_addr`, `is_store`, `chain_length_at_fill`, `deferred` |
+| `memory_response_complete` | Cache hardware track | When an MSHR fill completed | `line_addr`, `is_store`, `chain_length_at_fill`, `deferred` — `deferred` marks **pin**-deferrals only (§3.7 `line_pin_stall`); a fill held because the lane↔line network was busy emits no event for the waiting cycles and is quantified by `line_port_wait_fill_cycles` (§6.3) instead |
 | `secondary_drain` | Cache hardware track | When a secondary MSHR retired (one chain step) | `line_addr`, `is_store` |
 | `line_pin_stall` | Cache hardware track | When a miss is deferred because the target set is pinned by a different line | `warp_id`, `requested_line_addr`, `pinned_line_addr`, `is_store` |
 
@@ -868,6 +869,10 @@ line per non-zero function. JSON keys: `sfu_busy_cycles`, `sfu_instructions`,
 | `write_ack_pin_stall_cycles` | Cycles a miss/fill stalled `LINE_PINNED` because the target set held a write-ack pin (an outstanding write-through), as opposed to a chain pin. |
 | `write_throttle_stall_cycles` | Cycles a write-through enqueue was refused because the global outstanding-write cap (`max_outstanding_writes`) was reached. |
 | `write_buffer_port_conflict_cycles` | Cycles a write-through enqueue was refused because the single write-buffer enqueue port was already claimed this cycle (FILL > secondary > HIT arbitration). |
+| `line_port_busy_cycles` | Beats the shared lane↔line network (spec §5.3.1 *Port model*) spent moving data. One per beat, so an operation contributes `WARP_SIZE / line_port_beat_lanes`. At the default `line_port_beat_lanes = 32` the network is a single-cycle port that the gather and scatter directions can each use in the same cycle, so this counts *operations* rather than exclusive busy cycles; at narrower settings it is the network's exclusive occupancy. |
+| `line_port_wait_fill_cycles` | Cycles a fill was deferred because the lane↔line network was busy — a load fill waiting for its extraction, or a write-allocate fill waiting for its line compose. The fill stays in `pending_fill_` and is retried each cycle, so MSHR chain order is preserved. Always 0 at `line_port_beat_lanes = 32`. |
+| `line_port_wait_drain_cycles` | Cycles a secondary-chain drain was held because the lane↔line network was busy. Each chain entry pays its own grant. Always 0 at `line_port_beat_lanes = 32`. |
+| `line_port_wait_cmd_cycles` | Cycles a load-hit or store-hit command was refused **solely** because the lane↔line network was busy — the command is dropped, `next_cmd_ready()` stays false, and the coalescer re-stages from its own retry state. Distinct from the same-tick apply-port losses in `gather_buffer_port_conflict_cycles` / `write_buffer_port_conflict_cycles`, and counted only after the MSHR / write-buffer / pin checks have passed. Always 0 at `line_port_beat_lanes = 32`. |
 
 #### Shared memory (scratchpad)
 

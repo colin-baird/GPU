@@ -52,6 +52,12 @@ void LoadGatherBufferFile::claim(uint32_t warp_id, uint8_t dest_reg, uint32_t pc
 bool LoadGatherBufferFile::try_write(uint32_t warp_id, uint32_t lane_mask,
                                      const std::array<uint32_t, WARP_SIZE>& values,
                                      GatherWriteSource source) {
+    // The atomic apply-point for a line-to-gather-buffer extraction: the
+    // cache calls this when the extraction completes, whether that is the
+    // cycle it was granted the lane<->line network or a later beat of a
+    // multi-beat crossing (§5.2.1 — slots become visible atomically at
+    // extraction completion).
+    //
     // Read the live `next_port_claimed_` flag — within a single tick,
     // multiple try_write() calls happen sequentially (FILL first via
     // cache.handle_responses, then secondary via drain_secondary_chain_head,

@@ -245,7 +245,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     cache_ = std::make_unique<L1Cache>(config.l1_cache_size_bytes, config.cache_line_size_bytes,
                                        config.num_mshrs, config.write_buffer_depth,
                                        config.max_outstanding_writes,
-                                       *mem_if_, *gather_file_, stats);
+                                       *mem_if_, *gather_file_, stats,
+                                       config.line_port_beat_lanes);
     coalescing_ = std::make_unique<CoalescingUnit>(*ldst_, *cache_, *gather_file_,
                                                    config.cache_line_size_bytes, stats);
 
@@ -1334,6 +1335,9 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
             } else if (r == CacheStallReason::WRITE_BUFFER_FULL) {
                 state = WarpTraceState::AT_REST;
                 reason = WarpRestReason::WAIT_L1_WRITE_BUFFER;
+            } else if (r == CacheStallReason::PORT_BUSY) {
+                state = WarpTraceState::AT_REST;
+                reason = WarpRestReason::WAIT_L1_LINE_PORT;
             }
         }
         first_fifo_entry = false;
@@ -1363,6 +1367,9 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         } else if (r == CacheStallReason::WRITE_BUFFER_FULL) {
             state = WarpTraceState::AT_REST;
             reason = WarpRestReason::WAIT_L1_WRITE_BUFFER;
+        } else if (r == CacheStallReason::PORT_BUSY) {
+            state = WarpTraceState::AT_REST;
+            reason = WarpRestReason::WAIT_L1_LINE_PORT;
         }
         // coalesced_memory trace arg: true iff all ACTIVE lanes (§2.6) alias
         // the same 128-byte line (fully coalesced). Under leader-election the
@@ -1566,6 +1573,8 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
             args.emplace_back("stall_reason", std::string("mshr_full"));
         } else if (stall_r == CacheStallReason::WRITE_BUFFER_FULL) {
             args.emplace_back("stall_reason", std::string("write_buffer_full"));
+        } else if (stall_r == CacheStallReason::PORT_BUSY) {
+            args.emplace_back("stall_reason", std::string("line_port_busy"));
         }
         update_track_slice(hardware_trace_slices_[6], kHardwarePid, kCoalescerTid,
                            "coalescer:" + std::to_string(entry->warp_id) + ":" +

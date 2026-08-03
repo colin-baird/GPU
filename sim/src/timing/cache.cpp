@@ -7,16 +7,25 @@ namespace gpu_sim {
 L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
                  uint32_t write_buffer_depth, uint32_t max_outstanding_writes,
                  ExternalMemoryInterface& mem_if,
-                 LoadGatherBufferFile& gather_file, Stats& stats)
+                 LoadGatherBufferFile& gather_file, Stats& stats,
+                 uint32_t line_port_beat_lanes)
     : cache_size_(cache_size), line_size_(line_size),
       num_sets_(cache_size / line_size),
       mshrs_(num_mshrs),
       write_buffer_depth_(write_buffer_depth),
       max_outstanding_writes_(max_outstanding_writes),
-      mem_if_(mem_if), gather_file_(gather_file), stats_(stats) {
+      mem_if_(mem_if), gather_file_(gather_file), stats_(stats),
+      line_port_beats_per_op_(WARP_SIZE / line_port_beat_lanes) {
     // A cap of 0 deadlocks every store (no write-through could ever be
     // enqueued). SimConfig::validate() also enforces this.
     assert(max_outstanding_writes_ >= 1);
+    // A warp's lanes must partition evenly into beats — the sequencer is a
+    // fixed beat counter, not a residue-aware one. SimConfig::validate()
+    // enforces this too. The countdown is a uint8_t, which WARP_SIZE beats
+    // fit comfortably.
+    assert(line_port_beat_lanes >= 1 && line_port_beat_lanes <= WARP_SIZE &&
+           WARP_SIZE % line_port_beat_lanes == 0 &&
+           "line_port_beat_lanes must divide WARP_SIZE");
     // Enroll every Reg / RegFifo / PulseReg so reset_all() / commit_all()
     // drive them uniformly. The cache has no seed_next() — it self-seeds
     // the carry-forward Regs in-place at the top of evaluate() (see the
@@ -28,7 +37,8 @@ L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
                    &outstanding_writes_, &outstanding_writes_total_,
                    &last_miss_event_, &last_fill_event_,
                    &last_drain_event_, &last_pin_stall_event_,
-                   &load_cmd_, &store_cmd_);
+                   &load_cmd_, &store_cmd_,
+                   &line_port_beats_left_, &line_port_op_);
     // Initial tag/outstanding-writes vector sizing. reset() applies the
     // same sizing through reset_all() + explicit re-sizing, but the
     // constructor needs the vectors initialized to num_sets_ elements before
@@ -78,6 +88,90 @@ bool L1Cache::queue_write_through(uint32_t line_addr) {
     return true;
 }
 
+bool L1Cache::line_port_free() const {
+    // Committed term: no beats owed from an earlier grant. Staged term: no
+    // operation granted earlier this cycle is still holding the network past
+    // the cycle boundary. The staged term is an intra-stage self-read of a
+    // value this same evaluate() staged — the network is one physical
+    // resource, so the second contender in a cycle must see the first
+    // contender's claim.
+    //
+    // The final-beat cycle is still occupied (its committed count is 1), so
+    // the earliest regrant is the cycle after it.
+    return line_port_beats_left_.current() == 0 && line_port_beats_left_.next() == 0;
+}
+
+bool L1Cache::grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
+                                     const std::array<uint32_t, WARP_SIZE>& values,
+                                     LoadGatherBufferFile::GatherWriteSource source) {
+    const uint32_t beats_after_this_cycle = line_port_beats_per_op_ - 1;
+    if (beats_after_this_cycle == 0) {
+        // Grant and application coincide: the network carries every lane in
+        // one beat, so the values are written straight from the caller and
+        // the gather-buffer port's own arbitration decides the outcome.
+        const bool applied = gather_file_.try_write(warp_id, lane_mask, values, source);
+        if (applied) {
+            stats_.line_port_busy_cycles++;
+        }
+        return applied;
+    }
+    stats_.line_port_busy_cycles++;
+    line_port_beats_left_.set_next(static_cast<uint8_t>(beats_after_this_cycle));
+    LinePortOperation op;
+    op.valid = true;
+    op.direction = LinePortDirection::GATHER;
+    op.warp_id = warp_id;
+    op.lane_mask = lane_mask;
+    op.values = values;
+    op.source = source;
+    line_port_op_.set_next(op);
+    return true;
+}
+
+bool L1Cache::grant_line_port_scatter(uint32_t line_addr) {
+    const uint32_t beats_after_this_cycle = line_port_beats_per_op_ - 1;
+    if (beats_after_this_cycle == 0) {
+        const bool applied = queue_write_through(line_addr);
+        if (applied) {
+            stats_.line_port_busy_cycles++;
+        }
+        return applied;
+    }
+    stats_.line_port_busy_cycles++;
+    line_port_beats_left_.set_next(static_cast<uint8_t>(beats_after_this_cycle));
+    LinePortOperation op;
+    op.valid = true;
+    op.direction = LinePortDirection::SCATTER;
+    op.line_addr = line_addr;
+    line_port_op_.set_next(op);
+    return true;
+}
+
+void L1Cache::advance_line_port() {
+    const uint8_t owed = line_port_beats_left_.current();
+    if (owed == 0) {
+        return;
+    }
+    stats_.line_port_busy_cycles++;
+    line_port_beats_left_.set_next(static_cast<uint8_t>(owed - 1));
+    if (owed > 1) {
+        return;
+    }
+    // Final beat: the architectural application lands now, atomically
+    // (§5.2.1). No other operation can have claimed an apply port this cycle
+    // — line_port_free() is false for the whole of it — so the write always
+    // lands. The write-buffer admission a SCATTER was granted against still
+    // holds: nothing but a lane<->line grant enqueues, and the
+    // outstanding-write counters only fall while the network is occupied.
+    const auto& op = line_port_op_.current();
+    bool applied = (op.direction == LinePortDirection::GATHER)
+                       ? gather_file_.try_write(op.warp_id, op.lane_mask, op.values, op.source)
+                       : queue_write_through(op.line_addr);
+    assert(applied && "lane<->line application refused at its final beat");
+    (void)applied;
+    line_port_op_.next_mut().valid = false;
+}
+
 bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
                            uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction) {
@@ -108,7 +202,16 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         // try_write() returns false and the caller retries next cycle.
         // Tick ordering preserves FILL > secondary > HIT priority without a
         // cache-side scratch flag.
-        if (!gather_file_.try_write(warp_id, lane_mask, results,
+        //
+        // The extraction crosses the shared lane<->line network, so it needs
+        // the network free before it can be granted. A busy network refuses
+        // the cmd outright: next_cmd_ready() stays false and the coalescer
+        // re-stages from its own retry state.
+        if (!line_port_free()) {
+            stats_.line_port_wait_cmd_cycles++;
+            return false;
+        }
+        if (!grant_line_port_gather(warp_id, lane_mask, results,
                                     LoadGatherBufferFile::GatherWriteSource::HIT)) {
             return false;
         }
@@ -216,7 +319,15 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
             stall_reason_.drive(CacheStallReason::WRITE_BUFFER_FULL);
             return false;
         }
-        if (!queue_write_through(line_addr)) {
+        // The lane data crosses the shared lane<->line network on its way
+        // into the composed line, so the compose needs the network free.
+        // Checked after write-buffer admission so this counter means "refused
+        // solely because the network was busy".
+        if (!line_port_free()) {
+            stats_.line_port_wait_cmd_cycles++;
+            return false;
+        }
+        if (!grant_line_port_scatter(line_addr)) {
             // Write-buffer enqueue port already claimed this cycle (by an
             // earlier FILL or secondary drain). Retry next cycle — no
             // stalled_/stall_reason_, consistent with the fill-conflict retry.
@@ -348,11 +459,23 @@ bool L1Cache::complete_fill(const MemoryResponse& resp) {
             return false;
         }
 
+        // The store data crosses the shared lane<->line network to compose
+        // the write-through line, so the compose needs the network free.
+        // Checked after write-buffer admission, matching the store-hit path.
+        // A busy network defers the fill exactly like a pinned set: it stays
+        // in pending_fill_ and is retried next cycle, so its MSHR chain keeps
+        // its order.
+        if (!line_port_free()) {
+            stats_.line_port_wait_fill_cycles++;
+            return false;
+        }
         // Probe the fallible write-buffer enqueue BEFORE installing the tag,
         // so a port-busy refusal leaves no partial state — the fill simply
         // stays in pending_fill_ and is retried next cycle. (In tick order
-        // FILL runs first, so the port is normally free here.)
-        if (!queue_write_through(mshr.cache_line_addr)) {
+        // FILL runs first, so the port is normally free here.) The compose
+        // is charged its own lane<->line grant: the write-buffer push lands
+        // on its final beat, and the line installs below regardless.
+        if (!grant_line_port_scatter(mshr.cache_line_addr)) {
             return false;
         }
         auto& tag_slot = tags_.next_mut()[set];
@@ -361,16 +484,25 @@ bool L1Cache::complete_fill(const MemoryResponse& resp) {
         tag_slot.pinned = (mshr.next_in_chain != MSHREntry::INVALID_MSHR);
     } else {
         // Load miss fill: deposit lane values into the owning warp's gather
-        // buffer. FILL runs first in the tick (cache.handle_responses is
-        // invoked at the top of cache.evaluate()), so try_write() lands and
-        // sets the buffer's `next_port_claimed`. Any same-tick HIT to the
-        // same buffer (later via coalescing_->evaluate -> process_load) will
-        // see the live `next_port_claimed` and bail.
+        // buffer. The extraction crosses the shared lane<->line network, so
+        // it needs the network free; a busy network defers the fill exactly
+        // like a pinned set (held in pending_fill_, retried next cycle, MSHR
+        // chain order preserved). The gate precedes the tag install so a
+        // deferral leaves no partial state.
+        if (!line_port_free()) {
+            stats_.line_port_wait_fill_cycles++;
+            return false;
+        }
+        // FILL runs first in the tick (cache.handle_responses is invoked at
+        // the top of cache.evaluate()), so the grant lands and the
+        // gather-buffer write sets the buffer's `next_port_claimed`. Any
+        // same-tick HIT to the same buffer (later via coalescing_->evaluate
+        // -> process_load) sees the live `next_port_claimed` and bails.
         auto& tag_slot = tags_.next_mut()[set];
         tag_slot.valid = true;
         tag_slot.tag = get_tag(addr);
         tag_slot.pinned = (mshr.next_in_chain != MSHREntry::INVALID_MSHR);
-        bool ok = gather_file_.try_write(mshr.warp_id, mshr.lane_mask, mshr.results,
+        bool ok = grant_line_port_gather(mshr.warp_id, mshr.lane_mask, mshr.results,
                                          LoadGatherBufferFile::GatherWriteSource::FILL);
         (void)ok;
     }
@@ -515,10 +647,19 @@ void L1Cache::drain_secondary_chain_head() {
                 // leave pinned, retry next cycle. No stall-counter bump.
                 return;
             }
+            // The store data crosses the shared lane<->line network to
+            // compose the line, so this drain needs the network free.
+            // Checked after write-buffer admission so the counter means
+            // "held solely because the network was busy". Each chain entry
+            // pays its own grant.
+            if (!line_port_free()) {
+                stats_.line_port_wait_drain_cycles++;
+                return;
+            }
             // Probe the fallible enqueue before any side effect (MSHR free,
             // pin clear). If the write-buffer port was claimed this cycle by
             // the FILL, leave the secondary pinned and retry next cycle.
-            if (!queue_write_through(line_addr)) {
+            if (!grant_line_port_scatter(line_addr)) {
                 return;
             }
             stats_.secondary_drain_cycles++;
@@ -543,7 +684,16 @@ void L1Cache::drain_secondary_chain_head() {
             // Secondary drains tagged as FILL-source so a HIT-vs-secondary
             // collision counts as a HIT loss in stats (HIT loses to FILL
             // and secondary).
-            bool ok = gather_file_.try_write(cand.warp_id, cand.lane_mask, cand.results,
+            //
+            // The extraction crosses the shared lane<->line network, so this
+            // drain needs the network free. Each chain entry pays its own
+            // grant: a chain of N secondaries costs N grants, whatever their
+            // lane populations.
+            if (!line_port_free()) {
+                stats_.line_port_wait_drain_cycles++;
+                return;
+            }
+            bool ok = grant_line_port_gather(cand.warp_id, cand.lane_mask, cand.results,
                                              LoadGatherBufferFile::GatherWriteSource::FILL);
             if (!ok) {
                 // Per-buffer port already used; defer.
@@ -649,6 +799,17 @@ void L1Cache::evaluate() {
     outstanding_writes_total_.seed();
     // REGISTERED MSHR file: seed its next-state from committed state.
     mshrs_.seed_next();
+    // REGISTERED lane<->line network occupancy and its in-flight operation
+    // record: seed next from current so a multi-beat operation carries
+    // across cycles.
+    line_port_beats_left_.seed();
+    line_port_op_.seed();
+
+    // Serve this cycle's beat of any operation the network is already
+    // carrying, applying it if this is its final beat. This runs ahead of
+    // every grant site because a busy network refuses all of them, and the
+    // final beat's application must own the apply ports for the cycle.
+    advance_line_port();
 
     // FILL > secondary > HIT priority encoded by tick order.
     // handle_responses() (FILL) runs first; drain_secondary_chain_head()
@@ -737,10 +898,14 @@ bool L1Cache::any_pinned_tag() const {
 
 CacheStallReason L1Cache::next_cmd_stall_reason() const {
     // Trace classification: pure cache-state resource-exhaustion accessor.
-    // Independent of any in-flight cmd. Order: MSHR_FULL > WB_FULL > LINE_PINNED.
+    // Independent of any in-flight cmd. Order: MSHR_FULL > WB_FULL >
+    // LINE_PINNED > PORT_BUSY — the deepest resource first, with the
+    // transient lane<->line occupancy reported only when nothing else holds
+    // the head warp back (see the CacheStallReason ordering rule in cache.h).
     if (!mshrs_.has_free()) return CacheStallReason::MSHR_FULL;
     if (write_buffer_.current_size() >= write_buffer_depth_) return CacheStallReason::WRITE_BUFFER_FULL;
     if (any_pinned_tag()) return CacheStallReason::LINE_PINNED;
+    if (line_port_beats_left_.current() > 0) return CacheStallReason::PORT_BUSY;
     return CacheStallReason::NONE;
 }
 
@@ -777,8 +942,12 @@ bool L1Cache::is_idle() const {
     // load_cmd_.next() / store_cmd_.next() are intra-class staged reads of
     // the same Reg; they observe a cmd that has been set_next'd by
     // coalescing this cycle but not yet committed.
+    // An operation still owing beats on the lane<->line network is live work
+    // whose architectural effect has not landed yet, so it keeps the cache
+    // non-idle.
     return !pending_fill_.current().valid && !mshrs_.has_active() && write_buffer_.current_empty()
            && outstanding_writes_total_.current() == 0
+           && line_port_beats_left_.current() == 0
            && !load_cmd_.current().valid && !load_cmd_.next().valid
            && !store_cmd_.current().valid && !store_cmd_.next().valid;
 }

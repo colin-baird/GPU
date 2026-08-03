@@ -76,6 +76,18 @@ struct SimConfig {
     // above write_buffer_depth and the external-memory latency window so it
     // does not bottleneck store throughput.
     uint32_t max_outstanding_writes = 32;
+    // Lanes the shared lane<->line network moves per beat (spec §5.3.1 *Port
+    // model*). Every operation that crosses the lane/line boundary — hit
+    // extraction, fill extraction, secondary drain, store compose — occupies
+    // the network for `WARP_SIZE / line_port_beat_lanes` consecutive cycles,
+    // unconditionally: a one-lane drain costs the same as a 32-lane
+    // extraction, because the sequencer is a fixed beat counter with no
+    // population-dependent early exit. Must divide WARP_SIZE.
+    //
+    // The default WARP_SIZE is one beat per operation: the network moves a
+    // whole warp per cycle and every crossing completes the cycle it is
+    // granted, so the beat counter never holds a grant back.
+    uint32_t line_port_beat_lanes = 32;
 
     // Lookup table / SFU
     uint32_t lookup_table_entries = 1024;

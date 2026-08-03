@@ -95,6 +95,11 @@ void SimConfig::validate() const {
             ") must be >= write_buffer_depth (" + std::to_string(write_buffer_depth) +
             "); a smaller cap leaves part of the write buffer unreachable");
     }
+    if (line_port_beat_lanes < 1 || line_port_beat_lanes > WARP_SIZE ||
+        WARP_SIZE % line_port_beat_lanes != 0) {
+        throw std::invalid_argument(
+            "line_port_beat_lanes must divide WARP_SIZE and be in [1, 32]");
+    }
     if (lookup_table_entries < 1) {
         throw std::invalid_argument("lookup_table_entries must be >= 1");
     }
@@ -325,6 +330,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "num_mshrs") config.num_mshrs = num;
         else if (key == "write_buffer_depth") config.write_buffer_depth = num;
         else if (key == "max_outstanding_writes") config.max_outstanding_writes = num;
+        else if (key == "line_port_beat_lanes") config.line_port_beat_lanes = num;
         else if (key == "lookup_table_entries") config.lookup_table_entries = num;
         else if (key == "tensor_array_dim") config.tensor_array_dim = num;
         else if (key == "tensor_mac_pipeline_depth") config.tensor_mac_pipeline_depth = num;
@@ -422,6 +428,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"num_mshrs", &num_mshrs},
             {"write_buffer_depth", &write_buffer_depth},
             {"max_outstanding_writes", &max_outstanding_writes},
+            {"line_port_beat_lanes", &line_port_beat_lanes},
             {"lookup_table_entries", &lookup_table_entries},
             {"tensor_array_dim", &tensor_array_dim},
             {"tensor_mac_pipeline_depth", &tensor_mac_pipeline_depth},

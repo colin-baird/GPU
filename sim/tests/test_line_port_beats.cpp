@@ -1,0 +1,1227 @@
+// Adversarial tests for the shared lane<->line network of the L1 cache
+// (spec §5.3.1 *Port model*, §5.2.1 gather-buffer apply semantics, §5.5 store
+// write-through push timing).
+//
+// Every operation that crosses the lane/line boundary -- load-hit extraction,
+// fill extraction, secondary-chain drain, and the store-side line compose --
+// occupies one shared beat-serialized network for
+// `WARP_SIZE / line_port_beat_lanes` consecutive cycles, unconditionally, and
+// its architectural effect (the gather-buffer write, the write-buffer push)
+// lands on the final beat. Most cases below run the network at 8 lanes per
+// beat (four beats per operation); the cases that are explicitly about the
+// one-beat default say so.
+//
+// These are timing tests: the functional model pre-populates every value the
+// cache moves, so an assertion on "the right data eventually arrived" would
+// pass against a network stubbed to zero cycles. Each case therefore binds to
+// a cycle index, an eligibility flag, or a counter that only a working beat
+// sequencer can produce.
+
+#include "catch.hpp"
+#include "gpu_sim/config.h"
+#include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/timing/cache.h"
+#include "gpu_sim/timing/coalescing_unit.h"
+#include "gpu_sim/timing/ldst_unit.h"
+#include "gpu_sim/timing/load_gather_buffer.h"
+#include "gpu_sim/timing/memory_interface.h"
+#include "gpu_sim/timing/timing_model.h"
+#include "gpu_sim/stats.h"
+#include "ldst_dispatch_helpers.h"
+#include "rv32_encode.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace gpu_sim;
+
+namespace {
+
+constexpr uint32_t CACHE_SIZE = 4096;
+constexpr uint32_t LINE_SIZE = 128;
+constexpr uint32_t NUM_MSHRS = 8;
+constexpr uint32_t WB_DEPTH = 8;
+constexpr uint32_t MAX_OUTSTANDING_WRITES = 32;
+constexpr uint32_t NUM_WARPS = 4;
+constexpr uint32_t MEM_LATENCY = 6;
+constexpr uint32_t FULL_MASK = 0xFFFFFFFFu;
+
+// The narrow (experimental) network: 8 lanes per beat, four beats per
+// operation. WIDE_LANES is the WARP_SIZE default -- one beat per operation,
+// where the beat sequencer never holds a grant back.
+constexpr uint32_t NARROW_LANES = 8;
+constexpr uint32_t NARROW_BEATS = WARP_SIZE / NARROW_LANES;
+constexpr uint32_t WIDE_LANES = WARP_SIZE;
+
+// Distinct lines mapping to distinct sets (32 sets at these geometry
+// constants), so a pin or a fill on one never interferes with another.
+constexpr uint32_t LINE_A = 0;
+constexpr uint32_t LINE_B = 1;
+constexpr uint32_t LINE_C = 2;
+
+std::array<uint32_t, WARP_SIZE> make_values(uint32_t base) {
+    std::array<uint32_t, WARP_SIZE> v{};
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        v[i] = base + i;
+    }
+    return v;
+}
+
+// What one cycle of the cache subsystem produced, sampled at the cycle
+// boundary (post-commit) exactly where the trace path samples it.
+struct CycleObservation {
+    bool cmd_ready = false;
+    CacheStallReason stall_reason = CacheStallReason::NONE;
+    bool fill_event = false;
+    uint32_t fill_line = 0;
+    bool drain_event = false;
+    uint32_t drain_warp = 0;
+    uint64_t busy = 0;
+    uint64_t wait_fill = 0;
+    uint64_t wait_drain = 0;
+    uint64_t wait_cmd = 0;
+    uint64_t secondary_drains = 0;
+    size_t write_buffer_depth = 0;
+};
+
+// Cache + gather-buffer + memory subsystem driven one cycle at a time.
+//
+// The evaluate order mirrors TimingModel::tick(): gather buffer, then cache
+// (fill, then secondary drain, then the REGISTERED command slot), then
+// memory, then the write-buffer drain. The coalescing unit stages its command
+// AFTER cache.evaluate() in the production sweep, so a test stages its
+// command between evaluate_phase() and commit_phase() -- the same slot
+// position, giving the same one-cycle REGISTERED command delay.
+struct PortFixture {
+    Stats stats;
+    FixedLatencyMemory mem_if{MEM_LATENCY, stats};
+    LoadGatherBufferFile gather_file{NUM_WARPS, stats};
+    // The response / write-ack FIFOs are TimingModel-owned in production; the
+    // fixture owns local ones and commits them in lockstep with mem_if.
+    RegFifo<MemoryResponse> mem_responses;
+    RegFifo<MemoryResponse> mem_write_acks;
+    L1Cache cache;
+    // Stands in for the writeback arbiter's consume of a completed gather
+    // buffer, so a warp can issue a second load.
+    bool consume_gather = true;
+    // Disable to hold write-through entries in the buffer, making its depth a
+    // cumulative record of what the network has pushed.
+    bool drain_writes = true;
+
+    explicit PortFixture(uint32_t beat_lanes = NARROW_LANES,
+                         uint32_t num_mshrs = NUM_MSHRS,
+                         uint32_t wb_depth = WB_DEPTH)
+        : cache(CACHE_SIZE, LINE_SIZE, num_mshrs, wb_depth, MAX_OUTSTANDING_WRITES,
+                mem_if, gather_file, stats, beat_lanes) {
+        mem_if.set_response_queues(&mem_responses, &mem_write_acks);
+    }
+
+    void evaluate_phase() {
+        gather_file.seed_next();
+        gather_file.evaluate();
+        cache.evaluate();
+        mem_if.evaluate();
+        if (drain_writes) cache.drain_write_buffer();
+        if (consume_gather && gather_file.current_has_result()) {
+            (void)gather_file.consume_result();
+        }
+    }
+
+    void commit_phase() {
+        cache.commit();
+        mem_if.commit();
+        gather_file.commit();
+        mem_responses.commit();
+        mem_write_acks.commit();
+    }
+
+    void tick() {
+        evaluate_phase();
+        commit_phase();
+    }
+
+    void stage_load(uint32_t line, uint32_t warp, uint32_t lane_mask,
+                    const std::array<uint32_t, WARP_SIZE>& values) {
+        cache.set_next_load_cmd(line * LINE_SIZE, warp, lane_mask, values,
+                                /*issue_cycle=*/0, /*pc=*/0, /*raw_instruction=*/0);
+    }
+
+    void stage_store(uint32_t line, uint32_t warp) {
+        cache.set_next_store_cmd(line, warp, /*issue_cycle=*/0, /*pc=*/0,
+                                 /*raw_instruction=*/0);
+    }
+
+    CycleObservation observe() const {
+        CycleObservation obs;
+        obs.cmd_ready = cache.next_cmd_ready();
+        obs.stall_reason = cache.next_cmd_stall_reason();
+        obs.fill_event = cache.current_last_fill_event().valid;
+        obs.fill_line = cache.current_last_fill_event().line_addr;
+        obs.drain_event = cache.current_last_drain_event().valid;
+        obs.drain_warp = cache.current_last_drain_event().warp_id;
+        obs.busy = stats.line_port_busy_cycles;
+        obs.wait_fill = stats.line_port_wait_fill_cycles;
+        obs.wait_drain = stats.line_port_wait_drain_cycles;
+        obs.wait_cmd = stats.line_port_wait_cmd_cycles;
+        obs.secondary_drains = stats.secondary_drain_cycles;
+        obs.write_buffer_depth = cache.write_buffer_size();
+        return obs;
+    }
+
+    // Bring `line` into the cache with a full-warp load miss on `warp`, then
+    // run long enough for the fill to install and the gather result to be
+    // consumed. Leaves the cache idle and the network free.
+    void install_line(uint32_t line, uint32_t warp) {
+        evaluate_phase();
+        gather_file.claim(warp, /*dest_reg=*/1, 0, 0, 0);
+        stage_load(line, warp, FULL_MASK, make_values(0));
+        commit_phase();
+        for (uint32_t i = 0; i < 4 * MEM_LATENCY + 4 * WARP_SIZE; ++i) {
+            tick();
+        }
+    }
+};
+
+// ─── Coalescer-through-cache fixture ────────────────────────────────────────
+// Adds the LD/ST unit and the coalescing unit so the producer-side retry
+// contract (residual_mask_ advances only on cache ready) can be observed
+// against a busy network.
+
+constexpr uint32_t COAL_NUM_MSHRS = 32;
+
+// The load DispatchInput builder comes from ldst_dispatch_helpers.h (shared
+// with test_coalescing.cpp). This fixture is deliberately NOT unified with
+// that file's CoalFixture: the geometry constants differ (MEM_LATENCY,
+// MSHR/write-buffer depths) and this tick() seeds stages at the top and
+// auto-consumes completed gather results — both load-bearing for the beat
+// arithmetic asserted here (see the header's scope note).
+struct CoalPortFixture {
+    Stats stats;
+    FixedLatencyMemory mem_if{MEM_LATENCY, stats};
+    LoadGatherBufferFile gather_file{NUM_WARPS, stats};
+    RegFifo<MemoryResponse> mem_responses;
+    RegFifo<MemoryResponse> mem_write_acks;
+    L1Cache cache;
+    LdStUnit ldst{8, 4, stats};
+    CoalescingUnit coal{ldst, cache, gather_file, LINE_SIZE, stats};
+    RegFifo<AddrGenFIFOEntry> addr_gen_fifo{};
+
+    explicit CoalPortFixture(uint32_t beat_lanes)
+        : cache(CACHE_SIZE, LINE_SIZE, COAL_NUM_MSHRS, WB_DEPTH,
+                MAX_OUTSTANDING_WRITES, mem_if, gather_file, stats, beat_lanes) {
+        ldst.set_addr_gen_fifo(&addr_gen_fifo);
+        coal.set_addr_gen_fifo(&addr_gen_fifo);
+        mem_if.set_response_queues(&mem_responses, &mem_write_acks);
+    }
+
+    void tick() {
+        gather_file.seed_next();
+        coal.seed_next();
+        gather_file.evaluate();
+        cache.evaluate();
+        coal.evaluate();
+        mem_if.evaluate();
+        cache.drain_write_buffer();
+        if (gather_file.current_has_result()) {
+            (void)gather_file.consume_result();
+        }
+        coal.commit();
+        cache.commit();
+        mem_if.commit();
+        gather_file.commit();
+        addr_gen_fifo.commit();
+        mem_responses.commit();
+        mem_write_acks.commit();
+    }
+
+    // Push an accepted dispatch through address generation until it reaches
+    // the coalescer's FIFO.
+    void settle_ldst() { gpu_sim::settle_ldst(ldst, addr_gen_fifo); }
+};
+
+// Two-line address pattern: lanes 0..15 on line 0, lanes 16..31 on line 1.
+std::array<uint32_t, WARP_SIZE> two_line_addresses() {
+    std::array<uint32_t, WARP_SIZE> addrs{};
+    for (uint32_t i = 0; i < WARP_SIZE / 2; ++i) {
+        addrs[i] = i * 4;
+    }
+    for (uint32_t i = WARP_SIZE / 2; i < WARP_SIZE; ++i) {
+        addrs[i] = LINE_SIZE + (i - WARP_SIZE / 2) * 4;
+    }
+    return addrs;
+}
+
+} // namespace
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Claim 1 -- fixed occupancy, no early exit.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A granted hit extraction holds the network for exactly
+// WARP_SIZE / line_port_beat_lanes cycles: no new grant is legal on any of the
+// intervening cycles, and one is legal on the cycle after the final beat.
+//
+// A sequencer that released the network early (or one that never claimed it)
+// would accept the second command before the fourth cycle; a sequencer that
+// held one cycle too long would push the second accept out to a fifth cycle.
+TEST_CASE("Cache line port: a hit extraction occupies the network for exactly B cycles",
+          "[cache][line_port]") {
+    PortFixture f;   // 8 lanes per beat -> 4 beats per operation
+    f.install_line(LINE_A, /*warp=*/0);
+    REQUIRE(f.cache.is_idle());
+
+    // Stage the first hit load; it is presented to the cache next cycle.
+    f.evaluate_phase();
+    f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+    f.stage_load(LINE_A, 1, FULL_MASK, make_values(1000));
+    f.commit_phase();
+    // Nothing is in flight yet, so the network reports no occupancy.
+    REQUIRE(f.cache.next_cmd_stall_reason() == CacheStallReason::NONE);
+
+    // Grant cycle.
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    const uint64_t busy_at_grant = f.stats.line_port_busy_cycles;
+    f.gather_file.claim(/*warp_id=*/2, /*dest_reg=*/4, 0, 0, 0);
+    f.stage_load(LINE_A, 2, FULL_MASK, make_values(2000));
+    f.commit_phase();
+
+    // Every intervening beat refuses a new command outright.
+    for (uint32_t beat = 1; beat < NARROW_BEATS; ++beat) {
+        REQUIRE(f.cache.next_cmd_stall_reason() == CacheStallReason::PORT_BUSY);
+        const uint64_t waits_before = f.stats.line_port_wait_cmd_cycles;
+        f.evaluate_phase();
+        REQUIRE_FALSE(f.cache.next_cmd_ready());
+        REQUIRE(f.stats.line_port_wait_cmd_cycles == waits_before + 1);
+        // One beat of occupancy charged per cycle.
+        REQUIRE(f.stats.line_port_busy_cycles == busy_at_grant + beat);
+        f.stage_load(LINE_A, 2, FULL_MASK, make_values(2000));   // the coalescer's re-stage
+        f.commit_phase();
+    }
+
+    // The cycle after the final beat the network is grantable again.
+    REQUIRE(f.cache.next_cmd_stall_reason() == CacheStallReason::NONE);
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    REQUIRE(f.stats.line_port_busy_cycles == busy_at_grant + NARROW_BEATS);
+    f.commit_phase();
+}
+
+// The beat sequencer is a fixed counter, not a population counter: a hit whose
+// lane mask selects a single lane costs exactly what a fully-coalesced 32-lane
+// hit costs. A popcount-driven early exit would free the network after one
+// beat for the single-lane arm and the two measurements would diverge.
+TEST_CASE("Cache line port: a one-lane hit costs the same beats as a 32-lane hit",
+          "[cache][line_port]") {
+    // Cycles from the accept of a hit carrying `mask` to the accept of the
+    // next hit, with the second command re-staged every cycle.
+    auto regrant_gap = [](uint32_t mask) {
+        PortFixture f;
+        f.install_line(LINE_A, /*warp=*/0);
+
+        f.evaluate_phase();
+        f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+        f.stage_load(LINE_A, 1, mask, make_values(1000));
+        f.commit_phase();
+
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.gather_file.claim(/*warp_id=*/2, /*dest_reg=*/4, 0, 0, 0);
+        f.stage_load(LINE_A, 2, FULL_MASK, make_values(2000));
+        f.commit_phase();
+
+        for (uint32_t gap = 1; gap <= 2 * WARP_SIZE; ++gap) {
+            f.evaluate_phase();
+            const bool ready = f.cache.next_cmd_ready();
+            f.stage_load(LINE_A, 2, FULL_MASK, make_values(2000));
+            f.commit_phase();
+            if (ready) return gap;
+        }
+        return 0u;
+    };
+
+    const uint32_t single_lane_gap = regrant_gap(0x1u);
+    const uint32_t full_warp_gap = regrant_gap(FULL_MASK);
+    REQUIRE(single_lane_gap == NARROW_BEATS);
+    REQUIRE(full_warp_gap == NARROW_BEATS);
+    REQUIRE(single_lane_gap == full_warp_gap);
+}
+
+// The same no-early-exit rule on the secondary-drain path, where the plan's
+// worst case lives: each chain entry pays its own full grant regardless of how
+// many lanes it carries. Measured as the offset from the primary's fill to the
+// drain's grant and to the release of the network afterwards.
+TEST_CASE("Cache line port: a one-lane secondary drain costs a full grant",
+          "[cache][line_port]") {
+    // Returns {cycles from the primary fill to the secondary's drain event,
+    //          cycles from the drain event to the next accepted command}.
+    auto drain_profile = [](uint32_t secondary_mask) {
+        PortFixture f;
+        f.install_line(LINE_C, /*warp=*/3);   // a resident line for the probe command
+
+        // Primary load miss on line A (warp 0), then a same-line secondary
+        // (warp 1) carrying `secondary_mask`.
+        f.evaluate_phase();
+        f.gather_file.claim(0, 1, 0, 0, 0);
+        f.stage_load(LINE_A, 0, FULL_MASK, make_values(10));
+        f.commit_phase();
+
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.gather_file.claim(1, 2, 0, 0, 0);
+        f.stage_load(LINE_A, 1, secondary_mask, make_values(20));
+        f.commit_phase();
+
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        REQUIRE(f.cache.secondary_mshr_count() == 0);   // still staged
+        f.commit_phase();
+        REQUIRE(f.cache.secondary_mshr_count() == 1);
+
+        // Run until the primary's fill event is observed.
+        uint32_t guard = 0;
+        while (!f.cache.current_last_fill_event().valid && guard++ < 64) {
+            f.tick();
+        }
+        REQUIRE(f.cache.current_last_fill_event().valid);
+        REQUIRE(f.cache.current_last_fill_event().line_addr == LINE_A);
+
+        // From here on, a store hit to the resident probe line is re-staged
+        // every cycle so the network's release is observable.
+        uint32_t fill_to_drain = 0;
+        uint32_t drain_to_accept = 0;
+        bool seen_drain = false;
+        for (uint32_t step = 1; step <= 4 * WARP_SIZE; ++step) {
+            f.evaluate_phase();
+            const bool ready = f.cache.next_cmd_ready();
+            f.stage_store(LINE_C, /*warp=*/3);
+            f.commit_phase();
+            if (!seen_drain && f.cache.current_last_drain_event().valid) {
+                seen_drain = true;
+                fill_to_drain = step;
+            }
+            // The drain cycle itself is a candidate accept cycle: a drain that
+            // released the network early would let the probe command through on
+            // its own grant cycle, for a gap of zero.
+            if (seen_drain && ready) {
+                drain_to_accept = step - fill_to_drain;
+                break;
+            }
+        }
+        REQUIRE(seen_drain);
+        return std::make_pair(fill_to_drain, drain_to_accept);
+    };
+
+    const auto lone_lane = drain_profile(0x1u);
+    const auto full_warp = drain_profile(FULL_MASK);
+
+    // The drain cannot start until the primary's extraction releases the
+    // network, and it then holds the network for its own full grant.
+    REQUIRE(lone_lane.first == NARROW_BEATS);
+    REQUIRE(lone_lane.second == NARROW_BEATS);
+    REQUIRE(lone_lane == full_warp);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Claim 2 -- back-to-back grants, no bubble.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A stream of same-shape operations sustains exactly one per B cycles. Store
+// hits are used as the stream because they need no gather buffer, so the
+// spacing measured is the network's and nothing else's. A grant/apply state
+// machine that inserted a turnaround cycle between operations would show gaps
+// of B+1.
+TEST_CASE("Cache line port: a hit stream sustains one operation per B cycles with no bubble",
+          "[cache][line_port]") {
+    auto accept_gaps = [](uint32_t beat_lanes, uint32_t cycles) {
+        PortFixture f(beat_lanes);
+        f.install_line(LINE_A, /*warp=*/0);
+
+        std::vector<uint32_t> accepts;
+        for (uint32_t step = 0; step < cycles; ++step) {
+            f.evaluate_phase();
+            if (f.cache.next_cmd_ready()) accepts.push_back(step);
+            f.stage_store(LINE_A, /*warp=*/0);
+            f.commit_phase();
+        }
+        return accepts;
+    };
+
+    SECTION("narrow network: exactly B cycles between accepts") {
+        const auto accepts = accept_gaps(NARROW_LANES, 24);
+        REQUIRE(accepts.size() >= 4);
+        for (size_t i = 1; i < accepts.size(); ++i) {
+            REQUIRE(accepts[i] - accepts[i - 1] == NARROW_BEATS);
+        }
+    }
+
+    SECTION("one beat per operation: an accept every cycle") {
+        const auto accepts = accept_gaps(WIDE_LANES, 24);
+        REQUIRE(accepts.size() >= 4);
+        for (size_t i = 1; i < accepts.size(); ++i) {
+            REQUIRE(accepts[i] - accepts[i - 1] == 1u);
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Claim 3 -- the architectural effect lands on the final beat.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Gather slots and filled_count become visible atomically on the final beat,
+// never earlier. Writeback eligibility therefore moves out by B-1 cycles
+// relative to the one-beat network. An implementation that applied at grant
+// and merely counted the beats out afterwards would show filled_count == 32 on
+// the grant cycle in both arms.
+TEST_CASE("Cache line port: gather slots land on the final beat, not the grant beat",
+          "[cache][line_port]") {
+    // Cycles from the accept of a hit load to the cycle its gather buffer is
+    // complete, with the per-cycle slot state checked along the way.
+    auto latency_to_result = [](uint32_t beat_lanes) {
+        PortFixture f(beat_lanes);
+        f.install_line(LINE_A, /*warp=*/0);
+        // Observe the completed buffer rather than retiring it. Disabled only
+        // after the install, whose own gather result must be consumed for the
+        // has-result flag to start from a clean state.
+        f.consume_gather = false;
+        REQUIRE_FALSE(f.gather_file.current_has_result());
+
+        f.evaluate_phase();
+        f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+        f.stage_load(LINE_A, 1, FULL_MASK, make_values(7000));
+        f.commit_phase();
+
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.commit_phase();
+
+        const uint32_t beats = WARP_SIZE / beat_lanes;
+        // Grant cycle counts as beat 1; slots must stay empty until beat B.
+        for (uint32_t beat = 1; beat < beats; ++beat) {
+            REQUIRE(f.gather_file.buffer(1).filled_count == 0);
+            REQUIRE_FALSE(f.gather_file.current_has_result());
+            f.tick();
+        }
+        REQUIRE(f.gather_file.buffer(1).filled_count == WARP_SIZE);
+        REQUIRE(f.gather_file.buffer(1).values[0] == 7000);
+        REQUIRE(f.gather_file.buffer(1).values[WARP_SIZE - 1] == 7000 + WARP_SIZE - 1);
+        // has_result_ is recomputed at the same commit that latches the slots.
+        REQUIRE(f.gather_file.current_has_result());
+        return beats;
+    };
+
+    REQUIRE(latency_to_result(WIDE_LANES) == 1u);
+    REQUIRE(latency_to_result(NARROW_LANES) == NARROW_BEATS);
+    // The whole cost of the narrow network on a hit's load-to-use path.
+    REQUIRE(NARROW_BEATS - 1u == 3u);
+}
+
+// The store side of the same rule: the write-buffer entry appears on the final
+// beat, so drain eligibility starts there and not at the grant. An
+// implementation that pushed at grant would show a depth of 1 three cycles
+// early.
+TEST_CASE("Cache line port: a store's write-buffer push lands on the final beat",
+          "[cache][line_port]") {
+    PortFixture f;
+    f.install_line(LINE_A, /*warp=*/0);
+    REQUIRE(f.cache.write_buffer_size() == 0);
+
+    f.evaluate_phase();
+    f.stage_store(LINE_A, /*warp=*/0);
+    f.commit_phase();
+
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    REQUIRE(f.stats.store_hits == 1);
+    const uint64_t writes_before = f.stats.external_memory_writes;
+    f.commit_phase();
+
+    // Nothing may enter the write buffer -- or reach memory -- before the
+    // final beat.
+    for (uint32_t beat = 1; beat < NARROW_BEATS; ++beat) {
+        REQUIRE(f.cache.write_buffer_size() == 0);
+        REQUIRE(f.stats.external_memory_writes == writes_before);
+        f.evaluate_phase();
+        f.commit_phase();
+    }
+    REQUIRE(f.cache.write_buffer_size() == 1);
+    // Exactly B beats of occupancy were charged for the one compose.
+    REQUIRE(f.stats.line_port_busy_cycles >= NARROW_BEATS);
+}
+
+// Write-buffer backpressure begins at the push, which is the final beat. While
+// a compose is in flight the buffer is still empty, so a following store is
+// held by the network and not by the buffer -- the attribution flips only once
+// the entry has actually landed. A push at the grant beat would attribute the
+// intervening cycles to WRITE_BUFFER_FULL instead.
+TEST_CASE("Cache line port: write-buffer backpressure starts at the push, not the grant",
+          "[cache][line_port]") {
+    PortFixture f(NARROW_LANES, NUM_MSHRS, /*wb_depth=*/1);
+    f.drain_writes = false;   // hold the entry so the buffer stays full
+    f.install_line(LINE_A, /*warp=*/0);
+
+    f.evaluate_phase();
+    f.stage_store(LINE_A, /*warp=*/0);
+    f.commit_phase();
+
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    const uint64_t wb_stalls_at_grant = f.stats.write_buffer_stall_cycles;
+    f.stage_store(LINE_A, /*warp=*/0);
+    f.commit_phase();
+
+    // Beats 2..B: the buffer is still empty, so the refusal is the network's.
+    for (uint32_t beat = 1; beat < NARROW_BEATS; ++beat) {
+        const uint64_t waits_before = f.stats.line_port_wait_cmd_cycles;
+        REQUIRE(f.cache.write_buffer_size() == 0);
+        f.evaluate_phase();
+        REQUIRE_FALSE(f.cache.next_cmd_ready());
+        REQUIRE(f.stats.line_port_wait_cmd_cycles == waits_before + 1);
+        REQUIRE(f.stats.write_buffer_stall_cycles == wb_stalls_at_grant);
+        REQUIRE(f.cache.next_stall_reason() != CacheStallReason::WRITE_BUFFER_FULL);
+        f.stage_store(LINE_A, /*warp=*/0);
+        f.commit_phase();
+    }
+
+    // The entry has landed; from here the buffer is what refuses.
+    REQUIRE(f.cache.write_buffer_size() == 1);
+    const uint64_t waits_before = f.stats.line_port_wait_cmd_cycles;
+    f.evaluate_phase();
+    REQUIRE_FALSE(f.cache.next_cmd_ready());
+    REQUIRE(f.cache.next_stall_reason() == CacheStallReason::WRITE_BUFFER_FULL);
+    REQUIRE(f.stats.write_buffer_stall_cycles == wb_stalls_at_grant + 1);
+    REQUIRE(f.stats.line_port_wait_cmd_cycles == waits_before);
+    f.commit_phase();
+}
+
+// Every lane->line crossing on the store side pays its own grant: the
+// write-allocate fill's compose is one, and each secondary store drain in the
+// chain is another. Two composes therefore land their write-buffer entries
+// exactly B cycles apart. A model that charged the fill install and the drain
+// to a single crossing would push both in the same cycle.
+TEST_CASE("Cache line port: store fill compose and secondary store drain each pay a grant",
+          "[cache][line_port]") {
+    PortFixture f;
+    f.drain_writes = false;   // the buffer depth becomes a cumulative record
+
+    // Store miss (write-allocate) on line A, then a same-line store secondary.
+    f.evaluate_phase();
+    f.stage_store(LINE_A, /*warp=*/0);
+    f.commit_phase();
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    f.stage_store(LINE_A, /*warp=*/1);
+    f.commit_phase();
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    f.commit_phase();
+    REQUIRE(f.cache.secondary_mshr_count() == 1);
+
+    uint32_t guard = 0;
+    while (!f.cache.current_last_fill_event().valid && guard++ < 64) {
+        f.tick();
+    }
+    REQUIRE(f.cache.current_last_fill_event().is_store);
+    // The fill installs the line but its compose has not pushed yet.
+    REQUIRE(f.cache.write_buffer_size() == 0);
+
+    std::vector<uint32_t> push_steps;
+    uint32_t drain_step = 0;
+    size_t depth_before = 0;
+    for (uint32_t step = 1; step <= 4 * WARP_SIZE; ++step) {
+        f.tick();
+        if (f.cache.write_buffer_size() != depth_before) {
+            depth_before = f.cache.write_buffer_size();
+            push_steps.push_back(step);
+        }
+        if (drain_step == 0 && f.cache.current_last_drain_event().valid) {
+            drain_step = step;
+        }
+        if (push_steps.size() == 2) break;
+    }
+
+    REQUIRE(push_steps.size() == 2);
+    REQUIRE(push_steps[0] == NARROW_BEATS - 1);            // fill compose's final beat
+    REQUIRE(push_steps[1] - push_steps[0] == NARROW_BEATS); // the drain's own grant
+    REQUIRE(drain_step == NARROW_BEATS);                    // drain grants after the compose
+    REQUIRE(f.cache.write_buffer_size() == 2);
+    REQUIRE(f.cache.pinned_line_count() == 0);              // pin clears with the last entry
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Claim 4 -- contended-regrant priority FILL > secondary drain > cmd.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Three requesters contend for the same regrant: a fill deferred while the
+// network was busy, a secondary chain head waiting to drain, and a staged
+// store-hit command. The fill takes the network; the drain takes the next
+// grant; the command takes the one after that. All three pairwise orderings
+// are exercised in one run.
+//
+// A single-requester test would pass against any arbitration order, so the
+// scenario forces all three to be simultaneously eligible on the regrant
+// cycle and asserts the two losers' wait counters advance on that same cycle.
+TEST_CASE("Cache line port: contended regrant goes FILL > secondary drain > cmd",
+          "[cache][line_port]") {
+    PortFixture f;
+    f.install_line(LINE_C, /*warp=*/3);   // resident line for the probe store
+
+    // Primary miss on line A (warp 0).
+    f.evaluate_phase();
+    f.gather_file.claim(0, 1, 0, 0, 0);
+    f.stage_load(LINE_A, 0, FULL_MASK, make_values(10));
+    f.commit_phase();
+
+    // Same-line secondary (warp 1) -- becomes the chain head once the primary
+    // fills.
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    f.gather_file.claim(1, 2, 0, 0, 0);
+    f.stage_load(LINE_A, 1, FULL_MASK, make_values(20));
+    f.commit_phase();
+
+    // Primary miss on line B (warp 2) two cycles behind A, so its response
+    // arrives while A's extraction still owns the network.
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    f.gather_file.claim(2, 3, 0, 0, 0);
+    f.stage_load(LINE_B, 2, FULL_MASK, make_values(30));
+    f.commit_phase();
+
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    f.commit_phase();
+
+    // Run with no command staged until line A's fill event is seen, so the
+    // probe store cannot perturb the setup.
+    uint32_t guard = 0;
+    while (!f.cache.current_last_fill_event().valid && guard++ < 64) {
+        f.tick();
+    }
+    REQUIRE(f.cache.current_last_fill_event().line_addr == LINE_A);
+
+    // From the cycle after A's fill, re-stage a store hit to line C every
+    // cycle (the coalescer's hold-and-retry) and record every cycle boundary.
+    std::vector<CycleObservation> log;
+    for (uint32_t step = 0; step < 4 * WARP_SIZE; ++step) {
+        f.evaluate_phase();
+        f.stage_store(LINE_C, /*warp=*/3);
+        f.commit_phase();
+        log.push_back(f.observe());
+    }
+
+    // Locate the three grants.
+    size_t idx_fill_b = log.size();
+    size_t idx_drain = log.size();
+    size_t idx_cmd = log.size();
+    for (size_t i = 0; i < log.size(); ++i) {
+        if (idx_fill_b == log.size() && log[i].fill_event && log[i].fill_line == LINE_B) {
+            idx_fill_b = i;
+        }
+        if (idx_drain == log.size() && log[i].drain_event) idx_drain = i;
+        if (idx_cmd == log.size() && log[i].cmd_ready) idx_cmd = i;
+    }
+    REQUIRE(idx_fill_b < log.size());
+    REQUIRE(idx_drain < log.size());
+    REQUIRE(idx_cmd < log.size());
+
+    // The fill really was held off by the busy network before it won -- a fill
+    // never preempts an operation already in flight.
+    REQUIRE(log[idx_fill_b].wait_fill > 0);
+
+    // FILL beats both other requesters on the contended cycle: on the cycle
+    // the fill lands, the drain and the command each register one more
+    // network-busy wait and neither makes progress.
+    REQUIRE(idx_fill_b > 0);
+    REQUIRE(log[idx_fill_b].wait_drain == log[idx_fill_b - 1].wait_drain + 1);
+    REQUIRE(log[idx_fill_b].wait_cmd == log[idx_fill_b - 1].wait_cmd + 1);
+    REQUIRE(log[idx_fill_b].secondary_drains == 0);
+    REQUIRE_FALSE(log[idx_fill_b].cmd_ready);
+
+    // The drain takes the next grant, exactly B cycles later, and the command
+    // still loses on that cycle.
+    REQUIRE(idx_drain == idx_fill_b + NARROW_BEATS);
+    REQUIRE(log[idx_drain].drain_warp == 1u);
+    REQUIRE(log[idx_drain].secondary_drains == 1);
+    REQUIRE_FALSE(log[idx_drain].cmd_ready);
+    REQUIRE(log[idx_drain].wait_cmd == log[idx_drain - 1].wait_cmd + 1);
+
+    // The command finally wins the grant after the drain's beats retire.
+    REQUIRE(idx_cmd == idx_drain + NARROW_BEATS);
+}
+
+// Stall-reason precedence: PORT_BUSY is the shallowest classification and must
+// never mask a queue-exhaustion or residency cause. A chain-pinned line and a
+// busy network coexist for the whole of a fill's occupancy; the deeper reason
+// must be the one reported.
+TEST_CASE("Cache line port: PORT_BUSY never masks a deeper stall reason",
+          "[cache][line_port]") {
+    SECTION("MSHR_FULL outranks PORT_BUSY") {
+        // One MSHR only, so a single outstanding miss exhausts the file while
+        // an unrelated hit extraction owns the network.
+        PortFixture f(NARROW_LANES, /*num_mshrs=*/1);
+        f.install_line(LINE_A, /*warp=*/0);
+
+        f.evaluate_phase();
+        f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+        f.stage_load(LINE_A, 1, FULL_MASK, make_values(1000));
+        f.commit_phase();
+
+        // Grant the network to the hit extraction.
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        // A miss crosses no lane/line boundary at accept time, so it is
+        // admitted while the network is busy and takes the only MSHR.
+        f.stage_load(LINE_B, /*warp=*/2, FULL_MASK, make_values(2000));
+        f.commit_phase();
+
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        REQUIRE(f.stats.load_misses >= 1);
+        f.commit_phase();
+
+        // Network still owes beats and the MSHR file is exhausted.
+        REQUIRE(f.cache.next_cmd_stall_reason() == CacheStallReason::MSHR_FULL);
+    }
+
+    SECTION("LINE_PINNED outranks PORT_BUSY") {
+        PortFixture f;
+        // Primary + secondary on line A: the fill pins the line for the whole
+        // of its own extraction and the drain that follows.
+        f.evaluate_phase();
+        f.gather_file.claim(0, 1, 0, 0, 0);
+        f.stage_load(LINE_A, 0, FULL_MASK, make_values(10));
+        f.commit_phase();
+
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.gather_file.claim(1, 2, 0, 0, 0);
+        f.stage_load(LINE_A, 1, FULL_MASK, make_values(20));
+        f.commit_phase();
+
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.commit_phase();
+
+        uint32_t guard = 0;
+        while (!f.cache.current_last_fill_event().valid && guard++ < 64) {
+            f.tick();
+        }
+        REQUIRE(f.cache.pinned_line_count() == 1);
+        // Mid-occupancy: both the pin and the beat countdown are live.
+        f.tick();
+        REQUIRE(f.cache.pinned_line_count() == 1);
+        REQUIRE(f.cache.next_cmd_stall_reason() == CacheStallReason::LINE_PINNED);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Claim 5 -- producer-side backpressure while the network is busy.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The coalescer's residual mask must advance only on an accepted command. With
+// a two-line load against resident lines, the network admits one line request
+// per B cycles; on the intervening cycles the residual is frozen and the
+// coalescer stays busy. If the residual advanced on a refused command, the
+// second line's lanes would clear without ever being serviced and the load
+// would retire with half its slots unfilled.
+TEST_CASE("Coalescing: residual mask freezes while the lane<->line network is busy",
+          "[coalescing][line_port]") {
+    CoalPortFixture f(NARROW_LANES);
+    const auto addrs = two_line_addresses();
+
+    // First pass installs both lines.
+    f.ldst.accept(make_load_dispatch(0, /*dest_reg=*/5, addrs), 1);
+    f.settle_ldst();
+    for (uint32_t i = 0; i < 8 * MEM_LATENCY + 8 * WARP_SIZE; ++i) {
+        f.tick();
+    }
+    REQUIRE(f.coal.is_idle());
+    REQUIRE(f.cache.is_idle());
+    const uint64_t waits_before = f.stats.line_port_wait_cmd_cycles;
+
+    // Second pass: both lines hit, so every line request is a lane<->line
+    // grant and the cadence is the network's alone.
+    f.ldst.accept(make_load_dispatch(0, /*dest_reg=*/6, addrs), 100);
+    f.settle_ldst();
+
+    std::vector<uint32_t> accept_cycles;
+    std::vector<uint32_t> residual_after;
+    uint32_t previous_residual = 0;
+    bool residual_moved_without_accept = false;
+    for (uint32_t step = 0; step < 6 * NARROW_BEATS; ++step) {
+        f.tick();
+        const bool ready = f.cache.next_cmd_ready();
+        const uint32_t residual = f.coal.residual_mask();
+        if (ready) accept_cycles.push_back(step);
+        // The residual may only shrink on a cycle the cache accepted, or grow
+        // on the cycle a fresh FIFO entry is popped (residual seeded from the
+        // active mask).
+        if (!ready && residual < previous_residual) residual_moved_without_accept = true;
+        previous_residual = residual;
+        residual_after.push_back(residual);
+    }
+
+    REQUIRE_FALSE(residual_moved_without_accept);
+    REQUIRE(accept_cycles.size() == 2);
+    REQUIRE(accept_cycles[1] - accept_cycles[0] == NARROW_BEATS);
+    // The refusals were the network's, not a queue's.
+    REQUIRE(f.stats.line_port_wait_cmd_cycles >= waits_before + (NARROW_BEATS - 1));
+    // Between the two accepts the residual held exactly the un-serviced half.
+    for (uint32_t step = accept_cycles[0]; step < accept_cycles[1]; ++step) {
+        REQUIRE(residual_after[step] == residual_after[accept_cycles[0]]);
+        REQUIRE(residual_after[step] != 0u);
+    }
+    // Both halves eventually landed -- the freeze was backpressure, not loss.
+    for (uint32_t i = 0; i < 4 * WARP_SIZE; ++i) f.tick();
+    REQUIRE(f.coal.residual_mask() == 0u);
+    REQUIRE(f.coal.is_idle());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Claim 7 -- deferred fills.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A fill that finds the network busy is held in the deferred-fill carrier and
+// retried every cycle, and no further memory response is consumed while it
+// waits. A deferral that dropped the response, or that kept draining the
+// response FIFO underneath, would reorder or lose a fill.
+TEST_CASE("Cache line port: a port-busy fill defers, retries, and consumes no new response",
+          "[cache][line_port]") {
+    PortFixture f;
+
+    // Three primary misses to distinct sets on consecutive cycles; their
+    // responses return in the same order.
+    const uint32_t lines[3] = {LINE_A, LINE_B, LINE_C};
+    for (uint32_t i = 0; i < 3; ++i) {
+        f.evaluate_phase();
+        f.gather_file.claim(i, static_cast<uint8_t>(i + 1), 0, 0, 0);
+        f.stage_load(lines[i], i, FULL_MASK, make_values(100 * (i + 1)));
+        f.commit_phase();
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.commit_phase();
+    }
+
+    std::vector<uint32_t> fill_order;
+    std::vector<uint32_t> fill_steps;
+    bool saw_backed_up_response_while_deferred = false;
+    uint32_t deferred_mshr = 0;
+    bool deferred_mshr_latched = false;
+    bool deferred_mshr_changed = false;
+
+    for (uint32_t step = 0; step < 8 * WARP_SIZE; ++step) {
+        f.tick();
+        if (f.cache.current_last_fill_event().valid) {
+            fill_order.push_back(f.cache.current_last_fill_event().line_addr);
+            fill_steps.push_back(step);
+        }
+        const auto& pending = f.cache.current_pending_fill();
+        if (pending.valid) {
+            // A held fill must keep its identity across every retry cycle.
+            if (!deferred_mshr_latched) {
+                deferred_mshr = pending.response.mshr_id;
+                deferred_mshr_latched = true;
+            } else if (pending.response.mshr_id != deferred_mshr) {
+                deferred_mshr_changed = true;
+            }
+            // The response behind the held one stays queued.
+            if (f.mem_responses.current_size() > 0) {
+                saw_backed_up_response_while_deferred = true;
+            }
+        } else {
+            deferred_mshr_latched = false;
+        }
+        if (fill_order.size() == 3) break;
+    }
+
+    REQUIRE(fill_order.size() == 3);
+    // Fills land in response order, one per full grant.
+    REQUIRE(fill_order[0] == LINE_A);
+    REQUIRE(fill_order[1] == LINE_B);
+    REQUIRE(fill_order[2] == LINE_C);
+    REQUIRE_FALSE(deferred_mshr_changed);
+    REQUIRE(saw_backed_up_response_while_deferred);
+    // Each fill takes a full grant, so back-to-back fills land exactly B
+    // cycles apart -- responses arriving faster than that are queued, never
+    // merged into a shorter crossing.
+    REQUIRE(fill_steps[1] - fill_steps[0] == NARROW_BEATS);
+    REQUIRE(fill_steps[2] - fill_steps[1] == NARROW_BEATS);
+    // The deferrals were charged per waiting cycle, not once per fill.
+    REQUIRE(f.stats.line_port_wait_fill_cycles > 2);
+}
+
+// A chain of secondaries drains in allocation order at one entry per B cycles,
+// and the pin clears with the last entry. Draining two entries in one grant,
+// or out of order, would break the §5.3.1 chain contract.
+TEST_CASE("Cache line port: a secondary chain drains in order, one entry per grant",
+          "[cache][line_port]") {
+    PortFixture f;
+
+    // Primary (warp 0) plus two secondaries (warps 1, 2) on line A.
+    for (uint32_t i = 0; i < 3; ++i) {
+        f.evaluate_phase();
+        f.gather_file.claim(i, static_cast<uint8_t>(i + 1), 0, 0, 0);
+        f.stage_load(LINE_A, i, FULL_MASK, make_values(100 * (i + 1)));
+        f.commit_phase();
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.commit_phase();
+    }
+    f.commit_phase();
+    REQUIRE(f.cache.secondary_mshr_count() == 2);
+
+    uint32_t guard = 0;
+    while (!f.cache.current_last_fill_event().valid && guard++ < 64) {
+        f.tick();
+    }
+    const uint32_t fill_step = guard;
+
+    std::vector<std::pair<uint32_t, uint32_t>> drains;   // (cycle offset, warp)
+    for (uint32_t step = 1; step <= 4 * WARP_SIZE; ++step) {
+        f.tick();
+        if (f.cache.current_last_drain_event().valid) {
+            drains.emplace_back(step, f.cache.current_last_drain_event().warp_id);
+        }
+        if (drains.size() == 2) break;
+    }
+    (void)fill_step;
+
+    REQUIRE(drains.size() == 2);
+    REQUIRE(drains[0].second == 1u);          // allocation order
+    REQUIRE(drains[1].second == 2u);
+    REQUIRE(drains[0].first == NARROW_BEATS); // after the fill's own grant
+    REQUIRE(drains[1].first - drains[0].first == NARROW_BEATS);
+    // The pin survives until the last secondary retires.
+    REQUIRE(f.cache.pinned_line_count() == 0);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// One beat per operation -- the degenerate configuration.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// At one beat per operation the network is not an exclusive resource: the
+// gather and scatter directions each complete the cycle they are granted, so a
+// load fill and a store compose still coincide in one cycle, and PORT_BUSY is
+// unreachable. Widening the exclusivity to the default would be a silent
+// timing regression on every existing workload.
+TEST_CASE("Cache line port: one beat per operation keeps fill and store compose concurrent",
+          "[cache][line_port]") {
+    // Runs a load fill for line A while re-staging a store hit to line C, and
+    // reports whether the store was accepted on the fill's own cycle.
+    auto fill_cycle_store_accepted = [](uint32_t beat_lanes) {
+        PortFixture f(beat_lanes);
+        f.install_line(LINE_C, /*warp=*/3);
+
+        f.evaluate_phase();
+        f.gather_file.claim(0, 1, 0, 0, 0);
+        f.stage_load(LINE_A, 0, FULL_MASK, make_values(500));
+        f.commit_phase();
+
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.stage_store(LINE_C, /*warp=*/3);
+        f.commit_phase();
+
+        bool accepted_on_fill_cycle = false;
+        bool saw_fill = false;
+        for (uint32_t step = 0; step < 4 * WARP_SIZE && !saw_fill; ++step) {
+            f.evaluate_phase();
+            const bool ready = f.cache.next_cmd_ready();
+            f.stage_store(LINE_C, /*warp=*/3);
+            f.commit_phase();
+            if (f.cache.current_last_fill_event().valid &&
+                f.cache.current_last_fill_event().line_addr == LINE_A) {
+                saw_fill = true;
+                accepted_on_fill_cycle = ready;
+            }
+        }
+        REQUIRE(saw_fill);
+        return accepted_on_fill_cycle;
+    };
+
+    REQUIRE(fill_cycle_store_accepted(WIDE_LANES));
+    // The same pairing is exclusive once the network is genuinely shared.
+    REQUIRE_FALSE(fill_cycle_store_accepted(NARROW_LANES));
+}
+
+// PORT_BUSY is structurally unreachable at one beat per operation, and none of
+// the three wait counters can move. This is the degenerate-config anchor: any
+// future change that lets the beat countdown arm at the default would trip it.
+TEST_CASE("Cache line port: one beat per operation never reports PORT_BUSY",
+          "[cache][line_port]") {
+    PortFixture f(WIDE_LANES);
+    f.install_line(LINE_A, /*warp=*/0);
+    f.install_line(LINE_B, /*warp=*/1);
+
+    // A mixed stream: store hits, load hits, and a miss, with the stall reason
+    // sampled at every cycle boundary.
+    for (uint32_t step = 0; step < 6 * WARP_SIZE; ++step) {
+        f.evaluate_phase();
+        if (step % 4 == 0) {
+            f.stage_store(LINE_A, /*warp=*/0);
+        } else if (step % 4 == 2 && !f.gather_file.buffer(2).busy) {
+            f.gather_file.claim(2, /*dest_reg=*/6, 0, 0, 0);
+            f.stage_load(LINE_B, 2, FULL_MASK, make_values(step));
+        }
+        f.commit_phase();
+        REQUIRE(f.cache.next_cmd_stall_reason() != CacheStallReason::PORT_BUSY);
+    }
+
+    REQUIRE(f.stats.line_port_wait_fill_cycles == 0);
+    REQUIRE(f.stats.line_port_wait_drain_cycles == 0);
+    REQUIRE(f.stats.line_port_wait_cmd_cycles == 0);
+    // At one beat per operation the busy counter counts operations, and the
+    // network is never occupied at a cycle boundary.
+    REQUIRE(f.stats.line_port_busy_cycles > 0);
+    REQUIRE(f.cache.next_cmd_stall_reason() != CacheStallReason::PORT_BUSY);
+}
+
+// The busy counter is beats, not operations, once the network is narrow: one
+// hit extraction charges exactly B, and nothing charges on an idle cycle.
+TEST_CASE("Cache line port: line_port_busy_cycles charges exactly B beats per operation",
+          "[cache][line_port]") {
+    PortFixture f;
+    f.install_line(LINE_A, /*warp=*/0);
+
+    const uint64_t idle_baseline = f.stats.line_port_busy_cycles;
+    for (uint32_t i = 0; i < 8; ++i) f.tick();
+    REQUIRE(f.stats.line_port_busy_cycles == idle_baseline);   // idle cycles are free
+
+    f.evaluate_phase();
+    f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+    f.stage_load(LINE_A, 1, FULL_MASK, make_values(4242));
+    f.commit_phase();
+
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    f.commit_phase();
+    for (uint32_t beat = 1; beat < NARROW_BEATS; ++beat) {
+        // An operation still owing beats is live work whose effect has not
+        // landed: reporting the cache idle here would let a run terminate with
+        // an extraction in flight.
+        REQUIRE_FALSE(f.cache.is_idle());
+        f.tick();
+    }
+    REQUIRE(f.stats.line_port_busy_cycles == idle_baseline + NARROW_BEATS);
+    REQUIRE(f.cache.is_idle());
+
+    // The network goes idle again and stops charging.
+    for (uint32_t i = 0; i < 8; ++i) f.tick();
+    REQUIRE(f.stats.line_port_busy_cycles == idle_baseline + NARROW_BEATS);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Observability surface.
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+std::string slurp(const std::string& path) {
+    std::ifstream in(path);
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+}
+
+struct LinePortArmResult {
+    bool saw_line_port_rest = false;
+    uint64_t busy = 0;
+    uint64_t wait_fill = 0;
+    uint64_t wait_drain = 0;
+    uint64_t wait_cmd = 0;
+    std::string trace;
+};
+
+// Run a short warp-parallel load stream end to end at `beat_lanes` and report
+// what the observability surface saw.
+LinePortArmResult run_line_port_arm(uint32_t beat_lanes, const std::string& trace_path) {
+    SimConfig config;
+    config.num_warps = 4;
+    config.start_pc = 0;
+    config.instruction_buffer_depth = 2;
+    config.external_memory_latency_cycles = 10;
+    config.line_port_beat_lanes = beat_lanes;
+    config.kernel_args[0] = 0x1000;
+
+    FunctionalModel model(config);
+    for (uint32_t i = 0; i < 8; ++i) {
+        model.memory().write32(0x1000 + 4 * i, 0xA0 + i);
+    }
+    // Six uniform loads per warp, all aliasing one 128-byte line: after the
+    // first miss every request is a hit extraction, so the only thing that can
+    // hold a warp back at the cache is the lane<->line network.
+    const std::vector<uint32_t> program = {
+        LW(5, 1, 0), LW(6, 1, 4),  LW(7, 1, 8),
+        LW(8, 1, 12), LW(9, 1, 16), LW(10, 1, 20),
+        ECALL()
+    };
+    for (size_t i = 0; i < program.size(); ++i) {
+        model.instruction_memory().write(static_cast<uint32_t>(i), program[i]);
+    }
+    model.init_kernel(config);
+
+    std::remove(trace_path.c_str());
+    LinePortArmResult result;
+    Stats stats;
+    TimingTraceOptions trace_options;
+    trace_options.output_path = trace_path;
+    {
+        TimingModel timing(config, model, stats, trace_options);
+        for (uint32_t i = 0; i < 4000 && timing.tick(); ++i) {
+            const auto& snapshot = timing.current_cycle_snapshot();
+            if (!snapshot.has_value()) continue;
+            for (uint32_t w = 0; w < config.num_warps; ++w) {
+                if (snapshot->warps[w].state == WarpTraceState::AT_REST &&
+                    snapshot->warps[w].rest_reason == WarpRestReason::WAIT_L1_LINE_PORT) {
+                    result.saw_line_port_rest = true;
+                }
+            }
+        }
+    }
+    result.busy = stats.line_port_busy_cycles;
+    result.wait_fill = stats.line_port_wait_fill_cycles;
+    result.wait_drain = stats.line_port_wait_drain_cycles;
+    result.wait_cmd = stats.line_port_wait_cmd_cycles;
+    result.trace = slurp(trace_path);
+    std::remove(trace_path.c_str());
+    return result;
+}
+
+} // namespace
+
+// The PORT_BUSY classification has to survive the whole chain: cache stall
+// reason -> WarpRestReason -> the rendered slice name in the emitted trace, and
+// the coalescer slice's stall_reason argument. A counter that moved without the
+// trace surface following it would leave an operator unable to attribute the
+// stall.
+TEST_CASE("Cache line port: a busy network surfaces as WAIT_L1_LINE_PORT end to end",
+          "[integration][line_port]") {
+    const auto narrow = run_line_port_arm(NARROW_LANES, "/tmp/gpu_line_port_trace_narrow.json");
+    const auto wide = run_line_port_arm(WIDE_LANES, "/tmp/gpu_line_port_trace_wide.json");
+
+    // Narrow network: commands are refused for network occupancy, the warp is
+    // classified accordingly, and both renderings appear in the trace.
+    REQUIRE(narrow.wait_cmd > 0);
+    REQUIRE(narrow.busy > 0);
+    REQUIRE(narrow.saw_line_port_rest);
+    REQUIRE_FALSE(narrow.trace.empty());
+    REQUIRE(narrow.trace.find("wait_l1_line_port") != std::string::npos);
+    REQUIRE(narrow.trace.find("line_port_busy") != std::string::npos);
+
+    // One beat per operation: the classification is structurally unreachable
+    // and none of the wait counters can move.
+    REQUIRE(wide.wait_cmd == 0);
+    REQUIRE(wide.wait_fill == 0);
+    REQUIRE(wide.wait_drain == 0);
+    REQUIRE_FALSE(wide.saw_line_port_rest);
+    REQUIRE(wide.trace.find("wait_l1_line_port") == std::string::npos);
+    // The busy counter still counts the operations themselves.
+    REQUIRE(wide.busy > 0);
+}

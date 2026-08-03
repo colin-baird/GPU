@@ -138,6 +138,10 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Write-ack pin stall cycles:" << write_ack_pin_stall_cycles << "\n";
     out << "Write throttle stall cycles:" << write_throttle_stall_cycles << "\n";
     out << "Write buffer port conflict cycles:" << write_buffer_port_conflict_cycles << "\n";
+    out << "Line port busy cycles:     " << line_port_busy_cycles << "\n";
+    out << "Line port wait (fill):     " << line_port_wait_fill_cycles << "\n";
+    out << "Line port wait (drain):    " << line_port_wait_drain_cycles << "\n";
+    out << "Line port wait (cmd):      " << line_port_wait_cmd_cycles << "\n";
     if (total_loads_completed > 0) {
         out << "Avg load latency:          " << std::fixed << std::setprecision(1)
             << static_cast<double>(total_load_latency) / static_cast<double>(total_loads_completed)
@@ -348,6 +352,10 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"write_ack_pin_stall_cycles\": " << write_ack_pin_stall_cycles << ",\n";
     out << "  \"write_throttle_stall_cycles\": " << write_throttle_stall_cycles << ",\n";
     out << "  \"write_buffer_port_conflict_cycles\": " << write_buffer_port_conflict_cycles << ",\n";
+    out << "  \"line_port_busy_cycles\": " << line_port_busy_cycles << ",\n";
+    out << "  \"line_port_wait_fill_cycles\": " << line_port_wait_fill_cycles << ",\n";
+    out << "  \"line_port_wait_drain_cycles\": " << line_port_wait_drain_cycles << ",\n";
+    out << "  \"line_port_wait_cmd_cycles\": " << line_port_wait_cmd_cycles << ",\n";
 
     // Shared memory
     out << "  \"shared_mem_loads\": " << shared_mem_loads << ",\n";

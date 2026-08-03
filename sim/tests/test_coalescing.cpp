@@ -5,6 +5,7 @@
 #include "gpu_sim/timing/load_gather_buffer.h"
 #include "gpu_sim/timing/memory_interface.h"
 #include "gpu_sim/stats.h"
+#include "ldst_dispatch_helpers.h"
 
 using namespace gpu_sim;
 
@@ -18,68 +19,9 @@ constexpr uint32_t MAX_OUTSTANDING_WRITES = 64;
 constexpr uint32_t NUM_WARPS = 4;
 constexpr uint32_t MEM_LATENCY = 4;
 
-// Build a DispatchInput for a load instruction with given per-lane addresses.
-// `active_mask` (spec §2.6) defaults to all-ones (uniform / non-divergent);
-// callers testing the masked residual seed pass an explicit partial mask.
-DispatchInput make_load_dispatch(uint32_t warp_id, uint8_t dest_reg,
-                                 const std::array<uint32_t, WARP_SIZE>& addrs,
-                                 uint32_t active_mask = 0xFFFFFFFFu) {
-    DispatchInput input;
-    input.warp_id = warp_id;
-    input.pc = 0;
-    input.decoded.type = InstructionType::LOAD;
-    input.decoded.target_unit = ExecUnit::LDST;
-    input.decoded.has_rd = true;
-    input.decoded.rd = dest_reg;
-    input.decoded.mem_op = MemOp::LW;
-    input.trace.warp_id = warp_id;
-    input.trace.is_load = true;
-    input.trace.is_store = false;
-    input.trace.mem_addresses = addrs;
-    input.trace.active_mask = active_mask;
-    input.trace.decoded.rd = dest_reg;
-    input.trace.decoded.has_rd = true;
-    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
-        input.trace.results[i] = 100 + i;
-        input.trace.mem_size[i] = 4;
-    }
-    return input;
-}
-
-// Build a DispatchInput for a store with given per-lane addresses.
-// `active_mask` defaults to all-ones; see make_load_dispatch() above.
-DispatchInput make_store_dispatch(uint32_t warp_id,
-                                  const std::array<uint32_t, WARP_SIZE>& addrs,
-                                  uint32_t active_mask = 0xFFFFFFFFu) {
-    DispatchInput input;
-    input.warp_id = warp_id;
-    input.pc = 0;
-    input.decoded.type = InstructionType::STORE;
-    input.decoded.target_unit = ExecUnit::LDST;
-    input.decoded.mem_op = MemOp::SW;
-    input.trace.warp_id = warp_id;
-    input.trace.is_load = false;
-    input.trace.is_store = true;
-    input.trace.mem_addresses = addrs;
-    input.trace.active_mask = active_mask;
-    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
-        input.trace.mem_size[i] = 4;
-        input.trace.store_data[i] = i;
-    }
-    return input;
-}
-
-// Bring the ldst unit to the state where its FIFO has a pending entry.
-// Commit the cross-stage addr-gen FIFO each cycle so the staged push actually
-// lands in the committed deque (LdStUnit::commit does not mutate the FIFO
-// directly).
-void settle_ldst(LdStUnit& ldst, RegFifo<AddrGenFIFOEntry>& addr_gen_fifo) {
-    for (uint32_t i = 0; i < 16 && ldst.current_fifo_empty(); ++i) {
-        ldst.evaluate();
-        ldst.commit();
-        addr_gen_fifo.commit();
-    }
-}
+// The DispatchInput builders (make_load_dispatch / make_store_dispatch) and
+// the settle_ldst address-generation walk live in ldst_dispatch_helpers.h,
+// shared with test_line_port_beats.cpp.
 
 struct CoalFixture {
     Stats stats;

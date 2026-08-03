@@ -63,6 +63,10 @@ enum class WarpRestReason : uint8_t {
     WAIT_ROUND_ROBIN,
     WAIT_L1_MSHR,
     WAIT_L1_WRITE_BUFFER,
+    // L1 shared lane<->line network (spec sec 5.3.1 Port model): the warp's
+    // command cannot cross the lane/line boundary this cycle because the
+    // network is still serving an earlier extraction or compose.
+    WAIT_L1_LINE_PORT,
     WAIT_MEMORY_RESPONSE,
     WAIT_WRITEBACK,
     WAIT_BARRIER,
