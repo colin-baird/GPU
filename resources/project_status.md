@@ -286,8 +286,19 @@ and the **FIFO-admission +1** (head poppable at push+2 — the sidecar's ready b
 most likely to vanish outright, since the detector is drawn to migrate into the AGEN stage at
 LD/ST bring-up). The post-P14 sim realignment folds the survivors into one charge model.
 
-Resource outlook: cluster is 38% of the device's ALMs with ~15–20k (geometry-order) still owed by
-the SIMT side — ALM is the second-tightest resource after DSP. Named recovery levers if needed:
+Resource outlook (updated 2026-08-02 from the P12 composed fit): the tensor + scratchpad
+composition measures **23,226 ALM = 55.4% of the device**, with the entire SIMT side
+(fetch/decode, scheduler/scoreboard, GPRF operand collection, ALU/mul/div/SFU lanes, LD/ST +
+L1, copy engine, host interface) still owed at ~15–20K geometry-order against the remaining
+18,684 — i.e. **91–103% on paper, feasible only at the optimistic end and only with the
+narrowing discipline as a standing SIMT design rule**: no full-width lane↔bank crossbars
+(the P11 lesson — the L1 coalescer and operand collect are the danger shapes at ~11K ALUT
+per crossbar direction), phased 16-wide service wherever an existing multi-cycle cadence
+hides it (the AGEN pattern), and LD/ST designed to the 16-bank geometry from day one. The
+scratchpad precedent cuts both ways: its geometry estimate ran ~50% light at first fit, and
+the narrowing then beat that fit by 25%. Registers are not binding (51.5K of ~167K).
+ALM is the second-tightest resource after DSP, and integration-phase fit effort /
+floorplanning is mandatory at the projected ≥88% utilization. Named recovery levers if needed:
 MLAB staging buffers (kills the read AND-OR muxes, needs a wrapper), RAM-backed de-skew
 (measured 15 M10K when Quartus once did it uninvited), and — for the scratchpad's accepted load
 +1 rather than for area — **back-to-back pops**: a second in-flight scratchpad access so a
