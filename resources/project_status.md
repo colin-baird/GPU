@@ -270,7 +270,7 @@ integration-phase fit-effort work by user decision** (the violators are intercon
 fan-out families — a zero-logic-level PE→PE hop paying 7.8 ns of interconnect, the stall CE
 broadcast — with the worst logic-bearing path the §2.2 key replicas at −0.695, shallow);
 **P12 harvested 2026-08-02: 85 M10K / 112 DSP exact, 23,226 ALM composed (762 below the
-standalone sum), fitter Successful, timing informational (−2.834) per the same deferral.
+standalone sum), fitter Successful, timing informational (−2.834 ≈ 105 MHz as fit) per the same deferral — violators: an intra-PE DSP placement hop (−2.613, the P10 class) and the cross-unit grant round trip (−2.564: `fill_active_q` → acquire wire → pop gate → FIFO enables, the first genuinely composed family; floorplan proximity or a registered grant handoff are the eventual options if it leads at full-SM closure).
 The 85 is a packing finding, re-pinned: composition lands the 128×48 command queue in ONE
 M10K (ports unchanged) — the TMEM 64→52 mechanism class. The narrowed-geometry fit campaign
 is COMPLETE**; the settle-first window's remaining condition is the one-time sim
