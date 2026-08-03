@@ -25,29 +25,49 @@ full `TWAIT` (array drains each round) — acceptable, but strictly worse than
 necessary.
 
 With a single steering warp both completion facts are per-warp counter facts
-and the cycle dissolves. Steady-state steering round loop (per round r):
+and the cycle collapses to a single residual cost. Steady-state steering
+round loop (per round r):
 
 ```
-gpu_twait_group(BATCH)   -- batch r-1 retired; batch r still queued
-                            (array never empties)
+gpu_twait()              -- FULL drain: batch r-1 retired. The array empties
+                            here; see below for why that idle is the
+                            arithmetically required residual, not a cost.
 enqueue staging r+1      -- overwrites the parity batch r-1 read: WAR-safe by
-                            the twait above, and the engine is still fetching
-                            staging r, so its queue never empties either
-gpu_cp_wait_group(D)     -- staging r landed (only r+1's D descriptors remain)
-issue batch r            -- reads round r's parity
+                            the full twait above, and the engine is still
+                            fetching staging r, so its queue never empties
+gpu_cp_wait_group(D)     -- staging r landed (only r+1's D descriptors remain;
+                            in-order descriptor completion makes the
+                            threshold exact)
+issue batch r            -- reads round r's parity; array restarts
 ```
 
-- **WAR:** staging r+1 writes the B parity last read by batch r-1 (B flips per
-  round), globally retired by the warp's own `twait_group` — per-warp FIFO
-  retirement order, the same argument the existing wspec header makes. The A
-  parity flips per super-strip (2 rounds) and has an extra round of slack.
+- **WAR:** staging r+1 writes the B parity last read by batch r-1 (B flips
+  per round). A threshold-form `twait_group` CANNOT prove r-1 retired at this
+  point — batch r is not issued until the bottom of the iteration, so r-1 is
+  the newest outstanding batch and a nonzero threshold leaves it in flight.
+  (This is the same off-by-one that sank the barriered sketch in avocet; the
+  first draft of this doc repeated it.) The only sufficient wait is the full
+  `gpu_twait()`. The A parity (flips per 2 rounds) needs batch r-1 retired at
+  its staging point too — same wait covers it.
 - **RAW:** the warp's own `gpu_cp_wait_group` proves staging r landed before
   any batch-r TMMA is issued. No barrier promotion is needed anywhere in the
   round loop: one issuer, so per-warp facts are global facts.
 - **Engine continuity:** at the enqueue of staging r+1 the engine is still
   working on staging r (the fetch is the bottleneck: 19.54 B/cyc demanded vs
-  17.1 supplied), so its descriptor queue never drains. Both engines full,
+  17.1 supplied), so its descriptor queue never drains. Engine ~100% busy,
   two parities, zero round-loop barriers.
+- **The per-round array drain is the required residual, not a regression.**
+  Fetch per round exceeds array time per round (ratio = the 87.5% occupancy
+  ceiling), so the array must idle that margin somewhere regardless of loop
+  shape. In steady state batch r-1 retires BEFORE staging r lands (array time
+  < fetch time), so the `gpu_twait()` releases early and the bubble is the
+  fetch/array margin plus the steering warp's short serial window (stage
+  enqueue + issue), not an extra serialization. The user has explicitly
+  accepted per-round array drain for this shape. What two parities can NEVER
+  support — with or without barriers — is two rounds of staging in flight
+  beyond the executing round (staging r+2 targets the parity batch r is
+  reading); depth beyond this loop requires a third parity and is out of
+  scope.
 - **`gpu_cp_wait_group` thresholds:** single issuer ⇒ D is the whole round's
   descriptor count — a compile-time literal per round flavor (B-only round:
   4; B+A super-strip round: 4 + m_bands = 5 at the 16-row tile), satisfying
