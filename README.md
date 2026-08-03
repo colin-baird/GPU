@@ -53,7 +53,7 @@ kernel_cc/                  CUDA-flavored C/C++ kernel frontend (compiles to RIS
   include/gpu.h               Intrinsics: identity CSRs, CUDA aliases, tensor-core/shared-mem/barrier
   runtime/                    crt0.S (arg capture + per-lane stack), gpu_kernel.ld.in (linker template)
   cmake/                      AddGpuKernel.cmake (add_gpu_kernel() helper)
-  examples/                   Worked C kernels (gemv, matmul_legacy + matmul_gemm + mm_common.h, gemv_ragged, fused_linear_activation,
+  examples/                   Worked C kernels (gemv, matmul_legacy + matmul_gemm + matmul_narrow + mm_common.h, gemv_ragged, fused_linear_activation,
                               softmax_row, embedding_gather, layernorm_lite, mlp_forward, layernorm_full,
                               softmax_causal, attention_head, requant_epilog, resid_add16)
 

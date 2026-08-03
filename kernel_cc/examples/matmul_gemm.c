@@ -187,20 +187,6 @@ GPU_NOINLINE void mm_ws_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
     gpu_cp_async(g + 3u * g_step, d + 3u * MM_A_GROUP_STRIDE);
 }
 
-/* Steering-warp B staging: all four TILE descriptors of one round (one per
- * 16-k-row group, 2,048 B apart), L = N_t = 128. NOINLINE + unrolled for the
- * same reasons as mm_ws_stage_a. */
-GPU_NOINLINE void mm_ws_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
-                                uint32_t kb, uint32_t dst) {
-    const uint32_t g_step = n << 4;                 /* 16 k-rows */
-    gpu_cp_shape(n, MM_TILE_R16 | MM_WS_TILE_N);
-    const uint32_t g = b_base + kb * n + n_col;
-    gpu_cp_async(g, dst);
-    gpu_cp_async(g + g_step, dst + 2048u);
-    gpu_cp_async(g + 2u * g_step, dst + 4096u);
-    gpu_cp_async(g + 3u * g_step, dst + 6144u);
-}
-
 /* Round-0 operands of the SM tile at (m_row, n_col): super-strip 0 and the
  * round-0 B strips. Shared by tile 0's cold prologue and every later tile's
  * last-round cross-tile stage, exactly as mm_stage_round0 is in the
@@ -210,7 +196,7 @@ GPU_INLINE void mm_ws_stage_round0(uint32_t a_base, uint32_t b_base,
                                    uint32_t n, uint32_t k,
                                    uint32_t a_dst, uint32_t b_dst) {
     mm_ws_stage_a(a_base, m_row, k, 0u, a_dst);
-    mm_ws_stage_b(b_base, n_col, n, 0u, b_dst);
+    mm_stage_b_single(b_base, n_col, n, 0u, b_dst);
 }
 
 /* Zero one 32-row sub-tile at the currently latched base. NOINLINE so the 32
@@ -385,7 +371,7 @@ GPU_NOINLINE void mm_ws_steer(uint32_t a_base, uint32_t b_base,
                  * tile used, and that tile ended on a full gpu_twait(). */
                 gpu_twait_group(MM_WS_ROUND_OPS);
                 if (kb + 64u < k) {
-                    mm_ws_stage_b(b_base, n_col, n, kb + 64u,
+                    mm_stage_b_single(b_base, n_col, n, kb + 64u,
                                   16384u + ((b_off & 8192u) ^
                                             (((kb + 64u) & 64u) << 7)));
                     if ((kb & 64u) == 0u) {

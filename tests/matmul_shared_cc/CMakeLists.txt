@@ -165,6 +165,32 @@ if(TARGET matmul_shared_wspec_cc_kernel)
         --m=128 --n=256 --k=64)
 endif()
 
+# NARROW warp-specialized variant: the same role split at a 16x128 SM tile.
+# Warp 0 steers the whole tile -- all copy-engine descriptors, all TMEMZ/TMMA in
+# A-tile-major order, all CPWAIT/TWAIT -- while warps 1..3 drain the PREVIOUS
+# TMEM parity's raw int32 epilog inside the array's compute window, synchronized
+# by one all-warp BARRIER per SM tile. Requires num_warps == 4 (--narrow
+# enforces M % 16 == 0, N % 128 == 0, K % 64 == 0). Its C bytes must be
+# bit-identical to the data-parallel MM_MT16 build's on every shape.
+add_gpu_kernel(matmul_narrow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_narrow.c
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+if(TARGET matmul_narrow_cc_kernel)
+    add_dependencies(matmul_shared_cc_bench matmul_narrow_cc_kernel)
+    # The ragged K%128==64 tail across 4 SM tiles, an ODD tile count (the
+    # barrier-count-invariant canary: a deadlock from mismatched arrivals shows
+    # up as a max-cycles timeout), and a decode-shaped single-M-tile run.
+    add_test(NAME matmul_narrow_w4_ragged COMMAND matmul_shared_cc_bench --narrow
+        --kernel-elf=${matmul_narrow_cc_kernel_ELF} --num-warps=4
+        --m=32 --n=256 --k=192)
+    add_test(NAME matmul_narrow_w4_odd_tiles COMMAND matmul_shared_cc_bench --narrow
+        --kernel-elf=${matmul_narrow_cc_kernel_ELF} --num-warps=4
+        --m=48 --n=128 --k=128)
+    add_test(NAME matmul_narrow_w4_decode COMMAND matmul_shared_cc_bench --narrow
+        --kernel-elf=${matmul_narrow_cc_kernel_ELF} --num-warps=4
+        --m=16 --n=2304 --k=768)
+endif()
+
 # Engine-staged default build: the same warp-count / ragged-tail coverage the
 # oracle variant gets, so the two are compared on identical shapes.
 add_test(NAME matmul_shared_cc_w4_ragged COMMAND matmul_shared_cc_bench

@@ -109,6 +109,12 @@ struct Options {
     // warps, so num_warps must be 8 and the tile rule collapses to M % 64 == 0,
     // N % 128 == 0 (which is what the grid rule already yields at 8 warps).
     bool wspec = false;
+    // --narrow: kernel built from matmul_narrow.c (the warp-specialized NARROW-M
+    // shape: warp 0 steers a fixed 16x128 SM tile, warps 1..3 drain the previous
+    // TMEM parity). The warps form no output grid, so the M rule is the relaxed
+    // 16-row one --mt16 already expresses; the role split needs exactly
+    // 1 steering + 3 fleet warps, so num_warps must be 4.
+    bool narrow = false;
     Shape shape;
 };
 
@@ -123,15 +129,17 @@ void print_usage(const char* argv0) {
               << " [--num-warps=<1-" << MAX_WARPS << ">] [--memory-latency=<cycles>] [--max-cycles=<N>]\n"
               << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file.ini>]\n"
               << "         [--m=<rows>] [--n=<cols>] [--k=<reduction>] [--kernel-elf=<path>]\n"
-              << "         [--mt16] [--wspec] [--copy-engine-inflight=<N>]\n";
+              << "         [--mt16] [--wspec] [--narrow] [--copy-engine-inflight=<N>]\n";
     std::cerr << "Defaults: --num-warps=" << MAX_WARPS
               << " --memory-latency=" << SimConfig{}.external_memory_latency_cycles << " --max-cycles=5000000 --memory-backend=fixed\n";
     std::cerr << "Constraints: num_warps in {1,2,3,4,8}; M % (32*m_bands) == 0, "
                  "N % (32*n_blocks) == 0, K % " << kKStrip << " == 0\n"
               << "  (n_blocks = min(num_warps,4), m_bands = num_warps/n_blocks; "
                  "at 8 warps: M % 64, N % 128).\n"
-              << "  --wspec (MM_WARP_SPEC kernel): num_warps == 8, fixed 64x128 SM tile "
-                 "(M % 64 == 0, N % 128 == 0).\n";
+              << "  --wspec (matmul_gemm.c kernel): num_warps == 8, fixed 64x128 SM tile "
+                 "(M % 64 == 0, N % 128 == 0).\n"
+              << "  --narrow (matmul_narrow.c kernel): num_warps == 4, fixed 16x128 SM tile "
+                 "(M % 16 == 0, N % 128 == 0).\n";
 }
 
 uint32_t parse_u32(const std::string& value, const std::string& name) {
@@ -216,6 +224,10 @@ Options parse_options(int argc, char* argv[]) {
             options.wspec = true;
             continue;
         }
+        if (arg == "--narrow") {
+            options.narrow = true;
+            continue;
+        }
         throw std::invalid_argument("unknown argument: " + arg);
     }
 
@@ -235,15 +247,19 @@ Options parse_options(int argc, char* argv[]) {
     }
     // SM tile M = 32*m_bands (16*m_bands for an MM_MT16 kernel build, whose
     // per-warp sub-tile is 16 rows; its hot staging paths need num_warps >= 4).
-    const uint32_t sub_m = options.mt16 ? kSubTile / 2 : kSubTile;
+    // --narrow reuses the same relaxed 16-row M rule: its fixed 16x128 SM tile
+    // is exactly what the grid rule yields at 4 warps with a 16-row sub-tile
+    // (m_bands 1, n_blocks 4).
+    const uint32_t sub_m = (options.mt16 || options.narrow) ? kSubTile / 2 : kSubTile;
     const uint32_t tile_m = sub_m * m_bands;
     const uint32_t tile_n = kSubTile * n_blocks;  // SM tile N = 32*n_blocks
     if (options.mt16 && options.num_warps < 4u) {
         throw std::invalid_argument("--mt16 requires --num-warps >= 4");
     }
-    if (options.wspec && options.mt16) {
+    if ((options.wspec ? 1 : 0) + (options.mt16 ? 1 : 0) +
+            (options.narrow ? 1 : 0) > 1) {
         throw std::invalid_argument(
-            "--wspec and --mt16 are mutually exclusive execution shapes");
+            "--wspec, --mt16 and --narrow are mutually exclusive execution shapes");
     }
     // MM_WARP_SPEC needs exactly one steering warp plus a seven-warp epilog
     // fleet. Its SM tile is the fixed 64x128, which the grid rule below already
@@ -253,6 +269,11 @@ Options parse_options(int argc, char* argv[]) {
         throw std::invalid_argument(
             "--wspec requires --num-warps=8 (1 steering warp + 7 epilog-fleet "
             "warps); the SM tile is a fixed 64x128");
+    }
+    if (options.narrow && options.num_warps != 4u) {
+        throw std::invalid_argument(
+            "--narrow requires --num-warps=4 (1 steering warp + 3 epilog-fleet "
+            "warps); the SM tile is a fixed 16x128");
     }
     if (options.shape.m % tile_m != 0u) {
         throw std::invalid_argument(

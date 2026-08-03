@@ -4,9 +4,11 @@
  * accumulate, via the weight-stationary 16x16 systolic array (TMMA); see spec
  * 9.1 and resources/kernel_cc_programming_model.md for the full rationale.
  *
- * Two execution shapes include this header: the warp-specialized kernel in
- * matmul_gemm.c and the barriered data-parallel kernel in matmul_legacy.c.
- * What lives here is what both shapes share — the SMEM map and its parity /
+ * Three execution shapes include this header: the warp-specialized
+ * matrix-matrix kernel in matmul_gemm.c (64x128 SM tile, 8 warps), the
+ * warp-specialized narrow-M kernel in matmul_narrow.c (16x128 SM tile, 4
+ * warps), and the barriered data-parallel kernel in matmul_legacy.c.
+ * What lives here is what those shapes share — the SMEM map and its parity /
  * continuity algebra, the copy-engine staging descriptor builders (and their
  * SIMT-staging oracle), the TMEM accumulator base-switch machinery, and the
  * writeback epilog bodies (raw int32 and the fused requant/GELU/residual
@@ -144,11 +146,14 @@
  * The remaining macros name an execution shape or a variant of one. Each is
  * owned by exactly one kernel file, and this header branches on them only
  * where a contract the two shapes share genuinely differs.
- * MM_MT16 (matmul_legacy.c) halves the per-warp sub-tile to 16(M)x32(N) (one
- * M-row-group): the SM tile becomes 16*m_bands x 128, M % (16*m_bands) == 0,
- * hot staging paths require num_warps >= 4 (host contract). Used for narrow-M
- * shapes (the last-token-only lm_head) where 64-row padding wastes the tensor
- * array.
+ * MM_MT16 selects the NARROW-M GEOMETRY: a 16-row accumulator granule
+ * (MM_PAR_ROWS), a single-M-row-group A staging layout, and a 16-row epilog
+ * body. Used for narrow-M shapes (the last-token-only lm_head) where 64-row
+ * padding wastes the tensor array. In matmul_legacy.c it halves the per-warp
+ * sub-tile to 16(M)x32(N), so the SM tile becomes 16*m_bands x 128,
+ * M % (16*m_bands) == 0, and the hot staging paths require num_warps >= 4
+ * (host contract). matmul_narrow.c sets it together with MM_WARP_SPEC to give
+ * the role-split shape that same 16x128 SM tile.
  * MM_SIMT_STAGE=1 (matmul_legacy.c) restores the pre-copy-engine cooperative
  * load+gpu_shst staging (the A/B correctness oracle; see the SIMT-STAGING
  * TOGGLE note above). It composes with every MM_FUSE mode and with MM_MT16.
@@ -157,11 +162,13 @@
  * TMEM accumulator parity (see the SHADOWED EPILOG note in matmul_legacy.c).
  * It composes with every MM_FUSE mode, with MM_MT16 and with MM_SIMT_STAGE; at
  * 0 the kernel is byte-identical to the single-parity form.
- * MM_WARP_SPEC selects the WARP-SPECIALIZED execution shape: warp 0 steers the
- * whole 64x128 SM tile (all descriptors, all TMEMZ/TMMA, all waits) while warps
- * 1..7 drain the previous TMEM parity's epilog inside the array window. It is
- * not a build knob — matmul_gemm.c IS that shape and sets it unconditionally,
- * and it is mutually exclusive with the three variant axes above. */
+ * MM_WARP_SPEC selects the WARP-SPECIALIZED role split: warp 0 steers the whole
+ * SM tile (all descriptors, all TMEMZ/TMMA, all waits) while the remaining
+ * warps drain the previous TMEM parity's epilog inside the array window. It is
+ * not a build knob — matmul_gemm.c (64x128 tile, 8 warps) and matmul_narrow.c
+ * (16x128 tile, 4 warps, MM_MT16 geometry) each ARE such a shape and set it
+ * unconditionally. It is mutually exclusive with MM_SIMT_STAGE and
+ * MM_SHADOW_EPILOG. */
 #ifndef MM_FUSE
 #define MM_FUSE 0
 #endif
@@ -481,6 +488,30 @@ GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
         d += nw << 11;
     }
 }
+
+#if MM_WARP_SPEC
+/* SINGLE-ISSUER B staging: all four TILE descriptors of one round (one per
+ * 16-k-row group, 2,048 B apart), L = N_t = 128 B. The round-robin stride of
+ * the cooperative mm_stage_b collapses away because a warp-specialized shape
+ * has exactly one issuer, so the four descriptors are unrolled and the counter
+ * loop disappears. Every warp-specialized shape stages B this way — its SM
+ * tile is 128 columns wide whatever its M — so the routine lives here rather
+ * than in either shape's file. NOINLINE and UNROLLED: at two call sites per
+ * tile the call is free, one copy of the body is ~750 B smaller than four
+ * inlined ones, and dropping the counter loop removes a branch the divergence
+ * pass cannot prove uniform (its bound is reloaded from the spill arena, and
+ * every load is a taint source). */
+GPU_NOINLINE void mm_stage_b_single(uint32_t b_base, uint32_t n_col, uint32_t n,
+                                    uint32_t kb, uint32_t dst) {
+    const uint32_t g_step = n << 4;                 /* 16 k-rows */
+    gpu_cp_shape(n, MM_TILE_R16 | 128u);
+    const uint32_t g = b_base + kb * n + n_col;
+    gpu_cp_async(g, dst);
+    gpu_cp_async(g + g_step, dst + 2048u);
+    gpu_cp_async(g + 2u * g_step, dst + 4096u);
+    gpu_cp_async(g + 3u * g_step, dst + 6144u);
+}
+#endif  /* MM_WARP_SPEC */
 
 /* Engine copies are ASYNC: the round loop drains this warp's own descriptors
  * before the round's BARRIER_vis promotes them to all-warp visibility (spec
