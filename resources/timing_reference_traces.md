@@ -39,12 +39,28 @@ Unless a scenario overrides it:
 | `external_memory_latency_cycles` (backend `fixed`) | 17 | §5.6 |
 | cache line / policy | 128 B, direct-mapped, write-through + write-allocate | §5.3 |
 | MSHRs | 4 | §5.3.1 |
+| `line_port_beat_lanes` | 32 — the degenerate one-beat configuration (the shipped default is 8; see the pin note below) | §5.3, §5.3.1 |
 | `num_ldst_units` | 8 → addr-gen latency `ceil(32/8)=4` | §4.3, §5.1 |
 | instruction-buffer depth | 3 | §4.2 |
 | warp size | 32 lanes | §3 |
 
 Registers `x1`–`x6` are preloaded kernel arguments and `x7`–`x31 = 0` at launch
 (§6.3); none are scoreboard-pending at launch.
+
+**Line-port pin.** Every trace here is derived at the degenerate one-beat
+`line_port_beat_lanes = 32`, where each lane↔line crossing completes the cycle
+it is granted — the single-cycle extraction the cache rows assume. At the
+shipped default (8 lanes/beat), §5.3 makes each crossing occupy the shared
+network for 4 unconditional beats with its effect landing on the final beat,
+which shifts the affected primitives by +3: coalesced-hit cmd→gather-raises
+becomes 4 cycles instead of 1; a fill's extracted data (and the gather raise)
+lands 3 cycles after the grant beat, while the tag install / MSHR release /
+pin clear stay at the grant beat; a store hit's line compose delays its L1
+update and write-buffer push to the final beat; and the fully-scattered C3
+shape serializes at 4 cycles per single-lane extraction (back-to-back grants,
+one per 4 cycles). The beat-serialized schedule is pinned at unit level by
+`sim/tests/test_line_port_beats.cpp` rather than re-derived per trace; the
+traces stay at the one-beat pin so their hand calculations remain exact.
 
 ---
 

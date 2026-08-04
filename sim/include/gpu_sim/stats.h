@@ -209,9 +209,11 @@ struct Stats {
     // Shared lane<->line network (spec §5.3.1 Port model). Beats spent
     // moving data across the lane/line boundary: one per beat, so an
     // operation contributes WARP_SIZE / line_port_beat_lanes. At the
-    // one-beat-per-operation default the network is a single-cycle port that
-    // the gather and scatter directions can each use in the same cycle, so
-    // this counts operations rather than exclusive busy cycles.
+    // degenerate one-beat line_port_beat_lanes = 32 the network is a
+    // single-cycle port that the gather and scatter directions can each use
+    // in the same cycle, so this counts operations rather than exclusive
+    // busy cycles; at narrower widths (the default is 8) it is the network's
+    // exclusive occupancy.
     uint64_t line_port_busy_cycles = 0;
     // Cycles a fill (load extraction or write-allocate compose) was deferred
     // because the lane<->line network was busy.

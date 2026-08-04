@@ -84,10 +84,13 @@ struct SimConfig {
     // extraction, because the sequencer is a fixed beat counter with no
     // population-dependent early exit. Must divide WARP_SIZE.
     //
-    // The default WARP_SIZE is one beat per operation: the network moves a
-    // whole warp per cycle and every crossing completes the cycle it is
-    // granted, so the beat counter never holds a grant back.
-    uint32_t line_port_beat_lanes = 32;
+    // The default of 8 matches the address-generation cadence (§5.1): AGEN
+    // feeds the LSU at 8 lanes/cycle, so a wider network is burst capacity
+    // only. WARP_SIZE degenerates to one beat per operation — the network
+    // moves a whole warp per cycle and every crossing completes the cycle it
+    // is granted, so the beat counter never holds a grant back; it is the
+    // regression anchor for that single-cycle model.
+    uint32_t line_port_beat_lanes = 8;
 
     // Lookup table / SFU
     uint32_t lookup_table_entries = 1024;

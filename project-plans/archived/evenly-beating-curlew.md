@@ -237,6 +237,64 @@ recommendation, and the adopt/reject call is the user's.
    with `trace_and_perf_counters.md` updated in the same commit (trigger
    table: new counter / stall-classification surface).
 
+## Phase C closeout (2026-08-03)
+
+**Decision: ADOPTED (user, 2026-08-03).** `line_port_beat_lanes` defaults to 8;
+32 is retained as the one-beat regression anchor (claim-8 bit-identity stays
+pinned by the two degenerate-config cases in `test_line_port_beats.cpp`).
+
+**Measured basis for the decision.**
+
+- *Micro-suite A/B* (vs the post-wren HEAD `89b6ed6`, DRAMSim3, dirty-tree
+  protocol with `.bench_history.db` cleared): all benches within ±1% except
+  `fused_linear_activation_cc` **−2.1%** (a win) and the fully-scattered
+  `embedding_gather` **+20.2%** (C) / **+23.7%** (`.S`) — the accepted worst
+  case, where the bottleneck migrates from the MSHRs to the port
+  (`mshr_stall` 16,417 → 9,291 with the network busy ~75%).
+- *Synthetic flagship benches* (same-tree A/B): prefill +0.98%, decode_gen
+  +2.49%, decode_batch +1.71%.
+- *Real-weights flagships* (re-measured on the new default, all gates
+  bit-exact): fixed prefill 44,390,601 → 44,646,726 (**+0.58%**), batch-1
+  step 10,577,624 → 10,712,963 (**+1.28%**), B=16 step 17,213,885 →
+  17,494,805 (**+1.63%**); DDR3 batch-1 11,159,238 → 11,225,528
+  (**+0.59%**), B=16 18,543,683 → 18,664,554 (**+0.65%**), prefill
+  45,647,349 → 45,870,752 (**+0.49%**, against a same-tree one-beat
+  baseline measured for the purpose — the standing 47.0M/51.5M pins predate
+  the wren/40 KB follow-on) — the DDR3 arms move less because the
+  serialization hides behind memory latency.
+- *RTL cost validation* (probe P15, two fit rounds, ahead of the decision):
+  the beat-serialized network measures 9,739 ALM / 5,349 regs / 0 M10K /
+  0 DSP for both directions plus all state, against the P11-calibrated
+  ~11 K ALUT for one direction of the full-width crossbar the single-cycle
+  model implies. Slack −4.68 ns with the gather read cone leading; the
+  timing campaign is paused on the open store-side architecture choice
+  (compose-in-fabric as built vs compose-in-array via M10K byte enables).
+
+**Closeout deltas beyond the flip itself.**
+
+- `test_tensor_stall_coincidence` is pinned at the one-beat anchor: its
+  engineered stall/completion interference tuning assumes single-cycle
+  load-hit turnaround, and the 4-beat default shifts the loop harmonics so
+  the coincidence it must provoke never fires (`coincidence_count = 0`).
+  The test's subject — tensor completion vs. writeback stall — is
+  line-port-independent, so the pin preserves the scenario rather than
+  weakening coverage.
+- `timing_reference_traces.md` pins its config table at the one-beat
+  degenerate `32` and derives the shipped default's +3-cycle offsets in a
+  standing note, rather than re-deriving every cache trace; the
+  beat-serialized schedule is unit-pinned by `test_line_port_beats.cpp`.
+- The Phase C test-author dispatch reduced, as Phase A anticipated, to
+  reviewing the spec text the adoption rewrite changed: the §5.3/§5.3.1
+  default-flip edits alter no timing claim beyond the default value itself
+  (claims 1–7 remain unit-covered, claim 8 mechanical), so no new
+  authoring round was opened.
+
+**Follow-on register (not part of this plan).** The store-side RTL
+architecture decision and the resumed gather-cone timing campaign; the
+optional asymmetric `scatter_beat_lanes` sim experiment (stores are
+latency-insensitive; 4 lanes/beat projects ≈ −2 K ALM); the full
+`line_port_net` test ladder once the shape settles (UNTESTED entry carried).
+
 **Phase A implementation notes (recorded at delivery).** Network exclusivity
 is expressed as the occupancy countdown's committed+staged terms, not a claim
 wire: at `B = 1` the model therefore degenerates to today's two independent

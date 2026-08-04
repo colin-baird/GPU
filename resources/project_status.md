@@ -14,15 +14,15 @@
 
 ## Flagship Measured Numbers
 
-All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. "Fixed" = fixed-latency backend; "DDR3" = DRAMSim3 DE-10 Nano DDR3-800. These figures are recorded in plan docs and commit bodies — no CTest pins a cycle count, so this table (not CI) is the drift-sensitive record. **Footnote ⁴ rows have been re-measured on the phased 16-bank SMEM default; the T=200 / T=288 rows still carry ³ and are due one.**
+All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. "Fixed" = fixed-latency backend; "DDR3" = DRAMSim3 DE-10 Nano DDR3-800. These figures are recorded in plan docs and commit bodies — no CTest pins a cycle count, so this table (not CI) is the drift-sensitive record. **Footnote ⁶ rows are current on the beat-serialized L1 line-port default (2026-08-03); the T=200 / T=288 row (²·³) and the attention-class sub-row (⁴) still owe re-measures on the current defaults.**
 
 | Workload | Fixed | DDR3 | Notes |
 |---|---|---|---|
-| Real prefill, T=64 (flagship) | **44,390,601 cyc** (~694k/token, ~216 tok/s)⁴ | 51.5M (~187 tok/s)⁴ | argmax 262 (` the`) |
-| Real prefill, T=200 / T=288 | 166.4M / 230.3M² | — | decomposed attention arm |
-| Decode, batch-1 | **10,577,624 cyc/token** (~14.2 tok/s)⁴ | **11,159,238** (~13.4 tok/s)⁵ | within ~5% of the matmul DRAM wall |
-| Decode step, B=16 (tensor attention, default) | **17,213,885 cyc** (~139.4 aggregate tok/s)⁴ | **18,543,683** (~129.4 aggregate tok/s)⁵ | vs 23.54M pre-tensor-arm |
-| Attention class within the B=16 step | **4,585,798 cyc/step** (26.6% of step)⁴ | — | was 11.19M scalar |
+| Real prefill, T=64 (flagship) | **44,646,726 cyc** (~697.6k/token, ~215 tok/s)⁶ | **45,870,752** (~209 tok/s)⁶ | argmax 262 (` the`) |
+| Real prefill, T=200 / T=288 | 166.4M / 230.3M²·³ | — | decomposed attention arm |
+| Decode, batch-1 | **10,712,963 cyc/token** (~14.0 tok/s)⁶ | **11,225,528** (~13.4 tok/s)⁶ | within ~5% of the matmul DRAM wall |
+| Decode step, B=16 (tensor attention, default) | **17,494,805 cyc** (~137.2 aggregate tok/s)⁶ | **18,664,554** (~128.6 aggregate tok/s)⁶ | vs 23.54M pre-tensor-arm |
+| Attention class within the B=16 step | **4,585,798 cyc/step** (26.6% of the ⁴-era step)⁴ | — | was 11.19M scalar; owes a re-measure on the current defaults |
 | Long-run generation gate | ~1.32B cyc total | — | 200-token prompt + 100 steps, KV depth 304 |
 
 ¹ These DDR3 figures predate the RTL-truth realignments (latest: the full oriole pass) and have not been re-measured: batch-1 was measured at *quietly-caching-heron*, the B=16 step at finch P8. The realignments moved the fixed numbers < ±0.25% on prefill but ~+1.0% on the B=16 step. Always quote fixed and DDR3 together — the gap is real (1.35× on the B=16 step at finch P8) and widens as compute shrinks.
@@ -34,9 +34,11 @@ All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. 
 
 ⁴ Re-measured 2026-08-02 on the 16-bank SMEM default (fixed backend, 8 warps), discharging footnote ³ for every row that carries it: prefill T=64 43,633,462 → 44,390,601 (+1.7%, and its DDR3 arm 46.4M → 51,470,536), batch-1 decode 10.31M → 10,577,624 (+2.6%), B=16 step 16,853,595 → 17,213,885 (+2.1%), all bit-exact. The movement is where the micro-suite A/B predicted it — the elementwise/reduction classes, not the tensor-bound matmul. The T=200 / T=288 rows still owe theirs.
 
-**Prefill T=64 progression** (each step = one closed plan): 58.8M → 54.3M (fused epilogs + M32 lm_head, *keenly-fusing-swift*) → 50.7M (copy engine, *swiftly-ferrying-osprey*) → 48.1M (4-warp `MM_MT16` lm_head, M pads to 16) → 43.76M (warp-specialized matmuls, *solely-steering-stork*; re-pinned unchanged at 43,755,231 by *firmly-braiding-finch*) → 43,780,355 (array latency S+33→S+51 realignment, +0.057%) → 43,681,312 (TMEM RMW S+51→S+54 + `TMEMRD` parity issue gate, *partitioned-sniffing-quasar* — net −0.23%) → 43,633,462 (the full RTL-truth realignment: fill decide/act, `RD_LEAD` 3, array input stage, move chain-point S+1 / completion S+2 — net −0.11%: the chain-anchored move rule recovers more than the added pipeline stages cost) → **44,390,601** on the 16-bank SMEM default (+1.7%).
+⁶ Re-measured 2026-08-03 on the beat-serialized L1 line-port default (`line_port_beat_lanes` 32 → 8, *evenly-beating-curlew*: every lane↔line crossing — hit/fill extraction, secondary drain, store compose — pays 4 unconditional beats on one shared network), all gates bit-exact; this discharges the ⁴/⁵ marks on the rows that now carry ⁶. Fixed arms (same-tree attribution against current pins): prefill 44,390,601 → 44,646,726 (**+0.58%**), batch-1 10,577,624 → 10,712,963 (**+1.28%**), B=16 step 17,213,885 → 17,494,805 (**+1.63%**). DDR3 decode arms against the fresh wren/40 KB pins: batch-1 11,159,238 → 11,225,528 (**+0.59%**), B=16 18,543,683 → 18,664,554 (**+0.65%**) — the DDR3 arms move less than fixed because the port serialization partially hides behind memory latency. Prefill DDR3: the prior pins (the 47.0M oriole re-pin, the stale 51.5M table value) predate parts of the wren/40 KB follow-on, so a same-tree one-beat baseline was measured for attribution — 45,647,349 → 45,870,752 (**+0.49%**). Cost shape (micro-suite A/B): within ±1% everywhere except the fully-scattered `embedding_gather` **+20.2%** — the accepted worst case, where the bottleneck migrates from the MSHRs onto the port. The T=200 / T=288 rows still owe their re-measure (now also on this default).
 
-**Decode progression:** batch-1 33.63M → 10.11M cyc/token (`MM_MT16` narrow-M projections, ~3.7× per shape) → ~10.31M after the runtime-depth SMEM eviction (finch P5, +1.0% per commit `911529c` — removes the depth-96 ceiling) → **10.58M** on the 16-bank SMEM default (+2.6%) → DDR3 arm 15.51M → **14.34M** (*narrowly-steering-wren* wspec narrow matmul + staging lookahead, DRAMSim3-only default; fixed arm unchanged). Batched B=16: 23.54M → 16.67M cyc/step (tensor decode attention default, finch P6/P7) → 16.84M after the first two realignments → 16.85M after the full RTL-truth realignment (+0.077% — the move-completion +1 in TWAIT tails, nearly cancelled by the chain-anchored recovery) → **17.21M** on the 16-bank SMEM default (+2.1%, the elementwise/reduction classes). Batched depth caps with the Kᵀ mirror: B ≤ 4 → T=1024, B=8 → T ≤ 592, B=16 → T ≤ 288.
+**Prefill T=64 progression** (each step = one closed plan): 58.8M → 54.3M (fused epilogs + M32 lm_head, *keenly-fusing-swift*) → 50.7M (copy engine, *swiftly-ferrying-osprey*) → 48.1M (4-warp `MM_MT16` lm_head, M pads to 16) → 43.76M (warp-specialized matmuls, *solely-steering-stork*; re-pinned unchanged at 43,755,231 by *firmly-braiding-finch*) → 43,780,355 (array latency S+33→S+51 realignment, +0.057%) → 43,681,312 (TMEM RMW S+51→S+54 + `TMEMRD` parity issue gate, *partitioned-sniffing-quasar* — net −0.23%) → 43,633,462 (the full RTL-truth realignment: fill decide/act, `RD_LEAD` 3, array input stage, move chain-point S+1 / completion S+2 — net −0.11%: the chain-anchored move rule recovers more than the added pipeline stages cost) → 44,390,601 on the 16-bank SMEM default (+1.7%) → **44,646,726** on the beat-serialized L1 line-port default (+0.58%).
+
+**Decode progression:** batch-1 33.63M → 10.11M cyc/token (`MM_MT16` narrow-M projections, ~3.7× per shape) → ~10.31M after the runtime-depth SMEM eviction (finch P5, +1.0% per commit `911529c` — removes the depth-96 ceiling) → 10.58M on the 16-bank SMEM default (+2.6%) → **10.71M** on the beat-serialized line-port default (+1.28%) → DDR3 arm 15.51M → 14.34M (*narrowly-steering-wren* wspec narrow matmul + staging lookahead, DRAMSim3-only default; fixed arm unchanged) → 11.16M (third B parity, 40 KB) → **11.23M** on the line-port default (+0.59%). Batched B=16: 23.54M → 16.67M cyc/step (tensor decode attention default, finch P6/P7) → 16.84M after the first two realignments → 16.85M after the full RTL-truth realignment (+0.077% — the move-completion +1 in TWAIT tails, nearly cancelled by the chain-anchored recovery) → 17.21M on the 16-bank SMEM default (+2.1%, the elementwise/reduction classes) → **17.49M** fixed / **18.66M** DDR3 on the beat-serialized line-port default (+1.63% / +0.65% vs the 40 KB DDR3 pin 18.54M). Batched depth caps with the Kᵀ mirror: B ≤ 4 → T=1024, B=8 → T ≤ 592, B=16 → T ≤ 288.
 
 ## Bottleneck Rankings and Next Levers
 
@@ -170,6 +172,7 @@ One line per standing verdict; the full argument is in the owning plan doc.
 | Diagonal-clipped M-band S launches | **Recorded, not built** | firmly-braiding-finch P8 | Not "host geometry only" — needs a C-row-pitch or row-offset kernel argument; prize 1.60× (T=512) to 1.78× (T=1024) on the S class. |
 | K-transpose repack as a hardware bottleneck | **Refuted** | precious-tumbling-melody 2c | ~2% of the fused attention kernel at T=64/d=64. |
 | Packed SIMD | **Open, unretired** | prefill bottleneck audit 2026-07 | #1 hardware lever on an issue-bound machine. |
+| Single-cycle 32-lane L1 lane↔line datapath | **Retired → beat-serialized network is the default** | evenly-beating-curlew | `line_port_beat_lanes` default 8: every lane↔line crossing (hit/fill extraction, secondary drain, store compose) pays 4 unconditional beats on one shared network, matching the AGEN cadence. Measured cost: real-weights flagships +0.49…+1.63% (both backends; the synthetic flagship benches up to +2.5%), micro-suite within ±1% except the fully-scattered `embedding_gather` +20% (bottleneck migrates off the MSHRs onto the port, `mshr_stall` 16.4K → 9.3K). Rationale: the P11-class full-width crossbar is fit-refuted (~11K ALUT per direction); the P15 probe measures the whole beat-serialized network — both directions plus state — at 9,739 ALM. 32 retained as the one-beat regression anchor (bit-identity pinned by `test_line_port_beats.cpp`). |
 
 ## RTL Bring-Up Status
 
@@ -378,15 +381,35 @@ and the **FIFO-admission +1** (head poppable at push+2 — the sidecar's ready b
 most likely to vanish outright, since the detector is drawn to migrate into the AGEN stage at
 LD/ST bring-up). The post-P14 sim realignment folds the survivors into one charge model.
 
+**The L1 lane↔line network (`line_port_net`, probe P15) is built and fit-validated ahead of
+LD/ST bring-up** (2026-08-02, two rounds): round 1 measured 9,553 ALM / 5,034 regs at
+−6.18 ns (worst family: the beat-counter select cone over the wide operand record); round 2
+ships the pre-registered remedy — a narrow beat-group rank whose SELECT stage runs one beat
+ahead, costing neither latency nor throughput — at **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP /
+−4.68 ns**, the worst family now the gather read cone (rank → 5:32 decode → AND-OR over the
+line register → byte rotate → size/sign extend, ~10.6 ns ≈ 94 MHz as-built). Composition:
+the scatter fabric is 6,144 LE (57% — 128 × 9:1 per-byte compose, scaling with line width ×
+radix, not beat lanes), gather ~1.9K, decode/control ~1.6K. The timing campaign is **paused
+on the open store-side architecture decision** — compose-in-fabric as built, versus
+compose-in-array via M10K byte enables (deletes most of the scatter fabric, projecting the
+unit at ~3.5–4.5K ALM; requires a `prim_ram_sdp` byte-enable port and a lane→bank conflict
+drain) — because the remaining timing remedies interact with that choice; the gather cone
+survives either form and is the campaign's resume point. Registered small divergence: the
+RTL's end-to-end latency is BEATS+1 vs the sim's BEATS (the command is captured into the
+operand rank at grant; a naive series rank would break the back-to-back regrant contract).
+Detail: `rtl/synth/probes/README.md` and `resources/rtl_arch.md`.
+
 Resource outlook (updated 2026-08-02 from the P12 composed fit): the tensor + scratchpad
 composition measures **23,226 ALM = 55.4% of the device**, with the entire SIMT side
 (fetch/decode, scheduler/scoreboard, GPRF operand collection, ALU/mul/div/SFU lanes, LD/ST +
 L1, copy engine, host interface) still owed at ~15–20K geometry-order against the remaining
 18,684 — i.e. **91–103% on paper, feasible only at the optimistic end and only with the
 narrowing discipline as a standing SIMT design rule**: no full-width lane↔bank crossbars
-(the P11 lesson — the L1 coalescer and operand collect are the danger shapes at ~11K ALUT
-per crossbar direction), phased 16-wide service wherever an existing multi-cycle cadence
-hides it (the AGEN pattern), and LD/ST designed to the 16-bank geometry from day one. The
+(the P11 lesson — ~11K ALUT per crossbar direction; the L1 side now has its measured answer
+in the P15 beat-serialized network, 9.7K ALM as built with a recorded compose-in-array path
+to ~3.5–4.5K, leaving operand collect as the remaining danger shape), phased 16-wide service
+wherever an existing multi-cycle cadence hides it (the AGEN pattern), and LD/ST designed to
+the 16-bank geometry from day one. The
 scratchpad precedent cuts both ways: its geometry estimate ran ~50% light at first fit, and
 the narrowing then beat that fit by 25%. Registers are not binding (51.5K of ~167K).
 ALM is the second-tightest resource after DSP, and integration-phase fit effort /
@@ -432,6 +455,7 @@ tests find bugs, and what fraction of bugs do they find that nothing else did?
 | 2026-08-02 | smem_* + tensor streamer | TB/harness update pass for the 16-bank narrowing (mechanical re-derivation of all smoke/directed/replay/lockstep expectations at the new geometry; one sanctioned smoke case added: cross-phase duplicate-store winner in the high phase, guarding the winner-tree `SEL_W`→`LANE_W` widening) | 266/268 `rtl_` green on completion | 1 RTL bug: the narrowed streamer's SMEM grant released early vs the sim on mixed move+TMMA streams (**gate: L3 lockstep**, `rtl_lockstep_tensor_cluster` — nothing else caught it: all directed TBs, SVA and all 76 replays were green over the same code). Also 2 harness-contract gaps fixed (driver could fire a take mid-burst; the stage model lacked the §2.2 group remap) — harness bugs, not RTL. Root cause of the RTL bug: `tensor_stage`'s TMEMLD non-overlap block armed off the admit-queue PUSH, which a head-bypassed admit suppresses — the follow-on fill decided one cycle early, observable only at burst > 1. Instructive corollary: the L1 contract model (`tensor_stage_model.h`) carried the IDENTICAL push-keyed arm, so the directed suite was structurally blind to it — a shared-error class only an independent reference (the L3 lockstep against the sim, or L1 authored from the spec per the ladder's design) can catch. Model + mutant copy fixed in the same changeset |
 | 2026-08-02 | smem_unit (32-bank endpoint) | — (not an authoring pass; logged as a gate-caught bug) | — | 1 RTL bug: the verdict sidecar's unpacked `sc_ctrl_q[4]` array was inferred into a block RAM, violating rule 2 and defeating the sidecar (**gate: Quartus fit**, P13 round-5 report — no simulation tier can see it). Fixed structurally in the narrowed build (flat packed vector + decoded-enable writes) |
 | 2026-08-02 | butterfly_net / smem_unit | TB update pass for the P14 round-3 input-rank swap: `tb_butterfly_net`'s piped write variant re-parameterized to the shipped shape (`INPUT_REG = 1` + `PIPE_MASK = 4'b0100`), so the standing equivalence scenario now pins `INPUT_REG` as exactly one rank that changes nothing else; `tb_smem_unit` deliberately NOT touched — the swap is schedule-invariant, so any expectation change there would have been a design violation | 268/268 `rtl_` green, `tb_smem_unit.cpp` unmodified | **none** |
+| 2026-08-02 | line_port_net | Smoke TB authoring at bring-up (11 directed + randomized cases against an independent C++ reference model, both `--x-assign` modes, gather/scatter/regrant/priority shapes; settle-first window open — the full ladder waits on the store-side architecture decision, `UNTESTED.md` entry carried) | `rtl_tb_line_port_net_x0`/`_xunique` green; round-2 rank landed with expectations unchanged (schedule-invariant) | **none** (RTL); 1 TB-side blind spot — the one-lane-drain case initially could not distinguish a beat-count mutation — found and fixed by the authoring pass's own mutation check before delivery |
 | 2026-08-02 | smem_route_detect / fifo_reg | TB update pass for the P14 round-4 row-fold split: `tb_smem_route_detect`'s field extraction re-derived at the widened `smem_route_partial_t` (84 b, so the port is a multi-word value read through `smem_tb::get_field`) and its restated consumer combine gained the per-phase OR-reduce that moved across the rank — **vectors and every expected verdict unchanged**, which is the split's invisibility gate. The FIFO enable replication was authored with NO test change at all: `fifo_reg`'s TBs, the `fifo_equiv` cross-check and `fifo_reg_sva` all passed unmodified at `EN_REPL` 1 and 4, and `tb_smem_unit` was likewise untouched | 268/268 `rtl_` green; `tb_smem_unit.cpp`, `tb_fifo_reg.cpp`, `fifo_reg_sva.sv` unmodified | **none** |
 
 ## Key Real-Weights Gates

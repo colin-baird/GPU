@@ -201,6 +201,13 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     config.num_warps = 4;
     config.start_pc = 0;
     config.instruction_buffer_depth = 3;
+    // One-beat line port: the mem-warp loop periods and phase paddings above
+    // are tuned against single-cycle load-hit turnaround so the completion
+    // heartbeat and the stall cycles drift through each other. A multi-beat
+    // line port stretches every loop period by the extra hit-extraction
+    // beats, and the shifted harmonics can keep the two streams disjoint for
+    // the whole run, starving the coincidence this test exists to provoke.
+    config.line_port_beat_lanes = 32;
     FunctionalModel model(config);
 
     std::vector<uint32_t> prog;

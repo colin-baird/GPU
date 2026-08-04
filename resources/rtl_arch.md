@@ -1316,9 +1316,10 @@ One resource carries both directions of every crossing between a warp's 32 lanes
   measured **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP, slack -6.18 -> -4.68 ns**. The rank cost its
   register floor exactly and the beat-counter family cleared; the worst family is now the gather
   read cone (`bg_off_q` -> decode -> AND-OR -> rotate -> extend -> `out_data_q`, ~10.6 ns as-built).
-  The campaign is **paused pending the adoption decision**: the remaining remedies interact with the
-  open store-side choice (compose-in-fabric as built vs compose-in-array via M10K byte enables) --
-  see `rtl/synth/probes/README.md` P15 and the UNTESTED entry.
+  The campaign is **paused pending the store-side architecture decision** (the beat-serialized
+  model itself is the adopted sim default, `line_port_beat_lanes = 8`): the remaining remedies
+  interact with the open choice between compose-in-fabric as built and compose-in-array via M10K
+  byte enables -- see `rtl/synth/probes/README.md` P15 and the UNTESTED entry.
   `SYNTH-PENDING`.
 
 ---
