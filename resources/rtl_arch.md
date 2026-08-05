@@ -132,8 +132,10 @@ L4 (fit/STA) is **not** a CTest -- see `rtl/synth/`.
 Contract rule 2: no inferred or instantiated RAM, ROM, or multiplier of width >= 8x8 anywhere outside
 this directory. Every wrapper ships four artifacts in one changeset -- (1) a behavioral model,
 (2) a Quartus mapping, (3) a standalone fit assertion, (4) documented semantics sourced from Intel's
-handbooks. In all four wrappers the inference template **is** the behavioral model, so artifacts 1
-and 2 cannot diverge. Adding, resizing, or re-mapping a wrapper updates
+handbooks. In three of the four wrappers the inference template **is** the behavioral model, so
+artifacts 1 and 2 cannot diverge. `prim_ram_sdp_be` is the exception -- P16 refuted inference for
+byte enables, so its mapping is an explicit `altsyncram` and its two artifacts are separate texts,
+checkable against each other only by the fit. Adding, resizing, or re-mapping a wrapper updates
 `fpga_resource_budget.md` in the same changeset.
 
 ### `prim/prim_ram_sdp.sv`
@@ -187,15 +189,38 @@ not, so a consumer that never masks instantiates `prim_ram_sdp`.
   itself; sidestepped by pinning 8, and by the fact that x40/x20 are not multiples of 8 so the
   parity-carrying wide modes are unreachable through this wrapper), and whether byte enables are
   available with the output register bypassed (no source says either way).
-- **Artifact 2 is inference, deliberately.** An explicit `altsyncram` + `byteena_a` instantiation
-  would need a hand-written behavioral model beside it, and a model-vs-primitive mismatch is rule 2's
-  highest-severity bug class. The template's byte-lane decomposition (storage declared as an array of
-  packed byte lanes, written lane by lane) is what the fitter's byte-enable recognizer looks for.
-  Falling back to an explicit instantiation is a user decision the P16 result would trigger.
+- **Artifact 2 is an EXPLICIT `altsyncram`, and inference is refuted.** The wrapper originally used
+  Intel's byte-enabled inference template so one text served as both model and mapping. P16 measured
+  that route at **4 M10K instead of 1**: Quartus Prime Lite 24.1std split the per-lane write loop
+  into four independent 256x8 `DUAL_PORT` altsyncrams (Info 276029 per lane) rather than one 256x32
+  with `byteena_a` -- 128 blocks at the L1 array's 32 instances. Artifact 2 is now an explicit
+  `altsyncram` instantiation (`DUAL_PORT`, `byte_size` 8, `width_byteena_a` = WIDTH/8,
+  `ram_block_type` "M10K", `read_during_write_mode_mixed_ports` "DONT_CARE",
+  `power_up_uninitialized` "FALSE", no init file; `address_reg_b` "CLOCK0" with `outdata_reg_b`
+  "CLOCK0"/"UNREGISTERED" selected by `OUTPUT_REG`, `rden_b` carrying `ren`), and the behavioral
+  model is a separate text beside it.
+- **The two texts are selected by one `ifdef`**, resolved to `PRIM_RAM_SDP_BE_QUARTUS` from either
+  Quartus's own `ALTERA_RESERVED_QIS` or the project-set `PRIM_RAM_SDP_BE_ALTSYNCRAM`
+  (`VERILOG_MACRO` in the probe's `setup.tcl`), `undef`'d at end of file. Verilator and yosys define
+  neither and take the model, so no gate invocation changes. **This is the tree's only wrapper whose
+  artifacts 1 and 2 are different texts**, which raises rule 2's semantics-mismatch stakes: no
+  per-commit gate can see the Quartus branch. The header therefore states each contract point once
+  next to the parameter that encodes it -- read latency (`address_reg_b`/`outdata_reg_b`), the
+  `ren`-low hold (`rden_b`, sourced from the ALTSYNCRAM guide's Read Enable section: the output
+  "retains the previous values that are held during the most recent active read enable"), byte
+  masking (`byteena_a`/`byte_size`), power-up zeros (no `init_file` +
+  `power_up_uninitialized("FALSE")`), and the undefined same-address RDW (`DONT_CARE`) -- and the
+  directed TB pins the model against exactly those clauses. Only the fit can check the other half.
+  A third ambiguity is logged with the other two: no consulted revision tabulates read-enable
+  support for the M10K specifically (the ALTSYNCRAM guide predates it and names M9K/M144K), so the
+  hold clause is read across from the M9K row and corroborated by the P5/P6 fits.
 - **Fit:** P16 (`rtl-ram-be`) pins the same 256x32 `OUTPUT_REG=1` shape as P5, so the two results
-  **subtract** -- any block-count or slack difference is the price of the byte enables, and more than
-  one block means the inference failed. `SYNTH-PENDING`. `OUTPUT_REG=0` is lint- and TB-clean but has
-  no fit datapoint (see AMBIGUITY 2 above).
+  **subtract**. **Round 1 (inference) harvested 2026-08-05 and FAILED: 4 M10K / 0 DSP / 18 ALM /
+  +2.799 ns** -- the finding that motivated the explicit remap above. **Round 2 (explicit mapping, plus the
+  `rdcontrol_reg_b` "CLOCK0" flow-fix) harvested 2026-08-05: ALL ASSERTIONS PASS -- 1 M10K /
+  0 DSP / 17 ALM / 52 regs, slack +3.589 ns**, byte-for-byte the P5 footprint, so the feature is
+  free and the selector macro provably reached the wrapper. `OUTPUT_REG=0` is lint- and TB-clean
+  but has no fit datapoint (see AMBIGUITY 2 above).
 
 ### `prim/prim_mult8_s.sv`
 
@@ -1563,7 +1588,7 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P14a / P14b | `synth_probe_smem` at the 16-bank phased `smem_unit` -- one run per `ENG_WRITE_CLIENT` value, same GO/NO-GO structure as P13 | `rtl-smem-n16{a,b}`. `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), DSP == 0, fitter Successful, setup slack >= 0. **THE GO/NO-GO GATE for the narrowed scratchpad -- submitted, unharvested (`SYNTH-PENDING`).** Questions: does the halved network width close 150 MHz with the retained pipeline structure (the 32-bank shape ended at −1.114 ns); does the flattened sidecar stay in fabric flops (the P13 endpoint failed exactly there); does the depth-cascaded bank pair hold `m10k == 32`; the ALM delta against the 32-bank endpoint's 11,888 |
 | P12 (**STALE -- RE-FIT OWED** at the 16-bank geometry, after P14 and the P9/P10 re-fits land) | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad, unchanged in total by the narrowing), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 512-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path. `SYNTH-PENDING` |
 | P15 | `synth_probe_line_port` (`line_port_net` at `BEAT_LANES = 8`) -- `rtl-line-port` | `line_port/expected.json`: M10K == 0, DSP == 0, fitter Successful. **ROUND 1 HARVESTED 2026-08-02: resources PASS, timing FAILS.** 0 M10K / 0 DSP (rule 2 held), 9,553 ALM / 5,034 regs, fitter Successful, slack **-6.18 ns** / TNS -14,958. The ~3-6 K ALM prediction was wrong -- but the P11 comparison still favours the design (9.6 K for BOTH directions plus all state, against ~11 K ALUT for ONE direction of a full 32-wide crossbar). The worst family launched entirely from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns: the `BEATS`:1 select over the wide operand record in series with the decode, the routing and the byte shaping. **ROUND 2 SHIPPED 2026-08-02, RE-PROBE PENDING:** the pre-registered remedy -- a narrow beat-group rank (333 flops) splits that cone into a SELECT stage and a FABRIC stage. It is **latency- and throughput-invariant**, because beat 0's lane group is the constant low slice of the command and SELECT runs one beat ahead of FABRIC. Expected new worst: the gather read cone (rank -> decode -> AND-OR -> rotate -> extend -> result rank, ~9 levels); watch also the select mux's ~1,300-cell fan-out, whose one-hot is a dedicated launch register for exactly that reason |
-| P16 | `synth_probe_ram_sdp_be` (256x32, `OUTPUT_REG=1`) -- `rtl-ram-be` | `ram_be/expected.json`: M10K == 1, DSP == 0, fitter Successful, setup slack >= 0. **Authored, not yet submitted -- `SYNTH-PENDING`.** Deliberately P5's shape with `wben` added, so the two fits SUBTRACT: any block-count or slack difference is the price of the byte enables. The claim is that the fitter recognizes the byte-lane write template as the M10K's own `byteena` rather than widening the array or building a fabric read-modify-write merge; MORE than one block means the inference failed and the wrapper needs an explicit `altsyncram` mapping plus its own behavioral model (a user decision, per the wrapper header's artifact-2 note). This is the per-instance unit the L1 data array's 32-block row will multiply |
+| P16 | `synth_probe_ram_sdp_be` (256x32, `OUTPUT_REG=1`) -- `rtl-ram-be` | `ram_be/expected.json`: M10K == 1, DSP == 0, fitter Successful, setup slack >= 0. **ROUND 1 HARVESTED 2026-08-05 -- FAILED at 4 M10K** -> **ROUND 2 (explicit `altsyncram` + `byteena_a`, with `rdcontrol_reg_b` "CLOCK0") HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 1 M10K / 0 DSP / 17 ALM / 52 regs, slack +3.589 ns.** Byte enables cost nothing over P5's plain wrapper (17 ALM / 51 regs / +3.55 ns) -- the subtraction the probe existed to make. One flow-fix on the way: with `rden_b` connected, `rdcontrol_reg_b` defaults to CLOCK1 and demands a second clock (error 272006); pinned to CLOCK0 in both arms. (0 DSP / 18 ALM / +2.799 ns, fitter Successful): the map stage split the byte-enabled inference template into four independent 256x8 `DUAL_PORT` altsyncrams, one per byte lane (Info 276029 x4), instead of one 256x32 with `byteena_a` -- 128 blocks at the L1 array's 32 instances. **Remapped to an explicit `altsyncram` 2026-08-05 (user decision); round 2 `SYNTH-PENDING`.** Deliberately P5's geometry, so the two results subtract and the delta IS the price of the feature; four blocks again would mean the selector macro never reached the wrapper. This is the per-instance unit the L1 data array's 32-block row multiplies |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces
 the PE operand structure flat with `MUX_B`/`ADD_OUT` knobs, and is what identified product->add fusion

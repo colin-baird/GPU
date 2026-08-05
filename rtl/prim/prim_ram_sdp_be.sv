@@ -20,30 +20,79 @@
 // carries device constraints (below) the plain wrapper does not.
 //
 // Wrapper artifacts (rtl/CLAUDE.md rule 2):
-//   1. Behavioral model: this file. The M10K inference template below IS
-//      the behavioral model, so artifacts 1 and 2 cannot diverge.
-//   2. Quartus mapping: Intel's recommended byte-enabled RAM inference
-//      template — storage declared as an array of PACKED BYTE LANES, written
-//      lane by lane under `wben`, in the same clocked process as the
-//      registered read — with `ramstyle` pinning the storage to an M10K.
-//      INFERENCE, NOT an explicit `altsyncram`/`byteena_a` instantiation, and
-//      deliberately so: an explicit instantiation would need a hand-written
-//      behavioral model beside it, and a mismatch between that model and the
-//      real primitive is the highest-severity bug class in this tree (rule 2).
-//      The inference template is one artifact serving as both. The template's
-//      byte-lane decomposition is exactly the structure the fitter's
-//      byte-enable recognizer looks for; if probe P16 comes back with more
-//      than one M10K at 256x32, or with the byteena unrecognized (visible as
-//      a widened block count or a fabric merge), the fallback is an explicit
-//      `altsyncram` with `byteena_a` PLUS a separate documented model — a
-//      user decision, not a silent swap.
+//   1. Behavioral model: the packed-byte-lane clocked process below, which is
+//      what the simulation and parse frontends take.
+//   2. Quartus mapping: an EXPLICIT `altsyncram` instantiation with
+//      `byteena_a`, taken only by the Quartus frontend. See MAPPING RATIONALE
+//      immediately below for why this is not an inference template.
 //   3. Fit assertion: rtl/synth/probes/ram_be/ (job rtl-ram-be) pins
 //      1 M10K / 0 DSP / setup slack >= 0 for one 256x32 OUTPUT_REG=1
 //      instance — the same shape P5 pins for `prim_ram_sdp`, so the two
 //      results subtract: any block-count difference is the price of the byte
-//      enables. SYNTH-PENDING until harvested.
+//      enables. Re-fit SYNTH-PENDING against the explicit mapping.
 //   4. Semantics: documented below, sourced from the Cyclone V handbook and
-//      the embedded-memory IP user guide.
+//      the embedded-memory IP user guides.
+//
+// ---------------------------------------------------------------------
+// MAPPING RATIONALE — why artifacts 1 and 2 are now SEPARATE TEXTS
+//
+// The first version of this wrapper used Intel's byte-enabled RAM INFERENCE
+// template (storage as an array of packed byte lanes, written lane by lane
+// under `wben`), so that one text served as both the behavioral model and the
+// Quartus mapping and the two could not diverge. Probe P16 REFUTED that route
+// on the target toolchain: Quartus Prime Lite 24.1std at 256x32 produced
+// **4 M10K, not 1**. The map stage decomposed the per-lane write loop into
+// four INDEPENDENT 256x8 `DUAL_PORT` altsyncrams, one per byte lane
+// (`run.log` Info 276029 x4, each WIDTH_A=8 / NUMWORDS=256), instead of one
+// 256x32 block with `byteena_a`. Functionally correct, physically 4x: at the
+// L1 data array's 32 instances that idiom costs 128 M10K against a 32-block
+// budget row. The explicit instantiation below is the pre-declared fallback,
+// adopted by user decision.
+//
+// THE COST OF THE REMAP, STATED PLAINLY: artifacts 1 and 2 are no longer the
+// same text, so they CAN diverge, and a divergence between them is rule 2's
+// highest-severity bug class — it would silently invalidate every result the
+// Verilated model produces for every consumer of this wrapper. Nothing in the
+// per-commit gates can see the Quartus branch (Verilator and yosys both take
+// the model), so the discipline is: the contract points below are stated ONCE,
+// the behavioral model is written to them, and the altsyncram parameters are
+// chosen to match them clause by clause. The directed TB
+// (rtl/tb/prim_ram_sdp_be/) pins the model against exactly those clauses:
+//
+//   contract point        model                     altsyncram parameter
+//   --------------------  ------------------------  -----------------------
+//   read latency 1 or 2   rd_s1_q / rd_s2_q         address_reg_b CLOCK0 +
+//   by OUTPUT_REG                                   outdata_reg_b
+//                                                   CLOCK0/UNREGISTERED
+//   rdata_q holds while   update gated by ren /     rden_b (read enable
+//   ren is low            ren_s1_q                  retains the last read
+//                                                   value — [A] p.15)
+//   byte masking          per-lane write under      byteena_a +
+//                         wben                      width_byteena_a,
+//                                                   byte_size 8
+//   power-up all zeros    initial block             no init_file +
+//                                                   power_up_uninitialized
+//                                                   FALSE ([A] Table 17)
+//   same-address RDW      (untested — undefined)    read_during_write_mode_
+//   undefined                                       mixed_ports DONT_CARE
+//
+// Only artifact 3 — the fit — can check the Quartus half, which is why the
+// probe is a gate on this wrapper and not a nice-to-have.
+//
+// FRONTEND SELECTION. One `ifdef`, resolved to `PRIM_RAM_SDP_BE_QUARTUS`:
+// Quartus Prime Lite 24.1std predefines `ALTERA_RESERVED_QIS` during
+// synthesis (the macro its own generated IP tests with `ifndef` to drop
+// simulation-only directives), and the probe project ALSO sets
+// `PRIM_RAM_SDP_BE_ALTSYNCRAM` explicitly via `VERILOG_MACRO` — either one
+// selects the altsyncram branch, so the mapping does not hinge on an implicit
+// tool macro being defined for `.sv` inputs. Verilator and yosys define
+// neither and take the model with no flags in either gate. The tree's macro
+// ban (rtl_coding_standard.md § No flop macros) exempts `ifdef` guards for
+// tool workarounds that name the tool and version; the selector define is
+// `undef`'d at the end of this file so nothing leaks into a single-unit
+// compilation. If a future Quartus project takes the model branch by mistake,
+// the failure is loud and pre-diagnosed: block count x4 with Info 276029 per
+// byte lane.
 //
 // ---------------------------------------------------------------------
 // Artifact 4 — documented semantics (sourced, not assumed)
@@ -53,6 +102,10 @@
 //       (2022.07.05), chapter 2 of the Cyclone V Device Handbook Volume 1.
 //   [U] "Embedded Memory (RAM: 1-PORT, RAM: 2-PORT, ROM: 1-PORT, and
 //       ROM: 2-PORT) User Guide", UG-01068 (2020.03.11).
+//   [A] "Internal Memory (RAM and ROM) User Guide", UG-01068 (November 2009
+//       edition) — the revision that still documents the ALTSYNCRAM
+//       megafunction's own port and parameter tables (Tables 16 and 17),
+//       which is the mapping instantiated below.
 //
 // Everything `prim_ram_sdp`'s artifact 4 states about PORT LIMITS/WIDTH,
 // MIXED-PORT READ-DURING-WRITE, POWER-UP STATE and the OUTPUT_REG TIMING
@@ -118,11 +171,36 @@
 // output registers: it is unsupported "If implement_in_les parameter is set to
 // ON" and "If operation_mode parameter is set to ROM", and (in the
 // ALTSYNCRAM 2-PORT form) "not supported when use_eab parameter is set to
-// OFF" — i.e. byte enables require real block RAM, which is what `ramstyle`
-// forces here. Absence of a stated constraint is not a positive guarantee, so
-// this is a fit question: probe P16 pins OUTPUT_REG=1, and an OUTPUT_REG=0
-// instance is not fit-confirmed until an L1 consumer needs one and adds a
-// probe configuration (see AMBIGUITY 2).
+// OFF" — i.e. byte enables require real block RAM, which is what
+// `ram_block_type("M10K")` forces here. Absence of a stated constraint is not
+// a positive guarantee, so this is a fit question: probe P16 pins
+// OUTPUT_REG=1, and an OUTPUT_REG=0 instance is not fit-confirmed until an L1
+// consumer needs one and adds a probe configuration (see AMBIGUITY 2).
+//
+// READ ENABLE = HOLD. The `rdata_q`-holds-while-`ren`-is-low clause is the one
+// contract point the explicit mapping buys from a PORT rather than from a
+// template, so it is sourced directly. [A] "Read Enable" (p.15): "If you
+// create the read-enable port and perform a write operation (with the read
+// enable port deasserted), the data output port retains the previous values
+// that are held during the most recent active read enable." That is exactly
+// the model's rule — an accepted read is the only thing that moves `rdata_q`,
+// at the OUTPUT_REG latency, and nothing else moves it ever. [A] Table 8
+// tabulates read-enable support for simple dual-port RAM on "Cyclone III,
+// Arria II GX, and newer Devices" by block type, listing M9K/M144K — that
+// revision predates the M10K, so M10K support is read across from the M9K row
+// (see AMBIGUITY 3), corroborated by the harvested P5/P6 fits, where the
+// inference route's `ren` became the block's own read enable at 1 M10K.
+//
+// POWER-UP STATE = ALL ZEROS, under the explicit mapping too. [A] Table 17,
+// `init_file`: "If omitted, the default value for all contents is 0. If you
+// want to initialize the content to x on power-up simulation, refer to
+// power_up_uninitialized parameter", and `power_up_uninitialized` is the
+// parameter "to specify whether to initialize memory content data to X on
+// power-up simulation" — set FALSE below, with no `init_file`, which is the
+// same all-zero power-up [H] Table 2-4 states for the device ("Zero
+// (cleared)" for M10K output registers whether used or bypassed). The
+// behavioral model's `initial` block reproduces it, so the two halves agree
+// and the two X-assign modes agree with each other.
 //
 // WIDTH CONSTRAINT. `WIDTH` must be a multiple of 8 ([U] 3.9's divisibility
 // rule, at the pinned byte size) AND a legal M10K simple-dual-port port width
@@ -150,9 +228,33 @@
 // "orthogonal, hence unremarkable", but it is silence. OUTPUT_REG=0 is
 // therefore LINT- and TB-clean but not fit-confirmed here.
 //
-// Verified behaviorally by rtl/tb/prim_ram_sdp_be/ in both --x-assign 0 and
-// --x-assign unique builds at OUTPUT_REG 0 and 1 (contract rule 5: the
-// power-up initialization below is what makes the two X modes identical).
+// AMBIGUITY 3 (documented, not resolved): no consulted revision tabulates
+// read-enable support for the M10K specifically — [A]'s Table 8 predates the
+// block and names M9K/M144K, and the Cyclone V handbook [H] describes the read
+// enable without a per-mode support matrix. The clause is therefore read
+// across from the M9K row and corroborated by fits rather than by a statement
+// about M10K. It matters because the hold rule is a contract point consumers
+// rely on; a Quartus warning that `rden_b` is unsupported for this block would
+// be the signal to re-derive it, and the P16 re-fit is where that surfaces.
+//
+// The behavioral model is verified by rtl/tb/prim_ram_sdp_be/ in both
+// --x-assign 0 and --x-assign unique builds at OUTPUT_REG 0 and 1 (contract
+// rule 5: the power-up initialization below is what makes the two X modes
+// identical). The altsyncram mapping is verified only by the fit — see
+// MAPPING RATIONALE.
+// Frontend selector (see MAPPING RATIONALE). Either trigger selects the
+// Quartus branch: `ALTERA_RESERVED_QIS` is predefined by Quartus Prime Lite
+// 24.1std during synthesis, and `PRIM_RAM_SDP_BE_ALTSYNCRAM` is set explicitly
+// by the project (`VERILOG_MACRO`) so the mapping does not depend on the
+// implicit macro alone. The `elsif` chain means the selector is defined at most
+// once even when both triggers are present, and it is `undef`'d at the end of
+// the file so nothing leaks into a single-unit compilation.
+`ifdef ALTERA_RESERVED_QIS
+`define PRIM_RAM_SDP_BE_QUARTUS
+`elsif PRIM_RAM_SDP_BE_ALTSYNCRAM
+`define PRIM_RAM_SDP_BE_QUARTUS
+`endif
+
 module prim_ram_sdp_be #(
     parameter int WIDTH = 32,      // must be a multiple of 8 (see artifact 4)
     parameter int DEPTH = 256,
@@ -189,25 +291,160 @@ module prim_ram_sdp_be #(
     end
     endgenerate
 
-    // Storage, declared as an array of PACKED BYTE LANES — the shape the
-    // byte-enable inference template requires, so that the per-lane write
-    // below is recognized as a byteena rather than synthesized as a fabric
-    // merge. ramstyle steers the fitter to an M10K block (rather than MLABs
-    // or registers) and is the whole point of the wrapper existing. The
-    // attribute sits on the DECLARATION, never on a statement: the yosys
-    // frontend rejects statement attributes (multi-frontend subset rule).
-    (* ramstyle = "M10K" *)
+`ifdef PRIM_RAM_SDP_BE_QUARTUS
+    localparam int ADDR_W = $clog2(DEPTH);
+
+    // ------------------------------------------------------------------
+    // Artifact 2 — the Quartus mapping. Explicit `altsyncram` with
+    // `byteena_a`, because the inference route measured 4 M10K at this shape
+    // (MAPPING RATIONALE). Every parameter below is the encoding of one
+    // contract clause; the behavioral model in the `else` branch is written
+    // to the same clauses, and only the fit can check that they agree.
+    //
+    // Port B is read-only (`operation_mode` DUAL_PORT), so `wren_b` /
+    // `data_b` / `byteena_b` are tied off and `q_a` is unused — the tie-off
+    // set Quartus's own generated 2-PORT code carries.
+    //
+    // The two arms differ ONLY in `outdata_reg_b`. They are written out
+    // rather than folded into a ternary because a string parameter selected
+    // by `?:` is zero-padded to the wider operand, and whether the Quartus
+    // frontend then still matches it against `"CLOCK0"` is not something any
+    // local gate can check — the one place in this file where duplication is
+    // cheaper than an untestable assumption.
+    generate
+    if (OUTPUT_REG != 0) begin : g_alt_out_reg
+        altsyncram #(
+            .address_aclr_b                    ("NONE"),
+            .address_reg_b                     ("CLOCK0"),
+            .byte_size                         (BYTE_W),
+            .clock_enable_input_a              ("BYPASS"),
+            .clock_enable_input_b              ("BYPASS"),
+            .clock_enable_output_b             ("BYPASS"),
+            .intended_device_family            ("Cyclone V"),
+            .lpm_type                          ("altsyncram"),
+            .numwords_a                        (DEPTH),
+            .numwords_b                        (DEPTH),
+            .operation_mode                    ("DUAL_PORT"),
+            .outdata_aclr_b                    ("NONE"),
+            .outdata_reg_b                     ("CLOCK0"),
+            .power_up_uninitialized            ("FALSE"),
+            .ram_block_type                    ("M10K"),
+            // Required whenever rden_b is connected: the parameter defaults
+            // to CLOCK1, which demands a second clock this single-clock
+            // wrapper does not have (Quartus 24.1std error 272006). CLOCK0
+            // clocks the read enable with the read address, matching the
+            // model's `if (ren)` on the same edge — and matching what the
+            // refuted inference route reported (RDCONTROL_REG_B = CLOCK0).
+            .rdcontrol_reg_b                   ("CLOCK0"),
+            .read_during_write_mode_mixed_ports("DONT_CARE"),
+            .width_a                           (WIDTH),
+            .width_b                           (WIDTH),
+            .width_byteena_a                   (LANES),
+            .widthad_a                         (ADDR_W),
+            .widthad_b                         (ADDR_W)
+        ) u_altsyncram (
+            .address_a     (waddr),
+            .address_b     (raddr),
+            .byteena_a     (wben),
+            .clock0        (clk),
+            .data_a        (wdata),
+            .rden_b        (ren),
+            .wren_a        (wen),
+            .q_b           (rdata_q),
+            .aclr0         (1'b0),
+            .aclr1         (1'b0),
+            .addressstall_a(1'b0),
+            .addressstall_b(1'b0),
+            .byteena_b     (1'b1),
+            .clock1        (1'b1),
+            .clocken0      (1'b1),
+            .clocken1      (1'b1),
+            .clocken2      (1'b1),
+            .clocken3      (1'b1),
+            .data_b        ({WIDTH{1'b1}}),
+            .eccstatus     (),
+            .q_a           (),
+            .rden_a        (1'b1),
+            .wren_b        (1'b0)
+        );
+    end else begin : g_alt_out_bypass
+        altsyncram #(
+            .address_aclr_b                    ("NONE"),
+            .address_reg_b                     ("CLOCK0"),
+            .byte_size                         (BYTE_W),
+            .clock_enable_input_a              ("BYPASS"),
+            .clock_enable_input_b              ("BYPASS"),
+            .clock_enable_output_b             ("BYPASS"),
+            .intended_device_family            ("Cyclone V"),
+            .lpm_type                          ("altsyncram"),
+            .numwords_a                        (DEPTH),
+            .numwords_b                        (DEPTH),
+            .operation_mode                    ("DUAL_PORT"),
+            .outdata_aclr_b                    ("NONE"),
+            .outdata_reg_b                     ("UNREGISTERED"),
+            .power_up_uninitialized            ("FALSE"),
+            .ram_block_type                    ("M10K"),
+            // Required whenever rden_b is connected: the parameter defaults
+            // to CLOCK1, which demands a second clock this single-clock
+            // wrapper does not have (Quartus 24.1std error 272006). CLOCK0
+            // clocks the read enable with the read address, matching the
+            // model's `if (ren)` on the same edge — and matching what the
+            // refuted inference route reported (RDCONTROL_REG_B = CLOCK0).
+            .rdcontrol_reg_b                   ("CLOCK0"),
+            .read_during_write_mode_mixed_ports("DONT_CARE"),
+            .width_a                           (WIDTH),
+            .width_b                           (WIDTH),
+            .width_byteena_a                   (LANES),
+            .widthad_a                         (ADDR_W),
+            .widthad_b                         (ADDR_W)
+        ) u_altsyncram (
+            .address_a     (waddr),
+            .address_b     (raddr),
+            .byteena_a     (wben),
+            .clock0        (clk),
+            .data_a        (wdata),
+            .rden_b        (ren),
+            .wren_a        (wen),
+            .q_b           (rdata_q),
+            .aclr0         (1'b0),
+            .aclr1         (1'b0),
+            .addressstall_a(1'b0),
+            .addressstall_b(1'b0),
+            .byteena_b     (1'b1),
+            .clock1        (1'b1),
+            .clocken0      (1'b1),
+            .clocken1      (1'b1),
+            .clocken2      (1'b1),
+            .clocken3      (1'b1),
+            .data_b        ({WIDTH{1'b1}}),
+            .eccstatus     (),
+            .q_a           (),
+            .rden_a        (1'b1),
+            .wren_b        (1'b0)
+        );
+    end
+    endgenerate
+`else
+    // ------------------------------------------------------------------
+    // Artifact 1 — the behavioral model. Storage as an array of PACKED BYTE
+    // LANES, written lane by lane under `wben`. This is no longer a Quartus
+    // inference template (the fitter split it four ways; MAPPING RATIONALE),
+    // so the `ramstyle` attribute is gone with it: nothing here is
+    // synthesized. What the shape still buys is readability of the masking
+    // rule and a one-to-one correspondence with `byteena_a`.
     logic [LANES-1:0][BYTE_W-1:0] mem_q [DEPTH];
 
     // Read-data register behind the registered address (M10K read path
     // stage 1; present whether or not the block's output register is used).
     logic [WIDTH-1:0] rd_s1_q;
 
-    // Power-up state, artifact 4: contents and outputs all-zero. `initial`
-    // is permitted ONLY inside rtl/prim/ (rtl/CLAUDE.md rule 5: power-up
-    // init lives in the wrappers), and it is required here — BRAM has no
-    // reset, so this initialization IS the documented power-up value, and
-    // it is what makes --x-assign 0 and --x-assign unique agree.
+    // Power-up state, artifact 4: contents and outputs all-zero — the same
+    // state `power_up_uninitialized("FALSE")` with no `init_file` gives the
+    // real block. `initial` is permitted ONLY inside rtl/prim/
+    // (rtl/CLAUDE.md rule 5: power-up init lives in the wrappers), and it is
+    // required here — BRAM has no reset, so this initialization IS the
+    // documented power-up value, and it is what makes --x-assign 0 and
+    // --x-assign unique agree.
     initial begin
         for (int i = 0; i < DEPTH; i++) begin
             mem_q[i] = '0;
@@ -215,11 +452,11 @@ module prim_ram_sdp_be #(
         rd_s1_q = '0;
     end
 
-    // Intel's recommended single-clock byte-enabled SDP inference template:
-    // the lane-masked write and the registered read in one clocked process,
+    // The lane-masked write and the registered read in one clocked process,
     // no bypass path. The nonblocking read of mem_q is what gives the model
     // old-data on a same-address collision (see artifact 4 — legal, never
-    // promised).
+    // promised, and mapped to `read_during_write_mode_mixed_ports`
+    // "DONT_CARE" on the Quartus side).
     //
     // MULTIDRIVEN waiver: Verilator flags any scalar written by both an
     // initial block and an always_ff. Here that pairing is the mandated
@@ -245,7 +482,8 @@ module prim_ram_sdp_be #(
     if (OUTPUT_REG != 0) begin : g_out_reg
         // The block's own output register, enabled by the read request
         // pipelined alongside its data so an accepted read updates rdata_q
-        // exactly once and no other cycle updates it at all.
+        // exactly once and no other cycle updates it at all — the model of
+        // `rden_b`'s documented hold ([A] p.15).
         logic             ren_s1_q;
         logic [WIDTH-1:0] rd_s2_q;
 
@@ -270,5 +508,11 @@ module prim_ram_sdp_be #(
         assign rdata_q = rd_s1_q;
     end
     endgenerate
+`endif
 
 endmodule
+
+// Selector scope ends with the file (see MAPPING RATIONALE).
+`ifdef PRIM_RAM_SDP_BE_QUARTUS
+`undef PRIM_RAM_SDP_BE_QUARTUS
+`endif

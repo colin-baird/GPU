@@ -4,6 +4,14 @@
 # This is P5's default shape with per-byte write enables added, so the two fits
 # subtract: any block-count or slack difference is the price of the byte
 # enables (assertions in expected.json).
+# The wrapper carries two implementations of one contract (see its MAPPING
+# RATIONALE): a behavioral model for Verilator/yosys and an explicit altsyncram
+# with byteena_a for Quartus. VERILOG_MACRO below selects the altsyncram branch
+# explicitly, so the mapping does not depend on Quartus's own
+# ALTERA_RESERVED_QIS being defined for SystemVerilog inputs. If the model
+# branch were ever taken here, the map report would show FOUR 256x8 DUAL_PORT
+# altsyncrams (Info 276029 per byte lane) and m10k == 1 would fail -- the exact
+# signature of the refuted inference route.
 # Sources are rsync'd flat into the job dir; the file set is hand-synced to
 # rtl/synth_probe_ram_sdp_be.f until the generator lands.
 set rev ram_be
@@ -16,6 +24,7 @@ set_global_assignment -name DEVICE 5CSEBA6U23I7
 # Rosetta (quartus_map hangs). See resources/quartus_synthesis_worker.md rule 1.
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_ram_sdp_be
+set_global_assignment -name VERILOG_MACRO "PRIM_RAM_SDP_BE_ALTSYNCRAM=1"
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp_be.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_ram_sdp_be.sv
 set_global_assignment -name SDC_FILE clocks.sdc

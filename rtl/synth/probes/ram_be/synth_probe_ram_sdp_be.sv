@@ -8,13 +8,18 @@
 //
 // This is P5's 256x32 shape with `wben` added, so the two fits SUBTRACT: P5
 // already pins 1 M10K / 0 DSP / +3.55 ns for the plain wrapper, and any
-// difference here is the price of the byte enables. The claim under test is
-// that there is none — that the fitter recognizes the byte-lane write template
-// as the M10K's own `byteena` rather than widening the array or building a
-// fabric read-modify-write merge. MORE than one block means the byte-enable
-// inference failed and the wrapper needs an explicit altsyncram mapping (a
-// user decision, per the wrapper header's artifact-2 note); any DSP would be
-// nonsense.
+// difference here is the price of the byte enables.
+//
+// Round 1 (inference-mapped wrapper) FAILED at 4 M10K: the map stage split the
+// per-lane write loop into four independent 256x8 blocks instead of one 256x32
+// with `byteena_a`. The wrapper's artifact 2 is now an explicit `altsyncram`
+// with `byteena_a`, selected by the `PRIM_RAM_SDP_BE_ALTSYNCRAM` macro
+// setup.tcl defines, and this probe re-asks the same question of the new
+// mapping: does ONE block with byte enables come back, at 150 MHz, for the
+// price of nothing? Four blocks again would mean the macro did not reach the
+// wrapper (the model branch was synthesized); any other count means the
+// explicit instantiation is not landing where its parameters say. Any DSP
+// would be nonsense.
 //
 // One wrapper instance, registered on both sides so nothing about the RAM
 // can be trimmed and STA sees real reg->reg paths through the block: the
