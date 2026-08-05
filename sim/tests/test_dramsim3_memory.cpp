@@ -958,3 +958,398 @@ TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
     CHECK(mem.in_flight_count() == 0);
     CHECK(mem.is_idle());
 }
+
+// ── Fabric-side Avalon port model (spec sec 5.6 / 5.6.1) ────────────────────
+
+namespace {
+
+// A config with an explicit fabric/DRAM clock ratio. The default ratio makes
+// the DRAM clock slow enough that the DRAM half issues no ClockTick at all
+// for the length of a port test (ticks_per_fabric = 0.001): the request FIFO
+// then accumulates every staged chunk in push order and never drains, so the
+// outbound port's per-cycle behaviour is directly readable off
+// request_fifo.current() — FIFO index == the fabric cycle the beat was
+// driven. Tests probing the other direction pass their own ratio (a fast DRAM
+// isolates the return channel; a quarter-rate DRAM holds chunks undrained).
+SimConfig make_port_config(const char* tag, double fpga_mhz = 1000.0,
+                           double dram_mhz = 1.0) {
+    SimConfig c = make_dramsim3_config(4, tag);
+    c.fpga_clock_mhz = fpga_mhz;
+    c.dram_clock_mhz = dram_mhz;
+    c.validate();
+    return c;
+}
+
+// Byte address of chunk `i` of `line_addr` under the default 128 B line /
+// 32 B burst geometry.
+uint64_t chunk_addr(const SimConfig& cfg, uint32_t line_addr, uint32_t i) {
+    return static_cast<uint64_t>(line_addr) * cfg.cache_line_size_bytes +
+           static_cast<uint64_t>(i) * cfg.dramsim3_bytes_per_burst;
+}
+
+} // namespace
+
+TEST_CASE("DRAMSim3Memory: a write burst drives one writedata beat per fabric cycle",
+          "[dramsim3_memory]") {
+    // Spec sec 5.6.1: a 128 B line moves as one 4-beat burst on the 256-bit
+    // f2h_sdram port — the burst occupies command + writedata for
+    // chunks_per_line consecutive cycles, one chunk entering the CDC request
+    // FIFO per beat. A backend that staged the whole line's chunks in the
+    // submit cycle would model a port four times as wide as the attach.
+    Stats stats;
+    SimConfig cfg = make_port_config("burstbeats");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+    const uint32_t beats = mem.chunks_per_line();
+    REQUIRE(beats == 4u);
+
+    constexpr uint32_t kLine = 0x30;
+    REQUIRE(mem.submit_write(kLine));
+    f.mem.commit();
+    f.commit_cross_stage();
+    // Beat 1 only — not the whole line.
+    CHECK(mem.request_fifo_size() == 1u);
+
+    for (uint32_t beat = 2; beat <= beats; ++beat) {
+        f.tick();
+        CHECK(mem.request_fifo_size() == beat);
+    }
+    // The burst ends after exactly `beats` beats; the port drives nothing more.
+    f.tick();
+    f.tick();
+    CHECK(mem.request_fifo_size() == beats);
+
+    const auto& q = f.request_fifo.current();
+    REQUIRE(q.size() == beats);
+    for (uint32_t i = 0; i < beats; ++i) {
+        CHECK(q[i].is_write);
+        CHECK(q[i].line_addr == kLine);
+        CHECK(q[i].chunk_byte_addr == chunk_addr(cfg, kLine, i));
+    }
+}
+
+TEST_CASE("DRAMSim3Memory: back-to-back writes sustain one line per burst length",
+          "[dramsim3_memory]") {
+    // Spec sec 5.6.1: writes never reorder and a burst is never interleaved,
+    // so a second write's first beat cannot be driven until the first write's
+    // burst has released the port — an initiation interval of chunks_per_line
+    // fabric cycles per write line.
+    Stats stats;
+    SimConfig cfg = make_port_config("burstb2b");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+    const uint32_t beats = mem.chunks_per_line();
+
+    constexpr uint32_t kFirst  = 0x40;
+    constexpr uint32_t kSecond = 0x41;
+    REQUIRE(mem.submit_write(kFirst));
+    REQUIRE(mem.submit_write(kSecond));   // accepted, but queued behind the burst
+    f.mem.commit();
+    f.commit_cross_stage();
+    CHECK(mem.request_fifo_size() == 1u);
+
+    // Cycles 1..beats-1 belong to the first line; the second line's first beat
+    // cannot appear before cycle `beats`.
+    for (uint32_t c = 1; c < beats; ++c) {
+        f.tick();
+        REQUIRE(mem.request_fifo_size() == c + 1u);
+        CHECK(f.request_fifo.current()[c].line_addr == kFirst);
+    }
+    f.tick();
+    REQUIRE(mem.request_fifo_size() == beats + 1u);
+    const auto& q = f.request_fifo.current();
+    CHECK(q[beats].line_addr == kSecond);
+    CHECK(q[beats].is_write);
+    CHECK(q[beats].chunk_byte_addr == chunk_addr(cfg, kSecond, 0));
+}
+
+TEST_CASE("DRAMSim3Memory: an uncontended read command posts its whole burst "
+          "in one cycle", "[dramsim3_memory]") {
+    // Spec sec 5.6.1: a read occupies the port for a single command cycle
+    // (burstcount = chunks_per_line); the data returns on the separate
+    // read-return channel. The command must therefore not be beat-serialized
+    // the way a write burst is, and must add no cycles over a wrapper driving
+    // the bus as the command arrives.
+    Stats stats;
+    SimConfig cfg = make_port_config("readcmd");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+    const uint32_t beats = mem.chunks_per_line();
+
+    constexpr uint32_t kLine = 0x50;
+    constexpr uint32_t kId   = 3;
+    REQUIRE(mem.submit_read(kLine, kId));
+    f.mem.commit();
+    f.commit_cross_stage();
+    CHECK(mem.request_fifo_size() == beats);
+    CHECK_FALSE(mem.next_request_stall());
+
+    const auto& q = f.request_fifo.current();
+    REQUIRE(q.size() == beats);
+    for (uint32_t i = 0; i < beats; ++i) {
+        CHECK_FALSE(q[i].is_write);
+        CHECK(q[i].line_addr == kLine);
+        CHECK(q[i].mshr_id == kId);
+        CHECK(q[i].chunk_byte_addr == chunk_addr(cfg, kLine, i));
+    }
+
+    // The command is done: no further chunks trickle out on later cycles.
+    f.tick();
+    f.tick();
+    CHECK(mem.request_fifo_size() == beats);
+}
+
+TEST_CASE("DRAMSim3Memory: a same-cycle read and write never share the outbound port",
+          "[dramsim3_memory]") {
+    // Spec sec 5.6.1: `read` and `write` are never asserted concurrently, and
+    // sec 5.6 gives the read the port unconditionally when both queues have a
+    // head. The write is still accepted (the cache's no-retry invariant holds)
+    // but its first beat is deferred to a later cycle — a port that admitted
+    // both in one cycle would model two independent command ports.
+    Stats stats;
+    SimConfig cfg = make_port_config("porttie");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+    const uint32_t beats = mem.chunks_per_line();
+
+    constexpr uint32_t kReadLine  = 0x60;
+    constexpr uint32_t kWriteLine = 0x61;
+    // Mirrors evaluate_fabric's drain order: the read request slot first.
+    REQUIRE(mem.submit_read(kReadLine, 1));
+    REQUIRE(mem.submit_write(kWriteLine));
+    f.mem.commit();
+    f.commit_cross_stage();
+
+    // Only the read's burst was posted this cycle.
+    REQUIRE(mem.request_fifo_size() == beats);
+    for (uint32_t i = 0; i < beats; ++i) {
+        CHECK_FALSE(f.request_fifo.current()[i].is_write);
+    }
+
+    // The write's beats follow, one per cycle, strictly behind every read chunk.
+    for (uint32_t c = 1; c <= beats; ++c) {
+        f.tick();
+        REQUIRE(mem.request_fifo_size() == beats + c);
+        const auto& e = f.request_fifo.current()[beats + c - 1];
+        CHECK(e.is_write);
+        CHECK(e.line_addr == kWriteLine);
+        CHECK(e.chunk_byte_addr == chunk_addr(cfg, kWriteLine, c - 1));
+    }
+}
+
+TEST_CASE("DRAMSim3Memory: a read never preempts a write burst but outranks a "
+          "queued write", "[dramsim3_memory]") {
+    // Two arbitration rules at once (spec sec 5.6 / 5.6.1):
+    //   - a burst in progress is never preempted, so a read arriving mid-burst
+    //     waits for the burst's remaining beats rather than splitting it;
+    //   - once the port frees, a queued read wins over a queued write
+    //     unconditionally and without aging.
+    // Both contenders are made to arrive on the same cycle so the arbiter is
+    // genuinely exercised, not just the single-source path.
+    Stats stats;
+    SimConfig cfg = make_port_config("readvsburst");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+    const uint32_t beats = mem.chunks_per_line();
+
+    constexpr uint32_t kBurstLine  = 0x70;   // burst already in progress
+    constexpr uint32_t kReadLine   = 0x71;
+    constexpr uint32_t kQueuedWrite = 0x72;
+
+    REQUIRE(mem.submit_write(kBurstLine));   // beat 1 posted now
+    // Both a read and a write arrive on the next fabric cycle, mid-burst.
+    mem.set_next_read_request(kReadLine, 2);
+    mem.set_next_write_request(kQueuedWrite);
+    f.mem.commit();
+    f.commit_cross_stage();
+    REQUIRE(mem.request_fifo_size() == 1u);
+
+    // Cycles 1..beats-1: the burst keeps the port; nothing else is interleaved.
+    for (uint32_t c = 1; c < beats; ++c) {
+        f.tick();
+        REQUIRE(mem.request_fifo_size() == c + 1u);
+        const auto& e = f.request_fifo.current()[c];
+        CHECK(e.is_write);
+        CHECK(e.line_addr == kBurstLine);
+    }
+
+    // The cycle the burst releases the port, the queued READ takes it — the
+    // whole command posts at once.
+    f.tick();
+    REQUIRE(mem.request_fifo_size() == 2u * beats);
+    for (uint32_t i = 0; i < beats; ++i) {
+        const auto& e = f.request_fifo.current()[beats + i];
+        CHECK_FALSE(e.is_write);
+        CHECK(e.line_addr == kReadLine);
+    }
+
+    // Only then does the queued write burst start, one beat per cycle.
+    for (uint32_t c = 1; c <= beats; ++c) {
+        f.tick();
+        REQUIRE(mem.request_fifo_size() == 2u * beats + c);
+        const auto& e = f.request_fifo.current()[2u * beats + c - 1];
+        CHECK(e.is_write);
+        CHECK(e.line_addr == kQueuedWrite);
+        CHECK(e.chunk_byte_addr == chunk_addr(cfg, kQueuedWrite, c - 1));
+    }
+    // Nothing was dropped and nothing extra was driven.
+    CHECK(mem.request_fifo_size() == 3u * beats);
+}
+
+TEST_CASE("DRAMSim3Memory: read fills stream back one line per burst length",
+          "[dramsim3_memory]") {
+    // Spec sec 5.6.1: a completed line returns over chunks_per_line
+    // readdatavalid beats and is presented to the cache on the final beat, so
+    // fill delivery is bounded to one line per chunks_per_line fabric cycles
+    // regardless of how fast DRAM retires the underlying chunks. The DRAM
+    // clock here is 64x the fabric clock, so DRAM retires lines faster than
+    // one per fabric cycle — every gap observed below is the return channel's,
+    // not DRAM's. A return path that delivered on completion would show gaps
+    // of about one cycle.
+    Stats stats;
+    SimConfig cfg = make_port_config("returnbeats", 50.0, 3200.0);
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+    const uint32_t beats = mem.chunks_per_line();
+
+    constexpr uint32_t N = 4;
+    for (uint32_t i = 0; i < N; ++i) {
+        REQUIRE(mem.submit_read(0x900 + i, i));
+    }
+    f.mem.commit();
+    f.commit_cross_stage();
+
+    // Responses are left queued so each arrival is visible as a size step.
+    std::vector<uint32_t> arrival_cycles;
+    std::size_t prev = 0;
+    bool one_per_cycle = true;
+    bool in_flight_conserved = true;
+    bool idle_while_streaming = false;
+    for (uint32_t c = 1; c <= 4000 && arrival_cycles.size() < N; ++c) {
+        f.tick();
+        const std::size_t now = mem.response_count();
+        if (now - prev > 1u) one_per_cycle = false;
+        if (now > prev) arrival_cycles.push_back(c);
+        prev = now;
+        // A read past DRAM completion is still in flight until its final beat.
+        if (mem.in_flight_count() + mem.response_count() != N) {
+            in_flight_conserved = false;
+        }
+        if (arrival_cycles.size() < N && mem.is_idle()) idle_while_streaming = true;
+    }
+    REQUIRE(arrival_cycles.size() == N);
+    CHECK(one_per_cycle);
+    CHECK(in_flight_conserved);
+    CHECK_FALSE(idle_while_streaming);
+
+    for (std::size_t i = 1; i < arrival_cycles.size(); ++i) {
+        INFO("arrival " << i << " at cycle " << arrival_cycles[i]
+             << ", previous at " << arrival_cycles[i - 1]);
+        CHECK(arrival_cycles[i] - arrival_cycles[i - 1] >= beats);
+    }
+    CHECK(arrival_cycles.back() - arrival_cycles.front() >= (N - 1) * beats);
+
+    // Drain and confirm nothing leaked through the return channel.
+    while (mem.next_has_response()) {
+        (void)pop_response(f);
+        f.commit_cross_stage();
+    }
+    CHECK(mem.in_flight_count() == 0u);
+    CHECK(mem.is_idle());
+}
+
+TEST_CASE("DRAMSim3Memory: the write-region bound covers queued and in-burst chunks",
+          "[dramsim3_memory]") {
+    // The write region is write_buffer_depth lines deep (spec sec 5.6). A
+    // bound that counted only chunks already resident in the request FIFO
+    // would accept far more lines than the region holds, since a queued
+    // command and an in-progress burst have most of their chunks still
+    // outside the FIFO. Here the DRAM clock is a quarter of the fabric clock,
+    // so nothing has drained when the third line is offered.
+    Stats stats;
+    SimConfig cfg = make_port_config("writeregionqueued", 400.0, 100.0);
+    cfg.write_buffer_depth = 2;
+    cfg.max_outstanding_writes = 4;
+    cfg.dramsim3_request_fifo_depth =
+        (cfg.num_mshrs + cfg.copy_engine_max_inflight + cfg.write_buffer_depth) *
+        (cfg.cache_line_size_bytes / cfg.dramsim3_bytes_per_burst);
+    cfg.validate();
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+
+    constexpr uint32_t kA = 0x80;
+    constexpr uint32_t kB = 0x81;
+    constexpr uint32_t kC = 0x82;
+    REQUIRE(mem.submit_write(kA));        // burst starts
+    REQUIRE(mem.submit_write(kB));        // queued behind it
+    CHECK_FALSE(mem.submit_write(kC));    // region full: only one beat is in the FIFO
+    f.mem.commit();
+    f.commit_cross_stage();
+    CHECK(mem.request_fifo_size() == 1u);
+    CHECK(stats.external_memory_writes == 2u);
+
+    // The backward stall reports the same saturation to the cache.
+    f.mem.evaluate_fabric();
+    CHECK(mem.next_request_stall());
+    f.mem.evaluate_dram();
+    f.mem.commit();
+    f.commit_cross_stage();
+
+    // Acceptance resumes once the DRAM half has drained a line's worth of
+    // chunks out of the region.
+    uint32_t accept_cycle = 0;
+    for (uint32_t c = 1; c <= 20000; ++c) {
+        f.tick();
+        if (mem.submit_write(kC)) {
+            accept_cycle = c;
+            break;
+        }
+    }
+    CHECK(accept_cycle > 0u);
+    CHECK(stats.external_memory_writes == 3u);
+    f.mem.commit();
+    f.commit_cross_stage();
+
+    // All three lines retire, one ack each, and the port drains fully.
+    uint32_t acks = 0;
+    for (uint32_t c = 0; c < 20000 && acks < 3u; ++c) {
+        f.tick();
+        while (mem.current_has_write_ack()) {
+            const auto ack = pop_write_ack(f);
+            f.commit_cross_stage();
+            CHECK(ack.is_write);
+            ++acks;
+        }
+    }
+    CHECK(acks == 3u);
+    CHECK(mem.request_fifo_size() == 0u);
+    CHECK(mem.in_flight_count() == 0u);
+    CHECK(mem.is_idle());
+}
+
+TEST_CASE("DRAMSim3Memory: idle stays false while the outbound port has work "
+          "queued", "[dramsim3_memory]") {
+    // A command accepted into pending_read_cmds_ / pending_write_cmds_, or a
+    // burst part-way through its beats, is work the backend still owes. An
+    // is_idle() that inspected only the request FIFO and the completion queues
+    // would report quiescence with commands still queued, and a launch-teardown
+    // check gated on it would tear down mid-transfer.
+    Stats stats;
+    SimConfig cfg = make_port_config("portidle");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+    const uint32_t beats = mem.chunks_per_line();
+
+    REQUIRE(mem.submit_write(0x90));   // burst in progress
+    mem.set_next_read_request(0x91, 0);
+    f.mem.commit();
+    f.commit_cross_stage();
+    CHECK_FALSE(mem.is_idle());
+
+    for (uint32_t c = 0; c < 3u * beats; ++c) {
+        f.tick();
+        CHECK_FALSE(mem.is_idle());
+    }
+    // The read is in flight and the write is unacked: both are counted.
+    CHECK(mem.in_flight_count() >= 2u);
+}

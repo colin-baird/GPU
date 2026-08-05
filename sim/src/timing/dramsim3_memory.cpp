@@ -47,10 +47,12 @@ DRAMSim3Memory::DRAMSim3Memory(const SimConfig& cfg, Stats& stats)
     read_assembly_.initialize(
         std::vector<ReadAssembly>(cfg.num_mshrs + cfg.copy_engine_max_inflight));
     register_state(&read_request_, &write_request_,
-                   &write_chunks_in_fifo_, &unscheduled_write_acks_,
+                   &write_chunks_outstanding_, &unscheduled_write_acks_,
                    &head_write_chunks_issued_, &pending_write_acks_,
                    &read_assembly_, &read_chunk_to_mshr_,
-                   &phase_, &dram_ticks_);
+                   &phase_, &dram_ticks_,
+                   &pending_read_cmds_, &pending_write_cmds_, &write_burst_,
+                   &completed_reads_, &read_return_);
     rebuild_memory_system();
 }
 
@@ -113,41 +115,72 @@ bool DRAMSim3Memory::submit_read(uint32_t line_addr, uint32_t mshr_id) {
     a.active           = true;
     a.submit_cycle     = fabric_cycle_;
 
-    const uint64_t base = static_cast<uint64_t>(line_addr) * line_size_;
-    for (uint32_t i = 0; i < chunks_per_line_; ++i) {
-        DRAMSim3PendingChunk chunk;
-        chunk.chunk_byte_addr = base + static_cast<uint64_t>(i) * bytes_per_burst_;
-        chunk.line_addr = line_addr;
-        chunk.mshr_id = mshr_id;
-        chunk.is_write = false;
-        if (request_fifo_) request_fifo_->stage_push(chunk);
+    // Outbound-port arbitration (spec §5.6.1): a read command occupies the
+    // shared port for one cycle. When the port is free this cycle and no
+    // earlier read is queued ahead, issue directly — the uncontended path is
+    // cycle-identical to a wrapper driving the bus as the command arrives.
+    // Otherwise queue; the sequencer issues it on the next free cycle
+    // (reads strictly over writes, never preempting a burst in progress).
+    if (!next_port_claimed_.value() &&
+        pending_read_cmds_.current_size() + pending_read_cmds_.pushes_staged() == 0) {
+        issue_read_chunks(line_addr, mshr_id);
+        next_port_claimed_.drive(true);
+    } else {
+        pending_read_cmds_.stage_push(ReadCmd{line_addr, mshr_id});
     }
     stats_.external_memory_reads++;
     return true;
+}
+
+void DRAMSim3Memory::stage_chunk(uint32_t line_addr, uint32_t chunk_idx,
+                                 uint32_t mshr_id, bool is_write) {
+    DRAMSim3PendingChunk chunk;
+    chunk.chunk_byte_addr = static_cast<uint64_t>(line_addr) * line_size_ +
+                            static_cast<uint64_t>(chunk_idx) * bytes_per_burst_;
+    chunk.line_addr = line_addr;
+    chunk.mshr_id = mshr_id;
+    chunk.is_write = is_write;
+    if (request_fifo_) request_fifo_->stage_push(chunk);
+}
+
+void DRAMSim3Memory::issue_read_chunks(uint32_t line_addr, uint32_t mshr_id) {
+    // One command cycle posts the whole burstcount = chunks_per_line read;
+    // the chunks enter the CDC request FIFO together, representing the
+    // controller-side burst the single command names.
+    for (uint32_t i = 0; i < chunks_per_line_; ++i) {
+        stage_chunk(line_addr, i, mshr_id, /*is_write=*/false);
+    }
 }
 
 bool DRAMSim3Memory::submit_write(uint32_t line_addr) {
     // Fabric-clock half. The write-region bound is checked against the
     // committed write-chunk count plus any same-cycle pushes that have not
     // yet committed — those are tracked through the staged
-    // write_chunks_in_fifo_ counter (next_mut(), still pre-commit). Writes
+    // write_chunks_outstanding_ counter (next_mut(), still pre-commit). Writes
     // are confined to write_region_capacity_ * chunks_per_line slots; beyond
     // that, return false so the cache holds the entry in its write_buffer
     // and retries.
-    const uint32_t staged_write_chunks = write_chunks_in_fifo_.next();
+    const uint32_t staged_write_chunks = write_chunks_outstanding_.next();
     if (staged_write_chunks + chunks_per_line_ > write_region_capacity_) {
         return false;
     }
-    const uint64_t base = static_cast<uint64_t>(line_addr) * line_size_;
-    for (uint32_t i = 0; i < chunks_per_line_; ++i) {
-        DRAMSim3PendingChunk chunk;
-        chunk.chunk_byte_addr = base + static_cast<uint64_t>(i) * bytes_per_burst_;
-        chunk.line_addr = line_addr;
-        chunk.mshr_id = 0;
-        chunk.is_write = true;
-        if (request_fifo_) request_fifo_->stage_push(chunk);
+    // Outbound-port arbitration (spec §5.6.1): a write burst occupies the
+    // shared port for chunks_per_line consecutive beat cycles. Start the
+    // burst this cycle only when the port is free and no earlier write is
+    // queued or in flight; otherwise queue behind them (writes never
+    // reorder). write_chunks_outstanding_ counts a write's chunks from
+    // acceptance here until DRAM pop, so the write-region bound and the
+    // backward stall cover queued-but-unissued bursts too.
+    const bool burst_busy =
+        write_burst_.current().active || write_burst_.next().active;
+    if (!next_port_claimed_.value() && !burst_busy &&
+        pending_write_cmds_.current_size() + pending_write_cmds_.pushes_staged() == 0) {
+        start_write_burst(line_addr);
+        next_port_claimed_.drive(true);
+    } else {
+        pending_write_cmds_.stage_push(line_addr);
     }
-    write_chunks_in_fifo_.next_mut() += chunks_per_line_;
+    write_chunks_outstanding_.next_mut() += chunks_per_line_;
     stats_.external_memory_writes++;
     // Register exactly one synthetic write ack for this write-through — 1:1
     // with the cache's outstanding-write counter, with no same-line folding.
@@ -182,15 +215,108 @@ void DRAMSim3Memory::set_next_write_request(uint32_t line_addr) {
     trace_write_request(line_addr);
 }
 
+void DRAMSim3Memory::start_write_burst(uint32_t line_addr) {
+    // First writedata beat: chunk 0 enters the CDC request FIFO this cycle;
+    // the sequencer pushes one further chunk per cycle until the burst
+    // completes.
+    stage_chunk(line_addr, 0, /*mshr_id=*/0, /*is_write=*/true);
+    auto& wb = write_burst_.next_mut();
+    wb.line_addr = line_addr;
+    wb.next_chunk = 1;
+    wb.active = (chunks_per_line_ > 1);
+}
+
+void DRAMSim3Memory::advance_fabric_port() {
+    // Outbound-port sequencer, one action per fabric cycle. Priority:
+    // continue an in-progress write burst (a burst is never preempted),
+    // else issue a queued read command (reads strictly over writes,
+    // §5.6 wrapper-face arbitration), else start a queued write burst.
+    // Runs before the request-slot drain so a same-cycle new submit sees
+    // the port already claimed and queues behind.
+    next_port_claimed_.reset();
+
+    const WriteBurst& wb = write_burst_.current();
+    if (wb.active) {
+        stage_chunk(wb.line_addr, wb.next_chunk, /*mshr_id=*/0, /*is_write=*/true);
+        auto& next = write_burst_.next_mut();
+        next.next_chunk = wb.next_chunk + 1;
+        if (next.next_chunk == chunks_per_line_) next.active = false;
+        next_port_claimed_.drive(true);
+        return;
+    }
+    if (!pending_read_cmds_.current_empty()) {
+        const ReadCmd& cmd = pending_read_cmds_.current_front();
+        issue_read_chunks(cmd.line_addr, cmd.mshr_id);
+        pending_read_cmds_.stage_pop();
+        next_port_claimed_.drive(true);
+        return;
+    }
+    if (!pending_write_cmds_.current_empty()) {
+        start_write_burst(pending_write_cmds_.current_front());
+        pending_write_cmds_.stage_pop();
+        next_port_claimed_.drive(true);
+    }
+}
+
+void DRAMSim3Memory::deliver_read_response(const MemoryResponse& resp,
+                                           uint64_t submit_cycle) {
+    // Final readdatavalid beat: present the line to the cache. The latency
+    // stat is stamped here — delivery is what the cache observes.
+    assert(mem_responses_ &&
+           "DRAMSim3Memory: mem_responses_ back-pointer required for completion");
+    const std::size_t depth =
+        mem_responses_->current_size() + mem_responses_->pushes_staged() + 1u;
+    assert(depth <= read_response_queue_capacity_ &&
+           "DRAMSim3Memory read response queue overflow on read completion");
+    mem_responses_->stage_push(resp);
+    stats_.external_read_latency_total += (fabric_cycle_ - submit_cycle);
+    stats_.external_read_latency_count++;
+    if (depth > max_response_queue_) {
+        max_response_queue_ = depth;
+    }
+}
+
+void DRAMSim3Memory::advance_read_return() {
+    // Inbound readdatavalid beat sequencer: a completed line streams back
+    // over chunks_per_line beats on the read-return channel (independent of
+    // the outbound command/writedata port), delivering to the cache on the
+    // final beat — at most one line per chunks_per_line fabric cycles.
+    const ReadReturn& rr = read_return_.current();
+    if (rr.active) {
+        auto& next = read_return_.next_mut();
+        next.beats_left = rr.beats_left - 1;
+        if (next.beats_left == 0) {
+            deliver_read_response(rr.resp, rr.submit_cycle);
+            next.active = false;
+        }
+        return;
+    }
+    if (!completed_reads_.current_empty()) {
+        const CompletedRead& cr = completed_reads_.current_front();
+        completed_reads_.stage_pop();
+        if (chunks_per_line_ == 1) {
+            deliver_read_response(cr.resp, cr.submit_cycle);
+            return;
+        }
+        auto& next = read_return_.next_mut();
+        next.resp = cr.resp;
+        next.submit_cycle = cr.submit_cycle;
+        next.beats_left = chunks_per_line_ - 1;  // this cycle is beat 1
+        next.active = true;
+    }
+}
+
 void DRAMSim3Memory::evaluate_fabric() {
-    // Fabric-clock half. Drain current_*_request_ into staged request_fifo_
-    // pushes. No mid-cycle Q write — PulseReg<PendingMemoryRequest> defaults
-    // to T{} at the next commit via its post-flip reset (see reg.h).
+    // Fabric-clock half. Drain current_*_request_ into the fabric-port
+    // sequencer. No mid-cycle Q write — PulseReg<PendingMemoryRequest>
+    // defaults to T{} at the next commit via its post-flip reset (see reg.h).
     //
     // request_stall_ Wire follows the top-of-evaluate convention — reset()
     // here so a prior tick's drive(true) cannot leak into this tick if the
     // post-submit write-chunk count is now under the bound.
     request_stall_.reset();
+
+    advance_fabric_port();
 
     if (read_request_.current().valid) {
         submit_read(read_request_.current().line_addr,
@@ -199,13 +325,15 @@ void DRAMSim3Memory::evaluate_fabric() {
     if (write_request_.current().valid) {
         submit_write(write_request_.current().line_addr);
     }
+
+    advance_read_return();
     ++fabric_cycle_;
 
     // Drive the stall AFTER any same-cycle submit_write has staged its
     // chunks, so the cache's drain_write_buffer (which runs later in the
     // sweep, before mem_if.evaluate_dram) reads the post-fabric-half
     // write-region occupancy.
-    if (write_chunks_in_fifo_.next() + chunks_per_line_ > write_region_capacity_) {
+    if (write_chunks_outstanding_.next() + chunks_per_line_ > write_region_capacity_) {
         request_stall_.drive(true);
     }
 }
@@ -237,7 +365,7 @@ void DRAMSim3Memory::evaluate_dram() {
                         // counter decrements by one. The cache reads
                         // committed state and only sees this change after
                         // the fabric-cycle commit.
-                        write_chunks_in_fifo_.next_mut() -= 1u;
+                        write_chunks_outstanding_.next_mut() -= 1u;
                         // Count this chunk toward the head unscheduled
                         // write ack; when the line's last chunk is
                         // accepted, stamp the ack's release tick (issue
@@ -350,6 +478,11 @@ bool DRAMSim3Memory::is_idle() const {
     if (!pending_write_acks_.current_empty()) return false;
     if (read_request_.current().valid || read_request_.next().valid) return false;
     if (write_request_.current().valid || write_request_.next().valid) return false;
+    if (!pending_read_cmds_.current_empty()) return false;
+    if (!pending_write_cmds_.current_empty()) return false;
+    if (write_burst_.current().active || write_burst_.next().active) return false;
+    if (!completed_reads_.current_empty()) return false;
+    if (read_return_.current().active) return false;
     for (const auto& a : read_assembly_.current()) {
         if (a.active) return false;
     }
@@ -366,6 +499,10 @@ size_t DRAMSim3Memory::in_flight_count() const {
     for (const auto& a : read_assembly_.current()) {
         if (a.active) ++n;
     }
+    // Reads past DRAM completion but still streaming back over the inbound
+    // beats remain in flight until final-beat delivery.
+    n += completed_reads_.current_size();
+    if (read_return_.current().active) ++n;
     return n;
 }
 
@@ -385,11 +522,12 @@ void DRAMSim3Memory::reset() {
     fabric_cycle_ = 0;
     max_response_queue_ = 0;
     max_write_ack_queue_ = 0;
-    // De-assert the stall wire. The fabric-half producer will re-establish
-    // it on the next evaluate; this resets the post-evaluate residual so a
-    // reset()-then-read sequence (before the next evaluate) observes the
-    // de-asserted default.
+    // De-assert the stall wire and the intra-cycle port claim. The
+    // fabric-half producer will re-establish both on the next evaluate; this
+    // resets the post-evaluate residual so a reset()-then-read sequence
+    // (before the next evaluate) observes the de-asserted defaults.
     request_stall_.reset();
+    next_port_claimed_.reset();
     rebuild_memory_system();
 }
 
@@ -411,24 +549,18 @@ void DRAMSim3Memory::on_read_complete(uint64_t addr) {
         if (a.chunks_remaining == 0 || !a.active) continue;
         --a.chunks_remaining;
         if (a.chunks_remaining == 0) {
-            // Architectural invariant: the read response queue is bounded by
-            // num_mshrs + copy_engine_max_inflight (at most one response per
-            // in-flight MSHR plus one per in-flight copy-engine line buffer).
-            assert(mem_responses_ &&
-                   "DRAMSim3Memory: mem_responses_ back-pointer required for completion");
-            const std::size_t depth =
-                mem_responses_->current_size() + mem_responses_->pushes_staged() + 1u;
-            assert(depth <= read_response_queue_capacity_ &&
-                   "DRAMSim3Memory read response queue overflow on read completion");
-            MemoryResponse resp{a.line_addr, mshr_id, false};
-            mem_responses_->stage_push(resp);
-            stats_.external_read_latency_total +=
-                (fabric_cycle_ - a.submit_cycle);
-            stats_.external_read_latency_count++;
+            // The line's last DRAM chunk has completed: hand it to the
+            // fabric half's inbound beat sequencer (one-fabric-cycle CDC
+            // through the RegFifo, then chunks_per_line readdatavalid beats
+            // before the cache sees the fill). The response-queue capacity
+            // bound (num_mshrs + copy_engine_max_inflight) is asserted at
+            // final-beat delivery; completed_reads_ + read_return_ hold a
+            // subset of the same in-flight ids so they respect it too.
+            CompletedRead completed;
+            completed.resp = MemoryResponse{a.line_addr, mshr_id, false};
+            completed.submit_cycle = a.submit_cycle;
+            completed_reads_.stage_push(completed);
             a.active = false;
-            if (depth > max_response_queue_) {
-                max_response_queue_ = depth;
-            }
         }
     }
 }

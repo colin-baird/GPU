@@ -18,7 +18,9 @@ namespace gpu_sim {
 // External-memory backend backed by DRAMSim3. Sits behind the same
 // `ExternalMemoryInterface` surface used by the cache and is selected by
 // `SimConfig::memory_backend == "dramsim3"`. Models the DE-10 Nano DDR3 with
-// an asynchronous fabric/DRAM clock crossing and chunked cache-line transfers.
+// an asynchronous fabric/DRAM clock crossing, chunked cache-line transfers,
+// and the spec §5.6.1 fabric-port beat discipline (one 32-byte beat per
+// fabric cycle per direction; see the fabric-port comment block below).
 //
 // The class is structured as two clock stages — a fabric-clock half
 // (evaluate_fabric) and a DRAM-clock half (evaluate_dram) — sequenced at
@@ -28,7 +30,7 @@ namespace gpu_sim {
 // pushes, the DRAM-clock half stages chunk pops. The internal scheduling
 // state is enrolled in the class's RegisteredStage so commit_all() flips
 // each at the cycle boundary: read_assembly_, read_chunk_to_mshr_,
-// write_chunks_in_fifo_, phase_, and dram_ticks_ are Reg<T>;
+// write_chunks_outstanding_, phase_, and dram_ticks_ are Reg<T>;
 // pending_write_acks_ is a RegFifo (fabric stage_push, DRAM stage_pop,
 // one-fabric-cycle CDC latency consistent with the rest of the fabric/DRAM
 // boundary). Fabric/DRAM partitioning is enforced by call discipline (each
@@ -164,6 +166,50 @@ private:
         uint64_t submit_cycle     = 0;
     };
 
+    // ── Fabric-side Avalon port model (spec §5.6.1) ────────────────────────
+    // The 256-bit f2h_sdram port moves one 32-byte beat per fabric cycle in
+    // each direction. Outbound: a read command occupies the command port for
+    // one cycle (burstcount = chunks_per_line; data returns on the separate
+    // read-return channel); a write burst occupies command + writedata for
+    // chunks_per_line consecutive cycles, one chunk entering the CDC request
+    // FIFO per beat. read/write are never asserted concurrently, and a
+    // queued read wins over starting a new write burst (§5.6 wrapper-face
+    // arbitration: reads strictly over writes) but never preempts a burst in
+    // progress. Inbound: a completed line streams back over chunks_per_line
+    // readdatavalid beats; the fill is presented to the cache on the final
+    // beat, bounding fill delivery to one line per chunks_per_line cycles.
+
+    // A read command accepted while the outbound port was occupied, waiting
+    // for the sequencer to post it.
+    struct ReadCmd {
+        uint32_t line_addr = 0;
+        uint32_t mshr_id   = 0;
+    };
+
+    // An in-progress outbound write burst: one writedata beat per fabric
+    // cycle until all chunks_per_line chunks have entered the request FIFO.
+    struct WriteBurst {
+        uint32_t line_addr  = 0;
+        uint32_t next_chunk = 0;
+        bool     active     = false;
+    };
+
+    // A line whose DRAM chunks have all completed, waiting for the inbound
+    // beat sequencer. Carries the submit cycle so the read-latency stat is
+    // stamped at final-beat delivery (what the cache observes).
+    struct CompletedRead {
+        MemoryResponse resp{};
+        uint64_t submit_cycle = 0;
+    };
+
+    // The line currently streaming back over the inbound beats.
+    struct ReadReturn {
+        MemoryResponse resp{};
+        uint64_t submit_cycle = 0;
+        uint32_t beats_left   = 0;
+        bool     active       = false;
+    };
+
     // One synthetic write ack, created per submit_write. DRAMSim3's own
     // write callback fires at submit+1 (it models a posted write) and folds
     // multiple in-flight same-line writes into one event — neither faithful
@@ -183,6 +229,15 @@ private:
 
     void rebuild_memory_system();
     void on_read_complete(uint64_t hex_addr);
+
+    // Fabric-port helpers (fabric-clock half).
+    void advance_fabric_port();
+    void advance_read_return();
+    void stage_chunk(uint32_t line_addr, uint32_t chunk_idx, uint32_t mshr_id,
+                     bool is_write);
+    void issue_read_chunks(uint32_t line_addr, uint32_t mshr_id);
+    void start_write_burst(uint32_t line_addr);
+    void deliver_read_response(const MemoryResponse& resp, uint64_t submit_cycle);
 
     const SimConfig& cfg_;  // config (back-pointer)
     Stats& stats_;          // config (back-pointer)
@@ -258,17 +313,16 @@ private:
     RegFifo<MemoryResponse>* mem_responses_ = nullptr;       // back-pointer: TimingModel-owned cross-stage RegFifo.
     RegFifo<MemoryResponse>* mem_write_acks_ = nullptr;      // back-pointer: TimingModel-owned cross-stage RegFifo.
 
-    // Number of write chunks currently in request_fifo_. Tracked explicitly
-    // so submit_write can enforce the write-region bound in O(1). Mutated in
-    // fabric-clock half on push, in DRAM-clock half on pop, and committed
-    // atomically with the rest of the backend's registered state. The fabric
-    // and DRAM halves both write next_mut() through different code paths in
-    // the same tick; that is legal because both stages are ungated and the
-    // cross-half visibility is intra-tick (the value is committed at
-    // end-of-tick, so an assertion in submit_write that reads current()
-    // reflects last-tick's committed value — the natural one-fabric-cycle
-    // freshness).
-    Reg<uint32_t> write_chunks_in_fifo_;  // fabric half: incremented on submit_write; DRAM half: decremented on chunk issue
+    // Write chunks accepted but not yet issued to DRAM — spanning the
+    // pending command queue, an in-flight burst, and the request FIFO.
+    // Tracked explicitly so submit_write can enforce the write-region bound
+    // in O(1) across that whole pre-DRAM pipeline. Mutated in the
+    // fabric-clock half on acceptance, in the DRAM-clock half on chunk
+    // issue, and committed atomically with the rest of the backend's
+    // registered state. The fabric and DRAM halves both write next_mut()
+    // through different code paths in the same tick; that is legal because
+    // both stages are ungated and the cross-half visibility is intra-tick.
+    Reg<uint32_t> write_chunks_outstanding_;  // fabric half: += chunks_per_line on submit_write; DRAM half: -= 1 on chunk issue
 
     // COMBINATIONAL backward stall exposed by next_request_stall() to the
     // cache's drain_write_buffer. Top-of-evaluate convention (the fabric
@@ -315,6 +369,32 @@ private:
     // the register_state(...) call (RegFifo<T> derives RegBase like
     // Reg<T>).
     RegFifo<PendingWriteAck> pending_write_acks_;
+
+    // ── Fabric-side port sequencer state (fabric-clock half) ───────────────
+    // Commands accepted by submit_read/submit_write while the outbound port
+    // was occupied. Acceptance stays guaranteed (the cache and copy engine
+    // keep their no-retry invariants); only the cycle a command's chunks
+    // enter the CDC request FIFO is deferred, exactly the RTL wrapper's
+    // waitrequest hold. Reads and writes queue separately so the sequencer
+    // can apply the reads-strictly-over-writes arbitration.
+    RegFifo<ReadCmd> pending_read_cmds_;
+    RegFifo<uint32_t> pending_write_cmds_;
+
+    // The outbound write burst in progress (one beat per fabric cycle).
+    Reg<WriteBurst> write_burst_;
+
+    // COMBINATIONAL intra-cycle claim on the outbound port: reset at the top
+    // of evaluate_fabric, driven by whichever of the burst continuation /
+    // queued-command issue / same-cycle direct issue takes the port this
+    // cycle. Encodes "read and write are never asserted concurrently".
+    Wire<bool> next_port_claimed_;
+
+    // Inbound return channel: lines whose DRAM chunks have all completed
+    // (pushed by the DRAM half's on_read_complete, one-fabric-cycle CDC into
+    // the fabric half — same discipline as the request FIFO) and the line
+    // currently streaming back over readdatavalid beats.
+    RegFifo<CompletedRead> completed_reads_;
+    Reg<ReadReturn> read_return_;
 
     // Per-id read reassembly. Indexed by the RESPONSE ID over the shared id
     // space (spec sec 5.3.4): cache MSHR indices in [0, num_mshrs) and
