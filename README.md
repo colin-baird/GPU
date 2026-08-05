@@ -304,7 +304,7 @@ For A/B comparisons against a baseline git ref:
 python3 tools/bench_compare.py --baseline HEAD~1
 ```
 
-`bench_compare.py` builds the baseline in a temporary worktree, runs both sides under DRAMSim3 by default, stores results in `tools/.bench_history.db`, and prints a delta table. Pass `--fixed-memory` to compare under the fixed-latency stub instead.
+`bench_compare.py` builds the baseline in a temporary worktree, runs both sides under DRAMSim3 by default, stores results in `tools/.bench_history.db`, and prints a delta table. Pass `--fixed-memory` to compare under the fixed-latency stub instead. The sweep includes the flagship GPT-2 entries (`gpt2_prefill_cc`, `gpt2_decode_gen_cc`, `gpt2_decode_batch_cc`) at their default short-sequence configurations; use `--bench <name>` (repeatable) for a quick kernel-only pass. Benchmarks run concurrently (`--jobs`, default = CPU count capped at 8) — every reported number is a simulated quantity, so a parallel sweep is identical to a serial one.
 
 ### GPT-2 124M prefill (flagship demo)
 

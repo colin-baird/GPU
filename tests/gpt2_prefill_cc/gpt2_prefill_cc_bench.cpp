@@ -138,7 +138,17 @@ struct PrefillArgs {
     uint32_t prompt_len = 0;      // real: truncate the prompt to its first L ids
     std::string ref_logits;       // real: int32[vocab_true] last-token logits row
     int64_t expect_first = -1;    // real: expected argmax id (-1 = report only)
+    bool json = false;            // emit one JSON object instead of the report
 };
+
+// --json capture: the run fills these at its summary site; main() silences the
+// human-readable report while the run executes and emits the object afterward,
+// so stdout is a single parseable JSON document (the bench_compare contract).
+struct JsonCapture {
+    uint64_t cycles = 0;
+    uint64_t issued = 0;
+};
+JsonCapture g_json_capture;
 
 PrefillArgs extract_prefill_args(int& argc, char* argv[]) {
     PrefillArgs a;
@@ -155,6 +165,8 @@ PrefillArgs extract_prefill_args(int& argc, char* argv[]) {
             a.ref_logits = s.substr(13);
         } else if (s.rfind("--expect-first=", 0) == 0) {
             a.expect_first = static_cast<int64_t>(std::stoll(s.substr(15), nullptr, 0));
+        } else if (s == "--json") {
+            a.json = true;
         } else {
             argv[w++] = argv[i];
         }
@@ -509,6 +521,8 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
                   << std::setprecision(1) << std::setw(6) << pct << "%\n";
     }
 
+    g_json_capture.cycles = total.cycles;
+    g_json_capture.issued = total.issued;
     const double cyc_per_tok = static_cast<double>(total.cycles) / static_cast<double>(T);
     const double tok_per_s = opt.fpga_clock_mhz * 1e6 / cyc_per_tok;
     std::cout << "\nPERF SUMMARY (" << opt.num_warps << " warps, " << opt.memory_backend
@@ -855,6 +869,8 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
         return kExitMismatch;
     }
     // canonical metric lines for run_workload_benchmarks.sh
+    g_json_capture.cycles = total.cycles;
+    g_json_capture.issued = total.issued;
     std::cout << "  cycles: " << total.cycles << "\n";
     std::cout << "  issued instructions: " << total.issued << "\n";
     std::cout << "  RESULT gpt2_prefill_cc PASS (end-to-end synthetic bit-exact vs C++ golden)\n";
@@ -872,7 +888,8 @@ int main(int argc, char* argv[]) {
                           << "  --prompt-file=F    (real) int32 token-id file; default the study prompt\n"
                           << "  --prompt-len=L     (real) truncate the prompt to its first L ids\n"
                           << "  --ref-logits=F     (real) int32[vocab_true] last-token logits reference\n"
-                          << "  --expect-first=ID  (real) required argmax of the last-token logits\n";
+                          << "  --expect-first=ID  (real) required argmax of the last-token logits\n"
+                          << "  --json             emit one JSON metrics object instead of the report\n";
                 break;   // parse_options prints the shared usage and exits
             }
         }
@@ -881,15 +898,33 @@ int main(int argc, char* argv[]) {
         if (!wspec_warp_gate(options)) {
             return kExitSkip;
         }
+        // Under --json the human-readable report is captured (and discarded)
+        // so stdout carries exactly one JSON document.
+        std::ostringstream json_sink;
+        std::streambuf* saved_cout =
+            prefill_args.json ? std::cout.rdbuf(json_sink.rdbuf()) : nullptr;
+        int rc = kExitError;
         if (options.real_mode) {
 #if defined(GPT2_HAVE_MANIFEST)
-            return run_real(options, prefill_args);
+            rc = run_real(options, prefill_args);
 #else
             std::cout << "SKIP: --real requires gpt2_manifest.h (models/gpt2/artifacts/)\n";
-            return kExitSkip;
+            rc = kExitSkip;
 #endif
+        } else {
+            rc = run_synth(options, prefill_args);
         }
-        return run_synth(options, prefill_args);
+        if (saved_cout != nullptr) {
+            std::cout.rdbuf(saved_cout);
+            std::cout << "{\n  \"benchmark\": \"gpt2_prefill_cc\",\n  \"mode\": \""
+                      << (options.real_mode ? "real" : "synth")
+                      << "\",\n  \"status\": \""
+                      << (rc == kExitOk ? "pass" : (rc == kExitSkip ? "skip" : "fail"))
+                      << "\",\n  \"total_cycles\": " << g_json_capture.cycles
+                      << ",\n  \"total_instructions_issued\": " << g_json_capture.issued
+                      << "\n}\n";
+        }
+        return rc;
     } catch (const std::exception& e) {
         std::cerr << "gpt2_prefill_cc_bench error: " << e.what() << "\n";
         return kExitError;

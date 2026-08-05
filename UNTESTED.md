@@ -15,6 +15,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### `--json` output on `gpt2_prefill_cc_bench` / `gpt2_decode_gen_cc_bench`
+- **Date:** 2026-08-05
+- **Commit:** (this change)
+- **What changed:** Both benches accept `--json` and emit a single JSON metrics object (benchmark, mode, status, `total_cycles`, `total_instructions_issued`), capturing and discarding the human-readable report via a `std::cout` rdbuf swap. Brings them into compliance with the documented all-binaries `--json` contract; consumed by `tools/bench_compare.py`, whose sweep now includes the three GPT-2 short-sequence entries and runs benchmarks concurrently (`--jobs`).
+- **Why untested:** deferred. Observation-only output formatting — no simulator or kernel behavior touched; the existing gpt2 ctest entries cover the underlying runs and the JSON path was validated manually (`python3 -m json.tool`) in both modes. The obvious targeted test is a CTest entry running each bench with `--json` and asserting stdout parses as JSON with `status == "pass"` and nonzero cycles.
+- **Test priority:** low
+
 ### Issue-time instruction-mix counters (`issued_by_type` and the three sub-histograms)
 - **Date:** 2026-08-02
 - **Commit:** (this change)

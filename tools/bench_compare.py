@@ -39,6 +39,13 @@ BENCHMARK_SPECS = [
     ("layernorm_lite_cc", "tests/layernorm_lite_cc/layernorm_lite_cc_bench"),
     ("softmax_cc", "tests/softmax_cc/softmax_cc_bench"),
     ("rmsnorm_cc", "tests/rmsnorm_cc/rmsnorm_cc_bench"),
+    # Flagship end-to-end benches at their default short-sequence
+    # configurations (prefill: synthetic seq-len 64; decode: the default
+    # short generation / batched-decode shapes). The heaviest entries in the
+    # sweep -- select with --bench to skip them on a quick kernel-only pass.
+    ("gpt2_prefill_cc", "tests/gpt2_prefill_cc/gpt2_prefill_cc_bench"),
+    ("gpt2_decode_gen_cc", "tests/gpt2_decode_cc/gpt2_decode_gen_cc_bench"),
+    ("gpt2_decode_batch_cc", "tests/gpt2_decode_cc/gpt2_decode_batch_cc_bench"),
     ("matmul", "tests/matmul/matmul_bench"),
     ("matmul_shared", "tests/matmul_shared/matmul_shared_bench"),
     ("gemv", "tests/gemv/gemv_bench"),
@@ -236,15 +243,34 @@ def run_benchmark(build_dir, name, rel_path, backend_args):
     return parsed
 
 
-def run_all_benchmarks(build_dir, selected, backend_args):
-    """Run benchmarks and return {name: metrics_dict}."""
+def run_all_benchmarks(build_dir, selected, backend_args, jobs=None):
+    """Run benchmarks and return {name: metrics_dict}.
+
+    Benchmarks run concurrently (each is one single-threaded process reporting
+    simulated quantities, so the sweep parallelizes with no effect on the
+    numbers — the same property tests/run_workload_benchmarks.sh relies on).
+    Results are collected in BENCHMARK_SPECS order, so output and DB rows are
+    identical to a serial sweep's. `jobs` defaults to the CPU count capped
+    at 8, matching the workload script."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    to_run = [(name, rel_path) for name, rel_path in BENCHMARK_SPECS
+              if not selected or name in selected]
+    if not to_run:
+        return {}
+    if jobs is None:
+        jobs = min(os.cpu_count() or 1, 8)
+    jobs = max(1, min(jobs, len(to_run)))
+
     results = {}
-    for name, rel_path in BENCHMARK_SPECS:
-        if selected and name not in selected:
-            continue
-        metrics = run_benchmark(build_dir, name, rel_path, backend_args)
-        if metrics is not None:
-            results[name] = metrics
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {name: pool.submit(run_benchmark, build_dir, name, rel_path,
+                                     backend_args)
+                   for name, rel_path in to_run}
+        for name, _ in to_run:
+            metrics = futures[name].result()
+            if metrics is not None:
+                results[name] = metrics
     return results
 
 
@@ -508,7 +534,8 @@ def cmd_compare(args):
             wt_build = os.path.join(wt_path, "build")
             cmake_build(wt_path, wt_build)
             print(f"\nRunning baseline benchmarks ...")
-            baseline_results = run_all_benchmarks(wt_build, selected, backend_args)
+            baseline_results = run_all_benchmarks(wt_build, selected, backend_args,
+                                                  jobs=args.jobs)
             if db:
                 for name, metrics in baseline_results.items():
                     store_run(db, baseline_sha, None, False, name, metrics)
@@ -531,7 +558,8 @@ def cmd_compare(args):
         print(f"\nUsing existing build at {current_build}")
 
     print(f"\nRunning current benchmarks ...")
-    current_results = run_all_benchmarks(str(current_build), selected, backend_args)
+    current_results = run_all_benchmarks(str(current_build), selected, backend_args,
+                                         jobs=args.jobs)
 
     if db:
         for name, metrics in current_results.items():
@@ -597,6 +625,12 @@ def main():
     parser.add_argument(
         "--bench", action="append", default=[],
         help="Run only named benchmark (repeatable)",
+    )
+    parser.add_argument(
+        "--jobs", type=int, default=None,
+        help="Concurrent benchmark processes (default: CPU count capped at 8; "
+             "1 = serial sweep). Parallelism cannot change the reported "
+             "numbers -- every metric is a simulated quantity.",
     )
     parser.add_argument(
         "--threshold", type=float, default=1.0,

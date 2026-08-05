@@ -58,6 +58,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,17 @@
 
 using namespace gpu_sim;
 using namespace gpt2_chain;
+
+namespace {
+// --json capture: the run fills these at its summary site; main() silences the
+// human-readable report while the run executes and emits the object afterward,
+// so stdout is a single parseable JSON document (the bench_compare contract).
+struct JsonCapture {
+    uint64_t cycles = 0;
+    uint64_t issued = 0;
+};
+JsonCapture g_json_capture;
+}  // namespace
 
 // ============================================================================
 // REAL MODE — full GPT-2 124M prefill + N-token greedy generation.
@@ -302,6 +314,8 @@ int run_real(const Options& opt, uint32_t steps) {
         print_class_split(gen_total);
     }
 
+    g_json_capture.cycles = grand;
+    g_json_capture.issued = prefill.issued + gen_total.issued;
     const bool ok = (id_fail == 0) && (logit_fail == 0);
     std::cout << "\n  SUMMARY gpt2_decode_gen steps=" << steps << " id_fail=" << id_fail
               << " logit_fail=" << logit_fail << " prefill_cycles=" << prefill.cycles
@@ -511,6 +525,8 @@ int run_synth(const Options& opt, uint32_t steps, uint32_t t_max) {
         return kExitMismatch;
     }
     // canonical metric lines for run_workload_benchmarks.sh
+    g_json_capture.cycles = prefill.cycles + gen_total.cycles;
+    g_json_capture.issued = prefill.issued + gen_total.issued;
     std::cout << "  cycles: " << (prefill.cycles + gen_total.cycles) << "\n";
     std::cout << "  issued instructions: " << (prefill.issued + gen_total.issued) << "\n";
     std::cout << "  RESULT gpt2_decode_gen_synth PASS (prefill + " << (steps - 1u)
@@ -542,6 +558,22 @@ uint32_t extract_u32(int& argc, char* argv[], const char* name, uint32_t dflt) {
     argc = w;
     return value;
 }
+
+// Pull a bare boolean `--<name>` flag out of argv, compacting the rest.
+bool extract_flag(int& argc, char* argv[], const char* name) {
+    const std::string flag = std::string("--") + name;
+    bool value = false;
+    int w = 1;
+    for (int i = 1; i < argc; ++i) {
+        if (flag == argv[i]) {
+            value = true;
+        } else {
+            argv[w++] = argv[i];
+        }
+    }
+    argc = w;
+    return value;
+}
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -554,19 +586,38 @@ int main(int argc, char* argv[]) {
         // larger value lets the synth chain exercise depths beyond what a fixed
         // SMEM score/P budget would allow (see run_synth).
         const uint32_t t_max = extract_u32(argc, argv, "t-max", GPT2_DECODE_T_MAX);
+        const bool json = extract_flag(argc, argv, "json");
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
         if (!wspec_warp_gate(options)) {
             return kExitSkip;
         }
+        // Under --json the human-readable report is captured (and discarded)
+        // so stdout carries exactly one JSON document.
+        std::ostringstream json_sink;
+        std::streambuf* saved_cout = json ? std::cout.rdbuf(json_sink.rdbuf()) : nullptr;
+        int rc = kExitError;
         if (options.real_mode) {
 #if defined(GPT2_HAVE_MANIFEST)
-            return run_real(options, steps);
+            rc = run_real(options, steps);
 #else
             std::cout << "SKIP: --real requires gpt2_manifest.h (models/gpt2/artifacts/)\n";
-            return kExitSkip;
+            rc = kExitSkip;
 #endif
+        } else {
+            rc = run_synth(options, steps, t_max);
         }
-        return run_synth(options, steps, t_max);
+        if (saved_cout != nullptr) {
+            std::cout.rdbuf(saved_cout);
+            std::cout << "{\n  \"benchmark\": \"gpt2_decode_gen_cc\",\n  \"mode\": \""
+                      << (options.real_mode ? "real" : "synth")
+                      << "\",\n  \"steps\": " << steps
+                      << ",\n  \"status\": \""
+                      << (rc == kExitOk ? "pass" : (rc == kExitSkip ? "skip" : "fail"))
+                      << "\",\n  \"total_cycles\": " << g_json_capture.cycles
+                      << ",\n  \"total_instructions_issued\": " << g_json_capture.issued
+                      << "\n}\n";
+        }
+        return rc;
     } catch (const std::exception& e) {
         std::cerr << "gpt2_decode_gen_cc_bench error: " << e.what() << "\n";
         return kExitError;
