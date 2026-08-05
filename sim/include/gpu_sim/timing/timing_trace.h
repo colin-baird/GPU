@@ -20,10 +20,19 @@ struct TimingTraceOptions {
     // An independent channel: it shares this options struct only because both
     // are backend/CLI concerns rather than SimConfig machine parameters.
     std::string tensor_boundary_path;
+    // MEMORY boundary-capture trace destination (--memory-boundary-trace).
+    // A stream of its own rather than more record kinds in the tensor file:
+    // the two boundaries carry disjoint CONFIG geometry and disjoint time
+    // bases, and the tensor replay fixtures are pinned files read by a strict
+    // parser. Enabling either capture never perturbs the other's output.
+    std::string memory_boundary_path;
 
     bool enabled() const { return !output_path.empty(); }
     bool tensor_boundary_enabled() const {
         return !tensor_boundary_path.empty();
+    }
+    bool memory_boundary_enabled() const {
+        return !memory_boundary_path.empty();
     }
 };
 

@@ -66,6 +66,12 @@ add_gpu_test(test_tensor_boundary_trace test_tensor_boundary_trace.cpp)
 target_compile_definitions(test_tensor_boundary_trace PRIVATE
     TENSOR_BOUNDARY_GOLDEN_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/tensor_boundary_golden.trace")
 
+# Golden-dump test for the MEMORY boundary-capture trace. Same convention as
+# the tensor golden above.
+add_gpu_test(test_memory_boundary_trace test_memory_boundary_trace.cpp)
+target_compile_definitions(test_memory_boundary_trace PRIVATE
+    MEMORY_BOUNDARY_GOLDEN_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/memory_boundary_golden.trace")
+
 add_gpu_test(test_tensor_mixed_contention test_tensor_mixed_contention.cpp)
 add_gpu_test(test_copy_engine test_copy_engine.cpp)
 add_gpu_test(test_copy_write_arbitration test_copy_write_arbitration.cpp)

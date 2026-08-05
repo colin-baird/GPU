@@ -14,10 +14,13 @@ There are four distinct observability channels:
 2. **Structured Chrome/Perfetto trace** — a JSON file of tracks, slices, instant
    events, and counters suitable for GUI inspection and SQL queries. Enabled by
    `--trace-file=<path>`.
-3. **TENSOR boundary-capture trace** — a machine-oriented record file of the
-   tensor orchestrator's cross-stage boundary events, for RTL replay and
-   lockstep harnesses. Enabled by `--tensor-boundary-trace=<path>`; the
-   normative schema is §4.
+3. **Boundary-capture traces** — machine-oriented record files of a unit's
+   cross-stage boundary events, for RTL replay and lockstep harnesses. Two
+   independent streams exist, each with its own destination flag, its own
+   `CONFIG` header, and its own time base: the TENSOR capture
+   (`--tensor-boundary-trace=<path>`, §4.1–§4.5) and the MEMORY capture
+   (`--memory-boundary-trace=<path>`, §4.6). Enabling one never perturbs the
+   other's output. The normative schema for both is §4.
 4. **Performance counters** — an aggregate end-of-run summary emitted as text or
    JSON. The `Stats` struct is always populated; `--json` switches the format.
 
@@ -38,6 +41,7 @@ All tracing flags are parsed by the runner. Source of truth:
 | `--trace-text` | text trace | Alias for `--trace`. |
 | `--trace-file=<path>` | structured trace | Writes a Chrome-format JSON trace to `<path>`. Consumed by `PerfSimBackend::run` into `TimingTraceOptions::output_path`, which the `TimingModel` constructor uses to instantiate a `ChromeTraceWriter`. |
 | `--tensor-boundary-trace=<path>` | boundary capture | Writes the TENSOR boundary-capture record file to `<path>` (schema: §4). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::tensor_boundary_path`, which the `TimingModel` constructor uses to instantiate a `TensorBoundaryTraceWriter` and back-point it into `TensorUnit`. Absent the flag no writer is constructed and the unit's hooks are null checks — behavior, counters, and cycle counts are bit-identical to an unflagged run. |
+| `--memory-boundary-trace=<path>` | boundary capture | Writes the MEMORY boundary-capture record file to `<path>` (schema: §4.6). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::memory_boundary_path`, which the `TimingModel` constructor uses to instantiate a `MemoryBoundaryTraceWriter` and back-point it into the `ExternalMemoryInterface`. Absent the flag no writer is constructed and every hook is a null check — behavior, counters, and cycle counts are bit-identical to an unflagged run. Independent of `--tensor-boundary-trace`: either, both, or neither. |
 | `--json` | perf counters | Switches end-of-run stats from the human-readable text format to machine-parseable JSON (written to `stdout`). |
 | `--max-cycles=<N>` | (lifecycle) | Bounds simulation; any partially written trace file is still finalized on shutdown. |
 | `--functional-only` | (lifecycle) | Skips the timing model entirely. Disables both the text trace and structured trace (neither is produced without a `TimingModel`). |
@@ -53,9 +57,12 @@ environment instead of a flag. Source of truth:
 | Variable | Effect |
 |----------|--------|
 | `GPU_SIM_TENSOR_BOUNDARY_TRACE=<prefix>` | Enables the boundary capture for every launch of the bench, writing `<prefix>.<n>.trace` with `n` counting launches within the process from `0`. Unset or empty means no capture and no behavioral change. The per-launch suffix is mandatory rather than cosmetic: each launch gets a fresh `TimingModel` and therefore a fresh writer, so a shared path would leave only the last launch's dump. |
+| `GPU_SIM_MEM_BOUNDARY_TRACE=<prefix>` | The same, for the MEMORY capture (§4.6): writes `<prefix>.<n>.trace` per launch. An independent switch — a run with only the tensor variable set produces byte-identical output to one taken before this hook existed. Source of truth: [`tests/common/memory_boundary_capture.h`](../tests/common/memory_boundary_capture.h). |
+| `GPU_SIM_MEM_BOUNDARY_TRACE_LAUNCH=<n>` | Narrows the MEMORY capture to launch index `n`, with the same numbering semantics as the tensor selector. |
 | `GPU_SIM_TENSOR_BOUNDARY_TRACE_LAUNCH=<n>` | Narrows the capture to launch index `n`. Numbering is unaffected by the selector, so the index a full capture reports is the index to pin. A bench that sweeps a verification matrix runs hundreds of launches; the selector keeps a capture fixture's output to the single launch its replay consumes. |
 
-The hook is `apply_tensor_boundary_capture(TimingTraceOptions&)`, called once
+The hooks are `apply_tensor_boundary_capture(TimingTraceOptions&)` and
+`apply_memory_boundary_capture(TimingTraceOptions&)`, both called once
 per launch by `run_launch()`
 ([`tests/common/launch_sequencer.h`](../tests/common/launch_sequencer.h)) —
 which covers every launch-sequencer bench, including the multi-launch GPT-2
@@ -432,9 +439,20 @@ discrete pipeline actions. All carry a base args payload of
 
 ---
 
-## 4. TENSOR Boundary-Capture Trace (`--tensor-boundary-trace=<path>`)
+## 4. Boundary-Capture Traces
 
-### 4.1 What it is
+Two independent capture streams, one per instrumented cross-stage boundary.
+§4.1–§4.5 specify the TENSOR capture (`--tensor-boundary-trace=<path>`);
+§4.6 specifies the MEMORY capture (`--memory-boundary-trace=<path>`). They
+share the file-format conventions of §4.3 (line-oriented text, positional
+space-separated fields, no nondeterministic content) and nothing else: each
+carries its own `CONFIG` geometry, its own record kinds, and its own time
+base. A separate stream per boundary — rather than more record kinds in one
+file — is deliberate: the tensor replay fixtures are pinned files read by a
+strict parser, so a new record kind appearing in them would break every
+existing replay.
+
+### 4.1 What it is (TENSOR)
 
 A deterministic, line-oriented text record of every cross-stage boundary event
 at the tensor orchestrator (`TensorUnit`), written for machine consumption by
@@ -657,6 +675,156 @@ space sweeps past `0xFFF`. The RTL row ports are `TMEM_ROW_W` = 12 bits, and
 the wrap policy past the row space is not pinned by the spec, so a replay
 refuses such a record rather than truncating silently. No workload in the
 corpus produces one.
+
+### 4.6 MEMORY boundary-capture trace (`--memory-boundary-trace=<path>`)
+
+#### 4.6.1 What it is
+
+A deterministic, line-oriented text record of every cross-stage event at the
+L1 ↔ `ExternalMemoryInterface` boundary — [`timing_discipline.md`](./timing_discipline.md)
+row 15 (the REGISTERED forward request slots, the COMBINATIONAL backward
+`next_request_stall()` wire, and the REGISTERED response / write-ack FIFOs),
+plus row 24 (the `CopyEngine`'s share of the same transport as an id-range
+client, spec §5.3.4). Copy-engine reads travel the same wires and are captured
+identically; the request **id** distinguishes them, and there is no separate
+record kind for them.
+
+Like the TENSOR capture, the instrumentation is **observation-only**: the
+writer holds no `Reg`/`Wire`, sits on no modelled edge, and no timing decision
+reads it. Records are *staged* by the boundary's producers during their
+`evaluate()` and flushed once per tick by `TimingModel::tick()`.
+
+**Time base.** Every record carries a **real timing-model cycle**. The memory
+ordering unit is structurally exempt from the global writeback-stall freeze
+(`L1Cache` and the backend commit ungated), so it has no logical clock: this
+stream has **no `STALL` record** and no logical→real map. `MEM_REQ_STALL` is a
+different thing entirely — the *memory backend's* backward request stall, not
+the writeback freeze.
+
+#### 4.6.2 Wiring
+
+- **Flag → options.** `PerfSimBackend::run` parses `--memory-boundary-trace=`
+  into `TimingTraceOptions::memory_boundary_path`, the peer of
+  `tensor_boundary_path`.
+- **Options → writer.** The `TimingModel` constructor instantiates a
+  `MemoryBoundaryTraceWriter`
+  (`sim/include/gpu_sim/timing/memory_boundary_trace.h`) when
+  `TimingTraceOptions::memory_boundary_enabled()` and back-points it into the
+  `ExternalMemoryInterface` via `set_boundary_trace()`. With the flag absent
+  the pointer stays null and every hook is a single null test.
+- **Producer surface.** The back-pointer lives on the memory interface because
+  every producer of this boundary — the L1's miss path, its write-buffer
+  drain, its response/ack pops, and the copy engine's id-range client share —
+  drives it through that one surface. The hooks are the `trace_*` members of
+  `ExternalMemoryInterface`, shared by both backends so the capture cannot
+  drift between `FixedLatencyMemory` and `DRAMSim3Memory`.
+- **Per-cycle lifecycle.** `TimingModel::tick()` calls `begin_cycle(cycle_)`
+  at the top of the tick (before any stage evaluates) and `commit_cycle()`
+  after the last producer has run — in both the normal and the panic branch,
+  since the panic branch still runs the whole memory ordering unit. Fixing the
+  flush order here rather than at the producers means a producer moving within
+  the sweep cannot reshape the file.
+- **Capture entry points.** `--memory-boundary-trace=<path>` on the runner;
+  `GPU_SIM_MEM_BOUNDARY_TRACE` / `..._LAUNCH` in the environment for the
+  workload benches (§1.0.1).
+
+#### 4.6.3 File format
+
+Same conventions as §4.3 — UTF-8, one record per line, LF-terminated,
+space-separated positional decimal fields, no nondeterministic content. Three
+header lines precede all records:
+
+```
+# memory-boundary-trace v1
+CONFIG num_mshrs=<n> copy_engine_max_inflight=<n> write_buffer_depth=<n> max_outstanding_writes=<n> cache_line_size_bytes=<n> external_memory_latency_cycles=<n> memory_backend=<name>
+ANCHOR real=<r>
+```
+
+`CONFIG` echoes what a replay harness needs to size its DUT and interpret the
+stream: the two id ranges (`[0, num_mshrs)` = L1 MSHR file,
+`[num_mshrs, num_mshrs + copy_engine_max_inflight)` = copy-engine line
+buffers, spec §5.3.4), the two occupancy bounds the request stream is subject
+to (`write_buffer_depth`, `max_outstanding_writes`), the line granularity, and
+the backend's identity and nominal latency. `external_memory_latency_cycles`
+is meaningful for `memory_backend=fixed`; on `dramsim3` it is the configured
+value the run did not use, and the observed spacing is data-dependent.
+`ANCHOR` pins the first captured cycle; a replay walks real time forward from
+it with no offset table.
+
+**Ordering.** Records appear in chronological order of the cycle that produced
+them. Within one cycle the stream order is fixed: `MEM_REQ_STALL`,
+`MEM_RD_REQ`, `MEM_WR_REQ`, `MEM_RD_RESP`, `MEM_WR_ACK`; within one stream,
+staging order. Every stream's cycle field is nondecreasing over the file, and
+all five share the one real-cycle time base, so records may be compared across
+streams directly. At most one `MEM_RD_REQ` and one `MEM_WR_REQ` may appear per
+cycle — each is a staging into that cycle's single registered request slot
+(§5.6's `set_next_*_request` semantics) — and consumers may enforce this
+strictly.
+
+#### 4.6.4 Record schema
+
+| Record | Fields | Emitted when |
+|--------|--------|--------------|
+| `MEM_RD_REQ` | `<cycle> <line_addr> <id>` | A read request is **staged** into the cycle's registered request slot — the `set_next_read_request()` commit that is guaranteed to be admitted. One record per admission. |
+| `MEM_WR_REQ` | `<cycle> <line_addr>` | A write request is staged into the registered write-request slot (`set_next_write_request()`), i.e. the write-buffer drain succeeded this cycle. |
+| `MEM_REQ_STALL` | `<cycle>` | The backward `next_request_stall()` wire was asserted **and a requester was held by it** — a non-empty write buffer whose drain did not happen. Level signal: at most one record per cycle however many times it is observed. |
+| `MEM_RD_RESP` | `<cycle> <line_addr> <id>` | A read completion is **popped** from the cross-stage response FIFO (`stage_response_pop()`), by whichever client owns the head's id. |
+| `MEM_WR_ACK` | `<cycle> <line_addr>` | A write completion is popped from the cross-stage write-ack FIFO (`stage_write_ack_pop()`). |
+
+**`id` semantics.** `id` is the request tag carried end to end: the L1's MSHR
+index for ids in `[0, num_mshrs)`, and `num_mshrs + slot` for the copy
+engine's line buffers. `MEM_RD_RESP` echoes the id of the `MEM_RD_REQ` it
+completes, which is what lets a replay pair them without a side channel. Ids
+are reused as soon as an MSHR is freed, so an id is unique only among
+*concurrently outstanding* requests — the pairing rule is
+first-unmatched-request-with-this-id, not id-as-key-over-the-file.
+
+**Emission point vs. sweep order.** All five records are staged from inside the
+`{cache.evaluate → mem_if.evaluate_fabric → mem_if.evaluate_dram →
+cache.drain_write_buffer}` memory-ordering unit, or from
+`copy_engine_.evaluate()` immediately after it, and all are flushed at the end
+of the same tick. Precisely:
+
+| Record | Staged from | Position in the sweep |
+|--------|-------------|-----------------------|
+| `MEM_RD_RESP` | `L1Cache::handle_responses()` (id in the MSHR range) or `CopyEngine::evaluate()` (id in the engine range) | top of `cache.evaluate`, or in `copy_engine_.evaluate()` after the memory-ordering unit |
+| `MEM_RD_REQ` | `L1Cache::process_load` / `process_store` on a primary miss, or `CopyEngine::evaluate()` when the slot is free | inside `cache.evaluate`, or in `copy_engine_.evaluate()` |
+| `MEM_WR_REQ` / `MEM_REQ_STALL` | `L1Cache::drain_write_buffer()` | last step of the memory-ordering unit |
+| `MEM_WR_ACK` | `L1Cache::handle_responses()`'s unconditional ack drain | top of `cache.evaluate`, before the deferred-fill early return |
+
+A record's *cycle field* is the tick it was staged in, regardless of where in
+the tick that happened; the fixed flush order above, not the sweep, decides
+where it lands within the cycle.
+
+**Why no re-emission on a frozen cycle.** The L1 and the backend are never
+frozen, so their hooks run once per real cycle by construction. The copy
+engine *is* gated — both its request write and its staged pop sit behind
+`!wb_arbiter_->next_writeback_stall()` (row 24) — so on a writeback-stalled
+cycle it stages nothing and re-derives identically next cycle, contributing
+exactly one record at the cycle it actually acts. A miss the L1 *refuses*
+(MSHR file full, port lost) is likewise not an admission and contributes no
+record; the coalescing unit re-stages it and the record appears on the cycle
+it succeeds. The stream is therefore one record per admission, end to end.
+
+#### 4.6.5 What a replay derives from the capture
+
+**Request→completion spacing.** A request staged in cycle `N` is committed at
+the end of `N` and admitted to the backend at the top of `N+1` (one cycle of
+REGISTERED admission); its completion is pushed onto the cross-stage FIFO
+`external_memory_latency_cycles` cycles later and the consumer, reading
+committed state, pops it the following cycle. On the fixed backend the two
+REGISTERED hops cancel to exactly one extra cycle, so an undeferred read shows
+`resp.cycle − req.cycle == external_memory_latency_cycles + 1`, and a write
+ack the same over its `MEM_WR_REQ`. Deferral (a fill held on a pinned line, or
+a copy-range head the L1 skips) can only push a pop *later*, never earlier —
+the spacing is a floor, and a replay uses it as the schedule for its own
+backend model.
+
+**What the schema does not carry.** No data bytes: as with the TENSOR capture,
+a replay generates line contents as a deterministic function of the address
+(`byte(addr) = f(seed, addr)`). No per-lane or per-warp attribution: this is a
+line-granular transport boundary, and the lane-level fan-out lives on the
+coalescing/gather boundary, not here.
 
 ---
 

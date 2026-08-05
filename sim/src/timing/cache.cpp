@@ -727,10 +727,15 @@ void L1Cache::drain_write_buffer() {
     // the memory model. write_buffer_ is a registered FIFO: the pop is staged
     // here and applied by commit(), so the entry submitted this cycle is not
     // removed from write_buffer_ until the cycle boundary.
-    if (!write_buffer_.current_empty() && !mem_if_.next_request_stall()) {
-        mem_if_.set_next_write_request(write_buffer_.current_front());
-        write_buffer_.stage_pop();
+    if (write_buffer_.current_empty()) return;
+    if (mem_if_.next_request_stall()) {
+        // The boundary capture records the stall where it bites -- a pending
+        // drain held by the backward wire -- not merely where it is asserted.
+        mem_if_.trace_request_stall();
+        return;
     }
+    mem_if_.set_next_write_request(write_buffer_.current_front());
+    write_buffer_.stage_pop();
 }
 
 void L1Cache::evaluate() {

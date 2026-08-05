@@ -116,7 +116,10 @@ public:
         return mem_responses_->current_front();
     }
     void stage_response_pop() override {
-        if (mem_responses_) mem_responses_->stage_pop();
+        if (!mem_responses_ || mem_responses_->current_empty()) return;
+        const MemoryResponse& resp = mem_responses_->current_front();
+        trace_read_response(resp.line_addr, resp.mshr_id);
+        mem_responses_->stage_pop();
     }
     bool current_has_write_ack() const override {
         return mem_write_acks_ && !mem_write_acks_->current_empty();
@@ -125,7 +128,9 @@ public:
         return mem_write_acks_->current_front();
     }
     void stage_write_ack_pop() override {
-        if (mem_write_acks_) mem_write_acks_->stage_pop();
+        if (!mem_write_acks_ || mem_write_acks_->current_empty()) return;
+        trace_write_ack(mem_write_acks_->current_front().line_addr);
+        mem_write_acks_->stage_pop();
     }
     size_t write_ack_count() const override {
         return mem_write_acks_ ? mem_write_acks_->current_size() : 0u;

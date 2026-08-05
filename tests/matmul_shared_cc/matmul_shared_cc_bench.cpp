@@ -23,6 +23,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include "../common/memory_boundary_capture.h"
 #include "../common/tensor_boundary_capture.h"
 
 #include <cstdint>
@@ -549,8 +550,9 @@ int main(int argc, char* argv[]) {
         Stats stats;
         TimingTraceOptions trace_options{options.trace_file_path};
         // This bench builds its own TimingModel rather than going through
-        // run_launch(), so it hooks the TENSOR boundary capture itself.
+        // run_launch(), so it hooks the boundary captures itself.
         apply_tensor_boundary_capture(trace_options);
+        apply_memory_boundary_capture(trace_options);
         TimingModel timing(config, model, stats, trace_options);
         timing.run(options.max_cycles);
 

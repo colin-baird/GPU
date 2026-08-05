@@ -2,6 +2,7 @@
 
 #include "gpu_sim/types.h"
 #include "gpu_sim/stats.h"
+#include "gpu_sim/timing/memory_boundary_trace.h"
 #include "gpu_sim/timing/reg.h"
 #include <deque>
 
@@ -124,6 +125,45 @@ public:
     virtual bool is_idle() const = 0;
     virtual size_t in_flight_count() const = 0;
     virtual size_t response_count() const = 0;
+
+    // MEMORY boundary-capture hookup (memory_boundary_trace.h). OBSERVATION
+    // ONLY: the pointer is null on an unflagged run and every hook below is a
+    // single null test. Wired once at TimingModel construction; the writer is
+    // owned there, this is a back-pointer.
+    void set_boundary_trace(MemoryBoundaryTraceWriter* trace) {
+        boundary_trace_ = trace;
+    }
+    // The backward stall, observed by the request producer on a cycle its
+    // drain was held. Called by the producer (not by the backend) because
+    // "the stall was asserted" and "a requester was held by it" are different
+    // facts, and the schema records the second.
+    void trace_request_stall() {
+        if (boundary_trace_ != nullptr) boundary_trace_->stage_request_stall();
+    }
+
+protected:
+    // Forward-request and completion-pop hooks, shared by every backend so
+    // the capture cannot drift between them.
+    void trace_read_request(uint32_t line_addr, uint32_t id) {
+        if (boundary_trace_ != nullptr) {
+            boundary_trace_->stage_read_request(line_addr, id);
+        }
+    }
+    void trace_write_request(uint32_t line_addr) {
+        if (boundary_trace_ != nullptr) {
+            boundary_trace_->stage_write_request(line_addr);
+        }
+    }
+    void trace_read_response(uint32_t line_addr, uint32_t id) {
+        if (boundary_trace_ != nullptr) {
+            boundary_trace_->stage_read_response(line_addr, id);
+        }
+    }
+    void trace_write_ack(uint32_t line_addr) {
+        if (boundary_trace_ != nullptr) boundary_trace_->stage_write_ack(line_addr);
+    }
+
+    MemoryBoundaryTraceWriter* boundary_trace_ = nullptr;  // back-pointer: sim-instrumentation
 };
 
 // Original behavior: every request completes after exactly `latency` cycles.
@@ -192,7 +232,10 @@ public:
         return mem_responses_->current_front();
     }
     void stage_response_pop() override {
-        if (mem_responses_) mem_responses_->stage_pop();
+        if (!mem_responses_ || mem_responses_->current_empty()) return;
+        const MemoryResponse& resp = mem_responses_->current_front();
+        trace_read_response(resp.line_addr, resp.mshr_id);
+        mem_responses_->stage_pop();
     }
     bool current_has_write_ack() const override {
         return mem_write_acks_ && !mem_write_acks_->current_empty();
@@ -201,7 +244,9 @@ public:
         return mem_write_acks_->current_front();
     }
     void stage_write_ack_pop() override {
-        if (mem_write_acks_) mem_write_acks_->stage_pop();
+        if (!mem_write_acks_ || mem_write_acks_->current_empty()) return;
+        trace_write_ack(mem_write_acks_->current_front().line_addr);
+        mem_write_acks_->stage_pop();
     }
     size_t write_ack_count() const override {
         return mem_write_acks_ ? mem_write_acks_->current_size() : 0u;

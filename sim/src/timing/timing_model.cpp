@@ -390,6 +390,28 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         tensor_->set_boundary_trace(tensor_boundary_trace_.get());
     }
 
+    // MEMORY boundary-capture trace (memory_boundary_trace.h). Same
+    // observation-only standing as the tensor capture above, and an entirely
+    // independent stream: enabling one has no effect on the other's output.
+    // The back-pointer goes into the memory interface because every producer
+    // of this boundary -- the L1's miss and write-buffer paths, and the copy
+    // engine's id-range client share (spec sec 5.3.4) -- drives it through
+    // that one surface.
+    if (trace_options_.memory_boundary_enabled()) {
+        MemoryBoundaryTraceConfig boundary_config;
+        boundary_config.num_mshrs = config.num_mshrs;
+        boundary_config.copy_engine_max_inflight = config.copy_engine_max_inflight;
+        boundary_config.write_buffer_depth = config.write_buffer_depth;
+        boundary_config.max_outstanding_writes = config.max_outstanding_writes;
+        boundary_config.cache_line_size_bytes = config.cache_line_size_bytes;
+        boundary_config.external_memory_latency_cycles =
+            config.external_memory_latency_cycles;
+        boundary_config.memory_backend = config.memory_backend;
+        memory_boundary_trace_ = std::make_unique<MemoryBoundaryTraceWriter>(
+            trace_options_.memory_boundary_path, boundary_config);
+        mem_if_->set_boundary_trace(memory_boundary_trace_.get());
+    }
+
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(),
                                                func_model, stats_);
     // Wire the drained-query callable into the panic controller. The
@@ -575,6 +597,15 @@ bool TimingModel::tick() {
     cycle_++;
     stats_.total_cycles = cycle_;
 
+    // MEMORY boundary capture: open the cycle's staging window. The memory
+    // ordering unit is never frozen by the writeback stall, so this cycle
+    // number is the record's own time base -- the stream has no logical clock
+    // and no STALL analogue (schema sec 4.6).
+    if (memory_boundary_trace_) {
+        memory_boundary_trace_->begin(cycle_);
+        memory_boundary_trace_->begin_cycle(cycle_);
+    }
+
     // Per-warp ECALL deactivation Wire — top-of-tick de-assert
     // (next_redirect_ convention). On a stalled re-evaluation the wire
     // re-asserts when the ECALL path re-fires below; on cycles with no
@@ -723,6 +754,11 @@ bool TimingModel::tick() {
         // execution_units_drained() polls FIFO empty), so this pass applies
         // them every panic-branch tick.
         commit_cross_stage_fifos();
+
+        // Close the MEMORY boundary capture's staging window. The panic branch
+        // still runs the whole memory ordering unit, so its cycles are
+        // captured like any other.
+        if (memory_boundary_trace_) memory_boundary_trace_->commit_cycle();
 
         record_cycle_trace(false);
 
@@ -1142,6 +1178,10 @@ bool TimingModel::tick() {
         // the panic-branch ticks that follow.
         pending_panic_flush_.reset();
     }
+
+    // Close the MEMORY boundary capture's staging window: every producer of
+    // this cycle's records has evaluated by now.
+    if (memory_boundary_trace_) memory_boundary_trace_->commit_cycle();
 
     if (trace_enabled_) {
         trace_cycle();

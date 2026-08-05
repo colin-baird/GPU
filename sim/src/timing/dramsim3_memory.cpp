@@ -172,12 +172,14 @@ void DRAMSim3Memory::set_next_read_request(uint32_t line_addr, uint32_t mshr_id)
     rr.valid = true;
     rr.line_addr = line_addr;
     rr.mshr_id = mshr_id;
+    trace_read_request(line_addr, mshr_id);
 }
 
 void DRAMSim3Memory::set_next_write_request(uint32_t line_addr) {
     auto& wr = write_request_.next_mut();
     wr.valid = true;
     wr.line_addr = line_addr;
+    trace_write_request(line_addr);
 }
 
 void DRAMSim3Memory::evaluate_fabric() {

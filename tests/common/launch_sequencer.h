@@ -30,6 +30,7 @@
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
 
+#include "memory_boundary_capture.h"
 #include "tensor_boundary_capture.h"
 
 #include <array>
@@ -80,10 +81,12 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
     LaunchResult result;
     // Fresh TimingModel + fresh Stats (result.stats) so this launch's cycle
     // count and counters are independent of its neighbours.
-    // The TENSOR boundary capture, when the environment enables it, needs a
-    // distinct file per launch for the same reason (tensor_boundary_capture.h).
+    // The TENSOR and MEMORY boundary captures, when the environment enables
+    // them, each need a distinct file per launch for the same reason
+    // (tensor_boundary_capture.h, memory_boundary_capture.h).
     TimingTraceOptions launch_trace = trace_options;
     apply_tensor_boundary_capture(launch_trace);
+    apply_memory_boundary_capture(launch_trace);
     TimingModel timing(config, model, result.stats, launch_trace);
     timing.run(step.max_cycles);
     result.cycles = timing.cycle_count();

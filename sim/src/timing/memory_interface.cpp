@@ -56,6 +56,7 @@ void FixedLatencyMemory::set_next_read_request(uint32_t line_addr, uint32_t mshr
     rr.mshr_id = mshr_id;
     // Stats increment at submit time (consistent with submit_read).
     stats_.external_memory_reads++;
+    trace_read_request(line_addr, mshr_id);
 }
 
 void FixedLatencyMemory::set_next_write_request(uint32_t line_addr) {
@@ -63,6 +64,7 @@ void FixedLatencyMemory::set_next_write_request(uint32_t line_addr) {
     wr.valid = true;
     wr.line_addr = line_addr;
     stats_.external_memory_writes++;
+    trace_write_request(line_addr);
 }
 
 void FixedLatencyMemory::evaluate_fabric() {

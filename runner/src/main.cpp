@@ -19,6 +19,7 @@ static void print_usage(const char* progname) {
               << "  --trace-text                 Alias for --trace\n"
               << "  --trace-file=<path>          Write structured Chrome trace JSON\n"
               << "  --tensor-boundary-trace=<path>  Write the TENSOR boundary-capture record file\n"
+              << "  --memory-boundary-trace=<path>  Write the MEMORY boundary-capture record file\n"
               << "  --json                       Output stats in JSON format\n"
               << "  --num-warps=<N>              Set number of warps (1-8)\n"
               << "  --arg0=<N> ... --arg5=<N>    Set kernel arguments\n"

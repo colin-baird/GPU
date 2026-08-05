@@ -25,6 +25,7 @@
 #include "gpu_sim/timing/cache.h"
 #include "gpu_sim/timing/coalescing_unit.h"
 #include "gpu_sim/timing/load_gather_buffer.h"
+#include "gpu_sim/timing/memory_boundary_trace.h"
 #include "gpu_sim/timing/panic_controller.h"
 #include "gpu_sim/timing/tmem_hazard_tracker.h"
 #include "gpu_sim/timing/tensor_boundary_trace.h"
@@ -174,6 +175,13 @@ private:
     // only when the flag is set, so an unflagged run holds a null pointer and
     // the unit's hooks are null checks.
     std::unique_ptr<TensorBoundaryTraceWriter> tensor_boundary_trace_;
+    // MEMORY boundary-capture trace sink (--memory-boundary-trace). Owned here
+    // and back-pointed into the memory interface, which every producer of the
+    // L1<->mem_if boundary reaches through. Same null-when-unflagged shape as
+    // the tensor sink above; the per-cycle staging lifecycle is driven from
+    // tick() so the file's intra-cycle stream order is fixed independently of
+    // where each producer sits in the sweep.
+    std::unique_ptr<MemoryBoundaryTraceWriter> memory_boundary_trace_;
 
     // The simulator's notion of elapsed time, not a hardware register. In a
     // real GPU there would be a clocked cycle counter; this field is the
