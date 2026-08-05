@@ -83,6 +83,7 @@ math(EXPR RTL_LOCKSTEP_STAGE_ITERATIONS "24 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_SEQ_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_DRAIN_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_CLUSTER_ITERATIONS "20 * ${RTL_LOCKSTEP_SCALE}")
+math(EXPR RTL_LOCKSTEP_LSU_MEM_ITERATIONS "60 * ${RTL_LOCKSTEP_SCALE}")
 # The scenario the cluster's mutation gates run: one arm with tiles, both move
 # classes, clamped rows, freezes and TMEMRD traffic all live at once.
 set(RTL_LOCKSTEP_CLUSTER_GATE_SCENARIO "mixed/dense-stall")
@@ -161,7 +162,37 @@ foreach(xmode IN ITEMS 0 unique)
     add_test(NAME rtl_lockstep_tensor_cluster_x${xmode}
              COMMAND rtl_lockstep_tensor_cluster_x${xmode}
                      --iterations=${RTL_LOCKSTEP_CLUSTER_ITERATIONS})
+
+    # The external-memory transport. Its reference is the sim's own
+    # FixedLatencyMemory object, and its bus face is the shared Avalon slave
+    # model in FIXED mode -- the deterministic mode that exists so a composed
+    # RTL latency can be compared against a reference that has exactly one
+    # latency constant. The sweep carries both arm classes: the
+    # legality-bounded arms are an exact cycle-for-cycle lockstep, and the
+    # unconstrained arms measure the three registered divergences the file's
+    # header states (write-ack latency, write throughput, read return
+    # bandwidth), all three rooted in the fixed backend having no port model.
+    add_rtl_lockstep_exe(rtl_lockstep_lsu_mem_if_x${xmode}
+                         lockstep_lsu_mem_if.cpp
+                         lsu_mem_cluster.f lsu_mem_cluster Vlsu_mem_cluster
+                         ${xmode})
+    target_include_directories(rtl_lockstep_lsu_mem_if_x${xmode} PRIVATE
+                               ${RTL_ROOT}/tb/mem_common)
+    add_test(NAME rtl_lockstep_lsu_mem_if_x${xmode}
+             COMMAND rtl_lockstep_lsu_mem_if_x${xmode}
+                     --iterations=${RTL_LOCKSTEP_LSU_MEM_ITERATIONS})
 endforeach()
+
+# The two arm classes, registered separately so what each one carries is visible
+# rather than buried in the sweep: the bounded arm is the exact lockstep, the
+# unconstrained arm is the divergence measurement whose census line is the
+# realignment-time evidence.
+add_test(NAME rtl_lockstep_lsu_mem_if_bounded
+         COMMAND rtl_lockstep_lsu_mem_if_x0 --iterations=4
+                 --scenario=bounded/mixed)
+add_test(NAME rtl_lockstep_lsu_mem_if_write_storm
+         COMMAND rtl_lockstep_lsu_mem_if_x0 --iterations=4
+                 --scenario=unconstrained/write-storm)
 
 # The cluster's overwrite-data mux on its TMEMLD leg -- the one architectural
 # path the captured workload corpus cannot reach, because every TMEM_OVW in it

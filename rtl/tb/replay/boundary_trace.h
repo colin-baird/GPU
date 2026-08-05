@@ -1,4 +1,14 @@
-// boundary_trace — parser for the TENSOR boundary-capture trace (v1).
+// boundary_trace — parsers for the boundary-capture traces (v1): the TENSOR
+// stream (section 4.1-4.5) and the MEMORY stream (section 4.6).
+//
+// TWO STREAMS, TWO PARSERS, NO SHARED RECORD SPACE. The captures are separate
+// files with separate banners, separate CONFIG geometry and separate time bases
+// (the tensor stream is timestamped in TensorUnit LOGICAL cycles with a STALL
+// stream as its map to real time; the memory stream carries REAL timing-model
+// cycles and has no STALL analogue at all, because the memory ordering unit is
+// never frozen). They share only the file-format conventions and the strictness
+// policy below. Keeping the parsers separate is what the schema asks for: a new
+// record kind in one stream must not become a parse path in the other.
 //
 // The normative schema is `resources/trace_and_perf_counters.md` section 4;
 // this parser implements it and must not diverge from it. Parsing is STRICT:
@@ -116,6 +126,68 @@ struct BoundaryTrace {
     std::vector<uint64_t> stalls; // REAL cycles
 };
 
+// ---------------------------------------------------------------------------
+// The MEMORY stream (schema section 4.6)
+// ---------------------------------------------------------------------------
+
+// Machine geometry from the memory capture's CONFIG header line: the two id
+// ranges (spec section 5.3.4), the two occupancy bounds the request stream is
+// subject to, the line granularity, and the backend's identity and nominal
+// latency.
+struct MemoryTraceConfig {
+    uint32_t num_mshrs = 0;
+    uint32_t copy_engine_max_inflight = 0;
+    uint32_t write_buffer_depth = 0;
+    uint32_t max_outstanding_writes = 0;
+    uint32_t cache_line_size_bytes = 0;
+    uint32_t external_memory_latency_cycles = 0;
+    std::string memory_backend;
+
+    // The architectural ceiling on simultaneously outstanding reads, and
+    // therefore the depth every pending-read structure in the RTL transport is
+    // sized to (lsu_pkg::MAX_READ_IDS).
+    uint32_t max_read_ids() const {
+        return num_mshrs + copy_engine_max_inflight;
+    }
+    // True for an id the L1's MSHR file owns; false for a copy-engine line
+    // buffer. Both travel the same wires -- the id is the only distinction.
+    bool is_mshr_id(uint32_t id) const { return id < num_mshrs; }
+    // Cycles from a request's staging cycle to the cycle its completion becomes
+    // visible at the consumer's head, on the fixed backend: one REGISTERED
+    // admission hop and one REGISTERED FIFO hop around the latency countdown
+    // (schema section 4.6.5). It is a FLOOR -- deferral can only push a pop
+    // later.
+    uint64_t completion_offset() const {
+        return static_cast<uint64_t>(external_memory_latency_cycles) + 1;
+    }
+};
+
+struct MemRequestRecord {
+    uint64_t cycle = 0;
+    uint32_t line_addr = 0;
+    uint32_t id = 0;  // reads only; 0 on a write
+};
+
+struct MemCompletionRecord {
+    uint64_t cycle = 0;
+    uint32_t line_addr = 0;
+    uint32_t id = 0;  // reads only; 0 on a write ack
+};
+
+// One parsed memory capture. Each stream is stored separately and in file
+// order, which the schema pins as nondecreasing within a stream; all five share
+// the one REAL-cycle time base.
+struct MemoryBoundaryTrace {
+    MemoryTraceConfig config;
+    uint64_t anchor_real = 0;
+
+    std::vector<MemRequestRecord> read_requests;
+    std::vector<MemRequestRecord> write_requests;
+    std::vector<uint64_t> request_stalls;
+    std::vector<MemCompletionRecord> read_responses;
+    std::vector<MemCompletionRecord> write_acks;
+};
+
 class TraceParseError : public std::runtime_error {
 public:
     explicit TraceParseError(const std::string& what)
@@ -125,6 +197,14 @@ public:
 // Parses `path`, throwing TraceParseError on any schema violation and
 // std::runtime_error if the file cannot be opened.
 BoundaryTrace parse_boundary_trace(const std::string& path);
+
+// Parses a MEMORY capture, with the same strictness contract. Beyond the schema
+// rules it enforces the two properties a replay depends on structurally: at most
+// one read request and at most one write request per cycle (there is exactly one
+// registered request slot of each on the boundary), and a `MEM_RD_RESP` id that
+// matches an outstanding `MEM_RD_REQ` by the schema's
+// first-unmatched-request-with-this-id rule.
+MemoryBoundaryTrace parse_memory_boundary_trace(const std::string& path);
 
 const char* op_type_name(TraceOpType type);
 

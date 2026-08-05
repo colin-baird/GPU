@@ -2,31 +2,19 @@
 // SM-side <-> Avalon-MM external-memory protocol wrapper (spec §5.6 signal
 // table, §5.6.1 f2h_sdram attach contract). The unit has NO sim counterpart
 // (the C++ backends chunk lines internally), so — like an rtl/prim/
-// wrapper — its reference is the documented contract itself: this TB carries
-// a small Avalon slave model written from §5.6.1 and the module header, never
-// from observed DUT behavior, and checks the wrapper's two faces against it.
-// Per rtl/CLAUDE.md § Test-authoring timing this is the mechanical smoke gate
-// for a unit in its exploration window; the directed suite and SVA follow at
-// settle.
+// wrapper — its reference is the documented contract itself: the shared Avalon
+// slave model in tb/mem_common/ is written from §5.6.1 and the module header,
+// never from observed DUT behavior, and this TB checks the wrapper's two faces
+// against it. Per rtl/CLAUDE.md § Test-authoring timing this is the mechanical
+// smoke gate for a unit in its exploration window; the directed suite and SVA
+// follow at settle.
 //
-// WHAT THE SLAVE MODEL ENFORCES / PROVIDES:
-//   - waitrequest: seeded-random per-cycle stall with configurable density
-//     (0 = always ready). Independent of the master's outputs.
-//   - command acceptance: a command beat is taken on read/write && !waitrequest.
-//   - in-order read returns: accepted read bursts deliver LINE_BEATS beats of
-//     readdatavalid strictly in acceptance order, after a configurable
-//     latency, with random gaps between beats. Beat data is a deterministic
-//     function of (line address, beat, word) so whole-line reassembly is
-//     checkable without a memory model.
-//
-// WHAT THE TB CHECKS:
+// WHAT THE TB CHECKS (the slave model's own obligations — waitrequest storms,
+// in-order returns, read/write exclusion and hold-while-stalled — are in
+// tb/mem_common/avalon_slave.h):
 //   - write burst shape: LINE_BEATS accepted beats, address held at the line
 //     address for every beat, burstcount == LINE_BEATS, byteenable all-ones,
-//     writedata slice b == wdata bits [b*256 +: 256]; read never asserted
-//     concurrently with write.
-//   - Avalon hold-while-stalled: command outputs (read, write, address,
-//     writedata, burstcount, byteenable) are unchanged across a cycle whose
-//     command was refused by waitrequest.
+//     writedata slice b == wdata bits [b*256 +: 256].
 //   - write ack: exactly one single-cycle writeack_valid_q pulse per write,
 //     the cycle after the final beat's acceptance.
 //   - read response: one resp_valid_q pulse per read, id echoed, data equal
@@ -39,6 +27,8 @@
 #include "Vmem_bus_wrapper.h"
 #include "verilated.h"
 
+#include "avalon_slave.h"
+
 #include <cstdint>
 #include <deque>
 #include <random>
@@ -46,68 +36,34 @@
 
 namespace {
 
-constexpr int kBeats = 4;         // lsu_pkg::LINE_BEATS
-constexpr int kAvlWords = 8;      // 256 b / 32
-constexpr int kLineWords = 32;    // 1024 b / 32
-constexpr uint32_t kBeAll = 0xFFFFFFFFu;
-
-// Deterministic beat data: word w of beat b of the line at addr.
-uint32_t pattern_word(uint32_t addr, int beat, int word) {
-    uint32_t x = addr ^ (static_cast<uint32_t>(beat) << 8)
-                      ^ (static_cast<uint32_t>(word) << 16);
-    x ^= x >> 13;
-    x *= 0x9E3779B1u;
-    x ^= x >> 16;
-    return x;
-}
-
-struct ReadJob {
-    uint32_t addr = 0;
-    int latency = 0;   // cycles until beat 0 may fire
-    int beat = 0;
-};
-
-struct AcceptedBeat {
-    bool is_read = false;
-    uint32_t addr = 0;
-    uint32_t burstcount = 0;
-    uint32_t byteenable = 0;
-    std::vector<uint32_t> wdata;  // kAvlWords words
-};
+using rtl_tb::AcceptedBeat;
+using rtl_tb::AvalonSlave;
+using rtl_tb::kAvlWords;
+using rtl_tb::kBeats;
+using rtl_tb::kBeAll;
+using rtl_tb::kLineWords;
 
 class Bench {
 public:
     Vmem_bus_wrapper dut;
+    AvalonSlave<Vmem_bus_wrapper> slave;
     std::mt19937 rng;
-    int wait_pct;       // waitrequest density, percent
-    int gap_pct;        // read-return inter-beat gap density, percent
-    int rd_latency;     // base beats-0 latency after acceptance
 
-    // Slave state.
-    std::deque<ReadJob> rd_jobs;
-
-    // Observations.
-    std::vector<AcceptedBeat> accepted;
+    // Observations of the SM face.
     int ack_pulses = 0;
     struct Resp { uint32_t id; std::vector<uint32_t> data; };
     std::deque<Resp> resps;
 
-    // Hold-while-stalled monitor.
-    bool prev_refused = false;
-    AcceptedBeat prev_cmd;
-
     int64_t cycle = 0;
 
-    explicit Bench(uint32_t seed, int wait_pct_in, int gap_pct_in, int lat)
-        : rng(seed), wait_pct(wait_pct_in), gap_pct(gap_pct_in), rd_latency(lat) {
+    explicit Bench(uint32_t seed, int wait_pct, int gap_pct, int lat)
+        : slave(dut, seed, wait_pct, gap_pct, lat), rng(seed ^ 0x5A5Au) {
         dut.req_valid_q = 0;
         dut.req_write_q = 0;
         dut.req_addr_q = 0;
         dut.req_id_q = 0;
         for (int i = 0; i < kLineWords; i++) dut.req_wdata_q[i] = 0;
-        dut.avl_waitrequest = 0;
-        dut.avl_readdatavalid = 0;
-        for (int i = 0; i < kAvlWords; i++) dut.avl_readdata[i] = 0;
+        slave.quiesce_inputs();
         dut.rst_n = 0;
         dut.clk = 0;
         dut.eval();
@@ -119,69 +75,14 @@ public:
         dut.eval();
     }
 
-    bool pct(int p) {
-        return static_cast<int>(rng() % 100u) < p;
-    }
-
     // One full clock cycle: drive slave inputs, settle, observe, edge.
     void tick() {
-        // Slave-driven inputs for this cycle.
-        const bool wr_stall = pct(wait_pct);
-        dut.avl_waitrequest = wr_stall ? 1 : 0;
-
-        bool rdv = false;
-        if (!rd_jobs.empty()) {
-            ReadJob& job = rd_jobs.front();
-            if (job.latency > 0) {
-                job.latency--;
-            } else if (!pct(gap_pct)) {
-                rdv = true;
-                for (int w = 0; w < kAvlWords; w++) {
-                    dut.avl_readdata[w] = pattern_word(job.addr, job.beat, w);
-                }
-            }
-        }
-        dut.avl_readdatavalid = rdv ? 1 : 0;
-
+        slave.drive();
         dut.eval();
+        slave.observe();
+        if (!slave.error.empty()) FAIL(slave.error);
 
-        // Observe the command face.
-        LPCHECK(!(dut.avl_read && dut.avl_write), "read and write asserted together");
-        const bool cmd_up = dut.avl_read || dut.avl_write;
-        AcceptedBeat now;
-        if (cmd_up) {
-            now.is_read = dut.avl_read;
-            now.addr = dut.avl_address;
-            now.burstcount = dut.avl_burstcount;
-            now.byteenable = dut.avl_byteenable;
-            now.wdata.resize(kAvlWords);
-            for (int w = 0; w < kAvlWords; w++) now.wdata[w] = dut.avl_writedata[w];
-        }
-        if (prev_refused) {
-            LPCHECK(cmd_up, "command dropped while waitrequest held");
-            LPCHECK(now.is_read == prev_cmd.is_read && now.addr == prev_cmd.addr
-                        && now.burstcount == prev_cmd.burstcount
-                        && now.byteenable == prev_cmd.byteenable
-                        && now.wdata == prev_cmd.wdata,
-                    "command changed while waitrequest held");
-        }
-        if (cmd_up && wr_stall) {
-            prev_refused = true;
-            prev_cmd = now;
-        } else {
-            prev_refused = false;
-        }
-        if (cmd_up && !wr_stall) {
-            accepted.push_back(now);
-            if (now.is_read) {
-                ReadJob job;
-                job.addr = now.addr;
-                job.latency = rd_latency + static_cast<int>(rng() % 4u);
-                rd_jobs.push_back(job);
-            }
-        }
-
-        // Observe the SM response face (registered outputs, stable all cycle).
+        // The SM response face (registered outputs, stable all cycle).
         if (dut.writeack_valid_q) ack_pulses++;
         if (dut.resp_valid_q) {
             Resp r;
@@ -192,14 +93,7 @@ public:
         }
 
         dut.clk = 1; dut.eval();
-
-        // Post-edge slave bookkeeping: a delivered beat advances the job.
-        if (rdv) {
-            ReadJob& job = rd_jobs.front();
-            job.beat++;
-            if (job.beat == kBeats) rd_jobs.pop_front();
-        }
-
+        slave.post_edge();
         dut.clk = 0; dut.eval();
         cycle++;
     }
@@ -241,26 +135,11 @@ public:
         }
         FAIL("request engine never idled");
     }
-
-private:
-    static void LPCHECK(bool cond, const char* msg) {
-        if (!cond) FAIL(msg);
-    }
 };
 
 std::vector<uint32_t> random_line(std::mt19937& rng) {
     std::vector<uint32_t> v(kLineWords);
     for (auto& w : v) w = rng();
-    return v;
-}
-
-std::vector<uint32_t> expected_line(uint32_t addr) {
-    std::vector<uint32_t> v(kLineWords);
-    for (int b = 0; b < kBeats; b++) {
-        for (int w = 0; w < kAvlWords; w++) {
-            v[static_cast<size_t>(b * kAvlWords + w)] = pattern_word(addr, b, w);
-        }
-    }
     return v;
 }
 
@@ -291,7 +170,7 @@ TEST_CASE("mem_bus_wrapper: single write burst, ack at final-beat acceptance") {
         b.issue(/*is_write=*/true, addr, 0, line);
         b.drain(60);
 
-        check_write_burst(b.accepted, addr, line);
+        check_write_burst(b.slave.accepted, addr, line);
         REQUIRE(b.ack_pulses == 1);
         REQUIRE(b.resps.empty());
     }
@@ -307,14 +186,14 @@ TEST_CASE("mem_bus_wrapper: single read, id echo and whole-line reassembly") {
             b.issue(/*is_write=*/false, addr, 11, {});
             b.drain(80);
 
-            REQUIRE(b.accepted.size() == 1);
-            REQUIRE(b.accepted[0].is_read);
-            REQUIRE(b.accepted[0].addr == addr);
-            REQUIRE(b.accepted[0].burstcount == static_cast<uint32_t>(kBeats));
+            REQUIRE(b.slave.accepted.size() == 1);
+            REQUIRE(b.slave.accepted[0].is_read);
+            REQUIRE(b.slave.accepted[0].addr == addr);
+            REQUIRE(b.slave.accepted[0].burstcount == static_cast<uint32_t>(kBeats));
             REQUIRE(b.ack_pulses == 0);
             REQUIRE(b.resps.size() == 1);
             REQUIRE(b.resps[0].id == 11);
-            REQUIRE(b.resps[0].data == expected_line(addr));
+            REQUIRE(b.resps[0].data == rtl_tb::expected_line(addr));
         }
     }
 }
@@ -333,12 +212,12 @@ TEST_CASE("mem_bus_wrapper: randomized mixed traffic, in-order responses") {
             if (is_write) {
                 std::vector<uint32_t> line = random_line(op_rng);
                 b.wait_idle();
-                size_t before = b.accepted.size();
+                size_t before = b.slave.accepted.size();
                 b.issue(true, addr, 0, line);
                 b.drain(40);
-                std::vector<AcceptedBeat> burst(b.accepted.begin()
+                std::vector<AcceptedBeat> burst(b.slave.accepted.begin()
                                                     + static_cast<long>(before),
-                                                b.accepted.end());
+                                                b.slave.accepted.end());
                 check_write_burst(burst, addr, line);
                 writes++;
             } else {
@@ -358,7 +237,7 @@ TEST_CASE("mem_bus_wrapper: randomized mixed traffic, in-order responses") {
             auto [id, addr] = expect_reads.front();
             expect_reads.pop_front();
             REQUIRE(b.resps.front().id == id);
-            REQUIRE(b.resps.front().data == expected_line(addr));
+            REQUIRE(b.resps.front().data == rtl_tb::expected_line(addr));
             b.resps.pop_front();
         }
     }

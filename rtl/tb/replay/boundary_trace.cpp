@@ -80,17 +80,28 @@ SmemEventKind parse_smem_kind(const std::string& path, const Line& line,
 
 // `key=value` field of the CONFIG line. The key is checked so a reordered or
 // renamed CONFIG (a schema bump) is a hard error rather than a silent zero.
-uint32_t parse_keyed(const std::string& path, const Line& line,
-                     const std::string& field, const char* key) {
+// `key=value` field whose value is a symbolic token rather than a number.
+std::string parse_keyed_text(const std::string& path, const Line& line,
+                             const std::string& field, const char* key) {
     const size_t eq = field.find('=');
     if (eq == std::string::npos) {
         fail(path, line, "CONFIG field '" + field + "' is not key=value");
     }
     if (field.compare(0, eq, key) != 0) {
         fail(path, line,
-             "CONFIG field '" + field + "' should be '" + key + "=<n>'");
+             "CONFIG field '" + field + "' should be '" + key + "=<name>'");
     }
-    return parse_u32(path, line, field.substr(eq + 1));
+    const std::string value = field.substr(eq + 1);
+    if (value.empty()) {
+        fail(path, line, "CONFIG field '" + field + "' has an empty value");
+    }
+    return value;
+}
+
+// Numeric `key=value` field: the text form above plus a u32 parse.
+uint32_t parse_keyed(const std::string& path, const Line& line,
+                     const std::string& field, const char* key) {
+    return parse_u32(path, line, parse_keyed_text(path, line, field, key));
 }
 
 // The schema pins each stream's own cycle field as nondecreasing over the
@@ -286,6 +297,183 @@ BoundaryTrace parse_boundary_trace(const std::string& path) {
             }
             prev_stall = real_cycle;
             trace.stalls.push_back(real_cycle);
+        } else {
+            fail(path, line, "unknown record type '" + tag + "'");
+        }
+    }
+
+    if (!saw_version || !saw_config || !saw_anchor) {
+        Line eof;
+        eof.number = line.number;
+        eof.fields.push_back("<eof>");
+        fail(path, eof, "trace is missing its banner/CONFIG/ANCHOR header");
+    }
+    return trace;
+}
+
+MemoryBoundaryTrace parse_memory_boundary_trace(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        throw std::runtime_error("cannot open memory boundary trace '" + path +
+                                 "'");
+    }
+
+    MemoryBoundaryTrace trace;
+    bool saw_version = false;
+    bool saw_config = false;
+    bool saw_anchor = false;
+
+    uint64_t prev_read_req = 0;
+    uint64_t prev_write_req = 0;
+    uint64_t prev_stall = 0;
+    uint64_t prev_read_resp = 0;
+    uint64_t prev_write_ack = 0;
+    // Outstanding read ids, in issue order per id: the schema's pairing rule is
+    // first-unmatched-request-with-this-id, never id-as-key-over-the-file.
+    std::vector<std::vector<uint32_t>> outstanding;  // id -> addrs, in order
+
+    Line line;
+    std::string text;
+    while (std::getline(in, text)) {
+        ++line.number;
+        line.fields.clear();
+        std::istringstream fields(text);
+        std::string field;
+        while (fields >> field) {
+            line.fields.push_back(field);
+        }
+        if (line.fields.empty()) {
+            continue;
+        }
+
+        const std::string& tag = line.fields[0];
+        if (tag == "#") {
+            if (saw_version) {
+                fail(path, line, "duplicate version banner");
+            }
+            expect_fields(path, line, 3);
+            if (line.fields[1] != "memory-boundary-trace" ||
+                line.fields[2] != "v1") {
+                fail(path, line,
+                     "unsupported trace banner '" + text + "' (want "
+                     "'# memory-boundary-trace v1')");
+            }
+            saw_version = true;
+            continue;
+        }
+        if (!saw_version) {
+            fail(path, line, "records precede the version banner");
+        }
+
+        if (tag == "CONFIG") {
+            if (saw_config) {
+                fail(path, line, "duplicate CONFIG line");
+            }
+            expect_fields(path, line, 8);
+            trace.config.num_mshrs =
+                parse_keyed(path, line, line.fields[1], "num_mshrs");
+            trace.config.copy_engine_max_inflight = parse_keyed(
+                path, line, line.fields[2], "copy_engine_max_inflight");
+            trace.config.write_buffer_depth =
+                parse_keyed(path, line, line.fields[3], "write_buffer_depth");
+            trace.config.max_outstanding_writes = parse_keyed(
+                path, line, line.fields[4], "max_outstanding_writes");
+            trace.config.cache_line_size_bytes = parse_keyed(
+                path, line, line.fields[5], "cache_line_size_bytes");
+            trace.config.external_memory_latency_cycles = parse_keyed(
+                path, line, line.fields[6], "external_memory_latency_cycles");
+            trace.config.memory_backend =
+                parse_keyed_text(path, line, line.fields[7], "memory_backend");
+            if (trace.config.cache_line_size_bytes == 0 ||
+                trace.config.max_read_ids() == 0) {
+                fail(path, line, "CONFIG geometry must be non-zero");
+            }
+            outstanding.resize(trace.config.max_read_ids());
+            saw_config = true;
+            continue;
+        }
+        if (tag == "ANCHOR") {
+            if (!saw_config) {
+                fail(path, line, "ANCHOR precedes CONFIG");
+            }
+            if (saw_anchor) {
+                fail(path, line, "duplicate ANCHOR line");
+            }
+            expect_fields(path, line, 2);
+            trace.anchor_real = parse_keyed(path, line, line.fields[1], "real");
+            saw_anchor = true;
+            continue;
+        }
+        if (!saw_anchor) {
+            fail(path, line, "records precede the CONFIG/ANCHOR header");
+        }
+
+        if (tag == "MEM_RD_REQ") {
+            expect_fields(path, line, 4);
+            MemRequestRecord rec;
+            rec.cycle = parse_u64(path, line, line.fields[1]);
+            if (!trace.read_requests.empty() && rec.cycle == prev_read_req) {
+                fail(path, line,
+                     "two read requests in one cycle -- the boundary has one "
+                     "registered read-request slot");
+            }
+            require_nondecreasing(path, line, rec.cycle, prev_read_req);
+            rec.line_addr = parse_u32(path, line, line.fields[2]);
+            rec.id = parse_u32(path, line, line.fields[3]);
+            if (rec.id >= trace.config.max_read_ids()) {
+                fail(path, line, "read id outside the CONFIG id space");
+            }
+            outstanding[rec.id].push_back(rec.line_addr);
+            trace.read_requests.push_back(rec);
+        } else if (tag == "MEM_WR_REQ") {
+            expect_fields(path, line, 3);
+            MemRequestRecord rec;
+            rec.cycle = parse_u64(path, line, line.fields[1]);
+            if (!trace.write_requests.empty() && rec.cycle == prev_write_req) {
+                fail(path, line,
+                     "two write requests in one cycle -- the boundary has one "
+                     "registered write-request slot");
+            }
+            require_nondecreasing(path, line, rec.cycle, prev_write_req);
+            rec.line_addr = parse_u32(path, line, line.fields[2]);
+            trace.write_requests.push_back(rec);
+        } else if (tag == "MEM_REQ_STALL") {
+            expect_fields(path, line, 2);
+            const uint64_t cycle = parse_u64(path, line, line.fields[1]);
+            if (!trace.request_stalls.empty() && cycle <= prev_stall) {
+                fail(path, line,
+                     "MEM_REQ_STALL cycles must strictly increase (the stall is "
+                     "a level signal: one record per cycle)");
+            }
+            prev_stall = cycle;
+            trace.request_stalls.push_back(cycle);
+        } else if (tag == "MEM_RD_RESP") {
+            expect_fields(path, line, 4);
+            MemCompletionRecord rec;
+            rec.cycle = parse_u64(path, line, line.fields[1]);
+            require_nondecreasing(path, line, rec.cycle, prev_read_resp);
+            rec.line_addr = parse_u32(path, line, line.fields[2]);
+            rec.id = parse_u32(path, line, line.fields[3]);
+            if (rec.id >= trace.config.max_read_ids()) {
+                fail(path, line, "response id outside the CONFIG id space");
+            }
+            if (outstanding[rec.id].empty()) {
+                fail(path, line, "response for an id with no request in flight");
+            }
+            if (outstanding[rec.id].front() != rec.line_addr) {
+                fail(path, line,
+                     "response address does not match the oldest unmatched "
+                     "request with this id");
+            }
+            outstanding[rec.id].erase(outstanding[rec.id].begin());
+            trace.read_responses.push_back(rec);
+        } else if (tag == "MEM_WR_ACK") {
+            expect_fields(path, line, 3);
+            MemCompletionRecord rec;
+            rec.cycle = parse_u64(path, line, line.fields[1]);
+            require_nondecreasing(path, line, rec.cycle, prev_write_ack);
+            rec.line_addr = parse_u32(path, line, line.fields[2]);
+            trace.write_acks.push_back(rec);
         } else {
             fail(path, line, "unknown record type '" + tag + "'");
         }

@@ -13,6 +13,13 @@
 // The line size is architecturally fixed: the sim's validate() rejects any
 // cache_line_size_bytes other than 128, and every transport payload below is
 // one whole line.
+//
+// UNUSEDPARAM waiver (the tensor_pkg / smem_pkg idiom): this package serves
+// several tops — lsu_mem_if needs none of the Avalon attach shape, and
+// mem_bus_wrapper needs none of the write-path depth — so Verilator's per-top
+// unused-parameter check fires on whatever constants the top under lint happens
+// not to need. That is a property of the file list, not a defect in the package.
+/* verilator lint_off UNUSEDPARAM */
 package lsu_pkg;
 
     localparam int unsigned LINE_BYTES = 128;
@@ -39,6 +46,19 @@ package lsu_pkg;
     localparam int unsigned MEM_ID_W          = 4;         // >= clog2(MAX_READ_IDS)
 
     // ---------------------------------------------------------------------
+    // Write-path queue depth (spec §5.3.2)
+    //
+    // The number of whole-line write-throughs the SM-side transport buffers
+    // ahead of the external-memory port. It RESTATES the sim's
+    // `write_buffer_depth` (default 4) — the same architectural knob the
+    // DRAMSim3 backend's write-region sizing multiplies (§5.6) — because the
+    // two live in different homes: there it is a `SimConfig` field, here a
+    // package constant. A change to one is a change to both, and the merge
+    // point is spec §5.3.2's write-buffer depth row, which is the shared
+    // source of truth for both.
+    localparam int unsigned WRITE_Q_DEPTH = 4;
+
+    // ---------------------------------------------------------------------
     // Avalon attach shape (spec §5.6.1 — the Cyclone V f2h_sdram contract)
     //
     // One 256-bit bidirectional Avalon-MM port; a line moves as one
@@ -51,3 +71,4 @@ package lsu_pkg;
     localparam int unsigned BURSTCOUNT_W = 11;
 
 endpackage
+/* verilator lint_on UNUSEDPARAM */

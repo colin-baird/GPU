@@ -86,6 +86,8 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME tensor_smem_cluster TOP tensor_smem_cluster
                  FLIST tensor_smem_cluster.f)
     add_rtl_unit(NAME mem_bus_wrapper TOP mem_bus_wrapper FLIST mem_bus_wrapper.f)
+    add_rtl_unit(NAME lsu_mem_if TOP lsu_mem_if FLIST lsu_mem_if.f)
+    add_rtl_unit(NAME lsu_mem_cluster TOP lsu_mem_cluster FLIST lsu_mem_cluster.f)
     add_rtl_unit(NAME line_port_net TOP line_port_net FLIST line_port_net.f)
     # The one-beat degenerate form (BEAT_LANES = LANES) is the sim's regression
     # anchor config and takes a different elaboration path -- a single-entry
@@ -118,6 +120,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_tensor_smem_cluster.f)
     add_rtl_unit(NAME synth_probe_line_port TOP synth_probe_line_port
                  FLIST synth_probe_line_port.f)
+    add_rtl_unit(NAME synth_probe_mem_cluster TOP synth_probe_mem_cluster
+                 FLIST synth_probe_mem_cluster.f)
 endif()
 
 # ---- Mutant-copy drift guards ---------------------------------------------
@@ -971,6 +975,8 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             set(_tb tb_rtl_mem_bus_wrapper_x${xmode})
             add_executable(${_tb} tb/mem_bus_wrapper/tb_mem_bus_wrapper.cpp)
             target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
             verilate(${_tb}
                      SOURCES ${MEM_BUS_WRAPPER_FILES}
                      TOP_MODULE mem_bus_wrapper
@@ -978,6 +984,31 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_mem_bus_wrapper_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # lsu_mem_if: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the DUT is the COMPOSED lsu_mem_cluster
+        # (transport + bus wrapper), because the transport's client face only
+        # means anything against a real bus: the response/ack pairing and the
+        # read-over-write arbitration are claims about what the Avalon face does
+        # in response to what the client face was told. Shares the tb/mem_common/
+        # Avalon slave model with the wrapper's own TB. The directed L1 suite,
+        # SVA and the L3 lockstep against FixedLatencyMemory -- which this
+        # boundary exists to make possible -- follow at settle.
+        rtl_read_filelist(LSU_MEM_CLUSTER_FILES lsu_mem_cluster.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_lsu_mem_if_x${xmode})
+            add_executable(${_tb} tb/lsu_mem_if/tb_lsu_mem_if.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+            verilate(${_tb}
+                     SOURCES ${LSU_MEM_CLUSTER_FILES}
+                     TOP_MODULE lsu_mem_cluster
+                     PREFIX Vlsu_mem_cluster
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_lsu_mem_if_x${xmode} COMMAND ${_tb})
         endforeach()
 
         rtl_read_filelist(LINE_PORT_NET_FILES line_port_net.f)

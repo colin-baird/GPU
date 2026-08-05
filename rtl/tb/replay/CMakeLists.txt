@@ -96,6 +96,13 @@ add_rtl_replay_exe(rtl_replay_tensor_smem_cluster
                    EXTRA_SOURCES
                    ${CMAKE_CURRENT_SOURCE_DIR}/tensor_smem_cluster_probe.vlt)
 
+# The external-memory transport, driven from the MEMORY capture stream
+# (schema §4.6) rather than the TENSOR one. Its bus face is the shared Avalon
+# slave model in FIXED mode, calibrated from the capture's own CONFIG line.
+add_rtl_replay_exe(rtl_replay_lsu_mem_if replay_lsu_mem_if.cpp
+                   lsu_mem_cluster.f lsu_mem_cluster Vlsu_mem_cluster)
+target_include_directories(rtl_replay_lsu_mem_if PRIVATE ${RTL_ROOT}/tb/mem_common)
+
 # ---- capture fixtures + retro-fill replays --------------------------------
 #
 # Each fixture runs one workload bench with the capture enabled, pinned to the
@@ -105,6 +112,27 @@ add_rtl_replay_exe(rtl_replay_tensor_smem_cluster
 # every point.
 set(RTL_REPLAY_TRACE_DIR ${CMAKE_BINARY_DIR}/rtl_replay_traces)
 file(MAKE_DIRECTORY ${RTL_REPLAY_TRACE_DIR})
+
+# The MEMORY capture's peer of the function below: same fixture shape, same
+# per-launch pinning, a different environment switch and a different stream
+# (schema §4.6). The two captures are independent channels, so a bench may be
+# registered for either or both.
+function(add_rtl_memory_replay_capture)
+    cmake_parse_arguments(ARG "" "NAME;LAUNCH;BENCH" "ARGS" ${ARGN})
+    if(NOT TARGET ${ARG_BENCH})
+        message(STATUS "rtl replay: ${ARG_BENCH} not built - skipping ${ARG_NAME} memory capture")
+        return()
+    endif()
+    set(_prefix ${RTL_REPLAY_TRACE_DIR}/mem_${ARG_NAME})
+    add_test(NAME rtl_replay_memory_capture_${ARG_NAME}
+             COMMAND ${ARG_BENCH} ${ARG_ARGS})
+    set_tests_properties(rtl_replay_memory_capture_${ARG_NAME} PROPERTIES
+        FIXTURES_SETUP rtl_replay_memory_trace_${ARG_NAME}
+        ENVIRONMENT
+            "GPU_SIM_MEM_BOUNDARY_TRACE=${_prefix};GPU_SIM_MEM_BOUNDARY_TRACE_LAUNCH=${ARG_LAUNCH}")
+    set(rtl_replay_memory_trace_${ARG_NAME}
+        ${_prefix}.${ARG_LAUNCH}.trace PARENT_SCOPE)
+endfunction()
 
 # capture_test: the CTest that produces the trace; launch: which launch of that
 # bench carries the tensor traffic; the remaining arguments are the bench
@@ -190,3 +218,47 @@ foreach(workload matmul attention gpt2)
                         WORKLOAD ${workload} EXE rtl_replay_tensor_smem_cluster
                         TRACE ${rtl_replay_trace_${workload}})
 endforeach()
+
+# ---- the MEMORY boundary replay -------------------------------------------
+#
+# Two fixtures, for the two things this replay has to show.
+#
+# The GOLDEN capture (sim/tests/data/) is tiny and fully uncontended -- three
+# reads 24 cycles apart and one write -- so every recorded completion lands on
+# the RTL's head at exactly the calibrated cycle. It is the conformance
+# fixture: any census entry other than the write-ack one is a regression, and
+# because it is a checked-in file it needs no bench fixture and runs first.
+#
+# The matmul_shared_cc capture is the workload fixture: dense L1 miss traffic
+# from a real kernel, which is where the fixed backend's missing port model
+# shows up as the D2/D3 censuses. Its numbers are the realignment evidence.
+add_test(NAME rtl_replay_lsu_mem_if_golden
+         COMMAND rtl_replay_lsu_mem_if
+                 --trace=${CMAKE_SOURCE_DIR}/sim/tests/data/memory_boundary_golden.trace)
+
+foreach(mutation operand-bit beat-shift)
+    add_test(NAME rtl_replay_lsu_mem_if_golden_mutate_${mutation}
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expect_divergence.sh
+                     $<TARGET_FILE:rtl_replay_lsu_mem_if>
+                     --trace=${CMAKE_SOURCE_DIR}/sim/tests/data/memory_boundary_golden.trace
+                     --mutate=${mutation})
+endforeach()
+
+add_rtl_memory_replay_capture(NAME matmul LAUNCH 0 BENCH matmul_shared_cc_bench
+                              ARGS --m=32 --n=128 --k=128 --num-warps=4)
+if(rtl_replay_memory_trace_matmul)
+    add_test(NAME rtl_replay_lsu_mem_if_matmul
+             COMMAND rtl_replay_lsu_mem_if
+                     --trace=${rtl_replay_memory_trace_matmul})
+    set_tests_properties(rtl_replay_lsu_mem_if_matmul PROPERTIES
+        FIXTURES_REQUIRED rtl_replay_memory_trace_matmul)
+    foreach(mutation operand-bit beat-shift)
+        add_test(NAME rtl_replay_lsu_mem_if_matmul_mutate_${mutation}
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expect_divergence.sh
+                         $<TARGET_FILE:rtl_replay_lsu_mem_if>
+                         --trace=${rtl_replay_memory_trace_matmul}
+                         --mutate=${mutation})
+        set_tests_properties(rtl_replay_lsu_mem_if_matmul_mutate_${mutation}
+            PROPERTIES FIXTURES_REQUIRED rtl_replay_memory_trace_matmul)
+    endforeach()
+endif()
