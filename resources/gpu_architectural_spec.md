@@ -1114,7 +1114,7 @@ See §4.1. Instruction memory is a preloaded BRAM, separate from the data memory
 
 The SM connects to external memory (DDR3 on the DE-10 Nano FPGA board; DDR4 is a future port) to serve L1 data cache misses and write-through traffic.
 
-**Bus protocol:** Avalon Memory-Mapped for Phase 1, targeting Intel/Altera FPGA memory controller IP. The interface is isolated behind a **bus wrapper module** (`mem_bus_wrapper`) so the protocol can be swapped (e.g., to AXI4 for Xilinx) by replacing only the wrapper, with no changes to SM-internal logic.
+**Bus protocol:** Avalon Memory-Mapped for Phase 1, attaching to the Cyclone V HPS SDRAM controller through the **FPGA-to-HPS SDRAM interface** (`f2h_sdram`) as a single **256-bit bidirectional Avalon-MM port** — see §5.6.1 for the researched attach contract. The interface is isolated behind a **bus wrapper module** (`mem_bus_wrapper`) so the protocol can be swapped (e.g., to AXI4 for Xilinx) by replacing only the wrapper, with no changes to SM-internal logic.
 
 > *Not modeled in the C++ simulator.* The `mem_bus_wrapper` module and the Avalon signal table below are the **planned RTL bus surface** and do not exist in the C++ performance simulator. The actual SM-side surface is the C++ abstract class `ExternalMemoryInterface` (`set_next_read_request`, `set_next_write_request`, `next_request_stall`, `evaluate_fabric`, `evaluate_dram`, `commit`, `is_idle`, `current_has_response` / `current_response_front` / `stage_response_pop`, `current_has_write_ack` / `current_write_ack_front` / `stage_write_ack_pop`, `write_ack_count`), detailed under "Simulator memory backends" below. Note also that the simulator carries **read fills and write acks on two separate channels** — the single `mem_resp_*` read-data port in the table is the planned RTL form; the C++ model adds an explicit write-ack channel (§5.3.3). Burst/chunk conversion is **not** done by a wrapper in the simulator: the `DRAMSim3Memory` backend chunks each 128-byte line into `chunks_per_line` DRAMSim3 transactions itself; the `fixed` backend transfers a whole line in one event.
 
@@ -1126,14 +1126,33 @@ The SM connects to external memory (DDR3 on the DE-10 Nano FPGA board; DDR4 is a
 | `mem_req_ready`     | In        | 1              | External memory accepts the request            |
 | `mem_req_addr`      | Out       | 32             | Byte address                                   |
 | `mem_req_write`     | Out       | 1              | 0 = read, 1 = write                            |
+| `mem_req_id`        | Out       | 4              | Read requester id (§5.3.4 id ranges: `[0, num_mshrs)` = L1 MSHR, `[num_mshrs, num_mshrs+copy_engine_max_inflight)` = copy-engine line buffer). Ignored for writes. |
 | `mem_req_wdata`     | Out       | Cache line width | Write data (one cache line)                   |
 | `mem_resp_valid`    | In        | 1              | Read data available                            |
+| `mem_resp_id`       | In        | 4              | Id of the read being returned (echoed `mem_req_id`) |
 | `mem_resp_data`     | In        | Cache line width | Read data (one cache line)                    |
 | `mem_writeack_valid`| In        | 1              | Write-through completion ack (modeled as a separate channel in the C++ simulator; see §5.3.3) |
 
-- Transactions are **cache-line granularity** (128 bytes). In RTL the wrapper would handle burst conversion to match the external memory controller's native burst size; in the C++ simulator the chunking lives in the DRAMSim3 backend (see note above).
+- Transactions are **cache-line granularity** (128 bytes). In RTL the wrapper handles burst conversion to the attach's native shape (a 4-beat burst of 256-bit words on the f2h_sdram port, §5.6.1); in the C++ simulator the chunking lives in the DRAMSim3 backend (see note above).
 - Valid/ready handshake: the SM asserts `req_valid` with address and data; it holds until `req_ready` is asserted. Responses return asynchronously via `resp_valid`.
+- The write-ack channel carries no payload. Write acks return **in issue order** (one Avalon port, in-order acceptance, one ack per write-through), so the L1 pairs each ack with the head of its own in-order queue of issued write-through line addresses to decrement the per-set outstanding-write counter (§5.3.2).
 - The wrapper module translates this simple interface to the target bus protocol (Avalon burst transactions, AXI4 AR/AW/R/W/B channels, etc.).
+
+#### 5.6.1 Avalon attach: Cyclone V f2h_sdram (RTL contract)
+
+Sourced from the Cyclone V HPS Technical Reference Manual (`cv_5v4`, ch. 12, "SDRAM Controller Subsystem"), which is the authority for every claim below.
+
+**Port configuration.** One Avalon-MM **bidirectional** port, 256-bit data width. This consumes 1 of the 6 f2h command ports and all 4 read-data + all 4 write-data 64-bit ports; the HPS MPU and L3 masters use their own dedicated command ports (6–9), so the SM's port contends with them only inside the MPFE arbiter, never for port resources. Signals: `read`/`write` (never asserted concurrently), `address[32]`, `readdata[256]`/`readdatavalid`, `writedata[256]`/`byteenable[32]`, `waitrequest`, `burstcount[11]`. A 128-byte line moves as one **4-beat burst** (`burstcount = 4`), full byte enables — the L1 write-through path is always whole-line.
+
+**Clocking.** The port runs on a fabric-supplied clock (`f2h_sdram_clk`); the MPFE crosses clock domains internally (async FIFO + sync FIFO per port: command FIFO depth 4, read/write data FIFO depth 8). The wrapper is therefore **single-clock at the SM's 150 MHz** — no CDC logic in the fabric.
+
+**Ordering guarantees (TRM, "MPFE Operation Ordering").** Operation ordering is enforced *within* a port, not between ports: "All transactions received on a single port for overlapping addresses execute in order." Read data on an Avalon-MM port is restored to request order by the MPFE, so **read responses arrive strictly in issue order** — the wrapper's read-return path is a plain FIFO of pending `mem_req_id`s, no tag matching. Because the L1 and the copy engine share this one port, a read fill issued after a write-through to the same line is guaranteed to observe the write.
+
+**Write acks (adopted rule).** Avalon-MM has no write-response channel; writes are posted. The wrapper synthesizes **one ack per write-through, asserted when the write burst's final beat is accepted** (`write && !waitrequest` on the last beat). Same-port ordering makes this safe for the L1's write-ack line pin (§5.3.2): any later read of that line on this port executes after the write. This is a registered timing divergence from the simulator's DRAM-commit-anchored ack (`dramsim3_write_commit_latency_tck`, §5.6 backend item 3) — the RTL ack is earlier; sim realignment is owed at LSU timing-loop convergence.
+
+**Cross-port visibility (flush read).** Ordering against *other* ports (the HPS reading results) is not guaranteed until a transaction completes. Kernel completion must therefore issue a **flush read** on the SM's port to a written address and wait for its return before the host-visible done signal is raised; the same-port read-after-write guarantee forces all prior writes ahead of it.
+
+**Operational caveat (board bring-up).** The f2h_sdram port configuration is applied via the SDRAM controller's `APPLYCFG` bit, which may only be written while the DDR interface is idle — in practice the FPGA image must be configured at u-Boot time, and any later FPGA reconfiguration must keep the identical port configuration. Multiple hardware images must share one port configuration.
 
 **Simulation defaults:** External memory latency is parameterizable (default: **17 cycles**). External memory size is parameterizable (default: **64 MB**). The 17-cycle default is calibrated to the weighted-mean DRAMSim3 read latency observed across the workload benchmark suite under the DE-10 Nano DDR3-800 config, so the fixed backend approximates the DDR3 backend's average per-request cost on representative workloads. Re-run the calibration if the suite or the DDR3 config changes materially.
 
