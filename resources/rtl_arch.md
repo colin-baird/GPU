@@ -61,6 +61,7 @@ source sets.
 | `smem_unit.f` | `smem_unit` | the union of the three leaves plus `common/fifo_reg` and `common/butterfly_net` |
 | `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
 | `line_port_net.f` | `line_port_net` | one file, package-free -- the unit has no submodules, no package and no `rtl/prim/` wrapper |
+| `mem_bus_wrapper.f` | `mem_bus_wrapper` | `lsu_pkg` first, then `common/fifo_reg` (the pending-read-id queue), then the wrapper |
 | `synth_probe_*.f` (11) | the probe tops | the design's list verbatim plus the probe top appended |
 
 ### CMake integration
@@ -1385,6 +1386,41 @@ One resource carries both directions of every crossing between a warp's 32 lanes
   read cone -- see `rtl/synth/probes/README.md` P15 and the UNTESTED entry.
   `SYNTH-PENDING`.
 
+### `core/lsu_pkg.sv`
+
+Global-memory-path constants (spec §5.3 / §5.3.4 / §5.6 / §5.6.1): the fixed 128-byte line
+geometry, the external-memory transport's read-id space (`NUM_MSHRS` 4 + `COPY_MAX_INFLIGHT` 8 =
+`MAX_READ_IDS` 12, mirroring the sim's `num_mshrs` / `copy_engine_max_inflight` by name), and the
+f2h_sdram Avalon attach shape (`AVL_DATA_W` 256, `LINE_BEATS` 4, the port's fixed 11-bit
+`burstcount`). The peer of `tensor_pkg` / `smem_pkg` for the LSU cluster; package-forest rules
+apply as everywhere (no package-to-package references).
+
+- **Status / ladder:** constants only; L0 transitively through every `.f` that carries it.
+
+### `core/mem_bus_wrapper.sv`
+
+The SM-side ↔ Avalon-MM external-memory protocol wrapper -- spec §5.6's `mem_bus_wrapper`,
+implementing the §5.6.1 f2h_sdram contract: one serialized request engine (a 3-state FSM) that
+plays a write as one 4-beat 256-bit burst with full byte enables and issues a read as one
+burst-read command, a `fifo_reg`-backed pending-read-id queue (depth `MAX_READ_IDS`; returns are
+in order per §5.6.1, so reassembly is beat-counting against the queue head, no tag matching), and
+write-ack synthesis at the burst's final-beat acceptance (§5.6.1's adopted rule). Avalon command
+outputs are pure functions of FSM state that advances only on `!avl_waitrequest`, satisfying the
+hold-while-stalled rule structurally. The backward edge to the producer is `req_stall`
+(asserted = blocking; the spec table's `mem_req_ready` complement). Response and write-ack
+channels are REGISTERED forward with a guaranteed-accept contract (no backward wire -- consumer
+queues are sized to the architectural in-flight ceilings, and generation rates bound pulses to at
+most one per burst).
+
+- **NO SIM COUNTERPART** -- the C++ backends chunk lines internally (spec §5.6), so this unit's
+  L2/L3 reference is the documented §5.6.1 contract, exercised by the TB's Avalon slave model:
+  the same posture as an `rtl/prim/` wrapper's artifact-4 semantics. Sim-vs-RTL lockstep begins
+  one module inland, at the planned `lsu_mem_if` transport whose surface mirrors the sim's
+  `ExternalMemoryInterface`.
+- **Status / ladder:** L0 + smoke TB (`tb/mem_bus_wrapper/`, both X modes) -- exploration window
+  open (`UNTESTED.md` entry); no fit probe yet (the stage-1 plan's composed
+  `mem_bus_wrapper` + `lsu_mem_if` probe is the L4 item, next free P-number when authored).
+
 ---
 
 ## `rtl/formal/` -- SVA properties and their binds
@@ -1459,6 +1495,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/smem_unit/` | `tb_smem_unit.cpp` | **SMOKE only** (see `core/smem_unit.sv`'s ladder note): one vector per path -- a fast row load, a fast bijective two-row store, a force-bit multi-row slow store, a slow broadcast load, an x0 drop, a routed engine client write, and a **cross-phase duplicate store** (the higher lane phase's write overwrites the lower's, pinning the LANE PHASES ordering commitment against the network's own within-phase winner rule) -- each checked on values against a mirror applying the functional rule (ascending lane order, out-of-range lanes dropped, inactive lanes zero) AND on the schedule, `busy` across `t+1 .. t+n+1` with the result first readable at `t+n+2`, `n` stated by the scenario through the four service-count helpers rather than read from the DUT |
 | `tb/tensor_smem_cluster/` | `tb_tensor_smem_cluster.cpp` | the **composition**, not either half -- every scenario is a claim that is false of one unit alone. The read-port grant excluding a SIMT load (each side asserted one direction of it at unit scope; only here are both wires present, and a standing per-cycle invariant requires a held grant and an in-flight load never to coexist); a busy port deferring the acquisition by **exactly** its own window; operands arriving out of real banks (a tile checked against `execute_tmma_tile` / `FunctionalTensorMemory` through the replay generator, a TMEMLD burst against `generated_tmemld_row`); and the two bank ports running concurrently -- a SHST drain and an engine row write each landing inside a held stream grant without disturbing the fill. The delay measurements are **differential**: the same op runs once against a free scratchpad and once behind a hand-placed busy window, and both the acquisition and the completion must move by the window's length -- so no absolute-cycle model is needed and a composition that ignored the busy predicate fails with a delta of zero. RDW is avoided **by construction** (every concurrent write targets a bank row the fill does not read) rather than valued |
 | `tb/line_port_net/` | `tb_line_port_net.cpp` | **SMOKE only** (the unit's exploration window, `core/line_port_net.sv`'s ladder note): a self-contained C++ reference model -- gather rotates the addressed byte down to bit 0 and size/sign extends it, scatter applies active lanes onto the presented line in ASCENDING order so the header's per-BYTE highest-lane-wins rule falls out of the iteration order -- checked over a ~400-operation randomized sweep (200 gather, 200 scatter) plus directed cases for two lanes landing different bytes of one word, a same-beat conflict and a cross-beat conflict (both pinning the higher lane's byte absolutely, not only through the reference), and two inactive-lane independence cases (a poisoned inactive scatter lane must not touch its target word; an inactive gather lane's offset must not perturb an active lane's value, checked by re-running the identical op with only that lane's offset moved). The timing shape is checked on every scenario via `run_and_check` (negative-space: no result on any of the `BEATS - 1` cycles before `grant + BEATS + 1`; a regrant is legal on the final beat's own cycle) plus three dedicated cases: the full `cmd_stall` shape including the one-cycle result pulse, a grant presented while busy (not the final beat) is refused AND leaves the eventual result uncorrupted, and a five-op back-to-back chain that forces the `BEATS`-cycle-throughput overlap (each op's result is checked while its successor's successor is already mid-occupancy, which a harness that serialized accept -> latency -> consume -> accept could never reach) |
+| `tb/mem_bus_wrapper/` | `tb_mem_bus_wrapper.cpp` | **SMOKE only** (exploration window, `core/mem_bus_wrapper.sv`'s ladder note): an Avalon slave model written from the §5.6.1 contract (seeded waitrequest storms, in-order burst-read returns with latency and inter-beat gaps, deterministic per-(addr, beat, word) data) driving three scenario families -- single write burst (4 accepted beats, address held, `burstcount` 4, byteenable all-ones, data slices exact, one ack pulse the cycle after final-beat acceptance), single read (id echo, whole-1024-bit reassembly, under all four waitrequest x gap combinations), and a randomized mixed sweep (40 ops, reads left outstanding behind slave latency while later commands issue; responses checked in issue order, ack count == write count). A per-cycle monitor enforces read/write mutual exclusion and Avalon hold-while-stalled on every refused command beat |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
 behavior**; the mutants' shared discipline is stated identically in every `*_mut.sv` header (one

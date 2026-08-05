@@ -1,0 +1,53 @@
+// lsu_pkg — global-memory-path constants (spec §5.3, §5.3.4, §5.6, §5.6.1).
+// The peer of tensor_pkg / smem_pkg for the LSU cluster: the cache-line
+// geometry, the external-memory transport's id space, and the Avalon attach
+// shape every unit on the L1↔external-memory path shares.
+//
+// Names are short because every reference is package-qualified: a reader sees
+// lsu_pkg::LINE_BYTES, never a bare LINE_BYTES (rtl_coding_standard.md
+// § Imports — no import statement survives the yosys default frontend).
+//
+// ---------------------------------------------------------------------
+// Cache-line geometry (spec §5.3)
+//
+// The line size is architecturally fixed: the sim's validate() rejects any
+// cache_line_size_bytes other than 128, and every transport payload below is
+// one whole line.
+package lsu_pkg;
+
+    localparam int unsigned LINE_BYTES = 128;
+    localparam int unsigned LINE_W     = LINE_BYTES * 8;   // 1024
+
+    // Byte address width on the external-memory port (spec §5.6 signal
+    // table). Line-granularity transactions carry a 128-byte-aligned byte
+    // address; the low $clog2(LINE_BYTES) = 7 bits are zero by contract.
+    localparam int unsigned ADDR_W = 32;
+
+    // ---------------------------------------------------------------------
+    // Transport id space (spec §5.3.4)
+    //
+    // Read requests carry an id the transport treats as opaque; responses
+    // echo it. [0, NUM_MSHRS) names an L1 MSHR; [NUM_MSHRS, NUM_MSHRS +
+    // COPY_MAX_INFLIGHT) names a copy-engine line buffer. Both bounds mirror
+    // sim config knobs by name (num_mshrs, copy_engine_max_inflight); a
+    // change to either is a change to both, and MAX_READ_IDS is the
+    // architectural ceiling on simultaneously outstanding reads — the depth
+    // every pending-read structure in the transport is sized to.
+    localparam int unsigned NUM_MSHRS         = 4;
+    localparam int unsigned COPY_MAX_INFLIGHT = 8;
+    localparam int unsigned MAX_READ_IDS      = NUM_MSHRS + COPY_MAX_INFLIGHT;
+    localparam int unsigned MEM_ID_W          = 4;         // >= clog2(MAX_READ_IDS)
+
+    // ---------------------------------------------------------------------
+    // Avalon attach shape (spec §5.6.1 — the Cyclone V f2h_sdram contract)
+    //
+    // One 256-bit bidirectional Avalon-MM port; a line moves as one
+    // LINE_BEATS-beat burst. BURSTCOUNT_W is the f2h port's fixed 11-bit
+    // burstcount width (TRM cv_5v4 table 12-15), not a function of
+    // LINE_BEATS: the port pin is that wide regardless of the value driven.
+    localparam int unsigned AVL_DATA_W   = 256;
+    localparam int unsigned AVL_BE_W     = AVL_DATA_W / 8;  // 32
+    localparam int unsigned LINE_BEATS   = LINE_W / AVL_DATA_W;  // 4
+    localparam int unsigned BURSTCOUNT_W = 11;
+
+endpackage

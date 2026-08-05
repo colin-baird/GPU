@@ -1134,7 +1134,7 @@ The SM connects to external memory (DDR3 on the DE-10 Nano FPGA board; DDR4 is a
 | `mem_writeack_valid`| In        | 1              | Write-through completion ack (modeled as a separate channel in the C++ simulator; see §5.3.3) |
 
 - Transactions are **cache-line granularity** (128 bytes). In RTL the wrapper handles burst conversion to the attach's native shape (a 4-beat burst of 256-bit words on the f2h_sdram port, §5.6.1); in the C++ simulator the chunking lives in the DRAMSim3 backend (see note above).
-- Valid/ready handshake: the SM asserts `req_valid` with address and data; it holds until `req_ready` is asserted. Responses return asynchronously via `resp_valid`.
+- Valid/ready handshake: the SM asserts `req_valid` with address and data; it holds until `req_ready` is asserted. Responses return asynchronously via `resp_valid`. (The RTL realizes the backward edge in the tree's standard stall polarity — `mem_bus_wrapper.req_stall`, asserted = blocking, the complement of `mem_req_ready` — per the RTL coding standard's one-polarity rule.)
 - The write-ack channel carries no payload. Write acks return **in issue order** (one Avalon port, in-order acceptance, one ack per write-through), so the L1 pairs each ack with the head of its own in-order queue of issued write-through line addresses to decrement the per-set outstanding-write counter (§5.3.2).
 - The wrapper module translates this simple interface to the target bus protocol (Avalon burst transactions, AXI4 AR/AW/R/W/B channels, etc.).
 

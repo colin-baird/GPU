@@ -85,6 +85,7 @@ if(BUILD_TESTS)
                  VFLAGS -GENG_WRITE_CLIENT=0)
     add_rtl_unit(NAME tensor_smem_cluster TOP tensor_smem_cluster
                  FLIST tensor_smem_cluster.f)
+    add_rtl_unit(NAME mem_bus_wrapper TOP mem_bus_wrapper FLIST mem_bus_wrapper.f)
     add_rtl_unit(NAME line_port_net TOP line_port_net FLIST line_port_net.f)
     # The one-beat degenerate form (BEAT_LANES = LANES) is the sim's regression
     # anchor config and takes a different elaboration path -- a single-entry
@@ -959,6 +960,26 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # busy refusal). The adversarial ladder -- SVA, mutation gates,
         # lockstep against the sim's line-port model -- is authored once the
         # unit's shape settles. Both X modes (rule 5).
+        # mem_bus_wrapper: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the unit has no sim counterpart, so its
+        # reference is the spec 5.6.1 contract via the TB's Avalon slave
+        # model (waitrequest storms, in-order returns with latency and
+        # inter-beat gaps, hold-while-stalled and read/write-exclusion
+        # monitors).
+        rtl_read_filelist(MEM_BUS_WRAPPER_FILES mem_bus_wrapper.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_mem_bus_wrapper_x${xmode})
+            add_executable(${_tb} tb/mem_bus_wrapper/tb_mem_bus_wrapper.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            verilate(${_tb}
+                     SOURCES ${MEM_BUS_WRAPPER_FILES}
+                     TOP_MODULE mem_bus_wrapper
+                     PREFIX Vmem_bus_wrapper
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_mem_bus_wrapper_x${xmode} COMMAND ${_tb})
+        endforeach()
+
         rtl_read_filelist(LINE_PORT_NET_FILES line_port_net.f)
         foreach(xmode IN ITEMS 0 unique)
             set(_tb tb_rtl_line_port_net_x${xmode})
