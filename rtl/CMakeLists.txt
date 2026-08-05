@@ -54,6 +54,12 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME prim_mult8_s TOP prim_mult8_s FLIST prim_mult8_s.f)
     add_rtl_unit(NAME prim_mult8_s_p2 TOP prim_mult8_s_p2 FLIST prim_mult8_s_p2.f)
     add_rtl_unit(NAME prim_ram_sdp TOP prim_ram_sdp FLIST prim_ram_sdp.f)
+    add_rtl_unit(NAME prim_ram_sdp_be TOP prim_ram_sdp_be FLIST prim_ram_sdp_be.f)
+    # The output-register-bypassed form takes a different elaboration path and
+    # is a shape the L1 data array may instantiate, so it must stay lint-clean
+    # on its own (it is not fit-confirmed -- see the wrapper's AMBIGUITY 2).
+    add_rtl_unit(NAME prim_ram_sdp_be_no_out_reg TOP prim_ram_sdp_be
+                 FLIST prim_ram_sdp_be.f VFLAGS -GOUTPUT_REG=0)
     add_rtl_unit(NAME pipe_delay TOP pipe_delay FLIST pipe_delay.f)
     add_rtl_unit(NAME fifo_reg TOP fifo_reg FLIST fifo_reg.f)
     add_rtl_unit(NAME fifo_ram TOP fifo_ram FLIST fifo_ram.f)
@@ -92,6 +98,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_pe_pack.f)
     add_rtl_unit(NAME synth_probe_ram_sdp TOP synth_probe_ram_sdp
                  FLIST synth_probe_ram_sdp.f)
+    add_rtl_unit(NAME synth_probe_ram_sdp_be TOP synth_probe_ram_sdp_be
+                 FLIST synth_probe_ram_sdp_be.f)
     add_rtl_unit(NAME synth_probe_fifo_ram TOP synth_probe_fifo_ram
                  FLIST synth_probe_fifo_ram.f)
     add_rtl_unit(NAME synth_probe_tensor_cmd_fe TOP synth_probe_tensor_cmd_fe
@@ -183,6 +191,26 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                          VERILATOR_ARGS -Wall -GOUTPUT_REG=${oreg}
                                         --x-assign ${xmode} --x-initial ${xmode})
                 add_test(NAME rtl_tb_prim_ram_sdp_or${oreg}_x${xmode} COMMAND ${_tb})
+            endforeach()
+        endforeach()
+
+        # prim_ram_sdp_be: the same model-vs-documented-M10K-semantics TB for
+        # the byte-enabled wrapper, built the same four ways, and additionally
+        # covering the lane-masking rule (enabled lanes take the data, masked
+        # lanes retain) and the wen/wben interaction.
+        foreach(oreg IN ITEMS 0 1)
+            foreach(xmode IN ITEMS 0 unique)
+                set(_tb tb_rtl_prim_ram_sdp_be_or${oreg}_x${xmode})
+                add_executable(${_tb} tb/prim_ram_sdp_be/tb_prim_ram_sdp_be.cpp)
+                target_link_libraries(${_tb} PRIVATE catch_main)
+                target_compile_definitions(${_tb} PRIVATE TB_OUTPUT_REG=${oreg})
+                verilate(${_tb}
+                         SOURCES prim/prim_ram_sdp_be.sv
+                         TOP_MODULE prim_ram_sdp_be
+                         PREFIX Vprim_ram_sdp_be
+                         VERILATOR_ARGS -Wall -GOUTPUT_REG=${oreg}
+                                        --x-assign ${xmode} --x-initial ${xmode})
+                add_test(NAME rtl_tb_prim_ram_sdp_be_or${oreg}_x${xmode} COMMAND ${_tb})
             endforeach()
         endforeach()
 

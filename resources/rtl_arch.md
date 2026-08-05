@@ -53,7 +53,7 @@ source sets.
 
 | File list | Top | Notes |
 |-----------|-----|-------|
-| `prim_mult8_s.f`, `prim_mult8_s_p2.f`, `prim_ram_sdp.f` | the three wrappers | standalone |
+| `prim_mult8_s.f`, `prim_mult8_s_p2.f`, `prim_ram_sdp.f`, `prim_ram_sdp_be.f` | the four wrappers | standalone |
 | `pipe_delay.f`, `fifo_reg.f`, `fifo_ram.f`, `butterfly_net.f` | the four common blocks | `fifo_ram.f` pulls in `prim_ram_sdp`; `butterfly_net.f` is a single file, package-free |
 | `tensor_array.f`, `tensor_mem.f`, `tensor_cmd_fe.f`, `tensor_stage.f`, `tensor_seq.f`, `tensor_drain.f` | the six tensor units | each is its own transitive set |
 | `tensor_core_cluster.f` | `tensor_core_cluster` | the union of the six, deduped, in dependency order |
@@ -61,7 +61,7 @@ source sets.
 | `smem_unit.f` | `smem_unit` | the union of the three leaves plus `common/fifo_reg` and `common/butterfly_net` |
 | `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
 | `line_port_net.f` | `line_port_net` | one file, package-free -- the unit has no submodules, no package and no `rtl/prim/` wrapper |
-| `synth_probe_*.f` (10) | the probe tops | the design's list verbatim plus the probe top appended |
+| `synth_probe_*.f` (11) | the probe tops | the design's list verbatim plus the probe top appended |
 
 ### CMake integration
 
@@ -88,7 +88,8 @@ L1 testbenches are built with Verilator's `verilate()`. Three patterns recur:
 - **The X-discipline double-build** (contract rule 5). Every unit TB and every lockstep TB is built
   twice, with `--x-assign 0 --x-initial 0` and with `--x-assign unique --x-initial unique`, and
   registered as two CTests (`..._x0` / `..._xunique`). Any behavioral difference between the two is a
-  bug. `prim_ram_sdp` crosses this with its `OUTPUT_REG` sweep -- four builds.
+  bug. `prim_ram_sdp` and `prim_ram_sdp_be` each cross this with an `OUTPUT_REG` sweep -- four
+  builds apiece.
 - **Mutation expect-fail gates.** Each of `tensor_cmd_fe`, `tensor_stage`, `tensor_seq`,
   `tensor_drain` ships a deliberately broken copy under `tb/<unit>/mutants/`, selected by a
   compile-time `-DMUT_<NAME>` define. Each mutation is one CTest running **the same** scenario suite
@@ -131,7 +132,7 @@ L4 (fit/STA) is **not** a CTest -- see `rtl/synth/`.
 Contract rule 2: no inferred or instantiated RAM, ROM, or multiplier of width >= 8x8 anywhere outside
 this directory. Every wrapper ships four artifacts in one changeset -- (1) a behavioral model,
 (2) a Quartus mapping, (3) a standalone fit assertion, (4) documented semantics sourced from Intel's
-handbooks. In all three wrappers the inference template **is** the behavioral model, so artifacts 1
+handbooks. In all four wrappers the inference template **is** the behavioral model, so artifacts 1
 and 2 cannot diverge. Adding, resizing, or re-mapping a wrapper updates
 `fpga_resource_budget.md` in the same changeset.
 
@@ -160,6 +161,41 @@ SMEM banks / GPRF / L1 / IMEM will be.
   configuration (`rtl-ram-sdp-smem`, `expected_smem.json`) pins the scratchpad's own bank shape,
   512x32 at `OUTPUT_REG=0` -- depth-cascaded into 2 M10K, since one block's widest x32 SDP mode tops
   out at depth 256 -- and is `SYNTH-PENDING`.
+
+### `prim/prim_ram_sdp_be.sv`
+
+The byte-enable sibling of `prim_ram_sdp`: same read port, same power-up and read-latency contract,
+one extra write-side input `wben` masking the write to a subset of the word's 8-bit lanes. It exists
+because the L1 data array composes a lane scatter IN THE ARRAY rather than in fabric -- the
+alternative is a read-modify-write turnaround plus a byte-wise priority merge network, measured at
+~6.1 K LE for one direction of the 128-byte line port (P15). The L1 data array (256 lines x
+128 B, 1024-bit extract width) instantiates 32 of these as parallel x32b blocks. It is **not** a
+superset to standardize on: the byte-enable feature carries device constraints the plain wrapper does
+not, so a consumer that never masks instantiates `prim_ram_sdp`.
+
+- **Artifact 4** documents only the delta; everything `prim_ram_sdp` states about port limits,
+  mixed-port RDW, power-up and the `OUTPUT_REG` table carries over verbatim. Load-bearing clauses:
+  **granularity is pinned to 8 data bits** (UG-01068 3.9 -- legal byte sizes 5/8/9/10, with 5 and 10
+  MLAB-only; the width must be a multiple of the byte size, checked at elaboration by the
+  missing-module static-assert idiom); **`wben` is active high, LSB = low byte lane, masked lanes
+  retain their previous value** (CV-52002 "Byte Enable in Embedded Memory Blocks"); **`wen` gates the
+  whole write and `wen && wben == 0` is a defined no-op**; and **same-address RDW stays UNDEFINED,
+  masked lanes included** -- the byte-enable-specific masked-lane read modes
+  (`NEW_DATA_WITH_NBE_READ` / `NEW_DATA_NO_NBE_READ`) are *same-port* options and a simple dual-port
+  RAM only supports mixed-port RDW (UG-01068 Table 12 footnotes (8)/(12)/(14)). Two ambiguities are
+  documented rather than resolved: whether byte size 10 is legal on an M10K (UG-01068 contradicts
+  itself; sidestepped by pinning 8, and by the fact that x40/x20 are not multiples of 8 so the
+  parity-carrying wide modes are unreachable through this wrapper), and whether byte enables are
+  available with the output register bypassed (no source says either way).
+- **Artifact 2 is inference, deliberately.** An explicit `altsyncram` + `byteena_a` instantiation
+  would need a hand-written behavioral model beside it, and a model-vs-primitive mismatch is rule 2's
+  highest-severity bug class. The template's byte-lane decomposition (storage declared as an array of
+  packed byte lanes, written lane by lane) is what the fitter's byte-enable recognizer looks for.
+  Falling back to an explicit instantiation is a user decision the P16 result would trigger.
+- **Fit:** P16 (`rtl-ram-be`) pins the same 256x32 `OUTPUT_REG=1` shape as P5, so the two results
+  **subtract** -- any block-count or slack difference is the price of the byte enables, and more than
+  one block means the inference failed. `SYNTH-PENDING`. `OUTPUT_REG=0` is lint- and TB-clean but has
+  no fit datapoint (see AMBIGUITY 2 above).
 
 ### `prim/prim_mult8_s.sv`
 
@@ -1316,10 +1352,12 @@ One resource carries both directions of every crossing between a warp's 32 lanes
   measured **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP, slack -6.18 -> -4.68 ns**. The rank cost its
   register floor exactly and the beat-counter family cleared; the worst family is now the gather
   read cone (`bg_off_q` -> decode -> AND-OR -> rotate -> extend -> `out_data_q`, ~10.6 ns as-built).
-  The campaign is **paused pending the store-side architecture decision** (the beat-serialized
-  model itself is the adopted sim default, `line_port_beat_lanes = 8`): the remaining remedies
-  interact with the open choice between compose-in-fabric as built and compose-in-array via M10K
-  byte enables -- see `rtl/synth/probes/README.md` P15 and the UNTESTED entry.
+  The campaign paused pending the store-side architecture decision (the beat-serialized
+  model itself is the adopted sim default, `line_port_beat_lanes = 8`), and that decision has
+  landed: **compose-in-array via M10K byte enables**, whose primitive is `prim/prim_ram_sdp_be.sv`.
+  The store-side priority fabric this unit carries (the ~6.1 K-LE `line_d` merge, 57% of its ALUTs)
+  is what the byte enables replace, so the remaining round of remedies is re-scoped to the gather
+  read cone -- see `rtl/synth/probes/README.md` P15 and the UNTESTED entry.
   `SYNTH-PENDING`.
 
 ---
@@ -1379,6 +1417,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/prim_mult8_s/` | `tb_prim_mult8_s.cpp` | exhaustive 65,536-product sweep vs. C++ integer multiply (artifact 1 vs artifact 4) |
 | `tb/prim_mult8_s_p2/` | `tb_prim_mult8_s_p2.cpp` | the same sweep through the 2-stage pipe, plus `en`-gating freeze checks |
 | `tb/prim_ram_sdp/` | `tb_prim_ram_sdp.cpp` | the documented M10K semantics: power-up zeros, the `OUTPUT_REG` latency table, the "`rdata_q` only moves on an accepted read" hold rule. Same-address RDW is **deliberately not tested** -- the contract leaves it undefined |
+| `tb/prim_ram_sdp_be/` | `tb_prim_ram_sdp_be.cpp` | the same documented-M10K-semantics reference plus the byte-enable delta: every one of the 16 masks over a fresh background, each single lane in isolation, a 2,000-write random stream against a software merge model, `wen` gating the write whatever `wben` says, and `wen && wben == 0` as a defined no-op (specifically not a zero-fill). Same-address RDW is **deliberately not tested** -- masked lanes included, the contract leaves the whole word undefined |
 | `tb/pipe_delay/` | `tb_pipe_delay.cpp` | the documented contract at WIDTH=8/DEPTH=4; `DEPTH=0` is exercised in-system by the array's skew instances |
 | `tb/fifo_ram/`, `tb/fifo_reg/` | `tb_fifo_{ram,reg}.cpp` | the same `fifo_common` scenarios, instantiated per module |
 | `tb/fifo_equiv/` | `tb_fifo_equiv.cpp` | the **interchangeability claim** checked directly: one stimulus, both DUTs, every registered output compared every cycle -- the one property neither unit TB can establish alone |
@@ -1524,6 +1563,7 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P14a / P14b | `synth_probe_smem` at the 16-bank phased `smem_unit` -- one run per `ENG_WRITE_CLIENT` value, same GO/NO-GO structure as P13 | `rtl-smem-n16{a,b}`. `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), DSP == 0, fitter Successful, setup slack >= 0. **THE GO/NO-GO GATE for the narrowed scratchpad -- submitted, unharvested (`SYNTH-PENDING`).** Questions: does the halved network width close 150 MHz with the retained pipeline structure (the 32-bank shape ended at −1.114 ns); does the flattened sidecar stay in fabric flops (the P13 endpoint failed exactly there); does the depth-cascaded bank pair hold `m10k == 32`; the ALM delta against the 32-bank endpoint's 11,888 |
 | P12 (**STALE -- RE-FIT OWED** at the 16-bank geometry, after P14 and the P9/P10 re-fits land) | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad, unchanged in total by the narrowing), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 512-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path. `SYNTH-PENDING` |
 | P15 | `synth_probe_line_port` (`line_port_net` at `BEAT_LANES = 8`) -- `rtl-line-port` | `line_port/expected.json`: M10K == 0, DSP == 0, fitter Successful. **ROUND 1 HARVESTED 2026-08-02: resources PASS, timing FAILS.** 0 M10K / 0 DSP (rule 2 held), 9,553 ALM / 5,034 regs, fitter Successful, slack **-6.18 ns** / TNS -14,958. The ~3-6 K ALM prediction was wrong -- but the P11 comparison still favours the design (9.6 K for BOTH directions plus all state, against ~11 K ALUT for ONE direction of a full 32-wide crossbar). The worst family launched entirely from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns: the `BEATS`:1 select over the wide operand record in series with the decode, the routing and the byte shaping. **ROUND 2 SHIPPED 2026-08-02, RE-PROBE PENDING:** the pre-registered remedy -- a narrow beat-group rank (333 flops) splits that cone into a SELECT stage and a FABRIC stage. It is **latency- and throughput-invariant**, because beat 0's lane group is the constant low slice of the command and SELECT runs one beat ahead of FABRIC. Expected new worst: the gather read cone (rank -> decode -> AND-OR -> rotate -> extend -> result rank, ~9 levels); watch also the select mux's ~1,300-cell fan-out, whose one-hot is a dedicated launch register for exactly that reason |
+| P16 | `synth_probe_ram_sdp_be` (256x32, `OUTPUT_REG=1`) -- `rtl-ram-be` | `ram_be/expected.json`: M10K == 1, DSP == 0, fitter Successful, setup slack >= 0. **Authored, not yet submitted -- `SYNTH-PENDING`.** Deliberately P5's shape with `wben` added, so the two fits SUBTRACT: any block-count or slack difference is the price of the byte enables. The claim is that the fitter recognizes the byte-lane write template as the M10K's own `byteena` rather than widening the array or building a fabric read-modify-write merge; MORE than one block means the inference failed and the wrapper needs an explicit `altsyncram` mapping plus its own behavioral model (a user decision, per the wrapper header's artifact-2 note). This is the per-instance unit the L1 data array's 32-block row will multiply |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces
 the PE operand structure flat with `MUX_B`/`ADD_OUT` knobs, and is what identified product->add fusion

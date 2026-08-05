@@ -1,0 +1,274 @@
+// prim_ram_sdp_be — simple-dual-port RAM primitive wrapper WITH PER-BYTE WRITE
+// ENABLES (1 write port + 1 read port, one clock). The byte-enable sibling of
+// `prim_ram_sdp`: identical read port, identical power-up and read-latency
+// contract, one extra write-side input (`wben`) that masks the write to a
+// subset of the word's byte lanes.
+//
+// Why the tree needs it: the L1 data array composes a lane scatter IN THE
+// ARRAY rather than in fabric. A warp store touches an arbitrary subset of the
+// bytes of a line, and the alternative — read the line, merge in fabric, write
+// it back — costs a read-modify-write turnaround plus a wide byte-wise priority
+// merge network (measured at ~6.1 K LE for one direction of the 128-byte line
+// port). Byte enables push that merge into the M10K's own write path, where it
+// is free. The L1 data array (256 lines x 128 B, 1024-bit extract width)
+// instantiates 32 of these as parallel x32b blocks, one per line word.
+//
+// Contract rule 2: no inferred RAM outside rtl/prim/, so consumers instantiate
+// this wrapper rather than declaring byte-enabled arrays of their own. Where a
+// consumer needs no masking, it instantiates `prim_ram_sdp` instead — this
+// module is not a superset to standardize on, because the byte-enable feature
+// carries device constraints (below) the plain wrapper does not.
+//
+// Wrapper artifacts (rtl/CLAUDE.md rule 2):
+//   1. Behavioral model: this file. The M10K inference template below IS
+//      the behavioral model, so artifacts 1 and 2 cannot diverge.
+//   2. Quartus mapping: Intel's recommended byte-enabled RAM inference
+//      template — storage declared as an array of PACKED BYTE LANES, written
+//      lane by lane under `wben`, in the same clocked process as the
+//      registered read — with `ramstyle` pinning the storage to an M10K.
+//      INFERENCE, NOT an explicit `altsyncram`/`byteena_a` instantiation, and
+//      deliberately so: an explicit instantiation would need a hand-written
+//      behavioral model beside it, and a mismatch between that model and the
+//      real primitive is the highest-severity bug class in this tree (rule 2).
+//      The inference template is one artifact serving as both. The template's
+//      byte-lane decomposition is exactly the structure the fitter's
+//      byte-enable recognizer looks for; if probe P16 comes back with more
+//      than one M10K at 256x32, or with the byteena unrecognized (visible as
+//      a widened block count or a fabric merge), the fallback is an explicit
+//      `altsyncram` with `byteena_a` PLUS a separate documented model — a
+//      user decision, not a silent swap.
+//   3. Fit assertion: rtl/synth/probes/ram_be/ (job rtl-ram-be) pins
+//      1 M10K / 0 DSP / setup slack >= 0 for one 256x32 OUTPUT_REG=1
+//      instance — the same shape P5 pins for `prim_ram_sdp`, so the two
+//      results subtract: any block-count difference is the price of the byte
+//      enables. SYNTH-PENDING until harvested.
+//   4. Semantics: documented below, sourced from the Cyclone V handbook and
+//      the embedded-memory IP user guide.
+//
+// ---------------------------------------------------------------------
+// Artifact 4 — documented semantics (sourced, not assumed)
+//
+// Sources (quoted below, section/table numbers as printed):
+//   [H] "Embedded Memory Blocks in Cyclone V Devices", CV-52002
+//       (2022.07.05), chapter 2 of the Cyclone V Device Handbook Volume 1.
+//   [U] "Embedded Memory (RAM: 1-PORT, RAM: 2-PORT, ROM: 1-PORT, and
+//       ROM: 2-PORT) User Guide", UG-01068 (2020.03.11).
+//
+// Everything `prim_ram_sdp`'s artifact 4 states about PORT LIMITS/WIDTH,
+// MIXED-PORT READ-DURING-WRITE, POWER-UP STATE and the OUTPUT_REG TIMING
+// TABLE holds here unchanged; this section documents only what the byte
+// enables add or constrain.
+//
+// BYTE-ENABLE GRANULARITY = 8 DATA BITS, PINNED. [H] "Byte Enable in Embedded
+// Memory Blocks": "The byte enable controls mask the input data so that only
+// specific bytes of data are written. The unwritten bytes retain the values
+// written previously", "The MSB and LSB of the byteena signal correspond to
+// the MSB and LSB of the data bus, respectively", and "The byte enables are
+// active high". The granularity is a CONFIGURED value, not a fixed one: [U]
+// section 3.9 gives the legal byte sizes as "5, 8, 9, and 10, depending on the
+// type of embedded memory blocks. The values of 5 and 10 are only supported by
+// MLAB", and requires that "the width of the data input port must be a
+// multiple of the size of a byte for the byte-enable port". So on an M10K the
+// unambiguously legal sizes are 8 and 9 (9 being the parity-carrying byte),
+// and this wrapper PINS 8 — see AMBIGUITY 1 below for why it does not offer
+// the choice. A 32-bit word therefore takes a 4-bit `wben`, `wben[i]` guarding
+// `wdata[i*8 +: 8]`.
+//   The device tables tabulate only the widest modes — [H] Table 2-12
+// "byteena Controls in x20 Data Width" (2 bits, 10 data bits each) and
+// Table 2-13 "byteena Controls in x40 Data Width" (4 bits, 10 bits each) —
+// because those are the modes where a lane spans 8 data + 2 parity bits:
+// "If you are using parity bits, on the M10K blocks, the byte enable function
+// controls 8 data bits and 2 parity bits". In the non-parity x32 mode used
+// here, a lane is 8 data bits and the mapping is the plain one.
+//
+// SAME-ADDRESS READ-DURING-WRITE = UNDEFINED, MASKED LANES INCLUDED. The
+// wrapper is a SIMPLE dual-port RAM, so a collision between its two ports is a
+// MIXED-port read-during-write, which [H] Table 2-3 and [U] Table 12 already
+// leave as "old data" or "don't care" with DONT_CARE the IP default — the
+// contract `prim_ram_sdp` states, and it is unchanged here: `ren && wen &&
+// raddr == waddr` yields an UNDEFINED `rdata_q`, whole word, whether or not
+// the colliding lanes were masked. The byte-enable-specific corner in the
+// documentation is a SAME-port question and does not reach this wrapper:
+// [U] Table 12 footnotes (12)/(14) offer "NEW_DATA_WITH_NBE_READ for old data
+// on masked byte" and "NEW_DATA_NO_NBE_READ for x on masked byte" only for
+// same-port RDW, and footnote (8) states "Simple dual-port RAM only supports
+// mixed-port RDW". [H] "Data Byte Output" gives the device-level answer for
+// the write port's own output: "In M10K blocks, the corresponding masked data
+// byte output appears as a 'don't care' value" — a masked lane's read-back on
+// the WRITING port is don't-care on M10K, and "the 'current data' value is not
+// supported" there (unlike MLABs). None of this weakens or strengthens the
+// mixed-port contract above; it is why the contract is not narrowed.
+//   => CONTRACT: identical to `prim_ram_sdp` — a same-address collision read
+//      is UNDEFINED. What IS promised, and what the TB checks, is the STORED
+//      state: enabled lanes take `wdata`, masked lanes retain their previous
+//      value, and both are visible to every read accepted at a later edge.
+//
+// WRITE ENABLE vs BYTE ENABLE. [H]: "The write enable (wren) signal, together
+// with the byte enable (byteena) signal, control the write operations on the
+// RAM blocks. By default, the byteena signal is high (enabled) and only the
+// wren signal controls the writing." `wen` gates the whole write; `wben` then
+// selects lanes within it. `wen && wben == '0` writes nothing — a legal,
+// fully-defined no-op, not a corner.
+//
+// BYTE ENABLES AND THE OUTPUT REGISTER. No documented constraint. The
+// byte-enable text in both sources is written entirely in terms of the WRITE
+// port (data mask, write-enable interaction, byte registers), while
+// `OUTPUT_REG` selects the READ port's output register — orthogonal
+// structures. The constraints [U] does place on `byteena_a` are unrelated to
+// output registers: it is unsupported "If implement_in_les parameter is set to
+// ON" and "If operation_mode parameter is set to ROM", and (in the
+// ALTSYNCRAM 2-PORT form) "not supported when use_eab parameter is set to
+// OFF" — i.e. byte enables require real block RAM, which is what `ramstyle`
+// forces here. Absence of a stated constraint is not a positive guarantee, so
+// this is a fit question: probe P16 pins OUTPUT_REG=1, and an OUTPUT_REG=0
+// instance is not fit-confirmed until an L1 consumer needs one and adds a
+// probe configuration (see AMBIGUITY 2).
+//
+// WIDTH CONSTRAINT. `WIDTH` must be a multiple of 8 ([U] 3.9's divisibility
+// rule, at the pinned byte size) AND a legal M10K simple-dual-port port width
+// ([H] Tables 2-6/2-7). The first is checked at elaboration below; the second
+// cannot be, and is the fit's job. Note that the two interact: x40 and x20 are
+// legal M10K SDP widths but are NOT multiples of 8, so the parity-carrying
+// wide modes are unreachable through this wrapper by construction — a
+// byte-enabled structure pays for its masking in usable block width. The
+// shipped shape is 256x32 (8,192 of the block's 10,240 bits).
+//
+// AMBIGUITY 1 (documented, not resolved): the two sources disagree on whether
+// byte size 10 is legal on an M10K. [U] 3.9 says "The values of 5 and 10 are
+// only supported by MLAB", while [U]'s own parameter-settings table for "What
+// is the width of a byte for byte enables?" lists "M10K and M20K: 8, 9, or
+// 10" — and [H] Table 2-13's x40 mapping (four lanes of 10 bits) reads like
+// the second. The resolution matters only to a would-be x40/x20 parity-mode
+// consumer; this wrapper sidesteps it by pinning byte size 8, where both
+// sources agree, and by rejecting non-multiple-of-8 widths at elaboration. If
+// a future structure wants the x40 mode's density with masking, the ambiguity
+// must be resolved by a fit, not by reading — flag it, do not pick.
+//
+// AMBIGUITY 2 (documented, not resolved): no source consulted states whether
+// byte enables are available in every M10K read-port configuration, in
+// particular with the output register bypassed. The silence is consistent with
+// "orthogonal, hence unremarkable", but it is silence. OUTPUT_REG=0 is
+// therefore LINT- and TB-clean but not fit-confirmed here.
+//
+// Verified behaviorally by rtl/tb/prim_ram_sdp_be/ in both --x-assign 0 and
+// --x-assign unique builds at OUTPUT_REG 0 and 1 (contract rule 5: the
+// power-up initialization below is what makes the two X modes identical).
+module prim_ram_sdp_be #(
+    parameter int WIDTH = 32,      // must be a multiple of 8 (see artifact 4)
+    parameter int DEPTH = 256,
+    parameter int OUTPUT_REG = 1   // 1: q registered (2-cycle read), 0: 1-cycle read
+) (
+    input  logic                     clk,
+    // Write port. wben is active-high, LSB = low byte lane of wdata; a lane
+    // whose bit is low retains its stored value. wen gates the whole write.
+    input  logic                     wen,
+    input  logic [WIDTH/8-1:0]       wben,
+    input  logic [$clog2(DEPTH)-1:0] waddr,
+    input  logic [WIDTH-1:0]         wdata,
+    // Read port
+    input  logic                     ren,
+    input  logic [$clog2(DEPTH)-1:0] raddr,
+    output logic [WIDTH-1:0]         rdata_q
+);
+
+    // Byte size pinned to 8 (artifact 4, AMBIGUITY 1) and the lane count it
+    // implies. Both are localparams, not parameters: the granularity is a
+    // device-semantics decision of this wrapper, not a knob for consumers.
+    localparam int BYTE_W = 8;
+    localparam int LANES  = WIDTH / BYTE_W;
+
+    // Elaboration guard for [U] 3.9's divisibility rule. Instancing a module
+    // that does not exist is the tree's static-assert idiom (see
+    // tensor_smem_cluster.sv): an elaboration $error is rejected outright by
+    // the Quartus frontend even when the guard holds, while a missing module
+    // is legal in all frontends when the branch is not taken and fatal in both
+    // authorities when it is.
+    generate
+    if (WIDTH % BYTE_W != 0) begin : g_width_guard
+        prim_ram_sdp_be_width_must_be_a_multiple_of_eight u_static_assert ();
+    end
+    endgenerate
+
+    // Storage, declared as an array of PACKED BYTE LANES — the shape the
+    // byte-enable inference template requires, so that the per-lane write
+    // below is recognized as a byteena rather than synthesized as a fabric
+    // merge. ramstyle steers the fitter to an M10K block (rather than MLABs
+    // or registers) and is the whole point of the wrapper existing. The
+    // attribute sits on the DECLARATION, never on a statement: the yosys
+    // frontend rejects statement attributes (multi-frontend subset rule).
+    (* ramstyle = "M10K" *)
+    logic [LANES-1:0][BYTE_W-1:0] mem_q [DEPTH];
+
+    // Read-data register behind the registered address (M10K read path
+    // stage 1; present whether or not the block's output register is used).
+    logic [WIDTH-1:0] rd_s1_q;
+
+    // Power-up state, artifact 4: contents and outputs all-zero. `initial`
+    // is permitted ONLY inside rtl/prim/ (rtl/CLAUDE.md rule 5: power-up
+    // init lives in the wrappers), and it is required here — BRAM has no
+    // reset, so this initialization IS the documented power-up value, and
+    // it is what makes --x-assign 0 and --x-assign unique agree.
+    initial begin
+        for (int i = 0; i < DEPTH; i++) begin
+            mem_q[i] = '0;
+        end
+        rd_s1_q = '0;
+    end
+
+    // Intel's recommended single-clock byte-enabled SDP inference template:
+    // the lane-masked write and the registered read in one clocked process,
+    // no bypass path. The nonblocking read of mem_q is what gives the model
+    // old-data on a same-address collision (see artifact 4 — legal, never
+    // promised).
+    //
+    // MULTIDRIVEN waiver: Verilator flags any scalar written by both an
+    // initial block and an always_ff. Here that pairing is the mandated
+    // power-up-value idiom (rule 5), not two competing drivers — the
+    // initial block runs once at time 0 and never again, and there is no
+    // reset to fold it into because block RAM has none. Verilator already
+    // exempts mem_q (the array form of the same idiom); the exemption just
+    // does not extend to the read-path registers.
+    /* verilator lint_off MULTIDRIVEN */
+    always_ff @(posedge clk) begin
+        for (int unsigned b = 0; b < LANES; b++) begin
+            if (wen && wben[b]) begin
+                mem_q[waddr][b] <= wdata[b*BYTE_W +: BYTE_W];
+            end
+        end
+        if (ren) begin
+            rd_s1_q <= mem_q[raddr];
+        end
+    end
+    /* verilator lint_on MULTIDRIVEN */
+
+    generate
+    if (OUTPUT_REG != 0) begin : g_out_reg
+        // The block's own output register, enabled by the read request
+        // pipelined alongside its data so an accepted read updates rdata_q
+        // exactly once and no other cycle updates it at all.
+        logic             ren_s1_q;
+        logic [WIDTH-1:0] rd_s2_q;
+
+        // Power-up state, artifact 4 (see above).
+        initial begin
+            ren_s1_q = 1'b0;
+            rd_s2_q  = '0;
+        end
+
+        // MULTIDRIVEN waiver: power-up-value idiom, see the note above.
+        /* verilator lint_off MULTIDRIVEN */
+        always_ff @(posedge clk) begin
+            ren_s1_q <= ren;
+            if (ren_s1_q) begin
+                rd_s2_q <= rd_s1_q;
+            end
+        end
+        /* verilator lint_on MULTIDRIVEN */
+        assign rdata_q = rd_s2_q;
+    end else begin : g_out_bypass
+        // Output register bypassed: 1-cycle read.
+        assign rdata_q = rd_s1_q;
+    end
+    endgenerate
+
+endmodule
