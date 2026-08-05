@@ -1422,7 +1422,7 @@ most one per burst).
   one module inland, at `lsu_mem_if`, whose surface mirrors the sim's `ExternalMemoryInterface`.
 - **Status / ladder:** L0 + smoke TB (`tb/mem_bus_wrapper/`, both X modes); exercised at composed
   scope by the `lsu_mem_cluster` L2 replay and L3 lockstep -- exploration window open
-  (`UNTESTED.md` entry). Its L4 item is the **composed** probe P17 (`synth_probe_mem_cluster`), not
+  (`UNTESTED.md` entry). Its L4 item is the **composed** probe P17 (`synth_probe_mem_cluster` -- P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone)), not
   a standalone one: alone this is a 3-state FSM plus a 12x4 FIFO.
 
 ### `core/lsu_mem_if.sv`
@@ -1464,7 +1464,7 @@ serialized request channel to `mem_bus_wrapper`.
   (`tb/replay/replay_lsu_mem_if.cpp`, from the MEMORY capture stream) and **L3**
   (`tb/lockstep/lockstep_lsu_mem_if.cpp`, against the sim's `FixedLatencyMemory` object), both at
   composed `lsu_mem_cluster` scope. Exploration window still open (`UNTESTED.md` entry): the
-  directed L1 suite and SVA are authored at settle. L4 is P17.
+  directed L1 suite and SVA are authored at settle. L4 is P17 -- P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone).
 - **Three registered sim-vs-RTL divergences,** all rooted in `FixedLatencyMemory` modelling a
   latency and no port, all measured with numbers by both harnesses and all deferred to the
   realignment decision (`lockstep_lsu_mem_if.cpp`'s header states the arithmetic):
@@ -1485,7 +1485,7 @@ without a real bus; the wrapper's SM face means nothing without a real client) a
 either half, is the fit-probe unit.
 
 - **Status / ladder:** L0, and the DUT of everything the path has: the `tb/lsu_mem_if/` smoke TB,
-  the L2 replay, the L3 lockstep, and the P17 probe.
+  the L2 replay, the L3 lockstep, and the P17 probe (P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone)).
 
 ---
 

@@ -189,6 +189,8 @@ cosim vs the sim's own `TensorUnit`, Quartus fit). Per-file detail: `resources/r
 | `fifo_ram` (P7) / `tensor_cmd_fe` (P8) | show-ahead FIFOs / two-queue front-end | 2 M10K, +0.968 / +0.734 ns |
 | `tensor_stage` (P9) | fill decide/act pipeline, write-side §2.2 crossbar (replicated key), 3-stage read-out, **no** read-during-write bypass (elaboration-guarded empty window) | 0 M10K, +0.067 ns (pre-D4 shape; re-measured in-cluster) |
 | **`tensor_core_cluster` (P10)** | all six composed; ovw mux is the node's only logic | **gated 133 MHz (7.5 ns)**. 150 MHz campaign: −1.855 → −1.128 → **−0.661** across three netlist rounds; 15,559 ALM / 36,027 regs / 54 M10K / 112 DSP; standard-effort fit, clean route |
+| `prim_ram_sdp_be` (P16) | byte-enable SDP RAM — explicit `altsyncram` + `byteena_a` mapping (inference refuted: 4× per-byte-lane split) | round 2: **1 M10K / 0 DSP / 17 ALM, +3.589 ns** — byte-for-byte the P5 footprint, byte enables free |
+| **`lsu_mem_cluster` (P17)** | `lsu_mem_if` + `mem_bus_wrapper` — the composed external-memory path (LSU stage 1); all-flops storage, six `fifo_reg` queues | **ALL PASS: 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns — 150 MHz closed standalone**; registers within 0.5% of the pre-computed composition, `EN_REPL` stays 1 |
 
 **The 150 MHz residual is the global `stall` CE broadcast** (−0.606: one combinational net into
 ~36k enable pins — the physical cost of the §4.7 freeze discipline) plus two sub-0.3 ns fanout
