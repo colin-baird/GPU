@@ -18,16 +18,19 @@
 //   1. THE STORAGE, as a rule-2 assertion. **M10K == 0** and DSP == 0.
 //      EVERYTHING here is deliberately fabric, and there are two independent
 //      inference candidates, either of which would be a rule-2 violation:
-//        - THE PIN LEDGER, `l1_pin_file`'s 256 x 6 per-set write counts. A
-//          variable-index read-modify-write over a 256-entry array is EXACTLY
-//          the P13 verdict-sidecar shape that was silently inferred into a
-//          block. It is written here as a flat packed vector with a
+//        - THE PIN LEDGER, `l1_pin_file`'s two 256-bit pin vectors and its
+//          32 x 8 outstanding-write queue. The vectors are flat packed with a
 //          whole-vector synchronous reset, and the reset is the argument for
 //          why inference is impossible (block RAM has no reset) — this
 //          assertion is what PROVES that argument rather than asserting it.
 //          Inference would also defeat the structure outright: the ledger must
-//          clear in one cycle, and it must serve two RMWs and two queries in
-//          the same cycle, which no single-port block can do.
+//          clear in one cycle, and it must serve two single-bit writes and two
+//          queries in the same cycle, which no single-port block can do. The
+//          queue is un-inferrable by shape besides — every entry is read in
+//          parallel on every ack and every entry shifts on every pop, so there
+//          is no addressed read port to map. (The 256 x 6 per-set COUNT array
+//          that used to sit here — the P13 verdict-sidecar shape exactly — is
+//          gone: the count is now derived from the queue.)
 //        - THE MSHR FILE, `l1_mshr`'s 4 x 1,299-bit records and 4 x 1,024-bit
 //          fill buffers. 9,292 bits in a 4-deep structure with one-hot AND-OR
 //          reads is a shallow-and-wide shape a fitter may try to pack into
@@ -35,37 +38,38 @@
 //          per cycle the ports need, and the fill buffers additionally have to
 //          accept a capture on ANY cycle regardless of what else is reading.
 //      ANY non-zero block count is therefore a finding, and the two candidates
-//      are told apart by the register composition (below): a missing ~1,536
+//      are told apart by the register composition (below): a missing ~800
 //      points at the ledger, a missing ~9,000 at the file.
 //
 //   2. THE TIMING, as a **gate**. `worst_setup_slack_ns >= 0` at the shared
 //      150 MHz constraint. Nothing here is deep: the widest cones are a 4:1
-//      one-hot AND-OR over 1,299 bits and a 256:1 read mux of 6 bits, both two
-//      or three logic levels by construction. If it cannot close 150 MHz
+//      one-hot AND-OR over 1,299 bits and a 256:1 read mux of two bits, both
+//      two or three logic levels by construction. If it cannot close 150 MHz
 //      STANDALONE that is a **finding to ESCALATE**, not a campaign to open —
 //      report the failing cone and the candidate remedies rather than
 //      iterating. In expected order, with what each would mean:
-//        (1) THE PER-SET COUNTER RMW — `wcnt_q` -> a 256:1 x 6-bit read mux ->
-//            an increment/decrement -> a 256-way decoded write back into the
-//            same 1,536-bit vector, with the enqueue and ack arms in parallel.
-//            This is the deepest thing in the design and the fan-in and
-//            fan-out are on the same vector. A violation here is a mux/decoder
-//            routing result; the remedy would be splitting the ledger into
-//            banked sub-vectors with a registered high-index select, which is
-//            a SCHEDULE change (the query would publish later than
-//            `l1_tag_array`'s verdict) and therefore a divergence to register
-//            with the user, not a mechanical fix.
+//        (1) THE META / FILL READ PATHS — `l1_mshr`'s 4:1 one-hot AND-OR over
+//            1,299 and 1,024 bits into their ranks. Wide but shallow, so a
+//            violation is fan-out on `erd_oh` / `drain_oh` and the remedy is
+//            replication (the `fifo_reg` `EN_REPL` precedent) at no schedule
+//            cost. These became the widest cones once round 2 deleted the
+//            per-set counter read-modify-write that led round 1 at -6.096 ns;
+//            the write-ack pin is now an in-order outstanding-set FIFO whose
+//            ack decision is a residual match — up to 31 set-index equalities
+//            plus one for the same-cycle push, AND-masked by a validity
+//            thermometer and OR-reduced, about three logic levels.
 //        (2) THE QUERY READ MUXES — two 256:1 selects of two bits each, the
 //            same shape P19 pre-registered as its own leading candidate and
 //            then measured comfortably inside the period (252 ALM, +1.176 ns
-//            for a 256:1 x 1 bit plus a 17-bit compare). If P19's held and
-//            this does not, the difference is the ledger sharing its vector
-//            with the RMW write ports, which points back at (1).
-//        (3) THE META AND FILL READ PATHS — 4:1 one-hot AND-OR over 1,299 and
-//            1,024 bits into their ranks. Wide but shallow (one AND and a
-//            4-input OR per bit); a violation would be fan-out on `erd_oh` /
-//            `drain_oh`, whose remedy is replication (`keep`ed copies, the
-//            `fifo_reg` `EN_REPL` precedent) at no schedule cost.
+//            for a 256:1 x 1 bit plus a 17-bit compare). Round 1 could not
+//            separate them from the counter RMW that shared their vector;
+//            round 2 measures them clean for the first time, so a violation
+//            here is now attributable.
+//        (3) THE RESIDUAL MATCH — the outstanding-write queue's 31 set-index
+//            equalities plus the push term, OR-reduced into the pin clear.
+//            New in round 2; if THIS leads, the remedy is a registered
+//            pre-compare or a shallower queue, both local and neither a
+//            schedule change.
 //        (4) THE CHAIN SCANS — NUM_MSHRS x NUM_MSHRS bits of AND-OR plus four
 //            25-bit line-address equalities into `alloc_full` / the tail
 //            one-hot. Trivial at 4 entries; if THIS leads, something is wrong
@@ -308,14 +312,30 @@ module synth_probe_l1_mshr (
     );
 
     // ---- output capture + fold ---------------------------------------------
-    // Stage 1: zero-logic capture of the three combinational outputs, plus four
-    // partial folds of the registered ports so no single XOR tree spans ~3,700
-    // bits (the P9 lesson).
+    // Stage 1: zero-logic capture of the three combinational outputs, plus
+    // partial folds of the registered ports. The two 1,299-bit metadata ports
+    // fold through eight ~325-bit partials and the 1,024-bit line through four
+    // 256-bit partials rather than one tree each — a single fold's inputs are
+    // flops the fitter has spread across the whole placement, so the wide form
+    // is routing-bound (the P9 lesson, re-learned here at −0.078 ns: the DUT
+    // closed and the monolithic meta fold carried every violating path).
+    localparam int unsigned MFOLD_SRC_W  = 2 * META_W;
+    localparam int unsigned MFOLD_PARTS  = 8;
+    localparam int unsigned MFOLD_PART_W = (MFOLD_SRC_W + MFOLD_PARTS - 1)
+                                           / MFOLD_PARTS;
+    localparam int unsigned MFOLD_PAD_W  = MFOLD_PARTS * MFOLD_PART_W;
+    localparam int unsigned LFOLD_PARTS  = 4;
+    localparam int unsigned LFOLD_PART_W = LINE_W / LFOLD_PARTS;
+
+    logic [MFOLD_PAD_W-1:0] meta_fold_src;
+    assign meta_fold_src = {{(MFOLD_PAD_W - MFOLD_SRC_W){1'b0}},
+                            drain_meta_q, erd_meta_q};
+
     logic full_cap_q;
     logic cap_cap_q;
     logic pop_cap_q;
-    logic fold_meta_q;
-    logic fold_line_q;
+    logic [MFOLD_PARTS-1:0] fold_meta_q;
+    logic [LFOLD_PARTS-1:0] fold_line_q;
     logic fold_mshr_q;
     logic fold_pin_q;
 
@@ -331,8 +351,8 @@ module synth_probe_l1_mshr (
             full_cap_q  <= 1'b0;
             cap_cap_q   <= 1'b0;
             pop_cap_q   <= 1'b0;
-            fold_meta_q <= 1'b0;
-            fold_line_q <= 1'b0;
+            fold_meta_q <= '0;
+            fold_line_q <= '0;
             fold_mshr_q <= 1'b0;
             fold_pin_q  <= 1'b0;
             fold_a_q    <= 1'b0;
@@ -342,8 +362,12 @@ module synth_probe_l1_mshr (
             full_cap_q  <= alloc_full;
             cap_cap_q   <= wq_cap_stall;
             pop_cap_q   <= wr_ack_pop;
-            fold_meta_q <= (^erd_meta_q) ^ (^drain_meta_q);
-            fold_line_q <= ^erd_line_q;
+            for (int unsigned k = 0; k < MFOLD_PARTS; k++) begin
+                fold_meta_q[k] <= ^meta_fold_src[k*MFOLD_PART_W +: MFOLD_PART_W];
+            end
+            for (int unsigned k = 0; k < LFOLD_PARTS; k++) begin
+                fold_line_q[k] <= ^erd_line_q[k*LFOLD_PART_W +: LFOLD_PART_W];
+            end
             fold_mshr_q <= ^{alloc_done_q, alloc_idx_q, alloc_secondary_q,
                              erd_valid_q, erd_line_addr_q, erd_is_store_q,
                              erd_secondary_q, erd_chained_q,
@@ -354,7 +378,7 @@ module synth_probe_l1_mshr (
             fold_pin_q  <= ^{lu_pin_valid_q, lu_pinned_q, lu_chain_pinned_q,
                              fl_pin_valid_q, fl_pinned_q, fl_chain_pinned_q,
                              wr_outstanding_q};
-            fold_a_q    <= fold_meta_q ^ fold_line_q;
+            fold_a_q    <= (^fold_meta_q) ^ (^fold_line_q);
             fold_b_q    <= fold_mshr_q ^ fold_pin_q ^ full_cap_q ^ cap_cap_q ^
                            pop_cap_q;
             fold_q      <= fold_a_q ^ fold_b_q;

@@ -12,13 +12,21 @@
 //
 // THE REFERENCE is written from the module header and the spec alone, never
 // from observed DUT behavior. It carries its own chain-pin vector, its own
-// per-set counts and its own two-stage query pipelines, and it advances by the
+// per-set COUNTS and its own two-stage query pipelines, and it advances by the
 // same rule the hardware does: a query presented on cycle N resolves against
 // the ledger as of the START of N and publishes at N+2; a set/clear/enqueue/ack
 // presented on N is part of the ledger every query presented at N+1 or later
 // sees, and of no query presented at N or earlier.
 //
-// TWO PROPERTIES CARRY THE WEIGHT HERE.
+// THE REFERENCE KEEPS THE COUNT REPRESENTATION DELIBERATELY. The DUT derives
+// "does any outstanding write name this set" from a FIFO of set indices (the
+// acks are strictly in order, so the enqueued-but-unacked writes ARE a queue);
+// the reference keeps a literal per-set integer count, which is §5.3.2's own
+// wording and the sim's structure. The two are independent representations of
+// the same ledger, so every cycle of every scenario is an equivalence check
+// between them — which is exactly what a re-representation needs.
+//
+// THREE PROPERTIES CARRY THE WEIGHT HERE.
 //
 //   1. THE HANDOFF. §5.3.1's two pin reasons have independent lifecycles and a
 //      write-allocate store miss starts both on one cycle. The continuity case
@@ -31,6 +39,20 @@
 //      including under a saturated cap, a refused enqueue, both query ports
 //      busy and pins being set and cleared. §5.3.3's deadlock argument is what
 //      that equality IS.
+//   3. THE IN-ORDER ACK CONTRACT. The DUT's queue representation rests on it:
+//      the bus wrapper synthesizes one ack per write-through in command order
+//      (§5.6.1) and `lsu_mem_if` pairs the retiring address through its
+//      in-order issued-write-address queue, so an ack always names the set of
+//      the OLDEST unacked write-through. The harness models that queue and
+//      asserts the equality on every ack it drives, so no scenario in this file
+//      can silently leave the contract — the stimulus-side half of the DUT's
+//      "the popped head IS the acked set" invariant. The DUT-side half (that
+//      the module's own head carries the same value) is not observable from a
+//      port and becomes an SVA property when the unit settles; under legal
+//      stimulus the two candidate clear authorities — the `wr_ack_set_q` port,
+//      which the module uses, and the queue head — are indistinguishable by
+//      construction, which is why the choice is argued in the module header
+//      rather than tested here.
 #include "catch.hpp"
 
 #include "Vl1_pin_file.h"
@@ -38,6 +60,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <random>
 #include <string>
 
@@ -157,6 +180,9 @@ public:
     Vl1_pin_file dut;
     Ref ref;
     int64_t cycle = 0;
+    // The in-order model of the enqueued-but-unacked write-throughs (§5.6.1).
+    // Front = the oldest, which is the only set an ack may legally name.
+    std::deque<int> order;
 
     Unit() {
         idle_inputs();
@@ -254,15 +280,44 @@ public:
         }
     }
 
+    // The in-order ack contract, enforced on the STIMULUS: an ack names the
+    // oldest unacked write-through's set and nothing else. The DUT's queue
+    // representation is only equivalent to a per-set count while this holds,
+    // so a scenario that violated it would be testing undefined behavior.
+    void check_order(const In& in, const std::string& label) {
+        if (!in.ack) {
+            return;
+        }
+        PIN_CHECK(!order.empty(),
+                  label << ": acked with nothing outstanding — the input "
+                           "contract forbids it");
+        PIN_CHECK(order.front() == in.ack_set,
+                  label << ": acked set " << in.ack_set
+                        << " but the OLDEST unacked write-through names "
+                        << order.front()
+                        << " — acks are strictly in order (§5.6.1)");
+    }
+
     void tick(const In& in, const std::string& label) {
+        check_order(in, label);
         drive(in);
         present();
         check_all(in, label);
         advance();
         ref.step(in);
+        // The ack retires the oldest; the enqueue joins the tail.
+        if (in.ack && !order.empty()) {
+            order.pop_front();
+        }
+        if (in.wq) {
+            order.push_back(in.wq_set);
+        }
     }
 
     void tick_idle(const std::string& label) { tick(In{}, label); }
+
+    // The set an ack may legally name right now.
+    int oldest() const { return order.empty() ? -1 : order.front(); }
 
     // Runs one cycle that queries `set` on the MISS port and requires the
     // published verdict (from the query presented two cycles ago) to match
@@ -277,6 +332,7 @@ public:
         dut.rst_n = 1;
         present();
         ref.reset();
+        order.clear();
     }
 };
 
@@ -392,9 +448,11 @@ TEST_CASE("l1_pin_file: an enqueue and an ack to the same set on one cycle "
     u.tick(enq, "prime the set");
     u.tick_idle("settle");
 
-    // Both arms name the same set: the count must be UNCHANGED. A unit that
-    // wrote both arms into the same field would resolve by source order and
-    // land on count+1 or count-1 instead.
+    // Both arms name the same set: the count must be UNCHANGED, so the pin
+    // must survive the ack. The ack retires the only outstanding write for S,
+    // so the one thing holding the pin up is the write enqueued on the very
+    // same cycle. Dropping it here would leave the set evictable with a
+    // write-through in flight, which is the window §5.4 rests on being closed.
     In both;
     both.wq = true;
     both.wq_set = S;
@@ -414,6 +472,210 @@ TEST_CASE("l1_pin_file: an enqueue and an ack to the same set on one cycle "
     }
     u.tick_idle("drain 1");
     u.tick_idle("drain 2");
+}
+
+TEST_CASE("l1_pin_file: writes to one set interleaved with others retire one "
+          "ack at a time", "[rtl][l1_pin]") {
+    Unit u;
+    constexpr int S = 33;
+    constexpr int T = 90;
+    constexpr int V = 210;
+
+    // S, T, S, V, S — three writes to ONE set with unrelated writes between
+    // them, so the outstanding writes naming S sit at three different depths
+    // and the residual match has to look past the entry it just retired. The
+    // pin on S must survive the first two of its acks and drop on the third,
+    // and T's and V's pins must drop on THEIR acks and not before.
+    const std::array<int, 5> seq = {S, T, S, V, S};
+    for (size_t k = 0; k < seq.size(); k++) {
+        In enq;
+        enq.wq = true;
+        enq.wq_set = seq[k];
+        u.tick(query(enq, S), "enqueue " + std::to_string(k));
+    }
+    for (int k = 0; k < 3; k++) {
+        u.tick(query(In{}, S), "all five outstanding " + std::to_string(k));
+    }
+    PIN_CHECK(u.published_pinned(), "S was not pinned with three writes out");
+
+    // Retire them oldest-first, one per cycle with settle gaps, querying S the
+    // whole way. The shared checker compares against the counter reference on
+    // every cycle; these named assertions state the two moments that matter.
+    for (size_t k = 0; k < seq.size(); k++) {
+        In ack;
+        ack.ack = true;
+        ack.ack_set = u.oldest();
+        u.tick(query(ack, S), "ack " + std::to_string(k));
+        for (int j = 0; j < 3; j++) {
+            u.tick(query(In{}, S), "after ack " + std::to_string(k) + "." +
+                                       std::to_string(j));
+        }
+        const bool last_s_retired = (k >= 4);
+        if (!last_s_retired) {
+            PIN_CHECK(u.published_pinned(),
+                      "S went unpinned after ack " << k
+                          << " while a write-through to S was still in flight");
+        }
+    }
+    PIN_CHECK(!u.published_pinned(),
+              "S stayed pinned after its last write-through acked");
+    PIN_CHECK(u.dut.wr_outstanding_q == 0, "the queue did not fully drain");
+
+    // T and V are unpinned too — nothing about the interleaving left a pin
+    // standing on a set whose only write retired in the middle of the run.
+    u.tick(query(In{}, T), "T after the drain");
+    u.tick(query(In{}, V), "V after the drain");
+    u.tick_idle("drain 1");
+    u.tick_idle("drain 2");
+}
+
+TEST_CASE("l1_pin_file: a push and a pop on one cycle, same set and different",
+          "[rtl][l1_pin]") {
+    Unit u;
+    constexpr int A = 7;
+    constexpr int B = 8;
+    constexpr int C = 9;
+
+    // DIFFERENT SETS. Outstanding = [A, B]; one cycle acks A and enqueues C.
+    // A's pin must drop (nothing left names it), B's must stand, C's must
+    // rise — three independent per-set outcomes from one cycle.
+    for (int s : {A, B}) {
+        In enq;
+        enq.wq = true;
+        enq.wq_set = s;
+        u.tick(enq, "prime " + std::to_string(s));
+    }
+    In swap;
+    swap.ack = true;
+    swap.ack_set = u.oldest();
+    swap.wq = true;
+    swap.wq_set = C;
+    u.tick(query(swap, A), "ack A while enqueueing C");
+    for (int k = 0; k < 3; k++) {
+        u.tick(query(In{}, A), "A after its ack " + std::to_string(k));
+    }
+    PIN_CHECK(!u.published_pinned(), "A stayed pinned after its only ack");
+    u.tick(query(In{}, B), "B still outstanding");
+    u.tick(query(In{}, C), "C just enqueued");
+    u.tick(query(In{}, C), "C settle");
+    PIN_CHECK(u.published_pinned(),
+              "C was not pinned by the write enqueued on a popping cycle");
+    PIN_CHECK(static_cast<int>(u.dut.wr_outstanding_q) == 2,
+              "a same-cycle push and pop moved the occupancy");
+
+    // SAME SET, at depth. Outstanding = [B, C]; enqueue C again so the queue
+    // holds two entries naming C, then ack B while enqueueing C once more.
+    In more;
+    more.wq = true;
+    more.wq_set = C;
+    u.tick(more, "a second C");
+    In swap2;
+    swap2.ack = true;
+    swap2.ack_set = u.oldest();
+    swap2.wq = true;
+    swap2.wq_set = C;
+    u.tick(query(swap2, C), "ack B while enqueueing a third C");
+    for (int k = 0; k < 3; k++) {
+        u.tick(query(In{}, C), "C held by three entries " + std::to_string(k));
+    }
+    PIN_CHECK(u.published_pinned(), "C lost its pin with three writes out");
+
+    // Now drain C one ack at a time; the pin drops only on the last.
+    for (int k = 0; k < 3; k++) {
+        In ack;
+        ack.ack = true;
+        ack.ack_set = u.oldest();
+        u.tick(query(ack, C), "drain C " + std::to_string(k));
+        for (int j = 0; j < 3; j++) {
+            u.tick(query(In{}, C), "drain C settle " + std::to_string(k) + "." +
+                                       std::to_string(j));
+        }
+        if (k < 2) {
+            PIN_CHECK(u.published_pinned(),
+                      "C unpinned after ack " << k << " of three");
+        }
+    }
+    PIN_CHECK(!u.published_pinned(), "C stayed pinned after its last ack");
+
+    // SAME SET, at the head only: one entry for C, acked and re-enqueued on
+    // one cycle. The pin must never fall — the incoming entry is the only
+    // thing holding it, and it is the case the residual match must include.
+    In one;
+    one.wq = true;
+    one.wq_set = C;
+    u.tick(one, "one more C");
+    u.tick_idle("settle");
+    for (int k = 0; k < 4; k++) {
+        In cycle_in;
+        cycle_in.ack = true;
+        cycle_in.ack_set = u.oldest();
+        cycle_in.wq = true;
+        cycle_in.wq_set = C;
+        u.tick(query(cycle_in, C), "re-enqueue C on its ack cycle " +
+                                       std::to_string(k));
+    }
+    for (int k = 0; k < 3; k++) {
+        u.tick(query(In{}, C), "C across the re-enqueues " + std::to_string(k));
+    }
+    PIN_CHECK(u.published_pinned(),
+              "C lost its pin across a run of same-cycle ack-and-re-enqueue "
+              "cycles, with a write-through outstanding the whole time");
+    PIN_CHECK(static_cast<int>(u.dut.wr_outstanding_q) == 1,
+              "the occupancy drifted across same-cycle push/pop pairs");
+}
+
+TEST_CASE("l1_pin_file: the cap fills over distinct sets and drains in order",
+          "[rtl][l1_pin]") {
+    Unit u;
+    // One write per set, over kCap distinct sets, so the queue is full with
+    // every entry naming a different set. Draining in order must clear exactly
+    // one pin per ack and leave every other set pinned — the widest residual
+    // match this unit can be asked for (kCap-1 entries) on every cycle.
+    std::array<int, kCap> sets{};
+    for (int k = 0; k < kCap; k++) {
+        sets[static_cast<size_t>(k)] = (k * 7 + 3) % kLines;
+        In enq;
+        enq.wq = true;
+        enq.wq_set = sets[static_cast<size_t>(k)];
+        u.tick(enq, "fill " + std::to_string(k));
+    }
+    u.present();
+    PIN_CHECK(u.dut.wq_cap_stall != 0, "the queue did not report full");
+    PIN_CHECK(static_cast<int>(u.dut.wr_outstanding_q) == kCap,
+              "the occupancy is not the cap");
+
+    for (int k = 0; k < kCap; k++) {
+        In ack;
+        ack.ack = true;
+        ack.ack_set = u.oldest();
+        // Query the set being retired on the miss port and a set still deep in
+        // the queue on the fill port, so both outcomes are checked every cycle
+        // by the shared checker against the counter reference.
+        ack.lu_q = true;
+        ack.lu_set = sets[static_cast<size_t>(k)];
+        ack.fl_q = true;
+        ack.fl_set = sets[static_cast<size_t>(kCap - 1)];
+        u.tick(ack, "drain " + std::to_string(k));
+        for (int j = 0; j < 2; j++) {
+            In q;
+            q.lu_q = true;
+            q.lu_set = sets[static_cast<size_t>(k)];
+            q.fl_q = true;
+            q.fl_set = sets[static_cast<size_t>(kCap - 1)];
+            u.tick(q, "drain settle " + std::to_string(k) + "." +
+                          std::to_string(j));
+        }
+        PIN_CHECK(!u.published_pinned(),
+                  "set " << sets[static_cast<size_t>(k)]
+                         << " stayed pinned after its only write acked");
+        if (k < kCap - 1) {
+            PIN_CHECK(u.dut.fl_pinned_q != 0,
+                      "the last set in the queue lost its pin while its write "
+                      "was still outstanding, at drain " << k);
+        }
+    }
+    PIN_CHECK(u.dut.wr_outstanding_q == 0, "the queue did not empty");
+    PIN_CHECK(u.dut.wq_cap_stall == 0, "the full flag survived the drain");
 }
 
 TEST_CASE("l1_pin_file: the store-miss handoff keeps a set pinned with no gap",
@@ -636,38 +898,42 @@ TEST_CASE("l1_pin_file: randomized ledger sweep", "[rtl][l1_pin]") {
     // variety.
     const std::array<int, 8> set_pool = {0, 1, 5, 64, 65, 128, 200, 255};
 
-    // The reference of what is legally ackable: the sweep must never ack a set
-    // with a zero count (the unit's input contract), so it tracks its own
-    // outstanding list.
-    std::array<int, kLines> outstanding{};
+    // What is legally ackable: the OLDEST unacked write-through and nothing
+    // else (the in-order ack contract, §5.6.1). The sweep keeps its own queue
+    // — a third representation beside the DUT's and the reference's counts —
+    // so an out-of-order ack cannot slip in unnoticed.
+    std::deque<int> pending;
     int total = 0;
 
-    constexpr int64_t kCycles = 1200;
+    constexpr int64_t kCycles = 1600;
+    // Equal enqueue and ack rates leave the occupancy on a symmetric random
+    // walk that only reaches either extreme by luck. The sweep instead
+    // alternates a FILL phase and a DRAIN phase, so the queue is driven the
+    // whole way to full and the whole way back several times over — the full
+    // range of residual-match widths, and the cap's assert/release edges.
+    constexpr int64_t kPhase = 200;
     int64_t enqueues = 0;
     int64_t acks = 0;
     int64_t cap_cycles = 0;
+    int64_t empty_cycles = 0;
     int64_t pin_sets = 0;
     int64_t pinned_verdicts = 0;
 
     for (int64_t t = 0; t < kCycles; t++) {
         In in;
+        const bool filling = ((t / kPhase) % 2) == 0;
+        const unsigned enq_rate = filling ? 3u : 1u;  // out of 4
+        const unsigned ack_rate = filling ? 1u : 3u;  // out of 4
 
-        if (total < kCap && (rng() % 3u) != 0u) {
+        if (total < kCap && (rng() % 4u) < enq_rate) {
             in.wq = true;
             in.wq_set = set_pool[rng() % set_pool.size()];
             enqueues++;
         }
-        if (total > 0 && (rng() % 3u) != 0u) {
-            // Pick a set with a non-zero count.
-            for (int k = 0; k < kLines; k++) {
-                const int s = (static_cast<int>(rng() % kLines) + k) % kLines;
-                if (outstanding[static_cast<size_t>(s)] > 0) {
-                    in.ack = true;
-                    in.ack_set = s;
-                    acks++;
-                    break;
-                }
-            }
+        if (!pending.empty() && (rng() % 4u) < ack_rate) {
+            in.ack = true;
+            in.ack_set = pending.front();
+            acks++;
         }
         if ((rng() % 5u) == 0u) {
             in.cpin_set = true;
@@ -689,13 +955,13 @@ TEST_CASE("l1_pin_file: randomized ledger sweep", "[rtl][l1_pin]") {
         in.fl_set = static_cast<int>(rng() % kLines);
 
         if (total >= kCap) cap_cycles++;
+        if (total == 0) empty_cycles++;
         if (u.ref.lu_out.valid && u.ref.lu_out.pinned) pinned_verdicts++;
 
         u.tick(in, "sweep cycle " + std::to_string(t));
 
-        const bool same = in.wq && in.ack && (in.wq_set == in.ack_set);
-        if (in.wq && !same) outstanding[static_cast<size_t>(in.wq_set)] += 1;
-        if (in.ack && !same) outstanding[static_cast<size_t>(in.ack_set)] -= 1;
+        if (in.ack) pending.pop_front();
+        if (in.wq) pending.push_back(in.wq_set);
         if (in.wq && !in.ack) total += 1;
         if (in.ack && !in.wq) total -= 1;
     }
@@ -703,8 +969,12 @@ TEST_CASE("l1_pin_file: randomized ledger sweep", "[rtl][l1_pin]") {
     PIN_CHECK(enqueues > 300, "the sweep enqueued too little: " << enqueues);
     PIN_CHECK(acks > 300, "the sweep acked too little: " << acks);
     PIN_CHECK(pin_sets > 100, "the sweep set too few chain pins: " << pin_sets);
-    PIN_CHECK(cap_cycles > 5,
-              "the sweep never reached the global cap: " << cap_cycles);
+    PIN_CHECK(cap_cycles > 50,
+              "the sweep spent too little time at the global cap, where the "
+              "residual match is widest: " << cap_cycles);
+    PIN_CHECK(empty_cycles > 20,
+              "the sweep never drained the queue, so the last-ack pin drop was "
+              "never exercised at depth zero: " << empty_cycles);
     PIN_CHECK(pinned_verdicts > 200,
               "the sweep produced too few PINNED verdicts to mean anything: "
                   << pinned_verdicts);

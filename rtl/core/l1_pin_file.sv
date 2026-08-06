@@ -1,9 +1,9 @@
 // l1_pin_file — the L1 data cache's per-set PIN ledger (spec §5.3.1 *Line
 // pinning*, §5.3.2 *Write-through pinning and the outstanding-write cap*,
 // §5.3.3's unconditional write-ack drain). One chain-pin bit per set, one
-// enqueued-but-unacked write-through count per set, the global
-// `max_outstanding_writes` cap that bounds their sum, and two independent
-// query ports.
+// write-ack pin bit per set backed by the queue of enqueued-but-unacked
+// write-throughs, the global `max_outstanding_writes` cap that bounds that
+// queue, and two independent query ports.
 //
 // It answers exactly one question — "is this set un-evictable right now?" —
 // and owns exactly the state §5.3.1 defines as the two pin reasons. It knows
@@ -21,7 +21,11 @@
 // `queue_write_through()`, and the ack-consumption block at the top of
 // `handle_responses()` (sim/src/timing/cache.cpp). The sim spreads these
 // across the tag array and the cache object; RTL gathers them here because
-// they are one ledger with one index domain.
+// they are one ledger with one index domain. The sim keeps a literal per-set
+// COUNT; RTL derives the only thing the pin needs from a queue instead (see
+// THE OUTSTANDING-WRITE QUEUE) — the two are externally indistinguishable, and
+// the TB's reference model deliberately keeps the counter form so that
+// equivalence is what is being checked.
 //
 // ---------------------------------------------------------------------
 // THE TWO PINS HAVE INDEPENDENT LIFECYCLES, AND THE HANDOFF IS THE POINT
@@ -32,21 +36,21 @@
 //   CHAIN PIN — set when a primary fill installs a line whose dependent chain
 //     is non-empty; cleared when the last secondary of that chain retires. Its
 //     lifetime is the chain's.
-//   WRITE-ACK PIN — a per-set count of write-throughs that have been enqueued
-//     but whose external ack has not returned. Non-zero from the enqueue until
-//     the ack. Its lifetime is the store's durability window (§5.4's
-//     same-address store→load guarantee is what rests on it).
+//   WRITE-ACK PIN — set while any write-through enqueued for that set has not
+//     yet been acked. Non-zero from the enqueue until the ack. Its lifetime is
+//     the store's durability window (§5.4's same-address store→load guarantee
+//     is what rests on it).
 //
 // THE HANDOFF IS WHY THEY MUST NOT SHARE STATE. A write-allocate store miss
 // (§5.3, *Write miss*) does BOTH on one cycle: its fill install starts a chain
 // AND queues a write-through for the same set. If the two reasons were one
 // counter or one bit, the transition between them would be a moment to get
 // wrong; as two independent terms ORed at the query, the set is pinned by the
-// chain from the install and by the count from the same enqueue, and there is
-// no cycle in between for either to be low. The same holds in the other
-// direction — the last secondary's drain clears the chain pin while the
-// write-ack count is still non-zero, and the set stays pinned until the ack.
-// A directed TB case walks exactly that continuity, cycle by cycle.
+// chain from the install and by the write queue from the same enqueue, and
+// there is no cycle in between for either to be low. The same holds in the
+// other direction — the last secondary's drain clears the chain pin while the
+// write is still unacked, and the set stays pinned until the ack. A directed
+// TB case walks exactly that continuity, cycle by cycle.
 //
 // ---------------------------------------------------------------------
 // THE ACK DRAIN IS UNCONDITIONAL, AND THAT IS THE DEADLOCK ARGUMENT
@@ -74,56 +78,134 @@
 // notes that occupancy never exceeds one while the client honors it.
 //
 // ---------------------------------------------------------------------
-// THE COUNTERS: WIDTH, OVERFLOW, UNDERFLOW
+// THE OUTSTANDING-WRITE QUEUE: WHY A FIFO OF SET INDICES *IS* A PER-SET COUNT
 //
-// A per-set count needs to hold as many write-throughs as can be outstanding
-// to ONE set, and the only structural bound on that is the GLOBAL cap: every
-// outstanding write belongs to exactly one set, so a per-set count can reach
-// `MAX_OUTSTANDING_WRITES` and no more. `CNT_W = $clog2(MAX+1)` is therefore
-// exact — 6 bits at the shipped cap of 32.
+// §5.3.2 defines the write-ack pin as a per-set COUNT of enqueued-but-unacked
+// write-throughs. The pin, however, never reads the count — it reads only
+// "non-zero". That gap is what this representation exploits.
 //
-// OVERFLOW IS STRUCTURALLY IMPOSSIBLE, and not because of the per-set width:
-// the GLOBAL counter refuses the enqueue first. `wq_cap_stall` asserts at the
-// cap and the controller must not present an enqueue while it is high, so the
-// global total never exceeds MAX; the per-set counts sum to the global total,
-// so none of them can either. The per-set width is then a consequence of that
-// argument rather than an independent guard — which is the honest way round,
-// since a per-set cap is not something §5.3.2 defines and this unit does not
-// invent one.
+// THE ACKS ARE STRICTLY IN ORDER. The bus wrapper synthesizes one ack per
+// write-through at the write burst's final-beat acceptance, in command order
+// (§5.6.1), and `lsu_mem_if` pairs the retiring line address through its
+// in-order issued-write-address queue; §5.6.1's same-port ordering is the root
+// of both. The cache's enqueue order is the transport's issue order (the
+// write-request queue between them is itself FIFO), so the set of
+// enqueued-but-unacked write-throughs is a strict FIFO: entries join at the
+// enqueue and leave, oldest first, at the ack.
+//
+// THEREFORE THE COUNT IS DERIVABLE. A set's count is the number of queue
+// entries naming it, and "count non-zero" — the only thing §5.3.1 asks — is
+// "some entry names it". So the ledger keeps the QUEUE plus the derived
+// `wpin_q` bit vector, and no per-set arithmetic exists anywhere:
+//
+//   ENQUEUE — push `wq_set_q`; set `wpin_q[wq_set_q]`. A 1-of-LINES single-BIT
+//     write with constant data. Nothing is read to produce it.
+//   ACK — pop the head; clear `wpin_q[wr_ack_set_q]` iff NO REMAINING entry
+//     names that set. "Remaining" excludes the head being popped and INCLUDES
+//     an entry pushed on this same cycle, so the whole enqueue-and-ack-of-the-
+//     same-set case is not a case at all: the push term matches and the pin
+//     simply stays up. There is no cancellation rule to state, and no pair of
+//     arms that could write one field in the wrong order — the push term is
+//     what makes the set arm and the clear arm disjoint, so the write ordering
+//     between them resolves nothing (it is a tiebreak for an unreachable case,
+//     kept in the safe direction). Both express one rule; either alone would
+//     hold, which is why only removing BOTH is observable.
+//   CAP — `wq_cap_stall` is the queue's full flag; `wr_outstanding_q` is its
+//     occupancy. The queue IS the cap, so the "overflow" that a per-set width
+//     used to have to argue about cannot be expressed: an entry that does not
+//     fit is an enqueue the contract already forbids.
+//
+// SCHEDULE-INVARIANT. The pin is set at the enqueue edge and cleared at the
+// ack edge, exactly as before, and neither query pipeline is touched. Nothing
+// externally observable moves by a cycle; this is a re-representation of the
+// same ledger, and the TB pins that by keeping a COUNTER-based reference model
+// and comparing every output every cycle. (The representation exists because a
+// per-set count array under a variable-index read-modify-write — index → a
+// LINES:1 read mux over the whole count vector → an add → a 1-of-LINES write
+// decode back into that same vector — is several times the cycle budget at
+// 150 MHz, while a match over a 32-entry queue is one equality and an OR.)
+//
+// WHICH SIGNAL DECIDES THE CLEAR. `wr_ack_set_q` — the port — decides, and the
+// head is the cross-check, not the authority. Two reasons. §5.3.2/§5.6 define
+// the ack's identity as the line address the transport pairs with it, so the
+// port is the architecturally designated name of the set being retired and the
+// queue is an RTL representation choice underneath it. And the failure
+// directions are not symmetric: if head and port ever disagreed, deciding from
+// the port leaves the popped head's entry unmatched and its pin standing (a
+// spurious pin, which costs a stall), while deciding from the head would clear
+// a pin the port says is still live (a lost pin, which permits an eviction
+// with a write in flight and breaks §5.4). That is the same asymmetry the
+// chain pin's "set wins over clear" rule is built on. The equality
+// `wq_ent_q[0] == wr_ack_set_q` on every ack is an INVARIANT of the in-order
+// contract; the TB asserts it directly, and it becomes an SVA property when
+// the unit settles.
 //
 // UNDERFLOW IS IMPOSSIBLE BY CONTRACT: every ack retires a write-through that
-// was enqueued for that set, and the transport pairs acks with issued write
-// addresses IN ORDER (`lsu_mem_if`'s issued-write-address queue). The sim
-// asserts both directions; here they are unguarded input contracts, checked by
-// the TB and by the future SVA rather than by logic that would cost area to
-// enforce something that cannot happen.
+// was enqueued for that set. The sim asserts both directions; here they are
+// unguarded input contracts, checked by the TB and by the future SVA rather
+// than by logic that would cost area to enforce something that cannot happen.
 //
 // ---------------------------------------------------------------------
-// WHY THE STORAGE IS A FLAT PACKED VECTOR AND NOT A RAM
+// WHY THE QUEUE IS BUILT HERE AND NOT INSTANTIATED FROM `rtl/common/`
 //
-// A 256 x 6 counter array is exactly the shape that gets inferred into block
-// RAM behind the design's back — the P13 verdict-sidecar failure class, whose
-// fix was this same flat-packed-vector-with-decoded-enables form. Three
-// independent reasons it must stay in fabric, any one sufficient:
+// The reuse rule (rtl_coding_standard.md) asks for `fifo_reg` before any
+// private queue, and `fifo_reg` genuinely does not fit — the justification the
+// rule requires:
 //
-//   - RESET. The whole ledger clears in ONE cycle. Block RAM has no reset
+//   - WHAT THIS NEEDS IS NOT A FIFO READ. Every ack compares the acked set
+//     against EVERY entry at once. `fifo_reg` publishes only its head; its
+//     entry array is internal by design and no port exposes it, because the
+//     one operation this unit performs is not a queue operation at all.
+//   - EXPOSING THE ENTRIES WOULD BREAK A DOCUMENTED CONTRACT. `fifo_reg` and
+//     `fifo_ram` are specified as PORT-IDENTICAL so a queue can be re-pointed
+//     between them by changing the module name (the `fifo_equiv` TB is what
+//     holds that), and an entries port is un-implementable in the RAM-backed
+//     sibling — its entries are inside a `prim_ram_sdp` block with one read
+//     port. Adding it to one of the pair would either fork the contract or
+//     require a fiction in the other.
+//   - THE BLAST RADIUS IS ALL OF THEM. A new output port means every existing
+//     `fifo_reg` instance in the tree needs an explicit empty connection to
+//     stay Verilator `PINMISSING`-clean, i.e. edits to unrelated units to
+//     serve one client.
+//
+// So the entries live here, in the same head-compacted shape `fifo_reg`
+// documents (slot 0 is the head; a pop shifts every slot down; a push writes
+// the lowest free slot), which keeps the valid mask a thermometer and the
+// match a flat AND-OR. If a second unit ever wants the same outstanding-set
+// match, this is the structure to hoist into `rtl/common/`; one client is not
+// enough to justify a generic module and its ladder.
+//
+// ---------------------------------------------------------------------
+// WHY THE STORAGE IS FABRIC AND NOT A RAM
+//
+// The two pin vectors are flat packed vectors with decoded single-bit enables;
+// the write queue is a small unpacked array of set indices. Nothing here may
+// be inferred into block RAM — the P13 verdict-sidecar failure class, whose
+// fix was this same flat-vector-with-decoded-enables form. Three independent
+// reasons, any one sufficient:
+//
+//   - RESET. The whole pin ledger clears in ONE cycle. Block RAM has no reset
 //     (`prim_ram_sdp`'s all-zero state is a POWER-UP property, artifact 4), so
 //     a RAM-resident ledger could not be cleared at all without a LINES-cycle
 //     sweep — the same argument that keeps `l1_tag_array`'s valid bits out of
 //     its RAM word.
 //   - CONCURRENCY. One cycle can carry an enqueue for one set AND an ack for
-//     another: two independent read-modify-writes. A single-port RAM cannot
-//     serve them, and a wrapper that could would be two blocks and a hazard
-//     argument for a structure that fits in flops.
-//   - QUERIES. Two query ports read the ledger every cycle alongside those two
-//     RMWs. That is four accesses per cycle to one structure.
+//     another: two single-bit writes to the same vector. A single-port RAM
+//     cannot serve them, and a wrapper that could would be two blocks and a
+//     hazard argument for a structure that fits in flops.
+//   - QUERIES. Two query ports read the pin vectors every cycle alongside
+//     those writes. That is four accesses per cycle to one structure.
 //
-// The `wpin_q` mirror is what keeps the query ports cheap: the queries need
-// only "is the count non-zero", so a one-bit-per-set derived vector is
-// maintained beside the counters and the query muxes are LINES:1 over TWO bits
-// instead of over CNT_W + 1. It is derived state and therefore a drift risk,
-// which the TB closes by checking the queried pin against an independently
-// modelled count on every cycle.
+// The write queue is additionally un-inferrable by shape: every entry is read
+// in parallel on every ack and every entry shifts on every pop, so there is no
+// addressed read port to map at all.
+//
+// The `wpin_q` vector is what keeps the query ports cheap: the queries need
+// only "does any outstanding write name this set", so a one-bit-per-set
+// derived vector is maintained beside the queue and the query muxes are
+// LINES:1 over TWO bits. It is derived state and therefore a drift risk, which
+// the TB closes by checking the queried pin against an independently modelled
+// count on every cycle.
 //
 // ---------------------------------------------------------------------
 // THE QUERY PORTS: WHY TWO, AND WHY THEY PUBLISH AT N+2
@@ -160,7 +242,9 @@
 // INPUT CONTRACTS (unguarded — the producer owns them)
 //
 //   - `wq_valid_q` is presented only on a cycle `wq_cap_stall` is low.
-//   - Every `wr_ack_valid_q` head names a set with a non-zero count.
+//   - `wr_ack_valid_q` is presented only while a write-through is outstanding,
+//     and `wr_ack_set_q` names the set of the OLDEST one (the in-order ack
+//     contract, §5.6.1 — the queue head is the same set).
 //   - `cpin_set_valid_q` and `cpin_clr_valid_q` never name the SAME set on one
 //     cycle. They can both assert on one cycle for DIFFERENT sets (a fill
 //     installing into one set while the last secondary of another chain
@@ -202,7 +286,9 @@ module l1_pin_file #(
     // The SET the retiring line maps to. The transport's ack payload is the
     // line's byte address; the split into a set index is the controller's, as
     // it is for `l1_tag_array`'s lookup and install ports — this unit is
-    // set-indexed throughout and never sees an address.
+    // set-indexed throughout and never sees an address. This port, not the
+    // queue head, decides which pin the ack may clear (see WHICH SIGNAL
+    // DECIDES THE CLEAR).
     input  logic                          wr_ack_valid_q,
     input  logic [$clog2(LINES)-1:0]      wr_ack_set_q,
 
@@ -221,7 +307,7 @@ module l1_pin_file #(
     // cycles after the presentation cycle — aligned with `l1_tag_array`'s
     // verdict for the same cycle's set.
     output logic                          lu_pin_valid_q,
-    // The effective pin: chain pin OR non-zero write-ack count (§5.3.1).
+    // The effective pin: chain pin OR an outstanding write-through (§5.3.1).
     output logic                          lu_pinned_q,
     // The chain term alone, for stall attribution (chain-pin > write-ack-pin).
     output logic                          lu_chain_pinned_q,
@@ -244,14 +330,16 @@ module l1_pin_file #(
     // enqueue.
     output logic                          wq_cap_stall,
 
-    // Status out (REGISTERED forward): the global outstanding-write total. Zero
-    // is one of the terms of the cache's idle condition — a write that has left
-    // the write queue but is not yet acked keeps the cache busy.
+    // Status out (REGISTERED forward): the global outstanding-write total —
+    // the queue's occupancy. Zero is one of the terms of the cache's idle
+    // condition; a write that has left the write queue but is not yet acked
+    // keeps the cache busy.
     output logic [$clog2(MAX_OUTSTANDING_WRITES+1)-1:0] wr_outstanding_q
 );
 
     localparam int unsigned SET_W = $clog2(LINES);
     localparam int unsigned CNT_W = $clog2(MAX_OUTSTANDING_WRITES + 1);
+    localparam int unsigned WQ_D  = MAX_OUTSTANDING_WRITES;
 
     // Elaboration guards, in the house static-assert idiom.
     localparam int BAD_LINE_COUNT = ((1 << SET_W) != LINES) ? 1 : 0;
@@ -266,66 +354,128 @@ module l1_pin_file #(
     endgenerate
 
     localparam logic [CNT_W-1:0] CNT_ONE = {{(CNT_W-1){1'b0}}, 1'b1};
-    localparam logic [CNT_W-1:0] CNT_CAP = MAX_OUTSTANDING_WRITES[CNT_W-1:0];
 
-    // ---- the ledger ---------------------------------------------------------
+    // ---- the pin vectors ----------------------------------------------------
     // Flat packed vectors with variable part-select access. Whole-vector
     // synchronous reset is what makes RAM inference impossible and gives the
-    // one-cycle clear (see WHY THE STORAGE IS A FLAT PACKED VECTOR).
-    logic [LINES-1:0]         cpin_q;
-    logic [LINES-1:0]         wpin_q;
-    logic [LINES*CNT_W-1:0]   wcnt_q;
+    // one-cycle clear (see WHY THE STORAGE IS FABRIC AND NOT A RAM).
+    logic [LINES-1:0] cpin_q;
+    logic [LINES-1:0] wpin_q;
+
+    // ---- the outstanding-write queue ----------------------------------------
+    // Head-compacted: slot 0 is the oldest entry, a pop shifts every slot down
+    // one, a push writes the lowest free slot. `wq_vld_q` is therefore a
+    // thermometer, which makes the match mask a bare register bit.
+    logic [SET_W-1:0] wq_ent_q [WQ_D];
+    logic [WQ_D-1:0]  wq_vld_q;
 
     // ---- the unconditional ack drain (§5.3.3) -------------------------------
     assign wr_ack_pop = wr_ack_valid_q;
 
-    // ---- the write-ack pin: two independent read-modify-writes --------------
-    // An enqueue and an ack can name the same set on one cycle, in which case
-    // the count is unchanged and NEITHER arm writes — two part-select writes
-    // to the same bits in one block would otherwise resolve by source order
-    // rather than by arithmetic.
-    logic             enq_same_set;
-    logic             enq_apply;
-    logic             ack_apply;
-    logic [CNT_W-1:0] enq_cur;
-    logic [CNT_W-1:0] ack_cur;
+    logic ack_pop;
+    assign ack_pop = wr_ack_valid_q;
 
-    assign enq_same_set = wq_valid_q && wr_ack_valid_q && (wq_set_q == wr_ack_set_q);
-    assign enq_apply    = wq_valid_q     && !enq_same_set;
-    assign ack_apply    = wr_ack_valid_q && !enq_same_set;
-    assign enq_cur      = wcnt_q[wq_set_q*CNT_W +: CNT_W];
-    assign ack_cur      = wcnt_q[wr_ack_set_q*CNT_W +: CNT_W];
+    // ---- queue control ------------------------------------------------------
+    // `wq_occ` is the validity thermometer after this cycle's pop; the pushed
+    // entry lands in its lowest clear bit.
+    logic [WQ_D-1:0]  wq_vld_shift;
+    logic [WQ_D-1:0]  wq_occ;
+    logic [WQ_D-1:0]  wq_ins_oh;
+    logic [SET_W-1:0] wq_ent_shift [WQ_D];
 
+    always_comb begin
+        wq_vld_shift = '0;
+        for (int unsigned i = 0; i + 1 < WQ_D; i++) begin
+            wq_vld_shift[i] = wq_vld_q[i+1];
+        end
+
+        wq_occ = ack_pop ? wq_vld_shift : wq_vld_q;
+
+        wq_ins_oh    = '0;
+        wq_ins_oh[0] = wq_valid_q && !wq_occ[0];
+        for (int unsigned i = 1; i < WQ_D; i++) begin
+            wq_ins_oh[i] = wq_valid_q && !wq_occ[i] && wq_occ[i-1];
+        end
+    end
+
+    always_comb begin
+        // Default: every slot holds. The tail slot has no successor, so it is
+        // the only one the shift leaves alone.
+        for (int unsigned i = 0; i < WQ_D; i++) begin
+            wq_ent_shift[i] = wq_ent_q[i];
+        end
+        for (int unsigned i = 0; i + 1 < WQ_D; i++) begin
+            wq_ent_shift[i] = wq_ent_q[i+1];
+        end
+    end
+
+    // no-reset: wq_ent_q[i] is consulted only while wq_vld_q[i] (reset) is set,
+    // and every slot is loaded in full by the push that validates it.
     always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            wcnt_q <= '0;
-            wpin_q <= '0;
-        end else begin
-            if (enq_apply) begin
-                wcnt_q[wq_set_q*CNT_W +: CNT_W] <= enq_cur + CNT_ONE;
-                wpin_q[wq_set_q]                <= 1'b1;
-            end
-            if (ack_apply) begin
-                wcnt_q[wr_ack_set_q*CNT_W +: CNT_W] <= ack_cur - CNT_ONE;
-                // The pin drops exactly when this ack retires the last
-                // outstanding write for the set.
-                wpin_q[wr_ack_set_q]                <= (ack_cur != CNT_ONE);
+        for (int unsigned i = 0; i < WQ_D; i++) begin
+            if (wq_ins_oh[i]) begin
+                wq_ent_q[i] <= wq_set_q;
+            end else if (ack_pop) begin
+                wq_ent_q[i] <= wq_ent_shift[i];
             end
         end
     end
 
-    // ---- the global cap (§5.3.2) --------------------------------------------
-    // The total moves only when exactly one of {enqueue, ack} happens: a
-    // same-cycle pair is net zero whatever sets they name.
-    assign wq_cap_stall = (wr_outstanding_q == CNT_CAP);
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            wq_vld_q         <= '0;
+            wr_outstanding_q <= '0;
+        end else begin
+            wq_vld_q <= wq_occ | wq_ins_oh;
+            // The total moves only when exactly one of {enqueue, ack} happens:
+            // a same-cycle pair is net zero whatever sets they name. This is
+            // the same push/pop pair that advances the thermometer beside it.
+            if (wq_valid_q && !ack_pop) begin
+                wr_outstanding_q <= wr_outstanding_q + CNT_ONE;
+            end else if (ack_pop && !wq_valid_q) begin
+                wr_outstanding_q <= wr_outstanding_q - CNT_ONE;
+            end
+        end
+    end
+
+    // ---- the global cap (§5.3.2): the queue IS the cap -----------------------
+    assign wq_cap_stall = wq_vld_q[WQ_D-1];
+
+    // ---- the write-ack pin --------------------------------------------------
+    // The ack clears the pin only if NO write-through for that set survives
+    // this cycle: every valid entry except the head being popped, plus the
+    // entry pushed on this same cycle. The same-set enqueue-and-ack case falls
+    // out of that push term rather than being a rule of its own.
+    logic ack_match;
+    logic ack_clear;
+
+    always_comb begin
+        ack_match = wq_valid_q && (wq_set_q == wr_ack_set_q);
+        for (int unsigned i = 1; i < WQ_D; i++) begin
+            if (wq_vld_q[i] && (wq_ent_q[i] == wr_ack_set_q)) begin
+                ack_match = 1'b1;
+            end
+        end
+    end
+
+    assign ack_clear = wr_ack_valid_q && !ack_match;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            wr_outstanding_q <= '0;
-        end else if (wq_valid_q && !wr_ack_valid_q) begin
-            wr_outstanding_q <= wr_outstanding_q + CNT_ONE;
-        end else if (wr_ack_valid_q && !wq_valid_q) begin
-            wr_outstanding_q <= wr_outstanding_q - CNT_ONE;
+            wpin_q <= '0;
+        end else begin
+            // The two arms are already disjoint: the only way they name one
+            // set is `wq_set_q == wr_ack_set_q`, and the match's push term
+            // makes `ack_clear` low exactly then. Clear-first/set-second is the
+            // tiebreak for a case that cannot arise, chosen in the safe
+            // direction for the same reason the chain pin's is — a spurious pin
+            // costs a stall, a lost one permits an eviction.
+            if (ack_clear) begin
+                wpin_q[wr_ack_set_q] <= 1'b0;
+            end
+            if (wq_valid_q) begin
+                wpin_q[wq_set_q] <= 1'b1;
+            end
         end
     end
 

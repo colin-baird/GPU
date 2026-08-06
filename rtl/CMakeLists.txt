@@ -104,9 +104,10 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME l1_mshr_eight TOP l1_mshr FLIST l1_mshr.f
                  VFLAGS -GNUM_MSHRS=8)
     add_rtl_unit(NAME l1_pin_file TOP l1_pin_file FLIST l1_pin_file.f)
-    # A narrower cap shrinks the per-set counter to a width where the
-    # replication-concat increment constant is degenerate, and a smaller set
-    # count changes the decoder/mux geometry; both must stay lint-clean.
+    # A narrower cap shrinks the outstanding-write queue to a depth where the
+    # match scan, the insertion one-hot and the shift loops all hit their
+    # degenerate bounds, and a smaller set count changes the decoder/mux
+    # geometry; both must stay lint-clean.
     add_rtl_unit(NAME l1_pin_file_small TOP l1_pin_file FLIST l1_pin_file.f
                  VFLAGS -GLINES=64 -GMAX_OUTSTANDING_WRITES=4)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack

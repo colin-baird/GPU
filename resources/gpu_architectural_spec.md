@@ -1063,10 +1063,11 @@ A miss that would install a different tag into a pinned set (either reason) stal
 > pin is described above as a tag-entry bit, in RTL it is **not** part of `l1_tag_array`: both reasons are
 > per-set state over all sets, updated on cycles that have nothing to do with a tag lookup and read by
 > nothing that a tag lookup reads, so they live together in `rtl/core/l1_pin_file.sv` — a chain-pin vector,
-> a per-set outstanding-write count, and the global cap. The ledger is fabric, not block RAM, for three
-> independent reasons: it must clear in one cycle (block RAM has no reset), one cycle can carry an enqueue
-> for one set and a write ack for another (two independent read-modify-writes), and the query ports read it
-> in the same cycle as both.
+> a write-ack pin vector backed by an in-order queue of the outstanding write-throughs' set indices (§5.3.2's
+> RTL note: the per-set count is derived from that queue rather than stored), and the global cap. The ledger
+> is fabric, not block RAM, for three independent reasons: it must clear in one cycle (block RAM has no
+> reset), one cycle can carry an enqueue for one set and a write ack for another (two independent writes to
+> one vector), and the query ports read it in the same cycle as both.
 >
 > There are **two query ports**, because the miss path (this paragraph) and the fill-defer path (§5.3.3)
 > consult the ledger for different sets on the same cycle and must not serialize — sharing one port would
@@ -1098,13 +1099,23 @@ A FIFO buffer between the L1 cache and the external memory interface, absorbing 
 
 **Write-through pinning and the outstanding-write cap:** Queuing a write-through pins its cache set (the write-ack pin, §5.3.1) from enqueue until the external **write ack** for that store is received — i.e. until the store is durable in external memory. A line cannot be evicted while a write to it is in flight, which closes the store→load memory-ordering hole described in §5.4. A write leaves the write buffer at *submit* time but stays *outstanding* (pinning its set) until its ack, so the depth of the write buffer does not bound the number of outstanding writes. A parameterized global ceiling, **`max_outstanding_writes`**, caps the number of enqueued-but-unacked write-throughs across all sets, enforced as enqueue backpressure: a write-through that would exceed the cap is refused and the requesting store / fill / secondary retries (reusing the `WRITE_BUFFER_FULL` stall reason). `max_outstanding_writes` must be ≥ 1 and should be ≥ `write_buffer_depth` (otherwise part of the write buffer is structurally unreachable); the default is sized well above both `write_buffer_depth` and the external-memory latency window so it does not bottleneck store throughput.
 
-> *RTL note — the per-set counter's width, and why overflow cannot happen.* Every outstanding write belongs
-> to exactly one set, so a per-set count can reach `max_outstanding_writes` and no more: the counter is
-> `ceil(log2(max_outstanding_writes + 1))` bits, exact rather than conservative. Overflow is prevented by the
-> **global** counter, which refuses the enqueue first — the per-set width is a consequence of that argument,
-> not an independent guard, and no per-set cap is defined or implemented. Underflow is likewise structural:
-> every ack retires a write-through that was enqueued for that set, paired with its line address in issue
-> order by the external-memory transport.
+> *RTL note — the per-set count is derived from an in-order queue, not stored.* The pin never reads the
+> count; it reads only "non-zero". RTL exploits that. Write acks return **strictly in issue order**
+> (§5.6.1: the wrapper synthesizes one ack per write-through at its burst's final-beat acceptance, in
+> command order, and the transport pairs the retiring line address through its in-order issued-write-address
+> queue), and the cache's enqueue order is the transport's issue order, so the enqueued-but-unacked
+> write-throughs form a strict FIFO. `rtl/core/l1_pin_file.sv` therefore keeps a
+> `max_outstanding_writes`-deep queue of SET INDICES plus a one-bit-per-set pin vector: an enqueue pushes
+> the set and sets its bit; an ack pops the head and clears the acked set's bit **iff no remaining entry
+> names it** — every valid entry except the popped head, plus any entry pushed on the same cycle. A set's
+> count is the number of queue entries naming it, so the per-set semantics of this section are preserved
+> exactly; only the representation differs, and the pin still rises at the enqueue edge and falls at the ack
+> edge. There is no per-set arithmetic and hence no per-set counter width to size: **overflow cannot be
+> expressed**, because the queue IS the cap — an entry that does not fit is an enqueue `max_outstanding_writes`
+> already refuses. No per-set cap is defined or implemented. Underflow is likewise structural: every ack
+> retires a write-through that was enqueued for that set. The ack's identity comes from the transport's
+> paired line address, so the acked SET (not the queue head) is what decides which pin may clear; the head
+> carrying the same set is an invariant of the in-order contract.
 
 
 #### 5.3.3 Memory-Path Cross-Stage Discipline

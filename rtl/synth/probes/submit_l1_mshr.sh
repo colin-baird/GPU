@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the L1 miss/write-bookkeeping fit probe (P20 -- l1_mshr at 4 entries with
 # 1,299-bit request metadata and 1,024-bit fill buffers, beside l1_pin_file at
-# 256 sets with a 6-bit per-set outstanding-write count) on the Quartus worker.
+# 256 sets with a 32-deep in-order outstanding-write queue) on the Quartus worker.
 # Usage: submit_l1_mshr.sh [timeout-secs]   (default 2400)
 # Both units are deliberately all-fabric; the headline assertion is m10k == 0.
 # This script BLOCKS for the whole flow by design (resources/
