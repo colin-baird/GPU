@@ -30,11 +30,16 @@
 //      store compose's dominant cost — and left timing as the campaign: −5.764
 //      ns, every top pair launching from the banks' flow-through read path
 //      (~9.4–9.7 ns of data delay plus ~2.5 ns of adverse block->fabric clock
-//      skew) into `out_data_q[*]`. Round 2 restores the banks' output register
-//      and shifts the beat schedule one cycle for it, which takes that launch
-//      segment and its skew off the path at the source; what this run measures
-//      is how much of the violation they were. Slack is the campaign question,
-//      not a gate.
+//      skew) into `out_data_q[*]`. Round 2 restored the banks' output register
+//      and shifted the beat schedule one cycle for it, which took that launch
+//      segment and its skew off the path at the source and reached −4.192 ns,
+//      leaving the PURE FABRIC gather cone — word decode, AND-OR over the line
+//      source, byte rotate, size/sign extend — as the worst family. Round 3
+//      splits that cone: the routing half ends in a narrow mid-rank, the
+//      shaping half launches from it, at +1 further cycle of port latency and
+//      no change to the regrant cadence. What this run measures is whether the
+//      cut landed where the delay was. Slack is the campaign question, not a
+//      gate.
 //
 // ---------------------------------------------------------------------
 // HARNESS SHAPE — the P9/P10/P14/P15 lessons, applied from the start.

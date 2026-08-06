@@ -54,13 +54,13 @@
 //
 // WHY OUTPUT_REG IS 1. The parent's beat schedule is built around a TWO-CYCLE
 // read: the array read is issued on the grant cycle, the select stage takes the
-// cycle after it, and the fabric's first beat is the cycle after that — exactly
-// when the output register presents the line. The block's own register is
-// therefore free in schedule terms, and it is what keeps the gather cone's
-// launch point inside the M10K: with the register bypassed, the flow-through
-// read's Tco and the adverse block->fabric clock skew sit in series with the
-// whole word-decode / AND-OR / rotate / extend cone, which is what P18 round 1
-// measured as the unit's worst path family. Byte enables compose with the
+// cycle after it, and the parent's first word-routing beat is the cycle after
+// that — exactly when the output register presents the line. The block's own
+// register is therefore free in schedule terms, and it is what keeps the gather
+// cone's launch point inside the M10K: with the register bypassed, the
+// flow-through read's Tco and the adverse block->fabric clock skew sit in
+// series with the word decode and the AND-OR extraction, which is what P18
+// round 1 measured as the unit's worst path family. Byte enables compose with the
 // output register at exactly one M10K per 256x32 instance (P16, the wrapper's
 // artifact-3 fit) and equally with it bypassed (P18 round 1, the wrapper's
 // AMBIGUITY 2 resolution) — both configurations stand fit-confirmed, so the
