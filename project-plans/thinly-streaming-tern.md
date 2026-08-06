@@ -187,12 +187,12 @@ proceeding rather than silently switching.
 - **D1 — adopt Part A** (fill streaming, drains replay as GATHERs).
 - **D2 — write-side option**: (a) defer / (b) uniform masked burst,
   recommended / (c) touched-run bursts. Recommendation: **(b)** now, (c)
-  logged as a future lever. **ON HOLD 2026-08-06:** the write-around
-  (no-write-allocate) sim experiment `briefly-bypassing-bittern.md` may
-  supersede this fork — if that policy is adopted, Part B simplifies further
-  (write-ack pin, ack plumbing, and `max_outstanding_writes` deleted; a
-  4-comparator read-ordering screen added). Part A does not depend on the
-  outcome and may proceed.
+  logged as a future lever. **RESOLVED 2026-08-06: superseded by Part B′ in
+  `neatly-detouring-dunlin.md`** — write-around was measured a win
+  (`briefly-bypassing-bittern.md` results) and adopted; the write side now
+  additionally deletes the pin file's write-ack half and the transport's ack
+  apparatus, and adds the read-ordering screen and the compose-only SCATTER
+  variant. Part A is unchanged and independent.
 - **D3 — skid FIFO mapping** (depth 16 is structural, not negotiable): M10K
   via the existing `fifo_ram` + `prim_ram_sdp` at 16 × ~260 b ≈ **7 M10K**,
   zero new wrapper collateral, budget at 38% of 557 blocks (recommended) / an

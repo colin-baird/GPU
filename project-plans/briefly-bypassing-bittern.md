@@ -1,9 +1,10 @@
 # Sim experiment: write-around (no-write-allocate) store misses (`briefly-bypassing-bittern`)
 
-**Status: EXPERIMENT — perf-sim only, behind a config switch, default off.
-No RTL changes, no spec adoption. The A/B result decides whether the policy
-is adopted architecturally (a user decision); the RTL plan
-`thinly-streaming-tern.md` Part B is on hold pending this verdict.**
+**Status: EXPERIMENT COMPLETE — verdict ADOPT (user, 2026-08-06). The
+adoption campaign is `neatly-detouring-dunlin.md`, which ratifies the
+ordering question as a backend-model fix (option b below) and supersedes
+`thinly-streaming-tern.md` Part B with Part B′. This document is the
+evidence record.**
 
 ## Context (self-contained)
 
