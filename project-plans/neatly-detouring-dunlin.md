@@ -1,12 +1,20 @@
 # Adopting write-around: no-write-allocate as the architected L1 store policy (`neatly-detouring-dunlin`)
 
-**Status: ADOPTION PLAN — the policy decision is taken (user, 2026-08-06, on
-the `briefly-bypassing-bittern` verdict: −2.76% prefill, −6.05% decode
-flagship, −5…−23% across the matmul family on the canonical DRAMSim3 backend,
-one +1.4% regression, store queue confirmed off the critical path). This plan
+**Status: PHASES 1–2 COMPLETE 2026-08-06.** Sim + spec + traces + tests
+landed in one changeset; validation PASS (562/562, 25/25 both backends, no
+wedge at depth 4, real-mode prefill bit-exact at 45,637,598). **D-C gate
+CLEARED:** A/B vs the pre-adoption tree on DRAMSim3 — prefill −2.7%,
+decode_gen −5.9%, decode_batch −3.74% (step cycles −9.85%); no decode
+regression. Deviation accepted in execution: the sim retains its
+write-completion channel as the kernel-completion durability signal
+(retire-and-discard, zero cache-side accounting); the spec states the RTL
+has no such channel. **Phase 3 (RTL, tern Part A + Part B′) awaits user go.**
+
+*(Original charter below.)* The policy decision is taken (user, 2026-08-06, on
+the `briefly-bypassing-bittern` verdict). This plan
 turns the experiment into the architecture: spec, simulator, reference
 traces, and the RTL plan `thinly-streaming-tern.md` all move to write-around.
-Three sub-decisions are ratified below; the rest is execution.**
+Three sub-decisions are ratified below; the rest is execution.
 
 ## The adopted architecture (normative — the spec rewrite implements exactly this)
 

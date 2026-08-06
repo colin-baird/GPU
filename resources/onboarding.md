@@ -147,7 +147,7 @@ The timing model is a faithful **synchronous-pipeline** model — this is Princi
 
 ### Memory system
 
-- **L1 data cache** — direct-mapped, write-through, write-allocate. Parameterizable size and line size.
+- **L1 data cache** — direct-mapped, write-through, write-around (a store miss goes straight to the write buffer under byte enables; only a store that finds a same-line fill already in flight allocates). Parameterizable size and line size.
 - **MSHRs** — allow multiple outstanding cache misses (non-blocking cache).
 - **Address coalescing** — LD/ST instructions from a single warp may access multiple addresses; the coalescing unit merges requests to the same cache line.
 - **`SFU`/`TLOOKUP`** bypass the data cache entirely (dedicated table BRAM).

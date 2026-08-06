@@ -20,7 +20,6 @@ constexpr uint32_t CACHE_SIZE = 4096;
 constexpr uint32_t LINE_SIZE = 128;
 constexpr uint32_t NUM_MSHRS = 4;
 constexpr uint32_t WB_DEPTH = 4;
-constexpr uint32_t MAX_OUTSTANDING_WRITES = 32;
 constexpr uint32_t NUM_WARPS = 4;
 constexpr uint32_t MEM_LATENCY = 10;
 constexpr uint32_t FULL_MASK = 0xFFFFFFFFu;
@@ -35,7 +34,7 @@ struct MergeFixture {
     // lockstep with mem_if's commit.
     RegFifo<MemoryResponse> mem_responses;
     RegFifo<MemoryResponse> mem_write_acks;
-    L1Cache cache{CACHE_SIZE, LINE_SIZE, NUM_MSHRS, WB_DEPTH, MAX_OUTSTANDING_WRITES,
+    L1Cache cache{CACHE_SIZE, LINE_SIZE, NUM_MSHRS, WB_DEPTH,
                   mem_if, gather_file, stats};
 
     MergeFixture() {
@@ -93,6 +92,18 @@ struct MergeFixture {
     }
 };
 
+// Spec §5.3: a store miss either writes around or chains as a secondary, so a
+// store never owns an external fetch and every chain primary in the file is a
+// load. Scans the committed MSHR file.
+bool all_primaries_are_loads(const L1Cache& cache) {
+    const MSHRFile& file = cache.mshrs();
+    for (uint32_t i = 0; i < file.num_entries(); ++i) {
+        const MSHREntry& e = file.current_at(i);
+        if (e.valid && !e.is_secondary && e.is_store) return false;
+    }
+    return true;
+}
+
 std::array<uint32_t, WARP_SIZE> make_results(uint32_t base = 0) {
     std::array<uint32_t, WARP_SIZE> r{};
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
@@ -104,132 +115,153 @@ std::array<uint32_t, WARP_SIZE> make_results(uint32_t base = 0) {
 } // namespace
 
 // ----------------------------------------------------------------------------
-// Case 1: RAW across outstanding store miss -- spec §5.3.1, §5.4
+// Case 1: a store that finds a same-line fill in flight chains instead of
+// writing around, and pushes its write-through at drain -- spec §5.3.1, §5.4.
+//
+// The chain guard is mandatory, not an optimization: writing around an
+// in-flight fill would let the fill install a copy of the line that external
+// memory produced before the store, leaving the resident line stale.
 // ----------------------------------------------------------------------------
-TEST_CASE("MSHR merging: load secondary behind store-miss primary serializes (RAW)",
+TEST_CASE("MSHR merging: a store onto an in-flight fill chains and writes through at drain",
           "[cache][mshr][merging]") {
     MergeFixture f;
     auto results = make_results(7000);
 
-    // Store miss to line L=0: allocates a primary, submits exactly one read.
-    REQUIRE(f.cache.process_store(/*line_addr=*/0, /*warp=*/0, 1, 0, 0));
-    REQUIRE(f.stats.store_misses == 1);
+    // Load miss to line L=0: allocates the primary and submits exactly one
+    // read. Only a load can start a chain (spec §5.3: chain primaries are
+    // always loads).
+    f.claim(/*warp=*/0, /*dest_reg=*/5);
+    REQUIRE(f.cache.process_load(/*addr=*/0, /*warp=*/0, FULL_MASK, results, 1, 0, 0));
+    REQUIRE(f.stats.load_misses == 1);
     REQUIRE(f.stats.external_memory_reads == 1);
     // Commit so the primary MSHR lands in current_entries_: the secondary's
     // find_chain_tail and active_mshr_count() both scan committed state.
     f.cache.commit();
     REQUIRE(f.cache.active_mshr_count() == 1);
+    REQUIRE(all_primaries_are_loads(f.cache));
 
-    // Load to the same line before the fill: allocates as secondary.
-    f.claim(/*warp=*/0, /*dest_reg=*/5);
-    REQUIRE(f.cache.process_load(/*addr=*/0, /*warp=*/0, FULL_MASK, results, 2, 0, 0));
+    // Store to the same line before the fill: chains as a secondary, does NOT
+    // write around, and enqueues nothing yet -- the merge happens at drain.
+    REQUIRE(f.cache.process_store(/*line_addr=*/0, /*warp=*/1, 2, 0, 0));
     f.cache.commit();
     REQUIRE(f.cache.active_mshr_count() == 2);
+    REQUIRE(f.cache.secondary_mshr_count() == 1);
+    REQUIRE(all_primaries_are_loads(f.cache));   // the store is not a primary
     REQUIRE(f.stats.external_memory_reads == 1); // no second external read
-    REQUIRE(f.stats.mshr_merged_loads == 1);
-    REQUIRE(f.stats.load_misses == 1);
-    f.cache.commit(); // observe REGISTERED scratch state
+    REQUIRE(f.stats.mshr_merged_stores == 1);
+    REQUIRE(f.stats.write_around_store_misses == 0);
+    REQUIRE(f.cache.write_buffer_size() == 0);
     REQUIRE(f.cache.current_last_miss_event().valid);
     REQUIRE(f.cache.current_last_miss_event().merged_secondary);
+    REQUIRE(f.cache.current_last_miss_event().is_store);
 
-    // Deliver the fill: primary retires, tag installed and pinned.
+    // Deliver the fill: the load primary retires, tag installed and pinned.
     f.tick_mem(MEM_LATENCY);
-    f.cache.evaluate(); // handle_responses retires the store primary
-    f.cache.commit();
-    REQUIRE(f.cache.current_last_fill_event().valid);
-    REQUIRE(f.cache.current_last_fill_event().is_store == true);
-    REQUIRE(f.cache.current_last_fill_event().chain_length_at_fill == 2);
-    // The primary's MSHR free lands in
-    // next_entries_, so within the fill cycle drain_secondary_chain_head
-    // still sees the primary valid in current_entries_ and treats the
-    // secondary as non-head. The secondary therefore drains the FOLLOWING
-    // cycle, once the primary's free has been committed.
-    f.cache.evaluate(); // drain_secondary_chain_head drains the load secondary
+    f.cache.evaluate(); // handle_responses retires the load primary
     f.cache.commit();
     f.gather_file.commit();
+    REQUIRE(f.cache.current_last_fill_event().valid);
+    REQUIRE_FALSE(f.cache.current_last_fill_event().is_store);
+    REQUIRE(f.cache.current_last_fill_event().chain_length_at_fill == 2);
     REQUIRE(f.gather_file.current_has_result());
-    REQUIRE(f.stats.secondary_drain_cycles == 1);
-    // After both retired, MSHR count is 0 and pin is cleared.
-    REQUIRE(f.cache.active_mshr_count() == 0);
+    // The primary's MSHR free lands in next_entries_, so within the fill
+    // cycle drain_secondary_chain_head still sees the primary valid in
+    // current_entries_ and treats the secondary as non-head. The secondary
+    // therefore drains the FOLLOWING cycle.
+    REQUIRE(f.cache.write_buffer_size() == 0);
 
-    // Consume writeback, then a subsequent load should HIT (pin is clear).
     WritebackEntry wb = f.gather_file.consume_result();
     REQUIRE(wb.dest_reg == 5);
     REQUIRE(wb.values[0] == 7000);
     f.end_cycle();
 
+    f.cache.evaluate(); // drain_secondary_chain_head drains the store secondary
+    f.cache.commit();
+    REQUIRE(f.stats.secondary_drain_cycles == 1);
+    // The drain is where the store's write-through is enqueued.
+    REQUIRE(f.cache.write_buffer_size() == 1);
+    // After both retired, MSHR count is 0 and the chain pin is cleared.
+    REQUIRE(f.cache.active_mshr_count() == 0);
+    REQUIRE(f.cache.pinned_line_count() == 0);
+
+    // The line is resident, so a subsequent load hits.
     f.claim(0, 6);
     auto r2 = make_results(9000);
     REQUIRE(f.cache.process_load(0, 0, FULL_MASK, r2, 3, 0, 0));
-    REQUIRE(f.stats.load_hits == 1); // pin cleared, hit proceeds
+    REQUIRE(f.stats.load_hits == 1);
 }
 
 // ----------------------------------------------------------------------------
-// Case 2: FIFO chain of three (store A -> load B -> store C) same line/warp.
+// Case 2: FIFO chain of three (load A -> store B -> load C) same line/warp.
 // ----------------------------------------------------------------------------
-TEST_CASE("MSHR merging: FIFO chain store-load-store drains in program order",
+TEST_CASE("MSHR merging: FIFO chain load-store-load drains in program order",
           "[cache][mshr][merging]") {
     MergeFixture f;
     auto results = make_results(1234);
 
-    // Store A (primary). commit between chain accesses so each later
+    // Load A (primary). commit between chain accesses so each later
     // allocation's find_chain_tail scans the committed current_entries_.
-    REQUIRE(f.cache.process_store(0, 0, 1, 0, 0));
-    f.cache.commit();
-    // Load B (secondary).
     f.claim(0, 3);
-    REQUIRE(f.cache.process_load(0, 0, FULL_MASK, results, 2, 0, 0));
+    REQUIRE(f.cache.process_load(0, 0, FULL_MASK, results, 1, 0, 0));
     f.cache.commit();
-    // Store C (secondary).
-    REQUIRE(f.cache.process_store(0, 0, 3, 0, 0));
+    // Store B (secondary).
+    REQUIRE(f.cache.process_store(0, 1, 2, 0, 0));
+    f.cache.commit();
+    // Load C (secondary), on a second warp so it owns its own gather buffer.
+    f.claim(2, 4);
+    REQUIRE(f.cache.process_load(0, 2, FULL_MASK, results, 3, 0, 0));
     f.cache.commit();
 
     REQUIRE(f.stats.external_memory_reads == 1);
     REQUIRE(f.stats.mshr_merged_loads == 1);
     REQUIRE(f.stats.mshr_merged_stores == 1);
+    REQUIRE(f.stats.write_around_store_misses == 0);
     REQUIRE(f.cache.active_mshr_count() == 3);
 
     // Deliver fill.
     f.tick_mem(MEM_LATENCY);
 
-    // Cycle N: primary store fill retires, pushes to write buffer, pin set.
-    size_t wb_before = f.cache.write_buffer_size();
-    f.cache.evaluate();
-    f.cache.commit();
-    REQUIRE(f.cache.current_last_fill_event().is_store);
-    REQUIRE(f.cache.current_last_fill_event().chain_length_at_fill == 3);
-    // Store primary pushes one wb entry.
-    REQUIRE(f.cache.write_buffer_size() == wb_before + 1);
-
-    // Cycle N+1: drain_secondary_chain_head
-    // treats B as the chain head only once the primary A's free is committed,
-    // so the load secondary B drains the cycle AFTER the primary fill.
+    // Cycle N: the load primary's fill retires, extracts into warp 0's gather
+    // buffer, installs the tag and sets the chain pin. A load primary queues
+    // no write-through.
     f.cache.evaluate();
     f.cache.commit();
     f.gather_file.commit();
-    REQUIRE(f.gather_file.current_has_result());
-    REQUIRE(f.stats.secondary_drain_cycles == 1);
-    // Chain still has store C waiting, so pin remains.
-    REQUIRE(f.cache.active_mshr_count() == 1);
-
-    // Consume writeback for B (dest_reg 3).
-    WritebackEntry wbB = f.gather_file.consume_result();
-    REQUIRE(wbB.dest_reg == 3);
+    REQUIRE_FALSE(f.cache.current_last_fill_event().is_store);
+    REQUIRE(f.cache.current_last_fill_event().chain_length_at_fill == 3);
+    REQUIRE(f.cache.write_buffer_size() == 0);
+    WritebackEntry wbA = f.gather_file.consume_result();
+    REQUIRE(wbA.dest_reg == 3);
     f.end_cycle();
 
-    // Cycle N+2: drain store C — head only after B's free committed. The
-    // drain frees C's MSHR into next_entries_; commit before
-    // active_mshr_count() reads current_entries_.
+    // Cycle N+1: drain_secondary_chain_head treats B as the chain head only
+    // once the primary A's free is committed, so store secondary B drains the
+    // cycle AFTER the primary fill -- and its write-through lands there.
     f.cache.evaluate();
     f.cache.commit();
+    f.gather_file.commit();
+    REQUIRE(f.stats.secondary_drain_cycles == 1);
+    REQUIRE(f.cache.write_buffer_size() == 1);
+    // The store merged before the load behind it extracts (spec §5.4).
+    REQUIRE_FALSE(f.gather_file.current_has_result());
+    // Chain still has load C waiting, so the pin remains.
+    REQUIRE(f.cache.active_mshr_count() == 1);
+    REQUIRE(f.cache.pinned_line_count() == 1);
+
+    // Cycle N+2: drain load C — head only after B's free committed. The drain
+    // frees C's MSHR into next_entries_; commit before active_mshr_count()
+    // reads current_entries_.
+    f.cache.evaluate();
+    f.cache.commit();
+    f.gather_file.commit();
     REQUIRE(f.stats.secondary_drain_cycles == 2);
     REQUIRE(f.cache.active_mshr_count() == 0);
-    f.gather_file.commit();
+    REQUIRE(f.gather_file.current_has_result());
+    WritebackEntry wbC = f.gather_file.consume_result();
+    REQUIRE(wbC.dest_reg == 4);
+    f.end_cycle();
 
-    // Write-ack pinning: store A's fill and store C's drain each
-    // queued a write-through for line 0, so set 0 stays write-ack-pinned
-    // even after the chain pin clears. Drain those write-throughs and let
-    // their write acks be consumed so the pin fully releases.
+    // Drain store B's write-through so the cache goes idle.
     for (uint32_t i = 0; i < 200 && !f.cache.is_idle(); ++i) {
         f.cache.evaluate();
         f.mem_if.evaluate();
@@ -240,10 +272,12 @@ TEST_CASE("MSHR merging: FIFO chain store-load-store drains in program order",
     }
     REQUIRE(f.cache.is_idle());
 
-    // Both pins now clear: a miss to a different tag mapping to set 0 must
-    // not see a LINE_PINNED stall.
-    uint32_t conflict_line = NUM_SETS; // different tag, same set 0
-    REQUIRE(f.cache.process_store(conflict_line, 0, 10, 0, 0));
+    // The chain pin cleared with the last secondary: a miss to a different tag
+    // mapping to set 0 must not see a LINE_PINNED stall.
+    const uint32_t conflict_line = NUM_SETS; // different tag, same set 0
+    f.claim(3, 7);
+    REQUIRE(f.cache.process_load(conflict_line * LINE_SIZE, 3, FULL_MASK, results,
+                                 10, 0, 0));
     f.cache.commit();
     REQUIRE(f.cache.next_stall_reason() != CacheStallReason::LINE_PINNED);
 }
@@ -362,7 +396,7 @@ TEST_CASE("MSHR merging: different-tag miss into pinned set stalls LINE_PINNED",
 // Case 5: In-flight primary fill vs. pinned line on same set.
 //         Regression test: complete_fill must DEFER.
 // ----------------------------------------------------------------------------
-TEST_CASE("MSHR merging: store-fill defers when target set pinned by other line",
+TEST_CASE("MSHR merging: a fill defers when its target set is pinned by another line",
           "[cache][mshr][merging][pinning][regression]") {
     MergeFixture f;
     auto r = make_results(5000);
@@ -472,33 +506,38 @@ TEST_CASE("MSHR merging: secondary-store drain stalls on write-buffer full",
     (void)f.gather_file.consume_result();
     f.end_cycle();
 
-    // Fill write buffer to WB_DEPTH-1 with hit stores (leave one slot free so
-    // the primary store-miss fill will succeed but its secondary cannot).
+    // Saturate the write buffer with hit stores. A load primary's fill queues
+    // no write-through of its own (spec §5.3.1 *Load miss fill path*), so the
+    // buffer must already be full for the secondary's drain to be refused.
     // Single enqueue port per cycle: commit between stores so each staged
     // write-through enqueue lands before the next store.
-    for (uint32_t i = 0; i < WB_DEPTH - 1; ++i) {
+    for (uint32_t i = 0; i < WB_DEPTH; ++i) {
         REQUIRE(f.cache.process_store(0, 0, 2 + i, 0, 0));
         f.cache.commit();
     }
-    REQUIRE(f.cache.write_buffer_size() == WB_DEPTH - 1);
+    REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
 
-    // Primary store miss to a new line (set 1). commit between primary and
+    // Load-miss primary on a new line (set 1). commit between primary and
     // secondary so the secondary's find_chain_tail sees the committed primary.
-    REQUIRE(f.cache.process_store(1, 0, 20, 0, 0));
+    f.claim(1, /*dest_reg=*/9);
+    REQUIRE(f.cache.process_load(1 * LINE_SIZE, 1, FULL_MASK, r, 20, 0, 0));
     f.cache.commit();
-    // Secondary store to same new line -> becomes secondary.
+    // Store to the same new line -> chains as a secondary rather than writing
+    // around, so it cannot be refused on write-buffer depth at allocation.
     REQUIRE(f.cache.process_store(1, 0, 21, 0, 0));
     f.cache.commit();
     REQUIRE(f.stats.mshr_merged_stores == 1);
+    REQUIRE(f.stats.write_around_store_misses == 0);
 
     f.tick_mem(MEM_LATENCY);
-    // Cycle: primary retires -> pushes to WB (now full), pin set. Secondary
+    // Cycle: primary retires -> installs the line and sets the pin. Secondary
     // wants to drain but WB is full -> stalls, pin remains.
     f.cache.evaluate();
-    f.cache.commit();   // apply the fill's staged WB push + MSHR free
+    f.cache.commit();   // apply the fill's staged MSHR free
     f.commit_mem_fifos(); // apply stage_response_pop on the consumed fill
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
     REQUIRE(f.cache.active_mshr_count() == 1); // secondary still there
+    REQUIRE(f.cache.pinned_line_count() == 1); // a stalled drain keeps the pin
     auto drains_before = f.stats.secondary_drain_cycles;
 
     f.gather_file.commit();
@@ -508,6 +547,7 @@ TEST_CASE("MSHR merging: secondary-store drain stalls on write-buffer full",
     f.commit_mem_fifos();
     REQUIRE(f.stats.secondary_drain_cycles == drains_before);
     REQUIRE(f.cache.active_mshr_count() == 1);
+    REQUIRE(f.cache.pinned_line_count() == 1);
     f.gather_file.commit();
 
     // Drain one WB entry. drain_write_buffer() only STAGES the pop; commit
@@ -519,13 +559,15 @@ TEST_CASE("MSHR merging: secondary-store drain stalls on write-buffer full",
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH - 1);
 
     // Next evaluate: secondary drains. commit applies its staged WB push and
-    // MSHR free before they are observed.
+    // MSHR free before they are observed. The pin clears with it — this was
+    // the last secondary in the chain.
     f.cache.evaluate();
     f.cache.commit();
     f.commit_mem_fifos();
     REQUIRE(f.stats.secondary_drain_cycles == drains_before + 1);
     REQUIRE(f.cache.active_mshr_count() == 0);
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
+    REQUIRE(f.cache.pinned_line_count() == 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -757,46 +799,75 @@ TEST_CASE("MSHR merging: primary and secondary loads produce distinct writebacks
 }
 
 // ----------------------------------------------------------------------------
-// Case 11: Same-warp RAW timing -- the secondary load's writeback must not be
-//          observable before the primary's external fill completes, even
-//          though the functional model already has the value in `results` at
-//          issue time. This probes the property that an in-order, same-warp
-//          store-then-load to the same line incurs the full miss latency of
-//          the primary, rather than being shortcut by the pre-populated
-//          functional result leaking into the gather buffer early.
+// Case 11: Same-warp store->load RAW timing under write-around -- spec §5.3.2,
+//          §5.4. The store is written around, so nothing about the load is
+//          covered by MSHR merging: the read-ordering screen holds the load off
+//          the port for as long as the write sits in the buffer, and the load
+//          then pays the full external fill latency.
+//
+//          The writeback must not be observable on any cycle before the fill
+//          lands, even though the functional model already holds the value in
+//          `results` at issue time. Every intermediate cycle is checked, so a
+//          screen that let the read through early, or a fill path that
+//          published the pre-populated value early, both fail here.
 // ----------------------------------------------------------------------------
-TEST_CASE("MSHR merging: same-warp RAW load timing respects primary fill latency",
+TEST_CASE("MSHR merging: a written-around store holds a same-line load, which then "
+          "pays the full fill latency",
           "[cache][mshr][merging][timing][raw]") {
     MergeFixture f;
     auto load_results = make_results(5000);
 
-    // Cycle 0: store miss (primary) and subsequent load (secondary), same warp.
-    // commit between so the primary is committed for the secondary's
-    // find_chain_tail and for active_mshr_count() reads.
+    // Cycle 0: the store misses and is written around -- no MSHR, no fetch,
+    // nothing installed. Its bytes are queued in the write buffer.
     REQUIRE(f.cache.process_store(/*line_addr=*/0, /*warp=*/0, /*issue_cycle=*/1, 0, 0));
     f.cache.commit();
-    REQUIRE(f.cache.active_mshr_count() == 1);
-    REQUIRE(f.stats.external_memory_reads == 1);
+    REQUIRE(f.stats.write_around_store_misses == 1);
+    REQUIRE(f.cache.active_mshr_count() == 0);
+    REQUIRE(f.stats.external_memory_reads == 0);
+    REQUIRE(f.cache.write_buffer_size() == 1);
 
+    // The same-line load is ineligible for the whole time that write is
+    // queued. Hold it several cycles: no MSHR, no external read, no miss
+    // counted, no writeback -- and one screen-hold cycle charged per cycle.
+    constexpr uint32_t kHoldCycles = 3;
     f.claim(/*warp=*/0, /*dest_reg=*/7);
-    REQUIRE(f.cache.process_load(/*addr=*/0, /*warp=*/0, FULL_MASK, load_results,
-                                 /*issue_cycle=*/2, 0, 0));
+    for (uint32_t k = 0; k < kHoldCycles; ++k) {
+        f.cache.evaluate();
+        REQUIRE_FALSE(f.cache.process_load(/*addr=*/0, /*warp=*/0, FULL_MASK,
+                                           load_results, /*issue_cycle=*/2 + k, 0, 0));
+        REQUIRE(f.stats.read_screen_hold_cycles == k + 1);
+        REQUIRE(f.stats.external_memory_reads == 0);
+        REQUIRE(f.stats.load_misses == 0);
+        REQUIRE(f.cache.active_mshr_count() == 0);
+        f.gather_file.commit();
+        REQUIRE_FALSE(f.gather_file.current_has_result());
+        f.end_cycle();
+    }
+
+    // Drain the write. Only once the entry has left the committed buffer does
+    // the read become eligible, which puts the write a whole cycle ahead of it
+    // at the port (spec §5.3.2).
+    f.cache.drain_write_buffer();
     f.cache.commit();
-    REQUIRE(f.stats.mshr_merged_loads == 1);
-    REQUIRE(f.stats.external_memory_reads == 1); // no second external fetch
-    REQUIRE(f.cache.active_mshr_count() == 2);
-    f.gather_file.commit();
-    REQUIRE_FALSE(f.gather_file.current_has_result());
-    // Flip the staged store-miss read into mem_if's current_read_request_
-    // so the per-cycle evaluate loop below drains it into in_flight_ on the
-    // first iteration.
+    f.commit_mem_fifos();
+    REQUIRE(f.cache.write_buffer_size() == 0);
+
+    f.cache.evaluate();
+    REQUIRE(f.cache.process_load(/*addr=*/0, /*warp=*/0, FULL_MASK, load_results,
+                                 /*issue_cycle=*/20, 0, 0));
+    REQUIRE(f.stats.load_misses == 1);
+    REQUIRE(f.stats.external_memory_reads == 1);
+    REQUIRE(f.stats.read_screen_hold_cycles == kHoldCycles);  // no further holds
+    f.cache.commit();
+    REQUIRE(f.cache.active_mshr_count() == 1);
+    // Flip the staged read into mem_if's current_read_request_ so the
+    // per-cycle evaluate loop below drains it into in_flight_ on the first
+    // iteration.
     f.mem_if.commit();
     f.commit_mem_fifos();
 
-    // Cycles 1 .. MEM_LATENCY-1: fill still in flight. Secondary must not
-    // drain, no writeback must appear, tag must not become pinned, and no
-    // fill event must be observed. If the functional value leaked through
-    // the gather buffer early, one of these would fail.
+    // Cycles 1 .. MEM_LATENCY-1: the fill is still in flight. No fill event,
+    // no writeback, the MSHR stays allocated.
     for (uint32_t k = 1; k < MEM_LATENCY; ++k) {
         f.mem_if.evaluate();
         // Commit the cross-stage response FIFO between mem_if.evaluate's
@@ -808,31 +879,21 @@ TEST_CASE("MSHR merging: same-warp RAW load timing respects primary fill latency
         f.cache.evaluate();
         REQUIRE_FALSE(f.cache.current_last_fill_event().valid);
         f.gather_file.commit();
-    REQUIRE_FALSE(f.gather_file.current_has_result());
-        REQUIRE(f.cache.active_mshr_count() == 2);
-        REQUIRE(f.stats.secondary_drain_cycles == 0);
+        REQUIRE_FALSE(f.gather_file.current_has_result());
+        REQUIRE(f.cache.active_mshr_count() == 1);
+        f.mem_if.commit();
         f.end_cycle();
     }
 
-    // Cycle MEM_LATENCY: fill response now ready. One cache.evaluate() retires
-    // the store primary (WB push) and drains the load secondary in the same
-    // call (store fill does not claim the gather-extract port). The writeback
-    // appears this cycle -- not before.
+    // Cycle MEM_LATENCY: the fill lands and its extraction publishes the
+    // writeback -- this cycle, not before.
     f.mem_if.evaluate();
     f.commit_mem_fifos();
     f.cache.evaluate();
     f.cache.commit();
     f.commit_mem_fifos();
     REQUIRE(f.cache.current_last_fill_event().valid);
-    REQUIRE(f.cache.current_last_fill_event().is_store);
-    REQUIRE(f.cache.current_last_fill_event().chain_length_at_fill == 2);
-
-    // The store primary's MSHR free lands in
-    // next_entries_, so the load secondary is treated as the chain head and
-    // drains only the FOLLOWING cycle, once the free is committed.
-    f.cache.evaluate();
-    f.cache.commit();
-    REQUIRE(f.stats.secondary_drain_cycles == 1);
+    REQUIRE_FALSE(f.cache.current_last_fill_event().is_store);
     REQUIRE(f.cache.active_mshr_count() == 0);
 
     f.gather_file.commit();
@@ -994,17 +1055,19 @@ TEST_CASE("MSHR merging: secondary-store drain WB-full stall unblocks via natura
     (void)f.gather_file.consume_result();
     f.end_cycle();
 
-    // Fill write buffer to WB_DEPTH-1 with hit stores. Single enqueue port
-    // per cycle: commit between stores so each staged enqueue lands.
-    for (uint32_t i = 0; i < WB_DEPTH - 1; ++i) {
+    // Saturate the write buffer with hit stores. Single enqueue port per
+    // cycle: commit between stores so each staged enqueue lands.
+    for (uint32_t i = 0; i < WB_DEPTH; ++i) {
         REQUIRE(f.cache.process_store(0, 0, 2 + i, 0, 0));
         f.cache.commit();
     }
-    REQUIRE(f.cache.write_buffer_size() == WB_DEPTH - 1);
+    REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
 
-    // Primary store miss to a new line on set 1 + secondary store to it.
+    // Load-miss primary on a new line on set 1 + a same-line store, which
+    // chains as a secondary rather than writing around (spec §5.3).
     // commit between so the secondary's find_chain_tail sees the primary.
-    REQUIRE(f.cache.process_store(1, 0, 20, 0, 0));
+    f.claim(1, /*dest_reg=*/9);
+    REQUIRE(f.cache.process_load(1 * LINE_SIZE, 1, FULL_MASK, r, 20, 0, 0));
     f.cache.commit();
     REQUIRE(f.cache.process_store(1, 0, 21, 0, 0));
     f.cache.commit();
@@ -1012,9 +1075,10 @@ TEST_CASE("MSHR merging: secondary-store drain WB-full stall unblocks via natura
 
     f.tick_mem(MEM_LATENCY);
 
-    // Cycle: primary retires -> WB now full; secondary stalls, pin remains.
+    // Cycle: primary retires -> the line installs and pins; the secondary
+    // stalls on the full write buffer and the pin remains.
     f.cache.evaluate();
-    f.cache.commit();   // apply the fill's staged WB push + MSHR free
+    f.cache.commit();   // apply the fill's staged MSHR free
     f.commit_mem_fifos(); // apply cache's stage_response_pop on the consumed fill
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
     REQUIRE(f.cache.active_mshr_count() == 1);

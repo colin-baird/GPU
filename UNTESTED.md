@@ -266,3 +266,12 @@ Changes that passed regression but have not yet received targeted test coverage.
   `rtl_replay_tensor_array_*` scenarios and both `rtl_lockstep_tensor_array_*`
   arms now confirm the same end to end over the workload corpus.
 - **Test priority:** high (the cluster refit is the gate; the harness realignment follows it)
+
+
+### RTL L1 write-ack apparatus — superseded architecture pending removal (tern Part B′)
+
+- **Date:** 2026-08-06
+- **Commit:** (this change)
+- **What changed:** the write-around adoption (*neatly-detouring-dunlin*) deleted the write-ack pin, `max_outstanding_writes`, and the ack-pairing accounting from the spec (§5.3.1/§5.3.2/§5.3.3) and the simulator. The RTL tree deliberately still implements the superseded architecture: `rtl/core/l1_pin_file.sv`'s write half (the 256-bit wpin vector, the 32-deep in-order outstanding-set FIFO, match-on-ack), `rtl/core/lsu_pkg.sv`'s `MAX_OUTSTANDING_WRITES`, and `rtl/core/lsu_mem_if.sv`'s write-ack queue and issued-write-address queue. Their headers cite spec text and sim mirrors that no longer exist.
+- **Why untested / why retained:** removal is scoped as `thinly-streaming-tern` Part B′ (which also adds the read-ordering screen, the compose-only SCATTER variant, and per-beat masked bursts) and lands against its own refit series (P17/P18/P20). The units' smoke TBs remain green — the RTL is self-consistent, just no longer what the spec describes — so no gate will surface this; this entry is the tracker.
+- **Test priority:** high (Part B′ is the next RTL work item; its settle pass rebuilds the affected collateral)

@@ -72,7 +72,6 @@ namespace {
 constexpr uint32_t LINE_SIZE = 128;
 constexpr uint32_t CACHE_SIZE = 4096;
 constexpr uint32_t WB_DEPTH = 8;
-constexpr uint32_t MAX_OUTSTANDING_WRITES = 64;
 constexpr uint32_t NUM_WARPS = 4;
 constexpr uint32_t MEM_LATENCY = 17;  // spec default — the value the reference uses
 
@@ -138,7 +137,7 @@ struct MemFix {
 
     explicit MemFix(uint32_t num_mshrs)
         : mem_if(MEM_LATENCY, stats),
-          cache(CACHE_SIZE, LINE_SIZE, num_mshrs, WB_DEPTH, MAX_OUTSTANDING_WRITES,
+          cache(CACHE_SIZE, LINE_SIZE, num_mshrs, WB_DEPTH,
                 mem_if, gather_file, stats),
           coal(ldst, cache, gather_file, LINE_SIZE, stats) {
         ldst.set_addr_gen_fifo(&addr_gen_fifo);

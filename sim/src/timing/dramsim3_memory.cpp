@@ -21,7 +21,8 @@ DRAMSim3Memory::DRAMSim3Memory(const SimConfig& cfg, Stats& stats)
                               cfg.dramsim3_bytes_per_burst)),
       read_response_queue_capacity_(cfg.num_mshrs +
                                     cfg.copy_engine_max_inflight),
-      write_ack_queue_capacity_(cfg.max_outstanding_writes +
+      write_ack_queue_capacity_(cfg.write_buffer_depth +
+                                cfg.dramsim3_write_commit_latency_tck +
                                 (cfg.cache_line_size_bytes /
                                  cfg.dramsim3_bytes_per_burst)),
       write_commit_latency_tck_(cfg.dramsim3_write_commit_latency_tck),
@@ -121,7 +122,13 @@ bool DRAMSim3Memory::submit_read(uint32_t line_addr, uint32_t mshr_id) {
     // cycle-identical to a wrapper driving the bus as the command arrives.
     // Otherwise queue; the sequencer issues it on the next free cycle
     // (reads strictly over writes, never preempting a burst in progress).
+    // A read whose line still has an outstanding write is never posted, free
+    // port or not: the external port executes overlapping-address transactions
+    // in the order it receives them (§5.6.1), so presenting the read first
+    // would break the ordering the architecture leans on in §5.4. It queues
+    // instead and the sequencer releases it once the write retires.
     if (!next_port_claimed_.value() &&
+        !write_outstanding_to_line(line_addr) &&
         pending_read_cmds_.current_size() + pending_read_cmds_.pushes_staged() == 0) {
         issue_read_chunks(line_addr, mshr_id);
         next_port_claimed_.drive(true);
@@ -141,6 +148,22 @@ void DRAMSim3Memory::stage_chunk(uint32_t line_addr, uint32_t chunk_idx,
     chunk.mshr_id = mshr_id;
     chunk.is_write = is_write;
     if (request_fifo_) request_fifo_->stage_push(chunk);
+}
+
+bool DRAMSim3Memory::write_outstanding_to_line(uint32_t line_addr) const {
+    // Committed reads of both write-ack FIFOs. A write submitted earlier this
+    // same fabric cycle is not yet visible here, and does not need to be: the
+    // cache's read-ordering screen (spec §5.3.2) holds a read of a line while
+    // that line sits in the write buffer, and the write leaves the buffer no
+    // earlier than the cycle its request is staged — so a read and an
+    // overlapping write can never reach the request slots on one cycle.
+    for (const uint32_t queued : unscheduled_write_acks_.current()) {
+        if (queued == line_addr) return true;
+    }
+    for (const auto& pending : pending_write_acks_.current()) {
+        if (pending.line_addr == line_addr) return true;
+    }
+    return false;
 }
 
 void DRAMSim3Memory::issue_read_chunks(uint32_t line_addr, uint32_t mshr_id) {
@@ -183,14 +206,16 @@ bool DRAMSim3Memory::submit_write(uint32_t line_addr) {
     write_chunks_outstanding_.next_mut() += chunks_per_line_;
     stats_.external_memory_writes++;
     // Register exactly one synthetic write ack for this write-through — 1:1
-    // with the cache's outstanding-write counter, with no same-line folding.
+    // with submit_write, with no same-line folding: two write-throughs of one
+    // line are two independent outstanding writes.
     // The ack's release timer does NOT start here: spec §5.6 releases the
     // ack write_commit_latency_tck_ DRAM cycles after the write is ISSUED
     // to DRAM, and under WillAcceptTransaction backpressure (or a request-
     // FIFO backlog deeper than the commit latency) issuance can lag this
     // submit by arbitrarily many cycles — a submit-anchored timer would
-    // release the cache's write-through pin before the write existed in
-    // DRAM. The entry therefore waits, unstamped, in submit order; the
+    // report the write durable, and release the same-address read hold,
+    // before it existed in DRAM. The entry therefore waits, unstamped, in
+    // submit order; the
     // DRAM half stamps its release tick when the line's last chunk is
     // accepted by AddTransaction (see evaluate_dram). stage_push commits at
     // the fabric-cycle boundary — the entry becomes visible to the DRAM
@@ -230,7 +255,10 @@ void DRAMSim3Memory::advance_fabric_port() {
     // Outbound-port sequencer, one action per fabric cycle. Priority:
     // continue an in-progress write burst (a burst is never preempted),
     // else issue a queued read command (reads strictly over writes,
-    // §5.6 wrapper-face arbitration), else start a queued write burst.
+    // §5.6 wrapper-face arbitration) unless the same-address ordering hold
+    // blocks it, else start a queued write burst — which is also how a held
+    // read makes progress, since the write it waits on is the one that then
+    // takes the port.
     // Runs before the request-slot drain so a same-cycle new submit sees
     // the port already claimed and queues behind.
     next_port_claimed_.reset();
@@ -246,10 +274,19 @@ void DRAMSim3Memory::advance_fabric_port() {
     }
     if (!pending_read_cmds_.current_empty()) {
         const ReadCmd& cmd = pending_read_cmds_.current_front();
-        issue_read_chunks(cmd.line_addr, cmd.mshr_id);
-        pending_read_cmds_.stage_pop();
-        next_port_claimed_.drive(true);
-        return;
+        // Same-address ordering hold (§5.6.1). The read command queue is
+        // in-order, so a held head holds the reads behind it too — the simple
+        // hardware shape. Holding here (rather than at the DRAM-side issue
+        // gate) is what keeps the request FIFO free of an inversion: the
+        // blocking write's chunks are never stuck behind the read they block.
+        if (write_outstanding_to_line(cmd.line_addr)) {
+            stats_.external_read_order_hold_cycles++;
+        } else {
+            issue_read_chunks(cmd.line_addr, cmd.mshr_id);
+            pending_read_cmds_.stage_pop();
+            next_port_claimed_.drive(true);
+            return;
+        }
     }
     if (!pending_write_cmds_.current_empty()) {
         start_write_burst(pending_write_cmds_.current_front());

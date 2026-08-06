@@ -37,7 +37,6 @@ struct MemoryBoundaryTraceConfig {
     uint32_t num_mshrs = 0;
     uint32_t copy_engine_max_inflight = 0;
     uint32_t write_buffer_depth = 0;
-    uint32_t max_outstanding_writes = 0;
     uint32_t cache_line_size_bytes = 0;
     uint32_t external_memory_latency_cycles = 0;
     std::string memory_backend;

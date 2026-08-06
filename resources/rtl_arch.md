@@ -1742,8 +1742,9 @@ Global-memory-path constants (spec §5.3 / §5.3.4 / §5.6 / §5.6.1): the fixed
 geometry, the external-memory transport's read-id space (`NUM_MSHRS` 4 + `COPY_MAX_INFLIGHT` 8 =
 `MAX_READ_IDS` 12, mirroring the sim's `num_mshrs` / `copy_engine_max_inflight` by name), the two
 restated write-path knobs (`WRITE_Q_DEPTH` 4 = the sim's `write_buffer_depth`,
-`MAX_OUTSTANDING_WRITES` 32 = the sim's `max_outstanding_writes`; each carries a header note naming
-the spec paragraph that is the shared source of truth), and the
+`MAX_OUTSTANDING_WRITES` 32 is RTL-only — the architecture no longer defines an outstanding-write
+cap, and the constant persists only until the write-ack ledger's removal; the depth carries a header
+note naming the spec paragraph that is the shared source of truth), and the
 f2h_sdram Avalon attach shape (`AVL_DATA_W` 256, `LINE_BEATS` 4, the port's fixed 11-bit
 `burstcount`). The peer of `tensor_pkg` / `smem_pkg` for the LSU cluster; package-forest rules
 apply as everywhere (no package-to-package references).

@@ -54,9 +54,9 @@ namespace {
 // constants the machine is configured with, rather than from magic numbers.
 
 constexpr uint32_t kLineSize = 128;
+constexpr uint32_t kFullMask = 0xFFFFFFFFu;
 constexpr uint32_t kNumMshrs = 4;
 constexpr uint32_t kWriteBufferDepth = 4;
-constexpr uint32_t kMaxOutstandingWrites = 32;
 constexpr uint32_t kCopyEngineMaxInflight = 8;
 constexpr uint32_t kMemLatency = 17;
 constexpr uint32_t kCacheSize = 32768;
@@ -84,7 +84,6 @@ SimConfig make_fixture_config() {
     config.cache_line_size_bytes = kLineSize;
     config.num_mshrs = kNumMshrs;
     config.write_buffer_depth = kWriteBufferDepth;
-    config.max_outstanding_writes = kMaxOutstandingWrites;
     config.copy_engine_max_inflight = kCopyEngineMaxInflight;
     config.external_memory_latency_cycles = kMemLatency;
     config.memory_backend = "fixed";
@@ -275,7 +274,6 @@ MemoryBoundaryTraceConfig make_writer_config() {
     cfg.num_mshrs = kNumMshrs;
     cfg.copy_engine_max_inflight = kCopyEngineMaxInflight;
     cfg.write_buffer_depth = kWriteBufferDepth;
-    cfg.max_outstanding_writes = kMaxOutstandingWrites;
     cfg.cache_line_size_bytes = kLineSize;
     cfg.external_memory_latency_cycles = kMemLatency;
     cfg.memory_backend = "fixed";
@@ -292,8 +290,8 @@ struct DirectedFixture {
     LoadGatherBufferFile gather_file{4, stats};
     RegFifo<MemoryResponse> mem_responses;
     RegFifo<MemoryResponse> mem_write_acks;
-    L1Cache cache{kCacheSize,   kLineSize, kNumMshrs, kWriteBufferDepth,
-                  kMaxOutstandingWrites, mem_if, gather_file, stats};
+    L1Cache cache{kCacheSize, kLineSize, kNumMshrs, kWriteBufferDepth,
+                  mem_if, gather_file, stats};
     MemoryBoundaryTraceWriter writer;
     uint64_t cycle = 0;
 
@@ -323,6 +321,17 @@ struct DirectedFixture {
         writer.commit_cycle();
     }
     void tick() { tick([] {}); }
+
+    // Claim `warp_id`'s gather buffer, as the coalescing unit does before a
+    // load reaches the cache. The claim is REGISTERED; the commit + evaluate
+    // pair moves it from the staged slot into the buffer so the claim has
+    // taken effect by the time this returns.
+    void claim(uint32_t warp_id) {
+        gather_file.claim(warp_id, /*dest_reg=*/1, /*pc=*/0, /*issue_cycle=*/0,
+                          /*raw_instruction=*/0);
+        gather_file.commit();
+        gather_file.evaluate();
+    }
 };
 
 } // namespace
@@ -338,7 +347,7 @@ TEST_CASE("Memory boundary trace: header and CONFIG echo the machine",
 
     REQUIRE(trace.config_line ==
             "CONFIG num_mshrs=4 copy_engine_max_inflight=8 write_buffer_depth=4"
-            " max_outstanding_writes=32 cache_line_size_bytes=128"
+            " cache_line_size_bytes=128"
             " external_memory_latency_cycles=17 memory_backend=fixed");
     // The ANCHOR names the first captured cycle. The capture opens on the
     // first tick, so a replay walking real time forward from here needs no
@@ -461,15 +470,25 @@ TEST_CASE("Memory boundary trace: a refused miss stages no request",
     std::remove(path.c_str());
     {
         DirectedFixture f(path);
-        // Fill every MSHR with a distinct-line store miss. Each allocation is
-        // one admitted read request.
+        std::array<uint32_t, WARP_SIZE> results{};
+        // Fill every MSHR with a distinct-line load miss, one per warp. Only a
+        // load can own an external fetch (spec sec 5.3.1: a chain primary is
+        // always a load), so a load miss is the only stimulus that admits a
+        // read request. Each allocation is one admitted request.
         for (uint32_t i = 0; i < kNumMshrs; ++i) {
-            f.tick([&] { REQUIRE(f.cache.process_store(100 + i, 0, 1, 0, 0)); });
+            f.claim(i);
+            f.tick([&] {
+                REQUIRE(f.cache.process_load((100 + i) * kLineSize, i, kFullMask,
+                                             results, 1, 0, 0));
+            });
         }
         // The next miss finds no free MSHR and is refused. A refusal is not
         // an admission, so it contributes no record -- the stream stays a
         // record-per-admission stream a replay can drive one-for-one.
-        f.tick([&] { REQUIRE_FALSE(f.cache.process_store(200, 0, 1, 0, 0)); });
+        f.tick([&] {
+            REQUIRE_FALSE(f.cache.process_load(200 * kLineSize, 0, kFullMask,
+                                               results, 1, 0, 0));
+        });
     }
 
     const ParsedTrace trace = parse_trace(slurp(path));
@@ -498,11 +517,12 @@ TEST_CASE("Memory boundary trace: a held drain emits a stall and defers the "
     {
         DirectedFixture f(path);
         f.mem_if.set_stall(true);
-        // A store miss is write-allocate: the read fetches the line, and the
-        // fill pushes the write-through into the write buffer.
+        // A store miss is written around (spec sec 5.3 *Write miss*): it
+        // fetches nothing and pushes its masked bytes straight into the write
+        // buffer.
         f.tick([&] { REQUIRE(f.cache.process_store(kStoreLine, 0, 1, 0, 0)); });
-        // Run past the fill so the write buffer is non-empty and the drain is
-        // held by the asserted backward wire.
+        // Run on so the write buffer is non-empty and the drain is held by the
+        // asserted backward wire.
         for (uint32_t i = 0; i < kMemLatency + 1 + kStallCycles; ++i) f.tick();
         f.mem_if.set_stall(false);
         // Release: the very next drain stages the deferred write request.

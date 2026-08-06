@@ -21,11 +21,11 @@
 //      sweep. Both clients' traffic completes correctly with both in flight.
 //
 //   3. THE ACCEPTED HEAD-OF-LINE COUPLING. A cache fill DEFERRED at the
-//      response-FIFO head (its target set holds a write-ack pin) leaves a
+//      response-FIFO head (its target set holds a chain pin) leaves a
 //      second cache response un-popped, and a copy line queued behind THAT
 //      waits out the deferral window. It is delayed; it is never wedged --
-//      and the unconditional write-ack drain that clears the pin is never
-//      blocked by the copy-range skip (spec sec 5.3.3's deadlock invariant).
+//      and the unconditional write-completion drain is never blocked by the
+//      copy-range skip (spec sec 5.3.3's deadlock invariant).
 //
 //   4. THE DRAMSIM3 BACKEND IS NOT ID-BLIND. Its per-id read-assembly array
 //      and read-response-queue bound are sized num_mshrs +
@@ -60,7 +60,6 @@ constexpr uint32_t kInflight = 4;
 constexpr uint32_t kCacheSize = 1024;          // 8 sets at 128 B lines
 constexpr uint32_t kNumSets = kCacheSize / kLine;
 constexpr uint32_t kWbDepth = 4;
-constexpr uint32_t kMaxOutstandingWrites = 4;
 constexpr uint32_t kMemLatency = 6;
 constexpr uint32_t kNumWarps = 2;
 constexpr uint32_t kFullMask = 0xFFFFFFFFu;
@@ -82,12 +81,13 @@ struct SharedTransportFixture {
     FixedLatencyMemory mem{kMemLatency, stats};
     LoadGatherBufferFile gather_file{kNumWarps, stats};
     L1Cache cache{kCacheSize, kLine, kNumMshrs, kWbDepth,
-                  kMaxOutstandingWrites, mem, gather_file, stats};
+                  mem, gather_file, stats};
     CopyEngine engine{/*fifo_depth=*/8, kInflight, kNumMshrs, kLine, kBanks,
                       stats};
     uint64_t cycle = 0;
-    // Set false to model "the write buffer never drains", which holds a
-    // per-set write-ack pin open for as long as the test needs.
+    // Set false to model "the write buffer never drains", which stalls a
+    // chain's store-secondary drain and so holds its set's chain pin open for
+    // as long as the test needs (spec sec 5.3.2).
     bool drain_writes = true;
 
     SharedTransportFixture() {
@@ -228,60 +228,82 @@ TEST_CASE("CopyMemoryPath: cache fills and copy lines interleave on one "
 // CLAIM 3: the accepted head-of-line coupling, and the invariant it must NOT
 // break (spec sec 5.3.4 / 5.3.3).
 //
-// Scenario: a write-through pins set S. A load to a DIFFERENT tag in set S
-// misses; its fill is DEFERRED on the pin and parks in pending_fill_. A
-// second cache miss's response then sits at the FIFO head UN-POPPED (the
-// cache early-returns while a fill is deferred), and a copy line queued
-// behind it is stuck -- delayed, not wedged.
+// Scenario: a chain pin holds set S (spec sec 5.3.1 -- the design's only pin
+// reason). A load to a DIFFERENT tag in set S misses; its fill is DEFERRED on
+// the pin and parks in pending_fill_. A second cache miss's response then sits
+// at the FIFO head UN-POPPED (the cache early-returns while a fill is
+// deferred), and a copy line queued behind it is stuck -- delayed, not wedged.
+//
+// The pin is held open by stalling the chain's store secondary: a full write
+// buffer blocks its drain, and a stalled secondary drain keeps its line pinned
+// (sec 5.3.2). The buffer is filled with write-around store misses, which
+// consume no MSHR and install no tag, so they contribute nothing but occupancy.
 //
 // The two things asserted are the two halves of the argument:
 //   (a) the copy line IS delayed while the deferral holds (the coupling is
 //       real and documented, not accidentally absent);
-//   (b) once the write buffer drains and the ack clears the pin, everything
-//       unwinds -- the deferred fill installs, the second fill pops, and the
-//       copy line drains to a completed descriptor.
-// The write-ack drain runs unconditionally throughout: the copy-range skip
-// adds no early return ahead of it, which is exactly why (b) can happen.
+//   (b) once the write buffer drains and the last secondary retires, the pin
+//       clears and everything unwinds -- the deferred fill installs, the
+//       second fill pops, and the copy line drains to a completed descriptor.
+// The write-completion drain runs unconditionally throughout: the copy-range
+// skip adds no early return ahead of it (sec 5.3.3).
 // ---------------------------------------------------------------------------
 TEST_CASE("CopyMemoryPath: a copy line behind a deferred cache fill is "
           "delayed, then drains once the pin clears",
           "[copy][memory]") {
     SharedTransportFixture f;
-    f.drain_writes = false;   // hold the write-ack pin open
+    f.drain_writes = false;   // hold the write buffer full, and the pin open
 
-    // 1. Write-through to line 0 (set 0) -- installs tag 0 and pins set 0.
-    const uint32_t store_line = 0;
-    f.tick(nullptr, nullptr, &store_line);
-    REQUIRE(f.stats.store_hits + f.stats.store_misses == 1);
+    // 1. Saturate the write buffer with write-around store misses on lines no
+    //    other step touches. These allocate nothing and fetch nothing.
+    for (uint32_t i = 0; i < kWbDepth; ++i) {
+        const uint32_t filler_line = 2 + i;
+        f.tick(nullptr, nullptr, &filler_line);
+    }
+    REQUIRE(f.stats.write_around_store_misses == kWbDepth);
+    REQUIRE(f.cache.write_buffer_size() == kWbDepth);
+    REQUIRE(f.cache.active_mshr_count() == 0);
 
-    // 2. Load a different tag in the SAME set: line kNumSets (set 0, tag 1).
+    // 2. Load miss on line 0 (set 0) opens a chain; a store to the same line
+    //    chains onto it as a secondary rather than writing around (sec 5.3).
+    const uint32_t chain_addr = 0x0000;
+    f.tick(nullptr, &chain_addr);
+    REQUIRE(f.stats.load_misses == 1);
+    const uint32_t chain_line = 0;
+    f.tick(nullptr, nullptr, &chain_line);
+    REQUIRE(f.stats.mshr_merged_stores == 1);
+
+    // 3. Load a different tag in the SAME set: line kNumSets (set 0, tag 1).
+    //    Admitted now, while the set is still invalid and therefore unpinned;
+    //    its fill will arrive after the chain's fill has pinned the set.
     const uint32_t conflicting_addr = kNumSets * kLine;
     f.tick(nullptr, &conflicting_addr);
-    REQUIRE(f.stats.load_misses == 1);
-
-    // 3. A second, unrelated cache miss in another set (line 1, set 1).
-    const uint32_t second_addr = 1 * kLine;
-    f.tick(nullptr, &second_addr);
     REQUIRE(f.stats.load_misses == 2);
 
-    // 4. The copy descriptor -- its line read is issued after both cache
-    //    reads, so its response sits BEHIND them in the shared FIFO.
+    // 4. A second, unrelated cache miss in another set (line 1, set 1).
+    const uint32_t second_addr = 1 * kLine;
+    f.tick(nullptr, &second_addr);
+    REQUIRE(f.stats.load_misses == 3);
+
+    // 5. The copy descriptor -- its line read is issued after every cache
+    //    read, so its response sits BEHIND them in the shared FIFO.
     const DispatchInput d = SharedTransportFixture::make_desc(0, 0x8000, 1, kLine);
     f.tick(&d);
     for (int i = 0; i < 3 && f.stats.copy_line_reads == 0; ++i) f.tick();
     REQUIRE(f.stats.copy_line_reads == 1);
 
-    // 5. Run well past the memory latency with the write buffer held. The
-    //    deferred fill cannot install, so the second fill is never popped and
-    //    the copy line behind it is never seen by the engine.
+    // 6. Run well past the memory latency with the write buffer held. The
+    //    chain's store secondary cannot drain, so the pin never clears, the
+    //    conflicting fill cannot install, and the copy line behind it is never
+    //    seen by the engine.
     for (int i = 0; i < 60; ++i) f.tick();
-    CHECK(f.stats.write_ack_pin_stall_cycles > 0);   // the deferral is real
+    REQUIRE(f.cache.pinned_line_count() == 1);       // the chain pin still holds
     CHECK(f.stats.copy_descriptors_completed == 0);  // (a) genuinely delayed
     CHECK(f.engine.current_inflight_lines() == 1);   // its response is stuck
 
-    // 6. Release the pin: drain the write buffer so the ack returns. The
-    //    ack drain is unconditional -- it runs even while the fill is
-    //    deferred, which is what lets the pin clear at all.
+    // 7. Release: draining the write buffer lets the secondary retire, which
+    //    clears the chain pin. The write-completion drain is unconditional --
+    //    it runs even while the fill is deferred.
     f.drain_writes = true;
     for (int i = 0; i < 200 && f.stats.copy_descriptors_completed == 0; ++i) {
         f.tick();

@@ -131,14 +131,12 @@ struct BoundaryTrace {
 // ---------------------------------------------------------------------------
 
 // Machine geometry from the memory capture's CONFIG header line: the two id
-// ranges (spec section 5.3.4), the two occupancy bounds the request stream is
-// subject to, the line granularity, and the backend's identity and nominal
-// latency.
+// ranges (spec section 5.3.4), the write queue's occupancy bound, the line
+// granularity, and the backend's identity and nominal latency.
 struct MemoryTraceConfig {
     uint32_t num_mshrs = 0;
     uint32_t copy_engine_max_inflight = 0;
     uint32_t write_buffer_depth = 0;
-    uint32_t max_outstanding_writes = 0;
     uint32_t cache_line_size_bytes = 0;
     uint32_t external_memory_latency_cycles = 0;
     std::string memory_backend;

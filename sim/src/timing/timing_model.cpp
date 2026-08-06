@@ -244,10 +244,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     gather_file_ = std::make_unique<LoadGatherBufferFile>(config.num_warps, stats);
     cache_ = std::make_unique<L1Cache>(config.l1_cache_size_bytes, config.cache_line_size_bytes,
                                        config.num_mshrs, config.write_buffer_depth,
-                                       config.max_outstanding_writes,
                                        *mem_if_, *gather_file_, stats,
-                                       config.line_port_beat_lanes,
-                                       config.l1_write_allocate);
+                                       config.line_port_beat_lanes);
     coalescing_ = std::make_unique<CoalescingUnit>(*ldst_, *cache_, *gather_file_,
                                                    config.cache_line_size_bytes, stats);
 
@@ -403,7 +401,6 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         boundary_config.num_mshrs = config.num_mshrs;
         boundary_config.copy_engine_max_inflight = config.copy_engine_max_inflight;
         boundary_config.write_buffer_depth = config.write_buffer_depth;
-        boundary_config.max_outstanding_writes = config.max_outstanding_writes;
         boundary_config.cache_line_size_bytes = config.cache_line_size_bytes;
         boundary_config.external_memory_latency_cycles =
             config.external_memory_latency_cycles;
@@ -1405,7 +1402,10 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         if (r == CacheStallReason::MSHR_FULL) {
             state = WarpTraceState::AT_REST;
             reason = WarpRestReason::WAIT_L1_MSHR;
-        } else if (r == CacheStallReason::WRITE_BUFFER_FULL) {
+        } else if (r == CacheStallReason::WRITE_BUFFER_FULL ||
+                   r == CacheStallReason::READ_SCREENED) {
+            // A screened read is waiting for buffered write-throughs to
+            // drain, so it shares the write-buffer rest reason.
             state = WarpTraceState::AT_REST;
             reason = WarpRestReason::WAIT_L1_WRITE_BUFFER;
         } else if (r == CacheStallReason::PORT_BUSY) {

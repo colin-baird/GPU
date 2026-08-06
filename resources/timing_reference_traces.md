@@ -37,7 +37,7 @@ Unless a scenario overrides it:
 | `DIVIDE_LATENCY` (max compute iterations; early-out; decoupled compute/writeback) | 32 | §4.6 |
 | `TLOOKUP_LATENCY` | 17 | §2.3, §4.6 |
 | `external_memory_latency_cycles` (backend `fixed`) | 17 | §5.6 |
-| cache line / policy | 128 B, direct-mapped, write-through + write-allocate | §5.3 |
+| cache line / policy | 128 B, direct-mapped, write-through + **no-write-allocate (write-around)**; read misses allocate, store misses allocate only as secondaries onto an in-flight same-line fill | §5.3 |
 | MSHRs | 4 | §5.3.1 |
 | `line_port_beat_lanes` | 32 — the degenerate one-beat configuration (the shipped default is 8; see the pin note below) | §5.3, §5.3.1 |
 | `num_ldst_units` | 8 → addr-gen latency `ceil(32/8)=4` | §4.3, §5.1 |
@@ -169,7 +169,7 @@ For a command staged by the coalescing unit at cycle `C` (`MEM_LATENCY = 17`):
 | Cycle | Event | Measured |
 |---|---|---|
 | `C` | coalescing stages load/store cmd into the registered cmd slot (`next_cmd_ready` ack) | `t_cmd` |
-| `C+1` | cache consumes cmd. **Hit:** extract lanes into the gather buffer **and** the gather raises `current_has_result` *this same cycle*. **Miss:** allocate primary MSHR, **submit** external read | `t_miss`/`t_extread` |
+| `C+1` | cache consumes cmd. **Hit:** extract lanes into the gather buffer **and** the gather raises `current_has_result` *this same cycle*. **Load miss:** allocate primary MSHR, **submit** external read — unless the §5.3.2 read-ordering screen holds the submission (C5c). A **store** miss is not on this row at all: under no-write-allocate it allocates nothing and submits nothing (C5b), except when it chains onto an in-flight same-line fill (C4b) | `t_miss`/`t_extread` |
 | `C+2` | memory interface admits the request (the single registered submit→admit wrapper) | — |
 | `C+19` | cache consumes the returned line and **fill-extracts** the 32 lanes into the gather buffer; `filled_count → 32` and the gather **raises its writeback request the same cycle** (`miss→fill = MEM_LATENCY + 1`; `fill→raise = 0`) | `t_fill = t_wb` |
 | `C+20` | (full pipeline only) the writeback **arbiter** consumes the gather's request → 32-lane writeback commits; scoreboard clears (visible `C+21`). This `+1` is the gather→arbiter edge, absent from the isolation harness | — |
@@ -574,39 +574,207 @@ extracted exactly one cycle after access A's primary fill; chain order = allocat
 = program order (§5.3.1); `pinned` set across the chain and cleared when the last
 secondary retires.
 
-### C4b — Store-miss then same-line load: RAW across a miss *(spot)*
+### C4b — Store secondary on a load primary's chain: RAW across a miss *(spot)*
 
-Driver: store to line L (miss), then a load to L while the store miss is still
-outstanding.
+Driver: a load to line L (miss, **no** MSHR outstanding for L), then a store
+whose lanes alias L, then a second load to L — the latter two arriving while the
+first load's fill is still outstanding.
 
-- Store → write-allocate **primary** MSHR (`is_store=1`), issues the line fetch.
-- Load to L → **secondary** (`is_store=0`), chained *after* the store primary.
-- Store primary fill: install L, merge store data, push write-through, pin L
-  (chain pin → handing off to write-ack pin), free primary, promote the load
-  secondary.
-- Load secondary drains: extracts from the **post-store** resident line → the
-  load observes the store's value (§5.4 same-line RAW-across-miss guarantee).
+Under write-through + no-write-allocate a store never owns an external fetch, so
+the chain can only be built load-first: **chain primaries are always loads**
+(§5.3.1). The store's presence in the chain is the *mandatory* exception to
+write-around (§5.3) — writing around an in-flight fill would let the fill install
+a copy of the line that external memory produced *before* the store, leaving the
+resident line stale.
 
-**Observables (spot):** external reads = 1 (store primary; load inherits); the
-load returns post-store data; chain order = store→load (program order); L pinned
-from write-through enqueue until the external write-ack.
+- Load A's request misses L → **primary** MSHR (`is_store=0`), submits the single
+  external read.
+- Store B's request to L misses; the same-line scan (§5.3.1) finds the matching
+  `cache_line_addr`, so B does **not** write around: it allocates a **secondary**
+  (`is_store=1`) chained after the primary, and issues no external read.
+- Load C's request to L → **secondary** (`is_store=0`), chained after B. Chain
+  order = allocation order = program order (§5.3.1).
+- Primary fill: the fetched line installs (one array write, every byte enable
+  asserted), A's lanes extract into A's gather buffer, the set is **pinned**
+  (chain non-empty — the chain pin is the only pin the design has, §5.3.1), the
+  primary is freed and B is promoted to chain head.
+- Next cycle: **store secondary** B drains — merges its bytes into the resident
+  line and pushes the **whole line** (all byte enables asserted, §5.3.2) to the
+  write buffer. If the write buffer is full the drain stalls, B stays allocated,
+  and L stays pinned (§5.3.2).
+- Next cycle: **load secondary** C drains — extracts from the **post-store**
+  resident line, so C observes B's value (§5.4 same-line RAW-across-miss
+  guarantee). C is freed, the chain empties, the pin clears.
 
-### C5 — Store hit, write-through *(exact cmd path; spot ack)*
+Cycles, with `C = 1` for A's cmd and B/C staged on the two following cycles
+(P5, `MEM_LATENCY = 17`): A miss + external read @2, fill/install + A's extraction
++ pin set @20, B's merge + write-buffer push @21, C's extraction (and its gather
+raising the writeback) @22, pin cleared @22.
+
+**Observables (spot):** external reads for L = **1** (A's primary; B and C
+inherit it — a store contributes no external read on this path); load C returns
+post-store data; chain order = load→store→load (program order); `pinned` set at
+the primary's install and cleared when the last secondary retires; the store
+produces no gather-buffer use, no writeback and no scoreboard clear.
+
+**Insertion-order corollary (§5.4, "Not guaranteed").** B's write-buffer entry is
+inserted at its *drain* cycle (@21), not at its cache cycle (@3), so a younger
+store to a **different** line — which inserts immediately whether it hits or
+writes around — reaches external memory ahead of it. Cross-line store→store order is not
+preserved; same-line order is (a same-line successor either hits the installed
+line or chains behind B).
+
+### C5 — Store hit, write-through *(exact cmd path; spot completion)*
 
 Driver: store hitting a resident line L.
 
 | Cycle | Event |
 |---|---|
 | 1 | coalescing stages store cmd (§5.2; stores are sequenced in place, no gather buffer) |
-| 2 | cache store **hit**: update line in L1 **and** push the full line to the write buffer (write-through, §5.3); write-ack pin on L's set goes non-zero (§5.3.1) |
-| 3 | write buffer drains: cache stages a write request to the memory interface (registered, not fall-through; gated on `next_request_stall`) |
+| 2 | cache store **hit**: the lane→line compose lands in the data array under its byte enables (§5.3 *Write hit*) **and** the full line — every byte enable asserted (§5.3.2) — is staged into the write buffer; the push latches at the cycle boundary (registered FIFO, not fall-through) |
+| 3 | the entry is committed and submittable: the cache stages a write request into the memory interface's registered write-request slot, gated on the COMBINATIONAL-backward `next_request_stall()` (hardwired clear on the `fixed` backend, §5.6) |
 | 4 | memory interface admits the write |
-| ~ | **write ack** returns; the set's write-ack pin clears (timing per backend — flagged) |
+| ~ | the **write completion** returns on the separate write-completion channel and is drained unconditionally, ≤ 1/cycle (§5.3.3), carrying **no cache-side accounting** — it retires the write from the backend's outstanding set, which is what kernel completion waits on (§5.6.1). Timing per backend — flagged |
 
 **Observables:** the store produces **no register writeback and no scoreboard
-clear** (§5.2, §8); write-buffer occupancy 1 then drains; set `pinned` from cycle
-2 until the write-ack. The fixed-backend write-ack latency is not pinned by the
-spec — flagged.
+clear** (§5.2, §8); write-buffer occupancy 1 then drains; **nothing is pinned** —
+under write-through + no-write-allocate a queued write-through pins nothing
+(§5.3.1 *Line pinning*), and the §5.4 store→load ordering a residency lock would
+have bought is provided at the external port instead (C5c). The fixed-backend
+write-completion latency is not pinned by the spec — flagged.
+
+### C5b — Store miss, write-around: the compose-only pass *(exact cmd path)*
+
+Driver: store whose line L is **absent** from L1, with **no** MSHR outstanding
+for L. This is the design's dominant store form (§5.6.1), and the path the
+retired write-allocate policy did not have.
+
+| Cycle | Event |
+|---|---|
+| 1 | coalescing stages store cmd — a leader-elected line request carrying its lane mask, exactly as for a store hit (§5.2) |
+| 2 | cache store **miss**; the same-line MSHR scan (§5.3.1) finds no match → **write-around**. The request occupies the lane↔line network for the standard store charge as a **compose-only pass**: per-byte highest-lane priority still resolves, but the array write is suppressed because the line is not resident (§5.3.1 *RTL note*). One **masked** write-buffer entry is staged — line address + the named bytes + their byte enables, the rest of the enables clear (§5.3.2) — latching at the cycle boundary. **No MSHR, no external read, no tag install, no pin** (§5.3) |
+| 3 | entry committed and submittable; cache stages the write request (gated on `next_request_stall`, as C5) |
+| 4 | memory interface admits the masked write; its bytes reach memory under the port's per-beat byte enables (§5.6.1) |
+
+The compose-only pass costs a store hit's occupancy **exactly**: §5.3's beat
+sequencer is unconditional, with no population-dependent early exit, so at the
+degenerate one-beat pin this is the single cycle above and at the shipped 8-lane
+default it is 4 beats — the same charge either way. Write-around is a *policy*
+saving on allocation and external reads, not a cycle saving on the line port.
+
+**Observables:** external **reads = 0** and MSHRs allocated = **0** — the store
+touches neither gate that could stall it on cache state: `MSHR_FULL` is
+unreachable (it consumes no MSHR) and `LINE_PINNED` is unreachable (it installs
+no tag), so it is admitted on write-buffer depth and lane↔line availability alone
+(§5.3.1 *Allocation*). `WRITE_BUFFER_FULL` backpressure and the coalescer retry
+path are identical to a store hit's (§5.3). L1 residency for L is **unchanged**:
+a subsequent load to L misses and fetches. The write-buffer entry's byte enables
+are a strict subset of the line rather than all 128 — the one externally visible
+difference from C5's entry.
+
+> **Flagged (counter attribution).** The spec does not say whether a
+> written-around store increments the cache **miss** counter. It is a miss by the
+> tag lookup's verdict, but it allocates nothing and fetches nothing, so a
+> counter defined as "misses that generate external read traffic" would exclude
+> it. §5.3 calls the path a "write miss" and Appendix B.2 contracts "cache
+> hit/miss and external-memory traffic counters" without splitting them. This
+> reference takes the tag-verdict reading (`cache_misses += 1`,
+> `external_reads += 0`) and flags it; a simulator divergence here is a counter
+> definition to settle, not a timing finding.
+
+### C5c — Store miss then same-line load: the read-ordering screen *(exact, two flagged hops)*
+
+Driver: the write-around store of C5b to line L, followed by a load whose lanes
+alias L, arriving while the store's write-buffer entry is still resident. This is
+the store→load ordering scenario in its post-write-allocate form: with nothing
+allocated, nothing installed and nothing pinned, the ordering is carried entirely
+by §5.3.2's **read-ordering screen** plus the external port's same-address rule
+(§5.4, §5.6.1).
+
+Store cmd staged at `C = 1` (C5b); the load is a separate FIFO entry, so the
+coalescer stages its cmd at 2 (one line request per cycle, §5.2) and the cache
+consumes it at 3.
+
+| Cycle | Event |
+|---|---|
+| 1 | store cmd staged |
+| 2 | store **miss** → write-around; masked write-buffer entry staged (C5b). Load cmd staged |
+| 3 | write-buffer entry **committed** (occupancy 1) and its drain staged into the interface's write slot. The load's cmd is consumed: L is absent (the write-around installed nothing) → **load miss**, primary MSHR allocated. Its external read's line address matches the resident write-buffer entry → **ineligible this cycle** (§5.3.2). The screen's scan *includes* an entry whose drain was already staged this cycle, so the hold fires even though the write is leaving; `read_screen_hold_cycles += 1` |
+| 4 | write admitted by the memory interface. The write buffer's committed occupancy is now empty, so the read is eligible: the cache stages the external read |
+| 5 | memory interface admits the read — a whole cycle behind the write, which is precisely what §5.4's invariant asks for |
+| 22 | fill-extract (`extread + 18`, P5) and the gather raises its writeback the same cycle |
+| 23 | (full pipeline) arbiter commits the 32-lane writeback; scoreboard clear visible @24 |
+
+**The screen costs exactly one cycle here.** The same load with no matching write
+in the buffer would submit its read @3 and fill @21 (P5 verbatim); the screen
+pushes both out by 1. The cost is bounded by the number of matching entries ahead
+of it in FIFO order, not by memory latency — the screen waits on *drain*
+(submission), never on completion.
+
+**Why the screen cannot be beaten by a same-cycle race.** The cache accepts one
+command per cycle (§5.3.3), so an earlier same-line store's cache cycle is always
+strictly before the later load's. Its write-buffer push therefore latches at a
+boundary the load's miss evaluation has already passed, and the screen — which
+reads *committed* occupancy — can never look at an empty buffer that is about to
+contain the store. No additional interlock is needed to close that window.
+
+**The screen's window is exactly complementary to the port's guarantee.** An
+entry is visible to the screen from the cycle its push commits (here 3) through
+the cycle its drain is staged **inclusive** — §5.3.2 says the scan includes an
+entry whose drain was already staged this cycle. And an entry leaves the buffer
+*by being staged into the write slot*, i.e. by being presented to the port. So a
+read that the screen lets through is, by construction, a read whose same-line
+predecessors have all already been presented, which is precisely §5.4's
+invariant; past that point ordering is the port's job (§5.6.1). The two
+mechanisms tile the whole window with no hole and no overlap — which is why the
+design needs neither a residency lock nor a write-completion wait to close
+store→load.
+
+> **Flagged (shape sensitivity, not a cycle).** With a single store and a
+> single-entry drain, that window is **one cycle wide**, so whether this minimal
+> shape exercises the screen at all depends on a hop the spec does not pin: the
+> coalescer's *entry-to-entry turnaround*. §5.2 says the unit pulls the next FIFO
+> entry once the residual mask empties, and this document's C1/C3 convention has
+> the pull, the gather-buffer claim and the first line request land in one cycle —
+> extending that across entries gives the load cmd @2 and the miss @3, on the
+> screen's one live cycle, as tabled above. A one-cycle-slower turnaround puts the
+> miss at 4, by which time the entry has been staged out, and the screen **does
+> not fire**: `read_screen_hold_cycles == 0` and the read submits at 4
+> unencumbered. Note what does *not* change under either reading — the write is
+> still presented to the port strictly before the read (that is the
+> complementary-window argument above), so §5.4's guarantee holds either way.
+> Only the counter and the +1 cycle move. A measured
+> `read_screen_hold_cycles == 0` on this shape
+> is therefore evidence about the turnaround hop, not about the screen; widening
+> the window (a `next_request_stall` backpressure arm, unavailable on the `fixed`
+> backend) is what would test the screen independently of it.
+
+**Observables (robust to both flags):** external reads = 1, external writes = 1,
+with the **write admitted first**; MSHRs allocated = 1 (the load's primary only —
+the store allocated none, so this is *not* a chain and nothing is pinned); the
+load's returned value reflects the store (§5.4 same-address store→load, closed by
+submission order plus §5.6.1's same-port ordering rather than by residency).
+
+**Observables (conditional on the turnaround reading taken above):**
+`read_screen_hold_cycles == 1` and the load's writeback lands 1 cycle later than
+the unscreened C2 shape. Under the slower-turnaround reading both become 0 while
+every observable in the previous paragraph is unchanged — which is what makes the
+first list the contracted one.
+
+> **Flagged (sub-cycle).** The spec does not say whether the screen defers only
+> the *read submission* or the whole miss command. §5.3.2 words it as an external
+> **read submission** being "ineligible that cycle", and §5.3.3 classes it as a
+> combinational-backward qualification of a forward edge "with no extra cycle when
+> it does not fire" — which reads as gating the staging of the read request, not
+> the command. This reference therefore fixes the choice that the **MSHR is
+> allocated on the miss cycle (3) and only its external read slips to 4**. The
+> alternative reading — the command is refused and re-staged by the coalescer,
+> allocating at 4 — produces the identical read/fill cycles for this scenario but
+> differs observably in two places: MSHR occupancy over cycle 3, and what a
+> *second* same-line access presented at cycle 4 finds (a merge target under the
+> chosen reading, no MSHR at all under the alternative). A divergence at those two
+> observables is a finding to triage against this flag, not automatically a
+> reference error.
 
 ### C6 — MSHR exhaustion stall *(spot)*
 
@@ -1673,9 +1841,22 @@ cycle alone. Highlights, with measured actuals:
 | E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / commit-issue offset | `C+4`; 1 | `C+4`=71; 1 | ✅ |
 | E5 first post-`TWAIT` dependent issue | `C+4` | `C+4`=71 | ✅ |
 
+**Store-path scenarios are unmeasured after the write-policy change.** The L1
+policy moved from write-through + write-allocate to write-through +
+no-write-allocate, which deleted the store-primary MSHR, the write-allocate line
+fetch and the write-ack pin outright. C4b was re-derived onto the surviving
+mechanism (a store secondary on a **load** primary's chain), C5's pin rows were
+removed, and C5b/C5c were added for the two paths the new policy creates
+(write-around, and the read-ordering screen that replaces the pin as the
+store→load ordering mechanism). **None of the four carries a measured actual
+yet** — the table above is unchanged from the pre-change comparison, and the
+first re-measurement of Group C is the event that either confirms these
+derivations or produces findings to triage against the flags in C5b/C5c.
+
 Group-C structural facts and D2 are asserted by the pre-existing suite (all
-green): `test_cache` (coalesced-hit 32-slot fill, MSHR exhaustion, write-ack pin
-releases the cycle after the ack), `test_cache_mshr_merging` (same-line
+green as of the pre-change run): `test_cache` (coalesced-hit 32-slot fill, MSHR
+exhaustion; its write-ack-pin assertion covered a mechanism the design no longer
+has), `test_cache_mshr_merging` (same-line
 `external_reads == 1`, secondary drain ordering, MSHRFile freed-this-cycle not
 reusable until next), `test_coalescing` (32-way serialization), and
 `test_instruction_latency` (load preempts fixed-latency writeback →
@@ -1702,8 +1883,10 @@ counters are cited only where a scenario calls them out.
 | C2 | writeback cycle; external reads=1; cache misses=1 |
 | C3 | writeback cycle (~+31 vs C1); cache hits=32 |
 | C4a | external reads=1 for the shared line; secondary drain ordering |
-| C4b | external reads=1; post-store load value; pin lifetime |
-| C5 | no writeback / no scoreboard clear; write-buffer occupancy; pin lifetime |
+| C4b | external reads=1 for the shared line (the store contributes none); chain order load→store→load; post-store value at the trailing load secondary; chain-pin lifetime (install → last secondary retires) |
+| C5 | no writeback / no scoreboard clear; write-buffer occupancy; nothing pinned |
+| C5b | external reads=0; MSHRs allocated=0; masked (partial-byte-enable) write-buffer entry; L residency unchanged; neither `MSHR_FULL` nor `LINE_PINNED` reachable |
+| C5c | external write admitted before the external read; MSHRs allocated=1 with nothing pinned; post-store load value. Conditional on the flagged coalescer turnaround: `read_screen_hold_cycles`=1 and load writeback +1 cycle vs the unscreened C2 shape |
 | C6 | `MSHR_FULL` stall window; 5th-request wait ≈ first-fill latency |
 | C7 | hit-path 1-cycle stall; `fill_conflict_retry_cycles≥1` |
 | D1 | dependent issue cycle; clear-via-gather (not fixed offset) |
@@ -1788,11 +1971,38 @@ reference **fixed a choice**. Status after running the comparison:
    issue→cmd front transit. The full-pipeline D1 latency (24) is consistent with
    the corrected subsystem latency; the issue→cmd portion (~5 cycles: opcoll +
    addr-gen + FIFO + coalescing pickup) is not individually contracted here.
-6. **Fixed-backend write-ack latency (C5).** **COVERED.** The harness confirms
-   the store-hit write-through path (write-buffer entry queued, no gather use,
-   external write drained); the exact pin-release-relative-to-ack cycle is
-   pinned by the pre-existing `test_cache` ("store hit pins set, pin releases the
-   cycle after the ack"). Matched.
+6. **Fixed-backend write-completion latency (C5).** **PARTLY COVERED; the
+   pin half is RETIRED.** The harness confirms the store-hit write-through path
+   (write-buffer entry queued, no gather use, external write drained) — that part
+   stands. The other half of this item used to be the write-ack **pin**'s release
+   cycle, and under write-through + no-write-allocate that mechanism no longer
+   exists: a write-through pins nothing (§5.3.1), the only pin is the chain pin
+   (C4a/C4b), and the write-completion channel carries no cache-side accounting
+   at all (§5.3.3). The residual ambiguity is narrower than before and purely
+   backend-side: the spec fixes no write-completion latency for the `fixed`
+   backend (§5.6 pins `external_memory_latency_cycles` for *reads*; §5.6.1's
+   simulator note gives DRAMSim3 an explicit `dramsim3_write_commit_latency_tck`
+   and gives the `fixed` backend nothing). Since nothing in the cache observes the
+   completion, this is unobservable except through kernel-completion timing (G2)
+   — where it is already tagged spot. **Flagged, not resolved.**
+
+   **New in the same area: the read-ordering screen's granularity (C5c).** Whether
+   §5.3.2's screen defers the read *submission* alone or the whole miss command is
+   not stated; the reference fixes the submission-only reading and records the two
+   observables that distinguish them (MSHR occupancy on the held cycle, and what a
+   second same-line access finds the next cycle). **Open.**
+
+   **And: the coalescer's entry-to-entry turnaround (C5c).** §5.2 does not say
+   whether the first line request of the next FIFO entry can be staged on the cycle
+   after the previous entry's last request was accepted. It decides whether a
+   minimal store→load pair lands inside the screen's one-cycle window at all —
+   i.e. whether `read_screen_hold_cycles` reads 1 or 0 — without touching the
+   §5.4 ordering guarantee either way. **Open**, and the reason C5c splits its
+   observables into a flag-robust list and a flag-conditional one.
+
+   **And: written-around-store counter attribution (C5b).** Whether a store miss
+   that allocates and fetches nothing increments the cache miss counter is not
+   stated; the reference takes the tag-verdict reading. **Open.**
 7. **MSHR free → reuse +1 (C6).** **COVERED + a test-only judgment call
    surfaced.** Exhaustion behavior (5 distinct lines, 4 MSHRs → 5th miss stalls
    `MSHR_FULL`) matched, with exactly 5 external reads. **Judgment call:** the
@@ -1861,10 +2071,22 @@ reference **fixed a choice**. Status after running the comparison:
    `twait_release_cycle == completion + 1` convention in
    `test_tensor_orchestrator.cpp`/`test_twait_interlock.cpp`.
 
-### Residual open item
+### Residual open items
 
-Only one memory boundary remains genuinely unverified at the sub-edge level: the
-**attribution of the single `miss→fill` wrapper cycle** to submit-vs-admit vs.
-response-read (item 2/3 above). The net is pinned; splitting it needs memory-
-interface `in_flight_` instrumentation, which neither the public accessors nor
-the contract currently expose. Everything else in Group C is now measured.
+1. **Attribution of the single `miss→fill` wrapper cycle** to submit-vs-admit vs.
+   response-read (item 2/3 above). The net is pinned; splitting it needs memory-
+   interface `in_flight_` instrumentation, which neither the public accessors nor
+   the contract currently expose. This one is a *measurement* limit, not a spec
+   silence.
+2. **Read-ordering screen granularity** — submission-only vs. whole-command defer
+   (C5c). A spec silence, distinguishable by MSHR occupancy on the held cycle.
+3. **Coalescer entry-to-entry turnaround** (C5c). A spec silence that decides
+   whether a minimal store→load pair falls inside the screen's one-cycle window;
+   it moves the counter, never the ordering guarantee.
+4. **Written-around-store counter attribution** (C5b). A spec silence about
+   counter definitions, not about timing.
+5. **`fixed`-backend write-completion latency** (C5/G2). A spec silence with no
+   cache-side observable, reachable only through kernel-completion timing.
+
+Items 2–5 arrived with the no-write-allocate policy change; the load-side
+scenarios (C1/C2/C3/C6) are unaffected by it and remain measured.

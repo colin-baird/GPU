@@ -1,12 +1,13 @@
-// Targeted coverage for the write-around (no-write-allocate) L1 store-miss
-// policy, selected by SimConfig::l1_write_allocate = false. Under write-around
-// a store miss with no same-line MSHR allocates nothing and fetches nothing —
-// its bytes go straight to the write buffer — and the store->load ordering
-// hole is closed by a read-ordering screen against the write buffer instead of
-// by write-ack line pinning.
+// Targeted coverage for the L1's write-around (no-write-allocate) store-miss
+// policy, spec §5.3 *Write miss*. A store miss with no same-line MSHR
+// allocates nothing and fetches nothing — its masked bytes go straight to the
+// write buffer — and the store→load ordering it would otherwise owe to
+// residency is closed instead by the read-ordering screen against the write
+// buffer (§5.3.2) plus the external port's same-address ordering (§5.6.1).
 //
-// The default policy (write-allocate) is covered by test_cache.cpp; the cases
-// here pin the knob's *differences* and the guard rails that keep them safe.
+// General cache behavior lives in test_cache.cpp and chain behavior in
+// test_cache_mshr_merging.cpp; the cases here pin the write-around path itself
+// and the guard rails that keep it safe.
 #include "catch.hpp"
 #include "gpu_sim/config.h"
 #include "gpu_sim/timing/cache.h"
@@ -23,7 +24,6 @@ constexpr uint32_t LINE_SIZE = 128;
 constexpr uint32_t NUM_SETS = CACHE_SIZE / LINE_SIZE;  // 32
 constexpr uint32_t NUM_MSHRS = 4;
 constexpr uint32_t WB_DEPTH = 4;
-constexpr uint32_t MAX_OUTSTANDING_WRITES = 32;
 constexpr uint32_t NUM_WARPS = 4;
 constexpr uint32_t MEM_LATENCY = 10;
 constexpr uint32_t FULL_MASK = 0xFFFFFFFFu;
@@ -36,8 +36,8 @@ struct WriteAroundFixture {
     LoadGatherBufferFile gather_file{NUM_WARPS, stats};
     RegFifo<MemoryResponse> mem_responses;
     RegFifo<MemoryResponse> mem_write_acks;
-    L1Cache cache{CACHE_SIZE, LINE_SIZE, NUM_MSHRS, WB_DEPTH, MAX_OUTSTANDING_WRITES,
-                  mem_if, gather_file, stats, WARP_SIZE, /*write_allocate=*/false};
+    L1Cache cache{CACHE_SIZE, LINE_SIZE, NUM_MSHRS, WB_DEPTH,
+                  mem_if, gather_file, stats};
 
     WriteAroundFixture() { mem_if.set_response_queues(&mem_responses, &mem_write_acks); }
 
@@ -91,13 +91,6 @@ struct WriteAroundFixture {
 
 } // namespace
 
-TEST_CASE("SimConfig: write-allocate is the default store-miss policy", "[cache][write_around]") {
-    // The knob ships dormant: the architectural policy (spec §5.3) is the
-    // default, and write-around is opt-in.
-    SimConfig config;
-    REQUIRE(config.l1_write_allocate);
-}
-
 TEST_CASE("Write-around: store miss allocates no MSHR and fetches nothing",
           "[cache][write_around]") {
     WriteAroundFixture f;
@@ -113,8 +106,11 @@ TEST_CASE("Write-around: store miss allocates no MSHR and fetches nothing",
     REQUIRE(f.stats.external_memory_reads == 0);
     REQUIRE(f.cache.active_mshr_count() == 0);
     REQUIRE(f.cache.write_buffer_size() == 1);
-    // No line was installed, so a later access to it still misses.
+    // Nothing was installed and nothing was pinned, and the store was
+    // accepted outright — neither the MSHR gate nor the pin gate applies.
     REQUIRE(f.cache.pinned_line_count() == 0);
+    REQUIRE(f.cache.next_stall_reason() == CacheStallReason::NONE);
+    REQUIRE_FALSE(f.cache.next_stalled());
 }
 
 TEST_CASE("Write-around: store miss charges exactly one write-buffer entry per line request",
@@ -217,20 +213,78 @@ TEST_CASE("Write-around: read-ordering screen holds a load miss behind a queued 
     REQUIRE(f.stats.read_screen_hold_cycles == 1);  // no further holds
 }
 
-TEST_CASE("Write-around: the screen is line-specific", "[cache][write_around]") {
+TEST_CASE("Write-around: the screen holds a read until every matching write has drained",
+          "[cache][write_around]") {
+    // Spec §5.3.2: the screen is a per-entry line-address equality against the
+    // WHOLE buffer, not a head-of-queue check. Two writes to one line are two
+    // entries -- there is no write coalescing -- so a read of that line must
+    // wait out both. A screen that only compared the head would let the read
+    // through after the first drain, ahead of the second write.
     WriteAroundFixture f;
     std::array<uint32_t, WARP_SIZE> results{};
 
     REQUIRE(f.cache.process_store(7, 0, 1, 0, 0));
     f.cache.commit();
+    REQUIRE(f.cache.process_store(7, 0, 2, 0, 0));
+    f.cache.commit();
+    REQUIRE(f.cache.write_buffer_size() == 2);
+    REQUIRE(f.stats.write_around_store_misses == 2);
 
-    // A miss on a different line is not screened — only same-line reads are
-    // ordered behind a queued write.
+    f.claim(/*warp_id=*/0);
+    // Held while both entries are queued.
+    f.cache.evaluate();
+    REQUIRE_FALSE(f.cache.process_load(7 * LINE_SIZE, 0, FULL_MASK, results, 3, 0, 0));
+    REQUIRE(f.stats.read_screen_hold_cycles == 1);
+    f.cache.commit();
+
+    // Drain the first. The second still matches, so the read is still held --
+    // this is the assertion a head-only screen fails.
+    f.cache.drain_write_buffer();
+    f.cache.commit();
+    REQUIRE(f.cache.write_buffer_size() == 1);
+    f.cache.evaluate();
+    REQUIRE_FALSE(f.cache.process_load(7 * LINE_SIZE, 0, FULL_MASK, results, 4, 0, 0));
+    REQUIRE(f.stats.read_screen_hold_cycles == 2);
+    REQUIRE(f.stats.external_memory_reads == 0);
+    REQUIRE(f.cache.active_mshr_count() == 0);
+    f.cache.commit();
+
+    // Drain the second: the read becomes eligible.
+    f.cache.drain_write_buffer();
+    f.cache.commit();
+    REQUIRE(f.cache.write_buffer_size() == 0);
+    f.cache.evaluate();
+    REQUIRE(f.cache.process_load(7 * LINE_SIZE, 0, FULL_MASK, results, 5, 0, 0));
+    REQUIRE(f.stats.read_screen_hold_cycles == 2);  // no further holds
+    REQUIRE(f.stats.external_memory_reads == 1);
+    REQUIRE(f.stats.external_memory_writes == 2);
+}
+
+TEST_CASE("Write-around: a non-matching read keeps read-before-write priority",
+          "[cache][write_around]") {
+    // Spec §5.3.2: reads that match nothing in the write buffer keep the
+    // unconditional read-before-write priority. Observed as the read reaching
+    // the memory interface on the very cycle a non-matching write drains --
+    // not one cycle behind it, which is what the screen costs a matching read.
+    WriteAroundFixture f;
+    std::array<uint32_t, WARP_SIZE> results{};
+
+    REQUIRE(f.cache.process_store(7, 0, 1, 0, 0));
+    f.cache.commit();
+    REQUIRE(f.cache.write_buffer_size() == 1);
+
+    // One cycle carrying both: the miss submits its read in the cache phase,
+    // the queued write submits in the drain phase.
     f.claim(/*warp_id=*/0);
     f.cache.evaluate();
     REQUIRE(f.cache.process_load(8 * LINE_SIZE, 0, FULL_MASK, results, 2, 0, 0));
+    f.cache.drain_write_buffer();
+    f.cache.commit();
+
     REQUIRE(f.stats.read_screen_hold_cycles == 0);
     REQUIRE(f.stats.external_memory_reads == 1);
+    REQUIRE(f.stats.external_memory_writes == 1);
+    REQUIRE(f.cache.write_buffer_size() == 0);
 }
 
 TEST_CASE("Write-around: a queued write-through does not pin its set",
@@ -245,15 +299,14 @@ TEST_CASE("Write-around: a queued write-through does not pin its set",
     REQUIRE(f.cache.write_buffer_size() == 1);
     REQUIRE(f.stats.store_hits == 1);
 
-    // Under write-allocate the queued write-through would pin set 1 until its
-    // ack, stalling this different-tag miss LINE_PINNED. Under write-around
-    // nothing pins the set: the miss is accepted and evicts.
+    // Queuing a write-through pins nothing (spec §5.3.1 *Line pinning*), so
+    // this different-tag miss into the same set is accepted and evicts rather
+    // than stalling LINE_PINNED.
     const uint32_t conflicting_line = 1 + NUM_SETS;  // same set, different tag
     f.claim(/*warp_id=*/1);
     f.cache.evaluate();
     REQUIRE(f.cache.process_load(conflicting_line * LINE_SIZE, 1, FULL_MASK, results, 5, 0, 0));
     REQUIRE(f.stats.line_pin_stall_cycles == 0);
-    REQUIRE(f.stats.write_ack_pin_stall_cycles == 0);
     REQUIRE(f.cache.next_stall_reason() == CacheStallReason::NONE);
 }
 
@@ -262,8 +315,8 @@ TEST_CASE("Write-around: chain pins are untouched", "[cache][write_around]") {
     std::array<uint32_t, WARP_SIZE> results{};
 
     // A primary load miss with a dependent secondary: the fill installs the
-    // line and pins it until the chain drains. That pin is the *chain* pin and
-    // the policy knob does not touch it.
+    // line and pins it until the chain drains. That chain pin is the design's
+    // only pin reason (spec §5.3.1) and write-around does not touch it.
     f.claim(/*warp_id=*/0);
     REQUIRE(f.cache.process_load(9 * LINE_SIZE, 0, FULL_MASK, results, 0, 0, 0));
     f.cache.commit();
@@ -276,4 +329,78 @@ TEST_CASE("Write-around: chain pins are untouched", "[cache][write_around]") {
     f.cache.handle_responses();
     f.cache.commit();
     REQUIRE(f.cache.pinned_line_count() == 1);
+}
+
+// Chain-pinned set, driven by the same fixture: the pin gates a load miss that
+// would install a conflicting tag, and does not gate a store that installs
+// nothing. Both arms run against the identical pinned state, so the pair is
+// the arbitration edge rather than two unrelated observations.
+namespace {
+
+// Leaves set `line % NUM_SETS` chain-pinned by `line` with two load secondaries
+// still to drain, so the pin survives the probe cycle's drain of the first.
+// Returns with the fill's response popped and every stage committed.
+void pin_set_via_chain(WriteAroundFixture& f, uint32_t line) {
+    std::array<uint32_t, WARP_SIZE> results{};
+    for (uint32_t warp = 0; warp < 3; ++warp) {
+        f.claim(warp);
+        REQUIRE(f.cache.process_load(line * LINE_SIZE, warp, FULL_MASK, results,
+                                     warp, 0, 0));
+        f.cache.commit();
+    }
+    REQUIRE(f.cache.secondary_mshr_count() == 2);
+
+    f.tick_mem(MEM_LATENCY);
+    // The fill installs the line and sets the chain pin. Committing the
+    // response FIFO here retires the fill so the next evaluate does not
+    // reprocess it as a same-cycle install.
+    f.cache.evaluate();
+    f.cache.commit();
+    f.gather_file.commit();
+    f.commit_mem_fifos();
+    REQUIRE(f.cache.pinned_line_count() == 1);
+    REQUIRE(f.cache.secondary_mshr_count() == 2);
+}
+
+} // namespace
+
+TEST_CASE("Write-around: a chain-pinned set gates a conflicting load but not a store",
+          "[cache][write_around]") {
+    constexpr uint32_t kPinnedLine = 9;
+    const uint32_t conflicting_line = kPinnedLine + NUM_SETS;  // same set
+
+    SECTION("a conflicting load miss stalls LINE_PINNED") {
+        WriteAroundFixture f;
+        std::array<uint32_t, WARP_SIZE> results{};
+        pin_set_via_chain(f, kPinnedLine);
+
+        f.claim(/*warp_id=*/2);
+        f.cache.evaluate();
+        REQUIRE_FALSE(f.cache.process_load(conflicting_line * LINE_SIZE, 2, FULL_MASK,
+                                           results, 5, 0, 0));
+        REQUIRE(f.cache.next_stall_reason() == CacheStallReason::LINE_PINNED);
+        REQUIRE(f.stats.line_pin_stall_cycles == 1);
+    }
+
+    SECTION("a store to the same conflicting line is written around unstalled") {
+        WriteAroundFixture f;
+        pin_set_via_chain(f, kPinnedLine);
+        const uint64_t pin_stalls_before = f.stats.line_pin_stall_cycles;
+
+        // Spec §5.3.1 *Allocation*: a written-around store reaches neither the
+        // MSHR gate nor the pin gate -- it installs no tag and consumes no
+        // MSHR, so it is admitted on write-buffer depth and lane<->line
+        // availability alone.
+        f.cache.evaluate();
+        REQUIRE(f.cache.process_store(conflicting_line, 2, 5, 0, 0));
+        REQUIRE(f.stats.write_around_store_misses == 1);
+        REQUIRE(f.stats.line_pin_stall_cycles == pin_stalls_before);
+        REQUIRE(f.cache.next_stall_reason() != CacheStallReason::LINE_PINNED);
+        REQUIRE_FALSE(f.cache.next_stalled());
+        f.cache.commit();
+        REQUIRE(f.cache.write_buffer_size() == 1);
+        // The pinned line is still resident and still pinned: the store
+        // installed nothing and evicted nothing.
+        REQUIRE(f.cache.pinned_line_count() == 1);
+    }
 }

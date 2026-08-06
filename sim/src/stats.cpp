@@ -207,11 +207,10 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Line pin stall cycles:     " << line_pin_stall_cycles << "\n";
     out << "Secondary drain cycles:    " << secondary_drain_cycles << "\n";
     out << "Fill conflict retry cycles:" << fill_conflict_retry_cycles << "\n";
-    out << "Write-ack pin stall cycles:" << write_ack_pin_stall_cycles << "\n";
-    out << "Write throttle stall cycles:" << write_throttle_stall_cycles << "\n";
     out << "Write buffer port conflict cycles:" << write_buffer_port_conflict_cycles << "\n";
     out << "Write-around store misses: " << write_around_store_misses << "\n";
     out << "Read screen hold cycles:   " << read_screen_hold_cycles << "\n";
+    out << "Port order hold cycles:    " << external_read_order_hold_cycles << "\n";
     out << "Line port busy cycles:     " << line_port_busy_cycles << "\n";
     out << "Line port wait (fill):     " << line_port_wait_fill_cycles << "\n";
     out << "Line port wait (drain):    " << line_port_wait_drain_cycles << "\n";
@@ -423,11 +422,10 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"line_pin_stall_cycles\": " << line_pin_stall_cycles << ",\n";
     out << "  \"secondary_drain_cycles\": " << secondary_drain_cycles << ",\n";
     out << "  \"fill_conflict_retry_cycles\": " << fill_conflict_retry_cycles << ",\n";
-    out << "  \"write_ack_pin_stall_cycles\": " << write_ack_pin_stall_cycles << ",\n";
-    out << "  \"write_throttle_stall_cycles\": " << write_throttle_stall_cycles << ",\n";
     out << "  \"write_buffer_port_conflict_cycles\": " << write_buffer_port_conflict_cycles << ",\n";
     out << "  \"write_around_store_misses\": " << write_around_store_misses << ",\n";
     out << "  \"read_screen_hold_cycles\": " << read_screen_hold_cycles << ",\n";
+    out << "  \"external_read_order_hold_cycles\": " << external_read_order_hold_cycles << ",\n";
     out << "  \"line_port_busy_cycles\": " << line_port_busy_cycles << ",\n";
     out << "  \"line_port_wait_fill_cycles\": " << line_port_wait_fill_cycles << ",\n";
     out << "  \"line_port_wait_drain_cycles\": " << line_port_wait_drain_cycles << ",\n";

@@ -114,8 +114,9 @@ public:
 
     // Separate write-ack channel. External memory delivers write
     // completions here, NOT on the read-fill response queue, so the cache
-    // can drain write acks unconditionally every cycle (the deadlock fix:
-    // a write-ack pin would otherwise never clear when a fill is deferred).
+    // drains them unconditionally every cycle regardless of fill deferral;
+    // the drained ack carries no cache-side accounting and is the durability
+    // signal kernel completion waits on (spec 5.6.1).
     // Same cross-stage discipline as the response channel.
     virtual bool current_has_write_ack() const = 0;
     virtual const MemoryResponse& current_write_ack_front() const = 0;

@@ -219,9 +219,9 @@ private:
     // from the acceptance of the line's LAST chunk by AddTransaction, not
     // from submission into the request FIFO: under WillAcceptTransaction
     // backpressure or a deep FIFO backlog, submission-anchored timing would
-    // release the ack (and the cache's write-through pin, spec §5.3.2)
-    // before the write ever reached DRAM. This is 1:1 with the cache's
-    // outstanding-write counter by construction.
+    // report the write durable before it ever reached DRAM. The ack is what
+    // retires a write from the backend's outstanding-write set, so it gates
+    // both kernel-completion durability and the same-address read hold below.
     struct PendingWriteAck {
         uint32_t line_addr = 0;
         uint64_t release_dram_tick = 0;
@@ -237,6 +237,16 @@ private:
                      bool is_write);
     void issue_read_chunks(uint32_t line_addr, uint32_t mshr_id);
     void start_write_burst(uint32_t line_addr);
+    // Same-address port ordering (spec §5.6.1): true while any write to
+    // `line_addr` is still outstanding inside the backend — submitted but not
+    // yet retired by its write completion. The outstanding set is exactly the
+    // two write-ack FIFOs below (unscheduled, then commit-latency pending);
+    // this is the small address list plus an equality compare that the port's
+    // ordering guarantee costs in hardware, not a scheduler. A read command
+    // that matches is held at the outbound port, so the port never presents a
+    // read ahead of an earlier overlapping write and the ordering the DRAM
+    // controller sees matches the order the SM issued.
+    bool write_outstanding_to_line(uint32_t line_addr) const;
     void deliver_read_response(const MemoryResponse& resp, uint64_t submit_cycle);
 
     const SimConfig& cfg_;  // config (back-pointer)
@@ -266,11 +276,12 @@ private:
     //   - read responses: at most one per in-flight MSHR plus one per
     //     in-flight copy-engine line buffer, so
     //     num_mshrs + copy_engine_max_inflight (spec sec 5.3.4).
-    //   - write acks: the cache caps enqueued-but-unacked write-throughs at
-    //     max_outstanding_writes; the synthetic write ack is 1:1 with
-    //     submit_write, so the write-ack queue holds a subset of those. The
-    //     chunks_per_line cushion absorbs the bounded same-cycle
-    //     multi-enqueue overshoot.
+    //   - write acks: a write is outstanding either unscheduled (bounded by
+    //     write_buffer_depth, the write region's own line bound) or inside its
+    //     commit-latency window. At most one write graduates into that window
+    //     per DRAM tick, so at most write_commit_latency_tck of them are
+    //     counting down at once. The chunks_per_line cushion absorbs the
+    //     bounded same-cycle multi-release overshoot.
     uint32_t read_response_queue_capacity_;  // config
     uint32_t write_ack_queue_capacity_;      // config
     // Synthetic write-ack durability latency: DRAM cycles from a write being
@@ -336,8 +347,10 @@ private:
     // the same tick — the literal RTL wr_en && !stall AND-gate translation.
     Wire<bool> request_stall_;
 
-    // Write acks whose line has NOT yet fully issued to DRAM. One line_addr
-    // per submit_write, in submit order — which is also the order the
+    // Write acks whose line has NOT yet fully issued to DRAM. Together with
+    // pending_write_acks_ this pair IS the backend's outstanding-write address
+    // list, which write_outstanding_to_line() scans. One line_addr per
+    // submit_write, in submit order — which is also the order the
     // request FIFO issues write chunks, so the head entry is always the
     // write whose chunks are draining next. Produced by the fabric half
     // (stage_push in submit_write); consumed by the DRAM half (stage_pop

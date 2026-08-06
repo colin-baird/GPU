@@ -17,10 +17,9 @@ struct CacheTag {
     bool valid = false;
     uint32_t tag = 0;
     // The "chain pin": set when a primary fill installs a line and has a
-    // non-empty dependent chain; cleared when the last secondary drains.
-    // This is one of two pin reasons combined by L1Cache::is_pinned() — the
-    // other is the per-set outstanding-write counter (write-ack pin). A
-    // different-tag miss into a pinned set (either reason) stalls LINE_PINNED.
+    // non-empty dependent chain; cleared when the last secondary drains. It is
+    // the design's only pin reason — a different-tag miss into a pinned set
+    // stalls LINE_PINNED, and a fill that would evict one is deferred.
     bool pinned = false;
 };
 
@@ -36,11 +35,16 @@ struct PendingCacheFill {
 // what an operator needs to see; PORT_BUSY is the transient
 // at-most-`WARP_SIZE / line_port_beat_lanes`-cycle occupancy of the
 // lane<->line network and is reported only when nothing deeper is blocking.
+// READ_SCREENED is per-address (a load miss held behind an overlapping
+// buffered write-through, §5.3.2's read-ordering screen), so it is never
+// returned by the pure-state accessor — it surfaces only through the
+// in-evaluate stall wire when process_load refuses the command.
 enum class CacheStallReason : uint8_t {
     NONE,
     MSHR_FULL,
     WRITE_BUFFER_FULL,
     LINE_PINNED,
+    READ_SCREENED,
     PORT_BUSY
 };
 
@@ -48,8 +52,8 @@ enum class CacheStallReason : uint8_t {
 enum class LinePortDirection : uint8_t {
     // line -> lane: hit extraction, fill extraction, secondary-load drain.
     GATHER,
-    // lane -> line: store compose on a hit, on a write-allocate fill, and on
-    // a secondary-store drain.
+    // lane -> line: store compose on a hit, on a write-around store miss, and
+    // on a secondary-store drain.
     SCATTER
 };
 
@@ -138,16 +142,11 @@ public:
     // `line_port_beat_lanes` is the width of the shared lane<->line network
     // (SimConfig::line_port_beat_lanes, spec §5.3.1 *Port model*); it must
     // divide WARP_SIZE. The default WARP_SIZE gives one beat per operation.
-    // `write_allocate` selects the store-miss policy (SimConfig::
-    // l1_write_allocate): true = write-through + write-allocate (the
-    // architectural default, spec §5.3), false = write-around. See the
-    // write-around block comment in process_store().
     L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
-            uint32_t write_buffer_depth, uint32_t max_outstanding_writes,
+            uint32_t write_buffer_depth,
             ExternalMemoryInterface& mem_if,
             LoadGatherBufferFile& gather_file, Stats& stats,
-            uint32_t line_port_beat_lanes = WARP_SIZE,
-            bool write_allocate = true);
+            uint32_t line_port_beat_lanes = WARP_SIZE);
 
     // Direct synchronous API. Used by tests and called internally by
     // L1Cache::evaluate to process the REGISTERED current load/store cmd
@@ -188,9 +187,9 @@ public:
     // PORT_BUSY > NONE (see the CacheStallReason ordering rule above).
     CacheStallReason next_cmd_stall_reason() const;
 
-    // Handle one pending memory response (MSHR fill) per cycle. Load fills
-    // deposit lane data into the owning warp's gather buffer; store fills push
-    // the line into the write buffer.
+    // Handle one pending memory response (MSHR fill) per cycle. A fill
+    // deposits the primary load's lane data into the owning warp's gather
+    // buffer and installs the tag; chained secondaries drain on later cycles.
     void handle_responses();
 
     // Drain write buffer
@@ -238,31 +237,20 @@ private:
     uint32_t get_tag(uint32_t addr) const;
     uint32_t get_line_addr(uint32_t addr) const;
     bool any_pinned_tag() const;
-    // Effective line pin: the chain pin (CacheTag::pinned) OR the write-ack
-    // pin (a non-zero per-set outstanding-write count). Reads the REGISTERED
-    // current_ slots only. Under write-around the write-ack term is inert —
-    // no write-through pins its set — so this degenerates to the chain pin.
-    bool is_pinned(uint32_t set) const;
-    // True when the global enqueued-but-unacked write-through count is at the
-    // max_outstanding_writes ceiling. Reads the REGISTERED current_ scalar.
-    // Constant false under write-around (the cap is not accounted).
-    bool outstanding_writes_at_cap() const;
-    // Write-around read-ordering screen: true when `line_addr` matches any
+    // Read-ordering screen (spec §5.3.2): true when `line_addr` matches any
     // entry still resident in the write buffer, which makes an external read
     // of that line ineligible for submission this cycle (the matching write
     // drains first). Models the simple hardware — a per-entry line-address
     // equality against the depth-`write_buffer_depth_` buffer. Reads the
-    // REGISTERED committed FIFO. Only consulted under write-around; the
-    // write-ack pin plays this role under write-allocate.
+    // REGISTERED committed FIFO.
     bool write_buffer_holds_line(uint32_t line_addr) const;
     // Single, fallible wrapper for all write-buffer enqueues. The write
     // buffer has one enqueue port per cycle: the first caller claims it and
-    // stages the push (applied at commit()) plus the per-set / global
-    // outstanding-write counter increments, returning true; a later caller
+    // stages the push (applied at commit()), returning true; a later caller
     // this cycle finds the port claimed and returns false without staging
-    // anything. Callers must confirm admission (write-buffer depth AND
-    // outstanding_writes_at_cap()) before invoking it, and must perform any
-    // tag install / MSHR free / pin clear only on a true return.
+    // anything. Callers must confirm write-buffer depth admission before
+    // invoking it, and must perform any tag install / MSHR free / pin clear
+    // only on a true return.
     bool queue_write_through(uint32_t line_addr);
 
     // ── Shared lane<->line network (spec §5.3.1 *Port model*) ──────────────
@@ -315,8 +303,6 @@ private:
     // commit() applies pop-then-push and clears the staging slots.
     RegFifo<uint32_t> write_buffer_;
     uint32_t write_buffer_depth_;     // config
-    uint32_t max_outstanding_writes_; // config
-    bool write_allocate_;             // config
     ExternalMemoryInterface& mem_if_; // config (back-pointer)
     LoadGatherBufferFile& gather_file_;  // config (back-pointer)
     Stats& stats_;                    // config (back-pointer)
@@ -345,14 +331,6 @@ private:
     Wire<int32_t> fill_installed_set_{-1};
     // REGISTERED deferred-fill carrier.
     Reg<PendingCacheFill> pending_fill_;
-    // Write-ack pin state, REGISTERED. outstanding_writes_[set] counts
-    // enqueued-but-unacked write-throughs to that set: a queued write-through
-    // pins its set until the external write ack returns. The total scalar
-    // is the running sum — the state of the global max_outstanding_writes
-    // cap. Enqueues increment next_; write-ack consumption decrements next_;
-    // commit() flips.
-    Reg<std::vector<uint32_t>> outstanding_writes_;
-    Reg<uint32_t> outstanding_writes_total_;
     // REGISTERED trace event slots — written next_mut() during evaluate,
     // flipped by commit, read post-commit by TimingModel::record_cycle_trace.
     Reg<CacheMissTraceEvent> last_miss_event_;

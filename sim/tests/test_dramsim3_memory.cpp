@@ -434,9 +434,10 @@ TEST_CASE("DRAMSim3Memory: worst-case cache traffic never drops requests",
     //     respecting submit_*'s bool return (drain_write_buffer pops only on
     //     success), the FIFO never overflows and no request is dropped.
     //   - The read response queue stays within `read_response_queue_capacity_`
-    //     = num_mshrs, and the write-ack queue within `write_ack_queue_capacity_`
-    //     = max_outstanding_writes + chunks_per_line. Each is asserted at its
-    //     push site in DRAMSim3Memory.
+    //     = num_mshrs + copy_engine_max_inflight, and the write-ack queue
+    //     within `write_ack_queue_capacity_` = write_buffer_depth +
+    //     write_commit_latency_tck + chunks_per_line (spec sec 5.6). Each is
+    //     asserted at its push site in DRAMSim3Memory.
     //
     // Drives the backend at peak production: every cycle, allocate any free
     // MSHR for a fresh read AND attempt to drain one entry from a wb_depth-
@@ -444,10 +445,9 @@ TEST_CASE("DRAMSim3Memory: worst-case cache traffic never drops requests",
     // write_assembly collapsing so the bound is exercised, not bypassed.
     // Cache-side drain models the post-split L1Cache::handle_responses (at
     // most one write ack AND at most one read fill per cycle) and
-    // L1Cache::drain_write_buffer (pop only when submit succeeds). Write
-    // submission additionally models the outstanding-write cap: a write is
-    // refused once max_outstanding_writes writes are enqueued-but-unacked,
-    // which is what bounds the write-ack queue.
+    // L1Cache::drain_write_buffer (pop only when submit succeeds), so the only
+    // thing bounding the backend's outstanding writes is the write region's
+    // own backpressure -- which is what the write-ack queue bound rests on.
     Stats stats;
     SimConfig cfg = make_dramsim3_config(4, "stress");
     cfg.write_buffer_depth = 4;
@@ -473,11 +473,10 @@ TEST_CASE("DRAMSim3Memory: worst-case cache traffic never drops requests",
     uint32_t writes_dropped   = 0;
     uint32_t write_submit_rejected = 0;
     uint32_t read_submit_rejected  = 0;
-    uint32_t write_throttle_rejected = 0;  // refused by the outstanding-write cap
     std::deque<uint32_t> write_buffer;  // models L1Cache::write_buffer_
-    // Line addrs submitted but not yet acked-and-consumed. Its size is the
-    // count of enqueued-but-unacked write-throughs — the outstanding-write
-    // cap's state in this test model.
+    // Line addrs submitted but not yet acked-and-consumed — the backend's
+    // outstanding-write set as this test model sees it. Every submit must
+    // produce exactly one ack for exactly one of these.
     std::set<uint32_t> writes_in_flight;
 
     auto next_free_mshr = [&]() -> int {
@@ -541,11 +540,7 @@ TEST_CASE("DRAMSim3Memory: worst-case cache traffic never drops requests",
         }
         if (!write_buffer.empty()) {
             const uint32_t addr = write_buffer.front();
-            // Model the outstanding-write cap: refuse a new write-through
-            // when max_outstanding_writes are already enqueued-but-unacked.
-            if (writes_in_flight.size() >= cfg.max_outstanding_writes) {
-                ++write_throttle_rejected;
-            } else if (mem.submit_write(addr)) {
+            if (mem.submit_write(addr)) {
                 write_buffer.pop_front();
                 writes_in_flight.insert(addr);
                 ++writes_submitted;
@@ -634,7 +629,7 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
     LoadGatherBufferFile gather_file(kNumWarps, stats);
     L1Cache cache(/*cache_size=*/4096, cfg.cache_line_size_bytes,
                   cfg.num_mshrs, cfg.write_buffer_depth,
-                  cfg.max_outstanding_writes, mem, gather_file, stats);
+                  mem, gather_file, stats);
 
     auto pump_one_cycle = [&]() {
         // cache.evaluate() calls handle_responses internally; do NOT
@@ -760,83 +755,6 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
     CHECK(cache.write_buffer_size() == 0u);
 }
 
-TEST_CASE("DRAMSim3Memory + L1Cache: write-ack pin survives a store->load "
-          "across a conflicting access", "[dramsim3_memory]") {
-    // Write-ack line pinning integration case under the DDR3 backend: a store
-    // hit pins its set until the external write ack; a conflicting
-    // different-tag access cannot evict the line while the write is in flight,
-    // so a later load to the stored address still hits. The whole chain
-    // terminates (is_idle) and write_ack_pin_stall_cycles is non-zero.
-    Stats stats;
-    SimConfig cfg = make_dramsim3_config(4, "writeackpin");
-    constexpr uint32_t kNumWarps = 4;
-    MemFixture f(cfg, stats);
-    auto& mem = f.mem;
-    LoadGatherBufferFile gather_file(kNumWarps, stats);
-    L1Cache cache(/*cache_size=*/4096, cfg.cache_line_size_bytes,
-                  cfg.num_mshrs, cfg.write_buffer_depth,
-                  cfg.max_outstanding_writes, mem, gather_file, stats);
-
-    const uint32_t num_sets = 4096u / cfg.cache_line_size_bytes;
-    const uint32_t line_a = 0;            // set 0, tag 0
-    const uint32_t line_b = num_sets;     // set 0, tag 1 (conflicts with A)
-
-    auto pump = [&]() {
-        cache.evaluate();
-        // Stage split + cross-stage commit.
-        mem.evaluate_fabric();
-        mem.evaluate_dram();
-        cache.drain_write_buffer();
-        cache.commit();
-        mem.commit();
-        f.commit_cross_stage();
-        gather_file.commit();
-    };
-
-    // Install line A via a load miss.
-    gather_file.claim(0, 1, 0, 0, 0);
-    gather_file.commit();
-    gather_file.evaluate();
-    std::array<uint32_t, WARP_SIZE> results{};
-    REQUIRE(cache.process_load(line_a * cfg.cache_line_size_bytes, 0, 0xFFFFFFFFu,
-                               results, /*issue_cycle=*/1, 0, 0));
-    cache.commit();
-    mem.commit();
-    for (uint32_t i = 0; i < 5000 && !gather_file.current_has_result(); ++i) pump();
-    REQUIRE(gather_file.current_has_result());
-    (void)gather_file.consume_result();
-    cache.commit();
-    gather_file.commit();
-
-    // Store hit to A queues a write-through, pinning set 0.
-    REQUIRE(cache.process_store(line_a, /*warp_id=*/0, /*issue_cycle=*/2, 0, 0));
-    cache.commit();
-
-    // A conflicting different-tag store to set 0 cannot evict A while A's
-    // write is in flight — it stalls LINE_PINNED on the write-ack pin.
-    REQUIRE_FALSE(cache.process_store(line_b, 0, /*issue_cycle=*/3, 0, 0));
-    cache.commit();
-    REQUIRE(stats.write_ack_pin_stall_cycles > 0u);
-
-    // The store->load guarantee: a load to A still hits — A was not evicted.
-    gather_file.claim(1, 2, 0, 0, 0);
-    gather_file.commit();
-    gather_file.evaluate();
-    REQUIRE(cache.process_load(line_a * cfg.cache_line_size_bytes, 1, 0xFFFFFFFFu,
-                               results, /*issue_cycle=*/4, 0, 0));
-    REQUIRE(stats.load_hits >= 1u);
-    cache.commit();
-    gather_file.commit();
-
-    // Drive to completion: the write ack arrives on the write-ack channel,
-    // the pin clears, and the whole system terminates.
-    for (uint32_t i = 0; i < 20000 && !(cache.is_idle() && mem.is_idle()); ++i) {
-        pump();
-    }
-    REQUIRE(cache.is_idle());
-    REQUIRE(mem.is_idle());
-}
-
 TEST_CASE("DRAMSim3Memory: same-line writes each get their own write ack",
           "[dramsim3_memory]") {
     // Regression for the write-ack folding deadlock. DRAMSim3 folds multiple
@@ -898,8 +816,8 @@ TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
     // AddTransaction, not from submit_write. If the timer instead started
     // when chunks entered the request FIFO, a FIFO backlog deeper than the
     // commit latency would release every ack on a submit-anchored schedule
-    // while its chunks were still queued -- the ack (and the cache's
-    // write-through pin release) would precede the write reaching DRAM.
+    // while its chunks were still queued -- the ack, the durability signal
+    // completion waits on, would precede the write reaching DRAM.
     //
     // Construct the backlog deterministically by making the DRAM clock 4x
     // SLOWER than the fabric clock (ticks_per_fabric = 0.25 -> at most one
@@ -915,7 +833,6 @@ TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
     cfg.fpga_clock_mhz = 400.0;
     cfg.dram_clock_mhz = 100.0;   // ticks_per_fabric = 0.25
     cfg.write_buffer_depth = 6;
-    cfg.max_outstanding_writes = 6;
     cfg.dramsim3_request_fifo_depth =
         (4 + cfg.copy_engine_max_inflight + 6) * 4;
     cfg.validate();
@@ -1269,7 +1186,6 @@ TEST_CASE("DRAMSim3Memory: the write-region bound covers queued and in-burst chu
     Stats stats;
     SimConfig cfg = make_port_config("writeregionqueued", 400.0, 100.0);
     cfg.write_buffer_depth = 2;
-    cfg.max_outstanding_writes = 4;
     cfg.dramsim3_request_fifo_depth =
         (cfg.num_mshrs + cfg.copy_engine_max_inflight + cfg.write_buffer_depth) *
         (cfg.cache_line_size_bytes / cfg.dramsim3_bytes_per_burst);
@@ -1352,4 +1268,143 @@ TEST_CASE("DRAMSim3Memory: idle stays false while the outbound port has work "
     }
     // The read is in flight and the write is unacked: both are counted.
     CHECK(mem.in_flight_count() >= 2u);
+}
+
+// ---------------------------------------------------------------------------
+// Same-address port ordering (spec sec 5.6.1, backend item 5).
+//
+// The f2h_sdram port executes overlapping-address transactions in the order it
+// receives them, and sec 5.4's store->load closure rests on that sentence.
+// DRAMSim3 is a DRAM controller with its own queue policy and will reorder an
+// overlapping read past a queued write, so the backend models the port
+// contract explicitly: a read command is held at the outbound port while any
+// write to its line is still outstanding -- submitted and not yet retired by
+// its write completion.
+// ---------------------------------------------------------------------------
+
+// Runs one read of `read_line` behind one write of `write_line`, and reports
+// how long the read took to complete plus how many cycles it spent held.
+namespace {
+
+struct ReadBehindWrite {
+    uint32_t cycles_to_response = 0;
+    uint64_t hold_cycles = 0;
+    uint64_t cycles_to_write_ack = 0;
+};
+
+ReadBehindWrite read_behind_write(const char* tag, uint32_t write_line,
+                                  uint32_t read_line) {
+    ReadBehindWrite result;
+    Stats stats;
+    SimConfig cfg = make_dramsim3_config(4, tag);
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+
+    // The write goes first; the read of a possibly-overlapping line follows
+    // one cycle later, while the write is still outstanding in the backend.
+    REQUIRE(mem.submit_write(write_line));
+    f.mem.commit();
+    f.commit_cross_stage();
+    mem.set_next_read_request(read_line, 0);
+    f.mem.commit();
+    f.commit_cross_stage();
+
+    uint32_t cycles = 0;
+    while (!mem.current_has_response() && cycles < MAX_EVALUATES) {
+        f.tick();
+        ++cycles;
+        if (result.cycles_to_write_ack == 0 && mem.current_has_write_ack()) {
+            result.cycles_to_write_ack = cycles;
+        }
+    }
+    REQUIRE(mem.current_has_response());
+    REQUIRE(mem.current_response_front().line_addr == read_line);
+    result.cycles_to_response = cycles;
+    result.hold_cycles = stats.external_read_order_hold_cycles;
+    return result;
+}
+
+}  // namespace
+
+TEST_CASE("DRAMSim3Memory: a read never overtakes an outstanding write to its line",
+          "[dramsim3_memory]") {
+    // Same line: the read may not be presented to the DRAM model until the
+    // write's completion has retired it from the backend's outstanding set, so
+    // the read lands strictly after the write ack. A read of a DIFFERENT line
+    // is the control -- it is not held at all, and completes sooner.
+    constexpr uint32_t kLine = 0x40;
+    constexpr uint32_t kOtherLine = 0x41;
+
+    const ReadBehindWrite overlapping =
+        read_behind_write("readorderhold", kLine, kLine);
+    const ReadBehindWrite disjoint =
+        read_behind_write("readorderfree", kLine, kOtherLine);
+
+    // The overlapping read was held, and only the overlapping one.
+    REQUIRE(overlapping.hold_cycles > 0);
+    REQUIRE(disjoint.hold_cycles == 0);
+    // It was held until the write was durable, not merely until the write's
+    // burst left the port.
+    REQUIRE(overlapping.cycles_to_write_ack > 0);
+    REQUIRE(overlapping.cycles_to_response > overlapping.cycles_to_write_ack);
+    // And the hold is what costs it the time: the disjoint read of the same
+    // backend, behind the same write, completes earlier.
+    REQUIRE(overlapping.cycles_to_response > disjoint.cycles_to_response);
+}
+
+TEST_CASE("DRAMSim3Memory: a held read yields the port to the write it waits on",
+          "[dramsim3_memory]") {
+    // The no-deadlock half of the same-address hold (spec sec 5.6.1): a held
+    // read must not keep the port, or a saturated write region plus a
+    // same-line pending read would starve both queues permanently -- the
+    // writes cannot drain because the read holds the port, and the read cannot
+    // issue because the writes have not retired.
+    //
+    // Every write here targets the line the read wants, so the hold is
+    // asserted continuously from the moment the read is queued until the last
+    // write retires. If the held read kept the port, nothing would ever
+    // complete and the pump below would run out its cap.
+    Stats stats;
+    SimConfig cfg = make_dramsim3_config(4, "readorderyield");
+    MemFixture f(cfg, stats);
+    auto& mem = f.mem;
+    constexpr uint32_t kLine = 0x50;
+    const uint32_t writes = cfg.write_buffer_depth;
+
+    // Saturate the write region with same-line writes, one per cycle.
+    for (uint32_t i = 0; i < writes; ++i) {
+        REQUIRE(mem.submit_write(kLine));
+        f.mem.commit();
+        f.commit_cross_stage();
+    }
+    // The read arrives with every one of them outstanding.
+    mem.set_next_read_request(kLine, 0);
+    f.mem.commit();
+    f.commit_cross_stage();
+
+    uint32_t acks = 0;
+    uint32_t cycles = 0;
+    while ((acks < writes || !mem.current_has_response()) &&
+           cycles < MAX_EVALUATES) {
+        f.tick();
+        ++cycles;
+        while (mem.current_has_write_ack()) {
+            REQUIRE(pop_write_ack(f).line_addr == kLine);
+            ++acks;
+            f.commit_cross_stage();
+        }
+    }
+    // Both queues drained: the writes made progress under the hold, and the
+    // read issued once they had.
+    REQUIRE(acks == writes);
+    REQUIRE(mem.current_has_response());
+    REQUIRE(mem.current_response_front().line_addr == kLine);
+    REQUIRE(stats.external_read_order_hold_cycles > 0);
+
+    (void)pop_response(f);
+    f.commit_cross_stage();
+    for (uint32_t i = 0; i < 4u * cfg.cache_line_size_bytes && !mem.is_idle(); ++i) {
+        f.tick();
+    }
+    REQUIRE(mem.is_idle());
 }

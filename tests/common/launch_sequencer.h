@@ -209,8 +209,8 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
         std::fprintf(stderr,
                      "MEM %s cycles=%llu hit=%llu miss=%llu ld_hit=%llu "
                      "ld_miss=%llu st_hit=%llu st_miss=%llu wa_st_miss=%llu "
-                     "rd_screen=%llu mshr_stall=%llu wb_stall=%llu "
-                     "pin_stall=%llu wack_pin_stall=%llu throttle=%llu "
+                     "rd_screen=%llu port_hold=%llu mshr_stall=%llu "
+                     "wb_stall=%llu pin_stall=%llu "
                      "merged_ld=%llu merged_st=%llu gb_stall=%llu "
                      "ext_rd=%llu ext_wr=%llu\n",
                      step.elf_path.c_str(),
@@ -223,11 +223,10 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                      static_cast<unsigned long long>(s.store_misses),
                      static_cast<unsigned long long>(s.write_around_store_misses),
                      static_cast<unsigned long long>(s.read_screen_hold_cycles),
+                     static_cast<unsigned long long>(s.external_read_order_hold_cycles),
                      static_cast<unsigned long long>(s.mshr_stall_cycles),
                      static_cast<unsigned long long>(s.write_buffer_stall_cycles),
                      static_cast<unsigned long long>(s.line_pin_stall_cycles),
-                     static_cast<unsigned long long>(s.write_ack_pin_stall_cycles),
-                     static_cast<unsigned long long>(s.write_throttle_stall_cycles),
                      static_cast<unsigned long long>(s.mshr_merged_loads),
                      static_cast<unsigned long long>(s.mshr_merged_stores),
                      static_cast<unsigned long long>(s.gather_buffer_stall_cycles),

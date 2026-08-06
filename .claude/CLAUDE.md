@@ -23,7 +23,7 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
 - **Warps:** 32 threads per warp, 4–8 resident warps per SM (parameterizable)
 - **Tensor core:** 16×16 weight-stationary systolic array (INT8×INT8→INT32), fed exclusively from shared memory, accumulating into an SM-global Tensor Memory (TMEM, 32 banks × 512 rows); async multi-outstanding via an orchestrator FIFO with per-warp outstanding counters
 - **Execution units:** ALU, pipelined multiply, iterative divide, LD/ST, SFU (special functions; serves TLOOKUP too), tensor orchestrator (TENSOR) — each with independent dispatch controllers
-- **Memory:** Direct-mapped L1 data cache (write-through, write-allocate), MSHRs for non-blocking misses, address coalescing, external memory via Avalon-MM behind a swappable bus wrapper
+- **Memory:** Direct-mapped L1 data cache (write-through, no-write-allocate — store misses write around the cache under byte enables), MSHRs for non-blocking load misses, address coalescing, external memory via Avalon-MM behind a swappable bus wrapper
 - **Host interface:** CSR register block for kernel configuration, DMA engine for loading instruction and lookup table BRAMs before launch
 
 ## Key References

@@ -254,7 +254,7 @@ literal string `at_rest`, so rest-cause is visible at a glance in the GUI:
 | `WAIT_CPWAIT` | Scheduler reported `AT_CPWAIT` — a `CPWAIT imm` warp is held because its own outstanding-**copy** counter is still `> imm` (`imm` is the unsigned 12-bit wait threshold; `imm = 0` is a full drain, meaning "every descriptor this warp enqueued has landed in the scratchpad"). Consumed at issue like `TWAIT` once the counter falls to `<= imm`. Counted in `cpwait_stall_cycles`. |
 | `WAIT_ROUND_ROBIN` | Scheduler reported `READY_NOT_SELECTED` — warp was eligible but lost the round-robin arbitration. |
 | `WAIT_L1_MSHR` | The cache reported `CacheStallReason::MSHR_FULL` while this warp was in the coalescer. |
-| `WAIT_L1_WRITE_BUFFER` | Cache reported `WRITE_BUFFER_FULL`, or a store fill is blocked by the write buffer. |
+| `WAIT_L1_WRITE_BUFFER` | Cache reported `WRITE_BUFFER_FULL` or `READ_SCREENED` (a load miss held behind an overlapping buffered write-through — it is waiting for the write buffer to drain), or a store-secondary drain is blocked by the write buffer. |
 | `WAIT_L1_LINE_PORT` | Cache reported `CacheStallReason::PORT_BUSY` — the shared lane↔line network (spec §5.3.1 *Port model*) is still serving an earlier extraction or compose, so no command can cross the lane/line boundary this cycle. Rendered as the slice name `wait_l1_line_port`. Never observed at the degenerate one-beat `line_port_beat_lanes = 32` (the network is never busy at a cycle boundary); routine at the default of 8, where every crossing holds the network 4 beats; quantified by `line_port_wait_cmd_cycles`. |
 | `WAIT_MEMORY_RESPONSE` | Warp is in `MEMORY_WAIT` (see above); set automatically on MSHR-populated slices. |
 | `WAIT_WRITEBACK` | Warp is in `WRITEBACK_WAIT` (result parked, arbiter has not yet consumed). |
@@ -736,16 +736,16 @@ header lines precede all records:
 
 ```
 # memory-boundary-trace v1
-CONFIG num_mshrs=<n> copy_engine_max_inflight=<n> write_buffer_depth=<n> max_outstanding_writes=<n> cache_line_size_bytes=<n> external_memory_latency_cycles=<n> memory_backend=<name>
+CONFIG num_mshrs=<n> copy_engine_max_inflight=<n> write_buffer_depth=<n> cache_line_size_bytes=<n> external_memory_latency_cycles=<n> memory_backend=<name>
 ANCHOR real=<r>
 ```
 
 `CONFIG` echoes what a replay harness needs to size its DUT and interpret the
 stream: the two id ranges (`[0, num_mshrs)` = L1 MSHR file,
 `[num_mshrs, num_mshrs + copy_engine_max_inflight)` = copy-engine line
-buffers, spec §5.3.4), the two occupancy bounds the request stream is subject
-to (`write_buffer_depth`, `max_outstanding_writes`), the line granularity, and
-the backend's identity and nominal latency. `external_memory_latency_cycles`
+buffers, spec §5.3.4), the occupancy bound the write-request stream is subject
+to (`write_buffer_depth`), the line granularity, and the backend's identity and
+nominal latency. `external_memory_latency_cycles`
 is meaningful for `memory_backend=fixed`; on `dramsim3` it is the configured
 value the run did not use, and the observed spacing is data-dependent.
 `ANCHOR` pins the first captured cycle; a replay walks real time forward from
@@ -765,11 +765,11 @@ strictly.
 
 | Record | Fields | Emitted when |
 |--------|--------|--------------|
-| `MEM_RD_REQ` | `<cycle> <line_addr> <id>` | A read request is **staged** into the cycle's registered request slot — the `set_next_read_request()` commit that is guaranteed to be admitted. One record per admission. |
+| `MEM_RD_REQ` | `<cycle> <line_addr> <id>` | A read request is **staged** into the cycle's registered request slot — the `set_next_read_request()` commit that is guaranteed to be admitted. One record per admission. A miss whose line matches a write-buffer entry is held by the read-ordering screen (spec §5.3.2) and emits nothing until it is released, so a `MEM_RD_REQ` never precedes an overlapping `MEM_WR_REQ`. |
 | `MEM_WR_REQ` | `<cycle> <line_addr>` | A write request is staged into the registered write-request slot (`set_next_write_request()`), i.e. the write-buffer drain succeeded this cycle. |
 | `MEM_REQ_STALL` | `<cycle>` | The backward `next_request_stall()` wire was asserted **and a requester was held by it** — a non-empty write buffer whose drain did not happen. Level signal: at most one record per cycle however many times it is observed. |
 | `MEM_RD_RESP` | `<cycle> <line_addr> <id>` | A read completion is **popped** from the cross-stage response FIFO (`stage_response_pop()`), by whichever client owns the head's id. |
-| `MEM_WR_ACK` | `<cycle> <line_addr>` | A write completion is popped from the cross-stage write-ack FIFO (`stage_write_ack_pop()`). |
+| `MEM_WR_ACK` | `<cycle> <line_addr>` | A write completion is retired from the cross-stage write-completion FIFO (`stage_write_ack_pop()`). The retirement carries no cache-side accounting; it removes the write from the backend's outstanding set (spec §5.6.1). |
 
 **`id` semantics.** `id` is the request tag carried end to end: the L1's MSHR
 index for ids in `[0, num_mshrs)`, and `num_mshrs + slot` for the copy
@@ -790,7 +790,7 @@ of the same tick. Precisely:
 | `MEM_RD_RESP` | `L1Cache::handle_responses()` (id in the MSHR range) or `CopyEngine::evaluate()` (id in the engine range) | top of `cache.evaluate`, or in `copy_engine_.evaluate()` after the memory-ordering unit |
 | `MEM_RD_REQ` | `L1Cache::process_load` / `process_store` on a primary miss, or `CopyEngine::evaluate()` when the slot is free | inside `cache.evaluate`, or in `copy_engine_.evaluate()` |
 | `MEM_WR_REQ` / `MEM_REQ_STALL` | `L1Cache::drain_write_buffer()` | last step of the memory-ordering unit |
-| `MEM_WR_ACK` | `L1Cache::handle_responses()`'s unconditional ack drain | top of `cache.evaluate`, before the deferred-fill early return |
+| `MEM_WR_ACK` | `L1Cache::handle_responses()`'s unconditional write-completion retirement | top of `cache.evaluate`, before the deferred-fill early return |
 
 A record's *cycle field* is the tick it was staged in, regardless of where in
 the tick that happened; the fixed flush order above, not the sweep, decides
@@ -1065,12 +1065,12 @@ change, the same convention as `GPU_SIM_SMEM_PATTERN_DUMP` above.
 
 Setting `GPU_SIM_MEM_DUMP=1` makes the same `run_launch()` emit a companion
 memory-system line per launch — `MEM <elf-path> cycles= hit= miss= ld_hit=
-ld_miss= st_hit= st_miss= wa_st_miss= rd_screen= mshr_stall= wb_stall=
-pin_stall= wack_pin_stall= throttle= merged_ld= merged_st= gb_stall= ext_rd=
-ext_wr=` — the L1 hit/miss split, the structural stall counters and the
-store-miss-policy counters, for attributing a multi-launch chain that never
-prints `Stats`. `wa_st_miss` / `rd_screen` are the write-around counters below
-and are 0 under the default policy. Same unset-environment convention.
+ld_miss= st_hit= st_miss= wa_st_miss= rd_screen= port_hold= mshr_stall=
+wb_stall= pin_stall= merged_ld= merged_st= gb_stall= ext_rd= ext_wr=` — the L1
+hit/miss split, the structural stall counters and the store-ordering counters,
+for attributing a multi-launch chain that never prints `Stats`. `wa_st_miss`,
+`rd_screen` and `port_hold` are the write-around and ordering counters below.
+Same unset-environment convention.
 
 #### Memory system
 
@@ -1080,7 +1080,7 @@ and are 0 under the default policy. Same unset-environment convention.
 | `load_hits` / `load_misses` / `store_hits` / `store_misses` | Split by operation type. Same accept-only accounting as the totals above. |
 | Hit rate (derived) | `100 × cache_hits / (cache_hits + cache_misses)`, emitted in the text report only. |
 | `mshr_stall_cycles` | Cycles the coalescer was unable to issue into a full MSHR file. |
-| `write_buffer_stall_cycles` | Cycles a store hit or store fill could not proceed because the write buffer was full. |
+| `write_buffer_stall_cycles` | Cycles a store — hit, write-around miss, or secondary drain — could not proceed because the write buffer was full. |
 | `unique_lines_histogram` | Per-access histogram of the number of unique 128-byte lines a memory access touched under leader-election coalescing. A `std::array<uint64_t, 32>` indexed by `unique-line-count - 1`: index 0 counts fully-coalesced accesses (1 line), index 31 counts fully-scattered accesses (32 lines). Incremented once per warp memory access when the coalescer pulls the batch. A divergent access (spec §2.6) counts unique lines over only its ACTIVE lanes — the coalescer's residual mask seeds from `TraceEvent.active_mask`, so an inactive lane's stale address never contributes a line. JSON emits this as a 32-element `unique_lines_histogram` array; the text report prints one line per non-empty bucket plus a total access count. |
 | `total_line_requests` | Sum of unique lines over all memory accesses — the total number of 128-byte cache line requests the coalescer issued. Equals `Σ (index+1) × unique_lines_histogram[index]`. Inherits the same active-lane-only counting as `unique_lines_histogram`. |
 | `external_memory_reads` / `external_memory_writes` | Requests submitted to the external memory interface. |
@@ -1090,16 +1090,15 @@ and are 0 under the default policy. Same unset-environment convention.
 | `gather_buffer_port_conflict_cycles` | Cycles a HIT lost the gather-buffer write port to a same-cycle FILL. |
 | `loads_dropped_x0` | Completed loads whose destination is `x0`. The load executed in full (claimed a gather buffer, accessed cache/memory, assembled every active lane, spec §2.6), but writing `x0` is a nop, so the completed buffer is dropped without occupying a writeback-port cycle (never presented to the writeback arbiter). One per dropped load. |
 | `mshr_merged_loads` / `mshr_merged_stores` | Secondary-MSHR allocations (same-line merges). |
-| `line_pin_stall_cycles` | Cycles a miss stalled because the target set was pinned by a different line. |
+| `line_pin_stall_cycles` | Cycles a miss or fill stalled because the target set was chain-pinned by a different line (spec §5.3.1). The chain pin is the design's only pin reason. |
 | `secondary_drain_cycles` | Cycles spent draining dependent chains after a primary fill. |
 | `fill_conflict_retry_cycles` | Cycles a load or store command was rejected because a fill installed into its set the same cycle (registered tag array fill-conflict retry). |
-| `write_ack_pin_stall_cycles` | Cycles a miss/fill stalled `LINE_PINNED` because the target set held a write-ack pin (an outstanding write-through), as opposed to a chain pin. |
-| `write_throttle_stall_cycles` | Cycles a write-through enqueue was refused because the global outstanding-write cap (`max_outstanding_writes`) was reached. |
-| `write_buffer_port_conflict_cycles` | Cycles a write-through enqueue was refused because the single write-buffer enqueue port was already claimed this cycle (FILL > secondary > HIT arbitration). |
-| `write_around_store_misses` | Store misses served by write-around (`SimConfig::l1_write_allocate = false`): no MSHR, no external read, no tag install — the store's bytes went straight to the write buffer. A subset of `store_misses`, and always 0 under the default write-allocate policy. A store miss that finds a same-line MSHR still chains as a secondary and is **not** counted here. |
-| `read_screen_hold_cycles` | Cycles an external read submission was held by the write-around read-ordering screen: the missing line's address matched a still-queued write-through, so the write drains first. The write-around policy's replacement for the write-ack pin's store→load ordering role; likewise always 0 under write-allocate. |
+| `write_buffer_port_conflict_cycles` | Cycles a write-through enqueue was refused because the single write-buffer enqueue port was already claimed this cycle (secondary drain > HIT arbitration). |
+| `write_around_store_misses` | Store misses served by write-around (spec §5.3 *Write miss*): no MSHR, no external read, no tag install — the store's masked bytes went straight to the write buffer. A subset of `store_misses`; the complement is the store misses that found a same-line fill in flight and chained as secondaries. |
+| `read_screen_hold_cycles` | Cycles an external read submission was held by the write buffer's read-ordering screen (spec §5.3.2): the missing line's address matched a still-queued write-through, so the write drains first. The cache half of §5.4's store→load closure. |
+| `external_read_order_hold_cycles` | Cycles the external port held a read command because an earlier overlapping write was still outstanding inside the backend (spec §5.6.1 same-address ordering). The port half of §5.4's store→load closure — it covers the window past submission, where `read_screen_hold_cycles` covers the window a write sits in the write buffer. `dramsim3` backend only; the `fixed` backend serves in strict FIFO order and needs no hold. |
 | `line_port_busy_cycles` | Beats the shared lane↔line network (spec §5.3.1 *Port model*) spent moving data. One per beat, so an operation contributes `WARP_SIZE / line_port_beat_lanes`. At the degenerate one-beat `line_port_beat_lanes = 32` the network is a single-cycle port that the gather and scatter directions can each use in the same cycle, so this counts *operations* rather than exclusive busy cycles; at narrower settings — including the default of 8 — it is the network's exclusive occupancy. |
-| `line_port_wait_fill_cycles` | Cycles a fill was deferred because the lane↔line network was busy — a load fill waiting for its extraction, or a write-allocate fill waiting for its line compose. The fill stays in `pending_fill_` and is retried each cycle, so MSHR chain order is preserved. Always 0 at the degenerate one-beat `line_port_beat_lanes = 32`. |
+| `line_port_wait_fill_cycles` | Cycles a fill was deferred because the lane↔line network was busy — a load fill waiting for its extraction. The fill stays in `pending_fill_` and is retried each cycle, so MSHR chain order is preserved. Always 0 at the degenerate one-beat `line_port_beat_lanes = 32`. |
 | `line_port_wait_drain_cycles` | Cycles a secondary-chain drain was held because the lane↔line network was busy. Each chain entry pays its own grant. Always 0 at the degenerate one-beat `line_port_beat_lanes = 32`. |
 | `line_port_wait_cmd_cycles` | Cycles a load-hit or store-hit command was refused **solely** because the lane↔line network was busy — the command is dropped, `next_cmd_ready()` stays false, and the coalescer re-stages from its own retry state. Distinct from the same-tick apply-port losses in `gather_buffer_port_conflict_cycles` / `write_buffer_port_conflict_cycles`, and counted only after the MSHR / write-buffer / pin checks have passed. Always 0 at the degenerate one-beat `line_port_beat_lanes = 32`. |
 

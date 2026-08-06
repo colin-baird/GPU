@@ -5,21 +5,16 @@
 namespace gpu_sim {
 
 L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
-                 uint32_t write_buffer_depth, uint32_t max_outstanding_writes,
+                 uint32_t write_buffer_depth,
                  ExternalMemoryInterface& mem_if,
                  LoadGatherBufferFile& gather_file, Stats& stats,
-                 uint32_t line_port_beat_lanes, bool write_allocate)
+                 uint32_t line_port_beat_lanes)
     : cache_size_(cache_size), line_size_(line_size),
       num_sets_(cache_size / line_size),
       mshrs_(num_mshrs),
       write_buffer_depth_(write_buffer_depth),
-      max_outstanding_writes_(max_outstanding_writes),
-      write_allocate_(write_allocate),
       mem_if_(mem_if), gather_file_(gather_file), stats_(stats),
       line_port_beats_per_op_(WARP_SIZE / line_port_beat_lanes) {
-    // A cap of 0 deadlocks every store (no write-through could ever be
-    // enqueued). SimConfig::validate() also enforces this.
-    assert(max_outstanding_writes_ >= 1);
     // A warp's lanes must partition evenly into beats — the sequencer is a
     // fixed beat counter, not a residue-aware one. SimConfig::validate()
     // enforces this too. The countdown is a uint8_t, which WARP_SIZE beats
@@ -35,17 +30,15 @@ L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
     // seed block. See cache.h above register declarations and
     // resources/timing_discipline.md.
     register_state(&tags_, &write_buffer_, &pending_fill_,
-                   &outstanding_writes_, &outstanding_writes_total_,
                    &last_miss_event_, &last_fill_event_,
                    &last_drain_event_, &last_pin_stall_event_,
                    &load_cmd_, &store_cmd_,
                    &line_port_beats_left_, &line_port_op_);
-    // Initial tag/outstanding-writes vector sizing. reset() applies the
-    // same sizing through reset_all() + explicit re-sizing, but the
-    // constructor needs the vectors initialized to num_sets_ elements before
-    // any evaluate()/process_load can index them.
+    // Initial tag vector sizing. reset() applies the same sizing through
+    // reset_all() + explicit re-sizing, but the constructor needs the vector
+    // initialized to num_sets_ elements before any evaluate()/process_load can
+    // index it.
     tags_.initialize(std::vector<CacheTag>(num_sets_));
-    outstanding_writes_.initialize(std::vector<uint32_t>(num_sets_));
 }
 
 uint32_t L1Cache::get_set(uint32_t addr) const {
@@ -58,21 +51,6 @@ uint32_t L1Cache::get_tag(uint32_t addr) const {
 
 uint32_t L1Cache::get_line_addr(uint32_t addr) const {
     return addr / line_size_;
-}
-
-bool L1Cache::is_pinned(uint32_t set) const {
-    // Effective pin = chain pin OR write-ack pin. Both terms are REGISTERED:
-    // tags_.current()[set].pinned and the per-set outstanding-write counter.
-    // Under write-around the counters are never incremented, so the write-ack
-    // term is structurally zero; the explicit guard states that rather than
-    // relying on it.
-    if (tags_.current()[set].pinned) return true;
-    return write_allocate_ && outstanding_writes_.current()[set] > 0;
-}
-
-bool L1Cache::outstanding_writes_at_cap() const {
-    if (!write_allocate_) return false;
-    return outstanding_writes_total_.current() >= max_outstanding_writes_;
 }
 
 bool L1Cache::write_buffer_holds_line(uint32_t line_addr) const {
@@ -98,20 +76,12 @@ bool L1Cache::queue_write_through(uint32_t line_addr) {
         return false;
     }
     // Claim the port and stage the enqueue (applied to write_buffer_ at
-    // commit). Both outstanding-write counters are bumped into next_ — a
-    // queued write-through pins its set and consumes one outstanding-write
-    // credit until its ack returns.
+    // commit). A queued write-through pins nothing: the write is done as far
+    // as the cache is concerned once it is in the buffer, and the §5.4
+    // store->load ordering is closed by the read-ordering screen at
+    // submission and by the external port past it.
     write_buffer_.claim_port();
     write_buffer_.stage_push(line_addr);
-    // Under write-around a queued write-through pins nothing and consumes no
-    // outstanding-write credit: the write is done as far as the cache is
-    // concerned once it is in the buffer, and the store->load hole is closed
-    // by the read-ordering screen at submission instead.
-    if (write_allocate_) {
-        uint32_t set = get_set(line_addr * line_size_);
-        ++outstanding_writes_.next_mut()[set];
-        ++outstanding_writes_total_.next_mut();
-    }
     return true;
 }
 
@@ -188,8 +158,8 @@ void L1Cache::advance_line_port() {
     // (§5.2.1). No other operation can have claimed an apply port this cycle
     // — line_port_free() is false for the whole of it — so the write always
     // lands. The write-buffer admission a SCATTER was granted against still
-    // holds: nothing but a lane<->line grant enqueues, and the
-    // outstanding-write counters only fall while the network is occupied.
+    // holds: nothing but a lane<->line grant enqueues, and the network is
+    // occupied for the whole span between the grant and this beat.
     const auto& op = line_port_op_.current();
     bool applied = (op.direction == LinePortDirection::GATHER)
                        ? gather_file_.try_write(op.warp_id, op.lane_mask, op.values, op.source)
@@ -250,14 +220,8 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
     // Cache miss: check for line-pin stall before accepting the request. A
     // pin stall means this request has not been accepted, so the miss/load-miss
     // counters must not be incremented here.
-    if (tags[set].valid && tags[set].tag != tag && is_pinned(set)) {
-        // Attribute the stall: chain pin takes precedence over the write-ack
-        // pin (precedence: chain-pin > write-ack-pin).
-        if (tags[set].pinned) {
-            stats_.line_pin_stall_cycles++;
-        } else {
-            stats_.write_ack_pin_stall_cycles++;
-        }
+    if (tags[set].valid && tags[set].tag != tag && tags[set].pinned) {
+        stats_.line_pin_stall_cycles++;
         stalled_.drive(true);
         stall_reason_.drive(CacheStallReason::LINE_PINNED);
         auto& pin_ev = last_pin_stall_event_.next_mut();
@@ -278,16 +242,18 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
 
     int tail_idx = mshrs_.find_chain_tail(line_addr);
 
-    // Write-around read-ordering screen (§5.4's store->load hole, closed at
-    // the port instead of by residency). A primary miss is about to submit an
+    // Read-ordering screen (§5.3.2; §5.4's store->load hole, closed at the
+    // port instead of by residency). A primary miss is about to submit an
     // external read; if a write-through to the same line is still queued, that
     // read would fetch pre-store memory. Hold it — the write drains first and
     // the port's same-address ordering covers everything past submission. A
     // secondary inherits the primary's fetch and submits nothing, so it is not
     // screened. The check precedes every counter bump, MSHR access and trace
     // event so a held command leaves no partial state and simply re-stages.
-    if (!write_allocate_ && tail_idx < 0 && write_buffer_holds_line(line_addr)) {
+    if (tail_idx < 0 && write_buffer_holds_line(line_addr)) {
         stats_.read_screen_hold_cycles++;
+        stalled_.drive(true);
+        stall_reason_.drive(CacheStallReason::READ_SCREENED);
         return false;
     }
 
@@ -347,14 +313,9 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
     const auto& tags = tags_.current();
     if (tags[set].valid && tags[set].tag == tag) {
         // Store hit: write-through to write buffer (timing model tracks tags only, not data).
-        // Admission requires both a free write-buffer slot and an outstanding-
-        // write credit; precedence for stall attribution is buffer-full > cap.
-        if (write_buffer_.current_size() >= write_buffer_depth_ || outstanding_writes_at_cap()) {
-            if (write_buffer_.current_size() >= write_buffer_depth_) {
-                stats_.write_buffer_stall_cycles++;
-            } else {
-                stats_.write_throttle_stall_cycles++;
-            }
+        // Admission needs a free write-buffer slot.
+        if (write_buffer_.current_size() >= write_buffer_depth_) {
+            stats_.write_buffer_stall_cycles++;
             stalled_.drive(true);
             stall_reason_.drive(CacheStallReason::WRITE_BUFFER_FULL);
             return false;
@@ -368,8 +329,8 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
             return false;
         }
         if (!grant_line_port_scatter(line_addr)) {
-            // Write-buffer enqueue port already claimed this cycle (by an
-            // earlier FILL or secondary drain). Retry next cycle — no
+            // Write-buffer enqueue port already claimed this cycle by an
+            // earlier secondary drain. Retry next cycle — no
             // stalled_/stall_reason_, consistent with the fill-conflict retry.
             return false;
         }
@@ -378,21 +339,21 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
         return true;
     }
 
-    // Store miss. Under write-around, a miss with no same-line fill in flight
-    // never touches the tag array or the MSHR file: the store's masked bytes
-    // go straight to the write buffer under the external port's per-byte write
-    // masks. This is checked ahead of the pin and MSHR gates because neither
-    // applies — nothing is being installed, so no set can be evicted, and no
-    // MSHR is consumed. The line request still occupies the shared lane<->line
-    // network for its normal beats (a compose-only pass, the same charge as a
-    // store hit) and WRITE_BUFFER_FULL backpressure applies exactly as for a
-    // store hit.
+    // Store miss (spec §5.3 *Write miss*). With no same-line fill in flight the
+    // store is written around: it never touches the tag array or the MSHR file
+    // and fetches nothing — its masked bytes go straight to the write buffer
+    // under the external port's per-byte write masks. Neither the pin gate nor
+    // the MSHR gate applies, because nothing is installed and no MSHR is
+    // consumed. The line request still occupies the shared lane<->line network
+    // for its normal beats (a compose-only pass, the same charge as a store
+    // hit) and WRITE_BUFFER_FULL backpressure applies exactly as for a store
+    // hit.
     //
-    // A miss that DOES find a same-line MSHR falls through to the unchanged
-    // secondary path below: writing around an in-flight fill would let the
-    // fill install data read from memory before this store, leaving the
-    // resident line stale.
-    if (!write_allocate_ && mshrs_.find_chain_tail(line_addr) < 0) {
+    // A miss that DOES find a same-line MSHR takes the secondary path below:
+    // writing around an in-flight fill would let the fill install data read
+    // from memory before this store, leaving the resident line stale.
+    const int tail_idx = mshrs_.find_chain_tail(line_addr);
+    if (tail_idx < 0) {
         if (write_buffer_.current_size() >= write_buffer_depth_) {
             stats_.write_buffer_stall_cycles++;
             stalled_.drive(true);
@@ -416,15 +377,10 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
         return true;
     }
 
-    // Store miss (write-allocate): pin check first. Non-acceptance path must
-    // not bump the miss counters.
-    if (tags[set].valid && tags[set].tag != tag && is_pinned(set)) {
-        // Attribute the stall: chain-pin > write-ack-pin.
-        if (tags[set].pinned) {
-            stats_.line_pin_stall_cycles++;
-        } else {
-            stats_.write_ack_pin_stall_cycles++;
-        }
+    // Store-miss secondary: pin check first. Non-acceptance path must not bump
+    // the miss counters.
+    if (tags[set].valid && tags[set].tag != tag && tags[set].pinned) {
+        stats_.line_pin_stall_cycles++;
         stalled_.drive(true);
         stall_reason_.drive(CacheStallReason::LINE_PINNED);
         auto& pin_ev = last_pin_stall_event_.next_mut();
@@ -446,8 +402,6 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
     stats_.cache_misses++;
     stats_.store_misses++;
 
-    int tail_idx = mshrs_.find_chain_tail(line_addr);
-
     MSHREntry entry;
     entry.cache_line_addr = line_addr;
     entry.is_store = true;
@@ -456,7 +410,7 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
     entry.pc = pc;
     entry.raw_instruction = raw_instruction;
     entry.issue_cycle = issue_cycle;
-    entry.is_secondary = (tail_idx >= 0);
+    entry.is_secondary = true;
 
     int mshr_idx = mshrs_.allocate(entry);
     assert(mshr_idx >= 0);
@@ -468,16 +422,14 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
     miss_ev.is_store = true;
     miss_ev.pc = pc;
     miss_ev.raw_instruction = raw_instruction;
-    miss_ev.merged_secondary = (tail_idx >= 0);
+    miss_ev.merged_secondary = true;
 
-    if (tail_idx >= 0) {
-        mshrs_.next_at(static_cast<uint32_t>(tail_idx)).next_in_chain =
-            static_cast<uint32_t>(mshr_idx);
-        stats_.mshr_merged_stores++;
-    } else {
-        // Store miss is write-allocate: fetch the line first.
-        mem_if_.set_next_read_request(line_addr, static_cast<uint32_t>(mshr_idx));
-    }
+    // Chained onto the in-flight fill: the secondary inherits the primary's
+    // external read and merges at drain. A store never allocates a primary, so
+    // it never issues an external read of its own.
+    mshrs_.next_at(static_cast<uint32_t>(tail_idx)).next_in_chain =
+        static_cast<uint32_t>(mshr_idx);
+    stats_.mshr_merged_stores++;
 
     return true;
 }
@@ -496,13 +448,8 @@ bool L1Cache::complete_fill(const MemoryResponse& resp) {
     // fill until the pin is released. The fill stays in `pending_fill_` and
     // will be retried next cycle.
     const auto& tags = tags_.current();
-    if (tags[set].valid && is_pinned(set) && tags[set].tag != new_tag) {
-        // Attribute the stall: chain-pin > write-ack-pin.
-        if (tags[set].pinned) {
-            stats_.line_pin_stall_cycles++;
-        } else {
-            stats_.write_ack_pin_stall_cycles++;
-        }
+    if (tags[set].valid && tags[set].pinned && tags[set].tag != new_tag) {
+        stats_.line_pin_stall_cycles++;
         auto& fill_ev = last_fill_event_.next_mut();
         fill_ev.valid = true;
         fill_ev.warp_id = mshr.warp_id;
@@ -522,72 +469,33 @@ bool L1Cache::complete_fill(const MemoryResponse& resp) {
         chain_length++;
     }
 
-    if (mshr.is_store) {
-        // Admission gated on write-buffer depth AND the outstanding-write
-        // cap, tested before any tag install so a refusal leaves no partial
-        // state. Precedence for stall attribution is buffer-full > cap.
-        if (write_buffer_.current_size() >= write_buffer_depth_ || outstanding_writes_at_cap()) {
-            if (write_buffer_.current_size() >= write_buffer_depth_) {
-                stats_.write_buffer_stall_cycles++;
-            } else {
-                stats_.write_throttle_stall_cycles++;
-            }
-            stalled_.drive(true);
-            stall_reason_.drive(CacheStallReason::WRITE_BUFFER_FULL);
-            return false;
-        }
-
-        // The store data crosses the shared lane<->line network to compose
-        // the write-through line, so the compose needs the network free.
-        // Checked after write-buffer admission, matching the store-hit path.
-        // A busy network defers the fill exactly like a pinned set: it stays
-        // in pending_fill_ and is retried next cycle, so its MSHR chain keeps
-        // its order.
-        if (!line_port_free()) {
-            stats_.line_port_wait_fill_cycles++;
-            return false;
-        }
-        // Probe the fallible write-buffer enqueue BEFORE installing the tag,
-        // so a port-busy refusal leaves no partial state — the fill simply
-        // stays in pending_fill_ and is retried next cycle. (In tick order
-        // FILL runs first, so the port is normally free here.) The compose
-        // is charged its own lane<->line grant: the write-buffer push lands
-        // on its final beat, and the line installs below regardless.
-        if (!grant_line_port_scatter(mshr.cache_line_addr)) {
-            return false;
-        }
-        auto& tag_slot = tags_.next_mut()[set];
-        tag_slot.valid = true;
-        tag_slot.tag = get_tag(addr);
-        tag_slot.pinned = (mshr.next_in_chain != MSHREntry::INVALID_MSHR);
-    } else {
-        // Load miss fill: deposit lane values into the owning warp's gather
-        // buffer. The extraction crosses the shared lane<->line network, so
-        // it needs the network free; a busy network defers the fill exactly
-        // like a pinned set (held in pending_fill_, retried next cycle, MSHR
-        // chain order preserved). The gate precedes the tag install so a
-        // deferral leaves no partial state.
-        if (!line_port_free()) {
-            stats_.line_port_wait_fill_cycles++;
-            return false;
-        }
-        // FILL runs first in the tick (cache.handle_responses is invoked at
-        // the top of cache.evaluate()), so the grant lands and the
-        // gather-buffer write sets the buffer's `next_port_claimed`. Any
-        // same-tick HIT to the same buffer (later via coalescing_->evaluate
-        // -> process_load) sees the live `next_port_claimed` and bails.
-        auto& tag_slot = tags_.next_mut()[set];
-        tag_slot.valid = true;
-        tag_slot.tag = get_tag(addr);
-        tag_slot.pinned = (mshr.next_in_chain != MSHREntry::INVALID_MSHR);
-        bool ok = grant_line_port_gather(mshr.warp_id, mshr.lane_mask, mshr.results,
-                                         LoadGatherBufferFile::GatherWriteSource::FILL);
-        (void)ok;
+    // Every primary is a load: a store miss with no same-line fill in flight
+    // is written around, and one that finds a fill in flight allocates a
+    // secondary. The fill deposits lane values into the owning warp's gather
+    // buffer. The extraction crosses the shared lane<->line network, so it
+    // needs the network free; a busy network defers the fill exactly like a
+    // pinned set (held in pending_fill_, retried next cycle, MSHR chain order
+    // preserved). The gate precedes the tag install so a deferral leaves no
+    // partial state.
+    if (!line_port_free()) {
+        stats_.line_port_wait_fill_cycles++;
+        return false;
     }
+    // FILL runs first in the tick (cache.handle_responses is invoked at the top
+    // of cache.evaluate()), so the grant lands and the gather-buffer write sets
+    // the buffer's `next_port_claimed`. Any same-tick HIT to the same buffer
+    // (later via coalescing_->evaluate -> process_load) sees the live
+    // `next_port_claimed` and bails.
+    auto& tag_slot = tags_.next_mut()[set];
+    tag_slot.valid = true;
+    tag_slot.tag = get_tag(addr);
+    tag_slot.pinned = (mshr.next_in_chain != MSHREntry::INVALID_MSHR);
+    grant_line_port_gather(mshr.warp_id, mshr.lane_mask, mshr.results,
+                           LoadGatherBufferFile::GatherWriteSource::FILL);
 
     // Successful (non-deferred) install: record the set so a command racing
     // this fill to the same set is rejected and retried (fill-conflict
-    // retry). The write-buffer-full early return above does not reach here.
+    // retry). The deferral early-returns above do not reach here.
     fill_installed_set_.drive(static_cast<int32_t>(set));
 
     auto& fill_ev = last_fill_event_.next_mut();
@@ -603,34 +511,16 @@ bool L1Cache::complete_fill(const MemoryResponse& resp) {
 }
 
 void L1Cache::handle_responses() {
-    // Step 1: consume at most one write ack per cycle, UNCONDITIONALLY —
-    // before the deferred-fill early return below. This is the deadlock fix:
-    // a fill deferred on a write-ack pin can only make progress once the
-    // blocking ack is consumed and the pin clears, so the ack drain must run
-    // even while a fill is deferred. The ack returns one outstanding-write
-    // credit (per-set pin + global cap). outstanding_writes_.next_mut() has
-    // just been seeded from current_ in evaluate(), so the asserts against
-    // .current() and the decrements of .next_mut() are consistent.
-    //
-    // Under write-around the channel still has to be drained — the backend
-    // synthesizes one ack per write-through either way, and an undrained ack
-    // queue would grow without bound — but the ack carries no accounting: no
-    // credit to return, no pin to clear, and the acked line need not be (and
-    // usually is not) resident.
+    // Step 1: retire at most one write completion per cycle, UNCONDITIONALLY —
+    // ahead of the deferred-fill early return below, so the completion channel
+    // can never sit behind a fill. A retirement carries no cache-side
+    // accounting: a queued write-through pins nothing, and the written line is
+    // usually not resident at all (§5.3 *Write miss*). What it does is retire
+    // the write from the backend's outstanding set, which is what kernel
+    // completion waits on (§5.6.1) — so an undrained channel would both grow
+    // without bound and hold the machine permanently non-idle.
     if (mem_if_.current_has_write_ack()) {
-        MemoryResponse ack = mem_if_.current_write_ack_front();
         mem_if_.stage_write_ack_pop();
-        if (write_allocate_) {
-            uint32_t set = get_set(ack.line_addr * line_size_);
-            assert(tags_.current()[set].valid &&
-                   "write ack: acked line must still be resident (self-enforcing)");
-            assert(outstanding_writes_.current()[set] > 0 &&
-                   "write ack: per-set outstanding-write underflow");
-            assert(outstanding_writes_total_.current() > 0 &&
-                   "write ack: global outstanding-write underflow");
-            --outstanding_writes_.next_mut()[set];
-            --outstanding_writes_total_.next_mut();
-        }
     }
 
     // pending_fill_ is REGISTERED: read from current_, write next_. The
@@ -644,8 +534,8 @@ void L1Cache::handle_responses() {
         return;
     }
 
-    // Read fills only — write completions now arrive on the separate
-    // write-ack channel drained above, never on responses_.
+    // Read fills only — write completions arrive on the separate channel
+    // drained above, never on responses_.
     //
     // At most one response is consumed per cycle (the while-then-return is a
     // hardware single-read-port pattern). The peek reads the cross-stage
@@ -728,9 +618,9 @@ void L1Cache::drain_secondary_chain_head() {
 
         // Drain exactly one per cycle.
         if (cand.is_store) {
-            if (write_buffer_.current_size() >= write_buffer_depth_ || outstanding_writes_at_cap()) {
-                // Normal write-buffer / outstanding-write-cap backpressure;
-                // leave pinned, retry next cycle. No stall-counter bump.
+            if (write_buffer_.current_size() >= write_buffer_depth_) {
+                // Normal write-buffer backpressure; leave pinned, retry next
+                // cycle. No stall-counter bump.
                 return;
             }
             // The store data crosses the shared lane<->line network to
@@ -743,8 +633,8 @@ void L1Cache::drain_secondary_chain_head() {
                 return;
             }
             // Probe the fallible enqueue before any side effect (MSHR free,
-            // pin clear). If the write-buffer port was claimed this cycle by
-            // the FILL, leave the secondary pinned and retry next cycle.
+            // pin clear). If the write-buffer port was already claimed this
+            // cycle, leave the secondary pinned and retry next cycle.
             if (!grant_line_port_scatter(line_addr)) {
                 return;
             }
@@ -850,8 +740,8 @@ void L1Cache::evaluate() {
     // seed() IS `next_ = current_`, and it is dirty-aware: an untouched
     // register skips the copy entirely (reg.h). Spelling it as an explicit
     // set_next(current()) instead would mark the register dirty every cycle
-    // and defeat that -- for tags_ / outstanding_writes_ that self-seed alone
-    // was 15 GB of pointless copying on one GPT-2 block.
+    // and defeat that -- for tags_ that self-seed alone was 15 GB of pointless
+    // copying on one GPT-2 block.
     //
     // Each clear is guarded on the flag already being set. next_mut() marks
     // the register dirty whether or not the assignment changes anything, so
@@ -884,10 +774,6 @@ void L1Cache::evaluate() {
     // carries forward; complete_fill / drain_secondary_chain_head write
     // tags_.next_mut(), commit() flips into tags_.current().
     tags_.seed();
-    // REGISTERED write-ack pin counters: seed next from current. Enqueues
-    // increment next_; the write-ack consumer decrements next_.
-    outstanding_writes_.seed();
-    outstanding_writes_total_.seed();
     // REGISTERED MSHR file: seed its next-state from committed state.
     mshrs_.seed_next();
     // REGISTERED lane<->line network occupancy and its in-flight operation
@@ -979,10 +865,10 @@ void L1Cache::set_next_store_cmd(uint32_t line_addr, uint32_t warp_id,
 }
 
 bool L1Cache::any_pinned_tag() const {
-    // Effective pin (chain pin OR write-ack pin) over all sets — used by
-    // next_cmd_stall_reason() for LINE_PINNED trace classification.
-    for (uint32_t set = 0; set < num_sets_; ++set) {
-        if (is_pinned(set)) return true;
+    // Chain pin over all sets — used by next_cmd_stall_reason() for
+    // LINE_PINNED trace classification.
+    for (const auto& t : tags_.current()) {
+        if (t.pinned) return true;
     }
     return false;
 }
@@ -1009,8 +895,7 @@ void L1Cache::commit() {
     // resources/timing_discipline.md row 10. The gather-extract port-claim
     // flag is owned by LoadGatherBufferFile (Wire<bool>).
     //
-    // commit_all() drives every enrolled Reg (tags_, pending_fill_,
-    // outstanding_writes_, outstanding_writes_total_, the four
+    // commit_all() drives every enrolled Reg (tags_, pending_fill_, the four
     // last_*_event_, load_cmd_, store_cmd_) and the write_buffer_ RegFifo
     // (pop-then-push applied, staging slots and port-claim flag cleared) in
     // one sweep. The MSHR file is committed separately.
@@ -1027,8 +912,10 @@ bool L1Cache::is_idle() const {
     // Idle reflects committed observable state. pending_fill_.current() is
     // set when a deferred fill is carrying across cycles. Current/next cmd
     // slots also count — an in-flight cmd is not idle. A write that left
-    // write_buffer_ but is not yet acked keeps the cache non-idle (O(1) via
-    // the total scalar — no per-set scan).
+    // write_buffer_ is the backend's to account for: it stays in the backend's
+    // outstanding set until its completion returns, so mem_if.is_idle() (not
+    // this predicate) is what holds kernel completion open across the
+    // durability window (§5.6.1).
     //
     // load_cmd_.next() / store_cmd_.next() are intra-class staged reads of
     // the same Reg; they observe a cmd that has been set_next'd by
@@ -1037,7 +924,6 @@ bool L1Cache::is_idle() const {
     // whose architectural effect has not landed yet, so it keeps the cache
     // non-idle.
     return !pending_fill_.current().valid && !mshrs_.has_active() && write_buffer_.current_empty()
-           && outstanding_writes_total_.current() == 0
            && line_port_beats_left_.current() == 0
            && !load_cmd_.current().valid && !load_cmd_.next().valid
            && !store_cmd_.current().valid && !store_cmd_.next().valid;
@@ -1065,13 +951,11 @@ std::vector<uint32_t> L1Cache::active_mshr_warps() const {
 
 void L1Cache::reset() {
     // reset_all() clears every enrolled Reg's current_ AND next_ to T{} and
-    // clears the RegFifo's deque + staging. Then re-size the tag and
-    // outstanding-writes vectors back to num_sets_ (Reg::reset()
-    // value-initializes the inner vector to empty), and clear the
-    // combinational scratch + the MSHR file by hand.
+    // clears the RegFifo's deque + staging. Then re-size the tag vector back to
+    // num_sets_ (Reg::reset() value-initializes the inner vector to empty), and
+    // clear the combinational scratch + the MSHR file by hand.
     reset_all();
     tags_.initialize(std::vector<CacheTag>(num_sets_));
-    outstanding_writes_.initialize(std::vector<uint32_t>(num_sets_));
     mshrs_.reset();
     stalled_.reset();
     stall_reason_.reset();

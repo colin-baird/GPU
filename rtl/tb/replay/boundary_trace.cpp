@@ -369,21 +369,19 @@ MemoryBoundaryTrace parse_memory_boundary_trace(const std::string& path) {
             if (saw_config) {
                 fail(path, line, "duplicate CONFIG line");
             }
-            expect_fields(path, line, 8);
+            expect_fields(path, line, 7);
             trace.config.num_mshrs =
                 parse_keyed(path, line, line.fields[1], "num_mshrs");
             trace.config.copy_engine_max_inflight = parse_keyed(
                 path, line, line.fields[2], "copy_engine_max_inflight");
             trace.config.write_buffer_depth =
                 parse_keyed(path, line, line.fields[3], "write_buffer_depth");
-            trace.config.max_outstanding_writes = parse_keyed(
-                path, line, line.fields[4], "max_outstanding_writes");
             trace.config.cache_line_size_bytes = parse_keyed(
-                path, line, line.fields[5], "cache_line_size_bytes");
+                path, line, line.fields[4], "cache_line_size_bytes");
             trace.config.external_memory_latency_cycles = parse_keyed(
-                path, line, line.fields[6], "external_memory_latency_cycles");
+                path, line, line.fields[5], "external_memory_latency_cycles");
             trace.config.memory_backend =
-                parse_keyed_text(path, line, line.fields[7], "memory_backend");
+                parse_keyed_text(path, line, line.fields[6], "memory_backend");
             if (trace.config.cache_line_size_bytes == 0 ||
                 trace.config.max_read_ids() == 0) {
                 fail(path, line, "CONFIG geometry must be non-zero");

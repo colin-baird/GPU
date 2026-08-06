@@ -47,7 +47,6 @@ constexpr uint32_t CACHE_SIZE = 4096;
 constexpr uint32_t LINE_SIZE = 128;
 constexpr uint32_t NUM_MSHRS = 8;
 constexpr uint32_t WB_DEPTH = 8;
-constexpr uint32_t MAX_OUTSTANDING_WRITES = 32;
 constexpr uint32_t NUM_WARPS = 4;
 constexpr uint32_t MEM_LATENCY = 6;
 constexpr uint32_t FULL_MASK = 0xFFFFFFFFu;
@@ -117,7 +116,7 @@ struct PortFixture {
     explicit PortFixture(uint32_t beat_lanes = NARROW_LANES,
                          uint32_t num_mshrs = NUM_MSHRS,
                          uint32_t wb_depth = WB_DEPTH)
-        : cache(CACHE_SIZE, LINE_SIZE, num_mshrs, wb_depth, MAX_OUTSTANDING_WRITES,
+        : cache(CACHE_SIZE, LINE_SIZE, num_mshrs, wb_depth,
                 mem_if, gather_file, stats, beat_lanes) {
         mem_if.set_response_queues(&mem_responses, &mem_write_acks);
     }
@@ -214,7 +213,7 @@ struct CoalPortFixture {
 
     explicit CoalPortFixture(uint32_t beat_lanes)
         : cache(CACHE_SIZE, LINE_SIZE, COAL_NUM_MSHRS, WB_DEPTH,
-                MAX_OUTSTANDING_WRITES, mem_if, gather_file, stats, beat_lanes) {
+                mem_if, gather_file, stats, beat_lanes) {
         ldst.set_addr_gen_fifo(&addr_gen_fifo);
         coal.set_addr_gen_fifo(&addr_gen_fifo);
         mem_if.set_response_queues(&mem_responses, &mem_write_acks);
@@ -600,19 +599,71 @@ TEST_CASE("Cache line port: write-buffer backpressure starts at the push, not th
     f.commit_phase();
 }
 
-// Every lane->line crossing on the store side pays its own grant: the
-// write-allocate fill's compose is one, and each secondary store drain in the
-// chain is another. Two composes therefore land their write-buffer entries
-// exactly B cycles apart. A model that charged the fill install and the drain
-// to a single crossing would push both in the same cycle.
-TEST_CASE("Cache line port: store fill compose and secondary store drain each pay a grant",
+// Spec sec 5.3 *Write miss*: a written-around store miss occupies the shared
+// network for the standard store charge -- a compose-only pass, the same cost
+// as a store hit, with the array write suppressed. Measured as the gap between
+// two accepted store commands, once on a resident line and once on a line the
+// cache does not hold at all. A model that skipped the crossing because there
+// was nothing to write into would accept the second write-around store on the
+// very next cycle.
+TEST_CASE("Cache line port: a written-around store miss pays a full store grant",
+          "[cache][line_port]") {
+    // Returns the number of cycles between two consecutive accepted stores to
+    // `line`, with `resident` selecting whether the line was installed first.
+    auto store_accept_gap = [](uint32_t line, bool resident) {
+        PortFixture f;
+        f.drain_writes = false;   // keep the pushes visible as buffer depth
+        if (resident) f.install_line(line, /*warp=*/0);
+
+        uint32_t first_accept = 0;
+        uint32_t second_accept = 0;
+        for (uint32_t step = 1; step <= 4 * WARP_SIZE; ++step) {
+            f.evaluate_phase();
+            const bool ready = f.cache.next_cmd_ready();
+            f.stage_store(line, /*warp=*/0);
+            f.commit_phase();
+            if (ready) {
+                if (first_accept == 0) {
+                    first_accept = step;
+                } else {
+                    second_accept = step;
+                    break;
+                }
+            }
+        }
+        REQUIRE(second_accept > first_accept);
+        // Run out the second store's remaining beats: its entry lands on the
+        // final one, so both stores are then in the buffer, one entry each.
+        for (uint32_t beat = 1; beat < NARROW_BEATS; ++beat) f.tick();
+        REQUIRE(f.cache.write_buffer_size() == 2);
+        return second_accept - first_accept;
+    };
+
+    const uint32_t hit_gap = store_accept_gap(LINE_A, /*resident=*/true);
+    const uint32_t write_around_gap = store_accept_gap(LINE_B, /*resident=*/false);
+
+    REQUIRE(hit_gap == NARROW_BEATS);
+    REQUIRE(write_around_gap == hit_gap);
+}
+
+// Every lane<->line crossing pays its own grant: a load primary's fill
+// extraction is one, and the store secondary draining behind it is another.
+// The two therefore land exactly B cycles apart -- the extraction's slots on
+// its final beat, the drain's write-buffer entry on the final beat of its own
+// grant. A model that charged the fill and the drain to a single crossing
+// would complete both in the same cycle.
+TEST_CASE("Cache line port: fill extraction and secondary store drain each pay a grant",
           "[cache][line_port]") {
     PortFixture f;
     f.drain_writes = false;   // the buffer depth becomes a cumulative record
+    f.consume_gather = false; // keep the fill's writeback observable
 
-    // Store miss (write-allocate) on line A, then a same-line store secondary.
+    // Load miss on line A opens the chain -- a chain primary is always a load
+    // (spec sec 5.3) -- then a same-line store chains onto it as a secondary
+    // rather than writing around.
     f.evaluate_phase();
-    f.stage_store(LINE_A, /*warp=*/0);
+    f.gather_file.claim(/*warp=*/0, /*dest_reg=*/1, 0, 0, 0);
+    f.stage_load(LINE_A, /*warp=*/0, FULL_MASK, make_values(10));
     f.commit_phase();
     f.evaluate_phase();
     REQUIRE(f.cache.next_cmd_ready());
@@ -622,36 +673,39 @@ TEST_CASE("Cache line port: store fill compose and secondary store drain each pa
     REQUIRE(f.cache.next_cmd_ready());
     f.commit_phase();
     REQUIRE(f.cache.secondary_mshr_count() == 1);
+    REQUIRE(f.stats.mshr_merged_stores == 1);
+    REQUIRE(f.stats.write_around_store_misses == 0);
 
     uint32_t guard = 0;
     while (!f.cache.current_last_fill_event().valid && guard++ < 64) {
         f.tick();
     }
-    REQUIRE(f.cache.current_last_fill_event().is_store);
-    // The fill installs the line but its compose has not pushed yet.
+    REQUIRE_FALSE(f.cache.current_last_fill_event().is_store);
+    // The fill grants the network at this cycle; neither its extraction nor
+    // the secondary's compose has landed yet.
     REQUIRE(f.cache.write_buffer_size() == 0);
 
-    std::vector<uint32_t> push_steps;
+    uint32_t extraction_step = 0;
+    uint32_t push_step = 0;
     uint32_t drain_step = 0;
-    size_t depth_before = 0;
     for (uint32_t step = 1; step <= 4 * WARP_SIZE; ++step) {
         f.tick();
-        if (f.cache.write_buffer_size() != depth_before) {
-            depth_before = f.cache.write_buffer_size();
-            push_steps.push_back(step);
+        if (extraction_step == 0 && f.gather_file.current_has_result()) {
+            extraction_step = step;
         }
         if (drain_step == 0 && f.cache.current_last_drain_event().valid) {
             drain_step = step;
         }
-        if (push_steps.size() == 2) break;
+        if (push_step == 0 && f.cache.write_buffer_size() == 1) {
+            push_step = step;
+            break;
+        }
     }
 
-    REQUIRE(push_steps.size() == 2);
-    REQUIRE(push_steps[0] == NARROW_BEATS - 1);            // fill compose's final beat
-    REQUIRE(push_steps[1] - push_steps[0] == NARROW_BEATS); // the drain's own grant
-    REQUIRE(drain_step == NARROW_BEATS);                    // drain grants after the compose
-    REQUIRE(f.cache.write_buffer_size() == 2);
-    REQUIRE(f.cache.pinned_line_count() == 0);              // pin clears with the last entry
+    REQUIRE(extraction_step == NARROW_BEATS - 1);   // the fill's final beat
+    REQUIRE(drain_step == NARROW_BEATS);            // the drain grants after it
+    REQUIRE(push_step - extraction_step == NARROW_BEATS);  // its own full grant
+    REQUIRE(f.cache.pinned_line_count() == 0);      // pin clears with the last entry
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

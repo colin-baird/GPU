@@ -197,26 +197,25 @@ struct Stats {
     // Cycles a load or store command was rejected because a fill installed
     // into its set the same cycle (registered tag array fill-conflict retry).
     uint64_t fill_conflict_retry_cycles = 0;
-    // Cycles a miss/fill stalled LINE_PINNED because the target set held a
-    // write-ack pin (an outstanding write-through), as opposed to a chain pin.
-    uint64_t write_ack_pin_stall_cycles = 0;
-    // Cycles a write-through enqueue was refused because the global
-    // outstanding-write cap (max_outstanding_writes) was reached.
-    uint64_t write_throttle_stall_cycles = 0;
     // Cycles a write-through enqueue was refused because the single
     // write-buffer enqueue port was already claimed this cycle.
     uint64_t write_buffer_port_conflict_cycles = 0;
-    // Store misses served by write-around (SimConfig::l1_write_allocate =
-    // false): no MSHR, no external read, no tag install -- the store's bytes
-    // went straight to the write buffer. A subset of store_misses. Always 0
-    // under the default write-allocate policy.
+    // Store misses served by write-around (spec §5.3): no MSHR, no external
+    // read, no tag install -- the store's masked bytes went straight to the
+    // write buffer. A subset of store_misses; the complement is the store
+    // misses that found a same-line fill in flight and chained as secondaries.
     uint64_t write_around_store_misses = 0;
     // Cycles an external read submission was held by the write-buffer
-    // read-ordering screen: its line address matched a still-queued
-    // write-through, so the write drains first. The write-around policy's
-    // replacement for the write-ack pin's store->load ordering role, and
-    // likewise always 0 under write-allocate.
+    // read-ordering screen (spec §5.3.2): its line address matched a
+    // still-queued write-through, so the write drains first. The cache half of
+    // §5.4's store->load closure.
     uint64_t read_screen_hold_cycles = 0;
+    // Cycles the external port held a read command because an earlier
+    // overlapping write was still outstanding inside the backend (spec §5.6.1
+    // same-address ordering). The port half of §5.4's store->load closure, and
+    // the complement of read_screen_hold_cycles: the screen covers the window a
+    // write sits in the write buffer, this covers the window past submission.
+    uint64_t external_read_order_hold_cycles = 0;
     // Shared lane<->line network (spec §5.3.1 Port model). Beats spent
     // moving data across the lane/line boundary: one per beat, so an
     // operation contributes WARP_SIZE / line_port_beat_lanes. At the

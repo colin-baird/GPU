@@ -184,23 +184,100 @@ TEST_CASE("Integration: store then load same address", "[integration]") {
     REQUIRE(f.reg(0, 0, 6) == 42);
 }
 
-TEST_CASE("Integration: completion waits for write-through drain", "[integration]") {
-    IntegrationFixture f;
-    f.config.kernel_args[0] = 0x1000;
-    f.config.external_memory_latency_cycles = 10;
-    f.model = FunctionalModel(f.config);
+// Runs `program` on a fresh single-warp machine with the given external-memory
+// latency and hands back the cycle count alongside the stats it produced.
+// Used by the durability cases below, which are differential: the interesting
+// quantity is how much longer a kernel with stores runs than the identical
+// kernel without them.
+namespace {
 
-    f.load_program({
-        ADDI(5, 0, 42),
-        SW(5, 1, 0),
-        ECALL()
-    });
+struct KernelRun {
+    uint64_t cycles = 0;
+    Stats stats;
+};
 
-    uint64_t cycles = f.run();
+KernelRun run_store_kernel(const std::vector<uint32_t>& program,
+                           uint32_t mem_latency) {
+    KernelRun run;
+    SimConfig config;
+    config.num_warps = 1;
+    config.start_pc = 0;
+    config.instruction_buffer_depth = 2;
+    config.external_memory_latency_cycles = mem_latency;
+    config.kernel_args[0] = 0x1000;
+    FunctionalModel model(config);
+    for (size_t i = 0; i < program.size(); ++i) {
+        model.instruction_memory().write(static_cast<uint32_t>(i), program[i]);
+    }
+    model.init_kernel(config);
+    TimingModel timing(config, model, run.stats);
+    timing.run(50000);
+    run.cycles = timing.cycle_count();
+    return run;
+}
 
-    REQUIRE(f.stats.external_memory_reads == 1);
-    REQUIRE(f.stats.external_memory_writes == 1);
-    REQUIRE(cycles >= 20);
+} // namespace
+
+TEST_CASE("Integration: a single store fetches nothing but holds completion open",
+          "[integration]") {
+    // Spec sec 5.3 *Write miss*: a store to a missing line is written around --
+    // no MSHR, no external read, no tag install -- so this kernel issues zero
+    // external reads however many times it stores. Spec sec 5.6.1: completion
+    // is still held open until the write is durable at the backend, because
+    // the cache is idle only with an empty write buffer and the memory
+    // interface only with its outstanding-write set drained.
+    //
+    // The hold is measured differentially against the identical kernel with
+    // the store removed. Asserting an absolute cycle count would pass against
+    // a completion gate that ignored the write entirely; a separation of at
+    // least the backend's write latency cannot.
+    constexpr uint32_t kMemLatency = 10;
+    const KernelRun with_store =
+        run_store_kernel({ADDI(5, 0, 42), SW(5, 1, 0), ECALL()}, kMemLatency);
+    const KernelRun without_store =
+        run_store_kernel({ADDI(5, 0, 42), ADDI(6, 0, 42), ECALL()}, kMemLatency);
+
+    REQUIRE(with_store.stats.external_memory_reads == 0);
+    REQUIRE(with_store.stats.external_memory_writes == 1);
+    REQUIRE(with_store.stats.write_around_store_misses == 1);
+    REQUIRE(with_store.stats.store_misses == 1);
+    REQUIRE(with_store.cycles >=
+            without_store.cycles + kMemLatency);
+}
+
+TEST_CASE("Integration: completion waits for every store, not just the last issued",
+          "[integration]") {
+    // The multi-store form of the same durability gate (spec sec 5.6.1). Four
+    // stores to four distinct lines are written around into a four-deep write
+    // buffer (sec 5.3.2), so all four are queued before any has acked. The
+    // machine may not report completion until every one of them has retired
+    // from the backend's outstanding set.
+    //
+    // Four writes at four distinct lines also pin the no-write-coalescing rule
+    // (sec 5.3.2): each store generates its own entry and its own external
+    // write.
+    constexpr uint32_t kMemLatency = 10;
+    const KernelRun with_stores = run_store_kernel({ADDI(5, 0, 42),
+                                                    SW(5, 1, 0),
+                                                    SW(5, 1, 128),
+                                                    SW(5, 1, 256),
+                                                    SW(5, 1, 384),
+                                                    ECALL()},
+                                                   kMemLatency);
+    const KernelRun without_stores = run_store_kernel({ADDI(5, 0, 42),
+                                                       ADDI(6, 0, 42),
+                                                       ADDI(7, 0, 42),
+                                                       ADDI(8, 0, 42),
+                                                       ADDI(9, 0, 42),
+                                                       ECALL()},
+                                                      kMemLatency);
+
+    REQUIRE(with_stores.stats.external_memory_reads == 0);
+    REQUIRE(with_stores.stats.external_memory_writes == 4);
+    REQUIRE(with_stores.stats.write_around_store_misses == 4);
+    // The last store cannot even be submitted until the ones ahead of it have
+    // drained, so the completion hold outlasts a single write's latency.
+    REQUIRE(with_stores.cycles >= without_stores.cycles + kMemLatency);
 }
 
 TEST_CASE("Trace snapshot: load miss is classified as memory_wait", "[integration][trace]") {

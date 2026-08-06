@@ -41,17 +41,6 @@ uint32_t smem_banks_env_default() {
     return static_cast<uint32_t>(parsed);
 }
 
-bool l1_write_allocate_env_default() {
-    // Write-allocate is the architectural default (spec sec 5.3); set
-    // GPU_SIM_L1_WRITE_ALLOCATE=0 to select the write-around store-miss policy
-    // for an A/B sweep. Same default-initializer mechanism as the two flags
-    // above, so every SimConfig built anywhere in the tree picks the override
-    // up. Any other non-empty value (1, true, ...) is the default, enabled.
-    const char* value = std::getenv("GPU_SIM_L1_WRITE_ALLOCATE");
-    if (value == nullptr || value[0] == '\0') return true;
-    return std::strcmp(value, "0") != 0;
-}
-
 uint32_t write_buffer_depth_env_default() {
     // Environment seed for SimConfig::write_buffer_depth, read from the field's
     // default initializer so every SimConfig built anywhere in the tree --
@@ -114,15 +103,6 @@ void SimConfig::validate() const {
     }
     if (write_buffer_depth < 1) {
         throw std::invalid_argument("write_buffer_depth must be >= 1");
-    }
-    if (max_outstanding_writes < 1) {
-        throw std::invalid_argument("max_outstanding_writes must be >= 1");
-    }
-    if (max_outstanding_writes < write_buffer_depth) {
-        throw std::invalid_argument(
-            "max_outstanding_writes (" + std::to_string(max_outstanding_writes) +
-            ") must be >= write_buffer_depth (" + std::to_string(write_buffer_depth) +
-            "); a smaller cap leaves part of the write buffer unreachable");
     }
     if (line_port_beat_lanes < 1 || line_port_beat_lanes > WARP_SIZE ||
         WARP_SIZE % line_port_beat_lanes != 0) {
@@ -249,7 +229,7 @@ void SimConfig::validate() const {
     // drains a write the same cycle (spec sec 5.6). Each submit pushes
     // `chunks_per_line` entries; if there isn't space the backend silently
     // rejects the request (cache call sites are void-return) and the cache
-    // hangs waiting for a fill or write-ack that never comes -- so the
+    // hangs waiting for a fill or write completion that never comes -- so the
     // write_buffer_depth term is required: omitting it would starve WRITE
     // submissions in a way the num_mshrs/copy_engine_max_inflight terms alone
     // do not cover.
@@ -316,7 +296,6 @@ SimConfig SimConfig::from_json(const std::string& path) {
         if (key == "functional_only") { config.functional_only = (val == "true"); continue; }
         if (key == "shared_mem_dual_port") { config.shared_mem_dual_port = (val == "true"); continue; }
         if (key == "tmemrd_hazard_fatal") { config.tmemrd_hazard_fatal = (val == "true"); continue; }
-        if (key == "l1_write_allocate") { config.l1_write_allocate = (val == "true"); continue; }
 
         // String fields
         if (key == "memory_backend") { config.memory_backend = val; continue; }
@@ -359,7 +338,6 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "cache_line_size_bytes") config.cache_line_size_bytes = num;
         else if (key == "num_mshrs") config.num_mshrs = num;
         else if (key == "write_buffer_depth") config.write_buffer_depth = num;
-        else if (key == "max_outstanding_writes") config.max_outstanding_writes = num;
         else if (key == "line_port_beat_lanes") config.line_port_beat_lanes = num;
         else if (key == "lookup_table_entries") config.lookup_table_entries = num;
         else if (key == "tensor_array_dim") config.tensor_array_dim = num;
@@ -418,7 +396,6 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         if (key == "functional_only") { functional_only = (val == "true" || val == "1"); continue; }
         if (key == "shared_mem_dual_port") { shared_mem_dual_port = (val == "true" || val == "1"); continue; }
         if (key == "tmemrd_hazard_fatal") { tmemrd_hazard_fatal = (val == "true" || val == "1"); continue; }
-        if (key == "l1_write_allocate") { l1_write_allocate = (val == "true" || val == "1"); continue; }
 
         // String fields
         if (key == "memory_backend") { memory_backend = val; continue; }
@@ -458,7 +435,6 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"l1_cache_size_bytes", &l1_cache_size_bytes},
             {"num_mshrs", &num_mshrs},
             {"write_buffer_depth", &write_buffer_depth},
-            {"max_outstanding_writes", &max_outstanding_writes},
             {"line_port_beat_lanes", &line_port_beat_lanes},
             {"lookup_table_entries", &lookup_table_entries},
             {"tensor_array_dim", &tensor_array_dim},

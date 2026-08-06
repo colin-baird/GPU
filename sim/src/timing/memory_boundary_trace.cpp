@@ -25,7 +25,6 @@ void MemoryBoundaryTraceWriter::begin(uint64_t cycle) {
          << "CONFIG num_mshrs=" << config_.num_mshrs
          << " copy_engine_max_inflight=" << config_.copy_engine_max_inflight
          << " write_buffer_depth=" << config_.write_buffer_depth
-         << " max_outstanding_writes=" << config_.max_outstanding_writes
          << " cache_line_size_bytes=" << config_.cache_line_size_bytes
          << " external_memory_latency_cycles="
          << config_.external_memory_latency_cycles
