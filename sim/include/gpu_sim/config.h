@@ -39,7 +39,22 @@ uint32_t smem_banks_env_default();
 // policy from the environment with no per-bench wiring.
 bool l1_write_allocate_env_default();
 
+// Environment seed for SimConfig::write_buffer_depth: the spec sec 5.3.2
+// default (4) unless GPU_SIM_WRITE_BUFFER_DEPTH names another value in
+// [1, 256]. Same default-initializer mechanism as the flags above, so the
+// store-queue depth can be swept across every bench -- including the
+// self-contained multi-launch ones -- with no per-bench wiring. The two
+// bounds that validate() ties to this depth (max_outstanding_writes and
+// dramsim3_request_fifo_depth) are derived from it in the struct below, so a
+// swept depth stays self-consistent.
+uint32_t write_buffer_depth_env_default();
+
 struct SimConfig {
+    // Default DRAM burst size in bytes (BL8 x 32-bit). Named so the
+    // dramsim3_request_fifo_depth default below can restate validate()'s
+    // chunks-per-line term without duplicating the literal.
+    static constexpr uint32_t kDefaultDramBytesPerBurst = 32;
+
     // Warp configuration
     uint32_t num_warps = 4;
 
@@ -74,7 +89,7 @@ struct SimConfig {
     uint32_t l1_cache_size_bytes = 32768;
     uint32_t cache_line_size_bytes = 128;
     uint32_t num_mshrs = 4;
-    uint32_t write_buffer_depth = 4;
+    uint32_t write_buffer_depth = write_buffer_depth_env_default();
     // Global ceiling on enqueued-but-unacked write-throughs. A write-through
     // pins its cache set from the moment it is queued until its external
     // write ack is received; this caps how many such writes can be in flight
@@ -82,8 +97,10 @@ struct SimConfig {
     // stores) and should be >= write_buffer_depth (otherwise part of the
     // write buffer is structurally unreachable). The default is sized well
     // above write_buffer_depth and the external-memory latency window so it
-    // does not bottleneck store throughput.
-    uint32_t max_outstanding_writes = 32;
+    // does not bottleneck store throughput; it tracks a swept
+    // write_buffer_depth upward so the `>=` invariant holds by construction.
+    uint32_t max_outstanding_writes =
+        write_buffer_depth > 32u ? write_buffer_depth : 32u;
     // Store-miss allocation policy for the L1 (spec sec 5.3).
     //
     // true (the architectural default): write-through + **write-allocate**. A
@@ -300,11 +317,15 @@ struct SimConfig {
     // worst-case simultaneous in-flight submits:
     // (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
     // chunks_per_line (spec sec 5.6). validate() rejects any value below this
-    // minimum. The default tracks the simulator defaults (4 MSHRs + 8
-    // copy-engine line buffers + 4-deep write buffer, chunked by 4 = 64).
-    // Sizing larger than the minimum is wasteful — the three clients together
-    // cannot produce more outstanding chunks than the architectural sum.
-    uint32_t    dramsim3_request_fifo_depth = 64;
+    // minimum. The default IS that minimum, computed from the three clients'
+    // own defaults (4 MSHRs + 8 copy-engine line buffers + the write-buffer
+    // depth, chunked by 4 = 64 at stock settings) so a swept
+    // write_buffer_depth carries the request FIFO with it. Sizing larger than
+    // the minimum is wasteful -- the three clients together cannot produce
+    // more outstanding chunks than the architectural sum.
+    uint32_t    dramsim3_request_fifo_depth =
+        (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
+        (cache_line_size_bytes / kDefaultDramBytesPerBurst);
     uint32_t    dramsim3_bytes_per_burst = 32;      // BL8 x 32-bit = 32 B
     // Synthetic write-commit latency, in DRAM cycles (tCK): how long after a
     // write-through is issued to DRAM its write ack is released to the cache

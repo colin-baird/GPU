@@ -52,6 +52,24 @@ bool l1_write_allocate_env_default() {
     return std::strcmp(value, "0") != 0;
 }
 
+uint32_t write_buffer_depth_env_default() {
+    // Environment seed for SimConfig::write_buffer_depth, read from the field's
+    // default initializer so every SimConfig built anywhere in the tree --
+    // including the ones the self-contained multi-launch benches construct
+    // themselves -- picks a swept depth up with no per-bench wiring. Unset or
+    // unparsable => the spec sec 5.3.2 default. The upper bound is a sanity
+    // rail, not an architectural one: the FIFO is a real structure and a depth
+    // past a few tens is already far beyond any plausible fit.
+    const char* value = std::getenv("GPU_SIM_WRITE_BUFFER_DEPTH");
+    if (value == nullptr || value[0] == '\0') return 4;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed == 0 || parsed > 256) {
+        return 4;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
 void SimConfig::validate() const {
     if (num_warps < 1 || num_warps > MAX_WARPS) {
         throw std::invalid_argument("num_warps must be in [1, " +

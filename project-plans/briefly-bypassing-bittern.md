@@ -311,6 +311,12 @@ cycles), so it pays the lost-hit-rate cost with nothing to offset it.
 > figures in the sweep are synthetic shapes whose output tiles are never
 > revisited. The caveats stand, and caveat 3 (write-buffer depth) is now the
 > highest-value follow-up rather than a nicety.
+>
+> Superseded again by the depth sweep at the end of this document: the store
+> queue is **not** a lever (all 112,651 real-chain stall cycles removed is worth
+> 0.09%), so caveat 3 is discharged as a measured negative. The decode flagship
+> is now measured on DRAMSim3 at **−6.05%**, leaving the ordering question as
+> the only open gate.
 
 The performance case is affirmative on the backend that represents the real
 target: −2.76% on the prefill flagship, −23% / −23% / −7% / −6% / −5% on the
@@ -330,9 +336,10 @@ Three caveats gate adoption:
    heaviest-spill workloads in the suite and the only ones that regress
    materially on the fixed backend. They are the entries most likely to move the
    verdict, and they are exactly the ones the deadlock hid.
-3. **The write buffer becomes the new hot resource** (prefill 0→8,600 stall
-   cycles at depth 4). A depth sweep is owed before adoption; it is plausibly
-   worth more than the policy change itself.
+3. ~~**The write buffer becomes the new hot resource**~~ — *discharged.* The
+   depth sweep (below) shows the store queue is off the critical path under both
+   policies: eliminating every write-buffer stall is worth 0.09% on the real
+   chain. Keep `write_buffer_depth = 4`.
 
 The knob and instrumentation land committed and default-`true` regardless, per
 the plan.
@@ -452,3 +459,89 @@ whole-chain −1.05% comes mostly from the non-matmul stages.
 This makes the write-buffer depth sweep (caveat 3) the highest-value follow-up
 rather than a nicety: the win is currently being converted almost one-for-one
 into write-buffer stalls, and a deeper buffer is where the −0.28% would go.
+
+## Store-queue depth sweep
+
+`write_buffer_depth` is now env-seeded (`GPU_SIM_WRITE_BUFFER_DEPTH`, default 4)
+so it reaches the self-contained benches. The two bounds `validate()` ties to it
+— `max_outstanding_writes` and `dramsim3_request_fifo_depth` — are derived from
+it in `SimConfig`, so a swept depth stays self-consistent; at stock settings both
+derivations reproduce today's literals exactly (32 and 64).
+
+Depths 1–64, both policies, DRAMSim3. Cycles relative to depth 4:
+
+| bench | policy | d1 | d2 | **d4** | d8 | d16 | d32 | d64 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| gpt2_prefill_cc | alloc | −0.03% | +0.05% | — | −0.02% | −0.02% | −0.02% | −0.02% |
+| gpt2_prefill_cc | around | +0.03% | −0.03% | — | +0.01% | −0.15% | +0.06% | +0.06% |
+| matmul wspec workload | alloc | −0.02% | 0 | — | 0 | 0 | 0 | 0 |
+| matmul wspec workload | around | +0.03% | −0.18% | — | +0.20% | +0.04% | +0.22% | +0.22% |
+| matmul narrow lm_head | around | +0.08% | −0.02% | — | +0.11% | +0.10% | +0.10% | +0.10% |
+| matmul data-parallel | around | +0.11% | +0.04% | — | +0.47% | −0.09% | +0.40% | +0.40% |
+| requant_epilog_cc | around | −0.10% | −0.19% | — | +0.04% | −0.17% | −0.17% | −0.17% |
+| resid_add16_cc | around | −0.07% | +0.12% | — | −0.02% | −0.19% | −0.19% | −0.19% |
+| layernorm_full_cc | around | −0.12% | +0.06% | — | +0.18% | +0.06% | +0.06% | +0.06% |
+| softmax_cc | around | −0.07% | 0 | — | 0 | 0 | 0 | 0 |
+| **embedding_gather_cc** | alloc | **+3.51%** | −1.34% | — | −0.63% | +0.03% | +0.03% | +0.03% |
+| **embedding_gather_cc** | around | **+15.88%** | +0.70% | — | −0.66% | −0.66% | −0.66% | −0.66% |
+
+**The depth does essentially nothing, and this is a measured negative.** Past
+depth 2, no bench moves more than ±0.7% under either policy, and the movements
+are non-monotonic — noise around the DRAM model, not a trend. Under
+write-allocate the depth is irrelevant outright (`write_buffer_stall_cycles` is
+already ~0 at depth 4). The single real effect is that **depth 1 is bad** for
+store-burst kernels (`embedding_gather_cc` +15.9% under write-around); depth 2
+already recovers it.
+
+### The write buffer is not on the critical path
+
+The counter responds exactly as it should and the cycles do not follow it:
+
+| `matmul wspec workload`, write-around | d1 | d2 | d4 | d8 | d16 | d32 |
+|---|---:|---:|---:|---:|---:|---:|
+| `write_buffer_stall_cycles` | 4,370 | 3,092 | 2,763 | 2,281 | 1,281 | **0** |
+| total cycles | 84,984 | 84,811 | 84,962 | 85,133 | 84,997 | **85,150** |
+
+Every write-buffer stall is eliminated by depth 32 and the run gets 0.2%
+*slower*. Same result on the real-mode chain, which is the decisive one:
+
+| real-mode prefill, write-around | write-buffer stalls (chain) | total cycles |
+|---|---:|---:|
+| depth 4 | 112,651 | 45,637,598 |
+| depth 32 | **0** | 45,597,236 (**−0.088%**) |
+
+Removing all 112,651 stall cycles from the real chain is worth 0.09%.
+
+**This corrects the earlier reading in this document.** The claim that
+write-around's win was being "converted almost one-for-one into write-buffer
+stalls" was wrong: it inferred causation from a counter that grew. Write-buffer
+stalls are *covered* — when the store path backs up, other warps issue and the
+tensor array and copy engine keep running, which is design principle 4 working
+as intended. The real-mode wspec matmul result (−0.28%) is not a write-buffer
+artifact; that shape is tensor-array and copy-engine bound, so L1-side
+improvements simply do not convert there.
+
+**Recommendation: keep `write_buffer_depth = 4`.** Depth 2 would serve these
+workloads, and 4 is already free margin; 8 and beyond is area for nothing. A
+deeper store queue is not a lever on this machine under either policy.
+
+### The decode flagship, measured at last
+
+The deadlock turns out to be **non-monotonic in depth** — `gpt2_decode_gen_cc`
+under write-around hangs at depth 4, passes at 8, hangs at 16, passes at 32 and
+64. That is a race (does DRAMSim3's write buffer happen to be full at the moment
+a same-line read is pending?), not a capacity problem, so it cannot be sized
+away — which strengthens the case that the ordering question needs a real answer
+rather than a depth workaround.
+
+It does, however, finally give the decode flagship a DRAMSim3 number, at the
+depths where the race does not fire:
+
+| `gpt2_decode_gen_cc`, DRAMSim3 | write-allocate | write-around | delta |
+|---|---:|---:|---:|
+| depth 8 | 2,070,579 | 1,945,424 | **−6.05%** |
+| depth 32 | 2,070,579 | 1,952,491 | **−5.70%** |
+
+So the decode flagship is a **6% win** on the canonical backend, not the +2.2%
+regression the fixed backend suggested. That was the largest remaining unknown
+in the verdict, and it moves in write-around's favour.
