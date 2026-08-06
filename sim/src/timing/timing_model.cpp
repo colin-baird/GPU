@@ -246,7 +246,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                        config.num_mshrs, config.write_buffer_depth,
                                        config.max_outstanding_writes,
                                        *mem_if_, *gather_file_, stats,
-                                       config.line_port_beat_lanes);
+                                       config.line_port_beat_lanes,
+                                       config.l1_write_allocate);
     coalescing_ = std::make_unique<CoalescingUnit>(*ldst_, *cache_, *gather_file_,
                                                    config.cache_line_size_bytes, stats);
 

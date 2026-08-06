@@ -41,6 +41,17 @@ uint32_t smem_banks_env_default() {
     return static_cast<uint32_t>(parsed);
 }
 
+bool l1_write_allocate_env_default() {
+    // Write-allocate is the architectural default (spec sec 5.3); set
+    // GPU_SIM_L1_WRITE_ALLOCATE=0 to select the write-around store-miss policy
+    // for an A/B sweep. Same default-initializer mechanism as the two flags
+    // above, so every SimConfig built anywhere in the tree picks the override
+    // up. Any other non-empty value (1, true, ...) is the default, enabled.
+    const char* value = std::getenv("GPU_SIM_L1_WRITE_ALLOCATE");
+    if (value == nullptr || value[0] == '\0') return true;
+    return std::strcmp(value, "0") != 0;
+}
+
 void SimConfig::validate() const {
     if (num_warps < 1 || num_warps > MAX_WARPS) {
         throw std::invalid_argument("num_warps must be in [1, " +
@@ -287,6 +298,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         if (key == "functional_only") { config.functional_only = (val == "true"); continue; }
         if (key == "shared_mem_dual_port") { config.shared_mem_dual_port = (val == "true"); continue; }
         if (key == "tmemrd_hazard_fatal") { config.tmemrd_hazard_fatal = (val == "true"); continue; }
+        if (key == "l1_write_allocate") { config.l1_write_allocate = (val == "true"); continue; }
 
         // String fields
         if (key == "memory_backend") { config.memory_backend = val; continue; }
@@ -388,6 +400,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         if (key == "functional_only") { functional_only = (val == "true" || val == "1"); continue; }
         if (key == "shared_mem_dual_port") { shared_mem_dual_port = (val == "true" || val == "1"); continue; }
         if (key == "tmemrd_hazard_fatal") { tmemrd_hazard_fatal = (val == "true" || val == "1"); continue; }
+        if (key == "l1_write_allocate") { l1_write_allocate = (val == "true" || val == "1"); continue; }
 
         // String fields
         if (key == "memory_backend") { memory_backend = val; continue; }

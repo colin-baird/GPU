@@ -8,12 +8,13 @@ L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
                  uint32_t write_buffer_depth, uint32_t max_outstanding_writes,
                  ExternalMemoryInterface& mem_if,
                  LoadGatherBufferFile& gather_file, Stats& stats,
-                 uint32_t line_port_beat_lanes)
+                 uint32_t line_port_beat_lanes, bool write_allocate)
     : cache_size_(cache_size), line_size_(line_size),
       num_sets_(cache_size / line_size),
       mshrs_(num_mshrs),
       write_buffer_depth_(write_buffer_depth),
       max_outstanding_writes_(max_outstanding_writes),
+      write_allocate_(write_allocate),
       mem_if_(mem_if), gather_file_(gather_file), stats_(stats),
       line_port_beats_per_op_(WARP_SIZE / line_port_beat_lanes) {
     // A cap of 0 deadlocks every store (no write-through could ever be
@@ -62,11 +63,31 @@ uint32_t L1Cache::get_line_addr(uint32_t addr) const {
 bool L1Cache::is_pinned(uint32_t set) const {
     // Effective pin = chain pin OR write-ack pin. Both terms are REGISTERED:
     // tags_.current()[set].pinned and the per-set outstanding-write counter.
-    return tags_.current()[set].pinned || outstanding_writes_.current()[set] > 0;
+    // Under write-around the counters are never incremented, so the write-ack
+    // term is structurally zero; the explicit guard states that rather than
+    // relying on it.
+    if (tags_.current()[set].pinned) return true;
+    return write_allocate_ && outstanding_writes_.current()[set] > 0;
 }
 
 bool L1Cache::outstanding_writes_at_cap() const {
+    if (!write_allocate_) return false;
     return outstanding_writes_total_.current() >= max_outstanding_writes_;
+}
+
+bool L1Cache::write_buffer_holds_line(uint32_t line_addr) const {
+    // Scans the whole committed FIFO, including an entry whose drain was
+    // already staged this cycle. That inclusion is load-bearing, not
+    // conservatism for its own sake: cache.evaluate() (where reads submit)
+    // runs BEFORE drain_write_buffer() in the tick, so both requests would
+    // otherwise commit into their registered slots on the same cycle boundary
+    // and reach the port with read-before-write priority (§5.3.2) — the read
+    // would overtake the very write it must follow. Holding the read one more
+    // cycle puts the write a whole cycle ahead of it at the port.
+    for (uint32_t queued : write_buffer_.current()) {
+        if (queued == line_addr) return true;
+    }
+    return false;
 }
 
 bool L1Cache::queue_write_through(uint32_t line_addr) {
@@ -82,9 +103,15 @@ bool L1Cache::queue_write_through(uint32_t line_addr) {
     // credit until its ack returns.
     write_buffer_.claim_port();
     write_buffer_.stage_push(line_addr);
-    uint32_t set = get_set(line_addr * line_size_);
-    ++outstanding_writes_.next_mut()[set];
-    ++outstanding_writes_total_.next_mut();
+    // Under write-around a queued write-through pins nothing and consumes no
+    // outstanding-write credit: the write is done as far as the cache is
+    // concerned once it is in the buffer, and the store->load hole is closed
+    // by the read-ordering screen at submission instead.
+    if (write_allocate_) {
+        uint32_t set = get_set(line_addr * line_size_);
+        ++outstanding_writes_.next_mut()[set];
+        ++outstanding_writes_total_.next_mut();
+    }
     return true;
 }
 
@@ -249,10 +276,23 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         return false;
     }
 
+    int tail_idx = mshrs_.find_chain_tail(line_addr);
+
+    // Write-around read-ordering screen (§5.4's store->load hole, closed at
+    // the port instead of by residency). A primary miss is about to submit an
+    // external read; if a write-through to the same line is still queued, that
+    // read would fetch pre-store memory. Hold it — the write drains first and
+    // the port's same-address ordering covers everything past submission. A
+    // secondary inherits the primary's fetch and submits nothing, so it is not
+    // screened. The check precedes every counter bump, MSHR access and trace
+    // event so a held command leaves no partial state and simply re-stages.
+    if (!write_allocate_ && tail_idx < 0 && write_buffer_holds_line(line_addr)) {
+        stats_.read_screen_hold_cycles++;
+        return false;
+    }
+
     stats_.cache_misses++;
     stats_.load_misses++;
-
-    int tail_idx = mshrs_.find_chain_tail(line_addr);
 
     MSHREntry entry;
     entry.cache_line_addr = line_addr;
@@ -335,6 +375,44 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
         }
         stats_.cache_hits++;
         stats_.store_hits++;
+        return true;
+    }
+
+    // Store miss. Under write-around, a miss with no same-line fill in flight
+    // never touches the tag array or the MSHR file: the store's masked bytes
+    // go straight to the write buffer under the external port's per-byte write
+    // masks. This is checked ahead of the pin and MSHR gates because neither
+    // applies — nothing is being installed, so no set can be evicted, and no
+    // MSHR is consumed. The line request still occupies the shared lane<->line
+    // network for its normal beats (a compose-only pass, the same charge as a
+    // store hit) and WRITE_BUFFER_FULL backpressure applies exactly as for a
+    // store hit.
+    //
+    // A miss that DOES find a same-line MSHR falls through to the unchanged
+    // secondary path below: writing around an in-flight fill would let the
+    // fill install data read from memory before this store, leaving the
+    // resident line stale.
+    if (!write_allocate_ && mshrs_.find_chain_tail(line_addr) < 0) {
+        if (write_buffer_.current_size() >= write_buffer_depth_) {
+            stats_.write_buffer_stall_cycles++;
+            stalled_.drive(true);
+            stall_reason_.drive(CacheStallReason::WRITE_BUFFER_FULL);
+            return false;
+        }
+        if (!line_port_free()) {
+            stats_.line_port_wait_cmd_cycles++;
+            return false;
+        }
+        if (!grant_line_port_scatter(line_addr)) {
+            // Write-buffer enqueue port already claimed this cycle; retry,
+            // exactly as on the store-hit path.
+            return false;
+        }
+        stats_.cache_misses++;
+        stats_.store_misses++;
+        stats_.write_around_store_misses++;
+        // No cache_miss_alloc trace event: that event marks an MSHR
+        // allocation, and this miss allocates nothing.
         return true;
     }
 
@@ -533,18 +611,26 @@ void L1Cache::handle_responses() {
     // credit (per-set pin + global cap). outstanding_writes_.next_mut() has
     // just been seeded from current_ in evaluate(), so the asserts against
     // .current() and the decrements of .next_mut() are consistent.
+    //
+    // Under write-around the channel still has to be drained — the backend
+    // synthesizes one ack per write-through either way, and an undrained ack
+    // queue would grow without bound — but the ack carries no accounting: no
+    // credit to return, no pin to clear, and the acked line need not be (and
+    // usually is not) resident.
     if (mem_if_.current_has_write_ack()) {
         MemoryResponse ack = mem_if_.current_write_ack_front();
         mem_if_.stage_write_ack_pop();
-        uint32_t set = get_set(ack.line_addr * line_size_);
-        assert(tags_.current()[set].valid &&
-               "write ack: acked line must still be resident (self-enforcing)");
-        assert(outstanding_writes_.current()[set] > 0 &&
-               "write ack: per-set outstanding-write underflow");
-        assert(outstanding_writes_total_.current() > 0 &&
-               "write ack: global outstanding-write underflow");
-        --outstanding_writes_.next_mut()[set];
-        --outstanding_writes_total_.next_mut();
+        if (write_allocate_) {
+            uint32_t set = get_set(ack.line_addr * line_size_);
+            assert(tags_.current()[set].valid &&
+                   "write ack: acked line must still be resident (self-enforcing)");
+            assert(outstanding_writes_.current()[set] > 0 &&
+                   "write ack: per-set outstanding-write underflow");
+            assert(outstanding_writes_total_.current() > 0 &&
+                   "write ack: global outstanding-write underflow");
+            --outstanding_writes_.next_mut()[set];
+            --outstanding_writes_total_.next_mut();
+        }
     }
 
     // pending_fill_ is REGISTERED: read from current_, write next_. The

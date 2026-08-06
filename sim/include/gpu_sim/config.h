@@ -31,6 +31,14 @@ bool smem_fixed_mapping_env_default();
 // scratchpad until the RTL narrowing lands.
 uint32_t smem_banks_env_default();
 
+// Environment seed for SimConfig::l1_write_allocate: true (the architectural
+// default, spec sec 5.3 -- write-through + write-allocate) unless
+// GPU_SIM_L1_WRITE_ALLOCATE is set to "0", which selects the write-around
+// (no-write-allocate) store-miss policy. Same default-initializer mechanism
+// as the two flags above, so a whole benchmark sweep can be run under either
+// policy from the environment with no per-bench wiring.
+bool l1_write_allocate_env_default();
+
 struct SimConfig {
     // Warp configuration
     uint32_t num_warps = 4;
@@ -76,6 +84,28 @@ struct SimConfig {
     // above write_buffer_depth and the external-memory latency window so it
     // does not bottleneck store throughput.
     uint32_t max_outstanding_writes = 32;
+    // Store-miss allocation policy for the L1 (spec sec 5.3).
+    //
+    // true (the architectural default): write-through + **write-allocate**. A
+    // store miss allocates an MSHR, fetches the line, installs it, merges the
+    // store's bytes and pushes the write-through. The installed line is held
+    // resident by a write-ack pin until its external write ack, which is what
+    // closes the sec 5.4 store->load hole.
+    //
+    // false: write-through + **write-around** (no-write-allocate). A store
+    // miss with no matching MSHR allocates nothing and fetches nothing -- its
+    // bytes go straight to the write buffer under the external port's per-byte
+    // write masks, and the store->load hole closes at the port instead: an
+    // external read whose line address matches a write-buffer entry is held
+    // until that write drains. Write-ack pinning and the
+    // max_outstanding_writes cap are inert in this mode. A store miss that
+    // *does* find a matching MSHR still chains as a secondary and merges at
+    // drain -- writing around an in-flight fill would leave the installed line
+    // stale.
+    //
+    // Seeded from GPU_SIM_L1_WRITE_ALLOCATE (see above) so a sweep can be run
+    // under either policy without per-bench wiring.
+    bool l1_write_allocate = l1_write_allocate_env_default();
     // Lanes the shared lane<->line network moves per beat (spec §5.3.1 *Port
     // model*). Every operation that crosses the lane/line boundary — hit
     // extraction, fill extraction, secondary drain, store compose — occupies

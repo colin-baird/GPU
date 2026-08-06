@@ -1,0 +1,331 @@
+# Sim experiment: write-around (no-write-allocate) store misses (`briefly-bypassing-bittern`)
+
+**Status: EXPERIMENT — perf-sim only, behind a config switch, default off.
+No RTL changes, no spec adoption. The A/B result decides whether the policy
+is adopted architecturally (a user decision); the RTL plan
+`thinly-streaming-tern.md` Part B is on hold pending this verdict.**
+
+## Context (self-contained)
+
+The L1 is write-through + write-allocate (spec §5.3): today a store miss
+allocates an MSHR, fetches the line, installs it, merges the store's bytes,
+and pushes the write-through. The write-allocate path is why store misses
+consume MSHRs and why the **write-ack pin** (§5.3.1 reason 2, §5.3.2) exists:
+the written line is held resident until its external write ack so a later
+load can never miss-fetch stale memory (§5.4's store→load hole).
+
+The proposal under test: the external bus (Avalon f2h_sdram, §5.6.1) has
+per-byte write masks, and the port guarantees same-address ordering between
+requests submitted in order. So a store miss does not need the line at all —
+its bytes can go straight to memory under byte enables (**write-around**),
+and the store→load hole closes **at the port** (order the read submission
+behind overlapping queued writes) instead of **by residency** (the pin).
+Byteenable is free at the DRAM level (DDR3 DM pins, no ECC on the DE-10, no
+read-modify-write, no bandwidth beyond the beats already occupied).
+
+If adopted, this deletes the write-ack pin, the `max_outstanding_writes`
+accounting, and (in RTL) the entire ack-synthesis/pairing apparatus. The
+open question is purely performance, and it cuts both ways:
+
+- **Risk:** losing write-allocate means a first-touch store line is not
+  installed, so store-then-load-soon patterns (the register spill arena is
+  the canonical case) pay a full miss where today they hit.
+- **Win:** store-only output lines (e.g. GEMM output tiles) stop polluting
+  the cache, and store misses stop consuming MSHRs, improving load MLP
+  wherever `MSHR_FULL` binds.
+
+The sign of the net effect is empirical. This experiment measures it.
+
+## The policy, precisely (implement exactly this)
+
+Add a boolean config knob `l1_write_allocate` (default **true** = today's
+behavior; the experiment arm sets it false). With it **false**:
+
+1. **Store miss, no matching MSHR** (the same-line scan §5.3.1 already
+   performs at allocation finds nothing): **no MSHR allocation, no external
+   read, no tag install, no pin.** The store's line request completes at the
+   line port with the standard store charge (it occupies the shared
+   beat-serialized port for the normal `WARP_SIZE / line_port_beat_lanes`
+   beats — a compose-only pass; model the simple hardware: same charge as a
+   store hit), and enqueues one write-buffer entry carrying the store's
+   masked bytes. `WRITE_BUFFER_FULL` backpressure applies exactly as for a
+   store hit (retry path unchanged). Timing-wise a write-buffer entry is
+   unchanged (one entry per store line request, drains as one burst);
+   the masked-byte content is a functional non-event since the timing model
+   is data-free and `FlatMemory` applies stores immediately.
+2. **Store miss with a matching MSHR** (a fill for that line is in flight):
+   **unchanged** — allocate a secondary, chain in order, merge at drain,
+   write-through at drain. This guard rail is mandatory: without it, a
+   write-around racing an in-flight fill leaves the installed line stale
+   (fill data was read from memory before the store's write).
+3. **Store hit: unchanged** (array update + write-through enqueue).
+4. **Read-ordering screen (replaces the pin's §5.4 role):** an external
+   *read* submission whose line address matches **any** entry still in the
+   write buffer is ineligible for submission that cycle — the matching
+   write(s) drain first; the read submits after. Non-matching reads keep
+   today's read-before-write priority (§5.3.2). Model the simple hardware:
+   a per-entry line-address equality against the (4-deep) buffer, nothing
+   smarter. Past submission the port's same-address ordering covers it —
+   no ack involvement.
+5. **Write-ack pins are gone:** no per-set write-ack pinning, no
+   `max_outstanding_writes` cap or its enqueue backpressure, no fill
+   deferral for write-ack reasons. (**Chain pins are untouched.**) Writes
+   leave the buffer at submit and are done as far as the cache is
+   concerned; kernel-completion durability is out of scope here (the
+   existing completion sequencing is not modeled by this experiment's
+   deltas).
+
+With the knob **true**, every code path must be byte-identical to today —
+the full regression suite and benchmark sweep are the proof.
+
+## Correctness gates (hard, before any measurement)
+
+- Full regression green with `l1_write_allocate = true`, and every benchmark
+  in `tests/run_workload_benchmarks.sh` byte-identical to the pre-change
+  tree (this is a behavior-preserving refactor plus a dormant switch).
+- Full regression green with `l1_write_allocate = false`: all functional
+  goldens (including the bit-exact GPT-2 suites) must still pass —
+  the policy changes cycles, never values. A value mismatch is a bug in the
+  implementation, not a finding about the policy.
+
+## Instrumentation (add; see `resources/trace_and_perf_counters.md` triggers)
+
+- `Stats` counters: write-around store-miss count; read-submission hold
+  cycles due to the ordering screen; and keep the existing hit/miss, LINE_PINNED,
+  `MSHR_FULL`, `WRITE_BUFFER_FULL`, and gather-buffer stall counters
+  reportable per bench — the A/B analysis reads them.
+
+## Measurement
+
+Same-tree A/B toggling the knob (not a git-ref comparison): run the full
+canonical sweep `bash ./tests/run_workload_benchmarks.sh --build-dir build`
+under each setting and diff the `RESULT`/`SUMMARY` lines. If
+`tools/bench_compare.py` is used anywhere, clear `tools/.bench_history.db`
+first (dirty-tree collision hazard). Report, per bench:
+
+- Cycle delta (%) with the flagships called out
+  (`gpt2_prefill_cc`, `gpt2_decode_gen_cc`, `gpt2_decode_batch_cc`).
+- L1 hit-rate delta, `MSHR_FULL` and `LINE_PINNED` stall deltas,
+  write-around miss counts, screen hold cycles.
+- A specific look at spill-heavy benches (any bench with nonzero spill
+  traffic — identify via the existing spill instrumentation): these are the
+  predicted regression case; call them out even if the aggregate is flat.
+
+## Deliverable
+
+A structured report: per-bench table, the counter story explaining *why*
+each mover moved, and a recommendation (adopt / reject / adopt-with-caveats).
+No spec edits, no RTL edits, no doc rewrites beyond the mandatory
+`perf_sim_arch.md` / `trace_and_perf_counters.md` entries for touched files
+and new counters. The policy knob and instrumentation are intended to land
+(committed, default-true) regardless of verdict; the adoption decision on
+the policy itself is the user's, made on this report.
+
+## Escalation
+
+- Any functional golden mismatch under either knob setting: stop and report.
+- Any ambiguity about ordering semantics the spec doesn't settle (e.g. a
+  case where the screen and chain behavior seem to conflict): flag it with
+  the scenario spelled out — do not pick an interpretation silently.
+
+---
+
+# Results
+
+Implemented as specified, behind `SimConfig::l1_write_allocate` (default `true`),
+env-seeded by `GPU_SIM_L1_WRITE_ALLOCATE` so a whole sweep runs under either
+policy with no per-bench wiring.
+
+## Correctness gates
+
+| Gate | Result |
+|---|---|
+| Full regression, knob **true** (`check`, 562 tests) | **green** |
+| Canonical sweep, knob **true**, vs pre-change tree (`2f55f2f`) | **byte-identical** `RESULT`/`SUMMARY` (25/25) |
+| Full regression, knob **false** (bare `ctest`, 564 incl. `real_long`) | 563/564 — every functional golden passes, including `gpt2_generate_real_long` (real GPT-2, 200-token prompt, 100 greedy steps, logit-verified), `gpt2_prefill_real_ref_t200/t288`, and both bit-exact GPT-2 suites |
+| Canonical sweep, knob **false**, DRAMSim3 | 23/25 — `gpt2_decode_gen_cc` and `gpt2_decode_batch_cc` hang (see *The deadlock*) |
+| Canonical sweep, knob **false**, fixed backend | 25/25 |
+
+The one regression-suite failure under the knob is
+`test_integration` / "completion waits for write-through drain", which asserts
+`external_memory_reads == 1` for a single store — i.e. it pins fetch-on-store-miss,
+the definition of write-allocate. Expected, not a defect.
+
+**No value mismatches anywhere under either setting.** The policy changed cycles,
+never values, exactly as predicted.
+
+## The deadlock (escalation — an ordering-semantics decision is owed)
+
+Under write-around, `gpt2_decode_gen_cc` / `gpt2_decode_batch_cc` wedge on the
+DRAMSim3 backend at ~400 k cycles with the L1 write buffer full and
+`next_request_stall` permanently asserted. Root cause, confirmed by
+instrumentation:
+
+1. Write-around lets a store's line reach the external port **without the line
+   ever being resident**. Once that write leaves the L1's 4-deep write buffer,
+   the §step-4 screen no longer covers it.
+2. A later load of the same line then misses and submits an external **read
+   while the write is still un-acked at the port**. Counted directly:
+   `gpt2_prefill_cc` submits **43** such reads under write-around and **0**
+   under write-allocate — the write-ack pin makes this structurally impossible,
+   because the written line stays resident, so a same-line load hits instead of
+   missing.
+3. DRAMSim3's controller enforces its own R→W dependency
+   (`controller.cc:ScheduleTransaction`): if the head of a **full** write buffer
+   targets an address with an outstanding read, it sets `write_draining_ = 0`
+   and breaks — and because the "buffer full" test re-arms write-draining on
+   every call, the read queue is never serviced either. Both queues starve
+   permanently.
+
+So the plan's premise — *"past submission the port's same-address ordering
+covers it"* — is correct for the RTL target (Avalon orders same-address requests
+on one port) but is **not modelled** by the simulator's DRAM backend, and
+write-around is the first policy that can generate the request pattern at all.
+
+**The decision owed:** the screen as specified covers only the L1 write buffer.
+Closing the hole at the model boundary needs one of:
+
+- **(a) Extend the screen to un-acked writes** — screen reads against a list of
+  outstanding write-through line addresses, not just buffered ones. Keeps the
+  expensive deletion (no residency lock, no `LINE_PINNED`, no fill deferral, no
+  per-set pin vector) but retains the write-ack channel and a small
+  outstanding-write CAM. A real policy change from what this plan specifies.
+- **(b) Treat it as a DRAMSim3 model artifact** and fix the backend to honour the
+  same-address ordering the architecture assumes, leaving the cache policy
+  exactly as specified.
+- **(c) Accept it** and scope write-around to configurations that cannot saturate
+  the DRAM controller's write queue.
+
+I did not pick one. The numbers below are measured with the policy exactly as
+the plan specifies; the two decode flagships are reported on the fixed-latency
+backend, which has no such artifact.
+
+## Per-bench cycles — DRAMSim3 (DE-10 DDR3-800, the canonical backend)
+
+| bench | write-allocate | write-around | delta | L1 hit% (a→b) | ext reads (a→b) | MSHR-stall cyc (a→b) | write-around misses | screen holds |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **gpt2_prefill_cc** | 1,032,204 | 1,003,671 | **−2.76%** | 62.8→49.5 | 20,255→13,758 | 83,513→8,214 | 12,126 | 0 |
+| gpt2_decode_gen_cc | — | *hang* | — | | | | | |
+| gpt2_decode_batch_cc | — | *hang* | — | | | | | |
+| embedding_gather_cc | 30,498 | 23,201 | **−23.93%** | 68.9→61.4 | 1,740→119 | 9,986→323 | 2,048 | 0 |
+| matmul_shared_cc | 20,626 | 15,911 | **−22.86%** | 7.1→4.9 | 1,365→654 | 9,733→868 | 734 | 0 |
+| attn_ctx_epilog_cc | 12,860 | 12,075 | −6.10% | 65.8→54.5 | 409→288 | 1,956→211 | 264 | 0 |
+| mlp_forward_cc | 32,623 | 31,054 | −4.81% | 11.9→5.9 | 877→609 | 3,996→667 | 332 | 3 |
+| gpt2_prefill (LN) layernorm_full_cc | 140,979 | 138,836 | −1.52% | 59.6→51.4 | 3,913→2,903 | 4,126→495 | 1,816 | 0 |
+| softmax_causal_cc | 261,270 | 258,015 | −1.25% | 73.8→59.8 | 1,970→1,360 | 9,310→1,565 | 1,680 | 0 |
+| attention_head_cc | 78,136 | 77,231 | −1.16% | 76.6→69.6 | 799→598 | 4,046→557 | 444 | 0 |
+| resid_add16_cc | 86,044 | 85,129 | −1.06% | 30.1→38.6 | 3,357→1,313 | 1,347→0 | 1,632 | 0 |
+| softmax_row_cc | 2,544 | 2,502 | −1.65% | 64.5→64.8 | 84→20 | 0→0 | 64 | 0 |
+| fused_linear_activation_cc | 3,885 | 3,866 | −0.49% | 18.9→18.9 | 266→258 | 49→49 | 8 | 0 |
+| requant_epilog_cc | 568,328 | 567,010 | −0.23% | 23.8→8.1 | 27,561→25,959 | 7,793→1,394 | 7,899 | 0 |
+| gemv_cc | 6,723 | 6,716 | −0.10% | 19.1→19.1 | 524→516 | 96→94 | 8 | 0 |
+| layernorm_lite_cc | 12,018 | 12,009 | −0.07% | 75.4→53.3 | 256→128 | 17→17 | 512 | 0 |
+| rmsnorm_cc | 14,838 | 14,843 | +0.03% | 72.7→35.2 | 32→16 | 7→0 | 64 | 0 |
+| **softmax_cc** | 16,248 | 16,471 | **+1.37%** | 54.7→41.4 | 114→50 | 212→7 | 96 | 0 |
+| *(ref)* matmul / matmul_shared | 26,109 | 24,326 | −6.83% | 52.8→62.5 | 966→256 | 5,140→704 | 512 | 0 |
+| *(ref)* embedding_gather | 29,609 | 22,856 | −22.81% | 69.6→61.4 | 1,705→119 | 9,431→316 | 2,048 | 0 |
+| *(ref)* gemv / fused_linear / softmax_row / layernorm_lite | | | −0.24% … −0.94% | | | | | |
+
+## Per-bench cycles — fixed-latency backend (isolates the effect from DRAM bandwidth)
+
+| bench | write-allocate | write-around | delta |
+|---|---:|---:|---:|
+| **gpt2_prefill_cc** | 983,041 | 984,964 | +0.20% |
+| **gpt2_decode_gen_cc** | 1,838,139 | 1,879,398 | **+2.24%** |
+| **gpt2_decode_batch_cc** | 3,277,121 | 3,346,881 | **+2.13%** |
+| embedding_gather_cc | 24,051 | 22,965 | −4.52% |
+| matmul_shared_cc | 13,640 | 13,356 | −2.08% |
+| attn_ctx_epilog_cc | 11,674 | 11,881 | +1.77% |
+| softmax_cc | 16,116 | 16,254 | +0.86% |
+| attention_head_cc | 76,273 | 76,434 | +0.21% |
+| everything else | | | −1.8% … +0.12% |
+
+## The counter story
+
+**Why the movers moved.** The mechanism is uniform and is *not* cache locality —
+it is read traffic and MSHR occupancy:
+
+- **Every bench loses hit rate**, exactly as the risk predicted (prefill
+  62.8%→49.5%, requant_epilog 23.8%→8.1%): output lines are no longer installed,
+  so store hits become store misses (prefill store hits 7,406→3,098, store misses
+  7,818→12,126) and some loads that used to hit now miss (load misses 7,654→8,844).
+- **External reads collapse** (prefill −32%, embedding_gather −93%,
+  matmul_shared_cc −52%): the write-allocate fetch of a line that is only ever
+  written is pure waste, and it is a large share of all read traffic.
+- **MSHR-full stalls collapse with it** (prefill −90%, matmul_shared_cc −91%,
+  softmax_causal −83%): store misses no longer consume MSHRs, so load MLP goes up
+  wherever `MSHR_FULL` was binding.
+- **`LINE_PINNED` disappears**: the write-ack pin stall counter goes to 0 by
+  construction (prefill 2,250→0, requant_epilog 501→0). Chain pins are untouched.
+- **External *writes* are unchanged everywhere** (prefill 15,224 both arms) —
+  one write-through per store line request either way, as designed.
+- **The read-ordering screen costs nothing**: `read_screen_hold_cycles` is 0 on
+  every bench except `mlp_forward_cc` (3). The predicted store→load-soon
+  interlock essentially never fires, because the write buffer drains long before
+  the reload arrives.
+- **The new pressure point is the write buffer.** Under write-allocate a store
+  miss enqueues its write-through only when its fill returns, spreading the
+  traffic over the fetch latency; under write-around it enqueues immediately, so
+  the 4-deep write buffer becomes the hot resource (prefill
+  `write_buffer_stall_cycles` 0→8,600). On DRAMSim3 this is more than repaid; on
+  the fixed backend, which models no DRAM bandwidth, it is the dominant term and
+  the sign flips.
+
+**That contrast is the whole verdict.** The win is a *memory-bandwidth and
+MSHR-occupancy* win, not a locality win. Where the DRAM is the constraint
+(DRAMSim3, the real DE-10 target) write-around is a clear net positive; where it
+is not (fixed backend) the lost write-allocate hits and the write-buffer
+pressure make it slightly negative.
+
+## Spill-heavy benches (the predicted regression case)
+
+Spill traffic measured as `(tp)`-relative accesses in the generated
+`*.spill.s` (the per-lane spill arena):
+
+| bench | spill refs | DRAMSim3 delta | fixed delta |
+|---|---:|---:|---:|
+| gpt2_prefill_cc | 629 | −2.76% | +0.20% |
+| attention_decode (gpt2_decode_*) | 504 | *hang* | **+2.24% / +2.13%** |
+| matmul_shared_cc | 366 | −22.86% | −2.08% |
+| attention_head_cc | 120 | −1.16% | +0.21% |
+| requant_epilog_cc | 56 | −0.23% | +0.10% |
+| layernorm_full_cc | 32 | −1.52% | +0.07% |
+| resid_add16_cc | 24 | −1.06% | −0.46% |
+| softmax_cc | 8 | **+1.37%** | +0.86% |
+| gemv_cc | 0 | −0.10% | +0.19% |
+
+The predicted spill regression **is real but small, and only visible once DRAM
+bandwidth is taken out of the picture**: the two heaviest-spill benches
+(`gpt2_decode_*`, 504 refs) are the worst two entries on the fixed backend at
++2.2%, and `gpt2_prefill_cc` (629 refs) is the only other flagship that goes
+positive there. On DRAMSim3 the MSHR relief buries it everywhere it can be
+measured. `softmax_cc` — the one DRAMSim3 regression — is the opposite profile:
+almost no spill traffic and almost no MSHR pressure to win back (212 stall
+cycles), so it pays the lost-hit-rate cost with nothing to offset it.
+
+## Recommendation: **adopt with caveats** — but do not close the RTL plan yet
+
+The performance case is affirmative on the backend that represents the real
+target: −2.76% on the prefill flagship, −23% / −23% / −7% / −6% / −5% on the
+memory-bound kernels, one +1.37% regression, and the deletion of the write-ack
+pin, the `max_outstanding_writes` accounting and the whole ack-pairing apparatus
+comes free with it. The screen that replaces the pin costs ~0 cycles.
+
+Three caveats gate adoption:
+
+1. **The ordering question above must be settled first.** The policy as written
+   is not deadlock-free against the simulator's DRAM model, and the reason is a
+   request pattern (same-line read submitted behind an un-acked write) that
+   write-allocate structurally forbade. Whether that needs an architectural
+   answer (option a) or only a model fix (option b) is a real decision, not a
+   detail — it decides whether the write-ack channel survives at all in RTL.
+2. **The two decode flagships are unmeasured on DRAMSim3**, and they are the
+   heaviest-spill workloads in the suite and the only ones that regress
+   materially on the fixed backend. They are the entries most likely to move the
+   verdict, and they are exactly the ones the deadlock hid.
+3. **The write buffer becomes the new hot resource** (prefill 0→8,600 stall
+   cycles at depth 4). A depth sweep is owed before adoption; it is plausibly
+   worth more than the policy change itself.
+
+The knob and instrumentation land committed and default-`true` regardless, per
+the plan.

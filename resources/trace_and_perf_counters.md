@@ -1063,6 +1063,15 @@ skipped entirely), so their denominator is active warp-cycles, not
 converting them to a share. Unset environment ⇒ no output and no behavioral
 change, the same convention as `GPU_SIM_SMEM_PATTERN_DUMP` above.
 
+Setting `GPU_SIM_MEM_DUMP=1` makes the same `run_launch()` emit a companion
+memory-system line per launch — `MEM <elf-path> cycles= hit= miss= ld_hit=
+ld_miss= st_hit= st_miss= wa_st_miss= rd_screen= mshr_stall= wb_stall=
+pin_stall= wack_pin_stall= throttle= merged_ld= merged_st= gb_stall= ext_rd=
+ext_wr=` — the L1 hit/miss split, the structural stall counters and the
+store-miss-policy counters, for attributing a multi-launch chain that never
+prints `Stats`. `wa_st_miss` / `rd_screen` are the write-around counters below
+and are 0 under the default policy. Same unset-environment convention.
+
 #### Memory system
 
 | Field | Meaning |
@@ -1087,6 +1096,8 @@ change, the same convention as `GPU_SIM_SMEM_PATTERN_DUMP` above.
 | `write_ack_pin_stall_cycles` | Cycles a miss/fill stalled `LINE_PINNED` because the target set held a write-ack pin (an outstanding write-through), as opposed to a chain pin. |
 | `write_throttle_stall_cycles` | Cycles a write-through enqueue was refused because the global outstanding-write cap (`max_outstanding_writes`) was reached. |
 | `write_buffer_port_conflict_cycles` | Cycles a write-through enqueue was refused because the single write-buffer enqueue port was already claimed this cycle (FILL > secondary > HIT arbitration). |
+| `write_around_store_misses` | Store misses served by write-around (`SimConfig::l1_write_allocate = false`): no MSHR, no external read, no tag install — the store's bytes went straight to the write buffer. A subset of `store_misses`, and always 0 under the default write-allocate policy. A store miss that finds a same-line MSHR still chains as a secondary and is **not** counted here. |
+| `read_screen_hold_cycles` | Cycles an external read submission was held by the write-around read-ordering screen: the missing line's address matched a still-queued write-through, so the write drains first. The write-around policy's replacement for the write-ack pin's store→load ordering role; likewise always 0 under write-allocate. |
 | `line_port_busy_cycles` | Beats the shared lane↔line network (spec §5.3.1 *Port model*) spent moving data. One per beat, so an operation contributes `WARP_SIZE / line_port_beat_lanes`. At the degenerate one-beat `line_port_beat_lanes = 32` the network is a single-cycle port that the gather and scatter directions can each use in the same cycle, so this counts *operations* rather than exclusive busy cycles; at narrower settings — including the default of 8 — it is the network's exclusive occupancy. |
 | `line_port_wait_fill_cycles` | Cycles a fill was deferred because the lane↔line network was busy — a load fill waiting for its extraction, or a write-allocate fill waiting for its line compose. The fill stays in `pending_fill_` and is retried each cycle, so MSHR chain order is preserved. Always 0 at the degenerate one-beat `line_port_beat_lanes = 32`. |
 | `line_port_wait_drain_cycles` | Cycles a secondary-chain drain was held because the lane↔line network was busy. Each chain entry pays its own grant. Always 0 at the degenerate one-beat `line_port_beat_lanes = 32`. |

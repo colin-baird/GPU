@@ -196,6 +196,44 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
         emit("d", s.issued_muldiv_ops.data(), Stats::kNumMulDivOps);
         std::fprintf(stderr, "\n");
     }
+
+    // Optional per-launch memory-system dump (stderr, machine-parsable): set
+    // GPU_SIM_MEM_DUMP=1 to emit one line per launch with the L1 hit/miss
+    // split, the structural stall counters, and the store-miss-policy
+    // counters. Same purpose as the two dumps above — attributing a
+    // multi-launch chain whose harness does not print full Stats — for
+    // memory-policy A/B work.
+    if (const char* dump = std::getenv("GPU_SIM_MEM_DUMP");
+        dump != nullptr && dump[0] == '1') {
+        const Stats& s = result.stats;
+        std::fprintf(stderr,
+                     "MEM %s cycles=%llu hit=%llu miss=%llu ld_hit=%llu "
+                     "ld_miss=%llu st_hit=%llu st_miss=%llu wa_st_miss=%llu "
+                     "rd_screen=%llu mshr_stall=%llu wb_stall=%llu "
+                     "pin_stall=%llu wack_pin_stall=%llu throttle=%llu "
+                     "merged_ld=%llu merged_st=%llu gb_stall=%llu "
+                     "ext_rd=%llu ext_wr=%llu\n",
+                     step.elf_path.c_str(),
+                     static_cast<unsigned long long>(result.cycles),
+                     static_cast<unsigned long long>(s.cache_hits),
+                     static_cast<unsigned long long>(s.cache_misses),
+                     static_cast<unsigned long long>(s.load_hits),
+                     static_cast<unsigned long long>(s.load_misses),
+                     static_cast<unsigned long long>(s.store_hits),
+                     static_cast<unsigned long long>(s.store_misses),
+                     static_cast<unsigned long long>(s.write_around_store_misses),
+                     static_cast<unsigned long long>(s.read_screen_hold_cycles),
+                     static_cast<unsigned long long>(s.mshr_stall_cycles),
+                     static_cast<unsigned long long>(s.write_buffer_stall_cycles),
+                     static_cast<unsigned long long>(s.line_pin_stall_cycles),
+                     static_cast<unsigned long long>(s.write_ack_pin_stall_cycles),
+                     static_cast<unsigned long long>(s.write_throttle_stall_cycles),
+                     static_cast<unsigned long long>(s.mshr_merged_loads),
+                     static_cast<unsigned long long>(s.mshr_merged_stores),
+                     static_cast<unsigned long long>(s.gather_buffer_stall_cycles),
+                     static_cast<unsigned long long>(s.external_memory_reads),
+                     static_cast<unsigned long long>(s.external_memory_writes));
+    }
     return result;
 }
 

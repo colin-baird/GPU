@@ -206,6 +206,17 @@ struct Stats {
     // Cycles a write-through enqueue was refused because the single
     // write-buffer enqueue port was already claimed this cycle.
     uint64_t write_buffer_port_conflict_cycles = 0;
+    // Store misses served by write-around (SimConfig::l1_write_allocate =
+    // false): no MSHR, no external read, no tag install -- the store's bytes
+    // went straight to the write buffer. A subset of store_misses. Always 0
+    // under the default write-allocate policy.
+    uint64_t write_around_store_misses = 0;
+    // Cycles an external read submission was held by the write-buffer
+    // read-ordering screen: its line address matched a still-queued
+    // write-through, so the write drains first. The write-around policy's
+    // replacement for the write-ack pin's store->load ordering role, and
+    // likewise always 0 under write-allocate.
+    uint64_t read_screen_hold_cycles = 0;
     // Shared lane<->line network (spec §5.3.1 Port model). Beats spent
     // moving data across the lane/line boundary: one per beat, so an
     // operation contributes WARP_SIZE / line_port_beat_lanes. At the

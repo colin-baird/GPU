@@ -138,11 +138,16 @@ public:
     // `line_port_beat_lanes` is the width of the shared lane<->line network
     // (SimConfig::line_port_beat_lanes, spec §5.3.1 *Port model*); it must
     // divide WARP_SIZE. The default WARP_SIZE gives one beat per operation.
+    // `write_allocate` selects the store-miss policy (SimConfig::
+    // l1_write_allocate): true = write-through + write-allocate (the
+    // architectural default, spec §5.3), false = write-around. See the
+    // write-around block comment in process_store().
     L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
             uint32_t write_buffer_depth, uint32_t max_outstanding_writes,
             ExternalMemoryInterface& mem_if,
             LoadGatherBufferFile& gather_file, Stats& stats,
-            uint32_t line_port_beat_lanes = WARP_SIZE);
+            uint32_t line_port_beat_lanes = WARP_SIZE,
+            bool write_allocate = true);
 
     // Direct synchronous API. Used by tests and called internally by
     // L1Cache::evaluate to process the REGISTERED current load/store cmd
@@ -235,11 +240,21 @@ private:
     bool any_pinned_tag() const;
     // Effective line pin: the chain pin (CacheTag::pinned) OR the write-ack
     // pin (a non-zero per-set outstanding-write count). Reads the REGISTERED
-    // current_ slots only.
+    // current_ slots only. Under write-around the write-ack term is inert —
+    // no write-through pins its set — so this degenerates to the chain pin.
     bool is_pinned(uint32_t set) const;
     // True when the global enqueued-but-unacked write-through count is at the
     // max_outstanding_writes ceiling. Reads the REGISTERED current_ scalar.
+    // Constant false under write-around (the cap is not accounted).
     bool outstanding_writes_at_cap() const;
+    // Write-around read-ordering screen: true when `line_addr` matches any
+    // entry still resident in the write buffer, which makes an external read
+    // of that line ineligible for submission this cycle (the matching write
+    // drains first). Models the simple hardware — a per-entry line-address
+    // equality against the depth-`write_buffer_depth_` buffer. Reads the
+    // REGISTERED committed FIFO. Only consulted under write-around; the
+    // write-ack pin plays this role under write-allocate.
+    bool write_buffer_holds_line(uint32_t line_addr) const;
     // Single, fallible wrapper for all write-buffer enqueues. The write
     // buffer has one enqueue port per cycle: the first caller claims it and
     // stages the push (applied at commit()) plus the per-set / global
@@ -301,6 +316,7 @@ private:
     RegFifo<uint32_t> write_buffer_;
     uint32_t write_buffer_depth_;     // config
     uint32_t max_outstanding_writes_; // config
+    bool write_allocate_;             // config
     ExternalMemoryInterface& mem_if_; // config (back-pointer)
     LoadGatherBufferFile& gather_file_;  // config (back-pointer)
     Stats& stats_;                    // config (back-pointer)
