@@ -35,9 +35,10 @@
 // Two DUT builds share this file. The default is the shipped shape
 // (BEAT_LANES 8, BEATS 4); defining L1_TB_ONE_BEAT selects the degenerate
 // BEAT_LANES = LANES elaboration (the sim's regression anchor config), where
-// every scenario runs at BEATS = 1 — the configuration in which the SELECT
-// stage's store-pending term is the SOLE same-row / fill ordering guard,
-// since the fabric stage's is never up on a grantable cycle there.
+// every scenario runs at BEATS = 1 — the one configuration in which the
+// SELECT-stage store-pending term is load-bearing (it is the sole guard on
+// the store's first post-grant cycle, before the later stages' terms arm;
+// at BEATS >= 2 it is elaboration-gated out as redundant).
 #ifdef L1_TB_ONE_BEAT
 #include "Vl1_data_array_ob.h"
 using L1Dut = Vl1_data_array_ob;
@@ -754,10 +755,13 @@ TEST_CASE("L1DataArray: a cross-beat store conflict is won by the "
           "[rtl][l1_data_array][scatter]") {
     Unit u;
     OpGen gen(13);
-    // Lane 3 is in beat 0, lane 20 is in beat 2: beats run in ascending lane
-    // order and each is its own array write, so lane 20's beat overwrites lane
-    // 3's byte — the rule extending across beats "for free" that the module
-    // header claims, now realized by the M10K rather than by a register.
+    // At the default shape lane 3 is in beat 0 and lane 20 in beat 2: beats
+    // run in ascending lane order and each is its own array write, so lane
+    // 20's beat overwrites lane 3's byte — the rule extending across beats
+    // "for free" that the module header claims, realized by the M10K rather
+    // than by a register. In the one-beat build both lanes share the single
+    // beat and this case collapses onto the same-beat priority scenario —
+    // still a valid check, but not distinct coverage there.
     Op op = gen.make(kOpScatter, (1u << 3) | (1u << 20));
     op.row = 5u;
     op.size = kSzByte;

@@ -59,10 +59,10 @@
 // register is therefore free in schedule terms, and it is what keeps the gather
 // cone's launch point inside the M10K: with the register bypassed, the
 // flow-through read's Tco and the adverse block->fabric clock skew sit in
-// series with the word decode and the AND-OR extraction, which is what P18
-// round 1 measured as the unit's worst path family. Byte enables compose with the
+// series with the word decode and the AND-OR extraction, which P18 measured
+// as the unit's worst path family. Byte enables compose with the
 // output register at exactly one M10K per 256x32 instance (P16, the wrapper's
-// artifact-3 fit) and equally with it bypassed (P18 round 1, the wrapper's
+// artifact-3 fit) and equally with it bypassed (P18, the wrapper's
 // AMBIGUITY 2 resolution) — both configurations stand fit-confirmed, so the
 // choice here is a schedule and timing decision, not a resource one.
 //

@@ -59,8 +59,8 @@
 //      byte enables, straight off the command register) OR ON A SCATTER'S
 //      COMPOSE-STAGE CYCLES (the composed partial line, one write per beat,
 //      running one cycle behind the FABRIC-A beat that produced it). Nothing
-//      else writes — in particular FABRIC-A, which now only produces the
-//      per-lane compose products, touches neither array port.
+//      else writes — in particular FABRIC-A, which produces only the per-lane
+//      compose products, touches neither array port.
 //   3. THE GRANT RULE REFUSES THE UNDEFINED AND THE MISORDERED. A scatter has
 //      WRITES OUTSTANDING from its grant until its final COMPOSE beat, and it
 //      occupies THREE stages on the way there: the select stage before its
@@ -80,8 +80,9 @@
 //
 // Two guarantees fall out of 1-3. (a) NO UNDEFINED READ: the only cycle that
 // can enable both ports is a reader granted during a scatter's tail writes,
-// and the rule makes its row differ from the scatter's — the sole row any
-// in-flight write targets. (b) WRITE-BEFORE-READ ORDER (§5.4): a read accepted
+// and the rule compared the reader's row against the row held by EVERY stage a
+// scatter occupies — so whichever store's write shares the cycle, the rows
+// differ. (b) WRITE-BEFORE-READ ORDER (§5.4): a read accepted
 // at edge C sees every write accepted at a STRICTLY EARLIER edge (the
 // wrapper's contract — a same-edge collision is the DONT_CARE corner the rule
 // refuses), and the rule holds
@@ -95,11 +96,12 @@
 // a store is granted THREE cycles after the port's ordinary regrant point, at
 // store-G+BEATS+3. Every other handoff (store -> store, store -> different-row
 // reader, and anything at all with no store in flight) keeps the full
-// one-operation-per-BEATS cadence. The window is exactly as long as the store's
-// write occupancy: pushing the merge into the compose stage moved the last
-// write from G+BEATS+1 to G+BEATS+2, so the turnaround grew from two cycles to
-// three. The comparator this buys is one ROW_W equality per pipeline stage the
-// store occupies, three of them, in the `cmd_stall` cone; the alternative —
+// one-operation-per-BEATS cadence. The window ends with the store's write
+// occupancy: refusal spans the store's whole pipeline residence (G+1 through
+// its last compose write at G+BEATS+2), and the first same-row grant lands the
+// cycle after that last write is accepted. The comparator this buys is one
+// ROW_W equality per pipeline stage the store occupies, in the `cmd_stall`
+// cone; the alternative —
 // refusing every non-store behind a store, as a strict rd_en/wr_en exclusion
 // would — costs those same three cycles on EVERY load that follows a store,
 // which is the common case in real code.
@@ -162,9 +164,11 @@
 //
 // The two cuts land on the SAME pipeline stage, which is why FABRIC-B is not a
 // gather-only stage and why the store cut costs no cycle of latency: the
-// completion pulse already trailed the store's last write. What it costs is
-// ORDERING WINDOW — the writes move one cycle later, so the turnaround above
-// grows by one — and that, not latency, is the price of this cut.
+// completion pulse already trails the store's last write. What the compose-side
+// cut costs is ORDERING WINDOW — the store's writes run in the compose stage,
+// one stage behind the products that form them, so its same-row window spans
+// one more cycle than a single-stage compose would need — and that, not
+// latency, is its price.
 //
 // THE SELECT STAGE RUNS EXACTLY ONE BEAT AHEAD OF FABRIC-A, and the array's
 // two read stages are what pay for beat 0's select: the line is not on
@@ -287,9 +291,10 @@
 //   - THE SELECT STAGE and THE BEAT-GROUP RANK: one mux and one narrow register
 //     serve every operation, and the operation controls, row and result
 //     metadata travel in the rank alongside the lane group they describe.
-//   - THE FABRIC-A/FABRIC-B CUT ITSELF — one pipeline stage, one valid bit and
-//     one travelling beat one-hot, serving both directions. Its DATA halves are
-//     per-direction and are charged below; what is shared is the stage.
+//   - THE FABRIC-A/FABRIC-B CUT ITSELF — one pipeline stage serving both
+//     directions, carrying the gather's valid-plus-beat-one-hot (`md_valid_q`/
+//     `md_oh_q`) and the store's write valid (`cp_store_q`). Its DATA halves
+//     are per-direction and are charged below; what is shared is the stage.
 //   - THE SEQUENCER: the select stage's valid bit and beat one-hot, and the two
 //     fabric stages' valid bits and beat one-hots, each a straight one-cycle
 //     delay of the stage before it — so a beat's state rides with the data it

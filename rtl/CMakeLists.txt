@@ -1218,9 +1218,9 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # them agree.
         # Two DUT shapes x two X modes: the shipped BEAT_LANES = 8 build and
         # the degenerate one-beat BEAT_LANES = LANES build (the sim's
-        # regression anchor config), which is the one configuration where the
-        # SELECT stage's store-pending term is the sole same-row / fill
-        # ordering guard — lint alone cannot exercise it.
+        # regression anchor config), the one configuration where the SELECT
+        # stage's store-pending term is load-bearing (sole guard on the
+        # store's first post-grant cycle) — lint alone cannot exercise it.
         rtl_read_filelist(L1_DATA_ARRAY_FILES l1_data_array.f)
         foreach(xmode IN ITEMS 0 unique)
             set(_tb tb_rtl_l1_data_array_x${xmode})
