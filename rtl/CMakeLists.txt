@@ -1207,9 +1207,9 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # (gather / store / fill / line read) against a self-contained C++
         # reference model that carries its own copy of the array (never the
         # DUT), plus the timing shape the module header states explicitly
-        # (grant, BEATS + 2 latency, one-operation-per-BEATS throughput with
-        # the regrant at the penultimate fabric beat, busy refusal, the
-        # two-cycle store -> same-row-reader / store -> fill turnaround, and
+        # (grant, BEATS + 3 latency, one-operation-per-BEATS throughput with
+        # the regrant at the penultimate FABRIC-A beat, busy refusal, the
+        # three-cycle store -> same-row-reader / store -> fill turnaround, and
         # the per-operation state that must ride the beat pipeline for the
         # overlapping regrant to be correct). The adversarial
         # ladder -- SVA, mutation gates, lockstep against the sim's line-port
