@@ -26,32 +26,45 @@
 // of the byte-enable vector, LSB = the low byte of the word.
 //
 // ---------------------------------------------------------------------
-// READ/WRITE CONTRACT (prim_ram_sdp_be at OUTPUT_REG = 0)
+// READ/WRITE CONTRACT (prim_ram_sdp_be at OUTPUT_REG = 1)
 //
 // A read is accepted at a rising edge where `rd_en` is high, and the addressed
-// line is on `rd_line_q` one cycle later. A write accepted at an edge is
+// line is on `rd_line_q` TWO cycles later — the bank's internal read register
+// followed by the block's own output register. A write accepted at an edge is
 // visible to every read accepted at a LATER edge; the bytes whose `wr_be` bit
-// is low retain their stored value. Read and write ports are independent.
+// is low retain their stored value. Read and write ports are independent: a
+// read and a write accepted at the same edge to DIFFERENT rows are both
+// defined and do not interact.
 //
 // HOLD SEMANTICS. A cycle with `rd_en` low accepts nothing and therefore
 // updates nothing: `rd_line_q` holds indefinitely, across writes, across
-// `rd_row` changes, across everything. That hold is what lets the parent read
-// the line ONCE at grant and extract from it over the whole beat run.
+// `rd_row` changes, across everything. (In the wrapper this is `rden_b`'s
+// documented hold, pipelined alongside the read data so exactly one accepted
+// read moves the output register.) That hold is what lets the parent read the
+// line ONCE at grant and extract from it over the whole beat run.
 //
-// READ-DURING-WRITE IS UNDEFINED, inherited verbatim from the wrapper's
-// documented semantics (`prim_ram_sdp_be` artifact 4, `DONT_CARE`): `rd_en &&
-// wr_en` on the same row in the same cycle yields an UNDEFINED line on
-// `rd_line_q`. The stored value is unaffected — the write always lands. THE
-// PARENT MAKES THIS UNREACHABLE rather than merely unlikely: `l1_data_array`'s
-// grant rule never asserts `rd_en` and `wr_en` in the same cycle at all, for
-// any pair of rows (see its PORT SERIALIZATION section).
+// SAME-ROW READ-DURING-WRITE IS UNDEFINED, inherited verbatim from the
+// wrapper's documented semantics (`prim_ram_sdp_be` artifact 4, `DONT_CARE`):
+// `rd_en && wr_en` on the SAME row in the same cycle yields an UNDEFINED line
+// on `rd_line_q`. The stored value is unaffected — the write always lands. THE
+// PARENT MAKES THAT CASE UNREACHABLE: `l1_data_array`'s grant rule refuses a
+// reader whose row equals the row of any store whose writes are still
+// outstanding, so whenever both ports are enabled in one cycle the rows differ
+// (see its PORT SERIALIZATION section).
 //
-// WHY OUTPUT_REG IS 0. The parent issues its array read on the GRANT cycle
-// and consumes the line on the first beat, one cycle later; the block's own
-// output register would add a second read stage the beat schedule has no room
-// for, pushing the port's result latency and its regrant cadence apart. Byte
-// enables compose with the bypassed output register — fit-confirmed at exactly
-// one M10K per 256x32 instance (the wrapper's AMBIGUITY 2 resolution).
+// WHY OUTPUT_REG IS 1. The parent's beat schedule is built around a TWO-CYCLE
+// read: the array read is issued on the grant cycle, the select stage takes the
+// cycle after it, and the fabric's first beat is the cycle after that — exactly
+// when the output register presents the line. The block's own register is
+// therefore free in schedule terms, and it is what keeps the gather cone's
+// launch point inside the M10K: with the register bypassed, the flow-through
+// read's Tco and the adverse block->fabric clock skew sit in series with the
+// whole word-decode / AND-OR / rotate / extend cone, which is what P18 round 1
+// measured as the unit's worst path family. Byte enables compose with the
+// output register at exactly one M10K per 256x32 instance (P16, the wrapper's
+// artifact-3 fit) and equally with it bypassed (P18 round 1, the wrapper's
+// AMBIGUITY 2 resolution) — both configurations stand fit-confirmed, so the
+// choice here is a schedule and timing decision, not a resource one.
 //
 // POWER-UP. Block RAM has no reset. Contents and `rd_line_q` are all-zero at
 // power up (wrapper artifact 4, sourced from the Cyclone V handbook), which is
@@ -72,7 +85,7 @@ module l1_bank_array #(
     input  logic                                rd_en,
     input  logic [$clog2(LINES)-1:0]            rd_row,
 
-    // Read data out (REGISTERED forward): the whole line, one cycle after an
+    // Read data out (REGISTERED forward): the whole line, two cycles after an
     // accepted read; holds while rd_en is low.
     output logic [LINE_WORDS*WORD_W-1:0]        rd_line_q,
 
@@ -95,7 +108,7 @@ module l1_bank_array #(
         prim_ram_sdp_be #(
             .WIDTH     (WORD_W),
             .DEPTH     (LINES),
-            .OUTPUT_REG(0)              // see the header: 1-cycle read
+            .OUTPUT_REG(1)              // see the header: 2-cycle read
         ) u_bank (
             .clk    (clk),
             .wen    (wr_en),

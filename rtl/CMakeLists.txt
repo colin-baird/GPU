@@ -1207,13 +1207,20 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # (gather / store / fill / line read) against a self-contained C++
         # reference model that carries its own copy of the array (never the
         # DUT), plus the timing shape the module header states explicitly
-        # (grant, BEATS + 1 latency, one-operation-per-BEATS throughput, busy
-        # refusal, the store -> non-store write turnaround that keeps the
-        # array's read and write ports mutually exclusive). The adversarial
+        # (grant, BEATS + 2 latency, one-operation-per-BEATS throughput with
+        # the regrant at the penultimate fabric beat, busy refusal, the
+        # two-cycle store -> same-row-reader / store -> fill turnaround, and
+        # the per-operation state that must ride the beat pipeline for the
+        # overlapping regrant to be correct). The adversarial
         # ladder -- SVA, mutation gates, lockstep against the sim's line-port
         # model -- is authored once the unit's shape settles. Both X modes
         # (rule 5): the storage wrapper's power-up `initial` block is what makes
         # them agree.
+        # Two DUT shapes x two X modes: the shipped BEAT_LANES = 8 build and
+        # the degenerate one-beat BEAT_LANES = LANES build (the sim's
+        # regression anchor config), which is the one configuration where the
+        # SELECT stage's store-pending term is the sole same-row / fill
+        # ordering guard — lint alone cannot exercise it.
         rtl_read_filelist(L1_DATA_ARRAY_FILES l1_data_array.f)
         foreach(xmode IN ITEMS 0 unique)
             set(_tb tb_rtl_l1_data_array_x${xmode})
@@ -1226,6 +1233,19 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_l1_data_array_x${xmode} COMMAND ${_tb})
+
+            set(_tb_ob tb_rtl_l1_data_array_one_beat_x${xmode})
+            add_executable(${_tb_ob} tb/l1_data_array/tb_l1_data_array.cpp)
+            target_link_libraries(${_tb_ob} PRIVATE catch_main)
+            target_compile_definitions(${_tb_ob} PRIVATE L1_TB_ONE_BEAT=1)
+            verilate(${_tb_ob}
+                     SOURCES ${L1_DATA_ARRAY_FILES}
+                     TOP_MODULE l1_data_array
+                     PREFIX Vl1_data_array_ob
+                     VERILATOR_ARGS -Wall -GBEAT_LANES=32
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_l1_data_array_one_beat_x${xmode}
+                     COMMAND ${_tb_ob})
         endforeach()
 
     endif()

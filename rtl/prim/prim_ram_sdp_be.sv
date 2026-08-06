@@ -173,9 +173,9 @@
 // ALTSYNCRAM 2-PORT form) "not supported when use_eab parameter is set to
 // OFF" — i.e. byte enables require real block RAM, which is what
 // `ram_block_type("M10K")` forces here. Absence of a stated constraint is not
-// a positive guarantee, so this is a fit question: probe P16 pins
-// OUTPUT_REG=1, and an OUTPUT_REG=0 instance is not fit-confirmed until an L1
-// consumer needs one and adds a probe configuration (see AMBIGUITY 2).
+// a positive guarantee, so this was a fit question, and both answers are now
+// in: probe P16 pins OUTPUT_REG=1 and probe P18 pins OUTPUT_REG=0 at the same
+// 256x32 geometry, one M10K per instance either way (see AMBIGUITY 2).
 //
 // READ ENABLE = HOLD. The `rdata_q`-holds-while-`ren`-is-low clause is the one
 // contract point the explicit mapping buys from a PORT rather than from a

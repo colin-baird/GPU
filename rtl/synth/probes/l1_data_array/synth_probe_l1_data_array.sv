@@ -7,32 +7,34 @@
 // WHAT THIS PROBE EXISTS TO PRICE. Two things at once.
 //
 //   1. THE STORAGE, as a rule-2 assertion. M10K == 32 and DSP == 0. Thirty-two
-//      256x32 byte-enabled banks, one per line word, each fit-confirmed at
-//      exactly 1 M10K by P16 — at OUTPUT_REG = 1. This unit needs the output
-//      register BYPASSED (the beat schedule reads the array at grant and
-//      consumes the line on the next cycle), which the wrapper's AMBIGUITY 2
-//      records as lint- and TB-clean but NOT fit-confirmed: no consulted source
-//      states whether `byteena_a` is available with `outdata_reg_b`
-//      UNREGISTERED. **32 is therefore the interesting number in both
+//      256x32 byte-enabled banks, one per line word. Both output-register
+//      settings are now fit-confirmed at this geometry — P16 round 2 at
+//      OUTPUT_REG = 1 and P18 round 1 at OUTPUT_REG = 0, one block per instance
+//      either way (which is what resolved the wrapper's AMBIGUITY 2) — so the
+//      unit's move back to OUTPUT_REG = 1 is a schedule decision that must not
+//      move this number. **32 stays the interesting number in both
 //      directions.** MORE than 32 means the byte-enabled write path decomposed
 //      (the P16 round-1 failure: four 256x8 blocks per instance, which at 32
 //      instances is 128 blocks against a 32-block budget row) or that a wide
 //      fabric structure was inferred into RAM behind the design's back (the P13
-//      verdict-sidecar class — the operand record, the result rank and the
-//      compose are all wide structures with variable-index access). FEWER means
-//      the fitter cross-block-packed same-control slices, the TMEM 64 -> 52
-//      mechanism, which would be a budget-row finding rather than a failure.
+//      verdict-sidecar class — the operand record, the fill line source, the
+//      result rank and the compose are all wide structures with variable-index
+//      access). FEWER means the fitter cross-block-packed same-control slices,
+//      the TMEM 64 -> 52 mechanism, which would be a budget-row finding rather
+//      than a failure.
 //
-//   2. THE LOGIC, as the resumed lane<->line campaign. P15 measured the
-//      compose-in-fabric form of this datapath at 9,739 ALM / slack −4.68 ns,
-//      with the gather read cone (~10.6 ns ≈ 94 MHz as-built) the worst family.
-//      Compose-in-array removes the line-wide assembly register, the byte-enable
-//      accumulator and the compose's feedback arm — the merge now terminates in
-//      the M10K's own write port — but it does NOT remove the merge itself: a
-//      beat's 8 lanes can still name arbitrary bytes of the line, so the
-//      128-byte 8-way priority select keeps its full width. What the ALM number
-//      answers is how much of P15's 9.7 K was the register and its loop rather
-//      than the select. Slack is the campaign question, not a gate.
+//   2. THE LOGIC AND THE SCHEDULE, as the resumed lane<->line campaign. Round 1
+//      answered the ALM question — 8,638 against P15's compose-in-fabric 9,739,
+//      so the line register and its feedback loop were only ~1.1 K and the
+//      byte-priority select, which compose-in-array keeps at full width, is the
+//      store compose's dominant cost — and left timing as the campaign: −5.764
+//      ns, every top pair launching from the banks' flow-through read path
+//      (~9.4–9.7 ns of data delay plus ~2.5 ns of adverse block->fabric clock
+//      skew) into `out_data_q[*]`. Round 2 restores the banks' output register
+//      and shifts the beat schedule one cycle for it, which takes that launch
+//      segment and its skew off the path at the source; what this run measures
+//      is how much of the violation they were. Slack is the campaign question,
+//      not a gate.
 //
 // ---------------------------------------------------------------------
 // HARNESS SHAPE — the P9/P10/P14/P15 lessons, applied from the start.

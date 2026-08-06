@@ -8,10 +8,13 @@
 // § Test-authoring timing this is the mechanical smoke gate rather than a
 // directed L1 suite: a randomized sweep of the four operations against a small,
 // self-contained reference model, plus the timing shape the module header
-// states explicitly (grant, BEATS + 1 latency, one-operation-per-BEATS
-// throughput, busy refusal, the store -> non-store write turnaround). The
-// adversarial ladder — SVA, mutation gates, lockstep against the timing model —
-// is authored once the unit's shape settles.
+// states explicitly (grant, BEATS + 2 latency, one-operation-per-BEATS
+// throughput with the regrant at the PENULTIMATE fabric beat, busy refusal, the
+// two-cycle store -> same-row-reader / store -> fill turnaround, and the
+// per-operation state that must ride the beat pipeline for the overlapping
+// regrant to be correct). The adversarial ladder — SVA, mutation gates,
+// lockstep against the timing model — is authored once the unit's shape
+// settles.
 //
 // THE REFERENCE is written from the module header alone, never from observed
 // DUT behavior, and it carries its own copy of the array: 256 lines of 32
@@ -27,7 +30,19 @@
 // LINE_READ returns the stored line unshaped.
 #include "catch.hpp"
 
+// Two DUT builds share this file. The default is the shipped shape
+// (BEAT_LANES 8, BEATS 4); defining L1_TB_ONE_BEAT selects the degenerate
+// BEAT_LANES = LANES elaboration (the sim's regression anchor config), where
+// every scenario runs at BEATS = 1 — the configuration in which the SELECT
+// stage's store-pending term is the SOLE same-row / fill ordering guard,
+// since the fabric stage's is never up on a grantable cycle there.
+#ifdef L1_TB_ONE_BEAT
+#include "Vl1_data_array_ob.h"
+using L1Dut = Vl1_data_array_ob;
+#else
 #include "Vl1_data_array.h"
+using L1Dut = Vl1_data_array;
+#endif
 #include "verilated.h"
 
 #include <array>
@@ -43,7 +58,11 @@ namespace {
 // WORD_W 32, TAG_W 16.
 // ---------------------------------------------------------------------------
 constexpr int kLanes = 32;
+#ifdef L1_TB_ONE_BEAT
+constexpr int kBeats = 1;                              // LANES / BEAT_LANES
+#else
 constexpr int kBeats = 4;                              // LANES / BEAT_LANES
+#endif
 constexpr int kLineWords = 32;
 constexpr int kLineBytes = kLineWords * 4;             // 128
 constexpr int kLines = 256;
@@ -60,12 +79,39 @@ constexpr uint8_t kSzByte = 0;
 constexpr uint8_t kSzHalf = 1;
 constexpr uint8_t kSzWord = 2;
 
-// A Catch2 failure that costs nothing on the passing path.
+// ---------------------------------------------------------------------------
+// The port's timing shape, from the module header. Written once here so no
+// scenario hand-solves one.
+//   - a granted operation's result appears BEATS + 2 cycles after the grant
+//     cycle (the array read's two stages, the select stage, the beat run);
+//   - the port regrants at the PENULTIMATE fabric beat, grant + BEATS, so a
+//     stream sustains one operation per BEATS cycles;
+//   - a store's writes are outstanding from its grant through its final fabric
+//     beat, so a SAME-ROW reader or any FILL behind it is granted only at
+//     store grant + BEATS + 2. A different-row reader, and a following store,
+//     pay nothing.
+// ---------------------------------------------------------------------------
+constexpr int64_t kLatency = kBeats + 2;
+constexpr int64_t kCadence = kBeats;
+constexpr int64_t kStoreTurnaroundGrant = kBeats + 2;
+
+// A row no scenario ever addresses, used to interrogate the backward wire with
+// a command that cannot collide with the operation under test. Scenarios assert
+// this invariant rather than assuming it.
+constexpr uint32_t kProbeRow = 250u;
+
+// One Catch2 assertion per call: a scenario body that checked nothing is then
+// visibly different from one that passed, which a bare FAIL-on-failure macro
+// cannot show (it reports zero assertions either way). The failure path keeps
+// the streamed message; the passing path is one boolean REQUIRE, so nothing is
+// stringified per check.
 #define L1_CHECK(cond, msg)            \
     do {                               \
-        if (!(cond)) {                 \
+        const bool l1_ok = (cond);     \
+        if (!l1_ok) {                  \
             FAIL(msg);                 \
         }                              \
+        REQUIRE(l1_ok);                \
     } while (0)
 
 // ---------------------------------------------------------------------------
@@ -259,7 +305,7 @@ private:
 // ---------------------------------------------------------------------------
 class Unit {
 public:
-    Vl1_data_array dut;
+    L1Dut dut;
     Ref ref;
     int64_t cycle = 0;
 
@@ -328,9 +374,24 @@ public:
     bool stall() const { return dut.cmd_stall != 0; }
     bool out_valid() const { return dut.out_valid_q != 0; }
 
+    // Interrogates the backward wire for a HYPOTHETICAL command on the current
+    // cycle: cmd_valid_q is low, so it can never be granted, but cmd_stall is a
+    // function of cmd_op_q and cmd_row_q, so one cycle can be asked about
+    // several commands. That is the whole point of the row-comparing turnaround
+    // rule — the verdict differs by op and row on the same cycle.
+    bool stall_for(uint8_t op, uint32_t row) {
+        dut.cmd_valid_q = 0;
+        dut.cmd_op_q = op;
+        dut.cmd_row_q = static_cast<uint8_t>(row);
+        dut.eval();
+        return dut.cmd_stall != 0;
+    }
+
     // Presents `op` and requires the grant to land THIS cycle. Returns the
-    // grant cycle in the module header's own convention: beat g executes on
-    // grant + 1 + g, out_valid_q asserts BEATS + 1 cycles after it.
+    // grant cycle in the module header's own convention: the array read is
+    // issued on the grant cycle, the select stage runs grant + 1 .. grant +
+    // BEATS, fabric beat b executes on grant + 2 + b, and out_valid_q asserts
+    // BEATS + 2 cycles after the grant.
     int64_t grant(const Op& op) {
         present_op(op);
         present();
@@ -385,42 +446,54 @@ void check_result(Unit& u, const Op& op,
 }
 
 // Grants `op` on a free port, asserts NO result appears before
-// grant + BEATS + 1 (negative-space, every intermediate cycle), asserts the
-// write-turnaround shape on the final beat's own cycle, then asserts the result
-// appears exactly at grant + BEATS + 1 and matches the reference. Would fail if
-// the sequencer were stubbed to complete in 0 cycles (out_valid_q would assert
-// immediately, failing the negative-space loop) or if BEATS were miscounted
-// either direction.
+// grant + BEATS + 2 (negative-space, every intermediate cycle), asserts the
+// backward wire's shape on every one of those cycles — busy until the
+// penultimate fabric beat, free from it, and the store turnaround qualified by
+// op and row — then asserts the result appears exactly at grant + BEATS + 2 and
+// matches the reference. Would fail if the sequencer were stubbed to complete
+// in 0 cycles (out_valid_q would assert immediately, failing the negative-space
+// loop) or if the latency or the regrant point moved either direction.
 void run_and_check(Unit& u, const Op& op, const std::string& label) {
+    L1_CHECK(op.row != kProbeRow,
+             label << ": the scenario used the reserved probe row, so the "
+                      "turnaround probes below would be same-row by accident");
     const auto want = u.ref.apply(op);
     const int64_t g = u.grant(op);
-    for (int64_t t = g + 1; t < g + kBeats; t++) {
+    for (int64_t t = g + 1; t < g + kLatency; t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(!u.out_valid(),
                  label << ": out_valid_q asserted early at cycle " << t);
-        L1_CHECK(u.stall(),
-                 label << ": cmd_stall dropped before the final beat (cycle "
-                       << t << ")");
+        // Busy until the port's regrant point, free from it on.
+        const bool busy = (t < g + kCadence);
+        L1_CHECK(u.stall_for(kOpGather, kProbeRow) == busy,
+                 label << ": at cycle " << t << " a non-colliding reader was "
+                       << (busy ? "granted before the regrant point"
+                                : "refused at or after the regrant point"));
+        if (op.op == kOpScatter) {
+            // Every cycle of a store's occupancy has writes still outstanding,
+            // so a SAME-ROW reader and any fill are refused throughout — even
+            // on the cycles a different-row reader is welcome.
+            L1_CHECK(u.stall_for(kOpGather, op.row),
+                     label << ": at cycle " << t << " a SAME-ROW reader was "
+                              "not refused behind a store");
+            L1_CHECK(u.stall_for(kOpFill, kProbeRow),
+                     label << ": at cycle " << t << " a fill was not refused "
+                              "behind a store (one write port)");
+        } else if (!busy) {
+            // Nothing writes behind a non-store, so nothing is turned around.
+            L1_CHECK(!u.stall_for(kOpFill, kProbeRow),
+                     label << ": at cycle " << t << " a fill was refused with "
+                              "no store in flight");
+        }
+        u.idle_inputs();
+        u.present();
         u.advance();
     }
-    // The final beat's own cycle. A regrant is legal there UNLESS this is a
-    // store, whose composed write lands on this very edge: idle_inputs()
-    // presents an OP_GATHER-shaped command, which would need the read port.
-    u.idle_inputs();
-    u.present();
-    if (op.op == kOpScatter) {
-        L1_CHECK(u.stall(), label << ": a reading command was NOT refused on "
-                 "the cycle a store's final compose writes the array");
-    } else {
-        L1_CHECK(!u.stall(), label << ": the final beat's own cycle refused an "
-                 "available regrant slot");
-    }
-    u.advance();
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(),
-             label << ": out_valid_q did not assert at grant + BEATS + 1");
+             label << ": out_valid_q did not assert at grant + BEATS + 2");
     check_result(u, op, want, label);
     u.advance();
 }
@@ -434,8 +507,9 @@ void check_line(Unit& u, uint32_t row, const std::string& label) {
     rd.row = row;
     rd.mask = 0u;
     rd.tag = static_cast<uint16_t>(0xC000u | row);
-    // A LINE_READ granted straight after a store must wait one cycle for the
-    // write turnaround; poll the backward wire rather than assuming.
+    // A LINE_READ of the row a store just composed is the same-row case, so it
+    // may have to wait out the store's turnaround; poll the backward wire
+    // rather than assuming.
     const auto want = u.ref.apply(rd);
     u.present_op(rd);
     u.present();
@@ -449,7 +523,7 @@ void check_line(Unit& u, uint32_t row, const std::string& label) {
     }
     const int64_t g = u.cycle;
     u.advance();
-    for (int64_t t = g + 1; t <= g + kBeats; t++) {
+    for (int64_t t = g + 1; t < g + kLatency; t++) {
         u.idle_inputs();
         u.present();
         u.advance();
@@ -459,6 +533,33 @@ void check_line(Unit& u, uint32_t row, const std::string& label) {
     L1_CHECK(u.out_valid(), label << ": the line read produced no result");
     check_result(u, rd, want, label);
     u.advance();
+}
+
+// Advances a just-granted operation from its grant cycle `g` to its REGRANT
+// POINT (g + BEATS, the penultimate fabric beat), asserting that the port stays
+// busy for every cycle in between. Leaves the harness sitting on the regrant
+// cycle with nothing presented, so the caller decides what to grant there.
+// Says nothing about out_valid_q: in a chained stream a PREDECESSOR's result
+// legitimately lands inside this occupancy (that overlap is the throughput
+// claim, checked explicitly by the cadence scenarios).
+void run_to_regrant(Unit& u, int64_t g, const std::string& label) {
+    for (int64_t t = g + 1; t < g + kCadence; t++) {
+        u.idle_inputs();
+        u.present();
+        L1_CHECK(u.stall(), label << ": the port went free at cycle " << t
+                                  << ", before its regrant point");
+        u.advance();
+    }
+}
+
+// Idles the port from the current cycle until `until` (exclusive), presenting
+// nothing.
+void idle_until(Unit& u, int64_t until) {
+    while (u.cycle < until) {
+        u.idle_inputs();
+        u.present();
+        u.advance();
+    }
 }
 
 }  // namespace
@@ -704,8 +805,7 @@ TEST_CASE("L1DataArray: inactive lanes do not perturb an active lane's "
 // ===========================================================================
 // Timing shape
 // ===========================================================================
-TEST_CASE("L1DataArray: cmd_stall is busy except when idle or on the final "
-          "beat",
+TEST_CASE("L1DataArray: cmd_stall is busy until the penultimate fabric beat",
           "[rtl][l1_data_array][timing]") {
     Unit u;
     OpGen gen(1);
@@ -713,25 +813,33 @@ TEST_CASE("L1DataArray: cmd_stall is busy except when idle or on the final "
     const Op op = gen.make(kOpGather, 0xFFFFFFFFu);
     const auto want = u.ref.apply(op);
     const int64_t g = u.grant(op);
-    for (int64_t t = g + 1; t < g + kBeats; t++) {
+    for (int64_t t = g + 1; t < g + kCadence; t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(u.stall(),
-                 "cycle " << t << ": cmd_stall low on a non-final busy beat");
+                 "cycle " << t << ": cmd_stall low before the regrant point");
         L1_CHECK(!u.out_valid(),
-                 "cycle " << t << ": out_valid_q asserted before the final "
-                 "beat");
+                 "cycle " << t << ": out_valid_q asserted before the result");
         u.advance();
     }
-    // t = g + BEATS: the final beat's own cycle. This op writes nothing, so a
-    // regrant must be legal.
+    // t = g + BEATS: the penultimate fabric beat, and the last cycle of this
+    // operation's select stage. The port must offer the regrant slot here — the
+    // whole one-per-BEATS claim rests on it — and keep offering it on the final
+    // beat too. This op writes nothing, so no turnaround term applies.
+    for (int64_t t = g + kCadence; t < g + kLatency; t++) {
+        u.idle_inputs();
+        u.present();
+        L1_CHECK(!u.stall(),
+                 "cycle " << t << ": the port refused an available regrant "
+                             "slot at or after the penultimate beat");
+        L1_CHECK(!u.out_valid(),
+                 "cycle " << t << ": out_valid_q asserted before grant + "
+                             "BEATS + 2");
+        u.advance();
+    }
     u.idle_inputs();
     u.present();
-    L1_CHECK(!u.stall(), "the final beat's own cycle refused a regrant");
-    u.advance();
-    u.idle_inputs();
-    u.present();
-    L1_CHECK(u.out_valid(), "out_valid_q did not assert at grant + BEATS + 1");
+    L1_CHECK(u.out_valid(), "out_valid_q did not assert at grant + BEATS + 2");
     check_result(u, op, want, "stall shape");
     u.advance();
     // The pulse is one cycle wide: with no regrant, the port is idle and silent
@@ -762,8 +870,9 @@ TEST_CASE("L1DataArray: a grant refused while busy leaves no trace",
     const auto want = u.ref.apply(a);
 
     const int64_t g = u.grant(a);
-    for (int64_t t = g + 1; t < g + kBeats; t++) {
-        // Presented every non-final busy cycle: must be refused every time.
+    for (int64_t t = g + 1; t < g + kCadence; t++) {
+        // Presented every cycle before the regrant point: must be refused every
+        // time.
         u.present_op(poison);
         u.present();
         L1_CHECK(u.stall(),
@@ -771,11 +880,13 @@ TEST_CASE("L1DataArray: a grant refused while busy leaves no trace",
                  "refused");
         u.advance();
     }
-    u.idle_inputs();
-    u.present();
-    L1_CHECK(!u.stall(), "the final beat's own cycle refused an available "
-             "regrant slot");
-    u.advance();
+    for (int64_t t = g + kCadence; t < g + kLatency; t++) {
+        u.idle_inputs();
+        u.present();
+        L1_CHECK(!u.stall(), "cycle " << t << ": the port refused an available "
+                 "regrant slot");
+        u.advance();
+    }
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(), "op a's result did not present");
@@ -803,9 +914,10 @@ TEST_CASE("L1DataArray: back-to-back reads sustain one operation per BEATS "
     std::array<std::array<uint32_t, kLanes>, kChain> wants{};
     for (int i = 0; i < kChain; i++) {
         // Alternate gather and line read: both source the array on their grant
-        // cycle, so the chain exercises the back-to-back read handoff (a
-        // regrant's read is accepted on the same edge the retiring op's final
-        // beat consumes the previous read's data).
+        // cycle, so the chain exercises the back-to-back read handoff — the
+        // successor's read is accepted while the retiring op still has two
+        // fabric beats to run, and lands on rd_line_q exactly when it stops
+        // needing the line.
         ops[static_cast<size_t>(i)] =
             gen.make(i % 2 == 0 ? kOpGather : kOpLineRead, 0xFFFFFFFFu);
         ops[static_cast<size_t>(i)].row = 17u;
@@ -816,11 +928,11 @@ TEST_CASE("L1DataArray: back-to-back reads sustain one operation per BEATS "
     grants[0] = u.grant(ops[0]);
     for (int i = 1; i < kChain; i++) {
         const int64_t prev = grants[static_cast<size_t>(i - 1)];
-        for (int64_t t = prev + 1; t < prev + kBeats; t++) {
+        for (int64_t t = prev + 1; t < prev + kCadence; t++) {
             u.idle_inputs();
             u.present();
-            if (t == prev + 1 && i >= 2) {
-                // Exactly grant[i-2] + BEATS + 1: op i-2's result must appear
+            if (i >= 2 && t == prev + 2) {
+                // Exactly grant[i-2] + BEATS + 2: op i-2's result must appear
                 // WHILE op i-1's occupancy is still running — the overlap the
                 // throughput claim requires. A harness that serialized accept
                 // -> latency -> consume -> accept would never reach this state.
@@ -834,24 +946,24 @@ TEST_CASE("L1DataArray: back-to-back reads sustain one operation per BEATS "
                 L1_CHECK(!u.out_valid(),
                          "cycle " << t << ": a stray result appeared");
             }
-            L1_CHECK(u.stall(), "cycle " << t << ": the port went free "
-                     "mid-occupancy, breaking the back-to-back claim");
+            L1_CHECK(u.stall(), "cycle " << t << ": the port went free before "
+                     "its regrant point, breaking the cadence claim");
             u.advance();
         }
-        // The final beat's own cycle: grant op i with zero bubble.
+        // The penultimate fabric beat: grant op i with zero bubble.
         grants[static_cast<size_t>(i)] = u.grant(ops[static_cast<size_t>(i)]);
-        L1_CHECK(grants[static_cast<size_t>(i)] == prev + kBeats,
+        L1_CHECK(grants[static_cast<size_t>(i)] == prev + kCadence,
                  "grant " << i << " landed off-cadence: "
                           << grants[static_cast<size_t>(i)] << " vs expected "
-                          << (prev + kBeats));
+                          << (prev + kCadence));
     }
 
     // Drain the last two results.
     const int64_t last = grants[kChain - 1];
-    for (int64_t t = last + 1; t < last + kBeats; t++) {
+    for (int64_t t = last + 1; t < last + kLatency; t++) {
         u.idle_inputs();
         u.present();
-        if (t == last + 1) {
+        if (t == last + 2) {
             const std::string label = "op " + std::to_string(kChain - 2);
             L1_CHECK(u.out_valid(), label << ": result did not appear");
             check_result(u, ops[kChain - 2], wants[kChain - 2], label);
@@ -860,18 +972,15 @@ TEST_CASE("L1DataArray: back-to-back reads sustain one operation per BEATS "
     }
     u.idle_inputs();
     u.present();
-    u.advance();
-    u.idle_inputs();
-    u.present();
     const std::string label = "op " + std::to_string(kChain - 1);
     L1_CHECK(u.out_valid(),
-             label << ": result did not present at its own grant + BEATS + 1");
+             label << ": result did not present at its own grant + BEATS + 2");
     check_result(u, ops[kChain - 1], wants[kChain - 1], label);
     u.advance();
 }
 
-TEST_CASE("L1DataArray: back-to-back stores sustain the same cadence, and only "
-          "a following reader pays the write turnaround",
+TEST_CASE("L1DataArray: back-to-back stores sustain the same cadence, and a "
+          "same-line reader behind them pays a two-cycle turnaround",
           "[rtl][l1_data_array][timing]") {
     Unit u;
     OpGen gen(0x51051u);
@@ -879,8 +988,10 @@ TEST_CASE("L1DataArray: back-to-back stores sustain the same cadence, and only "
     seed.row = 33u;
     run_and_check(u, seed, "turnaround: install");
 
-    // Three stores back to back. A store's beats write the array, but the NEXT
-    // store's first write is a cycle later, so store -> store needs no bubble.
+    // Three stores back to back. A store's beats write the array, and the NEXT
+    // store's first beat write lands the cycle AFTER this one's last — one
+    // write per cycle, never two in a cycle — so store -> store needs no
+    // bubble and the two never contend for the one write port.
     constexpr int kChain = 3;
     std::array<Op, kChain> ops;
     for (int i = 0; i < kChain; i++) {
@@ -895,55 +1006,262 @@ TEST_CASE("L1DataArray: back-to-back stores sustain the same cadence, and only "
             prev = u.grant(ops[0]);
             continue;
         }
-        for (int64_t t = prev + 1; t < prev + kBeats; t++) {
-            u.idle_inputs();
-            u.present();
-            L1_CHECK(u.stall(), "cycle " << t << ": the port went free "
-                     "mid-store");
-            u.advance();
-        }
-        // The final beat's own cycle: another STORE is granted with no bubble,
-        // because its own writes start a cycle later than this one's last.
+        run_to_regrant(u, prev, "store " + std::to_string(i - 1));
+        // The penultimate fabric beat: another STORE is granted with no bubble.
         const int64_t g = u.grant(ops[static_cast<size_t>(i)]);
-        L1_CHECK(g == prev + kBeats,
+        L1_CHECK(g == prev + kCadence,
                  "store " << i << " landed off-cadence: " << g
-                          << " vs expected " << (prev + kBeats));
+                          << " vs expected " << (prev + kCadence));
         prev = g;
     }
 
-    // Now a reader behind the last store: refused on the final beat, granted
-    // the cycle after — exactly one cycle of write turnaround.
-    for (int64_t t = prev + 1; t < prev + kBeats; t++) {
-        u.idle_inputs();
-        u.present();
-        u.advance();
-    }
+    // Now a SAME-LINE reader behind the last store — the §5.3.2 write-through
+    // staging case. It must be refused until every one of the store's writes
+    // has been accepted, which is two cycles past the ordinary regrant point.
     Op rd = gen.make(kOpGather, 0xFFFFFFFFu);
     rd.row = 33u;
     const auto want = u.ref.apply(rd);
-    u.present_op(rd);
-    u.present();
-    L1_CHECK(u.stall(), "a reader was granted on the cycle a store's final "
-             "compose writes the array");
-    u.advance();
-    u.present_op(rd);
-    u.present();
-    L1_CHECK(!u.stall(), "the write turnaround cost more than one cycle");
-    const int64_t g = u.cycle;
-    L1_CHECK(g == prev + kBeats + 1,
-             "the reader landed at cycle " << g << ", expected "
-                                           << (prev + kBeats + 1));
-    u.advance();
-    for (int64_t t = g + 1; t <= g + kBeats; t++) {
-        u.idle_inputs();
+    for (int64_t t = prev + 1; t < prev + kStoreTurnaroundGrant; t++) {
+        u.present_op(rd);
         u.present();
+        L1_CHECK(u.stall(),
+                 "cycle " << t << ": a same-line reader was granted before the "
+                 "store's writes had all been accepted");
         u.advance();
     }
+    u.present_op(rd);
+    u.present();
+    L1_CHECK(!u.stall(), "the same-line turnaround cost more than two cycles");
+    const int64_t g = u.cycle;
+    L1_CHECK(g == prev + kStoreTurnaroundGrant,
+             "the reader landed at cycle " << g << ", expected "
+                                           << (prev + kStoreTurnaroundGrant));
+    u.advance();
+    idle_until(u, g + kLatency);
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(), "the post-turnaround reader produced no result");
     // The reader must see every one of the three stores: the turnaround is
     // exactly what orders the last compose ahead of this read.
     check_result(u, rd, want, "post-turnaround read");
+    u.advance();
+}
+
+TEST_CASE("L1DataArray: a reader to another line is granted behind a store "
+          "with no bubble",
+          "[rtl][l1_data_array][timing]") {
+    Unit u;
+    OpGen gen(0xD1FFu);
+    // Two distinct lines with known contents.
+    Op seed_a = gen.make(kOpFill, 0xFFFFFFFFu);
+    seed_a.row = 33u;
+    run_and_check(u, seed_a, "cross-line: install 33");
+    Op seed_b = gen.make(kOpFill, 0xFFFFFFFFu);
+    seed_b.row = 34u;
+    run_and_check(u, seed_b, "cross-line: install 34");
+
+    Op st = gen.make(kOpScatter, 0xFFFFFFFFu);
+    st.row = 33u;
+    u.ref.apply(st);
+    Op rd = gen.make(kOpGather, 0xFFFFFFFFu);
+    rd.row = 34u;
+
+    const int64_t gs = u.grant(st);
+    run_to_regrant(u, gs, "cross-line store");
+    // At the regrant point the verdict differs BY ROW on the same cycle: the
+    // store's own line is refused, another line is not.
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(u.stall_for(kOpGather, 33u),
+             "the store's own line was readable while its writes were still "
+             "outstanding");
+    L1_CHECK(!u.stall_for(kOpGather, 34u),
+             "a reader to another line was refused behind a store");
+    L1_CHECK(u.stall_for(kOpFill, 34u),
+             "a fill was granted while a store still owned the write port");
+
+    // The reader's own extraction happens while the store's last two beat
+    // writes are still landing in the OTHER row.
+    const auto want = u.ref.apply(rd);
+    const int64_t gr = u.grant(rd);
+    L1_CHECK(gr == gs + kCadence,
+             "the cross-line reader landed at cycle " << gr << ", expected "
+                                                      << (gs + kCadence));
+    idle_until(u, gr + kLatency);
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(u.out_valid(), "the cross-line reader produced no result");
+    check_result(u, rd, want, "cross-line read behind a store");
+    u.advance();
+    // Both lines must be exactly what the reference says: the store's tail
+    // beats belong to line 33, not to the reader's line and not to a
+    // successor's row.
+    check_line(u, 33u, "stored line after a cross-line overlap");
+    check_line(u, 34u, "read line after a cross-line overlap");
+}
+
+// Grants `a`, grants `b` on a's regrant point, and requires BOTH results to be
+// exactly what the reference says. The retiring operation's final fabric beat
+// runs one cycle AFTER the successor's grant has reloaded the operand record,
+// so everything that beat reads — a fill's extraction source, the operation
+// controls, the write row, the result mask and tag — must have ridden the beat
+// pipeline rather than been read back out of the record.
+void overlap_pair(Unit& u, const Op& a, const Op& b, const std::string& label) {
+    const auto want_a = u.ref.apply(a);
+    const auto want_b = u.ref.apply(b);
+    const int64_t ga = u.grant(a);
+    run_to_regrant(u, ga, label + ": leading op");
+    const int64_t gb = u.grant(b);
+    L1_CHECK(gb == ga + kCadence,
+             label << ": the overlapping grant landed at cycle " << gb
+                   << ", expected " << (ga + kCadence));
+
+    // ga + BEATS + 1 is the leading op's final fabric beat, run entirely on
+    // staged state.
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(!u.out_valid(), label << ": the leading result appeared a cycle "
+                                      "early");
+    u.advance();
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(u.out_valid(),
+             label << ": the leading result did not appear at its own grant + "
+                      "BEATS + 2");
+    check_result(u, a, want_a, label + ": leading op across the overlap");
+    u.advance();
+
+    idle_until(u, gb + kLatency);
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(u.out_valid(), label << ": the trailing result never appeared");
+    check_result(u, b, want_b, label + ": trailing op");
+    u.advance();
+}
+
+TEST_CASE("L1DataArray: an operation granted at the regrant point does not "
+          "disturb the retiring one",
+          "[rtl][l1_data_array][timing]") {
+    Unit u;
+    OpGen gen(0x0FE11u);
+
+    // The leading op is a FILL in both pairs: its extraction source is the
+    // payload it is installing, the one WIDE per-operation datum the fabric
+    // still reads on the final beat. Sizes and signedness differ across each
+    // pair too, so an operation control read from the record rather than the
+    // rank reshapes the leading op's last eight lanes.
+    Op a = gen.make(kOpFill, 0xFFFFFFFFu);
+    a.row = 21u;
+    a.tag = 0xA5A5u;
+    a.size = kSzByte;
+    a.sgn = true;
+    for (int l = 0; l < kLanes; l++) {
+        a.off[static_cast<size_t>(l)] = gen.aligned_offset(a.size);
+    }
+
+    // FILL behind FILL: the successor's own line staging is what would clobber
+    // the leading fill's source if it were captured at grant instead of one
+    // cycle behind the record.
+    Op b = gen.make(kOpFill, 0x0F0F0F0Fu);
+    b.row = 22u;
+    b.tag = 0x5A5Au;
+    b.size = kSzWord;
+    b.sgn = false;
+    for (int l = 0; l < kLanes; l++) {
+        b.off[static_cast<size_t>(l)] = gen.aligned_offset(b.size);
+    }
+    overlap_pair(u, a, b, "fill behind fill");
+    check_line(u, 21u, "the leading fill's line after a fill/fill overlap");
+    check_line(u, 22u, "the trailing fill's line after a fill/fill overlap");
+
+    // FILL then SCATTER: the successor's operation differs, so a rank control
+    // captured at grant would make the leading fill's last beat behave like a
+    // store (writing nothing into the result rank) and publish the wrong op.
+    Op c = gen.make(kOpFill, 0xFFFF0000u);
+    c.row = 23u;
+    c.tag = 0x1357u;
+    Op d = gen.make(kOpScatter, 0x0000FFFFu);
+    d.row = 24u;
+    d.tag = 0x2468u;
+    overlap_pair(u, c, d, "scatter behind fill");
+    check_line(u, 23u, "the fill's line after a scatter/fill overlap");
+    check_line(u, 24u, "the store's line after a scatter/fill overlap");
+}
+
+TEST_CASE("L1DataArray: a store's tail beats write its own row when a "
+          "successor is granted over them",
+          "[rtl][l1_data_array][timing]") {
+    Unit u;
+    OpGen gen(0x0B0Eu);
+    Op seed_a = gen.make(kOpFill, 0xFFFFFFFFu);
+    seed_a.row = 3u;
+    run_and_check(u, seed_a, "tail rows: install 3");
+    Op seed_b = gen.make(kOpFill, 0xFFFFFFFFu);
+    seed_b.row = 4u;
+    run_and_check(u, seed_b, "tail rows: install 4");
+
+    // Two stores to DIFFERENT rows at full cadence. A's beats 2 and 3 run after
+    // B's grant has reloaded the operand record, so a write row read from the
+    // record rather than from the beat-group rank would land A's upper lanes in
+    // B's row — visible in BOTH lines.
+    Op a = gen.make(kOpScatter, 0xFFFFFFFFu);
+    a.row = 3u;
+    Op b = gen.make(kOpScatter, 0xFFFFFFFFu);
+    b.row = 4u;
+    u.ref.apply(a);
+    u.ref.apply(b);
+
+    const int64_t ga = u.grant(a);
+    run_to_regrant(u, ga, "tail rows: store A");
+    const int64_t gb = u.grant(b);
+    L1_CHECK(gb == ga + kCadence,
+             "the second store landed off-cadence: " << gb << " vs "
+                                                     << (ga + kCadence));
+    idle_until(u, gb + kLatency + 1);
+    check_line(u, 3u, "row 3 after two overlapped stores");
+    check_line(u, 4u, "row 4 after two overlapped stores");
+}
+
+TEST_CASE("L1DataArray: an unused regrant slot costs exactly one bubble",
+          "[rtl][l1_data_array][timing]") {
+    Unit u;
+    OpGen gen(0x1A7Eu);
+    Op seed = gen.make(kOpFill, 0xFFFFFFFFu);
+    seed.row = 17u;
+    run_and_check(u, seed, "late grant: install");
+
+    Op a = gen.make(kOpGather, 0xFFFFFFFFu);
+    a.row = 17u;
+    const auto want_a = u.ref.apply(a);
+    Op b = gen.make(kOpGather, 0xFFFFFFFFu);
+    b.row = 17u;
+    const auto want_b = u.ref.apply(b);
+
+    const int64_t ga = u.grant(a);
+    run_to_regrant(u, ga, "late grant: op A");
+    // The regrant slot passes unused — no command is presented on it.
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(!u.stall_for(kOpGather, kProbeRow),
+             "the regrant slot was not offered");
+    u.advance();
+    // One cycle late, on A's FINAL fabric beat: still legal, and B simply
+    // starts its own schedule from there.
+    const int64_t gb = u.grant(b);
+    L1_CHECK(gb == ga + kCadence + 1,
+             "the late grant landed at cycle " << gb << ", expected "
+                                               << (ga + kCadence + 1));
+    // A's own result is untouched by the late successor: still grant + BEATS+2.
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(u.out_valid(),
+             "A's result moved when its regrant slot went unused");
+    check_result(u, a, want_a, "op A with a late successor");
+    u.advance();
+    idle_until(u, gb + kLatency);
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(u.out_valid(), "the late-granted op produced no result");
+    check_result(u, b, want_b, "op B after a one-cycle bubble");
     u.advance();
 }
