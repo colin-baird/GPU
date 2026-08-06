@@ -913,16 +913,30 @@ module l1_data_array #(
 
     // ---- the grant rule's write-turnaround terms ---------------------------
     // A scatter's writes are outstanding from its grant (it is then in the
-    // select stage) through its final COMPOSE beat. All three stages it can
-    // occupy are tested, each against the row IT holds, because at the regrant
+    // select stage) through its final COMPOSE beat. The stages it can occupy
+    // are tested, each against the row IT holds, because at the regrant
     // overlap they carry different operations.
+    //
+    // The SELECT-stage term exists only at BEATS == 1. At BEATS >= 2 it is
+    // subsumed by the beat-group term on every GRANTABLE cycle: a grantable
+    // cycle with the select stage occupied is the store's last select cycle,
+    // and by then the same store — same row — is also in the beat-group stage
+    // (two different stores cannot occupy the two stages on a grantable cycle;
+    // the younger one's presence makes the port busy). At BEATS == 1 the store
+    // is in the select stage a full cycle before it reaches the beat-group
+    // stage, so the term is load-bearing there and only there. The
+    // elaboration-time gate keeps the redundant ROW_W equality out of the
+    // `cmd_stall` cone at the shipped shape.
+    localparam bit SEL_TERM_LIVE = (BEATS == 1);
+
     assign sel_store_pending = sel_valid_q && (op_q    == OP_SCATTER);
     assign bg_store_pending  = bg_valid_q  && (bg_op_q == OP_SCATTER);
     assign cmd_is_fill       = (cmd_op_q == OP_FILL);
     assign cmd_reads         = (cmd_op_q == OP_GATHER) || (cmd_op_q == OP_LINE_READ);
 
     assign cmd_port_conflict =
-        (sel_store_pending && (cmd_is_fill || (cmd_reads && (cmd_row_q == row_q))))
+        (SEL_TERM_LIVE && sel_store_pending
+                       && (cmd_is_fill || (cmd_reads && (cmd_row_q == row_q))))
      || (bg_store_pending  && (cmd_is_fill || (cmd_reads && (cmd_row_q == bg_row_q))))
      || (cp_store_q        && (cmd_is_fill || (cmd_reads && (cmd_row_q == cp_row_q))));
 

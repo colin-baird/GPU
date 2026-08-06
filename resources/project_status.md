@@ -460,7 +460,15 @@ enable/address registers, ~−1.1..−1.3 across corners) with the gather cone's
 elaboration-gate the select-stage store-pending term, which is subsumed by the beat-group term on
 every grantable cycle at `BEATS ≥ 2` and load-bearing only at `BEATS == 1` (where the one-beat TB
 pins it): one fewer `ROW_W` equality in the stall cone, zero schedule cost, behavior-identical at
-the shipped shape. The campaign closes at the measured floor after round 5. Round-2 design record
+the shipped shape. **Round 5 HARVESTED 2026-08-05 — all assertions pass: 32 M10K / 0 DSP /
+8,910 ALM / 6,414 regs, slack −1.711 ns — and the number is the closure evidence:** a strictly
+smaller design swung 0.4 ns the wrong way, with the violators rotated to a different set of
+shallow families (the fill-source 2:1, the compose merge, the gather AND-OR off the M10K
+outputs) and the targeted stall cone gone from the top — the P14 placement-noise-band signature.
+Every targeted cone across the five rounds is cleared (the flow-through launch, the gather cone,
+the store compose, the stall comparator); the observed fit-to-fit band is −1.31..−1.71. **The
+campaign is CLOSED pending the user's floor value;** 150 MHz closure re-opens at full-SM
+floorplanning/integration per the P10/P12/P14 two-tier pattern. Round-2 design record
 (user call
 between the two +1-cycle remedies): the banks
 return to `OUTPUT_REG = 1` —
