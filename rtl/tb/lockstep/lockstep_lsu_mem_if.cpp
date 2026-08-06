@@ -338,8 +338,20 @@ struct ArmResult {
 // allowed to part company is the write-staging gate, which each side takes from
 // its OWN backward stall — that is the client contract on each side, and
 // throttling the reference on an RTL wire would measure nothing.
-ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency) {
+ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
+                  Mutation mutation) {
     ArmResult result;
+    // The comparator's self-check. Each perturbation breaks exactly ONE side --
+    // never both the same way -- so a harness that is actually comparing must
+    // report a divergence. DUT_INPUT_DROP withholds one staged read from the
+    // RTL while the reference still receives it; REF_VALUE corrupts one
+    // reference expectation while the RTL is driven correctly. The two
+    // LockstepHarness mutations that key on the global freeze (REF_SHIFT,
+    // FREEZE_SKEW) have no counterpart here: this boundary has no stall pin
+    // (see the header), and inventing one would test a wire neither
+    // implementation has.
+    bool mutation_applied = false;
+    uint64_t mutate_after = 3;  // perturb the 4th staged read of the arm
     const int delay = bfm_delay(latency);
     Dut dut(delay);
     SimMem sim(latency);
@@ -443,10 +455,16 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency) {
         if (scenario.bounded) {
             // The read path and the backward stall are compared against the sim
             // DIRECTLY, cycle for cycle, with no shim.
+            uint32_t ref_addr = sim_resp_valid ? sim.response_addr() : 0u;
+            if (mutation == Mutation::REF_VALUE && sim_resp_valid &&
+                !mutation_applied) {
+                ref_addr ^= 0x0000'0080u;  // one line address bit
+                mutation_applied = true;
+            }
             expect[0] = SignalValue::flag(sim_resp_valid);
             expect[1] = sim_resp_valid ? SignalValue::scalar(sim.response_id())
                                        : SignalValue::dont_care();
-            expect[2] = sim_resp_valid ? SignalValue::scalar(sim.response_addr())
+            expect[2] = sim_resp_valid ? SignalValue::scalar(ref_addr)
                                        : SignalValue::dont_care();
             expect[3] = SignalValue::flag(sim_stall);
             // The write-ack head is compared against the RTL's OWN derived
@@ -582,6 +600,17 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency) {
                 in.rd_addr = pending_reads.front().addr;
                 in.rd_id = id;
                 sim_read = std::make_pair(in.rd_addr, id);
+                if (mutation == Mutation::DUT_INPUT_DROP && !mutation_applied) {
+                    if (mutate_after == 0) {
+                        // The reference is told about this read; the DUT is
+                        // not. A harness that only watched the reference would
+                        // never notice.
+                        in.rd_valid = false;
+                        mutation_applied = true;
+                    } else {
+                        mutate_after--;
+                    }
+                }
                 OutstandingRead outstanding;
                 outstanding.id = id;
                 outstanding.addr = in.rd_addr;
@@ -1044,9 +1073,21 @@ int main(int argc, char** argv) {
         std::cerr << "lockstep_lsu_mem_if: " << error.what() << "\n";
         return 2;
     }
-    if (options.mutation != Mutation::NONE) {
-        std::cerr << "lockstep_lsu_mem_if: --mutate is not supported by this "
-                     "executable (see --help)\n";
+    if (options.mutation != Mutation::NONE &&
+        options.mutation != Mutation::DUT_INPUT_DROP &&
+        options.mutation != Mutation::REF_VALUE) {
+        std::cerr << "lockstep_lsu_mem_if: only --mutate=dut-input-drop and "
+                     "--mutate=ref-value apply to this boundary; the freeze-"
+                     "keyed arms have no stall pin here (see --help)\n";
+        return 2;
+    }
+    // A mutated run must DIVERGE, and a bounded arm is where the comparison is
+    // exact, so the gate runs one named bounded scenario rather than the sweep:
+    // expect_divergence.sh cannot tell one arm's DIVERGENCE line from
+    // another's.
+    if (options.mutation != Mutation::NONE && only_scenario.empty()) {
+        std::cerr << "lockstep_lsu_mem_if: --mutate requires --scenario=<name> "
+                     "so the divergence names the arm that produced it\n";
         return 2;
     }
 
@@ -1098,7 +1139,7 @@ int main(int argc, char** argv) {
                 static_cast<uint32_t>(std::hash<std::string>{}(scenario.name));
             ArmResult result;
             try {
-                result = run_arm(scenario, seed, latency);
+                result = run_arm(scenario, seed, latency, options.mutation);
             } catch (const std::exception& error) {
                 std::cerr << "lockstep_lsu_mem_if: scenario " << scenario.name
                           << " seed 0x" << std::hex << seed << std::dec << ": "
@@ -1145,6 +1186,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (options.mutation != Mutation::NONE) {
+        std::cerr << "lockstep_lsu_mem_if: the perturbation was not caught -- "
+                     "the comparison passed a run it should have failed\n";
+        return 2;
+    }
     // The sim NEVER asserts its backward stall, in any arm — the other half of
     // D2, and the reason the bounded arms can compare `wr_req_stall` directly.
     if (totals.sim_stall_cycles != 0) {

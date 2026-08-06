@@ -77,6 +77,12 @@
 //                         reads, leaving their ids and cycles alone: an ordering
 //                         error with correct values and correct timing, which
 //                         only the id/address pairing can catch.
+//   --mutate=write-swap   the same ordering error on the WRITE path: two
+//                         consecutive driven writes exchange line addresses,
+//                         leaving their cycles alone, so only the ack-to-issue
+//                         -order pairing against the capture's MEM_WR_ACK
+//                         stream can catch it. The two read arms cannot reach
+//                         that check at all.
 #include "Vlsu_mem_cluster.h"
 #include "verilated.h"
 
@@ -319,6 +325,20 @@ int main(int argc, char** argv) {
     // is §5.3.3's deadlock rule and what keeps the ack queue at occupancy one.
     std::deque<MemRequestRecord> writes(trace.write_requests.begin(),
                                         trace.write_requests.end());
+    if (options.mutation == Mutation::WRITE_SWAP) {
+        bool swapped = false;
+        for (size_t i = 1; i < writes.size(); i++) {
+            if (writes[i].line_addr == writes[i - 1].line_addr) continue;
+            std::swap(writes[i].line_addr, writes[i - 1].line_addr);
+            swapped = true;
+            break;
+        }
+        if (!swapped) {
+            std::cerr << "replay_lsu_mem_if: --mutate=write-swap found no two "
+                         "consecutive writes at different addresses\n";
+            return 2;
+        }
+    }
     std::deque<MemCompletionRecord> expected_acks(trace.write_acks.begin(),
                                                   trace.write_acks.end());
 

@@ -60,7 +60,8 @@ source sets.
 | `smem_bank_array.f`, `smem_route_detect.f`, `smem_serial_drain.f` | the three SMEM leaf units | `smem_bank_array.f` pulls in `prim_ram_sdp`; all three carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
 | `smem_unit.f` | `smem_unit` | the union of the three leaves plus `common/fifo_reg` and `common/butterfly_net` |
 | `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
-| `line_port_net.f` | `line_port_net` | one file, package-free -- the unit has no submodules, no package and no `rtl/prim/` wrapper |
+| `l1_bank_array.f` | `l1_bank_array` | `prim_ram_sdp_be` then the bank array -- the L1's storage, no package |
+| `l1_data_array.f` | `l1_data_array` | `prim_ram_sdp_be`, `l1_bank_array`, then the unit; package-free -- the geometry travels as module parameters |
 | `mem_bus_wrapper.f` | `mem_bus_wrapper` | `lsu_pkg` first, then `common/fifo_reg` (the pending-read-id queue), then the wrapper |
 | `lsu_mem_if.f` | `lsu_mem_if` | `lsu_pkg`, `common/fifo_reg` (six queue instances), then the transport |
 | `lsu_mem_cluster.f` | `lsu_mem_cluster` | the union of `lsu_mem_if.f` and `mem_bus_wrapper.f`, deduped, in dependency order |
@@ -358,8 +359,8 @@ Three groups so far -- the **tensor cluster** (seven modules plus a package), th
 (four modules plus a package, spec §5.7), and the **external-memory path** (`lsu_mem_if` and
 `mem_bus_wrapper` plus `lsu_pkg`, spec §5.6/§5.6.1) -- plus the two composition tops
 `tensor_smem_cluster`, which joins the first two at the §5.7 read port, and `lsu_mem_cluster`, which
-joins the transport to its bus wrapper; and `line_port_net`, a standalone L1 datapath built ahead of
-its cache for pricing.
+joins the transport to its bus wrapper; and the **L1 data array** (`l1_bank_array` +
+`l1_data_array`, spec §5.3), a standalone cache datapath built ahead of its controller for pricing.
 
 The tensor composition is: `tensor_cmd_fe` queues and retires commands ->
 `tensor_stage` admits them, fills operand slots from SMEM and serves the array's read ports ->
@@ -1296,99 +1297,129 @@ the tree's cluster ladder.
   mechanism carried over. It is the first fit in which the §5.7 streamer edge is a real cross-module
   route rather than a top-level pin on both halves. `SYNTH-PENDING`.
 
-### `core/line_port_net.sv`
+### `core/l1_bank_array.sv`
 
-The L1's shared, beat-serialized lane<->line network (spec §5.2.1 *Write port*, §5.3 *Read hit*,
-§5.3.1 *Port model*). **Standalone** -- no L1, LSU or coalescer exists in RTL yet; this is the
-datapath the future cache instantiates, built now so a fit can price it before the architecture is
-adopted. No submodules, no package, no `rtl/prim/` wrapper: one file is the whole unit.
+The L1 data cache's storage (spec §5.3): `LINE_WORDS` byte-enabled simple-dual-port banks,
+`LINES` x `WORD_W` each -- 32 banks x 256 rows x 32 b at the default geometry, 32 KB -- one
+`prim_ram_sdp_be` wrapper per **line word**. Pure structure: no logic, no state of its own, no
+reset, so contract rule 2's storage sits in one auditable spot. The peer of `smem_bank_array` for
+the cache, and written to the same conventions (flat vector ports, address-agnostic, `rd_en` /
+`wr_en` as COMBINATIONAL forward address-port wires, `rd_line_q` REGISTERED forward).
 
-One resource carries both directions of every crossing between a warp's 32 lanes and a 128-byte line:
-**GATHER** (line -> lane: hit extraction, fill extraction, secondary drain) and **SCATTER**
-(lane -> line: the store-side compose).
+- **The slicing is by WORD, not by line.** A 128-byte line occupies row `r` of EVERY bank, so one
+  row index names a whole line, a read presents all 1,024 bits in one cycle, and a write can touch
+  any subset of the line's bytes through the per-bank `wben` inputs. That is what makes the
+  store-side compose land IN the array (§5.2's per-byte highest-lane rule, resolved before the
+  port) instead of through a fabric read-modify-write merge.
+- **`OUTPUT_REG` is pinned to 0.** The parent reads on the grant cycle and consumes the line on the
+  first beat, one cycle later; the block's own output register would add a read stage the beat
+  schedule has no room for. The wrapper's AMBIGUITY 2 records that byte enables with the output
+  register bypassed are lint- and TB-clean but **not fit-confirmed** (P16 pinned `OUTPUT_REG = 1`),
+  so P18's `m10k == 32` is what confirms them in context.
+- **Read-during-write is UNDEFINED**, inherited verbatim from the wrapper (`DONT_CARE`). The parent
+  makes it *unreachable* rather than unlikely -- see `l1_data_array`'s port serialization below.
+- **Power-up** contents and `rd_line_q` are all-zero (wrapper artifact 4), which is why the module
+  has no `rst_n` and why its two Verilator X modes agree. Line *validity* is a tag-array property,
+  never a data-array one.
+
+### `core/l1_data_array.sv`
+
+The L1 data cache's array and its shared, beat-serialized lane<->line port (spec §5.2.1 *Write
+port*, §5.3 *Read hit* / *Write hit*, §5.3.1 *Port model*, §5.2's per-byte store rule).
+**Standalone** -- no cache controller, LSU or coalescer exists in RTL yet; this is the datapath the
+future cache instantiates, built now so a fit can price it. Instantiates `l1_bank_array` and
+nothing else.
+
+One resource carries the storage AND every crossing between a warp's 32 lanes and a 128-byte line,
+as four operations on one command port:
+
+| Op | What it does |
+|---|---|
+| `GATHER` | reads the resident line at grant, extracts each active lane's sized, sign/zero-extended word over the beat run (hit extraction, secondary-load drain) |
+| `SCATTER` | merges each beat's lanes into one {word data, byte enable} pair per bank and writes them straight into the array -- no read-modify-write, no line register |
+| `FILL` | installs a whole line in ONE full-byte-enable array write at grant, straight off the command payload, and extracts the waiting lanes from that same payload over the beat run |
+| `LINE_READ` | returns the stored line unshaped -- the §5.3.2 write-through staging read, since the array (not a fabric register) is where a store's compose landed |
 
 | Contract point | Value |
 |---|---|
 | Occupancy | exactly `BEATS = LANES / BEAT_LANES` beats per granted operation, **unconditional** -- a one-lane drain costs what a 32-lane extraction costs. No early exit, no population-dependent control |
 | Beat -> lane map | beat `g` serves the hardwired lane slice `g*BEAT_LANES .. g*BEAT_LANES+BEAT_LANES-1` |
-| Beat pipeline | **two stages**: SELECT (a `BEATS`:1 mux over the operand record, landing in the narrow beat-group rank) and FABRIC (the gather/scatter routing, launched from that rank). SELECT runs one beat AHEAD of FABRIC, and beat 0 costs it nothing -- beat 0's group is the constant LOW slice of the command, taken straight off the wires at grant |
-| Grant | `cmd_stall` (COMBINATIONAL backward) is low when idle **or** on the final FABRIC beat's own cycle, so back-to-back operations sustain one per `BEATS` cycles with no bubble. **The line register is the binding structure**: it is live from the grant edge through the final fabric beat, exactly `BEATS` cycles, so the regrant point and the line reload are the same edge by construction |
-| Result | `out_valid_q` pulses `BEATS + 1` cycles after the grant cycle; `out_data_q` carries per-lane words (gather) or the composed line (scatter), `out_be_q` the composed byte enables |
-| Winner rule (scatter) | per **BYTE**, the highest-indexed lane. Beats run in ascending lane order into the shared line register, so the rule holds across the whole warp -- the order the functional model applies a warp's stores in |
+| Beat pipeline | **two stages**: SELECT (a `BEATS`:1 mux over the operand record, landing in the narrow beat-group rank) and FABRIC (the gather cone and the store compose, launched from that rank). SELECT runs one beat AHEAD of FABRIC, and beat 0 costs it nothing -- beat 0's group is the constant LOW slice of the command, taken straight off the wires at grant |
+| Grant | `cmd_stall` (COMBINATIONAL backward) is low when idle **or** on the final FABRIC beat's own cycle, so back-to-back operations sustain one per `BEATS` cycles with no bubble -- with one exception, the write turnaround below |
+| Result | `out_valid_q` pulses `BEATS + 1` cycles after the grant cycle; `out_data_q` carries per-lane words (GATHER/FILL) or raw line words (LINE_READ), and is **unspecified** for a SCATTER, whose result is the array |
+| Winner rule (store) | per **BYTE**, the highest-indexed lane. Within a beat by the compose's priority chain; across beats by the ascending order of the beats' own array writes, so the rule holds over the whole warp -- the order the functional model applies a warp's stores in |
 
-- **What is shared and what is per-direction** is the design's central question, because P11 priced an
-  arbitrary 32-lane x 32-word crossbar at ~11 K ALUT *per direction*. Single-copy: the **line
-  register** (the assembly point -- extraction source and compose target are the same physical
-  register, loaded in full at every grant), the **result rank** (a gather's per-lane words and a
-  scatter's composed line are the same 1,024 bits), the **operand record**, the **sequencer**, the
-  **select stage and its beat-group rank** (one mux and one 333-flop register serve both directions;
-  the operation's direction, size and signedness travel in the rank beside the lane group they
-  describe), and the **word decode** (8 one-hot 5-to-32 decoders). Per-direction: the
-  gather read fabric (8 x 32-way one-hot AND-OR + byte rotate + sign/zero extend) and the scatter
-  write fabric (128 byte-wide 8-way priority selects + byte placement + enable generation). The two
-  fabrics are **deliberately not merged**: folding them onto a shared crosspoint array replaces two
-  select trees of different radix (32:1 read, 8:1 write) with 256 two-input muxes of 32 b feeding two
-  OR trees -- strictly more logic. The gather side is nonetheless written as a one-hot AND-OR rather
-  than a binary mux tree precisely so it can share the decode.
+- **Port serialization is why read-during-write is unreachable.** `prim_ram_sdp_be`'s mixed-port RDW
+  is `DONT_CARE`, and this unit does not dodge it statistically or by comparing rows: it makes
+  `rd_en` and `wr_en` **mutually exclusive in every cycle**. The array is read only on a grant cycle
+  (`rd_en = grant && reads`), written only on a grant cycle (a FILL's install) or on a SCATTER's beat
+  cycles, and `cmd_stall` refuses -- beyond the ordinary busy condition -- any command that would
+  touch either port while a store's beat writes are running. Since a store's beats can only collide
+  with a grant on the FINAL beat, that costs **at most one cycle and only on a store -> non-store
+  handoff**; store -> store needs no bubble, because the successor's first write is a cycle after the
+  predecessor's last. The same rule is the write-before-read ORDER: a following read is accepted
+  strictly after a fill's install and a store's last byte, which is what §5.4's same-line
+  read-after-write guarantee needs from the array.
+- **What is one copy and what is per-direction**, the design's central question because P11 priced
+  an arbitrary 32-lane x 32-word crossbar at ~11 K ALUT *per direction*. Single-copy: the **array
+  itself** (extraction source and compose target are the same physical storage -- composing IN the
+  array is what removes the line-wide assembly register and its one-mux-level feedback loop
+  entirely), the **result rank** (per-lane words and raw line words share 1,024 bits; because
+  `LANES == LINE_WORDS` and beat `b` owns lanes *and* words `b*BEAT_LANES .. +BEAT_LANES-1`, each
+  rank slot has two constant-indexed sources -- a 2:1 mux, not a second select network), the
+  **operand record** (whose 1,024-bit payload port is overloaded by design: per-lane store words for
+  a SCATTER, the whole line for a FILL, both sliced by the same SELECT stage), the **sequencer**, the
+  **select stage and its beat-group rank**, and the **word decode** (8 one-hot 5-to-32 decoders).
+  Per-direction: the gather cone (8 x 32-way one-hot AND-OR + byte rotate + sign/zero extend) and the
+  store compose (128 byte-wide 8-way priority selects + byte placement + enable generation). The
+  compose **keeps its full width** under compose-in-array -- a beat's 8 lanes can still name
+  arbitrary bytes of the line -- what it loses is its feedback arm (a byte no lane names is a cleared
+  enable, not a re-circulated register byte) and the line register and byte-enable accumulator behind
+  it.
 - **Sub-word handling lives here**, not in a lane-side load/store unit: §5.2.1 puts the per-lane byte
   offset on the line request, and beat serialization makes the rotate/extend population `BEAT_LANES`
-  rather than `LANES` -- 8 copies instead of 32. Access **size and signedness are
-  operation-uniform** (one warp instruction, one opcode) and so are single ports, which keeps the
-  extend to one narrow mux per beat lane. Per-lane offsets are 7 bits (byte within the line); every
-  access lies inside one line by §5.1, so no cross-line path exists.
+  rather than `LANES` -- 8 copies instead of 32. Access **size and signedness are operation-uniform**
+  and so are single ports. Per-lane offsets are 7 bits (byte within the line); every access lies
+  inside one line by §5.1, so no cross-line path exists.
 - **`butterfly_net` is not reusable here.** It routes `2**STAGES` positions under GLOBAL per-stage
   controls, so its family is XOR permutations and broadcast/merge collapses over a square position
-  set; this network needs per-lane arbitrary selects over a rectangular 8 x 32 mapping. Nothing else
-  in `rtl/common/` covers that shape, and a module that did would be this one minus its line register
-  and sequencer -- nothing an unrelated unit would instantiate.
-- **Timing divergence from the sim, registered not absorbed:** the command is captured into the
-  unit's own rank at grant, so the result lands `BEATS + 1` cycles after the grant where the
-  timing model applies at `BEATS`. **Throughput matches; latency is one cycle longer.** The extra
-  rank exists because the command carries a full line, 32 lane words and 32 byte offsets --
-  routing all three into a 32:1 select fabric in the producer's own cycle would put the producer's
-  address path and this fabric in one period. The divergence stayed at **+1** through the P15
-  round-2 pipeline split: a naive rank inserted in series would have cost a second cycle *and*
-  forced the line register to live `BEATS + 1` cycles (a second line-wide register, or a bubble),
-  while running SELECT one beat ahead and taking beat 0 off the command wires costs neither.
-  Realignment (or removal of the rank) is owed at the unit's convergence, per the standing
-  small-divergence policy.
+  set; this unit needs per-lane arbitrary selects over a rectangular 8 x 32 mapping.
+- **TWO registered divergences vs the sim, not absorbed:** (1) **latency +1** -- the command is
+  captured into the unit's own rank at grant, so the result lands `BEATS + 1` cycles after the grant
+  where the timing model applies at `BEATS`; the rank exists because routing a full line, 32 lane
+  words and 32 byte offsets into a 32:1 select fabric in the producer's own cycle would put the
+  producer's address path and this fabric in one period. (2) **the write turnaround** -- one bubble
+  on a store -> non-store handoff, which the timing model does not have at all, and which is the
+  price of a single-ported array rather than a fabric register. Throughput is otherwise exact (one
+  operation per `BEATS` cycles). Both are resolved -- absorbed into the sim, or removed from the RTL
+  -- at the unit's convergence, per the standing small-divergence policy.
+- **Open at the controller step:** §5.3.2's write-through payload. The array holds the updated line,
+  so the line pushed to the write buffer is a `LINE_READ` back out of it -- a further crossing of the
+  shared port that the timing model does not charge. Whether the controller pays that read or instead
+  writes through with byte enables (a partial-line external write, which §5.6.1's wrapper does not do
+  today) is a cache-controller decision, not this unit's.
 - Sim mirror: the `line_port_beat_lanes` datapath in `L1Cache` (`sim/src/timing/cache.cpp` --
   `line_port_free()`, `grant_line_port_gather()`, `grant_line_port_scatter()`,
-  `advance_line_port()`). The sim is the cycle authority for occupancy and grant priority; this unit
-  owns the routing the sim does not model (the sim carries lane masks only -- byte offsets are, per
-  §5.2, an RTL detail).
-- **Ladder: L0 + SMOKE.** L0 (`rtl_lint_line_port_net`, `rtl_lint_line_port_net_one_beat`,
-  `rtl_yosys_smoke_line_port_net`) plus the mechanical smoke gate `rtl/CLAUDE.md` § Test-authoring
-  timing requires per new module: `tb/line_port_net/` (both X modes), a randomized sweep of
-  gather/scatter operations against a self-contained C++ reference model (never the DUT) checking
-  values AND the timing shape the header states explicitly (grant, `BEATS + 1` latency,
-  one-operation-per-`BEATS` throughput, busy refusal), plus directed cases for the per-BYTE
-  highest-lane-wins conflict rule (same-beat and cross-beat) and inactive-lane independence. The
-  unit is still in its **exploration window** -- it exists to be priced, and its shape is expected
-  to move on the fit result -- so the directed L1 suite, SVA, mutation gates and L3 lockstep are
-  deferred per that rule, with an `UNTESTED.md` entry open for as long as the window is. The
-  one-beat lint variant covers the degenerate `BEAT_LANES = LANES` elaboration path (single-entry
-  beat one-hot, zero-width replication in the increment constant), which is the sim's regression
-  anchor config.
-- **Fit:** P15 (`synth_probe_line_port` -- `rtl-line-port`). `line_port/expected.json` asserts
-  `m10k == 0`, `dsp == 0`, fitter Successful -- ALM, registers and slack are harvest **measurements**,
-  not gates. **Round 1 harvested 2026-08-02: resources PASS, timing FAILS** -- 0 M10K / 0 DSP,
-  9,553 ALM / 5,034 regs, fitter Successful, slack **-6.18 ns** (TNS -14,958). The entire worst
-  family launched from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns:
-  the `BEATS`:1 select over the wide operand record was in series with the decode, the routing and
-  the byte shaping -- the cone `expected.json` had pre-registered as candidate (3).
-  **Round 2 shipped and harvested 2026-08-02:** the select stage gets its own cycle behind the
-  beat-group rank, at **zero latency and zero throughput cost** (see the divergence note above);
-  measured **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP, slack -6.18 -> -4.68 ns**. The rank cost its
-  register floor exactly and the beat-counter family cleared; the worst family is now the gather
-  read cone (`bg_off_q` -> decode -> AND-OR -> rotate -> extend -> `out_data_q`, ~10.6 ns as-built).
-  The campaign paused pending the store-side architecture decision (the beat-serialized
-  model itself is the adopted sim default, `line_port_beat_lanes = 8`), and that decision has
-  landed: **compose-in-array via M10K byte enables**, whose primitive is `prim/prim_ram_sdp_be.sv`.
-  The store-side priority fabric this unit carries (the ~6.1 K-LE `line_d` merge, 57% of its ALUTs)
-  is what the byte enables replace, so the remaining round of remedies is re-scoped to the gather
-  read cone -- see `rtl/synth/probes/README.md` P15 and the UNTESTED entry.
-  `SYNTH-PENDING`.
+  `advance_line_port()`), plus the data array the data-free timing model does not carry at all. The
+  sim is the cycle authority for occupancy and grant priority; this unit owns the routing and the
+  storage the sim does not model (the sim carries lane masks only -- byte offsets are, per §5.2, an
+  RTL detail). §5.3.1's FILL > secondary drain > HIT arbitration is the **controller's**, not this
+  unit's: here there is one command port and one operation in flight.
+- **Ladder: L0 + SMOKE.** L0 (`rtl_lint_l1_bank_array`, `rtl_lint_l1_data_array`,
+  `rtl_lint_l1_data_array_one_beat`, their yosys parse smokes, and the same pair on the probe top)
+  plus the mechanical smoke gate `rtl/CLAUDE.md` § Test-authoring timing requires per new module:
+  `tb/l1_data_array/` (both X modes). The unit is in its **exploration window** -- it exists to be
+  priced, and its shape is expected to move on the fit result -- so the directed L1 suite, SVA,
+  mutation gates and L3 lockstep are deferred per that rule, with an `UNTESTED.md` entry open for as
+  long as the window is. The one-beat lint variant covers the degenerate `BEAT_LANES = LANES`
+  elaboration path (single-entry beat one-hot, zero-width replication in the shift constant), which
+  is the sim's regression anchor config.
+- **Fit:** P18 (`synth_probe_l1_data_array` -- `rtl-l1-data-array`).
+  `l1_data_array/expected.json` asserts `m10k == 32`, `dsp == 0`, fitter Successful; ALM, registers
+  and slack are harvest **measurements**, and slack is the resumed campaign's open question (P15
+  round 2 left the fabric-only form of this datapath at −4.68 ns with the gather read cone
+  dominating, ~10.6 ns ≈ 94 MHz as built -- the one cone that survives any store-side redesign,
+  since loads need it regardless). `SYNTH-PENDING`.
 
 ### `core/lsu_pkg.sv`
 
@@ -1420,9 +1451,10 @@ most one per burst).
   L2/L3 reference is the documented §5.6.1 contract, exercised by the TB's Avalon slave model:
   the same posture as an `rtl/prim/` wrapper's artifact-4 semantics. Sim-vs-RTL lockstep begins
   one module inland, at `lsu_mem_if`, whose surface mirrors the sim's `ExternalMemoryInterface`.
-- **Status / ladder:** L0 + smoke TB (`tb/mem_bus_wrapper/`, both X modes); exercised at composed
-  scope by the `lsu_mem_cluster` L2 replay and L3 lockstep -- exploration window open
-  (`UNTESTED.md` entry). Its L4 item is the **composed** probe P17 (`synth_probe_mem_cluster` -- P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone)), not
+- **Status / ladder:** L0; **L1 complete** -- the smoke TB plus the directed suite, its bound SVA
+  (`formal/mem_bus_wrapper_sva.sv`) and 7 mutation arms, all in both X modes (settle authoring pass,
+  2026-08-05); exercised at composed scope by the `lsu_mem_cluster` L2 replay and L3 lockstep. Its
+  L4 item is the **composed** probe P17 (`synth_probe_mem_cluster` -- P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone)), not
   a standalone one: alone this is a 3-state FSM plus a 12x4 FIFO.
 
 ### `core/lsu_mem_if.sv`
@@ -1460,11 +1492,13 @@ serialized request channel to `mem_bus_wrapper`.
   the header. **One registered interpretation:** `rd_slot_staged` is post-flop here where the sim's
   peek is pre-flop, so a second client's yield decision is combinational one cycle earlier, in the
   cluster that muxes the two clients onto the slot wires (header, `AMBIGUITY 1`).
-- **Status / ladder:** L0 + the composed smoke TB (`tb/lsu_mem_if/`, both X modes), **L2**
-  (`tb/replay/replay_lsu_mem_if.cpp`, from the MEMORY capture stream) and **L3**
-  (`tb/lockstep/lockstep_lsu_mem_if.cpp`, against the sim's `FixedLatencyMemory` object), both at
-  composed `lsu_mem_cluster` scope. Exploration window still open (`UNTESTED.md` entry): the
-  directed L1 suite and SVA are authored at settle. L4 is P17 -- P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone).
+- **Status / ladder:** L0; **L1 complete** -- the composed smoke TB plus the directed suite, its
+  bound SVA (`formal/lsu_mem_if_sva.sv`) and 7 mutation arms, all in both X modes (settle authoring
+  pass, 2026-08-05); **L2** (`tb/replay/replay_lsu_mem_if.cpp`, from the MEMORY capture stream, with
+  a third `write-swap` ordering arm on the workload fixture) and **L3**
+  (`tb/lockstep/lockstep_lsu_mem_if.cpp`, against the sim's `FixedLatencyMemory` object, with
+  `dut-input-drop` / `ref-value` comparator self-checks -- the freeze-keyed arms do not apply to a
+  boundary with no stall pin), both at composed `lsu_mem_cluster` scope. L4 is P17 -- P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone).
 - **Three registered sim-vs-RTL divergences,** all rooted in `FixedLatencyMemory` modelling a
   latency and no port, all measured with numbers by both harnesses and all deferred to the
   realignment decision (`lockstep_lsu_mem_if.cpp`'s header states the arithmetic):
@@ -1484,8 +1518,10 @@ exists because the two halves are only checkable together (the transport's clien
 without a real bus; the wrapper's SM face means nothing without a real client) and because it, not
 either half, is the fit-probe unit.
 
-- **Status / ladder:** L0, and the DUT of everything the path has: the `tb/lsu_mem_if/` smoke TB,
-  the L2 replay, the L3 lockstep, and the P17 probe (P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone)).
+- **Status / ladder:** L0, and the DUT of everything the path has: the `tb/lsu_mem_if/` smoke TB and
+  directed L1 suite (with both bound SVA checkers and the transport's mutation arms, whose mutant
+  DUT is a copy of THIS node -- `tb/lsu_mem_if/mutants/lsu_mem_cluster_mut.sv`), the L2 replay, the
+  L3 lockstep, and the P17 probe (P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone)).
 
 ---
 
@@ -1507,6 +1543,8 @@ synthesis file list.
 | `tensor_stage_sva` / `_bind` | the whole SMEM-facing behavior re-derived from the admit stream alone; **`p_fill_read_addr`** -- the pinned fill read order; a shadow TMEMLD burst tracker parameterized on `tensor_pkg::TENSOR_TMEMLD_BURST` (2 beats at the default 16-bank geometry) with **`p_burst_addr`** (consecutive beats address consecutive bank rows), **`p_fill_burst_exclusive`** (a fill and a burst never drive `smem_rd_en` the same cycle) and **`p_burst_data_valid`** |
 | `tensor_seq_sva` / `_bind` | invariants rather than equalities: run shape, take-once, and the **grant obligation** (a TMEMLD is never taken without the committed grant -- `tensor_stage` carries the mirror as an assumption) |
 | `tensor_drain_sva` / `_bind` | run shape and abutment, the **fold never aliases onto a live row**, and the two-logical-cycle lead of the §4.3 status |
+| `mem_bus_wrapper_sva` / `_bind` | the §5.6.1 command face as invariants: **`p_stall_is_command`** (`req_stall == (avl_read \|\| avl_write)` -- the combinational stall clause stated at the ports), the hold-while-`waitrequest` rule, a burst that is exactly `LINE_BEATS` accepted beats at one CAPTURED address and is never abandoned, **`p_ack_is_final_beat`** and **`p_resp_is_fourth_beat`** (equalities against shadow beat counters, so an ack at the command and a response on a fixed latency fail identically), the in-order response id from an independent pending-id shadow queue, and the two completion rates that make both channels guaranteed-accept |
+| `lsu_mem_if_sva` / `_bind` | the transport's two faces from the handshakes alone: **`p_stall_is_full`** (`wr_req_stall` == the re-derived write-queue occupancy at capacity), **`p_command_held`** (no preemption of a command in flight), the three exhaustive arbitration cases (**`p_read_priority`** / `p_write_when_no_read` / `p_idle_when_empty`) plus **`p_read_command_payload`** (the reloaded command is the chosen queue's HEAD, so a queue that reordered would fail even while the priority held), the metadata head as the oldest completion carrying its ISSUED address (two independent shadow queues), show-ahead stability of both heads under a pop at leisure, and **`p_fill_is_response`** (the single-cycle fill presentation) |
 
 Naming convention: `a_*` are **assumptions** on the driver (the legality preconditions the unit
 headers declare unguarded), `p_*` are the unit's **obligations**, `c_*` are reachability **covers**
@@ -1545,7 +1583,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/prim_mult8_s/` | `tb_prim_mult8_s.cpp` | exhaustive 65,536-product sweep vs. C++ integer multiply (artifact 1 vs artifact 4) |
 | `tb/prim_mult8_s_p2/` | `tb_prim_mult8_s_p2.cpp` | the same sweep through the 2-stage pipe, plus `en`-gating freeze checks |
 | `tb/prim_ram_sdp/` | `tb_prim_ram_sdp.cpp` | the documented M10K semantics: power-up zeros, the `OUTPUT_REG` latency table, the "`rdata_q` only moves on an accepted read" hold rule. Same-address RDW is **deliberately not tested** -- the contract leaves it undefined |
-| `tb/prim_ram_sdp_be/` | `tb_prim_ram_sdp_be.cpp` | the same documented-M10K-semantics reference plus the byte-enable delta: every one of the 16 masks over a fresh background, each single lane in isolation, a 2,000-write random stream against a software merge model, `wen` gating the write whatever `wben` says, and `wen && wben == 0` as a defined no-op (specifically not a zero-fill). Same-address RDW is **deliberately not tested** -- masked lanes included, the contract leaves the whole word undefined |
+| `tb/prim_ram_sdp_be/` | `tb_prim_ram_sdp_be.cpp` | the same documented-M10K-semantics reference plus the byte-enable delta: every one of the 16 masks over a fresh background, each single lane in isolation, a 2,000-write random stream against a software merge model, `wen` gating the write whatever `wben` says, and `wen && wben == 0` as a defined no-op (specifically not a zero-fill); plus three artifact-4 timing cases from the settle pass: the read output moving only at a clock edge (both `OUTPUT_REG` values), a masked write visible to the **next accepted** read (the tightest case the mixed-port contract does define), and neighbour-address independence. Same-address RDW is **deliberately not tested** -- masked lanes included, the contract leaves the whole word undefined |
 | `tb/pipe_delay/` | `tb_pipe_delay.cpp` | the documented contract at WIDTH=8/DEPTH=4; `DEPTH=0` is exercised in-system by the array's skew instances |
 | `tb/fifo_ram/`, `tb/fifo_reg/` | `tb_fifo_{ram,reg}.cpp` | the same `fifo_common` scenarios, instantiated per module |
 | `tb/fifo_equiv/` | `tb_fifo_equiv.cpp` | the **interchangeability claim** checked directly: one stimulus, both DUTs, every registered output compared every cycle -- the one property neither unit TB can establish alone |
@@ -1561,16 +1599,23 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/smem_serial_drain/` | `tb_smem_serial_drain.cpp` | the object under test is an **iteration** -- seed the residual, apply `residual &= ~serve`, count -- gated against `gpu_sim::smem_distinct_word_count()`. One election is TWO evaluations, the harness standing in for the consumer's `lw_word_q`: read `leader_word` out of the gather half, drive it back in on `lw_word`. Each election's own contract is checked at every step: serve a non-empty subset of the residual, the leader the lowest residual lane, serve exactly the residual lanes carrying the leader's word, and the routing fields that word's low bits. One scenario drives a leader word the gather half did NOT produce, which is what separates a genuinely registered boundary from a serve half that re-derives its own leader. The duplicate-word winner is not this cell's and is not checked here -- `tb/smem_unit/`'s slow-store scenario pins it where it is elected |
 | `tb/smem_unit/` | `tb_smem_unit.cpp` | **SMOKE only** (see `core/smem_unit.sv`'s ladder note): one vector per path -- a fast row load, a fast bijective two-row store, a force-bit multi-row slow store, a slow broadcast load, an x0 drop, a routed engine client write, and a **cross-phase duplicate store** (the higher lane phase's write overwrites the lower's, pinning the LANE PHASES ordering commitment against the network's own within-phase winner rule) -- each checked on values against a mirror applying the functional rule (ascending lane order, out-of-range lanes dropped, inactive lanes zero) AND on the schedule, `busy` across `t+1 .. t+n+1` with the result first readable at `t+n+2`, `n` stated by the scenario through the four service-count helpers rather than read from the DUT |
 | `tb/tensor_smem_cluster/` | `tb_tensor_smem_cluster.cpp` | the **composition**, not either half -- every scenario is a claim that is false of one unit alone. The read-port grant excluding a SIMT load (each side asserted one direction of it at unit scope; only here are both wires present, and a standing per-cycle invariant requires a held grant and an in-flight load never to coexist); a busy port deferring the acquisition by **exactly** its own window; operands arriving out of real banks (a tile checked against `execute_tmma_tile` / `FunctionalTensorMemory` through the replay generator, a TMEMLD burst against `generated_tmemld_row`); and the two bank ports running concurrently -- a SHST drain and an engine row write each landing inside a held stream grant without disturbing the fill. The delay measurements are **differential**: the same op runs once against a free scratchpad and once behind a hand-placed busy window, and both the acquisition and the completion must move by the window's length -- so no absolute-cycle model is needed and a composition that ignored the busy predicate fails with a delta of zero. RDW is avoided **by construction** (every concurrent write targets a bank row the fill does not read) rather than valued |
-| `tb/line_port_net/` | `tb_line_port_net.cpp` | **SMOKE only** (the unit's exploration window, `core/line_port_net.sv`'s ladder note): a self-contained C++ reference model -- gather rotates the addressed byte down to bit 0 and size/sign extends it, scatter applies active lanes onto the presented line in ASCENDING order so the header's per-BYTE highest-lane-wins rule falls out of the iteration order -- checked over a ~400-operation randomized sweep (200 gather, 200 scatter) plus directed cases for two lanes landing different bytes of one word, a same-beat conflict and a cross-beat conflict (both pinning the higher lane's byte absolutely, not only through the reference), and two inactive-lane independence cases (a poisoned inactive scatter lane must not touch its target word; an inactive gather lane's offset must not perturb an active lane's value, checked by re-running the identical op with only that lane's offset moved). The timing shape is checked on every scenario via `run_and_check` (negative-space: no result on any of the `BEATS - 1` cycles before `grant + BEATS + 1`; a regrant is legal on the final beat's own cycle) plus three dedicated cases: the full `cmd_stall` shape including the one-cycle result pulse, a grant presented while busy (not the final beat) is refused AND leaves the eventual result uncorrupted, and a five-op back-to-back chain that forces the `BEATS`-cycle-throughput overlap (each op's result is checked while its successor's successor is already mid-occupancy, which a harness that serialized accept -> latency -> consume -> accept could never reach) |
-| `tb/mem_bus_wrapper/` | `tb_mem_bus_wrapper.cpp` | **SMOKE only** (exploration window, `core/mem_bus_wrapper.sv`'s ladder note): the shared `tb/mem_common/` Avalon slave model driving three scenario families -- single write burst (4 accepted beats, address held, `burstcount` 4, byteenable all-ones, data slices exact, one ack pulse the cycle after final-beat acceptance), single read (id echo, whole-1024-bit reassembly, under all four waitrequest x gap combinations), and a randomized mixed sweep (40 ops, reads left outstanding behind slave latency while later commands issue; responses checked in issue order, ack count == write count). A per-cycle monitor enforces read/write mutual exclusion and Avalon hold-while-stalled on every refused command beat |
-| `tb/lsu_mem_if/` | `tb_lsu_mem_if.cpp` | **SMOKE only** (exploration window, `core/lsu_mem_if.sv`'s ladder note). The DUT is the COMPOSED `lsu_mem_cluster`, because every claim worth making here is a claim about what the Avalon face does in response to what the client face was told. The reference is the shared `tb/mem_common/` slave model plus a client-side model of the two consumption shapes: the client captures single-presentation fill data into per-id storage and, at every metadata pop, requires the captured line for that id to equal the slave's pattern for the popped ADDRESS -- id, address and payload agreeing at once, and the data proven to have arrived no later than its metadata became poppable. Five scenario families: a staged read through to paired metadata + data (all four waitrequest x gap combinations); a staged write through to a burst and an address-carrying ack; the write queue filling to `wr_req_stall` and the held request being taken exactly once (checked against the accepted-command sequence at the far face, not the DUT's own counters); READ-OVER-WRITE PRIORITY made observable -- with the queue full, one staged read is accepted at the Avalon face with at least two writes still behind it; and an interleaved storm under waitrequest and gaps with the client popping metadata at random delays (the pop-at-leisure half of the split) while draining acks unconditionally per §5.3.3. A per-cycle invariant also pins `rd_slot_staged` to the slot's own claim |
+| `tb/l1_data_array/` | `tb_l1_data_array.cpp` | **SMOKE only** (the unit's exploration window, `core/l1_data_array.sv`'s ladder note): a self-contained C++ reference model that carries **its own copy of the array** -- 256 lines of 32 words, all zero at power up per the wrapper's documented state -- so a store's effect is valued the only way it is observable, by reading the line back. Extraction rotates the addressed byte down to bit 0 and size/sign extends it; a store applies active lanes onto the STORED line in ASCENDING order, so the per-BYTE highest-lane-wins rule falls out of the iteration order, and bytes no lane names are simply never assigned -- which is the byte-enable contract stated as code. Coverage: randomized sweeps of all four ops over a small row pool so stores and reads collide on the same line (60 fills each read back, 200 gathers off seeded rows, 150 stores each read back), plus directed cases for a single-byte store leaving all 127 other bytes intact, two lanes landing different bytes of one word, a same-beat and a cross-beat conflict (both pinning the higher lane's byte absolutely, not only through the reference), two inactive-lane independence cases, and power-up zeros. The timing shape is checked on every scenario via `run_and_check` (negative-space: no result on any of the `BEATS - 1` cycles before `grant + BEATS + 1`) plus three dedicated cases: the full `cmd_stall` shape including the one-cycle result pulse, a store presented while busy that is refused AND leaves neither the eventual result nor the array corrupted, and a chained case that pins BOTH throughput claims at once -- five back-to-back reads at exactly `BEATS` cadence (each result checked while its successor's successor is mid-occupancy) and three back-to-back stores at the same cadence followed by a reader that is refused on the store's final beat and granted exactly one cycle later, which is the write turnaround that makes the array's two ports mutually exclusive |
+| `tb/mem_bus_wrapper/` (directed) | `mbw_directed.h`, `tb_mem_bus_wrapper_directed.cpp`, `tb_mem_bus_wrapper_mutant.cpp`, `mutants/mem_bus_wrapper_mut.sv` | the settled unit's **directed L1 suite**, written from §5.6.1 and the module header. Every timing claim is checked RELATIVE to the bus event that caused it -- the acceptance cycle, the fourth `readdatavalid` beat -- so the same expectations bind under a `waitrequest` storm and under inter-beat gaps, and a wrapper answering on a fixed latency instead of on beat counting fails. Two per-cycle invariants run in every scenario: `req_stall == (avl_read \|\| avl_write)` and read/write mutual exclusion. Scenarios: reset (no output asserted, no bus activity); the stall as the engine's own state, with a SECOND request held through a permanent `waitrequest` and taken only after the first is accepted, and the command presented on every cycle in between with no hole; the write burst's four consecutive accepted beats with a second write presented mid-burst (pinning the `LINE_BEATS + 1` command period) and an ack sweep over EVERY cycle of the run, not just a count; the same under a random `waitrequest`; the read response at three bus delays with the negative space checked cycle by cycle; the response under inter-beat gaps (with a raggedness check so the claim is not the back-to-back case in disguise); `MAX_READ_IDS` reads outstanding at the queue's exact depth returning in issue order at the one-line-per-`LINE_BEATS` ceiling; and an interleaved read/write run that SEARCHES the delay space for a cycle carrying an ack and a response together. 7 mutation arms (`STALL_WRITE_ONLY`, `ACK_AT_FIRST_BEAT`, `RESP_EVERY_BEAT`, `RESP_LEAD_ONE`, `ID_AT_ISSUE`, `ADDR_LIVE`, `BEAT_STATIC`) + baseline + drift guard |
+| `tb/mem_bus_wrapper/` (smoke) | `tb_mem_bus_wrapper.cpp` | the bring-up smoke sweep, kept as the streams-level check beside the directed suite: the shared `tb/mem_common/` Avalon slave model driving three scenario families -- single write burst (4 accepted beats, address held, `burstcount` 4, byteenable all-ones, data slices exact, one ack pulse the cycle after final-beat acceptance), single read (id echo, whole-1024-bit reassembly, under all four waitrequest x gap combinations), and a randomized mixed sweep (40 ops, reads left outstanding behind slave latency while later commands issue; responses checked in issue order, ack count == write count). A per-cycle monitor enforces read/write mutual exclusion and Avalon hold-while-stalled on every refused command beat |
+| `tb/lsu_mem_if/` (directed) | `lsu_directed.h`, `tb_lsu_mem_if_directed.cpp`, `tb_lsu_mem_if_mutant.cpp`, `mutants/lsu_mem_if_mut.sv`, `mutants/lsu_mem_cluster_mut.sv` | the settled transport's **directed L1 suite**, at composed `lsu_mem_cluster` scope. Per-cycle invariants: `rd_slot_staged` == the slot's claim, an unpopped metadata head is byte-stable, and the fill channel never presents twice for one live id. Scenarios: reset; `MAX_READ_IDS` reads staged on CONSECUTIVE cycles all reaching the bus (the read slot has no backward wire, so loss is the only failure mode and it is checked at the far face); `wr_req_stall` as the write queue's exact capacity -- `WRITE_Q_DEPTH + 2` back-to-back acceptances, then exactly the `LINE_BEATS + 1` burst period, with every held write reaching the bus once in order with its own payload; arbitration with exactly TWO contenders staged in ONE cycle (the read wins, the write's burst starts after it); a read staged mid-burst that never preempts the burst and is bounded to at most the one already-handed-off write ahead of it (the registered handoff, the arbiter's rule being stated over queue HEADS); the metadata/data split with pops withheld for a long window (six lines presented once each and captured by id while the head does not move, then drained in order one per cycle); and a mixed `waitrequest` + gap storm holding both completion orders. The mutant DUT is a TB-only composition node whose one `MUT_TRANSPORT` selector swaps in the mutant transport under the REAL bus wrapper. 7 mutation arms (`WRITES_OVER_READS`, `PREEMPT_IN_FLIGHT`, `WR_PUSH_IGNORES_STALL`, `META_ADDR_LIVE`, `ACK_ADDR_LIVE`, `SLOT_STAGED_LOW`, `FILL_STICKY`) + baseline + two drift guards |
+| `tb/lsu_mem_if/` (smoke) | `tb_lsu_mem_if.cpp` | the bring-up smoke sweep, kept beside the directed suite. The DUT is the COMPOSED `lsu_mem_cluster`, because every claim worth making here is a claim about what the Avalon face does in response to what the client face was told. The reference is the shared `tb/mem_common/` slave model plus a client-side model of the two consumption shapes: the client captures single-presentation fill data into per-id storage and, at every metadata pop, requires the captured line for that id to equal the slave's pattern for the popped ADDRESS -- id, address and payload agreeing at once, and the data proven to have arrived no later than its metadata became poppable. Five scenario families: a staged read through to paired metadata + data (all four waitrequest x gap combinations); a staged write through to a burst and an address-carrying ack; the write queue filling to `wr_req_stall` and the held request being taken exactly once (checked against the accepted-command sequence at the far face, not the DUT's own counters); READ-OVER-WRITE PRIORITY made observable -- with the queue full, one staged read is accepted at the Avalon face with at least two writes still behind it; and an interleaved storm under waitrequest and gaps with the client popping metadata at random delays (the pop-at-leisure half of the split) while draining acks unconditionally per §5.3.3. A per-cycle invariant also pins `rd_slot_staged` to the slot's own claim |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
 behavior**; the mutants' shared discipline is stated identically in every `*_mut.sv` header (one
 clause broken per mutation, a module name that differs from the real unit's, never in a synthesis or
 lint file list, and a body that is character-for-character the unit's outside the mutation points --
 the claim `rtl_mutant_drift_<unit>` enforces). Mutation counts: `tensor_cmd_fe` 5, `tensor_stage` 13,
-`tensor_seq` 14, `tensor_drain` 12. The scratchpad units carry no mutation set at present -- their
+`tensor_seq` 14, `tensor_drain` 12, `mem_bus_wrapper` 7, `lsu_mem_if` 7. The external-memory path is
+the one place a mutant copy is not the DUT itself: the transport's claims are only meaningful against
+a real bus, so `mutants/lsu_mem_cluster_mut.sv` is a copy of the composition node whose single
+`MUT_TRANSPORT` selector puts the mutant transport under the real wrapper -- it carries its own drift
+guard (`rtl_mutant_drift_lsu_mem_cluster`) for exactly that reason. The scratchpad units carry no
+mutation set at present -- their
 smoke suites are the prototype-phase gate, and the mutation arms return with the ladder rebuild.
 
 **A known L1 gap in the mutation set:** `tensor_seq`'s `start_gap` output has no L1 observer -- the
@@ -1609,7 +1654,10 @@ one.
 freezes the single-kernel captures barely produce). Each is a CTest `FIXTURES_SETUP` supplying
 `GPU_SIM_TENSOR_BOUNDARY_TRACE` / `..._LAUNCH`.
 
-**Mutation gates**: `operand-bit` and `beat-shift` on every replay. (The timing model now carries the
+**Mutation gates**: `operand-bit` and `beat-shift` on every replay, plus `write-swap` on the MEMORY
+replay's workload fixture -- the two read arms cannot reach the ack-to-issue-order pairing, and the
+golden capture (one write) cannot apply it, so the harness exits 2 rather than passing vacuously
+where the swap is impossible. (The timing model now carries the
 RTL-true move timing itself, so the replay harness holds no shim to mutate; move-timing defects are
 the unit mutation gates' jurisdiction.)
 
@@ -1695,9 +1743,10 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P13a / P13b (**RETIRED at round 5 -- the 32-bank scratchpad is superseded by the 16-bank phased geometry; P14 is the live campaign**) | `synth_probe_smem` -- one run per `ENG_WRITE_CLIENT` value | **Five rounds ran against the 32-bank fixed-mapping datapath.** Rounds 2-4 placed and routed cleanly with `m10k == 32` holding -- round 4 (P13b): 11,947 ALM / 17,768 regs / 0 DSP, slack **−1.634 ns**. **Round 5 (the campaign endpoint, 2026-08-02)** closed the round-4 residual (the detector's verdict cone into the FIFO record's verdict field) with a verdict sidecar, but the sidecar's unpacked `sc_ctrl_q[4]` array was itself inferred into a block RAM -- 33 M10K, failing `m10k == 32`, at 11,888 ALM / 17,755 regs / 0 DSP / **−1.114 ns**. That finding -- an unpacked array at a variable index is the memory-inference pattern -- is why the shipped scratchpad's sidecar is a flat packed vector with per-slot decoded-enable writes instead (`core/smem_unit.sv`). See the round-by-round record in `rtl/synth/probes/README.md` and the closing verdict in `project_status.md` § RTL Bring-Up |
 | P14a / P14b | `synth_probe_smem` at the 16-bank phased `smem_unit` -- one run per `ENG_WRITE_CLIENT` value, same GO/NO-GO structure as P13 | `rtl-smem-n16{a,b}`. `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), DSP == 0, fitter Successful, setup slack >= 0. **THE GO/NO-GO GATE for the narrowed scratchpad -- submitted, unharvested (`SYNTH-PENDING`).** Questions: does the halved network width close 150 MHz with the retained pipeline structure (the 32-bank shape ended at −1.114 ns); does the flattened sidecar stay in fabric flops (the P13 endpoint failed exactly there); does the depth-cascaded bank pair hold `m10k == 32`; the ALM delta against the 32-bank endpoint's 11,888 |
 | P12 (**STALE -- RE-FIT OWED** at the 16-bank geometry, after P14 and the P9/P10 re-fits land) | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad, unchanged in total by the narrowing), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 512-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path. `SYNTH-PENDING` |
-| P15 | `synth_probe_line_port` (`line_port_net` at `BEAT_LANES = 8`) -- `rtl-line-port` | `line_port/expected.json`: M10K == 0, DSP == 0, fitter Successful. **ROUND 1 HARVESTED 2026-08-02: resources PASS, timing FAILS.** 0 M10K / 0 DSP (rule 2 held), 9,553 ALM / 5,034 regs, fitter Successful, slack **-6.18 ns** / TNS -14,958. The ~3-6 K ALM prediction was wrong -- but the P11 comparison still favours the design (9.6 K for BOTH directions plus all state, against ~11 K ALUT for ONE direction of a full 32-wide crossbar). The worst family launched entirely from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns: the `BEATS`:1 select over the wide operand record in series with the decode, the routing and the byte shaping. **ROUND 2 SHIPPED 2026-08-02, RE-PROBE PENDING:** the pre-registered remedy -- a narrow beat-group rank (333 flops) splits that cone into a SELECT stage and a FABRIC stage. It is **latency- and throughput-invariant**, because beat 0's lane group is the constant low slice of the command and SELECT runs one beat ahead of FABRIC. Expected new worst: the gather read cone (rank -> decode -> AND-OR -> rotate -> extend -> result rank, ~9 levels); watch also the select mux's ~1,300-cell fan-out, whose one-hot is a dedicated launch register for exactly that reason |
+| P15 (**SUPERSEDED by P18** -- the datapath it measured is rebuilt as `l1_data_array`; its numbers stand as the compose-in-fabric baseline) | `synth_probe_line_port` (`line_port_net` at `BEAT_LANES = 8`) -- `rtl-line-port` | **ROUND 1 HARVESTED 2026-08-02: resources PASS, timing FAILS** -- 0 M10K / 0 DSP (rule 2 held), 9,553 ALM / 5,034 regs, slack **-6.18 ns** / TNS -14,958. The worst family launched entirely from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns: the `BEATS`:1 select over the wide operand record in series with the decode, the routing and the byte shaping. **ROUND 2 HARVESTED 2026-08-02:** the beat-group rank split (latency- and throughput-invariant) measured **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP, slack -4.68 ns**; the rank cost exactly its register floor and the beat-counter family cleared, leaving the **gather read cone** as the worst (~10.6 ns as built). The campaign paused there pending the store-side architecture decision, which landed as compose-in-array (P16); the gather cone survives that rebuild unchanged and P18 is the resumed round 1 |
+| P18 | `synth_probe_l1_data_array` (`l1_data_array` at `BEAT_LANES = 8`, 256 lines x 128 B as 32 byte-enabled banks) -- `rtl-l1-data-array` | `l1_data_array/expected.json`: **M10K == 32**, DSP == 0, fitter Successful. **AUTHORED, NOT SUBMITTED (`SYNTH-PENDING`).** Two questions at once. (a) **The storage, as a rule-2 assertion AND the wrapper's open AMBIGUITY 2**: 32 x `prim_ram_sdp_be` 256x32, each fit-confirmed at 1 M10K by P16 -- but at `OUTPUT_REG = 1`, whereas this unit needs the output register BYPASSED and no consulted source says whether `byteena_a` survives that. MORE than 32 means the byte-enabled write path decomposed (P16 round 1's four-blocks-per-instance failure, 128 blocks at this scale) or a wide fabric structure was RAM-inferred (the P13 verdict-sidecar class -- the operand record, the result rank and the compose all have variable-index access); FEWER means same-control cross-block packing, the TMEM 64 -> 52 mechanism, a budget-row finding rather than a failure. (b) **The logic, as the resumed lane<->line campaign**: how much of P15's 9,739 ALM was the line register and its feedback loop rather than the byte-priority select, which compose-in-array keeps at full width. Timing is a MEASUREMENT, not a gate -- the pre-registered worst is still the gather read cone, now sourced from 32 M10K outputs rather than one flop bank and carrying one extra 2:1 mux level (a FILL extracts from the payload it is installing) |
 | P16 | `synth_probe_ram_sdp_be` (256x32, `OUTPUT_REG=1`) -- `rtl-ram-be` | `ram_be/expected.json`: M10K == 1, DSP == 0, fitter Successful, setup slack >= 0. **ROUND 1 HARVESTED 2026-08-05 -- FAILED at 4 M10K** -> **ROUND 2 (explicit `altsyncram` + `byteena_a`, with `rdcontrol_reg_b` "CLOCK0") HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 1 M10K / 0 DSP / 17 ALM / 52 regs, slack +3.589 ns.** Byte enables cost nothing over P5's plain wrapper (17 ALM / 51 regs / +3.55 ns) -- the subtraction the probe existed to make. One flow-fix on the way: with `rden_b` connected, `rdcontrol_reg_b` defaults to CLOCK1 and demands a second clock (error 272006); pinned to CLOCK0 in both arms. (0 DSP / 18 ALM / +2.799 ns, fitter Successful): the map stage split the byte-enabled inference template into four independent 256x8 `DUAL_PORT` altsyncrams, one per byte lane (Info 276029 x4), instead of one 256x32 with `byteena_a` -- 128 blocks at the L1 array's 32 instances. **Remapped to an explicit `altsyncram` 2026-08-05 (user decision); round 2 `SYNTH-PENDING`.** Deliberately P5's geometry, so the two results subtract and the delta IS the price of the feature; four blocks again would mean the selector macro never reached the wrapper. This is the per-instance unit the L1 data array's 32-block row multiplies |
-| P17 | `synth_probe_mem_cluster` (`lsu_mem_cluster` -- the composed `lsu_mem_if` + `mem_bus_wrapper`) -- `rtl-mem-cluster` | `mem_cluster/expected.json`: M10K == 0, DSP == 0, fitter Successful, setup slack >= 0. **AUTHORED, NOT SUBMITTED (`SYNTH-PENDING`).** The composition is the probe unit because neither half is worth a fit alone. M10K == 0 is a rule-2 assertion, not the question: every structure on this path is deliberately fabric flops (six `fifo_reg` queues, the widest 4 x 1,056 b, plus three ~1 K-bit datapath registers) and not one instantiates an `rtl/prim/` wrapper, so any block is storage inferred behind the design's back -- the P13 verdict-sidecar failure class, with the `fifo_reg` entry arrays as the shape at risk. The timing question is which of three pre-registered cones carries the period: the write queue's head-compacting shift (~4.2 K 2:1 muxes off ONE enable, at `EN_REPL` = 1 deliberately -- the remedy is that instance's `EN_REPL`, flop-neutral and schedule-invariant), the 1,056-bit command-register mux between the two queue heads (whose remedy, registering the arbitration, is a SCHEDULE change and so a divergence to register first), or the wrapper's 4:1 burst beat mux to the Avalon pin |
+| P17 | `synth_probe_mem_cluster` (`lsu_mem_cluster` -- the composed `lsu_mem_if` + `mem_bus_wrapper`) -- `rtl-mem-cluster` | `mem_cluster/expected.json`: M10K == 0, DSP == 0, fitter Successful, setup slack >= 0. **HARVESTED 2026-08-05 -- ALL PASS: 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, slack +0.567 ns (150 MHz closed standalone); none of the three pre-registered cones carries a violation and `EN_REPL` stays 1.** The composition is the probe unit because neither half is worth a fit alone. M10K == 0 is a rule-2 assertion, not the question: every structure on this path is deliberately fabric flops (six `fifo_reg` queues, the widest 4 x 1,056 b, plus three ~1 K-bit datapath registers) and not one instantiates an `rtl/prim/` wrapper, so any block is storage inferred behind the design's back -- the P13 verdict-sidecar failure class, with the `fifo_reg` entry arrays as the shape at risk. The timing question is which of three pre-registered cones carries the period: the write queue's head-compacting shift (~4.2 K 2:1 muxes off ONE enable, at `EN_REPL` = 1 deliberately -- the remedy is that instance's `EN_REPL`, flop-neutral and schedule-invariant), the 1,056-bit command-register mux between the two queue heads (whose remedy, registering the arbitration, is a SCHEDULE change and so a divergence to register first), or the wrapper's 4:1 burst beat mux to the Avalon pin |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces
 the PE operand structure flat with `MUX_B`/`ADD_OUT` knobs, and is what identified product->add fusion
@@ -1723,7 +1772,7 @@ because `harvest.sh` copies only the summaries.
 
 Submit scripts exist for `mult_pack` (which also takes an optional DSP-balancing cap), `ram_sdp`,
 `fifo_ram`, `tensor_array`, `tensor_mem`, `tensor_cmd_fe`, `tensor_stage`, `tensor_cluster`, `smem`,
-`tensor_smem_cluster`, `line_port`, and `mem_cluster`. Each
+`tensor_smem_cluster`, `l1_data_array`, and `mem_cluster`. Each
 checks worker reachability first and exits 2 with a "log SYNTH-PENDING and move on" message if the VM
 is unavailable. Source sets are hand-synced to the matching `.f` file until a generator lands.
 

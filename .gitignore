@@ -1,5 +1,6 @@
 # CMake/Ninja/CTest build output directories
 /build/
+/build-ta/
 /build-codex/
 /build-review/
 /build-prof/

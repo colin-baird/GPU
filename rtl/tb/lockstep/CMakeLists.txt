@@ -194,6 +194,21 @@ add_test(NAME rtl_lockstep_lsu_mem_if_write_storm
          COMMAND rtl_lockstep_lsu_mem_if_x0 --iterations=4
                  --scenario=unconstrained/write-storm)
 
+# This boundary's comparator self-check. The two freeze-keyed arms the other
+# lockstep rounds carry (ref-shift, freeze-skew) do not apply -- the memory
+# ordering unit has no stall pin on either side -- so the gate is the two that
+# do: one that withholds a staged read from the DUT alone, and one that
+# corrupts a single reference expectation. Both run the BOUNDED arm, where the
+# comparison is exact, and are scoped to one named scenario so the DIVERGENCE
+# line names the arm that produced it.
+foreach(mutation dut-input-drop ref-value)
+    add_test(NAME rtl_lockstep_lsu_mem_if_mutate_${mutation}
+             COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh
+                     $<TARGET_FILE:rtl_lockstep_lsu_mem_if_x0>
+                     --iterations=1 --scenario=bounded/mixed
+                     --mutate=${mutation})
+endforeach()
+
 # The cluster's overwrite-data mux on its TMEMLD leg -- the one architectural
 # path the captured workload corpus cannot reach, because every TMEM_OVW in it
 # is a TMEMZ. Registered separately so the coverage it adds is visible rather

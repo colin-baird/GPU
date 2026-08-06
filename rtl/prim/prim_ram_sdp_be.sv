@@ -222,11 +222,15 @@
 // a future structure wants the x40 mode's density with masking, the ambiguity
 // must be resolved by a fit, not by reading — flag it, do not pick.
 //
-// AMBIGUITY 2 (documented, not resolved): no source consulted states whether
-// byte enables are available in every M10K read-port configuration, in
-// particular with the output register bypassed. The silence is consistent with
-// "orthogonal, hence unremarkable", but it is silence. OUTPUT_REG=0 is
-// therefore LINT- and TB-clean but not fit-confirmed here.
+// AMBIGUITY 2 (RESOLVED BY FIT, not by documentation): no source consulted
+// states whether byte enables are available with the output register bypassed
+// — the silence is consistent with "orthogonal, hence unremarkable", but it is
+// silence. The P18 fit (`rtl-l1-data-array`, 32 instances of 256x32 at
+// OUTPUT_REG=0) answers it physically: exactly 1 M10K per instance, no
+// per-byte decomposition and no repacking, so `byteena_a` and the bypassed
+// output register compose. The documentation gap itself remains — a future
+// geometry outside 256x32/byte-size-8 re-opens the question and takes its own
+// fit, not a read-across from this one.
 //
 // AMBIGUITY 3 (documented, not resolved): no consulted revision tabulates
 // read-enable support for the M10K specifically — [A]'s Table 8 predates the

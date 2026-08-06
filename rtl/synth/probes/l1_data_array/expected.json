@@ -1,0 +1,20 @@
+{
+  "m10k": {
+    "eq": 32
+  },
+  "dsp": {
+    "eq": 0
+  },
+  "fitter_status": {
+    "eq": "Successful"
+  },
+  "alm": {
+    "expect": "MEASUREMENT, not a gate. The comparison this number exists to make is against P15's compose-in-fabric form of the same datapath: 9,739 ALM / 5,349 regs for the line register, its byte-enable accumulator, the gather cone and a store compose whose 128 byte-wide 8-way priority selects fed that register back into itself. Compose-in-array removes the register, the accumulator and the feedback arm -- a byte no lane names is now a cleared enable rather than a re-circulated register byte -- but it does NOT remove the priority select: a beat's 8 lanes can still name arbitrary bytes of the line, so the merge keeps its full 128-byte width and simply terminates in the M10K write port. This probe therefore answers how much of P15's 9.7 K was the line register and its loop rather than the select itself. A result near 9.7 K would say the loop was free and the select is the whole cost; a result near 4 K would say the opposite. Either answer is worth having explicitly, and neither is a failure"
+  },
+  "registers": {
+    "expect": "~4.0 K informational, all FABRIC flops -- the array's own read registers live inside the M10K blocks and are not counted here. Composition: the operand record 1,304 (224 byte offsets + 1,024 command payload + 32 lane mask + 8 row + 16 tag), the beat-group rank 326 (56 offsets + 8 active + 256 store words + op/size/signed/fill-source controls), the sequencer 9 (valid + the fabric beat one-hot + the select stage's own one-hot), the result rank 1,075 (1,024 data + 32 mask + 16 tag + op + valid), plus ~1,320 of probe scaffolding (a 1,309-bit stimulus shift register, the request flop and the capture/fold stages). That is ~1,300 FEWER than P15 measured at the same lane geometry, which is the line register (1,024) and the byte-enable accumulator (128) leaving the fabric. A count materially BELOW this would mean one of the wide flop structures left the fabric for block RAM -- which the m10k equality catches independently, and deliberately: the operand record, the result rank and the compose are all wide structures with variable-index access, the exact pattern that gets inferred into memory behind the design's back (the P13 verdict-sidecar failure)"
+  },
+  "worst_setup_slack_ns": {
+    "expect": "MEASUREMENT, not a gate -- this is round 1 of the RESUMED lane<->line campaign, and timing is its open question. P15 round 2 left the fabric-only form at -4.68 ns with one dominant family: THE GATHER READ CONE (beat-group rank -> 5-to-32 word decode -> AND with the line source -> 32-term OR tree -> 4:1 byte rotate -> size/sign extend -> result rank), measured at ~10.6 ns data delay, about 94 MHz as built. That cone SURVIVES this rebuild by construction -- loads need it regardless of where stores compose -- with two changes worth watching: its source is now the M10K's registered output rather than a fabric register (a different placement problem: 32 blocks the fitter must gather, not one flop bank), and it carries one extra 2:1 mux level because a FILL extracts from the command payload it is installing rather than from the array. The candidate cones, in expected order: (1) THE GATHER READ CONE as above, the pre-registered worst; (2) THE STORE COMPOSE -- rank -> the shared word decode -> per-byte 8-way priority select -> the banks' write ports, now feed-forward with no register loop, so the question is whether removing the loop moved it at all; (3) THE SELECT STAGE -- one beat one-hot steering ~1,300 mux cells into 326 rank flops, one logic level, routing- and fan-out-dominated, which is why its one-hot is a dedicated launch register the fitter can replicate. If (1) still leads, the next remedy is the one P15 pre-registered and deliberately did not take: a rotate/extend rank, at +1 cycle of latency"
+  }
+}

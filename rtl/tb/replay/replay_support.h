@@ -143,7 +143,15 @@ enum class Mutation {
     OPERAND_BIT,
     // Delay the first tile's driven beat schedule by one cycle: a timing error
     // with correct values.
-    BEAT_SHIFT
+    BEAT_SHIFT,
+    // Swap the line addresses of two consecutive driven WRITES, leaving their
+    // cycles alone: an ordering error on the write path with correct values and
+    // correct timing, which only the ack-to-issue-order pairing can catch.
+    // Only the MEMORY replay (replay_lsu_mem_if) has a write channel to
+    // perturb, and only its fixtures register this arm; it exits 2 rather than
+    // running when the capture has no two writes to swap, so an arm that could
+    // not be applied fails the gate instead of passing vacuously.
+    WRITE_SWAP
 };
 
 struct ReplayOptions {

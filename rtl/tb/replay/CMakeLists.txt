@@ -252,7 +252,10 @@ if(rtl_replay_memory_trace_matmul)
                      --trace=${rtl_replay_memory_trace_matmul})
     set_tests_properties(rtl_replay_lsu_mem_if_matmul PROPERTIES
         FIXTURES_REQUIRED rtl_replay_memory_trace_matmul)
-    foreach(mutation operand-bit beat-shift)
+    # The workload fixture carries many writes, so it also runs the write-path
+    # ordering arm the two read arms structurally cannot reach: the golden
+    # capture has a single write and could not apply it.
+    foreach(mutation operand-bit beat-shift write-swap)
         add_test(NAME rtl_replay_lsu_mem_if_matmul_mutate_${mutation}
                  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/expect_divergence.sh
                          $<TARGET_FILE:rtl_replay_lsu_mem_if>

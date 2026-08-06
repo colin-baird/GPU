@@ -6,10 +6,10 @@
 // read-over-write arbitration are all statements about what the Avalon face
 // does in response to what the client face was told.
 //
-// Per rtl/CLAUDE.md § Test-authoring timing this is the mechanical smoke gate
-// for a unit in its exploration window — the directed L1 suite, SVA, mutation
-// arms and the L3 lockstep against `FixedLatencyMemory` (which this boundary
-// exists to make possible) are authored once the shape settles.
+// This is the streams-level sweep. The cycle-relation claims, the bound SVA and
+// the mutation arms live in the directed suite beside it
+// (tb_lsu_mem_if_directed.cpp); the L3 lockstep against `FixedLatencyMemory` —
+// which this boundary exists to make possible — is in tb/lockstep/.
 //
 // THE REFERENCE is the shared Avalon slave model (tb/mem_common/), written from
 // the §5.6.1 contract, plus a client-side model of the two consumption shapes

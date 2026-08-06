@@ -5,9 +5,9 @@
 // wrapper — its reference is the documented contract itself: the shared Avalon
 // slave model in tb/mem_common/ is written from §5.6.1 and the module header,
 // never from observed DUT behavior, and this TB checks the wrapper's two faces
-// against it. Per rtl/CLAUDE.md § Test-authoring timing this is the mechanical
-// smoke gate for a unit in its exploration window; the directed suite and SVA
-// follow at settle.
+// against it. This is the streams-level sweep; the cycle-relation claims and
+// the bound SVA live in the directed suite beside it
+// (tb_mem_bus_wrapper_directed.cpp).
 //
 // WHAT THE TB CHECKS (the slave model's own obligations — waitrequest storms,
 // in-order returns, read/write exclusion and hold-while-stalled — are in

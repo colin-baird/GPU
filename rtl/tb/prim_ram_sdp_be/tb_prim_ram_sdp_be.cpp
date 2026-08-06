@@ -374,6 +374,98 @@ TEST_CASE("PrimRamSdpBe: OUTPUT_REG read latency is exactly as documented",
     }
 }
 
+TEST_CASE("PrimRamSdpBe: the read output moves only at a clock edge",
+          "[rtl][prim]") {
+    Vprim_ram_sdp_be dut;
+    idle(dut);
+    write_at(dut, 12, 0x13579BDFu, kAllLanes);
+    write_at(dut, 13, 0x2468ACE0u, kAllLanes);
+    REQUIRE(read_at(dut, 12) == 0x13579BDFu);
+
+    // The wrapper's read port is REGISTERED at both OUTPUT_REG settings (1 or
+    // 2 cycles, artifact 4's timing table): presenting a new address and
+    // asserting ren must not move rdata_q until an edge has passed. A
+    // combinational read path would show the new location's data here and
+    // would still satisfy the latency test above, which only samples after
+    // edges.
+    dut.clk = 0;
+    dut.ren = 1;
+    dut.raddr = 13;
+    dut.eval();
+    REQUIRE(dut.rdata_q == 0x13579BDFu);
+    // ...and neither does a write's data reach the read port combinationally.
+    dut.wen = 1;
+    dut.wben = static_cast<uint8_t>(kAllLanes);
+    dut.waddr = 13;
+    dut.wdata = 0xFFFFFFFFu;
+    dut.eval();
+    REQUIRE(dut.rdata_q == 0x13579BDFu);
+    idle(dut);
+    dut.eval();
+    REQUIRE(dut.rdata_q == 0x13579BDFu);
+}
+
+TEST_CASE("PrimRamSdpBe: a masked write is visible to the next accepted read",
+          "[rtl][prim]") {
+    Vprim_ram_sdp_be dut;
+    idle(dut);
+    // The tightest case artifact 4 DOES define: a same-address read accepted
+    // in the write's own cycle is a mixed-port collision and undefined, but
+    // "both are visible to every read accepted at a later edge" is promised —
+    // so a read accepted on the very next cycle must see the merged word.
+    constexpr uint32_t kBackground = 0x01020304u;
+    for (uint32_t lanes = 0; lanes < 16u; lanes++) {
+        const int addr = 150 + static_cast<int>(lanes);
+        write_at(dut, addr, kBackground, kAllLanes);
+        idle(dut);
+        dut.wen = 1;
+        dut.wben = static_cast<uint8_t>(lanes);
+        dut.waddr = static_cast<uint8_t>(addr);
+        dut.wdata = 0xF0E0D0C0u;
+        tick(dut);
+        // Next cycle: the write is committed, and this read is accepted after
+        // it rather than with it.
+        dut.wen = 0;
+        dut.wben = 0;
+        dut.ren = 1;
+        dut.raddr = static_cast<uint8_t>(addr);
+        tick(dut);
+        dut.ren = 0;
+        for (int i = 1; i < kReadLatency; i++) {
+            tick(dut);
+        }
+        INFO("mask " << lanes);
+        REQUIRE(dut.rdata_q == merge(kBackground, 0xF0E0D0C0u, lanes));
+    }
+}
+
+TEST_CASE("PrimRamSdpBe: a masked write disturbs no neighbouring address",
+          "[rtl][prim]") {
+    Vprim_ram_sdp_be dut;
+    idle(dut);
+    uint32_t rng = seed() ^ 0x0BADC0DEu;
+    // Seed three adjacent locations, then hammer the middle one with masked
+    // writes: the byte enables select LANES, never addresses, so a wrapper
+    // whose mask leaked into the address decode is caught here and not by the
+    // whole-array model (which would report the neighbour as merely stale).
+    const uint32_t below = next_rand(rng);
+    const uint32_t above = next_rand(rng);
+    uint32_t middle = next_rand(rng);
+    write_at(dut, 199, below, kAllLanes);
+    write_at(dut, 200, middle, kAllLanes);
+    write_at(dut, 201, above, kAllLanes);
+
+    for (int i = 0; i < 64; i++) {
+        const uint32_t data = next_rand(rng);
+        const uint32_t lanes = next_rand(rng) & kAllLanes;
+        write_at(dut, 200, data, lanes);
+        middle = merge(middle, data, lanes);
+    }
+    REQUIRE(read_at(dut, 199) == below);
+    REQUIRE(read_at(dut, 200) == middle);
+    REQUIRE(read_at(dut, 201) == above);
+}
+
 TEST_CASE("PrimRamSdpBe: back-to-back streaming reads pipeline correctly",
           "[rtl][prim]") {
     Vprim_ram_sdp_be dut;

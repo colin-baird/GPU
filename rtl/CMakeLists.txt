@@ -88,13 +88,14 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME mem_bus_wrapper TOP mem_bus_wrapper FLIST mem_bus_wrapper.f)
     add_rtl_unit(NAME lsu_mem_if TOP lsu_mem_if FLIST lsu_mem_if.f)
     add_rtl_unit(NAME lsu_mem_cluster TOP lsu_mem_cluster FLIST lsu_mem_cluster.f)
-    add_rtl_unit(NAME line_port_net TOP line_port_net FLIST line_port_net.f)
+    add_rtl_unit(NAME l1_bank_array TOP l1_bank_array FLIST l1_bank_array.f)
+    add_rtl_unit(NAME l1_data_array TOP l1_data_array FLIST l1_data_array.f)
     # The one-beat degenerate form (BEAT_LANES = LANES) is the sim's regression
     # anchor config and takes a different elaboration path -- a single-entry
     # beat one-hot and a zero-width replication in its increment constant -- so
     # it must stay lint-clean on its own.
-    add_rtl_unit(NAME line_port_net_one_beat TOP line_port_net
-                 FLIST line_port_net.f VFLAGS -GBEAT_LANES=32)
+    add_rtl_unit(NAME l1_data_array_one_beat TOP l1_data_array
+                 FLIST l1_data_array.f VFLAGS -GBEAT_LANES=32)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -118,8 +119,8 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_tensor_smem_cluster
                  TOP synth_probe_tensor_smem_cluster
                  FLIST synth_probe_tensor_smem_cluster.f)
-    add_rtl_unit(NAME synth_probe_line_port TOP synth_probe_line_port
-                 FLIST synth_probe_line_port.f)
+    add_rtl_unit(NAME synth_probe_l1_data_array TOP synth_probe_l1_data_array
+                 FLIST synth_probe_l1_data_array.f)
     add_rtl_unit(NAME synth_probe_mem_cluster TOP synth_probe_mem_cluster
                  FLIST synth_probe_mem_cluster.f)
 endif()
@@ -135,7 +136,8 @@ endif()
 if(BUILD_TESTS)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(_unit IN ITEMS tensor_cmd_fe tensor_stage tensor_seq tensor_drain)
+        foreach(_unit IN ITEMS tensor_cmd_fe tensor_stage tensor_seq tensor_drain
+                              mem_bus_wrapper lsu_mem_if)
             add_test(NAME rtl_mutant_drift_${_unit}
                      COMMAND ${Python3_EXECUTABLE}
                              ${CMAKE_CURRENT_SOURCE_DIR}/tb/mutant_drift_guard.py
@@ -954,21 +956,11 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             add_test(NAME rtl_tb_tensor_smem_cluster_x${xmode} COMMAND ${_tb})
         endforeach()
 
-        # line_port_net: SMOKE coverage only (rtl/CLAUDE.md's settle-first
-        # test-authoring rule) -- the unit is in its exploration window
-        # pending the P15 fit, so this is the mechanical smoke gate rather
-        # than a directed L1 suite: a randomized sweep of gather/scatter
-        # operations against a self-contained C++ reference model (never the
-        # DUT), plus the timing shape the module header states explicitly
-        # (grant, BEATS + 1 latency, one-operation-per-BEATS throughput,
-        # busy refusal). The adversarial ladder -- SVA, mutation gates,
-        # lockstep against the sim's line-port model -- is authored once the
-        # unit's shape settles. Both X modes (rule 5).
-        # mem_bus_wrapper: SMOKE coverage only (rtl/CLAUDE.md's settle-first
-        # test-authoring rule) -- the unit has no sim counterpart, so its
-        # reference is the spec 5.6.1 contract via the TB's Avalon slave
-        # model (waitrequest storms, in-order returns with latency and
-        # inter-beat gaps, hold-while-stalled and read/write-exclusion
+        # mem_bus_wrapper: the bring-up smoke sweep, kept beside the directed
+        # suite below as the streams-level check -- the unit has no sim
+        # counterpart, so its reference is the spec 5.6.1 contract via the TB's
+        # Avalon slave model (waitrequest storms, in-order returns with latency
+        # and inter-beat gaps, hold-while-stalled and read/write-exclusion
         # monitors).
         rtl_read_filelist(MEM_BUS_WRAPPER_FILES mem_bus_wrapper.f)
         foreach(xmode IN ITEMS 0 unique)
@@ -986,15 +978,104 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             add_test(NAME rtl_tb_mem_bus_wrapper_x${xmode} COMMAND ${_tb})
         endforeach()
 
-        # lsu_mem_if: SMOKE coverage only (rtl/CLAUDE.md's settle-first
-        # test-authoring rule) -- the DUT is the COMPOSED lsu_mem_cluster
+        # The directed L1 suite for the same unit, now that its shape is
+        # settled (timing closed, P17 harvested, the D1/D2/D3 disposition
+        # taken): the cycle relations the smoke sweep only checked as streams
+        # -- the stall/command equality, the ack one cycle after the final
+        # accepted beat, the response one cycle after the FOURTH readdatavalid
+        # beat, the pending queue at its depth-12 boundary. Its bound SVA and
+        # the pending queue's own checker ride along; both X modes (rule 5).
+        set(MBW_SVA
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/mem_bus_wrapper_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/mem_bus_wrapper_bind.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_bind.sv)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_mem_bus_wrapper_directed_x${xmode})
+            add_executable(${_tb}
+                           tb/mem_bus_wrapper/tb_mem_bus_wrapper_directed.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_bus_wrapper)
+            verilate(${_tb}
+                     SOURCES ${MEM_BUS_WRAPPER_FILES} ${MBW_SVA}
+                     TOP_MODULE mem_bus_wrapper
+                     PREFIX Vmem_bus_wrapper
+                     VERILATOR_ARGS -Wall --assert
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_mem_bus_wrapper_directed_x${xmode}
+                     COMMAND ${_tb})
+        endforeach()
+
+        # The L1 mutation gate, as for the tensor units: each arm builds a
+        # deliberately broken copy against the SAME directed scenarios and
+        # requires the named one to FAIL. No SVA is bound in -- the question is
+        # whether the scenario catches the defect, and a bound property
+        # aborting first would not answer it.
+        set(MEM_BUS_WRAPPER_MUT_FILES ${MEM_BUS_WRAPPER_FILES})
+        list(REMOVE_ITEM MEM_BUS_WRAPPER_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/core/mem_bus_wrapper.sv)
+        list(APPEND MEM_BUS_WRAPPER_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_bus_wrapper/mutants/mem_bus_wrapper_mut.sv)
+        set(MBW_MUTATIONS STALL_WRITE_ONLY ACK_AT_FIRST_BEAT RESP_EVERY_BEAT
+                          RESP_LEAD_ONE ID_AT_ISSUE ADDR_LIVE BEAT_STATIC)
+        set(MBW_MUT_SCENARIOS
+            "MemBusWrapper: req_stall is the engine presenting a command (mutant)"
+            "MemBusWrapper: the write ack lands the cycle after the final beat (mutant)"
+            "MemBusWrapper: the read response lands the cycle after the fourth beat (mutant)"
+            "MemBusWrapper: response timing counts beats rather than cycles (mutant)"
+            "MemBusWrapper: twelve reads outstanding return in issue order (mutant)"
+            "MemBusWrapper: the write ack lands the cycle after the final beat (mutant)"
+            "MemBusWrapper: a refused write beat is held rather than lost (mutant)")
+        list(LENGTH MBW_MUTATIONS _mbw_mut_n)
+        math(EXPR _mbw_mut_last "${_mbw_mut_n} - 1")
+        foreach(_i RANGE ${_mbw_mut_last})
+            list(GET MBW_MUTATIONS ${_i} _mut)
+            list(GET MBW_MUT_SCENARIOS ${_i} _scenario)
+            string(TOLOWER ${_mut} _mut_lc)
+            set(_tb tb_rtl_mem_bus_wrapper_mut_${_mut_lc})
+            add_executable(${_tb} tb/mem_bus_wrapper/tb_mem_bus_wrapper_mutant.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_bus_wrapper)
+            verilate(${_tb}
+                     SOURCES ${MEM_BUS_WRAPPER_MUT_FILES}
+                     TOP_MODULE mem_bus_wrapper_mut
+                     PREFIX Vmem_bus_wrapper_mut
+                     VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_${_mut})
+            add_test(NAME rtl_tb_mem_bus_wrapper_mutate_${_mut_lc}
+                     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
+                             $<TARGET_FILE:${_tb}> ${_scenario})
+        endforeach()
+
+        # The mutants' baseline: the same copy with NO mutation define, which is
+        # behaviorally the unit. It must PASS the same scenarios -- otherwise a
+        # mutation arm's failure could be copy drift rather than the defect the
+        # arm exists to inject, and every expect-fail above would be vacuous.
+        add_executable(tb_rtl_mem_bus_wrapper_mut_baseline
+                       tb/mem_bus_wrapper/tb_mem_bus_wrapper_mutant.cpp)
+        target_link_libraries(tb_rtl_mem_bus_wrapper_mut_baseline
+                              PRIVATE catch_main)
+        target_include_directories(tb_rtl_mem_bus_wrapper_mut_baseline PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_bus_wrapper)
+        verilate(tb_rtl_mem_bus_wrapper_mut_baseline
+                 SOURCES ${MEM_BUS_WRAPPER_MUT_FILES}
+                 TOP_MODULE mem_bus_wrapper_mut
+                 PREFIX Vmem_bus_wrapper_mut
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS})
+        add_test(NAME rtl_tb_mem_bus_wrapper_mutant_baseline
+                 COMMAND tb_rtl_mem_bus_wrapper_mut_baseline)
+
+        # lsu_mem_if: the bring-up smoke sweep, kept beside the directed suite
+        # below -- the DUT is the COMPOSED lsu_mem_cluster
         # (transport + bus wrapper), because the transport's client face only
         # means anything against a real bus: the response/ack pairing and the
         # read-over-write arbitration are claims about what the Avalon face does
         # in response to what the client face was told. Shares the tb/mem_common/
-        # Avalon slave model with the wrapper's own TB. The directed L1 suite,
-        # SVA and the L3 lockstep against FixedLatencyMemory -- which this
-        # boundary exists to make possible -- follow at settle.
+        # Avalon slave model with the wrapper's own TB.
         rtl_read_filelist(LSU_MEM_CLUSTER_FILES lsu_mem_cluster.f)
         foreach(xmode IN ITEMS 0 unique)
             set(_tb tb_rtl_lsu_mem_if_x${xmode})
@@ -1011,18 +1092,140 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             add_test(NAME rtl_tb_lsu_mem_if_x${xmode} COMMAND ${_tb})
         endforeach()
 
-        rtl_read_filelist(LINE_PORT_NET_FILES line_port_net.f)
+        # The directed L1 suite for the settled transport: the claims the smoke
+        # sweep only checked as streams -- twelve reads staged on consecutive
+        # cycles all taken (the read slot has no backward wire), wr_req_stall as
+        # the write queue's exact capacity and period, read-over-write with two
+        # contenders in ONE cycle, no preemption of a burst in flight, and the
+        # single-presentation fill channel against a metadata head left
+        # standing. Both SVA checkers are bound in (the transport's and the bus
+        # wrapper's) along with the fifo_reg checker their queues share; both X
+        # modes (rule 5).
+        set(LSU_SVA
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/lsu_mem_if_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/lsu_mem_if_bind.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/mem_bus_wrapper_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/mem_bus_wrapper_bind.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_sva.sv
+            ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_bind.sv)
         foreach(xmode IN ITEMS 0 unique)
-            set(_tb tb_rtl_line_port_net_x${xmode})
-            add_executable(${_tb} tb/line_port_net/tb_line_port_net.cpp)
+            set(_tb tb_rtl_lsu_mem_if_directed_x${xmode})
+            add_executable(${_tb} tb/lsu_mem_if/tb_lsu_mem_if_directed.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/lsu_mem_if)
+            verilate(${_tb}
+                     SOURCES ${LSU_MEM_CLUSTER_FILES} ${LSU_SVA}
+                     TOP_MODULE lsu_mem_cluster
+                     PREFIX Vlsu_mem_cluster
+                     VERILATOR_ARGS -Wall --assert
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_lsu_mem_if_directed_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # The L1 mutation gate for the transport. The DUT stays the composition
+        # -- the client face is only meaningful against a real bus -- so the
+        # mutant build swaps in a TB-only composition node
+        # (tb/lsu_mem_if/mutants/lsu_mem_cluster_mut.sv) whose one `ifdef
+        # selects the mutant transport under the REAL bus wrapper. Every mutant
+        # build defines MUT_TRANSPORT; the baseline sets no mutation on top of
+        # it and must pass.
+        set(LSU_MUT_FILES ${LSU_MEM_CLUSTER_FILES})
+        list(REMOVE_ITEM LSU_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/core/lsu_mem_cluster.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/core/lsu_mem_if.sv)
+        list(APPEND LSU_MUT_FILES
+             ${CMAKE_CURRENT_SOURCE_DIR}/tb/lsu_mem_if/mutants/lsu_mem_if_mut.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/tb/lsu_mem_if/mutants/lsu_mem_cluster_mut.sv)
+        set(LSU_MUTATIONS WRITES_OVER_READS PREEMPT_IN_FLIGHT
+                          WR_PUSH_IGNORES_STALL META_ADDR_LIVE ACK_ADDR_LIVE
+                          SLOT_STAGED_LOW FILL_STICKY)
+        set(LSU_MUT_SCENARIOS
+            "LsuMemIf: a read staged with a write wins the command channel (mutant)"
+            "LsuMemIf: a read never preempts a burst in flight (mutant)"
+            "LsuMemIf: wr_req_stall is the write queue at capacity (mutant)"
+            "LsuMemIf: twelve reads staged on consecutive cycles are all taken (mutant)"
+            "LsuMemIf: wr_req_stall is the write queue at capacity (mutant)"
+            "LsuMemIf: twelve reads staged on consecutive cycles are all taken (mutant)"
+            "LsuMemIf: fill data is presented once while metadata waits (mutant)")
+        list(LENGTH LSU_MUTATIONS _lsu_mut_n)
+        math(EXPR _lsu_mut_last "${_lsu_mut_n} - 1")
+        foreach(_i RANGE ${_lsu_mut_last})
+            list(GET LSU_MUTATIONS ${_i} _mut)
+            list(GET LSU_MUT_SCENARIOS ${_i} _scenario)
+            string(TOLOWER ${_mut} _mut_lc)
+            set(_tb tb_rtl_lsu_mem_if_mut_${_mut_lc})
+            add_executable(${_tb} tb/lsu_mem_if/tb_lsu_mem_if_mutant.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/lsu_mem_if)
+            verilate(${_tb}
+                     SOURCES ${LSU_MUT_FILES}
+                     TOP_MODULE lsu_mem_cluster_mut
+                     PREFIX Vlsu_mem_cluster_mut
+                     VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS}
+                                    -DMUT_TRANSPORT -DMUT_${_mut})
+            add_test(NAME rtl_tb_lsu_mem_if_mutate_${_mut_lc}
+                     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
+                             $<TARGET_FILE:${_tb}> ${_scenario})
+        endforeach()
+
+        # The mutants' baseline: the same copies with no mutation define, which
+        # is behaviorally the unit -- so a mutation arm's failure is the defect
+        # it injects rather than copy drift.
+        add_executable(tb_rtl_lsu_mem_if_mut_baseline
+                       tb/lsu_mem_if/tb_lsu_mem_if_mutant.cpp)
+        target_link_libraries(tb_rtl_lsu_mem_if_mut_baseline PRIVATE catch_main)
+        target_include_directories(tb_rtl_lsu_mem_if_mut_baseline PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/lsu_mem_if)
+        verilate(tb_rtl_lsu_mem_if_mut_baseline
+                 SOURCES ${LSU_MUT_FILES}
+                 TOP_MODULE lsu_mem_cluster_mut
+                 PREFIX Vlsu_mem_cluster_mut
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_TRANSPORT)
+        add_test(NAME rtl_tb_lsu_mem_if_mutant_baseline
+                 COMMAND tb_rtl_lsu_mem_if_mut_baseline)
+
+        # The composition node's own drift guard: the mutant cluster must stay
+        # rtl/core/lsu_mem_cluster.sv outside its one transport selector.
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME rtl_mutant_drift_lsu_mem_cluster
+                     COMMAND ${Python3_EXECUTABLE}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/tb/mutant_drift_guard.py
+                             --unit lsu_mem_cluster
+                             --core ${CMAKE_CURRENT_SOURCE_DIR}/core/lsu_mem_cluster.sv
+                             --mutant ${CMAKE_CURRENT_SOURCE_DIR}/tb/lsu_mem_if/mutants/lsu_mem_cluster_mut.sv)
+        endif()
+
+        # l1_data_array: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the unit is in its exploration window pending
+        # the P18 fit, so this is the mechanical smoke gate rather than a
+        # directed L1 suite: a randomized sweep of all four operations
+        # (gather / store / fill / line read) against a self-contained C++
+        # reference model that carries its own copy of the array (never the
+        # DUT), plus the timing shape the module header states explicitly
+        # (grant, BEATS + 1 latency, one-operation-per-BEATS throughput, busy
+        # refusal, the store -> non-store write turnaround that keeps the
+        # array's read and write ports mutually exclusive). The adversarial
+        # ladder -- SVA, mutation gates, lockstep against the sim's line-port
+        # model -- is authored once the unit's shape settles. Both X modes
+        # (rule 5): the storage wrapper's power-up `initial` block is what makes
+        # them agree.
+        rtl_read_filelist(L1_DATA_ARRAY_FILES l1_data_array.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_l1_data_array_x${xmode})
+            add_executable(${_tb} tb/l1_data_array/tb_l1_data_array.cpp)
             target_link_libraries(${_tb} PRIVATE catch_main)
             verilate(${_tb}
-                     SOURCES ${LINE_PORT_NET_FILES}
-                     TOP_MODULE line_port_net
-                     PREFIX Vline_port_net
+                     SOURCES ${L1_DATA_ARRAY_FILES}
+                     TOP_MODULE l1_data_array
+                     PREFIX Vl1_data_array
                      VERILATOR_ARGS -Wall
                                     --x-assign ${xmode} --x-initial ${xmode})
-            add_test(NAME rtl_tb_line_port_net_x${xmode} COMMAND ${_tb})
+            add_test(NAME rtl_tb_l1_data_array_x${xmode} COMMAND ${_tb})
         endforeach()
 
     endif()

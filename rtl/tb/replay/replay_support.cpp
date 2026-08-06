@@ -153,9 +153,10 @@ Mutation parse_mutation(const std::string& value) {
     if (value == "none") return Mutation::NONE;
     if (value == "operand-bit") return Mutation::OPERAND_BIT;
     if (value == "beat-shift") return Mutation::BEAT_SHIFT;
+    if (value == "write-swap") return Mutation::WRITE_SWAP;
     throw std::invalid_argument(
         "unknown --mutate id '" + value +
-        "' (want none, operand-bit, or beat-shift)");
+        "' (want none, operand-bit, beat-shift, or write-swap)");
 }
 
 } // namespace
@@ -169,7 +170,8 @@ ReplayOptions parse_replay_options(int argc, char** argv,
             std::cerr << program_description << "\n"
                       << "Usage: " << argv[0] << " --trace=<path>"
                       << " [--seed=<n>] [--max-records=<n>]"
-                      << " [--mutate=<none|operand-bit|beat-shift>]\n";
+                      << " [--mutate=<none|operand-bit|beat-shift|write-swap>]"
+                      << "\n";
             std::exit(0);
         } else if (arg.rfind("--trace=", 0) == 0) {
             options.trace_path = arg.substr(8);
