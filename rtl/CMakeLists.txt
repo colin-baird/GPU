@@ -96,6 +96,7 @@ if(BUILD_TESTS)
     # it must stay lint-clean on its own.
     add_rtl_unit(NAME l1_data_array_one_beat TOP l1_data_array
                  FLIST l1_data_array.f VFLAGS -GBEAT_LANES=32)
+    add_rtl_unit(NAME l1_tag_array TOP l1_tag_array FLIST l1_tag_array.f)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -121,6 +122,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_tensor_smem_cluster.f)
     add_rtl_unit(NAME synth_probe_l1_data_array TOP synth_probe_l1_data_array
                  FLIST synth_probe_l1_data_array.f)
+    add_rtl_unit(NAME synth_probe_l1_tag_array TOP synth_probe_l1_tag_array
+                 FLIST synth_probe_l1_tag_array.f)
     add_rtl_unit(NAME synth_probe_mem_cluster TOP synth_probe_mem_cluster
                  FLIST synth_probe_mem_cluster.f)
 endif()
@@ -1246,6 +1249,38 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_l1_data_array_one_beat_x${xmode}
                      COMMAND ${_tb_ob})
+        endforeach()
+
+        # l1_tag_array: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the unit is in its exploration window
+        # pending the P19 fit, so this is the mechanical smoke gate rather
+        # than a directed L1 suite: a randomized lookup/install sweep against
+        # a self-contained C++ reference model that carries its own tag and
+        # valid arrays (never the DUT), plus the schedule the module header
+        # states explicitly (a verdict exactly two cycles after an accepted
+        # lookup's presentation cycle, one per cycle in order, one-cycle
+        # pulse) and the fill-priority refusal at EVERY cycle offset the
+        # pipeline has (-1: the install is visible to the very next lookup;
+        # 0: refused and retried against committed post-fill tags; +1/+2: an
+        # in-flight lookup keeps its pre-install verdict), the different-set
+        # concurrency the wrapper's independent ports allow, and reset
+        # invalidation with the stored tags surviving. The adversarial ladder
+        # -- SVA, mutation gates, lockstep against the sim's `L1Cache` tag
+        # state -- is authored once the unit's shape settles. Both X modes
+        # (rule 5): the storage wrapper's power-up `initial` block is what
+        # makes them agree.
+        rtl_read_filelist(L1_TAG_ARRAY_FILES l1_tag_array.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_tag tb_rtl_l1_tag_array_x${xmode})
+            add_executable(${_tb_tag} tb/l1_tag_array/tb_l1_tag_array.cpp)
+            target_link_libraries(${_tb_tag} PRIVATE catch_main)
+            verilate(${_tb_tag}
+                     SOURCES ${L1_TAG_ARRAY_FILES}
+                     TOP_MODULE l1_tag_array
+                     PREFIX Vl1_tag_array
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_l1_tag_array_x${xmode} COMMAND ${_tb_tag})
         endforeach()
 
     endif()
