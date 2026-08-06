@@ -990,7 +990,7 @@ Each MSHR entry tracks one outstanding cache line fetch from external memory (fo
 | `next_in_chain`   | log2(num_mshrs)+1    | Index of next dependent MSHR, or INVALID                                |
 | `is_secondary`    | 1                    | 0 = primary (owns external fetch), 1 = secondary (inherits primary's fetch) |
 
-> *Simulator note.* The timing model is **data-free** (see §5.4 — the simulator carries no cache-line payloads). For RTL purposes the MSHR also needs `byte_offsets[32]`, `store_data[32]`, and `store_byte_en[32]` to merge per-lane store data into the installed line before write-through. The performance simulator skips those because functional store data lives in `FlatMemory` and per-lane store reads are replayed from the trace, so the timing model only tracks the line address. The C++ `MSHREntry` instead carries `mem_addresses[32]`, `mem_size[32]`, `store_data[32]`, `results[32]`, `dest_reg`, `pc`, `raw_instruction`, and `issue_cycle` — these are simulator-only bookkeeping for trace/writeback metadata and the timing-model fill path. In the C++ model `next_in_chain` is a full `uint32_t` with an `INVALID_MSHR = 0xFFFFFFFF` sentinel, rather than the `log2(num_mshrs)+1`-bit field in the table above (the RTL may narrow it).
+> *Simulator note.* The timing model is **data-free** (see §5.4 — the simulator carries no cache-line payloads). For RTL purposes the MSHR also needs `byte_offsets[32]`, `store_data[32]`, and `store_byte_en[32]` to merge per-lane store data into the installed line before write-through. The performance simulator skips those because functional store data lives in `FlatMemory` and per-lane store reads are replayed from the trace, so the timing model only tracks the line address. The C++ `MSHREntry` instead carries `mem_addresses[32]`, `mem_size[32]`, `store_data[32]`, `results[32]`, `dest_reg`, `pc`, `raw_instruction`, and `issue_cycle` — these are simulator-only bookkeeping for trace/writeback metadata and the timing-model fill path. In the C++ model `next_in_chain` is a full `uint32_t` with an `INVALID_MSHR = 0xFFFFFFFF` sentinel, rather than the `log2(num_mshrs)+1`-bit field in the table above. The RTL (`rtl/core/l1_mshr.sv`) stores it as {successor-valid bit, successor **one-hot**}: the same width at the default entry count, and the form that makes both chain scans pure bitwise — no sentinel comparison and no index equality. The RTL entry also carries an opaque, parameter-width **request-metadata** field standing for the per-request payload above (lane mask, byte offsets, size/signedness, store data, destination tag), which the MSHR file stores and returns untouched; its layout belongs to the cache controller, not to the file.
 
 `lane_mask` reflects the lanes that the coalescer's leader election grouped onto this line: all 32 bits for a fully-coalesced access, a subset for a partial group, and exactly one bit for a scattered lane that grouped no peers.
 
@@ -1003,6 +1003,30 @@ Each MSHR entry tracks one outstanding cache line fetch from external memory (fo
 **Chain ordering:** Entries within a chain are ordered by allocation time. Because the LD/ST coalescing unit emits operations from a single warp in program order and the cache accepts one request per cycle, allocation order equals program order within a warp. Cross-warp entries on the same chain have no inter-warp ordering requirement; their relative order is determined by allocation order and is observationally consistent.
 
 **Chain representation:** Each MSHR entry carries `next_in_chain` (MSHR index or `INVALID`) and `is_secondary` (1 bit).
+
+> *RTL note — the chain head is derived, and what discharges the registered-file invariant.* The "promote
+> `next_in_chain` to the new chain head" of the wake path below is not a stored pointer in RTL: a secondary
+> heads its chain exactly when **no valid entry points at it**, which the hardware evaluates as
+> `num_mshrs` × `num_mshrs` bits of AND-OR over the successor one-hots — the same derivation the C++ model's
+> head-detection scan performs, and deliberately not a second copy of the chain's shape that could disagree
+> with the links. The RTL offers the controller ONE drain candidate, the lowest-index chain head, where the
+> model screens candidates against the tag array and moves to the next on a failure; the two are equivalent
+> because that screen cannot fail for a chain head — a secondary becomes the head only when its predecessor
+> is freed, which happens either at the primary's install (which installs the tag and sets the chain pin) or
+> at an earlier secondary's drain (which leaves the pin set unless it was the last), and a pinned set cannot
+> be evicted from under it.
+>
+> The registered-file invariant above ("no command reaches `find_chain_tail` in a cycle a primary for its
+> set is freed") is an **input contract** on the RTL MSHR file, and it needs *both* of its halves stated,
+> because the file is also where secondaries are freed. First: a primary is freed on the cycle its fill
+> installs, and §5.3's same-cycle fill/lookup retry refuses any command presented on a cycle an install
+> targets its set — same line implies same set, so the refusal is strictly stronger than the invariant
+> needs. Second: a **secondary** is freed by a drain, and a drain only ever runs on a line that is already
+> RESIDENT, so a command to that line hits and never reaches the miss path at all. Together they give the
+> stronger property the RTL relies on: **an allocation and a release never name the same line on one cycle.**
+> Suppressing the tail match on an entry being released is therefore not implemented — it would make an
+> unreachable state reachable with different behavior (a redundant external fetch of a line that is
+> installing right now) rather than closing a real hole.
 
 **Implementation note (Phase 1):** Same-line detection is a linear scan over the MSHR file on every miss. At the default MSHR count (4) this is trivial. If the MSHR count grows (Phase 2 candidate: 16+), revisit with a per-set head pointer or per-line CAM.
 
@@ -1035,6 +1059,25 @@ Each MSHR entry tracks one outstanding cache line fetch from external memory (fo
 
 A miss that would install a different tag into a pinned set (either reason) stalls with the `LINE_PINNED` stall reason until the pin clears; a fill that would evict a pinned line is deferred (§5.3.3). The two reasons have independent lifecycles — a chain pin can hand off to a write-ack pin on the same line (a store-miss fill both starts a chain and queues a write-through), so the set stays continuously pinned across the handoff.
 
+> *RTL note — the pins are one set-indexed ledger, queried on the tag array's schedule.* Although the chain
+> pin is described above as a tag-entry bit, in RTL it is **not** part of `l1_tag_array`: both reasons are
+> per-set state over all sets, updated on cycles that have nothing to do with a tag lookup and read by
+> nothing that a tag lookup reads, so they live together in `rtl/core/l1_pin_file.sv` — a chain-pin vector,
+> a per-set outstanding-write count, and the global cap. The ledger is fabric, not block RAM, for three
+> independent reasons: it must clear in one cycle (block RAM has no reset), one cycle can carry an enqueue
+> for one set and a write ack for another (two independent read-modify-writes), and the query ports read it
+> in the same cycle as both.
+>
+> There are **two query ports**, because the miss path (this paragraph) and the fill-defer path (§5.3.3)
+> consult the ledger for different sets on the same cycle and must not serialize — sharing one port would
+> make a deferred fill wait on a command lookup, in exactly the family of cycles §5.3.3's deadlock argument
+> is about. Both publish on the same schedule as `l1_tag_array`'s verdict for the same presentation cycle,
+> because the stall condition is a conjunction of the two ("the set is valid AND holds a different tag AND
+> is pinned") and all three terms must meet on one cycle; both resolve against the state at the start of the
+> presentation cycle, so a pin set, cleared, enqueued or acked on cycle N is visible to queries presented at
+> N+1 and later — the same rule as a tag install. The chain term is published beside the effective pin so
+> the stall can be attributed the way the counters do (chain-pin before write-ack-pin).
+
 #### 5.3.2 Write Buffer
 
 A FIFO buffer between the L1 cache and the external memory interface, absorbing write-through traffic so stores don't stall the pipeline waiting for external memory.
@@ -1054,6 +1097,15 @@ A FIFO buffer between the L1 cache and the external memory interface, absorbing 
 > *RTL note — the write buffer is the transport's write queue.* In RTL these are **one physical structure**, not two: the SM-side external-memory transport's write queue (`lsu_pkg::WRITE_Q_DEPTH`, which restates `write_buffer_depth`, inside `lsu_mem_if`) is the write buffer. The cache stages a composed write-through line directly into the transport's registered write slot, and `WRITE_BUFFER_FULL` is that transport's combinational `wr_req_stall` read the same cycle the cache would stage — the §5.3.3 backward edge, not a second occupancy counter. What stays cache-side is everything the transport has no concept of: the single-enqueue-port arbitration among {store hit, store-miss fill, store-secondary drain}, the write-ack pins (§5.3.1), and the `max_outstanding_writes` accounting, all driven by the transport's separate registered write-ack channel.
 
 **Write-through pinning and the outstanding-write cap:** Queuing a write-through pins its cache set (the write-ack pin, §5.3.1) from enqueue until the external **write ack** for that store is received — i.e. until the store is durable in external memory. A line cannot be evicted while a write to it is in flight, which closes the store→load memory-ordering hole described in §5.4. A write leaves the write buffer at *submit* time but stays *outstanding* (pinning its set) until its ack, so the depth of the write buffer does not bound the number of outstanding writes. A parameterized global ceiling, **`max_outstanding_writes`**, caps the number of enqueued-but-unacked write-throughs across all sets, enforced as enqueue backpressure: a write-through that would exceed the cap is refused and the requesting store / fill / secondary retries (reusing the `WRITE_BUFFER_FULL` stall reason). `max_outstanding_writes` must be ≥ 1 and should be ≥ `write_buffer_depth` (otherwise part of the write buffer is structurally unreachable); the default is sized well above both `write_buffer_depth` and the external-memory latency window so it does not bottleneck store throughput.
+
+> *RTL note — the per-set counter's width, and why overflow cannot happen.* Every outstanding write belongs
+> to exactly one set, so a per-set count can reach `max_outstanding_writes` and no more: the counter is
+> `ceil(log2(max_outstanding_writes + 1))` bits, exact rather than conservative. Overflow is prevented by the
+> **global** counter, which refuses the enqueue first — the per-set width is a consequence of that argument,
+> not an independent guard, and no per-set cap is defined or implemented. Underflow is likewise structural:
+> every ack retires a write-through that was enqueued for that set, paired with its line address in issue
+> order by the external-memory transport.
+
 
 #### 5.3.3 Memory-Path Cross-Stage Discipline
 

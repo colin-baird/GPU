@@ -97,6 +97,18 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME l1_data_array_one_beat TOP l1_data_array
                  FLIST l1_data_array.f VFLAGS -GBEAT_LANES=32)
     add_rtl_unit(NAME l1_tag_array TOP l1_tag_array FLIST l1_tag_array.f)
+    add_rtl_unit(NAME l1_mshr TOP l1_mshr FLIST l1_mshr.f)
+    # A wider file takes a different elaboration path -- a 3-bit index, a
+    # NUM_MSHRS-wide successor one-hot and a wider transport id field -- so the
+    # generic form must stay lint-clean on its own.
+    add_rtl_unit(NAME l1_mshr_eight TOP l1_mshr FLIST l1_mshr.f
+                 VFLAGS -GNUM_MSHRS=8)
+    add_rtl_unit(NAME l1_pin_file TOP l1_pin_file FLIST l1_pin_file.f)
+    # A narrower cap shrinks the per-set counter to a width where the
+    # replication-concat increment constant is degenerate, and a smaller set
+    # count changes the decoder/mux geometry; both must stay lint-clean.
+    add_rtl_unit(NAME l1_pin_file_small TOP l1_pin_file FLIST l1_pin_file.f
+                 VFLAGS -GLINES=64 -GMAX_OUTSTANDING_WRITES=4)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -124,6 +136,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_l1_data_array.f)
     add_rtl_unit(NAME synth_probe_l1_tag_array TOP synth_probe_l1_tag_array
                  FLIST synth_probe_l1_tag_array.f)
+    add_rtl_unit(NAME synth_probe_l1_mshr TOP synth_probe_l1_mshr
+                 FLIST synth_probe_l1_mshr.f)
     add_rtl_unit(NAME synth_probe_mem_cluster TOP synth_probe_mem_cluster
                  FLIST synth_probe_mem_cluster.f)
 endif()
@@ -1281,6 +1295,59 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_l1_tag_array_x${xmode} COMMAND ${_tb_tag})
+        endforeach()
+
+        # l1_mshr / l1_pin_file: SMOKE coverage only (rtl/CLAUDE.md's
+        # settle-first test-authoring rule) -- both units are in their
+        # exploration window pending the P20 fit, so these are the mechanical
+        # smoke gates rather than directed L1 suites. Each is a randomized
+        # command sweep against a self-contained C++ reference model that
+        # carries its own copy of the state (never the DUT), plus directed
+        # cases for the contracts the module headers state explicitly:
+        #   l1_mshr -- the allocate / merge / chain / fill / release
+        #     lifecycles, the registered-file rule at its tightest point (a
+        #     slot freed this cycle is not reusable this cycle, so a miss
+        #     arriving as the file becomes non-full stalls one extra cycle),
+        #     the id-indexed fill capture INCLUDING a capture the controller
+        #     ignores for many cycles, the copy-engine id range passing by
+        #     untouched, the chain-head promotion one entry per cycle, and full
+        #     occupancy with merges landing into the last slot.
+        #   l1_pin_file -- both pin lifecycles, the store-miss HANDOFF
+        #     continuity (a chain pin clearing under a live write-ack count and
+        #     the reverse, asserted on every cycle of the window), the global
+        #     cap's enqueue backpressure, the same-set enqueue/ack
+        #     cancellation, the two query ports' independence, and the
+        #     unconditional ack drain -- which the shared checker asserts on
+        #     EVERY cycle of EVERY scenario, including under a saturated cap.
+        # The adversarial ladder -- SVA, mutation gates, lockstep against the
+        # sim's MSHRFile and outstanding-write vectors -- is authored once the
+        # units settle. Both X modes (rule 5): every payload register in these
+        # units is no-reset state qualified by a valid bit, and the references
+        # track the qualifier rather than assuming zeros.
+        rtl_read_filelist(L1_MSHR_FILES l1_mshr.f)
+        rtl_read_filelist(L1_PIN_FILE_FILES l1_pin_file.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_mshr tb_rtl_l1_mshr_x${xmode})
+            add_executable(${_tb_mshr} tb/l1_mshr/tb_l1_mshr.cpp)
+            target_link_libraries(${_tb_mshr} PRIVATE catch_main)
+            verilate(${_tb_mshr}
+                     SOURCES ${L1_MSHR_FILES}
+                     TOP_MODULE l1_mshr
+                     PREFIX Vl1_mshr
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_l1_mshr_x${xmode} COMMAND ${_tb_mshr})
+
+            set(_tb_pin tb_rtl_l1_pin_file_x${xmode})
+            add_executable(${_tb_pin} tb/l1_pin_file/tb_l1_pin_file.cpp)
+            target_link_libraries(${_tb_pin} PRIVATE catch_main)
+            verilate(${_tb_pin}
+                     SOURCES ${L1_PIN_FILE_FILES}
+                     TOP_MODULE l1_pin_file
+                     PREFIX Vl1_pin_file
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_l1_pin_file_x${xmode} COMMAND ${_tb_pin})
         endforeach()
 
     endif()

@@ -326,6 +326,9 @@ Quartus Analysis & Elaboration on the remote worker remains the tier-2
 check for the synthesis frontend. Findings to date: statement-position
 attributes, **all import forms** (see § Imports), bare genvar for-loops
 (**Quartus Lite requires explicit `generate`/`endgenerate` regions**),
+**inline genvar declarations in the loop header** (`for (genvar i = …)` —
+Quartus Lite error 10170 treats `genvar` there as a misplaced keyword;
+declare `genvar i;` before the `generate` region, P20 finding),
 and apostrophe casts (`N'(…)`, `signed'(…)` — use `$signed()`/`$unsigned()`
 and replication-concat sign-extension instead) are out, as is a
 **package-to-package reference** (`pkg::name` inside another package's body
