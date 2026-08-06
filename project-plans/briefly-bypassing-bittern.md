@@ -305,6 +305,13 @@ cycles), so it pays the lost-hit-rate cost with nothing to offset it.
 
 ## Recommendation: **adopt with caveats** — but do not close the RTL plan yet
 
+> Revised after measuring the warp-specialized matmul shapes and the real-mode
+> chain — see *Matmul execution shapes* below. On the shipping matmul the policy
+> is close to a wash (−0.28%) and the whole real chain is −1.05%; the −18…−23%
+> figures in the sweep are synthetic shapes whose output tiles are never
+> revisited. The caveats stand, and caveat 3 (write-buffer depth) is now the
+> highest-value follow-up rather than a nicety.
+
 The performance case is affirmative on the backend that represents the real
 target: −2.76% on the prefill flagship, −23% / −23% / −7% / −6% / −5% on the
 memory-bound kernels, one +1.37% regression, and the deletion of the write-ack
@@ -329,3 +336,119 @@ Three caveats gate adoption:
 
 The knob and instrumentation land committed and default-`true` regardless, per
 the plan.
+
+## Matmul execution shapes (the canonical sweep runs only the data-parallel one)
+
+`run_workload_benchmarks.sh` invokes `matmul_shared_cc_bench` with no flags, so
+the sweep's `matmul_shared_cc` entry is the **data-parallel** kernel; the
+warp-specialized shapes (`--wspec` = `matmul_gemm.c`, `--narrow` =
+`matmul_narrow.c`, `--mt16`) each need their own ELF and are not in it.
+Measured separately, DRAMSim3, command lines mirroring the CTest arms:
+
+| shape | write-allocate | write-around | delta | ext reads (a→b) | MSHR-stall cyc | write-buffer stall | copy-engine wait |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| data-parallel, w8 | 20,626 | 15,911 | **−22.86%** | 1,365→654 | 9,733→868 | 0→1,107 | 3,702→3,382 |
+| `--wspec` w8 (64×256×192) | 18,790 | 15,474 | **−17.65%** | 1,151→512 | 7,523→**0** | 0→546 | 2,949→2,764 |
+| `--wspec` w8 workload (64×1024×256) | 94,046 | 84,962 | **−9.66%** | 5,378→3,200 | 25,794→**0** | 0→2,763 | 21,302→19,259 |
+| `--narrow` w4 lm_head (16×2304×768) | 140,770 | 133,038 | **−5.49%** | 16,882→15,620 | 18,881→**0** | 0→770 | 108,878→106,859 |
+| `--mt16` w8 (32×256×192) | 16,275 | 13,170 | **−19.08%** | 1,208→786 | 7,019→812 | 0→874 | 4,700→5,136 |
+
+Same shapes on the fixed backend: −2.08% / −1.22% / −0.27% / −0.56% / −2.98%.
+
+**Why they move.** One number explains the whole column — avoided line fetches
+per store miss:
+
+| shape | store misses | ext-read drop | drop / store miss | write-allocate fetch as a share of all reads |
+|---|---:|---:|---:|---:|
+| data-parallel w8 | 735 | 711 | 0.97 | 52.1% |
+| `--wspec` w8 | 643 | 639 | 0.99 | 55.5% |
+| `--wspec` workload | 2,178 | 2,178 | **1.00** | 40.5% |
+| `--narrow` lm_head | 1,228 | 1,262 | 1.03 | **7.5%** |
+| `--mt16` w8 | 448 | 422 | 0.94 | 34.9% |
+
+1. **The GEMM output tile is store-only, so write-allocate's fetch is 100%
+   waste.** The ratio is 1.00 — every store miss cost exactly one whole 128-byte
+   line read that was then completely overwritten. In the synthetic shapes store
+   hits are 0.1–7% of all stores, i.e. an output line is essentially never
+   revisited, so the fetched line buys nothing before it is evicted.
+2. **The L1 hit rate barely moves, unlike the elementwise kernels.** `--wspec`
+   w8 goes 45→44 hits; the workload shape 373→375; `--narrow` lm_head *improves*
+   (838→880 hits, load misses 102→68). A good matmul keeps its working set in
+   SMEM via the copy engine, so the L1 has almost no reuse to lose (baseline hit
+   rate 5.5–13.9%) — and on the narrow shape write-around is a net locality
+   *gain*, because store-only output lines stop evicting live data from the
+   direct-mapped L1. The plan's headline risk simply does not apply here.
+3. **MSHR-full stalls go to exactly zero on all three warp-specialized shapes.**
+   With only 4 MSHRs, output-store misses were monopolizing the file against the
+   copy engine's weight streams and the epilog fleet's loads. Taking store misses
+   out of the MSHR file entirely removes `MSHR_FULL` as a constraint.
+4. **The second-order win is the tensor feeder.** `copy_mem_wait_cycles` falls
+   on every shape (workload 21,302→19,259) — freed read bandwidth and MSHR slots
+   get weight tiles to the array sooner, which is what actually converts into
+   cycles for a tensor-bound kernel.
+
+**Why the win shrinks as the kernel gets better.** The benefit is proportional
+to the share of external read traffic that is write-allocate fetch of store-only
+output. That share falls as the shape improves: 52–55% for the small
+data-parallel and `--wspec` shapes, 40% for the big `--wspec` workload, and only
+**7.5%** for the `--narrow` lm_head shape — where the copy engine's weight
+streaming (108,878 of 140,770 cycles of `copy_mem_wait`) does most of the
+reading, and the copy engine is untouched by this policy. The better and larger
+the GEMM, the more of its runtime is tensor-array and copy-engine time that
+write-around cannot address, so −22.9% collapses toward −5.5%.
+
+It is still a win on every shape, and it is never a locality loss on any of them.
+
+### Real-mode prefill — the shipping warp-specialized chain
+
+The synthetic shapes above are not representative. `gpt2_prefill_cc` only
+selects the `*_wspec_*` matmul ELFs in `--real --num-warps=8` (the synth chain
+the canonical sweep runs keeps the data-parallel builds), so the number that
+actually speaks for the shipping matmul is this one — real GPT-2 124M weights,
+`--prompt-len=64`, DRAMSim3:
+
+| | write-allocate | write-around | delta |
+|---|---:|---:|---:|
+| whole chain | 46,119,849 | 45,637,598 | **−1.05%** |
+| wspec matmul launches only | 28,003,069 | 27,925,202 | **−0.28%** |
+
+Bit-exact under both arms: 0 logit mismatches of 50,257, argmax 262 (` the`).
+
+Counters over the wspec matmul launches:
+
+| counter | write-allocate | write-around |
+|---|---:|---:|
+| store hits / store misses | 137,024 / 109,312 | 62,324 / 184,012 |
+| **load** hits / load misses | 113,343 / 69,825 | **120,156 / 63,012** |
+| external reads | 1,165,161 | 1,055,337 (−9.4%) |
+| external writes | 246,336 | 246,336 (0%) |
+| MSHR-full stall cycles | 208,186 | **1,948** (−99%) |
+| write-ack pin stall cycles | 80,999 | **0** |
+| write-buffer stall cycles | 514 | **9,962** |
+
+Three things change relative to the synthetic shapes, and they nearly cancel:
+
+- **At real tile sizes the output line *is* revisited** — 56% of stores were
+  hits under write-allocate, against 0.1–7% in the synthetic shapes. So
+  write-allocate is no longer fetching purely wasted lines, and the external-read
+  saving falls to −9.4% (the copy engine's weight streaming, untouched by this
+  policy, is most of the read traffic at this scale).
+- **Load locality nevertheless improves** — load hits +6.0%, load misses −9.8%.
+  The store-only output lines were evicting load-side data from the direct-mapped
+  L1; not installing them is a net locality *gain* even though the aggregate hit
+  rate falls (the aggregate falls only because store hits are reclassified as
+  write-around misses, which cost the same cycles).
+- **The write buffer becomes the binding resource.** 514 → 9,962 stall cycles on
+  the matmul launches, 514 → 112,651 chain-wide. This is what eats the win: a
+  99% reduction in `MSHR_FULL` plus a 6% load-hit gain nets out to −0.28%
+  because the pressure moved from the MSHR file to the 4-deep write buffer.
+
+**Revised reading.** On the *shipping* matmul the policy is close to a wash
+(−0.28%), not the −18% to −23% the synthetic shapes show. The synthetic shapes
+overstate it because their output tiles are never revisited and their read
+traffic is dominated by L1 misses rather than copy-engine streaming. The
+whole-chain −1.05% comes mostly from the non-matmul stages.
+
+This makes the write-buffer depth sweep (caveat 3) the highest-value follow-up
+rather than a nicety: the win is currently being converted almost one-for-one
+into write-buffer stalls, and a deeper buffer is where the −0.28% would go.
