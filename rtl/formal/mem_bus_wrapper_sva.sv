@@ -2,7 +2,7 @@
 // synthesized; attached by mem_bus_wrapper_bind.sv, which is added only to the
 // Verilated TB sources and to future SymbiYosys file lists).
 //
-// DIVISION OF LABOUR. WHICH CYCLE a completion lands on relative to the bus
+// DIVISION OF LABOUR. WHICH CYCLE a presentation lands on relative to the bus
 // events that caused it is an equality, and the directed suite
 // (tb/mem_bus_wrapper/) states it against absolute recorded cycles. What lives
 // here is the family of claims that are INVARIANTS — true of EVERY cycle of
@@ -12,19 +12,24 @@
 //     wrapper's `state_q != IDLE` restated at the ports as
 //     `req_stall == (avl_read || avl_write)`, which is what makes a request
 //     offered under stall refused rather than silently queued;
-//   * the §5.6.1 command face: read and write never concurrent, burstcount and
-//     byte enables fixed for every command beat, and every command output held
-//     unchanged across a cycle `waitrequest` refused (the Avalon hold rule);
+//   * `wr_beat_taken` IS a write beat's acceptance, combinationally: the other
+//     backward wire, and the one the producer's beat pointer rides. It fires on
+//     no other kind of cycle, which is what makes the head-hold beat source
+//     above it lose no beat and repeat none;
+//   * the §5.6.1 command face: read and write never concurrent, burstcount
+//     fixed for every command beat, the write beat's enables the producer's own
+//     and a read's all-ones, and every command output held unchanged across a
+//     cycle `waitrequest` refused (the Avalon hold rule);
 //   * a write burst is exactly LINE_BEATS ACCEPTED beats at ONE address and is
-//     never abandoned part-way, and the ack is the final beat's acceptance
-//     delayed by exactly one cycle — never the command, never an earlier beat;
-//   * a read response is the FOURTH readdatavalid beat delayed by exactly one
-//     cycle (beat counting, not a latency), carrying the id of the OLDEST
-//     unreturned read command — the §5.6.1 in-order-return contract restated
-//     as an independent shadow queue;
-//   * both completion channels respect the rates that make them
-//     guaranteed-accept: at most one line per LINE_BEATS cycles, at most one
-//     ack per LINE_BEATS + 1.
+//     never abandoned part-way. It has NO completion: Avalon-MM posts writes
+//     and this wrapper synthesizes no response (§5.6.1), so the only thing to
+//     assert about a write's end is that the engine returns to idle;
+//   * a read return is presented PER BEAT — one presentation on the cycle after
+//     each accepted `readdatavalid`, carrying that beat's ascending index and
+//     the id of the OLDEST unreturned read command, the §5.6.1 in-order-return
+//     contract restated as an independent shadow queue. No line is assembled,
+//     so there is no per-line rate to assert; what bounds the channel is the
+//     port's own one-beat-per-cycle return.
 //
 // The checker reads no internal state. Its shadows — the captured command
 // record, the write/read beat counters and the pending-id queue — are derived
@@ -43,11 +48,14 @@ module mem_bus_wrapper_sva (
     input logic                             req_write_q,
     input logic [lsu_pkg::ADDR_W-1:0]       req_addr_q,
     input logic [lsu_pkg::MEM_ID_W-1:0]     req_id_q,
+    input logic [lsu_pkg::AVL_DATA_W-1:0]   req_wdata_q,
+    input logic [lsu_pkg::AVL_BE_W-1:0]     req_wbe_q,
     input logic                             req_stall,
+    input logic                             wr_beat_taken,
 
-    input logic                             resp_valid_q,
+    input logic                             resp_beat_valid_q,
     input logic [lsu_pkg::MEM_ID_W-1:0]     resp_id_q,
-    input logic                             writeack_valid_q,
+    input logic [$clog2(lsu_pkg::LINE_BEATS)-1:0] resp_beat_idx_q,
 
     input logic                             avl_read,
     input logic                             avl_write,
@@ -85,7 +93,9 @@ module mem_bus_wrapper_sva (
     // The engine captures the client's record on the cycle it is offered while
     // idle; the checker reconstructs the same record from the client face, so
     // the address the burst must carry and the id the response must echo are
-    // both known without reading a flop of the unit.
+    // both known without reading a flop of the unit. THE PAYLOAD IS NOT
+    // CAPTURED here either — the burst is sourced beat by beat off the live
+    // client wires, which is the property p_write_beat_is_presented states.
     logic                       sh_capture;
     logic [lsu_pkg::ADDR_W-1:0] sh_addr_q;
     logic [ID_W-1:0]            sh_id_q;
@@ -159,27 +169,24 @@ module mem_bus_wrapper_sva (
         end
     end
 
-    // The id the response owed to the beat retiring THIS cycle must carry, and
-    // the flag that says one is owed on the next cycle.
-    logic            sh_resp_due_q;
-    logic [ID_W-1:0] sh_resp_id_q;
+    // What the NEXT cycle's presentation owes: a beat is presented one cycle
+    // after each accepted readdatavalid, carrying that beat's index and the
+    // head id — the head is popped by the LAST beat, so it still names this
+    // line on every beat of it.
+    logic              sh_beat_due_q;
+    logic [ID_W-1:0]   sh_beat_id_q;
+    logic [BEAT_W-1:0] sh_beat_idx_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            sh_resp_due_q <= 1'b0;
-            sh_resp_id_q  <= '0;
+            sh_beat_due_q <= 1'b0;
+            sh_beat_id_q  <= '0;
+            sh_beat_idx_q <= '0;
         end else begin
-            sh_resp_due_q <= rd_last_beat;
-            if (rd_last_beat) sh_resp_id_q <= sh_ids_q[0];
-        end
-    end
-
-    // The ack owed on the next cycle.
-    logic sh_ack_due_q;
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            sh_ack_due_q <= 1'b0;
-        end else begin
-            sh_ack_due_q <= wr_last_accept;
+            sh_beat_due_q <= avl_readdatavalid;
+            if (avl_readdatavalid) begin
+                sh_beat_id_q  <= sh_ids_q[0];
+                sh_beat_idx_q <= sh_rbeat_q;
+            end
         end
     end
 
@@ -195,11 +202,22 @@ module mem_bus_wrapper_sva (
     // A refused request is HELD unchanged: this is the other half of the
     // REGISTERED-forward / COMBINATIONAL-backward contract, and without it a
     // wrapper that captured nothing would look identical to one that captured
-    // the right thing.
-    a_req_held_under_stall: assume property (@(posedge clk) disable iff (!rst_n)
-        (req_valid_q && req_stall) |=>
+    // the right thing. A write ALSO holds its presented BEAT until that beat is
+    // accepted — the head-hold source contract, which is what makes the
+    // wrapper's payload-free command register legal.
+    // The hold obligation ends where the header ends it: a READ is held until
+    // the engine idles (so it is captured on that cycle), a WRITE until its
+    // FINAL BEAT is accepted — which is a stalled cycle, since `req_stall` is
+    // the engine's own occupancy and the engine is still in the burst.
+    a_req_header_held_under_stall: assume property (@(posedge clk)
+        disable iff (!rst_n)
+        (req_valid_q && req_stall && !wr_last_accept) |=>
             (req_valid_q && $stable(req_write_q) && $stable(req_addr_q) &&
              $stable(req_id_q)));
+    a_wr_beat_held_until_taken: assume property (@(posedge clk)
+        disable iff (!rst_n)
+        (req_valid_q && req_write_q && !wr_beat_taken) |=>
+            ($stable(req_wdata_q) && $stable(req_wbe_q)));
 
     // Returns belong to reads the wrapper issued (§5.6.1: the MPFE returns in
     // issue order, and never unbidden).
@@ -215,23 +233,44 @@ module mem_bus_wrapper_sva (
         !$isunknown({req_valid_q, avl_waitrequest, avl_readdatavalid}));
     a_no_x_req: assume property (@(posedge clk) disable iff (!rst_n)
         req_valid_q |-> !$isunknown({req_write_q, req_addr_q, req_id_q}));
+    a_no_x_wbeat: assume property (@(posedge clk) disable iff (!rst_n)
+        (req_valid_q && req_write_q) |->
+            !$isunknown({req_wdata_q, req_wbe_q}));
 
     // -----------------------------------------------------------------------
     // The unit's obligations
     // -----------------------------------------------------------------------
 
-    // ---- the backward edge --------------------------------------------------
+    // ---- the backward edges --------------------------------------------------
     // req_stall is (state != IDLE) and the command outputs are the two non-idle
     // states, so this equality is the combinational stall clause stated at the
     // ports — and it is what makes "refused, not lost" checkable at all.
     p_stall_is_command: assert property (@(posedge clk) disable iff (!rst_n)
         req_stall == cmd_up);
 
+    // The beat-acceptance wire, as an equality on every cycle: it is a write
+    // beat going out and never anything else. A wire that were `avl_write`
+    // alone would advance the producer through a refused beat and lose it; one
+    // that lagged a cycle would repeat one.
+    p_wr_beat_taken_is_accept: assert property (@(posedge clk)
+        disable iff (!rst_n)
+        wr_beat_taken == wr_accept);
+
     // ---- the §5.6.1 command face -------------------------------------------
     p_rw_exclusive: assert property (@(posedge clk) disable iff (!rst_n)
         !(avl_read && avl_write));
-    p_burst_shape: assert property (@(posedge clk) disable iff (!rst_n)
-        cmd_up |-> ((avl_burstcount == BC_BEATS) && (avl_byteenable == '1)));
+    p_burst_count: assert property (@(posedge clk) disable iff (!rst_n)
+        cmd_up |-> (avl_burstcount == BC_BEATS));
+    // A read carries no meaningful mask and drives all-ones; a WRITE beat
+    // carries the producer's own mask, unmodified, all-zero included. This is
+    // the masked-burst clause the write-around store miss rests on, and a
+    // wrapper that forced full enables would silently widen every store.
+    p_read_be_all_ones: assert property (@(posedge clk) disable iff (!rst_n)
+        avl_read |-> (avl_byteenable == '1));
+    p_write_beat_is_presented: assert property (@(posedge clk)
+        disable iff (!rst_n)
+        avl_write |-> ((avl_byteenable == req_wbe_q) &&
+                       (avl_writedata == req_wdata_q)));
     // The Avalon hold rule: a refused command beat is re-presented identically.
     p_cmd_held_under_waitrequest: assert property (@(posedge clk)
         disable iff (!rst_n)
@@ -252,41 +291,41 @@ module mem_bus_wrapper_sva (
     // cannot switch direction, and cannot start a second command mid-burst.
     p_burst_not_abandoned: assert property (@(posedge clk) disable iff (!rst_n)
         (sh_wbeat_q != '0) |-> avl_write);
+    // WRITES ARE POSTED. There is no completion to assert; what ends a burst is
+    // the engine going idle on the cycle after its final beat is accepted, so
+    // that is the claim — and it is what frees the command register for the
+    // next request.
+    p_burst_ends_at_last_beat: assert property (@(posedge clk)
+        disable iff (!rst_n)
+        wr_last_accept |=> !avl_write);
 
-    // ---- the write ack ------------------------------------------------------
-    // The final beat's acceptance, delayed by exactly one cycle — an equality,
-    // so an ack at the command, at an earlier beat, or a missing ack are all
-    // the same property.
-    p_ack_is_final_beat: assert property (@(posedge clk) disable iff (!rst_n)
-        writeack_valid_q == sh_ack_due_q);
-    // A burst takes at least LINE_BEATS + 1 cycles end to end, so acks cannot
-    // pile up — the claim that lets the ack channel have no backward wire.
-    p_ack_rate: assert property (@(posedge clk) disable iff (!rst_n)
-        writeack_valid_q |=> !writeack_valid_q ##1 !writeack_valid_q
-                             ##1 !writeack_valid_q ##1 !writeack_valid_q);
-
-    // ---- the read response --------------------------------------------------
-    // The fourth beat, delayed by exactly one cycle, and NOT a latency: the
-    // antecedent is the beat count, so gaps between beats move the response
-    // with them.
-    p_resp_is_fourth_beat: assert property (@(posedge clk) disable iff (!rst_n)
-        resp_valid_q == sh_resp_due_q);
-    // In-order returns: the id is the oldest unreturned command's.
-    p_resp_id_in_order: assert property (@(posedge clk) disable iff (!rst_n)
-        resp_valid_q |-> (resp_id_q == sh_resp_id_q));
-    // One line per LINE_BEATS readdatavalid cycles, which is what makes the
-    // response channel guaranteed-accept at the source.
-    p_resp_rate: assert property (@(posedge clk) disable iff (!rst_n)
-        resp_valid_q |=> !resp_valid_q ##1 !resp_valid_q ##1 !resp_valid_q);
+    // ---- the read return ----------------------------------------------------
+    // ONE PRESENTATION PER BEAT, one cycle after that beat, as an equality: a
+    // wrapper that presented once per line, or on every cycle, or a cycle late
+    // are all the same property.
+    p_beat_is_readdatavalid: assert property (@(posedge clk)
+        disable iff (!rst_n)
+        resp_beat_valid_q == sh_beat_due_q);
+    // Ascending 0..LINE_BEATS-1 within a line, from an independent counter.
+    p_beat_index_in_order: assert property (@(posedge clk) disable iff (!rst_n)
+        resp_beat_valid_q |-> (resp_beat_idx_q == sh_beat_idx_q));
+    // In-order returns: the id is the oldest unreturned command's, and it is
+    // CONSTANT across a line because the head is popped by the last beat.
+    p_beat_id_in_order: assert property (@(posedge clk) disable iff (!rst_n)
+        resp_beat_valid_q |-> (resp_id_q == sh_beat_id_q));
+    p_id_stable_within_line: assert property (@(posedge clk)
+        disable iff (!rst_n)
+        (resp_beat_valid_q && (resp_beat_idx_q != BEAT_LAST) &&
+         (resp_beat_idx_q != '0)) |-> (resp_id_q == $past(resp_id_q)));
 
     // ---- X-discipline -------------------------------------------------------
     p_ctrl_no_x: assert property (@(posedge clk) disable iff (!rst_n)
-        !$isunknown({req_stall, avl_read, avl_write, resp_valid_q,
-                     writeack_valid_q}));
+        !$isunknown({req_stall, wr_beat_taken, avl_read, avl_write,
+                     resp_beat_valid_q}));
     p_cmd_no_x: assert property (@(posedge clk) disable iff (!rst_n)
         cmd_up |-> !$isunknown({avl_address, avl_burstcount, avl_byteenable}));
     p_resp_no_x: assert property (@(posedge clk) disable iff (!rst_n)
-        resp_valid_q |-> !$isunknown(resp_id_q));
+        resp_beat_valid_q |-> !$isunknown({resp_id_q, resp_beat_idx_q}));
 
     // -----------------------------------------------------------------------
     // Reachability covers — what the stimulus that ran actually visited
@@ -297,21 +336,29 @@ module mem_bus_wrapper_sva (
         avl_write && avl_waitrequest);
     c_request_under_stall: cover property (@(posedge clk) disable iff (!rst_n)
         req_valid_q && req_stall);
+    // A fully-masked write beat: the all-zero byteenable §5.6.1's attach takes
+    // as a legal transaction, and the shape a written-around store miss
+    // produces for every quarter its lanes did not name.
+    c_fully_masked_beat: cover property (@(posedge clk) disable iff (!rst_n)
+        avl_write && (avl_byteenable == '0));
+    // A partial mask that is neither all-ones nor all-zero.
+    c_partial_mask_beat: cover property (@(posedge clk) disable iff (!rst_n)
+        avl_write && (avl_byteenable != '0) && (avl_byteenable != '1));
     // The pending queue at its documented depth: MAX_READ_IDS reads live at
     // once, which is the boundary the queue is sized to exactly.
     c_pending_full: cover property (@(posedge clk) disable iff (!rst_n)
         sh_cnt_q == CNT_MAX);
-    // A gap between beats of one line, so the beat-counting property above is
-    // not the back-to-back case in disguise.
+    // A gap between beats of one line, so the per-beat property above is not
+    // the back-to-back case in disguise.
     c_beat_gap: cover property (@(posedge clk) disable iff (!rst_n)
         (avl_readdatavalid && (sh_rbeat_q != BEAT_LAST)) ##1
         (!avl_readdatavalid));
-    // Both completion channels firing on one cycle.
-    c_ack_and_resp: cover property (@(posedge clk) disable iff (!rst_n)
-        writeack_valid_q && resp_valid_q);
-    // The return channel at its ceiling: lines exactly LINE_BEATS apart.
-    c_resp_back_to_back: cover property (@(posedge clk) disable iff (!rst_n)
-        resp_valid_q ##1 !resp_valid_q ##1 !resp_valid_q ##1 !resp_valid_q
-        ##1 resp_valid_q);
+    // A returning beat presented on the very cycle a write beat goes out: the
+    // two directions share nothing.
+    c_return_during_write: cover property (@(posedge clk) disable iff (!rst_n)
+        resp_beat_valid_q && wr_beat_taken);
+    // The return channel at its ceiling: beats on consecutive cycles.
+    c_beats_back_to_back: cover property (@(posedge clk) disable iff (!rst_n)
+        resp_beat_valid_q ##1 resp_beat_valid_q);
 
 endmodule

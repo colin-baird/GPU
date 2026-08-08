@@ -22,14 +22,14 @@ TEST_CASE("MemBusWrapper: reset leaves the engine idle and the bus quiet",
     mbw_tb::scenario_reset<Vmem_bus_wrapper>();
 }
 
-TEST_CASE("MemBusWrapper: req_stall is the engine presenting a command",
-          "[rtl][mem][mbw]") {
+TEST_CASE("MemBusWrapper: a command in flight holds the engine and its "
+          "captured address", "[rtl][mem][mbw]") {
     mbw_tb::scenario_stall_is_engine_busy<Vmem_bus_wrapper>();
 }
 
-TEST_CASE("MemBusWrapper: the write ack lands the cycle after the final beat",
+TEST_CASE("MemBusWrapper: a write burst is four masked beats and no completion",
           "[rtl][mem][mbw]") {
-    mbw_tb::scenario_write_burst_and_ack_timing<Vmem_bus_wrapper>();
+    mbw_tb::scenario_write_burst_cadence<Vmem_bus_wrapper>();
 }
 
 TEST_CASE("MemBusWrapper: a refused write beat is held rather than lost",
@@ -37,8 +37,8 @@ TEST_CASE("MemBusWrapper: a refused write beat is held rather than lost",
     mbw_tb::scenario_write_under_waitrequest<Vmem_bus_wrapper>();
 }
 
-TEST_CASE("MemBusWrapper: the read response lands the cycle after the fourth "
-          "beat", "[rtl][mem][mbw]") {
+TEST_CASE("MemBusWrapper: each read beat is presented the cycle after it "
+          "returns", "[rtl][mem][mbw]") {
     mbw_tb::scenario_read_response_timing<Vmem_bus_wrapper>();
 }
 
@@ -52,7 +52,7 @@ TEST_CASE("MemBusWrapper: twelve reads outstanding return in issue order",
     mbw_tb::scenario_pending_queue_at_depth<Vmem_bus_wrapper>();
 }
 
-TEST_CASE("MemBusWrapper: acks and responses are independent channels",
+TEST_CASE("MemBusWrapper: the request and return directions are independent",
           "[rtl][mem][mbw]") {
     mbw_tb::scenario_interleaved_completions<Vmem_bus_wrapper>();
 }

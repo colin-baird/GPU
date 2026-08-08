@@ -1,0 +1,14 @@
+{
+  "m10k": {
+    "eq": 7
+  },
+  "dsp": {
+    "eq": 0
+  },
+  "fitter_status": {
+    "eq": "Successful"
+  },
+  "worst_setup_slack_ns": {
+    "ge": 0
+  }
+}

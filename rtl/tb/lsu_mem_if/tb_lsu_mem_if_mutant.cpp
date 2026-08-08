@@ -17,8 +17,8 @@ TEST_CASE("LsuMemIf: twelve reads staged on consecutive cycles are all taken "
     lsu_tb::scenario_read_slot_never_stalls<Vlsu_mem_cluster_mut>();
 }
 
-TEST_CASE("LsuMemIf: wr_req_stall is the write queue at capacity (mutant)",
-          "[rtl][mem][lsu][mutant]") {
+TEST_CASE("LsuMemIf: the write queue's capacity and each record's own beats "
+          "at the bus (mutant)", "[rtl][mem][lsu][mutant]") {
     lsu_tb::scenario_write_stall_gate<Vlsu_mem_cluster_mut>();
 }
 
@@ -32,12 +32,12 @@ TEST_CASE("LsuMemIf: a read never preempts a burst in flight (mutant)",
     lsu_tb::scenario_read_never_preempts_a_burst<Vlsu_mem_cluster_mut>();
 }
 
-TEST_CASE("LsuMemIf: fill data is presented once while metadata waits "
-          "(mutant)", "[rtl][mem][lsu][mutant]") {
+TEST_CASE("LsuMemIf: fill beats are presented once while the metadata head "
+          "waits (mutant)", "[rtl][mem][lsu][mutant]") {
     lsu_tb::scenario_split_and_pop_at_leisure<Vlsu_mem_cluster_mut>();
 }
 
-TEST_CASE("LsuMemIf: mixed traffic keeps both completion orders (mutant)",
-          "[rtl][mem][lsu][mutant]") {
+TEST_CASE("LsuMemIf: a mixed storm holds the completion pairing and the bus "
+          "write order (mutant)", "[rtl][mem][lsu][mutant]") {
     lsu_tb::scenario_mixed_storm<Vlsu_mem_cluster_mut>();
 }

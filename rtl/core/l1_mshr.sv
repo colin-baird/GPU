@@ -1,15 +1,16 @@
 // l1_mshr — the L1 data cache's miss-status holding registers (spec §5.3.1):
 // the NUM_MSHRS-entry file, the same-line merge and its dependent chains, the
-// per-MSHR whole-line fill buffers, and the external-memory read-request slot
-// the id space belongs to (§5.3.4 — a read id IS an MSHR index). One
-// allocate port, one release port, one id-indexed entry read port, one
-// always-published secondary-drain candidate.
+// per-id fill receipt, and the external-memory read-request slot the id space
+// belongs to (§5.3.4 — a read id IS an MSHR index). One allocate port, one
+// release port, one id-indexed entry read port, one always-published
+// secondary-drain candidate.
 //
 // It answers exactly two questions — "which MSHR does this miss join or take?"
 // and "which chain entry is drainable next?" — and owns exactly one piece of
-// state, the MSHR entry (plus the line each outstanding fetch returned).
-// Everything else the §5.3 flows need lives above or beside it: the address
-// split and the residency verdict (`l1_tag_array`), the line data
+// state, the MSHR entry. THERE IS NO DATA PLANE HERE AT ALL: a fetched line
+// never passes through this unit. Everything else the §5.3 flows need lives
+// above or beside it: the address split and the residency verdict
+// (`l1_tag_array`), the fill beats in flight (`l1_fill_skid`), the line data
 // (`l1_data_array`), the lane↔line network's arbitration, the write-through
 // path, and — deliberately — THE PINS (`l1_pin_file`, see WHY THE PINS ARE NOT
 // HERE below).
@@ -17,10 +18,10 @@
 // Sim mirror: `MSHRFile` (sim/src/timing/mshr.cpp) for the file itself, plus
 // the miss paths of `L1Cache::process_load` / `process_store`, the
 // `complete_fill` free, and `drain_secondary_chain_head`'s candidate selection
-// (sim/src/timing/cache.cpp). The sim carries no line payload, so its
-// `MSHREntry` has no counterpart for the fill buffers or for `meta` — spec
-// §5.3.1's *Simulator note* is the record of that difference and of the fields
-// RTL needs that the timing model does not.
+// (sim/src/timing/cache.cpp). The sim carries no line payload, and neither does
+// this unit; its `MSHREntry` has no counterpart for `meta` — spec §5.3.1's
+// *Simulator note* is the record of that difference and of the fields RTL needs
+// that the timing model does not.
 //
 // ---------------------------------------------------------------------
 // THE ENTRY, AND WHAT `META_W` IS
@@ -61,12 +62,15 @@
 //     divergence.
 //   RELEASE.   Presented at N with `rel_valid_q`; the entry is free from N+1.
 //     A slot freed at N is NOT reusable at N (the pick reads the state at the
-//     start of N), which is §5.3.1's registered-file rule verbatim.
+//     start of N), which is §5.3.1's registered-file rule verbatim. EVERY
+//     entry — primary and secondary alike — is released when ITS OWN DRAIN
+//     COMPLETES (§5.3.1): a primary's metadata is what its drain replays with,
+//     so it cannot free at install.
 //   ENTRY READ. Presented at N with `erd_req_valid_q` / `erd_req_idx_q`; the
-//     record and that id's captured line stand on `erd_*_q` at N+1.
-//   FILL CAPTURE. The transport's single fill-data presentation at N is
-//     captured at the edge ending N, unconditionally; `fill_ready_q[id]` is
-//     set from N+1 and stays set until the entry is released. Capture is never
+//     record stands on `erd_*_q` at N+1.
+//   FILL RECEIPT. The transport presents one fill BEAT per cycle. The LAST
+//     beat of a matching in-range id, presented at N, sets `fill_ready_q[id]`
+//     from N+1; it stays set until the entry is released. The receipt is never
 //     refused and never depends on anything the controller is doing.
 //   DRAIN CANDIDATE. `drain_*_q` is recomputed every cycle from the committed
 //     file and published one cycle behind it: a secondary that becomes the
@@ -127,18 +131,15 @@
 // existed, on a set whose chain pin was computed from the pre-link successor
 // field and is therefore CLEAR — an orphan that never drains.
 //
-// THIS UNIT HONORS THE INVARIANT BY CONTRACT, and the contract is discharged
-// upstream in two independent halves:
-//
-//   1. A primary is freed on the cycle its fill INSTALLS, and `l1_tag_array`'s
-//      `cmd_stall` refuses any command presented on a cycle an install targets
-//      its set. Same line implies same set, so the refusal is strictly
-//      stronger than the invariant needs — no allocate reaches this unit on
-//      that cycle at all.
-//   2. A SECONDARY is freed by a drain, and a drain only runs on a line that
-//      is RESIDENT (its primary installed it). A command to a resident line
-//      HITS in the tag array and never reaches the miss path, so an allocate
-//      and a same-line release cannot coincide there either.
+// THIS UNIT HONORS THE INVARIANT BY CONTRACT, and one argument now discharges
+// it for every entry: EVERY release is a drain completion, and a drain only
+// runs on a line that is RESIDENT — its own install put it there, and the
+// chain pin (§5.3.1) holds it there until the whole chain has drained. A
+// command to a resident line HITS in the tag array and never reaches the miss
+// path, so an allocate and a same-line release cannot coincide. (The install
+// cycle itself is covered independently: `l1_tag_array`'s `cmd_stall` refuses
+// any command presented on a cycle an install targets its set, and same line
+// implies same set.)
 //
 // Together: an allocate command and a release command NEVER name the same
 // line. The cheap belt-and-braces — suppressing the tail match on an entry
@@ -149,15 +150,19 @@
 // model in a corner no gate would then be watching.
 //
 // ---------------------------------------------------------------------
-// THE FILL BUFFERS — captured unconditionally, drained at leisure
+// THE FILL RECEIPT — a bit per entry, and NOT the data
 //
-// The transport (`lsu_mem_if`) forwards a completed line ONCE: `fill_data_*_q`
-// is a single-cycle presentation with no backward wire, deliberately, so the
-// 1,024-bit payload is not queued twice (its header's METADATA / DATA SPLIT).
-// The client storage that presentation lands in is here: NUM_MSHRS whole-line
-// fabric registers indexed DIRECTLY by the response id, which §5.3.4 defines
-// to BE the MSHR index. There is no fill queue, no id-to-buffer lookup and no
-// allocation step — the id already names the register.
+// The transport (`lsu_mem_if`) forwards a fetched line as LINE_BEATS separate
+// beat presentations, deliberately, so that no quarter of it is ever widened
+// into a line on the way to the array (its header's METADATA / DATA SPLIT).
+// The beats themselves go to `l1_fill_skid`, which stages them in block RAM
+// until the controller installs them; what lands HERE is one bit per entry —
+// §5.3.4's receipt, set by the LAST beat of a matching id.
+//
+// A LAST BEAT is `fill_beat_idx_q == LINE_BEATS-1`. Beats of one read arrive
+// in ascending index order under one id (§5.6.1 in-order returns), so the last
+// beat is exactly the cycle the whole line has been staged, which is the
+// cycle the entry becomes installable.
 //
 // IDS OUTSIDE [0, NUM_MSHRS) BELONG TO THE COPY ENGINE (§5.3.4) and are
 // ignored here: one range check on the id's high bits, and the presentation
@@ -165,12 +170,11 @@
 // of two (guarded at elaboration) — it is a zero-compare on the bits above the
 // index, not a magnitude comparison.
 //
-// CAPTURE IS IMMEDIATE AND UNCONDITIONAL; DRAIN IS CONTROLLER-PACED. Nothing
-// about the controller's state can delay or refuse a capture, and a captured
-// line is held until the entry is released, however long the controller defers
-// the install (§5.3.4's deferred-fill window, and §5.3.3's deadlock argument,
-// both depend on that being true). `fill_ready_q` is the per-id receipt the
-// controller reads instead of re-interrogating the transport.
+// THE RECEIPT IS IMMEDIATE AND UNCONDITIONAL; THE INSTALL IS CONTROLLER-PACED.
+// Nothing about the controller's state can delay or refuse it, and it stands
+// until the entry is released, however long the controller defers the install
+// (§5.3.4's deferred-fill window, and §5.3.3's deadlock argument, both depend
+// on that being true).
 //
 // ---------------------------------------------------------------------
 // THE READ-REQUEST SLOT LIVES HERE
@@ -186,19 +190,19 @@
 // sim discard the acceptance result.
 //
 // ---------------------------------------------------------------------
-// WHY THE PINS ARE NOT HERE
+// WHY THE PIN IS NOT HERE
 //
-// §5.3.1's two pin reasons are per-SET state over 256 sets; an MSHR is per-LINE
-// state over 4 entries. They share no index, no width and no update event, and
-// the SIM puts them in different places for the same reason — the chain pin is
-// a bit of `CacheTag`, the write-ack pin a `L1Cache` vector, and neither is a
-// member of `MSHRFile`. They live in `l1_pin_file`, whose commands come from
-// the controller (which is what knows a fill is installing this cycle and what
-// this unit's `erd_chained_q` / `drain_last_q` say about the chain), never
-// from here. The split also separates two different rule-2 risk classes for
-// the fit probe: a 4-deep file of very wide records is an MLAB/M10K PACKING
-// risk, and a 256-entry variable-index counter array is the P13 INFERENCE
-// class — one probe assertion over both structures could not say which fired.
+// §5.3.1's chain pin is per-SET state over 256 sets; an MSHR is per-LINE state
+// over 4 entries. They share no index, no width and no update event, and the
+// SIM puts them in different places for the same reason — the pin is a bit of
+// `CacheTag`, not a member of `MSHRFile`. It lives in `l1_pin_file`, whose
+// commands come from the controller (which is what knows a fill is installing
+// this cycle and what this unit's `erd_chained_q` / `drain_last_q` say about
+// the chain), never from here. The split also separates two rule-2 risk
+// classes for the fit probe: a 4-deep file of very wide records is an
+// MLAB/M10K PACKING risk, while a 256-entry set-indexed vector is the P13
+// INFERENCE class — one probe assertion over both structures could not say
+// which fired.
 //
 // ---------------------------------------------------------------------
 // INPUT CONTRACTS (unguarded — the producer owns them, in the `lsu_mem_if`
@@ -210,12 +214,14 @@
 //   - An allocate and a release never name the same LINE on one cycle (see THE
 //     REGISTERED FILE AND THE `find_chain_tail` INVARIANT).
 //   - `rel_valid_q` names a VALID entry, and every entry is released exactly
-//     once — a primary at its install, a secondary at its drain.
+//     once, at the completion of its own drain (a primary's included).
 //   - At most one allocate, one release and one entry read are presented per
 //     cycle. §5.3's one-command-per-cycle cache face is what makes that true;
 //     the sim's `MSHRFile::allocate` carries the identical invariant.
-//   - `fill_data_*_q` presents at most one line per cycle and never two for
-//     the same id while the first is unreleased (§5.3.4's id uniqueness).
+//   - `fill_beat_*_q` presents at most one beat per cycle, delivers exactly
+//     LINE_BEATS beats in ascending index order per outstanding read, and
+//     never starts a second line for an id whose first is unreleased
+//     (§5.3.4's id uniqueness).
 //   - Every input group is a flop output and is low during reset.
 module l1_mshr #(
     // MSHR entries. Must be a power of two (the id range check). Defaults to
@@ -228,6 +234,9 @@ module l1_mshr #(
     parameter int unsigned LINE_BYTES = lsu_pkg::LINE_BYTES,
     // Transport read-id width (§5.3.4 — this unit owns [0, NUM_MSHRS)).
     parameter int unsigned MEM_ID_W   = lsu_pkg::MEM_ID_W,
+    // Beats a fetched line returns in (§5.6.1). Must be a power of two and at
+    // least two; the LAST beat is what sets the receipt.
+    parameter int unsigned LINE_BEATS = lsu_pkg::LINE_BEATS,
     // Opaque per-request metadata, stored and returned untouched. See THE
     // ENTRY, AND WHAT `META_W` IS for the default's derivation.
     parameter int unsigned META_W     = 1299
@@ -257,8 +266,8 @@ module l1_mshr #(
     input  logic [$clog2(NUM_MSHRS)-1:0]            rel_idx_q,
 
     // Entry read in (REGISTERED forward). The fill path's port: the controller
-    // presents the response id and gets that primary's record and its captured
-    // line one cycle later.
+    // presents the response id and gets that primary's record one cycle later.
+    // The record is all there is — the line itself is in the fill skid.
     input  logic                                    erd_req_valid_q,
     input  logic [$clog2(NUM_MSHRS)-1:0]            erd_req_idx_q,
 
@@ -268,14 +277,12 @@ module l1_mshr #(
     output logic [ADDR_W-$clog2(LINE_BYTES)-1:0]    erd_line_addr_q,
     output logic                                    erd_is_store_q,
     output logic                                    erd_secondary_q,
-    // 1 = this entry has a successor, so its install must SET the chain pin
-    // (§5.3.1: the pin is set when a primary fill installs a line whose
-    // dependent chain is non-empty).
+    // 1 = this entry has a successor, so the chain pin its install sets
+    // (§5.3.1: EVERY install sets it) outlives this entry's own drain and is
+    // cleared later, by the last secondary. 0 = this entry is alone on its
+    // chain, so its own drain is what clears the pin.
     output logic                                    erd_chained_q,
     output logic [META_W-1:0]                       erd_meta_q,
-    // The line this id's fetch returned. Meaningless unless `fill_ready_q`
-    // held for that id when the request was presented.
-    output logic [LINE_BYTES*8-1:0]                 erd_line_q,
 
     // Secondary-drain candidate out (REGISTERED forward, recomputed every
     // cycle). The lowest-index secondary that heads its chain, with the whole
@@ -310,18 +317,25 @@ module l1_mshr #(
     output logic [ADDR_W-1:0]                       rd_req_addr_q,
     output logic [MEM_ID_W-1:0]                     rd_req_id_q,
 
-    // External-memory transport face — fill data in (REGISTERED forward,
-    // SINGLE PRESENTATION, guaranteed-accept). Captured on the presenting
-    // cycle whenever the id is in this unit's range; ignored otherwise.
-    input  logic                                    fill_data_valid_q,
-    input  logic [MEM_ID_W-1:0]                     fill_data_id_q,
-    input  logic [LINE_BYTES*8-1:0]                 fill_data_q
+    // External-memory transport face — fill BEAT in (REGISTERED forward,
+    // SINGLE PRESENTATION per beat, guaranteed-accept). Only the beat's id and
+    // index are read here — the data goes to the fill skid. A LAST beat whose
+    // id is in this unit's range sets that entry's receipt; every other
+    // presentation passes by untouched.
+    input  logic                                    fill_beat_valid_q,
+    input  logic [MEM_ID_W-1:0]                     fill_beat_id_q,
+    input  logic [$clog2(LINE_BEATS)-1:0]           fill_beat_idx_q
 );
 
     localparam int unsigned IDX_W  = $clog2(NUM_MSHRS);
     localparam int unsigned OFF_W  = $clog2(LINE_BYTES);
     localparam int unsigned LADR_W = ADDR_W - OFF_W;
-    localparam int unsigned LINE_W = LINE_BYTES * 8;
+    localparam int unsigned BEAT_W = $clog2(LINE_BEATS);
+
+    // The last beat index, part-selected rather than cast (apostrophe casts
+    // are outside the frontend-intersection subset).
+    localparam int unsigned BEATS_M1  = LINE_BEATS - 1;
+    localparam logic [BEAT_W-1:0] BEAT_LAST = BEATS_M1[BEAT_W-1:0];
 
     // Elaboration guards. Static-assert idiom (as in `l1_tag_array`): an
     // instance of a module that does not exist, so a violated guard fails
@@ -330,6 +344,8 @@ module l1_mshr #(
     localparam int BAD_LINE_BYTES = ((1 << OFF_W) != LINE_BYTES) ? 1 : 0;
     localparam int BAD_ID_WIDTH   = (MEM_ID_W < IDX_W + 1) ? 1 : 0;
     localparam int BAD_LINE_ADDR  = (ADDR_W <= OFF_W) ? 1 : 0;
+    localparam int BAD_LINE_BEATS = (((1 << BEAT_W) != LINE_BEATS)
+                                     || (LINE_BEATS < 2)) ? 1 : 0;
     generate
     if (BAD_MSHR_COUNT != 0) begin : g_mshr_count_guard
         l1_mshr_entry_count_must_be_a_power_of_two u_static_assert ();
@@ -342,6 +358,9 @@ module l1_mshr #(
     end
     if (BAD_LINE_ADDR != 0) begin : g_line_addr_guard
         l1_mshr_address_must_leave_at_least_one_line_address_bit u_static_assert ();
+    end
+    if (BAD_LINE_BEATS != 0) begin : g_line_beats_guard
+        l1_mshr_line_beats_must_be_a_power_of_two_of_at_least_two u_static_assert ();
     end
     endgenerate
 
@@ -362,7 +381,6 @@ module l1_mshr #(
     logic [NUM_MSHRS*NUM_MSHRS-1:0] next_oh_q;
     logic [NUM_MSHRS*LADR_W-1:0]   line_addr_q;
     logic [NUM_MSHRS*META_W-1:0]   meta_q;
-    logic [NUM_MSHRS*LINE_W-1:0]   fline_q;
 
     assign active_q = valid_q;
 
@@ -454,15 +472,21 @@ module l1_mshr #(
     assign rel_oh = (ONE_M << rel_idx_q)     & {NUM_MSHRS{rel_valid_q}};
     assign erd_oh = (ONE_M << erd_req_idx_q) & {NUM_MSHRS{erd_req_valid_q}};
 
-    // ---- the fill-data range check (§5.3.4) ---------------------------------
+    // ---- the fill receipt: last beat, in range (§5.3.4) ---------------------
     // Ids in [NUM_MSHRS, NUM_MSHRS + copy_engine_max_inflight) name copy-engine
     // line buffers and pass by untouched. NUM_MSHRS is a power of two, so the
-    // range test is a zero-compare on the bits above the index.
+    // range test is a zero-compare on the bits above the index — the same
+    // compare `l1_fill_skid` applies to the same wires, and the two copies
+    // must agree on the range convention ([0, NUM_MSHRS) = L1, above = copy
+    // engine). Only the beat that COMPLETES a line sets a receipt: earlier
+    // beats are staged in the fill skid and mean nothing to this file.
     logic                 fill_mine;
     logic [IDX_W-1:0]     fill_idx;
 
-    assign fill_mine = fill_data_valid_q && (fill_data_id_q[MEM_ID_W-1:IDX_W] == '0);
-    assign fill_idx  = fill_data_id_q[IDX_W-1:0];
+    assign fill_mine = fill_beat_valid_q
+                       && (fill_beat_id_q[MEM_ID_W-1:IDX_W] == '0)
+                       && (fill_beat_idx_q == BEAT_LAST);
+    assign fill_idx  = fill_beat_id_q[IDX_W-1:0];
     assign fill_oh   = (ONE_M << fill_idx) & {NUM_MSHRS{fill_mine}};
 
     // ---- per-entry state ----------------------------------------------------
@@ -513,7 +537,7 @@ module l1_mshr #(
             end
         end
 
-        // The fill buffer. Capture is unconditional and immediate; the receipt
+        // The §5.3.4 receipt. Setting it is unconditional and immediate; it
         // stands until the entry is released, however long the controller
         // defers the install.
         always_ff @(posedge clk) begin
@@ -523,14 +547,6 @@ module l1_mshr #(
                 fill_ready_q[e] <= 1'b1;
             end else if (rel_oh[e]) begin
                 fill_ready_q[e] <= 1'b0;
-            end
-        end
-
-        // no-reset: fline_q[e] is read only through `erd_line_q`, whose
-        // consumer qualifies it with fill_ready_q[e] (reset).
-        always_ff @(posedge clk) begin
-            if (fill_oh[e]) begin
-                fline_q[e*LINE_W +: LINE_W] <= fill_data_q;
             end
         end
     end
@@ -567,12 +583,14 @@ module l1_mshr #(
     // `l1_data_array` uses, and the reason this port costs a cycle: a
     // combinational forward path out of a module is forbidden by the tree's
     // discipline, and putting the mux in the controller would only move it.
+    // METADATA ONLY: the primary's record is what its drain replays with, and
+    // the drain reads the line out of the ARRAY, so nothing wide travels here
+    // but `META_W`.
     logic [LADR_W-1:0] erd_line_addr_mux;
     logic              erd_is_store_mux;
     logic              erd_secondary_mux;
     logic              erd_chained_mux;
     logic [META_W-1:0] erd_meta_mux;
-    logic [LINE_W-1:0] erd_line_mux;
 
     always_comb begin
         erd_line_addr_mux = '0;
@@ -580,7 +598,6 @@ module l1_mshr #(
         erd_secondary_mux = 1'b0;
         erd_chained_mux   = 1'b0;
         erd_meta_mux      = '0;
-        erd_line_mux      = '0;
         for (int unsigned k = 0; k < NUM_MSHRS; k++) begin
             if (erd_oh[k]) begin
                 erd_line_addr_mux = erd_line_addr_mux |
@@ -589,7 +606,6 @@ module l1_mshr #(
                 erd_secondary_mux = erd_secondary_mux | is_secondary_q[k];
                 erd_chained_mux   = erd_chained_mux   | next_valid_q[k];
                 erd_meta_mux      = erd_meta_mux      | meta_q[k*META_W +: META_W];
-                erd_line_mux      = erd_line_mux      | fline_q[k*LINE_W +: LINE_W];
             end
         end
     end
@@ -611,15 +627,18 @@ module l1_mshr #(
             erd_secondary_q <= erd_secondary_mux;
             erd_chained_q   <= erd_chained_mux;
             erd_meta_q      <= erd_meta_mux;
-            erd_line_q      <= erd_line_mux;
         end
     end
 
     // ---- the drain candidate rank -------------------------------------------
     // Recomputed every cycle: the candidate is a pure function of the file, so
     // it needs no request port and the controller never waits for it. It costs
-    // one cycle of latency behind the file — a chain still drains at one entry
-    // per cycle, which is what the record travelling with the candidate buys.
+    // one cycle of latency behind the file. The FILE promotes the next chain
+    // member the cycle an entry releases; the OFFER lags that by this rank's
+    // one cycle, so a controller consuming back-to-back must account for the
+    // candidate still naming the entry it released last cycle — the record
+    // travelling with the candidate is what lets it act on an offer without a
+    // second file access, not a promise that offers arrive one per cycle.
     logic [LADR_W-1:0] drain_line_addr_mux;
     logic              drain_is_store_mux;
     logic              drain_last_mux;

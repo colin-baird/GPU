@@ -14,12 +14,50 @@
 //
 // THE DATA-FREE SURFACE IS WHAT IS COMPARED. `MemoryResponse` carries no line
 // payload — the timing model is tag-only — so the compared signals are the
-// response-metadata head (valid / id / line_addr), the write-ack head (valid /
-// line_addr) and the backward `wr_req_stall`. The line payload has no reference
-// on the sim side at all, so it is checked against the ONE reference it does
-// have: the Avalon slave model's address-keyed pattern, captured by id off the
-// single-presentation fill channel and verified at the metadata pop, exactly as
-// the unit's directed TB does it.
+// response-metadata head (valid / id / line_addr) and the backward
+// `wr_req_stall`. The line payload has no reference on the sim side at all, so
+// it is checked against the ONE reference it does have: the Avalon slave
+// model's address-keyed pattern, assembled by id from the BEAT presentations on
+// the fill channel and verified at the metadata pop, exactly as the unit's
+// directed TB does it.
+//
+// ---------------------------------------------------------------------
+// WHAT IS DELIBERATELY EXCLUDED FROM THE COMPARISON, AND WHY
+//
+// Two signals on the sim's surface have no RTL counterpart at this boundary any
+// more, and one RTL behaviour has no sim counterpart. Faking any of the three
+// would compare a shim rather than a DUT, so each is excluded here and named:
+//
+//   * THE WRITE-COMPLETION CHANNEL. `ExternalMemoryInterface` still carries
+//     `current_has_write_ack()` / `current_write_ack_front()` /
+//     `stage_write_ack_pop()`, and the sim's fixed backend still completes a
+//     write after its full latency. The RTL has NO ack channel at all: §5.6.1
+//     posts writes, the wrapper synthesizes no response, and under write-around
+//     (§5.3, §5.3.1) the cache keeps no per-write accounting that would consume
+//     one. There is therefore nothing on the DUT to compare the sim's ack head
+//     against. The harness still DRAINS the reference's ack queue every cycle —
+//     that is what the sim's own client does (§5.3.3), and stepping the
+//     reference any other way would change its state — and it still checks that
+//     the drained stream is the sim's own issue order, which is a check on this
+//     harness's stepping and not on the DUT. Whether the sim should shed the
+//     channel is a realignment-time question, flagged, not taken here.
+//   * THE WRITE RECORD'S BYTE ENABLES. `set_next_write_request(line_addr)`
+//     carries an address and nothing else — the timing model is data-free — so
+//     `wr_req_be_q` has no reference. The harness drives a constant full mask
+//     and says so; the masked-record path is covered by the directed suite and
+//     by the wrapper's SVA, where the Avalon slave model IS the reference.
+//   * THE READ-ORDERING SCREEN (§5.3.2, §5.4) SITS ON THE OTHER SIDE OF THIS
+//     BOUNDARY IN THE SIM. The RTL puts it in `lsu_mem_if`, because the write
+//     buffer is the transport's write queue; the sim puts the same rule in
+//     `L1Cache::process_load`, which holds the COMMAND (`READ_SCREENED`) so the
+//     overlapping read never reaches `ExternalMemoryInterface` at all. The
+//     reference at THIS boundary therefore has no screen, and a read staged
+//     over a buffered write would diverge by construction. The stimulus below
+//     consequently draws reads and writes from DISJOINT line-address spaces —
+//     which is exactly the input space the composed machine produces, since the
+//     sim's upstream screen guarantees it — and the screen itself is covered by
+//     the directed suite's same-line arbitration case and by
+//     `lsu_mem_if_sva.sv`'s `p_screened_read_yields`.
 //
 // NO `stall` PIN, AND THEREFORE NO `LockstepHarness`. Every other L3 in this
 // tree is built on `LockstepHarness`, whose whole time model is the global
@@ -48,11 +86,14 @@
 //   3       command ACCEPTED (fixed mode never asserts waitrequest)
 //   3 -> 3+D  the BFM's own delay: beat 0 lands D cycles after acceptance
 //   +3      beats 1..3, back to back                                       (+3)
-//   +1      final beat -> resp_valid_q (reassembly register)               (+1)
-//   +1      resp_valid_q -> response-metadata head                         (+1)
+//   +1      the LAST beat -> its resp_beat_valid_q presentation            (+1)
+//   +1      that presentation -> the response-metadata head                (+1)
 //
 // so the metadata head is valid during cycle N + D with N = 8, and the probe
-// below re-derives N empirically by running one lone read at D = 1.
+// below re-derives N empirically by running one lone read at D = 1. The
+// beat-granular return path costs exactly what the whole-line one did: the
+// assembly register the wrapper used to hold a line cost the cycle the last
+// beat's presentation now costs.
 //
 // The sim's own arithmetic: a request staged in cycle C is committed at the end
 // of C and admitted at C+1, completes L cycles of countdown later, and the
@@ -64,33 +105,24 @@
 // L = 17. Reads then match CYCLE FOR CYCLE, with no shim anywhere.
 //
 // ---------------------------------------------------------------------
-// THE THREE MEASURED DIVERGENCES (registered, asserted by shape, NOT hidden)
+// THE TWO MEASURED DIVERGENCES (registered, asserted by shape, NOT hidden)
 //
-// Every one of them has the same root: `FixedLatencyMemory` models a latency and
-// nothing else — no port, no bus, no bandwidth — while the RTL is a real
-// 256-bit Avalon port. Which of the three is worth closing, and in which
-// direction (the sim gains an occupancy model, or the divergence is accepted
-// flatly), is a REALIGNMENT-TIME USER DECISION and is deliberately not taken
-// here. Until it is taken, this TB measures all three and asserts their shape,
-// so a change in any of them fails the gate.
-//
-//   D1 — WRITE-ACK LATENCY. The RTL synthesizes the ack at the write burst's
-//        final-beat ACCEPTANCE (spec §5.6.1's adopted rule; the ack is what
-//        releases the L1's write-through set pin, and same-port ordering makes
-//        it safe there), so the ack head is valid at C + 8 — independent of D,
-//        because no part of the write path passes through the read return
-//        channel. The sim gives a write the full L and acks at C + L + 1. The
-//        RTL is therefore D = L - 7 cycles EARLY, and NO choice of D aligns
-//        both paths at once: reads need N + D = L + 1 and writes give N + 0,
-//        so alignment would need D = 0, which the BFM forbids (beat 0 cannot
-//        land on the acceptance cycle). At the default L = 17 the constant is
-//        exactly 10.
+// Both have the same root: `FixedLatencyMemory` models a latency and nothing
+// else — no port, no bus, no bandwidth — while the RTL is a real 256-bit Avalon
+// port. Which is worth closing, and in which direction (the sim gains an
+// occupancy model, or the divergence is accepted flatly), is a
+// REALIGNMENT-TIME USER DECISION and is deliberately not taken here. Until it
+// is taken, this TB measures both and asserts their shape, so a change in
+// either fails the gate.
 //
 //   D2 — WRITE THROUGHPUT / `wr_req_stall`. The sim admits one write per cycle
 //        forever and never asserts `next_request_stall()` (its in-flight deque
 //        is unbounded and its stall wire is never driven). The RTL sustains one
 //        write burst per LINE_BEATS + 1 = 5 cycles and asserts `wr_req_stall`
-//        as its 4-deep write queue's `full_q`.
+//        as its WRITE_Q_DEPTH-deep write queue's `full_q` — which, because the
+//        head is HELD for the whole burst it is sourcing beat by beat, refuses
+//        the WRITE_Q_DEPTH-th-plus-one back-to-back write rather than the
+//        WRITE_Q_DEPTH + 2-th a pop-at-handoff form would have taken.
 //
 //   D3 — READ RETURN BANDWIDTH. The sim completes each read L cycles after its
 //        own admission, so back-to-back admissions complete back to back — one
@@ -98,14 +130,15 @@
 //        LINE_BEATS = 4 cycles, so reads staged closer than that serialize and
 //        their heads arrive late.
 //
+// (The former D1 — the write-ack latency gap — is retired with the ack channel
+// itself; see WHAT IS DELIBERATELY EXCLUDED above.)
+//
 // THE TWO ARM CLASSES follow directly. A LEGALITY-BOUNDED arm caps the request
 // schedule to what the RTL sustains — requests at least kMinGap cycles apart,
 // which is the point past which neither the command engine nor the return
 // channel ever queues — and is an exact cycle-for-cycle green lockstep on the
-// read path and on `wr_req_stall`, with the write-ack head compared against
-// each side's OWN derived constant and the D1 gap asserted to be exactly
-// L - 7 on every write. An UNCONSTRAINED arm removes the cap, compares the
-// STREAMS (order and content of every response and every ack, which the
+// read path and on `wr_req_stall`. An UNCONSTRAINED arm removes the cap,
+// compares the STREAMS (order and content of every response, which the
 // bandwidth divergence does not perturb), and censuses D2 and D3 with numbers.
 #include "Vlsu_mem_cluster.h"
 #include "verilated.h"
@@ -134,6 +167,7 @@ namespace {
 using namespace rtl_lockstep;
 using rtl_tb::AvalonSlave;
 using rtl_tb::FixedLatencyMode;
+using rtl_tb::kAvlWords;
 using rtl_tb::kBeats;
 using rtl_tb::kLineWords;
 
@@ -143,10 +177,10 @@ constexpr uint32_t kLineBeats = static_cast<uint32_t>(kBeats);  // LINE_BEATS
 constexpr uint32_t kWriteQDepth = 4;                            // WRITE_Q_DEPTH
 constexpr uint32_t kMaxReadIds = 12;                            // MAX_READ_IDS
 
-// The RTL's structural depths, derived in the header and re-derived empirically
-// by probe_calibration().
+// The RTL's structural read depth, derived in the header and re-derived
+// empirically by probe_calibration(). There is no write counterpart any more:
+// the write path has no completion to time (see WHAT IS DELIBERATELY EXCLUDED).
 using rtl_tb::kStructReadDepth;
-using rtl_tb::kStructWriteDepth;
 
 // The request spacing past which neither the command engine nor the read return
 // channel ever queues: a write burst occupies the command engine for
@@ -193,6 +227,11 @@ public:
     uint32_t response_addr() const {
         return mem_.current_response_front().line_addr;
     }
+    // The reference's write-completion channel. It is DRAINED and never
+    // compared: the RTL has no ack channel at all (§5.6.1 posts writes), so
+    // there is nothing on the DUT to compare it against, and leaving it
+    // unpopped would step the reference differently from the way the sim's own
+    // client steps it (§5.3.3).
     bool has_write_ack() const { return mem_.current_has_write_ack(); }
     uint32_t write_ack_addr() const {
         return mem_.current_write_ack_front().line_addr;
@@ -256,7 +295,6 @@ public:
     explicit Dut(int delay) : slave(core, FixedLatencyMode{delay}) {
         drive(Inputs{});
         core.rd_resp_pop = 0;
-        core.wr_ack_pop = 0;
         slave.quiesce_inputs();
         core.rst_n = 0;
         core.clk = 0;
@@ -280,6 +318,14 @@ public:
         for (int w = 0; w < kLineWords; w++) {
             core.wr_req_data_q[w] = in.wr_valid ? write_word(in.wr_addr, w) : 0;
         }
+        // A CONSTANT FULL MASK. The sim's `set_next_write_request(line_addr)`
+        // carries no enables — the timing model is data-free — so there is no
+        // reference to drive a varying mask against here. The masked-record
+        // path is the directed suite's and the wrapper SVA's, where the Avalon
+        // slave model is the reference.
+        for (int b = 0; b < kBeats; b++) {
+            core.wr_req_be_q[b] = in.wr_valid ? 0xFFFFFFFFu : 0u;
+        }
     }
 
     void edge() {
@@ -287,7 +333,6 @@ public:
         core.eval();
         slave.post_edge();
         core.rd_resp_pop = 0;
-        core.wr_ack_pop = 0;
         core.clk = 0;
         core.eval();
     }
@@ -328,7 +373,6 @@ struct ArmResult {
     uint64_t sim_stall_cycles = 0;
     uint64_t late_response_events = 0;
     uint64_t late_response_cycles = 0;   // total lateness, RTL behind sim
-    uint64_t late_ack_events = 0;
     uint64_t max_response_lateness = 0;
     uint64_t held_write_cycles = 0;      // cycles a write was held by the stall
 };
@@ -361,8 +405,6 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
         return static_cast<unsigned>(rng() % 100u) < p;
     };
 
-    const uint64_t sim_head_latency = static_cast<uint64_t>(latency) + 1;
-
     // ---- the request schedule ----------------------------------------------
     struct Request {
         bool is_write = false;
@@ -380,8 +422,14 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
         for (size_t i = 0; i < scenario.requests; i++) {
             Request request;
             request.is_write = pct(scenario.write_pct);
-            request.addr =
-                (static_cast<uint32_t>(rng()) & 0x00FF'FF80u) + 0x0100'0000u;
+            // DISJOINT LINE SPACES BY DIRECTION. The read-ordering screen lives
+            // on the other side of this boundary in the sim (see WHAT IS
+            // DELIBERATELY EXCLUDED), so a read overlapping a buffered write is
+            // stimulus the composed machine never produces at this edge and the
+            // reference could not model. The high bit keeps the two apart by
+            // construction rather than by luck.
+            request.addr = (static_cast<uint32_t>(rng()) & 0x007F'FF80u) +
+                           (request.is_write ? 0x0100'0000u : 0x0200'0000u);
             request.cycle = cycle;
             schedule.push_back(request);
             const uint64_t span =
@@ -406,18 +454,15 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
     std::deque<uint32_t> rtl_writes;                      // addrs in issue order
     std::deque<std::pair<uint32_t, uint32_t>> sim_reads;  // (id, addr)
     std::deque<uint32_t> sim_writes;
-    std::map<uint32_t, std::vector<uint32_t>> captured;   // fill data by id
+    std::map<uint32_t, std::vector<uint32_t>> assembling;  // beats in progress
+    std::map<uint32_t, int> beats_seen;
+    std::map<uint32_t, std::vector<uint32_t>> captured;   // whole lines by id
     std::deque<Request> pending_reads;
     std::deque<Request> pending_writes_rtl;
     std::deque<Request> pending_writes_sim;
-    // Per-side derived expectations: the cycle each side's ack head is valid.
-    std::map<uint64_t, uint32_t> rtl_ack_due;   // cycle -> addr
-    std::map<uint64_t, uint32_t> sim_ack_due;
-    std::deque<std::pair<uint64_t, uint64_t>> ack_gap_check;  // rtl cycle, sim cycle
 
     const std::vector<std::string> names = {
-        "rd_resp_valid_q", "rd_resp_id_q", "rd_resp_addr_q",
-        "wr_req_stall",    "wr_ack_valid_q", "wr_ack_addr_q"};
+        "rd_resp_valid_q", "rd_resp_id_q", "rd_resp_addr_q", "wr_req_stall"};
     Sample expect(names.size());
     Sample got(names.size());
 
@@ -427,6 +472,8 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
     };
 
     size_t next_request = 0;
+    size_t seen_beats = 0;        // accepted Avalon beats already accounted for
+    uint32_t wr_burst_beat = 0;   // position inside the burst being accepted
     uint64_t cycle = 0;
     const uint64_t budget = (schedule.empty() ? 0 : schedule.back().cycle) +
                             scenario.requests * (kLineBeats + 2) +
@@ -440,8 +487,6 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
         const bool rtl_resp_valid = dut.core.rd_resp_valid_q != 0;
         const uint32_t rtl_resp_id = dut.core.rd_resp_id_q;
         const uint32_t rtl_resp_addr = dut.core.rd_resp_addr_q;
-        const bool rtl_ack_valid = dut.core.wr_ack_valid_q != 0;
-        const uint32_t rtl_ack_addr = dut.core.wr_ack_addr_q;
         const bool rtl_stall = dut.core.wr_req_stall != 0;
 
         const bool sim_resp_valid = sim.has_response();
@@ -467,16 +512,6 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
             expect[2] = sim_resp_valid ? SignalValue::scalar(ref_addr)
                                        : SignalValue::dont_care();
             expect[3] = SignalValue::flag(sim_stall);
-            // The write-ack head is compared against the RTL's OWN derived
-            // constant (D1: the two sides' ack latencies differ by L - 7, so a
-            // direct comparison would compare a divergence, not a DUT). The
-            // sim's side of the same event is checked below against its own
-            // constant, and the gap between the two is asserted per write.
-            const auto due = rtl_ack_due.find(cycle);
-            expect[4] = SignalValue::flag(due != rtl_ack_due.end());
-            expect[5] = due != rtl_ack_due.end()
-                            ? SignalValue::scalar(due->second)
-                            : SignalValue::dont_care();
 
             got[0] = SignalValue::flag(rtl_resp_valid);
             got[1] = rtl_resp_valid ? SignalValue::scalar(rtl_resp_id)
@@ -484,9 +519,6 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
             got[2] = rtl_resp_valid ? SignalValue::scalar(rtl_resp_addr)
                                     : SignalValue::dont_care();
             got[3] = SignalValue::flag(rtl_stall);
-            got[4] = SignalValue::flag(rtl_ack_valid);
-            got[5] = rtl_ack_valid ? SignalValue::scalar(rtl_ack_addr)
-                                   : SignalValue::dont_care();
 
             for (size_t i = 0; i < names.size(); i++) {
                 if (!expect[i].care()) continue;
@@ -495,23 +527,6 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
                     fail(cycle, names[i], expect[i].text(), got[i].text());
                     return result;
                 }
-            }
-
-            // The sim's own ack schedule, checked against ITS constant. Both
-            // halves of D1 are therefore measured rather than assumed, and a
-            // change on either side moves the asserted gap.
-            const auto sim_due = sim_ack_due.find(cycle);
-            if ((sim_due != sim_ack_due.end()) != sim_ack_valid) {
-                fail(cycle, "sim write-ack head (C + L + 1)",
-                     sim_due != sim_ack_due.end() ? "1" : "0",
-                     sim_ack_valid ? "1" : "0");
-                return result;
-            }
-            if (sim_ack_valid && sim_due->second != sim.write_ack_addr()) {
-                fail(cycle, "sim write-ack addr",
-                     std::to_string(sim_due->second),
-                     std::to_string(sim.write_ack_addr()));
-                return result;
             }
         } else {
             // NOT the heads: under D2/D3 the sim drains ahead of the RTL, so
@@ -547,9 +562,10 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
         // ---- this cycle's stimulus ------------------------------------------
         const bool pop_resp = rtl_resp_valid && pct(scenario.meta_pop_pct);
         if (rtl_resp_valid && !pop_resp) result.lazy_pop_cycles++;
-        // Acks are drained unconditionally, every cycle, on both sides
-        // (§5.3.3's deadlock rule).
-        const bool pop_rtl_ack = rtl_ack_valid;
+        // The REFERENCE's ack channel is drained unconditionally, every cycle
+        // (§5.3.3's deadlock rule, and the way the sim's own client steps it).
+        // There is no DUT counterpart to pop — see WHAT IS DELIBERATELY
+        // EXCLUDED in the header.
         const bool pop_sim_ack = sim_ack_valid;
         // A pop on one side only would desynchronize the metadata queues, so
         // the response pop is applied to whichever side has a head; in a bounded
@@ -632,7 +648,6 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
             in.wr_valid = true;
             in.wr_addr = pending_writes_rtl.front().addr;
             rtl_writes.push_back(in.wr_addr);
-            rtl_ack_due[cycle + kStructWriteDepth] = in.wr_addr;
             pending_writes_rtl.pop_front();
             result.writes++;
         } else if (!pending_writes_rtl.empty()) {
@@ -641,16 +656,12 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
         if (!pending_writes_sim.empty() && !sim_stall) {
             sim_write = pending_writes_sim.front().addr;
             sim_writes.push_back(*sim_write);
-            sim_ack_due[cycle + sim_head_latency] = *sim_write;
-            ack_gap_check.emplace_back(cycle + kStructWriteDepth,
-                                       cycle + sim_head_latency);
             pending_writes_sim.pop_front();
         }
 
         // ---- drive, observe, edge -------------------------------------------
         dut.drive(in);
         dut.core.rd_resp_pop = pop_resp ? 1 : 0;
-        dut.core.wr_ack_pop = pop_rtl_ack ? 1 : 0;
         dut.core.eval();
 
         // The read slot's own peek (lsu_mem_if's AMBIGUITY 1) is the claim
@@ -669,18 +680,58 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
             return result;
         }
 
-        // Single-presentation fill data: capture it or lose it.
-        if (dut.core.fill_data_valid_q) {
-            const uint32_t id = dut.core.fill_data_id_q;
+        // THE WRITE PATH RETIRES AT THE BUS, because that is the only place a
+        // posted write is observable at all: with no ack channel, "the write
+        // happened, once, in issue order" is a statement about the accepted
+        // command beats. Every burst's FIRST accepted beat must name the oldest
+        // write this client staged, which is no-loss, no-duplication and
+        // in-order in one check.
+        for (; seen_beats < dut.slave.accepted.size(); seen_beats++) {
+            const auto& beat = dut.slave.accepted[seen_beats];
+            if (beat.is_read) continue;
+            if (wr_burst_beat == 0) {
+                if (rtl_writes.empty() || rtl_writes.front() != beat.addr) {
+                    fail(cycle, "write burst order at the bus",
+                         rtl_writes.empty()
+                             ? "<none outstanding>"
+                             : std::to_string(rtl_writes.front()),
+                         std::to_string(beat.addr));
+                    return result;
+                }
+                rtl_writes.pop_front();
+            }
+            wr_burst_beat = (wr_burst_beat + 1) % static_cast<uint32_t>(kBeats);
+        }
+
+        // Single-presentation fill BEATS: capture them or lose them, in
+        // ascending index order under one id (§5.6.1 carried through the
+        // transport). The client's per-id line storage is where they land —
+        // the channel has nowhere else to put them.
+        if (dut.core.fill_beat_valid_q) {
+            const uint32_t id = dut.core.fill_beat_id_q;
+            const uint32_t idx = dut.core.fill_beat_idx_q;
             if (captured.count(id) != 0) {
-                fail(cycle, "fill data for a live id", "0", "1");
+                fail(cycle, "fill beat for an id whose line is complete", "0",
+                     "1");
                 return result;
             }
-            std::vector<uint32_t> line(static_cast<size_t>(kLineWords));
-            for (int w = 0; w < kLineWords; w++) {
-                line[static_cast<size_t>(w)] = dut.core.fill_data_q[w];
+            if (static_cast<int>(idx) != beats_seen[id]) {
+                fail(cycle, "fill beat index", std::to_string(beats_seen[id]),
+                     std::to_string(idx));
+                return result;
             }
-            captured.emplace(id, std::move(line));
+            std::vector<uint32_t>& line = assembling[id];
+            if (line.empty()) line.resize(static_cast<size_t>(kLineWords));
+            for (int w = 0; w < kAvlWords; w++) {
+                line[static_cast<size_t>(static_cast<int>(idx) * kAvlWords + w)]
+                    = dut.core.fill_beat_data_q[w];
+            }
+            beats_seen[id]++;
+            if (beats_seen[id] == kBeats) {
+                captured.emplace(id, line);
+                assembling.erase(id);
+                beats_seen[id] = 0;
+            }
         }
 
         if (pop_resp) {
@@ -732,20 +783,11 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
             }
             sim_reads.pop_front();
         }
-        if (pop_rtl_ack) {
-            if (rtl_writes.empty() || rtl_writes.front() != rtl_ack_addr) {
-                fail(cycle, "write-ack order",
-                     rtl_writes.empty() ? "<none outstanding>"
-                                        : std::to_string(rtl_writes.front()),
-                     std::to_string(rtl_ack_addr));
-                return result;
-            }
-            rtl_writes.pop_front();
-            if (rtl_ack_due.count(cycle) == 0) result.late_ack_events++;
-        }
         if (pop_sim_ack) {
+            // A check on THIS HARNESS's stepping of the reference, not on the
+            // DUT: the RTL has no ack channel to disagree with.
             if (sim_writes.empty() || sim_writes.front() != sim.write_ack_addr()) {
-                fail(cycle, "sim write-ack order",
+                fail(cycle, "sim write-ack order (harness self-check)",
                      sim_writes.empty() ? "<none outstanding>"
                                         : std::to_string(sim_writes.front()),
                      std::to_string(sim.write_ack_addr()));
@@ -758,8 +800,8 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
         sim.step(pop_sim_resp, pop_sim_ack, sim_read, sim_write);
 
         if (next_request == schedule.size() && pending_reads.empty() &&
-            rtl_reads.empty() &&
-            rtl_writes.empty() && sim_reads.empty() && sim_writes.empty() &&
+            rtl_reads.empty() && rtl_writes.empty() && wr_burst_beat == 0 &&
+            sim_reads.empty() && sim_writes.empty() &&
             pending_writes_rtl.empty() && pending_writes_sim.empty() &&
             sim.idle()) {
             cycle++;
@@ -778,22 +820,10 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
                             pending_writes_rtl.size()));
         return result;
     }
-    if (!captured.empty()) {
-        fail(cycle, "uncollected fill lines at end of arm", "0",
-             std::to_string(captured.size()));
+    if (!captured.empty() || !assembling.empty()) {
+        fail(cycle, "uncollected fill beats at end of arm", "0",
+             std::to_string(captured.size() + assembling.size()));
         return result;
-    }
-
-    // D1's shape, asserted per write: the RTL's ack head is EXACTLY L - 7
-    // cycles ahead of the sim's, every time, in both arm classes.
-    const uint64_t want_gap = static_cast<uint64_t>(bfm_delay(latency));
-    for (const auto& pair : ack_gap_check) {
-        if (pair.second - pair.first != want_gap) {
-            fail(cycle, "D1 write-ack divergence (sim cycle - rtl cycle)",
-                 std::to_string(want_gap),
-                 std::to_string(pair.second - pair.first));
-            return result;
-        }
     }
     return result;
 }
@@ -808,52 +838,35 @@ ArmResult run_arm(const Scenario& scenario, uint32_t seed, uint32_t latency,
 struct ProbeReport {
     std::optional<Divergence> divergence;
     uint64_t struct_read_depth = 0;
-    uint64_t struct_write_depth = 0;
     uint64_t read_head_latency = 0;
-    uint64_t ack_head_latency = 0;
     uint64_t first_stall_cycle = 0;
     uint64_t write_period = 0;
     uint64_t read_period = 0;
 };
 
-// A LONE read and, in a second run, a LONE write into an idle cluster at BFM
-// delay `delay`, returning the cycle each head becomes valid counted from the
-// cycle the request was presented. The two runs are separate because the two
-// requests contend: reads win the wrapper-face arbitration strictly, so a write
-// presented alongside a read measures the arbitration, not the write path.
-uint64_t probe_one(int delay, bool is_write);
-
-std::pair<uint64_t, uint64_t> probe_latencies(int delay) {
-    return {probe_one(delay, /*is_write=*/false),
-            probe_one(delay, /*is_write=*/true)};
-}
-
-uint64_t probe_one(int delay, bool is_write) {
+// A LONE read into an idle cluster at BFM delay `delay`, returning the cycle
+// the metadata head becomes valid counted from the cycle the request was
+// presented. There is no write counterpart: a posted write produces no head to
+// time, so the write path's constants are measured as BANDWIDTH below instead.
+uint64_t probe_read_latency(int delay) {
     Dut dut(delay);
     uint64_t read_head = 0;
-    uint64_t ack_head = 0;
     Inputs in;
-    if (is_write) {
-        in.wr_valid = true;
-        in.wr_addr = 0x0041'5800u;
-    } else {
-        in.rd_valid = true;
-        in.rd_addr = 0x0020'6C80u;
-        in.rd_id = 5;
-    }
+    in.rd_valid = true;
+    in.rd_addr = 0x0020'6C80u;
+    in.rd_id = 5;
 
     for (uint64_t cycle = 0; cycle < 256; cycle++) {
         dut.slave.drive();
         dut.core.eval();
         if (read_head == 0 && dut.core.rd_resp_valid_q) read_head = cycle;
-        if (ack_head == 0 && dut.core.wr_ack_valid_q) ack_head = cycle;
         dut.drive(cycle == 0 ? in : Inputs{});
         dut.core.eval();
         dut.slave.observe();
         dut.edge();
-        if (is_write ? ack_head != 0 : read_head != 0) break;
+        if (read_head != 0) break;
     }
-    return is_write ? ack_head : read_head;
+    return read_head;
 }
 
 // D2's shape: the client presents a write EVERY cycle from cycle 0 and never
@@ -875,7 +888,6 @@ void probe_write_bandwidth(int delay, ProbeReport& report) {
         in.wr_valid = true;
         in.wr_addr = static_cast<uint32_t>(next_addr);
         dut.drive(in);
-        dut.core.wr_ack_pop = dut.core.wr_ack_valid_q ? 1 : 0;
         dut.core.eval();
         dut.slave.observe();
         if (!stall) {
@@ -947,44 +959,29 @@ ProbeReport probe_calibration(uint32_t latency) {
     }
 
     // The structural depth, measured rather than transcribed: at the minimum
-    // BFM delay the composed read latency is N + 1 and the write path's is N.
-    const auto minimal = probe_latencies(1);
-    report.struct_read_depth = minimal.first - 1;
-    report.struct_write_depth = minimal.second;
+    // BFM delay the composed read latency is N + 1.
+    report.struct_read_depth = probe_read_latency(1) - 1;
     if (report.struct_read_depth != kStructReadDepth) {
         return fail("structural read depth (client stage -> metadata head)",
                     std::to_string(kStructReadDepth),
                     std::to_string(report.struct_read_depth));
     }
-    if (report.struct_write_depth != kStructWriteDepth) {
-        return fail("structural write depth (client stage -> ack head)",
-                    std::to_string(kStructWriteDepth),
-                    std::to_string(report.struct_write_depth));
-    }
 
-    // And at the calibrated delay the read path matches the sim's L + 1 while
-    // the write path does not move at all — D1 in its cleanest form.
+    // And at the calibrated delay the read path matches the sim's L + 1.
     const int delay = bfm_delay(latency);
-    const auto calibrated = probe_latencies(delay);
-    report.read_head_latency = calibrated.first;
-    report.ack_head_latency = calibrated.second;
+    report.read_head_latency = probe_read_latency(delay);
     if (report.read_head_latency != static_cast<uint64_t>(latency) + 1) {
         return fail("calibrated read head latency", std::to_string(latency + 1),
                     std::to_string(report.read_head_latency));
     }
-    if (report.ack_head_latency != kStructWriteDepth) {
-        return fail("write-ack head latency (independent of the BFM delay)",
-                    std::to_string(kStructWriteDepth),
-                    std::to_string(report.ack_head_latency));
-    }
 
     probe_write_bandwidth(delay, report);
-    // The write queue is WRITE_Q_DEPTH deep and two entries leave it before the
-    // bus engine is busy (the command register takes one and the wrapper takes
-    // the next), so the first refused push is on cycle WRITE_Q_DEPTH + 2.
-    if (report.first_stall_cycle != kWriteQDepth + 2) {
+    // The write queue is WRITE_Q_DEPTH deep and NOTHING downstream holds a
+    // second copy of a record: the head is HELD while the beat presenter
+    // sources from it, so the first refused push is on cycle WRITE_Q_DEPTH.
+    if (report.first_stall_cycle != kWriteQDepth) {
         return fail("first wr_req_stall cycle under a continuous write client",
-                    std::to_string(kWriteQDepth + 2),
+                    std::to_string(kWriteQDepth),
                     std::to_string(report.first_stall_cycle));
     }
     if (report.write_period != kLineBeats + 1) {
@@ -1102,12 +1099,8 @@ int main(int argc, char** argv) {
     std::cout << "PROBE lsu_mem_if sim_latency=" << latency
               << " bfm_delay=" << delay
               << " struct_read_depth=" << probes.struct_read_depth
-              << " struct_write_depth=" << probes.struct_write_depth
               << " read_head_latency=" << probes.read_head_latency
               << " sim_read_head_latency=" << (latency + 1)
-              << " ack_head_latency=" << probes.ack_head_latency
-              << " sim_ack_head_latency=" << (latency + 1)
-              << " D1_write_ack_divergence=-" << delay
               << " D2_first_stall_cycle=" << probes.first_stall_cycle
               << " D2_write_period=" << probes.write_period
               << " D2_sim_write_period=1"
@@ -1163,7 +1156,6 @@ int main(int argc, char** argv) {
             totals.sim_stall_cycles += result.sim_stall_cycles;
             totals.late_response_events += result.late_response_events;
             totals.late_response_cycles += result.late_response_cycles;
-            totals.late_ack_events += result.late_ack_events;
             totals.held_write_cycles += result.held_write_cycles;
             if (result.max_response_lateness > totals.max_response_lateness) {
                 totals.max_response_lateness = result.max_response_lateness;
@@ -1238,13 +1230,13 @@ int main(int argc, char** argv) {
               << " fill_lines_checked=" << totals.lines_checked
               << " lazy_head_cycles=" << totals.lazy_pop_cycles
               << " signal_comparisons=" << totals.comparisons << "\n";
-    std::cout << "CENSUS lsu_mem_if divergence D1_write_ack_early_cycles="
-              << delay << " D2_rtl_stall_cycles=" << totals.rtl_stall_cycles
+    std::cout << "CENSUS lsu_mem_if divergence"
+              << " D2_rtl_stall_cycles=" << totals.rtl_stall_cycles
               << " D2_sim_stall_cycles=" << totals.sim_stall_cycles
               << " D2_held_write_cycles=" << totals.held_write_cycles
               << " D3_sim_ahead_cycles=" << totals.late_response_cycles
               << " D3_late_responses=" << totals.late_response_events
               << " D3_max_response_lateness=" << totals.max_response_lateness
-              << " late_ack_pops=" << totals.late_ack_events << "\n";
+              << " excluded=write_ack_channel,wr_req_be_q,read_screen\n";
     return 0;
 }

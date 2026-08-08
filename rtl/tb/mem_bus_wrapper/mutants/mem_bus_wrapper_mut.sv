@@ -18,51 +18,77 @@
 //   MUT_STALL_WRITE_ONLY  req_stall covers write bursts only, so a read command
 //                         still on the bus reports the engine free and a second
 //                         request is captured on top of it.
-//   MUT_ACK_AT_FIRST_BEAT The ack is synthesized at the burst's FIRST accepted
-//                         beat instead of its last, releasing the L1's
-//                         write-through set pin three beats before the data has
-//                         reached the port.
-//   MUT_RESP_EVERY_BEAT   The response register fires on every readdatavalid
-//                         beat rather than on the fourth, so a line is
-//                         presented four times and three of them carry a
-//                         partly-assembled payload.
-//   MUT_RESP_LEAD_ONE     Reassembly completes one beat early: the response
-//                         lands after the THIRD beat, with the fourth beat's
-//                         data missing and the beat counter re-based.
+//   MUT_ADDR_LIVE         The Avalon address is driven from the live client
+//                         input rather than the captured command, so a command
+//                         in flight follows whatever the client presents next.
+//                         Shares a killing scenario with MUT_STALL_WRITE_ONLY:
+//                         both defects are only observable on a cycle a SECOND
+//                         request is presented while the first command is still
+//                         on the bus, which is the one thing that scenario
+//                         does.
+//   MUT_BE_ALL_ONES       Every write beat drives full byte enables instead of
+//                         the presented record's own mask. The burst shape, the
+//                         beat count, the addresses and the data are all
+//                         untouched — a written-around store miss simply writes
+//                         bytes its lanes never named, which is the §5.3 policy
+//                         silently undone.
+//   MUT_BEAT_TAKEN_IGNORES_STALL
+//                         The combinational-backward beat wire drops its
+//                         `!waitrequest` term, so it reports an acceptance on a
+//                         cycle the slave REFUSED the beat. The producer above
+//                         advances its beat pointer through the refusal and the
+//                         beat is lost; on a quiescent bus the two forms are
+//                         indistinguishable, which is why the storm scenario is
+//                         its only killer.
+//   MUT_RESP_LINE_ONLY    The response register fires only on a line's LAST
+//                         beat rather than on every one, so three quarters of
+//                         every fetched line are never presented at all.
+//   MUT_RESP_LEAD_ONE     The line retires one beat early: the pending id is
+//                         popped and the beat counter re-based at the THIRD
+//                         beat, so beat indices run 0,1,2,0,... and every line
+//                         after the first carries the wrong id.
 //   MUT_ID_AT_ISSUE       The response echoes the most recently ISSUED id
 //                         instead of the pending queue's head, which is
 //                         indistinguishable from correct whenever at most one
 //                         read is outstanding.
-//   MUT_ADDR_LIVE         The Avalon address is driven from the live client
-//                         input rather than the captured command, so a burst in
-//                         flight follows whatever the client presents next.
-//   MUT_BEAT_STATIC       Every write beat carries the line's FIRST 256-bit
-//                         slice; the burst shape, the beat count and the ack
-//                         timing are all untouched.
+//
+// RETIRED with the write-around adoption: MUT_ACK_AT_FIRST_BEAT (the wrapper
+// synthesizes no write completion — Avalon-MM posts writes, §5.6.1, so the
+// clause it broke no longer exists) and MUT_BEAT_STATIC, whose target clause —
+// the write burst's beat-select mux — lives in `lsu_mem_if`'s head-hold
+// presenter, and whose arm lives with it (tb/lsu_mem_if/mutants/).
 
 module mem_bus_wrapper_mut (
     input  logic                            clk,
     input  logic                            rst_n,
 
     // SM-side request in (REGISTERED forward: producer's flop outputs).
+    // On a write, req_wdata_q / req_wbe_q carry ONE BEAT of the burst.
     input  logic                            req_valid_q,
     input  logic                            req_write_q,
     input  logic [lsu_pkg::ADDR_W-1:0]      req_addr_q,
     input  logic [lsu_pkg::MEM_ID_W-1:0]    req_id_q,     // reads only
-    input  logic [lsu_pkg::LINE_W-1:0]      req_wdata_q,  // writes only
+    input  logic [lsu_pkg::AVL_DATA_W-1:0]  req_wdata_q,  // writes only
+    input  logic [lsu_pkg::AVL_BE_W-1:0]    req_wbe_q,    // writes only
 
     // Backward control out (COMBINATIONAL: producer = this wrapper,
-    // consumer = the SM-side transport; asserted = blocking).
+    // consumer = the SM-side transport; asserted = blocking, i.e. no new
+    // request may be captured this cycle).
     output logic                            req_stall,
 
-    // SM-side read response out (REGISTERED forward, guaranteed-accept).
-    output logic                            resp_valid_q,
-    output logic [lsu_pkg::MEM_ID_W-1:0]    resp_id_q,
-    output logic [lsu_pkg::LINE_W-1:0]      resp_data_q,
+    // Backward control out (COMBINATIONAL: producer = this wrapper,
+    // consumer = the SM-side transport; asserted = the presented write beat
+    // was accepted on the bus this cycle, so the producer may advance).
+    output logic                            wr_beat_taken,
 
-    // SM-side write ack out (REGISTERED forward, guaranteed-accept; one
-    // single-cycle pulse per accepted write burst).
-    output logic                            writeack_valid_q,
+    // SM-side read response out (REGISTERED forward, guaranteed-accept). ONE
+    // BEAT per presentation: `resp_beat_idx_q` names the beat's quarter of the
+    // line, and the LINE_BEATS beats of one read are presented in ascending
+    // index order under one id (§5.6.1 in-order returns).
+    output logic                            resp_beat_valid_q,
+    output logic [lsu_pkg::MEM_ID_W-1:0]    resp_id_q,
+    output logic [$clog2(lsu_pkg::LINE_BEATS)-1:0] resp_beat_idx_q,
+    output logic [lsu_pkg::AVL_DATA_W-1:0]  resp_data_q,
 
     // Avalon-MM master (the f2h_sdram bidirectional port, §5.6.1).
     output logic                            avl_read,
@@ -76,8 +102,6 @@ module mem_bus_wrapper_mut (
     input  logic [lsu_pkg::AVL_DATA_W-1:0]  avl_readdata
 );
 
-    localparam int unsigned LINE_W     = lsu_pkg::LINE_W;
-    localparam int unsigned AVL_W      = lsu_pkg::AVL_DATA_W;
     localparam int unsigned BEATS      = lsu_pkg::LINE_BEATS;
     localparam int unsigned BEAT_W     = $clog2(BEATS);
     localparam int unsigned ID_W       = lsu_pkg::MEM_ID_W;
@@ -106,21 +130,18 @@ module mem_bus_wrapper_mut (
 
     logic                       cmd_accept;   // this cycle's command beat is taken
     logic                       rd_issued;    // read command accepted this cycle
-    logic                       wr_last_beat; // final write beat accepted this cycle
 
 `ifdef MUT_STALL_WRITE_ONLY
-    assign req_stall    = (state_q == MBW_WRITE);
+    assign req_stall     = (state_q == MBW_WRITE);
 `else
-    assign req_stall    = (state_q != MBW_IDLE);
+    assign req_stall     = (state_q != MBW_IDLE);
 `endif
-    assign cmd_accept   = !avl_waitrequest;
-    assign rd_issued    = (state_q == MBW_READ) && cmd_accept;
-`ifdef MUT_ACK_AT_FIRST_BEAT
-    assign wr_last_beat = (state_q == MBW_WRITE) && cmd_accept
-                          && (wr_beat_q == '0);
+    assign cmd_accept    = !avl_waitrequest;
+    assign rd_issued     = (state_q == MBW_READ) && cmd_accept;
+`ifdef MUT_BEAT_TAKEN_IGNORES_STALL
+    assign wr_beat_taken = (state_q == MBW_WRITE);
 `else
-    assign wr_last_beat = (state_q == MBW_WRITE) && cmd_accept
-                          && (wr_beat_q == BEAT_LAST);
+    assign wr_beat_taken = (state_q == MBW_WRITE) && cmd_accept;
 `endif
 
     always_ff @(posedge clk) begin
@@ -154,25 +175,27 @@ module mem_bus_wrapper_mut (
         end
     end
 
-    // The captured operand record. addr/write are consumed by the Avalon
-    // command outputs; wdata by the beat mux; id by the pending queue push.
-    // no-reset: cmd_addr_q / cmd_wdata_q / cmd_id_q are only consumed while
-    // state_q (reset) is in MBW_READ / MBW_WRITE, which is only reachable
-    // through the capturing accept.
+    // The captured command header. addr/write are consumed by the Avalon
+    // command outputs; id by the pending queue push. THE WRITE PAYLOAD IS NOT
+    // CAPTURED — the producer holds the burst and presents one beat at a time,
+    // which is what keeps a whole line from being registered twice.
+    // no-reset: cmd_addr_q / cmd_id_q are only consumed while state_q (reset)
+    // is in MBW_READ / MBW_WRITE, which is only reachable through the
+    // capturing accept.
     logic [lsu_pkg::ADDR_W-1:0] cmd_addr_q;
     logic [ID_W-1:0]            cmd_id_q;
-    logic [LINE_W-1:0]          cmd_wdata_q;
 
     always_ff @(posedge clk) begin
         if ((state_q == MBW_IDLE) && req_valid_q) begin
-            cmd_addr_q  <= req_addr_q;
-            cmd_id_q    <= req_id_q;
-            cmd_wdata_q <= req_wdata_q;
+            cmd_addr_q <= req_addr_q;
+            cmd_id_q   <= req_id_q;
         end
     end
 
     // Avalon command outputs: pure functions of state that advances only on
     // !avl_waitrequest, satisfying the hold-while-stalled rule structurally.
+    // The write beat and its enables come straight off the producer's beat
+    // register, which advances on the same acceptance.
     assign avl_read       = (state_q == MBW_READ);
     assign avl_write      = (state_q == MBW_WRITE);
 `ifdef MUT_ADDR_LIVE
@@ -181,25 +204,12 @@ module mem_bus_wrapper_mut (
     assign avl_address    = cmd_addr_q;
 `endif
     assign avl_burstcount = BC_BEATS;
+    assign avl_writedata  = req_wdata_q;
+`ifdef MUT_BE_ALL_ONES
     assign avl_byteenable = '1;
-`ifdef MUT_BEAT_STATIC
-    assign avl_writedata  = cmd_wdata_q[0 +: AVL_W];
 `else
-    assign avl_writedata  = cmd_wdata_q[wr_beat_q*AVL_W +: AVL_W];
+    assign avl_byteenable = (state_q == MBW_WRITE) ? req_wbe_q : '1;
 `endif
-
-    // -----------------------------------------------------------------
-    // Write-ack synthesis (§5.6.1 adopted rule: final-beat acceptance)
-    // -----------------------------------------------------------------
-    // A single-cycle pulse per burst; pulses cannot pile up because a burst
-    // takes at least BEATS+1 cycles end to end, so no counter or queue.
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            writeack_valid_q <= 1'b0;
-        end else begin
-            writeack_valid_q <= wr_last_beat;
-        end
-    end
 
     // -----------------------------------------------------------------
     // Pending-read-id queue (in-order returns, §5.6.1)
@@ -236,31 +246,32 @@ module mem_bus_wrapper_mut (
                               && (|unused_pend_size_q) && (|unused_pend_pushes_q);
 
     // -----------------------------------------------------------------
-    // Read-return reassembly
+    // Read-return beat presentation
     // -----------------------------------------------------------------
     // Beats of the oldest outstanding line arrive in order (possibly with
     // gaps, possibly interleaved with an ongoing write burst — the return
-    // path is independent of the request engine). Beats 0..BEATS-2
-    // accumulate in rd_asm_q; the final beat completes the line combined
-    // with the accumulator, so the response registers load once per line.
+    // path is independent of the request engine). The beat counter is the
+    // whole attribution mechanism: it names the beat's quarter and, at
+    // BEAT_LAST, retires the pending id. Nothing accumulates.
     logic [BEAT_W-1:0]          rd_beat_q;
-    logic [LINE_W-AVL_W-1:0]    rd_asm_q;
 
 `ifdef MUT_RESP_LEAD_ONE
-    assign rd_last_beat = avl_readdatavalid && (rd_beat_q == BEAT_LAST - BEAT_ONE);
+    localparam int unsigned BEATS_M2 = BEATS - 2;
+    localparam logic [BEAT_W-1:0] BEAT_EARLY = BEATS_M2[BEAT_W-1:0];
+    assign rd_last_beat = avl_readdatavalid && (rd_beat_q == BEAT_EARLY);
 `else
     assign rd_last_beat = avl_readdatavalid && (rd_beat_q == BEAT_LAST);
 `endif
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            rd_beat_q    <= '0;
-            resp_valid_q <= 1'b0;
+            rd_beat_q         <= '0;
+            resp_beat_valid_q <= 1'b0;
         end else begin
-`ifdef MUT_RESP_EVERY_BEAT
-            resp_valid_q <= avl_readdatavalid;
+`ifdef MUT_RESP_LINE_ONLY
+            resp_beat_valid_q <= rd_last_beat;
 `else
-            resp_valid_q <= rd_last_beat;
+            resp_beat_valid_q <= avl_readdatavalid;
 `endif
             if (avl_readdatavalid) begin
                 rd_beat_q <= rd_last_beat ? '0 : rd_beat_q + BEAT_ONE;
@@ -268,25 +279,19 @@ module mem_bus_wrapper_mut (
         end
     end
 
-    // no-reset: rd_asm_q is only consumed through resp_data_q, whose
-    // consumer is gated by resp_valid_q (reset); a slice is always written
-    // before the beat counter can pass it.
+    // no-reset: the beat payload is only consumed when resp_beat_valid_q
+    // (reset) is set, and every presented beat loads it in full. The id comes
+    // off the pending queue's head, which is popped by the LAST beat and so
+    // still names this line on every beat of it.
     always_ff @(posedge clk) begin
-        if (avl_readdatavalid && !rd_last_beat) begin
-            rd_asm_q[rd_beat_q*AVL_W +: AVL_W] <= avl_readdata;
-        end
-    end
-
-    // no-reset: resp_data_q / resp_id_q are only consumed when resp_valid_q
-    // (reset) is set.
-    always_ff @(posedge clk) begin
-        if (rd_last_beat) begin
-            resp_data_q <= {avl_readdata, rd_asm_q};
+        if (avl_readdatavalid) begin
+            resp_data_q     <= avl_readdata;
 `ifdef MUT_ID_AT_ISSUE
-            resp_id_q   <= cmd_id_q;
+            resp_id_q       <= cmd_id_q;
 `else
-            resp_id_q   <= pend_head_id_q;
+            resp_id_q       <= pend_head_id_q;
 `endif
+            resp_beat_idx_q <= rd_beat_q;
         end
     end
 

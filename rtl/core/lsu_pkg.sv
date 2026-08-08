@@ -48,8 +48,9 @@ package lsu_pkg;
     // ---------------------------------------------------------------------
     // Write-path queue depth (spec §5.3.2)
     //
-    // The number of whole-line write-throughs the SM-side transport buffers
-    // ahead of the external-memory port. It RESTATES the sim's
+    // The number of masked store records (line address + line data + per-byte
+    // enables, spec §5.3.2) the SM-side transport buffers ahead of the
+    // external-memory port. It RESTATES the sim's
     // `write_buffer_depth` (default 4) — the same architectural knob the
     // DRAMSim3 backend's write-region sizing multiplies (§5.6) — because the
     // two live in different homes: there it is a `SimConfig` field, here a
@@ -59,25 +60,13 @@ package lsu_pkg;
     localparam int unsigned WRITE_Q_DEPTH = 4;
 
     // ---------------------------------------------------------------------
-    // Outstanding-write ceiling (spec §5.3.2)
-    //
-    // The global cap on enqueued-but-unacked write-throughs across all sets,
-    // enforced as enqueue backpressure by `l1_pin_file`. It RESTATES the sim's
-    // `max_outstanding_writes` (default 32) for the same reason WRITE_Q_DEPTH
-    // restates `write_buffer_depth`: there it is a `SimConfig` field, here a
-    // package constant. A change to one is a change to both, and the merge
-    // point is spec §5.3.2's *Write-through pinning and the outstanding-write
-    // cap* paragraph, the shared source of truth. It must be >= 1 (a cap of 0
-    // deadlocks every store) and should be >= WRITE_Q_DEPTH, or part of the
-    // write queue is structurally unreachable.
-    localparam int unsigned MAX_OUTSTANDING_WRITES = 32;
-
-    // ---------------------------------------------------------------------
     // Avalon attach shape (spec §5.6.1 — the Cyclone V f2h_sdram contract)
     //
     // One 256-bit bidirectional Avalon-MM port; a line moves as one
     // LINE_BEATS-beat burst. BURSTCOUNT_W is the f2h port's fixed 11-bit
-    // burstcount width (TRM cv_5v4 table 12-15), not a function of
+    // burstcount width (TRM cv_5v4 2014.12.15, table 11-15 "Avalon-MM
+    // Bidirectional Port Signals" — chapter/table numbering varies by
+    // edition), not a function of
     // LINE_BEATS: the port pin is that wide regardless of the value driven.
     localparam int unsigned AVL_DATA_W   = 256;
     localparam int unsigned AVL_BE_W     = AVL_DATA_W / 8;  // 32

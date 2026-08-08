@@ -48,9 +48,10 @@
 // `rd_en && wr_en` on the SAME row in the same cycle yields an UNDEFINED line
 // on `rd_line_q`. The stored value is unaffected — the write always lands. THE
 // PARENT MAKES THAT CASE UNREACHABLE: `l1_data_array`'s grant rule refuses a
-// reader whose row equals the row of any store whose writes are still
-// outstanding, so whenever both ports are enabled in one cycle the rows differ
-// (see its PORT SERIALIZATION section).
+// reader whose row equals the row of any WRITER — a scatter or a beat-sourced
+// fill install — whose writes are still outstanding, so whenever both ports
+// are enabled in one cycle the rows differ (see its PORT SERIALIZATION
+// section).
 //
 // WHY OUTPUT_REG IS 1. The parent's beat schedule is built around a TWO-CYCLE
 // read: the array read is issued on the grant cycle, the select stage takes the

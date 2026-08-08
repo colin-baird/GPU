@@ -103,13 +103,17 @@ if(BUILD_TESTS)
     # generic form must stay lint-clean on its own.
     add_rtl_unit(NAME l1_mshr_eight TOP l1_mshr FLIST l1_mshr.f
                  VFLAGS -GNUM_MSHRS=8)
+    add_rtl_unit(NAME l1_fill_skid TOP l1_fill_skid FLIST l1_fill_skid.f)
+    # A wider file changes the skid's index width AND its depth (the depth is
+    # NUM_MSHRS x LINE_BEATS, the structural ceiling), so the generic form takes
+    # a different elaboration path and must stay lint-clean on its own.
+    add_rtl_unit(NAME l1_fill_skid_eight TOP l1_fill_skid FLIST l1_fill_skid.f
+                 VFLAGS -GNUM_MSHRS=8)
     add_rtl_unit(NAME l1_pin_file TOP l1_pin_file FLIST l1_pin_file.f)
-    # A narrower cap shrinks the outstanding-write queue to a depth where the
-    # match scan, the insertion one-hot and the shift loops all hit their
-    # degenerate bounds, and a smaller set count changes the decoder/mux
-    # geometry; both must stay lint-clean.
+    # A smaller set count changes the pin vector's decoder/mux geometry, so
+    # that elaboration path must stay lint-clean too.
     add_rtl_unit(NAME l1_pin_file_small TOP l1_pin_file FLIST l1_pin_file.f
-                 VFLAGS -GLINES=64 -GMAX_OUTSTANDING_WRITES=4)
+                 VFLAGS -GLINES=64)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -139,6 +143,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_l1_tag_array.f)
     add_rtl_unit(NAME synth_probe_l1_mshr TOP synth_probe_l1_mshr
                  FLIST synth_probe_l1_mshr.f)
+    add_rtl_unit(NAME synth_probe_l1_fill_skid TOP synth_probe_l1_fill_skid
+                 FLIST synth_probe_l1_fill_skid.f)
     add_rtl_unit(NAME synth_probe_mem_cluster TOP synth_probe_mem_cluster
                  FLIST synth_probe_mem_cluster.f)
 endif()
@@ -999,10 +1005,12 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # The directed L1 suite for the same unit, now that its shape is
         # settled (timing closed, P17 harvested, the D1/D2/D3 disposition
         # taken): the cycle relations the smoke sweep only checked as streams
-        # -- the stall/command equality, the ack one cycle after the final
-        # accepted beat, the response one cycle after the FOURTH readdatavalid
-        # beat, the pending queue at its depth-12 boundary. Its bound SVA and
-        # the pending queue's own checker ride along; both X modes (rule 5).
+        # -- the stall/command equality, `wr_beat_taken` as an equality with a
+        # write beat's acceptance, the per-beat read presentation one cycle
+        # after EACH readdatavalid with its own ascending index, the per-beat
+        # byte enables a masked burst carries, and the pending queue at its
+        # depth-12 boundary. Its bound SVA and the pending queue's own checker
+        # ride along; both X modes (rule 5).
         set(MBW_SVA
             ${CMAKE_CURRENT_SOURCE_DIR}/formal/mem_bus_wrapper_sva.sv
             ${CMAKE_CURRENT_SOURCE_DIR}/formal/mem_bus_wrapper_bind.sv
@@ -1036,16 +1044,23 @@ if(BUILD_TESTS AND VERILATOR_BIN)
              ${CMAKE_CURRENT_SOURCE_DIR}/core/mem_bus_wrapper.sv)
         list(APPEND MEM_BUS_WRAPPER_MUT_FILES
              ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_bus_wrapper/mutants/mem_bus_wrapper_mut.sv)
-        set(MBW_MUTATIONS STALL_WRITE_ONLY ACK_AT_FIRST_BEAT RESP_EVERY_BEAT
-                          RESP_LEAD_ONE ID_AT_ISSUE ADDR_LIVE BEAT_STATIC)
+        # Each arm is paired with the scenario that expresses ITS OWN target
+        # clause, so the CTest name says what the arm broke. STALL_WRITE_ONLY
+        # and ADDR_LIVE genuinely share one: both are invisible until a SECOND
+        # request is presented while the first command is still on the bus (the
+        # stall arm lets it be captured on top, the address arm lets the live
+        # input reach the bus), and that scenario is the only one that does it.
+        set(MBW_MUTATIONS STALL_WRITE_ONLY ADDR_LIVE BE_ALL_ONES
+                          BEAT_TAKEN_IGNORES_STALL RESP_LINE_ONLY RESP_LEAD_ONE
+                          ID_AT_ISSUE)
         set(MBW_MUT_SCENARIOS
-            "MemBusWrapper: req_stall is the engine presenting a command (mutant)"
-            "MemBusWrapper: the write ack lands the cycle after the final beat (mutant)"
-            "MemBusWrapper: the read response lands the cycle after the fourth beat (mutant)"
+            "MemBusWrapper: a command in flight holds the engine and its captured address (mutant)"
+            "MemBusWrapper: a command in flight holds the engine and its captured address (mutant)"
+            "MemBusWrapper: a write burst is four masked beats and no completion (mutant)"
+            "MemBusWrapper: a refused write beat is held rather than lost (mutant)"
+            "MemBusWrapper: each read beat is presented the cycle after it returns (mutant)"
             "MemBusWrapper: response timing counts beats rather than cycles (mutant)"
-            "MemBusWrapper: twelve reads outstanding return in issue order (mutant)"
-            "MemBusWrapper: the write ack lands the cycle after the final beat (mutant)"
-            "MemBusWrapper: a refused write beat is held rather than lost (mutant)")
+            "MemBusWrapper: twelve reads outstanding return in issue order (mutant)")
         list(LENGTH MBW_MUTATIONS _mbw_mut_n)
         math(EXPR _mbw_mut_last "${_mbw_mut_n} - 1")
         foreach(_i RANGE ${_mbw_mut_last})
@@ -1090,10 +1105,11 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # lsu_mem_if: the bring-up smoke sweep, kept beside the directed suite
         # below -- the DUT is the COMPOSED lsu_mem_cluster
         # (transport + bus wrapper), because the transport's client face only
-        # means anything against a real bus: the response/ack pairing and the
+        # means anything against a real bus: the response pairing and the
         # read-over-write arbitration are claims about what the Avalon face does
-        # in response to what the client face was told. Shares the tb/mem_common/
-        # Avalon slave model with the wrapper's own TB.
+        # in response to what the client face was told, and a POSTED write is
+        # only observable there at all. Shares the tb/mem_common/ Avalon slave
+        # model with the wrapper's own TB.
         rtl_read_filelist(LSU_MEM_CLUSTER_FILES lsu_mem_cluster.f)
         foreach(xmode IN ITEMS 0 unique)
             set(_tb tb_rtl_lsu_mem_if_x${xmode})
@@ -1113,10 +1129,12 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # The directed L1 suite for the settled transport: the claims the smoke
         # sweep only checked as streams -- twelve reads staged on consecutive
         # cycles all taken (the read slot has no backward wire), wr_req_stall as
-        # the write queue's exact capacity and period, read-over-write with two
-        # contenders in ONE cycle, no preemption of a burst in flight, and the
-        # single-presentation fill channel against a metadata head left
-        # standing. Both SVA checkers are bound in (the transport's and the bus
+        # the write queue's exact capacity and period at the head-hold pop
+        # point, read-over-write with two contenders in ONE cycle and its
+        # same-line mirror where the read-ordering screen makes the read yield,
+        # no preemption of a burst in flight, the masked record's per-beat byte
+        # enables at the bus, and the single-presentation fill BEATS against a
+        # metadata head left standing. Both SVA checkers are bound in (the transport's and the bus
         # wrapper's) along with the fifo_reg checker their queues share; both X
         # modes (rule 5).
         set(LSU_SVA
@@ -1156,17 +1174,22 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         list(APPEND LSU_MUT_FILES
              ${CMAKE_CURRENT_SOURCE_DIR}/tb/lsu_mem_if/mutants/lsu_mem_if_mut.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/tb/lsu_mem_if/mutants/lsu_mem_cluster_mut.sv)
+        # As above, each arm names the scenario that expresses its own clause.
+        # WR_PUSH_IGNORES_STALL and BEAT_STATIC share one: it is the only
+        # scenario that streams many MASKED records through the queue under
+        # back-pressure, which is what the admission gate and the beat source
+        # respectively need in order to be observable at the far face.
         set(LSU_MUTATIONS WRITES_OVER_READS PREEMPT_IN_FLIGHT
-                          WR_PUSH_IGNORES_STALL META_ADDR_LIVE ACK_ADDR_LIVE
+                          WR_PUSH_IGNORES_STALL BEAT_STATIC META_ADDR_LIVE
                           SLOT_STAGED_LOW FILL_STICKY)
         set(LSU_MUT_SCENARIOS
             "LsuMemIf: a read staged with a write wins the command channel (mutant)"
             "LsuMemIf: a read never preempts a burst in flight (mutant)"
-            "LsuMemIf: wr_req_stall is the write queue at capacity (mutant)"
+            "LsuMemIf: the write queue's capacity and each record's own beats at the bus (mutant)"
+            "LsuMemIf: the write queue's capacity and each record's own beats at the bus (mutant)"
+            "LsuMemIf: a mixed storm holds the completion pairing and the bus write order (mutant)"
             "LsuMemIf: twelve reads staged on consecutive cycles are all taken (mutant)"
-            "LsuMemIf: wr_req_stall is the write queue at capacity (mutant)"
-            "LsuMemIf: twelve reads staged on consecutive cycles are all taken (mutant)"
-            "LsuMemIf: fill data is presented once while metadata waits (mutant)")
+            "LsuMemIf: fill beats are presented once while the metadata head waits (mutant)")
         list(LENGTH LSU_MUTATIONS _lsu_mut_n)
         math(EXPR _lsu_mut_last "${_lsu_mut_n} - 1")
         foreach(_i RANGE ${_lsu_mut_last})
@@ -1221,15 +1244,18 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # l1_data_array: SMOKE coverage only (rtl/CLAUDE.md's settle-first
         # test-authoring rule) -- the unit is in its exploration window pending
         # the P18 fit, so this is the mechanical smoke gate rather than a
-        # directed L1 suite: a randomized sweep of all four operations
-        # (gather / store / fill / line read) against a self-contained C++
+        # directed L1 suite: a randomized sweep of all three operations
+        # (gather / store / beat-sourced fill) against a self-contained C++
         # reference model that carries its own copy of the array (never the
         # DUT), plus the timing shape the module header states explicitly
         # (grant, BEATS + 3 latency, one-operation-per-BEATS throughput with
         # the regrant at the penultimate FABRIC-A beat, busy refusal, the
-        # three-cycle store -> same-row-reader / store -> fill turnaround, and
+        # three-cycle writer -> same-row-reader turnaround with writer -> writer
+        # handoffs bubble-free in either direction, and
         # the per-operation state that must ride the beat pipeline for the
-        # overlapping regrant to be correct). The adversarial
+        # overlapping regrant to be correct), plus the compose tap on every
+        # scatter beat and the compose-only variant whose tap fires while the
+        # array does not change. The adversarial
         # ladder -- SVA, mutation gates, lockstep against the sim's line-port
         # model -- is authored once the unit's shape settles. Both X modes
         # (rule 5): the storage wrapper's power-up `initial` block is what makes
@@ -1313,13 +1339,15 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         #     ignores for many cycles, the copy-engine id range passing by
         #     untouched, the chain-head promotion one entry per cycle, and full
         #     occupancy with merges landing into the last slot.
-        #   l1_pin_file -- both pin lifecycles, the store-miss HANDOFF
-        #     continuity (a chain pin clearing under a live write-ack count and
-        #     the reverse, asserted on every cycle of the window), the global
-        #     cap's enqueue backpressure, the same-set enqueue/ack
-        #     cancellation, the two query ports' independence, and the
-        #     unconditional ack drain -- which the shared checker asserts on
-        #     EVERY cycle of EVERY scenario, including under a saturated cap.
+        #   l1_pin_file -- the chain pin's whole lifecycle (a write-through
+        #     pins nothing under write-around, so there is one pin reason and
+        #     no write side at all): the N+2 publication schedule with its
+        #     negative space, a query resolving against the ledger as of the
+        #     START of its own cycle in both directions, back-to-back queries
+        #     publishing one per cycle in order, the two query ports'
+        #     independence on one cycle, a set and a clear for different sets
+        #     on one cycle, the documented set-wins arbitration, and the
+        #     one-cycle whole-vector reset with queries in flight.
         # The adversarial ladder -- SVA, mutation gates, lockstep against the
         # sim's MSHRFile and outstanding-write vectors -- is authored once the
         # units settle. Both X modes (rule 5): every payload register in these
@@ -1349,6 +1377,46 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_l1_pin_file_x${xmode} COMMAND ${_tb_pin})
+        endforeach()
+
+        # l1_fill_skid: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the whole L1 fill path is in its exploration
+        # window and the unit has not seen its fit probe, so this is the
+        # mechanical smoke gate rather than a directed L1 suite. The reference
+        # is a plain C++ deque with the 5.3.4 id screen applied at push (never
+        # the DUT), checked against the head on EVERY cycle of every scenario:
+        # the 5.3.4 range screen dropping copy-engine ids rather than delaying
+        # them (interleaved with in-range beats, every out-of-range id) and the
+        # narrowed MSHR index the screen buys; the show-ahead latency claim the
+        # fill-path accounting rests on (a push onto an empty queue is the head
+        # at N+1 and provably NOT at N -- the head is registered, not
+        # combinational); `fifo_ram`'s pop-to-next-head promise as back-to-back
+        # pops with no bubble, which is what lets the data array pop one beat
+        # per cycle across an install run, plus the push-every-cycle /
+        # pop-every-cycle steady state; the occupancy-1 edges (the last pop
+        # clearing the head, and a simultaneous push+pop presenting the new
+        # entry); a DEPTH-deep fill and drain in exact push order at the
+        # structural ceiling NUM_MSHRS x LINE_BEATS; interleaved lines draining
+        # in arrival order rather than grouped by id (5.6.1); the 5.3.3
+        # head-of-line parking case; reset, including beats presented under
+        # reset landing nowhere; and a randomized sweep with coverage floors.
+        # The adversarial ladder -- SVA (the depth ceiling, no-loss/no-dup,
+        # the in-order property), mutation arms, and L2/L3, which additionally
+        # need a cache controller and a boundary capture at this edge -- is
+        # authored once the unit settles. Both X modes (rule 5): the storage
+        # wrapper's power-up `initial` block is what makes them agree.
+        rtl_read_filelist(L1_FILL_SKID_FILES l1_fill_skid.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_skid tb_rtl_l1_fill_skid_x${xmode})
+            add_executable(${_tb_skid} tb/l1_fill_skid/tb_l1_fill_skid.cpp)
+            target_link_libraries(${_tb_skid} PRIVATE catch_main)
+            verilate(${_tb_skid}
+                     SOURCES ${L1_FILL_SKID_FILES}
+                     TOP_MODULE l1_fill_skid
+                     PREFIX Vl1_fill_skid
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_l1_fill_skid_x${xmode} COMMAND ${_tb_skid})
         endforeach()
 
     endif()

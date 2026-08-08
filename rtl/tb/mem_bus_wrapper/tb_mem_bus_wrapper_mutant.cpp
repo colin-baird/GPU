@@ -17,14 +17,14 @@
 #include "Vmem_bus_wrapper_mut.h"
 #include "verilated.h"
 
-TEST_CASE("MemBusWrapper: req_stall is the engine presenting a command "
-          "(mutant)", "[rtl][mem][mbw][mutant]") {
+TEST_CASE("MemBusWrapper: a command in flight holds the engine and its "
+          "captured address (mutant)", "[rtl][mem][mbw][mutant]") {
     mbw_tb::scenario_stall_is_engine_busy<Vmem_bus_wrapper_mut>();
 }
 
-TEST_CASE("MemBusWrapper: the write ack lands the cycle after the final beat "
+TEST_CASE("MemBusWrapper: a write burst is four masked beats and no completion "
           "(mutant)", "[rtl][mem][mbw][mutant]") {
-    mbw_tb::scenario_write_burst_and_ack_timing<Vmem_bus_wrapper_mut>();
+    mbw_tb::scenario_write_burst_cadence<Vmem_bus_wrapper_mut>();
 }
 
 TEST_CASE("MemBusWrapper: a refused write beat is held rather than lost (mutant)",
@@ -32,8 +32,8 @@ TEST_CASE("MemBusWrapper: a refused write beat is held rather than lost (mutant)
     mbw_tb::scenario_write_under_waitrequest<Vmem_bus_wrapper_mut>();
 }
 
-TEST_CASE("MemBusWrapper: the read response lands the cycle after the fourth "
-          "beat (mutant)", "[rtl][mem][mbw][mutant]") {
+TEST_CASE("MemBusWrapper: each read beat is presented the cycle after it "
+          "returns (mutant)", "[rtl][mem][mbw][mutant]") {
     mbw_tb::scenario_read_response_timing<Vmem_bus_wrapper_mut>();
 }
 

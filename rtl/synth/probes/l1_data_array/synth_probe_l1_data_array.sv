@@ -59,16 +59,24 @@
 //     routing decision: a replicated or constant offset field would collapse
 //     the word decode, the gather cone, the compose and the byte shaping at
 //     once — every structure this probe exists to measure. The row field must
-//     also move, or the fitter sees a constant address on all 32 banks.
+//     also move, or the fitter sees a constant address on all 32 banks. The
+//     FILL BEAT is a second, differently-aligned window of the same register
+//     (the P15 idiom): it and the store payload both reach the bank write port,
+//     through the two arms of its mux, so they must not be the same bits.
 //   - THERE IS NO STALL STORM, and its absence is structural. l1_data_array has
 //     no `stall` / clock-enable port: the fixed beat sequencer runs to
 //     completion once granted (spec §5.3.1 — no early exit, no
 //     population-dependent control), so the CE-network artifact that cost P10
 //     its first pass cannot arise here.
-//   - THE DUT'S ONE COMBINATIONAL OUTPUT GETS A ZERO-LOGIC CAPTURE FLOP.
-//     cmd_stall terminates in one register, which is its real consumer shape
-//     (the cache controller's command-accept term), and that keeps it
-//     register-terminated for STA without hanging a fold tree off it.
+//   - THE COMPOSE TAP IS FOLDED LIKE THE RESULT RANK. It is a second 1,152-bit
+//     registered output off the store side's merge, so leaving it unloaded
+//     would delete the merge's second fan-out and understate the cone this
+//     probe exists to price.
+//   - THE DUT'S TWO COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS.
+//     cmd_stall and the fill skid's per-beat pop terminate in one register
+//     each, which is their real consumer shape (the cache controller's
+//     command-accept term; the FIFO's pop enable), and that keeps them
+//     register-terminated for STA without hanging a fold tree off them.
 //   - THE OUTPUT FOLD IS PIPELINED, and the wide result bus is folded in
 //     128-bit partials rather than one tree. A single 1,024-input XOR is ~10 LUT
 //     levels of pure harness artifact, which is exactly the failure mode that
@@ -103,18 +111,26 @@ module synth_probe_l1_data_array #(
     localparam int unsigned ROW_W      = $clog2(LINES);               // 8
 
     // Field placement inside the stimulus register. The 1,024-bit command
-    // payload occupies the low window; offsets, mask, tag, row and the five
-    // control bits follow.
+    // payload occupies the low window; offsets, mask, tag, row and the six
+    // control bits follow (the sixth is the compose-only flag).
     localparam int unsigned OFF_LSB  = DATA_BITS;                     // 1024
     localparam int unsigned MASK_LSB = OFF_LSB + OFF_BITS;            // 1248
     localparam int unsigned TAG_LSB  = MASK_LSB + LANES;              // 1280
     localparam int unsigned ROW_LSB  = TAG_LSB + TAG_W;               // 1296
     localparam int unsigned CTL_LSB  = ROW_LSB + ROW_W;               // 1304
-    localparam int unsigned STIM_W   = CTL_LSB + 5;                   // 1309
+    localparam int unsigned STIM_W   = CTL_LSB + 6;                   // 1310
 
-    // Partial folds of 128 bits each over the DUT's one wide output.
+    // The fill beat: one quarter line, taken as a differently-aligned window of
+    // the same register (see the header). BEAT_LANES * WORD_W by construction —
+    // the width the unit's own beat schedule fixes.
+    localparam int unsigned FILL_BEAT_W   = BEAT_LANES * WORD_W;
+    localparam int unsigned FILL_BEAT_LSB = 137;
+
+    // Partial folds of 128 bits each over the DUT's wide outputs: the result
+    // rank and the compose tap's line data.
     localparam int unsigned PART_W    = 128;
     localparam int unsigned RES_PARTS = DATA_BITS / PART_W;           // 8
+    localparam int unsigned TAP_PARTS = DATA_BITS / PART_W;           // 8
 
     // ---- stimulus ---------------------------------------------------------
     // One command-wide shift register supplies every DUT data input (all
@@ -140,6 +156,10 @@ module synth_probe_l1_data_array #(
     logic [DATA_BITS-1:0] out_data_q;
     logic [LANES-1:0]     out_mask_q;
     logic [TAG_W-1:0]     out_tag_q;
+    logic                 tap_valid_q;
+    logic [DATA_BITS-1:0] tap_data_q;
+    logic [LINE_BYTES-1:0] tap_be_q;
+    logic                 fill_beat_taken;
 
     // The one legality gate: a command is presented only when the port can
     // take it (the DUT's INPUT CONTRACTS list).
@@ -157,6 +177,7 @@ module synth_probe_l1_data_array #(
         .rst_n        (rst_n),
         .cmd_valid_q  (cmd_valid),
         .cmd_op_q     (stim_q[CTL_LSB +: 2]),
+        .cmd_compose_only_q(stim_q[CTL_LSB+5]),
         .cmd_size_q   (stim_q[CTL_LSB+2 +: 2]),
         .cmd_signed_q (stim_q[CTL_LSB+4]),
         .cmd_mask_q   (stim_q[MASK_LSB +: LANES]),
@@ -164,11 +185,16 @@ module synth_probe_l1_data_array #(
         .cmd_off_q    (stim_q[OFF_LSB +: OFF_BITS]),
         .cmd_payload_q(stim_q[0 +: DATA_BITS]),
         .cmd_tag_q    (stim_q[TAG_LSB +: TAG_W]),
+        .fill_beat_data_q(stim_q[FILL_BEAT_LSB +: FILL_BEAT_W]),
         .out_valid_q  (out_valid_q),
         .out_op_q     (out_op_q),
         .out_data_q   (out_data_q),
         .out_mask_q   (out_mask_q),
         .out_tag_q    (out_tag_q),
+        .tap_valid_q  (tap_valid_q),
+        .tap_data_q   (tap_data_q),
+        .tap_be_q     (tap_be_q),
+        .fill_beat_taken(fill_beat_taken),
         .cmd_stall    (cmd_stall)
     );
 
@@ -176,10 +202,12 @@ module synth_probe_l1_data_array #(
     // Stage 1a: per-bit capture of the one output that leaves the unit
     // combinationally, with nothing between the DUT pin and the flop.
     logic stall_cap_q;
+    logic fill_pop_cap_q;
 
     // Stage 1b: partial folds over the registered outputs. The wide bus is
     // split into PART_W-bit partials so no fold exceeds ~3 LUT levels.
     logic [RES_PARTS-1:0] fold_res_q;
+    logic [TAP_PARTS-1:0] fold_tap_q;
     logic                 fold_meta_q;
 
     // Stage 2: one combine flop, which drives the (virtual) output pin.
@@ -187,17 +215,25 @@ module synth_probe_l1_data_array #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            stall_cap_q <= 1'b0;
+            stall_cap_q    <= 1'b0;
+            fill_pop_cap_q <= 1'b0;
             fold_res_q  <= '0;
+            fold_tap_q  <= '0;
             fold_meta_q <= 1'b0;
             fold_q      <= 1'b0;
         end else begin
-            stall_cap_q <= cmd_stall;
+            stall_cap_q    <= cmd_stall;
+            fill_pop_cap_q <= fill_beat_taken;
             for (int unsigned k = 0; k < RES_PARTS; k++) begin
                 fold_res_q[k] <= ^out_data_q[k*PART_W +: PART_W];
             end
-            fold_meta_q <= ^{out_valid_q, out_op_q, out_mask_q, out_tag_q};
-            fold_q      <= (^fold_res_q) ^ fold_meta_q ^ stall_cap_q;
+            for (int unsigned k = 0; k < TAP_PARTS; k++) begin
+                fold_tap_q[k] <= ^tap_data_q[k*PART_W +: PART_W];
+            end
+            fold_meta_q <= ^{out_valid_q, out_op_q, out_mask_q, out_tag_q,
+                             tap_valid_q, tap_be_q};
+            fold_q      <= (^fold_res_q) ^ (^fold_tap_q) ^ fold_meta_q
+                           ^ stall_cap_q ^ fill_pop_cap_q;
         end
     end
 

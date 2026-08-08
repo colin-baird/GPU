@@ -5,12 +5,32 @@
 // DUT boundary driven:   the SM client face — `rd_req_*` from the capture's
 //                        MEM_RD_REQ stream at the recorded cycles, `wr_req_*`
 //                        from MEM_WR_REQ, `rd_resp_pop` at the recorded
-//                        MEM_RD_RESP cycles, `wr_ack_pop` unconditionally
-//                        (§5.3.3). The Avalon face is the shared slave model in
-//                        FIXED mode at the calibrated delay.
+//                        MEM_RD_RESP cycles. The Avalon face is the shared
+//                        slave model in FIXED mode at the calibrated delay,
+//                        which is what EXPANDS each line-granular record into
+//                        the LINE_BEATS beats the port actually moves (§5.6.1's
+//                        in-order returns): the capture has no beat concept
+//                        because the timing model has no bus.
 // DUT boundary observed: the response-metadata head (valid / id / line_addr),
-//                        the single-presentation fill data, the write-ack head,
-//                        and `wr_req_stall`.
+//                        the per-beat fill presentations, the write bursts at
+//                        the Avalon face, and `wr_req_stall`.
+//
+// TWO CAPTURE FIELDS HAVE NO RTL COUNTERPART, and are handled explicitly rather
+// than approximated:
+//
+//   * MEM_WR_ACK. The record remains in the schema and in the sim — the timing
+//     model still has a write-completion channel — but the RTL synthesizes no
+//     write response at all (§5.6.1 posts writes; §5.3.1 keeps no per-write
+//     accounting under write-around), so there is no wire to compare it
+//     against. The ack-order arm is therefore DELETED, and the write path's
+//     "no loss, no duplication, in order" claim is made where a posted write IS
+//     observable: the sequence of accepted write BURSTS at the Avalon face,
+//     compared against the capture's own MEM_WR_REQ order.
+//   * MEM_WR_REQ CARRIES NO BYTE ENABLES. The schema records a line address and
+//     nothing else (§4.6.5), because the timing model is data-free, so this
+//     replay drives a CONSTANT FULL MASK on `wr_req_be_q`. Masked records are
+//     the directed suite's and the wrapper SVA's business, where the Avalon
+//     slave model is the reference.
 //
 // THE CALIBRATION IS THE CAPTURE'S OWN. The BFM delay is derived from the
 // trace's CONFIG line and nothing else: the schema pins an undeferred read at
@@ -25,50 +45,56 @@
 //
 // WHAT IS A HARD FAILURE, AND WHY THE TIMING IS NOT
 //
-// The three divergences lockstep_lsu_mem_if.cpp registers all come from one
-// fact: `FixedLatencyMemory` models a latency and no port. It admits one
-// request per cycle forever, never asserts a backward stall, and completes each
-// request independently of every other, so a capture taken from it contains
-// request and completion densities the RTL's single 256-bit Avalon port cannot
-// physically sustain (one line per LINE_BEATS cycles of return bandwidth; one
-// write burst per LINE_BEATS + 1 cycles of command bandwidth). Replaying such a
-// capture against the RTL therefore MUST show completions arriving later than
-// recorded wherever the workload was denser than the port — that is the port
-// existing, not the transport misbehaving.
+// The divergences lockstep_lsu_mem_if.cpp registers come from one fact:
+// `FixedLatencyMemory` models a latency and no port. It admits one request per
+// cycle forever, never asserts a backward stall, and completes each request
+// independently of every other, so a capture taken from it contains request and
+// completion densities the RTL's single 256-bit Avalon port cannot physically
+// sustain (one line per LINE_BEATS cycles of return bandwidth; one write burst
+// per LINE_BEATS + 1 cycles of command bandwidth). Replaying such a capture
+// against the RTL therefore MUST show completions arriving later than recorded
+// wherever the workload was denser than the port — that is the port existing,
+// not the transport misbehaving.
+//
+// A THIRD, NEWER CONTRIBUTOR TO THE SAME COLUMN: the read-ordering screen
+// (§5.3.2, §5.4) lives in `lsu_mem_if` in RTL and in `L1Cache` in the sim, so a
+// capture's read of a line the transport is still buffering a write for is
+// submitted here later than the sim submitted it. The sim's own screen holds
+// the COMMAND (`READ_SCREENED`) and so never records such a request at this
+// boundary at all; what the RTL adds is a delay the capture cannot predict. It
+// is censused with the rest of the lateness rather than being called a bug.
 //
 // So the replay splits the contract:
 //
 //   HARD (a divergence, exit nonzero):
 //     - the metadata head at a recorded pop carries an id / line_addr other
 //       than the record's, or the head streams out of the capture's order;
-//     - the fill line the DUT presented for that id is not the slave model's
+//     - the fill line assembled from that id's beats is not the slave model's
 //       pattern for the popped address (the metadata/data split's usability
-//       claim, checked exactly as the unit's directed TB checks it);
+//       claim, checked exactly as the unit's directed TB checks it), or its
+//       beats arrive out of index order;
 //     - a head valid EARLIER than the architectural floor `req + L + 1` — the
 //       one direction bandwidth cannot explain;
-//     - a write ack out of issue order, or an ack for a write never staged;
+//     - a write burst at the bus out of the capture's issue order, or a burst
+//       for a write never staged;
 //     - an Avalon protocol violation at the bus face (the slave's monitor);
 //     - transactions still outstanding when the replay ends.
 //
 //   CENSUSED (reported with numbers, not fatal):
 //     - a metadata head valid LATER than the recorded pop cycle (D3: read
-//       return bandwidth), with the count, the first cycle and the worst
-//       lateness;
+//       return bandwidth, plus the screen), with the count, the first cycle and
+//       the worst lateness;
 //     - `wr_req_stall` asserted on a cycle the capture staged a write (D2:
 //       write command bandwidth) — the capture contains no MEM_REQ_STALL of its
 //       own, because the sim's stall wire is never driven, so every stall seen
-//       here is the RTL's port and is reported distinctly;
-//     - a write ack EARLIER than its recorded cycle (D1: the RTL synthesizes the
-//       ack at final-beat acceptance per §5.6.1 while the sim gives writes the
-//       full latency), which is expected to be exactly D cycles early on an
-//       uncontended write.
+//       here is the RTL's port and is reported distinctly.
 //
-// Whether any of the three should be closed — the sim gaining a port-occupancy
+// Whether any of these should be closed — the sim gaining a port-occupancy
 // model, or the divergence being accepted flatly — is a REALIGNMENT-TIME USER
 // DECISION. This replay's job is to make the numbers visible on every workload
 // rather than to pick.
 //
-// THE MUTATION GATE. Two perturbations, both on the DRIVE side, both landing on
+// THE MUTATION GATE. Three perturbations, all on the DRIVE side, all landing on
 // checks that stay hard under the census above:
 //   --mutate=operand-bit  flips one bit of one driven read's line address, so
 //                         the metadata head and the fill line disagree with the
@@ -79,8 +105,8 @@
 //                         only the id/address pairing can catch.
 //   --mutate=write-swap   the same ordering error on the WRITE path: two
 //                         consecutive driven writes exchange line addresses,
-//                         leaving their cycles alone, so only the ack-to-issue
-//                         -order pairing against the capture's MEM_WR_ACK
+//                         leaving their cycles alone, so only the bus-face
+//                         burst order checked against the capture's MEM_WR_REQ
 //                         stream can catch it. The two read arms cannot reach
 //                         that check at all.
 #include "Vlsu_mem_cluster.h"
@@ -102,19 +128,21 @@ namespace {
 using namespace rtl_replay;
 using rtl_tb::AvalonSlave;
 using rtl_tb::FixedLatencyMode;
+using rtl_tb::kAvlWords;
 using rtl_tb::kBeats;
 using rtl_tb::kLineWords;
 
 // The composed transport's structural depth from a staged request to its head:
 // request-queue push, arbitration take, command presentation, the three beats
-// after beat 0, reassembly, and the metadata push. lockstep_lsu_mem_if.cpp's
-// directed probe measures it; here it is the calibration's other term.
+// after beat 0, the last beat's presentation, and the metadata push.
+// lockstep_lsu_mem_if.cpp's directed probe measures it; here it is the
+// calibration's other term.
 using rtl_tb::kStructReadDepth;
 
 struct Driven {
     uint64_t cycle = 0;      // recorded staging cycle
-    uint32_t line_addr = 0;  // driven address (a mutation may perturb it)
-    uint32_t record_addr = 0;  // the capture's address, always
+    uint32_t line_addr = 0;  // driven BYTE address (a mutation may perturb it)
+    uint32_t record_addr = 0;  // the capture's BYTE address, always
     uint32_t id = 0;
     uint64_t resp_cycle = 0;  // recorded pop cycle
     uint64_t floor = 0;       // earliest legal head-valid cycle
@@ -124,7 +152,7 @@ struct Census {
     uint64_t reads = 0;
     uint64_t writes = 0;
     uint64_t lines_checked = 0;
-    uint64_t acks = 0;
+    uint64_t bursts = 0;
     // D3 — read return bandwidth.
     uint64_t late_responses = 0;
     uint64_t first_late_response = 0;
@@ -135,10 +163,6 @@ struct Census {
     uint64_t stall_cycles_with_write_pending = 0;
     uint64_t first_stall_cycle = 0;
     uint64_t max_write_hold = 0;
-    // D1 — write-ack latency.
-    uint64_t early_acks = 0;
-    uint64_t exactly_d_early_acks = 0;
-    uint64_t late_acks = 0;
 };
 
 class Dut {
@@ -149,7 +173,6 @@ public:
     explicit Dut(int delay) : slave(core, FixedLatencyMode{delay}) {
         idle();
         core.rd_resp_pop = 0;
-        core.wr_ack_pop = 0;
         slave.quiesce_inputs();
         core.rst_n = 0;
         core.clk = 0;
@@ -171,6 +194,7 @@ public:
         core.wr_req_valid_q = 0;
         core.wr_req_addr_q = 0;
         for (int w = 0; w < kLineWords; w++) core.wr_req_data_q[w] = 0;
+        for (int b = 0; b < kBeats; b++) core.wr_req_be_q[b] = 0;
     }
 
     void drive_read(uint32_t addr, uint32_t id) {
@@ -193,6 +217,9 @@ public:
             x ^= x >> 13;
             core.wr_req_data_q[w] = x;
         }
+        // A CONSTANT FULL MASK: MEM_WR_REQ has no byte-enable field (§4.6.5),
+        // so there is nothing in the capture to reproduce here.
+        for (int b = 0; b < kBeats; b++) core.wr_req_be_q[b] = 0xFFFFFFFFu;
     }
 
     void edge() {
@@ -200,7 +227,6 @@ public:
         core.eval();
         slave.post_edge();
         core.rd_resp_pop = 0;
-        core.wr_ack_pop = 0;
         core.clk = 0;
         core.eval();
     }
@@ -253,6 +279,18 @@ int main(int argc, char** argv) {
     }
     const int delay = static_cast<int>(completion_offset - kStructReadDepth);
 
+    // THE CAPTURE'S `line_addr` IS A LINE INDEX, THE RTL'S PORT TAKES A BYTE
+    // ADDRESS. The sim's `get_line_addr()` is `addr / line_size` and the schema
+    // records that quotient (§4.6.4), while every address on this DUT's client
+    // face is a LINE_BYTES-aligned byte address — a by-construction legality
+    // both module headers state, and one the transport now relies on: a write's
+    // command address is reassembled from the line field with the offset bits
+    // zeroed, so an unaligned drive would silently truncate.
+    const uint32_t line_bytes = trace.config.cache_line_size_bytes;
+    const auto byte_addr = [line_bytes](uint32_t line_index) {
+        return line_index * line_bytes;
+    };
+
     // ---- the driven request schedule ---------------------------------------
     std::vector<Driven> reads;
     reads.reserve(trace.read_requests.size());
@@ -281,7 +319,7 @@ int main(int argc, char** argv) {
             if (!has_resp[i]) continue;
             Driven driven;
             driven.cycle = trace.read_requests[i].cycle;
-            driven.line_addr = trace.read_requests[i].line_addr;
+            driven.line_addr = byte_addr(trace.read_requests[i].line_addr);
             driven.record_addr = driven.line_addr;
             driven.id = trace.read_requests[i].id;
             driven.resp_cycle = trace.read_responses[resp_of_read[i]].cycle;
@@ -302,8 +340,7 @@ int main(int argc, char** argv) {
     if (options.mutation == Mutation::OPERAND_BIT) {
         // The low bit above the line offset: still a legal line address, and a
         // different one.
-        const uint32_t line_bit = trace.config.cache_line_size_bytes;
-        reads[reads.size() / 2].line_addr ^= line_bit;
+        reads[reads.size() / 2].line_addr ^= line_bytes;
     }
     if (options.mutation == Mutation::BEAT_SHIFT) {
         bool swapped = false;
@@ -321,10 +358,17 @@ int main(int argc, char** argv) {
     }
 
     // Writes are driven in recorded order, held whenever `wr_req_stall` refuses
-    // them (the client contract). Their acks are drained unconditionally, which
-    // is §5.3.3's deadlock rule and what keeps the ack queue at occupancy one.
+    // them (the client contract). A posted write has no completion to wait for,
+    // so what retires one here is its BURST reaching the bus.
     std::deque<MemRequestRecord> writes(trace.write_requests.begin(),
                                         trace.write_requests.end());
+    // The capture's own write order, kept UNPERTURBED beside the driven stream:
+    // a mutation moves the drive, and a replay that compared the bus against
+    // what it drove would agree with the mutation.
+    std::deque<uint32_t> recorded_writes;
+    for (const MemRequestRecord& record : trace.write_requests) {
+        recorded_writes.push_back(byte_addr(record.line_addr));
+    }
     if (options.mutation == Mutation::WRITE_SWAP) {
         bool swapped = false;
         for (size_t i = 1; i < writes.size(); i++) {
@@ -339,25 +383,26 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    std::deque<MemCompletionRecord> expected_acks(trace.write_acks.begin(),
-                                                  trace.write_acks.end());
 
     // ---- run ----------------------------------------------------------------
     Dut dut(delay);
     Census census;
-    std::map<uint32_t, std::vector<uint32_t>> captured;  // fill lines by id
+    std::map<uint32_t, std::vector<uint32_t>> assembling;  // beats in progress
+    std::map<uint32_t, int> beats_seen;
+    std::map<uint32_t, std::vector<uint32_t>> captured;  // whole lines by id
     std::deque<Driven> outstanding;                      // in issue order
     std::vector<bool> id_live(trace.config.max_read_ids(), false);
-    std::deque<uint32_t> issued_writes;                  // addrs, in issue order
     size_t next_read = 0;
+    size_t seen_beats = 0;       // accepted Avalon beats already accounted for
+    uint32_t wr_burst_beat = 0;  // position inside the burst being accepted
     uint64_t pending_write_since = 0;
     bool write_pending = false;
 
     const uint64_t last_event =
-        expected_acks.empty()
+        writes.empty()
             ? reads.back().resp_cycle
-            : (expected_acks.back().cycle > reads.back().resp_cycle
-                   ? expected_acks.back().cycle
+            : (writes.back().cycle > reads.back().resp_cycle
+                   ? writes.back().cycle
                    : reads.back().resp_cycle);
     const uint64_t end_cycle =
         last_event + reads.size() * (kBeats + 1) +
@@ -376,8 +421,6 @@ int main(int argc, char** argv) {
         const bool resp_valid = dut.core.rd_resp_valid_q != 0;
         const uint32_t resp_id = dut.core.rd_resp_id_q;
         const uint32_t resp_addr = dut.core.rd_resp_addr_q;
-        const bool ack_valid = dut.core.wr_ack_valid_q != 0;
-        const uint32_t ack_addr = dut.core.wr_ack_addr_q;
         const bool stall = dut.core.wr_req_stall != 0;
 
         // ---- the head, against the record it must carry ---------------------
@@ -472,8 +515,7 @@ int main(int argc, char** argv) {
                     if (held > census.max_write_hold) {
                         census.max_write_hold = held;
                     }
-                    dut.drive_write(writes.front().line_addr);
-                    issued_writes.push_back(writes.front().line_addr);
+                    dut.drive_write(byte_addr(writes.front().line_addr));
                     writes.pop_front();
                     write_pending = false;
                     census.writes++;
@@ -482,7 +524,6 @@ int main(int argc, char** argv) {
         }
 
         dut.core.rd_resp_pop = pop_resp ? 1 : 0;
-        dut.core.wr_ack_pop = ack_valid ? 1 : 0;
         dut.core.eval();
 
         dut.slave.observe();
@@ -491,19 +532,56 @@ int main(int argc, char** argv) {
                 divergence(cycle, "avalon monitor", "clean", dut.slave.error));
         }
 
-        // Single-presentation fill data: capture it or lose it.
-        if (dut.core.fill_data_valid_q) {
-            const uint32_t id = dut.core.fill_data_id_q;
+        // THE WRITE PATH RETIRES AT THE BUS, because with no ack channel that
+        // is the only place a posted write is observable: every burst's FIRST
+        // accepted beat must name the oldest write the CAPTURE recorded, which
+        // is no-loss, no-duplication and in-order in one check.
+        for (; seen_beats < dut.slave.accepted.size(); seen_beats++) {
+            const auto& beat = dut.slave.accepted[seen_beats];
+            if (beat.is_read) continue;
+            if (wr_burst_beat == 0) {
+                if (recorded_writes.empty() ||
+                    recorded_writes.front() != beat.addr) {
+                    return report_divergence(divergence(
+                        cycle, "write burst order at the bus",
+                        recorded_writes.empty()
+                            ? "<no more recorded writes>"
+                            : std::to_string(recorded_writes.front()),
+                        std::to_string(beat.addr)));
+                }
+                recorded_writes.pop_front();
+                census.bursts++;
+            }
+            wr_burst_beat = (wr_burst_beat + 1) % static_cast<uint32_t>(kBeats);
+        }
+
+        // Single-presentation fill BEATS: capture them or lose them, in
+        // ascending index order under one id (§5.6.1 carried through).
+        if (dut.core.fill_beat_valid_q) {
+            const uint32_t id = dut.core.fill_beat_id_q;
+            const uint32_t idx = dut.core.fill_beat_idx_q;
             if (captured.count(id) != 0) {
                 return report_divergence(divergence(
-                    cycle, "fill data presented for an id already holding one",
-                    "0", "1"));
+                    cycle, "fill beat for an id whose line is complete", "0",
+                    "1"));
             }
-            std::vector<uint32_t> line(static_cast<size_t>(kLineWords));
-            for (int w = 0; w < kLineWords; w++) {
-                line[static_cast<size_t>(w)] = dut.core.fill_data_q[w];
+            if (static_cast<int>(idx) != beats_seen[id]) {
+                return report_divergence(divergence(
+                    cycle, "fill beat index", std::to_string(beats_seen[id]),
+                    std::to_string(idx)));
             }
-            captured.emplace(id, std::move(line));
+            std::vector<uint32_t>& line = assembling[id];
+            if (line.empty()) line.resize(static_cast<size_t>(kLineWords));
+            for (int w = 0; w < kAvlWords; w++) {
+                line[static_cast<size_t>(static_cast<int>(idx) * kAvlWords + w)]
+                    = dut.core.fill_beat_data_q[w];
+            }
+            beats_seen[id]++;
+            if (beats_seen[id] == kBeats) {
+                captured.emplace(id, line);
+                assembling.erase(id);
+                beats_seen[id] = 0;
+            }
         }
 
         if (pop_resp) {
@@ -522,56 +600,24 @@ int main(int argc, char** argv) {
             census.lines_checked++;
         }
 
-        if (ack_valid) {
-            if (issued_writes.empty() || issued_writes.front() != ack_addr) {
-                return report_divergence(divergence(
-                    cycle, "write-ack order",
-                    issued_writes.empty() ? "<none outstanding>"
-                                          : std::to_string(issued_writes.front()),
-                    std::to_string(ack_addr)));
-            }
-            if (expected_acks.empty() ||
-                expected_acks.front().line_addr != ack_addr) {
-                return report_divergence(divergence(
-                    cycle, "write ack against the capture's MEM_WR_ACK stream",
-                    expected_acks.empty()
-                        ? "<no more recorded acks>"
-                        : std::to_string(expected_acks.front().line_addr),
-                    std::to_string(ack_addr)));
-            }
-            const uint64_t recorded = expected_acks.front().cycle;
-            if (cycle < recorded) {
-                census.early_acks++;
-                if (recorded - cycle == static_cast<uint64_t>(delay)) {
-                    census.exactly_d_early_acks++;
-                }
-            } else if (cycle > recorded) {
-                census.late_acks++;
-            }
-            issued_writes.pop_front();
-            expected_acks.pop_front();
-            census.acks++;
-        }
-
         dut.edge();
 
         if (next_read == reads.size() && outstanding.empty() && writes.empty() &&
-            !write_pending && issued_writes.empty()) {
+            !write_pending && recorded_writes.empty() && wr_burst_beat == 0) {
             break;
         }
     }
 
-    if (!outstanding.empty() || !issued_writes.empty() || !writes.empty() ||
-        !expected_acks.empty()) {
+    if (!outstanding.empty() || !recorded_writes.empty() || !writes.empty()) {
         return report_divergence(divergence(
             end_cycle, "transactions outstanding at end of replay", "0",
-            std::to_string(outstanding.size() + issued_writes.size() +
-                           writes.size() + expected_acks.size())));
+            std::to_string(outstanding.size() + recorded_writes.size() +
+                           writes.size())));
     }
-    if (!captured.empty()) {
+    if (!captured.empty() || !assembling.empty()) {
         return report_divergence(divergence(
-            end_cycle, "uncollected fill lines at end of replay", "0",
-            std::to_string(captured.size())));
+            end_cycle, "uncollected fill beats at end of replay", "0",
+            std::to_string(captured.size() + assembling.size())));
     }
 
     std::cout << "REPLAY lsu_mem_if PASS trace=" << options.trace_path
@@ -579,7 +625,7 @@ int main(int argc, char** argv) {
               << " latency=" << latency << " bfm_delay=" << delay
               << " reads=" << census.reads << " writes=" << census.writes
               << " fill_lines_checked=" << census.lines_checked
-              << " acks=" << census.acks << "\n";
+              << " write_bursts=" << census.bursts << "\n";
     std::cout << "CENSUS lsu_mem_if trace=" << options.trace_path
               << " trace_req_stalls=" << trace.request_stalls.size()
               << " D3_late_responses=" << census.late_responses
@@ -591,9 +637,6 @@ int main(int argc, char** argv) {
               << census.stall_cycles_with_write_pending
               << " D2_first_stall_cycle=" << census.first_stall_cycle
               << " D2_max_write_hold=" << census.max_write_hold
-              << " D1_early_acks=" << census.early_acks
-              << " D1_early_by_exactly_" << delay << "="
-              << census.exactly_d_early_acks
-              << " D1_late_acks=" << census.late_acks << "\n";
+              << " excluded=write_ack_stream,write_byte_enables\n";
     return 0;
 }

@@ -12,18 +12,53 @@
 //                              merged into one {word data, byte enable} pair
 //                              per bank and written STRAIGHT INTO THE ARRAY —
 //                              there is no read-modify-write and no line
-//                              register.
-//   FILL       (line install + line -> lane)  a whole line arrives from an
-//                              MSHR's fill register: it installs in one
-//                              full-byte-enable array write at grant, and the
-//                              waiting lanes are extracted from that same
-//                              payload over the beat run.
-//   LINE_READ  (line -> result) the whole line, unshaped. This is the
-//                              write-through staging read (§5.3.2): the
-//                              composed line a store must push to the write
-//                              buffer is read back out of the array, since the
-//                              array — not a fabric register — is where the
-//                              compose landed.
+//                              register. Under `cmd_compose_only_q` the merge
+//                              still runs but the ARRAY WRITE IS SUPPRESSED:
+//                              that is the write-around store miss of §5.3,
+//                              whose line is not resident and must not be
+//                              installed.
+//   FILL       (install only, beat-sourced)  a fetched line installs a quarter
+//                              at a time from the fill skid's head — one array
+//                              write per beat, in the SAME cycles a scatter
+//                              writes, under the byte enables of that beat's
+//                              quarter. Nothing is extracted: the lanes waiting
+//                              on the line are served afterwards by an ordinary
+//                              GATHER of the installed row (the §5.3.1 drain
+//                              replay), so a fill is exactly "a store whose data
+//                              comes from memory".
+//
+// ---------------------------------------------------------------------
+// THE COMPOSE TAP: WHERE THE WRITE-THROUGH RECORD COMES FROM
+//
+// Every write-through enqueue arm of §5.3.2 — store hit, written-around store
+// miss, store-secondary drain — is exactly ONE scatter pass through this unit,
+// and the merge that pass runs already produces, per beat, the composed bytes
+// and byte enables it hands the bank write port. Those products leave here as
+// the TAP (`tap_valid_q` / `tap_data_q` / `tap_be_q`), registered one cycle
+// behind the merge, and they are what the cache controller assembles into the
+// masked store record the write buffer holds. Consequences worth stating:
+//
+//   - THE TAP FIRES FOR BOTH SCATTER VARIANTS, AND ONLY FOR SCATTERS. A store
+//     hit taps AND writes the array; a write-around store miss taps ONLY; a
+//     FILL taps nothing — its bytes came FROM memory, so writing them back
+//     would be a fetch echoed straight into a store. Under write-around the tap
+//     is the store's whole effect, which is why it is not conditioned on
+//     residency in any way.
+//   - THERE IS NO SECOND PORT GRANT for write-through staging, and no
+//     whole-line read-back of a line the store just composed: the products are
+//     taken where they are produced.
+//   - THE TAP BEATS OF ONE OPERATION ARE CONTIGUOUS AND END ON ITS RESULT
+//     PULSE. Beat g's merge runs at G+3+g and its tap lands at G+4+g, so the
+//     last one is published on the same cycle as `out_valid_q` at G+BEATS+3.
+//     An overlapping successor cannot interleave: its earliest grant is
+//     G+BEATS, so its first tap is at G+BEATS+4, one cycle after the last of
+//     the retiring store's. The consumer therefore needs no per-beat tag — the
+//     record is delimited by the result pulse.
+//   - A BEAT'S BYTES ARE SCATTERED ACROSS THE WHOLE LINE, not confined to a
+//     quarter of it: the beat carries BEAT_LANES lanes, and a lane may name any
+//     byte. So the tap is line-wide with most enables clear, and the consumer's
+//     accumulation is a byte-enable-qualified merge of the four beats — which
+//     is the same masked store record the external port takes beat by beat.
 //
 // Sim mirror: the timing model's `line_port_beat_lanes` datapath in `L1Cache`
 // (sim/src/timing/cache.cpp — `line_port_free()`, `grant_line_port_gather()`,
@@ -50,59 +85,65 @@
 // line keeps the full port cadence. Three facts compose into the guarantee:
 //
 //   1. THE ARRAY IS READ ONLY ON A GRANT CYCLE. `rd_en` is `grant` AND'd with
-//      "this command reads" (GATHER, LINE_READ). The line lands on the array's
+//      "this command reads" (GATHER). The line lands on the array's
 //      output register TWO cycles later, in time for FABRIC-A beat 0, and the
 //      wrapper's documented hold (`rd_en` low updates nothing) keeps it stable
 //      for the whole beat run. No beat ever re-reads, and one command port
 //      cannot present two commands, so at most one read is accepted per cycle.
-//   2. THE ARRAY IS WRITTEN ON A GRANT CYCLE (a FILL's whole-line install, full
-//      byte enables, straight off the command register) OR ON A SCATTER'S
-//      COMPOSE-STAGE CYCLES (the composed partial line, one write per beat,
-//      running one cycle behind the FABRIC-A beat that produced it). Nothing
-//      else writes — in particular FABRIC-A, which produces only the per-lane
-//      compose products, touches neither array port.
-//   3. THE GRANT RULE REFUSES THE UNDEFINED AND THE MISORDERED. A scatter has
-//      WRITES OUTSTANDING from its grant until its final COMPOSE beat, and it
-//      occupies THREE stages on the way there: the select stage before its
-//      first write, FABRIC-A, and the compose stage that carries the priority
-//      merge and the write itself. While a scatter sits in ANY of the three,
-//      `cmd_stall` is asserted — beyond the ordinary busy condition — for
-//        - any FILL, whose install needs the one write port a compose write may
-//          already own that cycle, and which must in any case land after the
-//          store it follows; and
-//        - a GATHER or LINE_READ whose `cmd_row_q` EQUALS the scatter's row —
-//          compared against the row THAT stage holds, since at the regrant
-//          overlap the three stages can carry three different operations.
-//      A different-row reader is granted, and a SCATTER is never refused by
+//   2. THE ARRAY IS WRITTEN ON A WRITER'S COMPOSE-STAGE CYCLES, one write per
+//      beat, running one cycle behind the FABRIC-A beat of the same beat
+//      number. BOTH WRITERS RIDE THAT ONE WINDOW: a SCATTER writes its composed
+//      partial line, a FILL writes the fill skid's head beat into that beat's
+//      quarter of the row. Nothing else writes — in particular FABRIC-A, which
+//      produces only the per-lane compose products, touches neither array port.
+//      One uniform write window is why a fill needs no schedule term of its
+//      own: the port carries at most one write per cycle BY CONSTRUCTION, since
+//      the compose stage carries exactly one operation's beat.
+//   3. THE GRANT RULE REFUSES THE UNDEFINED AND THE MISORDERED. A WRITER
+//      (scatter or fill) has WRITES OUTSTANDING from its grant until its final
+//      compose beat, and it occupies THREE stages on the way there: the select
+//      stage before its first write, FABRIC-A, and the compose stage that
+//      carries the write itself. While a writer sits in ANY of the three,
+//      `cmd_stall` is asserted — beyond the ordinary busy condition — for a
+//      GATHER whose `cmd_row_q` EQUALS that writer's row, compared against the
+//      row THAT stage holds, since at the regrant overlap the three stages can
+//      carry three different operations.
+//      THE WINDOW IS THE SAME FOR BOTH SCATTER VARIANTS. A compose-only
+//      scatter writes nothing and could in principle be waived, but the grant
+//      rule is deliberately a function of the operation and the rows alone:
+//      one uniform port schedule is worth more to the controller than a
+//      residency-dependent one, and a waiver would make the port's cadence
+//      depend on a tag verdict.
+//      A different-row reader is granted, and a WRITER is never refused by
 //      this term (its first compose write lands the cycle AFTER the retiring
-//      store's last — under a store stream the write port carries one write
-//      every cycle, and no cycle ever carries two).
+//      writer's last — under a stream of writers the write port carries one
+//      write every cycle, and no cycle ever carries two, whichever mix of
+//      stores and fills the stream is).
 //
 // Two guarantees fall out of 1-3. (a) NO UNDEFINED READ: the only cycle that
-// can enable both ports is a reader granted during a scatter's tail writes,
+// can enable both ports is a reader granted during a writer's tail writes,
 // and the rule compared the reader's row against the row held by EVERY stage a
-// scatter occupies — so whichever store's write shares the cycle, the rows
-// differ. (b) WRITE-BEFORE-READ ORDER (§5.4): a read accepted
+// writer occupies — so whichever write shares the cycle, the rows differ.
+// (b) WRITE-BEFORE-READ ORDER (§5.4): a read accepted
 // at edge C sees every write accepted at a STRICTLY EARLIER edge (the
 // wrapper's contract — a same-edge collision is the DONT_CARE corner the rule
 // refuses), and the rule holds
-// a same-row reader until the whole in-flight store has been accepted, so a
-// gather issued behind a store to the same line sees all of it. A fill's
-// install is one write at its own grant, strictly before any later grant's
-// read, so read-after-fill needs no extra term.
+// a same-row reader until the whole in-flight writer has been accepted, so a
+// gather issued behind a store OR behind the fill of its own line sees all of
+// it. The latter is what makes the §5.3.1 drain replay safe: the primary's
+// GATHER is exactly a same-row reader behind the fill that installed the line.
 //
-// WHAT THE RULE COSTS: a same-row reader — which is exactly the §5.3.2
-// write-through staging LINE_READ of the line just composed — or a FILL behind
-// a store is granted THREE cycles after the port's ordinary regrant point, at
-// store-G+BEATS+3. Every other handoff (store -> store, store -> different-row
-// reader, and anything at all with no store in flight) keeps the full
-// one-operation-per-BEATS cadence. The window ends with the store's write
-// occupancy: refusal spans the store's whole pipeline residence (G+1 through
-// its last compose write at G+BEATS+2), and the first same-row grant lands the
-// cycle after that last write is accepted. The comparator this buys is one
-// ROW_W equality per pipeline stage the store occupies, in the `cmd_stall`
+// WHAT THE RULE COSTS: a same-row reader is granted THREE cycles after the
+// port's ordinary regrant point, at writer-G+BEATS+3. Every other handoff
+// (writer -> writer in either direction, writer -> different-row reader, and
+// anything at all with no writer in flight) keeps the full
+// one-operation-per-BEATS cadence. The window ends with the writer's write
+// occupancy: refusal spans its whole pipeline residence (G+1 through its last
+// compose write at G+BEATS+2), and the first same-row grant lands the cycle
+// after that last write is accepted. The comparator this buys is one
+// ROW_W equality per pipeline stage the writer occupies, in the `cmd_stall`
 // cone; the alternative —
-// refusing every non-store behind a store, as a strict rd_en/wr_en exclusion
+// refusing every reader behind a writer, as a strict rd_en/wr_en exclusion
 // would — costs those same three cycles on EVERY load that follows a store,
 // which is the common case in real code.
 //
@@ -194,8 +235,8 @@
 // final FABRIC-B beat. Each stage therefore reads only the rank IMMEDIATELY
 // BEHIND it, never a rank two stages back:
 //
-//   - THE OPERATION CONTROLS (op, size, signedness, and the two line-source /
-//     line-read selects), THE WRITE ROW and THE RESULT METADATA (lane mask,
+//   - THE OPERATION CONTROLS (op, size, signedness, the line-source select and
+//     the array-write suppression), THE WRITE ROW and THE RESULT METADATA (lane mask,
 //     tag) are copied from the record into the BEAT-GROUP RANK on every select
 //     cycle, alongside the lane group. The rank FABRIC-A reads therefore always
 //     describes the operation whose beat it is carrying.
@@ -213,17 +254,14 @@
 //     would land the retiring store's last beat in the successor's row.
 //     Metadata rides to the mid-rank and the write row to the compose rank for
 //     exactly that reason.
-//   - A FILL'S EXTRACTION SOURCE — the whole installed line — is staged into
-//     `fill_line_q` on the operation's FIRST select cycle and held for the run.
-//     A fill cannot read its line back out of the array (the install and the
-//     extraction are one operation, and the array cannot answer a read of the
-//     row it is writing on the same edge), so this is the one wide structure
-//     the early regrant forces into the fabric. It is loaded once per fill and
-//     replaced only at the edge that ENDS the retiring operation's final
-//     FABRIC-A beat — an overlapping successor fill's first select cycle IS
-//     that final-beat cycle, so the margin is the nonblocking edge, not a cycle
-//     of slack. FABRIC-B never reads it: the line source is consumed entirely
-//     in FABRIC-A, LINE_READ included.
+//   - A FILL'S DATA NEEDS NO STAGING AT ALL, which is the whole point of
+//     sourcing it from the skid. The beat being written is read out of the skid
+//     head in the cycle it is written and popped in the same cycle, so no
+//     fill payload is ever held across a regrant and the widest per-operation
+//     structure the early regrant used to force into the fabric — a whole-line
+//     register — does not exist. What the fill DOES need from the pipeline is
+//     the same thing a store needs: its write row, which rides to the compose
+//     rank for the same reason a store's does.
 //   - THE ARRAY'S READ OUTPUT NEEDS NOTHING. The successor's read is accepted
 //     at G+BEATS and appears at G+BEATS+2 — the first cycle the retiring
 //     operation no longer needs `rd_line_q`. The block's own two-stage read
@@ -234,15 +272,15 @@
 // rule, both of which run combinationally before the edge that reloads it.
 //
 // TIMING RELATIVE TO THE SIM. `out_valid_q` is asserted BEATS + 3 cycles after
-// the grant cycle, FOR ALL FOUR OPERATIONS, where the timing model's apply
-// lands BEATS cycles after it. A scatter's completion pulse rides that same
+// the grant cycle, FOR ALL THREE OPERATIONS, where the timing model's apply
+// lands BEATS cycles after it. A writer's completion pulse rides that same
 // schedule even though its final array write landed one cycle earlier, at
 // G+BEATS+2: one uniform schedule is worth more to the consumer than a
-// per-operation one, and the store's ordering guarantee is carried by the grant
-// rule, not by when its pulse arrives.
+// per-operation one, and the ordering guarantee is carried by the grant rule,
+// not by when the pulse arrives.
 // SUSTAINED THROUGHPUT MATCHES (one operation per BEATS cycles) except for the
-// three-cycle store -> same-row-reader / store -> fill turnaround above, which
-// the timing model does not have at all; LATENCY IS THREE CYCLES LONGER. Both
+// three-cycle writer -> same-row-reader turnaround above, which the timing
+// model does not have at all; LATENCY IS THREE CYCLES LONGER. Both
 // divergences are registered rather than absorbed silently. The three latency
 // cycles are one each: the select stage (the command carries a full line, 32
 // lane words and 32 byte offsets, and routing all three into a 32:1 select
@@ -250,14 +288,10 @@
 // this fabric in one period); the banks' output register, which keeps the
 // gather cone's launch inside the M10K instead of paying a flow-through read's
 // Tco and its block->fabric clock skew; and the FABRIC-A/FABRIC-B cut, which
-// halves both of the per-direction cones described above. Separately, the STORE
-// PATH AS A WHOLE costs more
-// port grants than the sim charges: the sim queues the write-through at the
-// scatter's own final beat, while here the composed line lives in the array and
-// its write-through staging is a second grant (LINE_READ) — an open
-// cache-controller question (charge it in the sim, or add a byte-enabled
-// partial-line external write), flagged in the §5.3.2 RTL note and not decided
-// in this unit.
+// halves both of the per-direction cones described above. THE STORE PATH COSTS
+// THE SIM'S ONE GRANT AND NO MORE: the write-through record comes off the
+// compose tap of the pass that produced it, so a store is one port operation
+// here exactly as it is there.
 //
 // ---------------------------------------------------------------------
 // WHAT IS ONE COPY AND WHAT IS PER-DIRECTION
@@ -273,21 +307,15 @@
 //     array is what removes the line-wide assembly register and its
 //     one-mux-level feedback loop from the fabric entirely — the accumulation a
 //     multi-beat store needs is the M10K's own read-modify-nothing write.
-//   - THE RESULT RANK (`out_data_q`, LANES*WORD_W = LINE_WORDS*WORD_W bits). A
-//     gather's per-lane words and a line read's raw words leave through one
-//     register AND through one source: a line read is expressed as an
-//     extraction whose word select is the beat's constant slice rather than the
-//     lane's offset (see the extraction select in FABRIC-A), so the two
-//     readings merge upstream, in the one-hot the AND-OR already needs, and
-//     each rank slot has a SINGLE constant-indexed source. Because
-//     LANES == LINE_WORDS and beat b owns lanes AND words
-//     b*BEAT_LANES .. +BEAT_LANES-1, that source is a wire.
+//   - THE RESULT RANK (`out_data_q`, LANES*WORD_W = LINE_WORDS*WORD_W bits).
+//     Only a GATHER writes it, and each rank slot has a SINGLE
+//     constant-indexed source, because LANES == LINE_WORDS and beat b owns
+//     lanes AND words b*BEAT_LANES .. +BEAT_LANES-1, so that source is a wire.
 //   - THE OPERAND RECORD — the 32 byte offsets, the 1,024-bit command payload,
 //     the lane mask, the row, the tag and the operation controls — latched once
-//     at grant. The payload port is overloaded by design: per-lane store words
-//     for a SCATTER, the whole line for a FILL. Both are 1,024 bits and both
-//     are sliced by the same SELECT stage, so the overload costs one 1,024-bit
-//     register instead of two.
+//     at grant. The payload is per-lane store words and NOTHING ELSE: it is a
+//     SCATTER's field, read by no other operation, since a fill's data comes
+//     off the skid and a gather's comes off the array.
 //   - THE SELECT STAGE and THE BEAT-GROUP RANK: one mux and one narrow register
 //     serve every operation, and the operation controls, row and result
 //     metadata travel in the rank alongside the lane group they describe.
@@ -309,21 +337,17 @@
 // Per-direction, and deliberately so:
 //
 //   - THE GATHER CONE, split across the two fabric stages: BEAT_LANES 32-way
-//     AND-OR selects of WORD_W bits in FABRIC-A, terminating in the MID-RANK
-//     (BEAT_LANES extracted words and byte-select pairs, the shaping controls,
-//     and the result metadata), and a per-lane byte rotate plus size/sign
-//     extend in FABRIC-B. `fill_line_q` is the AND-OR's second source (see the
-//     pipeline section) and is charged here: a fill extracts from the payload
-//     it is installing, never from the array. A LINE_READ's words ride the
-//     mid-rank unshaped (its shaping controls are staged as the identity), so
-//     the mid-rank serves both readings rather than needing a bypass path
-//     around a gather-only stage.
+//     AND-OR selects of WORD_W bits in FABRIC-A over the line the array read,
+//     terminating in the MID-RANK (BEAT_LANES extracted words and byte-select
+//     pairs, the shaping controls, and the result metadata), and a per-lane
+//     byte rotate plus size/sign extend in FABRIC-B. The AND-OR has ONE source
+//     — `rd_line_q` — because extraction is a GATHER's business alone.
 //   - THE STORE COMPOSE, likewise split: BEAT_LANES byte placements and
 //     byte-enable generations in FABRIC-A, terminating in the COMPOSE RANK
 //     (per-lane word one-hot, placed word, byte enables and active bit, plus
 //     the write row and a store-beat valid), and LINE_WORDS*WORD_BYTES
 //     byte-wide BEAT_LANES-way priority selects in FABRIC-B, terminating in the
-//     banks' write port. A beat's BEAT_LANES lanes can still name arbitrary
+//     banks' write port AND in the TAP RANK. A beat's BEAT_LANES lanes can still name arbitrary
 //     bytes of the line, so the merge keeps its full width; what compose-in-
 //     array removes is its feedback arm (each byte's "no writer" case is now a
 //     cleared enable rather than a re-circulated register byte) and the
@@ -333,6 +357,15 @@
 //     re-deriving it in FABRIC-B would fork it into two copies, and 32 bits per
 //     lane of one-hot is cheaper than re-decoding 5 bits into the merge's
 //     critical path.
+//   - THE TAP RANK (LINE_BITS + LINE_BYTES + 1 bits), the store side's export
+//     of the merge. It is a register and not a wire because a module's forward
+//     data edge is REGISTERED (timing_discipline.md) and because the merge is
+//     this unit's widest cone — extending it across a module boundary into the
+//     consumer's flop is the one place the cut must not be spent. Nothing
+//     accumulates here: the four beats are OR-merged by their consumer, into
+//     the write-buffer record that has to exist there regardless, which is why
+//     the line register and byte-enable accumulator this datapath deleted do
+//     not come back.
 //
 // These two are NOT profitably merged. Folding them onto a shared crosspoint
 // array — one AND-OR cell per (lane, word) pair with a direction mux on its
@@ -385,8 +418,13 @@
 //     offset has bits 1:0 clear.
 //   - `cmd_row_q` is the direct-mapped set index of the line the operation
 //     addresses; residency and tag matching are the cache controller's.
-//   - `cmd_payload_q` carries per-lane store words for a SCATTER and the whole
-//     fill line for a FILL; it is ignored for a GATHER or a LINE_READ.
+//   - `cmd_payload_q` carries per-lane store words for a SCATTER; it is ignored
+//     for a GATHER and for a FILL.
+//   - `cmd_compose_only_q` is meaningful for a SCATTER and ignored otherwise.
+//   - A FILL is presented only when the fill skid's head is the FIRST beat of
+//     the line being installed and that line's every beat is already staged
+//     (§5.3.4's receipt). The install then pops one beat per compose cycle and
+//     cannot underrun; nothing here re-checks the head's id or beat index.
 //   - Inactive lanes (§2.6) contribute nothing in either direction; their
 //     offsets and payload words are don't-care.
 //
@@ -418,8 +456,12 @@ module l1_data_array #(
     // Accepted on any cycle `cmd_stall` is low; one command occupies the port
     // for LANES / BEAT_LANES beats.
     input  logic                                             cmd_valid_q,
-    // Operation, one of OP_GATHER / OP_SCATTER / OP_FILL / OP_LINE_READ.
+    // Operation, one of OP_GATHER / OP_SCATTER / OP_FILL.
     input  logic [1:0]                                       cmd_op_q,
+    // SCATTER only: run the compose but SUPPRESS the array write — the
+    // write-around store miss of §5.3, whose line is not resident. The compose
+    // tap publishes either way.
+    input  logic                                             cmd_compose_only_q,
     // Access size, operation-uniform: 0 = byte, 1 = half, 2/3 = word.
     input  logic [1:0]                                       cmd_size_q,
     // 1 = sign-extend a sub-word gather; ignored otherwise.
@@ -431,30 +473,53 @@ module l1_data_array #(
     // Per-lane byte offset within the line: high bits select the word, low
     // bits the byte inside it.
     input  logic [LANES*$clog2(LINE_WORDS*WORD_W/8)-1:0]     cmd_off_q,
-    // Command payload: per-lane store words (SCATTER) or the whole fill line
-    // (FILL). Word w occupies bits [w*WORD_W +: WORD_W] under both readings.
+    // Command payload: per-lane store words, SCATTER only (word l is lane l's
+    // store word). Ignored by a GATHER, which reads the array, and by a FILL,
+    // whose data comes off the fill skid one beat at a time.
     input  logic [LANES*WORD_W-1:0]                          cmd_payload_q,
     input  logic [TAG_W-1:0]                                 cmd_tag_q,
 
+    // Fill beat in (REGISTERED forward: the fill skid's show-ahead head). Read
+    // on the FILL's compose cycles and nowhere else; one quarter line, written
+    // straight into the quarter that beat of the run owns.
+    input  logic [BEAT_LANES*WORD_W-1:0]                     fill_beat_data_q,
+
     // Result out (REGISTERED forward). Valid for one cycle, BEATS + 3 cycles
-    // after the grant cycle — one uniform schedule for all four operations,
+    // after the grant cycle — one uniform schedule for all three operations,
     // a SCATTER's completion pulse included.
     output logic                                             out_valid_q,
     output logic [1:0]                                       out_op_q,
-    // GATHER/FILL: word l is lane l's extracted value. LINE_READ: word w is
-    // line word w. SCATTER: unspecified — the store's result is the array.
+    // GATHER: word l is lane l's extracted value. SCATTER and FILL:
+    // unspecified — a store's result is the array and the compose tap, a
+    // fill's is the array alone.
     output logic [LANES*WORD_W-1:0]                          out_data_q,
     // The operation's lane mask, echoed: which gather slots are populated.
     output logic [LANES-1:0]                                 out_mask_q,
     output logic [TAG_W-1:0]                                 out_tag_q,
 
+    // Compose tap out (REGISTERED forward). One pulse per SCATTER beat, at
+    // G+4 .. G+BEATS+3 — the last of them on the same cycle as `out_valid_q`.
+    // It carries the merge products the bank write port takes, whether or not
+    // the array write was suppressed, and it is what the cache controller
+    // assembles into the §5.3.2 write-buffer record. Bytes this beat's lanes
+    // did not name have their enable clear.
+    output logic                                             tap_valid_q,
+    output logic [LINE_WORDS*WORD_W-1:0]                     tap_data_q,
+    output logic [LINE_WORDS*WORD_W/8-1:0]                   tap_be_q,
+
+    // Backward control (COMBINATIONAL: driven by this unit, read by the fill
+    // skid the same cycle). Asserted = the presented head beat is consumed
+    // this cycle, so the skid may advance. It is the FILL's per-beat pop, and
+    // it is high on exactly the BEATS cycles the install writes.
+    output logic                                             fill_beat_taken,
+
     // Backward control (COMBINATIONAL: driven by this unit, read by the cache
     // controller the same cycle). Asserted = the PRESENTED command cannot be
     // granted this cycle. It is a function of `cmd_op_q` and `cmd_row_q` (the
-    // write-turnaround term refuses only fills and same-row readers, so a
-    // scatter or a different-row reader may be granted on a cycle another
-    // command would be refused) — the controller must not derive `cmd_op_q` or
-    // `cmd_row_q` combinationally from `cmd_stall`, which would loop.
+    // write-turnaround term refuses only same-row readers, so a writer or a
+    // different-row reader may be granted on a cycle a gather would be
+    // refused) — the controller must not derive `cmd_op_q` or `cmd_row_q`
+    // combinationally from `cmd_stall`, which would loop.
     output logic                                             cmd_stall
 );
 
@@ -481,17 +546,17 @@ module l1_data_array #(
     localparam logic [1:0] OP_GATHER    = 2'd0;
     localparam logic [1:0] OP_SCATTER   = 2'd1;
     localparam logic [1:0] OP_FILL      = 2'd2;
-    localparam logic [1:0] OP_LINE_READ = 2'd3;
     localparam logic [1:0] SZ_BYTE      = 2'd0;
     localparam logic [1:0] SZ_HALF      = 2'd1;
-    localparam logic [1:0] SZ_WORD      = 2'd2;
 
     // Beat 0 as a one-hot. Legal at BEATS == 1: a zero replication inside a
     // concatenation with another operand.
     localparam logic [BEATS-1:0] BEAT0_OH = {{(BEATS-1){1'b0}}, 1'b1};
 
-    // All byte lanes of a line, for a fill's whole-line install.
-    localparam logic [LINE_BYTES-1:0] BE_ALL = {LINE_BYTES{1'b1}};
+    // Bytes a FILL beat covers: one quarter of the line at the shipped shape,
+    // and by construction exactly the bytes of the words BEAT_LANES lanes span.
+    localparam int unsigned QUARTER_BYTES = BEAT_LANES * WORD_BYTES;
+    localparam logic [QUARTER_BYTES-1:0] BE_QUARTER = {QUARTER_BYTES{1'b1}};
 
     // Elaboration guards. Static-assert idiom (as in butterfly_net): an
     // instance of a module that does not exist, so a violated guard fails
@@ -536,18 +601,21 @@ module l1_data_array #(
     logic             md_last;
     logic             grant;
 
-    // Write-turnaround terms (see PORT SERIALIZATION). A scatter has writes
-    // outstanding from its grant until its final COMPOSE beat, which spans
-    // THREE stages: the select stage carries it before its first write,
-    // FABRIC-A produces the per-lane compose products, and the compose stage
-    // merges and writes. Each stage compares against the row IT holds, because
-    // at the regrant overlap the three can carry three different operations.
-    // The third term is the compose stage's own store-beat valid, `cp_store_q`,
-    // declared with the compose rank below — it is a reset flop and IS the
-    // store's write enable, so it needs no further qualification.
-    logic sel_store_pending;
+    // Write-turnaround terms (see PORT SERIALIZATION). A WRITER — a scatter or
+    // a fill, which share one write window — has writes outstanding from its
+    // grant until its final COMPOSE beat, which spans THREE stages: the select
+    // stage carries it before its first write, FABRIC-A produces the per-lane
+    // compose products (a fill's beat needs none, but rides the same stage),
+    // and the compose stage merges and writes. Each stage compares against the
+    // row IT holds, because at the regrant overlap the three can carry three
+    // different operations. The third term is the compose stage's own pair of
+    // beat valids, declared with the compose rank below — both are reset flops
+    // and each IS its operation's write enable, so neither needs further
+    // qualification.
+    logic sel_write_pending;
     logic bg_store_pending;
-    logic cmd_is_fill;
+    logic bg_fill_pending;
+    logic bg_write_pending;
     logic cmd_reads;
     logic cmd_port_conflict;
 
@@ -601,6 +669,7 @@ module l1_data_array #(
     logic [1:0]              op_q;
     logic [1:0]              size_q;
     logic                    sgn_q;
+    logic                    nowr_q;
 
     // no-reset: the operand record is read only while sel_valid_q (reset) is
     // set, and is loaded in full at every grant.
@@ -614,6 +683,7 @@ module l1_data_array #(
             op_q      <= cmd_op_q;
             size_q    <= cmd_size_q;
             sgn_q     <= cmd_signed_q;
+            nowr_q    <= cmd_compose_only_q;
         end
     end
 
@@ -649,8 +719,7 @@ module l1_data_array #(
     logic [BEAT_LANES-1:0] bg_act_q;
     logic [GRP_DATA_W-1:0] bg_data_q;
     logic [1:0]            bg_op_q;
-    logic                  bg_fill_q;
-    logic                  bg_lread_q;
+    logic                  bg_nowr_q;
     logic [1:0]            bg_size_q;
     logic                  bg_sgn_q;
     logic [ROW_W-1:0]      bg_row_q;
@@ -658,59 +727,37 @@ module l1_data_array #(
     logic [TAG_W-1:0]      bg_tag_q;
 
     // no-reset: the rank is read only while bg_valid_q (reset) is set.
-    // bg_fill_q is the line-source select and bg_lread_q the extraction-select
-    // steer; each is given its own flop so its wide fan-out (1,024 mux cells
-    // and 256 select cells respectively) launches from a register the fitter
-    // can replicate rather than from a decode of bg_op_q sitting in front of
-    // the AND-OR.
+    // bg_nowr_q rides one more stage, to the array write enable.
     always_ff @(posedge clk) begin
         if (sel_valid_q) begin
-            bg_off_q   <= sel_off;
-            bg_act_q   <= sel_act;
-            bg_data_q  <= sel_data;
-            bg_op_q    <= op_q;
-            bg_fill_q  <= (op_q == OP_FILL);
-            bg_lread_q <= (op_q == OP_LINE_READ);
-            bg_size_q  <= size_q;
-            bg_sgn_q   <= sgn_q;
-            bg_row_q   <= row_q;
-            bg_mask_q  <= mask_q;
-            bg_tag_q   <= tag_q;
+            bg_off_q  <= sel_off;
+            bg_act_q  <= sel_act;
+            bg_data_q <= sel_data;
+            bg_op_q   <= op_q;
+            bg_nowr_q <= nowr_q;
+            bg_size_q <= size_q;
+            bg_sgn_q  <= sgn_q;
+            bg_row_q  <= row_q;
+            bg_mask_q <= mask_q;
+            bg_tag_q  <= tag_q;
         end
     end
 
-    // ---- the array and its two line sources --------------------------------
-    // A GATHER or LINE_READ reads the array on its grant cycle; the banks'
-    // output register presents the line two cycles later, in time for fabric
-    // beat 0, and the wrapper's hold semantics keep `rd_line_q` stable for the
-    // whole beat run. A FILL extracts from the payload it is installing
-    // instead: the install and the extraction are one operation, and the array
-    // cannot answer a read of the row it is writing on the same edge. That
-    // payload is staged into `fill_line_q` one cycle behind the record so it
-    // survives an overlapping regrant (see the header).
+    // ---- the array and its one line source ---------------------------------
+    // A GATHER reads the array on its grant cycle; the banks' output register
+    // presents the line two cycles later, in time for fabric beat 0, and the
+    // wrapper's hold semantics keep `rd_line_q` stable for the whole beat run.
+    // It is the extraction's only source: a FILL installs and extracts nothing,
+    // so the second source the extraction cone used to carry — and the
+    // whole-line register that fed it — are gone.
     logic                  rd_en;
     logic                  wr_en;
     logic [ROW_W-1:0]      wr_row;
     logic [LINE_BITS-1:0]  wr_data;
     logic [LINE_BYTES-1:0] wr_be;
     logic [LINE_BITS-1:0]  rd_line_q;
-    logic [LINE_BITS-1:0]  fill_line_q;
-    logic [LINE_BITS-1:0]  line_src;
-    logic                  fill_install;
-    logic                  fill_stage;
 
-    assign rd_en = grant && ((cmd_op_q == OP_GATHER) || (cmd_op_q == OP_LINE_READ));
-    assign fill_install = grant && (cmd_op_q == OP_FILL);
-    assign fill_stage = sel_valid_q && sel_oh_q[0] && (op_q == OP_FILL);
-    assign line_src = bg_fill_q ? fill_line_q : rd_line_q;
-
-    // no-reset: fill_line_q is read only while bg_valid_q (reset) is set, and
-    // only for an operation whose own first select cycle loaded it.
-    always_ff @(posedge clk) begin
-        if (fill_stage) begin
-            fill_line_q <= payload_q;
-        end
-    end
+    assign rd_en = grant && (cmd_op_q == OP_GATHER);
 
     l1_bank_array #(
         .LINES     (LINES),
@@ -735,7 +782,6 @@ module l1_data_array #(
     // decode is why the store cut registers a 32-bit one-hot per lane rather
     // than re-decoding 5 offset bits into FABRIC-B.
     logic [LINE_WORDS-1:0] word_oh [BEAT_LANES];
-    logic [LINE_WORDS-1:0] src_sel [BEAT_LANES];
 
     // ---- FABRIC-A: the per-lane work, both directions ----------------------
     // Nothing here reaches the array: the gather half ends at the mid-rank and
@@ -757,32 +803,15 @@ module l1_data_array #(
         assign word_oh[gl] = {{(LINE_WORDS-1){1'b0}}, 1'b1}
                                  << g_off[gl][OFF_W-1:BSEL_W];
 
-        // THE EXTRACTION SELECT. A GATHER or FILL takes the word the lane's own
-        // offset names. A LINE_READ takes the beat's constant slice — word
-        // (beat, gl) — which is the travelling one-hot's bit at a
-        // constant index, so the line read folds into the SAME one-hot the
-        // gather uses instead of needing a second network or a beat mux behind
-        // the result rank. For 24 of the 32 words the choice collapses at
-        // elaboration to "not a line read AND the offset hit".
-        always_comb begin
-            src_sel[gl] = '0;
-            if (bg_lread_q) begin
-                for (int unsigned b = 0; b < BEATS; b++) begin
-                    src_sel[gl][b*BEAT_LANES + gl] = bg_oh_q[b];
-                end
-            end else begin
-                src_sel[gl] = word_oh[gl];
-            end
-        end
-
-        // The extraction itself: a one-hot AND-OR over the whole line source,
-        // sharing the decode above with the store compose. This is the wide
-        // half of the gather cone, and it ends at the mid-rank.
+        // THE EXTRACTION. A GATHER or FILL takes the word the lane's own offset
+        // names, through a one-hot AND-OR over the whole line source that
+        // shares the decode above with the store compose. This is the wide half
+        // of the gather cone, and it ends at the mid-rank.
         always_comb begin
             ex_word[gl] = '0;
             for (int unsigned w = 0; w < LINE_WORDS; w++) begin
                 ex_word[gl] = ex_word[gl]
-                    | ({WORD_W{src_sel[gl][w]}} & line_src[w*WORD_W +: WORD_W]);
+                    | ({WORD_W{word_oh[gl][w]}} & rd_line_q[w*WORD_W +: WORD_W]);
             end
         end
 
@@ -821,25 +850,15 @@ module l1_data_array #(
     // stage's final beat runs, the beat-group rank has been reloaded with an
     // overlapping successor's beat 0.
     //
-    // A LINE_READ passes FABRIC-B UNSHAPED, and the cheapest way to say that is
-    // to stage its shaping controls as the IDENTITY (word size, zero rotate,
-    // unsigned) rather than to give FABRIC-B an operation decode: the shaping
-    // stage then has no operation-dependent path at all, and a LINE_READ's
-    // don't-care byte offsets cannot reach it.
+    // The shaping stage has no operation-dependent path at all: every reading
+    // that reaches it is a per-lane extraction, so the byte-select bits are
+    // always the lane's own and the size/signedness are always the operation's.
     logic [GRP_BSEL_W-1:0] a_bsel;
-    logic [1:0]            a_size;
-    logic                  a_sgn;
 
     always_comb begin
         a_bsel = '0;
-        a_size = SZ_WORD;
-        a_sgn  = 1'b0;
-        if (!bg_lread_q) begin
-            for (int unsigned l = 0; l < BEAT_LANES; l++) begin
-                a_bsel[l*BSEL_W +: BSEL_W] = bg_off_q[l*OFF_W +: BSEL_W];
-            end
-            a_size = bg_size_q;
-            a_sgn  = bg_sgn_q;
+        for (int unsigned l = 0; l < BEAT_LANES; l++) begin
+            a_bsel[l*BSEL_W +: BSEL_W] = bg_off_q[l*OFF_W +: BSEL_W];
         end
     end
 
@@ -860,8 +879,8 @@ module l1_data_array #(
                 md_word_q[l*WORD_W +: WORD_W] <= ex_word[l];
             end
             md_bsel_q <= a_bsel;
-            md_size_q <= a_size;
-            md_sgn_q  <= a_sgn;
+            md_size_q <= bg_size_q;
+            md_sgn_q  <= bg_sgn_q;
             md_op_q   <= bg_op_q;
             md_mask_q <= bg_mask_q;
             md_tag_q  <= bg_tag_q;
@@ -888,17 +907,28 @@ module l1_data_array #(
     logic [BEAT_LANES-1:0] cp_act_q;
     logic [ROW_W-1:0]      cp_row_q;
     logic                  cp_store_q;
+    logic                  cp_array_wr_q;
+    logic                  cp_fill_q;
 
     // `cp_store_q` is the compose stage's store-beat valid: a straight
     // one-cycle delay of the FABRIC-A store-pending term, so it is exactly
-    // "this cycle carries a scatter beat's array write". It is reset because it
-    // gates the write port and the grant rule directly — everything else in
-    // this rank is qualified by it.
+    // "this cycle carries a scatter beat's merge". It gates the compose tap and
+    // the grant rule; `cp_array_wr_q` is the same term minus the write-around
+    // suppression and gates the array write alone, so a compose-only scatter
+    // taps without storing. `cp_fill_q` is the fill's counterpart — "this cycle
+    // carries an install beat" — and gates the array write, the skid pop and
+    // the grant rule alike. The two can never both be set: the stage they
+    // describe carries one operation's beat. All three are reset because they
+    // gate a port directly — everything else in this rank is qualified by them.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            cp_store_q <= 1'b0;
+            cp_store_q    <= 1'b0;
+            cp_array_wr_q <= 1'b0;
+            cp_fill_q     <= 1'b0;
         end else begin
-            cp_store_q <= bg_store_pending;
+            cp_store_q    <= bg_store_pending;
+            cp_array_wr_q <= bg_store_pending && !bg_nowr_q;
+            cp_fill_q     <= bg_fill_pending;
         end
     end
 
@@ -917,37 +947,40 @@ module l1_data_array #(
     end
 
     // ---- the grant rule's write-turnaround terms ---------------------------
-    // A scatter's writes are outstanding from its grant (it is then in the
-    // select stage) through its final COMPOSE beat. The stages it can occupy
-    // are tested, each against the row IT holds, because at the regrant
-    // overlap they carry different operations.
+    // A WRITER's — a scatter's or a fill's, which share one write window —
+    // writes are outstanding from its grant (it is then in the select stage)
+    // through its final COMPOSE beat. The stages it can occupy are tested,
+    // each against the row IT holds, because at the regrant overlap they
+    // carry different operations.
     //
     // The SELECT-stage term exists only at BEATS == 1. At BEATS >= 2 it is
     // subsumed by the beat-group term on every GRANTABLE cycle: a grantable
-    // cycle with the select stage occupied is the store's last select cycle,
-    // and by then the same store — same row — is also in the beat-group stage
-    // (two different stores cannot occupy the two stages on a grantable cycle;
-    // the younger one's presence makes the port busy). At BEATS == 1 the store
-    // is in the select stage a full cycle before it reaches the beat-group
-    // stage, so the term is load-bearing there and only there. The
+    // cycle with the select stage occupied is the writer's last select cycle,
+    // and by then the same writer — same row — is also in the beat-group stage
+    // (two different operations cannot occupy the two stages on a grantable
+    // cycle; the younger one's presence makes the port busy). At BEATS == 1 the
+    // writer is in the select stage a full cycle before it reaches the
+    // beat-group stage, so the term is load-bearing there and only there. The
     // elaboration-time gate keeps the redundant ROW_W equality out of the
     // `cmd_stall` cone at the shipped shape.
     localparam bit SEL_TERM_LIVE = (BEATS == 1);
 
-    assign sel_store_pending = sel_valid_q && (op_q    == OP_SCATTER);
+    assign sel_write_pending = sel_valid_q && ((op_q == OP_SCATTER)
+                                               || (op_q == OP_FILL));
     assign bg_store_pending  = bg_valid_q  && (bg_op_q == OP_SCATTER);
-    assign cmd_is_fill       = (cmd_op_q == OP_FILL);
-    assign cmd_reads         = (cmd_op_q == OP_GATHER) || (cmd_op_q == OP_LINE_READ);
+    assign bg_fill_pending   = bg_valid_q  && (bg_op_q == OP_FILL);
+    assign bg_write_pending  = bg_store_pending || bg_fill_pending;
+    assign cmd_reads         = (cmd_op_q == OP_GATHER);
 
     assign cmd_port_conflict =
-        (SEL_TERM_LIVE && sel_store_pending
-                       && (cmd_is_fill || (cmd_reads && (cmd_row_q == row_q))))
-     || (bg_store_pending  && (cmd_is_fill || (cmd_reads && (cmd_row_q == bg_row_q))))
-     || (cp_store_q        && (cmd_is_fill || (cmd_reads && (cmd_row_q == cp_row_q))));
+        (SEL_TERM_LIVE && sel_write_pending && cmd_reads && (cmd_row_q == row_q))
+     || (bg_write_pending && cmd_reads && (cmd_row_q == bg_row_q))
+     || ((cp_store_q || cp_fill_q) && cmd_reads && (cmd_row_q == cp_row_q));
 
     // ---- STORE COMPOSE: the per-byte merge (FABRIC-B) ----------------------
     // One BEAT_LANES-way priority select per line BYTE, launched from the
-    // compose rank and terminating in the array's write port. The last matching
+    // compose rank and terminating in the array's write port and in the compose
+    // tap. The last matching
     // lane in the ascending sweep wins, which is the highest-indexed lane of
     // the beat; beats themselves run in ascending lane order into the same row,
     // so the rule holds across the whole warp. A byte no lane names simply has
@@ -974,25 +1007,69 @@ module l1_data_array #(
     end
 
     // ---- the array write port ----------------------------------------------
-    // Two mutually exclusive writers (see PORT SERIALIZATION): a fill's
-    // whole-line install on its own grant cycle, straight off the command
-    // register with every byte enabled, and a store's per-beat compose, whose
-    // row comes from the compose rank so the retiring store's last beats write
-    // ITS row and not an overlapping successor's. They cannot coincide: the
-    // grant rule refuses a fill while any scatter stage is pending, and
-    // `cp_store_q` is exactly one of those stages.
+    // Two writers, both in the compose stage and mutually exclusive by
+    // construction (the stage carries one operation's beat): a store's per-beat
+    // compose, and a fill's per-beat install. The row comes from the compose
+    // rank for both, so the retiring operation's last beats write ITS row and
+    // not an overlapping successor's.
+    //
+    // A FILL BEAT NEEDS NO DATAPATH. The head beat is replicated across the
+    // line and the byte enables of the quarter this beat owns select which copy
+    // lands, so the skid's registers reach the bank write port through wires
+    // and a `QUARTER_BYTES`-wide enable decode — no mux on the data.
+    //
+    // A COMPOSE-ONLY SCATTER DRIVES NOTHING HERE. Its beats leave through the
+    // tap and the array keeps whatever line that set holds — which is the
+    // point: a written-around store's line is not resident, so installing its
+    // bytes under the resident line's tag would fabricate a line that never
+    // existed.
+    logic [LINE_BYTES-1:0] fill_be;
+
+    always_comb begin
+        fill_be = '0;
+        for (int unsigned b = 0; b < BEATS; b++) begin
+            if (md_oh_q[b]) begin
+                fill_be[b*QUARTER_BYTES +: QUARTER_BYTES] = BE_QUARTER;
+            end
+        end
+    end
+
     always_comb begin
         wr_en   = 1'b0;
         wr_row  = cp_row_q;
         wr_data = beat_data;
         wr_be   = beat_be;
-        if (fill_install) begin
+        if (cp_fill_q) begin
             wr_en   = 1'b1;
-            wr_row  = cmd_row_q;
-            wr_data = cmd_payload_q;
-            wr_be   = BE_ALL;
-        end else if (cp_store_q) begin
+            wr_data = {BEATS{fill_beat_data_q}};
+            wr_be   = fill_be;
+        end else if (cp_array_wr_q) begin
             wr_en = 1'b1;
+        end
+    end
+
+    // The skid advances on exactly the cycles the install consumes a beat.
+    assign fill_beat_taken = cp_fill_q;
+
+    // ---- the compose tap ----------------------------------------------------
+    // The store side's export of the merge, one beat per cycle, registered
+    // because a module's forward data edge is registered and because the merge
+    // is this unit's widest cone. It fires for BOTH scatter variants: the array
+    // write is what residency gates, never the write-through.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            tap_valid_q <= 1'b0;
+        end else begin
+            tap_valid_q <= cp_store_q;
+        end
+    end
+
+    // no-reset: the tap payload is read only while tap_valid_q (reset) is set,
+    // and every published beat loads it in full.
+    always_ff @(posedge clk) begin
+        if (cp_store_q) begin
+            tap_data_q <= beat_data;
+            tap_be_q   <= beat_be;
         end
     end
 
@@ -1050,17 +1127,17 @@ module l1_data_array #(
 
     // no-reset: the result rank is read only when out_valid_q (reset) is set.
     // An extraction fills its slice of the rank each beat and is complete at
-    // the final one; a line read's raw words arrive through the same slots,
-    // having been selected in FABRIC-A and passed through FABRIC-B unshaped, so
-    // each slot has ONE constant-indexed source rather than a per-operation
-    // mux. A store writes nothing here: its result is the array, and
-    // out_data_q is unspecified for it. Publication is the valid pulse, so
+    // the final one, so each slot has ONE constant-indexed source rather than a
+    // per-operation mux. Only a GATHER extracts: a store's result is the array
+    // and the compose tap, a fill's is the array, and out_data_q is unspecified
+    // for both. Publication is
+    // the valid pulse, so
     // slots become visible atomically (§5.2.1) — and a successor granted at the
     // regrant point runs its own FABRIC-B beat 0 one cycle behind the retiring
     // operation's last, so it does not write the rank until the edge that ENDS
     // the pulse.
     always_ff @(posedge clk) begin
-        if (md_valid_q && (md_op_q != OP_SCATTER)) begin
+        if (md_valid_q && (md_op_q == OP_GATHER)) begin
             for (int unsigned b = 0; b < BEATS; b++) begin
                 if (md_oh_q[b]) begin
                     for (int unsigned l = 0; l < BEAT_LANES; l++) begin
