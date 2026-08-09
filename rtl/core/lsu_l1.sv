@@ -90,8 +90,16 @@
 // 32 store words, the lane mask) are read straight out of the producer's slot
 // on the cycles they are needed — the tag lookup at N, the MSHR's
 // `alloc_meta_q` at the allocate cycle, the ARRAY COMMAND RANK's load — and
-// `cmd_stall` (COMBINATIONAL backward) holds the slot stable for the length of
-// the attempt. What the controller keeps is the NARROW verdict rank, four bits
+// `cmd_stall` (COMBINATIONAL backward) holds the slot's FIELDS stable for the
+// length of the attempt. `cmd_valid_q` is the one pin with a different clock:
+// the producer drops it the cycle after acceptance (it reads `!cmd_stall`
+// combinationally at the presentation cycle), because a registered producer
+// that held valid into the outcome cycle would be re-accepted — `busy_q` and
+// `cmd_done_q` change on the same edge, so on the outcome cycle the stall is
+// already low while the producer's pins were fixed one edge earlier. Every
+// post-acceptance read in this module takes the FIELDS, never valid, so the
+// early fall is invisible here. What the controller keeps is the NARROW
+// verdict rank, four bits
 // describing an attempt in flight, and — once the disposition is final — one
 // DECIDED operation in the array command rank on its way to the port. The rank
 // is not a command buffer: it is the registered command slot the array's own
@@ -457,8 +465,12 @@ module lsu_l1 #(
     // -----------------------------------------------------------------
     // Client face — command in (§5.3.3's registered command slot)
     // -----------------------------------------------------------------
-    // REGISTERED forward (the coalescer's flop outputs). Held unchanged while
-    // `cmd_stall` is high; this module keeps no copy.
+    // REGISTERED forward (the coalescer's flop outputs). The data fields are
+    // held unchanged from presentation through the outcome pulse; this module
+    // keeps no copy. `cmd_valid_q` falls the cycle after acceptance
+    // (`cmd_valid_q && !cmd_stall`) — a valid held into the outcome cycle
+    // would be re-accepted, since `busy_q` clears on the edge that raises
+    // `cmd_done_q` (see THE CLIENT FACE IS MEMORYLESS above).
     input  logic                                 cmd_valid_q,
     input  logic                                 cmd_is_store_q,
     input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_q,

@@ -1,0 +1,211 @@
+// synth_probe_lsu_gather_file — standalone fit-assertion top for the per-warp
+// LOAD GATHER BUFFER FILE at its shipped shape: NUM_WARPS 8 buffers, LANES 32
+// lanes of WORD_W 32 bits, CLIENT_TAG_W 16. One `prim_ram_sdp_be` of
+// 8 rows x 1,024 bits at OUTPUT_REG 1 holds the values; the control state
+// (busy, dest, expected mask, slot valids) is fabric flops.
+//
+// WHAT THIS PROBE EXISTS TO ANSWER. Three things.
+//
+//   1. THE STORAGE, as the budget row. **M10K == 32**, and the derivation is
+//      the whole point of the assertion rather than a formality — the plan's
+//      geometry estimate for this structure was 26, and 26 is the arithmetic of
+//      a packing this wrapper cannot reach. `prim_ram_sdp_be` PINS byte size 8
+//      (its artifact 4, AMBIGUITY 1), and its WIDTH CONSTRAINT clause states
+//      the consequence outright: x40 and x20 are legal M10K simple-dual-port
+//      widths but are not multiples of 8, so the parity-carrying wide modes are
+//      unreachable through this wrapper BY CONSTRUCTION — "a byte-enabled
+//      structure pays for its masking in usable block width". The widest legal
+//      byte-enabled slice is therefore x32, and 1,024 / 32 = 32 blocks exactly,
+//      each holding 8 x 32 = 256 of the block's 10,240 bits. Two harvested fits
+//      already pin one block per x32 byte-enabled slice at both output-register
+//      settings: P16 (`rtl-ram-be`, 256x32 OUTPUT_REG 1) at 1 M10K, and P18
+//      (`rtl-l1-data-array`, 32 instances of 256x32 at OUTPUT_REG 0) at 32 M10K
+//      exact. expected.json spells out which deviating count means which
+//      packing, so a miss is diagnosable on sight.
+//
+//   2. THE VALUES MUST NOT BE IN FABRIC. This is the ONE thing the RAM exists
+//      to prevent: 8 warps x 1,024 bits is 8,192 flops, most of an ALM budget
+//      row spent on a structure written at most once per cycle and read at most
+//      once per load. The register count is the tell and it is unmissable — see
+//      expected.json for the control-only composition it must match.
+//
+//   3. THE TIMING, as a **gate** — `worst_setup_slack_ns >= 0` at the shared
+//      150 MHz constraint, the zero-floor form. The exposed cones are the
+//      completion detect (NUM_WARPS parallel 32-bit equalities of
+//      `slot_valid_q` against `expected_q`, qualified by busy) feeding the
+//      round-robin pick (rotate by `rr_ptr_q`, lowest-set-bit isolate, rotate
+//      back, one-hot encode) and on into the RAM's read address in the same
+//      cycle — plus, on the write side, the 32-lane expansion of `wb_mask_q`
+//      into 128 byte enables, which is pure fan-out into the block's own write
+//      path. Nothing here is wide or deep; a failure would be a placement
+//      finding about the 32-block read group, not a logic one.
+//
+// `dsp` is asserted at 0: this unit contains no arithmetic wider than a
+// WARP_W-bit pointer increment.
+//
+// ---------------------------------------------------------------------
+// HARNESS SHAPE — the standing probe rules.
+//
+//   - THE STIMULUS DECODE IS REGISTERED. Every DUT input is a bare slice of a
+//     shift register with ZERO logic between the flop and the pin, except the
+//     one INTERFACE-LEGALITY gate below; the level inputs come off separate
+//     taps so the groups assert independently of the fields they qualify.
+//   - THE STIMULUS MUST BE DISTINCT BITS. The claim's warp index, the fill's
+//     tag, the claim's expected mask and the fill's mask each come from their
+//     OWN window: the completion test is `slot_valid_q == expected_q`, so a
+//     shared driver between the two masks would let the fitter fold the very
+//     comparator bank the timing question is about, and a shared driver between
+//     the claim and fill indices would collapse the two one-hot decoders into
+//     one. The 1,024-bit value payload is its own register.
+//   - `wbr_accept` IS GATED BY `wbr_valid_q` — an accept while the request is
+//     down is ILLEGAL by contract, and the probe honors the obligation exactly
+//     as the writeback arbiter must (the `fifo_ram` probe's precedent).
+//   - EVERY DUT OUTPUT IS A FLOP OUTPUT, including `wbr_data_q`, which IS the
+//     wrapper's own output register rather than a copy of it. So the fold hangs
+//     off them directly with no capture rank, and the measured read path
+//     terminates where it terminates in the SM: at the M10K's output register.
+//   - THE OUTPUT FOLD IS PIPELINED, in eight partials plus one combine. The
+//     folded width is ~1.1 K bits and a single-stage XOR would BE the worst
+//     path (the P9 lesson, re-learned at P20).
+//
+// Synthesis-only: never simulated, never part of the SM. Probe assertions live
+// in expected.json, checked by ../common/parse_fit.py. Written to the
+// conservative multi-frontend subset (explicit widths, no apostrophe casts):
+// Quartus Lite is one of the consumers.
+module synth_probe_lsu_gather_file (
+    input  logic clk,
+    input  logic rst_n,
+    input  logic din,
+    output logic dout
+);
+
+    localparam int unsigned LANES        = 32;
+    localparam int unsigned WORD_W       = 32;
+    localparam int unsigned CLIENT_TAG_W = 16;
+    localparam int unsigned DEST_W       = 5;
+
+    localparam int unsigned NUM_WARPS    = lsu_pkg::NUM_WARPS;   // 8
+    localparam int unsigned WARP_W       = lsu_pkg::WARP_W;      // 3
+    localparam int unsigned VAL_W        = LANES * WORD_W;       // 1024
+
+    // ---- narrow stimulus ----------------------------------------------------
+    // Field placement. The two masks and the two warp indices are the fields
+    // whose independence is load-bearing (see the header), so each has its own
+    // window and none of them overlaps.
+    localparam int unsigned F_CWARP = 0;
+    localparam int unsigned F_CDEST = F_CWARP + WARP_W;         // 3
+    localparam int unsigned F_CMASK = F_CDEST + DEST_W;         // 8
+    localparam int unsigned F_WMASK = F_CMASK + LANES;          // 40
+    localparam int unsigned F_WTAG  = F_WMASK + LANES;          // 72
+    localparam int unsigned CTRL_W  = F_WTAG  + CLIENT_TAG_W;   // 88
+
+    logic [CTRL_W-1:0] ctrl_q;
+
+    // The level inputs, each off its own tap of the control register so the
+    // groups assert independently of the fields they qualify.
+    logic gcl_v_q;
+    logic wb_v_q;
+    logic acc_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ctrl_q  <= '0;
+            gcl_v_q <= 1'b0;
+            wb_v_q  <= 1'b0;
+            acc_q   <= 1'b0;
+        end else begin
+            ctrl_q  <= {ctrl_q[CTRL_W-2:0], din};
+            gcl_v_q <= ctrl_q[1]  ^ din;
+            wb_v_q  <= ctrl_q[5]  ^ din;
+            acc_q   <= ctrl_q[9]  ^ din;
+        end
+    end
+
+    // ---- wide stimulus ------------------------------------------------------
+    // The fill payload, on its own register: it is the RAM's write data and
+    // shares no bits with the byte-enable source.
+    logic [VAL_W-1:0] val_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            val_q <= '0;
+        end else begin
+            val_q <= {val_q[VAL_W-2:0], ctrl_q[3]};
+        end
+    end
+
+    // ---- DUT ----------------------------------------------------------------
+    logic [NUM_WARPS-1:0] gb_busy_q;
+    logic                 wbr_valid_q;
+    logic [WARP_W-1:0]    wbr_warp_q;
+    logic [DEST_W-1:0]    wbr_dest_q;
+    logic [LANES-1:0]     wbr_mask_q;
+    logic [VAL_W-1:0]     wbr_data_q;
+
+    // INTERFACE LEGALITY: an accept while `!wbr_valid_q` is illegal, and the
+    // obligation is the arbiter's — honored here as a real one must.
+    logic wbr_accept;
+    assign wbr_accept = acc_q && wbr_valid_q;
+
+    lsu_gather_file #(
+        .LANES       (LANES),
+        .WORD_W      (WORD_W),
+        .NUM_WARPS   (NUM_WARPS),
+        .WARP_W      (WARP_W),
+        .CLIENT_TAG_W(CLIENT_TAG_W)
+    ) u_gather (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .gcl_valid_q(gcl_v_q),
+        .gcl_warp_q (ctrl_q[F_CWARP +: WARP_W]),
+        .gcl_dest_q (ctrl_q[F_CDEST +: DEST_W]),
+        .gcl_mask_q (ctrl_q[F_CMASK +: LANES]),
+        .gb_busy_q  (gb_busy_q),
+        .wb_valid_q (wb_v_q),
+        .wb_data_q  (val_q),
+        .wb_mask_q  (ctrl_q[F_WMASK +: LANES]),
+        .wb_tag_q   (ctrl_q[F_WTAG  +: CLIENT_TAG_W]),
+        .wbr_valid_q(wbr_valid_q),
+        .wbr_warp_q (wbr_warp_q),
+        .wbr_dest_q (wbr_dest_q),
+        .wbr_mask_q (wbr_mask_q),
+        .wbr_data_q (wbr_data_q),
+        .wbr_accept (wbr_accept)
+    );
+
+    // ---- output fold --------------------------------------------------------
+    // All flop outputs, `wbr_data_q` included — it is the M10K's own output
+    // register, so folding it directly is what keeps the measured read path the
+    // real one.
+    localparam int unsigned FOLD_SRC_W  = NUM_WARPS
+                                          + 1 + WARP_W + DEST_W + LANES
+                                          + VAL_W;
+    localparam int unsigned FOLD_PARTS  = 8;
+    localparam int unsigned FOLD_PART_W = (FOLD_SRC_W + FOLD_PARTS - 1)
+                                          / FOLD_PARTS;
+    localparam int unsigned FOLD_PAD_W  = FOLD_PARTS * FOLD_PART_W;
+
+    logic [FOLD_PAD_W-1:0] fold_src;
+    assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
+                       gb_busy_q,
+                       wbr_valid_q, wbr_warp_q, wbr_dest_q, wbr_mask_q,
+                       wbr_data_q};
+
+    logic [FOLD_PARTS-1:0] fold_p_q;
+    logic                  fold_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fold_p_q <= '0;
+            fold_q   <= 1'b0;
+        end else begin
+            for (int unsigned k = 0; k < FOLD_PARTS; k++) begin
+                fold_p_q[k] <= ^fold_src[k*FOLD_PART_W +: FOLD_PART_W];
+            end
+            fold_q <= ^fold_p_q;
+        end
+    end
+
+    assign dout = fold_q;
+
+endmodule

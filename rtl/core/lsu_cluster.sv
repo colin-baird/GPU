@@ -1,0 +1,564 @@
+// lsu_cluster — the LOAD/STORE UNIT as one hierarchy node: address generation
+// (§5.1), the decoupling FIFO (§5.1), the coalescing unit (§5.2), the load
+// gather buffer file (§5.2.1) and the whole L1 data cache (`l1_cluster`, §5.3)
+// wired into the single global-memory datapath the spec describes — a warp's
+// operand vectors in at one edge, Avalon beats at the other, and a 32-lane
+// writeback packet back.
+//
+// THE NODE CONTAINS NO LOGIC beyond wires and ONE reduction (`st_idle`) — the
+// `l1_cluster` / `lsu_mem_cluster` / `tensor_core_cluster` tradition. Every
+// sequencer, every election and every buffer lives in a leaf. Its reasons to
+// exist are that node's two:
+//
+//   1. It is the DUT for the composed testbench, and the FIRST rung at which
+//      END-TO-END DATA CORRECTNESS is checkable at all. Each leaf's contract is
+//      only meaningful against the neighbours that pace it: the AGEN's beat
+//      cadence IS the FIFO's write port, the FIFO's meta-last invariant IS the
+//      coalescer's unload licence, the coalescer's residual advance IS the
+//      cache's outcome channel, and the cache's extraction mask IS the gather
+//      file's completion predicate. Nothing below this node can be checked
+//      against that one chain, and a lane that took the wrong address, a group
+//      that claimed the wrong buffer, or a store byte that lost its priority
+//      contest are all invisible to a cycle count and all visible here.
+//   2. It is the fit-probe unit for the composed LSU. The leaves are separately
+//      probed; what only the composition can measure is the cones reaching
+//      ACROSS those boundaries — the FIFO head into the coalescer's working
+//      register, the election cone into the cache's client slot, and the
+//      cache's extraction port into the gather RAM's byte enables.
+//
+// ---------------------------------------------------------------------
+// THE FIVE FACES THAT CROSS THIS BOUNDARY
+//
+//   - DISPATCH / OPERAND COLLECT in (`op_*_q`, `busy_q` out). PROVISIONAL:
+//     that boundary does not exist in RTL, so this is `lsu_agen`'s port group
+//     verbatim — the sim's `accept(DispatchInput)` shape as wires — and it
+//     will be revisited at operand-collect bring-up. Its two producer-owned
+//     contracts travel with it unchanged and are restated in the port list.
+//   - SHARED-MEMORY PUSH out (`s_*`). §2.4 routes SHLD/SHST off the same AGU
+//     into the scratchpad's own queue (§5.7); the SMEM cluster is not part of
+//     this node, so the face is exported and terminated by its consumer.
+//   - AVALON-MM (§5.6.1), `l1_cluster`'s verbatim.
+//   - WRITEBACK REQUEST out (`wbr_*_q`, `wbr_accept` in). PROVISIONAL in the
+//     same sense: §4.7's writeback arbiter does not exist in RTL, so this is
+//     `lsu_gather_file`'s half of that boundary as §5.2.1 states it.
+//   - STATUS out. The composed quiescence condition plus two observables the
+//     absent neighbours will read (§4.3's issue gate reads the FIFO occupancy;
+//     the cache's stall vector is its own diagnosis).
+//
+// ---------------------------------------------------------------------
+// WHAT CROSSES EACH INTERNAL BOUNDARY, AND ITS CLASSIFICATION
+//
+// Every internal edge is REGISTERED FORWARD or COMBINATIONAL BACKWARD
+// (timing_discipline.md); there is no combinational forward data anywhere in
+// this node, which is what keeps its module boundaries A/B-able against the
+// timing model's stage boundaries.
+//
+//   AGEN -> ADDR FIFO (the global push face)
+//     REGISTERED forward: `beat_push_q` + the 512-bit beat record, and
+//     `meta_push_q` + the 44-bit meta record on the cycle of the FINAL beat.
+//     GUARANTEED-ACCEPT — there is no backward wire, because the AGEN gates
+//     the whole walk on `entry_free_q` before it starts one.
+//     REGISTERED backward-ish: `entry_free_q`, the occupancy the AGEN's entry
+//     gate reads once per operation.
+//
+//   ADDR FIFO -> COALESCER (the two show-ahead heads)
+//     REGISTERED forward: the meta head unpacked into its fields, and the beat
+//     head. The load-bearing invariant travels with them — a visible meta head
+//     IMPLIES its BEATS beats are already queued — which is what licenses the
+//     coalescer's unconditional BEATS-cycle unload.
+//     COMBINATIONAL backward: `bh_pop` / `mh_pop`, each illegal while its own
+//     head is invalid.
+//
+//   COALESCER -> GATHER FILE (the claim)
+//     REGISTERED forward: a one-cycle `gcl_valid_q` pulse carrying the warp,
+//     the destination register and the load's active mask. GUARANTEED-ACCEPT;
+//     the backward wire is `gb_busy_q`, read a cycle earlier at the
+//     coalescer's IDLE gate (§5.2.1's structural hazard).
+//     REGISTERED backward: `gb_busy_q`, the whole vector.
+//
+//   COALESCER -> L1 (§5.3.3's client face)
+//     REGISTERED forward: the command slot — the coalescer's flops ARE the
+//     slot, and the cache keeps no copy of it.
+//     COMBINATIONAL backward: `cmd_stall`.
+//     REGISTERED forward (return leg): `cmd_done_q` / `cmd_retry_q` /
+//     `cmd_reason_q`, one pulse per resolved attempt.
+//
+//   L1 -> GATHER FILE (the extraction writeback)
+//     REGISTERED forward: `wb_valid_q` + the 32 extracted lane words, the
+//     mask of lanes this line request grouped, and the echoed client tag.
+//     GUARANTEED-ACCEPT — the cache has already committed the line and the
+//     face cannot be backpressured.
+//
+// THE TAG CONVENTION IS THE ONE THING TWO NON-ADJACENT LEAVES SHARE. The
+// coalescer builds `cmd_tag_q` as the claiming warp's id in the low `WARP_W`
+// bits; the cache treats it as opaque and echoes it on `wb_tag_q`; the gather
+// file decodes the same low bits to pick the buffer. Everything else the
+// writeback needs — destination register, expected mask — travels on the CLAIM
+// instead, which is what keeps the tag this narrow and this node's wiring a
+// straight `cmd_tag_q -> wb_tag_q` pass-through through the cache.
+//
+// ---------------------------------------------------------------------
+// TWO BEAT WIDTHS MEET HERE, AND THEY ARE NOT THE SAME KNOB
+//
+// `AGEN_BEAT_LANES` is §5.1's address-generation cadence — how many adders the
+// AGU has, and therefore how many lanes a FIFO beat record carries.
+// `BEAT_LANES` is §5.3's `line_port_beat_lanes` — the width of the cache's
+// lane<->line datapath. The spec sets them EQUAL at 8 ("matching the 8-lane
+// address-generation cadence"), and the shipped defaults do, but they are two
+// architectural parameters and this node keeps them separable: nothing here
+// requires a FIFO beat and a line-port beat to be the same quantity of lanes.
+// `BEAT_LANES` is pinned to 8 anyway by `l1_cluster`'s own transport guard;
+// `AGEN_BEAT_LANES` is free.
+//
+// ---------------------------------------------------------------------
+// GEOMETRY IS ONE SET OF NUMBERS, GUARDED HERE
+//
+// Five parameterizations meet at this node and three relations between them are
+// load-bearing enough to fail elaboration rather than mis-elaborate:
+//
+//   - `WARP_W == $clog2(NUM_WARPS)`: the gather file's row index, the
+//     coalescer's busy-vector index and the AGEN's meta warp field are one
+//     quantity, and the tag convention above rests on it.
+//   - `CLIENT_TAG_W >= WARP_W`: the tag has to hold what the gather file
+//     decodes out of it.
+//   - `DEST_W == 5`: RV32's architectural rd width (§2.1). The coalescer's and
+//     the gather file's destination pins are fixed at five bits, so a node that
+//     let the AGEN's meta field disagree would mis-wire silently.
+module lsu_cluster #(
+    // Lanes per warp (spec WARP_SIZE).
+    parameter int unsigned LANES           = 32,
+    // §5.1's address-generation cadence: lanes per adder pass and therefore
+    // lanes per addr-FIFO beat record.
+    parameter int unsigned AGEN_BEAT_LANES = 8,
+    // §5.3's `line_port_beat_lanes`: the cache's lane<->line datapath width.
+    parameter int unsigned BEAT_LANES      = 8,
+    // Direct-mapped sets and the line geometry (§5.3).
+    parameter int unsigned LINES           = 256,
+    parameter int unsigned LINE_WORDS      = 32,
+    parameter int unsigned WORD_W          = 32,
+    // MSHR entries = the L1's share of the transport id space (§5.3.4).
+    parameter int unsigned NUM_MSHRS       = lsu_pkg::NUM_MSHRS,
+    // §5.1's decoupling-FIFO depth (the sim's `addr_gen_fifo_depth`).
+    parameter int unsigned FIFO_ENTRIES    = 4,
+    // Resident warps = gather buffers (§5.2.1, one per warp slot).
+    parameter int unsigned NUM_WARPS       = lsu_pkg::NUM_WARPS,
+    parameter int unsigned WARP_W          = lsu_pkg::WARP_W,
+    // Architectural rd width (RV32, spec §2.1).
+    parameter int unsigned DEST_W          = 5,
+    // Opaque per-command tag on the cache's client face.
+    parameter int unsigned CLIENT_TAG_W    = 16,
+    // Derived record widths on the exported shared-memory push face. They are
+    // parameters rather than body localparams because the port list needs
+    // them; the elaboration guards below pin them to their derivations.
+    parameter int unsigned BEAT_REC_W      = 2 * AGEN_BEAT_LANES * WORD_W,
+    parameter int unsigned META_W          = LANES + 1 + 2 + 1 + DEST_W + WARP_W
+) (
+    input  logic                             clk,
+    input  logic                             rst_n,
+
+    // -----------------------------------------------------------------
+    // Dispatch / operand-collect face in (PROVISIONAL — see the header)
+    // -----------------------------------------------------------------
+    // REGISTERED forward. INPUT CONTRACTS, owned by the producer and unguarded
+    // here exactly as in `lsu_agen`:
+    //   - `op_valid_q` is a ONE-CYCLE presentation, made only while the unit
+    //     is idle; the producer guarantees idleness by issue spacing (§5.1's
+    //     `unit_busy_[LDST]` countdown), not by reading `busy_q` same-cycle.
+    //   - EVERY `op_*` field is held stable from the presentation cycle
+    //     through the last cycle `busy_q` is high. The AGU keeps no copy and
+    //     reads lanes late.
+    //   - Every lane's access is NATURALLY ALIGNED and therefore lies wholly
+    //     inside one 128-byte line (§5.1, §2.1). Misalignment is excluded
+    //     upstream — the functional model faults at issue.
+    input  logic                             op_valid_q,
+    input  logic [WARP_W-1:0]                op_warp_q,
+    input  logic [DEST_W-1:0]                op_dest_q,
+    input  logic                             op_is_store_q,
+    input  logic                             op_is_shared_q,
+    input  logic [1:0]                       op_size_q,
+    input  logic                             op_signed_q,
+    input  logic [LANES-1:0]                 op_mask_q,
+    input  logic [WORD_W-1:0]                op_imm_q,
+    input  logic [LANES*WORD_W-1:0]          op_base_q,
+    input  logic [LANES*WORD_W-1:0]          op_stdata_q,
+
+    // REGISTERED status. Not a stall wire: the producer spaces presentations
+    // rather than presenting and being refused.
+    output logic                             busy_q,
+
+    // -----------------------------------------------------------------
+    // Shared-memory push face out (§2.4 routing / §5.7) — TB-terminated
+    // -----------------------------------------------------------------
+    // `lsu_agen`'s second push face, exported verbatim: REGISTERED forward,
+    // GUARANTEED-ACCEPT, `s_meta_push_q` sharing its cycle with the entry's
+    // FINAL `s_beat_push_q`. The scratchpad's queue takes it at integration.
+    output logic                             s_beat_push_q,
+    output logic [BEAT_REC_W-1:0]            s_beat_data_q,
+    output logic                             s_meta_push_q,
+    output logic [META_W-1:0]                s_meta_data_q,
+    // REGISTERED occupancy in, the shared face's half of the AGU's entry gate.
+    // EXPORTED RATHER THAN TIED: tying it high would hard-code "the scratchpad
+    // queue is never full" into this node, which is the one thing the AGU's
+    // entry gate exists to be told otherwise about — and a tie would make the
+    // deferral path on the shared face unreachable and therefore untestable.
+    // The consumer that terminates the face owns this pin.
+    input  logic                             s_entry_free_q,
+
+    // -----------------------------------------------------------------
+    // Avalon-MM master (§5.6.1, `l1_cluster`'s face verbatim)
+    // -----------------------------------------------------------------
+    output logic                             avl_read,
+    output logic                             avl_write,
+    output logic [lsu_pkg::ADDR_W-1:0]       avl_address,
+    output logic [lsu_pkg::BURSTCOUNT_W-1:0] avl_burstcount,
+    output logic [lsu_pkg::AVL_DATA_W-1:0]   avl_writedata,
+    output logic [lsu_pkg::AVL_BE_W-1:0]     avl_byteenable,
+    input  logic                             avl_waitrequest,
+    input  logic                             avl_readdatavalid,
+    input  logic [lsu_pkg::AVL_DATA_W-1:0]   avl_readdata,
+
+    // -----------------------------------------------------------------
+    // Writeback request out (PROVISIONAL — §4.7's arbiter face)
+    // -----------------------------------------------------------------
+    // REGISTERED forward, HELD until `wbr_accept`.
+    output logic                             wbr_valid_q,
+    output logic [WARP_W-1:0]                wbr_warp_q,
+    output logic [DEST_W-1:0]                wbr_dest_q,
+    output logic [LANES-1:0]                 wbr_mask_q,
+    output logic [LANES*WORD_W-1:0]          wbr_data_q,
+
+    // COMBINATIONAL backward (producer = the writeback arbiter, consumer =
+    // the gather file). ILLEGAL while `!wbr_valid_q`.
+    input  logic                             wbr_accept,
+
+    // -----------------------------------------------------------------
+    // Status out
+    // -----------------------------------------------------------------
+    // THE COMPOSED QUIESCENCE CONDITION, and the node's only logic: the AGU
+    // holds nothing, the decoupling FIFO is empty, the coalescer holds no
+    // entry, the cache side of §5.6.1's kernel-completion condition is met, no
+    // gather buffer is claimed, and no writeback is owed. COMBINATIONAL, and
+    // deliberately so: every term is a flop output of a leaf, and registering
+    // the reduction would give a wires-only node state of its own AND publish
+    // the condition a cycle after it became true. Carries no `_q` suffix for
+    // exactly that reason (the `mem_rd_slot_staged` precedent).
+    //
+    // It is a CACHE-SIDE condition in the same sense `l1_cluster`'s is: the
+    // transport's write buffer and the Avalon wrapper have no observable on
+    // `lsu_mem_cluster`'s face, so an accepted-but-undrained store burst is
+    // not folded in here.
+    output logic                             st_idle,
+    // REGISTERED pass-throughs. `st_fifo_count_q` is §5.1's decoupling-FIFO
+    // occupancy, which §4.3's issue gate reads (no RTL consumer yet);
+    // `st_l1_stall_q` is the cache's own stall vector.
+    output logic [$clog2(FIFO_ENTRIES+1)-1:0] st_fifo_count_q,
+    output logic [3:0]                       st_l1_stall_q,
+
+    // COMBINATIONAL backward from the transport, exported through the cache:
+    // the shared read slot carries a claim this cycle (§5.3.4's peek), for the
+    // copy engine's yield decision. Unexercised until it exists.
+    output logic                             mem_rd_slot_staged
+);
+
+    localparam int unsigned ADDR_W = lsu_pkg::ADDR_W;
+    localparam int unsigned OFF_W  = $clog2(lsu_pkg::LINE_BYTES);
+    localparam int unsigned LADR_W = ADDR_W - OFF_W;
+
+    // Elaboration guards, in the house static-assert idiom (an instance of a
+    // module that does not exist, so a violation fails elaboration under the
+    // assertion's NAME and costs nothing when it holds). The relations each
+    // leaf owns are guarded inside that leaf; what is guarded HERE is only what
+    // the MEETING of two leaves requires — see the header.
+    localparam int BAD_WARPS      = ((1 << WARP_W) != NUM_WARPS) ? 1 : 0;
+    localparam int BAD_TAG_WIDTH  = (CLIENT_TAG_W < WARP_W) ? 1 : 0;
+    localparam int BAD_DEST_W     = (DEST_W != 5) ? 1 : 0;
+    localparam int BAD_BEAT_REC_W = (BEAT_REC_W != (2 * AGEN_BEAT_LANES * WORD_W))
+                                    ? 1 : 0;
+    localparam int BAD_META_W     = (META_W != (LANES + 1 + 2 + 1 + DEST_W + WARP_W))
+                                    ? 1 : 0;
+    generate
+    if (BAD_WARPS != 0) begin : g_warps_guard
+        lsu_cluster_num_warps_must_be_a_power_of_two_named_by_warp_w u_static_assert ();
+    end
+    if (BAD_TAG_WIDTH != 0) begin : g_tag_guard
+        lsu_cluster_client_tag_must_hold_a_warp_id u_static_assert ();
+    end
+    if (BAD_DEST_W != 0) begin : g_dest_guard
+        lsu_cluster_dest_width_must_be_the_architectural_rd_width u_static_assert ();
+    end
+    if (BAD_BEAT_REC_W != 0) begin : g_beat_rec_w_guard
+        lsu_cluster_beat_record_must_be_an_address_half_and_a_store_half u_static_assert ();
+    end
+    if (BAD_META_W != 0) begin : g_meta_w_guard
+        lsu_cluster_meta_width_must_equal_the_sum_of_its_fields u_static_assert ();
+    end
+    endgenerate
+
+    // ---- AGEN <-> addr FIFO (the global push face) --------------------------
+    logic                  ag_beat_push_q;
+    logic [BEAT_REC_W-1:0] ag_beat_data_q;
+    logic                  ag_meta_push_q;
+    logic [META_W-1:0]     ag_meta_data_q;
+    logic                  fi_entry_free_q;
+
+    // ---- addr FIFO <-> coalescer (the two show-ahead heads and the pops) ----
+    logic                  fi_mh_valid_q;
+    logic [WARP_W-1:0]     fi_mh_warp_q;
+    logic [DEST_W-1:0]     fi_mh_dest_q;
+    logic                  fi_mh_is_store_q;
+    logic [1:0]            fi_mh_size_q;
+    logic                  fi_mh_signed_q;
+    logic [LANES-1:0]      fi_mh_mask_q;
+    logic                  fi_bh_valid_q;
+    logic [BEAT_REC_W-1:0] fi_bh_data_q;
+    logic                  co_bh_pop;
+    logic                  co_mh_pop;
+
+    // ---- coalescer <-> gather file (the claim) ------------------------------
+    logic                  co_gcl_valid_q;
+    logic [WARP_W-1:0]     co_gcl_warp_q;
+    logic [DEST_W-1:0]     co_gcl_dest_q;
+    logic [LANES-1:0]      co_gcl_mask_q;
+    logic [NUM_WARPS-1:0]  gf_busy_q;
+
+    // ---- coalescer <-> L1 (§5.3.3's client face) ----------------------------
+    logic                        co_cmd_valid_q;
+    logic                        co_cmd_is_store_q;
+    logic [LADR_W-1:0]           co_cmd_line_addr_q;
+    logic [1:0]                  co_cmd_size_q;
+    logic                        co_cmd_signed_q;
+    logic [LANES-1:0]            co_cmd_mask_q;
+    logic [LANES*OFF_W-1:0]      co_cmd_off_q;
+    logic [LANES*WORD_W-1:0]     co_cmd_data_q;
+    logic [CLIENT_TAG_W-1:0]     co_cmd_tag_q;
+    logic                        l1_cmd_stall;
+    logic                        l1_cmd_done_q;
+    logic                        l1_cmd_retry_q;
+    logic [1:0]                  l1_cmd_reason_q;
+
+    // ---- L1 -> gather file (the extraction writeback) -----------------------
+    logic                        l1_wb_valid_q;
+    logic [LANES*WORD_W-1:0]     l1_wb_data_q;
+    logic [LANES-1:0]            l1_wb_mask_q;
+    logic [CLIENT_TAG_W-1:0]     l1_wb_tag_q;
+
+    // ---- the two idle terms this node reduces -------------------------------
+    logic                        co_idle_q;
+    logic                        l1_st_idle_q;
+
+    // =====================================================================
+    // Address generation (§5.1)
+    // =====================================================================
+    lsu_agen #(
+        .LANES     (LANES),
+        .BEAT_LANES(AGEN_BEAT_LANES),
+        .WORD_W    (WORD_W),
+        .WARP_W    (WARP_W),
+        .DEST_W    (DEST_W),
+        .BEAT_REC_W(BEAT_REC_W),
+        .META_W    (META_W)
+    ) u_agen (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .op_valid_q    (op_valid_q),
+        .op_warp_q     (op_warp_q),
+        .op_dest_q     (op_dest_q),
+        .op_is_store_q (op_is_store_q),
+        .op_is_shared_q(op_is_shared_q),
+        .op_size_q     (op_size_q),
+        .op_signed_q   (op_signed_q),
+        .op_mask_q     (op_mask_q),
+        .op_imm_q      (op_imm_q),
+        .op_base_q     (op_base_q),
+        .op_stdata_q   (op_stdata_q),
+        .busy_q        (busy_q),
+        .g_beat_push_q (ag_beat_push_q),
+        .g_beat_data_q (ag_beat_data_q),
+        .g_meta_push_q (ag_meta_push_q),
+        .g_meta_data_q (ag_meta_data_q),
+        .g_entry_free_q(fi_entry_free_q),
+        // The shared fork leaves the node here (§2.4 routing); its occupancy
+        // pin comes back in from the same consumer.
+        .s_beat_push_q (s_beat_push_q),
+        .s_beat_data_q (s_beat_data_q),
+        .s_meta_push_q (s_meta_push_q),
+        .s_meta_data_q (s_meta_data_q),
+        .s_entry_free_q(s_entry_free_q)
+    );
+
+    // =====================================================================
+    // The decoupling FIFO (§5.1)
+    // =====================================================================
+    lsu_addr_fifo #(
+        .LANES     (LANES),
+        .BEAT_LANES(AGEN_BEAT_LANES),
+        .WORD_W    (WORD_W),
+        .WARP_W    (WARP_W),
+        .DEST_W    (DEST_W),
+        .ENTRIES   (FIFO_ENTRIES),
+        .BEAT_REC_W(BEAT_REC_W),
+        .META_W    (META_W)
+    ) u_addr_fifo (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .beat_push_q  (ag_beat_push_q),
+        .beat_data_q  (ag_beat_data_q),
+        .meta_push_q  (ag_meta_push_q),
+        .meta_data_q  (ag_meta_data_q),
+        .entry_free_q (fi_entry_free_q),
+        .entry_count_q(st_fifo_count_q),
+        .mh_valid_q   (fi_mh_valid_q),
+        .mh_warp_q    (fi_mh_warp_q),
+        .mh_dest_q    (fi_mh_dest_q),
+        .mh_is_store_q(fi_mh_is_store_q),
+        .mh_size_q    (fi_mh_size_q),
+        .mh_signed_q  (fi_mh_signed_q),
+        .mh_mask_q    (fi_mh_mask_q),
+        .bh_valid_q   (fi_bh_valid_q),
+        .bh_data_q    (fi_bh_data_q),
+        .bh_pop       (co_bh_pop),
+        .mh_pop       (co_mh_pop)
+    );
+
+    // =====================================================================
+    // The coalescing unit (§5.2, §5.2.1's claim gate, §5.3.3's client face)
+    // =====================================================================
+    lsu_coalescer #(
+        .LANES       (LANES),
+        .BEAT_LANES  (AGEN_BEAT_LANES),
+        .WORD_W      (WORD_W),
+        .ADDR_W      (ADDR_W),
+        .LINE_BYTES  (lsu_pkg::LINE_BYTES),
+        .NUM_WARPS   (NUM_WARPS),
+        .WARP_W      (WARP_W),
+        .CLIENT_TAG_W(CLIENT_TAG_W)
+    ) u_coalescer (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .mh_valid_q     (fi_mh_valid_q),
+        .mh_warp_q      (fi_mh_warp_q),
+        .mh_dest_q      (fi_mh_dest_q),
+        .mh_is_store_q  (fi_mh_is_store_q),
+        .mh_size_q      (fi_mh_size_q),
+        .mh_signed_q    (fi_mh_signed_q),
+        .mh_mask_q      (fi_mh_mask_q),
+        .bh_valid_q     (fi_bh_valid_q),
+        .bh_data_q      (fi_bh_data_q),
+        .bh_pop         (co_bh_pop),
+        .mh_pop         (co_mh_pop),
+        .gcl_valid_q    (co_gcl_valid_q),
+        .gcl_warp_q     (co_gcl_warp_q),
+        .gcl_dest_q     (co_gcl_dest_q),
+        .gcl_mask_q     (co_gcl_mask_q),
+        .gb_busy_q      (gf_busy_q),
+        .cmd_valid_q    (co_cmd_valid_q),
+        .cmd_is_store_q (co_cmd_is_store_q),
+        .cmd_line_addr_q(co_cmd_line_addr_q),
+        .cmd_size_q     (co_cmd_size_q),
+        .cmd_signed_q   (co_cmd_signed_q),
+        .cmd_mask_q     (co_cmd_mask_q),
+        .cmd_off_q      (co_cmd_off_q),
+        .cmd_data_q     (co_cmd_data_q),
+        .cmd_tag_q      (co_cmd_tag_q),
+        .cmd_stall      (l1_cmd_stall),
+        .cmd_done_q     (l1_cmd_done_q),
+        .cmd_retry_q    (l1_cmd_retry_q),
+        .cmd_reason_q   (l1_cmd_reason_q),
+        .idle_q         (co_idle_q)
+    );
+
+    // =====================================================================
+    // The L1 data cache, as one node (§5.3 and below)
+    // =====================================================================
+    l1_cluster #(
+        .LANES       (LANES),
+        .BEAT_LANES  (BEAT_LANES),
+        .LINES       (LINES),
+        .LINE_WORDS  (LINE_WORDS),
+        .WORD_W      (WORD_W),
+        .NUM_MSHRS   (NUM_MSHRS),
+        .CLIENT_TAG_W(CLIENT_TAG_W)
+    ) u_l1 (
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .cmd_valid_q       (co_cmd_valid_q),
+        .cmd_is_store_q    (co_cmd_is_store_q),
+        .cmd_line_addr_q   (co_cmd_line_addr_q),
+        .cmd_size_q        (co_cmd_size_q),
+        .cmd_signed_q      (co_cmd_signed_q),
+        .cmd_mask_q        (co_cmd_mask_q),
+        .cmd_off_q         (co_cmd_off_q),
+        .cmd_data_q        (co_cmd_data_q),
+        .cmd_tag_q         (co_cmd_tag_q),
+        .cmd_stall         (l1_cmd_stall),
+        .cmd_done_q        (l1_cmd_done_q),
+        .cmd_retry_q       (l1_cmd_retry_q),
+        .cmd_reason_q      (l1_cmd_reason_q),
+        // The extraction writeback goes STRAIGHT to the gather file: the tag
+        // the cache echoes IS the buffer index (see THE TAG CONVENTION), so
+        // nothing between the two has a decision to make.
+        .wb_valid_q        (l1_wb_valid_q),
+        .wb_data_q         (l1_wb_data_q),
+        .wb_mask_q         (l1_wb_mask_q),
+        .wb_tag_q          (l1_wb_tag_q),
+        .avl_read          (avl_read),
+        .avl_write         (avl_write),
+        .avl_address       (avl_address),
+        .avl_burstcount    (avl_burstcount),
+        .avl_writedata     (avl_writedata),
+        .avl_byteenable    (avl_byteenable),
+        .avl_waitrequest   (avl_waitrequest),
+        .avl_readdatavalid (avl_readdatavalid),
+        .avl_readdata      (avl_readdata),
+        .st_idle_q         (l1_st_idle_q),
+        .st_stall_q        (st_l1_stall_q),
+        .mem_rd_slot_staged(mem_rd_slot_staged)
+    );
+
+    // =====================================================================
+    // The load gather buffer file (§5.2.1)
+    // =====================================================================
+    lsu_gather_file #(
+        .LANES       (LANES),
+        .WORD_W      (WORD_W),
+        .NUM_WARPS   (NUM_WARPS),
+        .WARP_W      (WARP_W),
+        .CLIENT_TAG_W(CLIENT_TAG_W)
+    ) u_gather (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .gcl_valid_q(co_gcl_valid_q),
+        .gcl_warp_q (co_gcl_warp_q),
+        .gcl_dest_q (co_gcl_dest_q),
+        .gcl_mask_q (co_gcl_mask_q),
+        .gb_busy_q  (gf_busy_q),
+        .wb_valid_q (l1_wb_valid_q),
+        .wb_data_q  (l1_wb_data_q),
+        .wb_mask_q  (l1_wb_mask_q),
+        .wb_tag_q   (l1_wb_tag_q),
+        .wbr_valid_q(wbr_valid_q),
+        .wbr_warp_q (wbr_warp_q),
+        .wbr_dest_q (wbr_dest_q),
+        .wbr_mask_q (wbr_mask_q),
+        .wbr_data_q (wbr_data_q),
+        .wbr_accept (wbr_accept)
+    );
+
+    // =====================================================================
+    // The composed quiescence condition — the node's only logic
+    // =====================================================================
+    // Six terms, one per structure that can hold work. The two that look
+    // redundant are not: `co_idle_q` can be set while the cache is still
+    // extracting a retired line request into a gather buffer (the coalescer
+    // retires at the array's GRANT, the data lands beats later), and
+    // `gf_busy_q` can be clear while a dropped `x0` buffer's cache traffic is
+    // still in flight. Each term is a flop output of a leaf, so the reduction
+    // is combinational off registered state.
+    assign st_idle = !busy_q
+                     && (st_fifo_count_q == '0)
+                     && co_idle_q
+                     && l1_st_idle_q
+                     && (gf_busy_q == '0)
+                     && !wbr_valid_q;
+
+endmodule

@@ -60,6 +60,18 @@ package lsu_pkg;
     localparam int unsigned WRITE_Q_DEPTH = 4;
 
     // ---------------------------------------------------------------------
+    // Resident-warp count (spec §5.2.1 — one load gather buffer per warp)
+    //
+    // RESTATES the sim's `num_warps` at the flagship GPT-2 configuration
+    // (spec allows 4–8, parameterizable; SimConfig's bare default is 4). The
+    // LSU consumers are the gather file's row count, the coalescer's client
+    // tag encoding, and the AGEN meta record's warp field. If an SM-level
+    // package lands at integration, ownership moves there; until then this is
+    // the one RTL home, and a change to one side is a change to both.
+    localparam int unsigned NUM_WARPS = 8;
+    localparam int unsigned WARP_W    = 3;             // $clog2(NUM_WARPS)
+
+    // ---------------------------------------------------------------------
     // Avalon attach shape (spec §5.6.1 — the Cyclone V f2h_sdram contract)
     //
     // One 256-bit bidirectional Avalon-MM port; a line moves as one

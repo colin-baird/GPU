@@ -174,6 +174,25 @@ if(BUILD_TESTS)
                  FLIST synth_probe_lsu_l1.f)
     add_rtl_unit(NAME synth_probe_l1_cluster TOP synth_probe_l1_cluster
                  FLIST synth_probe_l1_cluster.f)
+    add_rtl_unit(NAME synth_probe_lsu_agen_fifo TOP synth_probe_lsu_agen_fifo
+                 FLIST synth_probe_lsu_agen_fifo.f)
+    add_rtl_unit(NAME synth_probe_lsu_coalescer TOP synth_probe_lsu_coalescer
+                 FLIST synth_probe_lsu_coalescer.f)
+    add_rtl_unit(NAME synth_probe_lsu_gather_file
+                 TOP synth_probe_lsu_gather_file
+                 FLIST synth_probe_lsu_gather_file.f)
+    add_rtl_unit(NAME synth_probe_lsu_cluster TOP synth_probe_lsu_cluster
+                 FLIST synth_probe_lsu_cluster.f)
+
+    # --- LSU front end (spec 5.2.1): lsu_gather_file L0 gates ---
+    add_rtl_unit(NAME lsu_gather_file TOP lsu_gather_file
+                 FLIST lsu_gather_file.f)
+    # A narrower file moves the round-robin rotation width, the one-hot encode
+    # and the value RAM's address width together, so that elaboration path must
+    # stay lint-clean on its own. NUM_WARPS and WARP_W move together -- the
+    # unit's elaboration guard requires WARP_W to be exactly log2(NUM_WARPS).
+    add_rtl_unit(NAME lsu_gather_file_four TOP lsu_gather_file
+                 FLIST lsu_gather_file.f VFLAGS -GNUM_WARPS=4 -GWARP_W=2)
 endif()
 
 # ---- Mutant-copy drift guards ---------------------------------------------
@@ -1519,5 +1538,280 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             add_test(NAME rtl_tb_l1_cluster_x${xmode} COMMAND ${_tb_clu})
         endforeach()
 
+        # --- LSU front end (spec 5.2.1): lsu_gather_file TB ---
+        # lsu_gather_file: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the LSU front end is in its exploration
+        # window, the unit has not seen its fit probe, and its writeback face
+        # is provisional (the 4.7 arbiter does not exist in RTL), so this is
+        # the mechanical smoke gate rather than a directed L1 suite. The DUT is
+        # standalone, so the TB stands in for BOTH absent neighbours -- the
+        # coalescer at the claim face and the writeback arbiter at the request
+        # face. The reference is a full cycle-accurate mirror written from
+        # spec 5.2.1, the module header, and `prim_ram_sdp_be`'s artifact 4:
+        # it models the per-buffer control state, the value RAM, the wrapper's
+        # TWO READ-PATH REGISTERS (which is what makes the two-cycle latency
+        # and the rdata-holds-while-ren-low clause checkable rather than
+        # assumed), and the presentation sequencer -- never the DUT. Every
+        # output is compared against it on every cycle of every scenario.
+        # Covered: the fully-coalesced single-fill load with the
+        # completion -> request latency pinned as an EQUALITY at +2 (the
+        # registered divergence from the timing model, so a DUT that got there
+        # faster or slower fails); slot accumulation across scrambled partial
+        # fills with no early retirement; divergent expected masks including
+        # single-lane and both-ends masks (2.6 -- completion is the latched
+        # active mask, not 32); several warps assembling under interleaved
+        # fills, checked for cross-row leakage; round-robin fairness proving
+        # the pointer advances past the winner rather than picking the lowest
+        # index; the 5.2.1 x0 DROP, pinned by ORDERING via a drop landing on
+        # the same cycle as another buffer's accept (the only arrangement in
+        # which a drop-advance is visible at all from the ports -- see the TB
+        # header; the accept-yields form needs SVA on the pointer register and
+        # is owed at settle) and by a whole-file run of x0 loads releasing one
+        # cycle after completion without ever presenting;
+        # a request held for tens of cycles with fills into other rows landing
+        # underneath it, proving the value RAM's output register holds; the
+        # accept-cycle race (a completion landing the same cycle another is
+        # accepted is neither lost nor double-presented); re-claim on the first
+        # cycle the busy bit clears; the mixed-address read-during-write
+        # (a fill into one row on the exact cycle another row is read -- the
+        # same-address case is unreachable by contract and is not driven); and
+        # reset, including a reset over an in-flight load. Plus a randomized
+        # sweep with coverage floors on the drop path, contended selection,
+        # the accept race and the all-buffers-busy structural-hazard state.
+        # The adversarial ladder -- SVA (no-loss/no-dup at the request face,
+        # the mask-containment premise the equality completion rests on, the
+        # pointer-advance property), mutation arms, and L2/L3, which
+        # additionally need the coalescer and a boundary capture at this edge
+        # -- is authored once the unit settles. Both X modes (rule 5): the
+        # storage wrapper's power-up `initial` block is what makes them agree.
+        rtl_read_filelist(LSU_GATHER_FILE_FILES lsu_gather_file.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_gath tb_rtl_lsu_gather_file_x${xmode})
+            add_executable(${_tb_gath} tb/lsu_gather_file/tb_lsu_gather_file.cpp)
+            target_link_libraries(${_tb_gath} PRIVATE catch_main)
+            verilate(${_tb_gath}
+                     SOURCES ${LSU_GATHER_FILE_FILES}
+                     TOP_MODULE lsu_gather_file
+                     PREFIX Vlsu_gather_file
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_lsu_gather_file_x${xmode} COMMAND ${_tb_gath})
+        endforeach()
+
     endif()
+endif()
+
+# --- LSU front end (spec 5.1): lsu_agen / lsu_addr_fifo ---------------------
+# Appended as its own top-level section rather than folded into the blocks
+# above so parallel unit campaigns merge without touching each other's lines.
+# VERILATOR_BIN / verilator_FOUND are directory-scope results of the
+# find_program / find_package calls at the top of this file.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME lsu_agen TOP lsu_agen FLIST lsu_agen.f)
+    # A wider lane<->beat halves the walk, which changes the beat one-hot's
+    # width, the operand-slice mux and the occupancy the producer spaces to, so
+    # that elaboration path must stay lint-clean on its own.
+    add_rtl_unit(NAME lsu_agen_wide_beat TOP lsu_agen FLIST lsu_agen.f
+                 VFLAGS -GBEAT_LANES=16)
+    add_rtl_unit(NAME lsu_addr_fifo TOP lsu_addr_fifo FLIST lsu_addr_fifo.f)
+    # The beat queue's depth is ENTRIES x BEATS, so both knobs move the backing
+    # RAM's geometry and each takes its own elaboration path.
+    add_rtl_unit(NAME lsu_addr_fifo_wide_beat TOP lsu_addr_fifo
+                 FLIST lsu_addr_fifo.f VFLAGS -GBEAT_LANES=16)
+    add_rtl_unit(NAME lsu_addr_fifo_deep TOP lsu_addr_fifo FLIST lsu_addr_fifo.f
+                 VFLAGS -GENTRIES=8)
+
+    if(VERILATOR_BIN AND verilator_FOUND)
+        rtl_read_filelist(LSU_AGEN_FILES lsu_agen.f)
+        rtl_read_filelist(LSU_ADDR_FIFO_FILES lsu_addr_fifo.f)
+
+        # lsu_agen: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the LSU front end is in its exploration window
+        # and neither unit has seen its fit probe, so this is the mechanical
+        # smoke gate rather than a directed L1 suite. The reference is a
+        # SCHEDULE written from the module header and spec 5.1 (accept on the
+        # first free cycle, beats at A+1..A+BEATS, meta with the final beat,
+        # busy_q across P+1..A+BEATS-1) plus the record arithmetic, checked on
+        # every cycle of every scenario: the walk's cycle-exact shape and the
+        # meta sharing the FINAL beat's cycle (the consumer's unload invariant);
+        # negative and wrapping immediates; the store half passed through for
+        # loads as well as stores; is_shared routing with the two faces gating
+        # INDEPENDENTLY; the entry gate deferring a walk without pushing and
+        # starting on a single free cycle; the BEATS-cycle back-to-back cadence
+        # with no bubble; reset; and a randomized sweep under randomized
+        # gating. The driver POISONS every op_* field on any cycle the unit is
+        # neither presented to nor busy, so a unit that latched the operation or
+        # read a lane late fails on the record. SVA, mutation arms and L2/L3
+        # (which need a dispatch-face capture) are authored once the unit
+        # settles. Both X modes (rule 5).
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_agen tb_rtl_lsu_agen_x${xmode})
+            add_executable(${_tb_agen} tb/lsu_agen/tb_lsu_agen.cpp)
+            target_link_libraries(${_tb_agen} PRIVATE catch_main)
+            verilate(${_tb_agen}
+                     SOURCES ${LSU_AGEN_FILES}
+                     TOP_MODULE lsu_agen
+                     PREFIX Vlsu_agen
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_lsu_agen_x${xmode} COMMAND ${_tb_agen})
+        endforeach()
+
+        # lsu_addr_fifo: SMOKE coverage only, same window. The generic queue
+        # contract is NOT restated here -- fifo_ram and fifo_reg are proven
+        # directly by tb/fifo_ram/ and tb/fifo_reg/ against the shared
+        # tb/fifo_common/ scenarios -- so what this covers is what the unit adds
+        # on top of the two queues: the META-LAST invariant (a visible meta head
+        # implies its BEATS beats are queued, unloaded unconditionally as the
+        # coalescer will), the meta NOT appearing before its entry's last beat,
+        # the field unpacking against lsu_agen's packing table, and the entry
+        # accounting -- which counts from an entry's FIRST beat push so a
+        # producer that accepts on the cycle its previous meta lands cannot
+        # overrun the queue. The TB additionally verilates lsu_agen and wires
+        # the PAIR together in the harness (every crossing signal is registered
+        # on both sides, so a per-cycle flop-to-flop copy is the wire): that
+        # section is where the accounting is really tested, since the AGEN's
+        # steady state IS the off-by-one case. Both X modes (rule 5).
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_afifo tb_rtl_lsu_addr_fifo_x${xmode})
+            add_executable(${_tb_afifo} tb/lsu_addr_fifo/tb_lsu_addr_fifo.cpp)
+            target_link_libraries(${_tb_afifo} PRIVATE catch_main)
+            verilate(${_tb_afifo}
+                     SOURCES ${LSU_ADDR_FIFO_FILES}
+                     TOP_MODULE lsu_addr_fifo
+                     PREFIX Vlsu_addr_fifo
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            verilate(${_tb_afifo}
+                     SOURCES ${LSU_AGEN_FILES}
+                     TOP_MODULE lsu_agen
+                     PREFIX Vlsu_agen
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_lsu_addr_fifo_x${xmode} COMMAND ${_tb_afifo})
+        endforeach()
+    endif()
+endif()
+
+# --- LSU front end (spec 5.2): lsu_coalescer ------------------------------
+# Registered as one self-contained appended block (L0 gates + the TB in both X
+# modes) so parallel unit work merges without touching a shared list.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME lsu_coalescer TOP lsu_coalescer FLIST lsu_coalescer.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # lsu_coalescer: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+    # test-authoring rule) -- the unit has not seen its fit probe and the
+    # election cone is the shape most likely to move on a timing round, so
+    # this is the mechanical per-new-module gate rather than a directed L1
+    # suite. The DUT is standalone, so the TB stands in for both neighbors:
+    # an address-FIFO model with two show-ahead heads (and the four-beats-
+    # to-the-meta step invariant checked on the consumer side), and an L1
+    # client-face stub built from lsu_l1's header -- acceptance at
+    # `cmd_valid_q && !cmd_stall`, a randomized 2-10 cycle attempt window, a
+    # randomized idle refusal standing in for the tag array's own
+    # `tg_cmd_stall`, and scripted retry injection on the outcome pulse --
+    # plus a scripted gather busy vector. The reference is 5.2's leader
+    # election written longhand, never the DUT, and the expectation advances
+    # ONLY on a non-retry outcome, which is the residual-advance rule as a
+    # test. Covered: fully coalesced (one request), fully scattered (32),
+    # strided partial groups that defeat lane-index grouping, divergent
+    # masks whose inactive lanes carry off-line stale addresses, the
+    # fully-inactive entry that claims nothing and requests nothing, retry
+    # re-presentation, pre-acceptance refusal holds, the duplicate-
+    # acceptance corner at the tightest attempt window, the 5.2.1 claim gate
+    # (stall while busy, store exemption, x0 still claims), blocking per
+    # warp, the warp-constant wide pins across a warp's requests, and reset.
+    # SVA, mutation arms and L2/L3 wait on the settled shape and on a
+    # boundary capture at this edge. Both X modes (rule 5).
+    rtl_read_filelist(LSU_COALESCER_FILES lsu_coalescer.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_coal tb_rtl_lsu_coalescer_x${xmode})
+        add_executable(${_tb_coal} tb/lsu_coalescer/tb_lsu_coalescer.cpp)
+        target_link_libraries(${_tb_coal} PRIVATE catch_main)
+        verilate(${_tb_coal}
+                 SOURCES ${LSU_COALESCER_FILES}
+                 TOP_MODULE lsu_coalescer
+                 PREFIX Vlsu_coalescer
+                 VERILATOR_ARGS -Wall
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_lsu_coalescer_x${xmode} COMMAND ${_tb_coal})
+    endforeach()
+endif()
+
+# --- LSU cluster (spec 5.1-5.3 composed): lsu_cluster ----------------------
+# Registered as one self-contained appended block (L0 gates + the TB in both X
+# modes) so parallel unit work merges without touching a shared list.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME lsu_cluster TOP lsu_cluster FLIST lsu_cluster.f)
+    # A four-warp file at composed scope moves the gather RAM's row count, the
+    # coalescer's busy-vector index and the AGEN meta record's warp field
+    # together, so the whole node's elaboration path must stay clean too.
+    # NUM_WARPS and WARP_W move together -- the node's guard requires WARP_W to
+    # be exactly log2(NUM_WARPS).
+    add_rtl_unit(NAME lsu_cluster_four_warp TOP lsu_cluster FLIST lsu_cluster.f
+                 VFLAGS -GNUM_WARPS=4 -GWARP_W=2)
+    # A deeper decoupling FIFO widens the entry counter and the beat queue's
+    # backing RAM, which is the one 5.1 knob this node leaves free.
+    add_rtl_unit(NAME lsu_cluster_deep_fifo TOP lsu_cluster FLIST lsu_cluster.f
+                 VFLAGS -GFIFO_ENTRIES=8)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # lsu_cluster: the END-TO-END composed smoke gate, and the first rung at
+    # which data correctness across the whole global-memory datapath is
+    # checkable at all -- a warp's operand vectors in at the dispatch face,
+    # Avalon beats at the bus face, a 32-lane writeback packet back, real units
+    # throughout, against the shared tb/mem_common/ Avalon slave model. The
+    # reference is an ARCHITECTURAL machine written from spec 5.1 / 5.2 /
+    # 5.2.1 / 5.3: per-lane base+imm, leader-elected line grouping longhand,
+    # per-byte highest-lane store priority, sized/sign-extended load
+    # extraction, all against a flat byte array -- never the DUT. Every
+    # writeback packet is compared on every cycle it stands, every write burst
+    # byte for byte under its own enables, and every scenario ends on
+    # quiescence plus whole-image equality between the architectural and the
+    # physical memory.
+    #
+    # Covered: coalesced load/store round trips on both the miss and the hit
+    # path; fully scattered (32-request) loads and stores and partially grouped
+    # warps at 4/8/16 groups; divergent masks including the fully inactive
+    # operation (no request, no claim -- proved by a follow-on same-warp load
+    # that would deadlock on a leaked claim) and single-lane masks with
+    # inactive lanes carrying out-of-window addresses; LB/LBU/LH/LHU/LW and
+    # SB/SH merges; same-byte lane collisions across line-port beats and
+    # same-word different-byte lanes; the 5.2.1 x0 drop interleaved with real
+    # releases; same-warp back-to-back loads serializing at the gather buffer
+    # with the FIFO occupancy visible; same-line load/store interleavings in
+    # program order; all eight warps assembling out of order under a delayed
+    # writeback arbiter; the 5.1 entry gate reached at depth with the walk
+    # deferred and nothing lost; the 2.4 shared-memory fork leaving by its own
+    # face only; and a 400-operation randomized soak under a storming bus
+    # (waitrequest, inter-beat gaps, latency jitter) with coverage floors.
+    #
+    # Four END-TO-END latencies are pinned as EQUALITIES (the realignment
+    # table's candidate rows): accept -> first external fetch, accept ->
+    # writeback for a hit and for a cold miss, and accept -> the store's write
+    # burst. The gather file's own +3 (the 5.2.1 registered divergence:
+    # completion -> writeback request) is pinned in tb/lsu_gather_file/ where
+    # it is observable in isolation.
+    #
+    # SVA, mutation arms and the L2/L3 collateral wait on the settled shape and
+    # on boundary captures at the dispatch and coalescer edges. Both X modes
+    # (rule 5).
+    rtl_read_filelist(LSU_CLUSTER_FILES lsu_cluster.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_lsuc tb_rtl_lsu_cluster_x${xmode})
+        add_executable(${_tb_lsuc} tb/lsu_cluster/tb_lsu_cluster.cpp)
+        target_link_libraries(${_tb_lsuc} PRIVATE catch_main)
+        target_include_directories(${_tb_lsuc} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+        verilate(${_tb_lsuc}
+                 SOURCES ${LSU_CLUSTER_FILES}
+                 TOP_MODULE lsu_cluster
+                 PREFIX Vlsu_cluster
+                 VERILATOR_ARGS -Wall
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_lsu_cluster_x${xmode} COMMAND ${_tb_lsuc})
+    endforeach()
 endif()
