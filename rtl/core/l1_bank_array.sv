@@ -11,9 +11,12 @@
 // therefore names a whole line, a read presents the full LINE_WORDS*WORD_W bits
 // in one cycle, and a write can touch any subset of the line's bytes through
 // the per-bank `wben` inputs. That is what makes the store-side compose land
-// IN THE ARRAY (spec §5.2 store bullet: per-byte highest-lane-wins) instead of
-// through a fabric read-modify-write merge — the merge is the M10K's own write
-// path, where it costs nothing.
+// IN THE ARRAY — the merge is the M10K's own write path, where it costs
+// nothing — instead of through a fabric read-modify-write merge. Spec §5.2
+// leaves a byte named by two or more active lanes of one store UNDEFINED
+// unless every colliding lane writes the same value, so the compose above
+// resolves no lane ordering: it is a flat per-byte AND-OR whose products this
+// array simply stores under their enables.
 //
 // The module is address-agnostic on purpose: it takes a row index (the
 // direct-mapped set index, `line_addr % LINES`), never a byte address. The

@@ -652,7 +652,7 @@ retired write-allocate policy did not have.
 | Cycle | Event |
 |---|---|
 | 1 | coalescing stages store cmd — a leader-elected line request carrying its lane mask, exactly as for a store hit (§5.2) |
-| 2 | cache store **miss**; the same-line MSHR scan (§5.3.1) finds no match → **write-around**. The request occupies the lane↔line network for the standard store charge as a **compose-only pass**: per-byte highest-lane priority still resolves, but the array write is suppressed because the line is not resident (§5.3.1 *RTL note*). One **masked** write-buffer entry is staged — line address + the named bytes + their byte enables, the rest of the enables clear (§5.3.2) — latching at the cycle boundary. **No MSHR, no external read, no tag install, no pin** (§5.3) |
+| 2 | cache store **miss**; the same-line MSHR scan (§5.3.1) finds no match → **write-around**. The request occupies the lane↔line network for the standard store charge as a **compose-only pass**: the per-byte lane merge still resolves, but the array write is suppressed because the line is not resident (§5.3.1 *RTL note*). One **masked** write-buffer entry is staged — line address + the named bytes + their byte enables, the rest of the enables clear (§5.3.2) — latching at the cycle boundary. **No MSHR, no external read, no tag install, no pin** (§5.3) |
 | 3 | entry committed and submittable; cache stages the write request (gated on `next_request_stall`, as C5) |
 | 4 | memory interface admits the masked write; its bytes reach memory under the port's per-beat byte enables (§5.6.1) |
 

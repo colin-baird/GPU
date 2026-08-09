@@ -1447,15 +1447,22 @@ module lsu_l1 #(
         end
     end
 
-    // THE MERGE IS BYTE-ENABLE-QUALIFIED, NOT AN OR. Two beats of one store
-    // can name the SAME byte — lanes 0..15 and 16..31 writing one 64-byte
-    // region is the ordinary shape — and §5.2's rule is that the
-    // HIGHEST-INDEXED lane wins. Beats run in ascending lane order, so the
-    // LATER beat's byte must REPLACE the earlier one's, which is exactly what
-    // the array's own write port does (a later beat's byte enable overwrites
-    // an earlier beat's in the M10K). An OR would fabricate a byte that no
-    // lane ever stored — 0xbd over 0x42 reads back as 0xff — and would make
-    // the write-through record disagree with the line the same pass installed.
+    // THE MERGE IS BYTE-ENABLE-QUALIFIED, NOT AN OR — because the record must
+    // AGREE with the array, not because any lane ordering picks a winner. Two
+    // beats of one store can name the SAME byte (lanes 0..15 and 16..31 over
+    // one 64-byte region is the ordinary shape), and §5.2 leaves that byte's
+    // VALUE undefined unless every colliding lane wrote the same value, so
+    // there is no value rule here to obey. What §5.3.2 requires is AGREEMENT:
+    // the record and the line the same pass installed are two views of one
+    // store, so L1 and external memory must hold the same byte at every
+    // address — undefined bytes included. Undefined licenses any value; it
+    // does not license the two views DIFFERING. The array's write port took
+    // the later beat's byte (a later beat's enable overwrites an earlier one's
+    // in the M10K), so the record replays that outcome: replace under byte
+    // enables. A bitwise OR across beats would instead fabricate a byte the
+    // port never wrote — 0xbd over 0x42 reads back as 0xff — and split the two
+    // views apart. The per-byte AND-OR WITHIN a beat is the merge itself
+    // (§5.3 *Write hit*) and arrives already resolved in the tap's products.
     // The ENABLES do OR: which bytes the store named is a union.
     //
     // no-reset: the record is read only while mem_wr_req_valid_q (reset) is

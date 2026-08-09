@@ -26,11 +26,8 @@
 //   GATHER  rotates the addressed byte down to bit 0 (a logical right shift,
 //           zero-filling from the top) and size/sign extends it. It taps
 //           nothing and pops nothing.
-//   SCATTER applies ACTIVE lanes in ASCENDING lane order onto the stored line,
-//           so a later lane's byte(s) overwrite an earlier lane's — the
-//           header's per-BYTE highest-lane-wins rule, realized for free by the
-//           iteration order rather than restated as its own predicate — and
-//           bytes no lane names must survive untouched, which is the whole
+//   SCATTER applies ACTIVE lanes onto the stored line under their byte enables,
+//           and bytes no lane names must survive untouched, which is the whole
 //           point of composing through byte enables. It ALSO publishes, one
 //           beat per cycle, the merge products the bank write port takes: the
 //           compose tap. Under `cmd_compose_only_q` the tap is identical and
@@ -41,6 +38,28 @@
 //           taps nothing, and never reads `cmd_payload_q` — which is why every
 //           fill here drives that port with the bitwise complement of the line
 //           it is installing.
+//
+// SAME-BYTE STORE COLLISIONS ARE UNDEFINED (spec §5.2). When two or more active
+// lanes of one store name the same BYTE the stored value is undefined — it need
+// not equal any lane's datum — UNLESS every colliding lane writes the same
+// value for that byte, in which case that value is stored. The reference tracks
+// both halves:
+//
+//   - it applies lanes in ASCENDING lane order, which is ONE legal outcome and
+//     is exact for every store carrying no differing-value collision, so the
+//     ordinary sweeps compare byte for byte with nothing masked off;
+//   - it MARKS every byte two or more active lanes named with DIFFERING values
+//     — per beat for the tap, per line for the array — and those bytes are
+//     skipped by the DATA comparisons and by nothing else. The BYTE-ENABLE
+//     comparison stays exact, because the enable side is an OR and the byte IS
+//     written; only its value is undefined. An undefined byte that stopped
+//     being driven, or that took a neighbour with it, therefore still fails.
+//
+// THE SWEEPS NEVER GENERATE ONE. §5.2's rule is a contract software owes the
+// hardware, so the store generator honors it: every lane gets a distinct
+// naturally-aligned slot of the line (`OpGen::disjoint_offsets`), and only the
+// dedicated collision scenarios below build a collision deliberately. Loads are
+// unconstrained — two lanes reading one byte is not a conflict.
 #include "catch.hpp"
 
 // Two DUT builds share this file. The default is the shipped shape
@@ -64,6 +83,7 @@ using L1Dut = Vl1_data_array;
 #include <deque>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -242,60 +262,93 @@ int size_bytes(uint8_t size) {
 }
 
 // ---------------------------------------------------------------------------
-// The compose products of ONE scatter beat — exactly what the module's per-byte
-// merge hands the bank write port, and therefore exactly what the tap must
-// publish one cycle later. Beat `beat` carries lanes
-// beat*BEAT_LANES .. +BEAT_LANES-1, and within the beat the ASCENDING sweep
-// makes the highest-indexed lane the per-BYTE winner. A byte no lane of the
-// beat names has its enable CLEAR (its data is unspecified and is not checked).
+// The compose products of a CONTIGUOUS LANE RANGE. Over one beat's lane slice
+// this is exactly what the module's per-byte merge hands the bank write port,
+// and therefore exactly what the tap must publish one cycle later; over all
+// LANES it is the whole store's effect on the line.
+//
+// Byte `b` is ENABLED if any active lane of the range named it — the enable
+// side is a plain OR — and carries the value the LAST such lane placed there in
+// ascending order, which under §5.2 is one legal outcome. It is marked UNDEFINED
+// when two or more of those lanes placed DIFFERING values there: §5.2 refuses to
+// define that byte, so it is skipped by data comparisons and by nothing else. A
+// byte no lane named has its enable CLEAR (its data is unspecified and is not
+// checked).
 // ---------------------------------------------------------------------------
 struct BeatRecord {
     ByteLine data{};
     ByteLine be{};
+    ByteLine undef{};
 };
 
-BeatRecord beat_record(const Op& op, int beat) {
+BeatRecord lane_range_record(const Op& op, int first_lane, int lane_count) {
     BeatRecord r{};
-    for (int i = 0; i < kBeatLanes; i++) {
-        const int l = beat * kBeatLanes + i;
+    for (int i = 0; i < lane_count; i++) {
+        const int l = first_lane + i;
         if (((op.mask >> l) & 1u) == 0u) continue;
         const uint32_t offset = op.off[static_cast<size_t>(l)];
         const uint32_t word = op.payload[static_cast<size_t>(l)];
         const int n = size_bytes(op.size);
         for (int k = 0; k < n; k++) {
             const size_t b = static_cast<size_t>(offset) + static_cast<size_t>(k);
-            r.data[b] = static_cast<uint8_t>((word >> (8 * k)) & 0xFFu);
+            const uint8_t byte = static_cast<uint8_t>((word >> (8 * k)) & 0xFFu);
+            if (r.be[b] != 0u && r.data[b] != byte) r.undef[b] = 1u;
+            r.data[b] = byte;
             r.be[b] = 1u;
         }
     }
     return r;
 }
 
-// SCATTER's array effect, derived from the very same beat records the tap must
-// publish: beats run in ascending lane-slice order and each is its own array
-// write, so a later beat's byte enable overwrites an earlier beat's byte. One
-// source of truth for both the tap check and the readback check.
-void scatter_ref(const Op& op, Line& line) {
-    for (int b = 0; b < kBeats; b++) {
-        const BeatRecord r = beat_record(op, b);
-        for (int i = 0; i < kLineBytes; i++) {
-            if (r.be[static_cast<size_t>(i)] != 0u) {
-                place_byte(line[static_cast<size_t>(i / 4)], i % 4,
-                           r.data[static_cast<size_t>(i)]);
-            }
-        }
+BeatRecord beat_record(const Op& op, int beat) {
+    return lane_range_record(op, beat * kBeatLanes, kBeatLanes);
+}
+
+// SCATTER's array effect, derived from the very same record builder the tap
+// check uses, taken over the whole warp at once: beats run in ascending
+// lane-slice order and each is its own array write, so applying all LANES lanes
+// in ascending order leaves exactly what the BEATS sequential writes leave. That
+// also makes the CROSS-BEAT collision visible here and not in any single beat's
+// tap — two beats naming one byte with differing values is undefined at the
+// line even though each beat's own tap is perfectly defined.
+//
+// The per-line undefined set is REPLACED for every byte this store enables, not
+// accumulated: a later defined store over a previously undefined byte makes it
+// defined again.
+// Returns how many bytes this store left undefined, which the sweeps hold to
+// zero.
+uint64_t scatter_ref(const Op& op, Line& line, ByteLine& undef) {
+    const BeatRecord r = lane_range_record(op, 0, kLanes);
+    uint64_t undefined = 0;
+    for (int i = 0; i < kLineBytes; i++) {
+        const size_t b = static_cast<size_t>(i);
+        if (r.be[b] == 0u) continue;
+        place_byte(line[static_cast<size_t>(i / 4)], i % 4, r.data[b]);
+        undef[b] = r.undef[b];
+        if (r.undef[b] != 0u) undefined++;
     }
+    return undefined;
 }
 
 // The reference array: the same power-up state the wrapper documents.
 struct Ref {
     std::array<Line, kLines> mem{};
+    // Which bytes of each line §5.2 leaves UNDEFINED — written by two or more
+    // active lanes of one store carrying differing values. Power-up zeros are
+    // fully defined, as is every installed line.
+    std::array<ByteLine, kLines> undef{};
+    // How many undefined bytes this reference has ever produced. A sweep that
+    // is supposed to honor the §5.2 software contract asserts it stayed zero,
+    // so a generator that started producing disagreeing collisions is caught
+    // rather than silently masked out of the comparisons.
+    uint64_t undef_bytes = 0;
 
     // Applies `op`'s side effect and returns the result rank the DUT must
     // publish for it (a GATHER's; unused for the two writers, whose out_data_q
     // is unspecified).
     std::array<uint32_t, kLanes> apply(const Op& op) {
-        Line& line = mem[static_cast<size_t>(op.row)];
+        const size_t row = static_cast<size_t>(op.row);
+        Line& line = mem[row];
         std::array<uint32_t, kLanes> result{};
         switch (op.op) {
             case kOpGather:
@@ -304,13 +357,16 @@ struct Ref {
             case kOpScatter:
                 // A compose-only scatter's whole effect is the tap: the line
                 // is not resident, so nothing may be installed under it.
-                if (!op.compose_only) scatter_ref(op, line);
+                if (!op.compose_only) {
+                    undef_bytes += scatter_ref(op, line, undef[row]);
+                }
                 break;
             default:  // kOpFill — install only, beat-sourced
                 for (int w = 0; w < kLineWords; w++) {
                     line[static_cast<size_t>(w)] =
                         op.payload[static_cast<size_t>(w)];
                 }
+                undef[row] = ByteLine{};   // an install defines every byte
                 break;
         }
         return result;
@@ -347,6 +403,29 @@ public:
         return word_idx * 4u + byte_in_word;
     }
 
+    // §5.2's same-byte collision rule is a contract SOFTWARE owes the hardware,
+    // so a generated store honors it: every lane draws a distinct
+    // naturally-aligned slot of the line, which rules a collision out within a
+    // beat AND across beats. LINE_BYTES / size_bytes slots always covers LANES
+    // (128 byte slots, 64 half, 32 word, against 32 lanes), so the partial
+    // Fisher-Yates below never runs out — at word size it degenerates to a
+    // permutation of the line's words, which is the densest legal store there
+    // is. Sub-word sizes still put several lanes in one word on DIFFERENT
+    // bytes, which is not a collision and must all land.
+    void disjoint_offsets(Op& op) {
+        const int n = size_bytes(op.size);
+        const int slots = kLineBytes / n;
+        std::array<int, kLineBytes> slot{};
+        for (int s = 0; s < slots; s++) slot[static_cast<size_t>(s)] = s;
+        for (int l = 0; l < kLanes; l++) {
+            const int j = l + static_cast<int>(
+                                  next() % static_cast<uint32_t>(slots - l));
+            std::swap(slot[static_cast<size_t>(l)], slot[static_cast<size_t>(j)]);
+            op.off[static_cast<size_t>(l)] =
+                static_cast<uint32_t>(slot[static_cast<size_t>(l)] * n);
+        }
+    }
+
     Op make(uint8_t which_op, uint32_t mask) {
         Op op;
         op.op = which_op;
@@ -358,6 +437,9 @@ public:
         for (int l = 0; l < kLanes; l++) {
             op.off[static_cast<size_t>(l)] = aligned_offset(op.size);
         }
+        // A store's lanes must not collide on a byte (§5.2, above); a gather's
+        // may, since two lanes reading one byte is not a conflict.
+        if (which_op == kOpScatter) disjoint_offsets(op);
         for (int w = 0; w < kPayloadWords; w++) {
             op.payload[static_cast<size_t>(w)] = next();
         }
@@ -606,8 +688,9 @@ bool expect_pop(const std::vector<Sched>& sched, int64_t t) {
 //     fill that published anything fails, and so does a scatter that published
 //     one beat early, one beat late, or for its whole occupancy;
 //   - the published `tap_be_q` is EXACTLY the beat's merge enables (bytes no
-//     lane of that beat named are clear) and `tap_data_q` carries that beat's
-//     winning byte under every set enable;
+//     lane of that beat named are clear — required even for a byte §5.2 left
+//     undefined, since the enable side is an OR) and `tap_data_q` carries the
+//     byte the beat's lanes stored under every set enable §5.2 defines;
 //   - `fill_beat_taken` is set on exactly the install beats G+3 .. G+BEATS+2
 //     and clear everywhere else.
 void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
@@ -642,6 +725,10 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
         int bad_data = -1;
         for (int i = 0; i < kLineBytes; i++) {
             if (want.be[static_cast<size_t>(i)] == 0u) continue;
+            // §5.2: a byte this beat's lanes named with differing values is
+            // undefined. Its ENABLE was compared exactly just above — the byte
+            // is written either way — so only the datum goes unchecked.
+            if (want.undef[static_cast<size_t>(i)] != 0u) continue;
             if (got_data[static_cast<size_t>(i)] != want.data[static_cast<size_t>(i)]) {
                 bad_data = i;
                 break;
@@ -650,7 +737,7 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
         L1_CHECK(bad_data < 0,
                  label << ": cycle " << t << " (tap beat " << e.beat
                        << "): tap_data_q byte " << bad_data
-                       << " does not carry the beat's winning lane");
+                       << " does not carry the byte the beat's lanes stored");
     }
     const bool pop = expect_pop(sched, t);
     L1_CHECK(u.fill_taken() == pop,
@@ -843,14 +930,21 @@ Line read_line(Unit& u, uint32_t row, const std::string& label) {
     return out;
 }
 
+// Compared BYTE by byte rather than word by word, because §5.2's undefined
+// bytes are masked at byte granularity: the other three bytes of an undefined
+// byte's word are ordinary defined bytes and are held to the reference exactly.
 void check_line(Unit& u, uint32_t row, const std::string& label) {
     const Line got = read_line(u, row, label);
     const Line& want = u.ref.mem[static_cast<size_t>(row)];
-    for (int w = 0; w < kLineWords; w++) {
-        L1_CHECK(got[static_cast<size_t>(w)] == want[static_cast<size_t>(w)],
-                 label << ": line word " << w << " mismatch: got "
-                       << got[static_cast<size_t>(w)] << ", want "
-                       << want[static_cast<size_t>(w)]);
+    const ByteLine& undef = u.ref.undef[static_cast<size_t>(row)];
+    for (int i = 0; i < kLineBytes; i++) {
+        if (undef[static_cast<size_t>(i)] != 0u) continue;
+        const int shift = (i % 4) * 8;
+        const uint32_t g = (got[static_cast<size_t>(i / 4)] >> shift) & 0xFFu;
+        const uint32_t w = (want[static_cast<size_t>(i / 4)] >> shift) & 0xFFu;
+        L1_CHECK(g == w,
+                 label << ": line byte " << i << " (word " << (i / 4)
+                       << ") mismatch: got " << g << ", want " << w);
     }
 }
 
@@ -989,11 +1083,11 @@ TEST_CASE("L1DataArray: a gather sources the array, rotating and "
 }
 
 // ===========================================================================
-// SCATTER: compose-in-array, ascending-lane order, per-byte winner, and the
-// compose tap that exports the same merge products to the write buffer
+// SCATTER: compose-in-array under byte enables, and the compose tap that
+// exports the same merge products to the write buffer
 // ===========================================================================
-TEST_CASE("L1DataArray: a store composes into the array in ascending lane "
-          "order and taps the same merge products",
+TEST_CASE("L1DataArray: a store composes into the array under its byte enables "
+          "and taps the same merge products",
           "[rtl][l1_data_array][scatter]") {
     Unit u;
     OpGen gen(0x5EED1u);
@@ -1031,6 +1125,10 @@ TEST_CASE("L1DataArray: a store composes into the array in ascending lane "
         }
         check_line(u, op.row, label + " readback");
     }
+    L1_CHECK(u.ref.undef_bytes == 0u,
+             "the sweep generated " << u.ref.undef_bytes << " differing-value "
+             "same-byte collisions, so its generator violated the §5.2 software "
+             "contract and masked that many bytes out of its own comparisons");
 }
 
 TEST_CASE("L1DataArray: bytes no lane names survive a store untouched, and a "
@@ -1083,11 +1181,11 @@ TEST_CASE("L1DataArray: two lanes writing different bytes of one word both "
           "[rtl][l1_data_array][scatter]") {
     Unit u;
     OpGen gen(11);
-    // Lanes 2 and 5 share beat 0. Different bytes of the same word: a per-WORD
-    // winner rule (rather than the header's per-BYTE rule) would let the later
-    // lane's whole word clobber the earlier lane's byte, which this catches —
-    // in the array AND, through run_and_check's per-beat tap check, in the
-    // record the write buffer would have taken.
+    // Lanes 2 and 5 share beat 0. Different bytes of the same word are NOT a
+    // §5.2 collision and must both land exactly: a merge resolved per WORD
+    // rather than per byte would let one lane's whole word clobber the other's
+    // byte, which this catches — in the array AND, through run_and_check's
+    // per-beat tap check, in the record the write buffer would have taken.
     Op op = gen.make(kOpScatter, (1u << 2) | (1u << 5));
     op.row = 3u;
     op.size = kSzByte;
@@ -1100,37 +1198,117 @@ TEST_CASE("L1DataArray: two lanes writing different bytes of one word both "
     check_line(u, 3u, "different-byte co-land readback");
 }
 
-TEST_CASE("L1DataArray: a same-beat store conflict is won by the "
-          "highest-indexed lane",
+namespace {
+
+// Requires that `row`'s undefined set is EXACTLY the bytes listed, so a
+// scenario states both halves of §5.2: the colliding byte is unchecked, and
+// every other byte of the line — the colliding byte's own word included — is
+// still held to the reference by check_line.
+void check_undef_set(Unit& u, uint32_t row, const std::vector<int>& bytes,
+                     const std::string& label) {
+    ByteLine want{};
+    for (const int b : bytes) want[static_cast<size_t>(b)] = 1u;
+    const ByteLine& got = u.ref.undef[static_cast<size_t>(row)];
+    for (int i = 0; i < kLineBytes; i++) {
+        L1_CHECK(got[static_cast<size_t>(i)] == want[static_cast<size_t>(i)],
+                 label << ": byte " << i << " is marked "
+                       << (got[static_cast<size_t>(i)] != 0u ? "undefined"
+                                                             : "defined")
+                       << ", which is not what §5.2 says about it");
+    }
+}
+
+// Installs `row` with an all-zero line, so a scenario can state "the colliding
+// byte WAS written" against a sentinel: the enable side of the merge is an OR,
+// so a collision can never leave a byte undriven, and every contender below is
+// non-zero — so any legal outcome, including a value the OR fabricated out of
+// two lanes' data, differs from the sentinel.
+void install_zero_line(Unit& u, OpGen& gen, uint32_t row,
+                       const std::string& label) {
+    Op fill = gen.make(kOpFill, 0xFFFFFFFFu);
+    fill.row = row;
+    for (int w = 0; w < kPayloadWords; w++) {
+        fill.payload[static_cast<size_t>(w)] = 0u;
+    }
+    run_and_check(u, fill, label);
+}
+
+}  // namespace
+
+TEST_CASE("L1DataArray: same-beat lanes colliding on one byte store an agreed "
+          "value and leave a disagreed one undefined",
           "[rtl][l1_data_array][scatter]") {
     Unit u;
     OpGen gen(12);
-    // Lanes 1 and 6: both in beat 0 (lanes 0-7), same byte, different data.
-    Op op = gen.make(kOpScatter, (1u << 1) | (1u << 6));
-    op.row = 4u;
-    op.size = kSzByte;
-    const uint32_t word_idx = 7;
-    op.off[1] = word_idx * 4 + 2;
-    op.off[6] = word_idx * 4 + 2;
-    op.payload[1] = 0x11u;
-    op.payload[6] = 0x66u;
-    run_and_check(u, op, "same-beat conflict");
-    check_line(u, 4u, "same-beat conflict readback");
-    // Stated absolutely, not only through the reference: byte 2 of word 7 must
-    // carry lane 6's datum.
-    L1_CHECK(((u.ref.mem[4][word_idx] >> 16) & 0xFFu) == 0x66u,
-             "lane 6 (the higher index) did not win the same-beat conflict");
+    install_zero_line(u, gen, 4u, "same-beat collision: install row 4");
+    install_zero_line(u, gen, 6u, "same-beat collision: install row 6");
 
-    // The same conflict under write-around: the tap must still resolve to lane
-    // 6's byte even though nothing is installed.
-    Op wa = op;
+    // AGREED. Lanes 1 and 6 share beat 0 and name the same byte with the SAME
+    // value: §5.2's carve-out, which the merge satisfies structurally because
+    // the OR of a value with itself is that value. Lanes 0 and 7 take the
+    // word's neighbouring bytes so the case also says a collision does not
+    // smear sideways. Nothing is masked — an agreed collision is fully defined,
+    // in the array and in the tap alike.
+    const uint32_t word_idx = 7;
+    Op eq = gen.make(kOpScatter, (1u << 0) | (1u << 1) | (1u << 6) | (1u << 7));
+    eq.row = 4u;
+    eq.size = kSzByte;
+    eq.off[0] = word_idx * 4 + 1;
+    eq.off[1] = word_idx * 4 + 2;
+    eq.off[6] = word_idx * 4 + 2;
+    eq.off[7] = word_idx * 4 + 3;
+    eq.payload[0] = 0xE1u;
+    eq.payload[1] = 0x5Au;
+    eq.payload[6] = 0x5Au;
+    eq.payload[7] = 0xE2u;
+    run_and_check(u, eq, "agreed same-beat collision");
+    check_undef_set(u, 4u, {}, "agreed same-beat collision");
+    check_line(u, 4u, "agreed same-beat collision readback");
+    L1_CHECK(((u.ref.mem[4][word_idx] >> 16) & 0xFFu) == 0x5Au,
+             "the value both colliding lanes wrote is not what the reference "
+             "expects at the byte they named");
+
+    // DISAGREED. The same two lanes, differing data: §5.2 leaves that byte
+    // undefined — it need not equal either datum. Lanes 0 and 7 hold the rest
+    // of the word and lane 20 (a different beat, a different word) holds one
+    // more byte, so everything the collision must NOT disturb is still compared
+    // exactly.
+    const uint32_t other_word = 18;
+    Op ne = gen.make(kOpScatter,
+                     (1u << 0) | (1u << 1) | (1u << 6) | (1u << 7) | (1u << 20));
+    ne.row = 6u;
+    ne.size = kSzByte;
+    ne.off[0] = word_idx * 4 + 0;
+    ne.off[1] = word_idx * 4 + 2;
+    ne.off[6] = word_idx * 4 + 2;
+    ne.off[7] = word_idx * 4 + 3;
+    ne.off[20] = other_word * 4 + 1;
+    ne.payload[0] = 0xC1u;
+    ne.payload[1] = 0x11u;
+    ne.payload[6] = 0x66u;
+    ne.payload[7] = 0xC2u;
+    ne.payload[20] = 0xC3u;
+    // run_and_check's per-beat tap check skips the colliding byte's DATUM and
+    // still compares its ENABLE, plus every other byte of every beat, exactly.
+    run_and_check(u, ne, "disagreed same-beat collision");
+    check_undef_set(u, 6u, {static_cast<int>(word_idx) * 4 + 2},
+                    "disagreed same-beat collision");
+    check_line(u, 6u, "disagreed same-beat collision readback");
+    const Line got = read_line(u, 6u, "disagreed same-beat collision: the byte");
+    L1_CHECK(((got[word_idx] >> 16) & 0xFFu) != 0x00u,
+             "the byte two lanes disagreed on kept the installed sentinel, so "
+             "the merge dropped it rather than leaving it undefined");
+
+    // The same collision under write-around: the tap publishes it, the array
+    // does not move at all — undefined byte included, since nothing is written.
+    Op wa = ne;
     wa.compose_only = true;
     wa.payload[1] = 0x22u;
     wa.payload[6] = 0x77u;
-    wa.tag = static_cast<uint16_t>(op.tag ^ 0x1111u);
-    const Line before = read_line(u, 4u, "compose-only conflict: before");
-    run_and_check(u, wa, "compose-only same-beat conflict");
-    const Line after = read_line(u, 4u, "compose-only conflict: after");
+    wa.tag = static_cast<uint16_t>(ne.tag ^ 0x1111u);
+    const Line before = read_line(u, 6u, "compose-only collision: before");
+    run_and_check(u, wa, "compose-only disagreed collision");
+    const Line after = read_line(u, 6u, "compose-only collision: after");
     int bad = -1;
     for (int w = 0; w < kLineWords; w++) {
         if (before[static_cast<size_t>(w)] != after[static_cast<size_t>(w)]) {
@@ -1138,37 +1316,62 @@ TEST_CASE("L1DataArray: a same-beat store conflict is won by the "
             break;
         }
     }
-    L1_CHECK(bad < 0, "a compose-only conflict store moved word " << bad);
+    L1_CHECK(bad < 0, "a compose-only collision store moved word " << bad);
 }
 
-TEST_CASE("L1DataArray: a cross-beat store conflict is won by the "
-          "highest-indexed lane",
+TEST_CASE("L1DataArray: cross-beat lanes colliding on one byte store an agreed "
+          "value and leave a disagreed one undefined",
           "[rtl][l1_data_array][scatter]") {
     Unit u;
     OpGen gen(13);
-    // At the default shape lane 3 is in beat 0 and lane 20 in beat 2: beats
-    // run in ascending lane order and each is its own array write, so lane
-    // 20's beat overwrites lane 3's byte — the rule extending across beats
-    // "for free" that the module header claims, realized by the M10K rather
-    // than by a register. Each beat's tap therefore carries only its OWN lane's
-    // byte, which run_and_check's per-beat check pins: the cross-beat winner is
-    // resolved by the consumer's OR-merge, not inside one tap pulse. In the
-    // one-beat build both lanes share the single beat and this case collapses
-    // onto the same-beat priority scenario — still a valid check, but not
-    // distinct coverage there.
-    Op op = gen.make(kOpScatter, (1u << 3) | (1u << 20));
-    op.row = 5u;
-    op.size = kSzByte;
+    install_zero_line(u, gen, 5u, "cross-beat collision: install row 5");
+    install_zero_line(u, gen, 8u, "cross-beat collision: install row 8");
+
+    // At the default shape lane 3 is in beat 0 and lane 20 in beat 2, so the two
+    // contenders reach the array in DIFFERENT writes: each beat's tap carries
+    // only its own lane's byte and is therefore perfectly defined, and the
+    // collision exists only in the line the four writes leave behind. In the
+    // one-beat build both lanes share the single beat and the case collapses
+    // onto the same-beat scenario — still a valid check, but not distinct
+    // coverage there.
     const uint32_t word_idx = 10;
-    op.off[3] = word_idx * 4 + 1;
-    op.off[20] = word_idx * 4 + 1;
-    op.payload[3] = 0x33u;
-    op.payload[20] = 0xCCu;
-    run_and_check(u, op, "cross-beat conflict");
-    check_line(u, 5u, "cross-beat conflict readback");
-    L1_CHECK(((u.ref.mem[5][word_idx] >> 8) & 0xFFu) == 0xCCu,
-             "lane 20 (the higher index, a later beat) did not win the "
-             "cross-beat conflict");
+
+    // AGREED across beats: ascending write order lands the value whichever beat
+    // wrote last, so the byte is defined and nothing is masked.
+    Op eq = gen.make(kOpScatter, (1u << 3) | (1u << 20));
+    eq.row = 5u;
+    eq.size = kSzByte;
+    eq.off[3] = word_idx * 4 + 1;
+    eq.off[20] = word_idx * 4 + 1;
+    eq.payload[3] = 0x7Eu;
+    eq.payload[20] = 0x7Eu;
+    run_and_check(u, eq, "agreed cross-beat collision");
+    check_undef_set(u, 5u, {}, "agreed cross-beat collision");
+    check_line(u, 5u, "agreed cross-beat collision readback");
+    L1_CHECK(((u.ref.mem[5][word_idx] >> 8) & 0xFFu) == 0x7Eu,
+             "the value both colliding lanes wrote is not what the reference "
+             "expects at the byte they named");
+
+    // DISAGREED across beats. Lane 12 (beat 1) takes the neighbouring byte of
+    // the same word, so the undefined byte's own word is still held exactly on
+    // three of its four bytes.
+    Op ne = gen.make(kOpScatter, (1u << 3) | (1u << 12) | (1u << 20));
+    ne.row = 8u;
+    ne.size = kSzByte;
+    ne.off[3] = word_idx * 4 + 1;
+    ne.off[20] = word_idx * 4 + 1;
+    ne.off[12] = word_idx * 4 + 2;
+    ne.payload[3] = 0x33u;
+    ne.payload[12] = 0xA7u;
+    ne.payload[20] = 0xCCu;
+    run_and_check(u, ne, "disagreed cross-beat collision");
+    check_undef_set(u, 8u, {static_cast<int>(word_idx) * 4 + 1},
+                    "disagreed cross-beat collision");
+    check_line(u, 8u, "disagreed cross-beat collision readback");
+    const Line got = read_line(u, 8u, "disagreed cross-beat collision: the byte");
+    L1_CHECK(((got[word_idx] >> 8) & 0xFFu) != 0x00u,
+             "the byte two beats disagreed on kept the installed sentinel, so "
+             "the later beat's write never reached the array");
 }
 
 // ===========================================================================
@@ -1186,17 +1389,22 @@ TEST_CASE("L1DataArray: inactive lanes contribute nothing to a store",
     op.row = 9u;
     // Deactivate lane 9 and poison its offset/data to target a word no OTHER
     // active lane touches, with a value that would visibly corrupt that word if
-    // the port mistakenly applied an inactive lane.
+    // the port mistakenly applied an inactive lane. Clearing the mask bit of
+    // every lane the generator placed in that word — rather than re-pointing
+    // those lanes elsewhere — is what keeps the store's ACTIVE lanes byte
+    // disjoint, so the scenario says nothing about §5.2's collision rule by
+    // accident.
     const uint32_t poison_word = 31;
+    uint32_t mask = 0xFFFFFFFFu & ~(1u << 9);
     for (int l = 0; l < kLanes; l++) {
         if (l == 9) continue;
         if ((op.off[static_cast<size_t>(l)] >> 2) == poison_word) {
-            op.off[static_cast<size_t>(l)] = (poison_word == 0 ? 1u : 0u) * 4u;
+            mask &= ~(1u << l);
         }
     }
     op.off[9] = poison_word * 4u;
     op.payload[9] = 0xDEADBEEFu;
-    op.mask = 0xFFFFFFFFu & ~(1u << 9);
+    op.mask = mask;
     const uint32_t before = u.ref.mem[9][poison_word];
     // The reference (built from op.mask, which excludes lane 9) is the oracle:
     // if this test passed with lane 9 left active in op.mask, it would prove

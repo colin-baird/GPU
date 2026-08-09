@@ -1001,6 +1001,21 @@ DMEM [0x03FC0000, 0x04000000)  per-lane stacks           (8 warps * 32 lanes * 1
   gives each (warp,lane) its own 1 KB stack slice (`sp = __stack_top −
   flat_lane*1024`). This is why spills are *correct* — but also why they are
   *expensive* (see below).
+- **Two lanes of one store may not write one byte with different values**
+  (spec §5.2). When several active lanes of a single `gpu_store_u32` (or a
+  sub-word store) name the same **byte**, the value stored there is
+  **undefined** — it need not equal what any lane wrote — unless every
+  colliding lane writes the **same** value for that byte, which is defined and
+  stores that value. Lanes writing *different* bytes never collide, so the
+  ordinary coalesced pattern (one word per lane) and byte-packing patterns
+  (four lanes filling four bytes of one word) are unaffected. There is no
+  highest-lane-wins rule here: do not write a scatter that resolves duplicate
+  destinations by lane index, and never use one as a reduction. The enforcement
+  is a **fatal simulator fault** — a differing-value same-byte collision aborts
+  the run naming the PC, warp, byte address, and the colliding lanes and values
+  — so this is not a contract a kernel can violate quietly in simulation and
+  then discover in hardware. The shared-memory scatter (`gpu_shst`, §5.7) is a
+  separate path and keeps its own highest-lane rule.
 
 ## Performance guidance
 

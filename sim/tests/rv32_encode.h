@@ -90,6 +90,23 @@ inline uint32_t SW(uint32_t rs2, uint32_t rs1, int32_t imm) {
     return s_type(imm, rs2, rs1, isa::FUNCT3_SW, isa::OP_STORE);
 }
 
+inline uint32_t SB(uint32_t rs2, uint32_t rs1, int32_t imm) {
+    return s_type(imm, rs2, rs1, isa::FUNCT3_SB, isa::OP_STORE);
+}
+
+inline uint32_t SH(uint32_t rs2, uint32_t rs1, int32_t imm) {
+    return s_type(imm, rs2, rs1, isa::FUNCT3_SH, isa::OP_STORE);
+}
+
+inline uint32_t XORI(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return i_type(imm, rs1, isa::FUNCT3_XOR, rd, isa::OP_ALU_I);
+}
+
+inline uint32_t SLLI(uint32_t rd, uint32_t rs1, uint32_t shamt) {
+    return i_type(static_cast<int32_t>(shamt), rs1, isa::FUNCT3_SLL, rd,
+                  isa::OP_ALU_I);
+}
+
 inline uint32_t BEQ(uint32_t rs1, uint32_t rs2, int32_t off) {
     return b_type(off, rs2, rs1, isa::FUNCT3_BEQ, isa::OP_BRANCH);
 }

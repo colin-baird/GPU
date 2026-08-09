@@ -120,6 +120,18 @@ private:
     void execute_store(MemOp op, uint32_t addr, uint32_t data);
     uint8_t mem_access_size(MemOp op) const;
 
+    // Same-byte store-collision checker (spec sec 5.2). Two active lanes of one
+    // store naming the same BYTE with DIFFERING values leave that byte
+    // undefined on hardware; equal values are defined (the carve-out). Throws
+    // std::runtime_error on a differing-value collision, naming the PC, warp,
+    // byte address, and the colliding lanes and values. Called before the lane
+    // sweep commits any byte, and only when the cheap disjointness screen in
+    // execute() cannot rule a collision out. Read-only — the applied semantics
+    // (ascending lane order) are unchanged by it.
+    void check_store_byte_collisions(WarpId warp_id, uint32_t pc,
+                                     const DecodedInstruction& d,
+                                     uint32_t mask) const;
+
     // Push a parked-group entry for the warp; returns false (overflow) when the
     // stack is already at config_.divergence_stack_depth.
     bool push_div_stack(WarpId warp, uint32_t rpc, uint32_t other_pc,

@@ -77,17 +77,8 @@ uint32_t LB(uint32_t rd, uint32_t rs1, int32_t imm) {
 uint32_t LBU(uint32_t rd, uint32_t rs1, int32_t imm) {
     return i_type(imm, rs1, isa::FUNCT3_LBU, rd, isa::OP_LOAD);
 }
-uint32_t SH(uint32_t rs2, uint32_t rs1, int32_t imm) {
-    return s_type(imm, rs2, rs1, isa::FUNCT3_SH, isa::OP_STORE);
-}
-uint32_t SB(uint32_t rs2, uint32_t rs1, int32_t imm) {
-    return s_type(imm, rs2, rs1, isa::FUNCT3_SB, isa::OP_STORE);
-}
 
 // Shift/logical immediates used to build per-lane divergent addresses.
-uint32_t SLLI(uint32_t rd, uint32_t rs1, uint32_t shamt) {
-    return i_type(shamt, rs1, isa::FUNCT3_SLL, rd, isa::OP_ALU_I);
-}
 uint32_t SRLI(uint32_t rd, uint32_t rs1, uint32_t shamt) {
     return i_type(shamt, rs1, isa::FUNCT3_SRL_SRA, rd, isa::OP_ALU_I);
 }

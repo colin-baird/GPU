@@ -12,9 +12,9 @@
 // register -> leader election -> a cache line request -> a fetched line ->
 // lane extraction -> a gather row -> one 32-lane writeback packet. A lane that
 // took the wrong beat's address, a group that claimed the wrong buffer, a
-// sub-word extraction that sign-extended the wrong byte and a store byte that
-// lost its priority contest are all invisible to a cycle count, invisible to
-// every stub, and visible here.
+// sub-word extraction that sign-extended the wrong byte and a store byte two
+// lanes agreed on that landed as neither are all invisible to a cycle count,
+// invisible to every stub, and visible here.
 //
 // THE REFERENCE IS AN ARCHITECTURAL MACHINE, NOT A MIRROR OF THE DUT. It
 // executes each warp operation the way §5.1/§5.2/§5.3 define it, against a flat
@@ -22,9 +22,19 @@
 //
 //   `ref_`   the architectural memory. Same starting image as the physical
 //            memory; mutated IN PROGRAM ORDER as each operation is queued,
-//            applying §5.2's per-byte highest-indexed-lane rule in ascending
-//            lane order. A load's expected lane values are snapshotted out of
-//            `ref_` at the same point.
+//            applying a store's lanes in ascending order. A load's expected lane
+//            values are snapshotted out of `ref_` at the same point.
+//   `undef_` which bytes of `ref_` spec §5.2 leaves UNDEFINED: those two or more
+//            ACTIVE lanes of one store named with DIFFERING values. §5.2 defines
+//            a same-byte collision only when every colliding lane writes the
+//            same value, so ascending order is ONE legal outcome and is exact
+//            everywhere else. An undefined byte is skipped by the DATA
+//            comparisons — the write burst's payload, a load's lane value, the
+//            final `phys_`/`ref_` equality — and by nothing else. Its BYTE
+//            ENABLE is still required exactly, because the merge's enable side
+//            is an OR and the byte IS written; only its value is undefined. The
+//            operation builders never produce a differing-value collision except
+//            where a scenario asks for one.
 //   `phys_`  the physical memory behind the Avalon slave. Same starting image;
 //            serves every read the slave returns, and is mutated ONLY by write
 //            bursts observed at the Avalon face under their own byte enables.
@@ -212,6 +222,10 @@ struct ExpectWb {
     uint32_t mask = 0;
     std::array<uint32_t, kLanes> word{};
     std::array<uint32_t, kLanes> addr{};
+    // Lanes whose access covers a byte §5.2 left undefined: their VALUE is not
+    // predictable from `ref_` and goes unchecked. The packet's warp, dest, mask
+    // and every other lane are checked as usual.
+    std::array<bool, kLanes> skip{};
     std::string what;
 };
 
@@ -221,6 +235,9 @@ struct ExpectWrite {
     uint32_t line = 0;
     std::array<uint8_t, kLineBytes> data{};
     std::array<bool, kLineBytes> be{};
+    // Bytes this group's own lanes disagreed on (§5.2). Their `be` is still
+    // required exactly; only `data` goes unchecked.
+    std::array<bool, kLineBytes> undef{};
     std::string what;
 };
 
@@ -266,6 +283,7 @@ public:
 
     std::vector<uint8_t> phys_;
     std::vector<uint8_t> ref_;
+    std::vector<uint8_t> undef_;   // §5.2's undefined bytes of `ref_`
 
     std::deque<Op> queue_;
     std::array<std::deque<ExpectWb>, kWarps> await_wb_{};
@@ -275,6 +293,11 @@ public:
     // Counters the coverage floors read.
     uint64_t accepts_ = 0;
     uint64_t wb_count_ = 0;
+    // Bytes this bench's stores left undefined under §5.2. A sweep that is
+    // supposed to honor the software contract asserts it stayed zero, so a
+    // generator that started producing disagreeing collisions is caught rather
+    // than silently masked out of the comparisons.
+    uint64_t undef_bytes_ = 0;
     uint64_t s_beat_pushes_ = 0;
     uint64_t s_meta_pushes_ = 0;
     uint64_t busy_cycles_ = 0;
@@ -340,6 +363,17 @@ public:
     uint8_t& ref_at(uint32_t addr) {
         return ref_[static_cast<size_t>(addr - kMemBase)];
     }
+    uint8_t& undef_at(uint32_t addr) {
+        return undef_[static_cast<size_t>(addr - kMemBase)];
+    }
+    // Whether an access of `size` at `addr` covers a byte §5.2 left undefined,
+    // which makes the whole loaded word unpredictable.
+    bool value_undefined(uint32_t addr, int size) {
+        for (int b = 0; b < size_bytes(size); b++) {
+            if (undef_at(addr + static_cast<uint32_t>(b)) != 0u) return true;
+        }
+        return false;
+    }
     uint32_t phys_word(uint32_t addr) {
         uint32_t v = 0;
         for (int b = 0; b < 4; b++) {
@@ -387,8 +421,13 @@ public:
                     ExpectWrite ew;
                     ew.line = g.line;
                     ew.what = op.what;
-                    // Ascending lane order: §5.2's per-byte highest-indexed
-                    // lane wins, and lanes naming different bytes all land.
+                    // Lanes applied in ASCENDING order — §5.2 permits it, and it
+                    // is exact for every byte no two active lanes disagreed on.
+                    // Lanes naming DIFFERENT bytes are not a collision and all
+                    // land; each byte two lanes named with differing values is
+                    // recorded as undefined and its value then goes unchecked
+                    // here and everywhere downstream.
+                    std::array<bool, kLineBytes> seen{};
                     for (int l = 0; l < kLanes; l++) {
                         if (((g.mask >> l) & 1u) == 0u) continue;
                         const uint32_t a = op.eaddr(l);
@@ -399,10 +438,22 @@ public:
                                 op.stdata[static_cast<size_t>(l)] >> (8 * b));
                             const size_t k = static_cast<size_t>(
                                 byte_addr - g.line * kLineBytes);
+                            if (seen[k] && ew.data[k] != byte) ew.undef[k] = true;
+                            seen[k] = true;
                             ref_at(byte_addr) = byte;
                             ew.data[k] = byte;
                             ew.be[k] = true;
                         }
+                    }
+                    // A store REPLACES the undefined state of every byte it
+                    // writes: a later store whose lanes agree makes a formerly
+                    // undefined byte defined again.
+                    for (int i = 0; i < kLineBytes; i++) {
+                        const size_t k = static_cast<size_t>(i);
+                        if (!ew.be[k]) continue;
+                        if (ew.undef[k]) undef_bytes_++;
+                        undef_at(g.line * kLineBytes + static_cast<uint32_t>(i)) =
+                            ew.undef[k] ? 1u : 0u;
                     }
                     exp_writes_.push_back(ew);
                 }
@@ -420,6 +471,8 @@ public:
                     e.addr[static_cast<size_t>(l)] = op.eaddr(l);
                     e.word[static_cast<size_t>(l)] =
                         ref_value(op.eaddr(l), op.size, op.sgn);
+                    e.skip[static_cast<size_t>(l)] =
+                        value_undefined(op.eaddr(l), op.size);
                 }
                 await_wb_[op.warp].push_back(e);
             }
@@ -493,12 +546,25 @@ public:
 
     // Run to quiescence and require the two memories to agree — the statement
     // that every store reached the port carrying exactly the bytes its lanes
-    // named, and nothing else did.
+    // named, and nothing else did. Bytes §5.2 leaves undefined are the one
+    // exception: `ref_` holds the ascending-order outcome and `phys_` holds
+    // whatever the hardware's order-free merge produced, and neither is wrong.
+    // Every other byte, including the other three of an undefined byte's word,
+    // is exact.
     void settle_and_compare(const char* what, int budget = 20000) {
         settle(what, budget);
-        LSU_CHECK(phys_ == ref_,
+        int bad = -1;
+        for (size_t i = 0; i < ref_.size(); i++) {
+            if (undef_[i] != 0u) continue;
+            if (phys_[i] != ref_[i]) {
+                bad = static_cast<int>(i);
+                break;
+            }
+        }
+        LSU_CHECK(bad < 0,
                   "the physical memory and the architectural reference diverged "
-                  "after " << what);
+                  "after " << what << " at byte address "
+                  << hex(kMemBase + static_cast<uint32_t>(bad < 0 ? 0 : bad)));
     }
 
     // ---- measurement -------------------------------------------------------
@@ -541,6 +607,7 @@ private:
             phys_[i] = static_cast<uint8_t>(seed_byte(kMemBase + i));
         }
         ref_ = phys_;
+        undef_.assign(kMemBytes, 0u);
         slave.word_source = [this](uint32_t addr, int beat, int word) {
             return this->phys_word(addr + static_cast<uint32_t>(beat) * 32u
                                    + static_cast<uint32_t>(word) * 4u);
@@ -727,6 +794,7 @@ private:
         int bad_lane = -1;
         for (int l = 0; l < kLanes; l++) {
             if (((e.mask >> l) & 1u) == 0u) continue;   // §2.6: inactive lanes
+            if (e.skip[static_cast<size_t>(l)]) continue;   // §5.2: undefined
             if (dut.wbr_data_q[l] != e.word[static_cast<size_t>(l)]) {
                 bad_lane = l;
                 break;
@@ -812,6 +880,9 @@ private:
                 bad_is_be = true;
                 break;
             }
+            // §5.2: a byte the group's own lanes disagreed on is undefined, so
+            // only its ENABLE (compared just above) is required here.
+            if (it->undef[k]) continue;
             if (it->be[k] && wr_data_[k] != it->data[k]) {
                 bad = i;
                 break;
@@ -829,8 +900,7 @@ private:
                       "lanes named)";
             } else {
                 os << "carried " << hex(wr_data_[k]) << " at byte " << bad
-                   << ", not the store's " << hex(it->data[k])
-                   << " (§5.2: per byte, the highest-indexed lane wins)";
+                   << ", not the store's " << hex(it->data[k]);
             }
         }
         LSU_CHECK(bad < 0, os.str());
@@ -876,6 +946,23 @@ Op mk_op(bool is_store, uint32_t warp, uint32_t dest, int size, bool sgn,
         op.base[k] = addr[k] - kImm;
         op.stdata[k] = payload_seed ^ (0x0101'0101u * static_cast<uint32_t>(l + 1))
                        ^ (static_cast<uint32_t>(l) << 24);
+    }
+    return op;
+}
+
+// Rewrites `op`'s per-lane store data so every lane sharing an address carries
+// the SAME word: lane l takes the datum of the lowest lane at its address. That
+// is §5.2's carve-out, under which a same-byte collision is fully DEFINED and
+// every check in this bench stays exact.
+Op make_lanes_agree(Op op) {
+    for (int l = 0; l < kLanes; l++) {
+        for (int m = 0; m < l; m++) {
+            if (op.eaddr(m) == op.eaddr(l)) {
+                op.stdata[static_cast<size_t>(l)] =
+                    op.stdata[static_cast<size_t>(m)];
+                break;
+            }
+        }
     }
     return op;
 }
@@ -1267,45 +1354,74 @@ TEST_CASE("LsuCluster: sub-word stores merge under byte enables",
 }
 
 // ===========================================================================
-// (f) §5.2's per-byte lane priority
+// (f) §5.2's same-byte store collisions
 // ===========================================================================
-TEST_CASE("LsuCluster: colliding store lanes resolve to the highest lane",
+
+TEST_CASE("LsuCluster: colliding store lanes store an agreed value and leave a "
+          "disagreed one undefined",
           "[rtl][lsu_cluster]") {
     Bench b(0x15'000Bu);
-    const uint32_t line = kBaseLine + 0x600u;
 
-    // Lanes 16..31 name the same words as lanes 0..15, so §5.2's per-byte
-    // highest-indexed-lane rule decides every byte — and decides it ACROSS
-    // BEATS, since a line-port beat carries eight lanes and the two contenders
-    // for a byte are always in different beats.
+    // Lanes 16..31 name the same words as lanes 0..15, and ACROSS BEATS, since
+    // a line-port beat carries eight lanes and the two contenders for a byte
+    // are always in different beats.
+    const uint32_t line = kBaseLine + 0x600u;
     std::array<uint32_t, kLanes> a{};
     for (int l = 0; l < kLanes; l++) {
         a[static_cast<size_t>(l)] =
             line * kLineBytes + static_cast<uint32_t>((l & 15) * 4);
     }
+    // AGREED: §5.2's carve-out. Nothing is masked — the write burst's payload,
+    // the read-back's lane values and the final memory comparison are all
+    // exact, so a merge that dropped one contender or mixed the two into a byte
+    // neither wrote fails on the value.
     b.push(mk_op(false, 0, 2, 2, false, 0xFFFF'FFFFu,
                  addr_coalesced(line, 2, 0), 0, "the priming load"));
-    b.push(mk_op(true, 1, 0, 2, false, 0xFFFF'FFFFu, a, 0xDEAD'0000u,
-                 "the colliding word store"));
+    b.push(make_lanes_agree(mk_op(true, 1, 0, 2, false, 0xFFFF'FFFFu, a,
+                                  0xDEAD'0000u,
+                                  "the agreeing colliding word store")));
     b.push(mk_op(false, 2, 3, 2, false, 0xFFFF'FFFFu,
                  addr_coalesced(line, 2, 0), 0, "the collision read-back"));
-    b.settle_and_compare("the colliding store");
+    b.settle_and_compare("the agreeing colliding store");
 
-    // Same word, DIFFERENT bytes: every lane must land, none may be lost to a
-    // whole-word overwrite.
+    // DISAGREED, on a line of its own: those 64 bytes are undefined and their
+    // values go unchecked. What is still pinned is everything else — the
+    // burst's byte enables are compared to the lanes' named set byte for byte
+    // inside match_write, so a contended byte that stopped being written fails
+    // there, and the read-back must return the 64 bytes NO lane named exactly.
+    const uint32_t line_ne = kBaseLine + 0x602u;
+    std::array<uint32_t, kLanes> a_ne{};
+    for (int l = 0; l < kLanes; l++) {
+        a_ne[static_cast<size_t>(l)] =
+            line_ne * kLineBytes + static_cast<uint32_t>((l & 15) * 4);
+    }
+    b.push(mk_op(false, 3, 2, 2, false, 0xFFFF'FFFFu,
+                 addr_coalesced(line_ne, 2, 0), 0, "the third priming load"));
+    b.push(mk_op(true, 4, 0, 2, false, 0xFFFF'FFFFu, a_ne, 0xBEEF'0000u,
+                 "the disagreeing colliding word store"));
+    b.push(mk_op(false, 5, 3, 2, false, 0xFFFF'FFFFu,
+                 addr_coalesced(line_ne, 2, 0), 0,
+                 "the disagreeing collision read-back"));
+    b.settle_and_compare("the disagreeing colliding store");
+
+    // Same word, DIFFERENT bytes: not a collision at all, so every lane must
+    // land and none may be lost to a whole-word overwrite. The lanes that DO
+    // repeat a byte are made to agree, so this case stays fully defined and
+    // says only what it is about.
     const uint32_t line2 = kBaseLine + 0x601u;
     std::array<uint32_t, kLanes> a2{};
     for (int l = 0; l < kLanes; l++) {
         // Eight lanes per word, four of them naming distinct bytes of it and
-        // the other four repeating those bytes — so each word sees both rules.
+        // the other four repeating those bytes.
         a2[static_cast<size_t>(l)] = line2 * kLineBytes
                                      + static_cast<uint32_t>((l / 8) * 4 + (l % 4));
     }
-    b.push(mk_op(false, 3, 4, 2, false, 0xFFFF'FFFFu,
+    b.push(mk_op(false, 6, 4, 2, false, 0xFFFF'FFFFu,
                  addr_coalesced(line2, 2, 0), 0, "the second priming load"));
-    b.push(mk_op(true, 4, 0, 0, false, 0xFFFF'FFFFu, a2, 0x9999'0000u,
-                 "the byte-interleaved store"));
-    b.push(mk_op(false, 5, 5, 2, false, 0xFFFF'FFFFu,
+    b.push(make_lanes_agree(mk_op(true, 7, 0, 0, false, 0xFFFF'FFFFu, a2,
+                                  0x9999'0000u,
+                                  "the byte-interleaved store")));
+    b.push(mk_op(false, 0, 5, 2, false, 0xFFFF'FFFFu,
                  addr_coalesced(line2, 2, 0), 0, "the byte-interleave read-back"));
     b.settle_and_compare("the byte-interleaved store");
 }
@@ -1607,6 +1723,13 @@ TEST_CASE("LsuCluster: a set thrash exercises the retry path byte-exactly",
     }
     b.settle_and_compare("the set thrash", 200000);
 
+    // The thrash's stimulus is byte-disjoint by construction; the guard turns
+    // that from a property of today's generator into a checked claim — a
+    // future stimulus change producing disagreeing collisions must FAIL here,
+    // not silently widen the masked set.
+    LSU_CHECK(b.undef_bytes_ == 0u,
+              "the set thrash masked " << b.undef_bytes_
+              << " bytes; its stimulus must stay collision-free");
     LSU_CHECK(b.accepts_ == static_cast<uint64_t>(kOps),
               "the thrash accepted " << b.accepts_ << " of " << kOps
               << " operations");
@@ -1718,7 +1841,7 @@ TEST_CASE("LsuCluster: a long mixed soak stays byte-exact",
             a = addr_scattered(base_line, 1u + (rng() % 3u), size);
         } else {
             // Two lines' worth of lanes with heavy byte collisions inside each,
-            // so the priority rule and the grouping are exercised together.
+            // so the collision case and the grouping are exercised together.
             for (int l = 0; l < kLanes; l++) {
                 const uint32_t line = base_line + static_cast<uint32_t>(l & 1);
                 a[static_cast<size_t>(l)] = align_down(
@@ -1729,14 +1852,26 @@ TEST_CASE("LsuCluster: a long mixed soak stays byte-exact",
         if ((rng() % 20u) == 0u) mask = 0u;                       // fully inactive
         else if ((rng() % 12u) == 0u) mask = 1u << (rng() % 32u); // single lane
         const uint32_t dest = ((rng() % 10u) == 0u) ? 0u : (1u + rng() % 30u);
-        b.push(mk_op(is_store, w, dest, size, (rng() & 1u) != 0u, mask, a,
-                     rng(), is_store ? "a swept store" : "a swept load"));
+        Op op = mk_op(is_store, w, dest, size, (rng() & 1u) != 0u, mask, a,
+                      rng(), is_store ? "a swept store" : "a swept load");
+        // §5.2's same-byte rule is a SOFTWARE contract, so the soak honors it:
+        // where the address shape above puts several lanes on one byte, those
+        // lanes are made to agree, which keeps the collision coverage (the
+        // grouping and the merge still see it) while leaving every byte defined
+        // and every comparison in this bench exact. Deliberate disagreement is
+        // the directed case (f)'s business alone.
+        if (is_store) op = make_lanes_agree(op);
+        b.push(op);
     }
     b.settle_and_compare("the mixed soak", 400000);
 
     LSU_CHECK(b.accepts_ == static_cast<uint64_t>(kOps),
               "the soak accepted " << b.accepts_ << " of " << kOps
               << " operations");
+    LSU_CHECK(b.undef_bytes_ == 0u,
+              "the soak generated " << b.undef_bytes_ << " differing-value "
+              "same-byte collisions, so it violated the §5.2 software contract "
+              "and masked that many bytes out of its own comparisons");
     // Coverage floors: the soak has to have actually reached the shapes it was
     // built for, or it proved nothing about them.
     LSU_CHECK(b.reads() >= 100,

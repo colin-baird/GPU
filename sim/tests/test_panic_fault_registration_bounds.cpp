@@ -48,9 +48,6 @@ namespace {
 uint32_t u_type(uint32_t imm20, uint32_t rd, uint32_t op) {
     return (imm20 << 12) | (rd << 7) | op;
 }
-uint32_t SLLI(uint32_t rd, uint32_t rs1, uint32_t shamt) {
-    return i_type(shamt, rs1, isa::FUNCT3_SLL, rd, isa::OP_ALU_I);
-}
 uint32_t LUI(uint32_t rd, uint32_t imm20) { return u_type(imm20, rd, isa::OP_LUI); }
 // A genuinely illegal encoding: custom-1 (OP_TLOOKUP) with a reserved funct3 in
 // [2,7]. Confirmed INVALID by the decoder (test_sfu_integration.cpp locks the

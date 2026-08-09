@@ -1,6 +1,6 @@
 // l1_data_array — the L1 data cache's array and its shared, beat-serialized
 // lane<->line port (spec §5.2.1 *Write port*, §5.3 *Read hit*, §5.3.1 *Port
-// model*, §5.2's per-byte highest-lane store rule). One physical resource
+// model*, §5.2's per-byte store-collision contract). One physical resource
 // carries the storage AND every crossing between a warp's 32 lanes and a
 // 128-byte cache line:
 //
@@ -180,8 +180,8 @@
 //               PER-LINE WORK, both directions of it, launched from that stage
 //               rank: the gather's per-lane 4:1 byte rotate and size/sign
 //               extend, terminating in the result rank, and the store's
-//               128-byte 8-way priority merge, terminating in the banks' write
-//               port. A scatter's array writes therefore land at
+//               128-byte 8-way per-byte AND-OR merge, terminating in the banks'
+//               write port. A scatter's array writes therefore land at
 //               G+3 .. G+BEATS+2, one per cycle, the last of them one cycle
 //               before the port publishes its completion pulse.
 //
@@ -197,7 +197,7 @@
 //     rotate -> extend -> result rank.
 //   - THE STORE CUT is after the per-lane decode products, where a lane is
 //     still only its own word one-hot, its own placed word and its own four
-//     byte enables — BEFORE the 128-byte 8-way priority merge fans those eight
+//     byte enables — BEFORE the 128-byte 8-way AND-OR merge fans those eight
 //     lanes across the whole line. The COMPOSE RANK is therefore
 //     BEAT_LANES*(LINE_WORDS+WORD_W+WORD_BYTES+1) plus the write row, and the
 //     cone becomes rank -> decode + place + enable -> compose rank, then
@@ -346,8 +346,16 @@
 //     byte-enable generations in FABRIC-A, terminating in the COMPOSE RANK
 //     (per-lane word one-hot, placed word, byte enables and active bit, plus
 //     the write row and a store-beat valid), and LINE_WORDS*WORD_BYTES
-//     byte-wide BEAT_LANES-way priority selects in FABRIC-B, terminating in the
-//     banks' write port AND in the TAP RANK. A beat's BEAT_LANES lanes can still name arbitrary
+//     byte-wide BEAT_LANES-way AND-OR merges in FABRIC-B, terminating in the
+//     banks' write port AND in the TAP RANK. That is the SAME structure the
+//     gather cone uses — one AND term per (lane, byte) hit into one OR tree —
+//     because §5.2 gives the merge no ordering to resolve; a priority select
+//     would additionally gate every lane's term with the negated hits of all
+//     higher lanes. The P18 refit measured the two forms AREA-EQUIVALENT —
+//     the fracturable ALM folds the priority gating into inputs the select
+//     already needed — so the order-free form is kept for TIMING (the
+//     compose family's depth) and contract simplicity, not area.
+//     A beat's BEAT_LANES lanes can still name arbitrary
 //     bytes of the line, so the merge keeps its full width; what compose-in-
 //     array removes is its feedback arm (each byte's "no writer" case is now a
 //     cleared enable rather than a re-circulated register byte) and the
@@ -364,12 +372,13 @@
 //     consumer's flop is the one place the cut must not be spent. Nothing
 //     accumulates here: the four beats are merged by their consumer under
 //     their own byte enables — a later beat's byte REPLACES an earlier one's,
-//     the same last-writer-wins the bank write port applies, because two beats
-//     of one store may name the same byte and §5.2 gives it to the
-//     higher-indexed lane — into
+//     the same ascending overwrite the bank write port applies — into
 //     the write-buffer record that has to exist there regardless, which is why
 //     the line register and byte-enable accumulator this datapath deleted do
-//     not come back.
+//     not come back. The consumer needs no collision rule of its own: under
+//     §5.2 two beats naming one byte either carry EQUAL values, in which case
+//     the replacement is a no-op, or carry differing values, in which case the
+//     byte is undefined and the replacement is one legal outcome.
 //
 // These two are NOT profitably merged. Folding them onto a shared crosspoint
 // array — one AND-OR cell per (lane, word) pair with a direction mux on its
@@ -398,19 +407,41 @@
 // path exists here.
 //
 // ---------------------------------------------------------------------
-// THE STORE WINNER RULE: PER BYTE, HIGHEST-INDEXED LANE
+// THE STORE COLLISION CONTRACT: PER BYTE, AN ORDER-FREE OR
 //
-// When several lanes of one beat name overlapping bytes, the byte is written by
-// the HIGHEST-INDEXED lane among them (spec §5.2). Resolution is per BYTE
-// rather than per word: two lanes storing bytes to different bytes of one word
-// must BOTH land, which a per-word winner would break, and the datapath is
-// byte-granular anyway, so the finer rule costs only the priority term.
+// Spec §5.2 leaves the stored value UNDEFINED when two or more active lanes of
+// one store name the same BYTE — unless every colliding lane writes the same
+// value for that byte, in which case that value is stored. There is therefore
+// no ordering for this unit to resolve, and the merge does not build one: each
+// line byte is the bitwise OR of the placed bytes of the lanes that hit it. The
+// carve-out holds structurally rather than by a check (the OR of equal values
+// is that value), and the differing-value case is free to produce a byte no
+// lane wrote, which is exactly what "undefined" licenses.
 //
-// The rule extends across beats for free: beats run in ascending lane-slice
-// order and each is its own array write, so a later beat's byte enable
-// overwrites an earlier beat's byte in the M10K. Highest-lane-wins therefore
-// holds over the whole warp, which is the order the functional model applies a
-// warp's stores in.
+// WHAT THE ORDER-FREE FORM BUYS. A priority select gates each lane's term with
+// the negated hits of every higher lane; an AND-OR gates nothing, so the cone
+// is SHALLOWER — the P18 refit moved this network's family from the unit's
+// worst (the five-round campaign's binding cone) to second, +0.508 ns on the
+// floor. It buys no AREA: the fit measured the two forms equivalent at this
+// width, because the fracturable ALM packs the priority gating into inputs
+// the select already consumes (the probe README's P18 rounds record both
+// measurements).
+//
+// Resolution is still per BYTE and not per word: two lanes storing to DIFFERENT
+// bytes of one word are NOT a collision and must both land exactly, which a
+// per-word merge would break, and the datapath is byte-granular anyway.
+//
+// THE BYTE ENABLE WAS ALWAYS ORDER-FREE and is unchanged: a byte is enabled if
+// ANY hitting lane named it. A colliding byte IS written; only its value is
+// undefined.
+//
+// ACROSS BEATS the composition needs no ordering term either. Beats run in
+// ascending lane-slice order and each is its own array write, so a later beat's
+// byte enable overwrites an earlier beat's byte in the M10K. Colliding lanes in
+// different beats that write EQUAL values land that value whichever beat wrote
+// last; colliding lanes that write differing values leave an undefined byte, so
+// the overwrite is one legal outcome. Either way the contract holds over the
+// whole warp store with no cross-beat merge network.
 //
 // ---------------------------------------------------------------------
 // INPUT CONTRACTS (unguarded — the producer owns them)
@@ -982,30 +1013,36 @@ module l1_data_array #(
      || ((cp_store_q || cp_fill_q) && cmd_reads && (cmd_row_q == cp_row_q));
 
     // ---- STORE COMPOSE: the per-byte merge (FABRIC-B) ----------------------
-    // One BEAT_LANES-way priority select per line BYTE, launched from the
-    // compose rank and terminating in the array's write port and in the compose
-    // tap. The last matching
-    // lane in the ascending sweep wins, which is the highest-indexed lane of
-    // the beat; beats themselves run in ascending lane order into the same row,
-    // so the rule holds across the whole warp. A byte no lane names simply has
-    // its enable clear — there is no re-circulated register byte and no
-    // read-modify-write.
+    // One BEAT_LANES-way AND-OR per line BYTE, launched from the compose rank
+    // and terminating in the array's write port and in the compose tap. A LANE
+    // HITS A BYTE when it is active, its word one-hot names that byte's word,
+    // and its byte-enable nibble names that byte; the byte's data is the OR of
+    // every hitting lane's placed byte and its enable is the OR of the hits.
+    // Nothing here resolves an ordering — §5.2 leaves a same-byte collision's
+    // value undefined unless every colliding lane wrote the same value, and an
+    // OR reproduces that value exactly. A byte no lane names has its enable
+    // clear and reads out of the OR as zero, which nothing consumes: there is
+    // no re-circulated register byte and no read-modify-write.
     logic [LINE_BITS-1:0]  beat_data;
     logic [LINE_BYTES-1:0] beat_be;
+    logic [BEAT_LANES-1:0] byte_hit;
 
     always_comb begin
         beat_data = '0;
         beat_be   = '0;
+        byte_hit  = '0;
         for (int unsigned w = 0; w < LINE_WORDS; w++) begin
             for (int unsigned by = 0; by < WORD_BYTES; by++) begin
                 for (int unsigned l = 0; l < BEAT_LANES; l++) begin
-                    if (cp_act_q[l] && cp_woh_q[l*LINE_WORDS + w]
-                        && cp_be_q[l*WORD_BYTES + by]) begin
-                        beat_data[(w*WORD_BYTES + by)*8 +: 8] =
-                            cp_place_q[l*WORD_W + by*8 +: 8];
-                        beat_be[w*WORD_BYTES + by] = 1'b1;
-                    end
+                    byte_hit[l] = cp_act_q[l] && cp_woh_q[l*LINE_WORDS + w]
+                                  && cp_be_q[l*WORD_BYTES + by];
                 end
+                for (int unsigned l = 0; l < BEAT_LANES; l++) begin
+                    beat_data[(w*WORD_BYTES + by)*8 +: 8] =
+                        beat_data[(w*WORD_BYTES + by)*8 +: 8]
+                        | ({8{byte_hit[l]}} & cp_place_q[l*WORD_W + by*8 +: 8]);
+                end
+                beat_be[w*WORD_BYTES + by] = |byte_hit;
             end
         end
     end
@@ -1017,10 +1054,18 @@ module l1_data_array #(
     // rank for both, so the retiring operation's last beats write ITS row and
     // not an overlapping successor's.
     //
-    // A FILL BEAT NEEDS NO DATAPATH. The head beat is replicated across the
-    // line and the byte enables of the quarter this beat owns select which copy
-    // lands, so the skid's registers reach the bank write port through wires
-    // and a `QUARTER_BYTES`-wide enable decode — no mux on the data.
+    // A FILL BEAT NEEDS NO BEAT-SELECT DATAPATH OF ITS OWN. The head beat is
+    // replicated across the line and the byte enables of the quarter this beat
+    // owns select which copy lands, so the skid's registers reach the write
+    // port's data through wires alone and the only per-beat decode a fill pays
+    // for is `fill_be`, a `QUARTER_BYTES`-wide enable steered by the beat
+    // one-hot. What the two writers DO share is the port itself: `wr_data` is a
+    // LINE-WIDE 2:1 between the replicated fill beat and the store merge, and
+    // `wr_be` the same 2:1 between `fill_be` and `beat_be`, both selected by
+    // `cp_fill_q`. That mux is charged to the write port rather than to either
+    // writer, and collapsing it — by giving the fill its own array write port,
+    // or by routing fill data through the merge's OR — is a datapath change
+    // deliberately out of scope here.
     //
     // A COMPOSE-ONLY SCATTER DRIVES NOTHING HERE. Its beats leave through the
     // tap and the array keeps whatever line that set holds — which is the

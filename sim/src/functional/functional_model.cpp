@@ -5,6 +5,9 @@
 #include "gpu_sim/isa.h"
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <sstream>
+#include <stdexcept>
 
 namespace gpu_sim {
 
@@ -136,6 +139,74 @@ void FunctionalModel::execute_store(MemOp op, uint32_t addr, uint32_t data) {
     }
 }
 
+void FunctionalModel::check_store_byte_collisions(WarpId warp_id, uint32_t pc,
+                                                  const DecodedInstruction& d,
+                                                  uint32_t mask) const {
+    // One record per byte an active lane names. A warp store names at most
+    // WARP_SIZE * 4 bytes (SW), so the working set is bounded and stack-local.
+    struct ByteWrite {
+        uint32_t addr = 0;
+        uint8_t value = 0;
+        LaneId lane = 0;
+    };
+    std::array<ByteWrite, WARP_SIZE * 4> writes{};
+    size_t count = 0;
+
+    const uint8_t size = mem_access_size(d.mem_op);
+    for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
+        // Inactive lanes write nothing and therefore collide with nothing
+        // (spec sec 2.6) -- the same exclusion the coalescer's residual mask
+        // applies on the store side.
+        if (!((mask >> lane) & 1u)) continue;
+        const uint32_t addr = reg_file_.read(warp_id, lane, d.rs1) +
+                              static_cast<uint32_t>(d.imm);
+        const uint32_t data = reg_file_.read(warp_id, lane, d.rs2);
+        for (uint8_t b = 0; b < size; ++b) {
+            writes[count++] = {addr + b, static_cast<uint8_t>(data >> (8u * b)),
+                               lane};
+        }
+    }
+
+    // Group the records by byte address; ties keep ascending lane order so the
+    // reported pair is deterministic (lowest lane vs. the first lane that
+    // disagrees with it).
+    std::sort(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(count),
+              [](const ByteWrite& a, const ByteWrite& b) {
+                  if (a.addr != b.addr) return a.addr < b.addr;
+                  return a.lane < b.lane;
+              });
+
+    for (size_t i = 0; i < count;) {
+        size_t j = i + 1;
+        while (j < count && writes[j].addr == writes[i].addr) {
+            if (writes[j].value != writes[i].value) {
+                // Fatal: a plain std::runtime_error, the codebase's
+                // "programming error, abandon the run" mechanism
+                // (cpp_coding_standard.md sec Error Handling), matching the
+                // TMEMRD same-warp hazard checker. Deliberately NOT an
+                // architectural panic cause -- the rule is undefined behavior,
+                // not a hardware fault, and the checker has no RTL analog.
+                std::ostringstream msg;
+                msg << "Same-byte store collision: warp " << warp_id << " pc=0x"
+                    << std::hex << pc << " lanes " << std::dec
+                    << static_cast<uint32_t>(writes[i].lane) << " and "
+                    << static_cast<uint32_t>(writes[j].lane)
+                    << " of one store both write byte 0x" << std::hex
+                    << writes[i].addr << " with differing values (0x"
+                    << static_cast<uint32_t>(writes[i].value) << " vs 0x"
+                    << static_cast<uint32_t>(writes[j].value) << ")" << std::dec
+                    << " -- the stored byte is UNDEFINED on hardware and need "
+                       "not equal either value (spec sec 5.2). Two active lanes "
+                       "of one store may name the same byte only if every "
+                       "colliding lane writes the same value for it.";
+                throw std::runtime_error(msg.str());
+            }
+            ++j;
+        }
+        i = j;
+    }
+}
+
 uint8_t FunctionalModel::mem_access_size(MemOp op) const {
     switch (op) {
         case MemOp::LB: case MemOp::LBU: case MemOp::SB: return 1;
@@ -223,9 +294,18 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     // Address-only and cheap. Shared-memory (SHLD/SHST) is intentionally
     // excluded: the scratchpad is word-masked and clamp-tolerant (§5.7) with no
     // fault path.
+    //
+    // The same pass carries the cheap screen for the store path's same-byte
+    // collision rule (spec §5.2): active lanes whose byte ranges run strictly
+    // ascending and non-overlapping cannot name a common byte, which is the
+    // shape of every coalesced store, so the O(n log n) checker below runs only
+    // on the accesses that shape does not cover.
+    bool store_ranges_disjoint = true;
     if (d.type == InstructionType::LOAD || d.type == InstructionType::STORE) {
         const uint8_t size = mem_access_size(d.mem_op);
         const uint32_t align_mask = static_cast<uint32_t>(size) - 1u;  // size is a power of two
+        uint64_t prev_end = 0;
+        bool have_prev = false;
         for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
             if (!((mask >> lane) & 1u)) continue;
             uint32_t rs1_val = reg_file_.read(warp_id, lane, d.rs1);
@@ -238,7 +318,17 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 latch_panic(warp_id, pc, isa::PANIC_MEM_OOB);
                 return evt;
             }
+            if (have_prev && addr < prev_end) store_ranges_disjoint = false;
+            prev_end = static_cast<uint64_t>(addr) + size;
+            have_prev = true;
         }
+    }
+
+    // Same-byte store-collision check (spec §5.2). Hoisted above the lane sweep
+    // so it observes the whole warp store — a collision spans the store, not a
+    // beat — and so no byte has committed when it faults.
+    if (d.type == InstructionType::STORE && !store_ranges_disjoint) {
+        check_store_byte_collisions(warp_id, pc, d, mask);
     }
 
     // Control-flow target own-write suppression (spec §4.8.4 point 3b, causes

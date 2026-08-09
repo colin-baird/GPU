@@ -21,8 +21,19 @@
 //            model's `word_source` hook), and is mutated ONLY by write bursts
 //            observed at the Avalon face, under their per-beat byte enables.
 //   `ref_`   the architectural memory. Same starting image, mutated in PROGRAM
-//            ORDER as each store command retires, applying spec §5.2's per-byte
-//            highest-indexed-lane rule.
+//            ORDER as each store command retires, applying the store's lanes in
+//            ascending order.
+//   `undef_` which bytes of `ref_` spec §5.2 leaves UNDEFINED: those two or more
+//            ACTIVE lanes of one store named with DIFFERING values. §5.2 defines
+//            a same-byte collision only when every colliding lane writes the
+//            same value, so ascending order is ONE legal outcome and is exact
+//            everywhere else. An undefined byte is skipped by the DATA
+//            comparisons — the write burst's payload, a load's lane value, and
+//            the final `phys_`/`ref_` equality — and by nothing else. Its BYTE
+//            ENABLE is still compared exactly, because the enable side of the
+//            merge is an OR and the byte IS written; only its value is
+//            undefined. The command builders below never produce a
+//            differing-value collision except where a scenario asks for one.
 //
 // A load's expected lane values are snapshotted out of `ref_` when the load
 // retires — the cache accepts one command at a time and retires them in order,
@@ -31,8 +42,8 @@
 // flows served the load: same-line MSHR merging covers an access behind a fill,
 // and the read-ordering screen plus the port's same-address ordering cover a
 // load behind a written-around store. At quiescence `phys_` must equal `ref_`
-// — a store that never reached the port, or reached it with the wrong enables,
-// separates them.
+// on every defined byte — a store that never reached the port, or reached it
+// with the wrong enables, separates them.
 //
 // SCOPE. This is the mechanical per-new-module smoke gate of rtl/CLAUDE.md
 // § Test-authoring timing, taken while the L1's exploration window is open: one
@@ -151,6 +162,10 @@ struct ExpectWb {
     uint32_t mask = 0;
     std::array<uint32_t, kLanes> word{};
     std::array<uint8_t, kLanes> off{};
+    // Lanes whose access covers a byte §5.2 left undefined: their VALUE is not
+    // predictable from `ref_` and goes unchecked. Everything else about the
+    // packet — its mask, its tag, every other lane — is checked as usual.
+    std::array<bool, kLanes> skip{};
     uint32_t line = 0;
     std::string what;
     uint64_t order = 0;  // retirement sequence number, for chain-order checks
@@ -161,6 +176,9 @@ struct ExpectWrite {
     uint32_t line = 0;
     std::array<uint8_t, kLineBytes> data{};
     std::array<bool, kLineBytes> be{};
+    // Bytes this store's own lanes disagreed on (§5.2). Their `be` is still
+    // required exactly; only `data` goes unchecked.
+    std::array<bool, kLineBytes> undef{};
     std::string what;
 };
 
@@ -182,6 +200,7 @@ public:
 
     std::vector<uint8_t> phys_;   // the memory the slave serves
     std::vector<uint8_t> ref_;    // the architectural memory, in program order
+    std::vector<uint8_t> undef_;  // §5.2's undefined bytes of `ref_`
 
     std::deque<Cmd> queue_;
     Cmd cur_;
@@ -193,6 +212,11 @@ public:
 
     // Counters the coverage floors read.
     uint64_t retires_ = 0;
+    // Bytes this bench's stores left undefined under §5.2. A sweep that is
+    // supposed to honor the software contract asserts it stayed zero, so a
+    // generator that started producing disagreeing collisions is caught rather
+    // than silently masked out of the comparisons.
+    uint64_t undef_bytes_ = 0;
     uint64_t retries_ = 0;
     uint64_t retry_pinned_ = 0;
     uint64_t retry_stale_ = 0;
@@ -209,6 +233,7 @@ public:
             phys_[i] = static_cast<uint8_t>(seed_byte(kMemBase + i));
         }
         ref_ = phys_;
+        undef_.assign(kMemBytes, 0u);
         slave.word_source = [this](uint32_t addr, int beat, int word) {
             return this->phys_word(addr + static_cast<uint32_t>(beat) * 32u
                                    + static_cast<uint32_t>(word) * 4u);
@@ -242,6 +267,28 @@ public:
     }
     uint8_t& ref_at(uint32_t addr) {
         return ref_[static_cast<size_t>(addr - kMemBase)];
+    }
+    uint8_t& undef_at(uint32_t addr) {
+        return undef_[static_cast<size_t>(addr - kMemBase)];
+    }
+    // Whether an access of `size` at `addr` covers a byte §5.2 left undefined,
+    // which makes the whole loaded word unpredictable.
+    bool value_undefined(uint32_t addr, int size) {
+        for (int b = 0; b < size_bytes(size); b++) {
+            if (undef_at(addr + static_cast<uint32_t>(b)) != 0u) return true;
+        }
+        return false;
+    }
+    // The two memories, compared everywhere §5.2 defines the byte. An undefined
+    // byte holds the ascending-order outcome in `ref_` and whatever the
+    // order-free merge produced in `phys_`, and neither is wrong; every other
+    // byte, including the other three of an undefined byte's word, is exact.
+    bool memory_matches() const {
+        for (size_t i = 0; i < ref_.size(); i++) {
+            if (undef_[i] != 0u) continue;
+            if (phys_[i] != ref_[i]) return false;
+        }
+        return true;
     }
     uint32_t phys_word(uint32_t addr) {
         uint32_t v = 0;
@@ -430,18 +477,36 @@ private:
             ExpectWrite ew;
             ew.line = c.line;
             ew.what = c.what;
-            for (int l = 0; l < kLanes; l++) {   // ascending: §5.2's highest
-                if (((c.mask >> l) & 1u) == 0) continue;  // lane wins per byte
+            // Lanes applied in ASCENDING order, which §5.2 permits and which is
+            // exact for every byte no two active lanes disagreed on; each byte
+            // they DID disagree on is recorded as undefined and its value is
+            // then unchecked here and everywhere downstream.
+            std::array<bool, kLineBytes> seen{};
+            for (int l = 0; l < kLanes; l++) {
+                if (((c.mask >> l) & 1u) == 0) continue;
                 const int n = size_bytes(c.size);
                 for (int b = 0; b < n; b++) {
                     const uint32_t off = static_cast<uint32_t>(
                         c.off[static_cast<size_t>(l)]) + static_cast<uint32_t>(b);
                     const uint8_t byte = static_cast<uint8_t>(
                         c.data[static_cast<size_t>(l)] >> (8 * b));
+                    const size_t k = static_cast<size_t>(off);
+                    if (seen[k] && ew.data[k] != byte) ew.undef[k] = true;
+                    seen[k] = true;
                     ref_at(base + off) = byte;
-                    ew.data[static_cast<size_t>(off)] = byte;
-                    ew.be[static_cast<size_t>(off)] = true;
+                    ew.data[k] = byte;
+                    ew.be[k] = true;
                 }
+            }
+            // A store REPLACES the undefined state of every byte it writes: a
+            // later store whose lanes agree makes a formerly undefined byte
+            // defined again.
+            for (int i = 0; i < kLineBytes; i++) {
+                const size_t k = static_cast<size_t>(i);
+                if (!ew.be[k]) continue;
+                if (ew.undef[k]) undef_bytes_++;
+                undef_at(base + static_cast<uint32_t>(i)) =
+                    ew.undef[k] ? 1u : 0u;
             }
             exp_writes_.push_back(ew);
         } else {
@@ -453,8 +518,9 @@ private:
             e.off = c.off;
             for (int l = 0; l < kLanes; l++) {
                 if (((c.mask >> l) & 1u) == 0) continue;
-                e.word[static_cast<size_t>(l)] = ref_value(
-                    base + c.off[static_cast<size_t>(l)], c.size, c.sgn);
+                const uint32_t a = base + c.off[static_cast<size_t>(l)];
+                e.word[static_cast<size_t>(l)] = ref_value(a, c.size, c.sgn);
+                e.skip[static_cast<size_t>(l)] = value_undefined(a, c.size);
             }
             L1_CHECK(await_wb_.count(c.tag) == 0,
                      "client tag " << c.tag << " reused while outstanding");
@@ -485,6 +551,7 @@ private:
         int bad_lane = -1;
         for (int l = 0; l < kLanes; l++) {
             if (((e.mask >> l) & 1u) == 0) continue;   // §2.6: inactive lanes
+            if (e.skip[static_cast<size_t>(l)]) continue;   // §5.2: undefined
             if (dut.wb_data_q[l] != e.word[static_cast<size_t>(l)]) {
                 bad_lane = l;
                 break;
@@ -570,6 +637,9 @@ private:
                 bad_is_be = true;
                 break;
             }
+            // §5.2: a byte the store's own lanes disagreed on is undefined, so
+            // only its ENABLE (compared just above) is required here.
+            if (it->undef[k]) continue;
             if (it->be[k] && wr_data_[k] != it->data[k]) {
                 bad = i;
                 break;
@@ -640,15 +710,22 @@ Cmd store(uint32_t line, int size, uint32_t mask, uint32_t payload_seed,
     return c;
 }
 
-// A store whose lanes 16..31 name the SAME bytes as lanes 0..15, so §5.2's
-// per-byte highest-indexed-lane rule decides every one of them — and decides
-// them ACROSS BEATS, since a beat carries `line_port_beat_lanes` = 8 lanes and
-// the two contenders for a byte are therefore always in different beats. Both
-// products of the pass have to obey the rule: the resident line (a later beat's
-// byte enable overwrites an earlier beat's) and the §5.3.2 write-through record
-// (the four compose taps merged under their own byte enables, so a byte two
-// beats named carries the higher lane's value and not a mixture of the two).
-Cmd colliding_store(uint32_t line, uint32_t payload_seed, const char* what) {
+// A store whose lanes 16..31 name the SAME bytes as lanes 0..15, and always
+// from a DIFFERENT beat, since a beat carries `line_port_beat_lanes` = 8 lanes.
+// It is the §5.2 same-byte collision at its widest — 64 of the line's 128 bytes
+// contended, across beats — and `agree` picks which half of the rule it states:
+//
+//   agree   every colliding pair writes the SAME word, so §5.2's carve-out
+//           applies and every byte is DEFINED. The resident line, the §5.3.2
+//           write-through record and the read-back are all compared exactly, so
+//           a merge that dropped one contender, or mixed the two into a byte
+//           neither wrote, fails on the value.
+//   !agree  the pairs DISAGREE, so those 64 bytes are undefined. Their values go
+//           unchecked; their byte ENABLES do not — the enable side is an OR, so
+//           every contended byte must still be written, and the 64 bytes NO lane
+//           named must still be clear in the burst.
+Cmd colliding_store(uint32_t line, uint32_t payload_seed, bool agree,
+                    const char* what) {
     Cmd c;
     c.is_store = true;
     c.line = line;
@@ -656,10 +733,14 @@ Cmd colliding_store(uint32_t line, uint32_t payload_seed, const char* what) {
     c.mask = 0xFFFF'FFFFu;
     c.what = what;
     for (int l = 0; l < kLanes; l++) {
+        const int slot = l & 15;
         c.off[static_cast<size_t>(l)] =
-            static_cast<uint8_t>(((l & 15) * 4) & (kLineBytes - 1));
+            static_cast<uint8_t>((slot * 4) & (kLineBytes - 1));
+        // Keying the datum on the SLOT rather than the lane is what makes the
+        // two contenders for a byte agree.
+        const int src = agree ? slot : l;
         c.data[static_cast<size_t>(l)] =
-            payload_seed ^ (0x1234'5678u * static_cast<uint32_t>(l + 1));
+            payload_seed ^ (0x1234'5678u * static_cast<uint32_t>(src + 1));
     }
     return c;
 }
@@ -798,10 +879,13 @@ TEST_CASE("L1Cluster: a store hit lands in the line and writes through",
     b.settle("the priming miss");
     const int reads_before = b.reads();
 
-    // Lanes 16..31 collide byte-for-byte with lanes 0..15, so the resident line
-    // and the write-through record must both carry the HIGH lane's bytes.
-    b.push(colliding_store(line, 0xDEAD'0000u, "the colliding store hit"));
-    b.settle("the store hit");
+    // Lanes 16..31 collide byte-for-byte with lanes 0..15, in the other beat.
+    // AGREEING first: §5.2's carve-out makes every one of those bytes defined,
+    // so the resident line, the write-through record and the read-back are all
+    // compared exactly and nothing is masked.
+    b.push(colliding_store(line, 0xDEAD'0000u, true,
+                           "the agreeing colliding store hit"));
+    b.settle("the agreeing store hit");
 
     L1_CHECK(b.writes_of(line) == 1,
              "the store hit produced " << b.writes_of(line)
@@ -819,9 +903,33 @@ TEST_CASE("L1Cluster: a store hit lands in the line and writes through",
     L1_CHECK(b.reads() == reads_before,
              "the read-back re-fetched the line " << (b.reads() - reads_before)
              << " times");
-    L1_CHECK(b.phys_ == b.ref_,
+    L1_CHECK(b.memory_matches(),
              "the physical memory and the architectural reference diverged "
              "after a store hit's write-through");
+
+    // DISAGREEING, on a line of its own. The 64 contended bytes are undefined
+    // and their values go unchecked; everything the rule still pins does not.
+    // match_write compares the burst's byte enables to the lanes' named set byte
+    // for byte, so a contended byte that stopped being written — and any byte no
+    // lane named that started being written — fails there, and the read-back
+    // still has to return the 64 bytes NO lane named exactly.
+    const uint32_t line2 = kBaseLine + 0x56;
+    b.push(load(line2, 2, false, 0xFFFF'FFFFu, "the second priming miss"));
+    b.settle("the second priming miss");
+    const int reads_before2 = b.reads();
+    b.push(colliding_store(line2, 0xBEEF'0000u, false,
+                           "the disagreeing colliding store hit"));
+    b.push(load(line2, 2, false, 0xFFFF'FFFFu, "the disagreeing read-back"));
+    b.settle("the disagreeing store hit");
+    L1_CHECK(b.writes_of(line2) == 1,
+             "the disagreeing store hit produced " << b.writes_of(line2)
+             << " write bursts for its line, not one");
+    L1_CHECK(b.reads() == reads_before2,
+             "the disagreeing store hit issued " << (b.reads() - reads_before2)
+             << " external reads");
+    L1_CHECK(b.memory_matches(),
+             "the physical memory and the architectural reference diverged on a "
+             "DEFINED byte after a disagreeing collision");
 }
 
 // ===========================================================================
@@ -860,7 +968,7 @@ TEST_CASE("L1Cluster: a store miss writes around and installs nothing",
              "§5.3's write-around installs nothing");
     L1_CHECK(b.ops_[0].is_read == false && b.ops_[1].is_read == true,
              "the write burst did not precede the fetch at the port");
-    L1_CHECK(b.phys_ == b.ref_,
+    L1_CHECK(b.memory_matches(),
              "the physical memory and the architectural reference diverged "
              "after a written-around store");
 }
@@ -911,7 +1019,7 @@ TEST_CASE("L1Cluster: a store onto an in-flight fill chains and lands",
     L1_CHECK(b.reads_of(line) == 1,
              "the post-chain read-back re-fetched the line, so the fill did "
              "not install");
-    L1_CHECK(b.phys_ == b.ref_,
+    L1_CHECK(b.memory_matches(),
              "the physical memory and the architectural reference diverged "
              "after a chained store");
 }
@@ -960,7 +1068,7 @@ TEST_CASE("L1Cluster: a chain's secondaries all complete, in chain order",
     b.settle("the post-chain read-back");
     L1_CHECK(b.reads_of(line) == 1,
              "the post-chain read-back re-fetched the line");
-    L1_CHECK(b.phys_ == b.ref_,
+    L1_CHECK(b.memory_matches(),
              "the physical memory and the architectural reference diverged "
              "after a four-member chain");
 }
@@ -1010,7 +1118,11 @@ TEST_CASE("L1Cluster: a mixed sweep over conflicting sets stays byte-exact",
     L1_CHECK(b.retires_ == static_cast<uint64_t>(kCommands),
              "the sweep retired " << b.retires_ << " of " << kCommands
              << " commands");
-    L1_CHECK(b.phys_ == b.ref_,
+    L1_CHECK(b.undef_bytes_ == 0u,
+             "the sweep generated " << b.undef_bytes_ << " differing-value "
+             "same-byte collisions, so it violated the §5.2 software contract "
+             "and masked that many bytes out of its own comparisons");
+    L1_CHECK(b.memory_matches(),
              "the physical memory and the architectural reference diverged "
              "over the sweep");
 
