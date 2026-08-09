@@ -81,10 +81,13 @@
 //   - THERE IS NO STALL STORM, and its absence is structural: neither unit has
 //     a stall or clock-enable port, so the CE-network artifact that cost P10
 //     its first pass cannot arise.
-//   - THE ONE COMBINATIONAL OUTPUT GETS A ZERO-LOGIC CAPTURE FLOP.
-//     `alloc_full` terminates in one register — its real consumer shape (the
-//     controller's stall term) — which keeps it register-terminated for STA
-//     without hanging a fold tree off it.
+//   - THE THREE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS.
+//     `alloc_full`, `alloc_merge` and `alloc_tail_idx` each terminate in one
+//     register — their real consumer shape (the controller's stall term, its
+//     store-miss fork and its chain-growth verdict) — which keeps them
+//     register-terminated for STA without hanging a fold tree off any of them.
+//     `alloc_merge` and `alloc_tail_idx` share the same-line comparator bank,
+//     so this is the path that measures it and its one-hot encode.
 //   - THE OUTPUT FOLD IS PIPELINED. The registered outputs are ~2,650 bits
 //     across the two units, so a single-stage XOR would BE the worst path (the
 //     P9 lesson). The fold is three partial groups — the two metadata ports,
@@ -201,6 +204,8 @@ module synth_probe_l1_mshr (
     logic [NUM_MSHRS-1:0] fill_ready_q;
     logic [NUM_MSHRS-1:0] active_q;
     logic                alloc_full;
+    logic                alloc_merge;
+    logic [IDX_W-1:0]    alloc_tail_idx;
     logic                rd_req_valid_q;
     logic [ADDR_W-1:0]   rd_req_addr_q;
     logic [MEM_ID_W-1:0] rd_req_id_q;
@@ -241,6 +246,8 @@ module synth_probe_l1_mshr (
         .fill_ready_q      (fill_ready_q),
         .active_q          (active_q),
         .alloc_full        (alloc_full),
+        .alloc_merge       (alloc_merge),
+        .alloc_tail_idx    (alloc_tail_idx),
         .rd_req_valid_q    (rd_req_valid_q),
         .rd_req_addr_q     (rd_req_addr_q),
         .rd_req_id_q       (rd_req_id_q),
@@ -292,6 +299,8 @@ module synth_probe_l1_mshr (
                             drain_meta_q, erd_meta_q};
 
     logic full_cap_q;
+    logic merge_cap_q;
+    logic [IDX_W-1:0] tail_cap_q;
     logic [MFOLD_PARTS-1:0] fold_meta_q;
     logic fold_mshr_q;
     logic fold_pin_q;
@@ -306,6 +315,8 @@ module synth_probe_l1_mshr (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             full_cap_q  <= 1'b0;
+            merge_cap_q <= 1'b0;
+            tail_cap_q  <= '0;
             fold_meta_q <= '0;
             fold_mshr_q <= 1'b0;
             fold_pin_q  <= 1'b0;
@@ -314,6 +325,8 @@ module synth_probe_l1_mshr (
             fold_q      <= 1'b0;
         end else begin
             full_cap_q  <= alloc_full;
+            merge_cap_q <= alloc_merge;
+            tail_cap_q  <= alloc_tail_idx;
             for (int unsigned k = 0; k < MFOLD_PARTS; k++) begin
                 fold_meta_q[k] <= ^meta_fold_src[k*MFOLD_PART_W +: MFOLD_PART_W];
             end
@@ -327,7 +340,8 @@ module synth_probe_l1_mshr (
             fold_pin_q  <= ^{lu_pin_valid_q, lu_pinned_q,
                              fl_pin_valid_q, fl_pinned_q};
             fold_a_q    <= ^fold_meta_q;
-            fold_b_q    <= fold_mshr_q ^ fold_pin_q ^ full_cap_q;
+            fold_b_q    <= fold_mshr_q ^ fold_pin_q ^ full_cap_q ^ merge_cap_q
+                           ^ (^tail_cap_q);
             fold_q      <= fold_a_q ^ fold_b_q;
         end
     end

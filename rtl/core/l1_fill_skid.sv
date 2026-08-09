@@ -31,8 +31,9 @@
 // DEPTH IS THE STRUCTURAL CEILING, NOT A SIZING GUESS. Only `NUM_MSHRS` L1 read
 // ids exist (§5.3.4 — an id IS an MSHR index, unique while outstanding), each
 // read returns exactly `LINE_BEATS` beats, and an entry cannot be reallocated
-// until it is released, which happens at its DRAIN completion — strictly after
-// its install, which is what pops its beats. At most `NUM_MSHRS` lines are
+// until it is released, which happens one cycle after its DRAIN'S GRANT —
+// strictly after the install that popped its beats, since a line's drain
+// cannot even be requested until its install has completed. At most `NUM_MSHRS` lines are
 // therefore un-popped at once and `DEPTH = NUM_MSHRS * LINE_BEATS` can never be
 // exceeded. `full_q` is consequently unreachable and unread, in the `fifo_ram`
 // legality tradition: a queue that silently drops a fill is a queue whose bugs

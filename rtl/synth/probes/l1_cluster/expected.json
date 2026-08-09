@@ -1,0 +1,21 @@
+{
+  "m10k": {
+    "eq": 40,
+    "expect": "THE COMPOSITION'S BLOCK BUDGET, as the sum of its separately fit-confirmed parts: 32 (`l1_data_array`'s byte-enabled banks, one `prim_ram_sdp_be` per line word -- P18) + 1 (`l1_tag_array`'s tag store, one `prim_ram_sdp` of 256 x 17 -- P19) + 7 (`l1_fill_skid`'s beat queue, one `fifo_ram` of 16 x 260 -- P21) + 0 (`l1_mshr`, `l1_pin_file` -- P20) + 0 (`lsu_mem_cluster` -- P17) + 0 (`lsu_l1`, which instantiates nothing -- P22). ABOVE 40 is a rule-2 inference in one of the all-fabric members, the P13 verdict-sidecar class: the candidates are the controller's 1,184 b write record, the MSHR file's 4 x 1,299 b records, the 256 b pin vector, and the transport's five `fifo_reg` queues. BELOW 40 is a cross-instance packing finding worth recording rather than a failure -- P6 (52 not 64) and P12 (85, the command queue packing to one block) both landed there."
+  },
+  "dsp": {
+    "eq": 0
+  },
+  "fitter_status": {
+    "eq": "Successful"
+  },
+  "worst_setup_slack_ns": {
+    "expect": "INFORMATIONAL, NOT A GATE \u2014 user decision 2026-08-08 at the round-3 harvest, the composed-cluster precedent (P10/P12): the resource equalities are the hard gate; 150 MHz closure re-opens at full-SM floorplanning/integration. Basis: rounds 2-3 measured -2.295 / -2.988 with every top violator inside l1_data_array's OWN settled families (compose-rank write path, gather AND-OR off the M10K outputs) rotating under cluster-scale placement on a strictly smaller design \u2014 the P14/P18 noise-band signature, widened ~0.3-1.3 ns by composition. The controller contributes no violator: its two composed cones (the round-1 combinational presentation at -5.086, the round-2 chain-grew verdict) were deleted by the command rank and the index-equality re-source, and MUST NOT REAPPEAR \u2014 a violator family originating in lsu_l1 is a regression, not noise. Round history: r1 -5.086 (presentation cone), r2 -2.295 (rank landed, +2.8), r3 -2.988 (chain-grew cone deleted, noise-band rotation)."
+  },
+  "alm": {
+    "expect": "MEASUREMENT, not a gate. Round 1 measured 16,871 ALM / 23,586 registers at the pass-through shape; round 2 adds `lsu_l1`'s ~1,340-flop command rank and removes its 25-bit line-compare shadow. The standalone sum is ~9,108 (P18 array) + 252 (P19 tags) + 5,421 (P20 MSHR + pins, harness included) + 385 (P21 skid) + 3,716 (P17 transport) + 2,885 (P22 controller, round 2). A composed total materially BELOW the sum of the standalone measurements is the ordinary composition effect (P12 measured -762) and not a finding."
+  },
+  "registers": {
+    "expect": "Informational. Dominated by the members' own standalone counts (P18 6,411 array, P17 8,502 transport, P20 9,807 including its harness, P21 802 skid, P19 350 tags) plus the controller's ~1,250 and this probe's ~1,400 of stimulus, capture and fold."
+  }
+}

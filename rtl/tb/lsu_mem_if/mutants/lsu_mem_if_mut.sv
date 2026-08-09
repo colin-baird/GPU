@@ -94,9 +94,13 @@ module lsu_mem_if_mut (
     input  logic                          wr_req_valid_q,
     input  logic [lsu_pkg::ADDR_W-1:0]    wr_req_addr_q,
     input  logic [lsu_pkg::LINE_W-1:0]    wr_req_data_q,
-    // Per-byte write enables for `wr_req_data_q`. A store hit or secondary
-    // drain asserts all of them; a written-around store miss asserts only the
-    // bytes its lanes named (§5.3.2).
+    // Per-byte write enables for `wr_req_data_q`. The record is the data
+    // array's COMPOSE TAP, published whether or not the array write was
+    // suppressed (§5.3.2's RTL note), so all three enqueue arms — store hit,
+    // written-around store miss and store-secondary drain — carry exactly the
+    // bytes their lanes named and no others. That is correct under
+    // write-through for the resident arms too: every byte the mask omits
+    // already equals memory.
     input  logic [lsu_pkg::LINE_BYTES-1:0] wr_req_be_q,
 
     // COMBINATIONAL backward (producer = this module, consumer = the write

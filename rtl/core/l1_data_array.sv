@@ -362,7 +362,11 @@
 //     data edge is REGISTERED (timing_discipline.md) and because the merge is
 //     this unit's widest cone — extending it across a module boundary into the
 //     consumer's flop is the one place the cut must not be spent. Nothing
-//     accumulates here: the four beats are OR-merged by their consumer, into
+//     accumulates here: the four beats are merged by their consumer under
+//     their own byte enables — a later beat's byte REPLACES an earlier one's,
+//     the same last-writer-wins the bank write port applies, because two beats
+//     of one store may name the same byte and §5.2 gives it to the
+//     higher-indexed lane — into
 //     the write-buffer record that has to exist there regardless, which is why
 //     the line register and byte-enable accumulator this datapath deleted do
 //     not come back.

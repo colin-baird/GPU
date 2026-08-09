@@ -1,0 +1,1528 @@
+// lsu_l1 — the L1 data cache CONTROLLER (spec §5.2.1, §5.3, §5.3.1, §5.3.2,
+// §5.3.3, §5.3.4, §5.4, §5.6.1). This is the unit that turns the six §5.3
+// flows into cycles: read hit, read miss (primary and secondary), write hit,
+// written-around write miss, chained write miss, fill install and its drain
+// replay, chain drain, pinning, and the FILL > drain > HIT arbitration of the
+// shared lane<->line port.
+//
+// It owns NO storage and NO datapath width. Every array, file, ledger and
+// queue in the L1 is a sibling unit; what lives here is the SEQUENCING and the
+// narrow steering between them:
+//
+//   l1_tag_array   residency          (lookup N -> verdict N+2, install)
+//   l1_pin_file    the chain pin      (two query ports, same N+2 schedule)
+//   l1_mshr        the miss file      (allocate / release / entry read /
+//                                      drain candidate / fill receipt / the
+//                                      external read-request slot)
+//   l1_data_array  the lane<->line port and the line data (GATHER / SCATTER /
+//                                      FILL, one command port, BEATS cycles)
+//   l1_fill_skid   the fill beats in flight
+//   lsu_mem_cluster the external-memory transport (read slot, write slot +
+//                                      WRITE_BUFFER_FULL, response metadata,
+//                                      fill beats)
+//
+// Sim mirror: `L1Cache` (sim/src/timing/cache.cpp) — `process_load`,
+// `process_store`, `handle_responses` / `complete_fill`,
+// `drain_secondary_chain_head`, and the tick-order that realizes the sim's
+// FILL > secondary drain > HIT priority. The sim resolves all of it inside one
+// tick against `tags_.current()`; here every one of those reads is a pipelined
+// sub-unit with a published schedule, and the DIVERGENCES that follow are
+// enumerated below rather than absorbed.
+//
+// ---------------------------------------------------------------------
+// THE ONE STRUCTURAL RULE: EVERY PRESENTED VALUE IS A REGISTERED VALUE
+//
+// Every sub-unit input this controller drives is either (a) one of this
+// module's own flops, (b) a sibling sub-unit's `*_q` output, or (c) a pure
+// slice of the CLIENT COMMAND SLOT, which is the coalescer's flop output
+// arriving as an input port (§5.3.3's registered forward edge). The only
+// combinational logic between a flop and a sub-unit pin is VALID QUALIFICATION
+// and PRIORITY SELECTION, both computed from flops alone.
+//
+// That is what keeps this module free of the loop each sibling's header warns
+// about: no presented value is ever a function of a backward wire the same
+// sub-unit drives on the same cycle. Concretely — `mshr_alloc_valid` never
+// reads anything the MSHR derives from it (`alloc_full` is a function of the
+// file's valid vector alone), and `tg_cmd_*` never reads `tg_cmd_stall` except
+// in the direction that is legal, the controller's own accept term.
+//
+// THE ARRAY COMMAND PORT GETS MORE THAN THAT: A RANK OF ITS OWN.
+// `l1_data_array`'s pins are driven from `ar_*_q`, this module's own flops,
+// with NOTHING combinational from the client slot, the MSHR's interrogation
+// outputs or the fill FSM reaching them. That is not a style preference — it
+// is the boundary every P18 measurement was taken at. Without the rank the
+// pass-through stacks three modules' cones into one period: the client slot
+// feeds the MSHR's same-line comparator bank, which feeds this module's
+// arbitration and row steering, which feeds the array's `cmd_port_conflict`
+// and grant, which feeds the array's own 1,322-fan-out operand-record enable
+// tree — eight logic levels, measured at 10.8 ns by P23 round 1. The rank cuts
+// it in two: the arbitration and the operand mux terminate in the rank's flops,
+// and the array sees a registered command exactly as its own contract asks.
+//
+// WHAT CROSSES THE RANK, IN ONE DIRECTION EACH:
+//
+//   act / fill FSM / drain candidate  --(priority select, flop-only)-->  RANK
+//   RANK  --(flop outputs)-->  l1_data_array's command pins
+//   l1_data_array.cmd_stall  --(combinational backward)-->  the RANK'S HOLD
+//
+// The backward edge lands on the rank's LOAD ENABLE and on nothing else: a
+// refused presentation holds the rank unchanged and re-presents next cycle, and
+// the rank is reloadable on any cycle it is empty OR is being granted, so a
+// stream of operations still turns over at the port's own cadence.
+//
+// THE PRIORITY RESOLVES ONE CYCLE EARLIER, ON FLOP-ONLY TERMS. FILL > PDRAIN >
+// SDRAIN > HIT is evaluated at the LOAD point now, and every one of the four
+// request terms is a function of registers alone: `req_fill` off the fill FSM
+// and the pin verdict, `req_pdrain` off the FSM and the entry-read rank,
+// `req_sdrain` off the MSHR's registered candidate, and `req_hit` off the act
+// rank — including its store fork, which rides `act_merge_q` (registered at the
+// verdict) rather than the MSHR's live comparator bank. The only backward term
+// in the load enable is the array's `cmd_stall`, and it gates the enable rather
+// than steering the data.
+//
+// ---------------------------------------------------------------------
+// THE CLIENT FACE IS MEMORYLESS, AND THE SLOT IS THE ONLY COPY (§5.3.3)
+//
+// §5.3.3: "the cache is a memoryless command consumer — it attempts the staged
+// command and clears the slot regardless of outcome; producer-side retry lives
+// entirely in the coalescing unit". Here that is literal: THIS MODULE HOLDS NO
+// COMMAND IT MIGHT STILL HAVE TO RE-DECIDE. The wide fields (32 byte offsets,
+// 32 store words, the lane mask) are read straight out of the producer's slot
+// on the cycles they are needed — the tag lookup at N, the MSHR's
+// `alloc_meta_q` at the allocate cycle, the ARRAY COMMAND RANK's load — and
+// `cmd_stall` (COMBINATIONAL backward) holds the slot stable for the length of
+// the attempt. What the controller keeps is the NARROW verdict rank, four bits
+// describing an attempt in flight, and — once the disposition is final — one
+// DECIDED operation in the array command rank on its way to the port. The rank
+// is not a command buffer: it is the registered command slot the array's own
+// contract requires, and there is no path by which its contents are
+// reconsidered, re-arbitrated or replayed.
+//
+// The attempt's outcome cannot be known at N — the tag verdict is at N+2 and
+// the port grant later still — so the outcome travels back as a REGISTERED
+// forward response, `cmd_done_q` / `cmd_retry_q` / `cmd_reason_q`. A `retry`
+// means the producer must re-present the same command; there are exactly two
+// causes and both need a FRESH tag verdict, which is why they cannot be
+// resolved by waiting:
+//
+//   LINE_PINNED  — the miss would install into a set holding a pinned OTHER
+//                  line (§5.3.1). The gate covers a load miss (primary and
+//                  secondary alike, as the sim's does) and a CHAINING store
+//                  miss; a written-around store miss reaches neither this gate
+//                  nor MSHR_FULL (§5.3.1, last sentence of *Allocation*).
+//   TAG_STALE    — a fill installed into this command's set while the attempt
+//                  was in flight, so the latched verdict describes a tag that
+//                  no longer exists. This is §5.3's fill/lookup retry widened
+//                  from one cycle to the attempt's whole window: the tag
+//                  array's own `cmd_stall` refuses a command PRESENTED on an
+//                  install cycle, and this term refuses one that was presented
+//                  earlier and is still resolving. Its partner is the SAME-ROW
+//                  FILL INTERLOCK, which keeps an attempt out of the array
+//                  command rank while an install into its row is pending — the
+//                  array's turnaround rule would otherwise release the attempt
+//                  onto the port at exactly the cycle the eviction lands, one
+//                  cycle before `stale_q` could bounce it. The two terms are
+//                  contiguous by construction, so no cycle of the install's
+//                  window is uncovered.
+//
+// Everything else — PORT_BUSY, MSHR_FULL, WRITE_BUFFER_FULL — is a resource
+// the controller can re-test every cycle with the verdict it already has, so
+// the attempt WAITS in place rather than bouncing. Observationally the
+// producer cannot tell the two apart (it is held by `cmd_stall` either way);
+// waiting is strictly cheaper, because a bounce costs a fresh three-cycle
+// lookup. `st_stall_q` publishes which resource is being waited on, one bit
+// per §5.3 stall reason, for the counters those reasons name.
+//
+// ---------------------------------------------------------------------
+// THE LOOKUP PIPELINE, AND WHY ONE COMMAND IS IN FLIGHT
+//
+// Writing N for the cycle the client slot is presented and accepted:
+//
+//   N     LOOKUP. `tg_cmd_*` and the pin file's MISS query are presented, both
+//         from the slot. `busy_q` sets.
+//   N+1   (in flight — the tag array is comparing.)
+//   N+2   VERDICT. `tg_lu_*` and `lu_pinned_q` publish together, by
+//         construction: `l1_pin_file`'s query ports were built to land on
+//         `l1_tag_array`'s schedule precisely so the LINE_PINNED conjunction
+//         ("valid AND different tag AND pinned") meets on ONE cycle. The
+//         disposition — and the store fork — are computed here and REGISTERED
+//         into the act rank.
+//   N+3.. ACT. The disposition drives one of: an MSHR allocate (which retires
+//         the attempt on the spot), a bounce, or a request for the ARRAY
+//         COMMAND RANK. Re-evaluated every cycle until its resource is won.
+//   N+4.. PRESENTATION. A rank loaded at N+3 stands on the array's pins at
+//         N+4 and is granted there if the array accepts; a refused
+//         presentation holds and re-presents.
+//
+// ONE COMMAND AT A TIME. `cmd_stall = busy_q || tg_cmd_stall`, so the next
+// command is not presented until this one resolves. The reason is the slot:
+// the rank's load reads the producer's wide fields, and a bounce can still
+// happen after that load is committed, so the slot must stay presentable
+// until the array grant retires it (see MEMORYLESS above). The cost is a
+// client acceptance cadence of 6 cycles for a port-consuming command against
+// the port's own 4-cycle regrant — one of the registered divergences below.
+//
+// ---------------------------------------------------------------------
+// THE FILL SEQUENCE (§5.3.1's RTL note, §5.3.3's deferral, §5.3.4's receipt)
+//
+// One fill at a time, driven by a five-state FSM. Writing B for the cycle the
+// line's LAST beat is accepted on the bus (the accounting `l1_fill_skid`'s
+// entry uses), and G for the install's grant:
+//
+//   F_IDLE    The skid head is a line's FIRST beat (`head_beat_q == 0`) — the
+//             earliest moment the line is identifiable, which at four beats is
+//             cycle B, three cycles before the receipt. `erd_req` is presented
+//             for `head_idx_q` and the index is captured.
+//   F_DESC    B+1. `erd_line_addr_q` is the line's address; the set and tag it
+//             splits into are captured (26 flops, the only fill state that is
+//             not one bit).
+//   F_PIN     B+2 onward. The FILL-DEFER query (§5.3.3) is presented every
+//             cycle; its verdict lands two cycles later, at B+4, on the same
+//             schedule as a tag verdict. A pinned set PARKS the fill at the
+//             skid head — §5.3.4's accepted head-of-line coupling — and the
+//             query re-runs until the pin clears. The receipt
+//             (`fill_ready_q[idx]`, set at B+3) is ANDed in here, so the grant
+//             cannot outrun the beats: the install pops one beat per compose
+//             cycle and must not underrun.
+//   (rank)    B+4 — the install wins the rank's load the cycle its verdict
+//             lands. The FSM advances on the LOAD, not the grant: a
+//             presentation in the rank is committed and must not be
+//             re-requested.
+//   (grant)   B+5 — the presentation is granted the following cycle. The CHAIN
+//             PIN is set one cycle after that, off the registered grant, which
+//             is still far ahead of any competing fill's decision (the FSM
+//             installs one line at a time).
+//   F_INSTALL The array writes the four quarters at G+3..G+6 = B+8..B+11 and
+//             publishes its completion pulse at G+BEATS+3 = B+12. `erd_req` is
+//             re-presented EVERY cycle here, which is what keeps `erd_meta_q`
+//             live for the drain replay without ever copying 1,299 bits into
+//             this module.
+//   (complete) B+12. The TAG INSTALL is presented on this cycle and not
+//             before: §5.3's install-before-drain rule — the tag flips to HIT
+//             only after the install completes, so a partially installed line
+//             is never gatherable. The primary's GATHER replay wins the rank
+//             on this same cycle and is granted at B+13 — ONE CYCLE INSIDE the
+//             array's any-writer window rather than exactly on its edge, since
+//             that window opens at writer-G+BEATS+3 = B+12. The rank's cycle
+//             therefore lands entirely inside existing slack here: the
+//             install-before-drain ordering gains a cycle of margin rather
+//             than losing one.
+//   F_PDRAIN  Only reached if that load was refused; it re-requests.
+//
+// WHY THE PIN IS SET AT THE GRANT AND NOT AT THE INSTALL'S COMPLETION.
+// §5.3.1 makes the pin load-bearing for DATA CORRECTNESS: between an install
+// and the drain that reads it, a competing fill for another line in the same
+// set could evict the only copy of the fetched data. Two things close that
+// window here, and the pin is the second: the FSM installs ONE line at a time,
+// so no competing fill can even be requested until this one's drain is
+// granted, and the pin is committed long before that. A client MISS that
+// queried the pin before the grant is covered independently — its allocation
+// is harmless, and the install it eventually earns runs this same F_PIN
+// deferral.
+//
+// ---------------------------------------------------------------------
+// THE DRAINS, AND WHY AN ENTRY IS RELEASED AT ITS DRAIN'S GRANT
+//
+// §5.3.1 (RTL note): every entry — the primary included — is released at ITS
+// OWN DRAIN, because its metadata is what the drain replays with. The metadata
+// is consumed by the array AT THE GRANT (the operand record is latched there),
+// so the release is presented one cycle after the grant rather than after the
+// seven-cycle beat run. That is a controller-owned choice with a measurable
+// consequence, so it is stated rather than buried: it makes a chain drain at
+// ONE MEMBER PER BEATS CYCLES, matching the timing model's cadence, where
+// releasing at completion would cost five extra cycles per member.
+//
+// It is safe because a GATHER's array read happens at its grant edge and a
+// SCATTER's writes are serialized behind it by the port itself — nothing a
+// drain still needs from the line survives past the grant. The same argument
+// carries the PIN CLEAR, which rides the release. Everything the release needs
+// — the index, the chain's last-member bit and the line address — is captured
+// into the rank at the LOAD, so the release re-reads nothing.
+//
+// THE CANDIDATE IS BLOCKED FOR THREE CYCLES after the rank takes it, because
+// `l1_mshr` keeps offering an entry until its release is visible and the
+// registered array command lets the rank free and reload in consecutive
+// cycles. The three terms and the cycle each covers are at the block itself
+// (search THE CANDIDATE MUST BE BLOCKED FOR THREE CYCLES).
+//
+// THE DRAIN SCREEN IS NOT RE-APPLIED. The sim screens a candidate against the
+// tag array (resident, matching, pinned) and moves to the next on a failure.
+// `l1_mshr`'s header proves that screen cannot fail for a chain head — a
+// secondary heads its chain only after its predecessor's drain, and the chain
+// pin has held the line resident since the install — so re-deriving it here
+// would spend a three-cycle tag lookup per drain to confirm an invariant. The
+// invariant is relied on instead; it is an SVA obligation at settle.
+//
+// ---------------------------------------------------------------------
+// THE PIN SET AND CLEAR CANNOT COLLIDE, AND THE PORT IS WHY
+//
+// `l1_pin_file`'s input contract forbids a set and a clear naming the same set
+// on one cycle, and here they cannot be presented on the same cycle at all —
+// the argument is at the ledger commands themselves (search THE PIN LEDGER
+// COMMANDS).
+//
+// THE CHAIN-GROWTH SUPPRESSION. A pin is cleared by the LAST member of its
+// chain, and "last" is read from state up to two cycles old, so a secondary
+// that joined the chain inside that window would be orphaned behind a cleared
+// pin. The clear is therefore qualified by a chain-growth verdict computed as
+// an INDEX EQUALITY against the entry being released — narrow enough to cover
+// the grant cycle itself as well as the registered window. The three cycle
+// groups it spans, and why firing is never over-broad, are argued at the
+// verdict itself (search THE CHAIN-GROWTH VERDICT IS AN INDEX EQUALITY).
+//
+// ---------------------------------------------------------------------
+// THE WRITE-THROUGH PATH (§5.3.2, and its RTL note)
+//
+// A write-through record is assembled from the ARRAY'S COMPOSE TAP and from
+// nowhere else — no second port operation, no read-back of the line the store
+// just composed. The tap publishes one {line data, byte enables} pair per
+// SCATTER beat at G+4..G+BEATS+3, and this module OR-merges them in place into
+// the transport's registered write slot: `wr_req_data_q` / `wr_req_be_q` ARE
+// the accumulator, so the record exists exactly once in the whole design.
+// `WRITE_BUFFER_FULL` is the transport's combinational `wr_req_stall`, read
+// the cycle the record would be staged — §5.3.2's RTL note verbatim, and not a
+// second occupancy counter.
+//
+// THE RECORD IS MASKED FOR ALL THREE ARMS. §5.3.2's RTL note is what governs:
+// the record is the tap's products, "whether or not the array write was
+// suppressed". A store hit, a written-around store miss and a store-secondary
+// drain therefore all send exactly the bytes their lanes named. That is
+// correct under write-through for the two resident arms as well — every other
+// byte of the line already equals memory — and it is what makes the store cost
+// one lane<->line grant and no more.
+//
+// ONE WRITE-THROUGH IN FLIGHT. A SCATTER may not even be REQUESTED while the
+// write-record path is busy — nothing accumulating and nothing awaiting the
+// transport. The alternative is a second record buffer, which would let the tap
+// runs of two stores overlap; with one buffer the sustained store cadence is
+// BEATS+6 cycles rather than the port's BEATS (the array command rank's cycle
+// sits inside that figure). It is a registered divergence with a named remedy,
+// taken because one record buffer is the simple hardware and the bus drains a
+// masked line burst every LINE_BEATS+1 cycles anyway.
+//
+// A pleasant consequence: §5.3.2's single-enqueue-port arbitration among
+// {store hit, store write-around, store-secondary drain} needs no logic here.
+// Every enqueue is one SCATTER's tap run, only one SCATTER is in flight, and
+// the port grants one command per cycle — the three can never collide.
+//
+// ---------------------------------------------------------------------
+// PORT ARBITRATION: FILL > DRAIN > HIT, AT THE RANK'S LOAD POINT
+//
+// One priority select per cycle over four requesters, feeding the ARRAY
+// COMMAND RANK. It never preempts: a presentation already in the rank is
+// committed and rides to its grant, and the arbitration only runs on cycles
+// the rank can take a new one (`rank_free` = empty, or being granted). A
+// requester that loses simply re-requests next cycle with the priority
+// re-evaluated. The primary's drain replay sits at the TOP of the drain tier —
+// it is the oldest member of its chain and nothing else on that chain can
+// proceed until it is granted.
+//
+//   1. FILL        the install (§5.3.1 *Port model*)
+//   2. PDRAIN      the primary's GATHER replay
+//   3. SDRAIN      the secondary chain head (GATHER or SCATTER by is_store)
+//   4. HIT         the client command
+//
+// MOVING THE ARBITRATION A CYCLE EARLIER DOES NOT WEAKEN §5.3.1's PRIORITY.
+// The rule is about which operation the shared network serves next, and the
+// rank is a one-deep in-order staging of exactly that decision: at most one
+// operation is ever pending between the decision and the port, and it is the
+// one the priority chose. What the rank forbids is re-deciding — a FILL that
+// becomes ready while a HIT sits in the rank waits for the port rather than
+// displacing it. That costs the fill at most the refused HIT's remaining
+// wait, is bounded by the port's own cadence, and buys the property that
+// nothing is ever loaded into the rank and then abandoned.
+//
+// ---------------------------------------------------------------------
+// THE SIX TIMELINES (BEATS = 4; N = the client slot's presentation cycle,
+// B = the cycle a fetched line's LAST beat is accepted on the bus). These are
+// the numbers every downstream consumer keys off — they are stated ONCE, here.
+//
+//   1. LOAD HIT              lookup N, verdict N+2, rank load N+3, array grant
+//                            N+4, WRITEBACK PRESENTED N+11.
+//   2. LOAD MISS (primary)   accepted N+3 (the allocate), read request stands
+//                            N+4. Install: rank load B+4, GRANT B+5, array
+//                            writes B+8..B+11, INSTALL COMPLETE B+12 (the tag
+//                            installs here), primary GATHER rank-loaded B+12
+//                            and granted B+13, LANES WRITTEN B+20.
+//   3. LOAD MISS (secondary) accepted N+3; drained at its chain turn, granted
+//                            exactly 4 cycles after its predecessor's grant
+//                            (B+17 for the first behind a primary granted at
+//                            B+13), LANES WRITTEN grant+7 = B+24.
+//   4. STORE HIT             rank load N+3, grant N+4, array updated by N+10,
+//                            taps N+8..N+11, WRITE RECORD STAGED N+12.
+//   5. WRITTEN-AROUND STORE  identical to 4, with the array write suppressed:
+//                            the tap is the store's whole effect.
+//   6. CHAINED STORE MISS    accepted N+3 (the secondary allocation); drained
+//                            as a SCATTER at its chain turn — granted 4 cycles
+//                            after its predecessor's grant, array updated by
+//                            grant+6, record staged grant+8, entry released
+//                            grant+1.
+//
+// Sustained rates: one client command per 6 cycles when it consumes the port
+// (per 5 when it only allocates), one store per BEATS+6 = 10 cycles, one chain
+// member per BEATS = 4 cycles, one fill install per line.
+//
+// ---------------------------------------------------------------------
+// REGISTERED DIVERGENCES vs THE TIMING MODEL (the standing small-divergence
+// policy — every one is stated, none absorbed)
+//
+//   D-A  LOAD HIT LATENCY. N -> N+11, where the model applies at N+BEATS =
+//        N+4. Four cycles are control: the tag array's registered verdict (2),
+//        this module's registered disposition (1) and the ARRAY COMMAND RANK
+//        (1). Three more are `l1_data_array`'s own registered +3.
+//   D-B  CLIENT CADENCE. One command per 6 cycles for a port-consuming command
+//        (the model consumes one per cycle; the port's own ceiling is
+//        BEATS = 4). The attempt is retired at the array GRANT rather than at
+//        the rank's load, because a bounce is still possible after the load
+//        and only the client slot can be re-presented. Remedy if it matters: a
+//        second client slot upstream, so a lookup can start while the previous
+//        presentation waits.
+//   D-C  MISS ACCEPTANCE. A miss resolves at N+3 (the allocate) and the read
+//        request stands at N+4, against the model's same-tick allocate. The
+//        rank does not lengthen this path — an allocate never enters it. The
+//        miss->fetch path itself carries no divergence past that point:
+//        `l1_mshr` issues the request off its own allocate.
+//   D-D  STORE CADENCE. One store per BEATS+6 = 10 cycles (the single write
+//        record path above, plus the rank's cycle), against the model's BEATS.
+//   D-E  FILL DELIVERY. Install granted B+5, install complete B+12, primary
+//        GATHER granted B+13, lanes written B+20 — the install-then-replay
+//        shape `l1_data_array`'s entry registered, here with its exact
+//        constants. The model delivers the line in the fill's own port
+//        operation.
+//   D-F  CHAIN DRAIN. Unchanged at one member per BEATS cycles: the rank adds
+//        a cycle of LATENCY to each drain, not a cycle of PERIOD, because the
+//        candidate's promotion (3 cycles behind a grant) and the port's regrant
+//        (4 cycles) still gate the successor, and the rank's load overlaps
+//        both.
+//   D-G  EVERY INSTALL PINS. §5.3.1's narrowed rule; the sim still pins only a
+//        CHAINED fill (`complete_fill`: `pinned = next_in_chain != INVALID`).
+//        The spec is the contract (rule 1) and the pin is load-bearing for
+//        data correctness in the split install/delivery shape, so the RTL pins
+//        every install and the model is realigned.
+//   D-H  THE SIM'S `fill_installed_set_` is a same-tick wire; here the
+//        equivalent refusal is `l1_tag_array`'s `cmd_stall` for a command
+//        presented on the install cycle, TAG_STALE for one already in flight,
+//        and the same-row fill interlock for one waiting on the port. The
+//        window is wider by the attempt's length.
+//
+// ---------------------------------------------------------------------
+// SPEC-SILENT / FLAGGED, NOT DECIDED HERE
+//
+//   - LAUNCH-BOUNDARY INVALIDATION. The spec defines no cache invalidate
+//     operation and does not say whether L1 contents survive a kernel launch.
+//     `l1_tag_array` clears validity on reset and nowhere else, and this
+//     controller invents no invalidate port.
+//   - KERNEL-COMPLETION IDLE (§5.6.1). `st_idle_q` publishes the CACHE-SIDE
+//     half of the condition — no attempt in flight, no MSHR active, no fill
+//     staged, no drain pending, no write record held. The transport half
+//     ("the write buffer empty and the wrapper idle") has no observable on
+//     `lsu_mem_cluster`'s face, so it is not synthesized here; adding it is an
+//     `lsu_mem_if` port, which is a contract change for that unit.
+//
+// ---------------------------------------------------------------------
+// INPUT CONTRACTS (unguarded — the producer owns them)
+//
+//   - `cmd_valid_q` and its fields are the coalescer's flop outputs, held
+//     unchanged while `cmd_stall` is high, and low during reset.
+//   - `cmd_line_addr_q` is a LINE address (the byte address shifted right by
+//     $clog2(LINE_BYTES)); per-lane byte offsets index inside that one line
+//     (§5.1's natural-alignment guarantee).
+//   - Every active lane's byte offset addresses a naturally aligned access of
+//     `cmd_size_q`; inactive lanes are don't-care.
+//   - A command is re-presented after a `cmd_done_q` carrying `cmd_retry_q`,
+//     and retired otherwise.
+module lsu_l1 #(
+    // Lanes per warp (spec WARP_SIZE).
+    parameter int unsigned LANES        = 32,
+    // Lanes carried per lane<->line beat; BEATS = LANES / BEAT_LANES.
+    parameter int unsigned BEAT_LANES   = 8,
+    // Direct-mapped sets and the line geometry.
+    parameter int unsigned LINES        = 256,
+    parameter int unsigned LINE_WORDS   = 32,
+    parameter int unsigned WORD_W       = 32,
+    parameter int unsigned ADDR_W       = lsu_pkg::ADDR_W,
+    parameter int unsigned LINE_BYTES   = lsu_pkg::LINE_BYTES,
+    // MSHR entries = the L1's transport read ids (§5.3.4).
+    parameter int unsigned NUM_MSHRS    = lsu_pkg::NUM_MSHRS,
+    parameter int unsigned MEM_ID_W     = lsu_pkg::MEM_ID_W,
+    // Beats a fetched line returns in (§5.6.1).
+    parameter int unsigned LINE_BEATS   = lsu_pkg::LINE_BEATS,
+    // Opaque per-command tag: the gather-buffer / warp identity the writeback
+    // is routed by. Carried through untouched.
+    parameter int unsigned CLIENT_TAG_W = 16
+) (
+    input  logic                                 clk,
+    input  logic                                 rst_n,
+
+    // -----------------------------------------------------------------
+    // Client face — command in (§5.3.3's registered command slot)
+    // -----------------------------------------------------------------
+    // REGISTERED forward (the coalescer's flop outputs). Held unchanged while
+    // `cmd_stall` is high; this module keeps no copy.
+    input  logic                                 cmd_valid_q,
+    input  logic                                 cmd_is_store_q,
+    input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_q,
+    input  logic [1:0]                           cmd_size_q,
+    input  logic                                 cmd_signed_q,
+    input  logic [LANES-1:0]                     cmd_mask_q,
+    input  logic [LANES*$clog2(LINE_WORDS*WORD_W/8)-1:0] cmd_off_q,
+    input  logic [LANES*WORD_W-1:0]              cmd_data_q,
+    input  logic [CLIENT_TAG_W-1:0]              cmd_tag_q,
+
+    // COMBINATIONAL backward (producer = this module, consumer = the
+    // coalescer; asserted = blocking, so the slot must be held).
+    output logic                                 cmd_stall,
+
+    // -----------------------------------------------------------------
+    // Client face — attempt outcome out
+    // -----------------------------------------------------------------
+    // REGISTERED forward, one pulse per resolved attempt. `cmd_retry_q` = the
+    // producer must re-present the same command (LINE_PINNED / TAG_STALE);
+    // otherwise the command is retired.
+    output logic                                 cmd_done_q,
+    output logic                                 cmd_retry_q,
+    output logic [1:0]                           cmd_reason_q,
+
+    // -----------------------------------------------------------------
+    // Client face — gather-buffer writeback qualification
+    // -----------------------------------------------------------------
+    // The extraction's valid, on `l1_data_array`'s own result schedule: its
+    // `out_valid_q` qualified by `out_op_q == GATHER`, both flop outputs. The
+    // data, mask and tag travel from the array to the gather buffers directly
+    // (they never enter this module).
+    output logic                                 gb_valid_q,
+
+    // -----------------------------------------------------------------
+    // l1_tag_array face
+    // -----------------------------------------------------------------
+    output logic                                 tg_cmd_valid,
+    output logic [$clog2(LINES)-1:0]             tg_cmd_set,
+    output logic [ADDR_W-$clog2(LINES)-$clog2(LINE_BYTES)-1:0] tg_cmd_tag,
+    output logic                                 tg_ins_valid,
+    output logic [$clog2(LINES)-1:0]             tg_ins_set,
+    output logic [ADDR_W-$clog2(LINES)-$clog2(LINE_BYTES)-1:0] tg_ins_tag,
+    input  logic                                 tg_lu_valid_q,
+    input  logic                                 tg_lu_hit_q,
+    input  logic                                 tg_lu_line_valid_q,
+    input  logic [ADDR_W-$clog2(LINES)-$clog2(LINE_BYTES)-1:0] tg_lu_rtag_q,
+    input  logic                                 tg_cmd_stall,
+
+    // -----------------------------------------------------------------
+    // l1_pin_file face
+    // -----------------------------------------------------------------
+    output logic                                 pin_set_valid_q,
+    output logic [$clog2(LINES)-1:0]             pin_set_set_q,
+    output logic                                 pin_clr_valid_q,
+    output logic [$clog2(LINES)-1:0]             pin_clr_set_q,
+    output logic                                 pin_lu_q_valid,
+    output logic [$clog2(LINES)-1:0]             pin_lu_q_set,
+    input  logic                                 pin_lu_valid_q,
+    input  logic                                 pin_lu_pinned_q,
+    output logic                                 pin_fl_q_valid,
+    output logic [$clog2(LINES)-1:0]             pin_fl_q_set,
+    input  logic                                 pin_fl_valid_q,
+    input  logic                                 pin_fl_pinned_q,
+
+    // -----------------------------------------------------------------
+    // l1_mshr face
+    // -----------------------------------------------------------------
+    output logic                                 ms_alloc_valid,
+    output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] ms_alloc_line_addr,
+    output logic                                 ms_alloc_is_store,
+    output logic [2+1+LANES+LANES*$clog2(LINE_WORDS*WORD_W/8)
+                  +LANES*WORD_W+CLIENT_TAG_W-1:0] ms_alloc_meta,
+    input  logic                                 ms_alloc_done_q,
+    input  logic [$clog2(NUM_MSHRS)-1:0]         ms_alloc_idx_q,
+    input  logic                                 ms_alloc_secondary_q,
+    output logic                                 ms_rel_valid_q,
+    output logic [$clog2(NUM_MSHRS)-1:0]         ms_rel_idx_q,
+    output logic                                 ms_erd_req_valid,
+    output logic [$clog2(NUM_MSHRS)-1:0]         ms_erd_req_idx,
+    input  logic                                 ms_erd_valid_q,
+    input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0] ms_erd_line_addr_q,
+    input  logic                                 ms_erd_is_store_q,
+    input  logic                                 ms_erd_secondary_q,
+    input  logic                                 ms_erd_chained_q,
+    input  logic [2+1+LANES+LANES*$clog2(LINE_WORDS*WORD_W/8)
+                  +LANES*WORD_W+CLIENT_TAG_W-1:0] ms_erd_meta_q,
+    input  logic                                 ms_drain_valid_q,
+    input  logic [$clog2(NUM_MSHRS)-1:0]         ms_drain_idx_q,
+    input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0] ms_drain_line_addr_q,
+    input  logic                                 ms_drain_is_store_q,
+    input  logic                                 ms_drain_last_q,
+    input  logic [2+1+LANES+LANES*$clog2(LINE_WORDS*WORD_W/8)
+                  +LANES*WORD_W+CLIENT_TAG_W-1:0] ms_drain_meta_q,
+    input  logic [NUM_MSHRS-1:0]                 ms_fill_ready_q,
+    input  logic [NUM_MSHRS-1:0]                 ms_active_q,
+    input  logic                                 ms_alloc_full,
+    // COMBINATIONAL interrogation (the `alloc_full` idiom): the line address
+    // presented on `ms_alloc_line_addr` matches a valid entry, so a miss on it
+    // would MERGE as a secondary rather than start a new chain (§5.3.1). It is
+    // what forks a store miss between chaining and writing around (§5.3); the
+    // fork's answer is REGISTERED with the verdict (see THE FORK IS REGISTERED
+    // HERE), so this wire is read at the verdict cycle and not at the action.
+    input  logic                                 ms_alloc_merge,
+    // COMBINATIONAL companion of `ms_alloc_merge`: WHICH entry that allocate
+    // would link onto. It is what makes the chain-growth verdict below an
+    // index equality instead of a line-address compare.
+    input  logic [$clog2(NUM_MSHRS)-1:0]         ms_alloc_tail_idx,
+
+    // -----------------------------------------------------------------
+    // l1_data_array face
+    // -----------------------------------------------------------------
+    // REGISTERED forward: THE ARRAY COMMAND RANK's flop outputs. Nothing
+    // combinational from the client slot, the MSHR's interrogation outputs or
+    // the fill FSM reaches an array pin — the arbitration and the operand mux
+    // run one cycle earlier, into this rank.
+    output logic                                 ar_valid_q,
+    output logic [1:0]                           ar_op_q,
+    output logic                                 ar_compose_only_q,
+    output logic [1:0]                           ar_size_q,
+    output logic                                 ar_signed_q,
+    output logic [LANES-1:0]                     ar_mask_q,
+    output logic [$clog2(LINES)-1:0]             ar_row_q,
+    output logic [LANES*$clog2(LINE_WORDS*WORD_W/8)-1:0] ar_off_q,
+    output logic [LANES*WORD_W-1:0]              ar_payload_q,
+    output logic [CLIENT_TAG_W-1:0]              ar_tag_q,
+    input  logic                                 ar_out_valid_q,
+    input  logic [1:0]                           ar_out_op_q,
+    input  logic                                 ar_tap_valid_q,
+    input  logic [LINE_WORDS*WORD_W-1:0]         ar_tap_data_q,
+    input  logic [LINE_WORDS*WORD_W/8-1:0]       ar_tap_be_q,
+    input  logic                                 ar_cmd_stall,
+
+    // -----------------------------------------------------------------
+    // l1_fill_skid face (head observation only — the beats themselves go
+    // straight to the array, and the array's `fill_beat_taken` is the pop)
+    // -----------------------------------------------------------------
+    input  logic                                 sk_head_valid_q,
+    input  logic [$clog2(NUM_MSHRS)-1:0]         sk_head_idx_q,
+    input  logic [$clog2(LINE_BEATS)-1:0]        sk_head_beat_q,
+
+    // -----------------------------------------------------------------
+    // lsu_mem_cluster face — response metadata and the write slot
+    // -----------------------------------------------------------------
+    input  logic                                 mem_rd_resp_valid_q,
+    input  logic [MEM_ID_W-1:0]                  mem_rd_resp_id_q,
+    input  logic [ADDR_W-1:0]                    mem_rd_resp_addr_q,
+    output logic                                 mem_rd_resp_pop,
+    output logic                                 mem_wr_req_valid_q,
+    output logic [ADDR_W-1:0]                    mem_wr_req_addr_q,
+    output logic [LINE_WORDS*WORD_W-1:0]         mem_wr_req_data_q,
+    output logic [LINE_WORDS*WORD_W/8-1:0]       mem_wr_req_be_q,
+    input  logic                                 mem_wr_req_stall,
+
+    // -----------------------------------------------------------------
+    // Status out (REGISTERED forward, observability)
+    // -----------------------------------------------------------------
+    // §5.6.1's kernel-completion condition, cache side only (see the header's
+    // FLAGGED section): no attempt in flight, no MSHR active, no fill staged
+    // or installing, no drain pending, no write record held.
+    output logic                                 st_idle_q,
+    // Per-cycle stall attribution for the §5.3 counters:
+    //   [0] PORT_BUSY   [1] MSHR_FULL   [2] WRITE_BUFFER_FULL
+    //   [3] the §5.3 fill/lookup command refusal
+    output logic [3:0]                           st_stall_q
+);
+
+    // ---- geometry -----------------------------------------------------------
+    localparam int unsigned SET_W     = $clog2(LINES);
+    localparam int unsigned OFF_W     = $clog2(LINE_WORDS*WORD_W/8);
+    localparam int unsigned LADR_W    = ADDR_W - $clog2(LINE_BYTES);
+    localparam int unsigned TAG_W     = ADDR_W - SET_W - $clog2(LINE_BYTES);
+    localparam int unsigned IDX_W     = $clog2(NUM_MSHRS);
+    localparam int unsigned BEATS     = LANES / BEAT_LANES;
+    localparam int unsigned LINE_BE_W = LINE_WORDS * WORD_W / 8;
+    localparam int unsigned BOFF_W    = $clog2(LINE_BYTES);
+    localparam int unsigned TAPC_W    = (BEATS > 1) ? $clog2(BEATS) : 1;
+
+    // The last tap of a run, part-selected rather than cast (apostrophe casts
+    // are outside the frontend-intersection subset).
+    localparam int unsigned BEATS_M1 = BEATS - 1;
+    localparam logic [TAPC_W-1:0] TAP_LAST = BEATS_M1[TAPC_W-1:0];
+    localparam logic [TAPC_W-1:0] TAP_ONE  = {{(TAPC_W-1){1'b0}}, 1'b1};
+
+    // The opaque MSHR request record. The layout is THIS module's — §5.3.1's
+    // *Simulator note* names the same set of fields and `l1_mshr` stores them
+    // untouched. Offsets ascend from bit 0.
+    localparam int unsigned M_TAG  = 0;
+    localparam int unsigned M_PAY  = M_TAG  + CLIENT_TAG_W;
+    localparam int unsigned M_OFF  = M_PAY  + LANES*WORD_W;
+    localparam int unsigned M_MASK = M_OFF  + LANES*OFF_W;
+    localparam int unsigned M_SGN  = M_MASK + LANES;
+    localparam int unsigned M_SIZE = M_SGN  + 1;
+    localparam int unsigned META_W = M_SIZE + 2;
+
+    // `l1_data_array`'s operation encoding, restated (it is a localparam
+    // there, and the package layer is a forest — a third home for a 2-bit
+    // encoding would be a third thing to keep in sync, so this is the one
+    // restatement and it names its source).
+    localparam logic [1:0] OP_GATHER  = 2'd0;
+    localparam logic [1:0] OP_SCATTER = 2'd1;
+    localparam logic [1:0] OP_FILL    = 2'd2;
+
+    // Attempt outcomes on the client response channel.
+    localparam logic [1:0] RSN_OK     = 2'd0;
+    localparam logic [1:0] RSN_PINNED = 2'd1;
+    localparam logic [1:0] RSN_STALE  = 2'd2;
+
+    // Elaboration guards. Static-assert idiom (as in the sibling units): an
+    // instance of a module that does not exist, so a violated guard fails
+    // elaboration under the assertion's NAME and costs nothing when it holds.
+    localparam int BAD_LINES      = ((1 << SET_W) != LINES) ? 1 : 0;
+    localparam int BAD_BEAT_LANES = (((LANES % BEAT_LANES) != 0)
+                                     || (BEAT_LANES == 0)) ? 1 : 0;
+    localparam int BAD_LANE_WORDS = (LANES != LINE_WORDS) ? 1 : 0;
+    localparam int BAD_LINE_BYTES = ((LINE_WORDS*WORD_W/8) != LINE_BYTES)
+                                    ? 1 : 0;
+    localparam int BAD_FILL_RUN   = (BEATS != LINE_BEATS) ? 1 : 0;
+    localparam int BAD_MSHR_COUNT = ((1 << IDX_W) != NUM_MSHRS) ? 1 : 0;
+    localparam int BAD_ID_WIDTH   = (MEM_ID_W < IDX_W + 1) ? 1 : 0;
+    generate
+    if (BAD_LINES != 0) begin : g_lines_guard
+        lsu_l1_lines_must_be_a_power_of_two u_static_assert ();
+    end
+    if (BAD_BEAT_LANES != 0) begin : g_beat_lanes_guard
+        lsu_l1_beat_lanes_must_divide_the_lane_count u_static_assert ();
+    end
+    if (BAD_LANE_WORDS != 0) begin : g_lane_words_guard
+        lsu_l1_lane_count_must_equal_the_line_word_count u_static_assert ();
+    end
+    if (BAD_LINE_BYTES != 0) begin : g_line_bytes_guard
+        lsu_l1_line_geometry_must_agree_with_the_line_byte_count u_static_assert ();
+    end
+    if (BAD_FILL_RUN != 0) begin : g_fill_run_guard
+        lsu_l1_install_beat_run_must_equal_the_transport_line_beats u_static_assert ();
+    end
+    if (BAD_MSHR_COUNT != 0) begin : g_mshr_count_guard
+        lsu_l1_mshr_count_must_be_a_power_of_two u_static_assert ();
+    end
+    if (BAD_ID_WIDTH != 0) begin : g_id_width_guard
+        lsu_l1_transport_id_must_be_wider_than_the_mshr_index u_static_assert ();
+    end
+    endgenerate
+
+    // ---- the client slot, as pure slices ------------------------------------
+    // Nothing here is stored. These are the producer's flop outputs, split the
+    // way each sub-unit wants them (the split is the controller's job — every
+    // sibling takes a set index, a tag or a line address, never an address).
+    logic [SET_W-1:0]  cmd_set;
+    logic [TAG_W-1:0]  cmd_tag_field;
+    logic [META_W-1:0] cmd_meta;
+
+    assign cmd_set       = cmd_line_addr_q[SET_W-1:0];
+    assign cmd_tag_field = cmd_line_addr_q[LADR_W-1:SET_W];
+    assign cmd_meta      = {cmd_size_q, cmd_signed_q, cmd_mask_q, cmd_off_q,
+                            cmd_data_q, cmd_tag_q};
+
+    // ---- the attempt rank ---------------------------------------------------
+    // Four bits of disposition and one staleness flag. This is the ONLY state
+    // an in-flight client command has here (see MEMORYLESS in the header).
+    localparam logic [1:0] A_GATHER = 2'd0;   // load hit
+    localparam logic [1:0] A_SCATTER= 2'd1;   // store hit
+    localparam logic [1:0] A_STMISS = 2'd2;   // store miss: fork at present
+    localparam logic [1:0] A_LDMISS = 2'd3;   // load miss: allocate
+
+    logic       busy_q;
+    logic       act_valid_q;
+    logic [1:0] act_kind_q;
+    logic       act_merge_q;
+    logic       stale_q;
+
+    // ---- the ARRAY COMMAND RANK ---------------------------------------------
+    // The one registered rank between every requester and `l1_data_array`'s
+    // command port. `ar_src_q` names who owns the presentation, so the grant's
+    // side effects (the client retire, the MSHR release, the pin set/clear, the
+    // write-path arm) fire off the GRANT and not off the load; `ar_rel_idx_q` /
+    // `ar_last_q` / `ar_line_q` are the drain bookkeeping the load captured, and
+    // `ar_grew_q` is the chain-growth shadow extended across the rank's wait.
+    localparam logic [1:0] SRC_FILL   = 2'd0;
+    localparam logic [1:0] SRC_PDRAIN = 2'd1;
+    localparam logic [1:0] SRC_SDRAIN = 2'd2;
+    localparam logic [1:0] SRC_HIT    = 2'd3;
+
+    logic [1:0]        ar_src_q;
+    logic [IDX_W-1:0]  ar_rel_idx_q;
+    logic              ar_last_q;
+    logic [LADR_W-1:0] ar_line_q;
+    logic              ar_grew_q;
+    logic              ar_src_drain;
+
+    logic lu_accept;
+    assign tg_cmd_valid   = cmd_valid_q && !busy_q;
+    assign tg_cmd_set     = cmd_set;
+    assign tg_cmd_tag     = cmd_tag_field;
+    assign lu_accept      = tg_cmd_valid && !tg_cmd_stall;
+    assign pin_lu_q_valid = lu_accept;
+    assign pin_lu_q_set   = cmd_set;
+    assign cmd_stall      = busy_q || tg_cmd_stall;
+
+    // ---- the verdict cycle (N+2) --------------------------------------------
+    // The LINE_PINNED conjunction meets here: `tg_lu_line_valid_q` and
+    // `tg_lu_hit_q` from the tag array, `pin_lu_pinned_q` from the ledger, both
+    // published for the same presentation cycle by construction. The store
+    // fork is sampled here too, for the pin gate AND for the action — it is
+    // registered into `act_merge_q`, whose safety argument is at that register.
+    logic verdict_now;
+    logic dz_miss;
+    logic dz_pin_block;
+    logic dz_stale;
+    logic [1:0] dz_kind;
+
+    // The two verdicts are ANDed rather than one being taken on trust: they
+    // are aligned BY CONSTRUCTION (`l1_pin_file`'s ports were built on
+    // `l1_tag_array`'s N+2 schedule), and the conjunction is what makes a
+    // misalignment park the attempt instead of resolving it against a pin bit
+    // that belongs to another cycle.
+    assign verdict_now  = busy_q && tg_lu_valid_q && pin_lu_valid_q;
+    assign dz_miss      = !tg_lu_hit_q;
+    // A written-around store miss reaches neither gate (§5.3.1); a chaining
+    // store miss and every load miss reach both.
+    assign dz_pin_block = dz_miss && tg_lu_line_valid_q && pin_lu_pinned_q
+                          && (!cmd_is_store_q || ms_alloc_merge);
+    assign dz_stale     = stale_q;
+
+    always_comb begin
+        if (!dz_miss) begin
+            dz_kind = cmd_is_store_q ? A_SCATTER : A_GATHER;
+        end else begin
+            dz_kind = cmd_is_store_q ? A_STMISS : A_LDMISS;
+        end
+    end
+
+    // ---- the fill FSM -------------------------------------------------------
+    typedef enum logic [2:0] {
+        F_IDLE,
+        F_DESC,
+        F_PIN,
+        F_INSTALL,
+        F_PDRAIN
+    } fill_state_e;
+
+    fill_state_e       fill_q;
+    logic [IDX_W-1:0]  fill_idx_q;
+    logic [SET_W-1:0]  fill_set_q;
+    logic [TAG_W-1:0]  fill_tag_q;
+    logic [1:0]        fill_warm_q;      // pin-query warm-up (2 cycles)
+    logic              fill_head_start;
+    logic              fill_defer_ok;
+    logic              install_done;
+
+    assign fill_head_start = sk_head_valid_q && (sk_head_beat_q == '0);
+    // The verdict applies only after two full query cycles at this set; the
+    // query is re-presented every cycle in F_PIN, so a parked fill re-tests the
+    // ledger continuously and moves the cycle the pin clears.
+    assign fill_defer_ok   = (fill_q == F_PIN) && fill_warm_q[1]
+                             && pin_fl_valid_q && !pin_fl_pinned_q
+                             && ms_fill_ready_q[fill_idx_q];
+    assign install_done    = ar_out_valid_q && (ar_out_op_q == OP_FILL)
+                             && (fill_q == F_INSTALL);
+
+    assign pin_fl_q_valid = (fill_q == F_PIN);
+    assign pin_fl_q_set   = fill_set_q;
+
+    // The entry-read port belongs to the fill FSM alone: F_IDLE reads the
+    // skid head's line address once, and F_INSTALL / F_PDRAIN re-read the same
+    // entry every cycle so `ms_erd_meta_q` is live for the drain replay
+    // without this module ever holding 1,299 bits.
+    assign ms_erd_req_valid = (fill_head_start && (fill_q == F_IDLE))
+                              || (fill_q == F_INSTALL) || (fill_q == F_PDRAIN);
+    assign ms_erd_req_idx   = (fill_q == F_IDLE) ? sk_head_idx_q : fill_idx_q;
+
+    // ---- the secondary-drain candidate and its suppression ------------------
+    logic             rel_prev_valid_q;
+    logic [IDX_W-1:0] rel_prev_idx_q;
+    logic             sdrain_ok;
+
+    // THE CANDIDATE MUST BE BLOCKED FOR THREE CYCLES AFTER THE RANK TAKES IT,
+    // and each of the three terms covers one of them. The file keeps offering
+    // an entry until its release is visible, and with the array command
+    // registered the rank can free and reload in consecutive cycles, so a gap
+    // anywhere here would drain the same entry twice:
+    //   1. the rank HOLDS the drain (its load .. its grant) — the entry is
+    //      spoken for but nothing has been released yet;
+    //   2. the release is PRESENTED (grant+1) — the file still shows it valid
+    //      to a same-cycle scan;
+    //   3. the release has COMMITTED but the candidate rank, which lags the
+    //      file by one cycle, still carries the pre-release answer (grant+2).
+    // From grant+3 the offer names the promoted successor.
+    assign sdrain_ok = ms_drain_valid_q
+                       && !(ar_valid_q && ar_src_drain
+                            && (ms_drain_idx_q == ar_rel_idx_q))
+                       && !(ms_rel_valid_q   && (ms_drain_idx_q == ms_rel_idx_q))
+                       && !(rel_prev_valid_q && (ms_drain_idx_q == rel_prev_idx_q));
+
+    // ---- the write-through record path --------------------------------------
+    logic              wthru_busy_q;
+    logic [LADR_W-1:0] wthru_addr_q;
+    logic [TAPC_W-1:0] tap_cnt_q;
+    logic              wthru_free;
+    logic              wr_accept;
+
+    assign wthru_free = !wthru_busy_q;
+    assign wr_accept  = mem_wr_req_valid_q && !mem_wr_req_stall;
+
+    // ---- port requests, resolved at the RANK'S LOAD POINT -------------------
+    // EVERY TERM IS A FUNCTION OF FLOPS ALONE. None reads `ar_cmd_stall` and
+    // none reaches through a sibling's combinational output: the store fork
+    // rides `act_merge_q` (registered at the verdict, see THE FORK IS
+    // REGISTERED) rather than the MSHR's live comparator bank, and the drain
+    // terms read only the file's registered candidate. That is what keeps the
+    // load's select tree three levels deep instead of eight.
+    logic act_needs_port;
+    logic act_store_port;
+    logic fill_row_conflict;
+    logic req_fill;
+    logic req_pdrain;
+    logic req_sdrain;
+    logic req_hit;
+
+    assign act_store_port = act_valid_q
+                            && ((act_kind_q == A_SCATTER)
+                                || ((act_kind_q == A_STMISS) && !act_merge_q));
+    assign act_needs_port = act_valid_q
+                            && ((act_kind_q == A_GATHER) || act_store_port);
+
+    // THE SAME-ROW FILL INTERLOCK. A fill that is installing into this
+    // command's set will replace the line the command's verdict described, and
+    // the array's turnaround rule releases a same-row reader on exactly the
+    // install's completion cycle — so without this term a HIT could be granted
+    // the moment the eviction lands and extract the wrong line. The attempt
+    // waits here and is then bounced by `stale_q`, which the same install sets
+    // one cycle later: the two terms are contiguous, so no cycle is uncovered.
+    // Compose-only scatters are blocked too, though they write nothing, because
+    // one uniform rule is worth more than a residency-dependent one.
+    assign fill_row_conflict = (fill_q == F_INSTALL) && (fill_set_q == cmd_set);
+
+    assign req_fill   = fill_defer_ok;
+    // The replay's operand record is `ms_erd_meta_q`, kept live by the
+    // per-cycle entry read above; the qualifier is what makes that a stated
+    // dependence rather than a schedule the reader has to re-derive.
+    assign req_pdrain = ms_erd_valid_q
+                        && (((fill_q == F_INSTALL) && install_done)
+                            || (fill_q == F_PDRAIN));
+    assign req_sdrain = sdrain_ok
+                        && (!ms_drain_is_store_q || wthru_free);
+    assign req_hit    = act_needs_port && !stale_q && !fill_row_conflict
+                        && (!act_store_port || wthru_free);
+
+    // ---- the rank's load rule ------------------------------------------------
+    // The rank is reloadable on any cycle it is empty OR is being granted, so a
+    // stream of operations still turns over at the port's own cadence; a
+    // refused presentation simply holds. This is the ONE place `ar_cmd_stall`
+    // is read, and it terminates in the rank's load enable rather than in an
+    // operand path.
+    logic rank_free;
+    logic ld_fill;
+    logic ld_pdrain;
+    logic ld_sdrain;
+    logic ld_hit;
+    logic ld_any;
+
+    assign rank_free  = !ar_valid_q || !ar_cmd_stall;
+    assign ld_fill    = rank_free && req_fill;
+    assign ld_pdrain  = rank_free && !req_fill && req_pdrain;
+    assign ld_sdrain  = rank_free && !req_fill && !req_pdrain && req_sdrain;
+    assign ld_hit     = rank_free && !req_fill && !req_pdrain && !req_sdrain
+                        && req_hit;
+    assign ld_any     = ld_fill || ld_pdrain || ld_sdrain || ld_hit;
+
+    // ---- the rank's data, muxed from registered sources ---------------------
+    // The mux runs ONCE, into the rank, and the array sees only the rank's
+    // flops. A HIT's operands come from the client slot, a secondary drain's
+    // from `ms_drain_meta_q`, the primary's replay from `ms_erd_meta_q`, and a
+    // FILL needs none of them — its data comes off the skid, so its operand
+    // fields are driven to zero rather than to a don't-care.
+    logic [META_W-1:0] drain_meta_sel;
+
+    always_comb begin
+        drain_meta_sel = '0;
+        if (ld_pdrain) begin
+            drain_meta_sel = ms_erd_meta_q;
+        end else if (ld_sdrain) begin
+            drain_meta_sel = ms_drain_meta_q;
+        end
+    end
+
+    logic [1:0]              ld_op;
+    logic                    ld_compose_only;
+    logic [1:0]              ld_size;
+    logic                    ld_signed;
+    logic [LANES-1:0]        ld_mask;
+    logic [SET_W-1:0]        ld_row;
+    logic [LANES*OFF_W-1:0]  ld_off;
+    logic [LANES*WORD_W-1:0] ld_payload;
+    logic [CLIENT_TAG_W-1:0] ld_tag;
+    logic [1:0]              ld_src;
+    logic [IDX_W-1:0]        ld_rel_idx;
+    logic                    ld_last;
+    logic [LADR_W-1:0]       ld_line;
+
+    always_comb begin
+        ld_op           = OP_GATHER;
+        ld_compose_only = 1'b0;
+        ld_size         = 2'd0;
+        ld_signed       = 1'b0;
+        ld_mask         = '0;
+        ld_row          = '0;
+        ld_off          = '0;
+        ld_payload      = '0;
+        ld_tag          = '0;
+        ld_src          = SRC_HIT;
+        ld_rel_idx      = '0;
+        ld_last         = 1'b0;
+        ld_line         = '0;
+        if (ld_fill) begin
+            ld_op   = OP_FILL;
+            ld_row  = fill_set_q;
+            ld_src  = SRC_FILL;
+            ld_line = {fill_tag_q, fill_set_q};
+        end else if (ld_pdrain || ld_sdrain) begin
+            // A chain primary is always a load (§5.3), so the replay is a
+            // GATHER; a secondary is whichever its allocation recorded.
+            ld_op      = (ld_sdrain && ms_drain_is_store_q) ? OP_SCATTER
+                                                            : OP_GATHER;
+            ld_line    = ld_pdrain ? ms_erd_line_addr_q : ms_drain_line_addr_q;
+            ld_row     = ld_line[SET_W-1:0];
+            ld_size    = drain_meta_sel[M_SIZE +: 2];
+            ld_signed  = drain_meta_sel[M_SGN];
+            ld_mask    = drain_meta_sel[M_MASK +: LANES];
+            ld_off     = drain_meta_sel[M_OFF  +: LANES*OFF_W];
+            ld_payload = drain_meta_sel[M_PAY  +: LANES*WORD_W];
+            ld_tag     = drain_meta_sel[M_TAG  +: CLIENT_TAG_W];
+            ld_src     = ld_pdrain ? SRC_PDRAIN : SRC_SDRAIN;
+            ld_rel_idx = ld_pdrain ? fill_idx_q : ms_drain_idx_q;
+            ld_last    = ld_pdrain ? !ms_erd_chained_q : ms_drain_last_q;
+        end else if (ld_hit) begin
+            ld_op           = cmd_is_store_q ? OP_SCATTER : OP_GATHER;
+            ld_compose_only = (act_kind_q == A_STMISS);
+            ld_row          = cmd_set;
+            ld_size         = cmd_size_q;
+            ld_signed       = cmd_signed_q;
+            ld_mask         = cmd_mask_q;
+            ld_off          = cmd_off_q;
+            ld_payload      = cmd_data_q;
+            ld_tag          = cmd_tag_q;
+            ld_src          = SRC_HIT;
+            ld_line         = cmd_line_addr_q;
+        end
+    end
+
+    // ---- the grant, one cycle later, off the rank's own flops ---------------
+    logic ar_grant;
+    logic grant_fill;
+    logic grant_hit;
+    logic grant_drain;
+    logic grant_scatter;
+
+    assign ar_grant      = ar_valid_q && !ar_cmd_stall;
+    assign ar_src_drain  = (ar_src_q == SRC_PDRAIN) || (ar_src_q == SRC_SDRAIN);
+    assign grant_fill    = ar_grant && (ar_src_q == SRC_FILL);
+    assign grant_hit     = ar_grant && (ar_src_q == SRC_HIT);
+    assign grant_drain   = ar_grant && ar_src_drain;
+    assign grant_scatter = ar_grant && (ar_op_q == OP_SCATTER);
+
+    // ---- the MSHR allocate --------------------------------------------------
+    // Presented from the act rank; `ms_alloc_full` is interrogated the same
+    // cycle (§5.3.1's `MSHR_FULL` as a one-cycle stall, not a round trip). A
+    // written-around store miss never reaches here.
+    logic act_needs_alloc;
+
+    assign act_needs_alloc = act_valid_q && !stale_q
+                             && ((act_kind_q == A_LDMISS)
+                                 || ((act_kind_q == A_STMISS) && act_merge_q));
+
+    assign ms_alloc_valid     = act_needs_alloc && !ms_alloc_full;
+    assign ms_alloc_line_addr = cmd_line_addr_q;
+    assign ms_alloc_is_store  = cmd_is_store_q;
+    assign ms_alloc_meta      = cmd_meta;
+
+    // ---- the drain release and the pin clear --------------------------------
+    // An entry is released one cycle after ITS drain's GRANT (the array latched
+    // its operand record there), and the pin rides the release when the drained
+    // entry is its chain's last — suppressed inside the chain-growth shadow.
+    // Everything the release needs was captured into the rank at the load, so
+    // none of it re-reads the MSHR here.
+    // THE CHAIN-GROWTH VERDICT IS AN INDEX EQUALITY, NOT A LINE COMPARE.
+    // The question is "did the chain I am about to close gain a member?", and
+    // a merging allocate always links onto the chain's TAIL — which, when the
+    // drain in the rank is its chain's last member, IS the entry that drain is
+    // about to release. So the verdict is `alloc_tail_idx == ar_rel_idx_q`,
+    // IDX_W bits of equality between two registered indices, and the whole
+    // wide cone it replaces — the operand mux's `ld_line`, the priority
+    // selects that steer it, and two LADR_W comparators — leaves the path.
+    //
+    // THREE TERMS, COVERING THREE CYCLE GROUPS, ALL AGAINST `ar_rel_idx_q`:
+    //   NOW      the allocate presented THIS cycle. At the drain's grant this
+    //            is Finding A's same-cycle case; while the rank waits it is
+    //            the live watch.
+    //   PREV     the allocate presented one cycle ago.
+    //   PREV2    two cycles ago.
+    // The last two exist because `ar_last_q` — `erd_chained_q` for a primary,
+    // `drain_last_q` for a secondary — resolves against file state at the
+    // start of the cycle BEFORE the rank's load, so allocates presented at the
+    // load and the cycle before it are invisible to it. Evaluating them one
+    // cycle later, against the now-registered `ar_rel_idx_q`, is what keeps
+    // `ld_rel_idx` and the priority select out of the cone entirely.
+    //
+    // FIRING IS ALWAYS CORRECT AND NEVER OVER-BROAD. The equality names one
+    // entry, so a growth on another chain cannot fire it; and if this chain
+    // did gain a member, the new member is now its tail and clears the pin at
+    // its own drain, so a suppressed clear is never a leaked pin.
+    logic                 alloc_link_now;
+    logic [1:0]           alloc_link_q;
+    logic [2*IDX_W-1:0]   alloc_tail_q;
+    logic                 chain_grew;
+
+    assign alloc_link_now = ms_alloc_valid && ms_alloc_merge;
+
+    assign chain_grew = ar_valid_q && ar_src_drain
+                        && ((alloc_link_now && (ms_alloc_tail_idx
+                                                == ar_rel_idx_q))
+                            || (alloc_link_q[0]
+                                && (alloc_tail_q[0 +: IDX_W] == ar_rel_idx_q))
+                            || (alloc_link_q[1]
+                                && (alloc_tail_q[IDX_W +: IDX_W]
+                                    == ar_rel_idx_q)));
+
+    // ---- the tag install ----------------------------------------------------
+    // On the install's completion cycle and nowhere else: §5.3's
+    // install-before-drain rule, so a partially installed line is never
+    // gatherable and a command presented on this cycle is refused by the tag
+    // array's own `cmd_stall` and re-presented against the post-fill tags.
+    assign tg_ins_valid = install_done;
+    assign tg_ins_set   = fill_set_q;
+    assign tg_ins_tag   = fill_tag_q;
+
+    // ---- the transport response metadata ------------------------------------
+    // §5.3.4's disjoint head ownership: an id in this cache's range is popped,
+    // one outside it is left for the copy engine. The L1's own completion
+    // signal is the MSHR receipt (§5.3.4 — "a read's completion receipt is its
+    // LAST beat"), so the pop is pure bookkeeping and takes the head as soon as
+    // it appears, which keeps the shared queue drained without precluding the
+    // skip discipline.
+    logic resp_mine;
+    assign resp_mine       = mem_rd_resp_valid_q
+                             && (mem_rd_resp_id_q[MEM_ID_W-1:IDX_W] == '0);
+    assign mem_rd_resp_pop = resp_mine;
+
+    // =====================================================================
+    // Sequential state
+    // =====================================================================
+
+    // ---- the client attempt -------------------------------------------------
+    logic attempt_retire;
+    logic attempt_bounce;
+
+    // The attempt is RETIRED at the array grant, not at the rank's load: the
+    // rank's operation is committed but the command may still have to be
+    // bounced, and only the client slot can be re-presented. `stale_q` cannot
+    // fire on a rank-held HIT — the same-row fill interlock refuses the LOAD
+    // while an install to that row is pending, and a fill for that row cannot
+    // be granted afterwards because the rank is holding the port request — so
+    // the bounce needs no rank-abort arm.
+    assign attempt_bounce = act_valid_q && stale_q;
+    assign attempt_retire = grant_hit || ms_alloc_valid;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            busy_q      <= 1'b0;
+            act_valid_q <= 1'b0;
+            stale_q     <= 1'b0;
+            cmd_done_q  <= 1'b0;
+            cmd_retry_q <= 1'b0;
+        end else begin
+            cmd_done_q  <= 1'b0;
+            cmd_retry_q <= 1'b0;
+
+            if (lu_accept) begin
+                busy_q  <= 1'b1;
+                stale_q <= 1'b0;
+            end
+
+            // An install into this command's set invalidates the verdict for
+            // the whole attempt window (see TAG_STALE in the header).
+            if (busy_q && tg_ins_valid && (tg_ins_set == cmd_set)) begin
+                stale_q <= 1'b1;
+            end
+
+            if (verdict_now) begin
+                if (dz_stale || dz_pin_block) begin
+                    busy_q      <= 1'b0;
+                    act_valid_q <= 1'b0;
+                    cmd_done_q  <= 1'b1;
+                    cmd_retry_q <= 1'b1;
+                end else begin
+                    act_valid_q <= 1'b1;
+                end
+            end else if (attempt_bounce) begin
+                busy_q      <= 1'b0;
+                act_valid_q <= 1'b0;
+                cmd_done_q  <= 1'b1;
+                cmd_retry_q <= 1'b1;
+            end else begin
+                // The disposition is consumed by the rank's load; the command
+                // itself stays in flight until that presentation is granted.
+                if (ld_hit) begin
+                    act_valid_q <= 1'b0;
+                end
+                if (attempt_retire) begin
+                    busy_q      <= 1'b0;
+                    act_valid_q <= 1'b0;
+                    cmd_done_q  <= 1'b1;
+                    cmd_retry_q <= 1'b0;
+                end
+            end
+        end
+    end
+
+    // no-reset: the disposition and the response reason are read only while
+    // act_valid_q / cmd_done_q (both reset) are set. THE FORK IS REGISTERED
+    // HERE, with the verdict: `act_merge_q` takes the MSHR's same-line answer
+    // at the verdict cycle and the act uses it thereafter, which lifts the
+    // file's comparator bank out of the rank's load cone. It is safe because
+    // the answer cannot go stale in the unsafe direction — a same-line
+    // allocation would need a second client command, and only one is ever in
+    // flight, so `merge` can only fall 1 -> 0; and it falls only when the chain
+    // drains, which happens strictly after the install whose tag write sets
+    // `stale_q` and bounces the attempt before it can allocate.
+    always_ff @(posedge clk) begin
+        if (verdict_now) begin
+            act_kind_q  <= dz_kind;
+            act_merge_q <= ms_alloc_merge;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (verdict_now && (dz_stale || dz_pin_block)) begin
+            cmd_reason_q <= dz_stale ? RSN_STALE : RSN_PINNED;
+        end else if (attempt_bounce) begin
+            cmd_reason_q <= RSN_STALE;
+        end else if (attempt_retire) begin
+            cmd_reason_q <= RSN_OK;
+        end
+    end
+
+    // ---- the fill FSM -------------------------------------------------------
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fill_q      <= F_IDLE;
+            fill_warm_q <= 2'b00;
+        end else begin
+            fill_warm_q <= {fill_warm_q[0], (fill_q == F_PIN)};
+            case (fill_q)
+                F_IDLE: begin
+                    if (fill_head_start) begin
+                        fill_q <= F_DESC;
+                    end
+                end
+                F_DESC: begin
+                    if (ms_erd_valid_q) begin
+                        fill_q      <= F_PIN;
+                        fill_warm_q <= 2'b00;
+                    end
+                end
+                // The FSM advances on the rank's LOAD, not on the array grant:
+                // once a presentation is in the rank it is committed and must
+                // not be re-requested, and the rank's own hold is what waits
+                // for the port.
+                F_PIN: begin
+                    if (ld_fill) begin
+                        fill_q <= F_INSTALL;
+                    end
+                end
+                F_INSTALL: begin
+                    if (install_done && !ld_pdrain) begin
+                        fill_q <= F_PDRAIN;
+                    end else if (install_done && ld_pdrain) begin
+                        fill_q <= F_IDLE;
+                    end
+                end
+                F_PDRAIN: begin
+                    if (ld_pdrain) begin
+                        fill_q <= F_IDLE;
+                    end
+                end
+                default: begin
+                    fill_q <= F_IDLE;
+                end
+            endcase
+        end
+    end
+
+    // no-reset: the fill descriptor is read only while fill_q (reset) has left
+    // F_IDLE, and it is loaded in full by the transition out of it.
+    always_ff @(posedge clk) begin
+        if ((fill_q == F_IDLE) && fill_head_start) begin
+            fill_idx_q <= sk_head_idx_q;
+        end
+        if ((fill_q == F_DESC) && ms_erd_valid_q) begin
+            fill_set_q <= ms_erd_line_addr_q[SET_W-1:0];
+            fill_tag_q <= ms_erd_line_addr_q[LADR_W-1:SET_W];
+        end
+    end
+
+    // ---- THE ARRAY COMMAND RANK ---------------------------------------------
+    // Loaded by the arbitration, held while the array refuses, freed by the
+    // grant. This is the boundary every P18 measurement priced: `l1_data_array`
+    // sees flop outputs and nothing else.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ar_valid_q <= 1'b0;
+        end else if (ld_any) begin
+            ar_valid_q <= 1'b1;
+        end else if (ar_grant) begin
+            ar_valid_q <= 1'b0;
+        end
+    end
+
+    // no-reset: every rank field is read only while ar_valid_q (reset) is set,
+    // and each load writes the whole record.
+    always_ff @(posedge clk) begin
+        if (ld_any) begin
+            ar_op_q           <= ld_op;
+            ar_compose_only_q <= ld_compose_only;
+            ar_size_q         <= ld_size;
+            ar_signed_q       <= ld_signed;
+            ar_mask_q         <= ld_mask;
+            ar_row_q          <= ld_row;
+            ar_off_q          <= ld_off;
+            ar_payload_q      <= ld_payload;
+            ar_tag_q          <= ld_tag;
+            ar_src_q          <= ld_src;
+            ar_rel_idx_q      <= ld_rel_idx;
+            ar_last_q         <= ld_last;
+            ar_line_q         <= ld_line;
+        end
+    end
+
+    // The sticky half of the chain-growth verdict: it remembers a `chain_grew`
+    // seen on any cycle the rank was waiting. The clear reads BOTH this and
+    // the live `chain_grew`, so a growth on the grant cycle itself is covered
+    // even though nothing could have registered it (Finding A's case).
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ar_grew_q <= 1'b0;
+        end else if (ld_any) begin
+            ar_grew_q <= 1'b0;
+        end else if (chain_grew) begin
+            ar_grew_q <= 1'b1;
+        end
+    end
+
+    // The two-deep narrow history of merging allocates. It replaces a
+    // LADR_W-wide line copy with IDX_W bits plus a valid, and it is what lets
+    // the load's blind spot be closed a cycle later against a registered
+    // index.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            alloc_link_q <= 2'b00;
+        end else begin
+            alloc_link_q <= {alloc_link_q[0], alloc_link_now};
+        end
+    end
+
+    // no-reset: each history slot is read only while its own alloc_link_q bit
+    // (reset) is set.
+    always_ff @(posedge clk) begin
+        alloc_tail_q <= {alloc_tail_q[0 +: IDX_W], ms_alloc_tail_idx};
+    end
+
+    // ---- THE PIN LEDGER COMMANDS --------------------------------------------
+    // A set is registered off a FILL grant and a clear off a DRAIN grant; the
+    // array's single command port grants at most one per cycle, so the two can
+    // never be presented together (the ledger's same-set input contract is
+    // discharged structurally, not by a comparator). Both key off the RANK's
+    // grant, and both read the bookkeeping the rank captured at its load.
+    //
+    // THE CLEAR IS QUALIFIED ON BOTH CYCLES. `ar_grew_q` carries a growth seen
+    // on any cycle the rank was waiting, and the live `chain_grew` carries one
+    // arriving on the grant cycle itself — which nothing could have registered
+    // in time. That second term is argued UNREACHABLE and kept anyway:
+    //
+    //   A merging allocate needs a client command that MISSES on a line whose
+    //   chain still exists, so its lookup must precede that chain's tag
+    //   install at I. `stale_q` bounces any attempt whose window contains I,
+    //   which leaves exactly one last cycle at which a merging allocate can be
+    //   presented: I itself, where `stale_q` is set at the edge and the act
+    //   still reads it clear. The earliest drain grant for that chain is the
+    //   primary's replay at I+1 — its rank load is at I and its presentation
+    //   the cycle after — so an allocate and a drain grant for ONE chain are
+    //   always at least a cycle apart, and the only reachable overlap is the
+    //   allocate at I with the replay's LOAD at I, which the registered terms
+    //   cover.
+    //
+    // The term costs one IDX_W equality off two registers, and it makes the
+    // clear's guarantee independent of that argument — which is worth having
+    // for a bit whose failure mode is the data loss the pin exists to prevent.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            pin_set_valid_q <= 1'b0;
+            pin_clr_valid_q <= 1'b0;
+        end else begin
+            pin_set_valid_q <= grant_fill;
+            pin_clr_valid_q <= grant_drain && ar_last_q
+                               && !ar_grew_q && !chain_grew;
+        end
+    end
+
+    // no-reset: each set index is read only while its own valid (reset) is set.
+    always_ff @(posedge clk) begin
+        if (grant_fill) begin
+            pin_set_set_q <= ar_row_q;
+        end
+        if (grant_drain) begin
+            pin_clr_set_q <= ar_line_q[SET_W-1:0];
+        end
+    end
+
+    // ---- the MSHR release and the candidate-lag suppression -----------------
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ms_rel_valid_q   <= 1'b0;
+            rel_prev_valid_q <= 1'b0;
+        end else begin
+            ms_rel_valid_q   <= grant_drain;
+            rel_prev_valid_q <= ms_rel_valid_q;
+        end
+    end
+
+    // no-reset: each index is read only while its own valid (reset) is set.
+    always_ff @(posedge clk) begin
+        if (grant_drain) begin
+            ms_rel_idx_q <= ar_rel_idx_q;
+        end
+        if (ms_rel_valid_q) begin
+            rel_prev_idx_q <= ms_rel_idx_q;
+        end
+    end
+
+    // ---- the write-through record ------------------------------------------
+    // The transport's registered write slot IS the accumulator: the tap's
+    // BEATS beats are merged in place under their own byte enables (a later
+    // beat's byte REPLACES an earlier one's — see the merge below) and the slot
+    // goes valid on the last one. One record exists in the whole design
+    // (§5.3.2's RTL note).
+    // THE WRITE PATH IS RESERVED AT THE RANK'S LOAD, NOT AT THE GRANT. The two
+    // are different cycles now, and `wthru_free` is tested at the load — so a
+    // reservation taken at the grant would leave the cycle in between open, a
+    // second SCATTER would be loaded into the freed rank, and its grant would
+    // reset the tap counter in the middle of the first store's tap run: the
+    // first record would lose beats and the second would inherit the first's
+    // bytes. The counter still resets at the GRANT, because that is what the
+    // tap run is anchored to; only the reservation moves earlier.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            wthru_busy_q       <= 1'b0;
+            tap_cnt_q          <= '0;
+            mem_wr_req_valid_q <= 1'b0;
+        end else begin
+            if (wr_accept) begin
+                mem_wr_req_valid_q <= 1'b0;
+                wthru_busy_q       <= 1'b0;
+            end
+            if (ld_any && (ld_op == OP_SCATTER)) begin
+                wthru_busy_q <= 1'b1;
+            end
+            if (grant_scatter) begin
+                tap_cnt_q <= '0;
+            end else if (ar_tap_valid_q) begin
+                tap_cnt_q <= tap_cnt_q + TAP_ONE;
+                if (tap_cnt_q == TAP_LAST) begin
+                    mem_wr_req_valid_q <= 1'b1;
+                end
+            end
+        end
+    end
+
+    // THE MERGE IS BYTE-ENABLE-QUALIFIED, NOT AN OR. Two beats of one store
+    // can name the SAME byte — lanes 0..15 and 16..31 writing one 64-byte
+    // region is the ordinary shape — and §5.2's rule is that the
+    // HIGHEST-INDEXED lane wins. Beats run in ascending lane order, so the
+    // LATER beat's byte must REPLACE the earlier one's, which is exactly what
+    // the array's own write port does (a later beat's byte enable overwrites
+    // an earlier beat's in the M10K). An OR would fabricate a byte that no
+    // lane ever stored — 0xbd over 0x42 reads back as 0xff — and would make
+    // the write-through record disagree with the line the same pass installed.
+    // The ENABLES do OR: which bytes the store named is a union.
+    //
+    // no-reset: the record is read only while mem_wr_req_valid_q (reset) is
+    // set, and every beat of a run writes the slice its byte enables name.
+    always_ff @(posedge clk) begin
+        if (grant_scatter) begin
+            wthru_addr_q <= ar_line_q;
+        end
+        if (ar_tap_valid_q) begin
+            for (int unsigned by = 0; by < LINE_BE_W; by++) begin
+                if (ar_tap_be_q[by]) begin
+                    mem_wr_req_data_q[by*8 +: 8] <= ar_tap_data_q[by*8 +: 8];
+                end else if (tap_cnt_q == '0) begin
+                    // A run's first beat clears what it does not name, so an
+                    // unnamed byte is a defined zero under a clear enable
+                    // rather than the previous record's residue.
+                    mem_wr_req_data_q[by*8 +: 8] <= 8'h00;
+                end
+            end
+            if (tap_cnt_q == '0) begin
+                mem_wr_req_be_q <= ar_tap_be_q;
+            end else begin
+                mem_wr_req_be_q <= mem_wr_req_be_q | ar_tap_be_q;
+            end
+            mem_wr_req_addr_q <= {wthru_addr_q, {BOFF_W{1'b0}}};
+        end
+    end
+
+    // ---- the gather-buffer writeback qualification --------------------------
+    assign gb_valid_q = ar_out_valid_q && (ar_out_op_q == OP_GATHER);
+
+    // ---- status -------------------------------------------------------------
+    logic idle_now;
+    assign idle_now = !busy_q && !act_valid_q && !ar_valid_q
+                      && (fill_q == F_IDLE)
+                      && !sk_head_valid_q && (ms_active_q == '0)
+                      && !wthru_busy_q && !mem_wr_req_valid_q
+                      && !ms_drain_valid_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            st_idle_q  <= 1'b0;
+            st_stall_q <= 4'b0000;
+        end else begin
+            st_idle_q     <= idle_now;
+            // PORT_BUSY spans both halves of the two-cycle path: a hit that
+            // wants the port and did not win the rank's load, and a hit that
+            // holds the rank and is being refused by the array.
+            st_stall_q[0] <= (act_needs_port && !ld_hit)
+                             || (ar_valid_q && (ar_src_q == SRC_HIT)
+                                 && ar_cmd_stall);
+            st_stall_q[1] <= act_needs_alloc && ms_alloc_full;
+            st_stall_q[2] <= act_store_port && !wthru_free;
+            st_stall_q[3] <= cmd_valid_q && tg_cmd_stall;
+        end
+    end
+
+    // ---- outputs this unit deliberately does not read -----------------------
+    // Seven outputs of the siblings this unit legitimately never reads, sunk
+    // rather than left dangling so the lint gate keeps its teeth everywhere
+    // else — the `lsu_mem_if` idiom. Each with the reason it is not needed:
+    //   `tg_lu_rtag_q`         the resident tag, `l1_tag_array`'s pin-stall
+    //                          trace field; nothing here traces.
+    //   `ms_erd_is_store_q`    a chain primary is always a load (§5.3), so the
+    //   `ms_erd_secondary_q`   fill FSM already knows both answers.
+    //   `ms_alloc_done_q`      the allocate cannot be refused once presented
+    //   `ms_alloc_idx_q`       (`alloc_full` was tested), and the index is not
+    //   `ms_alloc_secondary_q` needed: the read request is the MSHR's own, and
+    //                          the merge outcome is `act_merge_q`.
+    //   `mem_rd_resp_addr_q`   the line address comes from the MSHR entry read,
+    //                          whose record is the authority; the metadata head
+    //                          is popped as bookkeeping only.
+    // `mem_rd_resp_id_q`'s low bits are sunk for the same reason — the id's
+    // RANGE decides the pop, and the index within it names nothing here.
+    logic unused_sink;
+    assign unused_sink = (|tg_lu_rtag_q) && ms_erd_is_store_q
+                         && ms_erd_secondary_q && ms_alloc_done_q
+                         && ms_alloc_secondary_q && (|ms_alloc_idx_q)
+                         && (|mem_rd_resp_addr_q)
+                         && (|mem_rd_resp_id_q[IDX_W-1:0]);
+
+endmodule

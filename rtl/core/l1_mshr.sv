@@ -63,9 +63,11 @@
 //   RELEASE.   Presented at N with `rel_valid_q`; the entry is free from N+1.
 //     A slot freed at N is NOT reusable at N (the pick reads the state at the
 //     start of N), which is §5.3.1's registered-file rule verbatim. EVERY
-//     entry — primary and secondary alike — is released when ITS OWN DRAIN
-//     COMPLETES (§5.3.1): a primary's metadata is what its drain replays with,
-//     so it cannot free at install.
+//     entry — primary and secondary alike — is released at ITS OWN DRAIN
+//     (§5.3.1): a primary's metadata is what its drain replays with, so it
+//     cannot free at install. The controller presents the release one cycle
+//     after that drain's GRANT, which is where the lane↔line port latches the
+//     operand record — the last cycle anything reads the entry.
 //   ENTRY READ. Presented at N with `erd_req_valid_q` / `erd_req_idx_q`; the
 //     record stands on `erd_*_q` at N+1.
 //   FILL RECEIPT. The transport presents one fill BEAT per cycle. The LAST
@@ -97,12 +99,19 @@
 // matching entry whose successor field is empty. No match makes it a PRIMARY
 // that starts a new chain and issues the fetch.
 //
+// THE SCAN'S RESULT IS ALSO PUBLISHED, as `alloc_merge`, in the `alloc_full`
+// idiom: a function of the file and of `alloc_line_addr_q` alone, so it can be
+// interrogated for a hypothetical miss. §5.3's store-miss fork is why — a
+// store miss chains only if a same-line fill is in flight and otherwise writes
+// around, and that decision has to be made BEFORE anything is committed,
+// because a store that allocated a primary would issue an external read no
+// undo can recall. The alternative is a second copy of the line addresses in
+// the controller, which is the one thing this file exists to be the single
+// home of.
+//
 // `next_in_chain` is stored as {`next_valid_q`, `next_oh_q`} — a successor
 // bit plus a ONE-HOT successor index — rather than as the binary index plus
-// the sentinel §5.3.1's table describes. It is the same `log2(num_mshrs)+1`
-// bits at NUM_MSHRS = 4 (one valid + a NUM_MSHRS-wide one-hot is wider at
-// larger counts, and cheaper here in logic), and it is what makes the chain
-// scans pure bitwise: no sentinel comparison, no index equality.
+// the sentinel §5.3.1's table describes; the reasoning is at the field itself.
 //
 // THE CHAIN HEAD IS DERIVED, NOT STORED. A secondary is the head of its chain
 // exactly when no valid entry points at it — which is the sim's own
@@ -132,9 +141,10 @@
 // field and is therefore CLEAR — an orphan that never drains.
 //
 // THIS UNIT HONORS THE INVARIANT BY CONTRACT, and one argument now discharges
-// it for every entry: EVERY release is a drain completion, and a drain only
-// runs on a line that is RESIDENT — its own install put it there, and the
-// chain pin (§5.3.1) holds it there until the whole chain has drained. A
+// it for every entry: EVERY release belongs to a drain, and a drain only runs
+// on a line that is RESIDENT — its own install put it there, and the chain pin
+// (§5.3.1) holds it there through the release and past it, since the pin is
+// cleared no earlier than the last member's own drain. A
 // command to a resident line HITS in the tag array and never reaches the miss
 // path, so an allocate and a same-line release cannot coincide. (The install
 // cycle itself is covered independently: `l1_tag_array`'s `cmd_stall` refuses
@@ -311,6 +321,32 @@ module l1_mshr #(
     // anything this unit drives from it, which would loop.
     output logic                                    alloc_full,
 
+    // Backward control (COMBINATIONAL: driven by this unit, read by the cache
+    // controller the same cycle). Asserted = the line address presented on
+    // `alloc_line_addr_q` MATCHES a valid entry, so an allocation for it would
+    // join that line's chain as a SECONDARY rather than start a new one. Like
+    // `alloc_full` it is a function of the file and of `alloc_line_addr_q`
+    // ONLY — NOT of `alloc_valid_q` — so the controller can interrogate it for
+    // a hypothetical miss, which is exactly what §5.3's store-miss fork needs:
+    // a store miss must know BEFORE it commits whether it chains (allocate) or
+    // writes around (allocate nothing, fetch nothing). Publishing the scan's
+    // existing result is strictly cheaper and strictly safer than a second
+    // copy of the line addresses in the controller, which could disagree with
+    // this one.
+    output logic                                    alloc_merge,
+
+    // Backward control (COMBINATIONAL, the companion of `alloc_merge`). The
+    // INDEX of the chain tail that allocate would link onto — the entry whose
+    // successor field the link would write. Meaningless while `alloc_merge` is
+    // low. It exists because "did the chain I am about to close just grow?" is
+    // the cache controller's pin-clear question, and answering it by comparing
+    // LINE ADDRESSES puts a 25-bit compare and the controller's whole operand
+    // mux in one cone; answering it by comparing this index against the entry
+    // being released is `$clog2(NUM_MSHRS)` bits of equality off two registers.
+    // A merging allocate always links onto the TAIL, so tail-index equality is
+    // exactly "the chain closing at that entry gained a member".
+    output logic [$clog2(NUM_MSHRS)-1:0]            alloc_tail_idx,
+
     // External-memory transport face — read request out (REGISTERED forward to
     // `lsu_mem_if`). No backward wire: read acceptance is unconditional.
     output logic                                    rd_req_valid_q,
@@ -414,6 +450,12 @@ module l1_mshr #(
     assign tail_oh  = tail_match & (~tail_match + ONE_M);
     assign tail_hit = |tail_match;
 
+    // The scan's result, published for interrogation (see `alloc_merge`'s port
+    // comment). A chain has exactly one tail and every member carries the same
+    // line address, so "the tail matches" and "some valid entry holds this
+    // line" are the same predicate.
+    assign alloc_merge = tail_hit;
+
     // ---- the chain-head derivation (the drain candidate) --------------------
     // A secondary heads its chain when no valid entry points at it. The
     // pointer test is a bare one-hot bit because `next_oh_q` is one-hot: the
@@ -448,19 +490,27 @@ module l1_mshr #(
     // comparison against an integer constant appears anywhere.
     logic [IDX_W-1:0] free_idx;
     logic [IDX_W-1:0] drain_idx;
+    logic [IDX_W-1:0] tail_idx;
 
     always_comb begin
         free_idx  = '0;
         drain_idx = '0;
+        tail_idx  = '0;
         for (int unsigned b = 0; b < IDX_W; b++) begin
             for (int unsigned k = 0; k < NUM_MSHRS; k++) begin
                 if (((k >> b) & 32'd1) != 32'd0) begin
                     free_idx[b]  = free_idx[b]  | free_oh[k];
                     drain_idx[b] = drain_idx[b] | drain_oh[k];
+                    tail_idx[b]  = tail_idx[b]  | tail_oh[k];
                 end
             end
         end
     end
+
+    // The tail the scan found, published beside `alloc_merge` (see its port
+    // comment): WHICH entry a merging allocate would link onto, not just that
+    // one exists. Meaningless while `alloc_merge` is low.
+    assign alloc_tail_idx = tail_idx;
 
     // ---- binary to one-hot --------------------------------------------------
     // A shift of a single set bit: a decoder, width-safe on both sides, and no

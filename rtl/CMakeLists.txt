@@ -114,6 +114,29 @@ if(BUILD_TESTS)
     # that elaboration path must stay lint-clean too.
     add_rtl_unit(NAME l1_pin_file_small TOP l1_pin_file FLIST l1_pin_file.f
                  VFLAGS -GLINES=64)
+    add_rtl_unit(NAME lsu_l1 TOP lsu_l1 FLIST lsu_l1.f)
+    # A wider MSHR file moves the controller's index width, its release and
+    # entry-read decoders and the fill-receipt select, so the generic form must
+    # stay lint-clean on its own.
+    add_rtl_unit(NAME lsu_l1_eight TOP lsu_l1 FLIST lsu_l1.f
+                 VFLAGS -GNUM_MSHRS=8)
+    # A wider lane<->line beat halves the install run and the tap count, which
+    # takes a different elaboration path (a 1-bit tap counter, a two-beat
+    # install). BEAT_LANES and LINE_BEATS move together -- the controller's
+    # elaboration guard requires the install run to be exactly one line of
+    # transport beats.
+    add_rtl_unit(NAME lsu_l1_wide_beat TOP lsu_l1 FLIST lsu_l1.f
+                 VFLAGS -GBEAT_LANES=16 -GLINE_BEATS=2)
+    add_rtl_unit(NAME l1_cluster TOP l1_cluster FLIST l1_cluster.f)
+    # A wider MSHR file at composed scope moves the id space the skid and the
+    # file share, so the whole node's elaboration path must stay clean too.
+    add_rtl_unit(NAME l1_cluster_eight TOP l1_cluster FLIST l1_cluster.f
+                 VFLAGS -GNUM_MSHRS=8)
+    # A doubled set count moves the tag width, the pin vector and the banks'
+    # depth together -- the one geometry knob the node leaves free (BEAT_LANES
+    # is pinned by the transport's beat width, see l1_cluster's guards).
+    add_rtl_unit(NAME l1_cluster_512 TOP l1_cluster FLIST l1_cluster.f
+                 VFLAGS -GLINES=512)
     add_rtl_unit(NAME synth_probe_mult_pack TOP synth_probe_mult_pack
                  FLIST synth_probe_mult_pack.f)
     add_rtl_unit(NAME synth_probe_pe_pack TOP synth_probe_pe_pack
@@ -147,6 +170,10 @@ if(BUILD_TESTS)
                  FLIST synth_probe_l1_fill_skid.f)
     add_rtl_unit(NAME synth_probe_mem_cluster TOP synth_probe_mem_cluster
                  FLIST synth_probe_mem_cluster.f)
+    add_rtl_unit(NAME synth_probe_lsu_l1 TOP synth_probe_lsu_l1
+                 FLIST synth_probe_lsu_l1.f)
+    add_rtl_unit(NAME synth_probe_l1_cluster TOP synth_probe_l1_cluster
+                 FLIST synth_probe_l1_cluster.f)
 endif()
 
 # ---- Mutant-copy drift guards ---------------------------------------------
@@ -1428,6 +1455,68 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                      VERILATOR_ARGS -Wall
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_l1_fill_skid_x${xmode} COMMAND ${_tb_skid})
+        endforeach()
+
+        # lsu_l1: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+        # test-authoring rule) -- the controller has not seen a fit and its
+        # microarchitecture is the shape most likely to move on a timing round,
+        # so this is the mechanical per-new-module gate rather than a directed
+        # L1 suite. The DUT is the controller STANDALONE: it instantiates
+        # nothing, so the TB stands in for all six sibling faces with stub
+        # models that honor each sibling's PUBLISHED cycle contract (the tag
+        # array's and pin file's N+2 verdicts, the MSHR's entry read at +1 and
+        # its one-cycle candidate lag, the data array's out_valid at
+        # G+BEATS+3 and its compose tap, the skid's head, the transport's
+        # response metadata and write slot). What that buys is the ability to
+        # drive each of spec 5.3's six flows in isolation and pin the
+        # controller's own end-to-end timelines as EQUALITIES -- the header
+        # states them as exact cycle counts, so a scheduling regression that
+        # merely delays a flow would otherwise pass. Also covered: the two
+        # bounce outcomes (LINE_PINNED / TAG_STALE) re-presenting against the
+        # three wait-in-place stalls holding, and the 5.3.3 memoryless rule
+        # that no command survives a cleared slot. SVA, mutation arms and
+        # L2/L3 wait on the settled shape and on a coalescer-face capture.
+        # Both X modes (rule 5).
+        rtl_read_filelist(LSU_L1_FILES lsu_l1.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_l1c tb_rtl_lsu_l1_x${xmode})
+            add_executable(${_tb_l1c} tb/lsu_l1/tb_lsu_l1.cpp)
+            target_link_libraries(${_tb_l1c} PRIVATE catch_main)
+            verilate(${_tb_l1c}
+                     SOURCES ${LSU_L1_FILES}
+                     TOP_MODULE lsu_l1
+                     PREFIX Vlsu_l1
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_lsu_l1_x${xmode} COMMAND ${_tb_l1c})
+        endforeach()
+
+        # l1_cluster: SMOKE coverage only, and the FIRST rung at which data
+        # correctness end to end is even checkable -- this is the whole cache
+        # in one simulation, real units throughout, against the shared
+        # tb/mem_common/ Avalon slave model. The reference is a flat byte-array
+        # memory the TB keeps itself: every load must return what the reference
+        # holds and every write burst must land on it, so a fill that installs
+        # the wrong quarter, a store that composes into the wrong row or a
+        # drain that replays the wrong metadata shows up as DATA, not as a
+        # cycle count. Kept smoke-sized on purpose (the directed suite comes at
+        # settle): one pass per spec 5.3 flow plus a small randomized mixed
+        # sweep over an address pool sized to force set conflicts. Both X
+        # modes (rule 5).
+        rtl_read_filelist(L1_CLUSTER_FILES l1_cluster.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_clu tb_rtl_l1_cluster_x${xmode})
+            add_executable(${_tb_clu} tb/l1_cluster/tb_l1_cluster.cpp)
+            target_link_libraries(${_tb_clu} PRIVATE catch_main)
+            target_include_directories(${_tb_clu} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+            verilate(${_tb_clu}
+                     SOURCES ${L1_CLUSTER_FILES}
+                     TOP_MODULE l1_cluster
+                     PREFIX Vl1_cluster
+                     VERILATOR_ARGS -Wall
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_l1_cluster_x${xmode} COMMAND ${_tb_clu})
         endforeach()
 
     endif()

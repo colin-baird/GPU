@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -139,6 +140,16 @@ public:
     int gap_pct;     // read-return inter-beat gap density, percent (STORM)
     int rd_latency;  // base beat-0 latency after acceptance (both modes)
 
+    // Where a returned beat's words come from. The default is the
+    // deterministic `pattern_word` generator above — a read-only image, which
+    // is all a TB that never writes needs. A TB whose master WRITES the memory
+    // it later reads (the composed L1, whose write-through must be visible to a
+    // later fill) replaces this with a lookup into its own reference memory;
+    // the signature is the generator's, so the default is a pure drop-in and no
+    // consumer of the generator-backed form changes.
+    std::function<uint32_t(uint32_t addr, int beat, int word)> word_source =
+        pattern_word;
+
     std::deque<ReadJob> rd_jobs;
     std::vector<AcceptedBeat> accepted;
     std::string error;  // first monitor violation, empty while clean
@@ -168,7 +179,7 @@ public:
             } else if (!pct(gap_pct)) {
                 returning_ = true;
                 for (int w = 0; w < kAvlWords; w++) {
-                    dut.avl_readdata[w] = pattern_word(job.addr, job.beat, w);
+                    dut.avl_readdata[w] = word_source(job.addr, job.beat, w);
                 }
             }
         }
@@ -244,7 +255,7 @@ private:
             const ReadJob& job = rd_jobs.front();
             returning_ = true;
             for (int w = 0; w < kAvlWords; w++) {
-                dut.avl_readdata[w] = pattern_word(job.addr, job.beat, w);
+                dut.avl_readdata[w] = word_source(job.addr, job.beat, w);
             }
         }
         dut.avl_readdatavalid = returning_ ? 1 : 0;

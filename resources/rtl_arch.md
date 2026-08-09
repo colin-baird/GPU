@@ -69,7 +69,9 @@ source sets.
 | `mem_bus_wrapper.f` | `mem_bus_wrapper` | `lsu_pkg` first, then `common/fifo_reg` (the pending-read-id queue), then the wrapper |
 | `lsu_mem_if.f` | `lsu_mem_if` | `lsu_pkg`, `common/fifo_reg` (four queue instances), then the transport |
 | `lsu_mem_cluster.f` | `lsu_mem_cluster` | the union of `lsu_mem_if.f` and `mem_bus_wrapper.f`, deduped, in dependency order |
-| `synth_probe_*.f` (14) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_l1_mshr.f` is the one that merges TWO independent designs' lists (`l1_mshr` and `l1_pin_file` share no wire -- see its probe row) |
+| `lsu_l1.f` | `lsu_l1` | `lsu_pkg` then the unit -- the controller instantiates NOTHING, so its list is the shortest of any `rtl/core/` top |
+| `l1_cluster.f` | `l1_cluster` | the union of `lsu_l1.f`, the four L1 leaf lists, `l1_fill_skid.f` and `lsu_mem_cluster.f`, deduped, in dependency order -- the whole cache |
+| `synth_probe_*.f` (16) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_l1_mshr.f` is the one that merges TWO independent designs' lists (`l1_mshr` and `l1_pin_file` share no wire -- see its probe row) |
 
 ### CMake integration
 
@@ -363,13 +365,13 @@ Three groups so far -- the **tensor cluster** (seven modules plus a package), th
 (four modules plus a package, spec §5.7), and the **external-memory path** (`lsu_mem_if` and
 `mem_bus_wrapper` plus `lsu_pkg`, spec §5.6/§5.6.1) -- plus the two composition tops
 `tensor_smem_cluster`, which joins the first two at the §5.7 read port, and `lsu_mem_cluster`, which
-joins the transport to its bus wrapper; and the **L1 data cache's parts** (`l1_bank_array` +
+joins the transport to its bus wrapper; and the **L1 data cache** (`l1_bank_array` +
 `l1_data_array` for the array and its lane<->line port, `l1_tag_array` for residency, `l1_mshr` for
 the miss file and its chains, `l1_fill_skid` for the fill beats in flight, `l1_pin_file` for the
-per-set chain pins --
-spec §5.3/§5.3.1/§5.3.2/§5.3.3), four standalone units built ahead of their controller for pricing.
-None of the four instantiates another: they are siblings that a cache controller will wire, and the
-only edges between them today are the ones that controller will own.
+per-set chain pins, `lsu_l1` for the controller that paces all of them, and `l1_cluster` for the
+composition -- spec §5.3/§5.3.1/§5.3.2/§5.3.3/§5.3.4). The five leaves were built ahead of their
+controller for pricing and none of them instantiates another; every edge between them is
+`lsu_l1`'s, and `l1_cluster` is where those edges are wired and where the whole cache is one DUT.
 
 The tensor composition is: `tensor_cmd_fe` queues and retires commands ->
 `tensor_stage` admits them, fills operand slots from SMEM and serves the array's read ports ->
@@ -1607,17 +1609,29 @@ all** -- a fetched line never enters this unit; the beats in flight live in `l1_
   N publishes `alloc_done_q` / `alloc_idx_q` / `alloc_secondary_q` at N+1, and for a PRIMARY the
   external read request stands on `rd_req_*_q` at N+1 -- **the same cycle the sim's registered
   request slot delivers it**, so the miss->fetch path carries no divergence. A release presented at
-  N frees the entry from N+1, and EVERY entry -- primary and secondary alike -- is released at the
-  completion of ITS OWN DRAIN, because a primary's metadata is what its drain replays with. An entry
+  N frees the entry from N+1, and EVERY entry -- primary and secondary alike -- is released at ITS
+  OWN DRAIN, because a primary's metadata is what its drain replays with; the controller presents
+  that release one cycle after the drain's GRANT, where the lane<->line port latches the operand
+  record and therefore the last cycle the entry is read. An entry
   read presented at N publishes the record (metadata only) at N+1. The LAST fill beat of a matching
   in-range id, presented at N, sets that entry's receipt (`fill_ready_q[id]`) from N+1, and it stands
   until the entry is released.
-- **The one backward wire is `alloc_full`** (§5.3.1's `MSHR_FULL`), COMBINATIONAL and not qualified
-  by `alloc_valid_q`, so the controller can interrogate it for a hypothetical miss the same cycle it
-  would present one -- the `l1_tag_array` `cmd_stall` argument verbatim (a registered refusal costs
-  the retry a second cycle the timing model does not charge). Because the free-slot pick reads
-  committed state, a file freeing its last-but-one entry at N still reports full at N: §5.3.1's extra
-  `MSHR_FULL` cycle, pinned by a directed case.
+- **Three combinational interrogation outputs, in the same idiom**: `alloc_full` (§5.3.1's
+  `MSHR_FULL`), `alloc_merge` (the same-line scan's result for the address on
+  `alloc_line_addr_q`) and `alloc_tail_idx` (WHICH entry that allocate would link onto --
+  meaningless while `alloc_merge` is low). Neither is qualified by `alloc_valid_q`, so the controller can interrogate
+  both for a hypothetical miss the same cycle it would present one -- the `l1_tag_array` `cmd_stall`
+  argument verbatim (a registered refusal costs the retry a second cycle the timing model does not
+  charge). `alloc_merge` is what forks a store miss between chaining and writing around (§5.3): the
+  decision must be made before anything commits, because a store that allocated a primary would
+  issue an external read no undo can recall, and the alternative -- a second copy of the in-flight
+  line addresses in the controller -- is the one thing this file exists to be the single home of.
+  `alloc_tail_idx` publishes the tail the same scan already found, which turns the controller's
+  pin-clear question ("did the chain I am about to close just grow?") from a line-address compare
+  into an index equality: P22 round 2 measured the line-compare form as the controller's worst path
+  family, with every violated path terminating in it.
+  Because the free-slot pick reads committed state, a file freeing its last-but-one entry at N still
+  reports full at N: §5.3.1's extra `MSHR_FULL` cycle, pinned by a directed case.
 - **Merging and the chain.** `alloc_line_addr_q` is compared against every valid entry in parallel
   (§5.3.1's linear scan as combinational width). A match makes the entry a secondary linked onto the
   chain TAIL (the matching entry with no successor) and issues no fetch; no match makes it a primary
@@ -1707,10 +1721,10 @@ else.
 - **Status / ladder:** L0 green (`rtl_lint_l1_fill_skid`, `rtl_lint_l1_fill_skid_eight`,
   `rtl_yosys_smoke_l1_fill_skid`); L1 SMOKE only -- `tb/l1_fill_skid/`, both `--x-assign` modes --
   under the open settle-first window, so the depth ceiling and the no-loss / no-duplication /
-  in-order properties are SVA obligations the ladder rebuild still owes; L2/L3 pending a cache
-  controller. **L4 OWED: the unit has no fit probe.** Its `prim_ram_sdp` instantiation is the first
-  M10K in the L1's control path and the budget row for it is a geometry estimate; it cannot join
-  the composed `l1_mshr` / `l1_pin_file` probe, whose headline assertion is `m10k == 0`.
+  in-order properties are SVA obligations the ladder rebuild still owes; L2/L3 wait on the composed
+  `l1_cluster` harness. **L4: P21 HARVESTED 2026-08-08, all assertions pass on the first fit -- 7
+  M10K / 0 DSP / 385 ALM / 802 regs, +1.546 ns.** It has its own probe rather than joining the
+  composed `l1_mshr` / `l1_pin_file` probe, whose headline assertion is `m10k == 0`.
 
 ### `core/l1_pin_file.sv`
 
@@ -1923,6 +1937,103 @@ either half, is the fit-probe unit.
   directed L1 suite (with both bound SVA checkers and the transport's mutation arms, whose mutant
   DUT is a copy of THIS node -- `tb/lsu_mem_if/mutants/lsu_mem_cluster_mut.sv`), the L2 replay, the
   L3 lockstep, and the P17 probe (P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone)).
+
+### `core/lsu_l1.sv`
+
+The L1 data cache **CONTROLLER** (spec §5.2.1, §5.3, §5.3.1--§5.3.4, §5.6.1): the unit that turns the
+six §5.3 flows into cycles. It owns **no storage and no datapath width** -- it instantiates nothing at
+all -- and every array, file, ledger and queue in the L1 is a sibling it paces. Sim mirror: `L1Cache`
+(`sim/src/timing/cache.cpp`), whose `process_load` / `process_store` / `complete_fill` /
+`drain_secondary_chain_head` resolve inside one tick against `tags_.current()`, where each of those
+reads is a pipelined sub-unit here.
+
+| Contract point | Value |
+|---|---|
+| Client command in | REGISTERED forward, ONE registered slot (§5.3.3): `{is_store, line addr, size, signed, lane mask, 32 byte offsets, 32 store words, tag}`. The controller keeps **no copy** -- it reads the producer's slot at the cycles it needs it (the tag lookup at N, `alloc_meta_q` at the allocate cycle, the array's operand record at the grant), which is what makes §5.3.3's "memoryless command consumer" literal |
+| Client backward | `cmd_stall` (COMBINATIONAL) = `busy_q \|\| tg_cmd_stall`. Held for the whole attempt, so the slot is stable for the reads above |
+| Client outcome out | REGISTERED forward `cmd_done_q` / `cmd_retry_q` / `cmd_reason_q`. A retry has exactly TWO causes, both needing a fresh tag verdict: `LINE_PINNED`, and a stale verdict (a fill installed into the command's set mid-attempt). `PORT_BUSY` / `MSHR_FULL` / `WRITE_BUFFER_FULL` wait in place instead |
+| Writeback | `gb_valid_q` = the array's `out_valid_q` qualified by `out_op_q == GATHER`; the data, mask and tag go from the array to the gather buffers WITHOUT entering this unit |
+| Lookup pipeline | N present (tag + pin MISS query, both off the client slot) -> N+2 verdict (the LINE_PINNED conjunction meets: valid AND different tag AND pinned; the store fork is registered here too) -> N+3.. act -> N+4.. the array command rank's presentation. ONE command in flight |
+| **Array command rank** | The one registered rank between every requester and `l1_data_array`'s command port: the whole operand record (op, compose-only, size, signed, mask, row, 32 offsets, 32 payload words, tag) plus the presentation valid and the drain bookkeeping the grant needs — **1,342 flops** (1,311 + 31). **Loaded** on the arbitration's decision, **held** while the array refuses, **freed** by the grant; reloadable on any cycle it is empty or is being granted, so the port's cadence is unchanged. It exists because without it the client slot, the MSHR's same-line comparator bank, this controller's steering and the array's grant rule stack into one period — P23 round 1 measured that path at 8 levels / 10.8 ns |
+| Fill FSM | `F_IDLE` (skid head is a line's first beat -> one entry read) -> `F_DESC` (capture the line's set and tag, 26 flops) -> `F_PIN` (the §5.3.3 defer query every cycle; a pinned set PARKS the fill at the skid head) -> grant -> `F_INSTALL` (re-read the entry every cycle so `erd_meta_q` is live for the replay) -> completion (tag install + the primary's GATHER replay) -> `F_PDRAIN` only if that grant was refused |
+| Port arbitration | FILL > PDRAIN > SDRAIN > HIT, one priority select per cycle at the **rank's load point**, on flop-only terms (the store fork rides `act_merge_q`, not the MSHR's live comparators). Never preempts and never re-decides: an operation in the rank is committed, so a fill that becomes ready behind a waiting hit follows it onto the network. At most one operation is pending between the decision and the port, so the §5.3.1 priority still names which operation the network serves next |
+| Write-through record | `mem_wr_req_data_q` / `_be_q` ARE the accumulator: the array's compose tap is merged in place across a scatter's BEATS beats under the taps' own byte enables (a later beat's byte REPLACES an earlier one's, matching the bank write port, because two beats of one store may name the same byte and §5.2 gives it to the higher-indexed lane -- an OR would fabricate a byte no lane stored) and the slot goes valid on the last one, so the §5.3.2 record exists exactly ONCE in the design. `WRITE_BUFFER_FULL` is the transport's `wr_req_stall` read the cycle it would be staged. One write-through in flight |
+| MSHR release | Presented one cycle after the drain's GRANT, not its completion -- the array latched the operand record at the grant, so the metadata is already consumed. Everything the release needs (index, last-member bit, line address) was captured into the command rank at its load. The candidate is blocked for THREE cycles after the rank takes it (rank holds it / release presented / candidate rank still pre-release), or the registered command would let the same entry drain twice. The chain pin rides the same release, suppressed by a chain-growth verdict that is an INDEX EQUALITY -- `l1_mshr`'s `alloc_tail_idx` (which entry a merging allocate would link onto) against the entry the rank is about to release, `$clog2(NUM_MSHRS)` bits off two registers. Three terms cover three cycle groups (this cycle, and the two the last-member bit was blind to), so the clear is qualified on the grant cycle itself as well as across the rank's wait |
+| Status out | `st_idle_q` (§5.6.1's kernel-completion condition, CACHE SIDE only -- see the flag below) and `st_stall_q[3:0]` (PORT_BUSY / MSHR_FULL / WRITE_BUFFER_FULL / fill-conflict, for the §5.3 counters) |
+
+- **Every presented value is a REGISTERED value.** Each sub-unit input is one of this module's flops,
+  a sibling's `*_q` output, or a pure slice of the client slot (the producer's flop output); the only
+  combinational logic between a flop and a sub-unit pin is valid qualification and priority
+  selection. That is what keeps the module clear of the loop each sibling's header warns about --
+  nothing presented is ever a function of a backward wire the same sub-unit drives that cycle. **The
+  array command port gets more than that: a rank of its own** (above), so nothing combinational from
+  the client slot, the MSHR's interrogation outputs or the fill FSM reaches an array pin. The array's
+  `cmd_stall` lands on the rank's LOAD ENABLE and on nothing else.
+- **The same-row fill interlock.** A command may not enter the rank while an install into its row is
+  pending, because the array's turnaround rule releases a same-row reader on exactly the install's
+  completion cycle -- so without the interlock a HIT could be granted the moment the eviction lands
+  and extract the wrong line. The attempt waits, and the same install's tag write then bounces it
+  through `TAG_STALE` one cycle later; the two terms are contiguous, so no cycle of the install's
+  window is uncovered.
+- **The pin's set and clear can never collide**, discharging `l1_pin_file`'s same-set input contract
+  structurally: a set is registered off a FILL grant and a clear off a DRAIN grant, and both are
+  grants of the array's single command port.
+- **THE SIX TIMELINES** (BEATS = 4; N = the client slot's presentation cycle, B = the cycle a
+  fetched line's LAST beat is accepted on the bus). Stated once here and once in the unit header;
+  every downstream consumer keys off these numbers.
+
+  | Flow | Schedule |
+  |---|---|
+  | Load hit | lookup N, verdict N+2, rank load N+3, array grant N+4, **writeback presented N+11** |
+  | Load miss (primary) | accepted N+3 (allocate), read request N+4; install rank-loaded B+4 and **granted B+5**, array writes B+8..B+11, **install completes B+12** (tag installs here), primary GATHER rank-loaded B+12 and **granted B+13**, **lanes written B+20** |
+  | Load miss (secondary) | accepted N+3; granted exactly 4 cycles after its predecessor's grant (B+17 behind a primary granted at B+13), **lanes written grant+7 = B+24** |
+  | Store hit | rank load N+3, grant N+4, array updated by N+10, taps N+8..N+11, **record staged N+12** |
+  | Written-around store miss | identical, array write suppressed -- the tap is the store's whole effect |
+  | Chained store miss | accepted N+3; drained as a SCATTER 4 cycles after its predecessor's grant, array updated grant+6, record staged grant+8, entry released grant+1 |
+
+  Sustained rates: one client command per **6** cycles when it consumes the port (per 5 when it only
+  allocates), one store per **BEATS+6 = 10**, one chain member per **BEATS = 4**.
+- **Registered divergences vs the timing model** (all decided here, none absorbed): load-hit latency
+  N -> N+11 against the model's N+4 (2 verdict + 1 disposition + 1 command rank + the array's own 3);
+  client acceptance one per 6 cycles for a port-consuming command (the port's own ceiling is 4, and
+  the attempt retires at the array grant because a bounce is still possible after the rank's load);
+  store cadence BEATS+6 = 10 (the single write-record path; the remedy if it matters is a second
+  record buffer); the fill schedule above; chain drain one member per BEATS (**unchanged by the
+  rank** -- it adds latency per drain, not period, because the candidate's 3-cycle promotion and the
+  port's 4-cycle regrant still gate the successor and the rank's load overlaps both);
+  **every install pins**, where the sim still pins only a chained fill.
+- **FLAGGED, not decided here:** launch-boundary invalidation stays reset-only (the spec defines no
+  invalidate operation), and `st_idle_q` carries only the cache half of §5.6.1's condition -- the
+  transport exposes no write-queue-empty or wrapper-idle observable, and adding one is an
+  `lsu_mem_if` contract change.
+- **Status / ladder:** L0 green (`rtl_lint_lsu_l1`, `rtl_lint_lsu_l1_eight`,
+  `rtl_lint_lsu_l1_wide_beat`, `rtl_yosys_smoke_lsu_l1`); the settle-first window is OPEN, so there is
+  no TB yet -- the smoke TB is the first owed item, and L1/L2/L3 wait on the composed harness. **L4
+  SYNTH-PENDING (P22).**
+
+### `core/l1_cluster.sv`
+
+The whole L1 data cache as one hierarchy node: `lsu_l1` + `l1_tag_array` + `l1_pin_file` + `l1_mshr` +
+`l1_data_array` (+ `l1_bank_array`) + `l1_fill_skid` + `lsu_mem_cluster`. **Wires only, no logic** --
+the `lsu_mem_cluster` / `tensor_core_cluster` posture. Three faces cross the boundary: the coalescer
+face (§5.3.3), the Avalon-MM face (§5.6.1, `lsu_mem_cluster`'s verbatim) and the status face.
+
+- **Three edges bypass the controller deliberately**, each a datapath it has no business widening:
+  the fill BEATS (skid head data straight into the array's install port, the array's
+  `fill_beat_taken` straight back as `head_pop` -- the controller sees only the head's index and beat
+  number); the EXTRACTED LINE (`out_data_q` / `out_mask_q` / `out_tag_q` straight to the
+  gather-buffer face); and the EXTERNAL READ REQUEST (`l1_mshr` drives the transport's read slot
+  directly, because the id IS the index the file just picked -- the one edge on which RTL and the
+  timing model agree exactly).
+- **Three elaboration guards pin the geometry** where four parameterizations meet:
+  `BEAT_LANES * WORD_W == AVL_DATA_W` (a lane↔line beat and a transport beat are the same bytes),
+  `LANES / BEAT_LANES == LINE_BEATS` (an install run pops exactly one line), and
+  `NUM_MSHRS <= MAX_READ_IDS`. The first two pin `BEAT_LANES` to 8 at the shipped word size, so the
+  node's free knobs are `LINES`, `NUM_MSHRS` and the tag widths.
+- **Status / ladder:** L0 green (`rtl_lint_l1_cluster`, `rtl_lint_l1_cluster_eight`,
+  `rtl_lint_l1_cluster_512`, `rtl_yosys_smoke_l1_cluster`); no TB yet (settle-first window OPEN);
+  **L4 SYNTH-PENDING (P23, whose slack assertion is PROVISIONAL at >= -2.0, the floor INHERITED from
+  the data array's user-signed P18 gate -- see the probe row).**
 
 ---
 
