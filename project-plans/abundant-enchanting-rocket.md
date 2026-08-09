@@ -202,3 +202,73 @@ are kept (free at OFF).
    `test_line_port_beats.cpp`).
 3. Phase B: three-config sweep completes with all benches PASS in every config (the charge
    model must never change results, only cycles); deltas + counter story reported.
+
+---
+
+## Phase B results (2026-08-09)
+
+Protocol: same tree, same build, canonical 25-entry sweep
+(`bash ./tests/run_workload_benchmarks.sh --build-dir build`, DRAMSim3 default) under three
+env configurations. All 25 benches PASS in all three configs (the charge model changes only
+cycles, never results). OFF sweep byte-identical to the pre-change tree.
+
+### Per-bench cycles (benches that moved; all others exactly 0.00% under both mappings)
+
+| bench | OFF | quarter | Δq% | interleaved | Δi% |
+|---|---|---|---|---|---|
+| `embedding_gather_cc` | 23,201 | 14,038 | **−39.49** | 14,007 | **−39.63** |
+| `embedding_gather` (.S) | 22,856 | 13,817 | −39.55 | 13,761 | −39.79 |
+| `attention_head_cc` | 77,231 | 76,639 | −0.77 | 76,514 | −0.93 |
+| `gpt2_prefill_cc` | 1,004,412 | 1,000,905 | −0.35 | 1,001,508 | −0.29 |
+| `gpt2_decode_gen_cc` | 1,947,990 | 1,941,136 | −0.35 | 1,941,742 | −0.32 |
+| `gpt2_decode_batch_cc` (whole-process) | 3,478,617 | 3,471,704 | −0.20 | 3,472,504 | −0.18 |
+| `matmul` (.S) | 24,326 | 24,611 | **+1.17** | 24,326 | +0.00 |
+| `matmul_shared` (.S) | 24,326 | 24,611 | +1.17 | 24,326 | +0.00 |
+
+17 of 25 benches are exactly unchanged under both mappings (dense unit-stride or
+SMEM-dominant traffic: every line request packs to the same 4 beats the unconditional
+charge levies).
+
+### Counter story (direct `--json` runs of the two movers)
+
+`embedding_gather_cc` (OFF / quarter / interleaved): the port is the bottleneck at OFF —
+`line_port_busy_cycles` 22,432 of 22,965 total cycles (~98% occupancy),
+`line_port_wait_cmd_cycles` 16,639. The would-cost histograms (recorded identically in all
+three runs) show why banking relieves it: of 5,608 line requests, quarter packs 3,328 at
+1 beat + 2,272 at 2 beats (7,904 total vs 22,432 charged at OFF), interleaved packs 5,600
+at 1 beat (5,632 total). Charged busy drops to 8,229 / 5,965 and `wait_cmd` collapses to
+2,492 / 232. Hits/misses and `total_line_requests` essentially unchanged — this is pure
+port-occupancy relief on sparse (1–2-lane) line requests.
+
+`matmul` (.S): the one regression, and it is NOT fragmentation. Quarter's histogram is 512
+@ 1 + 1,024 @ 2 + 512 @ 4 = 4,608 beats — FEWER than the 8,192 the unconditional charge
+levies — and `wait_cmd` drops 2,769 → 448, yet cycles rise +1.17%: a second-order
+scheduling interaction (earlier port release shifts gather/writeback timing), not port
+pressure. Interleaved packs every request at exactly 4 beats, giving a byte-identical run
+to OFF — an internal consistency check of the charge plumbing.
+
+### Reading
+
+1. The feared fragmentation cost (Σ⌈n_b/8⌉ > 4) is essentially ABSENT on this suite: no
+   bench shows histogram mass above 4 beats except 8 requests in `embedding_gather_cc`
+   and 512 quarter-mapped requests in `matmul` — and the latter still nets fewer beats
+   than the unconditional charge.
+2. The population-dependent minimum packing (the early-exit the unconditional model
+   deliberately lacked) dominates the outcome: sparse requests are common enough that the
+   banked model is a small net perf WIN against the shipped 4-beat model, not a cost —
+   `embedding_gather` recovers more than the +20.2% the curlew beat-serialization cost it.
+3. Mapping choice: interleaved ≥ quarter on every mover (it concentrates strided patterns
+   into fewer bank groups), and it eliminates the one regression. If adopted, interleaved
+   is the better default on this evidence; quarter's advantage would be RTL-side fill/
+   bank-slice adjacency, not cycles.
+4. The flagships move −0.2%..−0.35% — negligible; the adoption case rests on the RTL area
+   claim (narrowing the ~9.6K-ALM full-line network to one bank slice), which this study
+   deliberately does not measure and which the verdict register warns must be priced by a
+   fit probe, not an estimate.
+
+## Phase C — user decision pending
+
+Adopt / reject / adopt-with-mapping is the user's call. On adopt: spec §5.2/§5.3.1
+rewrite, `timing_reference_traces.md` re-derivation, `project_status.md` verdict +
+flagship footnote, `fpga_resource_budget.md` pending-requirement block, test-author
+dispatch on the ten enumerated claims, RTL fit probe of the one-bank-slice network.
