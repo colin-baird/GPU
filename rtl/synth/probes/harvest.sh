@@ -21,7 +21,10 @@ rsync -a "quartus-vm:builds/${JOB}/${REV}.fit.summary" \
          "${DEST}/"
 ssh quartus-vm "rm -rf builds/${JOB}/db builds/${JOB}/incremental_db"
 
+# --fit-rpt adds the LUTRAM figures (memory LABs / memory ALMs / MLAB bits),
+# which have no fit-summary line; it is a no-op for designs with no LUTRAM.
 python3 "${HERE}/common/parse_fit.py" \
     --fit "${DEST}/${REV}.fit.summary" \
+    --fit-rpt "${DEST}/${REV}.fit.rpt" \
     --sta "${DEST}/${REV}.sta.summary" \
     --expected "${HERE}/${EXPECTED}"

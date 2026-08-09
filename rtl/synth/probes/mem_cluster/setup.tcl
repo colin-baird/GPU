@@ -16,6 +16,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_mem_cluster
 # mode (contrast P11/P15), so the probe runs at the default fitter effort — if
 # it needs aggressive routability to close, that is itself the finding.
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_reg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_mem_if.sv
 set_global_assignment -name SYSTEMVERILOG_FILE mem_bus_wrapper.sv

@@ -27,6 +27,7 @@ probe_refuse_if_locked "${JOB}"
 
 ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/lsu_pkg.sv" \
+         "${RTL_DIR}/prim/prim_ram_mlab.sv" \
          "${RTL_DIR}/common/fifo_reg.sv" \
          "${RTL_DIR}/core/lsu_mem_if.sv" \
          "${RTL_DIR}/core/mem_bus_wrapper.sv" \

@@ -3,6 +3,7 @@
 # appended. Hand-synced to rtl/synth/probes/mem_cluster/setup.tcl until the
 # generator lands.
 core/lsu_pkg.sv
+prim/prim_ram_mlab.sv
 common/fifo_reg.sv
 core/lsu_mem_if.sv
 core/mem_bus_wrapper.sv

@@ -34,7 +34,9 @@
 // the lane mask, the per-lane byte offsets, the access size and signedness,
 // the per-lane store words, and whatever tag names the destination gather
 // buffer. Those travel as one opaque `META_W`-wide field, stored and read and
-// never decoded here, exactly as `l1_data_array` carries `cmd_tag_q`.
+// never decoded here, exactly as `l1_data_array` carries `cmd_tag_q`. It is
+// also the only field of the entry that does not live in flops — see THE
+// METADATA PLANE below.
 //
 // The DEFAULT width is not arbitrary: it is `l1_data_array`'s command record
 // minus the two fields this unit already owns (the operation, implied by
@@ -45,6 +47,53 @@
 // set (`byte_offsets[32]`, `store_data[32]`, `store_byte_en[32]`). The exact
 // field layout is the CONTROLLER's and is deliberately not restated here — a
 // second home for it would be a second thing to keep in sync.
+//
+// ---------------------------------------------------------------------
+// THE METADATA PLANE — two replicated LUTRAM banks, and why that is free
+//
+// `META_W` x NUM_MSHRS is 97% of the file's bits and the only part of it this
+// unit never DECODES. In flops it was NUM_MSHRS x META_W registers behind two
+// wide read muxes — the worst shape fabric has (a 4-deep, 1,299-bit file), and
+// the worst shape an M10K has too, since that block prices a word by its WIDTH
+// and would spend ceil(1299/40) = 33 blocks to hold four records. It is the
+// natural MLAB shape: ceil(META_W/20) LUTRAM blocks, with the read mux replaced
+// by the array's own address decode. So the plane lives in two
+// `prim_ram_mlab` instances and every other field stays in flops, where the
+// scan logic needs it.
+//
+// TWO BANKS, ONE WRITE. An MLAB is simple-dual-port only (no true dual port on
+// this block — prim_ram_mlab artifact 4), and this unit has TWO independent
+// readers that must both be served every cycle: the entry-read port and the
+// always-published drain candidate. Replication is LUTRAM's standard answer
+// and is cheap here in a way it never is on an M10K, because the cost is
+// linear in LABs rather than quantized to a block. Both banks take the SAME
+// allocate write, so their contents are identical at every instant and neither
+// is authoritative.
+//
+// THE READS ARE ASYNCHRONOUS, AND THAT IS WHY NO SCHEDULE MOVES. Each bank's
+// `rdata` stands exactly where the combinational AND-OR mux stood: the flop
+// that publishes the record is the same flop, with the same enable, on the same
+// cycle. The lookup is a COMBINATIONAL ELEMENT INSIDE one cycle and not a
+// boundary (timing_discipline.md) — every wire leaving this unit is still
+// registered, and the cycle contract below is unchanged in every line.
+//
+// SAME-ADDRESS READ-DURING-WRITE — the wrapper's input contract, discharged.
+// The only write is an allocate, and it targets the FREE slot the pick chose:
+// `free_oh` is `~valid_q` isolated, so the row written is not valid at the
+// start of the cycle. Every read whose value is CAPTURED targets a VALID row —
+// the entry-read register loads only under `erd_req_valid_q`, whose index names
+// a live entry by input contract, and the candidate register loads only under
+// `drain_hit`, whose index comes from `sec_head` = `valid_q` ANDed with the
+// head test. Valid and free are disjoint, so a CAPTURED read is never a
+// collision. On a cycle a bank's result is NOT captured its address is a
+// don't-care and may name the row being written; `rdata` is undefined for that
+// cycle and nothing consumes it, which is precisely the allowance the wrapper's
+// other consumer takes for an empty write queue's head read.
+//
+// POWER-UP. `prim_ram_mlab` models an all-zero array but forbids depending on
+// it (its AMBIGUITY 2). Neither reader needs the allowance: both capture only
+// at indices whose valid bit is set, and an entry's valid bit and its metadata
+// are written on the same edge, so a captured read is always of a written row.
 //
 // ---------------------------------------------------------------------
 // THE CYCLE CONTRACT — the schedule this unit is pinned to
@@ -405,18 +454,22 @@ module l1_mshr #(
     localparam logic [NUM_MSHRS-1:0] ONE_M = {{(NUM_MSHRS-1){1'b0}}, 1'b1};
 
     // ---- the file -----------------------------------------------------------
-    // Flat packed vectors with per-entry decoded writes, not unpacked arrays:
-    // the flat form is what P13 established as the shape a variable-index
-    // structure has to take to stay in fabric, and the P20 probe's `m10k == 0`
-    // is what checks it here. Only `valid_q` and `fill_ready_q` carry a reset;
-    // every payload field is qualified by one of them (see the no-reset tags).
+    // The narrow, DECODED fields — everything the allocation scan, the chain
+    // derivation and the receipt read. Flat packed vectors with per-entry
+    // decoded writes, not unpacked arrays: the flat form is what P13
+    // established as the shape a variable-index structure has to take to stay
+    // in fabric, and the P20 probe's `m10k == 0` is what checks it here. The
+    // opaque `META_W` field is NOT among them — it lives in the LUTRAM banks
+    // below (THE METADATA PLANE), which cost LABs and no M10K, so the probe's
+    // assertion covers them unchanged. Only `valid_q` and `fill_ready_q` carry
+    // a reset; every payload field is qualified by one of them (see the
+    // no-reset tags).
     logic [NUM_MSHRS-1:0]          valid_q;
     logic [NUM_MSHRS-1:0]          is_store_q;
     logic [NUM_MSHRS-1:0]          is_secondary_q;
     logic [NUM_MSHRS-1:0]          next_valid_q;
     logic [NUM_MSHRS*NUM_MSHRS-1:0] next_oh_q;
     logic [NUM_MSHRS*LADR_W-1:0]   line_addr_q;
-    logic [NUM_MSHRS*META_W-1:0]   meta_q;
 
     assign active_q = valid_q;
 
@@ -573,7 +626,6 @@ module l1_mshr #(
                 is_store_q[e]                    <= alloc_is_store_q;
                 is_secondary_q[e]                <= tail_hit;
                 line_addr_q[e*LADR_W +: LADR_W]  <= alloc_line_addr_q;
-                meta_q[e*META_W +: META_W]       <= alloc_meta_q;
             end
         end
 
@@ -602,6 +654,62 @@ module l1_mshr #(
     end
     endgenerate
 
+    // ---- the metadata plane: two replicated LUTRAM banks --------------------
+    // The wide opaque field, out of flops and into MLABs (see THE METADATA
+    // PLANE in the header for the shape argument, the read-during-write
+    // discharge and the power-up discharge). Both banks take the same write and
+    // hold identical contents; they differ only in which reader owns the
+    // address port, because an MLAB has one read port and this unit has two
+    // readers. THE INVARIANT IS POSITIONAL, CHECKED BY NOTHING: it holds
+    // because the two port maps below name the SAME three write signals, and
+    // a one-sided edit would diverge the drain record from the entry-read
+    // record silently. Keep both instantiations adjacent so any edit sees
+    // both; the bank-equality SVA is an owed item at settle with the rest of
+    // this unit's ladder.
+    //
+    // The write enable is the allocate that actually TAKES a slot — the `take`
+    // term of the per-entry blocks with the entry decode factored out. Gating
+    // it on `!alloc_full` costs one AND and makes the write EXACTLY as
+    // conditional as the flop array's was, so the read-during-write argument
+    // does not have to lean on the `alloc_full` input contract being honored.
+    logic              meta_wen;
+    logic [META_W-1:0] erd_meta_rd;
+    logic [META_W-1:0] drain_meta_rd;
+
+    assign meta_wen = alloc_valid_q && !alloc_full;
+
+    // Bank 0 — the entry-read port's. `erd_req_idx_q` is the presented request
+    // index (a flop output of the controller), so the lookup sits between that
+    // register and this unit's own entry-read rank: same cycle in, same rank
+    // out, N -> N+1 exactly as the AND-OR mux it replaces.
+    prim_ram_mlab #(
+        .WIDTH (META_W),
+        .DEPTH (NUM_MSHRS)
+    ) u_meta_erd (
+        .clk   (clk),
+        .wen   (meta_wen),
+        .waddr (free_idx),
+        .wdata (alloc_meta_q),
+        .raddr (erd_req_idx_q),
+        .rdata (erd_meta_rd)
+    );
+
+    // Bank 1 — the drain candidate's. `drain_idx` is the combinational pick off
+    // the committed file, which is what the candidate rank has always latched
+    // its record from; the lookup joins that same cone one element deeper and
+    // terminates at the same rank on the same cycle.
+    prim_ram_mlab #(
+        .WIDTH (META_W),
+        .DEPTH (NUM_MSHRS)
+    ) u_meta_drain (
+        .clk   (clk),
+        .wen   (meta_wen),
+        .waddr (free_idx),
+        .wdata (alloc_meta_q),
+        .raddr (drain_idx),
+        .rdata (drain_meta_rd)
+    );
+
     // ---- allocate result and the external read request ----------------------
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -629,25 +737,23 @@ module l1_mshr #(
     end
 
     // ---- the entry read port ------------------------------------------------
-    // One-hot AND-OR over the file, registered — the same read shape
-    // `l1_data_array` uses, and the reason this port costs a cycle: a
-    // combinational forward path out of a module is forbidden by the tree's
-    // discipline, and putting the mux in the controller would only move it.
-    // METADATA ONLY: the primary's record is what its drain replays with, and
-    // the drain reads the line out of the ARRAY, so nothing wide travels here
-    // but `META_W`.
+    // One-hot AND-OR over the narrow fields plus bank 0's asynchronous lookup,
+    // both registered into one rank — the same read shape `l1_data_array` uses,
+    // and the reason this port costs a cycle: a combinational forward path out
+    // of a module is forbidden by the tree's discipline, and putting the mux in
+    // the controller would only move it. METADATA ONLY: the primary's record is
+    // what its drain replays with, and the drain reads the line out of the
+    // ARRAY, so nothing wide travels here but `META_W`.
     logic [LADR_W-1:0] erd_line_addr_mux;
     logic              erd_is_store_mux;
     logic              erd_secondary_mux;
     logic              erd_chained_mux;
-    logic [META_W-1:0] erd_meta_mux;
 
     always_comb begin
         erd_line_addr_mux = '0;
         erd_is_store_mux  = 1'b0;
         erd_secondary_mux = 1'b0;
         erd_chained_mux   = 1'b0;
-        erd_meta_mux      = '0;
         for (int unsigned k = 0; k < NUM_MSHRS; k++) begin
             if (erd_oh[k]) begin
                 erd_line_addr_mux = erd_line_addr_mux |
@@ -655,7 +761,6 @@ module l1_mshr #(
                 erd_is_store_mux  = erd_is_store_mux  | is_store_q[k];
                 erd_secondary_mux = erd_secondary_mux | is_secondary_q[k];
                 erd_chained_mux   = erd_chained_mux   | next_valid_q[k];
-                erd_meta_mux      = erd_meta_mux      | meta_q[k*META_W +: META_W];
             end
         end
     end
@@ -676,7 +781,7 @@ module l1_mshr #(
             erd_is_store_q  <= erd_is_store_mux;
             erd_secondary_q <= erd_secondary_mux;
             erd_chained_q   <= erd_chained_mux;
-            erd_meta_q      <= erd_meta_mux;
+            erd_meta_q      <= erd_meta_rd;
         end
     end
 
@@ -692,20 +797,17 @@ module l1_mshr #(
     logic [LADR_W-1:0] drain_line_addr_mux;
     logic              drain_is_store_mux;
     logic              drain_last_mux;
-    logic [META_W-1:0] drain_meta_mux;
 
     always_comb begin
         drain_line_addr_mux = '0;
         drain_is_store_mux  = 1'b0;
         drain_last_mux      = 1'b0;
-        drain_meta_mux      = '0;
         for (int unsigned k = 0; k < NUM_MSHRS; k++) begin
             if (drain_oh[k]) begin
                 drain_line_addr_mux = drain_line_addr_mux |
                                       line_addr_q[k*LADR_W +: LADR_W];
                 drain_is_store_mux  = drain_is_store_mux | is_store_q[k];
                 drain_last_mux      = drain_last_mux     | (~next_valid_q[k]);
-                drain_meta_mux      = drain_meta_mux     | meta_q[k*META_W +: META_W];
             end
         end
     end
@@ -726,7 +828,7 @@ module l1_mshr #(
             drain_line_addr_q <= drain_line_addr_mux;
             drain_is_store_q  <= drain_is_store_mux;
             drain_last_q      <= drain_last_mux;
-            drain_meta_q      <= drain_meta_mux;
+            drain_meta_q      <= drain_meta_rd;
         end
     end
 

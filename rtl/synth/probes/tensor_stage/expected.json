@@ -10,5 +10,9 @@
   },
   "worst_setup_slack_ns": {
     "ge": 0
+  },
+  "mlab": {
+    "eq": 0,
+    "expect": "The LUTRAM sibling of the m10k rule-2 assertion: this unit's storage posture names no MLAB consumer, and inferred LUTRAM is invisible to the m10k equality. Harvested from the fit report's RAM summary (parse_fit --fit-rpt); a nonzero count is storage inferred behind the design's back."
   }
 }

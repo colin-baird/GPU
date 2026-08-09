@@ -20,6 +20,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_l1_mshr
 # honest measurement — if it needs help to close, that is the finding.
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE l1_mshr.sv
 set_global_assignment -name SYSTEMVERILOG_FILE l1_pin_file.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_l1_mshr.sv

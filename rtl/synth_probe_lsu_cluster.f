@@ -2,6 +2,7 @@
 # file list: lsu_cluster.f plus the probe wrapper. Hand-synced to
 # rtl/synth/probes/lsu_cluster/setup.tcl until the generator lands.
 core/lsu_pkg.sv
+prim/prim_ram_mlab.sv
 prim/prim_ram_sdp.sv
 prim/prim_ram_sdp_be.sv
 common/fifo_reg.sv

@@ -5,6 +5,7 @@
 # l1_mshr.f, l1_data_array.f, l1_fill_skid.f and lsu_mem_cluster.f, deduped,
 # in dependency order (packages first, then prim -> common -> core).
 core/lsu_pkg.sv
+prim/prim_ram_mlab.sv
 prim/prim_ram_sdp.sv
 prim/prim_ram_sdp_be.sv
 common/fifo_reg.sv

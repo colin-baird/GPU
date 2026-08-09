@@ -54,7 +54,7 @@ source sets.
 
 | File list | Top | Notes |
 |-----------|-----|-------|
-| `prim_mult8_s.f`, `prim_mult8_s_p2.f`, `prim_ram_sdp.f`, `prim_ram_sdp_be.f` | the four wrappers | standalone |
+| `prim_mult8_s.f`, `prim_mult8_s_p2.f`, `prim_ram_sdp.f`, `prim_ram_sdp_be.f`, `prim_ram_mlab.f` | the five wrappers | standalone -- each is a single file with no package |
 | `pipe_delay.f`, `fifo_reg.f`, `fifo_ram.f`, `butterfly_net.f` | the four common blocks | `fifo_ram.f` pulls in `prim_ram_sdp`; `butterfly_net.f` is a single file, package-free |
 | `tensor_array.f`, `tensor_mem.f`, `tensor_cmd_fe.f`, `tensor_stage.f`, `tensor_seq.f`, `tensor_drain.f` | the six tensor units | each is its own transitive set |
 | `tensor_core_cluster.f` | `tensor_core_cluster` | the union of the six, deduped, in dependency order |
@@ -63,11 +63,11 @@ source sets.
 | `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
 | `l1_bank_array.f` | `l1_bank_array` | `prim_ram_sdp_be` then the bank array -- the L1's storage, no package |
 | `l1_data_array.f` | `l1_data_array` | `prim_ram_sdp_be`, `l1_bank_array`, then the unit; package-free -- the geometry travels as module parameters |
-| `l1_mshr.f` | `l1_mshr` | `lsu_pkg` then the unit -- the id space and the line geometry come from the package the transport also reads |
+| `l1_mshr.f` | `l1_mshr` | `lsu_pkg`, then `prim_ram_mlab` (the two metadata banks), then the unit -- the id space and the line geometry come from the package the transport also reads |
 | `l1_fill_skid.f` | `l1_fill_skid` | `lsu_pkg`, then `prim_ram_sdp` and `common/fifo_ram` (the beat queue's storage), then the unit |
 | `l1_pin_file.f` | `l1_pin_file` | the unit alone -- it is set-indexed, takes no address and reads nothing from `lsu_pkg` |
 | `mem_bus_wrapper.f` | `mem_bus_wrapper` | `lsu_pkg` first, then `common/fifo_reg` (the pending-read-id queue), then the wrapper |
-| `lsu_mem_if.f` | `lsu_mem_if` | `lsu_pkg`, `common/fifo_reg` (four queue instances), then the transport |
+| `lsu_mem_if.f` | `lsu_mem_if` | `lsu_pkg`, `prim_ram_mlab` (the WRITE_Q payload ring), `common/fifo_reg` (four queue instances, the write queue's reduced to its control half), then the transport |
 | `lsu_mem_cluster.f` | `lsu_mem_cluster` | the union of `lsu_mem_if.f` and `mem_bus_wrapper.f`, deduped, in dependency order |
 | `lsu_l1.f` | `lsu_l1` | `lsu_pkg` then the unit -- the controller instantiates NOTHING, so its list is the shortest of any `rtl/core/` top |
 | `l1_cluster.f` | `l1_cluster` | the union of `lsu_l1.f`, the four L1 leaf lists, `l1_fill_skid.f` and `lsu_mem_cluster.f`, deduped, in dependency order -- the whole cache |
@@ -76,7 +76,7 @@ source sets.
 | `lsu_coalescer.f` | `lsu_coalescer` | `lsu_pkg` then the unit -- like `lsu_l1`, it instantiates nothing and every state element is fabric |
 | `lsu_gather_file.f` | `lsu_gather_file` | `lsu_pkg`, then `prim_ram_sdp_be` (the values RAM), then the unit |
 | `lsu_cluster.f` | `lsu_cluster` | the union of `l1_cluster.f`, `lsu_agen.f`, `lsu_addr_fifo.f`, `lsu_coalescer.f` and `lsu_gather_file.f`, deduped, in dependency order -- the whole load/store unit |
-| `synth_probe_*.f` (17) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_l1_mshr.f` is the one that merges TWO independent designs' lists (`l1_mshr` and `l1_pin_file` share no wire -- see its probe row). The four LSU front-end probes carry their file sets in `setup.tcl` alone and ship no `.f` |
+| `synth_probe_*.f` (18) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_ram_mlab.f` is the newest (P28, the MLAB wrapper's standalone fit assertion: the wrapper file plus the probe top). `synth_probe_l1_mshr.f` is the one that merges TWO independent designs' lists (`l1_mshr` and `l1_pin_file` share no wire -- see its probe row). The four LSU front-end probes carry their file sets in `setup.tcl` alone and ship no `.f` |
 
 ### CMake integration
 
@@ -147,11 +147,20 @@ L4 (fit/STA) is **not** a CTest -- see `rtl/synth/`.
 Contract rule 2: no inferred or instantiated RAM, ROM, or multiplier of width >= 8x8 anywhere outside
 this directory. Every wrapper ships four artifacts in one changeset -- (1) a behavioral model,
 (2) a Quartus mapping, (3) a standalone fit assertion, (4) documented semantics sourced from Intel's
-handbooks. In three of the four wrappers the inference template **is** the behavioral model, so
+handbooks. In four of the five wrappers the inference template **is** the behavioral model, so
 artifacts 1 and 2 cannot diverge. `prim_ram_sdp_be` is the exception -- P16 refuted inference for
 byte enables, so its mapping is an explicit `altsyncram` and its two artifacts are separate texts,
 checkable against each other only by the fit. Adding, resizing, or re-mapping a wrapper updates
 `fpga_resource_budget.md` in the same changeset.
+
+**Two storage technologies, chosen by width-per-row and by whether the read may cost a cycle.**
+`prim_ram_sdp` / `prim_ram_sdp_be` are M10K blocks: the block prices a word by its WIDTH (widest
+simple-dual-port mode x40), so a 1,300-bit record costs `ceil(1300/40)` = 33 blocks whatever the
+depth, and a 4-deep file of such records burns 33 blocks to hold 1.3% of them. `prim_ram_mlab` is
+LUTRAM: 32x20 bits per MLAB, so the same file costs `ceil(1300/20)` = 65 MLABs -- LABs out of the
+fabric pool rather than blocks -- and its read is ASYNCHRONOUS, which is what lets a
+flops-to-LUTRAM conversion be schedule-free. Wide-and-shallow with a read that must land this cycle
+goes to the MLAB wrapper; everything else goes to the M10K wrappers.
 
 ### `prim/prim_ram_sdp.sv`
 
@@ -236,6 +245,76 @@ not, so a consumer that never masks instantiates `prim_ram_sdp`.
   0 DSP / 17 ALM / 52 regs, slack +3.589 ns**, byte-for-byte the P5 footprint, so the feature is
   free and the selector macro provably reached the wrapper. `OUTPUT_REG=0` is lint- and TB-clean
   but has no fit datapoint (see AMBIGUITY 2 above).
+
+### `prim/prim_ram_mlab.sv`
+
+Simple-dual-port **LUTRAM** (1 synchronous write port + 1 **asynchronous** read port, one clock, no
+read enable), `WIDTH` x `DEPTH`, mapped to Cyclone V MLABs. It exists for the shape the M10K wrappers
+price badly -- a handful of very wide rows -- and it is the tree's named ALM-recovery lever: the SM's
+largest recoverable line items were wide-shallow flop files behind wide read muxes, and this wrapper
+is what they convert into. Consumers: `l1_mshr`'s metadata plane (two replicated banks) and
+`lsu_mem_if`'s WRITE_Q payload ring.
+
+- **The asynchronous read is the whole reason it is a separate wrapper**, not a `prim_ram_sdp`
+  parameterization. `rdata` is a continuous function of `raddr` and the array contents -- a
+  COMBINATIONAL output, which `timing_discipline.md` forbids for an ordinary stage boundary and which
+  is exactly what this primitive sells. It is not a pipeline stage and adds no cycle: in the
+  consumer's cycle it is a combinational element in series with whatever drives `raddr` (a registered
+  index) and whatever consumes `rdata` (a flop, or a shallow cone into one). The consumer classifies
+  the LOOKUP; the boundary it publishes is still its own register. That is the same shape as reading
+  a flop array through a mux, which is what the wrapper replaces, and it is why both conversions were
+  schedule-free. **The port carries no `_q` suffix**, deliberately, so the asynchrony is visible at
+  every instantiation (`rtl_coding_standard.md` § Cross-module interfaces).
+- **Artifact 4** is sourced from CV-52002 (the Cyclone V handbook's embedded-memory and LAB chapters)
+  and UG-01068, quoted by table number. Load-bearing clauses: **geometry** -- an MLAB is 32x20 SDP
+  bits and an MLAB *is a LAB spent as memory*, so the cost rule is `ceil(WIDTH/20) x ceil(DEPTH/32)`
+  MLABs = ten ALMs each and **zero M10K**, with only `DEPTH <= 32` fit-confirmed; **mode** -- simple
+  dual port only, no true dual port on this block, so a second reader is a second BANK (cheap here in
+  a way it never is on an M10K, because the cost is linear in LABs); **no read enable exists** on an
+  MLAB, so `rdata` has no hold behavior to specify; **same-address read-during-write is UNDEFINED**;
+  and **power-up = contents zero, read through to `rdata`** (the MLAB's unregistered-output row reads
+  memory contents rather than clearing, so the zero comes from the array, which the tool fills).
+  Two ambiguities are documented rather than resolved: which edge the MLAB writes on internally (the
+  two sources disagree; the conservative reading states the same-address prohibition over the WHOLE
+  write cycle rather than the instant of the edge), and whether the zero power-up of an *unregistered*
+  output is a device guarantee or a tool default (which is why the contract carries a consumer
+  obligation on top of the modelled value).
+- **The RDW clause is an INPUT contract, the `prim_ram_sdp_be` idiom, and it is stricter than the
+  M10K wrappers' version.** A consumer MUST NOT present `raddr == waddr` in a cycle where `wen` is
+  high; `rdata` is undefined for that whole cycle and the model's old-data answer is an incidental
+  consequence of the nonblocking write, not a promise (deliberately untested). The hazard the handbook
+  names for the MLAB is METASTABILITY, not staleness -- a combinational read of a cell in transition
+  -- which is why no "just avoid the edge" allowance is offered. **The obligation is discharged
+  STRUCTURALLY by both consumers, and only reads that are CAPTURED must be collision-free:** an MSHR
+  allocate targets a FREE entry while every captured read targets a LIVE one (free and live are
+  disjoint by the valid vector); the write ring writes at the tail and reads at the head, and
+  `tail == head` only at size 0 (empty -- nothing captures the read) or size WR_DEPTH (full -- the
+  push is refused, so there is no write). A consumer that cannot make an argument of that kind wants
+  `prim_ram_sdp`.
+- **`no_rw_check` is a contract clause, not a hint.** The declaration carries
+  `(* ramstyle = "MLAB, no_rw_check" *)`. `MLAB` is what forbids the fitter from spending one M10K
+  instead of 65 LABs, or from leaving a 4-deep array in flops; `no_rw_check` is required for
+  correctness of the mapping, because an unregistered-output MLAB physically cannot produce the model's
+  old-data value, so a fitter asked to honor the HDL literally must add fabric bypass logic or refuse
+  the MLAB outright.
+- **Fit: P28 (`rtl-ram-mlab`) HARVESTED 2026-08-09 -- ALL ASSERTIONS PASS at one 640x4 instance:
+  32 MLABs (`ceil(640/20)`, exact, no padding and no width repacking), 0 M10K, 0 DSP, 320 ALMs used
+  for memory over 32 memory LABs (the ten-ALMs-per-MLAB geometry rule, fit-confirmed as an equality),
+  setup slack +0.451 ns** on the path the wrapper exists to sell -- registered index, asynchronous
+  lookup, shallow combinational consumer, flop. The template maps **1:1**, so the P16 fragmentation
+  class did not recur here and artifacts 1 and 2 remain one text. Three details the fit confirmed that
+  no local gate can reach: the map stage inferred an `altdpram` with `RAM_BLOCK_TYPE` = LUTRAM and
+  `OUTDATA_REG` = UNREGISTERED (the inference route arrives at the same megafunction the pre-declared
+  `altdpram` fallback would have instantiated by hand); the RAM summary's read-during-write columns are
+  EMPTY for the instance, which is the physical form of the undefined-collision contract; and the
+  power-up `initial` was emitted as an attached `.mif`, so the zero contents are explicitly loaded
+  rather than left to the default fill. A round-1 fit at the same geometry also measured 32 MLABs but
+  absorbed the probe's read register into the block (`OUTDATA_REG` = OUTCLOCK) -- a free optimization
+  for a consumer that registers the read, and a reminder that a consumer's own flop may migrate into
+  the array; the shipped assertion is the unregistered-output one.
+- **New `parse_fit.py` keys.** MLABs have no fit-*summary* line at all (`Total RAM Blocks` counts M10K
+  only), so this wrapper is why `harvest.sh` passes `--fit-rpt` and why `mlab` / `alm_memory` /
+  `mlab_bits` exist as assertable keys. P28 and both consumer probes gate on `mlab` as an equality.
 
 ### `prim/prim_mult8_s.sv`
 
@@ -1614,6 +1693,29 @@ all** -- a fetched line never enters this unit; the beats in flight live in `l1_
   command record minus the two fields this unit already owns (the operation, implied by `is_store`;
   the row, derived from the line address): size 2 + signed 1 + mask 32 + offsets 32x7 + payload
   32x32 + tag 16. The field LAYOUT is the controller's and is deliberately not restated.
+- **The metadata plane is TWO REPLICATED `prim_ram_mlab` BANKS; everything else stays in flops.**
+  `META_W x NUM_MSHRS` is 97% of the file's bits and the only part the unit never DECODES, so it is
+  the one field that can leave the fabric. It was `NUM_MSHRS x META_W` registers behind two wide
+  one-hot AND-OR read muxes -- the worst shape fabric has and the worst shape an M10K has (33 blocks
+  to hold four records). TWO banks because an MLAB is simple-dual-port only and this unit has two
+  independent readers that must both be served every cycle (the entry-read port and the
+  always-published drain candidate); replication is LUTRAM's standard answer and is cheap here
+  because the cost is linear in LABs. Both banks take the SAME allocate write, so their contents are
+  identical at every instant and neither is authoritative. **No schedule moves**: each bank's `rdata`
+  stands exactly where the combinational mux stood, the flop that publishes the record is the same
+  flop with the same enable on the same cycle, and the lookup is a combinational element INSIDE one
+  cycle rather than a boundary. The valid/chain/candidate/receipt/line-address state stays in flops,
+  where the scan logic needs it in parallel.
+- **The wrapper's same-address input contract is discharged structurally, and only for CAPTURED
+  reads.** The only write is an allocate, which targets the free slot `~valid_q` picked; every read
+  whose value is CAPTURED targets a VALID row (the entry-read register loads only under
+  `erd_req_valid_q`, the candidate register only under `drain_hit`, whose index comes from `sec_head`
+  = `valid_q` ANDed with the head test). Free and live are disjoint, so a captured read is never a
+  collision. On a cycle a bank's result is NOT captured its address is a don't-care and may name the
+  row being written -- `rdata` is undefined for that cycle and nothing consumes it, which is the same
+  allowance the write ring takes for an empty-queue head read. Power-up needs no allowance either:
+  both readers capture only at indices whose valid bit is set, and an entry's valid bit and its
+  metadata are written on the same edge.
 - **The cycle contract**, pinned in the header and by the TB. Everything a cycle presents resolves
   against the file state at the START of that cycle and commits at its end. An allocate presented at
   N publishes `alloc_done_q` / `alloc_idx_q` / `alloc_secondary_q` at N+1, and for a PRIMARY the
@@ -1681,8 +1783,9 @@ all** -- a fetched line never enters this unit; the beats in flight live in `l1_
   per-LINE state over 4 entries, and the SIM puts them in different places for the same reason (the
   pin is a `CacheTag` bit, not a member of `MSHRFile`).
   It lives in `l1_pin_file`; the split also separates two rule-2 risk classes for the fit probe --
-  a 4-deep file of very wide records is an MLAB/M10K PACKING risk, a 256-entry set-indexed vector is
-  the P13 INFERENCE class, and one assertion over both could not say which fired.
+  a 4-deep file of very wide records is an MLAB/M10K PACKING risk (now a deliberate MLAB mapping,
+  gated as `mlab == 130`), a 256-entry set-indexed vector is the P13 INFERENCE class, and one
+  assertion over both could not say which fired.
 - **Registered divergences vs the timing model** (both to be absorbed or accepted at the controller
   step, per the standing small-divergence policy): the ENTRY READ costs a cycle the sim's direct
   `current_at()` does not (combinational forward data out of a module is forbidden, and putting the
@@ -1693,10 +1796,28 @@ all** -- a fetched line never enters this unit; the beats in flight live in `l1_
 - **Registered divergence added with the streamed fill:** the primary's release moves from its
   install to its drain completion, so MSHR occupancy -- and the `MSHR_FULL` window with it -- is
   wider than the timing model's by the install-to-drain-completion distance.
+- **Fit (P20, composed with `l1_pin_file`).** The MLAB round HARVESTED 2026-08-09 -- **all
+  assertions pass: mlab == 130 exact (two banks of `ceil(1299/20)` = 65), 1,300 ALMs used for memory,
+  0 M10K, 0 DSP, 2,538 ALM / 1,838 registers total, setup slack +0.461 ns.** Against round 3's
+  flop-plane baseline (5,421 ALM / 9,807 regs / +0.18 ns) that is **-2,883 ALM (-53%) and -7,969
+  registers**, and the timing margin IMPROVED. By entity, `l1_mshr` itself is 1,441.5 ALM -- of which
+  1,300 is the two banks' memory -- leaving **141.5 ALM of fabric logic and 250 registers for the
+  whole unit**; `l1_pin_file` is unchanged at 311.2 ALM / 264 regs. **The registers fell further than
+  the 5,196 the metadata plane holds, and the reason is the P28 round-1 phenomenon happening for
+  real: the fit's RAM summary reports `Port B Output Registers: yes` on BOTH banks**, i.e. the fitter
+  absorbed each consumer's ~1,299-bit capture rank INTO the MLAB's own output register bank
+  (5,196 + 2,657 = 7,853 of the 7,969). That is a free optimization and NOT a schedule change -- the
+  register is still one register clocked at the same edge under the same enable, just inside the
+  array -- but it means the shipped instances run with a REGISTERED output, so artifact 4's power-up
+  clause flips from "read memory contents" to "cleared"; both readers discharge the power-up
+  obligation structurally either way, and the registered form is the safer of the two. The new
+  critical family is the predicted one in its absorbed form -- `is_secondary_q[3]` (the chain-head
+  scan) into the drain bank's `dataout_reg[*]` -- so the drain-candidate leg is the unit's period, at
+  +0.461.
 - **Status / ladder:** L0 green (`rtl_lint_l1_mshr`, `rtl_lint_l1_mshr_eight`,
   `rtl_yosys_smoke_l1_mshr`); L1 SMOKE only -- `tb/l1_mshr/`, both `--x-assign` modes -- under the
   open settle-first window; L2/L3 pending a cache controller and a boundary capture at this edge;
-  **L4 SYNTH-PENDING (P20, composed with `l1_pin_file`)**.
+  **L4 harvested (P20 above), and re-harvested at every storage change.**
 
 ### `core/l1_fill_skid.sv`
 
@@ -1856,13 +1977,34 @@ writes (§5.6.1) and the cache keeps no per-write accounting.
   of duplicated line payload, or even one line's worth. The two halves meet on the read's LAST beat:
   that beat pushes the metadata and is the §5.3.4 receipt.
 - **The write queue IS the §5.3.2 write buffer**, holding masked store records shaped as
-  `LINE_BEATS x {256 b data, 32 b enables}` plus a line address, and `wr_req_stall` IS
-  `WRITE_BUFFER_FULL`. The record's data and enables live in a `fifo_reg` (where the `EN_REPL`
-  fan-out knob applies to the wide payload); the **line addresses are a field of the same queue**,
-  head-compacted beside it under the SAME push, pop and insertion index and taking their occupancy
-  from that queue's `size_q`, because the screen must compare EVERY entry at once and `fifo_reg`
-  publishes only its head (exposing its entry array would fork the documented `fifo_reg` /
-  `fifo_ram` port-identity contract, whose RAM-backed half cannot expose entries).
+  `LINE_BEATS x {256 b data, 32 b enables}` = `WR_REC_W` 1,152 b, plus a line address, and
+  `wr_req_stall` IS `WRITE_BUFFER_FULL`. **The RECORDS live in a `prim_ram_mlab` RING; the queue's
+  CONTROL does not move.** A 4-deep file of ~1,150-bit records is the worst shape fabric has and the
+  worst shape an M10K has (`ceil(1152/40)` = 29 blocks for four records), and the natural MLAB shape
+  at `ceil(1152/20)` = 58 LUTRAM blocks. So the payload is written at a tail pointer on the push and
+  read ASYNCHRONOUSLY at a head pointer, while the OCCUPANCY stays exactly where it was -- in the
+  same `fifo_reg` instance reduced to its control half (`WIDTH 1`): `wr_req_stall` is still that
+  instance's `full_q`, `wr_q_size_q` its `size_q`, `head_valid_q` still says a record is available,
+  and the two pointers move on the same push and pop events the counter does, so there is ONE
+  occupancy and one source of truth. The ring replaces a head-COMPACTING shift of
+  `WR_DEPTH x WR_REC_W` flops with two pointer counters -- entries no longer move, the pointers
+  travel instead -- so the wide entry-enable fan-out the `EN_REPL` knob exists to relieve is gone
+  from this queue entirely (the knob still applies to the read-side queues, which flop their
+  payloads). The swap is schedule-free because the asynchronous head read stands where the shift's
+  head tap stood, in front of the same registered beat presenter. The wrapper's same-address input
+  contract is discharged by the pointers: `tail - head == size` modulo `WR_DEPTH` every cycle, so
+  `tail == head` only at size 0 (empty -- `wr_q_head_valid_q` is low, `take_wr` is false, nothing
+  captures the read) or size `WR_DEPTH` (full -- `wr_req_stall` refuses the push, so there is no
+  write). `WR_DEPTH` is guarded to a power of two at elaboration, which is what makes the modular
+  argument exact.
+  The **line addresses are a field of the same queue, kept separately**: head-compacted in FLOPS
+  under the SAME push, pop and insertion index and taking their occupancy from that queue's
+  `size_q`, because the screen must compare EVERY entry at once and no single-read-port structure
+  can serve that. The array is narrow (`WR_DEPTH x LADR_W`), so compaction costs nothing there, and
+  keeping it compacted rather than ring-indexed beside the payload leaves the screen's comparand,
+  its thermometer and the head address `req_addr_q` takes bit-for-bit what they were.
+  The COMPOSE/staging slot where the array's taps merge byte-enable-qualified stays in flops too --
+  it is the merge surface, not queue storage.
 - **The read-ordering screen** (§5.3.2, §5.4) lives here because this is where the write buffer and
   both read requesters meet: a read head whose line address matches any buffered write does not win
   the arbitration that cycle and the queued write goes instead. The comparison covers the
@@ -1914,7 +2056,23 @@ writes (§5.6.1) and the cache keeps no per-write accounting.
   a third `write-swap` ordering arm on the workload fixture) and **L3**
   (`tb/lockstep/lockstep_lsu_mem_if.cpp`, against the sim's `FixedLatencyMemory` object, with
   `dut-input-drop` / `ref-value` comparator self-checks -- the freeze-keyed arms do not apply to a
-  boundary with no stall pin), both at composed `lsu_mem_cluster` scope. L4 is P17 -- P17 HARVESTED 2026-08-05: ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, +0.567 ns (150 MHz closed standalone).
+  boundary with no stall pin), both at composed `lsu_mem_cluster` scope. L4 is P17 -- harvested
+  2026-08-05 on the pre-narrowing shape (ALL PASS -- 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs,
+  +0.567 ns) and again 2026-08-08 on the narrowed transport with the registered screen verdict
+  (3,716 ALM / 8,502 regs, +0.711 ns). **The MLAB round HARVESTED 2026-08-09 -- all assertions pass:
+  mlab == 58 exact (`ceil(1152/20)`, 4,608 implementation bits = 4 x 1,152 with no padding),
+  580 ALMs used for memory, 0 M10K, 0 DSP, 2,363 ALM / 3,899 registers, setup slack +0.532 ns.**
+  Against the flop-queue baseline that is **-1,353 ALM (-36%) and -4,603 registers** (the predicted
+  net was -4,604: 4,608 payload flops out, two 2-bit pointers in). By entity, `lsu_mem_if` is
+  1,714.6 ALM / 1,986 regs, of which `prim_ram_mlab:u_wq_rec` is 580.5 ALM / 58 MLABs / 2 flops; the
+  `fifo_reg:u_wr_q` control half is down to **3.5 ALM / 5 registers**. The RAM summary confirms the
+  1:1 mapping again at a second width -- Type MLAB, Simple Dual Port, 58 blocks, 0 M10K, RDW mode
+  columns empty, a `.mif` attached -- and here the read stayed **unregistered** (`Port B Output
+  Registers: no`), the opposite of what the fitter chose for the MSHR banks, because this consumer's
+  capture flop sits behind a beat slice rather than directly on the read. Slack dipped 0.711 ->
+  0.532; the predicted LUTRAM cone did NOT lead. The worst family is the wrapper FSM's beat-advance
+  enable (`state_q.MBW_WRITE` -> `wbeat_q[0]~0`, fan-out 288, into `req_wdata_q[*].ena`) -- two
+  logic levels, 66% interconnect -- i.e. the presenter's control cone, not its data source.
   **The L1 and L3 collateral is one cycle stale against the registered screen verdict** and stays
   red until a realignment pass shifts its read-submission expectations (`UNTESTED.md`, RTL
   external-memory path); L0, the L2 replays and the mutation arms are unaffected.
@@ -2045,9 +2203,13 @@ face (§5.3.3), the Avalon-MM face (§5.6.1, `lsu_mem_cluster`'s verbatim) and t
   `rtl_lint_l1_cluster_512`, `rtl_yosys_smoke_l1_cluster`); smoke TB landed (`tb/l1_cluster/`, 10
   cases / 474 assertions, both X modes -- the flat-memory end-to-end suite that caught the two
   composed-only corruption bugs, both fixed in the array-command-rank round); settle-first window
-  OPEN for the remaining rungs. **L4: resources CLOSED (40 M10K exact / 0 DSP, all three rounds);
-  timing INFORMATIONAL by user decision 2026-08-08** (the composed-cluster posture -- see the probe
-  row).
+  OPEN for the remaining rungs. **L4: resources CLOSED (40 M10K exact / 0 DSP, all four rounds, plus
+  `mlab == 188` exact from the 2026-08-09 MLAB round -- 130 MSHR + 58 write ring, with the M10K count
+  unmoved because MLABs are LABs spent as memory); timing INFORMATIONAL by user decision 2026-08-08**
+  (the composed-cluster posture -- see the probe row). The MLAB round measured **14,714 ALM /
+  12,139 regs (-4,389 / -12,567 vs round 3) at -1.973 informational slack (+1.015 better)**, with the
+  violator family still `l1_data_array`'s own gather AND-OR (`bg_off_q` -> `md_word_q`) and no cone
+  from either conversion.
 
 ### `core/lsu_agen.sv`
 
@@ -2302,10 +2464,13 @@ reduction, in the `l1_cluster` / `lsu_mem_cluster` / `tensor_core_cluster` tradi
   end-to-end DATA correctness is checkable at all. SVA, mutation arms and L2/L3 wait on the settled
   shape and on boundary captures at the dispatch and coalescer edges. **L4: P27 RESOURCES CLOSED --
   85 M10K exact (40 `l1_cluster` + 13 `lsu_addr_fifo` + 32 `lsu_gather_file`, each separately
-  fit-confirmed) and 0 DSP, harvested on the round-2 netlist 2026-08-09; TIMING IS INFORMATIONAL**
-  under the composed-cluster posture of P10/P12/P23, read against named violator families rather
-  than a threshold. A **round-3 refit is in flight** to re-check the resource equalities and the path
-  report after the round-3 internal changes -- see the probe row and `/UNTESTED.md`.
+  fit-confirmed) and 0 DSP, re-confirmed at the 2026-08-09 MLAB round together with the new
+  `mlab == 188` equality; TIMING IS INFORMATIONAL** under the composed-cluster posture of
+  P10/P12/P23, read against named violator families rather than a threshold. The MLAB round measured
+  **17,021 ALM / 18,410 regs (-4,826 / -12,232) at -2.064 informational slack on the same recorded
+  raised-effort basis**, putting the whole LSU at 41% of the device; 97/100 top launches remain
+  inside `l1_data_array`, every named regression class is clear, and no cone from either conversion
+  appears -- see the probe row.
 
 ---
 
@@ -2368,6 +2533,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/prim_mult8_s_p2/` | `tb_prim_mult8_s_p2.cpp` | the same sweep through the 2-stage pipe, plus `en`-gating freeze checks |
 | `tb/prim_ram_sdp/` | `tb_prim_ram_sdp.cpp` | the documented M10K semantics: power-up zeros, the `OUTPUT_REG` latency table, the "`rdata_q` only moves on an accepted read" hold rule. Same-address RDW is **deliberately not tested** -- the contract leaves it undefined |
 | `tb/prim_ram_sdp_be/` | `tb_prim_ram_sdp_be.cpp` | the same documented-M10K-semantics reference plus the byte-enable delta: every one of the 16 masks over a fresh background, each single lane in isolation, a 2,000-write random stream against a software merge model, `wen` gating the write whatever `wben` says, and `wen && wben == 0` as a defined no-op (specifically not a zero-fill); plus three artifact-4 timing cases from the settle pass: the read output moving only at a clock edge (both `OUTPUT_REG` values), a masked write visible to the **next accepted** read (the tightest case the mixed-port contract does define), and neighbour-address independence. Same-address RDW is **deliberately not tested** -- masked lanes included, the contract leaves the whole word undefined |
+| `tb/prim_ram_mlab/` | `tb_prim_ram_mlab.cpp` | the documented MLAB semantics, and specifically the clauses that differ from `prim_ram_sdp`: power-up presenting all-zero CONTENTS through an unregistered output, the read following `raddr` **within the cycle** (no clock edge between address and data), a write visible to a read the cycle after its edge, address independence, one write plus one NON-COLLIDING read every cycle, and `rdata` having **no state of its own** (no enable, no hold). Same-address RDW is **deliberately not tested** -- the contract leaves it undefined and states it as an obligation on the consumer |
 | `tb/pipe_delay/` | `tb_pipe_delay.cpp` | the documented contract at WIDTH=8/DEPTH=4; `DEPTH=0` is exercised in-system by the array's skew instances |
 | `tb/fifo_ram/`, `tb/fifo_reg/` | `tb_fifo_{ram,reg}.cpp` | the same `fifo_common` scenarios, instantiated per module |
 | `tb/fifo_equiv/` | `tb_fifo_equiv.cpp` | the **interchangeability claim** checked directly: one stimulus, both DUTs, every registered output compared every cycle -- the one property neither unit TB can establish alone |
@@ -2508,7 +2674,7 @@ laptop VM with no availability guarantee; a submitted-but-unharvested or unsubmi
 | File | Purpose |
 |------|---------|
 | `clocks.sdc` | the 150 MHz target: `create_clock -period 6.667` on `clk` |
-| `parse_fit.py` | parses a fit/STA summary pair into JSON and checks it against an `expected.json` of `eq`/`le`/`ge` constraints; nonzero exit on any violation. An `expect` key is informational only |
+| `parse_fit.py` | parses a fit/STA summary pair into JSON and checks it against an `expected.json` of `eq`/`le`/`ge` constraints; nonzero exit on any violation. An `expect` key is informational only (a mismatch warns, never fails), which is how the assertion files carry their diagnosis prose beside the constraint. `--fit` yields `alm` / `registers` / `dsp` / `m10k` / `pins` / `fitter_status` from the fit SUMMARY; `--sta` yields `worst_setup_slack_ns` (worst across all clocks and corners). **`--fit-rpt` yields the LUTRAM keys `mlab` / `alm_memory` / `mlab_bits`**, which have no fit-summary line at all -- an MLAB is a LAB spent as memory, so it is counted in the ALM/LAB ledger and NOT under "Total RAM Blocks" (which counts M10K only). Keys appear only when their line is found, so passing `--fit-rpt` for a design with no LUTRAM is a harmless no-op |
 | `report_paths.tcl` | detailed setup-path reports for hot-spot analysis at the slow 1100 mV / -40 C corner: `<rev>.paths_full.rpt` (top 100 paths, node-by-node) and `<rev>.paths_pairs.rpt` (worst path per register pair, 5000 pairs) |
 
 ### Probes
@@ -2542,16 +2708,17 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P15 (**SUPERSEDED by P18** -- the datapath it measured is rebuilt as `l1_data_array`; its numbers stand as the compose-in-fabric baseline) | `synth_probe_line_port` (`line_port_net` at `BEAT_LANES = 8`) -- `rtl-line-port` | **ROUND 1 HARVESTED 2026-08-02: resources PASS, timing FAILS** -- 0 M10K / 0 DSP (rule 2 held), 9,553 ALM / 5,034 regs, slack **-6.18 ns** / TNS -14,958. The worst family launched entirely from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns: the `BEATS`:1 select over the wide operand record in series with the decode, the routing and the byte shaping. **ROUND 2 HARVESTED 2026-08-02:** the beat-group rank split (latency- and throughput-invariant) measured **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP, slack -4.68 ns**; the rank cost exactly its register floor and the beat-counter family cleared, leaving the **gather read cone** as the worst (~10.6 ns as built). The campaign paused there pending the store-side architecture decision, which landed as compose-in-array (P16); the gather cone survives that rebuild unchanged and P18 is the resumed round 1 |
 | P18 | `synth_probe_l1_data_array` (`l1_data_array` at `BEAT_LANES = 8`, 256 lines x 128 B as 32 byte-enabled banks, with the compose tap loaded) -- `rtl-l1-data-array` | `l1_data_array/expected.json`: **M10K == 32**, DSP == 0, fitter Successful. **ROUND 1 HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 32 M10K / 0 DSP / 8,638 ALM / 4,196 regs, slack -5.764 ns.** Both authored questions answered. (a) The storage, as a rule-2 assertion AND the wrapper's open AMBIGUITY 2: 32 x `prim_ram_sdp_be` 256x32 cost exactly 1 M10K each **with the output register bypassed** -- `byteena_a` survives it, no per-byte decomposition (P16 round 1's failure would have been 128 blocks at this scale) and no cross-block packing. (b) The logic, as the resumed lane<->line campaign: 8,638 vs P15's 9,739 ALM, register delta -1,153 -- the line register and its feedback loop were only ~1.1 K, so the byte-priority select, which compose-in-array keeps at full width, is the store compose's dominant cost. Timing is the campaign's open half: every top pair launched from the banks' flow-through read path into `out_data_q[*]` at ~9.4-9.7 ns data delay plus ~2.5 ns adverse block->fabric skew. **ROUND 2 SHIPPED 2026-08-05, RE-PROBE PENDING** (user call between the two +1-cycle remedies): banks to `OUTPUT_REG = 1` -- P16's fit-confirmed shape -- with the beat schedule shifted a cycle, so the result lands at `BEATS + 2` and the regrant moves to the penultimate fabric beat, leaving sustained throughput at one operation per `BEATS` cycles. It takes the flow-through Tco and its skew off the path at the source, and costs ~ +1,090 fabric registers of beat-pipeline staging (a fill's line source, the scatter write row, the operation controls and the result metadata) plus two `ROW_W` comparators in the `cmd_stall` cone. **ROUND 2 HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 32 M10K / 0 DSP / 8,876 ALM / 5,359 regs, slack -4.192 ns**; the flow-through family cleared and the worst became the pure fabric gather cone. **ROUND 3 SHIPPED 2026-08-05, RE-PROBE PENDING** (user decision: take P15's rotate/extend rank): the fabric splits into FABRIC-A (word decode + one-hot AND-OR extraction + the whole store compose) and FABRIC-B (byte rotate + size/sign extend) across a narrow 330-flop mid-rank, at a further +1 cycle -- result at `BEATS + 3` -- with the regrant point, the cadence, the array-read lifetimes and the store turnaround unchanged. **ROUND 3 HARVESTED 2026-08-05 -- ALL PASS: 8,707 ALM / 5,647 regs, slack -2.540 ns; the gather cone CLEARED**, the store compose left as the worst family. **ROUND 4 (compose rank, user decision) HARVESTED 2026-08-05 -- ALL PASS: 8,890 ALM / 6,438 regs, slack -1.314 ns; the compose family CLEARED**, the rank held in fabric flops, the same-row/fill turnaround grown 2 -> 3 cycles as accepted. **ROUND 5 (the `SEL_TERM_LIVE` elaboration gate) HARVESTED 2026-08-05 -- ALL PASS: 8,910 ALM / 6,414 regs, slack -1.711 ns -- the closure evidence** (a smaller design 0.4 ns worse, violators rotated across unrelated shallow families: the placement-noise band). **GATE CLOSED 2026-08-05 (user decision): slack floor -2.0, asserted by `expected.json`; ~119 MHz achieved at the worst fit; 150 MHz closure re-opens at full-SM integration** **REFIT OWED, NOT SUBMITTED -- SYNTH-PENDING:** the write-around adoption deleted `LINE_READ` and added the registered compose tap (+~1,153 registers, a second fan-out off the merge), so the round-5 numbers are superseded on both axes |
 | P19 | `synth_probe_l1_tag_array` (`l1_tag_array` at 256 sets over a 32-bit address space with 128-byte lines, so an 8-bit set index and a **17-bit tag**) -- `rtl-l1-tag-array` | `l1_tag_array/expected.json`: **M10K == 1**, DSP == 0, fitter Successful, **setup slack >= 0 as a GATE**. Two questions. (a) THE STORAGE, as a rule-2 assertion: 256 x 17 = 4,352 bits is well inside one block's 10,240 and inside its x32 width at depth 256, so anything but exactly 1 is a finding -- MORE means a width/depth split or that the 256-bit VALID VECTOR was inferred into RAM behind the design's back (the P13 verdict-sidecar class; here the vector's whole-vector synchronous reset is what makes that impossible, and this assertion is what PROVES that argument rather than asserting it), FEWER means the wrapper's `ramstyle` pin did not hold at this width. (b) THE TIMING, as a gate at the shared 150 MHz constraint: this is the shallowest unit in the LSU tree -- one RAM read, one 17-bit equality, narrow control -- so a failure is a pathology to ESCALATE (a bad mapping, a placement pathology, or the 256:1 valid-vector read mux behaving unlike the LUT tree it looks like), not a campaign to open; there is no cheaper shape to retreat to. ALM (~150-350) and registers (~350, of which the valid vector is 256) are informational. **SUBMITTED? no -- SYNTH-PENDING** |
-| P20 | `synth_probe_l1_mshr` (`l1_mshr` at 4 entries with 1,299-bit request metadata and NO data plane, BESIDE `l1_pin_file` at 256 sets, one chain-pin bit each) -- `rtl-l1-mshr` | `l1_mshr/expected.json`: **M10K == 0**, DSP == 0, fitter Successful, **setup slack >= 0 as a GATE**. The two DUTs share NO wire -- both talk only to the cache controller, which does not exist yet -- so this is not a cluster node and no `l1_*_cluster` module was created for it (contrast `lsu_mem_cluster`, whose halves DO have an internal boundary worth composing); they are probed together because they are one changeset, one budget row and one question. **That question is `m10k == 0`**, with two independent inference candidates the register composition tells apart: the PIN LEDGER's 256-bit chain-pin vector (whose whole-vector synchronous reset is the argument for why inference is impossible), and the MSHR FILE's 4 x 1,299-bit records plus 4 x 1,024-bit fill buffers, a shallow-and-wide 9,292-bit shape a fitter may try to pack into MLABs or a block. Timing is a GATE at 150 MHz and a failure is a **finding to ESCALATE, not a campaign**: **round 1 failed it at -6.096 ns** on the per-set counter RMW, and round 2 deleted that family by re-representing the write-ack pin as an in-order outstanding-set FIFO with match-on-ack (schedule-invariant: the pin still rises at the enqueue edge and falls at the ack edge, and both query pipelines are untouched). The remaining candidates are `l1_mshr`'s 1,299-/1,024-bit one-hot read paths and the two 256:1 x 1-bit query muxes. **ROUND 3 OWED, NOT SUBMITTED -- SYNTH-PENDING:** the write-around adoption deleted the pin file's entire write half (the `wpin_q` vector, the outstanding-set queue, the cap and the ack ports, ~554 registers), so the round-2 numbers (8,643 ALM / 16,495 regs / +0.058 ns) are superseded and the thin margin should relieve. ALM and registers are informational; `expected.json`'s composition needs re-baselining at harvest |
+| P20 | `synth_probe_l1_mshr` (`l1_mshr` at 4 entries with 1,299-bit request metadata and NO data plane, BESIDE `l1_pin_file` at 256 sets, one chain-pin bit each) -- `rtl-l1-mshr` | `l1_mshr/expected.json`: **M10K == 0**, DSP == 0, fitter Successful, **setup slack >= 0 as a GATE**. The two DUTs share NO wire -- both talk only to the cache controller, which does not exist yet -- so this is not a cluster node and no `l1_*_cluster` module was created for it (contrast `lsu_mem_cluster`, whose halves DO have an internal boundary worth composing); they are probed together because they are one changeset, one budget row and one question. **That question is `m10k == 0`**, with two independent inference candidates the register composition tells apart: the PIN LEDGER's 256-bit chain-pin vector (whose whole-vector synchronous reset is the argument for why inference is impossible), and the MSHR FILE's 4 x 1,299-bit records plus 4 x 1,024-bit fill buffers, a shallow-and-wide 9,292-bit shape a fitter may try to pack into MLABs or a block. Timing is a GATE at 150 MHz and a failure is a **finding to ESCALATE, not a campaign**: **round 1 failed it at -6.096 ns** on the per-set counter RMW, and round 2 deleted that family by re-representing the write-ack pin as an in-order outstanding-set FIFO with match-on-ack (schedule-invariant: the pin still rises at the enqueue edge and falls at the ack edge, and both query pipelines are untouched). The remaining candidates are `l1_mshr`'s 1,299-/1,024-bit one-hot read paths and the two 256:1 x 1-bit query muxes. **ROUND 3 OWED, NOT SUBMITTED -- SYNTH-PENDING:** the write-around adoption deleted the pin file's entire write half (the `wpin_q` vector, the outstanding-set queue, the cap and the ack ports, ~554 registers), so the round-2 numbers (8,643 ALM / 16,495 regs / +0.058 ns) are superseded and the thin margin should relieve. ALM and registers are informational; `expected.json`'s composition needs re-baselining at harvest. **ROUND 4 (the MLAB metadata plane) HARVESTED 2026-08-09 -- ALL PASS INCLUDING `mlab == 130`: 130 MLABs / 1,300 memory ALMs / 0 M10K / 0 DSP / 2,538 ALM / 1,838 regs, +0.461 ns.** ALM -53% and the thin margin IMPROVED; the fitter absorbed both capture ranks into the banks' output registers, which is why registers fell 7,969 rather than 5,196 |
 | P21 | `synth_probe_l1_fill_skid` (`l1_fill_skid` at the shipped shape: 16 x 260 b -- {beat data 256, beat index 2, MSHR index 2}, one `fifo_ram`/`prim_ram_sdp` plus the 2-bit id-range screen) -- `rtl-l1-fill-skid` | `l1_fill_skid/expected.json`: **M10K == 7**, DSP == 0, fitter Successful, **setup slack >= 0 as a GATE**. (a) THE STORAGE, as a rule-2 assertion: 260 b exceeds the M10K's widest x40 SDP mode, so the store must width-slice into exactly ceil(260/40) = 7 blocks at 6% depth utilization (the `fpga_resource_budget.md` skid row); the interesting risk runs the OTHER way from P5/P16 -- 16-deep x 260-wide is the shallow-and-wide shape MLABs exist for, and M10K == 0 would mean the wrapper's `ramstyle` pin failed to hold at this aspect ratio, its first shallow-shape datapoint. (b) THE TIMING, as a gate: `fifo_ram`'s show-ahead control is fit-proven at 128 x 48 (P8) but the 260-bit read path out of a 7-block width-sliced group is wider than any `fifo_ram` yet fit and carries the block->fabric skew class P18 round 1 measured; a failure names the width-sliced read path and the remedy (an output register stage vs. a floor) is a user call, not a campaign. ALM (~150-400) and registers (~600) are informational. **SUBMITTED? no -- SYNTH-PENDING** |
 | P16 | `synth_probe_ram_sdp_be` (256x32, `OUTPUT_REG=1`) -- `rtl-ram-be` | `ram_be/expected.json`: M10K == 1, DSP == 0, fitter Successful, setup slack >= 0. **ROUND 1 HARVESTED 2026-08-05 -- FAILED at 4 M10K** -> **ROUND 2 (explicit `altsyncram` + `byteena_a`, with `rdcontrol_reg_b` "CLOCK0") HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 1 M10K / 0 DSP / 17 ALM / 52 regs, slack +3.589 ns.** Byte enables cost nothing over P5's plain wrapper (17 ALM / 51 regs / +3.55 ns) -- the subtraction the probe existed to make. One flow-fix on the way: with `rden_b` connected, `rdcontrol_reg_b` defaults to CLOCK1 and demands a second clock (error 272006); pinned to CLOCK0 in both arms. (0 DSP / 18 ALM / +2.799 ns, fitter Successful): the map stage split the byte-enabled inference template into four independent 256x8 `DUAL_PORT` altsyncrams, one per byte lane (Info 276029 x4), instead of one 256x32 with `byteena_a` -- 128 blocks at the L1 array's 32 instances. **Remapped to an explicit `altsyncram` 2026-08-05 (user decision); round 2 harvested same day, all pass.** Deliberately P5's geometry, so the two results subtract and the delta IS the price of the feature; four blocks again would mean the selector macro never reached the wrapper. This is the per-instance unit the L1 data array's 32-block row multiplies |
-| P17 | `synth_probe_mem_cluster` (`lsu_mem_cluster` -- the composed `lsu_mem_if` + `mem_bus_wrapper`) -- `rtl-mem-cluster` | `mem_cluster/expected.json`: M10K == 0, DSP == 0, fitter Successful, setup slack >= 0. **HARVESTED 2026-08-05 -- ALL PASS: 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, slack +0.567 ns (150 MHz closed standalone); none of the three pre-registered cones carries a violation and `EN_REPL` stays 1.** The composition is the probe unit because neither half is worth a fit alone. M10K == 0 is a rule-2 assertion, not the question: every structure on this path is deliberately fabric flops (six `fifo_reg` queues, the widest 4 x 1,056 b, plus three ~1 K-bit datapath registers) and not one instantiates an `rtl/prim/` wrapper, so any block is storage inferred behind the design's back -- the P13 verdict-sidecar failure class, with the `fifo_reg` entry arrays as the shape at risk. The timing question is which of three pre-registered cones carries the period: the write queue's head-compacting shift (~4.2 K 2:1 muxes off ONE enable, at `EN_REPL` = 1 deliberately -- the remedy is that instance's `EN_REPL`, flop-neutral and schedule-invariant), the 1,056-bit command-register mux between the two queue heads (whose remedy, registering the arbitration, is a SCHEDULE change and so a divergence to register first), or the wrapper's 4:1 burst beat mux to the Avalon pin **REFIT OWED, NOT SUBMITTED -- SYNTH-PENDING:** the write-around adoption deleted the write-ack and issued-write-address queues and shrank both the command register and the wrapper's burst register to one beat (net ~-1,540 registers), while the write queue grew by its byte enables and gained the read-ordering screen's comparator bank |
+| P28 | `synth_probe_ram_mlab` (one `prim_ram_mlab` at 640 x 4, the wide-shallow LUTRAM shape, read folded combinationally so the block's output stays unregistered) -- `rtl-ram-mlab` | `ram_mlab/expected.json`: **`mlab == 32`** (the headline -- `ceil(640/20)`), `alm_memory` ~320 (ten ALMs per MLAB), M10K == 0, DSP == 0, fitter Successful, setup slack >= 0. **HARVESTED 2026-08-09 (round 2) -- ALL PASS: 32 MLABs / 320 memory ALMs / 0 M10K / 0 DSP, 586 ALM / 815 regs, +0.451 ns.** P16's question asked of a new wrapper, and the answer is the opposite one: the `ramstyle = "MLAB, no_rw_check"` template maps ONE-TO-ONE (Quartus infers an `altdpram` at `RAM_BLOCK_TYPE` = LUTRAM / `OUTDATA_REG` = UNREGISTERED), so artifacts 1 and 2 stay one text and the explicit-`altdpram` fallback stays unspent. Round 1 measured the same 32 MLABs but with the probe's read register absorbed into the block, i.e. it priced a REGISTERED-output MLAB -- a different row of the handbook tables than the wrapper documents -- so it does not ship as the assertion. This probe is why `parse_fit.py` gained `--fit-rpt` and the `mlab` / `alm_memory` / `mlab_bits` keys |
+| P17 | `synth_probe_mem_cluster` (`lsu_mem_cluster` -- the composed `lsu_mem_if` + `mem_bus_wrapper`) -- `rtl-mem-cluster` | `mem_cluster/expected.json`: M10K == 0, DSP == 0, fitter Successful, setup slack >= 0. **MLAB round harvested 2026-08-09 -- all pass including `mlab == 58`: 58 MLABs / 580 memory ALMs / 0 M10K / 0 DSP / 2,363 ALM / 3,899 regs, +0.532 ns.** Earlier: **HARVESTED 2026-08-05 -- ALL PASS: 0 M10K / 0 DSP / 4,634 ALM / 12,170 regs, slack +0.567 ns (150 MHz closed standalone); none of the three pre-registered cones carries a violation and `EN_REPL` stays 1.** The composition is the probe unit because neither half is worth a fit alone. M10K == 0 is a rule-2 assertion, not the question: every structure on this path is deliberately fabric flops (six `fifo_reg` queues, the widest 4 x 1,056 b, plus three ~1 K-bit datapath registers) and not one instantiates an `rtl/prim/` wrapper, so any block is storage inferred behind the design's back -- the P13 verdict-sidecar failure class, with the `fifo_reg` entry arrays as the shape at risk. The timing question is which of three pre-registered cones carries the period: the write queue's head-compacting shift (~4.2 K 2:1 muxes off ONE enable, at `EN_REPL` = 1 deliberately -- the remedy is that instance's `EN_REPL`, flop-neutral and schedule-invariant), the 1,056-bit command-register mux between the two queue heads (whose remedy, registering the arbitration, is a SCHEDULE change and so a divergence to register first), or the wrapper's 4:1 burst beat mux to the Avalon pin **REFIT OWED, NOT SUBMITTED -- SYNTH-PENDING:** the write-around adoption deleted the write-ack and issued-write-address queues and shrank both the command register and the wrapper's burst register to one beat (net ~-1,540 registers), while the write queue grew by its byte enables and gained the read-ordering screen's comparator bank |
 | P22 | `synth_probe_lsu_l1` (the L1 cache controller standalone, every sibling face registered stimulus) -- `rtl-lsu-l1` | `lsu_l1/expected.json`: M10K == 0 (the controller owns NO storage -- a block is the rule-2 inference class, the array command rank and the write-through record the at-risk shapes), DSP == 0, fitter Successful, setup slack >= 0 (zero-floor: pure control). **Round 3 CLOSED 2026-08-08: 0 M10K / 0 DSP / 3,517 ALM / 5,105 regs, +0.161 ns** -- round 1 +0.479 standalone but -5.086 composed (the pass-through shape), round 2 -0.926 on the chain-grew verdict cone, round 3 the index-equality re-source. Full round history in the probes README |
 | P23 | `synth_probe_l1_cluster` (the whole L1 data cache composed: controller + tag + MSHR + pins + data array/banks + fill skid + transport) -- `rtl-l1-cluster` | `l1_cluster/expected.json`: **M10K == 40 (the HARD GATE: 32 banks + 1 tag + 7 skid)**, DSP == 0, fitter Successful; slack INFORMATIONAL by user decision 2026-08-08 (the composed-cluster posture -- every violator across three rounds was the data array's settled families rotating under cluster-scale placement, -2.295/-2.988). **Resources CLOSED, exact in all three rounds**; ~19.1 K ALM / ~24.7 K regs; the P19/P20/P21 thin margins all held in composition |
 | P24 | `synth_probe_lsu_agen_fifo` (`lsu_agen` wired to `lsu_addr_fifo` at the global push face: LANES 32 / BEAT_LANES 8 / ENTRIES 4, so a 512-bit beat record through a 16 x 512 `fifo_ram` and a 44-bit meta record through a 4-entry `fifo_reg`; the shared push face is stimulus-terminated) -- `rtl-lsu-agen-fifo` | `lsu_agen_fifo/expected.json`: **M10K == 13**, **DSP == 0**, fitter Successful, **setup slack >= 0 as a GATE**. The pair is fit TOGETHER because the entry gate and the entry accounting are the only cones either half has that the other does not terminate. Three questions: (a) THE STORAGE, as the budget row -- 512 b exceeds the x40 SDP mode 12.8-fold, so the store must width-slice into `ceil(512/40)` = 13 blocks at 6.25% occupancy, the rule P21 fit-confirmed at the identical depth 16; 16 would be an x32 slicing, 26 the x20 true-dual-port width, 0 an MLAB spill. (b) THE ADDER BANK MUST BE CARRY CHAINS -- a nonzero DSP count is a real finding on a device whose 112 blocks are the tensor array's. (c) THE TIMING, as a gate at the zero floor. **ROUND 1 HARVESTED 2026-08-09: resources and rule 2 PASS (13 M10K / 0 DSP exact, 1,674 ALM / 2,819 regs), TIMING FAILS at -0.292** on `beat_oh_q -> beat_data_q` -- the 4:1 beat select in series with the 32-bit carry chain, 6.22 ns; the entry gate and the `fifo_ram` output path never appeared. **ROUND 2 (the select rank: the beat's 256-bit base and store slices registered, the adders reading the registered pair) HARVESTED 2026-08-09 -- ALL ASSERTIONS PASS: 13 M10K / 0 DSP, 1,710 ALM / 3,130 regs, +1.144 ns -- 150 MHz CLOSED.** It cost +36 ALM, +311 regs and ONE cycle of AGU occupancy (divergence A2) |
 | P25 | `synth_probe_lsu_coalescer` (`lsu_coalescer` standalone at LANES 32 / BEAT_LANES 8 / 128-byte lines / 8 warps / a 16-bit client tag, every sibling replaced by registered stimulus) -- `rtl-lsu-coalescer` | `lsu_coalescer/expected.json`: **M10K == 0**, DSP == 0, fitter Successful, **setup slack >= 0 as a GATE**. (a) THE STORAGE, as a rule-2 assertion: the unit instantiates nothing and the at-risk shape is the ~2 K-bit WORKING REGISTER, written under a VARIABLE INDEX -- the P13 verdict-sidecar class, and a block there would break the unit outright since the election reads all 32 lanes combinationally every cycle. (b) THE TIMING, with the cone pre-registered. **ROUND 1 HARVESTED 2026-08-09: resources PASS (0 M10K / 0 DSP, 1,428 ALM / 2,779 regs), TIMING FAILS HARD at -4.680** -- the one-cycle election, worst launch on the OUTCOME pin (`retry_q -> cmd_mask_q` at 10.638 ns). **ROUND 2 (the ELECT/MATCH split, plus moving the retire fold off the election entirely) HARVESTED 2026-08-09: -0.569**, both targets gone from the violator list, the surviving cone the ELECT half's AND-OR column select alone. **ROUND 3 (a second cut at the leader ONE-HOT, taken one edge EARLIER -- `leader_oh_q` encoded from `residual_d` at the edge that loads the residual, so the split is SCHEDULE-FREE) HARVESTED 2026-08-09 -- ALL ASSERTIONS PASS: 0 M10K / 0 DSP, 1,236 ALM / 2,834 regs, +1.272 ns -- 150 MHz CLOSED**, all 100 reported paths positive and ALM DOWN 143 against a flat-to-up prediction |
 | P26 | `synth_probe_lsu_gather_file` (`lsu_gather_file` at the shipped shape: 8 buffers of 32 lanes x 32 b, values in one `prim_ram_sdp_be` 8 x 1,024 at `OUTPUT_REG=1` with 128 byte enables, control in fabric flops) -- `rtl-lsu-gather-file` | `lsu_gather_file/expected.json`: **M10K == 32**, DSP == 0, fitter Successful, **setup slack >= 0 as a GATE**. (a) THE STORAGE, **and a correction to the geometry estimate that preceded it**: the planning number was `ceil(1024/40)` = 26, but x40 is unreachable through this wrapper by construction -- byte size is pinned at 8 and x40/x20 are not multiples of it, so the widest legal byte-enabled slice is x32 and the claim is `ceil(1024/32)` = 32. 26 would mean the fitter DID find a byte-enabled x40 mapping (a finding to bring back, not absorb); 128 the refuted per-byte-lane inference route. (b) THE VALUES MUST NOT BE IN FABRIC -- the register count tells: ~606 is control only, ~8.8 K means the 8,192 value bits landed in flops. (c) THE TIMING, as a gate. **ROUND 1 HARVESTED 2026-08-09: resources PASS (32 M10K exact / 0 DSP, 838 ALM / 1,753 regs), TIMING FAILS HARD at -5.022** -- the completion compares plus the selection network plus the winner's metadata mux, 11.062 ns. **ROUND 2 (completion decided once on the fill into `complete_q`; the pick made its own stage, the registered winner doubling as the RAM address) HARVESTED 2026-08-09: -0.919**, both targets gone, the surviving cone the interconnect-dominated rotate/isolate/rotate selection at 7.295 ns. **ROUND 3 (that idiom deleted for a FLAT MASKED-PRIORITY select, order verified bit-exact over all 8 pointers x 256 candidate vectors) HARVESTED 2026-08-09 -- ALL ASSERTIONS PASS: 32 M10K / 0 DSP exact, 913 ALM / 1,706 regs, +0.144 ns -- 150 MHz CLOSED, by 0.144 ns.** The selection network left the report entirely; what binds now is round 2's other remedy, the fill completion test, whose remedy is schedule-free |
-| P27 | `synth_probe_lsu_cluster` (`lsu_cluster` = `lsu_agen` + `lsu_addr_fifo` + `lsu_coalescer` + `l1_cluster`(+ its seven members) + `lsu_gather_file` -- the WHOLE load/store unit at the shipped shape, driven from a registered dispatch face and terminating at the Avalon-MM pins and the writeback request) -- `rtl-lsu-cluster`, distinct from P23's `rtl-l1-cluster` and submitted by `submit_lsu_cluster_lsu.sh` | `lsu_cluster/expected.json`: **M10K == 85 (the HARD GATE)**, **DSP == 0**, fitter Successful; `worst_setup_slack_ns` **INFORMATIONAL, no slack gate** -- the composed-cluster posture of P10/P12/P23, resources the gate and timing a measurement. The 85 is the sum of separately fit-confirmed parts and nothing else: 40 (`l1_cluster`, P23) + 13 (`lsu_addr_fifo`'s beat queue, P24) + 32 (`lsu_gather_file`'s values RAM, P26) + 0 for the two all-fabric leaves and the node. Above 85 is a rule-2 inference, the coalescer's variable-index working register first suspect; below 85 is a cross-instance packing finding of the P6 / P12 kind. **RESOURCES CLOSED on the round-2 netlist, harvested 2026-08-09: 85 M10K exact / 0 DSP.** Timing is read against named families: the `l1_data_array` band is the known violator and is not news, while an `lsu_agen`-originated family, the coalescer's MATCH half, the gather file's metadata mux, or anything launching from an outcome pin is a REGRESSION -- each was specifically deleted in a round-2 remedy. Two observations stand against the refit's path report: a cross-unit `lsu_coalescer\|cmd_line_addr_q -> lsu_l1\|pin_clr_valid_q` cone at -1.658 (2 paths, invisible to both standalone probes) and one `lsu_l1\|ar_line_q` launch, against this row's own "`lsu_l1` contributes no violator" expectation. **THE ROUND-3 REFIT FAILED TO ROUTE at standard effort / default seed** -- congestion, not capacity (peak 62% interconnect in one region vs 31% average; 22,441 ALM = 54%, M10K 85 exact, DSP 0, so every hard gate above would still pass) -- dispositioned by USER DECISION 2026-08-09: this probe alone raises placement effort (multiplier 4.0) and enables aggressive routability optimization, recorded in `setup.tcl` and the probe prose, so its informational slack sits on a different effort basis than P17-P26 (artifacts of the failed default-config run in `results/rtl-lsu-cluster/round3-failed.*`). **THE ROUTABILITY REFIT HARVESTED 2026-08-09 -- ALL GATES PASS ON THE ROUND-3 NETLIST: 85 M10K exact / 0 DSP / 21,847 ALM / 30,642 regs, informational -2.023.** 91/100 launches inside `l1_data_array` (the settled band); both watch items CLEARED (zero `pin_clr_valid_q` captures, zero `lsu_l1` launches); the one new named family is 6 captures at the gather file's `complete_q`, P26's predicted zero-margin cone, remedy schedule-free and pre-named |
+| P27 | `synth_probe_lsu_cluster` (`lsu_cluster` = `lsu_agen` + `lsu_addr_fifo` + `lsu_coalescer` + `l1_cluster`(+ its seven members) + `lsu_gather_file` -- the WHOLE load/store unit at the shipped shape, driven from a registered dispatch face and terminating at the Avalon-MM pins and the writeback request) -- `rtl-lsu-cluster`, distinct from P23's `rtl-l1-cluster` and submitted by `submit_lsu_cluster_lsu.sh` | `lsu_cluster/expected.json`: **M10K == 85 (the HARD GATE)**, **DSP == 0**, fitter Successful; `worst_setup_slack_ns` **INFORMATIONAL, no slack gate** -- the composed-cluster posture of P10/P12/P23, resources the gate and timing a measurement. The 85 is the sum of separately fit-confirmed parts and nothing else: 40 (`l1_cluster`, P23) + 13 (`lsu_addr_fifo`'s beat queue, P24) + 32 (`lsu_gather_file`'s values RAM, P26) + 0 for the two all-fabric leaves and the node. Above 85 is a rule-2 inference, the coalescer's variable-index working register first suspect; below 85 is a cross-instance packing finding of the P6 / P12 kind. **RESOURCES CLOSED on the round-2 netlist, harvested 2026-08-09: 85 M10K exact / 0 DSP.** Timing is read against named families: the `l1_data_array` band is the known violator and is not news, while an `lsu_agen`-originated family, the coalescer's MATCH half, the gather file's metadata mux, or anything launching from an outcome pin is a REGRESSION -- each was specifically deleted in a round-2 remedy. Two observations stand against the refit's path report: a cross-unit `lsu_coalescer\|cmd_line_addr_q -> lsu_l1\|pin_clr_valid_q` cone at -1.658 (2 paths, invisible to both standalone probes) and one `lsu_l1\|ar_line_q` launch, against this row's own "`lsu_l1` contributes no violator" expectation. **THE ROUND-3 REFIT FAILED TO ROUTE at standard effort / default seed** -- congestion, not capacity (peak 62% interconnect in one region vs 31% average; 22,441 ALM = 54%, M10K 85 exact, DSP 0, so every hard gate above would still pass) -- dispositioned by USER DECISION 2026-08-09: this probe alone raises placement effort (multiplier 4.0) and enables aggressive routability optimization, recorded in `setup.tcl` and the probe prose, so its informational slack sits on a different effort basis than P17-P26 (artifacts of the failed default-config run in `results/rtl-lsu-cluster/round3-failed.*`). **THE ROUTABILITY REFIT HARVESTED 2026-08-09 -- ALL GATES PASS ON THE ROUND-3 NETLIST: 85 M10K exact / 0 DSP / 21,847 ALM / 30,642 regs, informational -2.023.** 91/100 launches inside `l1_data_array` (the settled band); both watch items CLEARED (zero `pin_clr_valid_q` captures, zero `lsu_l1` launches); the one new named family is 6 captures at the gather file's `complete_q`, P26's predicted zero-margin cone, remedy schedule-free and pre-named. **MLAB round harvested 2026-08-09 -- all hard gates pass including `mlab == 188`: 188 MLABs / 1,880 memory ALMs / 85 M10K exact / 0 DSP / 17,021 ALM / 18,410 regs, informational -2.064 on the same effort basis.** ALM -22% and registers -12,232; 97/100 launches still inside `l1_data_array`, all watch items clear, the `complete_q` family gone, and no cone from either conversion |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces
 the PE operand structure flat with `MUX_B`/`ADD_OUT` knobs, and is what identified product->add fusion
@@ -2570,14 +2737,18 @@ concurrently (each flow is single-core per rule 1). `./worker_status.sh` lists e
 with its current stage, read-only. Poll with it or
 `ssh quartus-vm 'tail -2 builds/<job>/run.log'`. `./harvest.sh <job> <rev> <expected.json>`
 rsyncs the four summary/full reports plus `run.log` into `results/<job>/` (gitignored), deletes the
-remote `db/`, and runs `parse_fit.py` against the expected file. Harvested numbers replace the
+remote `db/`, and runs `parse_fit.py` with `--fit`, `--sta` **and `--fit-rpt`** against the expected
+file -- the full fit report is what carries the LUTRAM figures any probe with an `mlab` assertion
+needs, and it is a no-op for designs with none. Harvested numbers replace the
 geometry estimates in `fpga_resource_budget.md` in the same change that records them. The
 `tensor_array` job additionally runs `report_paths.tcl`; those two reports need an extra rsync,
 because `harvest.sh` copies only the summaries.
 
 Submit scripts exist for `mult_pack` (which also takes an optional DSP-balancing cap), `ram_sdp`,
+`ram_be`, `ram_mlab`,
 `fifo_ram`, `tensor_array`, `tensor_mem`, `tensor_cmd_fe`, `tensor_stage`, `tensor_cluster`, `smem`,
-`tensor_smem_cluster`, `l1_data_array`, `l1_tag_array`, `mem_cluster`, and the four LSU front-end
+`tensor_smem_cluster`, `l1_data_array`, `l1_tag_array`, `l1_mshr`, `l1_fill_skid`, `lsu_l1`,
+`l1_cluster`, `mem_cluster`, and the four LSU front-end
 probes -- `submit_lsu_agen_fifo.sh`, `submit_lsu_coalescer.sh`, `submit_lsu_gather_file.sh` and
 `submit_lsu_cluster_lsu.sh`, whose job name (`rtl-lsu-cluster`) is deliberately distinct from
 `submit_l1_cluster.sh`'s (`rtl-l1-cluster`): separate job dirs, separate result dirs, never to be

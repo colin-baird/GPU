@@ -19,6 +19,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_l1_cluster
 # inherits.
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp_be.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_reg.sv

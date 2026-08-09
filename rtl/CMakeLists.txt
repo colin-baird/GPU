@@ -60,6 +60,13 @@ if(BUILD_TESTS)
     # on its own (it is not fit-confirmed -- see the wrapper's AMBIGUITY 2).
     add_rtl_unit(NAME prim_ram_sdp_be_no_out_reg TOP prim_ram_sdp_be
                  FLIST prim_ram_sdp_be.f VFLAGS -GOUTPUT_REG=0)
+    add_rtl_unit(NAME prim_ram_mlab TOP prim_ram_mlab FLIST prim_ram_mlab.f)
+    # A wide-shallow consumer shape takes the same elaboration path but is the
+    # geometry the wrapper exists for, so it must stay lint-clean at a width
+    # above either shipped consumer's (1,299-bit metadata banks, 1,152-bit
+    # write-queue ring).
+    add_rtl_unit(NAME prim_ram_mlab_wide TOP prim_ram_mlab FLIST prim_ram_mlab.f
+                 VFLAGS -GWIDTH=1300 -GDEPTH=4)
     add_rtl_unit(NAME pipe_delay TOP pipe_delay FLIST pipe_delay.f)
     add_rtl_unit(NAME fifo_reg TOP fifo_reg FLIST fifo_reg.f)
     add_rtl_unit(NAME fifo_ram TOP fifo_ram FLIST fifo_ram.f)
@@ -145,6 +152,8 @@ if(BUILD_TESTS)
                  FLIST synth_probe_ram_sdp.f)
     add_rtl_unit(NAME synth_probe_ram_sdp_be TOP synth_probe_ram_sdp_be
                  FLIST synth_probe_ram_sdp_be.f)
+    add_rtl_unit(NAME synth_probe_ram_mlab TOP synth_probe_ram_mlab
+                 FLIST synth_probe_ram_mlab.f)
     add_rtl_unit(NAME synth_probe_fifo_ram TOP synth_probe_fifo_ram
                  FLIST synth_probe_fifo_ram.f)
     add_rtl_unit(NAME synth_probe_tensor_cmd_fe TOP synth_probe_tensor_cmd_fe
@@ -289,6 +298,24 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                                         --x-assign ${xmode} --x-initial ${xmode})
                 add_test(NAME rtl_tb_prim_ram_sdp_be_or${oreg}_x${xmode} COMMAND ${_tb})
             endforeach()
+        endforeach()
+
+        # prim_ram_mlab: model-vs-documented-MLAB-semantics TB, built twice for
+        # the rule-5 X-discipline double-run. There is no OUTPUT_REG axis --
+        # this wrapper has no output register, which is the point of it -- so
+        # the only cross is the X modes, and the wrapper's power-up `initial`
+        # block is what makes them agree.
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_prim_ram_mlab_x${xmode})
+            add_executable(${_tb} tb/prim_ram_mlab/tb_prim_ram_mlab.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            verilate(${_tb}
+                     SOURCES prim/prim_ram_mlab.sv
+                     TOP_MODULE prim_ram_mlab
+                     PREFIX Vprim_ram_mlab
+                     VERILATOR_ARGS -Wall -GWIDTH=32 -GDEPTH=8
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_prim_ram_mlab_x${xmode} COMMAND ${_tb})
         endforeach()
 
         # pipe_delay: directed/random TB at a representative parameterization.

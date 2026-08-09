@@ -17,5 +17,9 @@
   },
   "registers": {
     "expect": "~350 informational, ALL fabric flops -- the tag store's read register lives inside the M10K (OUTPUT_REG = 0, so it is the block's single read stage) and is not counted here. Composition: the valid vector 256; the compare rank 19 (s2_valid_q + the staged valid bit + the 17-bit request tag); the result rank 20 (lu_valid_q + lu_hit_q + lu_line_valid_q + the 17-bit lu_rtag_q); plus ~53 of probe scaffolding (a 50-bit stimulus shift register, two request flops, and the three capture/fold stages). A count materially BELOW this would mean the VALID VECTOR left the fabric for block RAM -- the P13 verdict-sidecar failure class, and the exact structure at risk here, since its per-set write is a variable-index assignment. That would also defeat the vector's entire purpose: it exists in fabric so reset clears every line in ONE cycle, which an M10K cannot do (block RAM has no reset). The m10k equality catches it independently and deliberately"
+  },
+  "mlab": {
+    "eq": 0,
+    "expect": "The LUTRAM sibling of the m10k rule-2 assertion: this unit's storage posture names no MLAB consumer, and inferred LUTRAM is invisible to the m10k equality. Harvested from the fit report's RAM summary (parse_fit --fit-rpt); a nonzero count is storage inferred behind the design's back."
   }
 }

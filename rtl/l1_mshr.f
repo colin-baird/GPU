@@ -5,4 +5,5 @@
 # prim -> common -> core). Hand-synced with
 # rtl/synth/probes/l1_mshr/setup.tcl until the generator lands.
 core/lsu_pkg.sv
+prim/prim_ram_mlab.sv
 core/l1_mshr.sv

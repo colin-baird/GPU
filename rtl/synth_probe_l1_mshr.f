@@ -3,6 +3,7 @@
 # is rtl/l1_mshr.f and rtl/l1_pin_file.f merged, with the probe top appended.
 # Hand-synced to rtl/synth/probes/l1_mshr/setup.tcl until the generator lands.
 core/lsu_pkg.sv
+prim/prim_ram_mlab.sv
 core/l1_mshr.sv
 core/l1_pin_file.sv
 synth/probes/l1_mshr/synth_probe_l1_mshr.sv

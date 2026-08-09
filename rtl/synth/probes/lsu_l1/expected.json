@@ -18,5 +18,9 @@
   },
   "registers": {
     "expect": "Informational, ALL fabric flops -- no storage wrapper exists below this top. DUT composition, exactly: the write-through record 1,185 (1,024 line data + 128 byte enables + 32 address + 1 valid); the ARRAY COMMAND RANK 1,342 (op 2 + compose-only 1 + size 2 + signed 1 + mask 32 + row 8 + offsets 224 + payload 1,024 + tag 16 + valid 1 = 1,311, plus the grant-time bookkeeping: source tag 2 + release index 2 + last-member bit 1 + line address 25 + growth shadow 1 = 31); and a ~105-flop residual (fill descriptor 27, fill FSM 5, attempt state 6, client response 4, pin ledger commands 18, release + candidate suppression 6, the narrow allocate history 6, write-path control 28, status 5). **DUT total ~2,630.** Round 2 measured 5,120 registers for the whole probe, which leaves ~2,490 for a harness whose stimulus registers alone are nominally ~5,200 (198 control + 1,299 + 1,299 + 2,400 wide) plus ~1,420 of capture and fold: the fitter is absorbing a large fraction of the shift-register chain. That is a HARNESS observation to confirm at the next harvest, not a DUT finding -- what the DUT count must be checked against is the ~2,630 above, and a shortfall of ~1,342 names the command rank while ~1,185 names the write record."
+  },
+  "mlab": {
+    "eq": 0,
+    "expect": "The LUTRAM sibling of the m10k rule-2 assertion: this unit's storage posture names no MLAB consumer, and inferred LUTRAM is invisible to the m10k equality. Harvested from the fit report's RAM summary (parse_fit --fit-rpt); a nonzero count is storage inferred behind the design's back."
   }
 }

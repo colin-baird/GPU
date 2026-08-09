@@ -39,7 +39,9 @@
 //                          the line are wrong. (This arm's target clause is the
 //                          beat-select mux, which lives in the head-hold
 //                          presenter because the wrapper does not capture the
-//                          payload.)
+//                          payload. The record it slices is the write ring's
+//                          asynchronous read at the head pointer; the mux, and
+//                          therefore this arm, is the same either way.)
 //   MUT_VERDICT_SURVIVES_POP
 //                          VERDICT-HEAD COHERENCE broken: `screen_valid_q` is
 //                          not cleared by the pop that retires the head its
@@ -181,6 +183,11 @@ module lsu_mem_if_mut (
     localparam int unsigned RD_REC_W = ADDR_W + ID_W;         // {id, addr}
     localparam int unsigned WR_REC_W = LINE_W + LINE_BYTES;   // {be, data}
 
+    // Write-ring pointer geometry. WR_DEPTH is a power of two, so a pointer is
+    // exactly $clog2(WR_DEPTH) bits and the wrap is a plain increment.
+    localparam int unsigned WQ_PTR_W = $clog2(WR_DEPTH);
+    localparam logic [WQ_PTR_W-1:0] WQ_PTR_ONE = {{(WQ_PTR_W-1){1'b0}}, 1'b1};
+
     // Occupancy-output widths, per fifo_reg's port list.
     localparam int unsigned RD_CNT_W = $clog2(MAX_READS + 1);
     localparam int unsigned WR_CNT_W = $clog2(WR_DEPTH + 1);
@@ -200,9 +207,17 @@ module lsu_mem_if_mut (
     // Elaboration guard: the beat presenter's counter and the penultimate-beat
     // pop both assume a multi-beat line, which the §5.6.1 attach fixes at four.
     localparam int BAD_BEATS = (BEATS < 2) ? 1 : 0;
+    // Elaboration guard: the write ring's pointers wrap by increment, which is
+    // only the modulo the RDW argument needs at a power-of-two depth.
+    localparam int BAD_WR_DEPTH = (((1 << WQ_PTR_W) != WR_DEPTH)
+                                   || (WR_DEPTH < 2)) ? 1 : 0;
     generate
     if (BAD_BEATS != 0) begin : g_beats_guard
         lsu_mem_if_line_must_span_at_least_two_beats u_static_assert ();
+    end
+    if (BAD_WR_DEPTH != 0) begin : g_wr_depth_guard
+        lsu_mem_if_write_queue_depth_must_be_a_power_of_two_of_at_least_two
+            u_static_assert ();
     end
     endgenerate
 
@@ -248,7 +263,7 @@ module lsu_mem_if_mut (
     // The write buffer: the record queue and its line-address field
     // -----------------------------------------------------------------
     logic                 wr_q_head_valid_q;
-    logic [WR_REC_W-1:0]  wr_q_head_q;
+    logic                 wr_q_ctl_head_q;
     logic [WR_CNT_W-1:0]  wr_q_size_q;
     logic [WR_CNT_W:0]    wr_q_pushes_q;
     logic                 wr_q_push;
@@ -262,21 +277,73 @@ module lsu_mem_if_mut (
     assign wr_q_push = wr_req_valid_q && !wr_req_stall;
 `endif
 
+    // The queue's CONTROL half. This instance owns the occupancy and nothing
+    // else: `wr_req_stall` IS its `full_q` (§5.3.2's WRITE_BUFFER_FULL),
+    // `wr_q_size_q` is the screen's thermometer and the address field's
+    // insertion index, and `wr_q_head_valid_q` is "a record is available".
+    // The records themselves are in the LUTRAM ring below and the addresses in
+    // `wq_line_q`, so the payload here is a placeholder: one bit, tied off,
+    // because a FIFO's occupancy engine is what is wanted and duplicating it
+    // locally would be a second thing to keep in sync with `fifo_reg`'s
+    // contract (and would drop the bound `fifo_reg_sva` checker that watches
+    // this queue's push/pop discipline).
     fifo_reg #(
-        .WIDTH (WR_REC_W),
+        .WIDTH (1),
         .DEPTH (WR_DEPTH)
     ) u_wr_q (
         .clk          (clk),
         .rst_n        (rst_n),
         .push         (wr_q_push),
-        .push_data    ({wr_req_be_q, wr_req_data_q}),
+        .push_data    (1'b0),
         .head_valid_q (wr_q_head_valid_q),
-        .head_data_q  (wr_q_head_q),
+        .head_data_q  (wr_q_ctl_head_q),
         .full_q       (wr_req_stall),
         .size_q       (wr_q_size_q),
         .pushes_q     (wr_q_pushes_q),
         .pop          (wr_q_pop),
         .stall        (1'b0)
+    );
+
+    // The record ring. One `prim_ram_mlab` slot per queue entry, written at the
+    // tail on the push and read ASYNCHRONOUSLY at the head — so the head record
+    // is available in the cycle the control half says a record is there, which
+    // is what makes the storage swap schedule-free. Entries do not move: the
+    // pointers travel instead of the payload, which is the whole saving over
+    // the head-compacting shift this replaces.
+    //
+    // Same-address read-during-write is unreachable — `tail - head == size`
+    // modulo WR_DEPTH, a full queue refuses the push and an empty queue's read
+    // is not captured. The argument in full, including the power-of-two term,
+    // is in BY-CONSTRUCTION LEGALITIES. Power-up needs no allowance either: a
+    // slot is read only once the counter has admitted the push that wrote it.
+    logic [WQ_PTR_W-1:0] wq_head_q;
+    logic [WQ_PTR_W-1:0] wq_tail_q;
+    logic [WR_REC_W-1:0] wq_rec;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            wq_head_q <= '0;
+            wq_tail_q <= '0;
+        end else begin
+            if (wr_q_push) begin
+                wq_tail_q <= wq_tail_q + WQ_PTR_ONE;
+            end
+            if (wr_q_pop) begin
+                wq_head_q <= wq_head_q + WQ_PTR_ONE;
+            end
+        end
+    end
+
+    prim_ram_mlab #(
+        .WIDTH (WR_REC_W),
+        .DEPTH (WR_DEPTH)
+    ) u_wq_rec (
+        .clk   (clk),
+        .wen   (wr_q_push),
+        .waddr (wq_tail_q),
+        .wdata ({wr_req_be_q, wr_req_data_q}),
+        .raddr (wq_head_q),
+        .rdata (wq_rec)
     );
 
     // The address field of the same queue, head-compacted exactly as
@@ -405,15 +472,17 @@ module lsu_mem_if_mut (
     // enables; the record is {be, data}, so both are constant-strided and the
     // selects are the same variable part-select shape the burst engine used to
     // carry (rtl/core/mem_bus_wrapper.sv's beat mux, moved here with the data).
+    // The record they slice is the ring's asynchronous output at the head
+    // pointer, which stands in the cycle a head flop would have.
     logic [AVL_W-1:0]    wq_first_data;
     logic [AVL_BE_W-1:0] wq_first_be;
     logic [AVL_W-1:0]    wq_next_data;
     logic [AVL_BE_W-1:0] wq_next_be;
 
-    assign wq_first_data = wr_q_head_q[0 +: AVL_W];
-    assign wq_first_be   = wr_q_head_q[LINE_W +: AVL_BE_W];
-    assign wq_next_data  = wr_q_head_q[wbeat_next*AVL_W +: AVL_W];
-    assign wq_next_be    = wr_q_head_q[LINE_W + wbeat_next*AVL_BE_W +: AVL_BE_W];
+    assign wq_first_data = wq_rec[0 +: AVL_W];
+    assign wq_first_be   = wq_rec[LINE_W +: AVL_BE_W];
+    assign wq_next_data  = wq_rec[wbeat_next*AVL_W +: AVL_W];
+    assign wq_next_be    = wq_rec[LINE_W + wbeat_next*AVL_BE_W +: AVL_BE_W];
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -460,7 +529,11 @@ module lsu_mem_if_mut (
     // in its simplest form: fan-out banding of this enable and `EN_REPL` on
     // the read queue were both fitted against the unregistered screen and
     // measured INEFFECTIVE (same family, no slack progress), so the cut, not
-    // the knob, is the remedy this cone carries.
+    // the knob, is the remedy this cone carries. The DATA cone into the same
+    // flops now runs through the ring's asynchronous lookup
+    // (`wq_head_q` -> LUTRAM -> beat mux -> here) rather than through a head
+    // flop and a mux; it is still register-to-register, one memory element
+    // deeper, and P17 is what prices it.
     always_ff @(posedge clk) begin
         if (take_wr) begin
             req_wdata_q <= wq_first_data;
@@ -572,14 +645,16 @@ module lsu_mem_if_mut (
     // dangling so the lint gate keeps its teeth everywhere else — the same
     // idiom mem_bus_wrapper uses.
     // The write address's low OFF_W bits join them: a line address has them
-    // zero by contract, so the queue carries only the line field.
+    // zero by contract, so the queue carries only the line field. So does the
+    // write queue's placeholder head payload — its control half is instantiated
+    // for the occupancy, and the records are in the ring.
     logic unused_occupancy_sink;
     assign unused_occupancy_sink =
           rd_q_full_q     && (|rd_q_size_q)     && (|rd_q_pushes_q)
        && rd_iss_full_q   && (|rd_iss_size_q)   && (|rd_iss_pushes_q)
        && rd_iss_head_valid_q
        && rd_meta_full_q  && (|rd_meta_size_q)  && (|rd_meta_pushes_q)
-       && (|wr_q_pushes_q)
+       && (|wr_q_pushes_q) && wr_q_ctl_head_q
        && (|wr_req_addr_q[OFF_W-1:0]);
 
 endmodule

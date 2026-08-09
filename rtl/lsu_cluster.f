@@ -5,6 +5,7 @@
 # lsu_coalescer.f and lsu_gather_file.f, deduped, in dependency order
 # (packages first, then prim -> common -> core).
 core/lsu_pkg.sv
+prim/prim_ram_mlab.sv
 prim/prim_ram_sdp.sv
 prim/prim_ram_sdp_be.sv
 common/fifo_reg.sv
