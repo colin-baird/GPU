@@ -17,6 +17,15 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_lsu_cluster
 # L1 is by far the dominant member of this composition, and a fit at any other
 # effort would not be comparable to the numbers this probe is read against.
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
+# ROUTABILITY DIVERGENCE FROM THE OTHER PROBES (user decision 2026-08-09): the
+# default-config fit of this composition terminates in routing congestion
+# (peak 62% interconnect in one region at placement effort 1) with every
+# resource gate passing, so this probe alone raises placement effort and
+# enables aggressive routability optimization. Resource equalities are
+# unaffected; the informational slack is read knowing it sits on a different
+# effort basis than P17-P26, and expected.json's prose records the same.
+set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0
+set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp_be.sv
