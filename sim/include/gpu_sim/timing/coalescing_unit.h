@@ -34,16 +34,20 @@ enum class L1BankMap : uint8_t { QUARTER, INTERLEAVED };
 inline constexpr uint32_t kL1LineBanks = 4;
 inline constexpr uint32_t kL1BankPortLanes = 8;
 
-// Beats the banked lane<->line datapath needs to move `lane_mask`'s lanes of
-// `addresses` across the lane/line boundary: sum over banks of
-// ceil(lanes_in_bank / kL1BankPortLanes) -- the request's minimum bank-group
-// packing, in [1, 7] for a non-empty mask (only one bank is served per beat,
-// so concentration is cheap and thin spreading is expensive). Lanes are
-// naturally aligned (misalignment is a fatal panic), so each lane maps to
-// exactly one bank and duplicate-word (broadcast) lanes still count per lane
-// -- the port moves a value per lane in either direction. Pure; shared by
-// the charge path (CoalescingUnit staging when l1_banked_line_port is on)
-// and the unconditional would-cost stats, like unique_line_count above.
+// Raw bank-group packing of `lane_mask`'s lanes of `addresses` on the banked
+// lane<->line datapath: sum over banks of
+// ceil(lanes_in_bank / kL1BankPortLanes), in [1, 7] for a non-empty mask
+// (only one bank is served per beat, so concentration packs tightly and thin
+// spreading fragments). This is the PACKING, not the charge: the cache
+// charges max(WARP_SIZE / line_port_beat_lanes, packing) — the unconditional
+// whole-warp crossing is the floor and there is no population-dependent
+// early exit, so banking only ever adds beats (L1Cache::resolve_port_beats).
+// Lanes are naturally aligned (misalignment is a fatal panic), so each lane
+// maps to exactly one bank and duplicate-word (broadcast) lanes still count
+// per lane -- the port moves a value per lane in either direction. Pure;
+// shared by the charge path (CoalescingUnit staging when l1_banked_line_port
+// is on) and the unconditional would-cost stats, like unique_line_count
+// above.
 uint32_t l1_bank_group_beat_count(const std::array<uint32_t, WARP_SIZE>& addresses,
                                   uint32_t lane_mask, L1BankMap bank_map);
 

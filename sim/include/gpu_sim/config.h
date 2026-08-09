@@ -117,12 +117,15 @@ struct SimConfig {
     // network serving up to line_port_beat_lanes (8) lanes of arbitrary
     // gather/scatter against a SINGLE bank per cycle: a hit extraction, store
     // compose, write-around compose, or secondary drain occupies the network
-    // for sum over banks of ceil(lanes_in_bank / 8) beats -- its minimum
-    // bank-group packing -- instead of the unconditional 4. Fills install the
-    // whole line and stay at the fixed 4 beats. False (the default) is
-    // bit-identical to the unconditional charge. Requires
+    // for max(4, sum over banks of ceil(lanes_in_bank / 8)) beats. The
+    // unconditional 4-beat whole-warp crossing remains the FLOOR — there is
+    // no population-dependent early exit in either mode, and the 4-beat
+    // minimum is achieved only when the request packs into full 8-lane
+    // single-bank beats — so bad bank packing only ever adds beats (up to
+    // 7). Fills install the whole line at the fixed 4 beats. False (the
+    // default) is bit-identical to the unconditional charge. Requires
     // line_port_beat_lanes == 8 (the banked port is definitionally 8-lane,
-    // and the fill charge must equal WARP_SIZE / line_port_beat_lanes).
+    // and the floor/fill charge must equal WARP_SIZE / line_port_beat_lanes).
     bool l1_banked_line_port = l1_banked_line_port_env_default();
     // Line-byte -> bank mapping for the banked charge above (and for the
     // always-on would-cost counters): "quarter" = contiguous 32-byte

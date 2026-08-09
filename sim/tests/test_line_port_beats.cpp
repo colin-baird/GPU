@@ -1295,17 +1295,21 @@ TEST_CASE("Cache line port: a busy network surfaces as WAIT_L1_LINE_PORT end to 
 // ─────────────────────────────────────────────────────────────────────────────
 // Banked lane<->line charge (SimConfig::l1_banked_line_port).
 // ─────────────────────────────────────────────────────────────────────────────
-// Under the banked charge an operation's beat count is its own bank-group
-// packing (sum over banks of ceil(lanes_in_bank / 8)), carried on the command
-// as `port_beat_cost`; a command carrying 0 (the OFF staging value) charges
-// the unconditional default. The cases below pin the charge plumbing — the
-// mapping arithmetic itself is pinned in test_l1_bank_cost.cpp.
+// Under the banked charge an operation's beat count is
+// max(WARP_SIZE / line_port_beat_lanes, its own bank-group packing): the
+// unconditional whole-warp crossing is the FLOOR — a sub-floor packing never
+// finishes early — and bad packing (sum over banks of ceil(lanes_in_bank/8)
+// above the floor) adds beats. The packing rides the command as
+// `port_beat_cost` (0 = unbanked staging value). The cases below pin the
+// charge plumbing — the packing arithmetic itself is pinned in
+// test_l1_bank_cost.cpp.
 
-// A banked 1-beat hit releases the network for the very next cycle, and a
-// stream of them sustains one accept per cycle; a k-beat command occupies
-// exactly k cycles. A cache that ignored the carried cost and charged the
-// fixed default would show 4-cycle spacing in every arm.
-TEST_CASE("Cache line port: a banked command occupies exactly its carried beat count",
+// A fragmented command occupies exactly its packing when it exceeds the
+// floor; a sub-floor packing charges exactly the unconditional beats. A cache
+// that charged the raw packing verbatim would show 1-cycle spacing in the
+// sub-floor arm; one that ignored the carried cost would show 4-cycle spacing
+// in the fragmented arm.
+TEST_CASE("Cache line port: a banked command charges its packing floored at the unconditional beats",
           "[cache][line_port][banked]") {
     auto accept_gaps = [](uint8_t cost, uint32_t cycles) {
         PortFixture f;   // 8 lanes per beat
@@ -1320,21 +1324,21 @@ TEST_CASE("Cache line port: a banked command occupies exactly its carried beat c
         return accepts;
     };
 
-    SECTION("1-beat commands accept back to back") {
-        const auto accepts = accept_gaps(/*cost=*/1, 12);
+    SECTION("a sub-floor packing charges the unconditional four beats") {
+        const auto accepts = accept_gaps(/*cost=*/1, 24);
         REQUIRE(accepts.size() >= 4);
         for (size_t i = 1; i < accepts.size(); ++i) {
-            REQUIRE(accepts[i] - accepts[i - 1] == 1u);
+            REQUIRE(accepts[i] - accepts[i - 1] == NARROW_BEATS);
         }
     }
-    SECTION("7-beat commands accept every 7 cycles") {
+    SECTION("a 7-beat fragmented packing charges every beat") {
         const auto accepts = accept_gaps(/*cost=*/7, 30);
         REQUIRE(accepts.size() >= 3);
         for (size_t i = 1; i < accepts.size(); ++i) {
             REQUIRE(accepts[i] - accepts[i - 1] == 7u);
         }
     }
-    SECTION("cost 0 still charges the unconditional default") {
+    SECTION("cost 0 charges the unconditional default") {
         const auto accepts = accept_gaps(/*cost=*/0, 24);
         REQUIRE(accepts.size() >= 4);
         for (size_t i = 1; i < accepts.size(); ++i) {
@@ -1344,19 +1348,20 @@ TEST_CASE("Cache line port: a banked command occupies exactly its carried beat c
 }
 
 // A fill installs the whole line and keeps the fixed whole-line charge no
-// matter how sparse the primary's lane group was, while the same request's
-// SECONDARY drain charges the cost captured at its allocation. Measured with
-// the drain_profile shape from the unconditional one-lane-drain case: the
-// primary and secondary both carry cost 1, yet fill->drain stays at the
-// 4-beat fill spacing while drain->accept collapses to the secondary's single
-// beat.
-TEST_CASE("Cache line port: banked fills stay whole-line while secondary drains pay their captured cost",
+// matter how the primary's lane group packed, while the same line's SECONDARY
+// drain charges the (floored) packing captured at its allocation. Measured
+// with the drain_profile shape from the unconditional one-lane-drain case:
+// the primary carries a sub-floor packing (charged as the 4-beat floor at the
+// fill regardless), and the fragmented secondary's drain occupies its own
+// 5-beat packing — longer than any unconditional grant.
+TEST_CASE("Cache line port: banked fills stay whole-line while secondary drains pay their captured packing",
           "[cache][line_port][banked]") {
     PortFixture f;
     f.install_line(LINE_C, /*warp=*/3);   // resident probe line
 
-    // One-lane primary miss (cost 1), then a one-lane same-line secondary
-    // (cost 1), staged while the primary is in flight.
+    // One-lane primary miss (packing 1 -> floored fill charge), then a
+    // same-line secondary carrying a fragmented packing of 5, staged while
+    // the primary is in flight.
     f.evaluate_phase();
     f.gather_file.claim(0, 1, 0, 0, 0);
     f.stage_load(LINE_A, 0, 0x1u, make_values(10), /*port_beat_cost=*/1);
@@ -1365,7 +1370,7 @@ TEST_CASE("Cache line port: banked fills stay whole-line while secondary drains 
     f.evaluate_phase();
     REQUIRE(f.cache.next_cmd_ready());
     f.gather_file.claim(1, 2, 0, 0, 0);
-    f.stage_load(LINE_A, 1, 0x2u, make_values(20), /*port_beat_cost=*/1);
+    f.stage_load(LINE_A, 1, 0xFFFu, make_values(20), /*port_beat_cost=*/5);
     f.commit_phase();
 
     f.evaluate_phase();
@@ -1380,15 +1385,14 @@ TEST_CASE("Cache line port: banked fills stay whole-line while secondary drains 
     REQUIRE(f.cache.current_last_fill_event().valid);
     REQUIRE(f.cache.current_last_fill_event().line_addr == LINE_A);
 
-    // Probe with 1-beat banked store hits so the network's release is
-    // observable at single-cycle resolution.
+    // Probe with store hits so the network's release is observable.
     uint32_t fill_to_drain = 0;
     uint32_t drain_to_accept = 0;
     bool seen_drain = false;
     for (uint32_t step = 1; step <= 4 * WARP_SIZE; ++step) {
         f.evaluate_phase();
         const bool ready = f.cache.next_cmd_ready();
-        f.stage_store(LINE_C, /*warp=*/3, /*port_beat_cost=*/1);
+        f.stage_store(LINE_C, /*warp=*/3);
         f.commit_phase();
         if (!seen_drain && f.cache.current_last_drain_event().valid) {
             seen_drain = true;
@@ -1401,18 +1405,20 @@ TEST_CASE("Cache line port: banked fills stay whole-line while secondary drains 
     }
     REQUIRE(seen_drain);
     // The fill's extraction holds the network for the whole-line charge even
-    // though the primary carried cost 1...
+    // though the primary's packing was sub-floor...
     REQUIRE(fill_to_drain == NARROW_BEATS);
-    // ...but the one-lane secondary's own drain releases after a single beat:
-    // the probe command is accepted on the very next cycle.
-    REQUIRE(drain_to_accept == 1);
+    // ...and the fragmented secondary's own drain then holds it for its
+    // captured 5-beat packing — one beat past the unconditional grant.
+    REQUIRE(drain_to_accept == 5);
 }
 
 // End-to-end through the coalescer: the staged charge is the configured
-// mapping's packing of the elected lane group. The same 8-lane
-// consecutive-word access is a 1-beat operation under QUARTER and a 4-beat
-// operation under INTERLEAVED, measured as the network occupancy between the
-// accept and the next grantable cycle.
+// mapping's packing of the elected lane group, floored at the unconditional
+// beats. A full-warp access spread 9/9/9/5 over the four 32-byte quarters
+// fragments to 7 beats under QUARTER, while the same addresses (all word
+// indices 0 mod 8) concentrate into one INTERLEAVED bank and charge the
+// 4-beat floor — measured as the total network occupancy of the hit
+// extraction.
 TEST_CASE("Coalescer stages the configured mapping's bank-group cost",
           "[coalescing][line_port][banked]") {
     auto occupancy_after_accept = [](L1BankMap map) {
@@ -1426,11 +1432,15 @@ TEST_CASE("Coalescer stages the configured mapping's bank-group cost",
         for (uint32_t i = 0; i < 4 * MEM_LATENCY + 4 * WARP_SIZE; ++i) f.tick();
         REQUIRE(f.cache.is_idle());
 
-        // Lanes 0..7 on words 0..7 (one quarter, four interleaved banks);
-        // lanes 8..31 inactive.
+        // Quarter populations 9/9/9/5 (packing 2+2+2+1 = 7); the same word
+        // indices are all 0 mod 8, so every lane lands in interleaved bank 0
+        // (packing ceil(32/8) = 4, exactly the floor).
         std::array<uint32_t, WARP_SIZE> addrs{};
-        for (uint32_t i = 0; i < 8; ++i) addrs[i] = i * 4;
-        f.ldst.accept(make_load_dispatch(1, 2, addrs, /*active_mask=*/0xFFu), /*cycle=*/1);
+        for (uint32_t i = 0; i < 9; ++i)  addrs[i]      = 0;
+        for (uint32_t i = 0; i < 9; ++i)  addrs[9 + i]  = 32;
+        for (uint32_t i = 0; i < 9; ++i)  addrs[18 + i] = 64;
+        for (uint32_t i = 0; i < 5; ++i)  addrs[27 + i] = 96;
+        f.ldst.accept(make_load_dispatch(1, 2, addrs), /*cycle=*/1);
         f.settle_ldst();
 
         const uint64_t busy_before = f.stats.line_port_busy_cycles;
@@ -1444,7 +1454,7 @@ TEST_CASE("Coalescer stages the configured mapping's bank-group cost",
         return f.stats.line_port_busy_cycles - busy_before;
     };
 
-    REQUIRE(occupancy_after_accept(L1BankMap::QUARTER) == 1);
+    REQUIRE(occupancy_after_accept(L1BankMap::QUARTER) == 7);
     REQUIRE(occupancy_after_accept(L1BankMap::INTERLEAVED) == 4);
 }
 

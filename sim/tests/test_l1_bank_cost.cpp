@@ -4,10 +4,13 @@
 // and for the SimConfig validation and environment seeding of the
 // banked-charge knobs.
 //
-// Only one bank is served per beat, so the cost of a lane group is
-// Sum over banks of ceil(lanes_in_bank / 8): concentration is cheap and
-// thin spreading is expensive — the opposite polarity from the shared-memory
-// bank-conflict model, where same-bank lanes serialize.
+// Only one bank is served per beat, so a lane group's packing is
+// Sum over banks of ceil(lanes_in_bank / 8): concentration packs tightly and
+// thin spreading fragments — the opposite polarity from the shared-memory
+// bank-conflict model, where same-bank lanes serialize. This file pins the
+// PACKING; the charge the cache levies is the packing floored at the
+// unconditional whole-warp beats (L1Cache::resolve_port_beats — no
+// population-dependent early exit), pinned in test_line_port_beats.cpp.
 
 #include "catch.hpp"
 #include "gpu_sim/config.h"

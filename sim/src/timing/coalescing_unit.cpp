@@ -205,13 +205,14 @@ void CoalescingUnit::evaluate() {
                                            line_size_, leader);
         uint32_t leader_addr = entry.trace.mem_addresses[leader];
 
-        // Banked lane<->line charge (SimConfig::l1_banked_line_port): the
-        // request's minimum bank-group packing, computed here because the
-        // per-lane addresses live only in this stage. 0 means "charge the
-        // unconditional default" -- the cache resolves it to
-        // WARP_SIZE / line_port_beat_lanes beats. A held cmd re-stages an
-        // identical cost: it is a pure function of (addresses, match) and
-        // residual_mask_ advances only on accept.
+        // Banked lane<->line packing (SimConfig::l1_banked_line_port),
+        // computed here because the per-lane addresses live only in this
+        // stage. 0 means "unbanked"; the cache charges
+        // max(WARP_SIZE / line_port_beat_lanes, cost) either way -- the
+        // unconditional crossing is the floor, so banking only ever adds
+        // beats. A held cmd re-stages an identical cost: it is a pure
+        // function of (addresses, match) and residual_mask_ advances only
+        // on accept.
         uint8_t port_beat_cost = 0;
         if (l1_banked_line_port_) {
             port_beat_cost = static_cast<uint8_t>(l1_bank_group_beat_count(

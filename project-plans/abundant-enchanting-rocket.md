@@ -18,10 +18,15 @@ User decisions already taken:
 2. **Packing is per line request** — coalescer's minimum-line-request flow untouched; each
    accepted line request serializes over its bank groups on the shared port. No cross-line
    packing.
-3. **Full minimum packing**: a port op (hit extract, store compose, write-around compose,
-   secondary drain) charges **Σ_b ⌈active-lanes-in-bank / 8⌉** beats (range [1,7] for 32
-   lanes; a 1-lane drain = 1 beat). **Fills are the exception: fixed 4 beats** (whole line,
-   8 words/bank-cycle).
+3. **Floored packing charge** (corrected by the user 2026-08-09, superseding the earlier
+   "full minimum packing" answer): a port op (hit extract, store compose, write-around
+   compose, secondary drain) charges **max(4, Σ_b ⌈active-lanes-in-bank / 8⌉)** beats.
+   The unconditional 4-beat whole-warp crossing is the FLOOR — 4 beats is achievable only
+   when the request packs into full 8-lane single-bank beats, and there is no
+   population-dependent early exit (a 1-lane drain still costs 4, exactly as today) — so
+   banking can only ever ADD beats (fragmentation, up to 7). Fills: fixed 4 beats (whole
+   line, 8 words/bank-cycle). The banked model is therefore never faster than the
+   unconditional model; the study measures pure downside.
 4. **Knob defaults OFF; OFF is bit-identical** to today's unconditional
    `WARP_SIZE / line_port_beat_lanes`-beat charge (curlew regression anchor).
 
@@ -61,9 +66,12 @@ straddles a bank. Broadcast duplicates count per lane (the port moves a value pe
 
 ## Plumbing
 
-Convention carrying the bit-identity argument: **cost 0 = "unbanked default charge"**. The
-coalescer emits nonzero cost only when ON; every cache-side consumer resolves 0 via a new
-helper `resolve_port_beats(cost) { return cost == 0 ? line_port_beats_per_op_ : cost; }`.
+Convention carrying the bit-identity argument: **cost 0 = "unbanked"**. The coalescer
+emits the raw packing only when ON; every cache-side consumer charges via
+`resolve_port_beats(cost) { return max(line_port_beats_per_op_, cost); }` — the
+unconditional beats are the floor in every mode (max(4, 0) = 4 keeps OFF bit-identical),
+and a banked grant is consequently always multi-beat, so the single-beat immediate-apply
+branch stays exclusive to the degenerate one-beat configuration.
 **No `L1Cache` constructor change** (the knob lives in config + coalescer; the cache is
 driven by costs carried on commands/MSHR entries) — all cache-API additions are defaulted
 trailing params, so the five shared cache-test fixtures compile unchanged.
@@ -163,21 +171,24 @@ are kept (free at OFF).
 
 1. OFF is cycle-for-cycle bit-identical at every `line_port_beat_lanes`
    (`resolve_port_beats`, Step 3 emitting 0).
-2. ON: hit/compose/write-around ops occupy exactly Σ_b ⌈n_b/8⌉ consecutive cycles
-   (`l1_bank_group_beat_count`, grant sites 1–3).
-3. Peak/floor: 8 lanes one bank = 1 beat; 1 lane = 1 beat; dense balanced 32 = 4; bounds
-   [1,7].
+2. ON: hit/compose/write-around ops occupy exactly max(4, Σ_b ⌈n_b/8⌉) consecutive
+   cycles (`l1_bank_group_beat_count` + `resolve_port_beats`, grant sites 1–3).
+3. Floor: any sub-floor packing (1 lane, 8 lanes one bank, dense balanced 32) charges
+   exactly the unconditional 4 beats — no population early exit; fragmentation charges
+   its packing, bounded by 7.
 4. Fill exception: every fill = exactly 4 beats regardless of lane population or chain
    length (`complete_fill` + validate clause).
 5. Secondary cost is captured at allocation (`MSHREntry::port_beat_cost`), not recomputed
    at drain; each chain entry pays its own grant.
 6. FILL > secondary drain > cmd holds on contended regrants under mixed beat counts
    (unchanged `evaluate()` ordering).
-7. Regrant legal the cycle after any final beat; k-beat ops sustain one per k cycles,
-   including k=1 back-to-back.
-8. Mapping selectivity: 8 consecutive words = 1 quarter / 4 interleaved; 16B stride = 4
-   quarter / 1 interleaved.
-9. Would-cost counters record exactly once per accepted line request in every mode
+7. Regrant legal the cycle after any final beat; k-beat ops sustain one per k cycles
+   (k ≥ 4 whenever the network is beat-serialized — the floor forbids shorter grants).
+8. Mapping selectivity above the floor: the 9/9/9/5 quarter-spread full warp charges 7
+   under quarter and the floor 4 under interleaved (same addresses); the raw packings
+   (8 consecutive words = 1 quarter / 4 interleaved, 16B stride = 4 / 1) surface in the
+   packing histograms even where the charge floors them.
+9. Raw-packing counters record exactly once per accepted line request in every mode
    (re-stages record nothing); the knob changes only the charge.
 10. Single op in flight preserved in all modes — one `line_port_op_` / countdown;
     timing_discipline per-boundary row 11 unchanged.
@@ -205,70 +216,62 @@ are kept (free at OFF).
 
 ---
 
-## Phase B results (2026-08-09)
+## Phase B results (2026-08-09, floored charge)
+
+> An earlier Phase B pass measured the uncorrected "full minimum packing" model (no
+> 4-beat floor, sparse requests as cheap as 1 beat) and showed large artificial WINS
+> (embedding_gather −39%). The user corrected the model — 4 beats is the minimum, achieved
+> only when the request packs into 4 full beats — and Phase B was re-run on the floored
+> charge. The numbers below are the valid record; the uncorrected pass is retained only in
+> git history.
 
 Protocol: same tree, same build, canonical 25-entry sweep
-(`bash ./tests/run_workload_benchmarks.sh --build-dir build`, DRAMSim3 default) under three
-env configurations. All 25 benches PASS in all three configs (the charge model changes only
-cycles, never results). OFF sweep byte-identical to the pre-change tree.
+(`bash ./tests/run_workload_benchmarks.sh --build-dir build`, DRAMSim3 default) under
+three env configurations. All 25 benches PASS in all three configs. OFF sweep
+byte-identical to the pre-change tree.
 
-### Per-bench cycles (benches that moved; all others exactly 0.00% under both mappings)
+### Result: zero cost, suite-wide
 
-| bench | OFF | quarter | Δq% | interleaved | Δi% |
-|---|---|---|---|---|---|
-| `embedding_gather_cc` | 23,201 | 14,038 | **−39.49** | 14,007 | **−39.63** |
-| `embedding_gather` (.S) | 22,856 | 13,817 | −39.55 | 13,761 | −39.79 |
-| `attention_head_cc` | 77,231 | 76,639 | −0.77 | 76,514 | −0.93 |
-| `gpt2_prefill_cc` | 1,004,412 | 1,000,905 | −0.35 | 1,001,508 | −0.29 |
-| `gpt2_decode_gen_cc` | 1,947,990 | 1,941,136 | −0.35 | 1,941,742 | −0.32 |
-| `gpt2_decode_batch_cc` (whole-process) | 3,478,617 | 3,471,704 | −0.20 | 3,472,504 | −0.18 |
-| `matmul` (.S) | 24,326 | 24,611 | **+1.17** | 24,326 | +0.00 |
-| `matmul_shared` (.S) | 24,326 | 24,611 | +1.17 | 24,326 | +0.00 |
+**Every one of the 25 benches is cycle-identical to the unconditional model under BOTH
+mappings.** No delta table is needed: dQ% = dI% = +0.00 on all 25 rows, flagships
+included.
 
-17 of 25 benches are exactly unchanged under both mappings (dense unit-stride or
-SMEM-dominant traffic: every line request packs to the same 4 beats the unconditional
-charge levies).
+The packing histograms explain why. Across the 18 sweep entries that emit full-stats
+JSON (37,633 accepted line requests total, including both scatter-heavy
+`embedding_gather` variants, both matmul families, attention, layernorm, softmax and the
+epilogs), **zero requests pack above 4 beats under either mapping** — every request's
+floored charge is exactly the unconditional 4. Dense unit-stride packs 8/8/8/8; strided
+patterns concentrate (interleaved) or spread evenly in multiples of 8 (quarter); scattered
+requests are sparse (1–2 lanes) and sit far below the floor. The >4 fragmentation shapes
+(uneven 9/9/9/5-style spreads) do not occur in any target workload.
 
-### Counter story (direct `--json` runs of the two movers)
-
-`embedding_gather_cc` (OFF / quarter / interleaved): the port is the bottleneck at OFF —
-`line_port_busy_cycles` 22,432 of 22,965 total cycles (~98% occupancy),
-`line_port_wait_cmd_cycles` 16,639. The would-cost histograms (recorded identically in all
-three runs) show why banking relieves it: of 5,608 line requests, quarter packs 3,328 at
-1 beat + 2,272 at 2 beats (7,904 total vs 22,432 charged at OFF), interleaved packs 5,600
-at 1 beat (5,632 total). Charged busy drops to 8,229 / 5,965 and `wait_cmd` collapses to
-2,492 / 232. Hits/misses and `total_line_requests` essentially unchanged — this is pure
-port-occupancy relief on sparse (1–2-lane) line requests.
-
-`matmul` (.S): the one regression, and it is NOT fragmentation. Quarter's histogram is 512
-@ 1 + 1,024 @ 2 + 512 @ 4 = 4,608 beats — FEWER than the 8,192 the unconditional charge
-levies — and `wait_cmd` drops 2,769 → 448, yet cycles rise +1.17%: a second-order
-scheduling interaction (earlier port release shifts gather/writeback timing), not port
-pressure. Interleaved packs every request at exactly 4 beats, giving a byte-identical run
-to OFF — an internal consistency check of the charge plumbing.
+Sub-floor packing mass — what an early-exit sequencer *would* recover, reported by the
+unconditional counters but deliberately not charged: e.g. `embedding_gather_cc` packs
+3,328 of 5,608 requests at 1 beat (quarter) / 5,600 (interleaved); `matmul` (.S) packs
+1,536 of 2,048 below 4 under quarter. This headroom is real but outside this study's
+contract (the floor is a hardware-simplicity decision: no population-dependent early
+exit).
 
 ### Reading
 
-1. The feared fragmentation cost (Σ⌈n_b/8⌉ > 4) is essentially ABSENT on this suite: no
-   bench shows histogram mass above 4 beats except 8 requests in `embedding_gather_cc`
-   and 512 quarter-mapped requests in `matmul` — and the latter still nets fewer beats
-   than the unconditional charge.
-2. The population-dependent minimum packing (the early-exit the unconditional model
-   deliberately lacked) dominates the outcome: sparse requests are common enough that the
-   banked model is a small net perf WIN against the shipped 4-beat model, not a cost —
-   `embedding_gather` recovers more than the +20.2% the curlew beat-serialization cost it.
-3. Mapping choice: interleaved ≥ quarter on every mover (it concentrates strided patterns
-   into fewer bank groups), and it eliminates the one regression. If adopted, interleaved
-   is the better default on this evidence; quarter's advantage would be RTL-side fill/
-   bank-slice adjacency, not cycles.
-4. The flagships move −0.2%..−0.35% — negligible; the adoption case rests on the RTL area
-   claim (narrowing the ~9.6K-ALM full-line network to one bank slice), which this study
-   deliberately does not measure and which the verdict register warns must be priced by a
-   fit probe, not an estimate.
+1. **The area play is cycle-free on the target workloads.** The banked structure's
+   serialization penalty never engages: max packing observed anywhere is exactly 4.
+2. **Mapping choice is perf-indifferent on this evidence** — both mappings floor
+   everywhere. The choice falls to RTL considerations (quarter groups 8 adjacent word
+   blocks per bank slice and streams fills naturally; interleaved has more sub-floor
+   concentration headroom if an early-exit sequencer is ever entertained).
+3. If a future kernel does fragment, the charge is bounded at 7 beats/request and the
+   always-on `l1_bank_beats_histogram_*` counters will show mass above index 3 in any
+   run, banked or not — the exposure is permanently monitored for free.
 
 ## Phase C — user decision pending
 
-Adopt / reject / adopt-with-mapping is the user's call. On adopt: spec §5.2/§5.3.1
-rewrite, `timing_reference_traces.md` re-derivation, `project_status.md` verdict +
-flagship footnote, `fpga_resource_budget.md` pending-requirement block, test-author
-dispatch on the ten enumerated claims, RTL fit probe of the one-bank-slice network.
+Adopt / reject is the user's call. The cycles evidence says the 4-bank / 8-lane
+single-bank datapath costs nothing on the current suite; the remaining evidence for
+adoption is the RTL side — a fit probe of the narrowed one-bank-slice network against the
+~9.6K-ALM full-line network (the verdict register requires pricing by fit, not estimate).
+On adopt: spec §5.2/§5.3.1 rewrite, `timing_reference_traces.md` re-derivation,
+`project_status.md` verdict + flagship footnote, `fpga_resource_budget.md`
+pending-requirement block, test-author dispatch on the enumerated claims, RTL fit probe.
+On reject: measured verdict in the register; knob, counters, and Phase A tests are kept
+(free at OFF).

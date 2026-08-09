@@ -36,11 +36,12 @@ struct MSHREntry {
     // inherit the primary's external fetch (no own submit_read).
     uint32_t next_in_chain = INVALID_MSHR;
     bool is_secondary = false;
-    // Lane<->line beat charge of this request's own drain pass, captured at
-    // allocation from the staging-time command (0 = the unconditional
-    // default charge; nonzero = the banked bank-group packing of this
-    // entry's lane group). Charged when a SECONDARY drains; a primary's
-    // extraction rides its fill's fixed whole-line charge instead.
+    // Bank-group packing of this request's own drain pass, captured at
+    // allocation from the staging-time command (0 = unbanked; nonzero = the
+    // raw packing of this entry's lane group). Charged — floored at the
+    // unconditional whole-warp beats by L1Cache::resolve_port_beats — when a
+    // SECONDARY drains; a primary's extraction rides its fill's fixed
+    // whole-line charge instead.
     uint8_t port_beat_cost = 0;
 };
 

@@ -94,12 +94,8 @@ bool L1Cache::line_port_free() const {
     // contender's claim.
     //
     // The final-beat cycle is still occupied (its committed count is 1), so
-    // the earliest regrant is the cycle after it. The cycle-claim wire covers
-    // the one case the countdown cannot: a banked single-beat operation that
-    // applied earlier this cycle owes nothing past the boundary but has
-    // consumed the cycle's one bank access.
-    return line_port_beats_left_.current() == 0 && line_port_beats_left_.next() == 0 &&
-           !line_port_cycle_claimed_.value();
+    // the earliest regrant is the cycle after it.
+    return line_port_beats_left_.current() == 0 && line_port_beats_left_.next() == 0;
 }
 
 bool L1Cache::grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
@@ -108,20 +104,16 @@ bool L1Cache::grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
                                      uint32_t beats) {
     const uint32_t beats_after_this_cycle = beats - 1;
     if (beats_after_this_cycle == 0) {
-        // Grant and application coincide: the operation's lanes cross in one
-        // beat, so the values are written straight from the caller and the
-        // gather-buffer port's own arbitration decides the outcome. On a
-        // beat-serialized network (a banked 1-beat grant) the applied
-        // operation consumes this cycle's one bank access, so later grant
-        // attempts this cycle are refused via the cycle-claim wire; at the
-        // degenerate one-beat configuration the two directions' apply ports
-        // are architecturally independent and no claim is made.
+        // Grant and application coincide: the network carries every lane in
+        // one beat, so the values are written straight from the caller and
+        // the gather-buffer port's own arbitration decides the outcome.
+        // Reachable only at the degenerate one-beat configuration —
+        // resolve_port_beats() floors every charge at
+        // `line_port_beats_per_op_`, so a beat-serialized network never
+        // grants a single-beat operation.
         const bool applied = gather_file_.try_write(warp_id, lane_mask, values, source);
         if (applied) {
             stats_.line_port_busy_cycles++;
-            if (line_port_beats_per_op_ > 1) {
-                line_port_cycle_claimed_.drive(true);
-            }
         }
         return applied;
     }
@@ -141,14 +133,11 @@ bool L1Cache::grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
 bool L1Cache::grant_line_port_scatter(uint32_t line_addr, uint32_t beats) {
     const uint32_t beats_after_this_cycle = beats - 1;
     if (beats_after_this_cycle == 0) {
-        // Same single-beat contract as the gather form, including the
-        // banked cycle claim.
+        // Same single-beat contract as the gather form (reachable only at
+        // the degenerate one-beat configuration).
         const bool applied = queue_write_through(line_addr);
         if (applied) {
             stats_.line_port_busy_cycles++;
-            if (line_port_beats_per_op_ > 1) {
-                line_port_cycle_claimed_.drive(true);
-            }
         }
         return applied;
     }
@@ -767,7 +756,6 @@ void L1Cache::evaluate() {
     stalled_.reset();
     stall_reason_.reset();
     fill_installed_set_.reset();
-    line_port_cycle_claimed_.reset();
     // Trace events: only the .valid flag matters when un-asserted. Seed the
     // whole struct from current (faithful to a Reg<T>'s auto-seed semantics)
     // then clear .valid. Faithful to pre-migration: only .valid was assigned;
@@ -939,12 +927,11 @@ void L1Cache::commit() {
     // one sweep. The MSHR file is committed separately.
     commit_all();
     mshrs_.commit();
-    // fill_installed_set_ and line_port_cycle_claimed_ are COMBINATIONAL
-    // same-tick scratch — reset them at the tick boundary so they cannot
-    // leak into the next tick. evaluate() also resets them at the top of the
-    // tick (the production path); the dual reset is preserved exactly.
+    // fill_installed_set_ is COMBINATIONAL same-tick scratch (Wire<int32_t>,
+    // default -1) — reset it at the tick boundary so it cannot leak into the
+    // next tick. evaluate() also resets it at the top of the tick (the
+    // production path); the dual reset is preserved exactly.
     fill_installed_set_.reset();
-    line_port_cycle_claimed_.reset();
 }
 
 bool L1Cache::is_idle() const {
@@ -1000,7 +987,6 @@ void L1Cache::reset() {
     stall_reason_.reset();
     next_cmd_ready_.reset();
     fill_installed_set_.reset();
-    line_port_cycle_claimed_.reset();
 }
 
 uint32_t L1Cache::pinned_line_count() const {

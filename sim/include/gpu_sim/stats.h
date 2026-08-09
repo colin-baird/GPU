@@ -248,11 +248,14 @@ struct Stats {
     // of the lane group, not a charge the banked model levies at fill time.
     uint64_t l1_bank_beats_quarter = 0;
     uint64_t l1_bank_beats_interleaved = 0;
-    // Per-line-request beat-cost histograms, index cost-1; cost is in [1, 7]
-    // (sum over 4 banks of ceil(lanes_in_bank / 8), 32 lanes max). The
-    // unconditional charge is 4 beats at the default line_port_beat_lanes =
-    // 8, so mass below index 3 is sparse-request savings and mass above it
-    // is fragmentation cost.
+    // Per-line-request raw-packing histograms, index packing-1; packing is
+    // in [1, 7] (sum over 4 banks of ceil(lanes_in_bank / 8), 32 lanes max).
+    // The banked CHARGE floors at the unconditional 4 beats
+    // (L1Cache::resolve_port_beats), so mass at or below index 3 is charged
+    // exactly the unconditional 4 (the headroom only an early-exit sequencer
+    // could recover — not modeled) and mass above index 3 is the
+    // fragmentation cost the banked charge actually adds. The floored charge
+    // total is derivable as sum over i of max(4, i+1) * hist[i].
     std::array<uint64_t, 8> l1_bank_beats_histogram_quarter{};
     std::array<uint64_t, 8> l1_bank_beats_histogram_interleaved{};
 

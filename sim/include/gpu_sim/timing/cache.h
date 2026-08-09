@@ -7,6 +7,7 @@
 #include "gpu_sim/timing/load_gather_buffer.h"
 #include "gpu_sim/timing/reg.h"
 #include "gpu_sim/stats.h"
+#include <algorithm>
 #include <vector>
 #include <deque>
 #include <optional>
@@ -126,11 +127,13 @@ struct LoadCommand {
     uint64_t issue_cycle = 0;
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
-    // Beats this request occupies the lane<->line network, computed by the
-    // coalescer at staging (the per-lane addresses live only there). 0 means
-    // "charge the unconditional default" (WARP_SIZE / line_port_beat_lanes);
-    // nonzero only under the banked charge (SimConfig::l1_banked_line_port),
-    // where it is the request's minimum bank-group packing, in [1, 7].
+    // Bank-group packing of this request on the banked lane<->line datapath,
+    // computed by the coalescer at staging (the per-lane addresses live only
+    // there). 0 means "unbanked" (SimConfig::l1_banked_line_port off);
+    // nonzero is the raw packing in [1, 7]. The CHARGE is
+    // resolve_port_beats(): max(WARP_SIZE / line_port_beat_lanes, cost) —
+    // the unconditional whole-warp crossing is the floor in every mode, so
+    // banking only ever adds beats.
     uint8_t port_beat_cost = 0;
 };
 
@@ -160,11 +163,12 @@ public:
     // L1Cache::evaluate to process the REGISTERED current load/store cmd
     // slots. Returns true when the request was accepted; tests rely on this
     // bool.
-    // The trailing `port_beat_cost` on both is the lane<->line beat charge
-    // carried from the coalescer: 0 (the default, and the only value staged
-    // when SimConfig::l1_banked_line_port is off) charges the unconditional
-    // WARP_SIZE / line_port_beat_lanes beats; a nonzero value is the banked
-    // request's minimum bank-group packing and is charged verbatim.
+    // The trailing `port_beat_cost` on both is the request's bank-group
+    // packing carried from the coalescer (0 when
+    // SimConfig::l1_banked_line_port is off). The charge is
+    // resolve_port_beats(): the unconditional WARP_SIZE /
+    // line_port_beat_lanes beats as a floor, plus whatever the packing
+    // exceeds it by.
     bool process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                       const std::array<uint32_t, WARP_SIZE>& results,
                       uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
@@ -273,28 +277,33 @@ private:
     // ── Shared lane<->line network (spec §5.3.1 *Port model*) ──────────────
     // One beat-serialized resource shared by both directions. An operation
     // holds it for its granted beat count — `line_port_beats_per_op_`
-    // consecutive cycles under the unconditional charge, or the request's
-    // bank-group packing under the banked charge — and the architectural
+    // consecutive cycles under the unconditional charge, or the same count
+    // floored plus the request's bank-packing excess under the banked
+    // charge — and the architectural
     // application — the gather-buffer write for a GATHER, the write-buffer
     // enqueue for a SCATTER — lands on the final beat, keeping §5.2.1's
     // atomic-at-extraction-completion contract.
     //
     // True when the network can accept a new operation: it owes no beats
-    // from an earlier grant (committed countdown), no operation granted this
-    // cycle is holding it past the cycle boundary (staged countdown), and no
-    // single-beat banked operation has consumed this cycle
-    // (line_port_cycle_claimed_). At the degenerate one-beat configuration
-    // (line_port_beat_lanes == WARP_SIZE) neither the staged countdown nor
-    // the cycle claim is ever armed and this is a constant true — every
-    // grant site then behaves as a plain single-cycle port whose only
-    // arbitration is the per-direction claim inside try_write() /
-    // queue_write_through().
+    // from an earlier grant (committed countdown) and no operation has
+    // already been granted this cycle (staged countdown). At one beat per
+    // operation the staged countdown is never armed and this is a constant
+    // true — every grant site then behaves as a plain single-cycle port whose
+    // only arbitration is the per-direction claim inside try_write() /
+    // queue_write_through(). (A banked charge cannot produce a 1-beat grant:
+    // resolve_port_beats() floors every charge at `line_port_beats_per_op_`,
+    // which the banked validate clause pins to 4.)
     bool line_port_free() const;
-    // Resolve a command-carried beat cost to the count a grant charges: 0 is
-    // the unconditional default (`line_port_beats_per_op_`); nonzero is the
-    // banked request's own packing, charged verbatim.
+    // Resolve a command-carried beat cost to the count a grant charges:
+    // max(`line_port_beats_per_op_`, cost). A cost of 0 (the unbanked
+    // staging value) charges the unconditional default, and a banked cost
+    // charges the same default as a FLOOR — the whole-warp crossing is never
+    // cheaper than its unconditional beats (the sequencer has no
+    // population-dependent early exit in either mode); bad bank packing only
+    // ever ADDS beats (cost > beats_per_op, up to 7).
     uint32_t resolve_port_beats(uint8_t port_beat_cost) const {
-        return port_beat_cost == 0 ? line_port_beats_per_op_ : port_beat_cost;
+        return std::max(line_port_beats_per_op_,
+                        static_cast<uint32_t>(port_beat_cost));
     }
     // Grant the network to a line->lane extraction for `beats` cycles (every
     // site passes resolve_port_beats(...) or, for a fill, the fixed
@@ -410,17 +419,6 @@ private:
     // and consumed at that operation's final beat. A single-beat grant
     // applies in place and leaves this slot untouched.
     Reg<LinePortOperation> line_port_op_;
-    // COMBINATIONAL same-tick scratch: set when a single-beat operation on a
-    // genuinely beat-serialized network (a banked 1-beat grant — beats == 1
-    // while line_port_beats_per_op_ > 1) applied this cycle. The network is
-    // one physical resource serving one bank per cycle, so that cycle is
-    // consumed and a second same-cycle grant in EITHER direction must be
-    // refused; the staged countdown cannot encode this because a 1-beat
-    // grant owes nothing past the cycle boundary. Never driven at the
-    // degenerate one-beat configuration, where the two directions'
-    // single-cycle apply ports are architecturally independent. Reset at the
-    // top of evaluate() and at commit(), like fill_installed_set_.
-    Wire<bool> line_port_cycle_claimed_;
     // Beats one lane<->line operation occupies the network under the
     // unconditional charge (and the cost a command-carried 0 resolves to):
     // WARP_SIZE / SimConfig::line_port_beat_lanes, asserted to divide
