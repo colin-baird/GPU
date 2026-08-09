@@ -247,7 +247,11 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                        *mem_if_, *gather_file_, stats,
                                        config.line_port_beat_lanes);
     coalescing_ = std::make_unique<CoalescingUnit>(*ldst_, *cache_, *gather_file_,
-                                                   config.cache_line_size_bytes, stats);
+                                                   config.cache_line_size_bytes, stats,
+                                                   config.l1_banked_line_port,
+                                                   config.l1_bank_map == "interleaved"
+                                                       ? L1BankMap::INTERLEAVED
+                                                       : L1BankMap::QUARTER);
 
     wb_arbiter_ = std::make_unique<WritebackArbiter>(scoreboard_, stats);
     wb_arbiter_->add_source(alu_.get());

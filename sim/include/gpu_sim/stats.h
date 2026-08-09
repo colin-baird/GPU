@@ -236,6 +236,25 @@ struct Stats {
     // losses counted by gather_buffer_port_conflict_cycles /
     // write_buffer_port_conflict_cycles.
     uint64_t line_port_wait_cmd_cycles = 0;
+    // Banked lane<->line datapath would-cost (4 banks x 8-word slices, up to
+    // 8 lanes of arbitrary gather/scatter against a single bank per beat;
+    // l1_bank_group_beat_count in coalescing_unit.h). Recorded
+    // UNCONDITIONALLY once per ACCEPTED line request under BOTH mappings,
+    // whatever SimConfig::l1_banked_line_port says — the classifier is pure,
+    // so a run charging the unconditional beat model still reports what the
+    // banked datapath would cost, and the knob changes only the charge.
+    // Caveat: a primary load miss's extraction actually rides its fixed
+    // 4-beat fill, so for primaries these record the datapath's would-cost
+    // of the lane group, not a charge the banked model levies at fill time.
+    uint64_t l1_bank_beats_quarter = 0;
+    uint64_t l1_bank_beats_interleaved = 0;
+    // Per-line-request beat-cost histograms, index cost-1; cost is in [1, 7]
+    // (sum over 4 banks of ceil(lanes_in_bank / 8), 32 lanes max). The
+    // unconditional charge is 4 beats at the default line_port_beat_lanes =
+    // 8, so mass below index 3 is sparse-request savings and mass above it
+    // is fragmentation cost.
+    std::array<uint64_t, 8> l1_bank_beats_histogram_quarter{};
+    std::array<uint64_t, 8> l1_bank_beats_histogram_interleaved{};
 
     // Shared memory (scratchpad).
     uint64_t shared_mem_loads = 0;

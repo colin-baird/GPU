@@ -1,12 +1,15 @@
 #include "gpu_sim/timing/coalescing_unit.h"
+#include <cassert>
 
 namespace gpu_sim {
 
 CoalescingUnit::CoalescingUnit(LdStUnit& ldst, L1Cache& cache,
                                LoadGatherBufferFile& gather_file,
-                               uint32_t line_size, Stats& stats)
+                               uint32_t line_size, Stats& stats,
+                               bool l1_banked_line_port, L1BankMap l1_bank_map)
     : ldst_(ldst), cache_(cache), gather_file_(gather_file),
-      line_size_(line_size), stats_(stats) {
+      line_size_(line_size), stats_(stats),
+      l1_banked_line_port_(l1_banked_line_port), l1_bank_map_(l1_bank_map) {
     register_state(&processing_, &current_entry_, &residual_mask_,
                    &cmd_in_flight_);
 }
@@ -35,6 +38,28 @@ uint32_t leader_match_mask(const std::array<uint32_t, WARP_SIZE>& addresses,
 }
 
 } // namespace
+
+uint32_t l1_bank_group_beat_count(const std::array<uint32_t, WARP_SIZE>& addresses,
+                                  uint32_t lane_mask, L1BankMap bank_map) {
+    assert(lane_mask != 0 && "l1_bank_group_beat_count: empty lane group");
+    std::array<uint32_t, kL1LineBanks> lanes_in_bank{};
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        if (!(lane_mask & (1u << i))) continue;
+        const uint32_t addr = addresses[i];
+        // QUARTER: byte-address bits [6:5] (contiguous 32-byte quarters).
+        // INTERLEAVED: bits [3:2] (word-interleaved). A naturally aligned
+        // lane touches exactly one bank under either mapping.
+        const uint32_t bank = (bank_map == L1BankMap::QUARTER)
+                                  ? (addr >> 5) & (kL1LineBanks - 1)
+                                  : (addr >> 2) & (kL1LineBanks - 1);
+        lanes_in_bank[bank]++;
+    }
+    uint32_t beats = 0;
+    for (uint32_t b = 0; b < kL1LineBanks; ++b) {
+        beats += (lanes_in_bank[b] + kL1BankPortLanes - 1) / kL1BankPortLanes;
+    }
+    return beats;
+}
 
 uint32_t unique_line_count(const std::array<uint32_t, WARP_SIZE>& addresses,
                            uint32_t line_size, uint32_t active_mask) {
@@ -83,6 +108,29 @@ void CoalescingUnit::evaluate() {
             uint32_t match = leader_match_mask(
                 current_entry_.next().trace.mem_addresses,
                 residual_mask_.next(), line_size_, leader);
+            // Banked lane<->line would-cost, recorded exactly once per
+            // ACCEPTED line request (a held cmd re-stages without reaching
+            // this point) and unconditionally under BOTH mappings: the
+            // classifier is pure, so a run charging the unconditional beat
+            // model still reports what the banked datapath would cost.
+            // SimConfig::l1_banked_line_port changes only the charge (the
+            // cost staged with the cmd in Step 3), never these counters.
+            // A primary load miss's extraction actually rides its fixed
+            // 4-beat fill, so for primaries these record the datapath's
+            // would-cost of the lane group, not a charge levied at fill
+            // time.
+            const auto& addrs = current_entry_.next().trace.mem_addresses;
+            const uint32_t quarter_beats =
+                l1_bank_group_beat_count(addrs, match, L1BankMap::QUARTER);
+            const uint32_t interleaved_beats =
+                l1_bank_group_beat_count(addrs, match, L1BankMap::INTERLEAVED);
+            assert(quarter_beats >= 1 && quarter_beats <= 7 &&
+                   interleaved_beats >= 1 && interleaved_beats <= 7 &&
+                   "bank-group beat count outside [1, 7]");
+            stats_.l1_bank_beats_quarter += quarter_beats;
+            stats_.l1_bank_beats_histogram_quarter[quarter_beats - 1]++;
+            stats_.l1_bank_beats_interleaved += interleaved_beats;
+            stats_.l1_bank_beats_histogram_interleaved[interleaved_beats - 1]++;
             residual_mask_.next_mut() &= ~match;
             if (residual_mask_.next() == 0) {
                 processing_.set_next(false);
@@ -157,17 +205,30 @@ void CoalescingUnit::evaluate() {
                                            line_size_, leader);
         uint32_t leader_addr = entry.trace.mem_addresses[leader];
 
+        // Banked lane<->line charge (SimConfig::l1_banked_line_port): the
+        // request's minimum bank-group packing, computed here because the
+        // per-lane addresses live only in this stage. 0 means "charge the
+        // unconditional default" -- the cache resolves it to
+        // WARP_SIZE / line_port_beat_lanes beats. A held cmd re-stages an
+        // identical cost: it is a pure function of (addresses, match) and
+        // residual_mask_ advances only on accept.
+        uint8_t port_beat_cost = 0;
+        if (l1_banked_line_port_) {
+            port_beat_cost = static_cast<uint8_t>(l1_bank_group_beat_count(
+                entry.trace.mem_addresses, match, l1_bank_map_));
+        }
+
         if (entry.is_load) {
             cache_.set_next_load_cmd(
                 leader_addr, entry.warp_id, match,
                 entry.trace.results, entry.issue_cycle,
-                entry.trace.pc, entry.trace.decoded.raw);
+                entry.trace.pc, entry.trace.decoded.raw, port_beat_cost);
         } else {
             uint32_t line_addr = leader_addr / line_size_;
             cache_.set_next_store_cmd(line_addr, entry.warp_id,
                                       entry.issue_cycle,
                                       entry.trace.pc,
-                                      entry.trace.decoded.raw);
+                                      entry.trace.decoded.raw, port_beat_cost);
         }
         cmd_in_flight_.set_next(true);
     }

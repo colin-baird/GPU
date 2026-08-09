@@ -21,10 +21,41 @@ uint32_t unique_line_count(const std::array<uint32_t, WARP_SIZE>& addresses,
                            uint32_t line_size,
                            uint32_t active_mask = 0xFFFFFFFFu);
 
+// Line-byte -> bank mapping of the banked L1 lane<->line datapath
+// (SimConfig::l1_bank_map). All lanes of one line request share a line, so
+// only byte-address bits [6:0] matter: QUARTER groups a line's words by
+// word_index >> 3 (contiguous 32-byte quarters, addr bits [6:5]);
+// INTERLEAVED groups by word_index & 3 (addr bits [3:2]).
+enum class L1BankMap : uint8_t { QUARTER, INTERLEAVED };
+
+// Banked L1 data-array geometry: a 128-byte line splits into 4 banks of 8
+// words, and the lane<->line network serves up to 8 lanes of arbitrary
+// gather/scatter against a single bank per beat.
+inline constexpr uint32_t kL1LineBanks = 4;
+inline constexpr uint32_t kL1BankPortLanes = 8;
+
+// Beats the banked lane<->line datapath needs to move `lane_mask`'s lanes of
+// `addresses` across the lane/line boundary: sum over banks of
+// ceil(lanes_in_bank / kL1BankPortLanes) -- the request's minimum bank-group
+// packing, in [1, 7] for a non-empty mask (only one bank is served per beat,
+// so concentration is cheap and thin spreading is expensive). Lanes are
+// naturally aligned (misalignment is a fatal panic), so each lane maps to
+// exactly one bank and duplicate-word (broadcast) lanes still count per lane
+// -- the port moves a value per lane in either direction. Pure; shared by
+// the charge path (CoalescingUnit staging when l1_banked_line_port is on)
+// and the unconditional would-cost stats, like unique_line_count above.
+uint32_t l1_bank_group_beat_count(const std::array<uint32_t, WARP_SIZE>& addresses,
+                                  uint32_t lane_mask, L1BankMap bank_map);
+
 class CoalescingUnit : public RegisteredStage {
 public:
+    // The two trailing parameters select the experimental banked lane<->line
+    // charge (SimConfig::l1_banked_line_port / l1_bank_map); the defaults are
+    // the architectural unconditional-beat model.
     CoalescingUnit(LdStUnit& ldst, L1Cache& cache, LoadGatherBufferFile& gather_file,
-                   uint32_t line_size, Stats& stats);
+                   uint32_t line_size, Stats& stats,
+                   bool l1_banked_line_port = false,
+                   L1BankMap l1_bank_map = L1BankMap::QUARTER);
 
     // Pulls the next load/store FIFO entry and drives cache transactions.
     // Loads never produce writebacks here — the gather buffer emits them.
@@ -65,6 +96,8 @@ private:
     LoadGatherBufferFile& gather_file_;  // back-pointer
     uint32_t line_size_;                 // config
     Stats& stats_;                       // back-pointer
+    bool l1_banked_line_port_;           // config
+    L1BankMap l1_bank_map_;              // config
 
     // Durable cross-cycle coalescing state, wrapped as Reg<T> for
     // type-system enforcement of the staged-write / latched-read discipline.

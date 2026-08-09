@@ -1,0 +1,183 @@
+// Tests for l1_bank_group_beat_count — the pure bank-group packing
+// classifier of the banked L1 lane<->line datapath (4 banks of 8 words, up
+// to 8 lanes of arbitrary gather/scatter against a single bank per beat) —
+// and for the SimConfig validation and environment seeding of the
+// banked-charge knobs.
+//
+// Only one bank is served per beat, so the cost of a lane group is
+// Sum over banks of ceil(lanes_in_bank / 8): concentration is cheap and
+// thin spreading is expensive — the opposite polarity from the shared-memory
+// bank-conflict model, where same-bank lanes serialize.
+
+#include "catch.hpp"
+#include "gpu_sim/config.h"
+#include "gpu_sim/timing/coalescing_unit.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+
+using namespace gpu_sim;
+
+namespace {
+
+// Addresses default to 0xDEADBEEC (aligned garbage): any lane outside the
+// mask must never contribute to the count, so a test that accidentally reads
+// one lands in a bank chosen by garbage and trips the expectation.
+std::array<uint32_t, WARP_SIZE> garbage_addresses() {
+    std::array<uint32_t, WARP_SIZE> a{};
+    a.fill(0xDEADBEECu);
+    return a;
+}
+
+uint32_t mask_of_lanes(uint32_t count) {
+    return count >= WARP_SIZE ? 0xFFFFFFFFu : ((1u << count) - 1u);
+}
+
+} // namespace
+
+TEST_CASE("l1_bank_group_beat_count: single lane costs one beat under both mappings",
+          "[l1_bank_cost]") {
+    auto addrs = garbage_addresses();
+    addrs[5] = 0x1000 + 96;  // quarter 3, word 24 (interleaved bank 0)
+    CHECK(l1_bank_group_beat_count(addrs, 1u << 5, L1BankMap::QUARTER) == 1);
+    CHECK(l1_bank_group_beat_count(addrs, 1u << 5, L1BankMap::INTERLEAVED) == 1);
+}
+
+TEST_CASE("l1_bank_group_beat_count: mapping selectivity on 8-lane groups",
+          "[l1_bank_cost]") {
+    SECTION("8 consecutive words: one quarter, all four interleaved banks") {
+        // Lanes 0..7 at words 0..7 — one 32-byte quarter (1 beat), but
+        // word_index & 3 cycles through every interleaved bank (2 lanes
+        // each, 4 beats).
+        auto addrs = garbage_addresses();
+        for (uint32_t i = 0; i < 8; ++i) addrs[i] = i * 4;
+        CHECK(l1_bank_group_beat_count(addrs, mask_of_lanes(8), L1BankMap::QUARTER) == 1);
+        CHECK(l1_bank_group_beat_count(addrs, mask_of_lanes(8), L1BankMap::INTERLEAVED) == 4);
+    }
+    SECTION("16-byte stride: two lanes per quarter, one interleaved bank") {
+        // Lanes 0..7 at words 0,4,8,..,28 — 2 lanes in each quarter (4
+        // beats), but every word index is 0 mod 4 (1 beat interleaved).
+        auto addrs = garbage_addresses();
+        for (uint32_t i = 0; i < 8; ++i) addrs[i] = i * 16;
+        CHECK(l1_bank_group_beat_count(addrs, mask_of_lanes(8), L1BankMap::QUARTER) == 4);
+        CHECK(l1_bank_group_beat_count(addrs, mask_of_lanes(8), L1BankMap::INTERLEAVED) == 1);
+    }
+}
+
+TEST_CASE("l1_bank_group_beat_count: dense balanced warp costs the unconditional four beats",
+          "[l1_bank_cost]") {
+    // Unit-stride 32 x 4B fills the line: 8 lanes per bank under both
+    // mappings — the banked charge equals the unconditional 4-beat charge.
+    auto addrs = garbage_addresses();
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) addrs[i] = i * 4;
+    CHECK(l1_bank_group_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::QUARTER) == 4);
+    CHECK(l1_bank_group_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::INTERLEAVED) == 4);
+}
+
+TEST_CASE("l1_bank_group_beat_count: broadcast counts per lane, not per word",
+          "[l1_bank_cost]") {
+    // All 32 lanes on one word: the port moves a value per lane in either
+    // direction, so a broadcast still costs ceil(32/8) = 4 beats — same as
+    // the unconditional charge, under both mappings.
+    auto addrs = garbage_addresses();
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) addrs[i] = 64;
+    CHECK(l1_bank_group_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::QUARTER) == 4);
+    CHECK(l1_bank_group_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::INTERLEAVED) == 4);
+}
+
+TEST_CASE("l1_bank_group_beat_count: fragmentation worst case is seven beats",
+          "[l1_bank_cost]") {
+    // Quarter populations 9/9/9/5: ceil sums to 2+2+2+1 = 7, the maximum a
+    // 32-lane group can cost. The same addresses are word-index multiples of
+    // 8, which all alias interleaved bank 0 — 32 lanes, 4 beats.
+    auto addrs = garbage_addresses();
+    for (uint32_t i = 0; i < 9; ++i)  addrs[i]      = 0;    // quarter 0
+    for (uint32_t i = 0; i < 9; ++i)  addrs[9 + i]  = 32;   // quarter 1
+    for (uint32_t i = 0; i < 9; ++i)  addrs[18 + i] = 64;   // quarter 2
+    for (uint32_t i = 0; i < 5; ++i)  addrs[27 + i] = 96;   // quarter 3
+    CHECK(l1_bank_group_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::QUARTER) == 7);
+    CHECK(l1_bank_group_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::INTERLEAVED) == 4);
+}
+
+TEST_CASE("l1_bank_group_beat_count: lanes outside the mask contribute nothing",
+          "[l1_bank_cost]") {
+    // Only lanes 3 and 4 are in the group; every other lane carries garbage
+    // that would land in a different bank if it were miscounted.
+    auto addrs = garbage_addresses();
+    addrs[3] = 0;
+    addrs[4] = 4;
+    const uint32_t mask = (1u << 3) | (1u << 4);
+    CHECK(l1_bank_group_beat_count(addrs, mask, L1BankMap::QUARTER) == 1);
+    // Words 0 and 1 — two interleaved banks, one lane each.
+    CHECK(l1_bank_group_beat_count(addrs, mask, L1BankMap::INTERLEAVED) == 2);
+}
+
+TEST_CASE("l1_bank_group_beat_count: only line-offset bits select the bank",
+          "[l1_bank_cost]") {
+    // Two groups at the same line offsets but different line bases cost the
+    // same: the bank index is a pure function of byte-address bits [6:0].
+    auto low = garbage_addresses();
+    auto high = garbage_addresses();
+    for (uint32_t i = 0; i < 8; ++i) {
+        low[i] = i * 4;
+        high[i] = 0x00034000u + i * 4;
+    }
+    for (auto map : {L1BankMap::QUARTER, L1BankMap::INTERLEAVED}) {
+        CHECK(l1_bank_group_beat_count(low, mask_of_lanes(8), map) ==
+              l1_bank_group_beat_count(high, mask_of_lanes(8), map));
+    }
+}
+
+TEST_CASE("SimConfig validation of the banked-charge knobs", "[l1_bank_cost][config]") {
+    SECTION("defaults validate") {
+        SimConfig config;
+        REQUIRE_NOTHROW(config.validate());
+        CHECK_FALSE(config.l1_banked_line_port);
+        CHECK(config.l1_bank_map == "quarter");
+    }
+    SECTION("both mappings validate, banked on or off") {
+        for (const char* map : {"quarter", "interleaved"}) {
+            for (bool banked : {false, true}) {
+                SimConfig config;
+                config.l1_bank_map = map;
+                config.l1_banked_line_port = banked;
+                REQUIRE_NOTHROW(config.validate());
+            }
+        }
+    }
+    SECTION("unknown mapping is rejected") {
+        SimConfig config;
+        config.l1_bank_map = "diagonal";
+        REQUIRE_THROWS_AS(config.validate(), std::invalid_argument);
+    }
+    SECTION("banked charge requires the 8-lane beat width") {
+        SimConfig config;
+        config.l1_banked_line_port = true;
+        config.line_port_beat_lanes = 32;
+        REQUIRE_THROWS_AS(config.validate(), std::invalid_argument);
+        config.line_port_beat_lanes = 8;
+        REQUIRE_NOTHROW(config.validate());
+    }
+}
+
+TEST_CASE("Banked-charge environment seeds", "[l1_bank_cost][config]") {
+    SECTION("GPU_SIM_L1_BANKED_LINE_PORT: unset false, 0 false, 1 true") {
+        unsetenv("GPU_SIM_L1_BANKED_LINE_PORT");
+        CHECK_FALSE(l1_banked_line_port_env_default());
+        setenv("GPU_SIM_L1_BANKED_LINE_PORT", "0", 1);
+        CHECK_FALSE(l1_banked_line_port_env_default());
+        setenv("GPU_SIM_L1_BANKED_LINE_PORT", "1", 1);
+        CHECK(l1_banked_line_port_env_default());
+        unsetenv("GPU_SIM_L1_BANKED_LINE_PORT");
+    }
+    SECTION("GPU_SIM_L1_BANK_MAP: unset/unrecognized quarter, interleaved honored") {
+        unsetenv("GPU_SIM_L1_BANK_MAP");
+        CHECK(l1_bank_map_env_default() == "quarter");
+        setenv("GPU_SIM_L1_BANK_MAP", "sideways", 1);
+        CHECK(l1_bank_map_env_default() == "quarter");
+        setenv("GPU_SIM_L1_BANK_MAP", "interleaved", 1);
+        CHECK(l1_bank_map_env_default() == "interleaved");
+        unsetenv("GPU_SIM_L1_BANK_MAP");
+    }
+}

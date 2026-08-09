@@ -94,21 +94,34 @@ bool L1Cache::line_port_free() const {
     // contender's claim.
     //
     // The final-beat cycle is still occupied (its committed count is 1), so
-    // the earliest regrant is the cycle after it.
-    return line_port_beats_left_.current() == 0 && line_port_beats_left_.next() == 0;
+    // the earliest regrant is the cycle after it. The cycle-claim wire covers
+    // the one case the countdown cannot: a banked single-beat operation that
+    // applied earlier this cycle owes nothing past the boundary but has
+    // consumed the cycle's one bank access.
+    return line_port_beats_left_.current() == 0 && line_port_beats_left_.next() == 0 &&
+           !line_port_cycle_claimed_.value();
 }
 
 bool L1Cache::grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
                                      const std::array<uint32_t, WARP_SIZE>& values,
-                                     LoadGatherBufferFile::GatherWriteSource source) {
-    const uint32_t beats_after_this_cycle = line_port_beats_per_op_ - 1;
+                                     LoadGatherBufferFile::GatherWriteSource source,
+                                     uint32_t beats) {
+    const uint32_t beats_after_this_cycle = beats - 1;
     if (beats_after_this_cycle == 0) {
-        // Grant and application coincide: the network carries every lane in
-        // one beat, so the values are written straight from the caller and
-        // the gather-buffer port's own arbitration decides the outcome.
+        // Grant and application coincide: the operation's lanes cross in one
+        // beat, so the values are written straight from the caller and the
+        // gather-buffer port's own arbitration decides the outcome. On a
+        // beat-serialized network (a banked 1-beat grant) the applied
+        // operation consumes this cycle's one bank access, so later grant
+        // attempts this cycle are refused via the cycle-claim wire; at the
+        // degenerate one-beat configuration the two directions' apply ports
+        // are architecturally independent and no claim is made.
         const bool applied = gather_file_.try_write(warp_id, lane_mask, values, source);
         if (applied) {
             stats_.line_port_busy_cycles++;
+            if (line_port_beats_per_op_ > 1) {
+                line_port_cycle_claimed_.drive(true);
+            }
         }
         return applied;
     }
@@ -125,12 +138,17 @@ bool L1Cache::grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
     return true;
 }
 
-bool L1Cache::grant_line_port_scatter(uint32_t line_addr) {
-    const uint32_t beats_after_this_cycle = line_port_beats_per_op_ - 1;
+bool L1Cache::grant_line_port_scatter(uint32_t line_addr, uint32_t beats) {
+    const uint32_t beats_after_this_cycle = beats - 1;
     if (beats_after_this_cycle == 0) {
+        // Same single-beat contract as the gather form, including the
+        // banked cycle claim.
         const bool applied = queue_write_through(line_addr);
         if (applied) {
             stats_.line_port_busy_cycles++;
+            if (line_port_beats_per_op_ > 1) {
+                line_port_cycle_claimed_.drive(true);
+            }
         }
         return applied;
     }
@@ -171,7 +189,8 @@ void L1Cache::advance_line_port() {
 
 bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
-                           uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction) {
+                           uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
+                           uint8_t port_beat_cost) {
     uint32_t set = get_set(addr);
     uint32_t tag = get_tag(addr);
     uint32_t line_addr = get_line_addr(addr);
@@ -209,7 +228,8 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
             return false;
         }
         if (!grant_line_port_gather(warp_id, lane_mask, results,
-                                    LoadGatherBufferFile::GatherWriteSource::HIT)) {
+                                    LoadGatherBufferFile::GatherWriteSource::HIT,
+                                    resolve_port_beats(port_beat_cost))) {
             return false;
         }
         stats_.cache_hits++;
@@ -271,6 +291,10 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
     entry.results = results;
     entry.lane_mask = lane_mask;
     entry.is_secondary = (tail_idx >= 0);
+    // Captured at allocation, charged at the secondary drain: the drain's
+    // lane group is exactly this request's, so its staging-time cost holds.
+    // (A primary's extraction rides the fixed whole-line fill instead.)
+    entry.port_beat_cost = port_beat_cost;
 
     int mshr_idx = mshrs_.allocate(entry);
     assert(mshr_idx >= 0);
@@ -297,7 +321,8 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
 }
 
 bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue_cycle,
-                            uint32_t pc, uint32_t raw_instruction) {
+                            uint32_t pc, uint32_t raw_instruction,
+                            uint8_t port_beat_cost) {
     uint32_t addr = line_addr * line_size_;
     uint32_t set = get_set(addr);
     uint32_t tag = get_tag(addr);
@@ -328,7 +353,7 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
             stats_.line_port_wait_cmd_cycles++;
             return false;
         }
-        if (!grant_line_port_scatter(line_addr)) {
+        if (!grant_line_port_scatter(line_addr, resolve_port_beats(port_beat_cost))) {
             // Write-buffer enqueue port already claimed this cycle by an
             // earlier secondary drain. Retry next cycle — no
             // stalled_/stall_reason_, consistent with the fill-conflict retry.
@@ -364,7 +389,7 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
             stats_.line_port_wait_cmd_cycles++;
             return false;
         }
-        if (!grant_line_port_scatter(line_addr)) {
+        if (!grant_line_port_scatter(line_addr, resolve_port_beats(port_beat_cost))) {
             // Write-buffer enqueue port already claimed this cycle; retry,
             // exactly as on the store-hit path.
             return false;
@@ -411,6 +436,8 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
     entry.raw_instruction = raw_instruction;
     entry.issue_cycle = issue_cycle;
     entry.is_secondary = true;
+    // Captured at allocation, charged at the secondary drain's compose pass.
+    entry.port_beat_cost = port_beat_cost;
 
     int mshr_idx = mshrs_.allocate(entry);
     assert(mshr_idx >= 0);
@@ -490,8 +517,13 @@ bool L1Cache::complete_fill(const MemoryResponse& resp) {
     tag_slot.valid = true;
     tag_slot.tag = get_tag(addr);
     tag_slot.pinned = (mshr.next_in_chain != MSHREntry::INVALID_MSHR);
+    // A fill installs the whole 128-byte line, so its charge is the fixed
+    // whole-line crossing (`line_port_beats_per_op_`) in every mode — the
+    // banked datapath streams a fill at one bank-width group per beat
+    // regardless of the primary's lane population.
     grant_line_port_gather(mshr.warp_id, mshr.lane_mask, mshr.results,
-                           LoadGatherBufferFile::GatherWriteSource::FILL);
+                           LoadGatherBufferFile::GatherWriteSource::FILL,
+                           line_port_beats_per_op_);
 
     // Successful (non-deferred) install: record the set so a command racing
     // this fill to the same set is rejected and retried (fill-conflict
@@ -635,7 +667,8 @@ void L1Cache::drain_secondary_chain_head() {
             // Probe the fallible enqueue before any side effect (MSHR free,
             // pin clear). If the write-buffer port was already claimed this
             // cycle, leave the secondary pinned and retry next cycle.
-            if (!grant_line_port_scatter(line_addr)) {
+            if (!grant_line_port_scatter(line_addr,
+                                         resolve_port_beats(cand.port_beat_cost))) {
                 return;
             }
             stats_.secondary_drain_cycles++;
@@ -670,7 +703,8 @@ void L1Cache::drain_secondary_chain_head() {
                 return;
             }
             bool ok = grant_line_port_gather(cand.warp_id, cand.lane_mask, cand.results,
-                                             LoadGatherBufferFile::GatherWriteSource::FILL);
+                                             LoadGatherBufferFile::GatherWriteSource::FILL,
+                                             resolve_port_beats(cand.port_beat_cost));
             if (!ok) {
                 // Per-buffer port already used; defer.
                 return;
@@ -733,6 +767,7 @@ void L1Cache::evaluate() {
     stalled_.reset();
     stall_reason_.reset();
     fill_installed_set_.reset();
+    line_port_cycle_claimed_.reset();
     // Trace events: only the .valid flag matters when un-asserted. Seed the
     // whole struct from current (faithful to a Reg<T>'s auto-seed semantics)
     // then clear .valid. Faithful to pre-migration: only .valid was assigned;
@@ -809,7 +844,8 @@ void L1Cache::evaluate() {
     if (load_cmd_.current().valid) {
         const auto& lc = load_cmd_.current();
         bool ok = process_load(lc.addr, lc.warp_id, lc.lane_mask, lc.results,
-                               lc.issue_cycle, lc.pc, lc.raw_instruction);
+                               lc.issue_cycle, lc.pc, lc.raw_instruction,
+                               lc.port_beat_cost);
         // No mid-cycle Q write — the PulseReg<LoadCommand> slot's seed-to-T{}
         // at the top of the next tick defaults the slot to invalid, so
         // coalescing must explicitly re-stage to keep the slot live.
@@ -821,7 +857,7 @@ void L1Cache::evaluate() {
     if (store_cmd_.current().valid) {
         const auto& sc = store_cmd_.current();
         bool ok = process_store(sc.line_addr, sc.warp_id, sc.issue_cycle, sc.pc,
-                                sc.raw_instruction);
+                                sc.raw_instruction, sc.port_beat_cost);
         if (ok) {
             next_cmd_ready_.drive(true);
             ++processed_count;
@@ -837,7 +873,7 @@ void L1Cache::evaluate() {
 void L1Cache::set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                                 const std::array<uint32_t, WARP_SIZE>& results,
                                 uint64_t issue_cycle, uint32_t pc,
-                                uint32_t raw_instruction) {
+                                uint32_t raw_instruction, uint8_t port_beat_cost) {
     // The slot is memoryless — cleared every evaluate. Coalescing may stage
     // every cycle (re-stage on hold) and overwriting an empty slot is
     // harmless. Asserting that the prior value was empty is unnecessary now.
@@ -850,11 +886,12 @@ void L1Cache::set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_m
     lc.issue_cycle = issue_cycle;
     lc.pc = pc;
     lc.raw_instruction = raw_instruction;
+    lc.port_beat_cost = port_beat_cost;
 }
 
 void L1Cache::set_next_store_cmd(uint32_t line_addr, uint32_t warp_id,
                                  uint64_t issue_cycle, uint32_t pc,
-                                 uint32_t raw_instruction) {
+                                 uint32_t raw_instruction, uint8_t port_beat_cost) {
     auto& sc = store_cmd_.next_mut();
     sc.valid = true;
     sc.line_addr = line_addr;
@@ -862,6 +899,7 @@ void L1Cache::set_next_store_cmd(uint32_t line_addr, uint32_t warp_id,
     sc.issue_cycle = issue_cycle;
     sc.pc = pc;
     sc.raw_instruction = raw_instruction;
+    sc.port_beat_cost = port_beat_cost;
 }
 
 bool L1Cache::any_pinned_tag() const {
@@ -901,11 +939,12 @@ void L1Cache::commit() {
     // one sweep. The MSHR file is committed separately.
     commit_all();
     mshrs_.commit();
-    // fill_installed_set_ is COMBINATIONAL same-tick scratch (Wire<int32_t>,
-    // default -1) — reset it at the tick boundary so it cannot leak into the
-    // next tick. evaluate() also resets it at the top of the tick (the
-    // production path); the dual reset is preserved exactly.
+    // fill_installed_set_ and line_port_cycle_claimed_ are COMBINATIONAL
+    // same-tick scratch — reset them at the tick boundary so they cannot
+    // leak into the next tick. evaluate() also resets them at the top of the
+    // tick (the production path); the dual reset is preserved exactly.
     fill_installed_set_.reset();
+    line_port_cycle_claimed_.reset();
 }
 
 bool L1Cache::is_idle() const {
@@ -961,6 +1000,7 @@ void L1Cache::reset() {
     stall_reason_.reset();
     next_cmd_ready_.reset();
     fill_installed_set_.reset();
+    line_port_cycle_claimed_.reset();
 }
 
 uint32_t L1Cache::pinned_line_count() const {

@@ -145,15 +145,20 @@ struct PortFixture {
         commit_phase();
     }
 
+    // `port_beat_cost` follows the command contract: 0 charges the
+    // unconditional default; nonzero is a banked bank-group packing charged
+    // verbatim.
     void stage_load(uint32_t line, uint32_t warp, uint32_t lane_mask,
-                    const std::array<uint32_t, WARP_SIZE>& values) {
+                    const std::array<uint32_t, WARP_SIZE>& values,
+                    uint8_t port_beat_cost = 0) {
         cache.set_next_load_cmd(line * LINE_SIZE, warp, lane_mask, values,
-                                /*issue_cycle=*/0, /*pc=*/0, /*raw_instruction=*/0);
+                                /*issue_cycle=*/0, /*pc=*/0, /*raw_instruction=*/0,
+                                port_beat_cost);
     }
 
-    void stage_store(uint32_t line, uint32_t warp) {
+    void stage_store(uint32_t line, uint32_t warp, uint8_t port_beat_cost = 0) {
         cache.set_next_store_cmd(line, warp, /*issue_cycle=*/0, /*pc=*/0,
-                                 /*raw_instruction=*/0);
+                                 /*raw_instruction=*/0, port_beat_cost);
     }
 
     CycleObservation observe() const {
@@ -208,12 +213,19 @@ struct CoalPortFixture {
     RegFifo<MemoryResponse> mem_write_acks;
     L1Cache cache;
     LdStUnit ldst{8, 4, stats};
-    CoalescingUnit coal{ldst, cache, gather_file, LINE_SIZE, stats};
+    CoalescingUnit coal;
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo{};
 
-    explicit CoalPortFixture(uint32_t beat_lanes)
+    // The two trailing parameters select the banked lane<->line charge for
+    // the coalescer, mirroring the SimConfig knobs; the defaults are the
+    // unconditional-beat model.
+    explicit CoalPortFixture(uint32_t beat_lanes,
+                             bool banked_line_port = false,
+                             L1BankMap bank_map = L1BankMap::QUARTER)
         : cache(CACHE_SIZE, LINE_SIZE, COAL_NUM_MSHRS, WB_DEPTH,
-                mem_if, gather_file, stats, beat_lanes) {
+                mem_if, gather_file, stats, beat_lanes),
+          coal(ldst, cache, gather_file, LINE_SIZE, stats,
+               banked_line_port, bank_map) {
         ldst.set_addr_gen_fifo(&addr_gen_fifo);
         coal.set_addr_gen_fifo(&addr_gen_fifo);
         mem_if.set_response_queues(&mem_responses, &mem_write_acks);
@@ -1278,4 +1290,215 @@ TEST_CASE("Cache line port: a busy network surfaces as WAIT_L1_LINE_PORT end to 
     REQUIRE(wide.trace.find("wait_l1_line_port") == std::string::npos);
     // The busy counter still counts the operations themselves.
     REQUIRE(wide.busy > 0);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Banked lane<->line charge (SimConfig::l1_banked_line_port).
+// ─────────────────────────────────────────────────────────────────────────────
+// Under the banked charge an operation's beat count is its own bank-group
+// packing (sum over banks of ceil(lanes_in_bank / 8)), carried on the command
+// as `port_beat_cost`; a command carrying 0 (the OFF staging value) charges
+// the unconditional default. The cases below pin the charge plumbing — the
+// mapping arithmetic itself is pinned in test_l1_bank_cost.cpp.
+
+// A banked 1-beat hit releases the network for the very next cycle, and a
+// stream of them sustains one accept per cycle; a k-beat command occupies
+// exactly k cycles. A cache that ignored the carried cost and charged the
+// fixed default would show 4-cycle spacing in every arm.
+TEST_CASE("Cache line port: a banked command occupies exactly its carried beat count",
+          "[cache][line_port][banked]") {
+    auto accept_gaps = [](uint8_t cost, uint32_t cycles) {
+        PortFixture f;   // 8 lanes per beat
+        f.install_line(LINE_A, /*warp=*/0);
+        std::vector<uint32_t> accepts;
+        for (uint32_t step = 0; step < cycles; ++step) {
+            f.evaluate_phase();
+            if (f.cache.next_cmd_ready()) accepts.push_back(step);
+            f.stage_store(LINE_A, /*warp=*/0, cost);
+            f.commit_phase();
+        }
+        return accepts;
+    };
+
+    SECTION("1-beat commands accept back to back") {
+        const auto accepts = accept_gaps(/*cost=*/1, 12);
+        REQUIRE(accepts.size() >= 4);
+        for (size_t i = 1; i < accepts.size(); ++i) {
+            REQUIRE(accepts[i] - accepts[i - 1] == 1u);
+        }
+    }
+    SECTION("7-beat commands accept every 7 cycles") {
+        const auto accepts = accept_gaps(/*cost=*/7, 30);
+        REQUIRE(accepts.size() >= 3);
+        for (size_t i = 1; i < accepts.size(); ++i) {
+            REQUIRE(accepts[i] - accepts[i - 1] == 7u);
+        }
+    }
+    SECTION("cost 0 still charges the unconditional default") {
+        const auto accepts = accept_gaps(/*cost=*/0, 24);
+        REQUIRE(accepts.size() >= 4);
+        for (size_t i = 1; i < accepts.size(); ++i) {
+            REQUIRE(accepts[i] - accepts[i - 1] == NARROW_BEATS);
+        }
+    }
+}
+
+// A fill installs the whole line and keeps the fixed whole-line charge no
+// matter how sparse the primary's lane group was, while the same request's
+// SECONDARY drain charges the cost captured at its allocation. Measured with
+// the drain_profile shape from the unconditional one-lane-drain case: the
+// primary and secondary both carry cost 1, yet fill->drain stays at the
+// 4-beat fill spacing while drain->accept collapses to the secondary's single
+// beat.
+TEST_CASE("Cache line port: banked fills stay whole-line while secondary drains pay their captured cost",
+          "[cache][line_port][banked]") {
+    PortFixture f;
+    f.install_line(LINE_C, /*warp=*/3);   // resident probe line
+
+    // One-lane primary miss (cost 1), then a one-lane same-line secondary
+    // (cost 1), staged while the primary is in flight.
+    f.evaluate_phase();
+    f.gather_file.claim(0, 1, 0, 0, 0);
+    f.stage_load(LINE_A, 0, 0x1u, make_values(10), /*port_beat_cost=*/1);
+    f.commit_phase();
+
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    f.gather_file.claim(1, 2, 0, 0, 0);
+    f.stage_load(LINE_A, 1, 0x2u, make_values(20), /*port_beat_cost=*/1);
+    f.commit_phase();
+
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());
+    f.commit_phase();
+    REQUIRE(f.cache.secondary_mshr_count() == 1);
+
+    uint32_t guard = 0;
+    while (!f.cache.current_last_fill_event().valid && guard++ < 64) {
+        f.tick();
+    }
+    REQUIRE(f.cache.current_last_fill_event().valid);
+    REQUIRE(f.cache.current_last_fill_event().line_addr == LINE_A);
+
+    // Probe with 1-beat banked store hits so the network's release is
+    // observable at single-cycle resolution.
+    uint32_t fill_to_drain = 0;
+    uint32_t drain_to_accept = 0;
+    bool seen_drain = false;
+    for (uint32_t step = 1; step <= 4 * WARP_SIZE; ++step) {
+        f.evaluate_phase();
+        const bool ready = f.cache.next_cmd_ready();
+        f.stage_store(LINE_C, /*warp=*/3, /*port_beat_cost=*/1);
+        f.commit_phase();
+        if (!seen_drain && f.cache.current_last_drain_event().valid) {
+            seen_drain = true;
+            fill_to_drain = step;
+        }
+        if (seen_drain && ready) {
+            drain_to_accept = step - fill_to_drain;
+            break;
+        }
+    }
+    REQUIRE(seen_drain);
+    // The fill's extraction holds the network for the whole-line charge even
+    // though the primary carried cost 1...
+    REQUIRE(fill_to_drain == NARROW_BEATS);
+    // ...but the one-lane secondary's own drain releases after a single beat:
+    // the probe command is accepted on the very next cycle.
+    REQUIRE(drain_to_accept == 1);
+}
+
+// End-to-end through the coalescer: the staged charge is the configured
+// mapping's packing of the elected lane group. The same 8-lane
+// consecutive-word access is a 1-beat operation under QUARTER and a 4-beat
+// operation under INTERLEAVED, measured as the network occupancy between the
+// accept and the next grantable cycle.
+TEST_CASE("Coalescer stages the configured mapping's bank-group cost",
+          "[coalescing][line_port][banked]") {
+    auto occupancy_after_accept = [](L1BankMap map) {
+        CoalPortFixture f(NARROW_LANES, /*banked_line_port=*/true, map);
+
+        // Warm the line so the measured access is a pure hit extraction.
+        std::array<uint32_t, WARP_SIZE> warm{};
+        for (uint32_t i = 0; i < WARP_SIZE; ++i) warm[i] = (i % 8) * 4;
+        f.ldst.accept(make_load_dispatch(0, 1, warm), /*cycle=*/1);
+        f.settle_ldst();
+        for (uint32_t i = 0; i < 4 * MEM_LATENCY + 4 * WARP_SIZE; ++i) f.tick();
+        REQUIRE(f.cache.is_idle());
+
+        // Lanes 0..7 on words 0..7 (one quarter, four interleaved banks);
+        // lanes 8..31 inactive.
+        std::array<uint32_t, WARP_SIZE> addrs{};
+        for (uint32_t i = 0; i < 8; ++i) addrs[i] = i * 4;
+        f.ldst.accept(make_load_dispatch(1, 2, addrs, /*active_mask=*/0xFFu), /*cycle=*/1);
+        f.settle_ldst();
+
+        const uint64_t busy_before = f.stats.line_port_busy_cycles;
+        uint32_t guard = 0;
+        while (f.stats.line_port_busy_cycles == busy_before && guard++ < 64) {
+            f.tick();
+        }
+        // Run to quiescence and report the total network occupancy the
+        // access charged.
+        for (uint32_t i = 0; i < 16; ++i) f.tick();
+        return f.stats.line_port_busy_cycles - busy_before;
+    };
+
+    REQUIRE(occupancy_after_accept(L1BankMap::QUARTER) == 1);
+    REQUIRE(occupancy_after_accept(L1BankMap::INTERLEAVED) == 4);
+}
+
+// The would-cost counters are observation, not charge: they record under BOTH
+// mappings on every accepted line request, whether or not the banked charge
+// is enabled, and a held command that re-stages for several cycles still
+// records exactly once.
+TEST_CASE("Banked would-cost counters record once per accepted line request in every mode",
+          "[coalescing][line_port][banked]") {
+    struct WouldCostSample {
+        uint64_t quarter = 0;
+        uint64_t interleaved = 0;
+        uint64_t quarter_cost2 = 0;
+        uint64_t interleaved_cost4 = 0;
+        uint64_t quarter_total = 0;
+        uint64_t interleaved_total = 0;
+    };
+    auto run_two_line_access = [](bool banked) {
+        CoalPortFixture f(NARROW_LANES, banked, L1BankMap::QUARTER);
+        // Lanes 0..15 -> line 0 words 0..15 (two quarters), lanes 16..31 ->
+        // line 1 words 0..15: two line requests, each costing 2 under
+        // QUARTER and 4 under INTERLEAVED (4 lanes per bank).
+        std::array<uint32_t, WARP_SIZE> addrs{};
+        for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+            addrs[i] = (i < 16) ? i * 4 : LINE_SIZE + (i - 16) * 4;
+        }
+        f.ldst.accept(make_load_dispatch(0, 1, addrs), /*cycle=*/1);
+        f.settle_ldst();
+        for (uint32_t i = 0; i < 6 * MEM_LATENCY + 6 * WARP_SIZE; ++i) f.tick();
+        REQUIRE(f.cache.is_idle());
+        WouldCostSample sample;
+        sample.quarter = f.stats.l1_bank_beats_quarter;
+        sample.interleaved = f.stats.l1_bank_beats_interleaved;
+        sample.quarter_cost2 = f.stats.l1_bank_beats_histogram_quarter[1];
+        sample.interleaved_cost4 = f.stats.l1_bank_beats_histogram_interleaved[3];
+        for (uint64_t c : f.stats.l1_bank_beats_histogram_quarter) {
+            sample.quarter_total += c;
+        }
+        for (uint64_t c : f.stats.l1_bank_beats_histogram_interleaved) {
+            sample.interleaved_total += c;
+        }
+        return sample;
+    };
+
+    for (bool banked : {false, true}) {
+        const auto sample = run_two_line_access(banked);
+        INFO("banked = " << banked);
+        // Two accepted line requests, each recorded exactly once under both
+        // mappings.
+        REQUIRE(sample.quarter == 4);           // 2 + 2
+        REQUIRE(sample.interleaved == 8);       // 4 + 4
+        REQUIRE(sample.quarter_cost2 == 2);     // cost 2, twice
+        REQUIRE(sample.interleaved_cost4 == 2); // cost 4, twice
+        REQUIRE(sample.quarter_total == 2);
+        REQUIRE(sample.interleaved_total == 2);
+    }
 }

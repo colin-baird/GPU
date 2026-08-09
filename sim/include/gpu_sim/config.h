@@ -41,6 +41,20 @@ uint32_t smem_banks_env_default();
 // struct below, so a swept depth stays self-consistent.
 uint32_t write_buffer_depth_env_default();
 
+// Environment seed for SimConfig::l1_banked_line_port: false (the
+// architectural default -- the unconditional beat-serialized lane<->line
+// charge, spec sec 5.3.1) unless GPU_SIM_L1_BANKED_LINE_PORT is set to a
+// non-empty value other than "0". Same default-initializer mechanism as the
+// flags above, so the experimental banked charge can be A/B-swept across
+// every bench -- including the self-contained multi-launch ones -- with no
+// per-bench wiring.
+bool l1_banked_line_port_env_default();
+
+// Environment seed for SimConfig::l1_bank_map: "quarter" unless
+// GPU_SIM_L1_BANK_MAP names the other supported mapping ("interleaved").
+// Unset or unrecognized => "quarter". Same mechanism as the flags above.
+std::string l1_bank_map_env_default();
+
 struct SimConfig {
     // Default DRAM burst size in bytes (BL8 x 32-bit). Named so the
     // dramsim3_request_fifo_depth default below can restate validate()'s
@@ -97,6 +111,26 @@ struct SimConfig {
     // is granted, so the beat counter never holds a grant back; it is the
     // regression anchor for that single-cycle model.
     uint32_t line_port_beat_lanes = 8;
+    // Experimental banked lane<->line datapath charge (measurement knob; the
+    // unconditional beat charge above remains the architectural model). When
+    // true, the L1 data array is modeled as kL1LineBanks (4) banks with the
+    // network serving up to line_port_beat_lanes (8) lanes of arbitrary
+    // gather/scatter against a SINGLE bank per cycle: a hit extraction, store
+    // compose, write-around compose, or secondary drain occupies the network
+    // for sum over banks of ceil(lanes_in_bank / 8) beats -- its minimum
+    // bank-group packing -- instead of the unconditional 4. Fills install the
+    // whole line and stay at the fixed 4 beats. False (the default) is
+    // bit-identical to the unconditional charge. Requires
+    // line_port_beat_lanes == 8 (the banked port is definitionally 8-lane,
+    // and the fill charge must equal WARP_SIZE / line_port_beat_lanes).
+    bool l1_banked_line_port = l1_banked_line_port_env_default();
+    // Line-byte -> bank mapping for the banked charge above (and for the
+    // always-on would-cost counters): "quarter" = contiguous 32-byte
+    // quarters (bank = addr bits [6:5]), "interleaved" = word-interleaved
+    // (bank = addr bits [3:2]). With one bank served per cycle,
+    // concentration is cheap and thin spreading is expensive, so the two
+    // mappings penalize different access patterns.
+    std::string l1_bank_map = l1_bank_map_env_default();
 
     // Lookup table / SFU
     uint32_t lookup_table_entries = 1024;

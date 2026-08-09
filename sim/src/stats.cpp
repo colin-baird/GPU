@@ -215,6 +215,24 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Line port wait (fill):     " << line_port_wait_fill_cycles << "\n";
     out << "Line port wait (drain):    " << line_port_wait_drain_cycles << "\n";
     out << "Line port wait (cmd):      " << line_port_wait_cmd_cycles << "\n";
+    out << "L1 bank beats (quarter):   " << l1_bank_beats_quarter << "\n";
+    out << "L1 bank beats (interleave):" << l1_bank_beats_interleaved << "\n";
+    {
+        auto print_bank_hist = [&out](const char* label,
+                                      const std::array<uint64_t, 8>& hist) {
+            uint64_t total = 0;
+            for (uint64_t c : hist) total += c;
+            if (total == 0) return;
+            out << label << "\n";
+            for (uint32_t n = 0; n < hist.size(); ++n) {
+                if (hist[n] == 0) continue;
+                out << "  " << std::setw(2) << (n + 1) << " beat(s):              "
+                    << hist[n] << "\n";
+            }
+        };
+        print_bank_hist("Bank beats/request (quarter):", l1_bank_beats_histogram_quarter);
+        print_bank_hist("Bank beats/request (interleaved):", l1_bank_beats_histogram_interleaved);
+    }
     if (total_loads_completed > 0) {
         out << "Avg load latency:          " << std::fixed << std::setprecision(1)
             << static_cast<double>(total_load_latency) / static_cast<double>(total_loads_completed)
@@ -430,6 +448,20 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"line_port_wait_fill_cycles\": " << line_port_wait_fill_cycles << ",\n";
     out << "  \"line_port_wait_drain_cycles\": " << line_port_wait_drain_cycles << ",\n";
     out << "  \"line_port_wait_cmd_cycles\": " << line_port_wait_cmd_cycles << ",\n";
+    out << "  \"l1_bank_beats_quarter\": " << l1_bank_beats_quarter << ",\n";
+    out << "  \"l1_bank_beats_interleaved\": " << l1_bank_beats_interleaved << ",\n";
+    out << "  \"l1_bank_beats_histogram_quarter\": [";
+    for (uint32_t n = 0; n < l1_bank_beats_histogram_quarter.size(); ++n) {
+        if (n > 0) out << ", ";
+        out << l1_bank_beats_histogram_quarter[n];
+    }
+    out << "],\n";
+    out << "  \"l1_bank_beats_histogram_interleaved\": [";
+    for (uint32_t n = 0; n < l1_bank_beats_histogram_interleaved.size(); ++n) {
+        if (n > 0) out << ", ";
+        out << l1_bank_beats_histogram_interleaved[n];
+    }
+    out << "],\n";
 
     // Shared memory
     out << "  \"shared_mem_loads\": " << shared_mem_loads << ",\n";

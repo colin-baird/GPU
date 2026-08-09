@@ -15,6 +15,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Banked L1 lane↔line charge experiment (`l1_banked_line_port`): two enumerated claims without targeted coverage
+- **Date:** 2026-08-09
+- **Commit:** (this change)
+- **What changed:** The experimental banked lane↔line charge (project-plans/abundant-enchanting-rocket.md): commands carry a `port_beat_cost` computed by the coalescer (`l1_bank_group_beat_count`), the cache charges it at the five cost-carrying grant sites (fills stay fixed whole-line), and a banked single-beat grant claims its cycle exclusively via the new `line_port_cycle_claimed_` wire. Phase A shipped targeted tests for the cost function, config validation/env seeds, carried-cost occupancy, the fill/secondary-drain asymmetry, end-to-end mapping discrimination through the coalescer, and once-per-accept unconditional counters.
+- **Why untested (what remains):** Two of the plan's enumerated timing claims lack direct tests, deferred with the rest of the adoption-phase test-author dispatch (the knob is default-off and measurement-only until the user's adopt/reject call): (1) **banked single-beat cycle exclusivity** — a 1-beat drain and a same-cycle hit command must not both be granted (the `line_port_cycle_claimed_` path is only indirectly exercised through the write-buffer port-claim in the drain test); (2) **FILL > secondary drain > cmd priority under mixed beat counts** (enforced by unchanged `evaluate()` ordering; covered today only at uniform beat counts).
+- **Test priority:** medium (rises to high on adoption — the full test-author dispatch takes the plan's ten claims as input)
+
 ### RTL LSU front end (`lsu_agen`, `lsu_addr_fifo`, `lsu_coalescer`, `lsu_gather_file`) and the composed `lsu_cluster`: L0 + smoke, exploration window OPEN — P24 / P25 / P26 all CLOSED at 150 MHz standalone, P27 resources CLOSED
 - **Date:** 2026-08-09
 - **Commit:** (this change)

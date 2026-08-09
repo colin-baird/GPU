@@ -59,6 +59,28 @@ uint32_t write_buffer_depth_env_default() {
     return static_cast<uint32_t>(parsed);
 }
 
+bool l1_banked_line_port_env_default() {
+    // The unconditional beat-serialized lane<->line charge is the
+    // architectural default (spec sec 5.3.1); set
+    // GPU_SIM_L1_BANKED_LINE_PORT to a non-empty value other than "0" to
+    // charge the experimental banked datapath model instead (4 banks, one
+    // bank served per cycle) for A/B comparison.
+    const char* value = std::getenv("GPU_SIM_L1_BANKED_LINE_PORT");
+    if (value == nullptr || value[0] == '\0') return false;
+    return std::strcmp(value, "0") != 0;
+}
+
+std::string l1_bank_map_env_default() {
+    // Environment seed for SimConfig::l1_bank_map. Unset or unrecognized =>
+    // "quarter" (contiguous 32-byte quarters); "interleaved" selects the
+    // word-interleaved mapping.
+    const char* value = std::getenv("GPU_SIM_L1_BANK_MAP");
+    if (value != nullptr && std::strcmp(value, "interleaved") == 0) {
+        return "interleaved";
+    }
+    return "quarter";
+}
+
 void SimConfig::validate() const {
     if (num_warps < 1 || num_warps > MAX_WARPS) {
         throw std::invalid_argument("num_warps must be in [1, " +
@@ -108,6 +130,19 @@ void SimConfig::validate() const {
         WARP_SIZE % line_port_beat_lanes != 0) {
         throw std::invalid_argument(
             "line_port_beat_lanes must divide WARP_SIZE and be in [1, 32]");
+    }
+    if (l1_bank_map != "quarter" && l1_bank_map != "interleaved") {
+        throw std::invalid_argument(
+            "l1_bank_map must be one of {\"quarter\", \"interleaved\"} (got \"" +
+            l1_bank_map + "\")");
+    }
+    if (l1_banked_line_port && line_port_beat_lanes != 8) {
+        // The banked datapath is definitionally an 8-lane single-bank port
+        // (kL1BankPortLanes); pinning the beat width also makes the fixed
+        // 4-beat fill equal WARP_SIZE / line_port_beat_lanes, so the fill
+        // charge is exactly the existing per-operation constant.
+        throw std::invalid_argument(
+            "l1_banked_line_port requires line_port_beat_lanes == 8");
     }
     if (lookup_table_entries < 1) {
         throw std::invalid_argument("lookup_table_entries must be >= 1");
@@ -296,9 +331,11 @@ SimConfig SimConfig::from_json(const std::string& path) {
         if (key == "functional_only") { config.functional_only = (val == "true"); continue; }
         if (key == "shared_mem_dual_port") { config.shared_mem_dual_port = (val == "true"); continue; }
         if (key == "tmemrd_hazard_fatal") { config.tmemrd_hazard_fatal = (val == "true"); continue; }
+        if (key == "l1_banked_line_port") { config.l1_banked_line_port = (val == "true"); continue; }
 
         // String fields
         if (key == "memory_backend") { config.memory_backend = val; continue; }
+        if (key == "l1_bank_map") { config.l1_bank_map = val; continue; }
         if (key == "dramsim3_config_path") { config.dramsim3_config_path = val; continue; }
         if (key == "dramsim3_output_dir") { config.dramsim3_output_dir = val; continue; }
 
@@ -396,9 +433,11 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         if (key == "functional_only") { functional_only = (val == "true" || val == "1"); continue; }
         if (key == "shared_mem_dual_port") { shared_mem_dual_port = (val == "true" || val == "1"); continue; }
         if (key == "tmemrd_hazard_fatal") { tmemrd_hazard_fatal = (val == "true" || val == "1"); continue; }
+        if (key == "l1_banked_line_port") { l1_banked_line_port = (val == "true" || val == "1"); continue; }
 
         // String fields
         if (key == "memory_backend") { memory_backend = val; continue; }
+        if (key == "l1_bank_map") { l1_bank_map = val; continue; }
         if (key == "dramsim3_config_path") { dramsim3_config_path = val; continue; }
         if (key == "dramsim3_output_dir") { dramsim3_output_dir = val; continue; }
 
