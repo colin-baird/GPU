@@ -1045,17 +1045,21 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         list(APPEND MEM_BUS_WRAPPER_MUT_FILES
              ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_bus_wrapper/mutants/mem_bus_wrapper_mut.sv)
         # Each arm is paired with the scenario that expresses ITS OWN target
-        # clause, so the CTest name says what the arm broke. STALL_WRITE_ONLY
-        # and ADDR_LIVE genuinely share one: both are invisible until a SECOND
-        # request is presented while the first command is still on the bus (the
-        # stall arm lets it be captured on top, the address arm lets the live
-        # input reach the bus), and that scenario is the only one that does it.
-        set(MBW_MUTATIONS STALL_WRITE_ONLY ADDR_LIVE BE_ALL_ONES
-                          BEAT_TAKEN_IGNORES_STALL RESP_LINE_ONLY RESP_LEAD_ONE
-                          ID_AT_ISSUE)
+        # clause, so the CTest name says what the arm broke. Three genuinely
+        # share one, and for the same structural reason: STALL_WRITE_ONLY,
+        # ADDR_LIVE and WDATA_UNQUALIFIED are all invisible until something
+        # moves while a command is still on the bus being refused -- a second
+        # request captured on top of it, the live address input reaching the
+        # bus, or the producer's beat register reaching it. That scenario is the
+        # only one that holds a command under a permanent waitrequest and moves
+        # things underneath it.
+        set(MBW_MUTATIONS STALL_WRITE_ONLY ADDR_LIVE WDATA_UNQUALIFIED
+                          BE_ALL_ONES BEAT_TAKEN_IGNORES_STALL RESP_LINE_ONLY
+                          RESP_LEAD_ONE ID_AT_ISSUE)
         set(MBW_MUT_SCENARIOS
-            "MemBusWrapper: a command in flight holds the engine and its captured address (mutant)"
-            "MemBusWrapper: a command in flight holds the engine and its captured address (mutant)"
+            "MemBusWrapper: a command in flight holds the engine and parks the write bus (mutant)"
+            "MemBusWrapper: a command in flight holds the engine and parks the write bus (mutant)"
+            "MemBusWrapper: a command in flight holds the engine and parks the write bus (mutant)"
             "MemBusWrapper: a write burst is four masked beats and no completion (mutant)"
             "MemBusWrapper: a refused write beat is held rather than lost (mutant)"
             "MemBusWrapper: each read beat is presented the cycle after it returns (mutant)"
@@ -1179,10 +1183,17 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # scenario that streams many MASKED records through the queue under
         # back-pressure, which is what the admission gate and the beat source
         # respectively need in order to be observable at the far face.
-        set(LSU_MUTATIONS WRITES_OVER_READS PREEMPT_IN_FLIGHT
+        # WRITES_OVER_READS and VERDICT_SURVIVES_POP share the arbitration
+        # scenario, one arm each: the different-line arm is the priority rule,
+        # and the same-line arm is the only place consecutive read heads
+        # disagree about a buffered write, which is what a verdict outliving its
+        # own head corrupts.
+        set(LSU_MUTATIONS WRITES_OVER_READS VERDICT_SURVIVES_POP
+                          PREEMPT_IN_FLIGHT
                           WR_PUSH_IGNORES_STALL BEAT_STATIC META_ADDR_LIVE
                           SLOT_STAGED_LOW FILL_STICKY)
         set(LSU_MUT_SCENARIOS
+            "LsuMemIf: a read staged with a write wins the command channel (mutant)"
             "LsuMemIf: a read staged with a write wins the command channel (mutant)"
             "LsuMemIf: a read never preempts a burst in flight (mutant)"
             "LsuMemIf: the write queue's capacity and each record's own beats at the bus (mutant)"

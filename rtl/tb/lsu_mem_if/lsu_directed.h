@@ -65,6 +65,25 @@ using rtl_tb::kLineWords;
 constexpr int kMaxReadIds = 12;  // lsu_pkg::MAX_READ_IDS
 constexpr int kWriteQDepth = 4;  // lsu_pkg::WRITE_Q_DEPTH
 
+// THE READ SUBMISSION LATENCY, derived from the transport's own clauses rather
+// than measured: a read staged at cycle C is pushed into the internal queue at
+// C's edge and its head stands at C+1; the SCREEN'S VERDICT IS REGISTERED, so
+// C+1 is the head's WARM-UP cycle — its verdict is being computed and neither
+// take may fire — and the arbiter takes it at C+2; the command register stands
+// at C+3, which is the cycle `mem_bus_wrapper` captures it while idle; and the
+// bus accepts the command at C+4. The warm-up is the accepted +1 the registered
+// verdict costs, and it is the whole reason this constant is spelled out here:
+// every other timing claim in this file is RELATIVE to a bus event, so a change
+// in the submission latency would otherwise pass unnoticed.
+constexpr uint64_t kReadSubmit = 4;
+// Consecutive reads still submit every other cycle: the warm-up of head N+1
+// overlaps the cycle the wrapper spends holding head N's command, so the
+// registered verdict costs nothing in the steady state.
+constexpr uint64_t kReadCmdPeriod = 2;
+// A write burst begins two cycles after the arbiter takes it (command register,
+// then the wrapper's idle-cycle capture) and runs LINE_BEATS consecutive beats.
+constexpr uint64_t kBurstSpan = static_cast<uint64_t>(kBeats) - 1;
+
 // One staged write record: the §5.3.2 masked store record's three fields.
 struct WriteRec {
     uint32_t addr = 0;
@@ -424,6 +443,17 @@ inline void scenario_read_slot_never_stalls() {
         REQUIRE(ops[static_cast<size_t>(i)].is_read);
         REQUIRE(ops[static_cast<size_t>(i)].addr == addrs[static_cast<size_t>(i)]);
     }
+    // The submission latency and the sustained command period, as absolute
+    // cycles: the first read was staged on cycle 0, so it reaches the bus on
+    // kReadSubmit, and the eleven behind it follow every kReadCmdPeriod cycles.
+    // Nothing else in this suite pins either number — every other claim here is
+    // relative to a bus event and would ride a latency change unchanged.
+    REQUIRE(ops[0].cycle == kReadSubmit);
+    for (int i = 1; i < kMaxReadIds; i++) {
+        INFO("period at command " << i);
+        REQUIRE(ops[static_cast<size_t>(i)].cycle
+                == ops[static_cast<size_t>(i - 1)].cycle + kReadCmdPeriod);
+    }
     REQUIRE(bench.fills.empty());  // the bus has not returned anything yet
 
     bench.run(80 + kMaxReadIds * (kBeats + 4) + 32);
@@ -570,6 +600,16 @@ inline void scenario_read_over_write_same_cycle() {
         REQUIRE(ops[1].addr == rec.addr);
         REQUIRE(ops[1].cycle > ops[0].cycle);
         bench.check_write_payload(ops[1].first_beat, rec);
+        // Absolute cycles, both staged on cycle 0. The read submits at
+        // kReadSubmit, having spent cycle 1 warming up its verdict; the write
+        // is taken the cycle the read's own take vacates the arbiter and
+        // reaches the bus two cycles later, so its burst runs 6..9. THE WRITE
+        // DID NOT MOVE INTO THE WARM-UP CYCLE: a transport that let a queued
+        // write take the port while the head's verdict was still being computed
+        // would start its burst at 4 and push the read out behind it.
+        REQUIRE(ops[0].cycle == kReadSubmit);
+        REQUIRE(ops[1].cycle == kReadSubmit + 2);
+        REQUIRE(bench.accepted_cycles.back() == ops[1].cycle + kBurstSpan);
 
         REQUIRE(bench.popped_meta.size() == 1);
         REQUIRE(bench.popped_meta[0].id == 3u);
@@ -606,6 +646,19 @@ inline void scenario_read_over_write_same_cycle() {
         // beat: order at the port is the whole guarantee (§5.6.1).
         REQUIRE(ops[1].cycle
                 > bench.accepted_cycles[static_cast<size_t>(kBeats) - 1]);
+        // Absolute cycles. The head's verdict comes back MATCH on cycle 2, so
+        // the write is taken there and its burst runs 4..7 — two cycles earlier
+        // than in the different-line arm, because the read never contended.
+        // The read then costs TWO more cycles than the raw match-clear: the
+        // queue head pops at the burst's penultimate beat, so the comparator
+        // goes quiet on cycle 7, the REGISTERED verdict follows on cycle 8, and
+        // the arbiter takes the read there for a bus acceptance at 10. That +2
+        // is the registered verdict paying for itself a second time, and it is
+        // invisible to any relative assertion.
+        REQUIRE(ops[0].cycle == 4u);
+        REQUIRE(bench.accepted_cycles[static_cast<size_t>(kBeats) - 1]
+                == ops[0].cycle + kBurstSpan);
+        REQUIRE(ops[1].cycle == 10u);
 
         REQUIRE(bench.popped_meta.size() == 1);
         REQUIRE(bench.popped_meta[0].id == 6u);

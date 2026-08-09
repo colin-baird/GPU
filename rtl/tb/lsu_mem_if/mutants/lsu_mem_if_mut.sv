@@ -40,6 +40,18 @@
 //                          beat-select mux, which lives in the head-hold
 //                          presenter because the wrapper does not capture the
 //                          payload.)
+//   MUT_VERDICT_SURVIVES_POP
+//                          VERDICT-HEAD COHERENCE broken: `screen_valid_q` is
+//                          not cleared by the pop that retires the head its
+//                          verdict was computed for, so the NEXT head inherits
+//                          a stale answer and is authorized (or held) on
+//                          another read's behalf. Every other clause still
+//                          holds — the comparator is right, the arbitration
+//                          shape is right, and on a queue whose heads all agree
+//                          the two forms are indistinguishable. It shows only
+//                          where consecutive heads DISAGREE about the same
+//                          buffered write, which is what the same-line case
+//                          drives.
 //   MUT_META_ADDR_LIVE     The response metadata carries the address of the
 //                          command most recently HANDED to the wrapper instead
 //                          of the head of the in-order issued-address queue:
@@ -295,27 +307,52 @@ module lsu_mem_if_mut (
     assign wq_vld = ~({WR_DEPTH{1'b1}} << wr_q_size_q);
 
     // -----------------------------------------------------------------
-    // The read-ordering screen (§5.3.2)
+    // The read-ordering screen (§5.3.2), verdict registered
     // -----------------------------------------------------------------
     logic [LADR_W-1:0] rd_head_line;
-    logic              rd_screen_hold;
+    logic              rd_screen_match;
+    logic              screen_valid_q;
+    logic              screen_match_q;
     logic              rd_eligible;
+    logic              rd_screened;
 
     assign rd_head_line = rd_q_addr[ADDR_W-1 -: LADR_W];
 
     always_comb begin
         // The registered write slot counts as buffered: the cache's enqueue and
         // the entry's appearance in the queue are one event architecturally.
-        rd_screen_hold = wr_req_valid_q
-                         && (wr_req_addr_q[ADDR_W-1 -: LADR_W] == rd_head_line);
+        rd_screen_match = wr_req_valid_q
+                          && (wr_req_addr_q[ADDR_W-1 -: LADR_W] == rd_head_line);
         for (int unsigned i = 0; i < WR_DEPTH; i++) begin
             if (wq_vld[i] && (wq_line_q[i] == rd_head_line)) begin
-                rd_screen_hold = 1'b1;
+                rd_screen_match = 1'b1;
             end
         end
     end
 
-    assign rd_eligible = rd_q_head_valid_q && !rd_screen_hold;
+    // The verdict register — the comparator bank's only consumer. `_valid`
+    // tracks HEAD COHERENCE: it clears on the pop that retires the head the
+    // verdict was computed for, and sets one cycle after a head is present, so
+    // a verdict is never read against a head other than its own.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            screen_valid_q <= 1'b0;
+            screen_match_q <= 1'b0;
+        end else begin
+`ifdef MUT_VERDICT_SURVIVES_POP
+            screen_valid_q <= rd_q_head_valid_q;
+`else
+            screen_valid_q <= rd_q_head_valid_q && !rd_q_pop;
+`endif
+            screen_match_q <= rd_screen_match;
+        end
+    end
+
+    // Head validity falls only on a pop, and a pop clears the verdict, so
+    // `screen_valid_q` already implies a live head: the two terms below are the
+    // whole of "head valid AND its verdict is in" and cost no comparator.
+    assign rd_eligible = screen_valid_q && !screen_match_q;
+    assign rd_screened = screen_valid_q && screen_match_q;
 
     // -----------------------------------------------------------------
     // Wrapper-face arbitration and the head-hold beat presenter
@@ -344,7 +381,11 @@ module lsu_mem_if_mut (
     assign take_wr   = req_free && wr_q_head_valid_q;
 `else
     assign take_rd   = req_free && rd_eligible;
-    assign take_wr   = req_free && !rd_eligible && wr_q_head_valid_q;
+    // A write goes only when no read head is present at all, or when the head
+    // present carries a verdict that says MATCH. A head still warming up keeps
+    // the port idle rather than surrendering it (see the header).
+    assign take_wr   = req_free && wr_q_head_valid_q
+                       && (!rd_q_head_valid_q || rd_screened);
 `endif
     assign cmd_taken = req_valid_q && !req_stall;
 
@@ -409,13 +450,13 @@ module lsu_mem_if_mut (
     // and req_write_q say a burst is live, and a take loads beat 0 in full.
     //
     // NOTE on the presenter's load cone: `take_wr` is both the load enable
-    // and the first/next select for all 288 presenter flops, and its cone
-    // carries the read screen's comparator bank — the standalone fit's worst
-    // family. The fan-out remedies (banding this rank into keep-separated
-    // copies, EN_REPL on the read queue) were fitted and measured
-    // INEFFECTIVE — same family, no slack progress — so the rank is kept in
-    // its simplest form while the cone's real remedy (registering the screen
-    // verdict, a floor, or a structural reshape) is decided.
+    // and the first/next select for all 288 presenter flops. Its cone is
+    // register-to-register — the read screen's comparator bank terminates one
+    // rank earlier, at the verdict register — which is why the rank is kept
+    // in its simplest form: fan-out banding of this enable and `EN_REPL` on
+    // the read queue were both fitted against the unregistered screen and
+    // measured INEFFECTIVE (same family, no slack progress), so the cut, not
+    // the knob, is the remedy this cone carries.
     always_ff @(posedge clk) begin
         if (take_wr) begin
             req_wdata_q <= wq_first_data;

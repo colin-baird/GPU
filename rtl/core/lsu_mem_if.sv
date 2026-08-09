@@ -67,17 +67,75 @@
 // this is the one place the write buffer and BOTH read requesters meet.
 //
 // A read head whose LINE ADDRESS matches any buffered write does not win the
-// wrapper-face arbitration that cycle — the arbiter starts the queued write
-// instead, and the read submits once the match clears. Reads that match nothing
-// keep the unconditional read-before-write priority. The comparison covers the
+// wrapper-face arbitration — the arbiter starts the queued write instead, and
+// the read submits once the match clears (one cycle behind the match itself,
+// per the registered verdict below). Reads that match nothing keep the
+// unconditional read-before-write priority. The comparison covers the
 // registered write slot as well as the queue entries, because the cache's
 // enqueue and the entry's appearance in WRITE_Q are one event architecturally
 // and only the RTL's registered forward edge separates them by a cycle.
 //
+// THE VERDICT IS REGISTERED, AND IT IS THE ANY-MATCH OR THAT IS REGISTERED.
+// The five line-address equalities (the write slot plus WRITE_Q's entries) are
+// OR-reduced and the SINGLE resulting bit is flopped into
+// {`screen_valid_q`, `screen_match_q`}; the arbiter one cycle later reads only
+// that pair. Nothing combinational crosses from a comparator into the take
+// terms, so the beat presenter's load enable, the command register's select
+// and both queues' enables sit behind flops instead of behind the comparator
+// bank. Registering the OR rather than per-entry match bits is what makes the
+// verdict HEAD-COMPACTION-IMMUNE: it is a property of the live SET of buffered
+// writes, which the compacting shift permutes but does not change, so a pop
+// that renumbers entries cannot invalidate it.
+//
+// VERDICT–HEAD COHERENCE, AND THE WARM-UP CYCLE. A verdict must never be
+// applied to a head it was not computed for, so `screen_valid_q` clears on
+// every read-queue pop and sets one cycle after a valid head is present. Every
+// new read head therefore spends exactly one cycle ineligible while its verdict
+// is computed — the accepted +1 cycle on each read submission, and the price of
+// the cut.
+//
+// WHY A ONE-CYCLE-LATE VERDICT IS ONLY EVER STALE IN THE CONSERVATIVE
+// DIRECTION (the load-bearing argument). The set of WRITE_Q entries that alias
+// a given queued read is FROZEN at the read's entry into the transport and
+// only shrinks from there, so a verdict computed against the set at cycle N and
+// applied at N+1 can wrongly HOLD a read (an aliasing write drained in between)
+// but can never wrongly RELEASE one:
+//
+//   - An OLDER aliasing store is already visible when the read's first verdict
+//     is computed. The cache consumes commands in order with producer-side
+//     retry, so a store that precedes the read in program order reached the
+//     write slot before the read reached the read slot, and it stays visible
+//     from that cycle on — in the registered slot while the queue is full and
+//     holding it, in WRITE_Q afterwards. Both are inside the comparison.
+//   - A YOUNGER same-line store cannot join the set while the read is
+//     outstanding. The read's MSHR is live from allocation until its drain
+//     completes, so a store to that line hits the same-line comparator and
+//     chains behind the fill as a store secondary (§5.3.1, §5.3.2's chain-merge
+//     rule) rather than being written around into this queue. Nothing
+//     same-line can appear in the write slot between the verdict and its use.
+//
+// COPY-ENGINE CARVE-OUT. Streaming-engine reads carry NO ordering guarantee
+// against SIMT stores, by design and not by omission: an engine read has no
+// MSHR, so the freeze argument above does not cover it, and the transport
+// deliberately adds no hardware that would. The registered verdict may release
+// an engine read past a same-line SIMT write that arrives in the write slot the
+// same cycle. A store racing an in-flight async copy of the same region is a
+// software race, bounded by the copy-completion primitive (§2.7.3), and §5.4
+// lists the non-guarantee explicitly.
+//
+// SIM DIVERGENCE. The timing model applies the screen combinationally and on
+// the other side of this boundary — inside `L1Cache`, which holds the miss
+// command rather than the transport holding a queued read — so it charges no
+// warm-up cycle. An RTL read submission is therefore one cycle later than the
+// model's (§5.6, RTL note); the model is realigned once, with the rest of the
+// memory path, at cache-controller convergence.
+//
 // PROGRESS. A screened read always yields to a write, and the queue drains in
 // FIFO order, so the matching entries reach the port and the read follows: the
-// screen can delay a read, never wedge it. It cannot starve writes either — it
-// is the only thing that ever lets a write past a waiting read.
+// screen can delay a read, never wedge it. The verdict tracks the live set
+// every cycle while a head waits, so a match that clears releases the read one
+// cycle later. It cannot starve writes either — it is the only thing that ever
+// lets a write past a waiting read.
 //
 // THE POP IS EARLY BY ONE BEAT, AND THE SCREEN STILL HOLDS. The head record
 // leaves WRITE_Q when its LAST beat is loaded into the beat presenter, one
@@ -196,6 +254,17 @@
 // rule (§5.6, "Bounded request FIFO with reserved regions"): reads are never
 // starved by writes, because a cache miss is latency-critical (a warp is
 // blocked on it) while a write-through is fire-and-forget.
+//
+// A WARMING-UP READ HEAD IS NOT OVERTAKEN. The registered verdict leaves a read
+// head ineligible for its first cycle, and a pending write does NOT take the
+// port in that cycle: the arbiter starts a write only when there is no read
+// head at all, or when the current head carries a VALID verdict saying MATCH.
+// The alternative — letting a write in during the warm-up — would give a write
+// the channel on the strength of a verdict that has not been computed, turning
+// strict reads-first into "reads-first unless a write was ready first". The
+// price is one idle port cycle when a read arrives with writes pending; the
+// port is not a bottleneck the arbiter can fill anyway (a burst occupies it for
+// LINE_BEATS+1 cycles), and reads-first is the property a blocked warp feels.
 //
 // ORDERING SAFETY OF THE REORDERING. A read that DOES overtake queued writes
 // is, by the screen, a read of a DIFFERENT line, and cross-line order is not
@@ -453,27 +522,48 @@ module lsu_mem_if (
     assign wq_vld = ~({WR_DEPTH{1'b1}} << wr_q_size_q);
 
     // -----------------------------------------------------------------
-    // The read-ordering screen (§5.3.2)
+    // The read-ordering screen (§5.3.2), verdict registered
     // -----------------------------------------------------------------
     logic [LADR_W-1:0] rd_head_line;
-    logic              rd_screen_hold;
+    logic              rd_screen_match;
+    logic              screen_valid_q;
+    logic              screen_match_q;
     logic              rd_eligible;
+    logic              rd_screened;
 
     assign rd_head_line = rd_q_addr[ADDR_W-1 -: LADR_W];
 
     always_comb begin
         // The registered write slot counts as buffered: the cache's enqueue and
         // the entry's appearance in the queue are one event architecturally.
-        rd_screen_hold = wr_req_valid_q
-                         && (wr_req_addr_q[ADDR_W-1 -: LADR_W] == rd_head_line);
+        rd_screen_match = wr_req_valid_q
+                          && (wr_req_addr_q[ADDR_W-1 -: LADR_W] == rd_head_line);
         for (int unsigned i = 0; i < WR_DEPTH; i++) begin
             if (wq_vld[i] && (wq_line_q[i] == rd_head_line)) begin
-                rd_screen_hold = 1'b1;
+                rd_screen_match = 1'b1;
             end
         end
     end
 
-    assign rd_eligible = rd_q_head_valid_q && !rd_screen_hold;
+    // The verdict register — the comparator bank's only consumer. `_valid`
+    // tracks HEAD COHERENCE: it clears on the pop that retires the head the
+    // verdict was computed for, and sets one cycle after a head is present, so
+    // a verdict is never read against a head other than its own.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            screen_valid_q <= 1'b0;
+            screen_match_q <= 1'b0;
+        end else begin
+            screen_valid_q <= rd_q_head_valid_q && !rd_q_pop;
+            screen_match_q <= rd_screen_match;
+        end
+    end
+
+    // Head validity falls only on a pop, and a pop clears the verdict, so
+    // `screen_valid_q` already implies a live head: the two terms below are the
+    // whole of "head valid AND its verdict is in" and cost no comparator.
+    assign rd_eligible = screen_valid_q && !screen_match_q;
+    assign rd_screened = screen_valid_q && screen_match_q;
 
     // -----------------------------------------------------------------
     // Wrapper-face arbitration and the head-hold beat presenter
@@ -494,7 +584,11 @@ module lsu_mem_if (
     assign wr_done   = wr_beat_taken && (wbeat_q == BEAT_LAST);
     assign req_free  = !req_valid_q || (req_write_q ? wr_done : !req_stall);
     assign take_rd   = req_free && rd_eligible;
-    assign take_wr   = req_free && !rd_eligible && wr_q_head_valid_q;
+    // A write goes only when no read head is present at all, or when the head
+    // present carries a verdict that says MATCH. A head still warming up keeps
+    // the port idle rather than surrendering it (see the header).
+    assign take_wr   = req_free && wr_q_head_valid_q
+                       && (!rd_q_head_valid_q || rd_screened);
     assign cmd_taken = req_valid_q && !req_stall;
 
     assign rd_q_pop = take_rd;
@@ -558,13 +652,13 @@ module lsu_mem_if (
     // and req_write_q say a burst is live, and a take loads beat 0 in full.
     //
     // NOTE on the presenter's load cone: `take_wr` is both the load enable
-    // and the first/next select for all 288 presenter flops, and its cone
-    // carries the read screen's comparator bank — the standalone fit's worst
-    // family. The fan-out remedies (banding this rank into keep-separated
-    // copies, EN_REPL on the read queue) were fitted and measured
-    // INEFFECTIVE — same family, no slack progress — so the rank is kept in
-    // its simplest form while the cone's real remedy (registering the screen
-    // verdict, a floor, or a structural reshape) is decided.
+    // and the first/next select for all 288 presenter flops. Its cone is
+    // register-to-register — the read screen's comparator bank terminates one
+    // rank earlier, at the verdict register — which is why the rank is kept
+    // in its simplest form: fan-out banding of this enable and `EN_REPL` on
+    // the read queue were both fitted against the unregistered screen and
+    // measured INEFFECTIVE (same family, no slack progress), so the cut, not
+    // the knob, is the remedy this cone carries.
     always_ff @(posedge clk) begin
         if (take_wr) begin
             req_wdata_q <= wq_first_data;

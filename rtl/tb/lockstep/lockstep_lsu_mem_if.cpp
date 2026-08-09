@@ -71,7 +71,7 @@
 // exactly like a divergence anywhere else in the tree.
 //
 // ---------------------------------------------------------------------
-// CALIBRATION: WHY THE BFM DELAY IS (L + 1) - 8
+// CALIBRATION: WHY THE BFM DELAY IS (L + 1) - 9
 //
 // The sim's fixed backend has ONE latency constant, L
 // (`external_memory_latency_cycles`), and no bus below it. The RTL has a
@@ -81,15 +81,19 @@
 // `rd_req_valid_q`:
 //
 //   0 -> 1  request queue push, show-ahead head visible                    (+1)
-//   1 -> 2  arbitration take, command register loaded                      (+1)
-//   2 -> 3  mem_bus_wrapper IDLE -> MBW_READ, avl_read presented           (+1)
-//   3       command ACCEPTED (fixed mode never asserts waitrequest)
-//   3 -> 3+D  the BFM's own delay: beat 0 lands D cycles after acceptance
+//   1 -> 2  the READ-ORDERING SCREEN'S WARM-UP: the verdict is registered,
+//           so the fresh head is ineligible for exactly this one cycle while
+//           its own verdict is computed, and a queued write may not take the
+//           port out from under it either                                  (+1)
+//   2 -> 3  arbitration take, command register loaded                      (+1)
+//   3 -> 4  mem_bus_wrapper IDLE -> MBW_READ, avl_read presented           (+1)
+//   4       command ACCEPTED (fixed mode never asserts waitrequest)
+//   4 -> 4+D  the BFM's own delay: beat 0 lands D cycles after acceptance
 //   +3      beats 1..3, back to back                                       (+3)
 //   +1      the LAST beat -> its resp_beat_valid_q presentation            (+1)
 //   +1      that presentation -> the response-metadata head                (+1)
 //
-// so the metadata head is valid during cycle N + D with N = 8, and the probe
+// so the metadata head is valid during cycle N + D with N = 9, and the probe
 // below re-derives N empirically by running one lone read at D = 1. The
 // beat-granular return path costs exactly what the whole-line one did: the
 // assembly register the wrapper used to hold a line cost the cycle the last
@@ -101,8 +105,9 @@
 // the same "+1" the capture schema pins (trace_and_perf_counters.md §4.6.5:
 // `resp.cycle - req.cycle == external_memory_latency_cycles + 1`).
 //
-// Equating them gives D = (L + 1) - N = L - 7, which is 10 at the default
-// L = 17. Reads then match CYCLE FOR CYCLE, with no shim anywhere.
+// Equating them gives D = (L + 1) - N = L - 8, which is 9 at the default
+// L = 17. Reads then match CYCLE FOR CYCLE, with no shim anywhere — but note
+// what that calibration is ABSORBING: see D4 below.
 //
 // ---------------------------------------------------------------------
 // THE TWO MEASURED DIVERGENCES (registered, asserted by shape, NOT hidden)
@@ -129,6 +134,21 @@
 //        128-byte line per cycle. The RTL's port returns one line per
 //        LINE_BEATS = 4 cycles, so reads staged closer than that serialize and
 //        their heads arrive late.
+//
+//   D4 — READ SUBMISSION IS ONE CYCLE LATER THAN THE MODEL'S. Unlike D2 and D3
+//        this one is not a bandwidth gap: it is the screen's WARM-UP cycle. The
+//        RTL registers the screen verdict inside the transport, so a queued
+//        read spends one cycle ineligible before it can be taken; the timing
+//        model applies the same rule COMBINATIONALLY and on the other side of
+//        this boundary (in `L1Cache`, which holds the miss command rather than
+//        the transport holding a queued read), so it charges nothing. Every RTL
+//        read submission is therefore +1 against the model's (§5.6, RTL note).
+//        It is REGISTERED, not hidden: the structural depth N carries it, the
+//        calibration below absorbs it into the BFM delay so the two sides'
+//        metadata heads still coincide cycle for cycle, and probe_calibration()
+//        asserts N == 9 so a change in the warm-up fails the gate rather than
+//        being silently re-absorbed. Its disposition is the same
+//        realignment-time user decision as D2 and D3.
 //
 // (The former D1 — the write-ack latency gap — is retired with the ack channel
 // itself; see WHAT IS DELIBERATELY EXCLUDED above.)
@@ -1101,6 +1121,7 @@ int main(int argc, char** argv) {
               << " struct_read_depth=" << probes.struct_read_depth
               << " read_head_latency=" << probes.read_head_latency
               << " sim_read_head_latency=" << (latency + 1)
+              << " D4_read_submit_warmup_cycles=1"
               << " D2_first_stall_cycle=" << probes.first_stall_cycle
               << " D2_write_period=" << probes.write_period
               << " D2_sim_write_period=1"

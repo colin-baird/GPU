@@ -165,16 +165,42 @@ module lsu_mem_if_sva (
         end
     end
 
+    // ---- the verdict register (the comparator bank's only consumer) --------
+    // The screen's five-way any-match OR is FLOPPED, so the arbiter one cycle
+    // later reads a pair rather than a comparator. Two shadow bits mirror it,
+    // and the `_valid` half is the HEAD-COHERENCE rule: it clears on the pop
+    // that retires the head the verdict was computed for and sets one cycle
+    // after a head is present, so every new head spends exactly one cycle
+    // ineligible while its own verdict is computed.
     logic rd_avail;
     logic wr_avail;
-    logic rd_eligible;
+    logic sh_screen_valid_q;
+    logic sh_screen_match_q;
+    logic sh_rd_eligible;
+    logic sh_rd_screened;
     logic rd_take;
     logic wr_take;
-    assign rd_avail    = (sh_rdq_q != '0);
-    assign wr_avail    = (sh_wrq_q != '0);
-    assign rd_eligible = rd_avail && !sh_screen_hold;
-    assign rd_take     = req_free && rd_eligible;
-    assign wr_take     = req_free && !rd_eligible && wr_avail;
+    assign rd_avail = (sh_rdq_q != '0);
+    assign wr_avail = (sh_wrq_q != '0);
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_screen_valid_q <= 1'b0;
+            sh_screen_match_q <= 1'b0;
+        end else begin
+            sh_screen_valid_q <= rd_avail && !rd_take;
+            sh_screen_match_q <= sh_screen_hold;
+        end
+    end
+
+    assign sh_rd_eligible = sh_screen_valid_q && !sh_screen_match_q;
+    assign sh_rd_screened = sh_screen_valid_q && sh_screen_match_q;
+
+    assign rd_take = req_free && sh_rd_eligible;
+    // A write goes only when no read head is present at all, or when the head
+    // present carries a verdict that says MATCH: a head still WARMING UP keeps
+    // the port idle rather than surrendering it.
+    assign wr_take = req_free && wr_avail && (!rd_avail || sh_rd_screened);
 
     // The write queue's head leaves when its LAST beat is LOADED into the
     // presenter — one beat before that beat is accepted — which is the pop
@@ -428,19 +454,32 @@ module lsu_mem_if_sva (
     // READS STRICTLY OVER WRITES, QUALIFIED BY THE SCREEN, as the exhaustive
     // cases of a free command register.
     p_read_priority: assert property (@(posedge clk) disable iff (!rst_n)
-        (req_free && rd_eligible) |=> (req_valid_q && !req_write_q));
-    // The screen's own clause: a read head overlapping a buffered write does
-    // NOT take the channel, and the write goes instead — which is both halves
-    // of §5.4's store->load guarantee at this end (order, and progress).
+        (req_free && sh_rd_eligible) |=> (req_valid_q && !req_write_q));
+    // The screen's own clause, stated against the REGISTERED verdict: a head
+    // whose verdict says MATCH does not take the channel, and the write goes
+    // instead — which is both halves of §5.4's store->load guarantee at this
+    // end (order, and progress).
     p_screened_read_yields: assert property (@(posedge clk)
         disable iff (!rst_n)
-        (req_free && rd_avail && sh_screen_hold && wr_avail) |=>
+        (req_free && sh_rd_screened && wr_avail) |=>
             (req_valid_q && req_write_q));
     p_write_when_no_eligible_read: assert property (@(posedge clk)
         disable iff (!rst_n)
-        (req_free && !rd_eligible && wr_avail) |=> (req_valid_q && req_write_q));
+        (req_free && wr_avail && (!rd_avail || sh_rd_screened)) |=>
+            (req_valid_q && req_write_q));
+    // THE WARM-UP RULE, and the one clause the registered verdict adds: while a
+    // head is present but its verdict is not yet in, NEITHER take may fire —
+    // the read because its verdict is not its own yet, the write because a
+    // queued write must not steal the port out from under a head that is about
+    // to be found eligible. The port idles for exactly that cycle. Without this
+    // property a transport that let the write through during the warm-up would
+    // satisfy every other clause here.
+    p_warmup_takes_nothing: assert property (@(posedge clk)
+        disable iff (!rst_n)
+        (req_free && rd_avail && !sh_screen_valid_q) |=> !req_valid_q);
     p_idle_when_empty: assert property (@(posedge clk) disable iff (!rst_n)
-        (req_free && !rd_eligible && !wr_avail) |=> !req_valid_q);
+        (req_free && !sh_rd_eligible &&
+         !(wr_avail && (!rd_avail || sh_rd_screened))) |=> !req_valid_q);
     // ...and the command the register reloaded with is the chosen queue's HEAD,
     // payload and all: a transport that reordered its own request queues would
     // still satisfy the priority rule above.
@@ -526,7 +565,13 @@ module lsu_mem_if_sva (
     // The screen actually holding a read: an overlapping write buffered ahead
     // of it, which is the only stimulus p_screened_read_yields is about.
     c_screen_holds_read: cover property (@(posedge clk) disable iff (!rst_n)
-        rd_avail && sh_screen_hold);
+        sh_rd_screened);
+    // The warm-up cycle reached with a write queued behind it — the corner
+    // p_warmup_takes_nothing exists for, and the one a combinational verdict
+    // would never produce.
+    c_warmup_with_write_waiting: cover property (@(posedge clk)
+        disable iff (!rst_n)
+        req_free && rd_avail && !sh_screen_valid_q && wr_avail);
     // ...and the screen firing on the REGISTERED SLOT alone, before the entry
     // has even reached the queue: the one-cycle window the slot term exists for.
     c_screen_on_slot_only: cover property (@(posedge clk) disable iff (!rst_n)

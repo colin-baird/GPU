@@ -22,8 +22,8 @@ TEST_CASE("MemBusWrapper: reset leaves the engine idle and the bus quiet",
     mbw_tb::scenario_reset<Vmem_bus_wrapper>();
 }
 
-TEST_CASE("MemBusWrapper: a command in flight holds the engine and its "
-          "captured address", "[rtl][mem][mbw]") {
+TEST_CASE("MemBusWrapper: a command in flight holds the engine and parks the "
+          "write bus", "[rtl][mem][mbw]") {
     mbw_tb::scenario_stall_is_engine_busy<Vmem_bus_wrapper>();
 }
 

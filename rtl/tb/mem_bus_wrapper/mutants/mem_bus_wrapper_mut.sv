@@ -26,6 +26,13 @@
 //                         request is presented while the first command is still
 //                         on the bus, which is the one thing that scenario
 //                         does.
+//   MUT_WDATA_UNQUALIFIED The write data passes through unqualified by the
+//                         engine's state, so the producer reloading its beat
+//                         register — which it may do the cycle a write is taken
+//                         — moves `avl_writedata` under a READ command the
+//                         slave is still refusing, breaking the Avalon hold
+//                         rule. The burst itself is untouched; only a cycle
+//                         belonging to a different command is corrupted.
 //   MUT_BE_ALL_ONES       Every write beat drives full byte enables instead of
 //                         the presented record's own mask. The burst shape, the
 //                         beat count, the addresses and the data are all
@@ -195,7 +202,12 @@ module mem_bus_wrapper_mut (
     // Avalon command outputs: pure functions of state that advances only on
     // !avl_waitrequest, satisfying the hold-while-stalled rule structurally.
     // The write beat and its enables come straight off the producer's beat
-    // register, which advances on the same acceptance.
+    // register, which advances on the same acceptance — and BOTH are
+    // state-qualified: the producer may reload its beat register while a held
+    // READ command sits on the bus (a write taken behind a stalled read), and
+    // an unqualified pass-through would change `avl_writedata` under the hold
+    // rule. Outside MBW_WRITE the data lane parks at zero and the enables at
+    // all-ones, both constants.
     assign avl_read       = (state_q == MBW_READ);
     assign avl_write      = (state_q == MBW_WRITE);
 `ifdef MUT_ADDR_LIVE
@@ -204,7 +216,11 @@ module mem_bus_wrapper_mut (
     assign avl_address    = cmd_addr_q;
 `endif
     assign avl_burstcount = BC_BEATS;
+`ifdef MUT_WDATA_UNQUALIFIED
     assign avl_writedata  = req_wdata_q;
+`else
+    assign avl_writedata  = (state_q == MBW_WRITE) ? req_wdata_q : '0;
+`endif
 `ifdef MUT_BE_ALL_ONES
     assign avl_byteenable = '1;
 `else

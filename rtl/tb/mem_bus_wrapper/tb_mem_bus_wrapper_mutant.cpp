@@ -17,8 +17,8 @@
 #include "Vmem_bus_wrapper_mut.h"
 #include "verilated.h"
 
-TEST_CASE("MemBusWrapper: a command in flight holds the engine and its "
-          "captured address (mutant)", "[rtl][mem][mbw][mutant]") {
+TEST_CASE("MemBusWrapper: a command in flight holds the engine and parks the "
+          "write bus (mutant)", "[rtl][mem][mbw][mutant]") {
     mbw_tb::scenario_stall_is_engine_busy<Vmem_bus_wrapper_mut>();
 }
 

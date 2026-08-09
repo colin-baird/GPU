@@ -231,12 +231,17 @@ module mem_bus_wrapper (
     // Avalon command outputs: pure functions of state that advances only on
     // !avl_waitrequest, satisfying the hold-while-stalled rule structurally.
     // The write beat and its enables come straight off the producer's beat
-    // register, which advances on the same acceptance.
+    // register, which advances on the same acceptance — and BOTH are
+    // state-qualified: the producer may reload its beat register while a held
+    // READ command sits on the bus (a write taken behind a stalled read), and
+    // an unqualified pass-through would change `avl_writedata` under the hold
+    // rule. Outside MBW_WRITE the data lane parks at zero and the enables at
+    // all-ones, both constants.
     assign avl_read       = (state_q == MBW_READ);
     assign avl_write      = (state_q == MBW_WRITE);
     assign avl_address    = cmd_addr_q;
     assign avl_burstcount = BC_BEATS;
-    assign avl_writedata  = req_wdata_q;
+    assign avl_writedata  = (state_q == MBW_WRITE) ? req_wdata_q : '0;
     assign avl_byteenable = (state_q == MBW_WRITE) ? req_wbe_q : '1;
 
     // -----------------------------------------------------------------

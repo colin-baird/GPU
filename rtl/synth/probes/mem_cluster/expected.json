@@ -10,12 +10,12 @@
   },
   "worst_setup_slack_ns": {
     "ge": 0.0,
-    "expect": "GATED at >= 0. CURRENTLY FAILING -- ESCALATED 2026-08-08 at -1.332 after two rounds (-0.947 plain, -1.332 with the fan-out banding, which was measured ineffective and reverted from the tree). One family carries every top pair: the READ SCREEN's comparator bank -- the read queue head's line-address bits and wq_line_q[*] through five 25-bit equalities into rd_eligible / take_wr, terminating in the 288-flop beat presenter's enable/select tree and the read queue's entry enables (~6.7 ns data delay, ~-0.65 skew). The remedy is a user call: register the screen verdict (+1 cycle per read submission, a schedule divergence to realign), a signed negative floor (-1.33 as-built is ~139 MHz standalone), or a structural screen reshape (per-entry match flags maintained incrementally). Secondary pre-registered cones, none currently leading: the write-queue shift at EN_REPL 1, the command-register mux, the burst beat slice."
+    "expect": "GATED at >= 0; round 3 closed at +0.711 with the screen verdict REGISTERED ({screen_valid_q, screen_match_q} -- the five-way comparator OR flopped, one warm-up cycle per read head). The former violating family (comparators into the take term's enable/select tree) no longer exists as a single-cycle cone. Remaining pre-registered cones if a re-fit regresses: the write-queue shift at EN_REPL 1 (remedy: that instance's EN_REPL, flop-neutral), the command-register mux (remedy is a schedule change -- user call), the burst beat slice."
   },
   "alm": {
-    "expect": "MEASUREMENT, not a gate. The narrowed shape measured 3,748-3,839: the masked write queue's shift is the bulk (4 x 1,152 b of 2:1 mux), the screen's comparator bank and arbitration ~0.3 K, the beat presenter and narrow queues under 0.5 K, plus probe scaffolding. Far above would mean the fifo_reg shift stopped packing."
+    "expect": "MEASUREMENT, not a gate. Round 3 measured 3,716: the masked write queue's shift is the bulk (4 x 1,152 b of 2:1 mux), the screen's comparator bank ~0.3 K now feeding one flop pair, the beat presenter and narrow queues under 0.5 K, plus probe scaffolding. Far above would mean the fifo_reg shift stopped packing."
   },
   "registers": {
-    "expect": "Informational. The narrowed shape measured ~8,550: write queue 4 x 1,152 = 4,608 + line-address field 100; the 288-bit beat presenter + 288-bit wrapper beat register; read/metadata/issued-read queues ~1,380; control and probe scaffolding the rest. A count materially BELOW means a fifo_reg entry array left the fabric for RAM -- the m10k equality catches it independently."
+    "expect": "Informational. Round 3 measured 8,502: write queue 4 x 1,152 = 4,608 + 100 line-address field; the 288-bit beat presenter + 288-bit wrapper beat register; read/metadata/issued-read queues ~1,380; the screen verdict pair +2; control and probe scaffolding the rest. Materially BELOW means a fifo_reg entry array left the fabric for RAM -- the m10k equality catches it independently."
   }
 }

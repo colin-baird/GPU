@@ -235,6 +235,17 @@ public:
 
     void withdraw() { dut.req_valid_q = 0; }
 
+    // Move the write-beat registers WITHOUT presenting a write. In the composed
+    // transport these reload on the cycle a write is taken, which can be a
+    // cycle a READ command is still up and being refused — so they are not
+    // stable under a held read, and the wrapper may not let them reach the bus.
+    void poke_write_bus(uint32_t seed) {
+        for (int w = 0; w < kAvlWords; w++) {
+            dut.req_wdata_q[w] = seed * 2654435761u + static_cast<uint32_t>(w);
+        }
+        dut.req_wbe_q = seed ^ 0x0F0F0F0Fu;
+    }
+
     // Present a read and hold it — unchanged, as the client contract requires
     // — until the cycle the engine takes it. Returns that cycle.
     uint64_t issue_read(uint32_t addr, uint32_t id) {
@@ -387,11 +398,27 @@ inline void scenario_stall_is_engine_busy() {
     // Under a permanent waitrequest the command is presented and refused,
     // cycle after cycle, with the stall asserted throughout and nothing
     // accepted. The slave's monitor holds the wrapper to an unchanged command.
+    //
+    // THE WRITE BUS IS MOVED UNDERNEATH, on every one of those cycles: this is
+    // what the composed transport does when a write is taken while a read is
+    // still refused, and it is legal — the hold obligation on the beat
+    // registers belongs to a WRITE the wrapper has captured, not to a read. So
+    // the wrapper must PARK what it does not own: `avl_writedata` at zero and
+    // `avl_byteenable` at all-ones for the whole read. An unqualified
+    // pass-through would put the moving producer register straight onto the bus
+    // under a held command, which is an Avalon hold violation the beat counts
+    // and the burst shape cannot see.
     for (int i = 0; i < 12; i++) {
+        bench.poke_write_bus(static_cast<uint32_t>(i) + 1u);
         bench.dut.eval();
         REQUIRE(bench.dut.req_stall == 1);
         REQUIRE(bench.dut.avl_read == 1);
         REQUIRE(bench.dut.avl_write == 0);
+        REQUIRE(bench.dut.avl_byteenable == kBeAll);
+        for (int w = 0; w < kAvlWords; w++) {
+            INFO("parked writedata word " << w);
+            REQUIRE(bench.dut.avl_writedata[w] == 0u);
+        }
         bench.tick();
     }
     REQUIRE(bench.accepted.empty());

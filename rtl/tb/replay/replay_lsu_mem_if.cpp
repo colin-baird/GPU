@@ -35,11 +35,15 @@
 // THE CALIBRATION IS THE CAPTURE'S OWN. The BFM delay is derived from the
 // trace's CONFIG line and nothing else: the schema pins an undeferred read at
 // `resp.cycle - req.cycle == external_memory_latency_cycles + 1` (§4.6.5), and
-// the composed RTL presents its metadata head 8 + D cycles after the request
+// the composed RTL presents its metadata head 9 + D cycles after the request
 // (the structural derivation is in lockstep_lsu_mem_if.cpp's header, and the
-// lockstep's directed probe re-derives the 8 empirically), so
-// D = (L + 1) - 8 and a workload's recorded response cycles become directly
-// comparable RTL expectations. A capture from a backend whose spacing is
+// lockstep's directed probe re-derives the 9 empirically — one of those cycles
+// is the read-ordering screen's WARM-UP, since the verdict is registered), so
+// D = (L + 1) - 9 and a workload's recorded response cycles become directly
+// comparable RTL expectations. The capture cannot predict the warm-up: the sim
+// applies its screen combinationally and upstream of this boundary, so a
+// recorded read submits one cycle earlier there than here. The calibration
+// absorbs the constant part; what it cannot absorb shows up in the census. A capture from a backend whose spacing is
 // data-dependent (`memory_backend=dramsim3`) has no such constant and is
 // refused rather than replayed against an invented one.
 //
@@ -133,8 +137,9 @@ using rtl_tb::kBeats;
 using rtl_tb::kLineWords;
 
 // The composed transport's structural depth from a staged request to its head:
-// request-queue push, arbitration take, command presentation, the three beats
-// after beat 0, the last beat's presentation, and the metadata push.
+// request-queue push, the screen's warm-up cycle, arbitration take, command
+// presentation, the three beats after beat 0, the last beat's presentation,
+// and the metadata push.
 // lockstep_lsu_mem_if.cpp's directed probe measures it; here it is the
 // calibration's other term.
 using rtl_tb::kStructReadDepth;

@@ -50,8 +50,10 @@ constexpr uint32_t kBeAll = 0xFFFFFFFFu;
 
 // Structural pipe depth of the composed lsu_mem_cluster from a staged client
 // request to its metadata-head visibility, EXCLUDING the BFM's fixed delay:
-// admission, arbitration take, command acceptance, beats 1..3, the last beat's
-// presentation, metadata push. The single source of truth for the
+// admission, the read-ordering screen's WARM-UP cycle (its verdict is
+// REGISTERED, so a fresh head is ineligible for exactly one cycle while its own
+// verdict is computed), arbitration take, command acceptance, beats 1..3, the
+// last beat's presentation, metadata push. The single source of truth for the
 // lockstep/replay BFM calibration DELAY = (L+1) - kStructReadDepth; the
 // lockstep's directed probe re-derives and asserts the value against the live
 // DUT, so a depth change fails there rather than silently miscalibrating the
@@ -61,7 +63,7 @@ constexpr uint32_t kBeAll = 0xFFFFFFFFu;
 // synthesizes no completion (§5.6.1), so a write has no head whose latency
 // could be a constant; the write path's timing is a BANDWIDTH (one burst per
 // LINE_BEATS + 1 cycles), measured by the lockstep's write probe.
-constexpr uint64_t kStructReadDepth = 8;
+constexpr uint64_t kStructReadDepth = 9;
 
 // Deterministic beat data: word w of beat b of the line at addr.
 inline uint32_t pattern_word(uint32_t addr, int beat, int word) {
