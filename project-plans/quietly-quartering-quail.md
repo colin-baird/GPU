@@ -129,3 +129,81 @@ with the charge fixed to the phased form, plus:
    `l1_fixed_phase_beat_count` beat-for-beat (floor 4, fill fixed 4, FILL > secondary
    drain > cmd at every regrant).
 3. Nothing physical is claimed until the Phase 4 harvest.
+
+## Phase 4 results (2026-08-09)
+
+All four rounds ran on the remote worker in one serial chain. Every hard resource
+equality passed exactly at every node, so the whole ALM movement below is fabric logic:
+nothing was displaced into or out of memory.
+
+| Probe | Resources | ALM (basis → measured) | Registers | Slack (basis → measured) |
+|---|---|---|---|---|
+| **P18** `rtl-l1-data-array` | m10k 32, mlab 0, alm_memory 0, dsp 0, block bits 262,144 — all exact | probe 3,689 / 4,630 comb ALUT; **ENTITY 9,064.5 → 3,273.7 (−5,791, −64%)**, comb ALUT 12,569 → 4,372 (−65%) | probe 5,106; entity 5,142 → 3,783 | −1.204 → **−0.01** (gate: floor ≥ −2.0, passes with ~2 ns to spare) |
+| **P22** `rtl-lsu-l1` | m10k 0, mlab 0, dsp 0 | 3,517 → **3,476** (−41, inside the pre-registered ~50 noise) | 5,105 → 5,098 (−7) | +0.161 → **+0.208** (gate ≥ 0) |
+| **P23** `rtl-l1-cluster` | m10k 40, mlab 188, alm_memory 1,880, dsp 0 — exact | 14,532 → **10,146** (−4,386, −30%) | 12,161 → 11,079 | −1.581 → **−0.021** (informational) |
+| **P27** `rtl-lsu-cluster` | m10k 85, mlab 188, alm_memory 1,880, dsp 0 — exact; routed on the unchanged raised-effort configuration | 17,254 → **12,499** (−4,755, −28%; ~41% → **~30%** of the 41,910-ALM device) | 18,349 → 17,378 | −2.154 → **−0.303** (informational, same raised-effort basis — comparable only to this probe's own history) |
+
+**The ALM direction was pre-registered and is CONFIRMED; the magnitude is far outside
+anything any predictor in this campaign produced, and that is itself the recorded lesson's
+vindication.** No figure was committed at any of the three ALM nodes — deliberately, because
+the store-collision round had just measured an ALUT model at −3,700, a yosys directional at
+−1,978 and Quartus at +1,529 — and none was needed: the pre-registration asked for a
+direction and a structural reading, and both are what the harvest supplies. The two rounds
+together give the campaign's one durable area rule: **flattening** a wide lane↔line select
+network bought nothing (+519 ALM), **narrowing** one bought −5,791 at the entity, and gate or
+mux arithmetic distinguishes neither — only a fit does.
+
+**Named families.**
+
+- **P18** — the former lead `bg_off_q → md_word_q` (−0.873 / −0.843 / −0.731, the 32-way
+  AND-OR off the M10K outputs) is **gone**, and the row's standing requirement to name a
+  successor is discharged by there being none: the −40 °C path report contains **no violating
+  paths at all**. None of the three pre-registered watch items appeared (`rd_src`'s 256-bit
+  fan-out to eight lanes, the grant-edge presence-load cone, the extra LUT level in
+  `sel_last`), and no untouched family regressed.
+- **P22** — the round-2 `ar_grew_q` cone did not return, and no round-3 candidate cone
+  crossed zero. Ledger hygiene, closed as pre-registered.
+- **P23** — one violating family only: `bg_qsel_q[1] → md_word_q[28]` at **−0.013**, the
+  walk's own quarter-select rider into the narrowed gather cone. No `lsu_l1`-originated
+  family appeared, which this round had to check rather than assume.
+- **P27** — the profile this probe has carried since it was first composed (97 of the top
+  100 worst launches inside `l1_data_array`) is **gone**. The new lead is
+  `lsu_coalescer|cmd_line_addr_q[18]~DUPLICATE → lsu_l1|pin_clr_valid_q` at **−0.271**, with
+  `l1_cluster`-terminating paths below it at −0.186. It is a front-end → controller path this
+  campaign never touched; it launches in the coalescer, so it is not the `lsu_l1`-originated
+  family the probe's rules forbid, and it is the same cross-unit cone the probe recorded at
+  −1.658 in round 3 — the lead now only because everything around it fell.
+
+**The register finding (named, benign).** P18's entity registers fell **−1,359** against the
+pre-registered **−155**. The ~−1,204 of excess is **structural narrowing the pre-registration
+did not enumerate**, in two places: the **TAP rank narrowed to quarter width** (1,024
+registered bits of tap data + 128 of byte enables → 256 registered bits of `q_data` and 32 of
+`q_be`, replicated to the line-wide port by wires — replicate-and-enable applied to the tap),
+and the **compose rank's placed-data and byte-enable columns narrowed 4×** with the merge they
+feed. It is **not inference**: the memory rows are all exact (m10k 32, mlab 0, alm_memory 0,
+262,144 block bits), so nothing left the fabric for RAM. P23 (−1,082) and P27 (−971) inherit
+the same effect against their own ~−156 pre-registrations.
+
+**Harvest-flow defect (fix in the wrapper, not in the probe rows).** The local `results/`
+copies of `paths_pairs` / `paths_full` / `map` were **stale after the harvest** — the worker
+held fresh ones and they had to be re-pulled by hand with `rsync`. A harvester reading the
+local copies alone would have read the previous round's path reports and drawn the opposite
+conclusion about the violator families. The fetch step must pull those artifacts
+unconditionally (or verify freshness against the job directory) once `tools/quartus_remote.py`
+exists; until then, re-pull before reading any path report.
+
+**Decision: the user ACCEPTED the ALM verdict (2026-08-09).** The reshape stands as the
+architecture at every node — no iterate round, and the cheap revert (`BANKED = 0` plus the
+sim's OFF path) is not taken. Closeout landed the harvest annotations in the four
+`expected.json` round records and `rtl/synth/probes/README.md`, the fit-confirmed figures in
+`fpga_resource_budget.md` (its banked-narrowing pending-requirement block deleted), the
+verdict and bring-up numbers in `project_status.md`, and the `SYNTH-PENDING` clear in
+`UNTESTED.md` — the store-tap termination entry is deleted, its refit having landed and
+passed in the same chain.
+
+**Follow-on: Phase 5 (settle).** The fit half of the settle condition is discharged and the
+one-time sim realignment plus the full ladder rebuild (directed walk suites, SVA, mutation
+arms, L2 recapture at the coalescer↔cache boundary once that capture exists, L3 lockstep
+against the banked sim model) are now the whole of what the unit owes; the timing-claims
+enumeration above is written once against this final shape. The `l1_data_array` `UNTESTED.md`
+window stays OPEN until both land.
