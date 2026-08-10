@@ -55,6 +55,11 @@ bool l1_banked_line_port_env_default();
 // Unset or unrecognized => "quarter". Same mechanism as the flags above.
 std::string l1_bank_map_env_default();
 
+// Environment seed for SimConfig::l1_bank_packing: "dynamic" unless
+// GPU_SIM_L1_BANK_PACKING names the other supported scheme ("phased").
+// Unset or unrecognized => "dynamic". Same mechanism as the flags above.
+std::string l1_bank_packing_env_default();
+
 struct SimConfig {
     // Default DRAM burst size in bytes (BL8 x 32-bit). Named so the
     // dramsim3_request_fifo_depth default below can restate validate()'s
@@ -134,6 +139,17 @@ struct SimConfig {
     // concentration is cheap and thin spreading is expensive, so the two
     // mappings penalize different access patterns.
     std::string l1_bank_map = l1_bank_map_env_default();
+    // Beat-formation scheme for the banked charge above. "dynamic": beats
+    // are arbitrarily elected 8-lane single-bank groups -- the charge is
+    // max(4, sum over banks of ceil(lanes_in_bank / 8)). "phased": beats
+    // follow the FIXED lane phases (lanes 0-7, 8-15, 16-23, 24-31, in
+    // order) with no cross-phase repacking hardware; a phase whose active
+    // lanes span multiple banks serializes one beat per touched bank, and
+    // an empty or single-bank phase costs its one beat (no early exit) --
+    // the charge is sum over the 4 phases of max(1, banks touched), in
+    // [4, 16]. Only consulted when l1_banked_line_port is set; the
+    // always-on packing counters record both schemes regardless.
+    std::string l1_bank_packing = l1_bank_packing_env_default();
 
     // Lookup table / SFU
     uint32_t lookup_table_entries = 1024;

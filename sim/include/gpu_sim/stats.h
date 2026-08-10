@@ -258,6 +258,21 @@ struct Stats {
     // total is derivable as sum over i of max(4, i+1) * hist[i].
     std::array<uint64_t, 8> l1_bank_beats_histogram_quarter{};
     std::array<uint64_t, 8> l1_bank_beats_histogram_interleaved{};
+    // Fixed-phase packing of the same requests (l1_fixed_phase_beat_count in
+    // coalescing_unit.h): the beat sequencer walks the four fixed lane
+    // phases (lanes 0-7, 8-15, 16-23, 24-31) and a phase whose active lanes
+    // span multiple banks serializes one beat per touched bank; empty /
+    // single-bank phases cost their one beat (no early exit). Recorded with
+    // the same unconditional once-per-accepted-line-request discipline as
+    // the counters above, under both mappings. Totals are the packing sums;
+    // histograms are indexed beats - 4 (the fixed walk's floor, range
+    // [4, 16] -> 13 bins), so index 0 counts requests the simple
+    // first-8-lanes-first beat order serves with NO repacking and all other
+    // mass is the serialization the missing repacking hardware would cost.
+    uint64_t l1_fixed_phase_beats_quarter = 0;
+    uint64_t l1_fixed_phase_beats_interleaved = 0;
+    std::array<uint64_t, 13> l1_fixed_phase_histogram_quarter{};
+    std::array<uint64_t, 13> l1_fixed_phase_histogram_interleaved{};
 
     // Shared memory (scratchpad).
     uint64_t shared_mem_loads = 0;

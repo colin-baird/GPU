@@ -81,6 +81,8 @@ SUMMARY_METRICS = [
     "line_port_busy_cycles",
     "l1_bank_beats_quarter",
     "l1_bank_beats_interleaved",
+    "l1_fixed_phase_beats_quarter",
+    "l1_fixed_phase_beats_interleaved",
     "external_memory_reads",
     "external_memory_writes",
     "alu_busy_cycles",

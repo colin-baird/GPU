@@ -233,6 +233,24 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         print_bank_hist("Bank beats/request (quarter):", l1_bank_beats_histogram_quarter);
         print_bank_hist("Bank beats/request (interleaved):", l1_bank_beats_histogram_interleaved);
     }
+    out << "L1 phased beats (quarter): " << l1_fixed_phase_beats_quarter << "\n";
+    out << "L1 phased beats (intrlvd): " << l1_fixed_phase_beats_interleaved << "\n";
+    {
+        auto print_phase_hist = [&out](const char* label,
+                                       const std::array<uint64_t, 13>& hist) {
+            uint64_t total = 0;
+            for (uint64_t c : hist) total += c;
+            if (total == 0) return;
+            out << label << "\n";
+            for (uint32_t n = 0; n < hist.size(); ++n) {
+                if (hist[n] == 0) continue;
+                out << "  " << std::setw(2) << (n + 4) << " beat(s):              "
+                    << hist[n] << "\n";
+            }
+        };
+        print_phase_hist("Phased beats/request (quarter):", l1_fixed_phase_histogram_quarter);
+        print_phase_hist("Phased beats/request (interleaved):", l1_fixed_phase_histogram_interleaved);
+    }
     if (total_loads_completed > 0) {
         out << "Avg load latency:          " << std::fixed << std::setprecision(1)
             << static_cast<double>(total_load_latency) / static_cast<double>(total_loads_completed)
@@ -460,6 +478,20 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     for (uint32_t n = 0; n < l1_bank_beats_histogram_interleaved.size(); ++n) {
         if (n > 0) out << ", ";
         out << l1_bank_beats_histogram_interleaved[n];
+    }
+    out << "],\n";
+    out << "  \"l1_fixed_phase_beats_quarter\": " << l1_fixed_phase_beats_quarter << ",\n";
+    out << "  \"l1_fixed_phase_beats_interleaved\": " << l1_fixed_phase_beats_interleaved << ",\n";
+    out << "  \"l1_fixed_phase_histogram_quarter\": [";
+    for (uint32_t n = 0; n < l1_fixed_phase_histogram_quarter.size(); ++n) {
+        if (n > 0) out << ", ";
+        out << l1_fixed_phase_histogram_quarter[n];
+    }
+    out << "],\n";
+    out << "  \"l1_fixed_phase_histogram_interleaved\": [";
+    for (uint32_t n = 0; n < l1_fixed_phase_histogram_interleaved.size(); ++n) {
+        if (n > 0) out << ", ";
+        out << l1_fixed_phase_histogram_interleaved[n];
     }
     out << "],\n";
 

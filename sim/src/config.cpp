@@ -81,6 +81,18 @@ std::string l1_bank_map_env_default() {
     return "quarter";
 }
 
+std::string l1_bank_packing_env_default() {
+    // Environment seed for SimConfig::l1_bank_packing. Unset or
+    // unrecognized => "dynamic" (arbitrarily elected 8-lane single-bank
+    // beat groups); "phased" selects the fixed-lane-phase scheme with
+    // per-phase bank serialization.
+    const char* value = std::getenv("GPU_SIM_L1_BANK_PACKING");
+    if (value != nullptr && std::strcmp(value, "phased") == 0) {
+        return "phased";
+    }
+    return "dynamic";
+}
+
 void SimConfig::validate() const {
     if (num_warps < 1 || num_warps > MAX_WARPS) {
         throw std::invalid_argument("num_warps must be in [1, " +
@@ -135,6 +147,11 @@ void SimConfig::validate() const {
         throw std::invalid_argument(
             "l1_bank_map must be one of {\"quarter\", \"interleaved\"} (got \"" +
             l1_bank_map + "\")");
+    }
+    if (l1_bank_packing != "dynamic" && l1_bank_packing != "phased") {
+        throw std::invalid_argument(
+            "l1_bank_packing must be one of {\"dynamic\", \"phased\"} (got \"" +
+            l1_bank_packing + "\")");
     }
     if (l1_banked_line_port && line_port_beat_lanes != 8) {
         // The banked datapath is definitionally an 8-lane single-bank port
@@ -336,6 +353,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         // String fields
         if (key == "memory_backend") { config.memory_backend = val; continue; }
         if (key == "l1_bank_map") { config.l1_bank_map = val; continue; }
+        if (key == "l1_bank_packing") { config.l1_bank_packing = val; continue; }
         if (key == "dramsim3_config_path") { config.dramsim3_config_path = val; continue; }
         if (key == "dramsim3_output_dir") { config.dramsim3_output_dir = val; continue; }
 
@@ -438,6 +456,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         // String fields
         if (key == "memory_backend") { memory_backend = val; continue; }
         if (key == "l1_bank_map") { l1_bank_map = val; continue; }
+        if (key == "l1_bank_packing") { l1_bank_packing = val; continue; }
         if (key == "dramsim3_config_path") { dramsim3_config_path = val; continue; }
         if (key == "dramsim3_output_dir") { dramsim3_output_dir = val; continue; }
 

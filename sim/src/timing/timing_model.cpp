@@ -251,7 +251,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                                    config.l1_banked_line_port,
                                                    config.l1_bank_map == "interleaved"
                                                        ? L1BankMap::INTERLEAVED
-                                                       : L1BankMap::QUARTER);
+                                                       : L1BankMap::QUARTER,
+                                                   config.l1_bank_packing == "phased"
+                                                       ? L1BankPacking::PHASED
+                                                       : L1BankPacking::DYNAMIC);
 
     wb_arbiter_ = std::make_unique<WritebackArbiter>(scoreboard_, stats);
     wb_arbiter_->add_source(alu_.get());

@@ -1,4 +1,5 @@
 #include "gpu_sim/timing/coalescing_unit.h"
+#include <algorithm>
 #include <cassert>
 
 namespace gpu_sim {
@@ -6,10 +7,12 @@ namespace gpu_sim {
 CoalescingUnit::CoalescingUnit(LdStUnit& ldst, L1Cache& cache,
                                LoadGatherBufferFile& gather_file,
                                uint32_t line_size, Stats& stats,
-                               bool l1_banked_line_port, L1BankMap l1_bank_map)
+                               bool l1_banked_line_port, L1BankMap l1_bank_map,
+                               L1BankPacking l1_bank_packing)
     : ldst_(ldst), cache_(cache), gather_file_(gather_file),
       line_size_(line_size), stats_(stats),
-      l1_banked_line_port_(l1_banked_line_port), l1_bank_map_(l1_bank_map) {
+      l1_banked_line_port_(l1_banked_line_port), l1_bank_map_(l1_bank_map),
+      l1_bank_packing_(l1_bank_packing) {
     register_state(&processing_, &current_entry_, &residual_mask_,
                    &cmd_in_flight_);
 }
@@ -57,6 +60,28 @@ uint32_t l1_bank_group_beat_count(const std::array<uint32_t, WARP_SIZE>& address
     uint32_t beats = 0;
     for (uint32_t b = 0; b < kL1LineBanks; ++b) {
         beats += (lanes_in_bank[b] + kL1BankPortLanes - 1) / kL1BankPortLanes;
+    }
+    return beats;
+}
+
+uint32_t l1_fixed_phase_beat_count(const std::array<uint32_t, WARP_SIZE>& addresses,
+                                   uint32_t lane_mask, L1BankMap bank_map) {
+    assert(lane_mask != 0 && "l1_fixed_phase_beat_count: empty lane group");
+    uint32_t beats = 0;
+    for (uint32_t p = 0; p < WARP_SIZE / kL1BankPortLanes; ++p) {
+        uint32_t banks_touched = 0;
+        for (uint32_t i = p * kL1BankPortLanes; i < (p + 1) * kL1BankPortLanes; ++i) {
+            if (!(lane_mask & (1u << i))) continue;
+            const uint32_t addr = addresses[i];
+            const uint32_t bank = (bank_map == L1BankMap::QUARTER)
+                                      ? (addr >> 5) & (kL1LineBanks - 1)
+                                      : (addr >> 2) & (kL1LineBanks - 1);
+            banks_touched |= (1u << bank);
+        }
+        // A multi-bank phase serializes one beat per touched bank; an empty
+        // or single-bank phase costs its one beat (no early exit -- the
+        // fixed walk is what makes the sequencer cheap).
+        beats += std::max(1u, static_cast<uint32_t>(__builtin_popcount(banks_touched)));
     }
     return beats;
 }
@@ -131,6 +156,21 @@ void CoalescingUnit::evaluate() {
             stats_.l1_bank_beats_histogram_quarter[quarter_beats - 1]++;
             stats_.l1_bank_beats_interleaved += interleaved_beats;
             stats_.l1_bank_beats_histogram_interleaved[interleaved_beats - 1]++;
+            // Fixed-phase packing, same unconditional both-mappings
+            // recording: histogram index is beats - 4 (the fixed walk's
+            // floor), so index 0 counts requests the simple
+            // first-8-lanes-first order serves with no repacking.
+            const uint32_t phased_quarter =
+                l1_fixed_phase_beat_count(addrs, match, L1BankMap::QUARTER);
+            const uint32_t phased_interleaved =
+                l1_fixed_phase_beat_count(addrs, match, L1BankMap::INTERLEAVED);
+            assert(phased_quarter >= 4 && phased_quarter <= 16 &&
+                   phased_interleaved >= 4 && phased_interleaved <= 16 &&
+                   "fixed-phase beat count outside [4, 16]");
+            stats_.l1_fixed_phase_beats_quarter += phased_quarter;
+            stats_.l1_fixed_phase_histogram_quarter[phased_quarter - 4]++;
+            stats_.l1_fixed_phase_beats_interleaved += phased_interleaved;
+            stats_.l1_fixed_phase_histogram_interleaved[phased_interleaved - 4]++;
             residual_mask_.next_mut() &= ~match;
             if (residual_mask_.next() == 0) {
                 processing_.set_next(false);
@@ -215,8 +255,12 @@ void CoalescingUnit::evaluate() {
         // on accept.
         uint8_t port_beat_cost = 0;
         if (l1_banked_line_port_) {
-            port_beat_cost = static_cast<uint8_t>(l1_bank_group_beat_count(
-                entry.trace.mem_addresses, match, l1_bank_map_));
+            port_beat_cost = static_cast<uint8_t>(
+                l1_bank_packing_ == L1BankPacking::PHASED
+                    ? l1_fixed_phase_beat_count(entry.trace.mem_addresses, match,
+                                                l1_bank_map_)
+                    : l1_bank_group_beat_count(entry.trace.mem_addresses, match,
+                                               l1_bank_map_));
         }
 
         if (entry.is_load) {

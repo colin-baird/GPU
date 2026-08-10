@@ -216,16 +216,17 @@ struct CoalPortFixture {
     CoalescingUnit coal;
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo{};
 
-    // The two trailing parameters select the banked lane<->line charge for
-    // the coalescer, mirroring the SimConfig knobs; the defaults are the
+    // The trailing parameters select the banked lane<->line charge for the
+    // coalescer, mirroring the SimConfig knobs; the defaults are the
     // unconditional-beat model.
     explicit CoalPortFixture(uint32_t beat_lanes,
                              bool banked_line_port = false,
-                             L1BankMap bank_map = L1BankMap::QUARTER)
+                             L1BankMap bank_map = L1BankMap::QUARTER,
+                             L1BankPacking bank_packing = L1BankPacking::DYNAMIC)
         : cache(CACHE_SIZE, LINE_SIZE, COAL_NUM_MSHRS, WB_DEPTH,
                 mem_if, gather_file, stats, beat_lanes),
           coal(ldst, cache, gather_file, LINE_SIZE, stats,
-               banked_line_port, bank_map) {
+               banked_line_port, bank_map, bank_packing) {
         ldst.set_addr_gen_fifo(&addr_gen_fifo);
         coal.set_addr_gen_fifo(&addr_gen_fifo);
         mem_if.set_response_queues(&mem_responses, &mem_write_acks);
@@ -1511,4 +1512,45 @@ TEST_CASE("Banked would-cost counters record once per accepted line request in e
         REQUIRE(sample.quarter_total == 2);
         REQUIRE(sample.interleaved_total == 2);
     }
+}
+
+// End-to-end through the coalescer under the PHASED packing scheme: the same
+// 8-lane 16-byte-stride hit charges 7 beats under quarter (phase 0 spans all
+// four banks + three empty-phase beats) but only the floor 4 under the
+// DYNAMIC scheme (one beat per bank, packed, then floored) — the delta is
+// exactly what the repacking hardware buys on this pattern.
+TEST_CASE("Coalescer stages the phased fixed-lane-order cost when configured",
+          "[coalescing][line_port][banked][phased]") {
+    auto occupancy_after_accept = [](L1BankPacking packing) {
+        CoalPortFixture f(NARROW_LANES, /*banked_line_port=*/true,
+                          L1BankMap::QUARTER, packing);
+
+        // Warm the line so the measured access is a pure hit extraction.
+        std::array<uint32_t, WARP_SIZE> warm{};
+        for (uint32_t i = 0; i < WARP_SIZE; ++i) warm[i] = i * 4;
+        f.ldst.accept(make_load_dispatch(0, 1, warm), /*cycle=*/1);
+        f.settle_ldst();
+        for (uint32_t i = 0; i < 4 * MEM_LATENCY + 4 * WARP_SIZE; ++i) f.tick();
+        REQUIRE(f.cache.is_idle());
+
+        // Lanes 0..7 at 16-byte stride (words 0,4,..,28), lanes 8..31
+        // inactive: dynamic packing = one beat per quarter bank = 4 (the
+        // floor); phased = 4 bank-serial beats in phase 0 + 3 empty-phase
+        // beats = 7.
+        std::array<uint32_t, WARP_SIZE> addrs{};
+        for (uint32_t i = 0; i < 8; ++i) addrs[i] = i * 16;
+        f.ldst.accept(make_load_dispatch(1, 2, addrs, /*active_mask=*/0xFFu), /*cycle=*/1);
+        f.settle_ldst();
+
+        const uint64_t busy_before = f.stats.line_port_busy_cycles;
+        uint32_t guard = 0;
+        while (f.stats.line_port_busy_cycles == busy_before && guard++ < 64) {
+            f.tick();
+        }
+        for (uint32_t i = 0; i < 16; ++i) f.tick();
+        return f.stats.line_port_busy_cycles - busy_before;
+    };
+
+    REQUIRE(occupancy_after_accept(L1BankPacking::DYNAMIC) == 4);
+    REQUIRE(occupancy_after_accept(L1BankPacking::PHASED) == 7);
 }

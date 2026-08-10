@@ -275,3 +275,60 @@ On adopt: spec §5.2/§5.3.1 rewrite, `timing_reference_traces.md` re-derivation
 pending-requirement block, test-author dispatch on the enumerated claims, RTL fit probe.
 On reject: measured verdict in the register; knob, counters, and Phase A tests are kept
 (free at OFF).
+
+---
+
+## Follow-up: fixed-phase beat formation (2026-08-09)
+
+Question (user): how often does the simplest beat order — lanes 0–7 first, 8–15 second,
+16–23, 24–31 — suffice without repacking, and what does it cost to FORCE serialization
+when it doesn't? Purpose: avoid the dynamic beat-packing hardware (arbitrary 8-lane
+single-bank group election) entirely, accepting multiple beats per phase for
+non-unit-stride patterns.
+
+Model: `l1_bank_packing = "phased"` (env `GPU_SIM_L1_BANK_PACKING`; default `dynamic`).
+Charge = Σ over the four fixed lane phases of max(1, distinct banks touched by the
+phase's active lanes) — a multi-bank phase serializes one beat per touched bank (each
+beat's lanes are the phase's subset in that bank, always ≤8 lanes / 1 bank); empty and
+single-bank phases cost their one beat (no early exit — the fixed walk is the point), so
+the 4-beat floor is preserved. Range [4, 16]. `l1_fixed_phase_beat_count()` is the pure
+classifier, recorded unconditionally under both mappings
+(`l1_fixed_phase_beats_*` / `l1_fixed_phase_histogram_*`, histogram indexed beats−4 so
+index 0 = "no repacking needed anywhere").
+
+### Repacking frequency (unconditional counters, quarter mapping)
+
+| bench | requests | need repacking | extra beats | worst request |
+|---|---|---|---|---|
+| 15 of 18 measurable benches | 26,393 | **0.0%** | 0 | 4 |
+| `attention_head_cc` | 3,432 | 14.9% | 1,024 | 6 |
+| `embedding_gather` / `_cc` (each) | 5,608 | 38.2% | 2,144 | 5 |
+| **suite total** | **37,633** | **12.8%** | 5,312 (+3.5% over floor) | 6 |
+
+Under the interleaved mapping the fixed order is hopeless — 68.1% of requests need
+repacking and unit-stride phases span all four banks (16 beats/request, the worst case):
+**the phased scheme requires the quarter mapping.**
+
+### Perf impact (canonical sweep, phased vs OFF)
+
+Phased + quarter: 21 of 25 benches exactly 0.00%. Movers: `embedding_gather_cc` +8.72% /
+`.S` +8.82%, `attention_head_cc` +1.08%, `gpt2_prefill_cc` +0.24%, `gpt2_decode_gen_cc`
++0.43%, `gpt2_decode_batch_cc` +0.23% (whole-process). Phased + interleaved (for the
+record): +12–37% broadly — ruled out.
+
+### Reading
+
+1. **The simple fixed order is optimal for every dense kernel** under the quarter
+   mapping: unit-stride phases coincide exactly with 32-byte quarters, so 0% of requests
+   in 15 of 18 benches need any repacking.
+2. **Forcing serialization where it fails costs ~0.2–0.4% on the flagships** — the
+   repacking hardware's entire cycle value on this suite is `embedding_gather`'s +8.7%
+   and `attention_head`'s +1.1%. Scattered requests mostly pay +1 beat (a 1–2-lane
+   request whose lanes straddle two quarters within one phase: 5 beats vs the floor 4).
+3. **Dropping the dynamic packer therefore costs almost nothing** on the target
+   workloads, and it removes exactly the hardware the banked datapath study was worried
+   about: the beat-group election/crossbar. The RTL shape becomes a fixed 4-phase walk
+   with a per-phase bank-serial extension — the sequencer is a counter plus a 4-bit
+   bank-presence popcount per phase.
+4. Both experiment knobs remain, so the adoption decision can pick any of: unconditional
+   (today), banked+dynamic, banked+phased — all measured, all free at OFF.

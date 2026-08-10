@@ -184,3 +184,69 @@ TEST_CASE("Banked-charge environment seeds", "[l1_bank_cost][config]") {
         unsetenv("GPU_SIM_L1_BANK_MAP");
     }
 }
+
+TEST_CASE("l1_fixed_phase_beat_count: phase-order packing and serialization",
+          "[l1_bank_cost][phased]") {
+    SECTION("unit stride: quarter phases align with banks, interleaved phases span all four") {
+        // Lanes 0..31 at words 0..31: under QUARTER each fixed phase's 8
+        // lanes sit in exactly one 32-byte quarter (no repacking needed, the
+        // floor 4); under INTERLEAVED every phase's words rotate through all
+        // four banks (full serialization, 4 beats per phase = 16).
+        auto addrs = garbage_addresses();
+        for (uint32_t i = 0; i < WARP_SIZE; ++i) addrs[i] = i * 4;
+        CHECK(l1_fixed_phase_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::QUARTER) == 4);
+        CHECK(l1_fixed_phase_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::INTERLEAVED) == 16);
+    }
+    SECTION("16-byte stride in one phase: quarter serializes, interleaved concentrates") {
+        // Lanes 0..7 at words 0,4,..,28 all live in phase 0: QUARTER touches
+        // all four banks there (4 beats) plus three empty-phase beats = 7;
+        // INTERLEAVED puts every word in bank 0 (1 beat) + 3 = 4.
+        auto addrs = garbage_addresses();
+        for (uint32_t i = 0; i < 8; ++i) addrs[i] = i * 16;
+        CHECK(l1_fixed_phase_beat_count(addrs, mask_of_lanes(8), L1BankMap::QUARTER) == 7);
+        CHECK(l1_fixed_phase_beat_count(addrs, mask_of_lanes(8), L1BankMap::INTERLEAVED) == 4);
+    }
+    SECTION("single lane and broadcast stay at the fixed-walk floor") {
+        auto addrs = garbage_addresses();
+        addrs[13] = 64;
+        CHECK(l1_fixed_phase_beat_count(addrs, 1u << 13, L1BankMap::QUARTER) == 4);
+        CHECK(l1_fixed_phase_beat_count(addrs, 1u << 13, L1BankMap::INTERLEAVED) == 4);
+        for (uint32_t i = 0; i < WARP_SIZE; ++i) addrs[i] = 64;
+        CHECK(l1_fixed_phase_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::QUARTER) == 4);
+        CHECK(l1_fixed_phase_beat_count(addrs, 0xFFFFFFFFu, L1BankMap::INTERLEAVED) == 4);
+    }
+    SECTION("inactive lanes contribute nothing to a phase's bank span") {
+        // Phase 0 holds two active lanes in one quarter; the other six lanes
+        // carry garbage that would span extra banks if miscounted.
+        auto addrs = garbage_addresses();
+        addrs[0] = 0;
+        addrs[1] = 4;
+        const uint32_t mask = 0x3u;
+        CHECK(l1_fixed_phase_beat_count(addrs, mask, L1BankMap::QUARTER) == 4);
+        // Words 0 and 1 are two interleaved banks inside phase 0: 2 + 3 = 5.
+        CHECK(l1_fixed_phase_beat_count(addrs, mask, L1BankMap::INTERLEAVED) == 5);
+    }
+}
+
+TEST_CASE("SimConfig validation and env seed of l1_bank_packing",
+          "[l1_bank_cost][phased][config]") {
+    SECTION("both schemes validate, unknown rejected") {
+        for (const char* packing : {"dynamic", "phased"}) {
+            SimConfig config;
+            config.l1_bank_packing = packing;
+            REQUIRE_NOTHROW(config.validate());
+        }
+        SimConfig config;
+        config.l1_bank_packing = "greedy";
+        REQUIRE_THROWS_AS(config.validate(), std::invalid_argument);
+    }
+    SECTION("GPU_SIM_L1_BANK_PACKING: unset/unrecognized dynamic, phased honored") {
+        unsetenv("GPU_SIM_L1_BANK_PACKING");
+        CHECK(l1_bank_packing_env_default() == "dynamic");
+        setenv("GPU_SIM_L1_BANK_PACKING", "static", 1);
+        CHECK(l1_bank_packing_env_default() == "dynamic");
+        setenv("GPU_SIM_L1_BANK_PACKING", "phased", 1);
+        CHECK(l1_bank_packing_env_default() == "phased");
+        unsetenv("GPU_SIM_L1_BANK_PACKING");
+    }
+}
