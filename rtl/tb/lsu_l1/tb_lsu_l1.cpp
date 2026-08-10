@@ -598,8 +598,8 @@ public:
 // a WRITER — SCATTER or FILL — occupies its select / FABRIC-A / compose stages,
 // G+1 .. G+BEATS+2, a GATHER to that writer's row is refused). `out_valid_q`
 // pulses at G+BEATS+3 for all three operations; a SCATTER's compose tap pulses
-// at G+4 .. G+BEATS+3; a FILL pops one skid beat per compose cycle, at
-// G+3 .. G+BEATS+2.
+// at G+4 .. G+BEATS+3, with `tap_last` coincident with the last of them; a FILL
+// pops one skid beat per compose cycle, at G+3 .. G+BEATS+2.
 // ---------------------------------------------------------------------------
 class ArrayStub {
 public:
@@ -616,6 +616,7 @@ public:
     bool out_valid = false;
     uint8_t out_op = 0;
     bool tap_valid = false;
+    bool tap_last = false;
     LineData tap_data{};
     LineBe tap_be{};
 
@@ -698,6 +699,7 @@ public:
         const int64_t next = cycle + 1;
         out_valid = false;
         tap_valid = false;
+        tap_last = false;
         tap_data.fill(0);
         tap_be.fill(0);
         for (const Op& o : live) {
@@ -708,6 +710,7 @@ public:
             }
             if (o.op == kOpScatter && k >= kTapFirst && k <= kTapLast) {
                 tap_valid = true;
+                tap_last = (k == kTapLast);
                 const int beat = static_cast<int>(k - kTapFirst);
                 for (int w = 0; w < kLineDataWords; w++) {
                     tap_data[static_cast<size_t>(w)] = tap_word(o.grant, beat, w);
@@ -867,6 +870,7 @@ public:
         dut.ar_out_valid_q = array.out_valid ? 1 : 0;
         dut.ar_out_op_q = array.out_op;
         dut.ar_tap_valid_q = array.tap_valid ? 1 : 0;
+        dut.ar_tap_last_q = array.tap_last ? 1 : 0;
         for (int w = 0; w < kLineDataWords; w++) {
             dut.ar_tap_data_q[w] = array.tap_data[static_cast<size_t>(w)];
         }

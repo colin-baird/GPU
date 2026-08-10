@@ -15,6 +15,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### L1 store-tap termination refactor (`tap_last_q` / `tap_seen_q`): tier 1 green, SYNTH-PENDING
+- **Date:** 2026-08-09
+- **Commit:** (this change)
+- **What changed:** The write-through record's tap run is delimited by the array (`l1_data_array` output `tap_last_q`, coincident with the final `tap_valid_q`) instead of a controller-side beat count; `lsu_l1` trades `tap_cnt_q`/`TAP_LAST` for the single first-tap flop `tap_seen_q` and launches `mem_wr_req_valid_q` on the marker, making the controller correct for any walk length the array runs.
+- **Why untested (what remains):** **SYNTH-PENDING** — behavior-neutral at tier 1 (421/421, both X modes, marker mutation-checked at unit and cluster scope), but the array gains a flop and the controller swaps a 2-bit counter for a 1-bit flop, so P18/P22/P23/P27 numbers are nominally stale. The refit rides the banked-line-port fit rounds already scheduled by `quietly-quartering-quail` Phase 4; that harvest clears this entry.
+- **Test priority:** low (the marker is asserted at both TB scopes; the fit is bookkeeping)
+
 ### RTL LSU front end (`lsu_agen`, `lsu_addr_fifo`, `lsu_coalescer`, `lsu_gather_file`) and the composed `lsu_cluster`: L0 + smoke, exploration window OPEN — P24 / P25 / P26 all CLOSED at 150 MHz standalone, P27 resources CLOSED
 - **Date:** 2026-08-09
 - **Commit:** (this change)

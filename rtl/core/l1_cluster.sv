@@ -262,6 +262,7 @@ module l1_cluster #(
     logic                                 ar_tap_valid_q;
     logic [LINE_WORDS*WORD_W-1:0]         ar_tap_data_q;
     logic [LINE_WORDS*WORD_W/8-1:0]       ar_tap_be_q;
+    logic                                 ar_tap_last_q;
     logic                                 ar_cmd_stall;
 
     // ---- fill skid <-> data array (the beat path, controller-free) ----------
@@ -387,6 +388,7 @@ module l1_cluster #(
         .ar_tap_valid_q      (ar_tap_valid_q),
         .ar_tap_data_q       (ar_tap_data_q),
         .ar_tap_be_q         (ar_tap_be_q),
+        .ar_tap_last_q       (ar_tap_last_q),
         .ar_cmd_stall        (ar_cmd_stall),
         .sk_head_valid_q     (sk_head_valid_q),
         .sk_head_idx_q       (sk_head_idx_q),
@@ -526,6 +528,7 @@ module l1_cluster #(
         .tap_valid_q       (ar_tap_valid_q),
         .tap_data_q        (ar_tap_data_q),
         .tap_be_q          (ar_tap_be_q),
+        .tap_last_q        (ar_tap_last_q),
         .fill_beat_taken   (sk_head_pop),
         .cmd_stall         (ar_cmd_stall)
     );

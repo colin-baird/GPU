@@ -134,7 +134,8 @@ constexpr uint8_t kSzWord = 2;
 //     therefore expires on exactly the cycle the writer publishes its
 //     completion pulse, which is what kTurnaroundGrant == kLatency says;
 //   - a scatter's compose beats leave through the tap at grant + 4 ..
-//     grant + BEATS + 3, the last of them on the result cycle; a fill's beats
+//     grant + BEATS + 3, the last of them on the result cycle and marked by a
+//     coincident `tap_last_q`; a fill's beats
 //     are popped off the skid at grant + 3 .. grant + BEATS + 2, the same
 //     cycles a scatter writes the array;
 //   - a predecessor's result therefore lands kResultLead cycles after its
@@ -565,6 +566,7 @@ public:
     bool stall() const { return dut.cmd_stall != 0; }
     bool out_valid() const { return dut.out_valid_q != 0; }
     bool tap_valid() const { return dut.tap_valid_q != 0; }
+    bool tap_last() const { return dut.tap_last_q != 0; }
     bool fill_taken() const { return dut.fill_beat_taken != 0; }
 
     ByteLine tap_data_bytes() const {
@@ -657,6 +659,7 @@ struct Sched {
 
 struct TapExp {
     bool valid = false;
+    bool last = false;
     const Op* op = nullptr;
     int beat = 0;
 };
@@ -667,6 +670,7 @@ TapExp expect_tap(const std::vector<Sched>& sched, int64_t t) {
         if (s.op->op != kOpScatter) continue;
         if (t >= s.g + kTapFirst && t <= s.g + kTapLast) {
             e.valid = true;
+            e.last = (t == s.g + kTapLast);
             e.op = s.op;
             e.beat = static_cast<int>(t - s.g - kTapFirst);
         }
@@ -687,6 +691,9 @@ bool expect_pop(const std::vector<Sched>& sched, int64_t t) {
 //     some in-flight scatter and CLEAR on every other cycle — so a gather or a
 //     fill that published anything fails, and so does a scatter that published
 //     one beat early, one beat late, or for its whole occupancy;
+//   - `tap_last_q` is set on exactly the run's FINAL tap beat, G+BEATS+3, and
+//     clear on every other cycle — every non-final tap beat included, and every
+//     cycle with no tap at all, so the marker can never appear unaccompanied;
 //   - the published `tap_be_q` is EXACTLY the beat's merge enables (bytes no
 //     lane of that beat named are clear — required even for a byte §5.2 left
 //     undefined, since the enable side is an OR) and `tap_data_q` carries the
@@ -701,6 +708,12 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
              label << ": cycle " << t << ": tap_valid_q was "
                    << (tap ? "SET" : "clear") << ", expected "
                    << (e.valid ? "SET" : "clear"));
+    const bool tlast = u.tap_last();
+    L1_CHECK(tlast == e.last,
+             label << ": cycle " << t << ": tap_last_q was "
+                   << (tlast ? "SET" : "clear") << ", expected "
+                   << (e.last ? "SET" : "clear")
+                   << (e.valid ? "" : " (no tap beat on this cycle)"));
     if (e.valid && tap) {
         const BeatRecord want = beat_record(*e.op, e.beat);
         const ByteLine got_be = u.tap_be_bits();
@@ -993,6 +1006,7 @@ TEST_CASE("L1DataArray: reset leaves the port idle", "[rtl][l1_data_array]") {
         L1_CHECK(!u.stall(), "reset: cmd_stall set while idle");
         L1_CHECK(!u.out_valid(), "reset: out_valid_q set");
         L1_CHECK(!u.tap_valid(), "reset: tap_valid_q set");
+        L1_CHECK(!u.tap_last(), "reset: tap_last_q set");
         L1_CHECK(!u.fill_taken(),
                  "reset: fill_beat_taken set, which would pop the skid with no "
                  "install granted");

@@ -159,6 +159,7 @@ module synth_probe_l1_data_array #(
     logic                 tap_valid_q;
     logic [DATA_BITS-1:0] tap_data_q;
     logic [LINE_BYTES-1:0] tap_be_q;
+    logic                 tap_last_q;
     logic                 fill_beat_taken;
 
     // The one legality gate: a command is presented only when the port can
@@ -194,6 +195,7 @@ module synth_probe_l1_data_array #(
         .tap_valid_q  (tap_valid_q),
         .tap_data_q   (tap_data_q),
         .tap_be_q     (tap_be_q),
+        .tap_last_q   (tap_last_q),
         .fill_beat_taken(fill_beat_taken),
         .cmd_stall    (cmd_stall)
     );
@@ -231,7 +233,7 @@ module synth_probe_l1_data_array #(
                 fold_tap_q[k] <= ^tap_data_q[k*PART_W +: PART_W];
             end
             fold_meta_q <= ^{out_valid_q, out_op_q, out_mask_q, out_tag_q,
-                             tap_valid_q, tap_be_q};
+                             tap_valid_q, tap_last_q, tap_be_q};
             fold_q      <= (^fold_res_q) ^ (^fold_tap_q) ^ fold_meta_q
                            ^ stall_cap_q ^ fill_pop_cap_q;
         end

@@ -52,8 +52,9 @@
 //     last one is published on the same cycle as `out_valid_q` at G+BEATS+3.
 //     An overlapping successor cannot interleave: its earliest grant is
 //     G+BEATS, so its first tap is at G+BEATS+4, one cycle after the last of
-//     the retiring store's. The consumer therefore needs no per-beat tag — the
-//     record is delimited by the result pulse.
+//     the retiring store's. The consumer therefore needs no per-beat tag: the
+//     run's end is marked in band by `tap_last_q`, coincident with its final
+//     `tap_valid_q` pulse.
 //   - A BEAT'S BYTES ARE SCATTERED ACROSS THE WHOLE LINE, not confined to a
 //     quarter of it: the beat carries BEAT_LANES lanes, and a lane may name any
 //     byte. So the tap is line-wide with most enables clear, and the consumer's
@@ -541,6 +542,11 @@ module l1_data_array #(
     output logic                                             tap_valid_q,
     output logic [LINE_WORDS*WORD_W-1:0]                     tap_data_q,
     output logic [LINE_WORDS*WORD_W/8-1:0]                   tap_be_q,
+    // Compose tap end marker (REGISTERED forward, consumed by `lsu_l1`).
+    // Coincident with the run's LAST `tap_valid_q` pulse and clear on every
+    // other cycle, so the consumer delimits a scatter's record from the walk
+    // itself rather than from a beat count of its own.
+    output logic                                             tap_last_q,
 
     // Backward control (COMBINATIONAL: driven by this unit, read by the fill
     // skid the same cycle). Asserted = the presented head beat is consumed
@@ -1105,11 +1111,18 @@ module l1_data_array #(
     // because a module's forward data edge is registered and because the merge
     // is this unit's widest cone. It fires for BOTH scatter variants: the array
     // write is what residency gates, never the write-through.
+    //
+    // `tap_last_q` marks the run's final beat, registered alongside the pulse it
+    // qualifies from the compose stage's own beat one-hot. The consumer's record
+    // is therefore delimited by the walk, not by a beat count restated on the
+    // other side of the boundary.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             tap_valid_q <= 1'b0;
+            tap_last_q  <= 1'b0;
         end else begin
             tap_valid_q <= cp_store_q;
+            tap_last_q  <= cp_store_q && md_last;
         end
     end
 

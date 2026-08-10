@@ -173,6 +173,7 @@ module synth_probe_lsu_l1 (
     logic al_mrg_q;
     logic out_v_q;
     logic tap_v_q;
+    logic tap_l_q;
     logic ar_stall_q;
     logic hd_v_q;
     logic ro_v_q;
@@ -205,6 +206,7 @@ module synth_probe_lsu_l1 (
             al_mrg_q   <= 1'b0;
             out_v_q    <= 1'b0;
             tap_v_q    <= 1'b0;
+            tap_l_q    <= 1'b0;
             ar_stall_q <= 1'b0;
             hd_v_q     <= 1'b0;
             ro_v_q     <= 1'b0;
@@ -235,6 +237,7 @@ module synth_probe_lsu_l1 (
             al_mrg_q   <= ctrl_q[47]  ^ din;
             out_v_q    <= ctrl_q[49]  ^ din;
             tap_v_q    <= ctrl_q[51]  ^ din;
+            tap_l_q    <= ctrl_q[43];
             ar_stall_q <= ctrl_q[53]  ^ din;
             hd_v_q     <= ctrl_q[55]  ^ din;
             ro_v_q     <= ctrl_q[57]  ^ din;
@@ -412,6 +415,7 @@ module synth_probe_lsu_l1 (
         .ar_tap_valid_q      (tap_v_q),
         .ar_tap_data_q       (wide_c_q[WC_TAPD +: LINE_W]),
         .ar_tap_be_q         (wide_c_q[WC_TAPB +: LBE_W]),
+        .ar_tap_last_q       (tap_l_q),
         .ar_cmd_stall        (ar_stall_q),
         .sk_head_valid_q     (hd_v_q),
         .sk_head_idx_q       (ctrl_q[F_HIDX +: IDX_W]),

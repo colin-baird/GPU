@@ -601,6 +601,10 @@ module lsu_l1 #(
     input  logic                                 ar_tap_valid_q,
     input  logic [LINE_WORDS*WORD_W-1:0]         ar_tap_data_q,
     input  logic [LINE_WORDS*WORD_W/8-1:0]       ar_tap_be_q,
+    // The array's end-of-run marker, coincident with the last `ar_tap_valid_q`
+    // pulse of a scatter. It is what closes the write-through record, so this
+    // module holds no beat arithmetic of its own for the tap run.
+    input  logic                                 ar_tap_last_q,
     input  logic                                 ar_cmd_stall,
 
     // -----------------------------------------------------------------
@@ -646,13 +650,6 @@ module lsu_l1 #(
     localparam int unsigned BEATS     = LANES / BEAT_LANES;
     localparam int unsigned LINE_BE_W = LINE_WORDS * WORD_W / 8;
     localparam int unsigned BOFF_W    = $clog2(LINE_BYTES);
-    localparam int unsigned TAPC_W    = (BEATS > 1) ? $clog2(BEATS) : 1;
-
-    // The last tap of a run, part-selected rather than cast (apostrophe casts
-    // are outside the frontend-intersection subset).
-    localparam int unsigned BEATS_M1 = BEATS - 1;
-    localparam logic [TAPC_W-1:0] TAP_LAST = BEATS_M1[TAPC_W-1:0];
-    localparam logic [TAPC_W-1:0] TAP_ONE  = {{(TAPC_W-1){1'b0}}, 1'b1};
 
     // The opaque MSHR request record. The layout is THIS module's — §5.3.1's
     // *Simulator note* names the same set of fields and `l1_mshr` stores them
@@ -867,7 +864,7 @@ module lsu_l1 #(
     // ---- the write-through record path --------------------------------------
     logic              wthru_busy_q;
     logic [LADR_W-1:0] wthru_addr_q;
-    logic [TAPC_W-1:0] tap_cnt_q;
+    logic              tap_seen_q;
     logic              wthru_free;
     logic              wr_accept;
 
@@ -1411,22 +1408,26 @@ module lsu_l1 #(
 
     // ---- the write-through record ------------------------------------------
     // The transport's registered write slot IS the accumulator: the tap's
-    // BEATS beats are merged in place under their own byte enables (a later
+    // beats are merged in place under their own byte enables (a later
     // beat's byte REPLACES an earlier one's — see the merge below) and the slot
     // goes valid on the last one. One record exists in the whole design
     // (§5.3.2's RTL note).
+    // THE RUN IS DELIMITED BY THE ARRAY, NOT COUNTED HERE. `tap_seen_q` is a
+    // first-beat detect — cleared at the grant the run is anchored to, set by
+    // any tap — and `ar_tap_last_q` closes the record. Neither term knows how
+    // many beats the array's walk takes, so the accumulate is correct for every
+    // walk length the port can run.
     // THE WRITE PATH IS RESERVED AT THE RANK'S LOAD, NOT AT THE GRANT. The two
-    // are different cycles now, and `wthru_free` is tested at the load — so a
+    // are different cycles, and `wthru_free` is tested at the load — so a
     // reservation taken at the grant would leave the cycle in between open, a
     // second SCATTER would be loaded into the freed rank, and its grant would
-    // reset the tap counter in the middle of the first store's tap run: the
-    // first record would lose beats and the second would inherit the first's
-    // bytes. The counter still resets at the GRANT, because that is what the
-    // tap run is anchored to; only the reservation moves earlier.
+    // re-arm the first-beat detect in the middle of the first store's tap run:
+    // the first record would lose beats and the second would inherit the
+    // first's bytes.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             wthru_busy_q       <= 1'b0;
-            tap_cnt_q          <= '0;
+            tap_seen_q         <= 1'b0;
             mem_wr_req_valid_q <= 1'b0;
         end else begin
             if (wr_accept) begin
@@ -1437,10 +1438,10 @@ module lsu_l1 #(
                 wthru_busy_q <= 1'b1;
             end
             if (grant_scatter) begin
-                tap_cnt_q <= '0;
+                tap_seen_q <= 1'b0;
             end else if (ar_tap_valid_q) begin
-                tap_cnt_q <= tap_cnt_q + TAP_ONE;
-                if (tap_cnt_q == TAP_LAST) begin
+                tap_seen_q <= 1'b1;
+                if (ar_tap_last_q) begin
                     mem_wr_req_valid_q <= 1'b1;
                 end
             end
@@ -1475,14 +1476,14 @@ module lsu_l1 #(
             for (int unsigned by = 0; by < LINE_BE_W; by++) begin
                 if (ar_tap_be_q[by]) begin
                     mem_wr_req_data_q[by*8 +: 8] <= ar_tap_data_q[by*8 +: 8];
-                end else if (tap_cnt_q == '0) begin
+                end else if (!tap_seen_q) begin
                     // A run's first beat clears what it does not name, so an
                     // unnamed byte is a defined zero under a clear enable
                     // rather than the previous record's residue.
                     mem_wr_req_data_q[by*8 +: 8] <= 8'h00;
                 end
             end
-            if (tap_cnt_q == '0) begin
+            if (!tap_seen_q) begin
                 mem_wr_req_be_q <= ar_tap_be_q;
             end else begin
                 mem_wr_req_be_q <= mem_wr_req_be_q | ar_tap_be_q;
