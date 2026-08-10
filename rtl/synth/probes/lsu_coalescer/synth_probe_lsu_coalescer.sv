@@ -131,7 +131,14 @@ module synth_probe_lsu_coalescer (
     localparam int unsigned F_RSN  = F_BUSY + NUM_WARPS;   // 50
     localparam int unsigned CTRL_W = F_RSN  + 2;           // 52
 
-    logic [CTRL_W-1:0] ctrl_q;
+    // dont_merge: the control taps drive the DUT's start-gate and state cones,
+    // and without it the fitter merges equivalent shift bits of this register
+    // into `beat_q`, whose 512-bit data fanout then owns the merged flop's
+    // placement — the measured launch is harness geometry, not the DUT cone.
+    // Composed reality keeps these launches separate (the addr FIFO's meta
+    // sideband flops are not the beat RAM), so the merge is a measurement
+    // artifact and suppressing it is what makes the probe faithful.
+    (* dont_merge *) logic [CTRL_W-1:0] ctrl_q;
 
     // The level inputs, each off its own tap of the control register so the
     // groups assert independently of the fields they qualify.
@@ -170,7 +177,10 @@ module synth_probe_lsu_coalescer (
     // working register are four distinct shift states: all 32 lane addresses
     // differ, which is what prices the 32 comparators and the 25 column
     // reductions instead of letting the fitter share them.
-    logic [BEAT_W-1:0] beat_q;
+    // dont_merge: the pair of this attribute on `ctrl_q` — either register
+    // left mergeable lets the fitter collapse equivalent shift bits across
+    // the two and re-create the shared launch node.
+    (* dont_merge *) logic [BEAT_W-1:0] beat_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
