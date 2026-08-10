@@ -29,11 +29,18 @@
 // for three separate things at once: the operation's occupancy and latency,
 // which beat of the run carries which lanes (so a tap beat's expected byte
 // enables are exactly its served lanes' bytes and an empty phase's beat taps
-// with every enable clear), and which lanes each gather beat writes into the
-// result rank. A scenario whose stimulus keeps every phase inside one quarter
-// runs at the floor, N == BEATS, and its expectations are the same numbers the
-// unconditional port produces — which is what makes the unbanked build below a
-// regression anchor rather than a separate contract.
+// with every enable clear), and which lanes each gather beat publishes on the
+// WRITEBACK BEAT FACE. A scenario whose stimulus keeps every phase inside one
+// quarter runs at the floor, N == BEATS, and its expectations are the same
+// numbers the unconditional port produces — which is what makes the unbanked
+// build below a regression anchor rather than a separate contract.
+//
+// THE GATHER'S VALUES LEAVE ONE BEAT AT A TIME, and the harness accumulates
+// them exactly as the gather buffer file does: a beat overwrites its SERVED
+// slots at its PHASE, and the run's last beat shares the completion cycle, so
+// the mirror is complete on the cycle `out_valid_q` pulses. A slot no beat
+// served keeps a previous operation's value, which `out_mask_q` tells the
+// consumer to ignore.
 //
 // THE REFERENCE is written from the module header and the spec alone, never
 // from observed DUT behavior, and it carries its own copy of the array: 256
@@ -139,6 +146,10 @@ constexpr int kBeats = 4;                              // LANES / BEAT_LANES
 constexpr bool kBanked = true;
 #endif
 constexpr int kBeatLanes = kLanes / kBeats;
+// A beat-local lane mask, written so the degenerate BEAT_LANES == LANES build
+// does not shift a 32-bit literal by 32.
+constexpr uint32_t kBeatLaneMask =
+    (kBeatLanes >= 32) ? 0xFFFFFFFFu : ((1u << (kBeatLanes % 32)) - 1u);
 constexpr int kLineWords = 32;
 constexpr int kLineBytes = kLineWords * 4;             // 128
 constexpr int kLines = 256;
@@ -423,9 +434,9 @@ struct Ref {
     // rather than silently masked out of the comparisons.
     uint64_t undef_bytes = 0;
 
-    // Applies `op`'s side effect and returns the result rank the DUT must
-    // publish for it (a GATHER's; unused for the two writers, whose out_data_q
-    // is unspecified).
+    // Applies `op`'s side effect and returns the per-lane values the DUT's
+    // writeback beats must assemble for it (a GATHER's; unused for the two
+    // writers, which publish nothing on that face).
     std::array<uint32_t, kLanes> apply(const Op& op) {
         const size_t row = static_cast<size_t>(op.row);
         Line& line = mem[row];
@@ -615,9 +626,14 @@ public:
         drive_fill();
         dut.clk = 0;
         dut.eval();
+        sample_wb_beat();
     }
 
     void advance() {
+        // The last chance to see this cycle's writeback beat: a caller may
+        // reach the edge without having called present() again since the
+        // outputs last moved.
+        sample_wb_beat();
         // The pop is COMBINATIONAL-backward: it is read in the cycle whose
         // edge consumes the beat, so it is sampled BEFORE the edge and the
         // head advances only after it.
@@ -665,7 +681,29 @@ public:
     bool out_valid() const { return dut.out_valid_q != 0; }
     bool tap_valid() const { return dut.tap_valid_q != 0; }
     bool tap_last() const { return dut.tap_last_q != 0; }
+    bool wbb_valid() const { return dut.wbb_valid_q != 0; }
+    bool wbb_last() const { return dut.wbb_last_q != 0; }
     bool fill_taken() const { return dut.fill_beat_taken != 0; }
+
+    // THE WRITEBACK BEAT FACE, ACCUMULATED INTO THE CONSUMER'S ROW. The array
+    // publishes a GATHER's lanes one beat at a time — BEAT_LANES words, the
+    // serve mask saying which of them are live, the phase one-hot saying where
+    // in the warp they sit — and the gather buffer file writes each beat into
+    // the warp's row under those serve bits. This mirror is that row: a beat
+    // overwrites exactly its served slots, and a slot no beat served keeps
+    // whatever an earlier operation left there, which is what `out_mask_q`
+    // tells a consumer to ignore. Sampling it twice in one cycle is harmless —
+    // a write of the same slots with the same words.
+    void sample_wb_beat() {
+        if (dut.wbb_valid_q == 0) return;
+        const int phase = l1walk::apply_wb_beat(
+            static_cast<uint32_t>(dut.wbb_ph_oh_q),
+            static_cast<uint32_t>(dut.wbb_srv_q), dut.wbb_data_q, kBeatLanes,
+            wb_shadow_);
+        L1_CHECK(phase >= 0,
+                 "cycle " << cycle << ": a published writeback beat did not "
+                          "carry exactly one phase bit");
+    }
 
     ByteLine tap_data_bytes() const {
         ByteLine out{};
@@ -718,17 +756,11 @@ public:
         return g;
     }
 
-    std::array<uint32_t, kLanes> read_data() const {
-        std::array<uint32_t, kLanes> out{};
-        for (int i = 0; i < kLanes; i++) {
-            out[static_cast<size_t>(i)] =
-                static_cast<uint32_t>(dut.out_data_q[i]);
-        }
-        return out;
-    }
+    std::array<uint32_t, kLanes> read_data() const { return wb_shadow_; }
 
 private:
     std::deque<FillBeat> fill_q_;
+    std::array<uint32_t, kLanes> wb_shadow_{};
 
     // THE PAYLOAD IS A BEAT PIN, and the producer owns its schedule: beat p
     // stands during cycle grant + p, and NOTHING outside a grant's own BEATS
@@ -801,6 +833,25 @@ TapExp expect_tap(const std::vector<Sched>& sched, int64_t t) {
     TapExp e;
     for (const Sched& s : sched) {
         if (s.op->op != kOpScatter) continue;
+        if (t >= s.g + kTapFirst && t <= s.g + tap_last_of(s.n())) {
+            e.valid = true;
+            e.last = (t == s.g + tap_last_of(s.n()));
+            e.s = &s;
+            e.beat = static_cast<int>(t - s.g - kTapFirst);
+        }
+    }
+    return e;
+}
+
+// The writeback beat face's window is the tap's, mirrored onto the gather
+// direction: beat g of a GATHER is published at G+4+g, so the run occupies
+// G+4 .. G+N+3 and its last beat shares the result cycle. Nothing else on the
+// port publishes here — a scatter's and a fill's beats are refused at the
+// source, which is what keeps them out of the gather RAM's write port.
+TapExp expect_wbb(const std::vector<Sched>& sched, int64_t t) {
+    TapExp e;
+    for (const Sched& s : sched) {
+        if (s.op->op != kOpGather) continue;
         if (t >= s.g + kTapFirst && t <= s.g + tap_last_of(s.n())) {
             e.valid = true;
             e.last = (t == s.g + tap_last_of(s.n()));
@@ -897,6 +948,38 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
                        << " does not carry the byte the beat's served lanes "
                           "stored");
     }
+    const TapExp w = expect_wbb(sched, t);
+    const bool wbb = u.wbb_valid();
+    L1_CHECK(wbb == w.valid,
+             label << ": cycle " << t << ": wbb_valid_q was "
+                   << (wbb ? "SET" : "clear") << ", expected "
+                   << (w.valid ? "SET" : "clear"));
+    const bool wlast = u.wbb_last();
+    L1_CHECK(wlast == w.last,
+             label << ": cycle " << t << ": wbb_last_q was "
+                   << (wlast ? "SET" : "clear") << ", expected "
+                   << (w.last ? "SET" : "clear")
+                   << (w.valid ? "" : " (no writeback beat on this cycle)"));
+    if (w.valid && wbb) {
+        const uint32_t got_srv = static_cast<uint32_t>(u.dut.wbb_srv_q);
+        const uint32_t want_srv =
+            (w.s->walk[w.beat].served >> (w.s->walk[w.beat].phase * kBeatLanes))
+            & kBeatLaneMask;
+        L1_CHECK(got_srv == want_srv,
+                 label << ": cycle " << t << " (writeback beat " << w.beat
+                       << " of " << w.s->n() << ", phase "
+                       << w.s->walk[w.beat].phase << ", quarter "
+                       << w.s->walk[w.beat].quarter << "): wbb_srv_q was "
+                       << got_srv << ", expected " << want_srv);
+        const uint32_t got_ph = static_cast<uint32_t>(u.dut.wbb_ph_oh_q);
+        L1_CHECK(got_ph == (1u << w.s->walk[w.beat].phase),
+                 label << ": cycle " << t << ": wbb_ph_oh_q named phase other "
+                          "than " << w.s->walk[w.beat].phase);
+        L1_CHECK(u.dut.wbb_tag_q == w.s->op->tag,
+                 label << ": cycle " << t << ": wbb_tag_q was not the "
+                          "operation's tag on an intermediate beat");
+    }
+
     const bool pop = expect_pop(sched, t);
     L1_CHECK(u.fill_taken() == pop,
              label << ": cycle " << t << ": fill_beat_taken was "
@@ -904,14 +987,14 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
                    << (pop ? "SET" : "clear"));
 }
 
-// Checks the result rank against the reference for `op`, plus the echoed
-// metadata (mask, op, tag). Neither writer publishes data — a store's result is
-// the array and the compose tap, a fill's is the array — so only a GATHER's
-// out_data_q is read. Inactive extraction slots are unspecified (the result
-// rank never writes a lane the walk did not serve — see the per-lane result
-// enables) and are
-// deliberately skipped; a consumer is expected to gate reads by out_mask_q,
-// which this DOES check.
+// Checks the ACCUMULATED writeback beats against the reference for `op`, plus
+// the echoed completion metadata (mask, op, tag). Neither writer publishes data
+// — a store's result is the array and the compose tap, a fill's is the array —
+// so only a GATHER's beats reach the mirror. Inactive slots are unspecified (no
+// beat ever serves a lane the walk did not serve) and are deliberately skipped;
+// a consumer is expected to gate reads by out_mask_q, which this DOES check.
+// The mirror is read on the RESULT CYCLE, when the run's last beat is standing:
+// that is precisely the atomicity the consumer relies on.
 void check_result(Unit& u, const Op& op,
                   const std::array<uint32_t, kLanes>& want,
                   const std::string& label) {
@@ -1932,6 +2015,9 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
                                            << (prev +
                                                turnaround_of(last_writer_n)));
     u.advance();
+    // The reader joins the schedule: it publishes writeback beats of its own,
+    // whose window the drain below holds it to.
+    sched.push_back({g, &rd});
     idle_until(u, g + latency_of(beats_of(rd)), sched, "post-turnaround drain");
     u.idle_inputs();
     u.present();
@@ -1995,7 +2081,8 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
                  "the reader landed at cycle " << gfr << ", expected "
                                                << (gf + turnaround_of(fn)));
         u.advance();
-        idle_until(u, gfr + latency_of(beats_of(fr)), {},
+        const std::vector<Sched> reading = {{gfr, &fr}};
+        idle_until(u, gfr + latency_of(beats_of(fr)), reading,
                    "reader behind fill drain");
         u.idle_inputs();
         u.present();
@@ -2754,6 +2841,9 @@ TEST_CASE("L1DataArray: a same-row reader behind an eight-beat writer waits "
                                            << (g + turnaround_of(n)));
     check_port(u, sched, gr, "long-writer turnaround (grant cycle)");
     u.advance();
+    // The reader joins the schedule: its own writeback beats are due from
+    // gr + 4 on, and the drain below holds it to that window.
+    sched.push_back({gr, &rd});
     idle_until(u, gr + latency_of(beats_of(rd)), sched,
                "long-writer turnaround drain");
     u.idle_inputs();

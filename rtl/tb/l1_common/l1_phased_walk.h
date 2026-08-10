@@ -177,6 +177,38 @@ inline std::array<uint32_t, kLanes> unpack_offsets(const uint32_t* words) {
     return off;
 }
 
+// Applies one published writeback beat (`wbb_*`) to a mirrored gather row:
+// decodes the phase one-hot and overwrites exactly the beat's SERVED slots,
+// leaving every other slot alone — a slot no beat serves keeps a previous
+// extraction's value, which the operation's mask tells the consumer to ignore.
+// Returns the decoded phase, or -1 when the one-hot does not carry exactly one
+// bit (the caller's check macro owns the reporting). `DataPort` is the
+// Verilated `wbb_data_q` array of any DUT that publishes the face.
+template <typename DataPort>
+inline int apply_wb_beat(uint32_t ph_oh, uint32_t srv, const DataPort& data,
+                         int beat_lanes, std::array<uint32_t, kLanes>& row) {
+    const int beats = kLanes / beat_lanes;
+    int phase = -1;
+    int set_bits = 0;
+    for (int p = 0; p < beats; p++) {
+        if (((ph_oh >> p) & 1u) != 0u) {
+            phase = p;
+            set_bits++;
+        }
+    }
+    if (set_bits != 1) {
+        return -1;
+    }
+    for (int l = 0; l < beat_lanes; l++) {
+        if (((srv >> l) & 1u) == 0u) {
+            continue;
+        }
+        row[static_cast<size_t>(phase * beat_lanes + l)] =
+            static_cast<uint32_t>(data[l]);
+    }
+    return phase;
+}
+
 }  // namespace l1walk
 
 #endif  // RTL_TB_L1_COMMON_L1_PHASED_WALK_H_

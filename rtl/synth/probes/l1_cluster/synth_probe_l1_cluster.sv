@@ -144,9 +144,14 @@ module synth_probe_l1_cluster (
     logic                    cmd_retry_q;
     logic [1:0]              cmd_reason_q;
     logic                    wb_valid_q;
-    logic [PAYV_W-1:0]       wb_data_q;
     logic [LANES-1:0]        wb_mask_q;
     logic [CLIENT_TAG_W-1:0] wb_tag_q;
+    logic                    wbb_valid_q;
+    logic [WBEAT_W-1:0]      wbb_data_q;
+    logic [BEAT_LANES-1:0]   wbb_srv_q;
+    logic [LANES/BEAT_LANES-1:0] wbb_ph_oh_q;
+    logic                    wbb_last_q;
+    logic [CLIENT_TAG_W-1:0] wbb_tag_q;
     logic                    avl_read;
     logic                    avl_write;
     logic [ADDR_W-1:0]       avl_address;
@@ -183,9 +188,14 @@ module synth_probe_l1_cluster (
         .cmd_retry_q       (cmd_retry_q),
         .cmd_reason_q      (cmd_reason_q),
         .wb_valid_q        (wb_valid_q),
-        .wb_data_q         (wb_data_q),
         .wb_mask_q         (wb_mask_q),
         .wb_tag_q          (wb_tag_q),
+        .wbb_valid_q       (wbb_valid_q),
+        .wbb_data_q        (wbb_data_q),
+        .wbb_srv_q         (wbb_srv_q),
+        .wbb_ph_oh_q       (wbb_ph_oh_q),
+        .wbb_last_q        (wbb_last_q),
+        .wbb_tag_q         (wbb_tag_q),
         .avl_read          (avl_read),
         .avl_write         (avl_write),
         .avl_address       (avl_address),
@@ -202,7 +212,7 @@ module synth_probe_l1_cluster (
 
     // ---- output capture + fold ---------------------------------------------
     localparam int unsigned PART_W   = 128;
-    localparam int unsigned WB_PARTS = PAYV_W / PART_W;               // 8
+    localparam int unsigned WB_PARTS = WBEAT_W / PART_W;              // 2
     localparam int unsigned WD_PARTS = AVL_W / PART_W;                // 2
     localparam int unsigned CMD_CAP_W = 2 + ADDR_W + BC_W + BE_W;     // 77
 
@@ -236,10 +246,12 @@ module synth_probe_l1_cluster (
             cap_wdata_q <= avl_writedata;
             cap_bwd_q   <= {cmd_stall, cmd_dtake, mem_rd_slot_staged};
             for (int unsigned k = 0; k < WB_PARTS; k++) begin
-                fold_wb_q[k] <= ^wb_data_q[k*PART_W +: PART_W];
+                fold_wb_q[k] <= ^wbb_data_q[k*PART_W +: PART_W];
             end
             fold_narrow_q <= ^{cmd_done_q, cmd_retry_q, cmd_reason_q,
                                wb_valid_q, wb_mask_q, wb_tag_q,
+                               wbb_valid_q, wbb_srv_q, wbb_ph_oh_q,
+                               wbb_last_q, wbb_tag_q,
                                st_idle_q, st_stall_q};
             for (int unsigned k = 0; k < WD_PARTS; k++) begin
                 fold_wdata_q[k] <= ^cap_wdata_q[k*PART_W +: PART_W];

@@ -50,8 +50,9 @@
 //            other way, from the array's `cmd_stall` to the coalescer's
 //            payload pointer enable.
 //        (c) THE EXTRACTION PORT INTO THE GATHER RAM'S BYTE ENABLES — the
-//            cache's `wb_mask_q` widened to 128 byte lanes and `wb_data_q`'s
-//            1,024 bits crossing into the value RAM's write port.
+//            cache's per-beat serve mask placed at the beat's phase and widened
+//            to 128 byte lanes, and the beat's 256 bits replicating across the
+//            value RAM's 1,024-bit write port.
 //        (d) THE ENTRY-GATE LOOP — `lsu_addr_fifo`'s `entry_free_q` into the
 //            AGU's `face_free`/`start_now` decode, already measured inside P24
 //            and unchanged by the composition, listed so its absence is

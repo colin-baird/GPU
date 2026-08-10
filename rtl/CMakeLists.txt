@@ -1608,7 +1608,8 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             add_executable(${_tb_clu} tb/l1_cluster/tb_l1_cluster.cpp)
             target_link_libraries(${_tb_clu} PRIVATE catch_main)
             target_include_directories(${_tb_clu} PRIVATE
-                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/l1_common)
             verilate(${_tb_clu}
                      SOURCES ${L1_CLUSTER_FILES}
                      TOP_MODULE l1_cluster

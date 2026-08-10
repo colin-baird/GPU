@@ -62,6 +62,7 @@
 #include "verilated.h"
 
 #include "avalon_slave.h"
+#include "l1_phased_walk.h"
 
 #include <array>
 #include <cstdint>
@@ -214,6 +215,10 @@ public:
     std::map<uint16_t, ExpectWb> await_wb_;
     std::deque<ExpectWrite> exp_writes_;
     std::vector<BusOp> ops_;
+
+    // The gather buffer file's row, accumulated from the writeback beat face
+    // (see sample_wb_beat).
+    std::array<uint32_t, kLanes> wb_row_{};
 
     // Counters the coverage floors read.
     uint64_t retires_ = 0;
@@ -589,10 +594,33 @@ private:
 
     // ---- mid-cycle observation --------------------------------------------
     void observe() {
+        // The extraction's values arrive one BEAT per cycle and the run's last
+        // beat shares the completion pulse's cycle, so the row is accumulated
+        // first and read by the writeback check on that same cycle — which is
+        // the atomicity §5.2.1 promises: nothing looks at a gather buffer's row
+        // before the extraction completes.
+        sample_wb_beat();
         if (dut.wb_valid_q) check_writeback();
         slave.observe();
         if (!slave.error.empty()) L1_CHECK(false, slave.error);
         drain_bus();
+    }
+
+    // The gather buffer file's row, mirrored: a beat overwrites exactly its
+    // SERVED slots at its PHASE and leaves the rest alone, so a slot no beat
+    // served keeps a previous extraction's value — which `wb_mask_q` tells the
+    // consumer to ignore. One row suffices because the cache runs one
+    // extraction at a time and the check below only ever reads the lanes of
+    // the run that just completed.
+    void sample_wb_beat() {
+        if (dut.wbb_valid_q == 0) return;
+        const int phase = l1walk::apply_wb_beat(
+            static_cast<uint32_t>(dut.wbb_ph_oh_q),
+            static_cast<uint32_t>(dut.wbb_srv_q), dut.wbb_data_q, kBeatLanes,
+            wb_row_);
+        L1_CHECK(phase >= 0,
+                 "cycle " << cycle_ << ": a writeback beat did not carry "
+                          "exactly one phase bit");
     }
 
     void check_writeback() {
@@ -611,7 +639,8 @@ private:
         for (int l = 0; l < kLanes; l++) {
             if (((e.mask >> l) & 1u) == 0) continue;   // §2.6: inactive lanes
             if (e.skip[static_cast<size_t>(l)]) continue;   // §5.2: undefined
-            if (dut.wb_data_q[l] != e.word[static_cast<size_t>(l)]) {
+            if (wb_row_[static_cast<size_t>(l)] !=
+                e.word[static_cast<size_t>(l)]) {
                 bad_lane = l;
                 break;
             }
@@ -622,7 +651,8 @@ private:
                                   + e.off[static_cast<size_t>(bad_lane)];
             os << "cycle " << cycle_ << ": " << e.what << " (tag " << tag
                << ", line " << hex(e.line) << ") returned "
-               << hex(dut.wb_data_q[bad_lane]) << " for lane " << bad_lane
+               << hex(wb_row_[static_cast<size_t>(bad_lane)])
+               << " for lane " << bad_lane
                << " at byte address " << hex(addr) << ", not the reference's "
                << hex(e.word[static_cast<size_t>(bad_lane)]);
         }

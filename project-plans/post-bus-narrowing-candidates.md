@@ -1,7 +1,56 @@
 # Post-Bus Narrowing Candidates: Record Rows to MLAB, Beat-Serialized Gather Writeback
 
-**Status: DRAFT — descriptions only, to be elaborated into pre-registered rounds by a
-later session.** Neither candidate is approved for implementation yet. Both were
+**Status: BOTH CANDIDATES LANDED 2026-08-10 as one combined array-reshape round —
+RTL, spec, TB retimes and the joint fit pre-registration shipped; fits SYNTH-PENDING
+(P18/P23/P26/P27, folded with the still-owed payload-bus refits).** The elaboration
+review verified every cycle claim below against the RTL before implementation; the
+decisions it fixed and the deltas from this draft:
+
+- **Candidate A shipped PAYLOAD-ONLY.** The 4 × 312 offset ride-along was rejected on
+  an arrival-shape asymmetry the draft did not name: the payload arrives row-serial
+  (the pin contract — perfectly matched to the MLAB's one write port) while the
+  offsets arrive grant-parallel with the command pins not held past G, so serializing
+  them needs a ~168-bit staging rank that cancels the offset-flop deletion. The
+  presence-matrix half of that question was already moot — `pres_q` latches at grant
+  from the presented command. Shipped: a 4 × 256 `prim_ram_mlab` (13 blocks), the
+  select mux's payload leg becoming the read address, a `BEATS == 1` flop-fallback
+  generate arm (the wrapper's DEPTH ≥ 2 guard), and the RDW discharge restated in the
+  unit header against the wrapper's WHOLE-CYCLE same-address clause (Ambiguity 1) in
+  strict-inequality form — the draft's "write-edge-then-read" phrasing was the wrong
+  shape for that clause, though the discharge itself holds. Zero test edits: all six
+  `tb_l1_data_array` builds passed verbatim.
+- **Candidate B shipped with the control face literally unchanged.** `out_valid_q` /
+  `out_op_q` / `out_mask_q` / `out_tag_q` keep their exact shape and cycle; only
+  `out_data_q` is deleted, replaced by the ~286-bit `wbb_*` beat rank (valid
+  gather-qualified at the source, 256 b data, 8-b serve mask, **the phase one-hot in
+  band** — the draft's ~280-bit accounting omitted it, and the serve mask alone
+  cannot place byte enables in the 32-lane row — `last`, and the tag on EVERY beat,
+  intermediate beats preceding the control pulse). The gather file's completion
+  machinery needed NO restructuring: the last-beat control pulse is exactly the old
+  `wb_valid_q` event, so slot accumulation, the completion equality and the x0 drop
+  are untouched — "no mask accumulator" verified against the live `complete_q` shape.
+  `lsu_l1` needed no edit. The four composed pins (21/28/56/28) passed verbatim, and
+  `wbb_last_q` is retained despite having no consumer today (the in-band run
+  delimiter is the face's contract, the tap-rank idiom; this consumer keys on the
+  coincident control pulse and sinks it, stated in both headers).
+- **Composed verification:** the two candidates merged cleanly (disjoint regions of
+  `l1_data_array.sv`) and the composed tree passes the full `check` target 635/635 in
+  both X modes, with lint, the naming/plan-ref lints and the signal-diagram snapshot
+  green. No sim change, no divergence-ledger entry — the completion cycle is
+  unchanged and the timing model is data-free, as pre-argued.
+- **Joint pre-registration** lives on the probes' `expected.json` rows: P18 `mlab`
+  0 → 13 (now a hard gate naming `payload_q` by design), P23 138 → 151, P27
+  151 → 164, P26's 32 M10K held (the ×32 byte-enabled slicing is untouched); the
+  register arithmetic (−1,024 payload, −738 result-rank-to-beat-rank at the array
+  entity) and the named slack cones are pre-registered there. One submission per
+  node measures this round together with the still-pending payload-bus refits.
+
+The original draft follows, unchanged, as the round's design-history record.
+
+---
+
+**Status at drafting: DRAFT — descriptions only, to be elaborated into pre-registered
+rounds by a later session.** Neither candidate is approved for implementation yet. Both were
 identified in the LSU area assessment of 2026-08-10, immediately after the
 beat-serialized store payload bus closed (*neatly-narrowing-knot*,
 `project-plans/beat-payload-bus.md`), and both apply that campaign's proven pattern —

@@ -19,13 +19,49 @@
 // constraint is ALM, not M10K. So the values are ONE `prim_ram_sdp_be`
 // instance — NUM_WARPS rows of LANES*WORD_W bits, row = warp — and the write
 // port's PER-BYTE ENABLES are what make a partial extraction possible without
-// a read-modify-write: a line request that grouped a subset of lanes writes
-// exactly that subset, `wb_mask_q` expanded to the four byte lanes of each
-// lane's word. Byte enables push the merge into the M10K's own write path
-// (contract rule 2 — the wrapper is the only legal home for the storage).
+// a read-modify-write. Byte enables push the merge into the M10K's own write
+// path (contract rule 2 — the wrapper is the only legal home for the storage).
 //
 // The CONTROL state stays in flops, because it is narrow and read every cycle:
 // `busy`, `dest_reg`, `expected_mask`, `slot_valid`.
+//
+// ---------------------------------------------------------------------
+// THE FILL ARRIVES AS TWO FACES: BEATS OF DATA, ONE PULSE OF CONTROL
+//
+// An extraction crosses the lane<->line boundary as the §5.3 phased walk — up
+// to BEAT_LANES lanes per beat, N beats for the operation — and the L1's
+// gather side hands those beats over AS THEY FINISH rather than assembling a
+// warp-wide result first. There is nothing for such an assembly register to do
+// that this unit's own write port does not: the beat's SERVE MASK becomes byte
+// enables and the beat's PHASE places them inside the row. So the boundary is:
+//
+//   - `wbb_*` — THE DATA FACE, one record per beat, REGISTERED forward and
+//     GUARANTEED-ACCEPT. Each beat is one RAM write: `wbb_valid_q` is the write
+//     enable (already qualified as a GATHER at its source, so no scatter or
+//     fill beat can reach the port), `wbb_tag_q` names the row, `wbb_data_q`
+//     replicates across the row and `wbb_srv_q` placed at `wbb_ph_oh_q`'s
+//     quarter selects which lanes of it land. The replicate-and-enable shape is
+//     the same one the L1's own line write port uses; what it buys here is a
+//     BE compose a quarter as wide as a warp-wide fill's would be.
+//   - `wb_*` — THE CONTROL FACE, one pulse on the run's LAST beat, carrying the
+//     operation's whole lane mask and its tag. This is the only event the
+//     completion machinery below reacts to, and it is unchanged by the beats
+//     underneath it: `slot_valid |= wb_mask_q`, the equality, `complete_q`, and
+//     the x0 drop all key on this one pulse, exactly as they would if the
+//     values had arrived in a single write.
+//
+// THERE IS NO BACKWARD WIRE ON EITHER FACE, and none is needed (design
+// principle 6, sketched rather than assumed). §5.2.1 gives the machine ONE
+// line-extraction port, so at most one beat can exist per cycle across all
+// warps; this unit therefore needs exactly one RAM write port and no arbiter,
+// and a write is never refused. A stall would in any case have to reach back
+// into the L1's fixed beat sequencer, which has no stall input by construction.
+//
+// AN EMPTY BEAT WRITES NOTHING, and is not a corner: §5.3's walk publishes a
+// beat for an empty phase too, its serve mask clear, and `prim_ram_sdp_be`
+// defines `wen` with `wben == '0` as a fully-defined no-op (its artifact 4,
+// WRITE ENABLE vs BYTE ENABLE). Keeping the walk uniform is worth more than a
+// population-dependent valid.
 //
 // COMPLETION IS MASK EQUALITY, NOT A POPCOUNT, AND IT IS TESTED ONCE PER FILL.
 // §5.2.1 states completion as `filled_count == popcount(expected_mask)`; this
@@ -52,15 +88,10 @@
 // writeback whatever the coalescer presented on the command — so the
 // convention is owned jointly by `lsu_coalescer` (which builds the tag) and
 // this unit (which decodes it); a change to one is a change to both. The bits
-// above `WARP_W` are not this unit's and are ignored.
-//
-// ONE WRITE PER CYCLE, AND WHY NO ARBITRATION LIVES HERE. §5.2.1's write port
-// is the L1's single global line-extraction port: at most one line-to-gather
-// extraction completes per cycle ACROSS ALL WARPS, with FILL > secondary
-// drain > HIT resolved inside the cache (§5.3.1 *Port model*). That is why
-// this file needs exactly one RAM write port and no arbiter of its own — the
-// `wb_valid_q` face can physically present at most one write per cycle, and
-// this unit relies on that rather than re-deriving it.
+// above `WARP_W` are not this unit's and are ignored. BOTH faces carry the
+// tag and both decode it the same way: the beats need it because they write
+// the row, and they run AHEAD of the control pulse that would otherwise be the
+// only place a row index appeared.
 //
 // ---------------------------------------------------------------------
 // READ-DURING-WRITE: WHY THE UNDEFINED CORNER IS UNREACHABLE
@@ -69,10 +100,27 @@
 // artifact 4). This unit reads a row only after that row's buffer is COMPLETE,
 // and a complete buffer receives no further fills — every expected lane is
 // already valid, and a fill may neither repeat a lane nor reach outside the
-// expected mask. The last write therefore lands strictly before the read is
-// issued, and the only collisions that can occur are MIXED-address (a fill
-// into warp A while warp B's row is being read), which the wrapper defines
-// fully. Nothing here depends on the undefined corner.
+// expected mask. PER-BEAT WRITES DO NOT WEAKEN THAT, in either direction:
+//
+//   - EVERY BEAT OF A RUN LANDS AT OR BEFORE THE COMPLETING EDGE. A run's last
+//     beat shares its cycle with the control pulse, so both are accepted at the
+//     same edge — the edge that also sets `complete_q`. Earlier beats land
+//     earlier still. The pick then costs a cycle and the read is issued the
+//     cycle after that, so the read is accepted two edges after the last write
+//     to the row it reads: strictly later, never coincident.
+//   - NO LATER BEAT CAN TARGET A ROW BEING READ. A row is read only while its
+//     buffer is complete, and the fill face's contract forbids a fill into a
+//     complete buffer — which now reads as "no beat of any further run", since
+//     a further run's beats are inseparable from the control pulse that would
+//     violate the contract outright. The L1's own port makes the two runs
+//     disjoint in time besides: it carries one operation at a time.
+//   - THE HELD PRESENTATION IS IMMUNE. `wbr_data_q` IS the wrapper's output
+//     register, which moves only on an accepted read (`ren` low holds it), so
+//     beats landing in other rows while a request waits cannot disturb it.
+//
+// The only collisions that can occur are therefore MIXED-address (a beat into
+// warp A while warp B's row is being read), which the wrapper defines fully.
+// Nothing here depends on the undefined corner.
 //
 // ---------------------------------------------------------------------
 // SELECTION: ROUND-ROBIN, AND THE x0 DROP THAT MUST NOT PERTURB IT
@@ -152,8 +200,11 @@
 //   - gb_busy_q: REGISTERED forward (the structural-hazard gate §5.2.1 makes
 //     the coalescer stall on).
 //   - wb_*_q: REGISTERED forward from `l1_cluster`, GUARANTEED-ACCEPT. The
-//     extraction port cannot be backpressured — the cache has already
-//     committed the line.
+//     extraction's completion pulse; the cache has already committed the line.
+//   - wbb_*_q: REGISTERED forward from `l1_cluster`, GUARANTEED-ACCEPT. The
+//     extraction's per-beat data, at most one beat per cycle across all warps
+//     (§5.2.1's single extraction port). No backward wire exists or is needed —
+//     see THE FILL ARRIVES AS TWO FACES.
 //   - wbr_*_q: REGISTERED forward to the writeback arbiter, held until accept.
 //   - wbr_accept: COMBINATIONAL backward (producer = the arbiter, consumer =
 //     this unit). ILLEGAL while `!wbr_valid_q`.
@@ -169,12 +220,20 @@
 //   - A fill targets a busy warp's claimed load; its mask is a SUBSET of that
 //     load's `expected_mask`; no lane is filled twice; and no fill arrives for
 //     a buffer that is already complete.
+//   - A fill's BEATS carry the same tag as its control pulse, run at most one
+//     per cycle, end on the pulse's own cycle with `wbb_last_q` set, and
+//     between them serve exactly the lanes of `wb_mask_q` — each once. Beats of
+//     two different fills never interleave.
 //   - `wbr_accept` while `!wbr_valid_q` is ILLEGAL.
 //   - Every input group is a flop output and is low during reset.
 module lsu_gather_file #(
     // Lanes per warp (spec WARP_SIZE) and the per-lane value width.
     parameter int unsigned LANES        = 32,
     parameter int unsigned WORD_W       = 32,
+    // Lanes carried per fill beat — §5.3's `line_port_beat_lanes`, the width of
+    // the L1's lane<->line datapath. Must divide LANES; LANES / BEAT_LANES is
+    // the phase count the beat face's one-hot names.
+    parameter int unsigned BEAT_LANES   = 8,
     // Resident warps = buffers (§5.2.1: one per warp slot). Power of two.
     parameter int unsigned NUM_WARPS    = lsu_pkg::NUM_WARPS,
     parameter int unsigned WARP_W       = lsu_pkg::WARP_W,
@@ -199,13 +258,33 @@ module lsu_gather_file #(
     output logic [NUM_WARPS-1:0]    gb_busy_q,
 
     // -----------------------------------------------------------------
-    // Fill face — the L1's line-extraction writeback (§5.2.1 *Write port*).
-    // REGISTERED forward, guaranteed-accept, at most one per cycle.
+    // Fill face, CONTROL half — the L1's line-extraction completion (§5.2.1
+    // *Write port*). REGISTERED forward, guaranteed-accept, one pulse on the
+    // extraction's last beat carrying every lane it populated.
     // -----------------------------------------------------------------
     input  logic                    wb_valid_q,
-    input  logic [LANES*WORD_W-1:0] wb_data_q,
     input  logic [LANES-1:0]        wb_mask_q,
     input  logic [CLIENT_TAG_W-1:0] wb_tag_q,
+
+    // -----------------------------------------------------------------
+    // Fill face, DATA half — the extraction's per-beat values (§5.3's phased
+    // walk). REGISTERED forward, guaranteed-accept, at most one beat per cycle
+    // across all warps. One beat is one byte-enabled RAM write; see THE FILL
+    // ARRIVES AS TWO FACES for why there is no backward wire.
+    // -----------------------------------------------------------------
+    input  logic                         wbb_valid_q,
+    // The beat's BEAT_LANES finished lane words, slot l being lane
+    // phase*BEAT_LANES + l of the warp.
+    input  logic [BEAT_LANES*WORD_W-1:0] wbb_data_q,
+    // Which of those slots are live. Clear throughout on an empty beat, which
+    // writes nothing.
+    input  logic [BEAT_LANES-1:0]        wbb_srv_q,
+    // The beat's phase, one-hot: where its slots sit in the 32-lane row.
+    input  logic [LANES/BEAT_LANES-1:0]  wbb_ph_oh_q,
+    // The run's end marker, coincident with `wb_valid_q`. The data face's own
+    // delimiter; the completion this unit acts on is the control pulse.
+    input  logic                         wbb_last_q,
+    input  logic [CLIENT_TAG_W-1:0]      wbb_tag_q,
 
     // -----------------------------------------------------------------
     // Writeback request out (PROVISIONAL — the §4.7 arbiter's face; see the
@@ -225,6 +304,9 @@ module lsu_gather_file #(
     localparam int unsigned WORD_BYTES = WORD_W / 8;
     localparam int unsigned RAM_W      = LANES * WORD_W;
     localparam int unsigned RAM_BE_W   = RAM_W / 8;
+    // The beat face's phase count: how many times a beat's data replicates
+    // across the row, and how many placements its one-hot chooses between.
+    localparam int unsigned BEATS      = LANES / BEAT_LANES;
 
     // Increment constants, written as replication-concat literals so no
     // integer-width comparison or apostrophe cast appears (both are outside
@@ -241,6 +323,8 @@ module lsu_gather_file #(
     localparam int BAD_WORD_WIDTH = ((WORD_W % 8 != 0)
                                      || (RAM_W % 8 != 0)) ? 1 : 0;
     localparam int BAD_TAG_WIDTH  = (CLIENT_TAG_W < WARP_W) ? 1 : 0;
+    localparam int BAD_BEAT_SPLIT = ((BEAT_LANES == 0)
+                                     || ((LANES % BEAT_LANES) != 0)) ? 1 : 0;
     generate
     if (BAD_WARP_COUNT != 0) begin : g_warp_count_guard
         lsu_gather_file_warp_count_must_be_a_power_of_two_of_at_least_two u_static_assert ();
@@ -250,6 +334,9 @@ module lsu_gather_file #(
     end
     if (BAD_TAG_WIDTH != 0) begin : g_tag_width_guard
         lsu_gather_file_client_tag_must_carry_the_warp_index u_static_assert ();
+    end
+    if (BAD_BEAT_SPLIT != 0) begin : g_beat_split_guard
+        lsu_gather_file_beat_lanes_must_divide_lanes u_static_assert ();
     end
     endgenerate
 
@@ -528,16 +615,38 @@ module lsu_gather_file #(
     end
 
     // ---- the values ---------------------------------------------------------
-    // Row = warp. The write port's byte enables are `wb_mask_q` widened to
-    // each lane's word: lane l guards bytes [l*WORD_BYTES +: WORD_BYTES].
+    // Row = warp, ONE WRITE PER FILL BEAT. The beat is a quarter of a row, so
+    // it reaches the row the way the L1's own quarter beats reach a cache line:
+    // REPLICATED across all BEATS placements, with byte enables set only inside
+    // the one this beat's PHASE names. The replication is wires; the enables
+    // are the whole per-beat cost, and they are a quarter of the width a
+    // warp-wide fill's compose would be — BEAT_LANES serve bits widened to
+    // WORD_BYTES each, steered by the phase one-hot.
+    //
+    // A beat whose serve mask is clear writes nothing (`prim_ram_sdp_be`'s
+    // artifact 4: `wen` with `wben == '0` is a defined no-op), which is what
+    // lets §5.3's walk publish empty phases without a special case here.
     logic [RAM_BE_W-1:0] ram_wben;
+    logic [RAM_W-1:0]    ram_wdata;
+
+    assign ram_wdata = {BEATS{wbb_data_q}};
 
     always_comb begin
         ram_wben = '0;
-        for (int unsigned l = 0; l < LANES; l++) begin
-            ram_wben[l*WORD_BYTES +: WORD_BYTES] = {WORD_BYTES{wb_mask_q[l]}};
+        for (int unsigned p = 0; p < BEATS; p++) begin
+            if (wbb_ph_oh_q[p]) begin
+                for (int unsigned l = 0; l < BEAT_LANES; l++) begin
+                    ram_wben[(p*BEAT_LANES + l)*WORD_BYTES +: WORD_BYTES] =
+                        {WORD_BYTES{wbb_srv_q[l]}};
+                end
+            end
         end
     end
+
+    // The beat's target row. Same convention as the control face's, on the same
+    // low tag bits (THE TAG CONVENTION).
+    logic [WARP_W-1:0] beat_warp;
+    assign beat_warp = wbb_tag_q[WARP_W-1:0];
 
     // `wbr_data_q` IS the wrapper's output register — not a copy of it. Legal
     // because `rdata_q` holds while `ren` is low (the wrapper's artifact 4)
@@ -549,23 +658,36 @@ module lsu_gather_file #(
         .OUTPUT_REG (1)
     ) u_values (
         .clk    (clk),
-        .wen    (wb_valid_q),
+        .wen    (wbb_valid_q),
         .wben   (ram_wben),
-        .waddr  (fill_warp),
-        .wdata  (wb_data_q),
+        .waddr  (beat_warp),
+        .wdata  (ram_wdata),
         .ren    (rd_go),
         .raddr  (wbr_warp_q),
         .rdata_q(wbr_data_q)
     );
 
-    // ---- the tag bits this unit does not own --------------------------------
-    // Everything above WARP_W is the coalescer's to carry and nobody's to read
-    // here (see THE TAG CONVENTION). Sunk rather than left dangling so the
-    // lint gate keeps its teeth everywhere else — the `l1_fill_skid` idiom.
+    // ---- the fill-face bits this unit does not own --------------------------
+    // Two of them, sunk rather than left dangling so the lint gate keeps its
+    // teeth everywhere else — the `l1_fill_skid` idiom.
+    //
+    //   - EVERY TAG BIT ABOVE WARP_W, on both faces: the coalescer's to carry
+    //     and nobody's to read here (see THE TAG CONVENTION).
+    //   - `wbb_last_q`, the data face's in-band run delimiter. It is part of
+    //     that face's contract — a consumer with no completion channel of its
+    //     own would need it to know a run ended — but THIS consumer takes its
+    //     completion event from the coincident control pulse, which carries the
+    //     operation's whole lane mask and is what §5.2.1's equality is written
+    //     against. Reading `wbb_last_q` instead would restate the same fact one
+    //     face over with a narrower mask.
+    logic unused_fill_sink;
     generate
     if (CLIENT_TAG_W > WARP_W) begin : g_tag_sink
-        logic unused_tag_sink;
-        assign unused_tag_sink = |wb_tag_q[CLIENT_TAG_W-1:WARP_W];
+        assign unused_fill_sink = wbb_last_q
+                                  | (|wb_tag_q[CLIENT_TAG_W-1:WARP_W])
+                                  | (|wbb_tag_q[CLIENT_TAG_W-1:WARP_W]);
+    end else begin : g_no_tag_sink
+        assign unused_fill_sink = wbb_last_q;
     end
     endgenerate
 

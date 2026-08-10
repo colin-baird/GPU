@@ -87,11 +87,15 @@
 //     REGISTERED forward (return leg): `cmd_done_q` / `cmd_retry_q` /
 //     `cmd_reason_q`, one pulse per resolved attempt.
 //
-//   L1 -> GATHER FILE (the extraction writeback)
-//     REGISTERED forward: `wb_valid_q` + the 32 extracted lane words, the
-//     mask of lanes this line request grouped, and the echoed client tag.
-//     GUARANTEED-ACCEPT — the cache has already committed the line and the
-//     face cannot be backpressured.
+//   L1 -> GATHER FILE (the extraction writeback, two faces)
+//     REGISTERED forward: `wbb_*`, one BEAT of extracted lane words per cycle
+//     with the serve mask, phase placement, run-end marker and echoed tag that
+//     make it one byte-enabled write into the buffer's row; and `wb_*`, the
+//     COMPLETION pulse on the run's last beat, carrying the mask of lanes this
+//     line request grouped and the same tag. Both GUARANTEED-ACCEPT — the cache
+//     has already committed the line, at most one beat exists per cycle across
+//     all warps (§5.2.1's single extraction port), and neither face can be
+//     backpressured.
 //
 // THE TAG CONVENTION IS THE ONE THING TWO NON-ADJACENT LEAVES SHARE. The
 // coalescer builds `cmd_tag_q` as the claiming warp's id in the low `WARP_W`
@@ -354,11 +358,16 @@ module lsu_cluster #(
     logic                        l1_cmd_retry_q;
     logic [1:0]                  l1_cmd_reason_q;
 
-    // ---- L1 -> gather file (the extraction writeback) -----------------------
-    logic                        l1_wb_valid_q;
-    logic [LANES*WORD_W-1:0]     l1_wb_data_q;
-    logic [LANES-1:0]            l1_wb_mask_q;
-    logic [CLIENT_TAG_W-1:0]     l1_wb_tag_q;
+    // ---- L1 -> gather file (the extraction writeback, two faces) ------------
+    logic                          l1_wb_valid_q;
+    logic [LANES-1:0]              l1_wb_mask_q;
+    logic [CLIENT_TAG_W-1:0]       l1_wb_tag_q;
+    logic                          l1_wbb_valid_q;
+    logic [BEAT_LANES*WORD_W-1:0]  l1_wbb_data_q;
+    logic [BEAT_LANES-1:0]         l1_wbb_srv_q;
+    logic [LANES/BEAT_LANES-1:0]   l1_wbb_ph_oh_q;
+    logic                          l1_wbb_last_q;
+    logic [CLIENT_TAG_W-1:0]       l1_wbb_tag_q;
 
     // ---- the two idle terms this node reduces -------------------------------
     logic                        co_idle_q;
@@ -514,13 +523,18 @@ module lsu_cluster #(
         .cmd_done_q        (l1_cmd_done_q),
         .cmd_retry_q       (l1_cmd_retry_q),
         .cmd_reason_q      (l1_cmd_reason_q),
-        // The extraction writeback goes STRAIGHT to the gather file: the tag
-        // the cache echoes IS the buffer index (see THE TAG CONVENTION), so
-        // nothing between the two has a decision to make.
+        // The extraction writeback goes STRAIGHT to the gather file, both
+        // faces: the tag the cache echoes IS the buffer index (see THE TAG
+        // CONVENTION), so nothing between the two has a decision to make.
         .wb_valid_q        (l1_wb_valid_q),
-        .wb_data_q         (l1_wb_data_q),
         .wb_mask_q         (l1_wb_mask_q),
         .wb_tag_q          (l1_wb_tag_q),
+        .wbb_valid_q       (l1_wbb_valid_q),
+        .wbb_data_q        (l1_wbb_data_q),
+        .wbb_srv_q         (l1_wbb_srv_q),
+        .wbb_ph_oh_q       (l1_wbb_ph_oh_q),
+        .wbb_last_q        (l1_wbb_last_q),
+        .wbb_tag_q         (l1_wbb_tag_q),
         .avl_read          (avl_read),
         .avl_write         (avl_write),
         .avl_address       (avl_address),
@@ -541,6 +555,7 @@ module lsu_cluster #(
     lsu_gather_file #(
         .LANES       (LANES),
         .WORD_W      (WORD_W),
+        .BEAT_LANES  (BEAT_LANES),
         .NUM_WARPS   (NUM_WARPS),
         .WARP_W      (WARP_W),
         .CLIENT_TAG_W(CLIENT_TAG_W)
@@ -553,9 +568,14 @@ module lsu_cluster #(
         .gcl_mask_q (co_gcl_mask_q),
         .gb_busy_q  (gf_busy_q),
         .wb_valid_q (l1_wb_valid_q),
-        .wb_data_q  (l1_wb_data_q),
         .wb_mask_q  (l1_wb_mask_q),
         .wb_tag_q   (l1_wb_tag_q),
+        .wbb_valid_q(l1_wbb_valid_q),
+        .wbb_data_q (l1_wbb_data_q),
+        .wbb_srv_q  (l1_wbb_srv_q),
+        .wbb_ph_oh_q(l1_wbb_ph_oh_q),
+        .wbb_last_q (l1_wbb_last_q),
+        .wbb_tag_q  (l1_wbb_tag_q),
         .wbr_valid_q(wbr_valid_q),
         .wbr_warp_q (wbr_warp_q),
         .wbr_dest_q (wbr_dest_q),

@@ -48,7 +48,7 @@
 //   - THERE IS NO SECOND PORT GRANT for write-through staging, and no
 //     whole-line read-back of a line the store just composed: the products are
 //     taken where they are produced.
-//   - THE TAP BEATS OF ONE OPERATION ARE CONTIGUOUS AND END ON ITS RESULT
+//   - THE TAP BEATS OF ONE OPERATION ARE CONTIGUOUS AND END ON ITS COMPLETION
 //     PULSE. Beat g's merge runs at G+3+g and its tap lands at G+4+g, so the
 //     last one is published on the same cycle as `out_valid_q` at G+N+3, where
 //     N is the operation's phased beat count (see THE PHASED BEAT SEQUENCER).
@@ -65,6 +65,58 @@
 //     outside it is a replicated copy that nothing consumes — so the consumer's
 //     accumulation is a byte-enable-qualified merge of the run's N beats, which
 //     is the same masked store record the external port takes beat by beat.
+//
+// ---------------------------------------------------------------------
+// THE WRITEBACK BEAT FACE: THE GATHER SIDE LEAVES ONE BEAT AT A TIME
+//
+// A GATHER's product is the mirror image of a scatter's, and it leaves the same
+// way. FABRIC-B finishes BEAT_LANES lanes per beat, and the gather buffer file
+// (`lsu_gather_file`) stores a warp's values in a byte-enabled block RAM whose
+// write port takes per-lane enables natively — so there is nothing for a
+// warp-wide result register here to do that the consumer's own write port does
+// not already do. The extraction therefore terminates in a PER-BEAT REGISTERED
+// RECORD, `wbb_valid_q` / `wbb_data_q` / `wbb_srv_q` / `wbb_ph_oh_q` /
+// `wbb_last_q` / `wbb_tag_q`, and the consumer writes each beat under the
+// beat's own serve mask.
+//
+//   - THE FACE FIRES FOR GATHERS AND ONLY FOR GATHERS. The valid is qualified
+//     at the source (`md_op_q == OP_GATHER`), so a scatter's or a fill's beats
+//     never reach the gather RAM's write port. That qualification is HERE and
+//     not at the consumer because the consumer's write enable IS this valid.
+//   - EVERY FIELD THE WRITE NEEDS RIDES EVERY BEAT. The serve mask names which
+//     of the beat's lanes are finished; the PHASE one-hot places those lanes
+//     inside the warp's 32-lane row (a serve mask alone cannot — phase p owns
+//     lanes p*BEAT_LANES ..); and the TAG names the row itself. The tag rides
+//     every beat and not just the last because intermediate beats WRITE, and
+//     they precede the operation's completion pulse.
+//   - AN EMPTY BEAT IS PUBLISHED, WITH ITS SERVES CLEAR. An empty phase costs
+//     its beat like any other (§5.3's walk has no early exit) and the walk stays
+//     uniform: an all-clear byte-enable write is a defined no-op at the
+//     consumer's wrapper, the same precedent as the compose tap, where an empty
+//     phase still taps with every enable clear.
+//   - THE RUN'S END IS MARKED IN BAND by `wbb_last_q`, coincident with the run's
+//     final beat and with `out_valid_q`, exactly as `tap_last_q` marks the store
+//     side's. The completion EVENT the consumer acts on is `out_valid_q` and its
+//     metadata; `wbb_last_q` is the data face's own delimiter.
+//
+// THERE IS NO BACKWARD WIRE, AND NONE IS NEEDED (design principle 6, sketched
+// rather than assumed). The consumer's write port is a single RAM write port
+// with no competing writer: the machine has ONE lane<->line extraction port
+// (§5.2.1 *Write port*), so at most one beat can exist per cycle across all
+// warps, and a write is never refused. A backward wire would additionally have
+// to reach back through the cluster boundary into this unit's fixed beat
+// sequencer, which has no stall input by construction — the walk runs to
+// completion once granted. So the face is REGISTERED forward, GUARANTEED-ACCEPT.
+//
+// WHY THE LAST BEAT AND THE COMPLETION PULSE SHARE A CYCLE. Beat g registers at
+// the edge into G+4+g and presents during it, so beat N-1 presents during
+// G+N+3 — the same cycle `out_valid_q` pulses — and its write lands at the edge
+// into G+N+4, which is the same edge the completion is recorded at the consumer.
+// Earlier beats land sooner and are invisible: nothing reads a gather buffer's
+// row before that buffer is complete. Evaluating completion one cycle earlier,
+// during FABRIC-B's last cycle, would run this unit's widest gather cone
+// combinationally across three module boundaries into the consumer's RAM write
+// setup, which is exactly the spend the tap rank's rationale forbids.
 //
 // Sim mirror: the timing model's `line_port_beat_lanes` datapath in `L1Cache`
 // (sim/src/timing/cache.cpp — `line_port_free()`, `grant_line_port_gather()`,
@@ -194,16 +246,19 @@
 //               internal read register and the block's OUTPUT REGISTER are its
 //               two stages, so the line stands on `rd_line_q` from cycle G+2
 //               and holds until the next accepted read.
-//   SELECT      Cycles G+1 .. G+N. A BEATS:1 mux over the operand record
-//               extracts the LIVE PHASE's lane group — BEAT_LANES offsets,
-//               active bits and store words — the walk state names the quarter
-//               this beat serves, and both land in the narrow BEAT-GROUP RANK
-//               together with the operation's controls. A phase that spans k
-//               quarters holds the mux on its own group for k consecutive
-//               cycles; what changes beat to beat is the served quarter and the
-//               per-lane SERVE MASK (this beat's lanes whose quarter id equals
-//               the served one). Its cone is record flops -> one mux level ->
-//               rank flops, plus BEAT_LANES two-bit equalities.
+//   SELECT      Cycles G+1 .. G+N. The LIVE PHASE's lane group is extracted
+//               from the operand record — BEAT_LANES offsets and active bits
+//               through a BEATS:1 mux, and BEAT_LANES store words through the
+//               payload MLAB's asynchronous read at the same phase index — the
+//               walk state names the quarter this beat serves, and both land in
+//               the narrow BEAT-GROUP RANK together with the operation's
+//               controls. A phase that spans k quarters holds the selection on
+//               its own group for k consecutive cycles; what changes beat to
+//               beat is the served quarter and the per-lane SERVE MASK (this
+//               beat's lanes whose quarter id equals the served one). Its cone
+//               is record flops -> one mux level -> rank flops on the
+//               offset/mask legs and a LUTRAM lookup -> rank flops on the
+//               payload leg, plus BEAT_LANES two-bit equalities.
 //   FABRIC-A    Cycles G+2 .. G+N+1. Beat g runs at cycle G+2+g. THE PER-LANE
 //               WORK, both directions of it, launched from the beat-group rank:
 //               the shared 3-to-8 word-within-quarter decode; the gather side's
@@ -216,9 +271,10 @@
 //   FABRIC-B    Cycles G+3 .. G+N+2. Beat g runs at cycle G+3+g. THE PER-LINE
 //               WORK, both directions of it, launched from that stage rank: the
 //               gather's per-lane 4:1 byte rotate and size/sign extend,
-//               terminating in the result rank, and the store's 32-byte 8-way
-//               per-byte AND-OR merge, replicated across the line and enabled
-//               into the served quarter, terminating in the banks' write port.
+//               terminating in the WRITEBACK BEAT RANK, and the store's 32-byte
+//               8-way per-byte AND-OR merge, replicated across the line and
+//               enabled into the served quarter, terminating in the banks'
+//               write port.
 //               A scatter's array writes therefore land at G+3 .. G+N+2, one
 //               per cycle, the last of them one cycle before the port publishes
 //               its completion pulse.
@@ -232,7 +288,7 @@
 //     quarter's worth of candidate words and is one word plus two byte-select
 //     bits. The MID-RANK is therefore BEAT_LANES*(WORD_W+BSEL_W) plus a handful
 //     of controls, and the cone becomes rank -> quarter select -> decode ->
-//     AND-OR -> mid-rank, then mid-rank -> rotate -> extend -> result rank.
+//     AND-OR -> mid-rank, then mid-rank -> rotate -> extend -> wb beat rank.
 //   - THE STORE CUT is after the per-lane decode products, where a lane is
 //     still only its own word one-hot, its own placed word and its own four
 //     byte enables — BEFORE the 32-byte 8-way AND-OR merge fans those eight
@@ -294,8 +350,9 @@
 //     Both copies exist for the same reason. FABRIC-B's final beat runs
 //     at G+N+2, by which time the beat-group rank has been reloaded with
 //     the SUCCESSOR's beat 0 — so publishing `out_mask_q`/`out_tag_q`/
-//     `out_op_q` from `bg_*` would publish the successor's metadata under the
-//     retiring operation's valid pulse, and driving `wr_row` from `bg_row_q`
+//     `out_op_q`, or the writeback beat face's own `wbb_tag_q`/`wbb_ph_oh_q`/
+//     `wbb_srv_q`, from `bg_*` would publish the successor's beat under the
+//     retiring operation's valids, and driving `wr_row` from `bg_row_q`
 //     would land the retiring store's last beat in the successor's row.
 //     Metadata rides to the mid-rank and the write row to the compose rank for
 //     exactly that reason.
@@ -317,31 +374,67 @@
 // rule, both of which run combinationally before the edge that reloads it.
 //
 // ---------------------------------------------------------------------
-// THE PAYLOAD FILLS BY ROWS, AND THE WALK IS WHAT MAKES THAT FREE
+// THE PAYLOAD IS A ROW-ADDRESSED MLAB, AND THE WALK IS WHAT MAKES THAT FREE
 //
 // A store's payload does not arrive as a line. `cmd_payload_beat_q` carries ONE
 // eight-lane phase group per cycle, and an internal burst counter started at the
-// grant writes row p of the record at the edge ending cycle G+p — so the pin
-// carries row p during G+p and the record's phase-p slot is loaded from cycle
-// G+p+1 onward. The producer owns the schedule; nothing here handshakes.
+// grant writes row p at the edge ending cycle G+p — so the pin carries row p
+// during G+p and the phase-p slot is readable from cycle G+p+1 onward. The
+// producer owns the schedule; nothing here handshakes.
 //
-// WHY THAT IS ALWAYS IN TIME. The select stage reads the LIVE PHASE's group,
+// ONE ROW WRITTEN PER CYCLE AND ONE ROW READ PER CYCLE IS THE MLAB'S OWN SHAPE,
+// so the payload half of the operand record is a BEATS x GRP_DATA_W
+// `prim_ram_mlab` rather than BEATS*GRP_DATA_W flops behind a BEATS:1 mux. The
+// burst's one-hot IS the write address and the select stage's live-phase
+// one-hot IS the read address; the wrapper's read is ASYNCHRONOUS, so the
+// payload leg's cone is "MLAB lookup -> rank flops" — the same cycle shape as
+// reading a flop array through a mux, at the same schedule, with no valid and
+// no stall.
+// The offsets, the lane mask and the operation controls stay in flops: they are
+// latched WHOLE at the grant from pins that are not held afterwards, so
+// serializing them into a single-write-port array would need a staging rank
+// wider than the storage it saves.
+//
+// WHY THE ROW IS ALWAYS IN TIME. The select stage reads the LIVE PHASE's group,
 // phases run in ascending order, and every phase costs at least one beat
 // (§5.3's normative walk has no early exit), so phase p's first select cycle is
 // no earlier than G+1+p — exactly the cycle its row becomes readable, and later
 // whenever an earlier phase spans several quarters. The row-fill is therefore
-// just-in-time by construction rather than by a schedule this unit enforces,
-// which is why it needs no per-beat valid and no stall.
+// just-in-time by construction rather than by a schedule this unit enforces.
 //
-// A REGRANT NEVER OVERLAPS A FILL. The earliest legal regrant is the retiring
-// operation's cycle G+N, and N is at least BEATS, so the burst has retired its
-// last row before a successor's grant restarts it. The counter is one shift
-// register with no arbitration.
+// WHY NO READ EVER COLLIDES WITH THE WRITE. `prim_ram_mlab`'s input contract
+// (its artifact 4) forbids presenting `raddr == waddr` on ANY cycle `wen` is
+// high — the whole cycle, not merely the write edge, because the MLAB's
+// internal write pulse is not pinned down by the sources and a combinational
+// read of a cell in transition is a metastability hazard rather than a
+// stale-value one.
+// This unit discharges that structurally, and the argument is a strict
+// inequality in every case rather than an ordering:
+//
+//   1. WITHIN AN OPERATION. On the wen-high cycle G+r the write address is row
+//      r, and the read address is the LIVE PHASE, which is at most r-1: every
+//      phase costs at least one beat, so phase p is not live before G+1+p. Read
+//      index < write index, always, and by at least one.
+//   2. AT THE REGRANT OVERLAP. The earliest legal regrant is the retiring
+//      operation's cycle G+N, so the successor's row-0 write is presented on a
+//      cycle the retiring operation is making its LAST select. All phases are
+//      always visited (no population early exit), so that last select is always
+//      the last phase, BEATS-1 — never row 0. The burst itself never overlaps
+//      either: N is at least BEATS, so the retiring walk has written its last
+//      row before a successor's grant restarts it, and the counter is one shift
+//      register with no arbitration.
+//   3. WHEN THE SELECT STAGE IS IDLE. A read address is still presented and is
+//      free to name the row being written, because nothing CAPTURES it — the
+//      beat-group rank loads under `sel_valid_q` only. That is exactly the
+//      presented-but-unused allowance the wrapper's contract states.
 //
 // GATHER AND FILL ROWS ARE WRITTEN TOO, and are meaningless: their pin is
-// don't-care by the input contract, so the record simply takes whatever stood
+// don't-care by the input contract, so the array simply takes whatever stood
 // there. One uniform row-fill is worth more than an operation-dependent enable,
-// and nothing reads a non-SCATTER's payload.
+// and nothing reads a non-SCATTER's payload — the address argument above is a
+// property of the WALK and holds for every operation, so a non-scatter's writes
+// need no waiver, and the value a non-scatter's select captures is defined
+// array contents that no downstream consumer looks at.
 //
 // TIMING RELATIVE TO THE SIM. The walk is the SAME walk the timing model
 // charges — `l1_fixed_phase_beat_count` in sim/src/timing/coalescing_unit.cpp
@@ -382,24 +475,19 @@
 //     array is what removes the line-wide assembly register and its
 //     one-mux-level feedback loop from the fabric entirely — the accumulation a
 //     multi-beat store needs is the M10K's own read-modify-nothing write.
-//   - THE RESULT RANK (`out_data_q`, LANES*WORD_W = LINE_WORDS*WORD_W bits).
-//     Only a GATHER writes it, and each rank slot has a SINGLE
-//     constant-indexed source, because LANES == LINE_WORDS and PHASE p owns
-//     lanes p*BEAT_LANES .. +BEAT_LANES-1, so that source is a wire. What the
-//     phased walk adds is a per-lane WRITE ENABLE: a phase spanning k quarters
-//     writes its slots across k beats, each of its active lanes exactly once
-//     (its quarter is served exactly once), so the enable is the beat's serve
-//     mask and the slot's source is unchanged.
 //   - THE OPERAND RECORD — the 32 byte offsets, the per-lane store words, the
 //     lane mask, the row, the tag and the operation controls. Everything but the
-//     store words is latched once at grant; the store words arrive one PHASE ROW
-//     per cycle over the BEATS cycles from the grant (THE PAYLOAD FILLS BY ROWS
-//     below). The payload is per-lane store words and NOTHING ELSE: it is a
-//     SCATTER's field, read by no other operation, since a fill's data comes
-//     off the skid and a gather's comes off the array.
-//   - THE SELECT STAGE and THE BEAT-GROUP RANK: one mux and one narrow register
-//     serve every operation, and the operation controls, row and result
-//     metadata travel in the rank alongside the lane group they describe.
+//     store words is latched once at grant, in flops; the store words arrive
+//     one PHASE ROW per cycle over the BEATS cycles from the grant and live in
+//     a BEATS-deep LUTRAM instead (THE PAYLOAD IS A ROW-ADDRESSED MLAB below).
+//     The payload is per-lane store words and NOTHING ELSE: it is a SCATTER's
+//     field, read by no other operation, since a fill's data comes off the skid
+//     and a gather's comes off the array.
+//   - THE SELECT STAGE and THE BEAT-GROUP RANK: one mux over the record's flop
+//     half, the payload MLAB's asynchronous lookup beside it, and one narrow
+//     register serve every operation, and the operation controls, row and
+//     result metadata travel in the rank alongside the lane group they
+//     describe.
 //   - THE FABRIC-A/FABRIC-B CUT ITSELF — one pipeline stage serving both
 //     directions, carrying the gather's valid-plus-phase-one-hot (`md_valid_q`/
 //     `md_ph_oh_q`) and the store's write valid (`cp_store_q`). Its DATA halves
@@ -427,11 +515,20 @@
 //     8-way AND-OR selects of WORD_W bits in FABRIC-A, terminating in the
 //     MID-RANK (BEAT_LANES extracted words and byte-select pairs, the shaping
 //     controls, the serve mask and the result metadata), and a per-lane byte
-//     rotate plus size/sign extend in FABRIC-B. The AND-OR has ONE source —
+//     rotate plus size/sign extend in FABRIC-B, terminating in the WRITEBACK
+//     BEAT RANK. The AND-OR has ONE source —
 //     the quarter slice of `rd_line_q` — because extraction is a GATHER's
 //     business alone. The 4:1 + 8:1 split is what the banked walk buys on
 //     this side: two selector levels, a quarter of the AND-OR width, and
 //     the 4:1 shared by all eight lanes.
+//   - THE WRITEBACK BEAT RANK (`wbb_*`: BEAT_LANES*WORD_W of data plus the
+//     beat's serve mask, phase one-hot, last marker, tag and valid), the gather
+//     side's export of the shaping stage — the mirror image of the store side's
+//     TAP RANK below, and registered for the same two reasons. It is BEAT-WIDE
+//     rather than warp-wide because the consumer's storage takes per-lane byte
+//     enables natively: a beat's finished lanes are handed over to be written
+//     where they land, so no warp-wide result register exists on this side at
+//     all. See THE WRITEBACK BEAT FACE above for the face's contract.
 //   - THE STORE COMPOSE, likewise split: BEAT_LANES byte placements and
 //     byte-enable generations in FABRIC-A, terminating in the COMPOSE RANK
 //     (per-lane word one-hot, placed word, byte enables and served bit, plus
@@ -628,8 +725,8 @@ module l1_data_array #(
     // Command payload: one PHASE GROUP of per-lane store words, SCATTER only.
     // Beat p — lanes p*BEAT_LANES .. +BEAT_LANES-1 — stands on this pin during
     // cycle G+p, where G is the grant cycle; the record fills a row per cycle
-    // from it (THE PAYLOAD FILLS BY ROWS). Ignored by a GATHER, which reads the
-    // array, and by a FILL, whose data comes off the fill skid.
+    // from it (THE PAYLOAD IS A ROW-ADDRESSED MLAB). Ignored by a GATHER, which
+    // reads the array, and by a FILL, whose data comes off the fill skid.
     input  logic [BEAT_LANES*WORD_W-1:0]                     cmd_payload_beat_q,
     input  logic [TAG_W-1:0]                                 cmd_tag_q,
 
@@ -638,21 +735,42 @@ module l1_data_array #(
     // straight into the quarter that beat of the run owns.
     input  logic [BEAT_LANES*WORD_W-1:0]                     fill_beat_data_q,
 
-    // Result out (REGISTERED forward). Valid for one cycle, N + 3 cycles
+    // Completion out (REGISTERED forward). Valid for one cycle, N + 3 cycles
     // after the grant cycle — one uniform schedule for all three operations,
-    // a SCATTER's completion pulse included.
+    // a SCATTER's completion pulse included. It carries no data: a GATHER's
+    // values leave beat by beat on the writeback beat face below, whose LAST
+    // beat is published on this very cycle.
     output logic                                             out_valid_q,
     output logic [1:0]                                       out_op_q,
-    // GATHER: word l is lane l's extracted value, written on the beat that
-    // served lane l's quarter. An INACTIVE lane's slot is never written and
-    // holds whatever a previous operation left there; `out_mask_q` is what says
-    // which slots are populated. SCATTER and FILL:
-    // unspecified — a store's result is the array and the compose tap, a
-    // fill's is the array alone.
-    output logic [LANES*WORD_W-1:0]                          out_data_q,
-    // The operation's lane mask, echoed: which gather slots are populated.
+    // The operation's lane mask, echoed: which gather slots this extraction
+    // populated.
     output logic [LANES-1:0]                                 out_mask_q,
     output logic [TAG_W-1:0]                                 out_tag_q,
+
+    // Writeback beat out (REGISTERED forward, GUARANTEED-ACCEPT — there is no
+    // backward wire; see THE WRITEBACK BEAT FACE). One record per GATHER beat,
+    // at G+4 .. G+N+3, the last of them on the same cycle as `out_valid_q` and
+    // marked by a coincident `wbb_last_q`. A SCATTER and a FILL publish nothing
+    // here.
+    output logic                                             wbb_valid_q,
+    // The beat's BEAT_LANES finished lane words, lane l of the beat's PHASE at
+    // slot l. A lane the beat does not serve carries a meaningless extraction
+    // of the served quarter; `wbb_srv_q` is what says which slots are live.
+    output logic [BEAT_LANES*WORD_W-1:0]                     wbb_data_q,
+    // This beat's SERVED lanes — active, and lying in the quarter this beat
+    // serves. Clear throughout on an empty phase's beat, which is published
+    // like any other.
+    output logic [BEAT_LANES-1:0]                            wbb_srv_q,
+    // The beat's PHASE as a one-hot: phase p's slots are warp lanes
+    // p*BEAT_LANES .. +BEAT_LANES-1. The consumer needs it to place the beat
+    // inside the warp's row — the serve mask alone cannot.
+    output logic [LANES/BEAT_LANES-1:0]                      wbb_ph_oh_q,
+    // The run's end marker, coincident with its final `wbb_valid_q` pulse and
+    // clear on every other cycle, so the data face delimits itself.
+    output logic                                             wbb_last_q,
+    // The operation's tag, echoed on EVERY beat: intermediate beats write, and
+    // they precede the completion pulse that carries `out_tag_q`.
+    output logic [TAG_W-1:0]                                 wbb_tag_q,
 
     // Compose tap out (REGISTERED forward). One pulse per SCATTER beat, at
     // G+4 .. G+N+3 — the last of them on the same cycle as `out_valid_q`.
@@ -754,7 +872,7 @@ module l1_data_array #(
     // id two offset bits and the phase count equal to the quarter count. Any
     // other geometry must set BANKED = 0.
     localparam int BAD_BEAT_SPLIT = ((LANES % BEAT_LANES) != 0) ? 1 : 0;
-    localparam int BAD_RESULT_FIT = (LANES != LINE_WORDS) ? 1 : 0;
+    localparam int BAD_LANE_WORDS = (LANES != LINE_WORDS) ? 1 : 0;
     localparam int BAD_WORD_WIDTH = (WORD_W != 32) ? 1 : 0;
     localparam int BAD_LINE_COUNT = ((1 << $clog2(LINES)) != LINES) ? 1 : 0;
     localparam int BAD_BANK_SHAPE = (BANKED && ((BEATS != 4)
@@ -764,7 +882,7 @@ module l1_data_array #(
     if (BAD_BEAT_SPLIT != 0) begin : g_beat_split_guard
         l1_data_array_beat_lanes_must_divide_lanes u_static_assert ();
     end
-    if (BAD_RESULT_FIT != 0) begin : g_result_fit_guard
+    if (BAD_LANE_WORDS != 0) begin : g_lane_words_guard
         l1_data_array_lanes_must_equal_line_words u_static_assert ();
     end
     if (BAD_WORD_WIDTH != 0) begin : g_word_width_guard
@@ -966,13 +1084,12 @@ module l1_data_array #(
     end
 
     // ---- operand record ----------------------------------------------------
-    // Everything but the payload is loaded once at grant; the payload fills a
-    // row per cycle from the beat pin (see below). Read by the SELECT stage and
-    // by the grant rule, both of which run before the edge that reloads them on
-    // an overlapping regrant. Nothing in either fabric stage reads the record —
-    // see the header's early-regrant section.
+    // Everything but the payload is loaded once at grant, in flops; the payload
+    // fills a row per cycle from the beat pin into its own LUTRAM (see below).
+    // Read by the SELECT stage and by the grant rule, both of which run before
+    // the edge that reloads them on an overlapping regrant. Nothing in either
+    // fabric stage reads the record — see the header's early-regrant section.
     logic [LANES*OFF_W-1:0]  off_q;
-    logic [LANES*WORD_W-1:0] payload_q;
     logic [LANES-1:0]        mask_q;
     logic [ROW_W-1:0]        row_q;
     logic [TAG_W-1:0]        tag_q;
@@ -998,7 +1115,8 @@ module l1_data_array #(
 
     // ---- the payload row burst ----------------------------------------------
     // One row per cycle off the pin, starting on the grant cycle itself (THE
-    // PAYLOAD FILLS BY ROWS in the header carries the just-in-time argument).
+    // PAYLOAD IS A ROW-ADDRESSED MLAB in the header carries the just-in-time
+    // and no-collision arguments).
     // `pay_row_q` names the row the NEXT cycle writes; the grant cycle's own row
     // is row 0, taken combinationally so the burst needs no start state.
     logic [BEATS-1:0] pay_row_q;
@@ -1017,36 +1135,100 @@ module l1_data_array #(
         end
     end
 
-    // no-reset: payload_q is read only through the select mux under
-    // sel_valid_q (reset), and each row is written before the earliest select
-    // cycle that can reach its phase.
-    always_ff @(posedge clk) begin
-        for (int unsigned p = 0; p < BEATS; p++) begin
-            if (pay_row_wr[p]) begin
-                payload_q[p*GRP_DATA_W +: GRP_DATA_W] <= cmd_payload_beat_q;
+    // ---- the payload store -------------------------------------------------
+    // BEATS rows of one phase group each, written one row per cycle by the
+    // burst above and read one row per cycle by the select stage — the shape an
+    // MLAB is, so it is one rather than BEATS*GRP_DATA_W flops behind a BEATS:1
+    // mux. The wrapper's read is ASYNCHRONOUS, so `sel_data` stands in the
+    // select stage's own cycle exactly as the mux output did: no schedule
+    // moves, and the boundary this unit publishes is still the beat-group rank.
+    //
+    // The same-address prohibition of the wrapper's input contract is
+    // discharged by the walk, not by an interlock — see WHY NO READ EVER
+    // COLLIDES WITH THE WRITE in the header, whose three cases cover every
+    // wen-high cycle.
+    //
+    // BEATS == 1 IS A REGISTER, NOT AN ARRAY. A one-deep record has no read
+    // address to form and no mux to delete, and `prim_ram_mlab` requires
+    // DEPTH >= 2, so the degenerate shape keeps its single row in flops. Both
+    // arms drive `sel_data` and nothing outside them can tell which is present.
+    // BEATS is LANES / BEAT_LANES and must be a power of two for the array arm,
+    // which the wrapper's own depth guard enforces.
+    logic [GRP_DATA_W-1:0] sel_data;
+
+    generate
+    if (BEATS >= 2) begin : g_payload_mlab
+        localparam int unsigned PAY_ADDR_W = $clog2(BEATS);
+
+        logic [PAY_ADDR_W-1:0] pay_waddr;
+        logic [PAY_ADDR_W-1:0] pay_raddr;
+
+        // The burst one-hot and the live-phase one-hot, binary-encoded. Both
+        // default to row 0 when their one-hot is clear: the write address is
+        // then unused (`wen` is low with it) and the read address is then
+        // presented but not captured.
+        always_comb begin
+            pay_waddr = '0;
+            for (int unsigned p = 0; p < BEATS; p++) begin
+                if (pay_row_wr[p]) begin
+                    pay_waddr = p[PAY_ADDR_W-1:0];
+                end
             end
         end
+
+        always_comb begin
+            pay_raddr = '0;
+            for (int unsigned p = 0; p < BEATS; p++) begin
+                if (sel_ph_oh_q[p]) begin
+                    pay_raddr = p[PAY_ADDR_W-1:0];
+                end
+            end
+        end
+
+        prim_ram_mlab #(
+            .WIDTH(GRP_DATA_W),
+            .DEPTH(BEATS)
+        ) u_payload (
+            .clk  (clk),
+            .wen  (|pay_row_wr),
+            .waddr(pay_waddr),
+            .wdata(cmd_payload_beat_q),
+            .raddr(pay_raddr),
+            .rdata(sel_data)
+        );
+    end else begin : g_payload_row
+        // no-reset: the row is read only through the select stage under
+        // sel_valid_q (reset), and is written on the grant cycle itself.
+        logic [GRP_DATA_W-1:0] pay_row0_q;
+
+        always_ff @(posedge clk) begin
+            if (pay_row_wr[0]) begin
+                pay_row0_q <= cmd_payload_beat_q;
+            end
+        end
+
+        assign sel_data = pay_row0_q;
     end
+    endgenerate
 
     // ---- SELECT stage ------------------------------------------------------
-    // One BEATS:1 mux over the record, terminating in the beat-group rank and
-    // nothing else. Lanes within a phase are contiguous, so each field's group
-    // is a contiguous slice. A multi-quarter phase holds the mux on its own
-    // group for consecutive beats; what changes beat to beat is the SERVE MASK.
+    // One BEATS:1 mux over the record's flop half, terminating in the
+    // beat-group rank and nothing else; the store-word leg comes off the
+    // payload store above at the same phase index. Lanes within a phase are
+    // contiguous, so each field's group is a contiguous slice. A multi-quarter
+    // phase holds the selection on its own group for consecutive beats; what
+    // changes beat to beat is the SERVE MASK.
     logic [GRP_OFF_W-1:0]  sel_off;
     logic [BEAT_LANES-1:0] sel_act;
-    logic [GRP_DATA_W-1:0] sel_data;
     logic [BEAT_LANES-1:0] sel_srv;
 
     always_comb begin
         sel_off  = '0;
         sel_act  = '0;
-        sel_data = '0;
         for (int unsigned b = 0; b < BEATS; b++) begin
             if (sel_ph_oh_q[b]) begin
-                sel_off  = off_q    [b*GRP_OFF_W  +: GRP_OFF_W];
-                sel_act  = mask_q   [b*BEAT_LANES +: BEAT_LANES];
-                sel_data = payload_q[b*GRP_DATA_W +: GRP_DATA_W];
+                sel_off  = off_q [b*GRP_OFF_W  +: GRP_OFF_W];
+                sel_act  = mask_q[b*BEAT_LANES +: BEAT_LANES];
             end
         end
     end
@@ -1054,8 +1236,9 @@ module l1_data_array #(
     // THE SERVE MASK: this beat's lanes that are active AND lie in the quarter
     // this beat serves. BEAT_LANES two-bit equalities against the already-muxed
     // phase slice — the whole per-beat cost of the walk on the lane side. It is
-    // what gates the result rank's per-lane write and the compose merge's hit
-    // terms, so a lane is served on exactly one beat of its phase.
+    // what the writeback beat face publishes as its serve mask and what gates
+    // the compose merge's hit terms, so a lane is served on exactly one beat of
+    // its phase.
     // At BANKED = 0 the served quarter IS the phase and no lane may be
     // excluded, so the mask degenerates to the active bits.
     always_comb begin
@@ -1210,9 +1393,9 @@ module l1_data_array #(
         // through a one-hot AND-OR over the quarter slice that shares the
         // decode above with the store compose. This is the wide half of the
         // gather cone, and it ends at the mid-rank. A lane this beat does NOT
-        // serve still extracts — harmlessly, since its result-rank write is
-        // gated by the serve mask and it will extract again on the beat that
-        // does serve its quarter.
+        // serve still extracts — harmlessly, since the beat's serve mask rides
+        // the wb beat rank and excludes its slot at the consumer, and it will
+        // extract again on the beat that does serve its quarter.
         always_comb begin
             ex_word[gl] = '0;
             for (int unsigned w = 0; w < MRG_WORDS; w++) begin
@@ -1251,8 +1434,9 @@ module l1_data_array #(
     // ---- the mid-rank (the cut's GATHER half) ------------------------------
     // Placed where the extraction's width collapses: one word and one
     // byte-select pair per beat lane instead of a quarter's worth of candidate
-    // words. Everything FABRIC-B's shaping and the result rank read lives here
-    // — the shaping controls and the result metadata included — because by the
+    // words. Everything FABRIC-B's shaping, the writeback beat rank and the
+    // completion pulse read lives here — the shaping controls, the beat's
+    // placement and the result metadata included — because by the
     // time this stage's final beat runs, the beat-group rank has been reloaded
     // with an overlapping successor's beat 0.
     //
@@ -1291,10 +1475,11 @@ module l1_data_array #(
     logic [TAG_W-1:0]      md_tag_q;
 
     // The walk's per-beat products, one stage on from the beat-group rank. Both
-    // directions read them: the serve mask gates the result rank's per-lane
-    // write AND (through the compose rank's own copy) the merge's hit terms,
-    // the quarter one-hot places the write port's byte enables, and the
-    // last-beat marker publishes the completion pulse and the tap's end marker.
+    // directions read them: the serve mask is what the writeback beat face
+    // publishes AND (through the compose rank's own copy) the merge's hit
+    // terms, the quarter one-hot places the write port's byte enables, and the
+    // last-beat marker publishes the completion pulse and both faces' end
+    // markers.
     // They ride here for the same reason the result metadata does — by this
     // stage's final beat the beat-group rank carries a successor's beat 0.
     logic [QUARTERS-1:0]   md_q_oh_q;
@@ -1618,48 +1803,48 @@ module l1_data_array #(
     end
     endgenerate
 
-    // ---- the result rank ---------------------------------------------------
+    // ---- the completion pulse and the writeback beat rank ------------------
+    // The gather side's two exports, on the same cycle at the run's end: the
+    // COMPLETION PULSE, which every operation publishes, and the last beat of
+    // the WRITEBACK BEAT RANK, which only a gather does. `gather_beat` is the
+    // face's qualification at the source — a scatter's or a fill's beats must
+    // never reach the gather buffer file's RAM write port, and that write
+    // enable IS this valid.
     logic final_beat;
-    assign final_beat = md_valid_q && md_last_q;
+    logic gather_beat;
+    assign final_beat  = md_valid_q && md_last_q;
+    assign gather_beat = md_valid_q && (md_op_q == OP_GATHER);
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             out_valid_q <= 1'b0;
+            wbb_valid_q <= 1'b0;
+            wbb_last_q  <= 1'b0;
         end else begin
             out_valid_q <= final_beat;
+            wbb_valid_q <= gather_beat;
+            wbb_last_q  <= gather_beat && md_last_q;
         end
     end
 
-    // no-reset: the result rank is read only when out_valid_q (reset) is set.
-    // An extraction fills the served part of its PHASE's slice each beat and is
-    // complete at the final one, so each slot has ONE constant-indexed source
-    // rather than a per-operation mux. Only a GATHER extracts: a store's result
-    // is the array and the compose tap, a fill's is the array, and out_data_q is
-    // unspecified for both. Publication is
-    // the valid pulse, so
-    // slots become visible atomically (§5.2.1) — and a successor granted at the
-    // regrant point runs its own FABRIC-B beat 0 one cycle behind the retiring
-    // operation's last, so it does not write the rank until the edge that ENDS
-    // the pulse.
-    //
-    // THE WRITE ENABLE IS PER PHASE AND PER LANE. A phase spanning k quarters
-    // occupies k beats and writes its eight slots across them, each active lane
-    // on exactly the one beat that serves ITS quarter — the walk visits a
-    // quarter once per phase, so no slot is written twice and none is missed.
-    // An INACTIVE lane's slot is never written: it holds a previous operation's
-    // value, which `out_mask_q` already tells the consumer to ignore.
+    // no-reset: the beat payload is read only while wbb_valid_q (reset) is set,
+    // and every published beat loads it in full. A phase spanning k quarters
+    // publishes k beats, each carrying the lanes whose quarter THAT beat serves
+    // — the walk visits a quarter once per phase, so no lane is published twice
+    // and none is missed, and a lane the beat does not serve rides along with a
+    // meaningless extraction that `wbb_srv_q` excludes. An INACTIVE lane is
+    // never served on any beat, which is what `out_mask_q` tells the consumer
+    // to expect. The whole run becomes visible atomically (§5.2.1) not because
+    // the writes coincide but because nothing reads a gather buffer's row
+    // before its completion, and completion is the run's last beat.
     always_ff @(posedge clk) begin
-        if (md_valid_q && (md_op_q == OP_GATHER)) begin
-            for (int unsigned p = 0; p < BEATS; p++) begin
-                if (md_ph_oh_q[p]) begin
-                    for (int unsigned l = 0; l < BEAT_LANES; l++) begin
-                        if (md_srv_q[l]) begin
-                            out_data_q[(p*BEAT_LANES + l)*WORD_W +: WORD_W] <=
-                                shp_ext[l];
-                        end
-                    end
-                end
+        if (gather_beat) begin
+            for (int unsigned l = 0; l < BEAT_LANES; l++) begin
+                wbb_data_q[l*WORD_W +: WORD_W] <= shp_ext[l];
             end
+            wbb_srv_q   <= md_srv_q;
+            wbb_ph_oh_q <= md_ph_oh_q;
+            wbb_tag_q   <= md_tag_q;
         end
     end
 

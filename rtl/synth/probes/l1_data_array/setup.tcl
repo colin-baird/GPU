@@ -27,6 +27,7 @@ set_global_assignment -name VERILOG_MACRO "PRIM_RAM_SDP_BE_ALTSYNCRAM=1"
 # matching the scratchpad probes.
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp_be.sv
 set_global_assignment -name SYSTEMVERILOG_FILE l1_bank_array.sv
 set_global_assignment -name SYSTEMVERILOG_FILE l1_data_array.sv

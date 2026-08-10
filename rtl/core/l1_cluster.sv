@@ -52,10 +52,14 @@
 //     `lsu_l1`'s registered command rank, so every `cmd_*` pin on
 //     `l1_data_array` is a flop output and the wide operand mux terminates one
 //     cycle earlier, inside the controller.)
-//   - THE EXTRACTED LINE. `l1_data_array`'s `out_data_q` / `out_mask_q` /
-//     `out_tag_q` go straight to the gather-buffer face; the controller
-//     publishes only the qualified valid (`gb_valid_q`, its `out_valid_q`
-//     ANDed with `out_op_q == GATHER`).
+//   - THE EXTRACTED LANES. `l1_data_array`'s writeback beat face (`wbb_*`, one
+//     beat per gather cycle) and its completion metadata (`out_mask_q` /
+//     `out_tag_q`) go straight to the gather-buffer face; the controller
+//     publishes only the qualified completion valid (`gb_valid_q`, its
+//     `out_valid_q` ANDed with `out_op_q == GATHER`). The beat face is
+//     gather-qualified inside the array, at the source of its own valid, for
+//     the same reason the fill beats bypass: the data never enters the
+//     controller.
 //   - THE EXTERNAL READ REQUEST. `l1_mshr` drives the transport's read slot
 //     directly, because the request's id IS the index the file just picked
 //     (§5.3.4) — routing it through the controller would add a cycle to the
@@ -132,10 +136,25 @@ module l1_cluster #(
     output logic                                 cmd_retry_q,
     output logic [1:0]                           cmd_reason_q,
 
+    // The extraction's COMPLETION event: one pulse on the run's last beat,
+    // carrying the lanes it populated and the echoed client tag. It carries no
+    // data — the values arrive on the beat face below, whose last beat shares
+    // this cycle.
     output logic                                 wb_valid_q,
-    output logic [LANES*WORD_W-1:0]              wb_data_q,
     output logic [LANES-1:0]                     wb_mask_q,
     output logic [CLIENT_TAG_W-1:0]              wb_tag_q,
+
+    // The extraction's DATA, one beat per cycle (REGISTERED forward,
+    // GUARANTEED-ACCEPT — `l1_data_array`'s writeback beat face verbatim). Each
+    // beat carries BEAT_LANES finished lane words, the serve mask that says
+    // which of them are live, the phase one-hot that places them in the warp's
+    // 32-lane row, the run's end marker and the echoed client tag.
+    output logic                                 wbb_valid_q,
+    output logic [BEAT_LANES*WORD_W-1:0]         wbb_data_q,
+    output logic [BEAT_LANES-1:0]                wbb_srv_q,
+    output logic [LANES/BEAT_LANES-1:0]          wbb_ph_oh_q,
+    output logic                                 wbb_last_q,
+    output logic [CLIENT_TAG_W-1:0]              wbb_tag_q,
 
     // -----------------------------------------------------------------
     // Avalon-MM master (see mem_bus_wrapper)
@@ -560,9 +579,14 @@ module l1_cluster #(
         .fill_beat_data_q  (sk_head_data_q),
         .out_valid_q       (ar_out_valid_q),
         .out_op_q          (ar_out_op_q),
-        .out_data_q        (wb_data_q),
         .out_mask_q        (wb_mask_q),
         .out_tag_q         (wb_tag_q),
+        .wbb_valid_q       (wbb_valid_q),
+        .wbb_data_q        (wbb_data_q),
+        .wbb_srv_q         (wbb_srv_q),
+        .wbb_ph_oh_q       (wbb_ph_oh_q),
+        .wbb_last_q        (wbb_last_q),
+        .wbb_tag_q         (wbb_tag_q),
         .tap_valid_q       (ar_tap_valid_q),
         .tap_data_q        (ar_tap_data_q),
         .tap_be_q          (ar_tap_be_q),

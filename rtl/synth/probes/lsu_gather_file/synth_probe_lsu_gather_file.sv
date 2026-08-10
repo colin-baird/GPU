@@ -35,10 +35,11 @@
 //      `slot_valid_q` against `expected_q`, qualified by busy) feeding the
 //      round-robin pick (rotate by `rr_ptr_q`, lowest-set-bit isolate, rotate
 //      back, one-hot encode) and on into the RAM's read address in the same
-//      cycle — plus, on the write side, the 32-lane expansion of `wb_mask_q`
-//      into 128 byte enables, which is pure fan-out into the block's own write
-//      path. Nothing here is wide or deep; a failure would be a placement
-//      finding about the 32-block read group, not a logic one.
+//      cycle — plus, on the write side, the BEAT_LANES serve bits placed at the
+//      beat's phase and widened into 128 byte enables, which is a decode plus
+//      pure fan-out into the block's own write path. Nothing here is wide or
+//      deep; a failure would be a placement finding about the 32-block read
+//      group, not a logic one.
 //
 // `dsp` is asserted at 0: this unit contains no arithmetic wider than a
 // WARP_W-bit pointer increment.
@@ -51,12 +52,14 @@
 //     one INTERFACE-LEGALITY gate below; the level inputs come off separate
 //     taps so the groups assert independently of the fields they qualify.
 //   - THE STIMULUS MUST BE DISTINCT BITS. The claim's warp index, the fill's
-//     tag, the claim's expected mask and the fill's mask each come from their
-//     OWN window: the completion test is `slot_valid_q == expected_q`, so a
-//     shared driver between the two masks would let the fitter fold the very
-//     comparator bank the timing question is about, and a shared driver between
-//     the claim and fill indices would collapse the two one-hot decoders into
-//     one. The 1,024-bit value payload is its own register.
+//     two tags, the claim's expected mask, the completion mask and the beat's
+//     serve mask and phase each come from their OWN window: the completion test
+//     is `slot_valid_q == expected_q`, so a shared driver between the two masks
+//     would let the fitter fold the very comparator bank the timing question is
+//     about; a shared driver between the claim and fill indices would collapse
+//     the two one-hot decoders into one; and a serve mask or phase shared with
+//     anything else would collapse the byte-enable placement. The beat's value
+//     payload is its own register.
 //   - `wbr_accept` IS GATED BY `wbr_valid_q` — an accept while the request is
 //     down is ILLEGAL by contract, and the probe honors the obligation exactly
 //     as the writeback arbiter must (the `fifo_ram` probe's precedent).
@@ -81,23 +84,29 @@ module synth_probe_lsu_gather_file (
 
     localparam int unsigned LANES        = 32;
     localparam int unsigned WORD_W       = 32;
+    localparam int unsigned BEAT_LANES   = 8;
     localparam int unsigned CLIENT_TAG_W = 16;
     localparam int unsigned DEST_W       = 5;
 
     localparam int unsigned NUM_WARPS    = lsu_pkg::NUM_WARPS;   // 8
     localparam int unsigned WARP_W       = lsu_pkg::WARP_W;      // 3
     localparam int unsigned VAL_W        = LANES * WORD_W;       // 1024
+    localparam int unsigned BEATS        = LANES / BEAT_LANES;   // 4
+    localparam int unsigned BEAT_W       = BEAT_LANES * WORD_W;  // 256
 
     // ---- narrow stimulus ----------------------------------------------------
-    // Field placement. The two masks and the two warp indices are the fields
-    // whose independence is load-bearing (see the header), so each has its own
-    // window and none of them overlaps.
+    // Field placement. The masks, the warp indices, the beat's serve mask and
+    // its phase are the fields whose independence is load-bearing (see the
+    // header), so each has its own window and none of them overlaps.
     localparam int unsigned F_CWARP = 0;
     localparam int unsigned F_CDEST = F_CWARP + WARP_W;         // 3
     localparam int unsigned F_CMASK = F_CDEST + DEST_W;         // 8
     localparam int unsigned F_WMASK = F_CMASK + LANES;          // 40
     localparam int unsigned F_WTAG  = F_WMASK + LANES;          // 72
-    localparam int unsigned CTRL_W  = F_WTAG  + CLIENT_TAG_W;   // 88
+    localparam int unsigned F_BSRV  = F_WTAG  + CLIENT_TAG_W;   // 88
+    localparam int unsigned F_BPH   = F_BSRV  + BEAT_LANES;     // 96
+    localparam int unsigned F_BTAG  = F_BPH   + BEATS;          // 100
+    localparam int unsigned CTRL_W  = F_BTAG  + CLIENT_TAG_W;   // 116
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -105,32 +114,38 @@ module synth_probe_lsu_gather_file (
     // groups assert independently of the fields they qualify.
     logic gcl_v_q;
     logic wb_v_q;
+    logic wbb_v_q;
+    logic wbb_last_q;
     logic acc_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            ctrl_q  <= '0;
-            gcl_v_q <= 1'b0;
-            wb_v_q  <= 1'b0;
-            acc_q   <= 1'b0;
+            ctrl_q     <= '0;
+            gcl_v_q    <= 1'b0;
+            wb_v_q     <= 1'b0;
+            wbb_v_q    <= 1'b0;
+            wbb_last_q <= 1'b0;
+            acc_q      <= 1'b0;
         end else begin
-            ctrl_q  <= {ctrl_q[CTRL_W-2:0], din};
-            gcl_v_q <= ctrl_q[1]  ^ din;
-            wb_v_q  <= ctrl_q[5]  ^ din;
-            acc_q   <= ctrl_q[9]  ^ din;
+            ctrl_q     <= {ctrl_q[CTRL_W-2:0], din};
+            gcl_v_q    <= ctrl_q[1]  ^ din;
+            wb_v_q     <= ctrl_q[5]  ^ din;
+            wbb_v_q    <= ctrl_q[7]  ^ din;
+            wbb_last_q <= ctrl_q[11] ^ din;
+            acc_q      <= ctrl_q[9]  ^ din;
         end
     end
 
     // ---- wide stimulus ------------------------------------------------------
-    // The fill payload, on its own register: it is the RAM's write data and
+    // The beat payload, on its own register: it is the RAM's write data and
     // shares no bits with the byte-enable source.
-    logic [VAL_W-1:0] val_q;
+    logic [BEAT_W-1:0] val_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             val_q <= '0;
         end else begin
-            val_q <= {val_q[VAL_W-2:0], ctrl_q[3]};
+            val_q <= {val_q[BEAT_W-2:0], ctrl_q[3]};
         end
     end
 
@@ -150,6 +165,7 @@ module synth_probe_lsu_gather_file (
     lsu_gather_file #(
         .LANES       (LANES),
         .WORD_W      (WORD_W),
+        .BEAT_LANES  (BEAT_LANES),
         .NUM_WARPS   (NUM_WARPS),
         .WARP_W      (WARP_W),
         .CLIENT_TAG_W(CLIENT_TAG_W)
@@ -162,9 +178,14 @@ module synth_probe_lsu_gather_file (
         .gcl_mask_q (ctrl_q[F_CMASK +: LANES]),
         .gb_busy_q  (gb_busy_q),
         .wb_valid_q (wb_v_q),
-        .wb_data_q  (val_q),
         .wb_mask_q  (ctrl_q[F_WMASK +: LANES]),
         .wb_tag_q   (ctrl_q[F_WTAG  +: CLIENT_TAG_W]),
+        .wbb_valid_q(wbb_v_q),
+        .wbb_data_q (val_q),
+        .wbb_srv_q  (ctrl_q[F_BSRV +: BEAT_LANES]),
+        .wbb_ph_oh_q(ctrl_q[F_BPH  +: BEATS]),
+        .wbb_last_q (wbb_last_q),
+        .wbb_tag_q  (ctrl_q[F_BTAG +: CLIENT_TAG_W]),
         .wbr_valid_q(wbr_valid_q),
         .wbr_warp_q (wbr_warp_q),
         .wbr_dest_q (wbr_dest_q),
