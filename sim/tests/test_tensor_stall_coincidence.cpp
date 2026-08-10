@@ -207,7 +207,11 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     // line port stretches every loop period by the extra hit-extraction
     // beats, and the shifted harmonics can keep the two streams disjoint for
     // the whole run, starving the coincidence this test exists to provoke.
+    // The banked quarter port is defined only at the 8-lane beat width
+    // (validate() rejects any other), so the one-beat anchor also selects
+    // the unconditional whole-line port.
     config.line_port_beat_lanes = 32;
+    config.l1_banked_line_port = false;
     FunctionalModel model(config);
 
     std::vector<uint32_t> prog;

@@ -1,16 +1,18 @@
-// Tests for l1_bank_group_beat_count — the pure bank-group packing
-// classifier of the banked L1 lane<->line datapath (4 banks of 8 words, up
-// to 8 lanes of arbitrary gather/scatter against a single bank per beat) —
-// and for the SimConfig validation and environment seeding of the
-// banked-charge knobs.
+// Tests for the two pure packing classifiers of the banked L1 lane<->line
+// datapath (4 banks of 8 words, up to 8 lanes of arbitrary gather/scatter
+// against a single bank per beat): l1_fixed_phase_beat_count — the
+// architectural phased walk, what the default configuration charges — and
+// l1_bank_group_beat_count — the dynamic A/B scheme, the beat lower bound an
+// ideal cross-phase repacker could achieve. Also pins the SimConfig
+// validation and environment seeding of the banked-port knobs.
 //
-// Only one bank is served per beat, so a lane group's packing is
-// Sum over banks of ceil(lanes_in_bank / 8): concentration packs tightly and
-// thin spreading fragments — the opposite polarity from the shared-memory
+// Only one bank is served per beat, so concentration packs tightly and thin
+// spreading fragments — the opposite polarity from the shared-memory
 // bank-conflict model, where same-bank lanes serialize. This file pins the
-// PACKING; the charge the cache levies is the packing floored at the
-// unconditional whole-warp beats (L1Cache::resolve_port_beats — no
-// population-dependent early exit), pinned in test_line_port_beats.cpp.
+// PACKINGS; the charge the cache levies (the phased count, or the dynamic
+// packing floored at the unconditional whole-warp beats —
+// L1Cache::resolve_port_beats, no population-dependent early exit) is pinned
+// in test_line_port_beats.cpp.
 
 #include "catch.hpp"
 #include "gpu_sim/config.h"
@@ -136,8 +138,10 @@ TEST_CASE("SimConfig validation of the banked-charge knobs", "[l1_bank_cost][con
     SECTION("defaults validate") {
         SimConfig config;
         REQUIRE_NOTHROW(config.validate());
-        CHECK_FALSE(config.l1_banked_line_port);
+        CHECK(config.l1_banked_line_port);
         CHECK(config.l1_bank_map == "quarter");
+        CHECK(config.l1_bank_packing == "phased");
+        CHECK(config.line_port_beat_lanes == 8);
     }
     SECTION("both mappings validate, banked on or off") {
         for (const char* map : {"quarter", "interleaved"}) {
@@ -162,17 +166,25 @@ TEST_CASE("SimConfig validation of the banked-charge knobs", "[l1_bank_cost][con
         config.line_port_beat_lanes = 8;
         REQUIRE_NOTHROW(config.validate());
     }
+    SECTION("the one-beat anchor is legal only against the unconditional port") {
+        SimConfig config;
+        config.line_port_beat_lanes = 32;
+        REQUIRE_THROWS_AS(config.validate(), std::invalid_argument);
+        config.l1_banked_line_port = false;
+        REQUIRE_NOTHROW(config.validate());
+    }
 }
 
 TEST_CASE("Banked-charge environment seeds", "[l1_bank_cost][config]") {
-    SECTION("GPU_SIM_L1_BANKED_LINE_PORT: unset false, 0 false, 1 true") {
+    SECTION("GPU_SIM_L1_BANKED_LINE_PORT: unset true, 0 false, 1 true") {
         unsetenv("GPU_SIM_L1_BANKED_LINE_PORT");
-        CHECK_FALSE(l1_banked_line_port_env_default());
+        CHECK(l1_banked_line_port_env_default());
         setenv("GPU_SIM_L1_BANKED_LINE_PORT", "0", 1);
         CHECK_FALSE(l1_banked_line_port_env_default());
         setenv("GPU_SIM_L1_BANKED_LINE_PORT", "1", 1);
         CHECK(l1_banked_line_port_env_default());
         unsetenv("GPU_SIM_L1_BANKED_LINE_PORT");
+        CHECK(l1_banked_line_port_env_default());
     }
     SECTION("GPU_SIM_L1_BANK_MAP: unset/unrecognized quarter, interleaved honored") {
         unsetenv("GPU_SIM_L1_BANK_MAP");
@@ -240,13 +252,16 @@ TEST_CASE("SimConfig validation and env seed of l1_bank_packing",
         config.l1_bank_packing = "greedy";
         REQUIRE_THROWS_AS(config.validate(), std::invalid_argument);
     }
-    SECTION("GPU_SIM_L1_BANK_PACKING: unset/unrecognized dynamic, phased honored") {
+    SECTION("GPU_SIM_L1_BANK_PACKING: unset/unrecognized phased, dynamic honored") {
         unsetenv("GPU_SIM_L1_BANK_PACKING");
-        CHECK(l1_bank_packing_env_default() == "dynamic");
+        CHECK(l1_bank_packing_env_default() == "phased");
         setenv("GPU_SIM_L1_BANK_PACKING", "static", 1);
+        CHECK(l1_bank_packing_env_default() == "phased");
+        setenv("GPU_SIM_L1_BANK_PACKING", "dynamic", 1);
         CHECK(l1_bank_packing_env_default() == "dynamic");
         setenv("GPU_SIM_L1_BANK_PACKING", "phased", 1);
         CHECK(l1_bank_packing_env_default() == "phased");
         unsetenv("GPU_SIM_L1_BANK_PACKING");
+        CHECK(l1_bank_packing_env_default() == "phased");
     }
 }

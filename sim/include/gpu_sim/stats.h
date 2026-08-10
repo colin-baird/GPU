@@ -218,12 +218,14 @@ struct Stats {
     uint64_t external_read_order_hold_cycles = 0;
     // Shared lane<->line network (spec §5.3.1 Port model). Beats spent
     // moving data across the lane/line boundary: one per beat, so an
-    // operation contributes WARP_SIZE / line_port_beat_lanes. At the
-    // degenerate one-beat line_port_beat_lanes = 32 the network is a
-    // single-cycle port that the gather and scatter directions can each use
-    // in the same cycle, so this counts operations rather than exclusive
-    // busy cycles; at narrower widths (the default is 8) it is the network's
-    // exclusive occupancy.
+    // operation contributes its own granted beat count -- the phased
+    // quarter walk's N in [4, 16] under the architectural banked port, a
+    // fixed 4 for every fill, and exactly WARP_SIZE / line_port_beat_lanes
+    // under the unconditional anchor. At the degenerate one-beat
+    // line_port_beat_lanes = 32 anchor the network is a single-cycle port
+    // that the gather and scatter directions can each use in the same cycle,
+    // so this counts operations rather than exclusive busy cycles; at
+    // narrower widths it is the network's exclusive occupancy.
     uint64_t line_port_busy_cycles = 0;
     // Cycles a fill (load extraction or write-allocate compose) was deferred
     // because the lane<->line network was busy.
@@ -236,13 +238,16 @@ struct Stats {
     // losses counted by gather_buffer_port_conflict_cycles /
     // write_buffer_port_conflict_cycles.
     uint64_t line_port_wait_cmd_cycles = 0;
-    // Banked lane<->line datapath would-cost (4 banks x 8-word slices, up to
-    // 8 lanes of arbitrary gather/scatter against a single bank per beat;
-    // l1_bank_group_beat_count in coalescing_unit.h). Recorded
-    // UNCONDITIONALLY once per ACCEPTED line request under BOTH mappings,
-    // whatever SimConfig::l1_banked_line_port says — the classifier is pure,
-    // so a run charging the unconditional beat model still reports what the
-    // banked datapath would cost, and the knob changes only the charge.
+    // Dynamic-packing would-cost of the banked lane<->line datapath (4
+    // quarter banks x 32 bytes, up to 8 lanes of arbitrary gather/scatter
+    // against a single quarter per beat; l1_bank_group_beat_count in
+    // coalescing_unit.h). This is the beat lower bound an ideal cross-phase
+    // repacker could achieve, NOT the architectural charge -- that is the
+    // fixed-phase pair below.
+    // Recorded UNCONDITIONALLY once per ACCEPTED line request under BOTH
+    // mappings, whatever SimConfig::l1_banked_line_port / l1_bank_packing
+    // say -- the classifiers are pure, so every run reports every scheme's
+    // cost and the knobs change only which one is charged.
     // Caveat: a primary load miss's extraction actually rides its fixed
     // 4-beat fill, so for primaries these record the datapath's would-cost
     // of the lane group, not a charge the banked model levies at fill time.
@@ -250,19 +255,22 @@ struct Stats {
     uint64_t l1_bank_beats_interleaved = 0;
     // Per-line-request raw-packing histograms, index packing-1; packing is
     // in [1, 7] (sum over 4 banks of ceil(lanes_in_bank / 8), 32 lanes max).
-    // The banked CHARGE floors at the unconditional 4 beats
-    // (L1Cache::resolve_port_beats), so mass at or below index 3 is charged
-    // exactly the unconditional 4 (the headroom only an early-exit sequencer
-    // could recover — not modeled) and mass above index 3 is the
-    // fragmentation cost the banked charge actually adds. The floored charge
-    // total is derivable as sum over i of max(4, i+1) * hist[i].
+    // A dynamic-scheme charge floors at the unconditional 4 beats
+    // (L1Cache::resolve_port_beats), so mass at or below index 3 is the
+    // headroom only an early-exit sequencer could recover (not modeled) and
+    // mass above index 3 is the fragmentation cost that scheme would add;
+    // the architectural charge is the fixed-phase pair below. A dynamic
+    // charge total is derivable as sum over i of max(4, i+1) * hist[i].
     std::array<uint64_t, 8> l1_bank_beats_histogram_quarter{};
     std::array<uint64_t, 8> l1_bank_beats_histogram_interleaved{};
     // Fixed-phase packing of the same requests (l1_fixed_phase_beat_count in
-    // coalescing_unit.h): the beat sequencer walks the four fixed lane
-    // phases (lanes 0-7, 8-15, 16-23, 24-31) and a phase whose active lanes
-    // span multiple banks serializes one beat per touched bank; empty /
-    // single-bank phases cost their one beat (no early exit). Recorded with
+    // coalescing_unit.h) -- the ARCHITECTURAL walk (spec §5.3), so the
+    // quarter-mapped total is the charge the default configuration levies:
+    // the beat sequencer walks the four fixed lane phases (lanes 0-7, 8-15,
+    // 16-23, 24-31) in ascending order and a phase whose active lanes span
+    // multiple quarters serializes one beat per touched quarter in ascending
+    // quarter order; empty / single-quarter phases cost their one beat (no
+    // early exit). The same fill caveat as above applies. Recorded with
     // the same unconditional once-per-accepted-line-request discipline as
     // the counters above, under both mappings. Totals are the packing sums;
     // histograms are indexed beats - 4 (the fixed walk's floor, range

@@ -39,7 +39,7 @@ Unless a scenario overrides it:
 | `external_memory_latency_cycles` (backend `fixed`) | 17 | §5.6 |
 | cache line / policy | 128 B, direct-mapped, write-through + **no-write-allocate (write-around)**; read misses allocate, store misses allocate only as secondaries onto an in-flight same-line fill | §5.3 |
 | MSHRs | 4 | §5.3.1 |
-| `line_port_beat_lanes` | 32 — the degenerate one-beat configuration (the shipped default is 8; see the pin note below) | §5.3, §5.3.1 |
+| `line_port_beat_lanes` | 32 with `l1_banked_line_port = false` — the degenerate one-beat configuration on the unconditional whole-line port (the shipped default is the banked quarter port at 8 lanes/beat; see the pin note below) | §5.3, §5.3.1 |
 | `num_ldst_units` | 8 → addr-gen latency `ceil(32/8)=4` | §4.3, §5.1 |
 | instruction-buffer depth | 3 | §4.2 |
 | warp size | 32 lanes | §3 |
@@ -48,19 +48,32 @@ Registers `x1`–`x6` are preloaded kernel arguments and `x7`–`x31 = 0` at lau
 (§6.3); none are scoreboard-pending at launch.
 
 **Line-port pin.** Every trace here is derived at the degenerate one-beat
-`line_port_beat_lanes = 32`, where each lane↔line crossing completes the cycle
-it is granted — the single-cycle extraction the cache rows assume. At the
-shipped default (8 lanes/beat), §5.3 makes each crossing occupy the shared
-network for 4 unconditional beats with its effect landing on the final beat,
-which shifts the affected primitives by +3: coalesced-hit cmd→gather-raises
-becomes 4 cycles instead of 1; a fill's extracted data (and the gather raise)
-lands 3 cycles after the grant beat, while the tag install / MSHR release /
-pin clear stay at the grant beat; a store hit's line compose delays its L1
-update and write-buffer push to the final beat; and the fully-scattered C3
-shape serializes at 4 cycles per single-lane extraction (back-to-back grants,
-one per 4 cycles). The beat-serialized schedule is pinned at unit level by
-`sim/tests/test_line_port_beats.cpp` rather than re-derived per trace; the
-traces stay at the one-beat pin so their hand calculations remain exact.
+`line_port_beat_lanes = 32` against the unconditional whole-line port
+(`l1_banked_line_port = false`), where each lane↔line crossing completes the
+cycle it is granted — the single-cycle extraction the cache rows assume. That
+pin is the *derivation basis*, and it remains so; it is no longer the shipped
+configuration.
+
+The shipped default is the **banked quarter port**: 8 lanes/beat against one
+of the line's four 32-byte quarters, beats formed by §5.3's fixed phased walk,
+so a crossing occupies the shared network for
+`N = Σ_p max(1, quarters touched by phase p)` beats with `N ∈ [4, 16]`, its
+effect landing on the final beat (a fill is always exactly 4). Against the
+one-beat pin that shifts the affected primitives by `+(N−1)`: coalesced-hit
+cmd→gather-raises becomes `N` cycles instead of 1 — 4 for the unit-stride
+warps these traces use, more only when a lane phase straddles a quarter
+boundary; a fill's extracted data (and the gather raise) lands 3 cycles after
+the grant beat, while the tag install / MSHR release / pin clear stay at the
+grant beat; a store hit's line compose delays its L1 update and write-buffer
+push to the final beat; and the fully-scattered C3 shape serializes at one
+grant per single-lane extraction, each costing the 4-beat floor. Because `N`
+is request-dependent, those shifts are no longer a constant that could be
+folded into a hand-derived table at all: the variable-`N` schedule is pinned
+at unit level by `sim/tests/test_line_port_beats.cpp` (the charge, the grant
+cadence, and the FILL > secondary drain > HIT regrant priority) and
+`sim/tests/test_l1_bank_cost.cpp` (the walk's beat count itself) rather than
+re-derived per trace. The traces stay at the one-beat pin so their hand
+calculations remain exact.
 
 ---
 
@@ -652,15 +665,18 @@ retired write-allocate policy did not have.
 | Cycle | Event |
 |---|---|
 | 1 | coalescing stages store cmd — a leader-elected line request carrying its lane mask, exactly as for a store hit (§5.2) |
-| 2 | cache store **miss**; the same-line MSHR scan (§5.3.1) finds no match → **write-around**. The request occupies the lane↔line network for the standard store charge as a **compose-only pass**: the per-byte lane merge still resolves, but the array write is suppressed because the line is not resident (§5.3.1 *RTL note*). One **masked** write-buffer entry is staged — line address + the named bytes + their byte enables, the rest of the enables clear (§5.3.2) — latching at the cycle boundary. **No MSHR, no external read, no tag install, no pin** (§5.3) |
+| 2 | cache store **miss**; the same-line MSHR scan (§5.3.1) finds no match → **write-around**. The request occupies the lane↔line network for its own phased charge (§5.3 — one beat here at the one-beat pin) as a **compose-only pass**: the per-byte lane merge still resolves, but the array write is suppressed because the line is not resident (§5.3.1 *RTL note*). One **masked** write-buffer entry is staged — line address + the named bytes + their byte enables, the rest of the enables clear (§5.3.2) — latching at the cycle boundary. **No MSHR, no external read, no tag install, no pin** (§5.3) |
 | 3 | entry committed and submittable; cache stages the write request (gated on `next_request_stall`, as C5) |
 | 4 | memory interface admits the masked write; its bytes reach memory under the port's per-beat byte enables (§5.6.1) |
 
 The compose-only pass costs a store hit's occupancy **exactly**: §5.3's beat
-sequencer is unconditional, with no population-dependent early exit, so at the
-degenerate one-beat pin this is the single cycle above and at the shipped 8-lane
-default it is 4 beats — the same charge either way. Write-around is a *policy*
-saving on allocation and external reads, not a cycle saving on the line port.
+sequencer has no population-dependent early exit and no residency term, so the
+same lane group costs the same whether or not the line is resident — the single
+cycle above at the degenerate one-beat pin, and the phased charge
+`N = Σ_p max(1, quarters touched by phase p)` ∈ [4, 16] at the shipped banked
+default (4 for the unit-stride store this trace uses). Write-around is a
+*policy* saving on allocation and external reads, not a cycle saving on the
+line port.
 
 **Observables:** external **reads = 0** and MSHRs allocated = **0** — the store
 touches neither gate that could stall it on cache state: `MSHR_FULL` is

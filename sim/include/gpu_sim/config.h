@@ -41,23 +41,25 @@ uint32_t smem_banks_env_default();
 // struct below, so a swept depth stays self-consistent.
 uint32_t write_buffer_depth_env_default();
 
-// Environment seed for SimConfig::l1_banked_line_port: false (the
-// architectural default -- the unconditional beat-serialized lane<->line
-// charge, spec sec 5.3.1) unless GPU_SIM_L1_BANKED_LINE_PORT is set to a
-// non-empty value other than "0". Same default-initializer mechanism as the
-// flags above, so the experimental banked charge can be A/B-swept across
-// every bench -- including the self-contained multi-launch ones -- with no
-// per-bench wiring.
+// Environment seed for SimConfig::l1_banked_line_port: true (the
+// architectural default -- the banked quarter-bank lane<->line port, spec
+// sec 5.3.1) unless GPU_SIM_L1_BANKED_LINE_PORT is set to "0", which selects
+// the unconditional whole-line port kept as the regression anchor and A/B
+// baseline. Same default-initializer mechanism as the flags above, so the
+// anchor can be swept across every bench -- including the self-contained
+// multi-launch ones -- with no per-bench wiring.
 bool l1_banked_line_port_env_default();
 
-// Environment seed for SimConfig::l1_bank_map: "quarter" unless
-// GPU_SIM_L1_BANK_MAP names the other supported mapping ("interleaved").
-// Unset or unrecognized => "quarter". Same mechanism as the flags above.
+// Environment seed for SimConfig::l1_bank_map: "quarter" (the architectural
+// mapping) unless GPU_SIM_L1_BANK_MAP names the other supported mapping
+// ("interleaved"). Unset or unrecognized => "quarter". Same mechanism as the
+// flags above.
 std::string l1_bank_map_env_default();
 
-// Environment seed for SimConfig::l1_bank_packing: "dynamic" unless
-// GPU_SIM_L1_BANK_PACKING names the other supported scheme ("phased").
-// Unset or unrecognized => "dynamic". Same mechanism as the flags above.
+// Environment seed for SimConfig::l1_bank_packing: "phased" (the
+// architectural fixed-phase walk) unless GPU_SIM_L1_BANK_PACKING names the
+// other supported scheme ("dynamic"). Unset or unrecognized => "phased".
+// Same mechanism as the flags above.
 std::string l1_bank_packing_env_default();
 
 // Environment seed for SimConfig::num_ldst_units: 8 (the architectural
@@ -114,50 +116,62 @@ struct SimConfig {
     // Lanes the shared lane<->line network moves per beat (spec §5.3.1 *Port
     // model*). Every operation that crosses the lane/line boundary — hit
     // extraction, fill extraction, secondary drain, store compose — occupies
-    // the network for `WARP_SIZE / line_port_beat_lanes` consecutive cycles,
-    // unconditionally: a one-lane drain costs the same as a 32-lane
-    // extraction, because the sequencer is a fixed beat counter with no
-    // population-dependent early exit. Must divide WARP_SIZE.
+    // the network for a whole number of consecutive beats with no
+    // population-dependent early exit: a one-lane drain never costs less
+    // than a whole-warp crossing. Must divide WARP_SIZE.
     //
-    // The default of 8 matches the address-generation cadence (§5.1): AGEN
-    // feeds the LSU at 8 lanes/cycle, so a wider network is burst capacity
-    // only. WARP_SIZE degenerates to one beat per operation — the network
-    // moves a whole warp per cycle and every crossing completes the cycle it
-    // is granted, so the beat counter never holds a grant back; it is the
-    // regression anchor for that single-cycle model.
+    // The architectural value is 8, matching the address-generation cadence
+    // (§5.1): AGEN feeds the LSU at 8 lanes/cycle, so a wider network is
+    // burst capacity only, and the banked quarter port below is defined only
+    // at this width. WARP_SIZE degenerates to one beat per operation — the
+    // network moves a whole warp per cycle and every crossing completes the
+    // cycle it is granted, so the beat counter never holds a grant back; it
+    // is the regression anchor for that single-cycle model, and requires
+    // l1_banked_line_port = false.
     uint32_t line_port_beat_lanes = 8;
-    // Experimental banked lane<->line datapath charge (measurement knob; the
-    // unconditional beat charge above remains the architectural model). When
-    // true, the L1 data array is modeled as kL1LineBanks (4) banks with the
-    // network serving up to line_port_beat_lanes (8) lanes of arbitrary
-    // gather/scatter against a SINGLE bank per cycle: a hit extraction, store
-    // compose, write-around compose, or secondary drain occupies the network
-    // for max(4, sum over banks of ceil(lanes_in_bank / 8)) beats. The
-    // unconditional 4-beat whole-warp crossing remains the FLOOR — there is
-    // no population-dependent early exit in either mode, and the 4-beat
-    // minimum is achieved only when the request packs into full 8-lane
-    // single-bank beats — so bad bank packing only ever adds beats (up to
-    // 7). Fills install the whole line at the fixed 4 beats. False (the
-    // default) is bit-identical to the unconditional charge. Requires
-    // line_port_beat_lanes == 8 (the banked port is definitionally 8-lane,
-    // and the floor/fill charge must equal WARP_SIZE / line_port_beat_lanes).
+    // The banked lane<->line datapath (spec §5.3.1 *Port model*), the
+    // architectural model and the default. The 128-byte line is
+    // kL1LineBanks (4) 32-byte quarter banks, and the network serves up to
+    // line_port_beat_lanes (8) lanes of arbitrary gather/scatter against a
+    // SINGLE quarter per beat, so a hit extraction, store compose,
+    // write-around compose, or secondary drain occupies the network for a
+    // request-dependent beat count N determined by l1_bank_packing below.
+    // The whole-warp 4-beat crossing is the FLOOR under either packing
+    // scheme — there is no population-dependent early exit — so quarter
+    // spreading only ever adds beats. Fills install the whole line at the
+    // fixed 4 beats (a fill is a store whose data comes from memory).
+    //
+    // Setting false charges the unconditional whole-line port —
+    // every crossing exactly WARP_SIZE / line_port_beat_lanes beats — which
+    // is kept as the regression anchor and the A/B baseline. Requires
+    // line_port_beat_lanes == 8 when true (the banked port is definitionally
+    // 8-lane, and the floor/fill charge must equal
+    // WARP_SIZE / line_port_beat_lanes).
     bool l1_banked_line_port = l1_banked_line_port_env_default();
-    // Line-byte -> bank mapping for the banked charge above (and for the
+    // Line-byte -> bank mapping for the banked port above (and for the
     // always-on would-cost counters): "quarter" = contiguous 32-byte
-    // quarters (bank = addr bits [6:5]), "interleaved" = word-interleaved
-    // (bank = addr bits [3:2]). With one bank served per cycle,
-    // concentration is cheap and thin spreading is expensive, so the two
-    // mappings penalize different access patterns.
+    // quarters (bank = addr bits [6:5]), the architectural mapping;
+    // "interleaved" = word-interleaved (bank = addr bits [3:2]), kept for
+    // A/B. With one quarter served per beat, concentration is cheap and
+    // thin spreading is expensive, so the two mappings penalize different
+    // access patterns. Measured caveat: under the phased walk the
+    // interleaved mapping is catastrophic (a unit-stride phase spans all
+    // four banks — 16 beats per request), so the banked+phased port is
+    // only viable with "quarter".
     std::string l1_bank_map = l1_bank_map_env_default();
-    // Beat-formation scheme for the banked charge above. "dynamic": beats
-    // are arbitrarily elected 8-lane single-bank groups -- the charge is
-    // max(4, sum over banks of ceil(lanes_in_bank / 8)). "phased": beats
-    // follow the FIXED lane phases (lanes 0-7, 8-15, 16-23, 24-31, in
-    // order) with no cross-phase repacking hardware; a phase whose active
-    // lanes span multiple banks serializes one beat per touched bank, and
-    // an empty or single-bank phase costs its one beat (no early exit) --
-    // the charge is sum over the 4 phases of max(1, banks touched), in
-    // [4, 16]. Only consulted when l1_banked_line_port is set; the
+    // Beat-formation scheme for the banked port above. "phased" (the
+    // architectural scheme, and the default): beats follow the FIXED lane
+    // phases (lanes 0-7, 8-15, 16-23, 24-31, visited in ascending order)
+    // with no cross-phase repacking hardware; a phase whose active lanes
+    // span multiple quarters serializes one beat per touched quarter in
+    // ascending quarter order, and an empty or single-quarter phase costs
+    // its one beat (no early exit) — the charge is
+    // N = sum over the 4 phases of max(1, quarters touched), in [4, 16].
+    // "dynamic": beats are arbitrarily elected 8-lane single-quarter
+    // groups — the charge is max(4, sum over quarters of
+    // ceil(lanes_in_quarter / 8)), the beat lower bound an ideal
+    // cross-phase repacker could achieve — the A/B scheme, not built in
+    // hardware. Only consulted when l1_banked_line_port is set; the
     // always-on packing counters record both schemes regardless.
     std::string l1_bank_packing = l1_bank_packing_env_default();
 

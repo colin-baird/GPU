@@ -127,13 +127,14 @@ struct LoadCommand {
     uint64_t issue_cycle = 0;
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
-    // Bank-group packing of this request on the banked lane<->line datapath,
-    // computed by the coalescer at staging (the per-lane addresses live only
-    // there). 0 means "unbanked" (SimConfig::l1_banked_line_port off);
-    // nonzero is the raw packing in [1, 7]. The CHARGE is
+    // Quarter-bank packing of this request on the banked lane<->line
+    // datapath, computed by the coalescer at staging (the per-lane addresses
+    // live only there). 0 means "unbanked" (SimConfig::l1_banked_line_port
+    // off); nonzero is the raw packing — in [4, 16] under the architectural
+    // phased walk, [1, 7] under the dynamic scheme. The CHARGE is
     // resolve_port_beats(): max(WARP_SIZE / line_port_beat_lanes, cost) —
-    // the unconditional whole-warp crossing is the floor in every mode, so
-    // banking only ever adds beats.
+    // the whole-warp crossing is the floor in every mode, so quarter
+    // spreading only ever adds beats.
     uint8_t port_beat_cost = 0;
 };
 
@@ -163,12 +164,9 @@ public:
     // L1Cache::evaluate to process the REGISTERED current load/store cmd
     // slots. Returns true when the request was accepted; tests rely on this
     // bool.
-    // The trailing `port_beat_cost` on both is the request's bank-group
-    // packing carried from the coalescer (0 when
-    // SimConfig::l1_banked_line_port is off). The charge is
-    // resolve_port_beats(): the unconditional WARP_SIZE /
-    // line_port_beat_lanes beats as a floor, plus whatever the packing
-    // exceeds it by.
+    // The trailing `port_beat_cost` on both is the request's packing
+    // carried from the coalescer — see LoadCommand::port_beat_cost for the
+    // range and charge rule.
     bool process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                       const std::array<uint32_t, WARP_SIZE>& results,
                       uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,

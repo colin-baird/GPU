@@ -60,20 +60,21 @@ uint32_t write_buffer_depth_env_default() {
 }
 
 bool l1_banked_line_port_env_default() {
-    // The unconditional beat-serialized lane<->line charge is the
-    // architectural default (spec sec 5.3.1); set
-    // GPU_SIM_L1_BANKED_LINE_PORT to a non-empty value other than "0" to
-    // charge the experimental banked datapath model instead (4 banks, one
-    // bank served per cycle) for A/B comparison.
+    // The banked quarter-bank lane<->line port is the architectural default
+    // (spec sec 5.3.1); set GPU_SIM_L1_BANKED_LINE_PORT to "0" to charge the
+    // unconditional whole-line port instead -- the regression anchor and the
+    // A/B baseline. Any other non-empty value (1, true, ...) is the default,
+    // enabled.
     const char* value = std::getenv("GPU_SIM_L1_BANKED_LINE_PORT");
-    if (value == nullptr || value[0] == '\0') return false;
+    if (value == nullptr || value[0] == '\0') return true;
     return std::strcmp(value, "0") != 0;
 }
 
 std::string l1_bank_map_env_default() {
     // Environment seed for SimConfig::l1_bank_map. Unset or unrecognized =>
-    // "quarter" (contiguous 32-byte quarters); "interleaved" selects the
-    // word-interleaved mapping.
+    // "quarter" (contiguous 32-byte quarter banks, the architectural
+    // mapping); "interleaved" selects the word-interleaved mapping retained
+    // for A/B comparison.
     const char* value = std::getenv("GPU_SIM_L1_BANK_MAP");
     if (value != nullptr && std::strcmp(value, "interleaved") == 0) {
         return "interleaved";
@@ -100,14 +101,15 @@ uint32_t num_ldst_units_env_default() {
 
 std::string l1_bank_packing_env_default() {
     // Environment seed for SimConfig::l1_bank_packing. Unset or
-    // unrecognized => "dynamic" (arbitrarily elected 8-lane single-bank
-    // beat groups); "phased" selects the fixed-lane-phase scheme with
-    // per-phase bank serialization.
+    // unrecognized => "phased" (the architectural fixed-lane-phase walk with
+    // per-quarter serialization); "dynamic" selects the arbitrarily elected
+    // 8-lane single-quarter beat groups -- a repacking-hardware upper bound
+    // retained for A/B comparison.
     const char* value = std::getenv("GPU_SIM_L1_BANK_PACKING");
-    if (value != nullptr && std::strcmp(value, "phased") == 0) {
-        return "phased";
+    if (value != nullptr && std::strcmp(value, "dynamic") == 0) {
+        return "dynamic";
     }
-    return "dynamic";
+    return "phased";
 }
 
 void SimConfig::validate() const {
@@ -171,10 +173,12 @@ void SimConfig::validate() const {
             l1_bank_packing + "\")");
     }
     if (l1_banked_line_port && line_port_beat_lanes != 8) {
-        // The banked datapath is definitionally an 8-lane single-bank port
-        // (kL1BankPortLanes); pinning the beat width also makes the fixed
-        // 4-beat fill equal WARP_SIZE / line_port_beat_lanes, so the fill
-        // charge is exactly the existing per-operation constant.
+        // The banked datapath is definitionally an 8-lane single-quarter
+        // port (kL1BankPortLanes); pinning the beat width also makes the
+        // fixed 4-beat fill equal WARP_SIZE / line_port_beat_lanes, so the
+        // fill charge is exactly the per-operation constant. A config that
+        // wants another beat width -- the degenerate one-beat anchor above
+        // especially -- must set l1_banked_line_port = false.
         throw std::invalid_argument(
             "l1_banked_line_port requires line_port_beat_lanes == 8");
     }

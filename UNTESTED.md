@@ -15,13 +15,6 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
-### Banked L1 lane↔line charge experiment (`l1_banked_line_port`): one enumerated claim without targeted coverage
-- **Date:** 2026-08-09
-- **Commit:** (this change)
-- **What changed:** The experimental banked lane↔line charge (project-plans/abundant-enchanting-rocket.md): commands carry a `port_beat_cost` packing computed by the coalescer (`l1_bank_group_beat_count`), and the cache charges `max(WARP_SIZE / line_port_beat_lanes, cost)` at the five cost-carrying grant sites — the unconditional whole-warp crossing is the floor, so banking only ever adds beats; fills stay fixed whole-line. Phase A shipped targeted tests for the packing classifier, config validation/env seeds, floored-charge occupancy, the fill/fragmented-secondary asymmetry, end-to-end mapping discrimination through the coalescer, and once-per-accept unconditional counters.
-- **Why untested (what remains):** One of the plan's enumerated timing claims lacks a direct test, deferred with the rest of the adoption-phase test-author dispatch (the knob is default-off and measurement-only until the user's adopt/reject call): **FILL > secondary drain > cmd priority under mixed beat counts** (enforced by unchanged `evaluate()` ordering; covered today only at uniform beat counts).
-- **Test priority:** medium (rises to high on adoption — the full test-author dispatch takes the plan's enumerated claims as input)
-
 ### RTL LSU front end (`lsu_agen`, `lsu_addr_fifo`, `lsu_coalescer`, `lsu_gather_file`) and the composed `lsu_cluster`: L0 + smoke, exploration window OPEN — P24 / P25 / P26 all CLOSED at 150 MHz standalone, P27 resources CLOSED
 - **Date:** 2026-08-09
 - **Commit:** (this change)

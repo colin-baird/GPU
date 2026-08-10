@@ -4,12 +4,14 @@
 //
 // Every operation that crosses the lane/line boundary -- load-hit extraction,
 // fill extraction, secondary-chain drain, and the store-side line compose --
-// occupies one shared beat-serialized network for
-// `WARP_SIZE / line_port_beat_lanes` consecutive cycles, unconditionally, and
-// its architectural effect (the gather-buffer write, the write-buffer push)
-// lands on the final beat. Most cases below run the network at 8 lanes per
-// beat (four beats per operation); the cases that are explicitly about the
-// one-beat default say so.
+// occupies one shared beat-serialized network. At the architectural banked
+// quarter port the charge is the phased walk's beat count (floor 4, spec
+// §5.3); at the unbanked anchor it is `WARP_SIZE / line_port_beat_lanes`
+// consecutive cycles, unconditionally. Either way the operation's
+// architectural effect (the gather-buffer write, the write-buffer push) lands
+// on the final beat. Most cases below run the network at 8 lanes per beat
+// with the unbanked charge (four beats per operation); the cases about the
+// one-beat (32-lane) anchor or a carried banked packing say so.
 //
 // These are timing tests: the functional model pre-populates every value the
 // cache moves, so an assertion on "the right data eventually arrived" would
@@ -30,6 +32,7 @@
 #include "ldst_dispatch_helpers.h"
 #include "rv32_encode.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -51,9 +54,10 @@ constexpr uint32_t NUM_WARPS = 4;
 constexpr uint32_t MEM_LATENCY = 6;
 constexpr uint32_t FULL_MASK = 0xFFFFFFFFu;
 
-// The narrow (experimental) network: 8 lanes per beat, four beats per
-// operation. WIDE_LANES is the WARP_SIZE default -- one beat per operation,
-// where the beat sequencer never holds a grant back.
+// The architectural network width: 8 lanes per beat, four beats per
+// operation at the unbanked floor. WIDE_LANES is the degenerate one-beat
+// (WARP_SIZE-lane) regression anchor -- one beat per operation, where the
+// beat sequencer never holds a grant back.
 constexpr uint32_t NARROW_LANES = 8;
 constexpr uint32_t NARROW_BEATS = WARP_SIZE / NARROW_LANES;
 constexpr uint32_t WIDE_LANES = WARP_SIZE;
@@ -146,8 +150,8 @@ struct PortFixture {
     }
 
     // `port_beat_cost` follows the command contract: 0 charges the
-    // unconditional default; nonzero is a banked bank-group packing charged
-    // verbatim.
+    // unconditional floor; nonzero is a banked packing, charged as
+    // max(floor, packing) at the grant (L1Cache::resolve_port_beats).
     void stage_load(uint32_t line, uint32_t warp, uint32_t lane_mask,
                     const std::array<uint32_t, WARP_SIZE>& values,
                     uint8_t port_beat_cost = 0) {
@@ -734,6 +738,11 @@ TEST_CASE("Cache line port: fill extraction and secondary store drain each pay a
 // A single-requester test would pass against any arbitration order, so the
 // scenario forces all three to be simultaneously eligible on the regrant
 // cycle and asserts the two losers' wait counters advance on that same cycle.
+// Distinct from the mixed-beat-count contention cases further down: here the
+// contended regrant is created by a fill EXTRACTION releasing the network
+// (one secondary, uniform charges), there by a long secondary DRAIN (a
+// two-secondary chain, per-contender charges). The two release points
+// exercise different grant sites and both must hold the order.
 TEST_CASE("Cache line port: contended regrant goes FILL > secondary drain > cmd",
           "[cache][line_port]") {
     PortFixture f;
@@ -1215,6 +1224,14 @@ LinePortArmResult run_line_port_arm(uint32_t beat_lanes, const std::string& trac
     config.instruction_buffer_depth = 2;
     config.external_memory_latency_cycles = 10;
     config.line_port_beat_lanes = beat_lanes;
+    // The banked port is definitionally an 8-lane single-quarter datapath —
+    // SimConfig::validate() rejects it at any other beat width — so the
+    // degenerate one-beat anchor is only defined against the unconditional
+    // whole-line port. Leaving the banked default in place at 32 lanes/beat
+    // would stage packings of up to 16 beats onto a network whose floor is
+    // one beat, and the anchor's "PORT_BUSY is unreachable" premise would be
+    // measuring a configuration the machine cannot be built in.
+    config.l1_banked_line_port = (beat_lanes == 8);
     config.kernel_args[0] = 0x1000;
 
     FunctionalModel model(config);
@@ -1553,4 +1570,257 @@ TEST_CASE("Coalescer stages the phased fixed-lane-order cost when configured",
 
     REQUIRE(occupancy_after_accept(L1BankPacking::DYNAMIC) == 4);
     REQUIRE(occupancy_after_accept(L1BankPacking::PHASED) == 7);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Regrant priority under MIXED beat counts (banked + phased charge).
+// ─────────────────────────────────────────────────────────────────────────────
+// §5.3.1 *Port model* names one order — FILL > secondary drain > HIT — and
+// applies it "at each regrant". Under the banked charge the three contenders
+// need not cost the same: a fill is always the fixed whole-line crossing,
+// while a drain and a command each carry their own captured packing (the
+// phased classifier produces costs in [4, 16]). The order is a fixed priority,
+// so it must be insensitive to those counts and to how long each contender has
+// been waiting. The cases below force all three to be eligible on one regrant
+// cycle and pin who wins that grant and the two after it.
+
+namespace {
+
+// Cycle indices, into the observation log, of the events one contention run
+// produces. `log.size()` is the not-found sentinel.
+struct MixedPriorityRun {
+    std::vector<CycleObservation> log;
+    // All indices are overwritten with the `log.size()` sentinel before the
+    // scan; SIZE_MAX here so a partially-built run can never alias index 0.
+    size_t head_drain = SIZE_MAX;   // the long drain that holds the network
+    size_t fill = SIZE_MAX;         // the contending fill, for a different line
+    size_t tail_drain = SIZE_MAX;   // the second secondary of the same chain
+    size_t cmd = SIZE_MAX;          // the waiting store hit
+    size_t first_wait_fill = SIZE_MAX;
+    size_t first_wait_drain = SIZE_MAX;
+    size_t first_wait_cmd = SIZE_MAX;
+    // The one cycle the probe command was not presented (the line-B primary's
+    // staging slot); the unbroken-wait assertions rest on it preceding
+    // first_wait_fill.
+    size_t fill_primary_accept = SIZE_MAX;
+};
+
+// Builds a three-way contention behind one long lane<->line operation, then
+// logs every cycle boundary from the chain primary's fill onward.
+//
+// Line A carries a load chain: a primary (warp 0) and two load secondaries
+// whose packings are captured at allocation as `head_drain_cost` (warp 1) and
+// `tail_drain_cost` (warp 2). The head secondary's drain is the long
+// operation. While it holds the network: a primary miss on line B (warp 3,
+// staged packing `fill_primary_cost`) returns and its fill is deferred, the
+// tail secondary becomes the chain head and is deferred, and a store hit to
+// the resident line C carrying `cmd_cost` is re-staged every cycle and
+// refused. All three are therefore simultaneously eligible on the regrant the
+// long drain releases, and they arrive in the reverse of the spec's priority
+// order.
+MixedPriorityRun run_mixed_priority(uint8_t head_drain_cost,
+                                    uint8_t tail_drain_cost,
+                                    uint8_t fill_primary_cost,
+                                    uint8_t cmd_cost) {
+    PortFixture f;   // 8 lanes per beat -> a 4-beat unconditional floor
+    f.install_line(LINE_C, /*warp=*/3);   // resident probe line for the command
+
+    const std::array<uint8_t, 3> chain_costs = {
+        static_cast<uint8_t>(NARROW_BEATS), head_drain_cost, tail_drain_cost};
+    for (uint32_t i = 0; i < 3; ++i) {
+        f.evaluate_phase();
+        f.gather_file.claim(i, static_cast<uint8_t>(i + 1), 0, 0, 0);
+        f.stage_load(LINE_A, i, FULL_MASK, make_values(100 * (i + 1)), chain_costs[i]);
+        f.commit_phase();
+        f.evaluate_phase();
+        REQUIRE(f.cache.next_cmd_ready());
+        f.commit_phase();
+    }
+    REQUIRE(f.cache.secondary_mshr_count() == 2);
+
+    // Nothing staged until the primary's fill installs, so the probe command
+    // cannot perturb the setup.
+    uint32_t guard = 0;
+    while (!f.cache.current_last_fill_event().valid && guard++ < 64) {
+        f.tick();
+    }
+    REQUIRE(f.cache.current_last_fill_event().valid);
+    REQUIRE(f.cache.current_last_fill_event().line_addr == LINE_A);
+
+    MixedPriorityRun run;
+    run.log.push_back(f.observe());   // index 0: the primary's own fill cycle
+
+    bool head_drain_seen = false;
+    bool fill_primary_staged = false;
+    size_t fill_primary_accept = 0;   // never 0: index 0 predates any staging
+    for (uint32_t step = 0; step < 8 * WARP_SIZE; ++step) {
+        f.evaluate_phase();
+        if (head_drain_seen && !fill_primary_staged) {
+            // A miss crosses no lane/line boundary at accept time, so it is
+            // admitted while the head drain owns the network; its response
+            // then returns inside that drain's occupancy. This is the one
+            // cycle the probe command is not presented.
+            REQUIRE_FALSE(f.gather_file.buffer(3).busy);
+            f.gather_file.claim(3, /*dest_reg=*/4, 0, 0, 0);
+            f.stage_load(LINE_B, 3, FULL_MASK, make_values(900), fill_primary_cost);
+            fill_primary_staged = true;
+            fill_primary_accept = run.log.size() + 1;   // processed next cycle
+        } else {
+            f.stage_store(LINE_C, /*warp=*/0, cmd_cost);
+        }
+        f.commit_phase();
+        run.log.push_back(f.observe());
+        if (!head_drain_seen && f.cache.current_last_drain_event().valid) {
+            head_drain_seen = true;
+        }
+    }
+
+    const size_t none = run.log.size();
+    run.head_drain = none;
+    run.fill = none;
+    run.tail_drain = none;
+    run.cmd = none;
+    run.first_wait_fill = none;
+    run.first_wait_drain = none;
+    run.first_wait_cmd = none;
+    for (size_t i = 1; i < run.log.size(); ++i) {
+        const auto& cur = run.log[i];
+        const auto& prev = run.log[i - 1];
+        if (run.head_drain == none && cur.drain_event && cur.drain_warp == 1u) {
+            run.head_drain = i;
+        }
+        if (run.fill == none && cur.fill_event && cur.fill_line == LINE_B) {
+            run.fill = i;
+        }
+        if (run.tail_drain == none && cur.drain_event && cur.drain_warp == 2u) {
+            run.tail_drain = i;
+        }
+        if (run.cmd == none && cur.cmd_ready && i != fill_primary_accept) {
+            run.cmd = i;
+        }
+        if (run.first_wait_fill == none && cur.wait_fill > prev.wait_fill) {
+            run.first_wait_fill = i;
+        }
+        if (run.first_wait_drain == none && cur.wait_drain > prev.wait_drain) {
+            run.first_wait_drain = i;
+        }
+        if (run.first_wait_cmd == none && cur.wait_cmd > prev.wait_cmd) {
+            run.first_wait_cmd = i;
+        }
+    }
+    run.fill_primary_accept = fill_primary_accept;
+    return run;
+}
+
+} // namespace
+
+// The contended regrant resolves FILL > secondary drain > cmd whatever the
+// three contenders were charged. Each arm re-runs the same contention with a
+// different assignment of beat counts, including the arm where the command is
+// the cheapest requester and the fill the most expensive primary. A port that
+// broke ties by beat count -- shortest-job-first, or longest-held-first --
+// would reorder at least one arm; a port that resolved the order once and
+// queued the losers would reorder all of them, since the contenders arrive in
+// the exact reverse of the priority order.
+TEST_CASE("Cache line port: contended regrant holds FILL > secondary drain > cmd under mixed beat counts",
+          "[cache][line_port][banked]") {
+    struct Arm {
+        uint8_t head_drain;
+        uint8_t tail_drain;
+        uint8_t fill_primary;
+        uint8_t cmd;
+    };
+    // Every arm keeps a long head drain -- the operation whose release creates
+    // the contended regrant -- and varies what the three contenders carry. All
+    // costs are in the phased classifier's [4, 16] range.
+    const std::array<Arm, 3> arms = {{
+        {16, 5, 4, 6},     // command dearer than the fill, cheaper than the head
+        {16, 5, 16, 16},   // command the dearest contender, fill primary likewise
+        {16, 16, 8, 4},    // command the cheapest, sitting at the floor
+    }};
+
+    for (const Arm& arm : arms) {
+        INFO("head_drain=" << static_cast<int>(arm.head_drain)
+             << " tail_drain=" << static_cast<int>(arm.tail_drain)
+             << " fill_primary=" << static_cast<int>(arm.fill_primary)
+             << " cmd=" << static_cast<int>(arm.cmd));
+        const auto run = run_mixed_priority(arm.head_drain, arm.tail_drain,
+                                            arm.fill_primary, arm.cmd);
+        const size_t none = run.log.size();
+        REQUIRE(run.head_drain < none);
+        REQUIRE(run.fill < none);
+        REQUIRE(run.tail_drain < none);
+        REQUIRE(run.cmd < none);
+
+        // The head secondary's drain held the network for its own captured
+        // packing, and the fill took the very first regrant after it.
+        REQUIRE(run.fill == run.head_drain + arm.head_drain);
+        // The fill was genuinely held off first -- it never preempts an
+        // operation already in flight, whatever its own charge.
+        REQUIRE(run.log[run.fill].wait_fill > 0);
+        // On the cycle it wins, both lower-priority requesters are eligible
+        // and both register one more cycle of network-busy waiting instead of
+        // making progress.
+        REQUIRE(run.log[run.fill].wait_drain == run.log[run.fill - 1].wait_drain + 1);
+        REQUIRE(run.log[run.fill].wait_cmd == run.log[run.fill - 1].wait_cmd + 1);
+        REQUIRE_FALSE(run.log[run.fill].cmd_ready);
+        REQUIRE_FALSE(run.log[run.fill].drain_event);
+        REQUIRE(run.log[run.fill].secondary_drains == 1);   // only the head so far
+
+        // Back-to-back regrant: a fill installs the whole line, so it charges
+        // the fixed whole-line crossing whatever its primary's packing was --
+        // and the drain, not the command that has been refused far longer,
+        // takes the network the moment it frees.
+        REQUIRE(run.tail_drain == run.fill + NARROW_BEATS);
+        REQUIRE(run.log[run.tail_drain].secondary_drains == 2);
+        REQUIRE_FALSE(run.log[run.tail_drain].cmd_ready);
+        REQUIRE(run.log[run.tail_drain].wait_cmd ==
+                run.log[run.tail_drain - 1].wait_cmd + 1);
+
+        // The command goes last, once the tail drain's own captured packing
+        // retires.
+        const uint32_t tail_beats =
+            std::max<uint32_t>(NARROW_BEATS, arm.tail_drain);
+        REQUIRE(run.cmd == run.tail_drain + tail_beats);
+    }
+}
+
+// The priority is a decision taken at each regrant, not a queue ordered by
+// arrival. In this run the contenders become eligible in the exact reverse of
+// the order they are served: the command is being refused before the tail
+// secondary becomes drainable, and both precede the fill's response by many
+// cycles. A port that granted its longest-waiting requester -- or that latched
+// the order at the moment the first requester began waiting -- would hand the
+// regrant to the command.
+TEST_CASE("Cache line port: regrant priority is re-decided at each grant, not queued by arrival",
+          "[cache][line_port][banked]") {
+    const auto run = run_mixed_priority(/*head_drain_cost=*/16, /*tail_drain_cost=*/5,
+                                        /*fill_primary_cost=*/7, /*cmd_cost=*/9);
+    const size_t none = run.log.size();
+    REQUIRE(run.first_wait_cmd < none);
+    REQUIRE(run.first_wait_drain < none);
+    REQUIRE(run.first_wait_fill < none);
+    REQUIRE(run.fill < none);
+    REQUIRE(run.tail_drain < none);
+    REQUIRE(run.cmd < none);
+
+    // Arrival order: drain first, command second, fill last.
+    REQUIRE(run.first_wait_drain < run.first_wait_cmd);
+    REQUIRE(run.first_wait_cmd < run.first_wait_fill);
+    // Premise of the unbroken-wait loop below: the one cycle the probe was
+    // not presented (the line-B primary's staging slot) precedes the fill's
+    // first refusal, so every cycle in the window had the command eligible.
+    REQUIRE(run.fill_primary_accept < run.first_wait_fill);
+
+    // Service order: the exact reverse of arrival for the command, and the
+    // late-arriving fill ahead of both.
+    REQUIRE(run.fill < run.tail_drain);
+    REQUIRE(run.tail_drain < run.cmd);
+
+    // The command's wait ran unbroken across the fill's whole arrival and
+    // grant, so it was continuously eligible and simply lost every decision --
+    // it did not lapse and re-enter behind the fill.
+    for (size_t i = run.first_wait_fill; i <= run.fill; ++i) {
+        REQUIRE(run.log[i].wait_cmd == run.log[i - 1].wait_cmd + 1);
+    }
 }
