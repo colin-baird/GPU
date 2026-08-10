@@ -9,13 +9,13 @@
 // queue in the L1 is a sibling unit; what lives here is the SEQUENCING and the
 // narrow steering between them:
 //
-//   l1_tag_array   residency          (lookup N -> verdict N+2, install)
-//   l1_pin_file    the chain pin      (two query ports, same N+2 schedule)
+//   l1_tag_array   residency          (lookup C -> verdict C+2, install)
+//   l1_pin_file    the chain pin      (two query ports, same C+2 schedule)
 //   l1_mshr        the miss file      (allocate / release / entry read /
 //                                      drain candidate / fill receipt / the
 //                                      external read-request slot)
 //   l1_data_array  the lane<->line port and the line data (GATHER / SCATTER /
-//                                      FILL, one command port, BEATS cycles)
+//                                      FILL, one command port, N beats)
 //   l1_fill_skid   the fill beats in flight
 //   lsu_mem_cluster the external-memory transport (read slot, write slot +
 //                                      WRITE_BUFFER_FULL, response metadata,
@@ -106,7 +106,7 @@
 // contract requires, and there is no path by which its contents are
 // reconsidered, re-arbitrated or replayed.
 //
-// The attempt's outcome cannot be known at N — the tag verdict is at N+2 and
+// The attempt's outcome cannot be known at C — the tag verdict is at C+2 and
 // the port grant later still — so the outcome travels back as a REGISTERED
 // forward response, `cmd_done_q` / `cmd_retry_q` / `cmd_reason_q`. A `retry`
 // means the producer must re-present the same command; there are exactly two
@@ -144,22 +144,24 @@
 // ---------------------------------------------------------------------
 // THE LOOKUP PIPELINE, AND WHY ONE COMMAND IS IN FLIGHT
 //
-// Writing N for the cycle the client slot is presented and accepted:
+// Writing C for the cycle the client slot is presented and accepted (N is
+// reserved throughout this file for §5.3's phased beat count — the lane<->line
+// port's occupancy, which is a property of the lanes and not of the schedule):
 //
-//   N     LOOKUP. `tg_cmd_*` and the pin file's MISS query are presented, both
+//   C     LOOKUP. `tg_cmd_*` and the pin file's MISS query are presented, both
 //         from the slot. `busy_q` sets.
-//   N+1   (in flight — the tag array is comparing.)
-//   N+2   VERDICT. `tg_lu_*` and `lu_pinned_q` publish together, by
+//   C+1   (in flight — the tag array is comparing.)
+//   C+2   VERDICT. `tg_lu_*` and `lu_pinned_q` publish together, by
 //         construction: `l1_pin_file`'s query ports were built to land on
 //         `l1_tag_array`'s schedule precisely so the LINE_PINNED conjunction
 //         ("valid AND different tag AND pinned") meets on ONE cycle. The
 //         disposition — and the store fork — are computed here and REGISTERED
 //         into the act rank.
-//   N+3.. ACT. The disposition drives one of: an MSHR allocate (which retires
+//   C+3.. ACT. The disposition drives one of: an MSHR allocate (which retires
 //         the attempt on the spot), a bounce, or a request for the ARRAY
 //         COMMAND RANK. Re-evaluated every cycle until its resource is won.
-//   N+4.. PRESENTATION. A rank loaded at N+3 stands on the array's pins at
-//         N+4 and is granted there if the array accepts; a refused
+//   C+4.. PRESENTATION. A rank loaded at C+3 stands on the array's pins at
+//         C+4 and is granted there if the array accepts; a refused
 //         presentation holds and re-presents.
 //
 // ONE COMMAND AT A TIME. `cmd_stall = busy_q || tg_cmd_stall`, so the next
@@ -201,7 +203,8 @@
 //             is still far ahead of any competing fill's decision (the FSM
 //             installs one line at a time).
 //   F_INSTALL The array writes the four quarters at G+3..G+6 = B+8..B+11 and
-//             publishes its completion pulse at G+BEATS+3 = B+12. `erd_req` is
+//             publishes its completion pulse at G+BEATS+3 = B+12 — the install
+//             is a fixed four beats (identity presence), so these are exact. `erd_req` is
 //             re-presented EVERY cycle here, which is what keeps `erd_meta_q`
 //             live for the drain replay without ever copying 1,299 bits into
 //             this module.
@@ -211,7 +214,7 @@
 //             is never gatherable. The primary's GATHER replay wins the rank
 //             on this same cycle and is granted at B+13 — ONE CYCLE INSIDE the
 //             array's any-writer window rather than exactly on its edge, since
-//             that window opens at writer-G+BEATS+3 = B+12. The rank's cycle
+//             that window opens at the INSTALL's G+BEATS+3 = B+12. The rank's cycle
 //             therefore lands entirely inside existing slack here: the
 //             install-before-drain ordering gains a cycle of margin rather
 //             than losing one.
@@ -235,10 +238,10 @@
 // OWN DRAIN, because its metadata is what the drain replays with. The metadata
 // is consumed by the array AT THE GRANT (the operand record is latched there),
 // so the release is presented one cycle after the grant rather than after the
-// seven-cycle beat run. That is a controller-owned choice with a measurable
+// whole beat run. That is a controller-owned choice with a measurable
 // consequence, so it is stated rather than buried: it makes a chain drain at
-// ONE MEMBER PER BEATS CYCLES, matching the timing model's cadence, where
-// releasing at completion would cost five extra cycles per member.
+// ONE MEMBER PER ITS OWN N CYCLES, matching the timing model's cadence, where
+// releasing at completion would cost a further N+1 cycles per member.
 //
 // It is safe because a GATHER's array read happens at its grant edge and a
 // SCATTER's writes are serialized behind it by the port itself — nothing a
@@ -284,7 +287,7 @@
 // A write-through record is assembled from the ARRAY'S COMPOSE TAP and from
 // nowhere else — no second port operation, no read-back of the line the store
 // just composed. The tap publishes one {line data, byte enables} pair per
-// SCATTER beat at G+4..G+BEATS+3, and this module OR-merges them in place into
+// SCATTER beat at G+4..G+N+3, and this module OR-merges them in place into
 // the transport's registered write slot: `wr_req_data_q` / `wr_req_be_q` ARE
 // the accumulator, so the record exists exactly once in the whole design.
 // `WRITE_BUFFER_FULL` is the transport's combinational `wr_req_stall`, read
@@ -303,7 +306,7 @@
 // write-record path is busy — nothing accumulating and nothing awaiting the
 // transport. The alternative is a second record buffer, which would let the tap
 // runs of two stores overlap; with one buffer the sustained store cadence is
-// BEATS+6 cycles rather than the port's BEATS (the array command rank's cycle
+// N+6 cycles rather than the port's N (the array command rank's cycle
 // sits inside that figure). It is a registered divergence with a named remedy,
 // taken because one record buffer is the simple hardware and the bus drains a
 // masked line burst every LINE_BEATS+1 cycles anyway.
@@ -341,67 +344,81 @@
 // nothing is ever loaded into the rank and then abandoned.
 //
 // ---------------------------------------------------------------------
-// THE SIX TIMELINES (BEATS = 4; N = the client slot's presentation cycle,
-// B = the cycle a fetched line's LAST beat is accepted on the bus). These are
-// the numbers every downstream consumer keys off — they are stated ONCE, here.
+// THE SIX TIMELINES. Three symbols: C = the client slot's presentation cycle,
+// B = the cycle a fetched line's LAST beat is accepted on the bus, and N =
+// THE OPERATION'S PHASED BEAT COUNT at the lane<->line port (§5.3:
+// N = SUM_p max(1, quarters phase p touches), N in [4, 16], floor 4). N is a
+// property of THAT operation's lanes, so a constant below that carries an N is
+// EXACT whenever each of the operation's phases stays inside one quarter — the
+// unit-stride and sparse cases, and every case any measured workload produces —
+// and grows beat for beat with the quarter spread otherwise. THE FILL/INSTALL
+// CONSTANTS ARE ALWAYS EXACT: a fill's presence is the identity, so its run is
+// always exactly BEATS = 4 beats. These are the numbers every downstream
+// consumer keys off — they are stated ONCE, here.
 //
-//   1. LOAD HIT              lookup N, verdict N+2, rank load N+3, array grant
-//                            N+4, WRITEBACK PRESENTED N+11.
-//   2. LOAD MISS (primary)   accepted N+3 (the allocate), read request stands
-//                            N+4. Install: rank load B+4, GRANT B+5, array
+//   1. LOAD HIT              lookup C, verdict C+2, rank load C+3, array grant
+//                            C+4, WRITEBACK PRESENTED C+N+7 (C+11 at the floor).
+//   2. LOAD MISS (primary)   accepted C+3 (the allocate), read request stands
+//                            C+4. Install: rank load B+4, GRANT B+5, array
 //                            writes B+8..B+11, INSTALL COMPLETE B+12 (the tag
-//                            installs here), primary GATHER rank-loaded B+12
-//                            and granted B+13, LANES WRITTEN B+20.
-//   3. LOAD MISS (secondary) accepted N+3; drained at its chain turn, granted
-//                            exactly 4 cycles after its predecessor's grant
-//                            (B+17 for the first behind a primary granted at
-//                            B+13), LANES WRITTEN grant+7 = B+24.
-//   4. STORE HIT             rank load N+3, grant N+4, array updated by N+10,
-//                            taps N+8..N+11, WRITE RECORD STAGED N+12.
+//                            installs here — all four exact, the install being
+//                            a fixed four beats), primary GATHER rank-loaded
+//                            B+12 and granted B+13, LANES WRITTEN B+N+16
+//                            (B+20 at the floor).
+//   3. LOAD MISS (secondary) accepted C+3; drained at its chain turn, granted
+//                            exactly its PREDECESSOR's N cycles after that
+//                            predecessor's grant (B+17 for the first behind a
+//                            primary granted at B+13 whose walk was the floor),
+//                            LANES WRITTEN grant+N+3.
+//   4. STORE HIT             rank load C+3, grant C+4, array updated by
+//                            C+N+6, taps C+8..C+N+7, WRITE RECORD STAGED
+//                            C+N+8 (C+10 / C+8..C+11 / C+12 at the floor).
 //   5. WRITTEN-AROUND STORE  identical to 4, with the array write suppressed:
 //                            the tap is the store's whole effect.
-//   6. CHAINED STORE MISS    accepted N+3 (the secondary allocation); drained
-//                            as a SCATTER at its chain turn — granted 4 cycles
-//                            after its predecessor's grant, array updated by
-//                            grant+6, record staged grant+8, entry released
-//                            grant+1.
+//   6. CHAINED STORE MISS    accepted C+3 (the secondary allocation); drained
+//                            as a SCATTER at its chain turn — granted its
+//                            predecessor's N cycles after that predecessor's
+//                            grant, array updated by grant+N+2, record staged
+//                            grant+N+4, entry released grant+1.
 //
-// Sustained rates: one client command per 6 cycles when it consumes the port
-// (per 5 when it only allocates), one store per BEATS+6 = 10 cycles, one chain
-// member per BEATS = 4 cycles, one fill install per line.
+// Sustained rates: one client command per 6 cycles when it consumes the port at
+// the floor (per 5 when it only allocates), one store per N+6 cycles, one chain
+// member per ITS OWN N cycles, one fill install per line.
 //
 // ---------------------------------------------------------------------
 // REGISTERED DIVERGENCES vs THE TIMING MODEL (the standing small-divergence
 // policy — every one is stated, none absorbed)
 //
-//   D-A  LOAD HIT LATENCY. N -> N+11, where the model applies at N+BEATS =
-//        N+4. Four cycles are control: the tag array's registered verdict (2),
+//   D-A  LOAD HIT LATENCY. C -> C+N+7, where the model applies at C+N. Four
+//        cycles are control: the tag array's registered verdict (2),
 //        this module's registered disposition (1) and the ARRAY COMMAND RANK
-//        (1). Three more are `l1_data_array`'s own registered +3.
+//        (1). Three more are `l1_data_array`'s own registered +3. THE
+//        DIVERGENCE IS THE SEVEN, NOT THE N: the walk itself is the model's.
 //   D-B  CLIENT CADENCE. One command per 6 cycles for a port-consuming command
-//        (the model consumes one per cycle; the port's own ceiling is
-//        BEATS = 4). The attempt is retired at the array GRANT rather than at
+//        at the beat floor (the model consumes one per cycle; the port's own
+//        ceiling is N). The attempt is retired at the array GRANT rather than at
 //        the rank's load, because a bounce is still possible after the load
 //        and only the client slot can be re-presented. Remedy if it matters: a
 //        second client slot upstream, so a lookup can start while the previous
 //        presentation waits.
-//   D-C  MISS ACCEPTANCE. A miss resolves at N+3 (the allocate) and the read
-//        request stands at N+4, against the model's same-tick allocate. The
+//   D-C  MISS ACCEPTANCE. A miss resolves at C+3 (the allocate) and the read
+//        request stands at C+4, against the model's same-tick allocate. The
 //        rank does not lengthen this path — an allocate never enters it. The
 //        miss->fetch path itself carries no divergence past that point:
 //        `l1_mshr` issues the request off its own allocate.
-//   D-D  STORE CADENCE. One store per BEATS+6 = 10 cycles (the single write
-//        record path above, plus the rank's cycle), against the model's BEATS.
+//   D-D  STORE CADENCE. One store per N+6 cycles (the single write
+//        record path above, plus the rank's cycle), against the model's N.
 //   D-E  FILL DELIVERY. Install granted B+5, install complete B+12, primary
-//        GATHER granted B+13, lanes written B+20 — the install-then-replay
+//        GATHER granted B+13, lanes written B+N+16 — the install-then-replay
 //        shape `l1_data_array`'s entry registered, here with its exact
-//        constants. The model delivers the line in the fill's own port
+//        constants (the install's own four are exact; the replay's N is the
+//        primary's lanes). The model delivers the line in the fill's own port
 //        operation.
-//   D-F  CHAIN DRAIN. Unchanged at one member per BEATS cycles: the rank adds
-//        a cycle of LATENCY to each drain, not a cycle of PERIOD, because the
-//        candidate's promotion (3 cycles behind a grant) and the port's regrant
-//        (4 cycles) still gate the successor, and the rank's load overlaps
-//        both.
+//   D-F  CHAIN DRAIN. Unchanged at one member per ITS OWN N cycles: the rank
+//        adds a cycle of LATENCY to each drain, not a cycle of PERIOD, because
+//        the candidate's promotion (3 cycles behind a grant) and the port's
+//        regrant (N cycles) still gate the successor, and the rank's load
+//        overlaps both.
 //   D-G  EVERY INSTALL PINS. §5.3.1's narrowed rule; the sim still pins only a
 //        CHAINED fill (`complete_fill`: `pinned = next_in_chain != INVALID`).
 //        The spec is the contract (rule 1) and the pin is load-bearing for
@@ -700,6 +717,12 @@ module lsu_l1 #(
     if (BAD_LINE_BYTES != 0) begin : g_line_bytes_guard
         lsu_l1_line_geometry_must_agree_with_the_line_byte_count u_static_assert ();
     end
+    // BEATS here is the INSTALL's run length and nothing else: a fill's walk is
+    // the identity presence pattern, so it is always exactly BEATS beats and
+    // must pop exactly one line of transport beats. A gather's or scatter's
+    // occupancy N is set by its lanes' quarter spread (§5.3) and is not
+    // constrained here — nothing in this module counts a client operation's
+    // beats, which is why the phased walk needed no controller change.
     if (BAD_FILL_RUN != 0) begin : g_fill_run_guard
         lsu_l1_install_beat_run_must_equal_the_transport_line_beats u_static_assert ();
     end
@@ -766,7 +789,7 @@ module lsu_l1 #(
     assign pin_lu_q_set   = cmd_set;
     assign cmd_stall      = busy_q || tg_cmd_stall;
 
-    // ---- the verdict cycle (N+2) --------------------------------------------
+    // ---- the verdict cycle (C+2) --------------------------------------------
     // The LINE_PINNED conjunction meets here: `tg_lu_line_valid_q` and
     // `tg_lu_hit_q` from the tag array, `pin_lu_pinned_q` from the ledger, both
     // published for the same presentation cycle by construction. The store
@@ -780,7 +803,7 @@ module lsu_l1 #(
 
     // The two verdicts are ANDed rather than one being taken on trust: they
     // are aligned BY CONSTRUCTION (`l1_pin_file`'s ports were built on
-    // `l1_tag_array`'s N+2 schedule), and the conjunction is what makes a
+    // `l1_tag_array`'s C+2 schedule), and the conjunction is what makes a
     // misalignment park the attempt instead of resolving it against a pin bit
     // that belongs to another cycle.
     assign verdict_now  = busy_q && tg_lu_valid_q && pin_lu_valid_q;
@@ -894,9 +917,11 @@ module lsu_l1 #(
 
     // THE SAME-ROW FILL INTERLOCK. A fill that is installing into this
     // command's set will replace the line the command's verdict described, and
-    // the array's turnaround rule releases a same-row reader on exactly the
-    // install's completion cycle — so without this term a HIT could be granted
-    // the moment the eviction lands and extract the wrong line. The attempt
+    // the array's turnaround rule releases a same-row reader the cycle AFTER
+    // the writer's final compose write — which for an install, whose run is a
+    // fixed four beats, is exactly its completion cycle — so without this term
+    // a HIT could be granted the moment the eviction lands and extract the
+    // wrong line. The attempt
     // waits here and is then bounced by `stale_q`, which the same install sets
     // one cycle later: the two terms are contiguous, so no cycle is uncovered.
     // Compose-only scatters are blocked too, though they write nothing, because

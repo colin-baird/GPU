@@ -78,7 +78,7 @@ cluster TB constants verified + one scattered smoke); UNTESTED window entries
 Test-Yield Log rows. Consolidation review over the full diff before the commit.
 **Gate:** L0 incl. unbanked/one_beat/wide_beat; all TBs both x modes.
 
-**Phase 4 — fit rounds (tier 2, async).** New rounds of **P18 / P23 / P27**
+**Phase 4 — fit rounds (tier 2, async).** New rounds of **P18 / P22 / P23 / P27** (P22 because `lsu_l1`'s tap termination changed in Phase 2)
 (pre-registrations updated before submit; hard equalities m10k 32/40/85, mlab 188,
 dsp 0; P18 slack ≥ −2.0 stays the live gate; ALM is the measurement). SYNTH-PENDING
 entries at submit. **On harvest: user checkpoint on the ALM verdict** (accept / iterate

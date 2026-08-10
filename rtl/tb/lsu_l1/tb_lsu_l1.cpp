@@ -66,9 +66,23 @@
 // verdict, and a drain's candidate. The fill flow therefore carries TWO of its
 // cycles end to end where the load hit carries one: the fill chains two array
 // operations, the install and the replay.
+//
+// THE ARRAY'S OCCUPANCY IS PER OPERATION. `l1_data_array` charges the §5.3
+// fixed phased walk's beat count N = SUM_p max(1, quarters phase p touches),
+// which is a property of the command's own byte offsets and lane mask, so the
+// array stub below derives N from `ar_off_q`/`ar_mask_q` exactly as the real
+// sibling does (the shared mirror in tb/l1_common/l1_phased_walk.h) rather
+// than assuming a count. Every CLIENT COMMAND this file builds carries PACKED
+// IDENTITY OFFSETS — lane l names word l, so each phase's eight consecutive
+// words are one whole quarter — which puts the array at the floor, N == BEATS,
+// and is what keeps every constant below exact. One case deliberately spreads
+// its offsets over two quarters per phase to pin the tap run and the record
+// launch at N == 8, and it derives its expectations from N rather than from
+// the constants.
 #include "catch.hpp"
 
 #include "Vlsu_l1.h"
+#include "l1_phased_walk.h"
 #include "verilated.h"
 
 #include <array>
@@ -84,7 +98,9 @@ namespace {
 // read back from the DUT: LANES 32, BEAT_LANES 8, LINES 256, LINE_WORDS 32,
 // WORD_W 32, ADDR_W 32, LINE_BYTES 128, NUM_MSHRS 4, LINE_BEATS 4.
 // ---------------------------------------------------------------------------
+constexpr int kLanes = 32;
 constexpr int kBeats = 4;              // LANES / BEAT_LANES
+constexpr int kBeatLanes = kLanes / kBeats;
 constexpr int kLines = 256;
 constexpr int kNumMshrs = 4;
 constexpr int kLineBeats = 4;
@@ -127,11 +143,15 @@ constexpr uint8_t kRsnStale = 2;
 // shows up in the constants rather than silently in the harness.
 // GROUP 1 — THE SIBLINGS' OWN SCHEDULES. These belong to the stubbed units, so
 // a change to the CONTROLLER does not move them.
+// The array's four are written at the FLOOR, N == BEATS, which is where every
+// client command in this file puts it (packed identity offsets). The stub
+// applies the same shapes at the operation's own N, so a scenario that spreads
+// its offsets is held to N + 3 / N + 2 instead.
 constexpr int kVerdictLat = 2;                 // tag / pin: presented N -> N+2
-constexpr int kArrResult = kBeats + 3;         // out_valid_q at G+BEATS+3
+constexpr int kArrResult = kBeats + 3;         // out_valid_q at G+N+3
 constexpr int kTapFirst = 4;                   // first SCATTER tap at G+4
-constexpr int kTapLast = kBeats + 3;           // last SCATTER tap at G+BEATS+3
-constexpr int kRegrant = kBeats;               // cmd_stall drops at G+BEATS
+constexpr int kTapLast = kBeats + 3;           // last SCATTER tap at G+N+3
+constexpr int kRegrant = kBeats;               // cmd_stall drops at G+N
 constexpr int kWriteEnd = kBeats + 2;          // a writer's last array write
 constexpr int kMshrRespLat = 1;                // allocate / entry read -> N+1
 constexpr int kMshrFreeLat = 1;                // a release at N frees from N+1
@@ -256,6 +276,30 @@ struct Cmd {
     uint32_t tag_field() const { return (line >> kSetW) & kTagMask; }
 };
 
+// Packs `off[lane]` (a byte offset within the line) into the flat 7-bit-per-
+// lane port convention the DUT forwards to the array untouched.
+void pack_offsets(std::array<uint32_t, kOffWords>& words,
+                  const std::array<uint32_t, kLanes>& off) {
+    words.fill(0u);
+    constexpr uint32_t kMask = (1u << kBoffW) - 1u;
+    for (int l = 0; l < kLanes; l++) {
+        const uint32_t v = off[static_cast<size_t>(l)] & kMask;
+        const int lo = l * kBoffW;
+        const int word = lo / 32;
+        const int shift = lo % 32;
+        words[static_cast<size_t>(word)] |= v << shift;
+        if (shift + kBoffW > 32) {
+            words[static_cast<size_t>(word + 1)] |= v >> (32 - shift);
+        }
+    }
+}
+
+// PACKED IDENTITY OFFSETS: lane l names word l of the line. Each phase's eight
+// consecutive words are exactly one 32-byte quarter, so the array's phased
+// walk costs its floor — N == BEATS — for every command this builder makes,
+// which is what keeps the timeline equalities in GROUP 1 above exact. A
+// pseudo-random offset field would spread most phases over several quarters
+// and give each command an occupancy of its own.
 Cmd make_cmd(uint32_t line, bool is_store, uint32_t seed) {
     Cmd c;
     c.is_store = is_store;
@@ -263,15 +307,36 @@ Cmd make_cmd(uint32_t line, bool is_store, uint32_t seed) {
     c.size = static_cast<uint8_t>(2u);
     c.sgn = (seed & 1u) != 0u;
     c.mask = 0x0F0F0F0Fu ^ (seed * 0x9E3779B9u);
-    for (int w = 0; w < kOffWords; w++) {
-        c.off[static_cast<size_t>(w)] =
-            seed * 2654435761u + static_cast<uint32_t>(w) * 0x85EBCA6Bu + 3u;
+    std::array<uint32_t, kLanes> off{};
+    for (int l = 0; l < kLanes; l++) {
+        off[static_cast<size_t>(l)] = static_cast<uint32_t>(l) * 4u;
     }
+    pack_offsets(c.off, off);
     for (int w = 0; w < kDataWords; w++) {
         c.data[static_cast<size_t>(w)] =
             seed * 0xC2B2AE35u + static_cast<uint32_t>(w) * 0x27D4EB2Fu + 7u;
     }
     c.tag = static_cast<uint16_t>(0x4000u | (seed & 0x3FFFu));
+    return c;
+}
+
+// A SPREAD command: every phase's eight lanes straddle TWO quarters, so the
+// array's walk costs 2 * BEATS = 8 beats instead of the floor's 4, and all 32
+// words stay distinct so a word-sized store carries no §5.2 collision. The
+// controller must be shape-agnostic across the difference — its record is
+// delimited by `ar_tap_last_q` and by nothing else — so this is the stimulus
+// that separates "consumes the tap run" from "counts to BEATS".
+Cmd make_spread_cmd(uint32_t line, bool is_store, uint32_t seed) {
+    Cmd c = make_cmd(line, is_store, seed);
+    c.mask = 0xFFFFFFFFu;
+    std::array<uint32_t, kLanes> off{};
+    for (int l = 0; l < kLanes; l++) {
+        const int quarter = ((l / 4) % 2) + 2 * ((l / 8) % 2);
+        const int within = (l % 4) + 4 * ((l / 16) % 2);
+        off[static_cast<size_t>(l)] =
+            static_cast<uint32_t>(quarter * 8 + within) * 4u;
+    }
+    pack_offsets(c.off, off);
     return c;
 }
 
@@ -594,12 +659,20 @@ public:
 // result / tap schedule.
 //
 // From the sibling header: `cmd_stall` is the busy term (a grant at G refuses
-// G+1 .. G+BEATS-1 and drops at G+BEATS) plus the write-turnaround term (while
-// a WRITER — SCATTER or FILL — occupies its select / FABRIC-A / compose stages,
-// G+1 .. G+BEATS+2, a GATHER to that writer's row is refused). `out_valid_q`
-// pulses at G+BEATS+3 for all three operations; a SCATTER's compose tap pulses
-// at G+4 .. G+BEATS+3, with `tap_last` coincident with the last of them; a FILL
-// pops one skid beat per compose cycle, at G+3 .. G+BEATS+2.
+// G+1 .. G+N-1 and drops at G+N) plus the write-turnaround term (while a
+// WRITER — SCATTER or FILL — occupies its select / FABRIC-A / compose stages,
+// G+1 .. G+N+2, a GATHER to that writer's row is refused). `out_valid_q`
+// pulses at G+N+3 for all three operations; a SCATTER's compose tap pulses at
+// G+4 .. G+N+3, with `tap_last` coincident with the last of them; a FILL pops
+// one skid beat per compose cycle, at G+3 .. G+N+2.
+//
+// N IS DERIVED, NOT ASSUMED. It is the §5.3 phased walk's beat count over the
+// command's OWN offsets and lane mask (identity presence for a FILL, which is
+// therefore always BEATS beats) — the same mirror the array's own testbench
+// uses. That is what lets this file hold a spread-offset store to its longer
+// tap run while every identity-offset command keeps the floor's constants,
+// and it is what makes the stub model the CONTROLLER'S contract with the real
+// sibling rather than one shape of it.
 // ---------------------------------------------------------------------------
 class ArrayStub {
 public:
@@ -607,10 +680,32 @@ public:
         int64_t grant = 0;
         uint8_t op = 0;
         uint32_t row = 0;
+        int n = kBeats;
     };
 
     std::vector<Op> live;
+    // Every grant this stub has ever taken, so a scenario can ask what walk
+    // length the operation granted on cycle C ran at long after it retired.
+    std::vector<Op> history;
     int64_t last_grant = -1000;
+    int last_n = kBeats;
+
+    // The walk length of the command presented on the array's pins.
+    static int beats_of(const uint32_t* off_words, uint32_t mask, uint8_t op) {
+        const std::array<uint32_t, kLanes> off =
+            l1walk::unpack_offsets(off_words);
+        return l1walk::phased_beats(off, mask, kBeatLanes, true,
+                                    op == kOpFill);
+    }
+
+    // The walk length of the operation granted on `grant`, or 0 if this stub
+    // never granted one there.
+    int beats_at(int64_t grant) const {
+        for (const Op& o : history) {
+            if (o.grant == grant) return o.n;
+        }
+        return 0;
+    }
 
     // Registered outputs for the current cycle.
     bool out_valid = false;
@@ -620,11 +715,12 @@ public:
     LineData tap_data{};
     LineBe tap_be{};
 
-    // A per-beat tap pattern: beat b owns the line words w with w % BEATS == b,
-    // so the four beats OR-merge into a fully populated record and a dropped
-    // beat leaves a hole a byte-enable compare finds.
-    static uint32_t tap_word(int64_t grant, int beat, int w) {
-        if ((w % kBeats) != beat) {
+    // A per-beat tap pattern: beat b of an N-beat run owns the line words w
+    // with w % N == b, so the run's beats OR-merge into a fully populated
+    // record whatever N is, and a dropped beat leaves a hole a byte-enable
+    // compare finds.
+    static uint32_t tap_word(int64_t grant, int n, int beat, int w) {
+        if ((w % n) != beat) {
             return 0u;
         }
         return static_cast<uint32_t>(
@@ -632,20 +728,20 @@ public:
                    (static_cast<uint64_t>(w) * 0x9E3779B9ull) ^ 0xA5A5A5A5ull) |
                1u;
     }
-    static uint32_t tap_be_word(int beat, int i) {
+    static uint32_t tap_be_word(int n, int beat, int i) {
         uint32_t v = 0;
         for (int k = 0; k < 8; k++) {
             const int w = i * 8 + k;
-            if ((w % kBeats) == beat) {
+            if ((w % n) == beat) {
                 v |= 0xFu << (k * 4);
             }
         }
         return v;
     }
-    static LineData expect_data(int64_t grant) {
+    static LineData expect_data(int64_t grant, int n) {
         LineData d{};
         for (int w = 0; w < kLineDataWords; w++) {
-            d[static_cast<size_t>(w)] = tap_word(grant, w % kBeats, w);
+            d[static_cast<size_t>(w)] = tap_word(grant, n, w % n, w);
         }
         return d;
     }
@@ -659,7 +755,7 @@ public:
 
     bool cmd_stall(int64_t cycle, uint8_t op, uint32_t row) const {
         const int64_t d = cycle - last_grant;
-        if (d >= 1 && d <= kRegrant - 1) {
+        if (d >= 1 && d <= last_n - 1) {
             return true;
         }
         if (op == kOpGather) {
@@ -668,7 +764,7 @@ public:
                     continue;
                 }
                 const int64_t k = cycle - o.grant;
-                if (k >= 1 && k <= kWriteEnd && o.row == row) {
+                if (k >= 1 && k <= o.n + 2 && o.row == row) {
                     return true;
                 }
             }
@@ -684,17 +780,19 @@ public:
                 continue;
             }
             const int64_t k = cycle - o.grant;
-            if (k >= 3 && k <= kWriteEnd) {
+            if (k >= 3 && k <= o.n + 2) {
                 return true;
             }
         }
         return false;
     }
 
-    void edge(int64_t cycle, bool grant, uint8_t op, uint32_t row) {
+    void edge(int64_t cycle, bool grant, uint8_t op, uint32_t row, int n) {
         if (grant) {
-            live.push_back(Op{cycle, op, row});
+            live.push_back(Op{cycle, op, row, n});
+            history.push_back(Op{cycle, op, row, n});
             last_grant = cycle;
+            last_n = n;
         }
         const int64_t next = cycle + 1;
         out_valid = false;
@@ -704,25 +802,26 @@ public:
         tap_be.fill(0);
         for (const Op& o : live) {
             const int64_t k = next - o.grant;
-            if (k == kArrResult) {
+            if (k == o.n + 3) {
                 out_valid = true;
                 out_op = o.op;
             }
-            if (o.op == kOpScatter && k >= kTapFirst && k <= kTapLast) {
+            if (o.op == kOpScatter && k >= kTapFirst && k <= o.n + 3) {
                 tap_valid = true;
-                tap_last = (k == kTapLast);
+                tap_last = (k == o.n + 3);
                 const int beat = static_cast<int>(k - kTapFirst);
                 for (int w = 0; w < kLineDataWords; w++) {
-                    tap_data[static_cast<size_t>(w)] = tap_word(o.grant, beat, w);
+                    tap_data[static_cast<size_t>(w)] =
+                        tap_word(o.grant, o.n, beat, w);
                 }
                 for (int i = 0; i < kLineBeWords; i++) {
-                    tap_be[static_cast<size_t>(i)] = tap_be_word(beat, i);
+                    tap_be[static_cast<size_t>(i)] = tap_be_word(o.n, beat, i);
                 }
             }
         }
         std::vector<Op> keep;
         for (const Op& o : live) {
-            if (next - o.grant <= kArrResult) {
+            if (next - o.grant <= o.n + 3) {
                 keep.push_back(o);
             }
         }
@@ -947,6 +1046,10 @@ public:
         const bool grant = granted();
         const uint8_t grant_op = dut.ar_op_q;
         const uint32_t grant_row = dut.ar_row_q;
+        // The array charges the walk its OWN command wires describe, so the
+        // stub reads them off the pins the same cycle the grant is taken.
+        const int grant_n =
+            ArrayStub::beats_of(&dut.ar_off_q[0], dut.ar_mask_q, grant_op);
 
         const bool pop = dut.mem_rd_resp_pop != 0;
         const bool skid_pop = array.fill_pops(cycle);
@@ -975,7 +1078,7 @@ public:
                   erd_idx, beat, beat_id, beat_idx);
         skid.edge(beat, static_cast<uint8_t>(beat_id),
                   static_cast<uint8_t>(beat_idx), skid_pop);
-        array.edge(cycle - 1, grant, grant_op, grant_row);
+        array.edge(cycle - 1, grant, grant_op, grant_row, grant_n);
         resp.edge(pop);
 
         drive_stub_outputs();
@@ -1031,9 +1134,16 @@ void check_replay_operands(Unit& u, const Cmd& c, const std::string& label) {
     L1C_CHECK(pay_ok, label << ": ar_payload mismatch");
 }
 
+// The record must be the byte-enable-qualified merge of the WHOLE tap run,
+// however many beats that run was: the controller carries no beat count of its
+// own and delimits the record with `ar_tap_last_q` alone.
 void check_write_record(Unit& u, int64_t grant, uint32_t line,
                         const std::string& label) {
-    const LineData want_d = ArrayStub::expect_data(grant);
+    const int n = u.array.beats_at(grant);
+    L1C_CHECK(n > 0,
+              label << ": no array grant was taken on cycle " << grant
+                    << ", so there is no tap run to compare the record to");
+    const LineData want_d = ArrayStub::expect_data(grant, n);
     const LineBe want_b = ArrayStub::expect_be();
     bool d_ok = true;
     for (int w = 0; w < kLineDataWords; w++) {
@@ -1041,14 +1151,14 @@ void check_write_record(Unit& u, int64_t grant, uint32_t line,
                (u.dut.mem_wr_req_data_q[w] == want_d[static_cast<size_t>(w)]);
     }
     L1C_CHECK(d_ok, label << ": the write record's data is not the OR of the "
-                             "four compose taps");
+                          << n << " compose taps");
     bool b_ok = true;
     for (int w = 0; w < kLineBeWords; w++) {
         b_ok =
             b_ok && (u.dut.mem_wr_req_be_q[w] == want_b[static_cast<size_t>(w)]);
     }
     L1C_CHECK(b_ok, label << ": the write record's byte enables are not the OR "
-                             "of the four compose taps");
+                             "of the " << n << " compose taps");
     L1C_CHECK(u.dut.mem_wr_req_addr_q == (line << kBoffW),
               label << ": mem_wr_req_addr_q was " << u.dut.mem_wr_req_addr_q
                     << ", want " << (line << kBoffW));
@@ -1499,6 +1609,111 @@ TEST_CASE("lsu_l1: a store hit's record is valid at G+8 and the next store "
               "the second store granted at " << g2
                                              << ", want G+kStoreCadence = "
                                              << (g1 + kStoreCadence));
+}
+
+// ===========================================================================
+// (a)+(b) STORE HIT AT N = 8: the record follows the TAP RUN, not a count
+// ===========================================================================
+TEST_CASE("lsu_l1: an eight-beat store's record launches on the run's own "
+          "tap_last, four cycles later than a floor store's",
+          "[lsu_l1][rtl]") {
+    Unit u;
+    const Cmd s = make_spread_cmd(0x05300u, true, 53u);
+    u.tag.seed_resident(s.line);
+
+    // The store's offsets put two quarters in every phase, so the array walks
+    // eight beats: its taps run G+4 .. G+11 with `tap_last` on the last of
+    // them, and the record — one cycle behind the run's end — goes valid at
+    // G+12. THE CONSTANTS OF THE FLOOR ARE WRONG HERE BY EXACTLY FOUR CYCLES,
+    // which is the point: a controller that had kept a tap counter of its own,
+    // or that launched on a fixed offset from the grant, would publish the
+    // record at G+8 with half the run's bytes missing.
+    const int64_t kN = 2;
+    const int expect_n = 2 * kBeats;
+    const int64_t kRecordValid = expect_n + kTapFirst;   // one past the last tap
+
+    int64_t grant_cycle = -1;
+    int64_t rec_cycle = -1;
+    int taps_seen = 0;
+    int last_markers = 0;
+    int64_t last_marker_cycle = -1;
+
+    for (int64_t k = 0; k < kN + 30; k++) {
+        const int64_t rel = k - kN;
+        if (rel >= 0 && rel <= kActLat) {
+            u.drive_cmd(s);
+        } else {
+            u.clear_cmd();
+        }
+        u.settle();
+
+        if (u.granted() && u.dut.ar_op_q == kOpScatter && grant_cycle < 0) {
+            grant_cycle = k;
+            L1C_CHECK(u.dut.ar_compose_only_q == 0,
+                      "a resident store presented a compose-only SCATTER"
+                          << at(k));
+            L1C_CHECK(u.array.beats_of(&u.dut.ar_off_q[0], u.dut.ar_mask_q,
+                                       u.dut.ar_op_q) == expect_n,
+                      "the spread store's command walks "
+                          << u.array.beats_of(&u.dut.ar_off_q[0],
+                                              u.dut.ar_mask_q, u.dut.ar_op_q)
+                          << " beats, not the " << expect_n
+                          << " its layout was built for" << at(k));
+        }
+        // The tap run as the CONTROLLER sees it: every beat of it, with the
+        // end marker on exactly one cycle and that cycle the run's last.
+        if (u.dut.ar_tap_valid_q != 0) {
+            taps_seen++;
+            L1C_CHECK(grant_cycle >= 0 && k >= grant_cycle + kTapFirst &&
+                          k <= grant_cycle + expect_n + 3,
+                      "a tap beat arrived outside the run's G+4 .. G+N+3 window"
+                          << at(k));
+        }
+        if (u.dut.ar_tap_last_q != 0) {
+            last_markers++;
+            last_marker_cycle = k;
+            L1C_CHECK(u.dut.ar_tap_valid_q != 0,
+                      "ar_tap_last arrived without a tap beat" << at(k));
+        }
+        // NEGATIVE SPACE: the record cannot go valid until the run has ended,
+        // and the floor's G+8 is inside that window here.
+        if (grant_cycle >= 0 && k > grant_cycle && k < grant_cycle + kRecordValid) {
+            L1C_CHECK(u.dut.mem_wr_req_valid_q == 0,
+                      "the write record went valid before the tap run ended"
+                          << at(k));
+        }
+        if (u.dut.mem_wr_req_valid_q != 0 && rec_cycle < 0) {
+            rec_cycle = k;
+            check_write_record(u, grant_cycle, s.line,
+                               "the eight-beat store's record");
+        }
+        u.commit();
+    }
+
+    L1C_CHECK(grant_cycle == kN + kLoadHitGrant,
+              "the spread store granted at " << grant_cycle
+                                             << ", want N+kLoadHitGrant");
+    L1C_CHECK(taps_seen == expect_n,
+              "the controller saw " << taps_seen << " tap beats, not the run's "
+                                    << expect_n);
+    L1C_CHECK(last_markers == 1,
+              "ar_tap_last was asserted on " << last_markers
+                                             << " cycles, not exactly one");
+    L1C_CHECK(last_marker_cycle == grant_cycle + expect_n + 3,
+              "the run's end marker landed at " << last_marker_cycle
+                                                << ", want G+N+3 = "
+                                                << (grant_cycle + expect_n + 3));
+    L1C_CHECK(rec_cycle == last_marker_cycle + 1,
+              "the write record went valid at " << rec_cycle
+                                                << ", want the cycle after the "
+                                                   "run's last tap, "
+                                                << (last_marker_cycle + 1));
+    L1C_CHECK(rec_cycle == grant_cycle + kRecordValid,
+              "the write record went valid at " << rec_cycle << ", want G+"
+                                                << kRecordValid);
+    L1C_CHECK(rec_cycle != grant_cycle + kStoreRecordValid,
+              "the eight-beat store's record landed on the FLOOR's schedule, "
+              "so the controller is not following the tap run at all");
 }
 
 // ===========================================================================

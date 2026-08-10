@@ -710,6 +710,54 @@ Cmd store(uint32_t line, int size, uint32_t mask, uint32_t payload_seed,
     return c;
 }
 
+// ---------------------------------------------------------------------------
+// A QUARTER-CROSSING layout. `aligned_off` above gives lane l word l, so each
+// group of eight lanes covers eight consecutive words — one whole 32-byte
+// quarter of the line — and the data array's fixed phased walk (spec §5.3)
+// runs at its four-beat floor. This layout instead steps the quarter on every
+// lane, `word = (l % 4) * 8 + l / 4`, so every group of eight reaches ALL FOUR
+// quarters and the walk runs at its sixteen-beat ceiling: a store's bytes
+// leave through sixteen compose taps instead of four, and a load's lanes are
+// gathered a quarter at a time with each group's eight lanes spread over four
+// beats.
+//
+// All 32 words are distinct, so a store under this layout is byte-disjoint at
+// every access size and §5.2 leaves nothing undefined — every byte of the
+// burst and of the read-back is compared exactly.
+// ---------------------------------------------------------------------------
+uint8_t crossing_off(int lane, int size) {
+    const int word = (lane % 4) * 8 + lane / 4;
+    const int within = size == 2 ? 0 : (size == 1 ? ((lane & 1) << 1)
+                                                  : (lane & 3));
+    return static_cast<uint8_t>((word * 4 + within) & (kLineBytes - 1));
+}
+
+Cmd crossing_load(uint32_t line, int size, bool sgn, uint32_t mask,
+                  const char* what) {
+    Cmd c;
+    c.is_store = false;
+    c.line = line;
+    c.size = size;
+    c.sgn = sgn;
+    c.mask = mask;
+    c.what = what;
+    for (int l = 0; l < kLanes; l++) {
+        c.off[static_cast<size_t>(l)] = crossing_off(l, size);
+    }
+    return c;
+}
+
+Cmd crossing_store(uint32_t line, int size, uint32_t mask,
+                   uint32_t payload_seed, const char* what) {
+    Cmd c = crossing_load(line, size, false, mask, what);
+    c.is_store = true;
+    for (int l = 0; l < kLanes; l++) {
+        c.data[static_cast<size_t>(l)] =
+            payload_seed ^ (0x0101'0101u * static_cast<uint32_t>(l + 1));
+    }
+    return c;
+}
+
 // A store whose lanes 16..31 name the SAME bytes as lanes 0..15, and always
 // from a DIFFERENT beat, since a beat carries `line_port_beat_lanes` = 8 lanes.
 // It is the §5.2 same-byte collision at its widest — 64 of the line's 128 bytes
@@ -930,6 +978,81 @@ TEST_CASE("L1Cluster: a store hit lands in the line and writes through",
     L1_CHECK(b.memory_matches(),
              "the physical memory and the architectural reference diverged on a "
              "DEFINED byte after a disagreeing collision");
+}
+
+// ===========================================================================
+// (d2) A store and a load whose PHASES SPAN QUARTERS
+// ===========================================================================
+TEST_CASE("L1Cluster: a store and a load whose phases span all four quarters "
+          "move exactly the right bytes",
+          "[rtl][l1_cluster]") {
+    Bench b(0xA11'000Du);
+    const uint32_t line = kBaseLine + 0x63;
+
+    // END-TO-END PROOF THAT THE NARROWED LANE<->LINE DATAPATH ROUTES. Every
+    // other command this bench builds keeps a phase inside one quarter, so its
+    // stores compose one whole quarter per beat and its loads gather one whole
+    // quarter per beat — the shape a quarter-wide port handles without ever
+    // having to place a beat's bytes anywhere but where the phase already sat.
+    // Here every phase reaches all four quarters, so the store's eight lanes
+    // per phase are merged FOUR bytes-in-a-quarter at a time and enabled into
+    // four different quarters of the line, and the load's eight lanes per
+    // phase are extracted from four different quarter slices into four
+    // different subsets of the result rank. A compose whose byte enables were
+    // placed by the PHASE rather than by the served quarter, or a gather whose
+    // quarter select did not follow the walk, corrupts bytes here and nowhere
+    // else in this bench.
+    b.push(load(line, 2, false, 0xFFFF'FFFFu, "the priming miss"));
+    b.settle("the priming miss");
+    const int reads_before = b.reads();
+
+    // The store: 32 distinct words, so the burst's byte enables must name the
+    // whole line and its data must be exactly what the lanes carried. Both are
+    // compared byte for byte inside match_write().
+    b.push(crossing_store(line, 2, 0xFFFF'FFFFu, 0x0C40'0000u,
+                          "the quarter-crossing word store"));
+    // Read it back BOTH ways: through the same crossing layout, and through
+    // the packed layout, so a byte that landed in the wrong quarter is caught
+    // whichever way the gather reaches it.
+    b.push(crossing_load(line, 2, false, 0xFFFF'FFFFu,
+                         "the quarter-crossing read-back"));
+    b.push(load(line, 2, false, 0xFFFF'FFFFu, "the packed read-back"));
+    b.settle("the quarter-crossing store");
+
+    L1_CHECK(b.writes_of(line) == 1,
+             "the quarter-crossing store produced " << b.writes_of(line)
+             << " write bursts for its line, not one");
+    L1_CHECK(b.reads() == reads_before,
+             "the quarter-crossing store or its read-backs fetched the line "
+             << (b.reads() - reads_before) << " times");
+
+    // SUB-WORD under the same layout: each served lane names one byte inside
+    // the quarter its beat serves, so the enable placement is exercised at
+    // byte granularity as well as at quarter granularity, and the 96 bytes no
+    // lane names must survive.
+    b.push(crossing_store(line, 0, 0xFFFF'FFFFu, 0x0B10'0000u,
+                          "the quarter-crossing byte store"));
+    b.push(crossing_load(line, 0, true, 0xFFFF'FFFFu,
+                         "the signed byte read-back"));
+    b.push(load(line, 2, false, 0xFFFF'FFFFu, "the word read-back after it"));
+    b.settle("the quarter-crossing byte store");
+
+    // A PARTIAL MASK on the crossing layout: some phases then reach fewer than
+    // four quarters and one may reach none at all, so the walk's length varies
+    // phase by phase inside a single operation — and the bytes the inactive
+    // lanes name must be untouched.
+    b.push(crossing_store(line, 2, 0x000F'0F0Fu, 0x0A50'0000u,
+                          "the masked quarter-crossing store"));
+    b.push(load(line, 2, false, 0xFFFF'FFFFu, "the masked read-back"));
+    b.settle("the masked quarter-crossing store");
+
+    L1_CHECK(b.undef_bytes_ == 0u,
+             "the quarter-crossing layout produced " << b.undef_bytes_
+             << " undefined bytes, so it was not byte-disjoint and its data "
+             "comparisons were masked");
+    L1_CHECK(b.memory_matches(),
+             "the physical memory and the architectural reference diverged "
+             "after stores whose phases spanned quarters");
 }
 
 // ===========================================================================

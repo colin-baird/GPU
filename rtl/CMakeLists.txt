@@ -97,12 +97,20 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME lsu_mem_cluster TOP lsu_mem_cluster FLIST lsu_mem_cluster.f)
     add_rtl_unit(NAME l1_bank_array TOP l1_bank_array FLIST l1_bank_array.f)
     add_rtl_unit(NAME l1_data_array TOP l1_data_array FLIST l1_data_array.f)
-    # The one-beat degenerate form (BEAT_LANES = LANES) is the sim's regression
+    # The one-beat degenerate form (BEAT_LANES = LANES) is a sim regression
     # anchor config and takes a different elaboration path -- a single-entry
-    # beat one-hot and a zero-width replication in its increment constant -- so
-    # it must stay lint-clean on its own.
+    # phase one-hot and zero-width replications in its one-hot constants -- so
+    # it must stay lint-clean on its own. It cannot satisfy the banked walk's
+    # quarter-shape guard, so it is an unconditional-port shape by construction.
     add_rtl_unit(NAME l1_data_array_one_beat TOP l1_data_array
-                 FLIST l1_data_array.f VFLAGS -GBEAT_LANES=32)
+                 FLIST l1_data_array.f VFLAGS -GBEAT_LANES=32 -GBANKED=0)
+    # The unconditional whole-line port at the DEFAULT geometry: the sim's
+    # `l1_banked_line_port = false` anchor and the A/B baseline the banked walk
+    # is measured against. It folds the presence matrix to the identity and
+    # widens both datapath cones back to the whole line, so it is a distinct
+    # elaboration path from every other variant here.
+    add_rtl_unit(NAME l1_data_array_unbanked TOP l1_data_array
+                 FLIST l1_data_array.f VFLAGS -GBANKED=0)
     add_rtl_unit(NAME l1_tag_array TOP l1_tag_array FLIST l1_tag_array.f)
     add_rtl_unit(NAME l1_mshr TOP l1_mshr FLIST l1_mshr.f)
     # A wider file takes a different elaboration path -- a 3-bit index, a
@@ -1332,28 +1340,50 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         # (gather / store / beat-sourced fill) against a self-contained C++
         # reference model that carries its own copy of the array (never the
         # DUT), plus the timing shape the module header states explicitly
-        # (grant, BEATS + 3 latency, one-operation-per-BEATS throughput with
+        # (grant, N + 3 latency, one-operation-per-its-own-N throughput with
         # the regrant at the penultimate FABRIC-A beat, busy refusal, the
         # three-cycle writer -> same-row-reader turnaround with writer -> writer
         # handoffs bubble-free in either direction, and
         # the per-operation state that must ride the beat pipeline for the
         # overlapping regrant to be correct), plus the compose tap on every
-        # scatter beat and the compose-only variant whose tap fires while the
-        # array does not change. The adversarial
+        # scatter beat -- its enables confined to the beat's served quarter,
+        # an empty phase's beat tapping with none of them set, and its run
+        # delimited by tap_last rather than by a count -- and the
+        # compose-only variant whose tap fires while the
+        # array does not change. Named walk cases cover the four-beat floor
+        # (single-lane and packed alike), a seven-beat mixed operation, the
+        # sixteen-beat ceiling, mixed-length back-to-back regrants, and a
+        # same-row turnaround behind an eight-beat writer. The adversarial
         # ladder -- SVA, mutation gates, lockstep against the sim's line-port
         # model -- is authored once the unit's shape settles. Both X modes
         # (rule 5): the storage wrapper's power-up `initial` block is what makes
         # them agree.
-        # Two DUT shapes x two X modes: the shipped BEAT_LANES = 8 build and
-        # the degenerate one-beat BEAT_LANES = LANES build (the sim's
-        # regression anchor config), the one configuration where the SELECT
-        # stage's store-pending term is load-bearing (sole guard on the
-        # store's first post-grant cycle) — lint alone cannot exercise it.
+        # Three DUT shapes x two X modes, one TB source driving all of them
+        # off a walk enumerator that mirrors §5.3's fixed phased walk:
+        #   - the shipped BEAT_LANES = 8 BANKED build, where an operation's
+        #     occupancy N = SUM_p max(1, quarters phase p touches) is a
+        #     property of its own lanes and every schedule pin is a derivation
+        #     off it;
+        #   - the degenerate one-beat BEAT_LANES = LANES build (a sim
+        #     regression anchor config), the one configuration where the SELECT
+        #     stage's store-pending term is load-bearing (sole guard on the
+        #     store's first post-grant cycle) — lint alone cannot exercise it.
+        #     The one-beat shape cannot satisfy the banked walk's quarter-shape
+        #     guard, so it elaborates the unconditional port;
+        #   - the DEFAULT geometry at BANKED = 0, the unconditional
+        #     one-beat-per-phase port and the other sim regression anchor. It
+        #     is the SCHEDULE ANCHOR: every scenario in the file, the
+        #     randomized sweeps included, must run there at exactly N = BEATS,
+        #     so a walk that leaked into the unbanked datapath, or a schedule
+        #     pin that stopped being load-bearing, shows up as a hard failure
+        #     rather than as an unexercised path.
         rtl_read_filelist(L1_DATA_ARRAY_FILES l1_data_array.f)
         foreach(xmode IN ITEMS 0 unique)
             set(_tb tb_rtl_l1_data_array_x${xmode})
             add_executable(${_tb} tb/l1_data_array/tb_l1_data_array.cpp)
             target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/l1_common)
             verilate(${_tb}
                      SOURCES ${L1_DATA_ARRAY_FILES}
                      TOP_MODULE l1_data_array
@@ -1366,14 +1396,31 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             add_executable(${_tb_ob} tb/l1_data_array/tb_l1_data_array.cpp)
             target_link_libraries(${_tb_ob} PRIVATE catch_main)
             target_compile_definitions(${_tb_ob} PRIVATE L1_TB_ONE_BEAT=1)
+            target_include_directories(${_tb_ob} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/l1_common)
             verilate(${_tb_ob}
                      SOURCES ${L1_DATA_ARRAY_FILES}
                      TOP_MODULE l1_data_array
                      PREFIX Vl1_data_array_ob
-                     VERILATOR_ARGS -Wall -GBEAT_LANES=32
+                     VERILATOR_ARGS -Wall -GBEAT_LANES=32 -GBANKED=0
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_l1_data_array_one_beat_x${xmode}
                      COMMAND ${_tb_ob})
+
+            set(_tb_ub tb_rtl_l1_data_array_unbanked_x${xmode})
+            add_executable(${_tb_ub} tb/l1_data_array/tb_l1_data_array.cpp)
+            target_link_libraries(${_tb_ub} PRIVATE catch_main)
+            target_compile_definitions(${_tb_ub} PRIVATE L1_TB_UNBANKED=1)
+            target_include_directories(${_tb_ub} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/l1_common)
+            verilate(${_tb_ub}
+                     SOURCES ${L1_DATA_ARRAY_FILES}
+                     TOP_MODULE l1_data_array
+                     PREFIX Vl1_data_array_ub
+                     VERILATOR_ARGS -Wall -GBANKED=0
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_l1_data_array_unbanked_x${xmode}
+                     COMMAND ${_tb_ub})
         endforeach()
 
         # l1_tag_array: SMOKE coverage only (rtl/CLAUDE.md's settle-first
@@ -1528,6 +1575,8 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             set(_tb_l1c tb_rtl_lsu_l1_x${xmode})
             add_executable(${_tb_l1c} tb/lsu_l1/tb_lsu_l1.cpp)
             target_link_libraries(${_tb_l1c} PRIVATE catch_main)
+            target_include_directories(${_tb_l1c} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/l1_common)
             verilate(${_tb_l1c}
                      SOURCES ${LSU_L1_FILES}
                      TOP_MODULE lsu_l1

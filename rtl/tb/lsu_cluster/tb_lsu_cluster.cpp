@@ -144,6 +144,17 @@ constexpr int kReadDelay = 8;
 //
 // Everything past that is the cache's, already pinned in tb/lsu_l1/ and
 // tb/l1_cluster/, plus the gather file's +3 for the miss and hit numbers.
+//
+// THE CACHE'S SHARE IS AT THE DATA ARRAY'S FLOOR. `l1_data_array` charges the
+// §5.3 phased walk's N = SUM_p max(1, quarters phase p touches), so the numbers
+// below are only fixed for an access whose every phase stays inside one
+// 32-byte quarter. The four timed scenarios therefore use `addr_coalesced`
+// with rot = 0 — lane l owning word l, eight consecutive words per phase, one
+// whole quarter — which puts N at BEATS. Every OTHER scenario in this file is
+// a data-correctness check with no cycle equality, which is what lets them
+// rotate and scatter freely (a rot that is not a multiple of eight straddles
+// two quarters per phase and doubles the array's occupancy); none of them may
+// grow a pinned latency without stating its own N first.
 // ---------------------------------------------------------------------------
 constexpr int64_t kAcceptToFirstFetch = 21;   // cold load miss -> avl_read
 constexpr int64_t kAcceptToWbHit = 28;        // load hit -> wbr_valid_q

@@ -93,7 +93,13 @@ module l1_cluster #(
     // MSHR entries = the L1's share of the transport id space (§5.3.4).
     parameter int unsigned NUM_MSHRS    = lsu_pkg::NUM_MSHRS,
     // Opaque per-command tag (the gather-buffer / warp identity).
-    parameter int unsigned CLIENT_TAG_W = 16
+    parameter int unsigned CLIENT_TAG_W = 16,
+    // The lane<->line port's walk: 1 = §5.3's banked phased walk (the
+    // architecture), 0 = the unconditional whole-line port (the regression
+    // anchor). Passed straight to `l1_data_array`, which owns its legality
+    // guard; nothing else in the node depends on it, because the controller
+    // reads the walk's length off the array's own end markers.
+    parameter bit          BANKED       = 1
 ) (
     input  logic                                 clk,
     input  logic                                 rst_n,
@@ -503,7 +509,8 @@ module l1_cluster #(
         .LINES     (LINES),
         .LINE_WORDS(LINE_WORDS),
         .WORD_W    (WORD_W),
-        .TAG_W     (CLIENT_TAG_W)
+        .TAG_W     (CLIENT_TAG_W),
+        .BANKED    (BANKED)
     ) u_array (
         .clk               (clk),
         .rst_n             (rst_n),

@@ -7,8 +7,8 @@
 // so per rtl/CLAUDE.md § Test-authoring timing this is the mechanical smoke
 // gate rather than a directed L1 suite: a randomized sweep of the three
 // operations against a small, self-contained reference model, plus the timing
-// shape the module header states explicitly (grant, BEATS + 3 latency,
-// one-operation-per-BEATS throughput with the regrant at the PENULTIMATE
+// shape the module header states explicitly (grant, N + 3 latency,
+// one-operation-per-N throughput with the regrant at the PENULTIMATE
 // FABRIC-A beat, busy refusal, the three-cycle writer -> same-row-reader
 // turnaround, the compose tap's per-beat schedule, the fill skid's per-beat
 // pop, and the per-operation state that must ride the beat pipeline for the
@@ -18,10 +18,27 @@
 // The adversarial ladder — SVA, mutation gates, lockstep against the timing
 // model — is authored once the unit's shape settles.
 //
-// THE REFERENCE is written from the module header alone, never from observed
-// DUT behavior, and it carries its own copy of the array: 256 lines of 32
-// words, all zero at power up (the prim_ram_sdp_be wrapper's documented
-// power-up state).
+// N IS PER OPERATION, NOT A CONSTANT. The port's occupancy is the §5.3 fixed
+// phased walk's beat count — phases ascending, quarters ascending within a
+// phase, an empty or single-quarter phase costing its one beat, so
+// N = SUM_p max(1, quarters phase p touches) in [BEATS, 4*BEATS] — and a FILL
+// is always exactly BEATS beats on identity presence. Every schedule pin below
+// is therefore a derivation off THIS operation's walk, which the harness
+// enumerates from the command's own offsets and lane mask through the shared
+// mirror in tb/l1_common/l1_phased_walk.h. That enumerator is the reference
+// for three separate things at once: the operation's occupancy and latency,
+// which beat of the run carries which lanes (so a tap beat's expected byte
+// enables are exactly its served lanes' bytes and an empty phase's beat taps
+// with every enable clear), and which lanes each gather beat writes into the
+// result rank. A scenario whose stimulus keeps every phase inside one quarter
+// runs at the floor, N == BEATS, and its expectations are the same numbers the
+// unconditional port produces — which is what makes the unbanked build below a
+// regression anchor rather than a separate contract.
+//
+// THE REFERENCE is written from the module header and the spec alone, never
+// from observed DUT behavior, and it carries its own copy of the array: 256
+// lines of 32 words, all zero at power up (the prim_ram_sdp_be wrapper's
+// documented power-up state).
 //
 //   GATHER  rotates the addressed byte down to bit 0 (a logical right shift,
 //           zero-filling from the top) and size/sign extends it. It taps
@@ -62,20 +79,37 @@
 // unconstrained — two lanes reading one byte is not a conflict.
 #include "catch.hpp"
 
-// Two DUT builds share this file. The default is the shipped shape
-// (BEAT_LANES 8, BEATS 4); defining L1_TB_ONE_BEAT selects the degenerate
-// BEAT_LANES = LANES elaboration (the sim's regression anchor config), where
-// every scenario runs at BEATS = 1 — the one configuration in which the
-// SELECT-stage write-pending term is load-bearing (it is the sole guard on
-// the writer's first post-grant cycle, before the later stages' terms arm;
-// at BEATS >= 2 it is elaboration-gated out as redundant).
+// Three DUT builds share this file.
+//
+//   default            the shipped shape: BEAT_LANES 8, BEATS 4, BANKED 1 —
+//                      the §5.3 quarter walk, where N is a property of the
+//                      operation's own lanes.
+//   L1_TB_ONE_BEAT     the degenerate BEAT_LANES = LANES elaboration, where
+//                      every scenario runs at BEATS = 1 — the one
+//                      configuration in which the SELECT-stage write-pending
+//                      term is load-bearing (it is the sole guard on the
+//                      writer's first post-grant cycle, before the later
+//                      stages' terms arm; at BEATS >= 2 it is
+//                      elaboration-gated out as redundant). The one-beat shape
+//                      cannot satisfy the banked walk's quarter-shape guard,
+//                      so it elaborates the unconditional port.
+//   L1_TB_UNBANKED     the DEFAULT geometry with BANKED = 0: the unconditional
+//                      one-beat-per-phase port, the sim's regression-anchor
+//                      configuration. Every scenario in this file — the
+//                      randomized sweeps included — must run at exactly
+//                      N == BEATS there, so it is the schedule anchor the
+//                      banked walk's variable occupancy is measured against.
 #ifdef L1_TB_ONE_BEAT
 #include "Vl1_data_array_ob.h"
 using L1Dut = Vl1_data_array_ob;
+#elif defined(L1_TB_UNBANKED)
+#include "Vl1_data_array_ub.h"
+using L1Dut = Vl1_data_array_ub;
 #else
 #include "Vl1_data_array.h"
 using L1Dut = Vl1_data_array;
 #endif
+#include "l1_phased_walk.h"
 #include "verilated.h"
 
 #include <array>
@@ -96,8 +130,13 @@ namespace {
 constexpr int kLanes = 32;
 #ifdef L1_TB_ONE_BEAT
 constexpr int kBeats = 1;                              // LANES / BEAT_LANES
+constexpr bool kBanked = false;
+#elif defined(L1_TB_UNBANKED)
+constexpr int kBeats = 4;                              // LANES / BEAT_LANES
+constexpr bool kBanked = false;
 #else
 constexpr int kBeats = 4;                              // LANES / BEAT_LANES
+constexpr bool kBanked = true;
 #endif
 constexpr int kBeatLanes = kLanes / kBeats;
 constexpr int kLineWords = 32;
@@ -116,43 +155,50 @@ constexpr uint8_t kSzHalf = 1;
 constexpr uint8_t kSzWord = 2;
 
 // ---------------------------------------------------------------------------
-// The port's timing shape, from the module header. Written once here so no
-// scenario hand-solves one.
-//   - a granted operation's result appears BEATS + 3 cycles after the grant
-//     cycle (the array read's two stages, the select stage, the FABRIC-A beat
-//     run, and the FABRIC-B beat behind it), uniformly for all three
-//     operations — a writer's completion pulse included, even though its last
-//     array write landed one cycle earlier, at grant + BEATS + 2;
-//   - the port regrants at the PENULTIMATE FABRIC-A beat, grant + BEATS, so a
-//     stream sustains one operation per BEATS cycles. FABRIC-B is a pure
+// The port's timing shape, from the module header, written as derivations off
+// ONE quantity — the operation's own phased beat count N — so no scenario
+// hand-solves a schedule and none of them carries a beat count of its own.
+//   - a granted operation's result appears N + 3 cycles after the grant cycle
+//     (the array read's two stages, the select stage, the FABRIC-A beat run,
+//     and the FABRIC-B beat behind it), uniformly for all three operations —
+//     a writer's completion pulse included, even though its last array write
+//     landed one cycle earlier, at grant + N + 2;
+//   - the port regrants at the PENULTIMATE FABRIC-A beat, grant + N, so a
+//     stream sustains one operation per ITS OWN N cycles. FABRIC-B is a pure
 //     pipeline extension: it moved the latency, not the cadence;
 //   - a WRITER — a scatter of either variant, or a fill — has writes
 //     outstanding from its grant through its final COMPOSE beat, occupying the
 //     select, FABRIC-A and compose stages on the way, so a SAME-ROW reader
-//     behind it is granted only at writer grant + BEATS + 3. A different-row
+//     behind it is granted only at writer grant + N + 3. A different-row
 //     reader, and any following WRITER of either kind, pay nothing. The window
 //     therefore expires on exactly the cycle the writer publishes its
-//     completion pulse, which is what kTurnaroundGrant == kLatency says;
+//     completion pulse, which is what turnaround_of == latency_of says;
 //   - a scatter's compose beats leave through the tap at grant + 4 ..
-//     grant + BEATS + 3, the last of them on the result cycle and marked by a
-//     coincident `tap_last_q`; a fill's beats
-//     are popped off the skid at grant + 3 .. grant + BEATS + 2, the same
-//     cycles a scatter writes the array;
+//     grant + N + 3, the last of them on the result cycle and marked by a
+//     coincident `tap_last_q`; a fill's beats are popped off the skid at
+//     grant + 3 .. grant + BEATS + 2, the same cycles a scatter writes the
+//     array (a fill's N is always BEATS);
 //   - a predecessor's result therefore lands kResultLead cycles after its
-//     SUCCESSOR's grant (latency minus cadence), which is where a chained
-//     stream must look for it.
+//     SUCCESSOR's grant (latency minus cadence, which is 3 whatever N is),
+//     which is where a chained stream must look for it.
 // ---------------------------------------------------------------------------
-constexpr int64_t kLatency = kBeats + 3;
-constexpr int64_t kCadence = kBeats;
-constexpr int64_t kTurnaroundGrant = kBeats + 3;
-constexpr int64_t kResultLead = kLatency - kCadence;
-// Relative to the grant cycle: the first and last compose-tap beat, and the
-// first and last fill-skid pop. Both degenerate correctly at BEATS == 1, where
-// each window is one cycle wide.
+// Latency less cadence: the same three cycles at every N, because both grow
+// with the walk.
+constexpr int64_t kResultLead = 3;
+// Relative to the grant cycle: the first compose-tap beat and the first fill
+// skid pop. Their far ends are functions of N, below. Both windows degenerate
+// correctly at BEATS == 1, where each is one cycle wide.
 constexpr int64_t kTapFirst = 4;
-constexpr int64_t kTapLast = kBeats + 3;
 constexpr int64_t kPopFirst = 3;
+// A fill's occupancy is identity presence, so it is BEATS beats whatever its
+// mask and offsets say.
+constexpr int64_t kFillBeats = kBeats;
 constexpr int64_t kPopLast = kBeats + 2;
+
+int64_t latency_of(int64_t n) { return n + 3; }
+int64_t cadence_of(int64_t n) { return n; }
+int64_t turnaround_of(int64_t n) { return n + 3; }
+int64_t tap_last_of(int64_t n) { return n + 3; }
 
 // A row no scenario ever addresses, used to interrogate the backward wire with
 // a command that cannot collide with the operation under test. Scenarios assert
@@ -214,6 +260,25 @@ struct Op {
     uint16_t tag = 0;
 };
 
+// ---------------------------------------------------------------------------
+// THE WALK ENUMERATOR. One operation's whole beat schedule, derived from its
+// offsets and lane mask by the shared §5.3 mirror: beat i of the run carries
+// phase `walk[i].phase`, serves quarter `walk[i].quarter` (-1 on an EMPTY
+// phase's idle beat) and serves exactly the lanes of `walk[i].served`. A FILL
+// takes identity presence — BEATS beats regardless of its mask — and so does
+// every operation at the unbanked shape, where a beat reaches the whole line.
+//
+// Everything a scenario needs about the schedule comes from here: N is
+// `walk.n`, the tap's per-beat expectation is its served lanes' compose
+// products, and a gather beat writes exactly its served lanes' result slots.
+// ---------------------------------------------------------------------------
+l1walk::Walk walk_of(const Op& op) {
+    return l1walk::phased_walk(op.off, op.mask, kBeatLanes, kBanked,
+                               op.op == kOpFill);
+}
+
+int64_t beats_of(const Op& op) { return walk_of(op).n; }
+
 uint32_t sign_extend(uint32_t value, int bits) {
     const uint32_t sign_bit = 1u << (bits - 1);
     if ((value & sign_bit) != 0u) {
@@ -263,10 +328,17 @@ int size_bytes(uint8_t size) {
 }
 
 // ---------------------------------------------------------------------------
-// The compose products of a CONTIGUOUS LANE RANGE. Over one beat's lane slice
-// this is exactly what the module's per-byte merge hands the bank write port,
-// and therefore exactly what the tap must publish one cycle later; over all
-// LANES it is the whole store's effect on the line.
+// The compose products of a LANE SET. Over one beat's SERVED lanes this is
+// exactly what the module's per-byte merge hands the bank write port, and
+// therefore exactly what the tap must publish one cycle later; over all LANES
+// it is the whole store's effect on the line.
+//
+// A served lane's bytes lie inside the beat's own quarter by construction — a
+// lane is served on the beat that serves ITS quarter — so this one builder
+// states the tap's quarter confinement too: bytes outside the served quarter
+// belong to no served lane, so their enables come out clear. Under the
+// unbanked shape a beat serves its whole phase and the same builder produces
+// the line-wide record.
 //
 // Byte `b` is ENABLED if any active lane of the range named it — the enable
 // side is a plain OR — and carries the value the LAST such lane placed there in
@@ -282,11 +354,11 @@ struct BeatRecord {
     ByteLine undef{};
 };
 
-BeatRecord lane_range_record(const Op& op, int first_lane, int lane_count) {
+BeatRecord lane_set_record(const Op& op, uint32_t lanes) {
     BeatRecord r{};
-    for (int i = 0; i < lane_count; i++) {
-        const int l = first_lane + i;
+    for (int l = 0; l < kLanes; l++) {
         if (((op.mask >> l) & 1u) == 0u) continue;
+        if (((lanes >> l) & 1u) == 0u) continue;
         const uint32_t offset = op.off[static_cast<size_t>(l)];
         const uint32_t word = op.payload[static_cast<size_t>(l)];
         const int n = size_bytes(op.size);
@@ -301,14 +373,19 @@ BeatRecord lane_range_record(const Op& op, int first_lane, int lane_count) {
     return r;
 }
 
-BeatRecord beat_record(const Op& op, int beat) {
-    return lane_range_record(op, beat * kBeatLanes, kBeatLanes);
+BeatRecord beat_record(const Op& op, const l1walk::Walk& walk, int beat) {
+    return lane_set_record(op, walk[beat].served);
 }
 
 // SCATTER's array effect, derived from the very same record builder the tap
-// check uses, taken over the whole warp at once: beats run in ascending
-// lane-slice order and each is its own array write, so applying all LANES lanes
-// in ascending order leaves exactly what the BEATS sequential writes leave. That
+// check uses, taken over the whole warp at once: applying all LANES lanes in
+// ascending order leaves exactly what the walk's N sequential writes leave.
+// Two lanes can name one byte only if they share a QUARTER, and a phase serves
+// each of its quarters exactly once, so colliding lanes are either in one beat
+// (where the merge is order-free) or in different PHASES — and phases run in
+// ascending order, which is ascending lane order. Beats within a phase can
+// therefore be reordered by the walk without moving any byte's final value.
+// That
 // also makes the CROSS-BEAT collision visible here and not in any single beat's
 // tap — two beats naming one byte with differing values is undefined at the
 // line even though each beat's own tap is perfectly defined.
@@ -319,7 +396,7 @@ BeatRecord beat_record(const Op& op, int beat) {
 // Returns how many bytes this store left undefined, which the sweeps hold to
 // zero.
 uint64_t scatter_ref(const Op& op, Line& line, ByteLine& undef) {
-    const BeatRecord r = lane_range_record(op, 0, kLanes);
+    const BeatRecord r = lane_set_record(op, 0xFFFFFFFFu);
     uint64_t undefined = 0;
     for (int i = 0; i < kLineBytes; i++) {
         const size_t b = static_cast<size_t>(i);
@@ -606,10 +683,10 @@ public:
 
     // Presents `op` and requires the grant to land THIS cycle. Returns the
     // grant cycle in the module header's own convention: the array read is
-    // issued on the grant cycle, the select stage runs grant + 1 .. grant +
-    // BEATS, FABRIC-A beat b executes on grant + 2 + b, FABRIC-B (the compose
-    // stage) beat b on grant + 3 + b, and out_valid_q asserts BEATS + 3 cycles
-    // after the grant.
+    // issued on the grant cycle, the select stage runs grant + 1 .. grant + N,
+    // FABRIC-A beat b executes on grant + 2 + b, FABRIC-B (the compose
+    // stage) beat b on grant + 3 + b, and out_valid_q asserts N + 3 cycles
+    // after the grant, where N is this operation's phased beat count.
     int64_t grant(const Op& op) {
         present_op(op);
         present();
@@ -652,15 +729,25 @@ private:
 // windows are disjoint by construction (one write per cycle, one tap per
 // cycle).
 // ---------------------------------------------------------------------------
+// An entry carries the operation's WALK, enumerated once at the grant, so
+// every window below is that operation's own N rather than a file-wide
+// constant. Constructed from (grant cycle, op) so a call site reads the same
+// as it did when the port had one schedule.
 struct Sched {
+    Sched(int64_t grant_cycle, const Op* which)
+        : g(grant_cycle), op(which), walk(walk_of(*which)) {}
+
     int64_t g = 0;
     const Op* op = nullptr;
+    l1walk::Walk walk;
+
+    int64_t n() const { return walk.n; }
 };
 
 struct TapExp {
     bool valid = false;
     bool last = false;
-    const Op* op = nullptr;
+    const Sched* s = nullptr;
     int beat = 0;
 };
 
@@ -668,10 +755,10 @@ TapExp expect_tap(const std::vector<Sched>& sched, int64_t t) {
     TapExp e;
     for (const Sched& s : sched) {
         if (s.op->op != kOpScatter) continue;
-        if (t >= s.g + kTapFirst && t <= s.g + kTapLast) {
+        if (t >= s.g + kTapFirst && t <= s.g + tap_last_of(s.n())) {
             e.valid = true;
-            e.last = (t == s.g + kTapLast);
-            e.op = s.op;
+            e.last = (t == s.g + tap_last_of(s.n()));
+            e.s = &s;
             e.beat = static_cast<int>(t - s.g - kTapFirst);
         }
     }
@@ -687,17 +774,22 @@ bool expect_pop(const std::vector<Sched>& sched, int64_t t) {
 }
 
 // Asserts BOTH side channels on cycle `t`, in both directions:
-//   - `tap_valid_q` is set on exactly the scatter beats G+4 .. G+BEATS+3 of
-//     some in-flight scatter and CLEAR on every other cycle — so a gather or a
+//   - `tap_valid_q` is set on exactly the scatter beats G+4 .. G+N+3 of some
+//     in-flight scatter and CLEAR on every other cycle — so a gather or a
 //     fill that published anything fails, and so does a scatter that published
 //     one beat early, one beat late, or for its whole occupancy;
-//   - `tap_last_q` is set on exactly the run's FINAL tap beat, G+BEATS+3, and
+//   - `tap_last_q` is set on exactly the run's FINAL tap beat, G+N+3, and
 //     clear on every other cycle — every non-final tap beat included, and every
-//     cycle with no tap at all, so the marker can never appear unaccompanied;
-//   - the published `tap_be_q` is EXACTLY the beat's merge enables (bytes no
-//     lane of that beat named are clear — required even for a byte §5.2 left
-//     undefined, since the enable side is an OR) and `tap_data_q` carries the
-//     byte the beat's lanes stored under every set enable §5.2 defines;
+//     cycle with no tap at all, so the marker can never appear unaccompanied.
+//     At N > BEATS this is the only thing that delimits the record: the
+//     consumer has no beat count of its own;
+//   - the published `tap_be_q` is EXACTLY the beat's merge enables — the bytes
+//     of the lanes THIS BEAT SERVES, which under the banked walk confines them
+//     to the served quarter, and clear everywhere else (required even for a
+//     byte §5.2 left undefined, since the enable side is an OR). An EMPTY
+//     phase's beat therefore taps with every enable clear;
+//   - `tap_data_q` carries the byte the beat's served lanes stored under every
+//     set enable §5.2 defines;
 //   - `fill_beat_taken` is set on exactly the install beats G+3 .. G+BEATS+2
 //     and clear everywhere else.
 void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
@@ -715,7 +807,7 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
                    << (e.last ? "SET" : "clear")
                    << (e.valid ? "" : " (no tap beat on this cycle)"));
     if (e.valid && tap) {
-        const BeatRecord want = beat_record(*e.op, e.beat);
+        const BeatRecord want = beat_record(*e.s->op, e.s->walk, e.beat);
         const ByteLine got_be = u.tap_be_bits();
         int bad_be = -1;
         for (int i = 0; i < kLineBytes; i++) {
@@ -726,6 +818,9 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
         }
         L1_CHECK(bad_be < 0,
                  label << ": cycle " << t << " (tap beat " << e.beat
+                       << " of " << e.s->n() << ", phase "
+                       << e.s->walk[e.beat].phase << ", quarter "
+                       << e.s->walk[e.beat].quarter
                        << "): tap_be_q byte " << bad_be << " was "
                        << (bad_be < 0
                                ? 0
@@ -749,8 +844,12 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
         }
         L1_CHECK(bad_data < 0,
                  label << ": cycle " << t << " (tap beat " << e.beat
+                       << " of " << e.s->n() << ", phase "
+                       << e.s->walk[e.beat].phase << ", quarter "
+                       << e.s->walk[e.beat].quarter
                        << "): tap_data_q byte " << bad_data
-                       << " does not carry the byte the beat's lanes stored");
+                       << " does not carry the byte the beat's served lanes "
+                          "stored");
     }
     const bool pop = expect_pop(sched, t);
     L1_CHECK(u.fill_taken() == pop,
@@ -762,8 +861,9 @@ void check_port(Unit& u, const std::vector<Sched>& sched, int64_t t,
 // Checks the result rank against the reference for `op`, plus the echoed
 // metadata (mask, op, tag). Neither writer publishes data — a store's result is
 // the array and the compose tap, a fill's is the array — so only a GATHER's
-// out_data_q is read. Inactive extraction slots are unspecified (the RTL fills
-// every slot regardless of the active bit — see the beat-group rank) and are
+// out_data_q is read. Inactive extraction slots are unspecified (the result
+// rank never writes a lane the walk did not serve — see the per-lane result
+// enables) and are
 // deliberately skipped; a consumer is expected to gate reads by out_mask_q,
 // which this DOES check.
 void check_result(Unit& u, const Op& op,
@@ -785,22 +885,28 @@ void check_result(Unit& u, const Op& op,
     }
 }
 
-// Grants `op` on a free port, asserts NO result appears before
-// grant + BEATS + 3 (negative-space, every intermediate cycle), asserts the
-// backward wire's shape on every one of those cycles — busy until the
-// penultimate fabric beat, free from it, the writer turnaround qualified by op
-// and row, and a following WRITER never refused by that turnaround — plus both
-// per-beat side channels on every cycle from the grant to one past the pulse.
-// Then asserts the result appears exactly at grant + BEATS + 3 and matches the
-// reference. Would fail if the sequencer were stubbed to complete in 0 cycles
-// (out_valid_q would assert immediately, failing the negative-space loop), if
-// the latency or the regrant point moved either direction, or if either side
-// channel fired for the whole occupancy instead of its own window.
+// Grants `op` on a free port, asserts NO result appears before grant + N + 3
+// (negative-space, every intermediate cycle), asserts the backward wire's
+// shape on every one of those cycles — busy until the penultimate fabric beat,
+// free from it, the writer turnaround qualified by op and row, and a following
+// WRITER never refused by that turnaround — plus both per-beat side channels
+// on every cycle from the grant to one past the pulse. Then asserts the result
+// appears exactly at grant + N + 3 and matches the reference. Would fail if the
+// sequencer were stubbed to complete in 0 cycles (out_valid_q would assert
+// immediately, failing the negative-space loop), if the latency or the regrant
+// point moved either direction, or if either side channel fired for the whole
+// occupancy instead of its own window.
+//
+// N IS THIS OPERATION'S OWN, so the whole shape moves with the walk: a
+// scenario whose phases each stay in one quarter runs at the floor and a
+// scenario that spreads them runs longer, and each is held to its own
+// schedule exactly. A DUT that charged a fixed count would fail both
+// directions — early on a spread operation, late on a packed one.
 //
 // The turnaround is asserted as an EQUALITY, which needs one probe past the
 // loop: the window expires exactly on the result cycle, so the loop sees only
-// refusals and the grant-side half of the equality is pinned at
-// grant + BEATS + 3 below. A turnaround that never ended would otherwise pass.
+// refusals and the grant-side half of the equality is pinned at grant + N + 3
+// below. A turnaround that never ended would otherwise pass.
 void run_and_check(Unit& u, const Op& op, const std::string& label) {
     L1_CHECK(op.row != kProbeRow,
              label << ": the scenario used the reserved probe row, so the "
@@ -816,15 +922,16 @@ void run_and_check(Unit& u, const Op& op, const std::string& label) {
 
     const int64_t g = u.grant(op);
     const std::vector<Sched> sched = {{g, &op}};
+    const int64_t n = sched[0].n();
 
-    for (int64_t t = g + 1; t < g + kLatency; t++) {
+    for (int64_t t = g + 1; t < g + latency_of(n); t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(!u.out_valid(),
                  label << ": out_valid_q asserted early at cycle " << t);
         check_port(u, sched, t, label);
         // Busy until the port's regrant point, free from it on.
-        const bool busy = (t < g + kCadence);
+        const bool busy = (t < g + cadence_of(n));
         L1_CHECK(u.stall_for(kOpGather, kProbeRow) == busy,
                  label << ": at cycle " << t << " a non-colliding reader was "
                        << (busy ? "granted before the regrant point"
@@ -834,7 +941,7 @@ void run_and_check(Unit& u, const Op& op, const std::string& label) {
         // window — even on the cycles a different-row reader is welcome. The
         // window's far end is one cycle past this loop (the result cycle), so
         // it is pinned after it; here the equality's refusal half runs.
-        const bool held = writer && (t < g + kTurnaroundGrant);
+        const bool held = writer && (t < g + turnaround_of(n));
         L1_CHECK(u.stall_for(kOpGather, op.row) == (busy || held),
                  label << ": at cycle " << t << " a SAME-ROW reader was "
                        << ((busy || held)
@@ -859,10 +966,11 @@ void run_and_check(Unit& u, const Op& op, const std::string& label) {
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(),
-             label << ": out_valid_q did not assert at grant + BEATS + 3");
+             label << ": out_valid_q did not assert at grant + N + 3 (N = "
+                   << n << ")");
     // The last tap beat is published on the result cycle, which is what lets
     // the consumer delimit a store record by the result pulse alone.
-    check_port(u, sched, g + kLatency, label + " (result cycle)");
+    check_port(u, sched, g + latency_of(n), label + " (result cycle)");
     check_result(u, op, want, label);
     if (writer) {
         // The grant-side half of the turnaround equality, on the one cycle the
@@ -871,9 +979,9 @@ void run_and_check(Unit& u, const Op& op, const std::string& label) {
         // welcome. Without this the refusal loop alone would be satisfied by a
         // turnaround that never expires.
         L1_CHECK(!u.stall_for(kOpGather, op.row),
-                 label << ": a SAME-ROW reader was still refused at grant + "
-                          "BEATS + 3, after the writer's last array write had "
-                          "been accepted");
+                 label << ": a SAME-ROW reader was still refused at grant + N "
+                          "+ 3, after the writer's last array write had been "
+                          "accepted");
     }
     u.idle_inputs();
     u.present();
@@ -893,6 +1001,12 @@ void run_and_check(Unit& u, const Op& op, const std::string& label) {
 // Reads line `row` back out of the DUT through a full-mask, word-sized GATHER
 // whose lane l names word l (LANES == LINE_WORDS, so one gather returns the
 // whole line). Every store's effect is observable only this way.
+//
+// ITS OFFSETS ARE THE PACKED IDENTITY, so each phase's eight lanes name eight
+// consecutive words — one whole quarter — and the readback runs at the floor,
+// N == BEATS, on every build. That is deliberate: the line readback is the
+// oracle for every data check in this file and must not carry a schedule of
+// its own.
 Line read_line(Unit& u, uint32_t row, const std::string& label) {
     Op rd;
     rd.op = kOpGather;
@@ -919,8 +1033,13 @@ Line read_line(Unit& u, uint32_t row, const std::string& label) {
                  label << ": the port never freed for a line read");
     }
     const int64_t g = u.cycle;
+    const int64_t n = beats_of(rd);
+    L1_CHECK(n == kBeats,
+             label << ": the identity-offset line readback took " << n
+                   << " beats, not the floor " << kBeats << " — every phase's "
+                      "eight consecutive words lie in one quarter");
     u.advance();
-    for (int64_t t = g + 1; t < g + kLatency; t++) {
+    for (int64_t t = g + 1; t < g + latency_of(n); t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(!u.tap_valid(),
@@ -962,16 +1081,21 @@ void check_line(Unit& u, uint32_t row, const std::string& label) {
 }
 
 // Advances a just-granted operation from its grant cycle `g` to its REGRANT
-// POINT (g + BEATS, the penultimate fabric beat), asserting that the port stays
-// busy for every cycle in between and that both side channels keep to their
-// windows. Leaves the harness sitting on the regrant cycle with nothing
+// POINT (g + N, the penultimate fabric beat, where N is the walk length of the
+// operation granted there — the last entry of `sched`), asserting that the port
+// stays busy for every cycle in between and that both side channels keep to
+// their windows. Leaves the harness sitting on the regrant cycle with nothing
 // presented, so the caller decides what to grant there. Says nothing about
 // out_valid_q: in a chained stream a PREDECESSOR's result legitimately lands
 // inside this occupancy (that overlap is the throughput claim, checked
 // explicitly by the cadence scenarios).
 void run_to_regrant(Unit& u, int64_t g, const std::string& label,
                     const std::vector<Sched>& sched) {
-    for (int64_t t = g + 1; t < g + kCadence; t++) {
+    const int64_t n = sched.back().n();
+    L1_CHECK(sched.back().g == g,
+             label << ": run_to_regrant was handed a grant cycle that is not "
+                      "the last scheduled operation's");
+    for (int64_t t = g + 1; t < g + cadence_of(n); t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(u.stall(), label << ": the port went free at cycle " << t
@@ -1477,8 +1601,9 @@ TEST_CASE("L1DataArray: cmd_stall is busy until the penultimate fabric beat",
     L1_CHECK(!u.stall(), "idle: cmd_stall asserted with nothing granted");
     const Op op = gen.make(kOpGather, 0xFFFFFFFFu);
     const auto want = u.ref.apply(op);
+    const int64_t n = beats_of(op);
     const int64_t g = u.grant(op);
-    for (int64_t t = g + 1; t < g + kCadence; t++) {
+    for (int64_t t = g + 1; t < g + cadence_of(n); t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(u.stall(),
@@ -1487,24 +1612,23 @@ TEST_CASE("L1DataArray: cmd_stall is busy until the penultimate fabric beat",
                  "cycle " << t << ": out_valid_q asserted before the result");
         u.advance();
     }
-    // t = g + BEATS: the penultimate fabric beat, and the last cycle of this
+    // t = g + N: the penultimate fabric beat, and the last cycle of this
     // operation's select stage. The port must offer the regrant slot here — the
-    // whole one-per-BEATS claim rests on it — and keep offering it on the final
+    // whole one-per-N claim rests on it — and keep offering it on the final
     // beat too. This op writes nothing, so no turnaround term applies.
-    for (int64_t t = g + kCadence; t < g + kLatency; t++) {
+    for (int64_t t = g + cadence_of(n); t < g + latency_of(n); t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(!u.stall(),
                  "cycle " << t << ": the port refused an available regrant "
                              "slot at or after the penultimate beat");
         L1_CHECK(!u.out_valid(),
-                 "cycle " << t << ": out_valid_q asserted before grant + "
-                             "BEATS + 3");
+                 "cycle " << t << ": out_valid_q asserted before grant + N + 3");
         u.advance();
     }
     u.idle_inputs();
     u.present();
-    L1_CHECK(u.out_valid(), "out_valid_q did not assert at grant + BEATS + 3");
+    L1_CHECK(u.out_valid(), "out_valid_q did not assert at grant + N + 3");
     check_result(u, op, want, "stall shape");
     u.advance();
     // The pulse is one cycle wide: with no regrant, the port is idle and silent
@@ -1534,8 +1658,9 @@ TEST_CASE("L1DataArray: a grant refused while busy leaves no trace",
     }
     const auto want = u.ref.apply(a);
 
+    const int64_t n = beats_of(a);
     const int64_t g = u.grant(a);
-    for (int64_t t = g + 1; t < g + kCadence; t++) {
+    for (int64_t t = g + 1; t < g + cadence_of(n); t++) {
         // Presented every cycle before the regrant point: must be refused every
         // time, and a refused store must publish no tap beat either — the tap
         // is a product of the merge, so a captured-but-refused command would
@@ -1550,7 +1675,7 @@ TEST_CASE("L1DataArray: a grant refused while busy leaves no trace",
                  "compose tap");
         u.advance();
     }
-    for (int64_t t = g + kCadence; t < g + kLatency; t++) {
+    for (int64_t t = g + cadence_of(n); t < g + latency_of(n); t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(!u.stall(), "cycle " << t << ": the port refused an available "
@@ -1573,7 +1698,7 @@ TEST_CASE("L1DataArray: a grant refused while busy leaves no trace",
     check_line(u, 2u, "line 2 after refused store presentations");
 }
 
-TEST_CASE("L1DataArray: back-to-back reads sustain one operation per BEATS "
+TEST_CASE("L1DataArray: back-to-back reads sustain one operation per its own N "
           "cycles",
           "[rtl][l1_data_array][timing]") {
     Unit u;
@@ -1603,12 +1728,16 @@ TEST_CASE("L1DataArray: back-to-back reads sustain one operation per BEATS "
     sched.push_back({grants[0], &ops[0]});
     for (int i = 1; i < kChain; i++) {
         const int64_t prev = grants[static_cast<size_t>(i - 1)];
-        for (int64_t t = prev + 1; t < prev + kCadence; t++) {
+        // The retiring link's OWN N paces the handoff: every link's offsets are
+        // drawn independently, so the chain's grants march at a per-operation
+        // period rather than a fixed one.
+        const int64_t prev_n = sched.back().n();
+        for (int64_t t = prev + 1; t < prev + cadence_of(prev_n); t++) {
             u.idle_inputs();
             u.present();
             check_port(u, sched, t, "read cadence");
             if (i >= 2 && t == prev + kResultLead) {
-                // Exactly grant[i-2] + BEATS + 3: op i-2's result must appear
+                // Exactly grant[i-2] + N + 3: op i-2's result must appear
                 // WHILE op i-1's occupancy is still running — the overlap the
                 // throughput claim requires. A harness that serialized accept
                 // -> latency -> consume -> accept would never reach this state.
@@ -1628,16 +1757,18 @@ TEST_CASE("L1DataArray: back-to-back reads sustain one operation per BEATS "
         }
         // The penultimate fabric beat: grant op i with zero bubble.
         grants[static_cast<size_t>(i)] = u.grant(ops[static_cast<size_t>(i)]);
-        L1_CHECK(grants[static_cast<size_t>(i)] == prev + kCadence,
+        L1_CHECK(grants[static_cast<size_t>(i)] == prev + cadence_of(prev_n),
                  "grant " << i << " landed off-cadence: "
                           << grants[static_cast<size_t>(i)] << " vs expected "
-                          << (prev + kCadence));
+                          << (prev + cadence_of(prev_n)) << " (the retiring "
+                          << "operation's N is " << prev_n << ")");
         sched.push_back({grants[static_cast<size_t>(i)], &ops[static_cast<size_t>(i)]});
     }
 
     // Drain the last two results.
     const int64_t last = grants[kChain - 1];
-    for (int64_t t = last + 1; t < last + kLatency; t++) {
+    const int64_t last_n = sched.back().n();
+    for (int64_t t = last + 1; t < last + latency_of(last_n); t++) {
         u.idle_inputs();
         u.present();
         check_port(u, sched, t, "read cadence drain");
@@ -1652,7 +1783,7 @@ TEST_CASE("L1DataArray: back-to-back reads sustain one operation per BEATS "
     u.present();
     const std::string label = "op " + std::to_string(kChain - 1);
     L1_CHECK(u.out_valid(),
-             label << ": result did not present at its own grant + BEATS + 3");
+             label << ": result did not present at its own grant + N + 3");
     check_result(u, ops[kChain - 1], wants[kChain - 1], label);
     u.advance();
 }
@@ -1667,7 +1798,7 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
     run_and_check(u, seed, "turnaround: install");
 
     // Four writers back to back, mixing both kinds. A writer's array writes
-    // land at grant + 3 .. grant + BEATS + 2, and the NEXT writer's first write
+    // land at grant + 3 .. grant + N + 2, and the NEXT writer's first write
     // lands the cycle AFTER this one's last — one write per cycle, never two —
     // so store -> store, store -> fill and fill -> store all need no bubble and
     // none of them ever contends for the one write port. The fill in the middle
@@ -1693,6 +1824,7 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
             sched.push_back({prev, &ops[0]});
             continue;
         }
+        const int64_t prev_n = sched.back().n();
         run_to_regrant(u, prev, "writer " + std::to_string(i - 1), sched);
         // The regrant cycle itself: the retiring writer is still writing, and
         // the verdict must differ by op on this one cycle — a same-row READER
@@ -1714,9 +1846,9 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
         // The penultimate fabric beat: the next writer is granted with no
         // bubble, whichever kind it is.
         const int64_t g = u.grant(ops[static_cast<size_t>(i)]);
-        L1_CHECK(g == prev + kCadence,
+        L1_CHECK(g == prev + cadence_of(prev_n),
                  "writer " << i << " landed off-cadence: " << g
-                           << " vs expected " << (prev + kCadence));
+                           << " vs expected " << (prev + cadence_of(prev_n)));
         sched.push_back({g, &ops[static_cast<size_t>(i)]});
         prev = g;
     }
@@ -1727,13 +1859,15 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
     // bytes of the whole chain: the turnaround is exactly what orders the last
     // compose ahead of this read. Meanwhile the tap timeline is checked on
     // every cycle, which is where the "an overlapping successor's first tap
-    // lands at G+BEATS+4" claim is pinned — writer 0's last tap beat is at
-    // g0 + BEATS + 3 and writer 1's first is the very next cycle, with no gap
-    // and no interleave, so the consumer needs no per-beat tag.
+    // lands at G+N+4" claim is pinned — writer 0's last tap beat is at
+    // g0 + N0 + 3 and writer 1's first is the very next cycle, with no gap
+    // and no interleave, so the consumer needs no per-beat tag whatever the
+    // two walks' lengths are.
+    const int64_t last_writer_n = sched.back().n();
     Op rd = gen.make(kOpGather, 0xFFFFFFFFu);
     rd.row = 33u;
     const auto want = u.ref.apply(rd);
-    for (int64_t t = prev + 1; t < prev + kTurnaroundGrant; t++) {
+    for (int64_t t = prev + 1; t < prev + turnaround_of(last_writer_n); t++) {
         u.present_op(rd);
         u.present();
         L1_CHECK(u.stall(),
@@ -1747,11 +1881,12 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
     L1_CHECK(!u.stall(), "the same-line turnaround cost more than three "
              "cycles");
     const int64_t g = u.cycle;
-    L1_CHECK(g == prev + kTurnaroundGrant,
+    L1_CHECK(g == prev + turnaround_of(last_writer_n),
              "the reader landed at cycle " << g << ", expected "
-                                           << (prev + kTurnaroundGrant));
+                                           << (prev +
+                                               turnaround_of(last_writer_n)));
     u.advance();
-    idle_until(u, g + kLatency, sched, "post-turnaround drain");
+    idle_until(u, g + latency_of(beats_of(rd)), sched, "post-turnaround drain");
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(), "the post-turnaround reader produced no result");
@@ -1764,7 +1899,8 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
     // primary's GATHER is a same-row reader behind the fill that installed the
     // line and the turnaround is what makes it see all of it. Stated as an
     // EQUALITY — refused through fill grant + BEATS + 2, granted at fill grant
-    // + BEATS + 3 — so a window that never expires fails just as loudly as one
+    // + BEATS + 3, a fill's walk being identity presence and therefore always
+    // BEATS beats — so a window that never expires fails just as loudly as one
     // that expires early.
     {
         Op fill = gen.make(kOpFill, 0xFFFFFFFFu);
@@ -1789,7 +1925,11 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
         const auto fr_want = u.ref.apply(fr);
 
         const std::vector<Sched> live = {{gf, &fill}};
-        for (int64_t t = gf + 1; t < gf + kTurnaroundGrant; t++) {
+        const int64_t fn = live[0].n();
+        L1_CHECK(fn == kFillBeats,
+                 "an install's identity presence must be exactly "
+                     << kFillBeats << " beats, not " << fn);
+        for (int64_t t = gf + 1; t < gf + turnaround_of(fn); t++) {
             u.present_op(fr);
             u.present();
             L1_CHECK(u.stall(),
@@ -1805,11 +1945,12 @@ TEST_CASE("L1DataArray: writers of either kind hand off with no bubble, and a "
                  "the reader was still refused at fill grant + BEATS + 3, "
                  "after the install's last beat had been accepted");
         const int64_t gfr = u.cycle;
-        L1_CHECK(gfr == gf + kTurnaroundGrant,
+        L1_CHECK(gfr == gf + turnaround_of(fn),
                  "the reader landed at cycle " << gfr << ", expected "
-                                               << (gf + kTurnaroundGrant));
+                                               << (gf + turnaround_of(fn)));
         u.advance();
-        idle_until(u, gfr + kLatency, {}, "reader behind fill drain");
+        idle_until(u, gfr + latency_of(beats_of(fr)), {},
+                   "reader behind fill drain");
         u.idle_inputs();
         u.present();
         L1_CHECK(u.out_valid(), "the post-fill reader produced no result");
@@ -1866,12 +2007,14 @@ TEST_CASE("L1DataArray: a reader to another line is granted behind a writer "
     // still landing — all in the OTHER row, which is the whole reason the
     // wrapper's different-row independence makes this legal.
     const auto want = u.ref.apply(rd);
+    const int64_t store_n = sched[0].n();
     const int64_t gr = u.grant(rd);
     sched.push_back({gr, &rd});
-    L1_CHECK(gr == gs + kCadence,
+    L1_CHECK(gr == gs + cadence_of(store_n),
              "the cross-line reader landed at cycle " << gr << ", expected "
-                                                      << (gs + kCadence));
-    idle_until(u, gr + kLatency, sched, "cross-line drain");
+                                                      << (gs +
+                                                          cadence_of(store_n)));
+    idle_until(u, gr + latency_of(sched.back().n()), sched, "cross-line drain");
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(), "the cross-line reader produced no result");
@@ -1886,11 +2029,11 @@ TEST_CASE("L1DataArray: a reader to another line is granted behind a writer "
 
 // Grants `a`, grants `b` on a's regrant point, and requires BOTH results to be
 // exactly what the reference says. Two distinct overlaps are in play, one per
-// fabric stage. The retiring operation's final FABRIC-A beat (ga + BEATS + 1)
+// fabric stage. The retiring operation's final FABRIC-A beat (ga + Na + 1)
 // runs one cycle AFTER the successor's grant has reloaded the operand record,
 // so everything that beat reads — the extraction's shaping inputs, the
 // operation controls — must ride the beat-group rank. Its final FABRIC-B beat
-// (ga + BEATS + 2) runs one cycle after the successor's FIRST select cycle has
+// (ga + Na + 2) runs one cycle after the successor's FIRST select cycle has
 // reloaded THAT rank, so everything the shaping stage, the per-byte merge and
 // the result rank read — the extracted words, the byte selects, the
 // size/signedness, the published mask/tag/op, and the compose products and
@@ -1903,20 +2046,22 @@ void overlap_pair(Unit& u, const Op& a, const Op& b, const std::string& label) {
     std::vector<Sched> sched;
     const int64_t ga = u.grant(a);
     sched.push_back({ga, &a});
+    const int64_t na = sched[0].n();
     run_to_regrant(u, ga, label + ": leading op", sched);
     u.idle_inputs();
     u.present();
     check_port(u, sched, u.cycle, label + ": regrant cycle");
     const int64_t gb = u.grant(b);
-    L1_CHECK(gb == ga + kCadence,
+    L1_CHECK(gb == ga + cadence_of(na),
              label << ": the overlapping grant landed at cycle " << gb
-                   << ", expected " << (ga + kCadence));
+                   << ", expected " << (ga + cadence_of(na)));
     sched.push_back({gb, &b});
+    const int64_t nb = sched[1].n();
 
     // The leading op's remaining beats — its last FABRIC-A beat and its last
     // FABRIC-B beat — run entirely on staged state, and publish nothing until
     // the schedule says so.
-    for (int64_t t = gb + 1; t < ga + kLatency; t++) {
+    for (int64_t t = gb + 1; t < ga + latency_of(na); t++) {
         u.idle_inputs();
         u.present();
         L1_CHECK(!u.out_valid(), label << ": the leading result appeared early, "
@@ -1928,16 +2073,16 @@ void overlap_pair(Unit& u, const Op& a, const Op& b, const std::string& label) {
     u.present();
     L1_CHECK(u.out_valid(),
              label << ": the leading result did not appear at its own grant + "
-                      "BEATS + 3");
-    check_port(u, sched, ga + kLatency, label + ": leading result cycle");
+                      "N + 3");
+    check_port(u, sched, ga + latency_of(na), label + ": leading result cycle");
     check_result(u, a, want_a, label + ": leading op across the overlap");
     u.advance();
 
-    idle_until(u, gb + kLatency, sched, label + ": trailing drain");
+    idle_until(u, gb + latency_of(nb), sched, label + ": trailing drain");
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(), label << ": the trailing result never appeared");
-    check_port(u, sched, gb + kLatency, label + ": trailing result cycle");
+    check_port(u, sched, gb + latency_of(nb), label + ": trailing result cycle");
     check_result(u, b, want_b, label + ": trailing op");
     u.advance();
     L1_CHECK(u.fill_staged_empty(),
@@ -2129,7 +2274,7 @@ TEST_CASE("L1DataArray: a writer's tail beats write its own row when a "
 
     // Two stores to DIFFERENT rows at full cadence. The write row must ride the
     // pipeline all the way to the COMPOSE rank: A's last compose write runs at
-    // ga + BEATS + 2, by which cycle B's grant has reloaded the operand record
+    // ga + Na + 2, by which cycle B's grant has reloaded the operand record
     // AND B's first select cycle has reloaded the beat-group rank, so a row
     // taken from EITHER of those would land A's upper lanes in B's row —
     // visible in BOTH lines.
@@ -2143,13 +2288,14 @@ TEST_CASE("L1DataArray: a writer's tail beats write its own row when a "
     std::vector<Sched> sched;
     const int64_t ga = u.grant(a);
     sched.push_back({ga, &a});
+    const int64_t na = sched[0].n();
     run_to_regrant(u, ga, "tail rows: store A", sched);
     const int64_t gb = u.grant(b);
     sched.push_back({gb, &b});
-    L1_CHECK(gb == ga + kCadence,
+    L1_CHECK(gb == ga + cadence_of(na),
              "the second store landed off-cadence: " << gb << " vs "
-                                                     << (ga + kCadence));
-    idle_until(u, gb + kLatency + 1, sched, "tail rows drain");
+                                                     << (ga + cadence_of(na)));
+    idle_until(u, gb + latency_of(sched[1].n()) + 1, sched, "tail rows drain");
     check_line(u, 3u, "row 3 after two overlapped stores");
     check_line(u, 4u, "row 4 after two overlapped stores");
 
@@ -2179,10 +2325,11 @@ TEST_CASE("L1DataArray: a writer's tail beats write its own row when a "
         run_to_regrant(u, gfa, "tail rows: fill A", fsched);
         const int64_t gfb = u.grant(fb);
         fsched.push_back({gfb, &fb});
-        L1_CHECK(gfb == gfa + kCadence,
+        L1_CHECK(gfb == gfa + cadence_of(kFillBeats),
                  "the second fill landed off-cadence: " << gfb << " vs "
-                                                        << (gfa + kCadence));
-        idle_until(u, gfb + kLatency + 1, fsched, "fill tail rows drain");
+                     << (gfa + cadence_of(kFillBeats)));
+        idle_until(u, gfb + latency_of(kFillBeats) + 1, fsched,
+                   "fill tail rows drain");
         L1_CHECK(u.fill_staged_empty(),
                  "the fill skid still holds staged beats after both installs "
                  "retired");
@@ -2209,6 +2356,7 @@ TEST_CASE("L1DataArray: an unused regrant slot costs exactly one bubble",
     std::vector<Sched> sched;
     const int64_t ga = u.grant(a);
     sched.push_back({ga, &a});
+    const int64_t na = sched[0].n();
     run_to_regrant(u, ga, "late grant: op A", sched);
     // The regrant slot passes unused — no command is presented on it.
     u.idle_inputs();
@@ -2222,21 +2370,461 @@ TEST_CASE("L1DataArray: an unused regrant slot costs exactly one bubble",
     // starts its own schedule from there.
     const int64_t gb = u.grant(b);
     sched.push_back({gb, &b});
-    L1_CHECK(gb == ga + kCadence + 1,
+    L1_CHECK(gb == ga + cadence_of(na) + 1,
              "the late grant landed at cycle " << gb << ", expected "
-                                               << (ga + kCadence + 1));
-    // A's own result is untouched by the late successor: still grant + BEATS+3.
-    idle_until(u, ga + kLatency, sched, "late grant: A drain");
+                                               << (ga + cadence_of(na) + 1));
+    // A's own result is untouched by the late successor: still grant + N + 3.
+    idle_until(u, ga + latency_of(na), sched, "late grant: A drain");
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(),
              "A's result moved when its regrant slot went unused");
     check_result(u, a, want_a, "op A with a late successor");
     u.advance();
-    idle_until(u, gb + kLatency, sched, "late grant: B drain");
+    idle_until(u, gb + latency_of(sched[1].n()), sched, "late grant: B drain");
     u.idle_inputs();
     u.present();
     L1_CHECK(u.out_valid(), "the late-granted op produced no result");
     check_result(u, b, want_b, "op B after a one-cycle bubble");
     u.advance();
+}
+
+// ===========================================================================
+// The phased walk itself: occupancy, the served-lane partition, and the
+// schedule the two follow
+//
+// Every case below builds its per-lane word layout EXPLICITLY, so the beat
+// count it exercises is a property of the stimulus and not of a generator's
+// seed. Each states the count it was built for and is held to it, which is
+// what makes "the port charged the wrong number of beats" a failure rather
+// than a different-but-consistent schedule.
+// ===========================================================================
+namespace {
+
+using WordMap = std::array<int, kLanes>;
+
+// A word-sized operation whose lane l names word `word[l]` of the line. Store
+// payloads are lane-distinctive so a beat that served the wrong lanes shows up
+// in the tap's data and not only in its enables.
+Op word_op(uint8_t which, uint32_t row, uint32_t mask, const WordMap& word,
+           uint16_t tag) {
+    Op op;
+    op.op = which;
+    op.row = row;
+    op.mask = mask;
+    op.size = kSzWord;
+    op.sgn = false;
+    op.tag = tag;
+    for (int l = 0; l < kLanes; l++) {
+        const size_t k = static_cast<size_t>(l);
+        op.off[k] = static_cast<uint32_t>(word[k]) * 4u;
+        op.payload[k] = 0x51A70000u ^ (static_cast<uint32_t>(l) * 0x01030507u) ^
+                        static_cast<uint32_t>(tag);
+    }
+    return op;
+}
+
+// Lane l owns word l: each phase's eight consecutive words are one whole
+// quarter, so every phase costs its one beat and the walk runs at the floor.
+WordMap packed_words() {
+    WordMap w{};
+    for (int l = 0; l < kLanes; l++) w[static_cast<size_t>(l)] = l;
+    return w;
+}
+
+// PHASE 0 SPANS ALL FOUR QUARTERS, every other phase exactly one. Its lanes
+// step the quarter on every lane (word (l%4)*8 + l/4), so the walk pays four
+// beats for phase 0 and one each for phases 1..3 — seven in total, the
+// smallest count that is neither the floor nor the ceiling.
+WordMap one_wide_phase_words() {
+    WordMap w{};
+    for (int l = 0; l < kLanes; l++) {
+        w[static_cast<size_t>(l)] = (l < kBeatLanes)
+                                        ? ((l % 4) * 8 + l / 4)
+                                        : ((l / 8) * 8 + (l % 8));
+    }
+    return w;
+}
+
+// EVERY PHASE SPANS ALL FOUR QUARTERS: the ceiling, 16 beats. Lane l takes
+// quarter l % 4 and the (l / 4)-th word of it, so all 32 words are distinct
+// and a word-sized store over the full mask is byte-disjoint.
+WordMap every_phase_wide_words() {
+    WordMap w{};
+    for (int l = 0; l < kLanes; l++) {
+        w[static_cast<size_t>(l)] = (l % 4) * 8 + l / 4;
+    }
+    return w;
+}
+
+// EVERY PHASE SPANS EXACTLY TWO QUARTERS: eight beats, and all 32 words
+// distinct so a full-mask word store stays byte-disjoint. Lanes are grouped
+// four at a time into a quarter, and the pair of quarters a phase reaches
+// alternates with the phase.
+WordMap two_quarter_phase_words() {
+    WordMap w{};
+    for (int l = 0; l < kLanes; l++) {
+        const int quarter = ((l / 4) % 2) + 2 * ((l / 8) % 2);
+        const int within = (l % 4) + 4 * ((l / 16) % 2);
+        w[static_cast<size_t>(l)] = quarter * 8 + within;
+    }
+    return w;
+}
+
+// The count a scenario built its stimulus for. At the UNBANKED shapes the
+// presence matrix is the identity for every operation, so the same stimulus
+// runs at exactly BEATS beats — which is the whole point of building those
+// variants: the scenario stays legal and its schedule pins collapse onto the
+// anchor rather than being skipped.
+void expect_beats(const Op& op, int64_t banked_n, const std::string& label) {
+    const int64_t want = kBanked ? banked_n : kBeats;
+    const int64_t got = beats_of(op);
+    L1_CHECK(got == want,
+             label << ": the stimulus walks " << got << " beats, not the "
+                   << want << " its layout was built for");
+}
+
+// Installs `row` with a distinctive line so a gather of it reads real data.
+void seed_line(Unit& u, uint32_t row, uint32_t key, const std::string& label) {
+    Op fill;
+    fill.op = kOpFill;
+    fill.row = row;
+    fill.mask = 0u;
+    fill.tag = static_cast<uint16_t>(0xD000u | row);
+    for (int l = 0; l < kLanes; l++) {
+        fill.off[static_cast<size_t>(l)] = static_cast<uint32_t>(l) * 4u;
+    }
+    for (int w = 0; w < kLineWords; w++) {
+        fill.payload[static_cast<size_t>(w)] =
+            key ^ (static_cast<uint32_t>(w) * 0x01020304u) ^ 0xF00D0000u;
+    }
+    run_and_check(u, fill, label);
+}
+
+}  // namespace
+
+TEST_CASE("L1DataArray: a phase spanning all four quarters costs four beats "
+          "and the operation regrants at grant + 7",
+          "[rtl][l1_data_array][walk]") {
+    Unit u;
+    seed_line(u, 70u, 0x11223344u, "wide-phase gather: install 70");
+
+    // Phase 0 steps the quarter on every lane; phases 1..3 each stay inside
+    // one. N = 4 + 1 + 1 + 1. run_and_check holds the whole schedule to that
+    // number: no result before grant + 7 + 3, the port busy through grant + 6
+    // and free from grant + 7, and every one of the seven beats' side channels
+    // in its own window. A DUT that charged the floor would regrant three
+    // cycles early and publish three cycles early; one that charged the
+    // ceiling would do both nine cycles late.
+    const Op rd = word_op(kOpGather, 70u, 0xFFFFFFFFu, one_wide_phase_words(),
+                          0x0777u);
+    expect_beats(rd, 7, "one wide phase");
+    run_and_check(u, rd, "gather with one four-quarter phase");
+
+    // WHY the extraction above is a real check: the eight lanes of phase 0 are
+    // spread over FOUR beats here, so every one of the run's beats writes a
+    // different subset of the phase's result slots and a result rank enabled
+    // per PHASE rather than per SERVED LANE would leave six of the eight slots
+    // holding the last beat's extraction. run_and_check compared all 32 lanes
+    // against the reference, which is where that fails. The partition itself —
+    // every lane served, none served twice — is asserted here so a mirror that
+    // had stopped covering the lanes could not quietly weaken that comparison.
+    const l1walk::Walk w = walk_of(rd);
+    if (kBanked) {
+        uint32_t covered = 0;
+        for (int i = 0; i < w.n; i++) covered |= w[i].served;
+        L1_CHECK(covered == 0xFFFFFFFFu,
+                 "the walk left lanes unserved: " << covered);
+        for (int i = 0; i < w.n; i++) {
+            for (int j = i + 1; j < w.n; j++) {
+                L1_CHECK((w[i].served & w[j].served) == 0u,
+                         "beats " << i << " and " << j << " both serve a lane, "
+                                  "so one result slot is written twice");
+            }
+        }
+    }
+}
+
+TEST_CASE("L1DataArray: the sixteen-beat ceiling walks every quarter of every "
+          "phase, tapping one quarter per beat",
+          "[rtl][l1_data_array][walk][scatter]") {
+    Unit u;
+    seed_line(u, 71u, 0x55667788u, "ceiling store: install 71");
+
+    // Every phase touches all four quarters, so the walk is 4 * 4 = 16 beats —
+    // the ceiling. The layout is byte-disjoint (all 32 words distinct at word
+    // size), so §5.2 leaves nothing undefined and every beat's tap is compared
+    // EXACTLY: run_and_check checks all sixteen beats' enables and data
+    // against the beat's own served lanes, which under the banked walk means
+    // each tap carries exactly one quarter's worth of enables and nothing
+    // outside it.
+    const Op st = word_op(kOpScatter, 71u, 0xFFFFFFFFu,
+                          every_phase_wide_words(), 0x1616u);
+    expect_beats(st, 16, "the ceiling store");
+    run_and_check(u, st, "sixteen-beat store");
+    check_line(u, 71u, "sixteen-beat store readback");
+    L1_CHECK(u.ref.undef_bytes == 0u,
+             "the ceiling layout produced " << u.ref.undef_bytes
+                 << " undefined bytes, so it was not byte-disjoint and its tap "
+                    "data comparisons were masked");
+
+    if (kBanked) {
+        // The per-beat quarter confinement, stated on the walk the DUT was
+        // held to: every beat's served lanes lie in ONE quarter, and the
+        // sixteen beats visit the phases in ascending order and the quarters
+        // in ascending order within each — the normative walk order, which is
+        // what fixes the cross-beat overwrite order at the external face.
+        const l1walk::Walk w = walk_of(st);
+        int prev_phase = -1;
+        int prev_quarter = -1;
+        for (int i = 0; i < w.n; i++) {
+            const int phase = w[i].phase;
+            const int quarter = w[i].quarter;
+            L1_CHECK(phase >= prev_phase,
+                     "beat " << i << " went back to phase " << phase);
+            L1_CHECK(phase != prev_phase || quarter > prev_quarter,
+                     "beat " << i << " revisited quarter " << quarter
+                             << " of phase " << phase << " out of order");
+            for (int l = 0; l < kLanes; l++) {
+                if (((w[i].served >> l) & 1u) == 0u) continue;
+                L1_CHECK(l1walk::lane_quarter(st.off[static_cast<size_t>(l)]) ==
+                             quarter,
+                         "beat " << i << " serves lane " << l
+                                 << ", which is not in quarter " << quarter);
+            }
+            prev_phase = phase;
+            prev_quarter = quarter;
+        }
+    }
+}
+
+TEST_CASE("L1DataArray: a one-lane operation costs the same four beats as a "
+          "densely packed warp",
+          "[rtl][l1_data_array][walk]") {
+    Unit u;
+    seed_line(u, 72u, 0x99AABBCCu, "floor: install 72");
+
+    // THE FLOOR HAS NO EARLY EXIT. One active lane leaves three phases empty
+    // and the fourth holding a single quarter, and the walk still pays one
+    // beat per phase — exactly what a full-mask packed warp pays. That is the
+    // property that makes a one-lane secondary drain cost the same as a hit,
+    // and a DUT that shortened an empty phase would publish this result three
+    // cycles early.
+    const WordMap packed = packed_words();
+    const Op lone = word_op(kOpGather, 72u, 1u << 21, packed, 0x0001u);
+    expect_beats(lone, kBeats, "the one-lane gather");
+    run_and_check(u, lone, "one-lane gather");
+
+    const Op dense = word_op(kOpGather, 72u, 0xFFFFFFFFu, packed, 0xFFFEu);
+    expect_beats(dense, kBeats, "the packed gather");
+    L1_CHECK(beats_of(lone) == beats_of(dense),
+             "a one-lane gather walked " << beats_of(lone)
+                 << " beats and a full-mask packed one " << beats_of(dense)
+                 << ": the walk has no population dependence");
+    run_and_check(u, dense, "densely packed gather");
+}
+
+TEST_CASE("L1DataArray: back-to-back operations of DIFFERENT walk lengths "
+          "regrant on the retiring one's own N",
+          "[rtl][l1_data_array][walk][timing]") {
+    Unit u;
+    seed_line(u, 73u, 0x0F1E2D3Cu, "mixed cadence: install 73");
+    seed_line(u, 74u, 0x4B5A6978u, "mixed cadence: install 74");
+
+    // The cadence claim is PER OPERATION, so the interesting stream is one
+    // whose links disagree: a seven-beat leader regrants at grant + 7 and a
+    // sixteen-beat successor then holds the port for its own sixteen. A port
+    // that paced on a fixed count would grant the successor at the wrong cycle
+    // in one direction or the other, and overlap_pair pins the grant to an
+    // equality rather than a bound.
+    const Op a = word_op(kOpGather, 73u, 0xFFFFFFFFu, one_wide_phase_words(),
+                         0x0707u);
+    const Op b = word_op(kOpGather, 74u, 0xFFFFFFFFu, every_phase_wide_words(),
+                         0x1010u);
+    expect_beats(a, 7, "the mixed-cadence leader");
+    expect_beats(b, 16, "the mixed-cadence successor");
+    if (kBanked) {
+        L1_CHECK(beats_of(a) != beats_of(b),
+                 "the pair must walk different lengths or the case says "
+                 "nothing a fixed cadence would not satisfy");
+    }
+    overlap_pair(u, a, b, "seven-beat leader under a sixteen-beat successor");
+
+    // The mirror, so neither ordering is the one that happens to work.
+    const Op c = word_op(kOpGather, 74u, 0xFFFFFFFFu, every_phase_wide_words(),
+                         0x2020u);
+    const Op d = word_op(kOpGather, 73u, 0xFFFFFFFFu, two_quarter_phase_words(),
+                         0x0808u);
+    expect_beats(c, 16, "the mirror leader");
+    expect_beats(d, 8, "the mirror successor");
+    overlap_pair(u, c, d, "sixteen-beat leader under an eight-beat successor");
+}
+
+TEST_CASE("L1DataArray: a same-row reader behind an eight-beat writer waits "
+          "that writer's own N + 3 cycles",
+          "[rtl][l1_data_array][walk][timing]") {
+    Unit u;
+    seed_line(u, 75u, 0x13571357u, "long-writer turnaround: install 75");
+
+    // The turnaround window is stage occupancy, not a count, so it must
+    // self-extend over a longer walk: an eight-beat store's writes are
+    // outstanding from its grant through grant + 10, and the same-row reader
+    // behind it is granted at grant + 11 and not before. Stated as an
+    // EQUALITY, with the reader granted and CONSUMED, so the ordering claim is
+    // carried by the data too — the read must see every one of the store's
+    // eight composed beats.
+    const Op st = word_op(kOpScatter, 75u, 0xFFFFFFFFu,
+                          two_quarter_phase_words(), 0x8888u);
+    expect_beats(st, 8, "the long writer");
+    u.ref.apply(st);
+
+    std::vector<Sched> sched;
+    const int64_t g = u.grant(st);
+    sched.push_back({g, &st});
+    const int64_t n = sched[0].n();
+
+    Op rd = word_op(kOpGather, 75u, 0xFFFFFFFFu, packed_words(), 0x7575u);
+    const auto want = u.ref.apply(rd);
+
+    for (int64_t t = g + 1; t < g + turnaround_of(n); t++) {
+        u.present_op(rd);
+        u.present();
+        L1_CHECK(u.stall(),
+                 "cycle " << t << ": a same-row reader was granted behind an "
+                             "eight-beat writer whose writes were still "
+                             "outstanding (its window runs to grant + "
+                          << (n + 2) << ")");
+        check_port(u, sched, t, "long-writer turnaround");
+        u.advance();
+    }
+    u.present_op(rd);
+    u.present();
+    L1_CHECK(!u.stall(),
+             "the same-row reader was still refused at the writer's grant + N "
+             "+ 3, after its last array write had been accepted");
+    const int64_t gr = u.cycle;
+    L1_CHECK(gr == g + turnaround_of(n),
+             "the reader landed at cycle " << gr << ", expected "
+                                           << (g + turnaround_of(n)));
+    check_port(u, sched, gr, "long-writer turnaround (grant cycle)");
+    u.advance();
+    idle_until(u, gr + latency_of(beats_of(rd)), sched,
+               "long-writer turnaround drain");
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(u.out_valid(), "the post-turnaround reader produced no result");
+    check_result(u, rd, want, "reader behind an eight-beat writer");
+    u.advance();
+    check_line(u, 75u, "row 75 after the eight-beat store");
+}
+
+TEST_CASE("L1DataArray: an empty phase still taps, with every byte enable "
+          "clear and nothing disturbed",
+          "[rtl][l1_data_array][walk][scatter]") {
+    Unit u;
+    seed_line(u, 76u, 0x2468ACE0u, "empty beat: install 76");
+
+    // Phase 1 has no active lane at all and phase 0 spans two quarters, so the
+    // walk is 2 + 1 + 1 + 1 = 5 beats and beat 2 is the empty phase's. It
+    // still costs its beat, it still taps, and its tap carries NOTHING: every
+    // enable clear, which is what keeps the consumer's accumulation a plain
+    // byte-enable-qualified merge with no per-beat population term.
+    WordMap word{};
+    for (int l = 0; l < kLanes; l++) {
+        // Phase 0's eight lanes take two quarters, four words each; the
+        // inactive phase's lanes take the words phase 0 left over in those
+        // same quarters, so nothing about the layout is special about them.
+        if (l < 4) {
+            word[static_cast<size_t>(l)] = l;
+        } else if (l < 8) {
+            word[static_cast<size_t>(l)] = 8 + (l - 4);
+        } else if (l < 12) {
+            word[static_cast<size_t>(l)] = 4 + (l - 8);
+        } else if (l < 16) {
+            word[static_cast<size_t>(l)] = 12 + (l - 12);
+        } else {
+            word[static_cast<size_t>(l)] = l;
+        }
+    }
+    // Lanes 8..15 inactive: at the four-phase shapes that is exactly phase 1,
+    // and it is the whole of what makes a beat empty.
+    const Op st = word_op(kOpScatter, 76u, 0xFFFF00FFu, word, 0x0E0Eu);
+    expect_beats(st, 5, "the empty-phase store");
+
+    const l1walk::Walk w = walk_of(st);
+    int empty = -1;
+    for (int i = 0; i < w.n; i++) {
+        if (w[i].served == 0u) {
+            L1_CHECK(empty < 0,
+                     "the layout produced more than one empty beat, so the "
+                     "case does not isolate the one it names");
+            empty = i;
+        }
+    }
+    // A single phase of LANES lanes has no second phase to leave empty, so the
+    // degenerate shape carries the store's other checks and not this one.
+    if (kBeats >= 2) {
+        L1_CHECK(empty >= 0, "the layout produced no empty beat at all");
+    }
+
+    const Line before = read_line(u, 76u, "empty beat: before");
+    u.ref.apply(st);
+    std::vector<Sched> sched;
+    const int64_t g = u.grant(st);
+    sched.push_back({g, &st});
+    const int64_t n = sched[0].n();
+    for (int64_t t = g + 1; t < g + latency_of(n); t++) {
+        u.idle_inputs();
+        u.present();
+        check_port(u, sched, t, "empty-phase store");
+        if (empty >= 0 && t == g + kTapFirst + empty) {
+            // The empty beat, read straight off the pins rather than through
+            // the record comparison: the pulse is present, the end marker is
+            // not, and not one byte is enabled.
+            L1_CHECK(u.tap_valid(),
+                     "the empty phase's beat published no tap at all, so a "
+                     "consumer counting taps would lose the run's alignment");
+            L1_CHECK(!u.tap_last(),
+                     "the empty phase's beat was marked as the run's last");
+            const ByteLine be = u.tap_be_bits();
+            int set = -1;
+            for (int i = 0; i < kLineBytes; i++) {
+                if (be[static_cast<size_t>(i)] != 0u) {
+                    set = i;
+                    break;
+                }
+            }
+            L1_CHECK(set < 0,
+                     "the empty phase's tap enabled byte " << set
+                         << ", so it would write a byte no lane named");
+        }
+        u.advance();
+    }
+    u.idle_inputs();
+    u.present();
+    L1_CHECK(u.out_valid(), "the empty-phase store never completed");
+    check_port(u, sched, g + latency_of(n), "empty-phase store (result cycle)");
+    u.advance();
+
+    // The line: exactly the active lanes' bytes and nothing else. The empty
+    // beat wrote nothing, so every byte its phase's INACTIVE lanes name must
+    // still hold what the install left there.
+    check_line(u, 76u, "empty-phase store readback");
+    const Line after = read_line(u, 76u, "empty beat: after");
+    for (int l = kBeatLanes; l < 2 * kBeatLanes && l < kLanes; l++) {
+        if (((st.mask >> l) & 1u) != 0u) continue;
+        const int wi = word[static_cast<size_t>(l)];
+        bool named_by_active = false;
+        for (int m = 0; m < kLanes; m++) {
+            if (((st.mask >> m) & 1u) == 0u) continue;
+            if (word[static_cast<size_t>(m)] == wi) named_by_active = true;
+        }
+        if (named_by_active) continue;
+        L1_CHECK(after[static_cast<size_t>(wi)] ==
+                     before[static_cast<size_t>(wi)],
+                 "word " << wi << ", named only by an INACTIVE lane of the "
+                            "empty phase, changed from "
+                         << before[static_cast<size_t>(wi)] << " to "
+                         << after[static_cast<size_t>(wi)]);
+    }
 }
