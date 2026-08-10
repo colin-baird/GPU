@@ -1,22 +1,24 @@
 // lsu_coalescer — the COALESCING UNIT (spec §5.2, §5.2.1's claim gate,
 // §5.3.3's coalescing↔cache boundary). It stands between the address-generation
-// FIFO and the L1 data cache and answers one question per cycle it is working:
+// FIFO and the L1 data cache and answers one question per line request:
 // "which 128-byte line does this warp touch next, and which of its lanes ride
 // that line?"
 //
-// It owns three things and nothing else:
+// It holds TWO SYMMETRIC ENTRY SLOTS, A and B. A slot owns everything one FIFO
+// entry needs and nothing else:
 //
 //   THE WORKING REGISTER   one warp's 32 addresses and 32 store words, unloaded
 //                          from the FIFO eight lanes per beat over four beats.
 //                          This is the sim's `current_entry_`, and it is the
-//                          ONLY copy of the warp's operand vectors in this
-//                          unit.
+//                          ONLY copy of that warp's operand vectors.
 //   THE RESIDUAL MASK      the lanes of that warp not yet serviced, seeded from
 //                          the entry's ACTIVE mask (§2.6) at unload and cleared
 //                          per retired line request.
-//   THE PRESENTATION       the registered command slot §5.3.3 requires on the
-//                          cache's client face. These flops ARE the slot; the
-//                          cache keeps no copy of it.
+//   THE PRESENTATION       the slot's own {line address, lane mask} pair, plus
+//                          its latched meta. The registered command slot
+//                          §5.3.3 requires on the cache's client face is a 2:1
+//                          selection between the two slots' halves; the cache
+//                          keeps no copy of it.
 //
 // Sim mirror: `CoalescingUnit` (sim/src/timing/coalescing_unit.cpp). Its
 // `leader_match_mask()` is the single source of truth for the GROUPING this
@@ -26,50 +28,129 @@
 // follow from that are enumerated below rather than absorbed.
 //
 // ---------------------------------------------------------------------
+// THE TWO ROLES, AND WHY TWO SLOTS EXIST AT ALL
+//
+// The cache's client face accepts a port-consuming command about every six
+// cycles. A single-slot unit cannot fill that: an entry's unload, election and
+// presentation are strictly after the previous entry's final outcome, so the
+// turnaround stacks on top of the attempt window instead of hiding under it.
+// The second slot exists to run entry k+1's FIFO unload and its FIRST election
+// underneath entry k's attempt, so the successor is already elected and parked
+// when the seat frees.
+//
+// The two slots are identical hardware. What differs is the ROLE each holds at
+// a given cycle, and there is exactly one of each:
+//
+//   SENIOR   the slot holding the OLDER entry, and the sole owner of the cache
+//            client face. Everything on that face — PRESENT/WAIT, the
+//            valid/retry/outcome protocol, the re-elections a multi-group entry
+//            needs — is the senior slot's alone, run on the senior's own
+//            registers, and `cmd_tag_q` carries the SENIOR slot's warp.
+//   JUNIOR   the slot holding the YOUNGER entry. It owns the unload path (the
+//            FIFO heads are one shared resource, so only one slot unloads at a
+//            time), runs its own ELECT/MATCH as soon as its working register is
+//            complete, and then PARKS at READY. It never presents before the
+//            senior's final retire: line requests must issue in FIFO ENTRY
+//            ORDER, and the seat is what enforces that.
+//
+// The seat hands over on the senior's final retire. A junior sitting in MATCH
+// on that very cycle — or already parked in READY — raises valid on the
+// following cycle, which is what makes the steady-state cadence the cache's own
+// six rather than six plus a turnaround.
+//
+// STEADY STATE, with C = the senior entry k's acceptance cycle (single-group
+// entries, hits, distinct warps): entry k+1's start decision fires on k−1's
+// final-retire cycle C−1, its unload beats run C..C+3, its ELECT is C+4, its
+// MATCH is C+5 — which is entry k's outcome cycle — and it presents and is
+// accepted at C+6. Accept-to-accept cadence 6. Cold start and the single-entry
+// case are the serial schedule: BEATS+2 from the first unload cycle to a
+// standing valid (K1).
+//
+// ---------------------------------------------------------------------
+// THE START GATE
+//
+// Evaluated when the fill-target slot is EMPTY — or is FREEING on this cycle's
+// final retire — and the unload path is idle:
+//
+//   start = mh_valid_q
+//         && !(!mh_is_store_q && gb_busy_q[mh_warp_q])   // §5.2.1, loads only
+//         && !(mh_warp_q == any occupied slot's latched warp)   // §5.2
+//
+// The decision may fire COMBINATIONALLY on the freeing slot's final-retire
+// cycle. That costs no illegal path — `retire_now` is computed from registered
+// inputs (`cmd_done_q` / `cmd_retry_q`) and registered slot state — and the
+// steady-state schedule needs it: the successor's first unload beat has to land
+// on the cycle after the predecessor's outcome, not two cycles after.
+//
+// THE SAME-WARP TERM IS LOAD-BEARING TWICE.
+//   §5.2 BLOCKING PER WARP. One warp's transactions complete before that warp's
+//   next entry starts. A single-slot unit got that structurally; two slots must
+//   state it, and it applies to STORES exactly as it does to loads — the gather
+//   hazard covers only loads.
+//   THE `gb_busy_q` REGISTERED-LAG RACE. A claim is visible in `gb_busy_q` only
+//   the cycle AFTER `gcl_valid_q` pulses, so a gate read on the pulse cycle sees
+//   the buffer still free. The only claim that can be in that window is one this
+//   unit fired itself one cycle earlier, from a slot that is in ELECT and
+//   therefore occupied — so its warp is same-warp-blocked whatever `gb_busy_q`
+//   says. The lag can otherwise only hold a bit HIGH a cycle longer, which
+//   delays a start rather than admitting one.
+//
+// A FREEING SLOT IS NOT AN OCCUPIED ONE for either term: its last line request
+// retired on this very cycle, so §5.2's "completes all transactions" is
+// satisfied and its successor — same warp or not — may start here.
+//
+// ---------------------------------------------------------------------
 // THE ELECTION, AND WHY THE WIDE PINS DO NOT MOVE WITH IT
 //
-// §5.2's minimum-line-request rule, as three steps over the working register
-// and the residual, cut into TWO CYCLES at the leader's line address:
+// §5.2's minimum-line-request rule, as three steps over ONE SLOT's working
+// register and residual, cut into TWO CYCLES at the leader's line address:
 //
 //   SEED EDGE (the edge that ENTERS elect, not a cycle of its own)
 //   1. LEADER      the lowest set residual lane — a priority encode over the
 //                  residual mask alone, so lowest-index leadership is a
 //                  property of the formula rather than of a sweep direction.
-//                  It is REGISTERED in `leader_oh_q`, and the encode reads
-//                  `residual_d` — the residual's own next value — at the very
-//                  edge that loads the residual. The unload's last beat and a
-//                  retire's outcome are the ONLY two edges that move the
-//                  residual and are EXACTLY the two edges that enter ELECT, so
-//                  `leader_oh_q == priority_encode(residual_q)` holds for the
-//                  whole ELECT cycle by construction, at the cost of 32 flops
-//                  and no cycle at all.
+//                  It is REGISTERED in the slot's `leader_oh_q`, and the encode
+//                  reads `residual_d` — the residual's own next value — at the
+//                  very edge that loads the residual. That slot's unload last
+//                  beat and its retire's outcome are the ONLY two edges that
+//                  move its residual and are EXACTLY the two edges that enter
+//                  ELECT, so `leader_oh_q == priority_encode(residual_q)` holds
+//                  for the whole ELECT cycle by construction, at the cost of 32
+//                  flops and no cycle at all.
 //   ELECT CYCLE
 //   2. LEADER LINE the leader's line address (`addr[ADDR_W-1:OFF_W]`), selected
-//                  by AND-ORing the address columns against the REGISTERED
-//                  one-hot: LINE_ADDR_W one-bit reductions, not a 25-bit 32:1
-//                  mux. REGISTERED, into `cmd_line_addr_q` — the presentation's
-//                  own line pin serves as the leader-line register, so this
-//                  half of the split costs no wide flop.
+//                  by AND-ORing that slot's address columns against its
+//                  REGISTERED one-hot: LINE_ADDR_W one-bit reductions, not a
+//                  25-bit 32:1 mux. REGISTERED, into the slot's `line_addr_q`,
+//                  which doubles as the leader-line register for the next cycle.
 //   MATCH CYCLE
-//   3. MATCH       every residual lane whose line address EQUALS the REGISTERED
-//                  leader line — 32 parallel equality compares, a 1-to-N
-//                  broadcast, never associative matching (§5.2 says so
-//                  outright) — ANDed with the residual into `cmd_mask_q`.
+//   3. MATCH       every residual lane of that slot whose line address EQUALS
+//                  its REGISTERED leader line — 32 parallel equality compares, a
+//                  1-to-N broadcast, never associative matching (§5.2 says so
+//                  outright) — ANDed with the residual into the slot's `mask_q`.
 //
-// The residual the election reads is SETTLED: it moves only at the unload's
-// seeding edge and at a retire's outcome edge, never inside the ELECT/MATCH
+// A slot's residual is SETTLED across its own ELECT/MATCH pair: it moves only at
+// that slot's seeding edge and at that slot's retire outcome, never inside the
 // pair, so no outcome pin appears anywhere in the election cone. The leader
-// one-hot is settled for the same reason and over the same window.
+// one-hot is settled for the same reason and over the same window. The other
+// slot's election is a disjoint copy reading disjoint registers, so the two run
+// concurrently with no interlock at all.
 //
-// Only `{line_addr, mask, valid}` change between one warp's line requests. The
-// PER-LANE BYTE OFFSETS and the PER-LANE STORE WORDS are driven for ALL 32
-// lanes straight out of the working register and are WARP-CONSTANT for the
-// whole entry: the cache reads only the lanes named by `cmd_mask_q`, so the
-// lanes belonging to some other group of the same warp are ignored rather than
-// wrong. That is what keeps the second copy of a warp's operand vectors — the
-// ~2 K flops a per-request packing register would cost — out of this design
-// entirely. The two pins are pure bit-slices of flops, which is why they keep
-// their `_q` classification with no logic behind them.
+// THE ELECTION IS DUPLICATED, NOT MUXED. Each slot has its own leader-column
+// AND-OR and its own 32-lane compare bank, reading its own working register and
+// writing its own line and mask registers. Sharing one election between the
+// slots would put a 2:1 selection of 32 addresses at the head of both cones —
+// the two widest cones in the unit (below) — to save logic that is already
+// small next to the working registers themselves. Area doubles; no cone gains a
+// level.
+//
+// Only {line address, lane mask, valid} change between one warp's line
+// requests. The PER-LANE BYTE OFFSETS and the PER-LANE STORE WORDS are driven
+// for ALL 32 lanes straight out of the SENIOR slot's working register and are
+// WARP-CONSTANT for the whole entry: the cache reads only the lanes named by
+// `cmd_mask_q`, so the lanes belonging to some other group of the same warp are
+// ignored rather than wrong. That is what keeps a per-request packing register —
+// ~2 K flops per slot — out of this design entirely.
 //
 // ---------------------------------------------------------------------
 // THE CLIENT-FACE PROTOCOL, AS A REGISTERED PRODUCER CAN ACTUALLY DRIVE IT
@@ -100,13 +181,19 @@
 // two-clock protocol; `lsu_l1`'s THE CLIENT FACE IS MEMORYLESS states the
 // consumer's side of the same shape.
 //
+// HOLDING THE FIELDS IS A PER-SLOT PROPERTY, and the seat is what carries it to
+// the pins. The senior's own line, mask and meta registers are untouched from
+// its MATCH edge through its outcome — its election is not running, and the
+// JUNIOR's election writes only the junior's registers, which the seat select
+// is not pointing at. The seat hands over on the retire outcome edge, one cycle
+// AFTER the last cycle the cache may read the retiring command's fields.
+//
 // Neither outcome presents ON the outcome cycle, and the two then diverge:
 // a RETRY re-raises valid at OUTCOME+1 with the presentation registers
 // deliberately untouched — nothing is re-elected, which is why the retry path
-// is the cheap one — while a RETIRE walks the ELECT/MATCH pair for the lanes
-// that are left and re-presents at OUTCOME+3. Both delays sit inside the
-// cache's own ~6-cycle acceptance cadence for a port-consuming command; this
-// loop is not the bottleneck and was not shaped as though it were.
+// is the cheap one — while a RETIRE with lanes left walks the SENIOR's own
+// ELECT/MATCH pair and re-presents at OUTCOME+3. A retire with an empty
+// residual ends the entry and hands the seat over instead.
 //
 // WHAT THE CACHE SNAPSHOTS, AND WHEN. Holding the fields to the outcome is not
 // belt and braces: `lsu_l1` copies the whole wide record into the MSHR at its
@@ -116,57 +203,85 @@
 // happened yet.
 //
 // ---------------------------------------------------------------------
-// THE FLOW, PER FIFO ENTRY
+// THE FLOW, PER SLOT
 //
-//   IDLE     A visible meta head (`mh_valid_q`) starts an entry — UNLESS it is
-//            a LOAD whose warp's gather buffer is busy. §5.2.1's structural
-//            hazard is tested HERE, before the entry is touched, which is what
-//            keeps a blocked load OCCUPYING THE FIFO exactly as the sim's
-//            claim-before-pop does: `CoalescingUnit::evaluate` returns without
-//            popping while `gather_file_.current_busy(warp)`, counting the
-//            cycle as `gather_buffer_stall_cycles`, and the addr-FIFO
-//            occupancy a scheduler issue gate reads is the same on both sides
-//            as a result. A fully inactive LOAD waits on the gate too even
-//            though it will never claim — again the sim's behavior, which
-//            tests the direction before it knows the mask.
-//   UNLOAD   BEATS cycles, one `bh_pop` each, filling the working register
-//            eight lanes at a time; `mh_pop` rides the last beat, which is also
-//            where the meta is latched, the residual is seeded from
-//            `mh_mask_q`, and a LOAD's gather claim is armed — stores claim
+//   EMPTY    The slot is available. It takes the FIFO's meta head when the
+//            start gate above passes — including on the cycle the slot is
+//            freeing, which is the overlap the cadence rests on. §5.2.1's
+//            structural hazard is tested HERE, before the entry is touched,
+//            which is what keeps a blocked load OCCUPYING THE FIFO exactly as
+//            the sim's claim-before-pop does: `CoalescingUnit::evaluate` returns
+//            without popping while `gather_file_.current_busy(warp)`, counting
+//            the cycle as `gather_buffer_stall_cycles`. A fully inactive LOAD
+//            waits on the gate too even though it will never claim — again the
+//            sim's behavior, which tests the direction before it knows the mask.
+//   UNLOAD   BEATS cycles, one `bh_pop` each, filling this slot's working
+//            register eight lanes at a time; `mh_pop` rides the last beat, which
+//            is also where this slot's meta is latched, its residual is seeded
+//            from `mh_mask_q`, and a LOAD's gather claim is armed — stores claim
 //            nothing, and an `x0`-destination load STILL claims, because
 //            §5.2.1's drop rule executes at the gather file, on completion, not
 //            here. The last beat is the one event that happens exactly once per
 //            entry, which is why the claim hangs off it rather than off an
 //            election cycle. A FULLY INACTIVE entry (seed == 0, a divergent op
-//            with no live lane) completes right here: no line request, no
-//            gather claim, next entry. §5.2's residual seed is what makes that
-//            fall out rather than needing a special case downstream.
-//   ELECT    AND-OR the leader's line address out of the working register,
-//            against the one-hot registered on the edge that entered this
-//            cycle, and register the result. The working register is complete
-//            only at the unload's closing edge, so the first election cannot
-//            start before this cycle; every later one is entered from a retire.
+//            with no live lane) completes right here: no line request, no gather
+//            claim, the slot frees. §5.2's residual seed is what makes that fall
+//            out rather than needing a special case downstream. Only one slot
+//            unloads at a time — the FIFO heads are one resource — so the start
+//            gate is closed for the whole of this state.
+//   ELECT    AND-OR this slot's leader line out of its working register, against
+//            the one-hot registered on the edge that entered this cycle, and
+//            register the result. The working register is complete only at the
+//            unload's closing edge, so the first election cannot start before
+//            this cycle; every later one is entered from this slot's retire.
 //            `gcl_valid_q` stands here on the first.
-//   MATCH    Compare all 32 lanes against the registered leader line, register
-//            the group mask, raise valid for the cycle after.
-//   PRESENT  The slot stands until acceptance.
+//   MATCH    Compare all 32 of this slot's lanes against its registered leader
+//            line and register the group mask. If the seat is this slot's on the
+//            next cycle, valid rises with it.
+//   READY    The group is elected and parked, waiting for the seat. Reachable
+//            only by a JUNIOR: a senior in MATCH always holds the seat on the
+//            next cycle, so it goes straight to PRESENT.
+//   PRESENT  The slot holds the cache face and its valid stands until
+//            acceptance.
 //   WAIT     The slot's valid is down, its fields held, until the outcome.
-//            Retire clears the matched lanes from the residual and re-enters
-//            ELECT for what remains; retry re-presents the identical group with
-//            no election at all. An empty residual ends the entry.
+//            Retire clears the matched lanes from this slot's residual and
+//            re-enters ELECT for what remains; retry re-presents the identical
+//            group with no election at all. An empty residual ends the entry:
+//            the slot frees, the seat hands over, and the same cycle's start
+//            gate may refill this slot.
 //
-// BLOCKING PER WARP (§5.2) is structural here rather than enforced: there is
-// one working register and one residual, so the next entry cannot start until
-// this one's last line request has retired.
+// THE SEAT, AS A REGISTER. `senior_sel_q` names the slot that owns the cache
+// face. It hands over on the senior's free — a retire with an empty residual,
+// or a seed-empty unload — and it is re-pointed at an admitted slot whenever
+// that slot becomes the SOLE occupant, which is the only way an entry can be
+// the oldest without inheriting the seat. Because admissions happen in FIFO
+// order and the seat only ever moves to the other slot or to a sole occupant,
+// `senior_sel_q` names an occupied slot whenever either slot is occupied, and
+// it names the OLDER one whenever both are.
 //
-// THE CLAIM HAZARD IS TESTED IN EXACTLY ONE PLACE, and a second test at the
-// pulse would be dead logic rather than insurance. This unit is the ONLY
-// claimer of a gather buffer, so `gb_busy_q[w]` can rise only as a consequence
-// of its own pulse; and between the IDLE gate and that pulse the unit is never
-// back at IDLE (it is unloading the whole way), so no second entry can slip in
-// and claim the buffer in the window. The registered
-// lag on `gb_busy_q` only ever holds the bit HIGH a cycle longer, which delays
-// a start rather than admitting one.
+// ---------------------------------------------------------------------
+// THE CLAIM AND THE TAG ARE DIFFERENT SLOTS' FIELDS
+//
+// Two faces read a warp id, and with entries overlapping they read DIFFERENT
+// entries' warp ids on the same cycle:
+//
+//   THE CLAIM (`gcl_warp_q` / `gcl_dest_q` / `gcl_mask_q`) belongs to the
+//   FILLING slot. `gcl_valid_q` pulses the cycle after that slot's last unload
+//   beat, so the claim face selects by `claim_sel_q`, a bit written at exactly
+//   that edge. `gcl_mask_q` is that slot's residual, which at the pulse holds
+//   the untouched seed — the load completes when exactly these lanes have
+//   landed, and no lane can have been cleared yet because the entry's first
+//   line request has not been accepted.
+//   THE TAG (`cmd_tag_q`) belongs to the PRESENTING slot, and selects by
+//   `senior_sel_q` with everything else on the cache face.
+//
+// Per-slot warp and destination registers serve both; the two faces select from
+// them independently. `cmd_tag_q` carries that warp id in its low WARP_W bits,
+// zero above. The cache treats the tag as opaque and echoes it on the gather
+// writeback (`wb_tag_q`), where the gather file decodes the same low bits to
+// pick the buffer. Everything else the writeback needs — destination register,
+// expected mask — is latched at the CLAIM instead of riding the tag, which is
+// what keeps the tag this narrow.
 //
 // ---------------------------------------------------------------------
 // TIMING POSTURE OF THE ELECTION CONE
@@ -180,18 +295,19 @@
 // delay against a 6.667 ns period, with its worst launch on the OUTCOME pin
 // itself. Cutting it once, at the leader's line address, leaves 6.62 ns in the
 // half that runs encode -> select. Cutting it a second time, at the leader
-// ONE-HOT, is what the shipped shape does, and the three cones are:
+// ONE-HOT, is what the shipped shape does, and the three cones — per slot, and
+// identical between them — are:
 //
-//   SEED   `residual_q` & ~`cmd_mask_q` (or `mh_mask_q`) -> priority encode ->
+//   SEED   `residual_q` & ~`mask_q` (or `mh_mask_q`) -> priority encode ->
 //          `leader_oh_q`. The fold is one AND-NOT between two flops, absorbed
 //          into the encode's first LUT rank. No outcome pin launches into it —
 //          `cmd_done_q` reaches only the register's enable.
 //   ELECT  `leader_oh_q` + `lane_addr_q` -> 25 one-bit AND-OR column
-//          reductions -> `cmd_line_addr_q`. Four levels, and the widest of the
+//          reductions -> `line_addr_q`. Four levels, and the widest of the
 //          three: measured at 4.54 ns of the one-cut form's 6.62.
-//   MATCH  `cmd_line_addr_q` + `lane_addr_q` -> 32 x LINE_ADDR_W compares ->
-//          mask AND -> `cmd_mask_q`. Three levels off a 25-bit broadcast,
-//          measured at 5.55 ns — the binding cone of the shipped shape.
+//   MATCH  `line_addr_q` + `lane_addr_q` -> 32 x LINE_ADDR_W compares -> mask
+//          AND -> `mask_q`. Three levels off a 25-bit broadcast, measured at
+//          5.55 ns — the binding cone of the shipped shape.
 //
 // WHY THE COLUMN SELECT STAYED IN ELECT. The other way to shorten the one-cut
 // ELECT half is to register `leader_oh` at the ELECT edge and run the AND-OR
@@ -212,15 +328,13 @@
 // second cut is SCHEDULE-FREE: it moves an encode onto an edge the residual was
 // already taking, so ELECT and MATCH stay one cycle each.
 //
-// ---------------------------------------------------------------------
-// THE TAG CONVENTION
-//
-// `cmd_tag_q` carries the CLAIMING WARP'S ID in its low WARP_W bits, zero
-// above. The cache treats the tag as opaque and echoes it on the gather
-// writeback (`wb_tag_q`), where the gather file decodes the same low bits to
-// pick the buffer. Everything else the writeback needs — destination register,
-// expected mask — is latched at the CLAIM instead of riding the tag, which is
-// what keeps the tag this narrow.
+// THE SEAT SELECT IS THE ONE MUX THE SLOTS ADD. Every cache-face pin is a 2:1
+// selection between two registers, steered by `senior_sel_q` — itself a flop,
+// stable for the whole cycle. It lands on the flop -> cache-rank-load path,
+// which is where the slack is: the election cones above launch from and land in
+// the slots' OWN registers and never cross the select. The wide pins
+// (`cmd_off_q`, `cmd_data_q`) pay the same one level over what were plain flop
+// bit-slices.
 //
 // ---------------------------------------------------------------------
 // REGISTERED DIVERGENCES FROM THE TIMING MODEL (small-divergence policy)
@@ -236,20 +350,32 @@
 //       fixed BEATS+2, not a hazard-dependent one. Hidden under the cache's
 //       acceptance cadence for every warp after the first.
 //   K2  LINE-REQUEST CADENCE. Sim: one accepted request per cycle. Here: the
-//       cache's own client cadence, which is already a registered divergence of
-//       that unit and is not re-litigated here.
-//   K3  ELECTION PIPELINING (landed at the P24 round-2 timing remedy). A
-//       RETIRED line request's successor stands at OUTCOME+3 rather than
-//       OUTCOME+1: the retire commits the residual on the outcome edge and the
-//       ELECT/MATCH pair follows. A RETRIED one is unaffected at OUTCOME+1 —
-//       it re-presents registers that were never disturbed. Both are inside the
-//       ~6-cycle cadence the cache imposes on the same client face, so neither
-//       is observable in throughput.
+//       cache's own client cadence of six, which the two slots reach in steady
+//       state for successive single-group entries from distinct warps — the
+//       successor's unload and first election run underneath the incumbent's
+//       attempt, so the seat is the only serialization left. That cadence is
+//       already a registered divergence of `lsu_l1` and is not re-litigated
+//       here.
+//   K3  ELECTION PIPELINING, WITHIN ONE ENTRY. A RETIRED line request's
+//       successor stands at OUTCOME+3 rather than OUTCOME+1: the retire commits
+//       the residual on the outcome edge and the ELECT/MATCH pair follows. A
+//       RETRIED one is unaffected at OUTCOME+1 — it re-presents registers that
+//       were never disturbed. Both are inside the ~6-cycle cadence the cache
+//       imposes on the same client face, so neither is observable in throughput.
+//   K4  CROSS-WARP ENTRY OVERLAP. Sim: an entry is pulled from the addr FIFO
+//       only once its predecessor is fully serviced. Here a DIFFERENT warp's
+//       entry is unloaded — meta pop and all BEATS beat pops — while the
+//       incumbent's line requests are still in flight, so addr-FIFO occupancy
+//       drains up to one whole entry earlier than the sim's blocking pull. That
+//       occupancy is what §4.3's issue gate reads, so the divergence is visible
+//       upstream rather than local to this unit. §5.2's per-warp blocking is
+//       preserved exactly: it is the start gate's same-warp term here, and the
+//       overlap only ever admits a different warp.
 //
-// NOT A DIVERGENCE: FIFO OCCUPANCY UNDER THE CLAIM HAZARD. The gate sits at
-// IDLE, before the entry is touched, so a load blocked on a busy gather buffer
-// leaves its entry queued exactly as the sim's claim-before-pop does and the
-// addr-FIFO occupancy a scheduler issue gate reads matches tick for tick.
+// NOT A DIVERGENCE: FIFO OCCUPANCY UNDER THE CLAIM HAZARD. The gather-buffer
+// gate sits before the entry is touched, so a load blocked on a busy gather
+// buffer leaves its entry queued exactly as the sim's claim-before-pop does —
+// the hazard itself adds nothing to K4.
 //
 // ---------------------------------------------------------------------
 // CHANNEL CONTRACTS (timing_discipline.md classification, per port group)
@@ -257,11 +383,18 @@
 //   - mh_*_q / bh_*_q: REGISTERED forward, show-ahead FIFO heads.
 //   - bh_pop / mh_pop: COMBINATIONAL backward (producer = this unit, consumer =
 //     the addr FIFO). Each is illegal while its head is invalid.
-//   - gcl_*_q: REGISTERED forward, a one-cycle valid pulse.
+//   - gcl_*_q: REGISTERED forward, a one-cycle valid pulse. The field pins are a
+//     2:1 selection of the two slots' registers steered by the registered
+//     `claim_sel_q` — stable for the whole cycle, so REGISTERED forward stands.
 //   - gb_busy_q: REGISTERED forward from the gather file (asserted = blocking).
-//   - cmd_*_q: REGISTERED forward — this unit's flops ARE §5.3.3's command
-//     slot. cmd_stall: COMBINATIONAL backward from the cache.
+//   - cmd_*_q: REGISTERED forward — the two slots' flops ARE §5.3.3's command
+//     slot, and the pins are a 2:1 selection between them steered by the
+//     registered `senior_sel_q`. The pins carry a 2:1 selection rather than a
+//     bare flop output, but no logic that is unstable within a cycle, which is
+//     what the classification asks. cmd_stall: COMBINATIONAL backward from the
+//     cache.
 //   - cmd_done_q / cmd_retry_q / cmd_reason_q: REGISTERED forward, the outcome.
+//     They are routed to the one slot in WAIT, which is always the senior.
 //
 // INPUT CONTRACTS (the producer owns them)
 //
@@ -279,9 +412,9 @@
 //   - Every active lane's address is naturally aligned for `mh_size_q` and
 //     therefore lies wholly inside one line (§5.1); inactive lanes are
 //     don't-care and are excluded by the residual seed before they can be read.
-//   - `gb_busy_q` reflects a claim by the cycle after `gcl_valid_q`. Nothing
-//     here re-tests it inside an entry, and the next entry's gate is at least
-//     BEATS+1 cycles later, so the registered lag is never raced.
+//   - `gb_busy_q` reflects a claim by the cycle after `gcl_valid_q`. The start
+//     gate may be evaluated inside that one-cycle lag; its same-warp term is
+//     what closes the race, as THE START GATE above sets out.
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement survives the yosys default
@@ -343,9 +476,10 @@ module lsu_coalescer #(
     // -----------------------------------------------------------------
     // L1 client face — the command slot out (§5.3.3's registered forward edge)
     // -----------------------------------------------------------------
-    // These flops ARE the slot. `cmd_off_q` and `cmd_data_q` are warp-constant
-    // bit-slices of the working register and do not change between one warp's
-    // line requests.
+    // The presenting slot's flops ARE the slot; these pins select between the
+    // two slots' halves. `cmd_off_q` and `cmd_data_q` are warp-constant slices
+    // of the presenting slot's working register and do not change between one
+    // warp's line requests.
     output logic                                 cmd_valid_q,
     output logic                                 cmd_is_store_q,
     output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_q,
@@ -370,8 +504,8 @@ module lsu_coalescer #(
     // -----------------------------------------------------------------
     // Status out (REGISTERED forward, observability)
     // -----------------------------------------------------------------
-    // No entry held, nothing presented, no attempt outstanding — the
-    // coalescer's half of a quiescence check.
+    // No entry held in either slot, nothing presented, no attempt outstanding —
+    // the coalescer's half of a quiescence check.
     output logic                                 idle_q
 );
 
@@ -379,6 +513,11 @@ module lsu_coalescer #(
     localparam int unsigned LINE_ADDR_W = ADDR_W - OFF_W;
     localparam int unsigned BEATS       = LANES / BEAT_LANES;
     localparam int unsigned BCNT_W      = (BEATS > 1) ? $clog2(BEATS) : 1;
+
+    // Two entry slots, A (index 0) and B (index 1). The count is structural
+    // rather than a knob: the roles are SENIOR and JUNIOR, one of each, and
+    // every slot pointer below is the single bit that names one of two.
+    localparam int unsigned SLOTS = 2;
 
     // The beat counter's increment, part-selected rather than cast (apostrophe
     // casts are outside the frontend-intersection subset).
@@ -417,124 +556,87 @@ module lsu_coalescer #(
     end
     endgenerate
 
-    // ---- state --------------------------------------------------------------
+    // ---- per-slot state -------------------------------------------------------
     typedef enum logic [2:0] {
-        CO_IDLE    = 3'd0,
-        CO_UNLOAD  = 3'd1,
-        CO_ELECT   = 3'd2,
-        CO_MATCH   = 3'd3,
-        CO_PRESENT = 3'd4,
-        CO_WAIT    = 3'd5
-    } coal_state_e;
+        SL_EMPTY   = 3'd0,
+        SL_UNLOAD  = 3'd1,
+        SL_ELECT   = 3'd2,
+        SL_MATCH   = 3'd3,
+        SL_READY   = 3'd4,
+        SL_PRESENT = 3'd5,
+        SL_WAIT    = 3'd6
+    } slot_state_e;
 
-    coal_state_e            state_q;
-    coal_state_e            state_d;
+    slot_state_e            slot_state_q [SLOTS];
+    slot_state_e            slot_state_d [SLOTS];
+    logic [LANES-1:0]       residual_q   [SLOTS];
+
+    // The elected leader, one-hot over that slot's residual. Registered on the
+    // same edge as `residual_q` and from the same value, so it is settled for
+    // the whole ELECT cycle — see THE ELECTION in the header.
+    logic [LANES-1:0]       leader_oh_q  [SLOTS];
+
+    // THE WORKING REGISTERS — one per slot, the sim's `current_entry_`, and the
+    // only copy of each warp's operand vectors anywhere in the unit.
+    logic [ADDR_W-1:0]      lane_addr_q  [SLOTS][LANES];
+    logic [WORD_W-1:0]      lane_data_q  [SLOTS][LANES];
+
+    // The per-slot presentation halves the cache face selects between.
+    logic [LINE_ADDR_W-1:0] line_addr_q  [SLOTS];
+    logic [LANES-1:0]       mask_q       [SLOTS];
+
+    // The per-slot latched meta. The warp and destination fields serve two
+    // faces that select from them independently — see THE CLAIM AND THE TAG.
+    logic [SLOTS-1:0]       meta_is_store_q;
+    logic [SLOTS-1:0]       meta_signed_q;
+    logic [1:0]             meta_size_q  [SLOTS];
+    logic [WARP_W-1:0]      meta_warp_q  [SLOTS];
+    logic [4:0]             meta_dest_q  [SLOTS];
+
+    // The beat counter is SHARED: only one slot unloads at a time, and each
+    // unload runs exactly BEATS beats, so the counter is always aligned with
+    // whichever slot is filling.
     logic [BCNT_W-1:0]      beat_cnt_q;
-    logic [LANES-1:0]       residual_q;
 
-    // The elected leader, one-hot over the residual. Registered on the same
-    // edge as `residual_q` and from the same value, so it is settled for the
-    // whole ELECT cycle — see THE ELECTION below.
-    logic [LANES-1:0]       leader_oh_q;
+    // The three one-bit pointers, each naming one of two slots.
+    //   fill_sel_q   the slot the next admitted entry goes to; toggles on every
+    //                admission, which is what keeps admissions in FIFO order.
+    //   senior_sel_q the seat: the slot that owns the cache face.
+    //   claim_sel_q  the slot whose fields the gather claim face shows.
+    logic                   fill_sel_q;
+    logic                   senior_sel_q;
+    logic                   claim_sel_q;
 
-    // THE WORKING REGISTER — the sim's `current_entry_`, and the only copy of
-    // this warp's operand vectors anywhere in the unit.
-    logic [ADDR_W-1:0]      lane_addr_q [LANES];
-    logic [WORD_W-1:0]      lane_data_q [LANES];
-
-    // ---- the start gate (§5.2.1's structural hazard) --------------------------
-    // Tested on the meta head BEFORE the entry is pulled, which is what holds a
-    // blocked load in the FIFO the way the sim's claim-before-pop does. The
-    // qualification by `mh_valid_q` also keeps an invalid head's warp field out
-    // of the busy-vector index.
-    logic start_block;
-
-    assign start_block = mh_valid_q && !mh_is_store_q && gb_busy_q[mh_warp_q];
+    // ---- per-slot combinational -----------------------------------------------
+    logic [SLOTS-1:0]       unload_beat_s;
+    logic [SLOTS-1:0]       unload_last_s;
+    logic [SLOTS-1:0]       retire_now_s;
+    logic [SLOTS-1:0]       retry_now_s;
+    logic [SLOTS-1:0]       slot_frees;      // goes EMPTY at this edge
+    logic [SLOTS-1:0]       slot_vacant;     // EMPTY now, or freeing at this edge
+    logic [SLOTS-1:0]       admit_oh;        // takes the meta head at this edge
+    logic [SLOTS-1:0]       raise_oh;        // raises cmd_valid_q at this edge
+    logic [SLOTS-1:0]       senior_oh_q;
+    logic [SLOTS-1:0]       senior_hand_oh;
+    logic [LANES-1:0]       next_residual [SLOTS];
+    logic [LANES-1:0]       residual_d    [SLOTS];
+    logic [LANES-1:0]       leader_oh_d   [SLOTS];
+    logic [LINE_ADDR_W-1:0] leader_line   [SLOTS];
+    logic [LANES-1:0]       match         [SLOTS];
 
     // ---- the unload -----------------------------------------------------------
-    logic unload_beat;
-    logic unload_last;
+    // The FIFO heads are one resource, so the start gate stays closed for the
+    // whole of a slot's UNLOAD — including its last beat, where the meta head
+    // still belongs to the entry being filled and would be misread by a gate.
+    logic unload_idle;
     logic seed_empty;
 
-    assign unload_beat = (state_q == CO_UNLOAD) && bh_valid_q;
-    // BEATS is a power of two (guarded), so "every counter bit set" IS the last
-    // beat and no width-matched comparison constant is needed.
-    assign unload_last = unload_beat && (&beat_cnt_q);
+    assign unload_idle = (slot_state_q[0] != SL_UNLOAD) && (slot_state_q[1] != SL_UNLOAD);
     // A divergent op with no live lane: nothing to request, nothing to claim.
     assign seed_empty  = (mh_mask_q == '0);
 
-    assign bh_pop = unload_beat;
-    assign mh_pop = unload_last;
-
-    // ---- the election (§5.2), cut into three cones -----------------------------
-    // §5.2's rule is cut twice — at the leader's ONE-HOT and at the leader's
-    // LINE ADDRESS — into two cycles and one register load:
-    //
-    //   SEED   priority-encodes the residual's NEXT value into `leader_oh_q`,
-    //          on the edge that loads the residual. Not a cycle: the unload's
-    //          last beat and a retire's outcome are the only edges that move
-    //          the residual and are exactly the edges that enter ELECT.
-    //   ELECT  selects the leader's line address by AND-OR over the address
-    //          columns, against the REGISTERED one-hot, and registers it in
-    //          `cmd_line_addr_q` — the presentation's own line pin, so the
-    //          leader line costs no second register.
-    //   MATCH  compares every lane's line address against that REGISTERED line,
-    //          ANDs the residual in, and registers `cmd_mask_q`.
-    //
-    // The header's TIMING POSTURE section carries the measurements behind both
-    // cuts, and the reason the column select stayed in ELECT rather than moving
-    // behind the registered one-hot into MATCH.
-    logic                   retire_now;
-    logic                   retry_now;
-    logic [LANES-1:0]       next_residual;
-    logic [LANES-1:0]       residual_d;
-    logic [LANES-1:0]       leader_oh_d;
-    logic [LINE_ADDR_W-1:0] leader_line;
-    logic [LANES-1:0]       match;
-
-    assign retire_now = (state_q == CO_WAIT) && cmd_done_q && !cmd_retry_q;
-    assign retry_now  = (state_q == CO_WAIT) && cmd_done_q && cmd_retry_q;
-    // The lanes still owed once the retiring group is subtracted. One AND-NOT
-    // off two registers, taken on the outcome cycle and nowhere else.
-    assign next_residual = residual_q & ~cmd_mask_q;
-    // The residual's next value, and the only mask the leader encode reads.
-    // The two arms are mutually exclusive by state (`unload_last` is CO_UNLOAD,
-    // `retire_now` is CO_WAIT), so the select is a formality that keeps one
-    // expression feeding both registers.
-    assign residual_d = unload_last ? mh_mask_q : next_residual;
-
-    // genvars declared outside the loop headers, and every loop inside an
-    // explicit generate region: Quartus Lite rejects both inline forms
-    // (rtl_coding_standard.md § The subset is pinned empirically).
-    genvar gi;
-    genvar gb;
-
-    generate
-    for (gi = 0; gi < LANES; gi++) begin : g_leader
-        if (gi == 0) begin : g_first
-            assign leader_oh_d[gi] = residual_d[0];
-        end else begin : g_rest
-            assign leader_oh_d[gi] = residual_d[gi] && (residual_d[gi-1:0] == '0);
-        end
-    end
-    endgenerate
-
-    generate
-    for (gb = 0; gb < LINE_ADDR_W; gb++) begin : g_leader_line
-        logic [LANES-1:0] line_col;
-        for (gi = 0; gi < LANES; gi++) begin : g_col
-            assign line_col[gi] = lane_addr_q[gi][OFF_W + gb];
-        end
-        assign leader_line[gb] = |(leader_oh_q & line_col);
-    end
-    endgenerate
-
-    generate
-    for (gi = 0; gi < LANES; gi++) begin : g_match
-        assign match[gi] = residual_q[gi]
-                        && (lane_addr_q[gi][ADDR_W-1:OFF_W] == cmd_line_addr_q);
-    end
-    endgenerate
+    assign bh_pop = |unload_beat_s;
+    assign mh_pop = |unload_last_s;
 
     // ---- the client-face handshake -------------------------------------------
     // Acceptance is the cache's own `lu_accept` seen from this side; see the
@@ -544,88 +646,248 @@ module lsu_coalescer #(
 
     assign cmd_accept = cmd_valid_q && !cmd_stall;
 
+    // ---- the seat -------------------------------------------------------------
+    // `senior_hand_oh` is the seat AFTER this cycle's handover and is what the
+    // presentation protocol keys on. `senior_sel_d` additionally re-points the
+    // seat at an admitted sole occupant; that correction can only ever elect a
+    // slot entering UNLOAD, so it never changes who may raise valid.
+    logic senior_frees;
+    logic senior_hand_sel;
+    logic senior_sel_d;
+    logic fill_slot_vacant;
+    logic other_slot_vacant;
+    logic start_fire;
+
+    assign senior_oh_q     = {senior_sel_q, ~senior_sel_q};
+    assign senior_frees    = |(senior_oh_q & slot_frees);
+    assign senior_hand_sel = senior_frees ? ~senior_sel_q : senior_sel_q;
+    assign senior_hand_oh  = {senior_hand_sel, ~senior_hand_sel};
+
+    assign fill_slot_vacant  = fill_sel_q ? slot_vacant[1] : slot_vacant[0];
+    assign other_slot_vacant = fill_sel_q ? slot_vacant[0] : slot_vacant[1];
+
+    assign senior_sel_d = (start_fire && other_slot_vacant) ? fill_sel_q : senior_hand_sel;
+
+    // ---- the start gate -------------------------------------------------------
+    // Tested on the meta head BEFORE the entry is pulled, which is what holds a
+    // blocked load in the FIFO the way the sim's claim-before-pop does. The
+    // qualification by `mh_valid_q` also keeps an invalid head's warp field out
+    // of the busy-vector index. See THE START GATE in the header for why the
+    // same-warp term carries both §5.2's per-warp blocking and the `gb_busy_q`
+    // lag race, and why a FREEING slot is not an occupied one.
+    logic gather_block;
+    logic warp_conflict;
+
+    assign gather_block  = mh_valid_q && !mh_is_store_q && gb_busy_q[mh_warp_q];
+    assign warp_conflict = (!slot_vacant[0] && (meta_warp_q[0] == mh_warp_q))
+                        || (!slot_vacant[1] && (meta_warp_q[1] == mh_warp_q));
+    assign start_fire    = mh_valid_q && !gather_block && !warp_conflict
+                        && unload_idle && fill_slot_vacant;
+
+    assign admit_oh = start_fire ? {fill_sel_q, ~fill_sel_q} : {SLOTS{1'b0}};
+
+    // ---- the election (§5.2), cut into three cones, one copy per slot ---------
+    // §5.2's rule is cut twice — at the leader's ONE-HOT and at the leader's
+    // LINE ADDRESS — into two cycles and one register load:
+    //
+    //   SEED   priority-encodes this slot's residual NEXT value into its
+    //          `leader_oh_q`, on the edge that loads the residual. Not a cycle:
+    //          the slot's last unload beat and its retire's outcome are the only
+    //          edges that move its residual and are exactly the edges that enter
+    //          ELECT.
+    //   ELECT  selects the leader's line address by AND-OR over this slot's
+    //          address columns, against its REGISTERED one-hot, and registers it
+    //          in `line_addr_q`, which doubles as the registered leader LINE.
+    //   MATCH  compares every lane's line address against that REGISTERED line,
+    //          ANDs the residual in, and registers `mask_q`.
+    //
+    // The header's TIMING POSTURE section carries the measurements behind both
+    // cuts, the reason the column select stayed in ELECT rather than moving
+    // behind the registered one-hot into MATCH, and why the two copies are not
+    // one shared bank behind a mux.
+
+    // genvars declared outside the loop headers, and every loop inside an
+    // explicit generate region: Quartus Lite rejects both inline forms
+    // (rtl_coding_standard.md § The subset is pinned empirically).
+    genvar gs;
+    genvar gi;
+    genvar gb;
+
+    generate
+    for (gs = 0; gs < SLOTS; gs++) begin : g_slot
+        assign unload_beat_s[gs] = (slot_state_q[gs] == SL_UNLOAD) && bh_valid_q;
+        // BEATS is a power of two (guarded), so "every counter bit set" IS the
+        // last beat and no width-matched comparison constant is needed.
+        assign unload_last_s[gs] = unload_beat_s[gs] && (&beat_cnt_q);
+
+        // Only the senior ever holds the cache face, so only the senior can be
+        // in SL_WAIT — the outcome routes to the one slot that is.
+        assign retire_now_s[gs] = (slot_state_q[gs] == SL_WAIT) && cmd_done_q && !cmd_retry_q;
+        assign retry_now_s[gs]  = (slot_state_q[gs] == SL_WAIT) && cmd_done_q && cmd_retry_q;
+
+        // The lanes still owed once the retiring group is subtracted. One
+        // AND-NOT off two of this slot's registers, taken on the outcome cycle
+        // and nowhere else.
+        assign next_residual[gs] = residual_q[gs] & ~mask_q[gs];
+        // The residual's next value, and the only mask the leader encode reads.
+        // The two arms are mutually exclusive by state (`unload_last_s` is
+        // SL_UNLOAD, `retire_now_s` is SL_WAIT), so the select is a formality
+        // that keeps one expression feeding both registers.
+        assign residual_d[gs] = unload_last_s[gs] ? mh_mask_q : next_residual[gs];
+
+        assign slot_frees[gs]  = (unload_last_s[gs] && seed_empty)
+                              || (retire_now_s[gs] && (next_residual[gs] == '0));
+        assign slot_vacant[gs] = (slot_state_q[gs] == SL_EMPTY) || slot_frees[gs];
+
+        // A slot raises valid when it holds the seat on the next cycle and its
+        // group is already registered. SL_READY is the junior's parking state;
+        // a senior in SL_MATCH holds the seat by construction and so never
+        // parks.
+        assign raise_oh[gs] = senior_hand_oh[gs]
+                           && ((slot_state_q[gs] == SL_MATCH)
+                               || (slot_state_q[gs] == SL_READY));
+
+        for (gi = 0; gi < LANES; gi++) begin : g_leader
+            if (gi == 0) begin : g_first
+                assign leader_oh_d[gs][gi] = residual_d[gs][0];
+            end else begin : g_rest
+                assign leader_oh_d[gs][gi] = residual_d[gs][gi]
+                                          && (residual_d[gs][gi-1:0] == '0);
+            end
+        end
+
+        for (gb = 0; gb < LINE_ADDR_W; gb++) begin : g_leader_line
+            logic [LANES-1:0] line_col;
+            for (gi = 0; gi < LANES; gi++) begin : g_col
+                assign line_col[gi] = lane_addr_q[gs][gi][OFF_W + gb];
+            end
+            assign leader_line[gs][gb] = |(leader_oh_q[gs] & line_col);
+        end
+
+        for (gi = 0; gi < LANES; gi++) begin : g_match
+            assign match[gs][gi] = residual_q[gs][gi]
+                                && (lane_addr_q[gs][gi][ADDR_W-1:OFF_W] == line_addr_q[gs]);
+        end
+    end
+    endgenerate
+
     // ---- control --------------------------------------------------------------
     always_comb begin
-        state_d = state_q;
-        case (state_q)
-            CO_IDLE: begin
-                if (mh_valid_q && !start_block) begin
-                    state_d = CO_UNLOAD;
+        for (int unsigned s = 0; s < SLOTS; s++) begin
+            slot_state_d[s] = slot_state_q[s];
+            case (slot_state_q[s])
+                SL_EMPTY: begin
+                    if (admit_oh[s]) begin
+                        slot_state_d[s] = SL_UNLOAD;
+                    end
                 end
-            end
-            CO_UNLOAD: begin
-                if (unload_last) begin
-                    state_d = seed_empty ? CO_IDLE : CO_ELECT;
+                SL_UNLOAD: begin
+                    if (unload_last_s[s]) begin
+                        slot_state_d[s] = seed_empty ? SL_EMPTY : SL_ELECT;
+                    end
                 end
-            end
-            CO_ELECT: begin
-                state_d = CO_MATCH;
-            end
-            CO_MATCH: begin
-                state_d = CO_PRESENT;
-            end
-            CO_PRESENT: begin
-                if (cmd_accept) begin
-                    state_d = CO_WAIT;
+                SL_ELECT: begin
+                    slot_state_d[s] = SL_MATCH;
                 end
-            end
-            CO_WAIT: begin
-                // A RETRY re-presents the group that is already in the
-                // presentation registers: no re-election, nothing reloaded.
-                // A RETIRE walks the election again for the lanes that are
-                // left, or ends the entry.
-                if (retry_now) begin
-                    state_d = CO_PRESENT;
-                end else if (retire_now) begin
-                    state_d = (next_residual != '0) ? CO_ELECT : CO_IDLE;
+                SL_MATCH: begin
+                    slot_state_d[s] = raise_oh[s] ? SL_PRESENT : SL_READY;
                 end
-            end
-            default: state_d = CO_IDLE;
-        endcase
+                SL_READY: begin
+                    if (raise_oh[s]) begin
+                        slot_state_d[s] = SL_PRESENT;
+                    end
+                end
+                SL_PRESENT: begin
+                    if (cmd_accept) begin
+                        slot_state_d[s] = SL_WAIT;
+                    end
+                end
+                SL_WAIT: begin
+                    // A RETRY re-presents the group that is already in this
+                    // slot's presentation registers: no re-election, nothing
+                    // reloaded. A RETIRE walks this slot's election again for
+                    // the lanes that are left, or ends the entry — and a slot
+                    // ending its entry may take the next one on the same cycle.
+                    if (retry_now_s[s]) begin
+                        slot_state_d[s] = SL_PRESENT;
+                    end else if (retire_now_s[s]) begin
+                        if (next_residual[s] != '0) begin
+                            slot_state_d[s] = SL_ELECT;
+                        end else begin
+                            slot_state_d[s] = admit_oh[s] ? SL_UNLOAD : SL_EMPTY;
+                        end
+                    end
+                end
+                default: slot_state_d[s] = SL_EMPTY;
+            endcase
+        end
     end
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            state_q     <= CO_IDLE;
-            beat_cnt_q  <= '0;
-            residual_q  <= '0;
-            leader_oh_q <= '0;
-            cmd_valid_q <= 1'b0;
-            gcl_valid_q <= 1'b0;
-            idle_q      <= 1'b1;
+            for (int unsigned s = 0; s < SLOTS; s++) begin
+                slot_state_q[s] <= SL_EMPTY;
+                residual_q[s]   <= '0;
+                leader_oh_q[s]  <= '0;
+            end
+            beat_cnt_q   <= '0;
+            fill_sel_q   <= 1'b0;
+            senior_sel_q <= 1'b0;
+            claim_sel_q  <= 1'b0;
+            cmd_valid_q  <= 1'b0;
+            gcl_valid_q  <= 1'b0;
+            idle_q       <= 1'b1;
         end else begin
-            state_q <= state_d;
-            idle_q  <= (state_d == CO_IDLE);
+            for (int unsigned s = 0; s < SLOTS; s++) begin
+                slot_state_q[s] <= slot_state_d[s];
 
-            // The unload walks the beats and, on the last one, seeds the
-            // residual from §5.2's active mask. Otherwise the residual moves
-            // only on a retire — the election reads a mask that is settled for
-            // the whole ELECT/MATCH pair.
-            //
-            // The leader one-hot rides the SAME edge, encoded from the SAME
-            // value: those two edges are exactly the ones that enter ELECT, so
-            // registering the encode here rather than in the ELECT cycle is
-            // free of schedule and leaves ELECT with the column select alone.
-            if (unload_beat) begin
+                // A slot's unload walks the beats and, on the last one, seeds
+                // its residual from §5.2's active mask. Otherwise its residual
+                // moves only on its own retire — the election reads a mask that
+                // is settled for the whole ELECT/MATCH pair.
+                //
+                // The leader one-hot rides the SAME edge, encoded from the SAME
+                // value: those two edges are exactly the ones that enter ELECT,
+                // so registering the encode here rather than in the ELECT cycle
+                // is free of schedule and leaves ELECT with the column select
+                // alone.
+                if (unload_last_s[s] || retire_now_s[s]) begin
+                    residual_q[s]  <= residual_d[s];
+                    leader_oh_q[s] <= leader_oh_d[s];
+                end
+            end
+
+            // Both slots are EMPTY next cycle exactly when nothing is presented
+            // and no attempt is outstanding: PRESENT and WAIT are slot states,
+            // and `cmd_valid_q` can only be set for a slot entering PRESENT.
+            idle_q <= (slot_state_d[0] == SL_EMPTY) && (slot_state_d[1] == SL_EMPTY);
+
+            if (|unload_beat_s) begin
                 beat_cnt_q <= beat_cnt_q + BCNT_ONE;
             end
-            if (unload_last || retire_now) begin
-                residual_q  <= residual_d;
-                leader_oh_q <= leader_oh_d;
+            if (start_fire) begin
+                fill_sel_q <= ~fill_sel_q;
             end
+            senior_sel_q <= senior_sel_d;
 
             // The claim (§5.2.1), armed by the unload's last beat rather than
-            // by the ELECT cycle: ELECT is now entered once per LINE REQUEST,
-            // and a load claims once per ENTRY. The last unload beat is the one
-            // event that happens exactly once per entry and already carries the
-            // whole condition — the meta head's direction and its active mask —
-            // and the buffer is known free from the IDLE gate.
-            gcl_valid_q <= unload_last && !seed_empty && !mh_is_store_q;
+            // by the ELECT cycle: ELECT is entered once per LINE REQUEST, and a
+            // load claims once per ENTRY. The last unload beat is the one event
+            // that happens exactly once per entry and already carries the whole
+            // condition — the meta head's direction and its active mask — and
+            // the buffer is known free from the start gate. `claim_sel_q` is
+            // written on the same edge so the claim face shows the FILLING
+            // slot's fields on the pulse cycle, whichever slot that is.
+            gcl_valid_q <= (|unload_last_s) && !seed_empty && !mh_is_store_q;
+            if (|unload_last_s) begin
+                claim_sel_q <= unload_last_s[1];
+            end
 
-            // Valid rises with the group MATCH just registered, or with a
-            // re-presentation of the group already in the registers, and falls
-            // the cycle after the cache took the command.
-            if ((state_q == CO_MATCH) || retry_now) begin
+            // Valid rises with a group MATCH just registered by the slot taking
+            // the seat, with a parked junior inheriting the seat, or with a
+            // re-presentation of the group already in the senior's registers,
+            // and falls the cycle after the cache took the command.
+            if ((|raise_oh) || (|retry_now_s)) begin
                 cmd_valid_q <= 1'b1;
             end else if (cmd_accept) begin
                 cmd_valid_q <= 1'b0;
@@ -633,90 +895,121 @@ module lsu_coalescer #(
         end
     end
 
-    // ---- the working register -------------------------------------------------
-    // no-reset: lane_addr_q / lane_data_q are read only through the election
-    // (gated by residual_q, reset) and through the warp-constant pins (gated by
-    // cmd_valid_q, reset), neither of which can be set before a full unload.
+    // ---- the working registers ------------------------------------------------
+    // no-reset: lane_addr_q / lane_data_q are read only through their own slot's
+    // election (gated by that slot's residual_q, reset) and through the
+    // warp-constant pins (gated by cmd_valid_q, reset), neither of which can be
+    // set before that slot has taken a full unload.
     always_ff @(posedge clk) begin
-        if (unload_beat) begin
-            for (int unsigned j = 0; j < BEAT_LANES; j++) begin
-                lane_addr_q[beat_cnt_q * BEAT_LANES + j] <=
-                    bh_data_q[j * ADDR_W +: ADDR_W];
-                lane_data_q[beat_cnt_q * BEAT_LANES + j] <=
-                    bh_data_q[BEAT_LANES * ADDR_W + j * WORD_W +: WORD_W];
+        for (int unsigned s = 0; s < SLOTS; s++) begin
+            if (unload_beat_s[s]) begin
+                for (int unsigned j = 0; j < BEAT_LANES; j++) begin
+                    lane_addr_q[s][beat_cnt_q * BEAT_LANES + j] <=
+                        bh_data_q[j * ADDR_W +: ADDR_W];
+                    lane_data_q[s][beat_cnt_q * BEAT_LANES + j] <=
+                        bh_data_q[BEAT_LANES * ADDR_W + j * WORD_W +: WORD_W];
+                end
             end
         end
     end
 
     // ---- the latched meta -----------------------------------------------------
-    // The size/signedness/direction pins ARE the latched meta — there is no
-    // second copy behind them, and `cmd_is_store_q` doubles as the claim's
-    // whole condition at ELECT.
-    // no-reset: read at the cache's pins under cmd_valid_q (reset), and by the
-    // claim under state_q (reset); ELECT is unreachable before an unload has
-    // latched them.
+    // no-reset: read at the cache's pins under cmd_valid_q (reset); ELECT is
+    // unreachable for a slot before its unload has latched them, and the claim
+    // reads the meta HEAD's direction rather than this copy.
     always_ff @(posedge clk) begin
-        if (unload_last) begin
-            cmd_is_store_q <= mh_is_store_q;
-            cmd_size_q     <= mh_size_q;
-            cmd_signed_q   <= mh_signed_q;
+        for (int unsigned s = 0; s < SLOTS; s++) begin
+            if (unload_last_s[s]) begin
+                meta_is_store_q[s] <= mh_is_store_q;
+                meta_size_q[s]     <= mh_size_q;
+                meta_signed_q[s]   <= mh_signed_q;
+            end
         end
     end
 
-    // Reset rather than qualified: `gcl_warp_q` is also the low bits of
-    // `cmd_tag_q`, a pin the cache echoes onto the writeback path, and a
-    // routing tag is the one place an X costs more than the flops save.
+    // Reset rather than qualified: these feed `gcl_warp_q` and the low bits of
+    // `cmd_tag_q`, pins the cache echoes onto the writeback path, and a routing
+    // tag is the one place an X costs more than the flops save. They are also
+    // read by the start gate's same-warp term against an occupancy condition
+    // rather than a per-slot valid, so a defined power-up value is what keeps
+    // that term meaningful from the first cycle.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            gcl_warp_q <= '0;
-            gcl_dest_q <= '0;
-        end else if (unload_last) begin
-            gcl_warp_q <= mh_warp_q;
-            gcl_dest_q <= mh_dest_q;
+            for (int unsigned s = 0; s < SLOTS; s++) begin
+                meta_warp_q[s] <= '0;
+                meta_dest_q[s] <= '0;
+            end
+        end else begin
+            for (int unsigned s = 0; s < SLOTS; s++) begin
+                if (unload_last_s[s]) begin
+                    meta_warp_q[s] <= mh_warp_q;
+                    meta_dest_q[s] <= mh_dest_q;
+                end
+            end
         end
     end
 
     // ---- the presentation registers -------------------------------------------
-    // Loaded a half at a time, one per election cycle: the line at ELECT (where
-    // it doubles as the registered leader LINE the MATCH cycle compares
-    // against — `leader_oh_q` is the registered leader LANE, one cut earlier),
-    // the mask at MATCH. Both are stable from the MATCH edge through the outcome,
-    // which is the window §5.3.3 requires — the cache reads the fields, never
+    // Loaded a half at a time, one per election cycle of the slot that owns
+    // them: the line at ELECT (where it doubles as the registered leader LINE
+    // the MATCH cycle compares against — `leader_oh_q` is the registered leader
+    // LANE, one cut earlier), the mask at MATCH. Both are stable from the MATCH
+    // edge through the outcome of every attempt the slot makes with them, which
+    // is the window §5.3.3 requires — the cache reads the fields, never
     // `cmd_valid_q`, and it snapshots them into the MSHR and the array record
-    // inside the attempt.
+    // inside the attempt. A junior loads its own pair while the senior's attempt
+    // is in flight; the seat select is not pointing at them.
     //
-    // no-reset: cmd_line_addr_q / cmd_mask_q are read at the cache's pins under
-    // cmd_valid_q (reset), and cmd_mask_q additionally by the retire's residual
-    // update under state_q (reset) — both unreachable before an election has
-    // loaded them. A RETRY loads NEITHER: re-presenting the same group is
-    // exactly leaving them alone, and CO_WAIT -> CO_PRESENT touches no election
+    // no-reset: line_addr_q / mask_q are read at the cache's pins under
+    // cmd_valid_q (reset), and mask_q additionally by the retire's residual
+    // update under slot_state_q (reset) — both unreachable before an election
+    // has loaded them. A RETRY loads NEITHER: re-presenting the same group is
+    // exactly leaving them alone, and SL_WAIT -> SL_PRESENT touches no election
     // cycle on the way.
     always_ff @(posedge clk) begin
-        if (state_q == CO_ELECT) begin
-            cmd_line_addr_q <= leader_line;
-        end
-        if (state_q == CO_MATCH) begin
-            cmd_mask_q <= match;
+        for (int unsigned s = 0; s < SLOTS; s++) begin
+            if (slot_state_q[s] == SL_ELECT) begin
+                line_addr_q[s] <= leader_line[s];
+            end
+            if (slot_state_q[s] == SL_MATCH) begin
+                mask_q[s] <= match[s];
+            end
         end
     end
 
-    // ---- the warp-constant pins -----------------------------------------------
-    // Pure bit-slices of the working register: no logic, so they keep their
-    // REGISTERED-forward classification, and they hold still across every line
+    // ---- the cache face, selected by the seat ---------------------------------
+    // The one mux the two slots add: a 2:1 between two registers, steered by a
+    // register. Stable for the whole cycle, so the REGISTERED-forward contract
+    // stands unchanged (see CHANNEL CONTRACTS in the header).
+    assign cmd_is_store_q  = senior_sel_q ? meta_is_store_q[1] : meta_is_store_q[0];
+    assign cmd_size_q      = senior_sel_q ? meta_size_q[1]     : meta_size_q[0];
+    assign cmd_signed_q    = senior_sel_q ? meta_signed_q[1]   : meta_signed_q[0];
+    assign cmd_line_addr_q = senior_sel_q ? line_addr_q[1]     : line_addr_q[0];
+    assign cmd_mask_q      = senior_sel_q ? mask_q[1]          : mask_q[0];
+    assign cmd_tag_q       = {{(CLIENT_TAG_W-WARP_W){1'b0}},
+                              senior_sel_q ? meta_warp_q[1] : meta_warp_q[0]};
+
+    // The warp-constant pins: bit-slices of the presenting slot's working
+    // register behind the same seat select, holding still across every line
     // request of one warp.
     generate
     for (gi = 0; gi < LANES; gi++) begin : g_wide_pins
-        assign cmd_off_q[gi*OFF_W +: OFF_W]    = lane_addr_q[gi][OFF_W-1:0];
-        assign cmd_data_q[gi*WORD_W +: WORD_W] = lane_data_q[gi];
+        assign cmd_off_q[gi*OFF_W +: OFF_W]    = senior_sel_q
+                                               ? lane_addr_q[1][gi][OFF_W-1:0]
+                                               : lane_addr_q[0][gi][OFF_W-1:0];
+        assign cmd_data_q[gi*WORD_W +: WORD_W] = senior_sel_q
+                                               ? lane_data_q[1][gi]
+                                               : lane_data_q[0][gi];
     end
     endgenerate
 
+    // ---- the gather-claim face, selected by the filling slot -------------------
     // The expected mask IS the residual seed, and the claim pulse precedes the
-    // first accepted line request, so no lane has been cleared yet — one copy
-    // of the seed rather than two.
-    assign gcl_mask_q = residual_q;
-
-    assign cmd_tag_q  = {{(CLIENT_TAG_W-WARP_W){1'b0}}, gcl_warp_q};
+    // filling slot's first accepted line request, so no lane has been cleared
+    // yet — one copy of the seed rather than two.
+    assign gcl_warp_q = claim_sel_q ? meta_warp_q[1] : meta_warp_q[0];
+    assign gcl_dest_q = claim_sel_q ? meta_dest_q[1] : meta_dest_q[0];
+    assign gcl_mask_q = claim_sel_q ? residual_q[1]  : residual_q[0];
 
     // ---- the outcome field this unit does not steer on ------------------------
     // §5.3.3's retry causes (LINE_PINNED / TAG_STALE) call for the same action —

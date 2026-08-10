@@ -2414,20 +2414,25 @@ the same shape.
 
 The **COALESCING UNIT** (spec §5.2, §5.2.1's claim gate, §5.3.3's coalescing<->cache boundary). It
 stands between the address-generation FIFO and the L1 and answers one question per working cycle:
-which 128-byte line does this warp touch next, and which of its lanes ride it. **Standalone** -- it
-instantiates nothing, and every state element is deliberately fabric. Sim mirror: `CoalescingUnit`
-(`sim/src/timing/coalescing_unit.cpp`), whose `leader_match_mask()` is the single source of truth for
-the GROUPING -- one election here is one iteration of that function, with the sim's single-tick pull,
-claim and line request each becoming a cycle with a published schedule.
+which 128-byte line does this warp touch next, and which of its lanes ride it. It carries TWO
+symmetric entry slots, so the next entry's unload and election run underneath the current entry's
+attempt on the cache face. **Standalone** -- it instantiates nothing, and every state element is
+deliberately fabric. Sim mirror: `CoalescingUnit` (`sim/src/timing/coalescing_unit.cpp`), whose
+`leader_match_mask()` is the single source of truth for the GROUPING -- one election here is one
+iteration of that function, with the sim's single-tick pull, claim and line request each becoming a
+cycle with a published schedule.
 
 | Contract point | Value |
 |---|---|
-| Working register | One warp's 32 addresses and 32 store words, unloaded from the FIFO `BEAT_LANES` at a time. It is the sim's `current_entry_` and the **ONLY copy of the warp's operand vectors in this unit** -- the per-lane byte offsets and per-lane store words on the command face are pure bit-slices of it, WARP-CONSTANT for the whole entry, so the ~2 K flops a per-request packing register would cost do not exist. The cache reads only the lanes `cmd_mask_q` names, so the other groups' lanes are ignored rather than wrong |
-| Residual | The lanes not yet serviced, seeded from the entry's §2.6 ACTIVE mask at unload and cleared per retired line request. It moves ONLY at the unload's seeding edge and at a retire's outcome edge -- never inside the election -- so no outcome pin appears in the election cone |
-| Election | Cut in two at the leader's line address, with the leader ONE-HOT pre-encoded at the seed edges. **SEED**: `leader_oh_q` is priority-encoded from `residual_d` at the very edge that loads the residual (the two edges that move it are exactly the two that enter ELECT, so `leader_oh_q == priority_encode(residual_q)` holds for the whole ELECT cycle by construction -- 32 flops and no cycle). **ELECT**: the leader's line address AND-ORed out of the address columns against the registered one-hot -- `LINE_ADDR_W` one-bit reductions, not a 25-bit 32:1 mux -- registered into `cmd_line_addr_q`, so the presentation's own line pin doubles as the leader-line register. **MATCH**: 32 parallel equality compares against that registered line, ANDed with the residual into `cmd_mask_q` -- a 1-to-N broadcast, never the associative matching §5.2 forbids |
-| Client face out | `cmd_*_q`, REGISTERED forward -- **this unit's flops ARE §5.3.3's command slot** and the cache keeps no copy. `cmd_stall` COMBINATIONAL backward; ACCEPTANCE is `cmd_valid_q && !cmd_stall`, which is exactly the cache's internal `lu_accept` and so cannot disagree |
-| Outcome in | `cmd_done_q` / `cmd_retry_q` / `cmd_reason_q`, REGISTERED forward, one pulse per resolved attempt |
-| Claim out | `gcl_*_q`, a one-cycle REGISTERED pulse carrying warp, destination and active mask, GUARANTEED-ACCEPT; the backward wire is `gb_busy_q`, read a cycle earlier at the IDLE gate |
+| Working registers | TWO, one per slot: one warp's 32 addresses and 32 store words each, unloaded from the FIFO `BEAT_LANES` at a time over a SHARED unload path (one slot fills at a time). A slot's register is the sim's `current_entry_` and the **ONLY copy of that warp's operand vectors in this unit** -- the per-lane byte offsets and per-lane store words on the command face are pure bit-slices of the PRESENTING slot's register, WARP-CONSTANT for the whole entry, so the ~2 K flops a per-request packing register would cost do not exist. The cache reads only the lanes `cmd_mask_q` names, so the other groups' lanes are ignored rather than wrong |
+| Slot roles | **SENIOR** = the slot holding the older entry, and the sole owner of the cache face: PRESENT/WAIT, the valid/retry/outcome protocol, and the re-elections of a multi-group entry all run on the senior's own registers. **JUNIOR** = the slot preparing the next entry: it owns the unload path and its own early election and then parks at READY. A junior NEVER presents before the senior's final retire, which is what keeps line requests in FIFO ENTRY ORDER |
+| Start gate | A new entry starts only when a slot is EMPTY (or frees on this cycle's final retire), the unload path is idle, the §5.2.1 gather hazard is clear for a load, AND the head's warp matches NO occupied slot's warp. The same-warp term is load-bearing twice: it is §5.2's per-warp blocking, now an explicit gate rather than a consequence of the serial FSM, and it closes the `gb_busy_q` registered-lag race -- only a warp's own just-fired claim can race its gate read, and that warp is same-warp-blocked anyway |
+| Residual | Per slot: the lanes not yet serviced, seeded from the entry's §2.6 ACTIVE mask at unload and cleared per retired line request. It moves ONLY at the unload's seeding edge and at a retire's outcome edge -- never inside the election -- so no outcome pin appears in the election cone |
+| Election | Per slot, cut in two at the leader's line address, with the leader ONE-HOT pre-encoded at the seed edges. **SEED**: `leader_oh_q` is priority-encoded from `residual_d` at the very edge that loads the residual (the two edges that move it are exactly the two that enter ELECT, so `leader_oh_q == priority_encode(residual_q)` holds for the whole ELECT cycle by construction -- 32 flops and no cycle). **ELECT**: the leader's line address AND-ORed out of the address columns against the registered one-hot -- `LINE_ADDR_W` one-bit reductions, not a 25-bit 32:1 mux -- registered into the slot's line-address register, so the presentation's own line pin doubles as the leader-line register. **MATCH**: 32 parallel equality compares against that registered line, ANDed with the residual into the slot's mask register -- a 1-to-N broadcast, never the associative matching §5.2 forbids |
+| Cache-face select | A registered SENIOR-SELECT bit steers a 2:1 mux from the two slots' presentation registers and meta onto `cmd_off_q` / `cmd_data_q` / `cmd_line_addr_q` / `cmd_mask_q` / meta. It is the ONLY logic now behind the command pins, and it lands on the flop -> rank-load path where slack exists |
+| Client face out | `cmd_*_q`, REGISTERED forward -- **this unit's flops ARE §5.3.3's command slot** and the cache keeps no copy. `cmd_stall` COMBINATIONAL backward; ACCEPTANCE is `cmd_valid_q && !cmd_stall`, which is exactly the cache's internal `lu_accept` and so cannot disagree. `cmd_tag_q` carries the PRESENTING (senior) slot's warp |
+| Outcome in | `cmd_done_q` / `cmd_retry_q` / `cmd_reason_q`, REGISTERED forward, one pulse per resolved attempt, consumed by the senior slot |
+| Claim out | `gcl_*_q`, a one-cycle REGISTERED pulse carrying warp, destination and active mask, GUARANTEED-ACCEPT; it fires at the FILLING slot's `unload_last` and its fields come from that slot's own warp/dest registers, which is why the claim's warp register is separate from `cmd_tag_q`'s. The backward wire is `gb_busy_q`, read a cycle earlier at the start gate |
 
 - **VALID FALLS AT ACCEPTANCE + 1; THE FIELDS DO NOT.** `cmd_stall` covers the whole attempt and
   falls again on the OUTCOME cycle, by which point the cache's `busy_q` has already cleared -- so a
@@ -2435,33 +2440,51 @@ claim and line request each becoming a cycle with a published schedule.
   withdraw it on the outcome cycle itself. This unit therefore drops `cmd_valid_q` the cycle after
   acceptance and holds every DATA field unchanged until the outcome. That is not belt and braces:
   `lsu_l1` copies the whole wide record into the MSHR at its allocate and into the array's operand
-  record at its grant, both strictly inside the window, and replays those copies cycles later.
+  record at its grant, both strictly inside the window, and replays those copies cycles later. The
+  held fields are the senior slot's own registers, which the junior cannot disturb.
 - **A RETRY re-presents without re-electing.** `LINE_PINNED` / `TAG_STALE` re-raise valid at
-  OUTCOME+1 with the presentation registers deliberately untouched -- which is what makes the retry
-  path the cheap one -- while a RETIRE clears the matched lanes and walks the ELECT/MATCH pair again
-  for what is left, re-presenting at OUTCOME+3. Both delays sit inside the cache's own ~6-cycle
-  acceptance cadence for a port-consuming command.
-- **The §5.2.1 gather hazard is tested at IDLE, once.** A load whose warp's gather buffer is busy
-  does not start its entry at all, so the entry stays QUEUED exactly as the sim's claim-before-pop
-  leaves it and the addr-FIFO occupancy a scheduler issue gate reads matches tick for tick -- this is
-  explicitly **not** a divergence. A second test at the claim pulse would be dead logic: this unit is
-  the only claimer, and between the gate and the pulse it is never back at IDLE. A fully inactive
-  entry (seed == 0) completes at the unload with no line request and no claim; an `x0`-destination
-  load still claims, because §5.2.1's drop rule executes at the gather file on completion.
-- **Registered divergences vs the timing model** (header sections `K1`--`K3`): warp pull -> first
-  line request is **BEATS + 2** cycles here against the sim's single tick (the gather-busy wait is
-  not part of that number on either side); line-request cadence is the cache's client cadence, which
-  is already that unit's registered divergence; and a RETIRED request's successor stands at
-  OUTCOME+3 rather than OUTCOME+1, a retried one being unaffected. All three are hidden under the
-  cache's acceptance cadence.
+  OUTCOME+1 with the senior's presentation registers deliberately untouched -- which is what makes
+  the retry path the cheap one -- while a RETIRE clears the matched lanes and walks the ELECT/MATCH
+  pair again for what is left, re-presenting at OUTCOME+3. Both delays sit inside the cache's own
+  ~6-cycle acceptance cadence for a port-consuming command.
+- **THE ELECTION IS DUPLICATED, NOT MUXED.** Each slot has its own ELECT column AND-OR and its own
+  MATCH comparator bank reading its own working register. Sharing one election between the slots
+  would put a slot-select mux inside the two cones P25 measured at the shipped shape -- ELECT
+  4.54 ns and MATCH 5.55 ns against the 6.667 ns period, MATCH being the binding cone -- so the
+  duplicate spends area to keep both cones at their measured level count. Where the one-cut form
+  would have run 10.64 ns of retire-fold -> encode -> select -> compare in a single cycle, and where
+  registering the one-hot one edge earlier bought the second cut for 32 flops and no cycle, the
+  same reasoning applies unchanged per slot.
+- **The §5.2.1 gather hazard is tested at the start gate, once.** A load whose warp's gather buffer
+  is busy does not start its entry at all, so THAT entry stays QUEUED exactly as the sim's
+  claim-before-pop leaves it -- the hazard path itself is not a divergence (cross-warp overlap is,
+  and is K4 below). A second test at the claim pulse would be dead logic: this unit is the only
+  claimer, and the gate's same-warp term already blocks the one warp whose claim could race its own
+  gate read. A fully inactive entry (seed == 0) completes at the unload with no line request and no
+  claim; an `x0`-destination load still claims, because §5.2.1's drop rule executes at the gather
+  file on completion.
+- **Registered divergences vs the timing model** (header sections `K1`--`K4`): **K1** warp pull ->
+  first line request is **BEATS + 2** cycles here against the sim's single tick (the gather-busy
+  wait is not part of that number on either side), unchanged by the slots -- a cold start still
+  walks the single-slot schedule; **K2** steady-state line-request cadence is **6** cycles -- the
+  cache's own client cadence, itself already that unit's registered divergence -- for single-group
+  entries from distinct warps, against the sim's one accepted request per cycle; **K3** a RETIRED
+  request's successor within an entry stands at OUTCOME+3 rather than OUTCOME+1, a retried one being
+  unaffected; **K4** cross-warp entry overlap pops the FIFO's meta and beats for entry k+1 BEFORE
+  entry k's outcome, so addr-FIFO occupancy -- which §4.3's issue gate reads -- frees earlier here
+  than under the sim's blocking pull. All four are absorbed at the standing one-time realignment.
 - **Status / ladder:** L0 (`rtl_lint_lsu_coalescer`, `rtl_yosys_smoke_lsu_coalescer`); L1 **SMOKE
-  only** -- `tb/lsu_coalescer/`, both `--x-assign` modes, the TB standing in for both neighbours --
-  under the open settle-first window. Owed at settle: directed L1 scenarios, SVA (the
-  no-re-election-on-retry invariant among them), mutation arms, and L2/L3, which additionally need a
-  boundary capture at the coalescer<->cache edge. **L4: P25 round 3 HARVESTED 2026-08-09, all
-  assertions pass -- 0 M10K / 0 DSP / 1,236 ALM / 2,834 regs, +1.272 ns, 150 MHz CLOSED**, every one
-  of the 100 reported paths positive. `M10K == 0` is the rule-2 assertion and the 2,048-bit
-  variable-index working register was the shape at risk; it stayed in fabric on all three rounds.
+  only** -- `tb/lsu_coalescer/`, both `--x-assign` modes, the TB standing in for both neighbours,
+  retimed for the two-slot schedule and covering cadence 6, same-warp blocking, a retry taken during
+  junior overlap, junior-never-presents-early, and the claim/tag field split -- under the open
+  settle-first window. Owed at settle: directed L1 scenarios, SVA (the no-re-election-on-retry and
+  FIFO-order-presentation invariants among them), mutation arms, and L2/L3, which additionally need
+  a boundary capture at the coalescer<->cache edge. **L4: PENDING -- a P25-continuation fit round is
+  owed for the two-slot shape** (expect ~+2.2 K regs and roughly doubled ALM; the `M10K == 0`
+  rule-2 assertion must now hold for BOTH 2,048-bit variable-index working registers, the shape at
+  risk). Prior round's record: P25 round 3, harvested 2026-08-09 on the single-slot shape, all
+  assertions passing -- 0 M10K / 0 DSP / 1,236 ALM / 2,834 regs, +1.272 ns, 150 MHz CLOSED, every
+  one of the 100 reported paths positive, the working register in fabric on all three rounds.
 
 ### `core/lsu_gather_file.sv`
 
@@ -2667,7 +2690,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/l1_cluster/` | `tb_l1_cluster.cpp` | **SMOKE only**: the whole cache end to end against flat physical + architectural reference memories with `phys_ == ref_` at quiescence (the suite that caught the two composed-only corruption bugs, both since fixed). `ref_` is mutated in PROGRAM ORDER as each store retires, applying the store's lanes in ASCENDING order -- **one legal outcome under §5.2, not the contract** -- alongside an `undef_` byte map marking the bytes two or more active lanes named with DIFFERING values. Undefined bytes are skipped by the DATA comparisons only: the write burst's payload, a load's lane value (`value_undefined()` skips a lane whose access covers one), and the final `phys_`/`ref_` equality -- while their byte ENABLES stay exact, the enable side being an OR, and every other byte, including the other three of an undefined byte's word, is compared. A store REPLACES the undefined state of every byte it writes, so a later agreeing store re-defines it. The command builders never produce a differing-value collision except where a scenario asks for one, and `undef_bytes_` is asserted zero elsewhere so a builder that started colliding is caught rather than masking its own checks. The store-hit scenario carries the collision at its widest -- 64 of 128 bytes contended across beats, from `colliding_store()` -- in both arms: AGREED (`make_lanes_agree()`, the §5.2 carve-out, so the resident line, the §5.3.2 write-through record and the read-back are all compared exactly, and a merge that dropped a contender or mixed two into a byte neither wrote fails on the value) and DISAGREED on a line of its own (values unchecked, but `match_write` still compares the burst's enables byte for byte -- a contended byte that stopped being written, or an unnamed byte that started, fails -- one write burst, no external read, and the 64 bytes no lane named returned exactly by the read-back). A quarter-crossing smoke (word/byte/masked stores under a `(l%4)*8 + l/4` layout, N = 16) reads back through both the crossing and the packed layout against the flat-memory reference — end-to-end proof the narrowed compose/gather move the right bytes above the floor. 11 cases, 1,209 assertions, both X modes |
 | `tb/lsu_agen/` | `tb_lsu_agen.cpp` | **SMOKE only** (exploration window): beat/lane packing vs a C++ reference, negative immediates, shared-vs-global routing, the gate-before-walk admission (walk defers, nothing lost), busy/cadence pins on the two-stage walk, reset. 11 cases, 9,103 assertions, both X modes |
 | `tb/lsu_addr_fifo/` | `tb_lsu_addr_fifo.cpp` | **SMOKE only**: verilates the REAL `lsu_agen` as the producer (so the meta packing is checked against its author, not a copy); meta-last invariant, first-beat-push→meta-pop entry accounting at the exact boundary, head/pop discipline, pop-while-pushing races. 10 cases, 60,323 assertions, both X modes |
-| `tb/lsu_coalescer/` | `tb_lsu_coalescer.cpp` | **SMOKE only**: FIFO-head driver + a scripted client-face stub (randomized stall windows, retry injection) + scripted `gb_busy_q`, vs a C++ grouping reference; election shapes from fully coalesced to fully scattered, divergent masks incl. all-inactive, retry re-presentation with nothing re-elected, gather-busy hold-in-FIFO, wide-pin warp-constancy, no-double-acceptance at the tightest window. 17 cases, 394 assertions, both X modes |
+| `tb/lsu_coalescer/` | `tb_lsu_coalescer.cpp` | **SMOKE only**: FIFO-head driver + a scripted client-face stub (randomized stall windows, retry injection) + scripted `gb_busy_q`, vs a C++ grouping reference; the scoreboard is a FIFO-ordered two-slot queue — the cache face is checked against the SENIOR entry, the §5.2.1 claim against the FILLING entry, legal pulls against the start gate (≤2 in flight, same-warp block, gather-busy block). Election shapes from fully coalesced to fully scattered, divergent masks incl. all-inactive, retry re-presentation with nothing re-elected, gather-busy hold-in-FIFO, wide-pin warp-constancy, no-double-acceptance at the tightest window, plus the five overlap schedule cases (cadence 6 with a K4 non-vacuity check, same-warp serialization at 12, retry during junior overlap, junior-never-presents-early, claim/tag field split); the fields-held and valid-fall monitors are armed on every cycle of every case. 25 cases, 479 assertions per mode, both X modes |
 | `tb/lsu_gather_file/` | `tb_lsu_gather_file.cpp` | **SMOKE only**: C++ reference modeling the RAM wrapper's two read-path registers explicitly (the hold-while-`ren`-low clause checked, not assumed); scrambled multi-fill accumulation, concurrent warps, x0 drop with pointer-order proof, round-robin fairness under delayed accepts, mixed-address RDW, reset. 14 cases, 94,801 assertions, both X modes |
 | `tb/lsu_cluster/` | `tb_lsu_cluster.cpp` | **SMOKE only**, the composed END-TO-END gate: the whole LSU from the dispatch face to the Avalon pins and back to the writeback request, against flat physical + architectural reference memories; eleven scenario families and the four end-to-end latency equalities (21/28/56/28, front-end share 13). It carries the same §5.2 apparatus as `tb/l1_cluster/`: an `undef_` byte map beside `ref_`, filled as each operation's lanes are applied in ascending order (one legal outcome, not the contract); undefined bytes skipped by the data comparisons and by nothing else, with byte enables and every neighbouring byte still exact; `make_lanes_agree()` for the carve-out arm; and `undef_bytes_` asserted zero wherever a scenario did not ask for a collision, so an operation builder that started colliding is caught rather than quietly masking its own checks. Its rotated coalesced builders already exercise N = 8 walks; the four pinned end-to-end latencies use rot = 0 exclusively (N = 4), a dependence the TB now records in place so a rotated stimulus cannot silently invalidate a pinned constant. 21 cases, 33,907 assertions, both X modes |
 

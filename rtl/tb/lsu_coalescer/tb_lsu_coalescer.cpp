@@ -1,12 +1,13 @@
 // tb_lsu_coalescer — SMOKE coverage for rtl/core/lsu_coalescer.sv, the
-// coalescing unit (spec §5.2's leader-election minimum-line-request rule,
-// §5.2.1's gather-buffer claim gate, §5.3.3's memoryless cache client face).
-// The unit's exploration window is open — it has not seen its fit probe and the
-// election cone is the shape most likely to move on a timing round — so per
-// rtl/CLAUDE.md § Test-authoring timing this is the mechanical smoke gate:
-// directed cases for each contract the module header states outright, plus
-// randomized sweeps against a self-contained reference coalescer. SVA, mutation
-// arms and the L2/L3 collateral are authored once the unit settles.
+// coalescing unit (spec §5.2's leader-election minimum-line-request rule and
+// its per-warp blocking, §5.2.1's gather-buffer claim gate, §5.3.3's memoryless
+// cache client face). The unit's exploration window is open — it has not seen
+// its fit probe and the election cone is the shape most likely to move on a
+// timing round — so per rtl/CLAUDE.md § Test-authoring timing this is the
+// mechanical smoke gate: directed cases for each contract the module header
+// states outright, plus randomized sweeps against a self-contained reference
+// coalescer. SVA, mutation arms and the L2/L3 collateral are authored once the
+// unit settles.
 //
 // THE DUT IS STANDALONE: it instantiates nothing, so this TB stands in for both
 // neighbors with models that honor each one's PUBLISHED contract rather than
@@ -24,7 +25,8 @@
 //   own `tg_cmd_stall`), acceptance is `cmd_valid_q && !cmd_stall`, and the
 //   outcome arrives later as a one-cycle registered `cmd_done_q` pulse whose
 //   `cmd_retry_q` means "re-present the SAME command". The attempt window is
-//   randomized 2–10 cycles, which is the only property of it this unit can see.
+//   randomized 2–10 cycles by default and pinned by the directed cases, which
+//   is the only property of it this unit can see.
 //
 //   THE GATHER FILE is a busy vector the harness scripts directly, plus the
 //   registered busy the DUT's own claim sets.
@@ -37,29 +39,68 @@
 // advances ONLY on a non-retry outcome — which is the residual-advance rule
 // stated as a test rather than as prose.
 //
+// ---------------------------------------------------------------------------
+// THE SCOREBOARD IS TWO-SLOT, AND FIFO-ORDERED
+//
+// §5.2's blocking is per WARP, not per unit: the coalescer holds two entry
+// slots and may unload and elect a DIFFERENT warp's entry while the incumbent's
+// line requests are still in flight. So the scoreboard is a QUEUE of in-flight
+// entries, at most two deep, and each role is checked against a different end
+// of it:
+//
+//   THE SENIOR is the queue's FRONT — the older entry, the sole owner of the
+//   cache face. Every acceptance, every held field, every warp-constant wide
+//   pin and every `cmd_tag_q` is checked against the FRONT and nothing else,
+//   which is how "line requests issue in FIFO entry order" and "a parked junior
+//   never presents early" are tested rather than assumed.
+//   THE FILLING SLOT is the queue's BACK — the entry whose unload just closed.
+//   §5.2.1's claim (`gcl_warp_q` / `gcl_dest_q` / `gcl_mask_q`) is checked
+//   against the BACK, so a claim that showed the presenting slot's fields
+//   instead of the filling slot's fails here.
+//
+// THE LEGAL-PULL CONDITION IS THE START GATE, checked on the first beat pop of
+// every entry (the cycle after the gate fired):
+//   - at most two entries in flight in the unit, ever;
+//   - no OCCUPIED slot holds the pulled entry's warp. A slot whose last line
+//     request retired on the gate's own cycle is FREEING, not occupied — the
+//     scoreboard retires it at that edge, so a legal same-warp successor starts
+//     its unload on the following cycle and an early one fails;
+//   - a LOAD is never pulled while `gb_busy_q` names its warp.
+// An overlap with a DIFFERENT warp's in-flight entry is legal by construction
+// and is what the cadence rests on (divergence K4).
+//
 // WHAT THE PER-CYCLE CHECKER PINS, on every cycle of every scenario:
-//   - an accepted command matches the reference request the entry is up to, in
-//     line address, lane mask, direction, size, signedness and tag;
-//   - the WIDE PINS carry all 32 lanes of the entry's operand vectors — not
-//     just the masked ones — and are identical across every request of one
+//   - an accepted command matches the reference request the SENIOR entry is up
+//     to, in line address, lane mask, direction, size, signedness and tag;
+//   - `cmd_tag_q` names the PRESENTING (senior) entry's warp whenever a command
+//     stands — the junior's warp appearing there is a FIFO-order violation;
+//   - the WIDE PINS carry all 32 lanes of the senior entry's operand vectors —
+//     not just the masked ones — and are identical across every request of one
 //     warp (the warp-constancy claim that buys the second copy's absence);
-//   - no cmd_* data field changes between an acceptance and its outcome;
-//   - a load claims its gather buffer exactly once, before its first
+//   - VALID FALLS AT ACCEPTANCE + 1, with no exception anywhere;
+//   - NO cmd_* FIELD MOVES between an acceptance and its outcome, whether or
+//     not valid is standing. That is the §5.3.3 window the cache snapshots
+//     inside, and with two slots it is also the check that the seat mux never
+//     shows the junior's registers mid-attempt;
+//   - a load claims its gather buffer exactly once, before that ENTRY's first
 //     acceptance, with the residual seed as the expected mask, and never while
 //     that warp's buffer is busy; a store and a fully-inactive entry claim
 //     nothing at all;
 //   - the FIFO is consumed four beats to the meta, in step;
 //   - A RETRY DOES NOT RE-ELECT. Every retry outcome in every scenario is
-//     followed by a re-presentation on the VERY NEXT CYCLE carrying the
-//     IDENTICAL line address and lane mask. That is the whole content of "the
-//     presentation registers are deliberately untouched", and it is what makes
-//     the retry path cost one cycle where a retire costs three.
+//     followed by a re-presentation on the VERY NEXT CYCLE carrying a
+//     BIT-IDENTICAL command record — line, mask, offsets, data, tag and meta.
+//     That is the whole content of "the presentation registers are deliberately
+//     untouched", and it is what makes the retry path cost one cycle where a
+//     retire costs three.
 //
-// THE ELECTION'S CYCLE COUNTS are pinned as equalities in their own directed
-// scenarios below: meta pop -> first presentation is +3 (four unload beats
-// having already run, then ELECT, then MATCH, then the registered rise), and a
-// retired request's successor stands +3 cycles after its outcome while a
-// retried one stands +1.
+// THE ELECTION'S AND THE UNIT'S CYCLE COUNTS are pinned as equalities in their
+// own directed scenarios below: meta pop -> first presentation is +3 (four
+// unload beats having already run, then ELECT, then MATCH, then the registered
+// rise — divergence K1); a retired request's successor stands +3 cycles after
+// its outcome while a retried one stands +1 (K3); successive single-group
+// entries from DISTINCT warps are accepted one every 6 cycles (K2), and
+// successive entries from the SAME warp serialize at 12.
 #include "catch.hpp"
 
 #include "Vlsu_coalescer.h"
@@ -87,8 +128,6 @@ constexpr uint32_t kOffW = 7;
 constexpr uint32_t kLineBytes = 1u << kOffW;
 constexpr uint32_t kLineAddrMask = (1u << (32 - kOffW)) - 1u;
 constexpr int kBeatWords = 16;  // 512 b beat record
-constexpr int kOffWords = 7;    // 224 b of packed byte offsets
-constexpr int kDataWords = 32;  // 1024 b of packed store words
 
 // One Catch2 assertion per call: a scenario body that checked nothing is then
 // visibly different from one that passed.
@@ -178,6 +217,17 @@ Entry coalesced_entry(uint32_t warp, bool is_store) {
     Entry e = make_entry(warp, is_store, 0xFFFFFFFFu);
     for (uint32_t i = 0; i < kLanes; i++) {
         e.addr[i] = 0x4000u + i * 4u;  // 128 bytes = one line
+    }
+    return e;
+}
+
+// A single-group entry on a line of its own, so a scoreboard that confused two
+// overlapping entries would see the wrong line address rather than a match.
+Entry coalesced_entry_at(uint32_t warp, bool is_store, uint32_t line_index) {
+    Entry e = coalesced_entry(warp, is_store);
+    for (uint32_t i = 0; i < kLanes; i++) {
+        e.addr[i] = 0x40000u + line_index * kLineBytes + i * 4u;
+        e.data[i] ^= line_index * 0x11111111u;
     }
     return e;
 }
@@ -308,6 +358,25 @@ struct Knobs {
     int max_attempt = 10;
 };
 
+// ---------------------------------------------------------------------------
+// One in-flight entry, as the scoreboard tracks it. At most two of these exist
+// at once — the queue's FRONT is the SENIOR (the cache face's owner) and its
+// BACK is the FILLING slot (the claim face's owner).
+// ---------------------------------------------------------------------------
+struct InFlight {
+    Entry e;
+    std::vector<LineReq> exp;
+    size_t exp_idx = 0;  // requests already retired
+    bool saw_claim = false;
+    bool saw_accept = false;
+    bool have_pins = false;
+    std::array<uint32_t, kLanes> pin_off{};
+    std::array<uint32_t, kLanes> pin_data{};
+    int64_t meta_pop_cycle = -1;
+    int64_t claim_cycle = -1;
+    int64_t done_cycle = -1;  // the final retire's outcome cycle
+};
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -342,18 +411,12 @@ public:
     HeldCmd held;
     bool holding = false;
 
-    // --- expectation tracking ---
-    std::vector<LineReq> exp;    // the current entry's reference sequence
-    size_t exp_idx = 0;          // requests already retired
-    const Entry* cur = nullptr;  // the entry those requests belong to
-    std::deque<Entry> pending;   // entries pushed but not yet started
-    Entry cur_store;             // stable copy of the entry under service
-    bool have_cur = false;
-    bool saw_claim_for_cur = false;
-    bool saw_accept_for_cur = false;
-    bool have_pins = false;
-    std::array<uint32_t, kLanes> pin_off{};
-    std::array<uint32_t, kLanes> pin_data{};
+    // --- the two-slot scoreboard --------------------------------------------
+    // `live` is the unit's in-flight entries in FIFO order: front = SENIOR,
+    // back = FILLING. `pending` is what has been pushed but not yet pulled.
+    std::deque<InFlight> live;
+    std::vector<InFlight> completed;
+    std::deque<Entry> pending;
     int entries_done = 0;
     // Counted at push rather than read off `pending`, which a scenario may
     // already have drained into the DUT before it asks for the drain to finish.
@@ -365,12 +428,18 @@ public:
     std::vector<int64_t> meta_pop_cycles;
     std::vector<int64_t> valid_rise_cycles;
     std::vector<int64_t> retire_cycles;
+    std::vector<int64_t> accept_cycles;
+    std::vector<uint32_t> accept_tags;
+    std::vector<int64_t> unload_start_cycles;
+    std::vector<int64_t> claim_cycles;
+    std::vector<uint32_t> claim_warps;
+    std::vector<uint32_t> claim_face_tags;  // cmd_tag_q as of the claim pulse
     bool prev_valid = false;
-    // The retry an outcome has just declared, with the group that must survive
-    // it untouched. -1 = no retry awaiting its re-presentation.
+    int64_t last_accept_cycle = -1;
+    // The retry an outcome has just declared, with the whole command record
+    // that must survive it untouched. -1 = no retry awaiting re-presentation.
     int64_t retry_at = -1;
-    uint32_t retry_line = 0;
-    uint32_t retry_mask = 0;
+    HeldCmd retry_cmd;
     // Forced retries, so a directed scenario can drive the path deterministically
     // instead of waiting for `knobs.retry_pct` to roll it.
     int forced_retries = 0;
@@ -484,10 +553,20 @@ public:
 
     // --- the per-cycle checker, run after settle() -------------------------
     void check() {
+        // VALID FALLS AT ACCEPTANCE + 1. `cmd_stall` falls again on the outcome
+        // cycle, so a producer that held valid through the attempt window would
+        // have its command accepted a second time there.
+        if (last_accept_cycle >= 0 && cycle == last_accept_cycle + 1 &&
+            dut.cmd_valid_q != 0) {
+            fail("cmd_valid_q still stood the cycle after acceptance — the "
+                 "registered producer must drop it at acceptance+1 (§5.3.3)");
+            return;
+        }
+
         // THE RETRY CONTRACT, checked wherever a retry happens rather than in
         // one scenario: a retry re-raises valid on the very next cycle with the
-        // presentation registers as they stood. A DUT that re-ran the election
-        // on a retry would land a cycle late, a different mask, or both.
+        // whole command record as it stood. A DUT that re-ran the election on a
+        // retry would land a cycle late, a different mask, or both.
         const bool valid_now = dut.cmd_valid_q != 0;
         if (valid_now && !prev_valid) {
             if (retry_at >= 0) {
@@ -498,13 +577,14 @@ public:
                          "walk the election again");
                     return;
                 }
-                if (dut.cmd_line_addr_q != retry_line ||
-                    dut.cmd_mask_q != retry_mask) {
+                const HeldCmd c = sample_cmd();
+                if (!(c == retry_cmd)) {
                     fail("a retried command re-presented with line " +
-                         hex(dut.cmd_line_addr_q) + " / mask " +
-                         hex(dut.cmd_mask_q) + ", want the untouched " +
-                         hex(retry_line) + " / " + hex(retry_mask) +
-                         " — the retry RE-ELECTED");
+                         hex(c.line) + " / mask " + hex(c.mask) + " / tag " +
+                         hex(c.tag) + ", want the untouched " +
+                         hex(retry_cmd.line) + " / " + hex(retry_cmd.mask) +
+                         " / " + hex(retry_cmd.tag) +
+                         " (or a wide pin moved) — the retry RE-ELECTED");
                     return;
                 }
                 retry_at = -1;
@@ -515,96 +595,19 @@ public:
         if (dut.cmd_done_q != 0) {
             if (dut.cmd_retry_q != 0) {
                 retry_at = cycle;
-                retry_line = dut.cmd_line_addr_q;
-                retry_mask = dut.cmd_mask_q;
+                retry_cmd = sample_cmd();
             } else {
                 retire_cycles.push_back(cycle);
             }
         }
 
-        // A claim pulse: at most one per load entry, before its first
-        // acceptance, with the residual seed as the expected mask, and never
-        // while that warp's buffer is busy.
-        if (dut.gcl_valid_q != 0) {
-            claims++;
-            if (!have_cur) {
-                fail("a gather claim was pulsed with no entry under service");
-                return;
-            }
-            if (cur_store.is_store) {
-                fail("a STORE claimed a gather buffer (§5.2: stores use none)");
-                return;
-            }
-            if (cur_store.mask == 0) {
-                fail("a fully-inactive entry claimed a gather buffer");
-                return;
-            }
-            if (saw_claim_for_cur) {
-                fail("a second gather claim for one entry");
-                return;
-            }
-            if (saw_accept_for_cur) {
-                fail("the gather claim trailed the entry's first line request "
-                     "— the buffer must be armed before data can arrive");
-                return;
-            }
-            if (((gb_busy | forced_busy) >> cur_store.warp & 1u) != 0u) {
-                fail("a gather claim was pulsed while that warp's buffer was "
-                     "busy (§5.2.1's structural hazard)");
-                return;
-            }
-            if (dut.gcl_warp_q != cur_store.warp) {
-                fail("gcl_warp_q was " + std::to_string(dut.gcl_warp_q) +
-                     ", want " + std::to_string(cur_store.warp));
-                return;
-            }
-            if (dut.gcl_dest_q != cur_store.dest) {
-                fail("gcl_dest_q was " + std::to_string(dut.gcl_dest_q) +
-                     ", want " + std::to_string(cur_store.dest));
-                return;
-            }
-            if (dut.gcl_mask_q != cur_store.mask) {
-                fail("gcl_mask_q was " + hex(dut.gcl_mask_q) +
-                     ", want the residual seed " + hex(cur_store.mask));
-                return;
-            }
-            saw_claim_for_cur = true;
-        }
-
-        // The wide pins are warp-constant: once an entry is under service they
-        // carry ALL 32 of its lanes and never move between its requests.
-        if (dut.cmd_valid_q != 0) {
-            if (!have_cur) {
-                fail("a command stood with no entry under service");
-                return;
-            }
-            const HeldCmd c = sample_cmd();
-            for (uint32_t i = 0; i < kLanes; i++) {
-                if (c.off[i] != (cur_store.addr[i] & (kLineBytes - 1u))) {
-                    fail("cmd_off_q lane " + std::to_string(i) + " was " +
-                         hex(c.off[i]) + ", want " +
-                         hex(cur_store.addr[i] & (kLineBytes - 1u)));
-                    return;
-                }
-                if (c.data[i] != cur_store.data[i]) {
-                    fail("cmd_data_q lane " + std::to_string(i) + " was " +
-                         hex(c.data[i]) + ", want " + hex(cur_store.data[i]));
-                    return;
-                }
-            }
-            if (have_pins && (c.off != pin_off || c.data != pin_data)) {
-                fail("the warp-constant pins moved between two line requests "
-                     "of one warp");
-                return;
-            }
-            pin_off = c.off;
-            pin_data = c.data;
-            have_pins = true;
-        }
-
-        // A held attempt may not mutate: nothing the cache still reads from the
-        // slot changes between acceptance and outcome.
-        if (holding && dut.cmd_valid_q != 0) {
+        // THE FIELDS ARE HELD TO THE OUTCOME, valid or not. The cache copies
+        // the whole record into the MSHR at ALLOCATE and into the array's
+        // operand record at GRANT, both strictly inside the attempt window, so
+        // a pin that moved would corrupt a drain that has not happened yet.
+        // With two slots this is also the check that the seat mux never shows
+        // the junior's registers while the senior's attempt is in flight.
+        if (holding) {
             const HeldCmd c = sample_cmd();
             if (!(c == held)) {
                 fail("a cmd_* field changed while the attempt was in flight "
@@ -613,50 +616,175 @@ public:
             }
         }
 
-        // An acceptance must be the reference's next expected request.
-        if (accepted()) {
-            const HeldCmd c = sample_cmd();
-            if (!have_cur) {
-                fail("a command was accepted with no entry under service");
+        // THE CLAIM BELONGS TO THE FILLING SLOT — the queue's BACK. At most one
+        // per load entry, before THAT entry's first acceptance, with the
+        // residual seed as the expected mask, and never while that warp's
+        // buffer is busy.
+        if (dut.gcl_valid_q != 0) {
+            claims++;
+            claim_cycles.push_back(cycle);
+            claim_warps.push_back(dut.gcl_warp_q);
+            claim_face_tags.push_back(dut.cmd_tag_q);
+            if (live.empty()) {
+                fail("a gather claim was pulsed with no entry in flight");
                 return;
             }
-            if (exp_idx >= exp.size()) {
+            InFlight& f = live.back();
+            if (f.e.is_store) {
+                fail("a STORE claimed a gather buffer (§5.2: stores use none)");
+                return;
+            }
+            if (f.e.mask == 0) {
+                fail("a fully-inactive entry claimed a gather buffer");
+                return;
+            }
+            if (f.saw_claim) {
+                fail("a second gather claim for one entry");
+                return;
+            }
+            if (f.saw_accept) {
+                fail("the gather claim trailed the entry's first line request "
+                     "— the buffer must be armed before data can arrive");
+                return;
+            }
+            if (((dut.gb_busy_q >> f.e.warp) & 1u) != 0u) {
+                fail("a gather claim was pulsed while that warp's buffer was "
+                     "busy (§5.2.1's structural hazard)");
+                return;
+            }
+            if (dut.gcl_warp_q != f.e.warp) {
+                fail("gcl_warp_q was " + std::to_string(dut.gcl_warp_q) +
+                     ", want the FILLING slot's warp " +
+                     std::to_string(f.e.warp));
+                return;
+            }
+            if (dut.gcl_dest_q != f.e.dest) {
+                fail("gcl_dest_q was " + std::to_string(dut.gcl_dest_q) +
+                     ", want the FILLING slot's " + std::to_string(f.e.dest));
+                return;
+            }
+            if (dut.gcl_mask_q != f.e.mask) {
+                fail("gcl_mask_q was " + hex(dut.gcl_mask_q) +
+                     ", want the FILLING slot's residual seed " +
+                     hex(f.e.mask));
+                return;
+            }
+            f.saw_claim = true;
+            f.claim_cycle = cycle;
+        }
+
+        // EVERYTHING ON THE CACHE FACE BELONGS TO THE SENIOR — the queue's
+        // FRONT. The wide pins are warp-constant: once an entry is presenting
+        // they carry ALL 32 of its lanes and never move between its requests.
+        if (dut.cmd_valid_q != 0) {
+            if (live.empty()) {
+                fail("a command stood with no entry in flight");
+                return;
+            }
+            InFlight& f = live.front();
+            const HeldCmd c = sample_cmd();
+            if (c.tag != (f.e.warp & 0xFFFFu)) {
+                fail("cmd_tag_q was " + hex(c.tag) + " while the SENIOR entry's "
+                     "warp is " + std::to_string(f.e.warp) +
+                     " — line requests must issue in FIFO entry order, so a "
+                     "parked junior may not present before the senior's final "
+                     "retire");
+                return;
+            }
+            for (uint32_t i = 0; i < kLanes; i++) {
+                if (c.off[i] != (f.e.addr[i] & (kLineBytes - 1u))) {
+                    fail("cmd_off_q lane " + std::to_string(i) + " was " +
+                         hex(c.off[i]) + ", want " +
+                         hex(f.e.addr[i] & (kLineBytes - 1u)));
+                    return;
+                }
+                if (c.data[i] != f.e.data[i]) {
+                    fail("cmd_data_q lane " + std::to_string(i) + " was " +
+                         hex(c.data[i]) + ", want " + hex(f.e.data[i]));
+                    return;
+                }
+            }
+            if (f.have_pins && (c.off != f.pin_off || c.data != f.pin_data)) {
+                fail("the warp-constant pins moved between two line requests "
+                     "of one warp");
+                return;
+            }
+            f.pin_off = c.off;
+            f.pin_data = c.data;
+            f.have_pins = true;
+        }
+
+        // An acceptance must be the SENIOR's next expected request.
+        if (accepted()) {
+            const HeldCmd c = sample_cmd();
+            if (live.empty()) {
+                fail("a command was accepted with no entry in flight");
+                return;
+            }
+            InFlight& f = live.front();
+            if (f.exp_idx >= f.exp.size()) {
                 fail("a line request was accepted after the entry's residual "
                      "was empty — a duplicate or a phantom group");
                 return;
             }
-            const LineReq& w = exp[exp_idx];
+            const LineReq& w = f.exp[f.exp_idx];
             if (c.line != (w.line & kLineAddrMask)) {
                 fail("cmd_line_addr_q was " + hex(c.line) + ", want " +
                      hex(w.line & kLineAddrMask) + " (request " +
-                     std::to_string(exp_idx) + ")");
+                     std::to_string(f.exp_idx) + ")");
                 return;
             }
             if (c.mask != w.mask) {
                 fail("cmd_mask_q was " + hex(c.mask) + ", want the leader's "
                      "match mask " + hex(w.mask) + " (request " +
-                     std::to_string(exp_idx) + ")");
+                     std::to_string(f.exp_idx) + ")");
                 return;
             }
-            if (c.is_store != cur_store.is_store || c.size != cur_store.size ||
-                c.sgn != cur_store.sgn) {
+            if (c.is_store != f.e.is_store || c.size != f.e.size ||
+                c.sgn != f.e.sgn) {
                 fail("the command's direction/size/signedness did not match "
                      "the entry's meta");
                 return;
             }
-            if (c.tag != (cur_store.warp & 0xFFFFu)) {
-                fail("cmd_tag_q was " + hex(c.tag) +
-                     ", want the claiming warp id " +
-                     std::to_string(cur_store.warp));
-                return;
-            }
-            if (!cur_store.is_store && cur_store.mask != 0 &&
-                !saw_claim_for_cur) {
+            if (!f.e.is_store && f.e.mask != 0 && !f.saw_claim) {
                 fail("a LOAD's line request was accepted before its gather "
                      "buffer was claimed (§5.2.1)");
                 return;
             }
-            saw_accept_for_cur = true;
+            f.saw_accept = true;
+            accept_cycles.push_back(cycle);
+            accept_tags.push_back(c.tag);
+        }
+    }
+
+    // --- the legal-pull condition, checked on an entry's first beat pop -----
+    // The start gate fired on the cycle BEFORE this one, and a slot freeing on
+    // that cycle is not an occupied slot: the scoreboard retires such an entry
+    // at that same edge, so the queue read here is exactly the gate's own view.
+    void check_start_gate() {
+        if (pending.empty()) {
+            fail("the DUT began unloading an entry the harness never pushed");
+            return;
+        }
+        const Entry& n = pending.front();
+        if (live.size() >= 2) {
+            fail("a third entry began unloading with two already in flight — "
+                 "the unit holds exactly two entry slots");
+            return;
+        }
+        for (const InFlight& f : live) {
+            if (f.e.warp == n.warp) {
+                fail("warp " + std::to_string(n.warp) +
+                     "'s next entry began unloading while that warp's previous "
+                     "entry still had line requests outstanding — §5.2 blocks "
+                     "per WARP, and only a DIFFERENT warp may overlap");
+                return;
+            }
+        }
+        if (!n.is_store && ((dut.gb_busy_q >> n.warp) & 1u) != 0u) {
+            fail("a LOAD began unloading while warp " + std::to_string(n.warp) +
+                 "'s gather buffer was busy (§5.2.1's structural hazard)");
+            return;
         }
     }
 
@@ -665,14 +793,32 @@ public:
         const bool bpop = dut.bh_pop != 0;
         const bool mpop = dut.mh_pop != 0;
         const bool acc = accepted();
-        const HeldCmd sampled = (dut.cmd_valid_q != 0) ? sample_cmd() : HeldCmd{};
+        const HeldCmd sampled = sample_cmd();
         const bool claim = dut.gcl_valid_q != 0;
         const uint32_t claim_warp = dut.gcl_warp_q;
+        // The outcome the cache is publishing on THIS cycle. Its bookkeeping is
+        // applied at the end of it, so the scoreboard's view of who owns the
+        // cache face matches the DUT's for the whole outcome cycle.
+        const bool outcome_now = dut.cmd_done_q != 0;
+        const bool outcome_retry = dut.cmd_retry_q != 0;
+        const int64_t this_cycle = cycle;
+        // An entry's unload starts on its first beat pop, four beats to the
+        // entry, so a fresh entry is one whose predecessors popped a multiple
+        // of four.
+        const bool unload_start = bpop && (fifo.beats_popped % kBeats == 0);
 
-        // An entry starts at ITS meta pop: from that edge the DUT holds it.
-        const bool starts = mpop;
+        if (dut.rst_n != 0 && unload_start) {
+            check_start_gate();
+            if (!err.empty()) {
+                return;
+            }
+            unload_start_cycles.push_back(cycle);
+        }
         if (mpop) {
             meta_pop_cycles.push_back(cycle);
+        }
+        if (acc) {
+            last_accept_cycle = cycle;
         }
 
         dut.clk = 1;
@@ -690,25 +836,48 @@ public:
             return;
         }
 
-        if (starts) {
+        // The outcome retires the SENIOR's request; a residual that emptied
+        // ends the entry and frees its slot on this very edge.
+        if (outcome_now) {
+            holding = false;
+            if (!outcome_retry) {
+                if (live.empty()) {
+                    fail("an outcome landed with no entry in flight");
+                    return;
+                }
+                InFlight& f = live.front();
+                f.exp_idx++;
+                if (f.exp_idx == f.exp.size()) {
+                    f.done_cycle = this_cycle;
+                    completed.push_back(f);
+                    live.pop_front();
+                    entries_done++;
+                }
+            }
+        }
+
+        // An entry becomes visible to the scoreboard at ITS meta pop, which
+        // rides the last unload beat. A fully-inactive entry frees its slot at
+        // that same edge and never joins the queue.
+        if (mpop) {
             if (pending.empty()) {
-                fail("the DUT started an entry the harness never pushed");
+                fail("the DUT pulled an entry the harness never pushed");
                 return;
             }
-            if (have_cur && exp_idx < exp.size()) {
-                fail("the DUT pulled a new entry with the previous warp's "
-                     "residual still non-empty (§5.2 is blocking per warp)");
-                return;
-            }
-            cur_store = pending.front();
+            InFlight f;
+            f.e = pending.front();
             pending.pop_front();
-            cur = &cur_store;
-            exp = reference_requests(cur_store);
-            exp_idx = 0;
-            have_cur = true;
-            saw_claim_for_cur = false;
-            saw_accept_for_cur = false;
-            have_pins = false;
+            f.exp = reference_requests(f.e);
+            f.meta_pop_cycle = this_cycle;
+            if (f.exp.empty()) {
+                completed.push_back(f);
+            } else if (live.size() >= 2) {
+                fail("a third entry was pulled with two already in flight — "
+                     "the unit holds exactly two entry slots");
+                return;
+            } else {
+                live.push_back(f);
+            }
         }
 
         // The gather file latches a claim on this edge.
@@ -738,15 +907,8 @@ public:
         retry_q = false;
         if (l1_busy && cycle == resolve_at) {
             l1_busy = false;
-            holding = false;
             done_q = true;
             retry_q = pending_retry;
-            if (!pending_retry) {
-                exp_idx++;
-                if (have_cur && exp_idx == exp.size()) {
-                    entries_done++;
-                }
-            }
         }
     }
 
@@ -820,12 +982,16 @@ TEST_CASE("lsu_coalescer: an entry interrupted by reset leaves no residue",
     u.dut.rst_n = 1;
     u.fifo.clear();
     u.pending.clear();
+    u.live.clear();
+    u.completed.clear();
     u.gb_busy = 0;
     u.l1_busy = false;
     u.holding = false;
     u.done_q = false;
     u.retry_q = false;
-    u.have_cur = false;
+    u.last_accept_cycle = -1;
+    u.retry_at = -1;
+    u.prev_valid = false;
     u.entries_done = 0;
     u.pushed_count = 0;
     u.err.clear();
@@ -1026,7 +1192,7 @@ TEST_CASE("lsu_coalescer: a retry re-presents in one cycle and elects nothing",
                "the scenario forced " << u.forced_retries_used
                                       << " retries, expected 3");
     // One elected group, four presentations of it: the checker above already
-    // pinned each re-presentation at outcome + 1 with the line and mask
+    // pinned each re-presentation at outcome + 1 with the whole command record
     // unchanged, so what is left to say is that no extra group appeared.
     COAL_CHECK(u.valid_rise_cycles.size() == 4,
                "a group retried three times presented "
@@ -1136,10 +1302,10 @@ TEST_CASE("lsu_coalescer: an x0-destination load still claims", "[rtl][lsu_coal]
 }
 
 // ---------------------------------------------------------------------------
-// BLOCKING PER WARP, AND FIFO CONSUMPTION
+// FIFO ORDER AND CONSUMPTION
 // ---------------------------------------------------------------------------
-TEST_CASE("lsu_coalescer: entries are serviced one at a time, in order",
-          "[rtl][lsu_coal]") {
+TEST_CASE("lsu_coalescer: entries are serviced in FIFO order, at most two in "
+          "flight", "[rtl][lsu_coal]") {
     Unit u;
     u.push(grouped_entry(0, false));
     u.push(coalesced_entry(1, true));
@@ -1164,6 +1330,255 @@ TEST_CASE("lsu_coalescer: an empty FIFO parks the unit", "[rtl][lsu_coal]") {
         COAL_CHECK(u.dut.bh_pop == 0 && u.dut.mh_pop == 0,
                    "the empty FIFO was popped");
     }
+}
+
+// ---------------------------------------------------------------------------
+// THE TWO-SLOT SCHEDULE (§5.2's per-warp blocking, §5.3.3's client cadence)
+//
+// The claims below are the reason the second slot exists, and each is pinned as
+// an equality on cycle numbers the harness recorded — not as a bound. None of
+// them survives a coalescer that completed in zero cycles or that dropped the
+// start gate: a zero-latency unit would show interval 0 rather than 6, and a
+// gate-less one would overlap the same warp rather than serializing at 12.
+// ---------------------------------------------------------------------------
+TEST_CASE("lsu_coalescer: distinct-warp single-group entries are accepted one "
+          "every six cycles", "[rtl][lsu_coal]") {
+    Unit u;
+    // A fixed five-cycle outcome latency, which is the L1 client face's own
+    // attempt window: the cadence under test is the UNIT's turnaround hiding
+    // underneath it, not the stub's.
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+    for (uint32_t w = 0; w < kNumWarps; w++) {
+        u.push(coalesced_entry_at(w, false, w));
+    }
+    u.run_until_drained(600, "steady-state cadence");
+
+    COAL_CHECK(u.accept_cycles.size() == kNumWarps,
+               "the run accepted " << u.accept_cycles.size()
+                                   << " line requests, expected one per entry ("
+                                   << kNumWarps << ")");
+    // The COLD START is K1's and is exempt from the interval claim: the first
+    // entry's first command stands three cycles after its meta pop, which the
+    // election-schedule case above pins. From the second acceptance on, the
+    // junior's unload and first election have run underneath the incumbent's
+    // attempt and the seat is the only serialization left.
+    COAL_CHECK(u.valid_rise_cycles[0] - u.meta_pop_cycles[0] == 3,
+               "the cold-start entry did not stand its first request at meta "
+               "pop + 3 (K1)");
+    for (size_t k = 1; k < u.accept_cycles.size(); k++) {
+        const int64_t d = u.accept_cycles[k] - u.accept_cycles[k - 1];
+        COAL_CHECK(d == 6,
+                   "entry " << k << " was accepted " << d
+                            << " cycles after entry " << (k - 1)
+                            << ", expected 6 — the cache's own client cadence, "
+                               "which the two slots reach only if the successor "
+                               "unloaded and elected under the incumbent's "
+                               "attempt");
+    }
+    // And the overlap that buys it actually happened: every successor's entry
+    // was pulled from the FIFO before its predecessor's outcome (divergence
+    // K4). Without this the interval check could be satisfied by a serial unit
+    // that merely happened to be fast.
+    for (size_t k = 1; k < u.completed.size(); k++) {
+        COAL_CHECK(u.completed[k].meta_pop_cycle < u.completed[k - 1].done_cycle,
+                   "entry " << k << " was pulled at cycle "
+                            << u.completed[k].meta_pop_cycle
+                            << ", not before entry " << (k - 1)
+                            << "'s outcome at " << u.completed[k - 1].done_cycle
+                            << " — the entries never overlapped");
+    }
+}
+
+TEST_CASE("lsu_coalescer: consecutive same-warp entries serialize",
+          "[rtl][lsu_coal]") {
+    Unit u;
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+    // Stores, so §5.2.1's gather hazard is out of the picture and the ONLY
+    // thing that can serialize these is the start gate's same-warp term.
+    for (uint32_t n = 0; n < 4; n++) {
+        u.push(coalesced_entry_at(3, true, 8 + n));
+    }
+    u.run_until_drained(600, "same-warp serialization");
+
+    COAL_CHECK(u.accept_cycles.size() == 4,
+               "the run accepted " << u.accept_cycles.size()
+                                   << " line requests, expected 4");
+    COAL_CHECK(u.unload_start_cycles.size() == 4,
+               "the run began " << u.unload_start_cycles.size()
+                                << " unloads, expected 4");
+    COAL_CHECK(u.completed.size() == 4,
+               "the run completed " << u.completed.size()
+                                    << " entries, expected 4");
+    // NO OVERLAP: each entry's first beat pop is at or after its predecessor's
+    // outcome cycle. The start decision may fire ON that cycle (a freeing slot
+    // is not an occupied one), so the first beat lands the cycle after.
+    for (size_t k = 1; k < u.unload_start_cycles.size(); k++) {
+        COAL_CHECK(u.unload_start_cycles[k] >= u.completed[k - 1].done_cycle,
+                   "entry " << k << " began unloading at cycle "
+                            << u.unload_start_cycles[k] << ", before entry "
+                            << (k - 1) << "'s outcome at "
+                            << u.completed[k - 1].done_cycle
+                            << " — §5.2 blocks per warp");
+    }
+    // THE SERIALIZED CADENCE: outcome (5) + slot free and restart (1) + four
+    // unload beats + ELECT + MATCH + the registered rise = 12, against 6 for
+    // distinct warps.
+    for (size_t k = 1; k < u.accept_cycles.size(); k++) {
+        const int64_t d = u.accept_cycles[k] - u.accept_cycles[k - 1];
+        COAL_CHECK(d == 12,
+                   "same-warp entry " << k << " was accepted " << d
+                                      << " cycles after entry " << (k - 1)
+                                      << ", expected 12 — the whole turnaround "
+                                         "stacks on top of the attempt window "
+                                         "when the successor may not start "
+                                         "early");
+    }
+}
+
+TEST_CASE("lsu_coalescer: a retry during a junior's overlap re-presents "
+          "untouched and the junior still waits", "[rtl][lsu_coal]") {
+    // Two windows: a two-cycle outcome catches the junior MID-UNLOAD, a
+    // five-cycle one catches it parked in READY. Either way the senior owns the
+    // face and the retry must not disturb a single field.
+    for (int window : {2, 5}) {
+        Unit u;
+        u.knobs.min_attempt = window;
+        u.knobs.max_attempt = window;
+        u.forced_retries = 1;  // the senior's first attempt retries
+        u.push(coalesced_entry_at(1, false, 20));
+        u.push(coalesced_entry_at(2, false, 21));
+        u.run_until_drained(600, "retry under junior overlap");
+
+        COAL_CHECK(u.forced_retries_used == 1,
+                   "the scenario forced " << u.forced_retries_used
+                                          << " retries, expected 1");
+        COAL_CHECK(u.completed.size() == 2,
+                   "the run completed " << u.completed.size()
+                                        << " entries, expected 2");
+        // The overlap is real: the junior was pulled before the senior's final
+        // retire, so the retry genuinely happened with a second entry in the
+        // unit rather than in a quiet machine.
+        COAL_CHECK(u.completed[1].meta_pop_cycle < u.completed[0].done_cycle,
+                   "the junior was pulled at cycle "
+                       << u.completed[1].meta_pop_cycle
+                       << ", not before the senior's final retire at "
+                       << u.completed[0].done_cycle
+                       << " — the scenario never overlapped");
+        // The retry's re-presentation at OUTCOME+1 with a bit-identical record
+        // is pinned by the per-cycle checker; what this case adds is the ORDER:
+        // the senior presents twice (the original and the retry) and only then
+        // does the junior take the face.
+        COAL_CHECK(u.accept_tags.size() == 3,
+                   "the run accepted " << u.accept_tags.size()
+                                       << " commands, expected 3 (the senior's "
+                                          "attempt, its retry, the junior's)");
+        COAL_CHECK(u.accept_tags[0] == 1 && u.accept_tags[1] == 1,
+                   "the senior's retry was not re-presented under the senior's "
+                   "own tag");
+        COAL_CHECK(u.accept_tags[2] == 2,
+                   "the junior's request carried tag " << u.accept_tags[2]
+                                                       << ", expected warp 2");
+        COAL_CHECK(u.accept_cycles[2] == u.completed[0].done_cycle + 1,
+                   "the junior was accepted at cycle " << u.accept_cycles[2]
+                       << ", expected the cycle after the senior's final retire "
+                          "at " << u.completed[0].done_cycle
+                       << " — a junior parked in READY inherits the seat "
+                          "immediately, and never before");
+    }
+}
+
+TEST_CASE("lsu_coalescer: a parked junior never presents before the senior's "
+          "final retire", "[rtl][lsu_coal]") {
+    Unit u;
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+    // A four-group senior gives the junior three whole extra attempt windows in
+    // which to jump the queue; a single-group junior is elected and parked long
+    // before the first of them ends.
+    const Entry senior = grouped_entry(1, false);
+    COAL_CHECK(reference_requests(senior).size() == 4,
+               "the senior fixture does not form four groups");
+    u.push(senior);
+    u.push(coalesced_entry_at(2, false, 30));
+    u.run_until_drained(600, "junior parked behind a multi-group senior");
+
+    COAL_CHECK(u.accept_tags.size() == 5,
+               "the run accepted " << u.accept_tags.size()
+                                   << " commands, expected 5 (four groups plus "
+                                      "the junior's one)");
+    for (size_t k = 0; k < 4; k++) {
+        COAL_CHECK(u.accept_tags[k] == 1,
+                   "acceptance " << k << " carried tag " << u.accept_tags[k]
+                                 << ", expected the senior's warp 1 — the "
+                                    "junior jumped FIFO order");
+    }
+    COAL_CHECK(u.accept_tags[4] == 2,
+               "the junior's request carried tag " << u.accept_tags[4]
+                                                   << ", expected warp 2");
+    // The junior was READY the whole time — pulled and elected long before the
+    // senior's last outcome — so the ordering above is a decision the unit
+    // made, not an artifact of the junior being late.
+    COAL_CHECK(u.completed[1].meta_pop_cycle < u.completed[0].done_cycle,
+               "the junior was pulled at cycle "
+                   << u.completed[1].meta_pop_cycle
+                   << ", not before the senior's final retire at "
+                   << u.completed[0].done_cycle);
+    COAL_CHECK(u.completed[1].claim_cycle < u.accept_cycles[1],
+               "the junior's election had not even begun before the senior's "
+               "second request — the scenario did not park a junior");
+    COAL_CHECK(u.accept_cycles[4] == u.completed[0].done_cycle + 1,
+               "the parked junior was accepted at cycle " << u.accept_cycles[4]
+                   << ", expected the cycle after the senior's final retire at "
+                   << u.completed[0].done_cycle);
+}
+
+TEST_CASE("lsu_coalescer: the claim face shows the filling slot while the tag "
+          "shows the presenting one", "[rtl][lsu_coal]") {
+    Unit u;
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+    // Distinct warps, distinct destinations and DISTINCT ACTIVE MASKS, so a
+    // claim face wired to the presenting slot's registers instead of the
+    // filling slot's is wrong in all three fields at once.
+    Entry senior = coalesced_entry_at(1, false, 40);
+    senior.dest = 9;
+    Entry junior = coalesced_entry_at(2, false, 41);
+    junior.dest = 17;
+    junior.mask = 0x0F0F0F0Fu;
+    COAL_CHECK(reference_requests(junior).size() == 1,
+               "the junior fixture is not a single group");
+    u.push(senior);
+    u.push(junior);
+    u.run_until_drained(600, "claim/tag field split");
+
+    COAL_CHECK(u.claim_cycles.size() == 2,
+               "the run pulsed " << u.claim_cycles.size()
+                                 << " gather claims, expected one per load");
+    COAL_CHECK(u.claim_warps[0] == 1 && u.claim_warps[1] == 2,
+               "the claims did not carry the filling entries' warps in order");
+    // THE SPLIT: on the junior's claim cycle the claim face shows the JUNIOR's
+    // warp while `cmd_tag_q` — the presenting slot's — still shows the SENIOR's.
+    // A single shared warp register cannot produce this cycle.
+    COAL_CHECK(u.claim_face_tags[1] == 1,
+               "cmd_tag_q read " << u.claim_face_tags[1]
+                                 << " on the junior's claim cycle, expected the "
+                                    "SENIOR's warp 1 — the claim and the tag "
+                                    "are different slots' fields");
+    // And the claim genuinely preceded the senior's outcome, which is the
+    // whole reason the two faces can disagree.
+    COAL_CHECK(u.claim_cycles[1] < u.completed[0].done_cycle,
+               "the junior's claim fired at cycle " << u.claim_cycles[1]
+                   << ", not before the senior's outcome at "
+                   << u.completed[0].done_cycle
+                   << " — the two faces never had to disagree");
+    // Every acceptance's tag is the presenting entry's warp (the per-cycle
+    // checker pins it; this states the resulting order outright).
+    COAL_CHECK(u.accept_tags.size() == 2 && u.accept_tags[0] == 1 &&
+                   u.accept_tags[1] == 2,
+               "the accepted commands did not carry the presenting entries' "
+               "warps in FIFO order");
 }
 
 // ---------------------------------------------------------------------------

@@ -1791,14 +1791,25 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     # plus a scripted gather busy vector. The reference is 5.2's leader
     # election written longhand, never the DUT, and the expectation advances
     # ONLY on a non-retry outcome, which is the residual-advance rule as a
-    # test. Covered: fully coalesced (one request), fully scattered (32),
-    # strided partial groups that defeat lane-index grouping, divergent
-    # masks whose inactive lanes carry off-line stale addresses, the
-    # fully-inactive entry that claims nothing and requests nothing, retry
-    # re-presentation, pre-acceptance refusal holds, the duplicate-
-    # acceptance corner at the tightest attempt window, the 5.2.1 claim gate
-    # (stall while busy, store exemption, x0 still claims), blocking per
-    # warp, the warp-constant wide pins across a warp's requests, and reset.
+    # test. The scoreboard is TWO-SLOT and FIFO-ordered: a queue of at most
+    # two in-flight entries whose FRONT (the senior) owns every cache-face
+    # check and whose BACK (the filling slot) owns the 5.2.1 claim check,
+    # with the legal-pull condition checked on each entry's first beat pop
+    # as the start gate itself -- at most two in flight, no OCCUPIED slot
+    # holding the pulled warp (a slot freeing on the gate's cycle is not
+    # occupied), and no load pulled under its own gather busy bit. Covered:
+    # fully coalesced (one request), fully scattered (32), strided partial
+    # groups that defeat lane-index grouping, divergent masks whose inactive
+    # lanes carry off-line stale addresses, the fully-inactive entry that
+    # claims nothing and requests nothing, retry re-presentation, pre-
+    # acceptance refusal holds, the duplicate-acceptance corner at the
+    # tightest attempt window, the 5.2.1 claim gate (stall while busy, store
+    # exemption, x0 still claims), blocking per warp, the warp-constant wide
+    # pins across a warp's requests, reset, and the two-slot schedule --
+    # distinct-warp accept-to-accept cadence 6, same-warp serialization at
+    # 12 with no overlap, a retry taken while the junior is mid-unload or
+    # parked, a parked junior held behind a multi-group senior, and the
+    # claim/tag field split on a single cycle.
     # SVA, mutation arms and L2/L3 wait on the settled shape and on a
     # boundary capture at this edge. Both X modes (rule 5).
     rtl_read_filelist(LSU_COALESCER_FILES lsu_coalescer.f)
