@@ -36,7 +36,7 @@ and keep their name. The spec defines the architecture as four 32-byte quarter b
    the existing sel→bg→md delay chain; the compose-stage quarter one-hot `md_q_oh_q`
    replaces `md_oh_q` at the fill-BE and store write-enable sites.
 4. **Datapath narrowing**: gather = shared 4:1 quarter select of the held line
-   (`rd_qslice[255:0]`) + per-lane 8-way word AND-OR (was 32-way over 1,024 b — the
+   (`rd_src[255:0]`) + per-lane 8-way word AND-OR (was 32-way over 1,024 b — the
    P23/P27 violator family); store compose merges 32 bytes × 8 lanes into
    `q_data`/`q_be`, written `{QUARTERS{q_data}}` with byte enables placed by
    `md_q_oh_q` (the fill's replicate-and-enable shape). Result rank gains per-lane write
@@ -110,7 +110,7 @@ with the charge fixed to the phased form, plus:
 - **Area may refuse to fall** (P18 AND-OR precedent: an apparent win landed +1,529
   ALUT). Wide pre-registration; the user checkpoint owns the verdict.
 - **Timing direction uncertain**: gather depth roughly neutral (4:1 + 8:1 ≈ 32:1);
-  watch `rd_qslice` fan-out, the presence-load cone at the grant edge, and the extra
+  watch `rd_src` (the 256-bit quarter slice) fan-out, the presence-load cone at the grant edge, and the extra
   LUT level in `sel_last` against the 0.8 ns cushion above P18's −2.0 floor.
 - **[4,16] occupancy**: write-record occupancy stretches to N+6; a fill can wait behind
   a committed 16-beat op (matches the sim — no preemption). Fill runs are immune via
