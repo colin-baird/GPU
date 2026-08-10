@@ -60,6 +60,16 @@ std::string l1_bank_map_env_default();
 // Unset or unrecognized => "dynamic". Same mechanism as the flags above.
 std::string l1_bank_packing_env_default();
 
+// Environment seed for SimConfig::num_ldst_units: 8 (the architectural
+// default, spec sec 5.1 -- a 4-cycle AGEN cadence) unless
+// GPU_SIM_NUM_LDST_UNITS names another value in [1, 32]. Same
+// default-initializer mechanism as the flags above, so the per-request
+// address-generation occupancy (ceil(WARP_SIZE / num_ldst_units) cycles,
+// the LSU front end's blocking cost per warp memory op) can be swept across
+// every bench -- including the self-contained multi-launch ones -- with no
+// per-bench wiring.
+uint32_t num_ldst_units_env_default();
+
 struct SimConfig {
     // Default DRAM burst size in bytes (BL8 x 32-bit). Named so the
     // dramsim3_request_fifo_depth default below can restate validate()'s
@@ -93,7 +103,7 @@ struct SimConfig {
     uint32_t divergence_stack_depth = 32;
 
     // Load/Store
-    uint32_t num_ldst_units = 8;
+    uint32_t num_ldst_units = num_ldst_units_env_default();
     uint32_t addr_gen_fifo_depth = 4;
 
     // Cache

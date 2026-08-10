@@ -81,6 +81,23 @@ std::string l1_bank_map_env_default() {
     return "quarter";
 }
 
+uint32_t num_ldst_units_env_default() {
+    // Environment seed for SimConfig::num_ldst_units, read from the field's
+    // default initializer so every SimConfig built anywhere in the tree --
+    // including the ones the self-contained multi-launch benches construct
+    // themselves -- picks a swept AGEN width up with no per-bench wiring.
+    // Unset or unparsable => the spec sec 5.1 default of 8 lanes (4-cycle
+    // address-generation cadence).
+    const char* value = std::getenv("GPU_SIM_NUM_LDST_UNITS");
+    if (value == nullptr || value[0] == '\0') return 8;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed == 0 || parsed > 32) {
+        return 8;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
 std::string l1_bank_packing_env_default() {
     // Environment seed for SimConfig::l1_bank_packing. Unset or
     // unrecognized => "dynamic" (arbitrarily elected 8-lane single-bank

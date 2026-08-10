@@ -407,3 +407,28 @@ TEST_CASE("scratchpad env seeds are independent of one another",
     CHECK_FALSE(c.shared_mem_fixed_mapping);
     CHECK_NOTHROW(c.validate());
 }
+
+TEST_CASE("num_ldst_units_env_default: unset seeds the spec §5.1 default of 8",
+          "[config][env]") {
+    unsetenv("GPU_SIM_NUM_LDST_UNITS");
+    CHECK(num_ldst_units_env_default() == 8);
+    SimConfig config;
+    CHECK(config.num_ldst_units == 8);
+}
+
+TEST_CASE("num_ldst_units_env_default: honors a legal override and falls back "
+          "on garbage", "[config][env]") {
+    // Legal values sweep the AGEN cadence: ceil(32 / n) cycles per warp
+    // memory op.
+    for (const char* v : {"32", "16", "4", "2", "1"}) {
+        setenv("GPU_SIM_NUM_LDST_UNITS", v, 1);
+        CHECK(num_ldst_units_env_default() == std::stoul(v));
+    }
+    // Unparsable / zero / out-of-range fall back to the default rather than
+    // constructing an invalid machine.
+    for (const char* v : {"0", "33", "eight", ""}) {
+        setenv("GPU_SIM_NUM_LDST_UNITS", v, 1);
+        CHECK(num_ldst_units_env_default() == 8);
+    }
+    unsetenv("GPU_SIM_NUM_LDST_UNITS");
+}

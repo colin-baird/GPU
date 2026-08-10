@@ -332,3 +332,46 @@ record): +12–37% broadly — ruled out.
    bank-presence popcount per phase.
 4. Both experiment knobs remain, so the adoption decision can pick any of: unconditional
    (today), banked+dynamic, banked+phased — all measured, all free at OFF.
+
+---
+
+## Follow-up: per-request front-end blocking sensitivity (AGEN sweep, 2026-08-09)
+
+Question (user): how sensitive is performance to the number of blocking cycles a fully
+coalesced memory request costs at the front end? Synthesized by sweeping the AGEN
+cadence: `num_ldst_units` ∈ {32, 16, 8, 4, 2} → `ceil(32/n)` = {1, 2, 4, 8, 16} blocking
+cycles per warp memory op (the LSU front end holds exactly one op through address
+generation; SMEM ops share the same AGU and move with it). New env seed
+`GPU_SIM_NUM_LDST_UNITS` (default 8, bit-identical — OFF sweep byte-identical re-verified).
+
+### Cycle delta vs the 4-cycle baseline (canonical sweep, DRAMSim3)
+
+| bench | 1 cyc | 2 cyc | **4 cyc (base)** | 8 cyc | 16 cyc |
+|---|---|---|---|---|---|
+| `gpt2_prefill_cc` | −2.8% | −2.3% | 0 | +13.1% | +61.5% |
+| `gpt2_decode_gen_cc` | −2.8% | −2.6% | 0 | +12.8% | +55.4% |
+| `gpt2_decode_batch_cc` | −2.6% | −2.5% | 0 | +12.8% | +57.3% |
+| `gemv_cc` (most sensitive) | −21.2% | −19.7% | 0 | +83.1% | +267.9% |
+| `fused_linear_activation_cc` | −21.1% | −20.6% | 0 | +74.1% | +233.6% |
+| `rmsnorm_cc` / `softmax_cc` | −11.8 / −10.6% | −8.0 / −6.9% | 0 | +43.1 / +38.9% | +150.7 / +134.4% |
+| `embedding_gather_cc` (least) | −0.0% | +0.0% | 0 | −0.7% | −0.5% |
+| `resid_add16_cc` / `requant_epilog_cc` | ~0% | ~0% | 0 | +1.1 / +3.9% | +3.4 / +19.6% |
+
+### Reading
+
+1. **The knee sits at the architectural 4-cycle point.** The flagships recover only
+   2.3–2.8% from an infinitely fast front end (1 cycle), but pay ~13% at 8 cycles and
+   ~55–62% at 16: the current cadence is on the flat side of the curve with roughly one
+   doubling of margin.
+2. **Sensitivity is bimodal across kernels.** Streaming low-arithmetic kernels
+   (`gemv`, `fused_linear_activation`, `rmsnorm`, `softmax`) are front-end
+   bandwidth-bound — up to −21% headroom at 1 cycle and near-linear degradation beyond
+   4. Miss-path-bound (`embedding_gather`) and compute/epilog-bound kernels are flat to
+   16 cycles.
+3. **Relevance to the banking campaign:** the 8-cycle column is the bound on a design
+   that took 8 blocking cycles on EVERY request; a scheme that only occasionally exceeds
+   4 (banked+phased: 12.8% of requests, mostly 5 beats) sits far inside it — consistent
+   with the ~0.2–0.4% flagship cost measured for phased-quarter.
+4. The ~2.5% flagship headroom at 1–2 cycles is a real (if modest) lever: a warp-wide or
+   16-lane AGEN would buy it, at the cost of a wider adder bank in `lsu_agen` (current
+   RTL is the 8-lane two-stage walk, occupancy BEATS+1).
