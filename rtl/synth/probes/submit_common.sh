@@ -60,15 +60,33 @@ probe_launch() {
     local paths=" && quartus_sta -t report_paths.tcl ${rev}"
     if [ "${1:-}" = "--no-paths" ]; then paths=""; shift; fi
     local setup_args=${*:+ $*}
+    probe_launch_cmd "${job}" "${rev}" "${timeout_s}" \
+        "quartus_sh -t setup.tcl${setup_args} && quartus_map ${rev} && quartus_fit ${rev} && quartus_sta ${rev}${paths}"
+}
+
+# probe_launch_cmd <job> <rev> <timeout-secs> <flow-body>
+# The launcher proper: everything probe_launch does EXCEPT choosing the flow
+# body. Use it when a probe's flow is not the standard
+# setup/map/fit/sta chain -- P29 must author and generate a Platform Designer
+# system first, and teaching probe_launch a qsys vocabulary would put one
+# probe's shape in every probe's launcher. The launch DISCIPLINE is what is
+# shared, and it is identical either way.
+#
+# <flow-body> crosses two quoting boundaries verbatim (see below): keep it free
+# of dollar signs, backticks, quotes and newlines. Anything more elaborate
+# belongs in a flow script rsync'd into the job dir, passed here as
+# `sh flow.sh`.
+probe_launch_cmd() {
+    local job=$1 rev=$2 timeout_s=$3 body=$4
     echo "job ${job} started (rev ${rev}, timeout ${timeout_s}s)"
-    # Quoting layers: the outer double quotes are expanded locally (job, rev,
-    # timeout, setup args); flock -c gets one single-quoted command whose
-    # embedded sh -c body is double-quoted. No remote-side expansion occurs in
-    # the flow body.
+    # Quoting layers: the outer double quotes are expanded locally (job,
+    # timeout, body); flock -c gets one single-quoted command whose embedded
+    # sh -c body is double-quoted. No remote-side expansion occurs in the flow
+    # body.
     # -E 73 makes lock-busy unambiguous: a failing flow exits with quartus's
     # own status (or timeout's 124), never 73.
     ssh -tt -o BatchMode=yes quartus-vm \
-        "cd builds/${job} && flock -n -E 73 .flow.lock -c 'timeout -k 30 ${timeout_s} sh -c \"quartus_sh -t setup.tcl${setup_args} && quartus_map ${rev} && quartus_fit ${rev} && quartus_sta ${rev}${paths}\" > run.log 2>&1'" \
+        "cd builds/${job} && flock -n -E 73 .flow.lock -c 'timeout -k 30 ${timeout_s} sh -c \"${body}\" > run.log 2>&1'" \
         || { rc=$?; if [ "${rc}" -eq 73 ]; then
                  echo "job ${job} REFUSED: a flow already holds builds/${job}/.flow.lock (see ./worker_status.sh)"; exit 3;
              else

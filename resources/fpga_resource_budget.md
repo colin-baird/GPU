@@ -439,6 +439,29 @@ names every attribute the design depends on:
 | `tensor_stage.sv`'s `fill_wr_key_x_q` | `altera_attribute` `DONT_MERGE_REGISTER ON` | one physical copy of the §2.2 key per crossbar output chunk, so each drives one mux instead of one register driving `CH_PER_FILL × CHUNK_W` LUT selects |
 | `fifo_reg.sv`'s `push_fire_x` / `pop_fire_x` / `ins_oh_x` | `(* keep = 1 *)` | the net-level counterpart: `EN_REPL` copies of the entry-enable cone, one per band of the entry array, which synthesis would otherwise common-subexpression back into a single net. Only `smem_unit`'s 4 × 2,089 b decoupling FIFO overrides `EN_REPL` (= 4); every other instance elaborates at the default 1 and is unchanged |
 
+## External-interface accounting — the Avalon attach (f2h_sdram)
+
+Everything above prices logic the SM owns; the attach to external memory has so
+far been priced at zero, which is not a measurement but an omission. Every fit
+in this tree terminates at `mem_bus_wrapper`'s Avalon pins as **virtual pins**
+(the whole probe family in `rtl/synth/probes/`), so the Platform Designer
+`mm_interconnect` that would sit between that master and the Cyclone V HPS
+`f2h_sdram0` port — and the HPS boundary itself — has never been elaborated,
+let alone fitted. The hard port costs no fabric, so the interconnect is the
+entire soft cost, and it is absent from every number on this page. Probe **P29**
+(`rtl/synth/probes/avalon_attach/`, job `rtl-avalon-attach`) exists to replace
+the omission with a figure: it builds the real attach as a qsys system — the
+real wrapper presented as an Avalon-MM master, connected inside the system to
+`altera_hps.f2h_sdram0_data` at 256-bit Avalon-MM with every other HPS facility
+off — and reports ALM and register cost, with `dsp == 0` / `m10k == 0` as the
+no-hidden-adapter assertions and 150 MHz closure as a gate. A generation dry run
+confirms the master's declared properties are accepted adapter-free (no burst,
+width or clock-crossing adapter); the expected dominant term is the slave
+agent's 15 × 365-bit response FIFO, whose depth follows the hard port's declared
+14 pending reads rather than anything this design chose. **Pending fit** — there
+is no number here yet, and the headroom verdict below does not include the
+attach.
+
 ## Headroom
 
 At ≈263 of ≈557 M10K (≈47%), a little over half of on-chip memory is free —

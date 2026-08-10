@@ -2899,12 +2899,24 @@ the PE operand structure flat with `MUX_B`/`ADD_OUT` knobs, and is what identifi
 as the element that disqualifies cells from the three-9x9 mode. `probes/README.md` records that
 finding and the MAC-pipeline timing recovery in full; it is the normative account of both.
 
+`avalon_attach/` (P29, job `rtl-avalon-attach`) prices the previously unmodeled external-memory
+attach: `synth_probe_avalon_attach.sv` (the stimulus top around the real `mem_bus_wrapper`),
+`avalon_attach_master_hw.tcl` (the Platform Designer component exposing the wrapper's Avalon face —
+burstcount declared at 3 bits, the 4-beat capability actually issued, against the TRM's 11 physical
+pins), `build_system.tcl` (qsys-script authoring of the system: the master connected to the Cyclone V
+HPS component's `f2h_sdram0_data` at 256 bits INSIDE the system, so the `mm_interconnect` generates),
+and `flow.sh` — the first per-job flow body (qsys-script → qsys-generate → the standard chain),
+launched through `probe_launch_cmd`. The top has its own L0 gate (`rtl/synth_probe_avalon_attach.f`).
+
 ### Flow
 
 `./submit_<probe>.sh` runs one job on the worker (pty-holding SSH plus a remote timeout under a
 per-job flock, per the worker doc's rule 2 -- never nohup-and-poll; make it asynchronous *locally*
 by backgrounding the script). The shared launch mechanics live in `submit_common.sh`
-(`probe_check_worker` / `probe_refuse_if_locked` / `probe_launch`): a submission against a job dir
+(`probe_check_worker` / `probe_refuse_if_locked` / `probe_launch`, plus `probe_launch_cmd` —
+the same launch discipline with a caller-supplied flow body, which `probe_launch` now wraps with
+the fixed map/fit/sta chain; the emitted command is byte-identical for every fixed-chain probe):
+a submission against a job dir
 whose flow is still running is refused (exit 3) before any file transfer, and a dead local holder
 reaps the remote flow via the pty hangup instead of orphaning it. Distinct job dirs run
 concurrently (each flow is single-core per rule 1). `./worker_status.sh` lists every lock-held job

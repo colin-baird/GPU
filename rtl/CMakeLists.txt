@@ -200,6 +200,10 @@ if(BUILD_TESTS)
                  FLIST synth_probe_lsu_gather_file.f)
     add_rtl_unit(NAME synth_probe_lsu_cluster TOP synth_probe_lsu_cluster
                  FLIST synth_probe_lsu_cluster.f)
+    # Also the HDL of a Platform Designer component (P29's Avalon attach
+    # probe), so it must stay lint-clean on its own before qsys ever sees it.
+    add_rtl_unit(NAME synth_probe_avalon_attach TOP synth_probe_avalon_attach
+                 FLIST synth_probe_avalon_attach.f)
 
     # --- LSU front end (spec 5.2.1): lsu_gather_file L0 gates ---
     add_rtl_unit(NAME lsu_gather_file TOP lsu_gather_file
