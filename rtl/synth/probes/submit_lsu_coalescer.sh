@@ -33,6 +33,7 @@ probe_refuse_if_locked "${JOB}"
 
 ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/lsu_pkg.sv" \
+         "${RTL_DIR}/prim/prim_ram_mlab.sv" \
          "${RTL_DIR}/core/lsu_coalescer.sv" \
          "${RTL_DIR}/synth/probes/lsu_coalescer/synth_probe_lsu_coalescer.sv" \
          "${RTL_DIR}/synth/probes/lsu_coalescer/setup.tcl" \
