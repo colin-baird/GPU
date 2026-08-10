@@ -456,11 +456,19 @@ real wrapper presented as an Avalon-MM master, connected inside the system to
 off — and reports ALM and register cost, with `dsp == 0` / `m10k == 0` as the
 no-hidden-adapter assertions and 150 MHz closure as a gate. A generation dry run
 confirms the master's declared properties are accepted adapter-free (no burst,
-width or clock-crossing adapter); the expected dominant term is the slave
-agent's 15 × 365-bit response FIFO, whose depth follows the hard port's declared
-14 pending reads rather than anything this design chose. **Pending fit** — there
-is no number here yet, and the headroom verdict below does not include the
-attach.
+width or clock-crossing adapter). **FIT-CONFIRMED 2026-08-10 (P29, first run,
+all gates pass): the attach's entire soft cost is `mm_interconnect_0` at
+110.6 ALM / 121 registers** (master translator 36.1, slave agent + burst
+uncompressor 19.8, response FIFO 53.0 / 75 regs, master agent 0.5) **plus the
+reset controller at 0.2 — ~111 ALM, 0.26% of the device — with 0 M10K /
+0 MLAB / 0 DSP and slack +0.99 at the 150 MHz gate.** Every row of the
+HPS/EMIF tree fits at 0.0 ALM — the hard port really is free. The
+generation-time prediction of a 5,475-flop response FIFO elaborated at 75
+registers (the fitter sweeps the payload width the parameters imply — a
+favorable-direction entry in the estimate-vs-fit lesson family), and the
+pre-registered round-2 direct-export comparison is declined as not worth
+custom attach engineering at this size. The headroom verdict below now
+includes the attach at ~111 ALM.
 
 ## Headroom
 
